@@ -1,0 +1,28 @@
+[package]
+name = "aeris-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# TLS foundation (CORE-04, D-30). rustls with the aws-lc-rs backend: the only
+# pinned crypto backend that provides ML-KEM (post-quantum key encapsulation)
+# required by stage 4. Ring 0.17.14 lacks ML-KEM and has been in maintenance
+# quiet since 2025-03. Versions are pinned per DEPENDENCY-POLICY; the stack was
+# verified against cargo-deny (advisories/bans/licenses/sources ok), MSRV 1.89
+# build, and runtime crypto (SHA-256 / X25519 / ML-KEM-512 round-trip) before
+# pinning. See docs/DECISIONS.md (D-30) and docs/TLS-IMPLEMENTATION.md.
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+# Trust model: Windows system certificate store (parity with the Mihomo
+# reference behaviour). webpki-roots is excluded (CDLA-Permissive-2.0 is outside
+# the deny.toml allowlist).
+rustls-native-certs = "=0.8.5"
+
+[dev-dependencies]
+# Async TLS plumbing used only by the local interop test.
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+# Self-signed certificate generation for the local interop handshake test only.
+# Not a runtime dependency; MSRV 1.88, license MIT OR Apache-2.0 (allowlist).
+rcgen = "=0.14.12"
