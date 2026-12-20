@@ -17,7 +17,7 @@
 ## Контракт IPC/API v1 (D-27)
 
 - Контракт спроектирован и закреплён в [IPC-CONTRACT.md](IPC-CONTRACT.md) по указанию владельца от 2026-12-20 (фаза 1); решение [D-27](DECISIONS.md#d-27--контракт-ipcapi-v1). Границы: служба как доверенный вход, DACL-ACL endpoints, capabilities read/operator/admin, handshake-версионирование, MessagePack envelope, ошибки без секретов, вертикальный срез на aeris-config.
-- Скелет `aeris-ipc` (сервер/клиент/mock) и тесты контракта — см. раздел «Проверенные изменения» после прогона; до появления доказательств требование IPC-01 остаётся PARTIAL (проектная часть).
+- Скелет `aeris-ipc` (сервер/клиент/mock, 14 методов вертикального среза) и тесты контракта (14 unit + 15 contract + 1 transport) реализованы и влиты: [PR #12](https://github.com/geliopat/Aeris-Core/pull/12), merge `ee14000`; доказательства — в «Проверенные изменения». Клиентские request-deadlines, серверные execution-deadlines, heartbeat и авто-reconnect в skeleton не форсируются (задокументировано в IPC-CONTRACT.md §6 «Статус skeleton»); появятся с async-клиентом.
 
 ## Проверенные изменения
 
@@ -26,13 +26,14 @@
 | Aeris-Core, [PR #10](https://github.com/geliopat/Aeris-Core/pull/10) | merge `bfa18d4`, head `b83c856` | Запись D-26 и мониторинг upstream влиты. CI PR (windows, dependency-policy) зелёный; локально 14/14 тестов инструментов и `check_docs.py` на ветке. |
 | Aeris, [PR #4](https://github.com/geliopat/Aeris/pull/4); Aeris-Resources, [PR #4](https://github.com/geliopat/Aeris-Resources/pull/4) | merge `6802f93` / `642f865` | Инструкции ролей приведены к D-26; CI PR зелёный. |
 | Aeris-Core, [PR #11](https://github.com/geliopat/Aeris-Core/pull/11) | merge `cfae56b`, head `b4d4563` | Lockfile вне yanked-крейтов и advisory serde_json. [Windows CI](https://github.com/geliopat/Aeris-Core/actions/runs/50575981295) и [dependency policy](https://github.com/geliopat/Aeris-Core/actions/runs/50575981296) прошли; локально cargo-deny ok, 59/61 тестов (два IPv6 — локальное ограничение `::1`). |
+| Aeris-Core, [PR #12](https://github.com/geliopat/Aeris-Core/pull/12) | merge `ee14000`, head `c2ba506` | Контракт IPC/API v1 (D-27) и скелет `aeris-ipc`: сервер/клиент/mock, 14 методов, двухполосный backpressure, DACL, impersonation-проверка admin. Тесты: 14 unit + 15 contract + 1 transport — PASS; контрактный набор 10/10 последовательных прогонов и 3/3 под экстремальной нагрузкой (4-CPU affinity + 24 CPU-burner процесса). По ходу влиты фиксы: независимость конкурентных overlapped read+write (per-operation event, регресс-тест транспорта) и детерминированный teardown сессии (устранён флак `version_mismatch_is_rejected`: drain писателя + ожидание отключения клиента перед закрытием pipe). CI PR (windows, dependency-policy) зелёный; локально: fmt, clippy `-D warnings`, MSRV 1.89, release+CLI-смоук, cargo-deny, check_docs — ok; два локальных ограничения `::1` в aeris-transport (не регрессия, в CI проходят). |
 
 ## Статус требований
 
 | ID | Статус | Основание и оставшееся |
 |---|---|---|
-| IPC-01 | PARTIAL | Проектная часть контракта v1 закреплена (IPC-CONTRACT.md, D-27): native Named Pipes/MessagePack, external JSON, capabilities/events, версионирование. Скелет `aeris-ipc` и mock-клиент добавляются в этом же изменении с тестами; полная реализация (Clash REST/WS, endpoint C, служба) — этап 12. |
-| IPC-02 | PARTIAL | Модель ACL/DACL, capabilities и отдельная авторизация привилегированных действий спроектирована (IPC-CONTRACT.md §1, §4). Реализация службы, токенов внешнего API и DPAPI-хранения — этап 12. |
+| IPC-01 | PARTIAL | Контракт v1 закреплён (IPC-CONTRACT.md, D-27); скелет `aeris-ipc` с mock-клиентом и тестами контракта реализован и влит ([PR #12](https://github.com/geliopat/Aeris-Core/pull/12), merge `ee14000`): native Named Pipes/MessagePack, capabilities/events, версионирование, вертикальный срез на aeris-config. Полная реализация (Clash REST/WS, endpoint C, служба) — этап 12. |
+| IPC-02 | PARTIAL | Модель ACL/DACL, capabilities и отдельная авторизация привилегированных действий спроектирована (IPC-CONTRACT.md §1, §4) и частично реализована в скелете `aeris-ipc` ([PR #12](https://github.com/geliopat/Aeris-Core/pull/12)): DACL при создании pipe, impersonation-проверка admin-клиентов. Реализация службы, токенов внешнего API и DPAPI-хранения — этап 12. |
 
 Остальные строки статуса требований без изменений; см. исторический снимок 2026-11-27 ниже.
 
