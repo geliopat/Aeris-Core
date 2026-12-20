@@ -8,6 +8,7 @@ use std::io::Read;
 use std::net::IpAddr;
 use std::path::Path;
 
+mod protocol;
 mod snapshot;
 pub use snapshot::{ConfigSnapshot, ProfileStore, StoreError};
 
@@ -550,6 +551,7 @@ impl ConfigDocument {
                 "proxies[].port",
                 false,
             )?;
+            protocol::check_proxy(p, kind)?;
             let mut edges = Vec::new();
             if let Some(dialer) = p.get("dialer-proxy") {
                 edges.push(nonempty(dialer, "proxies[].dialer-proxy")?);

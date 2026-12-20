@@ -1,0 +1,778 @@
+//! Structural schema for protocol fields inside `proxies[]` entries.
+//!
+//! Client YAML shape reference: Mihomo v1.19.35 (`af0c8cd6`) —
+//! `adapter/outbound/vless.go` (`VlessOption`, `XHTTPOptions`,
+//! `XHTTPReuseSettings`, `XHTTPDownloadSettings`), `adapter/outbound/reality.go`
+//! (`RealityOptions`, `RealityMaxShortIDLen = 8`) and `component/tls/utls.go`
+//! (`GetFingerprint`). Server-side protocol reference: Xray-core (`7f6bd90`).
+//!
+//! Aeris is deliberately stricter than the reference (fail-closed): unknown
+//! keys inside protocol blocks and protocol fields placed on the wrong proxy
+//! type are rejected, where the reference silently ignores them. Every
+//! divergence is documented in docs/CONFIGURATION.md section 3. Diagnostics
+//! carry field paths only, never supplied values.
+//!
+//! Schema validation is not runtime support: protocol behaviour activates only
+//! with the corresponding interop tests (SPECIFICATION, PROTO-01).
+
+use serde_json::{Map, Value};
+
+use crate::{Error, mapping, nonempty, sequence, shape};
+
+/// `network` values the reference dispatches on (`Vless.StreamConnContext`;
+/// an absent value takes the default `tcp` branch). Case-sensitive: the
+/// reference switches on the exact string.
+const NETWORKS: &[&str] = &["tcp", "ws", "http", "h2", "grpc", "xhttp"];
+
+/// `flow` values for VLESS. The reference accepts only `xtls-rprx-vision`
+/// (`vless.XRV`) once the field reaches 16 bytes and silently drops shorter
+/// values; Aeris admits exactly the empty default and the Vision flow.
+const FLOWS: &[&str] = &["", "xtls-rprx-vision"];
+
+/// `client-fingerprint` names the reference resolves (`GetFingerprint`).
+/// Empty and `none` disable the fingerprint. Deprecated names are accepted
+/// for compatibility with existing reference configs, but their support is
+/// not claimed until the uTLS stage passes interop tests.
+const CLIENT_FINGERPRINTS: &[&str] = &[
+    "",
+    "none",
+    "random",
+    "randomized",
+    "chrome",
+    "firefox",
+    "safari",
+    "ios",
+    "android",
+    "edge",
+    "360",
+    "qq",
+    "chrome120",
+    "firefox120",
+    "safari16",
+    // Deprecated in the reference ("should not be used"), kept for compat.
+    "chrome_psk",
+    "chrome_psk_shuffle",
+    "chrome_padding_psk_shuffle",
+    "chrome_pq",
+    "chrome_pq_psk",
+];
+
+/// `xhttp-opts.mode` values (Mihomo `transport/xhttp`). An absent or empty
+/// mode means `auto`.
+const XHTTP_MODES: &[&str] = &["auto", "packet-up", "stream-up", "stream-one"];
+
+/// Keys of `reality-opts` (Mihomo `RealityOptions`).
+const REALITY_FIELDS: &[&str] = &["public-key", "short-id", "support-x25519mlkem768"];
+
+/// `XHTTPOptions` plain-string fields (Mihomo v1.19.35).
+const XHTTP_STRING_FIELDS: &[&str] = &[
+    "path",
+    "host",
+    "x-padding-bytes",
+    "x-padding-key",
+    "x-padding-header",
+    "x-padding-placement",
+    "x-padding-method",
+    "uplink-http-method",
+    "session-placement",
+    "session-key",
+    "session-table",
+    "session-length",
+    "seq-placement",
+    "seq-key",
+    "uplink-data-placement",
+    "uplink-data-key",
+    "uplink-chunk-size",
+    "sc-max-each-post-bytes",
+    "sc-min-posts-interval-ms",
+];
+
+/// `XHTTPOptions` strict-boolean fields.
+const XHTTP_BOOL_FIELDS: &[&str] = &["no-grpc-header", "x-padding-obfs-mode"];
+
+/// `XHTTPOptions` integer fields.
+const XHTTP_INT_FIELDS: &[&str] = &["max-receive-buffer-per-stream"];
+
+/// `XHTTPOptions` block fields validated by dedicated functions.
+const XHTTP_BLOCK_FIELDS: &[&str] = &["mode", "headers", "reuse-settings", "download-settings"];
+
+/// `XHTTPReuseSettings` (XMUX) string fields. The reference types the numeric
+/// XMUX knobs as strings (Xray-style), except `h-keep-alive-period` (int).
+const XMUX_STRING_FIELDS: &[&str] = &[
+    "max-concurrency",
+    "max-connections",
+    "c-max-reuse-times",
+    "h-max-request-times",
+    "h-max-reusable-secs",
+];
+
+/// `XHTTPReuseSettings` integer fields.
+const XMUX_INT_FIELDS: &[&str] = &["h-keep-alive-period"];
+
+/// `XHTTPDownloadSettings` plain-string fields.
+const DOWNLOAD_STRING_FIELDS: &[&str] = &[
+    "path",
+    "host",
+    "server",
+    "name-cert-verify",
+    "fingerprint",
+    "certificate",
+    "private-key",
+    "servername",
+];
+
+/// `XHTTPDownloadSettings` strict-boolean fields.
+const DOWNLOAD_BOOL_FIELDS: &[&str] = &["tls", "skip-cert-verify"];
+
+/// `XHTTPDownloadSettings` integer fields.
+const DOWNLOAD_INT_FIELDS: &[&str] = &["port", "max-receive-buffer-per-stream"];
+
+/// `XHTTPDownloadSettings` fields validated by dedicated functions.
+const DOWNLOAD_SPECIAL_FIELDS: &[&str] = &[
+    "headers",
+    "reuse-settings",
+    "reality-opts",
+    "client-fingerprint",
+    "alpn",
+];
+
+/// `XHTTPDownloadSettings` nested TLS-extension blocks. Their schemas are
+/// outside the PROTO-01 scope; they are shape-checked as mappings only.
+const DOWNLOAD_NESTED_BLOCKS: &[&str] = &["ech-opts", "shadow-tls-opts", "restls-opts", "jls-opts"];
+
+/// Synthetic 32-byte X25519 public key used by the tests (base64url, no pad).
+#[cfg(test)]
+const TEST_PUBLIC_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+/// Validates the protocol-specific fields of one `proxies[]` entry. `kind` is
+/// the already-checked `type` value. Called after the common shape checks
+/// (name/type/server/port/dialer-proxy) in `ConfigDocument::check`.
+pub(super) fn check_proxy(p: &Map<String, Value>, kind: &str) -> Result<(), Error> {
+    let is_vless = kind == "vless";
+    // The reference carries these blocks on vless/vmess/trojan only.
+    let tls_transport = matches!(kind, "vless" | "vmess" | "trojan");
+
+    if is_vless {
+        // `uuid` is the VLESS credential; the reference types it without
+        // `omitempty`. A present value must be a string; UUID format is
+        // validated by the VLESS codec at connect time.
+        match p.get("uuid") {
+            Some(Value::String(_)) => {}
+            _ => return Err(shape("proxies[].uuid")),
+        }
+    }
+
+    // `tls` is a plain bool wherever the reference defines it.
+    bool_field_at(p, "tls", "proxies[].tls")?;
+
+    if let Some(value) = p.get("network").filter(|v| !v.is_null()) {
+        if !tls_transport {
+            return Err(shape("proxies[].network"));
+        }
+        let value = value.as_str().ok_or_else(|| shape("proxies[].network"))?;
+        if !NETWORKS.contains(&value) {
+            return Err(shape("proxies[].network"));
+        }
+    }
+
+    if let Some(value) = p.get("flow").filter(|v| !v.is_null()) {
+        if !is_vless {
+            return Err(shape("proxies[].flow"));
+        }
+        let value = value.as_str().ok_or_else(|| shape("proxies[].flow"))?;
+        if !FLOWS.contains(&value) {
+            return Err(shape("proxies[].flow"));
+        }
+    }
+
+    if let Some(value) = p.get("client-fingerprint").filter(|v| !v.is_null()) {
+        check_fingerprint(value, "proxies[].client-fingerprint")?;
+    }
+
+    if let Some(value) = p.get("reality-opts").filter(|v| !v.is_null()) {
+        if !tls_transport {
+            return Err(shape("proxies[].reality-opts"));
+        }
+        check_reality_opts(value, "proxies[].reality-opts")?;
+        // REALITY wraps TLS: an explicit `tls: false` contradicts it.
+        if p.get("tls").is_some_and(|v| v == &Value::Bool(false)) {
+            return Err(shape("proxies[].reality-opts"));
+        }
+    }
+
+    if let Some(value) = p.get("xhttp-opts").filter(|v| !v.is_null()) {
+        if !is_vless {
+            return Err(shape("proxies[].xhttp-opts"));
+        }
+        check_xhttp_opts(value)?;
+    }
+
+    Ok(())
+}
+
+fn check_fingerprint(value: &Value, path: &str) -> Result<(), Error> {
+    let value = value.as_str().ok_or_else(|| shape(path))?;
+    if !CLIENT_FINGERPRINTS.contains(&value) {
+        return Err(shape(path));
+    }
+    Ok(())
+}
+
+fn check_reality_opts(value: &Value, prefix: &str) -> Result<(), Error> {
+    let opts = mapping(value, prefix)?;
+    for key in opts.keys() {
+        if !REALITY_FIELDS.contains(&key.as_str()) {
+            return Err(shape(prefix));
+        }
+    }
+    // The reference silently disables REALITY when `public-key` is empty; a
+    // present `reality-opts` block means REALITY is requested, so Aeris
+    // requires the key (fail-closed).
+    let public_key = opts
+        .get("public-key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| shape(&format!("{prefix}.public-key")))?;
+    check_public_key(public_key, prefix)?;
+    if let Some(short_id) = opts.get("short-id").filter(|v| !v.is_null()) {
+        check_short_id(
+            short_id
+                .as_str()
+                .ok_or_else(|| shape(&format!("{prefix}.short-id")))?,
+            prefix,
+        )?;
+    }
+    bool_field_at(
+        opts,
+        "support-x25519mlkem768",
+        &format!("{prefix}.support-x25519mlkem768"),
+    )?;
+    Ok(())
+}
+
+fn check_public_key(key: &str, prefix: &str) -> Result<(), Error> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    // The reference decodes with Go's base64.RawURLEncoding and requires
+    // exactly 32 bytes for the X25519 public key. URL_SAFE_NO_PAD rejects
+    // padding, invalid characters and non-canonical trailing bits — the last
+    // one is slightly stricter than the reference, and real keys are
+    // canonical. Curve-point validity belongs to the REALITY runtime, not
+    // to the config schema.
+    let bytes = URL_SAFE_NO_PAD
+        .decode(key)
+        .map_err(|_| shape(&format!("{prefix}.public-key")))?;
+    if bytes.len() != 32 {
+        return Err(shape(&format!("{prefix}.public-key")));
+    }
+    Ok(())
+}
+
+fn check_short_id(value: &str, prefix: &str) -> Result<(), Error> {
+    // Hex-encoded, even length, at most RealityMaxShortIDLen = 8 bytes
+    // (16 hex characters) per the reference.
+    if value.len() > 16
+        || !value.len().is_multiple_of(2)
+        || !value.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(shape(&format!("{prefix}.short-id")));
+    }
+    Ok(())
+}
+
+fn check_xhttp_opts(value: &Value) -> Result<(), Error> {
+    const PREFIX: &str = "proxies[].xhttp-opts";
+    let opts = mapping(value, PREFIX)?;
+    for key in opts.keys() {
+        let known = XHTTP_STRING_FIELDS.contains(&key.as_str())
+            || XHTTP_BOOL_FIELDS.contains(&key.as_str())
+            || XHTTP_INT_FIELDS.contains(&key.as_str())
+            || XHTTP_BLOCK_FIELDS.contains(&key.as_str());
+        if !known {
+            return Err(shape(PREFIX));
+        }
+    }
+    if let Some(mode) = opts.get("mode").filter(|v| !v.is_null()) {
+        let mode = mode
+            .as_str()
+            .ok_or_else(|| shape(&format!("{PREFIX}.mode")))?;
+        // Absent or empty mode means `auto` in the reference.
+        if !mode.is_empty() && !XHTTP_MODES.contains(&mode) {
+            return Err(shape(&format!("{PREFIX}.mode")));
+        }
+    }
+    for field in XHTTP_STRING_FIELDS {
+        optional_string_at(opts, field, PREFIX)?;
+    }
+    for field in XHTTP_BOOL_FIELDS {
+        bool_field_at(opts, field, &format!("{PREFIX}.{field}"))?;
+    }
+    for field in XHTTP_INT_FIELDS {
+        optional_int_at(opts, field, PREFIX)?;
+    }
+    if let Some(headers) = opts.get("headers").filter(|v| !v.is_null()) {
+        check_string_map(headers, &format!("{PREFIX}.headers"))?;
+    }
+    if let Some(reuse) = opts.get("reuse-settings").filter(|v| !v.is_null()) {
+        check_xmux(reuse, &format!("{PREFIX}.reuse-settings"))?;
+    }
+    if let Some(download) = opts.get("download-settings").filter(|v| !v.is_null()) {
+        check_download_settings(download, &format!("{PREFIX}.download-settings"))?;
+    }
+    Ok(())
+}
+
+fn check_xmux(value: &Value, prefix: &str) -> Result<(), Error> {
+    let opts = mapping(value, prefix)?;
+    for key in opts.keys() {
+        if !XMUX_STRING_FIELDS.contains(&key.as_str()) && !XMUX_INT_FIELDS.contains(&key.as_str()) {
+            return Err(shape(prefix));
+        }
+    }
+    for field in XMUX_STRING_FIELDS {
+        optional_string_at(opts, field, prefix)?;
+    }
+    for field in XMUX_INT_FIELDS {
+        optional_int_at(opts, field, prefix)?;
+    }
+    Ok(())
+}
+
+fn check_download_settings(value: &Value, prefix: &str) -> Result<(), Error> {
+    let opts = mapping(value, prefix)?;
+    for key in opts.keys() {
+        let known = DOWNLOAD_STRING_FIELDS.contains(&key.as_str())
+            || DOWNLOAD_BOOL_FIELDS.contains(&key.as_str())
+            || DOWNLOAD_INT_FIELDS.contains(&key.as_str())
+            || DOWNLOAD_SPECIAL_FIELDS.contains(&key.as_str())
+            || DOWNLOAD_NESTED_BLOCKS.contains(&key.as_str());
+        if !known {
+            return Err(shape(prefix));
+        }
+    }
+    for field in DOWNLOAD_STRING_FIELDS {
+        optional_string_at(opts, field, prefix)?;
+    }
+    for field in DOWNLOAD_BOOL_FIELDS {
+        bool_field_at(opts, field, &format!("{prefix}.{field}"))?;
+    }
+    for field in DOWNLOAD_INT_FIELDS {
+        optional_int_at(opts, field, prefix)?;
+    }
+    if let Some(value) = opts.get("client-fingerprint").filter(|v| !v.is_null()) {
+        check_fingerprint(value, &format!("{prefix}.client-fingerprint"))?;
+    }
+    if let Some(alpn) = opts.get("alpn").filter(|v| !v.is_null()) {
+        for item in sequence(alpn, &format!("{prefix}.alpn"))? {
+            nonempty(item, &format!("{prefix}.alpn[]"))?;
+        }
+    }
+    if let Some(headers) = opts.get("headers").filter(|v| !v.is_null()) {
+        check_string_map(headers, &format!("{prefix}.headers"))?;
+    }
+    if let Some(reuse) = opts.get("reuse-settings").filter(|v| !v.is_null()) {
+        check_xmux(reuse, &format!("{prefix}.reuse-settings"))?;
+    }
+    if let Some(reality) = opts.get("reality-opts").filter(|v| !v.is_null()) {
+        check_reality_opts(reality, &format!("{prefix}.reality-opts"))?;
+    }
+    for field in DOWNLOAD_NESTED_BLOCKS {
+        if let Some(block) = opts.get(*field).filter(|v| !v.is_null()) {
+            mapping(block, &format!("{prefix}.{field}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Header-like map: non-empty keys, string values (empty values allowed).
+fn check_string_map(value: &Value, path: &str) -> Result<(), Error> {
+    let map = mapping(value, path)?;
+    for (key, item) in map {
+        if key.trim().is_empty() || !item.is_string() {
+            return Err(shape(path));
+        }
+    }
+    Ok(())
+}
+
+/// Path-aware bool check. Stricter than the reference on `null` (the
+/// reference coerces `null` to `false`), consistent with the crate's other
+/// bool checks: fail-closed.
+fn bool_field_at(map: &Map<String, Value>, field: &str, path: &str) -> Result<(), Error> {
+    if map.get(field).is_some_and(|v| !v.is_boolean()) {
+        return Err(shape(path));
+    }
+    Ok(())
+}
+
+/// Path-aware optional-string check: absent/null is not set, present values
+/// must be strings; the empty string is allowed (reference zero value).
+fn optional_string_at(map: &Map<String, Value>, field: &str, prefix: &str) -> Result<(), Error> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(()),
+        Some(value) if value.is_string() => Ok(()),
+        Some(_) => Err(shape(&format!("{prefix}.{field}"))),
+    }
+}
+
+/// Path-aware optional-integer check. The reference unmarshals these as Go
+/// `int`: a YAML float or a quoted number fails there too.
+fn optional_int_at(map: &Map<String, Value>, field: &str, prefix: &str) -> Result<(), Error> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(()),
+        Some(value) if value.as_i64().is_some() => Ok(()),
+        Some(_) => Err(shape(&format!("{prefix}.{field}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn base(kind: &str) -> Value {
+        let mut map = Map::new();
+        map.insert("name".into(), json!("Example"));
+        map.insert("type".into(), json!(kind));
+        map.insert("server".into(), json!("proxy.example"));
+        map.insert("port".into(), json!(443));
+        if kind == "vless" {
+            map.insert("uuid".into(), json!("00000000-0000-4000-8000-000000000000"));
+        }
+        Value::Object(map)
+    }
+
+    fn with(proxy: &Value, field: &str, value: Value) -> Value {
+        let mut map = proxy.as_object().expect("object").clone();
+        map.insert(field.to_owned(), value);
+        Value::Object(map)
+    }
+
+    fn check(proxy: &Value, kind: &str) -> Result<(), Error> {
+        let map = proxy.as_object().expect("object").clone();
+        check_proxy(&map, kind)
+    }
+
+    fn reality() -> Value {
+        json!({
+            "public-key": TEST_PUBLIC_KEY,
+            "short-id": "6ba85179f3a2b4c5",
+            "support-x25519mlkem768": true,
+        })
+    }
+
+    #[test]
+    fn accepts_minimal_proxies_without_protocol_fields() {
+        for kind in ["vless", "vmess", "trojan", "ss", "socks5", "http"] {
+            assert!(check(&base(kind), kind).is_ok(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn requires_uuid_string_for_vless() {
+        let mut without = base("vless").as_object().expect("object").clone();
+        without.remove("uuid");
+        assert!(matches!(
+            check_proxy(&without, "vless"),
+            Err(Error::Shape(path)) if path == "proxies[].uuid"
+        ));
+        let numeric = with(&base("vless"), "uuid", json!(123));
+        assert!(check(&numeric, "vless").is_err());
+        let null = with(&base("vless"), "uuid", Value::Null);
+        assert!(check(&null, "vless").is_err());
+        // Other protocols are not required to carry `uuid` here.
+        assert!(check(&base("vmess"), "vmess").is_ok());
+    }
+
+    #[test]
+    fn tls_must_be_boolean() {
+        assert!(check(&with(&base("vless"), "tls", json!(true)), "vless").is_ok());
+        assert!(check(&with(&base("vless"), "tls", json!(false)), "vless").is_ok());
+        assert!(check(&with(&base("vless"), "tls", json!("yes")), "vless").is_err());
+        assert!(check(&with(&base("vless"), "tls", Value::Null), "vless").is_err());
+    }
+
+    #[test]
+    fn network_enum_and_placement() {
+        for network in NETWORKS {
+            let proxy = with(&base("vless"), "network", json!(network));
+            assert!(check(&proxy, "vless").is_ok(), "{network}");
+        }
+        // vmess/trojan carry `network` in the reference too.
+        assert!(check(&with(&base("vmess"), "network", json!("ws")), "vmess").is_ok());
+        // Misplacement and wrong values fail closed.
+        assert!(check(&with(&base("ss"), "network", json!("ws")), "ss").is_err());
+        assert!(check(&with(&base("vless"), "network", json!("quic")), "vless").is_err());
+        assert!(check(&with(&base("vless"), "network", json!(123)), "vless").is_err());
+        assert!(check(&with(&base("vless"), "network", Value::Null), "vless").is_ok());
+    }
+
+    #[test]
+    fn flow_is_vision_only_for_vless() {
+        assert!(
+            check(
+                &with(&base("vless"), "flow", json!("xtls-rprx-vision")),
+                "vless"
+            )
+            .is_ok()
+        );
+        assert!(check(&with(&base("vless"), "flow", json!("")), "vless").is_ok());
+        assert!(
+            check(
+                &with(&base("vless"), "flow", json!("xtls-rprx-direct")),
+                "vless"
+            )
+            .is_err()
+        );
+        assert!(check(&with(&base("vless"), "flow", json!(123)), "vless").is_err());
+        assert!(
+            check(
+                &with(&base("vmess"), "flow", json!("xtls-rprx-vision")),
+                "vmess"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn client_fingerprint_enum_is_case_sensitive() {
+        for name in CLIENT_FINGERPRINTS {
+            let proxy = with(&base("vless"), "client-fingerprint", json!(name));
+            assert!(check(&proxy, "vless").is_ok(), "{name}");
+        }
+        assert!(
+            check(
+                &with(&base("vless"), "client-fingerprint", json!("Chrome")),
+                "vless"
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &with(&base("vless"), "client-fingerprint", json!("bogus")),
+                "vless"
+            )
+            .is_err()
+        );
+        // Universal field: valid on other protocols too.
+        assert!(
+            check(
+                &with(&base("socks5"), "client-fingerprint", json!("firefox")),
+                "socks5"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn reality_opts_schema() {
+        let vless = with(&base("vless"), "reality-opts", reality());
+        assert!(check(&vless, "vless").is_ok());
+        // vless/vmess/trojan carry reality-opts in the reference; ss does not.
+        assert!(check(&with(&base("trojan"), "reality-opts", reality()), "trojan").is_ok());
+        assert!(check(&with(&base("ss"), "reality-opts", reality()), "ss").is_err());
+        // Null block is not set; a non-mapping block fails.
+        assert!(check(&with(&base("vless"), "reality-opts", Value::Null), "vless").is_ok());
+        assert!(check(&with(&base("vless"), "reality-opts", json!([])), "vless").is_err());
+    }
+
+    #[test]
+    fn reality_public_key_must_be_raw_url_base64_of_32_bytes() {
+        // The test vector is the base64url encoding of bytes 0..32.
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode((0u8..32).collect::<Vec<u8>>()),
+            TEST_PUBLIC_KEY
+        );
+
+        let cases = [
+            json!(format!("{TEST_PUBLIC_KEY}= ")), // padding/space rejected
+            json!("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh"), // 42 chars -> 31 bytes
+            json!("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh888"), // 45 chars -> 33 bytes
+            json!("not base64!!"),
+            json!(""),
+        ];
+        for key in cases {
+            let proxy = with(&base("vless"), "reality-opts", json!({ "public-key": key }));
+            assert!(check(&proxy, "vless").is_err(), "key {key:?}");
+        }
+        // Missing public-key fails closed (the reference silently disables).
+        let proxy = with(&base("vless"), "reality-opts", json!({ "short-id": "ab" }));
+        assert!(matches!(
+            check(&proxy, "vless"),
+            Err(Error::Shape(path)) if path == "proxies[].reality-opts.public-key"
+        ));
+        // Non-string public-key fails.
+        let proxy = with(&base("vless"), "reality-opts", json!({ "public-key": 123 }));
+        assert!(check(&proxy, "vless").is_err());
+    }
+
+    #[test]
+    fn reality_short_id_is_hex_at_most_8_bytes() {
+        for short_id in ["", "a", "ab", "6ba85179f3a2b4c5", "AABBCCDD"] {
+            let proxy = with(
+                &base("vless"),
+                "reality-opts",
+                json!({ "public-key": TEST_PUBLIC_KEY, "short-id": short_id }),
+            );
+            let expected = short_id.len() <= 16 && short_id.len() % 2 == 0;
+            assert_eq!(
+                check(&proxy, "vless").is_ok(),
+                expected,
+                "short-id {short_id:?}"
+            );
+        }
+        let proxy = with(
+            &base("vless"),
+            "reality-opts",
+            json!({ "public-key": TEST_PUBLIC_KEY, "short-id": "zz" }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(
+            &base("vless"),
+            "reality-opts",
+            json!({ "public-key": TEST_PUBLIC_KEY, "short-id": "6ba85179f3a2b4c50" }),
+        );
+        assert!(check(&proxy, "vless").is_err()); // 17 chars
+    }
+
+    #[test]
+    fn reality_rejects_unknown_keys_and_tls_contradiction() {
+        // Typo'd key: the reference would silently disable REALITY.
+        let proxy = with(
+            &base("vless"),
+            "reality-opts",
+            json!({ "pubic-key": TEST_PUBLIC_KEY }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        // Explicit `tls: false` contradicts REALITY.
+        let proxy = with(
+            &with(&base("vless"), "reality-opts", reality()),
+            "tls",
+            json!(false),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        // Absent tls is fine: REALITY implies TLS.
+        let proxy = with(&base("vless"), "reality-opts", reality());
+        assert!(check(&proxy, "vless").is_ok());
+        // support-x25519mlkem768 must be a bool.
+        let proxy = with(
+            &base("vless"),
+            "reality-opts",
+            json!({ "public-key": TEST_PUBLIC_KEY, "support-x25519mlkem768": "yes" }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+    }
+
+    #[test]
+    fn xhttp_opts_schema_and_placement() {
+        let opts = json!({
+            "mode": "packet-up",
+            "host": "example.org",
+            "path": "/xhttp",
+            "headers": { "Host": "example.org", "X-Custom": "" },
+            "no-grpc-header": true,
+            "max-receive-buffer-per-stream": 1024,
+            "reuse-settings": {
+                "max-concurrency": "4",
+                "h-keep-alive-period": 30,
+            },
+            "download-settings": {
+                "server": "download.example",
+                "port": 8443,
+                "tls": true,
+                "client-fingerprint": "chrome",
+                "alpn": ["h2"],
+                "reality-opts": { "public-key": TEST_PUBLIC_KEY },
+                "ech-opts": {},
+            },
+        });
+        let proxy = with(&base("vless"), "xhttp-opts", opts.clone());
+        assert!(check(&proxy, "vless").is_ok());
+        // vless-only in the reference.
+        assert!(check(&with(&base("vmess"), "xhttp-opts", opts.clone()), "vmess").is_err());
+        // Null block is not set.
+        assert!(check(&with(&base("vless"), "xhttp-opts", Value::Null), "vless").is_ok());
+        assert!(check(&with(&base("vless"), "xhttp-opts", json!("tcp")), "vless").is_err());
+    }
+
+    #[test]
+    fn xhttp_mode_and_unknown_keys() {
+        for mode in ["auto", "packet-up", "stream-up", "stream-one", ""] {
+            let proxy = with(&base("vless"), "xhttp-opts", json!({ "mode": mode }));
+            assert!(check(&proxy, "vless").is_ok(), "mode {mode:?}");
+        }
+        for bad in ["AUTO", "packet", "stream", "auto "] {
+            let proxy = with(&base("vless"), "xhttp-opts", json!({ "mode": bad }));
+            assert!(check(&proxy, "vless").is_err(), "mode {bad:?}");
+        }
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "mode": "auto", "typo-field": 1 }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+    }
+
+    #[test]
+    fn xhttp_headers_and_int_fields() {
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "headers": { "": "empty key" } }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(&base("vless"), "xhttp-opts", json!({ "headers": [] }));
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "max-receive-buffer-per-stream": "1024" }),
+        );
+        assert!(check(&proxy, "vless").is_err()); // string, not int
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "no-grpc-header": "true" }),
+        );
+        assert!(check(&proxy, "vless").is_err()); // string, not bool
+    }
+
+    #[test]
+    fn xmux_and_download_settings_types() {
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "reuse-settings": { "h-keep-alive-period": "30" } }),
+        );
+        assert!(check(&proxy, "vless").is_err()); // string, not int
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "reuse-settings": { "max-conn": "4" } }),
+        );
+        assert!(check(&proxy, "vless").is_err()); // unknown key
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "download-settings": { "port": "443" } }),
+        );
+        assert!(check(&proxy, "vless").is_err()); // string, not int
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "download-settings": { "client-fingerprint": "Chrome" } }),
+        );
+        assert!(check(&proxy, "vless").is_err()); // case-sensitive enum
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "download-settings": { "alpn": ["h2", ""] } }),
+        );
+        assert!(check(&proxy, "vless").is_err()); // empty alpn entry
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "download-settings": { "ech-opts": [] } }),
+        );
+        assert!(check(&proxy, "vless").is_err()); // nested block must map
+    }
+}
