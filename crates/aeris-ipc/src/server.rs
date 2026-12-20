@@ -41,9 +41,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Retry delay when a pipe instance cannot be created or accepted yet.
 const RETRY_DELAY: Duration = Duration::from_millis(20);
 
-/// Grace period for the session writer to drain the queue and deliver any
-/// messages still queued before the I/O is torn down (see [`Session::run`]).
-const WRITER_GRACE: Duration = Duration::from_millis(250);
+/// A write pending this long without completing is treated as stuck (the pipe
+/// buffer is full because the client stopped reading) and is cancelled to
+/// unblock session teardown. A shorter or CPU-starved writer is never
+/// cancelled, so queued messages are always delivered (see [`Session::run`]).
+const STUCK_WRITE: Duration = Duration::from_secs(2);
+
+/// How long a session keeps the pipe instance alive after its writer has
+/// drained, waiting for the client to read the final frames and disconnect.
+/// Closing the instance earlier discards the buffered frames the client has
+/// not read yet (named-pipe semantics): a client descheduled between its
+/// request and its read would otherwise see the connection drop instead of
+/// the server's final message (e.g. `HelloReject`).
+const CLIENT_DISCONNECT_WAIT: Duration = Duration::from_secs(2);
 
 /// Outcome of reserving an in-flight invoke slot.
 enum InvokeSlot {
@@ -229,29 +239,54 @@ impl Session {
     }
 
     fn run(mut self) {
-        let writer = self.spawn_writer();
+        // Tracks whether the writer delivered any frame: a session whose
+        // writer delivered nothing (e.g. a pre-handshake protocol error) has
+        // no buffered data to preserve and skips the disconnect wait below.
+        let wrote_any = Arc::new(AtomicBool::new(false));
+        let writer = self.spawn_writer(Arc::clone(&wrote_any));
         self.read_loop();
         self.queue.close();
-        // The writer drains the queue and delivers any messages still queued
-        // (e.g. a handshake reject produced at the very end of the session).
-        // Give it a grace period to finish before tearing I/O down: tearing
-        // down immediately would cancel or refuse those final writes. A writer
-        // stuck on a full pipe buffer (client stopped reading) does not finish
-        // and is unblocked by cancel_io once the grace period expires.
-        let deadline = Instant::now() + WRITER_GRACE;
-        while !writer.is_finished() && Instant::now() < deadline {
+        // Deterministic drain: with the queue closed the writer delivers every
+        // message still queued (e.g. a handshake reject produced at the very
+        // end of the session) and then exits on its own, so the pipe handle
+        // must not be torn down before that — closing it early disconnects the
+        // client and loses those final messages.
+        //
+        // The writer can only fail to finish by itself when a write is stuck
+        // on a full pipe buffer (the client stopped reading): the overlapped
+        // write waits indefinitely. `write_busy` makes that state observable,
+        // so the escape hatch cancels only a write that stayed pending across
+        // the stuck threshold. A writer merely starved of CPU is never
+        // cancelled and never refuses writes (`request_close` is the writer's
+        // own signal on exit, not a teardown action).
+        let mut stuck_since = Instant::now();
+        while !writer.is_finished() {
+            let now = Instant::now();
+            if self.pipe.write_busy() {
+                if now.duration_since(stuck_since) >= STUCK_WRITE {
+                    self.pipe.cancel_io();
+                    stuck_since = now;
+                }
+            } else {
+                stuck_since = now;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
-        self.pipe.cancel_io();
-        self.pipe.request_close();
         let _ = writer.join();
+        // Keep the instance alive while the client reads the delivered frames:
+        // closing the pipe discards buffered frames, and the client may be
+        // descheduled between its request and its read (observed under load:
+        // the client then saw the connection drop instead of the reject).
+        if wrote_any.load(Ordering::Relaxed) {
+            self.pipe.wait_for_disconnect(CLIENT_DISCONNECT_WAIT);
+        }
         drop(self.pipe);
         if let Some(done_tx) = self.done_tx.take() {
             let _ = done_tx.send(());
         }
     }
 
-    fn spawn_writer(&self) -> JoinHandle<()> {
+    fn spawn_writer(&self, wrote_any: Arc<AtomicBool>) -> JoinHandle<()> {
         let queue = Arc::clone(&self.queue);
         let pipe = Arc::clone(&self.pipe);
         let seq = Arc::clone(&self.seq);
@@ -265,6 +300,7 @@ impl Session {
                     queue.close();
                     break;
                 }
+                wrote_any.store(true, Ordering::Relaxed);
                 // Report dropped bulk events as a control notification.
                 let drops = queue.drain_dropped();
                 if !drops.is_empty() {

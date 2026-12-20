@@ -23,10 +23,12 @@
 use crate::contract::{ErrorCode, IpcError, MAX_FRAME_BYTES};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
     ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
     FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -152,6 +154,15 @@ impl ReadBuffer {
     }
 }
 
+/// Poll slice for [`ServerPipe::wait_for_disconnect`]; keeps the wait
+/// responsive while bounding any single kernel wait.
+const DISCONNECT_WAIT_SLICE: Duration = Duration::from_millis(50);
+
+/// Upper bound for reaping a cancelled read at the `wait_for_disconnect`
+/// deadline; CancelIoEx signals the operation's event promptly, so this is a
+/// safety net rather than an expected wait.
+const DISCONNECT_REAP: Duration = Duration::from_secs(1);
+
 /// A connected or listening server pipe instance (one client connection).
 ///
 /// The handle is opened with `FILE_FLAG_OVERLAPPED`: a pending synchronous
@@ -164,6 +175,10 @@ impl ReadBuffer {
 pub struct ServerPipe {
     handle: HANDLE,
     closed: AtomicBool,
+    /// Set while an overlapped write is pending in the kernel. Lets session
+    /// teardown distinguish a writer stuck on a full pipe buffer from a writer
+    /// merely waiting to be scheduled (see `Session::run`).
+    write_busy: AtomicBool,
     buffer: ReadBuffer,
 }
 
@@ -179,6 +194,11 @@ impl ServerPipe {
     /// Requests cooperative shutdown; new reads/writes fail immediately.
     pub fn request_close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether an overlapped write is currently pending on this handle.
+    pub fn write_busy(&self) -> bool {
+        self.write_busy.load(Ordering::Relaxed)
     }
 
     /// Cancels all pending overlapped operations on the handle. Reads and
@@ -297,12 +317,18 @@ impl ServerPipe {
                 unsafe { CloseHandle(event) };
                 return Err(classify_pipe_error(error).into_io_error());
             }
+            // The write is pending in the kernel; mark it so session teardown
+            // can tell a stuck write (full pipe buffer) from a starved writer.
+            self.write_busy.store(true, Ordering::Relaxed);
             // SAFETY: `event` is a live handle; the wait ends when the write
             // completes or cancel_io aborts it (which signals the event).
             unsafe { WaitForSingleObject(event, u32::MAX) };
             let mut completed: u32 = 0;
             // SAFETY: `overlapped` is the same live value passed to WriteFile.
             let done = unsafe { GetOverlappedResult(self.handle, &overlapped, &mut completed, 0) };
+            // The operation resolved (completed or cancelled); clear the flag
+            // before any exit below so teardown never sees a stale busy state.
+            self.write_busy.store(false, Ordering::Relaxed);
             unsafe { CloseHandle(event) };
             if done == FALSE {
                 return Err(classify_pipe_error(map_last_error()).into_io_error());
@@ -311,6 +337,106 @@ impl ServerPipe {
             unsafe { CloseHandle(event) };
         }
         Ok(())
+    }
+
+    /// Keeps the pipe instance alive until the client disconnects or
+    /// `timeout` expires.
+    ///
+    /// After the session's final frames are written, the client may not have
+    /// read them yet: it can be descheduled between sending its request and
+    /// issuing its read, and closing the pipe instance discards the buffered
+    /// frames (named-pipe semantics). The session therefore waits here before
+    /// the handle is dropped. The wait is a bounded overlapped read: frames
+    /// the client still sends are drained and ignored, and the wait ends as
+    /// soon as the client closes its handle (the read completes with an
+    /// error). The cooperative `closed` flag is deliberately not consulted:
+    /// the writer sets it on exit, and this wait exists precisely to keep the
+    /// handle readable for the client's final reads.
+    pub fn wait_for_disconnect(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                return;
+            }
+            // One bounded overlapped read; the buffer stays locked for the
+            // whole operation because the kernel reads into it until it
+            // completes. A frame only proves the client is alive, so the loop
+            // continues until the deadline; any error outcome ends the wait.
+            let mut buffer = self.buffer.acquire();
+            let mut read: u32 = 0;
+            // SAFETY: unnamed auto-reset event, default security; owned here
+            // and closed on every exit path below.
+            let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+            if event.is_null() {
+                // Cannot observe the client; end the session rather than spin.
+                return;
+            }
+            let mut overlapped = OVERLAPPED {
+                hEvent: event,
+                ..Default::default()
+            };
+            // SAFETY: `handle` is owned by this struct, the buffer is valid
+            // for MAX_FRAME_BYTES bytes, `read` is a valid out-param, and
+            // `overlapped` is a live stack value for the duration of the wait.
+            let ok = unsafe {
+                ReadFile(
+                    self.handle,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    &mut read,
+                    &mut overlapped,
+                )
+            };
+            if ok == FALSE {
+                let error = map_last_error();
+                if error != ERROR_IO_PENDING {
+                    // Immediate failure: the client is gone or the pipe broke.
+                    unsafe { CloseHandle(event) };
+                    return;
+                }
+                // Wait in slices until the deadline so a pending read cannot
+                // outlive the OVERLAPPED storage on the stack.
+                let mut completed = false;
+                while Instant::now() < deadline {
+                    let slice = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(DISCONNECT_WAIT_SLICE);
+                    // SAFETY: `event` is a live handle; the wait ends when the
+                    // read completes or is cancelled below.
+                    let wait = unsafe { WaitForSingleObject(event, slice.as_millis() as u32) };
+                    if wait != WAIT_TIMEOUT {
+                        completed = wait == WAIT_OBJECT_0;
+                        break;
+                    }
+                }
+                if !completed {
+                    // Deadline reached with the read pending: cancel it and
+                    // reap the cancellation signal, so no operation outlives
+                    // `overlapped` when this method returns.
+                    unsafe { CancelIoEx(self.handle, std::ptr::null_mut()) };
+                    // SAFETY: bounded reap of the cancellation; the kernel
+                    // signals the event of an aborted operation.
+                    let _ =
+                        unsafe { WaitForSingleObject(event, DISCONNECT_REAP.as_millis() as u32) };
+                }
+                let mut done: u32 = 0;
+                // SAFETY: `overlapped` is the same live value passed to
+                // ReadFile; the event has been signalled by completion or by
+                // the cancellation above.
+                let result = unsafe { GetOverlappedResult(self.handle, &overlapped, &mut done, 0) };
+                unsafe { CloseHandle(event) };
+                if result == FALSE {
+                    // The read failed or was reaped at the deadline; either
+                    // way the wait is over.
+                    return;
+                }
+                // A frame arrived after the session ended: drain it and keep
+                // waiting for the disconnect until the deadline.
+                continue;
+            }
+            // The read completed synchronously with data: drain the frame and
+            // keep waiting for the disconnect until the deadline.
+        }
     }
 }
 
@@ -402,6 +528,7 @@ pub fn create_server_pipe(
     Ok(ServerPipe {
         handle,
         closed: AtomicBool::new(false),
+        write_busy: AtomicBool::new(false),
         buffer: ReadBuffer(Mutex::new(Vec::new())),
     })
 }

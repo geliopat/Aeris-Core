@@ -53,7 +53,10 @@ impl Default for ClientOptions {
 }
 
 /// Connection attempts before giving up on a not-yet-available endpoint.
-const CONNECT_ATTEMPTS: usize = 10;
+/// The ~3 s window covers a server whose accept thread is still starting or
+/// briefly starved under load (instance creation retries every 20 ms); each
+/// attempt is cheap and the whole window stays bounded.
+const CONNECT_ATTEMPTS: usize = 30;
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// A connected contract v1 client.
