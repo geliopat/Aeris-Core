@@ -6,6 +6,7 @@ version = 4
 name = "aeris-config"
 version = "0.1.0"
 dependencies = [
+ "aeris-store",
  "serde-saphyr",
  "serde_json",
 ]
@@ -25,6 +26,13 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_json",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "aeris-store"
+version = "0.1.0"
+dependencies = [
  "windows-sys 0.101.0",
 ]
 

@@ -83,3 +83,41 @@ Both preserve: original bytes, limits, error format, rule order, and snapshot se
 5. Leading-zero integers resolved as floats instead of octal ints (table above) — fixed by `legacy_octal_numbers`.
 
 Also fixed in stage 2.2: the CONFIGURATION section 2 compatible-syntax subset gained structural checks for `external-controller`, `external-ui`, `secret`, `bind-address`, `global-ua`, `interface-name` (optional strings), `geodata-mode`/`geo-auto-update` (optional booleans), `lan-allowed-ips`/`lan-disallowed-ips` (optional CIDR lists), and `geox-url` (string map). Diagnostics carry field paths only and never echo supplied keys or values. `sniffer` and `listeners` remain unchecked pending their verified nested-shape checks.
+
+## Profile persistence (stage 2.3, D-28 storage boundary, CFG-03)
+
+### Crate split: `aeris-store` vs `aeris-config::persist`
+
+`aeris-config` carries `#![forbid(unsafe_code)]`; raw Win32 persistence calls (`MoveFileExW`, security-descriptor APIs) cannot live there without weakening that guarantee. The persistence primitives therefore live in the new `aeris-store` crate (Windows-only, unsafe confined to `platform.rs` with per-call SAFETY documentation), and `aeris-config::persist` holds the domain logic (profile ids, layout, history, last-good) on top of it. `aeris-config` stays free of unsafe code.
+
+### Layout and atomicity
+
+```text
+<root>/<profile-id>/current.yaml         the current provider file
+<root>/<profile-id>/last-good.yaml       the last confirmed-good snapshot
+<root>/<profile-id>/history/00000N.yaml  bounded archives of replaced files
+```
+
+Every write follows one sequence: a uniquely named temporary file in the target directory (`create_new`, so an unrelated file is never clobbered), full write, `sync_all`, then `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`. Readers see either the old or the new file, never a partial write; on any failure the temporary file is removed and the target is untouched. `FlushFileBuffers` requires a write-access handle — a read-only handle fails with `ERROR_ACCESS_DENIED` (found empirically during development). Directory metadata durability after the rename is not enforced (Windows has no directory `fsync`); the rename itself is atomic on NTFS.
+
+Persistence stores bytes; it does not validate or apply configurations. Callers validate (`ConfigDocument::parse` + `check`) before saving and call `confirm_last_good` only after a configuration is known to work (SPECIFICATION: «валидация перед применением»).
+
+### Bounded history and last-good
+
+Each `save` archives the outgoing `current.yaml` into `history/` with a monotonically increasing `NNNNNN.yaml` index before the atomic replace; archives beyond `MAX_HISTORY_FILES = 5` are deleted oldest-first. The bound is an internal technical choice (D-26); D-28 fixes the location and DACL, not the bound. `confirm_last_good` snapshots the current file; `rollback_to_last_good` archives the bad current into history, restores last-good, and keeps last-good intact.
+
+### Profile ids and path safety
+
+`validate_profile_id` accepts 1..=64 ASCII characters from `[A-Za-z0-9._-]`, rejects leading/trailing dots, any `..` sequence, and Windows reserved device names case-insensitively with or without extension (`CON`, `NUL`, `COM1`, `LPT9`, ... — NTFS resolves `CON.txt` to the console device). The character set excludes separators, `:`, and non-ASCII, so an id can never escape the profiles root or collide with an NTFS stream. `list` ignores foreign or invalid directory names.
+
+### Strict DACL (D-28)
+
+Root, profile, and history directories get the protected DACL `D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)` — no inheritance, full access only for SYSTEM, Administrators, and the object owner (`OW` = S-1-3-4 OWNER RIGHTS). `FA` is the standard full-access mask for file-system objects (the Windows default directory SDDL convention); the generic form `GA` is normalized to `FA` by the security descriptor round trip (verified empirically). Application is fail-closed: `ProfileDir::open` and every directory creation apply the DACL and then verify it via `GetFileSecurityW` + SDDL conversion; any failure yields `PersistError::Storage` and no usable store. The OS, not application code, enforces the boundary.
+
+### Diagnostics
+
+`PersistError` variants (`InvalidId`, `NotFound`, `NoLastGood`, `Storage`) carry no paths, ids, or content; profile bytes are never echoed. Verified by tests.
+
+### Tests
+
+`aeris-store` (7 tests): atomic create/replace with byte preservation and no temporary leftovers, empty content, copy-replace, move semantics, strict DACL round trip through describe, DACL replacement over inherited ACLs, missing-file failure. `aeris-config` persist (11 tests): id validation (accepts/rejects incl. reserved names and traversal), byte-exact round trip, history archiving and bounding with content verification, last-good confirm/rollback, missing profiles, invalid-id rejection on every operation, sorted listing, DACL on root and profile directories, fail-closed open over a file, diagnostic redaction. All tests run inside unique temporary directories and clean up; no real profile data is touched. `open_default` (the real `%LOCALAPPDATA%` root) is deliberately not tested to avoid side effects on the user profile.
