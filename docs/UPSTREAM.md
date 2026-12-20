@@ -1,21 +1,21 @@
 # Эталоны / Upstream references
 
-Начальные зафиксированные ревизии от 2026-11-26, не обязательно последние сегодня. Машиночитаемый источник для мониторинга — [upstream/sources.json](../upstream/sources.json). Лицензии — [UPSTREAM-LICENSES.md](UPSTREAM-LICENSES.md). Для смены утверждённого baseline требуются ревью, тесты и действующее разрешение владельца.
+Baseline обновлён 2026-12-21 до текущего HEAD отслеживаемых ревизий по разрешению владельца (D-29). Машиночитаемый источник для мониторинга — [upstream/sources.json](../upstream/sources.json). Лицензии — [UPSTREAM-LICENSES.md](UPSTREAM-LICENSES.md). Для смены утверждённого baseline требуются ревью, тесты и действующее разрешение владельца.
 
 | Репозиторий | Ревизия | Интервал |
 |---|---|---|
-| [Xray-core](https://github.com/XTLS/Xray-core/tree/b56ffef338c8096c7dbe78eaa76f1cb05a328d6f) | b56ffef338c8096c7dbe78eaa76f1cb05a328d6f | 6h |
-| [FlClashX](https://github.com/pluralplay/FlClashX/tree/a9bbb66f6aec3e47359819c93976148a1d270e23) | a9bbb66f6aec3e47359819c93976148a1d270e23 | 24h |
+| [Xray-core](https://github.com/XTLS/Xray-core/tree/fccb3464779af2369127ffdd6ac3de994586778f) | fccb3464779af2369127ffdd6ac3de994586778f | 6h |
+| [FlClashX](https://github.com/pluralplay/FlClashX/tree/64d0ef0b758f6b466478cd9b38611c569b483133) | 64d0ef0b758f6b466478cd9b38611c569b483133 | 24h |
 | [MIPS](https://github.com/MetaCubeX/mipstack/tree/9a80a07eaeb9404d5bf416288e989ba7f947c899) | 9a80a07eaeb9404d5bf416288e989ba7f947c899 | 24h |
-| [Zapret2](https://github.com/bol-van/zapret2/tree/93fbe9af8110107f44b70dba1ee956a0902f65b6) | 93fbe9af8110107f44b70dba1ee956a0902f65b6 | 6h |
-| [Flowseal](https://github.com/Flowseal/zapret-discord-youtube/tree/ffce9179b2b1f2aeb961f4d17274ada3b6d6bea5) | ffce9179b2b1f2aeb961f4d17274ada3b6d6bea5 | 6h |
-| [zapret2-gui](https://github.com/mqclass/zapret2-gui/tree/8dd17fcbcca405a50f497a6e2346ca263901d775) | 8dd17fcbcca405a50f497a6e2346ca263901d775 | 24h |
+| [Zapret2](https://github.com/bol-van/zapret2/tree/b2be05b5b98474181af719c6b1bffb2fabe987ae) | b2be05b5b98474181af719c6b1bffb2fabe987ae | 6h |
+| [Flowseal](https://github.com/Flowseal/zapret-discord-youtube/tree/25e5ea9d7ac0938bbfbce8e13537cb15f14d227e) | 25e5ea9d7ac0938bbfbce8e13537cb15f14d227e | 6h |
+| [zapret2-gui](https://github.com/mqclass/zapret2-gui/tree/78bc61e720d391601c4fa01f44a4c62ed3126e63) | 78bc61e720d391601c4fa01f44a4c62ed3126e63 | 24h |
 | [uTLS](https://github.com/refraction-networking/utls/tree/360383f893fbe954ff12a701b87295406abbc156) | 360383f893fbe954ff12a701b87295406abbc156 | 24h |
-| [rustls](https://github.com/rustls/rustls/tree/e11f98090bee85e6cb2ca03b11819fd145668795) | e11f98090bee85e6cb2ca03b11819fd145668795 | 24h |
+| [rustls](https://github.com/rustls/rustls/tree/b99155a4332a0fe7da78661da8b1c1a18d4130bb) | b99155a4332a0fe7da78661da8b1c1a18d4130bb | 24h |
 | [Wintun](https://github.com/WireGuard/wintun/tree/ec0a6b98456fe1ba52567bb2add4bbf5f64315a1) | ec0a6b98456fe1ba52567bb2add4bbf5f64315a1 | 24h |
-| [WinDivert](https://github.com/basil00/WinDivert/tree/4f311999b0d93b88f09450bb56ba9cc8cb028d9c) | 4f311999b0d93b88f09450bb56ba9cc8cb028d9c | 24h |
+| [WinDivert](https://github.com/basil00/WinDivert/tree/479a87fda91b815cc978d70f8f4b1acf5b999148) | 479a87fda91b815cc978d70f8f4b1acf5b999148 | 24h |
 
-Mihomo v1.19.34, resolved commit 0455d0d28c4526937380505153e65a843d8612e8, локально заменённый sing-tun v0.4.29 и MIPS pin — проверять через [FlClashX/core/go.mod](https://github.com/pluralplay/FlClashX/blob/a9bbb66f6aec3e47359819c93976148a1d270e23/core/go.mod). Не заменять эталон сборки на vanilla Mihomo. Точный текущий commit каждого транзитивного модуля проверять по исходному go.mod/go.sum/replace.
+Mihomo v1.19.35, resolved commit af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0, sing-tun v0.4.30 (upstream; в baseline-сборке использовался локальный replace на ./third_party/sing-tun), MIPS pin и референсы ML-KEM/uTLS metacubex/mlkem v0.1.0 и metacubex/utls v1.9.0-alpha.1 — проверять через [FlClashX/core/go.mod](https://github.com/pluralplay/FlClashX/blob/64d0ef0b758f6b466478cd9b38611c569b483133/core/go.mod). Не заменять эталон сборки на vanilla Mihomo. Точный текущий commit каждого транзитивного модуля проверять по исходному go.mod/go.sum/replace.
 
 ## Кандидаты на исследование
 
@@ -63,4 +63,4 @@ Remnawave: точную ревизию API/формата HWID и response rules
 
 ## Правила обновления
 
-XHTTP и DPI сохраняют шестичасовой приоритет. Новые кандидаты наблюдаются существующим monitor workflow каждые 24 часа. Исходные интервалы и закреплённые ревизии сохранены. Отчёт отдельно показывает наблюдаемый HEAD, исследованный SHA и baseline или утверждённый SHA реализации. Для регистрации достаточно проверенной ветки. Начальные SHA новых веток записаны по Git refs от 2026-11-28 в `observed_sha`, без переноса в `researched_sha` или `approved_implementation_sha`. Каждый текущий HEAD остаётся в отчёте запуска. Метаданные заголовков коммитов дают направления анализа, а доказанное изменение функций, безопасности, протокола, совместимости, Windows, производительности, архитектуры или зависимостей требует профильного ревью. При переносе фиксировать diff, лицензию, происхождение, совместимость и тесты. Перед сменой baseline получить разрешение владельца. Nightly возможен после действующих проверок. Не сливать автоматически чужой код или считать Rust-порт идентичным без тестов. Подписанные ресурсы допускают отдельное автоматическое обновление после проверки совместимости и прав распространения.
+XHTTP и DPI сохраняют шестичасовой приоритет. Новые кандидаты наблюдаются существующим monitor workflow каждые 24 часа. Исходные интервалы и закреплённые ревизии сохранены. Отчёт отдельно показывает наблюдаемый HEAD, исследованный SHA и baseline или утверждённый SHA реализации. Для регистрации достаточно проверенной ветки. Начальные SHA новых веток записаны по Git refs от 2026-11-28 в `observed_sha`, без переноса в `researched_sha` или `approved_implementation_sha`. Каждый текущий HEAD остаётся в отчёте запуска. Метаданные заголовков коммитов дают направления анализа, а доказанное изменение функций, безопасности, протокола, совместимости, Windows, производительности, архитектуры или зависимостей требует профильного ревью. При переносе фиксировать diff, лицензию, происхождение, совместимость и тесты. Перед сменой baseline получить разрешение владельца; постоянное разрешение на плановое обновление до текущего HEAD зафиксировано в [D-29](DECISIONS.md#d-29--непрерывное-обновление-upstream-baseline) (2026-12-21). Nightly возможен после действующих проверок. Не сливать автоматически чужой код или считать Rust-порт идентичным без тестов. Подписанные ресурсы допускают отдельное автоматическое обновление после проверки совместимости и прав распространения.
