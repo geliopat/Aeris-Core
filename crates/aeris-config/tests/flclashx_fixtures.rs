@@ -84,9 +84,9 @@ fn profile_section_fixture_passes_and_preserves_source() {
         .check()
         .expect("profile-section passes the structural check");
     assert_eq!(doc.original(), PROFILE_SECTION, "original bytes preserved");
-    // `profile` is not structurally checked yet; the count drops when the
-    // section check lands (stage 2 follow-up).
-    assert_eq!(report.unchecked_top_level_fields, 1);
+    // `profile` is structurally checked (store-selected/store-fake-ip booleans),
+    // so no root field is unchecked.
+    assert_eq!(report.unchecked_top_level_fields, 0);
     assert_eq!(report.unchecked_rule_matchers, 0);
     assert_eq!(report.rules_after_match, 0);
 }
@@ -98,11 +98,10 @@ fn lan_controller_fixture_passes_and_preserves_source() {
         .check()
         .expect("lan-controller passes the structural check");
     assert_eq!(doc.original(), LAN_CONTROLLER, "original bytes preserved");
-    // The section 2 root keys that have no structural check yet:
-    // bind-address, external-controller, external-ui, secret,
-    // lan-allowed-ips, lan-disallowed-ips, global-ua, find-process-mode,
-    // geodata-mode, geo-auto-update, geox-url, log-level, sniffer.
-    assert_eq!(report.unchecked_top_level_fields, 13);
+    // The section 2 root keys now have structural checks (controller strings,
+    // secret, LAN CIDR lists, geodata/log enums, geox-url map). Only `sniffer`
+    // remains unchecked pending its verified nested-shape check.
+    assert_eq!(report.unchecked_top_level_fields, 1);
     assert_eq!(report.unchecked_rule_matchers, 0);
     assert_eq!(report.rules_after_match, 0);
 }

@@ -112,6 +112,11 @@ fn decode(text: &str) -> Result<Value, Error> {
     options.reject_unsupported_tags = true;
     options.reject_tagged_field_names = true;
     options.non_finite_float_policy = serde_saphyr::NonFiniteFloatPolicy::Reject;
+    // Scalar resolution parity with the pinned reference (go-yaml v3, see
+    // docs/CONFIG-IMPLEMENTATION.md): booleans only in the YAML 1.2 core
+    // spellings, and leading-zero integers as octal like ParseInt base 0.
+    options.strict_booleans = true;
+    options.legacy_octal_numbers = true;
     options.with_snippet = false;
     serde_saphyr::from_str_with_options(text, options).map_err(|_| Error::Syntax)
 }
@@ -153,6 +158,77 @@ fn enum_field(map: &Map<String, Value>, field: &str, allowed: &[&str]) -> Result
         }
     }
     Ok(())
+}
+
+/// Case-insensitive enum check. The pinned Mihomo unmarshals these enums with
+/// `strings.ToLower` (TunnelMode, LogLevel, FindProcessMode, DNSMode,
+/// FilterMode), so the accepted set is matched without regard to case.
+fn enum_field_ci(map: &Map<String, Value>, field: &str, allowed: &[&str]) -> Result<(), Error> {
+    if let Some(value) = map.get(field) {
+        let value = nonempty(value, field)?;
+        let matched = allowed
+            .iter()
+            .any(|candidate| value.eq_ignore_ascii_case(candidate));
+        if !matched {
+            return Err(shape(field));
+        }
+    }
+    Ok(())
+}
+
+/// Optional plain-string field. Present (and non-null) values must be strings;
+/// the empty string is allowed because the reference defaults several of these
+/// fields to `""`. A null or absent value is treated as not set.
+fn optional_string_field(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(()),
+        Some(value) if value.is_string() => Ok(()),
+        Some(_) => Err(shape(field)),
+    }
+}
+
+/// Optional boolean field. Present (and non-null) values must be booleans;
+/// with `strict_booleans` the reference spellings are already enforced.
+fn optional_bool_field(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(()),
+        Some(value) if value.is_boolean() => Ok(()),
+        Some(_) => Err(shape(field)),
+    }
+}
+
+/// Optional list of IPv4/IPv6 CIDR prefixes. The reference types these as
+/// `[]netip.Prefix`, so a present value must be a list of valid prefixes;
+/// an absent or null value is treated as not set.
+fn optional_cidr_list_field(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(()),
+        Some(value) => {
+            for item in sequence(value, field)? {
+                let text = nonempty(item, field)?;
+                check_ip_prefix(text, field)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Optional mapping of non-empty string keys to non-empty string values, used
+/// for `geox-url`. Absent or null is treated as not set. Diagnostics carry the
+/// field path only, never the supplied keys or values.
+fn optional_string_map_field(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(()),
+        Some(value) => {
+            let inner = mapping(value, field)?;
+            for (key, item) in inner {
+                if key.trim().is_empty() || !item.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err(shape(field));
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn bool_field(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
@@ -334,7 +410,15 @@ impl ConfigDocument {
     pub fn check_with_user_rules(&self, user: Option<&UserRules>) -> Result<CheckReport, Error> {
         let root = &self.parsed;
         let mut report = CheckReport::default();
-        enum_field(root, "mode", &["rule", "global", "direct"])?;
+        // TunnelMode unmarshals case-insensitively in the pinned reference.
+        enum_field_ci(root, "mode", &["rule", "global", "direct"])?;
+        // LogLevel and FindProcessMode are optional and case-insensitive.
+        enum_field_ci(
+            root,
+            "log-level",
+            &["debug", "info", "warning", "error", "silent"],
+        )?;
+        enum_field_ci(root, "find-process-mode", &["always", "off", "strict"])?;
         for field in ["ipv6", "allow-lan"] {
             bool_field(root, field)?;
         }
@@ -349,6 +433,27 @@ impl ConfigDocument {
                 port(value, field, true)?;
             }
         }
+        // CONFIGURATION section 2 compatible-syntax subset. These are optional
+        // in the reference (RawConfig defaults to ""/false/empty), so a present
+        // value is type-checked and an absent or null value is not set. Empty
+        // strings are allowed for the string fields.
+        for field in [
+            "external-controller",
+            "external-ui",
+            "secret",
+            "bind-address",
+            "global-ua",
+            "interface-name",
+        ] {
+            optional_string_field(root, field)?;
+        }
+        for field in ["geodata-mode", "geo-auto-update"] {
+            optional_bool_field(root, field)?;
+        }
+        for field in ["lan-allowed-ips", "lan-disallowed-ips"] {
+            optional_cidr_list_field(root, field)?;
+        }
+        optional_string_map_field(root, "geox-url")?;
         if let Some(value) = root.get("tun") {
             let tun = mapping(value, "tun")?;
             enum_field(tun, "stack", &["system", "rips", "mixed", "auto"])?;
@@ -366,7 +471,14 @@ impl ConfigDocument {
         }
         if let Some(value) = root.get("dns") {
             let dns = mapping(value, "dns")?;
-            enum_field(dns, "enhanced-mode", &["fake-ip", "redir-host", "hybrid"])?;
+            // DNSMode unmarshals case-insensitively; the pinned reference
+            // accepts normal/fake-ip/redir-host (there is no "hybrid").
+            enum_field_ci(dns, "enhanced-mode", &["normal", "fake-ip", "redir-host"])?;
+            enum_field_ci(
+                dns,
+                "fake-ip-filter-mode",
+                &["blacklist", "whitelist", "rule"],
+            )?;
             for field in ["enable", "ipv6", "respect-rules"] {
                 bool_field(dns, field)?;
             }
@@ -380,10 +492,41 @@ impl ConfigDocument {
             ] {
                 string_list(dns, field)?;
             }
+            // fake-ip-range/range6 are CIDR prefixes the reference parses only
+            // when fake-ip mode is active, so their shape is validated then —
+            // the same configured-feature precedent as fallback-filter ipcidr.
+            // An empty string is the reference default and is allowed.
+            let fake_ip_active = dns
+                .get("enhanced-mode")
+                .and_then(Value::as_str)
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("fake-ip"));
+            if fake_ip_active {
+                for field in ["fake-ip-range", "fake-ip-range6"] {
+                    if let Some(value) = dns.get(field).filter(|v| !v.is_null()) {
+                        if value.is_string() {
+                            if let Some(text) = value.as_str().filter(|s| !s.trim().is_empty()) {
+                                check_ip_prefix(text, field)?;
+                            }
+                        } else {
+                            return Err(shape(field));
+                        }
+                    }
+                }
+            }
             check_nameserver_policy(dns)?;
             check_fallback_filter(dns)?;
         }
         check_hosts(root)?;
+        // RawProfile: store-selected and store-fake-ip are optional booleans.
+        // strict_booleans already enforces the reference spellings (go-yaml v3
+        // accepts only true/True/TRUE/false/False/FALSE), so this shape check
+        // only needs to reject non-boolean values. A null profile is not set.
+        if let Some(value) = root.get("profile").filter(|v| !v.is_null()) {
+            let profile = mapping(value, "profile")?;
+            for field in ["store-selected", "store-fake-ip"] {
+                optional_bool_field(profile, field)?;
+            }
+        }
         let providers = provider_names(root, "proxy-providers")?;
         let rule_providers = provider_names(root, "rule-providers")?;
         let mut graph = BTreeMap::<&str, Vec<&str>>::new();
@@ -457,11 +600,25 @@ impl ConfigDocument {
             "mode",
             "ipv6",
             "allow-lan",
+            "log-level",
+            "find-process-mode",
             "port",
             "socks-port",
             "mixed-port",
             "redir-port",
             "tproxy-port",
+            "external-controller",
+            "external-ui",
+            "secret",
+            "bind-address",
+            "global-ua",
+            "interface-name",
+            "geodata-mode",
+            "geo-auto-update",
+            "lan-allowed-ips",
+            "lan-disallowed-ips",
+            "geox-url",
+            "profile",
             "tun",
             "dns",
             "hosts",
