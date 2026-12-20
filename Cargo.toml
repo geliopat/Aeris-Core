@@ -5,6 +5,7 @@ members = [
     "crates/aeris-store",
     "crates/aeris-transport",
     "crates/aeris-tls",
+    "crates/aeris-vless",
     "crates/aeris-ipc",
 ]
 resolver = "3"

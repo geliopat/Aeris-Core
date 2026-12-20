@@ -1,0 +1,18 @@
+[package]
+name = "aeris-vless"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# VLESS header codec (PROTO-01, stage 5). The request/response addons are a
+# protobuf message { Flow: string, Seed: bytes }; prost gives exact protobuf
+# wire compatibility with the Xray reference, which is required for interop
+# with real Xray servers. Apache-2.0, MSRV 1.85.
+prost = "=0.14.6"
+
+[dev-dependencies]
+# Test-only: derive UUID account IDs and build reference vectors. Not a runtime
+# dependency. Apache-2.0 OR MIT, MSRV 1.89.0.
+uuid = { version = "=1.29.3", features = ["v4"] }
