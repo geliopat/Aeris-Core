@@ -221,6 +221,12 @@ impl Transport {
         self.control.pending.close();
     }
 
+    /// Whether the transport is stopped. Used to fail closed when a resource
+    /// was acquired just before shutdown completed.
+    fn stopped(&self) -> bool {
+        *self.control.stop.borrow()
+    }
+
     pub async fn connect_tcp(&self, address: SocketAddr) -> Result<TcpConnection, Error> {
         let permit = self.control.reserve().await?;
         let stream = self
@@ -231,6 +237,12 @@ impl Transport {
                 TcpStream::connect(address),
             )
             .await?;
+        // Fail closed: a transport that stopped while the socket was being
+        // established must not hand out a handle that can never do I/O. The
+        // stream and its capacity permit are released on this path.
+        if self.stopped() {
+            return Err(Error::Cancelled);
+        }
         stream
             .set_nodelay(self.control.settings.tcp_nodelay)
             .map_err(|err| Error::Io(Operation::Connect, err.kind()))?;
@@ -251,6 +263,10 @@ impl Transport {
                 UdpSocket::bind(address),
             )
             .await?;
+        // Fail closed, as in `connect_tcp`.
+        if self.stopped() {
+            return Err(Error::Cancelled);
+        }
         Ok(UdpConnection {
             socket,
             control: Arc::clone(&self.control),
