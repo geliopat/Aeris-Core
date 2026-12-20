@@ -1,7 +1,8 @@
 # Sanitized reference fixture: the complete Mihomo RawDNS section.
 # Shapes verified against the pinned sources (provenance in
 # docs/CONFIG-IMPLEMENTATION.md):
-#   - Mihomo 0455d0d2 config/config.go (RawDNS struct, all 27 YAML keys)
+#   - Mihomo af0c8cd6 (v1.19.35) config/config.go (RawDNS struct, all 28
+#     YAML keys; the 28th key fake-ip-disable-mapping was added in v1.19.35)
 #   - FlClashX a9bbb66f test/models/dns_override_test.dart and
 #     lib/models/clash_config.dart (Dns model, serializer forms)
 # All endpoints use .example domains or documentation ranges
@@ -40,6 +41,7 @@ dns:
   fake-ip-filter:
     - "*.example"
   fake-ip-filter-mode: blacklist
+  fake-ip-disable-mapping: false
   fake-ip-ttl: 1
   default-nameserver:
     - 192.0.2.53

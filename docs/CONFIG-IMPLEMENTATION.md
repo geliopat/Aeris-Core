@@ -42,11 +42,12 @@ Fixtures under `tests/fixtures/flclashx/` are sanitized derivatives of shapes ta
 |---|---|---|
 | FlClashX | `a9bbb66f6aec3e47359819c93976148a1d270e23` | `test/models/dns_override_test.dart` (DNS override shapes, `ProxyProviderOptions` health-check/override), `test/models/config_test.dart` (`ProxyGroup` definition), `lib/models/clash_config.dart` (`Dns`/hosts models), `core/go.mod` (YAML library pin) |
 | Mihomo (FlClashX build) | `0455d0d28c4526937380505153e65a843d8612e8` | `config/config.go` (`RawConfig`, `RawDNS`, `RawProfile`, `RawSniffer`, `RawGeoXUrl`, `RawFallbackFilter`, `parseHosts`), `constant/dns.go` (`DNSMode`/`FilterMode`), `log/level.go`, `tunnel/mode.go`, `component/process/find_process_mode.go`, `listener/config/tunnel.go` |
+| Mihomo (FlClashX build) | `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` (v1.19.35) | `config/config.go` (`RawDNS` 28-key set: adds `fake-ip-disable-mapping` to the stage-2 set; the baseline moved here with D-29) |
 | go-yaml v3 | `go.yaml.in/yaml/v3 v3.0.5` (per the pinned `core/go.mod`) | `resolve.go` (scalar resolution table), `decode.go` (duplicate-key behavior) |
 
 Sanitization: `.example` domains, documentation IP ranges (RFC 5737/6598 and 198.18.0.0/16), placeholder credentials. `listeners` is intentionally absent from the fixtures: its shape was not verified against the pinned sources yet, and it lands with its structural check rather than as a guess.
 
-The fixture tests (`tests/flclashx_fixtures.rs`) prove that these real shapes parse, pass the structural check, and preserve the original bytes, including the complete 27-key `RawDNS` set. They are not evidence of runtime compatibility.
+The fixture tests (`tests/flclashx_fixtures.rs`) prove that these real shapes parse, pass the structural check, and preserve the original bytes, including the complete 28-key `RawDNS` set. The `dns-reference.yaml` fixture tracks the current baseline Mihomo v1.19.35 (`af0c8cd6`), which added `fake-ip-disable-mapping` to the 27-key set pinned at stage 2 (`0455d0d`); the other fixtures keep their stage-2 pins. They are not evidence of runtime compatibility.
 
 ### D-26 parser review: serde-saphyr 2.2.0 vs go-yaml v3
 
