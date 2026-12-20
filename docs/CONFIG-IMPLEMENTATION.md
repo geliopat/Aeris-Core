@@ -31,3 +31,53 @@ User edits submit an ordered in-memory `UserRules` value through `ProfileStore::
 The Windows workspace checks for the merged parser and snapshot changes are recorded in [STATUS.md](STATUS.md).
 
 Текущий ограниченный декодер `serde-saphyr` и его представление YAML являются техническим выбором. Изменение декодирования на этапе 2 по D-26 должно сохранить исходные байты, лимиты, redaction, формат ошибок, порядок правил, безопасное обновление снимка и совместимость закреплённого FlClashX. Прототип проверки `profile` остаётся за пределами main до решения вопроса о написании скаляров.
+
+## Reference fixtures and parser review (stage 2, D-28)
+
+### Provenance
+
+Fixtures under `tests/fixtures/flclashx/` are sanitized derivatives of shapes taken from the pinned references. Fixtures are data, not copied code; no upstream project code was copied.
+
+| Source | Pinned revision | Used for |
+|---|---|---|
+| FlClashX | `a9bbb66f6aec3e47359819c93976148a1d270e23` | `test/models/dns_override_test.dart` (DNS override shapes, `ProxyProviderOptions` health-check/override), `test/models/config_test.dart` (`ProxyGroup` definition), `lib/models/clash_config.dart` (`Dns`/hosts models), `core/go.mod` (YAML library pin) |
+| Mihomo (FlClashX build) | `0455d0d28c4526937380505153e65a843d8612e8` | `config/config.go` (`RawConfig`, `RawDNS`, `RawProfile`, `RawSniffer`, `RawGeoXUrl`, `RawFallbackFilter`, `parseHosts`), `constant/dns.go` (`DNSMode`/`FilterMode`), `log/level.go`, `tunnel/mode.go`, `component/process/find_process_mode.go`, `listener/config/tunnel.go` |
+| go-yaml v3 | `go.yaml.in/yaml/v3 v3.0.5` (per the pinned `core/go.mod`) | `resolve.go` (scalar resolution table), `decode.go` (duplicate-key behavior) |
+
+Sanitization: `.example` domains, documentation IP ranges (RFC 5737/6598 and 198.18.0.0/16), placeholder credentials. `listeners` is intentionally absent from the fixtures: its shape was not verified against the pinned sources yet, and it lands with its structural check rather than as a guess.
+
+The fixture tests (`tests/flclashx_fixtures.rs`) prove that these real shapes parse, pass the structural check, and preserve the original bytes, including the complete 27-key `RawDNS` set. They are not evidence of runtime compatibility.
+
+### D-26 parser review: serde-saphyr 2.2.0 vs go-yaml v3
+
+The configured decoder (bounded budget, unsupported tags rejected, non-finite floats rejected) was probed empirically against the go-yaml v3 resolution table:
+
+| Scalar class | go-yaml v3 (pinned reference) | serde-saphyr 2.2.0 (current config) | Divergence |
+|---|---|---|---|
+| Bool | Only `true/True/TRUE`, `false/False/FALSE` | YAML 1.1 forms accepted too (`yEs`, `yes`, `on`, `y`, `n`, `no`, `off`, `tRue`, `fAlSe`) | **Yes** — false accept on bool fields (e.g. `allow-lan: yes`), false reject on string fields (`external-ui-name: yes`) |
+| Null | ``, `~`, `null`, `Null`, `NULL` | Same (`NuLl` is a string in both) | No |
+| Int with leading zeros | `ParseInt` base 0 → octal (`017` → 15) | Float (`017` → 17.0) | **Yes** (pathological for ports/TTL) |
+| Int with underscores | Stripped (`1_000` → 1000) | Same | No |
+| Int `0x`/`0o`/`0b` | Supported | Same | No |
+| Sexagesimal `1:30` | String | String | No |
+| Timestamps | `!!timestamp` | String | Yes (Mihomo config has no timestamp YAML fields) |
+| `.inf`/`.nan` | Float | Rejected by our `NonFiniteFloatPolicy` | Intentionally stricter (fail-closed); no float fields in Mihomo config |
+| Duplicate keys | Struct: error (`field already set`); map: last wins | Rejected everywhere | Stricter (fail-closed), documented |
+| Tags | Resolved | Rejected (`reject_unsupported_tags`) | Matches the Aeris requirement |
+| Merge `<<` | Expanded | Expanded (`MergeKeyPolicy::Merge` default) | No |
+| Aliases | Supported | Supported within budget | No |
+
+**Verdict (D-26 application)**: keep serde-saphyr 2.2.0. It meets the hard requirements: original byte preservation (the source text is kept separately and never re-serialized), bounded budgets, duplicate-key and unsupported-tag rejection, redaction-safe errors, and merge/alias handling that matches the reference. Two decoder options are required for full scalar parity with the pinned reference; they land in the next stage-2 change together with the `profile` section check (D-28):
+
+1. `strict_booleans = true` — restricts boolean resolution to the YAML 1.2 core spellings, exactly the go-yaml v3 table. This fixes the `profile` scalar class and every bool field in both directions, without touching the shared decoding path for other types.
+2. `legacy_octal_numbers = true` — resolves leading-zero integers as octal, like go-yaml v3 `ParseInt` base 0.
+
+Both preserve: original bytes, limits, error format, rule order, and snapshot semantics.
+
+### Discovered CFG-01 defects (fixed in the next stage-2 change)
+
+1. `dns.enhanced-mode`: the checker accepts `hybrid`, which the pinned reference rejects (`DNSModeMapping` = `normal`/`fake-ip`/`redir-host`), and rejects `normal`, which the reference accepts. The reference is case-insensitive (`UnmarshalText` lowercases); the checker is case-sensitive.
+2. Enum checks generally: the pinned Mihomo unmarshals `mode` (`TunnelMode`), `log-level` (`LogLevel`), `find-process-mode` (`FindProcessMode`), `dns.enhanced-mode` (`DNSMode`), and `dns.fake-ip-filter-mode` (`FilterMode`) case-insensitively (`strings.ToLower`); the checker's `enum_field` is case-sensitive. `log-level` and `find-process-mode` have no structural check yet.
+3. Bool fields accept YAML 1.1 spellings the pinned reference rejects (table above) — fixed by `strict_booleans`.
+4. The `profile` section (`store-selected`, `store-fake-ip`) has no structural check yet.
+5. Leading-zero integers resolve as floats instead of octal ints (table above) — fixed by `legacy_octal_numbers`.

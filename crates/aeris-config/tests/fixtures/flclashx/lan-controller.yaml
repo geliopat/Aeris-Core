@@ -1,0 +1,65 @@
+# Sanitized reference fixture: the CONFIGURATION section 2 compatible-syntax
+# subset for controller, LAN access, ports, geodata, logging and sniffer.
+# Shapes verified against the pinned sources (provenance in
+# docs/CONFIG-IMPLEMENTATION.md):
+#   - Mihomo 0455d0d2 config/config.go (RawConfig, RawSniffer, RawGeoXUrl)
+#   - FlClashX a9bbb66f lib/models/clash_config.dart (PatchClashConfig)
+# `listeners` is intentionally absent: its shape was not verified against the
+# pinned sources yet and lands with its structural check, not as a guess.
+# All endpoints use documentation ranges; the secret is a placeholder.
+mode: rule
+ipv6: true
+allow-lan: true
+port: 7890
+socks-port: 7891
+redir-port: 0
+tproxy-port: 0
+mixed-port: 7892
+bind-address: "*"
+external-controller: "127.0.0.1:9090"
+external-ui: ui
+secret: "fixture-placeholder-not-a-secret"
+lan-allowed-ips:
+  - 192.0.2.0/24
+  - 198.18.0.0/16
+lan-disallowed-ips:
+  - 203.0.113.0/24
+global-ua: quic
+find-process-mode: strict
+geodata-mode: true
+geo-auto-update: true
+geox-url:
+  geoip: "https://geo.example/geoip.dat"
+  mmdb: "https://geo.example/Country.mmdb"
+  asn: "https://geo.example/ASN.mmdb"
+  geosite: "https://geo.example/geosite.dat"
+log-level: info
+sniffer:
+  enable: true
+  override-destination: false
+  sniffing: [http, tls]
+  force-domain:
+    - "*.example"
+  skip-domain:
+    - "router.example"
+  port-whitelist:
+    - "80,443,8080"
+  parse-pure-ip: true
+hosts:
+  "router.example": 192.0.2.1
+  "nas.example":
+    - 192.0.2.2
+    - 198.51.100.2
+proxies:
+  - name: node1
+    type: ss
+    server: node1.example
+    port: 8388
+    cipher: aes-256-gcm
+    password: fixture-placeholder-not-a-secret
+proxy-groups:
+  - name: Example
+    type: select
+    proxies: [node1, DIRECT]
+rules:
+  - MATCH,Example

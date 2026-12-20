@@ -1,0 +1,74 @@
+# Sanitized reference fixture: the complete Mihomo RawDNS section.
+# Shapes verified against the pinned sources (provenance in
+# docs/CONFIG-IMPLEMENTATION.md):
+#   - Mihomo 0455d0d2 config/config.go (RawDNS struct, all 27 YAML keys)
+#   - FlClashX a9bbb66f test/models/dns_override_test.dart and
+#     lib/models/clash_config.dart (Dns model, serializer forms)
+# All endpoints use .example domains or documentation ranges
+# (RFC 5737/6598, 198.18.0.0/16); credentials are placeholders.
+# This fixture is data, not evidence of runtime compatibility.
+mode: rule
+mixed-port: 7890
+dns:
+  enable: true
+  prefer-h3: false
+  ipv6: false
+  ipv6-timeout: 100
+  use-hosts: true
+  use-system-hosts: true
+  respect-rules: false
+  nameserver:
+    - "https://dns.example/dns-query"
+    - "https://dns2.example/dns-query"
+  fallback:
+    - "https://fallback.example/dns-query"
+  fallback-lazy-query: false
+  fallback-filter:
+    geoip: true
+    geoip-code: US
+    ipcidr:
+      - 192.0.2.0/24
+    domain:
+      - "+.example"
+    geosite:
+      - cn
+  listen: ":53"
+  listen-routing-mark: 0
+  enhanced-mode: redir-host
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-range6: ""
+  fake-ip-filter:
+    - "*.example"
+  fake-ip-filter-mode: blacklist
+  fake-ip-ttl: 1
+  default-nameserver:
+    - 192.0.2.53
+    - 198.51.100.53
+  cache-algorithm: lru
+  cache-max-size: 4096
+  nameserver-policy:
+    "geosite:cn":
+      - "https://policy-cn.example/dns-query"
+      - 192.0.2.53
+    "rule-set:private": "https://policy-private.example/dns-query"
+    "+.services.example": 198.51.100.53
+  proxy-server-nameserver:
+    - 192.0.2.53
+  proxy-server-nameserver-policy:
+    "node1.example": "192.0.2.53"
+  direct-nameserver:
+    - 198.51.100.53
+  direct-nameserver-follow-policy: true
+proxies:
+  - name: node1
+    type: ss
+    server: node1.example
+    port: 8388
+    cipher: aes-256-gcm
+    password: fixture-placeholder-not-a-secret
+proxy-groups:
+  - name: Example
+    type: select
+    proxies: [node1, DIRECT]
+rules:
+  - MATCH,Example

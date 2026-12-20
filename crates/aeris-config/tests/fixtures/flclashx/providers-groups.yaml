@@ -1,0 +1,63 @@
+# Sanitized reference fixture: proxy and rule providers with the FlClashX
+# option shapes, and group health/strategy fields as the reference emits them.
+# Shapes verified against the pinned sources (provenance in
+# docs/CONFIG-IMPLEMENTATION.md):
+#   - FlClashX a9bbb66f test/models/dns_override_test.dart (ProxyProviderOptions:
+#     health-check enable/url/timeout/lazy; override additional-prefix/udp/ip-version)
+#   - FlClashX a9bbb66f test/models/config_test.dart (ProxyGroup definition:
+#     url-test url/interval/timeout/lazy/tolerance; load-balance strategy;
+#     select default-selected/hash-key/empty-fallback)
+#   - Mihomo 0455d0d2 config/config.go (RawConfig providers/rules)
+# All endpoints use .example domains; the subscription URL carries no token.
+mode: rule
+mixed-port: 7890
+proxy-providers:
+  provider-sub:
+    type: http
+    url: "https://sub.example/sub.yaml"
+    interval: 86400
+    health-check:
+      enable: true
+      url: "https://healthcheck.example/generate_204"
+      timeout: 3000
+      lazy: false
+    override:
+      additional-prefix: "HK-"
+      udp: false
+      ip-version: ipv4-prefer
+rule-providers:
+  private:
+    type: http
+    behavior: ipcidr
+    url: "https://rules.example/private.yaml"
+    format: yaml
+    interval: 86400
+proxy-groups:
+  - name: Example
+    type: select
+    use:
+      - provider-sub
+    proxies:
+      - DIRECT
+    default-selected: DIRECT
+    hash-key: in-user
+    empty-fallback: DIRECT
+  - name: Auto
+    type: url-test
+    use:
+      - provider-sub
+    url: "https://healthcheck.example/generate_204"
+    interval: 300
+    timeout: 5000
+    lazy: false
+    tolerance: 50
+  - name: Balance
+    type: load-balance
+    use:
+      - provider-sub
+    strategy: round-robin
+rules:
+  - RULE-SET,private,Example
+  - IP-CIDR,192.0.2.0/24,Auto,no-resolve
+  - DOMAIN-SUFFIX,example,Example
+  - MATCH,Balance
