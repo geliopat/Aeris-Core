@@ -1,0 +1,4 @@
+# Synthetic user-rules fixture (sanitized; no real endpoints).
+# The rule references the group defined in basic.yaml, so it validates
+# through the same graph check as provider rules.
+- DOMAIN-SUFFIX,example.org,Москва

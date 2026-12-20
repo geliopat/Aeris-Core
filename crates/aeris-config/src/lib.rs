@@ -832,6 +832,22 @@ impl UserRules {
         Ok(Self { entries })
     }
 
+    /// Reads a user-rules file with the same bounded-read, size-limit, and
+    /// UTF-8 policy as [`ConfigDocument::read`], then parses it. Diagnostics
+    /// never carry the path or content.
+    pub fn read(path: &Path) -> Result<Self, Error> {
+        let file = File::open(path).map_err(|_| Error::Read)?;
+        let mut bytes = Vec::new();
+        file.take((MAX_INPUT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::Read)?;
+        if bytes.len() > MAX_INPUT_BYTES {
+            return Err(Error::TooLarge);
+        }
+        let text = String::from_utf8(bytes).map_err(|_| Error::Encoding)?;
+        Self::parse(&text)
+    }
+
     /// Builds an ordered set, applying the input, decoded-scalar, and event limits.
     /// Disabled rules count toward the limits because the profile retains them for editing.
     pub fn from_entries(entries: Vec<UserRule>) -> Result<Self, Error> {
