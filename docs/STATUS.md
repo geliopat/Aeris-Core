@@ -1,4 +1,48 @@
-# Текущая контрольная точка — 2026-11-27
+# Текущая контрольная точка — 2026-12-20
+
+Изменения и результаты ниже относятся к новым ревизиям относительно исторических снимков далее. Результаты относятся к конкретным проверкам. Статусы требований отдельно учитывают запланированную, отложенную и частично реализованную работу.
+
+## Аудит репозиториев 2026-12-20
+
+Проверены все три репозитория (структура, код, тесты, CI), прочитаны AGENTS.md и канонические документы. Фактическое состояние:
+
+- Ветки `main` чистые; найдены три draft-PR с записью решения D-26 владельца от 2026-11-27 и расширенным read-only мониторингом upstream. Проверены (CI зелёный, локальные тесты инструментов 14/14, `check_docs.py` проходит) и влиты: Aeris-Core `bfa18d4` (PR #10), Aeris `6802f93` (PR #4), Aeris-Resources `642f865` (PR #4).
+- Ежедневный прогон «Rust dependency policy» на main падал (run 50473632153, 2026-12-19): yanked `pin-project-lite 0.2.18` и `serde_core 1.0.229`, а также advisory serde_json RUSTSEC-2026-0649/0650/0659. Исправление: [PR #11](https://github.com/geliopat/Aeris-Core/pull/11), merge `cfae56b` — serde 1.0.230, serde_core 1.0.230, serde_json 1.0.157, pin-project-lite 0.2.19. [Windows Core CI](https://github.com/geliopat/Aeris-Core/actions/runs/50575981295) и [dependency policy](https://github.com/geliopat/Aeris-Core/actions/runs/50575981296) прошли на head `b4d4563`. Локально cargo-deny 0.22.3: advisories/bans/licenses/sources ok.
+- Локальная среда проверена: Rust 1.100.0 (pin toolchain), .NET SDK 11.0.100 (установлен; клиент WinUI 3 собран, 0 ошибок/предупреждений), Python 3.13 (8/8 тестов валидатора ресурсов).
+- `cargo test --workspace` на `cfae56b`: 59 из 61 теста прошли. Два IPv6 loopback-теста упёрлись в локальное ограничение `::1` (connect → WinError 10013), независимо воспроизведённое штатными сокетами Python; эти тесты проходят в Windows Core CI (ограничение задокументировано ранее и не является регрессией кода).
+- CLI-смоук: `aeris config test` на fixture — exit 0; `aeris help/version` — exit 0.
+
+Текущий этап роадмапа подтверждён: между этапами 2 и 3 (структурная конфигурация, снимки и транспорт — фундамент; полная схема, runtime и TLS/протоколы открыты). Ближайшие требования: CFG-01/02/03, DNS-02, CORE-03, IPC-01/02.
+
+## Контракт IPC/API v1 (D-27)
+
+- Контракт спроектирован и закреплён в [IPC-CONTRACT.md](IPC-CONTRACT.md) по указанию владельца от 2026-12-20 (фаза 1); решение [D-27](DECISIONS.md#d-27--контракт-ipcapi-v1). Границы: служба как доверенный вход, DACL-ACL endpoints, capabilities read/operator/admin, handshake-версионирование, MessagePack envelope, ошибки без секретов, вертикальный срез на aeris-config.
+- Скелет `aeris-ipc` (сервер/клиент/mock) и тесты контракта — см. раздел «Проверенные изменения» после прогона; до появления доказательств требование IPC-01 остаётся PARTIAL (проектная часть).
+
+## Проверенные изменения
+
+| Репозиторий / изменение | Ревизия | Подтверждённый результат |
+|---|---|---|
+| Aeris-Core, [PR #10](https://github.com/geliopat/Aeris-Core/pull/10) | merge `bfa18d4`, head `b83c856` | Запись D-26 и мониторинг upstream влиты. CI PR (windows, dependency-policy) зелёный; локально 14/14 тестов инструментов и `check_docs.py` на ветке. |
+| Aeris, [PR #4](https://github.com/geliopat/Aeris/pull/4); Aeris-Resources, [PR #4](https://github.com/geliopat/Aeris-Resources/pull/4) | merge `6802f93` / `642f865` | Инструкции ролей приведены к D-26; CI PR зелёный. |
+| Aeris-Core, [PR #11](https://github.com/geliopat/Aeris-Core/pull/11) | merge `cfae56b`, head `b4d4563` | Lockfile вне yanked-крейтов и advisory serde_json. [Windows CI](https://github.com/geliopat/Aeris-Core/actions/runs/50575981295) и [dependency policy](https://github.com/geliopat/Aeris-Core/actions/runs/50575981296) прошли; локально cargo-deny ok, 59/61 тестов (два IPv6 — локальное ограничение `::1`). |
+
+## Статус требований
+
+| ID | Статус | Основание и оставшееся |
+|---|---|---|
+| IPC-01 | PARTIAL | Проектная часть контракта v1 закреплена (IPC-CONTRACT.md, D-27): native Named Pipes/MessagePack, external JSON, capabilities/events, версионирование. Скелет `aeris-ipc` и mock-клиент добавляются в этом же изменении с тестами; полная реализация (Clash REST/WS, endpoint C, служба) — этап 12. |
+| IPC-02 | PARTIAL | Модель ACL/DACL, capabilities и отдельная авторизация привилегированных действий спроектирована (IPC-CONTRACT.md §1, §4). Реализация службы, токенов внешнего API и DPAPI-хранения — этап 12. |
+
+Остальные строки статуса требований без изменений; см. исторический снимок 2026-11-27 ниже.
+
+## Поставка
+
+Без изменений: списки GitHub Releases пусты, workflow Nightly/Release нет. Стабильный выпуск — только после полного gate TESTING и разрешения владельца.
+
+---
+
+# Исторический снимок — 2026-11-27
 
 Изменения и результаты ниже относятся к новым ревизиям относительно исторического снимка далее. Результаты относятся к конкретным проверкам. Статусы требований отдельно учитывают запланированную, отложенную и частично реализованную работу.
 

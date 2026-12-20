@@ -1,0 +1,230 @@
+# Aeris — контракт IPC/API v1 / IPC/API contract v1
+
+Статус: утверждённый проектный контракт версии 1 (решение D-27, источник — указание владельца от 2026-12-20 и [ARCHITECTURE §7](ARCHITECTURE.md#7-api-и-хранение)). Контракт проектируется рано, чтобы GUI, CLI и служба развивались параллельно (ROADMAP: «Контракты API/IPC проектируются достаточно рано»). Реализация-скелет — crate `aeris-ipc`; полная реализация модулей — этапы 9–13 роадмапа. Ничто в этом документе не является подтверждением работающего кода.
+
+Документ RU-primary; краткое английское изложение — в разделе [English summary](#english-summary).
+
+## 1. Процессы и границы доверия
+
+| Процесс | Имя | Привилегии | Роль |
+|---|---|---|---|
+| GUI | `Aeris.exe` (WinUI 3, `asInvoker`) | пользователь | отображение и команды через IPC; сетевое управление напрямую не выполняет |
+| CLI | `aeris` (обёртка из PATH) | пользователь | команды и диагностика через IPC; не запускает второе ядро |
+| Ядро | `aeris-core.exe` (Rust) | см. режимы | все сетевые модули: config/transport/TLS/protocol/DNS/routing/TUN/DPI |
+| Служба | `AerisCore` (Windows service) | LocalSystem | жизненный цикл ядра, привилегированные операции (драйверы, WFP/Kill Switch, маршруты), клиентский вход |
+
+Режимы запуска ядра:
+
+- **service** — служба `AerisCore` создаёт клиентский endpoint и endpoint управления ядром, запускает `aeris-core.exe` дочерним процессом и контролирует его (watchdog, backoff, safe mode — SYS-01). GUI и CLI подключаются к службе. Служба — единственная точка входа: единый экземпляр ядра, сериализация операций, ACL в одном месте.
+- **standalone** — служба не установлена/не запущена (portable, отладка). `aeris-core.exe` сам размещает клиентский endpoint с DACL текущего пользователя. Привилегированные функции (драйверы, WFP, kill switch) явно сообщаются как недоступные, без скрытого elevation и без молчаливой подмены поведения.
+- **headless** — служба без консольной сессии: клиентский endpoint доступен только SYSTEM/Administrators; GUI в такой сессии не подключается (корректно: нет пользователя).
+
+Границы доверия:
+
+1. GUI/CLI считаются недоверенными клиентами: любой процесс консольного пользователя может подключиться к endpoint A. Поэтому каждое чувствительное действие проверяется на стороне сервера по capabilities и праву Windows-идентичности клиента (impersonation), а не по факту подключения.
+2. Канал служба ↔ ядро (endpoint B) доступен только SYSTEM: компрометация пользовательского процесса не даёт прямого доступа к управлению ядром в обход службы.
+3. Ядро не принимает произвольные команды: только явный список методов контракта (allowlist), без исполнения BAT/CMD/Lua OS-команд, без загрузки стороннего кода.
+4. Служба не доверяет содержимому endpoint A больше, чем endpoint B: пересылка команд в ядро проходит через те же проверки capabilities.
+
+Модель elevation: GUI и CLI не запрашивают elevation. Привилегированные операции (установка драйверов, изменение политики Kill Switch, управление службой) выполняются службой от LocalSystem только после проверки, что клиент-процесс запущен elevated и его токен содержит Administrators (проверка сервером через `ImpersonateNamedPipeClient` → `GetTokenInformation(TokenUser, TokenIntegrityLevel)`). Иначе — ошибка `CapabilityDenied` с понятным сообщением.
+
+## 2. Каналы, имена и версионирование имён
+
+| Endpoint | Имя pipe | Размещает | Клиенты | DACL |
+|---|---|---|---|---|
+| A — клиентский API | `\\.\pipe\aeris.api.v1` | служба (service) или ядро (standalone) | GUI, CLI, mock-клиенты | SYSTEM + Administrators + SID консольной сессии |
+| B — управление ядром | `\\.\pipe\aeris.core.v1` | служба | только `aeris-core.exe` | SYSTEM |
+| C — внешний API | loopback TCP, `127.0.0.1:<порт>` | ядро (этап 12) | внешние панели (Clash REST/WS-совместимый, JSON, token) | только localhost, token; remote по умолчанию off |
+
+Правила:
+
+- Версия контракта включена в имя pipe (`v1`). При переходе на v2 сервер размещает `v2` параллельно, старый endpoint поддерживает время миграции; клиенты выбирают наивысшую общую версию.
+- Один экземпляр endpoint A на режим (служба ИЛИ standalone-ядро). Попытка второго ядра в service-режиме запрещена: служба уже владеет endpoint; standalone-ядро перед созданием endpoint проверяет mutex единственности и имя существующего endpoint, при занятости завершается с диагностикой (не молчаливый fallback).
+- Имена фиксированы; изменения имени — смена контракта.
+
+## 3. Транспорт: Named Pipes (обоснование)
+
+Выбор — двусторонние message-mode Named Pipes (Windows 10 22H2+ supported). Сравнение с альтернативами:
+
+| Вариант | Оценка |
+|---|---|
+| **Named Pipes** | Выбран. Нативный DACL-ACL (граница «pipe недоступен другим пользователям» выполняется ОС, а не кодом); без портов и конфликта с firewall/антивирусами; границы сообщений (один WriteFile = один фрейм) упрощают framing; duplex из коробки; работает без сети; версионируется именем |
+| TCP loopback | порт занимает окно конфликтов и может блокироваться firewall/политиками; ACL только по токену на прикладном уровне; границы сообщений нужно строить вручную; remote-риск |
+| gRPC/HTTP | лишний стек (HTTP/2, TLS для loopback), тяжёлые зависимости, не даёт Windows-ACL на канале |
+| COM/RPC (DCOM/MSRPC) | сложнее версионирование и отладка, тот же DACL, но жёстче контракт |
+| Shared memory (общая память) | только данные, не команды; в контракте ARCHITECTURE §7 — лишь возможная оптимизация при доказанной пользе, не канал управления |
+
+Параметры канала A/B:
+
+- Message mode, `PIPE_ACCESS_DUPLEX`, асинхронный серверный приём (tokio), один обработчик на соединение.
+- Максимальный фрейм: 4 MiB (запрос/ответ/событие). Превышение — разрыв соединения с Diagnostic-записью (не attempt читать «сколько влезло»).
+- Очередь ожидания соединения ограничена (по умолчанию 8); переполнение — отказ с `RateLimited`.
+- Таймаут открытия клиентом: 5 с.
+
+## 4. ACL и аутентификация
+
+Endpoint A (сервер размещает через `CreateNamedPipeW` с `SECURITY_ATTRIBUTES`):
+
+- разрешить: `SYSTEM` (full), `Administrators` (full), SID пользователя активной консольной сессии (получение: `WTSGetActiveConsoleSessionId` → `WTSQueryUserToken` → `OpenProcessToken` → `GetTokenInformation(TokenUser)` → SID; full control);
+- всё остальное — запрет (явный deny-по-умолчанию через отсутствие allow-записей);
+- при смене консольной сессии (логон/логаут) служба перевычисляет DACL и пересоздаёт pipe; открытые сессии клиентов закрываются с событием `session.reset` (клиент переподключается);
+- если консольная сессия недоступна — DACL только SYSTEM/Administrators (headless-поведение, раздел 1).
+
+Endpoint B: DACL только `SYSTEM`. Ядро подключается до получения каких-либо команд; первая команда канала — регистрация worker'а (`core.register`).
+
+Аутентификация на прикладном уровне:
+
+- Локальные клиенты (A): аутентификация — идентичность Windows из ACL + impersonation-проверки для привилегированных методов. Токены в v1 не используются (не нужно хранить секрет, который и так читается тем же пользователем).
+- Внешний API (C, этап 12): token из `external-controller`-настройки; хранение через DPAPI (SYS-03); remote off по умолчанию; token не логируется и не попадает в диагностику/экспорт.
+- Capabilities: `read`, `operator`, `admin`, `custom:<name>` (IPC-01/IPC-02). Сервер выдаёт granted-множество в handshake по политике: локальный консольный клиент получает `read`+`operator`; `admin` — только elevated-клиент с проверенным Administrators-токеном; `custom` — только явно настроенные источники (в v1 не выдаются). Привилегированные действия авторизуются отдельно: повторная impersonation-проверка на вызов, а не на handshake.
+
+## 5. Формат сообщений
+
+Формат native-канала — **MessagePack** (ARCHITECTURE §7: «native Named Pipes с MessagePack, external JSON»). Обоснование против JSON на A/B: компактность и скорость на событийном потоке (traffic ~1 с, соединения, метрики), строгая типизация через serde-схемы, бинарный framing без парсинга текста; JSON остаётся на внешнем API C (совместимость Clash REST/WS, читаемость для панелей). Оба формата описывают одни и те же схемы сущностей, чтобы панели и GUI видели согласованные данные.
+
+Фрейминг: один WriteFile = один MessagePack-фрейм = одно сообщение envelope. Ответы могут идти в любом порядке; порядок событий внутри потока гарантируется `seq`.
+
+### 5.1 Envelope
+
+```text
+Client → Server:
+  Hello   { contract_versions: [u8], client: { kind, version, name? }, capabilities_requested: [string] }
+  Invoke  { correlation_id: u64, method: string, params: Value }
+  Cancel  { correlation_id: u64 }
+  Subscribe   { correlation_id: u64, streams: [string] }
+  Unsubscribe { correlation_id: u64, streams: [string] }
+  Ping    { correlation_id: u64 }
+
+Server → Client:
+  HelloOk     { contract_version: u8, server: { kind, version, core_version, mode, instance_id }, granted_capabilities: [string], streams: [string] }
+  HelloReject { reason: string }            // version_mismatch | policy | busy
+  Result      { correlation_id: u64, ok: bool, result?: Value, error?: Error }
+  Event       { stream: string, seq: u64, payload: Value }
+  Pong        { correlation_id: u64 }
+```
+
+Правила строгости (версионирование схемы):
+
+- Неизвестный вариант envelope или метод вне allowlist → ошибка `Protocol`/`UnknownMethod`, сессия может быть разорвана.
+- Неизвестные **поля внутри структур** игнорируются при чтении (разрешает additive-эволюцию внутри v1); неизвестные поля в `params` метода, требующего строгой схемы, отклоняются.
+- Все схемы типизируются в crate `aeris-ipc` (serde-типы) и являются единственным источником для GUI/CLI/службы; расхождение схем = ошибка компиляции/тестов, а не рантайм-surprise.
+
+### 5.2 Ошибки (единый формат без секретов)
+
+```text
+Error {
+  code: ErrorCode,      // enum, см. ниже
+  message: string,      // человекочитаемо, sanitized
+  retryable: bool
+}
+```
+
+Коды: `Protocol`, `UnknownMethod`, `InvalidParams`, `NotFound`, `Conflict` (например, конфликт поколения снимка — aeris-config), `PermissionDenied` (ACL/идентичность), `CapabilityDenied` (недостаточно capabilities), `ModuleUnavailable` (модуль ещё не реализован или выключен пользователем — честная диагностика, не заглушка), `Timeout`, `Cancelled`, `RateLimited`, `Internal`, `Io`.
+
+Правила redaction (OBS-01, согласованно с диагностикой aeris-config):
+
+- ошибки и события никогда не содержат: токенов, приватных ключей, полных URL подписок, HWID, содержимого YAML/парсера, исходных значений неподтверждённых полей;
+- сообщения ссылаются на пути/имя поля/ID, но не на значения;
+- журнал IPC логирует method, correlation_id, код ошибки — без params.
+
+## 6. Сессия, таймауты, отмена, backpressure, обрыв
+
+- **Handshake** — первое сообщение соединения; любой другой фрейм до `HelloOk`/`HelloReject` — разрыв соединения.
+- **Correlation id**: u64, генерирует клиент в рамках соединения; сервер возвращает его в `Result`/`Pong`. Дубликаты in-flight — ошибка `InvalidParams`.
+- **Таймауты**: клиентский deadline запроса по умолчанию 15 с (для `profile.refresh`/`config.test` — 120 с, сеть/парсинг); серверный execution deadline на класс методов; превышение → `Timeout`, operación отменить. Клиент по timeout не рвёт соединение автоматически, кроме зависшего handshake (5 с).
+- **Отмена**: `Cancel { correlation_id }` отменяет in-flight операцию через CancellationToken ядра; ответ — `Result` с `Cancelled`. После обрыва канала все in-flight запросы сессии отменяются.
+- **Heartbeat**: клиент шлёт `Ping` каждые 15 с; два пропуска → сервер закрывает сессию (`Io`). Сервер не шлёт ping; живость ядра для GUI видна по `Event{stream:"status"}` и heartbeat-статусу в `status.get`.
+- **Backpressure событий**: на клиента — две полосы:
+  - control (сразу, не отбрасываются): `status`, `errors`, `config`, сессийные события; ограничена 64, при переполнении control — разрыв клиента (клиент обязан потреблять);
+  - bulk (отбрасываются старшие): `traffic`, `aggregates`, `connections`; очередь 256 на клиента, при переполнении drop-oldest + инкремент счётчика; счётчик периодически уходит событием `events.dropped` (control). Ядро никогда не блокируется медленным GUI.
+- **Обрыв**: клиент переподключается с exponential backoff 0.5–8 с + jitter, выполняет новый handshake и re-subscribe; серверная сторона освобождает состояние сессии. В v1 нет resume-сессии (документированное ограничение; resume — возможное additive-расширение v1.x). GUI в это время работает offline (UI-SPECIFICATION §5: не зависать, синхронизация после восстановления).
+- **Отказ ядра в service-режиме**: служба детектит по endpoint B, закрывает сессии A событием `core.unavailable`, запускает recovery по SYS-01; GUI показывает статус ядра отдельно от своих ошибок.
+
+**Статус skeleton**: в v1 skeleton форсируются handshake-правило, correlation id (дубликаты in-flight → `InvalidParams`), `Cancel` → `Cancelled`, backpressure двух полос с `events.dropped` и освобождение состояния сессии при обрыве. Не форсируются: клиентские request-deadlines (15/120 с) и серверные execution-deadlines (требуют overlapped I/O; появятся вместе с async-клиентом), heartbeat-проверки и авто-reconnect с backoff (skeleton-клиент синхронный и однопоточный, переподключение — ручное через `connect`). Это ограничения skeleton, не контракта.
+
+## 7. Версионирование, handshake, матрица совместимости
+
+- Контракт v1 версионируется независимо от версий ядра/клиента/службы (SPECIFICATION §8). Поддержка: сервер объявляет список версий в `HelloOk`; клиент предлагает свои в `Hello`.
+- Пересечение пустое → `HelloReject { version_mismatch }`; GUI деградирует: offline-режим + сообщение «требуется обновление» (не падение, не скрытый fallback).
+- Additive-изменения внутри v1 разрешены только как новые поля/методы/события с документированием в этом документе и в `STATUS.md`; семантическое изменение существующего поля = v2.
+- Служба ↔ ядро: ядро в `core.register` передаёт свою контрактную версию; несовместимость → служба не запускает ядро дальше safe-цикла, фиксирует причину (ARCHITECTURE §8), GUI получает диагностику.
+
+Матрица (правила, а не конкретные сборки):
+
+| Пара | Правило |
+|---|---|
+| GUI ↔ служба/ядро | общая контрактная версия; capabilities-разность → GUI отключает недоступные контролы и показывает статус, не падая |
+| CLI ↔ служба/ядро | то же; CLI сообщает версию контракта в выводе `--json` |
+| Служба ↔ ядро | ядро должно поддерживать заявленную службу версию; иначе safe mode + диагностика |
+| Внешний API (C) ↔ панели | отдельная версия external-контракта (этап 12); native v1 на него не влияет |
+
+## 8. Вертикальный срез команд и событий (v1 skeleton)
+
+Методы v1, привязанные к существующему `aeris-config` (ProfileStore) и lifecycle-заготовкам. Методы несуществующих модулей возвращают `ModuleUnavailable` (честный статус), а не имитируют работу.
+
+### 8.1 Lifecycle
+
+| Метод | Params | Result | Cap |
+|---|---|---|---|
+| `core.ping` | — | `{ time_utc }` | read |
+| `status.get` | — | `{ core: {...}, modules: { vpn, dns, dpi, tun: state }, service: {...} }` | read |
+| `core.shutdown` | `{ reason }` | ok | admin |
+
+### 8.2 Конфигурация (связь с aeris-config)
+
+| Метод | Params | Result | Cap |
+|---|---|---|---|
+| `config.test` | `{ yaml }` (inline UTF-8 YAML-строка; файловые пути в skeleton не принимаются) | `{ ok, report }` — структурный отчёт (как `aeris config test`), без исходных значений в ошибках | operator |
+| `config.snapshot.get` | `{ generation? }` | read-only сводка активного снимка (профили, правила, generation) | read |
+| `profile.list` | — | `{ profiles: [{ id, name, kind: local\|subscription, generation, selected }] }` | read |
+| `profile.select` | `{ profile_id, expected_generation }` | `{ generation }` или `Conflict` | operator |
+| `profile.refresh` | `{ profile_id, expected_generation }` | `{ generation }` (обновление кандидата с сохранением пользовательских правил; конфликт/ошибка оставляют рабочий снимок — CFG-03) | operator |
+| `profile.rollback` | `{ profile_id, expected_generation }` | `{ generation }` | operator |
+| `rules.user.list` | — | `{ rules: [{ id, text, enabled, order }] }` | read |
+| `rules.user.add` | `{ rule, expected_generation }` | `{ generation }` | operator |
+| `rules.user.update` | `{ rule_id, text?, enabled?, expected_generation }` | `{ generation }` | operator |
+| `rules.user.move` | `{ rule_id, before_id?, expected_generation }` | `{ generation }` | operator |
+| `rules.user.remove` | `{ rule_id, expected_generation }` | `{ generation }` | operator |
+
+Семантика generation/конфликта наследует `ProfileStore` (aeris-config): устаревший `expected_generation` → `Conflict` с текущим generation в sanitized-детали; пользовательские правила переживают refresh; откат восстанавливает предыдущий снимок под новым generation.
+
+### 8.3 Событийный поток
+
+| Поток | Полоса | Частота | Payload |
+|---|---|---|---|
+| `status` | control | сразу при изменении | состояние ядра/модулей |
+| `errors` | control | сразу | sanitized-ошибки компонентов |
+| `config` | control | сразу при изменении снимка | `{ generation, changed: [...] }` |
+| `traffic` | bulk | ~1 с | `{ up, down }` |
+| `aggregates` | bulk | ~2 с | `{ cpu, ram, dns, dpi }` (заготовки → `ModuleUnavailable`-флаги внутри payload) |
+| `events.dropped` | control | по событию | `{ stream, count }` |
+
+Подписка: `Subscribe/Unsubscribe` c correlation_id; сервер валидирует имена потоков по allowlist; неизвестный поток → `Result{error: NotFound}` (сессия жива).
+
+### 8.4 Mock-клиент
+
+`aeris-ipc` поставляет `mock` — CLI-демо-клиент (`cargo run -p aeris-ipc --bin aeris-ipc-mock`): подключается, проходит handshake, вызывает vertical-slice методы, подписывается на события и печатает поток. Назначение: параллельная разработка GUI (клиент пока не имеет собственного IPC-клиента) и проверка контракта без WinUI. Mock-клиент — часть skeletal-поставки, не заглушка релиза: в релизе он не включается в дистрибутив.
+
+## 9. Безопасность — сводка
+
+- Pipe-каналы недоступны другим пользователям (DACL, раздел 4); «pipe недоступен другим пользователям» выполняется ОС.
+- Секреты не передаются по A/B в v1 (локальные клиенты аутентифицируются идентичностью Windows); external token — DPAPI, не логируется.
+- Allowlist методов; никаких произвольных команд/путей исполнения; `config.test` в skeleton принимает только inline YAML — файловые пути не принимаются вовсе (surface path validation отсутствует; появится с загрузкой конфигов из файлов).
+- Ограничения размера/очередей/скорости против DoS со стороны локального клиента.
+- Impersonation-проверки для admin-операций; kill switch и драйверы — только через службу с подтверждением (этапы 9/11).
+
+## 10. Что остаётся за пределами v1 skeleton
+
+- Endpoint C (Clash REST/WS, external JSON, token) — этап 12 (IPC-01/IPC-02 полностью).
+- Служба `AerisCore` как Windows service, endpoint B, recovery/safe mode — этап 12 (SYS-01). В skeleton реализуются: контракты, сервер/клиент pipes с DACL, вертикальный срез на in-memory ProfileStore, mock-клиент, тесты (loopback, ACL-отказ, обрыв, отмена, конкурентность, handshake версий, backpressure).
+- Реальные модули VPN/DNS/DPI/TUN — этапы 4–11; их методы в контракте возвращают честный `ModuleUnavailable` до реализации.
+
+## English summary
+
+- Trust boundaries: untrusted GUI/CLI (console user), privileged service `AerisCore` (LocalSystem) as the single trusted front door in service mode; core `aeris-core.exe` reachable only via SYSTEM-only pipe B; standalone core hosts the same client contract with explicit "privileged features unavailable" reporting.
+- Transport: message-mode Named Pipes, versioned names (`aeris.api.v1`, `aeris.core.v1`), 4 MiB frame cap, bounded accept queue. ACL enforced by the OS DACL: SYSTEM + Administrators + console-session user SID; re-derived on session change.
+- Wire format: MessagePack envelopes (Hello/Invoke/Cancel/Subscribe/Ping vs HelloOk/HelloReject/Result/Event/Pong) with correlation ids, typed errors without secrets (redaction rules), strict enum/method allowlist, additive-only field evolution within v1.
+- Reliability: client deadlines (15 s default), server execution deadlines, cancellation via correlation id, heartbeat, two event lanes (control immediate, bulk drop-oldest with dropped-counter), exponential-backoff reconnect without session resume in v1, graceful GUI degradation. Deadlines, heartbeat and automatic reconnect are contract design not enforced in the skeleton (see the skeleton status note in §6); cancellation and the two-lane backpressure are enforced.
+- Versioning: independent contract versions, handshake negotiation, empty intersection → `version_mismatch` + offline degradation; GUI↔core↔service compatibility rules table; external Clash REST/WS JSON surface (loopback, token, remote off) is a separate stage-12 contract.
+- v1 vertical slice: lifecycle (`core.ping`, `status.get`, `core.shutdown`), configuration bound to `aeris-config` ProfileStore (generation-conflict semantics, user rules preserved, rollback), event streams (`status`, `errors`, `config`, `traffic`, `aggregates`), unified sanitized error codes.
+- Delivery: `aeris-ipc` crate (server + client + mock), tests for loopback, ACL denial, disconnect, cancellation, concurrency, version handshake, backpressure. Real modules report honest `ModuleUnavailable` until their roadmap stages land.
