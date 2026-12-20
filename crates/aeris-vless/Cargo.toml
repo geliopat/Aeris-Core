@@ -11,8 +11,20 @@ publish.workspace = true
 # wire compatibility with the Xray reference, which is required for interop
 # with real Xray servers. Apache-2.0, MSRV 1.85.
 prost = "=0.14.6"
+# VLESS client orchestration over a TLS channel (stage 5). The client is
+# stream-agnostic: it upgrades any AsyncRead+AsyncWrite stream to TLS and runs
+# the VLESS header exchange. In production the ClientConfig comes from
+# aeris-tls (system trust store); tests inject a config for a local server.
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
 
 [dev-dependencies]
 # Test-only: derive UUID account IDs and build reference vectors. Not a runtime
 # dependency. Apache-2.0 OR MIT, MSRV 1.89.0.
 uuid = { version = "=1.29.3", features = ["v4"] }
+# Local VLESS-over-TLS integration test: a real transport connection and a
+# self-signed server certificate. Not runtime dependencies.
+aeris-transport = { version = "=0.1.0", path = "../aeris-transport" }
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+rcgen = "=0.14.12"

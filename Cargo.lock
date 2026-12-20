@@ -58,7 +58,12 @@ dependencies = [
 name = "aeris-vless"
 version = "0.1.0"
 dependencies = [
+ "aeris-transport",
  "prost",
+ "rcgen",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
  "uuid",
 ]
 

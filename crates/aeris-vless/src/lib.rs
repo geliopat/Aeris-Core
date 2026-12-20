@@ -35,6 +35,8 @@ use std::io;
 
 use prost::Message as _;
 
+pub mod client;
+
 /// VLESS protocol version byte. Only version 0 is defined.
 pub const VERSION: u8 = 0;
 

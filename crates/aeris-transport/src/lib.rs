@@ -7,9 +7,11 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, watch};
@@ -323,6 +325,90 @@ impl TcpConnection {
                 control: &self.control,
             },
         )
+    }
+
+    /// Consume the connection and return a streaming [`AsyncRead`] +
+    /// [`AsyncWrite`] handle for long-lived use (for example a TLS upgrade by a
+    /// protocol layer).
+    ///
+    /// The capacity permit is retained, so the session still counts against the
+    /// transport's socket limit and is released when the handle is dropped.
+    ///
+    /// The per-operation transport I/O deadline is intentionally **not** applied
+    /// to this handle: it is meant for streaming connections, where a fixed
+    /// per-read deadline would wrongly terminate idle-but-valid sessions. The
+    /// transport's shutdown contract is unchanged — shutdown stops new and
+    /// pending operations and owners drop idle handles; an already-active
+    /// streaming handle is released by its owner dropping it, exactly as with
+    /// [`TcpConnection`].
+    #[must_use]
+    pub fn into_stream(self) -> TcpStreamHandle {
+        TcpStreamHandle {
+            stream: self.stream,
+            _permit: self._permit,
+        }
+    }
+}
+
+/// A streaming [`AsyncRead`] + [`AsyncWrite`] view of a transport TCP socket,
+/// produced by [`TcpConnection::into_stream`].
+///
+/// It retains the connection's capacity permit. I/O delegates to the underlying
+/// socket without the transport's per-operation deadline, which is appropriate
+/// for long-lived streaming (TLS, proxy tunnels). See `into_stream` for the
+/// shutdown/lifecycle contract.
+pub struct TcpStreamHandle {
+    stream: TcpStream,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl TcpStreamHandle {
+    /// Local address of the underlying socket.
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> {
+        self.stream
+            .local_addr()
+            .map_err(|err| Error::Io(Operation::Address, err.kind()))
+    }
+
+    /// Peer address of the underlying socket.
+    pub fn peer_addr(&self) -> Result<SocketAddr, Error> {
+        self.stream
+            .peer_addr()
+            .map_err(|err| Error::Io(Operation::Address, err.kind()))
+    }
+}
+
+impl AsyncRead for TcpStreamHandle {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        // `TcpStreamHandle` is Unpin (socket and permit are Unpin), so the
+        // pinned projection is trivial.
+        let this = self.get_mut();
+        Pin::new(&mut this.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TcpStreamHandle {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }
 
