@@ -1,0 +1,610 @@
+//! Contract v1 IPC server (skeleton).
+//!
+//! Threading model, kept deliberately simple and blocking-free of tokio:
+//! - one accept thread per pipe instance; each blocks on `ConnectNamedPipe`,
+//!   spawns a session, and waits for it to finish before recreating the
+//!   instance (so `instance_count` bounds simultaneous clients, and the
+//!   `instance_count`-th + 1 client sees `ERROR_PIPE_BUSY` → `RateLimited`);
+//! - per session: a reader thread (overlapped `ReadFile` loop) and a writer
+//!   thread (overlapped `WriteFile` on the bounded [`EventQueue`]); overlapped
+//!   I/O lets both run concurrently on one handle and makes pending operations
+//!   cancellable during teardown;
+//! - each `Invoke` runs on a short-lived worker thread bounded by
+//!   `max_inflight`, carrying a cancellation token the reader can set via
+//!   `Cancel`.
+//!
+//! The OS enforces the pipe DACL; this module enforces the method allowlist,
+//! capabilities, correlation-id hygiene, in-flight bounds, and the two-lane
+//! event backpressure (contract §4, §6, §8, §9).
+
+use crate::codec;
+use crate::contract::{
+    Capability, ClientKind, ClientMessage, ErrorCode, HelloOk, HelloReject, IpcError,
+    REJECT_VERSION_MISMATCH, RunMode, SUPPORTED_CONTRACT_VERSIONS, ServerIdentity, ServerMessage,
+    is_config_mutating, methods, required_capability, streams,
+};
+use crate::dispatch::{self, DispatchContext};
+use crate::lanes::{EventQueue, Lane, PushOutcome};
+use crate::winpipe::{
+    ReadOutcome, ServerPipe, accept_connection, create_server_pipe, default_api_dacl_sddl,
+    verify_admin_client,
+};
+use aeris_config::ProfileStore;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Retry delay when a pipe instance cannot be created or accepted yet.
+const RETRY_DELAY: Duration = Duration::from_millis(20);
+
+/// A write pending this long without completing is treated as stuck (the pipe
+/// buffer is full because the client stopped reading) and is cancelled to
+/// unblock session teardown. A shorter or CPU-starved writer is never
+/// cancelled, so queued messages are always delivered (see [`Session::run`]).
+const STUCK_WRITE: Duration = Duration::from_secs(2);
+
+/// How long a session keeps the pipe instance alive after its writer has
+/// drained, waiting for the client to read the final frames and disconnect.
+/// Closing the instance earlier discards the buffered frames the client has
+/// not read yet (named-pipe semantics): a client descheduled between its
+/// request and its read would otherwise see the connection drop instead of
+/// the server's final message (e.g. `HelloReject`).
+const CLIENT_DISCONNECT_WAIT: Duration = Duration::from_secs(2);
+
+/// Outcome of reserving an in-flight invoke slot.
+enum InvokeSlot {
+    Ready(Arc<AtomicBool>),
+    Duplicate,
+    RateLimited,
+}
+
+/// Server configuration. Pipe name and DACL default to the contract's
+/// endpoint-A policy; tests override both.
+pub struct ServerOptions {
+    pub pipe_name: String,
+    /// SDDL DACL; `None` uses [`default_api_dacl_sddl`].
+    pub sddl: Option<String>,
+    pub mode: RunMode,
+    /// Simultaneous client connections (bounded accept queue, contract §3).
+    pub instance_count: usize,
+    /// Maximum in-flight invokes per session (contract §6).
+    pub max_inflight: usize,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            pipe_name: r"\\.\pipe\aeris.api.v1".to_owned(),
+            sddl: None,
+            mode: RunMode::Standalone,
+            instance_count: 8,
+            max_inflight: crate::contract::MAX_PENDING_CLIENT_FRAMES,
+        }
+    }
+}
+
+/// Shared across sessions and worker threads.
+struct ServerShared {
+    ctx: DispatchContext,
+    max_inflight: usize,
+}
+
+/// A running IPC server. Dropping it signals shutdown; accept threads stop
+/// taking new connections once their current blocking call returns.
+pub struct IpcServer {
+    shutdown: Arc<AtomicBool>,
+    pipe_name: String,
+    #[allow(dead_code)]
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl IpcServer {
+    /// Starts the server. Validates that the pipe endpoint can be created with
+    /// the given DACL before spawning accept threads.
+    pub fn start(store: Arc<ProfileStore>, options: ServerOptions) -> Result<Self, IpcError> {
+        let sddl = options.sddl.clone().unwrap_or_else(default_api_dacl_sddl);
+        // Validate the endpoint up front so callers get a clear error instead
+        // of silently spinning accept threads.
+        let probe = create_server_pipe(&options.pipe_name, &sddl, 1)?;
+        drop(probe);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let instance_id = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let shared = Arc::new(ServerShared {
+            ctx: DispatchContext {
+                store,
+                mode: options.mode,
+                server_version: env!("CARGO_PKG_VERSION").to_owned(),
+                core_version: env!("CARGO_PKG_VERSION").to_owned(),
+                instance_id,
+                shutdown: Arc::clone(&shutdown),
+            },
+            max_inflight: options.max_inflight,
+        });
+
+        let mut handles = Vec::with_capacity(options.instance_count);
+        for _ in 0..options.instance_count {
+            let name = options.pipe_name.clone();
+            let sddl = sddl.clone();
+            let shared = Arc::clone(&shared);
+            let shutdown = Arc::clone(&shutdown);
+            let max_instances = options.instance_count.max(1) as u32;
+            let handle = std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    accept_loop(name, sddl, max_instances, shared, shutdown);
+                })
+                .map_err(|_| IpcError::new(ErrorCode::Internal, "cannot start accept thread"))?;
+            handles.push(handle);
+        }
+        Ok(Self {
+            shutdown,
+            pipe_name: options.pipe_name,
+            handles,
+        })
+    }
+
+    pub fn pipe_name(&self) -> &str {
+        &self.pipe_name
+    }
+
+    /// Signals a graceful shutdown: no new sessions are accepted.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+}
+
+fn accept_loop(
+    name: String,
+    sddl: String,
+    max_instances: u32,
+    shared: Arc<ServerShared>,
+    shutdown: Arc<AtomicBool>,
+) {
+    while !shutdown.load(Ordering::Relaxed) {
+        let pipe = match create_server_pipe(&name, &sddl, max_instances) {
+            Ok(pipe) => pipe,
+            Err(_) => {
+                std::thread::sleep(RETRY_DELAY);
+                continue;
+            }
+        };
+        if accept_connection(&pipe, &shutdown).is_err() {
+            std::thread::sleep(RETRY_DELAY);
+            continue;
+        }
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let session_pipe = Arc::new(pipe);
+        let session_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                Session::new(session_pipe, session_shared, done_tx).run();
+            });
+        // If the session thread cannot start, the endpoint is broken.
+        if handle.is_err() {
+            continue;
+        }
+        // Wait for the session to fully finish before recreating the instance,
+        // so the same handle is never used by two sessions.
+        let _ = done_rx.recv();
+    }
+}
+
+/// One client connection: reader + writer + per-session state.
+struct Session {
+    pipe: Arc<ServerPipe>,
+    queue: Arc<EventQueue>,
+    shared: Arc<ServerShared>,
+    helloed: bool,
+    granted: Vec<Capability>,
+    subscriptions: Arc<Mutex<HashSet<String>>>,
+    inflight: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    seq: Arc<AtomicU64>,
+    overflowed: bool,
+    done_tx: Option<Sender<()>>,
+}
+
+impl Session {
+    fn new(pipe: Arc<ServerPipe>, shared: Arc<ServerShared>, done_tx: Sender<()>) -> Self {
+        Self {
+            pipe,
+            queue: Arc::new(EventQueue::new()),
+            shared,
+            helloed: false,
+            granted: Vec::new(),
+            subscriptions: Arc::new(Mutex::new(HashSet::new())),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            seq: Arc::new(AtomicU64::new(0)),
+            overflowed: false,
+            done_tx: Some(done_tx),
+        }
+    }
+
+    fn run(mut self) {
+        // Tracks whether the writer delivered any frame: a session whose
+        // writer delivered nothing (e.g. a pre-handshake protocol error) has
+        // no buffered data to preserve and skips the disconnect wait below.
+        let wrote_any = Arc::new(AtomicBool::new(false));
+        let writer = self.spawn_writer(Arc::clone(&wrote_any));
+        self.read_loop();
+        self.queue.close();
+        // Deterministic drain: with the queue closed the writer delivers every
+        // message still queued (e.g. a handshake reject produced at the very
+        // end of the session) and then exits on its own, so the pipe handle
+        // must not be torn down before that — closing it early disconnects the
+        // client and loses those final messages.
+        //
+        // The writer can only fail to finish by itself when a write is stuck
+        // on a full pipe buffer (the client stopped reading): the overlapped
+        // write waits indefinitely. `write_busy` makes that state observable,
+        // so the escape hatch cancels only a write that stayed pending across
+        // the stuck threshold. A writer merely starved of CPU is never
+        // cancelled and never refuses writes (`request_close` is the writer's
+        // own signal on exit, not a teardown action).
+        let mut stuck_since = Instant::now();
+        while !writer.is_finished() {
+            let now = Instant::now();
+            if self.pipe.write_busy() {
+                if now.duration_since(stuck_since) >= STUCK_WRITE {
+                    self.pipe.cancel_io();
+                    stuck_since = now;
+                }
+            } else {
+                stuck_since = now;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = writer.join();
+        // Keep the instance alive while the client reads the delivered frames:
+        // closing the pipe discards buffered frames, and the client may be
+        // descheduled between its request and its read (observed under load:
+        // the client then saw the connection drop instead of the reject).
+        if wrote_any.load(Ordering::Relaxed) {
+            self.pipe.wait_for_disconnect(CLIENT_DISCONNECT_WAIT);
+        }
+        drop(self.pipe);
+        if let Some(done_tx) = self.done_tx.take() {
+            let _ = done_tx.send(());
+        }
+    }
+
+    fn spawn_writer(&self, wrote_any: Arc<AtomicBool>) -> JoinHandle<()> {
+        let queue = Arc::clone(&self.queue);
+        let pipe = Arc::clone(&self.pipe);
+        let seq = Arc::clone(&self.seq);
+        std::thread::spawn(move || {
+            while let Some(message) = queue.pop() {
+                let frame = match codec::encode_frame(&message) {
+                    Ok(frame) => frame,
+                    Err(_) => break,
+                };
+                if pipe.write_frame(&frame).is_err() {
+                    queue.close();
+                    break;
+                }
+                wrote_any.store(true, Ordering::Relaxed);
+                // Report dropped bulk events as a control notification.
+                let drops = queue.drain_dropped();
+                if !drops.is_empty() {
+                    let mut by_stream = serde_json::Map::new();
+                    for (stream, count) in drops {
+                        by_stream.insert(stream, json!(count));
+                    }
+                    let notification = ServerMessage::Event {
+                        stream: streams::EVENTS_DROPPED.to_owned(),
+                        seq: seq.fetch_add(1, Ordering::Relaxed) + 1,
+                        payload: json!({ "drops": by_stream }),
+                    };
+                    if queue.push(Lane::Control, notification) != PushOutcome::Accepted {
+                        break;
+                    }
+                }
+            }
+            pipe.request_close();
+        })
+    }
+
+    fn read_loop(&mut self) {
+        loop {
+            if self.overflowed {
+                break;
+            }
+            match self.pipe.read_frame() {
+                ReadOutcome::Frame(bytes) => {
+                    let message: ClientMessage = match codec::decode_frame(&bytes) {
+                        Ok(message) => message,
+                        Err(error) => {
+                            self.push_result_err(0, error);
+                            break;
+                        }
+                    };
+                    if !self.handle_message(message) {
+                        break;
+                    }
+                }
+                ReadOutcome::Disconnected | ReadOutcome::Closed => break,
+                ReadOutcome::Error(error) => {
+                    self.push_result_err(0, error);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Handles one client message; returns `false` to end the session.
+    fn handle_message(&mut self, message: ClientMessage) -> bool {
+        // Contract §5.1: any frame before the handshake is a protocol error.
+        if !self.helloed && !matches!(message, ClientMessage::Hello { .. }) {
+            return false;
+        }
+        match message {
+            ClientMessage::Hello { hello } => self.handle_hello(hello),
+            ClientMessage::Ping { correlation_id } => {
+                self.push(ServerMessage::Pong { correlation_id }, Lane::Result);
+                true
+            }
+            ClientMessage::Invoke {
+                correlation_id,
+                method,
+                params,
+            } => {
+                self.handle_invoke(correlation_id, &method, &params);
+                true
+            }
+            ClientMessage::Cancel { correlation_id } => {
+                if let Some(token) = self.inflight.lock().expect("inflight").get(&correlation_id) {
+                    token.store(true, Ordering::Relaxed);
+                }
+                true
+            }
+            ClientMessage::Subscribe {
+                correlation_id,
+                streams: requested,
+            } => {
+                self.handle_subscription(correlation_id, &requested, true);
+                true
+            }
+            ClientMessage::Unsubscribe {
+                correlation_id,
+                streams: requested,
+            } => {
+                self.handle_subscription(correlation_id, &requested, false);
+                true
+            }
+        }
+    }
+
+    fn handle_hello(&mut self, hello: crate::contract::HelloParams) -> bool {
+        if self.helloed {
+            self.push_result_err(0, IpcError::new(ErrorCode::Protocol, "duplicate handshake"));
+            return false;
+        }
+        let common = hello
+            .contract_versions
+            .iter()
+            .copied()
+            .filter(|version| SUPPORTED_CONTRACT_VERSIONS.contains(version))
+            .max();
+        let Some(version) = common else {
+            self.push(
+                ServerMessage::HelloReject(HelloReject {
+                    reason: REJECT_VERSION_MISMATCH.to_owned(),
+                }),
+                Lane::Result,
+            );
+            return false;
+        };
+        // Capability policy (contract §4): local clients get read+operator;
+        // admin only after an elevated-identity check; custom never in v1.
+        let mut granted = Vec::new();
+        for capability in &hello.capabilities_requested {
+            match capability {
+                Capability::Read | Capability::Operator => granted.push(capability.clone()),
+                Capability::Admin => {
+                    // SAFETY: `self.pipe.handle()` is the live connected handle
+                    // of this session; verify_admin_client always reverts
+                    // impersonation before returning.
+                    if unsafe { verify_admin_client(self.pipe.handle()) } {
+                        granted.push(capability.clone());
+                    }
+                }
+                Capability::Custom(_) => {}
+            }
+        }
+        self.granted = granted.clone();
+        self.helloed = true;
+        let kind = match self.shared.ctx.mode {
+            RunMode::Service => ClientKind::Service,
+            RunMode::Standalone => ClientKind::Core,
+        };
+        let hello_ok = ServerMessage::HelloOk(HelloOk {
+            contract_version: version,
+            server: ServerIdentity {
+                kind,
+                version: self.shared.ctx.server_version.clone(),
+                core_version: self.shared.ctx.core_version.clone(),
+                mode: self.shared.ctx.mode,
+                instance_id: self.shared.ctx.instance_id.clone(),
+            },
+            granted_capabilities: granted,
+            streams: streams::ALL
+                .iter()
+                .map(|stream| stream.to_string())
+                .collect(),
+        });
+        self.push(hello_ok, Lane::Result);
+        true
+    }
+
+    fn handle_invoke(&mut self, correlation_id: u64, method: &str, params: &Value) {
+        if !methods::ALL.contains(&method) {
+            self.push_result_err(
+                correlation_id,
+                IpcError::new(
+                    ErrorCode::UnknownMethod,
+                    "method is not part of contract v1",
+                ),
+            );
+            return;
+        }
+        let Some(required) = required_capability(method) else {
+            self.push_result_err(
+                correlation_id,
+                IpcError::new(
+                    ErrorCode::UnknownMethod,
+                    "method is not part of contract v1",
+                ),
+            );
+            return;
+        };
+        if !self.granted.contains(&required) {
+            self.push_result_err(
+                correlation_id,
+                IpcError::new(
+                    ErrorCode::CapabilityDenied,
+                    format!("method requires capability '{}'", required.as_str()),
+                ),
+            );
+            return;
+        }
+        let slot = {
+            let mut inflight = self.inflight.lock().expect("inflight");
+            if inflight.contains_key(&correlation_id) {
+                InvokeSlot::Duplicate
+            } else if inflight.len() >= self.shared.max_inflight {
+                InvokeSlot::RateLimited
+            } else {
+                let token = Arc::new(AtomicBool::new(false));
+                inflight.insert(correlation_id, Arc::clone(&token));
+                InvokeSlot::Ready(token)
+            }
+        };
+        let token = match slot {
+            InvokeSlot::Duplicate => {
+                self.push_result_err(
+                    correlation_id,
+                    IpcError::new(
+                        ErrorCode::InvalidParams,
+                        "duplicate correlation_id in flight",
+                    ),
+                );
+                return;
+            }
+            InvokeSlot::RateLimited => {
+                self.push_result_err(
+                    correlation_id,
+                    IpcError::new(ErrorCode::RateLimited, "too many in-flight requests"),
+                );
+                return;
+            }
+            InvokeSlot::Ready(token) => token,
+        };
+
+        let queue = Arc::clone(&self.queue);
+        let inflight = Arc::clone(&self.inflight);
+        let subscriptions = Arc::clone(&self.subscriptions);
+        let seq = Arc::clone(&self.seq);
+        let shared = Arc::clone(&self.shared);
+        let method = method.to_owned();
+        let params = params.clone();
+        std::thread::spawn(move || {
+            let result = if token.load(Ordering::Relaxed) {
+                Err(IpcError::new(ErrorCode::Cancelled, "operation cancelled"))
+            } else {
+                let outcome = dispatch::execute(&shared.ctx, &method, &params, &token);
+                if token.load(Ordering::Relaxed) {
+                    Err(IpcError::new(ErrorCode::Cancelled, "operation cancelled"))
+                } else {
+                    outcome
+                }
+            };
+            inflight.lock().expect("inflight").remove(&correlation_id);
+            let message = match result {
+                Ok(value) => {
+                    // Config-mutating methods bump the generation; notify CONFIG
+                    // subscribers when they are listening. Conditions short-circuit
+                    // left to right, so the subscription lock is taken only when
+                    // needed.
+                    if is_config_mutating(&method)
+                        && let Some(generation) = value.get("generation").and_then(Value::as_u64)
+                        && subscriptions
+                            .lock()
+                            .expect("subscriptions")
+                            .contains(streams::CONFIG)
+                    {
+                        let event = ServerMessage::Event {
+                            stream: streams::CONFIG.to_owned(),
+                            seq: seq.fetch_add(1, Ordering::Relaxed) + 1,
+                            payload: json!({ "generation": generation, "changed": [method] }),
+                        };
+                        let _ = queue.push(Lane::Control, event);
+                    }
+                    ServerMessage::result_ok(correlation_id, value)
+                }
+                Err(error) => ServerMessage::result_err(correlation_id, error),
+            };
+            if queue.push(Lane::Result, message) != PushOutcome::Accepted {
+                queue.close();
+            }
+        });
+    }
+
+    fn handle_subscription(&mut self, correlation_id: u64, requested: &[String], subscribe: bool) {
+        for stream in requested {
+            if !streams::ALL.contains(&stream.as_str()) {
+                self.push_result_err(
+                    correlation_id,
+                    IpcError::new(ErrorCode::NotFound, format!("unknown stream '{stream}'")),
+                );
+                return;
+            }
+        }
+        {
+            let mut subscriptions = self.subscriptions.lock().expect("subscriptions");
+            for stream in requested {
+                if subscribe {
+                    subscriptions.insert(stream.clone());
+                } else {
+                    subscriptions.remove(stream);
+                }
+            }
+        }
+        self.push(
+            ServerMessage::result_ok(correlation_id, json!({})),
+            Lane::Result,
+        );
+    }
+
+    fn push_result_err(&mut self, correlation_id: u64, error: IpcError) {
+        self.push(
+            ServerMessage::result_err(correlation_id, error),
+            Lane::Result,
+        );
+    }
+
+    fn push(&mut self, message: ServerMessage, lane: Lane) {
+        if self.queue.push(lane, message) != PushOutcome::Accepted {
+            // Control/Result saturation: the client is not consuming; close.
+            self.overflowed = true;
+            self.queue.close();
+        }
+    }
+}
