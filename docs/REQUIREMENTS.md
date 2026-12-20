@@ -29,8 +29,8 @@
 | ROUTE-05 | Live connection metrics/control, preserve active route, simulation/conflicts/hits, сохранение первого совпадения при оптимизациях индексации | ARCHITECTURE §5; tests/bench |
 | TUN-01 | System/RIPS/Mixed/Auto, нативный пользовательский Rust-стек RIPS, Mixed TCP System и UDP RIPS. TCP/UDP/ICMP IPv4/v6 и CUBIC/BBR3 по проверкам. Сравнение с MIPS обязательно на этапе 9 | SPECIFICATION §4; real Windows |
 | TUN-02 | Wintun, routes, independent TUN/DPI/core exclusions, WFP Kill Switch off/proxy-only/strict/persistent | ARCHITECTURE §3,5; driver/leak |
-| DPI-01 | Нативный Rust по семантике Zapret2, совместимый Lua API с проверенной изоляцией, независимый standalone, DIRECT-only, явные режимы/исключения, защита от повторного перехвата и петель | ARCHITECTURE §6; original comparison |
-| DPI-02 | Актуальные проверенные стратегии Flowseal на Zapret2, импорт и обновление, original/Ultimate/custom, диагностика, без исполнения BAT/CMD и наследия Zapret1 | ARCHITECTURE §6; fixtures |
+| DPI-01 | Нативный Rust по семантике Zapret2 как полноценный outbound ядра с собственными настройками, аналогичными Zapret2 (D-31), совместимый Lua API с проверенной изоляцией, независимый standalone, DIRECT-only, явные режимы/исключения, защита от повторного перехвата и петель | ARCHITECTURE §6; original comparison |
+| DPI-02 | Полная совместимость с оригинальным Zapret2 и Flowseal по настройкам и Lua/BAT-стратегиям (D-31), актуальные проверенные стратегии Flowseal на Zapret2, импорт и обновление, original/Ultimate/custom, диагностика, без исполнения произвольных BAT/CMD и наследия Zapret1 | ARCHITECTURE §6; fixtures |
 | DPI-03 | Include/exclude/auto lists, user/provider sources, provenance/conflicts, atomic update, exclusions first | ARCHITECTURE §6; tests |
 | DPI-04 | Quick/standard/extended/custom autoselect, history, manual apply default, four HTTPS probes, configurable tests | ARCHITECTURE §6; integration |
 | DPI-05 | Separate network profile, diagnostics, driver/anticheat compatibility without interference, resource updates | ARCHITECTURE §6; real Windows |
