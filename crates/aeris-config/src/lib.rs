@@ -11,6 +11,9 @@ use std::path::Path;
 mod snapshot;
 pub use snapshot::{ConfigSnapshot, ProfileStore, StoreError};
 
+#[cfg(windows)]
+pub mod persist;
+
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DECODED_SCALAR_BYTES: usize = 32 * 1024 * 1024;
 const GLOBAL_GROUP_NAME: &str = "GLOBAL";
