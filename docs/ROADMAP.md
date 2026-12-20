@@ -13,7 +13,7 @@
 | 7 | DNS/Fake-IP/sniffer | Policy/bootstrapping, leak tests, кэш/IPv6 |
 | 8 | Routing/groups/providers | Первое совпадение, selectors/health/balance, GeoData и reload |
 | 9 | TUN System/RIPS/Mixed/Auto | Обязательное сравнение MIPS и подходящих альтернатив для нативного RIPS, реальные Windows, маршруты, драйвер, congestion tests |
-| 10 | Rust DPI по семантике Zapret2, Flowseal на Zapret2 | Проверка перехода и ревизий эталонов. Совместимые Lua, стратегии, импорт, обновление, списки, автоподбор, диагностика и WinDivert |
+| 10 | Rust DPI по семантике Zapret2 как полноценный outbound (D-31), Flowseal на Zapret2 | Проверка перехода и ревизий эталонов. Полная совместимость по настройкам и Lua/BAT-стратегиям. Совместимые Lua, стратегии, импорт, обновление, списки, автоподбор, диагностика и WinDivert |
 | 11 | Интеграция VPN/DNS/DPI | DIRECT-only, независимые циклы, Kill Switch, сон/смена сети |
 | 12 | API/IPC/служба/CLI | API compatibility, ACL, standalone pwsh из любой директории |
 | 13 | WinUI 3 | Оба утверждённых макета, все страницы, perf/accessibility |
