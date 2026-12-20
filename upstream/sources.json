@@ -2,7 +2,7 @@
   {
     "repository": "XTLS/Xray-core",
     "ref": "main",
-    "baseline": "b56ffef338c8096c7dbe78eaa76f1cb05a328d6f",
+    "baseline": "fccb3464779af2369127ffdd6ac3de994586778f",
     "interval_hours": 6,
     "purpose": "XHTTP, XUDP, REALITY, Vision",
     "license_metadata": "MPL-2.0"
@@ -10,7 +10,7 @@
   {
     "repository": "pluralplay/FlClashX",
     "ref": "main",
-    "baseline": "a9bbb66f6aec3e47359819c93976148a1d270e23",
+    "baseline": "64d0ef0b758f6b466478cd9b38611c569b483133",
     "interval_hours": 24,
     "purpose": "Authoritative Mihomo assembly / UI reference",
     "license_metadata": "GPL-3.0"
@@ -26,7 +26,7 @@
   {
     "repository": "bol-van/zapret2",
     "ref": "master",
-    "baseline": "93fbe9af8110107f44b70dba1ee956a0902f65b6",
+    "baseline": "b2be05b5b98474181af719c6b1bffb2fabe987ae",
     "interval_hours": 6,
     "purpose": "DPI and Lua semantics",
     "license_metadata": "unverified"
@@ -34,7 +34,7 @@
   {
     "repository": "Flowseal/zapret-discord-youtube",
     "ref": "main",
-    "baseline": "ffce9179b2b1f2aeb961f4d17274ada3b6d6bea5",
+    "baseline": "25e5ea9d7ac0938bbfbce8e13537cb15f14d227e",
     "interval_hours": 6,
     "purpose": "Strategy/list reference",
     "license_metadata": "NOASSERTION"
@@ -42,7 +42,7 @@
   {
     "repository": "mqclass/zapret2-gui",
     "ref": "main",
-    "baseline": "8dd17fcbcca405a50f497a6e2346ca263901d775",
+    "baseline": "78bc61e720d391601c4fa01f44a4c62ed3126e63",
     "interval_hours": 24,
     "purpose": "Strategy catalog",
     "license_metadata": "MIT"
@@ -58,7 +58,7 @@
   {
     "repository": "rustls/rustls",
     "ref": "main",
-    "baseline": "e11f98090bee85e6cb2ca03b11819fd145668795",
+    "baseline": "b99155a4332a0fe7da78661da8b1c1a18d4130bb",
     "interval_hours": 24,
     "purpose": "TLS library",
     "license_metadata": "NOASSERTION"
@@ -74,7 +74,7 @@
   {
     "repository": "basil00/WinDivert",
     "ref": "master",
-    "baseline": "4f311999b0d93b88f09450bb56ba9cc8cb028d9c",
+    "baseline": "479a87fda91b815cc978d70f8f4b1acf5b999148",
     "interval_hours": 24,
     "purpose": "Driver",
     "license_metadata": "NOASSERTION"
@@ -125,8 +125,8 @@
     "role": "comparative client and integration reference",
     "roadmap_stages": [2, 3, 7, 8, 9, 12, 13, 14, 15],
     "applicability": "Client integration, subscriptions and Windows behavior",
-    "observed_sha": "deba70d80d2af509171f9c6465de9d14719f0399",
-    "observed_on": "2026-11-28",
+    "observed_sha": "d488ab617865816df06690b39a98f5a14c9b7f46",
+    "observed_on": "2026-12-21",
     "researched_sha": null,
     "approved_implementation_sha": null,
     "license_metadata": "unverified",
@@ -143,8 +143,8 @@
     "role": "comparative reference",
     "roadmap_stages": [2, 3, 4, 5, 6, 7, 8, 9],
     "applicability": "Architecture, protocols, transport, DNS, routing and TUN",
-    "observed_sha": "b1f703880b5daa95eb226389e3e1582b8729649a",
-    "observed_on": "2026-11-28",
+    "observed_sha": "07f2781e4db7a7ff58a638453bea7c26b3baf9b2",
+    "observed_on": "2026-12-21",
     "researched_sha": null,
     "approved_implementation_sha": null,
     "license_metadata": "unverified",
@@ -161,8 +161,8 @@
     "role": "comparative reference",
     "roadmap_stages": [3, 4, 5, 6, 7, 9],
     "applicability": "Embedded architecture, transports, protocols, DNS and network stacks",
-    "observed_sha": "cf5274931897e6df47fe286bc12286a4505571f6",
-    "observed_on": "2026-11-28",
+    "observed_sha": "dbbd2dbae5ac9cb10d06e13d702454ccf9398ffd",
+    "observed_on": "2026-12-21",
     "researched_sha": null,
     "approved_implementation_sha": null,
     "license_metadata": "unverified",
@@ -179,8 +179,8 @@
     "role": "comparative reference",
     "roadmap_stages": [2, 3, 4, 5, 6, 7, 8, 9],
     "applicability": "Configuration, transport, protocols, routing and network stacks",
-    "observed_sha": "1c6ef0ad419c7f8a0ba923df77de2ff98b684bf3",
-    "observed_on": "2026-11-28",
+    "observed_sha": "cb5c59eb32af1d69331f9c771d2bb07e692960ac",
+    "observed_on": "2026-12-21",
     "researched_sha": null,
     "approved_implementation_sha": null,
     "license_metadata": "unverified",
@@ -197,8 +197,8 @@
     "role": "comparative reference",
     "roadmap_stages": [3, 4, 5, 6, 9],
     "applicability": "Transports, protocols and specialized networking",
-    "observed_sha": "f572011641eb21ce82b57c1d601e4bde62d96143",
-    "observed_on": "2026-11-28",
+    "observed_sha": "9171fb82d89cd9f5c34a7dfd0a3b5dc45157de87",
+    "observed_on": "2026-12-21",
     "researched_sha": null,
     "approved_implementation_sha": null,
     "license_metadata": "unverified",
