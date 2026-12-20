@@ -482,6 +482,10 @@ impl ConfigDocument {
                 "fake-ip-filter-mode",
                 &["blacklist", "whitelist", "rule"],
             )?;
+            // Mihomo v1.19.35 (af0c8cd6) added RawDNS.FakeIPDisableMapping,
+            // a plain bool: an absent value means false, so only a present
+            // non-null value is type-checked.
+            optional_bool_field(dns, "fake-ip-disable-mapping")?;
             for field in ["enable", "ipv6", "respect-rules"] {
                 bool_field(dns, field)?;
             }

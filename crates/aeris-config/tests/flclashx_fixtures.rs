@@ -29,9 +29,10 @@ fn dns_reference_fixture_passes_and_preserves_source() {
 
 #[test]
 fn dns_reference_fixture_covers_the_pinned_rawdns_key_set() {
-    // The DNS section YAML keys of Mihomo 0455d0d2 config/config.go
-    // (RawDNS struct, all 27). The fixture must cover the complete reference
-    // set; a new upstream key extends the fixture and this list together.
+    // The DNS section YAML keys of Mihomo af0c8cd6 (v1.19.35)
+    // config/config.go (RawDNS struct, all 28). The fixture must cover the
+    // complete reference set; a new upstream key extends the fixture and
+    // this list together.
     const PINNED_RAW_DNS_KEYS: &[&str] = &[
         "enable",
         "prefer-h3",
@@ -51,6 +52,7 @@ fn dns_reference_fixture_covers_the_pinned_rawdns_key_set() {
         "fake-ip-range6",
         "fake-ip-filter",
         "fake-ip-filter-mode",
+        "fake-ip-disable-mapping",
         "fake-ip-ttl",
         "default-nameserver",
         "cache-algorithm",

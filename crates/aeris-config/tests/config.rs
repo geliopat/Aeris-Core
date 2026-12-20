@@ -712,6 +712,21 @@ fn fake_ip_filter_mode_enum() {
 }
 
 #[test]
+fn fake_ip_disable_mapping_is_an_optional_bool() {
+    // Mihomo v1.19.35 (af0c8cd6) RawDNS.FakeIPDisableMapping is a plain
+    // bool: absent means false, and a present value must be a boolean.
+    for value in ["true", "false"] {
+        let source = format!("mode: rule\ndns:\n  fake-ip-disable-mapping: {value}\n");
+        assert!(parse(&source).check().is_ok(), "accepted {value}");
+    }
+    assert!(
+        parse("mode: rule\ndns:\n  fake-ip-disable-mapping: sometimes\n")
+            .check()
+            .is_err()
+    );
+}
+
+#[test]
 fn fake_ip_range_validated_only_in_fake_ip_mode() {
     // In fake-ip mode the reference parses fake-ip-range as a CIDR prefix.
     assert!(
