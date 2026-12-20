@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/aeris-core", "crates/aeris-config", "crates/aeris-transport"]
+members = ["crates/aeris-core", "crates/aeris-config", "crates/aeris-transport", "crates/aeris-ipc"]
 resolver = "3"
 
 [workspace.package]
