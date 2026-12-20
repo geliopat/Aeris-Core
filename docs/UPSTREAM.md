@@ -4,7 +4,7 @@ Baseline обновлён 2026-12-21 до текущего HEAD отслежив
 
 | Репозиторий | Ревизия | Интервал |
 |---|---|---|
-| [Xray-core](https://github.com/XTLS/Xray-core/tree/fccb3464779af2369127ffdd6ac3de994586778f) | fccb3464779af2369127ffdd6ac3de994586778f | 6h |
+| [Xray-core](https://github.com/XTLS/Xray-core/tree/0176bef69ce41e55d60c943dc6e3e4c0269a69a2) | 0176bef69ce41e55d60c943dc6e3e4c0269a69a2 | 6h |
 | [FlClashX](https://github.com/pluralplay/FlClashX/tree/64d0ef0b758f6b466478cd9b38611c569b483133) | 64d0ef0b758f6b466478cd9b38611c569b483133 | 24h |
 | [MIPS](https://github.com/MetaCubeX/mipstack/tree/9a80a07eaeb9404d5bf416288e989ba7f947c899) | 9a80a07eaeb9404d5bf416288e989ba7f947c899 | 24h |
 | [Zapret2](https://github.com/bol-van/zapret2/tree/b2be05b5b98474181af719c6b1bffb2fabe987ae) | b2be05b5b98474181af719c6b1bffb2fabe987ae | 6h |
@@ -64,3 +64,15 @@ Remnawave: точную ревизию API/формата HWID и response rules
 ## Правила обновления
 
 XHTTP и DPI сохраняют шестичасовой приоритет. Новые кандидаты наблюдаются существующим monitor workflow каждые 24 часа. Исходные интервалы и закреплённые ревизии сохранены. Отчёт отдельно показывает наблюдаемый HEAD, исследованный SHA и baseline или утверждённый SHA реализации. Для регистрации достаточно проверенной ветки. Начальные SHA новых веток записаны по Git refs от 2026-11-28 в `observed_sha`, без переноса в `researched_sha` или `approved_implementation_sha`. Каждый текущий HEAD остаётся в отчёте запуска. Метаданные заголовков коммитов дают направления анализа, а доказанное изменение функций, безопасности, протокола, совместимости, Windows, производительности, архитектуры или зависимостей требует профильного ревью. При переносе фиксировать diff, лицензию, происхождение, совместимость и тесты. Перед сменой baseline получить разрешение владельца; постоянное разрешение на плановое обновление до текущего HEAD зафиксировано в [D-29](DECISIONS.md#d-29--непрерывное-обновление-upstream-baseline) (2026-12-21). Nightly возможен после действующих проверок. Не сливать автоматически чужой код или считать Rust-порт идентичным без тестов. Подписанные ресурсы допускают отдельное автоматическое обновление после проверки совместимости и прав распространения.
+
+## Журнал обновлений baseline
+
+### Xray-core `fccb346` → `0176bef` (2026-12-21, D-29)
+
+Плановое обновление до текущего HEAD по постоянному разрешению D-29 (-before начала этапа 5 / PROTO-01). Дельта: 3 коммита (`fccb346..0176bef`, diverged +3/-1), 37 файлов. Затронуты зоны, прямо относящиеся к PROTO-01:
+
+- **`881d5ab`** — uTLS/REALITY: отключён `DynamicRecordSizing`; применён Chrome 30s handshake timeout; всегда suppress CloseNotify для uTLS. Изменены `transport/internet/reality/{reality.go (+13/-19), config.go (+3/-2)}`. Влияет на поведение REALITY-handshake, которое будет研究的 для PROTO-01.
+- **`58d5fcd`** — XHTTP/2 client: переход на кастомную библиотеку `common/http2` (новый vendored http2, ~10k строк: `frame.go`, `transport.go`, `httpcommon/`, `httpsfv/` и др.); поддержка `h2Params` и ALPN negotiation. Изменены `transport/internet/splithttp/{client.go, config.go, dialer.go, hub.go}`. Signifиканное изменение XHTTP-транспорта — зона PROTO-01 (XHTTP 4 режима).
+- **`0176bef`** — TUN inbound: опциональный per-handler flow admission hook (`proxy/tun/handler.go`). Не прямая зона PROTO-01 (TUN — этап 7+), зафиксирована для полноты дельты.
+
+Прочие файлы дельты: `app/dns/nameserver_doh.go`, `app/geodata/download.go`, `main/commands/all/tls/ping.go`, `transport/internet/grpc/dial.go`, `transport/internet/tls/{ech.go, tls.go}` — не затрагивают VLESS/REALITY/XHTTP-семантику существенно. Лицензия Xray-core — MPL-2.0 (как и ранее); новый vendored `common/http2` наследует MPL-2.0 + Apache/PATENTS (проверено по добавленным `LICENSE`/`PATENTS`). Код эталона не переносится (чистая комната, D-29); дельта зафиксирована как направление анализа для PROTO-01.
