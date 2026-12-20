@@ -644,3 +644,184 @@ fn diagnostics_do_not_echo_secrets() {
     let error = result.expect_err("invalid protocol");
     assert!(!error.to_string().contains("secret-value"));
 }
+
+// ---------------------------------------------------------------------------
+// Stage 2 reference-compatibility checks (D-26 parser review, D-28)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mode_is_case_insensitive_like_the_reference() {
+    for mode in [
+        "rule", "Rule", "RULE", "global", "Global", "direct", "Direct",
+    ] {
+        let source = format!("mode: {mode}\n");
+        assert!(parse(&source).check().is_ok(), "accepted {mode}");
+    }
+    assert!(parse("mode: rules\n").check().is_err());
+}
+
+#[test]
+fn enhanced_mode_matches_the_reference_set_case_insensitively() {
+    for mode in [
+        "normal",
+        "fake-ip",
+        "redir-host",
+        "Fake-IP",
+        "REDIR-HOST",
+        "Normal",
+    ] {
+        let source = format!("mode: rule\ndns:\n  enhanced-mode: {mode}\n");
+        assert!(parse(&source).check().is_ok(), "accepted {mode}");
+    }
+    // "hybrid" is not in the pinned reference DNSModeMapping.
+    let source = "mode: rule\ndns:\n  enhanced-mode: hybrid\n";
+    assert!(parse(source).check().is_err());
+}
+
+#[test]
+fn log_level_and_find_process_mode_enums() {
+    for level in [
+        "debug", "info", "warning", "error", "silent", "INFO", "Silent",
+    ] {
+        let source = format!("mode: rule\nlog-level: {level}\n");
+        assert!(parse(&source).check().is_ok(), "accepted {level}");
+    }
+    assert!(parse("mode: rule\nlog-level: verbose\n").check().is_err());
+    for mode in ["always", "off", "strict", "Always", "OFF"] {
+        let source = format!("mode: rule\nfind-process-mode: {mode}\n");
+        assert!(parse(&source).check().is_ok(), "accepted {mode}");
+    }
+    assert!(
+        parse("mode: rule\nfind-process-mode: sometimes\n")
+            .check()
+            .is_err()
+    );
+}
+
+#[test]
+fn fake_ip_filter_mode_enum() {
+    for mode in ["blacklist", "whitelist", "rule", "Blacklist", "RULE"] {
+        let source = format!("mode: rule\ndns:\n  fake-ip-filter-mode: {mode}\n");
+        assert!(parse(&source).check().is_ok(), "accepted {mode}");
+    }
+    assert!(
+        parse("mode: rule\ndns:\n  fake-ip-filter-mode: sometimes\n")
+            .check()
+            .is_err()
+    );
+}
+
+#[test]
+fn fake_ip_range_validated_only_in_fake_ip_mode() {
+    // In fake-ip mode the reference parses fake-ip-range as a CIDR prefix.
+    assert!(
+        parse("mode: rule\ndns:\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n")
+            .check()
+            .is_ok()
+    );
+    assert!(
+        parse("mode: rule\ndns:\n  enhanced-mode: fake-ip\n  fake-ip-range: not-a-cidr\n")
+            .check()
+            .is_err()
+    );
+    // The empty string is the reference default and is allowed.
+    assert!(
+        parse("mode: rule\ndns:\n  enhanced-mode: fake-ip\n  fake-ip-range: \"\"\n")
+            .check()
+            .is_ok()
+    );
+    // Outside fake-ip mode the reference ignores the field, so a malformed
+    // value passes (the same configured-feature precedent as fallback-filter).
+    assert!(
+        parse("mode: rule\ndns:\n  enhanced-mode: redir-host\n  fake-ip-range: not-a-cidr\n")
+            .check()
+            .is_ok()
+    );
+}
+
+#[test]
+fn profile_requires_reference_boolean_spellings() {
+    // go-yaml v3 (the pinned reference) accepts only true/True/TRUE/false/False/FALSE.
+    for value in ["true", "True", "TRUE", "false", "False", "FALSE"] {
+        let source =
+            format!("mode: rule\nprofile:\n  store-selected: {value}\n  store-fake-ip: false\n");
+        assert!(parse(&source).check().is_ok(), "accepted {value}");
+    }
+    // YAML 1.1 boolean forms are plain strings to the reference and are rejected.
+    for value in ["yEs", "yes", "on", "y", "n", "no", "off", "tRue"] {
+        let source = format!("mode: rule\nprofile:\n  store-selected: {value}\n");
+        assert!(parse(&source).check().is_err(), "rejected {value}");
+    }
+    // Non-boolean scalars are rejected.
+    assert!(
+        parse("mode: rule\nprofile:\n  store-selected: 1\n")
+            .check()
+            .is_err()
+    );
+}
+
+#[test]
+fn strict_booleans_align_with_the_reference() {
+    // allow-lan is a bool field: only the reference spellings are accepted.
+    assert!(parse("mode: rule\nallow-lan: true\n").check().is_ok());
+    assert!(parse("mode: rule\nallow-lan: FALSE\n").check().is_ok());
+    assert!(parse("mode: rule\nallow-lan: yes\n").check().is_err());
+    assert!(parse("mode: rule\nallow-lan: on\n").check().is_err());
+    // A string field holding a bool-like word is a string to the reference and
+    // is now accepted (the decoder used to turn it into a boolean).
+    assert!(parse("mode: rule\nexternal-ui: yes\n").check().is_ok());
+}
+
+#[test]
+fn leading_zero_integers_resolve_as_octal_like_the_reference() {
+    // go-yaml v3 ParseInt base 0 reads 017 as octal 15 (an int); the previous
+    // decoder produced a float that the port check rejected.
+    assert!(parse("mode: rule\nredir-port: 017\n").check().is_ok());
+    assert!(parse("mode: rule\nmixed-port: 0755\n").check().is_ok());
+}
+
+#[test]
+fn section_two_type_checks() {
+    // LAN CIDR lists (RawConfig []netip.Prefix).
+    assert!(
+        parse("mode: rule\nlan-allowed-ips:\n  - 192.0.2.0/24\n")
+            .check()
+            .is_ok()
+    );
+    assert!(
+        parse("mode: rule\nlan-allowed-ips:\n  - not-a-cidr\n")
+            .check()
+            .is_err()
+    );
+    // geox-url string map (RawGeoXUrl).
+    assert!(
+        parse("mode: rule\ngeox-url:\n  geoip: https://geo.example/geoip.dat\n")
+            .check()
+            .is_ok()
+    );
+    assert!(
+        parse("mode: rule\ngeox-url:\n  geoip: 123\n")
+            .check()
+            .is_err()
+    );
+    // geodata-mode bool (RawConfig bool).
+    assert!(parse("mode: rule\ngeodata-mode: true\n").check().is_ok());
+    assert!(parse("mode: rule\ngeodata-mode: yes\n").check().is_err());
+}
+
+#[test]
+fn section_two_diagnostics_do_not_echo_values() {
+    let source = "mode: rule\nexternal-controller: 123\n";
+    let error = parse(source)
+        .check()
+        .expect_err("must reject a non-string controller");
+    let message = error.to_string();
+    assert!(
+        !message.contains("123"),
+        "diagnostic must not echo the value"
+    );
+    assert!(
+        message.contains("external-controller"),
+        "diagnostic carries the field path"
+    );
+}
