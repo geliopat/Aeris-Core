@@ -1,15 +1,17 @@
 # VLESS implementation status / Статус VLESS
 
-Этап 5 (PROTO-01): foundational VLESS wire codec. Не полный протокол; не REALITY/Vision body transforms.
+Этап 5 (PROTO-01): VLESS wire-кодек, клиент поверх TLS и interop-стенд против реального Xray-сервера. Не полный протокол; не REALITY/Vision body transforms, не XHTTP/XUDP.
 
 ## Выбор и provenance
 
-- **Эталон wire-формата**: Xray-core baseline `0176bef69ce41e55d60c943dc6e3e4c0269a69a2` (обновлён по D-29 до текущего HEAD; дельта от `fccb346` зафиксирована в [UPSTREAM.md](UPSTREAM.md#журнал-обновлений-baseline)). Чистая комната: wire-формат — документированное поведение, реализация — оригинальный Rust (D-29, AGENTS §2).
-- **Зависимости**: `prost =0.14.6` (Apache-2.0, MSRV 1.85) для addons protobuf `{ Flow: string, Seed: bytes }` — точная protobuf wire-совместимость с эталоном, necessária для interop. `uuid` — только dev-dependency (тестовые векторы). Пины по [DEPENDENCY-POLICY](DEPENDENCY-POLICY.md) после cargo-deny/MSRV.
+- **Эталон wire-формата**: Xray-core (clean room: wire-формат — документированное поведение, реализация — оригинальный Rust; D-29, AGENTS §2). Cross-validation-векторы сгенерированы Go-ораклом из исходников на baseline `0176bef` (PR #23); interop-сервер собран с текущего baseline `7f6bd90` (D-29, PR #26). Дельта между baseline'ами не затрагивает `proxy/vless/encoding/` (зафиксировано в UPSTREAM.md по PR #26).
+- **Зависимости**: `prost =0.14.6` (Apache-2.0, MSRV 1.85) для addons protobuf `{ Flow: string, Seed: bytes }` — точная protobuf wire-совместимость с эталоном, необходимая для interop. `uuid` и `rcgen` — только dev-dependency (тестовые векторы и сертификаты). Пины по [DEPENDENCY-POLICY](DEPENDENCY-POLICY.md) после cargo-deny/MSRV.
 - **`#![forbid(unsafe_code)]`** — как у aeris-transport/config/tls.
 - **Секреты**: 16-байтовый account ID — секретный материал; записывается в wire, но никогда не логируется и не включается в сообщения об ошибках (AGENTS §2, SPECIFICATION §7).
 
 ## Реализовано (этот крейт `aeris-vless`)
+
+### Кодек wire-формата (подпункт 5.1, PR #23)
 
 - **VLESS request/response header codec** (version 0):
   - Version (1 байт) + Account ID (16 байт) + Addons (length-prefixed protobuf) + Command (1 байт: 1=TCP, 2=UDP, 3=Mux, 4=Rvs).
@@ -19,26 +21,48 @@
 - **Domain validation**: набор символов `[0-9A-Za-z-_.]` (паритет с `isValidDomain` эталона); reject пустых/слишком длинных (>255) доменов.
 - **Typed `Error`** без секретов (категории `unexpected-eof`/`protocol`/`io`).
 
-## Проверено (эмпирически, этот прогон)
+### Клиент поверх TLS (подпункт 5.2, PR #25)
 
-- **Cross-validation против реального Xray-core** (`tests/xray_vectors.rs`, 2 теста PASS): Rust codec производит байты, **побайтово совпадающие** с эталонным `encoding.EncodeRequestHeader` из Xray-core `0176bef`. Векторы сгенерированы Go-ораклом, собранным из исходников Xray-core на pinned baseline (синтетические account ID, не реальные секреты). Подтверждены: header framing, port-first ordering, domain encoding, TCP/UDP commands.
+- `aeris_vless::client`: stream-agnostic клиент — TLS-upgrade caller-supplied rustls-конфигом (в продакшене системный стор через `aeris-tls`, D-30), отправка VLESS request header, сессия для proxy-рования прикладных данных; generic над типом стрима; подключается к `aeris-transport::TcpStreamHandle` (`into_stream()`).
+
+### Ленивый разбор response header (этот PR)
+
+- `connect()` выполняет TLS-handshake и отправку request header, но **не ждёт** response header. Первый `read()` сессии сначала считывает и валидирует response header (через доказанный codec), затем возвращает прикладные данные.
+- **Основание (эталон Xray 26.11.9, baseline `7f6bd90`)**: сервер буферизует response header (`BufferedWriter` + `SetFlushNext` в `proxy/vless/inbound/inbound.go`) и сбрасывает его **только вместе с первыми данными тела** — при молчащей цели заголовок не приходит, пока клиент не отправит данные. Эталонный клиент Xray разбирает response header лениво точно так же (`responseReader` в `proxy/vless/multiplex/connection.go`). Жадный разбор в `connect()` взаимно блокируется с реальным сервером (подтверждено interop-прогонами: зависание до idle-таймаута ~300 с). Серверы, отправляющие response header сразу, обрабатываются идентично.
+- Ошибка аутентификации (неверный account id) сервер не отвечает — соединение закрывается; клиент обнаруживает это при первом `read()` (fail-closed, данные не proxy-руются).
+
+## Interop-стенд против реального Xray-сервера (этот PR)
+
+- **Скрипт** `tools/run-xray-interop.ps1`: берёт baseline из `upstream/sources.json` (единственный источник истины), проверяет ревизию checkout (`git rev-parse HEAD` == baseline), собирает сервер (`go build ./main` → `target/interop/xray.exe`, git-ignored), запускает тест. Требуется локальный Go; в CI Go-тулчейна нет.
+- **Тест** `crates/aeris-vless/tests/xray_server.rs`: env-гейт `AERIS_XRAY_BIN` (без бинарника — skip с сообщением; покрытие wire-формата в CI — закоммиченные оракульные векторы `xray_vectors.rs`). Цепочка: `aeris-transport` connect → `into_stream()` → TLS (доверие exactly test-сертификату rcgen, SNI `localhost`) → VLESS-клиент → реальный Xray (VLESS inbound TCP+TLS, freedom outbound) → локальный echo-сервер.
+- **Результат 2026-12-21**: PASS — Xray 26.11.9 (`7f6bd90`, go1.27.1 windows/amd64), полный round-trip прикладных данных побайтово совпал, время прогона ~0.35 с.
+
+### Находки interop (Xray 26.11.9, baseline `7f6bd90`)
+
+1. **Firewall freedom по умолчанию блокирует private/loopback-цели** (SSRF-защита): outbound-конфигурация теста требует явного правила `firewall: [{ action: allow, ip: ["127.0.0.1"] }]` — настроенные правила вычисляются до правила по умолчанию (`proxy/freedom/freedom.go`).
+2. **Response header батчится с первыми данными тела** (см. «Ленивый разбор» выше): `BufferedWriter` + `SetFlushNext`, flush только в `WriteMultiBuffer` (`common/buf/writer.go`). Регрессионный mock-тест: `vless_over_tls_response_batched_with_first_data` в `tests/vless_client.rs` (сервер-фикстура молчит до первого payload клиента; жадный клиент дедлокается — тесты обёрнуты в таймауты для честного падения вместо зависания CI).
+3. **Request header и первый payload могут прийти в одном сегменте** (ленивый клиент пишет payload сразу после request): mock-фикстура `read_request_header` возвращает остаток байт после заголовка, чтобы не потерять payload.
+
+## Проверено (эмпирически, 2026-12-21)
+
+- **Interop с реальным Xray-сервером** (`tests/xray_server.rs`, 1 тест PASS): полная цепочка transport → TLS → VLESS → freedom → echo против Xray 26.11.9, собранного из pinned baseline `7f6bd90` с проверкой ревизии. Echo прикладных данных побайтово совпал.
+- **Mock e2e** (`tests/vless_client.rs`, 2 теста PASS): ответ сразу (классический путь) + ответ, забатченный с первым payload (поведение реального Xray).
+- **Cross-validation против реального Xray-core** (`tests/xray_vectors.rs`, 2 теста PASS, PR #23, в силе): Rust codec производит байты, побайтово совпадающие с эталонным `encoding.EncodeRequestHeader` на baseline `0176bef`. Векторы сгенерированы Go-ораклом из исходников (синтетические account ID, не реальные секреты).
 - **12 unit-тестов codec**: roundtrip (TCP/IPv4, UDP/domain, Mux без адреса), Vision addons protobuf, non-Vision → zero addons, response header, UDP datagram framing, empty datagram reject, unknown command reject, invalid domain reject, truncated input → unexpected-eof, error kind stable.
-- **cargo-deny** (workspace): advisories/bans/licenses/sources ok.
-- **MSRV 1.89.0**: build success.
-- **fmt/clippy**: clean (clippy `--all-targets -D warnings` exit 0).
+- **Полный набор проверок**: fmt/clippy `--locked -D warnings` exit 0, MSRV 1.89.0 check exit 0, cargo-deny (advisories/bans/licenses/sources) ok, release build, CLI smoke, check_docs + monitor unittests exit 0; workspace-тесты зелёные, кроме двух известных локальных ограничений IPv6 `::1` aeris-transport (не регрессия, в CI проходят).
 
 ## Не проверено / ограничения
 
-- **Полный VLESS handshake поверх TLS** — не реализован (следующие подпункты этапа 5).
-- **REALITY** (uTLS fingerprint + ML-KEM/ML-DSA handshake) — не реализован (следующие подпункты; фундамент aws-lc-rs/ML-KEM готов в aeris-tls, D-30).
+- **REALITY** (uTLS fingerprint + ML-KEM/ML-DSA handshake) — не реализован; rustls не эмулирует браузерный ClientHello, путь (чистый порт vs библиотека) требует исследования по D-26.
 - **Vision body transforms** (`VisionWriter`/splice copy, `xtls-rprx-vision` flow body) — не реализованы (codec только заголовков + UDP framing).
-- **XHTTP (splithttp)** 4 режима, **XMUX**, **XUDP** — не реализованы (следующие подпункты этапа 5).
-- **IPv4/IPv6 address vectors** — cross-validation пока покрыт domain-случаем; IPv4/IPv6 тип-байты задокументированы и реализованы, но побайтовая сверка с ораилом для IP-адресов — отдельный подпункт.
-- **Интеграция с `aeris-transport`/`aeris-tls`** — не выполнена (codec standalone; wiring — позже этапа 5).
-- Реальный Xray-сервер для end-to-end interop (полный handshake + данные) — отдельный подпункт с поднятым эталонным сервером.
+- **XHTTP (splithttp)** 4 режима, **XMUX**, **XUDP** — не реализованы (следующие подпункты этапа 5; interop-стенд этого PR — инфраструктура для них).
+- **Интеграция в `aeris-core`** (продуктовый wiring клиента в network path) — не выполнена; клиент пока используется тестами.
+- **IPv4/IPv6 address vectors** — cross-validation пока покрыт domain-случай; для IP-адресов — отдельный подпункт.
+- **VLESS Encryption 0-RTT** (наблюдение D-29/PR #26) — вне утверждённого набора протоколов; scope не расширяется.
+- Interop-стенд проверяет **один транспортный профиль** (VLESS over raw TCP+TLS); XHTTP/XUDP/REALITY-профили — последующие подпункты.
 
 ## Источник
 
-- Xray-core: https://github.com/XTLS/Xray-core (baseline `0176bef`, MPL-2.0). Код эталона не переносится (чистая комната); использован только как oracle для побайтовой сверки wire-формата заголовков.
+- Xray-core: https://github.com/XTLS/Xray-core (codec-векторы: baseline `0176bef`; interop-сервер: baseline `7f6bd90`, MPL-2.0). Код эталона не переносится (чистая комната); использован только как oracle для побайтовой сверки wire-формата заголовков и как black-box сервер для interop.
 
 D-26 допускает сравнение текущей реализации и эталона. Для замены requireются сопоставимые результаты и сохранение контрактов wire-формата, port-first ordering, addons semantics и absence of custom cryptography / secret leakage.
