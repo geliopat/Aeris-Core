@@ -69,11 +69,14 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
   отложены до этапа fingerprint/uTLS вместе с `client-fingerprint` (схема PR #27
   отложила поле; значения зависят от времени; серверы их не требуют). Ядро
   использует только явно сконфигурированные `headers`.
-- **XMUX-пул и `downloadSettings`**: следующий подпункт этапа 5 (D-32, порядок:
-  ядро → XMUX/downloadSettings → h3). Блоки конфигурации валидируются
-  `aeris-config`, исполнение — wiring-слой.
-- **HTTP/3 транспорт**: D-32 (quinn+h3 поверх rustls; до реализации рантайм
-  обязан отклонять `alpn:[h3]` — fail-closed).
+- **XMUX-пул и `downloadSettings`**: реализовано (PR #31 — чистая логика
+  `xmux.rs`/`download.rs`; PR #33 — wiring исполнения через
+  `DownloadOrchestrator::execute_uplink`/`execute_downlink` с acquire/release
+  permit). Блоки конфигурации валидируются `aeris-config`.
+- **HTTP/3 транспорт**: реализовано (PR #34 — `h3.rs`: quinn `=0.11.12`
+  без дефолтных фичей — ring исключён из runtime-дерева, инвариант D-30;
+  `h3 =0.0.9` + `h3-quinn =0.0.12`; ALPN форсируется в `["h3"]`).
+  До реализации рантайм отклонял `alpn:[h3]` — fail-closed.
 - **REALITY/uTLS**: этап 5, после XHTTP.
 
 ## Безопасность
@@ -121,6 +124,37 @@ http-body-util `=0.1.3`, rustls `=0.23.49`.
 `C: Connect + Clone`, `B: Body + Send`; `HttpsConnectorBuilder::new()` —
 builder-паттерн с типизированными состояниями.
 
+## HTTP/3 транспорт (`h3.rs`, PR #34)
+
+`H3Client`: исполнение подготовленных `PreparedRequest` поверх QUIC.
+Серверный триггер у Xray (`splithttp/hub.go` `ListenXH`):
+`isH3 = len(tlsConfig.NextProtos) == 1 && NextProtos[0] == "h3"` — источник
+значения `tlsSettings.alpn` (`infra/conf/transport_security.go`); при этом
+Xray слушает QUIC на UDP вместо TCP. Wire-формат идентичен h1/h2 (тот же
+`requestHandler.ServeHTTP`), поэтому переиспользуется `build_http_request`.
+
+Особенности реализации:
+- **ALPN форсируется в `["h3"]`** внутри `with_tls_config` (у Xray-детекции
+  ровно одно значение); `QuicClientConfig::try_from(rustls::ClientConfig)`
+  — TLS 1.3 обязателен для QUIC.
+- **Тело** передаётся отдельными DATA-фреймами + `finish()` (END_STREAM):
+  Xray читает до EOF при отсутствии Content-Length (h3-запрос его не несёт).
+- **Ответ агрегируется инкрементально** (`recv_data` → `Buf`-чанки):
+  downlink-поток packet-up двусторонний (VLESS-сессия) и сам не завершается —
+  `execute_until_bytes(min_bytes)` останавливает чтение по достижении минимума.
+- **Драйв соединения**: `h3::client::new()` завершает handshake сам; далее
+  `driver.poll_close()` в отдельной задаче `tokio::spawn` (параллельно запросу),
+  abort после завершения запроса.
+- **Готовность сервера**: UDP-слушатель не имеет TCP-handshake для опроса —
+  интероп-тест ретраит POST с коротким таймаутом до дедлайна.
+
+**Зависимости** (пины, allowlist): quinn `=0.11.12` (`default-features = false`,
+фичи `runtime-tokio` + `rustls-aws-lc-rs` — дефолт тянул бы `rustls-ring`, что
+нарушило бы инвариант D-30 «только aws-lc-rs»; проверено `cargo tree -i ring`:
+ring остался только через rcgen в dev-дереве), h3 `=0.0.9` (MIT, гипериевский
+стек), h3-quinn `=0.0.12` (сам зависит от quinn с `default-features = false`),
+bytes `=1.12.2` (уже в lock через hyper).
+
 ## Проверено
 
 - 66 юнит-тестов `aeris-xhttp` (codec, range, placement, urlutil, session,
@@ -136,19 +170,28 @@ builder-паттерн с типизированными состояниями.
   query/headers/cookies/body/stream-rejection/invalid-method), xmux (range-
   validation/pool-exhaustion/reuse-limit/request-limit/concurrency-bounded/
   unlimited).
+- **2 юнит-теста h3** (PR #34): `host_only_strips_port` (включая `[v6]:port`,
+  голый IPv6, нечисловой хвост), `with_tls_config_sets_h3_alpn`.
+- **Interop против реального Xray 26.11.9** (baseline `900fb48`), все три
+  теста PASS (`tools/run-xray-interop.ps1`, локально 2026-12-22):
+  1. VLESS-over-TLS (TCP) — echo побайтово (PR #28);
+  2. VLESS-over-XHTTP h1 packet-up (PR #32): POST 200 → GET downlink →
+     `firstLen = 52` в логах Xray → echo побайтово;
+  3. VLESS-over-XHTTP/3 (PR #34): QUIC-слушатель поднят (`listening QUIC for
+     XHTTP/3`), POST → `firstLen = 55` → GET 31 байт → echo побайтово (~1.2 с).
 - Таблица HPACK: 256 значений сверены с x/net + Go-оракл (экспериментально).
 - Гейты: fmt, clippy `-D warnings`, cargo-deny (advisories/bans/licenses/sources
   ok), MSRV 1.89 `check --locked`, полный `cargo test --workspace`.
 
 ## Не проверено (и почему)
 
-- Межоперационные тесты против реального Xray-сервера (interop-стенд) —
-  следующий подпункт: расширение `tools/run-xray-interop.ps1` под XHTTP-профиль
-  (реальный Xray-сервер, режимы packet-up/stream-up/stream-one). Векторные
-  тесты против Go-оракла (PR #30) покрывают wire-формат на уровне байтов, но
-  не проверяют полный цикл запрос-ответ с живым сервером. Без interop-тестов
-  поддержка варианта в COMPATIBILITY не заявляется (SPECIFICATION §3).
-- Streaming body (`BodyKind::Stream`) — отложен до interop-подпункта.
-- XMUX-wiring к реальному пулу hyper-util — `XmuxManager` является чистой
-  логикой; интеграция с per-connection счётчиками hyper-пула отложена до
-  interop.
+- Межоперационные тесты режимов **stream-up / stream-one** против реального
+  Xray — текущий стенд покрывает packet-up; stream-up требует стримингового
+  тела (`BodyKind::Stream`), транспорт пока не поддерживает (см. ниже).
+- Streaming body (`BodyKind::Stream`) — отложен; `prepare_stream_request`
+  готов на уровне ядра, исполнение — следующий подпункт.
+- TLS-вариант XHTTP-интероп-тестов h1/h3 использует самоподписанный rcgen-
+  сертификат (доверие ему же); полный путь `aeris-tls::system_client_config`
+  с системным стором не покрывался в XHTTP-стенде (покрыт в PR #22 handshake-
+  тестами `aeris-tls`).
+- Реальный DPI-трафик / CDN-фронтинг — вне scope этапа 5 (этап 10, D-31).

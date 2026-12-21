@@ -28,8 +28,10 @@
 
 pub mod client;
 pub mod download;
+pub mod h3;
 pub mod xmux;
 
 pub use client::{HttpClient, HttpClientConfig};
 pub use download::{DownloadOrchestrator, DownloadSettingsConfig};
+pub use h3::{H3Client, H3ClientConfig};
 pub use xmux::{XmuxConfig, XmuxManager, XmuxPermit};
