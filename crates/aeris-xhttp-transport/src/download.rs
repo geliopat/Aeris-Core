@@ -1,0 +1,109 @@
+//! DownloadSettings orchestration: separate HTTP client for downlink in
+//! stream-up mode (D-32 stage 5, sub-item 2).
+//!
+//! Mirrors Xray `splithttp/dialer.go` lines 351–380: when `DownloadSettings`
+//! is present, a second `httpClient`/`xmuxClient` is created for the download
+//! stream (separate TLS context, destination, ALPN). Mode resolution:
+//! `""`/`auto` → `packet-up`, but if REALITY is present → `stream-one`, and
+//! if `DownloadSettings` is present → `stream-up`.
+//!
+//! Mode resolution logic is delegated to [`aeris_xhttp::effective_mode`]
+//! (already unit-tested in `aeris-xhttp/src/mode.rs`). This module is pure
+//! wiring: it constructs the dual clients and exposes them.
+
+use aeris_xhttp::{Error, Mode, XHttpSettings};
+
+use crate::client::{HttpClient, HttpClientConfig};
+use crate::xmux::{XmuxConfig, XmuxManager};
+
+/// DownloadSettings configuration (separate TLS context, ALPN, XMUX pool).
+#[derive(Debug, Clone)]
+pub struct DownloadSettingsConfig {
+    /// ALPN protocols for the downlink connection.
+    pub alpn: Vec<String>,
+    /// Server name for TLS SNI override (None = derive from destination host).
+    pub server_name: Option<String>,
+    /// Request timeout in seconds.
+    pub timeout_secs: Option<u64>,
+    /// XMUX configuration for the downlink pool.
+    pub xmux_config: XmuxConfig,
+}
+
+/// Orchestrator for stream-up mode: manages uplink and downlink clients
+/// separately when `downloadSettings` is configured.
+pub struct DownloadOrchestrator {
+    settings: XHttpSettings,
+    uplink_client: HttpClient,
+    downlink_client: Option<HttpClient>,
+    uplink_xmux: XmuxManager,
+    downlink_xmux: Option<XmuxManager>,
+}
+
+impl DownloadOrchestrator {
+    /// Create a new orchestrator from settings and optional download config.
+    ///
+    /// If `download_settings` is present, creates a separate downlink client
+    /// with its own TLS context and XMUX pool.
+    pub fn new(
+        settings: XHttpSettings,
+        download_settings: Option<&DownloadSettingsConfig>,
+        uplink_xmux_config: XmuxConfig,
+    ) -> Result<Self, Error> {
+        // Uplink client (default TLS config).
+        let uplink_client = HttpClient::new(HttpClientConfig::default())?;
+        let uplink_xmux = XmuxManager::new(uplink_xmux_config)?;
+
+        // Downlink client (if downloadSettings present).
+        let (downlink_client, downlink_xmux) = if let Some(ds) = download_settings {
+            let ds_config = HttpClientConfig {
+                alpn: ds.alpn.clone(),
+                server_name: ds.server_name.clone(),
+                timeout_secs: ds.timeout_secs,
+            };
+            let client = HttpClient::new(ds_config)?;
+            let xmux = XmuxManager::new(ds.xmux_config.clone())?;
+            (Some(client), Some(xmux))
+        } else {
+            (None, None)
+        };
+
+        Ok(Self {
+            settings,
+            uplink_client,
+            downlink_client,
+            uplink_xmux,
+            downlink_xmux,
+        })
+    }
+
+    /// Resolve the effective mode for this orchestrator.
+    ///
+    /// Mirrors Xray `dialer.go` mode resolution:
+    /// - `""`/`auto` → `packet-up`, unless REALITY is present → `stream-one`,
+    ///   or `downloadSettings` is present → `stream-up`.
+    /// - Explicit modes pass through.
+    pub fn effective_mode(&self, has_reality: bool) -> Result<Mode, Error> {
+        self.settings
+            .effective_mode(has_reality, self.downlink_client.is_some())
+    }
+
+    /// Get the uplink client (for POST requests).
+    pub fn uplink_client(&self) -> &HttpClient {
+        &self.uplink_client
+    }
+
+    /// Get the downlink client (for GET requests, if downloadSettings present).
+    pub fn downlink_client(&self) -> Option<&HttpClient> {
+        self.downlink_client.as_ref()
+    }
+
+    /// Get the uplink XMUX manager.
+    pub fn uplink_xmux(&self) -> &XmuxManager {
+        &self.uplink_xmux
+    }
+
+    /// Get the downlink XMUX manager (if downloadSettings present).
+    pub fn downlink_xmux(&self) -> Option<&XmuxManager> {
+        self.downlink_xmux.as_ref()
+    }
+}
