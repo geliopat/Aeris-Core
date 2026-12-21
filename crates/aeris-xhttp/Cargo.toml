@@ -8,10 +8,16 @@ publish.workspace = true
 [dependencies]
 # Uplink data placed into headers/cookies is base64url-no-pad encoded
 # (Mihomo transport/xhttp/config.go GetRequestHeaderWithPayload; Xray
-# splithttp/config.go uses encoding/base64 RawURLEncoding — the same alphabet).
+# splithttp/config.go uses encoding/base64 RawURLEncoding - the same alphabet).
 # Same pin as aeris-config. Apache-2.0 OR MIT.
 base64 = "=0.23.1"
 # OS entropy for session IDs (including UUIDv4 byte layout per RFC 4122),
 # padding lengths and chunk sizes. Already resolved in the workspace lock
 # (jobserver depends on it), so no new crates enter the tree. Apache-2.0 OR MIT.
 getrandom = "=0.4.4"
+
+[dev-dependencies]
+# Vector test harness: deserialize the committed Go-oracle JSON vectors.
+# Same pins as aeris-config / aeris-ipc (already in the workspace lock).
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"

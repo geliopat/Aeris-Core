@@ -31,7 +31,7 @@ const CODE_LEN: [u8; 256] = [
 /// Number of bytes required to Huffman-encode `data` (Go
 /// `hpack.HuffmanEncodeLength`): per-byte code bit lengths summed, rounded up
 /// to an octet boundary.
-pub(crate) fn huffman_encode_length(data: &[u8]) -> u64 {
+pub fn huffman_encode_length(data: &[u8]) -> u64 {
     let bits: u64 = data
         .iter()
         .map(|&b| u64::from(CODE_LEN[usize::from(b)]))

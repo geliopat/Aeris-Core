@@ -55,7 +55,7 @@ pub mod session;
 pub mod urlutil;
 pub mod xpadding;
 
-mod hpack;
+pub mod hpack;
 
 pub use config::{XHttpOptions, XHttpSettings};
 pub use error::{Error, Result};
