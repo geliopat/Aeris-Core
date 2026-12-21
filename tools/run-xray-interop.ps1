@@ -61,12 +61,22 @@ if (-not $SkipBuild) {
 }
 Pop-Location
 
-# 4. Run the interop test (it reads AERIS_XRAY_BIN and skips without it).
+# 4. Run the interop tests (they read AERIS_XRAY_BIN and skip without it).
 $env:AERIS_XRAY_BIN = Join-Path $repoRoot "target\interop\xray.exe"
 if (-not (Test-Path $env:AERIS_XRAY_BIN)) {
     throw "server binary not found: $($env:AERIS_XRAY_BIN) (drop -SkipBuild or build first)"
 }
+
+# 4a. VLESS over TLS (direct TCP).
+Write-Host "`n=== VLESS over TLS interop ===" -ForegroundColor Cyan
 cargo test -p aeris-vless --test xray_server -- --nocapture
-$exit = $LASTEXITCODE
-Write-Host "Interop test exit code: $exit"
+$vlessExit = $LASTEXITCODE
+
+# 4b. VLESS over XHTTP (packet-up mode).
+Write-Host "`n=== VLESS over XHTTP interop ===" -ForegroundColor Cyan
+cargo test -p aeris-xhttp-transport --test xhttp_server -- --nocapture
+$xhttpExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit"
 exit $exit

@@ -83,11 +83,13 @@ name = "aeris-xhttp-transport"
 version = "0.1.0"
 dependencies = [
  "aeris-tls",
+ "aeris-vless",
  "aeris-xhttp",
  "http-body-util",
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "rcgen",
  "rustls",
  "tokio",
 ]
