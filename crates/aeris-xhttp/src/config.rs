@@ -152,12 +152,13 @@ impl XHttpSettings {
             }
         };
 
-        // Uplink data placement: "" → auto; cookie/header only with explicit
+        // Uplink data placement: "" → body (Xray GetNormalizedUplinkDataPlacement
+        // returns PlacementBody for empty); cookie/header only with explicit
         // packet-up mode (reference rule).
         let uplink_data_placement = Placement::parse(
             "uplink-data-placement",
             if opts.uplink_data_placement.is_empty() {
-                "auto"
+                "body"
             } else {
                 &opts.uplink_data_placement
             },
@@ -470,7 +471,7 @@ mod tests {
         assert_eq!(s.uplink_http_method(), "POST");
         assert_eq!(s.session_placement(), Placement::Path);
         assert_eq!(s.seq_placement(), Placement::Path);
-        assert_eq!(s.uplink_data_placement(), Placement::Auto);
+        assert_eq!(s.uplink_data_placement(), Placement::Body);
         assert_eq!(s.x_padding_method(), PaddingMethod::RepeatX);
         assert_eq!(s.x_padding_placement(), Placement::QueryInHeader);
         assert!((100..=1000).contains(&s.x_padding_bytes().from));
