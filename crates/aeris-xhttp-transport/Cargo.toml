@@ -1,0 +1,35 @@
+[package]
+name = "aeris-xhttp-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# XHTTP wire-format core (transport-agnostic request preparation).
+aeris-xhttp = { path = "../aeris-xhttp", version = "=0.1.0" }
+# TLS foundation (rustls + aws-lc-rs, system trust store, fail-closed).
+aeris-tls = { path = "../aeris-tls", version = "=0.1.0" }
+
+# HTTP/1.1 + HTTP/2 client transport (D-32 stage 5, sub-item 2).
+# Pinned; MSRV 1.63 (workspace 1.89 compatible). Apache-2.0 OR MIT.
+hyper = { version = "=1.13.1", features = ["http1", "http2", "client"] }
+# Hyper utilities: legacy client, tokio runtime integration.
+# Pinned; MSRV 1.81 (workspace 1.89 compatible). Apache-2.0 OR MIT.
+hyper-util = { version = "=0.1.22", features = ["http1", "http2", "client", "client-legacy", "tokio"] }
+# Rustls + hyper integration for pure-rust HTTPS (D-30: aws-lc-rs backend).
+# Pinned; MSRV 1.85 (workspace 1.89 compatible). Apache-2.0 OR ISC OR MIT.
+hyper-rustls = { version = "=0.27.11", features = ["http2"] }
+
+# Body adapter: wraps Bytes into a type implementing http_body::Body
+# (hyper 1.x Client<C, B> requires B: Body; Bytes alone does not).
+# Pinned; MSRV 1.63. Apache-2.0 OR MIT.
+http-body-util = { version = "=0.1.3", default-features = false }
+# TLS types (ServerName for SNI override). Already pinned via aeris-tls.
+rustls = { version = "=0.23.49", features = ["aws-lc-rs"] }
+
+# Async runtime (already in workspace lock via aeris-ipc/aeris-store).
+tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "time"] }
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["rt", "macros", "test-util"] }

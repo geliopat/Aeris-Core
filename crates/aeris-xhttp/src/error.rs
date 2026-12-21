@@ -41,6 +41,22 @@ pub enum Error {
     /// A value that must be UTF-8 was not (infallible for our charsets; kept
     /// for exhaustive error handling).
     InvalidUtf8,
+    /// Transport-level error (connection failed, I/O error).
+    Transport,
+    /// Unexpected HTTP status code from the server.
+    UnexpectedStatus(u16),
+    /// TLS handshake failed.
+    TlsHandshake,
+    /// Invalid URL (malformed scheme/host/path).
+    InvalidUrl,
+    /// Invalid HTTP method.
+    InvalidMethod,
+    /// Request build failed (malformed headers/body).
+    RequestBuild,
+    /// Streaming body not supported for this request type.
+    StreamNotSupported,
+    /// Connection pool exhausted (maxConcurrency/maxConnections reached).
+    PoolExhausted,
 }
 
 impl fmt::Display for Error {
@@ -88,6 +104,21 @@ impl fmt::Display for Error {
             Self::Entropy => write!(f, "aeris-xhttp: OS entropy source failed"),
             Self::Uuid => write!(f, "aeris-xhttp: UUID generation failed"),
             Self::InvalidUtf8 => write!(f, "aeris-xhttp: value is not valid UTF-8"),
+            Self::Transport => write!(f, "aeris-xhttp: transport error"),
+            Self::UnexpectedStatus(code) => {
+                write!(f, "aeris-xhttp: unexpected HTTP status {code}")
+            }
+            Self::TlsHandshake => write!(f, "aeris-xhttp: TLS handshake failed"),
+            Self::InvalidUrl => write!(f, "aeris-xhttp: invalid URL"),
+            Self::InvalidMethod => write!(f, "aeris-xhttp: invalid HTTP method"),
+            Self::RequestBuild => write!(f, "aeris-xhttp: request build failed"),
+            Self::StreamNotSupported => {
+                write!(
+                    f,
+                    "aeris-xhttp: streaming body not supported for this request"
+                )
+            }
+            Self::PoolExhausted => write!(f, "aeris-xhttp: connection pool exhausted"),
         }
     }
 }
