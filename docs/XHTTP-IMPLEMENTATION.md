@@ -56,6 +56,13 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
    `%XX` верхнего регистра, сортировка ключей побайтово, молчаливый отброс
    повреждённых %-пар.
 
+7. **Дефолт `uplink-data-placement` при пустом значении**. Xray
+   `GetNormalizedUplinkDataPlacement("")` возвращает `"body"`; Rust-реализация
+   первоначально возвращала `Placement::Auto` (поведенчески эквивалентно — оба
+   ветвятся как body в `prepare_packet_request` — но векторный тест поймал
+   расхождение нормализованного значения). **Решение: выровнено с оракулом**
+   (`""` → `Body`).
+
 ## Осознанно отложенное (не дефекты)
 
 - **Browser-masquerade заголовки** (`TryDefaultHeadersWith` в обоих эталонах):
@@ -85,6 +92,13 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
 
 - 66 юнит-тестов (codec, range, placement, urlutil, session, xpadding, hpack,
   mode, request, config) — зелёные.
+- **11 интеграционных векторных тестов** (`tests/xhttp_vectors.rs`, PR #30):
+  паритет с Go-ораклом из исходников Xray-core на baseline `900fb48` +
+  `golang.org/x/net/http2/hpack` + `net/url`. Покрытие: query/path escaping
+  (62 вектора), query roundtrip (19), HPACK-длины (21), нормализация пути
+  (225 комбинаций), meta apply/extract (23), padding extract/valid/generate
+  (108), нормализованные дефолты (7). Векторы закоммичены как JSON
+  (`tests/vectors/xhttp-vectors.json`, 76.5 КБ); CI гоняет без Go.
 - Таблица HPACK: 256 значений сверены с x/net + Go-оракл (экспериментально).
 - Гейты: fmt, clippy `-D warnings`, cargo-deny (advisories/bans/licenses/sources
   ok), MSRV 1.89 `check --locked`, полный `cargo test --workspace`.
@@ -92,8 +106,10 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
 ## Не проверено (и почему)
 
 - Межоперационные тесты против реального Xray-сервера (interop-стенд) —
-  следующий подпункт: Go-оракл-векторы для CI + расширение
-  `tools/run-xray-interop.ps1` под XHTTP-профиль. Без них поддержка варианта
-  в COMPATIBILITY не заявляется (SPECIFICATION §3).
+  следующий подпункт: расширение `tools/run-xray-interop.ps1` под XHTTP-профиль
+  (реальный Xray-сервер, режимы packet-up/stream-up/stream-one). Векторные
+  тесты против Go-оракла (PR #30) покрывают wire-формат на уровне байтов, но
+  не проверяют полный цикл запрос-ответ с живым сервером. Без interop-тестов
+  поддержка варианта в COMPATIBILITY не заявляется (SPECIFICATION §3).
 - h1/h2-транспорт (hyper): крейт намеренно транспорт-агонстичный; `PreparedRequest`
   исполняется wiring-слоем.
