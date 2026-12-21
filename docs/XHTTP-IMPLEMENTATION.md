@@ -88,10 +88,43 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
   `headers` без `host` (case-insensitive); cookie/header data-placement и
   GET-метод только при явном `packet-up`.
 
+## Транспортный слой (`aeris-xhttp-transport`, PR #31)
+
+Крейт-исполнитель для `aeris-xhttp` (транспорт-агонстичный wire-формат).
+Три модуля:
+
+1. **`client.rs`** — `HttpClient`: сборка HTTP-запросов из `PreparedRequest` +
+   `RequestTarget`, исполнение поверх TLS через `aeris-tls` (rustls + aws-lc-rs,
+   системный trust store, fail-closed). ALPN-согласование (h2/http1.1),
+   опциональный SNI-override через `FixedServerNameResolver`. Агрегация тела
+   ответа через frame loop (`hyper::body::Frame::data_ref()`; hyper 1.x не имеет
+   `to_bytes`). Чистая функция `build_http_request` для юнит-тестов без сети.
+
+2. **`xmux.rs`** — `XmuxManager`: пул соединений с ограниченной конкурентностью
+   (`tokio::sync::Semaphore`), лимитами переиспользования на соединение
+   (`cMaxReuseTimes`, `hMaxRequestTimes`, `hMaxReusableSecs`), idle-истечением.
+   Зеркалирует Xray `splithttp/dialer.go` `NewXmuxManager` и Mihomo
+   `transport/xhttp/reuse.go` `ReuseManager`. **Не фреймовый мультиплексор** —
+   пулит целые соединения. Чистая логика, полностью покрыта юнит-тестами.
+
+3. **`download.rs`** — `DownloadOrchestrator`: дуальная оркестрация клиентов для
+   stream-up режима. Резолв режима делегируется `aeris_xhttp::effective_mode`
+   (уже покрыт тестами в `aeris-xhttp`). Конструирует отдельный downlink-клиент
+   + XMUX-пул при наличии `downloadSettings`.
+
+**Зависимости** (пины, allowlist, MSRV-совместимы с 1.89):
+hyper `=1.13.1`, hyper-util `=0.1.22`, hyper-rustls `=0.27.11`,
+http-body-util `=0.1.3`, rustls `=0.23.49`.
+
+**API верифицирован** по исходникам в cargo registry: `Frame` — структура с
+`is_data()`/`data_ref()` (не enum); `Client::builder().build()` требует
+`C: Connect + Clone`, `B: Body + Send`; `HttpsConnectorBuilder::new()` —
+builder-паттерн с типизированными состояниями.
+
 ## Проверено
 
-- 66 юнит-тестов (codec, range, placement, urlutil, session, xpadding, hpack,
-  mode, request, config) — зелёные.
+- 66 юнит-тестов `aeris-xhttp` (codec, range, placement, urlutil, session,
+  xpadding, hpack, mode, request, config) — зелёные.
 - **11 интеграционных векторных тестов** (`tests/xhttp_vectors.rs`, PR #30):
   паритет с Go-ораклом из исходников Xray-core на baseline `900fb48` +
   `golang.org/x/net/http2/hpack` + `net/url`. Покрытие: query/path escaping
@@ -99,6 +132,10 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
   (225 комбинаций), meta apply/extract (23), padding extract/valid/generate
   (108), нормализованные дефолты (7). Векторы закоммичены как JSON
   (`tests/vectors/xhttp-vectors.json`, 76.5 КБ); CI гоняет без Go.
+- **13 юнит-тестов `aeris-xhttp-transport`** (PR #31): client (URL/method/
+  query/headers/cookies/body/stream-rejection/invalid-method), xmux (range-
+  validation/pool-exhaustion/reuse-limit/request-limit/concurrency-bounded/
+  unlimited).
 - Таблица HPACK: 256 значений сверены с x/net + Go-оракл (экспериментально).
 - Гейты: fmt, clippy `-D warnings`, cargo-deny (advisories/bans/licenses/sources
   ok), MSRV 1.89 `check --locked`, полный `cargo test --workspace`.
@@ -111,5 +148,7 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
   тесты против Go-оракла (PR #30) покрывают wire-формат на уровне байтов, но
   не проверяют полный цикл запрос-ответ с живым сервером. Без interop-тестов
   поддержка варианта в COMPATIBILITY не заявляется (SPECIFICATION §3).
-- h1/h2-транспорт (hyper): крейт намеренно транспорт-агонстичный; `PreparedRequest`
-  исполняется wiring-слоем.
+- Streaming body (`BodyKind::Stream`) — отложен до interop-подпункта.
+- XMUX-wiring к реальному пулу hyper-util — `XmuxManager` является чистой
+  логикой; интеграция с per-connection счётчиками hyper-пула отложена до
+  interop.
