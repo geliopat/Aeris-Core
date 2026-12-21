@@ -1,0 +1,17 @@
+[package]
+name = "aeris-xhttp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Uplink data placed into headers/cookies is base64url-no-pad encoded
+# (Mihomo transport/xhttp/config.go GetRequestHeaderWithPayload; Xray
+# splithttp/config.go uses encoding/base64 RawURLEncoding — the same alphabet).
+# Same pin as aeris-config. Apache-2.0 OR MIT.
+base64 = "=0.23.1"
+# OS entropy for session IDs (including UUIDv4 byte layout per RFC 4122),
+# padding lengths and chunk sizes. Already resolved in the workspace lock
+# (jobserver depends on it), so no new crates enter the tree. Apache-2.0 OR MIT.
+getrandom = "=0.4.4"

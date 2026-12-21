@@ -69,6 +69,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-xhttp"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "getrandom 0.4.4",
+]
+
+[[package]]
 name = "annotate-snippets"
 version = "0.12.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"

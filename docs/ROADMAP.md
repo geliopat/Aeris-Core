@@ -8,7 +8,7 @@
 | 2 | YAML, схема, парсер, валидация | Fixtures FlClashX, строгие ошибки, read-only подписки, пользовательские правила |
 | 3 | Нативный Rust-транспорт и сетевые основы | Управляемые очереди, таймауты, отмена, TCP/UDP тесты |
 | 4 | TLS/REALITY, fingerprints | Проверенные криптобиблиотеки, межоперационные тесты, подписи ресурсов |
-| 5 | VLESS/Vision/XHTTP/XUDP | Все согласованные режимы XHTTP, тесты против Xray |
+| 5 | VLESS/Vision/XHTTP/XUDP | Все согласованные режимы XHTTP, XHTTP over HTTP/3 (D-32, после ядра), тесты против Xray |
 | 6 | Остальные обязательные протоколы, включая WireGuard и актуальные версии AmneziaWG с обратной совместимостью | Общая реализация WireGuard/AmneziaWG. Прямые тесты с официальными серверами и совместимыми конфигурациями |
 | 7 | DNS/Fake-IP/sniffer | Policy/bootstrapping, leak tests, кэш/IPv6 |
 | 8 | Routing/groups/providers | Первое совпадение, selectors/health/balance, GeoData и reload |
