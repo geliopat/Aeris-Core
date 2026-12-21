@@ -56,13 +56,23 @@ impl HttpClient {
     /// Create a new HTTP client with the given configuration.
     ///
     /// TLS is built via [`aeris_tls::system_client_config`] (rustls +
-    /// aws-lc-rs, Windows system trust store, fail-closed). ALPN protocols
-    /// are set from the config.
+    /// aws-lc-rs, Windows system trust store, fail-closed). ALPN is
+    /// negotiated by the hyper-rustls builder based on the enabled HTTP
+    /// versions (HTTP/1.1 + HTTP/2).
     pub fn new(config: HttpClientConfig) -> Result<Self, Error> {
-        let mut tls_config = aeris_tls::system_client_config().map_err(|_| Error::TlsHandshake)?;
+        let tls_config = aeris_tls::system_client_config().map_err(|_| Error::TlsHandshake)?;
+        Self::with_tls_config(config, tls_config)
+    }
 
-        // Set ALPN protocols for HTTP/2 negotiation.
-        tls_config.alpn_protocols = config.alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
+    /// Create a new HTTP client with a custom TLS config (for testing with
+    /// self-signed certificates).
+    pub fn with_tls_config(
+        config: HttpClientConfig,
+        tls_config: rustls::ClientConfig,
+    ) -> Result<Self, Error> {
+        // NOTE: Do NOT set alpn_protocols manually — hyper-rustls builder
+        // panics if ALPN is pre-defined. The builder sets ALPN based on
+        // enable_http1()/enable_http2() calls below.
 
         let mut builder = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls_config)

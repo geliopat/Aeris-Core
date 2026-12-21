@@ -32,4 +32,10 @@ rustls = { version = "=0.23.49", features = ["aws-lc-rs"] }
 tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "time"] }
 
 [dev-dependencies]
-tokio = { version = "=1.54.1", features = ["rt", "macros", "test-util"] }
+tokio = { version = "=1.54.1", features = ["rt", "macros", "test-util", "net", "io-util"] }
+# VLESS codec for interop test framing.
+aeris-vless = { path = "../aeris-vless", version = "=0.1.0" }
+# Self-signed certificate generation for interop test.
+rcgen = "=0.14.12"
+# XHTTP request preparation for interop test.
+aeris-xhttp = { path = "../aeris-xhttp", version = "=0.1.0" }
