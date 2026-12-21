@@ -11,7 +11,7 @@
 //! (already unit-tested in `aeris-xhttp/src/mode.rs`). This module is pure
 //! wiring: it constructs the dual clients and exposes them.
 
-use aeris_xhttp::{Error, Mode, XHttpSettings};
+use aeris_xhttp::{Error, Mode, PreparedRequest, RequestTarget, XHttpSettings};
 
 use crate::client::{HttpClient, HttpClientConfig};
 use crate::xmux::{XmuxConfig, XmuxManager};
@@ -105,5 +105,42 @@ impl DownloadOrchestrator {
     /// Get the downlink XMUX manager (if downloadSettings present).
     pub fn downlink_xmux(&self) -> Option<&XmuxManager> {
         self.downlink_xmux.as_ref()
+    }
+
+    /// Execute an uplink request with XMUX concurrency bounds.
+    ///
+    /// Acquires a permit from the uplink XMUX pool, executes the request
+    /// via the uplink client, and releases the permit (regardless of
+    /// success/failure). Returns `PoolExhausted` if the pool is full.
+    pub async fn execute_uplink(
+        &self,
+        prepared: &PreparedRequest,
+        target: &RequestTarget,
+    ) -> Result<Vec<u8>, Error> {
+        let permit = self.uplink_xmux.acquire().await?;
+        let result = self.uplink_client.execute(prepared, target).await;
+        permit.release(&self.uplink_xmux);
+        result
+    }
+
+    /// Execute a downlink request with XMUX concurrency bounds.
+    ///
+    /// Requires `downloadSettings` to be present. Acquires a permit from
+    /// the downlink XMUX pool, executes the request via the downlink
+    /// client, and releases the permit. Returns `StreamNotSupported` if
+    /// `downloadSettings` is absent.
+    pub async fn execute_downlink(
+        &self,
+        prepared: &PreparedRequest,
+        target: &RequestTarget,
+    ) -> Result<Vec<u8>, Error> {
+        let (client, xmux) = match (&self.downlink_client, &self.downlink_xmux) {
+            (Some(c), Some(x)) => (c, x),
+            _ => return Err(Error::StreamNotSupported),
+        };
+        let permit = xmux.acquire().await?;
+        let result = client.execute(prepared, target).await;
+        permit.release(xmux);
+        result
     }
 }
