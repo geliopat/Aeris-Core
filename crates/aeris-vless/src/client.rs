@@ -47,21 +47,74 @@ pub struct VlessClientConfig {
     pub server_name: ServerName<'static>,
 }
 
-/// An established VLESS session: TLS is up and the VLESS header exchange has
-/// completed. Application data is proxied over [`VlessSession::read`] /
-/// [`VlessSession::write`].
+/// An established VLESS session: TLS is up and the VLESS request header has
+/// been sent. The VLESS response header is validated lazily on the first
+/// [`VlessSession::read`] (see [`connect`]); application data is proxied over
+/// [`VlessSession::read`] / [`VlessSession::write`].
 ///
 /// Generic over the underlying stream type `S` (the stream passed to
 /// [`connect`]); the session holds the TLS stream wrapping it.
 pub struct VlessSession<S> {
     tls: tokio_rustls::client::TlsStream<S>,
+    /// `true` until the VLESS response header has been consumed by a read.
+    ///
+    /// The reference Xray server batches the response header with the first
+    /// body data (a `BufferedWriter` + `SetFlushNext` around the connection:
+    /// `proxy/vless/inbound/inbound.go`), so the header may only arrive once
+    /// the target's response flows. The reference Xray client parses the
+    /// response header lazily on first read the same way (the `responseReader`
+    /// in `proxy/vless/multiplex/connection.go`). Parsing eagerly in `connect`
+    /// would deadlock against a real server whenever the caller has not sent
+    /// any data yet.
+    response_pending: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> VlessSession<S> {
     /// Read up to `buf.len()` bytes of proxied application data. Zero with a
     /// nonempty buffer means EOF.
+    ///
+    /// The first call consumes (and validates) the VLESS response header
+    /// before returning application data; the response header is never
+    /// surfaced to the caller.
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if self.response_pending {
+            self.read_response_header().await?;
+            self.response_pending = false;
+        }
         self.tls.read(buf).await.map_err(Error::from)
+    }
+
+    /// Read and validate the VLESS response header: version (1) + addons
+    /// length (1) + addons. Blocks until the header arrives; a real server
+    /// may only send it together with the first response data.
+    async fn read_response_header(&mut self) -> Result<()> {
+        // read_exact handles partial TLS reads correctly.
+        let mut version = [0u8; 1];
+        self.tls
+            .read_exact(&mut version)
+            .await
+            .map_err(Error::from)?;
+        let mut addons_len = [0u8; 1];
+        self.tls
+            .read_exact(&mut addons_len)
+            .await
+            .map_err(Error::from)?;
+        let len = addons_len[0] as usize;
+        let mut addons_buf = vec![0u8; len];
+        if len > 0 {
+            self.tls
+                .read_exact(&mut addons_buf)
+                .await
+                .map_err(Error::from)?;
+        }
+
+        // Reassemble and validate the response header via the codec.
+        let mut response_bytes = Vec::with_capacity(2 + len);
+        response_bytes.push(version[0]);
+        response_bytes.push(addons_len[0]);
+        response_bytes.extend_from_slice(&addons_buf);
+        let (_response, _consumed) = decode_response_header(&response_bytes, 0)?;
+        Ok(())
     }
 
     /// Write one partial write of application data; the caller advances by the
@@ -76,12 +129,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessSession<S> {
     }
 }
 
-/// Perform the VLESS-over-TLS handshake over `stream` and return an established
-/// session.
+/// Perform the VLESS-over-TLS handshake over `stream` and return an
+/// established session.
 ///
 /// Flow: TLS handshake → send the VLESS request header (TCP command, the
-/// configured target) → read and validate the VLESS response header. On
-/// success the session is ready to proxy application data.
+/// configured target). The VLESS response header is deliberately NOT read
+/// here: the reference Xray server buffers it and only flushes it together
+/// with the first body data, so reading it eagerly would deadlock whenever
+/// the caller has not sent application data yet. The response header is
+/// consumed and validated lazily by the first [`VlessSession::read`],
+/// mirroring the reference client (Xray `responseReader`). Servers that send
+/// the response header immediately are handled identically.
 ///
 /// The account id is treated as secret and never surfaced in errors.
 pub async fn connect<S>(stream: S, config: VlessClientConfig) -> Result<VlessSession<S>>
@@ -110,24 +168,8 @@ where
     )?;
     tls.write_all(&header).await.map_err(Error::from)?;
 
-    // Read the VLESS response header: version (1) + addons length (1) + addons.
-    // read_exact handles partial TLS reads correctly.
-    let mut version = [0u8; 1];
-    tls.read_exact(&mut version).await.map_err(Error::from)?;
-    let mut addons_len = [0u8; 1];
-    tls.read_exact(&mut addons_len).await.map_err(Error::from)?;
-    let len = addons_len[0] as usize;
-    let mut addons_buf = vec![0u8; len];
-    if len > 0 {
-        tls.read_exact(&mut addons_buf).await.map_err(Error::from)?;
-    }
-
-    // Reassemble and validate the response header via the codec.
-    let mut response_bytes = Vec::with_capacity(2 + len);
-    response_bytes.push(version[0]);
-    response_bytes.push(addons_len[0]);
-    response_bytes.extend_from_slice(&addons_buf);
-    let (_response, _consumed) = decode_response_header(&response_bytes, 0)?;
-
-    Ok(VlessSession { tls })
+    Ok(VlessSession {
+        tls,
+        response_pending: true,
+    })
 }

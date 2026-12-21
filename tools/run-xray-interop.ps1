@@ -1,0 +1,72 @@
+# Builds the Xray-core binary from the pinned baseline (upstream/sources.json)
+# and runs the VLESS interop test against a real server. The reference is used
+# as a black-box server only; nothing is ported into Aeris (clean room).
+#
+# Usage:
+#   pwsh tools/run-xray-interop.ps1 [-XraySrc <dir>] [-SkipBuild]
+#
+# The checkout revision is verified against the pinned baseline before
+# building; the binary lands in target/interop/ (git-ignored).
+
+[CmdletBinding()]
+param(
+    [string]$XraySrc = (Join-Path $env:TEMP "aeris-xray-src"),
+    [switch]$SkipBuild
+)
+
+$ErrorActionPreference = "Stop"
+$repoRoot = Split-Path -Parent $PSScriptRoot
+
+# 1. Pinned baseline from sources.json (single source of truth).
+$sources = Get-Content (Join-Path $repoRoot "upstream\sources.json") -Raw | ConvertFrom-Json
+$xray = $sources | Where-Object { $_.repository -eq "XTLS/Xray-core" }
+if (-not $xray -or -not $xray.baseline) {
+    throw "XTLS/Xray-core baseline not found in upstream/sources.json"
+}
+$baseline = $xray.baseline
+Write-Host "Pinned Xray-core baseline: $baseline"
+
+# 2. Checkout at the exact baseline (shallow) and verify the revision.
+if (-not (Test-Path (Join-Path $XraySrc ".git"))) {
+    New-Item -ItemType Directory -Force -Path $XraySrc | Out-Null
+    Push-Location $XraySrc
+    git init 2>&1 | Out-Null
+    git remote add origin "https://github.com/XTLS/Xray-core"
+    Pop-Location
+}
+Push-Location $XraySrc
+git fetch --depth 1 origin $baseline 2>&1 | Select-Object -Last 1
+git checkout -f FETCH_HEAD 2>&1 | Select-Object -Last 1
+$head = (git rev-parse HEAD).Trim()
+if ($head -ne $baseline) {
+    Pop-Location
+    throw "checkout HEAD $head does not match pinned baseline $baseline"
+}
+Write-Host "Checkout verified: $head"
+
+# 3. Build the server binary.
+if (-not $SkipBuild) {
+    if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
+        Pop-Location
+        throw "Go toolchain not found; install Go to build the Xray interop server"
+    }
+    $binPath = Join-Path $repoRoot "target\interop\xray.exe"
+    New-Item -ItemType Directory -Force -Path (Split-Path $binPath) | Out-Null
+    go build -o $binPath ./main
+    if ($LASTEXITCODE -ne 0) {
+        Pop-Location
+        throw "go build failed with exit code $LASTEXITCODE"
+    }
+    Write-Host "Built: $binPath"
+}
+Pop-Location
+
+# 4. Run the interop test (it reads AERIS_XRAY_BIN and skips without it).
+$env:AERIS_XRAY_BIN = Join-Path $repoRoot "target\interop\xray.exe"
+if (-not (Test-Path $env:AERIS_XRAY_BIN)) {
+    throw "server binary not found: $($env:AERIS_XRAY_BIN) (drop -SkipBuild or build first)"
+}
+cargo test -p aeris-vless --test xray_server -- --nocapture
+$exit = $LASTEXITCODE
+Write-Host "Interop test exit code: $exit"
+exit $exit
