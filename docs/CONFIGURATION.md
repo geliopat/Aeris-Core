@@ -46,7 +46,21 @@ rules:
 
 ## 3. Протоколы
 
-VLESS с REALITY, Vision, XHTTP, XUDP; VMess, Trojan, SS/2022, Hysteria2, TUIC, AnyTLS, WireGuard и актуальные и предыдущие официальные версии AmneziaWG, SOCKS5, HTTP/HTTPS, NaiveProxy (HTTP/2 и HTTP/3 по возможностям эталона). Проверить формат `network`, `tls`, `reality-opts`, `client-fingerprint`, `flow`, `xhttp-opts`, `dialer-proxy` по реальному эталону FlClashX и Xray-core. XHTTP modes auto/packet-up/stream-up/stream-one, XMUX, separate download settings и пути — не вводить несовместимый формат без документации миграции. Неподдерживаемые протоколы перечислены в SPECIFICATION.
+VLESS с REALITY, Vision, XHTTP, XUDP; VMess, Trojan, SS/2022, Hysteria2, TUIC, AnyTLS, WireGuard и актуальные и предыдущие официальные версии AmneziaWG, SOCKS5, HTTP/HTTPS, NaiveProxy (HTTP/2 и HTTP/3 по возможностям эталона). Формат `network`, `tls`, `reality-opts`, `client-fingerprint`, `flow`, `xhttp-opts`, `dialer-proxy` проверен по реальному эталону: Mihomo v1.19.35 (`af0c8cd6`, клиентский YAML сборки FlClashX) и Xray-core (`7f6bd90`, серверный протокол). XHTTP modes auto/packet-up/stream-up/stream-one, XMUX, separate download settings и пути — не вводить несовместимый формат без документации миграции. Неподдерживаемые протоколы перечислены в SPECIFICATION.
+
+Утверждённая схема протокольных полей `proxies[]` (значения и defaults по эталону):
+
+| Поле | Протоколы | Допустимые значения | По умолчанию | Источник (эталон) |
+|---|---|---|---|---|
+| `uuid` | vless | строка UUID, обязательно | — | `VlessOption.UUID` |
+| `tls` | все | булево | `false` | `VlessOption.TLS` |
+| `network` | vless/vmess/trojan | `tcp`, `ws`, `http`, `h2`, `grpc`, `xhttp` | `tcp` | `VlessOption.Network`, `StreamConnContext` |
+| `flow` | vless | `""`, `xtls-rprx-vision` | `""` | `VlessOption.Flow`, `NewVless` |
+| `client-fingerprint` | все | `""`, `none`, `random`, `randomized`, `chrome`, `firefox`, `safari`, `ios`, `android`, `edge`, `360`, `qq`, `chrome120`, `firefox120`, `safari16`; устаревшие `chrome_psk`, `chrome_psk_shuffle`, `chrome_padding_psk_shuffle`, `chrome_pq`, `chrome_pq_psk` | `""` (выключен) | `component/tls/utls.go`, `GetFingerprint` |
+| `reality-opts` | vless/vmess/trojan | `public-key` — обязателен, base64url без выравнивания, ровно 32 байта X25519; `short-id` — опционален, hex, не более 8 байт; `support-x25519mlkem768` — булево | блок выключен | `RealityOptions`, `RealityMaxShortIDLen` |
+| `xhttp-opts` | vless | `mode`: `auto`, `packet-up`, `stream-up`, `stream-one`; `host`, `path`, `headers`, поля обфускации, XMUX `reuse-settings`, `download-settings` — формат эталона | `mode` = `auto` | `XHTTPOptions`, `XHTTPReuseSettings`, `XHTTPDownloadSettings` |
+
+Aeris строже эталона (fail-closed); расхождения намеренные и задокументированы в коде `aeris-config::protocol`: неизвестные ключи внутри блоков `reality-opts`/`xhttp-opts` и протокольные поля неверного типа отклоняются (эталон их игнорирует); `network`/`flow`/`reality-opts`/`xhttp-opts` на протоколах, где их нет в эталоне, отклоняются; `reality-opts` требует `public-key` (эталон молча выключает REALITY при пустом ключе); `tls: false` в сочетании с `reality-opts` — противоречие и отклоняется; `null` в булевых полях отклоняется (эталон приводит к `false`); неизвестное имя `client-fingerprint` отклоняется (эталон предупреждает и продолжает). Устаревшие отпечатки принимаются ради совместимости, но поддержка не заявляется. Формат XHTTP полностью совпадает с эталоном, миграция не требуется. Схема не означает поддержку в runtime: варианты протоколов активируются только после межоперационных тестов (SPECIFICATION §3). Полная карта значений — в юнит-тестах `aeris-config::protocol` и фикстурах `crates/aeris-config/tests/fixtures/protocol.yaml`.
 
 На этапе 6 зафиксировать распознавание официальных вариантов AmneziaWG, параметры обфускации каждой версии и диагностику несовместимых комбинаций. Сохранить обычный WireGuard и существующие конфигурации и подписки Mihomo, FlClashX, FlClashZ и Remnawave в пределах представимых в них параметров. Новые представления описать отдельно, без молчаливой замены протокола или параметров.
 

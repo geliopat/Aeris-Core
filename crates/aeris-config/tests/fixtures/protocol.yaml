@@ -1,0 +1,63 @@
+# Synthetic Mihomo-style fixture for the protocol field schema (PROTO-01, 5.1b).
+# No real credentials or endpoints; the REALITY public key is synthetic
+# (base64url of bytes 0..32) and validates shape only, not curve usage.
+mode: rule
+proxies:
+  - name: vless-reality-xhttp
+    type: vless
+    server: proxy.example
+    port: 443
+    uuid: "00000000-0000-4000-8000-000000000000"
+    tls: true
+    network: xhttp
+    flow: xtls-rprx-vision
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8
+      short-id: 6ba85179f3a2b4c5
+      support-x25519mlkem768: true
+    xhttp-opts:
+      mode: packet-up
+      host: example.org
+      path: /xhttp
+      headers:
+        Host: example.org
+      no-grpc-header: true
+      max-receive-buffer-per-stream: 1024
+      reuse-settings:
+        max-concurrency: "4"
+        h-keep-alive-period: 30
+      download-settings:
+        server: download.example
+        port: 8443
+        tls: true
+        client-fingerprint: firefox120
+        alpn: [h2]
+        reality-opts:
+          public-key: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8
+        ech-opts: {}
+  - name: vmess-ws
+    type: vmess
+    server: proxy2.example
+    port: 443
+    tls: true
+    network: ws
+    client-fingerprint: none
+  - name: trojan-tcp
+    type: trojan
+    server: proxy3.example
+    port: 443
+    tls: true
+    network: tcp
+    reality-opts:
+      public-key: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8
+  - name: ss-minimal
+    type: ss
+    server: proxy4.example
+    port: 8388
+proxy-groups:
+  - name: Example
+    type: select
+    proxies: [vless-reality-xhttp, DIRECT]
+rules:
+  - MATCH,Example
