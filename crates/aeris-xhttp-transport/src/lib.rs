@@ -35,6 +35,6 @@ pub mod xmux;
 
 pub use client::{HttpClient, HttpClientConfig, build_http_request};
 pub use download::{DownloadOrchestrator, DownloadSettingsConfig};
-pub use h3::{H3Client, H3ClientConfig};
+pub use h3::{H3Client, H3ClientConfig, H3Downlink, H3Guard, H3StreamSession, StreamUpSessionH3};
 pub use stream::{BoxedBody, BytesBody, StreamBody, StreamUpSessionH2, UplinkGuard, box_body};
 pub use xmux::{XmuxConfig, XmuxManager, XmuxPermit};

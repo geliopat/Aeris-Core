@@ -318,9 +318,7 @@ pub fn build_h2_request(
     prepared: &PreparedRequest,
     target: &RequestTarget,
 ) -> Result<hyper::http::Request<()>, Error> {
-    let mut request = request_head(prepared, target)?
-        .body(())
-        .map_err(|_| Error::RequestBuild)?;
+    let mut request = build_headless_request(prepared, target)?;
     // D-35: Chromium HEADERS stream priority (clean-room capture of a real
     // Edge request: dep=0 root, exclusive, weight=255). Emitted by the h2
     // fork patch via request extensions (D-33 surface: HEADERS frame bytes).
@@ -328,6 +326,18 @@ pub fn build_h2_request(
         .extensions_mut()
         .insert(h2::StreamDependency::root_exclusive(255));
     Ok(request)
+}
+
+/// Build a bodyless [`http::Request`] for transports that carry the body
+/// out-of-band (h3 stream modes reuse the identical head assembly: URL,
+/// method, headers, cookies — [`request_head`]).
+pub fn build_headless_request(
+    prepared: &PreparedRequest,
+    target: &RequestTarget,
+) -> Result<hyper::http::Request<()>, Error> {
+    request_head(prepared, target)?
+        .body(())
+        .map_err(|_| Error::RequestBuild)
 }
 
 /// Assemble URL + method + headers + cookies into a request builder (no body).

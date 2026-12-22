@@ -24,8 +24,298 @@ use aeris_xhttp::{BodyKind, Error, PreparedRequest, RequestTarget};
 use bytes::{Buf, Bytes};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Endpoint};
+use tokio::sync::mpsc;
 
-use crate::client::build_http_request;
+use crate::client::{build_headless_request, build_http_request};
+
+/// Abort-on-drop guard for the background tasks of one h3 session (driver,
+/// uplink pump, downlink forwarder). Mirrors [`crate::stream::UplinkGuard`]
+/// but covers a task set.
+pub struct H3Guard(Vec<tokio::task::JoinHandle<()>>);
+
+impl H3Guard {
+    fn new(handles: Vec<tokio::task::JoinHandle<()>>) -> Self {
+        Self(handles)
+    }
+}
+
+impl Drop for H3Guard {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+/// Incremental h3 downlink: response chunks forwarded by a background task
+/// into a bounded channel. Reading blocks per chunk; the session guard aborts
+/// the forwarder when the session drops (fail-closed, no leaked tasks).
+pub struct H3Downlink {
+    rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+}
+
+impl H3Downlink {
+    /// Next response chunk, or `None` when the server ended the stream.
+    pub async fn next(&mut self) -> Option<Result<Bytes, std::io::Error>> {
+        self.rx.recv().await
+    }
+
+    /// Aggregate chunks until `min_bytes` collected or the per-frame budget
+    /// (5s) / `deadline` passes — mirrors `execute_packet_downlink` bounds.
+    pub async fn read_until(&mut self, min_bytes: usize, deadline: Duration) -> Vec<u8> {
+        let mut out = Vec::new();
+        let limit = tokio::time::Instant::now() + deadline;
+        while out.len() < min_bytes && tokio::time::Instant::now() < limit {
+            match tokio::time::timeout(Duration::from_secs(5), self.rx.recv()).await {
+                Ok(Some(Ok(chunk))) => out.extend_from_slice(&chunk),
+                Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+            }
+        }
+        out
+    }
+}
+
+/// Stream-one session over h3 (PROTO-01 h3-стрим): single full-duplex QUIC
+/// stream; uplink pumped from the caller channel, downlink read incrementally.
+pub struct H3StreamSession {
+    /// HTTP status of the response head (checked 2xx before return).
+    pub status: u16,
+    /// Incremental response body.
+    pub downlink: H3Downlink,
+    /// Keeps the h3 sender alive: h3 0.0.9 closes the connection when the
+    /// last sender handle drops (`connection.rs` Drop). Dropped with the
+    /// session — closing the session closes the connection.
+    _sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    _guard: H3Guard,
+}
+
+/// Stream-up session over h3: downlink GET stream + fire-and-forget uplink
+/// POST stream on the same QUIC connection (Xray does not flush the uplink
+/// response promptly — failures surface on the downlink, mirroring the h2
+/// path finding).
+pub struct StreamUpSessionH3 {
+    /// Incremental downlink body.
+    pub downlink: H3Downlink,
+    /// Keeps the h3 sender alive (see [`H3StreamSession::_sender`]).
+    _sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    _guard: H3Guard,
+}
+
+/// Per-frame budget for downlink forwarding (same as the buffered paths).
+const H3_FRAME_BUDGET: Duration = Duration::from_secs(5);
+
+impl H3Client {
+    /// Stream-one over h3 (PROTO-01 h3-стрим): one full-duplex QUIC stream,
+    /// split via `RequestStream::split` so the uplink pump and the downlink
+    /// forwarder run concurrently. Status checked 2xx before return; all
+    /// background tasks die with the returned session guard.
+    pub async fn execute_stream_one_h3(
+        &self,
+        prepared: &PreparedRequest,
+        target: &RequestTarget,
+        body_rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+        deadline: Duration,
+    ) -> Result<H3StreamSession, Error> {
+        let request = build_headless_request(prepared, target)?;
+        let (driver, mut send_request) = self.h3_handshake(target, deadline).await?;
+        let (send, mut recv) = send_request
+            .send_request(request)
+            .await
+            .map_err(|_| Error::Transport)?
+            .split();
+
+        // Uplink pump starts BEFORE awaiting the response head: Xray may
+        // reset a stream-one request whose body never starts (mirrors the
+        // chromium_h2_open ordering).
+        let pump = Self::spawn_uplink_pump(send, body_rx);
+
+        let status = match Self::await_status(&mut recv, deadline).await {
+            Ok(status) => status,
+            Err(e) => {
+                // Error path: abort the pump so it cannot outlive the failed
+                // call (no leaked task while the caller holds the receiver).
+                pump.abort();
+                return Err(e);
+            }
+        };
+        let (dl_tx, dl_rx) = mpsc::channel(8);
+        let forward = Self::spawn_forwarder(recv, dl_tx);
+        Ok(H3StreamSession {
+            status,
+            downlink: H3Downlink { rx: dl_rx },
+            _sender: send_request,
+            _guard: H3Guard::new(vec![driver, forward, pump]),
+        })
+    }
+
+    /// Stream-up over h3: downlink GET stream (status-checked, forwarded
+    /// incrementally) + fire-and-forget uplink POST stream on the same QUIC
+    /// connection. Xray does not flush the uplink response promptly in
+    /// stream-up mode (h2-path finding), so its head is not inspected —
+    /// failures surface on the downlink.
+    pub async fn execute_stream_up_h3(
+        &self,
+        downlink_prepared: &PreparedRequest,
+        uplink_prepared: &PreparedRequest,
+        target: &RequestTarget,
+        body_rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+        deadline: Duration,
+    ) -> Result<StreamUpSessionH3, Error> {
+        let down_request = build_headless_request(downlink_prepared, target)?;
+        let up_request = build_headless_request(uplink_prepared, target)?;
+        let (driver, mut send_request) = self.h3_handshake(target, deadline).await?;
+
+        // Downlink GET first (status-checked before the session is returned).
+        let (_, mut recv) = send_request
+            .send_request(down_request)
+            .await
+            .map_err(|_| Error::Transport)?
+            .split();
+        Self::await_status(&mut recv, deadline).await?;
+        let (dl_tx, dl_rx) = mpsc::channel(8);
+        let forward = Self::spawn_forwarder(recv, dl_tx);
+
+        // Uplink POST fire-and-forget on a second stream of the same
+        // connection (h3 multiplexes; browser-like topology).
+        let mut send = send_request
+            .send_request(up_request)
+            .await
+            .map_err(|_| Error::Transport)?
+            .split()
+            .0;
+        let pump = tokio::spawn(async move {
+            let mut body_rx = body_rx;
+            while let Some(chunk) = body_rx.recv().await {
+                match chunk {
+                    Ok(data) => {
+                        if send.send_data(data).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = send.finish().await;
+        });
+
+        Ok(StreamUpSessionH3 {
+            downlink: H3Downlink { rx: dl_rx },
+            _sender: send_request,
+            _guard: H3Guard::new(vec![driver, forward, pump]),
+        })
+    }
+
+    /// Dial QUIC + h3 client handshake and spawn the connection driver.
+    async fn h3_handshake(
+        &self,
+        target: &RequestTarget,
+        deadline: Duration,
+    ) -> Result<
+        (
+            tokio::task::JoinHandle<()>,
+            h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+        ),
+        Error,
+    > {
+        let addr = target
+            .host
+            .parse::<SocketAddr>()
+            .map_err(|_| Error::InvalidUrl)?;
+        let sni = self
+            .config
+            .server_name
+            .clone()
+            .unwrap_or_else(|| host_only(&target.host));
+        let conn = tokio::time::timeout(deadline, self.dial(addr, &sni))
+            .await
+            .map_err(|_| Error::Transport)??;
+        let quic_conn = h3_quinn::Connection::new(conn);
+        let (mut driver, send_request) = tokio::time::timeout(deadline, h3::client::new(quic_conn))
+            .await
+            .map_err(|_| Error::Transport)?
+            .map_err(|_| Error::Transport)?;
+        let driver = tokio::spawn(async move {
+            let _ = std::future::poll_fn(move |cx| driver.poll_close(cx)).await;
+        });
+        Ok((driver, send_request))
+    }
+
+    /// Await the response head bounded by `deadline`, check 2xx.
+    async fn await_status<S: h3::quic::RecvStream + Send>(
+        recv: &mut h3::client::RequestStream<S, Bytes>,
+        deadline: Duration,
+    ) -> Result<u16, Error> {
+        let resp = tokio::time::timeout(deadline, recv.recv_response())
+            .await
+            .map_err(|_| Error::Transport)?
+            .map_err(|_| Error::Transport)?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(Error::UnexpectedStatus(status));
+        }
+        Ok(status)
+    }
+
+    /// Spawn the downlink forwarder: relay response chunks into the session
+    /// channel with a per-frame budget; the sender drops on stream end so
+    /// [`H3Downlink::next`] yields `None`.
+    fn spawn_forwarder<S: h3::quic::RecvStream + Send + 'static>(
+        mut recv: h3::client::RequestStream<S, Bytes>,
+        dl_tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                match tokio::time::timeout(H3_FRAME_BUDGET, recv.recv_data()).await {
+                    Ok(Ok(Some(mut buf))) => {
+                        let mut agg = bytes::BytesMut::with_capacity(buf.remaining());
+                        while buf.has_remaining() {
+                            agg.extend_from_slice(buf.chunk());
+                            buf.advance(buf.remaining());
+                        }
+                        if dl_tx.send(Ok(agg.freeze())).await.is_err() {
+                            break; // caller stopped reading
+                        }
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(_e)) => {
+                        let _ = dl_tx
+                            .send(Err(std::io::Error::other("h3 downlink failed")))
+                            .await;
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = dl_tx
+                            .send(Err(std::io::Error::other("h3 downlink failed")))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        })
+    }
+
+    /// Spawn the uplink pump: relay channel chunks into the request stream;
+    /// producer error or channel close ends the upload (`finish()` on close —
+    /// fail-closed on error: the server sees a truncated stream).
+    fn spawn_uplink_pump<S: h3::quic::SendStream<Bytes> + Send + 'static>(
+        mut send: h3::client::RequestStream<S, Bytes>,
+        mut body_rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Some(chunk) = body_rx.recv().await {
+                match chunk {
+                    Ok(data) => {
+                        if send.send_data(data).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = send.finish().await;
+        })
+    }
+}
 
 /// HTTP/3 client configuration.
 #[derive(Debug, Clone)]
