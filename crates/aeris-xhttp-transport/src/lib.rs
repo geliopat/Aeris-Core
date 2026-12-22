@@ -28,6 +28,7 @@
 
 pub mod client;
 pub mod download;
+pub mod h2_chromium;
 pub mod h3;
 pub mod stream;
 pub mod xmux;

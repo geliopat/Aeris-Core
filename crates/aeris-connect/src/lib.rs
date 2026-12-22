@@ -402,8 +402,10 @@ pub async fn connect_xhttp(
     let downlink_fut = async {
         let client = HttpClient::with_tls_config(config.clone(), (*tls).clone())
             .map_err(ConnectError::XHttp)?;
+        // Chromium-fingerprinted h2 path (D-35 slice 2): fresh TCP+TLS+h2
+        // with the Chromium SETTINGS set, mirroring the reference Dial-per-get.
         client
-            .execute_packet_downlink(&get_req, &target, min_bytes, Duration::from_secs(15))
+            .execute_chromium_h2(&get_req, &target, min_bytes, Duration::from_secs(15))
             .await
             .map_err(ConnectError::XHttp)
     };
@@ -443,7 +445,7 @@ pub async fn connect_xhttp(
             let client = HttpClient::with_tls_config(config.clone(), (*tls).clone())
                 .map_err(ConnectError::XHttp)?;
             client
-                .execute(&post_req, &target)
+                .execute_chromium_h2(&post_req, &target, 0, Duration::from_secs(15))
                 .await
                 .map_err(ConnectError::XHttp)?;
             last_write = Some(tokio::time::Instant::now());

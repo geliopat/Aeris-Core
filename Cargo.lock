@@ -133,6 +133,7 @@ dependencies = [
  "aeris-vless",
  "aeris-xhttp",
  "bytes",
+ "h2",
  "h3",
  "h3-quinn",
  "http-body-util",
@@ -143,6 +144,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

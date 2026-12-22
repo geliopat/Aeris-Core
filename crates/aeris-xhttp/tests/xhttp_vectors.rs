@@ -391,9 +391,7 @@ fn meta_apply_matches_go_oracle() {
             .iter()
             .filter(|(k, _)| {
                 !k.eq_ignore_ascii_case("Referer")
-                    && !MASQUERADE_HEADERS
-                        .iter()
-                        .any(|m| k.eq_ignore_ascii_case(m))
+                    && !MASQUERADE_HEADERS.iter().any(|m| k.eq_ignore_ascii_case(m))
             })
             .collect();
 

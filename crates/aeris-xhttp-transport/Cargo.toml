@@ -20,6 +20,14 @@ hyper-util = { version = "=0.1.22", features = ["http1", "http2", "client", "cli
 # Rustls + hyper integration for pure-rust HTTPS (D-30: aws-lc-rs backend).
 # Pinned; MSRV 1.85 (workspace 1.89 compatible). Apache-2.0 OR ISC OR MIT.
 hyper-rustls = { version = "=0.27.11", features = ["http2"] }
+# Direct h2 client for the Chromium fingerprint path (D-35 slice 2):
+# hyper-util does not expose header_table_size/enable_push, so the SETTINGS
+# set is configured on h2 directly. Version matches the hyper-resolved lock
+# entry. Pinned; MIT OR Apache-2.0 (already in the tree via hyper).
+h2 = "=0.4.21"
+# TLS client connector for the Chromium path (tokio-rustls model; the same
+# pinned version/features as aeris-tls — no crypto backend change, D-30).
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 
 # Body adapter: wraps Bytes into a type implementing http_body::Body
 # (hyper 1.x Client<C, B> requires B: Body; Bytes alone does not).
@@ -49,9 +57,15 @@ h3-quinn = "=0.0.12"
 
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["rt", "macros", "test-util", "net", "io-util"] }
+# Direct h2 fixture for the Chromium exchange test (same pin as main dep).
+h2 = "=0.4.21"
+bytes = "=1.12.2"
+hyper = { version = "=1.13.1", features = ["http1", "http2", "client"] }
 # VLESS codec for interop test framing.
 aeris-vless = { path = "../aeris-vless", version = "=0.1.0" }
 # Self-signed certificate generation for interop test.
 rcgen = "=0.14.12"
 # XHTTP request preparation for interop test.
 aeris-xhttp = { path = "../aeris-xhttp", version = "=0.1.0" }
+
+
