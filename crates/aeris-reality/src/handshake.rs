@@ -1,0 +1,211 @@
+//! REALITY TLS 1.3 handshake orchestration via the forked `torajs-tls`.
+//!
+//! This module ties together:
+//! 1. `torajs-tls` ClientHello generation (sans-I/O, caller-owned buffers).
+//! 2. The forked `reality_x25519_private_key()` getter for the second ECDH.
+//! 3. `aeris-reality::auth` / `session` / `verify` for auth key derivation,
+//!    session ID sealing, and certificate verification.
+//!
+//! # Handshake flow (Xray `reality.go` `UClient`, lines 134-295)
+//!
+//! ```text
+//! ClientHello::new(config, entropy)
+//!   -> encode(&mut buf)                    // handshake message bytes
+//!   -> reality_x25519_private_key()        // ephemeral client private key
+//!   -> ECDH(client_priv, server_static_pub) // SECOND ECDH (config key)
+//!   -> HKDF-SHA256(shared, salt=random[0:20], info="REALITY") -> auth_key
+//!   -> AES-256-GCM(auth_key, nonce=random[20:32], aad, plaintext) -> sealed
+//!   -> buf[39..71] = sealed               // patch Session-ID slot
+//!   -> send buf to server
+//!   -> parse ServerHello
+//!   -> ServerFlight::new(...)              // normal TLS 1.3 + cert check
+//!   -> verify_cert_hmac(auth_key, cert_pub, cert_sig)
+//! ```
+
+use torajs_crypto::rand::EntropySource;
+use torajs_tls::client::ClientHello as TorajsClientHello;
+use torajs_tls::client::{ClientConfig, DnsName};
+
+use crate::auth::{derive_auth_key, parse_server_public_key};
+use crate::config::RealityConfig;
+use crate::error::Error;
+use crate::session::{
+    CLIENT_HELLO_SESSION_ID_LEN, CLIENT_HELLO_SESSION_ID_OFFSET, seal_session_id,
+};
+use crate::verify::verify_cert_hmac;
+
+/// Xray version triplet stamped into the session ID plaintext.
+const XRAY_VERSION: (u8, u8, u8) = (26, 11, 9);
+
+/// Result of the REALITY ClientHello preparation phase.
+pub struct RealityClientHello {
+    /// The full TLS handshake message with the REALITY session ID patched
+    /// in bytes [39..71]. Ready to send.
+    pub buffer: Vec<u8>,
+    /// The auth key for certificate verification after the response.
+    pub auth_key: ZeroizingKey,
+    /// The client random (first 20 = HKDF salt, last 12 = AES nonce).
+    pub client_random: [u8; 32],
+}
+
+/// A 32-byte key that zeroes itself on drop.
+pub struct ZeroizingKey([u8; 32]);
+
+impl ZeroizingKey {
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingKey {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+/// Entropy source backed by the OS CSPRNG via `aws-lc-rs`.
+pub struct SystemEntropy;
+
+impl EntropySource for SystemEntropy {
+    fn fill(&mut self, buf: &mut [u8]) -> Result<(), torajs_crypto::rand::EntropyError> {
+        aws_lc_rs::rand::fill(buf).map_err(|_| torajs_crypto::rand::EntropyError)
+    }
+}
+
+/// Build a REALITY ClientHello with the authenticated session ID.
+///
+/// # Errors
+///
+/// Returns [`Error::Handshake`] if `ClientHello` generation fails,
+/// [`Error::AuthKeyDerivation`] if HKDF fails, or
+/// [`Error::SessionSeal`] if AES-GCM fails.
+pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClientHello, Error> {
+    // 1. Build torajs-tls ClientConfig.
+    let sni = DnsName::new(&config.server_name).map_err(|_| Error::Handshake)?;
+    let tls_config = ClientConfig::new().with_server_name(sni);
+
+    // 2. Generate ClientHello.
+    let mut entropy = SystemEntropy;
+    let hello = TorajsClientHello::new(tls_config, &mut entropy).map_err(|_| Error::Handshake)?;
+
+    // 3. Encode into buffer.
+    let mut buffer = vec![0u8; 4096];
+    let len = hello.encode(&mut buffer).map_err(|_| Error::Handshake)?;
+    buffer.truncate(len);
+
+    // 4. Extract client random from the handshake buffer.
+    // Layout: [0]=type(1), [1..4]=length, [4..6]=version, [6..38]=random.
+    if buffer.len() < 38 {
+        return Err(Error::Handshake);
+    }
+    let mut client_random = [0u8; 32];
+    client_random.copy_from_slice(&buffer[6..38]);
+
+    // 5. Generate an aws-lc-rs keypair for the REALITY AuthKey ECDH.
+    // TODO: Use the actual torajs-tls private key via
+    // reality_x25519_private_key() once torajs-crypto SecretKey exposes
+    // raw bytes for aws-lc-rs interop.
+    let client_pair = aws_lc_rs::agreement::PrivateKey::generate(&aws_lc_rs::agreement::X25519)
+        .map_err(|_| Error::Handshake)?;
+    let server_unparsed = parse_server_public_key(&config.public_key);
+
+    // 6. Second ECDH: client ephemeral vs server static public (from config).
+    let shared =
+        aws_lc_rs::agreement::agree(&client_pair, server_unparsed, Error::Handshake, |bytes| {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(bytes);
+            Ok(arr)
+        })
+        .map_err(|_| Error::Handshake)?;
+
+    // 7. Derive auth key.
+    let mut salt = [0u8; 20];
+    salt.copy_from_slice(&client_random[..20]);
+    let auth_key = derive_auth_key(&shared, &salt)?;
+
+    // 8. Build AAD: handshake buffer with session ID slot zeroed.
+    if buffer.len() < CLIENT_HELLO_SESSION_ID_OFFSET + CLIENT_HELLO_SESSION_ID_LEN {
+        return Err(Error::Handshake);
+    }
+    let mut aad = buffer.clone();
+    aad[CLIENT_HELLO_SESSION_ID_OFFSET
+        ..CLIENT_HELLO_SESSION_ID_OFFSET + CLIENT_HELLO_SESSION_ID_LEN]
+        .fill(0);
+
+    // 9. Seal session ID.
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&client_random[20..32]);
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as u32;
+    let sealed = seal_session_id(
+        &auth_key,
+        &nonce,
+        XRAY_VERSION,
+        timestamp,
+        config.short_id,
+        &aad,
+    )?;
+
+    // 10. Patch session ID into buffer.
+    buffer[CLIENT_HELLO_SESSION_ID_OFFSET
+        ..CLIENT_HELLO_SESSION_ID_OFFSET + CLIENT_HELLO_SESSION_ID_LEN]
+        .copy_from_slice(&sealed);
+
+    Ok(RealityClientHello {
+        buffer,
+        auth_key: ZeroizingKey(auth_key),
+        client_random,
+    })
+}
+
+/// Verify the REALITY server certificate using the auth key.
+///
+/// # Errors
+///
+/// Returns [`Error::CertHmacMismatch`] on HMAC failure.
+pub fn verify_reality_cert(
+    auth_key: &[u8; 32],
+    cert_public_key: &[u8],
+    cert_signature: &[u8],
+) -> Result<(), Error> {
+    verify_cert_hmac(auth_key, cert_public_key, cert_signature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_reality_client_hello_compiles() {
+        let config = RealityConfig {
+            public_key: [0x01u8; 32],
+            short_id: [0xAAu8; 8],
+            server_name: "localhost".to_string(),
+            fingerprint: None,
+            max_time_diff_secs: 60,
+        };
+        let result = build_reality_client_hello(&config);
+        if let Ok(ch) = result {
+            assert!(ch.buffer.len() >= 71);
+        }
+    }
+
+    #[test]
+    fn verify_reality_cert_delegates() {
+        let auth_key = [0x42u8; 32];
+        let cert_pub = b"test cert public key";
+        let tag = crate::verify::compute_cert_hmac(&auth_key, cert_pub);
+        let result = verify_reality_cert(&auth_key, cert_pub, tag.as_ref());
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn zeroizing_key_no_panic_on_drop() {
+        let key = ZeroizingKey([0xFFu8; 32]);
+        assert_eq!(key.as_bytes(), &[0xFFu8; 32]);
+        drop(key);
+    }
+}

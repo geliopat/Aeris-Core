@@ -37,6 +37,7 @@ dependencies = [
  "aws-lc-rs",
  "proptest",
  "thiserror",
+ "torajs-crypto",
  "torajs-tls",
  "zeroize",
 ]
