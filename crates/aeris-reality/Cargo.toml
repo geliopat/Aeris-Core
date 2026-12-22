@@ -27,6 +27,8 @@ zeroize = { version = "=1.8.2", features = ["derive"] }
 [dev-dependencies]
 # Deterministic test vectors.
 proptest = "=1.11.0"
+# Async runtime for interop tests.
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

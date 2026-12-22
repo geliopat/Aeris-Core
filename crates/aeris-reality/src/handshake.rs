@@ -1,7 +1,7 @@
-//! REALITY TLS 1.3 handshake orchestration via the forked `torajs-tls`.
+﻿//! REALITY TLS 1.3 handshake orchestration via the forked `torajs-tls`.
 //!
 //! This module ties together:
-//! 1. `torajs-tls` ClientHello generation (sans-I/O, caller-owned buffers).
+//! 1. `torajs-tls` `ClientHello` generation (sans-I/O, caller-owned buffers).
 //! 2. The forked `reality_x25519_private_key()` getter for the second ECDH.
 //! 3. `aeris-reality::auth` / `session` / `verify` for auth key derivation,
 //!    session ID sealing, and certificate verification.
@@ -26,7 +26,7 @@ use torajs_crypto::rand::EntropySource;
 use torajs_tls::client::ClientHello as TorajsClientHello;
 use torajs_tls::client::{ClientConfig, DnsName};
 
-use crate::auth::{derive_auth_key, parse_server_public_key};
+use crate::auth::derive_auth_key;
 use crate::config::RealityConfig;
 use crate::error::Error;
 use crate::session::{
@@ -37,7 +37,7 @@ use crate::verify::verify_cert_hmac;
 /// Xray version triplet stamped into the session ID plaintext.
 const XRAY_VERSION: (u8, u8, u8) = (26, 11, 9);
 
-/// Result of the REALITY ClientHello preparation phase.
+/// Result of the REALITY `ClientHello` preparation phase.
 pub struct RealityClientHello {
     /// The full TLS handshake message with the REALITY session ID patched
     /// in bytes [39..71]. Ready to send.
@@ -73,7 +73,7 @@ impl EntropySource for SystemEntropy {
     }
 }
 
-/// Build a REALITY ClientHello with the authenticated session ID.
+/// Build a REALITY `ClientHello` with the authenticated session ID.
 ///
 /// # Errors
 ///
@@ -102,27 +102,21 @@ pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClien
     let mut client_random = [0u8; 32];
     client_random.copy_from_slice(&buffer[6..38]);
 
-    // 5. Generate an aws-lc-rs keypair for the REALITY AuthKey ECDH.
-    // TODO: Use the actual torajs-tls private key via
-    // reality_x25519_private_key() once torajs-crypto SecretKey exposes
-    // raw bytes for aws-lc-rs interop.
-    let client_pair = aws_lc_rs::agreement::PrivateKey::generate(&aws_lc_rs::agreement::X25519)
-        .map_err(|_| Error::Handshake)?;
-    let server_unparsed = parse_server_public_key(&config.public_key);
-
-    // 6. Second ECDH: client ephemeral vs server static public (from config).
-    let shared =
-        aws_lc_rs::agreement::agree(&client_pair, server_unparsed, Error::Handshake, |bytes| {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(bytes);
-            Ok(arr)
-        })
+    // 5. Second ECDH for the REALITY AuthKey: the client ephemeral private
+    // key that ACTUALLY went into the ClientHello key_share extension (the
+    // server extracts it from there), vs the server static public key from
+    // the config. Both sides must derive from identical key_share bytes, so
+    // the computation uses the same key material as the ClientHello.
+    let client_priv = hello.reality_x25519_private_key();
+    let server_pub = torajs_crypto::x25519::PublicKey::from_bytes(config.public_key);
+    let shared = client_priv
+        .agree(&server_pub)
         .map_err(|_| Error::Handshake)?;
 
-    // 7. Derive auth key.
+    // 6. Derive auth key: HKDF-SHA256(shared, salt=random[0..20], info="REALITY").
     let mut salt = [0u8; 20];
     salt.copy_from_slice(&client_random[..20]);
-    let auth_key = derive_auth_key(&shared, &salt)?;
+    let auth_key = derive_auth_key(shared.as_bytes(), &salt)?;
 
     // 8. Build AAD: handshake buffer with session ID slot zeroed.
     if buffer.len() < CLIENT_HELLO_SESSION_ID_OFFSET + CLIENT_HELLO_SESSION_ID_LEN {
@@ -136,10 +130,13 @@ pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClien
     // 9. Seal session ID.
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&client_random[20..32]);
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as u32;
+    let timestamp = u32::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+    .unwrap_or_default();
     let sealed = seal_session_id(
         &auth_key,
         &nonce,
@@ -177,6 +174,7 @@ pub fn verify_reality_cert(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::open_session_id;
 
     #[test]
     fn build_reality_client_hello_compiles() {
@@ -191,6 +189,45 @@ mod tests {
         if let Ok(ch) = result {
             assert!(ch.buffer.len() >= 71);
         }
+    }
+
+    /// Round-trip proof: the sealed session ID written into the `ClientHello`
+    /// buffer must open with the auth key the client holds, the nonce from
+    /// the buffer random, and the AAD reconstructed from the same buffer
+    /// (slot zeroed). Mirrors what the server does after extracting the
+    /// client public key from the `key_share` extension.
+    #[test]
+    fn sealed_session_id_round_trips() {
+        let config = RealityConfig {
+            public_key: [0x77u8; 32],
+            short_id: [0xA5u8; 8],
+            server_name: "example.test".to_string(),
+            fingerprint: None,
+            max_time_diff_secs: 60,
+        };
+        let ch = build_reality_client_hello(&config).expect("handshake build");
+
+        // Reconstruct AAD exactly as the server would: from the received
+        // ClientHello with the session-ID slot zeroed.
+        let mut aad = ch.buffer.clone();
+        aad[CLIENT_HELLO_SESSION_ID_OFFSET
+            ..CLIENT_HELLO_SESSION_ID_OFFSET + CLIENT_HELLO_SESSION_ID_LEN]
+            .fill(0);
+
+        let mut sealed = [0u8; CLIENT_HELLO_SESSION_ID_LEN];
+        sealed.copy_from_slice(
+            &ch.buffer[CLIENT_HELLO_SESSION_ID_OFFSET
+                ..CLIENT_HELLO_SESSION_ID_OFFSET + CLIENT_HELLO_SESSION_ID_LEN],
+        );
+
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&ch.client_random[20..32]);
+
+        let session = open_session_id(ch.auth_key.as_bytes(), &nonce, &sealed, &aad)
+            .expect("session must open with client auth key");
+
+        assert_eq!(session.version, XRAY_VERSION);
+        assert_eq!(session.short_id, config.short_id);
     }
 
     #[test]
