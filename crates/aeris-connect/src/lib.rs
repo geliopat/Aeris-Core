@@ -45,6 +45,17 @@ pub struct TargetSpec {
     pub port: u16,
 }
 
+/// REALITY credentials for one node (PROTO-01, stage 5). Parsed from the
+/// `reality-opts` block; both fields are secret material — never logged, never
+/// surfaced in diagnostics (only field paths).
+#[derive(Clone, Debug)]
+pub struct RealityOpts {
+    /// X25519 static public key of the REALITY server (32 bytes).
+    pub public_key: [u8; 32],
+    /// Short ID the server expects in the sealed session plaintext.
+    pub short_id: [u8; 8],
+}
+
 /// A typed description of one proxy node, sufficient to establish a VLESS
 /// connection. Built from validated config by the caller; this layer does not
 /// re-validate the config schema (that is `aeris-config`'s job).
@@ -58,6 +69,8 @@ pub struct NodeSpec {
     pub port: u16,
     /// TLS SNI / certificate-verification name. `None` defaults to [`Self::server`].
     pub server_name: Option<String>,
+    /// REALITY credentials; `None` means plain VLESS-over-TLS.
+    pub reality: Option<RealityOpts>,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -76,6 +89,8 @@ pub enum ConnectError {
     Protocol(aeris_vless::Error),
     /// XHTTP wire-format preparation or transport execution failed.
     XHttp(aeris_xhttp::Error),
+    /// The REALITY handshake or its data exchange failed.
+    Reality(aeris_reality::Error),
     /// The target host could not be represented as a VLESS address.
     InvalidTarget,
     /// A required config field is absent or not of the expected shape.
@@ -95,6 +110,7 @@ impl std::fmt::Display for ConnectError {
             Self::Transport(err) => write!(f, "transport failed: {err}"),
             Self::Protocol(err) => write!(f, "protocol failed: {err}"),
             Self::XHttp(err) => write!(f, "xhttp failed: {err}"),
+            Self::Reality(err) => write!(f, "reality failed: {err}"),
             Self::InvalidTarget => f.write_str("target host is not a valid VLESS address"),
             Self::MissingField(path) => write!(f, "config field is required: {path}"),
             Self::InvalidField(path) => write!(f, "config field has invalid type/format: {path}"),
@@ -111,10 +127,10 @@ impl NodeSpec {
     /// `target` is supplied by the caller — routing is a separate concern from
     /// node identity.
     ///
-    /// Fail-closed on this slice's scope: only VLESS-over-TCP is supported, so
-    /// a non-`tcp` network, a Vision `flow`, a `reality-opts` block, or a
+    /// Fail-closed on this slice's scope: only VLESS-over-TCP/TLS is supported
+    /// (REALITY now parsed; a non-`tcp` network, a Vision `flow`, or a
     /// missing/false `tls` is rejected as [`ConnectError::Unsupported`] rather
-    /// than silently downgraded. Field shapes are re-checked here because this
+    /// than silently downgraded). Field shapes are re-checked here because this
     /// layer must not trust unvalidated input even when the caller ran the
     /// structural checker (defence in depth).
     pub fn from_proxy_json(
@@ -137,6 +153,7 @@ impl NodeSpec {
             .and_then(serde_json::Value::as_u64)
             .and_then(|p| u16::try_from(p).ok())
             .ok_or(ConnectError::InvalidField("proxies[].port"))?;
+        let mut reality: Option<RealityOpts> = None;
 
         // This slice supports VLESS-over-TCP only; reject unsupported features.
         if let Some(net) = obj.get("network").and_then(serde_json::Value::as_str)
@@ -150,7 +167,30 @@ impl NodeSpec {
             return Err(ConnectError::Unsupported("flow (Vision)"));
         }
         if obj.get("reality-opts").is_some() {
-            return Err(ConnectError::Unsupported("reality-opts"));
+            // REALITY is supported on this slice: parse the credentials.
+            // Fail-closed on shape errors (defence in depth; aeris-config
+            // already validated the block structurally).
+            let opts = obj
+                .get("reality-opts")
+                .and_then(serde_json::Value::as_object)
+                .ok_or(ConnectError::InvalidField("proxies[].reality-opts"))?;
+            let public_key = opts
+                .get("public-key")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(ConnectError::MissingField(
+                    "proxies[].reality-opts.public-key",
+                ))?;
+            let public_key = aeris_reality::RealityConfig::parse_key32(public_key)
+                .map_err(|_| ConnectError::InvalidField("proxies[].reality-opts.public-key"))?;
+            let short_id = match opts.get("short-id").and_then(serde_json::Value::as_str) {
+                Some(raw) => aeris_reality::RealityConfig::parse_short_id(raw)
+                    .map_err(|_| ConnectError::InvalidField("proxies[].reality-opts.short-id"))?,
+                None => [0u8; 8],
+            };
+            reality = Some(RealityOpts {
+                public_key,
+                short_id,
+            });
         }
         match obj.get("tls").and_then(serde_json::Value::as_bool) {
             Some(true) => {}
@@ -168,6 +208,7 @@ impl NodeSpec {
             server: server.to_owned(),
             port,
             server_name,
+            reality,
             target,
         })
     }
@@ -346,7 +387,8 @@ pub async fn connect_xhttp(
     //    until the minimum (VLESS response header + echoed data) accumulates.
     let get_req = prepare_download_request(&settings, &target, &session_id, &mut rng)
         .map_err(ConnectError::XHttp)?;
-    let min_bytes = 2 + payload.len();
+    // Response carries only the response header + echoed uplink data.
+    let min_bytes = 2 + uplink_payload.len();
     let body = client
         .execute_packet_downlink(&get_req, &target, min_bytes, Duration::from_secs(15))
         .await
@@ -356,6 +398,105 @@ pub async fn connect_xhttp(
     let (_response, offset) =
         aeris_vless::decode_response_header(&body, 0).map_err(ConnectError::Protocol)?;
     Ok(body[offset..].to_vec())
+}
+
+/// Establish a VLESS-over-REALITY exchange and return the downlink payload
+/// bytes (after the VLESS response header).
+///
+/// Flow (mirrors the proven `aeris-reality` interop path, clean room D-26):
+/// resolve the server → TCP connect (dual-stack, address-by-address) →
+/// `aeris_reality::reality_exchange` (sealed ClientHello + live HMAC
+/// certificate verification, D-33 record hook) → send the VLESS request +
+/// uplink payload as one protected record → accumulate decrypted records →
+/// decode the VLESS response header → return trailing downlink bytes.
+///
+/// The REALITY credentials must be present on the spec (`reality-opts`);
+/// without them this fails closed as [`ConnectError::Unsupported`]. The
+/// account UUID and REALITY keys are secret: never logged, never in errors.
+///
+/// # Errors
+///
+/// [`ConnectError::Unsupported`] when the spec carries no `reality-opts`;
+/// [`ConnectError::Protocol`] for VLESS codec failures;
+/// [`ConnectError::Reality`] for handshake/data-path failures (field paths
+/// only); [`ConnectError::Resolve`]/[`ConnectError::Transport`] for address
+/// resolution and socket failures.
+pub async fn connect_reality(
+    spec: &NodeSpec,
+    uplink_payload: &[u8],
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, ConnectError> {
+    let reality = spec
+        .reality
+        .as_ref()
+        .ok_or(ConnectError::Unsupported("reality-opts"))?;
+    let account_id = parse_account_id(&spec.uuid)?;
+    let address = target_address(&spec.target.host)?;
+
+    // VLESS request payload: header (target) + application data.
+    let mut payload = Vec::new();
+    aeris_vless::encode_request_header(
+        &account_id,
+        spec.target.port,
+        &aeris_vless::RequestHeader {
+            command: aeris_vless::Command::Tcp,
+            address: Some(address),
+            addons: aeris_vless::Addons::default(),
+        },
+        &mut payload,
+    )
+    .map_err(ConnectError::Protocol)?;
+    payload.extend_from_slice(uplink_payload);
+    // Response carries only the response header + echoed uplink data — the
+    // request header is never echoed back.
+    let needed = 2 + uplink_payload.len();
+
+    let reality_config = aeris_reality::RealityConfig {
+        public_key: reality.public_key,
+        short_id: reality.short_id,
+        server_name: spec
+            .server_name
+            .clone()
+            .unwrap_or_else(|| spec.server.clone()),
+        fingerprint: None,
+        max_time_diff_secs: 60,
+        cipher_suite: None, // production default: server negotiates
+    };
+
+    let addrs = resolve_server(&spec.server, spec.port).await?;
+    let mut last_err: Option<ConnectError> = None;
+    for addr in addrs {
+        let mut stream = match tokio::net::TcpStream::connect(addr).await {
+            Ok(s) => s,
+            Err(err) => {
+                last_err = Some(ConnectError::Transport(aeris_transport::Error::Io(
+                    aeris_transport::Operation::Connect,
+                    err.kind(),
+                )));
+                continue;
+            }
+        };
+        // Protocol failure on a reachable address is authoritative (no retry
+        // across families of the same node), matching connect_node.
+        let acc = aeris_reality::reality_exchange(
+            &mut stream,
+            &reality_config,
+            deadline,
+            move |conn, stream| {
+                Box::pin(async move {
+                    aeris_reality::send_record(conn, stream, &payload).await?;
+                    aeris_reality::recv_records(conn, stream, needed, deadline).await
+                })
+            },
+        )
+        .await
+        .map_err(ConnectError::Reality)?;
+
+        let (_response, offset) =
+            aeris_vless::decode_response_header(&acc, 0).map_err(ConnectError::Protocol)?;
+        return Ok(acc[offset..].to_vec());
+    }
+    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
 }
 
 /// Convenience: build a transport with default settings for one-shot use.
@@ -414,6 +555,7 @@ mod tests {
             server: "node.example".to_owned(),
             port: 443,
             server_name: None,
+            reality: None,
             target: TargetSpec {
                 host: "127.0.0.1".to_owned(),
                 port: 80,
@@ -540,16 +682,63 @@ mod tests {
             NodeSpec::from_proxy_json(&vision, target()),
             Err(ConnectError::Unsupported(_))
         ));
-        // REALITY unsupported on this slice.
+        // REALITY-опции теперь поддерживаются: валидный блок парсится.
         let mut reality = minimal_vless();
         reality.as_object_mut().unwrap().insert(
             "reality-opts".into(),
-            serde_json::json!({ "public-key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8" }),
+            serde_json::json!({
+                "public-key": "QRFJmRDB5q4YqI2XmB4kR4kq4kq4kq4kq4kq4kq4kq4",
+                "short-id": "0123456789abcdef"
+            }),
+        );
+        let spec = NodeSpec::from_proxy_json(&reality, target()).expect("reality opts parse");
+        assert!(spec.reality.is_some());
+    }
+
+    #[test]
+    fn from_proxy_json_reality_opts_fail_closed() {
+        // Missing public-key.
+        let mut missing_key = minimal_vless();
+        missing_key.as_object_mut().unwrap().insert(
+            "reality-opts".into(),
+            serde_json::json!({ "short-id": "0123456789abcdef" }),
         );
         assert!(matches!(
-            NodeSpec::from_proxy_json(&reality, target()),
-            Err(ConnectError::Unsupported(_))
+            NodeSpec::from_proxy_json(&missing_key, target()),
+            Err(ConnectError::MissingField(
+                "proxies[].reality-opts.public-key"
+            ))
         ));
+        // Malformed public key (wrong length).
+        let mut bad_key = minimal_vless();
+        bad_key.as_object_mut().unwrap().insert(
+            "reality-opts".into(),
+            serde_json::json!({ "public-key": "AQID" }),
+        );
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&bad_key, target()),
+            Err(ConnectError::InvalidField(
+                "proxies[].reality-opts.public-key"
+            ))
+        ));
+        // Malformed short id (non-hex).
+        let mut bad_sid = minimal_vless();
+        bad_sid.as_object_mut().unwrap().insert(
+            "reality-opts".into(),
+            serde_json::json!({
+                "public-key": "QRFJmRDB5q4YqI2XmB4kR4kq4kq4kq4kq4kq4kq4kq4",
+                "short-id": "zz"
+            }),
+        );
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&bad_sid, target()),
+            Err(ConnectError::InvalidField(
+                "proxies[].reality-opts.short-id"
+            ))
+        ));
+        // Diagnostics never carry secret values.
+        let err = NodeSpec::from_proxy_json(&bad_key, target()).unwrap_err();
+        assert!(!err.to_string().contains("AQID"));
     }
 
     #[test]

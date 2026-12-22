@@ -16,6 +16,9 @@ aeris-vless = { version = "=0.1.0", path = "../aeris-vless" }
 # the proven aeris-xhttp / aeris-xhttp-transport crates (no new crypto).
 aeris-xhttp = { version = "=0.1.0", path = "../aeris-xhttp" }
 aeris-xhttp-transport = { version = "=0.1.0", path = "../aeris-xhttp-transport" }
+# REALITY transport slice (PROTO-01): the proven aeris-reality client stack
+# (sealed ClientHello + torajs-tls record hook, D-33 boundary). No new crypto.
+aeris-reality = { version = "=0.1.0", path = "../aeris-reality" }
 # VLESS account id is a UUID; parsed at connect time. Apache-2.0 OR MIT.
 uuid = { version = "=1.29.3", features = ["v4"] }
 # Node-spec mapping from the already-decoded config JSON values (aeris-config
@@ -36,3 +39,7 @@ tokio = { version = "=1.54.1", default-features = false, features = ["io-util", 
 aeris-config = { version = "=0.1.0", path = "../aeris-config" }
 rcgen = "=0.14.12"
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+# REALITY interop: X25519 key derivation for the server fixture + base64url
+# encoding of the public key into the proxy JSON (same pins as aeris-reality).
+torajs-crypto = "=0.1.0"
+base64 = "=0.23.1"

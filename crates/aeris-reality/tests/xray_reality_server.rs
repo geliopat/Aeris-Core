@@ -39,7 +39,7 @@ use aeris_vless::{
 };
 use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use torajs_crypto::x25519::SecretKey as X25519SecretKey;
@@ -196,11 +196,10 @@ fn build_camo_flight(session_id: &[u8]) -> Vec<u8> {
 /// закрыто. На каждое входящее соединение: читаем `ClientHello`, извлекаем
 /// `session_id` (эхо — RFC 8446 §4.1.3) и отвечаем статическим TLS 1.3
 /// полётом, после чего держим соединение.
-async fn spawn_camo_dest(dest_addr: SocketAddr) -> JoinHandle<()> {
-    let listener = tokio::net::TcpListener::bind(dest_addr)
-        .await
-        .expect("bind camo listener");
-    tokio::spawn(async move {
+async fn spawn_camo_dest() -> (u16, JoinHandle<()>) {
+    let listener = bind_loopback(10).await;
+    let port = listener.local_addr().expect("camo listener addr").port();
+    let handle = tokio::spawn(async move {
         // Xray диалит dest на каждое входящее соединение (включая короткие
         // подключения от wait_ready) — принимаем несколько.
         loop {
@@ -238,7 +237,23 @@ async fn spawn_camo_dest(dest_addr: SocketAddr) -> JoinHandle<()> {
                 Err(_) => return,
             }
         }
-    })
+    });
+    (port, handle)
+}
+
+/// Bind a loopback listener, retrying on address collision. Tests run in
+/// parallel and `free_port()` drops its probe before a sibling test can
+/// claim the same port, so a plain bind can fail spuriously.
+async fn bind_loopback(attempts: u8) -> tokio::net::TcpListener {
+    let mut last_err = None;
+    for _ in 0..attempts {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => return listener,
+            Err(err) => last_err = Some(err),
+        }
+    }
+    panic!("bind loopback failed after {attempts} attempts: {last_err:?}");
 }
 
 fn free_port() -> u16 {
@@ -330,6 +345,30 @@ async fn wait_ready(addr: SocketAddr, deadline: std::time::Instant) -> std::io::
     }
 }
 
+/// Spawn Xray with retry: a sibling test process can claim the chosen
+/// `free_port()` between probe and bind (xray exits with "Only one usage of
+/// each socket address"); retry on fresh ports until the process stays up
+/// and answers connects.
+async fn spawn_xray_with_retry(
+    bin: &std::path::Path,
+    dir: &std::path::Path,
+    dest_port: u16,
+    priv_b64: &str,
+) -> (XrayServer, u16) {
+    for _ in 0..8 {
+        let port = free_port();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let mut server = spawn_xray(bin, dir, port, dest_port, priv_b64);
+        let ready = wait_ready(addr, std::time::Instant::now() + Duration::from_secs(3)).await;
+        if let (Ok(()), Ok(None)) = (ready, server.child.try_wait()) {
+            return (server, port);
+        }
+        let _ = server.child.kill();
+        let _ = server.child.wait();
+    }
+    panic!("xray failed to bind after retries");
+}
+
 #[tokio::test]
 async fn reality_handshake_against_real_xray_server() {
     let Ok(bin) = std::env::var("AERIS_XRAY_BIN") else {
@@ -347,15 +386,9 @@ async fn reality_handshake_against_real_xray_server() {
     // Xray парсит privateKey через base64.RawURLEncoding (без '=' и без
     // стандартного алфавита) — infra/conf/transport_security.go.
     let priv_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SERVER_PRIVATE_KEY);
-    let port = free_port();
-    let dest_port = free_port();
-    let dest_accept = spawn_camo_dest(SocketAddr::from((Ipv4Addr::LOCALHOST, dest_port))).await;
-    let _server = spawn_xray(&bin, &dir, port, dest_port, &priv_b64);
-
+    let (dest_port, dest_accept) = spawn_camo_dest().await;
+    let (_server, port) = spawn_xray_with_retry(&bin, &dir, dest_port, &priv_b64).await;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    wait_ready(addr, std::time::Instant::now() + Duration::from_secs(15))
-        .await
-        .expect("xray server ready");
 
     // Полный клиентский поток через модуль `aeris_reality::transport`:
     // запечатанный ClientHello → TLS 1.3 → живая HMAC-верификация
@@ -387,9 +420,7 @@ fn parse_uuid_hex(s: &str) -> [u8; 16] {
 
 /// Spawn a simple echo server: echoes every received chunk back verbatim.
 async fn spawn_echo() -> (u16, JoinHandle<()>) {
-    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .await
-        .expect("bind echo");
+    let listener = bind_loopback(10).await;
     let port = listener.local_addr().expect("echo port").port();
     let handle = tokio::spawn(async move {
         loop {
@@ -435,16 +466,10 @@ async fn reality_vless_data_path_against_real_xray() {
         .public_key()
         .as_bytes();
     let priv_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SERVER_PRIVATE_KEY);
-    let port = free_port();
-    let dest_port = free_port();
-    let dest_accept = spawn_camo_dest(SocketAddr::from((Ipv4Addr::LOCALHOST, dest_port))).await;
+    let (dest_port, dest_accept) = spawn_camo_dest().await;
     let (echo_port, echo_handle) = spawn_echo().await;
-    let _server = spawn_xray(&bin, &dir, port, dest_port, &priv_b64);
-
+    let (_server, port) = spawn_xray_with_retry(&bin, &dir, dest_port, &priv_b64).await;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    wait_ready(addr, std::time::Instant::now() + Duration::from_secs(15))
-        .await
-        .expect("xray server ready");
 
     // --- VLESS-запрос: TCP → 127.0.0.1:echo_port, тело = эхо-данные ---
     let echo_data = b"reality data path ok 12345";

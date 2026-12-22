@@ -17,14 +17,17 @@ name = "aeris-connect"
 version = "0.1.0"
 dependencies = [
  "aeris-config",
+ "aeris-reality",
  "aeris-transport",
  "aeris-vless",
  "aeris-xhttp",
  "aeris-xhttp-transport",
+ "base64",
  "rcgen",
  "rustls",
  "serde_json",
  "tokio",
+ "torajs-crypto",
  "uuid",
 ]
 

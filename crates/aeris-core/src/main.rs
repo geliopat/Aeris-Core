@@ -2,7 +2,7 @@ use aeris_config::{ConfigDocument, UserRules};
 use std::path::Path;
 use std::process::ExitCode;
 
-const HELP: &str = "Aeris Core (development scaffold)\nUsage: aeris help\n       aeris version\n       aeris config <check|test> FILE [--user-rules FILE]\n       aeris connect FILE PROXY --target HOST:PORT\n       (connect: VLESS-over-TCP to a node; system trust store only)";
+const HELP: &str = "Aeris Core (development scaffold)\nUsage: aeris help\n       aeris version\n       aeris config <check|test> FILE [--user-rules FILE]\n       aeris connect FILE PROXY --target HOST:PORT\n       (connect: VLESS-over-TCP or VLESS-over-REALITY to a node)";
 
 /// Parse `HOST:PORT` into an [`aeris_connect::TargetSpec`].
 fn parse_target(spec: &str) -> Option<aeris_connect::TargetSpec> {
@@ -110,15 +110,36 @@ fn run_connect(
             return ExitCode::from(1);
         }
     };
-    match runtime.block_on(async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            aeris_connect::connect_node(&spec, &transport, tls),
-        )
-        .await
-    }) {
-        Ok(Ok(_session)) => {
-            println!("Connected to proxy '{proxy_str}' (VLESS-over-TCP).");
+    // REALITY nodes use the aeris-reality stack (torajs-tls record hook,
+    // D-33); plain nodes use the audited rustls path via aeris-tls.
+    let outcome: Result<Result<(), aeris_connect::ConnectError>, _> = if spec.reality.is_some() {
+        runtime.block_on(async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(31),
+                aeris_connect::connect_reality(&spec, b"", deadline),
+            )
+            .await
+            .map(|res| res.map(|_downlink| ()))
+        })
+    } else {
+        runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                aeris_connect::connect_node(&spec, &transport, tls),
+            )
+            .await
+            .map(|res| res.map(|_session| ()))
+        })
+    };
+    match outcome {
+        Ok(Ok(())) => {
+            let transport_label = if spec.reality.is_some() {
+                "VLESS-over-REALITY"
+            } else {
+                "VLESS-over-TCP"
+            };
+            println!("Connected to proxy '{proxy_str}' ({transport_label}).");
             ExitCode::SUCCESS
         }
         Ok(Err(error)) => {

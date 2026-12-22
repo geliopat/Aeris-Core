@@ -106,6 +106,18 @@ Write-Host "`n=== aeris-connect VLESS over XHTTP+TLS interop ===" -ForegroundCol
 cargo test -p aeris-connect --test xhttp_interop -- --nocapture
 $connectXhttpExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit"
+# 4h. aeris-reality: TLS 1.3 handshake + VLESS data-path over REALITY with the
+#     live HMAC certificate verifier (transport module).
+Write-Host "`n=== aeris-reality REALITY interop (live HMAC) ===" -ForegroundColor Cyan
+cargo test -p aeris-reality --test xray_reality_server -- --nocapture
+$realityExit = $LASTEXITCODE
+
+# 4i. Full config->connect path over REALITY: proxy JSON with reality-opts ->
+#     NodeSpec::from_proxy_json -> connect_reality -> real Xray.
+Write-Host "`n=== aeris-connect VLESS over REALITY full-path interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test reality_interop -- --nocapture
+$connectRealityExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit"
 exit $exit
