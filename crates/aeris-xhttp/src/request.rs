@@ -81,7 +81,7 @@ pub fn prepare_download_request(
     session_id: &str,
     rng: &mut impl Rng,
 ) -> Result<PreparedRequest> {
-    let mut req = base_request(settings, "GET".to_string(), BodyKind::Empty);
+    let mut req = base_request(settings, "GET".to_string(), BodyKind::Empty, rng)?;
     apply_padding(&mut req, settings, target, rng)?;
     apply_meta(&mut req, settings, session_id, None);
     Ok(req)
@@ -97,7 +97,7 @@ pub fn prepare_stream_request(
     rng: &mut impl Rng,
 ) -> Result<PreparedRequest> {
     let method = settings.uplink_http_method().to_owned();
-    let mut req = base_request(settings, method, BodyKind::Stream);
+    let mut req = base_request(settings, method, BodyKind::Stream, rng)?;
     apply_padding(&mut req, settings, target, rng)?;
     apply_meta(&mut req, settings, session_id, None);
     if !settings.no_grpc_header() {
@@ -118,7 +118,7 @@ pub fn prepare_packet_request(
     rng: &mut impl Rng,
 ) -> Result<PreparedRequest> {
     let method = settings.uplink_http_method().to_owned();
-    let mut req = base_request(settings, method, BodyKind::Empty);
+    let mut req = base_request(settings, method, BodyKind::Empty, rng)?;
 
     // Uplink data placement (references: `PlacementAuto` behaves as body).
     match settings.uplink_data_placement() {
@@ -154,19 +154,31 @@ pub fn prepare_packet_request(
     Ok(req)
 }
 
-fn base_request(settings: &XHttpSettings, method: String, body: BodyKind) -> PreparedRequest {
-    PreparedRequest {
+/// Builds the base request from settings (path, query, config headers) and
+/// applies the browser masquerade (D-35, reference `GetRequestHeader` →
+/// `TryDefaultHeadersWith(header, "fetch")`). Masquerade runs before padding
+/// and meta so config headers keep precedence where the reference says
+/// "if absent".
+fn base_request(
+    settings: &XHttpSettings,
+    method: String,
+    body: BodyKind,
+    rng: &mut impl Rng,
+) -> Result<PreparedRequest> {
+    let mut headers: Vec<(String, String)> = settings
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    crate::browser::apply_default_masquerade_now(&mut headers, rng)?;
+    Ok(PreparedRequest {
         method,
         path: settings.normalized_path().to_owned(),
         query: urlutil::parse_query(settings.config_query()),
-        headers: settings
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        headers,
         cookies: Vec::new(),
         body,
-    }
+    })
 }
 
 /// Applies xpadding to a prepared request (client side; mirrors
@@ -414,6 +426,63 @@ mod tests {
             .expect("Referer header");
         assert!(referer.1.starts_with("https://example.com/?x_padding="));
         assert!(!referer.1.contains("SESS123"));
+    }
+
+    #[test]
+    fn prepared_requests_carry_browser_masquerade_by_default() {
+        // D-35: no UA in config → chrome masquerade applied to every request.
+        let settings = XHttpSettings::try_new(&default_options()).unwrap();
+        let mut rng = TestRng::new(31);
+        let req = prepare_download_request(&settings, &target(), "S1", &mut rng).unwrap();
+        let ua = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.as_str())
+            .expect("User-Agent masquerade");
+        assert!(ua.contains("Chrome/"), "ua: {ua}");
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua"))
+        );
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-mode"))
+        );
+
+        let mut rng2 = TestRng::new(32);
+        let up = prepare_stream_request(&settings, &target(), "S1", &mut rng2).unwrap();
+        assert!(
+            up.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        );
+    }
+
+    #[test]
+    fn custom_user_agent_suppresses_masquerade() {
+        // Reference parity: a custom UA value means no masquerade headers.
+        let mut options = default_options();
+        options
+            .headers
+            .insert("User-Agent".to_owned(), "MyCorp/1.0".to_owned());
+        let settings = XHttpSettings::try_new(&options).unwrap();
+        let mut rng = TestRng::new(41);
+        let req = prepare_download_request(&settings, &target(), "S", &mut rng).unwrap();
+        let ua = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert_eq!(ua, "MyCorp/1.0");
+        assert!(
+            req.headers
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("sec-fetch-mode"))
+        );
     }
 
     #[test]

@@ -369,11 +369,32 @@ fn meta_apply_matches_go_oracle() {
 
         // Filter out padding artifacts (Referer header from non-obfs
         // queryInHeader placement — the oracle's ApplyMetaToRequest does
-        // not apply padding).
+        // not apply padding) and the browser masquerade headers (D-35:
+        // applied by prepare_* but absent from the oracle vectors).
+        const MASQUERADE_HEADERS: [&str; 13] = [
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-platform",
+            "dnt",
+            "user-agent",
+            "accept-language",
+            "sec-fetch-mode",
+            "sec-fetch-dest",
+            "sec-fetch-site",
+            "priority",
+            "cache-control",
+            "pragma",
+            "accept",
+        ];
         let headers_no_pad: Vec<&(String, String)> = req
             .headers
             .iter()
-            .filter(|(k, _)| !k.eq_ignore_ascii_case("Referer"))
+            .filter(|(k, _)| {
+                !k.eq_ignore_ascii_case("Referer")
+                    && !MASQUERADE_HEADERS
+                        .iter()
+                        .any(|m| k.eq_ignore_ascii_case(m))
+            })
             .collect();
 
         // Path comparison (both logical/decoded).
