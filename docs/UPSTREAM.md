@@ -4,7 +4,7 @@ Baseline обновлён 2026-12-21 до текущего HEAD отслежив
 
 | Репозиторий | Ревизия | Интервал |
 |---|---|---|
-| [Xray-core](https://github.com/XTLS/Xray-core/tree/f964526e3d8c14b9b9195a4a372b97a9802c6e75) | f964526e3d8c14b9b9195a4a372b97a9802c6e75 | 6h |
+| [Xray-core](https://github.com/XTLS/Xray-core/tree/9729c7bba631fe55fb2a0ffe9db135d14de64f98) | 9729c7bba631fe55fb2a0ffe9db135d14de64f98 | 6h |
 | [FlClashX](https://github.com/pluralplay/FlClashX/tree/64d0ef0b758f6b466478cd9b38611c569b483133) | 64d0ef0b758f6b466478cd9b38611c569b483133 | 24h |
 | [MIPS](https://github.com/MetaCubeX/mipstack/tree/9a80a07eaeb9404d5bf416288e989ba7f947c899) | 9a80a07eaeb9404d5bf416288e989ba7f947c899 | 24h |
 | [Zapret2](https://github.com/bol-van/zapret2/tree/b2be05b5b98474181af719c6b1bffb2fabe987ae) | b2be05b5b98474181af719c6b1bffb2fabe987ae | 6h |
@@ -66,6 +66,19 @@ Remnawave: точную ревизию API/формата HWID и response rules
 XHTTP и DPI сохраняют шестичасовой приоритет. Новые кандидаты наблюдаются существующим monitor workflow каждые 24 часа. Исходные интервалы и закреплённые ревизии сохранены. Отчёт отдельно показывает наблюдаемый HEAD, исследованный SHA и baseline или утверждённый SHA реализации. Для регистрации достаточно проверенной ветки. Начальные SHA новых веток записаны по Git refs от 2026-11-28 в `observed_sha`, без переноса в `researched_sha` или `approved_implementation_sha`. Каждый текущий HEAD остаётся в отчёте запуска. Метаданные заголовков коммитов дают направления анализа, а доказанное изменение функций, безопасности, протокола, совместимости, Windows, производительности, архитектуры или зависимостей требует профильного ревью. При переносе фиксировать diff, лицензию, происхождение, совместимость и тесты. Перед сменой baseline получить разрешение владельца; постоянное разрешение на плановое обновление до текущего HEAD зафиксировано в [D-29](DECISIONS.md#d-29--непрерывное-обновление-upstream-baseline) (2026-12-21). Nightly возможен после действующих проверок. Не сливать автоматически чужой код или считать Rust-порт идентичным без тестов. Подписанные ресурсы допускают отдельное автоматическое обновление после проверки совместимости и прав распространения.
 
 ## Журнал обновлений baseline
+
+### Xray-core `f964526` → `9729c7b` (2026-12-22, D-29 + находка D-34)
+
+Плановое обновление до текущего HEAD по постоянному разрешению D-29 (перед подпунктом REALITY-срез в `aeris-connect`). Дельта: 5 коммитов, 30 файлов:
+
+- **`0d9a2f5`** — http2: имитация Chromium по умолчанию для почти всех h2-клиентов Xray (#7674; новый `common/http2/chromium.go` + `transport.go`/`alpn.go`/`httpcommon`). Клиентский h2-фингерпринт: порядок SETTINGS (header table 64 KiB, stream window 6 MiB, conn window 15 MiB), приоритет HEADERS `u=1`, возврат половины окна, max header list 256 KiB. **Находка D-34, напрямую к подпункту «uTLS-фингерпринт»**: XHTTP-диалер Xray (`splithttp/dialer.go`) теперь всегда ставит `Browser: http2.Chromium`; h2-клиент Aeris (reqwest/h2) этой имитации пока не делает — зафиксировать для подпункта фингерпринтов.
+- **`d92b9ef`** — Browser headers: следование двухнедельным релизам Chrome/Firefox, фикс UA Edge (#7725; `common/utils/browser.go` + DoH/geodata-загрузки). Данные браузерных заголовков — находка D-34 для подпункта фингерпринтов.
+- **`a9f182b`** — ListenSystemUDP: пропуск слишком больших датаграмм на Windows (#7721; `transport/internet/system_listener.go`). Серверный Windows-UDP-листенер — зона этапа 7+ (TUN), не PROTO-01.
+- **`0e7cdd0`** — header-custom finalmask: дроп непомещающихся UDP-пакетов, не возвращать больше прочитанного (#7723; `transport/internet/finalmask/header/custom/udp.go`). Зона DPI — этап 10.
+- **`9729c7b`** — mKCP: пропуск пустых сегментов данных против паники (#7727; `transport/internet/kcp/receiving.go`). mKCP — не утверждённый протокол.
+- **`transport/internet/reality/reality.go`** (+2/-1): только клиентская сторона (`Browser: http2.Chromium` для h2-транспорта `UClient`) — REALITY-семантика на проводе не изменилась, интероп-векторы baseline `f964526` остаются валидными.
+
+Серверный wire-формат VLESS/XHTTP/XUDP/REALITY в дельте не затронут — интероп-тесты против бинаря `f964526` остаются валидными, пересборка не срочная. Лицензия Xray-core — MPL-2.0 (без изменений). Код эталона не переносится (чистая комната, D-29); находки `0d9a2f5`/`d92b9ef` — в план подпункта uTLS-фингерпринт (D-34).
 
 ### Xray-core `900fb48` → `f964526` (2026-12-22, D-29)
 
