@@ -132,6 +132,13 @@ Write-Host "`n=== aeris-connect VLESS Vision flow interop ===" -ForegroundColor 
 cargo test -p aeris-connect --test vision_interop -- --nocapture
 $visionExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit"
+# 4k. Full config->connect path over XHTTP stream-one + REALITY (owner
+#     production shape): proxy JSON -> NodeSpec -> connect_xhttp_reality ->
+#     Chromium h2 over the REALITY record layer -> real Xray.
+Write-Host "`n=== aeris-connect VLESS over XHTTP+REALITY interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test xhttp_reality_interop -- --test-threads=1 --nocapture
+$connectXhttpRealityExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit"
 exit $exit

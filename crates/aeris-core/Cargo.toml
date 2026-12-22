@@ -10,6 +10,9 @@ aeris-config = { version = "=0.1.0", path = "../aeris-config" }
 # Connection orchestration + TLS trust store for the `aeris connect` command.
 aeris-connect = { version = "=0.1.0", path = "../aeris-connect" }
 aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
+# XHTTP options for the `aeris connect` node dispatch (XHttpOptions::default
+# → mode `auto`, which resolves per reference semantics).
+aeris-xhttp = { version = "=0.1.0", path = "../aeris-xhttp" }
 # Async runtime for the connect command (DNS + TLS + VLESS handshake).
 tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time"] }
 # Config proxy values are serde_json::Value (aeris-config exposes them as such).

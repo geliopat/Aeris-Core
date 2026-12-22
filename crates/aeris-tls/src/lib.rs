@@ -25,6 +25,10 @@ use std::io;
 
 use rustls::{ClientConfig, ExtensionType};
 
+pub mod fingerprints;
+
+pub use fingerprints::{BrowserProfile, Provenance, profile_for_fingerprint};
+
 /// Chromium/Edge ClientHello extension order, derived from a local capture of
 /// a real Edge ClientHello (clean-room observation of wire bytes, 2026-12-22).
 /// GREASE and unknown extension types are not representable in the rustls

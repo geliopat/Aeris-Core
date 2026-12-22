@@ -56,6 +56,19 @@ pub struct RealityOpts {
     pub short_id: [u8; 8],
 }
 
+/// Node transport network (the `proxies[].network` field). Fail-closed:
+/// only values with a proven connect path are representable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NodeNetwork {
+    /// VLESS over TCP (+ optional REALITY / Vision).
+    #[default]
+    Tcp,
+    /// VLESS over XHTTP (splithttp); with `reality-opts` present the
+    /// stream-one mode over the REALITY record layer is the connect path
+    /// (`connect_xhttp_reality`).
+    XHttp,
+}
+
 /// A typed description of one proxy node, sufficient to establish a VLESS
 /// connection. Built from validated config by the caller; this layer does not
 /// re-validate the config schema (that is `aeris-config`'s job).
@@ -71,9 +84,17 @@ pub struct NodeSpec {
     pub server_name: Option<String>,
     /// REALITY credentials; `None` means plain VLESS-over-TLS.
     pub reality: Option<RealityOpts>,
+    /// Transport network (see [`NodeNetwork`]).
+    pub network: NodeNetwork,
     /// Vision flow (`xtls-rprx-vision`, PROTO-01 stage 5). Requires outer
     /// TLS 1.3; the framing is applied by the VLESS client layer.
     pub vision: bool,
+    /// `client-fingerprint` (reference name, case-sensitive; validated
+    /// against [`aeris_tls::profile_for_fingerprint`] at parse time). `None`
+    /// means the field was absent. The connect layer maps it to a profile
+    /// via the registry (interim: all browser families → captured Chromium
+    /// profile; per-browser cards land with their captures, PARITY.md §3).
+    pub fingerprint: Option<String>,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -158,20 +179,31 @@ impl NodeSpec {
             .ok_or(ConnectError::InvalidField("proxies[].port"))?;
         let mut reality: Option<RealityOpts> = None;
 
-        // This slice supports VLESS-over-TCP only; reject unsupported features.
-        if let Some(net) = obj.get("network").and_then(serde_json::Value::as_str)
-            && net != "tcp"
+        // Network: `tcp` (default) and `xhttp` have proven connect paths;
+        // anything else fails closed (ws/grpc/h2/quic transports are parity
+        // follow-ups — PARITY.md §2).
+        let network = match obj
+            .get("network")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("tcp")
         {
-            return Err(ConnectError::Unsupported("network"));
-        }
+            "tcp" => NodeNetwork::Tcp,
+            "xhttp" => NodeNetwork::XHttp,
+            _ => return Err(ConnectError::Unsupported("network")),
+        };
         // Vision flow: supported on this slice (PROTO-01 stage 5) via
-        // aeris-vless Vision framing; anything else fails closed.
+        // aeris-vless Vision framing; anything else fails closed. Vision
+        // rides the raw TLS layer in the reference, so xhttp+vision is
+        // rejected rather than silently downgraded.
         let mut vision = false;
         if let Some(flow) = obj.get("flow").and_then(serde_json::Value::as_str)
             && !flow.is_empty()
         {
             if flow != aeris_vless::Addons::XRV_FLOW {
                 return Err(ConnectError::Unsupported("flow (Vision)"));
+            }
+            if network == NodeNetwork::XHttp {
+                return Err(ConnectError::Unsupported("flow (Vision) over xhttp"));
             }
             vision = true;
         }
@@ -212,13 +244,34 @@ impl NodeSpec {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
 
+        // `client-fingerprint`: fail-closed on names outside the reference
+        // registry (the references warn-and-default; Aeris rejects rather
+        // than silently downgrade). The field is carried for the connect
+        // layer's profile lookup (aeris_tls::fingerprints).
+        let fingerprint = match obj
+            .get("client-fingerprint")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(name) if !name.is_empty() && name != "none" => {
+                if aeris_tls::profile_for_fingerprint(name).is_none() {
+                    return Err(ConnectError::Unsupported(
+                        "client-fingerprint (unknown name)",
+                    ));
+                }
+                Some(name.to_owned())
+            }
+            _ => None,
+        };
+
         Ok(NodeSpec {
             uuid: uuid.to_owned(),
             server: server.to_owned(),
             port,
             server_name,
             reality,
+            network,
             vision,
+            fingerprint,
             target,
         })
     }
@@ -560,6 +613,165 @@ pub async fn connect_reality(
     Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
 }
 
+/// Establish a VLESS-over-XHTTP (stream-one) connection through the REALITY
+/// record layer and return the downlink payload bytes (after the VLESS
+/// response header). This is the owner production shape (Remnawave node:
+/// VLESS + XHTTP stream-one + REALITY), assembled from the proven blocks:
+///
+/// ```text
+/// NodeSpec ─► TCP ─► reality_exchange (sealed ClientHello + live HMAC
+///          ─► RealityStream adapter (AsyncRead/Write over torajs-tls
+///            records) ─► chromium_h2_exchange_inline (Chromium SETTINGS,
+///            HEADERS priority, no spawn — borrowed stream) ─► VLESS bytes
+/// ```
+///
+/// Fail-closed decisions:
+/// - `reality-opts` absent → [`ConnectError::Unsupported`];
+/// - resolved mode is not stream-one → `Unsupported` (stream-up/packet-up
+///   over REALITY are parity follow-ups; the reference `auto` resolution
+///   for a REALITY node without download settings is stream-one,
+///   `aeris_xhttp::mode::effective_mode`);
+/// - h3/QUIC transport with REALITY is structurally unsupported by the
+///   reference (Xray `splithttp/hub.go` @ `cb0b20e`: the `goreality`
+///   listener wraps only the TCP branch, lines 554–563) — never dial;
+/// - the REALITY HMAC verifier is live (fail-closed): a successful return
+///   proves the peer holds the REALITY private key, not a silent fallback
+///   to the camo target.
+///
+/// # Errors
+///
+/// [`ConnectError::Unsupported`] for missing credentials / unsupported mode;
+/// [`ConnectError::XHttp`] for wire-format and exchange failures;
+/// [`ConnectError::Reality`] for handshake failures; [`ConnectError::Protocol`]
+/// for VLESS codec failures; resolve/transport errors for address issues.
+pub async fn connect_xhttp_reality(
+    spec: &NodeSpec,
+    options: &aeris_xhttp::XHttpOptions,
+    uplink_payload: &[u8],
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, ConnectError> {
+    use aeris_xhttp::request::prepare_stream_request;
+    use aeris_xhttp::{RequestTarget, SystemRng, XHttpSettings};
+    use aeris_xhttp_transport::client::build_h2_request;
+    use aeris_xhttp_transport::h2_chromium::{chromium_h2_exchange_inline, expect_success_h2};
+    use bytes::Bytes;
+
+    // 1. Credentials + mode resolution (reference semantics: a REALITY node
+    //    without separate download settings resolves to stream-one).
+    let reality = spec
+        .reality
+        .as_ref()
+        .ok_or(ConnectError::Unsupported("reality-opts"))?;
+    let mode = aeris_xhttp::mode::effective_mode(&options.mode, true, false)
+        .map_err(ConnectError::XHttp)?;
+    if mode != aeris_xhttp::mode::Mode::StreamOne {
+        return Err(ConnectError::Unsupported(
+            "xhttp mode over reality (only stream-one proven)",
+        ));
+    }
+
+    // 2. VLESS request payload: header (target) + application data.
+    let account_id = parse_account_id(&spec.uuid)?;
+    let address = target_address(&spec.target.host)?;
+    let mut payload = Vec::new();
+    aeris_vless::encode_request_header(
+        &account_id,
+        spec.target.port,
+        &aeris_vless::RequestHeader {
+            command: aeris_vless::Command::Tcp,
+            address: Some(address),
+            addons: aeris_vless::Addons::default(),
+        },
+        &mut payload,
+    )
+    .map_err(ConnectError::Protocol)?;
+    payload.extend_from_slice(uplink_payload);
+    // Response carries the response header + echoed uplink data.
+    let min_bytes = 2 + uplink_payload.len();
+
+    // 3. XHTTP settings + prepared request. Stream-one carries NO session
+    //    id (reference `dialer.go:358-360`: `sessionId := ""` unless mode
+    //    != stream-one); a session id would make the reference hub classify
+    //    the uplink as stream-up and reject it under mode=stream-one
+    //    (`hub.go:203-209`). The uplink method (POST) carries the VLESS
+    //    body; the response streams back on the same exchange.
+    let settings = XHttpSettings::try_new(options).map_err(ConnectError::XHttp)?;
+    let target = RequestTarget {
+        scheme: "https".to_owned(),
+        host: format!("{}:{}", spec.server, spec.port),
+    };
+    let mut rng = SystemRng;
+    let session_id = String::new(); // stream-one: no session (proven above)
+    let prepared = prepare_stream_request(&settings, &target, &session_id, &mut rng)
+        .map_err(ConnectError::XHttp)?;
+    // Chromium HEADERS stream priority (fork patch surface, `c2920ca`).
+    let request = build_h2_request(&prepared, &target).map_err(ConnectError::XHttp)?;
+    let body = Bytes::from(payload);
+
+    let reality_config = aeris_reality::RealityConfig {
+        public_key: reality.public_key,
+        short_id: reality.short_id,
+        server_name: spec
+            .server_name
+            .clone()
+            .unwrap_or_else(|| spec.server.clone()),
+        fingerprint: spec.fingerprint.clone(),
+        max_time_diff_secs: 60,
+        cipher_suite: None, // production default: server negotiates
+    };
+
+    // 4. Resolve + dial; protocol failure on a reachable address is
+    //    authoritative (no cross-family retry), matching connect_node.
+    let addrs = resolve_server(&spec.server, spec.port).await?;
+    let mut last_err: Option<ConnectError> = None;
+    for addr in addrs {
+        let mut stream = match tokio::net::TcpStream::connect(addr).await {
+            Ok(s) => s,
+            Err(err) => {
+                last_err = Some(ConnectError::Transport(aeris_transport::Error::Io(
+                    aeris_transport::Operation::Connect,
+                    err.kind(),
+                )));
+                continue;
+            }
+        };
+        let acc = aeris_reality::reality_exchange(
+            &mut stream,
+            &reality_config,
+            deadline,
+            move |conn, tcp| {
+                Box::pin(async move {
+                    // Adapter borrows conn+tcp from this closure frame; the
+                    // inline h2 driver needs no `Send`/`'static`. The xhttp
+                    // result is nested inside the REALITY error channel to
+                    // keep the closure's error type single-valued.
+                    let mut adapter = aeris_reality::stream::RealityStream::new(conn, tcp);
+                    Ok(chromium_h2_exchange_inline(
+                        &mut adapter,
+                        request,
+                        Some(body),
+                        min_bytes,
+                        std::time::Duration::from_secs(15),
+                    )
+                    .await)
+                })
+            },
+        )
+        .await
+        .map_err(ConnectError::Reality)?;
+
+        // Unwrap the nested result: the exchange itself may fail (xhttp
+        // wire errors) while the REALITY handshake succeeded.
+        let (status, body_bytes) = acc.map_err(ConnectError::XHttp)?;
+        expect_success_h2(status).map_err(ConnectError::XHttp)?;
+        // Contract parity with `connect_reality`: return the RAW downlink
+        // bytes (VLESS response header included); the caller decodes the
+        // response header and inspects the payload.
+        return Ok(body_bytes);
+    }
+    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+}
+
 /// Convenience: build a transport with default settings for one-shot use.
 /// Production callers own the transport lifecycle; this is for tests and the
 /// minimal CLI path.
@@ -617,7 +829,9 @@ mod tests {
             port: 443,
             server_name: None,
             reality: None,
+            network: NodeNetwork::Tcp,
             vision: false,
+            fingerprint: None,
             target: TargetSpec {
                 host: "127.0.0.1".to_owned(),
                 port: 80,
@@ -685,6 +899,41 @@ mod tests {
         assert_eq!(spec.port, 443);
         assert_eq!(spec.target.host, "127.0.0.1");
         assert!(spec.server_name.is_none());
+    }
+
+    #[test]
+    fn from_proxy_json_parses_client_fingerprint_fail_closed() {
+        // Valid registry name (Xray `GetFingerprint` set) → carried through.
+        let mut fp = minimal_vless();
+        fp.as_object_mut()
+            .unwrap()
+            .insert("client-fingerprint".into(), serde_json::json!("firefox"));
+        let spec = NodeSpec::from_proxy_json(&fp, target()).expect("fp parse");
+        assert_eq!(spec.fingerprint.as_deref(), Some("firefox"));
+        // "" / "none" disable emulation (reference semantics) → None.
+        for disabled in ["", "none"] {
+            let mut v = minimal_vless();
+            v.as_object_mut()
+                .unwrap()
+                .insert("client-fingerprint".into(), serde_json::json!(disabled));
+            let spec = NodeSpec::from_proxy_json(&v, target()).expect("disabled fp");
+            assert!(spec.fingerprint.is_none());
+        }
+        // Unknown / deprecated / case-mismatch names → fail closed (Aeris
+        // rejects rather than silently downgrading like the references).
+        for bad in ["bogus", "chrome_psk", "chrome_pq_psk", "Chrome", "FIREFOX"] {
+            let mut v = minimal_vless();
+            v.as_object_mut()
+                .unwrap()
+                .insert("client-fingerprint".into(), serde_json::json!(bad));
+            assert!(
+                matches!(
+                    NodeSpec::from_proxy_json(&v, target()),
+                    Err(ConnectError::Unsupported(_))
+                ),
+                "must reject: {bad}"
+            );
+        }
     }
 
     #[test]

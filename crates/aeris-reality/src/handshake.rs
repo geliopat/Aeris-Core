@@ -54,6 +54,13 @@ pub const REALITY_GROUPS: &[NamedGroup] = &[
     NamedGroup::Secp384r1,
 ];
 
+/// ALPN protocols offered in the REALITY `ClientHello`, Chromium order
+/// (`h2` first). A real browser `ClientHello` always carries the `ALPN`
+/// extension; without it the reference Go server cannot negotiate `h2` and
+/// the XHTTP-over-REALITY h2 path cannot start (interop finding, PARITY.md
+/// §3). D-35: browser emulation is mandatory for every connection.
+pub const CHROMIUM_ALPN: &[&[u8]] = &[b"h2", b"http/1.1"];
+
 /// Result of the REALITY `ClientHello` preparation phase.
 pub struct RealityClientHello<'a> {
     /// The full TLS handshake message with the REALITY session ID patched
@@ -112,6 +119,8 @@ pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClien
     let base = ClientConfig::new()
         .with_server_name(sni)
         .with_groups(REALITY_GROUPS)
+        .map_err(|_| Error::Handshake)?
+        .with_alpn(CHROMIUM_ALPN)
         .map_err(|_| Error::Handshake)?;
     // The suite slice borrows from `config` (same lifetime as the SNI), so
     // it outlives the returned hello.

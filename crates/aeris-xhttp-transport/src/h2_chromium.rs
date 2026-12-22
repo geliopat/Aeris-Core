@@ -125,6 +125,85 @@ where
     Ok((status, buf))
 }
 
+/// Borrowed-stream variant of [`chromium_h2_exchange`]: drives the h2
+/// [`h2::client::Connection`] inline via `tokio::select!` instead of
+/// `tokio::spawn`. Required for streams that cannot be `'static` — e.g. the
+/// REALITY record adapter ([`aeris_reality::stream::RealityStream`]) borrows
+/// its IO from the caller's exchange frame. Wire semantics are identical:
+/// Chromium SETTINGS, HEADERS stream priority (via the request extension),
+/// fail-closed on frame/handshake errors, same status and body-phase budget.
+///
+/// The fork's `Builder::handshake` requires only `AsyncRead + AsyncWrite +
+/// Unpin` (no `Send`/`'static`) — the `Send + 'static` bound on
+/// [`chromium_h2_exchange`] exists purely for the spawn.
+pub async fn chromium_h2_exchange_inline<S>(
+    mut stream: S,
+    request: hyper::http::Request<()>,
+    body: Option<Bytes>,
+    min_bytes: usize,
+    deadline: Duration,
+) -> Result<(u16, Vec<u8>), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut send_request, mut connection) = chromium_h2_builder()
+        .handshake(&mut stream)
+        .await
+        .map_err(|_| Error::Transport)?;
+
+    let end_of_stream = body.is_none();
+    let (mut response_future, mut send_stream) = send_request
+        .send_request(request, end_of_stream)
+        .map_err(|_| Error::Transport)?;
+    if let Some(data) = body {
+        send_stream
+            .send_data(data, true)
+            .map_err(|_| Error::Transport)?;
+    }
+
+    // Headers phase: poll the connection alongside the response future
+    // (h2 processes frames only while the connection is polled). `None`
+    // means the connection closed before the head arrived — fail closed.
+    let head = tokio::time::timeout(deadline, async {
+        tokio::select! {
+            r = &mut response_future => Some(r),
+            _ = &mut connection => None,
+        }
+    })
+    .await
+    .map_err(|_| Error::Transport)?;
+    let response = match head {
+        Some(Ok(r)) => r,
+        Some(Err(_)) | None => return Err(Error::Transport),
+    };
+
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(Error::UnexpectedStatus(status));
+    }
+
+    // Body phase: read frames until min_bytes collected or end-of-stream,
+    // bounded by the deadline and a 5-second per-frame budget; the connection
+    // stays alive via select (WINDOW_UPDATE processing).
+    let mut recv_stream = response.into_body();
+    let mut buf: Vec<u8> = Vec::new();
+    let limit = tokio::time::Instant::now() + deadline;
+    while buf.len() < min_bytes && tokio::time::Instant::now() < limit {
+        // Fork signature: `data()` → `Option<Result<Bytes, h2::Error>>`
+        // (share.rs). The connection stays alive via select so WINDOW_UPDATE
+        // frames are processed while the body streams.
+        match tokio::select! {
+            d = recv_stream.data() => d,
+            _ = &mut connection => break,
+            _ = tokio::time::sleep(Duration::from_secs(5)) => break,
+        } {
+            Some(Ok(frame)) => buf.extend_from_slice(&frame),
+            Some(Err(_)) | None => break,
+        }
+    }
+    Ok((status, buf))
+}
+
 /// Status check helper mirroring [`crate::client::HttpClient::expect_success`].
 pub fn expect_success_h2(status: u16) -> Result<(), Error> {
     if !(200..300).contains(&status) {
