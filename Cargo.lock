@@ -51,6 +51,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-mux"
+version = "0.1.0"
+dependencies = [
+ "aeris-vless",
+]
+
+[[package]]
 name = "aeris-reality"
 version = "0.1.0"
 dependencies = [

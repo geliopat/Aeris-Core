@@ -11,6 +11,7 @@ members = [
     "crates/aeris-reality",
     "crates/aeris-ipc",
     "crates/aeris-connect",
+    "crates/aeris-mux",
 ]
 resolver = "3"
 

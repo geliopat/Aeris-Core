@@ -248,11 +248,27 @@ pub fn encode_request_header(
             .address
             .as_ref()
             .ok_or_else(|| Error::protocol("TCP/UDP command requires an address"))?;
-        // Port first (2 bytes, big-endian).
-        out.extend_from_slice(&port.to_be_bytes());
-        encode_typed_address(addr, out)?;
+        encode_addrport(port, addr, out)?;
     }
     Ok(())
+}
+
+/// Encode an address plus its port in the shared port-first wire layout
+/// (port as 2 bytes big-endian, then the typed address block). This is the
+/// XUDP `PortThenAddress` format used by both the VLESS request header and the
+/// VLESS multiplex (XMUX) frame metadata, so it is a single source of truth
+/// reused by both codecs (no duplicated address encoding).
+pub fn encode_addrport(port: u16, addr: &Address, out: &mut Vec<u8>) -> Result<()> {
+    out.extend_from_slice(&port.to_be_bytes());
+    encode_typed_address(addr, out)
+}
+
+/// Decode an address plus its port from the shared port-first wire layout.
+/// Returns the port and address, advancing `pos` past the block.
+pub fn decode_addrport(input: &[u8], pos: &mut usize) -> Result<(u16, Address)> {
+    let port = read_u16_be(input, pos)?;
+    let addr = decode_typed_address(input, pos)?;
+    Ok((port, addr))
 }
 
 /// Encode a VLESS response header into `out`.
@@ -330,8 +346,8 @@ pub fn decode_request_header(input: &[u8], offset: usize) -> Result<(RequestHead
     let mut address = None;
     let mut port = 0u16;
     if command.has_address() {
-        port = read_u16_be(input, &mut pos)?;
-        let addr = decode_typed_address(input, &mut pos)?;
+        let (p, addr) = decode_addrport(input, &mut pos)?;
+        port = p;
         address = Some(addr);
     }
     Ok((
@@ -517,6 +533,24 @@ mod tests {
         assert_eq!(decoded.command, Command::Tcp);
         assert_eq!(decoded.address, Some(Address::Ipv4([192, 0, 2, 1])));
         assert_eq!(decoded.addons, Addons::default());
+    }
+
+    #[test]
+    fn addrport_matches_xray_wire_vector() {
+        // Xray frame_test.go targetBytes addrport portion for
+        // TCPDestination(DomainAddress("example.test"), 443):
+        //   port(2 BE)=0x01bb + family(1)=2(domain) + len(1)=0x0c + "example.test".
+        let mut buf = Vec::new();
+        encode_addrport(443, &Address::Domain("example.test".to_string()), &mut buf).unwrap();
+        let mut want = vec![0x01, 0xbb, ADDR_DOMAIN, 0x0c];
+        want.extend_from_slice(b"example.test");
+        assert_eq!(buf, want);
+
+        let mut pos = 0;
+        let (port, addr) = decode_addrport(&buf, &mut pos).unwrap();
+        assert_eq!(pos, buf.len());
+        assert_eq!(port, 443);
+        assert_eq!(addr, Address::Domain("example.test".to_string()));
     }
 
     #[test]
