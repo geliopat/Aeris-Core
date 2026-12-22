@@ -68,7 +68,7 @@
 | Vision (xtls-rprx-vision) | ✅ | ✅ | ✅ интероп PASS | этап 5 |
 | X25519MLKEM768 (гибрид) | ✅ | ✅ | ✅ в CH (требование REALITY ≥26.9.9) | этап 5 |
 | ML-DSA-65 (доп. подпись серта) | ✅ опц. | ✅ | ❌ | сервер по умолчанию выключен (лог Xray); открытый подпункт |
-| uTLS-матрица фингерпринтов | ✅ (Preset/Modern/Other: chrome/firefox/safari/ios/android/edge/360/qq + версии 55–155 + randomized-пул с MLKEM) | ✅ (тот же core-набор + randomized, вес chrome6/safari3/firefox1) | 🟡 фаза A ✅ 23.12: реестр `aeris-tls::fingerprints` — карточки `BrowserProfile` с обязательным provenance (захват/дата/источник), lookup по имени, fail-closed валидация в `from_proxy_json` (неизвестные/устаревшие → `Unsupported`); объединение Xray+Mihomo **без устаревших** (решение владельца 23.12: psk/pq-семейство исключено). Рантайм: **только Chromium** (байтово захваченный пресет Edge 22.12–23.12) — документированный интерим: все browser-имена резолвятся в Chromium-карточку до фазы B | **фаза B**: захват-доказательства пер-браузер + h2-слой (Firefox-пресет прод-конфига владельца — здесь); фаза C: randomized-пул + веса Mihomo |
+| uTLS-матрица фингерпринтов | ✅ (Preset/Modern/Other: chrome/firefox/safari/ios/android/edge/360/qq + версии 55–155 + randomized-пул с MLKEM) | ✅ (тот же core-набор + randomized, вес chrome6/safari3/firefox1) | 🟡 фаза A ✅ 23.12: реестр `aeris-tls::fingerprints` — карточки `BrowserProfile` с обязательным provenance (захват/дата/источник), lookup по имени, fail-closed валидация в `from_proxy_json` (неизвестные/устаревшие → `Unsupported`); объединение Xray+Mihomo **без устаревших** (решение владельца 23.12: psk/pq-семейство исключено). Рантайм: **только Chromium** (байтово захваченный пресет Edge 22.12–23.12) — документированный интерим: все browser-имена резолвятся в Chromium-карточку до фазы B | **фаза B в работе 23.12**: живые захваты Edge/Chrome/Firefox (стенд `chcapture`, консенсус-анализ по байтам): **факт 1** — Chromium рандомизирует порядок расширений на каждый коннект (один и тот же набор, разные перестановки; GREASE-плейсхолдеры сверху) → фиксированный порядок в форке = паритет с пресетами эталонов, рандомизация = фаза C; **факт 2** — порядок Firefox стабилен (консенсус 9/12) и **разводится с uTLS-пресетом `firefox_148`** (захват добавляет `cca9/cca8/0023/0022/002d`, теряет `001b`, разворот `c013/c014`) → захват есть ground truth (D-26); **факт 3** — Edge≈Chrome сегодня: разница набора только `ca34`, шифры/группы/ALPN идентичны. SAFARI/IOS/ANDROID: Captured **отложен** как физический блокер (нет сборок Safari/Android на Windows, нет iOS-симулятора) — LAN-стенд с действием владельца (инструкция: `Desktop\Aeris_CH_capture_LAN_instruction.md`, отложение по правилу D-36); до захвата — Synthetic-карты uTLS@360383f + интероп-доказательство; фаза C: randomized-пул + веса Mihomo |
 | H2-имитация Chromium | ✅ (по умолчанию, `chromium.go`) | ✅ (клиентский h2) | ✅ SETTINGS/окна/приоритет HEADERS/кривая возвратов — все закрыты доказательствами (захват 22.12/23.12, форк h2 `c2920ca`) | D-35 закрыт |
 | Браузерные заголовки + контекст fetch | ✅ browser.go | ✅ | ✅ профильная матрица `aeris-xhttp::browser` (chrome/edge/firefox/safari/curl/golang + fetch) | `9da95f8` |
 | ALPN в REALITY-CH | ✅ (клиент предлагает) | ✅ | ✅ **закрыто 23.12**: запечатанный CH без ALPN → Go-сервер не выберет h2 (блокер найден при подготовке xhttp+reality). Фикс — `CHROMIUM_ALPN = [h2, http/1.1]` в `build_reality_client_hello` (единственный источник CH); интероп PASS подтвердил | закрыт |
@@ -125,7 +125,11 @@
    fail-closed `Unsupported`;
 2. ALPN в REALITY-CH: `CHROMIUM_ALPN = [h2, http/1.1]` — закрыто;
 3. Матрица фингерпринтов: фаза A ✅ (реестр с provenance + fail-closed
-   валидация + прокладка в `NodeSpec`); фаза B (пер-браузерные захваты) открыта.
+   валидация + прокладка в `NodeSpec`); фаза B: захваты Edge/Chrome/Firefox 23.12 сделаны и разобраны
+    (карточки внедряются); SAFARI/IOS/ANDROID Captured **отложен** — физический
+    блокер (нет браузеров на Windows), LAN-стенд + действие владельца,
+    инструкция на рабочем столе; до захвата Synthetic-карты + интероп-
+    доказательство (правило отложения D-36).
 
 **P1 (PROTO-02, этап 6):** VMess, Trojan, SS/2022, Hysteria2, TUIC, AnyTLS;
 WireGuard + AmneziaWG (решение D-30 по `ring` → aws-lc-rs до реализации).
