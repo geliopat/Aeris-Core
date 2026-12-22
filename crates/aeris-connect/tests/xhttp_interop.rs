@@ -185,17 +185,20 @@ async fn connect_xhttp_over_tls_against_real_xray() {
         }
     });
 
-    // Trust the test certificate (aws-lc-rs provider, D-30).
+    // Trust the test certificate (aws-lc-rs provider, D-30). The Chromium
+    // ClientHello preset (D-35) is applied so the interop gate exercises the
+    // same bytes the production path sends.
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der).expect("add test root");
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls_config = Arc::new(
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("aws-lc-rs provider supports safe default protocol versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    aeris_tls::apply_chromium_cipher_order(&mut provider);
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs provider supports safe default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    aeris_tls::apply_chromium_extension_order(&mut tls_config);
+    let tls_config = Arc::new(tls_config);
 
     // Server is 127.0.0.1 (no DNS/dual-stack); SNI is "localhost" to match the
     // rcgen certificate name.
@@ -341,14 +344,15 @@ async fn connect_xhttp_multi_post_against_real_xray() {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der).expect("add test root");
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls_config = Arc::new(
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("aws-lc-rs provider supports safe default protocol versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    aeris_tls::apply_chromium_cipher_order(&mut provider);
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs provider supports safe default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    aeris_tls::apply_chromium_extension_order(&mut tls_config);
+    let tls_config = Arc::new(tls_config);
 
     let spec = NodeSpec {
         uuid: ACCOUNT_UUID.to_owned(),

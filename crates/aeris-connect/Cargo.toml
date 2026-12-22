@@ -37,6 +37,9 @@ tokio = { version = "=1.54.1", default-features = false, features = ["io-util", 
 # Config→NodeSpec interop proof: parse a real Mihomo-style YAML profile via
 # aeris-config's own decoder (serde_saphyr), keeping parser parity.
 aeris-config = { version = "=0.1.0", path = "../aeris-config" }
+# Chromium ClientHello preset constants (D-35/D-33): interop tests apply the
+# same preset the production path uses, so the gate exercises real bytes.
+aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
 rcgen = "=0.14.12"
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 # REALITY interop: X25519 key derivation for the server fixture + base64url

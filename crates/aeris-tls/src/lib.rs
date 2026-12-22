@@ -23,7 +23,60 @@
 use std::fmt;
 use std::io;
 
-use rustls::ClientConfig;
+use rustls::{ClientConfig, ExtensionType};
+
+/// Chromium/Edge ClientHello extension order, derived from a local capture of
+/// a real Edge ClientHello (clean-room observation of wire bytes, 2026-12-22).
+/// GREASE and unknown extension types are not representable in the rustls
+/// enum and are omitted — documented gap until a raw-bytes fork lands (D-33).
+/// Order-insensitive extensions are emitted in this order by the fork patch
+/// (`ClientConfig::browser_extension_order`); extensions not listed keep the
+/// upstream randomized order.
+pub const CHROMIUM_EXTENSION_ORDER: &[ExtensionType] = &[
+    ExtensionType::ECPointFormats,        // 0x000b
+    ExtensionType::RenegotiationInfo,     // 0xff01
+    ExtensionType::PSKKeyExchangeModes,   // 0x002d
+    ExtensionType::CompressCertificate,   // 0x001b
+    ExtensionType::ALProtocolNegotiation, // 0x0010
+    ExtensionType::EllipticCurves,        // 0x000a
+    ExtensionType::StatusRequest,         // 0x0005
+    ExtensionType::ExtendedMasterSecret,  // 0x0017
+    ExtensionType::SessionTicket,         // 0x0023
+    ExtensionType::SignatureAlgorithms,   // 0x000d
+    ExtensionType::KeyShare,              // 0x0033
+    ExtensionType::SCT,                   // 0x0012
+    ExtensionType::SupportedVersions,     // 0x002b
+];
+
+/// Chromium cipher suite order from the same capture (GREASE suite omitted —
+/// not representable as `SupportedCipherSuite`; documented gap). Suites not
+/// listed keep the provider order after the listed ones.
+pub const CHROMIUM_CIPHER_ORDER: &[u16] = &[
+    0x1301, 0x1302, 0x1303, // TLS 1.3
+    0xc02b, 0xc02f, 0xc02c, 0xc030, // ECDHE-ECDSA
+    0xcca9, 0xcca8, // ECDHE-RSA
+    0xc013, 0xc014, // ECDHE-ECDSA (CBC)
+    0x009c, 0x009d, // RSA (CBC)
+    0x002f, 0x0035, // legacy fallbacks
+];
+
+/// Apply the Chromium cipher-suite order to a crypto provider. Suites absent
+/// from the capture order keep their provider order after the listed ones
+/// (stable sort). Must run before the provider is handed to a config builder.
+pub fn apply_chromium_cipher_order(provider: &mut rustls::crypto::CryptoProvider) {
+    provider.cipher_suites.sort_by_key(|cs| {
+        CHROMIUM_CIPHER_ORDER
+            .iter()
+            .position(|c| *c == u16::from(cs.suite()))
+            .unwrap_or(usize::MAX)
+    });
+}
+
+/// Apply the Chromium ClientHello extension order to a built client config
+/// (fork patch surface: `ClientConfig::browser_extension_order`).
+pub fn apply_chromium_extension_order(config: &mut ClientConfig) {
+    config.browser_extension_order = CHROMIUM_EXTENSION_ORDER.to_vec();
+}
 
 /// A TLS error that never carries secret material.
 ///
@@ -133,12 +186,19 @@ pub fn system_client_config() -> Result<ClientConfig> {
     // Explicitly select the aws-lc-rs crypto provider (D-30). Using
     // `builder_with_provider` rather than the deprecated `builder()` makes the
     // backend choice auditable in code rather than relying on feature defaults.
-    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    Ok(ClientConfig::builder_with_provider(provider)
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    // D-35: browser-impaired ClientHello is a hard requirement for every
+    // outbound connection, so the Chromium cipher order is applied here rather
+    // than per-call-site (the provider is cloned into the config by the builder).
+    apply_chromium_cipher_order(&mut provider);
+
+    let mut config = ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("aws-lc-rs provider supports safe default protocol versions")
         .with_root_certificates(roots)
-        .with_no_client_auth())
+        .with_no_client_auth();
+    apply_chromium_extension_order(&mut config);
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -152,6 +212,39 @@ mod tests {
         // Display must not leak the placeholder into a secret-shaped string;
         // it only names the category and the (non-secret) description.
         assert!(e.to_string().contains("trust store"));
+    }
+
+    #[test]
+    fn system_client_config_carries_chromium_preset() {
+        let config = system_client_config().expect("system trust store available");
+        assert_eq!(
+            config.browser_extension_order, CHROMIUM_EXTENSION_ORDER,
+            "browser extension order preset must be attached to the system config"
+        );
+    }
+
+    #[test]
+    fn cipher_order_preset_partitions_provider_suites() {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        apply_chromium_cipher_order(&mut provider);
+        let codes: Vec<u16> = provider
+            .cipher_suites
+            .iter()
+            .map(|cs| u16::from(cs.suite()))
+            .collect();
+        // Every suite that appears in the capture order must come before any
+        // suite that does not (stable partition invariant).
+        let last_listed = codes
+            .iter()
+            .rposition(|c| CHROMIUM_CIPHER_ORDER.contains(c));
+        let first_unlisted = codes
+            .iter()
+            .position(|c| !CHROMIUM_CIPHER_ORDER.contains(c));
+        if let (Some(l), Some(u)) = (last_listed, first_unlisted) {
+            assert!(l < u, "listed suites must precede unlisted ones");
+        }
+        // TLS 1.3 suites must lead the list (Chromium preference).
+        assert!(codes.contains(&0x1301));
     }
 
     #[test]

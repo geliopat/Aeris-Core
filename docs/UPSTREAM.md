@@ -11,11 +11,27 @@ Baseline обновлён 2026-12-21 до текущего HEAD отслежив
 | [Flowseal](https://github.com/Flowseal/zapret-discord-youtube/tree/25e5ea9d7ac0938bbfbce8e13537cb15f14d227e) | 25e5ea9d7ac0938bbfbce8e13537cb15f14d227e | 6h |
 | [zapret2-gui](https://github.com/mqclass/zapret2-gui/tree/78bc61e720d391601c4fa01f44a4c62ed3126e63) | 78bc61e720d391601c4fa01f44a4c62ed3126e63 | 24h |
 | [uTLS](https://github.com/refraction-networking/utls/tree/360383f893fbe954ff12a701b87295406abbc156) | 360383f893fbe954ff12a701b87295406abbc156 | 24h |
-| [rustls](https://github.com/rustls/rustls/tree/b99155a4332a0fe7da78661da8b1c1a18d4130bb) | b99155a4332a0fe7da78661da8b1c1a18d4130bb | 24h |
+| [rustls](https://github.com/rustls/rustls/tree/b99155a4332a0fe7da78661da8b1c1a18d4130bb) | b99155a4332a0fe7da78661da8b1c1a18d4130bb (мониторинг); сборка — форк v/0.23.49, см. ниже | 24h |
 | [Wintun](https://github.com/WireGuard/wintun/tree/ec0a6b98456fe1ba52567bb2add4bbf5f64315a1) | ec0a6b98456fe1ba52567bb2add4bbf5f64315a1 | 24h |
 | [WinDivert](https://github.com/basil00/WinDivert/tree/479a87fda91b815cc978d70f8f4b1acf5b999148) | 479a87fda91b815cc978d70f8f4b1acf5b999148 | 24h |
 
 Mihomo v1.19.35, resolved commit af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0, sing-tun v0.4.30 (upstream; в baseline-сборке использовался локальный replace на ./third_party/sing-tun), MIPS pin и референсы ML-KEM/uTLS metacubex/mlkem v0.1.0 и metacubex/utls v1.9.0-alpha.1 — проверять через [FlClashX/core/go.mod](https://github.com/pluralplay/FlClashX/blob/64d0ef0b758f6b466478cd9b38611c569b483133/core/go.mod). Не заменять эталон сборки на vanilla Mihomo. Точный текущий commit каждого транзитивного модуля проверять по исходному go.mod/go.sum/replace.
+
+### Форк rustls (D-33 поправка, D-35)
+
+Локальный форк `rustls 0.23.49` (тег `v/0.23.49`, коммит `b2228364e2f5165f81be82d9d1e8f871a22cf190`) в `third_party/rustls`, подключён через `[patch.crates-io]` в корневом `Cargo.toml`. Лицензия апстрима `Apache-2.0 OR ISC OR MIT` — все три в allowlist `deny.toml`.
+
+Повышение владельца (D-33 поправка, 2026-12-22): единый переход на `torajs-tls` отклонён; `rustls` остаётся общим аудированным стеком, `torajs-tls` — точечный REALITY-хук. Разрешённая поверхность форка — байты `ClientHello`:
+
+- `ClientConfig::browser_extension_order` (публичное поле): жёсткий порядок экстензий order-insensitive части CH вместо рандомизации `order_seed`. Точка шва: `src/client/hs.rs` → `ClientExtensions::forced_extension_order` → `order_insensitive_extensions_in_random_order` (`src/msgs/handshake.rs`).
+- Порядок шифров: без форка — `CryptoProvider::cipher_suites` пересортировывается в `aeris-tls::apply_chromium_cipher_order` до сборки конфига.
+- `ExtensionType` реэкспортирован на уровне крейта (`src/lib.rs`).
+
+Пресеты: `aeris-tls::CHROMIUM_EXTENSION_ORDER` / `CHROMIUM_CIPHER_ORDER` — из локального захвата реального ClientHello Edge (чистая комната, наблюдение байтов на проводе, 2026-12-22). GREASE-расширения и GREASE-набор не представимы в типизированном API — документированный разрыв до raw-bytes среза.
+
+Доказательства: юнит-тест патча `forced_extension_order_is_respected` (форк), тесты пресета в `aeris-tls`, полный набор тестов форка (259 PASS), интероп-харнесс 10/10 PASS против Xray `d936ae3` с браузерным CH на проводе.
+
+Тестовые фикстуры форка (`third_party/test-ca`, `third_party/rustls-provider-test`, `fuzz/corpus` внутри форка) скопированы из апстрим-тега без изменений — требуются `include_bytes!` апстрим-тестов.
 
 ## Кандидаты на исследование
 

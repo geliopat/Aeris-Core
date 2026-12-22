@@ -13,6 +13,13 @@ members = [
     "crates/aeris-connect",
     "crates/aeris-mux",
 ]
+# Vendored forks consumed via [patch.crates-io] below; kept out of the
+# workspace so their own test suites can run independently.
+exclude = [
+    "third_party/rustls",
+    "third_party/torajs-tls",
+    "third_party/torajs-x509",
+]
 resolver = "3"
 
 [workspace.package]
@@ -33,3 +40,8 @@ publish = false
 [patch.crates-io]
 torajs-tls = { path = "third_party/torajs-tls" }
 torajs-x509 = { path = "third_party/torajs-x509" }
+# Local fork of rustls 0.23.49 for browser ClientHello presets (D-33 amendment,
+# owner-approved 2026-12-22): surface limited to ClientHello bytes; byte-vector
+# tests + interop gate. Upstream: https://github.com/rustls/rustls v0.23.49
+# (Apache-2.0 OR ISC OR MIT — all in deny.toml allowlist).
+rustls = { path = "third_party/rustls" }

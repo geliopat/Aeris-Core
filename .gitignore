@@ -1,4 +1,5 @@
 /target/
+/third_party/rustls/target/
 /upstream-report.md
 *.log
 .env
