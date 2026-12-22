@@ -76,12 +76,16 @@ $vlessExit = $LASTEXITCODE
 
 # 4b. VLESS over XHTTP (packet-up mode, plain HTTP over TCP).
 Write-Host "`n=== VLESS over XHTTP (h1) interop ===" -ForegroundColor Cyan
-cargo test -p aeris-xhttp-transport --test xhttp_server -- --nocapture
+# --test-threads=1: тесты поднимают Xray-процесс; параллельный старт гоняет
+# free_port/конфиг-запись (транзиентный bind-коллижн на Windows).
+cargo test -p aeris-xhttp-transport --test xhttp_server -- --nocapture --test-threads=1
 $xhttpExit = $LASTEXITCODE
 
 # 4c. VLESS over XHTTP/3 (QUIC + TLS + ALPN h3).
 Write-Host "`n=== VLESS over XHTTP/3 (h3) interop ===" -ForegroundColor Cyan
-cargo test -p aeris-xhttp-transport --test xhttp_h3_server -- --nocapture
+# --test-threads=1: оба теста поднимают Xray-процесс; параллельный старт
+# гоняет free_port/конфиг-запись (транзиентный bind-коллижн на Windows).
+cargo test -p aeris-xhttp-transport --test xhttp_h3_server -- --nocapture --test-threads=1
 $h3Exit = $LASTEXITCODE
 
 # 4d. VLESS UDP (Command=0x02, length-prefixed datagrams) over TCP+TLS.
@@ -91,7 +95,9 @@ $udpExit = $LASTEXITCODE
 
 # 4e. VLESS over XHTTP stream modes (stream-one + stream-up) over TLS.
 Write-Host "`n=== VLESS over XHTTP (stream modes) interop ===" -ForegroundColor Cyan
-cargo test -p aeris-xhttp-transport --test xhttp_stream_server -- --nocapture
+# --test-threads=1: тесты поднимают Xray-процесс; параллельный старт гоняет
+# free_port/конфиг-запись (транзиентный bind-коллижн на Windows).
+cargo test -p aeris-xhttp-transport --test xhttp_stream_server -- --nocapture --test-threads=1
 $streamExit = $LASTEXITCODE
 
 # 4f. Connection orchestration layer: VLESS over TCP+TLS (hand-built NodeSpec
@@ -109,7 +115,9 @@ $connectXhttpExit = $LASTEXITCODE
 # 4h. aeris-reality: TLS 1.3 handshake + VLESS data-path over REALITY with the
 #     live HMAC certificate verifier (transport module).
 Write-Host "`n=== aeris-reality REALITY interop (live HMAC) ===" -ForegroundColor Cyan
-cargo test -p aeris-reality --test xray_reality_server -- --nocapture
+# --test-threads=1: два теста поднимают по Xray-процессу; параллельный старт
+# гоняет free_port и конфиг-запись (транзиентный bind-коллижн на Windows).
+cargo test -p aeris-reality --test xray_reality_server -- --nocapture --test-threads=1
 $realityExit = $LASTEXITCODE
 
 # 4i. Full config->connect path over REALITY: proxy JSON with reality-opts ->
