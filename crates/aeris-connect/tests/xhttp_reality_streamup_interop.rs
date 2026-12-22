@@ -257,7 +257,7 @@ async fn spawn_xray_with_retry(
     dest_port: u16,
     priv_b64: &str,
 ) -> (XrayServer, u16) {
-    for _ in 0..8 {
+    for _ in 0..12 {
         let port = free_port();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let mut server = spawn_xray(bin, dir, port, dest_port, priv_b64);
@@ -267,8 +267,11 @@ async fn spawn_xray_with_retry(
         }
         let _ = server.child.kill();
         let _ = server.child.wait();
+        // Backoff between attempts: gives Windows time to release the
+        // port (TIME_WAIT / ephemeral reuse) before the next free_port().
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    panic!("xray failed to bind after retries");
+    panic!("xray failed to bind after 12 retries");
 }
 
 /// Loopback echo: every received chunk echoed verbatim.

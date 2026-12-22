@@ -68,7 +68,7 @@ async fn spawn_xray_with_retry(
     write_config: impl Fn(u16) -> String,
 ) -> (u16, Child) {
     let config_path = dir.join("config.json");
-    for _attempt in 0..8 {
+    for _attempt in 0..12 {
         let port = free_port();
         // Transient fs errors (AV scan / handle contention) must not flake:
         // retry with backoff; a still-failing write falls through to the next
@@ -108,8 +108,11 @@ async fn spawn_xray_with_retry(
         }
         let _ = child.kill();
         let _ = child.wait();
+        // Backoff between attempts: gives Windows time to release the
+        // port (TIME_WAIT / ephemeral reuse) before the next free_port().
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    panic!("Xray server failed to start after 8 attempts");
+    panic!("Xray server failed to start after 12 attempts");
 }
 
 #[tokio::test]

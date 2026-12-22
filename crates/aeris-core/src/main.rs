@@ -140,6 +140,17 @@ fn run_connect(
                     )
                     .await
                     .map(|res| res.map(|_downlink| ())),
+                    Ok(aeris_xhttp::mode::Mode::PacketUp) => tokio::time::timeout(
+                        std::time::Duration::from_secs(31),
+                        aeris_connect::connect_xhttp_reality_packet_up(
+                            &spec,
+                            &xhttp_options,
+                            b"",
+                            deadline,
+                        ),
+                    )
+                    .await
+                    .map(|res| res.map(|_downlink| ())),
                     Ok(_) => tokio::time::timeout(
                         std::time::Duration::from_secs(31),
                         aeris_connect::connect_xhttp_reality(&spec, &xhttp_options, b"", deadline),

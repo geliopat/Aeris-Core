@@ -828,7 +828,60 @@ pub async fn connect_xhttp_reality_stream_up(
     uplink_payload: &[u8],
     deadline: std::time::Instant,
 ) -> Result<Vec<u8>, ConnectError> {
-    use aeris_xhttp::request::{prepare_download_request, prepare_stream_request};
+    connect_xhttp_reality_split(
+        spec,
+        options,
+        uplink_payload,
+        deadline,
+        aeris_xhttp::mode::Mode::StreamUp,
+    )
+    .await
+}
+
+/// Establish a VLESS-over-XHTTP **packet-up** connection through REALITY.
+///
+/// Same split topology as stream-up (GET download + POST upload paired by
+/// session id on `path/{sessionId}/{seq}`, reference `hub.go:240-250`), but
+/// the upload carries the VLESS payload as a numbered packet (single chunk
+/// `seq=0` for one-shot connects; multi-chunk pacing is a stage 7+ concern)
+/// without the gRPC content type (`FillPacketRequest` precedent).
+///
+/// The reference never auto-resolves packet-up for REALITY nodes
+/// (`dialer.go:347-356`), so this path requires the node's explicit
+/// `mode: packet-up`. Downlink contract is empirical (23.12 interop):
+/// identical to stream-up — the hub prefixes the target response with the
+/// 2-byte VLESS response header.
+///
+/// # Errors
+///
+/// Mirrors [`connect_xhttp_reality_stream_up`].
+pub async fn connect_xhttp_reality_packet_up(
+    spec: &NodeSpec,
+    options: &aeris_xhttp::XHttpOptions,
+    uplink_payload: &[u8],
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, ConnectError> {
+    connect_xhttp_reality_split(
+        spec,
+        options,
+        uplink_payload,
+        deadline,
+        aeris_xhttp::mode::Mode::PacketUp,
+    )
+    .await
+}
+
+/// Shared split-topology engine for stream-up/packet-up over REALITY.
+async fn connect_xhttp_reality_split(
+    spec: &NodeSpec,
+    options: &aeris_xhttp::XHttpOptions,
+    uplink_payload: &[u8],
+    deadline: std::time::Instant,
+    expected: aeris_xhttp::mode::Mode,
+) -> Result<Vec<u8>, ConnectError> {
+    use aeris_xhttp::request::{
+        prepare_download_request, prepare_packet_request, prepare_stream_request,
+    };
     use aeris_xhttp::{RequestTarget, SystemRng, XHttpSettings};
     use aeris_xhttp_transport::client::build_h2_request;
     use aeris_xhttp_transport::h2_chromium::chromium_h2_exchange_inline;
@@ -838,14 +891,22 @@ pub async fn connect_xhttp_reality_stream_up(
         .reality
         .as_ref()
         .ok_or(ConnectError::Unsupported("reality-opts"))?;
-    // Stream-up is only taken when the node configures it explicitly; auto
-    // resolution with REALITY lands on stream-one (reference semantics).
+    // The split topology is only taken when the node configures it
+    // explicitly; auto resolution with REALITY lands on stream-one
+    // (reference semantics).
     let mode = aeris_xhttp::mode::effective_mode(&options.mode, true, false)
         .map_err(ConnectError::XHttp)?;
-    if mode != aeris_xhttp::mode::Mode::StreamUp {
-        return Err(ConnectError::Unsupported(
-            "xhttp stream-up requires explicit mode: stream-up",
-        ));
+    if mode != expected {
+        let reason = match expected {
+            aeris_xhttp::mode::Mode::StreamUp => {
+                "xhttp stream-up requires explicit mode: stream-up"
+            }
+            aeris_xhttp::mode::Mode::PacketUp => {
+                "xhttp packet-up requires explicit mode: packet-up"
+            }
+            aeris_xhttp::mode::Mode::StreamOne => "xhttp stream-one uses connect_xhttp_reality",
+        };
+        return Err(ConnectError::Unsupported(reason));
     }
 
     // VLESS request payload (header + uplink body) for the upload stream.
@@ -900,12 +961,27 @@ pub async fn connect_xhttp_reality_stream_up(
             &target,
         )
         .map_err(ConnectError::XHttp)?;
-        let upload_req = build_h2_request(
-            &prepare_stream_request(&settings, &target, &session_id, &mut rng)
+        let upload_req = match expected {
+            aeris_xhttp::mode::Mode::PacketUp => build_h2_request(
+                &prepare_packet_request(
+                    &settings,
+                    &target,
+                    &session_id,
+                    0, // single-chunk one-shot connect
+                    &payload,
+                    &mut rng,
+                )
                 .map_err(ConnectError::XHttp)?,
-            &target,
-        )
-        .map_err(ConnectError::XHttp)?;
+                &target,
+            )
+            .map_err(ConnectError::XHttp)?,
+            _ => build_h2_request(
+                &prepare_stream_request(&settings, &target, &session_id, &mut rng)
+                    .map_err(ConnectError::XHttp)?,
+                &target,
+            )
+            .map_err(ConnectError::XHttp)?,
+        };
         let upload_body = Bytes::from(payload.clone());
         let down_min = uplink_payload.len().max(1);
 
@@ -985,7 +1061,7 @@ pub async fn connect_xhttp_reality_stream_up(
                 }
                 // Contract parity with `connect_xhttp_reality`: return the
                 // RAW downlink (the hub prefixes the target response with
-                // the 2-byte VLESS response header — empirical, stream-up
+                // the 2-byte VLESS response header — empirical split-mode
                 // interop 23.12); the caller decodes.
                 return Ok(raw);
             }

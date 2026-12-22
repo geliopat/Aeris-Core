@@ -152,6 +152,14 @@ Write-Host "`n=== aeris-connect VLESS over XHTTP stream-up+REALITY interop ===" 
 cargo test -p aeris-connect --test xhttp_reality_streamup_interop -- --test-threads=1 --nocapture
 $connectXhttpStreamUpExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit"
+# 4m. XHTTP packet-up over REALITY (GET + numbered POST seq=0 paired by
+#     session id on path): connect_xhttp_reality_packet_up -> real Xray
+#     mode=packet-up inbound -> byte-exact echo (2-byte response header
+#     contract identical to stream-up, verified 23.12).
+Write-Host "`n=== aeris-connect VLESS over XHTTP packet-up+REALITY interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test xhttp_reality_packetup_interop -- --test-threads=1 --nocapture
+$connectXhttpPacketUpExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit"
 exit $exit
