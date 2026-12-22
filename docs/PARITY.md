@@ -44,6 +44,8 @@
 | TCP | ✅ raw | ✅ | ✅ (+dual-stack проба, capacity) | этап 3/5 |
 | XHTTP (splithttp) | ✅ | ✅ | ✅ все 4 режима × h1/h2(Chromium)/h3; интероп с реальным Xray | этап 5 закрыт |
 | XHTTP + REALITY (stream-one) | ✅ (только TCP-ветка, `hub.go:554-563`) | ✅ | ✅ **интероп PASS 23.12** (`aeris-connect/tests/xhttp_reality_interop.rs` против реального Xray `cb0b20e`: живой HMAC + Chromium h2 через адаптер `RealityStream`); h3 — структурно не поддержан эталоном (`hub.go:485-539` без reality-обёртки), fail-closed `Unsupported` | P0 закрыт |
+| XHTTP + REALITY (stream-up) | ✅ (GET+POST пары по sessionId на пути, `hub.go:158-209`) | ✅ | ✅ **интероп PASS 23.12** (`xhttp_reality_streamup_interop.rs`: две REALITY-соединения, даунлинк `[00,00]`+байт-в-байт эхо; контракт сырого даунлинка — паритет с `connect_xhttp_reality`) | P0 закрыт |
+| XHTTP + REALITY (packet-up) | ✅ | ✅ | ❌ эталон для reality+packet-up не резолвит автоматически (`dialer.go:347-356`), явный `mode: packet-up` + reality структурно допустим хабами — фоллоуау этапа 6 | открыто |
 | WebSocket | ✅ websocket | ✅ ws-opts | ❌ | паритет: нужен (частый в конфигах Mihomo) |
 | HTTPUpgrade | ✅ httpupgrade | ✅ (v2ray-http-upgrade поверх WS) | ❌ | паритет |
 | gRPC | ✅ grpc | ✅ grpc-opts | ❌ | паритет |

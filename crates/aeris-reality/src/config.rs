@@ -15,6 +15,7 @@ use std::fmt;
 use crate::error::Error;
 
 /// REALITY client configuration.
+#[derive(Clone)]
 pub struct RealityConfig {
     /// Server's X25519 public key (32 raw bytes).
     pub public_key: [u8; 32],

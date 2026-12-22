@@ -115,8 +115,10 @@ fn run_connect(
     let xhttp_options = aeris_connect::xhttp_options_from_proxy(proxy_value);
 
     // Node dispatch by shape (fail-closed inside each path):
-    // - XHTTP + REALITY → stream-one over the REALITY record layer
-    //   (owner production shape; mode `auto` resolves to stream-one);
+    // - XHTTP + REALITY → the REALITY record layer; the node's explicit
+    //   `mode` decides the pipe topology (reference semantics: `auto` +
+    //   REALITY resolves to stream-one, explicit `stream-up` uses the
+    //   split GET/POST topology over two REALITY connections);
     // - XHTTP without REALITY → packet-up over TLS (Chromium h2 path);
     // - REALITY (TCP) → aeris-reality stack (torajs-tls record hook, D-33);
     // - plain → audited rustls path via aeris-tls.
@@ -124,12 +126,28 @@ fn run_connect(
         if spec.network == aeris_connect::NodeNetwork::XHttp && spec.reality.is_some() {
             runtime.block_on(async {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(31),
-                    aeris_connect::connect_xhttp_reality(&spec, &xhttp_options, b"", deadline),
-                )
-                .await
-                .map(|res| res.map(|_downlink| ()))
+                let mode = aeris_xhttp::mode::effective_mode(&xhttp_options.mode, true, false)
+                    .map_err(aeris_connect::ConnectError::XHttp);
+                match mode {
+                    Ok(aeris_xhttp::mode::Mode::StreamUp) => tokio::time::timeout(
+                        std::time::Duration::from_secs(31),
+                        aeris_connect::connect_xhttp_reality_stream_up(
+                            &spec,
+                            &xhttp_options,
+                            b"",
+                            deadline,
+                        ),
+                    )
+                    .await
+                    .map(|res| res.map(|_downlink| ())),
+                    Ok(_) => tokio::time::timeout(
+                        std::time::Duration::from_secs(31),
+                        aeris_connect::connect_xhttp_reality(&spec, &xhttp_options, b"", deadline),
+                    )
+                    .await
+                    .map(|res| res.map(|_downlink| ())),
+                    Err(err) => Ok(Err(err)),
+                }
             })
         } else if spec.network == aeris_connect::NodeNetwork::XHttp {
             runtime.block_on(async {

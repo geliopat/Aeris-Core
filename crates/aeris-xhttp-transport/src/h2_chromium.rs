@@ -212,6 +212,36 @@ pub fn expect_success_h2(status: u16) -> Result<(), Error> {
     Ok(())
 }
 
+/// Stream-up uplink without awaiting the response head: Chromium h2
+/// handshake, request head (no EOS), full body with EOS, brief connection
+/// poll, then return — the caller drops the connection after the body is on
+/// the wire. Mirrors the reference stream-up upload semantics where the uplink
+/// response head is not promptly flushed (failures surface on the downlink
+/// stream; see [`chromium_h2_uplink_fire_and_forget`]).
+pub async fn chromium_h2_send_uplink_headless<S>(
+    stream: &mut S,
+    request: hyper::http::Request<()>,
+    body: Bytes,
+) -> Result<(), Error>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut send_request, mut connection) = chromium_h2_builder()
+        .handshake(stream)
+        .await
+        .map_err(|_| Error::Transport)?;
+    let (_response_future, mut send_stream) = send_request
+        .send_request(request, false)
+        .map_err(|_| Error::Transport)?;
+    send_stream
+        .send_data(body, true)
+        .map_err(|_| Error::Transport)?;
+    // Give the server a moment to drain the body before the caller drops the
+    // connection (bounded; never blocks the downlink path).
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), &mut connection).await;
+    Ok(())
+}
+
 /// Incremental downlink body of a Chromium h2 exchange: wraps the h2
 /// [`h2::RecvStream`] so callers read frames without owning the connection.
 pub struct H2Downlink {

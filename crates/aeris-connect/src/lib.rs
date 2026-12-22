@@ -798,6 +798,206 @@ pub async fn connect_xhttp_reality(
     Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
 }
 
+/// Establish a VLESS-over-XHTTP **stream-up** connection through REALITY.
+///
+/// Stream-up splits the pipe across two requests sharing one session id
+/// (reference `splithttp/dialer.go:441-468` + `hub.go:158-209`):
+/// - a long-lived **GET** download stream (`path/{sessionId}`) that carries
+///   the target's response;
+/// - a **POST** upload stream (`path/{sessionId}`, `Content-Type:
+///   application/grpc`) that carries the VLESS request header + uplink body.
+///
+/// The hub pairs them by session id and rejects uplink POSTs unless the
+/// inbound mode is `stream-up`/`auto` (`hub.go:203-209`), so this path
+/// requires the node to configure `mode: stream-up` explicitly — an
+/// auto-resolved dial with REALITY lands on stream-one instead
+/// (`dialer.go:347-356`), which `connect_xhttp_reality` serves.
+///
+/// The REALITY HMAC verifier stays live on both connections (fail-closed):
+/// a successful return proves the peer holds the private key.
+///
+/// # Errors
+///
+/// [`ConnectError::Unsupported`] when the effective mode is not stream-up
+/// or credentials are missing; [`ConnectError::XHttp`] for wire-format and
+/// exchange failures; [`ConnectError::Reality`] for handshake failures;
+/// [`ConnectError::Protocol`] for VLESS codec failures.
+pub async fn connect_xhttp_reality_stream_up(
+    spec: &NodeSpec,
+    options: &aeris_xhttp::XHttpOptions,
+    uplink_payload: &[u8],
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, ConnectError> {
+    use aeris_xhttp::request::{prepare_download_request, prepare_stream_request};
+    use aeris_xhttp::{RequestTarget, SystemRng, XHttpSettings};
+    use aeris_xhttp_transport::client::build_h2_request;
+    use aeris_xhttp_transport::h2_chromium::chromium_h2_exchange_inline;
+    use bytes::Bytes;
+
+    let reality = spec
+        .reality
+        .as_ref()
+        .ok_or(ConnectError::Unsupported("reality-opts"))?;
+    // Stream-up is only taken when the node configures it explicitly; auto
+    // resolution with REALITY lands on stream-one (reference semantics).
+    let mode = aeris_xhttp::mode::effective_mode(&options.mode, true, false)
+        .map_err(ConnectError::XHttp)?;
+    if mode != aeris_xhttp::mode::Mode::StreamUp {
+        return Err(ConnectError::Unsupported(
+            "xhttp stream-up requires explicit mode: stream-up",
+        ));
+    }
+
+    // VLESS request payload (header + uplink body) for the upload stream.
+    let account_id = parse_account_id(&spec.uuid)?;
+    let address = target_address(&spec.target.host)?;
+    let mut payload = Vec::new();
+    aeris_vless::encode_request_header(
+        &account_id,
+        spec.target.port,
+        &aeris_vless::RequestHeader {
+            command: aeris_vless::Command::Tcp,
+            address: Some(address),
+            addons: aeris_vless::Addons::default(),
+        },
+        &mut payload,
+    )
+    .map_err(ConnectError::Protocol)?;
+    payload.extend_from_slice(uplink_payload);
+
+    let settings = XHttpSettings::try_new(options).map_err(ConnectError::XHttp)?;
+    let target = RequestTarget {
+        scheme: "https".to_owned(),
+        host: format!("{}:{}", spec.server, spec.port),
+    };
+    let mut rng = SystemRng;
+    // Session id shared by both requests (reference: GenerateSessionID on
+    // every non-stream-one dial, `dialer.go:358-361`).
+    let session_id = settings
+        .session_generator()
+        .generate(&mut rng)
+        .map_err(ConnectError::XHttp)?;
+
+    let reality_config = aeris_reality::RealityConfig {
+        public_key: reality.public_key,
+        short_id: reality.short_id,
+        server_name: spec
+            .server_name
+            .clone()
+            .unwrap_or_else(|| spec.server.clone()),
+        fingerprint: spec.fingerprint.clone(),
+        max_time_diff_secs: 60,
+        cipher_suite: None,
+    };
+
+    let addrs = resolve_server(&spec.server, spec.port).await?;
+    let mut last_err: Option<ConnectError> = None;
+    for addr in addrs {
+        // Requests are built per attempt: the h2 request is single-use.
+        let download_req = build_h2_request(
+            &prepare_download_request(&settings, &target, &session_id, &mut rng)
+                .map_err(ConnectError::XHttp)?,
+            &target,
+        )
+        .map_err(ConnectError::XHttp)?;
+        let upload_req = build_h2_request(
+            &prepare_stream_request(&settings, &target, &session_id, &mut rng)
+                .map_err(ConnectError::XHttp)?,
+            &target,
+        )
+        .map_err(ConnectError::XHttp)?;
+        let upload_body = Bytes::from(payload.clone());
+        let down_min = uplink_payload.len().max(1);
+
+        // Two independent REALITY connections, polled concurrently on this
+        // thread (`tokio::join!` — no `spawn`, so the `!Send` inline exchange
+        // stays usable). The upload callback deliberately does NOT await the
+        // uplink response: the reference notes Xray does not flush it promptly
+        // in stream-up mode (failures surface on the downlink stream); the
+        // REALITY HMAC verifier stays live on both connections regardless.
+        let download = async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.map_err(|err| {
+                ConnectError::Transport(aeris_transport::Error::Io(
+                    aeris_transport::Operation::Connect,
+                    err.kind(),
+                ))
+            })?;
+            let acc = aeris_reality::reality_exchange(
+                &mut stream,
+                &reality_config,
+                deadline,
+                move |conn, tcp| {
+                    Box::pin(async move {
+                        let mut adapter = aeris_reality::stream::RealityStream::new(conn, tcp);
+                        Ok(chromium_h2_exchange_inline(
+                            &mut adapter,
+                            download_req,
+                            None,
+                            down_min,
+                            std::time::Duration::from_secs(15),
+                        )
+                        .await)
+                    })
+                },
+            )
+            .await
+            .map_err(ConnectError::Reality)?
+            .map_err(ConnectError::XHttp)?;
+            Ok::<(u16, Vec<u8>), ConnectError>(acc)
+        };
+
+        let upload = async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.map_err(|err| {
+                ConnectError::Transport(aeris_transport::Error::Io(
+                    aeris_transport::Operation::Connect,
+                    err.kind(),
+                ))
+            })?;
+            aeris_reality::reality_exchange(
+                &mut stream,
+                &reality_config,
+                deadline,
+                move |conn, tcp| {
+                    Box::pin(async move {
+                        let mut adapter = aeris_reality::stream::RealityStream::new(conn, tcp);
+                        aeris_xhttp_transport::h2_chromium::chromium_h2_send_uplink_headless(
+                            &mut adapter,
+                            upload_req,
+                            upload_body,
+                        )
+                        .await
+                        .map_err(|_| aeris_reality::Error::Handshake)
+                    })
+                },
+            )
+            .await
+            .map_err(ConnectError::Reality)?;
+            Ok::<(), ConnectError>(())
+        };
+
+        let (down, up) = tokio::join!(download, upload);
+        let up_err = up.err();
+        match down {
+            Ok((_status, raw)) => {
+                if let Some(err) = up_err {
+                    last_err = Some(err);
+                    continue;
+                }
+                // Contract parity with `connect_xhttp_reality`: return the
+                // RAW downlink (the hub prefixes the target response with
+                // the 2-byte VLESS response header — empirical, stream-up
+                // interop 23.12); the caller decodes.
+                return Ok(raw);
+            }
+            Err(err) => {
+                last_err = Some(err).or(up_err);
+                continue;
+            }
+        }
+    }
+    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+}
+
 /// Convenience: build a transport with default settings for one-shot use.
 /// Production callers own the transport lifecycle; this is for tests and the
 /// minimal CLI path.
