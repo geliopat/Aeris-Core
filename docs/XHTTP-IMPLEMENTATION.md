@@ -94,14 +94,16 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
 ## Транспортный слой (`aeris-xhttp-transport`, PR #31)
 
 Крейт-исполнитель для `aeris-xhttp` (транспорт-агонстичный wire-формат).
-Три модуля:
+Четыре модуля:
 
 1. **`client.rs`** — `HttpClient`: сборка HTTP-запросов из `PreparedRequest` +
    `RequestTarget`, исполнение поверх TLS через `aeris-tls` (rustls + aws-lc-rs,
    системный trust store, fail-closed). ALPN-согласование (h2/http1.1),
    опциональный SNI-override через `FixedServerNameResolver`. Агрегация тела
    ответа через frame loop (`hyper::body::Frame::data_ref()`; hyper 1.x не имеет
-   `to_bytes`). Чистая функция `build_http_request` для юнит-тестов без сети.
+   `to_bytes`). Чистые функции `build_http_request` (буферный путь, отвергает
+   `BodyKind::Stream`) и `build_stream_request` (стриминговый, тело от вызывающего)
+   с общим `request_head` — для юнит-тестов без сети.
 
 2. **`xmux.rs`** — `XmuxManager`: пул соединений с ограниченной конкурентностью
    (`tokio::sync::Semaphore`), лимитами переиспользования на соединение
@@ -114,6 +116,10 @@ Wire-peer Aeris — сервер Xray, поэтому при расхожден�
    stream-up режима. Резолв режима делегируется `aeris_xhttp::effective_mode`
    (уже покрыт тестами в `aeris-xhttp`). Конструирует отдельный downlink-клиент
    + XMUX-пул при наличии `downloadSettings`.
+
+4. **`stream.rs`** — стриминг-тела и сессии для stream-up/stream-one
+   (`BytesBody`, `StreamBody`, `StreamUpSession`, `UplinkGuard`, `BoxedBody`);
+   см. отдельную секцию ниже.
 
 **Зависимости** (пины, allowlist, MSRV-совместимы с 1.89):
 hyper `=1.13.1`, hyper-util `=0.1.22`, hyper-rustls `=0.27.11`,
@@ -155,6 +161,42 @@ ring остался только через rcgen в dev-дереве), h3 `=0.0
 стек), h3-quinn `=0.0.12` (сам зависит от quinn с `default-features = false`),
 bytes `=1.12.2` (уже в lock через hyper).
 
+## Стрим-режимы: stream-up / stream-one (`stream.rs`, этап 5, подпункт 4)
+
+Транспорт-исполнение стриминговых режимов (PROTO-01 «все 4 XHTTP mode»):
+
+- **stream-one** — один полнодуплексный запрос `/xhttp` (без session/seq): тело
+  запроса несёт VLESS-uplink-поток, тело ответа — VLESS-downlink на том же обмене
+  (Xray `dialer.go` `mode == "stream-one"`, `hub.go` ветка `sessionId == ""`).
+- **stream-up** — downlink GET `/xhttp/<session>` привязывает сессию и стримит
+  ответ, затем uplink POST `/xhttp/<session>` толкает VLESS-запрос в очередь
+  загрузки сессии (Xray `hub.go` 203–245 + 355+, `dialer.go` 450–468).
+
+`stream.rs`: `BytesBody` — фиксированное тело в памяти с унифицированным
+`std::io::Error` (единый тип боксинга клиента); `StreamBody` — стриминг-тело из
+канала `Result<Bytes, io::Error>` (`from_receiver`) либо мост `AsyncRead` через
+релей-задачу (`from_reader`); `StreamUpSession` + `UplinkGuard` — отмена
+фонового uplink-запроса при дропе сессии (зеркалит Xray `WaitReadCloser.cancel`).
+
+`HttpClient::execute_stream_one` / `execute_stream_up` строят запрос через
+`build_stream_request` (общий `request_head` с буферным путём) и боксят тело в
+единый `BoxedBody` (`Pin<Box<dyn Body<Data = Bytes, Error = io::Error> + Send>>`)
+— один клиент обслуживает все режимы.
+
+**Ключевая находка интеропа**: в ветке stream-up сервер Xray (`hub.go`) после
+`Push` в очередь загрузки пишет 200 и блокируется на
+`select { request.Context().Done(), httpSC.Wait() }` до конца сессии — заголовки
+200 на uplink POST не флашатся сразу. Синхронное ожидание заголовков POST
+таймаутит (проверено экспериментально: GET 200 HTTP/2 пришёл, POST обработан
+сервером `firstLen`/`received request`, но ответ не пришёл за 15 с). Поэтому
+`execute_stream_up` делает POST **fire-and-forget** — зеркалит Xray
+`OpenStream(uploadOnly=true)`, который не блокирует диалог на ответе и сливает
+тело в фоне (`io.Copy(io.Discard, ...)`); ошибка аплинка всплывает через
+downlink-поток. Downlink GET проверяется синхронно (200 приходит сразу).
+
+**Ограничение**: h3-транспорт (`h3.rs`) пока отвергает `BodyKind::Stream`
+(`StreamNotSupported`) — стрим-режимы доказаны поверх h1/h2; h3-вариант отложен.
+
 ## Проверено
 
 - 66 юнит-тестов `aeris-xhttp` (codec, range, placement, urlutil, session,
@@ -179,18 +221,22 @@ bytes `=1.12.2` (уже в lock через hyper).
      `firstLen = 52` в логах Xray → echo побайтово;
   3. VLESS-over-XHTTP/3 (PR #34): QUIC-слушатель поднят (`listening QUIC for
      XHTTP/3`), POST → `firstLen = 55` → GET 31 байт → echo побайтово (~1.2 с).
+- **5 юнит-тестов `stream.rs`** (этап 5, подпункт 4): BytesBody roundtrip/empty,
+  StreamBody roundtrip / error-propagates / from_reader EOF — зелёные.
+- **Interop стрим-режимов против реального Xray 26.11.9** (baseline `f964526`,
+  `tools/run-xray-interop.ps1`, локально 2026-12-22): stream-one (39 байт, echo
+  побайтово) и stream-up (38 байт, echo побайтово) — оба PASS
+  (`tests/xhttp_stream_server.rs`, TLS + rcgen-сертификат, доверие ему же).
 - Таблица HPACK: 256 значений сверены с x/net + Go-оракл (экспериментально).
 - Гейты: fmt, clippy `-D warnings`, cargo-deny (advisories/bans/licenses/sources
   ok), MSRV 1.89 `check --locked`, полный `cargo test --workspace`.
 
 ## Не проверено (и почему)
 
-- Межоперационные тесты режимов **stream-up / stream-one** против реального
-  Xray — текущий стенд покрывает packet-up; stream-up требует стримингового
-  тела (`BodyKind::Stream`), транспорт пока не поддерживает (см. ниже).
-- Streaming body (`BodyKind::Stream`) — отложен; `prepare_stream_request`
-  готов на уровне ядра, исполнение — следующий подпункт.
-- TLS-вариант XHTTP-интероп-тестов h1/h3 использует самоподписанный rcgen-
+- Стрим-режимы **поверх h3** (`h3.rs` отвергает `BodyKind::Stream`): стрим-
+  режимы доказаны поверх h1/h2; QUIC-вариант отложен (требует стриминг-тела в
+  `execute_inner` без немедленного `finish()`).
+- TLS-вариант XHTTP-интероп-тестов h1/h3/stream использует самоподписанный rcgen-
   сертификат (доверие ему же); полный путь `aeris-tls::system_client_config`
   с системным стором не покрывался в XHTTP-стенде (покрыт в PR #22 handshake-
   тестами `aeris-tls`).

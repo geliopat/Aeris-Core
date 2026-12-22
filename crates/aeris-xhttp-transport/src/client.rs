@@ -11,14 +11,16 @@
 use std::time::Duration;
 
 use aeris_xhttp::{BodyKind, Error, PreparedRequest, RequestTarget, urlutil};
-use http_body_util::Full;
-use hyper::body::Bytes;
+use http_body_util::BodyExt as _;
+use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::HeaderValue;
 use hyper::{Method, Request, Uri};
 
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+
+use crate::stream::{BoxedBody, BytesBody, StreamUpSession, UplinkGuard, box_body};
 
 /// Client configuration: ALPN preference, optional SNI override, timeout.
 #[derive(Debug, Clone)]
@@ -48,7 +50,9 @@ impl Default for HttpClientConfig {
 /// (cMaxReuseTimes, hMaxRequestTimes, hMaxReusableSecs), wrap in
 /// [`crate::xmux::XmuxManager`].
 pub struct HttpClient {
-    client: Client<HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>, Full<Bytes>>,
+    // Uniform body type: every request body (packet-up bytes, stream body) is
+    // boxed into [`BoxedBody`] so one client serves all XHTTP modes.
+    client: Client<HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>, BoxedBody>,
     config: HttpClientConfig,
 }
 
@@ -95,33 +99,17 @@ impl HttpClient {
     /// Execute a prepared XHTTP request and return the response body bytes.
     ///
     /// For streaming responses (stream-up/stream-one), use
-    /// [`execute_stream`] instead (not yet implemented).
+    /// [`execute_stream_one`] / [`execute_stream_up`] instead.
     pub async fn execute(
         &self,
         prepared: &PreparedRequest,
         target: &RequestTarget,
     ) -> Result<Vec<u8>, Error> {
-        let req = build_http_request(prepared, target)?;
-
-        let resp = if let Some(secs) = self.config.timeout_secs {
-            tokio::time::timeout(Duration::from_secs(secs), self.client.request(req))
-                .await
-                .map_err(|_| Error::Transport)?
-                .map_err(|_| Error::Transport)?
-        } else {
-            self.client
-                .request(req)
-                .await
-                .map_err(|_| Error::Transport)?
-        };
-
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(Error::UnexpectedStatus(status.as_u16()));
-        }
+        let req = build_http_request(prepared, target)?.map(box_body);
+        let resp = self.send(req).await?;
+        self.expect_success(&resp)?;
 
         // Aggregate response body via frame loop (hyper 1.x has no to_bytes).
-        use http_body_util::BodyExt as _;
         let mut body = resp.into_body();
         let mut buf = Vec::new();
         while let Some(frame) = body.frame().await {
@@ -133,6 +121,102 @@ impl HttpClient {
         }
 
         Ok(buf)
+    }
+
+    /// Execute a stream-one request: a single full-duplex HTTP request whose
+    /// body carries the VLESS uplink stream and whose response carries the
+    /// VLESS downlink stream (Xray `dialer.go` `mode == "stream-one"`).
+    ///
+    /// `prepared` must come from
+    /// [`aeris_xhttp::request::prepare_stream_request`] with an empty session
+    /// id; `body` supplies the uplink bytes. Returns the downlink response
+    /// body for incremental reading after a 200 check.
+    pub async fn execute_stream_one<B>(
+        &self,
+        prepared: &PreparedRequest,
+        target: &RequestTarget,
+        body: B,
+    ) -> Result<Incoming, Error>
+    where
+        B: Body<Data = Bytes, Error = std::io::Error> + Send + 'static,
+    {
+        let req = build_stream_request(prepared, target, body)?.map(box_body);
+        let resp = self.send(req).await?;
+        self.expect_success(&resp)?;
+        Ok(resp.into_body())
+    }
+
+    /// Execute a stream-up exchange: open the downlink GET first (Xray
+    /// `dialer.go` request order), then POST the uplink stream sharing the
+    /// same session id. Returns the downlink response body plus a guard that
+    /// cancels the background uplink request when the session is dropped.
+    ///
+    /// `downlink_prepared` comes from `prepare_download_request`,
+    /// `uplink_prepared` from `prepare_stream_request` (same session id);
+    /// `body` supplies the uplink bytes.
+    pub async fn execute_stream_up<B>(
+        &self,
+        downlink_prepared: &PreparedRequest,
+        uplink_prepared: &PreparedRequest,
+        target: &RequestTarget,
+        body: B,
+    ) -> Result<StreamUpSession, Error>
+    where
+        B: Body<Data = Bytes, Error = std::io::Error> + Send + 'static,
+    {
+        // 1. Downlink GET (no body); status-checked. This is the stream the
+        //    VLESS response comes back on.
+        let get_req =
+            build_stream_request(downlink_prepared, target, BytesBody::empty())?.map(box_body);
+        let get_resp = self.send(get_req).await?;
+        self.expect_success(&get_resp)?;
+        let downlink = get_resp.into_body();
+
+        // 2. Uplink POST with the streaming body — **fire-and-forget**. The
+        //    Xray server (`hub.go` stream-up branch) pushes the body to the
+        //    session upload queue, writes 200, then blocks on
+        //    `select { request.Context().Done(), httpSC.Wait() }` until the
+        //    session ends; it does not flush the response promptly, so
+        //    synchronously awaiting the uplink response headers would hang.
+        //    Xray's own client mirrors this: `OpenStream(uploadOnly=true)`
+        //    dispatches the request without blocking the dial on its response
+        //    and drains the body in the background (`io.Copy(io.Discard, ...)`).
+        //    A failure surfaces through the downlink stream instead. The guard
+        //    aborts this task when the session is dropped.
+        let up_req = build_stream_request(uplink_prepared, target, body)?.map(box_body);
+        let client = self.client.clone();
+        let handle = tokio::spawn(async move {
+            if let Ok(resp) = client.request(up_req).await {
+                let mut uplink_body = resp.into_body();
+                while let Some(frame) = uplink_body.frame().await {
+                    let _ = frame;
+                }
+            }
+        });
+
+        Ok(StreamUpSession::new(downlink, UplinkGuard::new(handle)))
+    }
+
+    /// Send a request with the configured timeout, mapping failures to
+    /// [`Error::Transport`].
+    async fn send(&self, req: Request<BoxedBody>) -> Result<hyper::Response<Incoming>, Error> {
+        if let Some(secs) = self.config.timeout_secs {
+            tokio::time::timeout(Duration::from_secs(secs), self.client.request(req))
+                .await
+                .map_err(|_| Error::Transport)?
+                .map_err(|_| Error::Transport)
+        } else {
+            self.client.request(req).await.map_err(|_| Error::Transport)
+        }
+    }
+
+    /// Reject non-success responses with [`Error::UnexpectedStatus`].
+    fn expect_success(&self, resp: &hyper::Response<Incoming>) -> Result<(), Error> {
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(Error::UnexpectedStatus(status.as_u16()));
+        }
+        Ok(())
     }
 }
 
@@ -146,7 +230,40 @@ impl HttpClient {
 pub fn build_http_request(
     prepared: &PreparedRequest,
     target: &RequestTarget,
-) -> Result<Request<Full<Bytes>>, Error> {
+) -> Result<Request<BytesBody>, Error> {
+    let body = match &prepared.body {
+        BodyKind::Empty => BytesBody::empty(),
+        BodyKind::Bytes(b) => BytesBody::new(Bytes::from(b.clone())),
+        BodyKind::Stream => return Err(Error::StreamNotSupported),
+    };
+    request_head(prepared, target)?
+        .body(body)
+        .map_err(|_| Error::RequestBuild)
+}
+
+/// Build an HTTP request with a caller-supplied body (stream modes). The
+/// prepared request's [`BodyKind`] is deliberately not inspected — the body
+/// source is the caller's contract (stream-up/stream-one supply a live
+/// [`crate::stream::StreamBody`]; the stream-up downlink GET supplies
+/// [`crate::stream::BytesBody::empty`]). Use [`build_http_request`] for the
+/// buffered path that rejects [`BodyKind::Stream`].
+pub fn build_stream_request<B: hyper::body::Body>(
+    prepared: &PreparedRequest,
+    target: &RequestTarget,
+    body: B,
+) -> Result<Request<B>, Error> {
+    request_head(prepared, target)?
+        .body(body)
+        .map_err(|_| Error::RequestBuild)
+}
+
+/// Assemble URL + method + headers + cookies into a request builder (no body).
+/// Shared by the buffered and streaming build paths so both produce identical
+/// wire metadata.
+fn request_head(
+    prepared: &PreparedRequest,
+    target: &RequestTarget,
+) -> Result<hyper::http::request::Builder, Error> {
     let path = urlutil::path_escape(&prepared.path);
     let query = urlutil::encode_query(&prepared.query);
     let url_str = format!(
@@ -184,13 +301,7 @@ pub fn build_http_request(
         builder = builder.header("Cookie", hv);
     }
 
-    let body = match &prepared.body {
-        BodyKind::Empty => Full::new(Bytes::new()),
-        BodyKind::Bytes(b) => Full::new(Bytes::from(b.clone())),
-        BodyKind::Stream => return Err(Error::StreamNotSupported),
-    };
-
-    builder.body(body).map_err(|_| Error::RequestBuild)
+    Ok(builder)
 }
 
 #[cfg(test)]
