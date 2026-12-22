@@ -10,6 +10,7 @@ members = [
     "crates/aeris-xhttp-transport",
     "crates/aeris-reality",
     "crates/aeris-ipc",
+    "crates/aeris-connect",
 ]
 resolver = "3"
 

@@ -13,6 +13,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-connect"
+version = "0.1.0"
+dependencies = [
+ "aeris-transport",
+ "aeris-vless",
+ "rcgen",
+ "rustls",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "aeris-core"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,28 @@
+[package]
+name = "aeris-connect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Connection orchestration layer (PROTO-01, stage 5): assembles the proven
+# protocol crates (transport + TLS + VLESS) into a single end-to-end connect
+# path from a typed node description. Depends only on already-audited crates;
+# adds no new crypto.
+aeris-transport = { version = "=0.1.0", path = "../aeris-transport" }
+aeris-vless = { version = "=0.1.0", path = "../aeris-vless" }
+# VLESS account id is a UUID; parsed at connect time. Apache-2.0 OR MIT.
+uuid = { version = "=1.29.3", features = ["v4"] }
+# TLS client config is supplied by the caller (aeris-tls system store in prod,
+# a test root in interop); rustls types are referenced for the signature.
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+# DNS resolution of the node server address (aeris-transport is DNS-policy-free
+# by design, so the connect layer resolves the explicit address here).
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "time"] }
+
+[dev-dependencies]
+# Interop against a real Xray server: self-signed cert + async runtime.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+rcgen = "=0.14.12"
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
