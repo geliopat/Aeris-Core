@@ -118,8 +118,8 @@ fn schemes_must_fit_the_key() {
         // PKCS #1 v1.5 is for certificates only (§4.4.3), even when the
         // signature itself is good
         (CERT_RSA2048, PKCS1_256, SIG_PKCS1_256),
-        // ecdsa_sha1, rsa_pkcs1_sha1, ed25519, rsa_pss_pss_sha256: never
-        // offered
+        // ecdsa_sha1, rsa_pkcs1_sha1, rsa_pss_pss_sha256: never offered;
+        // ed25519 is offered (RFC 8446 §4.2.3) but does not fit these keys
         (CERT_P256, 0x0203, SIG_ECDSA_P256),
         (CERT_RSA2048, 0x0201, SIG_PKCS1_256),
         (CERT_P256, 0x0807, SIG_ECDSA_P256),
@@ -185,6 +185,11 @@ fn end_entity_keys_must_suit_tls() {
         key(CERT_RSA1024, 2048).err(),
         Some(Error::UnsupportedCertificate)
     );
+    // Ed25519 (RFC 8410): accepted only with the aws-lc-rs backend on
+    // (Xray's REALITY server signs its synthetic certificates with it).
+    #[cfg(feature = "ed25519")]
+    assert!(key(CERT_ED25519, 1024).is_ok());
+    #[cfg(not(feature = "ed25519"))]
     assert_eq!(
         key(CERT_ED25519, 1024).err(),
         Some(Error::UnsupportedCertificate)

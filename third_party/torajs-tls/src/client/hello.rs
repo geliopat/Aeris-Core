@@ -12,6 +12,7 @@ use crate::cipher_suite::CipherSuite;
 use crate::codec::Writer;
 use crate::error::Error;
 use crate::record::{ContentType, HEADER_LEN, MAX_PLAINTEXT_LEN, RecordHeader};
+use crate::registry::NamedGroup;
 use crate::server::Credential;
 
 mod extensions;
@@ -73,6 +74,12 @@ pub struct ClientHello<'a> {
     pub(crate) shares: KeyShares,
     /// The key share of the first `ClientHello`.
     first: Share,
+    /// A second `KeyShareEntry` after the first one. Today only the
+    /// hybrid `X25519MLKEM768` sends a companion `X25519` entry, which
+    /// browsers and the Xray client do (draft-ietf-tls-ecdhe-mlkem-02
+    /// §4.1); the Xray REALITY server iterates the entries in order and
+    /// requires the hybrid entry before the plain one.
+    secondary: Option<Share>,
     retry: Option<Retry>,
     /// What the client answers a `CertificateRequest` with, when it has a
     /// credential.
@@ -126,12 +133,23 @@ impl<'a> ClientHello<'a> {
         let shares = drawn.map_err(|_| Error::EntropyFailed)?;
         // a configuration's group list is never empty
         let first = shares.share(config.groups()[0]);
+        // The hybrid group ships a companion plain X25519 entry right
+        // after it, in the same order the draft and the Xray client use;
+        // the REALITY server scans the entries in order and rejects a
+        // ClientHello whose hybrid entry comes after the plain one.
+        let secondary =
+            if first.group() == NamedGroup::X25519MLKEM768 && config.groups().contains(&NamedGroup::X25519) {
+                Some(shares.share(NamedGroup::X25519))
+            } else {
+                None
+            };
         Ok(ClientHello {
             config,
             random,
             session_id,
             shares,
             first,
+            secondary,
             retry: None,
             auth: None,
         })
@@ -221,6 +239,21 @@ impl<'a> ClientHello<'a> {
     #[must_use]
     pub const fn reality_x25519_private_key(&self) -> &x25519::SecretKey {
         self.shares.x25519_private()
+    }
+
+    /// Replace the legacy session ID with a REALITY-sealed value.
+    ///
+    /// The sealed 32 bytes are written over the middlebox-compatibility
+    /// session ID **before** the ClientHello is encoded for the wire and
+    /// before the transcript is built, so the transcript hash and the
+    /// encoded bytes stay consistent with what the server receives
+    /// (REALITY overwrites the same slot; see `reality.go`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `sealed` is not exactly 32 bytes.
+    pub fn reality_set_session_id(&mut self, sealed: &[u8; 32]) {
+        self.session_id.copy_from_slice(sealed);
     }
 
     /// Whether [`retry`](Self::retry) took a `HelloRetryRequest`.

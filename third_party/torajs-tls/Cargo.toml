@@ -11,7 +11,7 @@
 
 [package]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 name = "torajs-tls"
 version = "0.1.0"
 authors = ["GOLIA K.K."]
@@ -66,10 +66,23 @@ all-features = true
 
 [features]
 tls12 = []
+# Ed25519 `CertificateVerify` verification through the optional
+# aws-lc-rs backend of torajs-x509 (RFC 8410). Required to interoperate
+# with the Xray REALITY server, which signs its synthetic handshake
+# certificates with an Ed25519 key. Off by default: the crate stays
+# dependency-free and no_std without it.
+ed25519 = ["torajs-x509/ed25519-aws-lc"]
 
 [lib]
 name = "torajs_tls"
 path = "src/lib.rs"
+
+# ML-KEM-768 (FIPS 203) for the X25519MLKEM768 hybrid key exchange required
+# by REALITY servers since Xray v26.9.9 (draft-ietf-tls-ecdhe-mlkem-02).
+# Pinned; no_std, no allocator; Apache-2.0 OR MIT (deny.toml allowlist).
+[dependencies.ml-kem]
+version = "=0.3.8"
+default-features = false
 
 [dependencies.torajs-crypto]
 version = "0.1.0"

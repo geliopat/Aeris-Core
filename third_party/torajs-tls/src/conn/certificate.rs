@@ -38,6 +38,7 @@ pub(crate) enum KeyKind {
     P256,
     P384,
     Rsa,
+    Ed25519,
 }
 
 /// The end-entity certificate's public key, copied out of the message so
@@ -182,6 +183,10 @@ fn key_kind(spki: &[u8], min_rsa_bits: u16) -> Result<Option<KeyKind>, torajs_x5
                     (usize::from(min_rsa_bits) <= bits && bits <= MAX_RSA_BITS)
                         .then_some(KeyKind::Rsa)
                 }
+                // RFC 8410 §3: Ed25519 carries no curve parameters;
+                // Xray's REALITY server signs its synthetic certificates
+                // with an Ed25519 key.
+                (oid::ED25519, None) => Some(KeyKind::Ed25519),
                 _ => None,
             })
         })

@@ -99,6 +99,9 @@ pub(crate) const PSS_SHA256: &[u8] = pss!(0x01, 0x20);
 pub(crate) const PSS_SHA384: &[u8] = pss!(0x02, 0x30);
 pub(crate) const PSS_SHA512: &[u8] = pss!(0x03, 0x40);
 
+/// `Ed25519` (RFC 8410 §3), parameters absent: `SEQUENCE { OID }`.
+pub(crate) const ED25519: &[u8] = &[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
+
 /// Reads the peer's `CertificateVerify` (header included) and checks its
 /// signature, made as `signer`, over `transcript_hash`, the hash of the
 /// messages up to and including the peer's `Certificate`.
@@ -142,6 +145,7 @@ fn algorithm(scheme: SignatureScheme, kind: KeyKind) -> Option<&'static [u8]> {
         (SignatureScheme::RsaPssRsaeSha256, KeyKind::Rsa) => PSS_SHA256,
         (SignatureScheme::RsaPssRsaeSha384, KeyKind::Rsa) => PSS_SHA384,
         (SignatureScheme::RsaPssRsaeSha512, KeyKind::Rsa) => PSS_SHA512,
+        (SignatureScheme::Ed25519, KeyKind::Ed25519) => ED25519,
         // the rsa_pkcs1_* schemes are for certificates only (§4.4.3)
         _ => return None,
     })

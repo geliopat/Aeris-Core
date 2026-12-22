@@ -22,5 +22,12 @@ publish = false
 # Local fork of torajs-tls with REALITY AuthKey getter (reality_x25519_private_key).
 # Upstream: https://github.com/torajs/torajs-tls v0.1.0 (MIT OR Apache-2.0).
 # Patch adds one pub const fn; no logic changes.
+#
+# Local fork of torajs-x509: parser refuses pre-epoch certificate dates
+# (year 0001), which every REALITY synthetic handshake certificate from
+# Xray carries. Patch: UnixTime becomes signed (i64 seconds); dates before
+# 1970 parse as negative instead of Error::BadDerTime. Validity checks
+# remain caller-side policy. Upstream: torajs-x509 v0.1.1 (MIT OR Apache-2.0).
 [patch.crates-io]
 torajs-tls = { path = "third_party/torajs-tls" }
+torajs-x509 = { path = "third_party/torajs-x509" }

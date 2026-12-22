@@ -1,11 +1,12 @@
 //! The client's answers to the server's reply: [`ClientHello::retry`] for
 //! a `HelloRetryRequest` and [`ClientHello::agree`] for a `ServerHello`.
 
-use super::super::key_share::SharedSecret;
+use super::super::key_share::{Share, SharedSecret};
 use super::super::server_hello::{HelloRetryRequest, ServerHello};
 use super::{Changes, ClientHello, Retry};
 use crate::cipher_suite::CipherSuite;
 use crate::error::Error;
+use crate::registry::NamedGroup;
 
 impl ClientHello<'_> {
     /// Answers a `HelloRetryRequest` (§4.1.4): checks it against this
@@ -174,6 +175,11 @@ impl ClientHello<'_> {
         self.check_echo(server_hello.legacy_session_id_echo())?;
         self.check_offered(server_hello.cipher_suite())?;
         let share = server_hello.key_share();
+        // §4.1.3/§4.2.8: сервер выбирает группу из предложенных; клиент
+        // отвечает своим ключом той же группы. REALITY-сервер (Xray) берёт
+        // группу из ServerHello камуфляжного dest — она не обязана
+        // совпадать с первой записью ClientHello (у нас она гибридная
+        // X25519MLKEM768, за которой идёт компанейный X25519).
         let ours = match &self.retry {
             Some(retry) => {
                 if server_hello.cipher_suite() != retry.cipher_suite {
@@ -181,12 +187,25 @@ impl ClientHello<'_> {
                 }
                 retry.share.as_ref().unwrap_or(&self.first)
             }
-            None => &self.first,
+            None => self.entry_for(share.group())?,
         };
         if share.group() != ours.group() {
             return Err(Error::IllegalParameter);
         }
         self.shares.agree(ours, share.key_exchange())
+    }
+
+    /// Запись `KeyShareEntry` для группы, выбранной сервером: первая
+    /// запись или компанейский X25519 после гибрида. Группа, которой
+    /// клиент не посылал, — `illegal_parameter` (§4.2.8).
+    fn entry_for(&self, group: NamedGroup) -> Result<&Share, Error> {
+        if self.first.group() == group {
+            Ok(&self.first)
+        } else if self.secondary.as_ref().is_some_and(|s| s.group() == group) {
+            Ok(self.secondary.as_ref().unwrap())
+        } else {
+            Err(Error::IllegalParameter)
+        }
     }
 
     fn check_echo(&self, echo: &[u8]) -> Result<(), Error> {

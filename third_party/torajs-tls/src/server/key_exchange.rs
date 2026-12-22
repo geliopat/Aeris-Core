@@ -76,5 +76,10 @@ pub(super) fn agree(
                 SharedSecret::new(key.agree(&peer).as_bytes()),
             ))
         }
+        // The hybrid group is client-only in this fork (REALITY): the
+        // server side would need an ML-KEM key pair per handshake and a
+        // two-part `key_share`; until that exists, reject the share
+        // instead of silently downgrading to another group.
+        NamedGroup::X25519MLKEM768 => Err(Error::IllegalParameter),
     }
 }

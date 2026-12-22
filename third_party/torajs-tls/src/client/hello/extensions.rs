@@ -1,6 +1,7 @@
 //! The extensions of a [`ClientHello`] (§4.2), in the order they are
 //! written.
 
+use super::super::key_share::Share;
 use super::super::{MAX_RECORD_SIZE_LIMIT, TLS12, TLS13, ext};
 use super::{Changes, ClientHello};
 use crate::codec::Writer;
@@ -48,10 +49,19 @@ impl ClientHello<'_> {
             })
         })?;
         let share = changes.and_then(|c| c.share).unwrap_or(&self.first);
+        // A retried ClientHello carries the single share the server asked
+        // for; the companion entry belongs to the first message only.
+        let companion: Option<&Share> =
+            if changes.is_none() { self.secondary.as_ref() } else { None };
         extension(w, ext::KEY_SHARE, |w| {
             w.put_u16_prefixed(|w| {
                 w.put_u16(share.group().code())?;
-                w.put_u16_prefixed(|w| w.put_bytes(share.public()))
+                w.put_u16_prefixed(|w| w.put_bytes(share.public()))?;
+                if let Some(companion) = companion {
+                    w.put_u16(companion.group().code())?;
+                    w.put_u16_prefixed(|w| w.put_bytes(companion.public()))?;
+                }
+                Ok(())
             })
         })?;
         extension(w, ext::SUPPORTED_VERSIONS, |w| {

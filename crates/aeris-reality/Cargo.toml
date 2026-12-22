@@ -12,7 +12,10 @@ aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
 # Sans-I/O TLS 1.3 (RFC 8446) for REALITY ClientHello manipulation.
 # Caller-owned buffers give full control over the handshake bytes.
 # MIT OR Apache-2.0; MSRV 1.88.
-torajs-tls = "=0.1.0"
+# Feature `ed25519`: Xray's REALITY server signs its synthetic certificates
+# with Ed25519 (RFC 8410); the client must verify CertificateVerify with it.
+# Backend: aws-lc-rs 1.20.0 (D-30: no ring), already pinned in this crate.
+torajs-tls = { version = "=0.1.0", features = ["ed25519"] }
 
 # Crypto primitives used by torajs-tls (EntropySource trait, x25519 keys).
 # Pinned via torajs-tls dependency; version matched to avoid multiple-versions.
@@ -23,12 +26,15 @@ thiserror = "=2.0.18"
 
 # Zeroize sensitive material (auth keys) on drop.
 zeroize = { version = "=1.8.2", features = ["derive"] }
+ml-kem = { version = "=0.3.8", default-features = false }
 
 [dev-dependencies]
 # Deterministic test vectors.
 proptest = "=1.11.0"
 # Async runtime for interop tests.
-tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+# base64 for Xray REALITY key encoding in interop configs (same version as lockfile).
+base64 = "=0.23.1"
 
 [lints.rust]
 unsafe_code = "forbid"

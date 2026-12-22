@@ -85,6 +85,10 @@ code_points! {
         Secp384r1 = 0x0018, "secp384r1";
         /// `x25519`, 0x001d.
         X25519 = 0x001d, "x25519";
+        /// `x25519MLKEM768`, 0x11ec: the X25519MLKEM768 hybrid of
+        /// draft-ietf-tls-ecdhe-mlkem-02 (ML-KEM-768 || X25519). REALITY
+        /// servers since Xray v26.9.9 reject a `ClientHello` without it.
+        X25519MLKEM768 = 0x11ec, "x25519MLKEM768";
     }
 }
 
@@ -121,6 +125,10 @@ code_points! {
         RsaPssRsaeSha384 = 0x0805, "rsa_pss_rsae_sha384";
         /// `rsa_pss_rsae_sha512`, 0x0806.
         RsaPssRsaeSha512 = 0x0806, "rsa_pss_rsae_sha512";
+        /// `ed25519`, 0x0807 (RFC 8446 §4.2.3). Xray's REALITY server signs
+        /// its synthetic handshake certificates with Ed25519; Chrome offers
+        /// this scheme too, so a REALITY client must accept it.
+        Ed25519 = 0x0807, "ed25519";
     }
 }
 
@@ -163,6 +171,7 @@ impl SignatureScheme {
     pub const DEFAULT: &'static [SignatureScheme] = &[
         SignatureScheme::EcdsaSecp256r1Sha256,
         SignatureScheme::EcdsaSecp384r1Sha384,
+        SignatureScheme::Ed25519,
         SignatureScheme::RsaPssRsaeSha256,
         SignatureScheme::RsaPssRsaeSha384,
         SignatureScheme::RsaPssRsaeSha512,

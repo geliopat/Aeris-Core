@@ -23,6 +23,7 @@
 //! ```
 
 use torajs_crypto::rand::EntropySource;
+use torajs_tls::NamedGroup;
 use torajs_tls::client::ClientHello as TorajsClientHello;
 use torajs_tls::client::{ClientConfig, DnsName};
 
@@ -36,6 +37,22 @@ use crate::verify::verify_cert_hmac;
 
 /// Xray version triplet stamped into the session ID plaintext.
 const XRAY_VERSION: (u8, u8, u8) = (26, 11, 9);
+
+/// The groups offered in `supported_groups`, most preferred first.
+///
+/// REALITY servers since Xray v26.9.9 reject a `ClientHello` without an
+/// `X25519MLKEM768` key share (`reality` `tls.go`, draft-ietf-tls-ecdhe-
+/// mlkem-02). The order matters: the server scans the key-share entries
+/// in order and requires the hybrid entry **before** the companion
+/// `X25519` one; the remaining groups follow in the Chrome order.
+///
+/// Single source of truth for the interop test as well.
+pub const REALITY_GROUPS: &[NamedGroup] = &[
+    NamedGroup::X25519MLKEM768,
+    NamedGroup::X25519,
+    NamedGroup::Secp256r1,
+    NamedGroup::Secp384r1,
+];
 
 /// Result of the REALITY `ClientHello` preparation phase.
 pub struct RealityClientHello {
@@ -83,14 +100,19 @@ impl EntropySource for SystemEntropy {
 pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClientHello, Error> {
     // 1. Build torajs-tls ClientConfig.
     let sni = DnsName::new(&config.server_name).map_err(|_| Error::Handshake)?;
-    let tls_config = ClientConfig::new().with_server_name(sni);
+    let tls_config = ClientConfig::new()
+        .with_server_name(sni)
+        .with_groups(REALITY_GROUPS)
+        .map_err(|_| Error::Handshake)?;
 
     // 2. Generate ClientHello.
     let mut entropy = SystemEntropy;
     let hello = TorajsClientHello::new(tls_config, &mut entropy).map_err(|_| Error::Handshake)?;
 
-    // 3. Encode into buffer.
-    let mut buffer = vec![0u8; 4096];
+    // 3. Encode into buffer. The hybrid X25519MLKEM768 share alone is
+    // 1216 bytes, so the message needs room well beyond the classic
+    // ~700-byte ClientHello.
+    let mut buffer = vec![0u8; 8192];
     let len = hello.encode(&mut buffer).map_err(|_| Error::Handshake)?;
     buffer.truncate(len);
 
@@ -228,6 +250,64 @@ mod tests {
 
         assert_eq!(session.version, XRAY_VERSION);
         assert_eq!(session.short_id, config.short_id);
+    }
+
+    /// The REALITY `ClientHello` must offer the hybrid group first and
+    /// carry both key-share entries in the order the Xray server scans
+    /// (`reality` `tls.go`): 0x11EC/1216 bytes, then 0x001D/32 bytes.
+    #[test]
+    fn reality_client_hello_offers_mlkem768_first() {
+        let config = RealityConfig {
+            public_key: [0x77u8; 32],
+            short_id: [0xA5u8; 8],
+            server_name: "example.test".to_string(),
+            fingerprint: None,
+            max_time_diff_secs: 60,
+        };
+        let ch = build_reality_client_hello(&config).expect("handshake build");
+        let msg = &ch.buffer;
+        assert!(msg.len() >= 4 + 2 + 32);
+
+        // walk to the extensions: handshake type(1) len(3) ver(2) random(32)
+        let mut off = 4 + 2 + 32;
+        let sid_len = msg[off] as usize;
+        off += 1 + sid_len;
+        let suites_len = u16::from_be_bytes([msg[off], msg[off + 1]]) as usize;
+        off += 2 + suites_len;
+        let comp_len = msg[off] as usize;
+        off += 1 + comp_len;
+        let exts_len = u16::from_be_bytes([msg[off], msg[off + 1]]) as usize;
+        off += 2;
+        let exts_end = off + exts_len;
+
+        let mut entry_count = 0usize;
+        let mut first = (0u16, 0usize);
+        let mut second = (0u16, 0usize);
+        while off + 4 <= exts_end {
+            let etype = u16::from_be_bytes([msg[off], msg[off + 1]]);
+            let elen = u16::from_be_bytes([msg[off + 2], msg[off + 3]]) as usize;
+            off += 4;
+            if etype == 0x0033 {
+                let list_len = u16::from_be_bytes([msg[off], msg[off + 1]]) as usize;
+                let mut s = off + 2;
+                let list_end = s + list_len;
+                while s + 4 <= list_end {
+                    let group = u16::from_be_bytes([msg[s], msg[s + 1]]);
+                    let data = u16::from_be_bytes([msg[s + 2], msg[s + 3]]) as usize;
+                    entry_count += 1;
+                    if entry_count == 1 {
+                        first = (group, data);
+                    } else if entry_count == 2 {
+                        second = (group, data);
+                    }
+                    s += 4 + data;
+                }
+            }
+            off += elen;
+        }
+        assert_eq!(entry_count, 2, "exactly two key_share entries");
+        assert_eq!(first, (0x11EC, 1216), "hybrid X25519MLKEM768 first");
+        assert_eq!(second, (0x001D, 32), "companion X25519 second");
     }
 
     #[test]
