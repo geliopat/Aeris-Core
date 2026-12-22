@@ -37,6 +37,7 @@ dependencies = [
  "aws-lc-rs",
  "proptest",
  "thiserror",
+ "torajs-tls",
  "zeroize",
 ]
 
@@ -1501,6 +1502,29 @@ dependencies = [
  "libc",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "torajs-crypto"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57dff50527d9ce9e84692703e00db1bec67bedd6f72d5a1c58be12c54988d19c"
+
+[[package]]
+name = "torajs-tls"
+version = "0.1.0"
+dependencies = [
+ "torajs-crypto",
+ "torajs-x509",
+]
+
+[[package]]
+name = "torajs-x509"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37f565f987d995e3f0d3d8e68a341bfc4c25555f42ae5c46cb3e29d16511c180"
+dependencies = [
+ "torajs-crypto",
 ]
 
 [[package]]

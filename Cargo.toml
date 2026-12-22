@@ -18,3 +18,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89.0"
 publish = false
+
+# Local fork of torajs-tls with REALITY AuthKey getter (reality_x25519_private_key).
+# Upstream: https://github.com/torajs/torajs-tls v0.1.0 (MIT OR Apache-2.0).
+# Patch adds one pub const fn; no logic changes.
+[patch.crates-io]
+torajs-tls = { path = "third_party/torajs-tls" }
