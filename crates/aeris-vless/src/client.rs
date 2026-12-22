@@ -78,49 +78,105 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessSession<S> {
     /// surfaced to the caller.
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         if self.response_pending {
-            self.read_response_header().await?;
+            read_response_header(&mut self.tls).await?;
             self.response_pending = false;
         }
         self.tls.read(buf).await.map_err(Error::from)
-    }
-
-    /// Read and validate the VLESS response header: version (1) + addons
-    /// length (1) + addons. Blocks until the header arrives; a real server
-    /// may only send it together with the first response data.
-    async fn read_response_header(&mut self) -> Result<()> {
-        // read_exact handles partial TLS reads correctly.
-        let mut version = [0u8; 1];
-        self.tls
-            .read_exact(&mut version)
-            .await
-            .map_err(Error::from)?;
-        let mut addons_len = [0u8; 1];
-        self.tls
-            .read_exact(&mut addons_len)
-            .await
-            .map_err(Error::from)?;
-        let len = addons_len[0] as usize;
-        let mut addons_buf = vec![0u8; len];
-        if len > 0 {
-            self.tls
-                .read_exact(&mut addons_buf)
-                .await
-                .map_err(Error::from)?;
-        }
-
-        // Reassemble and validate the response header via the codec.
-        let mut response_bytes = Vec::with_capacity(2 + len);
-        response_bytes.push(version[0]);
-        response_bytes.push(addons_len[0]);
-        response_bytes.extend_from_slice(&addons_buf);
-        let (_response, _consumed) = decode_response_header(&response_bytes, 0)?;
-        Ok(())
     }
 
     /// Write one partial write of application data; the caller advances by the
     /// returned byte count.
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize> {
         self.tls.write(buf).await.map_err(Error::from)
+    }
+
+    /// Half-close the write side of the session.
+    pub async fn shutdown(&mut self) -> Result<()> {
+        self.tls.shutdown().await.map_err(Error::from)
+    }
+}
+
+/// Read and validate the VLESS response header: version (1) + addons length
+/// (1) + addons. Blocks until the header arrives; a real server may only send
+/// it together with the first body data (see [`connect`]). Shared by the TCP
+/// ([`VlessSession`]) and UDP ([`VlessUdpSession`]) sessions.
+async fn read_response_header<S>(tls: &mut tokio_rustls::client::TlsStream<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // read_exact handles partial TLS reads correctly.
+    let mut version = [0u8; 1];
+    tls.read_exact(&mut version).await.map_err(Error::from)?;
+    let mut addons_len = [0u8; 1];
+    tls.read_exact(&mut addons_len).await.map_err(Error::from)?;
+    let len = addons_len[0] as usize;
+    let mut addons_buf = vec![0u8; len];
+    if len > 0 {
+        tls.read_exact(&mut addons_buf).await.map_err(Error::from)?;
+    }
+
+    // Reassemble and validate the response header via the codec.
+    let mut response_bytes = Vec::with_capacity(2 + len);
+    response_bytes.push(version[0]);
+    response_bytes.push(addons_len[0]);
+    response_bytes.extend_from_slice(&addons_buf);
+    let (_response, _consumed) = decode_response_header(&response_bytes, 0)?;
+    Ok(())
+}
+
+/// An established VLESS **UDP** session: TLS is up and a `Command::Udp`
+/// request header (target address/port) has been sent. Datagrams are framed
+/// with the 2-byte big-endian length prefix — parity with the reference
+/// `MultiLengthPacketWriter` (write) / `LengthPacketReader` (read) used by the
+/// Xray inbound whenever `request.Command == UDP`
+/// (`proxy/vless/encoding/addons.go`).
+///
+/// Like [`VlessSession`], the VLESS response header is consumed lazily on the
+/// first [`VlessUdpSession::recv_datagram`]: the reference server batches it
+/// with the first body data, so reading it eagerly in `connect_udp` would
+/// deadlock whenever the caller has not sent a datagram yet.
+pub struct VlessUdpSession<S> {
+    tls: tokio_rustls::client::TlsStream<S>,
+    /// `true` until the VLESS response header has been consumed by a recv.
+    response_pending: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> VlessUdpSession<S> {
+    /// Send one datagram, framed with the 2-byte big-endian length prefix.
+    /// Empty payloads and payloads that do not fit a `u16` length are rejected
+    /// by the codec (parity with `MultiLengthPacketWriter`, which skips them).
+    pub async fn send_datagram(&mut self, payload: &[u8]) -> Result<()> {
+        let mut frame = Vec::with_capacity(payload.len() + 2);
+        crate::frame_udp_datagram(payload, &mut frame)?;
+        self.tls.write_all(&frame).await.map_err(Error::from)
+    }
+
+    /// Receive one datagram into `buf`, returning its byte length. The first
+    /// call consumes (and validates) the VLESS response header first. A
+    /// zero-length datagram or one larger than `buf` is rejected (fail-closed).
+    pub async fn recv_datagram(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if self.response_pending {
+            read_response_header(&mut self.tls).await?;
+            self.response_pending = false;
+        }
+        // Length prefix (2 bytes, big-endian), then exactly that many bytes.
+        let mut len_bytes = [0u8; 2];
+        self.tls
+            .read_exact(&mut len_bytes)
+            .await
+            .map_err(Error::from)?;
+        let len = u16::from_be_bytes(len_bytes) as usize;
+        if len == 0 {
+            return Err(Error::protocol("zero-length UDP datagram"));
+        }
+        if len > buf.len() {
+            return Err(Error::protocol("UDP datagram exceeds receive buffer"));
+        }
+        self.tls
+            .read_exact(&mut buf[..len])
+            .await
+            .map_err(Error::from)?;
+        Ok(len)
     }
 
     /// Half-close the write side of the session.
@@ -169,6 +225,49 @@ where
     tls.write_all(&header).await.map_err(Error::from)?;
 
     Ok(VlessSession {
+        tls,
+        response_pending: true,
+    })
+}
+
+/// Perform the VLESS-over-TLS handshake over `stream` and return an
+/// established **UDP** session (`Command::Udp` request to the configured
+/// target).
+///
+/// Identical to [`connect`] except the request command byte is `0x02` (UDP);
+/// the request header still carries the target address/port, and the body is
+/// exchanged as length-prefixed datagrams via [`VlessUdpSession`]. The VLESS
+/// response header is deliberately not read here (same lazy reasoning as
+/// [`connect`]): the reference Xray server flushes it only together with the
+/// first body data, so the first [`VlessUdpSession::recv_datagram`] consumes
+/// it. The account id is treated as secret and never surfaced in errors.
+pub async fn connect_udp<S>(stream: S, config: VlessClientConfig) -> Result<VlessUdpSession<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // TLS handshake.
+    let connector = TlsConnector::from(Arc::clone(&config.tls));
+    let mut tls = connector
+        .connect(config.server_name.clone(), stream)
+        .await
+        .map_err(|err| Error::protocol(format!("tls handshake failed: {err}")))?;
+
+    // Build and send the VLESS request header (UDP command to the target).
+    let request = RequestHeader {
+        command: Command::Udp,
+        address: Some(config.target.address.clone()),
+        addons: crate::Addons::default(),
+    };
+    let mut header = Vec::new();
+    encode_request_header(
+        &config.account_id,
+        config.target.port,
+        &request,
+        &mut header,
+    )?;
+    tls.write_all(&header).await.map_err(Error::from)?;
+
+    Ok(VlessUdpSession {
         tls,
         response_pending: true,
     })

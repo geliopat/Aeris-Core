@@ -1,6 +1,6 @@
 # VLESS implementation status / Статус VLESS
 
-Этап 5 (PROTO-01): VLESS wire-кодек, клиент поверх TLS и interop-стенд против реального Xray-сервера. Не полный протокол; не REALITY/Vision body transforms, не XHTTP/XUDP.
+Этап 5 (PROTO-01): VLESS wire-кодек, клиент поверх TLS (TCP + UDP), и interop-стенд против реального Xray-сервера. Не полный протокол; не REALITY/Vision body transforms. XHTTP — отдельный крейт `aeris-xhttp-transport`; REALITY — `aeris-reality`.
 
 ## Выбор и provenance
 
@@ -24,6 +24,15 @@
 ### Клиент поверх TLS (подпункт 5.2, PR #25)
 
 - `aeris_vless::client`: stream-agnostic клиент — TLS-upgrade caller-supplied rustls-конфигом (в продакшене системный стор через `aeris-tls`, D-30), отправка VLESS request header, сессия для proxy-рования прикладных данных; generic над типом стрима; подключается к `aeris-transport::TcpStreamHandle` (`into_stream()`).
+
+### XUDP — нативный VLESS UDP-транспорт (подпункт 5.x, этот PR)
+
+- **Семантика (эталон Xray, `proxy/vless/encoding/addons.go`)**: когда `request.Command == UDP` (байт `0x02`), тело запроса фреймится `LengthPacketReader` (вход) / `MultiLengthPacketWriter` (выход) — каждый датаграмм `[2-байтный BE length][payload]` поверх стрим-транспорта (TCP+TLS). Request header несёт цель (адрес+порт, port-first) — как у TCP-команды. Это **нативный** VLESS-UDP, а не XMUX-XUDP (`common/xudp` `PacketWriter` с расширенным статус/опцион/сеть/адрес/GlobalID-фреймингом — это транспорт сырых UDP-соединений DNS/dokodemo, отдельная фича; scope этапа 5 её не требует).
+- **`aeris_vless::client::connect_udp`** + `VlessUdpSession<S>`: TLS-handshake → отправка request header с `Command::Udp`; `send_datagram` (фрейминг через `frame_udp_datagram`) / `recv_datagram` (ленивый разбор response header при первом вызове, затем `[2-byte len][payload]`; reject нулевой длины и датаграмм больше буфера — fail-closed).
+- **Паритет фрейминга**: `frame_udp_datagram`/`parse_udp_datagram` уже были в кодеке (подпункт 5.1) и сверены с `MultiLengthPacketWriter` (пропуск пустых/переполненных датаграмм); `recv_datagram` повторяет `LengthPacketReader` (строго `length` байт после префикса).
+- **Ленивый response header** (как у TCP): сервер буферизует его и сбрасывает вместе с первым датаграммом-эхом — первый `recv_datagram` потребляет его перед возвращением данных.
+- **Интероп против реального Xray** (`tests/xray_udp_server.rs`, PASS): VLESS inbound TCP+TLS → freedom outbound (firewall allow 127.0.0.1) → локальный UDP-эхо; запрос `Command::Udp` на порт эхо, датagramм побайтово совпал с эхом. Прогон через `tools/run-xray-interop.ps1` (шаг 4d), бинарь пересобран и ревизия сверена с бейзлайном `f964526`.
+- **Мок-тест** (`tests/vless_client.rs`, `vless_udp_session_datagram_roundtrip`, PASS): сервер-фикстура Xray-формата батчит response header с эхо-датаграммом; клиент читает лениво. Покрытие в CI без Go.
 
 ### Ленивый разбор response header (этот PR)
 
@@ -55,14 +64,14 @@
 
 - **REALITY** (uTLS fingerprint + ML-KEM/ML-DSA handshake) — не реализован; rustls не эмулирует браузерный ClientHello, путь (чистый порт vs библиотека) требует исследования по D-26.
 - **Vision body transforms** (`VisionWriter`/splice copy, `xtls-rprx-vision` flow body) — не реализованы (codec только заголовков + UDP framing).
-- **XHTTP (splithttp)** 4 режима, **XMUX**, **XUDP** — не реализованы (следующие подпункты этапа 5; interop-стенд этого PR — инфраструктура для них).
+- **XHTTP (splithttp)** 4 режима — реализован в `aeris-xhttp-transport` (PR #29–#34); **XUDP (нативный VLESS UDP)** — реализован этим PR (см. выше); **XMUX** как полноценный транспорт (включая XMUX-XUDP поверх мультиплексированного соединения) — не реализован (XMUX-wiring к hyper-пулу существует в XHTTP-контексте).
 - **Интеграция в `aeris-core`** (продуктовый wiring клиента в network path) — не выполнена; клиент пока используется тестами.
 - **IPv4/IPv6 address vectors** — cross-validation пока покрыт domain-случай; для IP-адресов — отдельный подпункт.
 - **VLESS Encryption 0-RTT** (наблюдение D-29/PR #26) — вне утверждённого набора протоколов; scope не расширяется.
-- Interop-стенд проверяет **один транспортный профиль** (VLESS over raw TCP+TLS); XHTTP/XUDP/REALITY-профили — последующие подпункты.
+- Interop-стенд проверяет профили VLESS over raw TCP+TLS, over XHTTP h1, over XHTTP/3 (h3) и VLESS UDP (этот PR); REALITY-профиль — `aeris-reality` (см. REALITY-IMPLEMENTATION.md).
 
 ## Источник
 
-- Xray-core: https://github.com/XTLS/Xray-core (codec-векторы: baseline `0176bef`; interop-сервер: baseline `7f6bd90`, MPL-2.0). Код эталона не переносится (чистая комната); использован только как oracle для побайтовой сверки wire-формата заголовков и как black-box сервер для interop.
+- Xray-core: https://github.com/XTLS/Xray-core (codec-векторы: baseline `0176bef`; interop-сервер: актуальный бейзлайн `f964526` из `upstream/sources.json`, MPL-2.0). Код эталона не переносится (чистая комната); использован только как oracle для побайтовой сверки wire-формата заголовков и как black-box сервер для interop.
 
 D-26 допускает сравнение текущей реализации и эталона. Для замены requireются сопоставимые результаты и сохранение контрактов wire-формата, port-first ordering, addons semantics и absence of custom cryptography / secret leakage.

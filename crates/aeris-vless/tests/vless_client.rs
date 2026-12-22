@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aeris_transport::{Settings, Transport};
-use aeris_vless::client::{VlessClientConfig, VlessTarget, connect};
+use aeris_vless::client::{VlessClientConfig, VlessTarget, connect, connect_udp};
 use aeris_vless::{
     Addons, Address, Command, ResponseHeader, decode_request_header, encode_response_header,
 };
@@ -294,6 +294,135 @@ async fn vless_over_tls_response_batched_with_first_data() {
         echoed.extend_from_slice(&tmp[..n]);
     }
     assert_eq!(&echoed, b"batched vless");
+
+    server.await.expect("server task");
+}
+
+/// Accumulate bytes from `tls` until one length-prefixed UDP datagram parses
+/// out of `buf`. Returns the payload and leaves any trailing bytes in `buf`
+/// (the lazy client may share the request-header segment with the datagram).
+async fn read_udp_datagram<S>(
+    tls: &mut tokio_rustls::server::TlsStream<S>,
+    buf: &mut Vec<u8>,
+) -> aeris_vless::Result<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut tmp = [0u8; 512];
+    loop {
+        match aeris_vless::parse_udp_datagram(buf, 0) {
+            Ok((payload, consumed)) => {
+                let owned = payload.to_vec();
+                buf.drain(..consumed);
+                return Ok(owned);
+            }
+            Err(err) if err.kind() == "unexpected-eof" => {
+                let n = tls.read(&mut tmp).await.map_err(aeris_vless::Error::from)?;
+                if n == 0 {
+                    return Err(aeris_vless::Error::from(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "connection closed before datagram",
+                    )));
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// VLESS UDP session over TLS: `Command::Udp` request, datagrams framed with
+/// the 2-byte big-endian length prefix. Mirrors the real-Xray interop
+/// (`xray_udp_server.rs`) and the reference `MultiLengthPacketWriter` /
+/// `LengthPacketReader` framing: the server batches the response header with
+/// the echoed datagram, and the client consumes it lazily on first recv.
+#[tokio::test]
+async fn vless_udp_session_datagram_roundtrip() {
+    let (certs, key) = self_signed();
+    let acceptor = TlsAcceptor::from(Arc::new(server_config(certs.clone(), key)));
+
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("bind");
+    let server_addr = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut tls = acceptor.accept(tcp).await.expect("tls accept");
+
+        let (request, port, mut leftover) =
+            read_request_header(&mut tls).await.expect("request header");
+        assert_eq!(request.command, Command::Udp);
+        assert_eq!(request.address, Some(Address::Ipv4([127, 0, 0, 1])));
+        assert_eq!(port, 5353);
+
+        // Xray-style batching: do not send the response header yet. Wait for
+        // the first client datagram (which may already be buffered as leftover).
+        let payload = read_udp_datagram(&mut tls, &mut leftover)
+            .await
+            .expect("read client datagram");
+        assert_eq!(payload, b"udp probe");
+
+        // Flush the response header together with the framed echo datagram.
+        let mut out = encode_empty_response();
+        aeris_vless::frame_udp_datagram(&payload, &mut out).expect("frame echo");
+        tls.write_all(&out).await.expect("write batched response");
+        tls.shutdown().await.expect("shutdown");
+    });
+
+    let transport = Transport::new(Settings {
+        max_sockets: 2,
+        capacity_timeout: Duration::from_millis(100),
+        connect_timeout: Duration::from_secs(3),
+        io_timeout: Duration::from_secs(3),
+        ..Settings::default()
+    })
+    .expect("transport");
+    let connection = transport.connect_tcp(server_addr).await.expect("connect");
+    let stream = connection.into_stream();
+
+    let mut roots = rustls::RootCertStore::empty();
+    for c in certs {
+        roots.add(c).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc-rs provider supports safe default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+
+    let config = VlessClientConfig {
+        account_id: [0x44; 16],
+        target: VlessTarget {
+            address: Address::Ipv4([127, 0, 0, 1]),
+            port: 5353,
+        },
+        tls: tls_config,
+        server_name: ServerName::try_from("localhost").unwrap(),
+    };
+
+    // connect_udp must return without any response: the server is still
+    // waiting for the first datagram (eager response parsing would deadlock).
+    let mut session = tokio::time::timeout(Duration::from_secs(10), connect_udp(stream, config))
+        .await
+        .expect("connect_udp within timeout")
+        .expect("vless udp connect");
+
+    session
+        .send_datagram(b"udp probe")
+        .await
+        .expect("send datagram");
+    let mut echo_buf = [0u8; 64];
+    let n = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.recv_datagram(&mut echo_buf),
+    )
+    .await
+    .expect("recv datagram within timeout")
+    .expect("recv echo datagram");
+    assert_eq!(&echo_buf[..n], b"udp probe");
 
     server.await.expect("server task");
 }
