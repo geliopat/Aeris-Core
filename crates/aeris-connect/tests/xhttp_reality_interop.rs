@@ -398,3 +398,84 @@ async fn xhttp_stream_one_reality_against_real_xray() {
     dest_accept.abort();
     echo_handle.abort();
 }
+
+/// Phase B interop proof: every registry family name completes the wire
+/// exchange against real Xray with its profile applied (ALPN resolved from
+/// the card inside the handshake). Synthetic cards (safari/ios/android) get
+/// their D-26 interop proof here; captured families (chrome/edge/firefox)
+/// re-verify that per-profile ALPN does not break transport.
+#[tokio::test]
+async fn reality_interop_fingerprint_matrix() {
+    let Ok(bin) = std::env::var("AERIS_XRAY_BIN") else {
+        eprintln!("SKIPPED: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
+        return;
+    };
+    let bin = PathBuf::from(bin);
+
+    let dir = temp_dir();
+    let server_pub = *X25519SecretKey::from_bytes(SERVER_PRIVATE_KEY)
+        .public_key()
+        .as_bytes();
+    let priv_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SERVER_PRIVATE_KEY);
+    let pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_pub);
+
+    let (dest_port, dest_accept) = spawn_camo_dest().await;
+    let (echo_port, echo_handle) = spawn_echo().await;
+    let (_server, port) = spawn_xray_with_retry(&bin, &dir, dest_port, &priv_b64).await;
+
+    let options = aeris_xhttp::XHttpOptions {
+        mode: "".to_owned(), // auto → stream-one
+        path: XHTTP_PATH.to_owned(),
+        ..Default::default()
+    };
+    let echo_data = b"fingerprint matrix ok 55500";
+    let deadline = Instant::now() + Duration::from_secs(30);
+
+    for name in ["chrome", "edge", "firefox", "safari", "ios", "android"] {
+        let proxy = serde_json::json!({
+            "uuid": ACCOUNT_UUID,
+            "server": "127.0.0.1",
+            "port": port,
+            "tls": true,
+            "network": "xhttp",
+            "servername": "localhost",
+            "client-fingerprint": name,
+            "reality-opts": {
+                "public-key": pub_b64,
+                "short-id": SHORT_ID,
+            }
+        });
+        let spec = NodeSpec::from_proxy_json(
+            &proxy,
+            TargetSpec {
+                host: "127.0.0.1".to_owned(),
+                port: echo_port,
+            },
+        )
+        .expect("proxy json parses");
+        let mut downlink: Option<Vec<u8>> = None;
+        let mut last_err = None;
+        while downlink.is_none() && Instant::now() < deadline {
+            match connect_xhttp_reality(&spec, &options, echo_data, deadline).await {
+                Ok(bytes) => downlink = Some(bytes),
+                Err(err) => {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+        let downlink = downlink
+            .unwrap_or_else(|| panic!("fingerprint {name}: connect failed: {:?}", last_err));
+        let (_response, offset) = decode_response_header(&downlink, 0).expect("response header");
+        let trailing = &downlink[offset..offset + echo_data.len()];
+        assert_eq!(
+            trailing, echo_data,
+            "fingerprint {name}: echo mismatch: {:02x?} vs {:02x?}",
+            trailing, echo_data
+        );
+        eprintln!("fingerprint {name}: interop OK");
+    }
+
+    dest_accept.abort();
+    echo_handle.abort();
+}

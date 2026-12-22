@@ -484,6 +484,48 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_cards_byte_vectors_match_utls_transcription() {
+        // Transcription check against uTLS@360383f u_parrots.go source order
+        // (GREASE/fake/3DES entries omitted): any drift in the constants
+        // fails here, keeping the Synthetic provenance honest (D-26).
+        assert_eq!(
+            SAFARI_26_3_CIPHER_ORDER,
+            &[
+                0x1302, 0x1303, 0x1301, 0xc02d, 0xc02b, 0xcca9, 0xc02e, 0xc02f, 0xcca8, 0xc009,
+                0xc00a, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f,
+            ]
+        );
+        assert_eq!(
+            SAFARI_16_0_CIPHER_ORDER,
+            &[
+                0x1301, 0x1302, 0x1303, 0xc02d, 0xc02b, 0xcca9, 0xc02e, 0xc02f, 0xcca8, 0xc009,
+                0xc00a, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f,
+            ]
+        );
+        assert_eq!(
+            IOS_CIPHER_ORDER,
+            &[
+                0x1301, 0x1302, 0x1303, 0xc02d, 0xc02b, 0xcca9, 0xc02e, 0xc02f, 0xcca8, 0xc009,
+                0xc00a, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f,
+            ]
+        );
+        assert_eq!(
+            IOS_LEGACY_CIPHER_ORDER,
+            &[
+                0xc02d, 0xc02b, 0xcca9, 0xc02e, 0xc02f, 0xcca8, 0xc009, 0xc00a, 0x009d, 0x009c,
+                0x0035, 0x002f,
+            ]
+        );
+        assert_eq!(
+            ANDROID_CIPHER_ORDER,
+            &[
+                0xc02b, 0xc02d, 0xcca9, 0xc02f, 0xc02e, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d,
+                0x002f, 0x0035,
+            ]
+        );
+    }
+
+    #[test]
     fn synthetic_cards_carry_source_provenance() {
         for profile in [SAFARI_26_3, SAFARI_16_0, IOS_13, IOS_11_1, ANDROID] {
             match profile.provenance {
