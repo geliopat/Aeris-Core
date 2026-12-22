@@ -68,8 +68,14 @@ pub const CHROMIUM_CIPHER_ORDER: &[u16] = &[
 /// from the capture order keep their provider order after the listed ones
 /// (stable sort). Must run before the provider is handed to a config builder.
 pub fn apply_chromium_cipher_order(provider: &mut rustls::crypto::CryptoProvider) {
+    apply_cipher_order(provider, CHROMIUM_CIPHER_ORDER);
+}
+
+/// Stable-sort the provider's cipher suites by the given wire order; suites
+/// absent from the order keep the provider order after the listed ones.
+pub fn apply_cipher_order(provider: &mut rustls::crypto::CryptoProvider, order: &[u16]) {
     provider.cipher_suites.sort_by_key(|cs| {
-        CHROMIUM_CIPHER_ORDER
+        order
             .iter()
             .position(|c| *c == u16::from(cs.suite()))
             .unwrap_or(usize::MAX)
@@ -162,6 +168,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// pinned rustls features (see Cargo.toml). No ALPN is configured here;
 /// protocol negotiation is a later-stage concern.
 pub fn system_client_config() -> Result<ClientConfig> {
+    system_client_config_with_profile(None)
+}
+
+/// Profile-aware variant (phase B): when a browser profile is supplied, its
+/// captured cipher order and extension order replace the Chromium defaults
+/// (per-browser fidelity, PARITY §3). `None` keeps the historic Chromium
+/// behaviour (D-35 interim for unmapped names).
+pub fn system_client_config_with_profile(
+    profile: Option<&fingerprints::BrowserProfile>,
+) -> Result<ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
 
@@ -192,16 +208,25 @@ pub fn system_client_config() -> Result<ClientConfig> {
     // backend choice auditable in code rather than relying on feature defaults.
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     // D-35: browser-impaired ClientHello is a hard requirement for every
-    // outbound connection, so the Chromium cipher order is applied here rather
-    // than per-call-site (the provider is cloned into the config by the builder).
-    apply_chromium_cipher_order(&mut provider);
+    // outbound connection, so the cipher order is applied here rather than
+    // per-call-site (the provider is cloned into the config by the builder).
+    // Phase B: per-profile order when mapped, Chromium default otherwise.
+    match profile.and_then(|p| p.cipher_order) {
+        Some(order) => apply_cipher_order(&mut provider, order),
+        None => apply_chromium_cipher_order(&mut provider),
+    }
 
     let mut config = ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("aws-lc-rs provider supports safe default protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
-    apply_chromium_extension_order(&mut config);
+    match profile.and_then(|p| p.extension_order) {
+        Some(order) => {
+            config.browser_extension_order = order.to_vec();
+        }
+        None => apply_chromium_extension_order(&mut config),
+    }
     Ok(config)
 }
 
