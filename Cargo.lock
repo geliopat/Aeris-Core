@@ -67,6 +67,7 @@ dependencies = [
 name = "aeris-reality"
 version = "0.1.0"
 dependencies = [
+ "aeris-tls",
  "aeris-vless",
  "aws-lc-rs",
  "base64",

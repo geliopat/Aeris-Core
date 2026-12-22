@@ -67,16 +67,229 @@ pub struct BrowserProfile {
 /// ClientHello (2026-12-22, confirmed 2026-12-23 by the window-return
 /// capture). GREASE and non-representable extensions are omitted (documented
 /// gap until a raw-bytes fork lands — STATUS 2026-12-23).
+/// Browser ALPN pair observed in every 23.12 capture (Edge/Chrome/Firefox)
+/// and in the uTLS browser presets: `h2` first, `http/1.1` second.
+pub const ALPN_H2_HTTP11: &[&[u8]] = &[b"h2", b"http/1.1"];
+
 pub const CHROMIUM: BrowserProfile = BrowserProfile {
     id: "chromium",
     extension_order: Some(crate::CHROMIUM_EXTENSION_ORDER),
     cipher_order: Some(crate::CHROMIUM_CIPHER_ORDER),
-    alpn: &[] as &[&[u8]],
+    alpn: ALPN_H2_HTTP11,
     provenance: Provenance::Captured {
         date: "2026-12-22",
         browser: "Edge (Chromium)",
     },
 };
+
+/// Firefox wire profile — byte-captured 2026-12-23 (headless Firefox 148 on
+/// the owner machine, `chcapture` stand, consensus 9/12 after GREASE
+/// normalization). Capture facts over uTLS preset `firefox_148`: the capture
+/// adds `cca9/cca8/0023/0022/002d`, drops `001b`, and flips the `c013/c014`
+/// pair — the wire capture is ground truth (D-26); the preset drift is
+/// documented in PARITY.md §3. `fe0d` (ECH), `0022` and `001c` are not
+/// representable in the rustls enum and are omitted (documented gap).
+/// Firefox does NOT randomize extension order per connection (unlike
+/// Chromium), so a fixed order is wire-faithful here.
+pub const FIREFOX: BrowserProfile = BrowserProfile {
+    id: "firefox",
+    extension_order: Some(FIREFOX_EXTENSION_ORDER),
+    cipher_order: Some(FIREFOX_CIPHER_ORDER),
+    alpn: ALPN_H2_HTTP11,
+    provenance: Provenance::Captured {
+        date: "2026-12-23",
+        browser: "Firefox 148",
+    },
+};
+
+/// Firefox ClientHello extension order, 23.12 wire capture (GREASE and
+/// non-representable types omitted).
+pub const FIREFOX_EXTENSION_ORDER: &[ExtensionType] = &[
+    ExtensionType::ExtendedMasterSecret,  // 0x0017
+    ExtensionType::RenegotiationInfo,     // 0xff01
+    ExtensionType::EllipticCurves,        // 0x000a
+    ExtensionType::ECPointFormats,        // 0x000b
+    ExtensionType::SessionTicket,         // 0x0023
+    ExtensionType::ALProtocolNegotiation, // 0x0010
+    ExtensionType::StatusRequest,         // 0x0005
+    ExtensionType::SCT,                   // 0x0012
+    ExtensionType::KeyShare,              // 0x0033
+    ExtensionType::SupportedVersions,     // 0x002b
+    ExtensionType::SignatureAlgorithms,   // 0x000d
+    ExtensionType::PSKKeyExchangeModes,   // 0x002d
+];
+
+/// Firefox cipher suite order, 23.12 wire capture (TLS 1.3 order differs
+/// from Chromium: 1301, 1303, 1302).
+pub const FIREFOX_CIPHER_ORDER: &[u16] = &[
+    0x1301, 0x1303, 0x1302, // TLS 1.3 (Firefox order)
+    0xc02b, 0xc02f, 0xcca9, 0xcca8, // ECDHE GCM/CHACHA20
+    0xc02c, 0xc030, // ECDHE CHACHA20 (capture position)
+    0xc013, 0xc014, // ECDHE CBC
+    0x009c, 0x009d, // RSA GCM
+    0x002f, 0x0035, // RSA CBC
+];
+
+/// Safari 26.3 wire profile — Synthetic: transcribed from uTLS
+/// `HelloSafari_26_3` (refraction-networking/utls @ 360383f, `u_parrots.go`).
+/// Not a wire capture: Safari has no Windows build and no Windows simulator
+/// exists (documented physical blocker, LAN-stand follow-up in PARITY.md).
+/// Interop proof required before claiming full support (D-26).
+pub const SAFARI_26_3: BrowserProfile = BrowserProfile {
+    id: "safari_26_3",
+    extension_order: Some(SAFARI_EXTENSION_ORDER),
+    cipher_order: Some(SAFARI_26_3_CIPHER_ORDER),
+    alpn: ALPN_H2_HTTP11,
+    provenance: Provenance::Synthetic {
+        source: "uTLS@360383f u_parrots.go HelloSafari_26_3",
+    },
+};
+
+/// Safari 16.0 wire profile — Synthetic, uTLS `HelloSafari_16_0` @ 360383f.
+/// Differs from [`SAFARI_26_3`] only in the TLS 1.3 cipher order.
+pub const SAFARI_16_0: BrowserProfile = BrowserProfile {
+    id: "safari_16_0",
+    extension_order: Some(SAFARI_EXTENSION_ORDER),
+    cipher_order: Some(SAFARI_16_0_CIPHER_ORDER),
+    alpn: ALPN_H2_HTTP11,
+    provenance: Provenance::Synthetic {
+        source: "uTLS@360383f u_parrots.go HelloSafari_16_0",
+    },
+};
+
+/// Safari extension order (identical shape in the 16_0 and 26_3 presets;
+/// GREASE and non-representable types omitted).
+pub const SAFARI_EXTENSION_ORDER: &[ExtensionType] = &[
+    ExtensionType::ExtendedMasterSecret,  // 0x0017
+    ExtensionType::RenegotiationInfo,     // 0xff01
+    ExtensionType::EllipticCurves,        // 0x000a
+    ExtensionType::ECPointFormats,        // 0x000b
+    ExtensionType::ALProtocolNegotiation, // 0x0010
+    ExtensionType::StatusRequest,         // 0x0005
+    ExtensionType::SignatureAlgorithms,   // 0x000d
+    ExtensionType::SCT,                   // 0x0012
+    ExtensionType::KeyShare,              // 0x0033
+    ExtensionType::PSKKeyExchangeModes,   // 0x002d
+    ExtensionType::SupportedVersions,     // 0x002b
+    ExtensionType::CompressCertificate,   // 0x001b
+];
+
+/// Safari 26.3 cipher order (Synthetic, uTLS source order; GREASE/fake/3DES
+/// entries omitted — not representable or deprecated).
+pub const SAFARI_26_3_CIPHER_ORDER: &[u16] = &[
+    0x1302, 0x1303, 0x1301, // TLS 1.3 (Safari 26.3 order)
+    0xc02d, 0xc02b, 0xcca9, // ECDHE ECDSA
+    0xc02e, 0xc02f, 0xcca8, // ECDHE RSA
+    0xc009, 0xc00a, 0xc014, 0xc013, // ECDHE CBC
+    0x009d, 0x009c, // RSA GCM
+    0x0035, 0x002f, // RSA CBC
+];
+
+/// Safari 16.0 cipher order (Synthetic; TLS 1.3 order 1301, 1302, 1303).
+pub const SAFARI_16_0_CIPHER_ORDER: &[u16] = &[
+    0x1301, 0x1302, 0x1303, 0xc02d, 0xc02b, 0xcca9, 0xc02e, 0xc02f, 0xcca8, 0xc009, 0xc00a, 0xc014,
+    0xc013, 0x009d, 0x009c, 0x0035, 0x002f,
+];
+
+/// iOS 13+ wire profile — Synthetic, uTLS `HelloIOS_13` @ 360383f
+/// (modern iOS: TLS 1.3 key share, no MLKEM — iOS Safari lags Chromium on
+/// X25519MLKEM768; REALITY servers >=26.9.9 requiring MLKEM may reject,
+/// documented limitation).
+pub const IOS_13: BrowserProfile = BrowserProfile {
+    id: "ios_13",
+    extension_order: Some(IOS_EXTENSION_ORDER),
+    cipher_order: Some(IOS_CIPHER_ORDER),
+    alpn: ALPN_H2_HTTP11,
+    provenance: Provenance::Synthetic {
+        source: "uTLS@360383f u_parrots.go HelloIOS_13",
+    },
+};
+
+/// iOS 11.1 wire profile — Synthetic, uTLS `HelloIOS_11_1` @ 360383f
+/// (legacy iOS: TLS 1.2 max, no TLS 1.3 suites).
+pub const IOS_11_1: BrowserProfile = BrowserProfile {
+    id: "ios_11_1",
+    extension_order: Some(IOS_LEGACY_EXTENSION_ORDER),
+    cipher_order: Some(IOS_LEGACY_CIPHER_ORDER),
+    alpn: &[
+        b"h2",
+        b"h2-16",
+        b"h2-15",
+        b"h2-14",
+        b"spdy/3.1",
+        b"spdy/3",
+        b"http/1.1",
+    ],
+    provenance: Provenance::Synthetic {
+        source: "uTLS@360383f u_parrots.go HelloIOS_11_1",
+    },
+};
+
+/// iOS 13+ extension order (Synthetic; GREASE/padding omitted).
+pub const IOS_EXTENSION_ORDER: &[ExtensionType] = &[
+    ExtensionType::RenegotiationInfo,     // 0xff01
+    ExtensionType::SignatureAlgorithms,   // 0x000d
+    ExtensionType::StatusRequest,         // 0x0005
+    ExtensionType::SCT,                   // 0x0012
+    ExtensionType::ALProtocolNegotiation, // 0x0010
+    ExtensionType::ECPointFormats,        // 0x000b
+    ExtensionType::KeyShare,              // 0x0033
+    ExtensionType::PSKKeyExchangeModes,   // 0x002d
+    ExtensionType::SupportedVersions,     // 0x002b
+    ExtensionType::EllipticCurves,        // 0x000a
+];
+
+/// iOS 11.1 extension order (Synthetic; TLS 1.2-era shape).
+pub const IOS_LEGACY_EXTENSION_ORDER: &[ExtensionType] = &[
+    ExtensionType::RenegotiationInfo,     // 0xff01
+    ExtensionType::ExtendedMasterSecret,  // 0x0017
+    ExtensionType::SignatureAlgorithms,   // 0x000d
+    ExtensionType::StatusRequest,         // 0x0005
+    ExtensionType::SCT,                   // 0x0012
+    ExtensionType::ALProtocolNegotiation, // 0x0010
+    ExtensionType::ECPointFormats,        // 0x000b
+    ExtensionType::EllipticCurves,        // 0x000a
+];
+
+/// iOS cipher order (Synthetic, uTLS HelloIOS_13; GREASE/disabled/3DES
+/// omitted — CBC-SHA256 entries skipped pending hex verification).
+pub const IOS_CIPHER_ORDER: &[u16] = &[
+    0x1301, 0x1302, 0x1303, 0xc02d, 0xc02b, 0xcca9, 0xc02e, 0xc02f, 0xcca8, 0xc009, 0xc00a, 0xc014,
+    0xc013, 0x009d, 0x009c, 0x0035, 0x002f,
+];
+
+/// iOS 11.1 cipher order (Synthetic; TLS 1.2 only).
+pub const IOS_LEGACY_CIPHER_ORDER: &[u16] = &[
+    0xc02d, 0xc02b, 0xcca9, 0xc02e, 0xc02f, 0xcca8, 0xc009, 0xc00a, 0x009d, 0x009c, 0x0035, 0x002f,
+];
+
+/// Android 11 wire profile — Synthetic, uTLS `HelloAndroid_11_OkHttp` @
+/// 360383f (no ALPN extension in the reference spec — kept empty on purpose:
+/// fabricating one would deviate from the reference shape).
+pub const ANDROID: BrowserProfile = BrowserProfile {
+    id: "android",
+    extension_order: Some(ANDROID_EXTENSION_ORDER),
+    cipher_order: Some(ANDROID_CIPHER_ORDER),
+    alpn: &[] as &[&[u8]],
+    provenance: Provenance::Synthetic {
+        source: "uTLS@360383f u_parrots.go HelloAndroid_11_OkHttp",
+    },
+};
+
+/// Android 11 extension order (Synthetic; reference spec has no ALPN).
+pub const ANDROID_EXTENSION_ORDER: &[ExtensionType] = &[
+    ExtensionType::ExtendedMasterSecret, // 0x0017
+    ExtensionType::RenegotiationInfo,    // 0xff01
+    ExtensionType::EllipticCurves,       // 0x000a
+    ExtensionType::ECPointFormats,       // 0x000b
+    ExtensionType::StatusRequest,        // 0x0005
+    ExtensionType::SignatureAlgorithms,  // 0x000d
+];
+
+/// Android 11 cipher order (Synthetic, uTLS source order).
+pub const ANDROID_CIPHER_ORDER: &[u16] = &[
+    0xc02b, 0xc02d, 0xcca9, 0xc02f, 0xc02e, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+];
 
 /// Resolve a reference `client-fingerprint` name (case-sensitive, as in
 /// Xray `GetFingerprint`) to a profile.
@@ -89,33 +302,47 @@ pub const CHROMIUM: BrowserProfile = BrowserProfile {
 pub fn profile_for_fingerprint(name: &str) -> Option<&'static BrowserProfile> {
     match name {
         "" | "none" => None,
-        // Xray PresetFingerprints (browser families).
-        | "chrome" | "firefox" | "safari" | "ios" | "android" | "edge"
-        | "360" | "qq" | "random" | "randomized" | "randomizednoalpn" | "unsafe"
-        // Xray ModernFingerprints (MLKEM random-pool).
-        | "hellofirefox_148" | "hellochrome_131" | "hellochrome_133"
-        | "hellochrome_155" | "hellosafari_26_3"
-        // Xray OtherFingerprints (versioned families).
-        | "hellogolang" | "hellorandomized" | "hellorandomizedalpn"
-        | "hellorandomizednoalpn"
-        | "hellofirefox_auto" | "hellofirefox_55" | "hellofirefox_56"
-        | "hellofirefox_63" | "hellofirefox_65" | "hellofirefox_99"
-        | "hellofirefox_102" | "hellofirefox_105" | "hellofirefox_120"
+        // Deprecated psk/pq family (owner directive 2026-12-23): excluded
+        // from resolution — they must NOT resolve (test-pinned).
+        | "chrome_psk" | "chrome_psk_shuffle" | "chrome_padding_psk_shuffle"
+        | "chrome_pq" | "chrome_pq_psk"
+        | "hellochrome_100_psk" | "hellochrome_112_psk_shuf"
+        | "hellochrome_114_padding_psk_shuf" | "hellochrome_115_pq"
+        | "hellochrome_115_pq_psk" | "hellochrome_120_pq" => None,
+        // Firefox family — 23.12 wire capture (ground truth over the uTLS
+        // preset, whose order diverges; PARITY.md §3).
+        "firefox" | "firefox120" | "hellofirefox_auto" | "hellofirefox_55"
+        | "hellofirefox_56" | "hellofirefox_63" | "hellofirefox_65"
+        | "hellofirefox_99" | "hellofirefox_102" | "hellofirefox_105"
+        | "hellofirefox_120" | "hellofirefox_148" => Some(&FIREFOX),
+        // Safari family — Synthetic cards (no Windows Safari/simulator;
+        // LAN-stand follow-up in PARITY.md).
+        "safari" | "hellosafari_auto" | "hellosafari_26_3" => Some(&SAFARI_26_3),
+        "safari16" | "hellosafari_16_0" => Some(&SAFARI_16_0),
+        // iOS family — Synthetic; legacy versions keep the TLS 1.2 shape.
+        "ios" | "helloios_auto" | "helloios_13" | "helloios_14" => Some(&IOS_13),
+        "helloios_11_1" | "helloios_12_1" => Some(&IOS_11_1),
+        // Android family — Synthetic (reference spec carries no ALPN).
+        "android" | "helloandroid_11_okhttp" => Some(&ANDROID),
+        // Chromium family — captured Edge 22.12 confirmed by 23.12 Edge +
+        // Chrome captures (same cipher/group/ALPN shape; set delta only
+        // `ca34`). 360/qq are Chromium-based; randomized pool is phase C
+        // (interim: single captured sample); `unsafe` keeps emulation on per
+        // D-35 (reference semantics: custom random — interim chromium).
+        | "chrome" | "edge" | "360" | "qq" | "random" | "unsafe"
         | "hellochrome_auto" | "hellochrome_58" | "hellochrome_62"
         | "hellochrome_70" | "hellochrome_72" | "hellochrome_83"
         | "hellochrome_87" | "hellochrome_96" | "hellochrome_100"
         | "hellochrome_102" | "hellochrome_106_shuffle" | "hellochrome_120"
-        | "helloios_auto" | "helloios_11_1" | "helloios_12_1" | "helloios_13"
-        | "helloios_14" | "helloandroid_11_okhttp" | "helloedge_85"
-        | "helloedge_106" | "helloedge_auto" | "hellosafari_16_0"
-        | "hellosafari_auto" | "hello360_auto" | "hello360_7_5"
-        | "hello360_11_0" | "helloqq_auto" | "helloqq_11_1"
-        // Xray Chrome betas.
-        | "hellochrome_100_psk" | "hellochrome_112_psk_shuf"
-        | "hellochrome_114_padding_psk_shuf" | "hellochrome_115_pq"
-        | "hellochrome_115_pq_psk" | "hellochrome_120_pq"
-        // Mihomo short names.
-        | "chrome120" | "firefox120" | "safari16" => Some(&CHROMIUM),
+        | "hellochrome_131" | "hellochrome_133" | "hellochrome_155"
+        | "helloedge_85" | "helloedge_106" | "helloedge_auto"
+        | "hello360_auto" | "hello360_7_5" | "hello360_11_0"
+        | "helloqq_auto" | "helloqq_11_1" | "chrome120"
+        | "hellogolang"
+        // Randomized pool is phase C (Mihomo weights chrome6/safari3/firefox1);
+        // interim: single captured chromium sample keeps D-35 emulation on.
+        | "hellorandomized" | "hellorandomizedalpn" | "hellorandomizednoalpn"
+        | "randomized" | "randomizednoalpn" => Some(&CHROMIUM),
         // Unknown names: no profile (the connect layer fails closed at
         // config-validation time; this is defence in depth).
         _ => None,
@@ -127,30 +354,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn browser_names_resolve_to_chromium_interim() {
+    fn chromium_family_names_resolve_to_chromium_card() {
         for name in [
             "chrome",
-            "firefox",
             "edge",
-            "safari",
-            "ios",
-            "android",
             "360",
             "qq",
             "random",
+            "unsafe",
             "randomized",
-            "hellofirefox_148",
-            "hellochrome_131",
-            "hellosafari_26_3",
-            "helloios_11_1",
-            "helloqq_11_1",
-            "hellochrome_100_psk",
+            "randomizednoalpn",
             "chrome120",
-            "firefox120",
-            "safari16",
+            "hellochrome_auto",
+            "hellochrome_131",
+            "hellochrome_155",
+            "helloedge_106",
+            "hello360_11_0",
+            "helloqq_11_1",
+            "hellorandomized",
         ] {
-            let profile = profile_for_fingerprint(name).expect("browser name resolves");
+            let profile = profile_for_fingerprint(name).expect("name resolves");
             assert_eq!(profile.id, "chromium", "{name}");
+        }
+    }
+
+    #[test]
+    fn firefox_names_resolve_to_firefox_card() {
+        for name in [
+            "firefox",
+            "firefox120",
+            "hellofirefox_auto",
+            "hellofirefox_120",
+            "hellofirefox_148",
+        ] {
+            let profile = profile_for_fingerprint(name).expect("name resolves");
+            assert_eq!(profile.id, "firefox", "{name}");
+        }
+    }
+
+    #[test]
+    fn safari_ios_android_names_resolve_to_family_cards() {
+        let cases = [
+            ("safari", "safari_26_3"),
+            ("hellosafari_26_3", "safari_26_3"),
+            ("safari16", "safari_16_0"),
+            ("hellosafari_16_0", "safari_16_0"),
+            ("ios", "ios_13"),
+            ("helloios_13", "ios_13"),
+            ("helloios_14", "ios_13"),
+            ("helloios_11_1", "ios_11_1"),
+            ("helloios_12_1", "ios_11_1"),
+            ("android", "android"),
+            ("helloandroid_11_okhttp", "android"),
+        ];
+        for (name, id) in cases {
+            let profile = profile_for_fingerprint(name).expect("name resolves");
+            assert_eq!(profile.id, id, "{name}");
         }
     }
 
@@ -158,11 +417,32 @@ mod tests {
     fn disable_and_unknown_names_do_not_resolve() {
         assert!(profile_for_fingerprint("").is_none());
         assert!(profile_for_fingerprint("none").is_none());
-        // Deprecated reference names are excluded (owner directive
-        // 2026-12-23) — they must NOT resolve.
-        assert!(profile_for_fingerprint("chrome_psk").is_none());
-        assert!(profile_for_fingerprint("chrome_pq_psk").is_none());
         assert!(profile_for_fingerprint("bogus").is_none());
+    }
+
+    #[test]
+    fn deprecated_psk_pq_names_do_not_resolve() {
+        // Owner directive 2026-12-23: psk/pq family excluded from the
+        // registry — every spelling must resolve to `None` (fail-closed at
+        // the connect layer).
+        for name in [
+            "chrome_psk",
+            "chrome_psk_shuffle",
+            "chrome_padding_psk_shuffle",
+            "chrome_pq",
+            "chrome_pq_psk",
+            "hellochrome_100_psk",
+            "hellochrome_112_psk_shuf",
+            "hellochrome_114_padding_psk_shuf",
+            "hellochrome_115_pq",
+            "hellochrome_115_pq_psk",
+            "hellochrome_120_pq",
+        ] {
+            assert!(
+                profile_for_fingerprint(name).is_none(),
+                "{name} must not resolve"
+            );
+        }
     }
 
     #[test]
@@ -176,5 +456,51 @@ mod tests {
         }
         assert!(CHROMIUM.extension_order.is_some());
         assert!(CHROMIUM.cipher_order.is_some());
+        // ALPN gap closed 23.12: the card carries the captured ALPN pair.
+        assert_eq!(CHROMIUM.alpn, ALPN_H2_HTTP11);
+    }
+
+    #[test]
+    fn firefox_card_carries_capture_provenance_and_byte_vector() {
+        match FIREFOX.provenance {
+            Provenance::Captured { date, browser } => {
+                assert_eq!(date, "2026-12-23");
+                assert!(browser.contains("Firefox"));
+            }
+            Provenance::Synthetic { .. } => panic!("firefox must be capture-based"),
+        }
+        // Byte vector: the 23.12 wire-capture consensus order (GREASE
+        // normalized). Pins the card to the capture, not to the uTLS preset
+        // (which diverges: cca9/cca8 position, c013/c014 flip, 001b absent).
+        assert_eq!(
+            FIREFOX_CIPHER_ORDER,
+            &[
+                0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc013,
+                0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+            ]
+        );
+        assert!(FIREFOX.extension_order.is_some());
+        assert_eq!(FIREFOX.alpn, ALPN_H2_HTTP11);
+    }
+
+    #[test]
+    fn synthetic_cards_carry_source_provenance() {
+        for profile in [SAFARI_26_3, SAFARI_16_0, IOS_13, IOS_11_1, ANDROID] {
+            match profile.provenance {
+                Provenance::Synthetic { source } => {
+                    assert!(source.contains("uTLS@360383f"), "{source}");
+                }
+                Provenance::Captured { .. } => {
+                    panic!("{} must be synthetic", profile.id)
+                }
+            }
+            assert!(profile.extension_order.is_some(), "{}", profile.id);
+            assert!(profile.cipher_order.is_some(), "{}", profile.id);
+        }
+        // Android reference spec carries no ALPN — the card must stay empty
+        // (fabricating one would deviate from the reference shape).
+        assert!(ANDROID.alpn.is_empty());
+        // iOS 11.1 legacy shape keeps the multi-ALPN list from the preset.
+        assert!(IOS_11_1.alpn.len() > 2);
     }
 }

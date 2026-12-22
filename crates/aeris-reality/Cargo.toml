@@ -26,6 +26,11 @@ torajs-crypto = "=0.1.0"
 # I/O only, no crypto (D-30 invariant preserved).
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "time"] }
 
+# Browser fingerprint registry (phase B): per-profile ALPN for the sealed
+# ClientHello. aeris-tls has no dependency on this crate (no cycle); the
+# registry is pure data (no crypto), so the edge is cheap.
+aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
+
 # Error handling: typed errors without secret leakage.
 thiserror = "=2.0.18"
 

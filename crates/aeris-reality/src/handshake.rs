@@ -116,11 +116,23 @@ pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClien
     // 1. Build torajs-tls ClientConfig (SNI from config; optional suite pin
     // for deterministic interop camouflage flights).
     let sni = DnsName::new(&config.server_name).map_err(|_| Error::Handshake)?;
+    // Per-profile ALPN (phase B): the node's `client-fingerprint` resolves to
+    // a registry card whose captured/reference ALPN list is offered here.
+    // Empty lists (Android reference shape) fall back to CHROMIUM_ALPN — the
+    // REALITY hub needs ALPN to negotiate h2 (interop finding, PARITY §3);
+    // deviating would break the transport for the sake of shape fidelity.
+    let alpn: &[&[u8]] = config
+        .fingerprint
+        .as_deref()
+        .and_then(aeris_tls::profile_for_fingerprint)
+        .map(|profile| profile.alpn)
+        .filter(|list| !list.is_empty())
+        .unwrap_or(CHROMIUM_ALPN);
     let base = ClientConfig::new()
         .with_server_name(sni)
         .with_groups(REALITY_GROUPS)
         .map_err(|_| Error::Handshake)?
-        .with_alpn(CHROMIUM_ALPN)
+        .with_alpn(alpn)
         .map_err(|_| Error::Handshake)?;
     // The suite slice borrows from `config` (same lifetime as the SNI), so
     // it outlives the returned hello.
