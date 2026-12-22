@@ -12,12 +12,25 @@
 //!   `for_each`); with MaxConcurrentStreams and MaxFrameSize unset the emitted
 //!   order is identical to Chromium's.
 //!
-//! Documented gaps vs the reference (until a fork lands, D-33 amendment):
-//! - HEADERS priority (`chromiumPriority`: `u=1` → exclusive + weight 253):
-//!   hyper/h2 expose no per-request priority frame.
-//! - Window refund curve (`chromiumHold`): h2 manages flow-control windows
-//!   automatically; the reference's "hold half, refund the excess" cadence is
-//!   not reproducible without a fork.
+//! Closed gaps (D-35):
+//! - HEADERS priority (`chromiumPriority`): closed via the local h2 fork
+//!   (`third_party/h2`, owner-approved 2026-12-22); `build_h2_request` attaches
+//!   the captured Edge preset (root, exclusive, weight 255) through request
+//!   extensions.
+//! - Connection window (`chromiumHold`, connection level): Edge capture
+//!   (2026-12-22, clean room) shows SETTINGS InitialWindowSize 6 MiB + a single
+//!   `WINDOW_UPDATE` sid=0 raising the connection window from the 65535 default
+//!   to 15 MiB (inc 15663105 = 15728640 − 65535). `chromium_h2_builder` already
+//!   sets `initial_connection_window_size(15 MiB)`, which makes h2 emit exactly
+//!   that single update via `set_target_window_size` (`client.rs`) — wire-identical.
+//!
+//! Residual gap (`chromiumHold`, stream level): for bodies larger than the
+//! 6 MiB stream window the reference's "hold half, refund the excess" cadence is
+//! not reproduced by stock h2 (prompt per-consumption release). The large-body
+//! curve was not observable in the clean-room capture (Edge sent zero stream
+//! updates for a 64 KiB body), and inventing a curve without evidence would
+//! deviate from Chromium rather than toward it (D-26). Left documented, not
+//! forked.
 //!
 //! Connection topology mirrors the reference and the existing packet-up path:
 //! a FRESH TCP+TLS+h2 exchange per request (`splithttp/dialer.go` dials per
