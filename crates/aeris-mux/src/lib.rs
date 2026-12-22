@@ -33,6 +33,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod session;
+
 use std::fmt;
 
 /// Wire status of a multiplex frame (Xray `SessionStatus`).
