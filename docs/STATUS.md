@@ -234,3 +234,33 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 2. Прочитать документационные уточнения и review. Проверить обязательные checks после изменения base, закрыть выявленные проблемы, согласовать/выполнить слияние #1 по полномочиям, затем retarget #2 к main (проверить diff) и повторно проверить; не дублировать already-merged commits.
 3. Завершать config schema/реальные обезличенные fixtures и transport lifecycle/IPv6/backpressure; проектировать TLS и API контракты. План [ROADMAP.md](ROADMAP.md). Не считать этапы закрытыми лишь по первым тестам.
 4. Отмечать требования по ID и обновлять статус только по результатам с evidence. Не публиковать stable до полного release gate.
+
+## Срез 2026-12-23 (P0: XHTTP+REALITY прод-форма + живой тест)
+
+- XHTTP+REALITY stream-one: интероп PASS против реального Xray `cb0b20e`
+  (`aeris-connect/tests/xhttp_reality_interop.rs`); найденные и закрытые
+  баги: пустой session-id (`dialer.go:358-360`), ALPN в REALITY-CH
+  (`CHROMIUM_ALPN=[h2,http/1.1]`), `read_ack` в `RealityStream`
+  (контракт `recv_records`); h3+reality — эталон структурно не поддерживает
+  (`hub.go:485-539`), fail-closed `Unsupported`.
+- Реестр фингерпринтов `aeris-tls::fingerprints`: 61 имя (объединение
+  Xray+Mihomo без устаревших — решение владельца 23.12), карточки с
+  обязательным provenance; `from_proxy_json` валидирует fail-closed;
+  интерим: все browser-имена → захваченный Chromium-профиль (фаза B —
+  пер-браузерные захваты, PARITY.md §3).
+- `xhttp_options_from_proxy`: параметры коннекта берутся из `xhttp-opts`
+  ноды (mode/path), никогда не хардкод; юнит-тест.
+- Живой тест против реальных нод владельца (23.12): 5/6 PASS
+  (mw/zmw/nt/sw/fl.sweetyyoba.com, полный путь config→connect с живым
+  HMAC-верификатором); pl.sweetyyoba.com — TCP refused, нода
+  подтверждённо нерабочая (владелец).
+- Парити-фиксы схемы на живом конфиге FlClashX: `tun.stack: mips`,
+  явные `null` у списочных полей (`direct-nameserver` и др.),
+  `proxy-providers: null` — эталон принимает, наша схема отвергала
+  (ложный fail-closed). Тесты-замки на оба направления.
+- Ветки/PR: Aeris-Core `p0-xhttp-reality-fingerprints` → PR #36;
+  гейты локально: fmt/clippy -D warnings/workspace-тесты/cargo deny/
+  check_docs — чисто; CI на хеде коммита — в прогоне.
+- Не проверено: поток данных через туннель после хендшейка (этап 7+
+  маршрутизации); пер-браузерные захваты (фаза B); серверные логи
+  RemnaNode (выборочная проверка REALITY-пути — в работе).
