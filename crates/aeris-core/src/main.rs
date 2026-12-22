@@ -110,6 +110,10 @@ fn run_connect(
             return ExitCode::from(1);
         }
     };
+    // Node config drives the connect parameters (never hardcoded defaults):
+    // the node's own `xhttp-opts` (mode/path) are passed through as-is.
+    let xhttp_options = aeris_connect::xhttp_options_from_proxy(proxy_value);
+
     // Node dispatch by shape (fail-closed inside each path):
     // - XHTTP + REALITY → stream-one over the REALITY record layer
     //   (owner production shape; mode `auto` resolves to stream-one);
@@ -122,12 +126,7 @@ fn run_connect(
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 tokio::time::timeout(
                     std::time::Duration::from_secs(31),
-                    aeris_connect::connect_xhttp_reality(
-                        &spec,
-                        &aeris_xhttp::XHttpOptions::default(),
-                        b"",
-                        deadline,
-                    ),
+                    aeris_connect::connect_xhttp_reality(&spec, &xhttp_options, b"", deadline),
                 )
                 .await
                 .map(|res| res.map(|_downlink| ()))
@@ -136,12 +135,7 @@ fn run_connect(
             runtime.block_on(async {
                 tokio::time::timeout(
                     std::time::Duration::from_secs(30),
-                    aeris_connect::connect_xhttp(
-                        &spec,
-                        tls,
-                        &aeris_xhttp::XHttpOptions::default(),
-                        b"",
-                    ),
+                    aeris_connect::connect_xhttp(&spec, tls, &xhttp_options, b""),
                 )
                 .await
                 .map(|res| res.map(|_downlink| ()))

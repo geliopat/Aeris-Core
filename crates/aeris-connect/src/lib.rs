@@ -613,6 +613,32 @@ pub async fn connect_reality(
     Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
 }
 
+/// Extract `xhttp-opts` from a proxy JSON value into [`XHttpOptions`].
+///
+/// The connect layer must dial with the node's own transport settings
+/// (explicit `mode` + custom `path`), never with hardcoded defaults — a
+/// mismatched path is rejected by the reference hub. Absent fields fall
+/// back to reference defaults (`mode: ""` → auto-resolution, `path:
+/// "/xhttp"` per `GetNormalizedPath`).
+#[must_use]
+pub fn xhttp_options_from_proxy(proxy: &serde_json::Value) -> aeris_xhttp::XHttpOptions {
+    let opts = proxy.get("xhttp-opts");
+    let str_field = |key: &str| {
+        opts.and_then(|o| o.get(key))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    aeris_xhttp::XHttpOptions {
+        mode: str_field("mode"),
+        path: {
+            let p = str_field("path");
+            if p.is_empty() { "/xhttp".to_owned() } else { p }
+        },
+        ..Default::default()
+    }
+}
+
 /// Establish a VLESS-over-XHTTP (stream-one) connection through the REALITY
 /// record layer and return the downlink payload bytes (after the VLESS
 /// response header). This is the owner production shape (Remnawave node:
@@ -899,6 +925,33 @@ mod tests {
         assert_eq!(spec.port, 443);
         assert_eq!(spec.target.host, "127.0.0.1");
         assert!(spec.server_name.is_none());
+    }
+
+    #[test]
+    fn xhttp_options_from_proxy_passes_node_opts_through() {
+        // Explicit mode + custom path survive verbatim (connect must dial
+        // with the node's own transport settings).
+        let proxy = serde_json::json!({
+            "uuid": "11223344-5566-7788-9900-aabbccddeeff",
+            "server": "n.example",
+            "port": 443,
+            "tls": true,
+            "network": "xhttp",
+            "xhttp-opts": { "mode": "stream-one", "path": "/custom-path" }
+        });
+        let opts = super::xhttp_options_from_proxy(&proxy);
+        assert_eq!(opts.mode, "stream-one");
+        assert_eq!(opts.path, "/custom-path");
+        // Absent opts -> reference defaults (mode auto-resolves upstream).
+        let bare = serde_json::json!({
+            "uuid": "11223344-5566-7788-9900-aabbccddeeff",
+            "server": "n.example",
+            "port": 443,
+            "tls": true,
+        });
+        let opts = super::xhttp_options_from_proxy(&bare);
+        assert_eq!(opts.mode, "");
+        assert_eq!(opts.path, "/xhttp");
     }
 
     #[test]
