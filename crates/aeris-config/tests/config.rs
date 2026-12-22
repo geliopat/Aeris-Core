@@ -18,6 +18,40 @@ fn preserves_source_and_checks_synthetic_fixture() {
 }
 
 #[test]
+fn accepts_mips_tun_stack_from_flclashx_reference() {
+    // FlClashX (MIPS variant) reference core emits `stack: mips` (owner prod
+    // config, 2026-12-23); the reference accepts it, so the schema must too.
+    let source = include_str!("fixtures/basic.yaml").replace("stack: rips", "stack: mips");
+    let document = parse(&source);
+    let report = document.check().expect("mips stack accepted");
+    assert_eq!(report.unchecked_top_level_fields, 0);
+    // An unknown stack value still fails closed.
+    let bad = include_str!("fixtures/basic.yaml").replace("stack: rips", "stack: bogus");
+    assert!(parse(&bad).check().is_err());
+}
+
+#[test]
+fn accepts_explicit_null_list_fields_from_flclashx_reference() {
+    // FlClashX emits explicit `null` for unused list fields
+    // (`direct-nameserver: null`, `nameserver-policy: null`, ...); the
+    // reference unmarshals null into an empty slice, so the schema must
+    // accept it (owner prod config, 2026-12-23).
+    let source = include_str!("fixtures/basic.yaml").replace(
+        "  respect-rules: true",
+        "  respect-rules: true\n  direct-nameserver: null\n  proxy-server-nameserver: null",
+    );
+    // Root-level `proxy-providers: null` (FlClashX emits it when no providers
+    // are configured) must also pass.
+    let source = format!("proxy-providers: null\n{source}");
+    let document = parse(&source);
+    let report = document.check().expect("null list fields accepted");
+    assert_eq!(report.unchecked_top_level_fields, 0);
+    // A non-list value for such a field still fails closed.
+    let bad = source.replace("direct-nameserver: null", "direct-nameserver: 42");
+    assert!(parse(&bad).check().is_err());
+}
+
+#[test]
 fn rejects_invalid_yaml() {
     for source in [
         "mode: [",

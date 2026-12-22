@@ -243,6 +243,13 @@ fn bool_field(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
 }
 
 fn string_list(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
+    // FlClashX/Mihomo emits explicit `null` for unused list fields
+    // (`direct-nameserver: null`, `nameserver-policy: null`, ...); the
+    // reference unmarshals null into an empty slice, so the schema must
+    // accept it (owner prod config 23.12; CONFIGURATION parity, CFG-01).
+    if map.get(field).is_some_and(Value::is_null) {
+        return Ok(());
+    }
     for value in list(map, field)? {
         nonempty(value, field)?;
     }
@@ -473,7 +480,10 @@ impl ConfigDocument {
         optional_string_map_field(root, "geox-url")?;
         if let Some(value) = root.get("tun") {
             let tun = mapping(value, "tun")?;
-            enum_field(tun, "stack", &["system", "rips", "mixed", "auto"])?;
+            // `mips` is emitted by the FlClashX (MIPS variant) reference core
+            // (owner prod config 23.12); the reference accepts it, so the
+            // schema must not reject it (CONFIGURATION parity, CFG-01).
+            enum_field(tun, "stack", &["system", "rips", "mixed", "auto", "mips"])?;
             for field in [
                 "enable",
                 "auto-route",
@@ -735,7 +745,10 @@ fn provider_names<'a>(
     field: &str,
 ) -> Result<BTreeSet<&'a str>, Error> {
     let mut result = BTreeSet::new();
-    if let Some(value) = root.get(field) {
+    // FlClashX emits `proxy-providers: null` for the absent map; the
+    // reference unmarshals null into an empty map (owner prod config
+    // 23.12 — CONFIGURATION parity, CFG-01).
+    if let Some(value) = root.get(field).filter(|v| !v.is_null()) {
         for (name, body) in mapping(value, field)? {
             if name.trim().is_empty() {
                 return Err(shape(field));
