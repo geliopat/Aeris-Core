@@ -17,6 +17,20 @@ Baseline обновлён 2026-12-21 до текущего HEAD отслежив
 
 Mihomo v1.19.35, resolved commit af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0, sing-tun v0.4.30 (upstream; в baseline-сборке использовался локальный replace на ./third_party/sing-tun), MIPS pin и референсы ML-KEM/uTLS metacubex/mlkem v0.1.0 и metacubex/utls v1.9.0-alpha.1 — проверять через [FlClashX/core/go.mod](https://github.com/pluralplay/FlClashX/blob/64d0ef0b758f6b466478cd9b38611c569b483133/core/go.mod). Не заменять эталон сборки на vanilla Mihomo. Точный текущий commit каждого транзитивного модуля проверять по исходному go.mod/go.sum/replace.
 
+### Форк h2 (D-35, разрешение владельца 2026-12-22)
+
+Локальный форк `h2 0.4.21` (тег `v0.4.21`, коммит `d1a9b403a6fc180c47e720274ad8f819d5187716`, лицензия MIT — в allowlist) в `third_party/h2`, через `[patch.crates-io]`. Поверхность патча — байты HEADERS-кадра (аналогично дисциплине форка rustls):
+
+- апстрим только **парсит** PRIORITY-флаг, не умеет отправлять; патч добавляет `Headers::set_priority(StreamDependency)` + `HeadersFlag::set_priority()` и эмиссию 5-байтного поля (exclusive-бит + dependency id BE32 + weight) сразу после головы кадра, через существующий шов `EncodingHeaderBlock::encode` (замыкание `f` после `head.encode`);
+- клиентский путь читает `StreamDependency` из расширений `http::Request` (`convert_send_message`); реэкспорт `h2::StreamDependency` + конструктор `root_exclusive(weight)` (избегает коллизии `frame::StreamId` / `share::StreamId`);
+- ограничение задокументировано: несовместимо с PADDED-кадрами (клиентский путь h2 не паддит); `debug_assert` в `set_priority`.
+
+Значения пресета — из чистого захвата реального запроса Edge (h2c+TLS зонд, `https://127.0.0.1`): HEADERS sid=1, flags 0x25 (PRIORITY|END_HEADERS|END_STREAM), **dep=0 (root), exclusive=true, weight=255**. Применение: `build_h2_request` в `aeris-xhttp-transport` (прод-путь XHTTP Chromium h2).
+
+Доказательства: байт-векторный тест `test_headers_priority_field_encoding` (форк, точные байты 0x80/0x00/0x00/0x00/0xFF + контроль длины кадра); полный набор тестов форка 449+40 PASS; интероп-харнесс 10/10 PASS против Xray `d936ae3`.
+
+Остаточный разрыв D-35 (не закрыт, вне разрешённой поверхности): `chromiumHold` — кривая возврата окон (flow control) — требует вмешательства во внутренности h2; отложен до отдельного решения владельца.
+
 ### Форк rustls (D-33 поправка, D-35)
 
 Локальный форк `rustls 0.23.49` (тег `v/0.23.49`, коммит `b2228364e2f5165f81be82d9d1e8f871a22cf190`) в `third_party/rustls`, подключён через `[patch.crates-io]` в корневом `Cargo.toml`. Лицензия апстрима `Apache-2.0 OR ISC OR MIT` — все три в allowlist `deny.toml`.

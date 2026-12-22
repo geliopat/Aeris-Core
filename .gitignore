@@ -3,3 +3,5 @@
 /upstream-report.md
 *.log
 .env
+
+third_party/*/.cargo-ok

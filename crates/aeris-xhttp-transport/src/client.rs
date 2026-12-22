@@ -318,9 +318,16 @@ pub fn build_h2_request(
     prepared: &PreparedRequest,
     target: &RequestTarget,
 ) -> Result<hyper::http::Request<()>, Error> {
-    request_head(prepared, target)?
+    let mut request = request_head(prepared, target)?
         .body(())
-        .map_err(|_| Error::RequestBuild)
+        .map_err(|_| Error::RequestBuild)?;
+    // D-35: Chromium HEADERS stream priority (clean-room capture of a real
+    // Edge request: dep=0 root, exclusive, weight=255). Emitted by the h2
+    // fork patch via request extensions (D-33 surface: HEADERS frame bytes).
+    request
+        .extensions_mut()
+        .insert(h2::StreamDependency::root_exclusive(255));
+    Ok(request)
 }
 
 /// Assemble URL + method + headers + cookies into a request builder (no body).
