@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use aeris_xhttp::{BodyKind, Error, PreparedRequest, RequestTarget, urlutil};
 use http_body_util::BodyExt as _;
-use hyper::body::{Body, Bytes, Incoming};
+use hyper::body::{Bytes, Incoming};
 use hyper::header::HeaderValue;
 use hyper::{Method, Request, Uri};
 
@@ -20,7 +20,7 @@ use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 
-use crate::stream::{BoxedBody, BytesBody, StreamUpSession, UplinkGuard, box_body};
+use crate::stream::{BoxedBody, BytesBody, box_body};
 
 /// Client configuration: ALPN preference, optional SNI override, timeout.
 #[derive(Debug, Clone)]
@@ -191,129 +191,79 @@ impl HttpClient {
 
         let request = build_h2_request(prepared, target)?;
         let body = prepared_body(prepared)?;
-
-        // Authority parsing: "host:port" (port after the last colon, so IPv6
-        // literals split correctly), bare host → 443.
-        let (host, port): (String, u16) = match target.host.rsplit_once(':') {
-            Some((h, p)) => {
-                let port = p.parse().map_err(|_| Error::InvalidUrl)?;
-                (h.trim_matches(['[', ']']).to_owned(), port)
-            }
-            None => (target.host.trim_matches(['[', ']']).to_owned(), 443),
-        };
-
-        // SNI: explicit override, else the host.
-        let sni = self.config.server_name.as_deref().unwrap_or(&host);
-        let server_name = rustls::pki_types::ServerName::try_from(sni.to_owned())
-            .map_err(|_| Error::TlsHandshake)?;
-
-        // TCP connect over all resolved addresses (fail-closed after all).
-        let mut last_err: Option<Error> = None;
-        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|_| Error::Transport)?
-            .collect();
-        if addrs.is_empty() {
-            return Err(Error::Transport);
-        }
-        let mut tls_stream = None;
-        for addr in addrs {
-            match tokio::net::TcpStream::connect(addr).await {
-                Ok(tcp) => {
-                    match tokio_rustls::TlsConnector::from(std::sync::Arc::new(self.tls.clone()))
-                        .connect(server_name.clone(), tcp)
-                        .await
-                    {
-                        Ok(stream) => {
-                            tls_stream = Some(stream);
-                            break;
-                        }
-                        Err(_) => last_err = Some(Error::TlsHandshake),
-                    }
-                }
-                Err(_) => last_err = Some(Error::Transport),
-            }
-        }
-        let tls_stream = tls_stream.ok_or(last_err.unwrap_or(Error::Transport))?;
-
+        let tls_stream = self.connect_tls(target).await?;
         let (status, buf) =
             chromium_h2_exchange(tls_stream, request, body, min_bytes, deadline).await?;
         debug_assert_eq!(status, 200); // exchange rejects non-success already
         Ok(buf)
     }
 
-    /// Execute a stream-one request: a single full-duplex HTTP request whose
-    /// body carries the VLESS uplink stream and whose response carries the
-    /// VLESS downlink stream (Xray `dialer.go` `mode == "stream-one"`).
-    ///
-    /// `prepared` must come from
-    /// [`aeris_xhttp::request::prepare_stream_request`] with an empty session
-    /// id; `body` supplies the uplink bytes. Returns the downlink response
-    /// body for incremental reading after a 200 check.
-    pub async fn execute_stream_one<B>(
+    /// Fresh TCP + TLS (+ ALPN from config) to the target host, trying all
+    /// resolved addresses fail-closed. Shared by the Chromium h2 paths.
+    async fn connect_tls(
+        &self,
+        target: &RequestTarget,
+    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Error> {
+        connect_tls(&self.tls, self.config.server_name.as_deref(), target).await
+    }
+
+    /// Stream-one over the Chromium h2 path (D-35 slice 2c): single
+    /// full-duplex request, uplink pumped from a channel, downlink returned
+    /// for incremental reads after the 200 check.
+    pub async fn execute_stream_one_chromium(
         &self,
         prepared: &PreparedRequest,
         target: &RequestTarget,
-        body: B,
-    ) -> Result<Incoming, Error>
-    where
-        B: Body<Data = Bytes, Error = std::io::Error> + Send + 'static,
-    {
-        let req = build_stream_request(prepared, target, body)?.map(box_body);
-        let resp = self.send(req).await?;
-        self.expect_success(&resp)?;
-        Ok(resp.into_body())
+        body_rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+        deadline: Duration,
+    ) -> Result<
+        (
+            u16,
+            crate::h2_chromium::H2Downlink,
+            Option<tokio::task::JoinHandle<()>>,
+        ),
+        Error,
+    > {
+        let request = build_h2_request(prepared, target)?;
+        let tls_stream = self.connect_tls(target).await?;
+        crate::h2_chromium::chromium_h2_open(tls_stream, request, Some(body_rx), deadline).await
     }
 
-    /// Execute a stream-up exchange: open the downlink GET first (Xray
-    /// `dialer.go` request order), then POST the uplink stream sharing the
-    /// same session id. Returns the downlink response body plus a guard that
-    /// cancels the background uplink request when the session is dropped.
-    ///
-    /// `downlink_prepared` comes from `prepare_download_request`,
-    /// `uplink_prepared` from `prepare_stream_request` (same session id);
-    /// `body` supplies the uplink bytes.
-    pub async fn execute_stream_up<B>(
+    /// Stream-up over the Chromium h2 path (D-35 slice 2c): downlink GET
+    /// first (status-checked), then the uplink POST fire-and-forget on a
+    /// fresh connection — Xray does not flush the uplink response promptly,
+    /// so awaiting its headers would hang; failures surface on the downlink.
+    /// The returned guard aborts the uplink task when the session drops.
+    pub async fn execute_stream_up_chromium(
         &self,
         downlink_prepared: &PreparedRequest,
         uplink_prepared: &PreparedRequest,
         target: &RequestTarget,
-        body: B,
-    ) -> Result<StreamUpSession, Error>
-    where
-        B: Body<Data = Bytes, Error = std::io::Error> + Send + 'static,
-    {
-        // 1. Downlink GET (no body); status-checked. This is the stream the
-        //    VLESS response comes back on.
-        let get_req =
-            build_stream_request(downlink_prepared, target, BytesBody::empty())?.map(box_body);
-        let get_resp = self.send(get_req).await?;
-        self.expect_success(&get_resp)?;
-        let downlink = get_resp.into_body();
+        body_rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+        deadline: Duration,
+    ) -> Result<crate::stream::StreamUpSessionH2, Error> {
+        // 1. Downlink GET (no body), status-checked via chromium_h2_open.
+        let get_req = build_h2_request(downlink_prepared, target)?;
+        let get_stream = self.connect_tls(target).await?;
+        let (_, downlink, _no_uplink) =
+            crate::h2_chromium::chromium_h2_open(get_stream, get_req, None, deadline).await?;
 
-        // 2. Uplink POST with the streaming body — **fire-and-forget**. The
-        //    Xray server (`hub.go` stream-up branch) pushes the body to the
-        //    session upload queue, writes 200, then blocks on
-        //    `select { request.Context().Done(), httpSC.Wait() }` until the
-        //    session ends; it does not flush the response promptly, so
-        //    synchronously awaiting the uplink response headers would hang.
-        //    Xray's own client mirrors this: `OpenStream(uploadOnly=true)`
-        //    dispatches the request without blocking the dial on its response
-        //    and drains the body in the background (`io.Copy(io.Discard, ...)`).
-        //    A failure surfaces through the downlink stream instead. The guard
-        //    aborts this task when the session is dropped.
-        let up_req = build_stream_request(uplink_prepared, target, body)?.map(box_body);
-        let client = self.client.clone();
+        // 2. Uplink POST fire-and-forget on a fresh connection.
+        let up_req = build_h2_request(uplink_prepared, target)?;
+        let tls = self.tls.clone();
+        let sni = self.config.server_name.clone();
+        let target_owned = target.clone();
         let handle = tokio::spawn(async move {
-            if let Ok(resp) = client.request(up_req).await {
-                let mut uplink_body = resp.into_body();
-                while let Some(frame) = uplink_body.frame().await {
-                    let _ = frame;
-                }
+            if let Ok(stream) = connect_tls(&tls, sni.as_deref(), &target_owned).await {
+                let _ =
+                    crate::h2_chromium::chromium_h2_uplink_fire_and_forget(stream, up_req, body_rx)
+                        .await;
             }
         });
-
-        Ok(StreamUpSession::new(downlink, UplinkGuard::new(handle)))
+        Ok(crate::stream::StreamUpSessionH2::new(
+            downlink,
+            crate::stream::UplinkGuard::new(handle),
+        ))
     }
 
     /// Send a request with the configured timeout, mapping failures to
@@ -373,22 +323,6 @@ pub fn build_h2_request(
         .map_err(|_| Error::RequestBuild)
 }
 
-/// Build an HTTP request with a caller-supplied body (stream modes). The
-/// prepared request's [`BodyKind`] is deliberately not inspected — the body
-/// source is the caller's contract (stream-up/stream-one supply a live
-/// [`crate::stream::StreamBody`]; the stream-up downlink GET supplies
-/// [`crate::stream::BytesBody::empty`]). Use [`build_http_request`] for the
-/// buffered path that rejects [`BodyKind::Stream`].
-pub fn build_stream_request<B: hyper::body::Body>(
-    prepared: &PreparedRequest,
-    target: &RequestTarget,
-    body: B,
-) -> Result<Request<B>, Error> {
-    request_head(prepared, target)?
-        .body(body)
-        .map_err(|_| Error::RequestBuild)
-}
-
 /// Assemble URL + method + headers + cookies into a request builder (no body).
 /// Shared by the buffered and streaming build paths so both produce identical
 /// wire metadata.
@@ -434,6 +368,59 @@ fn request_head(
     }
 
     Ok(builder)
+}
+
+/// Fresh TCP + TLS to the target host over the given rustls config, trying
+/// all resolved addresses fail-closed. Free function so spawned uplink tasks
+/// (which cannot borrow the client) reuse the exact same logic.
+pub async fn connect_tls(
+    tls: &rustls::ClientConfig,
+    server_name_override: Option<&str>,
+    target: &RequestTarget,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Error> {
+    // Authority parsing: "host:port" (port after the last colon, so IPv6
+    // literals split correctly), bare host → 443.
+    let (host, port): (String, u16) = match target.host.rsplit_once(':') {
+        Some((h, p)) => {
+            let port = p.parse().map_err(|_| Error::InvalidUrl)?;
+            (h.trim_matches(['[', ']']).to_owned(), port)
+        }
+        None => (target.host.trim_matches(['[', ']']).to_owned(), 443),
+    };
+
+    // SNI: explicit override, else the host.
+    let sni = server_name_override.unwrap_or(&host);
+    let server_name =
+        rustls::pki_types::ServerName::try_from(sni.to_owned()).map_err(|_| Error::TlsHandshake)?;
+
+    // TCP connect over all resolved addresses (fail-closed after all).
+    let mut last_err: Option<Error> = None;
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| Error::Transport)?
+        .collect();
+    if addrs.is_empty() {
+        return Err(Error::Transport);
+    }
+    let mut tls_stream = None;
+    for addr in addrs {
+        match tokio::net::TcpStream::connect(addr).await {
+            Ok(tcp) => {
+                match tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls.clone()))
+                    .connect(server_name.clone(), tcp)
+                    .await
+                {
+                    Ok(stream) => {
+                        tls_stream = Some(stream);
+                        break;
+                    }
+                    Err(_) => last_err = Some(Error::TlsHandshake),
+                }
+            }
+            Err(_) => last_err = Some(Error::Transport),
+        }
+    }
+    tls_stream.ok_or(last_err.unwrap_or(Error::Transport))
 }
 
 #[cfg(test)]

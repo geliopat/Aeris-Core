@@ -27,9 +27,8 @@ use aeris_vless::{
 };
 use aeris_xhttp::request::{prepare_download_request, prepare_stream_request};
 use aeris_xhttp::{RequestTarget, SessionIdGenerator, SystemRng, XHttpOptions, XHttpSettings};
-use aeris_xhttp_transport::{HttpClient, HttpClientConfig, StreamBody};
+use aeris_xhttp_transport::{HttpClient, HttpClientConfig};
 use bytes::Bytes;
-use http_body_util::BodyExt as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -235,18 +234,16 @@ fn trust_only(cert_der: &rcgen::Certificate) -> rustls::ClientConfig {
 
 /// Reads the downlink body until at least `needed` bytes are collected or the
 /// deadline passes (the stream stays open — bidirectional VLESS session).
-async fn read_until(body: &mut hyper::body::Incoming, needed: usize) -> Vec<u8> {
+async fn read_until_h2(
+    downlink: &mut aeris_xhttp_transport::h2_chromium::H2Downlink,
+    needed: usize,
+) -> Vec<u8> {
     let mut accumulated = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while accumulated.len() < needed && tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_secs(5), body.frame()).await {
-            Ok(Some(Ok(frame))) => {
-                if let Some(d) = frame.data_ref() {
-                    accumulated.extend_from_slice(d);
-                }
-            }
-            Ok(Some(Err(_))) => break,
-            Ok(None) => break,
+        match tokio::time::timeout(Duration::from_secs(5), downlink.recv_mut().data()).await {
+            Ok(Some(Ok(frame))) => accumulated.extend_from_slice(&frame),
+            Ok(Some(Err(_))) | Ok(None) => break,
             Err(_) => break,
         }
     }
@@ -310,12 +307,14 @@ async fn vless_over_xhttp_stream_one_against_real_xray_server() {
         .await
         .expect("send payload");
 
+    // stream-one over the Chromium h2 path (D-35 slice 2c).
     let mut downlink = client
-        .execute_stream_one(&prepared, &target, StreamBody::from_receiver(rx))
+        .execute_stream_one_chromium(&prepared, &target, rx, Duration::from_secs(15))
         .await
-        .expect("stream-one request to real Xray");
+        .expect("stream-one request to real Xray")
+        .1;
 
-    let accumulated = read_until(&mut downlink, 2 + echo_data.len()).await;
+    let accumulated = read_until_h2(&mut downlink, 2 + echo_data.len()).await;
     eprintln!("stream-one accumulated {} bytes", accumulated.len());
     assert!(
         accumulated.len() >= 2,
@@ -388,16 +387,17 @@ async fn vless_over_xhttp_stream_up_against_real_xray_server() {
         .expect("send payload");
 
     let mut session = client
-        .execute_stream_up(
+        .execute_stream_up_chromium(
             &downlink_prepared,
             &uplink_prepared,
             &target,
-            StreamBody::from_receiver(rx),
+            rx,
+            Duration::from_secs(15),
         )
         .await
         .expect("stream-up exchange with real Xray");
 
-    let accumulated = read_until(&mut session.downlink, 2 + echo_data.len()).await;
+    let accumulated = read_until_h2(&mut session.downlink, 2 + echo_data.len()).await;
     eprintln!("stream-up accumulated {} bytes", accumulated.len());
     assert!(
         accumulated.len() >= 2,

@@ -117,6 +117,126 @@ pub fn expect_success_h2(status: u16) -> Result<(), Error> {
     Ok(())
 }
 
+/// Incremental downlink body of a Chromium h2 exchange: wraps the h2
+/// [`h2::RecvStream`] so callers read frames without owning the connection.
+pub struct H2Downlink {
+    recv: h2::RecvStream,
+}
+
+impl H2Downlink {
+    /// Borrow the underlying receive stream (frame-by-frame reads).
+    pub fn recv_mut(&mut self) -> &mut h2::RecvStream {
+        &mut self.recv
+    }
+}
+
+/// Open a Chromium-fingerprinted h2 stream on an established TLS connection:
+/// handshake, send the request head, optionally pump a live uplink body from
+/// a channel, await response headers (bounded by `deadline`), check status.
+///
+/// Returns `(status, downlink, uplink_guard)`. The uplink pump task is spawned
+/// and its handle returned in the guard slot when a body channel is supplied;
+/// dropping the guard aborts the pump (mirrors Xray `WaitReadCloser.cancel`).
+/// The h2 connection driver runs for the life of the returned downlink.
+pub async fn chromium_h2_open<S>(
+    stream: S,
+    request: hyper::http::Request<()>,
+    body_rx: Option<tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>>,
+    deadline: Duration,
+) -> Result<(u16, H2Downlink, Option<tokio::task::JoinHandle<()>>), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut send_request, connection) = chromium_h2_builder()
+        .handshake(stream)
+        .await
+        .map_err(|_| Error::Transport)?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let streaming = body_rx.is_some();
+    let (response_future, mut send_stream) = send_request
+        .send_request(request, !streaming)
+        .map_err(|_| Error::Transport)?;
+
+    // Uplink pump: forward channel chunks as DATA frames; channel close ends
+    // the stream; a producer error kills the stream (fail-closed — the server
+    // sees a reset and the session fails via the downlink).
+    let uplink_guard = body_rx.map(|mut rx| {
+        tokio::spawn(async move {
+            while let Some(chunk) = rx.recv().await {
+                match chunk {
+                    Ok(data) => {
+                        if send_stream.send_data(data, false).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = send_stream.send_data(Bytes::new(), true);
+        })
+    });
+
+    let response = tokio::time::timeout(deadline, response_future)
+        .await
+        .map_err(|_| Error::Transport)?
+        .map_err(|_| Error::Transport)?;
+    let status = response.status().as_u16();
+    expect_success_h2(status)?;
+    Ok((
+        status,
+        H2Downlink {
+            recv: response.into_body(),
+        },
+        uplink_guard,
+    ))
+}
+
+/// Fire-and-forget uplink pump for the stream-up mode: handshake, send the
+/// request head without EOS, pump body chunks from the channel, close with
+/// EOS on channel end, then drive the connection until it completes. The
+/// response is deliberately not inspected — Xray does not flush the uplink
+/// response promptly in stream-up mode; failures surface on the downlink
+/// stream instead. Bounded by a generous deadline so a hung server cannot
+/// leak the task forever (the session guard aborts it earlier on drop).
+pub async fn chromium_h2_uplink_fire_and_forget<S>(
+    stream: S,
+    request: hyper::http::Request<()>,
+    mut body_rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+) -> Result<(), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut send_request, connection) = chromium_h2_builder()
+        .handshake(stream)
+        .await
+        .map_err(|_| Error::Transport)?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let (_response_future, mut send_stream) = send_request
+        .send_request(request, false)
+        .map_err(|_| Error::Transport)?;
+
+    while let Some(chunk) = body_rx.recv().await {
+        match chunk {
+            Ok(data) => {
+                if send_stream.send_data(data, false).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = send_stream.send_data(Bytes::new(), true);
+    // Keep the connection alive until the server closes it (bounded).
+    let _ = tokio::time::timeout(Duration::from_secs(120), _response_future).await;
+    Ok(())
+}
+
 /// Map a [`PreparedRequest`] body to optional bytes for the h2 exchange.
 /// Mirrors `build_http_request`: `Stream` bodies are rejected here (the
 /// stream modes run on the hyper-util path until slice 2c).

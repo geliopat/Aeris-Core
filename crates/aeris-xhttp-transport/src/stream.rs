@@ -13,9 +13,9 @@
 //!   source; frames are emitted lazily as bytes arrive and the stream ends on
 //!   source EOF (mirrors Xray `OpenStream` streaming the body through
 //!   `http.NewRequest`).
-//! - [`StreamUpSession`]: bundles the downlink response with a guard that
-//!   cancels the background uplink request when the session drops (mirrors
-//!   Xray `WaitReadCloser.cancel`).
+//! - [`StreamUpSessionH2`]: bundles the Chromium h2 downlink stream with a
+//!   guard that cancels the background uplink task when the session drops
+//!   (mirrors Xray `WaitReadCloser.cancel`).
 //!
 //! Reference semantics: Xray `splithttp/client.go` `OpenStream`/`PostPacket`
 //! and `dialer.go` mode dispatch (`stream-one` = single full-duplex request;
@@ -211,18 +211,18 @@ impl Drop for UplinkGuard {
     }
 }
 
-/// A live stream-up session: the downlink response body plus a guard that
-/// tears down the background uplink request on drop.
-pub struct StreamUpSession {
+/// Stream-up session over the Chromium h2 path (D-35 slice 2c): the downlink
+/// is an [`crate::h2_chromium::H2Downlink`] (h2 receive stream) and the uplink
+/// task is abortable via the guard.
+pub struct StreamUpSessionH2 {
     /// Downlink response body (VLESS session bytes, read incrementally).
-    pub downlink: hyper::body::Incoming,
+    pub downlink: crate::h2_chromium::H2Downlink,
     _uplink: UplinkGuard,
 }
 
-impl StreamUpSession {
-    /// Assemble a stream-up session from the downlink response and the
-    /// uplink guard.
-    pub fn new(downlink: hyper::body::Incoming, uplink: UplinkGuard) -> Self {
+impl StreamUpSessionH2 {
+    /// Assemble a Chromium stream-up session.
+    pub fn new(downlink: crate::h2_chromium::H2Downlink, uplink: UplinkGuard) -> Self {
         Self {
             downlink,
             _uplink: uplink,
