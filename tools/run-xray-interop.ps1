@@ -1,6 +1,7 @@
 # Builds the Xray-core binary from the pinned baseline (upstream/sources.json)
-# and runs the VLESS interop test against a real server. The reference is used
-# as a black-box server only; nothing is ported into Aeris (clean room).
+# and runs the interop tests against a real server (VLESS-over-TLS,
+# VLESS-over-XHTTP h1, VLESS-over-XHTTP/3). The reference is used as a
+# black-box server only; nothing is ported into Aeris (clean room).
 #
 # Usage:
 #   pwsh tools/run-xray-interop.ps1 [-XraySrc <dir>] [-SkipBuild]
@@ -72,11 +73,16 @@ Write-Host "`n=== VLESS over TLS interop ===" -ForegroundColor Cyan
 cargo test -p aeris-vless --test xray_server -- --nocapture
 $vlessExit = $LASTEXITCODE
 
-# 4b. VLESS over XHTTP (packet-up mode).
-Write-Host "`n=== VLESS over XHTTP interop ===" -ForegroundColor Cyan
+# 4b. VLESS over XHTTP (packet-up mode, plain HTTP over TCP).
+Write-Host "`n=== VLESS over XHTTP (h1) interop ===" -ForegroundColor Cyan
 cargo test -p aeris-xhttp-transport --test xhttp_server -- --nocapture
 $xhttpExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit"
+# 4c. VLESS over XHTTP/3 (QUIC + TLS + ALPN h3).
+Write-Host "`n=== VLESS over XHTTP/3 (h3) interop ===" -ForegroundColor Cyan
+cargo test -p aeris-xhttp-transport --test xhttp_h3_server -- --nocapture
+$h3Exit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit"
 exit $exit
