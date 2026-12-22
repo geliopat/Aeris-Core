@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn build_plaintext_layout() {
-        let pt = build_plaintext((1, 2, 3), 0x01020304, [0xFF; 8]);
+        let pt = build_plaintext((1, 2, 3), 0x0102_0304, [0xFF; 8]);
         assert_eq!(pt[0], 1);
         assert_eq!(pt[1], 2);
         assert_eq!(pt[2], 3);

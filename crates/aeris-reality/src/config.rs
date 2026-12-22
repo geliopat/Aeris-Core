@@ -187,15 +187,15 @@ mod tests {
 
     #[test]
     fn base64url_roundtrip() {
-        let data = [0x01, 0x02, 0x03, 0x04, 0x05];
         // Encode manually for test.
         const B64URL: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let data = [0x01, 0x02, 0x03, 0x04, 0x05];
         let mut encoded = String::new();
         let mut buf: u32 = 0;
         let mut bits: u32 = 0;
         for &b in &data {
-            buf = (buf << 8) | b as u32;
+            buf = (buf << 8) | u32::from(b);
             bits += 8;
             while bits >= 6 {
                 bits -= 6;
