@@ -609,6 +609,65 @@ mod tests {
     }
 
     #[test]
+    fn sequential_frames_decode_with_correct_offsets() {
+        // The real multiplexing scenario: several frames back-to-back in one
+        // buffer (New + Keep-with-data + End). decode_frame must advance the
+        // offset to the next frame boundary each time and round-trip every frame.
+        let frames = vec![
+            Frame {
+                session_id: 9,
+                status: FrameStatus::New,
+                options: FrameOptions::default(),
+                target: Some(domain_target(443, "example.test")),
+                source: None,
+                local: None,
+                global_id: None,
+                payload: None,
+            },
+            Frame {
+                session_id: 9,
+                status: FrameStatus::Keep,
+                options: FrameOptions::default().with_data(),
+                target: None,
+                source: None,
+                local: None,
+                global_id: None,
+                payload: Some(b"payload-chunk".to_vec()),
+            },
+            Frame {
+                session_id: 9,
+                status: FrameStatus::End,
+                options: FrameOptions::default().with_error(),
+                target: None,
+                source: None,
+                local: None,
+                global_id: None,
+                payload: None,
+            },
+        ];
+        let mut buf = Vec::new();
+        for f in &frames {
+            encode_frame(f, &mut buf).unwrap();
+        }
+
+        let mut pos = 0;
+        for (i, expected) in frames.iter().enumerate() {
+            let (decoded, next) = decode_frame(&buf, pos).unwrap();
+            assert_eq!(&decoded, expected, "frame {i} mismatch");
+            pos = next;
+        }
+        assert_eq!(pos, buf.len(), "all bytes consumed exactly");
+    }
+
+    // NOTE: a New UDP frame carrying the 8-byte global_id (the "user proxy
+    // request" case) is intentionally not round-trip tested here: the reference
+    // `FrameMetadata.Unmarshal` takes a `readSourceAndLocal` flag, and with it
+    // true the inbound loop would consume the global_id bytes as a source
+    // destination. Real Xray frames such packets through the separate
+    // `xudp.PacketReader`, not this metadata path. The encode side still emits
+    // the global_id faithfully to `FrameMetadata.WriteTo`.
+
+    #[test]
     fn truncated_metadata_fails_closed() {
         // meta_len claims more bytes than available.
         let input = hex("00ff0007");
