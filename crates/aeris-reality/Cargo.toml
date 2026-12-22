@@ -35,6 +35,10 @@ proptest = "=1.11.0"
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 # base64 for Xray REALITY key encoding in interop configs (same version as lockfile).
 base64 = "=0.23.1"
+# VLESS request/response header codec for the REALITY data-path interop test:
+# proves application data flows over the torajs-tls encrypted stream end-to-end
+# against a real Xray VLESS+REALITY inbound (PROTO-01, stage 5).
+aeris-vless = { version = "=0.1.0", path = "../aeris-vless" }
 
 [lints.rust]
 unsafe_code = "forbid"

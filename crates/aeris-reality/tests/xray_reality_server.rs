@@ -35,9 +35,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aeris_reality::auth::derive_auth_key;
 use aeris_reality::handshake::{REALITY_GROUPS, SystemEntropy};
 use aeris_reality::session::seal_session_id;
+use aeris_vless::{
+    Addons, Address, Command as VlessCommand, RequestHeader, decode_response_header,
+    encode_request_header,
+};
 use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use torajs_crypto::cpu::CpuFeatures;
@@ -295,7 +299,12 @@ fn spawn_xray(
       }}
     }}
   }}],
-  "outbounds": [{{ "protocol": "freedom" }}]
+  "outbounds": [{{
+    "protocol": "freedom",
+    "settings": {{
+      "firewall": [{{ "action": "allow", "ip": ["127.0.0.1"] }}]
+    }}
+  }}]
 }}"#
     );
     std::fs::write(&config_path, config).expect("write config");
@@ -465,6 +474,39 @@ async fn read_server_hello(
     }
 }
 
+/// Drives the TLS 1.3 handshake to completion over `stream` using `conn`
+/// (shared by the handshake and data-path tests; mirrors reality.go client
+/// loop semantics). Panics on alert/error/timeout.
+async fn drive_reality_handshake(conn: &mut Connection<'_, '_, AcceptAll>, stream: &mut TcpStream) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    for _ in 0..32 {
+        if !conn.is_handshaking() {
+            break;
+        }
+        let out = conn.send_buf();
+        if !out.is_empty() {
+            let n = out.len();
+            stream.write_all(&out[..n]).await.expect("write flight");
+            conn.send_ack(n).expect("send ack");
+        }
+        let space = conn.recv_buf();
+        if !space.is_empty() {
+            let k = timeout(Duration::from_secs(5), stream.read(space))
+                .await
+                .unwrap_or_else(|_| panic!("read timeout; deadline {deadline:?}"))
+                .expect("read failed");
+            if k > 0 {
+                conn.recv_ack(k).expect("recv ack");
+            }
+        }
+        if let Some(e) = conn.error() {
+            panic!("handshake failed: {e:?}");
+        }
+    }
+    assert!(!conn.is_handshaking(), "handshake did not complete");
+    assert!(conn.error().is_none(), "handshake ended with error");
+}
+
 #[tokio::test]
 async fn reality_handshake_against_real_xray_server() {
     let Ok(bin) = std::env::var("AERIS_XRAY_BIN") else {
@@ -554,35 +596,211 @@ async fn reality_handshake_against_real_xray_server() {
         conn.recv_ack(tail.len()).expect("process tail records");
     }
 
-    // крутим рукопожатие до завершения.
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    for _ in 0..32 {
-        if !conn.is_handshaking() {
-            break;
-        }
-        let out = conn.send_buf();
-        if !out.is_empty() {
-            let n = out.len();
-            stream.write_all(&out[..n]).await.expect("write flight");
-            conn.send_ack(n).expect("send ack");
-        }
-        let space = conn.recv_buf();
-        if !space.is_empty() {
-            let k = timeout(Duration::from_secs(5), stream.read(space))
-                .await
-                .unwrap_or_else(|_| panic!("read timeout; deadline {deadline:?}"))
-                .expect("read failed");
-            if k > 0 {
-                conn.recv_ack(k).expect("recv ack");
-            }
-        }
-        if let Some(e) = conn.error() {
-            panic!("handshake failed: {e:?}");
-        }
-    }
-
-    assert!(!conn.is_handshaking(), "handshake did not complete");
-    assert!(conn.error().is_none(), "handshake ended with error");
+    drive_reality_handshake(&mut conn, &mut stream).await;
 
     dest_accept.abort();
+}
+
+/// Parse a lowercase hex UUID (dashes ignored) into 16 bytes.
+fn parse_uuid_hex(s: &str) -> [u8; 16] {
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    let mut out = [0u8; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("valid hex UUID");
+    }
+    out
+}
+
+/// Spawn a simple echo server: echoes every received chunk back verbatim.
+async fn spawn_echo() -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("bind echo");
+    let port = listener.local_addr().expect("echo port").port();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if socket.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
+/// Full data-path interop: REALITY handshake against a real Xray VLESS+REALITY
+/// inbound, then a VLESS request/response exchange over the torajs-tls
+/// encrypted application-data records (PROTO-01, stage 5). Proves the client
+/// encrypt/decrypt path end-to-end: the VLESS request flows to a local echo
+/// server through the freedom outbound and the echo returns decrypted.
+///
+/// Complements `reality_handshake_against_real_xray_server` (handshake only).
+/// Env-gated on `AERIS_XRAY_BIN`.
+#[tokio::test]
+async fn reality_vless_data_path_against_real_xray() {
+    let Ok(bin) = std::env::var("AERIS_XRAY_BIN") else {
+        eprintln!("SKIPPED: AERIS_XRAY_BIN not set; run tools/run-xray-interop.ps1");
+        return;
+    };
+    let bin = PathBuf::from(bin);
+
+    let dir = temp_dir();
+    let server_pub = *X25519SecretKey::from_bytes(SERVER_PRIVATE_KEY)
+        .public_key()
+        .as_bytes();
+    let priv_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SERVER_PRIVATE_KEY);
+    let port = free_port();
+    let dest_port = free_port();
+    let dest_accept = spawn_camo_dest(SocketAddr::from((Ipv4Addr::LOCALHOST, dest_port))).await;
+    let (echo_port, echo_handle) = spawn_echo().await;
+    let _server = spawn_xray(&bin, &dir, port, dest_port, &priv_b64);
+
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    wait_ready(addr, std::time::Instant::now() + Duration::from_secs(15))
+        .await
+        .expect("xray server ready");
+
+    let tls_config = ClientConfig::new()
+        .with_server_name(DnsName::new("localhost").expect("valid dns name"))
+        .with_groups(REALITY_GROUPS)
+        .expect("valid groups")
+        .with_cipher_suites(&[CipherSuite::Aes128GcmSha256])
+        .expect("valid cipher suites");
+    let client = build_reality_hello(tls_config, server_pub);
+
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .expect("connect to xray reality");
+    stream
+        .write_all(&client.record[..client.rec_len])
+        .await
+        .expect("write client hello");
+
+    // --- handshake (mirrors reality_handshake_against_real_xray_server) ---
+    let (buf, filled, sh_start, sh_end) = read_server_hello(
+        &mut stream,
+        std::time::Instant::now() + Duration::from_secs(15),
+    )
+    .await;
+    let sh_message = &buf[sh_start..sh_end];
+    let mut transcript = Transcript::<Sha256>::new();
+    transcript.update(&client.hs);
+    transcript.update(sh_message);
+    let ServerHelloMessage::ServerHello(server_hello) =
+        ServerHelloMessage::parse(sh_message).expect("parse server hello")
+    else {
+        panic!("expected ServerHello");
+    };
+    let check = ServerCheck::new(AcceptAll, UnixTime::from_secs(i64::from(client.ts)));
+    let flight =
+        ServerFlight::new(&client.hello, &server_hello, transcript, check).expect("server flight");
+    let mut recv = vec![0u8; RECOMMENDED_BUFFER_LEN].into_boxed_slice();
+    let mut send = vec![0u8; torajs_tls::MIN_BUFFER_LEN].into_boxed_slice();
+    let mut conn =
+        Connection::from_flight(flight, CpuFeatures::compile_time(), &mut recv, &mut send)
+            .expect("connection from flight");
+    let tail = &buf[sh_end..filled];
+    if !tail.is_empty() {
+        conn.recv_buf()[..tail.len()].copy_from_slice(tail);
+        conn.recv_ack(tail.len()).expect("process tail records");
+    }
+    drive_reality_handshake(&mut conn, &mut stream).await;
+
+    // --- application data exchange over the encrypted records ---
+    let echo_data = b"reality data path ok 12345";
+    let account_id = parse_uuid_hex(ACCOUNT_UUID);
+    let mut vless_req = Vec::new();
+    encode_request_header(
+        &account_id,
+        echo_port,
+        &RequestHeader {
+            command: VlessCommand::Tcp,
+            address: Some(Address::Ipv4([127, 0, 0, 1])),
+            addons: Addons::default(),
+        },
+        &mut vless_req,
+    )
+    .expect("encode vless request");
+    vless_req.extend_from_slice(echo_data);
+
+    // Send the VLESS request as one protected record, then accumulate the
+    // decrypted response records (response header + echoed data) until the
+    // minimum byte count is present or the deadline passes.
+    let needed = 2 + echo_data.len();
+    let acc = exchange_reality_payload(&mut conn, &mut stream, &vless_req, needed).await;
+
+    assert!(
+        acc.len() >= needed,
+        "response too short: got {} bytes, need {needed}",
+        acc.len()
+    );
+    let (resp, offset) = decode_response_header(&acc, 0).expect("decode response header");
+    let _ = resp;
+    let trailing = &acc[offset..offset + echo_data.len()];
+    assert_eq!(
+        trailing, echo_data,
+        "echo mismatch: {trailing:02x?} vs {echo_data:02x?}"
+    );
+
+    dest_accept.abort();
+    echo_handle.abort();
+}
+
+/// Sends `request` as one protected application-data record, then reads
+/// decrypted response records until at least `needed` bytes accumulate (or the
+/// deadline passes). Returns the accumulated plaintext bytes.
+async fn exchange_reality_payload(
+    conn: &mut Connection<'_, '_, AcceptAll>,
+    stream: &mut TcpStream,
+    request: &[u8],
+    needed: usize,
+) -> Vec<u8> {
+    let space = conn.write_plain().expect("write_plain room");
+    assert!(space.len() >= request.len(), "record room too small");
+    space[..request.len()].copy_from_slice(request);
+    conn.encrypt_in_place(request.len())
+        .expect("encrypt request");
+    let out = conn.send_buf();
+    let n = out.len();
+    stream
+        .write_all(&out[..n])
+        .await
+        .expect("write request record");
+    conn.send_ack(n).expect("send ack");
+
+    let mut acc: Vec<u8> = Vec::new();
+    let read_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while acc.len() < needed && std::time::Instant::now() < read_deadline {
+        let space = conn.recv_buf();
+        let k = timeout(Duration::from_secs(8), stream.read(space))
+            .await
+            .unwrap_or_else(|_| panic!("read response timeout; acc {} bytes", acc.len()))
+            .expect("read failed");
+        if k == 0 {
+            break; // peer closed
+        }
+        conn.recv_ack(k).expect("recv_ack response");
+        // Drain every decrypted record now available.
+        loop {
+            let plain = conn.read_plain();
+            if plain.is_empty() {
+                break;
+            }
+            acc.extend_from_slice(plain);
+            conn.read_ack(plain.len()).expect("read_ack response");
+        }
+    }
+    acc
 }
