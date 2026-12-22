@@ -94,6 +94,18 @@ Write-Host "`n=== VLESS over XHTTP (stream modes) interop ===" -ForegroundColor 
 cargo test -p aeris-xhttp-transport --test xhttp_stream_server -- --nocapture
 $streamExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit"
+# 4f. Connection orchestration layer: VLESS over TCP+TLS (hand-built NodeSpec
+#     + config-file driven), via aeris-connect::connect_node.
+Write-Host "`n=== aeris-connect VLESS over TCP+TLS interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test tcp_tls_interop -- --nocapture
+$connectExit = $LASTEXITCODE
+
+# 4g. Connection orchestration layer: VLESS over XHTTP packet-up over TLS,
+#     via aeris-connect::connect_xhttp.
+Write-Host "`n=== aeris-connect VLESS over XHTTP+TLS interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test xhttp_interop -- --nocapture
+$connectXhttpExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit"
 exit $exit

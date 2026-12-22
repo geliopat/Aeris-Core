@@ -123,6 +123,43 @@ impl HttpClient {
         Ok(buf)
     }
 
+    /// Execute a packet-up downlink GET and read frames until at least
+    /// `min_bytes` accumulate or `deadline` passes.
+    ///
+    /// The packet-up downlink is a streaming response (`text/event-stream`)
+    /// that does not terminate on its own, so full-body aggregation (as in
+    /// [`Self::execute`]) would hang until the session ends. This reads
+    /// incrementally instead, mirroring the reference client's bounded read.
+    /// Returns the accumulated bytes (VLESS response header + trailing data).
+    pub async fn execute_packet_downlink(
+        &self,
+        prepared: &PreparedRequest,
+        target: &RequestTarget,
+        min_bytes: usize,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, Error> {
+        let req = build_http_request(prepared, target)?.map(box_body);
+        let resp = self.send(req).await?;
+        self.expect_success(&resp)?;
+
+        let mut body = resp.into_body();
+        let mut buf = Vec::new();
+        let limit = tokio::time::Instant::now() + deadline;
+        while buf.len() < min_bytes && tokio::time::Instant::now() < limit {
+            match tokio::time::timeout(Duration::from_secs(5), body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Some(d) = frame.data_ref() {
+                        buf.extend_from_slice(d);
+                    }
+                }
+                Ok(Some(Err(_))) => break,
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        Ok(buf)
+    }
+
     /// Execute a stream-one request: a single full-duplex HTTP request whose
     /// body carries the VLESS uplink stream and whose response carries the
     /// VLESS downlink stream (Xray `dialer.go` `mode == "stream-one"`).

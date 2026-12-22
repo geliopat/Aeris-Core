@@ -12,6 +12,10 @@ publish.workspace = true
 # adds no new crypto.
 aeris-transport = { version = "=0.1.0", path = "../aeris-transport" }
 aeris-vless = { version = "=0.1.0", path = "../aeris-vless" }
+# XHTTP transport slice (PROTO-01): wire-format prep + TLS execution, reusing
+# the proven aeris-xhttp / aeris-xhttp-transport crates (no new crypto).
+aeris-xhttp = { version = "=0.1.0", path = "../aeris-xhttp" }
+aeris-xhttp-transport = { version = "=0.1.0", path = "../aeris-xhttp-transport" }
 # VLESS account id is a UUID; parsed at connect time. Apache-2.0 OR MIT.
 uuid = { version = "=1.29.3", features = ["v4"] }
 # Node-spec mapping from the already-decoded config JSON values (aeris-config

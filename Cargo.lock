@@ -19,6 +19,8 @@ dependencies = [
  "aeris-config",
  "aeris-transport",
  "aeris-vless",
+ "aeris-xhttp",
+ "aeris-xhttp-transport",
  "rcgen",
  "rustls",
  "serde_json",

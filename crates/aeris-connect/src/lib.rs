@@ -26,6 +26,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use aeris_transport::{Settings, Transport};
 use aeris_vless::Address;
@@ -73,6 +74,8 @@ pub enum ConnectError {
     Transport(aeris_transport::Error),
     /// The TLS handshake or the VLESS header exchange failed.
     Protocol(aeris_vless::Error),
+    /// XHTTP wire-format preparation or transport execution failed.
+    XHttp(aeris_xhttp::Error),
     /// The target host could not be represented as a VLESS address.
     InvalidTarget,
     /// A required config field is absent or not of the expected shape.
@@ -91,6 +94,7 @@ impl std::fmt::Display for ConnectError {
             Self::Resolve(kind) => write!(f, "node server address resolution failed: {kind:?}"),
             Self::Transport(err) => write!(f, "transport failed: {err}"),
             Self::Protocol(err) => write!(f, "protocol failed: {err}"),
+            Self::XHttp(err) => write!(f, "xhttp failed: {err}"),
             Self::InvalidTarget => f.write_str("target host is not a valid VLESS address"),
             Self::MissingField(path) => write!(f, "config field is required: {path}"),
             Self::InvalidField(path) => write!(f, "config field has invalid type/format: {path}"),
@@ -266,6 +270,92 @@ pub async fn connect_node(
         .map_err(ConnectError::Protocol);
     }
     Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+}
+
+/// Establish a VLESS-over-XHTTP (packet-up) exchange over TLS and return the
+/// downlink payload bytes (after the VLESS response header).
+///
+/// This mirrors the proven packet-up flow (Xray `splithttp/hub.go`: POST
+/// uplink carries the VLESS request + data, GET downlink returns the response):
+/// 1. encode the VLESS request header (target from `spec`) + `uplink_payload`;
+/// 2. prepare the packet-up POST and download GET requests sharing a session id;
+/// 3. execute POST (expect 200), then GET (expect 200 + streaming body);
+/// 4. decode the VLESS response header and return the trailing downlink bytes.
+///
+/// A single exchange is proven here; a persistent multi-exchange session on the
+/// same session id is a later refinement. TLS is caller-supplied (system store
+/// in prod, pinned root in tests); no new crypto is introduced (D-33).
+pub async fn connect_xhttp(
+    spec: &NodeSpec,
+    tls: Arc<ClientConfig>,
+    options: &aeris_xhttp::XHttpOptions,
+    uplink_payload: &[u8],
+) -> Result<Vec<u8>, ConnectError> {
+    use aeris_xhttp::request::{prepare_download_request, prepare_packet_request};
+    use aeris_xhttp::{RequestTarget, SessionIdGenerator, SystemRng, XHttpSettings};
+    use aeris_xhttp_transport::client::{HttpClient, HttpClientConfig};
+
+    // 1. VLESS request payload: header (target) + application data.
+    let account_id = parse_account_id(&spec.uuid)?;
+    let address = target_address(&spec.target.host)?;
+    let mut payload = Vec::new();
+    aeris_vless::encode_request_header(
+        &account_id,
+        spec.target.port,
+        &aeris_vless::RequestHeader {
+            command: aeris_vless::Command::Tcp,
+            address: Some(address),
+            addons: aeris_vless::Addons::default(),
+        },
+        &mut payload,
+    )
+    .map_err(ConnectError::Protocol)?;
+    payload.extend_from_slice(uplink_payload);
+
+    // 2. Settings + session id.
+    let settings = XHttpSettings::try_new(options).map_err(ConnectError::XHttp)?;
+    let target = RequestTarget {
+        scheme: "https".to_owned(),
+        host: format!("{}:{}", spec.server, spec.port),
+    };
+    let mut rng = SystemRng;
+    let session_gen = SessionIdGenerator::new("", "").map_err(ConnectError::XHttp)?;
+    let session_id = session_gen
+        .generate(&mut rng)
+        .map_err(ConnectError::XHttp)?;
+
+    // 3. TLS client (caller-supplied config; SNI override when set).
+    let config = HttpClientConfig {
+        alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
+        server_name: spec.server_name.clone(),
+        timeout_secs: Some(30),
+    };
+    let client =
+        HttpClient::with_tls_config(config, (*tls).clone()).map_err(ConnectError::XHttp)?;
+
+    // 4. POST uplink (packet-up): expect 200.
+    let post_req = prepare_packet_request(&settings, &target, &session_id, 0, &payload, &mut rng)
+        .map_err(ConnectError::XHttp)?;
+    client
+        .execute(&post_req, &target)
+        .await
+        .map_err(ConnectError::XHttp)?;
+
+    // 5. GET downlink: expect 200 + streaming body. The packet-up downlink is
+    //    streaming and does not terminate on its own, so read incrementally
+    //    until the minimum (VLESS response header + echoed data) accumulates.
+    let get_req = prepare_download_request(&settings, &target, &session_id, &mut rng)
+        .map_err(ConnectError::XHttp)?;
+    let min_bytes = 2 + payload.len();
+    let body = client
+        .execute_packet_downlink(&get_req, &target, min_bytes, Duration::from_secs(15))
+        .await
+        .map_err(ConnectError::XHttp)?;
+
+    // 6. Decode VLESS response header; return trailing downlink bytes.
+    let (_response, offset) =
+        aeris_vless::decode_response_header(&body, 0).map_err(ConnectError::Protocol)?;
+    Ok(body[offset..].to_vec())
 }
 
 /// Convenience: build a transport with default settings for one-shot use.
