@@ -1,0 +1,27 @@
+[package]
+name = "aeris-reality"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# Cryptographic primitives for REALITY handshake (D-30: aws-lc-rs only, no ring).
+# Pinned to the same version as aeris-tls to avoid multiple-versions warn.
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
+
+# Error handling: typed errors without secret leakage.
+thiserror = "=2.0.18"
+
+# Zeroize sensitive material (auth keys) on drop.
+zeroize = { version = "=1.8.2", features = ["derive"] }
+
+[dev-dependencies]
+# Deterministic test vectors.
+proptest = "=1.11.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
