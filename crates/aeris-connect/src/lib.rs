@@ -376,34 +376,82 @@ pub async fn connect_xhttp(
         .generate(&mut rng)
         .map_err(ConnectError::XHttp)?;
 
-    // 3. TLS client (caller-supplied config; SNI override when set).
+    // 3. TLS client config (caller-supplied; SNI override when set). A FRESH
+    //    client per request mirrors the reference `Dial`-per-post semantics
+    //    (`splithttp/dialer.go`: every PostPacket dials a new connection);
+    //    hyper's h1 pool would otherwise reuse a connection the XHTTP hub has
+    //    already closed between paced posts.
     let config = HttpClientConfig {
         alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
         server_name: spec.server_name.clone(),
         timeout_secs: Some(30),
     };
-    let client =
-        HttpClient::with_tls_config(config, (*tls).clone()).map_err(ConnectError::XHttp)?;
 
-    // 4. POST uplink (packet-up): expect 200.
-    let post_req = prepare_packet_request(&settings, &target, &session_id, 0, &payload, &mut rng)
-        .map_err(ConnectError::XHttp)?;
-    client
-        .execute(&post_req, &target)
-        .await
-        .map_err(ConnectError::XHttp)?;
-
-    // 5. GET downlink: expect 200 + streaming body. The packet-up downlink is
-    //    streaming and does not terminate on its own, so read incrementally
-    //    until the minimum (VLESS response header + echoed data) accumulates.
+    // 4. GET downlink runs CONCURRENTLY with the POST loop (try_join). The
+    //    reference server buffers uploaded packets in a bounded queue
+    //    (`splithttp/upload_queue.go`, capacity `scMaxBufferedPosts`,
+    //    default 16) and only drains it once the GET binds the session; the
+    //    reference dialer therefore opens the GET before/while posting
+    //    (`splithttp/dialer.go` goroutines). Sequential POST-then-GET
+    //    deadlocks as soon as the queue fills (`Push` blocks → server 500
+    //    after the 30s session reaper, `hub.go` `upsertSession`).
     let get_req = prepare_download_request(&settings, &target, &session_id, &mut rng)
         .map_err(ConnectError::XHttp)?;
     // Response carries only the response header + echoed uplink data.
     let min_bytes = 2 + uplink_payload.len();
-    let body = client
-        .execute_packet_downlink(&get_req, &target, min_bytes, Duration::from_secs(15))
-        .await
+    let downlink_fut = async {
+        let client = HttpClient::with_tls_config(config.clone(), (*tls).clone())
+            .map_err(ConnectError::XHttp)?;
+        client
+            .execute_packet_downlink(&get_req, &target, min_bytes, Duration::from_secs(15))
+            .await
+            .map_err(ConnectError::XHttp)
+    };
+
+    // 5. POST uplink (packet-up), chunked per `scMaxEachPostBytes` and paced
+    //    per `scMinPostsIntervalMs` — parity with the reference seq loop
+    //    (`splithttp/dialer.go`: sleep(rand_ms - time.Since(lastWrite))
+    //    between consecutive posts). The reference sends posts concurrently;
+    //    sequential paced posts are wire-identical and simpler to prove.
+    let max_each = settings
+        .sc_max_each_post_bytes()
+        .rand(&mut rng)
         .map_err(ConnectError::XHttp)?;
+    let min_interval = settings.sc_min_posts_interval_ms();
+    let posts_fut = async {
+        let mut last_write: Option<tokio::time::Instant> = None;
+        for (chunk_index, chunk) in payload
+            .chunks(usize::try_from(max_each).unwrap_or(usize::MAX))
+            .enumerate()
+        {
+            let seq = u64::try_from(chunk_index).map_err(|_| {
+                ConnectError::XHttp(aeris_xhttp::Error::InvalidRange { field: "seq-index" })
+            })?;
+            if min_interval.from > 0 {
+                let interval_ms = min_interval.rand(&mut rng).map_err(ConnectError::XHttp)?;
+                let target_gap = Duration::from_millis(u64::from(interval_ms));
+                if let Some(lw) = last_write {
+                    let elapsed = lw.elapsed();
+                    if elapsed < target_gap {
+                        tokio::time::sleep(target_gap - elapsed).await;
+                    }
+                }
+            }
+            let post_req =
+                prepare_packet_request(&settings, &target, &session_id, seq, chunk, &mut rng)
+                    .map_err(ConnectError::XHttp)?;
+            let client = HttpClient::with_tls_config(config.clone(), (*tls).clone())
+                .map_err(ConnectError::XHttp)?;
+            client
+                .execute(&post_req, &target)
+                .await
+                .map_err(ConnectError::XHttp)?;
+            last_write = Some(tokio::time::Instant::now());
+        }
+        Ok(())
+    };
+
+    let (_, body) = tokio::try_join!(posts_fut, downlink_fut)?;
 
     // 6. Decode VLESS response header; return trailing downlink bytes.
     let (_response, offset) =

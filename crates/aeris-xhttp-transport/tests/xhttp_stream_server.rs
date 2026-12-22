@@ -153,7 +153,19 @@ fn spawn_xray(
         cert = json_path(&cert_path),
         key = json_path(&key_path),
     );
-    std::fs::write(&config_path, config).expect("write server config");
+    // Transient fs errors (AV scan / handle contention) must not flake the
+    // suite: retry with backoff before giving up.
+    let mut write_ok = false;
+    for write_try in 0..10 {
+        if std::fs::write(&config_path, &config).is_ok() {
+            write_ok = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(
+            100 * u64::try_from(write_try + 1).unwrap_or(1),
+        ));
+    }
+    assert!(write_ok, "write config failed after 10 attempts");
 
     let child = Command::new(bin)
         .arg("-c")
