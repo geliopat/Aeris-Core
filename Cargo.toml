@@ -20,6 +20,7 @@ exclude = [
     "third_party/torajs-tls",
     "third_party/torajs-x509",
     "third_party/h2",
+    "third_party/boringtun",
 ]
 resolver = "3"
 
@@ -52,3 +53,9 @@ rustls = { path = "third_party/rustls" }
 # outgoing client HEADERS. Byte-vector test + interop gate required.
 # Upstream: https://github.com/hyperium/h2 v0.4.21 (Apache-2.0 OR MIT).
 h2 = { path = "third_party/h2" }
+# Local fork of boringtun 0.7.1 (BSD-3-Clause) for stage 6 WireGuard: ring
+# removed from the runtime tree (D-30) — transport AEAD via RustCrypto
+# ChaCha20Poly1305, constant-time compare in noise/mod.rs. Consumed by the
+# forthcoming aeris-wireguard crate; provenance: cloudflare/boringtun
+# commit 051c9d47dc9c5cb36e461b7d36dcd673820dc98b.
+boringtun = { path = "third_party/boringtun" }
