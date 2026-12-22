@@ -985,6 +985,18 @@ extension_struct! {
         /// set), instead of order-seed randomization. Contiguous and
         /// spec-mandated tail ordering (ECH/PSK last) still applies.
         pub(crate) forced_extension_order: Vec<ExtensionType>,
+
+        /// Aeris phase-C GREASE slice (capture 23.12): when `Some`, an empty
+        /// GREASE extension (type from the 0x0a0a..0xfafa pool, length 0) is
+        /// emitted FIRST in the extension list.
+        pub(crate) grease_front_type: Option<u16>,
+        /// When `Some`, a GREASE extension with a 1-byte payload is emitted
+        /// LAST in the extension list (capture shape: trailing GREASE carries
+        /// `len=1`). ECH/PSK spec-tail ordering is untouched: our client paths
+        /// never set those, so the trailing GREASE is the true final entry.
+        pub(crate) grease_back_type: Option<u16>,
+        /// Payload byte of the trailing GREASE extension.
+        pub(crate) grease_back_payload: u8,
     }
 }
 
@@ -1018,6 +1030,9 @@ impl ClientExtensions<'_> {
             order_seed,
             contiguous_extensions,
             forced_extension_order,
+            grease_front_type,
+            grease_back_type,
+            grease_back_payload,
         } = self;
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
@@ -1047,6 +1062,9 @@ impl ClientExtensions<'_> {
             order_seed,
             contiguous_extensions,
             forced_extension_order,
+            grease_front_type,
+            grease_back_type,
+            grease_back_payload,
         }
     }
 
@@ -1125,8 +1143,20 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
         }
 
         let body = LengthPrefixedBuffer::new(ListLength::U16, bytes);
+        // Aeris phase-C GREASE slice (capture 23.12): leading empty GREASE
+        // extension before all real entries.
+        if let Some(t) = self.grease_front_type {
+            body.buf.extend_from_slice(&t.to_be_bytes());
+            body.buf.extend_from_slice(&0u16.to_be_bytes());
+        }
         for item in order {
             self.encode_one(item, body.buf);
+        }
+        // Trailing GREASE extension with a 1-byte payload (capture shape).
+        if let Some(t) = self.grease_back_type {
+            body.buf.extend_from_slice(&t.to_be_bytes());
+            body.buf.extend_from_slice(&1u16.to_be_bytes());
+            body.buf.push(self.grease_back_payload);
         }
     }
 

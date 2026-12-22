@@ -244,6 +244,9 @@ pub fn system_client_config_with_profile_and_shuffle(
         }
         None => apply_chromium_extension_order(&mut config),
     }
+    // Phase C GREASE slice: Chromium capture carries leading empty +
+    // trailing 1-byte GREASE extensions; other profiles keep them off.
+    config.browser_grease = profile.map(|p| p.grease).unwrap_or(false);
     Ok(config)
 }
 

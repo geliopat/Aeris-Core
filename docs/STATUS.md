@@ -350,3 +350,29 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   `cb0b20e`; полный харнесс 13/13 exit 0; fmt/clippy -D warnings —
   зелёные.
 - Ветка `p1-phase-c-fingerprint-pool` (поверх фазы B, PR #36).
+
+## 23.12 2026 — Фаза C: GREASE-срез (закрыт)
+
+- Форма по захвату 23.12 (парсеры `%TEMP%\opencode\parse_ch*.py`):
+  Chromium — 2 GREASE-плейсхолдера в расшиниях (лид `len=0`, трейл
+  `len=1` + байт payload), GREASE-шифр ПЕРВЫМ в списке шифров,
+  GREASE-группа ПЕРВОЙ в supported_groups; Firefox — без GREASE;
+  синтетика — без GREASE. Все значения — из пула `0x0a0a + i*0x1010`.
+- Форк rustls: `ClientConfig.browser_grease` (дефолт false); GREASE-поля
+  `ClientExtensions` (`grease_front_type`/`grease_back_type`/
+  `grease_back_payload`) + вставка в `encode`; в `client/hs.rs` —
+  инъекция `CipherSuite::Unknown`/`NamedGroup::Unknown` первыми (типобезопасно,
+  через `Unknown(u16)`-варианты enum-ов); значения из пула через CSPRNG
+  провайдера, при сбое CSPRNG — без GREASE (документированный
+  capture-faithful fallback).
+- `aeris-tls`: поле `BrowserProfile.grease` (только CHROMIUM=true),
+  проводка в `system_client_config_with_profile_and_shuffle`.
+- Доказательства: форк 261/261 (юниты фрейминга и wire-порядка
+  `0xbaba`/`0xdada` первыми); e2e `connect_with_grease_client_hello_against_real_xray` —
+  реальный Xray 26.12.22 принимает полный GREASE-формат на rustls-пути
+  (секция `tcp_tls_interop` 3/3); матрица 7/7; полный харнесс 13/13
+  exit 0; fmt/clippy -D warnings/workspace-тесты — зелёные (известный
+  не-регресс: 2 IPv6 `::1`-теста `aeris-transport` — системная WFP-блокировка).
+- Открытые подпункты после среза: GREASE в key_share (в захватах 23.12
+  не зафиксирован — не вводим без захвата); прод-смок GREASE-формы —
+  следующий шаг перед мерджем PR #37.

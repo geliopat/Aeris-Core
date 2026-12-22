@@ -171,6 +171,14 @@ pub struct ClientConfig {
     /// Empty (default) preserves upstream behaviour.
     pub browser_extension_order: Vec<ExtensionType>,
 
+    /// Aeris browser-preset fork patch (phase C / GREASE slice): when true,
+    /// the extension list carries two GREASE placeholders matching the
+    /// 23.12 Chromium wire capture — one empty extension FIRST and one
+    /// 1-byte-payload extension LAST (types drawn from the GREASE pool
+    /// 0x0a0a..0xfafa via the provider CSPRNG). Firefox capture shows no
+    /// GREASE, so the flag stays false for non-Chromium profiles.
+    pub browser_grease: bool,
+
     /// Whether to check the selected ALPN was offered.
     ///
     /// The default is true.

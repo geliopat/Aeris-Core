@@ -67,6 +67,11 @@ pub struct BrowserProfile {
     /// Mihomo distribution entry). Source: Mihomo client-fingerprint
     /// distribution chrome6/safari3/firefox1 (PARITY.md §3).
     pub pool_weight: u16,
+    /// GREASE placeholders in the ClientHello extension list (phase C slice,
+    /// capture 23.12): Chromium carries leading empty + trailing 1-byte
+    /// payload GREASE extensions; the Firefox capture shows none, synthetic
+    /// uTLS shapes omit GREASE entries — all false except [`CHROMIUM`].
+    pub grease: bool,
 }
 
 /// The Chromium/Edge wire profile — byte-captured from a real Edge
@@ -87,6 +92,7 @@ pub const CHROMIUM: BrowserProfile = BrowserProfile {
         browser: "Edge (Chromium)",
     },
     pool_weight: 6,
+    grease: true,
 };
 
 /// Firefox wire profile — byte-captured 2026-12-23 (headless Firefox 148 on
@@ -108,6 +114,7 @@ pub const FIREFOX: BrowserProfile = BrowserProfile {
         browser: "Firefox 148",
     },
     pool_weight: 1,
+    grease: false, // capture 23.12: Firefox carries no GREASE placeholders
 };
 
 /// Firefox ClientHello extension order, 23.12 wire capture (GREASE and
@@ -152,6 +159,7 @@ pub const SAFARI_26_3: BrowserProfile = BrowserProfile {
         source: "uTLS@360383f u_parrots.go HelloSafari_26_3",
     },
     pool_weight: 3,
+    grease: false, // synthetic uTLS shapes omit GREASE entries
 };
 
 /// Safari 16.0 wire profile — Synthetic, uTLS `HelloSafari_16_0` @ 360383f.
@@ -165,6 +173,7 @@ pub const SAFARI_16_0: BrowserProfile = BrowserProfile {
         source: "uTLS@360383f u_parrots.go HelloSafari_16_0",
     },
     pool_weight: 0,
+    grease: false,
 };
 
 /// Safari extension order (identical shape in the 16_0 and 26_3 presets;
@@ -214,6 +223,7 @@ pub const IOS_13: BrowserProfile = BrowserProfile {
         source: "uTLS@360383f u_parrots.go HelloIOS_13",
     },
     pool_weight: 0,
+    grease: false,
 };
 
 /// iOS 11.1 wire profile — Synthetic, uTLS `HelloIOS_11_1` @ 360383f
@@ -235,6 +245,7 @@ pub const IOS_11_1: BrowserProfile = BrowserProfile {
         source: "uTLS@360383f u_parrots.go HelloIOS_11_1",
     },
     pool_weight: 0,
+    grease: false,
 };
 
 /// iOS 13+ extension order (Synthetic; GREASE/padding omitted).
@@ -287,6 +298,7 @@ pub const ANDROID: BrowserProfile = BrowserProfile {
         source: "uTLS@360383f u_parrots.go HelloAndroid_11_OkHttp",
     },
     pool_weight: 0,
+    grease: false,
 };
 
 /// Android 11 extension order (Synthetic; reference spec has no ALPN).
@@ -501,6 +513,24 @@ mod tests {
         assert!(profile_for_fingerprint("").is_none());
         assert!(profile_for_fingerprint("none").is_none());
         assert!(profile_for_fingerprint("bogus").is_none());
+    }
+
+    #[test]
+    fn grease_flag_matches_capture_shape() {
+        // Capture 23.12: Chromium carries GREASE placeholders (leading empty
+        // + trailing 1-byte); Firefox carries none; synthetic uTLS shapes
+        // omit GREASE entries. Any drift fails here.
+        const { assert!(CHROMIUM.grease) };
+        for card in [
+            &FIREFOX,
+            &SAFARI_26_3,
+            &SAFARI_16_0,
+            &IOS_13,
+            &IOS_11_1,
+            &ANDROID,
+        ] {
+            assert!(!card.grease, "{} must not carry GREASE", card.id);
+        }
     }
 
     #[test]

@@ -188,6 +188,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             ech_mode: self.state.client_ech_mode,
             send_ticket_request: None,
             browser_extension_order: Vec::new(),
+            browser_grease: false,
         }
     }
 }
