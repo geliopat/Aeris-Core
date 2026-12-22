@@ -707,6 +707,19 @@ impl Builder {
         self
     }
 
+    /// Read-only view of the initial SETTINGS frame this builder emits.
+    /// Aeris fork addition (phase B): lets the fingerprint registry tests
+    /// assert the per-browser SETTINGS wiring without a live handshake.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Read-only view of the target connection window (drives the initial
+    /// connection-level WINDOW_UPDATE emission). Aeris fork addition (phase B).
+    pub fn initial_target_connection_window_size(&self) -> Option<u32> {
+        self.initial_target_connection_window_size
+    }
+
     /// Indicates the initial window size (in octets) for connection-level flow control
     /// for received data.
     ///

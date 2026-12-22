@@ -298,3 +298,30 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   коллизионный порт Windows.
 - Полный харнесс после среза: 13/13 секций exit 0 против реального Xray
   `cb0b20e`; fmt/clippy -D warnings/libs/deny — зелёные.
+
+## Срез 2026-12-23 (фаза B хвост: h2-слой + прод-смок по картам)
+
+- h2-слой пер-браузерно: `h2_builder_for_profile` в `aeris-xhttp-transport`
+  выбирает SETTINGS-набор по карте реестра. Firefox-карта — захваченный
+  набор 23.12 (holdcapture-стенд, доверенный тест-рутовый сертификат по
+  решению владельца: пара ключ+сертификат персистится в каталоге стенда,
+  сертификат оставлен в CurrentUser\Root): header table 65536, push 0,
+  max frame 131072, initial window 16384; коннект-окно — дефолт 65535 без
+  начальная-подъёма (паритет парциальный: кривая WINDOW_UPDATE Firefox
+  иная — задокументировано до фазы C). Остальные профили и None —
+  Chromium-набор (интерим-политика).
+- Проводка: `HttpClientConfig.fingerprint` → резолв профиля → профильный
+  ClientHello + профильный h2 SETTINGS во всех путях (execute_chromium_h2,
+  stream-one/stream-up open, uplink fire-and-forget); `aeris-connect`:
+  inline-обмены и headless-uplink получают профиль из `spec.fingerprint`;
+  прод-форма-нода (plain REALITY TCP) теперь тоже прокладывает профиль
+  (ранее `None`).
+- Форк h2: аксессоры `Builder::settings()` и
+  `Builder::initial_target_connection_window_size()` под юнит-тесты
+  проводки (без живого хендшейка).
+- Доказательства: юнит-тесты констант Firefox против захвата + матрица
+  выбора билдера (23/23 libs-тесты); интероп-матрица 6/6 семейств против
+  реального Xray `cb0b20e`; полный харнесс 13/13 exit 0; **прод-смок
+  23.12: 6/6 семейств PASS полным путём config→connect против рабочего
+  прода владельца** (mw.sweetyyoba.com, xhttp+reality stream-one);
+  fmt/clippy -D warnings/workspace-тесты/deny/check_docs — зелёные.

@@ -438,6 +438,9 @@ pub async fn connect_xhttp(
         alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
         server_name: spec.server_name.clone(),
         timeout_secs: Some(30),
+        // Phase B: per-browser fingerprint drives the h2 SETTINGS set + the
+        // rustls ClientHello order inside HttpClient::new.
+        fingerprint: spec.fingerprint.clone(),
     };
 
     // 4. GET downlink runs CONCURRENTLY with the POST loop (try_join). The
@@ -572,7 +575,8 @@ pub async fn connect_reality(
             .server_name
             .clone()
             .unwrap_or_else(|| spec.server.clone()),
-        fingerprint: None,
+        // Phase B: per-profile ALPN resolved from the card inside handshake.
+        fingerprint: spec.fingerprint.clone(),
         max_time_diff_secs: 60,
         cipher_suite: None, // production default: server negotiates
     };
@@ -679,7 +683,7 @@ pub async fn connect_xhttp_reality(
     use aeris_xhttp::request::prepare_stream_request;
     use aeris_xhttp::{RequestTarget, SystemRng, XHttpSettings};
     use aeris_xhttp_transport::client::build_h2_request;
-    use aeris_xhttp_transport::h2_chromium::{chromium_h2_exchange_inline, expect_success_h2};
+    use aeris_xhttp_transport::h2_chromium::{expect_success_h2, h2_exchange_inline_with_profile};
     use bytes::Bytes;
 
     // 1. Credentials + mode resolution (reference semantics: a REALITY node
@@ -746,6 +750,13 @@ pub async fn connect_xhttp_reality(
         cipher_suite: None, // production default: server negotiates
     };
 
+    // Phase B: per-browser profile drives the h2 SETTINGS set of the inline
+    // exchange (Firefox capture 23.12; Chromium otherwise).
+    let profile = spec
+        .fingerprint
+        .as_deref()
+        .and_then(aeris_tls::profile_for_fingerprint);
+
     // 4. Resolve + dial; protocol failure on a reachable address is
     //    authoritative (no cross-family retry), matching connect_node.
     let addrs = resolve_server(&spec.server, spec.port).await?;
@@ -772,12 +783,13 @@ pub async fn connect_xhttp_reality(
                     // result is nested inside the REALITY error channel to
                     // keep the closure's error type single-valued.
                     let mut adapter = aeris_reality::stream::RealityStream::new(conn, tcp);
-                    Ok(chromium_h2_exchange_inline(
+                    Ok(h2_exchange_inline_with_profile(
                         &mut adapter,
                         request,
                         Some(body),
                         min_bytes,
                         std::time::Duration::from_secs(15),
+                        profile,
                     )
                     .await)
                 })
@@ -884,7 +896,7 @@ async fn connect_xhttp_reality_split(
     };
     use aeris_xhttp::{RequestTarget, SystemRng, XHttpSettings};
     use aeris_xhttp_transport::client::build_h2_request;
-    use aeris_xhttp_transport::h2_chromium::chromium_h2_exchange_inline;
+    use aeris_xhttp_transport::h2_chromium::h2_exchange_inline_with_profile;
     use bytes::Bytes;
 
     let reality = spec
@@ -951,6 +963,13 @@ async fn connect_xhttp_reality_split(
         cipher_suite: None,
     };
 
+    // Phase B: per-browser profile drives the h2 SETTINGS set of both inline
+    // exchanges (Firefox capture 23.12; Chromium otherwise).
+    let profile = spec
+        .fingerprint
+        .as_deref()
+        .and_then(aeris_tls::profile_for_fingerprint);
+
     let addrs = resolve_server(&spec.server, spec.port).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
@@ -1005,12 +1024,13 @@ async fn connect_xhttp_reality_split(
                 move |conn, tcp| {
                     Box::pin(async move {
                         let mut adapter = aeris_reality::stream::RealityStream::new(conn, tcp);
-                        Ok(chromium_h2_exchange_inline(
+                        Ok(h2_exchange_inline_with_profile(
                             &mut adapter,
                             download_req,
                             None,
                             down_min,
                             std::time::Duration::from_secs(15),
+                            profile,
                         )
                         .await)
                     })
@@ -1036,10 +1056,11 @@ async fn connect_xhttp_reality_split(
                 move |conn, tcp| {
                     Box::pin(async move {
                         let mut adapter = aeris_reality::stream::RealityStream::new(conn, tcp);
-                        aeris_xhttp_transport::h2_chromium::chromium_h2_send_uplink_headless(
+                        aeris_xhttp_transport::h2_chromium::h2_send_uplink_headless_with_profile(
                             &mut adapter,
                             upload_req,
                             upload_body,
+                            profile,
                         )
                         .await
                         .map_err(|_| aeris_reality::Error::Handshake)
