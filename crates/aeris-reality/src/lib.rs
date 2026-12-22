@@ -36,6 +36,7 @@ pub mod config;
 pub mod error;
 pub mod handshake;
 pub mod session;
+pub mod stream;
 pub mod transport;
 pub mod verify;
 

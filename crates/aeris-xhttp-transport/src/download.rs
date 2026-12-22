@@ -59,6 +59,9 @@ impl DownloadOrchestrator {
                 alpn: ds.alpn.clone(),
                 server_name: ds.server_name.clone(),
                 timeout_secs: ds.timeout_secs,
+                // Phase B interim: download settings carry no fingerprint
+                // name yet; the Chromium h2 SETTINGS set applies.
+                fingerprint: None,
             };
             let client = HttpClient::new(ds_config)?;
             let xmux = XmuxManager::new(ds.xmux_config.clone())?;

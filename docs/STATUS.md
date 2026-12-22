@@ -234,3 +234,94 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 2. Прочитать документационные уточнения и review. Проверить обязательные checks после изменения base, закрыть выявленные проблемы, согласовать/выполнить слияние #1 по полномочиям, затем retarget #2 к main (проверить diff) и повторно проверить; не дублировать already-merged commits.
 3. Завершать config schema/реальные обезличенные fixtures и transport lifecycle/IPv6/backpressure; проектировать TLS и API контракты. План [ROADMAP.md](ROADMAP.md). Не считать этапы закрытыми лишь по первым тестам.
 4. Отмечать требования по ID и обновлять статус только по результатам с evidence. Не публиковать stable до полного release gate.
+
+## Срез 2026-12-23 (P0: XHTTP+REALITY прод-форма + живой тест)
+
+- XHTTP+REALITY stream-one: интероп PASS против реального Xray `cb0b20e`
+  (`aeris-connect/tests/xhttp_reality_interop.rs`); найденные и закрытые
+  баги: пустой session-id (`dialer.go:358-360`), ALPN в REALITY-CH
+  (`CHROMIUM_ALPN=[h2,http/1.1]`), `read_ack` в `RealityStream`
+  (контракт `recv_records`); h3+reality — эталон структурно не поддерживает
+  (`hub.go:485-539`), fail-closed `Unsupported`.
+- Реестр фингерпринтов `aeris-tls::fingerprints`: 61 имя (объединение
+  Xray+Mihomo без устаревших — решение владельца 23.12), карточки с
+  обязательным provenance; `from_proxy_json` валидирует fail-closed;
+  интерим: все browser-имена → захваченный Chromium-профиль (фаза B —
+  пер-браузерные захваты, PARITY.md §3).
+- `xhttp_options_from_proxy`: параметры коннекта берутся из `xhttp-opts`
+  ноды (mode/path), никогда не хардкод; юнит-тест.
+- Живой тест против реальных нод владельца (23.12): 5/6 PASS
+  (mw/zmw/nt/sw/fl.sweetyyoba.com, полный путь config→connect с живым
+  HMAC-верификатором); pl.sweetyyoba.com — TCP refused, нода
+  подтверждённо нерабочая (владелец).
+- Парити-фиксы схемы на живом конфиге FlClashX: `tun.stack: mips`,
+  явные `null` у списочных полей (`direct-nameserver` и др.),
+  `proxy-providers: null` — эталон принимает, наша схема отвергала
+  (ложный fail-closed). Тесты-замки на оба направления.
+- Ветки/PR: Aeris-Core `p0-xhttp-reality-fingerprints` → PR #36;
+  гейты локально: fmt/clippy -D warnings/workspace-тесты/cargo deny/
+  check_docs — чисто; CI на хеде коммита — в прогоне.
+- Не проверено: поток данных через туннель после хендшейка (этап 7+
+  маршрутизации); пер-браузерные захваты (фаза B); серверные логи
+  RemnaNode (выборочная проверка REALITY-пути — в работе).
+
+## Срез 2026-12-23 (фаза B: захваты браузеров + LAN-отложение)
+
+- Захват-стенд `chcapture` (чистая комната, наблюдение провода): сырые
+  ClientHello от headless Edge/Chrome/Firefox на 127.0.0.1 (15/20/12 файлов).
+- Консенсус-анализ (нормализация GREASE): Chromium рандомизирует порядок
+  расширений на каждый коннект (набор стабилен, перестановки нет) — фикс-
+  порядок в форке rustls = паритет с пресетами эталонов, рандомизация = фаза C.
+  Порядок Firefox стабилен (9/12) и расходится с uTLS `firefox_148` (захват
+  есть ground truth, D-26). Edge≈Chrome: разница набора только `ca34`.
+- SAFARI/IOS/ANDROID: Captured отложен по правилу D-36 (физический блокер:
+  нет сборок Safari/Android на Windows, нет iOS-симулятора). LAN-стенд
+  (`chcapture 0.0.0.0`) + инструкция владельца на рабочем столе
+  (`Desktop\Aeris_CH_capture_LAN_instruction.md`). До захвата —
+  Synthetic-карты uTLS@360383f + интероп-доказательство.
+- Полный харнесс 13/13 секций GREEN после харденинга retry (8→12 попыток
+  + 200ms backoff; корневая причина флейка 4g — временный коллизионный
+  bind на Windows, подтверждён изолированным перепрогоном).
+
+## Срез 2026-12-23 (фаза B рантайм-прокладка + харденинг tcp-секции)
+
+- `aeris-tls::system_client_config_with_profile`: профильный порядок
+  шифров и расширений в rustls ClientHello; CLI `aeris-core` резолвит
+  профиль из `spec.fingerprint` (фаза B: пакетный XHTTP-TLS путь получает
+  тот же конфиг от вызывающей стороны).
+- `aeris-reality` handshake: ALPN из реестра по `config.fingerprint`
+  (пустые списки — Android-форма — фолбэк на CHROMIUM_ALPN, т.к. хабу нужен
+  ALPN для h2; документировано в PARITY §3).
+- `tcp_tls_interop`: оба теста обёрнуты в bind-retry цикл (12 попыток +
+  200ms backoff + свежий порт) — корневая причина флейка `connect=101`
+  в харнессе 03:52: одиночный спавн без ретрая на транзиентный
+  коллизионный порт Windows.
+- Полный харнесс после среза: 13/13 секций exit 0 против реального Xray
+  `cb0b20e`; fmt/clippy -D warnings/libs/deny — зелёные.
+
+## Срез 2026-12-23 (фаза B хвост: h2-слой + прод-смок по картам)
+
+- h2-слой пер-браузерно: `h2_builder_for_profile` в `aeris-xhttp-transport`
+  выбирает SETTINGS-набор по карте реестра. Firefox-карта — захваченный
+  набор 23.12 (holdcapture-стенд, доверенный тест-рутовый сертификат по
+  решению владельца: пара ключ+сертификат персистится в каталоге стенда,
+  сертификат оставлен в CurrentUser\Root): header table 65536, push 0,
+  max frame 131072, initial window 16384; коннект-окно — дефолт 65535 без
+  начальная-подъёма (паритет парциальный: кривая WINDOW_UPDATE Firefox
+  иная — задокументировано до фазы C). Остальные профили и None —
+  Chromium-набор (интерим-политика).
+- Проводка: `HttpClientConfig.fingerprint` → резолв профиля → профильный
+  ClientHello + профильный h2 SETTINGS во всех путях (execute_chromium_h2,
+  stream-one/stream-up open, uplink fire-and-forget); `aeris-connect`:
+  inline-обмены и headless-uplink получают профиль из `spec.fingerprint`;
+  прод-форма-нода (plain REALITY TCP) теперь тоже прокладывает профиль
+  (ранее `None`).
+- Форк h2: аксессоры `Builder::settings()` и
+  `Builder::initial_target_connection_window_size()` под юнит-тесты
+  проводки (без живого хендшейка).
+- Доказательства: юнит-тесты констант Firefox против захвата + матрица
+  выбора билдера (23/23 libs-тесты); интероп-матрица 6/6 семейств против
+  реального Xray `cb0b20e`; полный харнесс 13/13 exit 0; **прод-смок
+  23.12: 6/6 семейств PASS полным путём config→connect против рабочего
+  прода владельца** (mw.sweetyyoba.com, xhttp+reality stream-one);
+  fmt/clippy -D warnings/workspace-тесты/deny/check_docs — зелёные.

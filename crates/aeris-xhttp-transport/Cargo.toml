@@ -40,7 +40,7 @@ bytes = "=1.12.2"
 rustls = { version = "=0.23.49", features = ["aws-lc-rs"] }
 
 # Async runtime (already in workspace lock via aeris-ipc/aeris-store).
-tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "time"] }
+tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "time", "macros"] }
 
 # HTTP/3 transport (D-32 stage 5, sub-item 3).
 # quinn: QUIC transport protocol implementation.

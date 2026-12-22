@@ -103,11 +103,15 @@ async fn connect_node_vless_over_tls_against_real_xray() {
     std::fs::write(&key_path, certified.signing_key.serialize_pem()).expect("write server key");
     let cert_der: CertificateDer<'static> = certified.cert.der().clone();
 
-    let port = free_port();
-    // Explicit firewall allow for 127.0.0.1: Xray 26.x default private-address
-    // block would otherwise refuse the loopback echo target.
-    let config = format!(
-        r#"{{
+    // Bind-retry loop: transient Windows ephemeral-port collisions must not
+    // flake the suite (root cause of the harness `connect=101` flake, 23.12).
+    let mut started: Option<(u16, std::process::Child)> = None;
+    for attempt in 0..12 {
+        let port = free_port();
+        // Explicit firewall allow for 127.0.0.1: Xray 26.x default private-address
+        // block would otherwise refuse the loopback echo target.
+        let config = format!(
+            r#"{{
   "log": {{ "loglevel": "info" }},
   "inbounds": [{{
     "listen": "127.0.0.1",
@@ -132,36 +136,44 @@ async fn connect_node_vless_over_tls_against_real_xray() {
     }}
   }}]
 }}"#,
-        cert = json_path(&cert_path),
-        key = json_path(&key_path),
-    );
-    // Transient fs errors (AV scan / handle contention) must not flake the
-    // suite: retry with backoff before giving up.
-    let mut write_ok = false;
-    for write_try in 0..10 {
-        if std::fs::write(&config_path, &config).is_ok() {
-            write_ok = true;
+            cert = json_path(&cert_path),
+            key = json_path(&key_path),
+        );
+        // Transient fs errors (AV scan / handle contention) must not flake the
+        // suite: retry with backoff before giving up.
+        let mut write_ok = false;
+        for write_try in 0..10 {
+            if std::fs::write(&config_path, &config).is_ok() {
+                write_ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(
+                100 * u64::try_from(write_try + 1).unwrap_or(1),
+            ));
+        }
+        if !write_ok {
+            eprintln!("config write failed on attempt {attempt}; retrying");
+            continue;
+        }
+        let mut child = Command::new(&bin)
+            .arg("-c")
+            .arg(&config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn Xray server");
+        if wait_for_server(port).await {
+            started = Some((port, child));
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(
-            100 * u64::try_from(write_try + 1).unwrap_or(1),
-        ));
+        let _ = child.kill();
+        let _ = child.wait();
+        eprintln!("attempt {attempt}: xray did not bind on port {port}; retrying");
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    assert!(write_ok, "write config failed after 10 attempts");
-
-    let child = Command::new(&bin)
-        .arg("-c")
-        .arg(&config_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn Xray server");
+    let (port, child) = started.expect("Xray server failed to start after 12 attempts");
     let _server = XrayServer { child, dir };
-    assert!(
-        wait_for_server(port).await,
-        "Xray server did not start on port {port}"
-    );
 
     // Echo target reached through the Xray freedom outbound.
     let echo = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -202,7 +214,9 @@ async fn connect_node_vless_over_tls_against_real_xray() {
         port,
         server_name: Some("localhost".to_owned()),
         reality: None,
+        network: aeris_connect::NodeNetwork::Tcp,
         vision: false,
+        fingerprint: None,
         target: TargetSpec {
             host: "127.0.0.1".to_owned(),
             port: echo_port,
@@ -259,9 +273,13 @@ async fn connect_from_config_file_against_real_xray() {
     std::fs::write(&key_path, certified.signing_key.serialize_pem()).expect("write server key");
     let cert_der: CertificateDer<'static> = certified.cert.der().clone();
 
-    let port = free_port();
-    let xray_config = format!(
-        r#"{{
+    // Bind-retry loop (same rationale as the first test: transient Windows
+    // ephemeral-port collisions must not flake the suite).
+    let mut started: Option<(u16, std::process::Child)> = None;
+    for attempt in 0..12 {
+        let port = free_port();
+        let xray_config = format!(
+            r#"{{
   "log": {{ "loglevel": "warning" }},
   "inbounds": [{{
     "listen": "127.0.0.1",
@@ -286,27 +304,46 @@ async fn connect_from_config_file_against_real_xray() {
     }}
   }}]
 }}"#,
-        cert = json_path(&cert_path),
-        key = json_path(&key_path),
-    );
-    std::fs::write(&config_path, xray_config).expect("write server config");
-
-    let child = Command::new(&bin)
-        .arg("-c")
-        .arg(&config_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn Xray server");
+            cert = json_path(&cert_path),
+            key = json_path(&key_path),
+        );
+        // Transient fs errors (AV scan / handle contention) must not flake.
+        let mut write_ok = false;
+        for write_try in 0..10 {
+            if std::fs::write(&config_path, &xray_config).is_ok() {
+                write_ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(
+                100 * u64::try_from(write_try + 1).unwrap_or(1),
+            ));
+        }
+        if !write_ok {
+            eprintln!("config write failed on attempt {attempt}; retrying");
+            continue;
+        }
+        let mut child = Command::new(&bin)
+            .arg("-c")
+            .arg(&config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn Xray server");
+        if wait_for_server(port).await {
+            started = Some((port, child));
+            break;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        eprintln!("attempt {attempt}: xray did not bind on port {port}; retrying");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (port, child) = started.expect("Xray server failed to start after 12 attempts");
     let _server = XrayServer {
         child,
         dir: dir.clone(),
     };
-    assert!(
-        wait_for_server(port).await,
-        "Xray server did not start on port {port}"
-    );
 
     let echo = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await

@@ -29,15 +29,34 @@ const NETWORKS: &[&str] = &["tcp", "ws", "http", "h2", "grpc", "xhttp"];
 /// values; Aeris admits exactly the empty default and the Vision flow.
 const FLOWS: &[&str] = &["", "xtls-rprx-vision"];
 
-/// `client-fingerprint` names the reference resolves (`GetFingerprint`).
-/// Empty and `none` disable the fingerprint. Deprecated names are accepted
-/// for compatibility with existing reference configs, but their support is
-/// not claimed until the uTLS stage passes interop tests.
+/// `client-fingerprint` names the references resolve — the FULL union of the
+/// two reference matrices (owner directive 2026-12-23, PARITY.md §3):
+///
+/// - Xray `transport/internet/tls/tls.go` @ `cb0b20e` `GetFingerprint`
+///   (case-sensitive, Preset → Modern → Other):
+///   - `PresetFingerprints` (lines 265–279): chrome, firefox, safari, ios,
+///     android, edge, 360, qq, random, randomized, randomizednoalpn, unsafe;
+///   - `ModernFingerprints` (281–289, `random`-pool, all carry
+///     X25519MLKEM768 before optional X25519 — REALITY servers ≥ 26.9.9
+///     reject a ClientHello without the hybrid entry): hellofirefox_148,
+///     hellochrome_131/133/155, hellosafari_26_3;
+///   - `OtherFingerprints` (291–342): golang/randomized/auto variants,
+///     firefox 55–120, chrome 58–120 (+shuffle/psk/pq betas), ios 11–14,
+///     android 11 okhttp, edge 85/106, safari 16/auto, 360 7.5/11,
+///     qq 11.1/auto;
+/// - Mihomo `component/tls/utls.go` @ `af0c8cd6` (v1.19.35): the same core
+///   set plus unprefixed short names (chrome120, firefox120, safari16) and
+///   `randomized`.
+///
+/// Deprecated reference names (the psk/pq family, marked "should not be used"
+/// in both references) are deliberately EXCLUDED per owner directive
+/// 2026-12-23 (PARITY.md §3). Empty and `none` disable the fingerprint
+/// (reference semantics). Unknown names fail closed (Aeris policy; the
+/// references warn-and-default, Aeris rejects rather than silently downgrade).
 const CLIENT_FINGERPRINTS: &[&str] = &[
     "",
     "none",
-    "random",
-    "randomized",
+    // --- Xray PresetFingerprints ---
     "chrome",
     "firefox",
     "safari",
@@ -46,15 +65,69 @@ const CLIENT_FINGERPRINTS: &[&str] = &[
     "edge",
     "360",
     "qq",
+    "random",
+    "randomized",
+    "randomizednoalpn",
+    "unsafe",
+    // --- Xray ModernFingerprints (random-pool; MLKEM-bearing) ---
+    "hellofirefox_148",
+    "hellochrome_131",
+    "hellochrome_133",
+    "hellochrome_155",
+    "hellosafari_26_3",
+    // --- Xray OtherFingerprints ---
+    "hellogolang",
+    "hellorandomized",
+    "hellorandomizedalpn",
+    "hellorandomizednoalpn",
+    "hellofirefox_auto",
+    "hellofirefox_55",
+    "hellofirefox_56",
+    "hellofirefox_63",
+    "hellofirefox_65",
+    "hellofirefox_99",
+    "hellofirefox_102",
+    "hellofirefox_105",
+    "hellofirefox_120",
+    "hellochrome_auto",
+    "hellochrome_58",
+    "hellochrome_62",
+    "hellochrome_70",
+    "hellochrome_72",
+    "hellochrome_83",
+    "hellochrome_87",
+    "hellochrome_96",
+    "hellochrome_100",
+    "hellochrome_102",
+    "hellochrome_106_shuffle",
+    "hellochrome_120",
+    "helloios_auto",
+    "helloios_11_1",
+    "helloios_12_1",
+    "helloios_13",
+    "helloios_14",
+    "helloandroid_11_okhttp",
+    "helloedge_85",
+    "helloedge_106",
+    "helloedge_auto",
+    "hellosafari_16_0",
+    "hellosafari_auto",
+    "hello360_auto",
+    "hello360_7_5",
+    "hello360_11_0",
+    "helloqq_auto",
+    "helloqq_11_1",
+    // Chrome betas (Xray OtherFingerprints tail).
+    "hellochrome_100_psk",
+    "hellochrome_112_psk_shuf",
+    "hellochrome_114_padding_psk_shuf",
+    "hellochrome_115_pq",
+    "hellochrome_115_pq_psk",
+    "hellochrome_120_pq",
+    // --- Mihomo short names ---
     "chrome120",
     "firefox120",
     "safari16",
-    // Deprecated in the reference ("should not be used"), kept for compat.
-    "chrome_psk",
-    "chrome_psk_shuffle",
-    "chrome_padding_psk_shuffle",
-    "chrome_pq",
-    "chrome_pq_psk",
 ];
 
 /// `xhttp-opts.mode` values (Mihomo `transport/xhttp`). An absent or empty
@@ -560,6 +633,98 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// Union-coverage lock: every representative name of the two reference
+    /// matrices (Xray `tls.go` Preset/Modern/Other @ `cb0b20e`, Mihomo
+    /// `utls.go` @ `af0c8cd6`) must stay in the accepted set — a dropped
+    /// name would silently fail closed on valid reference configs.
+    #[test]
+    fn client_fingerprint_union_covers_both_reference_matrices() {
+        const REPRESENTATIVES: &[&str] = &[
+            // Xray Preset
+            "chrome",
+            "firefox",
+            "safari",
+            "ios",
+            "android",
+            "edge",
+            "360",
+            "qq",
+            "random",
+            "randomized",
+            "randomizednoalpn",
+            "unsafe",
+            // Xray Modern (MLKEM random-pool)
+            "hellofirefox_148",
+            "hellochrome_131",
+            "hellochrome_133",
+            "hellochrome_155",
+            "hellosafari_26_3",
+            // Xray Other (representative across families)
+            "hellogolang",
+            "hellorandomizedalpn",
+            "hellofirefox_55",
+            "hellofirefox_120",
+            "hellochrome_auto",
+            "hellochrome_106_shuffle",
+            "hellochrome_120",
+            "helloios_11_1",
+            "helloios_14",
+            "helloandroid_11_okhttp",
+            "helloedge_85",
+            "helloedge_auto",
+            "hellosafari_16_0",
+            "hello360_7_5",
+            "helloqq_11_1",
+            // Xray Chrome betas
+            "hellochrome_100_psk",
+            "hellochrome_112_psk_shuf",
+            "hellochrome_114_padding_psk_shuf",
+            "hellochrome_115_pq",
+            "hellochrome_115_pq_psk",
+            "hellochrome_120_pq",
+            // Mihomo short names
+            "chrome120",
+            "firefox120",
+            "safari16",
+        ];
+        for name in REPRESENTATIVES {
+            assert!(
+                CLIENT_FINGERPRINTS.contains(name),
+                "reference fingerprint dropped: {name}"
+            );
+        }
+        // Deprecated reference names are excluded per owner directive
+        // 2026-12-23: they must fail closed.
+        for name in [
+            "chrome_psk",
+            "chrome_psk_shuffle",
+            "chrome_padding_psk_shuffle",
+            "chrome_pq",
+            "chrome_pq_psk",
+        ] {
+            assert!(
+                !CLIENT_FINGERPRINTS.contains(&name),
+                "deprecated fingerprint accepted: {name}"
+            );
+            assert!(
+                check(
+                    &with(&base("vless"), "client-fingerprint", json!(name)),
+                    "vless"
+                )
+                .is_err(),
+                "deprecated fingerprint must be rejected: {name}"
+            );
+        }
+        // No duplicates; empty/none present (reference disable semantics).
+        let mut sorted: Vec<&str> = CLIENT_FINGERPRINTS.to_vec();
+        sorted.sort_unstable();
+        for pair in sorted.windows(2) {
+            assert_ne!(pair[0], pair[1], "duplicate fingerprint entry");
+        }
+        assert!(CLIENT_FINGERPRINTS.contains(&""));
+        assert!(CLIENT_FINGERPRINTS.contains(&"none"));
     }
 
     #[test]

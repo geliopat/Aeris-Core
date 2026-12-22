@@ -37,9 +37,14 @@ if (-not (Test-Path (Join-Path $XraySrc ".git"))) {
     Pop-Location
 }
 Push-Location $XraySrc
-git fetch --depth 1 origin $baseline 2>&1 | Select-Object -Last 1
-git checkout -f FETCH_HEAD 2>&1 | Select-Object -Last 1
+# git writes progress to stderr; under `ErrorActionPreference = "Stop"`
+# PowerShell surfaces any stderr line as a terminating NativeCommandError.
+# Keep the strict preference for our own failures, tolerate git chatter.
+$ErrorActionPreference = "Continue"
+git fetch --depth 1 origin $baseline 2>&1 | Out-Null
+git checkout -f FETCH_HEAD 2>&1 | Out-Null
 $head = (git rev-parse HEAD).Trim()
+$ErrorActionPreference = "Stop"
 if ($head -ne $baseline) {
     Pop-Location
     throw "checkout HEAD $head does not match pinned baseline $baseline"
@@ -132,6 +137,29 @@ Write-Host "`n=== aeris-connect VLESS Vision flow interop ===" -ForegroundColor 
 cargo test -p aeris-connect --test vision_interop -- --nocapture
 $visionExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit"
+# 4k. Full config->connect path over XHTTP stream-one + REALITY (owner
+#     production shape): proxy JSON -> NodeSpec -> connect_xhttp_reality ->
+#     Chromium h2 over the REALITY record layer -> real Xray.
+Write-Host "`n=== aeris-connect VLESS over XHTTP+REALITY interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test xhttp_reality_interop -- --test-threads=1 --nocapture
+$connectXhttpRealityExit = $LASTEXITCODE
+
+# 4l. XHTTP stream-up over REALITY (split GET/POST topology paired by
+#     session id on path): connect_xhttp_reality_stream_up -> real Xray
+#     mode=stream-up inbound -> freedom -> byte-exact echo on the download
+#     stream (2-byte VLESS response header prefix stripped by the caller).
+Write-Host "`n=== aeris-connect VLESS over XHTTP stream-up+REALITY interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test xhttp_reality_streamup_interop -- --test-threads=1 --nocapture
+$connectXhttpStreamUpExit = $LASTEXITCODE
+
+# 4m. XHTTP packet-up over REALITY (GET + numbered POST seq=0 paired by
+#     session id on path): connect_xhttp_reality_packet_up -> real Xray
+#     mode=packet-up inbound -> byte-exact echo (2-byte response header
+#     contract identical to stream-up, verified 23.12).
+Write-Host "`n=== aeris-connect VLESS over XHTTP packet-up+REALITY interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test xhttp_reality_packetup_interop -- --test-threads=1 --nocapture
+$connectXhttpPacketUpExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit"
 exit $exit

@@ -52,6 +52,18 @@ pub const CHROMIUM_STREAM_WINDOW: u32 = 6 << 20;
 pub const CHROMIUM_CONN_WINDOW: u32 = 15 << 20;
 pub const CHROMIUM_MAX_HEADER_LIST_SIZE: u32 = 256 << 10;
 
+/// Firefox SETTINGS constants — wire capture 2026-12-23 (headless Firefox
+/// 148, `holdcapture` stand, trusted test-root cert; owner-approved).
+/// Capture: SETTINGS id=1 65536 (header table), id=2 0 (push disabled),
+/// id=4 131072 (max frame size), id=5 16384 (initial window, the h2 default).
+/// Firefox does NOT send id=3 (MAX_HEADER_LIST_SIZE) — omitted here. The
+/// connection window stays at the 65535 default (no initial bump like
+/// Chromium's 15 MiB); Firefox's own post-ack WINDOW_UPDATE cadence is a
+/// documented partial-fidelity gap until phase C.
+pub const FIREFOX_HEADER_TABLE_SIZE: u32 = 64 << 10;
+pub const FIREFOX_MAX_FRAME_SIZE: u32 = 128 << 10;
+pub const FIREFOX_STREAM_WINDOW: u32 = 16 << 10;
+
 /// Build an h2 client connection configured with the Chromium SETTINGS set.
 pub fn chromium_h2_builder() -> h2::client::Builder {
     let mut builder = h2::client::Builder::new();
@@ -61,6 +73,33 @@ pub fn chromium_h2_builder() -> h2::client::Builder {
         .initial_connection_window_size(CHROMIUM_CONN_WINDOW)
         .max_header_list_size(CHROMIUM_MAX_HEADER_LIST_SIZE);
     builder
+}
+
+/// Build an h2 client connection configured with the Firefox SETTINGS set
+/// (23.12 wire capture above). No `initial_connection_window_size`: the
+/// Firefox capture keeps the 65535 default (documented partial fidelity).
+pub fn firefox_h2_builder() -> h2::client::Builder {
+    let mut builder = h2::client::Builder::new();
+    builder
+        .enable_push(false)
+        .header_table_size(FIREFOX_HEADER_TABLE_SIZE)
+        .max_frame_size(FIREFOX_MAX_FRAME_SIZE)
+        .initial_window_size(FIREFOX_STREAM_WINDOW);
+    builder
+}
+
+/// Select the h2 SETTINGS builder for a resolved browser profile (phase B).
+/// Firefox gets its captured set; every other profile (and `None`) keeps the
+/// Chromium set — the interim policy of PARITY §3 (Chromium randomizes its
+/// wire shape per connection, so a fixed Chromium order is the sanctioned
+/// baseline).
+pub fn h2_builder_for_profile(
+    profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+) -> h2::client::Builder {
+    match profile.map(|p| p.id) {
+        Some("firefox") => firefox_h2_builder(),
+        _ => chromium_h2_builder(),
+    }
 }
 
 /// Perform one Chromium-fingerprinted h2 exchange over an already-established
@@ -81,7 +120,24 @@ pub async fn chromium_h2_exchange<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut send_request, connection) = chromium_h2_builder()
+    h2_exchange_with_profile(stream, request, body, min_bytes, deadline, None).await
+}
+
+/// Profile-aware variant of [`chromium_h2_exchange`]: the h2 SETTINGS set is
+/// selected from the resolved browser profile (phase B; Firefox capture
+/// 23.12). `None` keeps the Chromium set.
+pub async fn h2_exchange_with_profile<S>(
+    stream: S,
+    request: hyper::http::Request<()>,
+    body: Option<Bytes>,
+    min_bytes: usize,
+    deadline: Duration,
+    profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+) -> Result<(u16, Vec<u8>), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut send_request, connection) = h2_builder_for_profile(profile)
         .handshake(stream)
         .await
         .map_err(|_| Error::Transport)?;
@@ -125,11 +181,150 @@ where
     Ok((status, buf))
 }
 
+/// Borrowed-stream variant of [`chromium_h2_exchange`]: drives the h2
+/// [`h2::client::Connection`] inline via `tokio::select!` instead of
+/// `tokio::spawn`. Required for streams that cannot be `'static` — e.g. the
+/// REALITY record adapter ([`aeris_reality::stream::RealityStream`]) borrows
+/// its IO from the caller's exchange frame. Wire semantics are identical:
+/// Chromium SETTINGS, HEADERS stream priority (via the request extension),
+/// fail-closed on frame/handshake errors, same status and body-phase budget.
+///
+/// The fork's `Builder::handshake` requires only `AsyncRead + AsyncWrite +
+/// Unpin` (no `Send`/`'static`) — the `Send + 'static` bound on
+/// [`chromium_h2_exchange`] exists purely for the spawn.
+pub async fn chromium_h2_exchange_inline<S>(
+    stream: S,
+    request: hyper::http::Request<()>,
+    body: Option<Bytes>,
+    min_bytes: usize,
+    deadline: Duration,
+) -> Result<(u16, Vec<u8>), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    h2_exchange_inline_with_profile(stream, request, body, min_bytes, deadline, None).await
+}
+
+/// Profile-aware variant of [`chromium_h2_exchange_inline`] (see
+/// [`h2_exchange_with_profile`]).
+pub async fn h2_exchange_inline_with_profile<S>(
+    mut stream: S,
+    request: hyper::http::Request<()>,
+    body: Option<Bytes>,
+    min_bytes: usize,
+    deadline: Duration,
+    profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+) -> Result<(u16, Vec<u8>), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut send_request, mut connection) = h2_builder_for_profile(profile)
+        .handshake(&mut stream)
+        .await
+        .map_err(|_| Error::Transport)?;
+
+    let end_of_stream = body.is_none();
+    let (mut response_future, mut send_stream) = send_request
+        .send_request(request, end_of_stream)
+        .map_err(|_| Error::Transport)?;
+    if let Some(data) = body {
+        send_stream
+            .send_data(data, true)
+            .map_err(|_| Error::Transport)?;
+    }
+
+    // Headers phase: poll the connection alongside the response future
+    // (h2 processes frames only while the connection is polled). `None`
+    // means the connection closed before the head arrived — fail closed.
+    let head = tokio::time::timeout(deadline, async {
+        tokio::select! {
+            r = &mut response_future => Some(r),
+            _ = &mut connection => None,
+        }
+    })
+    .await
+    .map_err(|_| Error::Transport)?;
+    let response = match head {
+        Some(Ok(r)) => r,
+        Some(Err(_)) | None => return Err(Error::Transport),
+    };
+
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(Error::UnexpectedStatus(status));
+    }
+
+    // Body phase: read frames until min_bytes collected or end-of-stream,
+    // bounded by the deadline and a 5-second per-frame budget; the connection
+    // stays alive via select (WINDOW_UPDATE processing).
+    let mut recv_stream = response.into_body();
+    let mut buf: Vec<u8> = Vec::new();
+    let limit = tokio::time::Instant::now() + deadline;
+    while buf.len() < min_bytes && tokio::time::Instant::now() < limit {
+        // Fork signature: `data()` → `Option<Result<Bytes, h2::Error>>`
+        // (share.rs). The connection stays alive via select so WINDOW_UPDATE
+        // frames are processed while the body streams.
+        match tokio::select! {
+            d = recv_stream.data() => d,
+            _ = &mut connection => break,
+            _ = tokio::time::sleep(Duration::from_secs(5)) => break,
+        } {
+            Some(Ok(frame)) => buf.extend_from_slice(&frame),
+            Some(Err(_)) | None => break,
+        }
+    }
+    Ok((status, buf))
+}
+
 /// Status check helper mirroring [`crate::client::HttpClient::expect_success`].
 pub fn expect_success_h2(status: u16) -> Result<(), Error> {
     if !(200..300).contains(&status) {
         return Err(Error::UnexpectedStatus(status));
     }
+    Ok(())
+}
+
+/// Stream-up uplink without awaiting the response head: Chromium h2
+/// handshake, request head (no EOS), full body with EOS, brief connection
+/// poll, then return — the caller drops the connection after the body is on
+/// the wire. Mirrors the reference stream-up upload semantics where the uplink
+/// response head is not promptly flushed (failures surface on the downlink
+/// stream; see [`chromium_h2_uplink_fire_and_forget`]).
+pub async fn chromium_h2_send_uplink_headless<S>(
+    stream: &mut S,
+    request: hyper::http::Request<()>,
+    body: Bytes,
+) -> Result<(), Error>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    h2_send_uplink_headless_with_profile(stream, request, body, None).await
+}
+
+/// Profile-aware variant of [`chromium_h2_send_uplink_headless`] (see
+/// [`h2_exchange_with_profile`]).
+pub async fn h2_send_uplink_headless_with_profile<S>(
+    stream: &mut S,
+    request: hyper::http::Request<()>,
+    body: Bytes,
+    profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+) -> Result<(), Error>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut send_request, mut connection) = h2_builder_for_profile(profile)
+        .handshake(stream)
+        .await
+        .map_err(|_| Error::Transport)?;
+    let (_response_future, mut send_stream) = send_request
+        .send_request(request, false)
+        .map_err(|_| Error::Transport)?;
+    send_stream
+        .send_data(body, true)
+        .map_err(|_| Error::Transport)?;
+    // Give the server a moment to drain the body before the caller drops the
+    // connection (bounded; never blocks the downlink path).
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), &mut connection).await;
     Ok(())
 }
 
@@ -163,7 +358,22 @@ pub async fn chromium_h2_open<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut send_request, connection) = chromium_h2_builder()
+    h2_open_with_profile(stream, request, body_rx, deadline, None).await
+}
+
+/// Profile-aware variant of [`chromium_h2_open`] (see
+/// [`h2_exchange_with_profile`]).
+pub async fn h2_open_with_profile<S>(
+    stream: S,
+    request: hyper::http::Request<()>,
+    body_rx: Option<tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>>,
+    deadline: Duration,
+    profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+) -> Result<(u16, H2Downlink, Option<tokio::task::JoinHandle<()>>), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut send_request, connection) = h2_builder_for_profile(profile)
         .handshake(stream)
         .await
         .map_err(|_| Error::Transport)?;
@@ -220,12 +430,26 @@ where
 pub async fn chromium_h2_uplink_fire_and_forget<S>(
     stream: S,
     request: hyper::http::Request<()>,
-    mut body_rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    body_rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
 ) -> Result<(), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut send_request, connection) = chromium_h2_builder()
+    h2_uplink_fire_and_forget_with_profile(stream, request, body_rx, None).await
+}
+
+/// Profile-aware variant of [`chromium_h2_uplink_fire_and_forget`] (see
+/// [`h2_exchange_with_profile`]).
+pub async fn h2_uplink_fire_and_forget_with_profile<S>(
+    stream: S,
+    request: hyper::http::Request<()>,
+    mut body_rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    profile: Option<&aeris_tls::fingerprints::BrowserProfile>,
+) -> Result<(), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut send_request, connection) = h2_builder_for_profile(profile)
         .handshake(stream)
         .await
         .map_err(|_| Error::Transport)?;
@@ -274,5 +498,40 @@ mod tests {
         assert_eq!(CHROMIUM_STREAM_WINDOW, 6_291_456);
         assert_eq!(CHROMIUM_CONN_WINDOW, 15_728_640);
         assert_eq!(CHROMIUM_MAX_HEADER_LIST_SIZE, 262_144);
+    }
+
+    #[test]
+    fn firefox_settings_constants_match_capture() {
+        // Wire capture 23.12 (headless Firefox 148, holdcapture stand):
+        // SETTINGS id=1 65536, id=2 0, id=4 131072, id=5 16384.
+        assert_eq!(FIREFOX_HEADER_TABLE_SIZE, 65_536);
+        assert_eq!(FIREFOX_MAX_FRAME_SIZE, 131_072);
+        assert_eq!(FIREFOX_STREAM_WINDOW, 16_384);
+    }
+
+    #[test]
+    fn builder_selection_follows_profile() {
+        // Phase B routing: the firefox card gets the captured SETTINGS set,
+        // every other profile and None keep the Chromium set (interim policy).
+        let firefox = aeris_tls::fingerprints::FIREFOX;
+        assert_eq!(
+            h2_builder_for_profile(Some(&firefox))
+                .settings()
+                .initial_window_size(),
+            Some(FIREFOX_STREAM_WINDOW)
+        );
+        assert_eq!(
+            h2_builder_for_profile(Some(&firefox)).initial_target_connection_window_size(),
+            None
+        );
+        assert_eq!(
+            h2_builder_for_profile(Some(&aeris_tls::fingerprints::CHROMIUM))
+                .initial_target_connection_window_size(),
+            Some(CHROMIUM_CONN_WINDOW)
+        );
+        assert_eq!(
+            h2_builder_for_profile(None).initial_target_connection_window_size(),
+            Some(CHROMIUM_CONN_WINDOW)
+        );
     }
 }

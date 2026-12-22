@@ -5,3 +5,5 @@
 .env
 
 third_party/*/.cargo-ok
+
+__pycache__/

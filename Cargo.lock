@@ -24,6 +24,7 @@ dependencies = [
  "aeris-xhttp",
  "aeris-xhttp-transport",
  "base64",
+ "bytes",
  "rcgen",
  "rustls",
  "serde_json",
@@ -39,6 +40,7 @@ dependencies = [
  "aeris-config",
  "aeris-connect",
  "aeris-tls",
+ "aeris-xhttp",
  "serde_json",
  "tokio",
 ]
@@ -65,6 +67,7 @@ dependencies = [
 name = "aeris-reality"
 version = "0.1.0"
 dependencies = [
+ "aeris-tls",
  "aeris-vless",
  "aws-lc-rs",
  "base64",

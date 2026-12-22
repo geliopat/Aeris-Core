@@ -31,6 +31,10 @@ pub struct HttpClientConfig {
     pub server_name: Option<String>,
     /// Request timeout in seconds (None = no timeout).
     pub timeout_secs: Option<u64>,
+    /// Browser fingerprint name (phase B, PARITY §3): selects the per-browser
+    /// h2 SETTINGS set on the Chromium h2 paths. `None` keeps the Chromium
+    /// set (interim policy).
+    pub fingerprint: Option<String>,
 }
 
 impl Default for HttpClientConfig {
@@ -39,6 +43,7 @@ impl Default for HttpClientConfig {
             alpn: vec!["h2".to_string(), "http/1.1".to_string()],
             server_name: None,
             timeout_secs: Some(30),
+            fingerprint: None,
         }
     }
 }
@@ -67,8 +72,23 @@ impl HttpClient {
     /// negotiated by the hyper-rustls builder based on the enabled HTTP
     /// versions (HTTP/1.1 + HTTP/2).
     pub fn new(config: HttpClientConfig) -> Result<Self, Error> {
-        let tls_config = aeris_tls::system_client_config().map_err(|_| Error::TlsHandshake)?;
+        // Phase B: the profile from config drives both the rustls ClientHello
+        // (cipher + extension order) and the h2 SETTINGS set below.
+        let profile = config
+            .fingerprint
+            .as_deref()
+            .and_then(aeris_tls::profile_for_fingerprint);
+        let tls_config = aeris_tls::system_client_config_with_profile(profile)
+            .map_err(|_| Error::TlsHandshake)?;
         Self::with_tls_config(config, tls_config)
+    }
+
+    /// Resolve the config fingerprint name to a registry card (phase B).
+    fn resolved_profile(&self) -> Option<&'static aeris_tls::fingerprints::BrowserProfile> {
+        self.config
+            .fingerprint
+            .as_deref()
+            .and_then(aeris_tls::profile_for_fingerprint)
     }
 
     /// Create a new HTTP client with a custom TLS config (for testing with
@@ -187,13 +207,15 @@ impl HttpClient {
         min_bytes: usize,
         deadline: Duration,
     ) -> Result<Vec<u8>, Error> {
-        use crate::h2_chromium::{chromium_h2_exchange, prepared_body};
+        use crate::h2_chromium::{h2_exchange_with_profile, prepared_body};
 
+        let profile = self.resolved_profile();
         let request = build_h2_request(prepared, target)?;
         let body = prepared_body(prepared)?;
         let tls_stream = self.connect_tls(target).await?;
         let (status, buf) =
-            chromium_h2_exchange(tls_stream, request, body, min_bytes, deadline).await?;
+            h2_exchange_with_profile(tls_stream, request, body, min_bytes, deadline, profile)
+                .await?;
         debug_assert_eq!(status, 200); // exchange rejects non-success already
         Ok(buf)
     }
@@ -224,9 +246,17 @@ impl HttpClient {
         ),
         Error,
     > {
+        let profile = self.resolved_profile();
         let request = build_h2_request(prepared, target)?;
         let tls_stream = self.connect_tls(target).await?;
-        crate::h2_chromium::chromium_h2_open(tls_stream, request, Some(body_rx), deadline).await
+        crate::h2_chromium::h2_open_with_profile(
+            tls_stream,
+            request,
+            Some(body_rx),
+            deadline,
+            profile,
+        )
+        .await
     }
 
     /// Stream-up over the Chromium h2 path (D-35 slice 2c): downlink GET
@@ -242,11 +272,13 @@ impl HttpClient {
         body_rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
         deadline: Duration,
     ) -> Result<crate::stream::StreamUpSessionH2, Error> {
-        // 1. Downlink GET (no body), status-checked via chromium_h2_open.
+        // 1. Downlink GET (no body), status-checked via h2_open_with_profile.
+        let profile = self.resolved_profile();
         let get_req = build_h2_request(downlink_prepared, target)?;
         let get_stream = self.connect_tls(target).await?;
         let (_, downlink, _no_uplink) =
-            crate::h2_chromium::chromium_h2_open(get_stream, get_req, None, deadline).await?;
+            crate::h2_chromium::h2_open_with_profile(get_stream, get_req, None, deadline, profile)
+                .await?;
 
         // 2. Uplink POST fire-and-forget on a fresh connection.
         let up_req = build_h2_request(uplink_prepared, target)?;
@@ -255,9 +287,10 @@ impl HttpClient {
         let target_owned = target.clone();
         let handle = tokio::spawn(async move {
             if let Ok(stream) = connect_tls(&tls, sni.as_deref(), &target_owned).await {
-                let _ =
-                    crate::h2_chromium::chromium_h2_uplink_fire_and_forget(stream, up_req, body_rx)
-                        .await;
+                let _ = crate::h2_chromium::h2_uplink_fire_and_forget_with_profile(
+                    stream, up_req, body_rx, profile,
+                )
+                .await;
             }
         });
         Ok(crate::stream::StreamUpSessionH2::new(

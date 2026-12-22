@@ -27,6 +27,13 @@ serde_json = "=1.0.157"
 # TLS client config is supplied by the caller (aeris-tls system store in prod,
 # a test root in interop); rustls types are referenced for the signature.
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+# Fingerprint registry (D-35): from_proxy_json fail-closed validates
+# `client-fingerprint` names against the reference registry and the connect
+# layer resolves profiles through it. No new crypto — aeris-tls is audited.
+aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
+# Body buffer for the XHTTP-over-REALITY exchange (same pin as the workspace
+# lock via aeris-xhttp-transport; no new dependency surface).
+bytes = "=1.12.2"
 # DNS resolution of the node server address (aeris-transport is DNS-policy-free
 # by design, so the connect layer resolves the explicit address here).
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "time"] }
@@ -38,8 +45,8 @@ tokio = { version = "=1.54.1", default-features = false, features = ["io-util", 
 # aeris-config's own decoder (serde_saphyr), keeping parser parity.
 aeris-config = { version = "=0.1.0", path = "../aeris-config" }
 # Chromium ClientHello preset constants (D-35/D-33): interop tests apply the
-# same preset the production path uses, so the gate exercises real bytes.
-aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
+# same preset the production path uses, so the gate exercises real bytes
+# (aeris-tls is a regular dependency above — no separate dev pin needed).
 rcgen = "=0.14.12"
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 # REALITY interop: X25519 key derivation for the server fixture + base64url

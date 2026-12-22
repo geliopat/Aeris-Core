@@ -88,7 +88,13 @@ fn run_connect(
         }
     };
 
-    let tls = match aeris_tls::system_client_config() {
+    // Phase B: per-browser fingerprint profile drives the rustls ClientHello
+    // (cipher + extension order); unmapped/None keeps the Chromium default.
+    let profile = spec
+        .fingerprint
+        .as_deref()
+        .and_then(aeris_tls::profile_for_fingerprint);
+    let tls = match aeris_tls::system_client_config_with_profile(profile) {
         Ok(config) => std::sync::Arc::new(config),
         Err(error) => {
             eprintln!("system TLS config unavailable: {error}");
@@ -110,34 +116,92 @@ fn run_connect(
             return ExitCode::from(1);
         }
     };
-    // REALITY nodes use the aeris-reality stack (torajs-tls record hook,
-    // D-33); plain nodes use the audited rustls path via aeris-tls.
-    let outcome: Result<Result<(), aeris_connect::ConnectError>, _> = if spec.reality.is_some() {
-        runtime.block_on(async {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            tokio::time::timeout(
-                std::time::Duration::from_secs(31),
-                aeris_connect::connect_reality(&spec, b"", deadline),
-            )
-            .await
-            .map(|res| res.map(|_downlink| ()))
-        })
-    } else {
-        runtime.block_on(async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                aeris_connect::connect_node(&spec, &transport, tls),
-            )
-            .await
-            .map(|res| res.map(|_session| ()))
-        })
-    };
+    // Node config drives the connect parameters (never hardcoded defaults):
+    // the node's own `xhttp-opts` (mode/path) are passed through as-is.
+    let xhttp_options = aeris_connect::xhttp_options_from_proxy(proxy_value);
+
+    // Node dispatch by shape (fail-closed inside each path):
+    // - XHTTP + REALITY → the REALITY record layer; the node's explicit
+    //   `mode` decides the pipe topology (reference semantics: `auto` +
+    //   REALITY resolves to stream-one, explicit `stream-up` uses the
+    //   split GET/POST topology over two REALITY connections);
+    // - XHTTP without REALITY → packet-up over TLS (Chromium h2 path);
+    // - REALITY (TCP) → aeris-reality stack (torajs-tls record hook, D-33);
+    // - plain → audited rustls path via aeris-tls.
+    let outcome: Result<Result<(), aeris_connect::ConnectError>, _> =
+        if spec.network == aeris_connect::NodeNetwork::XHttp && spec.reality.is_some() {
+            runtime.block_on(async {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                let mode = aeris_xhttp::mode::effective_mode(&xhttp_options.mode, true, false)
+                    .map_err(aeris_connect::ConnectError::XHttp);
+                match mode {
+                    Ok(aeris_xhttp::mode::Mode::StreamUp) => tokio::time::timeout(
+                        std::time::Duration::from_secs(31),
+                        aeris_connect::connect_xhttp_reality_stream_up(
+                            &spec,
+                            &xhttp_options,
+                            b"",
+                            deadline,
+                        ),
+                    )
+                    .await
+                    .map(|res| res.map(|_downlink| ())),
+                    Ok(aeris_xhttp::mode::Mode::PacketUp) => tokio::time::timeout(
+                        std::time::Duration::from_secs(31),
+                        aeris_connect::connect_xhttp_reality_packet_up(
+                            &spec,
+                            &xhttp_options,
+                            b"",
+                            deadline,
+                        ),
+                    )
+                    .await
+                    .map(|res| res.map(|_downlink| ())),
+                    Ok(_) => tokio::time::timeout(
+                        std::time::Duration::from_secs(31),
+                        aeris_connect::connect_xhttp_reality(&spec, &xhttp_options, b"", deadline),
+                    )
+                    .await
+                    .map(|res| res.map(|_downlink| ())),
+                    Err(err) => Ok(Err(err)),
+                }
+            })
+        } else if spec.network == aeris_connect::NodeNetwork::XHttp {
+            runtime.block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    aeris_connect::connect_xhttp(&spec, tls, &xhttp_options, b""),
+                )
+                .await
+                .map(|res| res.map(|_downlink| ()))
+            })
+        } else if spec.reality.is_some() {
+            runtime.block_on(async {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(31),
+                    aeris_connect::connect_reality(&spec, b"", deadline),
+                )
+                .await
+                .map(|res| res.map(|_downlink| ()))
+            })
+        } else {
+            runtime.block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    aeris_connect::connect_node(&spec, &transport, tls),
+                )
+                .await
+                .map(|res| res.map(|_session| ()))
+            })
+        };
     match outcome {
         Ok(Ok(())) => {
-            let transport_label = if spec.reality.is_some() {
-                "VLESS-over-REALITY"
-            } else {
-                "VLESS-over-TCP"
+            let transport_label = match (spec.network, spec.reality.is_some()) {
+                (aeris_connect::NodeNetwork::XHttp, true) => "VLESS-over-XHTTP+REALITY",
+                (aeris_connect::NodeNetwork::XHttp, false) => "VLESS-over-XHTTP",
+                (_, true) => "VLESS-over-REALITY",
+                (_, false) => "VLESS-over-TCP",
             };
             println!("Connected to proxy '{proxy_str}' ({transport_label}).");
             ExitCode::SUCCESS
