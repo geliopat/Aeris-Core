@@ -2,8 +2,8 @@
   {
     "repository": "XTLS/Xray-core",
     "ref": "main",
-    "baseline": "900fb489636b89cb83a7f95c2793b08757f2b0bb",
-    "previous_baseline": "7f6bd90135b28f6c765972061e725da09dbf5582",
+    "baseline": "f964526e3d8c14b9b9195a4a372b97a9802c6e75",
+    "previous_baseline": "900fb489636b89cb83a7f95c2793b08757f2b0bb",
     "interval_hours": 6,
     "purpose": "XHTTP, XUDP, REALITY, Vision",
     "license_metadata": "MPL-2.0"

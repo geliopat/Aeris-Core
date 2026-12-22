@@ -4,7 +4,7 @@ Baseline обновлён 2026-12-21 до текущего HEAD отслежив
 
 | Репозиторий | Ревизия | Интервал |
 |---|---|---|
-| [Xray-core](https://github.com/XTLS/Xray-core/tree/900fb489636b89cb83a7f95c2793b08757f2b0bb) | 900fb489636b89cb83a7f95c2793b08757f2b0bb | 6h |
+| [Xray-core](https://github.com/XTLS/Xray-core/tree/f964526e3d8c14b9b9195a4a372b97a9802c6e75) | f964526e3d8c14b9b9195a4a372b97a9802c6e75 | 6h |
 | [FlClashX](https://github.com/pluralplay/FlClashX/tree/64d0ef0b758f6b466478cd9b38611c569b483133) | 64d0ef0b758f6b466478cd9b38611c569b483133 | 24h |
 | [MIPS](https://github.com/MetaCubeX/mipstack/tree/9a80a07eaeb9404d5bf416288e989ba7f947c899) | 9a80a07eaeb9404d5bf416288e989ba7f947c899 | 24h |
 | [Zapret2](https://github.com/bol-van/zapret2/tree/b2be05b5b98474181af719c6b1bffb2fabe987ae) | b2be05b5b98474181af719c6b1bffb2fabe987ae | 6h |
@@ -66,6 +66,18 @@ Remnawave: точную ревизию API/формата HWID и response rules
 XHTTP и DPI сохраняют шестичасовой приоритет. Новые кандидаты наблюдаются существующим monitor workflow каждые 24 часа. Исходные интервалы и закреплённые ревизии сохранены. Отчёт отдельно показывает наблюдаемый HEAD, исследованный SHA и baseline или утверждённый SHA реализации. Для регистрации достаточно проверенной ветки. Начальные SHA новых веток записаны по Git refs от 2026-11-28 в `observed_sha`, без переноса в `researched_sha` или `approved_implementation_sha`. Каждый текущий HEAD остаётся в отчёте запуска. Метаданные заголовков коммитов дают направления анализа, а доказанное изменение функций, безопасности, протокола, совместимости, Windows, производительности, архитектуры или зависимостей требует профильного ревью. При переносе фиксировать diff, лицензию, происхождение, совместимость и тесты. Перед сменой baseline получить разрешение владельца; постоянное разрешение на плановое обновление до текущего HEAD зафиксировано в [D-29](DECISIONS.md#d-29--непрерывное-обновление-upstream-baseline) (2026-12-21). Nightly возможен после действующих проверок. Не сливать автоматически чужой код или считать Rust-порт идентичным без тестов. Подписанные ресурсы допускают отдельное автоматическое обновление после проверки совместимости и прав распространения.
 
 ## Журнал обновлений baseline
+
+### Xray-core `900fb48` → `f964526` (2026-12-22, D-29)
+
+Плановое обновление до текущего HEAD по постоянному разрешению D-29 (перед подпунктом 5.3 — REALITY/uTLS этапа 5). Дельта: 3 коммита, 5 файлов:
+
+- **`f964526`** — XDNS finalmask: закрытие h2-соединения DoH-резолвера вместе с резолвером (#7717; `transport/internet/finalmask/xdns/resolver_doh.go`). Транспортный фикс; не зона PROTO-01.
+- **`765ab5aa`** — MASQUE outbound: повтор при транзитных ошибках диала в `Client.establish()` (#7705; `proxy/masque/client.go + client_test.go`). MASQUE — не утверждённый протокол этапа 5.
+- **`0a6b25fb`** — TUN inbound: дроп пакетов в multicast и limited broadcast (#7618; `proxy/tun/stack.go + stack_test.go`). TUN — этап 7+.
+
+Файлы `transport/internet/splithttp/` (XHTTP), `proxy/vless/`, `transport/internet/reality/` в дельте отсутствуют — wire-формат XHTTP, VLESS-семантика и interop-векторы не затрагиваются. REALITY-исследование (следующий подпункт) начинается на этом baseline.
+
+Лицензия Xray-core — MPL-2.0 (без изменений). Код эталона не переносится (чистая комната, D-29).
 
 ### Xray-core `7f6bd90` → `900fb48` (2026-12-21, D-29)
 
