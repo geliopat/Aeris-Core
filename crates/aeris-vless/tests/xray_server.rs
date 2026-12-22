@@ -224,6 +224,7 @@ async fn vless_over_tls_against_real_xray_server() {
         },
         tls: tls_config,
         server_name: ServerName::try_from("localhost").unwrap(),
+        vision: false,
     };
 
     // Timeouts fail the test cleanly if the protocol interaction regresses

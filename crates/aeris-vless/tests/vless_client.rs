@@ -167,6 +167,7 @@ async fn vless_over_tls_handshake_and_echo() {
         },
         tls: tls_config,
         server_name: ServerName::try_from("localhost").unwrap(),
+        vision: false,
     };
 
     // Timeouts keep a client regression (e.g. eager response parsing would
@@ -270,6 +271,7 @@ async fn vless_over_tls_response_batched_with_first_data() {
         },
         tls: tls_config,
         server_name: ServerName::try_from("localhost").unwrap(),
+        vision: false,
     };
 
     // connect() must return without any response: the server is still waiting
@@ -401,6 +403,7 @@ async fn vless_udp_session_datagram_roundtrip() {
         },
         tls: tls_config,
         server_name: ServerName::try_from("localhost").unwrap(),
+        vision: false,
     };
 
     // connect_udp must return without any response: the server is still

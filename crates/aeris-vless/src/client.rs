@@ -45,6 +45,12 @@ pub struct VlessClientConfig {
     pub tls: Arc<ClientConfig>,
     /// SNI / certificate-verification server name for the TLS handshake.
     pub server_name: ServerName<'static>,
+    /// Vision flow (`xtls-rprx-vision`, PROTO-01 stage 5): when `true`, the
+    /// request carries the Vision addons flow and the uplink payload is
+    /// Vision-framed (`crate::vision`); the downlink is unpadded the same
+    /// way. The outer TLS must be TLS 1.3 for Vision to be meaningful (the
+    /// reference client requires it); the caller enforces that.
+    pub vision: bool,
 }
 
 /// An established VLESS session: TLS is up and the VLESS request header has
@@ -67,6 +73,19 @@ pub struct VlessSession<S> {
     /// would deadlock against a real server whenever the caller has not sent
     /// any data yet.
     response_pending: bool,
+    /// Vision state (PROTO-01 stage 5): `Some` when the session negotiated
+    /// `xtls-rprx-vision`. `unpadder` strips downlink frames; `uplink_framed`
+    /// flips after the first (End-command) uplink frame — the reference
+    /// receiver switches to raw passthrough after an End block.
+    vision: Option<VisionState>,
+}
+
+struct VisionState {
+    account_id: [u8; 16],
+    unpadder: crate::vision::VisionUnpadder,
+    uplink_framed: bool,
+    /// Plain bytes produced by the unpadder but not yet copied out by `read`.
+    pending_plain: Vec<u8>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> VlessSession<S> {
@@ -77,17 +96,60 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessSession<S> {
     /// before returning application data; the response header is never
     /// surfaced to the caller.
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        // The VLESS response header is written raw by the reference inbound
+        // (`proxy/vless/inbound/inbound.go` `EncodeResponseHeader` on the
+        // bare `bufferWriter`); Vision framing covers only the body blocks.
+        // So the header is consumed raw in both modes.
         if self.response_pending {
             read_response_header(&mut self.tls).await?;
             self.response_pending = false;
         }
-        self.tls.read(buf).await.map_err(Error::from)
+        match self.vision.as_mut() {
+            None => self.tls.read(buf).await.map_err(Error::from),
+            Some(state) => {
+                if state.pending_plain.is_empty() {
+                    // Read one raw chunk, strip Vision frames from it.
+                    let mut raw = vec![0u8; buf.len().max(256)];
+                    let n = self.tls.read(&mut raw).await.map_err(Error::from)?;
+                    if n == 0 {
+                        return Ok(0); // EOF
+                    }
+                    state.unpadder.feed(&raw[..n], &mut state.pending_plain)?;
+                }
+                let take = state.pending_plain.len().min(buf.len());
+                buf[..take].copy_from_slice(&state.pending_plain[..take]);
+                state.pending_plain.drain(..take);
+                Ok(take)
+            }
+        }
     }
 
     /// Write one partial write of application data; the caller advances by the
     /// returned byte count.
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        self.tls.write(buf).await.map_err(Error::from)
+        match self.vision.as_mut() {
+            None => self.tls.write(buf).await.map_err(Error::from),
+            Some(state) => {
+                if state.uplink_framed {
+                    // Reference receiver switched to raw passthrough after
+                    // the End block; everything after it is raw bytes.
+                    return self.tls.write(buf).await.map_err(Error::from);
+                }
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let frame = crate::vision::frame_uplink(
+                    &state.account_id,
+                    true, // first (and only) uplink block carries the UUID
+                    crate::vision::VisionCommand::End,
+                    buf,
+                    &random_padding()?,
+                )?;
+                self.tls.write_all(&frame).await.map_err(Error::from)?;
+                state.uplink_framed = true;
+                Ok(buf.len())
+            }
+        }
     }
 
     /// Half-close the write side of the session.
@@ -120,7 +182,14 @@ where
     response_bytes.push(version[0]);
     response_bytes.push(addons_len[0]);
     response_bytes.extend_from_slice(&addons_buf);
-    let (_response, _consumed) = decode_response_header(&response_bytes, 0)?;
+    validate_response_header(&response_bytes)
+}
+
+/// Validate a complete response header byte slice via the codec (version +
+/// addons). Shared by the raw TLS read path and the Vision unpadded stream
+/// path, where the header arrives inside the first unpadded frame.
+fn validate_response_header(bytes: &[u8]) -> Result<()> {
+    let (_response, _consumed) = decode_response_header(bytes, 0)?;
     Ok(())
 }
 
@@ -210,10 +279,14 @@ where
         .map_err(|err| Error::protocol(format!("tls handshake failed: {err}")))?;
 
     // Build and send the VLESS request header (TCP command to the target).
+    let mut addons = crate::Addons::default();
+    if config.vision {
+        addons.flow = crate::Addons::XRV_FLOW.to_owned();
+    }
     let request = RequestHeader {
         command: Command::Tcp,
         address: Some(config.target.address.clone()),
-        addons: crate::Addons::default(),
+        addons,
     };
     let mut header = Vec::new();
     encode_request_header(
@@ -224,10 +297,33 @@ where
     )?;
     tls.write_all(&header).await.map_err(Error::from)?;
 
+    let vision = config.vision.then(|| VisionState {
+        account_id: config.account_id,
+        unpadder: crate::vision::VisionUnpadder::new(config.account_id),
+        uplink_framed: false,
+        pending_plain: Vec::new(),
+    });
+
     Ok(VlessSession {
         tls,
         response_pending: true,
+        vision,
     })
+}
+
+/// Random Vision padding of uniform length 0..=255 bytes (parity with the
+/// reference `testseed[3] = 256` bound in `proxy/proxy.go` `XtlsPadding`).
+/// Fail-closed on CSPRNG failure.
+fn random_padding() -> Result<Vec<u8>> {
+    let mut len_byte = [0u8; 1];
+    aws_lc_rs::rand::fill(&mut len_byte)
+        .map_err(|_| Error::protocol("vision: CSPRNG failure generating padding length"))?;
+    let mut padding = vec![0u8; usize::from(len_byte[0])];
+    if !padding.is_empty() {
+        aws_lc_rs::rand::fill(&mut padding)
+            .map_err(|_| Error::protocol("vision: CSPRNG failure generating padding"))?;
+    }
+    Ok(padding)
 }
 
 /// Perform the VLESS-over-TLS handshake over `stream` and return an

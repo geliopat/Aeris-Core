@@ -118,6 +118,12 @@ Write-Host "`n=== aeris-connect VLESS over REALITY full-path interop ===" -Foreg
 cargo test -p aeris-connect --test reality_interop -- --nocapture
 $connectRealityExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit"
+# 4j. VLESS Vision flow (xtls-rprx-vision): proxy JSON with flow ->
+#     connect_node with Vision framing -> real Xray VisionReader/Writer.
+Write-Host "`n=== aeris-connect VLESS Vision flow interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test vision_interop -- --nocapture
+$visionExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit"
 exit $exit

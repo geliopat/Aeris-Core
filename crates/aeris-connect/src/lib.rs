@@ -71,6 +71,9 @@ pub struct NodeSpec {
     pub server_name: Option<String>,
     /// REALITY credentials; `None` means plain VLESS-over-TLS.
     pub reality: Option<RealityOpts>,
+    /// Vision flow (`xtls-rprx-vision`, PROTO-01 stage 5). Requires outer
+    /// TLS 1.3; the framing is applied by the VLESS client layer.
+    pub vision: bool,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -161,10 +164,16 @@ impl NodeSpec {
         {
             return Err(ConnectError::Unsupported("network"));
         }
+        // Vision flow: supported on this slice (PROTO-01 stage 5) via
+        // aeris-vless Vision framing; anything else fails closed.
+        let mut vision = false;
         if let Some(flow) = obj.get("flow").and_then(serde_json::Value::as_str)
             && !flow.is_empty()
         {
-            return Err(ConnectError::Unsupported("flow (Vision)"));
+            if flow != aeris_vless::Addons::XRV_FLOW {
+                return Err(ConnectError::Unsupported("flow (Vision)"));
+            }
+            vision = true;
         }
         if obj.get("reality-opts").is_some() {
             // REALITY is supported on this slice: parse the credentials.
@@ -209,6 +218,7 @@ impl NodeSpec {
             port,
             server_name,
             reality,
+            vision,
             target,
         })
     }
@@ -305,6 +315,7 @@ pub async fn connect_node(
                 },
                 tls: Arc::clone(&tls),
                 server_name: server_name.clone(),
+                vision: spec.vision,
             },
         )
         .await
@@ -556,6 +567,7 @@ mod tests {
             port: 443,
             server_name: None,
             reality: None,
+            vision: false,
             target: TargetSpec {
                 host: "127.0.0.1".to_owned(),
                 port: 80,
@@ -672,14 +684,22 @@ mod tests {
             NodeSpec::from_proxy_json(&ws, target()),
             Err(ConnectError::Unsupported(_))
         ));
-        // Vision flow unsupported.
+        // Vision flow: xtls-rprx-vision теперь поддерживается (этап 5).
         let mut vision = minimal_vless();
         vision
             .as_object_mut()
             .unwrap()
             .insert("flow".into(), serde_json::json!("xtls-rprx-vision"));
+        let spec = NodeSpec::from_proxy_json(&vision, target()).expect("vision flow parse");
+        assert!(spec.vision);
+        // Неизвестный flow — fail-closed.
+        let mut bad_flow = minimal_vless();
+        bad_flow
+            .as_object_mut()
+            .unwrap()
+            .insert("flow".into(), serde_json::json!("xtls-rprx-bogus"));
         assert!(matches!(
-            NodeSpec::from_proxy_json(&vision, target()),
+            NodeSpec::from_proxy_json(&bad_flow, target()),
             Err(ConnectError::Unsupported(_))
         ));
         // REALITY-опции теперь поддерживаются: валидный блок парсится.

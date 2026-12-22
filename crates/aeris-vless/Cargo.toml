@@ -18,6 +18,9 @@ prost = "=0.14.6"
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
+# Vision padding entropy (PROTO-01, stage 5): CSPRNG for the random padding
+# block. Same pin/backend as aeris-tls/aeris-reality (D-30: aws-lc-rs only).
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
 
 [dev-dependencies]
 # Test-only: derive UUID account IDs and build reference vectors. Not a runtime

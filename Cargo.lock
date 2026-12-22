@@ -106,6 +106,7 @@ name = "aeris-vless"
 version = "0.1.0"
 dependencies = [
  "aeris-transport",
+ "aws-lc-rs",
  "prost",
  "rcgen",
  "rustls",

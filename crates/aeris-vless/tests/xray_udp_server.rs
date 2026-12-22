@@ -218,6 +218,7 @@ async fn vless_udp_against_real_xray_server() {
         },
         tls: tls_config,
         server_name: ServerName::try_from("localhost").unwrap(),
+        vision: false,
     };
 
     // connect_udp sends the request header but reads no response (the server
