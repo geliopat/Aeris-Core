@@ -325,3 +325,58 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   23.12: 6/6 семейств PASS полным путём config→connect против рабочего
   прода владельца** (mw.sweetyyoba.com, xhttp+reality stream-one);
   fmt/clippy -D warnings/workspace-тесты/deny/check_docs — зелёные.
+
+## Срез 2026-12-23 (фаза C: рандом-пул + пер-коннектный шейфл)
+
+- Реестр: `pool_weight` на карточках (веса Mihomo chrome 6 / safari 3 /
+  firefox 1; synthetic-формы без веса эталона — вне пула), `POOL`,
+  `pool_pick_weighted` (детерминированное ядро под тесты границ),
+  `resolve_for_connection` (имена `random`/`randomized*` → взвешенный
+  CSPRNG-выбор карты из пула; фиксированные имена — детерминированный
+  резолв без шейфла; CSPRNG-fallback → детерминированная карта, D-35
+  имитация остаётся включённой).
+- Шейфл порядка расширений: `system_client_config_with_profile_and_shuffle`
+  (Fisher-Yates на aws-lc-rs CSPRNG) — применяется только к Chromium-карте
+  (факт захвата 23.12: Chromium рандомизирует порядок на каждый коннект;
+  Firefox-порядок стабилен — не шейфлится). GREASE raw-bytes остаётся
+  открытым разрывом (решение владельца).
+- Проводка: `aeris-core` CLI, `HttpClient` (единый резолв на коннект →
+  профильный ClientHello + профильный h2 SETTINGS), inline-обмены и
+  REALITY-handshake в `aeris-connect`/`aeris-reality` — через
+  `resolve_for_connection`.
+- Доказательства: юнит-тесты весов/границ пула/согласованности шейфл-флага
+  (200 CSPRNG-выборок, диверсити-проверка) 17/17 в `aeris-tls`;
+  интероп-матрица 7/7 включая `randomized` против реального Xray
+  `cb0b20e`; полный харнесс 13/13 exit 0; fmt/clippy -D warnings —
+  зелёные.
+- Ветка `p1-phase-c-fingerprint-pool` (поверх фазы B, PR #36).
+
+## 23.12 2026 — Фаза C: GREASE-срез (закрыт)
+
+- Форма по захвату 23.12 (парсеры `%TEMP%\opencode\parse_ch*.py`):
+  Chromium — 2 GREASE-плейсхолдера в расшиниях (лид `len=0`, трейл
+  `len=1` + байт payload), GREASE-шифр ПЕРВЫМ в списке шифров,
+  GREASE-группа ПЕРВОЙ в supported_groups; Firefox — без GREASE;
+  синтетика — без GREASE. Все значения — из пула `0x0a0a + i*0x1010`.
+- Форк rustls: `ClientConfig.browser_grease` (дефолт false); GREASE-поля
+  `ClientExtensions` (`grease_front_type`/`grease_back_type`/
+  `grease_back_payload`) + вставка в `encode`; в `client/hs.rs` —
+  инъекция `CipherSuite::Unknown`/`NamedGroup::Unknown` первыми (типобезопасно,
+  через `Unknown(u16)`-варианты enum-ов); значения из пула через CSPRNG
+  провайдера, при сбое CSPRNG — без GREASE (документированный
+  capture-faithful fallback).
+- `aeris-tls`: поле `BrowserProfile.grease` (только CHROMIUM=true),
+  проводка в `system_client_config_with_profile_and_shuffle`.
+- Доказательства: форк 261/261 (юниты фрейминга и wire-порядка
+  `0xbaba`/`0xdada` первыми); e2e `connect_with_grease_client_hello_against_real_xray` —
+  реальный Xray 26.12.22 принимает полный GREASE-формат на rustls-пути
+  (секция `tcp_tls_interop` 3/3); матрица 7/7; полный харнесс 13/13
+  exit 0; fmt/clippy -D warnings/workspace-тесты — зелёные (известный
+  не-регресс: 2 IPv6 `::1`-теста `aeris-transport` — системная WFP-блокировка).
+- Открытые подпункты после среза: GREASE в key_share (в захватах 23.12
+  не зафиксирован — не вводим без захвата); ~~прод-смок GREASE-формы~~ —
+  **выполнен 23.12: 6/6 PASS** (`prod_fingerprint_smoke.py` → `mw.sweetyyoba.com`,
+  xhttp+reality stream-one; chrome/edge резолвятся в CHROMIUM-карточку с
+  полным GREASE-форматом). Коммит `6bfb2a9` в `p1-phase-c-fingerprint-pool`
+  (PR #37). Правило D-37 зафиксировано (прод-тест после каждого
+  транспортно-значимого среза).

@@ -457,6 +457,76 @@ fn client_extensions_ordering() {
     }
 }
 
+/// Aeris phase-C GREASE slice (capture 23.12): when the grease slots are
+/// set, the encoded extension list must carry a leading empty GREASE
+/// extension and a trailing 1-byte-payload GREASE extension, framing the
+/// real entries (capture shape: leading len=0, trailing len=1).
+#[test]
+fn grease_extensions_frame_the_extension_list() {
+    let mut exts = ClientExtensions {
+        extended_master_secret_request: Some(()),
+        ..Default::default()
+    };
+    exts.grease_front_type = Some(0x6a6a);
+    exts.grease_back_type = Some(0x2a2a);
+    exts.grease_back_payload = 0xa5;
+
+    let enc = exts.get_encoding();
+    // The block starts with a u16 total length, then entries. Leading
+    // GREASE entry: type 0x6a6a, length 0.
+    assert_eq!(&enc[2..6], &[0x6a, 0x6a, 0x00, 0x00]);
+    // Trailing GREASE entry: type 0x2a2a, length 1, payload byte last.
+    let tail = &enc[enc.len() - 5..];
+    assert_eq!(tail, &[0x2a, 0x2a, 0x00, 0x01, 0xa5]);
+    // The length prefix accounts for the GREASE bytes (self-consistent).
+    let total = u16::from_be_bytes([enc[0], enc[1]]) as usize;
+    assert_eq!(total + 2, enc.len());
+}
+
+/// Aeris phase-C GREASE slice (capture 23.12): a GREASE cipher suite must
+/// encode FIRST in the cipher list and a GREASE named group FIRST inside
+/// supported_groups (capture shape: Chrome 0xbaba/0xdada, Edge 0xfafa/0x7a7a
+/// — all drawn from the 0x0a0a..0xfafa pool). Unknown enum values must
+/// round-trip verbatim on the wire.
+#[test]
+fn grease_cipher_and_group_encode_first_on_wire() {
+    // Cipher list: GREASE first, then a real suite.
+    let suites = vec![
+        CipherSuite::Unknown(0xbaba),
+        CipherSuite::TLS13_AES_128_GCM_SHA256,
+    ];
+    let enc = suites.get_encoding();
+    assert_eq!(enc.len(), 2 + 2 * suites.len());
+    // RFC 8446: the cipher-suites vector length is a BYTE length.
+    assert_eq!(u16::from_be_bytes([enc[0], enc[1]]), 4);
+    assert_eq!(&enc[2..4], &[0xba, 0xba], "GREASE cipher must be first");
+    assert_eq!(&enc[4..6], &[0x13, 0x01], "real suite follows");
+
+    // supported_groups extension: GREASE group first in the list body.
+    let exts = ClientExtensions {
+        named_groups: Some(vec![NamedGroup::Unknown(0xdada), NamedGroup::X25519]),
+        ..Default::default()
+    };
+    let enc = exts.get_encoding();
+    let total = u16::from_be_bytes([enc[0], enc[1]]) as usize;
+    let mut off = 2;
+    let mut found = false;
+    while off + 4 <= 2 + total {
+        let ty = u16::from_be_bytes([enc[off], enc[off + 1]]);
+        let len = u16::from_be_bytes([enc[off + 2], enc[off + 3]]) as usize;
+        if ty == u16::from(ExtensionType::EllipticCurves) {
+            let body = &enc[off + 4..off + 4 + len];
+            // supported_groups list length is a byte length (RFC 8446).
+            assert_eq!(u16::from_be_bytes([body[0], body[1]]), 4);
+            assert_eq!(&body[2..4], &[0xda, 0xda], "GREASE group must be first");
+            assert_eq!(&body[4..6], &[0x00, 0x1d], "X25519 follows");
+            found = true;
+        }
+        off += 4 + len;
+    }
+    assert!(found, "supported_groups extension must be present");
+}
+
 /// Aeris fork patch (D-33/D-35): `forced_extension_order` must win over
 /// order-seed randomization for the order-insensitive portion of the
 /// ClientHello extension list, and the result must be seed-independent.

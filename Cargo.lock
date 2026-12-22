@@ -91,6 +91,7 @@ dependencies = [
 name = "aeris-tls"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "rcgen",
  "rustls",
  "rustls-native-certs",

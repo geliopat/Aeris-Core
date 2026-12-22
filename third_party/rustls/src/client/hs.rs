@@ -27,7 +27,7 @@ use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
 use crate::hash_hs::HandshakeHashBuffer;
 use crate::log::{debug, trace};
 use crate::msgs::base::Payload;
-use crate::msgs::enums::{Compression, ExtensionType};
+use crate::msgs::enums::{Compression, ExtensionType, NamedGroup};
 use crate::msgs::handshake::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
     ClientSessionTicket, ClientTicketRequest, EncryptedClientHello, HandshakeMessagePayload,
@@ -354,6 +354,26 @@ fn emit_client_hello_for_retry(
     // Aeris browser-preset fork patch (D-33/D-35): forced extension order.
     exts.forced_extension_order = config.browser_extension_order.clone();
 
+    // Aeris phase-C GREASE slice (capture 23.12): Chromium-family profiles
+    // carry two GREASE placeholders — leading empty, trailing with a 1-byte
+    // payload — plus a GREASE cipher suite FIRST in the cipher list and a
+    // GREASE named group FIRST in supported_groups. All values drawn from
+    // the 0x0a0a..0xfafa pool (0x0a0a + i*0x1010) via the provider CSPRNG;
+    // on CSPRNG failure no GREASE is emitted (capture-faithful fallback,
+    // documented).
+    let mut grease_cipher: Option<u16> = None;
+    let mut grease_group: Option<u16> = None;
+    if config.browser_grease {
+        let mut rnd = [0u8; 4];
+        if config.provider.secure_random.fill(&mut rnd).is_ok() {
+            exts.grease_front_type = Some(0x0a0a + (u16::from(rnd[0]) % 16) * 0x1010);
+            exts.grease_back_type = Some(0x0a0a + (u16::from(rnd[1]) % 16) * 0x1010);
+            exts.grease_back_payload = rnd[0] ^ rnd[1];
+            grease_cipher = Some(0x0a0a + (u16::from(rnd[2]) % 16) * 0x1010);
+            grease_group = Some(0x0a0a + (u16::from(rnd[3]) % 16) * 0x1010);
+        }
+    }
+
     let mut cipher_suites: Vec<_> = config
         .provider
         .cipher_suites
@@ -363,6 +383,19 @@ fn emit_client_hello_for_retry(
             false => None,
         })
         .collect();
+
+    // Capture 23.12: GREASE cipher suite is the FIRST entry of the cipher
+    // list (Chrome 0xbaba / Edge 0xfafa shapes). Unknown suites are ignored
+    // by conforming servers; the provider never selects them.
+    if let Some(suite) = grease_cipher {
+        cipher_suites.insert(0, CipherSuite::Unknown(suite));
+    }
+
+    // Capture 23.12: GREASE named group is the FIRST entry of
+    // supported_groups (Chrome 0xdada / Edge 0x7a7a shapes).
+    if let (Some(group), Some(groups)) = (grease_group, exts.named_groups.as_mut()) {
+        groups.insert(0, NamedGroup::Unknown(group));
+    }
 
     if supported_versions.tls12 {
         // We don't do renegotiation at all, in fact.

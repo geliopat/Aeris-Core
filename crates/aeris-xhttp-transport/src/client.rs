@@ -62,6 +62,9 @@ pub struct HttpClient {
     /// TLS config retained for the Chromium h2 fingerprint path (D-35
     /// slice 2), which performs its own TCP+TLS handshake per request.
     tls: rustls::ClientConfig,
+    /// Registry card resolved once at construction (phase B/C): randomized
+    /// names pick a single card per client; `None` keeps Chromium defaults.
+    profile: Option<&'static aeris_tls::fingerprints::BrowserProfile>,
 }
 
 impl HttpClient {
@@ -72,30 +75,38 @@ impl HttpClient {
     /// negotiated by the hyper-rustls builder based on the enabled HTTP
     /// versions (HTTP/1.1 + HTTP/2).
     pub fn new(config: HttpClientConfig) -> Result<Self, Error> {
-        // Phase B: the profile from config drives both the rustls ClientHello
-        // (cipher + extension order) and the h2 SETTINGS set below.
-        let profile = config
-            .fingerprint
-            .as_deref()
-            .and_then(aeris_tls::profile_for_fingerprint);
-        let tls_config = aeris_tls::system_client_config_with_profile(profile)
+        // Phase B/C: one connection-level resolution feeds both the rustls
+        // ClientHello (cipher + extension order, optional per-connection
+        // shuffle for randomized names) and the h2 SETTINGS set below.
+        let (profile, shuffle) = aeris_tls::fingerprints::resolve_for_connection(
+            config.fingerprint.as_deref().unwrap_or(""),
+        );
+        let tls_config = aeris_tls::system_client_config_with_profile_and_shuffle(profile, shuffle)
             .map_err(|_| Error::TlsHandshake)?;
-        Self::with_tls_config(config, tls_config)
+        Self::build(config, tls_config, profile)
     }
 
-    /// Resolve the config fingerprint name to a registry card (phase B).
+    /// Resolve the registry card for the h2 paths (phase B/C): set once at
+    /// construction, mirroring per-connection semantics of the reference
+    /// dial-per-post topology.
     fn resolved_profile(&self) -> Option<&'static aeris_tls::fingerprints::BrowserProfile> {
-        self.config
-            .fingerprint
-            .as_deref()
-            .and_then(aeris_tls::profile_for_fingerprint)
+        self.profile
     }
 
     /// Create a new HTTP client with a custom TLS config (for testing with
-    /// self-signed certificates).
+    /// self-signed certificates). Profile resolution is skipped (tests use
+    /// fixed shapes); the Chromium defaults apply to the h2 paths.
     pub fn with_tls_config(
         config: HttpClientConfig,
         tls_config: rustls::ClientConfig,
+    ) -> Result<Self, Error> {
+        Self::build(config, tls_config, None)
+    }
+
+    fn build(
+        config: HttpClientConfig,
+        tls_config: rustls::ClientConfig,
+        profile: Option<&'static aeris_tls::fingerprints::BrowserProfile>,
     ) -> Result<Self, Error> {
         // NOTE: Do NOT set alpn_protocols on the config used by hyper-rustls —
         // its builder panics if ALPN is pre-defined (it sets ALPN based on
@@ -128,6 +139,7 @@ impl HttpClient {
             client,
             config,
             tls: chromium_tls,
+            profile,
         })
     }
 

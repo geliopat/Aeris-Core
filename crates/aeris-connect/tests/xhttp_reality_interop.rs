@@ -431,7 +431,17 @@ async fn reality_interop_fingerprint_matrix() {
     let echo_data = b"fingerprint matrix ok 55500";
     let deadline = Instant::now() + Duration::from_secs(30);
 
-    for name in ["chrome", "edge", "firefox", "safari", "ios", "android"] {
+    for name in [
+        "chrome",
+        "edge",
+        "firefox",
+        "safari",
+        "ios",
+        "android",
+        // Phase C: the randomized name picks a pool card per connection —
+        // the full path must survive whatever card is drawn.
+        "randomized",
+    ] {
         let proxy = serde_json::json!({
             "uuid": ACCOUNT_UUID,
             "server": "127.0.0.1",
