@@ -53,6 +53,22 @@ pub enum Error {
     #[error("REALITY TLS 1.3 handshake failed")]
     Handshake,
 
+    /// Transport I/O failed (socket read/write). Carries only the error kind.
+    #[error("REALITY transport I/O failed: {0:?}")]
+    Io(std::io::ErrorKind),
+
+    /// An operation exceeded its deadline.
+    #[error("REALITY operation timed out")]
+    Timeout,
+
+    /// The server sent a TLS alert before the handshake completed.
+    #[error("REALITY server sent alert: level {level}, description {description}")]
+    ServerAlert { level: u8, description: u8 },
+
+    /// The plaintext payload does not fit one TLS record's room.
+    #[error("REALITY payload does not fit a single TLS record room")]
+    RecordTooLarge,
+
     /// Configuration error (e.g. missing public key).
     #[error("REALITY configuration error: {field}")]
     Config { field: &'static str },
@@ -74,7 +90,10 @@ impl Error {
             Self::CertHmacMismatch => "certificate",
             Self::MldsaVerifyFailed => "certificate.extensions",
             Self::InvalidMldsaKey => "mldsa65",
-            Self::Handshake => "tls",
+            Self::Handshake | Self::ServerAlert { .. } => "tls",
+            Self::Io(_) => "transport",
+            Self::Timeout => "deadline",
+            Self::RecordTooLarge => "payload",
             Self::Config { .. } => "config",
         }
     }

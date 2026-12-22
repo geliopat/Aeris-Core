@@ -32,9 +32,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aeris_reality::auth::derive_auth_key;
-use aeris_reality::handshake::{REALITY_GROUPS, SystemEntropy};
-use aeris_reality::session::seal_session_id;
+use aeris_reality::{RealityConfig, reality_exchange, recv_records, send_record};
 use aeris_vless::{
     Addons, Address, Command as VlessCommand, RequestHeader, decode_response_header,
     encode_request_header,
@@ -44,24 +42,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use torajs_crypto::cpu::CpuFeatures;
-use torajs_crypto::sha2::Sha256;
-use torajs_crypto::x25519::{PublicKey as X25519PublicKey, SecretKey as X25519SecretKey};
+use torajs_crypto::x25519::SecretKey as X25519SecretKey;
 use torajs_tls::CipherSuite;
-use torajs_tls::client::{
-    ClientConfig, ClientHello, Connection, DnsName, RECOMMENDED_BUFFER_LEN, ServerCertVerifier,
-    ServerCheck, ServerFlight, ServerHelloMessage,
-};
-use torajs_tls::key_schedule::Transcript;
-use torajs_tls::torajs_x509::{Cert, ServerName, UnixTime};
 
 /// Synthetic UUID (тот же документированный тестовый аккаунт, что в
 /// `xray_server.rs` / `xhttp_h3_server.rs`).
 const ACCOUNT_UUID: &str = "11223344-5566-7788-9900-aabbccddeeff";
-
-/// Xray-версия из pinned baseline — шильдик в session plaintext.
-/// Сервер его не проверяет (только клиент ставит), но держим паритет.
-const XRAY_VERSION: (u8, u8, u8) = (26, 11, 9);
 
 /// Статический ключ сервера REALITY (фиксированный тестовый вектор).
 /// Любые 32 байта валидны: RFC 7748 клампит скаляр при использовании.
@@ -70,19 +56,18 @@ const SERVER_PRIVATE_KEY: [u8; 32] = [0x5d; 32];
 /// `ShortId`, который клиент кладёт в session plaintext.
 const SHORT_ID: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
 
-/// «Доверяем всему»: REALITY-сервер отдаёт self-signed сертификат.
-/// HMAC-верификация (`verify.rs`) покрыта юнит-тестами отдельно.
-struct AcceptAll;
-
-impl ServerCertVerifier for AcceptAll {
-    fn verify_server_cert<'a>(
-        &self,
-        _: &Cert<'a>,
-        _: &[&'a [u8]],
-        _: &ServerName<'_>,
-        _: UnixTime,
-    ) -> Result<(), torajs_tls::Rejection> {
-        Ok(())
+/// Конфиг клиента для обоих интероп-тестов: реальный Xray-сервер, SNI
+/// `localhost` (совпадает с `serverNames` конфига), зафиксированная сюита
+/// для детерминированного камуфляжного полёта. HMAC-верификация сертификата
+/// — живая, через `transport::RealityVerifier`.
+fn test_reality_config(server_pub: [u8; 32]) -> RealityConfig {
+    RealityConfig {
+        public_key: server_pub,
+        short_id: SHORT_ID,
+        server_name: "localhost".to_string(),
+        fingerprint: None,
+        max_time_diff_secs: 120,
+        cipher_suite: Some(CipherSuite::Aes128GcmSha256),
     }
 }
 
@@ -345,168 +330,6 @@ async fn wait_ready(addr: SocketAddr, deadline: std::time::Instant) -> std::io::
     }
 }
 
-/// Клиентская сторона REALITY до байтов на проводе (зеркало reality.go
-/// `UClient`): `ClientHello` с запечатанным слотом сессии, байты ПОСЛЕ
-/// патча (источник транскрипта и AAD), саму запись и таймстемп.
-struct RealityClient<'a> {
-    hello: ClientHello<'a>,
-    /// `ClientHello` после патча слота сессии.
-    hs: Vec<u8>,
-    record: Vec<u8>,
-    rec_len: usize,
-    ts: u32,
-}
-
-fn build_reality_hello(config: ClientConfig<'_>, server_pub: [u8; 32]) -> RealityClient<'_> {
-    let mut entropy = SystemEntropy;
-    let mut hello = ClientHello::new(config, &mut entropy).expect("client hello");
-
-    // 1. кодируем ClientHello (черновой, до патча сессии), извлекаем
-    // random (offset 6, длина 32).
-    let mut hs = vec![0u8; 8192];
-    let hs_len = hello.encode(&mut hs).expect("encode client hello");
-    hs.truncate(hs_len);
-    let mut random = [0u8; 32];
-    random.copy_from_slice(&hs[6..38]);
-
-    // 2. второй ECDH: приватный ключ из key_share ЭТОГО же ClientHello.
-    let shared = hello
-        .reality_x25519_private_key()
-        .agree(&X25519PublicKey::from_bytes(server_pub))
-        .expect("ecdh with server static key");
-
-    // 3. auth_key = HKDF-SHA256(shared, salt=random[0..20], info="REALITY").
-    let mut salt = [0u8; 20];
-    salt.copy_from_slice(&random[..20]);
-    let auth_key = derive_auth_key(shared.as_bytes(), &salt).expect("derive auth key");
-
-    // 4. sealed = AES-256-GCM(auth_key, nonce=random[20..32], aad, plaintext).
-    let mut aad = hs.clone();
-    aad[39..71].fill(0);
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&random[20..32]);
-    let ts = u32::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time")
-            .as_secs(),
-    )
-    .expect("fits u32");
-    let sealed =
-        seal_session_id(&auth_key, &nonce, XRAY_VERSION, ts, SHORT_ID, &aad).expect("seal session");
-
-    // 5. патчим слот, затем перечитываем байты ПОСЛЕ патча: сервер строит
-    // транскрипт по байтам на проводе (с запечатанным слотом), а AAD — по
-    // той же версии с обнулённым слотом (она уже посчитана выше).
-    hello.reality_set_session_id(&sealed);
-    let hs_len = hello.encode(&mut hs).expect("re-encode client hello");
-    hs.truncate(hs_len);
-    let mut record = vec![0u8; hs_len + 5];
-    let rec_len = hello.encode_record(&mut record).expect("encode record");
-
-    RealityClient {
-        hello,
-        hs,
-        record,
-        rec_len,
-        ts,
-    }
-}
-
-/// Читает записи, пока не найдёт `ServerHello` (запись `0x16`, handshake
-/// тип 2). Возвращает буфер приёма, число заполненных байт и байтовый
-/// диапазон сообщения `ServerHello`.
-async fn read_server_hello(
-    stream: &mut TcpStream,
-    deadline: std::time::Instant,
-) -> (Vec<u8>, usize, usize, usize) {
-    let mut buf = vec![0u8; RECOMMENDED_BUFFER_LEN];
-    let mut filled = 0usize;
-    let mut sh_start = 0usize;
-    let mut sh_end = 0usize;
-    loop {
-        // сканируем целые записи
-        let mut off = 0usize;
-        let mut found = false;
-        while off + 5 <= filled {
-            match buf[off] {
-                0x16 => {
-                    let rlen = usize::from(u16::from_be_bytes([buf[off + 3], buf[off + 4]]));
-                    if off + 5 + rlen > filled {
-                        break; // запись ещё не докачана
-                    }
-                    if buf[off + 5] == 0x02 {
-                        sh_start = off + 5;
-                        sh_end = off + 5 + rlen;
-                        found = true;
-                        break;
-                    }
-                    off += 5 + rlen;
-                }
-                0x15 => {
-                    let alert_len = usize::from(buf[off + 4]);
-                    let alert = buf.get(off + 5..off + 5 + alert_len).unwrap_or(&[]);
-                    panic!("server sent alert before ServerHello: {alert:02x?}");
-                }
-                _ => off += 1,
-            }
-        }
-        if found {
-            return (buf, filled, sh_start, sh_end);
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timeout waiting for ServerHello after {filled} bytes: {:02x?}",
-            &buf[..filled.min(256)]
-        );
-        let space = &mut buf[filled..];
-        let k = timeout(Duration::from_secs(8), stream.read(space))
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "read timeout; got {filled} bytes: {:02x?}",
-                    &buf[..filled.min(256)]
-                )
-            })
-            .expect("read failed");
-        assert!(k > 0, "server closed connection without ServerHello");
-        filled += k;
-    }
-}
-
-/// Drives the TLS 1.3 handshake to completion over `stream` using `conn`
-/// (shared by the handshake and data-path tests; mirrors reality.go client
-/// loop semantics). Panics on alert/error/timeout.
-async fn drive_reality_handshake(conn: &mut Connection<'_, '_, AcceptAll>, stream: &mut TcpStream) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    for _ in 0..32 {
-        if !conn.is_handshaking() {
-            break;
-        }
-        let out = conn.send_buf();
-        if !out.is_empty() {
-            let n = out.len();
-            stream.write_all(&out[..n]).await.expect("write flight");
-            conn.send_ack(n).expect("send ack");
-        }
-        let space = conn.recv_buf();
-        if !space.is_empty() {
-            let k = timeout(Duration::from_secs(5), stream.read(space))
-                .await
-                .unwrap_or_else(|_| panic!("read timeout; deadline {deadline:?}"))
-                .expect("read failed");
-            if k > 0 {
-                conn.recv_ack(k).expect("recv ack");
-            }
-        }
-        if let Some(e) = conn.error() {
-            panic!("handshake failed: {e:?}");
-        }
-    }
-    assert!(!conn.is_handshaking(), "handshake did not complete");
-    assert!(conn.error().is_none(), "handshake ended with error");
-}
-
 #[tokio::test]
 async fn reality_handshake_against_real_xray_server() {
     let Ok(bin) = std::env::var("AERIS_XRAY_BIN") else {
@@ -534,69 +357,20 @@ async fn reality_handshake_against_real_xray_server() {
         .await
         .expect("xray server ready");
 
-    let tls_config = ClientConfig::new()
-        .with_server_name(DnsName::new("localhost").expect("valid dns name"))
-        .with_groups(REALITY_GROUPS)
-        .expect("valid groups")
-        .with_cipher_suites(&[CipherSuite::Aes128GcmSha256])
-        .expect("valid cipher suites");
-    let client = build_reality_hello(tls_config, server_pub);
-
+    // Полный клиентский поток через модуль `aeris_reality::transport`:
+    // запечатанный ClientHello → TLS 1.3 → живая HMAC-верификация
+    // сертификата (`RealityVerifier`). Успех означает, что Xray принял
+    // подпись сертификата с корректным HMAC-штампом.
+    let config = test_reality_config(server_pub);
     let mut stream = TcpStream::connect(addr)
         .await
         .expect("connect to xray reality");
-    stream
-        .write_all(&client.record[..client.rec_len])
-        .await
-        .expect("write client hello");
-
-    // ServerHello → transcript → ServerFlight → Connection.
-    let (buf, filled, sh_start, sh_end) = read_server_hello(
-        &mut stream,
-        std::time::Instant::now() + Duration::from_secs(15),
-    )
-    .await;
-    let sh_message = &buf[sh_start..sh_end];
-    let mut transcript = Transcript::<Sha256>::new();
-    transcript.update(&client.hs); // байты ClientHello ПОСЛЕ патча слота сессии
-    transcript.update(sh_message);
-
-    let ServerHelloMessage::ServerHello(server_hello) = ServerHelloMessage::parse(sh_message)
-        .unwrap_or_else(|e| {
-            panic!(
-                "parse server hello: {e:?}; sh_message ({} bytes): {:02x?}",
-                sh_message.len(),
-                &sh_message[..sh_message.len().min(200)]
-            )
-        })
-    else {
-        panic!("expected ServerHello, got retry request");
-    };
-
-    let check = ServerCheck::new(AcceptAll, UnixTime::from_secs(i64::from(client.ts)));
-    let flight =
-        ServerFlight::new(&client.hello, &server_hello, transcript, check).unwrap_or_else(|e| {
-            panic!(
-                "server flight: {e:?}; sh_message: {:02x?}",
-                &sh_message[..sh_message.len().min(200)]
-            )
-        });
-
-    // Буферы вне стека: RECOMMENDED_BUFFER_LEN = 16 KiB.
-    let mut recv = vec![0u8; RECOMMENDED_BUFFER_LEN].into_boxed_slice();
-    let mut send = vec![0u8; torajs_tls::MIN_BUFFER_LEN].into_boxed_slice();
-    let mut conn =
-        Connection::from_flight(flight, CpuFeatures::compile_time(), &mut recv, &mut send)
-            .expect("connection from flight");
-
-    // всё, что пришло после ServerHello — в коннектор.
-    let tail = &buf[sh_end..filled];
-    if !tail.is_empty() {
-        conn.recv_buf()[..tail.len()].copy_from_slice(tail);
-        conn.recv_ack(tail.len()).expect("process tail records");
-    }
-
-    drive_reality_handshake(&mut conn, &mut stream).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    reality_exchange(&mut stream, &config, deadline, |_conn, _stream| {
+        Box::pin(async { Ok::<(), aeris_reality::Error>(()) })
+    })
+    .await
+    .expect("reality handshake with live HMAC verification");
 
     dest_accept.abort();
 }
@@ -672,53 +446,7 @@ async fn reality_vless_data_path_against_real_xray() {
         .await
         .expect("xray server ready");
 
-    let tls_config = ClientConfig::new()
-        .with_server_name(DnsName::new("localhost").expect("valid dns name"))
-        .with_groups(REALITY_GROUPS)
-        .expect("valid groups")
-        .with_cipher_suites(&[CipherSuite::Aes128GcmSha256])
-        .expect("valid cipher suites");
-    let client = build_reality_hello(tls_config, server_pub);
-
-    let mut stream = TcpStream::connect(addr)
-        .await
-        .expect("connect to xray reality");
-    stream
-        .write_all(&client.record[..client.rec_len])
-        .await
-        .expect("write client hello");
-
-    // --- handshake (mirrors reality_handshake_against_real_xray_server) ---
-    let (buf, filled, sh_start, sh_end) = read_server_hello(
-        &mut stream,
-        std::time::Instant::now() + Duration::from_secs(15),
-    )
-    .await;
-    let sh_message = &buf[sh_start..sh_end];
-    let mut transcript = Transcript::<Sha256>::new();
-    transcript.update(&client.hs);
-    transcript.update(sh_message);
-    let ServerHelloMessage::ServerHello(server_hello) =
-        ServerHelloMessage::parse(sh_message).expect("parse server hello")
-    else {
-        panic!("expected ServerHello");
-    };
-    let check = ServerCheck::new(AcceptAll, UnixTime::from_secs(i64::from(client.ts)));
-    let flight =
-        ServerFlight::new(&client.hello, &server_hello, transcript, check).expect("server flight");
-    let mut recv = vec![0u8; RECOMMENDED_BUFFER_LEN].into_boxed_slice();
-    let mut send = vec![0u8; torajs_tls::MIN_BUFFER_LEN].into_boxed_slice();
-    let mut conn =
-        Connection::from_flight(flight, CpuFeatures::compile_time(), &mut recv, &mut send)
-            .expect("connection from flight");
-    let tail = &buf[sh_end..filled];
-    if !tail.is_empty() {
-        conn.recv_buf()[..tail.len()].copy_from_slice(tail);
-        conn.recv_ack(tail.len()).expect("process tail records");
-    }
-    drive_reality_handshake(&mut conn, &mut stream).await;
-
-    // --- application data exchange over the encrypted records ---
+    // --- VLESS-запрос: TCP → 127.0.0.1:echo_port, тело = эхо-данные ---
     let echo_data = b"reality data path ok 12345";
     let account_id = parse_uuid_hex(ACCOUNT_UUID);
     let mut vless_req = Vec::new();
@@ -734,12 +462,23 @@ async fn reality_vless_data_path_against_real_xray() {
     )
     .expect("encode vless request");
     vless_req.extend_from_slice(echo_data);
+    let needed = 2 + echo_data.len(); // response header (2 байта) + эхо
 
-    // Send the VLESS request as one protected record, then accumulate the
-    // decrypted response records (response header + echoed data) until the
-    // minimum byte count is present or the deadline passes.
-    let needed = 2 + echo_data.len();
-    let acc = exchange_reality_payload(&mut conn, &mut stream, &vless_req, needed).await;
+    // Полный путь: `reality_exchange` (живой HMAC-верификатор) + VLESS
+    // запрос/ответ через `send_record`/`recv_records` в closure обмена.
+    let config = test_reality_config(server_pub);
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .expect("connect to xray reality");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let acc = reality_exchange(&mut stream, &config, deadline, move |conn, stream| {
+        Box::pin(async move {
+            send_record(conn, stream, &vless_req).await?;
+            recv_records(conn, stream, needed, deadline).await
+        })
+    })
+    .await
+    .expect("reality data path exchange");
 
     assert!(
         acc.len() >= needed,
@@ -756,51 +495,4 @@ async fn reality_vless_data_path_against_real_xray() {
 
     dest_accept.abort();
     echo_handle.abort();
-}
-
-/// Sends `request` as one protected application-data record, then reads
-/// decrypted response records until at least `needed` bytes accumulate (or the
-/// deadline passes). Returns the accumulated plaintext bytes.
-async fn exchange_reality_payload(
-    conn: &mut Connection<'_, '_, AcceptAll>,
-    stream: &mut TcpStream,
-    request: &[u8],
-    needed: usize,
-) -> Vec<u8> {
-    let space = conn.write_plain().expect("write_plain room");
-    assert!(space.len() >= request.len(), "record room too small");
-    space[..request.len()].copy_from_slice(request);
-    conn.encrypt_in_place(request.len())
-        .expect("encrypt request");
-    let out = conn.send_buf();
-    let n = out.len();
-    stream
-        .write_all(&out[..n])
-        .await
-        .expect("write request record");
-    conn.send_ack(n).expect("send ack");
-
-    let mut acc: Vec<u8> = Vec::new();
-    let read_deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while acc.len() < needed && std::time::Instant::now() < read_deadline {
-        let space = conn.recv_buf();
-        let k = timeout(Duration::from_secs(8), stream.read(space))
-            .await
-            .unwrap_or_else(|_| panic!("read response timeout; acc {} bytes", acc.len()))
-            .expect("read failed");
-        if k == 0 {
-            break; // peer closed
-        }
-        conn.recv_ack(k).expect("recv_ack response");
-        // Drain every decrypted record now available.
-        loop {
-            let plain = conn.read_plain();
-            if plain.is_empty() {
-                break;
-            }
-            acc.extend_from_slice(plain);
-            conn.read_ack(plain.len()).expect("read_ack response");
-        }
-    }
-    acc
 }

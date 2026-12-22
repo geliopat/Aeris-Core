@@ -21,6 +21,11 @@ torajs-tls = { version = "=0.1.0", features = ["ed25519"] }
 # Pinned via torajs-tls dependency; version matched to avoid multiple-versions.
 torajs-crypto = "=0.1.0"
 
+# Async transport drive for the REALITY client data path (interop + connect
+# slice). Same pinned version and feature subset as aeris-connect; runtime
+# I/O only, no crypto (D-30 invariant preserved).
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "time"] }
+
 # Error handling: typed errors without secret leakage.
 thiserror = "=2.0.18"
 

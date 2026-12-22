@@ -20,6 +20,40 @@ use aws_lc_rs::hmac;
 
 use crate::error::Error;
 
+/// Extract the raw 32-byte ed25519 public key from its SPKI DER
+/// representation.
+///
+/// Xray's client verifies the certificate HMAC over the RAW key bytes
+/// (`reality.go` `VerifyPeerCertificate`: `certs[0].PublicKey.(ed25519.
+/// PublicKey)` — Go stores the raw key, not the SPKI DER). The SPKI for
+/// ed25519 (RFC 8410) is a fixed 44-byte structure:
+///
+/// ```text
+/// 30 2a                     SEQUENCE (42)
+///   30 05                      SEQUENCE (5)
+///     06 03 2b 65 70            OID 1.3.101.112 (ed25519)
+///   03 21 00                    BIT STRING (33 bytes, 0 unused bits)
+///     <32-byte public key>
+/// ```
+///
+/// Any deviation from this exact layout is rejected (fail-closed): a
+/// malformed or non-ed25519 SPKI must never reach the HMAC comparison.
+///
+/// [`None`] on any structural mismatch.
+#[must_use]
+pub fn ed25519_spki_raw_key(spki: &[u8]) -> Option<&[u8]> {
+    const PREFIX: [u8; 12] = [
+        0x30, 0x2a, // SEQUENCE, 42 bytes
+        0x30, 0x05, // AlgorithmIdentifier SEQUENCE, 5 bytes
+        0x06, 0x03, 0x2b, 0x65, 0x70, // OID ed25519
+        0x03, 0x21, 0x00, // BIT STRING, 33 bytes, 0 unused bits
+    ];
+    if spki.len() != 44 || !spki.starts_with(&PREFIX) {
+        return None;
+    }
+    Some(&spki[12..])
+}
+
 /// Verify the REALITY server certificate via HMAC-SHA512.
 ///
 /// Computes `HMAC-SHA512(auth_key, cert_public_key)` and compares
@@ -87,5 +121,38 @@ mod tests {
         let auth_key = [0u8; 32];
         let tag = compute_cert_hmac(&auth_key, b"data");
         assert_eq!(tag.as_ref().len(), 64, "SHA-512 HMAC tag is 64 bytes");
+    }
+
+    /// Canonical ed25519 SPKI (RFC 8410, 44 bytes): raw key at [12..44].
+    #[test]
+    fn ed25519_spki_raw_key_extracts_tail() {
+        let mut spki = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        spki.extend_from_slice(&[0xABu8; 32]);
+        assert_eq!(
+            crate::verify::ed25519_spki_raw_key(&spki),
+            Some(&[0xABu8; 32][..])
+        );
+    }
+
+    #[test]
+    fn ed25519_spki_raw_key_rejects_malformed() {
+        // wrong length
+        assert!(crate::verify::ed25519_spki_raw_key(&[0u8; 43]).is_none());
+        // wrong OID arc (last byte changed)
+        let mut bad = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71, 0x03, 0x21, 0x00,
+        ];
+        bad.extend_from_slice(&[0u8; 32]);
+        assert!(crate::verify::ed25519_spki_raw_key(&bad).is_none());
+        // wrong BIT STRING length prefix
+        let mut bad2 = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x20, 0x00,
+        ];
+        bad2.extend_from_slice(&[0u8; 32]);
+        assert!(crate::verify::ed25519_spki_raw_key(&bad2).is_none());
+        // empty
+        assert!(crate::verify::ed25519_spki_raw_key(&[]).is_none());
     }
 }

@@ -18,6 +18,7 @@ async fn reality_client_hello_buffer_layout() {
         server_name: "localhost".to_string(),
         fingerprint: Some("chrome".to_string()),
         max_time_diff_secs: 60,
+        cipher_suite: None,
     };
 
     match build_reality_client_hello(&config) {

@@ -27,6 +27,10 @@ pub struct RealityConfig {
     pub fingerprint: Option<String>,
     /// Maximum allowed timestamp drift in seconds (default 60).
     pub max_time_diff_secs: u32,
+    /// Optional TLS cipher-suite pin. `None` (production default) lets the
+    /// server negotiate from the suites the client offers; interop tests pin
+    /// `Aes128GcmSha256` for a deterministic camouflage flight.
+    pub cipher_suite: Option<torajs_tls::CipherSuite>,
 }
 
 impl RealityConfig {
@@ -93,6 +97,7 @@ impl fmt::Debug for RealityConfig {
             .field("server_name", &self.server_name)
             .field("fingerprint", &self.fingerprint)
             .field("max_time_diff_secs", &self.max_time_diff_secs)
+            .field("cipher_suite", &self.cipher_suite)
             .finish()
     }
 }
@@ -175,6 +180,7 @@ mod tests {
             server_name: "example.com".to_string(),
             fingerprint: Some("chrome".to_string()),
             max_time_diff_secs: 60,
+            cipher_suite: None,
         };
         let debug = format!("{cfg:?}");
         assert!(!debug.contains("AA"), "public key must be redacted");

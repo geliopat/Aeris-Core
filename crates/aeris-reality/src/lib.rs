@@ -1,4 +1,4 @@
-﻿//! Aeris REALITY transport layer (PROTO-01, stage 5).
+//! Aeris REALITY transport layer (PROTO-01, stage 5).
 //!
 //! REALITY is a TLS 1.3-based protocol that masks proxy traffic as
 //! normal HTTPS to a decoy destination. The client performs a TLS 1.3
@@ -36,9 +36,11 @@ pub mod config;
 pub mod error;
 pub mod handshake;
 pub mod session;
+pub mod transport;
 pub mod verify;
 
 pub use config::RealityConfig;
 pub use error::Error;
 pub use session::RealitySession;
+pub use transport::{RealityVerifier, reality_exchange, recv_records, send_record};
 pub use verify::{compute_cert_hmac, verify_cert_hmac};

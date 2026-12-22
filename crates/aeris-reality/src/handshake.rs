@@ -1,4 +1,4 @@
-﻿//! REALITY TLS 1.3 handshake orchestration via the forked `torajs-tls`.
+//! REALITY TLS 1.3 handshake orchestration via the forked `torajs-tls`.
 //!
 //! This module ties together:
 //! 1. `torajs-tls` `ClientHello` generation (sans-I/O, caller-owned buffers).
@@ -36,7 +36,7 @@ use crate::session::{
 use crate::verify::verify_cert_hmac;
 
 /// Xray version triplet stamped into the session ID plaintext.
-const XRAY_VERSION: (u8, u8, u8) = (26, 11, 9);
+pub const XRAY_VERSION: (u8, u8, u8) = (26, 11, 9);
 
 /// The groups offered in `supported_groups`, most preferred first.
 ///
@@ -55,14 +55,22 @@ pub const REALITY_GROUPS: &[NamedGroup] = &[
 ];
 
 /// Result of the REALITY `ClientHello` preparation phase.
-pub struct RealityClientHello {
+pub struct RealityClientHello<'a> {
     /// The full TLS handshake message with the REALITY session ID patched
-    /// in bytes [39..71]. Ready to send.
+    /// in bytes [39..71]. Transcript source (post-patch, on-wire bytes).
     pub buffer: Vec<u8>,
     /// The auth key for certificate verification after the response.
     pub auth_key: ZeroizingKey,
     /// The client random (first 20 = HKDF salt, last 12 = AES nonce).
     pub client_random: [u8; 32],
+    /// Sealed session timestamp (Unix seconds); feeds `ServerCheck` time.
+    pub timestamp: u32,
+    /// The `ClientHello` object (post-patch slots) for `ServerFlight::new`.
+    pub hello: TorajsClientHello<'a>,
+    /// TLS record framing (0x16) of the post-patch handshake, ready to send.
+    pub record: Vec<u8>,
+    /// Filled length of [`Self::record`].
+    pub rec_len: usize,
 }
 
 /// A 32-byte key that zeroes itself on drop.
@@ -97,17 +105,27 @@ impl EntropySource for SystemEntropy {
 /// Returns [`Error::Handshake`] if `ClientHello` generation fails,
 /// [`Error::AuthKeyDerivation`] if HKDF fails, or
 /// [`Error::SessionSeal`] if AES-GCM fails.
-pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClientHello, Error> {
-    // 1. Build torajs-tls ClientConfig.
+pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClientHello<'_>, Error> {
+    // 1. Build torajs-tls ClientConfig (SNI from config; optional suite pin
+    // for deterministic interop camouflage flights).
     let sni = DnsName::new(&config.server_name).map_err(|_| Error::Handshake)?;
-    let tls_config = ClientConfig::new()
+    let base = ClientConfig::new()
         .with_server_name(sni)
         .with_groups(REALITY_GROUPS)
         .map_err(|_| Error::Handshake)?;
+    // The suite slice borrows from `config` (same lifetime as the SNI), so
+    // it outlives the returned hello.
+    let tls_config = match config.cipher_suite.as_ref().map(std::slice::from_ref) {
+        Some(suites) => base
+            .with_cipher_suites(suites)
+            .map_err(|_| Error::Handshake)?,
+        None => base,
+    };
 
     // 2. Generate ClientHello.
     let mut entropy = SystemEntropy;
-    let hello = TorajsClientHello::new(tls_config, &mut entropy).map_err(|_| Error::Handshake)?;
+    let mut hello =
+        TorajsClientHello::new(tls_config, &mut entropy).map_err(|_| Error::Handshake)?;
 
     // 3. Encode into buffer. The hybrid X25519MLKEM768 share alone is
     // 1216 bytes, so the message needs room well beyond the classic
@@ -168,15 +186,25 @@ pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClien
         &aad,
     )?;
 
-    // 10. Patch session ID into buffer.
-    buffer[CLIENT_HELLO_SESSION_ID_OFFSET
-        ..CLIENT_HELLO_SESSION_ID_OFFSET + CLIENT_HELLO_SESSION_ID_LEN]
-        .copy_from_slice(&sealed);
+    // 10. Patch the session ID into the hello object, re-encode the
+    // post-patch bytes (the transcript source — the server hashes the
+    // on-wire bytes) and build the TLS record framing from the object.
+    hello.reality_set_session_id(&sealed);
+    let patched = hello.encode(&mut buffer).map_err(|_| Error::Handshake)?;
+    buffer.truncate(patched);
+    let mut record = vec![0u8; buffer.len() + 5];
+    let rec_len = hello
+        .encode_record(&mut record)
+        .map_err(|_| Error::Handshake)?;
 
     Ok(RealityClientHello {
         buffer,
         auth_key: ZeroizingKey(auth_key),
         client_random,
+        timestamp,
+        hello,
+        record,
+        rec_len,
     })
 }
 
@@ -206,6 +234,7 @@ mod tests {
             server_name: "localhost".to_string(),
             fingerprint: None,
             max_time_diff_secs: 60,
+            cipher_suite: None,
         };
         let result = build_reality_client_hello(&config);
         if let Ok(ch) = result {
@@ -226,6 +255,7 @@ mod tests {
             server_name: "example.test".to_string(),
             fingerprint: None,
             max_time_diff_secs: 60,
+            cipher_suite: None,
         };
         let ch = build_reality_client_hello(&config).expect("handshake build");
 
@@ -263,6 +293,7 @@ mod tests {
             server_name: "example.test".to_string(),
             fingerprint: None,
             max_time_diff_secs: 60,
+            cipher_suite: None,
         };
         let ch = build_reality_client_hello(&config).expect("handshake build");
         let msg = &ch.buffer;
