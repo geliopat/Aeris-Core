@@ -124,7 +124,10 @@ pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClien
     let alpn: &[&[u8]] = config
         .fingerprint
         .as_deref()
-        .and_then(aeris_tls::profile_for_fingerprint)
+        // Phase C: randomized names resolve through the weighted pool;
+        // fixed names resolve deterministically. ALPN is identical across
+        // pool cards ([h2, http/1.1]), so the shuffle flag is irrelevant here.
+        .and_then(|name| aeris_tls::fingerprints::resolve_for_connection(name).0)
         .map(|profile| profile.alpn)
         .filter(|list| !list.is_empty())
         .unwrap_or(CHROMIUM_ALPN);

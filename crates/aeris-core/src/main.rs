@@ -88,13 +88,12 @@ fn run_connect(
         }
     };
 
-    // Phase B: per-browser fingerprint profile drives the rustls ClientHello
-    // (cipher + extension order); unmapped/None keeps the Chromium default.
-    let profile = spec
-        .fingerprint
-        .as_deref()
-        .and_then(aeris_tls::profile_for_fingerprint);
-    let tls = match aeris_tls::system_client_config_with_profile(profile) {
+    // Phase B/C: per-browser fingerprint profile drives the rustls ClientHello
+    // (cipher + extension order); randomized names pick from the weighted pool
+    // with per-connection extension shuffle (capture fact, PARITY §3).
+    let (profile, shuffle) =
+        aeris_tls::fingerprints::resolve_for_connection(spec.fingerprint.as_deref().unwrap_or(""));
+    let tls = match aeris_tls::system_client_config_with_profile_and_shuffle(profile, shuffle) {
         Ok(config) => std::sync::Arc::new(config),
         Err(error) => {
             eprintln!("system TLS config unavailable: {error}");

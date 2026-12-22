@@ -752,10 +752,11 @@ pub async fn connect_xhttp_reality(
 
     // Phase B: per-browser profile drives the h2 SETTINGS set of the inline
     // exchange (Firefox capture 23.12; Chromium otherwise).
-    let profile = spec
-        .fingerprint
-        .as_deref()
-        .and_then(aeris_tls::profile_for_fingerprint);
+    // Phase C: randomized names pick a card from the weighted pool; fixed
+    // names resolve deterministically. h2 SETTINGS follow the picked card.
+    let profile =
+        aeris_tls::fingerprints::resolve_for_connection(spec.fingerprint.as_deref().unwrap_or(""))
+            .0;
 
     // 4. Resolve + dial; protocol failure on a reachable address is
     //    authoritative (no cross-family retry), matching connect_node.
@@ -965,10 +966,11 @@ async fn connect_xhttp_reality_split(
 
     // Phase B: per-browser profile drives the h2 SETTINGS set of both inline
     // exchanges (Firefox capture 23.12; Chromium otherwise).
-    let profile = spec
-        .fingerprint
-        .as_deref()
-        .and_then(aeris_tls::profile_for_fingerprint);
+    // Phase C: randomized names pick a card from the weighted pool; fixed
+    // names resolve deterministically. h2 SETTINGS follow the picked card.
+    let profile =
+        aeris_tls::fingerprints::resolve_for_connection(spec.fingerprint.as_deref().unwrap_or(""))
+            .0;
 
     let addrs = resolve_server(&spec.server, spec.port).await?;
     let mut last_err: Option<ConnectError> = None;

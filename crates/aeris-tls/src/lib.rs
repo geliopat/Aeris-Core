@@ -178,6 +178,19 @@ pub fn system_client_config() -> Result<ClientConfig> {
 pub fn system_client_config_with_profile(
     profile: Option<&fingerprints::BrowserProfile>,
 ) -> Result<ClientConfig> {
+    system_client_config_with_profile_and_shuffle(profile, false)
+}
+
+/// Shuffle-aware variant (phase C): `shuffle=true` permutes the profile's
+/// extension order per connection (capture fact 23.12: Chromium randomizes
+/// the order on every connect; Firefox is stable and must not be shuffled —
+/// the caller passes the flag from `fingerprints::resolve_for_connection`).
+/// Fisher-Yates with the aws-lc-rs CSPRNG; on CSPRNG failure the fixed order
+/// is kept (D-35 emulation stays on, capture-faithful fallback documented).
+pub fn system_client_config_with_profile_and_shuffle(
+    profile: Option<&fingerprints::BrowserProfile>,
+    shuffle: bool,
+) -> Result<ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
 
@@ -223,11 +236,36 @@ pub fn system_client_config_with_profile(
         .with_no_client_auth();
     match profile.and_then(|p| p.extension_order) {
         Some(order) => {
-            config.browser_extension_order = order.to_vec();
+            let mut shuffled = order.to_vec();
+            if shuffle {
+                shuffle_extension_order(&mut shuffled);
+            }
+            config.browser_extension_order = shuffled;
         }
         None => apply_chromium_extension_order(&mut config),
     }
     Ok(config)
+}
+
+/// Fisher-Yates permutation of the extension order with the aws-lc-rs
+/// CSPRNG (phase C). On CSPRNG failure the slice is left untouched — the
+/// caller's fallback keeps emulation on with the capture-faithful fixed
+/// order (documented in [`system_client_config_with_profile_and_shuffle`]).
+fn shuffle_extension_order(order: &mut [rustls::ExtensionType]) {
+    if order.len() < 2 {
+        return;
+    }
+    let mut idx_bytes = vec![0u8; 2 * order.len()];
+    if aws_lc_rs::rand::fill(&mut idx_bytes).is_err() {
+        return;
+    }
+    for i in (1..order.len()).rev() {
+        // 16-bit big-endian draw, reduced modulo (i+1) — bias is negligible
+        // for the fingerprint-shape purpose (not a security boundary).
+        let hi = u16::from_be_bytes([idx_bytes[2 * i], idx_bytes[2 * i + 1]]);
+        let j = usize::from(hi) % (i + 1);
+        order.swap(i, j);
+    }
 }
 
 #[cfg(test)]

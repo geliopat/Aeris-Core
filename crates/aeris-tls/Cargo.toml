@@ -18,6 +18,10 @@ rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-r
 # reference behaviour). webpki-roots is excluded (CDLA-Permissive-2.0 is outside
 # the deny.toml allowlist).
 rustls-native-certs = "=0.8.5"
+# Direct dependency for the phase-C pool CSPRNG (aws_lc_rs::rand::fill) and
+# the extension-order shuffle. Same pinned version/features as the rustls
+# backend (D-30: no ring); cargo unifies with rustls's own dependency.
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
 
 [dev-dependencies]
 # Async TLS plumbing used only by the local interop test.

@@ -61,6 +61,12 @@ pub struct BrowserProfile {
     pub alpn: &'static [&'static [u8]],
     /// Provenance of the wire data (mandatory).
     pub provenance: Provenance,
+    /// Mihomo randomized-pool weight (phase C): relative selection frequency
+    /// for `randomized*` fingerprint names. `0` = card excluded from the
+    /// pool (no reference weight — e.g. synthetic-only shapes without a
+    /// Mihomo distribution entry). Source: Mihomo client-fingerprint
+    /// distribution chrome6/safari3/firefox1 (PARITY.md §3).
+    pub pool_weight: u16,
 }
 
 /// The Chromium/Edge wire profile — byte-captured from a real Edge
@@ -80,6 +86,7 @@ pub const CHROMIUM: BrowserProfile = BrowserProfile {
         date: "2026-12-22",
         browser: "Edge (Chromium)",
     },
+    pool_weight: 6,
 };
 
 /// Firefox wire profile — byte-captured 2026-12-23 (headless Firefox 148 on
@@ -100,6 +107,7 @@ pub const FIREFOX: BrowserProfile = BrowserProfile {
         date: "2026-12-23",
         browser: "Firefox 148",
     },
+    pool_weight: 1,
 };
 
 /// Firefox ClientHello extension order, 23.12 wire capture (GREASE and
@@ -143,6 +151,7 @@ pub const SAFARI_26_3: BrowserProfile = BrowserProfile {
     provenance: Provenance::Synthetic {
         source: "uTLS@360383f u_parrots.go HelloSafari_26_3",
     },
+    pool_weight: 3,
 };
 
 /// Safari 16.0 wire profile — Synthetic, uTLS `HelloSafari_16_0` @ 360383f.
@@ -155,6 +164,7 @@ pub const SAFARI_16_0: BrowserProfile = BrowserProfile {
     provenance: Provenance::Synthetic {
         source: "uTLS@360383f u_parrots.go HelloSafari_16_0",
     },
+    pool_weight: 0,
 };
 
 /// Safari extension order (identical shape in the 16_0 and 26_3 presets;
@@ -203,6 +213,7 @@ pub const IOS_13: BrowserProfile = BrowserProfile {
     provenance: Provenance::Synthetic {
         source: "uTLS@360383f u_parrots.go HelloIOS_13",
     },
+    pool_weight: 0,
 };
 
 /// iOS 11.1 wire profile — Synthetic, uTLS `HelloIOS_11_1` @ 360383f
@@ -223,6 +234,7 @@ pub const IOS_11_1: BrowserProfile = BrowserProfile {
     provenance: Provenance::Synthetic {
         source: "uTLS@360383f u_parrots.go HelloIOS_11_1",
     },
+    pool_weight: 0,
 };
 
 /// iOS 13+ extension order (Synthetic; GREASE/padding omitted).
@@ -274,6 +286,7 @@ pub const ANDROID: BrowserProfile = BrowserProfile {
     provenance: Provenance::Synthetic {
         source: "uTLS@360383f u_parrots.go HelloAndroid_11_OkHttp",
     },
+    pool_weight: 0,
 };
 
 /// Android 11 extension order (Synthetic; reference spec has no ALPN).
@@ -349,6 +362,76 @@ pub fn profile_for_fingerprint(name: &str) -> Option<&'static BrowserProfile> {
     }
 }
 
+/// Cards participating in the randomized pool (phase C), with Mihomo
+/// distribution weights: chrome 6 / safari 3 / firefox 1. Synthetic-only
+/// shapes without a reference weight entry (safari16/ios/android) are
+/// excluded — fabricating a distribution would deviate from the reference.
+pub const POOL: &[&BrowserProfile] = &[&CHROMIUM, &SAFARI_26_3, &FIREFOX];
+
+/// Names carrying randomized-per-connection semantics (reference: Xray
+/// `random` / Mihomo `randomized*`). Deterministic spellings (`randomized`
+/// included via this set) go through [`resolve_for_connection`].
+fn is_randomized_name(name: &str) -> bool {
+    matches!(
+        name,
+        "random"
+            | "randomized"
+            | "randomizednoalpn"
+            | "hellorandomized"
+            | "hellorandomizedalpn"
+            | "hellorandomizednoalpn"
+    )
+}
+
+/// Deterministic weighted pool selection (test surface): `roll` must be in
+/// `[0, total_weight)`. Returns `None` when every weight is zero.
+#[must_use]
+pub fn pool_pick_weighted(
+    cards: &[&'static BrowserProfile],
+    roll: u128,
+) -> Option<&'static BrowserProfile> {
+    let total: u128 = cards.iter().map(|c| u128::from(c.pool_weight)).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut acc: u128 = 0;
+    for card in cards {
+        acc += u128::from(card.pool_weight);
+        if roll < acc {
+            return Some(card);
+        }
+    }
+    cards.last().copied()
+}
+
+/// Connection-level resolver (phase C). Randomized names pick a card from
+/// [`POOL`] by Mihomo weights (aws-lc-rs CSPRNG) and flag per-connection
+/// extension-order shuffle when the picked card is Chromium (capture fact
+/// 23.12: Chromium randomizes the order per connection; Firefox is stable,
+/// so its captured order is emitted as-is). Fixed names resolve
+/// deterministically with no shuffle. Random failure falls back to the
+/// deterministic card WITHOUT shuffle — D-35 emulation stays on, the shape
+/// stays capture-faithful (documented fail-safe).
+#[must_use]
+pub fn resolve_for_connection(name: &str) -> (Option<&'static BrowserProfile>, bool) {
+    let card = profile_for_fingerprint(name);
+    if card.is_none() || !is_randomized_name(name) {
+        return (card, false);
+    }
+    let total: u128 = POOL.iter().map(|c| u128::from(c.pool_weight)).sum();
+    let mut roll_bytes = [0u8; 8];
+    let roll = match aws_lc_rs::rand::fill(&mut roll_bytes) {
+        Ok(()) => u64::from_le_bytes(roll_bytes) as u128 % total,
+        Err(_) => {
+            // CSPRNG unavailable: deterministic fallback, emulation stays on.
+            return (card, false);
+        }
+    };
+    let picked = pool_pick_weighted(POOL, roll);
+    let shuffle = picked.map(|p| p.id == "chromium").unwrap_or(false);
+    (picked, shuffle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +501,81 @@ mod tests {
         assert!(profile_for_fingerprint("").is_none());
         assert!(profile_for_fingerprint("none").is_none());
         assert!(profile_for_fingerprint("bogus").is_none());
+    }
+
+    #[test]
+    fn pool_weights_match_mihomo_distribution() {
+        // Mihomo client-fingerprint distribution: chrome 6 / safari 3 /
+        // firefox 1 (PARITY §3). Total must be exactly 10 for the boundary
+        // test below; any drift fails here.
+        let total: u32 = POOL.iter().map(|c| u32::from(c.pool_weight)).sum();
+        assert_eq!(total, 10);
+        assert_eq!(CHROMIUM.pool_weight, 6);
+        assert_eq!(SAFARI_26_3.pool_weight, 3);
+        assert_eq!(FIREFOX.pool_weight, 1);
+        // Synthetic-only shapes without a reference weight stay out.
+        for card in [&SAFARI_16_0, &IOS_13, &IOS_11_1, &ANDROID] {
+            assert_eq!(card.pool_weight, 0, "{}", card.id);
+        }
+    }
+
+    #[test]
+    fn pool_pick_boundaries_follow_weights() {
+        // Total = 10: rolls 0-5 -> chromium, 6-8 -> safari_26_3, 9 -> firefox.
+        for roll in 0..6u128 {
+            assert_eq!(
+                pool_pick_weighted(POOL, roll).unwrap().id,
+                "chromium",
+                "{roll}"
+            );
+        }
+        for roll in 6..9u128 {
+            assert_eq!(
+                pool_pick_weighted(POOL, roll).unwrap().id,
+                "safari_26_3",
+                "{roll}"
+            );
+        }
+        assert_eq!(pool_pick_weighted(POOL, 9).unwrap().id, "firefox");
+        // Out-of-range rolls never panic and stay in the pool.
+        assert!(pool_pick_weighted(POOL, 1_000).is_some());
+    }
+
+    #[test]
+    fn randomized_names_pick_from_pool_with_consistent_shuffle_flag() {
+        // 200 CSPRNG samples: the picked card must always carry the shuffle
+        // flag iff it is the Chromium card (capture fact: Firefox order is
+        // stable). Probability of a single-card sample across 200 draws is
+        // ~1e-43 — a stable card set failing here means broken wiring.
+        let mut seen_chromium = false;
+        let mut seen_other = false;
+        for _ in 0..200 {
+            let (card, shuffle) = resolve_for_connection("randomized");
+            let card = card.expect("randomized resolves");
+            assert!(POOL.contains(&card), "picked card must be in the pool");
+            assert_eq!(shuffle, card.id == "chromium");
+            if card.id == "chromium" {
+                seen_chromium = true;
+            } else {
+                seen_other = true;
+            }
+        }
+        assert!(seen_chromium && seen_other, "pool must produce diversity");
+    }
+
+    #[test]
+    fn fixed_names_resolve_deterministically_without_shuffle() {
+        for name in ["firefox", "chrome", "safari", "ios", "android"] {
+            let (card, shuffle) = resolve_for_connection(name);
+            assert_eq!(
+                card.map(|c| c.id),
+                profile_for_fingerprint(name).map(|c| c.id)
+            );
+            assert!(!shuffle, "{name} must not shuffle");
+        }
+        // `random` carries Xray randomized semantics (pool), not a fixed card.
+        let (card, _) = resolve_for_connection("random");
+        assert!(POOL.contains(&card.expect("random resolves")));
     }
 
     #[test]
