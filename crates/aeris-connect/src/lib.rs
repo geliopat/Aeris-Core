@@ -75,6 +75,13 @@ pub enum ConnectError {
     Protocol(aeris_vless::Error),
     /// The target host could not be represented as a VLESS address.
     InvalidTarget,
+    /// A required config field is absent or not of the expected shape.
+    MissingField(&'static str),
+    /// A config field is present but of the wrong type or format.
+    InvalidField(&'static str),
+    /// A config requests a feature not supported by this connect slice
+    /// (plaintext TLS, non-TCP transport, Vision flow, REALITY). Fail-closed.
+    Unsupported(&'static str),
 }
 
 impl std::fmt::Display for ConnectError {
@@ -85,7 +92,80 @@ impl std::fmt::Display for ConnectError {
             Self::Transport(err) => write!(f, "transport failed: {err}"),
             Self::Protocol(err) => write!(f, "protocol failed: {err}"),
             Self::InvalidTarget => f.write_str("target host is not a valid VLESS address"),
+            Self::MissingField(path) => write!(f, "config field is required: {path}"),
+            Self::InvalidField(path) => write!(f, "config field has invalid type/format: {path}"),
+            Self::Unsupported(field) => {
+                write!(f, "config requests unsupported feature: {field}")
+            }
         }
+    }
+}
+
+impl NodeSpec {
+    /// Build a [`NodeSpec`] from one already-decoded `proxies[]` JSON value
+    /// (as exposed by `aeris-config::ConfigDocument::proxies`). The destination
+    /// `target` is supplied by the caller — routing is a separate concern from
+    /// node identity.
+    ///
+    /// Fail-closed on this slice's scope: only VLESS-over-TCP is supported, so
+    /// a non-`tcp` network, a Vision `flow`, a `reality-opts` block, or a
+    /// missing/false `tls` is rejected as [`ConnectError::Unsupported`] rather
+    /// than silently downgraded. Field shapes are re-checked here because this
+    /// layer must not trust unvalidated input even when the caller ran the
+    /// structural checker (defence in depth).
+    pub fn from_proxy_json(
+        value: &serde_json::Value,
+        target: TargetSpec,
+    ) -> Result<Self, ConnectError> {
+        let obj = value
+            .as_object()
+            .ok_or(ConnectError::MissingField("proxies[]"))?;
+        let uuid = obj
+            .get("uuid")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(ConnectError::MissingField("proxies[].uuid"))?;
+        let server = obj
+            .get("server")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(ConnectError::MissingField("proxies[].server"))?;
+        let port = obj
+            .get("port")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or(ConnectError::InvalidField("proxies[].port"))?;
+
+        // This slice supports VLESS-over-TCP only; reject unsupported features.
+        if let Some(net) = obj.get("network").and_then(serde_json::Value::as_str)
+            && net != "tcp"
+        {
+            return Err(ConnectError::Unsupported("network"));
+        }
+        if let Some(flow) = obj.get("flow").and_then(serde_json::Value::as_str)
+            && !flow.is_empty()
+        {
+            return Err(ConnectError::Unsupported("flow (Vision)"));
+        }
+        if obj.get("reality-opts").is_some() {
+            return Err(ConnectError::Unsupported("reality-opts"));
+        }
+        match obj.get("tls").and_then(serde_json::Value::as_bool) {
+            Some(true) => {}
+            Some(false) => return Err(ConnectError::Unsupported("tls (plaintext)")),
+            None => return Err(ConnectError::MissingField("proxies[].tls")),
+        }
+
+        let server_name = obj
+            .get("servername")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        Ok(NodeSpec {
+            uuid: uuid.to_owned(),
+            server: server.to_owned(),
+            port,
+            server_name,
+            target,
+        })
     }
 }
 
@@ -281,5 +361,115 @@ mod tests {
         // never silently succeed.
         let result = resolve_server("aeris-interop-invalid.invalid", 443).await;
         assert!(result.is_err(), "must fail closed on unresolvable host");
+    }
+
+    fn proxy_json(value: serde_json::Value) -> serde_json::Value {
+        value
+    }
+
+    fn target() -> TargetSpec {
+        TargetSpec {
+            host: "127.0.0.1".to_owned(),
+            port: 80,
+        }
+    }
+
+    fn minimal_vless() -> serde_json::Value {
+        serde_json::json!({
+            "uuid": "11223344-5566-7788-9900-aabbccddeeff",
+            "server": "node.example",
+            "port": 443,
+            "tls": true
+        })
+    }
+
+    #[test]
+    fn from_proxy_json_maps_minimal_vless_tcp_tls() {
+        let spec = NodeSpec::from_proxy_json(&proxy_json(minimal_vless()), target()).expect("ok");
+        assert_eq!(spec.uuid, "11223344-5566-7788-9900-aabbccddeeff");
+        assert_eq!(spec.server, "node.example");
+        assert_eq!(spec.port, 443);
+        assert_eq!(spec.target.host, "127.0.0.1");
+        assert!(spec.server_name.is_none());
+    }
+
+    #[test]
+    fn from_proxy_json_requires_uuid_server_port_tls() {
+        let mut no_uuid = minimal_vless();
+        no_uuid.as_object_mut().unwrap().remove("uuid");
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&no_uuid, target()),
+            Err(ConnectError::MissingField("proxies[].uuid"))
+        ));
+        let mut no_tls = minimal_vless();
+        no_tls.as_object_mut().unwrap().remove("tls");
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&no_tls, target()),
+            Err(ConnectError::MissingField("proxies[].tls"))
+        ));
+        let bad_port = serde_json::json!({
+            "uuid": "11223344-5566-7788-9900-aabbccddeeff",
+            "server": "node.example",
+            "port": "443",
+            "tls": true
+        });
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&bad_port, target()),
+            Err(ConnectError::InvalidField("proxies[].port"))
+        ));
+    }
+
+    #[test]
+    fn from_proxy_json_rejects_unsupported_features_fail_closed() {
+        // Plaintext TLS is unsupported on this slice.
+        let mut plaintext = minimal_vless();
+        plaintext
+            .as_object_mut()
+            .unwrap()
+            .insert("tls".into(), serde_json::json!(false));
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&plaintext, target()),
+            Err(ConnectError::Unsupported(_))
+        ));
+        // Non-TCP network unsupported.
+        let mut ws = minimal_vless();
+        ws.as_object_mut()
+            .unwrap()
+            .insert("network".into(), serde_json::json!("ws"));
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&ws, target()),
+            Err(ConnectError::Unsupported(_))
+        ));
+        // Vision flow unsupported.
+        let mut vision = minimal_vless();
+        vision
+            .as_object_mut()
+            .unwrap()
+            .insert("flow".into(), serde_json::json!("xtls-rprx-vision"));
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&vision, target()),
+            Err(ConnectError::Unsupported(_))
+        ));
+        // REALITY unsupported on this slice.
+        let mut reality = minimal_vless();
+        reality.as_object_mut().unwrap().insert(
+            "reality-opts".into(),
+            serde_json::json!({ "public-key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8" }),
+        );
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&reality, target()),
+            Err(ConnectError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn from_proxy_json_servername_override() {
+        let mut spec_json = minimal_vless();
+        spec_json
+            .as_object_mut()
+            .unwrap()
+            .insert("servername".into(), serde_json::json!("sni.example"));
+        let spec = NodeSpec::from_proxy_json(&spec_json, target()).expect("ok");
+        assert_eq!(spec.server_name.as_deref(), Some("sni.example"));
     }
 }

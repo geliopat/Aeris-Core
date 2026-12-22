@@ -2,7 +2,135 @@ use aeris_config::{ConfigDocument, UserRules};
 use std::path::Path;
 use std::process::ExitCode;
 
-const HELP: &str = "Aeris Core (development scaffold)\nUsage: aeris help\n       aeris version\n       aeris config <check|test> FILE [--user-rules FILE]\nNetworking commands are not implemented yet.";
+const HELP: &str = "Aeris Core (development scaffold)\nUsage: aeris help\n       aeris version\n       aeris config <check|test> FILE [--user-rules FILE]\n       aeris connect FILE PROXY --target HOST:PORT\n       (connect: VLESS-over-TCP to a node; system trust store only)";
+
+/// Parse `HOST:PORT` into an [`aeris_connect::TargetSpec`].
+fn parse_target(spec: &str) -> Option<aeris_connect::TargetSpec> {
+    let (host, port) = spec.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(aeris_connect::TargetSpec {
+        host: host.to_owned(),
+        port,
+    })
+}
+
+/// Establish a VLESS-over-TCP connection to the named proxy in `path`, using
+/// the system trust store. Reports success/failure without surfacing secrets
+/// (the account id) or full remote URLs. The destination target is supplied
+/// explicitly — routing rules are a separate concern (stage 7+).
+fn run_connect(
+    path: &Path,
+    proxy_name: &std::ffi::OsStr,
+    target_spec: &std::ffi::OsStr,
+) -> ExitCode {
+    let target_str = match target_spec.to_str() {
+        Some(s) => s,
+        None => {
+            eprintln!("--target must be valid UTF-8 HOST:PORT");
+            return ExitCode::from(2);
+        }
+    };
+    let target = match parse_target(target_str) {
+        Some(t) => t,
+        None => {
+            eprintln!("--target must be HOST:PORT");
+            return ExitCode::from(2);
+        }
+    };
+    let proxy_str = match proxy_name.to_str() {
+        Some(s) => s,
+        None => {
+            eprintln!("proxy name must be valid UTF-8");
+            return ExitCode::from(2);
+        }
+    };
+
+    let document = match ConfigDocument::read(path) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(1);
+        }
+    };
+    // Structural validation gate before connecting (fail-closed).
+    if let Err(error) = document.check() {
+        eprintln!("config check failed: {error}");
+        return ExitCode::from(1);
+    }
+    let proxies = match document.proxies() {
+        Some(p) if !p.is_empty() => p,
+        _ => {
+            eprintln!("config has no proxies");
+            return ExitCode::from(1);
+        }
+    };
+    // Find the requested proxy by name.
+    let proxy_value = proxies.iter().find(|p| {
+        p.get("name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|n| n == proxy_str)
+    });
+    let proxy_value = match proxy_value {
+        Some(p) => p,
+        None => {
+            eprintln!("proxy not found: {proxy_str}");
+            return ExitCode::from(1);
+        }
+    };
+    let spec = match aeris_connect::NodeSpec::from_proxy_json(proxy_value, target) {
+        Ok(s) => s,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let tls = match aeris_tls::system_client_config() {
+        Ok(config) => std::sync::Arc::new(config),
+        Err(error) => {
+            eprintln!("system TLS config unavailable: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let transport = match aeris_connect::default_transport() {
+        Ok(t) => t,
+        Err(error) => {
+            eprintln!("transport unavailable: {error}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(_) => {
+            eprintln!("async runtime unavailable");
+            return ExitCode::from(1);
+        }
+    };
+    match runtime.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            aeris_connect::connect_node(&spec, &transport, tls),
+        )
+        .await
+    }) {
+        Ok(Ok(_session)) => {
+            println!("Connected to proxy '{proxy_str}' (VLESS-over-TCP).");
+            ExitCode::SUCCESS
+        }
+        Ok(Err(error)) => {
+            eprintln!("connect failed: {error}");
+            ExitCode::from(1)
+        }
+        Err(_) => {
+            eprintln!("connect timed out");
+            ExitCode::from(1)
+        }
+    }
+}
 
 /// Reads the profile and optional user rules, runs the structural check, and
 /// prints the report counters. Diagnostics never carry paths or content.
@@ -74,9 +202,35 @@ fn main() -> ExitCode {
         {
             run_config_check(Path::new(path), Some(Path::new(user_path)))
         }
+        [connect, path, proxy, flag, target] if connect == "connect" && flag == "--target" => {
+            run_connect(Path::new(path), proxy.as_os_str(), target.as_os_str())
+        }
         _ => {
             eprintln!("Unsupported command. Run aeris help.");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_target_accepts_host_port() {
+        let t = parse_target("127.0.0.1:8443").expect("valid");
+        assert_eq!(t.host, "127.0.0.1");
+        assert_eq!(t.port, 8443);
+        let t = parse_target("example.com:443").expect("domain");
+        assert_eq!(t.host, "example.com");
+        assert_eq!(t.port, 443);
+    }
+
+    #[test]
+    fn parse_target_rejects_malformed() {
+        assert!(parse_target("no-port").is_none());
+        assert!(parse_target(":80").is_none()); // empty host
+        assert!(parse_target("host:abc").is_none()); // non-numeric port
+        assert!(parse_target("host:99999").is_none()); // out of u16 range
     }
 }

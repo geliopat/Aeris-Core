@@ -14,6 +14,9 @@ aeris-transport = { version = "=0.1.0", path = "../aeris-transport" }
 aeris-vless = { version = "=0.1.0", path = "../aeris-vless" }
 # VLESS account id is a UUID; parsed at connect time. Apache-2.0 OR MIT.
 uuid = { version = "=1.29.3", features = ["v4"] }
+# Node-spec mapping from the already-decoded config JSON values (aeris-config
+# exposes the raw proxies[] array). serde_json is already in the workspace lock.
+serde_json = "=1.0.157"
 # TLS client config is supplied by the caller (aeris-tls system store in prod,
 # a test root in interop); rustls types are referenced for the signature.
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
@@ -24,5 +27,8 @@ tokio = { version = "=1.54.1", default-features = false, features = ["io-util", 
 [dev-dependencies]
 # Interop against a real Xray server: self-signed cert + async runtime.
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+# Config→NodeSpec interop proof: parse a real Mihomo-style YAML profile via
+# aeris-config's own decoder (serde_saphyr), keeping parser parity.
+aeris-config = { version = "=0.1.0", path = "../aeris-config" }
 rcgen = "=0.14.12"
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }

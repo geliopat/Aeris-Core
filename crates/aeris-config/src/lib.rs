@@ -407,6 +407,19 @@ impl ConfigDocument {
         &self.source
     }
 
+    /// The raw `proxies[]` array as parsed, or `None` when absent/not an array.
+    ///
+    /// This exposes the already-decoded values for downstream connection
+    /// mapping; it performs no validation and applies no defaults. Callers must
+    /// run [`ConfigDocument::check`] first (which validates each entry via
+    /// `protocol::check_proxy`) before treating an entry as connectable.
+    pub fn proxies(&self) -> Option<&[Value]> {
+        self.parsed
+            .get("proxies")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+    }
+
     pub fn check(&self) -> Result<CheckReport, Error> {
         self.check_with_user_rules(None)
     }

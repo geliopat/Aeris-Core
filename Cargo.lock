@@ -16,10 +16,12 @@ dependencies = [
 name = "aeris-connect"
 version = "0.1.0"
 dependencies = [
+ "aeris-config",
  "aeris-transport",
  "aeris-vless",
  "rcgen",
  "rustls",
+ "serde_json",
  "tokio",
  "uuid",
 ]
@@ -29,6 +31,10 @@ name = "aeris-core"
 version = "0.1.0"
 dependencies = [
  "aeris-config",
+ "aeris-connect",
+ "aeris-tls",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
