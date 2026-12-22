@@ -24,13 +24,16 @@
 //!   sets `initial_connection_window_size(15 MiB)`, which makes h2 emit exactly
 //!   that single update via `set_target_window_size` (`client.rs`) — wire-identical.
 //!
-//! Residual gap (`chromiumHold`, stream level): for bodies larger than the
-//! 6 MiB stream window the reference's "hold half, refund the excess" cadence is
-//! not reproduced by stock h2 (prompt per-consumption release). The large-body
-//! curve was not observable in the clean-room capture (Edge sent zero stream
-//! updates for a 64 KiB body), and inventing a curve without evidence would
-//! deviate from Chromium rather than toward it (D-26). Left documented, not
-//! forked.
+//! - Stream-level window cadence (`chromiumHold`): closed 2026-12-23 by a
+//!   clean-room capture (16 MiB body over a real h2 server, headless Edge):
+//!   Edge's stream WINDOW_UPDATE increments are 3145854/3153803/3153911 —
+//!   each ≈ 6 MiB window/2 (3145728) plus frame-boundary epsilon; the single
+//!   connection-level refund is 7864437 ≈ 15 MiB/2. That is exactly the
+//!   stock h2 policy (`flow_control.rs` UNCLAIMED_NUMERATOR/DENOMINATOR = 1/2:
+//!   update when unclaimed ≥ window/2, refund all unclaimed) — wire-identical
+//!   at both levels. Xray's `chromiumHold = window/2 − window/64`
+//!   (`common/http2/chromium.go` @ `cb0b20e`) is Xray's own proxy tuning, not
+//!   Edge's on-wire cadence; no fork required (D-26: evidence over invention).
 //!
 //! Connection topology mirrors the reference and the existing packet-up path:
 //! a FRESH TCP+TLS+h2 exchange per request (`splithttp/dialer.go` dials per
