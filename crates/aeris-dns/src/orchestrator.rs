@@ -32,11 +32,14 @@ pub enum OrchestratorError {
     AllEndpointsFailed(String),
 }
 
-/// Orchestrated resolver: policy plan → transports → cache.
+/// Orchestrated resolver: policy plan → transports → cache, with an
+/// optional Fake-IP front layer (DNS-03): unfiltered names in `fake-ip`
+/// mode get a synthetic answer; filtered names resolve through the plan.
 pub struct OrchestratedResolver {
     bootstrap: BootstrapResolver,
     tls: TlsConfigProvider,
     cache: DnsCache,
+    fakeip: Option<crate::fakeip::FakeIpEngine>,
 }
 
 impl OrchestratedResolver {
@@ -46,7 +49,48 @@ impl OrchestratedResolver {
             bootstrap,
             tls,
             cache,
+            fakeip: None,
         }
+    }
+
+    /// Attach a Fake-IP engine (owner prod: enhanced-mode fake-ip,
+    /// range 198.18.0.1/16).
+    pub fn with_fakeip(mut self, engine: crate::fakeip::FakeIpEngine) -> Self {
+        self.fakeip = Some(engine);
+        self
+    }
+
+    /// Entry point honoring Fake-IP mode before the policy plan. Only
+    /// Qtype::A gets a synthetic answer (Mihomo fake-ip semantics for
+    /// A; AAAA falls through to real resolution — documented deviation,
+    /// stage 7 scope). Filtered names always resolve for real.
+    pub fn resolve_entry(
+        &mut self,
+        plan: &ResolutionPlan,
+        name: &str,
+        qtype: Qtype,
+    ) -> Result<DnsResponse, OrchestratorError> {
+        if let Some(engine) = self.fakeip.as_mut()
+            && qtype == Qtype::A
+            && let Some(ip) = engine.allocate(name)
+        {
+            return Ok(DnsResponse {
+                id: 0,
+                rcode: 0,
+                answers: vec![wire::Record {
+                    name: name.to_owned(),
+                    qtype,
+                    ttl: 60,
+                    data: wire::RecordData::A(ip),
+                }],
+            });
+        }
+        self.resolve(plan, name, qtype)
+    }
+
+    /// Reverse lookup: fake IP → original name (routing layer input).
+    pub fn fake_reverse(&self, ip: std::net::IpAddr) -> Option<String> {
+        self.fakeip.as_ref()?.reverse(ip)
     }
 
     /// Resolve one name through a policy plan.
@@ -182,6 +226,48 @@ mod tests {
 
     fn dead_tls() -> TlsConfigProvider {
         Arc::new(|| Err("no tls in unit test".into()))
+    }
+
+    #[test]
+    fn fakeip_front_layer_allocates_and_filters() {
+        let mut res =
+            OrchestratedResolver::new(BootstrapResolver::new(vec![]), dead_tls(), DnsCache::new())
+                .with_fakeip(
+                    crate::fakeip::FakeIpEngine::new(
+                        crate::fakeip::OWNER_FAKE_IP_RANGE,
+                        &["+dns.sweetyyoba.com".to_string()],
+                        None,
+                    )
+                    .expect("range"),
+                );
+        // Unfiltered name → synthetic fake IP, no network touched.
+        let resp = res
+            .resolve_entry(
+                &ResolutionPlan::Chain(vec![], vec![], false),
+                "www.youtube.com",
+                Qtype::A,
+            )
+            .expect("fake answer");
+        assert_eq!(resp.rcode, 0);
+        let wire::RecordData::A(ip) = &resp.answers[0].data else {
+            panic!("expected A");
+        };
+        assert!(ip.octets() >= [198, 18, 0, 2]);
+        // Reverse lookup works for the routing layer.
+        assert_eq!(
+            res.fake_reverse(std::net::IpAddr::V4(*ip)).as_deref(),
+            Some("www.youtube.com")
+        );
+        // Filtered name → falls through to the empty chain → typed error
+        // (proves it did NOT get a fake answer).
+        let err = res
+            .resolve_entry(
+                &ResolutionPlan::Chain(vec![], vec![], false),
+                "x.dns.sweetyyoba.com",
+                Qtype::A,
+            )
+            .expect_err("filtered must not fake");
+        assert!(matches!(err, OrchestratorError::AllEndpointsFailed(_)));
     }
 
     #[test]
