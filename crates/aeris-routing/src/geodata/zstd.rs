@@ -1586,12 +1586,18 @@ fn decode_sequences(
             }
         } else {
             let bits = rdr.read_bits(n, true, ZstdError::SeqStreamOverread)?;
-            let ml_mask = if ml_b > 0 { (1u32 << ml_b) - 1 } else { 0 };
-            let of_mask = if mo_b > 0 { (1u32 << mo_b) - 1 } else { 0 };
+            // State-update layout is [OF.nbBits][ML.nbBits][LL.nbBits] from
+            // LSB. The reference keys the shifts/masks on the per-state
+            // transition bit counts (nb_bits) — NOT the symbol value extra
+            // bits (add_bits) that drive literal/match decoding above.
+            let ml_nb = ml_e.nb_bits as u32;
+            let of_nb = of_e.nb_bits as u32;
+            let ml_mask = (1u32 << (ml_nb & 15)) - 1;
+            let of_mask = (1u32 << (of_nb & 15)) - 1;
             // Reference masks shift counts with & 31 (uint semantics);
             // keep the masks so corrupt wide tables cannot panic here.
-            let ll_add = bits >> ((ml_b + mo_b) & 31);
-            let ml_add = (bits >> (mo_b & 31)) & ml_mask;
+            let ll_add = bits >> ((ml_nb + of_nb) & 31);
+            let ml_add = (bits >> (of_nb & 31)) & ml_mask;
             let of_add = bits & of_mask;
             let masks = [
                 tables[TABLE_LL].as_ref().unwrap().mask(),
@@ -1919,11 +1925,13 @@ pub fn decode_frame(input: &[u8], max_decoded: usize) -> Result<DecodedFrame, Zs
                 pos += size;
                 // Reference architecture: the block output buffer is
                 // separate from the history slice, so match copies never
-                // alias the destination.
-                let hist_len = content.len().saturating_sub(window);
+                // alias the destination. The history is the trailing
+                // `min(content.len(), window)` bytes already decoded — the
+                // exact span a match offset can legally reach back to.
+                let hist_start = content.len().saturating_sub(window);
                 let mut block_out: Vec<u8> = Vec::new();
                 {
-                    let hist = &content[..hist_len];
+                    let hist = &content[hist_start..];
                     decode_compressed_block(
                         data,
                         window,
