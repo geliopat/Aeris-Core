@@ -6,7 +6,7 @@
 //! so the connect layer stays async-clean.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -121,52 +121,32 @@ impl DnsTransport for DotTransport {
     }
 }
 
-/// DoH (RFC 8484): POST application/dns-message over HTTPS.
+/// DoH (RFC 8484): GET application/dns-message over HTTPS. The endpoint
+/// address is PRE-RESOLVED by the bootstrap layer (plain DNS from the
+/// config's `default-nameserver`) — the transport never touches the
+/// system resolver and never resolves via another DoH endpoint (no
+/// cycle; owner decision 23.12). `server_name` is the SNI/Host name.
 pub struct DohTransport {
-    /// Full query URL prefix, e.g. `https://1.1.1.1/dns-query`.
-    pub url: String,
-    /// Host header / SNI name.
+    /// Pre-resolved endpoint address.
+    pub addr: SocketAddr,
+    /// URL path prefix, e.g. `/dns-query`.
+    pub path: String,
+    /// SNI + Host header name.
     pub server_name: String,
     pub config: std::sync::Arc<rustls::ClientConfig>,
 }
 
 impl DnsTransport for DohTransport {
     fn query(&self, wire: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
-        // Parse the URL minimally: scheme https, host, path.
-        let rest = self
-            .url
-            .strip_prefix("https://")
-            .ok_or_else(|| DnsTransportError::Io("doh: only https URLs".into()))?;
-        let (hostport, path) = match rest.split_once('/') {
-            Some((h, p)) => (h, format!("/{p}")),
-            None => (rest, "/".to_string()),
-        };
-        let port = match hostport.split_once(':') {
-            Some((_, p)) => p
-                .parse::<u16>()
-                .map_err(|_| DnsTransportError::Io("bad port".into()))?,
-            None => 443,
-        };
-        let host = hostport.split(':').next().unwrap_or(hostport);
-        // Resolve hostname to an IP (DoH endpoints are usually named);
-        // IP literals parse directly. Fail-closed on no address.
-        let addr: SocketAddr = host.parse::<SocketAddr>().unwrap_or_else(|_| {
-            format!("{host}:{port}")
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut it| it.next())
-                .expect("doh endpoint resolves")
-        });
-
-        let mut stream = connect_tcp(&addr)?;
-        let mut tls = tls_connect(&addr, &self.server_name, self.config.clone())?;
+        let mut stream = connect_tcp(&self.addr)?;
+        let mut tls = tls_connect(&self.addr, &self.server_name, self.config.clone())?;
         tls_start(&mut tls, &mut stream)?;
 
         // Base64url (RFC 4648 §5) of the wire message for the ?dns= param.
         let b64 = base64url(wire);
         let request = format!(
-            "GET {path}?dns={b64} HTTP/1.1\r\nHost: {}\r\nAccept: application/dns-message\r\nConnection: close\r\n\r\n",
-            self.server_name
+            "GET {}?dns={b64} HTTP/1.1\r\nHost: {}\r\nAccept: application/dns-message\r\nConnection: close\r\n\r\n",
+            self.path, self.server_name
         );
         tls.writer()
             .write_all(request.as_bytes())

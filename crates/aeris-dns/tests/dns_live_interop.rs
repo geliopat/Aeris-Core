@@ -41,9 +41,17 @@ fn classify(raw: Vec<u8>) -> Cell {
     }
 }
 
-fn doh_cell(host: &str, sni: &str) -> Cell {
+fn doh_cell(host: &str, sni: &str, bootstrap: &aeris_dns::BootstrapResolver) -> Cell {
+    // Owner decision 23.12: endpoint hostnames resolve through the plain
+    // DNS bootstrap layer (config default-nameserver), never the system
+    // resolver and never another DoH endpoint.
+    let resolved = match bootstrap.resolve(host, 443) {
+        Ok(a) => a,
+        Err(e) => return Cell::Fail(format!("bootstrap: {e}")),
+    };
     let t = DohTransport {
-        url: format!("https://{host}/dns-query"),
+        addr: resolved.addr,
+        path: "/dns-query".into(),
         server_name: sni.into(),
         config: tls_config(),
     };
@@ -127,6 +135,14 @@ fn fmt(cell: &Cell) -> String {
 #[test]
 #[ignore = "live network gate: real resolvers, owner decision 23.12"]
 fn live_all_targets_all_protocols() {
+    // Bootstrap layer: plain DNS to the config's default-nameserver
+    // (1.1.1.1, 8.8.8.8) — resolves named DoH endpoints per owner 23.12.
+    let bootstrap = aeris_dns::BootstrapResolver::new(
+        ["1.1.1.1:53", "8.8.8.8:53"]
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect(),
+    );
     let owner_ip: String = "dns.sweetyyoba.com:53"
         .to_socket_addrs()
         .expect("resolve owner")
@@ -139,7 +155,10 @@ fn live_all_targets_all_protocols() {
         (
             "PRIMARY dns.sweetyyoba.com",
             vec![
-                ("DoH", doh_cell("dns.sweetyyoba.com", "dns.sweetyyoba.com")),
+                (
+                    "DoH",
+                    doh_cell("dns.sweetyyoba.com", "dns.sweetyyoba.com", &bootstrap),
+                ),
                 ("UDP53", udp_cell(&owner_ip)),
                 ("TCP53", tcp_cell(&owner_ip)),
                 ("DoT", dot_cell(&owner_ip, "dns.sweetyyoba.com")),
@@ -149,7 +168,7 @@ fn live_all_targets_all_protocols() {
         (
             "SUPPL 1.1.1.1",
             vec![
-                ("DoH", doh_cell("1.1.1.1", "1.1.1.1")),
+                ("DoH", doh_cell("1.1.1.1", "1.1.1.1", &bootstrap)),
                 ("UDP53", udp_cell("1.1.1.1")),
                 ("TCP53", tcp_cell("1.1.1.1")),
                 ("DoT", dot_cell("1.1.1.1", "1.1.1.1")),
@@ -159,7 +178,7 @@ fn live_all_targets_all_protocols() {
         (
             "SUPPL 8.8.8.8",
             vec![
-                ("DoH", doh_cell("dns.google", "dns.google")),
+                ("DoH", doh_cell("dns.google", "dns.google", &bootstrap)),
                 ("UDP53", udp_cell("8.8.8.8")),
                 ("TCP53", tcp_cell("8.8.8.8")),
                 ("DoT", dot_cell("8.8.8.8", "8.8.8.8")),

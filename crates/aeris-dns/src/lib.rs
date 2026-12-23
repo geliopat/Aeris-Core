@@ -4,11 +4,14 @@
 //! (nameserver-policy, fallback-filter) and Fake-IP (DNS-03) build on top;
 //! DPI uses the same rules per D-38 (no separate DNS contour).
 
+pub mod bootstrap;
 pub mod cache;
 pub mod client;
 mod tls;
 pub mod transports;
 pub mod wire;
+
+pub use bootstrap::{BootstrapAddress, BootstrapError, BootstrapResolver, resolve_endpoint};
 
 pub use cache::{DnsCache, NEGATIVE_TTL_SECS};
 pub use client::{DnsClient, DnsResolveError, build_client};
