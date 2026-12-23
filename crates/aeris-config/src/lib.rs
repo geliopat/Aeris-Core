@@ -427,6 +427,67 @@ impl ConfigDocument {
             .map(Vec::as_slice)
     }
 
+    // -- Lazy reload/geo accessors (stage 8 п.4) ---------------------------
+    //
+    // These expose already-decoded raw values for the reload/geo integration
+    // layer; like [`ConfigDocument::proxies`] they perform no validation and
+    // apply no defaults — the consumer owns the reference defaults (see
+    // `aeris_reload::GeoSettings` for the geox-url/interval defaults and
+    // `aeris_reload::HttpWiring` for the ETag/UA defaults). A missing or
+    // wrongly-typed value reads as `None`; reads are strict (no weak typing).
+
+    /// The raw `rule-providers` map (provider name → schema mapping), or
+    /// `None` when absent or not a map.
+    pub fn rule_providers(&self) -> Option<&Map<String, Value>> {
+        self.parsed.get("rule-providers").and_then(Value::as_object)
+    }
+
+    /// The raw `proxy-providers` map, or `None` when absent or not a map.
+    pub fn proxy_providers(&self) -> Option<&Map<String, Value>> {
+        self.parsed
+            .get("proxy-providers")
+            .and_then(Value::as_object)
+    }
+
+    /// The raw `geox-url` map (keys `geoip`/`mmdb`/`asn`/`geosite`), or
+    /// `None` when absent or not a map. Values pass through verbatim (no
+    /// join/resolve — parity with the reference geox-url handling).
+    pub fn geox_url(&self) -> Option<&Map<String, Value>> {
+        self.parsed.get("geox-url").and_then(Value::as_object)
+    }
+
+    /// `geo-auto-update` as a bool, or `None` when absent/not a bool.
+    /// Reference default: false.
+    pub fn geo_auto_update(&self) -> Option<bool> {
+        self.parsed.get("geo-auto-update").and_then(Value::as_bool)
+    }
+
+    /// `geo-update-interval` as an integer, or `None` when absent/not an
+    /// integer. Reference default: 24 (hours).
+    pub fn geo_update_interval(&self) -> Option<i64> {
+        self.parsed
+            .get("geo-update-interval")
+            .and_then(Value::as_i64)
+    }
+
+    /// `etag-support` as a bool, or `None` when absent/not a bool.
+    /// Reference default: true.
+    pub fn etag_support(&self) -> Option<bool> {
+        self.parsed.get("etag-support").and_then(Value::as_bool)
+    }
+
+    /// `global-ua` as a string, or `None` when absent/not a string.
+    /// Reference default: `clash.meta/<version>`.
+    pub fn global_ua(&self) -> Option<&str> {
+        self.parsed.get("global-ua").and_then(Value::as_str)
+    }
+
+    /// `geodata-mode` as a bool, or `None` when absent/not a bool.
+    /// Reference default: false.
+    pub fn geodata_mode(&self) -> Option<bool> {
+        self.parsed.get("geodata-mode").and_then(Value::as_bool)
+    }
+
     pub fn check(&self) -> Result<CheckReport, Error> {
         self.check_with_user_rules(None)
     }

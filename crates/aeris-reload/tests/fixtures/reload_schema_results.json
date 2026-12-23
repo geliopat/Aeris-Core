@@ -1,0 +1,1247 @@
+[
+  {
+    "id": "R01",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "mrs",
+      "header": {
+        "User-Agent": [
+          "a"
+        ]
+      },
+      "interval": 300,
+      "path": "p",
+      "path_in_bundle": "b.mrs",
+      "payload": [
+        "a",
+        "b"
+      ],
+      "proxy": "pr",
+      "size_limit": 1048576,
+      "type": "http",
+      "url": "http://x/y"
+    }
+  },
+  {
+    "id": "R02",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "classical",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R03",
+    "schema": "rule",
+    "ok": false,
+    "error": "'' has unset fields: behavior"
+  },
+  {
+    "id": "R04",
+    "schema": "rule",
+    "ok": false,
+    "error": "'' has unset fields: type"
+  },
+  {
+    "id": "R05",
+    "schema": "rule",
+    "ok": false,
+    "error": "'' has unset fields: behavior, type"
+  },
+  {
+    "id": "R06",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "",
+      "url": ""
+    }
+  },
+  {
+    "id": "R07",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R08",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 300,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R09",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 16,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R10",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 8,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R11",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 5,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R12",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 1,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R13",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": -2,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R14",
+    "schema": "rule",
+    "ok": false,
+    "error": "'interval' expected type 'int', got unconvertible type 'bool'"
+  },
+  {
+    "id": "R15",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "123",
+      "url": ""
+    }
+  },
+  {
+    "id": "R16",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "1.5E+00",
+      "url": ""
+    }
+  },
+  {
+    "id": "R17",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 1024,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R18",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 2,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R19",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [
+        "a",
+        "b",
+        ""
+      ],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R20",
+    "schema": "rule",
+    "ok": false,
+    "error": "'payload' is not a slice"
+  },
+  {
+    "id": "R21",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [
+        "5"
+      ],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R22",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R23",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {
+        "X": [
+          "v1",
+          "v2"
+        ]
+      },
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R24",
+    "schema": "rule",
+    "ok": false,
+    "error": "'header[X]' is not a slice"
+  },
+  {
+    "id": "R25",
+    "schema": "rule",
+    "ok": false,
+    "error": "filed header[X] invalid"
+  },
+  {
+    "id": "R26",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 60,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R27",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R28",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R29",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R30",
+    "schema": "rule",
+    "ok": false,
+    "error": "'behavior' expected type 'string', got unconvertible type '[]interface {}','interval' expected type 'int', got unconvertible type 'bool'"
+  },
+  {
+    "id": "R31",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 1000,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R32",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"_1\": invalid syntax"
+  },
+  {
+    "id": "R33",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"1_\": invalid syntax"
+  },
+  {
+    "id": "R34",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"1__0\": invalid syntax"
+  },
+  {
+    "id": "R35",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 1,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R36",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R37",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 42,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R38",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"99999999999999999999\": value out of range"
+  },
+  {
+    "id": "R39",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "7",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R40",
+    "schema": "rule",
+    "ok": false,
+    "error": "'type' expected type 'string', got unconvertible type 'bool'"
+  },
+  {
+    "id": "P01",
+    "schema": "proxy",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "age_secret_key": "AGE-SECRET",
+      "dialer_proxy": "dp",
+      "exclude_filter": "ef",
+      "exclude_type": "et",
+      "filter": "f",
+      "header": {
+        "U": [
+          "a"
+        ]
+      },
+      "health_check": {
+        "enable": true,
+        "expected_status": "204",
+        "interval": 60,
+        "lazy": false,
+        "test_timeout": 5,
+        "url": "http://cp"
+      },
+      "interval": 120,
+      "path": "p",
+      "payload": [
+        {
+          "name": "p1",
+          "type": "ss"
+        }
+      ],
+      "payload_count": 1,
+      "proxy": "pr",
+      "size_limit": 2048,
+      "type": "http",
+      "url": "http://x/y"
+    }
+  },
+  {
+    "id": "P02",
+    "schema": "proxy",
+    "ok": false,
+    "error": "'' has unset fields: type"
+  },
+  {
+    "id": "P03",
+    "schema": "proxy",
+    "ok": false,
+    "error": "'health-check' has unset fields: enable"
+  },
+  {
+    "id": "P04",
+    "schema": "proxy",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "age_secret_key": "",
+      "dialer_proxy": "",
+      "exclude_filter": "",
+      "exclude_type": "",
+      "filter": "",
+      "header": {},
+      "health_check": {
+        "enable": false,
+        "expected_status": "",
+        "interval": 0,
+        "lazy": true,
+        "test_timeout": 0,
+        "url": ""
+      },
+      "interval": 0,
+      "path": "",
+      "payload": [],
+      "payload_count": 0,
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "P05",
+    "schema": "proxy",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "age_secret_key": "",
+      "dialer_proxy": "",
+      "exclude_filter": "",
+      "exclude_type": "",
+      "filter": "",
+      "header": {},
+      "health_check": {
+        "enable": true,
+        "expected_status": "",
+        "interval": 0,
+        "lazy": true,
+        "test_timeout": 0,
+        "url": "u"
+      },
+      "interval": 0,
+      "path": "",
+      "payload": [],
+      "payload_count": 0,
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "P06",
+    "schema": "proxy",
+    "ok": false,
+    "error": "'health-check.enable' expected type 'bool', got unconvertible type 'string'"
+  },
+  {
+    "id": "P07",
+    "schema": "proxy",
+    "ok": false,
+    "error": "'health-check.enable' expected type 'bool', got unconvertible type 'float64'"
+  },
+  {
+    "id": "P08",
+    "schema": "proxy",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "age_secret_key": "",
+      "dialer_proxy": "",
+      "exclude_filter": "",
+      "exclude_type": "",
+      "filter": "",
+      "header": {},
+      "health_check": {
+        "enable": false,
+        "expected_status": "",
+        "interval": 0,
+        "lazy": true,
+        "test_timeout": 0,
+        "url": ""
+      },
+      "interval": 0,
+      "path": "",
+      "payload": [],
+      "payload_count": 0,
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "P09",
+    "schema": "proxy",
+    "ok": false,
+    "error": "'health-check' expected a map, got 'string'"
+  },
+  {
+    "id": "P10",
+    "schema": "proxy",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "age_secret_key": "",
+      "dialer_proxy": "",
+      "exclude_filter": "",
+      "exclude_type": "",
+      "filter": "",
+      "header": {},
+      "health_check": {
+        "enable": false,
+        "expected_status": "",
+        "interval": 0,
+        "lazy": true,
+        "test_timeout": 0,
+        "url": ""
+      },
+      "interval": 0,
+      "path": "",
+      "payload": [
+        {
+          "name": "p1"
+        },
+        null
+      ],
+      "payload_count": 2,
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "P11",
+    "schema": "proxy",
+    "ok": false,
+    "error": "'payload' is not a slice"
+  },
+  {
+    "id": "P12",
+    "schema": "proxy",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "age_secret_key": "AGE-SECRET",
+      "dialer_proxy": "dp",
+      "exclude_filter": "",
+      "exclude_type": "",
+      "filter": "",
+      "header": {},
+      "health_check": {
+        "enable": false,
+        "expected_status": "",
+        "interval": 0,
+        "lazy": true,
+        "test_timeout": 0,
+        "url": ""
+      },
+      "interval": 0,
+      "path": "",
+      "payload": [],
+      "payload_count": 0,
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "P13",
+    "schema": "proxy",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "age_secret_key": "",
+      "dialer_proxy": "",
+      "exclude_filter": "",
+      "exclude_type": "5",
+      "filter": "",
+      "header": {},
+      "health_check": {
+        "enable": false,
+        "expected_status": "",
+        "interval": 0,
+        "lazy": true,
+        "test_timeout": 0,
+        "url": ""
+      },
+      "interval": 0,
+      "path": "",
+      "payload": [],
+      "payload_count": 0,
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "P14",
+    "schema": "proxy",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "age_secret_key": "",
+      "dialer_proxy": "",
+      "exclude_filter": "",
+      "exclude_type": "",
+      "filter": "",
+      "header": {},
+      "health_check": {
+        "enable": false,
+        "expected_status": "",
+        "interval": 0,
+        "lazy": true,
+        "test_timeout": 0,
+        "url": ""
+      },
+      "interval": 0,
+      "path": "",
+      "payload": [],
+      "payload_count": 0,
+      "proxy": "",
+      "size_limit": 1024,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "P15",
+    "schema": "proxy",
+    "ok": false,
+    "error": "'override.tfo' expected type 'bool', got unconvertible type 'string'"
+  },
+  {
+    "id": "P16",
+    "schema": "proxy",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "age_secret_key": "",
+      "dialer_proxy": "",
+      "exclude_filter": "",
+      "exclude_type": "",
+      "filter": "",
+      "header": {},
+      "health_check": {
+        "enable": false,
+        "expected_status": "",
+        "interval": 0,
+        "lazy": true,
+        "test_timeout": 0,
+        "url": ""
+      },
+      "interval": 0,
+      "path": "",
+      "payload": [],
+      "payload_count": 0,
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "P17",
+    "schema": "proxy",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "age_secret_key": "",
+      "dialer_proxy": "",
+      "exclude_filter": "",
+      "exclude_type": "",
+      "filter": "",
+      "header": {},
+      "health_check": {
+        "enable": true,
+        "expected_status": "204",
+        "interval": 60,
+        "lazy": false,
+        "test_timeout": 2,
+        "url": ""
+      },
+      "interval": 0,
+      "path": "",
+      "payload": [],
+      "payload_count": 0,
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "P18",
+    "schema": "proxy",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "age_secret_key": "",
+      "dialer_proxy": "",
+      "exclude_filter": "",
+      "exclude_type": "",
+      "filter": "3.5E+00",
+      "header": {},
+      "health_check": {
+        "enable": false,
+        "expected_status": "",
+        "interval": 0,
+        "lazy": true,
+        "test_timeout": 0,
+        "url": ""
+      },
+      "interval": 0,
+      "path": "",
+      "payload": [],
+      "payload_count": 0,
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R41",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 8,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R42",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"0x\": invalid syntax"
+  },
+  {
+    "id": "R43",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"0x_\": invalid syntax"
+  },
+  {
+    "id": "R44",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"08\": invalid syntax"
+  },
+  {
+    "id": "R45",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"0b2\": invalid syntax"
+  },
+  {
+    "id": "R46",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": -16,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R47",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 31,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R48",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 15,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R49",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R50",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 9223372036854775807,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R51",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"9223372036854775808\": value out of range"
+  },
+  {
+    "id": "R52",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": -9223372036854775808,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "file",
+      "url": ""
+    }
+  },
+  {
+    "id": "R53",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"-9223372036854775809\": value out of range"
+  },
+  {
+    "id": "R54",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"\": invalid syntax"
+  },
+  {
+    "id": "R55",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"1e3\": invalid syntax"
+  },
+  {
+    "id": "R56",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \" 42\": invalid syntax"
+  },
+  {
+    "id": "R57",
+    "schema": "rule",
+    "ok": false,
+    "error": "cannot parse 'interval' as int: strconv.ParseInt: parsing \"42 \": invalid syntax"
+  },
+  {
+    "id": "R58",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "-0E+00",
+      "url": ""
+    }
+  },
+  {
+    "id": "R59",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "1E+100",
+      "url": ""
+    }
+  },
+  {
+    "id": "R60",
+    "schema": "rule",
+    "ok": true,
+    "error": "",
+    "fields": {
+      "behavior": "domain",
+      "format": "",
+      "header": {},
+      "interval": 0,
+      "path": "",
+      "path_in_bundle": "",
+      "payload": [],
+      "proxy": "",
+      "size_limit": 0,
+      "type": "1.25E-10",
+      "url": ""
+    }
+  }
+]

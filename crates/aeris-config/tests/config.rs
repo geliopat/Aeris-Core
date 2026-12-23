@@ -874,3 +874,100 @@ fn section_two_diagnostics_do_not_echo_values() {
         "diagnostic carries the field path"
     );
 }
+
+#[test]
+fn reload_accessors_read_raw_values_lazily() {
+    // Every reload/geo accessor field present with reference shapes.
+    let source = "\
+mode: rule
+rule-providers:
+  private:
+    type: http
+    behavior: ipcidr
+    url: https://rules.example/private.yaml
+proxy-providers:
+  provider-sub:
+    type: http
+    url: https://sub.example/sub.yaml
+geox-url:
+  geoip: https://geo.example/geoip.dat
+  mmdb: https://geo.example/geoip.metadb
+  asn: https://geo.example/GeoLite2-ASN.mmdb
+  geosite: https://geo.example/geosite.dat
+geo-auto-update: true
+geo-update-interval: 48
+etag-support: false
+global-ua: aeris-test/1.0
+geodata-mode: true
+";
+    let doc = parse(source);
+    // Provider maps read lazily.
+    let rule = doc.rule_providers().expect("rule-providers map");
+    assert_eq!(rule.len(), 1);
+    assert!(rule.contains_key("private"));
+    assert!(
+        doc.proxy_providers()
+            .expect("proxy-providers map")
+            .contains_key("provider-sub")
+    );
+    // geox-url values pass through verbatim.
+    let geox = doc.geox_url().expect("geox-url map");
+    assert_eq!(
+        geox.get("geoip").and_then(|v| v.as_str()),
+        Some("https://geo.example/geoip.dat")
+    );
+    assert_eq!(
+        geox.get("mmdb").and_then(|v| v.as_str()),
+        Some("https://geo.example/geoip.metadb")
+    );
+    assert_eq!(
+        geox.get("asn").and_then(|v| v.as_str()),
+        Some("https://geo.example/GeoLite2-ASN.mmdb")
+    );
+    assert_eq!(
+        geox.get("geosite").and_then(|v| v.as_str()),
+        Some("https://geo.example/geosite.dat")
+    );
+    // Scalars read lazily.
+    assert_eq!(doc.geo_auto_update(), Some(true));
+    assert_eq!(doc.geo_update_interval(), Some(48));
+    assert_eq!(doc.etag_support(), Some(false));
+    assert_eq!(doc.global_ua(), Some("aeris-test/1.0"));
+    assert_eq!(doc.geodata_mode(), Some(true));
+}
+
+#[test]
+fn reload_accessors_return_none_when_absent_or_wrong_type() {
+    // Absent fields → None (reference defaults are the consumer's job).
+    let doc = parse("mode: rule\n");
+    assert!(doc.rule_providers().is_none());
+    assert!(doc.proxy_providers().is_none());
+    assert!(doc.geox_url().is_none());
+    assert_eq!(doc.geo_auto_update(), None);
+    assert_eq!(doc.geo_update_interval(), None);
+    assert_eq!(doc.etag_support(), None);
+    assert_eq!(doc.global_ua(), None);
+    assert_eq!(doc.geodata_mode(), None);
+
+    // Wrong types → None (strict raw reads, no weak typing; parse() does not
+    // validate, so the document still decodes).
+    let doc = parse(
+        "mode: rule\n\
+geo-auto-update: 'yes'\n\
+geo-update-interval: '48'\n\
+etag-support: 1\n\
+global-ua: 42\n\
+geodata-mode: []\n\
+rule-providers: []\n\
+proxy-providers: null\n\
+geox-url: 'x'\n",
+    );
+    assert_eq!(doc.geo_auto_update(), None);
+    assert_eq!(doc.geo_update_interval(), None);
+    assert_eq!(doc.etag_support(), None);
+    assert_eq!(doc.global_ua(), None);
+    assert_eq!(doc.geodata_mode(), None);
+    assert!(doc.rule_providers().is_none());
+    assert!(doc.proxy_providers().is_none());
+    assert!(doc.geox_url().is_none());
+}
