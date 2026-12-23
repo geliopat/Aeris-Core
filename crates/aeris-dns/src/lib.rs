@@ -13,6 +13,7 @@ pub mod orchestrator;
 pub mod policy;
 pub mod rebind;
 pub mod sniffer;
+pub mod stamps;
 mod tls;
 pub mod transports;
 pub mod wire;
@@ -30,6 +31,7 @@ pub use client::{DnsClient, DnsResolveError, build_client};
 pub use fakeip::{DEFAULT_FAKE_IP_TTL, FakeIpEngine, OWNER_FAKE_IP_RANGE, parse_range};
 pub use fakestore::{FakeIpStore, FakeIpStoreError};
 pub use sniffer::{SniffError, SniffResult, sniff_http_host, sniff_tls_sni};
+pub use stamps::parse_stamp;
 pub use transports::{
     DnsTransport, DnsTransportError, DohTransport, DotTransport, TcpTransport, UdpTransport,
 };
