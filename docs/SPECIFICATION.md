@@ -44,7 +44,7 @@ VPN и Zapret2 включаются, выключаются и перезапу�
 
 DNS: UDP/TCP, DoH HTTP/1.1/2/3, DoT, DoQ, опциональный DNSSEC; Fake-IP, Redir-Host, Hybrid; политики резолверов и маршрутизации, защита утечек, независимая работа DNS, кэширование, диагностика. Системный DNS только при явной настройке, никаких незаявленных внешних резервных DNS. DNSCrypt/ODoH отложены.
 
-Маршрутизация: первое совпадение, правила пользователя выше правил подписки. Группы select/url-test/fallback/load-balance/smart/adaptive; данные GeoIP/GeoSite, MRS/MMDB, rule providers; dialer-proxy, статистика соединений, kill switch и исключения. Подробности — CONFIGURATION.
+Маршрутизация: первое совпадение, правила пользователя выше правил подписки. Группы select/url-test/fallback/load-balance (D-39); данные GeoIP/GeoSite, MRS/MMDB, rule providers; dialer-proxy, статистика соединений, kill switch и исключения. Подробности — CONFIGURATION.
 
 ## 5. Конфигурация и подписки
 
