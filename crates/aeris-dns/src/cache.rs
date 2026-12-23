@@ -90,6 +90,47 @@ impl DnsCache {
     pub fn advance(&mut self, d: Duration) {
         self.now += d;
     }
+
+    /// DNS-04 stale-while-revalidate: returns `(fresh, stale)`. When the
+    /// entry expired recently (within `stale_window`), the stale value is
+    /// offered alongside a refresh signal — the caller may serve stale and
+    /// refresh asynchronously (Mihomo-style), never silently serving
+    /// arbitrarily old data.
+    pub fn get_stale(
+        &mut self,
+        name: &str,
+        qtype: Qtype,
+        stale_window: Duration,
+    ) -> (Option<DnsResponse>, Option<DnsResponse>) {
+        let key = (name.to_ascii_lowercase(), qtype);
+        let entry = match self.map.get(&key) {
+            Some(e) => e,
+            None => return (None, None),
+        };
+        if self.now < entry.expires_at {
+            return (Some(entry.resp.clone()), None);
+        }
+        let fresh_enough = self.now.duration_since(entry.expires_at) <= stale_window;
+        (None, fresh_enough.then(|| entry.resp.clone()))
+    }
+
+    /// DNS-04 prefetch hint: true when the entry is still valid but its
+    /// remaining lifetime is under `window` — the orchestrator may refresh
+    /// proactively before expiry.
+    pub fn needs_prefetch(&self, name: &str, qtype: Qtype, window: Duration) -> bool {
+        let key = (name.to_ascii_lowercase(), qtype);
+        match self.map.get(&key) {
+            Some(e) if self.now < e.expires_at => e.expires_at.duration_since(self.now) <= window,
+            _ => false,
+        }
+    }
+
+    /// DNS-04 cleanup: drop expired entries; returns purged count.
+    pub fn purge_expired(&mut self) -> usize {
+        let before = self.map.len();
+        self.map.retain(|_, e| self.now < e.expires_at);
+        before - self.map.len()
+    }
 }
 
 #[cfg(test)]
@@ -146,5 +187,50 @@ mod tests {
         c.put("big.example", Qtype::A, resp(0, vec![999_999]));
         c.advance(Duration::from_secs(3601));
         assert!(c.get("big.example", Qtype::A).is_none());
+    }
+
+    #[test]
+    fn stale_window_serves_recently_expired() {
+        let mut c = DnsCache::new();
+        c.put("s.example", Qtype::A, resp(0, vec![60]));
+        // Fresh entry → fresh only.
+        let (fresh, stale) = c.get_stale("s.example", Qtype::A, Duration::from_secs(30));
+        assert!(fresh.is_some() && stale.is_none());
+        // Expired 10s ago, window 30s → stale offered.
+        c.advance(Duration::from_secs(70));
+        let (fresh, stale) = c.get_stale("s.example", Qtype::A, Duration::from_secs(30));
+        assert!(fresh.is_none() && stale.is_some());
+        // Expired 100s ago → nothing served (fail-closed on old data).
+        c.advance(Duration::from_secs(100));
+        let (fresh, stale) = c.get_stale("s.example", Qtype::A, Duration::from_secs(30));
+        assert!(fresh.is_none() && stale.is_none());
+    }
+
+    #[test]
+    fn prefetch_window_hint() {
+        let c = {
+            let mut c = DnsCache::new();
+            c.put("p.example", Qtype::A, resp(0, vec![120]));
+            c
+        };
+        // 120s remaining; window 60s → no prefetch yet.
+        assert!(!c.needs_prefetch("p.example", Qtype::A, Duration::from_secs(60)));
+        let mut c2 = {
+            let mut c = DnsCache::new();
+            c.put("p.example", Qtype::A, resp(0, vec![120]));
+            c
+        };
+        c2.advance(Duration::from_secs(65)); // 55s remaining
+        assert!(c2.needs_prefetch("p.example", Qtype::A, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn purge_expired_cleans() {
+        let mut c = DnsCache::new();
+        c.put("a.example", Qtype::A, resp(0, vec![10]));
+        c.put("b.example", Qtype::A, resp(0, vec![500]));
+        c.advance(Duration::from_secs(11));
+        assert_eq!(c.purge_expired(), 1);
+        assert_eq!(c.len(), 1);
     }
 }
