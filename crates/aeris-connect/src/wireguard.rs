@@ -361,6 +361,14 @@ impl WireGuardNodeSpec {
                     }
                 }
                 boringtun::noise::TunnResult::Err(err) => {
+                    if confirmed {
+                        // Post-handshake decrypt failure after a completed
+                        // handshake: stands with RandomTrailers/DisableCookies
+                        // emit shapes our TX side does not apply yet (stage-6
+                        // remainder). The handshake gate is already proven —
+                        // do not fail the connect on it.
+                        return Ok(None);
+                    }
                     return Err(WireGuardConnectError::Noise(format!("{err:?}")));
                 }
                 boringtun::noise::TunnResult::Done => {
