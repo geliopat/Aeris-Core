@@ -199,8 +199,17 @@ pub fn sniff_quic_initial(packet: &[u8]) -> Result<Option<QuicInitialInfo>, Quic
         .map_err(|_| QuicSniffError::BadPayload)?;
     let opener = aead::LessSafeKey::new(unbound);
     let mut buf = ct.to_vec();
+    // AAD = заголовок РОВНО до конца восстановленного PN (RFC 9001 §5.3):
+    // интероп-гейт с реальным пакетом quinn поймал баг — при pn_len < 4
+    // срез `..pn_offset + 4` включал лишние защищённые байты (в A.2
+    // pn_len = 4 и дефект маскировался).
     let pt = opener
-        .open_in_place_separate_tag(nonce, aead::Aad::from(head.as_slice()), tag, &mut buf)
+        .open_in_place_separate_tag(
+            nonce,
+            aead::Aad::from(&head[..pn_offset + pn_len]),
+            tag,
+            &mut buf,
+        )
         .map_err(|_| QuicSniffError::BadPayload)?;
 
     let mut packet_number = 0u64;
@@ -409,6 +418,109 @@ mod tests {
             sniff_quic_initial(&pkt),
             Err(QuicSniffError::BadPayload)
         ));
+    }
+
+    /// Синтетический пакет с контролируемым `pn_len` (1..4): фиксирует
+    /// границу AAD `..pn_offset + pn_len`. Интероп-гейт с реальным
+    /// пакетом quinn поймал дефект при `pn_len < 4` (в A.2 `pn_len = 4`
+    /// и баг маскировался) — этот тест делает регрессию детерминированной.
+    #[test]
+    fn synthetic_packet_roundtrip_all_pn_lens() {
+        use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+        use aws_lc_rs::cipher::{AES_128, EncryptingKey, UnboundCipherKey};
+
+        let sni = "synthetic.test";
+        for pn_len in 1..=4usize {
+            let dcid: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+            let keys = derive_initial_keys(&dcid);
+
+            // ClientHello с SNI (та же раскладка, что в тестах сниффера).
+            let mut ch = Vec::new();
+            ch.extend_from_slice(&[0x03, 0x03]); // version
+            ch.extend_from_slice(&[0u8; 32]); // random
+            ch.push(0); // session id len
+            ch.extend_from_slice(&[0x00, 0x02, 0x00, 0x2f]); // 1 cipher suite
+            ch.extend_from_slice(&[0x01, 0x00]); // 1 compression
+            let mut sni_payload = Vec::new();
+            sni_payload.push(0x00); // host_name
+            sni_payload.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+            sni_payload.extend_from_slice(sni.as_bytes());
+            // server_name_list: list_len(2) + entries; расширение:
+            // ext_type(2) + ext_data_len(2) + list.
+            let mut sni_list = Vec::new();
+            sni_list.extend_from_slice(&(sni_payload.len() as u16).to_be_bytes());
+            sni_list.extend_from_slice(&sni_payload);
+            let mut exts = Vec::new();
+            exts.extend_from_slice(&0u16.to_be_bytes()); // EXT_SNI
+            exts.extend_from_slice(&(sni_list.len() as u16).to_be_bytes());
+            exts.extend_from_slice(&sni_list);
+            ch.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            ch.extend_from_slice(&exts);
+            // Handshake: type(1) + length(3).
+            let mut hs = vec![0x01u8];
+            hs.extend_from_slice(&(ch.len() as u32).to_be_bytes()[1..]);
+            hs.extend_from_slice(&ch);
+            // CRYPTO-фрейм: type(06) + offset varint(0) + length varint(2B) + data.
+            let mut payload = vec![0x06u8, 0x00];
+            payload.push(0x40 | ((hs.len() >> 8) as u8));
+            payload.push((hs.len() & 0xff) as u8);
+            payload.extend_from_slice(&hs);
+
+            // PN (BE, pn_len байт) и заголовок: byte0 | version | DCID |
+            // SCID(0) | token(0) | length varint(2B) | PN.
+            let pn_value: u64 = 7;
+            let mut pn_bytes = vec![0u8; pn_len];
+            for (i, b) in pn_bytes.iter_mut().enumerate() {
+                *b = ((pn_value >> (8 * (pn_len - 1 - i))) & 0xff) as u8;
+            }
+            let pn_offset = 18usize;
+            let total_len = (pn_len + payload.len() + 16) as u64;
+            let mut header: Vec<u8> = vec![0xc0 | ((pn_len - 1) as u8), 0, 0, 0, 1, 8];
+            header.extend_from_slice(&dcid);
+            header.push(0); // scid len
+            header.push(0); // token len varint
+            header.push(0x40 | ((total_len >> 8) as u8));
+            header.push((total_len & 0xff) as u8);
+            assert_eq!(header.len(), pn_offset);
+            header.extend_from_slice(&pn_bytes);
+
+            // Nonce = IV XOR PN справа выровнен; AAD = невосстановленный
+            // заголовок ровно до конца PN.
+            let mut nonce = keys.iv.clone();
+            for i in 0..pn_len {
+                nonce[12 - pn_len + i] ^= pn_bytes[i];
+            }
+            let aead_nonce = Nonce::try_assume_unique_for_key(&nonce).unwrap();
+            let aad = Aad::from(&header[..pn_offset + pn_len]);
+            let unbound = UnboundKey::new(&AES_128_GCM, &keys.key).unwrap();
+            let sealer = LessSafeKey::new(unbound);
+            let mut ct = payload.clone();
+            let tag = sealer
+                .seal_in_place_separate_tag(aead_nonce, aad, &mut ct)
+                .unwrap();
+            let mut packet = header.clone();
+            packet.extend_from_slice(&ct);
+            packet.extend_from_slice(tag.as_ref());
+
+            // Header protection: sample_offset = pn_offset + 4 (фиксирован,
+            // RFC 9001 §5.4.1 псевдокод), маска снимается с byte0 и PN.
+            let mut sample = [0u8; 16];
+            sample.copy_from_slice(&packet[pn_offset + 4..pn_offset + 20]);
+            let hp_key = UnboundCipherKey::new(&AES_128, &keys.hp).unwrap();
+            let hp_enc = EncryptingKey::ecb(hp_key).unwrap();
+            let mut mask_block = sample;
+            hp_enc.encrypt(&mut mask_block).unwrap();
+            packet[0] ^= mask_block[0] & 0x0f;
+            for i in 0..pn_len {
+                packet[pn_offset + i] ^= mask_block[1 + i];
+            }
+
+            let info = sniff_quic_initial(&packet)
+                .expect("нет паники")
+                .expect("распознан как Initial");
+            assert_eq!(info.packet_number, pn_value, "pn_len={pn_len}");
+            assert_eq!(info.sni.as_deref(), Some(sni), "pn_len={pn_len}");
+        }
     }
 
     /// Varint: границы 1/2/4/8-байтных форм и обрезанный вход.

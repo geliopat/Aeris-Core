@@ -35,3 +35,7 @@ aws-lc-rs = "=1.20.0"
 # TLS config for the live gate comes from the audited aeris-tls stack.
 aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+# QUIC Initial-сниффинг интероп-гейт (п.19): генерация реальных
+# Long Header-пакетов тем же стеком, что и DoH H3/DoQ (Cargo.lock
+# фиксирует 0.11.19 — новых upstream не добавляет).
+quinn-proto = "=0.11.19"
