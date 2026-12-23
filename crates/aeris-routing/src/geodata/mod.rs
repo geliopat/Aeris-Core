@@ -20,6 +20,8 @@
 //! - **Zstandard frames** — the RFC 8878 decoder in [`zstd`] unwraps the
 //!   `.mrs` rule-set envelopes (stage 8 sub-item 3 slice C; hand-rolled
 //!   per D-40, no new dependencies).
+//! - **MRS rule sets** — the envelope + succinct bodies reader in [`mrs`]
+//!   (domain tries and IP CIDR sets) on top of [`zstd`].
 //!
 //! Decoding is pure CPU work over caller-supplied bytes (the engine stays
 //! I/O-free, parity with the provider slice); file/HTTP vehicles are an
@@ -33,15 +35,20 @@
 
 pub(crate) mod index;
 mod mmdb;
+mod mrs;
 mod proto;
 mod regex;
 mod zstd;
 
 pub use index::{GeoData, GeoIpIndexSet, GeoSiteIndexSet};
 pub use mmdb::{Mmdb, MmdbError, MmdbMetadata, MmdbValue};
+pub use mrs::{
+    BEHAVIOR_CLASSICAL, BEHAVIOR_DOMAIN, BEHAVIOR_IPCIDR, MRS_MAGIC, MrsBody, MrsDecoded, MrsError,
+    decode_mrs,
+};
 pub use proto::{
     GeoIpCidr, GeoIpEntry, GeoSiteDomain, GeoSiteDomainKind, GeoSiteEntry, GeodataError,
     decode_geoip_list, decode_geosite_list,
 };
 pub use regex::{Regex, RegexError};
-pub use zstd::{DecodedFrame, ZstdError, decode_frame};
+pub use zstd::{DecodedFrame, FRAME_MAGIC, ZstdError, decode_frame};
