@@ -70,6 +70,59 @@ impl DnsClient {
         }
         Err(DnsResolveError::AllTransportsFailed(errors.join("; ")))
     }
+
+    /// DNS-06 racing: query ALL transports concurrently, first
+    /// well-formed id-matching response wins. Blocking transports cannot
+    /// be cancelled mid-flight (documented limitation); losers simply
+    /// finish and are discarded. Same validation as sequential `resolve`
+    /// (id check + cache).
+    pub fn resolve_racing(
+        &mut self,
+        name: &str,
+        qtype: Qtype,
+    ) -> Result<DnsResponse, DnsResolveError> {
+        if let Some(hit) = self.cache.get(name, qtype) {
+            return Ok(hit);
+        }
+        if self.transports.is_empty() {
+            return Err(DnsResolveError::AllTransportsFailed(
+                "empty transport chain".into(),
+            ));
+        }
+        let wire = wire::encode_query(rand_id(), name, qtype).expect("valid query encode");
+        let expect_id = wire_id(&wire);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut winner: Option<DnsResponse> = None;
+        std::thread::scope(|s| {
+            for t in &self.transports {
+                let tx = tx.clone();
+                let wire = wire.clone();
+                s.spawn(move || {
+                    if let Ok(raw) = t.query(&wire) {
+                        let _ = tx.send(raw);
+                    }
+                });
+            }
+            drop(tx);
+            for raw in rx {
+                if let Ok(resp) = wire::parse_response(&raw)
+                    && resp.id == expect_id
+                {
+                    winner = Some(resp);
+                    break;
+                }
+            }
+        });
+        match winner {
+            Some(resp) => {
+                self.cache.put(name, qtype, resp.clone());
+                Ok(resp)
+            }
+            None => Err(DnsResolveError::AllTransportsFailed(
+                "racing: no valid response".into(),
+            )),
+        }
+    }
 }
 
 fn rand_id() -> u16 {
@@ -106,6 +159,83 @@ mod tests {
         fn describe(&self) -> String {
             "dead://test".into()
         }
+    }
+
+    /// Transport that returns garbage immediately (fails wire validation).
+    struct GarbageTransport;
+    impl DnsTransport for GarbageTransport {
+        fn query(&self, _wire: &[u8]) -> Result<Vec<u8>, crate::transports::DnsTransportError> {
+            Ok(vec![0xDE, 0xAD, 0xBE, 0xEF])
+        }
+        fn describe(&self) -> String {
+            "garbage://test".into()
+        }
+    }
+
+    /// Transport that echoes a well-formed response for the incoming query
+    /// after a delay (racing winner candidate).
+    struct EchoTransport(std::time::Duration);
+    impl DnsTransport for EchoTransport {
+        fn query(&self, wire: &[u8]) -> Result<Vec<u8>, crate::transports::DnsTransportError> {
+            std::thread::sleep(self.0);
+            let mut out = wire[..12].to_vec();
+            out[2..4].copy_from_slice(&[0x81, 0x80]); // QR + RA
+            out[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT
+            // Copy question section verbatim (labels + 0x00 + qtype + qclass).
+            let mut pos = 12;
+            while pos < wire.len() && wire[pos] != 0 {
+                pos += 1 + wire[pos] as usize;
+            }
+            pos += 5; // 0x00 + qtype(2) + qclass(2) → конец секции вопроса
+            out.extend_from_slice(&wire[12..pos.min(wire.len())]);
+            // Answer: pointer to question name, A, IN, ttl 60, 127.0.0.1.
+            out.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+            out.extend_from_slice(&60u32.to_be_bytes());
+            out.extend_from_slice(&4u16.to_be_bytes());
+            out.extend_from_slice(&[127, 0, 0, 1]);
+            Ok(out)
+        }
+        fn describe(&self) -> String {
+            "echo://test".into()
+        }
+    }
+
+    #[test]
+    fn racing_picks_valid_over_garbage_and_dead() {
+        let mut client = DnsClient::new(
+            vec![
+                Arc::new(GarbageTransport),
+                Arc::new(DeadTransport),
+                Arc::new(EchoTransport(std::time::Duration::from_millis(30))),
+            ],
+            DnsCache::new(),
+        );
+        let resp = client
+            .resolve_racing("race.example", Qtype::A)
+            .expect("racing must win");
+        assert_eq!(resp.rcode, 0);
+        assert!(!resp.answers.is_empty());
+        // Winner cached: sequential resolve now hits cache.
+        let again = client.resolve("race.example", Qtype::A).expect("cache");
+        assert_eq!(again.rcode, 0);
+    }
+
+    #[test]
+    fn racing_all_bad_fails_typed() {
+        let mut client = build_client(vec![Arc::new(GarbageTransport), Arc::new(DeadTransport)]);
+        let err = client
+            .resolve_racing("x.example", Qtype::A)
+            .expect_err("no valid response");
+        assert!(matches!(err, DnsResolveError::AllTransportsFailed(_)));
+    }
+
+    #[test]
+    fn racing_empty_chain_typed() {
+        let mut client = build_client(vec![]);
+        let err = client
+            .resolve_racing("x.example", Qtype::A)
+            .expect_err("empty chain");
+        assert!(matches!(err, DnsResolveError::AllTransportsFailed(_)));
     }
 
     #[test]
