@@ -398,6 +398,8 @@ fn set_semantics_and_errors() {
 #[test]
 fn removed_and_unknown_kinds_fail_closed() {
     assert_eq!(GroupKind::parse("relay"), Err(GroupKindError::Removed));
+    // smart/adaptive: excluded from scope by owner decision D-39 —
+    // rejected fail-closed as unsupported.
     assert_eq!(
         GroupKind::parse("smart"),
         Err(GroupKindError::Unsupported("smart".into()))

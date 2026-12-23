@@ -75,7 +75,10 @@ pub const STICKY_MAX_SIZE: usize = 1_000;
 pub const STICKY_MAX_AGE_SECS: u64 = 600;
 
 /// Proxy group type (the reference approves `select`, `url-test`,
-/// `fallback`, `load-balance`; `relay` was removed upstream).
+/// `fallback`, `load-balance`; `relay` was removed upstream; the
+/// FlClash-ecosystem extensions `smart`/`adaptive` are excluded from
+/// the Aeris scope by owner decision D-39 — they fail closed as
+/// unsupported).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupKind {
     /// Pinned member (reference `Selector`).
@@ -89,8 +92,10 @@ pub enum GroupKind {
 }
 
 impl GroupKind {
-    /// Parses the reference type name. `relay` is a removed type; anything
-    /// unknown fails closed (reference `errType`).
+    /// Parses the reference type name. `relay` is a removed type;
+    /// `smart`/`adaptive` are excluded from the Aeris scope (owner
+    /// decision D-39); anything else unknown fails closed (reference
+    /// `errType`).
     pub fn parse(name: &str) -> Result<Self, GroupKindError> {
         match name {
             "select" => Ok(Self::Select),

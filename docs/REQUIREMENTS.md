@@ -16,7 +16,7 @@
 | CFG-03 | Atomic apply/rollback, last-good on error, safe live connections, history | CONFIGURATION §1; reload tests |
 | CFG-04 | Local profiles/CLI; listeners/ports/LAN/controller/profile/geodata/SMUX/sub-rules supported subset | CONFIGURATION §2; compatibility fixtures |
 | DNS-01 | UDP/TCP, DoH H1/H2/H3, DoT, DoQ, optional DNSSEC, explicit system only | ARCHITECTURE §4; leak/interop |
-| DNS-02 | Policies, groups, hosts, #route, bootstrap, respect-rules, configured fallback, distinct DPI DNS | CONFIGURATION §5; routing/leak |
+| DNS-02 | Policies, groups, hosts, #route, bootstrap, respect-rules, configured fallback | CONFIGURATION §5; routing/leak |
 | DNS-03 | Fake-IP v4/v6, Redir-Host/Hybrid, stable mapping and exclusions, no fake outward | ARCHITECTURE §4; mapping/reload |
 | DNS-04 | TTL/negative/prefetch/stale/coalescing, независимые кэши и очистка, опциональная персистентность. По D-26 сравниваются внутренние алгоритмы при сохранении этих свойств | ARCHITECTURE §4; cache/bench |
 | DNS-05 | DNS Always On/Proxy Access, DNS Kill Switch, UDP/TCP53 hijack v4/v6, optional encrypted endpoint block without MITM | CONFIGURATION §5; policy/leak |
@@ -24,7 +24,7 @@
 | DNS-07 | Sniff HTTP Host/TLS SNI/QUIC without decrypt, ECH limitation; Happy Eyeballs/NAT64/DNS64 | ARCHITECTURE §3–4; tests |
 | ROUTE-01 | First-match domain/IP/ASN/process/port/protocol/interface/logic/sub-rules; user before provider | CONFIGURATION §6; matcher/order |
 | ROUTE-02 | DIRECT/proxy/REJECT/REJECT-DROP/PASS/ZAPRET/DIRECT-NO-ZAPRET, routing modes, no silent fallback | CONFIGURATION §6; policy |
-| ROUTE-03 | select/url-test/fallback/load-balance/smart/adaptive; weights/sticky/health/dedup; gaming/streaming policy | ARCHITECTURE §5; tests/bench |
+| ROUTE-03 | select/url-test/fallback/load-balance (D-39); weights/sticky/health/dedup; gaming/streaming policy | ARCHITECTURE §5; tests/bench |
 | ROUTE-04 | MRS/MMDB/GeoIP/GeoSite/providers, source/cache/update/rollback; dialer-proxy chains | CONFIGURATION §6; fixtures |
 | ROUTE-05 | Live connection metrics/control, preserve active route, simulation/conflicts/hits, сохранение первого совпадения при оптимизациях индексации | ARCHITECTURE §5; tests/bench |
 | TUN-01 | System/RIPS/Mixed/Auto, нативный пользовательский Rust-стек RIPS, Mixed TCP System и UDP RIPS. TCP/UDP/ICMP IPv4/v6 и CUBIC/BBR3 по проверкам. Сравнение с MIPS обязательно на этапе 9 | SPECIFICATION §4; real Windows |
