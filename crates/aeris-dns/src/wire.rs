@@ -73,6 +73,38 @@ pub enum DnsWireError {
     UnsupportedQtype,
 }
 
+/// Encode a query requesting DNSSEC records: EDNS0 OPT with the DO bit
+/// set (RFC 6891 §6.1.3, flags bit 15), advertised UDP payload size
+/// 1232 bytes (RFC 6891 recommendation). No ECS option.
+pub fn encode_query_do(id: u16, name: &str, qtype: Qtype) -> Result<Vec<u8>, DnsWireError> {
+    let mut out = Vec::with_capacity(12 + name.len() + 4 + 11);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes());
+    out.extend_from_slice(&[0u8; 8]);
+    out[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(DnsWireError::MalformedRecord);
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&(qtype as u16).to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    out[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT = 1
+    // OPT pseudo-record: root name, type 41, CLASS = payload size 1232,
+    // RDLEN = 0, TTL carries the DO flag in its low 16 bits: 0x00008000
+    // (RFC 6891 FLAGS field; empirically confirmed against dns.google and
+    // 1.1.1.1 on 23.12 — the 0x00800000 placement yields empty answers).
+    out.push(0); // root name
+    out.extend_from_slice(&41u16.to_be_bytes()); // OPT type
+    out.extend_from_slice(&1232u16.to_be_bytes()); // CLASS = payload size
+    out.extend_from_slice(&0x0000_8000u32.to_be_bytes()); // TTL = DO flag
+    out.extend_from_slice(&0u16.to_be_bytes()); // RDLEN
+    Ok(out)
+}
+
 /// Encode a DNS query message (RFC 1035, one question, no EDNS).
 pub fn encode_query(id: u16, name: &str, qtype: Qtype) -> Result<Vec<u8>, DnsWireError> {
     encode_query_inner(id, name, qtype, None)
@@ -143,7 +175,7 @@ fn encode_query_inner(
 /// Returns the decompressed name and the position after the name as it
 /// appears in the message (i.e. past the first label sequence, pointers
 /// consumed mid-stream are allowed by the format).
-fn read_name(msg: &[u8], mut pos: usize) -> Result<(String, usize), DnsWireError> {
+pub(crate) fn read_name(msg: &[u8], mut pos: usize) -> Result<(String, usize), DnsWireError> {
     let mut out = String::new();
     let mut jumps = 0usize;
     let mut end_pos = pos;

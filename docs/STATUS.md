@@ -568,3 +568,52 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
     план этапа 7 — DoH H2/H3, DNSSEC, QUIC-сниффинг, stamps.
     quinn/h3/hyper уже в дереве (Cargo.lock, cargo-deny), новых
     upstream не требуется.
+  - **п.14–17 (23.12, коммиты `e37cacc`…`93ab557`)**: stamps-парсер
+    компактных URI-форм резолверов (`dns+https://`, `tls://`, `quic://`,
+    голый IP, `#Группа`, `?name=`) — нормализация в тот же
+    `ResolverEndpoint`; DoH H2 (ALPN h2, POST `application/dns-message`,
+    `enable_http2()` в hyper-rustls); DoQ (RFC 9250 §4, ALPN doq,
+    quinn 0.11.12); DoH H3 (h3 0.0.9 + h3-quinn 0.0.12, ALPN h3,
+    полный URI `https://<sni>/<path>` — путь-онли URI ломает
+    `:scheme`/`:authority`). Живой матрикс: DoH2 PASS на цели владельца
+    и 1.1.1.1; DoT/DoQ FAIL везде (ISP режет 853, таймаут 10060);
+    DoH3 FAIL (таймаут цели / HTTP 400 от 1.1.1.1 после успешного
+    TLS+h3) — задокументировано как наблюдение, жёсткий гейт ядра
+    (DoH/UDP53/TCP53) не затронут.
+  - **п.18 DNSSEC (23.12)**: модуль `crates/aeris-dns/src/dnssec.rs` —
+    парсинг DNSKEY/RRSIG, key tag (RFC 4034 App B, сверено с живым
+    com KSK 19718 и IANA root KSK 20326), канонизация имени §3.1.8,
+    DS-дайджест §5.1.4 (`SHA256(canonical(name)||DNSKEY RDATA)`, без
+    DS RDATA — сверено с живым парой com DS/DNSKEY), верификация
+    подписей через aws-lc-rs (ECDSA-P256/P384, RSA-PKCS1-SHA256/512),
+    корневые якоря IANA (KSK 20326/38696, RSA/SHA-256), обёртка
+    SEC1→SPKI, рекурсивная валидация цепочки (`validate_message` /
+    `validate_sections`), `verify_rrset_signature` (miekg-паритет).
+    EDNS0 DO-бит в `encode_query_do` (TTL-поле OPT, `0x00008000`).
+    **Живой гейт (D-37) PASS**: A-запись www.cloudflare.com
+    верифицируется по DNSKEY через DoH 1.1.1.1 (эталон miekg/dns —
+    библиотека Mihomo — подтвердил валидность той же цепочки:
+    `MIEKG VERIFY OK`), DS-дайджест www↔DNSKEY совпадает
+    (RFC 4034 §5.1.4). **Живой матрикс поймал три бага, невидимых
+    синтетическим тестам** (самосогласованность подписи/верификации
+    одним кодом не доказывает соответствие RFC):
+    (1) порядок канонической записи — было `rdata|name|class|TTL=0|
+    type|rdlen`, исправлено на RFC 4034 §3.1.8.1 `name|type|class|
+    OrigTTL|rdlen|rdata` + сортировка по RDATA + дедупликация
+    подряд идущих дублей (побайтово сверено с `rawSignatureData` и
+    `packSigWire` в miekg/dns v1.1.74);
+    (2) парсинг RRSIG RDATA — expiration читался как 8 байт (склейка
+    с inception), исправлено на раздельные `expiration(4)||
+    inception(4)` (§3.1.3.1); `not_expired` теперь по одному
+    expiration (ранее fail-open);
+    (3) формат ECDSA-подписи — `ECDSA_P256_SHA256_ASN1` в aws-lc-rs
+    требует DER, живая подпись сырая `r||s` (64 байта), добавлена
+    конвертация raw→DER (`ecdsa_raw_to_der`); miekg верифицирует
+    сырыми координатами big.Int, RSA PKCS#1 v1.5 — как есть.
+    Удалён мёртвый дубль блока DS-проверки в `seal_one`.
+    **Ограничение (задокументировано)**: полная цепочка до корневого
+    якоря требует off-path DS-fetching (RFC 4035 §5.3.1-5.3.2);
+    топология Cloudflare (самозаверенные DNSKEY-наборы на уровне
+    хостнейма, DS на том же имени) зацикливает рекурсию
+    `validate_sections` без внешних DS — полный ход до якоря отложен
+    на этап 8+. Юнит 81/81 PASS, clippy 0, живой матрикс PASS.

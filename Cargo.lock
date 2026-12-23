@@ -64,6 +64,7 @@ name = "aeris-dns"
 version = "0.1.0"
 dependencies = [
  "aeris-tls",
+ "aws-lc-rs",
  "bytes",
  "h3",
  "h3-quinn",

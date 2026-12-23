@@ -7,6 +7,7 @@
 pub mod bootstrap;
 pub mod cache;
 pub mod client;
+pub mod dnssec;
 pub mod doh_h2;
 pub mod doh_h3;
 pub mod doq;
@@ -31,6 +32,12 @@ pub use rebind::{RebindGuard, guard_response, is_private_addr};
 
 pub use cache::{DnsCache, NEGATIVE_TTL_SECS};
 pub use client::{DnsClient, DnsResolveError, build_client};
+pub use dnssec::{
+    DnsKey, DnssecStatus, RawRecord, Rrsig, RrsigHeader, Sections, TrustAnchor,
+    canonical_name_wire, canonical_rr_for_rrsig, dnskey_rdata, ds_digest, key_tag, not_expired,
+    parse_dnskey, parse_rrsig_header, parse_sections, root_anchors, validate_message,
+    validate_sections, verify_rrset_signature, verify_signature,
+};
 pub use doh_h2::DohH2Transport;
 pub use doh_h3::DohH3Transport;
 pub use doq::DoqTransport;
@@ -41,6 +48,7 @@ pub use stamps::parse_stamp;
 pub use transports::{
     DnsTransport, DnsTransportError, DohTransport, DotTransport, TcpTransport, UdpTransport,
 };
+pub use wire::encode_query_do;
 pub use wire::{
     DnsResponse, DnsWireError, Qtype, Record, RecordData, encode_query, encode_query_ecs, first_a,
     first_aaaa, first_addr, parse_response,
