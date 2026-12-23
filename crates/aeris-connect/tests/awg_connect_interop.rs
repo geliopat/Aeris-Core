@@ -94,6 +94,37 @@ fn proxy_json_from_conf(text: &str) -> serde_json::Value {
             let json_key = key.to_lowercase();
             obj.as_object_mut().expect("obj").insert(json_key, json!(n));
         }
+        // AWG 2.0 string fields forwarded verbatim so the prod gate
+        // exercises the full JSON surface (chains, trailers, cookies,
+        // timing ranges) through from_proxy_json.
+        if matches!(
+            key,
+            "I1" | "I2"
+                | "I3"
+                | "I4"
+                | "I5"
+                | "RandomTrailers"
+                | "DisableCookies"
+                | "RekeyAfterTime"
+                | "RekeyTimeout"
+                | "RejectAfterTime"
+                | "KeepaliveTimeout"
+                | "MaxHandshakeAttempts"
+        ) {
+            let json_key: String = match key {
+                "RandomTrailers" => "random-trailers".to_owned(),
+                "DisableCookies" => "disable-cookies".to_owned(),
+                "RekeyAfterTime" => "rekey-after-time".to_owned(),
+                "RekeyTimeout" => "rekey-timeout".to_owned(),
+                "RejectAfterTime" => "reject-after-time".to_owned(),
+                "KeepaliveTimeout" => "keepalive-timeout".to_owned(),
+                "MaxHandshakeAttempts" => "max-handshake-attempts".to_owned(),
+                _ => key.to_lowercase(), // i1..i5
+            };
+            obj.as_object_mut()
+                .expect("obj")
+                .insert(json_key, json!(value));
+        }
     }
     obj
 }

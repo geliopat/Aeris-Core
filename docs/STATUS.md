@@ -501,3 +501,24 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
     декoй-пакеты в initiation-batch, порядок цепочки→junk→initiation;
     RX-путь цепочек не использует). Прод-реинтероп с `I1` в конфигах
     обоих продав — все гейты PASS; сквозной — PASS.
+  - **Сверка с серверным `awg show` 3.1 (23.12)**: прод `nt` (контейнер
+    `amnezia-awg2`, `amneziawg-tools v3.1.20260812` + демон
+    `amneziawg-go 0.0.20250522`) — полный набор ключей интерфейса
+    (jc/jmin/jmax, s1–s4, HPK, rekey-after/timeout, reject-after,
+    keepalive-timeout, max-handshake-attempts, random-trailers,
+    disable-cookies) сверен с покрытием парсера: все ключи
+    распознаются (конф-парсер fail-closed на неизвестных), интероп
+    подтверждён живым туннель-трафиком на этом сервере. Runtime-поля
+    (`latest handshake`, `transfer`, `endpoint`) — не конфиг-ключи.
+  - **Connect-путь догнал паритет (23.12)**: JSON-парсер
+    `WireGuardNodeSpec::from_proxy_json` раньше принимал только
+    jc/s/h/HPK; расширен до полного набора (i1–i5 через общий
+    `parse_obf_chain`, random-trailers, disable-cookies, тайминг-диапазоны
+    `lo-hi` fail-closed). Тайминги парсятся и хранятся, но клиентом не
+    применяются — паритет с эталоном: там это серверная политика
+    (константы в `awg-constants.go` @ 1015ffbe), клиент их не читает.
+    Прод-гейт `awg_connect_interop` расширен: теперь прогоняет полный
+    JSON-набор через `from_proxy_json` — nt + fl PASS (прямой + сквозной).
+    Новые юнит-тесты: полный AWG 2.0 блок, битый тег цепочки, битый
+    флаг, инвертированный диапазон, JSON-булевы флаги, битый base64
+    HPK, все 8 тегов цепочки.

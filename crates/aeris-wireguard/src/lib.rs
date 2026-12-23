@@ -163,7 +163,10 @@ pub enum ObfChainSegment {
 /// Parse an AWG 2.0 chain spec (`<r 2><b 8580...>`). Fail-closed on
 /// unknown tags; argument validation is minimal for this slice (the
 /// full chain engine lands with the interop gate).
-fn parse_obf_chain(
+/// Parse one AWG 2.0 chain spec (`<tag args>...`) for a given field name.
+/// Public so the connect layer can reuse the exact reference grammar
+/// (fail-closed on unknown tags).
+pub fn parse_obf_chain(
     field: &'static str,
     spec: &str,
 ) -> Result<Vec<ObfChainSegment>, WireGuardConfigError> {
@@ -775,6 +778,35 @@ mod tests {
             err,
             WireGuardConfigError::UnsupportedObfTag { field: "I1", .. }
         ));
+    }
+
+    #[test]
+    fn bad_base64_hpk_rejected() {
+        let err = parse_amneziawg_params(&conf_lines(&[("HeaderProtectionKey", "!!!")]))
+            .expect_err("malformed base64 HPK must fail");
+        assert!(matches!(err, WireGuardConfigError::BadBase64 { .. }));
+    }
+
+    /// Full reference tag set (obf.go @ 1015ffbe): one chain carrying all
+    /// eight tags must parse into the matching segment sequence.
+    #[test]
+    fn all_chain_tags_parse() {
+        let p = parse_amneziawg_params(&conf_lines(&[(
+            "I1",
+            "<b 0xaabb><r 3><rc 2><rd 2><t><d><ds><dz 4>",
+        )]))
+        .expect("full tag set must parse");
+        use ObfChainSegment as S;
+        let segs = &p.chains[0].1;
+        assert_eq!(segs.len(), 8);
+        assert!(matches!(segs[0], S::LiteralBytes(ref h) if h == "0xaabb"));
+        assert!(matches!(segs[1], S::RandomBytes(3)));
+        assert!(matches!(segs[2], S::RandomChars(2)));
+        assert!(matches!(segs[3], S::RandomDigits(2)));
+        assert!(matches!(segs[4], S::Timestamp));
+        assert!(matches!(segs[5], S::Data));
+        assert!(matches!(segs[6], S::DataString));
+        assert!(matches!(segs[7], S::DataSize(4)));
     }
 
     #[test]

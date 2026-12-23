@@ -72,6 +72,30 @@ impl std::fmt::Display for WireGuardConnectError {
 
 impl std::error::Error for WireGuardConnectError {}
 
+/// Map a JSON chain key (`i1`-`i5`) to the canonical conf field name used
+/// in error messages and `AmneziaWGParams::chains`.
+fn chain_field(key: &str) -> &'static str {
+    match key {
+        "i1" => "I1",
+        "i2" => "I2",
+        "i3" => "I3",
+        "i4" => "I4",
+        _ => "I5",
+    }
+}
+
+/// Parse a `"lo-hi"` timing range (conf shape). `None` on any defect or
+/// inverted bounds (fail-closed, mirrors the conf parser).
+fn parse_lo_hi(s: &str) -> Option<(u32, u32)> {
+    let (lo, hi) = s.split_once('-')?;
+    let lo: u32 = lo.trim().parse().ok()?;
+    let hi: u32 = hi.trim().parse().ok()?;
+    if lo > hi {
+        return None;
+    }
+    Some((lo, hi))
+}
+
 fn str_field<'a>(
     obj: &'a serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -185,6 +209,68 @@ impl WireGuardNodeSpec {
             }
             amnezia.header_protection_key = Some(raw.try_into().expect("length checked"));
         }
+        // AWG 2.0 chain specs (`i1`-`i5`: "<tag args>..." strings, same
+        // grammar as the wg-quick conf parser — reused verbatim).
+        for key in ["i1", "i2", "i3", "i4", "i5"] {
+            if let Some(spec) = str_field(obj, key).filter(|s| !s.trim().is_empty()) {
+                let segs = aeris_wireguard::parse_obf_chain(chain_field(key), spec)
+                    .map_err(|_| WireGuardConnectError::InvalidField("proxies[].i1-i5"))?;
+                amnezia.chains.push((chain_field(key), segs));
+            }
+        }
+        // Boolean AWG flags: accept conf-style "on"/"off" strings (owner's
+        // prod shape) and JSON booleans; anything else fails closed.
+        for (key, slot) in [("random-trailers", 0u8), ("disable-cookies", 1u8)] {
+            if let Some(v) = obj.get(key) {
+                let on = match v {
+                    serde_json::Value::Bool(b) => *b,
+                    serde_json::Value::String(s) => match s.to_ascii_lowercase().as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => {
+                            return Err(WireGuardConnectError::InvalidField(
+                                "proxies[].random-trailers/disable-cookies",
+                            ));
+                        }
+                    },
+                    _ => {
+                        return Err(WireGuardConnectError::InvalidField(
+                            "proxies[].random-trailers/disable-cookies",
+                        ));
+                    }
+                };
+                match slot {
+                    0 => amnezia.random_trailers = on,
+                    _ => amnezia.disable_cookies = on,
+                }
+            }
+        }
+        // Timing ranges ("lo-hi", conf shape). Parsed and stored for
+        // parity/diagnostics; the reference client applies its own
+        // device-side constants (awg-constants.go @ 1015ffbe), so the
+        // connect path does NOT override boringtun timers with these —
+        // documented assumption, see docs/STATUS.md.
+        for (key, slot) in [
+            ("rekey-after-time", 0usize),
+            ("rekey-timeout", 1),
+            ("reject-after-time", 2),
+            ("keepalive-timeout", 3),
+            ("max-handshake-attempts", 4),
+        ] {
+            if let Some(s) = str_field(obj, key).filter(|s| !s.trim().is_empty()) {
+                let range = parse_lo_hi(s).ok_or(WireGuardConnectError::InvalidField(
+                    "proxies[].timing-range",
+                ))?;
+                match slot {
+                    0 => amnezia.rekey_after_time = Some(range),
+                    1 => amnezia.rekey_timeout = Some(range),
+                    2 => amnezia.reject_after_time = Some(range),
+                    3 => amnezia.keepalive_timeout = Some(range),
+                    _ => amnezia.max_handshake_attempts = Some(range),
+                }
+            }
+        }
+
         // Unknown obfuscation-adjacent keys fail closed (D-36).
         for key in obj.keys() {
             let known = matches!(
@@ -211,6 +297,18 @@ impl WireGuardNodeSpec {
                     | "h3"
                     | "h4"
                     | "header-protection-key"
+                    | "i1"
+                    | "i2"
+                    | "i3"
+                    | "i4"
+                    | "i5"
+                    | "random-trailers"
+                    | "disable-cookies"
+                    | "rekey-after-time"
+                    | "rekey-timeout"
+                    | "reject-after-time"
+                    | "keepalive-timeout"
+                    | "max-handshake-attempts"
             );
             if !known {
                 return Err(WireGuardConnectError::InvalidField("proxies[].unknown-key"));
@@ -492,5 +590,57 @@ mod tests {
         let obj = wg_json(serde_json::json!({ "private-key": "secret-material" }));
         let err = WireGuardNodeSpec::from_proxy_json(&obj).unwrap_err();
         assert!(!err.to_string().contains("secret-material"));
+    }
+
+    /// Full AWG 2.0 block in the owner's prod shape (conf nt 23.12):
+    /// chains, trailers, cookies, timing ranges must all parse and store.
+    #[test]
+    fn awg20_block_full_parity() {
+        let obj = wg_json(serde_json::json!({
+            "jc": 5, "jmin": 10, "jmax": 50,
+            "s1": 12, "s2": 12, "s3": 12, "s4": 12,
+            "h1": 1, "h2": 2, "h3": 3, "h4": 4,
+            "header-protection-key": "lZ7BufdcnB2986TB8nkyiWIjjzNdEv3/8WGlvABHuQ0=",
+            "i1": "<r 2><b 0xdeadbeef>",
+            "random-trailers": "on",
+            "disable-cookies": "on",
+            "rekey-after-time": "100-120",
+            "rekey-timeout": "3-7",
+            "reject-after-time": "150-180",
+            "keepalive-timeout": "5-15",
+            "max-handshake-attempts": "15-20"
+        }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("AWG 2.0 block must parse");
+        assert_eq!(spec.amnezia.chains.len(), 1);
+        assert_eq!(spec.amnezia.chains[0].0, "I1");
+        assert!(spec.amnezia.random_trailers);
+        assert!(spec.amnezia.disable_cookies);
+        assert_eq!(spec.amnezia.rekey_after_time, Some((100, 120)));
+        assert_eq!(spec.amnezia.max_handshake_attempts, Some((15, 20)));
+    }
+
+    #[test]
+    fn bad_chain_spec_fails_closed() {
+        let obj = wg_json(serde_json::json!({ "i1": "<bogus 3>" }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+    }
+
+    #[test]
+    fn bad_flag_value_fails_closed() {
+        let obj = wg_json(serde_json::json!({ "random-trailers": "yes" }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+    }
+
+    #[test]
+    fn inverted_timing_range_fails_closed() {
+        let obj = wg_json(serde_json::json!({ "rekey-after-time": "120-100" }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+    }
+
+    #[test]
+    fn json_bool_flags_accepted() {
+        let obj = wg_json(serde_json::json!({ "random-trailers": true }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("bool flag must parse");
+        assert!(spec.amnezia.random_trailers);
     }
 }
