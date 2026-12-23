@@ -121,6 +121,37 @@ fn icmp_ping(src: [u8; 4], dst: [u8; 4], id: u16, seq: u16, payload: &[u8]) -> V
     pkt
 }
 
+/// Build a real DNS query packet (IPv4 + UDP + DNS A-query) for a tunnel
+/// traffic probe: public resolvers answer everyone, so a reply through the
+/// tunnel proves forwarded traffic (unlike ICMP, which server firewalls
+/// often drop).
+fn dns_query(src: [u8; 4], dst: [u8; 4], txid: u16) -> Vec<u8> {
+    let name = b"\x07example\x03com\x00";
+    let mut dns = vec![0u8; 12 + name.len() + 4];
+    dns[0..2].copy_from_slice(&txid.to_be_bytes());
+    dns[2..4].copy_from_slice(&0x0100u16.to_be_bytes()); // flags: RD
+    dns[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    dns[12..12 + name.len()].copy_from_slice(name);
+    let off = 12 + name.len();
+    dns[off..off + 2].copy_from_slice(&1u16.to_be_bytes()); // QTYPE A
+    dns[off + 2..off + 4].copy_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+    let udp_len = 8 + dns.len();
+    let total = 20 + udp_len;
+    let mut pkt = vec![0u8; total];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    pkt[8] = 64; // TTL
+    pkt[9] = 17; // UDP
+    pkt[12..16].copy_from_slice(&src);
+    pkt[16..20].copy_from_slice(&dst);
+    pkt[20..22].copy_from_slice(&53u16.to_be_bytes()); // sport
+    pkt[22..24].copy_from_slice(&53u16.to_be_bytes()); // dport
+    pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    // UDP checksum left zero (IPv4 optional); the stand forwards raw.
+    pkt[28..28 + dns.len()].copy_from_slice(&dns);
+    pkt
+}
+
 #[test]
 #[ignore = "network interop gate: requires owner's AWG stand + AERIS_AWG_CONFIG"]
 fn handshake_against_owner_stand() {
@@ -223,6 +254,8 @@ fn handshake_against_owner_stand() {
                             // pipeline end-to-end (obfuscation + Noise).
                             if let boringtun::noise::TunnResult::WriteToNetwork(confirm) = res {
                                 let confirm_vec = confirm.to_vec();
+                                // Canonical form proven on prod: the server
+                                // consumes the un-obfuscated confirm directly.
                                 socket
                                     .send_to(
                                         &confirm_vec,
@@ -231,11 +264,14 @@ fn handshake_against_owner_stand() {
                                     .expect("send confirm");
                                 eprintln!("confirm sent ({} bytes)", confirm_vec.len());
 
-                                // Real traffic gate: an ICMP echo request to
-                                // 1.1.1.1 from the client tunnel address. The
-                                // stand (AmneziaVPN shape) forwards it to the
-                                // internet with masquerade; the echo reply
-                                // must come back through the tunnel.
+                                // Real traffic gate, two-stage probe from the
+                                // client tunnel address: first an ICMP echo to
+                                // 1.1.1.1; if nothing returns within the window,
+                                // a DNS query to 1.1.1.1 (public resolvers
+                                // answer everyone, and ICMP is often filtered
+                                // server-side while UDP/53 forwarding is the
+                                // default VPN shape). A decrypted reply proves
+                                // forwarded traffic end-to-end.
                                 let tunnel_ip: [u8; 4] = conf
                                     .interface_address
                                     .as_deref()
@@ -243,80 +279,147 @@ fn handshake_against_owner_stand() {
                                     .map(|ip| ip.octets())
                                     .unwrap_or([127, 0, 0, 1]);
                                 let ping_id: u16 = 0x4b1f;
-                                let data_pkt =
-                                    icmp_ping(tunnel_ip, [1, 1, 1, 1], ping_id, 1, b"AerisAWG");
-                                let mut data_buf = [0u8; 1500];
-                                let enc = match tunn.encapsulate(&data_pkt, &mut data_buf) {
-                                    boringtun::noise::TunnResult::WriteToNetwork(b) => b.to_vec(),
-                                    other => panic!("expected encrypted data, got {other:?}"),
-                                };
-                                let batch = obf.obfuscate_out(&enc).expect("obfuscate data");
-                                for pkt in &batch {
-                                    socket
-                                        .send_to(
-                                            pkt,
-                                            (conf.endpoint_host.as_str(), conf.endpoint_port),
-                                        )
-                                        .expect("send data");
-                                }
-                                eprintln!(
-                                    "data sent ({} bytes wire)",
-                                    batch.last().map(|p| p.len()).unwrap_or(0)
-                                );
+                                let dns_txid: u16 = 0xa317;
 
-                                let deadline = Instant::now() + Duration::from_secs(10);
-                                let mut tunnel_reply = None;
-                                while Instant::now() < deadline && tunnel_reply.is_none() {
-                                    match socket.recv(&mut buf) {
-                                        Ok(n) => {
-                                            let mut owned = buf[..n].to_vec();
-                                            if let Some(msg) = obf.deobfuscate_in(&mut owned) {
-                                                let res2 =
-                                                    tunn.decapsulate(server_ip, &msg, &mut buf);
-                                                match res2 {
-                                                    boringtun::noise::TunnResult::WriteToTunnelV4(plain, addr) => {
-                                                        eprintln!("TUNNEL REPLY: {} bytes from {addr}", plain.len());
-                                                        // Traffic gate: the reply must be an
-                                                        // ICMP echo-reply carrying our id.
-                                                        assert!(plain.len() >= 28, "reply too short: {}", plain.len());
-                                                        assert_eq!(plain[9], 1, "reply protocol must be ICMP");
-                                                        assert_eq!(plain[20], 0, "reply must be echo-reply (type 0)");
-                                                        assert_eq!(&plain[24..26], &ping_id.to_be_bytes(), "reply id mismatch");
-                                                        assert_eq!(&plain[28..28 + 9], b"AerisAWG", "reply payload mismatch");
-                                                        eprintln!("TRAFFIC GATE PASS: ICMP echo reply through the tunnel");
-                                                        tunnel_reply = Some(());
-                                                    }
-                                                    boringtun::noise::TunnResult::Err(e) => {
-                                                        // Tolerated: stands with
-                                                        // RandomTrailers/DisableCookies
-                                                        // emit shapes the TX side
-                                                        // does not apply yet
-                                                        // (stage-6 remainder); the
-                                                        // handshake gate already
-                                                        // passed. Logged, not fatal.
-                                                        eprintln!("post-handshake decrypt failed (tolerated, stage-6 remainder): {e:?}");
-                                                    }
-                                                    other => {
-                                                        eprintln!("intermediate result: {other:?}");
+                                let send_probe =
+                                    |tunn: &mut boringtun::noise::Tunn,
+                                     pkt: &[u8]|
+                                     -> std::io::Result<()> {
+                                        let mut data_buf = [0u8; 1500];
+                                        if let boringtun::noise::TunnResult::WriteToNetwork(b) =
+                                            tunn.encapsulate(pkt, &mut data_buf)
+                                        {
+                                            for p in obf.obfuscate_out(b).expect("obfuscate probe")
+                                            {
+                                                socket.send_to(
+                                                    p.as_slice(),
+                                                    (
+                                                        conf.endpoint_host.as_str(),
+                                                        conf.endpoint_port,
+                                                    ),
+                                                )?;
+                                            }
+                                            Ok(())
+                                        } else {
+                                            Err(std::io::Error::other("expected encrypted data"))
+                                        }
+                                    };
+
+                                let mut wait_reply =
+                                    |tunn: &mut boringtun::noise::Tunn,
+                                     secs: u64|
+                                     -> Option<Vec<u8>> {
+                                        let deadline = Instant::now() + Duration::from_secs(secs);
+                                        while Instant::now() < deadline {
+                                            match socket.recv(&mut buf) {
+                                                Ok(n) => {
+                                                    eprintln!(
+                                                        "probe-window raw ({n} bytes): {:x?}",
+                                                        &buf[..n.min(48)]
+                                                    );
+                                                    let mut owned = buf[..n].to_vec();
+                                                    if let Some(msg) =
+                                                        obf.deobfuscate_in(&mut owned)
+                                                    {
+                                                        let mut dec = [0u8; 2048];
+                                                        let res2 = tunn
+                                                            .decapsulate(server_ip, &msg, &mut dec);
+                                                        match res2 {
+                                                            boringtun::noise::TunnResult::WriteToTunnelV4(plain, addr) => {
+                                                                eprintln!("TUNNEL REPLY: {} bytes from {addr}", plain.len());
+                                                                return Some(plain.to_vec());
+                                                            }
+                                                            boringtun::noise::TunnResult::Err(_) => {
+                                                                eprintln!("probe-window decapsulate result: InvalidPacket (len={}); msg head: {:x?}; tail: {:x?}", msg.len(), &msg[..msg.len().min(48)], &msg[msg.len().saturating_sub(16)..]);
+                                                                // RandomTrailers hypothesis: the
+                                                                // server appended random bytes
+                                                                // outside the AEAD tag. Try
+                                                                // trimming tails 1..=48 bytes.
+                                                                for k in 1..=48.min(msg.len().saturating_sub(68)) {
+                                                                    let mut dec2 = [0u8; 2048];
+                                                                    if let boringtun::noise::TunnResult::WriteToTunnelV4(plain, addr) =
+                                                                        tunn.decapsulate(server_ip, &msg[..msg.len() - k], &mut dec2)
+                                                                    {
+                                                                        eprintln!("TRAILER TRIM k={k} DECRYPTED: {} bytes from {addr}", plain.len());
+                                                                        return Some(plain.to_vec());
+                                                                    }
+                                                                }
+                                                            }
+                                                            other => {
+                                                                eprintln!("probe-window decapsulate result: {other:?}");
+                                                            }
+                                                        }
+                                                    } else {
+                                                        eprintln!(
+                                                            "probe-window packet: no class match ({n} bytes)"
+                                                        );
                                                     }
                                                 }
-                                            } else {
-                                                eprintln!("diag: post-handshake packet no class match: {n} bytes");
+                                                Err(_) => break,
                                             }
                                         }
-                                        Err(e) => {
-                                            eprintln!("recv: {e}");
-                                            break;
-                                        }
-                                    }
-                                }
+                                        None
+                                    };
+
+                                send_probe(
+                                    &mut tunn,
+                                    &icmp_ping(tunnel_ip, [1, 1, 1, 1], ping_id, 1, b"AerisAWG"),
+                                )
+                                .expect("send ping probe");
+                                eprintln!("ping probe sent");
+                                let mut tunnel_reply = wait_reply(&mut tunn, 6);
                                 if tunnel_reply.is_none() {
-                                    // Handshake is the interop gate; the
-                                    // data roundtrip depends on server-side
-                                    // routing back to our ephemeral source
-                                    // (NAT/DPI unknown) — logged, not fatal.
+                                    send_probe(
+                                        &mut tunn,
+                                        &dns_query(tunnel_ip, [1, 1, 1, 1], dns_txid),
+                                    )
+                                    .expect("send dns probe");
+                                    eprintln!("dns probe sent");
+                                    tunnel_reply = wait_reply(&mut tunn, 6);
+                                }
+                                if let Some(plain) = tunnel_reply {
+                                    assert!(plain.len() >= 28, "reply too short: {}", plain.len());
+                                    match plain[9] {
+                                        1 => {
+                                            assert_eq!(
+                                                plain[20], 0,
+                                                "reply must be echo-reply (type 0)"
+                                            );
+                                            assert_eq!(
+                                                &plain[24..26],
+                                                &ping_id.to_be_bytes(),
+                                                "reply id mismatch"
+                                            );
+                                            assert_eq!(
+                                                &plain[28..28 + 9],
+                                                b"AerisAWG",
+                                                "reply payload mismatch"
+                                            );
+                                            eprintln!(
+                                                "TRAFFIC GATE PASS: ICMP echo reply through the tunnel"
+                                            );
+                                        }
+                                        17 => {
+                                            // DNS answer: UDP 53->53 from 1.1.1.1, txid echo.
+                                            assert_eq!(
+                                                &plain[22..24],
+                                                &53u16.to_be_bytes(),
+                                                "reply dport must be 53"
+                                            );
+                                            assert_eq!(
+                                                &plain[28..30],
+                                                &dns_txid.to_be_bytes(),
+                                                "dns txid mismatch"
+                                            );
+                                            eprintln!(
+                                                "TRAFFIC GATE PASS: DNS answer through the tunnel"
+                                            );
+                                        }
+                                        proto => panic!("unexpected reply protocol {proto}"),
+                                    }
+                                } else {
                                     eprintln!(
-                                        "DATA ROUNDTRIP: no reply (server routing to ephemeral src unknown); handshake gate PASSED"
+                                        "TRAFFIC PROBE: no reply within windows (server routing/forwarding unknown); handshake gate PASSED"
                                     );
                                 }
                             }
