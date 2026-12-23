@@ -101,6 +101,24 @@ fn dot_cell(ip: &str, sni: &str) -> Cell {
     }
 }
 
+/// DoH H2 cell: ALPN h2 only, POST application/dns-message.
+fn doh_h2_cell(host: &str, bootstrap: &aeris_dns::BootstrapResolver) -> Cell {
+    let resolved = match bootstrap.resolve(host, 443) {
+        Ok(a) => a,
+        Err(e) => return Cell::Fail(format!("bootstrap: {e}")),
+    };
+    let t = aeris_dns::DohH2Transport {
+        addr: resolved.addr,
+        path: "/dns-query".into(),
+        server_name: host.into(),
+        config: tls_config(),
+    };
+    match t.query(&query_bytes()) {
+        Ok(raw) => classify(raw),
+        Err(e) => Cell::Fail(e.to_string()),
+    }
+}
+
 /// End-to-end policy orchestrator gate (DNS-02 + DNS-01): owner prod
 /// config shape → typed policy → bootstrap resolution of the DoH
 /// endpoint → live query → rcode 0 answers. First proof the policy layer
@@ -203,6 +221,7 @@ fn live_all_targets_all_protocols() {
                     "DoH",
                     doh_cell("dns.sweetyyoba.com", "dns.sweetyyoba.com", &bootstrap),
                 ),
+                ("DoH2", doh_h2_cell("dns.sweetyyoba.com", &bootstrap)),
                 ("UDP53", udp_cell(&owner_ip)),
                 ("TCP53", tcp_cell(&owner_ip)),
                 ("DoT", dot_cell(&owner_ip, "dns.sweetyyoba.com")),
@@ -213,6 +232,7 @@ fn live_all_targets_all_protocols() {
             "SUPPL 1.1.1.1",
             vec![
                 ("DoH", doh_cell("1.1.1.1", "1.1.1.1", &bootstrap)),
+                ("DoH2", doh_h2_cell("1.1.1.1", &bootstrap)),
                 ("UDP53", udp_cell("1.1.1.1")),
                 ("TCP53", tcp_cell("1.1.1.1")),
                 ("DoT", dot_cell("1.1.1.1", "1.1.1.1")),
@@ -223,6 +243,7 @@ fn live_all_targets_all_protocols() {
             "SUPPL 8.8.8.8",
             vec![
                 ("DoH", doh_cell("dns.google", "dns.google", &bootstrap)),
+                ("DoH2", doh_h2_cell("dns.google", &bootstrap)),
                 ("UDP53", udp_cell("8.8.8.8")),
                 ("TCP53", tcp_cell("8.8.8.8")),
                 ("DoT", dot_cell("8.8.8.8", "8.8.8.8")),

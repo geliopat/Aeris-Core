@@ -64,8 +64,14 @@ name = "aeris-dns"
 version = "0.1.0"
 dependencies = [
  "aeris-tls",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "rustls",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
