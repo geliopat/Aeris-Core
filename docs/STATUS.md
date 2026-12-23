@@ -376,6 +376,21 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - Подготовка этапа 6 (23.12, решение владельца): **AmneziaWG-стенд поднят
   на хосте `fl`** (не `mw`) — при выходе на этап 6 запросить у владельца
   конфиг для тестов; обычный WireGuard-тест — по той же схеме.
+- **Этап 6, срез 1 (23.12)**: форк boringtun 0.7.1 в `third_party/`
+  (BSD-3, коммит `051c9d47`, LICENSE.md) — все точки `ring` удалены по
+  D-30 (AEAD → RustCrypto ChaCha20Poly1305 detached API, RFC 8439;
+  constant-time → локальный XOR-компаратор с юнит-тестами;
+  `error::Unspecified` → `WireGuardError`); `cargo tree` форка — ноль
+  узлов ring; тесты форка 13/13. Крейт `aeris-wireguard`: типобезопасный
+  `WireGuardProxyConfig` (Mihomo-форма) с fail-closed валидацией
+  (base64/длина/CIDR/reserved), сборка `boringtun::Tunn`, loopback-тест
+  полного Noise_XX хендшейка + транспорта (8/8; ключевая ловушка:
+  X25519 public-key выводится из секрета С клампингом — сырые байты не
+  проходят проверку MAC). AmneziaWG-обфускация (Jc/Jmin/Jmax/S1-S4/H1-H4)
+  — следующий подпункт после интеропа с официальным сервером.
+- Гейты среза: clippy -D warnings воркспейс — 0 ошибок; тесты воркспейса
+  — зелёные (известный не-регресс: 2 IPv6 `::1` теста `aeris-transport`,
+  системная WFP-блокировка).
 - Открытые подпункты после среза: GREASE в key_share (в захватах 23.12
   не зафиксирован — не вводим без захвата); ~~прод-смок GREASE-формы~~ —
   **выполнен 23.12: 6/6 PASS** (`prod_fingerprint_smoke.py` → `mw.sweetyyoba.com`,
