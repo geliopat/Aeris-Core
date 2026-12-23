@@ -9,6 +9,7 @@ pub mod cache;
 pub mod client;
 pub mod orchestrator;
 pub mod policy;
+pub mod sniffer;
 mod tls;
 pub mod transports;
 pub mod wire;
