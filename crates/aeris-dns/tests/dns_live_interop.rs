@@ -1,0 +1,214 @@
+//! Live DNS interop gate (stage 7, D-37): owner decision 23.12 — the
+//! PRIMARY target is the owner's stand (dns.sweetyyoba.com); 1.1.1.1 and
+//! 8.8.8.8 are supplementary. EVERY cell (target × protocol) is always
+//! executed and reported; the hard PASS gate covers the owner stand's
+//! directly-reachable protocols (DoH, UDP 53, TCP 53). DoT is absent on
+//! the owner stand; DoQ (UDP 853) is blocked on the owner's ISP path
+//! (probed 23.12) — those cells are expected to FAIL locally and PASS in
+//! CI.
+
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::Arc;
+use std::time::Duration;
+
+use aeris_dns::{
+    DnsClient, DnsTransport, DohTransport, DotTransport, Qtype, TcpTransport, UdpTransport,
+    parse_response,
+};
+
+const NAME: &str = "www.youtube.com";
+
+fn tls_config() -> Arc<rustls::ClientConfig> {
+    Arc::new(aeris_tls::system_client_config().expect("system root store"))
+}
+
+fn query_bytes() -> Vec<u8> {
+    aeris_dns::encode_query(0x4141, NAME, Qtype::A).expect("encode")
+}
+
+/// Outcome of one cell.
+#[derive(Debug)]
+enum Cell {
+    Pass(usize),
+    Fail(String),
+}
+
+fn classify(raw: Vec<u8>) -> Cell {
+    match parse_response(&raw) {
+        Ok(r) if r.rcode == 0 && !r.answers.is_empty() => Cell::Pass(r.answers.len()),
+        Ok(r) => Cell::Fail(format!("rcode={}", r.rcode)),
+        Err(e) => Cell::Fail(format!("wire: {e}")),
+    }
+}
+
+fn doh_cell(host: &str, sni: &str) -> Cell {
+    let t = DohTransport {
+        url: format!("https://{host}/dns-query"),
+        server_name: sni.into(),
+        config: tls_config(),
+    };
+    match t.query(&query_bytes()) {
+        Ok(raw) => classify(raw),
+        Err(e) => Cell::Fail(e.to_string()),
+    }
+}
+
+fn tcp_cell(ip: &str) -> Cell {
+    let addr: SocketAddr = match format!("{ip}:53").parse() {
+        Ok(a) => a,
+        Err(e) => return Cell::Fail(format!("addr: {e}")),
+    };
+    let t = TcpTransport { addr };
+    match t.query(&query_bytes()) {
+        Ok(raw) => classify(raw),
+        Err(e) => Cell::Fail(e.to_string()),
+    }
+}
+
+fn udp_cell(ip: &str) -> Cell {
+    let addr: SocketAddr = match format!("{ip}:53").parse() {
+        Ok(a) => a,
+        Err(e) => return Cell::Fail(format!("addr: {e}")),
+    };
+    let t = UdpTransport { addr };
+    match t.query(&query_bytes()) {
+        Ok(raw) => classify(raw),
+        Err(e) => Cell::Fail(e.to_string()),
+    }
+}
+
+fn dot_cell(ip: &str, sni: &str) -> Cell {
+    let addr: SocketAddr = match format!("{ip}:853").parse() {
+        Ok(a) => a,
+        Err(e) => return Cell::Fail(format!("addr: {e}")),
+    };
+    let t = DotTransport {
+        addr,
+        server_name: sni.into(),
+        config: tls_config(),
+    };
+    match t.query(&query_bytes()) {
+        Ok(raw) => classify(raw),
+        Err(e) => Cell::Fail(e.to_string()),
+    }
+}
+
+/// DoQ reachability: QUIC Initial datagram on UDP 853 must get a reply.
+fn doq_cell(ip: &str) -> Cell {
+    let addr: SocketAddr = match format!("{ip}:853").parse() {
+        Ok(a) => a,
+        Err(e) => return Cell::Fail(format!("addr: {e}")),
+    };
+    let sock = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(s) => s,
+        Err(e) => return Cell::Fail(e.to_string()),
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(6)));
+    let mut pkt = vec![0u8; 1200];
+    pkt[0] = 0xC0;
+    pkt[1] = 0x00;
+    if let Err(e) = sock.send_to(&pkt, addr) {
+        return Cell::Fail(format!("send: {e}"));
+    }
+    let mut buf = [0u8; 1500];
+    match sock.recv(&mut buf) {
+        Ok(n) => Cell::Pass(n),
+        Err(e) => Cell::Fail(format!("no reply: {e}")),
+    }
+}
+
+fn fmt(cell: &Cell) -> String {
+    match cell {
+        Cell::Pass(n) => format!("PASS ({n})"),
+        Cell::Fail(m) => format!("FAIL ({m})"),
+    }
+}
+
+#[test]
+#[ignore = "live network gate: real resolvers, owner decision 23.12"]
+fn live_all_targets_all_protocols() {
+    let owner_ip: String = "dns.sweetyyoba.com:53"
+        .to_socket_addrs()
+        .expect("resolve owner")
+        .next()
+        .expect("addr")
+        .ip()
+        .to_string();
+
+    let rows: [(&str, Vec<(&str, Cell)>); 3] = [
+        (
+            "PRIMARY dns.sweetyyoba.com",
+            vec![
+                ("DoH", doh_cell("dns.sweetyyoba.com", "dns.sweetyyoba.com")),
+                ("UDP53", udp_cell(&owner_ip)),
+                ("TCP53", tcp_cell(&owner_ip)),
+                ("DoT", dot_cell(&owner_ip, "dns.sweetyyoba.com")),
+                ("DoQ", doq_cell(&owner_ip)),
+            ],
+        ),
+        (
+            "SUPPL 1.1.1.1",
+            vec![
+                ("DoH", doh_cell("1.1.1.1", "1.1.1.1")),
+                ("UDP53", udp_cell("1.1.1.1")),
+                ("TCP53", tcp_cell("1.1.1.1")),
+                ("DoT", dot_cell("1.1.1.1", "1.1.1.1")),
+                ("DoQ", doq_cell("1.1.1.1")),
+            ],
+        ),
+        (
+            "SUPPL 8.8.8.8",
+            vec![
+                ("DoH", doh_cell("dns.google", "dns.google")),
+                ("UDP53", udp_cell("8.8.8.8")),
+                ("TCP53", tcp_cell("8.8.8.8")),
+                ("DoT", dot_cell("8.8.8.8", "8.8.8.8")),
+                ("DoQ", doq_cell("8.8.8.8")),
+            ],
+        ),
+    ];
+
+    println!("\n=== DNS LIVE MATRIX (target x protocol) ===");
+    for (target, cells) in &rows {
+        println!("{target}:");
+        for (proto, cell) in cells {
+            println!("  {proto:6} {}", fmt(cell));
+        }
+    }
+
+    // Hard gate: the owner stand's directly-reachable core (DoH/UDP/TCP).
+    let owner = &rows[0].1;
+    for (proto, cell) in owner {
+        if matches!(*proto, "DoH" | "UDP53" | "TCP53") {
+            assert!(
+                matches!(cell, Cell::Pass(_)),
+                "owner stand core protocol {proto} failed: {}",
+                fmt(cell)
+            );
+        }
+    }
+    println!("GATE PASS: owner stand core (DoH/UDP53/TCP53); full matrix above");
+
+    // Client chain over the owner stand (cache-first, fallback).
+    let owner_addr: SocketAddr = "dns.sweetyyoba.com:53"
+        .parse()
+        .or_else(|_| {
+            "dns.sweetyyoba.com:53"
+                .to_socket_addrs()
+                .and_then(|mut it| it.next().ok_or(std::io::Error::other("none")))
+        })
+        .expect("resolve");
+    let mut client = DnsClient::new(
+        vec![
+            Arc::new(UdpTransport { addr: owner_addr }),
+            Arc::new(TcpTransport {
+                addr: SocketAddr::from(([1, 1, 1, 1], 53)),
+            }),
+        ],
+        aeris_dns::DnsCache::new(),
+    );
+    let resp = client.resolve(NAME, Qtype::A).expect("chain resolve");
+    assert_eq!(resp.rcode, 0);
+    assert!(!resp.answers.is_empty());
+    println!("GATE PASS: client chain (owner UDP -> CF TCP fallback)");
+}

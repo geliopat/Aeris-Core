@@ -13,6 +13,7 @@ members = [
     "crates/aeris-connect",
     "crates/aeris-mux",
     "crates/aeris-wireguard",
+    "crates/aeris-dns",
 ]
 # Vendored forks consumed via [patch.crates-io] below; kept out of the
 # workspace so their own test suites can run independently.

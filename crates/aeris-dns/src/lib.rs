@@ -1,0 +1,21 @@
+//! Aeris DNS slice (stage 7, DNS-01/02/04 first cut): typed DNS wire
+//! format, transport chain (UDP/TCP/DoH/DoT), TTL + negative cache, and a
+//! resilient client that falls through blocked transports. Policy routing
+//! (nameserver-policy, fallback-filter) and Fake-IP (DNS-03) build on top;
+//! DPI uses the same rules per D-38 (no separate DNS contour).
+
+pub mod cache;
+pub mod client;
+mod tls;
+pub mod transports;
+pub mod wire;
+
+pub use cache::{DnsCache, NEGATIVE_TTL_SECS};
+pub use client::{DnsClient, DnsResolveError, build_client};
+pub use transports::{
+    DnsTransport, DnsTransportError, DohTransport, DotTransport, TcpTransport, UdpTransport,
+};
+pub use wire::{
+    DnsResponse, DnsWireError, Qtype, Record, RecordData, encode_query, first_a, first_aaaa,
+    first_addr, parse_response,
+};

@@ -1,0 +1,20 @@
+[package]
+name = "aeris-dns"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# DNS client slice (DNS-01, stage 7): wire format + UDP/TCP/DoH/DoT
+# transports + TTL/negative cache. TLS via the audited rustls stack
+# (aeris-tls supplies the client config at the call site); no new crypto.
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+thiserror = "2"
+
+[dev-dependencies]
+# Live interop gate against real resolvers (DoH/DoT/TCP 53) is blocking-IO
+# based in the first cut; async runtime joins with the DNS-02 policy slice.
+# TLS config for the live gate comes from the audited aeris-tls stack.
+aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }

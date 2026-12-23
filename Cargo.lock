@@ -58,6 +58,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-dns"
+version = "0.1.0"
+dependencies = [
+ "aeris-tls",
+ "rustls",
+ "thiserror",
+]
+
+[[package]]
 name = "aeris-ipc"
 version = "0.1.0"
 dependencies = [
