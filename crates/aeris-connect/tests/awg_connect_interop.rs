@@ -98,16 +98,47 @@ fn proxy_json_from_conf(text: &str) -> serde_json::Value {
     obj
 }
 
-/// Minimal valid IPv4 packet with deterministic payload.
-fn minimal_ipv4(payload_len: usize) -> Vec<u8> {
-    let mut pkt = vec![0u8; 20 + payload_len];
+/// Real ICMP echo request with CORRECT IPv4 header + ICMP checksums.
+///
+/// Prod diagnosis 23.12: the stand's kernel validates the IPv4 header
+/// checksum in ip_rcv and drops bad packets BEFORE FORWARD (observed:
+/// awg0 RX counted, FORWARD stayed 0, no reply). A checksum-less probe
+/// silently died server-side; with correct checksums the echo reply
+/// comes back through the tunnel on both stands (fl, nt).
+fn icmp_ping(src: [u8; 4], dst: [u8; 4], id: u16, seq: u16) -> Vec<u8> {
+    let payload = b"AerisAWG";
+    let total_len = 20 + 8 + payload.len();
+    let mut pkt = vec![0u8; total_len];
     pkt[0] = 0x45;
-    let total = (20 + payload_len) as u16;
-    pkt[2..4].copy_from_slice(&total.to_be_bytes());
-    pkt[12..16].copy_from_slice(&[127, 0, 0, 1]);
-    for (i, byte) in pkt[20..].iter_mut().enumerate() {
-        *byte = (i as u8).wrapping_mul(7).wrapping_add(3);
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 1;
+    pkt[12..16].copy_from_slice(&src);
+    pkt[16..20].copy_from_slice(&dst);
+    pkt[20] = 8;
+    pkt[24..26].copy_from_slice(&id.to_be_bytes());
+    pkt[26..28].copy_from_slice(&seq.to_be_bytes());
+    pkt[28..28 + payload.len()].copy_from_slice(payload);
+    // ICMP checksum.
+    let mut sum: u32 = 0;
+    for chunk in pkt[20..].chunks(2) {
+        let mut word = [0u8; 2];
+        word[..chunk.len()].copy_from_slice(chunk);
+        sum += u16::from_be_bytes(word) as u32;
     }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    pkt[22..24].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    // IPv4 header checksum.
+    let mut hsum: u32 = 0;
+    for chunk in pkt[..20].chunks(2) {
+        hsum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    while hsum >> 16 != 0 {
+        hsum = (hsum & 0xffff) + (hsum >> 16);
+    }
+    pkt[10..12].copy_from_slice(&(!(hsum as u16)).to_be_bytes());
     pkt
 }
 
@@ -128,24 +159,44 @@ fn connect_path_handshake_against_owner_stand() {
     assert!(!spec.config.server.is_empty(), "endpoint missing");
     assert!(spec.config.port > 0, "port missing");
 
-    let data = minimal_ipv4(32);
+    // Traffic gate (owner, 23.12: "пока трафик не пойдёт = не работает"):
+    // a real ICMP ping with valid checksums must come BACK through the
+    // tunnel — handshake alone is not enough.
+    // Tunnel source IP comes from [Interface] Address = a.b.c.d/32.
+    let ping_src: [u8; 4] = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Address"))
+        .and_then(|rest| rest.split_once('=').map(|(_, v)| v.trim().to_owned()))
+        .and_then(|cidr| cidr.split('/').next().map(str::to_owned))
+        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+        .map(|ip| ip.octets())
+        .expect("IPv4 Interface Address required for the traffic gate");
+    let data = icmp_ping(ping_src, [1, 1, 1, 1], 0x4b1f, 1);
     let result =
         tokio_runtime_block_on(spec.handshake(&data, Instant::now() + Duration::from_secs(12)));
     match result {
         Ok(Some(payload)) => {
-            eprintln!(
-                "HANDSHAKE+FIRST PACKET OK: {} bytes decrypted",
-                payload.len()
+            assert!(payload.len() >= 28, "reply too short: {}", payload.len());
+            assert_eq!(payload[9], 1, "reply must be ICMP");
+            assert_eq!(payload[20], 0, "reply must be echo-reply (type 0)");
+            assert_eq!(
+                &payload[24..26],
+                &0x4b1fu16.to_be_bytes(),
+                "reply id mismatch"
             );
-            assert!(!payload.is_empty(), "tunnel payload must not be empty");
+            eprintln!(
+                "TRAFFIC GATE PASS (connect path): ICMP echo reply {} bytes from {}.{}.{}.{}",
+                payload.len(),
+                payload[12],
+                payload[13],
+                payload[14],
+                payload[15]
+            );
         }
-        Ok(None) => {
-            // Interop gate: handshake completed (confirm sent, peer response
-            // consumed cleanly). The stand has no echo route back to our
-            // ephemeral source, so a tunnel reply is not required (owner,
-            // 23.12 — mirrors the direct gate semantics).
-            eprintln!("HANDSHAKE OK (confirm sent; no tunnel reply expected on this stand)");
-        }
+        Ok(None) => panic!(
+            "traffic gate FAILED: handshake completed but no tunnel reply — \
+             probe never forwarded/answered by the stand"
+        ),
         Err(e) => panic!("connect path failed: {e}"),
     }
 }
