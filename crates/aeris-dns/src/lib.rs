@@ -7,11 +7,16 @@
 pub mod bootstrap;
 pub mod cache;
 pub mod client;
+pub mod policy;
 mod tls;
 pub mod transports;
 pub mod wire;
 
 pub use bootstrap::{BootstrapAddress, BootstrapError, BootstrapResolver, resolve_endpoint};
+pub use policy::{
+    DnsPolicy, EndpointKind, FallbackFilter, PolicyError, PolicyRule, ResolutionPlan,
+    ResolverEndpoint, parse_endpoint,
+};
 
 pub use cache::{DnsCache, NEGATIVE_TTL_SECS};
 pub use client::{DnsClient, DnsResolveError, build_client};
