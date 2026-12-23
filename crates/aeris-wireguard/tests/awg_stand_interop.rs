@@ -728,28 +728,32 @@ fn handshake_against_owner_stand() {
                                 }
 
                                 // Stage 3 (owner request, 23.12): real-world
-                                // destination — TCP SYN to www.youtube.com:443
-                                // through the tunnel; a SYN-ACK back proves
-                                // forwarded TCP traffic to a live destination.
-                                // Prefer a trusted resolver: the local DNS
-                                // returned a fake 198.18.0.0/15 address for
-                                // youtube (adblock shape, observed 23.12).
-                                let yt4: Option<[u8; 4]> = dns_resolve_public("www.youtube.com");
+                                // destination — TCP SYN through the tunnel; a
+                                // SYN-ACK back proves forwarded TCP traffic to
+                                // a live destination. Target is overridable via
+                                // AERIS_AWG_TARGET_HOST (owner tests: youtube,
+                                // ipleak.net). Prefer a trusted resolver: the
+                                // local DNS returned a fake 198.18.0.0/15
+                                // address for youtube (adblock shape, 23.12).
+                                let target_host: String = std::env::var("AERIS_AWG_TARGET_HOST")
+                                    .unwrap_or_else(|_| "www.youtube.com".to_string());
+                                let yt4: Option<[u8; 4]> = dns_resolve_public(&target_host);
                                 let yt4 = match yt4 {
                                     Some(ip) => ip,
                                     None => {
                                         eprintln!(
-                                            "WARN: no public A-record for www.youtube.com via 1.1.1.1 — TCP probe skipped (ICMP/DNS gates are authoritative)"
+                                            "WARN: no public A-record for {target_host} — TCP probe skipped (ICMP/control gates are authoritative)"
                                         );
                                         return;
                                     }
                                 };
+                                eprintln!("tcp probe target: {target_host}");
                                 let yt_ip = std::net::IpAddr::from(yt4);
                                 let sport: u16 = 0x8f2a;
                                 let seq: u32 = 0x5a17e001;
                                 send_probe(&mut tunn, &tcp_syn(tunnel_ip, yt4, sport, 443, seq))
-                                    .expect("send youtube syn probe");
-                                eprintln!("youtube syn probe sent to {yt_ip}");
+                                    .expect("send tcp syn probe");
+                                eprintln!("tcp syn probe sent to {yt_ip}");
                                 if let Some(reply) = wait_reply(&mut tunn, 8) {
                                     if reply.len() >= 38 && reply[9] == 6 {
                                         let r_sport = u16::from_be_bytes([reply[22], reply[23]]);
@@ -759,22 +763,22 @@ fn handshake_against_owner_stand() {
                                             && reply[12..16] == yt4
                                         {
                                             eprintln!(
-                                                "TRAFFIC GATE PASS: TCP SYN-ACK from youtube ({yt_ip}) through the tunnel"
+                                                "TRAFFIC GATE PASS: TCP SYN-ACK from {target_host} ({yt_ip}) through the tunnel"
                                             );
                                         } else {
                                             eprintln!(
-                                                "WARN: youtube reply unexpected shape: sport={r_sport} flags={flags:#04x}"
+                                                "WARN: target reply unexpected shape: sport={r_sport} flags={flags:#04x}"
                                             );
                                         }
                                     } else {
                                         eprintln!(
-                                            "WARN: youtube reply not TCP SYN-ACK (len={})",
+                                            "WARN: target reply not TCP SYN-ACK (len={})",
                                             reply.len()
                                         );
                                     }
                                 } else {
                                     eprintln!(
-                                        "WARN: no youtube reply within 8s (destination-side filtering possible; ICMP/DNS gates are authoritative)"
+                                        "WARN: no target reply within 8s (destination-side filtering possible; ICMP/DNS gates are authoritative)"
                                     );
                                 }
                             }
