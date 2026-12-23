@@ -65,8 +65,8 @@
 //! and check deduplication. Probe execution is injected via [`UrlProber`]
 //! (the integration layer bridges it to the outbound stack); the engine
 //! itself stays pure and synchronous. Documented divergences from the
-//! reference live in the [`group`] module docs (hash seeding, eTLD+1,
-//! sticky salt source).
+//! reference live in the [`group`] module docs (hash seeding, sticky
+//! salt source).
 //!
 //! # Rule providers (stage 8, sub-item 3, slice A)
 //!
@@ -92,6 +92,15 @@
 //! compilation); without it the geo rules stay inert behind
 //! `RequiresResource` warnings. `GEOIP,lan` is a resource-free
 //! pseudo-rule in every mode.
+//!
+//! # Public suffix list (stage 8, sub-item 3, slice D)
+//!
+//! [`psl`] carries the clean-room eTLD+1 extractor behind the
+//! load-balance hash keys: the pinned publicsuffix.org list (the
+//! revision the baseline x/net embeds) ships as canonical ASCII rules
+//! and parses into a label trie on first use. Byte-exact reference
+//! semantics (case-sensitive, no IDN conversion of the input);
+//! provenance and license: `crates/aeris-routing/data/README.md`.
 
 mod engine;
 pub mod geodata;
@@ -100,6 +109,7 @@ mod health;
 mod matcher;
 mod metadata;
 mod provider;
+pub mod psl;
 mod rule;
 
 pub use engine::{

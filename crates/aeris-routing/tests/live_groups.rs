@@ -142,11 +142,13 @@ fn sanitized_owner_shape_corpus() {
     );
     assert_eq!(selected.name, "node-b.example");
 
-    // The load-balance group distributes across hosts deterministically
-    // per host and stays sticky per key.
+    // The load-balance group distributes across sites deterministically
+    // per eTLD+1 key and stays sticky per key. Subdomains of one site
+    // share the key by design (reference parity), so the sample uses
+    // distinct registrable domains.
     let mut seen = BTreeSet::new();
     for i in 0..40 {
-        let host = format!("host{i}.example.net");
+        let host = format!("host{i}.site{i}.example{i}.net");
         let selected = set.get_mut("Balanced").expect("balanced").select(
             &aeris_routing::MemberHealthTable::new(),
             &SelectionContext::new(0).with_host(&host),
@@ -247,7 +249,7 @@ fn live_owner_topology() {
                 if set.get(&spec.name).expect("group").members().len() >= 4 {
                     let mut seen = BTreeSet::new();
                     for i in 0..40 {
-                        let host = format!("dist{i}.example.net");
+                        let host = format!("dist{i}.site{i}.example{i}.net");
                         let ctx = SelectionContext::new(0).with_host(&host);
                         seen.insert(
                             set.get_mut(&spec.name)

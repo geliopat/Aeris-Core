@@ -37,11 +37,6 @@
 //!     across runs of the reference); Aeris uses a fixed-seed FNV-1a —
 //!     equivalent distribution semantics, reproducible routing. Jump
 //!     hashing itself is bit-exact (vectors generated from the reference);
-//!   - the reference derives the hash key's domain part as eTLD+1 via the
-//!     public-suffix list; this sub-item has no PSL resource yet, so Aeris
-//!     pins on the full host (stickiness per destination host preserved;
-//!     subdomains of one site spread over more buckets). The PSL-backed
-//!     extractor arrives with the stage-8 resource sub-item;
 //!   - the reference salts sticky re-jumps with wall-clock nanoseconds
 //!     (unpredictable per attempt); Aeris salts with the injected
 //!     millisecond clock plus the attempt index — distinct per attempt,
@@ -1003,12 +998,22 @@ impl Group {
         fnv1a64(&material)
     }
 
-    /// Reference `getKey`: the host verbatim (IP literal or — divergence —
-    /// full host instead of eTLD+1, see module docs), else the destination
-    /// address, else the empty key.
+    /// Reference `getKey`: an IP-literal host pins verbatim; a domain
+    /// host pins on its eTLD+1 via the embedded public suffix list
+    /// (reference parity, [`crate::psl`]); a reference extractor error
+    /// (empty label, bare public suffix) or an absent host falls through
+    /// to the destination address, else the empty key.
     fn key_of(&self, ctx: &SelectionContext) -> String {
         if let Some(host) = ctx.host.filter(|host| !host.is_empty()) {
-            return host.to_owned();
+            // Reference: `net.ParseIP(host) != nil` pins the host itself.
+            if host.parse::<IpAddr>().is_ok() {
+                return host.to_owned();
+            }
+            // Reference: `EffectiveTLDPlusOne(host)`; its error paths
+            // (empty label, bare public suffix) fall through to DstIP.
+            if let Some(etld1) = crate::psl::effective_tld_plus_one(host) {
+                return etld1.to_owned();
+            }
         }
         ctx.dst_ip.map_or_else(String::new, |ip| ip.to_string())
     }
@@ -1624,10 +1629,12 @@ mod tests {
             let again = group.select(&health, &ctx, true);
             assert_eq!(again.name, first.name);
         }
-        // Different hosts distribute across members over a sample.
+        // Different sites distribute across members over a sample. Subdomains
+        // of one site share the eTLD+1 key by design (reference parity), so
+        // the sample uses distinct registrable domains.
         let mut seen = std::collections::BTreeSet::new();
         for i in 0..50 {
-            let host = format!("host{i}.example.com");
+            let host = format!("host{i}.site{i}.example{i}.com");
             let ctx = SelectionContext::new(0).with_host(&host);
             seen.insert(group.select(&health, &ctx, true).name);
         }
@@ -1698,26 +1705,71 @@ mod tests {
         // IP-literal host pins on the host itself.
         let ctx_ip = SelectionContext::new(0).with_host("203.0.113.7");
         assert_eq!(group.key_of(&ctx_ip), "203.0.113.7");
-        // Domain host: full host (documented divergence from eTLD+1).
+        // Domain host: eTLD+1 via the embedded PSL (reference parity).
         let ctx_host = SelectionContext::new(0).with_host("cdn.example.org");
-        assert_eq!(group.key_of(&ctx_host), "cdn.example.org");
+        assert_eq!(group.key_of(&ctx_host), "example.org");
+        // Host that is exactly its public suffix: reference extractor
+        // error -> destination address.
+        let ctx_bare = SelectionContext::new(0)
+            .with_host("co.uk")
+            .with_dst_ip("198.51.100.2".parse().unwrap());
+        assert_eq!(group.key_of(&ctx_bare), "198.51.100.2");
+        // Empty-label host: the same fallthrough.
+        let ctx_empty_label = SelectionContext::new(0)
+            .with_host("a..b")
+            .with_dst_ip("198.51.100.3".parse().unwrap());
+        assert_eq!(group.key_of(&ctx_empty_label), "198.51.100.3");
         // No host: destination address.
         let ctx_dst = SelectionContext::new(0).with_dst_ip("198.51.100.3".parse().unwrap());
         assert_eq!(group.key_of(&ctx_dst), "198.51.100.3");
         // Nothing: empty key.
         let ctx_empty = SelectionContext::new(0);
         assert_eq!(group.key_of(&ctx_empty), "");
-        // Sticky key: src + dst key; absent src is empty (not Go's
+        // Sticky key: src + eTLD+1 key; absent src is empty (not Go's
         // "invalid" artifact).
         let ctx_sticky = SelectionContext::new(0)
             .with_src_ip("192.0.2.1".parse().unwrap())
-            .with_host("example.org");
+            .with_host("www.example.org");
         assert_eq!(
             group.key_with_src_and_dst(&ctx_sticky),
             "192.0.2.1example.org"
         );
         let ctx_no_src = SelectionContext::new(0).with_host("example.org");
         assert_eq!(group.key_with_src_and_dst(&ctx_no_src), "example.org");
+    }
+
+    #[test]
+    fn consistent_hashing_pins_per_etld1_site() {
+        let mut group = compile_one(GroupSpec::new(
+            "lb",
+            GroupKind::LoadBalance,
+            members(&["a", "b", "c", "d"]),
+        ));
+        let health = table_with(&[
+            ("a", true, 0),
+            ("b", true, 0),
+            ("c", true, 0),
+            ("d", true, 0),
+        ]);
+        // Every subdomain of one registrable domain shares the eTLD+1 key
+        // (reference parity) and pins the same member; distinct sites key
+        // independently (sampled in consistent_hashing_is_deterministic_per_key).
+        let anchor = group
+            .select(
+                &health,
+                &SelectionContext::new(0).with_host("a.example.org"),
+                true,
+            )
+            .name;
+        for host in ["b.example.org", "deep.sub.example.org", "example.org"] {
+            assert_eq!(
+                group
+                    .select(&health, &SelectionContext::new(0).with_host(host), true)
+                    .name,
+                anchor,
+                "{host} must pin like the site anchor"
+            );
+        }
     }
 
     // ---- load-balance: sticky sessions ----
