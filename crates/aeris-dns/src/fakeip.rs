@@ -121,6 +121,33 @@ impl FakeIpEngine {
         self.by_ip.get(&u32::from(v4)).cloned()
     }
 
+    /// Snapshot of live bindings for persistence (DNS-03 store-fake-ip).
+    pub fn snapshot(&self) -> HashMap<String, std::net::Ipv4Addr> {
+        self.by_name
+            .iter()
+            .map(|(k, b)| (k.clone(), b.ip))
+            .collect()
+    }
+
+    /// Seed from a persisted snapshot (restart consistency).
+    pub fn seed(&mut self, map: HashMap<String, std::net::Ipv4Addr>) {
+        for (name, ip) in map {
+            let key = name.to_lowercase();
+            let offset = u32::from(ip).wrapping_sub(self.base_u32);
+            if offset == 0 || offset >= self.size {
+                continue; // out of range: skip (fail-closed)
+            }
+            self.by_name.insert(
+                key.clone(),
+                Binding {
+                    ip,
+                    expires: Instant::now() + self.ttl,
+                },
+            );
+            self.by_ip.insert(u32::from(ip), key);
+        }
+    }
+
     /// Drop expired bindings; returns how many were purged (observability).
     pub fn purge_expired(&mut self) -> usize {
         let now = Instant::now();
@@ -200,6 +227,31 @@ mod tests {
         let _ = e.purge_expired(); // old binding already replaced; purge is idempotent
         assert_eq!(e.reverse(IpAddr::V4(b)).as_deref(), Some("a.test"));
         let _ = a;
+    }
+
+    #[test]
+    fn snapshot_seed_roundtrip() {
+        let mut e = engine(&[]);
+        let ip = e.allocate("persist.test").expect("alloc");
+        let snap = e.snapshot();
+        let mut e2 = engine(&[]);
+        e2.seed(snap);
+        // Seeded binding is reused (same IP), not reallocated fresh.
+        let again = e2.allocate("PERSIST.TEST").expect("reuse");
+        assert_eq!(ip, again);
+        assert_eq!(e2.reverse(IpAddr::V4(ip)).as_deref(), Some("persist.test"));
+    }
+
+    #[test]
+    fn seed_skips_out_of_range() {
+        let mut e = engine(&[]);
+        let mut bad = HashMap::new();
+        bad.insert("x.test".to_string(), Ipv4Addr::new(10, 0, 0, 1)); // вне 198.18/16
+        e.seed(bad);
+        assert!(e.snapshot().is_empty());
+        // Name не «займатся» фиктивным приватным IP.
+        let ip = e.allocate("x.test").expect("alloc");
+        assert!(ip.octets() >= [198, 18, 0, 2]);
     }
 
     #[test]

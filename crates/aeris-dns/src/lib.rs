@@ -8,6 +8,7 @@ pub mod bootstrap;
 pub mod cache;
 pub mod client;
 pub mod fakeip;
+pub mod fakestore;
 pub mod orchestrator;
 pub mod policy;
 pub mod rebind;
@@ -27,6 +28,7 @@ pub use rebind::{RebindGuard, guard_response, is_private_addr};
 pub use cache::{DnsCache, NEGATIVE_TTL_SECS};
 pub use client::{DnsClient, DnsResolveError, build_client};
 pub use fakeip::{DEFAULT_FAKE_IP_TTL, FakeIpEngine, OWNER_FAKE_IP_RANGE, parse_range};
+pub use fakestore::{FakeIpStore, FakeIpStoreError};
 pub use sniffer::{SniffError, SniffResult, sniff_http_host, sniff_tls_sni};
 pub use transports::{
     DnsTransport, DnsTransportError, DohTransport, DotTransport, TcpTransport, UdpTransport,
