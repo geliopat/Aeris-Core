@@ -51,8 +51,10 @@ version = "0.1.0"
 dependencies = [
  "aeris-config",
  "aeris-connect",
+ "aeris-dns",
  "aeris-tls",
  "aeris-xhttp",
+ "rustls",
  "serde_json",
  "tokio",
 ]
