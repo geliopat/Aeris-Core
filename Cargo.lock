@@ -118,6 +118,7 @@ dependencies = [
 name = "aeris-reload"
 version = "0.1.0"
 dependencies = [
+ "aeris-routing",
  "aeris-tls",
  "base64 0.23.1",
  "blake2",

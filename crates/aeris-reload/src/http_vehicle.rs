@@ -108,6 +108,13 @@ pub struct HttpVehicleConfig {
     /// User-Agent injected when the config headers carry none (parity
     /// `mihomoHttp.UA()` global; reference default `"clash.meta/<version>"`).
     pub user_agent: String,
+    /// Status gate (parity divergence between the two reference fetch
+    /// paths): `HTTPVehicle.Read` rejects non-2xx via `resp.Status`, but
+    /// `geodata.downloadToPath` issues a bare `HttpRequest` and never
+    /// checks the status — a 500 body is written to the file as-is.
+    /// `true` (default) = vehicle semantics; `false` = downloadToPath
+    /// semantics (the body is returned whatever the status).
+    pub check_status: bool,
 }
 
 impl HttpVehicleConfig {
@@ -124,6 +131,7 @@ impl HttpVehicleConfig {
             size_limit: None,
             etag_support: true,
             user_agent: String::new(),
+            check_status: true,
         }
     }
 }
@@ -266,7 +274,10 @@ impl HttpVehicle {
             });
         }
 
-        if !(200..=299).contains(&status) {
+        // Parity divergence (documented on the config field): the vehicle
+        // path rejects non-2xx; the downloadToPath path (check_status =
+        // false) writes the body regardless of status.
+        if self.config.check_status && !(200..=299).contains(&status) {
             // Parity: 304 under a conditional request = unchanged payload.
             if set_if_none_match && status == 304 {
                 return Ok(ReadOutcome {
@@ -621,7 +632,6 @@ fn pop_last_segment(output: &mut Vec<u8>) {
 mod tests {
     use super::*;
     use crate::vehicle::VehicleError;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     // ---------------------------------------------------------------------
@@ -732,161 +742,19 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // Local scripted HTTP/1.1 server for vehicle integration tests.
+    // Local scripted HTTP/1.1 server: shared crate test support (R3).
     // ---------------------------------------------------------------------
 
-    /// One scripted response: status line, extra headers, body, optional
-    /// delay before writing (timeout tests).
-    struct Scripted {
-        status: u16,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-        delay: Option<Duration>,
-    }
-
-    impl Scripted {
-        fn ok(body: &[u8]) -> Self {
-            Self {
-                status: 200,
-                headers: Vec::new(),
-                body: body.to_vec(),
-                delay: None,
-            }
-        }
-        fn status(status: u16) -> Self {
-            Self {
-                status,
-                headers: Vec::new(),
-                body: Vec::new(),
-                delay: None,
-            }
-        }
-        fn header(mut self, name: &str, value: &str) -> Self {
-            self.headers.push((name.to_string(), value.to_string()));
-            self
-        }
-        fn delay(mut self, delay: Duration) -> Self {
-            self.delay = Some(delay);
-            self
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    struct Recorded {
-        method: String,
-        target: String,
-        headers: Vec<(String, String)>,
-    }
-
-    /// Spawn a sequential single-threaded HTTP/1.1 server: each accepted
-    /// connection serves one scripted response (then closes — parity tests
-    /// do not depend on connection reuse) and records the request.
-    async fn spawn_server(
-        script: Vec<Scripted>,
-    ) -> (
-        String,
-        Arc<Mutex<Vec<Recorded>>>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let recorded = Arc::new(Mutex::new(Vec::new()));
-        let script = Arc::new(Mutex::new(script));
-        let rec = Arc::clone(&recorded);
-        let handle = tokio::spawn(async move {
-            while let Ok((mut stream, _peer)) = listener.accept().await {
-                let entry = {
-                    let mut script = script.lock().unwrap();
-                    if script.is_empty() {
-                        None
-                    } else {
-                        Some(script.remove(0))
-                    }
-                };
-                let Some(entry) = entry else { break };
-                // Read the request head (up to the blank line).
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    match tokio::io::AsyncReadExt::read(&mut stream, &mut chunk).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&chunk[..n]);
-                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let text = String::from_utf8_lossy(&buf).into_owned();
-                let mut lines = text.split("\r\n");
-                let mut recorded_req = Recorded {
-                    method: String::new(),
-                    target: String::new(),
-                    headers: Vec::new(),
-                };
-                if let Some(head) = lines.next() {
-                    let mut parts = head.split(' ');
-                    recorded_req.method = parts.next().unwrap_or_default().to_string();
-                    recorded_req.target = parts.next().unwrap_or_default().to_string();
-                }
-                for line in lines {
-                    if line.is_empty() {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':') {
-                        recorded_req
-                            .headers
-                            .push((name.trim().to_string(), value.trim().to_string()));
-                    }
-                }
-                rec.lock().unwrap().push(recorded_req);
-                // Optional delay (timeout tests), then the response.
-                if let Some(delay) = entry.delay {
-                    tokio::time::sleep(delay).await;
-                }
-                let mut response = format!("HTTP/1.1 {} OK\r\n", entry.status);
-                for (name, value) in &entry.headers {
-                    response.push_str(&format!("{name}: {value}\r\n"));
-                }
-                response.push_str(&format!("Content-Length: {}\r\n\r\n", entry.body.len()));
-                let mut out = response.into_bytes();
-                out.extend_from_slice(&entry.body);
-                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &out).await;
-                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
-            }
-        });
-        (
-            format!("http://127.0.0.1:{port}/resource"),
-            recorded,
-            handle,
-        )
-    }
+    use crate::test_support::{Scripted, header_of, spawn_server};
 
     fn temp_cache_path(tag: &str) -> std::path::PathBuf {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "aeris-reload-http-vehicle-{}-{}-{}.json",
-            std::process::id(),
-            tag,
-            n
-        ))
+        crate::test_support::temp_path("http-vehicle", tag, "json")
     }
 
     fn test_vehicle(url: String, cache: Option<Arc<EtagCache>>) -> HttpVehicle {
         let mut config = HttpVehicleConfig::new(url, "x.unused");
         config.user_agent = "aeris-test/1.0".to_string();
         HttpVehicle::new(config, cache).unwrap()
-    }
-
-    fn header_of(recorded: &Recorded, name: &str) -> Option<String> {
-        recorded
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.clone())
     }
 
     #[tokio::test]

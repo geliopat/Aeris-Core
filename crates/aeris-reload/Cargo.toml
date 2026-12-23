@@ -38,3 +38,9 @@ bytes = "=1.12.2"
 # Basic auth encoding (parity `SetBasicAuth`); locked pin already present
 # via the workspace graph.
 base64 = "=0.23.1"
+# Rule-provider compilation + geodata validation (stage 8 п.4 срез R4):
+# the pure aeris-routing crate already in the workspace — same pins, no
+# new upstream (docs/DEPENDENCY-POLICY.md). aeris-reload must stay I/O-
+# free of config concerns: it consumes `serde_json::Value` mappings, not
+# aeris-config types (no dependency cycle).
+aeris-routing = { path = "../aeris-routing", version = "=0.1.0" }
