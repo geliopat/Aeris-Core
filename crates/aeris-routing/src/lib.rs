@@ -16,9 +16,12 @@
 //! `GEOIP`, `GEOSITE`, `IP-ASN`, `PROCESS-NAME`, `PROCESS-PATH`, `RULE-SET`,
 //! `AND`/`OR`/`NOT`, `SUB-RULE`, `MATCH`.
 //!
-//! - `GEOIP`/`GEOSITE`/`IP-ASN`/`RULE-SET` parse and compile, but never match
-//!   until their geodata/rule-provider resources are loaded (stage 8,
-//!   sub-item 3). Compilation emits a `RequiresResource` warning for them.
+//! - `RULE-SET` rules match through the compiled [`RuleProviderSet`]
+//!   (stage 8, sub-item 3, slice A); a rule referencing an absent
+//!   provider never matches and compiles with a `ProviderMissing`
+//!   warning. `GEOIP`/`GEOSITE`/`IP-ASN` parse and compile but never
+//!   match until their geodata resources load (slices B/C); compilation
+//!   emits a `RequiresResource` warning for them.
 //! - Rule types the reference knows but Aeris has not approved (for example
 //!   `DOMAIN-REGEX`, `DST-PORT`, `NETWORK`) compile to an inert
 //!   `Unsupported` rule with a warning instead of failing activation, so a
@@ -62,12 +65,24 @@
 //! itself stays pure and synchronous. Documented divergences from the
 //! reference live in the [`group`] module docs (hash seeding, eTLD+1,
 //! sticky salt source).
+//!
+//! # Rule providers (stage 8, sub-item 3, slice A)
+//!
+//! [`compile_provider`]/[`compile_inline_provider`] parse provider
+//! payloads (YAML/text state machines, classical/domain/ipcidr
+//! behaviors) with reference parity; [`RuleProviderSet`] is the compiled
+//! set the chain resolves `RULE-SET` names through. File/HTTP vehicles,
+//! caching and refresh are integration concerns — the engine stays pure.
+//! `mrs` binary payloads are vocabulary-accepted but fail closed until
+//! the MRS reader lands (slice C). YAML decoding reuses the workspace-
+//! pinned serde-saphyr (same pin/options as `aeris-config`).
 
 mod engine;
 mod group;
 mod health;
 mod matcher;
 mod metadata;
+mod provider;
 mod rule;
 
 pub use engine::{
@@ -86,4 +101,8 @@ pub use health::{
     StatusRanges, UrlProber, parse_status_spec, run_health_round,
 };
 pub use metadata::{Metadata, Network};
+pub use provider::{
+    CompiledProvider, ProviderError, ProviderStats, RuleBehavior, RuleBehaviorError, RuleFormat,
+    RuleFormatError, RuleProviderSet, compile_inline_provider, compile_provider,
+};
 pub use rule::{CidrPrefix, ParseError, Rule};

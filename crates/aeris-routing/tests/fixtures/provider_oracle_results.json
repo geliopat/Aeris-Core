@@ -1,0 +1,258 @@
+[
+  {
+    "id": "yaml-basic",
+    "count": 2,
+    "matches": [
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  {
+    "id": "yaml-rules-head",
+    "count": 1,
+    "matches": [
+      true,
+      false
+    ]
+  },
+  {
+    "id": "yaml-both-keys-null",
+    "count": 2,
+    "matches": [
+      true,
+      true
+    ]
+  },
+  {
+    "id": "yaml-no-head-no-newline",
+    "error": "file must have a `payload` field",
+    "count": 0
+  },
+  {
+    "id": "yaml-no-head-with-newline",
+    "count": 0
+  },
+  {
+    "id": "yaml-empty",
+    "count": 0
+  },
+  {
+    "id": "yaml-comments-only",
+    "count": 0
+  },
+  {
+    "id": "yaml-comments-mixed",
+    "count": 1,
+    "matches": [
+      true
+    ]
+  },
+  {
+    "id": "yaml-nonstring-item",
+    "count": 2,
+    "matches": [
+      true,
+      true
+    ]
+  },
+  {
+    "id": "yaml-stale-null",
+    "count": 1,
+    "matches": [
+      true
+    ]
+  },
+  {
+    "id": "yaml-head-scalar-fails",
+    "count": 0
+  },
+  {
+    "id": "yaml-flow-style",
+    "count": 0
+  },
+  {
+    "id": "yaml-head-ok-last-line-no-newline",
+    "count": 1,
+    "matches": [
+      true
+    ]
+  },
+  {
+    "id": "yaml-head-trailing-space",
+    "count": 1,
+    "matches": [
+      true
+    ]
+  },
+  {
+    "id": "text-basic",
+    "count": 2,
+    "matches": [
+      true,
+      true
+    ]
+  },
+  {
+    "id": "text-no-newline-ok",
+    "count": 1,
+    "matches": [
+      true
+    ]
+  },
+  {
+    "id": "text-empty-comment",
+    "count": 0
+  },
+  {
+    "id": "text-domain-slash",
+    "count": 1,
+    "matches": [
+      true
+    ]
+  },
+  {
+    "id": "domain-vectors",
+    "count": 9,
+    "matches": [
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "id": "domain-validation",
+    "count": 1,
+    "matches": [
+      true
+    ]
+  },
+  {
+    "id": "domain-uppercase",
+    "count": 1,
+    "matches": [
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "id": "ipcidr-basic",
+    "count": 4,
+    "matches": [
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  {
+    "id": "ipcidr-hostbits",
+    "count": 2,
+    "matches": [
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "id": "ipcidr-invalid",
+    "count": 1
+  },
+  {
+    "id": "ipcidr-text",
+    "count": 2,
+    "matches": [
+      true,
+      true,
+      false
+    ]
+  },
+  {
+    "id": "classical-basic",
+    "count": 6,
+    "matches": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  {
+    "id": "classical-rejects",
+    "count": 1,
+    "matches": [
+      true
+    ]
+  },
+  {
+    "id": "classical-and",
+    "count": 1,
+    "matches": [
+      true,
+      false,
+      false
+    ]
+  },
+  {
+    "id": "classical-or",
+    "count": 1,
+    "matches": [
+      true,
+      true,
+      false
+    ]
+  },
+  {
+    "id": "classical-not",
+    "count": 1,
+    "matches": [
+      true,
+      false
+    ]
+  },
+  {
+    "id": "classical-unknown",
+    "count": 1,
+    "matches": [
+      true
+    ]
+  },
+  {
+    "id": "classical-no-target",
+    "count": 1,
+    "matches": [
+      true
+    ]
+  },
+  {
+    "id": "classical-missing-payload",
+    "count": 0
+  },
+  {
+    "id": "yaml-head-rules-body-payload-line",
+    "count": 2,
+    "matches": [
+      true,
+      true
+    ]
+  },
+  {
+    "id": "yaml-stale-payload-duplicate",
+    "count": 2,
+    "matches": [
+      true
+    ]
+  }
+]

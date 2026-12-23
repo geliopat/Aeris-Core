@@ -1,0 +1,316 @@
+[
+  {
+    "id": "yaml-basic",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - 'DOMAIN,a.com'\n  - DOMAIN,b.com\n",
+    "queries": [
+      { "host": "a.com" },
+      { "host": "A.COM" },
+      { "host": "b.com" },
+      { "host": "c.com" }
+    ]
+  },
+  {
+    "id": "yaml-rules-head",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "rules:\n  - DOMAIN,c.com\n",
+    "queries": [
+      { "host": "c.com" },
+      { "host": "d.com" }
+    ]
+  },
+  {
+    "id": "yaml-both-keys-null",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - DOMAIN,p.com\nrules:\n  - DOMAIN,r.com\n",
+    "queries": [
+      { "host": "p.com" },
+      { "host": "r.com" }
+    ]
+  },
+  {
+    "id": "yaml-no-head-no-newline",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "DOMAIN,e.com",
+    "queries": []
+  },
+  {
+    "id": "yaml-no-head-with-newline",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "DOMAIN,e.com\n",
+    "queries": []
+  },
+  {
+    "id": "yaml-empty",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "",
+    "queries": []
+  },
+  {
+    "id": "yaml-comments-only",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "# just a comment\n",
+    "queries": []
+  },
+  {
+    "id": "yaml-comments-mixed",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "# head\n\npayload:\n  # inner\n  - DOMAIN,f.com\n",
+    "queries": [{ "host": "f.com" }]
+  },
+  {
+    "id": "yaml-nonstring-item",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - DOMAIN,g.com\n  - 123\n  - DOMAIN,h.com\n",
+    "queries": [
+      { "host": "g.com" },
+      { "host": "h.com" }
+    ]
+  },
+  {
+    "id": "yaml-stale-null",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - DOMAIN,i.com\npayload2: x\n",
+    "queries": [{ "host": "i.com" }]
+  },
+  {
+    "id": "yaml-head-scalar-fails",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload: x\n  - DOMAIN,k.com\n",
+    "queries": []
+  },
+  {
+    "id": "yaml-flow-style",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload: ['DOMAIN,x.com']\n",
+    "queries": []
+  },
+  {
+    "id": "yaml-head-ok-last-line-no-newline",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - DOMAIN,z.com",
+    "queries": [{ "host": "z.com" }]
+  },
+  {
+    "id": "yaml-head-trailing-space",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload: \n  - DOMAIN,m.com\n",
+    "queries": [{ "host": "m.com" }]
+  },
+  {
+    "id": "text-basic",
+    "behavior": "classical",
+    "format": "text",
+    "payload": "# c\n// c2\n\nDOMAIN,n.com\n  DOMAIN,o.com  \n",
+    "queries": [
+      { "host": "n.com" },
+      { "host": "o.com" }
+    ]
+  },
+  {
+    "id": "text-no-newline-ok",
+    "behavior": "classical",
+    "format": "text",
+    "payload": "DOMAIN,p.com",
+    "queries": [{ "host": "p.com" }]
+  },
+  {
+    "id": "text-empty-comment",
+    "behavior": "classical",
+    "format": "text",
+    "payload": "# only\n// comment\n\n",
+    "queries": []
+  },
+  {
+    "id": "text-domain-slash",
+    "behavior": "domain",
+    "format": "text",
+    "payload": "http://a.com\nb.com/c\nok.com\n",
+    "queries": [{ "host": "ok.com" }]
+  },
+  {
+    "id": "domain-vectors",
+    "behavior": "domain",
+    "format": "yaml",
+    "payload": "payload:\n  - '.example.com'\n  - 'example.net'\n  - 'example.org'\n  - '.example.org'\n  - '*.example.com'\n  - '+.example.org'\n  - 'test.*.google.com'\n  - '.test.*.google.com'\n  - '.example.net'\n",
+    "queries": [
+      { "host": "example.com" },
+      { "host": "www.example.com" },
+      { "host": "example.net" },
+      { "host": "www.example.net" },
+      { "host": "example.org" },
+      { "host": "www.example.org" },
+      { "host": "test.www.google.com" },
+      { "host": "www.test.www.google.com" }
+    ]
+  },
+  {
+    "id": "domain-validation",
+    "behavior": "domain",
+    "format": "yaml",
+    "payload": "payload:\n  - ' a.com'\n  - 'a.com '\n  - 'a..com'\n  - 'a.com.'\n  - '*a.com'\n  - 'a.+b.com'\n  - '+'\n  - '+.valid.com'\n",
+    "queries": [{ "host": "valid.com" }]
+  },
+  {
+    "id": "domain-uppercase",
+    "behavior": "domain",
+    "format": "yaml",
+    "payload": "payload:\n  - '+.Example.COM'\n",
+    "queries": [
+      { "host": "WWW.Example.Com" },
+      { "host": "example.com" },
+      { "host": "www.EXAMPLE.com" }
+    ]
+  },
+  {
+    "id": "ipcidr-basic",
+    "behavior": "ipcidr",
+    "format": "yaml",
+    "payload": "payload:\n  - '10.0.0.0/8'\n  - '192.168.0.0/16'\n  - '2001:db8::/32'\n  - '172.16.0.0/12'\n",
+    "queries": [
+      { "dst_ip": "10.1.2.3" },
+      { "dst_ip": "11.1.1.1" },
+      { "dst_ip": "192.168.1.5" },
+      { "dst_ip": "172.16.5.5" },
+      { "dst_ip": "172.32.0.1" },
+      { "dst_ip": "2001:db8::1" },
+      { "dst_ip": "2001:db9::1" }
+    ]
+  },
+  {
+    "id": "ipcidr-hostbits",
+    "behavior": "ipcidr",
+    "format": "yaml",
+    "payload": "payload:\n  - '10.1.2.3/24'\n  - '10.0.0.0/0'\n",
+    "queries": [
+      { "dst_ip": "10.1.2.5" },
+      { "dst_ip": "10.1.3.5" },
+      { "dst_ip": "8.8.8.8" }
+    ]
+  },
+  {
+    "id": "ipcidr-invalid",
+    "behavior": "ipcidr",
+    "format": "yaml",
+    "payload": "payload:\n  - 'not-a-cidr'\n  - '1.2.3.4'\n  - '010.1.1.1/8'\n  - '256.1.1.1/8'\n  - 'fe80::1%zone/64'\n  - '10.0.0.0/33'\n  - '192.168.0.0/16'\n",
+    "queries": []
+  },
+  {
+    "id": "ipcidr-text",
+    "behavior": "ipcidr",
+    "format": "text",
+    "payload": "10.0.0.0/8\n# comment\n192.168.0.0/16\n",
+    "queries": [
+      { "dst_ip": "10.9.9.9" },
+      { "dst_ip": "192.168.9.9" },
+      { "dst_ip": "172.16.0.1" }
+    ]
+  },
+  {
+    "id": "classical-basic",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - 'DOMAIN,exact.example'\n  - 'DOMAIN-SUFFIX,suffix.example'\n  - 'DOMAIN-KEYWORD,keyword.example'\n  - 'IP-CIDR,10.0.0.0/8'\n  - 'PROCESS-NAME,app.exe'\n  - 'DOMAIN-SUFFIX,video.example,no-resolve'\n",
+    "queries": [
+      { "host": "exact.example" },
+      { "host": "EXACT.Example" },
+      { "host": "sub.suffix.example" },
+      { "host": "mykeyword.example" },
+      { "dst_ip": "10.5.5.5" },
+      { "host": "other.example" }
+    ]
+  },
+  {
+    "id": "classical-rejects",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - 'MATCH,x'\n  - 'RULE-SET,y,z'\n  - 'SUB-RULE,DOMAIN,a.com,s'\n  - 'DOMAIN,ok.com'\n",
+    "queries": [{ "host": "ok.com" }]
+  },
+  {
+    "id": "classical-and",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - 'AND,((DOMAIN-SUFFIX,and.example),(IP-CIDR,198.51.100.0/24))'\n",
+    "queries": [
+      { "host": "a.and.example", "dst_ip": "198.51.100.5" },
+      { "host": "a.and.example" },
+      { "host": "x.other.example", "dst_ip": "198.51.100.5" }
+    ]
+  },
+  {
+    "id": "classical-or",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - 'OR,((DOMAIN,or.example),(DOMAIN-SUFFIX,orsuffix.example))'\n",
+    "queries": [
+      { "host": "or.example" },
+      { "host": "a.orsuffix.example" },
+      { "host": "z.other.example" }
+    ]
+  },
+  {
+    "id": "classical-not",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - 'NOT,((DOMAIN,not.example))'\n",
+    "queries": [
+      { "host": "anything.example" },
+      { "host": "not.example" }
+    ]
+  },
+  {
+    "id": "classical-unknown",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - 'FOO,bar,baz'\n  - 'DOMAIN,ok.org'\n",
+    "queries": [{ "host": "ok.org" }]
+  },
+  {
+    "id": "classical-no-target",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - 'DOMAIN-SUFFIX,example.com'\n",
+    "queries": [{ "host": "sub.example.com" }]
+  },
+  {
+    "id": "classical-missing-payload",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "payload:\n  - 'DOMAIN'\n  - 'DOMAIN,'\n  - 'DOMAIN-SUFFIX'\n",
+    "queries": []
+  },
+  {
+    "id": "yaml-head-rules-body-payload-line",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "rules:\n  - DOMAIN,k.com\npayload: ['DOMAIN,x.com']\n",
+    "queries": [
+      { "host": "k.com" },
+      { "host": "x.com" }
+    ]
+  },
+  {
+    "id": "yaml-stale-payload-duplicate",
+    "behavior": "classical",
+    "format": "yaml",
+    "payload": "rules:\npayload: ['DOMAIN,x.com']\npayload2: z\n",
+    "queries": [
+      { "host": "x.com" }
+    ]
+  }
+]

@@ -22,7 +22,8 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use aeris_routing::{
-    ChainRule, CidrPrefix, HostResolver, Metadata, RuleChain, RuleSource, WarningKind,
+    ChainRule, CidrPrefix, HostResolver, Metadata, RuleChain, RuleProviderSet, RuleSource,
+    WarningKind,
 };
 use serde_json::Value;
 
@@ -228,16 +229,24 @@ fn sanitized_owner_shape_corpus() {
         .iter()
         .map(|line| ChainRule::new(*line, RuleSource::Provider))
         .collect();
-    let chain =
-        RuleChain::compile(&chain_rules, &BTreeMap::new()).expect("sanitized corpus compiles");
+    let chain = RuleChain::compile(&chain_rules, &BTreeMap::new(), &RuleProviderSet::new())
+        .expect("sanitized corpus compiles");
 
-    // Deferred types (2x RULE-SET, GEOSITE, GEOIP) warn as RequiresResource.
+    // Geodata types (GEOSITE, GEOIP) warn as RequiresResource; the 2x
+    // RULE-SET entries reference absent providers -> ProviderMissing
+    // (slice A behaviour: an absent provider never matches).
     let requires_resource = chain
         .warnings()
         .iter()
         .filter(|w| w.kind == WarningKind::RequiresResource)
         .count();
-    assert_eq!(requires_resource, 4);
+    assert_eq!(requires_resource, 2);
+    let provider_missing = chain
+        .warnings()
+        .iter()
+        .filter(|w| w.kind == WarningKind::ProviderMissing)
+        .count();
+    assert_eq!(provider_missing, 2);
     // Regex types are known to the reference but unapproved in Aeris.
     let unsupported = chain
         .warnings()
@@ -293,13 +302,18 @@ fn live_owner_corpus() {
     let texts: Vec<String> = chain_rules.iter().map(|r| r.text.clone()).collect();
 
     // The whole owner corpus must compile through the Aeris engine.
-    let chain =
-        RuleChain::compile(&chain_rules, &BTreeMap::new()).expect("live corpus must compile");
+    let chain = RuleChain::compile(&chain_rules, &BTreeMap::new(), &RuleProviderSet::new())
+        .expect("live corpus must compile");
 
     let requires_resource = chain
         .warnings()
         .iter()
         .filter(|w| w.kind == WarningKind::RequiresResource)
+        .count();
+    let provider_missing = chain
+        .warnings()
+        .iter()
+        .filter(|w| w.kind == WarningKind::ProviderMissing)
         .count();
     let unsupported = chain
         .warnings()
@@ -313,11 +327,12 @@ fn live_owner_corpus() {
         .count();
     // Report only counts and indices — never profile values (logging policy).
     eprintln!(
-        "live corpus: {} reconstructed, {} logic skipped, {} unknown skipped; warnings: {} requires-resource, {} unsupported, {} unreachable",
+        "live corpus: {} reconstructed, {} logic skipped, {} unknown skipped; warnings: {} requires-resource, {} provider-missing, {} unsupported, {} unreachable",
         texts.len(),
         skipped_logic,
         skipped_unknown,
         requires_resource,
+        provider_missing,
         unsupported,
         unreachable
     );

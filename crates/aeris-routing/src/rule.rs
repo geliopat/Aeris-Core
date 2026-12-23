@@ -4,8 +4,10 @@
 //! `rules/parser.go`, `rules/common/*`, `rules/logic/logic.go` at pinned
 //! baseline `af0c8cd6`). Divergations are deliberate and documented:
 //!
-//! - Aeris-deferred types (`GEOIP`, `GEOSITE`, `IP-ASN`, `RULE-SET`) parse
-//!   into inert variants; the engine warns instead of matching.
+//! - Aeris-deferred types (`GEOIP`, `GEOSITE`, `IP-ASN`) parse into inert
+//!   variants until their geodata resources load (stage 8, sub-item 3,
+//!   slices B/C); the engine warns instead of matching. `RULE-SET` rules
+//!   match through the compiled [`crate::RuleProviderSet`] (slice A).
 //! - Reference-known but Aeris-unapproved types compile to `Unsupported`
 //!   (inert + warning). Types unknown to the reference fail parsing.
 //! - Logic nesting is depth-capped ([`MAX_LOGIC_DEPTH`]); the reference has
@@ -113,8 +115,9 @@ impl CidrPrefix {
 ///
 /// `IpCidr` serves both `IP-CIDR` and `IP-CIDR6`: at the pinned reference
 /// baseline both types go through the same constructor and the family comes
-/// from the payload (parity). Deferred geo/ASN/rule-set variants never match
-/// until their resources load (stage 8, sub-item 3).
+/// from the payload (parity). Deferred geo/ASN variants never match until
+/// their geodata resources load (stage 8, sub-item 3, slices B/C);
+/// `RuleSet` matches through the compiled provider set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rule {
     Domain {
@@ -243,12 +246,17 @@ impl Rule {
         }
     }
 
-    /// Whether the rule depends on geodata/rule-provider resources that are
-    /// not loaded in this engine revision.
+    /// Whether the rule depends on geodata resources that are not loaded
+    /// in this engine revision (stage 8, sub-item 3, slices B/C).
+    ///
+    /// `RULE-SET` is intentionally absent: its provider dependency is
+    /// resolved against the compiled [`crate::RuleProviderSet`] at
+    /// chain-compile time (an absent provider yields the `ProviderMissing`
+    /// warning instead).
     pub fn requires_resource(&self) -> bool {
         matches!(
             self,
-            Self::GeoIp { .. } | Self::GeoSite { .. } | Self::IpAsn { .. } | Self::RuleSet { .. }
+            Self::GeoIp { .. } | Self::GeoSite { .. } | Self::IpAsn { .. }
         )
     }
 
@@ -457,6 +465,12 @@ fn parse_logic(
     match type_name {
         "NOT" => {
             if groups.len() != 1 {
+                // Reference divergences (fail-closed): the single-paren
+                // form `NOT,(DOMAIN,x)` yields zero sub-rules in the
+                // reference (findSubRuleRange skips the whole-payload
+                // range) and panics at match time; a multi-group form
+                // `NOT,((A),(B))` silently uses only the first rule
+                // there. Aeris rejects both at compile time instead.
                 return Err(ParseError::Logic(
                     "not rule must contain one rule".to_owned(),
                 ));
@@ -626,6 +640,30 @@ fn inner_rule(sub_payload: &str, depth: usize) -> Result<Rule, ParseError> {
             )));
         }
     })
+}
+
+/// Parses one classical rule-provider entry (reference
+/// `classicalStrategy.payloadToRule`: `ParseRulePayload` with
+/// `needTarget=false`, then `ParseRule`).
+///
+/// Entries carry no target — the `RULE-SET` rule supplies the decision
+/// target. `MATCH`, `RULE-SET` and `SUB-RULE` are rejected there; the
+/// reference logs and skips such entries, Aeris surfaces the parse error
+/// so the provider builder counts skips (warnings never carry profile
+/// values).
+pub(crate) fn parse_classical_entry(raw: &str) -> Result<Rule, ParseError> {
+    let parts = split_parts(raw);
+    let type_name = parts
+        .first()
+        .copied()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(type_name.as_str(), "MATCH" | "RULE-SET" | "SUB-RULE") {
+        return Err(ParseError::Logic(
+            "unsupported rule type on classical rule-set".to_owned(),
+        ));
+    }
+    inner_rule(raw, 0)
 }
 
 #[cfg(test)]
@@ -947,8 +985,11 @@ mod tests {
         }
         let rule = parse_line("IP-ASN,151692,Proxy").unwrap();
         assert!(rule.requires_resource());
+        // Slice A: RULE-SET is active — it resolves through the compiled
+        // provider set, not through a pending geodata resource. An absent
+        // provider yields the ProviderMissing warning instead.
         let rule = parse_line("RULE-SET,myset,Proxy").unwrap();
-        assert!(rule.requires_resource());
+        assert!(!rule.requires_resource());
         let rule = parse_line("GEOSITE,category-canonical,Proxy").unwrap();
         assert!(rule.requires_resource());
     }
