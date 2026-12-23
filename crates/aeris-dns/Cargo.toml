@@ -16,9 +16,12 @@ thiserror = "2"
 hyper = { version = "=1.13.1", features = ["http2", "client"] }
 hyper-util = { version = "=0.1.22", features = ["http2", "client-legacy", "tokio"] }
 hyper-rustls = { version = "=0.27.11", features = ["http2"] }
-tokio = { version = "=1.54.1", features = ["rt"] }
+tokio = { version = "=1.54.1", features = ["rt", "time", "io-util"] }
 bytes = "=1.12.2"
 http-body-util = "=0.1.3"
+# DoQ transport (RFC 9250): QUIC with ALPN doq; same pinned version as
+# aeris-xhttp-transport (Cargo.lock, cargo-deny clean).
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 
 [dev-dependencies]
 # Live interop gate against real resolvers (DoH/DoT/TCP 53) is blocking-IO

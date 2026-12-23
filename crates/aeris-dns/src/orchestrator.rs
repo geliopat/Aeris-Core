@@ -223,9 +223,15 @@ impl OrchestratedResolver {
                     config,
                 }))
             }
-            EndpointKind::Doq => Err(OrchestratorError::Tls(
-                "DoQ transport pending (stage 7 follow-up)".into(),
-            )),
+            EndpointKind::Doq => {
+                let resolved = self.bootstrap.resolve(&ep.host, ep.port.unwrap_or(853))?;
+                let config = (self.tls)().map_err(OrchestratorError::Tls)?;
+                Ok(Arc::new(crate::doq::DoqTransport {
+                    addr: resolved.addr,
+                    server_name: ep.host.clone(),
+                    config,
+                }))
+            }
         }
     }
 }
