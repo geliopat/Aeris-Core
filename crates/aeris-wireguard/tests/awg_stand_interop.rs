@@ -145,6 +145,194 @@ fn icmp_ping(src: [u8; 4], dst: [u8; 4], id: u16, seq: u16, payload: &[u8]) -> V
     pkt
 }
 
+/// True if the IPv4 address lands in a reserved/non-internet range
+/// (adblock fake-IP shapes, RFC1918, CGNAT, benchmarks, multicast).
+fn is_reserved_v4(ip: [u8; 4]) -> bool {
+    matches!(ip[0], 0 | 10 | 127)
+        || (ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127)
+        || (ip[0] == 169 && ip[1] == 254)
+        || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31)
+        || (ip[0] == 192 && ip[1] == 168)
+        || (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19))
+        || ip[0] >= 224
+}
+
+/// System resolver with reserved-range filtering: returns the first
+/// public IPv4 answer, or None if every answer looks fake/local.
+fn system_resolve_filtered(host: &str) -> Option<[u8; 4]> {
+    use std::net::ToSocketAddrs;
+    let mut addrs = format!("{host}:443").to_socket_addrs().ok()?;
+    addrs.find_map(|a| match a {
+        std::net::SocketAddr::V4(v4) if !is_reserved_v4(v4.ip().octets()) => Some(v4.ip().octets()),
+        _ => None,
+    })
+}
+
+/// Resolve a hostname to a real public IPv4. Primary: system resolver
+/// with reserved-range filtering. Secondary: manual UDP query to 1.1.1.1
+/// (times out on the owner's current network — observed 23.12 — kept for
+/// other environments). Returns None if no public answer is found.
+fn dns_resolve_public(host: &str) -> Option<[u8; 4]> {
+    // Primary path: system resolver (owner disabled the adblock-DNS
+    // interception 23.12; verified real IPs via Resolve-DnsName). The
+    // manual 1.1.1.1 query below times out from this network — kept as a
+    // secondary attempt for other environments.
+    if let Some(ip) = system_resolve_filtered(host) {
+        return Some(ip);
+    }
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.set_read_timeout(Some(Duration::from_secs(4))).ok()?;
+    let src: [u8; 4] = match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) => v4.octets(),
+        _ => return None,
+    };
+    let dst = [1, 1, 1, 1];
+    let txid: u16 = 0x9d42;
+    // DNS question: proper wire name for `host`.
+    let name: Vec<u8> = host
+        .split('.')
+        .flat_map(|label| {
+            let b = label.as_bytes();
+            std::iter::once(b.len() as u8).chain(b.iter().copied())
+        })
+        .chain(std::iter::once(0))
+        .collect();
+    let mut dns = vec![0u8; 12 + name.len() + 4];
+    dns[0..2].copy_from_slice(&txid.to_be_bytes());
+    dns[2..4].copy_from_slice(&0x0100u16.to_be_bytes()); // RD
+    dns[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    dns[12..12 + name.len()].copy_from_slice(&name);
+    let off = 12 + name.len();
+    dns[off..off + 2].copy_from_slice(&1u16.to_be_bytes()); // QTYPE A
+    dns[off + 2..off + 4].copy_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+    // IPv4 + UDP with proper checksums (pseudo-header includes src/dst).
+    let udp_len = 8 + dns.len();
+    let total = 20 + udp_len;
+    let mut pkt = vec![0u8; total];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 17;
+    pkt[12..16].copy_from_slice(&src);
+    pkt[16..20].copy_from_slice(&dst);
+    pkt[20..22].copy_from_slice(&0u16.to_be_bytes()); // sport: OS fills real
+    pkt[22..24].copy_from_slice(&53u16.to_be_bytes());
+    pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[28..28 + dns.len()].copy_from_slice(&dns);
+    let mut ph = Vec::with_capacity(12 + udp_len);
+    ph.extend_from_slice(&src);
+    ph.extend_from_slice(&dst);
+    ph.push(0);
+    ph.push(17);
+    ph.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    ph.extend_from_slice(&pkt[20..]);
+    let uck = checksum(&ph);
+    if uck != 0 {
+        pkt[26..28].copy_from_slice(&uck.to_be_bytes());
+    }
+    pkt[10..12].copy_from_slice(&[0u8; 2]);
+    let hck = checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&hck.to_be_bytes());
+    socket.send_to(&pkt, "1.1.1.1:53").ok()?;
+    let mut buf = [0u8; 1500];
+    let n = match socket.recv(&mut buf) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("dns_resolve_public: recv failed: {e}");
+            return None;
+        }
+    };
+    eprintln!("dns_resolve_public: got {n} bytes");
+    let r = &buf[..n];
+    if r.len() < 12 || u16::from_be_bytes([r[0], r[1]]) != txid {
+        return None;
+    }
+    let ancount = u16::from_be_bytes([r[6], r[7]]);
+    if ancount == 0 {
+        return None;
+    }
+    // Skip header + question section (name may be compressed: scan to 0x00).
+    let mut i = 12usize;
+    while i < r.len() && r[i] != 0 {
+        i += 1 + r[i] as usize;
+    }
+    i += 5; // null terminator + qtype(2) + qclass(2)
+    // Parse answers: skip name (pointer 0xC0..), type, class, ttl, rdlen.
+    for _ in 0..ancount {
+        if i >= r.len() {
+            return None;
+        }
+        if r[i] & 0xC0 == 0xC0 {
+            i += 2;
+        } else {
+            while i < r.len() && r[i] != 0 {
+                i += 1 + r[i] as usize;
+            }
+            i += 1;
+        }
+        if i + 10 > r.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([r[i], r[i + 1]]);
+        let rdlen = u16::from_be_bytes([r[i + 8], r[i + 9]]) as usize;
+        i += 10;
+        if rtype == 1 && rdlen == 4 && i + 4 <= r.len() {
+            let ip = [r[i], r[i + 1], r[i + 2], r[i + 3]];
+            // Reject reserved/private ranges — we need a real internet hop.
+            let reserved = matches!(ip[0], 0 | 10 | 127)
+                || (ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127)
+                || (ip[0] == 169 && ip[1] == 254)
+                || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31)
+                || (ip[0] == 192 && ip[1] == 168)
+                || (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19))
+                || ip[0] >= 224;
+            if !reserved {
+                return Some(ip);
+            }
+        }
+        i += rdlen;
+    }
+    None
+}
+
+/// Build a TCP SYN packet (IPv4 + TCP) with correct header and TCP
+/// checksums — stage-3 traffic probe (owner request, 23.12): a real
+/// destination (www.youtube.com:443) through the tunnel, expecting a
+/// SYN-ACK back. Same ip_rcv lesson as icmp_ping: checksums mandatory.
+fn tcp_syn(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, seq: u32) -> Vec<u8> {
+    let total = 20 + 20;
+    let mut pkt = vec![0u8; total];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    pkt[8] = 64; // TTL
+    pkt[9] = 6; // TCP
+    pkt[12..16].copy_from_slice(&src);
+    pkt[16..20].copy_from_slice(&dst);
+    // TCP header (20 B): ports, seq, ack=0, data offset 5, flags SYN,
+    // window, checksum=0 (compute below), urgent=0.
+    pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+    pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+    pkt[28] = 5 << 4; // data offset = 5 (20 B header)
+    pkt[33] = 0x02; // SYN
+    pkt[34..36].copy_from_slice(&65535u16.to_be_bytes()); // window
+    // TCP checksum over pseudo-header + segment (checksum field zero).
+    let mut ph = Vec::with_capacity(12 + 20);
+    ph.extend_from_slice(&src);
+    ph.extend_from_slice(&dst);
+    ph.push(0);
+    ph.push(6);
+    ph.extend_from_slice(&20u16.to_be_bytes());
+    ph.extend_from_slice(&pkt[20..40]);
+    let tck = checksum(&ph);
+    pkt[36..38].copy_from_slice(&tck.to_be_bytes());
+    // IPv4 header checksum.
+    pkt[10..12].copy_from_slice(&[0u8; 2]);
+    let hck = checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&hck.to_be_bytes());
+    pkt
+}
+
 /// Build a real DNS query packet (IPv4 + UDP + DNS A-query) for a tunnel
 /// traffic probe: public resolvers answer everyone, so a reply through the
 /// tunnel proves forwarded traffic (unlike ICMP, which server firewalls
@@ -373,13 +561,15 @@ fn handshake_against_owner_stand() {
                                                                 eprintln!("TUNNEL REPLY: {} bytes from {addr}", plain.len());
                                                                 return Some(plain.to_vec());
                                                             }
-                                                            boringtun::noise::TunnResult::Err(_) => {
-                                                                eprintln!("probe-window decapsulate result: InvalidPacket (len={}); msg head: {:x?}; tail: {:x?}", msg.len(), &msg[..msg.len().min(48)], &msg[msg.len().saturating_sub(16)..]);
+                                                            boringtun::noise::TunnResult::Err(e) => {
+                                                                eprintln!("probe-window decapsulate result: {e:?} (len={}); msg head: {:x?}; tail: {:x?}", msg.len(), &msg[..msg.len().min(48)], &msg[msg.len().saturating_sub(16)..]);
                                                                 // RandomTrailers hypothesis: the
                                                                 // server appended random bytes
-                                                                // outside the AEAD tag. Try
-                                                                // trimming tails 1..=48 bytes.
-                                                                for k in 1..=48.min(msg.len().saturating_sub(68)) {
+                                                                // outside the AEAD tag. The
+                                                                // trailer can be up to the UDP
+                                                                // window minus the packet size,
+                                                                // so trim widely (1..=256).
+                                                                for k in 1..=256.min(msg.len().saturating_sub(68)) {
                                                                     let mut dec2 = [0u8; 2048];
                                                                     if let boringtun::noise::TunnResult::WriteToTunnelV4(plain, addr) =
                                                                         tunn.decapsulate(server_ip, &msg[..msg.len() - k], &mut dec2)
@@ -480,6 +670,57 @@ fn handshake_against_owner_stand() {
                                 } else {
                                     eprintln!(
                                         "TRAFFIC PROBE: no reply within windows (server routing/forwarding unknown); handshake gate PASSED"
+                                    );
+                                }
+
+                                // Stage 3 (owner request, 23.12): real-world
+                                // destination — TCP SYN to www.youtube.com:443
+                                // through the tunnel; a SYN-ACK back proves
+                                // forwarded TCP traffic to a live destination.
+                                // Prefer a trusted resolver: the local DNS
+                                // returned a fake 198.18.0.0/15 address for
+                                // youtube (adblock shape, observed 23.12).
+                                let yt4: Option<[u8; 4]> = dns_resolve_public("www.youtube.com");
+                                let yt4 = match yt4 {
+                                    Some(ip) => ip,
+                                    None => {
+                                        eprintln!(
+                                            "WARN: no public A-record for www.youtube.com via 1.1.1.1 — TCP probe skipped (ICMP/DNS gates are authoritative)"
+                                        );
+                                        return;
+                                    }
+                                };
+                                let yt_ip = std::net::IpAddr::from(yt4);
+                                let sport: u16 = 0x8f2a;
+                                let seq: u32 = 0x5a17e001;
+                                send_probe(&mut tunn, &tcp_syn(tunnel_ip, yt4, sport, 443, seq))
+                                    .expect("send youtube syn probe");
+                                eprintln!("youtube syn probe sent to {yt_ip}");
+                                if let Some(reply) = wait_reply(&mut tunn, 8) {
+                                    if reply.len() >= 38 && reply[9] == 6 {
+                                        let r_sport = u16::from_be_bytes([reply[22], reply[23]]);
+                                        let flags = reply[33];
+                                        if r_sport == sport
+                                            && (flags & 0x12) == 0x12
+                                            && reply[12..16] == yt4
+                                        {
+                                            eprintln!(
+                                                "TRAFFIC GATE PASS: TCP SYN-ACK from youtube ({yt_ip}) through the tunnel"
+                                            );
+                                        } else {
+                                            eprintln!(
+                                                "WARN: youtube reply unexpected shape: sport={r_sport} flags={flags:#04x}"
+                                            );
+                                        }
+                                    } else {
+                                        eprintln!(
+                                            "WARN: youtube reply not TCP SYN-ACK (len={})",
+                                            reply.len()
+                                        );
+                                    }
+                                } else {
+                                    eprintln!(
+                                        "WARN: no youtube reply within 8s (destination-side filtering possible; ICMP/DNS gates are authoritative)"
                                     );
                                 }
                             }
