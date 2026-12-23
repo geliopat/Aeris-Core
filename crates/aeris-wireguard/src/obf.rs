@@ -131,12 +131,14 @@ impl Obfuscator {
     /// counter starts at 0 — same convention as the reference).
     fn keystream(&self, nonce: &[u8; 12], out: &mut [u8]) {
         let hpk = self.hpk.unwrap_or([0u8; 32]);
+        // KeyIvInit::new(key, iv) — key FIRST, nonce SECOND (RFC 8439
+        // §2.4 layout: 32-byte key, 96-bit nonce).
         let mut cipher = ChaCha20::new(
             GenericArray::from_slice(&hpk),
             GenericArray::from_slice(nonce),
         );
         // ChaCha20 is a stream cipher: XOR against zeros yields the raw
-        // keystream (RFC 8439 §2.4).
+        // keystream.
         out.fill(0);
         cipher.apply_keystream(out);
     }

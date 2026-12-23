@@ -37,10 +37,23 @@ bytes = "=1.12.2"
 # DNS resolution of the node server address (aeris-transport is DNS-policy-free
 # by design, so the connect layer resolves the explicit address here).
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "time"] }
+# WireGuard/AmneziaWG connect slice (PROTO-03, stage 6): the proven
+# aeris-wireguard crate (ring-free boringtun fork + AWG obfuscation layer,
+# owner-stand interop gate PASS 23.12). No new crypto.
+aeris-wireguard = { version = "=0.1.0", path = "../aeris-wireguard" }
+# Base64 decoding of wireguard key fields in the connect spec parser
+# (same pin as the dev-dependency below; no new surface).
+base64 = "=0.23.1"
+# boringtun types appear in the WireGuard connect error channel; consumed
+# via the workspace [patch.crates-io] fork (D-30, ring-free).
+boringtun = "0.7.1"
 
 [dev-dependencies]
 # Interop against a real Xray server: self-signed cert + async runtime.
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+# AWG connect-path interop: proxy JSON construction (same pin as the
+# regular dependency above).
+serde_json = "=1.0.157"
 # Config→NodeSpec interop proof: parse a real Mihomo-style YAML profile via
 # aeris-config's own decoder (serde_saphyr), keeping parser parity.
 aeris-config = { version = "=0.1.0", path = "../aeris-config" }

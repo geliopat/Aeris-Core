@@ -34,6 +34,10 @@ use aeris_vless::client::{VlessClientConfig, VlessTarget, connect};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 
+/// WireGuard/AmneziaWG connect slice (PROTO-03, stage 6).
+pub mod wireguard;
+pub use wireguard::{WireGuardConnectError, WireGuardNodeSpec};
+
 /// The destination requested through the proxy node (what the proxy forwards
 /// traffic to). Mirrors [`aeris_vless::client::VlessTarget`] but kept as a
 /// plain host string so the spec can be built from unvalidated config text.
