@@ -1,0 +1,363 @@
+[
+  {
+    "id": "geoip-ru-dst",
+    "mode": "dat",
+    "type": "GEOIP",
+    "payload": "RU",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "78.110.150.55" },
+      { "dst_ip": "1.1.8.8" },
+      { "dst_ip": "8.8.8.8" }
+    ]
+  },
+  {
+    "id": "geoip-not-ru",
+    "mode": "dat",
+    "type": "GEOIP",
+    "payload": "!RU",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "78.110.150.55" },
+      { "dst_ip": "1.1.1.1" }
+    ]
+  },
+  {
+    "id": "geoip-us",
+    "mode": "dat",
+    "type": "GEOIP",
+    "payload": "US",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "8.8.8.8" },
+      { "dst_ip": "1.178.0.1" }
+    ]
+  },
+  {
+    "id": "geoip-not-us",
+    "mode": "dat",
+    "type": "GEOIP",
+    "payload": "!US",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "8.8.8.8" }
+    ]
+  },
+  {
+    "id": "geoip-cn",
+    "mode": "dat",
+    "type": "GEOIP",
+    "payload": "CN",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "1.1.8.8" },
+      { "dst_ip": "1.8.8.8" },
+      { "dst_ip": "8.8.8.8" }
+    ]
+  },
+  {
+    "id": "geoip-google",
+    "mode": "dat",
+    "type": "GEOIP",
+    "payload": "GOOGLE",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "8.8.8.8" },
+      { "dst_ip": "2001:4860:4860::8888" }
+    ]
+  },
+  {
+    "id": "geoip-private",
+    "mode": "dat",
+    "type": "GEOIP",
+    "payload": "PRIVATE",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "192.168.1.1" },
+      { "dst_ip": "10.0.0.1" },
+      { "dst_ip": "8.8.8.8" }
+    ]
+  },
+  {
+    "id": "geoip-lan",
+    "mode": "dat",
+    "type": "GEOIP",
+    "payload": "lan",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "192.168.1.1" },
+      { "dst_ip": "127.0.0.1" },
+      { "dst_ip": "8.8.8.8" },
+      { "dst_ip": "::1" },
+      { "dst_ip": "fe80::1" }
+    ]
+  },
+  {
+    "id": "geoip-ru-src",
+    "mode": "dat",
+    "type": "GEOIP",
+    "payload": "RU",
+    "target": "Proxy",
+    "is_src": true,
+    "queries": [
+      { "src_ip": "78.110.150.55" }
+    ]
+  },
+  {
+    "id": "geoip-xx-missing",
+    "mode": "dat",
+    "type": "GEOIP",
+    "payload": "XX",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "8.8.8.8" }
+    ]
+  },
+  {
+    "id": "geoip-not-lan",
+    "mode": "dat",
+    "type": "GEOIP",
+    "payload": "!lan",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "192.168.1.1" }
+    ]
+  },
+  {
+    "id": "geosite-adblock",
+    "mode": "dat",
+    "type": "GEOSITE",
+    "payload": "adblock",
+    "target": "Proxy",
+    "queries": [
+      { "host": "adblockcdn.com" },
+      { "host": "www.adblockcdn.com" },
+      { "host": "getadblock.com" },
+      { "host": "getadblock.net" },
+      { "host": "anthropic.com" }
+    ]
+  },
+  {
+    "id": "geosite-not-adblock",
+    "mode": "dat",
+    "type": "GEOSITE",
+    "payload": "!adblock",
+    "target": "Proxy",
+    "queries": [
+      { "host": "adblockcdn.com" },
+      { "host": "anthropic.com" },
+      {}
+    ]
+  },
+  {
+    "id": "geosite-cn-case",
+    "mode": "dat",
+    "type": "GEOSITE",
+    "payload": "CN",
+    "target": "Proxy",
+    "queries": [
+      { "host": "ai.zhaomi.cn" },
+      { "host": "example.com" }
+    ]
+  },
+  {
+    "id": "geosite-vimeo-regex",
+    "mode": "dat",
+    "type": "GEOSITE",
+    "payload": "vimeo",
+    "target": "Proxy",
+    "queries": [
+      { "host": "vhx.tv" },
+      { "host": "123vod-adaptive.akamaized.net" },
+      { "host": "abcvod-adaptive.akamaized.net" }
+    ]
+  },
+  {
+    "id": "geosite-amazon",
+    "mode": "dat",
+    "type": "GEOSITE",
+    "payload": "amazon",
+    "target": "Proxy",
+    "queries": [
+      { "host": "d1v5ir2lpwr8os.cloudfront.net" },
+      { "host": "q.awsdns-12.com" },
+      { "host": "amazon.cn" }
+    ]
+  },
+  {
+    "id": "geosite-anthropic",
+    "mode": "dat",
+    "type": "GEOSITE",
+    "payload": "anthropic",
+    "target": "Proxy",
+    "queries": [
+      { "host": "anthropic.com" },
+      { "host": "www.anthropic.com" },
+      { "host": "notanthropic.com" }
+    ]
+  },
+  {
+    "id": "geosite-nintendo-attr",
+    "mode": "dat",
+    "type": "GEOSITE",
+    "payload": "nintendo@cn",
+    "target": "Proxy",
+    "queries": [
+      { "host": "nintendoswitch.cn" },
+      { "host": "fireemblemawakening.com" },
+      { "host": "legendofzelda.cn" }
+    ]
+  },
+  {
+    "id": "geosite-nintendo-attr-case",
+    "mode": "dat",
+    "type": "GEOSITE",
+    "payload": "nintendo@CN",
+    "target": "Proxy",
+    "queries": [
+      { "host": "nintendoswitch.cn" }
+    ]
+  },
+  {
+    "id": "geosite-segment-attr",
+    "mode": "dat",
+    "type": "GEOSITE",
+    "payload": "segment@ads",
+    "target": "Proxy",
+    "queries": [
+      { "host": "segment.com" },
+      { "host": "segment.io" }
+    ]
+  },
+  {
+    "id": "geosite-taptap-bang-attr",
+    "mode": "dat",
+    "type": "GEOSITE",
+    "payload": "taptap@!cn",
+    "target": "Proxy",
+    "queries": [
+      { "host": "taptap.io" },
+      { "host": "taptap.com" }
+    ]
+  },
+  {
+    "id": "geosite-missing-list",
+    "mode": "dat",
+    "type": "GEOSITE",
+    "payload": "nosuchlist-xyz",
+    "target": "Proxy",
+    "queries": [
+      { "host": "example.com" }
+    ]
+  },
+  {
+    "id": "geosite-grammar-error",
+    "mode": "dat",
+    "type": "GEOSITE",
+    "payload": "!",
+    "target": "Proxy",
+    "queries": [
+      { "host": "example.com" }
+    ]
+  },
+  {
+    "id": "geoip-mmdb-us",
+    "mode": "mmdb",
+    "type": "GEOIP",
+    "payload": "us",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "8.8.8.8" },
+      { "dst_ip": "2001:4860:4860::8888" },
+      { "dst_ip": "93.184.216.34" },
+      { "dst_ip": "1.1.1.1" }
+    ]
+  },
+  {
+    "id": "geoip-mmdb-google",
+    "mode": "mmdb",
+    "type": "GEOIP",
+    "payload": "google",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "8.8.8.8" },
+      { "dst_ip": "2001:4860:4860::8888" }
+    ]
+  },
+  {
+    "id": "geoip-mmdb-not-us",
+    "mode": "mmdb",
+    "type": "GEOIP",
+    "payload": "!us",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "8.8.8.8" }
+    ]
+  },
+  {
+    "id": "geoip-mmdb-private",
+    "mode": "mmdb",
+    "type": "GEOIP",
+    "payload": "private",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "192.168.1.1" },
+      { "dst_ip": "8.8.8.8" }
+    ]
+  },
+  {
+    "id": "geoip-mmdb-ru",
+    "mode": "mmdb",
+    "type": "GEOIP",
+    "payload": "ru",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "78.110.150.55" }
+    ]
+  },
+  {
+    "id": "geoip-mmdb-lan",
+    "mode": "mmdb",
+    "type": "GEOIP",
+    "payload": "lan",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "192.168.1.1" },
+      { "dst_ip": "8.8.8.8" }
+    ]
+  },
+  {
+    "id": "ipasn-15169",
+    "mode": "mmdb",
+    "type": "IP-ASN",
+    "payload": "15169",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "8.8.8.8" },
+      { "dst_ip": "1.1.1.1" },
+      { "dst_ip": "93.184.216.34" },
+      { "dst_ip": "2001:4860:4860::8888" }
+    ]
+  },
+  {
+    "id": "ipasn-43530",
+    "mode": "mmdb",
+    "type": "IP-ASN",
+    "payload": "43530",
+    "target": "Proxy",
+    "queries": [
+      { "dst_ip": "78.110.150.55" }
+    ]
+  },
+  {
+    "id": "ipasn-src",
+    "mode": "mmdb",
+    "type": "IP-ASN",
+    "payload": "15169",
+    "target": "Proxy",
+    "is_src": true,
+    "queries": [
+      { "src_ip": "8.8.8.8" }
+    ]
+  }
+]
