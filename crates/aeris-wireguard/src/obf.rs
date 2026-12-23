@@ -48,6 +48,11 @@ pub const SIZE_COOKIE_REPLY: usize = 64;
 /// Transport header size (16 B: type 4 + receiver 4 + nonce 8).
 pub const SIZE_TRANSPORT_HEADER: usize = 16;
 
+/// Reference UDP window cap for random trailers (constants.go:
+/// `DefaultUdpWindow = 500`, pinned @ 1015ffbe). Trailers fill the packet
+/// up to a random size below this window.
+pub const DEFAULT_UDP_WINDOW: usize = 500;
+
 /// HPK keystream alignment for the handshake path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HpkAlign {
@@ -249,6 +254,25 @@ impl Obfuscator {
         let mut wire = Vec::with_capacity(class.prefix + msg.len());
         wire.extend_from_slice(&prefix);
         wire.extend_from_slice(&msg);
+
+        // RandomTrailers (reference send.go:152-176, constants.go
+        // DefaultUdpWindow=500): handshake-class messages carry a random
+        // trailer of `fastrandn(window - packetSize)` bytes AFTER the
+        // MACed region (the reference computes MAC1/MAC2 over the message
+        // before the trailer is appended, send.go:162+175-176), so RX
+        // type detection by exact prefix offset stays correct and the
+        // trailer is stripped before MAC validation. Transport trailers
+        // live INSIDE the AEAD and are appended by the boringtun fork
+        // (format_packet_data) — never after the tag.
+        if self.params.random_trailers && typ != TYPE_TRANSPORT {
+            let cap = DEFAULT_UDP_WINDOW.saturating_sub(wire.len());
+            if cap > 0 {
+                let len = OsRng.gen_range(0..cap);
+                let mut trailer = vec![0u8; len];
+                OsRng.fill_bytes(&mut trailer);
+                wire.extend_from_slice(&trailer);
+            }
+        }
 
         let mut batch = Vec::new();
         if typ == TYPE_INITIATION {
@@ -478,6 +502,36 @@ mod tests {
             .deobfuscate_in(&mut batch[0].clone())
             .expect("deobfuscate");
         assert_eq!(back, pkt);
+    }
+
+    #[test]
+    fn random_trailers_initiation_roundtrip() {
+        // RandomTrailers parity (reference send.go:152-176): the handshake
+        // class carries a random trailer AFTER the MACed region; RX type
+        // detection uses the exact prefix offset, so the trailer must be
+        // transparent to deobfuscate_in and the roundtrip exact.
+        let mut p = params();
+        p.random_trailers = true;
+        let obf = Obfuscator::new(p, Some(hpk()));
+        let orig = fake_initiation();
+        let batch = obf.obfuscate_out(&orig).expect("obfuscate");
+        let wire = batch.last().unwrap();
+        let base = 12 + SIZE_INITIATION;
+        assert!(
+            wire.len() >= base && wire.len() <= DEFAULT_UDP_WINDOW,
+            "wire len {} outside [{base}, {DEFAULT_UDP_WINDOW}]",
+            wire.len()
+        );
+        let back = obf.deobfuscate_in(&mut wire.clone()).expect("deobfuscate");
+        assert_eq!(back, orig, "trailer must not disturb the roundtrip");
+    }
+
+    #[test]
+    fn random_trailers_disabled_keeps_exact_size() {
+        let obf = Obfuscator::new(params(), Some(hpk()));
+        let orig = fake_initiation();
+        let batch = obf.obfuscate_out(&orig).expect("obfuscate");
+        assert_eq!(batch.last().unwrap().len(), 12 + SIZE_INITIATION);
     }
 
     #[test]

@@ -509,6 +509,13 @@ impl Tunn {
     fn validate_decapsulated_packet<'a>(&mut self, packet: &'a mut [u8]) -> TunnResult<'a> {
         let (computed_len, src_ip_address) = match packet.len() {
             0 => return TunnResult::Done, // This is keepalive, and not an error
+            // Aeris fork patch (stage 6): the reference receiver treats a
+            // decrypted payload starting with a zero byte as a keepalive
+            // (amneziawg-go receive.go:523 `elem.packet[0] == 0`). With
+            // RandomTrailers the stand pads keepalives with trailing zeros
+            // inside the AEAD, so this is the expected wire shape — not an
+            // invalid packet.
+            _ if packet[0] == 0 => return TunnResult::Done,
             _ if packet[0] >> 4 == 4 && packet.len() >= IPV4_MIN_HEADER_SIZE => {
                 let len_bytes: [u8; IP_LEN_SZ] = packet[IPV4_LEN_OFF..IPV4_LEN_OFF + IP_LEN_SZ]
                     .try_into()

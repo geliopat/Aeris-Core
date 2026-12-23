@@ -13,6 +13,9 @@ use aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 use parking_lot::Mutex;
 use portable_atomic::{AtomicU64, Ordering};
+// Aeris fork patch (stage 6): RandomTrailers parity — random zero-padding
+// inside the AEAD content (amneziawg-go send.go RoutineEncryption).
+use rand_core::{OsRng, RngCore};
 
 pub struct Session {
     pub(crate) receiving_index: u32,
@@ -213,11 +216,36 @@ impl Session {
         receiver_index.copy_from_slice(&self.sending_index.to_le_bytes());
         counter.copy_from_slice(&sending_key_counter.to_le_bytes());
 
+        // Aeris fork patch (stage 6): RandomTrailers parity. The reference
+        // appends a random number of zero bytes INSIDE the AEAD content
+        // before Seal (amneziawg-go send.go RoutineEncryption: randomTrailer
+        // → "append trailing zeroes" → Seal); the receiver trims them by the
+        // IPv4 total-length field (receive.go:534-539). Cap by the reference
+        // UDP window (constants.go DefaultUdpWindow=500) and by the room in
+        // `dst` (buffer reuse safety). Random 0..cap, matching fastrandn.
+        const UDP_WINDOW: usize = 500;
+        let used = DATA_OFFSET + src.len() + AEAD_SIZE;
+        // `data` spans dst minus the 16-byte header (split_at_mut above),
+        // so dst.len() == DATA_OFFSET + data.len() — borrow-safe form.
+        let dst_len = DATA_OFFSET + data.len();
+        let cap = UDP_WINDOW
+            .saturating_sub(used)
+            .min(dst_len.saturating_sub(used));
+        let pad = if cap == 0 {
+            0
+        } else {
+            // rand_core 0.6 has no gen_range; next_u64 % cap is fine for
+            // padding sizes (no security requirement on uniformity).
+            (OsRng.next_u64() % cap as u64) as usize
+        };
+        let sealed_len = src.len() + pad;
+        data[..src.len()].copy_from_slice(src);
+        data[src.len()..sealed_len].fill(0);
+
         // TODO: spec requires padding to 16 bytes, but actually works fine without it
         let n = {
             let mut nonce = [0u8; 12];
             nonce[4..12].copy_from_slice(&sending_key_counter.to_le_bytes());
-            data[..src.len()].copy_from_slice(src);
             // Aeris fork patch (D-30): RustCrypto detached seal + manual tag
             // copy — identical wire layout to the ring separate-tag path it
             // replaces (aead 0.5 API, same pattern as rate_limiter.rs).
@@ -226,11 +254,11 @@ impl Session {
                 .encrypt_in_place_detached(
                     GenericArray::from_slice(&nonce),
                     &[],
-                    &mut data[..src.len()],
+                    &mut data[..sealed_len],
                 )
                 .expect("ChaCha20Poly1305 seal with fresh nonce cannot fail");
-            data[src.len()..src.len() + AEAD_SIZE].copy_from_slice(tag.as_slice());
-            src.len() + AEAD_SIZE
+            data[sealed_len..sealed_len + AEAD_SIZE].copy_from_slice(tag.as_slice());
+            sealed_len + AEAD_SIZE
         };
 
         &mut dst[..DATA_OFFSET + n]
