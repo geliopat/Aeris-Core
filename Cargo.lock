@@ -115,6 +115,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-routing"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "aeris-store"
 version = "0.1.0"
 dependencies = [
