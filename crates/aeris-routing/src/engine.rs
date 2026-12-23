@@ -18,6 +18,7 @@ use std::net::IpAddr;
 
 use crate::matcher::{MatchContext, match_rule};
 use crate::metadata::Metadata;
+use crate::provider::RuleProviderSet;
 use crate::rule::{PASS_BUILTIN, ParseError, Rule, parse_line};
 
 /// Provenance of a chain rule.
@@ -54,8 +55,13 @@ pub enum WarningKind {
     Unreachable,
     /// Reference-known type outside the approved Aeris subset: inert.
     UnsupportedMatcher,
-    /// Geo/ASN/rule-set rule awaiting its resources: inert until loaded.
+    /// Geo/ASN rule awaiting its geodata resources: inert until loaded
+    /// (stage 8, sub-item 3, slices B/C).
     RequiresResource,
+    /// `RULE-SET` references a provider absent from the compiled set:
+    /// the rule cannot match (reference parity: silent no-match; Aeris
+    /// warns instead of hiding the gap).
+    ProviderMissing,
 }
 
 /// Position of a warning: chain entry or sub-rule list entry.
@@ -167,11 +173,13 @@ struct Entry {
     source: RuleSource,
 }
 
-/// A compiled immutable rule chain with its sub-rule sets and warnings.
+/// A compiled immutable rule chain with its sub-rule sets, provider set
+/// and warnings.
 #[derive(Debug)]
 pub struct RuleChain {
     entries: Vec<Entry>,
     sub_rules: BTreeMap<String, Vec<Rule>>,
+    providers: RuleProviderSet,
     warnings: Vec<Warning>,
 }
 
@@ -180,11 +188,14 @@ impl RuleChain {
     ///
     /// `chain` is the assembled order (enabled user rules first, then
     /// provider rules). `sub_rules` maps set names to their rule lines.
-    /// Fails closed on malformed lines, unknown `SUB-RULE` set references
-    /// and cyclic set references.
+    /// `providers` is the compiled rule-provider set `RULE-SET` rules
+    /// resolve through (an absent provider never matches and is reported
+    /// as a `ProviderMissing` warning). Fails closed on malformed lines,
+    /// unknown `SUB-RULE` set references and cyclic set references.
     pub fn compile(
         chain: &[ChainRule],
         sub_rules: &BTreeMap<String, Vec<String>>,
+        providers: &RuleProviderSet,
     ) -> Result<Self, CompileError> {
         let set_names: BTreeSet<String> = sub_rules.keys().cloned().collect();
         let mut sets: BTreeMap<String, Vec<Rule>> = BTreeMap::new();
@@ -207,10 +218,11 @@ impl RuleChain {
                 source: chain_rule.source,
             });
         }
-        let warnings = collect_warnings(&entries, &sets);
+        let warnings = collect_warnings(&entries, &sets, providers);
         Ok(Self {
             entries,
             sub_rules: sets,
+            providers: providers.clone(),
             warnings,
         })
     }
@@ -245,9 +257,12 @@ impl RuleChain {
         let mut ctx = MatchContext {
             resolver,
             resolve_attempted: false,
+            resolution_disabled: false,
         };
         for (index, entry) in self.entries.iter().enumerate() {
-            let Some(target) = match_rule(&entry.rule, md, &mut ctx, &self.sub_rules) else {
+            let Some(target) =
+                match_rule(&entry.rule, md, &mut ctx, &self.sub_rules, &self.providers)
+            else {
                 continue;
             };
             if target == PASS_BUILTIN {
@@ -337,37 +352,62 @@ fn check_sub_rule_cycles(sets: &BTreeMap<String, Vec<Rule>>) -> Result<(), Compi
     Ok(())
 }
 
-/// Collects inert type names of one rule tree (deduplicated, first-seen
-/// order). Nested inert matchers report under their top-level entry.
-fn inert_types(rule: &Rule, out: &mut Vec<String>) {
-    if matches!(rule, Rule::Unsupported { .. }) || rule.requires_resource() {
-        let name = rule.type_name();
-        if !out.iter().any(|seen| seen == name) {
-            out.push(name.to_owned());
-        }
+/// Collects the resource needs of one rule tree as `(kind, type name)`
+/// pairs (deduplicated, first-seen order). Nested inert matchers report
+/// under their top-level entry. `RULE-SET` needs resolve against
+/// `providers`: a present provider is an active rule, an absent one is a
+/// `ProviderMissing` need.
+fn resource_needs(rule: &Rule, providers: &RuleProviderSet, out: &mut Vec<(WarningKind, String)>) {
+    let need = if matches!(rule, Rule::Unsupported { .. }) {
+        Some((WarningKind::UnsupportedMatcher, rule.type_name().to_owned()))
+    } else if let Rule::RuleSet { payload, .. } = rule {
+        providers
+            .get(payload)
+            .is_none()
+            .then(|| (WarningKind::ProviderMissing, rule.type_name().to_owned()))
+    } else if rule.requires_resource() {
+        Some((WarningKind::RequiresResource, rule.type_name().to_owned()))
+    } else {
+        None
+    };
+    if let Some((kind, type_name)) = need
+        && !out
+            .iter()
+            .any(|(seen_kind, seen)| *seen_kind == kind && *seen == type_name)
+    {
+        out.push((kind, type_name));
     }
     match rule {
         Rule::And { rules, .. } | Rule::Or { rules, .. } => {
             for inner in rules {
-                inert_types(inner, out);
+                resource_needs(inner, providers, out);
             }
         }
-        Rule::Not { rule: inner, .. } => inert_types(inner, out),
-        Rule::SubRule { rule: inner, .. } => inert_types(inner, out),
+        Rule::Not { rule: inner, .. } => resource_needs(inner, providers, out),
+        Rule::SubRule { rule: inner, .. } => resource_needs(inner, providers, out),
         _ => {}
     }
 }
 
-/// Which warning kind an inert rule type maps to.
-fn inert_kind(type_name: &str) -> WarningKind {
-    if matches!(type_name, "GEOIP" | "GEOSITE" | "IP-ASN" | "RULE-SET") {
-        WarningKind::RequiresResource
-    } else {
-        WarningKind::UnsupportedMatcher
+fn push_need_warnings(
+    warnings: &mut Vec<Warning>,
+    location: WarningLocation,
+    needs: &[(WarningKind, String)],
+) {
+    for (kind, type_name) in needs {
+        warnings.push(Warning {
+            location: location.clone(),
+            kind: *kind,
+            rule_type: type_name.clone(),
+        });
     }
 }
 
-fn collect_warnings(entries: &[Entry], sets: &BTreeMap<String, Vec<Rule>>) -> Vec<Warning> {
+fn collect_warnings(
+    entries: &[Entry],
+    sets: &BTreeMap<String, Vec<Rule>>,
+    providers: &RuleProviderSet,
+) -> Vec<Warning> {
     let mut warnings = Vec::new();
     let mut seen_match = false;
     for (index, entry) in entries.iter().enumerate() {
@@ -383,15 +423,9 @@ fn collect_warnings(entries: &[Entry], sets: &BTreeMap<String, Vec<Rule>>) -> Ve
             });
             continue;
         }
-        let mut inert = Vec::new();
-        inert_types(&entry.rule, &mut inert);
-        for type_name in inert {
-            warnings.push(Warning {
-                location: WarningLocation::Chain(index),
-                kind: inert_kind(&type_name),
-                rule_type: type_name,
-            });
-        }
+        let mut needs = Vec::new();
+        resource_needs(&entry.rule, providers, &mut needs);
+        push_need_warnings(&mut warnings, WarningLocation::Chain(index), &needs);
     }
     for (name, rules) in sets {
         let mut seen_match = false;
@@ -411,18 +445,16 @@ fn collect_warnings(entries: &[Entry], sets: &BTreeMap<String, Vec<Rule>>) -> Ve
                 });
                 continue;
             }
-            let mut inert = Vec::new();
-            inert_types(rule, &mut inert);
-            for type_name in inert {
-                warnings.push(Warning {
-                    location: WarningLocation::SubRule {
-                        set: name.clone(),
-                        index,
-                    },
-                    kind: inert_kind(&type_name),
-                    rule_type: type_name,
-                });
-            }
+            let mut needs = Vec::new();
+            resource_needs(rule, providers, &mut needs);
+            push_need_warnings(
+                &mut warnings,
+                WarningLocation::SubRule {
+                    set: name.clone(),
+                    index,
+                },
+                &needs,
+            );
         }
     }
     warnings

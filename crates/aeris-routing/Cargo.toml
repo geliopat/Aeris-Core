@@ -6,9 +6,16 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Rule-provider YAML payload decoding and value handling (stage 8,
+# sub-item 3). Reuses the locked serde-saphyr/serde_json already present
+# via aeris-config at the same pin (no new upstream; see
+# docs/DEPENDENCY-POLICY.md). serde_json also serves the live-rules prod
+# tests.
+serde-saphyr = { version = "=2.2.0", default-features = false, features = ["deserialize"] }
+serde_json = "1"
 
 [dev-dependencies]
-# Reuses the locked serde_json already present via aeris-config (no new
-# upstream; see docs/DEPENDENCY-POLICY.md). Only the live-rules prod test
-# needs it.
-serde_json = "1"
+# Test-only derives for the oracle fixture comparison (stage 8, sub-item
+# 3). Reuses the locked serde already present via aeris-xhttp/aeris-ipc at
+# the same major (no new upstream; see docs/DEPENDENCY-POLICY.md).
+serde = { version = "1", features = ["derive"] }

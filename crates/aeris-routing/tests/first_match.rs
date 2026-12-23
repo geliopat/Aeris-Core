@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use aeris_routing::{
-    ChainRule, CompileError, HostResolver, Metadata, ParseError, RuleChain, RuleSource, WarningKind,
+    ChainRule, CompileError, HostResolver, Metadata, ParseError, RuleChain, RuleProviderSet,
+    RuleSource, WarningKind,
 };
 
 fn user(text: &str) -> ChainRule {
@@ -18,7 +19,8 @@ fn provider(text: &str) -> ChainRule {
 }
 
 fn compile(chain: &[ChainRule]) -> RuleChain {
-    RuleChain::compile(chain, &BTreeMap::new()).expect("fixture chain must compile")
+    RuleChain::compile(chain, &BTreeMap::new(), &RuleProviderSet::new())
+        .expect("fixture chain must compile")
 }
 
 /// Canned resolver recording call count (resolution-once parity checks).
@@ -133,14 +135,14 @@ fn suffix_does_not_match_bare_substring() {
 
 #[test]
 fn keyword_and_domain_case_semantics() {
-    // Payloads are lowercased at compile time; the host compares verbatim
-    // (reference parity: RuleHost() is not lowercased by the matcher).
+    // Reference parity: the domain rules lowercase the query host at match
+    // time (`strings.ToLower(metadata.RuleHost())`, Unicode-aware); payloads
+    // are lowercased at compile time. A mixed-case host matches.
     let chain = compile(&[provider("DOMAIN-KEYWORD,Tube,Keyword")]);
     let mut md = Metadata::new().with_domain("youtube.com");
     assert_eq!(chain.first_match(&mut md, None).unwrap().target, "Keyword");
     let mut md = Metadata::new().with_domain("YouTube.COM");
-    // Verbatim host with uppercase does not match the lowercased payload.
-    assert!(chain.first_match(&mut md, None).is_none());
+    assert_eq!(chain.first_match(&mut md, None).unwrap().target, "Keyword");
 }
 
 #[test]
@@ -317,6 +319,7 @@ fn sub_rule_scan_parity() {
             provider("MATCH,Final"),
         ],
         &sets,
+        &RuleProviderSet::new(),
     )
     .expect("compiles");
 
@@ -364,6 +367,7 @@ fn sub_rule_pass_rule_marker_continues_set_scan() {
             "SUB-RULE,(OR,((DOMAIN-SUFFIX,example.org),(DOMAIN,pass.example))),s",
         )],
         &sets,
+        &RuleProviderSet::new(),
     )
     .expect("compiles");
     let mut md = Metadata::new().with_domain("pass.example");
@@ -380,6 +384,7 @@ fn sub_rule_errors() {
     let err = RuleChain::compile(
         &[provider("SUB-RULE,(DOMAIN,a.org),missing")],
         &BTreeMap::new(),
+        &RuleProviderSet::new(),
     )
     .expect_err("must fail");
     assert_eq!(
@@ -395,7 +400,7 @@ fn sub_rule_errors() {
     let mut sets = BTreeMap::new();
     sets.insert("a".to_owned(), vec!["SUB-RULE,(DOMAIN,a.org),b".to_owned()]);
     sets.insert("b".to_owned(), vec!["SUB-RULE,(DOMAIN,b.org),a".to_owned()]);
-    let err = RuleChain::compile(&[], &sets).expect_err("must fail");
+    let err = RuleChain::compile(&[], &sets, &RuleProviderSet::new()).expect_err("must fail");
     match err {
         CompileError::SubRuleCycle { sets: path } => {
             assert!(path.len() >= 2);
@@ -427,7 +432,22 @@ fn deferred_types_never_match_and_warn() {
         .iter()
         .filter(|w| w.kind == WarningKind::RequiresResource)
         .collect();
-    assert_eq!(requires_resource.len(), 4);
+    // GEOIP/GEOSITE/IP-ASN await geodata; RULE-SET with an absent
+    // provider reports ProviderMissing instead (slice A behaviour).
+    assert_eq!(requires_resource.len(), 3);
+    assert_eq!(
+        requires_resource
+            .iter()
+            .map(|w| w.rule_type.as_str())
+            .collect::<Vec<_>>(),
+        ["GEOIP", "GEOSITE", "IP-ASN"]
+    );
+    let provider_missing: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.kind == WarningKind::ProviderMissing)
+        .collect();
+    assert_eq!(provider_missing.len(), 1);
+    assert_eq!(provider_missing[0].rule_type, "RULE-SET");
     let unsupported: Vec<_> = warnings
         .iter()
         .filter(|w| w.kind == WarningKind::UnsupportedMatcher)
@@ -458,6 +478,7 @@ fn compile_errors_carry_positions() {
     let err = RuleChain::compile(
         &[provider("DOMAIN,ok.org,Ok"), user("DOMAIN")],
         &BTreeMap::new(),
+        &RuleProviderSet::new(),
     )
     .expect_err("must fail");
     assert_eq!(

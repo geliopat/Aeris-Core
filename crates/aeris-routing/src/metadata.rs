@@ -11,10 +11,11 @@ pub enum Network {
 ///
 /// Field semantics mirror the reference metadata (`Host`, `SrcIP`, `DstIP`,
 /// `DstPort`, `Process`, `ProcessPath`): absent fields simply disable the
-/// matchers that need them. The domain is compared as given: rule payloads
-/// are lowercased at compile time, while the reference compares its host
-/// field verbatim (parity). Callers are expected to hand over normalized
-/// hosts (DNS/SNI hosts are lowercase in practice).
+/// matchers that need them. The domain is stored as given; the domain
+/// matchers lowercase it at match time (reference parity:
+/// `strings.ToLower(metadata.RuleHost())`). The reference additionally
+/// prefers a sniffed host (`SniffHost`) over `Host`; Aeris models the
+/// connection host only.
 ///
 /// `dst_ip` may be written by the resolution hook during a match pass (see
 /// [`Metadata::set_dst_ip`]); every other field is read-only for matching.
@@ -112,6 +113,13 @@ impl Metadata {
     /// connection.
     pub fn set_dst_ip(&mut self, ip: IpAddr) {
         self.dst_ip = Some(ip);
+    }
+
+    /// Reference parity (`Metadata.SwapSrcDst`): swaps source and
+    /// destination addresses. Engine-internal: `RULE-SET` `src` matching
+    /// swaps for the duration of the provider match and restores after.
+    pub(crate) fn swap_src_dst(&mut self) {
+        std::mem::swap(&mut self.src_ip, &mut self.dst_ip);
     }
 }
 

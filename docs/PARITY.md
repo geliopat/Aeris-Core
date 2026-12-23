@@ -90,9 +90,9 @@
 
 | Фича | Mihomo | Aeris | Этап |
 |---|---|---|---|
-| Правила: DOMAIN-SUFFIX/KEYWORD/REGEX/WILDCARD, GEOSITE, GEOIP(+src,no-resolve), IP-CIDR/CIDR6/SUFFIX(+SRC-варианты), IP-ASN/SRC-IP-ASN, SRC/DST/IN-PORT, DSCP, PROCESS-* (6 форм), NETWORK, UID, IN-TYPE/IN-USER/IN-NAME, REMATCH-NAME, SUB-RULE, AND/OR/NOT, RULE-SET, MATCH | ✅ 38 типов | 🟡 парсинг `rules` + пользовательские правила (приоритетнее YAML); полный набор типов не сверен | этап 8 |
+| Правила: DOMAIN-SUFFIX/KEYWORD/REGEX/WILDCARD, GEOSITE, GEOIP(+src,no-resolve), IP-CIDR/CIDR6/SUFFIX(+SRC-варианты), IP-ASN/SRC-IP-ASN, SRC/DST/IN-PORT, DSCP, PROCESS-* (6 форм), NETWORK, UID, IN-TYPE/IN-USER/IN-NAME, REMATCH-NAME, SUB-RULE, AND/OR/NOT, RULE-SET, MATCH | ✅ 38 типов | 🟡 парсинг `rules` + пользовательские правила (приоритетнее YAML); утверждённое подмножество CONFIGURATION §6 реализовано и оракульно сверено (включая RULE-SET через провайдеры); полный набор типов не сверен | этап 8 |
 | Группы: select / url-test (+tolerance) / fallback / load-balance (4 стратегии + hash-key) | ✅ | 🟡 парсинг | этап 8 |
-| proxy-providers / rule-providers (URL/локальный, refresh) | ✅ | 🟡 парсинг + refresh_provider (сохраняет валидированные правила) | этап 8 |
+| proxy-providers / rule-providers (URL/локальный, refresh) | ✅ | 🟡 парсинг + refresh_provider (сохраняет валидированные правила); rule-providers: парсинг YAML/text + стратегии classical/domain/ipcidr + RULE-SET матчинг (срез A п.3, оракульные векторы); URL-загрузка/refresh — п.4 (Reload) | этап 8 |
 | GeoData (гео-режимы, авто-обновление, geox-url) | ✅ | 🟡 парсинг полей | этап 8 |
 | sub-rules | ✅ | 🟡 unchecked (CFG-01) | этап 8 |
 | Rematch / rematch-провайдеры | ✅ | ❌ | этап 8 |

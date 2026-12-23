@@ -6,8 +6,8 @@ use std::net::IpAddr;
 use aeris_routing::{
     ChainRule, DEFAULT_TEST_URL, GroupCompileError, GroupKind, GroupKindError, GroupSet, GroupSpec,
     HashKeyMode, HealthPolicy, HealthState, LoadBalanceStrategy, MemberHealthTable, Metadata,
-    NO_DELAY, ProbeOutcome, RuleChain, RuleSource, SelectionContext, SetError, UrlProber,
-    parse_status_spec, run_health_round,
+    NO_DELAY, ProbeOutcome, RuleChain, RuleProviderSet, RuleSource, SelectionContext, SetError,
+    UrlProber, parse_status_spec, run_health_round,
 };
 
 fn members(names: &[&str]) -> Vec<String> {
@@ -109,6 +109,7 @@ fn rule_decision_resolves_through_groups() {
             ChainRule::new("MATCH,Manual", RuleSource::Provider),
         ],
         &std::collections::BTreeMap::new(),
+        &RuleProviderSet::new(),
     )
     .expect("rules compile");
     let mut set = GroupSet::compile(&[
