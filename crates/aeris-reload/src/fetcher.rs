@@ -604,6 +604,21 @@ mod tests {
         ))
     }
 
+    /// Poll `pred` every 50 ms until it holds, or 5 s elapse. Timing tests
+    /// must not rely on fixed sleeps: on loaded CI runners the spawned
+    /// watcher/scheduler tasks can be delayed arbitrarily, while the parity
+    /// properties asserted here are eventual ("the update happens"), not
+    /// exact-latency.
+    async fn wait_until(pred: impl Fn() -> bool) -> bool {
+        for _ in 0..100 {
+            if pred() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
     #[tokio::test]
     async fn initial_reads_local_file_without_vehicle_io() {
         let path = temp_path("local-first");
@@ -655,11 +670,14 @@ mod tests {
         );
         let contents = fetcher.initial().await.unwrap();
         assert_eq!(contents.as_deref(), Some("payload-a"));
-        // The forced refresh runs in the spawned task; give it a moment.
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // The forced refresh runs in the spawned task; wait with a deadline
+        // instead of a fixed sleep (loaded runners delay tasks arbitrarily).
         // Parity: force=true refreshed updatedAt to ~now (same content →
         // chtimes branch, no write).
-        assert!(fetcher.updated_at() > old);
+        assert!(
+            wait_until(|| vehicle.read_count() >= 2 && fetcher.updated_at() > old).await,
+            "forced refresh must run and bump updatedAt"
+        );
         // Parity pullLoop detail: initialInterval = interval − since(mtime
         // = 1h ago) saturates to 0 → the first scheduled tick is immediate,
         // so the forced refresh AND one tick refresh both ran (2 reads).
@@ -896,12 +914,12 @@ mod tests {
         // No local file/bundle → remote fallback seeds c1 and starts the loop.
         let contents = fetcher.initial().await.unwrap();
         assert_eq!(contents.as_deref(), Some("c1"));
-        // ~450ms at 120ms cadence → at least 2 more refreshes (tolerance
-        // for scheduler jitter).
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        // ~450ms at 120ms cadence → at least 2 more refreshes. Deadline wait
+        // instead of a fixed sleep: loaded runners delay ticks arbitrarily.
+        let reached = wait_until(|| calls.load(Ordering::Relaxed) >= 3).await;
         let before_close = calls.load(Ordering::Relaxed);
         assert!(
-            before_close >= 3,
+            reached,
             "expected >=3 updates (initial + >=2 refreshes), got {before_close}"
         );
         fetcher.close().await;
@@ -936,14 +954,18 @@ mod tests {
         assert_eq!(contents.as_deref(), Some("v1"));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         // External change → polling watcher fires after the debounce.
-        std::fs::write(&path, b"v2").unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // Different SIZE than v1 on purpose: the watcher compares
+        // (mtime, size), and Windows clock granularity can make two quick
+        // writes share an mtime — a same-size payload could then be missed.
+        std::fs::write(&path, b"v2-updated").unwrap();
+        // Deadline wait instead of a fixed sleep: loaded runners delay the
+        // watcher task (worst case ≈ POLL_INTERVAL + DEBOUNCE_QUIET + jitter).
         assert!(
-            calls.load(Ordering::Relaxed) >= 2,
+            wait_until(|| calls.load(Ordering::Relaxed) >= 2).await,
             "watcher must trigger an update after the file change"
         );
         // Parity: File vehicle never writes back (updateFile=false).
-        assert_eq!(std::fs::read(&path).unwrap(), b"v2");
+        assert_eq!(std::fs::read(&path).unwrap(), b"v2-updated");
         fetcher.close().await;
         let _ = std::fs::remove_file(&path);
     }
