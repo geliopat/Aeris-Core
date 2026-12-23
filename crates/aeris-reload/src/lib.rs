@@ -16,11 +16,12 @@
 //!
 //! # Slice plan (stage 8 п.4)
 //!
-//! - **R1 (this cut) — core:** content hash ([`ContentHash`]), retry
-//!   backoff ([`Backoff`]), Windows path semantics + home layout
-//!   ([`paths`]), the vehicle trait + [`FileVehicle`] ([`vehicle`]), the
-//!   ETag cache ([`cache`]).
-//! - R2 — fetcher lifecycle + pull scheduler + file watching.
+//! - **R1 — core:** content hash ([`ContentHash`]), retry backoff
+//!   ([`Backoff`]), Windows path semantics + home layout ([`paths`]), the
+//!   vehicle trait + [`FileVehicle`] ([`vehicle`]), the ETag cache
+//!   ([`cache`]).
+//! - **R2 (this cut) — orchestration:** fetcher lifecycle + pull scheduler
+//!   ([`Fetcher`]) and the polling file watcher ([`watch`]).
 //! - R3 — HTTP vehicle (hyper stack, timeout, ETag conditional requests).
 //! - R4 — provider schemas + integrations (rule-providers →
 //!   `aeris-routing::compile_provider`, proxy-providers structural, geo
@@ -39,14 +40,21 @@
 
 pub mod backoff;
 pub mod cache;
+pub mod fetcher;
 pub mod hash;
 pub mod paths;
 pub mod vehicle;
+pub mod watch;
 
 pub use backoff::Backoff;
 pub use cache::{CacheError, EtagCache, EtagWithHash};
+pub use fetcher::{BoxError, BundleBuf, BundleReader, Fetcher, ParserFn, UpdateFn};
 pub use hash::ContentHash;
 pub use paths::{ErrNotSafePath, PathLayout};
 pub use vehicle::{
     DEFAULT_HTTP_TIMEOUT, FileVehicle, ReadOutcome, Vehicle, VehicleError, VehicleType,
+};
+pub use watch::{
+    DEBOUNCE_QUIET, POLL_INTERVAL, Snapshot, WatchCallback, WatchFuture, watch_file,
+    watch_file_with_baseline,
 };
