@@ -242,7 +242,6 @@ fn dns_resolve_public(host: &str) -> Option<[u8; 4]> {
             return None;
         }
     };
-    eprintln!("dns_resolve_public: got {n} bytes");
     let r = &buf[..n];
     if r.len() < 12 || u16::from_be_bytes([r[0], r[1]]) != txid {
         return None;
@@ -308,13 +307,21 @@ fn tcp_syn(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, seq: u32) -> Vec<
     pkt[9] = 6; // TCP
     pkt[12..16].copy_from_slice(&src);
     pkt[16..20].copy_from_slice(&dst);
-    // TCP header (20 B): ports, seq, ack=0, data offset 5, flags SYN,
-    // window, checksum=0 (compute below), urgent=0.
+    // TCP header (20 B): ports (20..24), seq (24..28), ack=0 (28..32),
+    // data offset + flags (32..34), window (34..36), checksum (36..38),
+    // urgent (38..40).
+    //
+    // BUGFIX (23.12 prod capture): data offset lives in the HIGH nibble of
+    // byte 32 — the old code wrote it to byte 28 (the ACK field), leaving
+    // the data offset at 0. Remote stacks dropped the SYN as malformed
+    // (tcpdump: "bad hdr length 0 - too short"), which is why no SYN-ACK
+    // ever came back — the tunnel was fine, our probe packet was broken.
     pkt[20..22].copy_from_slice(&sport.to_be_bytes());
     pkt[22..24].copy_from_slice(&dport.to_be_bytes());
     pkt[24..28].copy_from_slice(&seq.to_be_bytes());
-    pkt[28] = 5 << 4; // data offset = 5 (20 B header)
-    pkt[33] = 0x02; // SYN
+    // 28..32 ack stays zero.
+    pkt[32] = 5 << 4; // data offset = 5 (20 B header), flags nibble below
+    pkt[33] = 0x02; // SYN (low flags byte)
     pkt[34..36].copy_from_slice(&65535u16.to_be_bytes()); // window
     // TCP checksum over pseudo-header + segment (checksum field zero).
     let mut ph = Vec::with_capacity(12 + 20);
@@ -595,14 +602,29 @@ fn handshake_against_owner_stand() {
                                         None
                                     };
 
-                                send_probe(
-                                    &mut tunn,
-                                    &icmp_ping(tunnel_ip, [1, 1, 1, 1], ping_id, 1, b"AerisAWG"),
-                                )
-                                .expect("send ping probe");
-                                eprintln!("ping probe sent");
-                                let mut tunnel_reply = wait_reply(&mut tunn, 6);
-                                if tunnel_reply.is_none() {
+                                // AERIS_AWG_PROBES=SYN: skip the ICMP/DNS
+                                // phase entirely, isolate the TCP-SYN probe
+                                // for server-side capture correlation.
+                                let only_syn = std::env::var("AERIS_AWG_PROBES")
+                                    .map(|v| v.eq_ignore_ascii_case("syn"))
+                                    .unwrap_or(false);
+                                let mut tunnel_reply = None;
+                                if !only_syn {
+                                    send_probe(
+                                        &mut tunn,
+                                        &icmp_ping(
+                                            tunnel_ip,
+                                            [1, 1, 1, 1],
+                                            ping_id,
+                                            1,
+                                            b"AerisAWG",
+                                        ),
+                                    )
+                                    .expect("send ping probe");
+                                    eprintln!("ping probe sent");
+                                    tunnel_reply = wait_reply(&mut tunn, 6);
+                                }
+                                if tunnel_reply.is_none() && !only_syn {
                                     send_probe(
                                         &mut tunn,
                                         &dns_query(tunnel_ip, [1, 1, 1, 1], dns_txid),
@@ -671,6 +693,38 @@ fn handshake_against_owner_stand() {
                                     eprintln!(
                                         "TRAFFIC PROBE: no reply within windows (server routing/forwarding unknown); handshake gate PASSED"
                                     );
+                                }
+
+                                // Control probe: SYN to 1.1.1.1:443. Reachability
+                                // is proven by the ICMP gate, so if Cloudflare
+                                // answers SYN-ACK while YouTube stays silent,
+                                // our SYN shape is fine and the difference is
+                                // destination-side filtering (stage 6 diagnosis).
+                                {
+                                    let csport: u16 = 0x8f2b;
+                                    send_probe(
+                                        &mut tunn,
+                                        &tcp_syn(tunnel_ip, [1, 1, 1, 1], csport, 443, 0x5a17e002),
+                                    )
+                                    .expect("send control syn probe");
+                                    eprintln!("control syn probe sent to 1.1.1.1:443");
+                                    if let Some(reply) = wait_reply(&mut tunn, 6) {
+                                        if reply.len() >= 38 && reply[9] == 6 {
+                                            let rs = u16::from_be_bytes([reply[22], reply[23]]);
+                                            let fl = reply[33];
+                                            eprintln!(
+                                                "control syn reply: sport={rs} flags={fl:#04x} len={}",
+                                                reply.len()
+                                            );
+                                        } else {
+                                            eprintln!(
+                                                "control syn reply: not TCP (len={})",
+                                                reply.len()
+                                            );
+                                        }
+                                    } else {
+                                        eprintln!("control syn: no reply within 6s");
+                                    }
                                 }
 
                                 // Stage 3 (owner request, 23.12): real-world
