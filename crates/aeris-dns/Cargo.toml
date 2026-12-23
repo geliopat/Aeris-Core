@@ -1,0 +1,41 @@
+[package]
+name = "aeris-dns"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# DNS client slice (DNS-01, stage 7): wire format + UDP/TCP/DoH/DoT
+# transports + TTL/negative cache. TLS via the audited rustls stack
+# (aeris-tls supplies the client config at the call site); no new crypto.
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+thiserror = "2"
+# DoH H2 transport (DNS-01 full slice): hyper stack with ALPN h2, same
+# pinned versions as aeris-xhttp-transport (Cargo.lock, cargo-deny clean).
+hyper = { version = "=1.13.1", features = ["http2", "client"] }
+hyper-util = { version = "=0.1.22", features = ["http2", "client-legacy", "tokio"] }
+hyper-rustls = { version = "=0.27.11", features = ["http2"] }
+tokio = { version = "=1.54.1", features = ["rt", "time", "io-util"] }
+bytes = "=1.12.2"
+http-body-util = "=0.1.3"
+# DoQ transport (RFC 9250): QUIC with ALPN doq; same pinned version as
+# aeris-xhttp-transport (Cargo.lock, cargo-deny clean).
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+# DoH H3 transport: h3 + quinn adapter, same pinned versions as
+# aeris-xhttp-transport (Cargo.lock, cargo-deny clean).
+h3 = "=0.0.9"
+h3-quinn = "=0.0.12"
+
+aws-lc-rs = "=1.20.0"
+
+[dev-dependencies]
+# Live interop gate against real resolvers (DoH/DoT/TCP 53) is blocking-IO
+# based in the first cut; async runtime joins with the DNS-02 policy slice.
+# TLS config for the live gate comes from the audited aeris-tls stack.
+aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+# QUIC Initial-сниффинг интероп-гейт (п.19): генерация реальных
+# Long Header-пакетов тем же стеком, что и DoH H3/DoQ (Cargo.lock
+# фиксирует 0.11.19 — новых upstream не добавляет).
+quinn-proto = "=0.11.19"

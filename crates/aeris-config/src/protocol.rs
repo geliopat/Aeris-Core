@@ -235,6 +235,28 @@ pub(super) fn check_proxy(p: &Map<String, Value>, kind: &str) -> Result<(), Erro
         }
     }
 
+    if kind == "wireguard" {
+        // Mihomo `wireguard` options: private-key and public-key are the
+        // X25519 credential pair (required strings; format validated by
+        // the connect layer fail-closed). preshared-key/reserved are
+        // optional strings; allowed-ips accepts string or sequence.
+        for field in ["private-key", "public-key"] {
+            match p.get(field) {
+                Some(Value::String(_)) => {}
+                _ => return Err(shape(&format!("proxies[].{field}"))),
+            }
+        }
+        for field in ["preshared-key", "reserved"] {
+            if p.get(field).is_some_and(|v| !v.is_null() && !v.is_string()) {
+                return Err(shape(&format!("proxies[].{field}")));
+            }
+        }
+        match p.get("allowed-ips") {
+            None | Some(Value::Null) | Some(Value::String(_)) | Some(Value::Array(_)) => {}
+            Some(_) => return Err(shape("proxies[].allowed-ips")),
+        }
+    }
+
     // `tls` is a plain bool wherever the reference defines it.
     bool_field_at(p, "tls", "proxies[].tls")?;
 
@@ -530,6 +552,36 @@ mod tests {
             "short-id": "6ba85179f3a2b4c5",
             "support-x25519mlkem768": true,
         })
+    }
+
+    #[test]
+    fn wireguard_schema_requires_key_pair() {
+        let wg = json!({
+            "name": "wg",
+            "type": "wireguard",
+            "server": "fl.example",
+            "port": 35884,
+            "private-key": "gNzV4mUxLrJd0kXw9uFqMnZ1yH4tC6eB8sV2pQ0Rk3M=",
+            "public-key": "Q1xR2zN8vL5mK0jH3fD7aP9sG6tY4bW1cE0nI2uO5xQ=",
+            "allowed-ips": "0.0.0.0/0",
+        });
+        assert!(check(&wg, "wireguard").is_ok());
+        // Missing public-key fails closed.
+        let mut no_pub = wg.as_object().expect("obj").clone();
+        no_pub.remove("public-key");
+        assert!(matches!(
+            check_proxy(&no_pub, "wireguard"),
+            Err(Error::Shape(path)) if path == "proxies[].public-key"
+        ));
+        // Non-string reserved fails; string/sequence allowed-ips pass.
+        let bad_reserved = with(&wg, "reserved", json!(42));
+        assert!(check(&bad_reserved, "wireguard").is_err());
+        let seq_ips = with(&wg, "allowed-ips", json!(["0.0.0.0/0", "::/0"]));
+        assert!(check(&seq_ips, "wireguard").is_ok());
+        let bad_ips = with(&wg, "allowed-ips", json!(42));
+        assert!(check(&bad_ips, "wireguard").is_err());
+        // WireGuard fields do not leak into other protocol checks.
+        assert!(check(&with(&base("ss"), "private-key", json!("x")), "ss").is_ok());
     }
 
     #[test]

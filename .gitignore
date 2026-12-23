@@ -7,3 +7,5 @@
 third_party/*/.cargo-ok
 
 __pycache__/
+
+third_party/boringtun/target/

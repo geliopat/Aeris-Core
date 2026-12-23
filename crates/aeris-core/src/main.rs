@@ -2,7 +2,157 @@ use aeris_config::{ConfigDocument, UserRules};
 use std::path::Path;
 use std::process::ExitCode;
 
-const HELP: &str = "Aeris Core (development scaffold)\nUsage: aeris help\n       aeris version\n       aeris config <check|test> FILE [--user-rules FILE]\n       aeris connect FILE PROXY --target HOST:PORT\n       (connect: VLESS-over-TCP or VLESS-over-REALITY to a node)";
+const HELP: &str = "Aeris Core (development scaffold)\nUsage: aeris help\n       aeris version\n       aeris config <check|test> FILE [--user-rules FILE]\n       aeris connect FILE PROXY --target HOST:PORT\n       aeris resolve --doh URL --bootstrap IP[,IP] --name NAME [--qtype A|AAAA]\n       (connect: VLESS-over-TCP or VLESS-over-REALITY to a node;\n        resolve: diagnostic DoH query through the plain-DNS bootstrap layer)";
+
+/// `aeris resolve` — diagnostic DoH query: bootstrap-resolves the DoH
+/// endpoint host through plain DNS (config default-nameserver layer),
+/// then queries it and prints answers. No config file involved; pure
+/// stage-7 DNS slice proof from the real binary (D-37).
+fn run_resolve(args: &[std::ffi::OsString]) -> ExitCode {
+    let mut doh: Option<String> = None;
+    let mut bootstrap: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut qtype = aeris_dns::Qtype::A;
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].to_str().unwrap_or("");
+        let value = args.get(i + 1).and_then(|v| v.to_str());
+        match flag {
+            "--doh" => match value {
+                Some(v) => {
+                    doh = Some(v.to_owned());
+                    i += 2;
+                }
+                None => {
+                    eprintln!("--doh requires a value");
+                    return ExitCode::from(2);
+                }
+            },
+            "--bootstrap" => match value {
+                Some(v) => {
+                    bootstrap = Some(v.to_owned());
+                    i += 2;
+                }
+                None => {
+                    eprintln!("--bootstrap requires a value");
+                    return ExitCode::from(2);
+                }
+            },
+            "--name" => match value {
+                Some(v) => {
+                    name = Some(v.to_owned());
+                    i += 2;
+                }
+                None => {
+                    eprintln!("--name requires a value");
+                    return ExitCode::from(2);
+                }
+            },
+            "--qtype" => match value {
+                Some("AAAA") => {
+                    qtype = aeris_dns::Qtype::Aaaa;
+                    i += 2;
+                }
+                Some("A") => {
+                    qtype = aeris_dns::Qtype::A;
+                    i += 2;
+                }
+                Some(other) => {
+                    eprintln!("--qtype must be A or AAAA, got '{other}'");
+                    return ExitCode::from(2);
+                }
+                None => {
+                    eprintln!("--qtype requires a value");
+                    return ExitCode::from(2);
+                }
+            },
+            other => {
+                eprintln!("unknown flag '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let (Some(doh_url), Some(bootstrap_csv), Some(name)) = (doh, bootstrap, name) else {
+        eprintln!("resolve requires --doh, --bootstrap and --name");
+        return ExitCode::from(2);
+    };
+
+    // Bootstrap layer: plain DNS to the given nameservers.
+    let servers: Vec<std::net::SocketAddr> = bootstrap_csv
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| {
+            if s.parse::<std::net::SocketAddr>().is_ok() {
+                s.parse().ok()
+            } else {
+                format!("{s}:53").parse().ok()
+            }
+        })
+        .collect();
+    if servers.is_empty() {
+        eprintln!("--bootstrap produced no valid servers");
+        return ExitCode::from(1);
+    }
+    let bootstrap_resolver = aeris_dns::BootstrapResolver::new(servers);
+
+    // DoH endpoint host → address via bootstrap (never system resolver).
+    let host = doh_url
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let resolved = match bootstrap_resolver.resolve(host, 443) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("bootstrap failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let tls = match aeris_tls::system_client_config() {
+        Ok(c) => std::sync::Arc::new(c),
+        Err(e) => {
+            eprintln!("system trust store failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let transport = aeris_dns::DohTransport {
+        addr: resolved.addr,
+        path: "/dns-query".to_owned(),
+        server_name: host.to_owned(),
+        config: tls,
+    };
+    let wire = match aeris_dns::encode_query(0x4152, &name, qtype) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("query encode failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let raw = match aeris_dns::DnsTransport::query(&transport, &wire) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("doh query failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let resp = match aeris_dns::parse_response(&raw) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("response parse failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    println!("name={name} qtype={qtype:?} rcode={}", resp.rcode);
+    for rec in &resp.answers {
+        println!("  {} ttl={} {:?}", rec.name, rec.ttl, rec.data);
+    }
+    if resp.rcode == 0 && !resp.answers.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
 
 /// Parse `HOST:PORT` into an [`aeris_connect::TargetSpec`].
 fn parse_target(spec: &str) -> Option<aeris_connect::TargetSpec> {
@@ -289,6 +439,7 @@ fn main() -> ExitCode {
         [connect, path, proxy, flag, target] if connect == "connect" && flag == "--target" => {
             run_connect(Path::new(path), proxy.as_os_str(), target.as_os_str())
         }
+        [first, rest @ ..] if first.as_os_str() == "resolve" => run_resolve(rest),
         _ => {
             eprintln!("Unsupported command. Run aeris help.");
             ExitCode::from(2)
