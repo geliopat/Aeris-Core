@@ -10,6 +10,7 @@ pub mod client;
 pub mod fakeip;
 pub mod orchestrator;
 pub mod policy;
+pub mod rebind;
 pub mod sniffer;
 mod tls;
 pub mod transports;
@@ -21,6 +22,7 @@ pub use policy::{
     DnsPolicy, EndpointKind, FallbackFilter, PolicyError, PolicyRule, RawDnsConfig, ResolutionPlan,
     ResolverEndpoint, parse_endpoint,
 };
+pub use rebind::{RebindGuard, guard_response, is_private_addr};
 
 pub use cache::{DnsCache, NEGATIVE_TTL_SECS};
 pub use client::{DnsClient, DnsResolveError, build_client};

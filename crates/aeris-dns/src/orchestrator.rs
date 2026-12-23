@@ -168,6 +168,17 @@ impl OrchestratedResolver {
             };
             match result {
                 Ok(resp) if resp.rcode == 0 && !resp.answers.is_empty() => {
+                    // DNS-06 rebinding guard: private-space answers for a
+                    // public name reject the response (fail-closed).
+                    if let crate::rebind::RebindGuard::Rejected(private) =
+                        crate::rebind::guard_response(&resp, name)
+                    {
+                        errors.push(format!(
+                            "{}: rebinding guard rejected ({:?})",
+                            ep.host, private
+                        ));
+                        continue;
+                    }
                     self.cache.put(name, qtype, resp.clone());
                     return Some(resp);
                 }
@@ -226,6 +237,52 @@ mod tests {
 
     fn dead_tls() -> TlsConfigProvider {
         Arc::new(|| Err("no tls in unit test".into()))
+    }
+
+    /// Build a raw DNS response with one A record for `ip`.
+    fn raw_a_response(ip: std::net::Ipv4Addr) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xABCDu16.to_be_bytes()); // id
+        out.extend_from_slice(&[0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        out.extend_from_slice(&[
+            0x03, b'w', b'w', b'w', 0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x00,
+        ]);
+        out.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // qtype A, qclass IN
+        // Answer: pointer to question name (0xC00C), type A, class IN, ttl 60, rdlen 4.
+        out.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        out.extend_from_slice(&60u32.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&ip.octets());
+        out
+    }
+
+    /// Wire-level rebinding guard: private-space answer rejected, public
+    /// accepted, and the orchestrator still fails closed on empty chains.
+    #[test]
+    fn rebind_guard_rejects_private_answer() {
+        let bad = crate::wire::parse_response(&raw_a_response(std::net::Ipv4Addr::LOCALHOST))
+            .expect("parse fixture");
+        assert!(matches!(
+            crate::rebind::guard_response(&bad, "www.example"),
+            crate::rebind::RebindGuard::Rejected(_)
+        ));
+        let good =
+            crate::wire::parse_response(&raw_a_response(std::net::Ipv4Addr::new(142, 250, 10, 1)))
+                .expect("parse fixture");
+        assert_eq!(
+            crate::rebind::guard_response(&good, "www.example"),
+            crate::rebind::RebindGuard::Accept
+        );
+        let mut res =
+            OrchestratedResolver::new(BootstrapResolver::new(vec![]), dead_tls(), DnsCache::new());
+        let err = res
+            .resolve_entry(
+                &ResolutionPlan::Chain(vec![], vec![], false),
+                "www.example",
+                Qtype::A,
+            )
+            .expect_err("must fail closed");
+        assert!(matches!(err, OrchestratorError::AllEndpointsFailed(_)));
     }
 
     #[test]
