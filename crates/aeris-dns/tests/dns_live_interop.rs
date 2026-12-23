@@ -119,6 +119,25 @@ fn doh_h2_cell(host: &str, bootstrap: &aeris_dns::BootstrapResolver) -> Cell {
     }
 }
 
+/// DoH H3 cell: QUIC with ALPN h3, POST application/dns-message.
+/// Informational: UDP 443 reachability on the owner path is unproven.
+fn doh_h3_cell(host: &str, bootstrap: &aeris_dns::BootstrapResolver) -> Cell {
+    let resolved = match bootstrap.resolve(host, 443) {
+        Ok(a) => a,
+        Err(e) => return Cell::Fail(format!("bootstrap: {e}")),
+    };
+    let t = aeris_dns::DohH3Transport {
+        addr: resolved.addr,
+        path: "/dns-query".into(),
+        server_name: host.into(),
+        config: tls_config(),
+    };
+    match t.query(&query_bytes()) {
+        Ok(raw) => classify(raw),
+        Err(e) => Cell::Fail(e.to_string()),
+    }
+}
+
 /// End-to-end policy orchestrator gate (DNS-02 + DNS-01): owner prod
 /// config shape → typed policy → bootstrap resolution of the DoH
 /// endpoint → live query → rcode 0 answers. First proof the policy layer
@@ -222,6 +241,7 @@ fn live_all_targets_all_protocols() {
                     doh_cell("dns.sweetyyoba.com", "dns.sweetyyoba.com", &bootstrap),
                 ),
                 ("DoH2", doh_h2_cell("dns.sweetyyoba.com", &bootstrap)),
+                ("DoH3", doh_h3_cell("dns.sweetyyoba.com", &bootstrap)),
                 ("UDP53", udp_cell(&owner_ip)),
                 ("TCP53", tcp_cell(&owner_ip)),
                 ("DoT", dot_cell(&owner_ip, "dns.sweetyyoba.com")),
@@ -233,6 +253,7 @@ fn live_all_targets_all_protocols() {
             vec![
                 ("DoH", doh_cell("1.1.1.1", "1.1.1.1", &bootstrap)),
                 ("DoH2", doh_h2_cell("1.1.1.1", &bootstrap)),
+                ("DoH3", doh_h3_cell("1.1.1.1", &bootstrap)),
                 ("UDP53", udp_cell("1.1.1.1")),
                 ("TCP53", tcp_cell("1.1.1.1")),
                 ("DoT", dot_cell("1.1.1.1", "1.1.1.1")),

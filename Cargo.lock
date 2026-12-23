@@ -65,6 +65,8 @@ version = "0.1.0"
 dependencies = [
  "aeris-tls",
  "bytes",
+ "h3",
+ "h3-quinn",
  "http-body-util",
  "hyper",
  "hyper-rustls",
