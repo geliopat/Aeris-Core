@@ -33,7 +33,31 @@ use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit as _, StreamCipher as _, generic_array::GenericArray};
 use rand::{Rng as _, RngCore as _, rngs::OsRng};
 
-use crate::{AmneziaWGParams, WireGuardConfigError};
+use crate::{AmneziaWGParams, ObfChainSegment, WireGuardConfigError};
+
+/// Decode hex (even length, optional case) into bytes; None on any defect
+/// (fail-closed for chain literals).
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let mut cur: u8 = 0;
+    for (i, c) in hex.bytes().enumerate() {
+        let v = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => return None,
+        };
+        if i % 2 == 0 {
+            cur = v << 4;
+        } else {
+            out.push(cur | v);
+        }
+    }
+    Some(out)
+}
 
 /// WireGuard message-type values (little-endian u32 in bytes 0..3).
 pub const TYPE_INITIATION: u32 = 1;
@@ -167,6 +191,67 @@ impl Obfuscator {
         out
     }
 
+    /// Generate the decoy packets of the AWG 2.0 chains (I1-I5) for the
+    /// initiation batch, per the reference send.go:139-147: each chain is
+    /// emitted with `ObfuscatedLen(0)` / `Obfuscate(buf, nil)` — i.e. with
+    /// an empty source, so length-dependent segments (`d`, `ds`, `dz`)
+    /// collapse to their zero-source form. Fail-closed on malformed hex.
+    pub fn chain_packets(&self) -> Result<Vec<Vec<u8>>, WireGuardConfigError> {
+        let mut out = Vec::new();
+        for (field, segs) in &self.params.chains {
+            let mut buf = Vec::new();
+            for seg in segs {
+                match seg {
+                    ObfChainSegment::LiteralBytes(hex) => {
+                        let hex = hex.strip_prefix("0x").unwrap_or(hex);
+                        let bytes =
+                            hex_decode(hex).ok_or(WireGuardConfigError::BadChainHex { field })?;
+                        buf.extend_from_slice(&bytes);
+                    }
+                    ObfChainSegment::RandomBytes(n) => {
+                        let mut b = vec![0u8; *n as usize];
+                        OsRng.fill_bytes(&mut b);
+                        buf.extend_from_slice(&b);
+                    }
+                    ObfChainSegment::RandomChars(n) => {
+                        // Reference obf_randchars.go: random byte % 52 over
+                        // a-zA-Z.
+                        const CHARS52: &[u8] =
+                            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+                        for _ in 0..*n {
+                            buf.push(CHARS52[(OsRng.next_u32() % 52) as usize]);
+                        }
+                    }
+                    ObfChainSegment::RandomDigits(n) => {
+                        // Reference obf_randdigits.go: random byte % 10.
+                        for _ in 0..*n {
+                            buf.push(b'0' + (OsRng.next_u32() % 10) as u8);
+                        }
+                    }
+                    ObfChainSegment::Timestamp => {
+                        // Reference obf_timestamp.go: unix seconds BE u32.
+                        let t = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as u32)
+                            .unwrap_or_default();
+                        buf.extend_from_slice(&t.to_be_bytes());
+                    }
+                    // Empty source: `d` copies 0 bytes, `ds` base64-encodes
+                    // an empty slice (0 bytes), `dz` writes the zero source
+                    // length (obf_datasize.go: srcLen=0 → all-zero bytes).
+                    ObfChainSegment::Data | ObfChainSegment::DataString => {}
+                    ObfChainSegment::DataSize(n) => {
+                        buf.extend(std::iter::repeat_n(0u8, *n as usize))
+                    }
+                }
+            }
+            if !buf.is_empty() {
+                out.push(buf);
+            }
+        }
+        Ok(out)
+    }
+
     /// Obfuscate one outgoing wire packet produced by boringtun.
     ///
     /// Returns the wire batch to transmit. For initiations the junk
@@ -276,6 +361,9 @@ impl Obfuscator {
 
         let mut batch = Vec::new();
         if typ == TYPE_INITIATION {
+            // Reference batch order (send.go:139-181): chain decoys first,
+            // then junk, then the initiation message itself.
+            batch.extend(self.chain_packets()?);
             batch.extend(self.junk_packets());
         }
         batch.push(wire);
@@ -532,6 +620,56 @@ mod tests {
         let orig = fake_initiation();
         let batch = obf.obfuscate_out(&orig).expect("obfuscate");
         assert_eq!(batch.last().unwrap().len(), 12 + SIZE_INITIATION);
+    }
+
+    #[test]
+    fn chain_packets_literal_and_random() {
+        // Owner prod shape: I1 = <r 2><b 0x8580...> (23.12).
+        let lines: Vec<String> = vec![
+            "I1 = <r 2><b 0xdeadbeef>".to_string(),
+            "S1 = 12".to_string(),
+        ];
+        let p = crate::parse_amneziawg_params(&lines).expect("parse");
+        let obf = Obfuscator::new(p, None);
+        let packs = obf.chain_packets().expect("chains emit");
+        assert_eq!(packs.len(), 1);
+        let pkt = &packs[0];
+        // 2 random + 4 literal bytes.
+        assert_eq!(pkt.len(), 6);
+        assert_eq!(&pkt[2..], &[0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn chain_packets_fail_closed_on_bad_hex() {
+        let lines: Vec<String> = vec!["I1 = <b 0xzz>".to_string(), "S1 = 12".to_string()];
+        let p = crate::parse_amneziawg_params(&lines).expect("parse");
+        let obf = Obfuscator::new(p, None);
+        let err = obf.chain_packets().expect_err("bad hex must fail closed");
+        assert!(matches!(err, WireGuardConfigError::BadChainHex { .. }));
+    }
+
+    #[test]
+    fn chain_packets_timestamp_and_digits() {
+        let lines: Vec<String> = vec!["I1 = <t><rd 5><dz 2>".to_string(), "S1 = 12".to_string()];
+        let p = crate::parse_amneziawg_params(&lines).expect("parse");
+        let obf = Obfuscator::new(p, None);
+        let packs = obf.chain_packets().expect("chains emit");
+        assert_eq!(packs.len(), 1);
+        let pkt = &packs[0];
+        // 4 (timestamp BE) + 5 (digits) + 2 (zero srcLen) = 11.
+        assert_eq!(pkt.len(), 11);
+        assert!(pkt[4..9].iter().all(|b| b.is_ascii_digit()));
+        assert_eq!(&pkt[9..], &[0, 0]);
+    }
+
+    #[test]
+    fn unknown_chain_tag_fail_closed() {
+        let lines: Vec<String> = vec!["I1 = <x 3>".to_string(), "S1 = 12".to_string()];
+        let err = crate::parse_amneziawg_params(&lines).expect_err("unknown tag rejected");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::UnsupportedObfTag { .. }
+        ));
     }
 
     #[test]

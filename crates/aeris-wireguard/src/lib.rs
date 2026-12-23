@@ -133,17 +133,31 @@ pub enum WireGuardConfigError {
     /// An obfuscation chain (I1-I5) contains an unsupported tag.
     #[error("amneziawg: unsupported obfuscation chain tag '<{tag}>' in {field}")]
     UnsupportedObfTag { field: &'static str, tag: String },
+    /// An I1-I5 chain `<b ...>` segment carries malformed hex.
+    #[error("amneziawg: chain {field}: malformed literal hex")]
+    BadChainHex { field: &'static str },
 }
 
 /// One segment of an AWG 2.0 obfuscation chain (`<tag args>` syntax).
+/// Full tag set per the reference obf.go obfBuilders @ 1015ffbe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObfChainSegment {
-    /// `<b ...>`: literal bytes (hex payload).
+    /// `<b ...>`: literal bytes (hex payload, optional `0x` prefix).
     LiteralBytes(String),
     /// `<r N>`: N random bytes.
     RandomBytes(u32),
-    /// `<t>`: timestamp segment.
+    /// `<rc N>`: N random letters (a-zA-Z).
+    RandomChars(u32),
+    /// `<rd N>`: N random digits (0-9).
+    RandomDigits(u32),
+    /// `<t>`: Unix timestamp, 4 bytes big-endian.
     Timestamp,
+    /// `<d>`: passthrough of the source packet (length-dependent).
+    Data,
+    /// `<ds>`: base64 (raw std) of the source packet (length-dependent).
+    DataString,
+    /// `<dz N>`: N bytes holding the source length (length-dependent).
+    DataSize(u32),
 }
 
 /// Parse an AWG 2.0 chain spec (`<r 2><b 8580...>`). Fail-closed on
@@ -190,6 +204,23 @@ fn parse_obf_chain(
                 out.push(ObfChainSegment::RandomBytes(n));
             }
             "t" => out.push(ObfChainSegment::Timestamp),
+            "rc" | "rd" | "dz" => {
+                let arg = parts.next().ok_or_else(|| WireGuardConfigError::BadRange {
+                    field,
+                    value: spec.to_owned(),
+                })?;
+                let n: u32 = arg.parse().map_err(|_| WireGuardConfigError::BadRange {
+                    field,
+                    value: spec.to_owned(),
+                })?;
+                match tag {
+                    "rc" => out.push(ObfChainSegment::RandomChars(n)),
+                    "rd" => out.push(ObfChainSegment::RandomDigits(n)),
+                    _ => out.push(ObfChainSegment::DataSize(n)),
+                }
+            }
+            "d" => out.push(ObfChainSegment::Data),
+            "ds" => out.push(ObfChainSegment::DataString),
             _ => {
                 return Err(WireGuardConfigError::UnsupportedObfTag {
                     field,
