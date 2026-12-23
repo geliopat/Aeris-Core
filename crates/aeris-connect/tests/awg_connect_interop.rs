@@ -124,8 +124,9 @@ fn connect_path_handshake_against_owner_stand() {
     let proxy = proxy_json_from_conf(&text);
 
     let spec = WireGuardNodeSpec::from_proxy_json(&proxy).expect("conf must map to a valid spec");
-    // Fail-closed sanity: keys parsed, endpoint present.
-    assert_eq!(spec.config.server, "fl.sweetyyoba.com", "endpoint mismatch");
+    // Fail-closed sanity: keys parsed, endpoint present (any owner stand).
+    assert!(!spec.config.server.is_empty(), "endpoint missing");
+    assert!(spec.config.port > 0, "port missing");
 
     let data = minimal_ipv4(32);
     let result =
