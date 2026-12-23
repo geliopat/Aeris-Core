@@ -7,6 +7,7 @@
 pub mod bootstrap;
 pub mod cache;
 pub mod client;
+pub mod fakeip;
 pub mod orchestrator;
 pub mod policy;
 pub mod sniffer;
@@ -23,6 +24,8 @@ pub use policy::{
 
 pub use cache::{DnsCache, NEGATIVE_TTL_SECS};
 pub use client::{DnsClient, DnsResolveError, build_client};
+pub use fakeip::{DEFAULT_FAKE_IP_TTL, FakeIpEngine, OWNER_FAKE_IP_RANGE, parse_range};
+pub use sniffer::{SniffError, SniffResult, sniff_http_host, sniff_tls_sni};
 pub use transports::{
     DnsTransport, DnsTransportError, DohTransport, DotTransport, TcpTransport, UdpTransport,
 };
