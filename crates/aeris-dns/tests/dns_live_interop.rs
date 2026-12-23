@@ -101,6 +101,50 @@ fn dot_cell(ip: &str, sni: &str) -> Cell {
     }
 }
 
+/// End-to-end policy orchestrator gate (DNS-02 + DNS-01): owner prod
+/// config shape → typed policy → bootstrap resolution of the DoH
+/// endpoint → live query → rcode 0 answers. First proof the policy layer
+/// drives real resolution.
+#[test]
+#[ignore = "live network gate: full policy path"]
+fn live_orchestrated_policy_resolve() {
+    use aeris_dns::{DnsCache, DnsPolicy, OrchestratedResolver, RawDnsConfig};
+
+    let policy = DnsPolicy::from_config(&RawDnsConfig {
+        nameserver: vec!["https://dns.sweetyyoba.com/dns-query#RU".to_string()],
+        fallback: vec!["https://cloudflare-dns.com/dns-query#US".to_string()],
+        default_nameserver: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+        respect_rules: true,
+        ..Default::default()
+    })
+    .expect("owner policy must parse");
+
+    let bootstrap = aeris_dns::BootstrapResolver::new(
+        policy
+            .bootstrap
+            .iter()
+            .filter_map(|s| format!("{s}:53").parse().ok())
+            .collect(),
+    );
+    let tls: aeris_dns::TlsConfigProvider = Arc::new(|| {
+        aeris_tls::system_client_config()
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    });
+    let mut resolver = OrchestratedResolver::new(bootstrap, tls, DnsCache::new());
+
+    let plan = policy.chain_for("www.youtube.com");
+    let resp = resolver
+        .resolve(&plan, "www.youtube.com", Qtype::A)
+        .expect("orchestrated resolve via owner DoH");
+    assert_eq!(resp.rcode, 0);
+    assert!(!resp.answers.is_empty());
+    println!(
+        "GATE PASS: orchestrated policy resolve (owner DoH via bootstrap), answers={}",
+        resp.answers.len()
+    );
+}
+
 /// DoQ reachability: QUIC Initial datagram on UDP 853 must get a reply.
 fn doq_cell(ip: &str) -> Cell {
     let addr: SocketAddr = match format!("{ip}:853").parse() {

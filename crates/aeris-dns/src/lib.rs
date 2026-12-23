@@ -16,7 +16,7 @@ pub mod wire;
 pub use bootstrap::{BootstrapAddress, BootstrapError, BootstrapResolver, resolve_endpoint};
 pub use orchestrator::{OrchestratedResolver, OrchestratorError, TlsConfigProvider};
 pub use policy::{
-    DnsPolicy, EndpointKind, FallbackFilter, PolicyError, PolicyRule, ResolutionPlan,
+    DnsPolicy, EndpointKind, FallbackFilter, PolicyError, PolicyRule, RawDnsConfig, ResolutionPlan,
     ResolverEndpoint, parse_endpoint,
 };
 
