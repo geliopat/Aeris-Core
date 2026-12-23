@@ -7,14 +7,17 @@
 //! 051c9d47dc9c5cb36e461b7d36dcd673820dc98b, BSD-3-Clause) with `ring`
 //! removed from the runtime tree per D-30.
 //!
-//! AmneziaWG obfuscation parameters (Jc/Jmin/Jmax/S1-S4/H1-H4) are NOT
-//! accepted here yet: the clean-room obfuscation layer lands after the
-//! plain WireGuard interop gate (D-26 sources: amneziawg-go ea49d58).
+//! AmneziaWG obfuscation layer (classic S1-S4/Jc/H1-H4 + AWG 2.0 HPK)
+//! lives in [`obf`]; clean-room semantics per the pinned reference
+//! `amneziawg-go` `1015ffbe5c7c17b1911521bdd9c8f63b8bfc5c11` (D-26).
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use boringtun::noise::Tunn;
 use boringtun::x25519;
 use thiserror::Error;
+
+pub mod obf;
+pub use obf::{HpkAlign, Obfuscator};
 
 /// One WireGuard proxy as presented by Mihomo-style configuration.
 ///
@@ -41,6 +44,48 @@ pub struct WireGuardProxyConfig {
     pub reserved: Option<[u8; 3]>,
 }
 
+/// Classic AmneziaWG obfuscation parameters (v1 wire format + AWG 2.0
+/// extensions).
+///
+/// Clean-room semantics from the pinned reference `amneziawg-go`
+/// `1015ffbe5c7c17b1911521bdd9c8f63b8bfc5c11` (MIT). Validation is
+/// fail-closed: unknown fields, inverted ranges, bad on/off values and
+/// HPK-with-short-padding are rejected explicitly; nothing is silently
+/// stripped. The wire layer applying these params lives in [`obf`].
+#[derive(Debug, Clone, Default)]
+pub struct AmneziaWGParams {
+    /// Jc: number of junk packets injected before the handshake.
+    pub jc: u32,
+    /// Jmin/Jmax: junk packet size range in bytes (Jmin <= Jmax).
+    pub jmin: u32,
+    pub jmax: u32,
+    /// S1-S4: random-garbage lengths injected at fixed handshake offsets.
+    pub s1: u32,
+    pub s2: u32,
+    pub s3: u32,
+    pub s4: u32,
+    /// H1-H4: fake header byte patterns replacing handshake header fields.
+    pub h1: u32,
+    pub h2: u32,
+    pub h3: u32,
+    pub h4: u32,
+    /// AWG 2.0: HeaderProtectionKey (32 bytes) — ChaCha20 header cipher.
+    pub header_protection_key: Option<[u8; 32]>,
+    /// AWG 2.0: RandomTrailers — random-size tails on handshake messages.
+    pub random_trailers: bool,
+    /// AWG 2.0: DisableCookies — skip MAC2/cookie challenge on RX.
+    pub disable_cookies: bool,
+    /// AWG 2.0: jitter range fields, parsed and validated (lo <= hi);
+    /// enforcement belongs to the device layer (stage 9).
+    pub rekey_after_time: Option<(u32, u32)>,
+    pub rekey_timeout: Option<(u32, u32)>,
+    pub reject_after_time: Option<(u32, u32)>,
+    pub keepalive_timeout: Option<(u32, u32)>,
+    pub max_handshake_attempts: Option<(u32, u32)>,
+    /// AWG 2.0: pre-handshake obfuscation chains (I1-I5), syntax-validated.
+    pub chains: Vec<(&'static str, Vec<ObfChainSegment>)>,
+}
+
 /// Fail-closed validation errors for [`WireGuardProxyConfig`].
 #[derive(Debug, Clone, Error)]
 pub enum WireGuardConfigError {
@@ -63,6 +108,264 @@ pub enum WireGuardConfigError {
     /// The reserved field has a bad shape (neither base64 nor a,b,c).
     #[error("reserved: expected 3 base64 bytes or a comma-separated triple")]
     BadReserved,
+    /// Jmin exceeded Jmax (reference rejects: underflow of junk size).
+    #[error("amneziawg: Jmin ({jmin}) must not exceed Jmax ({jmax})")]
+    JminExceedsJmax { jmin: u32, jmax: u32 },
+    /// A negative numeric obfuscation parameter was supplied.
+    #[error("amneziawg field `{field}`: negative value rejected")]
+    NegativeObfField { field: String },
+    /// An unknown [Interface] field appeared in an AmneziaWG config.
+    #[error("amneziawg: unknown interface field '{field}'")]
+    UnknownInterfaceField { field: String },
+    /// An outgoing/incoming wire packet carries an unknown message type.
+    #[error("wire packet: unknown message type (len {len})")]
+    BadWirePacket { len: usize },
+    /// HeaderProtectionKey requires every S1-S4 to be >= 12 bytes
+    /// (reference uapi.go: header cipher nonce consumes 12 prefix bytes).
+    #[error("amneziawg: HeaderProtectionKey requires S1-S4 >= 12 (got S{field} = {got})")]
+    HpkNeedsPadding { field: &'static str, got: u32 },
+    /// A range-valued field ("lo-hi") is malformed or inverted.
+    #[error("amneziawg field `{field}`: invalid range '{value}'")]
+    BadRange { field: &'static str, value: String },
+    /// A boolean field ("on"/"off") carries an unsupported value.
+    #[error("amneziawg field `{field}`: expected 'on' or 'off', got '{value}'")]
+    BadOnOff { field: &'static str, value: String },
+    /// An obfuscation chain (I1-I5) contains an unsupported tag.
+    #[error("amneziawg: unsupported obfuscation chain tag '<{tag}>' in {field}")]
+    UnsupportedObfTag { field: &'static str, tag: String },
+}
+
+/// One segment of an AWG 2.0 obfuscation chain (`<tag args>` syntax).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObfChainSegment {
+    /// `<b ...>`: literal bytes (hex payload).
+    LiteralBytes(String),
+    /// `<r N>`: N random bytes.
+    RandomBytes(u32),
+    /// `<t>`: timestamp segment.
+    Timestamp,
+}
+
+/// Parse an AWG 2.0 chain spec (`<r 2><b 8580...>`). Fail-closed on
+/// unknown tags; argument validation is minimal for this slice (the
+/// full chain engine lands with the interop gate).
+fn parse_obf_chain(
+    field: &'static str,
+    spec: &str,
+) -> Result<Vec<ObfChainSegment>, WireGuardConfigError> {
+    let mut out = Vec::new();
+    let mut rest = spec;
+    while let Some(start) = rest.find('<') {
+        let Some(end_off) = rest[start..].find('>') else {
+            return Err(WireGuardConfigError::BadRange {
+                field,
+                value: spec.to_owned(),
+            });
+        };
+        let tag_src = &rest[start + 1..start + end_off];
+        let mut parts = tag_src.split_whitespace();
+        let tag = parts
+            .next()
+            .ok_or_else(|| WireGuardConfigError::UnsupportedObfTag {
+                field,
+                tag: String::new(),
+            })?;
+        match tag {
+            "b" => {
+                let arg = parts.next().ok_or_else(|| WireGuardConfigError::BadRange {
+                    field,
+                    value: spec.to_owned(),
+                })?;
+                out.push(ObfChainSegment::LiteralBytes(arg.to_owned()));
+            }
+            "r" => {
+                let arg = parts.next().ok_or_else(|| WireGuardConfigError::BadRange {
+                    field,
+                    value: spec.to_owned(),
+                })?;
+                let n: u32 = arg.parse().map_err(|_| WireGuardConfigError::BadRange {
+                    field,
+                    value: spec.to_owned(),
+                })?;
+                out.push(ObfChainSegment::RandomBytes(n));
+            }
+            "t" => out.push(ObfChainSegment::Timestamp),
+            _ => {
+                return Err(WireGuardConfigError::UnsupportedObfTag {
+                    field,
+                    tag: tag.to_owned(),
+                });
+            }
+        }
+        rest = &rest[start + end_off + 1..];
+    }
+    Ok(out)
+}
+
+/// Parse a `lo-hi` range field; single values allowed as `v-v`.
+fn parse_range(field: &'static str, value: &str) -> Result<(u32, u32), WireGuardConfigError> {
+    let (lo, hi) = value
+        .split_once('-')
+        .ok_or_else(|| WireGuardConfigError::BadRange {
+            field,
+            value: value.to_owned(),
+        })?;
+    let lo: u32 = lo
+        .trim()
+        .parse()
+        .map_err(|_| WireGuardConfigError::BadRange {
+            field,
+            value: value.to_owned(),
+        })?;
+    let hi: u32 = hi
+        .trim()
+        .parse()
+        .map_err(|_| WireGuardConfigError::BadRange {
+            field,
+            value: value.to_owned(),
+        })?;
+    if lo > hi {
+        return Err(WireGuardConfigError::BadRange {
+            field,
+            value: value.to_owned(),
+        });
+    }
+    Ok((lo, hi))
+}
+
+/// Parse classic AmneziaWG `[Interface]` obfuscation parameters from
+/// wg-quick conf lines (`Key = Value`). Fail-closed: unknown interface
+/// keys are rejected (D-36: no silent ignoring of protocol fields);
+/// negative values rejected per the reference parser; Jmin > Jmax
+/// rejected per reference commit 08fe3d33.
+pub fn parse_amneziawg_params(lines: &[String]) -> Result<AmneziaWGParams, WireGuardConfigError> {
+    let mut params = AmneziaWGParams::default();
+    for line in lines {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        // Key membership FIRST (fail-closed on unknown fields), numeric
+        // parse only for known numeric keys — otherwise non-numeric known
+        // keys (Address/DNS) would leak as numeric-parse errors.
+        match key {
+            "Jc" | "Jmin" | "Jmax" | "S1" | "S2" | "S3" | "S4" | "H1" | "H2" | "H3" | "H4" => {
+                let num: u32 =
+                    value
+                        .parse()
+                        .map_err(|_| WireGuardConfigError::NegativeObfField {
+                            field: key.to_owned(),
+                        })?;
+                match key {
+                    "Jc" => params.jc = num,
+                    "Jmin" => params.jmin = num,
+                    "Jmax" => params.jmax = num,
+                    "S1" => params.s1 = num,
+                    "S2" => params.s2 = num,
+                    "S3" => params.s3 = num,
+                    "S4" => params.s4 = num,
+                    "H1" => params.h1 = num,
+                    "H2" => params.h2 = num,
+                    "H3" => params.h3 = num,
+                    _ => params.h4 = num,
+                }
+            }
+            "Address" | "DNS" | "PrivateKey" | "Table" | "MTU" => {}
+            "HeaderProtectionKey" => {
+                let raw = B64
+                    .decode(value)
+                    .map_err(|_| WireGuardConfigError::BadBase64 {
+                        field: "HeaderProtectionKey",
+                    })?;
+                if raw.len() != 32 {
+                    return Err(WireGuardConfigError::BadLength {
+                        field: "HeaderProtectionKey",
+                        got: raw.len(),
+                        expected: 32,
+                    });
+                }
+                params.header_protection_key = Some(raw.try_into().expect("32 bytes"));
+            }
+            "RandomTrailers" => {
+                params.random_trailers = match value.to_ascii_lowercase().as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        return Err(WireGuardConfigError::BadOnOff {
+                            field: "RandomTrailers",
+                            value: value.to_owned(),
+                        });
+                    }
+                };
+            }
+            "DisableCookies" => {
+                params.disable_cookies = match value.to_ascii_lowercase().as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        return Err(WireGuardConfigError::BadOnOff {
+                            field: "DisableCookies",
+                            value: value.to_owned(),
+                        });
+                    }
+                };
+            }
+            "RekeyAfterTime" => {
+                params.rekey_after_time = Some(parse_range("RekeyAfterTime", value)?);
+            }
+            "RekeyTimeout" => {
+                params.rekey_timeout = Some(parse_range("RekeyTimeout", value)?);
+            }
+            "RejectAfterTime" => {
+                params.reject_after_time = Some(parse_range("RejectAfterTime", value)?);
+            }
+            "KeepaliveTimeout" => {
+                params.keepalive_timeout = Some(parse_range("KeepaliveTimeout", value)?);
+            }
+            "MaxHandshakeAttempts" => {
+                params.max_handshake_attempts = Some(parse_range("MaxHandshakeAttempts", value)?);
+            }
+            "I1" | "I2" | "I3" | "I4" | "I5" => {
+                let field: &'static str = match key {
+                    "I1" => "I1",
+                    "I2" => "I2",
+                    "I3" => "I3",
+                    "I4" => "I4",
+                    _ => "I5",
+                };
+                params.chains.push((field, parse_obf_chain(field, value)?));
+            }
+            _ => {
+                return Err(WireGuardConfigError::UnknownInterfaceField {
+                    field: key.to_owned(),
+                });
+            }
+        }
+    }
+    if params.jmin > params.jmax {
+        return Err(WireGuardConfigError::JminExceedsJmax {
+            jmin: params.jmin,
+            jmax: params.jmax,
+        });
+    }
+    // HPK nonce consumes 12 prefix bytes (reference uapi.go constraint).
+    if params.header_protection_key.is_some() {
+        for (field, got) in [
+            ("1", params.s1),
+            ("2", params.s2),
+            ("3", params.s3),
+            ("4", params.s4),
+        ] {
+            if got < 12 {
+                return Err(WireGuardConfigError::HpkNeedsPadding { field, got });
+            }
+        }
+    }
+    Ok(params)
 }
 
 /// Decode a fixed-size base64 field with typed errors.
@@ -289,6 +592,158 @@ mod tests {
             WireGuardProxyConfig::new(KEY_A, KEY_B, "1.2.3.4", 1, &[], None, Some("1,2,3"), None)
                 .expect("reserved triple");
         assert_eq!(cfg.reserved, Some([1, 2, 3]));
+    }
+
+    fn conf_lines(pairs: &[(&str, &str)]) -> Vec<String> {
+        pairs.iter().map(|(k, v)| format!("{k} = {v}")).collect()
+    }
+
+    #[test]
+    fn amneziawg_classic_params_parse() {
+        let lines = conf_lines(&[
+            ("Jc", "5"),
+            ("Jmin", "10"),
+            ("Jmax", "50"),
+            ("S1", "12"),
+            ("S2", "12"),
+            ("S3", "12"),
+            ("S4", "12"),
+            ("H1", "1"),
+            ("H2", "2"),
+            ("H3", "3"),
+            ("H4", "4"),
+            ("Address", "10.8.1.9/32"),
+            ("DNS", "8.8.8.8"),
+        ]);
+        let p = parse_amneziawg_params(&lines).expect("classic params must parse");
+        assert_eq!((p.jc, p.jmin, p.jmax), (5, 10, 50));
+        assert_eq!((p.s1, p.s4), (12, 12));
+        assert_eq!((p.h1, p.h4), (1, 4));
+    }
+
+    #[test]
+    fn amneziawg_jmin_gt_jmax_rejected() {
+        let lines = conf_lines(&[("Jmin", "60"), ("Jmax", "50")]);
+        let err = parse_amneziawg_params(&lines).expect_err("jmin>jmax must fail");
+        assert!(matches!(err, WireGuardConfigError::JminExceedsJmax { .. }));
+    }
+
+    #[test]
+    fn amneziawg_negative_rejected() {
+        let lines = conf_lines(&[("Jc", "-3")]);
+        let err = parse_amneziawg_params(&lines).expect_err("negative must fail");
+        assert!(matches!(err, WireGuardConfigError::NegativeObfField { .. }));
+    }
+
+    #[test]
+    fn amneziawg_unknown_field_rejected_fail_closed() {
+        let lines = conf_lines(&[("BogusField", "42")]);
+        let err = parse_amneziawg_params(&lines).expect_err("unknown field must fail");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::UnknownInterfaceField { .. }
+        ));
+    }
+
+    /// Owner's stand config shape (23.12): classic params + AWG 2.0
+    /// extensions. Secret values are stubs — shape only.
+    #[test]
+    fn amneziawg_2_0_full_shape_parses() {
+        let lines = conf_lines(&[
+            ("Address", "10.8.1.9/32"),
+            ("DNS", "179.198.50.176, 8.8.8.8"),
+            ("Jc", "5"),
+            ("Jmin", "10"),
+            ("Jmax", "50"),
+            ("S1", "12"),
+            ("S2", "12"),
+            ("S3", "12"),
+            ("S4", "12"),
+            ("H1", "1"),
+            ("H2", "2"),
+            ("H3", "3"),
+            ("H4", "4"),
+            (
+                "I1",
+                "<r 2><b 858000010001000000000669636c6f756403636f6d0000010001c00c000100010000105a00044d583737>",
+            ),
+            (
+                "HeaderProtectionKey",
+                "lZ7BufdcnB2986TB8nkyiWIjjzNdEv3/8WGlvABHuQ0=",
+            ),
+            ("RekeyAfterTime", "100-120"),
+            ("RekeyTimeout", "3-7"),
+            ("RejectAfterTime", "150-180"),
+            ("KeepaliveTimeout", "5-15"),
+            ("MaxHandshakeAttempts", "15-20"),
+            ("RandomTrailers", "on"),
+            ("DisableCookies", "on"),
+        ]);
+        let p = parse_amneziawg_params(&lines).expect("owner config shape must parse");
+        assert_eq!(p.jc, 5);
+        let expected_hpk = B64
+            .decode("lZ7BufdcnB2986TB8nkyiWIjjzNdEv3/8WGlvABHuQ0=")
+            .expect("stub b64");
+        assert_eq!(
+            p.header_protection_key.as_ref().map(|k| k.as_slice()),
+            Some(expected_hpk.as_slice())
+        );
+        assert!(p.random_trailers && p.disable_cookies);
+        assert_eq!(p.rekey_after_time, Some((100, 120)));
+        assert_eq!(p.max_handshake_attempts, Some((15, 20)));
+        assert_eq!(p.chains.len(), 1);
+        assert_eq!(p.chains[0].0, "I1");
+        assert!(matches!(p.chains[0].1[0], ObfChainSegment::RandomBytes(2)));
+        assert!(matches!(p.chains[0].1[1], ObfChainSegment::LiteralBytes(_)));
+    }
+
+    #[test]
+    fn hpk_without_padding_rejected() {
+        let lines = conf_lines(&[
+            ("S1", "8"),
+            (
+                "HeaderProtectionKey",
+                "lZ7BufdcnB2986TB8nkyiWIjjzNdEv3/8WGlvABHuQ0=",
+            ),
+        ]);
+        let err = parse_amneziawg_params(&lines).expect_err("S<12 with HPK must fail");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::HpkNeedsPadding { field: "1", got: 8 }
+        ));
+    }
+
+    #[test]
+    fn hpk_bad_length_rejected() {
+        let lines = conf_lines(&[("HeaderProtectionKey", "aGVsbG8=")]); // 5 bytes
+        let err = parse_amneziawg_params(&lines).expect_err("short HPK must fail");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::BadLength {
+                field: "HeaderProtectionKey",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn bad_range_and_onoff_rejected() {
+        let err = parse_amneziawg_params(&conf_lines(&[("RekeyAfterTime", "120-100")]))
+            .expect_err("inverted range must fail");
+        assert!(matches!(err, WireGuardConfigError::BadRange { .. }));
+        let err = parse_amneziawg_params(&conf_lines(&[("RandomTrailers", "yes")]))
+            .expect_err("non on/off must fail");
+        assert!(matches!(err, WireGuardConfigError::BadOnOff { .. }));
+    }
+
+    #[test]
+    fn unsupported_chain_tag_rejected() {
+        let err = parse_amneziawg_params(&conf_lines(&[("I1", "<x 5>")]))
+            .expect_err("unknown chain tag must fail");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::UnsupportedObfTag { field: "I1", .. }
+        ));
     }
 
     #[test]
