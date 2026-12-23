@@ -115,6 +115,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-reload"
+version = "0.1.0"
+dependencies = [
+ "blake2",
+ "digest 0.10.7",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "aeris-routing"
 version = "0.1.0"
 dependencies = [
