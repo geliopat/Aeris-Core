@@ -1,0 +1,868 @@
+//! VMess node dispatch slice (PROTO-02, stage 6, P1 slice A).
+//!
+//! Wires the proven [`aeris_vmess`] codec/session crate into the connect
+//! layer: `VmessNodeSpec` (fail-closed field parsing from one decoded
+//! `proxies[]` JSON value) → DNS resolve → [`aeris_transport`] TCP → rustls
+//! TLS upgrade → VMess handshake → typed session (TCP stream / UDP datagram /
+//! packet-addr / XUDP-Mux).
+//!
+//! # Transport surface (slice A)
+//!
+//! Proven and served here: **TCP + TLS** (the `connect_node` pattern, mirrored
+//! function-by-function) with all four VMess session commands. Fail-closed on
+//! everything else:
+//!
+//! * `network` other than `tcp` (ws/http/h2/grpc/mkcp/mekya/gun) —
+//!   [`ConnectError::Unsupported`]; Mihomo transport parity is the P2 queue
+//!   (PARITY §8), the gap is Aeris-level and identical across protocols.
+//! * `tls: false` (plaintext) — [`ConnectError::Unsupported`], mirroring the
+//!   VLESS slice precedent (TLS is mandatory on this surface).
+//! * `reality-opts` on a VMess node — [`ConnectError::Unsupported`]: clean
+//!   composition needs an `aeris-reality` API extension (handshake → stream
+//!   adapter handoff for long-lived sessions); scheduled follow-up within P1
+//!   (PARITY §9), never a silent downgrade.
+//! * VMess over XHTTP — Xray-only combination (Mihomo has no xhttp VMess
+//!   network); P2 transport-parity queue.
+//!
+//! # User-id resolution (reference parity)
+//!
+//! sing-vmess (the Mihomo VMess backend) resolves the node `uuid` exactly
+//! like this (client.go L37-40 + gofrs/uuid v5.4.0, the version the Mihomo
+//! baseline resolves): try a strict text parse (32-hex / canonical 36 /
+//! `{…}` braces / `urn:uuid:` forms — gofrs acceptance), and on any parse
+//! failure derive `UUIDv5(namespace = Nil, name = user id)` (SHA-1 of the 16
+//! zero bytes ‖ UTF-8 name, first 16 bytes, version-5 + RFC 4122 variant
+//! bits). Xray's `uuid.ParseString` derives identically for its 1..30-char
+//! short-string path (cross-checked byte-for-byte against gofrs in the module
+//! tests). The derivation runs on the D-30 backend (aws-lc-rs SHA-1) — no new
+//! dependency node.
+//!
+//! # Secret hygiene
+//!
+//! The user id and the derived command key are secret material: they are
+//! parsed and used but never logged and never included in error diagnostics
+//! (AGENTS §2, SPECIFICATION §7; only field paths appear in errors).
+
+use std::sync::Arc;
+
+use aeris_transport::Transport;
+use rustls::ClientConfig;
+
+use crate::{ConnectError, TargetSpec};
+
+// ---------------------------------------------------------------------------
+// Session type aliases over the TLS transport stream
+// ---------------------------------------------------------------------------
+
+/// TLS-upgraded transport stream that VMess sessions run over.
+pub type VmessTlsStream = tokio_rustls::client::TlsStream<aeris_transport::TcpStreamHandle>;
+
+/// TCP stream session (VMess command 1).
+pub type VmessTcpSession = aeris_vmess::VmessTcpSession<VmessTlsStream, aeris_vmess::OsRng>;
+/// UDP datagram session (VMess command 2).
+pub type VmessUdpSession = aeris_vmess::VmessUdpSession<VmessTlsStream, aeris_vmess::OsRng>;
+/// packet-addr session (command 2 + magic header destination, per-datagram
+/// address framing).
+pub type VmessPacketAddrSession =
+    aeris_vmess::VmessPacketAddrSession<VmessTlsStream, aeris_vmess::OsRng>;
+/// XUDP/Mux session (VMess command 3).
+pub type VmessXudpSession = aeris_vmess::VmessXudpSession<VmessTlsStream, aeris_vmess::OsRng>;
+
+// ---------------------------------------------------------------------------
+// Node spec
+// ---------------------------------------------------------------------------
+
+/// A typed description of one VMess proxy node, sufficient to establish a
+/// session. Built from validated config by the caller; this layer does not
+/// re-validate the config schema (that is `aeris-config`'s job) but re-checks
+/// field shapes fail-closed (defence in depth, `NodeSpec` precedent).
+#[derive(Clone, Debug)]
+pub struct VmessNodeSpec {
+    /// Resolved 16-byte user id (parsed or UUIDv5-derived). Secret; never
+    /// surfaced in diagnostics.
+    pub uuid: [u8; 16],
+    /// Node server host: an IPv4/IPv6 literal or a domain resolved at connect.
+    pub server: String,
+    /// Node server port (TLS port for the TCP transport).
+    pub port: u16,
+    /// TLS SNI / certificate-verification name. `None` defaults to
+    /// [`Self::server`].
+    pub server_name: Option<String>,
+    /// Legacy alter-id (`alterId`; Mihomo camelCase field). `0` selects the
+    /// AEAD handshake; `> 0` the legacy CFB handshake (reference: sing-vmess
+    /// branches on `alterId > 0`).
+    pub alter_id: u32,
+    /// Resolved security byte (1 legacy / 3 AES-128-GCM / 4 ChaCha20-Poly1305
+    /// / 5 none) from the `cipher` string.
+    pub security: u8,
+    /// `global-padding` request option.
+    pub global_padding: bool,
+    /// `authenticated-length` request option.
+    pub authenticated_length: bool,
+    /// `udp`: the node accepts UDP associations.
+    pub udp: bool,
+    /// `xudp`: UDP associations ride the Mux/XUDP session (command 3).
+    pub xudp: bool,
+    /// `packet-addr`: UDP associations carry per-datagram address framing
+    /// (magic header destination). Suppressed when `xudp` is set (reference
+    /// precedence: `if option.XUDP { option.PacketAddr = false }`).
+    pub packet_addr: bool,
+    /// Destination requested through the proxy.
+    pub target: TargetSpec,
+}
+
+impl VmessNodeSpec {
+    /// Build a [`VmessNodeSpec`] from one already-decoded `proxies[]` JSON
+    /// value (as exposed by `aeris-config::ConfigDocument::proxies`). The
+    /// destination `target` is supplied by the caller — routing is a separate
+    /// concern from node identity.
+    ///
+    /// Fail-closed on this slice's scope (see the module docs): only
+    /// VMess-over-TCP with TLS is served; a non-`tcp` network, `tls: false`,
+    /// `reality-opts`, an unknown `cipher`/`packet-encoding` value, a missing
+    /// `uuid`/`cipher`, or a malformed field is rejected rather than silently
+    /// downgraded.
+    pub fn from_proxy_json(
+        value: &serde_json::Value,
+        target: TargetSpec,
+    ) -> Result<Self, ConnectError> {
+        let obj = value
+            .as_object()
+            .ok_or(ConnectError::MissingField("proxies[]"))?;
+
+        // User id: required non-empty string; resolved to the 16-byte key
+        // material input (parse or UUIDv5 derivation — reference semantics).
+        let uuid_raw = obj
+            .get("uuid")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(ConnectError::MissingField("proxies[].uuid"))?;
+        if uuid_raw.is_empty() {
+            return Err(ConnectError::InvalidField("proxies[].uuid"));
+        }
+        let uuid = resolve_vmess_uuid(uuid_raw);
+
+        // Server identity (re-checked here; aeris-config validated the shape).
+        let server = obj
+            .get("server")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(ConnectError::MissingField("proxies[].server"))?;
+        let port = obj
+            .get("port")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or(ConnectError::InvalidField("proxies[].port"))?;
+
+        // Network: only `tcp` has a proven connect path on this slice; the
+        // rest of the Mihomo network set is the P2 transport-parity queue.
+        let network = obj
+            .get("network")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("tcp");
+        if network != "tcp" {
+            return Err(ConnectError::Unsupported("network"));
+        }
+
+        // TLS: mandatory on this surface (plaintext fails closed, VLESS
+        // precedent). REALITY composition is a scheduled follow-up, not a
+        // silent passthrough.
+        match obj.get("tls").and_then(serde_json::Value::as_bool) {
+            Some(true) => {}
+            Some(false) => return Err(ConnectError::Unsupported("tls (plaintext)")),
+            None => return Err(ConnectError::MissingField("proxies[].tls")),
+        }
+        if obj.get("reality-opts").is_some() {
+            return Err(ConnectError::Unsupported("reality-opts (vmess)"));
+        }
+
+        // Cipher: required (Mihomo passes the raw string to sing-vmess, which
+        // rejects unknown values); case-insensitive per the reference
+        // (`strings.ToLower` before `NewClient`).
+        let cipher = obj
+            .get("cipher")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(ConnectError::MissingField("proxies[].cipher"))?;
+        let security = security_from_cipher(cipher)?;
+
+        // Legacy alter-id: optional, default 0. Go `int` semantics; negative
+        // and out-of-range values fail closed (the reference would produce a
+        // broken wire: legacy security byte with a non-legacy handshake).
+        let alter_id = match obj.get("alterId") {
+            None | Some(serde_json::Value::Null) => 0,
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .ok_or(ConnectError::InvalidField("proxies[].alterId"))?;
+                u32::try_from(n).map_err(|_| ConnectError::InvalidField("proxies[].alterId"))?
+            }
+        };
+
+        // Request-option booleans (absent/null → false, strict bool type).
+        let global_padding = bool_field(obj, "global-padding", "proxies[].global-padding")?;
+        let authenticated_length = bool_field(
+            obj,
+            "authenticated-length",
+            "proxies[].authenticated-length",
+        )?;
+        let udp = bool_field(obj, "udp", "proxies[].udp")?;
+        let mut xudp = bool_field(obj, "xudp", "proxies[].xudp")?;
+        let mut packet_addr = bool_field(obj, "packet-addr", "proxies[].packet-addr")?;
+
+        // `packet-encoding` sugar (reference NewVmess): "packetaddr"/"packet"
+        // → packet-addr, "xudp" → XUDP; empty is absent. Unknown values fail
+        // closed (the reference ignores them silently — Aeris rejects rather
+        // than downgrades, client-fingerprint precedent).
+        if let Some(encoding) = obj
+            .get("packet-encoding")
+            .and_then(serde_json::Value::as_str)
+        {
+            match encoding {
+                "" => {}
+                "packetaddr" | "packet" => packet_addr = true,
+                "xudp" => xudp = true,
+                _ => return Err(ConnectError::Unsupported("packet-encoding")),
+            }
+        }
+        // XUDP precedence (reference: `if option.XUDP { option.PacketAddr = false }`).
+        if xudp {
+            packet_addr = false;
+        }
+
+        let server_name = obj
+            .get("servername")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        Ok(Self {
+            uuid,
+            server: server.to_owned(),
+            port,
+            server_name,
+            alter_id,
+            security,
+            global_padding,
+            authenticated_length,
+            udp,
+            xudp,
+            packet_addr,
+            target,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// User-id resolution (gofrs/uuid v5 parity + UUIDv5 fallback)
+// ---------------------------------------------------------------------------
+
+/// One hex digit, both cases (gofrs `fromHexChar` parity).
+fn from_hex_char(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strict gofrs/uuid v5.4.0 text acceptance (the Mihomo-resolved version):
+/// 32-hex, canonical 36 (dashes at 8/13/18/23), `{…}`-braced 32/36, and
+/// `urn:uuid:`-prefixed 32/36. Any other shape (or an invalid hex digit
+/// inside a correct-length form) is `None` — the caller derives UUIDv5.
+fn parse_uuid_form(s: &str) -> Option<[u8; 16]> {
+    let b = s.as_bytes();
+    let core: &[u8] = match b.len() {
+        32 | 36 => b,
+        34 | 38 if b[0] == b'{' && b[b.len() - 1] == b'}' => &b[1..b.len() - 1],
+        41 | 45 if &b[..9] == b"urn:uuid:" => &b[9..],
+        _ => return None,
+    };
+    let mut out = [0u8; 16];
+    if core.len() == 36 {
+        if core[8] != b'-' || core[13] != b'-' || core[18] != b'-' || core[23] != b'-' {
+            return None;
+        }
+        // gofrs hex positions for the canonical form.
+        const POSITIONS: [usize; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
+        for (i, &x) in POSITIONS.iter().enumerate() {
+            out[i] = from_hex_char(core[x])? << 4 | from_hex_char(core[x + 1])?;
+        }
+    } else {
+        for i in 0..16 {
+            out[i] = from_hex_char(core[i * 2])? << 4 | from_hex_char(core[i * 2 + 1])?;
+        }
+    }
+    Some(out)
+}
+
+/// `UUIDv5(namespace = Nil, name)`: SHA-1 of the 16 zero bytes ‖ UTF-8 name,
+/// first 16 bytes, version-5 and RFC 4122 variant bits set (gofrs
+/// `NewV5(uuid.Nil, name)` / Xray `ParseString` short-string path parity).
+/// SHA-1 runs on the D-30 backend (aws-lc-rs), already in the lock graph.
+fn uuid_v5_nil(name: &str) -> [u8; 16] {
+    let mut input = Vec::with_capacity(16 + name.len());
+    input.extend_from_slice(&[0u8; 16]); // Nil namespace
+    input.extend_from_slice(name.as_bytes());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, &input);
+    let mut u = [0u8; 16];
+    u.copy_from_slice(&digest.as_ref()[..16]);
+    u[6] = (u[6] & 0x0f) | 0x50; // version 5
+    u[8] = (u[8] & 0x3f) | 0x80; // RFC 4122/9562 variant
+    u
+}
+
+/// Resolve a VMess user id string to the 16 bytes the key derivation chain
+/// consumes (reference: sing-vmess client.go — parse, else UUIDv5(Nil)).
+fn resolve_vmess_uuid(s: &str) -> [u8; 16] {
+    parse_uuid_form(s).unwrap_or_else(|| uuid_v5_nil(s))
+}
+
+// ---------------------------------------------------------------------------
+// Cipher mapping (sing-vmess NewClient security strings)
+// ---------------------------------------------------------------------------
+
+/// Map the Mihomo `cipher` string to the resolved VMess security byte
+/// (sing-vmess `NewClient` acceptance set, case-insensitive per the Mihomo
+/// `strings.ToLower`): auto → reference auto (AES-128-GCM on x64/arm64),
+/// none/zero → 5, aes-128-cfb → 1 (legacy), aes-128-gcm → 3,
+/// chacha20-poly1305 → 4. Anything else fails closed.
+fn security_from_cipher(cipher: &str) -> Result<u8, ConnectError> {
+    match cipher.to_ascii_lowercase().as_str() {
+        "auto" => Ok(aeris_vmess::auto_security()),
+        "none" | "zero" => Ok(5),
+        "aes-128-cfb" => Ok(1),
+        "aes-128-gcm" => Ok(3),
+        "chacha20-poly1305" => Ok(4),
+        _ => Err(ConnectError::InvalidField("proxies[].cipher")),
+    }
+}
+
+/// Strict bool field: absent/null → false; present must be a JSON bool
+/// (defence in depth over the aeris-config shape check).
+fn bool_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &'static str,
+) -> Result<bool, ConnectError> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(ConnectError::InvalidField(path)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connect paths (TCP transport + TLS; mirrors the connect_node pattern)
+// ---------------------------------------------------------------------------
+
+/// Represent the target host as a VMess wire address (the `aeris-vless`
+/// counterpart typed for the VMess codec; domain validation per the codec).
+fn vmess_target_address(host: &str) -> Result<aeris_vmess::Address, ConnectError> {
+    if let Ok(ipv4) = host.parse::<std::net::Ipv4Addr>() {
+        return Ok(aeris_vmess::Address::V4(ipv4.octets()));
+    }
+    if let Ok(ipv6) = host.parse::<std::net::Ipv6Addr>() {
+        return Ok(aeris_vmess::Address::V6(ipv6.octets()));
+    }
+    // Domain: the codec validates the character set/length on encode; reject
+    // empty here for a clear connect-time error.
+    if host.is_empty() {
+        return Err(ConnectError::InvalidTarget);
+    }
+    aeris_vmess::Address::domain(host).map_err(|_| ConnectError::InvalidTarget)
+}
+
+/// Resolve the node server, connect over the transport (dual-stack, address
+/// by address) and upgrade to TLS. A protocol failure on a reachable address
+/// is authoritative (no cross-family retry), matching `connect_node`.
+async fn dial_tls_stream(
+    spec: &VmessNodeSpec,
+    transport: &Transport,
+    tls: &Arc<ClientConfig>,
+) -> Result<VmessTlsStream, ConnectError> {
+    let addrs = crate::resolve_server(&spec.server, spec.port).await?;
+    let mut last_err: Option<ConnectError> = None;
+    for addr in addrs {
+        let stream = match transport.connect_tcp(addr).await {
+            Ok(conn) => conn.into_stream(),
+            Err(err) => {
+                last_err = Some(ConnectError::Transport(err));
+                continue;
+            }
+        };
+        let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
+        let domain = crate::server_name_for(&spec.server, spec.server_name.as_deref())?;
+        return connector
+            .connect(domain, stream)
+            .await
+            .map_err(ConnectError::Tls);
+    }
+    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+}
+
+/// Build the resolved VMess client (keys + handshake parameters).
+fn vmess_client(spec: &VmessNodeSpec) -> Result<aeris_vmess::VmessClient, ConnectError> {
+    aeris_vmess::VmessClient::new(
+        &spec.uuid,
+        spec.alter_id,
+        spec.security,
+        spec.global_padding,
+        spec.authenticated_length,
+    )
+    .map_err(ConnectError::Vmess)
+}
+
+/// Establish a VMess TCP stream session (command 1) to `spec` using
+/// `transport` and the caller-supplied TLS configuration `tls`.
+///
+/// Flow: target address → resolve → transport TCP connect → TLS upgrade →
+/// VMess handshake. The session owns the upgraded stream; the caller reads
+/// and writes the target's bytes through it.
+pub async fn connect_vmess(
+    spec: &VmessNodeSpec,
+    transport: &Transport,
+    tls: Arc<ClientConfig>,
+) -> Result<VmessTcpSession, ConnectError> {
+    let address = vmess_target_address(&spec.target.host)?;
+    let stream = dial_tls_stream(spec, transport, &tls).await?;
+    let mut rng = aeris_vmess::OsRng;
+    let material =
+        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+    vmess_client(spec)?
+        .connect_tcp(stream, spec.target.port, &address, &material, rng)
+        .await
+        .map_err(ConnectError::Vmess)
+}
+
+/// Establish a VMess UDP datagram session (command 2): one body chunk per
+/// datagram. Requires the node's `udp` flag (reference: `ResolveUDP` rejects
+/// associations on nodes without UDP).
+pub async fn connect_vmess_udp(
+    spec: &VmessNodeSpec,
+    transport: &Transport,
+    tls: Arc<ClientConfig>,
+) -> Result<VmessUdpSession, ConnectError> {
+    if !spec.udp {
+        return Err(ConnectError::Unsupported(
+            "UDP association requires udp: true",
+        ));
+    }
+    let address = vmess_target_address(&spec.target.host)?;
+    let stream = dial_tls_stream(spec, transport, &tls).await?;
+    let mut rng = aeris_vmess::OsRng;
+    let material =
+        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+    vmess_client(spec)?
+        .connect_udp(stream, spec.target.port, &address, &material, rng)
+        .await
+        .map_err(ConnectError::Vmess)
+}
+
+/// Establish a VMess packet-addr session (command 2 + magic header
+/// destination): each datagram carries its own address framing inside the
+/// body (reference: `packetaddr.NewBindConn`). Requires the node's `udp`
+/// flag.
+pub async fn connect_vmess_packet_addr(
+    spec: &VmessNodeSpec,
+    transport: &Transport,
+    tls: Arc<ClientConfig>,
+) -> Result<VmessPacketAddrSession, ConnectError> {
+    if !spec.udp {
+        return Err(ConnectError::Unsupported(
+            "packet-addr association requires udp: true",
+        ));
+    }
+    let stream = dial_tls_stream(spec, transport, &tls).await?;
+    let mut rng = aeris_vmess::OsRng;
+    let material =
+        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+    vmess_client(spec)?
+        .connect_packet_addr(stream, &material, rng)
+        .await
+        .map_err(ConnectError::Vmess)
+}
+
+/// Establish a VMess XUDP/Mux session (command 3). `global_id`: 8 bytes from
+/// the association's source address (reference: `utils.GlobalID`); all-zero
+/// omits the field from the first frame. Requires the node's `udp` and
+/// `xudp` flags.
+pub async fn connect_vmess_xudp(
+    spec: &VmessNodeSpec,
+    transport: &Transport,
+    tls: Arc<ClientConfig>,
+    global_id: &[u8; 8],
+) -> Result<VmessXudpSession, ConnectError> {
+    if !spec.udp {
+        return Err(ConnectError::Unsupported(
+            "XUDP association requires udp: true",
+        ));
+    }
+    if !spec.xudp {
+        return Err(ConnectError::Unsupported("XUDP requires xudp: true"));
+    }
+    let stream = dial_tls_stream(spec, transport, &tls).await?;
+    let mut rng = aeris_vmess::OsRng;
+    let material =
+        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+    vmess_client(spec)?
+        .connect_xudp(stream, global_id, &material, rng)
+        .await
+        .map_err(ConnectError::Vmess)
+}
+
+// ---------------------------------------------------------------------------
+// Tests (oracle-derived vectors; no network required)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn target() -> TargetSpec {
+        TargetSpec {
+            host: "127.0.0.1".to_owned(),
+            port: 80,
+        }
+    }
+
+    fn vmess_json(extra: serde_json::Value) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        map.insert("uuid".into(), json!("39a2164f-30e5-4a03-8dcd-2a2d28f4b3a1"));
+        map.insert("server".into(), json!("node.example"));
+        map.insert("port".into(), json!(443));
+        map.insert("tls".into(), json!(true));
+        map.insert("cipher".into(), json!("auto"));
+        if let serde_json::Value::Object(extra_map) = extra {
+            for (k, v) in extra_map {
+                map.insert(k, v);
+            }
+        }
+        serde_json::Value::Object(map)
+    }
+
+    // -- UUID resolution: gofrs/uuid v5.4.0 ground-truth vectors ------------
+    // Generated by the Go oracle (gofrs/uuid v5.4.0 — the exact version the
+    // Mihomo baseline resolves) and cross-checked against the Xray
+    // `uuid.ParseString` short-string construction (identical SHA-1 derivation
+    // for 1..30-char inputs).
+
+    const UUID_VECTORS: &[(&str, &str, &str)] = &[
+        // (input, expected 16-byte hex, reference path)
+        (
+            "39a2164f-30e5-4a03-8dcd-2a2d28f4b3a1",
+            "39a2164f30e54a038dcd2a2d28f4b3a1",
+            "parse",
+        ),
+        (
+            "11223344-5566-7788-9900-aabbccddeeff",
+            "11223344556677889900aabbccddeeff",
+            "parse",
+        ),
+        (
+            "39a2164f30e54a038dcd2a2d28f4b3a1",
+            "39a2164f30e54a038dcd2a2d28f4b3a1",
+            "parse",
+        ),
+        (
+            "{39a2164f-30e5-4a03-8dcd-2a2d28f4b3a1}",
+            "39a2164f30e54a038dcd2a2d28f4b3a1",
+            "parse",
+        ),
+        (
+            "{39a2164f30e54a038dcd2a2d28f4b3a1}",
+            "39a2164f30e54a038dcd2a2d28f4b3a1",
+            "parse",
+        ),
+        (
+            "urn:uuid:39a2164f-30e5-4a03-8dcd-2a2d28f4b3a1",
+            "39a2164f30e54a038dcd2a2d28f4b3a1",
+            "parse",
+        ),
+        (
+            "urn:uuid:39a2164f30e54a038dcd2a2d28f4b3a1",
+            "39a2164f30e54a038dcd2a2d28f4b3a1",
+            "parse",
+        ),
+        (
+            "39A2164F-30E5-4A03-8DCD-2A2D28F4B3A1",
+            "39a2164f30e54a038dcd2a2d28f4b3a1",
+            "parse",
+        ),
+        (
+            "my-secret-id",
+            "a1213b1db4105d14b92ac11b053baefd",
+            "v5-fallback",
+        ),
+        ("a", "35b65f33a6795e76af3c273ea349ede4", "v5-fallback"),
+        ("abc123", "b6a45dd621b353139df97328adc949f8", "v5-fallback"),
+        (
+            "password",
+            "750db9b2386a5d2fa2ea64504781c566",
+            "v5-fallback",
+        ),
+        ("x", "f3e951bba80b5e6ca038a56ee0caa25d", "v5-fallback"),
+        // 31 chars: gofrs rejects the length → v5 derivation (Xray errors on
+        // this length; the vector records the Mihomo reference behaviour).
+        (
+            "39a2164f-30e5-4a03-8dcd-2a2d28f4b3a",
+            "6cf80288aab9504680e2fdd997e562c7",
+            "v5-fallback",
+        ),
+        (
+            "this-is-a-very-long-vmess-user-id-string-exceeding-36-chars",
+            "14ae921b5d445d9a90e3399e08a2adc4",
+            "v5-fallback",
+        ),
+        // Invalid hex digit inside a correct-length form → v5 derivation.
+        (
+            "39a2164f-30e5-4a03-8dcd-2a2d28f4b3a!",
+            "4d68858f625559949b9af2252ac61bde",
+            "v5-fallback",
+        ),
+        // Dashes outside the canonical positions → v5 derivation.
+        (
+            "39a2164f3-0e5-4a03-8dcd-2a2d28f4b3a1",
+            "a5e11f6c430c56cd9310c0d3ab1df0fa",
+            "v5-fallback",
+        ),
+    ];
+
+    fn hex_bytes(s: &str) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let b = s.as_bytes();
+        for i in 0..16 {
+            let hi = (b[i * 2] as char).to_digit(16).expect("hex") as u8;
+            let lo = (b[i * 2 + 1] as char).to_digit(16).expect("hex") as u8;
+            out[i] = hi << 4 | lo;
+        }
+        out
+    }
+
+    #[test]
+    fn uuid_resolution_matches_reference_vectors() {
+        for (input, expected_hex, path) in UUID_VECTORS {
+            let got = resolve_vmess_uuid(input);
+            assert_eq!(
+                got,
+                hex_bytes(expected_hex),
+                "uuid resolution diverged for {input:?} (reference path: {path})"
+            );
+        }
+    }
+
+    #[test]
+    fn uuid_v5_sets_version_and_variant_bits() {
+        // RFC 4122 bit layout on derived values (gofrs SetVersion/SetVariant).
+        for (input, _, _) in UUID_VECTORS.iter().filter(|(_, _, p)| *p == "v5-fallback") {
+            let u = resolve_vmess_uuid(input);
+            assert_eq!(u[6] & 0xf0, 0x50, "version nibble for {input:?}");
+            assert_eq!(u[8] & 0xc0, 0x80, "variant bits for {input:?}");
+        }
+    }
+
+    #[test]
+    fn parse_forms_accept_only_reference_shapes() {
+        // Correct shapes parse; near-misses fall through to derivation.
+        assert!(parse_uuid_form("39a2164f30e54a038dcd2a2d28f4b3a1").is_some());
+        assert!(parse_uuid_form("39a2164f-30e5-4a03-8dcd-2a2d28f4b3a1").is_some());
+        // 31 chars is gofrs-rejected (length gate).
+        assert!(parse_uuid_form("39a2164f-30e5-4a03-8dcd-2a2d28f4b3a").is_none());
+        // Brace/urn forms with wrong inner length are rejected.
+        assert!(parse_uuid_form("{39a2164f-30e5-4a03-8dcd-2a2d28f4b3a}").is_none());
+        assert!(parse_uuid_form("urn:uuid:39a2164f").is_none());
+        // Invalid hex digit inside a correct-length form.
+        assert!(parse_uuid_form("39a2164f-30e5-4a03-8dcd-2a2d28f4b3a!").is_none());
+    }
+
+    // -- Cipher mapping ------------------------------------------------------
+
+    #[test]
+    fn cipher_mapping_matches_sing_vmess_acceptance() {
+        // auto resolves per the reference platform mapping (x64 → GCM).
+        assert_eq!(
+            security_from_cipher("auto").unwrap(),
+            aeris_vmess::auto_security()
+        );
+        assert_eq!(security_from_cipher("none").unwrap(), 5);
+        assert_eq!(security_from_cipher("zero").unwrap(), 5);
+        assert_eq!(security_from_cipher("aes-128-cfb").unwrap(), 1);
+        assert_eq!(security_from_cipher("aes-128-gcm").unwrap(), 3);
+        assert_eq!(security_from_cipher("chacha20-poly1305").unwrap(), 4);
+        // Case-insensitivity (Mihomo lowercases before NewClient).
+        assert_eq!(security_from_cipher("AES-128-GCM").unwrap(), 3);
+        assert_eq!(
+            security_from_cipher("Auto").unwrap(),
+            aeris_vmess::auto_security()
+        );
+        // Unknown values fail closed.
+        assert!(matches!(
+            security_from_cipher("aes-256-gcm"),
+            Err(ConnectError::InvalidField("proxies[].cipher"))
+        ));
+        assert!(security_from_cipher("").is_err());
+    }
+
+    // -- from_proxy_json ------------------------------------------------------
+
+    #[test]
+    fn maps_minimal_vmess_tcp_tls() {
+        let spec = VmessNodeSpec::from_proxy_json(&vmess_json(json!({})), target()).expect("ok");
+        assert_eq!(spec.uuid, hex_bytes("39a2164f30e54a038dcd2a2d28f4b3a1"));
+        assert_eq!(spec.server, "node.example");
+        assert_eq!(spec.port, 443);
+        assert_eq!(spec.security, aeris_vmess::auto_security());
+        assert_eq!(spec.alter_id, 0);
+        assert!(!spec.udp && !spec.xudp && !spec.packet_addr);
+        assert!(!spec.global_padding && !spec.authenticated_length);
+        assert_eq!(spec.server_name, None);
+    }
+
+    #[test]
+    fn maps_full_option_set() {
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "alterId": 2,
+                "cipher": "chacha20-poly1305",
+                "udp": true,
+                "xudp": true,
+                "packet-addr": true,
+                "global-padding": true,
+                "authenticated-length": true,
+                "servername": "sni.example"
+            })),
+            target(),
+        )
+        .expect("ok");
+        assert_eq!(spec.alter_id, 2);
+        assert_eq!(spec.security, 4);
+        assert!(spec.udp);
+        // XUDP precedence over packet-addr (reference NewVmess).
+        assert!(spec.xudp);
+        assert!(!spec.packet_addr);
+        assert!(spec.global_padding && spec.authenticated_length);
+        assert_eq!(spec.server_name.as_deref(), Some("sni.example"));
+    }
+
+    #[test]
+    fn packet_encoding_sugar() {
+        let pa = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "packet-encoding": "packetaddr" })),
+            target(),
+        )
+        .expect("ok");
+        assert!(pa.packet_addr);
+        let p2 = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "packet-encoding": "packet" })),
+            target(),
+        )
+        .expect("ok");
+        assert!(p2.packet_addr);
+        let xu = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "packet-encoding": "xudp" })),
+            target(),
+        )
+        .expect("ok");
+        assert!(xu.xudp);
+        // Empty string is absent (reference switch has no empty case).
+        let empty =
+            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "packet-encoding": "" })), target())
+                .expect("ok");
+        assert!(!empty.xudp && !empty.packet_addr);
+        // Unknown value fails closed (reference ignores silently; Aeris
+        // rejects — documented deviation toward strictness).
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(
+                &vmess_json(json!({ "packet-encoding": "weird" })),
+                target(),
+            ),
+            Err(ConnectError::Unsupported("packet-encoding"))
+        ));
+    }
+
+    #[test]
+    fn non_canonical_uuid_resolves_without_error() {
+        // The reference derives UUIDv5 for arbitrary strings; Aeris mirrors
+        // that (documented in the module docs) instead of failing closed.
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "uuid": "my-secret-id" })),
+            target(),
+        )
+        .expect("ok");
+        assert_eq!(spec.uuid, hex_bytes("a1213b1db4105d14b92ac11b053baefd"));
+    }
+
+    #[test]
+    fn fail_closed_on_missing_and_malformed_fields() {
+        // Missing required fields.
+        let no_uuid = json!({ "server": "n", "port": 1, "tls": true, "cipher": "auto" });
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(&no_uuid, target()),
+            Err(ConnectError::MissingField("proxies[].uuid"))
+        ));
+        let no_cipher = vmess_json(json!({}));
+        let no_cipher = {
+            let mut map = no_cipher.as_object().expect("obj").clone();
+            map.remove("cipher");
+            serde_json::Value::Object(map)
+        };
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(&no_cipher, target()),
+            Err(ConnectError::MissingField("proxies[].cipher"))
+        ));
+        // Empty uuid.
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "uuid": "" })), target()),
+            Err(ConnectError::InvalidField("proxies[].uuid"))
+        ));
+        // Unsupported network / plaintext TLS / reality-opts.
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "network": "ws" })), target()),
+            Err(ConnectError::Unsupported("network"))
+        ));
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "tls": false })), target()),
+            Err(ConnectError::Unsupported("tls (plaintext)"))
+        ));
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(
+                &vmess_json(json!({ "reality-opts": { "public-key": "x" } })),
+                target(),
+            ),
+            Err(ConnectError::Unsupported("reality-opts (vmess)"))
+        ));
+        // Unknown cipher.
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "cipher": "rc4" })), target()),
+            Err(ConnectError::InvalidField("proxies[].cipher"))
+        ));
+        // Negative / floating alterId.
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "alterId": -1 })), target()),
+            Err(ConnectError::InvalidField("proxies[].alterId"))
+        ));
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "alterId": 1.5 })), target()),
+            Err(ConnectError::InvalidField("proxies[].alterId"))
+        ));
+        // Non-bool option field.
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "udp": "yes" })), target()),
+            Err(ConnectError::InvalidField("proxies[].udp"))
+        ));
+    }
+
+    #[test]
+    fn diagnostics_never_carry_the_uuid() {
+        // Secret hygiene: error strings carry field paths only.
+        let err = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "cipher": "my-secret-cipher-value" })),
+            target(),
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            !text.contains("my-secret-cipher-value"),
+            "cipher leaked: {text}"
+        );
+        assert!(!text.contains("39a2164f"), "uuid leaked: {text}");
+    }
+}

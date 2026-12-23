@@ -235,6 +235,35 @@ pub(super) fn check_proxy(p: &Map<String, Value>, kind: &str) -> Result<(), Erro
         }
     }
 
+    if kind == "vmess" {
+        // Mihomo `vmess` options consumed by the connect dispatcher
+        // (aeris-connect::vmess). Shape checks only — the config layer stays
+        // permissive exactly like the other protocol kinds (a minimal vmess
+        // entry is accepted; `network` values are validated at connect time),
+        // and every value semantic is enforced fail-closed at connect time
+        // (uuid resolution incl. the UUIDv5 fallback, the cipher/packet-
+        // encoding acceptance sets, the alterId range — defence in depth,
+        // vless precedent).
+        //
+        // `uuid` is optional here (unlike VLESS, where the reference types it
+        // without `omitempty`): a present value must be a string; absence
+        // fails closed at connect time (MissingField).
+        optional_string_at(p, "uuid", "proxies[]")?;
+        // Mihomo spells the legacy alter-id `alterId` (Go `int`).
+        optional_int_at(p, "alterId", "proxies[]")?;
+        optional_string_at(p, "cipher", "proxies[]")?;
+        for field in [
+            "udp",
+            "xudp",
+            "packet-addr",
+            "global-padding",
+            "authenticated-length",
+        ] {
+            bool_field_at(p, field, &format!("proxies[].{field}"))?;
+        }
+        optional_string_at(p, "packet-encoding", "proxies[]")?;
+    }
+
     if kind == "wireguard" {
         // Mihomo `wireguard` options: private-key and public-key are the
         // X25519 credential pair (required strings; format validated by
@@ -605,6 +634,63 @@ mod tests {
         assert!(check(&null, "vless").is_err());
         // Other protocols are not required to carry `uuid` here.
         assert!(check(&base("vmess"), "vmess").is_ok());
+    }
+
+    #[test]
+    fn vmess_option_fields_are_shape_checked() {
+        // The minimal vmess entry is accepted: value semantics (uuid
+        // resolution, cipher/packet-encoding acceptance, alterId range) are
+        // the connect layer's job (aeris-connect::vmess, fail-closed).
+        assert!(check(&base("vmess"), "vmess").is_ok());
+        // uuid: absent/null passes this layer, present values must be strings.
+        assert!(matches!(
+            check(&with(&base("vmess"), "uuid", json!(123)), "vmess"),
+            Err(Error::Shape(path)) if path == "proxies[].uuid"
+        ));
+        assert!(check(&with(&base("vmess"), "uuid", json!("any-string")), "vmess").is_ok());
+        // Mihomo spells the legacy alter-id `alterId` (Go `int`).
+        assert!(check(&with(&base("vmess"), "alterId", json!(2)), "vmess").is_ok());
+        assert!(matches!(
+            check(&with(&base("vmess"), "alterId", json!("2")), "vmess"),
+            Err(Error::Shape(path)) if path == "proxies[].alterId"
+        ));
+        // cipher/packet-encoding: string shapes only.
+        assert!(check(&with(&base("vmess"), "cipher", json!("auto")), "vmess").is_ok());
+        assert!(check(&with(&base("vmess"), "cipher", json!(42)), "vmess").is_err());
+        assert!(
+            check(
+                &with(&base("vmess"), "packet-encoding", json!("xudp")),
+                "vmess"
+            )
+            .is_ok()
+        );
+        assert!(
+            check(
+                &with(&base("vmess"), "packet-encoding", json!(true)),
+                "vmess"
+            )
+            .is_err()
+        );
+        // Session option flags: strict booleans.
+        for field in [
+            "udp",
+            "xudp",
+            "packet-addr",
+            "global-padding",
+            "authenticated-length",
+        ] {
+            assert!(
+                check(&with(&base("vmess"), field, json!(true)), "vmess").is_ok(),
+                "{field}"
+            );
+            assert!(
+                check(&with(&base("vmess"), field, json!("yes")), "vmess").is_err(),
+                "{field}"
+            );
+        }
+        // VMess fields do not leak into other protocol checks.
+        assert!(check(&with(&base("ss"), "alterId", json!("x")), "ss").is_ok());
+        assert!(check(&with(&base("vless"), "udp", json!("yes")), "vless").is_ok());
     }
 
     #[test]

@@ -41,6 +41,20 @@ tokio = { version = "=1.54.1", default-features = false, features = ["io-util", 
 # aeris-wireguard crate (ring-free boringtun fork + AWG obfuscation layer,
 # owner-stand interop gate PASS 23.12). No new crypto.
 aeris-wireguard = { version = "=0.1.0", path = "../aeris-wireguard" }
+# VMess node dispatch (PROTO-02, stage 6, P1 slice A): the proven aeris-vmess
+# codec/session crate (oracle-verified against the sing-vmess reference). No
+# new crypto surface — the crate only wires the dispatcher.
+aeris-vmess = { version = "=0.1.0", path = "../aeris-vmess" }
+# TLS upgrade of the transport stream for the VMess dispatcher (same pin and
+# features as aeris-tls/aeris-vless/aeris-xhttp-transport; already in the
+# workspace lock graph — no new dependency node).
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+# SHA-1 one-shot digest for the VMess UUIDv5 derivation fallback (the
+# sing-vmess client resolves non-canonical user ids via uuid.NewV5(Nil, id);
+# gofrs/uuid parity vectors committed in the module tests). D-30 backend:
+# aws-lc-rs is already in the lock graph via rustls/aeris-tls — the direct
+# dependency adds no new graph node.
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
 # Base64 decoding of wireguard key fields in the connect spec parser
 # (same pin as the dev-dependency below; no new surface).
 base64 = "=0.23.1"

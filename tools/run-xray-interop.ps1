@@ -1,8 +1,8 @@
 # Builds the Xray-core binary from the pinned baseline (upstream/sources.json)
 # and runs the interop tests against a real server (VLESS-over-TLS,
 # VLESS-over-XHTTP h1 packet-up, VLESS-over-XHTTP/3, VLESS UDP, VLESS-over-
-# XHTTP stream-up/stream-one). The reference is used as a black-box server
-# only; nothing is ported into Aeris (clean room).
+# XHTTP stream-up/stream-one, VMess-over-TLS TCP/UDP). The reference is used
+# as a black-box server only; nothing is ported into Aeris (clean room).
 #
 # Usage:
 #   pwsh tools/run-xray-interop.ps1 [-XraySrc <dir>] [-SkipBuild]
@@ -160,6 +160,17 @@ Write-Host "`n=== aeris-connect VLESS over XHTTP packet-up+REALITY interop ===" 
 cargo test -p aeris-connect --test xhttp_reality_packetup_interop -- --test-threads=1 --nocapture
 $connectXhttpPacketUpExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit"
+# 4n. VMess dispatch slice (PROTO-02, P1 slice A): Mihomo-style profile ->
+#     VmessNodeSpec::from_proxy_json -> connect_vmess / connect_vmess_udp ->
+#     real Xray VMess inbound (AEAD, alterId=0; legacy removed in v26.x) ->
+#     freedom echo. Xray's VMess inbound has no XUDP-frame/packet-addr
+#     support — those session types are oracle-proven at wire level.
+Write-Host "`n=== aeris-connect VMess over TCP+TLS interop ===" -ForegroundColor Cyan
+# --test-threads=1: оба теста поднимают Xray-процесс; параллельный старт
+# гоняет free_port/конфиг-запись (транзиентный bind-коллижн на Windows).
+cargo test -p aeris-connect --test vmess_interop -- --test-threads=1 --nocapture
+$vmessExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit"
 exit $exit
