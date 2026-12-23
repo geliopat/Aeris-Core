@@ -1,0 +1,29 @@
+//! Geodata subsystem (stage 8, sub-item 3, slices B/C).
+//!
+//! Clean-room decoding of the Mihomo geodata formats that back the
+//! `GEOIP`, `GEOSITE` and `IP-ASN` rule types (reference: Mihomo v1.19.35
+//! `af0c8cd6`, `component/geodata` + `component/mmdb`; no code copied, see
+//! docs/DECISIONS.md D-26/D-40).
+//!
+//! Two independent families:
+//!
+//! - **protobuf `.dat`** lists (`GeoIP.dat`, `GeoSite.dat`) — the schema in
+//!   [`proto`]. Both reference loaders (`standard`, `memconservative`) read
+//!   this same protobuf and differ only in decode strategy; Aeris decodes
+//!   the whole list.
+//! - **MaxMind DB** (`.mmdb`, `.metadb`) — the reader in [`mmdb`], used for
+//!   `ASN.mmdb` and the geoip-mmdb variants (`geoip.metadb`,
+//!   `Country.mmdb`).
+//!
+//! Decoding is pure CPU work over caller-supplied bytes (the engine stays
+//! I/O-free, parity with the provider slice); file/HTTP vehicles are an
+//! integration concern.
+
+mod mmdb;
+mod proto;
+
+pub use mmdb::{Mmdb, MmdbError, MmdbMetadata, MmdbValue};
+pub use proto::{
+    GeoIpCidr, GeoIpEntry, GeoSiteDomain, GeoSiteDomainKind, GeoSiteEntry, GeodataError,
+    decode_geoip_list, decode_geosite_list,
+};

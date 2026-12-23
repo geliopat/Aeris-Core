@@ -78,6 +78,7 @@
 //! pinned serde-saphyr (same pin/options as `aeris-config`).
 
 mod engine;
+pub mod geodata;
 mod group;
 mod health;
 mod matcher;
