@@ -64,6 +64,13 @@ pub fn sniff_tls_sni(bytes: &[u8]) -> Result<Option<String>, SniffError> {
     }
     let hs_len = ((rec[1] as usize) << 16) | ((rec[2] as usize) << 8) | rec[3] as usize;
     let hs = &rec[HANDSHAKE_HEADER..HANDSHAKE_HEADER + hs_len.min(rec.len() - HANDSHAKE_HEADER)];
+    parse_client_hello_sni(hs)
+}
+
+/// Разбор тела ClientHello (без TLS-записи и handshake-заголовка) →
+/// SNI-расширение. Переиспользуется QUIC-сниффером: CRYPTO-фреймы
+/// несут TLS-handshake без record-слоя (п.19, этап 7).
+pub(crate) fn parse_client_hello_sni(hs: &[u8]) -> Result<Option<String>, SniffError> {
     if hs.len() < 34 {
         return Err(SniffError::BadClientHello);
     }

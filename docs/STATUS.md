@@ -617,3 +617,29 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
     хостнейма, DS на том же имени) зацикливает рекурсию
     `validate_sections` без внешних DS — полный ход до якоря отложен
     на этап 8+. Юнит 81/81 PASS, clippy 0, живой матрикс PASS.
+  - **п.19 QUIC-сниффинг (23.12)**: модуль
+    `crates/aeris-dns/src/quic_sniff.rs` — статичная расшифровка
+    клиентских Initial-пакетов (RFC 9001 §5.2–5.4 + RFC 8446 §7.1):
+    разбор Long Header → header protection AES-ECB(hp, sample) →
+    ключи из DCID (HMAC-Extract с 20-байтовым солью RFC 9001 §5.2 +
+    HKDF-Expand-Label `client in`/`quic key`/`quic iv`/`quic hp`,
+    HkdfLabel `uint16 length` BE) → AES-128-GCM open (AAD =
+    восстановленный заголовок, nonce = IV XOR PN справа выровнен) →
+    CRYPTO-фреймы → ClientHello → SNI через общий
+    `parse_client_hello_sni` (рефактор `sniffer.rs` без дублирования).
+    **Гейт**: полный конвейер на векторе RFC 9001 A.2 (1200 байт,
+    извлечены программно из авторитетного rfc-editor.org/rfc/rfc9001.txt)
+    → SNI `example.com`, PN=2; ключевые векторы A.1
+    (initial_secret/client_secret/key/iv/hp) совпали побайтово.
+    Юнит 88/88 PASS (7 новых: пайплайн, ключи, короткый/не-Initial
+    заголовок → None, обрезанный/портча → Err fail-closed, varint),
+    clippy -D warnings 0, workspace check 0, живой матрикс 3/3 PASS
+    (55.96s, регрессий нет). Корень прежних провалов AEAD: порча
+    hex-байтов в webfetch-рендеринге текста RFC (середина A.2),
+    устранён авторитетным txt; строка 989 RFC подтвердила: Initial
+    всегда AEAD_AES_128_GCM. **Ограничения (задокументировано)**:
+    server Initial требует корреляции DCID с клиентским пакетом
+    (stateful) — этап 9+; фрагментация ClientHello между пакетами —
+    best-effort по каждому пакету; ECH скрывает SNI (общее ограничение
+    с TLS-сниффером); WinDivert-захват в дереве отсутствует —
+    живой каптур-гейт отложен до DPI этапа 9/11.

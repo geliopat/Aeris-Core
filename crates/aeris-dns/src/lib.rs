@@ -15,6 +15,7 @@ pub mod fakeip;
 pub mod fakestore;
 pub mod orchestrator;
 pub mod policy;
+pub mod quic_sniff;
 pub mod rebind;
 pub mod sniffer;
 pub mod stamps;
@@ -28,6 +29,7 @@ pub use policy::{
     DnsPolicy, EndpointKind, FallbackFilter, PolicyError, PolicyRule, RawDnsConfig, ResolutionPlan,
     ResolverEndpoint, parse_endpoint,
 };
+pub use quic_sniff::{INITIAL_SALT, QuicInitialInfo, QuicSniffError, sniff_quic_initial};
 pub use rebind::{RebindGuard, guard_response, is_private_addr};
 
 pub use cache::{DnsCache, NEGATIVE_TTL_SECS};
