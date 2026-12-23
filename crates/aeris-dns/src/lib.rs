@@ -7,12 +7,14 @@
 pub mod bootstrap;
 pub mod cache;
 pub mod client;
+pub mod orchestrator;
 pub mod policy;
 mod tls;
 pub mod transports;
 pub mod wire;
 
 pub use bootstrap::{BootstrapAddress, BootstrapError, BootstrapResolver, resolve_endpoint};
+pub use orchestrator::{OrchestratedResolver, OrchestratorError, TlsConfigProvider};
 pub use policy::{
     DnsPolicy, EndpointKind, FallbackFilter, PolicyError, PolicyRule, ResolutionPlan,
     ResolverEndpoint, parse_endpoint,
