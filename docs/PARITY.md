@@ -10,7 +10,10 @@
 
 - Xray-core `cb0b20e` (тег `v26.12.22`, 2026-12-23);
 - Mihomo ветка `Meta` `af0c8cd6` (v1.19.35, сборка FlClashX `64d0ef0`);
-- состояние Aeris — по STATUS.md на 2026-12-23 (этапы 1–5 закрыты, этап 6 начат).
+- состояние Aeris — по STATUS.md на 2026-12-23 (этапы 1–5 закрыты, этап 6 начат);
+  **аудит D-43** (2026-12-24, после полного закрытия этапа 8): сверка этапов 1–8
+  с матрицей, актуализация строк по факту мерджей PR #38–#42 — раздел «9.
+  Аудит D-43».
 
 Легенда статусов: ✅ есть и проверено | 🟡 частично | ❌ нет | ⛔ серверная
 сторона эталона (клиенту не нужна) | ⬜ вне скоупа клиента (третьи сети и т.п.)
@@ -28,14 +31,14 @@
 | TUIC | ❌ | ✅ | ❌ | PROTO-02 (только Mihomo) |
 | AnyTLS | ❌ | ✅ | ❌ | PROTO-02 (только Mihomo) |
 | ShadowQuic | ❌ | ✅ | ❌ | вне PROTO-02; кандидат D-29-мониторинга |
-| WireGuard | ✅ | ✅ | ❌ | этап 6 (официальные эталоны: wireguard-go [MIT], boringtun [BSD-3]; конфликт D-30: boringtun тянет `ring` — требуется замена на aws-lc-rs) |
-| AmneziaWG | ❌ | ✅ (amnezia-wg-option) | ❌ | этап 6; источники закреплены (`ea49d58`); amneziawg-go [MIT] — семантика clean-room |
-| SOCKS5 (клиент) | ✅ socks | ✅ socks5 | ❌ | кандидат: транспорт для локальных цепочек; не в PROTO-02 — уточнить у владельца при интеграции (этап 8/11) |
+| WireGuard | ✅ | ✅ | 🟡 (аудит D-43: срез 1 влит, PR #38 — форк boringtun 0.7.1 без `ring` (D-30; тесты форка 13/13), крейт `aeris-wireguard`: типобезопасный конфиг с fail-closed валидацией, `build_tunn()`, loopback Noise_XX 8/8) | P1 остаток (D-42): полный паритет, WFP-уровень, интеграция `aeris-core`/CLI |
+| AmneziaWG | ❌ | ✅ (amnezia-wg-option) | 🟡 (аудит D-43: срезы 2–3 влиты, PR #38 — обфускация S1–S4/Jc/H1–H4/HPK ChaCha20 RFC 8439, парсер AWG 2.0; прод-интероп PASS `fl.sweetyyoba.com` + `nt.sweetyyoba.com`; проводка `aeris-config`/`aeris-connect`, сквозной интероп PASS; источники закреплены `ea49d58`, amneziawg-go [MIT] — семантика clean-room) | P1 остаток (D-42): движок цепочек I1–I5, TX-применение RandomTrailers/DisableCookies, паритет с `amneziawg-tools`/`amnezia-client`, WFP, интеграция |
+| SOCKS5 (клиент) | ✅ socks | ✅ socks5 | ❌ | вне утверждённого подмножества (CONFIGURATION §6); D-34-мониторинг; при интеграции этапа 11 — один конкретный вопрос владельцу (при запросе/подписке) |
 | HTTP-прокси (клиент) | ✅ http | ✅ http | ❌ | аналогично SOCKS5 |
 | SSR | ❌ | ✅ ssr | ❌ | вне PROTO-02 и вне Xray-матрицы; D-34-кандидат (низкий приоритет) |
 | Snell / Mieru / Sudoku / TrustTunnel / GOST-relay / SSH / OpenVPN | ❌ | ✅ | ❌ | вне PROTO-02; сторонние/экспериментальные; D-34-мониторинг |
 | Tailscale / ZeroTier / EasyTier / Masque | masque ✅ | ✅ все | ⬜ | сторонние overlay-сети; вне скоупа ядра (уточнить владельца при необходимости) |
-| Freedom / Blackhole / Loopback / Dokodemo / DNS-прокси | ✅ | ✅ (direct/reject/dns/rematch) | 🟡 (BUILTINS `DIRECT`/`ZAPRET`/`DIRECT-NO-ZAPRET` распарсены) | рантайм-маршрутизация — этап 8 |
+| Freedom / Blackhole / Loopback / Dokodemo / DNS-прокси | ✅ | ✅ (direct/reject/dns/rematch) | 🟡 (BUILTINS `DIRECT`/`ZAPRET`/`DIRECT-NO-ZAPRET`/`REJECT`/`REJECT-DROP`/`PASS` распарсены в `aeris-config`; движок первого совпадения — этап 8 закрыт) | рантайм-применение маршрутизации — этап 11 (D-45) |
 
 ## 2. Транспорты
 
@@ -79,30 +82,34 @@
 | Фича | Mihomo | Aeris | Этап |
 |---|---|---|---|
 | TUN (Wintun/системный) | ✅ stack gvisor/mixed/system + маршруты | ❌ | этап 9 (обязательное сравнение MIPS) |
-| DNS-резолверы (udp/tcp/tls/https/quic/system/dhcp/rcode) | ✅ полный набор | 🟡 структура (28 ключей RawDNS, фикстуры) | этап 7 |
-| fake-ip / redir-host / normal | ✅ | 🟡 структура + enum-проверки | этап 7 |
-| DNS-политики (nameserver-policy, default-nameserver, proxy-server-nameserver, fallback + fallback-filter) | ✅ | 🟡 структура | этап 7 |
-| DoH с H3-приоритетом, DoQ, DoT | ✅ | ❌ | этап 7 |
-| Sniffer | ✅ | ❌ | этап 7 (структурная часть CFG-01 — unchecked) |
-|_hosts / use-hosts / use-system-hosts / lan | ✅ | 🟡 структура | этап 7 |
+| DNS-резолверы (udp/tcp/tls/https/quic/system/dhcp/rcode) | ✅ полный набор | 🟡 рантайм-стек влит (аудит D-43): `aeris-dns` — wire-формат (RFC 1035), транспорты UDP/TCP/DoH/DoT/DoH-H2/DoQ/DoH-H3, stamps-парсер, кэш TTL+negative, клиент с фолбэк-цепочкой; живой матрикс-гейт PASS (DoH/UDP53/TCP53) | остаток system/dhcp/rcode — P3 (этап 7, DNS-рантайм); DoQ живой гейт — фоллоуау F2 (§9) |
+| fake-ip / redir-host / normal | ✅ | 🟡 Fake-IP движок влит (этап 7: CIDR 198.18.0.1/16, name↔IP с TTL, переиспользование, reverse-поиск, fake-ip-filter `+.x`/точный); redir-host/normal не реализованы | P3 (этап 7 остаток) |
+| DNS-политики (nameserver-policy, default-nameserver, proxy-server-nameserver, fallback + fallback-filter) | ✅ | 🟡 влит (этап 7): парсер Mihomo-формата эндпоинтов (#Группа-суффикс), longest-suffix policy-матчинг, hosts-приоритет, fallback-фильтр, оркестратор (bootstrap→транспорт→кэш→фолбэк); живой сквозной гейт PASS | рантайм-интеграция в движок — этап 11 |
+| DoH с H3-приоритетом, DoQ, DoT | ✅ | 🟡 влит (п.14–17, PR #38): DoH H2 (ALPN h2, POST `application/dns-message`), DoQ (RFC 9250 §4, ALPN doq, quinn), DoH H3 (h3+h3-quinn, ALPN h3); живой: DoH2 PASS, DoT/DoQ — ISP режет 853, DoH3 — наблюдение задокументировано | DoQ живой гейт — фоллоуау F2 (§9); P3 остаток |
+| Sniffer | ✅ | 🟡 влит (этап 7): SNI из TLS ClientHello + Host из HTTP/1.x (ECH-хеллоу → None — задокументированное ограничение); QUIC-сниффинг (п.19: RFC 9001 §5.2–5.4, интероп-гейт quinn-proto `=0.11.19`, живой матрикс 3/3) | серверный Initial (stateful DCID) — этап 9+; форма секции `sniffer:` в RawConfig — этап 11 (CFG-01) |
+|_hosts / use-hosts / use-system-hosts / lan | ✅ | 🟡 hosts-приоритет влит (этап 7, политика + оркестратор); use-system-hosts/lan не реализованы | P3 (этап 7 остаток) |
 
 ## 5. Маршрутизация / группы / провайдеры
 
 | Фича | Mihomo | Aeris | Этап |
 |---|---|---|---|
-| Правила: DOMAIN-SUFFIX/KEYWORD/REGEX/WILDCARD, GEOSITE, GEOIP(+src,no-resolve), IP-CIDR/CIDR6/SUFFIX(+SRC-варианты), IP-ASN/SRC-IP-ASN, SRC/DST/IN-PORT, DSCP, PROCESS-* (6 форм), NETWORK, UID, IN-TYPE/IN-USER/IN-NAME, REMATCH-NAME, SUB-RULE, AND/OR/NOT, RULE-SET, MATCH | ✅ 38 типов | 🟡 парсинг `rules` + пользовательские правила (приоритетнее YAML); утверждённое подмножество CONFIGURATION §6 реализовано и оракульно сверено (включая RULE-SET через провайдеры); полный набор типов не сверен | этап 8 |
-| Группы: select / url-test (+tolerance) / fallback / load-balance (4 стратегии + hash-key) | ✅ | 🟡 парсинг; п.2 реализован и влит (PR #39); LB hash-key: eTLD+1 через встроенный PSL — срез D п.3 (ветка `stage8-geodata-mrs-psl`, мердж по D-41; оракульно сверено с базлайновым x/net v0.35.0: 30375 PSL + 506 getKey векторов, ноль расхождений, D-44) | этап 8 |
-| proxy-providers / rule-providers (URL/локальный, refresh) | ✅ | 🟡 парсинг + refresh_provider (сохраняет валидированные правила); rule-providers: парсинг YAML/text + стратегии classical/domain/ipcidr + RULE-SET матчинг (срез A п.3, оракульные векторы); URL-загрузка/периодический refresh — п.4 (Reload, ветка `stage8-reload`): крейт `aeris-reload` — слаботипные схемы (оракул 78 векторов, байтовый паритет), диспетч file/http/inline, HTTP-транспорт (ETag/редиректы/basic-auth/лимиты), fetcher-каскад + наблюдение за файлом, прод-смок 19/19 (D-45); рантайм-применение — этап 11 | этап 8 |
-| GeoData (гео-режимы, авто-обновление, geox-url) | ✅ | 🟡 парсинг полей; п.4 (Reload, ветка `stage8-reload`): geox-url + geo-auto-update/geo-update-interval/geodata-mode — загрузка (`downloadToPath`-квирки без усечения), валидация перед записью (MMDB/ASN/GeoIP/GeoSite через `aeris-routing`), single-flight оркестрация + планировщик (немедленное обновление stale + фиксированное расписание); прод-смок 4 БД (18+8.5+9+95 МБ) PASS (D-45); рантайм-кэши reload — этап 11 | этап 8 |
-| sub-rules | ✅ | 🟡 unchecked (CFG-01) | этап 8 |
-| Rematch / rematch-провайдеры | ✅ | ❌ | этап 8 |
+| Правила: DOMAIN-SUFFIX/KEYWORD/REGEX/WILDCARD, GEOSITE, GEOIP(+src,no-resolve), IP-CIDR/CIDR6/SUFFIX(+SRC-варианты), IP-ASN/SRC-IP-ASN, SRC/DST/IN-PORT, DSCP, PROCESS-* (6 форм), NETWORK, UID, IN-TYPE/IN-USER/IN-NAME, REMATCH-NAME, SUB-RULE, AND/OR/NOT, RULE-SET, MATCH | ✅ 38 типов | ✅ этап 8 закрыт (аудит D-43): утверждённое подмножество CONFIGURATION §6 реализовано и оракульно сверено (PR #39–#41: парсер, матчеры, движок первого совпадения, RULE-SET через провайдеры, SUB-RULE с детекцией циклов/отсутствующих сетов); 21 справочный тип вне подмножества компилируется инертными `Unsupported` (не роняя активацию — `DEFERRED_REFERENCE_TYPES`) | полный набор Mihomo — D-34-мониторинг (новые matcher — согласование синтаксиса, CONFIGURATION §6) |
+| Группы: select / url-test (+tolerance) / fallback / load-balance (4 стратегии + hash-key) | ✅ | ✅ этап 8 закрыт (аудит D-43): п.2 реализован и влит (PR #39 — модели, зеркалированные квирки, jump consistent hashing бит-в-бит с векторами эталона); LB hash-key: eTLD+1 через встроенный PSL (срез D п.3, PR #41; оракульно сверено с базлайновым x/net v0.35.0: 30375 PSL + 506 getKey векторов, ноль расхождений, D-44) | рантайм-применение (живой движок, health-check) — этап 11 (D-45) |
+| proxy-providers / rule-providers (URL/локальный, refresh) | ✅ | ✅ этап 8 закрыт (аудит D-43): парсинг + refresh_provider; rule-providers — парсинг YAML/text + стратегии classical/domain/ipcidr + RULE-SET матчинг (срез A п.3, оракульные векторы); URL-загрузка/периодический refresh — п.4 (PR #42): крейт `aeris-reload` — слаботипные схемы (оракул 78 векторов, байтовый паритет), диспетч file/http/inline, HTTP-транспорт (ETag/редиректы/basic-auth/лимиты), fetcher-каскад + наблюдение за файлом, прод-смок 19/19 (D-45) | рантайм-применение (подмена стратегий, `dialer-proxy`, бундл 7z) — этап 11 (D-45) |
+| GeoData (гео-режимы, авто-обновление, geox-url) | ✅ | ✅ этап 8 закрыт (аудит D-43): парсинг полей; п.4 (PR #42): geox-url + geo-auto-update/geo-update-interval/geodata-mode — загрузка (`downloadToPath`-квирки без усечения), валидация перед записью (MMDB/ASN/GeoIP/GeoSite через `aeris-routing`), single-flight оркестрация + планировщик (немедленное обновление stale + фиксированное расписание); прод-смок 4 БД (18+8.5+9+95 МБ) PASS (D-45) | рантайм-кэши reload — этап 11 (D-45) |
+| sub-rules | ✅ | ✅ уровень правила закрыт (этап 8, аудит D-43): `Rule::SubRule` + скан сета с паритетом `matchSubRules`, предупреждения `SubRuleSetMissing`/`SubRuleCycle` (циклы — паритет `verifySubRule`) | форма секции `sub-rules:` в RawConfig — этап 11 (CFG-01 полная схема, D-45) |
+| Rematch / rematch-провайдеры | ✅ | ❌ (аудит D-43: `REMATCH-NAME` — в `DEFERRED_REFERENCE_TYPES`, инертный `Unsupported`; rematch-провайдеры не парсятся) | вне утверждённого подмножества (CONFIGURATION §6); D-34-мониторинг (новые matcher — согласование синтаксиса) |
 
 ## 6. Верхнеуровневый YAML (RawConfig)
 
 Сверено: все 60+ ключей `RawConfig` Mihomo `af0c8cd6` зафиксированы в инвентаре
-субагента (см. STATUS/CFG-01). Aeris: парсинг + структурные проверки §2/§3;
-открытыми остаются формы `sniffer`, `listeners`, `tunnels`, `ntp`, `experimental`
-(CFG-01,unchecked-множество — сверить на этапе 2.5/7).
+субагента (см. STATUS/CFG-01). Aeris: парсинг + структурные проверки §2/§3.
+**Аудит D-43 закрепил unchecked-формы** (этапа «2.5» в ROADMAP нет — сверка
+выполнена аудитом): `sniffer` — функциональность влита (`aeris-dns`: SNI/Host/
+QUIC-сниффинг), форма секции в RawConfig — этап 11 (рантайм-применение);
+`tunnels`/`listeners` — формы инбаунда эталона: TUN — этап 9, остальное вне
+утверждённого скоупа клиента (D-34-мониторинг); `ntp`/`experimental` —
+D-34-мониторинг (оценка по D-26 при появлении в подписках/запросе).
 
 ## 7. DPI / VPN
 
@@ -142,3 +149,82 @@ WireGuard + AmneziaWG (решение D-30 по `ring` → aws-lc-rs до реа
 **Наблюдения D-34 (без немедленного включения):** ShadowQuic, MeKya, SSR,
 JLS/ReTLS/TLS-Mirror, ECH, SOCKS5/HTTP-клиент — кандидаты на оценку по D-26
 при появлении запроса владельца или в подписках (D-29-мониторинг).
+
+## 9. Аудит D-43 (2026-12-24) — сверка этапов 1–8 после полного закрытия этапа 8
+
+Решение [D-43](DECISIONS.md) (владелец, 2026-12-23): аудит по PARITY-матрице
+после закрытия этапа 8 — закрыть все хвосты, остаток закрепить за этапами,
+результаты внести в документацию, неразрешимое — отдельные фоллоу-апы с
+причиной (правило отложения D-36). Порядок работ — [D-42](DECISIONS.md):
+P1→P2→P3 после аудита.
+
+### 9.1 Сверка этапов (доказательства — STATUS.md)
+
+| Этап | Состояние | Доказательства (ревизии/PR) |
+|---|---|---|
+| 1 | закрыт | три репозитория, лицензии, workspace, CI — аудит 2026-12-20 (PR #10/#11, merge `bfa18d4`/`cfae56b`) |
+| 2 | закрыт (чекпоинт) | YAML/схема/парсер/валидация — PR #14–#17 (merge `f79c027`/`72cff15`/`5849875`/`3b08801`): фикстуры FlClashX/Mihomo, паритет скаляров с go-yaml v3, store/persist, CLI `config check`; полная схема и runtime-применение — CFG-01 остаток (этап 11, D-45) |
+| 3 | закрыт (чекпоинт) | нативный транспорт — PR #18/#19 (merge `a43d38e`/`f6ae423`): lifecycle-аудит, нагрузочные измерения, D-26-ревизия runtime |
+| 4 | закрыт (чекпоинт) | TLS-фундамент — PR #22 (merge `464fa91`): `aeris-tls` (rustls `=0.23.49` + aws-lc-rs, D-30), interop handshake 2/2; REALITY-криптоядро — PR #35 + прямые коммиты (`a716dff` и далее): живой HMAC-верификатор, интероп PASS; фингерпринты — фаза A (реестр) + фазы B/C (захваты 22–23.12, пул с весами, GREASE, матрица 7/7) |
+| 5 | закрыт (чекпоинт ROADMAP 23.12) | VLESS/Vision/XHTTP/XUDP — STATUS «Закрытие этапа 5»: 4 режима XHTTP × h1/h2(Chromium)/h3, интероп 10/10 профилей против реального Xray, REALITY/Vision/XUDP/`aeris-connect`/CLI; D-35 все задокументированные разрывы закрыты |
+| 6 | срез закрыт, остаток — P1 | WG/AWG — PR #38 (merge `08acdb2`): форк boringtun без `ring`, `aeris-wireguard`, обфускация AWG 2.0, прод-интероп PASS ×2 сервера, сквозной интероп; PROTO-02 (VMess/Trojan/SS/2022/Hysteria2/TUIC/AnyTLS) — очередь P1 (D-42); остаток WG/AWG (цепочки I1–I5, TX-флаги, паритет tools, WFP, интеграция) — P1 |
+| 7 | срез закрыт, остаток — P3 | DNS п.1–19 — PR #38: `aeris-dns` (транспорты UDP/TCP/DoH/DoT/DoH-H2/DoQ/DoH-H3, stamps, кэш, политики, оркестратор, сниффер SNI/Host + QUIC, Fake-IP, CLI `resolve`); живые гейты PASS (матрикс, сквозной, DNSSEC, RFC 9001-векторы, quinn-proto интероп); остаток (system/dhcp/rcode, redir-host/normal, use-system-hosts/lan, цепочка DNSSEC до корня) — P3 (DNS-рантайм); живой гейт DoQ — фоллоу-ап F2 |
+| 8 | **закрыт** | PR #39–#42: движок правил + группы (оракули), rule-providers + MRS/zstd/PSL (оракули), GeoData + reload `aeris-reload` (оракул 78 векторов, прод-смок 19/19 + 4 БД); рантайм-применение — этап 11 (D-45) |
+
+### 9.2 Закрепление остатка (хвостов без привязки не осталось)
+
+Каждая строка матрицы с этапом 1–8 теперь либо ✅ закрыта (доказательства
+9.1), либо явно закреплена: **P1** — PROTO-02 + остаток WG/AWG (D-42);
+**P2** — WebSocket/HTTPUpgrade/gRPC/`network: h2`, затем KCP/mKCP;
+**P3** — DNS-остаток этапа 7 (system/dhcp/rcode, redir-host,
+use-system-hosts/lan, DNSSEC-цепочка до корня), рантайм-применение
+маршрутизации/групп/провайдеров/гео (этап 11, D-45), TUN (этап 9),
+DPI (этап 10); **D-34-мониторинг** — полный набор типов правил Mihomo
+(21 инертный тип `DEFERRED_REFERENCE_TYPES`), REMATCH, SOCKS5/HTTP-клиент,
+ML-DSA-65, ShadowQuic/MeKya/SSR/JLS/ECH, формы `listeners`/`tunnels`/`ntp`/
+`experimental`. Устаревшие строки матрицы актуализированы этим аудитом
+(§1 WireGuard/AmneziaWG/SOCKS5/Freedom, §4 DNS-блок, §5 правила/группы/
+провайдеры/гео/sub-rules/rematch, §6 формы RawConfig, шапка).
+
+### 9.3 Открытые фоллоу-апы (неразрешимые в данный момент — D-43, правило отложения D-36)
+
+- **F1. uTLS-фингерпринты SAFARI/IOS/ANDROID — Captured-захваты**: физический
+  блокер — нет сборок Safari/Android на Windows, нет iOS-симулятора; LAN-стенд
+  с действием владельца (инструкция: `Desktop\Aeris_CH_capture_LAN_instruction.md`);
+  до захвата — Synthetic-карты uTLS@360383f + интероп-доказательство
+  (матрица 7/7 включая `randomized`).
+- **F2. Живой гейт DoQ**: физический блокер — ISP режет UDP 853 на пути
+  владельца (таймаут 10060); в прод-конфиге владельца DoQ не используется;
+  реализация покрыта юнит-тестами + синтетическим интеропом quinn-proto
+  (п.14–17); живой гейт — при доступности сетевого пути.
+- **F3. Живой браузерный QUIC-каптур (pktmon)**: сетевое условие — Edge на
+  текущей сети ходил по TCP (3×pktmon, 74k+ пакетов, ноль QUIC Initial);
+  QUIC-сниффинг доказан векторами RFC 9001 A.1/A.2 + интероп-гейтом
+  quinn-proto; живой каптур — этап 9/11 (WinDivert-захват) / при сетевом
+  условии (диагностический пример `pcapng_probe` оставлен в дереве).
+
+### 9.4 Гейты и измерения аудита (HEAD `fd005e3`, main)
+
+- CI на head `ebfd034` (PR #42): windows ×2 + dependency-policy ×2 — success;
+  мердж `34fc52d`; CI на `fd005e3` — dependency-policy ✅, Core CI — зелёный
+  (см. STATUS).
+- Полный `cargo test --workspace` на main (аудит, 2026-12-24): все сьюты
+  зелёные, кроме двух известных ограничений `::1` в `aeris-transport`
+  (локальный WFP-блокер IPv6-лупбека, PermissionDenied — не регрессия, в CI
+  проходят; задокументировано с PR #12).
+- Оракульные счётчики этапов 6–8: WG/AWG — юнит 25+ и прод-интероп ×2;
+  DNS — юнит 89/89 + живой матрикс 3/3; routing — 264 теста (оракули
+  провайдеров/гео/PSL/MRS); reload — 108+2+1 (оракул схем 78 векторов,
+  прод-смок 19/19 + 4 БД).
+- D-29: дельты нет (mihomo `af0c8cd6`, xray `cb0b20e` — закреплённые
+  базлайны).
+
+**Итог аудита:** этапы 1–8 сверены с матрицей; хвостов без привязки не
+осталось; остаток закреплён за P1/P2/P3/этапами 9+ и D-34-мониторингом;
+неразрешимые позиции — фоллоу-апы F1–F3 (9.3). Следующий шаг по D-42 — P1
+(PROTO-02, этап 6).
+
+**Пост-аудит (решение [D-46](DECISIONS.md), владелец, 2026-12-24):**
+после завершения P1→P2→P3 проводится новый аудит по данной матрице с
+полным отчётом (паттерн настоящего раздела: сверка, закрепление
+хвостов, фоллоу-апы с причинами, гейты и измерения).
