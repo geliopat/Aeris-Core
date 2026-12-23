@@ -5,7 +5,19 @@ all-features = true
 [advisories]
 unmaintained = "all"
 unsound = "all"
-ignore = []
+ignore = [
+    # RUSTSEC-2026-0620 — curve25519-dalek 1.1.0–5.0.0 AVX-512 backend scalar
+    # multiplication bug. Affects ONLY builds compiled with the AVX-512 backend
+    # (--cfg curve25519_dalek_backend="avx512", target_feature=+avx512ifma/
+    # +avx512vl, or -C target-cpu=native on an AVX-512 target). Aeris's build
+    # enables none of these — verified 23.12: no .cargo/config target-cpu, no
+    # RUSTFLAGS, no CI target_feature — so the vulnerable code path is never
+    # compiled; the default serial/fiat/AVX2 backends are unaffected.
+    # Transitive via quinn -> x25519-dalek 2.0.1 (stage 7 п.16 DoQ); a patched
+    # 5.x upgrade needs a major cascade blocked by DEPENDENCY-POLICY. Scoped,
+    # audited skip — surfaced to owner 23.12.
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 confidence-threshold = 0.93
