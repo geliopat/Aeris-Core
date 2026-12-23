@@ -75,12 +75,37 @@ pub enum DnsWireError {
 
 /// Encode a DNS query message (RFC 1035, one question, no EDNS).
 pub fn encode_query(id: u16, name: &str, qtype: Qtype) -> Result<Vec<u8>, DnsWireError> {
+    encode_query_inner(id, name, qtype, None)
+}
+
+/// Encode a query with an EDNS Client Subnet option (RFC 7871 §6,
+/// ECS option code 8, family 1 / IPv4). `prefix_len` is the truncated
+/// address length advertised to the server (0..=32). Mihomo/Clash use
+/// ECS for CDN-aware routing; servers ignore it gracefully.
+pub fn encode_query_ecs(
+    id: u16,
+    name: &str,
+    qtype: Qtype,
+    addr: std::net::Ipv4Addr,
+    prefix_len: u8,
+) -> Result<Vec<u8>, DnsWireError> {
+    if prefix_len > 32 {
+        return Err(DnsWireError::MalformedRecord);
+    }
+    encode_query_inner(id, name, qtype, Some((addr, prefix_len)))
+}
+
+fn encode_query_inner(
+    id: u16,
+    name: &str,
+    qtype: Qtype,
+    ecs: Option<(std::net::Ipv4Addr, u8)>,
+) -> Result<Vec<u8>, DnsWireError> {
     let mut out = Vec::with_capacity(12 + name.len() + 4);
     out.extend_from_slice(&id.to_be_bytes());
     // Standard query, recursion desired, no error.
     out.extend_from_slice(&0x0100u16.to_be_bytes());
     out.extend_from_slice(&[0u8; 8]); // counts below patched after question
-    // Question: QDCOUNT=1 already in counts block above? counts are 0; fix:
     out[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT
     // Name labels.
     for label in name.split('.') {
@@ -93,6 +118,24 @@ pub fn encode_query(id: u16, name: &str, qtype: Qtype) -> Result<Vec<u8>, DnsWir
     out.push(0); // root label
     out.extend_from_slice(&(qtype as u16).to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    if let Some((addr, prefix_len)) = ecs {
+        // OPT pseudo-record (RFC 6891): root name, type 41,
+        // CLASS = requested prefix length, TTL = 0, RDLEN = option len.
+        let mut opt = Vec::with_capacity(12);
+        opt.extend_from_slice(&8u16.to_be_bytes()); // option code ECS
+        opt.extend_from_slice(&8u16.to_be_bytes()); // option length (below)
+        opt.extend_from_slice(&1u16.to_be_bytes()); // family 1 (IPv4)
+        opt.push(prefix_len); // source prefix length
+        opt.push(0); // scope prefix length
+        opt.extend_from_slice(&addr.octets());
+        out.push(0); // root name
+        out.extend_from_slice(&41u16.to_be_bytes()); // OPT type
+        out.extend_from_slice(&(prefix_len as u16).to_be_bytes()); // CLASS = subnet size
+        out.extend_from_slice(&0u32.to_be_bytes()); // TTL
+        out.extend_from_slice(&(opt.len() as u16).to_be_bytes());
+        out.extend_from_slice(&opt);
+        out[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT = 1
+    }
     Ok(out)
 }
 
@@ -256,6 +299,35 @@ pub fn first_addr(resp: &DnsResponse) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ecs_query_carries_opt_record() {
+        let q = encode_query_ecs(
+            0x1234,
+            "www.example.com",
+            Qtype::A,
+            std::net::Ipv4Addr::new(203, 0, 113, 7),
+            24,
+        )
+        .expect("encode");
+        // ARCOUNT = 1.
+        assert_eq!(u16::from_be_bytes([q[10], q[11]]), 1);
+        // OPT type 41 present in additional section; ECS option code 8.
+        assert!(q.windows(2).any(|w| w == [0x00, 0x29]));
+        assert!(q.windows(2).any(|w| w == [0x00, 0x08]));
+        // Source address bytes carried untruncated (24-bit prefix advertised).
+        assert!(q.windows(4).any(|w| w == [203, 0, 113, 7]));
+        // Plain query must NOT carry an OPT record.
+        let plain = encode_query(0x1234, "www.example.com", Qtype::A).expect("plain");
+        assert_eq!(u16::from_be_bytes([plain[10], plain[11]]), 0);
+    }
+
+    #[test]
+    fn ecs_prefix_over_32_fail_closed() {
+        assert!(
+            encode_query_ecs(1, "x.example", Qtype::A, std::net::Ipv4Addr::LOCALHOST, 33).is_err()
+        );
+    }
 
     #[test]
     fn query_encode_shape() {

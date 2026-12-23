@@ -34,6 +34,6 @@ pub use transports::{
     DnsTransport, DnsTransportError, DohTransport, DotTransport, TcpTransport, UdpTransport,
 };
 pub use wire::{
-    DnsResponse, DnsWireError, Qtype, Record, RecordData, encode_query, first_a, first_aaaa,
-    first_addr, parse_response,
+    DnsResponse, DnsWireError, Qtype, Record, RecordData, encode_query, encode_query_ecs, first_a,
+    first_aaaa, first_addr, parse_response,
 };
