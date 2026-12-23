@@ -352,6 +352,7 @@ impl RuleSetStrategy {
         md: &mut Metadata,
         ctx: &mut MatchContext<'_>,
         providers: &RuleProviderSet,
+        geo: &crate::geodata::GeoData,
     ) -> bool {
         match self {
             // Classical entries never contain SUB-RULE (rejected at
@@ -362,7 +363,7 @@ impl RuleSetStrategy {
                 let empty: BTreeMap<String, Vec<Rule>> = BTreeMap::new();
                 rules
                     .iter()
-                    .any(|rule| match_rule(rule, md, ctx, &empty, providers).is_some())
+                    .any(|rule| match_rule(rule, md, ctx, &empty, providers, geo).is_some())
             }
             // Reference parity: `strings.ToLower(metadata.RuleHost())`
             // before `DomainSet.Has`.
@@ -659,8 +660,18 @@ impl CompiledProvider {
         md: &mut Metadata,
         ctx: &mut MatchContext<'_>,
         providers: &RuleProviderSet,
+        geo: &crate::geodata::GeoData,
     ) -> bool {
-        self.strategy.matches(md, ctx, providers)
+        self.strategy.matches(md, ctx, providers, geo)
+    }
+
+    /// Classical rules of the provider (chain-compile geo validation
+    /// walks them; other behaviors carry no rule trees).
+    pub(crate) fn classical_rules(&self) -> Option<&[Rule]> {
+        match &self.strategy {
+            RuleSetStrategy::Classical(rules) => Some(rules),
+            _ => None,
+        }
     }
 }
 
@@ -747,6 +758,12 @@ impl RuleProviderSet {
     /// Provider names in deterministic (sorted) order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.providers.keys().map(String::as_str)
+    }
+
+    /// Providers in deterministic (sorted-by-name) order — the chain
+    /// compile geo-validation walk.
+    pub(crate) fn values(&self) -> impl Iterator<Item = &CompiledProvider> {
+        self.providers.values()
     }
 }
 
@@ -1103,7 +1120,12 @@ mod tests {
         let mut md = Metadata::new().with_domain("WWW.Example.Com");
         let mut ctx = context(None);
         let providers = RuleProviderSet::new();
-        assert!(strategy.matches(&mut md, &mut ctx, &providers));
+        assert!(strategy.matches(
+            &mut md,
+            &mut ctx,
+            &providers,
+            &crate::geodata::GeoData::new()
+        ));
     }
 
     #[test]
@@ -1133,10 +1155,20 @@ mod tests {
         let mut md = Metadata::new().with_dst_ip(ip("10.1.2.3"));
         let mut ctx = context(None);
         let providers = RuleProviderSet::new();
-        assert!(strategy.matches(&mut md, &mut ctx, &providers));
+        assert!(strategy.matches(
+            &mut md,
+            &mut ctx,
+            &providers,
+            &crate::geodata::GeoData::new()
+        ));
         let mut md = Metadata::new().with_dst_ip(ip("11.1.2.3"));
         let mut ctx = context(None);
-        assert!(!strategy.matches(&mut md, &mut ctx, &providers));
+        assert!(!strategy.matches(
+            &mut md,
+            &mut ctx,
+            &providers,
+            &crate::geodata::GeoData::new()
+        ));
     }
 
     #[test]
@@ -1150,7 +1182,12 @@ mod tests {
         let mut resolver = StaticResolver(ip("93.184.216.34"));
         let mut ctx = context(Some(&mut resolver));
         let providers = RuleProviderSet::new();
-        assert!(strategy.matches(&mut md, &mut ctx, &providers));
+        assert!(strategy.matches(
+            &mut md,
+            &mut ctx,
+            &providers,
+            &crate::geodata::GeoData::new()
+        ));
         // Resolution stored back into the metadata (reference parity).
         assert_eq!(md.dst_ip(), Some(ip("93.184.216.34")));
     }
@@ -1166,7 +1203,12 @@ mod tests {
         let mut ctx = context(Some(&mut resolver));
         ctx.resolution_disabled = true; // RULE-SET src/no-resolve gating
         let providers = RuleProviderSet::new();
-        assert!(!strategy.matches(&mut md, &mut ctx, &providers));
+        assert!(!strategy.matches(
+            &mut md,
+            &mut ctx,
+            &providers,
+            &crate::geodata::GeoData::new()
+        ));
         assert_eq!(md.dst_ip(), None);
     }
 
@@ -1222,7 +1264,12 @@ mod tests {
             .with_dst_port(443);
         let mut ctx = context(None);
         let providers = RuleProviderSet::new();
-        assert!(strategy.matches(&mut md, &mut ctx, &providers));
+        assert!(strategy.matches(
+            &mut md,
+            &mut ctx,
+            &providers,
+            &crate::geodata::GeoData::new()
+        ));
         assert_eq!(md.network(), Some(Network::Udp));
         assert_eq!(md.dst_port(), Some(443));
     }

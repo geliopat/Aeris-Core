@@ -19,9 +19,11 @@
 //! - `RULE-SET` rules match through the compiled [`RuleProviderSet`]
 //!   (stage 8, sub-item 3, slice A); a rule referencing an absent
 //!   provider never matches and compiles with a `ProviderMissing`
-//!   warning. `GEOIP`/`GEOSITE`/`IP-ASN` parse and compile but never
-//!   match until their geodata resources load (slices B/C); compilation
-//!   emits a `RequiresResource` warning for them.
+//!   warning. `GEOIP`/`GEOSITE`/`IP-ASN` matching activates through the
+//!   injected [`geodata::GeoData`] bundle
+//!   ([`RuleChain::compile_with_geo`], stage 8 sub-item 3 slice B);
+//!   without resources those rules never match and compilation emits a
+//!   `RequiresResource` warning for them.
 //! - Rule types the reference knows but Aeris has not approved (for example
 //!   `DOMAIN-REGEX`, `DST-PORT`, `NETWORK`) compile to an inert
 //!   `Unsupported` rule with a warning instead of failing activation, so a
@@ -76,6 +78,20 @@
 //! `mrs` binary payloads are vocabulary-accepted but fail closed until
 //! the MRS reader lands (slice C). YAML decoding reuses the workspace-
 //! pinned serde-saphyr (same pin/options as `aeris-config`).
+//!
+//! # Geodata (stage 8, sub-item 3, slices B/C)
+//!
+//! [`geodata`] carries the clean-room decoders (`.dat` protobuf lists,
+//! MaxMind DB reader, RE2-subset regexes) and the lookup indexes
+//! ([`GeoIpIndexSet`], [`GeoSiteIndexSet`]) bundled by [`GeoData`]. The
+//! integration layer decodes the owner's geodata vehicles (file/HTTP) and
+//! injects the bundle through [`RuleChain::compile_with_geo`]; the engine
+//! stays pure and synchronous. With a resource injected, geo rule
+//! references are validated at compile time with reference test-load
+//! parity (missing country/list or invalid referenced list data fail
+//! compilation); without it the geo rules stay inert behind
+//! `RequiresResource` warnings. `GEOIP,lan` is a resource-free
+//! pseudo-rule in every mode.
 
 mod engine;
 pub mod geodata;
@@ -90,6 +106,7 @@ pub use engine::{
     ChainRule, CompileError, Decision, HostResolver, RuleChain, RuleSource, Warning, WarningKind,
     WarningLocation,
 };
+pub use geodata::{GeoData, GeoIpIndexSet, GeoSiteIndexSet};
 pub use group::{
     DEFAULT_INTERVAL_SECS, DEFAULT_MAX_FAILED_TIMES, DEFAULT_TEST_URL, DEFAULT_TIMEOUT_MS, Group,
     GroupCompileError, GroupKind, GroupKindError, GroupSet, GroupSpec, HashKeyMode,

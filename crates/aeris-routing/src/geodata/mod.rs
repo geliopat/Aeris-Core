@@ -21,11 +21,19 @@
 //! Decoding is pure CPU work over caller-supplied bytes (the engine stays
 //! I/O-free, parity with the provider slice); file/HTTP vehicles are an
 //! integration concern.
+//!
+//! The lookup indexes over the decoded lists and the resource bundle the
+//! engine consumes live in [`index`] (slice B): [`GeoData`] carries the
+//! injected resources; [`RuleChain::compile_with_geo`] validates geo rule
+//! references against it (reference test-load parity) and the matchers
+//! consult it per connection.
 
+pub(crate) mod index;
 mod mmdb;
 mod proto;
 mod regex;
 
+pub use index::{GeoData, GeoIpIndexSet, GeoSiteIndexSet};
 pub use mmdb::{Mmdb, MmdbError, MmdbMetadata, MmdbValue};
 pub use proto::{
     GeoIpCidr, GeoIpEntry, GeoSiteDomain, GeoSiteDomainKind, GeoSiteEntry, GeodataError,

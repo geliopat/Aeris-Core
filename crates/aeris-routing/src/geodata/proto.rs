@@ -9,12 +9,17 @@
 //! GeoSiteList { repeated GeoSite entry = 1; }
 //! GeoSite     { string country_code = 1; repeated Domain domain = 2; }
 //! Domain      { Type type = 1; string value = 2; repeated Attribute attribute = 3; }
+//! Attribute   { string key = 1; oneof typed_value { bool bool_value = 2; int64 int_value = 3; } }
 //! ```
 //!
 //! `GeoIP.country_code` / `GeoSite.country_code` carry the country code /
 //! list name a rule references (`GEOIP,RU` / `GEOSITE,google`); the reference
 //! matches them case-insensitively (`strings.EqualFold`). `Domain.type`
 //! selects the match semantics (see [`GeoSiteDomainKind`]).
+//!
+//! `Domain.attribute` carries the attribute keys the reference `@attr`
+//! filter compares against (`BooleanMatcher` checks key presence only — the
+//! typed value is never consulted, so only the key is decoded).
 //!
 //! The wire decoding here is hand-rolled (D-40: no new upstream; the schema
 //! is small and stable). Only the field numbers/wire types above are
@@ -98,6 +103,9 @@ pub struct GeoSiteDomain {
     pub kind: GeoSiteDomainKind,
     /// Pattern value.
     pub value: String,
+    /// Attribute keys (reference `Domain.Attribute[].key`; the typed value
+    /// is never consulted by the `@attr` filter, so it is not decoded).
+    pub attrs: Vec<String>,
 }
 
 /// A decoded `GeoSite` entry (one list/category).
@@ -340,6 +348,7 @@ fn decode_domain(bytes: &[u8]) -> Result<GeoSiteDomain, GeodataError> {
     // but require the field to be well-formed when present.
     let mut kind = GeoSiteDomainKind::Plain;
     let mut value = String::new();
+    let mut attrs = Vec::new();
     while !reader.at_end() {
         let (field, wire) = reader.tag()?;
         match (field, wire) {
@@ -354,10 +363,27 @@ fn decode_domain(bytes: &[u8]) -> Result<GeoSiteDomain, GeodataError> {
                 };
             }
             (2, 2) => value = reader.string_field()?,
+            (3, 2) => attrs.push(decode_attribute_key(reader.bytes_field()?)?),
             _ => reader.skip(wire)?,
         }
     }
-    Ok(GeoSiteDomain { kind, value })
+    Ok(GeoSiteDomain { kind, value, attrs })
+}
+
+/// Decodes one `Domain.Attribute` record: the key (field 1) is the only
+/// part the reference `@attr` filter consumes; the typed-value oneof is
+/// skipped.
+fn decode_attribute_key(bytes: &[u8]) -> Result<String, GeodataError> {
+    let mut reader = Reader::new(bytes);
+    let mut key = String::new();
+    while !reader.at_end() {
+        let (field, wire) = reader.tag()?;
+        match (field, wire) {
+            (1, 2) => key = reader.string_field()?,
+            _ => reader.skip(wire)?,
+        }
+    }
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -463,6 +489,35 @@ mod tests {
         assert_eq!(decoded[0].domains.len(), 1);
         assert_eq!(decoded[0].domains[0].kind, GeoSiteDomainKind::Domain);
         assert_eq!(decoded[0].domains[0].value, "example.com");
+    }
+
+    #[test]
+    fn decodes_domain_attribute_keys() {
+        // Attribute { key = "ads" } (field 3 of Domain); the typed-value
+        // oneof (fields 2/3 of Attribute) must be skipped, not decoded.
+        let mut attribute = Vec::new();
+        put_bytes(&mut attribute, 1, b"ads");
+        put_varint_field(&mut attribute, 2, 1); // bool_value = true (ignored)
+        let mut domain = Vec::new();
+        put_varint_field(&mut domain, 1, 2); // Domain
+        put_bytes(&mut domain, 2, b"doubleclick.net");
+        put_bytes(&mut domain, 3, &attribute);
+        // A second attribute without a key: an empty key is kept (the
+        // reference GetKey default is "").
+        let mut empty_attribute = Vec::new();
+        put_varint_field(&mut empty_attribute, 3, 42); // int_value (ignored)
+        put_bytes(&mut domain, 3, &empty_attribute);
+        let mut site = Vec::new();
+        put_bytes(&mut site, 1, b"list");
+        put_bytes(&mut site, 2, &domain);
+        let mut list = Vec::new();
+        put_bytes(&mut list, 1, &site);
+
+        let decoded = decode_geosite_list(&list).expect("decode");
+        assert_eq!(
+            decoded[0].domains[0].attrs,
+            vec!["ads".to_owned(), String::new()]
+        );
     }
 
     #[test]
