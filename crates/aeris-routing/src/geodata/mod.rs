@@ -14,6 +14,9 @@
 //! - **MaxMind DB** (`.mmdb`, `.metadb`) — the reader in [`mmdb`], used for
 //!   `ASN.mmdb` and the geoip-mmdb variants (`geoip.metadb`,
 //!   `Country.mmdb`).
+//! - **RE2-subset regexes** — the matcher in [`regex`] for `GEOSITE`
+//!   `Regex`-kind domains (hand-rolled per D-40; fail-closed outside the
+//!   supported subset).
 //!
 //! Decoding is pure CPU work over caller-supplied bytes (the engine stays
 //! I/O-free, parity with the provider slice); file/HTTP vehicles are an
@@ -21,9 +24,11 @@
 
 mod mmdb;
 mod proto;
+mod regex;
 
 pub use mmdb::{Mmdb, MmdbError, MmdbMetadata, MmdbValue};
 pub use proto::{
     GeoIpCidr, GeoIpEntry, GeoSiteDomain, GeoSiteDomainKind, GeoSiteEntry, GeodataError,
     decode_geoip_list, decode_geosite_list,
 };
+pub use regex::{Regex, RegexError};
