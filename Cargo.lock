@@ -118,8 +118,16 @@ dependencies = [
 name = "aeris-reload"
 version = "0.1.0"
 dependencies = [
+ "aeris-tls",
+ "base64 0.23.1",
  "blake2",
+ "bytes",
  "digest 0.10.7",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "serde",
  "serde_json",
  "thiserror",

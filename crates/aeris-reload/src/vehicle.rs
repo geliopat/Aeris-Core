@@ -80,6 +80,25 @@ pub enum VehicleError {
     /// reference's 20 s default).
     #[error("vehicle read timed out")]
     Timeout,
+    /// TLS configuration failure (parity: `ca.GetTLSConfig` error; Aeris
+    /// fails closed when the system trust store yields no roots —
+    /// `aeris_tls::system_client_config`).
+    #[error("TLS configuration error: {0}")]
+    Tls(String),
+    /// URL rejected by the parser (parity: `url.Parse` / `http.NewRequest`
+    /// errors; Aeris restricts provider URLs to the http/https schemes).
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
+    /// Header name or value rejected (divergence: `hyper` validates header
+    /// syntax strictly at build time; Go's `http.Header.Add` accepts
+    /// arbitrary strings and fails at write time).
+    #[error("invalid header: {0}")]
+    InvalidHeader(String),
+    /// Redirect chain exceeded the reference's default limit (parity: Go
+    /// `http.Client` default `CheckRedirect` policy — ten redirects, then
+    /// an error).
+    #[error("too many redirects")]
+    TooManyRedirects,
 }
 
 /// Result of a vehicle read; parity `Read(ctx, oldHash)` named returns.
@@ -170,8 +189,9 @@ impl Vehicle for FileVehicle {
 
 /// Parity `resource.safeWrite`: create the parent directory when missing,
 /// then write the file. `create_dir_all` is idempotent, collapsing the
-/// reference's `os.Stat` pre-check to the same outcome.
-fn safe_write(path: &str, buf: &[u8]) -> Result<(), VehicleError> {
+/// reference's `os.Stat` pre-check to the same outcome. Shared by the file
+/// and HTTP vehicles (parity: both call `safeWrite`).
+pub(crate) fn safe_write(path: &str, buf: &[u8]) -> Result<(), VehicleError> {
     let parent = paths::dir(path);
     std::fs::create_dir_all(&parent)?;
     std::fs::write(path, buf)?;
