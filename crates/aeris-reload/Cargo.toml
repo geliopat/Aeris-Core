@@ -44,3 +44,11 @@ base64 = "=0.23.1"
 # free of config concerns: it consumes `serde_json::Value` mappings, not
 # aeris-config types (no dependency cycle).
 aeris-routing = { path = "../aeris-routing", version = "=0.1.0" }
+
+[dev-dependencies]
+# Prod-smoke config parsing (stage 8 п.4 срез R5, D-37): the audited
+# structural config parser — internal workspace crate, locked pins, no
+# new upstream (docs/DEPENDENCY-POLICY.md). Dev-only: the library stays
+# free of config concerns, and aeris-config does not depend on
+# aeris-reload (no cycle).
+aeris-config = { path = "../aeris-config", version = "=0.1.0" }
