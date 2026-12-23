@@ -83,6 +83,33 @@ impl CidrPrefix {
         self.bits
     }
 
+    /// Constructs a prefix from an already-aligned network address (MRS
+    /// range decomposition produces aligned blocks the text parser cannot
+    /// express). Rejects out-of-range bit counts and non-aligned
+    /// addresses.
+    pub(crate) fn from_aligned(addr: IpAddr, bits: u8) -> Option<Self> {
+        let max_length = if addr.is_ipv4() { 32 } else { 128 };
+        if bits > max_length {
+            return None;
+        }
+        let aligned = match addr {
+            IpAddr::V4(a) => {
+                let value = u32::from(a);
+                let mask = if bits == 0 { 0 } else { !0u32 << (32 - bits) };
+                value & mask == value
+            }
+            IpAddr::V6(a) => {
+                let value = u128::from(a);
+                let mask = if bits == 0 { 0 } else { !0u128 << (128 - bits) };
+                value & mask == value
+            }
+        };
+        if !aligned {
+            return None;
+        }
+        Some(Self { addr, bits })
+    }
+
     /// Reference semantics: same family only, masked comparison
     /// (`netip.Prefix.Contains`).
     pub fn contains(&self, ip: IpAddr) -> bool {

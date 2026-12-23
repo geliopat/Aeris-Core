@@ -19,6 +19,14 @@ pub enum Network {
 ///
 /// `dst_ip` may be written by the resolution hook during a match pass (see
 /// [`Metadata::set_dst_ip`]); every other field is read-only for matching.
+///
+/// Geo caches mirror the reference metadata (`SrcGeoIP`/`DstGeoIP` as
+/// `[]string`, `SrcIPASN`/`DstIPASN` as `string`): the geoip caches are
+/// `None` until a `GEOIP` rule queries them — the mmdb mode distinguishes
+/// "never queried" from "queried, empty result" (reference nil-check
+/// parity), the geodata mode accumulates matched countries across rules.
+/// The ASN strings record the last lookup result (`"<asn> <org>"`, written
+/// even on a lookup miss); they are diagnostics, not match inputs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Metadata {
     network: Option<Network>,
@@ -28,6 +36,10 @@ pub struct Metadata {
     domain: Option<String>,
     process_name: Option<String>,
     process_path: Option<String>,
+    src_geoip: Option<Vec<String>>,
+    dst_geoip: Option<Vec<String>>,
+    src_ip_asn: String,
+    dst_ip_asn: String,
 }
 
 impl Metadata {
@@ -106,6 +118,28 @@ impl Metadata {
         self.process_path.as_deref()
     }
 
+    /// Source geoip cache (reference `SrcGeoIP`); `None` until a `GEOIP`
+    /// rule queries it.
+    pub fn src_geoip(&self) -> Option<&[String]> {
+        self.src_geoip.as_deref()
+    }
+
+    /// Destination geoip cache (reference `DstGeoIP`); `None` until a
+    /// `GEOIP` rule queries it.
+    pub fn dst_geoip(&self) -> Option<&[String]> {
+        self.dst_geoip.as_deref()
+    }
+
+    /// Source ASN record (reference `SrcIPASN`: `"<asn> <org>"`).
+    pub fn src_ip_asn(&self) -> &str {
+        &self.src_ip_asn
+    }
+
+    /// Destination ASN record (reference `DstIPASN`: `"<asn> <org>"`).
+    pub fn dst_ip_asn(&self) -> &str {
+        &self.dst_ip_asn
+    }
+
     /// Writes a resolved destination address during a match pass.
     ///
     /// Parity: the reference resolution helper stores the resolved address
@@ -115,11 +149,48 @@ impl Metadata {
         self.dst_ip = Some(ip);
     }
 
+    /// Reference parity (`metadata.DstGeoIP = codes`): the mmdb-mode GEOIP
+    /// matcher stores the lookup result — including an empty one (the
+    /// reference nil-check then short-circuits later rules).
+    pub(crate) fn set_src_geoip(&mut self, codes: Vec<String>) {
+        self.src_geoip = Some(codes);
+    }
+
+    /// Reference parity (`metadata.DstGeoIP = codes`).
+    pub(crate) fn set_dst_geoip(&mut self, codes: Vec<String>) {
+        self.dst_geoip = Some(codes);
+    }
+
+    /// Reference parity (`metadata.SrcGeoIP = append(..., country)`): the
+    /// geodata-mode GEOIP matcher accumulates matched countries.
+    pub(crate) fn append_src_geoip(&mut self, country: String) {
+        self.src_geoip.get_or_insert_with(Vec::new).push(country);
+    }
+
+    /// Reference parity (`metadata.DstGeoIP = append(..., country)`).
+    pub(crate) fn append_dst_geoip(&mut self, country: String) {
+        self.dst_geoip.get_or_insert_with(Vec::new).push(country);
+    }
+
+    /// Reference parity (`metadata.SrcIPASN = asn + " " + aso`).
+    pub(crate) fn set_src_ip_asn(&mut self, value: String) {
+        self.src_ip_asn = value;
+    }
+
+    /// Reference parity (`metadata.DstIPASN = asn + " " + aso`).
+    pub(crate) fn set_dst_ip_asn(&mut self, value: String) {
+        self.dst_ip_asn = value;
+    }
+
     /// Reference parity (`Metadata.SwapSrcDst`): swaps source and
-    /// destination addresses. Engine-internal: `RULE-SET` `src` matching
-    /// swaps for the duration of the provider match and restores after.
+    /// destination addresses, geoip caches and ASN records (the reference
+    /// also swaps ports, which Aeris does not model). Engine-internal:
+    /// `RULE-SET` `src` matching swaps for the duration of the provider
+    /// match and restores after.
     pub(crate) fn swap_src_dst(&mut self) {
         std::mem::swap(&mut self.src_ip, &mut self.dst_ip);
+        std::mem::swap(&mut self.src_geoip, &mut self.dst_geoip);
+        std::mem::swap(&mut self.src_ip_asn, &mut self.dst_ip_asn);
     }
 }
 
@@ -163,5 +234,55 @@ mod tests {
         let mut md = Metadata::new().with_dst_ip("127.0.0.1".parse().unwrap());
         md.set_dst_ip("::1".parse().unwrap());
         assert_eq!(md.dst_ip().unwrap().to_string(), "::1");
+    }
+
+    #[test]
+    fn geo_caches_default_to_never_queried() {
+        let md = Metadata::new();
+        // Reference parity: nil until queried (distinct from an empty
+        // queried result).
+        assert!(md.src_geoip().is_none());
+        assert!(md.dst_geoip().is_none());
+        assert_eq!(md.src_ip_asn(), "");
+        assert_eq!(md.dst_ip_asn(), "");
+    }
+
+    #[test]
+    fn geo_cache_write_and_append() {
+        let mut md = Metadata::new();
+        md.set_dst_geoip(vec!["us".to_owned()]);
+        md.append_dst_geoip("ca".to_owned());
+        assert_eq!(
+            md.dst_geoip(),
+            Some(&["us".to_owned(), "ca".to_owned()][..])
+        );
+        // Append on a never-queried cache initialises it.
+        md.append_src_geoip("de".to_owned());
+        assert_eq!(md.src_geoip(), Some(&["de".to_owned()][..]));
+        // An empty queried result stays Some (mmdb-mode nil-check parity).
+        let mut md = Metadata::new();
+        md.set_src_geoip(Vec::new());
+        assert_eq!(md.src_geoip(), Some(&[][..]));
+    }
+
+    #[test]
+    fn swap_covers_geo_fields() {
+        let mut md = Metadata::new()
+            .with_src_ip("1.1.1.1".parse().unwrap())
+            .with_dst_ip("8.8.8.8".parse().unwrap());
+        md.set_src_geoip(vec!["au".to_owned()]);
+        md.set_dst_geoip(vec!["us".to_owned()]);
+        md.set_src_ip_asn("13335 Cloudflare, Inc.".to_owned());
+        md.set_dst_ip_asn("15169 Google LLC".to_owned());
+        md.swap_src_dst();
+        assert_eq!(md.src_ip().unwrap().to_string(), "8.8.8.8");
+        assert_eq!(md.dst_ip().unwrap().to_string(), "1.1.1.1");
+        assert_eq!(md.src_geoip(), Some(&["us".to_owned()][..]));
+        assert_eq!(md.dst_geoip(), Some(&["au".to_owned()][..]));
+        assert_eq!(md.src_ip_asn(), "15169 Google LLC");
+        assert_eq!(md.dst_ip_asn(), "13335 Cloudflare, Inc.");
+        // Swap is an involution.
+        md.swap_src_dst();
+        assert_eq!(md.src_geoip(), Some(&["au".to_owned()][..]));
     }
 }

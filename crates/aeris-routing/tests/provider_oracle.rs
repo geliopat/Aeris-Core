@@ -15,9 +15,12 @@
 //! ```
 //!
 //! The harness avoids rule types that need runtime resources or the
-//! tunnel registry (GEOSITE/IP-ASN initialise geodata at parse time;
-//! nested RULE-SET needs the provider registry) — those paths are
-//! covered by the unit/integration tests instead.
+//! tunnel registry (GEOIP/GEOSITE/IP-ASN initialise geodata at parse
+//! time; nested RULE-SET needs the provider registry). The geodata
+//! paths have their own oracle harness over the owner's corpus
+//! (`geo_oracle.rs` plus the reference-side `oracle_geo_test.go`,
+//! documented there); the nested RULE-SET path stays with the
+//! unit/integration tests.
 //!
 //! This test replays both sides and compares:
 //! - compile errors (reference `ErrNoPayload` <-> `ProviderError::NoPayload`),

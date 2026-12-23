@@ -34,15 +34,25 @@
 //!   match — the reference walk on such inputs is implementation-defined
 //!   (byte-reversal and wildcard-cursor artifacts), realistic hosts are
 //!   unaffected, and rejection is the fail-safe direction.
-//! - `Mrs` format is accepted by [`RuleFormat::parse`] but compilation
-//!   fails with [`ProviderError::MrsUnsupported`] until the MRS reader
-//!   lands (stage 8, sub-item 3, slice C).
+//! - MRS IP bodies: the reference `IsContain` binary-searches the range
+//!   list, which is only sound because the writer merges (sorts) ranges
+//!   before encoding. Aeris checks containment directly over the
+//!   decomposed prefixes — identical results for writer-produced files,
+//!   well-defined results for hand-crafted unsorted ones. Invalid ranges
+//!   (mixed families, `from > to`) never match, matching the reference's
+//!   `IPRange.IsValid` gate.
+//! - MRS domain bodies: reconstructed patterns must already be
+//!   lowercased and wildcard-clean (the writer lowercases at insert and
+//!   never stores a stray `+`/`*` label); anything else fails closed as
+//!   body corruption instead of being silently normalized.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde_json::Value;
 
+use crate::geodata::{BEHAVIOR_DOMAIN, BEHAVIOR_IPCIDR, MrsBody, MrsError, decode_mrs};
 use crate::matcher::{MatchContext, match_rule};
 use crate::metadata::Metadata;
 use crate::rule::{CidrPrefix, Rule, parse_classical_entry};
@@ -154,9 +164,9 @@ pub enum ProviderError {
     NoPayload,
     /// Payload is not valid UTF-8 (Aeris fail-closed divergence).
     InvalidEncoding,
-    /// `mrs` binary format: accepted by the vocabulary but not yet
-    /// readable (stage 8, sub-item 3, slice C).
-    MrsUnsupported,
+    /// `mrs` binary payload failure; carries the reader taxonomy
+    /// ([`MrsError`]), which likewise carries no profile value.
+    Mrs(MrsError),
 }
 
 impl fmt::Display for ProviderError {
@@ -164,7 +174,7 @@ impl fmt::Display for ProviderError {
         match self {
             Self::NoPayload => f.write_str("rule-provider payload has no payload/rules head"),
             Self::InvalidEncoding => f.write_str("rule-provider payload is not valid UTF-8"),
-            Self::MrsUnsupported => f.write_str("mrs rule-provider format is not supported yet"),
+            Self::Mrs(error) => write!(f, "mrs rule-provider payload: {error}"),
         }
     }
 }
@@ -352,6 +362,7 @@ impl RuleSetStrategy {
         md: &mut Metadata,
         ctx: &mut MatchContext<'_>,
         providers: &RuleProviderSet,
+        geo: &crate::geodata::GeoData,
     ) -> bool {
         match self {
             // Classical entries never contain SUB-RULE (rejected at
@@ -362,7 +373,7 @@ impl RuleSetStrategy {
                 let empty: BTreeMap<String, Vec<Rule>> = BTreeMap::new();
                 rules
                     .iter()
-                    .any(|rule| match_rule(rule, md, ctx, &empty, providers).is_some())
+                    .any(|rule| match_rule(rule, md, ctx, &empty, providers, geo).is_some())
             }
             // Reference parity: `strings.ToLower(metadata.RuleHost())`
             // before `DomainSet.Has`.
@@ -556,6 +567,98 @@ fn parse_text_payload(text: &str, builder: &mut StrategyBuilder) {
 }
 
 // ---------------------------------------------------------------------------
+// MRS integration (stage 8, sub-item 3, slice C)
+// ---------------------------------------------------------------------------
+
+/// Reference `Foreach` conversion of one internal domain key plus the
+/// Aeris fail-closed validation layer:
+///
+/// 1. strip one trailing `+` marker and reverse back to domain order
+///    (reference `utils.Reverse(strings.TrimSuffix(key, '+'))`);
+/// 2. require valid UTF-8;
+/// 3. reject any remaining `+` — the reference `Has` treats a stray `+`
+///    label as match-anything, which the pattern model cannot represent;
+///    writer-produced keys never carry one;
+/// 4. require the stored form to be already lowercased (the writer
+///    lowercases at insert);
+/// 5. run the shared pattern validator.
+fn mrs_pattern_from_key(key: &[u8]) -> Result<String, ()> {
+    let trimmed = key.strip_suffix(b"+").unwrap_or(key);
+    let mut reversed = trimmed.to_vec();
+    reversed.reverse();
+    let pattern = std::str::from_utf8(&reversed).map_err(|_| ())?;
+    if pattern.contains('+') || pattern != pattern.to_lowercase() {
+        return Err(());
+    }
+    valid_and_split_domain(pattern).map_err(|_| ())?;
+    Ok(pattern.to_owned())
+}
+
+/// Decomposes one inclusive IP range into the minimal aligned prefix list
+/// covering it exactly (reference parity: containment over the range is
+/// containment over the decomposition). Returns `None` for ranges the
+/// reference deems invalid (mixed families, `from > to`) — such ranges
+/// never match (`IPRange.IsValid` gate).
+fn range_to_prefixes(from: IpAddr, to: IpAddr) -> Option<Vec<CidrPrefix>> {
+    match (from, to) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let mut prefixes = Vec::new();
+            // u64 arithmetic: `cur` stays within 2^32; `trailing_zeros(0)`
+            // = 64 is capped by `max_k` (<= 32) below.
+            let mut cur = u32::from(a) as u64;
+            let end = u32::from(b) as u64;
+            if cur > end {
+                return None;
+            }
+            while cur <= end {
+                let align = cur.trailing_zeros();
+                // Largest block with 2^k - 1 <= end - cur.
+                let room = (end - cur) + 1; // <= 2^32, fits u64
+                let max_k = 63 - room.leading_zeros();
+                let block_bits = align.min(max_k);
+                let addr = IpAddr::V4(Ipv4Addr::from(cur as u32));
+                prefixes.push(CidrPrefix::from_aligned(addr, (32 - block_bits) as u8)?);
+                if block_bits == 32 {
+                    break; // Whole space covered.
+                }
+                cur += 1u64 << block_bits;
+            }
+            Some(prefixes)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let mut prefixes = Vec::new();
+            let mut cur = u128::from(a);
+            let end = u128::from(b);
+            if cur > end {
+                return None;
+            }
+            while cur <= end {
+                let align = cur.trailing_zeros();
+                let slack = end - cur;
+                // Largest block with 2^k - 1 <= slack; slack + 1 can
+                // reach 2^128 only when slack is maximal.
+                let max_k = if slack == u128::MAX {
+                    128
+                } else {
+                    127 - (slack + 1).leading_zeros()
+                };
+                let block_bits = align.min(max_k);
+                let addr = IpAddr::V6(Ipv6Addr::from(cur));
+                prefixes.push(CidrPrefix::from_aligned(addr, (128 - block_bits) as u8)?);
+                if block_bits == 128 {
+                    break; // Whole space covered.
+                }
+                cur += 1u128 << block_bits;
+            }
+            Some(prefixes)
+        }
+        // Mixed families: reference `IPRange.IsValid` rejects (BitLen
+        // mismatch); such ranges never match.
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Compilation
 // ---------------------------------------------------------------------------
 
@@ -659,28 +762,86 @@ impl CompiledProvider {
         md: &mut Metadata,
         ctx: &mut MatchContext<'_>,
         providers: &RuleProviderSet,
+        geo: &crate::geodata::GeoData,
     ) -> bool {
-        self.strategy.matches(md, ctx, providers)
+        self.strategy.matches(md, ctx, providers, geo)
+    }
+
+    /// Classical rules of the provider (chain-compile geo validation
+    /// walks them; other behaviors carry no rule trees).
+    pub(crate) fn classical_rules(&self) -> Option<&[Rule]> {
+        match &self.strategy {
+            RuleSetStrategy::Classical(rules) => Some(rules),
+            _ => None,
+        }
     }
 }
 
 /// Compiles one provider payload (file/HTTP vehicle bytes handed over by
 /// the integration layer).
 ///
-/// Reference `rulesParse` parity: format dispatch (`mrs` not yet
-/// readable), the YAML/text extraction state machines, per-entry skip
-/// counting. Fails closed on a missing YAML head and on invalid UTF-8.
+/// Reference `rulesParse` parity: format dispatch, the YAML/text
+/// extraction state machines, per-entry skip counting. The `mrs` branch
+/// reads binary payloads (no UTF-8 gate) through the MRS reader; the
+/// compiled strategy takes the envelope count verbatim (reference
+/// `FromMrs`). Fails closed on a missing YAML head, invalid UTF-8 in
+/// text formats, and every MRS corruption class.
 pub fn compile_provider(
     behavior: RuleBehavior,
     format: RuleFormat,
     payload: &[u8],
 ) -> Result<CompiledProvider, ProviderError> {
-    let text = std::str::from_utf8(payload).map_err(|_| ProviderError::InvalidEncoding)?;
     let mut builder = StrategyBuilder::new(behavior);
     match format {
-        RuleFormat::Yaml => parse_yaml_payload(text, &mut builder)?,
-        RuleFormat::Text => parse_text_payload(text, &mut builder),
-        RuleFormat::Mrs => return Err(ProviderError::MrsUnsupported),
+        RuleFormat::Mrs => {
+            // Reference parity: the classical strategy is not an MRS
+            // strategy — the type assertion fails before any byte is
+            // read (`ErrInvalidFormat`).
+            if behavior == RuleBehavior::Classical {
+                return Err(ProviderError::Mrs(MrsError::ClassicalBehavior));
+            }
+            let expected_behavior = match behavior {
+                RuleBehavior::Domain => BEHAVIOR_DOMAIN,
+                RuleBehavior::IpCidr => BEHAVIOR_IPCIDR,
+                RuleBehavior::Classical => unreachable!("gated above"),
+            };
+            let decoded = decode_mrs(payload, expected_behavior).map_err(ProviderError::Mrs)?;
+            // Reference parity: `FromMrs` takes the envelope count
+            // verbatim (negative counts were rejected in the reader).
+            let count = usize::try_from(decoded.count)
+                .map_err(|_| ProviderError::Mrs(MrsError::NegativeCount))?;
+            match decoded.body {
+                MrsBody::DomainPatterns(keys) => {
+                    for key in keys {
+                        let pattern = mrs_pattern_from_key(&key)
+                            .map_err(|_| ProviderError::Mrs(MrsError::InvalidBody))?;
+                        builder
+                            .domains
+                            .insert(&pattern)
+                            .map_err(|_| ProviderError::Mrs(MrsError::InvalidBody))?;
+                    }
+                }
+                MrsBody::IpRanges(ranges) => {
+                    for (from, to) in ranges {
+                        // Invalid ranges (mixed families, from > to)
+                        // contribute nothing — the reference never
+                        // matches them either.
+                        if let Some(prefixes) = range_to_prefixes(from, to) {
+                            builder.cidrs.extend(prefixes);
+                        }
+                    }
+                }
+            }
+            builder.inserted = count;
+        }
+        _ => {
+            let text = std::str::from_utf8(payload).map_err(|_| ProviderError::InvalidEncoding)?;
+            match format {
+                RuleFormat::Yaml => parse_yaml_payload(text, &mut builder)?,
+                RuleFormat::Text => parse_text_payload(text, &mut builder),
+                RuleFormat::Mrs => unreachable!("handled above"),
+            }
+        }
     }
     let (strategy, stats) = builder.finish();
     Ok(CompiledProvider {
@@ -747,6 +908,12 @@ impl RuleProviderSet {
     /// Provider names in deterministic (sorted) order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.providers.keys().map(String::as_str)
+    }
+
+    /// Providers in deterministic (sorted-by-name) order — the chain
+    /// compile geo-validation walk.
+    pub(crate) fn values(&self) -> impl Iterator<Item = &CompiledProvider> {
+        self.providers.values()
     }
 }
 
@@ -1103,7 +1270,12 @@ mod tests {
         let mut md = Metadata::new().with_domain("WWW.Example.Com");
         let mut ctx = context(None);
         let providers = RuleProviderSet::new();
-        assert!(strategy.matches(&mut md, &mut ctx, &providers));
+        assert!(strategy.matches(
+            &mut md,
+            &mut ctx,
+            &providers,
+            &crate::geodata::GeoData::new()
+        ));
     }
 
     #[test]
@@ -1133,10 +1305,20 @@ mod tests {
         let mut md = Metadata::new().with_dst_ip(ip("10.1.2.3"));
         let mut ctx = context(None);
         let providers = RuleProviderSet::new();
-        assert!(strategy.matches(&mut md, &mut ctx, &providers));
+        assert!(strategy.matches(
+            &mut md,
+            &mut ctx,
+            &providers,
+            &crate::geodata::GeoData::new()
+        ));
         let mut md = Metadata::new().with_dst_ip(ip("11.1.2.3"));
         let mut ctx = context(None);
-        assert!(!strategy.matches(&mut md, &mut ctx, &providers));
+        assert!(!strategy.matches(
+            &mut md,
+            &mut ctx,
+            &providers,
+            &crate::geodata::GeoData::new()
+        ));
     }
 
     #[test]
@@ -1150,7 +1332,12 @@ mod tests {
         let mut resolver = StaticResolver(ip("93.184.216.34"));
         let mut ctx = context(Some(&mut resolver));
         let providers = RuleProviderSet::new();
-        assert!(strategy.matches(&mut md, &mut ctx, &providers));
+        assert!(strategy.matches(
+            &mut md,
+            &mut ctx,
+            &providers,
+            &crate::geodata::GeoData::new()
+        ));
         // Resolution stored back into the metadata (reference parity).
         assert_eq!(md.dst_ip(), Some(ip("93.184.216.34")));
     }
@@ -1166,18 +1353,330 @@ mod tests {
         let mut ctx = context(Some(&mut resolver));
         ctx.resolution_disabled = true; // RULE-SET src/no-resolve gating
         let providers = RuleProviderSet::new();
-        assert!(!strategy.matches(&mut md, &mut ctx, &providers));
+        assert!(!strategy.matches(
+            &mut md,
+            &mut ctx,
+            &providers,
+            &crate::geodata::GeoData::new()
+        ));
         assert_eq!(md.dst_ip(), None);
     }
 
-    // -- mrs placeholder --------------------------------------------------------
+    // -- MRS integration (slice C) -------------------------------------------
+
+    use crate::geodata::{FRAME_MAGIC, MRS_MAGIC};
+
+    /// One raw-block zstd frame (1 KiB window; test bodies stay small).
+    fn zstd_raw_frame(data: &[u8]) -> Vec<u8> {
+        let bh = 1u32 | ((data.len() as u32) << 3); // last block
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x00); // FHD: no flags
+        frame.push(0x00); // window descriptor: 1 KiB
+        frame.push(bh as u8);
+        frame.push((bh >> 8) as u8);
+        frame.push((bh >> 16) as u8);
+        frame.extend_from_slice(data);
+        frame
+    }
+
+    /// Envelope + body wrapped in a raw zstd frame.
+    fn mrs_payload(behavior: u8, count: i64, body: &[u8]) -> Vec<u8> {
+        let mut content = Vec::new();
+        content.extend_from_slice(&MRS_MAGIC);
+        content.push(behavior);
+        content.extend_from_slice(&count.to_be_bytes());
+        content.extend_from_slice(&0i64.to_be_bytes()); // extra length
+        content.extend_from_slice(body);
+        zstd_raw_frame(&content)
+    }
+
+    /// Test-only succinct builder mirroring the reference construction.
+    fn build_domain_body(keys: &[Vec<u8>]) -> Vec<u8> {
+        let mut sorted: Vec<&Vec<u8>> = keys.iter().collect();
+        sorted.sort();
+        sorted.dedup();
+
+        let mut leaves = vec![0u64];
+        let mut bitmap = vec![0u64];
+        let mut labels: Vec<u8> = Vec::new();
+        let set_bit = |bm: &mut Vec<u64>, i: usize, v: u64| {
+            while i / 64 >= bm.len() {
+                bm.push(0);
+            }
+            bm[i / 64] |= v << (i % 64);
+        };
+
+        let mut node_id = 0usize;
+        let mut queue: Vec<(usize, usize)> = vec![(0, sorted.len())];
+        let mut l_idx = 0usize;
+        let mut col = 0usize;
+        while !queue.is_empty() {
+            let mut next: Vec<(usize, usize)> = Vec::new();
+            for &(s, e) in &queue {
+                let mut s = s;
+                if col == sorted[s].len() {
+                    set_bit(&mut leaves, node_id, 1);
+                    s += 1;
+                }
+                let mut j = s;
+                while j < e {
+                    let frm = j;
+                    while j < e && sorted[j][col] == sorted[frm][col] {
+                        j += 1;
+                    }
+                    next.push((frm, j));
+                    labels.push(sorted[frm][col]);
+                    set_bit(&mut bitmap, l_idx, 0);
+                    l_idx += 1;
+                }
+                set_bit(&mut bitmap, l_idx, 1);
+                l_idx += 1;
+                node_id += 1;
+            }
+            queue = next;
+            col += 1;
+        }
+
+        let mut body = vec![1u8];
+        body.extend_from_slice(&(leaves.len() as i64).to_be_bytes());
+        for w in &leaves {
+            body.extend_from_slice(&w.to_be_bytes());
+        }
+        body.extend_from_slice(&(bitmap.len() as i64).to_be_bytes());
+        for w in &bitmap {
+            body.extend_from_slice(&w.to_be_bytes());
+        }
+        body.extend_from_slice(&(labels.len() as i64).to_be_bytes());
+        body.extend_from_slice(&labels);
+        body
+    }
+
+    fn rev(domain: &str) -> Vec<u8> {
+        domain.bytes().rev().collect()
+    }
+
+    fn ip_body(ranges: &[(IpAddr, IpAddr)]) -> Vec<u8> {
+        let as16 = |ip: IpAddr| -> [u8; 16] {
+            match ip {
+                IpAddr::V4(v4) => {
+                    let mut b = [0u8; 16];
+                    b[10] = 0xff;
+                    b[11] = 0xff;
+                    b[12..].copy_from_slice(&v4.octets());
+                    b
+                }
+                IpAddr::V6(v6) => v6.octets(),
+            }
+        };
+        let mut body = vec![1u8];
+        body.extend_from_slice(&(ranges.len() as i64).to_be_bytes());
+        for (from, to) in ranges {
+            body.extend_from_slice(&as16(*from));
+            body.extend_from_slice(&as16(*to));
+        }
+        body
+    }
 
     #[test]
-    fn mrs_format_fails_closed_until_slice_c() {
+    fn mrs_classical_behavior_fails_closed() {
+        // Reference: the classical strategy is not an MRS strategy
+        // (`ErrInvalidFormat`) — no byte is read.
         assert_eq!(
             compile_provider(RuleBehavior::Classical, RuleFormat::Mrs, b"whatever").err(),
-            Some(ProviderError::MrsUnsupported)
+            Some(ProviderError::Mrs(MrsError::ClassicalBehavior))
         );
+    }
+
+    #[test]
+    fn mrs_domain_end_to_end() {
+        // Writer-produced keys for the patterns "example.com" and
+        // ".example.com" (the suffix stored via the "+" shorthand).
+        let keys = vec![rev("example.com"), rev("+.example.com")];
+        let body = build_domain_body(&keys);
+        // Envelope count deliberately differs from the pattern count:
+        // reference `FromMrs` takes it verbatim.
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, 5, &body);
+        let provider = compile_provider(RuleBehavior::Domain, RuleFormat::Mrs, &payload).unwrap();
+        assert_eq!(provider.stats().inserted, 5);
+        assert_eq!(provider.stats().skipped, 0);
+        assert_eq!(provider.behavior(), RuleBehavior::Domain);
+        assert_eq!(provider.format(), RuleFormat::Mrs);
+
+        let RuleSetStrategy::Domain(set) = &provider.strategy else {
+            panic!("domain strategy expected");
+        };
+        assert!(set.has("example.com"));
+        assert!(set.has("sub.example.com"));
+        assert!(set.has("deep.sub.example.com"));
+        assert!(!set.has("example.org"));
+        assert!(!set.has("notexample.com"));
+    }
+
+    #[test]
+    fn mrs_domain_wildcard_pattern() {
+        // "*.example.com" stored key survives conversion + validation.
+        let keys = vec![rev("*.example.com")];
+        let body = build_domain_body(&keys);
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, 1, &body);
+        let provider = compile_provider(RuleBehavior::Domain, RuleFormat::Mrs, &payload).unwrap();
+        let RuleSetStrategy::Domain(set) = &provider.strategy else {
+            panic!("domain strategy expected");
+        };
+        assert!(set.has("www.example.com"));
+        assert!(!set.has("example.com")); // '*' consumes exactly one label
+        assert!(!set.has("a.b.example.com"));
+    }
+
+    #[test]
+    fn mrs_domain_rejects_corrupt_patterns() {
+        // Stray '+' (reference Has would match-anything; the pattern
+        // model cannot represent it).
+        let body = build_domain_body(&[b"moc.b+a".to_vec()]);
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, 1, &body);
+        assert_eq!(
+            compile_provider(RuleBehavior::Domain, RuleFormat::Mrs, &payload).err(),
+            Some(ProviderError::Mrs(MrsError::InvalidBody))
+        );
+
+        // Not lowercased (the writer lowercases at insert).
+        let body = build_domain_body(&[rev("EXAMPLE.com")]);
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, 1, &body);
+        assert_eq!(
+            compile_provider(RuleBehavior::Domain, RuleFormat::Mrs, &payload).err(),
+            Some(ProviderError::Mrs(MrsError::InvalidBody))
+        );
+
+        // Non-UTF-8 label bytes.
+        let body = build_domain_body(&[vec![0xff, b'a']]);
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, 1, &body);
+        assert_eq!(
+            compile_provider(RuleBehavior::Domain, RuleFormat::Mrs, &payload).err(),
+            Some(ProviderError::Mrs(MrsError::InvalidBody))
+        );
+
+        // Trailing dot.
+        let body = build_domain_body(&[rev("a.com.")]);
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, 1, &body);
+        assert_eq!(
+            compile_provider(RuleBehavior::Domain, RuleFormat::Mrs, &payload).err(),
+            Some(ProviderError::Mrs(MrsError::InvalidBody))
+        );
+    }
+
+    #[test]
+    fn mrs_ipcidr_end_to_end() {
+        let ranges = vec![
+            // Prefix-aligned range.
+            (
+                IpAddr::V4("1.2.3.0".parse().unwrap()),
+                IpAddr::V4("1.2.3.255".parse().unwrap()),
+            ),
+            // Non-prefix range: decomposed into /32 + /31.
+            (
+                IpAddr::V4("10.0.0.5".parse().unwrap()),
+                IpAddr::V4("10.0.0.7".parse().unwrap()),
+            ),
+            // Invalid ranges never match (reference IsValid gate).
+            (
+                IpAddr::V4("255.0.0.1".parse().unwrap()),
+                IpAddr::V4("255.0.0.0".parse().unwrap()),
+            ),
+            (
+                IpAddr::V4("9.9.9.9".parse().unwrap()),
+                IpAddr::V6("2001:db8::1".parse().unwrap()),
+            ),
+        ];
+        let body = ip_body(&ranges);
+        let payload = mrs_payload(BEHAVIOR_IPCIDR, 4, &body);
+        let provider = compile_provider(RuleBehavior::IpCidr, RuleFormat::Mrs, &payload).unwrap();
+        // Envelope count verbatim (invalid ranges still counted by the
+        // reference writer's source strategy).
+        assert_eq!(provider.stats().inserted, 4);
+
+        let cases = [
+            ("1.2.3.100", true),
+            ("10.0.0.5", true),
+            ("10.0.0.6", true),
+            ("10.0.0.7", true),
+            ("10.0.0.8", false),
+            ("1.2.4.0", false),
+            ("9.9.9.9", false),
+        ];
+        for (text, expected) in cases {
+            let RuleSetStrategy::IpCidr(prefixes) = &provider.strategy else {
+                panic!("ipcidr strategy expected");
+            };
+            let ip = text.parse().unwrap();
+            assert_eq!(
+                prefixes.iter().any(|p| p.contains(ip)),
+                expected,
+                "containment mismatch for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn mrs_ipcidr_v6_range() {
+        let ranges = vec![(
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            IpAddr::V6("2001:db8::3".parse().unwrap()),
+        )];
+        let body = ip_body(&ranges);
+        let payload = mrs_payload(BEHAVIOR_IPCIDR, 1, &body);
+        let provider = compile_provider(RuleBehavior::IpCidr, RuleFormat::Mrs, &payload).unwrap();
+        let RuleSetStrategy::IpCidr(prefixes) = &provider.strategy else {
+            panic!("ipcidr strategy expected");
+        };
+        assert!(
+            prefixes
+                .iter()
+                .any(|p| p.contains("2001:db8::2".parse().unwrap()))
+        );
+        assert!(
+            !prefixes
+                .iter()
+                .any(|p| p.contains("2001:db8::4".parse().unwrap()))
+        );
+    }
+
+    #[test]
+    fn mrs_behavior_mismatch_and_negative_count() {
+        let body = build_domain_body(&[rev("a.com")]);
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, 1, &body);
+        assert_eq!(
+            compile_provider(RuleBehavior::IpCidr, RuleFormat::Mrs, &payload).err(),
+            Some(ProviderError::Mrs(MrsError::BehaviorMismatch))
+        );
+
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, -1, &body);
+        assert_eq!(
+            compile_provider(RuleBehavior::Domain, RuleFormat::Mrs, &payload).err(),
+            Some(ProviderError::Mrs(MrsError::NegativeCount))
+        );
+    }
+
+    #[test]
+    fn mrs_zero_count_is_accepted() {
+        // The reference allows count=0 (matching still works); Aeris
+        // parity: inserted=0, strategy intact.
+        let body = build_domain_body(&[rev("a.com")]);
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, 0, &body);
+        let provider = compile_provider(RuleBehavior::Domain, RuleFormat::Mrs, &payload).unwrap();
+        assert_eq!(provider.stats().inserted, 0);
+        let RuleSetStrategy::Domain(set) = &provider.strategy else {
+            panic!("domain strategy expected");
+        };
+        assert!(set.has("a.com"));
+    }
+
+    #[test]
+    fn mrs_binary_payload_skips_utf8_gate() {
+        // MRS payloads are binary: invalid UTF-8 must NOT trigger the
+        // text-format encoding error (zstd corruption class instead).
+        let err = compile_provider(RuleBehavior::Domain, RuleFormat::Mrs, &[0xff, 0xfe, 0xfd])
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::Mrs(_)));
     }
 
     #[test]
@@ -1222,7 +1721,12 @@ mod tests {
             .with_dst_port(443);
         let mut ctx = context(None);
         let providers = RuleProviderSet::new();
-        assert!(strategy.matches(&mut md, &mut ctx, &providers));
+        assert!(strategy.matches(
+            &mut md,
+            &mut ctx,
+            &providers,
+            &crate::geodata::GeoData::new()
+        ));
         assert_eq!(md.network(), Some(Network::Udp));
         assert_eq!(md.dst_port(), Some(443));
     }

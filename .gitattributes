@@ -1,0 +1,4 @@
+# Bundled data artifacts must stay byte-exact for provenance audits
+# (documented SHA-256 hashes; crates/aeris-routing/data/README.md):
+# no line-ending conversion on checkout/commit.
+crates/aeris-routing/data/** -text
