@@ -31,7 +31,7 @@ use tokio::net::TcpListener;
 /// Synthetic UUID (документированный тестовый аккаунт — тот же, что в
 /// `tcp_tls_interop.rs`).
 const ACCOUNT_UUID: &str = "11223344-5566-7788-9900-aabbccddeeff";
-/// Тестовый пароль троjan-инбаунда (тот же константный профиль, что в
+/// Тестовый пароль trojan-инбаунда (тот же константный профиль, что в
 /// `trojan_interop.rs`).
 const TEST_PASSWORD: &str = "test-password";
 

@@ -1,8 +1,9 @@
 # Builds the Xray-core binary from the pinned baseline (upstream/sources.json)
 # and runs the interop tests against a real server (VLESS-over-TLS,
 # VLESS-over-XHTTP h1 packet-up, VLESS-over-XHTTP/3, VLESS UDP, VLESS-over-
-# XHTTP stream-up/stream-one, VMess-over-TLS TCP/UDP). The reference is used
-# as a black-box server only; nothing is ported into Aeris (clean room).
+# XHTTP stream-up/stream-one, VMess-over-TLS TCP/UDP, GUN/grpc). The reference
+# is used as a black-box server only; nothing is ported into Aeris (clean
+# room).
 #
 # Usage:
 #   pwsh tools/run-xray-interop.ps1 [-XraySrc <dir>] [-SkipBuild]
@@ -203,6 +204,18 @@ Write-Host "`n=== aeris-connect WS/HTTPUpgrade/plain-HTTP interop ===" -Foregrou
 cargo test -p aeris-connect --test ws_http_interop -- --test-threads=1 --nocapture
 $wsHttpExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0 -or $wsHttpExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit wsHttp=$wsHttpExit"
+# 4r. P2 срез I GUN/grpc (PROTO-02): VLESS/VMess/Trojan над GUN-транспортом
+#     (крейт aeris-gun) — против реального Xray grpc-инбаунда (пин-базлайн
+#     cb0b20e). Xray 26.x: grpc-транспорт переписан на grpc-go — h2-путь
+#     /<serviceName>/Tun, фрейминг Hunk{data=1}; провод совпал с mihomo
+#     transport/gun @ af0c8cd6. Покрыто: три протокола + кастомный сервис
+#     (сквозная проверка grpc-opts) + 1 MiB (дисциплина возврата ёмкости h2).
+Write-Host "`n=== aeris-connect GUN (grpc) interop ===" -ForegroundColor Cyan
+# --test-threads=1: тесты поднимают Xray-процесс; параллельный старт гоняет
+# free_port/конфиг-запись (транзиентный bind-коллижн на Windows).
+cargo test -p aeris-connect --test grpc_interop -- --test-threads=1 --nocapture
+$grpcExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0 -or $wsHttpExit -ne 0 -or $grpcExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit wsHttp=$wsHttpExit grpc=$grpcExit"
 exit $exit
