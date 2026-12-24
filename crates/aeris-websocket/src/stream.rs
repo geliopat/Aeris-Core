@@ -1,0 +1,409 @@
+//! Дуплекс-стримы WebSocket-транспорта: [`WsStream`] (кадры RFC 6455) и
+//! [`RawStream`] (сырой passthrough для v2ray-http-upgrade).
+//!
+//! Оба реализуют [`tokio::io::AsyncRead`] / [`AsyncWrite`] / `Unpin`, чтобы
+//! [`crate::Upgraded`] можно было передать в сессию протокола.
+//!
+//! # Write-сторона (почему state-машина)
+//!
+//! `poll_write` кодирует `buf` в **один** бинарный кадр (семантика mihomo
+//! `Write`: один `Write` = один кадр) и выталкивает кадр в `inner`. Крупный
+//! кадр может не помещаться в send-buffer сокета → `inner` возвращает
+//! `Pending`; `write_all` повторит `poll_write` с тем же `buf`. Чтобы не
+//! закодировать кадр дважды, остаток кадра хранится в `frame_buf`/`frame_pos`:
+//! пустой `frame_buf` на входе ⟹ свежий `buf` (кодируем), иначе — продолжаем
+//! выталкивание остатка. `ctrl_buf` (pong на ping) выталкивается **перед**
+//! следующим кадром (порядок control-кадров).
+//!
+//! # Read-сторона
+//!
+//! Сообщения собираются из кадров (реассемблинг фрагментов RFC 6455 §5.4);
+//! control-кадры обрабатываются по пути (ping→pong в `ctrl_buf`, close→EOF).
+//! «Хвост» байтов после хендшейка (`leftover`) — первые байты `recv_buf`.
+//!
+//! # Отклонение (задокументировано)
+//!
+//! На **входящий** close-кадр эхо-кадр не отправляется (mihomo/gobwas эхоит);
+//! закрывающий кадр отправляется только на явный [`AsyncWrite::poll_shutdown`].
+//! Пинг
+//! обрабатывается (pong ставится в очередь и уходит при следующем write/flush).
+
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use crate::frame::{self, FrameHeader};
+use crate::{Error, MAX_FRAME_LEN};
+
+/// Размер чанка чтения из `inner`.
+const READ_CHUNK: usize = 8192;
+
+// ---------------------------------------------------------------------------
+// WsStream (фрейминг)
+// ---------------------------------------------------------------------------
+
+/// WebSocket-дуплекс-поток (кадры RFC 6455) поверх готового стрима `S`.
+#[derive(Debug)]
+pub struct WsStream<S> {
+    inner: S,
+    // --- read side ---
+    recv_buf: Vec<u8>,
+    recv_pos: usize,
+    msg_buf: Vec<u8>,
+    msg_pos: usize,
+    closed: bool,
+    // --- write side ---
+    frame_buf: Vec<u8>,
+    frame_pos: usize,
+    ctrl_buf: Vec<u8>,
+    ctrl_pos: usize,
+    close_sent: bool,
+}
+
+impl<S> WsStream<S> {
+    /// Создать стрим; `leftover` — байты после заголовков хендшейка (первые
+    /// байты потока).
+    pub(crate) fn new(inner: S, leftover: Vec<u8>) -> Self {
+        Self {
+            inner,
+            recv_buf: leftover,
+            recv_pos: 0,
+            msg_buf: Vec::new(),
+            msg_pos: 0,
+            closed: false,
+            frame_buf: Vec::new(),
+            frame_pos: 0,
+            ctrl_buf: Vec::new(),
+            ctrl_pos: 0,
+            close_sent: false,
+        }
+    }
+
+    /// Borrow внутреннего стрима (для владения/shutdown вызывающей стороной).
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    /// Сбросить потреблённый префикс `recv_buf`, чтобы он не рос без bound.
+    fn compact_recv(&mut self) {
+        if self.recv_pos == self.recv_buf.len() {
+            self.recv_buf.clear();
+            self.recv_pos = 0;
+        } else if self.recv_pos >= 4096 {
+            self.recv_buf.drain(..self.recv_pos);
+            self.recv_pos = 0;
+        }
+    }
+
+    /// Попытаться разобрать **один** кадр из `recv_buf`.
+    ///
+    /// * `Ok(None)` — байт пока не хватает (нужно читать ещё);
+    /// * `Ok(Some((hdr, payload)))` — кадр разобран, payload размаскирован,
+    ///   `recv_pos` продвинут;
+    /// * `Err` — повреждённый кадр / превышение потолка.
+    fn try_parse_frame(&mut self) -> Result<Option<(FrameHeader, Vec<u8>)>, Error> {
+        let slice = &self.recv_buf[self.recv_pos..];
+        let Some((hdr, hlen)) = frame::parse_header(slice)? else {
+            return Ok(None);
+        };
+        if hdr.len > MAX_FRAME_LEN as u64 {
+            return Err(Error::FrameTooLarge);
+        }
+        let fend = self
+            .recv_pos
+            .checked_add(hlen)
+            .and_then(|s| s.checked_add(usize::try_from(hdr.len).ok()?))
+            .ok_or(Error::FrameTooLarge)?;
+        if self.recv_buf.len() < fend {
+            return Ok(None); // payload ещё не дочитан
+        }
+        let mut payload = self.recv_buf[self.recv_pos + hlen..fend].to_vec();
+        frame::unmask_in_place(&hdr, &mut payload);
+        self.recv_pos = fend;
+        self.compact_recv();
+        Ok(Some((hdr, payload)))
+    }
+
+    /// Обработать data-кадр: наполнить `msg_buf`; вернуть `true`, если сообще-
+    /// ние завершено (FIN).
+    fn handle_data_frame(&mut self, hdr: &FrameHeader, payload: &[u8]) -> bool {
+        if hdr.opcode == frame::OPCODE_CONTINUATION {
+            self.msg_buf.extend_from_slice(payload);
+            return hdr.fin;
+        }
+        // binary/text: начало сообщения (новый data-кадр посреди фрагментации
+        // — протокольная ошибка; сбрасываем накопленное).
+        self.msg_buf.clear();
+        self.msg_buf.extend_from_slice(payload);
+        hdr.fin
+    }
+
+    /// Обработать control-кадр: ping → pong в `ctrl_buf`; close → `closed`;
+    /// pong/прочее → игнор.
+    fn handle_control(&mut self, hdr: &FrameHeader, payload: &[u8]) {
+        match hdr.opcode {
+            frame::OPCODE_PING => {
+                if let Ok(mask) = frame::random_mask_key() {
+                    let mut pong = Vec::with_capacity(payload.len() + 14);
+                    frame::encode_control(frame::OPCODE_PONG, payload, mask, &mut pong);
+                    self.ctrl_buf.extend_from_slice(&pong);
+                }
+            }
+            frame::OPCODE_CLOSE => {
+                self.closed = true;
+            }
+            _ => {} // pong и прочие control — игнор
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> WsStream<S> {
+    /// Выталкивать `ctrl_buf`, затем `frame_buf` в `inner`. `Ok(())` — всё
+    /// выталкиено; `Pending` — `inner` блокируется (остаток сохранён).
+    fn flush_writes(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
+            if self.ctrl_pos < self.ctrl_buf.len() {
+                let slice = &self.ctrl_buf[self.ctrl_pos..];
+                match Pin::new(&mut self.inner).poll_write(cx, slice) {
+                    Poll::Ready(Ok(n)) if n > 0 => {
+                        self.ctrl_pos += n;
+                        if self.ctrl_pos >= self.ctrl_buf.len() {
+                            self.ctrl_buf.clear();
+                            self.ctrl_pos = 0;
+                        }
+                    }
+                    Poll::Ready(Ok(_)) => return Poll::Pending, // n == 0
+                    Poll::Ready(Err(_)) => {
+                        // Ошибка стрима — гасим (close/shutdown best-effort);
+                        // очистка, чтобы не зациклиться.
+                        self.ctrl_buf.clear();
+                        self.ctrl_pos = 0;
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+                continue;
+            }
+            if self.frame_pos < self.frame_buf.len() {
+                let slice = &self.frame_buf[self.frame_pos..];
+                match Pin::new(&mut self.inner).poll_write(cx, slice) {
+                    Poll::Ready(Ok(n)) if n > 0 => {
+                        self.frame_pos += n;
+                        if self.frame_pos >= self.frame_buf.len() {
+                            self.frame_buf.clear();
+                            self.frame_pos = 0;
+                            return Poll::Ready(());
+                        }
+                    }
+                    Poll::Ready(Ok(_)) => return Poll::Pending,
+                    Poll::Ready(Err(_)) => {
+                        self.frame_buf.clear();
+                        self.frame_pos = 0;
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+                continue;
+            }
+            return Poll::Ready(());
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WsStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        // 1. Отдать уже собранные байты сообщения.
+        if this.msg_pos < this.msg_buf.len() {
+            let n = buf.remaining().min(this.msg_buf.len() - this.msg_pos);
+            buf.put_slice(&this.msg_buf[this.msg_pos..this.msg_pos + n]);
+            this.msg_pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        // 2. Собрать следующее сообщение из кадров.
+        this.msg_buf.clear();
+        this.msg_pos = 0;
+        let mut tmp = [0u8; READ_CHUNK];
+        loop {
+            if this.closed && this.msg_buf.is_empty() {
+                return Poll::Ready(Ok(())); // EOF после close/EOF
+            }
+            match this.try_parse_frame() {
+                Ok(None) => {
+                    // Дочитать байт из inner.
+                    let mut read_buf = ReadBuf::new(&mut tmp);
+                    let n = {
+                        let inner = Pin::new(&mut this.inner);
+                        match inner.poll_read(cx, &mut read_buf) {
+                            Poll::Ready(Ok(())) => read_buf.filled().len(),
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Pending => return Poll::Pending,
+                        }
+                    };
+                    if n == 0 {
+                        this.closed = true; // EOF от пира
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.recv_buf.extend_from_slice(&tmp[..n]);
+                }
+                Ok(Some((hdr, payload))) => {
+                    if hdr.is_control() {
+                        this.handle_control(&hdr, &payload);
+                        // continuum: разбирать следующий кадр.
+                    } else if this.handle_data_frame(&hdr, &payload) {
+                        break; // сообщение собрано
+                    }
+                }
+                Err(e) => return Poll::Ready(Err(e.into())),
+            }
+        }
+        // 3. Скопировать собранное сообщение вызывающему.
+        if this.msg_buf.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let n = buf.remaining().min(this.msg_buf.len() - this.msg_pos);
+        buf.put_slice(&this.msg_buf[this.msg_pos..this.msg_pos + n]);
+        this.msg_pos += n;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.closed {
+            return Poll::Ready(Err(Error::Closed.into()));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // Пустой frame_buf ⟹ свежий buf (кодируем); иначе — продолжение
+        // выталкивания остатка (повтор write_all после Pending).
+        if this.frame_buf.is_empty() && this.frame_pos == 0 {
+            let mask = match frame::random_mask_key() {
+                Ok(m) => m,
+                Err(e) => return Poll::Ready(Err(e.into())),
+            };
+            this.frame_buf.clear();
+            frame::encode_frame(true, frame::OPCODE_BINARY, buf, mask, &mut this.frame_buf);
+            this.frame_pos = 0;
+        }
+        match this.flush_writes(cx) {
+            Poll::Ready(()) => Poll::Ready(Ok(buf.len())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match this.flush_writes(cx) {
+            Poll::Ready(()) => Poll::Ready(Ok(())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        // Best-effort: выталкиваем остаток, шлём close-кадр, закрываем inner.
+        let _ = this.flush_writes(cx);
+        if !this.close_sent {
+            this.close_sent = true;
+            if let Ok(mask) = frame::random_mask_key() {
+                let mut close = Vec::with_capacity(16);
+                frame::encode_close(frame::CLOSE_NORMAL, b"", mask, &mut close);
+                this.ctrl_buf = close;
+                this.ctrl_pos = 0;
+                let _ = this.flush_writes(cx);
+            }
+        }
+        this.closed = true;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RawStream (v2ray-http-upgrade: сырой passthrough после 101)
+// ---------------------------------------------------------------------------
+
+/// Сырой дуплекс-поток после HTTP Upgrade-хендшейка (v2ray-http-upgrade):
+/// без WS-фрейминга, байты ходят как есть. `leftover` — байты после заголов-
+/// ков хендшейка.
+#[derive(Debug)]
+pub struct RawStream<S> {
+    inner: S,
+    leftover: Vec<u8>,
+    leftover_pos: usize,
+}
+
+impl<S> RawStream<S> {
+    pub(crate) fn new(inner: S, leftover: Vec<u8>) -> Self {
+        Self {
+            inner,
+            leftover,
+            leftover_pos: 0,
+        }
+    }
+
+    /// Borrow внутреннего стрима.
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for RawStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.leftover_pos < this.leftover.len() {
+            let n = buf.remaining().min(this.leftover.len() - this.leftover_pos);
+            buf.put_slice(&this.leftover[this.leftover_pos..this.leftover_pos + n]);
+            this.leftover_pos += n;
+            if this.leftover_pos >= this.leftover.len() {
+                this.leftover.clear();
+                this.leftover_pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        let mut tmp = [0u8; READ_CHUNK];
+        let n = {
+            let mut read_buf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => read_buf.filled().len(),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        };
+        buf.put_slice(&tmp[..n]);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for RawStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}

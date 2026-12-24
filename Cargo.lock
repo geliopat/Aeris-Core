@@ -286,6 +286,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-websocket"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "aeris-wireguard"
 version = "0.1.0"
 dependencies = [
