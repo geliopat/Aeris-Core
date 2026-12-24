@@ -341,5 +341,39 @@
     "license_metadata": "MIT",
     "license_status": "verified",
     "verification": "GitHub license API (MIT) 2026-12-24; tag app/v2.14.1 = master@9e09913 (ревизия стенда и семантический базлайн порта, срез D); clean-room semantics only, no code transfer (AGENTS §2)"
+  },
+  {
+    "repository": "tuic-protocol/tuic",
+    "ref": "master",
+    "baseline": "8e118f242f24a17a9f487dc344cc50d7e63e557e",
+    "interval_hours": 24,
+    "purpose": "TUIC protocol specification (wire authority, D-26/D-47): SPEC.md, protocol version 0x05",
+    "role": "specification reference (TUIC)",
+    "roadmap_stages": [6],
+    "applicability": "TUIC wire protocol specification (TCP/UDP relay, auth, 0-RTT); spec-only repository — no official implementation inside; server implementations listed there: mihomo, shoes, sing-box, Itsusinn/tuic",
+    "observed_sha": "8e118f242f24a17a9f487dc344cc50d7e63e557e",
+    "observed_on": "2026-12-24",
+    "researched_sha": null,
+    "approved_implementation_sha": null,
+    "license_metadata": "GPL-3.0",
+    "license_status": "verified-copyleft-reference-only",
+    "verification": "GitHub license API (GPL-3.0) 2026-12-24; SPEC.md = TUIC wire authority для P1 среза E; clean-room semantics only, no code transfer (AGENTS §2)"
+  },
+  {
+    "repository": "Itsusinn/tuic",
+    "ref": "main",
+    "baseline": "de1ae6a4e84ba85b324cacab6d9b329926bb0463",
+    "interval_hours": 24,
+    "purpose": "TUIC v5 canonical server implementation for stand testing (D-47): successor of official TUIC implementation",
+    "role": "primary stage 6 reference (TUIC live oracle)",
+    "roadmap_stages": [6],
+    "applicability": "TUIC v5 server behaviour for live interop on stand (D-47); Rust implementation (tuic-server/tuic-client/tuic-tests crates); stand binary is test infrastructure, outside the product dependency graph",
+    "observed_sha": "de1ae6a4e84ba85b324cacab6d9b329926bb0463",
+    "observed_on": "2026-12-24",
+    "researched_sha": null,
+    "approved_implementation_sha": null,
+    "license_metadata": "GPL-3.0",
+    "license_status": "verified-copyleft-reference-only",
+    "verification": "GitHub license API (GPL-3.0) 2026-12-24; baseline = тег v2.5.0 (2026-12-19; TUIC v5 по SPEC.md tuic-protocol/tuic); клиентская семантика tie-breaker — Mihomo af0c8cd6 (AGENTS §2); clean-room semantics only, no code transfer (AGENTS §2)"
   }
 ]
