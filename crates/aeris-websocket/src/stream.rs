@@ -376,9 +376,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for RawStream<S> {
             }
             return Poll::Ready(Ok(()));
         }
+        // Внутреннее чтение ограничено ёмкостью вызывающего буфера: пир
+        // может прислать больше байт, чем вызывающий готов принять (например,
+        // `read_exact` по одному байту); лишнее не теряется — останется в
+        // TCP/TLS-буфере пира и придёт следующим read.
+        let remaining = buf.remaining();
+        if remaining == 0 {
+            // Валидный холостой read (нулевая ёмкость).
+            return Poll::Ready(Ok(()));
+        }
         let mut tmp = [0u8; READ_CHUNK];
         let n = {
-            let mut read_buf = ReadBuf::new(&mut tmp);
+            let mut read_buf = ReadBuf::new(&mut tmp[..remaining.min(READ_CHUNK)]);
             match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf) {
                 Poll::Ready(Ok(())) => read_buf.filled().len(),
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -405,5 +414,65 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RawStream<S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Регрессия: пир прислал больше байт, чем ёмкость буфера вызывающего
+    /// (`read_exact` по одному байту — паттерн разбора VLESS-заголовка
+    /// ответа). Внутреннее чтение обязано быть ограничено `buf.remaining()`,
+    /// иначе `put_slice` паникует.
+    #[tokio::test]
+    async fn raw_stream_read_clamped_to_caller_capacity() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"ABCDEFGHIJ").await.expect("write");
+        let mut raw = RawStream::new(reader, Vec::new());
+
+        // Буфер на 1 байт: ровно один байт, без паники.
+        let mut one = [0u8; 1];
+        let n = raw.read(&mut one).await.expect("read 1");
+        assert_eq!(n, 1);
+        assert_eq!(&one, b"A");
+
+        // Остаток — следующим read (данные не потеряны).
+        let mut rest = vec![0u8; 64];
+        let n = raw.read(&mut rest).await.expect("read rest");
+        assert_eq!(&rest[..n], b"BCDEFGHIJ");
+    }
+
+    /// Нулевая ёмкость — валидный холостой read (без паники, данные целы).
+    #[tokio::test]
+    async fn raw_stream_zero_capacity_read() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"XY").await.expect("write");
+        let mut raw = RawStream::new(reader, Vec::new());
+        let mut empty: [u8; 0] = [];
+        let n = raw.read(&mut empty).await.expect("empty read");
+        assert_eq!(n, 0);
+        let mut buf = [0u8; 8];
+        let n = raw.read(&mut buf).await.expect("read after empty");
+        assert_eq!(&buf[..n], b"XY");
+    }
+
+    /// `leftover` при малом буфере вызывающего тоже ограничен ёмкостью;
+    /// после исчерпания — EOF (пишущий конец дропнут).
+    #[tokio::test]
+    async fn raw_stream_leftover_clamped() {
+        let (writer, reader) = tokio::io::duplex(64);
+        drop(writer); // EOF после исчерпания leftover
+        let mut raw = RawStream::new(reader, b"12345".to_vec());
+        let mut one = [0u8; 1];
+        let n = raw.read(&mut one).await.expect("read leftover 1");
+        assert_eq!(n, 1);
+        assert_eq!(&one, b"1");
+        let mut buf = [0u8; 8];
+        let n = raw.read(&mut buf).await.expect("read leftover rest");
+        assert_eq!(&buf[..n], b"2345");
+        let n = raw.read(&mut buf).await.expect("read eof");
+        assert_eq!(n, 0);
     }
 }
