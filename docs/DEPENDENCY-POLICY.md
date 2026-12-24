@@ -116,3 +116,32 @@ workspace-локе, в прод-зависимости не добавляютс
 соблюдён: `ring` в runtime-дереве крейта отсутствует; MSRV 1.89
 совместимость подтверждена `cargo +1.89.0 check --workspace --all-targets
 --locked`.
+
+## Учёт новых узлов графа — `aeris-anytls` (PROTO-02, этап 6, P1 срез F)
+
+Крейт `aeris-anytls` (AnyTLS-стек, чистая комната по D-26/D-47) не
+добавил в lock-граф ни одного нового внешнего узла (сверено `git diff
+250d52f..6ea8702 -- Cargo.lock`: добавлена только запись workspace-
+пакета `aeris-anytls`, +14 строк; `cargo deny check` — exit 0,
+advisories/bans/licenses/sources ok). TLS-стек уже был в графе через
+`aeris-tls`/`aeris-dns`/`aeris-tuic` (форк rustls, D-30), sha2/md5 —
+через `aeris-vmess`/`aeris-trojan`, aws-lc-rs — через форк rustls. Все
+прямые пины крейта зафиксированы `=`; новых upstream-источников
+(git/локальные патчи) нет — стендовый бинарь anytls-go (лицензионного
+гранта нет) строго тест-инфраструктура, вне графа продукта
+([D-47](DECISIONS.md)):
+
+| Пин (прямой) | Upstream | Лицензия | Присутствие в графе до среза |
+| --- | --- | --- | --- |
+| `rustls =0.23.49` | [rustls/rustls](https://github.com/rustls/rustls) | Apache-2.0 OR ISC OR MIT | `aeris-tls` / `aeris-dns` / `aeris-tuic` (D-30, форк) |
+| `tokio-rustls =0.26.6` | [rustls/tokio-rustls](https://github.com/rustls/tokio-rustls) | Apache-2.0 OR ISC OR MIT | `aeris-connect` |
+| `aws-lc-rs =1.20.0` | [awslc/aws-lc-rs](https://github.com/awslc/aws-lc-rs) | ISC AND (Apache-2.0 OR ISC) | форк rustls (D-30) |
+| `sha2 =0.10.9`, `md5 =0.7.0` | [RustCrypto](https://github.com/RustCrypto) | Apache-2.0 OR MIT | `aeris-vmess` / `aeris-trojan` |
+| `tokio =1.54.1` | [tokio-rs](https://github.com/tokio-rs) | MIT | базовые библиотеки графа |
+
+Dev-пины (`serde =1.0.230`, `serde_json =1.0.157` —
+MIT OR Apache-2.0) — те же залоченные пины, что в срезах A–E (уже в
+workspace-локе, в прод-зависимости не добавляются). Инвариант D-30
+соблюдён: `ring` в runtime-дереве крейта отсутствует; MSRV 1.89
+совместимость подтверждена `cargo +1.89.0 check --workspace --all-targets
+--locked`.

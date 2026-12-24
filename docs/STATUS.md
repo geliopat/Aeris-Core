@@ -112,6 +112,8 @@
 | Aeris-Core, P1 срез B (Trojan), [PR #44](https://github.com/geliopat/Aeris-Core/pull/44) | merge `aba0ac0`, head `c581eab` | **Trojan закрыт (PROTO-02, этап 6, срез B по [D-42](DECISIONS.md))**: крейт `aeris-trojan` — провод-кодек (ключ hex(SHA-224(password)) 56 строчных hex ASCII; заголовок key(56)+CRLF+cmd(1 TCP/3 UDP)+socks5addr (порт последний)+CRLF; семейные байты 0x01/0x04/0x03 — отличаются от VMess-серилизатора; CRLF на чтении не валидируется (зеркало референса); `CommandMux` 0x7f (только mihomo-listener) отклоняется; TCP-ответ — сырые байты без заголовка; UDP-датаграмм = socks5addr+u16BE(len)+CRLF+payload, чтение ≤8192, пустой датаграмм = len 0; сессии TCP passthrough / UDP-ассоциация с фиксированным назначением — семантика клиента Mihomo); оракульная верификация против эталона Xray `cb0b20e` (Go-генератор `trojanoracle`) + НЕЗАВИСИМАЯ Python-верификация (hashlib.sha224 + ручная сборка байтов) — ноль расхождений: 6 ключевых векторов (пустой/UTF-8/1000 символов) + 4 TCP (v4/v6/домен) + 3 UDP (9/1000/0 байт) + 6 edge-кейсов (домен 255/256, чарсет, oversize-чтение, граница записи 8181/переполнение 8182); кросс-сверка Mihomo `af0c8cd6` (`WriteHeader`/`WritePacket`/`Key`) байт-в-байт. Документированные расхождения (fail-closed): домен >255 отклоняется на encode (референс трюкает байт длины в 0), пустой домен отклоняется (референс паникует на `domain[0]`), IP-префикс-домены на чтении — строгий отказ. Диспетч `aeris-connect::trojan`: `TrojanNodeSpec::from_proxy_json` (fail-closed: пароль непустой, сеть ≠ tcp, plaintext tls, `reality-opts` и Mihomo-надстройки `ss-opts`/`shadow-tls-opts`/`restls-opts`/`jls-opts`/`ech-opts` — `Unsupported`); `sni` → TLS SNI (Trojan-карты `sni`, VMess-карты `servername` — референсы сохраняют раздел); `connect_trojan`/`connect_trojan_udp` — TCP+TLS, зеркало `connect_node`; секреты редуцированы в Debug. **Интероп PASS против реального Xray** v26.12.22 (`cb0b20e`): TCP+TLS эхо-раунд + UDP-ассоциация (17 и 4096 байт) + fail-closed без `udp: true` — 3/3 × 2 прогона (`tests/trojan_interop.rs`); по ходу найден и исправлен баг самого теста (эхо-буфер 2048 резал 4096-байтный датаграмм — продуктовый код не затронут). **Прод-стенд** (2026-12-24, `mw.sweetyyoba.com:61101`, LE-сертификат `mw.sweetyyoba.com`, полная верификация системным стором; UFW-порты — до релиза; инстанс только на время раунда): зонд (untracked, гейт `AERIS_TROJAN_REMOTE=1`) 2/2 PASS — TCP+TLS: example.com:80 HTTP GET → `HTTP/1.1 200 OK` (931 Б, 1.25 с); UDP: DNS A(example.com) → 1.1.1.1:53, ответ 61 Б ANCOUNT=2 (200 мс). **Браузерный раунд** (ручная реплика владельца, харнесс `trojan_tunnel_proxy` untracked, прокси `127.0.0.1:21892`): 56 CONNECT (ipleak.net + 45 сабдомен-зондов WebRTC-проверки, yandex.ru/ya.ru/vk-домены/visualstudio); серверный лог подтверждает принятие от IP владельца и успешные дилы (`...-45.ipleak.net:443` → `95.85.16.212:443`); владелец: «работает» — PASS. Ограничения раунда (не баги продукта): `ipv6.ipleak.net`-зонды `s2c=0` — у стенда нет IPv6-маршрута (`cannot assign requested address`), фолбэк ipleak отработал как designed; WebRTC/STUN (UDP) мимо TCP-only харнесса (в продукте TUN-режим захватит UDP). Инстанс погашен после раунда (`STOPPED pid=925937`). **Зависимости**: ноль новых узлов графа — `sha2 =0.10.9` уже в lock-графе через aeris-vmess (DEPENDENCY-POLICY); D-30: `ring` отсутствует в runtime-дереве. **Гейты**: тесты aeris-trojan 51 (24 unit + 27 оркл-векторов) / aeris-connect 46 (43 lib + 3 интероп) — PASS; clippy `--all-targets -D warnings`, fmt, cargo deny (advisories/bans/licenses/sources), MSRV 1.89.0 `check --workspace --all-targets --locked`, `check_docs` + тесты инструментов 14/14, release build + CLI smoke (`Aeris Core 0.1.0` × 2) — exit 0; CI на `c581eab` зелёный (Core CI + dependency policy, pull_request). **Ограничения** (задокументированы): REALITY-композиция для Trojan-нод — фоллоу-ап API `aeris-reality` (поверхность VLESS-формы, fail-closed `Unsupported`); не-tcp транспорты (ws/grpc/h2/gun) — P2 (§2); Mihomo-надстройки (ss-opts/shadow-tls/restls/jls/ech) — P2; per-datagram destination override — вне скоупа. Мерж по решению агента (владелец: «сам решай когда мерджить»). D-29: дельты нет (mihomo `af0c8cd6`, xray `cb0b20e` — закреплённые базлайны). **Следующий шаг по D-42 — P1 срез C: SS/2022**. |
 | Aeris-Core, P1 срез C (Shadowsocks-2022), [PR #45](https://github.com/geliopat/Aeris-Core/pull/45) | merge `4c7b346`, head `d7d08ac` | **Shadowsocks-2022 закрыт (PROTO-02, этап 6, срез C по [D-42](DECISIONS.md))**: крейт `aeris-shadowsocks2022` — провод-кодек (три метода `2022-blake3-{aes-128-gcm, aes-256-gcm, chacha20-poly1305}`; KDF derive-key с контекстными строками эталона; EIH multi-PSK (блок i = хеш `psk[i+1]`, TCP без XOR); фрейминг `Seal(BE16(len)) ‖ Seal(data)`, инкремент нонса little-endian, отказ при `len==0`/`len>65535`; адрес — семейственные байты 1/4/3, домен UTF-8, порт последний; строгий base64-парсинг PSK (семантика Mihomo: каждая часть списка — строгий base64); TCP-хендшейк: соль+заголовок под AEAD (тег 16), padding 1..=900 (содержимое мусора пула Mihomo — при pad>0 структурная проверка, побайтовый ре-энкод только при pad==0), ответ ленивый (зеркало серверной лени Xray), EOF-семантика `Err(ErrorKind::Eof)`; UDP-сессии: строгая комбинация транзиций, session_id = первые 8 байт XOF-потока (chacha20), датаграммы `Seal(len BE16 ‖ порт ‖ адрес ‖ payload)`, padding только порт 53); оракульная верификация: оркл-первичный Mihomo `sing-shadowsocks2 v0.2.8` (бейзлайн `af0c8cd6`, 18 векторов: kdf/keyed_hash/tcp/udp) + кросс-сверка Xray `cb0b20e` (32 вектора: edge/kdf/psk_list/tcp/udp) + независимая Python-верификация (AESGCM/ChaCha20Poly1305/blake3) — ноль расхождений (389 побайтовых проверок), KDF-паритет доказан кросс-форком; **cancel-safe рид-путь** (репро-тест `select!`-гонки подтвердил баг: отмена посреди хендшейка теряла байты соли → десинхронизация потока; фикс — сырой staging-буфер + `peek_open`/`advance_nonce` + атомарный коммит курсора и нонса после полного буфера фрейма; интероп 5/5 после переписывания — wire-совместимость сохранена). Диспетч `aeris-connect::shadowsocks2022`: `Shadowsocks2022NodeSpec::from_proxy_json` (eager-парсинг, строгие типы; 11 тестов формы конфига; fail-closed: legacy-шифры/нестандартные имена методов — отказ на парсинге, plugin (obfs)/`udp-over-tcp`/non-tcp network — `Unsupported`); `connect_shadowsocks2022`/`_udp` — TCP без TLS (SIP022 несёт свой AEAD), UDP bind-сокет + фиксированная цель (зеркало `connect_node`). **Интероп PASS против реального Xray** v26.12.22 (`cb0b20e`): TCP-эхо ×3 метода + UDP-эхо ×3 + эхо-цель + неверный PSK (TCP — серверный RST, UDP — молчаливый дроп; задокументировано) + `udp`-флаг fail-closed — 5/5 (`tests/ss2022_interop.rs`; профиль 4p + секция 4o Trojan добавлены в `tools/run-xray-interop.ps1` — в базовой версии скрипта отсутствовала). **Прод-стенд** (D-47/D-37, 2026-12-24, `mw.sweetyyoba.com:61102`, `ss2022-stand.json`, явный `network: ["tcp","udp"]` — обязателен в Xray JSON; инстанс только на время раундов, погашен `stop.sh` по PID; UFW-порты — до релиза): UDP DNS-зонд PASS (гейт `AERIS_SS2022_REMOTE=1`, зонд untracked) — реальный A(example.com) → 1.1.1.1:53, ANCOUNT≥1, эхо-цели — на окончательном коде; **браузерный раунд** (харнесс `ss2022_tunnel_proxy` untracked, прокси `127.0.0.1:21893`, `select!`-насос): раунд 1 — DOM example.com через туннель (`--dump-dom`), раунд 2 — ipify `{"ip":"80.87.199.150"}` (выходной IP = IP стенда); оба на окончательном коде. **Диагностика интермиттентного фильтра клиент→стенд** (среда раундов, не продукт — D-36): паттерн «первые ~2 соединения пачки проходят, последующие дропаются»; серверный tcpdump при сбое — хендшейк завершён, ноль `[P.]` дата-пакетов от клиента; echo-эксперимент (61103) — реальный хендшейк 328 байт доставлен, эхо за 0.09 с; клиентский `ConnectionReset` через 19.2 с — таймер отказа клиентского TCP (серверный RST — через 60 с, Handshake-таймаут Xray); послойная изоляция — мусор на 61102 проходит (в т.ч. в окно сбоя) — контент-независимо; `pktmon` недоступен (нужны права админа) — клиентский захват невозможен в текущей сессии. Доказательства кодека: интероп 5/5 локально + UDP-зонд PASS + браузерные доказательства на окончательном коде. **Зависимости**: три новых узла графа — `blake3 =1.8.9` (BLAKE3-team, CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception), `arrayvec =0.7.9` (bluss, MIT OR Apache-2.0), `constant_time_eq =0.6.2` (cesarb, CC0-1.0 OR MIT-0 OR Apache-2.0) — учёт в DEPENDENCY-POLICY; AVX-512-бэкенд blake3 отключён (`no_avx512` — RUSTSEC-2026-0620); транзитивные `cc`/`cfg-if`/`rustversion`/`cpufeatures 0.3.2` уже в графе; D-30: `ring` отсутствует в runtime-дереве. **Гейты**: тесты aeris-shadowsocks2022 66 (54 unit + 12 оркл) / диспетч 11 форма конфига — PASS; clippy `--all-targets -D warnings`, fmt, MSRV 1.89.0 `check --workspace --all-targets --locked`, `cargo test --workspace` (100 сьютов, 0 FAILED), интероп A+B+C (`AERIS_XRAY_BIN`), cargo deny (advisories/bans/licenses/sources), `check_docs` + тесты инструментов 14/14, release build + CLI smoke (`Aeris Core 0.1.0` × 2) — exit 0; CI на `d7d08ac` — зелёный ×4 (windows + dependency-policy, оба события). **Ограничения** (задокументированы): legacy-шифры Shadowsocks — отдельная очередь P1 (PARITY строка 28, отказ на парсинге); ss2022+REALITY/TLS-композиция — P2 (фоллоу-ап API `aeris-reality`, поверхность VLESS-формы); харнесс/зонды/конфиги стенда — untracked, не коммитятся (D-37); интермиттентный фильтр клиент→стенд — среда раундов (диагностика выше), не баг продукта. Мерж по решению агента (владелец: «сам решай когда мерджить»). D-29: дельты нет (mihomo `af0c8cd6`, xray `cb0b20e` — закреплённые базлайны). **Следующий шаг по D-42 — P1 срез D: Hysteria2** (оффициальный сервер на стенде владельца, [D-47](DECISIONS.md)). |
 | Aeris-Core, P1 срез D (Hysteria2), [PR #46](https://github.com/geliopat/Aeris-Core/pull/46) | merge `ec94430`, head `cd907af` | **Hysteria2 закрыт (PROTO-02, этап 6, срез D по [D-42](DECISIONS.md))**: крейт `aeris-hysteria2` — полный транспортный стек (QUIC quinn 0.11.12 ALPN h3 + TLS rustls/aws-lc-rs (D-30) + auth h3 `POST https://hysteria/auth` → 233 + обфускация salamander/gecko + CC brutal + сессии TCP/UDP); кодек — точный порт оффициального HyNetworks/hysteria (базлайн `9e09913`, v2.14.1 — закреплён в `upstream/sources.json`; RFC 9000 varint, TCP req/resp `0x401`, UDP фрейминг, паддинги `[Min,Max)` CSPRNG rejection sampling, FragUDPMessage/Defragger); **критический фикс**: h3 0.0.9 трактует дроп ПОСЛЕДНЕГО `SendRequest` как ошибку соединения и убивает QUIC-сессию сразу после auth — клон хранится в `Hysteria2Connection` на всё время жизни соединения; DATAGRAM-РИСК СНЯТ спайком (h3 `enable_datagram` дефолт false → сырые QUIC-датаграммы свободны для UDP Hysteria2). **Оркл-верификация — двойной оркл** (Xray `cb0b20e` `proxy/hysteria` + sing-quic/сторона mihomo, [D-48](DECISIONS.md)): фикстуры 55+41 = 96 векторов (TCP/UDP encode/decode, фрагментация/дефрагментация, edge с вердиктами форков), кросс-форковый паритет закреплён в 14 тестах реплея; документированные расхождения форков (Xray не пишет фрейм-тайп в TCP-запросе; `udp_no_data_after_addr`; `udp_truncated_addr`; квирки `Serialize`/`WriteTCPResponse` — мета фикстур). **Обфускация**: salamander (BLAKE2b-256 KDF, KAT — независимая генерация Python `hashlib.blake2b`) + gecko (5-байтный хедер, чанки [2,8], дефолты 512/1200, потолок 2048, реассембли TTL 8s), двухдескрипторная схема сокета (tokio приём + `try_clone`/WSADuplicateSocketW сырая отправка, `Endpoint::new_with_abstract_socket`, `max_transmit_segments()=1`), конфиг-серфейс `obfs.*` (obfs-пароль ОТДЕЛЕН от auth), валидация fail-closed. **CC**: выбор после auth — дословный порт `core/client/client.go` (RxAuto → UseConfigured; иначе brutal(min(serverRx,maxTx))), `BrutalController` (`quinn::congestion::Controller`: слоты 5×1с, minSampleCount=50, minAckRate=0.8, окно = bps·rtt/ackRate), живая подмена `SwapController`/`SharedCc`, `negotiated_tx()`; пин `quinn-proto =0.11.19` (узел уже в графе через quinn). **Фикс взаимной блокировки brutal** (найден интероп-раундом D-48 против локального Xray): врата quinn `in_flight + segment_size >= window` (строгое `>=`) + floor=MTU → постоянная блокировка на низкортовых путях (`bps·rtt < MTU`); floor = 2·max_datagram_size — идиома quinn; отклонение 8 задокументировано (деградация ограничения при `bps·RTT < 2·MTU` — физический блокер: API `Controller` quinn без хука задержки отправки, требуется пакетный токен-бакет-пейсер; на WAN поведение идентично референсу). **Интероп PASS против реального Xray** v26.12.22 (`cb0b20e`, инбаунд `protocol: "hysteria"` + `version: 2`): **6/6** (auth/TCP-эхо/UDP-мало/фрагментация 3000 B/живой HTTP 931 B/brutal 256 KB без зависания negotiated_tx=262144); server-side отклонение Xray (TCP-ответ OK ДО диспетчеризации → dial-отказ = OK + чистый EOF) закреплено в зонде (`HY2_XRAY_IMPL=1`); обфускация в Xray отсутствует. **Прод-стенд** (D-47/D-37, оффициальный сервер Hysteria v2.14.1 `9e09913` = тег `app/v2.14.1`, MIT): полная матрица **6/6 × 4 конфигурации** (дефолт bbr / brutal maxTx=1MB negotiated_tx=1048576 / reno / ограничение скорости 256 KB за 1.08–1.23 с), обфускация salamander 4/4 + gecko 4/4 + живой HTTP через gecko-туннель 931 B, регрессия без обфускации 5/5, WAN-регрессия после фикса 6/6; инстанс погашен по PID, UFW-порты не тронуты (до релиза). **Браузерный раунд D-35** (харнесс `hy2_tunnel_proxy` untracked, прокси `127.0.0.1:21894`, `select!`-насос + `LocalSet`/`spawn_local`): раунд 1 — DOM example.com через туннель 2378 B маркер «Example Domain» PASS с первой попытки; раунд 2 — ipify `{"ip":"80.87.199.150"}` (выходной IP = IP стенда) PASS с первой попытки. **Спайк ChromeParrot/ECH** (план среза — «по итогам спайка»): проведён при закрытии — оффициальный hysteria имеет ChromeParrot (дефолт ВКЛ — форк `apernet/quic-go`: транспортные параметры, залоченные под значения Chrome + нулевая длина source CID) и ECH; референсы паритета Hysteria2 (Xray `proxy/hysteria`, Mihomo) — не имеют (Xray ChromeParrot — только v1-транспорт, §2 P2); выполнимость в quinn+rustls без физических блокеров (quinn `ConnectionIdGenerator` — прецедент нулевой длины; rustls 0.23.49 клиентский ECH `EchConfig`); wire-совместимость не затронута (оффициальный интеграционный тест: оба режима parrot работают end-to-end) — закреплено как кандидат D-34-мониторинга (PARITY §8). **Зависимости**: ноль новых внешних узлов графа (дифф Cargo.lock — только запись workspace-пакета); новые прямые пины `quinn-proto =0.11.19`, `blake2 =0.10.6`, `digest =0.10.7` (узлы уже в графе) — учёт в DEPENDENCY-POLICY; D-30: `ring` отсутствует в runtime-дереве; `#![forbid(unsafe_code)]`. **Гейты** на `cd907af`: fmt; clippy крейт+workspace `-D warnings`; MSRV 1.89.0 `check --workspace`; `cargo test --workspace --locked` (78 lib + 14 оркл-реплей; повторный прогон на main после мерджа — зелёный); `cargo deny` (advisories/bans/licenses/sources); `check_docs` + тесты инструментов 14/14; CLI-смоук (`Aeris Core 0.1.0`); CI на `cd907af` — зелёный ×4 (windows + dependency-policy, оба события); CI на мердже `ec94430`: dependency-policy ✅, Core CI — в процессе на момент записи. **Ограничения** (задокументированы): интеграция диспетча в `aeris-connect` — отдельная очередь P1 (крейт владеет полным транспортным стеком); отклонение 8 (ограничение скорости при `bps·RTT < 2·MTU` — физический блокер паритета); BBR-профили quic-go — специфика порта, на wire не влияют; обфускация против Xray не тестируется (в Xray отсутствует); харнесс/зонды/конфиги стенда — untracked (D-37). Мерж по решению агента (владелец: «сам решай когда мерджить»). D-29: дельта — добавлен закреплённый базлайн `HyNetworks/hysteria` `9e09913` (v2.14.1) в `sources.json` (wire-авторитет D-26 + живая третья реализация стенда D-47/D-48). **Следующий шаг по D-42 — P1 срез E: TUIC v5** ([D-47](DECISIONS.md): каноничная серверная реализация → ревизия в `sources.json` → лицензия → кодинг). |
+| Aeris-Core, P1 срез E (TUIC v5), [PR #47](https://github.com/geliopat/Aeris-Core/pull/47) | merge `94fcf20`, head `dbbadaa` | **TUIC v5 закрыт (PROTO-02, этап 6, срез E по [D-42](DECISIONS.md))**: крейт `aeris-tuic` — полный транспортный стек (QUIC quinn ALPN h3 + TLS rustls/aws-lc-rs (D-30) + TUIC-фрейминг v5 + сессии TCP/UDP + heartbeat); оркл mihomo `af0c8cd6` (байт-векторы всех типов кадров, реплей в обе стороны 6/6) + кросс-валидация каноничной серверной реализации wind/Itsusinn `de1ae6a4` (v2.5.0) + живой прод-стенд v2.5.0: зонд 11/11 (TCP-эхо, UDP оба режима + фрагментация 3000 B, heartbeat, dissociate, наблюдения отказов) + браузерный раунд 4 запуска (ipleak.net: до 254KB/раунд + PDF-артефакт 440KB); ALPN-наблюдение: конфиг `alpn = []` невалиден для клиентов с ALPN — дефолт `["h3"]`; ноль новых узлов графа. Детали — секция «P1 срез E: TUIC v5 — закрыт» ниже. **Строка добавлена ретроспективно при записи среза F** (пробел консистентности таблицы — детальная секция существовала). |
+| Aeris-Core, P1 срез F (AnyTLS), [PR #48](https://github.com/geliopat/Aeris-Core/pull/48) | merge `33bbe39`, head `6ea8702` | **AnyTLS закрыт (PROTO-02, этап 6, срез F по [D-42](DECISIONS.md))**: крейт `aeris-anytls` — полный транспортный стек (TCP+TLS rustls/aws-lc-rs (D-30) + фрейминг v1/v2 + аутентификация sha256(password) + мультиплексор + пул сессий + UDP через UoT); оркл mihomo `af0c8cd6` (байт-векторы кадров/auth/padding/UoT, реплей в обе стороны 10/10); прод-стенд — референсная реализация anytls-go `fd6167a` (лицензионного гранта нет → строго тест-инфраструктура, [D-47](DECISIONS.md)): зонд 10/10 (включая крупную передачу 3×70000 B — найден и исправлен клиентский баг flush), браузерный раунд авто (эгресс ipify = IP стенда 80.87.199.150 vs хост 88.206.60.51; PDF 459KB/3.5MB через туннель) + ручная реплика владельца (193 CONNECT / 88 DONE, пик пула 101 сессий); ноль новых узлов графа. Детали — секции «P1 срез F: AnyTLS — закрыт» и «D-49: догоняющие ручные браузерные реплики» ниже. |
 
 Остальные строки статуса требований без изменений; см. исторический снимок 2026-11-27 ниже.
 
@@ -1375,4 +1377,172 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Следующий шаг по D-42** — P1 срез F: AnyTLS ([D-47](DECISIONS.md):
   идентифицировать каноничную серверную реализацию, залочить ревизию в
   `upstream/sources.json`, проверить лицензию — затем кодинг).
+
+## Срез 2026-12-24 (P1 срез F: AnyTLS — закрыт)
+
+- **aeris-anytls** (новый крейт, PROTO-02/этап 6, [D-42](DECISIONS.md)):
+  архитектурное решение среза — крейт владеет полным транспортным стеком
+  (TCP+TLS+фрейминг+сессии+мультиплексор+пул+UDP через UoT); интеграция
+  диспетча в `aeris-connect` — отдельная очередь P1 (прецедент D/E).
+  Wire-авторитет — D-26 mihomo `transport/anytls` @ `af0c8cd6`
+  (tie-breaker клиентской семантики, AGENTS §2); референс протокола —
+  anytls-go `fd6167a` (docs/protocol.md; **лицензионного гранта нет** →
+  строго тест-инфраструктура стенда, бинарь вне графа продукта,
+  [D-47](DECISIONS.md); пин `250d52f`). `#![forbid(unsafe_code)]`;
+  пароль — никогда не попадает в Debug/логи.
+- **Ядро** (`6ea8702`): кадр `[cmd:u8][streamId:BE u32][dataLen:BE u16]
+  [data]`; v1: Waste(0)/SYN(1)/PSH(2)/FIN(3)/Settings(4)/Alert(5)/
+  UpdatePaddingScheme(6), v2: SYNACK(7)/HeartRequest(8)/HeartResponse(9)/
+  ServerSettings(10); аутентификация = sha256(password) (32 байта на
+  wire) + u16 BE padding0 + нули; пакет 1 = Settings+SYN+адрес
+  буферизуются (паритет mihomo); PSH > 0xFFFF фрагментируется одним
+  writeConn; адрес стрима — Socksaddr (0x01 IPv4 / 0x04 IPv6 / 0x03
+  FQDN), UoT AddrParser — другое семейство тегов (0x00/0x01/0x02);
+  магический FQDN `sp.v2.udp-over-tcp.arpa` (порт 0); дефолт-схемы
+  padding (стоп-условие 8; `0=30-30`, `1=100-400`,
+  `2=400-500,c,500-1000,c,…`) — паритет mihomo; UDP через UoT входит в
+  срез (mihomo `SupportUOT()=true`). Пул сессий: параллельные стримы =
+  РАЗНЫЕ сессии (sid=1); последовательные переиспользуют одну сессию
+  (интервалы ≤5s → 30s, паритет mihomo). 43 юнит-теста + реплей.
+- **Корневой баг-фикс** (найден зондом против живого стенда): таймаут
+  крупной передачи (≥~64KB) — клиентский: `write_all` на
+  `WriteHalf<TlsStream>` при `WouldBlock` оставляет записи в
+  `sendable_tls` rustls; фикс — `flush().await` после каждого чанка в
+  `write_chunks`. Гипотеза «сервер усикает >0xFFFF» ОПРОВЕРГНУТА как
+  причина сбоя (недостижимо через эхо-путь) — source-level док-заметка
+  зонда.
+- **Задокументированные отклонения от mihomo** (fail-closed): входящий
+  cmdSYN/неизвестные команды — отказ; кадр >u16 и UDP payload >u16 —
+  ошибка; padding0 CheckMark → 0; детерминированный порядок ключей
+  Settings. Heartbeat: mihomo-клиент НЕ инициирует HeartRequest (паритет).
+  SNI: пустой `server_name` → `ServerName::from(ip)`. Домены: итог ≤254
+  (255 ОТКЛОНЯЕТСЯ), лейблы ≤63; wire-слой сохраняет байтовый паритет до
+  255 — задокументировано.
+- **Оркл-векторы**: фикстура
+  `tests/fixtures/anytls_vectors_mihomo.json` (коммитится — прецедент
+  ss2022/hy2/tuic), реплей `tests/oracle_vectors.rs` — **10/10 PASS**
+  (кадры/auth/padding/UoT, в обе стороны).
+- **Прод-стенд** ([D-47](DECISIONS.md)): референсная реализация
+  anytls-go `fd6167a` (ЧИСТЫЙ бинарник — DIAG-исходники откачены), mw,
+  :61107/tcp; сап-подписанный RSA-2048 при каждом старте (CN="", 1 час)
+  → зонд/харнесс используют TEST-ONLY `AcceptAllVerifier`; прод-путь
+  крейта — доверие за вызывающей стороной (fail-closed). Зонд run7 на
+  чистом сервере: **10/10 PASS** (включая
+  `anytls_tcp_large_transfer` 3×70000 B — после фикса flush).
+- **Браузерный раунд авто** (D-35): харнесс `anytls_tunnel_proxy`
+  (untracked, D-37), прокси `127.0.0.1:21896` — эгресс через туннель
+  ipify = **80.87.199.150** (стенд) vs прямой = **88.206.60.51** (хост) —
+  доказано извлечением CID-текста из PDF (`pdf_text2.py`); ipleak.net
+  PDF 459KB (DONE c2s=3937B s2c=211317B); Wikipedia TLS-статья PDF
+  3.5MB; пул под нагрузкой (сессии 13→33). UDP в браузере технически
+  недоступен (HTTP CONNECT — только TCP) — покрытие зондом достаточно
+  для D-35.
+- **Ручная реплика владельца** ([D-49](DECISIONS.md)): браузер через
+  харнесс 21896 — **193 CONNECT / 88 DONE**, пик пула 101 сессия (idle
+  до 43), ipify s2c=3365B; `ipv6.ipleak.net` s2c=0B ~30мс — известный
+  IPv6-паттерн среды, не отказ туннеля. Владелец: «работает» — PASS.
+- **Зависимости**: ноль новых внешних узлов графа (сверено `git diff
+  250d52f..6ea8702 -- Cargo.lock` — добавлена только запись
+  workspace-пакета `aeris-anytls`, +14 строк); прямые пины крейта —
+  существующие (`rustls =0.23.49` форк D-30, `tokio-rustls =0.26.6`,
+  `aws-lc-rs =1.20.0`, `sha2 =0.10.9`, `md5 =0.7.0`, `tokio =1.54.1`);
+  учёт в DEPENDENCY-POLICY.md; D-30: `ring` отсутствует в
+  runtime-дереве крейта; MSRV 1.89 подтверждён.
+- **Гейты** (на `6ea8702`): fmt; clippy workspace `--all-targets
+  -D warnings`; MSRV 1.89.0 `check --workspace --all-targets --locked`;
+  `cargo test --workspace` (aeris-anytls: 43 юнит + 10 оркл-реплей);
+  `cargo deny check` (advisories/bans/licenses/sources ok); CI на
+  `6ea8702`: windows ×2 + dependency-policy ×2 — pass; мердж `33bbe39`
+  (PR #48, merge-метод, `expectedHeadSha` сверен). D-29: дельта пининга
+  закреплена ранее (`250d52f`: anytls-go `fd6167a`, лицензионного гранта
+  нет — строго тест-инфраструктура).
+- **Ограничения среза** (задокументированы, не блокеры): интеграция
+  диспетча в `aeris-connect` — отдельная очередь P1; харнесс/зонд/конфиг
+  стенда — untracked, не коммитятся (D-37); UFW-порты не удалялись
+  (решение владельца, до релиза); сертификат стенда сап-подписанный на
+  каждый старт — только тест-инфраструктура.
+- **Следующий шаг** — догоняющие ручные реплики по
+  [D-49](DECISIONS.md) (секция ниже), затем интеграция диспетча
+  Hysteria2/TUIC/AnyTLS в `aeris-connect` (очередь P1 по D-42), затем P2.
+
+## Срез 2026-12-24 (D-49: догоняющие ручные браузерные реплики — VMess/SS2022/Hysteria2/TUIC)
+
+- **Решение** ([D-49](DECISIONS.md)): ручная браузерная реплика —
+  обязательный этап тестов каждого протокольного среза P1; авто-раунды
+  (headless DOM/ipify) её не заменяют. Догоняющие реплики прошлых срезов
+  проведены в порядке VMess → SS2022 → Hysteria2 → TUIC (Trojan B, VLESS,
+  AnyTLS F уже имели ручные реплики). Правило: браузер открывает
+  владелец SELF — ассистент поднимает только харнесс-прокси и сообщает
+  адрес.
+- **VMess (срез A)**: стенд xray `vmess-stand.json` (:61100), харнесс
+  `vmess_tunnel_proxy` порт 21890 (fingerprint=random): **57 CONNECT**
+  через туннель; пул отпечатков активен (chromium shuffle/safari_26_3/
+  firefox), браузерные домены (yandex) в логе; доказательство —
+  `%TEMP%\opencode\vmess_manual_round_evidence.log`; владелец подтвердил
+  «работает». 1 из ~57 — `tls handshake failed: received fatal alert:
+  DecodeError` под burst (транзитный; зафиксирован в записи).
+- **SS2022 (срез C) — раунд на стенде физически заблокирован (D-36)**:
+  браузерный раунд 21893 провалился — 99/101 DONE `s2c=0B` при
+  elapsed≈19.2с (редкие успехи: 8175B/6187B/238583B); стенд: 13–20
+  `tunneling request` vs 94–139 `failed to read complete handshake
+  header`; зонд: TCP FAILED (`ConnectionReset` ~19.2с), UDP DNS PASS,
+  raw-bytes PASS; репродукция: 5 итераций = 2 PASS + 3 FAIL, всплеск
+  10 curl — все FAIL ~19.2с. **tcpdump на стенде** (`ens3`, `-U`,
+  сохранён в `%TEMP%\opencode\ss2022_isp_diag_burst.pcap`):
+  PASS-соединения полные (данные+ACK+ответ+ACK+FIN); FAIL — либо только
+  handshake (3 пакета, ноль данных клиента до стенда), либо данные
+  дошли, но ответ стенда (1035B) никогда не подтверждён — 7
+  ретрансмиссий за 60+с; разрыв клиента ~19–19.7с — **RST от стенда в
+  захвате отсутствует → инжект посредника в пути**. Вердикт:
+  интермиттентная избирательная фильтрация ss2022-TCP payload на пути
+  хост↔стенд (handshake разрешён, payload-пакеты отбрасываются в обе
+  стороны, RST инжектируется; часть соединений проходит — не тотальный
+  блок); UDP ss2022 не затронут; TLS-протоколы (VMess/Trojan/AnyTLS) на
+  том же хосте/стенде не затронуты. **Не дефект клиента.** Точка
+  инжекции со 100% уверенностью не локализована (посредник ISP vs
+  хостовый анти-PHO/EDR) — разводит только хост-захват (pktmon, нужны
+  права админа); формулировка записей аккуратная: «интермиттентная
+  фильтрация на пути», а не «ISP блокирует» как установленный факт.
+  Раньше на том же пути работало (раунды среза C) — условия изменились,
+  причина изменений измерениями не установлена.
+- **SS2022 — локальный контрольный эксперимент** (предложение
+  владельца «развернуть ss2022 на текущей машине»): локальный Xray
+  v26.12.22 на 127.0.0.1:61102 (тот же метод/PSK, что стенд): зонд
+  3/3 PASS (TCP HTTP 200 931B 1.14с; UDP DNS 61B ANCOUNT=2 77мс;
+  layer-isolation); харнесс 21893 → локальный сервер: curl example.com
+  HTTP 200 0.2с; **браузерный раунд владельца на loopback**: 87+
+  CONNECT, xray 119 туннелей / 154 исходящих коннекта к целям,
+  **ноль разрывов >5с** (сигнатура удалённого сбоя ~19.2с отсутствует),
+  6× `s2c=0B` — все `ipv6.ipleak.net` 60–86мс (известный IPv6-паттерн);
+  ошибки xray — только закрытия на стороне целей. Вывод: клиентский код
+  и протокол исправны, проблема — в сетевом пути. Инстанс стенда ss2022
+  оставлен на :61102 — опция владельца для ретрая с другой сети
+  (хотспот).
+- **Hysteria2 (срез D)**: стенд оффициальный сервер v2.14.1 (:61104/udp,
+  password-auth, self-signed сертификат — хэш сверен с локальной
+  копией), харнесс `hy2_tunnel_proxy` порт 21894: **127 CONNECT**;
+  реальные байты — YouTube-картинки 6.4/11.0KB, yandex sync 6.9KB,
+  иплек-субдомены -203..-208 (~7KB каждый); стенд подтвердил **208
+  QUIC-подключений** от IP владельца (88.206.60.51); ошибки — только
+  destination-side (таймаут Google, иплек-фолбэк 1.2.3.4, RST Яндекса).
+  Владелец: «работает» — PASS.
+- **TUIC (срез E)**: стенд tuic-server v2.5.0 (:61108/udp,
+  `/root/tuic-config.toml`, alpn h3): дым-тест curl `https://example.com`
+  HTTP 200 0.26с (c2s=650B s2c=5462B 316мс; стенд: `authenticated` +
+  `TCP connect`); браузерный раунд владельца — **65 CONNECT**, стенд
+  подтвердил **180 аутентификаций / 174 TCP-коннекта**; 6× `s2c=0B` —
+  все `ipv6.ipleak.net` 60–86мс (известный паттерн). Владелец:
+  «работает» — PASS.
+- **Жизненный цикл**: инстансы стендов hy2/tuic/anytls погашены по PID
+  после раундов; UFW-порты не удалялись (до релиза); эхо-серверы
+  61105/61106 живы (штатно); харнессы/зонды/конфиги — untracked (D-37);
+  локальный ss2022-xray остановлен после контрольного раунда; ветка
+  `p1-anytls-slice-f` (локальная и удалённая) удалена после мерджа.
+- **Итог D-49**: ручные реплики выполнены для VMess, Hysteria2, TUIC
+  (владелец подтвердил «работает»); SS2022 — документированный
+  физический блокер раунда на стенде + локальный контрольный PASS;
+  Trojan/VLESS/AnyTLS — ручные реплики имелись ранее.
+- **Следующий шаг по D-42** — интеграция диспетча Hysteria2/TUIC/AnyTLS
+  в `aeris-connect` (отдельная очередь P1), затем P2 (WebSocket/
+  HTTPUpgrade/gRPC/h2/KCP), затем P3 → пост-аудит [D-46](DECISIONS.md).
 
