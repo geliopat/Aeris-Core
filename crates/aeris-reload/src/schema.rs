@@ -466,6 +466,12 @@ fn underscore_ok(text: &str) -> bool {
             }
             saw = b'_';
         } else {
+            // Defensive arm (J-class, D-54): unreachable from the only
+            // caller — `parse_int_base0` validates every non-underscore
+            // byte against the base *before* invoking `underscore_ok`, so
+            // a byte reaching here always satisfies the digit test above.
+            // Kept for parity with the reference state machine (Go
+            // `underscoreOK` has the same shape).
             if saw == b'_' {
                 return false;
             }
@@ -896,6 +902,7 @@ fn decode_optional_nested_int(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn parse_int_base0_vectors() {
@@ -973,5 +980,205 @@ mod tests {
         assert!(!underscore_ok("1_"));
         assert!(!underscore_ok("1__0"));
         assert!(underscore_ok("1_000"));
+    }
+
+    // ------------------------------------------------------------------
+    // D-54 deep coverage: weak-conversion spellings + error accumulation
+    // through the public decoders (parity vectors below pin the reference
+    // `dataVal.Type()` strings and the weak-mode outcomes).
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn got_kind_spelling_pins() {
+        // "nil": a null top-level value is not a map (early NotMap).
+        assert_eq!(
+            decode_rule_provider(&Value::Null),
+            Err(SchemaError::NotMap {
+                field: String::new(),
+                got: "nil",
+            })
+        );
+        // "[]interface {}": a non-map top-level value.
+        let value = serde_json::from_str::<Value>("[]").unwrap();
+        assert_eq!(
+            decode_proxy_provider(&value),
+            Err(SchemaError::NotMap {
+                field: String::new(),
+                got: "[]interface {}",
+            })
+        );
+        // "int"/"uint64"/"float64": non-object payload elements (the
+        // reference keeps a nil map and counts the element; Aeris fails
+        // closed on anything but object/null).
+        for (text, kind) in [
+            ("5", "int"),
+            ("9223372036854775808", "uint64"),
+            ("1.5", "float64"),
+        ] {
+            let value = serde_json::from_str::<Value>(&format!(
+                r#"{{"type": "inline", "payload": [{text}]}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                decode_proxy_provider(&value),
+                Err(SchemaError::Combined(vec![SchemaError::NotMap {
+                    field: "payload[0]".to_string(),
+                    got: kind,
+                }])),
+                "vector {text:?}"
+            );
+        }
+        // "map[string]interface {}": an object where a string is expected.
+        let value =
+            serde_json::from_str::<Value>(r#"{"type": {"a": 1}, "behavior": "domain"}"#).unwrap();
+        assert_eq!(
+            decode_rule_provider(&value),
+            Err(SchemaError::Combined(vec![SchemaError::Unconvertible {
+                field: "type".to_string(),
+                expected: "string",
+                got: "map[string]interface {}",
+            }]))
+        );
+    }
+
+    #[test]
+    fn weak_numeric_conversions_wrap_like_reference() {
+        // to_string: out-of-i64 integers stay exact (uint spelling).
+        let value =
+            serde_json::from_str::<Value>(r#"{"type": 9223372036854775808, "behavior": "domain"}"#)
+                .unwrap();
+        let schema = decode_rule_provider(&value).unwrap();
+        assert_eq!(schema.provider_type, "9223372036854775808");
+        // to_int: wraps like the reference `int64(dataVal.Uint())` —
+        // 2^63 wraps to i64::MIN.
+        let value = serde_json::from_str::<Value>(
+            r#"{"type": "file", "behavior": "domain", "interval": 9223372036854775808}"#,
+        )
+        .unwrap();
+        let schema = decode_rule_provider(&value).unwrap();
+        assert_eq!(schema.interval, i64::MIN);
+        // to_bool: uint maps through `!= 0`.
+        let value = serde_json::from_str::<Value>(
+            r#"{"type": "inline", "health-check": {"enable": 9223372036854775808}}"#,
+        )
+        .unwrap();
+        let schema = decode_proxy_provider(&value).unwrap();
+        assert!(schema.health_check.enable);
+    }
+
+    #[test]
+    fn optional_field_errors_accumulate() {
+        // decode_optional_string: wrong-kind value for `path`.
+        let value = json!({"type": "file", "behavior": "domain", "path": true});
+        assert_eq!(
+            decode_rule_provider(&value),
+            Err(SchemaError::Combined(vec![SchemaError::Unconvertible {
+                field: "path".to_string(),
+                expected: "string",
+                got: "bool",
+            }]))
+        );
+        // to_header_map: non-map `header`.
+        let value = json!({"type": "file", "behavior": "domain", "header": 5});
+        assert_eq!(
+            decode_rule_provider(&value),
+            Err(SchemaError::Combined(vec![SchemaError::NotMap {
+                field: "header".to_string(),
+                got: "int",
+            }]))
+        );
+        // parse_int_base0: leading sign without digits (parity Syntax).
+        for text in ["+", "-"] {
+            let value = json!({"type": "file", "behavior": "domain", "interval": text});
+            assert_eq!(
+                decode_rule_provider(&value),
+                Err(SchemaError::Combined(vec![SchemaError::ParseInt {
+                    field: "interval".to_string(),
+                    kind: ParseIntError::Syntax,
+                }])),
+                "vector {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_schema_null_and_wrong_kind_pins() {
+        // Parity: a null `type` keeps the zero value (no error); the empty
+        // vehicle selector fails construction later (UnsupportedVehicle).
+        let schema = decode_proxy_provider(&json!({"type": null})).unwrap();
+        assert_eq!(schema.provider_type, "");
+        // Wrong-kind `type` fails the decode (weak conversion error).
+        assert_eq!(
+            decode_proxy_provider(&json!({"type": true})),
+            Err(SchemaError::Combined(vec![SchemaError::Unconvertible {
+                field: "type".to_string(),
+                expected: "string",
+                got: "bool",
+            }]))
+        );
+        // Non-map `header`.
+        assert_eq!(
+            decode_proxy_provider(&json!({"type": "inline", "header": 5})),
+            Err(SchemaError::Combined(vec![SchemaError::NotMap {
+                field: "header".to_string(),
+                got: "int",
+            }]))
+        );
+    }
+
+    #[test]
+    fn health_check_schema_null_and_wrong_kind_pins() {
+        // Parity: a null `enable` keeps the pre-initialized false; the
+        // block decodes without error (null is a no-op, not unset).
+        let schema = decode_proxy_provider(&json!({
+            "type": "inline",
+            "health-check": {"enable": null},
+        }))
+        .unwrap();
+        assert!(!schema.health_check.enable);
+        assert!(schema.health_check.lazy); // parity pre-init true
+        // Wrong-kind `lazy`. Nested-block errors wrap twice (the nested
+        // decode accumulates into its own Combined, which the parent
+        // accumulates again — parity go-yaml error joining).
+        assert_eq!(
+            decode_proxy_provider(&json!({
+                "type": "inline",
+                "health-check": {"enable": true, "lazy": "x"},
+            })),
+            Err(SchemaError::Combined(vec![SchemaError::Combined(vec![
+                SchemaError::Unconvertible {
+                    field: "health-check.lazy".to_string(),
+                    expected: "bool",
+                    got: "string",
+                },
+            ])]))
+        );
+        // Wrong-kind nested string `url`.
+        assert_eq!(
+            decode_proxy_provider(&json!({
+                "type": "inline",
+                "health-check": {"enable": true, "url": true},
+            })),
+            Err(SchemaError::Combined(vec![SchemaError::Combined(vec![
+                SchemaError::Unconvertible {
+                    field: "health-check.url".to_string(),
+                    expected: "string",
+                    got: "bool",
+                },
+            ])]))
+        );
+        // Unparseable nested int `interval`.
+        assert_eq!(
+            decode_proxy_provider(&json!({
+                "type": "inline",
+                "health-check": {"enable": true, "interval": "abc"},
+            })),
+            Err(SchemaError::Combined(vec![SchemaError::Combined(vec![
+                SchemaError::ParseInt {
+                    field: "health-check.interval".to_string(),
+                    kind: ParseIntError::Syntax,
+                },
+            ])]))
+        );
     }
 }

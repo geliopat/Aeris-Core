@@ -246,6 +246,9 @@ impl<'a> LazyBuf<'a> {
             }
             self.buf = Some(buf);
         }
+        // The if-let always matches here (the block above materialises the
+        // buffer when lazy); the defensive shape keeps the borrow explicit
+        // (J-class, D-54: the implicit else is unreachable).
         if let Some(buf) = self.buf.as_mut() {
             buf[self.w] = c;
         }
@@ -443,6 +446,9 @@ fn same_word(a: &[u8], b: &[u8]) -> bool {
     if a == b || a.eq_ignore_ascii_case(b) {
         return true;
     }
+    // Invalid UTF-8 is unreachable from the public API: every caller
+    // derives byte slices from `&str` paths (J-class, D-54). The guard
+    // keeps the helper total for internal reuse.
     let (Ok(a), Ok(b)) = (std::str::from_utf8(a), std::str::from_utf8(b)) else {
         return false;
     };
@@ -872,6 +878,9 @@ fn discover(home_dir: &str, candidates: &[&str], default_name: &str) -> String {
         Err(_) => return String::new(),
     };
     for entry in entries.flatten() {
+        // file_type() can fail if the entry vanishes mid-scan (metadata
+        // race); skipping keeps discovery best-effort (J-class, D-54: the
+        // race is not deterministically steerable).
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -1243,6 +1252,74 @@ mod tests {
         // Missing home → "" (parity ReadDir error).
         let missing = PathLayout::new(home.to_string_lossy().as_ref().to_owned() + r"\no-such-dir");
         assert_eq!(missing.geo_ip(), "");
+        cleanup(&home);
+    }
+
+    // ------------------------------------------------------------------
+    // D-54 deep coverage: volume edges, backtrack-to-root, join strips,
+    // rel upward walk + Unicode fold, layout accessors, directory skip.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn volume_name_device_and_dotdot_pins() {
+        // Exact-length device prefix: `\\.` / `\\?` are the whole volume
+        // (parity filepathlite volumeNameLen len==3 case).
+        assert_eq!(volume_name(r"\\."), r"\\.");
+        assert_eq!(volume_name(r"\\?"), r"\\?");
+        // A `..` element inside the volume prefix invalidates it (parity
+        // validVolumeNameLen → 0).
+        assert_eq!(volume_name(r"\\a\..\b"), "");
+        assert_eq!(volume_name_len(r"\\a\..\b"), 0);
+    }
+
+    #[test]
+    fn clean_rooted_backtrack_to_volume_root() {
+        // `C:\..` backtracks to the volume root — no component can pop the
+        // rooted prefix (parity Clean).
+        assert_eq!(clean(r"C:\.."), r"C:\");
+        assert_eq!(clean(r"\\host\share\.."), r"\\host\share\");
+    }
+
+    #[test]
+    fn join_strips_leading_separators_of_next_element() {
+        // Previous element ends in a separator → leading separators of the
+        // next element are stripped (no accidental UNC from plain parts).
+        assert_eq!(join(&[r"a\", r"\b"]), r"a\b");
+        assert_eq!(join(&[r"a\", r"\\b"]), r"a\b");
+    }
+
+    #[test]
+    fn rel_upward_walk_and_unicode_fold() {
+        // Base has elements left after the common prefix: go up first,
+        // then down (two separators below the common root → `..\..`).
+        assert_eq!(rel("a\\b\\c", "a"), Some(r"..\..".to_string()));
+        // Non-ASCII case folding (divergence note 2): É/é fold equal, so
+        // the cleaned paths compare equal → ".".
+        assert_eq!(rel(r"a\CAFÉ", r"a\café"), Some(".".to_string()));
+    }
+
+    #[test]
+    fn layout_home_dir_accessors() {
+        let home = temp_home("accessors");
+        let mut layout = PathLayout::new("C:\\initial");
+        // Parity HomeDir.
+        assert_eq!(layout.home_dir(), "C:\\initial");
+        // Parity SetHomeDir.
+        layout.set_home_dir(home.to_string_lossy().as_ref());
+        assert_eq!(layout.home_dir(), home.to_string_lossy().as_ref());
+        cleanup(&home);
+    }
+
+    #[test]
+    fn geo_discovery_skips_directories() {
+        let home = temp_home("geo-dir");
+        // A DIRECTORY named like a candidate must be skipped (parity
+        // comment in discover): only non-directory entries match.
+        std::fs::create_dir(home.join("Country.mmdb")).unwrap();
+        let layout = PathLayout::new(home.to_string_lossy().as_ref());
+        let home_str = home.to_string_lossy().into_owned();
+        // Falls through to the default name (the directory is NOT picked).
+        assert_eq!(layout.mmdb(), join(&[&home_str, "geoip.metadb"]));
         cleanup(&home);
     }
 }

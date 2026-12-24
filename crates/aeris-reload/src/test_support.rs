@@ -100,6 +100,11 @@ pub async fn spawn_server(
                             break;
                         }
                     }
+                    // Defensive arm (J-class, D-54): a graceful peer close
+                    // surfaces as `Ok(0)` above; `Err` fires only on
+                    // socket-level faults (e.g. a reset mid-read), which
+                    // cannot be produced deterministically in a portable
+                    // test harness.
                     Err(_) => break,
                 }
             }
@@ -167,4 +172,119 @@ pub fn temp_path(namespace: &str, tag: &str, extension: &str) -> std::path::Path
         "aeris-reload-{namespace}-{tag}-{}-{n}.{extension}",
         std::process::id()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Connect by the scripted server URL (shape `http://127.0.0.1:PORT/…`).
+    async fn connect_to_scripted_url(url: &str) -> tokio::net::TcpStream {
+        let without_scheme = url.strip_prefix("http://").expect("scripted URLs are http");
+        let authority = without_scheme
+            .split('/')
+            .next()
+            .expect("non-empty authority");
+        let port = authority
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .expect("URL carries the ephemeral port");
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap()
+    }
+
+    // D-54 deep coverage of the scripted server's own control flow: the
+    // empty-script break, the peer-close break, and the malformed header
+    // line skip.
+
+    #[tokio::test]
+    async fn empty_script_breaks_accept_loop() {
+        // A connection arriving with an exhausted script ends the loop
+        // (the break path); the task then completes normally.
+        let (url, recorded, handle) = spawn_server(vec![]).await;
+        let mut stream = connect_to_scripted_url(&url).await;
+        stream
+            .write_all(b"GET /resource HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        // The server drops the stream after breaking → EOF. Windows sends
+        // RST instead of FIN when the socket closes with unread received
+        // data (the break happens before the head read) — either outcome
+        // proves the stream was dropped.
+        let mut buf = Vec::new();
+        let read_res = stream.read_to_end(&mut buf).await;
+        assert!(buf.is_empty());
+        if let Err(e) = &read_res {
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        handle.await.unwrap();
+        assert!(recorded.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn client_close_before_head_breaks() {
+        // A peer that closes without sending a head: the read loop breaks
+        // on Ok(0) and the (empty) request is still recorded.
+        let (url, recorded, handle) = spawn_server(vec![Scripted::ok(b"x")]).await;
+        let stream = connect_to_scripted_url(&url).await;
+        drop(stream);
+        // Give the server a moment to observe the close.
+        for _ in 0..100 {
+            if !recorded.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].method, "");
+        assert_eq!(rec[0].target, "");
+        drop(rec);
+        // The server task is back at accept() — abort it.
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn partial_head_writes_keep_reading() {
+        // A head arriving in multiple writes: the read loop continues
+        // until the blank line lands (multi-chunk acceptance).
+        let (url, recorded, handle) = spawn_server(vec![Scripted::ok(b"ok")]).await;
+        let mut stream = connect_to_scripted_url(&url).await;
+        stream.write_all(b"GET /x HTTP/1.1\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stream.write_all(b"Host: x\r\n\r\n").await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        assert!(resp.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec[0].method, "GET");
+        assert_eq!(rec[0].target, "/x");
+        drop(rec);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn header_line_without_colon_skipped() {
+        // A header line without ':' is skipped silently (parity: the
+        // scripted server tolerates malformed heads).
+        let (url, recorded, handle) = spawn_server(vec![Scripted::ok(b"resp")]).await;
+        let mut stream = connect_to_scripted_url(&url).await;
+        stream
+            .write_all(b"GET /x HTTP/1.1\r\nBadHeaderLine\r\nX-Real: 1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        assert!(resp.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec[0].method, "GET");
+        assert_eq!(rec[0].target, "/x");
+        assert_eq!(rec[0].headers.len(), 1);
+        assert_eq!(rec[0].headers[0], ("X-Real".to_string(), "1".to_string()));
+        drop(rec);
+        handle.abort();
+    }
 }

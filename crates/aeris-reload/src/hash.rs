@@ -174,6 +174,28 @@ mod tests {
     }
 
     #[test]
+    fn as_bytes_debug_and_strict_hex_characters() {
+        let hash = ContentHash::of(b"payload");
+        // Parity Bytes: the raw digest bytes.
+        assert_eq!(hash.as_bytes().len(), HASH_LEN);
+        assert_eq!(hash.as_bytes(), &ContentHash::of(b"payload").0);
+        // Debug spelling (the hash is an internal checksum, not a secret).
+        assert_eq!(
+            format!("{hash:?}"),
+            format!("ContentHash({})", hash.to_hex())
+        );
+        // hex_value rejects non-hex characters at the VALID length too —
+        // the wrong-length vectors above fail the length check first.
+        let hex = hash.to_hex();
+        let mut broken = hex.clone();
+        broken.replace_range(10..11, "g");
+        assert_eq!(ContentHash::from_hex(&broken), None);
+        let mut broken_upper = hex;
+        broken_upper.replace_range(20..21, "Z");
+        assert_eq!(ContentHash::from_hex(&broken_upper), None);
+    }
+
+    #[test]
     fn serde_hex_text_roundtrip() {
         // Parity MarshalText/UnmarshalText: hex text both ways.
         let hash = ContentHash::of(b"serde");

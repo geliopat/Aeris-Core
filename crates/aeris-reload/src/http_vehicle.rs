@@ -302,6 +302,9 @@ impl HttpVehicle {
         loop {
             match body.frame().await {
                 Some(Ok(frame)) => {
+                    // Defensive guard (J-class, D-54): hyper HTTP/1 frames
+                    // always carry a data chunk (trailers are folded into
+                    // the stream), so the `None` arm never fires.
                     if let Some(data) = frame.data_ref() {
                         match remaining.as_mut() {
                             Some(limit) if *limit > 0 => {
@@ -368,12 +371,19 @@ impl HttpVehicle {
         // Parity: SetBasicAuth from URL userinfo.
         if let Some((user, pass)) = auth {
             let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+            // Defensive error arm (J-class, D-54): the standard base64
+            // alphabet (A–Z a–z 0–9 + / =) is header-safe by construction,
+            // so `from_str` cannot reject the token.
             builder = builder.header(
                 http::header::AUTHORIZATION,
                 HeaderValue::from_str(&format!("Basic {token}"))
                     .map_err(|e| VehicleError::InvalidHeader(format!("Authorization: {e}")))?,
             );
         }
+        // Defensive error arm (J-class, D-54): the URI passed `split_url_
+        // for_request` validation (scheme/authority/host checked, rebuilt
+        // target re-parsed) and every header value was validated at
+        // construction, so the builder cannot fail here.
         builder
             .body(Full::new(Bytes::new()))
             .map_err(|e| VehicleError::InvalidUrl(format!("{url}: {e}")))
@@ -432,6 +442,10 @@ fn split_url_for_request(url: &str) -> Result<(String, Option<(String, String)>)
     if scheme != "http" && scheme != "https" {
         return Err(invalid(format!("unsupported scheme {scheme}")));
     }
+    // Defensive error arm (J-class, D-54): http/https URIs always carry an
+    // authority — the http-uri parser rejects `http:/x`/`http:///x` shapes
+    // at parse time (probe-verified), so a parsed http/https URI always
+    // has `authority() == Some`.
     let authority = uri
         .authority()
         .map(|a| a.as_str().to_string())
@@ -440,12 +454,18 @@ fn split_url_for_request(url: &str) -> Result<(String, Option<(String, String)>)
         Some(i) => (Some(&authority[..i]), &authority[i + 1..]),
         None => (None, authority.as_str()),
     };
+    // Defensive error arm (J-class, D-54): an empty host inside the
+    // authority (`http://@/x`, `http://user@/x`) is rejected by the parser
+    // above ("invalid authority"), so `hostport` is never empty here.
     if hostport.is_empty() {
         return Err(invalid("missing host".to_string()));
     }
     let path_and_query = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let clean = format!("{scheme}://{hostport}{path_and_query}");
     // Validate the rebuilt target (catches exotic authority shapes).
+    // Defensive error arm (J-class, D-54): the scheme is http/https, the
+    // hostport is non-empty and the path came from an already-parsed URI,
+    // so the rebuilt target always re-parses.
     clean
         .parse::<Uri>()
         .map_err(|e| invalid(format!("rebuilt target: {e}")))?;
@@ -518,6 +538,10 @@ fn resolve_reference(base: &str, reference: &str) -> Result<String, VehicleError
             None => reference.to_string(),
         });
     }
+    // Defensive error arms (J-class, D-54): the base is either the
+    // config URL (validated at construction by `split_url_for_request`)
+    // or a previously resolved reference (validated below before use),
+    // so it always parses and always carries a scheme.
     let base_uri = base
         .parse::<Uri>()
         .map_err(|e| VehicleError::InvalidUrl(format!("base {base}: {e}")))?;
@@ -539,6 +563,10 @@ fn resolve_reference(base: &str, reference: &str) -> Result<String, VehicleError
         let base_path = base_uri.path();
         let merged = match base_path.rfind('/') {
             Some(i) => format!("{}{}", &base_path[..i + 1], reference),
+            // Defensive arm (J-class, D-54): every base reaching here is a
+            // validated hierarchical http/https URI whose path starts with
+            // '/' (the parser normalizes an empty path to "/"), so the
+            // `None` arm never fires.
             None => format!("/{reference}"),
         };
         format!(
@@ -993,6 +1021,190 @@ mod tests {
         assert_eq!(vehicle.vehicle_type(), VehicleType::Http);
         // Parity: the proxy string is carried (application = stage 11).
         assert_eq!(vehicle.proxy(), "proxy-name");
+        server.abort();
+    }
+
+    // ---------------------------------------------------------------------
+    // D-54 deep coverage: construction gates, body-frame arms, transport
+    // errors, URL edge vectors.
+    // ---------------------------------------------------------------------
+
+    /// Raw one-shot server: reads the request head, then writes `response`
+    /// verbatim (chunked bodies, truncated frames — the scripted server
+    /// always uses Content-Length and cannot express these shapes).
+    async fn spawn_raw_server(response: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _peer)) = listener.accept().await {
+                // Read-loop scaffolding (D-54 J-class): the scripted
+                // clients always send the complete head in one write, so
+                // the Ok(0)/Err arm and the loop-continuation close never
+                // execute here (the shared `spawn_server` covers those
+                // paths in its own tests).
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match tokio::io::AsyncReadExt::read(&mut stream, &mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &response).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+            }
+        });
+        (format!("http://127.0.0.1:{port}/resource"), handle)
+    }
+
+    #[test]
+    fn invalid_header_name_and_value_rejected_at_construction() {
+        // Parity header-syntax gate (eager, divergence note).
+        let mut config = HttpVehicleConfig::new("http://127.0.0.1:1/x", "x.unused");
+        config
+            .headers
+            .push(("bad name".to_string(), "v".to_string()));
+        let err = match HttpVehicle::new(config, None) {
+            Ok(_) => panic!("invalid header name must fail construction"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, VehicleError::InvalidHeader(_)), "{err}");
+        let mut config = HttpVehicleConfig::new("http://127.0.0.1:1/x", "x.unused");
+        config
+            .headers
+            .push(("X-Ok".to_string(), "bad\r\nvalue".to_string()));
+        let err = match HttpVehicle::new(config, None) {
+            Ok(_) => panic!("invalid header value must fail construction"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, VehicleError::InvalidHeader(_)), "{err}");
+    }
+
+    #[test]
+    fn missing_scheme_url_rejected_at_construction() {
+        // A path-only target parses (no scheme) → the missing-scheme gate.
+        let config = HttpVehicleConfig::new("/x", "x.unused");
+        let err = match HttpVehicle::new(config, None) {
+            Ok(_) => panic!("scheme-less URL must fail construction"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, VehicleError::InvalidUrl(_)), "{err}");
+        assert!(err.to_string().contains("missing scheme"));
+    }
+
+    #[tokio::test]
+    async fn cached_etag_with_invalid_bytes_fails_read() {
+        // The cache can hold an etag seeded out-of-band; header-invalid
+        // bytes must surface as InvalidHeader (parity header.Set error).
+        let path = temp_cache_path("etag-invalid");
+        let _ = std::fs::remove_file(&path);
+        let hash = ContentHash::of(b"payload");
+        let cache = Arc::new(EtagCache::open(&path));
+        cache
+            .set(
+                "http://127.0.0.1:1/x",
+                EtagWithHash {
+                    hash,
+                    etag: "bad\netag".to_string(),
+                    time: SystemTime::now(),
+                },
+            )
+            .unwrap();
+        let mut config = HttpVehicleConfig::new("http://127.0.0.1:1/x", "x.unused");
+        config.user_agent = "aeris-test/1.0".to_string();
+        let vehicle = HttpVehicle::new(config, Some(cache)).unwrap();
+        let err = vehicle.read(hash).await.unwrap_err();
+        assert!(matches!(err, VehicleError::InvalidHeader(_)), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn invalid_user_agent_fails_read() {
+        // UA is validated at request-build time (not construction): header
+        // invalid bytes → InvalidHeader before any socket is touched.
+        let mut config = HttpVehicleConfig::new("http://127.0.0.1:1/x", "x.unused");
+        config.user_agent = "bad\nua".to_string();
+        let vehicle = HttpVehicle::new(config, None).unwrap();
+        let err = vehicle.read(ContentHash::ZERO).await.unwrap_err();
+        assert!(matches!(err, VehicleError::InvalidHeader(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn connection_refused_surfaces_as_io_error() {
+        // Bind + release an ephemeral port, then dial it: the transport
+        // failure surfaces as VehicleError::Io (parity HttpRequest error).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url = format!("http://127.0.0.1:{port}/resource");
+        let vehicle = test_vehicle(url, None);
+        let err = vehicle.read(ContentHash::ZERO).await.unwrap_err();
+        assert!(matches!(err, VehicleError::Io(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn chunked_body_multi_frame_hits_exhausted_limit() {
+        // Two chunked frames with a size limit exhausted by the first:
+        // the limit-reached arm discards the remaining frame silently.
+        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                          4\r\nabcd\r\n4\r\nwxyz\r\n0\r\n\r\n"
+            .to_vec();
+        let (url, server) = spawn_raw_server(response).await;
+        let mut config = HttpVehicleConfig::new(url, "x.unused");
+        config.size_limit = Some(4);
+        config.user_agent = String::new();
+        let vehicle = HttpVehicle::new(config, None).unwrap();
+        let outcome = vehicle.read(ContentHash::ZERO).await.unwrap();
+        assert_eq!(outcome.buf.as_deref(), Some(&b"abcd"[..]));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_chunked_body_frame_error() {
+        // A chunk header promising 4 bytes followed by 3 bytes + FIN:
+        // hyper reports the premature end as a body-frame error.
+        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabc".to_vec();
+        let (url, server) = spawn_raw_server(response).await;
+        let vehicle = test_vehicle(url, None);
+        let err = vehicle.read(ContentHash::ZERO).await.unwrap_err();
+        assert!(matches!(err, VehicleError::Io(_)), "{err}");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn userinfo_without_colon_yields_empty_password() {
+        // Parity url.User: no ':' → empty password half.
+        let (clean, auth) = split_url_for_request("http://user@h.example/x").unwrap();
+        assert_eq!(clean, "http://h.example/x");
+        let (user, pass) = auth.unwrap();
+        assert_eq!(user, "user");
+        assert_eq!(pass, "");
+    }
+
+    #[test]
+    fn percent_escape_hex_letters_decode() {
+        // Lowercase (a-f) and uppercase (A-F) hex arms of the escape scan.
+        let (_, auth) = split_url_for_request("http://a%6fb:%6Fc@h.example/x").unwrap();
+        let (user, pass) = auth.unwrap();
+        // %6f / %6F both decode to 'o' (111); the trailing letters stay.
+        assert_eq!(user, "aob");
+        assert_eq!(pass, "oc");
+    }
+
+    #[tokio::test]
+    async fn redirect_location_with_invalid_uri_chars_errors() {
+        // A Location carrying a space resolves to an unparseable target:
+        // the resolved-target validation gate fires.
+        let (url, _recorded, server) =
+            spawn_server(vec![Scripted::status(302).header("Location", "/a b")]).await;
+        let vehicle = test_vehicle(url, None);
+        let err = vehicle.read(ContentHash::ZERO).await.unwrap_err();
+        assert!(matches!(err, VehicleError::InvalidUrl(_)), "{err}");
         server.abort();
     }
 }
