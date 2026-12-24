@@ -13,7 +13,7 @@ use aeris_ipc::contract::{
 use aeris_ipc::{dispatch, lanes};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Shared synthetic fixture (same file the `aeris-config` suite uses).
 const BASIC_YAML: &str = include_str!("../../aeris-config/tests/fixtures/basic.yaml");
@@ -674,4 +674,198 @@ fn rule_texts(ctx: &dispatch::DispatchContext) -> Vec<String> {
         .iter()
         .map(|rule| rule["text"].as_str().expect("text").to_owned())
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// D-54 gap closure: dispatch arms no existing test exercised.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn core_shutdown_sets_the_flag() {
+    // D-54: core.shutdown is the only Admin method; at the dispatch level
+    // it must set the flag and return the empty object (the capability
+    // gate lives in the server layer, covered by contract tests).
+    let ctx = test_ctx(Vec::new());
+    assert!(!ctx.shutdown.load(Ordering::Relaxed));
+    let value = call(&ctx, methods::CORE_SHUTDOWN, json!({})).expect("shutdown");
+    assert_eq!(value, json!({}));
+    assert!(ctx.shutdown.load(Ordering::Relaxed));
+}
+
+#[test]
+fn status_get_reports_service_mode() {
+    // D-54: the RunMode::Service arm of status.get — existing tests only
+    // exercise the Standalone default.
+    let mut ctx = test_ctx(Vec::new());
+    ctx.mode = RunMode::Service;
+    let value = call(&ctx, methods::STATUS_GET, json!({})).expect("status");
+    assert_eq!(value["mode"], json!("service"));
+}
+
+#[test]
+fn config_test_distinguishes_parse_from_check_errors() {
+    // D-54: syntactically broken YAML must fail at the parse step, not the
+    // check step — both surface as InvalidParams, but the parse arm had no
+    // test at all (existing tests hit valid-YAML check failures).
+    let ctx = test_ctx(Vec::new());
+    let error = call(&ctx, methods::CONFIG_TEST, json!({ "yaml": "[unclosed\n" }))
+        .expect_err("broken YAML must not parse");
+    assert_eq!(error.code, ErrorCode::InvalidParams);
+}
+
+#[test]
+fn profile_select_success_returns_current_generation() {
+    // D-54: the happy path of profile.select — the conflict and unknown
+    // arms are covered; the success arm returning the unchanged generation
+    // was never tested.
+    let ctx = test_ctx(Vec::new());
+    let generation = ctx.store.current().expect("snapshot").generation();
+    let value = call(
+        &ctx,
+        methods::PROFILE_SELECT,
+        json!({ "profile_id": "local", "expected_generation": generation }),
+    )
+    .expect("select succeeds");
+    assert_eq!(value["generation"], json!(generation));
+}
+
+#[test]
+fn profile_refresh_conflict_and_unknown_profile() {
+    // D-54: the refresh conflict path through map_store_error and the
+    // unknown-profile arm — the existing conflict test covers select only.
+    let ctx = test_ctx(Vec::new());
+    let error = call(
+        &ctx,
+        methods::PROFILE_REFRESH,
+        json!({ "profile_id": "local", "expected_generation": 999 }),
+    )
+    .expect_err("stale generation");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    let error = call(
+        &ctx,
+        methods::PROFILE_REFRESH,
+        json!({ "profile_id": "nope", "expected_generation": 0 }),
+    )
+    .expect_err("unknown profile");
+    assert_eq!(error.code, ErrorCode::NotFound);
+}
+
+#[test]
+fn profile_rollback_unknown_profile_and_missing_snapshot() {
+    // D-54: the rollback arms — unknown profile id and the NoPrevious
+    // mapping (a fresh skeleton store has no prior snapshot).
+    let ctx = test_ctx(Vec::new());
+    let error = call(
+        &ctx,
+        methods::PROFILE_ROLLBACK,
+        json!({ "profile_id": "nope", "expected_generation": 0 }),
+    )
+    .expect_err("unknown profile");
+    assert_eq!(error.code, ErrorCode::NotFound);
+    let generation = ctx.store.current().expect("snapshot").generation();
+    let error = call(
+        &ctx,
+        methods::PROFILE_ROLLBACK,
+        json!({ "profile_id": "local", "expected_generation": generation }),
+    )
+    .expect_err("no previous snapshot");
+    assert_eq!(error.code, ErrorCode::NotFound);
+}
+
+#[test]
+fn rule_update_text_validation_is_typed() {
+    // D-54: the `text` field had no test at all — wrong type, empty string
+    // and comma-less content must all be typed InvalidParams; a valid
+    // update must be applied; an out-of-range id is NotFound.
+    let ctx = test_ctx(four_rules());
+    let generation = ctx.store.current().expect("snapshot").generation();
+    for bad_text in [json!(42), json!([]), json!("")] {
+        let error = call(
+            &ctx,
+            methods::RULES_USER_UPDATE,
+            json!({ "rule_id": "rule:0", "text": bad_text, "expected_generation": generation }),
+        )
+        .expect_err("bad text");
+        assert_eq!(error.code, ErrorCode::InvalidParams, "text {bad_text}");
+    }
+    // Comma-less content fails the UserRule shape validation.
+    let error = call(
+        &ctx,
+        methods::RULES_USER_UPDATE,
+        json!({ "rule_id": "rule:0", "text": "no-comma", "expected_generation": generation }),
+    )
+    .expect_err("rule shape");
+    assert_eq!(error.code, ErrorCode::InvalidParams);
+    // A valid update is applied.
+    let generation = ctx.store.current().expect("snapshot").generation();
+    call(
+        &ctx,
+        methods::RULES_USER_UPDATE,
+        json!({ "rule_id": "rule:0", "text": "alpha,x", "expected_generation": generation }),
+    )
+    .expect("valid update");
+    assert_eq!(rule_texts(&ctx)[0], "alpha,x");
+    // Out-of-range well-formed id is NotFound (remove had this test, update
+    // did not).
+    let generation = ctx.store.current().expect("snapshot").generation();
+    let error = call(
+        &ctx,
+        methods::RULES_USER_UPDATE,
+        json!({ "rule_id": "rule:99", "text": "x,y", "expected_generation": generation }),
+    )
+    .expect_err("out of range");
+    assert_eq!(error.code, ErrorCode::NotFound);
+}
+
+#[test]
+fn rule_move_anchor_validation_is_typed() {
+    // D-54: the before_id validation had no test — wrong type, empty
+    // string and a malformed anchor are typed InvalidParams; an
+    // out-of-range `from` id is NotFound.
+    let ctx = test_ctx(four_rules());
+    let generation = ctx.store.current().expect("snapshot").generation();
+    for bad_before in [json!(42), json!("")] {
+        let error = call(
+            &ctx,
+            methods::RULES_USER_MOVE,
+            json!({ "rule_id": "rule:0", "before_id": bad_before, "expected_generation": generation }),
+        )
+        .expect_err("bad before_id");
+        assert_eq!(
+            error.code,
+            ErrorCode::InvalidParams,
+            "before_id {bad_before}"
+        );
+    }
+    let error = call(
+        &ctx,
+        methods::RULES_USER_MOVE,
+        json!({ "rule_id": "rule:0", "before_id": "nope", "expected_generation": generation }),
+    )
+    .expect_err("malformed anchor");
+    assert_eq!(error.code, ErrorCode::InvalidParams);
+    // Out-of-range `from` is NotFound (remove had this test, move did not).
+    let error = call(
+        &ctx,
+        methods::RULES_USER_MOVE,
+        json!({ "rule_id": "rule:99", "expected_generation": generation }),
+    )
+    .expect_err("out of range");
+    assert_eq!(error.code, ErrorCode::NotFound);
+}
+
+#[test]
+fn rule_add_rejects_rules_outside_the_provider_graph() {
+    // D-54: a rule with a comma (shape-valid) but a proxy target absent
+    // from the fixture provider graph must surface as InvalidParams through
+    // the store validation — existing tests cover codec/shape errors only.
+    let ctx = test_ctx(Vec::new());
+    let generation = ctx.store.current().expect("snapshot").generation();
+    let error = call(
+        &ctx,
+        methods::RULES_USER_ADD,
+        json!({ "rule": "DOMAIN,example.org,NOSUCHPROXY", "expected_generation": generation }),
+    )
+    .expect_err("unknown proxy target");
+    assert_eq!(error.code, ErrorCode::InvalidParams);
 }

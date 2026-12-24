@@ -5,9 +5,11 @@
 //! boundaries (63/64), truncated sections, and encoder input limits.
 //! Property under test: no panic on any input, typed fail-closed errors.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use aeris_dns::wire::{
-    DnsWireError, Qtype, encode_query, encode_query_do, encode_query_ecs, encode_rcode_response,
-    parse_response,
+    DnsResponse, DnsWireError, Qtype, RecordData, encode_query, encode_query_do, encode_query_ecs,
+    encode_query_plain, encode_rcode_response, first_a, first_aaaa, first_addr, parse_response,
 };
 
 /// Deterministic LCG for reproducible corpora (no external fuzz dependency
@@ -406,4 +408,163 @@ fn query_round_trips_through_the_response_parser() {
     let resp = parse_response(&do_query).expect("DO query parses");
     assert_eq!(resp.id, 0x1234);
     assert!(resp.answers.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Typed record parsing (every answer-type arm) and convenience extractors
+// (D-54: the AAAA/CNAME arms of the rtype match and the A-over-AAAA
+// priority of first_addr were not exercised by any existing test).
+// ---------------------------------------------------------------------------
+
+/// Response skeleton with one answer of the given type appended after a
+/// `www.example.com` A question (owner name via compression pointer 12).
+fn response_with_answer(rtype: u16, rdlen: u16, rdata: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&0x1234u16.to_be_bytes()); // id
+    msg.extend_from_slice(&0x8180u16.to_be_bytes()); // QR RD RA, NOERROR
+    msg.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    msg.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT
+    msg.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    msg.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    // Question: 3www 7example 3com 0, QTYPE A, QCLASS IN.
+    msg.push(3);
+    msg.extend_from_slice(b"www");
+    msg.push(7);
+    msg.extend_from_slice(b"example");
+    msg.push(3);
+    msg.extend_from_slice(b"com");
+    msg.push(0);
+    msg.extend_from_slice(&1u16.to_be_bytes()); // QTYPE
+    msg.extend_from_slice(&1u16.to_be_bytes()); // QCLASS
+    // Answer: pointer to the question name, then the typed rdata.
+    msg.push(0xC0);
+    msg.push(12);
+    msg.extend_from_slice(&rtype.to_be_bytes());
+    msg.extend_from_slice(&1u16.to_be_bytes()); // CLASS = IN
+    msg.extend_from_slice(&300u32.to_be_bytes()); // TTL
+    msg.extend_from_slice(&rdlen.to_be_bytes());
+    msg.extend_from_slice(rdata);
+    msg
+}
+
+/// 2001:db8::1 as wire bytes.
+fn aaaa_2001_db8_1() -> [u8; 16] {
+    let mut v6 = [0u8; 16];
+    v6[0..4].copy_from_slice(&[0x20, 0x01, 0x0D, 0xB8]);
+    v6[15] = 1;
+    v6
+}
+
+#[test]
+fn parse_response_decodes_aaaa_and_cname_records() {
+    // AAAA arm: type 28 with RDLEN 16 maps to RecordData::Aaaa + Qtype::Aaaa.
+    let v6 = aaaa_2001_db8_1();
+    let resp = parse_response(&response_with_answer(28, 16, &v6)).expect("AAAA response parses");
+    assert_eq!(resp.answers.len(), 1);
+    assert_eq!(resp.answers[0].name, "www.example.com");
+    assert_eq!(resp.answers[0].qtype, Qtype::Aaaa);
+    assert_eq!(resp.answers[0].data, RecordData::Aaaa(Ipv6Addr::from(v6)));
+
+    // CNAME arm: type 5 rdata is a label sequence (compression resolved).
+    let mut cname_rdata = Vec::new();
+    cname_rdata.push(3);
+    cname_rdata.extend_from_slice(b"www");
+    cname_rdata.push(7);
+    cname_rdata.extend_from_slice(b"example");
+    cname_rdata.push(3);
+    cname_rdata.extend_from_slice(b"com");
+    cname_rdata.push(0);
+    let resp = parse_response(&response_with_answer(
+        5,
+        cname_rdata.len() as u16,
+        &cname_rdata,
+    ))
+    .expect("CNAME response parses");
+    assert_eq!(resp.answers[0].qtype, Qtype::Cname);
+    assert_eq!(
+        resp.answers[0].data,
+        RecordData::Cname("www.example.com".to_owned())
+    );
+
+    // The RDLEN guard stays fail-closed for the AAAA arm: type 28 with a
+    // wrong RDLEN is skipped by the catch-all arm, not misparsed.
+    let resp = parse_response(&response_with_answer(28, 4, &v6[..4])).expect("parses");
+    assert!(resp.answers.is_empty());
+}
+
+#[test]
+fn convenience_extractors_cover_every_record_kind() {
+    // A-only response: first_a yields the address, first_aaaa is None
+    // (the non-A arm of first_aaaa), first_addr prefers V4.
+    let a_resp = parse_response(&valid_response()).expect("A response parses");
+    let expected_v4 = Ipv4Addr::new(93, 184, 216, 34);
+    assert_eq!(first_a(&a_resp), Some(expected_v4));
+    assert_eq!(first_aaaa(&a_resp), None);
+    assert_eq!(first_addr(&a_resp), Some(IpAddr::V4(expected_v4)));
+
+    // AAAA-only response: first_a is None (the non-A arm of first_a),
+    // first_aaaa yields the address, first_addr falls back to V6.
+    let v6 = aaaa_2001_db8_1();
+    let v6_resp = parse_response(&response_with_answer(28, 16, &v6)).expect("AAAA response parses");
+    assert_eq!(first_a(&v6_resp), None);
+    assert_eq!(first_aaaa(&v6_resp), Some(Ipv6Addr::from(v6)));
+    assert_eq!(first_addr(&v6_resp), Some(IpAddr::V6(Ipv6Addr::from(v6))));
+
+    // Empty answer set: every extractor is None.
+    let empty = DnsResponse {
+        id: 1,
+        rcode: 0,
+        truncated: false,
+        answers: Vec::new(),
+    };
+    assert_eq!(first_a(&empty), None);
+    assert_eq!(first_aaaa(&empty), None);
+    assert_eq!(first_addr(&empty), None);
+
+    // Mixed response: A preferred over AAAA regardless of record order.
+    let mut mixed = response_with_answer(28, 16, &v6);
+    // Append a second answer (A) to the same message: ANCOUNT 1 -> 2.
+    mixed[7] = 2; // low byte of the big-endian ANCOUNT field
+    mixed.push(0xC0);
+    mixed.push(12);
+    mixed.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
+    mixed.extend_from_slice(&1u16.to_be_bytes()); // CLASS
+    mixed.extend_from_slice(&300u32.to_be_bytes()); // TTL
+    mixed.extend_from_slice(&4u16.to_be_bytes()); // RDLEN
+    mixed.extend_from_slice(&[93, 184, 216, 34]);
+    let mixed_resp = parse_response(&mixed).expect("mixed response parses");
+    assert_eq!(mixed_resp.answers.len(), 2);
+    // AAAA comes first in the record order; first_addr must still pick V4.
+    assert_eq!(first_addr(&mixed_resp), Some(IpAddr::V4(expected_v4)));
+    assert_eq!(first_aaaa(&mixed_resp), Some(Ipv6Addr::from(v6)));
+}
+
+// ---------------------------------------------------------------------------
+// Root-name encoding across every query variant + DO-variant label limits.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encoder_accepts_root_name_in_every_query_variant() {
+    // Root queries are needed for off-path root DNSKEY fetches (P3-B);
+    // every encoder variant must emit the single zero-length root label
+    // as the question name (encode_query_inner root arm).
+    for query in [
+        encode_query(1, ".", Qtype::Dnskey).expect("root query"),
+        encode_query_plain(1, ".", Qtype::Dnskey).expect("root plain query"),
+        encode_query_ecs(1, ".", Qtype::Dnskey, [192, 0, 2, 0].into(), 24).expect("root ECS query"),
+    ] {
+        // The question section starts at offset 12 with the root label.
+        assert_eq!(query[12], 0, "question must start with the root label");
+    }
+    // The DO variant enforces the same label limits as the plain one.
+    assert!(matches!(
+        encode_query_do(1, "a..b", Qtype::Dnskey),
+        Err(DnsWireError::MalformedRecord)
+    ));
+    assert!(matches!(
+        encode_query_do(1, &"a".repeat(64), Qtype::Dnskey),
+        Err(DnsWireError::MalformedRecord)
+    ));
+    // A 63-byte label stays legal for the DO variant.
+    assert!(encode_query_do(1, &"a".repeat(63), Qtype::Dnskey).is_ok());
 }

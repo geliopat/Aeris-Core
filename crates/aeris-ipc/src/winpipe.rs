@@ -993,3 +993,144 @@ fn has_high_integrity(token: HANDLE) -> bool {
         Some(sid) if sid == SID_HIGH_INTEGRITY
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn classify_pipe_error_maps_every_arm() {
+        // D-54: the pure Win32-code mapping — every arm pinned without any
+        // Win32 involvement (the end-to-end paths are in tests/).
+        assert!(matches!(classify_pipe_error(0), ReadOutcome::Closed));
+        assert!(matches!(
+            classify_pipe_error(ERROR_OPERATION_ABORTED),
+            ReadOutcome::Closed
+        ));
+        assert!(matches!(
+            classify_pipe_error(ERROR_BROKEN_PIPE),
+            ReadOutcome::Disconnected
+        ));
+        assert!(matches!(
+            classify_pipe_error(ERROR_NO_DATA),
+            ReadOutcome::Disconnected
+        ));
+        match classify_pipe_error(ERROR_ACCESS_DENIED) {
+            ReadOutcome::Error(error) => {
+                assert_eq!(error.code, ErrorCode::PermissionDenied);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match classify_pipe_error(ERROR_MORE_DATA) {
+            ReadOutcome::Error(error) => {
+                assert_eq!(error.code, ErrorCode::Protocol);
+                assert_eq!(error.message, "frame exceeds the maximum size");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // An unknown code falls back to the typed Io error.
+        match classify_pipe_error(1234) {
+            ReadOutcome::Error(error) => assert_eq!(error.code, ErrorCode::Io),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn into_io_error_maps_every_arm() {
+        // D-54: the write-side error conversion covers all four variants —
+        // Error passes through untouched, the rest map to typed Io errors.
+        let timeout = IpcError::new(ErrorCode::Timeout, "t");
+        let mapped = ReadOutcome::Error(timeout.clone()).into_io_error();
+        assert_eq!(mapped.code, ErrorCode::Timeout);
+        assert_eq!(mapped.message, "t");
+        let mapped = ReadOutcome::Disconnected.into_io_error();
+        assert_eq!(mapped.code, ErrorCode::Io);
+        assert_eq!(mapped.message, "pipe disconnected");
+        let mapped = ReadOutcome::Closed.into_io_error();
+        assert_eq!(mapped.code, ErrorCode::Io);
+        assert_eq!(mapped.message, "pipe closed");
+        let mapped = ReadOutcome::Frame(vec![1, 2]).into_io_error();
+        assert_eq!(mapped.code, ErrorCode::Io);
+        assert_eq!(mapped.message, "unexpected pipe state");
+    }
+
+    #[test]
+    fn read_buffer_recovers_from_a_poisoned_lock() {
+        // D-54: the panic-under-lock recovery arm — a thread that panicked
+        // while holding the buffer lock must not wedge subsequent reads.
+        let buffer = Arc::new(ReadBuffer(Mutex::new(Vec::new())));
+        let join_result = {
+            let buffer = Arc::clone(&buffer);
+            std::thread::spawn(move || {
+                let mut guard = buffer.0.lock().expect("lock");
+                guard.resize(16, 7);
+                panic!("poison under lock");
+            })
+            .join()
+        };
+        assert!(join_result.is_err(), "thread must panic under the lock");
+        // The recovery arm hands out the poisoned buffer at full size.
+        let guard = buffer.acquire();
+        assert_eq!(guard.len(), MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn token_helpers_reject_a_foreign_handle_type() {
+        // D-54: GetTokenInformation validates the handle type before any
+        // dereference — an event handle must map to the deny outcomes
+        // (None/false), never a panic or a wrong verdict.
+        // SAFETY: unnamed auto-reset event with default security; owned here
+        // and closed below.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        assert!(token_user_sid(event).is_none());
+        assert!(!has_administrators_group(event));
+        assert!(!has_high_integrity(event));
+        // SAFETY: the event handle is owned here.
+        unsafe { CloseHandle(event) };
+    }
+
+    #[test]
+    fn verify_admin_thread_without_impersonation_denies() {
+        // D-54: OpenThreadToken(AsSelf=FALSE) without a prior impersonation
+        // fails (ERROR_NO_TOKEN) — the deny arm must not panic.
+        assert!(!verify_admin_thread());
+    }
+
+    #[test]
+    fn own_process_token_inspection_is_total() {
+        // D-54: the full inspection bodies run against the test runner's own
+        // token. The verdicts are environment-dependent (admin group,
+        // integrity level), so the invariants pinned are totality (no
+        // panic) and repeatability (pure inspection of the same token).
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: GetCurrentProcess is a pseudo-handle valid for the call;
+        // OpenProcessToken allocates a query handle closed below.
+        unsafe {
+            assert_ne!(
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                FALSE
+            );
+        }
+        let admins = has_administrators_group(token);
+        let high = has_high_integrity(token);
+        // SAFETY: the token handle is owned here.
+        unsafe { CloseHandle(token) };
+        // Re-running the inspection on a fresh handle must agree.
+        let mut token2: HANDLE = std::ptr::null_mut();
+        // SAFETY: same pattern as above.
+        unsafe {
+            assert_ne!(
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token2),
+                FALSE
+            );
+        }
+        assert_eq!(admins, has_administrators_group(token2));
+        assert_eq!(high, has_high_integrity(token2));
+        // SAFETY: the token handle is owned here.
+        unsafe { CloseHandle(token2) };
+        // The process token always exposes a user SID on Windows.
+        assert!(current_user_sid().is_some());
+    }
+}

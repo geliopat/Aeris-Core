@@ -431,3 +431,66 @@ fn empty_cipher_order_keeps_provider_order() {
         .collect();
     assert_eq!(before, after, "empty order must be a no-op (stable sort)");
 }
+
+// ---------------------------------------------------------------------------
+// Degenerate profile shapes and zero-weight pool boundaries (D-54).
+// ---------------------------------------------------------------------------
+
+/// Synthetic single-extension card: exercises the shuffle `len < 2` guard —
+/// with one extension there is nothing to permute, and the order must stay
+/// untouched even when shuffle is requested.
+static ONE_EXT_PROFILE: aeris_tls::BrowserProfile = aeris_tls::BrowserProfile {
+    id: "one-ext-test",
+    extension_order: Some(&[rustls::ExtensionType::ServerName]),
+    cipher_order: None,
+    alpn: &[],
+    provenance: aeris_tls::Provenance::Synthetic {
+        source: "test-only guard exercise",
+    },
+    pool_weight: 0,
+    grease: false,
+};
+
+/// Same shape with a non-zero Mihomo pool weight (weighted-pool boundary).
+static WEIGHTED_PROFILE: aeris_tls::BrowserProfile = aeris_tls::BrowserProfile {
+    id: "weighted-test",
+    extension_order: Some(&[rustls::ExtensionType::ServerName]),
+    cipher_order: None,
+    alpn: &[],
+    provenance: aeris_tls::Provenance::Synthetic {
+        source: "test-only pool boundary",
+    },
+    pool_weight: 7,
+    grease: false,
+};
+
+#[test]
+fn shuffle_guard_tolerates_single_extension_profile() {
+    // A profile with one extension must build without permutation: the
+    // early-return guard keeps the captured order verbatim (no panic, no
+    // reordering) even with shuffle=true.
+    let config =
+        aeris_tls::system_client_config_with_profile_and_shuffle(Some(&ONE_EXT_PROFILE), true)
+            .expect("system trust store available");
+    assert_eq!(
+        config.browser_extension_order,
+        vec![rustls::ExtensionType::ServerName]
+    );
+}
+
+#[test]
+fn weighted_pool_boundaries_are_exhaustive() {
+    use aeris_tls::fingerprints::pool_pick_weighted;
+    // Empty pool and all-zero weights: no card can ever be picked.
+    assert!(pool_pick_weighted(&[], 0).is_none());
+    assert!(pool_pick_weighted(&[&ONE_EXT_PROFILE], 5).is_none());
+    // Mixed pool: every roll in [0, weighted) lands on the weighted card;
+    // the zero-weight card is never reachable.
+    let pool = [&ONE_EXT_PROFILE, &WEIGHTED_PROFILE];
+    for roll in 0..7u128 {
+        assert_eq!(pool_pick_weighted(&pool, roll), Some(&WEIGHTED_PROFILE));
+    }
+    // roll == total is outside the documented domain; the implementation
+    // still must not panic (last-card fallback).
+    assert!(pool_pick_weighted(&pool, 7).is_some());
+}

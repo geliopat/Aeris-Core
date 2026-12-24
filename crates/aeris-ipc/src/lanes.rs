@@ -253,6 +253,48 @@ mod tests {
     }
 
     #[test]
+    fn default_queue_matches_new() {
+        // D-54: the Default impl must behave identically to new() —
+        // push/pop/close all work on a default-constructed queue.
+        let queue = EventQueue::default();
+        assert_eq!(
+            queue.push(Lane::Control, event(streams::STATUS, 1)),
+            PushOutcome::Accepted
+        );
+        assert!(queue.pop().is_some());
+        queue.close();
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn bulk_displacement_counts_non_event_under_empty_stream() {
+        // D-54: the stream_name fallback for non-Event messages — a
+        // displaced Result in the bulk lane is counted under the empty
+        // stream name without panicking (the drop accounting must stay
+        // total for whatever the producers push).
+        let queue = EventQueue::new();
+        for index in 0..crate::contract::BULK_LANE_CAPACITY {
+            assert_eq!(
+                queue.push(
+                    Lane::Bulk,
+                    ServerMessage::result_ok(index as u64, serde_json::json!({})),
+                ),
+                PushOutcome::Accepted
+            );
+        }
+        // One more non-Event push displaces the oldest Result.
+        assert_eq!(
+            queue.push(
+                Lane::Bulk,
+                ServerMessage::result_ok(999, serde_json::json!({})),
+            ),
+            PushOutcome::Accepted
+        );
+        let dropped = queue.drain_dropped();
+        assert_eq!(dropped, vec![("".to_owned(), 1u64)]);
+    }
+
+    #[test]
     fn close_wakes_pop() {
         let queue = std::sync::Arc::new(EventQueue::new());
         std::thread::spawn({

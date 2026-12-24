@@ -367,6 +367,56 @@ mod tests {
     }
 
     #[test]
+    fn encode_frame_enforces_the_same_size_bound() {
+        // D-54: the encode side had no test — a value whose encoded form
+        // exceeds MAX_FRAME_BYTES must be rejected with RateLimited BEFORE
+        // it ever reaches the pipe.
+        let oversized = "x".repeat(MAX_FRAME_BYTES);
+        let error = encode_frame(&oversized).expect_err("oversized value must reject");
+        assert_eq!(error.code, crate::contract::ErrorCode::RateLimited);
+        // Boundary: a value encoding to exactly MAX_FRAME_BYTES stays
+        // legal (str32 header is 5 bytes: 0xdb + 4-byte length).
+        let exact = "y".repeat(MAX_FRAME_BYTES - 5);
+        let frame = encode_frame(&exact).expect("exact-boundary value must encode");
+        assert_eq!(frame.len(), MAX_FRAME_BYTES);
+        // One byte over the boundary rejects.
+        let over = "z".repeat(MAX_FRAME_BYTES - 4);
+        assert!(encode_frame(&over).is_err());
+    }
+
+    #[test]
+    fn prescan_rejects_truncated_length_prefixes() {
+        // D-54 table: every variable-length head whose big-endian length
+        // prefix is missing or partial must hit the `None => false` arm of
+        // be_len and be rejected as a typed Protocol error — the hand-
+        // written prescan is exactly the regression class D-53 found.
+        // Heads: bin8/16/32, ext8/16/32, str8/16/32, array16/32, map16/32.
+        let heads = [
+            0xc4u8, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf,
+        ];
+        for head in heads {
+            // Head alone: zero length-prefix bytes — the None arm of be_len.
+            let error =
+                decode_frame::<serde_json::Value>(&[head]).expect_err("bare head must reject");
+            assert_eq!(error.code, crate::contract::ErrorCode::Protocol);
+            // Heads with multi-byte prefixes also reject a single partial
+            // byte. Single-byte-prefix heads (0xc4/0xc7/0xd9) are exempt:
+            // one extra byte COMPLETES their prefix, and a zero-length
+            // payload is then a valid encoding (boundary pinned below).
+            if !matches!(head, 0xc4 | 0xc7 | 0xd9) {
+                let error = decode_frame::<serde_json::Value>(&[head, 0x00])
+                    .expect_err("partial must reject");
+                assert_eq!(error.code, crate::contract::ErrorCode::Protocol);
+            }
+        }
+        // Boundary: with the prefix complete, zero-length bin8/str8 are
+        // valid single values and must be accepted by the prescan (typed
+        // targets: serde_json::Value cannot represent binary data).
+        assert!(decode_frame::<Vec<u8>>(&[0xc4, 0x00]).is_ok());
+        assert!(decode_frame::<String>(&[0xd9, 0x00]).is_ok());
+    }
+
+    #[test]
     fn identity_serializes_with_kind() {
         let identity = ClientIdentity {
             kind: ClientKind::Gui,

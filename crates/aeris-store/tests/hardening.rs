@@ -316,3 +316,35 @@ fn describe_dacl_unicode_path_round_trips() {
     let described = describe_dacl(&file).expect("describe");
     assert!(described.starts_with("D:P"));
 }
+
+#[test]
+fn write_atomic_path_ending_in_parent_component_fails_without_debris() {
+    // D-54: the "file" name fallback of temp_sibling runs when the target
+    // path has no file_name component (a path ending in `..`). The
+    // operation must fail cleanly: the temporary sibling is never created
+    // (its parent directory does not exist), so no debris can remain.
+    let root = TempRoot::new("fallback-name");
+    let path = root.path().join("absent").join("..");
+    let result = write_file_atomic(&path, b"x");
+    assert!(
+        result.is_err(),
+        "path without a filename component must fail"
+    );
+    let leftovers = tmp_leftovers(root.path());
+    assert!(
+        leftovers.is_empty(),
+        "no temporary debris in root: {leftovers:?}"
+    );
+}
+
+#[test]
+fn apply_strict_dacl_missing_file_reports_os_error() {
+    // D-54: the SetFileSecurityW failure arm — the SDDL constant is always
+    // valid, so a missing target deterministically reaches the FALSE
+    // branch; the error carries the OS code (ERROR_FILE_NOT_FOUND) and
+    // never echoes path content (module contract).
+    let root = TempRoot::new("dacl-missing");
+    let missing = root.path().join("absent.yaml");
+    let error = apply_strict_dacl(&missing).expect_err("missing file must fail");
+    assert_eq!(error.raw_os_error(), Some(2), "ERROR_FILE_NOT_FOUND");
+}

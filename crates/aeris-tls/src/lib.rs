@@ -303,16 +303,22 @@ mod tests {
             .map(|cs| u16::from(cs.suite()))
             .collect();
         // Every suite that appears in the capture order must come before any
-        // suite that does not (stable partition invariant).
+        // suite that does not (stable partition invariant). The bounds make
+        // the assert total: with one side empty the boundary defaults to the
+        // opposite end, so the comparison always executes (D-54: no
+        // vacuous assertions).
         let last_listed = codes
             .iter()
-            .rposition(|c| CHROMIUM_CIPHER_ORDER.contains(c));
+            .rposition(|c| CHROMIUM_CIPHER_ORDER.contains(c))
+            .unwrap_or(0);
         let first_unlisted = codes
             .iter()
-            .position(|c| !CHROMIUM_CIPHER_ORDER.contains(c));
-        if let (Some(l), Some(u)) = (last_listed, first_unlisted) {
-            assert!(l < u, "listed suites must precede unlisted ones");
-        }
+            .position(|c| !CHROMIUM_CIPHER_ORDER.contains(c))
+            .unwrap_or(codes.len());
+        assert!(
+            last_listed < first_unlisted,
+            "listed suites must precede unlisted ones"
+        );
         // TLS 1.3 suites must lead the list (Chromium preference).
         assert!(codes.contains(&0x1301));
     }
@@ -324,5 +330,18 @@ mod tests {
         let e = Error::io(io_err);
         assert_eq!(e.kind(), "io");
         assert!(e.source().is_some());
+    }
+
+    #[test]
+    fn error_surface_is_total() {
+        // D-54: the Display/source/From arms no existing test touched —
+        // Display of Io keeps the underlying message shape, TrustStore has
+        // no source, and io::Error converts through `?` at call sites.
+        use std::error::Error as _;
+        let e = Error::io(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"));
+        assert!(e.to_string().contains("io error"), "Display of Io: {e}");
+        assert!(Error::trust_store("x").source().is_none());
+        let converted: Error = io::Error::other("x").into();
+        assert_eq!(converted.kind(), "io");
     }
 }

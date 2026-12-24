@@ -175,24 +175,6 @@ impl ErrorCode {
             Self::Io => "io",
         }
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Protocol => "Protocol",
-            Self::UnknownMethod => "UnknownMethod",
-            Self::InvalidParams => "InvalidParams",
-            Self::NotFound => "NotFound",
-            Self::Conflict => "Conflict",
-            Self::PermissionDenied => "PermissionDenied",
-            Self::CapabilityDenied => "CapabilityDenied",
-            Self::ModuleUnavailable => "ModuleUnavailable",
-            Self::Timeout => "Timeout",
-            Self::Cancelled => "Cancelled",
-            Self::RateLimited => "RateLimited",
-            Self::Internal => "Internal",
-            Self::Io => "Io",
-        }
-    }
 }
 
 impl IpcError {
@@ -411,4 +393,115 @@ pub fn is_config_mutating(method: &str) -> bool {
             | RULES_USER_MOVE
             | RULES_USER_REMOVE
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_strings_round_trip() {
+        // D-54: every as_str/parse arm, including the Custom branch that no
+        // existing test exercised.
+        for (capability, text) in [
+            (Capability::Read, "read"),
+            (Capability::Operator, "operator"),
+            (Capability::Admin, "admin"),
+            (Capability::Custom("module.x".to_owned()), "custom:module.x"),
+        ] {
+            assert_eq!(capability.as_str(), text);
+            assert_eq!(Capability::parse(text), Some(capability));
+        }
+        // Malformed shapes are rejected (fail-closed parse).
+        assert_eq!(Capability::parse("custom:"), None);
+        assert_eq!(Capability::parse("x"), None);
+        assert_eq!(Capability::parse("Admin"), None);
+    }
+
+    #[test]
+    fn custom_capability_serializes_with_prefix() {
+        // The wire shape of Custom must match as_str (serde contract §5).
+        let frame =
+            crate::codec::encode_frame(&Capability::Custom("m.x".to_owned())).expect("encode");
+        let decoded: Capability = crate::codec::decode_frame(&frame).expect("decode");
+        assert_eq!(decoded, Capability::Custom("m.x".to_owned()));
+        // An unknown wire string fails to deserialize (fail-closed).
+        let bad = crate::codec::encode_frame(&"nonsense").expect("encode");
+        assert!(crate::codec::decode_frame::<Capability>(&bad).is_err());
+    }
+
+    #[test]
+    fn internal_error_is_retryable_and_carries_message() {
+        // D-54: Internal belongs to the retryable set; the constructor
+        // preserves the message verbatim.
+        let error = IpcError::internal("boom");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(error.retryable);
+        assert_eq!(error.message, "boom");
+    }
+
+    #[test]
+    fn error_codes_have_stable_wire_names() {
+        // A typo in a wire string breaks GUI<->core compatibility; pin all
+        // 13 codes across as_str, Display and the serde shape at once.
+        let expected = [
+            (ErrorCode::Protocol, "protocol"),
+            (ErrorCode::UnknownMethod, "unknown_method"),
+            (ErrorCode::InvalidParams, "invalid_params"),
+            (ErrorCode::NotFound, "not_found"),
+            (ErrorCode::Conflict, "conflict"),
+            (ErrorCode::PermissionDenied, "permission_denied"),
+            (ErrorCode::CapabilityDenied, "capability_denied"),
+            (ErrorCode::ModuleUnavailable, "module_unavailable"),
+            (ErrorCode::Timeout, "timeout"),
+            (ErrorCode::Cancelled, "cancelled"),
+            (ErrorCode::RateLimited, "rate_limited"),
+            (ErrorCode::Internal, "internal"),
+            (ErrorCode::Io, "io"),
+        ];
+        for (code, name) in expected {
+            assert_eq!(code.as_str(), name);
+            let error = IpcError::new(code, "m");
+            assert_eq!(error.to_string(), format!("{name}: m"));
+            let json = serde_json::to_string(&code).expect("serialize");
+            assert_eq!(json, format!("\"{name}\""));
+        }
+        // The retryable set is pinned on both sides.
+        for code in [
+            ErrorCode::Timeout,
+            ErrorCode::Io,
+            ErrorCode::RateLimited,
+            ErrorCode::Internal,
+        ] {
+            assert!(code.retryable(), "{code:?} must be retryable");
+        }
+        for code in [
+            ErrorCode::Protocol,
+            ErrorCode::UnknownMethod,
+            ErrorCode::InvalidParams,
+            ErrorCode::NotFound,
+            ErrorCode::Conflict,
+            ErrorCode::PermissionDenied,
+            ErrorCode::CapabilityDenied,
+            ErrorCode::ModuleUnavailable,
+            ErrorCode::Cancelled,
+        ] {
+            assert!(!code.retryable(), "{code:?} must not be retryable");
+        }
+    }
+
+    #[test]
+    fn required_capability_covers_every_known_method() {
+        // Consistency guard: every method in methods::ALL maps to a
+        // capability (a new method without a mapping would be rejected at
+        // runtime); unknown methods yield None (fail-closed).
+        for method in methods::ALL {
+            assert!(
+                required_capability(method).is_some(),
+                "{method} must map to a capability"
+            );
+        }
+        assert_eq!(required_capability("bogus.method"), None);
+        assert_eq!(required_capability(""), None);
+    }
 }
