@@ -91,3 +91,28 @@ workspace-локе, в прод-зависимости не добавляютс
 соблюдён: `ring` в runtime-дереве крейта отсутствует; MSRV 1.89
 совместимость подтверждена `cargo +1.89.0 check --workspace --all-targets
 --locked`.
+
+## Учёт новых узлов графа — `aeris-tuic` (PROTO-02, этап 6, P1 срез E)
+
+Крейт `aeris-tuic` (TUIC v5-стек, чистая комната по D-26/D-47) не
+добавил в lock-граф ни одного нового внешнего узла (сверено `git diff
+f25fbcb..94fcf20 -- Cargo.lock`: добавлена только запись workspace-
+пакета `aeris-tuic`, +14 строк; `cargo deny check` — exit 0,
+advisories/bans/licenses/sources ok). QUIC/TLS-стек уже был в графе
+через `aeris-dns` (DoQ) и `aeris-hysteria2`, aws-lc-rs — через форк
+rustls (D-30). Все прямые пины крейта зафиксированы `=`; новых
+upstream-источников (git/локальные патчи) нет:
+
+| Пин (прямой) | Upstream | Лицензия | Присутствие в графе до среза |
+| --- | --- | --- | --- |
+| `quinn =0.11.12` | [quinn-rs/quinn](https://github.com/quinn-rs/quinn) | MIT OR Apache-2.0 | `aeris-dns` (DoQ) / `aeris-hysteria2` |
+| `rustls =0.23.49` | [rustls/rustls](https://github.com/rustls/rustls) | Apache-2.0 OR ISC OR MIT | `aeris-tls` / `aeris-dns` (D-30, форк) |
+| `aws-lc-rs =1.20.0` | [awslc/aws-lc-rs](https://github.com/awslc/aws-lc-rs) | ISC AND (Apache-2.0 OR ISC) | форк rustls (D-30) |
+| `tokio =1.54.1`, `bytes =1.12.2` | [tokio-rs](https://github.com/tokio-rs) | MIT | базовые библиотеки графа (bytes — через h3-quinn/hyper) |
+
+Dev-пины (`base64 =0.23.1`, `serde =1.0.230`, `serde_json =1.0.157` —
+MIT OR Apache-2.0) — те же залоченные пины, что в срезах A/C/D (уже в
+workspace-локе, в прод-зависимости не добавляются). Инвариант D-30
+соблюдён: `ring` в runtime-дереве крейта отсутствует; MSRV 1.89
+совместимость подтверждена `cargo +1.89.0 check --workspace --all-targets
+--locked`.

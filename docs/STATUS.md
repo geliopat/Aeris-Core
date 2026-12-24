@@ -1270,3 +1270,109 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   идентифицировать каноничную серверную реализацию, залочить ревизию в
   `upstream/sources.json`, проверить лицензию — затем кодинг).
 
+## Срез 2026-12-24 (P1 срез E: TUIC v5 — закрыт)
+
+- **aeris-tuic** (новый крейт, PROTO-02/этап 6, [D-42](DECISIONS.md)):
+  архитектурное решение среза — крейт владеет полным транспортным стеком
+  (QUIC+TLS+TUIC-фрейминг+сессии+heartbeat); интеграция диспетча в
+  `aeris-connect` — отдельная очередь P1 (прецедент среза D).
+  Wire-авторитет — D-26 `tuic-protocol/tuic` SPEC.md `8e118f2` (версия
+  протокола `0x05`); каноничная серверная реализация — `Itsusinn/tuic`
+  `de1ae6a4` (тег v2.5.0, [D-47](DECISIONS.md)); tie-breaker клиентской
+  семантики — Mihomo `transport/tuic/v5` @ `af0c8cd6` (AGENTS §2). Оба
+  референса GPL-3.0 → `verified-copyleft-reference-only`, только
+  clean-room (пины закреплены `f25fbcb`). `#![forbid(unsafe_code)]`;
+  пароль — никогда не попадает в Debug/логи.
+- **Ядро** (`2e01f0d`): точный порт протокола — кадр `[VER=0x05][TYPE]`
+  (Big Endian), команды Auth(0x00)/Connect(0x01)/Packet(0x02)/
+  Dissociate(0x03)/Heartbeat(0x04), адреса `0x00`=FQDN (u8-длина UTF-8
+  ≤255) / `0x01`=IPv4 / `0x02`=IPv6 / `0xff`=None (1 байт тега, без
+  порта), `SIZE` в Packet = байты payload после адреса, строгие длины на
+  всех полях; токен аутентификации — RFC 5705 TLS Exporter (label = сырые
+  16 байт UUID, context = сырые байты пароля, 32 байта — конвенция
+  сверена статически по трём источникам: SPEC / wind / mihomo — все три
+  совпали); ASSOC_ID — случайный `0..=0xFFFE` с ретраем коллизий
+  (семантика mihomo, тестируемая `alloc_id_with`), исчерпание →
+  `ErrorKind::Exhausted`, deregister освобождает обе таблицы; heartbeat
+  — только датаграммы `[0x05 0x04]` без фолбэка (семантика mihomo),
+  интервал 0 → отключён (включается QUIC keep-alive 10s); UDP-диспетчер
+  — два независимых таска (датаграммы + uni-стримы), оба работают в
+  обоих режимах relay (задокументированное отклонение — robustness),
+  сервер отвечает в режиме ПЕРВОГО пакета сессии; фрагментация — план
+  wind (первый фрагмент с адресом, далее None), дефрагментация — mihomo
+  (LRU по PKT_ID, TTL 10s, дубликаты/сброс при смене FRAG_TOTAL); TCP —
+  bi-стрим (сервер не отвечает: отказ диала — закрытие стрима,
+  implementation-defined по SPEC); fail-closed: `ConnectOptions::new`
+  валидируется при конструировании, `parse_host_port` — голый IPv6 без
+  скобок ошибка (прецедент Go `SplitHostPort`); дефолты экосистемы: UDP
+  Native, ALPN `["h3"]` (настраиваемо `with_alpn`), heartbeat 3s.
+  25 юнит-тестов + байт-векторы wind (`wind_known_frames`).
+- **Оркл-векторы** (`dbbadaa`): независимый Go-оркл (чистая комната,
+  D-26/D-29/D-48) — mihomo `af0c8cd6`; фикстура
+  `tests/fixtures/tuic_vectors_mihomo.json`: кадры всех типов (Auth /
+  Connect домен/IPv4/IPv6 / Packet: одиночный, фрагментация 3 части с
+  `AtypNone`, пустой payload, граница u16::MAX / Dissociate /
+  Heartbeat); реплей в ОБЕ стороны на каждый вектор (encode — наш кодек
+  воспроизводит байты mihomo точь-в-точь; decode — парсер извлекает те
+  же поля): 6/6 PASS. Токен офлайн не воспроизводится (у mihomo
+  `GenToken` требует живой `quic.ConnectionState`) — конвенция RFC 5705
+  задокументирована в `meta.notes` фикстуры.
+- **Прод-стенд** ([D-47](DECISIONS.md)): каноничная реализация
+  `Itsusinn/tuic` v2.5.0 (`de1ae6a4`), mw, порт 61108/udp; зонд
+  `tuic_stand_probe` (untracked, D-37; гейт `AERIS_TUIC_REMOTE`, секреты
+  через env, X25519-only kx, ATTEMPTS=3): **11/11 PASS** — TCP-эхо;
+  наблюдение отказа dial (чистый EOF стрима); UDP native-эхо +
+  фрагментация 3000 B; UDP quic-режим эхо + large-кадр;
+  heartbeat-живучесть (~4 цикла, 500ms); dissociate; наблюдение отказа
+  auth (connect() возвращает Ok — auth fire-and-forget; чистый EOF
+  стрима); config fail-closed; dead-port — таймаут QUIC-handshake.
+- **ALPN-наблюдение** (закреплено зондом): конфиг стенда `alpn = []`
+  невалиден для клиентов, предлагающих ALPN — QUIC-клиент по RFC 9001
+  ОБЯЗАН обрывать соединение ошибкой 0x0178 `NoApplicationProtocol`,
+  когда сервер не выбрал протокол (реализовано в rustls
+  `process_alpn_protocol`; клиент без ALPN-расширения принимается —
+  подтверждено пробоной). Конфиг стенда исправлен на `alpn = ["h3"]`
+  (дефолт экосистемы). Для продукта: дефолтный ALPN `aeris-tuic` —
+  `["h3"]`, поведение fail-fast корректно.
+- **Браузерный раунд D-35**: харнесс `tuic_tunnel_proxy` (untracked,
+  D-37), прокси `127.0.0.1:21895` (`LocalSet`/`spawn_local` +
+  `select!`-насос, прецедент hy2) — 4 запуска тихого headless Chrome
+  (цель ipleak.net): главная страница через туннель 97/162/253/254 KB
+  (s2c) в раундах; сервисные соединения Chrome (translate/
+  content-autofill/optimizationguide/www/accounts) и ресурсы (179 KB +
+  20 KB); один раунд — 37 MB моделей optimization-guide за 9.6s
+  (~31 Mbps устойчиво); финальный раунд `--print-to-pdf` — PDF 440309
+  байт (`%PDF-`) — отрендеренная страница через туннель. Честно о
+  пределах доказательства: `--dump-dom` в `--headless=new` не отдал DOM
+  (0 байт — квирк запуска); доказательная база — счётчики байт харнесса
+  + PDF-артефакт. `s2c=0B` на `ipv6.ipleak.net` — локальные IPv6-пробы
+  страницы (на хосте нет IPv6, Chrome ретраит), не отказ туннеля.
+- **Зависимости**: ноль новых внешних узлов графа (сверено `git diff
+  f25fbcb..94fcf20 -- Cargo.lock` — добавлена только запись
+  workspace-пакета `aeris-tuic`, +14 строк); прямые пины крейта —
+  существующие (`quinn =0.11.12`, `rustls =0.23.49` форк D-30,
+  `tokio =1.54.1`, `bytes =1.12.2`, `aws-lc-rs =1.20.0`); учёт в
+  DEPENDENCY-POLICY.md; D-30: `ring` отсутствует в runtime-дереве
+  крейта; MSRV 1.89 подтверждён.
+- **Гейты** (на `dbbadaa`): fmt; clippy workspace `--all-targets
+  -D warnings`; MSRV 1.89.0 `check --workspace --all-targets --locked`;
+  `cargo test --workspace --locked` (aeris-tuic: 25 lib + 6 оркл-реплей
+  + 11 зонд при выключенном гейте — ранний выход, прецедент D);
+  `cargo deny check` (advisories/bans/licenses/sources — ok; локально
+  0.22.3, CI пинит 0.22.1); `check_docs.py` + тесты инструментов 14/14;
+  release-сборка `--target x86_64-pc-windows-msvc`; CLI-смоук
+  (`Aeris Core 0.1.0`, обёртка `aeris.cmd` согласована); CI на
+  `dbbadaa`: windows ×2 (11m40s/11m44s) + dependency-policy ×2 (57s/
+  50s) — pass; мердж `94fcf20` (PR #47). D-29: дельта пининга
+  закреплена ранее (`f25fbcb`: SPEC `8e118f2` + `Itsusinn/tuic`
+  `de1ae6a4` v2.5.0, GPL-3.0 — только clean-room).
+- **Ограничения среза** (задокументированы, не блокеры): интеграция
+  диспетча в `aeris-connect` — отдельная очередь P1 (крейт владеет
+  полным транспортным стеком); 0-RTT TUIC не реализован (в матрице
+  паритета PROTO-02 не числится — оценка по D-26 при запросе);
+  харнесс/зонд/конфиг стенда — untracked, не коммитятся (D-37); UFW-
+  порты не удалялись (решение владельца, до релиза).
+- **Следующий шаг по D-42** — P1 срез F: AnyTLS ([D-47](DECISIONS.md):
+  идентифицировать каноничную серверную реализацию, залочить ревизию в
+  `upstream/sources.json`, проверить лицензию — затем кодинг).
+
