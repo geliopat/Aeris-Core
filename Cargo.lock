@@ -222,6 +222,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-tuic"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "quinn",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "aeris-vless"
 version = "0.1.0"
 dependencies = [
