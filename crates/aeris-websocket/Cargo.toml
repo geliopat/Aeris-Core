@@ -1,0 +1,28 @@
+[package]
+name = "aeris-websocket"
+description = "RFC 6455 WebSocket transport (framing, HTTP Upgrade handshake, duplex stream) for Aeris (PROTO-02, P2 slice H)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Async stream surface (AsyncRead/AsyncWrite traits) for the duplex stream.
+# Same pin/features baseline as aeris-vmess / aeris-vless (D-30 workspace
+# crypto stack). io-util provides the traits + read/write helpers.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
+# Sec-WebSocket-Key / Sec-WebSocket-Accept are base64(std) encoded (RFC 6455
+# §5.2 / §1.3). Same pin as aeris-config / aeris-xhttp. Apache-2.0 OR MIT.
+base64 = "=0.23.1"
+# CSPRNG for the Sec-WebSocket-Key nonce and per-frame masking keys, and
+# SHA-1 for the Sec-WebSocket-Accept digest (RFC 6455 §1.3). D-30: aws-lc-rs
+# only (no ring); already in the lock graph via aeris-tls/aeris-vmess.
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
+
+[dev-dependencies]
+# Async test runtime (the stream is driven through a tokio runtime in tests).
+tokio = { version = "=1.54.1", features = ["rt", "macros", "io-util"] }
+# Vector test harness: deserialize committed oracle JSON vectors.
+# Same pins as aeris-config / aeris-xhttp (already in the workspace lock).
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"

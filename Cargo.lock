@@ -51,6 +51,7 @@ dependencies = [
  "aeris-tuic",
  "aeris-vless",
  "aeris-vmess",
+ "aeris-websocket",
  "aeris-wireguard",
  "aeris-xhttp",
  "aeris-xhttp-transport",
@@ -282,6 +283,17 @@ dependencies = [
  "serde_json",
  "sha2",
  "shake",
+ "tokio",
+]
+
+[[package]]
+name = "aeris-websocket"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

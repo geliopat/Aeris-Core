@@ -6,13 +6,15 @@
 //! TLS upgrade → VMess handshake → typed session (TCP stream / UDP datagram /
 //! packet-addr / XUDP-Mux).
 //!
-//! # Transport surface (slice A)
+//! # Transport surface (slice A + P2 срез H)
 //!
 //! Proven and served here: **TCP + TLS** (the `connect_node` pattern, mirrored
-//! function-by-function) with all four VMess session commands. Fail-closed on
-//! everything else:
+//! function-by-function) with all four VMess session commands, plus the P2
+//! срез H transports: **WebSocket** (`network: ws`, включая `v2ray-http-
+//! upgrade`) и **plain HTTP** (`network: http`, Mihomo `StreamHTTPConn`
+//! семантика). Fail-closed on everything else:
 //!
-//! * `network` other than `tcp` (ws/http/h2/grpc/mkcp/mekya/gun) —
+//! * `network` other than `tcp`/`ws`/`http` (h2/grpc/mkcp/mekya/gun/quic) —
 //!   [`ConnectError::Unsupported`]; Mihomo transport parity is the P2 queue
 //!   (PARITY §8), the gap is Aeris-level and identical across protocols.
 //! * `tls: false` (plaintext) — [`ConnectError::Unsupported`], mirroring the
@@ -48,25 +50,30 @@ use std::sync::Arc;
 use aeris_transport::Transport;
 use rustls::ClientConfig;
 
-use crate::{ConnectError, TargetSpec};
+use crate::{ConnectError, HttpOpts, NodeNetwork, TargetSpec, WsOpts};
 
 // ---------------------------------------------------------------------------
-// Session type aliases over the TLS transport stream
+// Session type aliases over the transport stream (P2 срез H)
 // ---------------------------------------------------------------------------
 
-/// TLS-upgraded transport stream that VMess sessions run over.
+/// TLS-upgraded transport stream variant (TCP + TLS, без апгрейда).
 pub type VmessTlsStream = tokio_rustls::client::TlsStream<aeris_transport::TcpStreamHandle>;
 
+/// Стрим, над которым работает VMess-сессия (транспортная поверхность P2
+/// среза H): TCP+TLS, WS/HTTPUpgrade-дуплекс или plain HTTP
+/// ([`crate::TransportStream`]).
+pub type VmessStream = crate::TransportStream;
+
 /// TCP stream session (VMess command 1).
-pub type VmessTcpSession = aeris_vmess::VmessTcpSession<VmessTlsStream, aeris_vmess::OsRng>;
+pub type VmessTcpSession = aeris_vmess::VmessTcpSession<VmessStream, aeris_vmess::OsRng>;
 /// UDP datagram session (VMess command 2).
-pub type VmessUdpSession = aeris_vmess::VmessUdpSession<VmessTlsStream, aeris_vmess::OsRng>;
+pub type VmessUdpSession = aeris_vmess::VmessUdpSession<VmessStream, aeris_vmess::OsRng>;
 /// packet-addr session (command 2 + magic header destination, per-datagram
 /// address framing).
 pub type VmessPacketAddrSession =
-    aeris_vmess::VmessPacketAddrSession<VmessTlsStream, aeris_vmess::OsRng>;
+    aeris_vmess::VmessPacketAddrSession<VmessStream, aeris_vmess::OsRng>;
 /// XUDP/Mux session (VMess command 3).
-pub type VmessXudpSession = aeris_vmess::VmessXudpSession<VmessTlsStream, aeris_vmess::OsRng>;
+pub type VmessXudpSession = aeris_vmess::VmessXudpSession<VmessStream, aeris_vmess::OsRng>;
 
 // ---------------------------------------------------------------------------
 // Node spec
@@ -107,6 +114,18 @@ pub struct VmessNodeSpec {
     /// (magic header destination). Suppressed when `xudp` is set (reference
     /// precedence: `if option.XUDP { option.PacketAddr = false }`).
     pub packet_addr: bool,
+    /// Transport network (`proxies[].network`): `tcp` (default), `ws` или
+    /// `http` — всё прочее отклоняется на разборе (P2 очередь).
+    pub network: NodeNetwork,
+    /// `ws-opts` (используется только при `network == Ws`; при другом
+    /// транспорте инертен — семантика mihomo).
+    pub ws_opts: Option<WsOpts>,
+    /// `http-opts` (используется только при `network == Http`).
+    pub http_opts: Option<HttpOpts>,
+    /// Нодный `alpn` (ALPN-матрица — [`crate::transport_alpn`]: vmess ws →
+    /// хардкод `http/1.1`, нодный `alpn` игнорируется; http → нодный `alpn`;
+    /// tcp → профиль вызывающей стороны без изменений).
+    pub alpn: Option<Vec<String>>,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -117,11 +136,11 @@ impl VmessNodeSpec {
     /// destination `target` is supplied by the caller — routing is a separate
     /// concern from node identity.
     ///
-    /// Fail-closed on this slice's scope (see the module docs): only
-    /// VMess-over-TCP with TLS is served; a non-`tcp` network, `tls: false`,
-    /// `reality-opts`, an unknown `cipher`/`packet-encoding` value, a missing
-    /// `uuid`/`cipher`, or a malformed field is rejected rather than silently
-    /// downgraded.
+    /// Fail-closed on this slice's scope (see the module docs): VMess over
+    /// TCP / WebSocket / plain HTTP with TLS is served; a `network` outside
+    /// that set (h2/grpc/gun/mkcp/…), `tls: false`, `reality-opts`, an
+    /// unknown `cipher`/`packet-encoding` value, a missing `uuid`/`cipher`,
+    /// or a malformed field is rejected rather than silently downgraded.
     pub fn from_proxy_json(
         value: &serde_json::Value,
         target: TargetSpec,
@@ -152,15 +171,19 @@ impl VmessNodeSpec {
             .and_then(|p| u16::try_from(p).ok())
             .ok_or(ConnectError::InvalidField("proxies[].port"))?;
 
-        // Network: only `tcp` has a proven connect path on this slice; the
-        // rest of the Mihomo network set is the P2 transport-parity queue.
-        let network = obj
+        // Network: `tcp` (default), `ws` и `http` имеют проверенные
+        // connect-пути (P2 срез H добавил ws/http); остальное отклоняется
+        // fail-closed (h2/grpc/gun/mkcp/quic — очередь P2, PARITY §8).
+        let network = match obj
             .get("network")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("tcp");
-        if network != "tcp" {
-            return Err(ConnectError::Unsupported("network"));
-        }
+            .unwrap_or("tcp")
+        {
+            "tcp" => NodeNetwork::Tcp,
+            "ws" => NodeNetwork::Ws,
+            "http" => NodeNetwork::Http,
+            _ => return Err(ConnectError::Unsupported("network")),
+        };
 
         // TLS: mandatory on this surface (plaintext fails closed, VLESS
         // precedent). REALITY composition is a scheduled follow-up, not a
@@ -232,6 +255,13 @@ impl VmessNodeSpec {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
 
+        // Transport option blocks (P2 срез H): разбираются fail-closed
+        // независимо от `network`; при несоответствующем транспорте блок
+        // инертен (семантика mihomo).
+        let ws_opts = crate::parse_ws_opts(obj)?;
+        let http_opts = crate::parse_http_opts(obj)?;
+        let alpn = crate::optional_str_array(obj, "alpn", "proxies[].alpn")?;
+
         Ok(Self {
             uuid,
             server: server.to_owned(),
@@ -244,6 +274,10 @@ impl VmessNodeSpec {
             udp,
             xudp,
             packet_addr,
+            network,
+            ws_opts,
+            http_opts,
+            alpn,
             target,
         })
     }
@@ -350,7 +384,7 @@ fn bool_field(
 }
 
 // ---------------------------------------------------------------------------
-// Connect paths (TCP transport + TLS; mirrors the connect_node pattern)
+// Connect paths (transport per node network; mirrors the connect_node pattern)
 // ---------------------------------------------------------------------------
 
 /// Represent the target host as a VMess wire address (the `aeris-vless`
@@ -371,31 +405,64 @@ fn vmess_target_address(host: &str) -> Result<aeris_vmess::Address, ConnectError
 }
 
 /// Resolve the node server, connect over the transport (dual-stack, address
-/// by address) and upgrade to TLS. A protocol failure on a reachable address
-/// is authoritative (no cross-family retry), matching `connect_node`.
-async fn dial_tls_stream(
+/// by address) и выполнить апгрейд по транспортной сети узла (TCP+TLS,
+/// WS/HTTPUpgrade или plain HTTP — [`crate::dial_transport`]). Протокольный
+/// отказ на доступном адресе авторитетен (без cross-family retry), matching
+/// `connect_node`.
+async fn dial_stream(
     spec: &VmessNodeSpec,
     transport: &Transport,
     tls: &Arc<ClientConfig>,
-) -> Result<VmessTlsStream, ConnectError> {
-    let addrs = crate::resolve_server(&spec.server, spec.port).await?;
-    let mut last_err: Option<ConnectError> = None;
-    for addr in addrs {
-        let stream = match transport.connect_tcp(addr).await {
-            Ok(conn) => conn.into_stream(),
-            Err(err) => {
-                last_err = Some(ConnectError::Transport(err));
-                continue;
-            }
-        };
-        let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
-        let domain = crate::server_name_for(&spec.server, spec.server_name.as_deref())?;
-        return connector
-            .connect(domain, stream)
-            .await
-            .map_err(ConnectError::Tls);
-    }
-    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+) -> Result<VmessStream, ConnectError> {
+    // TLS SNI по сети (mihomo vmess.go @ af0c8cd6): ws → servername →
+    // кастомный Host из ws-opts → хост узла (`ws_tls_sni`); tcp/http →
+    // servername → хост узла (существующая семантика `server_name_for`).
+    let tls_sni = match spec.network {
+        NodeNetwork::Ws => rustls::pki_types::ServerName::try_from(crate::ws_tls_sni(
+            &spec.server,
+            spec.server_name.as_deref(),
+            spec.ws_opts.as_ref(),
+        ))
+        .map_err(|_| ConnectError::InvalidTarget)?,
+        _ => crate::server_name_for(&spec.server, spec.server_name.as_deref())?,
+    };
+    // ALPN-матрица: vmess ws → хардкод http/1.1 (нодный alpn игнорируется);
+    // http → нодный alpn; tcp → профиль вызывающей стороны без изменений.
+    let tls_cfg = crate::tls_with_alpn(
+        tls,
+        crate::transport_alpn(spec.network, false, spec.alpn.as_deref()),
+    );
+    // WS-опции апгрейда (дефолт Host = хост узла; кастомный Host из
+    // ws-opts.headers переопределяет в хендшейке — семантика
+    // aeris-websocket).
+    let ws_options = match spec.network {
+        NodeNetwork::Ws => Some(crate::upgrade_options(
+            spec.server.clone(),
+            spec.ws_opts.as_ref(),
+        )),
+        _ => None,
+    };
+    // Параметры plain HTTP (случайный выбор один раз на соединение).
+    let http = match spec.network {
+        NodeNetwork::Http => {
+            let opts = spec.http_opts.clone().unwrap_or_default();
+            Some(crate::resolve_http_params(&spec.server, &opts)?)
+        }
+        _ => None,
+    };
+    crate::dial_transport(
+        transport,
+        &spec.server,
+        spec.port,
+        spec.network,
+        tls_sni,
+        &tls_cfg,
+        crate::TransportUpgrade {
+            ws: ws_options.as_ref(),
+            http,
+        },
+    )
+    .await
 }
 
 /// Build the resolved VMess client (keys + handshake parameters).
@@ -422,7 +489,7 @@ pub async fn connect_vmess(
     tls: Arc<ClientConfig>,
 ) -> Result<VmessTcpSession, ConnectError> {
     let address = vmess_target_address(&spec.target.host)?;
-    let stream = dial_tls_stream(spec, transport, &tls).await?;
+    let stream = dial_stream(spec, transport, &tls).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
         aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
@@ -446,7 +513,7 @@ pub async fn connect_vmess_udp(
         ));
     }
     let address = vmess_target_address(&spec.target.host)?;
-    let stream = dial_tls_stream(spec, transport, &tls).await?;
+    let stream = dial_stream(spec, transport, &tls).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
         aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
@@ -470,7 +537,7 @@ pub async fn connect_vmess_packet_addr(
             "packet-addr association requires udp: true",
         ));
     }
-    let stream = dial_tls_stream(spec, transport, &tls).await?;
+    let stream = dial_stream(spec, transport, &tls).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
         aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
@@ -498,7 +565,7 @@ pub async fn connect_vmess_xudp(
     if !spec.xudp {
         return Err(ConnectError::Unsupported("XUDP requires xudp: true"));
     }
-    let stream = dial_tls_stream(spec, transport, &tls).await?;
+    let stream = dial_stream(spec, transport, &tls).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
         aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
@@ -791,6 +858,59 @@ mod tests {
     }
 
     #[test]
+    fn ws_and_http_networks_parse_with_opts() {
+        // P2 срез H: сети ws/http принимаются; блоки опций разбираются
+        // fail-closed и инертны для чужого транспорта (семантика mihomo).
+        let ws = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "network": "ws",
+                "ws-opts": {
+                    "path": "/ray",
+                    "headers": { "Host": "cdn.example" },
+                    "v2ray-http-upgrade": true
+                }
+            })),
+            target(),
+        )
+        .expect("ws");
+        assert_eq!(ws.network, NodeNetwork::Ws);
+        let ws_opts = ws.ws_opts.expect("ws-opts");
+        assert_eq!(ws_opts.path, "/ray");
+        assert!(ws_opts.v2ray_http_upgrade);
+
+        let http = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "network": "http",
+                "http-opts": { "method": "PUT", "path": ["/p1", "/p2"] },
+                "ws-opts": { "path": "/ignored" }
+            })),
+            target(),
+        )
+        .expect("http");
+        assert_eq!(http.network, NodeNetwork::Http);
+        assert_eq!(http.http_opts.expect("http-opts").method, "PUT");
+        // ws-opts при network=http разобраны, но инертны (mihomo).
+        assert!(http.ws_opts.is_some());
+    }
+
+    #[test]
+    fn alpn_parsed_and_empty_array_is_present() {
+        let spec =
+            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "alpn": ["h3", "h2"] })), target())
+                .expect("ok");
+        assert_eq!(spec.alpn, Some(vec!["h3".to_owned(), "h2".to_owned()]));
+        // Пустой массив — присутствующее значение (mihomo yaml-декод
+        // отличает `alpn: []` от отсутствия поля).
+        let spec = VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "alpn": [] })), target())
+            .expect("ok");
+        assert_eq!(spec.alpn, Some(vec![]));
+        // Не-массив → InvalidField (защита в глубину).
+        let err = VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "alpn": "h2" })), target())
+            .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+    }
+
+    #[test]
     fn fail_closed_on_missing_and_malformed_fields() {
         // Missing required fields.
         let no_uuid = json!({ "server": "n", "port": 1, "tls": true, "cipher": "auto" });
@@ -813,11 +933,20 @@ mod tests {
             VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "uuid": "" })), target()),
             Err(ConnectError::InvalidField("proxies[].uuid"))
         ));
-        // Unsupported network / plaintext TLS / reality-opts.
-        assert!(matches!(
-            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "network": "ws" })), target()),
-            Err(ConnectError::Unsupported("network"))
-        ));
+        // Unsupported networks: P2 срез H подаёт tcp/ws/http; остальное
+        // (h2/grpc/gun/quic/mkcp — очередь P2) отклоняется fail-closed.
+        for net in ["h2", "grpc", "gun", "quic", "mkcp"] {
+            assert!(
+                matches!(
+                    VmessNodeSpec::from_proxy_json(
+                        &vmess_json(json!({ "network": net })),
+                        target(),
+                    ),
+                    Err(ConnectError::Unsupported("network"))
+                ),
+                "network={net}"
+            );
+        }
         assert!(matches!(
             VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "tls": false })), target()),
             Err(ConnectError::Unsupported("tls (plaintext)"))

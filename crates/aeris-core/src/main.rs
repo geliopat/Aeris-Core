@@ -349,6 +349,10 @@ fn run_connect(
             let transport_label = match (spec.network, spec.reality.is_some()) {
                 (aeris_connect::NodeNetwork::XHttp, true) => "VLESS-over-XHTTP+REALITY",
                 (aeris_connect::NodeNetwork::XHttp, false) => "VLESS-over-XHTTP",
+                // P2 срез H: reality+ws/http отклоняется на разборе, но
+                // матч исчерпывающий.
+                (aeris_connect::NodeNetwork::Ws, _) => "VLESS-over-WebSocket",
+                (aeris_connect::NodeNetwork::Http, _) => "VLESS-over-HTTP",
                 (_, true) => "VLESS-over-REALITY",
                 (_, false) => "VLESS-over-TCP",
             };

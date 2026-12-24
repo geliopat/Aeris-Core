@@ -21,7 +21,7 @@
 //!   server and calls the crate `connect` per resolved address.
 //!   Transport-class errors ([`aeris_hysteria2::ErrorKind::Io`] — which
 //!   includes handshake timeouts, the crate folds them into Io) try the
-//!   next address (Happy-Eye-Balls style, `dial_tls_stream` precedent);
+//!   next address (Happy-Eye-Balls style, `dial_transport` precedent);
 //!   protocol-class errors (`AuthFailed`, `Unsupported`, `InvalidConfig`,
 //!   …) are authoritative on a reachable address (no cross-family retry,
 //!   Trojan precedent).

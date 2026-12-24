@@ -2,7 +2,9 @@
 //!
 //! Client YAML shape reference: Mihomo v1.19.35 (`af0c8cd6`) —
 //! `adapter/outbound/vless.go` (`VlessOption`, `XHTTPOptions`,
-//! `XHTTPReuseSettings`, `XHTTPDownloadSettings`), `adapter/outbound/reality.go`
+//! `XHTTPReuseSettings`, `XHTTPDownloadSettings`),
+//! `adapter/outbound/vmess.go` (`WSOptions`, `HTTPOptions`),
+//! `adapter/outbound/reality.go`
 //! (`RealityOptions`, `RealityMaxShortIDLen = 8`) and `component/tls/utls.go`
 //! (`GetFingerprint`). Server-side protocol reference: Xray-core (`7f6bd90`).
 //!
@@ -217,6 +219,25 @@ const DOWNLOAD_NESTED_BLOCKS: &[&str] = &["ech-opts", "shadow-tls-opts", "restls
 #[cfg(test)]
 const TEST_PUBLIC_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
+/// `WSOptions` plain-string fields (Mihomo `adapter/outbound/vmess.go` @
+/// `af0c8cd6`: `Path`, `EarlyDataHeaderName`).
+const WS_STRING_FIELDS: &[&str] = &["path", "early-data-header-name"];
+
+/// `WSOptions` strict-boolean fields.
+const WS_BOOL_FIELDS: &[&str] = &["v2ray-http-upgrade", "v2ray-http-upgrade-fast-open"];
+
+/// `WSOptions` integer fields.
+const WS_INT_FIELDS: &[&str] = &["max-early-data"];
+
+/// `WSOptions` block fields validated by dedicated functions.
+const WS_BLOCK_FIELDS: &[&str] = &["headers"];
+
+/// `HTTPOptions` plain-string fields (Mihomo `HTTPOptions.Method`).
+const HTTP_STRING_FIELDS: &[&str] = &["method"];
+
+/// `HTTPOptions` block fields (`Path []string`, `Headers map[string][]string`).
+const HTTP_BLOCK_FIELDS: &[&str] = &["path", "headers"];
+
 /// Validates the protocol-specific fields of one `proxies[]` entry. `kind` is
 /// the already-checked `type` value. Called after the common shape checks
 /// (name/type/server/port/dialer-proxy) in `ConfigDocument::check`.
@@ -331,6 +352,25 @@ pub(super) fn check_proxy(p: &Map<String, Value>, kind: &str) -> Result<(), Erro
         check_xhttp_opts(value)?;
     }
 
+    if let Some(value) = p.get("ws-opts").filter(|v| !v.is_null()) {
+        // The reference carries `ws-opts` on vless/vmess/trojan only
+        // (`VlessOption`/`VmessOption`/`TrojanOption`; the gost-rerelay
+        // variant is out of scope).
+        if !tls_transport {
+            return Err(shape("proxies[].ws-opts"));
+        }
+        check_ws_opts(value, "proxies[].ws-opts")?;
+    }
+
+    if let Some(value) = p.get("http-opts").filter(|v| !v.is_null()) {
+        // The reference carries `http-opts` on vless/vmess only: the trojan
+        // adapter has ws-opts/grpc-opts but no HTTP transport options.
+        if !matches!(kind, "vless" | "vmess") {
+            return Err(shape("proxies[].http-opts"));
+        }
+        check_http_opts(value, "proxies[].http-opts")?;
+    }
+
     Ok(())
 }
 
@@ -440,6 +480,76 @@ fn check_xhttp_opts(value: &Value) -> Result<(), Error> {
     }
     if let Some(download) = opts.get("download-settings").filter(|v| !v.is_null()) {
         check_download_settings(download, &format!("{PREFIX}.download-settings"))?;
+    }
+    Ok(())
+}
+
+fn check_ws_opts(value: &Value, prefix: &str) -> Result<(), Error> {
+    let opts = mapping(value, prefix)?;
+    for key in opts.keys() {
+        let known = WS_STRING_FIELDS.contains(&key.as_str())
+            || WS_BOOL_FIELDS.contains(&key.as_str())
+            || WS_INT_FIELDS.contains(&key.as_str())
+            || WS_BLOCK_FIELDS.contains(&key.as_str());
+        if !known {
+            return Err(shape(prefix));
+        }
+    }
+    for field in WS_STRING_FIELDS {
+        optional_string_at(opts, field, prefix)?;
+    }
+    for field in WS_BOOL_FIELDS {
+        bool_field_at(opts, field, &format!("{prefix}.{field}"))?;
+    }
+    for field in WS_INT_FIELDS {
+        optional_int_at(opts, field, prefix)?;
+    }
+    if let Some(headers) = opts.get("headers").filter(|v| !v.is_null()) {
+        check_string_map(headers, &format!("{prefix}.headers"))?;
+    }
+    Ok(())
+}
+
+fn check_http_opts(value: &Value, prefix: &str) -> Result<(), Error> {
+    let opts = mapping(value, prefix)?;
+    for key in opts.keys() {
+        let known =
+            HTTP_STRING_FIELDS.contains(&key.as_str()) || HTTP_BLOCK_FIELDS.contains(&key.as_str());
+        if !known {
+            return Err(shape(prefix));
+        }
+    }
+    for field in HTTP_STRING_FIELDS {
+        optional_string_at(opts, field, prefix)?;
+    }
+    // Candidate paths the reference picks from randomly per connection; an
+    // empty entry would produce an invalid request line (fail-closed).
+    if let Some(path) = opts.get("path").filter(|v| !v.is_null()) {
+        for item in sequence(path, &format!("{prefix}.path"))? {
+            nonempty(item, &format!("{prefix}.path[]"))?;
+        }
+    }
+    if let Some(headers) = opts.get("headers").filter(|v| !v.is_null()) {
+        check_multi_value_headers(headers, &format!("{prefix}.headers"))?;
+    }
+    Ok(())
+}
+
+/// Header map with multi-value semantics (Mihomo `HTTPOptions.Headers`,
+/// `map[string][]string`): non-empty keys, values are sequences of strings.
+/// Unlike [`check_string_map`], a plain string value is rejected — the
+/// reference unmarshals the field as a slice, and Aeris does not coerce.
+fn check_multi_value_headers(value: &Value, path: &str) -> Result<(), Error> {
+    let map = mapping(value, path)?;
+    for (key, item) in map {
+        if key.trim().is_empty() {
+            return Err(shape(path));
+        }
+        for entry in sequence(item, path)? {
+            if !entry.is_string() {
+                return Err(shape(path));
+            }
+        }
     }
     Ok(())
 }
@@ -1077,5 +1187,129 @@ mod tests {
             json!({ "download-settings": { "ech-opts": [] } }),
         );
         assert!(check(&proxy, "vless").is_err()); // nested block must map
+    }
+
+    #[test]
+    fn ws_opts_schema_and_placement() {
+        let opts = json!({
+            "path": "/ws",
+            "headers": { "Host": "cdn.example", "X-Custom": "" },
+            "max-early-data": 2048,
+            "early-data-header-name": "X-Aeris-Early",
+            "v2ray-http-upgrade": true,
+            "v2ray-http-upgrade-fast-open": false,
+        });
+        // The reference carries ws-opts on vless/vmess/trojan.
+        for kind in ["vless", "vmess", "trojan"] {
+            let proxy = with(&base(kind), "ws-opts", opts.clone());
+            assert!(check(&proxy, kind).is_ok(), "{kind}");
+        }
+        // Other protocol kinds: misplacement fails closed.
+        assert!(check(&with(&base("ss"), "ws-opts", opts.clone()), "ss").is_err());
+        assert!(check(&with(&base("socks5"), "ws-opts", opts), "socks5").is_err());
+        // Null block is not set; a non-mapping block fails.
+        assert!(check(&with(&base("vless"), "ws-opts", Value::Null), "vless").is_ok());
+        assert!(check(&with(&base("vless"), "ws-opts", json!("ws")), "vless").is_err());
+        // Minimal block: empty ws-opts is accepted (reference zero value).
+        assert!(check(&with(&base("vless"), "ws-opts", json!({})), "vless").is_ok());
+    }
+
+    #[test]
+    fn ws_opts_field_types() {
+        // path: string only.
+        let proxy = with(&base("vless"), "ws-opts", json!({ "path": 42 }));
+        assert!(check(&proxy, "vless").is_err());
+        // max-early-data: int only (YAML float/quoted number fails, as in Go).
+        let proxy = with(
+            &base("vless"),
+            "ws-opts",
+            json!({ "max-early-data": "2048" }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(&base("vless"), "ws-opts", json!({ "max-early-data": 2048 }));
+        assert!(check(&proxy, "vless").is_ok());
+        // v2ray-http-upgrade / fast-open: strict booleans.
+        let proxy = with(
+            &base("vless"),
+            "ws-opts",
+            json!({ "v2ray-http-upgrade": "true" }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(
+            &base("vless"),
+            "ws-opts",
+            json!({ "v2ray-http-upgrade-fast-open": 1 }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        // headers: string map (empty values allowed, empty key rejected).
+        let proxy = with(&base("vless"), "ws-opts", json!({ "headers": { "": "v" } }));
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(
+            &base("vless"),
+            "ws-opts",
+            json!({ "headers": { "Host": 1 } }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        // Unknown key: typo'd field fails closed (reference ignores).
+        let proxy = with(&base("vless"), "ws-opts", json!({ "max_early_data": 2048 }));
+        assert!(check(&proxy, "vless").is_err());
+    }
+
+    #[test]
+    fn http_opts_schema_and_placement() {
+        let opts = json!({
+            "method": "GET",
+            "path": ["/download", "/update"],
+            "headers": { "Host": ["cdn.example"], "X-Multi": ["a", "b"] },
+        });
+        // The reference carries http-opts on vless/vmess only.
+        for kind in ["vless", "vmess"] {
+            let proxy = with(&base(kind), "http-opts", opts.clone());
+            assert!(check(&proxy, kind).is_ok(), "{kind}");
+        }
+        // Trojan has no HTTP transport options in the reference.
+        assert!(check(&with(&base("trojan"), "http-opts", opts.clone()), "trojan").is_err());
+        assert!(check(&with(&base("ss"), "http-opts", opts), "ss").is_err());
+        assert!(check(&with(&base("vless"), "http-opts", Value::Null), "vless").is_ok());
+        assert!(check(&with(&base("vless"), "http-opts", json!([])), "vless").is_err());
+        // Minimal block accepted.
+        assert!(check(&with(&base("vless"), "http-opts", json!({})), "vless").is_ok());
+    }
+
+    #[test]
+    fn http_opts_field_types() {
+        // method: string only.
+        let proxy = with(&base("vless"), "http-opts", json!({ "method": 42 }));
+        assert!(check(&proxy, "vless").is_err());
+        // path: sequence of non-empty strings; a plain string is not coerced.
+        let proxy = with(&base("vless"), "http-opts", json!({ "path": "/single" }));
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(&base("vless"), "http-opts", json!({ "path": ["/ok", ""] }));
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(&base("vless"), "http-opts", json!({ "path": ["/ok", 42] }));
+        assert!(check(&proxy, "vless").is_err());
+        // headers: map[string][]string; a plain string value is not coerced.
+        let proxy = with(
+            &base("vless"),
+            "http-opts",
+            json!({ "headers": { "Host": "cdn.example" } }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(
+            &base("vless"),
+            "http-opts",
+            json!({ "headers": { "Host": [1] } }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        // Empty header value entries are allowed (reference semantics).
+        let proxy = with(
+            &base("vless"),
+            "http-opts",
+            json!({ "headers": { "X-Empty": [""] } }),
+        );
+        assert!(check(&proxy, "vless").is_ok());
+        // Unknown key fails closed.
+        let proxy = with(&base("vless"), "http-opts", json!({ "paths": ["/a"] }));
+        assert!(check(&proxy, "vless").is_err());
     }
 }

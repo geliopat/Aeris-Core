@@ -83,6 +83,12 @@ aeris-anytls = { version = "=0.1.0", path = "../aeris-anytls" }
 # features as aeris-tls/aeris-vless/aeris-xhttp-transport; already in the
 # workspace lock graph — no new dependency node).
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+# WebSocket/HTTPUpgrade transport (P2 slice H): the clean-room RFC 6455 crate
+# (commit 0e4b42a). Its dependencies (tokio io-util, base64, aws-lc-rs) are
+# already in the workspace lock graph — the only new graph node is the crate
+# itself (DEPENDENCY-POLICY: pinned workspace-internal crate, no external
+# surface).
+aeris-websocket = { version = "=0.1.0", path = "../aeris-websocket" }
 # SHA-1 one-shot digest for the VMess UUIDv5 derivation fallback (the
 # sing-vmess client resolves non-canonical user ids via uuid.NewV5(Nil, id);
 # gofrs/uuid parity vectors committed in the module tests). D-30 backend:
