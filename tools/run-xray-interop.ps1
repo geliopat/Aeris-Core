@@ -192,6 +192,17 @@ Write-Host "`n=== aeris-connect Shadowsocks 2022 interop ===" -ForegroundColor C
 cargo test -p aeris-connect --test ss2022_interop -- --test-threads=1 --nocapture
 $ss2022Exit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit"
+# 4q. P2 срез H транспорты (PROTO-02): VLESS/VMess/Trojan над WebSocket +
+#     VLESS над HTTPUpgrade — против реального Xray (пин-базлайн cb0b20e);
+#     VLESS над plain http — против инлайн mock (legacy http транспорт
+#     УДАЛЁН из Xray 26, мигрирован в XHTTP stream-one; серверная точность
+#     формата покрыта оракл-векторами plain_http / aeris-websocket).
+Write-Host "`n=== aeris-connect WS/HTTPUpgrade/plain-HTTP interop ===" -ForegroundColor Cyan
+# --test-threads=1: тесты поднимают Xray-процесс; параллельный старт
+# гоняет free_port/конфиг-запись (транзиентный bind-коллижн на Windows).
+cargo test -p aeris-connect --test ws_http_interop -- --test-threads=1 --nocapture
+$wsHttpExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0 -or $wsHttpExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit wsHttp=$wsHttpExit"
 exit $exit
