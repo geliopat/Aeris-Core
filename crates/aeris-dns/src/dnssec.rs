@@ -1302,7 +1302,8 @@ mod tests {
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::rsa::KeySize;
     use aws_lc_rs::signature::{
-        ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair, RSA_PKCS1_SHA256, RsaKeyPair,
+        ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair,
+        RSA_PKCS1_SHA256, RSA_PKCS1_SHA512, RsaKeyPair,
     };
 
     #[test]
@@ -1424,6 +1425,141 @@ mod tests {
         assert!(!verify_signature(&key2, data, &rrsig).expect("verify wrong key"));
     }
 
+    /// D-54 helper: right-align a DER INTEGER body into a fixed-width
+    /// big-endian coordinate (strip leading zeros, left-pad to `n`).
+    fn coord_to_fixed(bytes: &[u8], n: usize) -> Vec<u8> {
+        let v: Vec<u8> = bytes.iter().copied().skip_while(|b| *b == 0).collect();
+        let mut out = vec![0u8; n];
+        let take = v.len().min(n);
+        if take > 0 {
+            out[n - take..].copy_from_slice(&v[v.len() - take..]);
+        }
+        out
+    }
+
+    /// D-54 helper: extract the raw `r || s` wire coordinates from an
+    /// aws-lc DER ECDSA signature (SEQUENCE { INTEGER r, INTEGER s }),
+    /// each left-padded to `coord_len`. Real DNSSEC signatures on the
+    /// wire are exactly this raw form.
+    fn der_to_raw(der: &[u8], coord_len: usize) -> Vec<u8> {
+        assert_eq!(der[0], 0x30, "DER SEQUENCE tag");
+        // Short-form length only (ECDSA DER bodies are < 128 bytes).
+        let mut pos = 2;
+        assert_eq!(der[pos], 0x02, "INTEGER r tag");
+        pos += 1;
+        let rlen = der[pos] as usize;
+        pos += 1;
+        let r = coord_to_fixed(&der[pos..pos + rlen], coord_len);
+        pos += rlen;
+        assert_eq!(der[pos], 0x02, "INTEGER s tag");
+        pos += 1;
+        let slen = der[pos] as usize;
+        pos += 1;
+        let s = coord_to_fixed(&der[pos..pos + slen], coord_len);
+        let mut raw = r;
+        raw.extend_from_slice(&s);
+        raw
+    }
+
+    /// D-54: real DNSSEC wire signatures are raw `r || s`, NOT DER. The
+    /// roundtrip above signs with aws-lc (DER output) so it only exercises
+    /// the passthrough arm of `ecdsa_raw_to_der`. This test feeds a genuine
+    /// raw wire signature so the r||s → DER conversion arm (and the
+    /// canonical re-encoding in `encode_der_int`) runs and verifies.
+    #[test]
+    fn ecdsa_p256_raw_wire_signature_converts_and_verifies() {
+        let kp = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).expect("gen p256");
+        let rng = SystemRandom::new();
+        let data = b"raw-wire-signature.p256.example";
+        let der = kp.sign(&rng, data).expect("sign").as_ref().to_vec();
+        let raw = der_to_raw(&der, 32);
+        assert_eq!(raw.len(), 64, "P-256 raw signature is r||s, 32+32");
+        let key = DnsKey {
+            flags: 257,
+            protocol: 3,
+            alg: 13,
+            public_key: kp.public_key().as_der().expect("spki").as_ref().to_vec(),
+        };
+        let rrsig = Rrsig {
+            type_covered: 1,
+            alg: 13,
+            labels: 2,
+            original_ttl: 300,
+            expiration: u64::MAX / 2,
+            key_tag: 0,
+            signer: "example.com".into(),
+            signature: raw,
+        };
+        // The conversion arm must reproduce a DER the verifier accepts.
+        assert!(
+            verify_signature(&key, data, &rrsig).expect("verify raw p256 wire sig"),
+            "raw r||s must convert to DER and verify"
+        );
+        // A corrupted raw coordinate must NOT verify (conversion is faithful).
+        let mut bad = rrsig.clone();
+        bad.signature[0] ^= 0xFF;
+        assert!(!verify_signature(&key, data, &bad).expect("verify tampered raw"));
+    }
+
+    /// D-54: the P-384 arm (alg 14, 48-byte coordinates) of
+    /// `verify_signature` + `ecdsa_raw_to_der`, via a raw wire signature.
+    #[test]
+    fn ecdsa_p384_raw_wire_signature_converts_and_verifies() {
+        let kp = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_ASN1_SIGNING).expect("gen p384");
+        let rng = SystemRandom::new();
+        let data = b"raw-wire-signature.p384.example";
+        let der = kp.sign(&rng, data).expect("sign").as_ref().to_vec();
+        let raw = der_to_raw(&der, 48);
+        assert_eq!(raw.len(), 96, "P-384 raw signature is r||s, 48+48");
+        let key = DnsKey {
+            flags: 257,
+            protocol: 3,
+            alg: 14,
+            public_key: kp.public_key().as_der().expect("spki").as_ref().to_vec(),
+        };
+        let rrsig = Rrsig {
+            type_covered: 1,
+            alg: 14,
+            labels: 2,
+            original_ttl: 300,
+            expiration: u64::MAX / 2,
+            key_tag: 0,
+            signer: "example.com".into(),
+            signature: raw,
+        };
+        assert!(
+            verify_signature(&key, data, &rrsig).expect("verify raw p384 wire sig"),
+            "P-384 raw r||s must convert to DER and verify"
+        );
+    }
+
+    /// D-54: a signature whose length is not exactly 2*coord_len is not a
+    /// raw wire signature — `ecdsa_raw_to_der` passes it through unchanged
+    /// (fail-safe), and verification then simply fails on the malformed
+    /// bytes rather than panicking.
+    #[test]
+    fn ecdsa_wrong_length_signature_passes_through() {
+        let key = DnsKey {
+            flags: 257,
+            protocol: 3,
+            alg: 13,
+            public_key: vec![0u8; 32],
+        };
+        let rrsig = Rrsig {
+            type_covered: 1,
+            alg: 13,
+            labels: 0,
+            original_ttl: 0,
+            expiration: u64::MAX / 2,
+            key_tag: 0,
+            signer: "example.com".into(),
+            signature: vec![0xAA; 10], // not 64 bytes → passthrough arm
+        };
+        // Passthrough → the verifier rejects the malformed signature
+        // (Ok(false)), never a panic, never Ok(true).
+        assert!(!verify_signature(&key, b"data", &rrsig).expect("verify bad len"));
+    }
+
     #[test]
     fn unsupported_algorithm_fail_closed() {
         let key = DnsKey {
@@ -1458,6 +1594,66 @@ mod tests {
         };
         assert!(not_expired(&h, 1000 + 3599)); // within skew
         assert!(!not_expired(&h, 1000 + 3601)); // expired beyond skew
+    }
+
+    /// D-54: `verify_rrset_signature` is the single-level miekg-parity
+    /// core (no chain walk). It is exercised offline here against a
+    /// self-signed zone; in production wiring only the live gate calls it,
+    /// so without this test the whole function would be uncovered offline.
+    #[test]
+    fn verify_rrset_signature_single_level_offline() {
+        let (kp, rng, key) = gen_key();
+        let now = 1_700_000_000;
+        let answer_rdata = vec![10, 0, 0, 1];
+        let member = canon_member("example.com", 1, &answer_rdata, 300);
+        let signer_wire = canonical_name_wire("example.com").expect("canon");
+        let ctx = SignCtx {
+            kp: &kp,
+            rng: &rng,
+            key: &key,
+            now,
+        };
+        // Self-signed: the signer IS the zone, its DNSKEY rides in-section.
+        let rrsig_rdata = sign_set(&ctx, &signer_wire, 1, 2, &[member]);
+        let answer = RawRecord {
+            name: "example.com".into(),
+            rtype: 1,
+            rclass: 1,
+            ttl: 300,
+            rdata: answer_rdata,
+        };
+        let rrsig_rec = RawRecord {
+            name: "example.com".into(),
+            rtype: 46,
+            rclass: 1,
+            ttl: 300,
+            rdata: rrsig_rdata,
+        };
+        let dnskey_rec = RawRecord {
+            name: "example.com".into(),
+            rtype: 48,
+            rclass: 1,
+            ttl: 86400,
+            rdata: dnskey_rdata(&key),
+        };
+        let msg = build_msg(&[answer, rrsig_rec], &[], &[dnskey_rec]);
+        let secs = parse_sections(&msg).expect("parse sections");
+        // Matching (name, rtype) with a verifying signer DNSKEY → true.
+        assert!(
+            verify_rrset_signature(&secs, "example.com", 1, now),
+            "self-signed RRset must verify single-level"
+        );
+        // A different rtype has no covering RRSIG candidate → false.
+        assert!(!verify_rrset_signature(&secs, "example.com", 28, now));
+        // A different name has no candidate → false.
+        assert!(!verify_rrset_signature(&secs, "other.test", 1, now));
+        // Expired signature window → the candidate is Invalid → false.
+        assert!(!verify_rrset_signature(
+            &secs,
+            "example.com",
+            1,
+            u64::MAX / 2
+        ));
     }
 
     // --- synthetic full-chain validation (offline) ---
@@ -1887,6 +2083,81 @@ mod tests {
         let verdict =
             validate_chain_to_root(&initial, &[anchor], now, &fetcher, "www.example.com", 1);
         assert_eq!(verdict, ChainVerdict::Secure, "{verdict:?}");
+    }
+
+    /// D-54: RFC 4035 §5.3 ZSK inheritance — an answer signed by a
+    /// NON-anchor key of an anchor zone is Secure when the zone's DNSKEY
+    /// RRset itself authenticates against the anchor key. This is the real
+    /// root-zone shape (the root ZSK signs DS/answers; the anchor is the
+    /// KSK). Covers `dnskey_rrset_authenticated` and the
+    /// validate_candidate "anchor zone but not the anchor key" branch.
+    #[test]
+    fn chain_zsk_inherits_trust_from_authenticated_dnskey_rrset() {
+        let now = 1_700_000_000;
+        // KSK = trust anchor of the root; ZSK signs the answer.
+        let (kp_ksk, rng_ksk, key_ksk) = gen_key();
+        let (kp_zsk, rng_zsk, key_zsk) = gen_key();
+        let anchor = TrustAnchor {
+            name: ".".into(),
+            key: key_ksk.clone(),
+        };
+        let root_wire = [0u8]; // signer "." (root label only)
+        // Answer: www.example.com A 192.0.2.1, signer ".", signed by ZSK.
+        let answer_rdata = vec![192, 0, 2, 1];
+        let a_member = canon_member("www.example.com", 1, &answer_rdata, 300);
+        let ctx_zsk = SignCtx {
+            kp: &kp_zsk,
+            rng: &rng_zsk,
+            key: &key_zsk,
+            now,
+        };
+        let rrsig_a = sign_set(&ctx_zsk, &root_wire, 1, 3, &[a_member]);
+        // Root DNSKEY RRset (KSK + ZSK), signed by the KSK anchor. sign_set
+        // hardcodes original_ttl=300, so members canonicalize at ttl 300 and
+        // are ordered by raw RDATA (the verifier's sort key).
+        let dk_ksk = dnskey_rdata(&key_ksk);
+        let dk_zsk = dnskey_rdata(&key_zsk);
+        // Order members by raw RDATA (the verifier's sort key, RFC 4034
+        // §6.3); sign_set hardcodes original_ttl=300.
+        let mut parts = [dk_ksk.clone(), dk_zsk.clone()];
+        parts.sort();
+        let dnskey_members: Vec<Vec<u8>> = parts
+            .iter()
+            .map(|rd| canon_member(".", 48, rd, 300))
+            .collect();
+        let ctx_ksk = SignCtx {
+            kp: &kp_ksk,
+            rng: &rng_ksk,
+            key: &key_ksk,
+            now,
+        };
+        let rrsig_dnskey = sign_set(&ctx_ksk, &root_wire, 48, 0, &dnskey_members);
+
+        let initial = Sections {
+            answers: vec![
+                rec("www.example.com", 1, 300, answer_rdata),
+                rec("www.example.com", 46, 300, rrsig_a),
+                rec(".", 48, 300, dk_ksk),
+                rec(".", 48, 300, dk_zsk),
+                rec(".", 46, 300, rrsig_dnskey),
+            ],
+            authority: Vec::new(),
+            additional: Vec::new(),
+        };
+        // Everything is in-band; the empty fetcher is never consulted.
+        let verdict = validate_chain_to_root(
+            &initial,
+            std::slice::from_ref(&anchor),
+            now,
+            &MockFetcher::new(),
+            "www.example.com",
+            1,
+        );
+        assert_eq!(
+            verdict,
+            ChainVerdict::Secure,
+            "ZSK must inherit trust from the authenticated DNSKEY RRset: {verdict:?}"
+        );
     }
 
     /// Compressed CNAME RDATA (pointer into the message) is decompressed
@@ -2740,5 +3011,901 @@ mod tests {
         let verdict =
             validate_chain_to_root(&initial, &[anchor], now, &fetcher, "www.example.com", 1);
         assert_eq!(verdict, ChainVerdict::Secure, "{verdict:?}");
+    }
+
+    // =========================================================================
+    // D-54 batch 1: remaining gap arms — crypto wire shapes, seal paths,
+    // malformed-input guards, chain-validator verdict arms.
+    // =========================================================================
+
+    /// Build an RRSIG RDATA blob by hand (18-byte header + signer wire +
+    /// signature) for crafted malformed-input tests.
+    fn craft_rrsig(
+        type_covered: u16,
+        alg: u8,
+        labels: u8,
+        kt: u16,
+        signer_wire: &[u8],
+        sig: &[u8],
+        now: u64,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&type_covered.to_be_bytes());
+        out.push(alg);
+        out.push(labels);
+        out.extend_from_slice(&300u32.to_be_bytes()); // original TTL
+        out.extend_from_slice(&((now + 3600) as u32).to_be_bytes()); // expiration
+        out.extend_from_slice(&(now.saturating_sub(3600) as u32).to_be_bytes());
+        out.extend_from_slice(&kt.to_be_bytes());
+        out.extend_from_slice(signer_wire);
+        out.extend_from_slice(sig);
+        out
+    }
+
+    /// D-54: real DNSSEC P-256 DNSKEYs arrive as raw 65-byte SEC1 points
+    /// (or bare 64-byte X||Y coordinates), NOT SPKI DER. `with_spki` must
+    /// wrap both shapes into the exact SPKI DER aws-lc-rs consumes.
+    #[test]
+    fn with_spki_wraps_raw_sec1_wire_points() {
+        let (kp, rng, spki_key) = gen_key();
+        let spki = spki_key.public_key.clone();
+        // P-256 SPKI DER = 26-byte prefix + BIT STRING header (03 42 00)
+        // + 65-byte uncompressed SEC1 point (0x04 || X || Y).
+        assert_eq!(spki.len(), 91);
+        let point = spki[26..].to_vec();
+        assert_eq!(point.len(), 65);
+        assert_eq!(point[0], 0x04);
+
+        let data = b"sec1 wire point wrapping test";
+        let sig = kp.sign(&rng, data).expect("sign").as_ref().to_vec();
+        let rrsig = Rrsig {
+            type_covered: 1,
+            alg: 13,
+            labels: 2,
+            original_ttl: 300,
+            expiration: u64::MAX / 2,
+            key_tag: 0,
+            signer: "example.com".into(),
+            signature: sig,
+        };
+
+        // 65-byte SEC1 point (the real wire shape): gets the SPKI prefix.
+        let key65 = DnsKey {
+            flags: 257,
+            protocol: 3,
+            alg: 13,
+            public_key: point.clone(),
+        };
+        let wrapped65 = with_spki(&key65);
+        assert_eq!(
+            wrapped65.public_key, spki,
+            "SEC1 point must wrap into SPKI DER"
+        );
+        assert!(
+            verify_signature(&wrapped65, data, &rrsig).expect("verify 65-byte wire key"),
+            "wrapped SEC1 point must verify"
+        );
+
+        // 64-byte raw coordinates (X||Y): gets 0x04 first, then the prefix.
+        let key64 = DnsKey {
+            flags: 257,
+            protocol: 3,
+            alg: 13,
+            public_key: point[1..].to_vec(),
+        };
+        let wrapped64 = with_spki(&key64);
+        assert_eq!(
+            wrapped64.public_key, spki,
+            "raw coordinates must wrap into SPKI DER"
+        );
+        assert!(
+            verify_signature(&wrapped64, data, &rrsig).expect("verify 64-byte wire key"),
+            "wrapped coordinates must verify"
+        );
+
+        // Already-SPKI keys pass through unchanged.
+        let wrapped_spki = with_spki(&spki_key);
+        assert_eq!(wrapped_spki.public_key, spki);
+    }
+
+    /// D-54: the second RSA DNSSEC algorithm number — RSA/SHA-512 (alg 10,
+    /// IANA "RSASHA512/GOST" slot used by a few legacy zones). The alg 8
+    /// roundtrips above do not exercise this match arm.
+    #[test]
+    fn rsa_sha512_alg10_signature_verifies() {
+        let (kp, rng, key8) = gen_rsa_key();
+        let mut key = key8.clone();
+        key.alg = 10; // RSA/SHA-512
+        let data = b"aeris dnssec rsa sha512 vector";
+        let mut sig = vec![0u8; kp.public_modulus_len()];
+        kp.sign(&RSA_PKCS1_SHA512, &rng, data, &mut sig)
+            .expect("sign sha512");
+        let rrsig = Rrsig {
+            type_covered: 1,
+            alg: 10,
+            labels: 2,
+            original_ttl: 300,
+            expiration: 0,
+            key_tag: key_tag(&dnskey_rdata(&key)),
+            signer: "example.com".into(),
+            signature: sig,
+        };
+        assert!(
+            verify_signature(&with_spki(&key), data, &rrsig).expect("verify alg 10"),
+            "RSA/SHA-512 signatures must verify"
+        );
+        let mut bad = data.to_vec();
+        bad[0] ^= 0xFF;
+        assert!(
+            !verify_signature(&with_spki(&key), &bad, &rrsig).expect("tamper"),
+            "tampered data must not verify"
+        );
+    }
+
+    /// D-54: validate_sections status matrix — the skip arms (OPT pseudo
+    /// records, non-IN class), the Unsigned arm (no covering RRSIG), and
+    /// the Incomplete arm (RRSIG present but no DNSKEY for its signer).
+    #[test]
+    fn validate_sections_status_matrix() {
+        let now = 1_700_000_000;
+        let (kp, rng, key) = gen_key();
+        let answer_rdata = vec![10, 0, 0, 1];
+        let member = canon_member("www.test", 1, &answer_rdata, 300);
+        let ctx = SignCtx {
+            kp: &kp,
+            rng: &rng,
+            key: &key,
+            now,
+        };
+        // Signer example.com, but NO DNSKEY for it anywhere.
+        let rrsig = sign_set(&ctx, &wire_name("example.com"), 1, 2, &[member]);
+        let secs = Sections {
+            answers: vec![
+                rec("www.test", 1, 300, answer_rdata.clone()),
+                rec("www.test", 46, 300, rrsig),
+                rec("unsigned.test", 1, 300, answer_rdata),
+                // Skipped subjects: never validation targets.
+                rec("opt.test", 41, 0, vec![0, 0, 0, 0]), // OPT pseudo-record
+                RawRecord {
+                    name: "chaos.test".into(),
+                    rtype: 10,
+                    rclass: 3, // CHAOS, not IN
+                    ttl: 300,
+                    rdata: vec![1],
+                },
+            ],
+            ..Default::default()
+        };
+        let out = validate_sections(&secs, &[], now).expect("validate");
+        assert_eq!(out.len(), 2, "OPT and non-IN records are skipped");
+        assert_eq!(out[0].0, "www.test");
+        assert!(
+            matches!(out[0].2, DnssecStatus::Incomplete(_)),
+            "{:?}",
+            out[0].2
+        );
+        assert_eq!(out[1].0, "unsigned.test");
+        assert!(matches!(out[1].2, DnssecStatus::Unsigned), "{:?}", out[1].2);
+    }
+
+    /// D-54: a DNSKEY RRset signed by its own key recurses until the depth
+    /// guard fires — Incomplete("chain depth exceeded"), never a loop.
+    /// Covers the seal_ok depth arm and the incomplete-accumulation arm.
+    #[test]
+    fn seal_ok_depth_exceeded_self_signed_dnskey() {
+        let now = 1_700_000_000;
+        let (kp, rng, key) = gen_key();
+        let dk = dnskey_rdata(&key);
+        let member = canon_member("self.test", 48, &dk, 300);
+        let ctx = SignCtx {
+            kp: &kp,
+            rng: &rng,
+            key: &key,
+            now,
+        };
+        let rrsig = sign_set(&ctx, &wire_name("self.test"), 48, 2, &[member]);
+        let secs = Sections {
+            answers: vec![
+                rec("self.test", 48, 86400, dk),
+                rec("self.test", 46, 300, rrsig),
+            ],
+            ..Default::default()
+        };
+        let out = validate_sections(&secs, &[], now).expect("validate");
+        assert_eq!(out.len(), 1, "RRSIG carrier is skipped");
+        assert!(
+            matches!(&out[0].2, DnssecStatus::Incomplete(r) if r.contains("depth")),
+            "{:?}",
+            out[0].2
+        );
+    }
+
+    /// D-54: an answer signed by the root zone whose key is NOT a trust
+    /// anchor is Incomplete ("signer not anchored") — never Secure.
+    #[test]
+    fn seal_one_root_signer_not_anchored() {
+        let now = 1_700_000_000;
+        let (kp, rng, key) = gen_key();
+        let dk = dnskey_rdata(&key);
+        let answer_rdata = vec![10, 0, 0, 1];
+        let member = canon_member("www.test", 1, &answer_rdata, 300);
+        let ctx = SignCtx {
+            kp: &kp,
+            rng: &rng,
+            key: &key,
+            now,
+        };
+        let rrsig = sign_set(&ctx, &[0u8], 1, 0, &[member]); // signer "."
+        let secs = Sections {
+            answers: vec![
+                rec("www.test", 1, 300, answer_rdata),
+                rec("www.test", 46, 300, rrsig),
+                rec(".", 48, 86400, dk),
+            ],
+            ..Default::default()
+        };
+        // Empty anchor list: the root-signed answer cannot be anchored.
+        let out = validate_sections(&secs, &[], now).expect("validate");
+        assert_eq!(out.len(), 2, "DNSKEY at root is also a subject");
+        assert!(
+            matches!(&out[0].2, DnssecStatus::Incomplete(r) if r.contains("not anchored")),
+            "{:?}",
+            out[0].2
+        );
+    }
+
+    /// D-54: the in-band DS digestion path of seal_one (RFC 4034 §5.1.4):
+    /// a DS at the signer digesting its DNSKEY lets the answer validate
+    /// through the signer's own (anchor-authenticated) DNSKEY RRset; a DS
+    /// digesting the WRONG key is fail-closed Bogus.
+    #[test]
+    fn seal_one_ds_digestion_secure_and_mismatch() {
+        let now = 1_700_000_000;
+        let (kp_zsk, rng_zsk, key_zsk) = gen_key();
+        let (kp_ksk, rng_ksk, key_ksk) = gen_key();
+        let anchor = TrustAnchor {
+            name: ".".into(),
+            key: key_ksk.clone(),
+        };
+        // Answer: www.example.com A, signer example.com, signed by the ZSK.
+        let answer_rdata = vec![192, 0, 2, 1];
+        let a_member = canon_member("www.example.com", 1, &answer_rdata, 300);
+        let ctx_zsk = SignCtx {
+            kp: &kp_zsk,
+            rng: &rng_zsk,
+            key: &key_zsk,
+            now,
+        };
+        let rrsig_a = sign_set(&ctx_zsk, &wire_name("example.com"), 1, 3, &[a_member]);
+        // DNSKEY(example.com) RRset signed by the root anchor (KSK).
+        let dk_zsk = dnskey_rdata(&key_zsk);
+        let dk_ksk = dnskey_rdata(&key_ksk);
+        let dk_member = canon_member("example.com", 48, &dk_zsk, 300);
+        let ctx_ksk = SignCtx {
+            kp: &kp_ksk,
+            rng: &rng_ksk,
+            key: &key_ksk,
+            now,
+        };
+        let rrsig_dk = sign_set(&ctx_ksk, &[0u8], 48, 3, &[dk_member]);
+        let base_answers = vec![
+            rec("www.example.com", 1, 300, answer_rdata.clone()),
+            rec("www.example.com", 46, 300, rrsig_a.clone()),
+            rec("example.com", 48, 86400, dk_zsk.clone()),
+            rec(".", 48, 86400, dk_ksk.clone()),
+            // RRSIG carrier rides under the SIGNED RRset's owner name.
+            rec("example.com", 46, 300, rrsig_dk),
+        ];
+        let answer_status = |secs: &Sections| {
+            let out =
+                validate_sections(secs, std::slice::from_ref(&anchor), now).expect("validate");
+            out.iter()
+                .find(|(n, t, _)| n == "www.example.com" && *t == 1)
+                .map(|(_, _, s)| s.clone())
+                .expect("answer subject present")
+        };
+
+        // DS digesting the SIGNING key (ZSK): the answer validates.
+        let ds_ok = mk_ds("example.com", &dk_zsk, 2);
+        let mut answers = base_answers.clone();
+        answers.push(rec("example.com", 43, 300, ds_ok));
+        let secs_ok = Sections {
+            answers,
+            ..Default::default()
+        };
+        assert!(
+            matches!(answer_status(&secs_ok), DnssecStatus::Secure),
+            "matching DS must validate the answer"
+        );
+
+        // DS digesting the WRONG key (KSK): fail-closed Bogus.
+        let ds_bad = mk_ds("example.com", &dk_ksk, 2);
+        let mut answers = base_answers;
+        answers.push(rec("example.com", 43, 300, ds_bad));
+        let secs_bad = Sections {
+            answers,
+            ..Default::default()
+        };
+        assert!(
+            matches!(answer_status(&secs_bad), DnssecStatus::Bogus(_)),
+            "mismatching DS digest must be Bogus"
+        );
+    }
+
+    /// D-54: malformed DS shapes at the signer all fail closed (short
+    /// RDATA, digest type outside SHA-256/384, wrong digest length) —
+    /// the answer is Bogus, never Secure.
+    #[test]
+    fn seal_one_malformed_ds_shapes_fail_closed() {
+        let now = 1_700_000_000;
+        let (kp, rng, key) = gen_key();
+        let dk = dnskey_rdata(&key);
+        let answer_rdata = vec![10, 0, 0, 1];
+        let member = canon_member("www.test", 1, &answer_rdata, 300);
+        let ctx = SignCtx {
+            kp: &kp,
+            rng: &rng,
+            key: &key,
+            now,
+        };
+        let rrsig = sign_set(&ctx, &wire_name("test"), 1, 1, &[member]);
+        let kt = key_tag(&dk).to_be_bytes().to_vec();
+        // Shape 1: RDATA shorter than the 4-byte header.
+        let mut ds_short = kt.clone();
+        ds_short.push(13); // len 3 < 4
+        // Shape 2: digest type outside {2, 4}.
+        let mut ds_bad_dtype = kt.clone();
+        ds_bad_dtype.push(13);
+        ds_bad_dtype.push(1);
+        ds_bad_dtype.extend_from_slice(&[0u8; 32]);
+        // Shape 3: SHA-256 type but 31-byte digest.
+        let mut ds_bad_len = kt.clone();
+        ds_bad_len.push(13);
+        ds_bad_len.push(2);
+        ds_bad_len.extend_from_slice(&[0u8; 31]);
+        let secs = Sections {
+            answers: vec![
+                rec("www.test", 1, 300, answer_rdata),
+                rec("www.test", 46, 300, rrsig),
+                rec("test", 48, 86400, dk),
+                rec("test", 43, 300, ds_short),
+                rec("test", 43, 300, ds_bad_dtype),
+                rec("test", 43, 300, ds_bad_len),
+            ],
+            ..Default::default()
+        };
+        let out = validate_sections(&secs, &[], now).expect("validate");
+        let st = out
+            .iter()
+            .find(|(n, t, _)| n == "www.test" && *t == 1)
+            .expect("answer subject");
+        assert!(
+            matches!(st.2, DnssecStatus::Bogus(_)),
+            "malformed DS shapes must be Bogus: {:?}",
+            st.2
+        );
+    }
+
+    /// D-54: verify_candidate malformed-input arms — truncated header,
+    /// malformed signer name, empty signature, bad owner name, empty
+    /// RRset. All map to Incomplete (chain gaps), never Bogus.
+    #[test]
+    fn verify_candidate_malformed_input_arms() {
+        let now = 1_700_000_000;
+        let empty = Sections::default();
+        // Truncated RRSIG header (< 18 bytes).
+        let cand = rec("www.test", 46, 300, vec![0, 1]);
+        assert!(matches!(
+            verify_candidate(&empty, &cand, "www.test", 1, now),
+            CandidateVerdict::Incomplete("malformed RRSIG")
+        ));
+        // Header ok, signer name malformed (length byte > 63).
+        let cand = rec(
+            "www.test",
+            46,
+            300,
+            craft_rrsig(1, 13, 3, 0, &[0xAA], &[0xAA; 4], now),
+        );
+        assert!(matches!(
+            verify_candidate(&empty, &cand, "www.test", 1, now),
+            CandidateVerdict::Incomplete("malformed RRSIG signer")
+        ));
+        // Header + signer ok, empty signature.
+        let cand = rec(
+            "www.test",
+            46,
+            300,
+            craft_rrsig(1, 13, 3, 0, &wire_name("example.com"), &[], now),
+        );
+        assert!(matches!(
+            verify_candidate(&empty, &cand, "www.test", 1, now),
+            CandidateVerdict::Incomplete("empty signature")
+        ));
+        // Owner name with an empty label: canonical form fails.
+        let cand = rec(
+            "a..b",
+            46,
+            300,
+            craft_rrsig(1, 13, 3, 0, &wire_name("example.com"), &[0xAA; 4], now),
+        );
+        assert!(matches!(
+            verify_candidate(&empty, &cand, "a..b", 1, now),
+            CandidateVerdict::Incomplete("bad name")
+        ));
+        // Valid shape but the covered RRset is absent (only AAAA present).
+        let cand = rec(
+            "www.test",
+            46,
+            300,
+            craft_rrsig(1, 13, 3, 0, &wire_name("example.com"), &[0xAA; 4], now),
+        );
+        let secs = Sections {
+            answers: vec![rec("www.test", 28, 300, vec![0u8; 16])],
+            ..Default::default()
+        };
+        assert!(matches!(
+            verify_candidate(&secs, &cand, "www.test", 1, now),
+            CandidateVerdict::Incomplete("empty RRset")
+        ));
+    }
+
+    /// D-54: verify_candidate DNSKEY-selection arms — duplicate RRset
+    /// members dedupe in the signed data, unparseable DNSKEY RDATA and
+    /// wrong-key-tag DNSKEYs are skipped, and an unsupported signature
+    /// algorithm maps to Incomplete (verify error), never Bogus.
+    #[test]
+    fn verify_candidate_dnskey_selection_arms() {
+        let now = 1_700_000_000;
+        let (kp, rng, key) = gen_key();
+        let dk = dnskey_rdata(&key);
+        let answer_rdata = vec![10, 0, 0, 1];
+        let member = canon_member("www.test", 1, &answer_rdata, 300);
+        let ctx = SignCtx {
+            kp: &kp,
+            rng: &rng,
+            key: &key,
+            now,
+        };
+        let rrsig_rdata = sign_set(&ctx, &wire_name("example.com"), 1, 2, &[member]);
+        let cand = rec("www.test", 46, 300, rrsig_rdata);
+        let dk_rec = rec("example.com", 48, 86400, dk.clone());
+
+        // Duplicate RRset members: consecutive duplicates are removed from
+        // the signed data (miekg parity) and the signature still verifies.
+        let secs_dup = Sections {
+            answers: vec![
+                rec("www.test", 1, 300, answer_rdata.clone()),
+                rec("www.test", 1, 300, answer_rdata.clone()),
+                dk_rec.clone(),
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            verify_candidate(&secs_dup, &cand, "www.test", 1, now),
+            CandidateVerdict::Verified { .. }
+        ));
+
+        // Unparseable DNSKEY RDATA at the signer: skipped, valid key works.
+        let secs_bad_dk = Sections {
+            answers: vec![
+                rec("www.test", 1, 300, answer_rdata.clone()),
+                rec("example.com", 48, 86400, vec![0, 1]), // < 4 bytes
+                dk_rec.clone(),
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            verify_candidate(&secs_bad_dk, &cand, "www.test", 1, now),
+            CandidateVerdict::Verified { .. }
+        ));
+
+        // Key-tag mismatch: a valid but wrong-tag DNSKEY is skipped.
+        let key2 = loop {
+            let (_, _, k) = gen_key();
+            if key_tag(&dnskey_rdata(&k)) != key_tag(&dk) {
+                break k;
+            }
+        };
+        let secs_wrong_tag = Sections {
+            answers: vec![
+                rec("www.test", 1, 300, answer_rdata.clone()),
+                rec("example.com", 48, 86400, dnskey_rdata(&key2)),
+                dk_rec,
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            verify_candidate(&secs_wrong_tag, &cand, "www.test", 1, now),
+            CandidateVerdict::Verified { .. }
+        ));
+
+        // Unsupported signature algorithm: verify_signature errors →
+        // Incomplete ("signature verify error").
+        let kt = key_tag(&dk);
+        let alg99 = rec(
+            "www.test",
+            46,
+            300,
+            craft_rrsig(1, 99, 2, kt, &wire_name("example.com"), &[0xAA; 64], now),
+        );
+        let secs_alg99 = Sections {
+            answers: vec![
+                rec("www.test", 1, 300, answer_rdata.clone()),
+                rec("example.com", 48, 86400, dk),
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            verify_candidate(&secs_alg99, &alg99, "www.test", 1, now),
+            CandidateVerdict::Incomplete("signature verify error")
+        ));
+    }
+
+    /// D-54: parse_sections structural guards — short header, truncated
+    /// record, rdlen past the message end, and a CNAME target whose label
+    /// re-encoding yields an empty label (a label starting with the '.'
+    /// data byte splits into an empty first piece).
+    #[test]
+    fn parse_sections_malformed_arms() {
+        // Short header.
+        assert!(parse_sections(&[0u8; 11]).is_err());
+        // ANCOUNT=1 but the record is truncated right after a root owner.
+        let mut msg = vec![0u8; 12];
+        msg[6] = 0;
+        msg[7] = 1; // ANCOUNT 1
+        msg.push(0); // root owner name, nothing else
+        assert!(parse_sections(&msg).is_err());
+        // rdlen runs past the message end.
+        let mut msg = vec![0u8; 12];
+        msg[6] = 0;
+        msg[7] = 1; // ANCOUNT 1
+        msg.push(0); // root owner name
+        msg.extend_from_slice(&[0, 1, 0, 1]); // TYPE A, CLASS IN
+        msg.extend_from_slice(&300u32.to_be_bytes()); // TTL
+        msg.extend_from_slice(&100u16.to_be_bytes()); // RDLEN 100...
+        msg.extend_from_slice(&[1, 2, 3, 4]); // ...only 4 bytes follow
+        assert!(parse_sections(&msg).is_err());
+        // CNAME target ".a": the leading '.' data byte splits into an
+        // empty first label during canonical re-encoding.
+        let mut msg = vec![0u8; 12];
+        msg[6] = 0;
+        msg[7] = 1; // ANCOUNT 1
+        msg.push(0); // root owner name
+        msg.extend_from_slice(&[0, 5, 0, 1]); // TYPE CNAME, CLASS IN
+        msg.extend_from_slice(&300u32.to_be_bytes()); // TTL
+        msg.extend_from_slice(&4u16.to_be_bytes()); // RDLEN 4
+        msg.extend_from_slice(&[2, b'.', b'a', 0]); // label ".a" + root
+        assert!(parse_sections(&msg).is_err());
+    }
+
+    /// D-54: canonical name and DS digest input guards — root name, empty
+    /// and over-long labels, digest types outside SHA-256/384.
+    #[test]
+    fn name_and_digest_input_guards() {
+        // Root canonicalizes to the empty label.
+        assert_eq!(canonical_name_wire(".").expect("root"), vec![0u8]);
+        // Empty label / over-long label fail closed; 63 is the limit.
+        assert!(canonical_name_wire("a..b").is_err());
+        assert!(canonical_name_wire(&format!("{}.com", "a".repeat(64))).is_err());
+        assert!(canonical_name_wire(&format!("{}.com", "a".repeat(63))).is_ok());
+        // Digest types outside SHA-256 (2) / SHA-384 (4) fail closed.
+        assert!(ds_digest("x.test", &[1, 2, 3], 1).is_err());
+        assert!(ds_digest("x.test", &[1, 2, 3], 3).is_err());
+        // Canonical-name failure propagates through the digest helper.
+        assert!(ds_digest("a..b", &[1], 2).is_err());
+    }
+
+    /// D-54: RFC 4035 §5.3 negative case — a root ZSK signs an answer, but
+    /// the root DNSKEY RRset's own RRSIG is tampered, so the RRset does not
+    /// authenticate and the ZSK CANNOT inherit trust: Bogus, never Secure.
+    #[test]
+    fn chain_zsk_not_inherited_when_dnskey_rrset_unauthenticated() {
+        let now = 1_700_000_000;
+        let (kp_ksk, rng_ksk, key_ksk) = gen_key();
+        let (kp_zsk, rng_zsk, key_zsk) = gen_key();
+        let anchor = TrustAnchor {
+            name: ".".into(),
+            key: key_ksk.clone(),
+        };
+        let root_wire = [0u8];
+        // Answer signed by the root ZSK.
+        let answer_rdata = vec![192, 0, 2, 1];
+        let a_member = canon_member("www.example.com", 1, &answer_rdata, 300);
+        let ctx_zsk = SignCtx {
+            kp: &kp_zsk,
+            rng: &rng_zsk,
+            key: &key_zsk,
+            now,
+        };
+        let rrsig_a = sign_set(&ctx_zsk, &root_wire, 1, 3, &[a_member]);
+        // DNSKEY RRset (KSK+ZSK) with a TAMPERED RRSIG (key tag still
+        // matches the KSK, signature bytes corrupted). Members ordered by
+        // raw RDATA (the verifier's sort key, RFC 4034 §6.3).
+        let dk_ksk = dnskey_rdata(&key_ksk);
+        let dk_zsk = dnskey_rdata(&key_zsk);
+        let mut parts = [dk_ksk.clone(), dk_zsk.clone()];
+        parts.sort();
+        let dnskey_members: Vec<Vec<u8>> = parts
+            .iter()
+            .map(|rd| canon_member(".", 48, rd, 300))
+            .collect();
+        let ctx_ksk = SignCtx {
+            kp: &kp_ksk,
+            rng: &rng_ksk,
+            key: &key_ksk,
+            now,
+        };
+        let mut rrsig_dnskey = sign_set(&ctx_ksk, &root_wire, 48, 0, &dnskey_members);
+        let last = rrsig_dnskey.len() - 1;
+        rrsig_dnskey[last] ^= 0xFF;
+        let initial = Sections {
+            answers: vec![
+                rec("www.example.com", 1, 300, answer_rdata),
+                rec("www.example.com", 46, 300, rrsig_a),
+                rec(".", 48, 300, dk_ksk),
+                rec(".", 48, 300, dk_zsk),
+                rec(".", 46, 300, rrsig_dnskey),
+            ],
+            ..Default::default()
+        };
+        let verdict = validate_chain_to_root(
+            &initial,
+            std::slice::from_ref(&anchor),
+            now,
+            &MockFetcher::new(),
+            "www.example.com",
+            1,
+        );
+        assert!(
+            matches!(verdict, ChainVerdict::Bogus(_)),
+            "unauthenticated DNSKEY RRset must not inherit trust: {verdict:?}"
+        );
+    }
+
+    /// D-54: an answer signed by the root zone while the trust anchors do
+    /// NOT include the root is Bogus ("root DNSKEY is not a trust anchor").
+    #[test]
+    fn chain_root_signer_without_root_anchor_bogus() {
+        let now = 1_700_000_000;
+        let (kp, rng, key) = gen_key();
+        // Anchor at a delegated zone, NOT at the root.
+        let anchor = TrustAnchor {
+            name: "example.com".into(),
+            key: key.clone(),
+        };
+        let answer_rdata = vec![192, 0, 2, 1];
+        let member = canon_member("www.test", 1, &answer_rdata, 300);
+        let ctx = SignCtx {
+            kp: &kp,
+            rng: &rng,
+            key: &key,
+            now,
+        };
+        let rrsig = sign_set(&ctx, &[0u8], 1, 0, &[member]); // signer "."
+        let initial = Sections {
+            answers: vec![
+                rec("www.test", 1, 300, answer_rdata),
+                rec("www.test", 46, 300, rrsig),
+                rec(".", 48, 86400, dnskey_rdata(&key)),
+            ],
+            ..Default::default()
+        };
+        let verdict = validate_chain_to_root(
+            &initial,
+            std::slice::from_ref(&anchor),
+            now,
+            &MockFetcher::new(),
+            "www.test",
+            1,
+        );
+        assert_eq!(
+            verdict,
+            ChainVerdict::Bogus("root DNSKEY is not a trust anchor".into()),
+            "{verdict:?}"
+        );
+    }
+
+    /// D-54: a signer whose DNSKEY exists nowhere (in-band or fetched) is
+    /// an incomplete chain — Indeterminate, never Secure/Bogus.
+    #[test]
+    fn chain_incomplete_when_signer_dnskey_absent() {
+        let now = 1_700_000_000;
+        let (kp, rng, key) = gen_key();
+        let anchor = TrustAnchor {
+            name: "com".into(),
+            key: key.clone(),
+        };
+        let answer_rdata = vec![192, 0, 2, 1];
+        let member = canon_member("www.example.com", 1, &answer_rdata, 300);
+        let ctx = SignCtx {
+            kp: &kp,
+            rng: &rng,
+            key: &key,
+            now,
+        };
+        // Signer example.com; the empty fetcher serves no DNSKEY for it.
+        let rrsig = sign_set(&ctx, &wire_name("example.com"), 1, 3, &[member]);
+        let initial = Sections {
+            answers: vec![
+                rec("www.example.com", 1, 300, answer_rdata),
+                rec("www.example.com", 46, 300, rrsig),
+            ],
+            ..Default::default()
+        };
+        let verdict = validate_chain_to_root(
+            &initial,
+            std::slice::from_ref(&anchor),
+            now,
+            &MockFetcher::new(),
+            "www.example.com",
+            1,
+        );
+        assert!(
+            matches!(verdict, ChainVerdict::Indeterminate(_)),
+            "{verdict:?}"
+        );
+    }
+
+    /// D-54: two tampered RRSIG candidates over one RRset both map to
+    /// Bogus; the accumulator keeps the first reason and the walk ends
+    /// Bogus (the bogus.is_none() false arm).
+    #[test]
+    fn chain_two_bogus_candidates_accumulate() {
+        let now = 1_700_000_000;
+        let (kp, rng, key) = gen_key();
+        let anchor = TrustAnchor {
+            name: ".".into(),
+            key: key.clone(),
+        };
+        let root_wire = [0u8];
+        let answer_rdata = vec![192, 0, 2, 1];
+        let member = canon_member("www.test", 1, &answer_rdata, 300);
+        let ctx = SignCtx {
+            kp: &kp,
+            rng: &rng,
+            key: &key,
+            now,
+        };
+        // Two distinct signatures (ECDSA randomizes), both tampered.
+        let mut sig1 = sign_set(&ctx, &root_wire, 1, 2, std::slice::from_ref(&member));
+        let mut sig2 = sign_set(&ctx, &root_wire, 1, 2, std::slice::from_ref(&member));
+        let l1 = sig1.len() - 1;
+        sig1[l1] ^= 0xFF;
+        let l2 = sig2.len() - 1;
+        sig2[l2] ^= 0xFF;
+        let initial = Sections {
+            answers: vec![
+                rec("www.test", 1, 300, answer_rdata),
+                rec("www.test", 46, 300, sig1),
+                rec("www.test", 46, 300, sig2),
+                rec(".", 48, 86400, dnskey_rdata(&key)),
+            ],
+            ..Default::default()
+        };
+        let verdict = validate_chain_to_root(
+            &initial,
+            std::slice::from_ref(&anchor),
+            now,
+            &MockFetcher::new(),
+            "www.test",
+            1,
+        );
+        assert!(matches!(verdict, ChainVerdict::Bogus(_)), "{verdict:?}");
+    }
+
+    /// D-54: fetcher that fails DS (43) lookups but serves everything
+    /// else — isolates the delegation DS-fetch failure arm.
+    struct DsFailsFetcher {
+        inner: MockFetcher,
+    }
+
+    impl DnssecFetcher for DsFailsFetcher {
+        fn fetch(&self, name: &str, rtype: u16) -> Result<Sections, DnssecFetchError> {
+            if rtype == 43 {
+                return Err(DnssecFetchError(format!("DS service down for {name}")));
+            }
+            self.inner.fetch(name, rtype)
+        }
+    }
+
+    /// D-54: a delegated-zone signer whose DS cannot be fetched is
+    /// Indeterminate ("DS fetch: ...") — an incomplete chain is never
+    /// reported as Secure (fail-closed, D-35).
+    #[test]
+    fn chain_delegation_ds_fetch_failure_indeterminate() {
+        let now = 1_700_000_000;
+        let (kp_ex, rng_ex, key_ex) = gen_key();
+        let (_kp_com, _rng_com, key_com) = gen_key();
+        let anchor = TrustAnchor {
+            name: "com".into(),
+            key: key_com,
+        };
+        // Answer signed by example.com (delegated zone); DNSKEY in-band.
+        let answer_rdata = vec![192, 0, 2, 1];
+        let member = canon_member("www.example.com", 1, &answer_rdata, 300);
+        let ctx = SignCtx {
+            kp: &kp_ex,
+            rng: &rng_ex,
+            key: &key_ex,
+            now,
+        };
+        let rrsig = sign_set(&ctx, &wire_name("example.com"), 1, 3, &[member]);
+        let initial = Sections {
+            answers: vec![
+                rec("www.example.com", 1, 300, answer_rdata),
+                rec("www.example.com", 46, 300, rrsig),
+                rec("example.com", 48, 86400, dnskey_rdata(&key_ex)),
+            ],
+            ..Default::default()
+        };
+        let fetcher = DsFailsFetcher {
+            inner: MockFetcher::new(),
+        };
+        let verdict = validate_chain_to_root(
+            &initial,
+            std::slice::from_ref(&anchor),
+            now,
+            &fetcher,
+            "www.example.com",
+            1,
+        );
+        match verdict {
+            ChainVerdict::Indeterminate(reason) => {
+                assert!(reason.contains("DS fetch"), "{reason}");
+            }
+            other => panic!("expected DS fetch Indeterminate, got {other:?}"),
+        }
+    }
+
+    /// D-54: CNAME walk guards — chains longer than the hop limit,
+    /// malformed CNAME target rdata, and the direct-CNAME-query shape
+    /// (the walked hops ARE the answer; no terminal RRset exists).
+    #[test]
+    fn chain_cname_walk_guards() {
+        let now = 1_700_000_000;
+        let (_, _, key) = gen_key();
+        let anchor = TrustAnchor {
+            name: ".".into(),
+            key,
+        };
+        let anchors = [anchor];
+        let fetcher = MockFetcher::new();
+
+        // (a) Chain longer than the guard: 17 unsigned CNAME hops.
+        let mut answers = Vec::new();
+        for i in 0..17u8 {
+            let from = format!("c{i}.test");
+            let to = format!("c{}.test", i + 1);
+            answers.push(rec(&from, 5, 300, wire_name(&to)));
+        }
+        let secs = Sections {
+            answers,
+            ..Default::default()
+        };
+        let verdict = validate_chain_to_root(&secs, &anchors, now, &fetcher, "c0.test", 1);
+        assert!(
+            matches!(verdict, ChainVerdict::Indeterminate(ref r) if r.contains("too long")),
+            "{verdict:?}"
+        );
+
+        // (b) Malformed CNAME target rdata (label length runs past end).
+        let secs = Sections {
+            answers: vec![rec("www.test", 5, 300, vec![63])],
+            ..Default::default()
+        };
+        let verdict = validate_chain_to_root(&secs, &anchors, now, &fetcher, "www.test", 1);
+        assert!(
+            matches!(verdict, ChainVerdict::Indeterminate(ref r) if r.contains("malformed CNAME")),
+            "{verdict:?}"
+        );
+
+        // (c) Direct CNAME query over an unsigned zone: the walked hops
+        // are the answer → Insecure (accepted, not proven).
+        let secs = Sections {
+            answers: vec![rec("www.test", 5, 300, wire_name("target.test"))],
+            ..Default::default()
+        };
+        let verdict = validate_chain_to_root(&secs, &anchors, now, &fetcher, "www.test", 5);
+        assert_eq!(verdict, ChainVerdict::Insecure, "{verdict:?}");
     }
 }

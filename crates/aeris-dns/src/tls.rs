@@ -69,6 +69,15 @@ pub fn read_tls_framed(
 }
 
 /// Keep feeding TLS until `dst` is full.
+///
+/// D-54 fix (drain-first): a single TLS record can carry more bytes than one
+/// framed read needs (e.g. the 2-byte length prefix and the whole payload
+/// arrive in one record for a small DNS answer). The previous order called
+/// `read_tls` *before* draining the rustls decrypt buffer, so the second
+/// framed read re-entered `read_tls` on an already-consumed socket: it saw
+/// only the peer FIN (→ `ClosedEarly`, dropping the buffered tail) or, with a
+/// keep-alive peer, blocked until the IO timeout. We now drain already
+/// decrypted bytes first and only touch the wire when the buffer is empty.
 fn fill_tls(
     conn: &mut ClientConnection,
     stream: &mut TcpStream,
@@ -76,6 +85,26 @@ fn fill_tls(
 ) -> Result<(), DnsTransportError> {
     let mut filled = 0usize;
     while filled < dst.len() {
+        // 1. Drain whatever rustls has already decrypted. An empty buffer
+        //    surfaces as `Err(WouldBlock)` (rustls ReadWorker contract), not
+        //    `Ok(0)`; `Ok(0)` is a clean peer close.
+        loop {
+            match conn.reader().read(&mut dst[filled..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    filled += n;
+                    if filled >= dst.len() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => return Err(DnsTransportError::Tls(e.to_string())),
+            }
+        }
+        if filled >= dst.len() {
+            break;
+        }
+        // 2. Buffer empty — fetch more ciphertext from the wire.
         match conn.read_tls(stream) {
             Ok(0) => return Err(DnsTransportError::ClosedEarly),
             Ok(_) => {}
@@ -84,11 +113,6 @@ fn fill_tls(
         }
         conn.process_new_packets()
             .map_err(|e| DnsTransportError::Tls(e.to_string()))?;
-        let n = conn
-            .reader()
-            .read(&mut dst[filled..])
-            .map_err(|e| DnsTransportError::Tls(e.to_string()))?;
-        filled += n;
     }
     Ok(())
 }

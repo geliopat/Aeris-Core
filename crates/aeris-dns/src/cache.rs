@@ -226,6 +226,32 @@ mod tests {
     }
 
     #[test]
+    fn default_constructs_empty() {
+        // D-54: the Default impl is part of the public surface.
+        let c = DnsCache::default();
+        assert!(c.is_empty());
+        assert_eq!(c.len(), 0);
+        let mut c = DnsCache::default();
+        c.put("d.example", Qtype::A, resp(0, vec![60]));
+        assert!(!c.is_empty());
+    }
+
+    #[test]
+    fn stale_and_prefetch_misses() {
+        // D-54: unknown-key arms of get_stale and needs_prefetch.
+        let mut c = DnsCache::new();
+        assert_eq!(
+            c.get_stale("unknown.example", Qtype::A, Duration::from_secs(30)),
+            (None, None)
+        );
+        assert!(!c.needs_prefetch("unknown.example", Qtype::A, Duration::from_secs(30)));
+        // An expired entry never reports a prefetch hint (validity guard).
+        c.put("x.example", Qtype::A, resp(0, vec![10]));
+        c.advance(Duration::from_secs(11));
+        assert!(!c.needs_prefetch("x.example", Qtype::A, Duration::from_secs(60)));
+    }
+
+    #[test]
     fn purge_expired_cleans() {
         let mut c = DnsCache::new();
         c.put("a.example", Qtype::A, resp(0, vec![10]));

@@ -261,4 +261,139 @@ mod tests {
             None
         );
     }
+
+    // -- D-54 gap closure: record/handshake guards, ClientHello
+    //    truncation arms, extension/SNI-list arms, HTTP host edges --
+
+    /// D-54 helper: wrap a raw handshake body into a full TLS record.
+    fn wrap_record(hs_type: u8, hs: &[u8]) -> Vec<u8> {
+        let mut rec = vec![hs_type];
+        rec.extend_from_slice(&(hs.len() as u32).to_be_bytes()[1..]);
+        rec.extend_from_slice(hs);
+        let mut out = vec![0x16, 0x03, 0x03];
+        out.extend_from_slice(&(rec.len() as u16).to_be_bytes());
+        out.extend_from_slice(&rec);
+        out
+    }
+
+    #[test]
+    fn record_and_handshake_guards() {
+        // D-54: short TLS record → BadRecord.
+        assert!(matches!(
+            sniff_tls_sni(&[0x16, 0x03, 0x03, 0x00]),
+            Err(SniffError::BadRecord)
+        ));
+        // Record with too little handshake content → BadHandshake.
+        assert!(matches!(
+            sniff_tls_sni(&[0x16, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00]),
+            Err(SniffError::BadHandshake)
+        ));
+        // Handshake type != ClientHello → None.
+        let pkt = wrap_record(0x02, &[0u8; 8]); // ServerHello type
+        assert_eq!(sniff_tls_sni(&pkt).expect("sniff"), None);
+    }
+
+    #[test]
+    fn client_hello_truncation_arms() {
+        // D-54: parse_client_hello_sni truncation guards, directly.
+        // (a) Cut inside cipher_suites length.
+        let mut hs = vec![0x03, 0x03];
+        hs.extend_from_slice(&[0u8; 32]);
+        hs.push(0); // sid len
+        hs.resize(36, 0); // pos=35, needs 2 more bytes
+        assert!(matches!(
+            parse_client_hello_sni(&hs),
+            Err(SniffError::BadClientHello)
+        ));
+        // (b) Cut before compression_methods.
+        let mut hs = vec![0x03, 0x03];
+        hs.extend_from_slice(&[0u8; 32]);
+        hs.push(0);
+        hs.extend_from_slice(&[0x00, 0x02, 0x00, 0x2f]); // cs len 2 + data
+        hs.resize(39, 0); // pos=39, needs 1 more byte
+        assert!(matches!(
+            parse_client_hello_sni(&hs),
+            Err(SniffError::BadClientHello)
+        ));
+        // (c) Cut before extensions length.
+        let mut hs = vec![0x03, 0x03];
+        hs.extend_from_slice(&[0u8; 32]);
+        hs.push(0);
+        hs.extend_from_slice(&[0x00, 0x02, 0x00, 0x2f]);
+        hs.extend_from_slice(&[0x01, 0x00]); // comp len 1 + method
+        hs.resize(42, 0); // pos=41, needs 2 more bytes
+        assert!(matches!(
+            parse_client_hello_sni(&hs),
+            Err(SniffError::BadClientHello)
+        ));
+    }
+
+    #[test]
+    fn extension_and_sni_list_arms() {
+        // D-54 helper: ClientHello body around a custom extensions block.
+        let build = |exts: &[u8]| -> Vec<u8> {
+            let mut hs = vec![0x03, 0x03];
+            hs.extend_from_slice(&[0u8; 32]);
+            hs.push(0);
+            hs.extend_from_slice(&[0x00, 0x02, 0x00, 0x2f]);
+            hs.extend_from_slice(&[0x01, 0x00]);
+            hs.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            hs.extend_from_slice(exts);
+            hs
+        };
+        // (a) Extension data length beyond the block → stop, None.
+        let exts = vec![0x00, 0x00, 0x00, 0x64]; // SNI type, data_len 100
+        assert_eq!(parse_client_hello_sni(&build(&exts)).expect("sniff"), None);
+        // (b) SNI extension with a 1-byte list → BadClientHello.
+        let exts = vec![0x00, 0x00, 0x00, 0x01, 0x00];
+        assert!(matches!(
+            parse_client_hello_sni(&build(&exts)),
+            Err(SniffError::BadClientHello)
+        ));
+        // (c) Entry name longer than the list → stop, None.
+        let exts = vec![
+            0x00, 0x00, 0x00, 0x05, // ext SNI, data_len 5
+            0x00, 0x03, // list_len 3
+            0x00, 0x00, 0x0a, // type 0, name_len 10
+            b'a', b'b', b'c',
+        ];
+        assert_eq!(parse_client_hello_sni(&build(&exts)).expect("sniff"), None);
+        // (d) Empty host_name → BadClientHello.
+        // data: list_len=3, entry type 0, name_len 0 (5 bytes total).
+        let exts = vec![0x00, 0x00, 0x00, 0x05, 0x00, 0x03, 0x00, 0x00, 0x00];
+        assert!(matches!(
+            parse_client_hello_sni(&build(&exts)),
+            Err(SniffError::BadClientHello)
+        ));
+        // (e) Non-host_name entry skipped, then host_name found.
+        let mut data: Vec<u8> = vec![0x00, 0x10]; // list_len 16
+        data.extend_from_slice(&[0x01, 0x00, 0x02, b'a', b'b']);
+        data.extend_from_slice(&[0x00, 0x00, 0x08]);
+        data.extend_from_slice(b"test.com");
+        let mut exts = vec![0x00, 0x00];
+        exts.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&data);
+        let got = parse_client_hello_sni(&build(&exts)).expect("sniff");
+        assert_eq!(got.as_deref(), Some("test.com"));
+        // (f) Only non-host_name entries → None.
+        let mut data: Vec<u8> = vec![0x00, 0x05];
+        data.extend_from_slice(&[0x01, 0x00, 0x02, b'a', b'b']);
+        let mut exts = vec![0x00, 0x00];
+        exts.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&data);
+        assert_eq!(parse_client_hello_sni(&build(&exts)).expect("sniff"), None);
+    }
+
+    #[test]
+    fn http_host_without_port_and_empty() {
+        // D-54: host without :port passes through unchanged.
+        let req = b"GET / HTTP/1.1\r\nHost: Example.COM\r\n\r\n";
+        assert_eq!(
+            sniff_http_host(req).expect("sniff").as_deref(),
+            Some("example.com")
+        );
+        // D-54: empty host after port strip → BadHttp.
+        let req = b"GET / HTTP/1.1\r\nHost: :443\r\n\r\n";
+        assert!(matches!(sniff_http_host(req), Err(SniffError::BadHttp)));
+    }
 }

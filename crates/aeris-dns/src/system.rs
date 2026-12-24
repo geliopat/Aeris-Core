@@ -52,23 +52,28 @@ impl SystemResolver {
             .is_none_or(|t| t.elapsed() >= SYSTEM_DNS_FLUSH_TIME);
         if stale {
             let adapters = platform::adapters()?;
-            // Reference filter chain: oper-up + gateway presence; order
-            // preserved; dedup across adapters.
-            let mut seen = Vec::with_capacity(adapters.len());
-            let mut servers: Vec<IpAddr> = Vec::new();
-            for a in adapters.iter().filter(|a| a.oper_up && a.has_gateway) {
-                for ip in &a.dns_servers {
-                    if !seen.contains(ip) {
-                        seen.push(*ip);
-                        servers.push(*ip);
-                    }
-                }
-            }
-            self.servers = servers;
+            self.servers = filter_servers(&adapters);
             self.last_flush = Some(Instant::now());
         }
         Ok(&self.servers)
     }
+}
+
+/// Reference filter chain (extracted for deterministic testing): only
+/// adapters with `IfOperStatusUp` AND at least one gateway count; DNS
+/// addresses keep enumeration order, duplicates dropped across adapters.
+fn filter_servers(adapters: &[platform::AdapterInfo]) -> Vec<IpAddr> {
+    let mut seen = Vec::with_capacity(adapters.len());
+    let mut servers: Vec<IpAddr> = Vec::new();
+    for a in adapters.iter().filter(|a| a.oper_up && a.has_gateway) {
+        for ip in &a.dns_servers {
+            if !seen.contains(ip) {
+                seen.push(*ip);
+                servers.push(*ip);
+            }
+        }
+    }
+    servers
 }
 
 #[cfg(test)]
@@ -104,5 +109,32 @@ mod tests {
     #[test]
     fn flush_constant_parity() {
         assert_eq!(SYSTEM_DNS_FLUSH_TIME, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn filter_chain_reference_semantics() {
+        // D-54: the reference filter chain (oper-up + gateway, order
+        // preserved, cross-adapter dedup) on synthetic adapters — the
+        // live-enumeration path cannot pin these arms deterministically.
+        use crate::platform::AdapterInfo;
+        use std::net::Ipv4Addr;
+        let mk = |name: &str, oper_up: bool, gw: bool, dns: Vec<IpAddr>| AdapterInfo {
+            name: name.to_owned(),
+            adapter_name: name.to_owned(),
+            oper_up,
+            has_gateway: gw,
+            mac: vec![],
+            dns_servers: dns,
+            ipv4_addrs: vec![],
+        };
+        let v = |a: u8, b: u8| IpAddr::V4(Ipv4Addr::new(a, b, 1, 1));
+        let adapters = vec![
+            mk("down-no-gw", true, false, vec![v(1, 1)]), // no gateway → skipped
+            mk("oper-down", false, true, vec![v(2, 2)]),  // oper down → skipped
+            mk("eth", true, true, vec![v(3, 3), v(4, 4)]), // counted
+            mk("dup", true, true, vec![v(3, 3), v(5, 5)]), // 3.3 deduped
+            mk("empty", true, true, vec![]),              // nothing added
+        ];
+        assert_eq!(filter_servers(&adapters), vec![v(3, 3), v(4, 4), v(5, 5)]);
     }
 }

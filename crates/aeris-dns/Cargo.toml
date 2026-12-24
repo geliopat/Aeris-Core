@@ -51,3 +51,7 @@ rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-r
 # Long Header-пакетов тем же стеком, что и DoH H3/DoQ (Cargo.lock
 # фиксирует 0.11.19 — новых upstream не добавляет).
 quinn-proto = "=0.11.19"
+# Офлайн TLS-тесты транспортов DoT/DoH (D-54): самоподписанный
+# сертификат тем же пином, что и dev-dep aeris-tls — новый узел
+# графа не добавляется (Cargo.lock уже фиксирует 0.14.12).
+rcgen = "=0.14.12"

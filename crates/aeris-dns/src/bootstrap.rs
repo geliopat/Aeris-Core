@@ -130,4 +130,123 @@ mod tests {
         let got = resolve_endpoint(&r, "1.1.1.1:853", 443).expect("literal endpoint");
         assert_eq!(got.addr.port(), 853);
     }
+
+    // -- D-54: chain construction, fake-server answer arms, error arms --
+
+    /// Craft a minimal DNS response for a captured query: echoed id,
+    /// question echo, optional single A answer (compression pointer to
+    /// the question name at offset 12).
+    fn craft_answer(query: &[u8], rcode: u8, ip: Option<[u8; 4]>) -> Vec<u8> {
+        let mut resp = vec![0u8; 12];
+        resp[0..2].copy_from_slice(&query[0..2]); // echo id
+        resp[2] = 0x81; // QR | RD
+        resp[3] = 0x80 | rcode;
+        resp[4..6].copy_from_slice(&[0x00, 0x01]); // QDCOUNT
+        // Question section end: scan labels to the root label.
+        let mut pos = 12usize;
+        while query[pos] != 0 {
+            pos += 1 + query[pos] as usize;
+        }
+        pos += 1;
+        resp.extend_from_slice(&query[12..pos + 4]); // question + QTYPE/QCLASS
+        if let Some(ip) = ip {
+            resp[6..8].copy_from_slice(&[0x00, 0x01]); // ANCOUNT
+            resp[10..12].copy_from_slice(&[0x00, 0x00]); // ARCOUNT
+            resp.extend_from_slice(&[0xC0, 0x0C]); // name ptr → offset 12
+            resp.extend_from_slice(&[0x00, 0x01]); // TYPE A
+            resp.extend_from_slice(&[0x00, 0x01]); // CLASS IN
+            resp.extend_from_slice(&60u32.to_be_bytes());
+            resp.extend_from_slice(&4u16.to_be_bytes());
+            resp.extend_from_slice(&ip);
+        }
+        resp
+    }
+
+    /// Spawn a one-shot UDP responder answering with the given rcode/A.
+    fn spawn_fake_udp(rcode: u8, ip: Option<[u8; 4]>) -> std::net::SocketAddr {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let addr = sock.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            if let Ok((n, peer)) = sock.recv_from(&mut buf) {
+                let resp = craft_answer(&buf[..n], rcode, ip);
+                let _ = sock.send_to(&resp, peer);
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn new_builds_udp_tcp_pairs() {
+        // D-54: every configured server contributes a UDP+TCP pair.
+        let r = BootstrapResolver::new(vec!["127.0.0.1:53".parse().unwrap()]);
+        assert_eq!(r.servers.len(), 2);
+    }
+
+    #[test]
+    fn fake_server_answer_resolves() {
+        // D-54: a NOERROR A answer from the first chain server ends
+        // resolution with the answering transport's description.
+        let addr = spawn_fake_udp(0, Some([93, 184, 216, 34]));
+        let r = BootstrapResolver::new(vec![addr]);
+        let got = r.resolve("endpoint.example", 853).expect("resolved");
+        assert_eq!(got.addr.port(), 853);
+        assert_eq!(got.addr.ip().to_string(), "93.184.216.34");
+        assert!(got.via.starts_with("udp://"), "via = {}", got.via);
+    }
+
+    #[test]
+    fn nxdomain_falls_through_to_no_answer() {
+        // D-54: NXDOMAIN from UDP → the next chain member (TCP on the
+        // same port, nothing listening) fails → typed NoAnswer with the
+        // last error recorded.
+        let addr = spawn_fake_udp(3, None);
+        let r = BootstrapResolver::new(vec![addr]);
+        let err = r.resolve("nx.example", 443).expect_err("must fail closed");
+        match err {
+            BootstrapError::NoAnswer(detail) => assert!(!detail.is_empty()),
+            other => panic!("expected NoAnswer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_answer_falls_through() {
+        // D-54: a server answering garbage exercises the parse-failure
+        // arm (the response never reaches the rcode check).
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let addr = sock.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            if let Ok((n, peer)) = sock.recv_from(&mut buf) {
+                // 3 bytes: shorter than the fixed header → ShortHeader.
+                let _ = sock.send_to(&buf[..n.min(3)], peer);
+            }
+        });
+        let r = BootstrapResolver::new(vec![addr]);
+        let err = r
+            .resolve("garbage.example", 443)
+            .expect_err("must fail closed");
+        assert!(matches!(err, BootstrapError::NoAnswer(_)));
+    }
+
+    #[test]
+    fn encode_failure_is_typed_wire() {
+        // D-54: an over-long label fails at encode time (fail-closed
+        // Wire error, no packet leaves the process).
+        let r = BootstrapResolver::new(vec![]);
+        let host = format!("{}.test", "a".repeat(64));
+        let err = r.resolve(&host, 443).expect_err("encode must fail");
+        assert!(matches!(err, BootstrapError::Wire(_)));
+    }
+
+    #[test]
+    fn endpoint_port_errors_and_defaults() {
+        let r = BootstrapResolver::new(vec![]);
+        // Unparseable port → typed Wire error before any IO.
+        let err = resolve_endpoint(&r, "example.com:notaport", 443).expect_err("bad port");
+        assert!(matches!(err, BootstrapError::Wire(_)));
+        // No colon → default port applied (literal short-circuit).
+        let got = resolve_endpoint(&r, "1.1.1.1", 853).expect("default port");
+        assert_eq!(got.addr.port(), 853);
+    }
 }

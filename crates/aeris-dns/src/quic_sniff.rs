@@ -539,4 +539,200 @@ mod tests {
         ));
         assert!(matches!(read_varint(&[]), Err(QuicSniffError::Truncated)));
     }
+
+    // -- D-54 gap closure: structural guards, truncation arms, frame arms --
+
+    /// D-54 helper: build a protected synthetic Initial packet around the
+    /// given frame payload (pn_len fixed at 4, pn=7, caller-chosen dcid).
+    /// Mirrors the sealing + header-protection steps of the roundtrip test.
+    fn build_initial_packet(dcid: &[u8], payload: &[u8]) -> Vec<u8> {
+        use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+        use aws_lc_rs::cipher::{AES_128, EncryptingKey, UnboundCipherKey};
+
+        let pn_len = 4usize;
+        let keys = derive_initial_keys(dcid);
+        let pn_value: u64 = 7;
+        let mut pn_bytes = vec![0u8; pn_len];
+        for (i, b) in pn_bytes.iter_mut().enumerate() {
+            *b = ((pn_value >> (8 * (pn_len - 1 - i))) & 0xff) as u8;
+        }
+        let pn_offset = 6 + dcid.len() + 1 + 1 + 2;
+        let total_len = (pn_len + payload.len() + 16) as u64;
+        let mut header: Vec<u8> = vec![0xc0 | ((pn_len - 1) as u8), 0, 0, 0, 1, dcid.len() as u8];
+        header.extend_from_slice(dcid);
+        header.push(0); // scid len
+        header.push(0); // token len varint
+        header.push(0x40 | ((total_len >> 8) as u8));
+        header.push((total_len & 0xff) as u8);
+        assert_eq!(header.len(), pn_offset);
+        header.extend_from_slice(&pn_bytes);
+
+        let mut nonce = keys.iv.clone();
+        for i in 0..pn_len {
+            nonce[12 - pn_len + i] ^= pn_bytes[i];
+        }
+        let aead_nonce = Nonce::try_assume_unique_for_key(&nonce).unwrap();
+        let aad = Aad::from(&header[..pn_offset + pn_len]);
+        let unbound = UnboundKey::new(&AES_128_GCM, &keys.key).unwrap();
+        let sealer = LessSafeKey::new(unbound);
+        let mut ct = payload.to_vec();
+        let tag = sealer
+            .seal_in_place_separate_tag(aead_nonce, aad, &mut ct)
+            .unwrap();
+        let mut packet = header;
+        packet.extend_from_slice(&ct);
+        packet.extend_from_slice(tag.as_ref());
+
+        let mut sample = [0u8; 16];
+        sample.copy_from_slice(&packet[pn_offset + 4..pn_offset + 20]);
+        let hp_key = UnboundCipherKey::new(&AES_128, &keys.hp).unwrap();
+        let hp_enc = EncryptingKey::ecb(hp_key).unwrap();
+        let mut mask_block = sample;
+        hp_enc.encrypt(&mut mask_block).unwrap();
+        packet[0] ^= mask_block[0] & 0x0f;
+        for i in 0..pn_len {
+            packet[pn_offset + i] ^= mask_block[1 + i];
+        }
+        packet
+    }
+
+    /// D-54 helper: one CRYPTO frame (offset 0) carrying a ClientHello
+    /// with the given SNI (same layout as the roundtrip test).
+    fn sni_crypto_frame(sni: &str) -> Vec<u8> {
+        let mut ch = Vec::new();
+        ch.extend_from_slice(&[0x03, 0x03]); // version
+        ch.extend_from_slice(&[0u8; 32]); // random
+        ch.push(0); // session id len
+        ch.extend_from_slice(&[0x00, 0x02, 0x00, 0x2f]); // 1 cipher suite
+        ch.extend_from_slice(&[0x01, 0x00]); // 1 compression
+        let mut sni_payload = vec![0x00]; // host_name
+        sni_payload.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        sni_payload.extend_from_slice(sni.as_bytes());
+        let mut sni_list = Vec::new();
+        sni_list.extend_from_slice(&(sni_payload.len() as u16).to_be_bytes());
+        sni_list.extend_from_slice(&sni_payload);
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0u16.to_be_bytes()); // EXT_SNI
+        exts.extend_from_slice(&(sni_list.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sni_list);
+        ch.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        ch.extend_from_slice(&exts);
+        let mut hs = vec![0x01u8]; // ClientHello
+        hs.extend_from_slice(&(ch.len() as u32).to_be_bytes()[1..]);
+        hs.extend_from_slice(&ch);
+        let mut frame = vec![0x06u8, 0x00]; // CRYPTO, offset 0
+        frame.push(0x40 | ((hs.len() >> 8) as u8));
+        frame.push((hs.len() & 0xff) as u8);
+        frame.extend_from_slice(&hs);
+        frame
+    }
+
+    #[test]
+    fn structural_header_guards() {
+        // D-54: short packet right after the long-header check.
+        assert!(matches!(
+            sniff_quic_initial(&[0xc0, 0, 0, 0, 1]),
+            Err(QuicSniffError::Truncated)
+        ));
+        // Non-V1 version: static decryption impossible → None.
+        let mut pkt = vec![0xc0, 0, 0, 0, 0x0a, 8];
+        pkt.extend_from_slice(&[0u8; 8]);
+        pkt.resize(40, 0);
+        assert_eq!(sniff_quic_initial(&pkt).expect("no panic"), None);
+        // DCID longer than 20 → BadHeader.
+        let mut pkt = vec![0xc0, 0, 0, 0, 1, 21];
+        pkt.extend_from_slice(&[0u8; 21]);
+        pkt.resize(40, 0);
+        assert!(matches!(
+            sniff_quic_initial(&pkt),
+            Err(QuicSniffError::BadHeader)
+        ));
+        // SCID longer than 20 → BadHeader.
+        let mut pkt = vec![0xc0, 0, 0, 0, 1, 0, 21];
+        pkt.resize(40, 0);
+        assert!(matches!(
+            sniff_quic_initial(&pkt),
+            Err(QuicSniffError::BadHeader)
+        ));
+    }
+
+    #[test]
+    fn header_truncation_arms() {
+        // D-54: packet ends exactly after DCID (no SCID byte).
+        let mut pkt = vec![0xc0, 0, 0, 0, 1, 8];
+        pkt.extend_from_slice(&[1u8; 8]);
+        assert!(matches!(
+            sniff_quic_initial(&pkt),
+            Err(QuicSniffError::Truncated)
+        ));
+        // Packet ends exactly after SCID (no token varint).
+        let pkt = vec![0xc0, 0, 0, 0, 1, 0, 0];
+        assert!(matches!(
+            sniff_quic_initial(&pkt),
+            Err(QuicSniffError::Truncated)
+        ));
+        // Packet ends after a zero-length token (no length varint).
+        let pkt = vec![0xc0, 0, 0, 0, 1, 0, 0, 0];
+        assert!(matches!(
+            sniff_quic_initial(&pkt),
+            Err(QuicSniffError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn payload_length_sanity_arm() {
+        // D-54: length field claims less than PN+tag → Truncated at the
+        // payload sanity check (the packet itself passes earlier bounds).
+        let mut pkt = vec![0xc0, 0, 0, 0, 1, 8];
+        pkt.extend_from_slice(&[7u8; 8]); // dcid
+        pkt.push(0); // scid len
+        pkt.push(0); // token len varint
+        pkt.push(0x40);
+        pkt.push(0x04); // length = 4 (< pn_len + 16)
+        pkt.extend_from_slice(&[0u8; 24]); // padding past the bounds
+        assert!(matches!(
+            sniff_quic_initial(&pkt),
+            Err(QuicSniffError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn frame_edge_arms() {
+        let dcid = [9u8; 8];
+        // (a) Out-of-order second CRYPTO frame skipped (offset != hs.len),
+        //     ACK frame stops the scan; the first frame still yields SNI.
+        let mut payload = sni_crypto_frame("skip.test");
+        payload.push(0x06);
+        payload.push(0x05); // offset 5 != hs.len() → skipped
+        payload.push(0x40);
+        payload.push(0x02); // len 2
+        payload.extend_from_slice(&[0xaa, 0xbb]);
+        payload.push(0x02); // ACK → break
+        let pkt = build_initial_packet(&dcid, &payload);
+        let info = sniff_quic_initial(&pkt)
+            .expect("no panic")
+            .expect("recognized");
+        assert_eq!(info.sni.as_deref(), Some("skip.test"));
+
+        // (b) ServerHello-type handshake → Initial still recognized, but
+        //     no SNI (hs[0] != ClientHello).
+        let mut payload = vec![0x06u8, 0x00];
+        payload.push(0x40);
+        payload.push(0x04);
+        payload.extend_from_slice(&[0x02, 0x00, 0x00, 0x01]); // SH type + len
+        let pkt = build_initial_packet(&dcid, &payload);
+        let info = sniff_quic_initial(&pkt)
+            .expect("no panic")
+            .expect("Initial recognized");
+        assert_eq!(info.sni, None, "ServerHello carries no SNI");
+
+        // (c) CRYPTO frame length beyond the payload → best-effort stop,
+        //     no handshake accumulated → Initial recognized, no SNI.
+        let payload = vec![0x06u8, 0x00, 0x40, 0x80]; // len 128 > remaining
+        let pkt = build_initial_packet(&dcid, &payload);
+        let info = sniff_quic_initial(&pkt)
+            .expect("no panic")
+            .expect("Initial recognized");
+        assert_eq!(info.sni, None, "truncated frame yields no SNI");
+    }
 }
