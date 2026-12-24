@@ -114,6 +114,7 @@
 | Aeris-Core, P1 срез D (Hysteria2), [PR #46](https://github.com/geliopat/Aeris-Core/pull/46) | merge `ec94430`, head `cd907af` | **Hysteria2 закрыт (PROTO-02, этап 6, срез D по [D-42](DECISIONS.md))**: крейт `aeris-hysteria2` — полный транспортный стек (QUIC quinn 0.11.12 ALPN h3 + TLS rustls/aws-lc-rs (D-30) + auth h3 `POST https://hysteria/auth` → 233 + обфускация salamander/gecko + CC brutal + сессии TCP/UDP); кодек — точный порт оффициального HyNetworks/hysteria (базлайн `9e09913`, v2.14.1 — закреплён в `upstream/sources.json`; RFC 9000 varint, TCP req/resp `0x401`, UDP фрейминг, паддинги `[Min,Max)` CSPRNG rejection sampling, FragUDPMessage/Defragger); **критический фикс**: h3 0.0.9 трактует дроп ПОСЛЕДНЕГО `SendRequest` как ошибку соединения и убивает QUIC-сессию сразу после auth — клон хранится в `Hysteria2Connection` на всё время жизни соединения; DATAGRAM-РИСК СНЯТ спайком (h3 `enable_datagram` дефолт false → сырые QUIC-датаграммы свободны для UDP Hysteria2). **Оркл-верификация — двойной оркл** (Xray `cb0b20e` `proxy/hysteria` + sing-quic/сторона mihomo, [D-48](DECISIONS.md)): фикстуры 55+41 = 96 векторов (TCP/UDP encode/decode, фрагментация/дефрагментация, edge с вердиктами форков), кросс-форковый паритет закреплён в 14 тестах реплея; документированные расхождения форков (Xray не пишет фрейм-тайп в TCP-запросе; `udp_no_data_after_addr`; `udp_truncated_addr`; квирки `Serialize`/`WriteTCPResponse` — мета фикстур). **Обфускация**: salamander (BLAKE2b-256 KDF, KAT — независимая генерация Python `hashlib.blake2b`) + gecko (5-байтный хедер, чанки [2,8], дефолты 512/1200, потолок 2048, реассембли TTL 8s), двухдескрипторная схема сокета (tokio приём + `try_clone`/WSADuplicateSocketW сырая отправка, `Endpoint::new_with_abstract_socket`, `max_transmit_segments()=1`), конфиг-серфейс `obfs.*` (obfs-пароль ОТДЕЛЕН от auth), валидация fail-closed. **CC**: выбор после auth — дословный порт `core/client/client.go` (RxAuto → UseConfigured; иначе brutal(min(serverRx,maxTx))), `BrutalController` (`quinn::congestion::Controller`: слоты 5×1с, minSampleCount=50, minAckRate=0.8, окно = bps·rtt/ackRate), живая подмена `SwapController`/`SharedCc`, `negotiated_tx()`; пин `quinn-proto =0.11.19` (узел уже в графе через quinn). **Фикс взаимной блокировки brutal** (найден интероп-раундом D-48 против локального Xray): врата quinn `in_flight + segment_size >= window` (строгое `>=`) + floor=MTU → постоянная блокировка на низкортовых путях (`bps·rtt < MTU`); floor = 2·max_datagram_size — идиома quinn; отклонение 8 задокументировано (деградация ограничения при `bps·RTT < 2·MTU` — физический блокер: API `Controller` quinn без хука задержки отправки, требуется пакетный токен-бакет-пейсер; на WAN поведение идентично референсу). **Интероп PASS против реального Xray** v26.12.22 (`cb0b20e`, инбаунд `protocol: "hysteria"` + `version: 2`): **6/6** (auth/TCP-эхо/UDP-мало/фрагментация 3000 B/живой HTTP 931 B/brutal 256 KB без зависания negotiated_tx=262144); server-side отклонение Xray (TCP-ответ OK ДО диспетчеризации → dial-отказ = OK + чистый EOF) закреплено в зонде (`HY2_XRAY_IMPL=1`); обфускация в Xray отсутствует. **Прод-стенд** (D-47/D-37, оффициальный сервер Hysteria v2.14.1 `9e09913` = тег `app/v2.14.1`, MIT): полная матрица **6/6 × 4 конфигурации** (дефолт bbr / brutal maxTx=1MB negotiated_tx=1048576 / reno / ограничение скорости 256 KB за 1.08–1.23 с), обфускация salamander 4/4 + gecko 4/4 + живой HTTP через gecko-туннель 931 B, регрессия без обфускации 5/5, WAN-регрессия после фикса 6/6; инстанс погашен по PID, UFW-порты не тронуты (до релиза). **Браузерный раунд D-35** (харнесс `hy2_tunnel_proxy` untracked, прокси `127.0.0.1:21894`, `select!`-насос + `LocalSet`/`spawn_local`): раунд 1 — DOM example.com через туннель 2378 B маркер «Example Domain» PASS с первой попытки; раунд 2 — ipify `{"ip":"80.87.199.150"}` (выходной IP = IP стенда) PASS с первой попытки. **Спайк ChromeParrot/ECH** (план среза — «по итогам спайка»): проведён при закрытии — оффициальный hysteria имеет ChromeParrot (дефолт ВКЛ — форк `apernet/quic-go`: транспортные параметры, залоченные под значения Chrome + нулевая длина source CID) и ECH; референсы паритета Hysteria2 (Xray `proxy/hysteria`, Mihomo) — не имеют (Xray ChromeParrot — только v1-транспорт, §2 P2); выполнимость в quinn+rustls без физических блокеров (quinn `ConnectionIdGenerator` — прецедент нулевой длины; rustls 0.23.49 клиентский ECH `EchConfig`); wire-совместимость не затронута (оффициальный интеграционный тест: оба режима parrot работают end-to-end) — закреплено как кандидат D-34-мониторинга (PARITY §8). **Зависимости**: ноль новых внешних узлов графа (дифф Cargo.lock — только запись workspace-пакета); новые прямые пины `quinn-proto =0.11.19`, `blake2 =0.10.6`, `digest =0.10.7` (узлы уже в графе) — учёт в DEPENDENCY-POLICY; D-30: `ring` отсутствует в runtime-дереве; `#![forbid(unsafe_code)]`. **Гейты** на `cd907af`: fmt; clippy крейт+workspace `-D warnings`; MSRV 1.89.0 `check --workspace`; `cargo test --workspace --locked` (78 lib + 14 оркл-реплей; повторный прогон на main после мерджа — зелёный); `cargo deny` (advisories/bans/licenses/sources); `check_docs` + тесты инструментов 14/14; CLI-смоук (`Aeris Core 0.1.0`); CI на `cd907af` — зелёный ×4 (windows + dependency-policy, оба события); CI на мердже `ec94430`: dependency-policy ✅, Core CI — в процессе на момент записи. **Ограничения** (задокументированы): интеграция диспетча в `aeris-connect` — отдельная очередь P1 (крейт владеет полным транспортным стеком); отклонение 8 (ограничение скорости при `bps·RTT < 2·MTU` — физический блокер паритета); BBR-профили quic-go — специфика порта, на wire не влияют; обфускация против Xray не тестируется (в Xray отсутствует); харнесс/зонды/конфиги стенда — untracked (D-37). Мерж по решению агента (владелец: «сам решай когда мерджить»). D-29: дельта — добавлен закреплённый базлайн `HyNetworks/hysteria` `9e09913` (v2.14.1) в `sources.json` (wire-авторитет D-26 + живая третья реализация стенда D-47/D-48). **Следующий шаг по D-42 — P1 срез E: TUIC v5** ([D-47](DECISIONS.md): каноничная серверная реализация → ревизия в `sources.json` → лицензия → кодинг). |
 | Aeris-Core, P1 срез E (TUIC v5), [PR #47](https://github.com/geliopat/Aeris-Core/pull/47) | merge `94fcf20`, head `dbbadaa` | **TUIC v5 закрыт (PROTO-02, этап 6, срез E по [D-42](DECISIONS.md))**: крейт `aeris-tuic` — полный транспортный стек (QUIC quinn ALPN h3 + TLS rustls/aws-lc-rs (D-30) + TUIC-фрейминг v5 + сессии TCP/UDP + heartbeat); оркл mihomo `af0c8cd6` (байт-векторы всех типов кадров, реплей в обе стороны 6/6) + кросс-валидация каноничной серверной реализации wind/Itsusinn `de1ae6a4` (v2.5.0) + живой прод-стенд v2.5.0: зонд 11/11 (TCP-эхо, UDP оба режима + фрагментация 3000 B, heartbeat, dissociate, наблюдения отказов) + браузерный раунд 4 запуска (ipleak.net: до 254KB/раунд + PDF-артефакт 440KB); ALPN-наблюдение: конфиг `alpn = []` невалиден для клиентов с ALPN — дефолт `["h3"]`; ноль новых узлов графа. Детали — секция «P1 срез E: TUIC v5 — закрыт» ниже. **Строка добавлена ретроспективно при записи среза F** (пробел консистентности таблицы — детальная секция существовала). |
 | Aeris-Core, P1 срез F (AnyTLS), [PR #48](https://github.com/geliopat/Aeris-Core/pull/48) | merge `33bbe39`, head `6ea8702` | **AnyTLS закрыт (PROTO-02, этап 6, срез F по [D-42](DECISIONS.md))**: крейт `aeris-anytls` — полный транспортный стек (TCP+TLS rustls/aws-lc-rs (D-30) + фрейминг v1/v2 + аутентификация sha256(password) + мультиплексор + пул сессий + UDP через UoT); оркл mihomo `af0c8cd6` (байт-векторы кадров/auth/padding/UoT, реплей в обе стороны 10/10); прод-стенд — референсная реализация anytls-go `fd6167a` (лицензионного гранта нет → строго тест-инфраструктура, [D-47](DECISIONS.md)): зонд 10/10 (включая крупную передачу 3×70000 B — найден и исправлен клиентский баг flush), браузерный раунд авто (эгресс ipify = IP стенда 80.87.199.150 vs хост 88.206.60.51; PDF 459KB/3.5MB через туннель) + ручная реплика владельца (193 CONNECT / 88 DONE, пик пула 101 сессий); ноль новых узлов графа. Детали — секции «P1 срез F: AnyTLS — закрыт» и «D-49: догоняющие ручные браузерные реплики» ниже. |
+| Aeris-Core, P1 срез G (диспетч Hysteria2/TUIC/AnyTLS), [PR #49](https://github.com/geliopat/Aeris-Core/pull/49) | merge `62a3e09`, head `c056037` | **Диспетч Hysteria2/TUIC/AnyTLS в `aeris-connect` закрыт (PROTO-02, этап 6, срез G по [D-42](DECISIONS.md))**: три диспетч-модуля по прецеденту trojan/vmess/ss2022 — `Hysteria2NodeSpec`/`TuicNodeSpec`/`AnytlsNodeSpec` (fail-closed парсинг полей mihomo-yaml; маппинг верифицирован по адаптерам MetaCubeX/mihomo ревизии `af0c8cd6`: `adapter/outbound/{hysteria2,tuic,anytls}.go` + гейты надстроек `ech/shadowtls/restls/jls`: `enable`-гейт против контент-гейта) + connect-функции (DNS-резолв → крейт → маппинг ошибок) + обёртки туннелей (владение: соединение/клиент переживает сессии); общие хелперы `enable_gated`/`content_gated`/`optional_nonempty_str`/`optional_str_array` в lib.rs, `addon_enabled` дедуплицирован из trojan.rs; `ConnectError::{Hysteria2,Tuic,Anytls}`. Отклонения задокументированы в модулях (fail-closed: `tls:false`, неизвестные типы, активные надстройки — `Unsupported`/`InvalidField`; итерация адресов hy2/tuic по Io-ошибкам, anytls — первый адрес, ленивый пул без I/O на connect; tuic `udp-relay-mode` строгий enum; heartbeat-дефолт tuic 10s mihomo вместо крейтового 3s). Три path-рибра aeris-connect → {aeris-hysteria2, aeris-tuic, aeris-anytls} — все члены workspace-графа уже в нём (слияния PR #46/#47/#48), **ноль новых узлов**, Cargo.lock +3 ребра. **Стенд-верификация диспетч-пути** (харнессы untracked, D-37): hy2 (:61104) 48 CONNECT/22 DONE, tuic (:61108) 138/111, anytls (:61107) 427/290 — эхо-раунды байт-в-байт + реальный трафик (curl HTTP 200, 15183 B); UoT-гейт anytls обе ветки PASS (`udp:false`→`Unsupported`, `udp:true`→эхо 1000/1000 B). **Ручная реплика владельца** ([D-49](DECISIONS.md)): все три протокола по очереди через диспетч-харнессы (21894/21895/21896), эгресс ipleak = **IP стенда 80.87.199.150** (хостовый 88.206.60.51 не показан) — **PASS**; WebRTC-блок (45.14.246.79, Финляндия) — выход **личного VPN владельца** (WebRTC/UDP мимо HTTP CONNECT-прокси, вне зоны тестируемого слоя; системный TUN/WFP — отдельная очередь). Гейты: 89/89 `aeris-connect --lib` (35 новых юнит-тестов формы конфига), clippy `--all-targets -D warnings`/fmt/MSRV 1.89.0/`cargo deny`/`cargo check --workspace` — exit 0; CI на `c056037` зелёный (windows ×2 + dependency-policy ×2); мердж `62a3e09` (merge-метод, `expectedHeadSha` сверен). Детали — секция «P1 срез G: диспетч Hysteria2/TUIC/AnyTLS — закрыт» ниже. |
 
 Остальные строки статуса требований без изменений; см. исторический снимок 2026-11-27 ниже.
 
@@ -1545,4 +1546,101 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Следующий шаг по D-42** — интеграция диспетча Hysteria2/TUIC/AnyTLS
   в `aeris-connect` (отдельная очередь P1), затем P2 (WebSocket/
   HTTPUpgrade/gRPC/h2/KCP), затем P3 → пост-аудит [D-46](DECISIONS.md).
+
+## Срез 2026-12-24 (P1 срез G: диспетч Hysteria2/TUIC/AnyTLS — закрыт)
+
+- **aeris-connect (диспетч-модули, PROTO-02/этап 6, [D-42](DECISIONS.md))**:
+  архитектурное решение — три диспетч-модуля по прецеденту
+  trojan/vmess/ss2022: `XxxNodeSpec::from_proxy_json` (fail-closed парсинг
+  полей mihomo-yaml) + `connect_xxx` (DNS-резолв → крейт → маппинг ошибок)
+  + обёртки туннелей (владение: соединение/клиент переживает сессии).
+  Type-роутер рантайма — `aeris-core` (отдельная очередь); выбор
+  спецификации на вызывающей стороне. TLS-конфиг — за вызывающей
+  стороной (`Arc<rustls::ClientConfig>`); диспетч не делает TLS-апгрейд
+  сам для hy2/tuic/anytls (крейт владеет полным стеком).
+- **Маппинг полей** верифицирован по адаптерам MetaCubeX/mihomo запиненной
+  ревизии `af0c8cd6` (`adapter/outbound/{hysteria2,tuic,anytls}.go`; гейты
+  надстроек `ech/shadowtls/restls/jls.go`): `ECHOptions`/`Hysteria2RealmOption`
+  — ключ `enable`; `ShadowTLSOptions`/`RestlsOptions`/`JLSOptions` —
+  контент-гейты `Parse()`; у trojan `ss-opts` — ключ `enabled` (иное —
+  кандидат на отдельный фап-фикс, не трогали в этом PR). Общие хелперы в
+  lib.rs: `enable_gated`, `content_gated`, `optional_nonempty_str`,
+  `optional_str_array`; `addon_enabled` перенесён из trojan.rs (дедупликация;
+  поведение среза B не меняется).
+- **hysteria2.rs**: `password`/`sni`/`obfs` (salamander|gecko + размеры
+  gecko)/`handshake-timeout`; итерация адресов по Io-ошибкам (протокольные
+  авторитетны); отклонены up/down (паритет StringToBps — очередь),
+  ports/hop-interval, realm-opts/ech-opts (гейт enable), cwnd/bbr-profile,
+  udp-mtu, quic-go окна, tls:false; ALPN форсится крейтом (h3) —
+  задокументировано; `connect` принимает `&mut dyn Rng` (`OsRng`) —
+  !Send-будущее задокументировано.
+- **tuic.rs**: `uuid` (канонический 8-4-4-4-12, валидация `wire::parse_uuid`
+  на парсинге до DNS)/`password`/`sni`/`ip` (dial-override)/`udp-relay-mode`
+  (строгий enum — отклонение от молчаливого фолбэка mihomo, vmess
+  xudp-прецедент)/`alpn` (пустой массив = present)/`heartbeat-interval` (мс;
+  дефолт mihomo 10s вместо крейтового 3s — паритет); итерация по Io; auth
+  fire-and-forget (mihomo-семантика — connect-time ошибки только
+  транспортные); отклонены token (TUIC v4), fast-open/reduce-rtt/
+  disable-sni/udp-over-stream/disable-mtu-discovery, CC/quic-go тюнинг,
+  ech-opts; request-timeout инертен в v5 (задокументировано).
+- **anytls.rs**: `password`/`sni`/`udp` (реальный mihomo-флаг — гейт
+  UoT-ассоциаций, формулировка vmess «UDP association requires udp: true»)/
+  `client-metadata`/`idle-session-*`/`min-idle-session`/`disable-reuse`/
+  `alpn`; пул-интервалы точечно (дефолты крейта, нормализация ≤5s→30s
+  внутри connect — паритет mihomo); первый адрес (крейт привязан к одному
+  `server_addr`: ленивый пул без I/O на connect — итерация невозможна без
+  пробы, отклонение задокументировано); отклонены shadow-tls/restls/jls
+  (контент-гейты), ech (enable-гейт), tls:false.
+- **Статические пути ошибок**: `ConnectError` требует `&'static str` —
+  `reject_unsupported` на трёхкомпонентных кортежах (key, message,
+  type_path); крейтовые ошибки несут статичный detail + не-секретный
+  peer-контекст; секреты (пароли hy2 auth/obfs, tuic uuid+password, anytls
+  password) редуцированы в Debug спеков (AGENTS §2); в диагностиках —
+  только пути полей.
+- **Зависимости** (DEPENDENCY-POLICY): три path-рибра aeris-connect →
+  {aeris-hysteria2, aeris-tuic, aeris-anytls}; все три — существующие
+  члены workspace-графа (слияния PR #46/#47/#48) — **ноль новых узлов**,
+  Cargo.lock +3 ребра; `cargo deny` (advisories/bans/licenses/sources)
+  зелёный; D-30: `ring` отсутствует в runtime-дереве.
+- **Гейты** (на `c056037`): 89/89 `cargo test -p aeris-connect --lib`
+  (35 новых юнит-тестов формы конфига: минимальные карты, обязательные
+  поля, строгие типы, отклонения Unsupported/Missing/InvalidField,
+  redacted Debug, формы целевых адресов IPv4/IPv6-скобки/домен, сборка
+  опций крейта); `cargo fmt --check`; `cargo clippy --all-targets
+  -D warnings`; MSRV 1.89.0 `check --all-targets`; `cargo check
+  --workspace --all-targets`; CI на `c056037`: windows ×2 +
+  dependency-policy ×2 — pass; мердж `62a3e09` (PR #49, merge-метод,
+  `expectedHeadSha` сверен). D-29: дельта пининга нет (mihomo `af0c8cd6`
+  — закреплённый базлайн).
+- **Стенд-верификация диспетч-пути** (D-47/D-37, харнессы untracked):
+  инстансы подняты на mw — hy2 (оффициальный сервер v2.14.1, :61104/udp),
+  tuic (каноничная реализация Itsusinn/tuic v2.5.0, :61108/udp,
+  `/root/tuic-config.toml` alpn h3), anytls (референсная реализация
+  anytls-go, :61107/tcp); харнесс-туннели **через диспетч-API** (порты
+  21894/21895/21896). Эхо-раунды (байт-в-байт, драйвер CONNECT): hy2
+  20/20, tuic 20/20, anytls 20/20; реальный трафик — curl HTTP 200
+  (15183 B) через каждый протокол. **UoT-гейт anytls** обе ветки:
+  `udp:false`→`Unsupported("UDP association requires udp: true")`
+  (паритет mihomo ResolveUDP), `udp:true`→UoT-эхо 1000/1000 B. Полный
+  раунд (браузер): hy2 48 CONNECT/22 DONE, tuic 138/111, anytls 427/290 —
+  ошибки только средовые (IPv6-дозвон стенда `cannot assign requested
+  address`, один io-таймаут hy2); tuic-«ошибки» первого прогона —
+  устаревший след до починки ALPN-конфига сервера (не код диспетча).
+- **Ручная реплика владельца** ([D-49](DECISIONS.md)): все три протокола
+  по очереди через диспетч-харнессы; ipleak.net основной блок — эгресс
+  **80.87.199.150 (стенд)**, хостовый 88.206.60.51 не показан — **PASS**.
+  WebRTC-блок 45.14.246.79 (Финляндия) — выход **личного VPN владельца**
+  (активен параллельно): WebRTC/UDP не проходит через HTTP CONNECT-прокси
+  → вне зоны тестируемого слоя; защита WebRTC/DNS — системный TUN/WFP
+  (отдельная очередь). IPv6-тест «not reachable» — известный паттерн
+  среды (нет IPv6-маршрута), не отказ туннеля.
+- **Ограничения среза** (задокументированы, не блокеры): hy2 `up`/`down` —
+  паритет StringToBps требует отдельной оркл-проверки юнит-конвенций
+  (сейчас явный отказ, не тихий downgrade); anytls итерация адресов
+  невозможна (ленивый пул) — первый адрес; харнесс/зонды/конфиги стенда —
+  untracked (D-37); UFW-порты не удалялись (до релиза); инстансы
+  hy2/tuic/anytls погашены по PID после раунда (эхо-серверы 61105/61106
+  и ss2022 xray :61102 живы).
+- **Следующий шаг по D-42** — P2 (WebSocket/HTTPUpgrade/gRPC/h2/KCP),
+  затем P3 → пост-аудит [D-46](DECISIONS.md).
 

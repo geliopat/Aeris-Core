@@ -145,3 +145,27 @@ workspace-локе, в прод-зависимости не добавляютс
 соблюдён: `ring` в runtime-дереве крейта отсутствует; MSRV 1.89
 совместимость подтверждена `cargo +1.89.0 check --workspace --all-targets
 --locked`.
+
+## Учёт рёбер графа — `aeris-connect` диспетч Hysteria2/TUIC/AnyTLS (PROTO-02, этап 6, P1 срез G)
+
+Срез G не добавил ни нового узла, ни новой внешней зависимости: три
+диспетч-модуля (`hysteria2.rs`/`tuic.rs`/`anytls.rs`) подключают
+существующие члены workspace как path-зависимости (сверено `git diff
+693bd85..c056037 -- Cargo.lock`: в записи `aeris-connect` добавлены
+только три ребра `aeris-anytls`/`aeris-hysteria2`/`aeris-tuic`, +3
+строки; `cargo deny check` — exit 0, advisories/bans/licenses/sources
+ok). Все три целевых крейта уже были в lock-графе (слияния PR #46/
+#47/#48 — срезы D/E/F), поэтому **ноль новых узлов графа**; транзитивные
+зависимости (quinn/rustls-форк D-30/aws-lc-rs/sha2/md5/tokio/h3-quinn —
+те же залоченные пины `=`) не менялись.
+
+| Ребро (path, `=0.1.0`) | Целевой крейт | Член графа до среза |
+| --- | --- | --- |
+| `aeris-connect → aeris-hysteria2` | Hysteria2-стек | срез D (PR #46, merge `ec94430`) |
+| `aeris-connect → aeris-tuic` | TUIC v5-стек | срез E (PR #47, merge `94fcf20`) |
+| `aeris-connect → aeris-anytls` | AnyTLS-стек | срез F (PR #48, merge `33bbe39`) |
+
+Dev-пины (`serde`/`serde_json` — те же залоченные пины, что в срезах
+A–F) в прод-зависимости не добавляются. Инвариант D-30 соблюдён: `ring`
+в runtime-дереве `aeris-connect` отсутствует; MSRV 1.89 подтверждён
+`cargo +1.89.0 check -p aeris-connect --all-targets`.
