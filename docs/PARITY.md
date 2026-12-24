@@ -49,8 +49,9 @@
 | XHTTP + REALITY (stream-one) | ✅ (только TCP-ветка, `hub.go:554-563`) | ✅ | ✅ **интероп PASS 23.12** (`aeris-connect/tests/xhttp_reality_interop.rs` против реального Xray `cb0b20e`: живой HMAC + Chromium h2 через адаптер `RealityStream`); h3 — структурно не поддержан эталоном (`hub.go:485-539` без reality-обёртки), fail-closed `Unsupported` | P0 закрыт |
 | XHTTP + REALITY (stream-up) | ✅ (GET+POST пары по sessionId на пути, `hub.go:158-209`) | ✅ | ✅ **интероп PASS 23.12** (`xhttp_reality_streamup_interop.rs`: две REALITY-соединения, даунлинк `[00,00]`+байт-в-байт эхо; контракт сырого даунлинка — паритет с `connect_xhttp_reality`) | P0 закрыт |
 | XHTTP + REALITY (packet-up) | ✅ | ✅ | ✅ **интероп PASS 23.12** (`xhttp_reality_packetup_interop.rs`: GET+POST(seq=0) пары по `path/{sessionId}/{seq}`, даунлинк `[00,00]`+байт-в-байт эхо — тот же контракт заголовка, что у stream-up); явный `mode: packet-up` (эталон авто-резолвит только в stream-one) | P0 закрыт |
-| WebSocket | ✅ websocket | ✅ ws-opts | ❌ | паритет: нужен (частый в конфигах Mihomo) |
-| HTTPUpgrade | ✅ httpupgrade | ✅ (v2ray-http-upgrade поверх WS) | ❌ | паритет |
+| WebSocket | ✅ websocket | ✅ ws-opts | ✅ срез P2-H (PR #50, merge `04f43ca`): крейт `aeris-websocket` — RFC 6455 clean-room, побайтовый паритет хендшейка с Go 1.27.1, `MAX_FRAME_LEN` 16 MiB, duplex-стрим; интероп 5/5 против реального Xray + стенд-раунд + браузерная реплика | паритет закрыт |
+| HTTPUpgrade | ✅ httpupgrade | ✅ (v2ray-http-upgrade поверх WS) | ✅ срез P2-H (PR #50): флаг `v2ray-http-upgrade` в ws-opts; интероп против реального Xray (инбаунд читает `httpupgradeSettings`) | паритет закрыт |
+| HTTP (plain) | ❌ (удалён в Xray 26 → XHTTP stream-one) | ✅ http-opts | ✅ срез P2-H (PR #50): `plain_http.rs` — побайтовый паритет первого запроса с оркл `metacubex/http`; mock-сервер + оракл-векторы; trojan `network: http` → fail-closed отказ | паритет закрыт (решение владельца — вариант «а») |
 | gRPC | ✅ grpc | ✅ grpc-opts | ❌ | паритет |
 | HTTP/2 (h2-транспорт) | ✅ | ✅ h2-opts | 🟡 (как транспорт XHTTP ✅; как самостоятельный транспорт VLESS ❌) | паритет: `network: h2` вне XHTTP |
 | KCP / mKCP | ✅ kcp | ✅ mkcp/kcptun | ❌ | паритет (низкий приоритет — DPI-чувствительный транспорт) |
@@ -156,10 +157,15 @@ VMess/Trojan/VLESS/Hysteria2/TUIC/AnyTLS — выполнены владельц
 (Hysteria2/TUIC/AnyTLS — также через диспетч-путь среза G);
 SS2022 — раунд на стенде физически заблокирован (интермиттентная
 фильтрация пути; диагностика и локальный контрольный раунд на loopback —
-STATUS); ретрай с другой сети — опция владельца.
+STATUS); решение владельца 2026-12-24: ретрай с другой сети не
+нужен — инстанс :61102 погашен, раунд закрыт как невыполнимый на
+стенде (UFW не тронут).
 
-**P2 (паритет транспортов Mihomo-конфигов):** WebSocket, HTTPUpgrade, gRPC,
-самостоятельный `network: h2`; затем KCP/mKCP (низкий приоритет).
+**P2 (паритет транспортов Mihomo-конфигов):** закрыт срез H —
+WebSocket, HTTPUpgrade, plain `network: http` (PR #50 — крейт
+`aeris-websocket`, интероп против реального Xray + стенд + браузерная
+реплика); остаток: gRPC (P2-I), самостоятельный `network: h2` (P2-J),
+затем KCP/mKCP (P2-K, низкий приоритет).
 
 **P3 (этапы 7–11 по ROADMAP):** DNS-рантайм, маршрутизация/группы, TUN, DPI.
 
@@ -195,7 +201,8 @@ P1→P2→P3 после аудита.
 
 Каждая строка матрицы с этапом 1–8 теперь либо ✅ закрыта (доказательства
 9.1), либо явно закреплена: **P1** — PROTO-02 + остаток WG/AWG (D-42);
-**P2** — WebSocket/HTTPUpgrade/gRPC/`network: h2`, затем KCP/mKCP;
+**P2** — gRPC/`network: h2` (P2-I/P2-J), затем KCP/mKCP (P2-K);
+WebSocket/HTTPUpgrade/plain HTTP закрыты срезом H (PR #50);
 **P3** — DNS-остаток этапа 7 (system/dhcp/rcode, redir-host,
 use-system-hosts/lan, DNSSEC-цепочка до корня), рантайм-применение
 маршрутизации/групп/провайдеров/гео (этап 11, D-45), TUN (этап 9),

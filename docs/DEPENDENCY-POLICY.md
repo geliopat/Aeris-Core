@@ -169,3 +169,28 @@ Dev-пины (`serde`/`serde_json` — те же залоченные пины, 
 A–F) в прод-зависимости не добавляются. Инвариант D-30 соблюдён: `ring`
 в runtime-дереве `aeris-connect` отсутствует; MSRV 1.89 подтверждён
 `cargo +1.89.0 check -p aeris-connect --all-targets`.
+
+## Учёт новых узлов графа — `aeris-websocket` (PROTO-02, P2 срез H)
+
+Крейт `aeris-websocket` (RFC 6455 WebSocket-транспорт, чистая комната
+по D-26) не добавил в lock-граф ни одного нового внешнего узла
+(сверено `git diff main...p2-transport-slice-h -- Cargo.lock`:
+добавлены запись workspace-пакета `aeris-websocket` и одно ребро
+`aeris-connect → aeris-websocket`; `cargo deny check` — exit 0,
+advisories/bans/licenses/sources ok). CSPRNG/SHA-1 — через aws-lc-rs
+(D-30, уже в графе через форк rustls); base64 — через aeris-config/
+aeris-xhttp. Все прямые пины крейта зафиксированы `=`; новых
+upstream-источников (git/локальные патчи) нет:
+
+| Пин (прямой) | Upstream | Лицензия | Присутствие в графе до среза |
+| --- | --- | --- | --- |
+| `tokio =1.54.1` (фича io-util) | [tokio-rs](https://github.com/tokio-rs) | MIT | базовые библиотеки графа |
+| `base64 =0.23.1` | [marshallpierce/rust-base64](https://github.com/marshallpierce/rust-base64) | MIT OR Apache-2.0 | `aeris-config` / `aeris-xhttp` (PR #27) |
+| `aws-lc-rs =1.20.0` | [aws-lc/aws-lc-rs](https://github.com/aws-lc/aws-lc-rs) | ISC AND (Apache-2.0 OR ISC) | форк rustls (D-30) |
+
+Dev-пины (`serde =1.0.230`, `serde_json =1.0.157` —
+MIT OR Apache-2.0) — те же залоченные пины, что в срезах A–G (уже в
+workspace-локе, в прод-зависимости не добавляются). Инвариант D-30
+соблюдён: `ring` в runtime-дереве крейта отсутствует; MSRV 1.89
+совместимость подтверждена `cargo +1.89.0 check --workspace
+--all-targets --locked` (exit 0, 2026-12-24, мердж `04f43ca`).

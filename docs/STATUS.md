@@ -115,6 +115,7 @@
 | Aeris-Core, P1 срез E (TUIC v5), [PR #47](https://github.com/geliopat/Aeris-Core/pull/47) | merge `94fcf20`, head `dbbadaa` | **TUIC v5 закрыт (PROTO-02, этап 6, срез E по [D-42](DECISIONS.md))**: крейт `aeris-tuic` — полный транспортный стек (QUIC quinn ALPN h3 + TLS rustls/aws-lc-rs (D-30) + TUIC-фрейминг v5 + сессии TCP/UDP + heartbeat); оркл mihomo `af0c8cd6` (байт-векторы всех типов кадров, реплей в обе стороны 6/6) + кросс-валидация каноничной серверной реализации wind/Itsusinn `de1ae6a4` (v2.5.0) + живой прод-стенд v2.5.0: зонд 11/11 (TCP-эхо, UDP оба режима + фрагментация 3000 B, heartbeat, dissociate, наблюдения отказов) + браузерный раунд 4 запуска (ipleak.net: до 254KB/раунд + PDF-артефакт 440KB); ALPN-наблюдение: конфиг `alpn = []` невалиден для клиентов с ALPN — дефолт `["h3"]`; ноль новых узлов графа. Детали — секция «P1 срез E: TUIC v5 — закрыт» ниже. **Строка добавлена ретроспективно при записи среза F** (пробел консистентности таблицы — детальная секция существовала). |
 | Aeris-Core, P1 срез F (AnyTLS), [PR #48](https://github.com/geliopat/Aeris-Core/pull/48) | merge `33bbe39`, head `6ea8702` | **AnyTLS закрыт (PROTO-02, этап 6, срез F по [D-42](DECISIONS.md))**: крейт `aeris-anytls` — полный транспортный стек (TCP+TLS rustls/aws-lc-rs (D-30) + фрейминг v1/v2 + аутентификация sha256(password) + мультиплексор + пул сессий + UDP через UoT); оркл mihomo `af0c8cd6` (байт-векторы кадров/auth/padding/UoT, реплей в обе стороны 10/10); прод-стенд — референсная реализация anytls-go `fd6167a` (лицензионного гранта нет → строго тест-инфраструктура, [D-47](DECISIONS.md)): зонд 10/10 (включая крупную передачу 3×70000 B — найден и исправлен клиентский баг flush), браузерный раунд авто (эгресс ipify = IP стенда 80.87.199.150 vs хост 88.206.60.51; PDF 459KB/3.5MB через туннель) + ручная реплика владельца (193 CONNECT / 88 DONE, пик пула 101 сессий); ноль новых узлов графа. Детали — секции «P1 срез F: AnyTLS — закрыт» и «D-49: догоняющие ручные браузерные реплики» ниже. |
 | Aeris-Core, P1 срез G (диспетч Hysteria2/TUIC/AnyTLS), [PR #49](https://github.com/geliopat/Aeris-Core/pull/49) | merge `62a3e09`, head `c056037` | **Диспетч Hysteria2/TUIC/AnyTLS в `aeris-connect` закрыт (PROTO-02, этап 6, срез G по [D-42](DECISIONS.md))**: три диспетч-модуля по прецеденту trojan/vmess/ss2022 — `Hysteria2NodeSpec`/`TuicNodeSpec`/`AnytlsNodeSpec` (fail-closed парсинг полей mihomo-yaml; маппинг верифицирован по адаптерам MetaCubeX/mihomo ревизии `af0c8cd6`: `adapter/outbound/{hysteria2,tuic,anytls}.go` + гейты надстроек `ech/shadowtls/restls/jls`: `enable`-гейт против контент-гейта) + connect-функции (DNS-резолв → крейт → маппинг ошибок) + обёртки туннелей (владение: соединение/клиент переживает сессии); общие хелперы `enable_gated`/`content_gated`/`optional_nonempty_str`/`optional_str_array` в lib.rs, `addon_enabled` дедуплицирован из trojan.rs; `ConnectError::{Hysteria2,Tuic,Anytls}`. Отклонения задокументированы в модулях (fail-closed: `tls:false`, неизвестные типы, активные надстройки — `Unsupported`/`InvalidField`; итерация адресов hy2/tuic по Io-ошибкам, anytls — первый адрес, ленивый пул без I/O на connect; tuic `udp-relay-mode` строгий enum; heartbeat-дефолт tuic 10s mihomo вместо крейтового 3s). Три path-рибра aeris-connect → {aeris-hysteria2, aeris-tuic, aeris-anytls} — все члены workspace-графа уже в нём (слияния PR #46/#47/#48), **ноль новых узлов**, Cargo.lock +3 ребра. **Стенд-верификация диспетч-пути** (харнессы untracked, D-37): hy2 (:61104) 48 CONNECT/22 DONE, tuic (:61108) 138/111, anytls (:61107) 427/290 — эхо-раунды байт-в-байт + реальный трафик (curl HTTP 200, 15183 B); UoT-гейт anytls обе ветки PASS (`udp:false`→`Unsupported`, `udp:true`→эхо 1000/1000 B). **Ручная реплика владельца** ([D-49](DECISIONS.md)): все три протокола по очереди через диспетч-харнессы (21894/21895/21896), эгресс ipleak = **IP стенда 80.87.199.150** (хостовый 88.206.60.51 не показан) — **PASS**; WebRTC-блок (45.14.246.79, Финляндия) — выход **личного VPN владельца** (WebRTC/UDP мимо HTTP CONNECT-прокси, вне зоны тестируемого слоя; системный TUN/WFP — отдельная очередь). Гейты: 89/89 `aeris-connect --lib` (35 новых юнит-тестов формы конфига), clippy `--all-targets -D warnings`/fmt/MSRV 1.89.0/`cargo deny`/`cargo check --workspace` — exit 0; CI на `c056037` зелёный (windows ×2 + dependency-policy ×2); мердж `62a3e09` (merge-метод, `expectedHeadSha` сверен). Детали — секция «P1 срез G: диспетч Hysteria2/TUIC/AnyTLS — закрыт» ниже. |
+| Aeris-Core, P2 срез H (WebSocket/HTTPUpgrade/plain-HTTP), [PR #50](https://github.com/geliopat/Aeris-Core/pull/50) | merge `04f43ca`, head `a72ed39` | **P2 срез H закрыт (паритет транспортов Mihomo-конфигов, [D-42](DECISIONS.md))**: крейт `aeris-websocket` — RFC 6455 clean-room (API `upgrade<S>` → `Upgraded<S>` WebSocket/Raw; побайтовый паритет хендшейка с Go 1.27.1: дефолтный UA, порядок слотов, канониклизация, проводные имена `Sec-Websocket-Key`/`Sec-Websocket-Version`, строгая валидация; фрейминг с маскировкой CSPRNG aws-lc-rs, `MAX_FRAME_LEN` 16 MiB, close-handshake; 32 теста); фикс `RawStream` (внутреннее чтение ограничено `buf.remaining()` — паника `put_slice` при пир-данных больше ёмкости вызывающего; 3 регрессии); `aeris-config` — schema-only валидация `ws-opts`/`http-opts`; интеграция `aeris-connect`/`aeris-vless` (12 файлов +2022/−220) — `NodeNetwork::{Ws, Http}` + `dial_transport` → `TransportStream` + единый транспортный хаб `connect_node`/`connect_vmess`/`connect_trojan`; ALPN-матрица (vless/vmess ws → `["http/1.1"]`; trojan ws → нодный `alpn ?? ["http/1.1"]`; http → нодный `alpn`); SNI/Host-семантика оркл-подтверждена; `plain_http.rs` — паритет Mihomo `StreamHTTPConn` (первый Write = полный запрос, оркл `metacubex/http`; ленивое чтение ответа); fail-closed решения по mihomo-курёзностям (trojan `network: http` → `Unsupported`; reality+ws/http → `Unsupported`). **Интероп 5/5 PASS** против реального Xray v26.12.22 (`cb0b20e`): vless/vmess/trojan+ws, vless+httpupgrade (реальный Xray) + vless+plain http (инлайн mock; legacy http транспорт УДАЛЁН из Xray 26 → мигрирован в XHTTP stream-one — эмпирически проверено; серверная точность формата покрыта оракл-векторами); находка: httpupgrade-инбаунд Xray читает `httpupgradeSettings` (не `wsSettings`). **Стенд-верификация (mw, 24.12)**: wshttp-инстанс :61110–61113 + UFW-правило `aeris-interop-stand-wshttp`; авто-раунд 4/4 PASS (эхо 127.0.0.1:61105; стенд-кейс: Xray 26 `defaultBlockPrivateRule` блокировал loopback → `firewall: allow 127.0.0.1` в конфиг инстанса); браузерный раунд (D-49, владелец) — все 4 режима через ipleak.net: эгресс = IP стенда 80.87.199.150, DNS = 80.87.199.150, IPv6 не обнаружен (известный паттерн); **227 CONNECT / 135 DONE / 0 ошибок**; `ipleak.net:443` c2s=2833B/s2c=12152B, DNS-зонды ~2.7KB/~7KB; пул отпечатков активен. Харнесс: профиль 4q в `run-xray-interop.ps1` (`--test-threads=1`, прецедент `a951613`); полный харнесс — 17/17 профилей exit 0. **Зависимости**: ноль новых внешних узлов графа (Cargo.lock: запись workspace-пакета + ребро `aeris-connect → aeris-websocket`); пины tokio/base64/aws-lc-rs — в графе до среза; D-30: `ring` отсутствует в runtime-дереве; `#![forbid(unsafe_code)]`. **Гейты**: `cargo test --workspace` ok (aeris-websocket 32, aeris-connect 104 + 5 интероп); clippy/fmt/cargo-deny — exit 0; CI на `a72ed39` зелёный (windows ×2 + dependency-policy ×2). **Решение владельца 24.12 по SS2022**: ретрай с другой сети не нужен — инстанс :61102 погашен, раунд закрыт как невыполнимый на стенде. Детали — секция «P2 срез H: WebSocket/HTTPUpgrade/plain-HTTP — закрыт» ниже. Мерж по решению агента (владелец: «сам решай когда мерджить»). D-29: дельты нет (mihomo `af0c8cd6`, xray `cb0b20e` — закреплённые базлайны). **Следующий шаг по D-42 — P2 срез I: gRPC**. |
 
 Остальные строки статуса требований без изменений; см. исторический снимок 2026-11-27 ниже.
 
@@ -1517,8 +1518,8 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   6× `s2c=0B` — все `ipv6.ipleak.net` 60–86мс (известный IPv6-паттерн);
   ошибки xray — только закрытия на стороне целей. Вывод: клиентский код
   и протокол исправны, проблема — в сетевом пути. Инстанс стенда ss2022
-  оставлен на :61102 — опция владельца для ретрая с другой сети
-  (хотспот).
+  :61102 погашен 2026-12-24 по решению владельца («ретрай с другой сети
+  не нужен») — раунд закрыт как невыполнимый на стенде; UFW не тронут.
 - **Hysteria2 (срез D)**: стенд оффициальный сервер v2.14.1 (:61104/udp,
   password-auth, self-signed сертификат — хэш сверен с локальной
   копией), харнесс `hy2_tunnel_proxy` порт 21894: **127 CONNECT**;
@@ -1541,7 +1542,8 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   `p1-anytls-slice-f` (локальная и удалённая) удалена после мерджа.
 - **Итог D-49**: ручные реплики выполнены для VMess, Hysteria2, TUIC
   (владелец подтвердил «работает»); SS2022 — документированный
-  физический блокер раунда на стенде + локальный контрольный PASS;
+  физический блокер раунда на стенде + локальный контрольный PASS
+  (ретрай закрыт решением владельца 24.12 — инстанс погашен);
   Trojan/VLESS/AnyTLS — ручные реплики имелись ранее.
 - **Следующий шаг по D-42** — интеграция диспетча Hysteria2/TUIC/AnyTLS
   в `aeris-connect` (отдельная очередь P1), затем P2 (WebSocket/
@@ -1640,7 +1642,119 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   невозможна (ленивый пул) — первый адрес; харнесс/зонды/конфиги стенда —
   untracked (D-37); UFW-порты не удалялись (до релиза); инстансы
   hy2/tuic/anytls погашены по PID после раунда (эхо-серверы 61105/61106
-  и ss2022 xray :61102 живы).
-- **Следующий шаг по D-42** — P2 (WebSocket/HTTPUpgrade/gRPC/h2/KCP),
-  затем P3 → пост-аудит [D-46](DECISIONS.md).
+  живы; ss2022 xray :61102 погашен 24.12 по решению владельца —
+  см. секцию среза H).
+- **Следующий шаг по D-42** — P2 срез H (закрыт — см. секцию ниже),
+  затем P2-I (gRPC), P2-J (`network: h2`), P2-K (KCP/mKCP), затем P3 →
+  пост-аудит [D-46](DECISIONS.md).
+
+## Срез 2026-12-24 (P2 срез H: WebSocket/HTTPUpgrade/plain-HTTP — закрыт)
+
+- **aeris-websocket (крейт, PROTO-02, P2 срез H, [D-42](DECISIONS.md))**:
+  RFC 6455, чистая комната (D-26). API `upgrade<S>(stream, opts) ->
+  Upgraded<S>` (enum `WebSocket`/`Raw`); `MAX_FRAME_LEN = 16 MiB`;
+  `max_early_data > 0` → `Error::EarlyDataUnsupported` (0-RTT рантайм
+  не заявлен — fail-closed). Хендшейк — побайтовый паритет с Go 1.27.1
+  (оркл): дефолтный UA, порядок слотов заголовков, канониклизация,
+  проводные имена `Sec-Websocket-Key`/`Sec-Websocket-Version`, строгая
+  валидация ответа (101 + Accept). Фрейминг: маскировка CSPRNG
+  (aws-lc-rs, D-30), контроль длины, close-handshake; duplex-стрим
+  `Upgraded`. 32 теста (векторы + регрессии).
+- **Фикс `RawStream`** (`5c2b990`): внутреннее чтение ограничено
+  `buf.remaining()` — паника `put_slice` при пир-данных больше ёмкости
+  вызывающего буфера; нулевая ёмкость — валидный холостой read;
+  3 регрессии. WsStream не затронут.
+- **aeris-config** (`6635a64`): schema-only валидация формы `ws-opts`/
+  `http-opts` (ключи/типы; опции инертны при чужой сети — mihomo
+  курёзность).
+- **Интеграция `aeris-connect`/`aeris-vless`** (`1c63f1f`, 12 файлов
+  +2022/−220): `NodeNetwork::{Ws, Http}`; `dial_transport` →
+  `TransportStream` enum (`Tcp`/`Ws`/`Raw`/`Http`); единый
+  транспортный хаб для `connect_node`/`connect_vmess`/`connect_trojan`.
+  ALPN-матрица: vless/vmess ws → `["http/1.1"]` хардкод; trojan ws →
+  нодный `alpn ?? ["http/1.1"]`; http → нодный `alpn` (None → без
+  изменений); tcp/xhttp — без изменений. SNI/Host-семантика
+  (оркл-подтверждена): vless/vmess ws → TLS SNI = servername ?? кастомный
+  Host ?? хост узла; trojan ws → SNI = sni ?? хост узла; WS Host
+  дефолт = хост узла (vless/vmess) / sni ?? хост (trojan).
+- **`plain_http.rs`** — `PlainHttpStream` (паритет Mihomo `StreamHTTPConn`):
+  первый Write = полный запрос (порядок слотов — оркл `metacubex/http`
+  `Request.Write`); пустое первое тело → без Content-Length; ленивое
+  чтение ответа; канониклизация ключей; путь wire-чистый (ведущий `/`,
+  `?` как есть).
+- **Fail-closed решения по mihomo-курёзностям**: trojan `network: http` →
+  `Unsupported` (отклонение на разборе); reality+ws/http → `Unsupported`
+  в `from_proxy_json`; ws-opts/http-opts при чужой сети инертны.
+- **Интероп** (`1259273`, `tests/ws_http_interop.rs`, 725 строк) — 5/5
+  PASS против реального Xray v26.12.22 (пин-базлайн `cb0b20e`,
+  `AERIS_XRAY_BIN`; без него детерминированный SKIPPED в CI):
+  vless+ws, vmess+ws, trojan+ws, vless+httpupgrade (реальный Xray —
+  полный путь NodeSpec → dial_transport (SNI/ALPN/WS-апгрейд) →
+  протокол → freedom → эхо побайтово) + vless+plain http (инлайн mock:
+  побайтовый паритет первого запроса — start-line → Host → UA →
+  Content-Length → CRLF → тело; минимальный VLESS-разбор; HTTP-заголовок
+  + VLESS-ответ; сырой echo с carry). Legacy http транспорт УДАЛЁН из
+  Xray 26 (мигрирован в XHTTP stream-one — эмпирически проверено) →
+  серверная точность формата plain http покрыта оракл-векторами
+  юнит-тестов `plain_http`/`aeris-websocket`. Находка: Xray
+  httpupgrade-инбаунд читает настройки из ключа `httpupgradeSettings`
+  (не `wsSettings`) — `infra/conf/transport_internet.go` @ `cb0b20e`;
+  при `wsSettings` конфиг пустой → путь «/» → «bad path» → close без
+  ответа.
+- **Стенд-верификация (mw, 2026-12-24)**: новый xray-инстанс
+  `wshttp-stand.json` :61110–61113 (vless-ws/vmess-ws/trojan-ws/
+  vless-httpupgrade; старые конфиги не тронуты), UFW-правило
+  `aeris-interop-stand-wshttp` (добавлено; старые правила не тронуты,
+  до релиза), LE-сертификат `mw.sweetyyoba.com` (цепочка до 15.03.2027 —
+  системное доверие харнесса работает естественно).
+  - Авто-раунд **4/4 PASS**: CONNECT → стенд → freedom → эхо
+    127.0.0.1:61105, побайтовое совпадение. Стенд-кейс по пути: Xray 26
+    `defaultBlockPrivateRule` (входы vless/vmess/trojan) блокировал
+    loopback-цель → в конфиг инстанса добавлено
+    `firewall: allow 127.0.0.1` (прецедент PR #28; публичные цели для
+    браузерного раунда не затронуты).
+  - Браузерный раунд (D-49, владелец): все 4 режима через ipleak.net —
+    эгресс = **IP стенда 80.87.199.150** (хостовый 88.206.60.51 не
+    показан), DNS = 80.87.199.150, IPv6 «не обнаружен» (известный
+    паттерн среды — нет IPv6-маршрута, не отказ туннеля).
+    HARNESS-итог: **227 CONNECT / 135 DONE / 0 ошибок** (по режимам:
+    vless-ws 38/34, vmess-ws 35/33, trojan-ws 41/39, vless-httpupgrade
+    113/29). Реальный двунаправленный трафик через туннели:
+    `ipleak.net:443` c2s=2833B/s2c=12152B; `ipv4.ipleak.net:443`
+    c2s=2746B/s2c=8244B; DNS-зонды `*-1..7.ipleak.net` ~2.7KB/~7KB
+    каждый; `sba.search.yandex.net` c2s=3195B/s2c=5547B. Пул
+    отпечатков активен (chromium shuffle=true, safari_26_3
+    shuffle=false). Серверный лог — принятие от IP хоста, дилы к
+    иплек-сабдоменам.
+  - Жизненный цикл: харнесс-инстансы (21898–21901) и стендовый xray
+    (PID 1049432) погашены после раунда; порты 61110–61113 свободны;
+    UFW не тронут; харнессы/конфиги стенда — untracked (D-37).
+- **Решение владельца 2026-12-24 по SS2022**: ретрай с другой сети не
+  нужен — инстанс :61102 погашен (PID сверен и убит, порт свободен,
+  UFW-правило не тронуто); браузерный раунд ss2022 закрыт как
+  невыполнимый на стенде (документированный физический блокер +
+  локальный контрольный PASS — секция D-49 выше).
+- **Харнесс**: профиль 4q `ws_http_interop` в `run-xray-interop.ps1`
+  (`--test-threads=1` — прецедент `a951613`; параллельный прогон поймал
+  транзиентный bind-коллижн free_port, сериализация 5/5). Полный
+  харнесс на ветке — все 17 профилей exit 0.
+- **Зависимости** (DEPENDENCY-POLICY): новый крейт `aeris-websocket` —
+  ноль новых внешних узлов графа (дифф Cargo.lock: запись
+  workspace-пакета + ребро `aeris-connect → aeris-websocket`); прямые
+  пины `tokio =1.54.1` (io-util), `base64 =0.23.1`, `aws-lc-rs =1.20.0`
+  — все в графе до среза; D-30: `ring` отсутствует в runtime-дереве;
+  `#![forbid(unsafe_code)]`; секреты не логируются.
+- **Гейты**: `cargo test --workspace` — ok (aeris-websocket 32,
+  aeris-connect 104 lib + 5 интероп); интероп-харнесс — все 17 профилей
+  exit 0; `cargo clippy --workspace --all-targets` / `cargo fmt --check`
+  / `cargo deny check` — exit 0; CI на `a72ed39` — зелёный (windows ×2 +
+  dependency-policy ×2); мердж `04f43ca` (PR #50, merge-метод,
+  `expectedHeadSha` сверен). D-29: дельты нет (mihomo `af0c8cd6`, xray
+  `cb0b20e` — закреплённые базлайны).
+- **Ограничения среза** (задокументированы, не блокеры): 0-RTT WS
+  (`max_early_data`) — `EarlyDataUnsupported` (рантайм не заявлен);
+  gRPC/h2/KCP — P2-I/P2-J/P2-K; харнессы/зонды/конфиги стенда —
+  untracked (D-37).
+- **Следующий шаг по D-42** — P2 срез I: gRPC, затем P2-J (`network: h2`),
+  P2-K (KCP/mKCP), затем P3 → пост-аудит [D-46](DECISIONS.md).
 
