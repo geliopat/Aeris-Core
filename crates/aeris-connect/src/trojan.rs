@@ -16,10 +16,13 @@
 //! [`aeris_gun`]). Fail-closed on everything else:
 //!
 //! * `network` other than `tcp`/`ws`/`grpc` (http/h2/mkcp/quic) —
-//!   [`ConnectError::Unsupported`]. NOTE: `network: http` — mihomo-курёзность
-//!   (trojan-адаптер проваливает http в ветку tcp); Aeris отклоняет явно
-//!   (строже, документированное отклонение). Mihomo transport parity
-//!   (h2/mkcp/quic) — очередь P2 (PARITY §8).
+//!   [`ConnectError::Unsupported`]. NOTE: `network: http` и `network: h2` —
+//!   mihomo-курёзности (trojan-адаптер проваливает их в ветку tcp: его
+//!   network-диспетчер — только ws/grpc/tcp-дефолт, h2-транспорта у trojan
+//!   в mihomo нет); Aeris отклоняет явно (строже, документированное
+//!   отклонение). Mihomo transport parity (mkcp/quic) — очередь P2
+//!   (PARITY §8); h2-транспорт закрыт срезом J для vless/vmess
+//!   (`aeris-h2`), trojan его не имеет.
 //! * `tls: false` (plaintext) — [`ConnectError::Unsupported`], mirroring the
 //!   VLESS/VMess slice precedent (TLS is mandatory on this surface).
 //! * `reality-opts` on a Trojan node — [`ConnectError::Unsupported`]: the
@@ -314,8 +317,11 @@ async fn dial_stream(
                 .map_err(|_| ConnectError::InvalidTarget)?
         }
         NodeNetwork::Tcp => crate::server_name_for(&spec.server, spec.server_name.as_deref())?,
-        // Отсекается на разборе (from_proxy_json): только tcp/ws/grpc.
-        NodeNetwork::Http | NodeNetwork::XHttp => {
+        // Отсекается на разборе (from_proxy_json): только tcp/ws/grpc
+        // (mihomo trojan-адаптер h2-транспорт не имеет — http/h2 провали
+        // в default TCP-ветку оркл; Aeris отклоняет явно, строже —
+        // документированное отклонение, прецедент среза H).
+        NodeNetwork::Http | NodeNetwork::XHttp | NodeNetwork::H2 => {
             return Err(ConnectError::Unsupported("network"));
         }
     };
@@ -371,6 +377,9 @@ async fn dial_stream(
             ws: ws_options.as_ref(),
             http: None,
             gun,
+            // h2: trojan-адаптер mihomo h2-транспорт не имеет (отсекается
+            // на разборе — см. выше).
+            h2: None,
         },
     )
     .await

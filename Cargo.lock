@@ -43,6 +43,7 @@ dependencies = [
  "aeris-anytls",
  "aeris-config",
  "aeris-gun",
+ "aeris-h2",
  "aeris-hysteria2",
  "aeris-reality",
  "aeris-shadowsocks2022",
@@ -60,6 +61,8 @@ dependencies = [
  "base64 0.23.1",
  "boringtun",
  "bytes",
+ "h2",
+ "http",
  "rcgen",
  "rustls",
  "serde_json",
@@ -107,6 +110,17 @@ dependencies = [
 name = "aeris-gun"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "h2",
+ "http",
+ "tokio",
+]
+
+[[package]]
+name = "aeris-h2"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
  "bytes",
  "h2",
  "http",
