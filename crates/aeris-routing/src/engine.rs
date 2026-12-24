@@ -406,6 +406,11 @@ fn check_sub_rule_cycles(sets: &BTreeMap<String, Vec<Rule>>) -> Result<(), Compi
         }
         state.insert(name.to_owned(), 1);
         path.push(name.to_owned());
+        // J (defensive, unreachable): `compile_rules` rejects every
+        // sub-rule reference absent from `set_names` (`SubRuleSetMissing`)
+        // before this walk starts, and `set_names` is exactly the key set
+        // of `sets`, so every recursive call below finds the set; the
+        // None path cannot be taken.
         if let Some(rules) = sets.get(name) {
             for rule in rules {
                 let mut refs = Vec::new();
@@ -633,4 +638,229 @@ fn collect_warnings(
         }
     }
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geodata::{
+        GeoIpCidr, GeoIpEntry, GeoIpIndexSet, GeoSiteDomain, GeoSiteDomainKind, GeoSiteEntry,
+        GeoSiteIndexSet,
+    };
+
+    fn geo_us() -> GeoData {
+        let index = GeoIpIndexSet::from_entries(vec![GeoIpEntry {
+            country_code: "US".to_owned(),
+            cidrs: vec![GeoIpCidr {
+                addr: "8.8.8.0".parse().unwrap(),
+                prefix: 24,
+            }],
+            reverse_match: false,
+        }]);
+        GeoData::new().with_geoip(index)
+    }
+
+    fn compile(texts: &[&str], geo: &GeoData) -> Result<RuleChain, CompileError> {
+        let rules: Vec<ChainRule> = texts
+            .iter()
+            .map(|text| ChainRule::new(*text, RuleSource::User))
+            .collect();
+        RuleChain::compile_with_geo(&rules, &BTreeMap::new(), &RuleProviderSet::new(), geo)
+    }
+
+    #[test]
+    fn compile_error_display_parity() {
+        // Every CompileError arm renders the reference-shaped message.
+        assert_eq!(
+            CompileError::Rule {
+                index: 1,
+                source: RuleSource::User,
+                reason: ParseError::UnknownType,
+            }
+            .to_string(),
+            "rule 1 (User) rejected: unknown rule type"
+        );
+        assert_eq!(
+            CompileError::SubRuleSetMissing {
+                index: 2,
+                source: RuleSource::Provider,
+                set: "gone".to_owned(),
+            }
+            .to_string(),
+            "rule 2 (Provider) references unknown sub-rule set \"gone\""
+        );
+        assert_eq!(
+            CompileError::SubRuleCycle {
+                sets: vec!["a".to_owned(), "b".to_owned(), "a".to_owned()]
+            }
+            .to_string(),
+            "circular sub-rule references: a -> b -> a"
+        );
+        assert_eq!(
+            CompileError::GeoCountryMissing {
+                index: 0,
+                source: RuleSource::User
+            }
+            .to_string(),
+            "rule 0 (User) rejected: GEOIP country missing from geodata"
+        );
+        assert_eq!(
+            CompileError::GeoSitePayload {
+                index: 0,
+                source: RuleSource::User
+            }
+            .to_string(),
+            "rule 0 (User) rejected: GEOSITE payload grammar error"
+        );
+        assert_eq!(
+            CompileError::GeoSiteListMissing {
+                index: 0,
+                source: RuleSource::Provider
+            }
+            .to_string(),
+            "rule 0 (Provider) rejected: GEOSITE list missing from geodata"
+        );
+        assert_eq!(
+            CompileError::GeoSiteListInvalid {
+                index: 0,
+                source: RuleSource::Provider
+            }
+            .to_string(),
+            "rule 0 (Provider) rejected: GEOSITE list data invalid"
+        );
+
+        // ParseError Display arms.
+        assert_eq!(ParseError::UnknownType.to_string(), "unknown rule type");
+        assert_eq!(
+            ParseError::MissingPayload.to_string(),
+            "missing rule payload"
+        );
+        assert_eq!(ParseError::MissingTarget.to_string(), "missing rule target");
+        assert_eq!(ParseError::BadCidr.to_string(), "invalid IP prefix");
+        assert_eq!(
+            ParseError::Logic("boom".to_owned()).to_string(),
+            "logic payload error: boom"
+        );
+        assert_eq!(
+            ParseError::LogicDepthExceeded.to_string(),
+            "logic nesting depth exceeded"
+        );
+    }
+
+    #[test]
+    fn chain_size_accessors() {
+        let chain = compile(&["DOMAIN,a.com,Proxy", "MATCH,DIRECT"], &GeoData::new()).unwrap();
+        assert_eq!(chain.len(), 2);
+        assert!(!chain.is_empty());
+        let empty = compile(&[], &GeoData::new()).unwrap();
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn sub_rule_diamond_references_are_not_cycles() {
+        // `s1` references `s2` twice: the second visit sees the completed
+        // marker and returns without re-walking (reference parity — only
+        // true cycles fail).
+        let mut sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        sets.insert("s2".to_owned(), vec!["DOMAIN,x.com,DIRECT".to_owned()]);
+        sets.insert(
+            "s1".to_owned(),
+            vec![
+                "SUB-RULE,(DOMAIN,a.com),s2".to_owned(),
+                "SUB-RULE,(DOMAIN,b.com),s2".to_owned(),
+            ],
+        );
+        let chain = [ChainRule::new(
+            "SUB-RULE,(DOMAIN,a.com),s1",
+            RuleSource::User,
+        )];
+        let compiled =
+            RuleChain::compile_with_geo(&chain, &sets, &RuleProviderSet::new(), &GeoData::new());
+        assert!(compiled.is_ok(), "{compiled:?}");
+    }
+
+    #[test]
+    fn geoip_reference_validation_parity() {
+        let geo = geo_us();
+        // The `lan` pseudo-rule passes validation without a lookup.
+        assert!(compile(&["GEOIP,LAN,Proxy"], &geo).is_ok());
+        // A negated known country passes (`!` stripped before lookup).
+        assert!(compile(&["GEOIP,!US,Proxy"], &geo).is_ok());
+        // An unknown country fails the test load (reference parity).
+        assert_eq!(
+            compile(&["GEOIP,FR,Proxy"], &geo).expect_err("FR missing"),
+            CompileError::GeoCountryMissing {
+                index: 0,
+                source: RuleSource::User
+            }
+        );
+        // The mmdb mode performs no test load at construction.
+        assert!(compile(&["GEOIP,FR,Proxy"], &GeoData::new()).is_ok());
+    }
+
+    #[test]
+    fn geosite_reference_validation_parity() {
+        let index = GeoSiteIndexSet::from_entries(vec![
+            GeoSiteEntry {
+                list_name: "category-ads".to_owned(),
+                domains: vec![GeoSiteDomain {
+                    kind: GeoSiteDomainKind::Full,
+                    value: "ads.example.com".to_owned(),
+                    attrs: Vec::new(),
+                }],
+            },
+            GeoSiteEntry {
+                list_name: "bad-list".to_owned(),
+                domains: vec![GeoSiteDomain {
+                    // Invalid pattern: the succinct matcher cannot compile.
+                    kind: GeoSiteDomainKind::Domain,
+                    value: "a..b".to_owned(),
+                    attrs: Vec::new(),
+                }],
+            },
+        ]);
+        let geo = GeoData::new().with_geosite(index);
+        // A known, compilable list passes.
+        assert!(compile(&["GEOSITE,category-ads,Proxy"], &geo).is_ok());
+        // A dangling negation fails the payload grammar.
+        assert_eq!(
+            compile(&["GEOSITE,!,Proxy"], &geo).expect_err("bad grammar"),
+            CompileError::GeoSitePayload {
+                index: 0,
+                source: RuleSource::User
+            }
+        );
+        // An absent list fails the test load.
+        assert_eq!(
+            compile(&["GEOSITE,missing-list,Proxy"], &geo).expect_err("absent list"),
+            CompileError::GeoSiteListMissing {
+                index: 0,
+                source: RuleSource::User
+            }
+        );
+        // A list whose data cannot compile fails validation.
+        assert_eq!(
+            compile(&["GEOSITE,bad-list,Proxy"], &geo).expect_err("invalid data"),
+            CompileError::GeoSiteListInvalid {
+                index: 0,
+                source: RuleSource::User
+            }
+        );
+        // With no geosite resource injected the rule stays inert (warned,
+        // never a validation failure).
+        assert!(compile(&["GEOSITE,anything,Proxy"], &GeoData::new()).is_ok());
+    }
+
+    #[test]
+    fn duplicate_resource_needs_are_deduplicated() {
+        // One logic tree carrying two identical geo needs: the warning is
+        // reported once (first-seen dedup), exercising the dedup
+        // predicate inside `resource_needs`.
+        let chain = compile(&["AND,((GEOIP,US),(GEOIP,US)),Proxy"], &GeoData::new()).unwrap();
+        let warnings = chain.warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].kind, WarningKind::RequiresResource);
+        assert_eq!(warnings[0].rule_type, "GEOIP");
+    }
 }

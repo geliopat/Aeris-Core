@@ -585,4 +585,198 @@ mod tests {
             Err(GeodataError::UnknownDomainType(7))
         );
     }
+
+    #[test]
+    fn geodata_error_display_parity() {
+        // Every GeodataError arm renders a stable diagnostics message.
+        assert_eq!(
+            GeodataError::Truncated.to_string(),
+            "geodata: truncated input"
+        );
+        assert_eq!(
+            GeodataError::WireType.to_string(),
+            "geodata: unexpected wire type"
+        );
+        assert_eq!(
+            GeodataError::VarintOverflow.to_string(),
+            "geodata: varint overflow"
+        );
+        assert_eq!(
+            GeodataError::BadCidrIp.to_string(),
+            "geodata: CIDR ip must be 4 or 16 bytes"
+        );
+        assert_eq!(
+            GeodataError::BadCidrPrefix.to_string(),
+            "geodata: CIDR prefix exceeds address length"
+        );
+        assert_eq!(
+            GeodataError::Utf8.to_string(),
+            "geodata: invalid UTF-8 in string field"
+        );
+        assert_eq!(
+            GeodataError::UnknownDomainType(9).to_string(),
+            "geodata: unknown domain type 9"
+        );
+    }
+
+    #[test]
+    fn varint_overflow_rejected() {
+        // Ten continuation bytes with a top byte above 1: the 64-bit cap
+        // must fire instead of wrapping the shift.
+        let mut bytes = vec![0x80u8; 10];
+        bytes.push(0x02);
+        assert_eq!(decode_geoip_list(&bytes), Err(GeodataError::VarintOverflow));
+    }
+
+    #[test]
+    fn unknown_fields_fixed_and_bytes_wire_types_are_skipped() {
+        // List-level unknown fields on wire types 1 (fixed64), 2 (bytes)
+        // and 5 (fixed32) are skipped; the entry still decodes.
+        let mut geoip = Vec::new();
+        put_bytes(&mut geoip, 1, b"US");
+        let mut list = Vec::new();
+        put_varint(&mut list, (97u64 << 3) | 1);
+        list.extend_from_slice(&7u64.to_le_bytes());
+        put_bytes(&mut list, 98, b"payload");
+        put_varint(&mut list, (99u64 << 3) | 5);
+        list.extend_from_slice(&11u32.to_le_bytes());
+        put_bytes(&mut list, 1, &geoip);
+
+        let decoded = decode_geoip_list(&list).expect("decode");
+        assert_eq!(decoded[0].country_code, "US");
+    }
+
+    #[test]
+    fn deprecated_group_wire_type_rejected() {
+        // Wire types 3/4 (deprecated groups) fail closed.
+        let mut list = Vec::new();
+        put_varint(&mut list, (100u64 << 3) | 3);
+        assert_eq!(decode_geoip_list(&list), Err(GeodataError::WireType));
+    }
+
+    #[test]
+    fn fixed_width_unknown_field_truncation() {
+        // A fixed64 field with fewer than 8 bytes left fails truncated.
+        let mut list = Vec::new();
+        put_varint(&mut list, (97u64 << 3) | 1);
+        list.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(decode_geoip_list(&list), Err(GeodataError::Truncated));
+
+        // A fixed32 field with fewer than 4 bytes left fails truncated.
+        let mut list = Vec::new();
+        put_varint(&mut list, (99u64 << 3) | 5);
+        list.extend_from_slice(&[1, 2]);
+        assert_eq!(decode_geoip_list(&list), Err(GeodataError::Truncated));
+    }
+
+    #[test]
+    fn list_field_one_wrong_wire_type_rejected() {
+        // Field 1 with a non-length-delimited wire type fails closed
+        // (both list decoders share the shape).
+        let mut list = Vec::new();
+        put_varint(&mut list, 1u64 << 3); // wire type 0
+        put_varint(&mut list, 7);
+        assert_eq!(decode_geoip_list(&list), Err(GeodataError::WireType));
+
+        let mut list = Vec::new();
+        put_varint(&mut list, 1u64 << 3);
+        put_varint(&mut list, 7);
+        assert_eq!(decode_geosite_list(&list), Err(GeodataError::WireType));
+    }
+
+    #[test]
+    fn reverse_match_flag_decoded() {
+        let mut cidr = Vec::new();
+        put_bytes(&mut cidr, 1, &[9, 9, 9, 0]);
+        put_varint_field(&mut cidr, 2, 24);
+        let mut geoip = Vec::new();
+        put_bytes(&mut geoip, 1, b"US");
+        put_bytes(&mut geoip, 2, &cidr);
+        put_varint_field(&mut geoip, 3, 1); // reverse_match = true
+        let mut list = Vec::new();
+        put_bytes(&mut list, 1, &geoip);
+
+        let decoded = decode_geoip_list(&list).expect("decode");
+        assert!(decoded[0].reverse_match);
+    }
+
+    #[test]
+    fn cidr_prefix_varint_overflow_and_unknown_fields() {
+        // A prefix varint above 32 bits fails closed instead of silently
+        // truncating.
+        let mut cidr = Vec::new();
+        put_bytes(&mut cidr, 1, &[1, 2, 3, 4]);
+        put_varint_field(&mut cidr, 2, u64::from(u32::MAX) + 1);
+        let mut geoip = Vec::new();
+        put_bytes(&mut geoip, 1, b"XX");
+        put_bytes(&mut geoip, 2, &cidr);
+        let mut list = Vec::new();
+        put_bytes(&mut list, 1, &geoip);
+        assert_eq!(decode_geoip_list(&list), Err(GeodataError::BadCidrPrefix));
+
+        // An unknown field inside the CIDR record is skipped.
+        let mut cidr = Vec::new();
+        put_bytes(&mut cidr, 1, &[5, 6, 7, 8]);
+        put_varint_field(&mut cidr, 2, 24);
+        put_varint_field(&mut cidr, 9, 77);
+        let mut geoip = Vec::new();
+        put_bytes(&mut geoip, 1, b"YY");
+        put_bytes(&mut geoip, 2, &cidr);
+        let mut list = Vec::new();
+        put_bytes(&mut list, 1, &geoip);
+        let decoded = decode_geoip_list(&list).expect("decode");
+        assert_eq!(decoded[0].cidrs[0].prefix, 24);
+    }
+
+    #[test]
+    fn domain_kind_arms_decode() {
+        // The remaining discriminant arms: Plain (0), Regex (1), Full (3).
+        let mut site = Vec::new();
+        put_bytes(&mut site, 1, b"kinds");
+        for (discriminant, value) in [
+            (0u64, "substr.example"),
+            (1, r"^regex\.example$"),
+            (3, "exact.example"),
+        ] {
+            let mut domain = Vec::new();
+            put_varint_field(&mut domain, 1, discriminant);
+            put_bytes(&mut domain, 2, value.as_bytes());
+            put_bytes(&mut site, 2, &domain);
+        }
+        let mut list = Vec::new();
+        put_bytes(&mut list, 1, &site);
+
+        let decoded = decode_geosite_list(&list).expect("decode");
+        let kinds: Vec<GeoSiteDomainKind> = decoded[0].domains.iter().map(|d| d.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                GeoSiteDomainKind::Plain,
+                GeoSiteDomainKind::Regex,
+                GeoSiteDomainKind::Full,
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_fields_skipped_at_every_geosite_level() {
+        // List-level, geosite-level and domain-level unknown fields all
+        // skip without disturbing the decoded record.
+        let mut domain = Vec::new();
+        put_varint_field(&mut domain, 1, 3);
+        put_bytes(&mut domain, 2, b"exact.example");
+        put_varint_field(&mut domain, 9, 1); // unknown inside domain
+        let mut site = Vec::new();
+        put_bytes(&mut site, 1, b"list");
+        put_varint_field(&mut site, 8, 2); // unknown inside geosite
+        put_bytes(&mut site, 2, &domain);
+        let mut list = Vec::new();
+        put_varint_field(&mut list, 77, 3); // unknown at list level
+        put_bytes(&mut list, 1, &site);
+
+        let decoded = decode_geosite_list(&list).expect("decode");
+        assert_eq!(decoded[0].list_name, "list");
+        assert_eq!(decoded[0].domains[0].kind, GeoSiteDomainKind::Full);
+        assert_eq!(decoded[0].domains[0].value, "exact.example");
+    }
 }

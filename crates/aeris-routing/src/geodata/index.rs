@@ -600,6 +600,9 @@ impl GeoData {
             }
             Rule::GeoSite { .. } => self.geosite.is_some(),
             Rule::IpAsn { .. } => self.asn_db.is_some(),
+            // J (defensive, unreachable): callers gate on
+            // `requires_resource()`, which is true only for GeoIp /
+            // GeoSite / IpAsn - all handled by the arms above.
             _ => true,
         }
     }
@@ -954,5 +957,104 @@ mod tests {
         let grammar = parse_geo_site_payload("list@nomatch").expect("ok");
         let matcher = set.matcher(&grammar).expect("empty group is fine");
         assert!(!matcher.apply("x.example"));
+    }
+
+    #[test]
+    fn diagnostics_counts_and_geosite_duplicate_lists() {
+        // Diagnostics counters.
+        let geoip = GeoIpIndexSet::from_entries(vec![
+            GeoIpEntry {
+                country_code: "US".to_owned(),
+                cidrs: vec![],
+                reverse_match: false,
+            },
+            GeoIpEntry {
+                country_code: "DE".to_owned(),
+                cidrs: vec![],
+                reverse_match: false,
+            },
+        ]);
+        assert_eq!(geoip.country_count(), 2);
+
+        // Duplicate list names (case-insensitive): the first entry wins.
+        let set = GeoSiteIndexSet::from_entries(vec![
+            GeoSiteEntry {
+                list_name: "category-a".to_owned(),
+                domains: vec![domain(GeoSiteDomainKind::Full, "a.com", &[])],
+            },
+            GeoSiteEntry {
+                list_name: "CATEGORY-A".to_owned(),
+                domains: vec![domain(GeoSiteDomainKind::Full, "b.com", &[])],
+            },
+        ]);
+        assert_eq!(set.list_count(), 1);
+        let grammar = parse_geo_site_payload("category-a").expect("ok");
+        let matcher = set.matcher(&grammar).expect("first entry");
+        assert!(matcher.apply("a.com"));
+        assert!(!matcher.apply("b.com"));
+    }
+
+    #[test]
+    fn geosite_regex_other_matcher_arm() {
+        // Regex-kind domains compile into the linear matcher group and
+        // match case-sensitively, leftmost unanchored (reference parity).
+        let set = GeoSiteIndexSet::from_entries(vec![GeoSiteEntry {
+            list_name: "regex-list".to_owned(),
+            domains: vec![domain(
+                GeoSiteDomainKind::Regex,
+                r"^ads\d+\.example\.com$",
+                &[],
+            )],
+        }]);
+        let grammar = parse_geo_site_payload("regex-list").expect("ok");
+        let matcher = set.matcher(&grammar).expect("regex group");
+        assert!(matcher.apply("ads123.example.com"));
+        // Case-sensitive: uppercase never matches.
+        assert!(!matcher.apply("ADS1.example.com"));
+        assert!(!matcher.apply("ads.example.org"));
+    }
+
+    // -- from_list_bytes (the cross-crate decode entry points used by
+    // aeris-reload; covered here so the crate-local gate sees them too)
+
+    #[test]
+    fn geoip_from_list_bytes_decodes_minimal_payload() {
+        // GeoIPList { entries: [GeoIP { country: "US", cidrs: [1.2.3.0/24] }] }
+        // in protobuf wire format.
+        let cidr = [0x0a, 0x04, 1, 2, 3, 0, 0x10, 24];
+        let mut entry = vec![0x0a, 0x02, b'U', b'S'];
+        entry.push(0x12);
+        entry.push(cidr.len() as u8);
+        entry.extend_from_slice(&cidr);
+        let mut payload = vec![0x0a];
+        payload.push(entry.len() as u8);
+        payload.extend_from_slice(&entry);
+
+        let set = GeoIpIndexSet::from_list_bytes(&payload).expect("valid list");
+        assert_eq!(set.country_count(), 1);
+        assert!(set.get("us").is_some());
+        assert!(set.get("fr").is_none());
+    }
+
+    #[test]
+    fn geosite_from_list_bytes_decodes_minimal_payload() {
+        // GeoSiteList { entries: [GeoSite { list: "example",
+        //   domains: [Domain "www"] }] } in protobuf wire format.
+        let domain = [0x08, 0x02, 0x12, 0x03, b'w', b'w', b'w'];
+        let mut site = vec![0x0a, 0x07];
+        site.extend_from_slice(b"example");
+        site.push(0x12);
+        site.push(domain.len() as u8);
+        site.extend_from_slice(&domain);
+        let mut payload = vec![0x0a];
+        payload.push(site.len() as u8);
+        payload.extend_from_slice(&site);
+
+        let set = GeoSiteIndexSet::from_list_bytes(&payload).expect("valid list");
+        assert_eq!(set.list_count(), 1);
+        let domains = set.list("example").expect("list present");
+        assert_eq!(domains.len(), 1);
+        assert_eq!(domains[0].kind, GeoSiteDomainKind::Domain);
+        assert_eq!(domains[0].value, "www");
     }
 }

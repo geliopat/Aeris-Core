@@ -532,6 +532,9 @@ impl StickyCache {
     fn set(&mut self, key: u64, idx: usize, now_s: u64) {
         let expires_s = now_s.saturating_add(STICKY_MAX_AGE_SECS);
         if self.entries.contains_key(&key) {
+            // J (defensive, unreachable): the contains_key guard above
+            // guarantees the entry exists and no mutation intervenes, so
+            // the get_mut cannot fail; the None path cannot be taken.
             if let Some(entry) = self.entries.get_mut(&key) {
                 self.recency.remove(&entry.seq);
                 let seq = self.next_seq;
@@ -553,7 +556,9 @@ impl StickyCache {
                 },
             );
             self.recency.insert(seq, key);
-            // Reference size check applies on insert only.
+            // Reference size check applies on insert only. `entries` and
+            // `recency` stay in lockstep across set/remove/sweep, so the
+            // empty-recency case below is defensive only.
             while self.entries.len() > STICKY_MAX_SIZE {
                 let Some((_, oldest_key)) = self.recency.pop_first() else {
                     break;
@@ -565,6 +570,9 @@ impl StickyCache {
     }
 
     fn remove(&mut self, key: &u64) {
+        // J (defensive, unreachable): the only caller (the get-path
+        // expiry branch) has just read the entry via `entries.get`, so
+        // the key is always present; the None path cannot be taken.
         if let Some(entry) = self.entries.remove(key) {
             self.recency.remove(&entry.seq);
         }
@@ -1899,5 +1907,190 @@ mod tests {
         let ranges: &StatusRanges = group.expected_ranges().expect("ranges");
         assert!(ranges.check(200));
         assert!(!ranges.check(404));
+    }
+
+    #[test]
+    fn error_display_parity() {
+        // Group kind vocabulary errors.
+        assert_eq!(
+            GroupKindError::Removed.to_string(),
+            "group type relay was removed; use dialer-proxy chains"
+        );
+        assert_eq!(
+            GroupKindError::Unsupported("smart".to_owned()).to_string(),
+            "unsupported group type: smart"
+        );
+        // Strategy / hash-key vocabulary errors.
+        assert_eq!(
+            LoadBalanceStrategyError("random".to_owned()).to_string(),
+            "unsupported load-balance strategy: random"
+        );
+        assert_eq!(
+            HashKeyModeError("chat".to_owned()).to_string(),
+            "unsupported hash-key: chat"
+        );
+        // Group compilation errors (every arm).
+        assert_eq!(
+            GroupCompileError::EmptyName.to_string(),
+            "group name is required"
+        );
+        assert_eq!(
+            GroupCompileError::DuplicateName("g".to_owned()).to_string(),
+            "duplicate group name: g"
+        );
+        assert_eq!(
+            GroupCompileError::EmptyMembers("g".to_owned()).to_string(),
+            "group 'g': `use` or `proxies` missing"
+        );
+        assert_eq!(
+            GroupCompileError::BadExpectedStatus {
+                group: "g".to_owned(),
+                source: crate::health::StatusRangeError::InvalidRange("abc".to_owned()),
+            }
+            .to_string(),
+            "group 'g': invalid range: abc"
+        );
+        assert_eq!(
+            GroupCompileError::HashKeyWithRoundRobin("g".to_owned()).to_string(),
+            "group 'g': round-robin does not hash"
+        );
+        // Selection errors.
+        assert_eq!(
+            SetError::MemberNotFound("z".to_owned()).to_string(),
+            "proxy not exist: z"
+        );
+        assert_eq!(
+            SetError::NotSelectable(GroupKind::LoadBalance).to_string(),
+            format!(
+                "group type {} cannot be pinned",
+                GroupKind::LoadBalance.as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn builder_setters_and_explicit_values_survive_compile() {
+        // Every non-default setter value survives compilation (zero means
+        // "use the reference default"); the accessors expose the result.
+        let group = compile_one(
+            GroupSpec::new("sel", GroupKind::Select, members(&["a", "b"]))
+                .with_url("http://custom.test/probe")
+                .with_timeout_ms(1_234)
+                .with_interval_secs(77)
+                .with_lazy(false)
+                .with_max_failed_times(9)
+                .with_tolerance(42),
+        );
+        assert_eq!(group.name(), "sel");
+        assert_eq!(group.members(), members(&["a", "b"]).as_slice());
+        assert_eq!(group.url(), "http://custom.test/probe");
+        assert_eq!(group.timeout_ms(), 1_234);
+        assert_eq!(group.interval_secs(), 77);
+        assert_eq!(group.tolerance(), 42);
+    }
+
+    #[test]
+    fn url_test_pick_cache_reset_after_health_check_done() {
+        let mut group = compile_one(GroupSpec::new(
+            "u",
+            GroupKind::UrlTest,
+            members(&["a", "b"]),
+        ));
+        let ctx = SelectionContext::new(0);
+        // `a` is fastest: the pick lands in the cache.
+        let health = table_with(&[("a", true, 10), ("b", true, 20)]);
+        assert_eq!(group.select(&health, &ctx, true).name, "a");
+        // Health flips within the pick-cache TTL: the cached choice wins.
+        let flipped = table_with(&[("a", true, 50), ("b", true, 5)]);
+        assert_eq!(group.select(&flipped, &ctx, true).name, "a");
+        // The health-check tail drops the cache; the next pick re-evaluates.
+        group.on_health_check_done();
+        assert_eq!(group.select(&flipped, &ctx, true).name, "b");
+    }
+
+    #[test]
+    fn consistent_hashing_full_scan_after_five_dead_attempts() {
+        // Members: `a`-`e` dead, `f` alive. Consecutive jump attempts are
+        // strongly correlated (the LCG state), so the search uses enough
+        // dead members that "all five attempts miss the live one" is
+        // common; the selection then falls through to the full scan.
+        let mut group = compile_one(
+            GroupSpec::new(
+                "lb",
+                GroupKind::LoadBalance,
+                members(&["a", "b", "c", "d", "e", "f"]),
+            )
+            .with_strategy(LoadBalanceStrategy::ConsistentHashing),
+        );
+        let health = table_with(&[
+            ("a", false, 0),
+            ("b", false, 0),
+            ("c", false, 0),
+            ("d", false, 0),
+            ("e", false, 0),
+            ("f", true, 0),
+        ]);
+        let host = (0..1_000_000u32)
+            .map(|i| format!("h{i}.example"))
+            .find(|host| {
+                let key = fnv1a64(host);
+                (0..5u64).all(|attempt| {
+                    let index = jump_index(jump_hash(key.wrapping_add(attempt), 6));
+                    index != 5
+                })
+            })
+            .expect("a host whose five attempts all miss member f exists");
+        let ctx = SelectionContext::new(0).with_host(&host);
+        assert_eq!(group.select(&health, &ctx, true).name, "f");
+    }
+
+    #[test]
+    fn sticky_cache_existing_key_expiry_and_sweep() {
+        // Direct cache mechanics (the strategy-level tests drive the same
+        // paths through selection).
+        let mut cache = StickyCache::new();
+        // Existing-key branch: a second write refreshes idx and expiry.
+        cache.set(7, 1, 0);
+        cache.set(7, 2, 10);
+        assert_eq!(cache.get(7, 10), Some(2));
+
+        // Get-path expiry: the entry drops itself and triggers a sweep.
+        cache.set(30, 0, 0); // expires at 600
+        assert_eq!(cache.get(30, 601), None);
+
+        // Set-path sweep walk: key 7 (expires 610) is older than key 20
+        // and still live at 601, so the sweep stops at it without reaping
+        // anything; key 20 then drops through its own get (get-path
+        // expiry). The reap body itself is covered by the dedicated
+        // sweep test below.
+        cache.set(20, 0, 0); // expires 600
+        cache.set(21, 1, 599); // expires 1199
+        cache.set(22, 2, 601); // sweep at 601 stops at key 7
+        assert_eq!(cache.get(20, 601), None); // drops via its own get
+        assert_eq!(cache.get(21, 601), Some(1));
+    }
+
+    #[test]
+    fn sticky_cache_sweep_drops_expired_oldest() {
+        // Set-path sweep reap body: the oldest entry is expired while the
+        // next one is not, so exactly the oldest is reaped and the walk
+        // stops at the first live entry (maybeDeleteOldest parity).
+        let mut cache = StickyCache::new();
+        cache.set(1, 0, 0); // expires 600 (oldest)
+        cache.set(2, 1, 599); // expires 1199
+        cache.set(3, 2, 601); // sweep at 601 reaps key 1, stops at key 2
+        assert_eq!(cache.get(1, 601), None);
+        assert_eq!(cache.get(2, 601), Some(1));
+        assert_eq!(cache.get(3, 601), Some(2));
+    }
+
+    #[test]
+    fn on_health_check_done_non_url_test_is_noop() {
+        // The health-check tail only resets the url-test pick cache;
+        // other kinds keep their selection untouched.
+        let mut select = compile_one(GroupSpec::new("s", GroupKind::Select, members(&["a", "b"])));
+        select.set_selected("b").unwrap();
+        select.on_health_check_done();
+        assert_eq!(select.selected(), Some("b"));
     }
 }

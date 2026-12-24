@@ -797,10 +797,14 @@ fn build_d_table(
         symbol_next[symbol] = next_state + 1;
         let n_bits = table_log - high;
         let shifted = (next_state as u32).wrapping_shl(n_bits);
+        // J (defensive, unreachable): next_state >= 2^high and
+        // n_bits = table_log - high imply shifted >= 2^table_log.
         if shifted < table_size as u32 {
             return Err(ZstdError::CorruptFseTable);
         }
         let new_state = shifted - table_size as u32;
+        // J (defensive, unreachable): next_state < 2^(high+1) bounds
+        // shifted < 2^(table_log+1), hence new_state < table_size always.
         if new_state_strict {
             if new_state >= table_size as u32 {
                 return Err(ZstdError::CorruptFseTable);
@@ -937,7 +941,11 @@ fn read_n_count(
         charnum += 1;
         previous0 = count == 0;
         while remaining < threshold as i64 {
-            // Fail-closed guard: the reference would underflow nbBits.
+            // J (defensive, unreachable): the count arithmetic keeps
+            // remaining >= 1 for every symbol (a negative count shifts
+            // remaining by at most its own magnitude), so threshold
+            // reaching 1 coincides with remaining == 1, which ends the
+            // outer loop first. The reference would underflow nbBits.
             if threshold == 1 {
                 return Err(err);
             }
@@ -971,6 +979,9 @@ fn read_n_count(
     if bit_count > 32 {
         return Err(err);
     }
+    // J (defensive, unreachable): remaining tracks got_total exactly
+    // (R_final = R0 - got_total), so leaving the loop with remaining == 1
+    // implies got_total == 2^table_log by construction.
     if got_total != 1i64 << table_log {
         return Err(err);
     }
@@ -1256,6 +1267,8 @@ fn decode_literals(
             match size_format {
                 0 | 2 => ((b0 >> 3) as usize, 0, 1, false),
                 1 => {
+                    // J (defensive, unreachable): the entry check above
+                    // already rejected inputs shorter than two bytes.
                     if data.len() < 2 {
                         return Err(ZstdError::BlockTooSmall);
                     }
@@ -1342,6 +1355,9 @@ fn decode_literals(
             } else {
                 // Compressed: read the table, then decode the remainder.
                 let (t, c) = read_huff_table(body)?;
+                // J (defensive, unreachable): the table reader validates
+                // its own weight-section bounds before returning the
+                // consumed count, so c <= body.len() always.
                 if c > body.len() {
                     return Err(ZstdError::LiteralsSectionTooSmall);
                 }
@@ -1391,6 +1407,8 @@ fn decode_sequences(
 
     // Number_of_Sequences (reference surfaces short headers as
     // ErrBlockTooSmall; keep the taxonomy).
+    // J (defensive, unreachable): the is_empty check above guarantees at
+    // least one byte, so `remain() < 1` never fires here.
     let byte0 = if br.remain() < 1 {
         return Err(ZstdError::BlockTooSmall);
     } else {
@@ -1493,6 +1511,11 @@ fn decode_sequences(
                 // initialize, i.e. after the bitstream init check.
             }
         }
+        // J (defensive, unreachable): the mode handlers keep the reader
+        // within bounds — RLE checks the remaining length first, and the
+        // FSE header reader's realignment arithmetic (bounded bit counts
+        // plus the guarded try_advance / near-end rewind) never leaves
+        // `off` past the end.
         if br.overread() {
             return Err(ZstdError::Truncated);
         }
@@ -1561,6 +1584,9 @@ fn decode_sequences(
         if mo == 0 && ml > 0 {
             return Err(ZstdError::BadSequence);
         }
+        // J (defensive, unreachable): the match-length symbol table tops
+        // out at baseline 65539 + 16 extra bits = 131074 = MAX_MATCH_LEN,
+        // so the decoded length can never exceed the cap.
         if ml > MAX_MATCH_LEN {
             return Err(ZstdError::BadSequence);
         }
@@ -1622,6 +1648,9 @@ fn decode_sequences(
         return Err(if rdr.remaining() > 0 {
             ZstdError::SeqStreamNotConsumed
         } else {
+            // J (defensive, unreachable): every read above is strict and
+            // rejects before dipping below zero, so the remainder cannot
+            // go negative here.
             ZstdError::SeqStreamOverread
         });
     }
@@ -1858,6 +1887,9 @@ pub fn decode_frame(input: &[u8], max_decoded: usize) -> Result<DecodedFrame, Zs
             return Err(ZstdError::MaxDecodedExceeded);
         }
     }
+    // J (defensive, unreachable): both window paths floor at the minimum
+    // — the descriptor yields window_log >= 10 (base >= 1024), and the
+    // single-segment finalization above clamps to MIN_WINDOW_SIZE.
     if window < MIN_WINDOW_SIZE {
         return Err(ZstdError::WindowSizeTooSmall);
     }
@@ -1945,6 +1977,8 @@ pub fn decode_frame(input: &[u8], max_decoded: usize) -> Result<DecodedFrame, Zs
                 crc.update(&block_out);
                 content.extend_from_slice(&block_out);
             }
+            // J (defensive, unreachable): block type 3 is rejected above
+            // (ReservedBlockType), so only types 0-2 reach this match.
             _ => unreachable!(),
         }
 
@@ -1995,6 +2029,12 @@ mod tests {
         let mut d = Xxh64::new();
         d.update(data);
         d.finalize()
+    }
+
+    /// Asserts the error variant of a `Result` whose success type lacks
+    /// `Debug`/`PartialEq` (DecEntry, NormCount, HuffTable, ...).
+    fn assert_err_with<T>(result: Result<T, ZstdError>, expected: ZstdError) {
+        assert_eq!(result.err(), Some(expected));
     }
 
     #[test]
@@ -2500,6 +2540,1050 @@ mod tests {
         assert_eq!(
             decode_frame(&frame, 1 << 20).unwrap_err(),
             ZstdError::SequencesHeaderWithTrailingData
+        );
+    }
+
+    // -- Error taxonomy ------------------------------------------------------
+
+    #[test]
+    fn zstd_error_display_parity() {
+        // Every ZstdError arm renders a stable diagnostics message.
+        let cases: &[(ZstdError, &str)] = &[
+            (ZstdError::Truncated, "truncated input"),
+            (ZstdError::MagicMismatch, "zstd frame magic mismatch"),
+            (
+                ZstdError::ReservedBitSet,
+                "reserved bit set in frame header",
+            ),
+            (
+                ZstdError::DictionaryUnsupported,
+                "non-zero Dictionary_ID (dictionaries unsupported)",
+            ),
+            (ZstdError::WindowSizeTooLarge, "window size too large"),
+            (ZstdError::WindowSizeTooSmall, "window size too small"),
+            (ZstdError::BlockSizeTooLarge, "block size too large"),
+            (ZstdError::BlockTooSmall, "block or section too small"),
+            (ZstdError::ReservedBlockType, "reserved block type"),
+            (
+                ZstdError::SequencesHeaderWithTrailingData,
+                "zero sequences with trailing data",
+            ),
+            (
+                ZstdError::SequencesModeReservedBits,
+                "reserved bits in sequences mode byte",
+            ),
+            (ZstdError::CorruptFseTable, "corrupt FSE distribution table"),
+            (
+                ZstdError::CorruptSymbolRange,
+                "symbol outside allowed range",
+            ),
+            (ZstdError::CorruptHuffWeights, "corrupt Huffman weights"),
+            (
+                ZstdError::LiteralsSectionTooSmall,
+                "literals section too small",
+            ),
+            (
+                ZstdError::LiteralsTooLarge,
+                "regenerated literals size too large",
+            ),
+            (
+                ZstdError::TreelessWithoutHistory,
+                "treeless literals block without history table",
+            ),
+            (
+                ZstdError::HuffOutputOverrun,
+                "huffman decoding past target size",
+            ),
+            (
+                ZstdError::HuffStreamNotConsumed,
+                "huffman stream ended before target size",
+            ),
+            (ZstdError::HuffStreamOverread, "huffman bitstream overread"),
+            (
+                ZstdError::SeqStreamNotConsumed,
+                "sequence bitstream not consumed exactly",
+            ),
+            (ZstdError::SeqStreamOverread, "sequence bitstream overread"),
+            (ZstdError::ZeroRepeatOffset, "Repeated_Offset1 - 1 == 0"),
+            (ZstdError::BadSequence, "invalid sequence"),
+            (ZstdError::BadMatchOffset, "match offset beyond history"),
+            (ZstdError::BlockOutputTooLarge, "block output too large"),
+            (
+                ZstdError::MaxDecodedExceeded,
+                "decoded size exceeded hard cap",
+            ),
+            (ZstdError::FrameSizeExceeded, "frame content size exceeded"),
+            (ZstdError::FrameSizeMismatch, "frame content size mismatch"),
+            (
+                ZstdError::ReservedFrameContentSize,
+                "reserved frame content size value",
+            ),
+            (ZstdError::CrcMismatch, "content checksum mismatch"),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), *expected);
+        }
+    }
+
+    // -- ByteReader / BitReader primitives -----------------------------------
+
+    #[test]
+    fn bytereader_padding_and_guards() {
+        // Reference padding fallback: fewer than 4 bytes left packs the
+        // LAST bytes of the whole section (klauspost uint32 parity).
+        let br = ByteReader::new(&[0x01, 0x02, 0x03]);
+        assert_eq!(br.uint32(), 0x03_02_01);
+        // Exhausted reader (remaining <= 0) reads zero.
+        let br = ByteReader::new(&[]);
+        assert_eq!(br.uint32(), 0);
+        // next_u8 fails closed at the end.
+        let mut br = ByteReader::new(&[0x01]);
+        assert_eq!(br.next_u8(), Ok(0x01));
+        assert_eq!(br.next_u8(), Err(ZstdError::Truncated));
+        // try_advance beyond the corruption horizon fails closed.
+        let mut br = ByteReader::new(&[0u8; 4]);
+        assert_eq!(br.try_advance(4 + 64 + 1), Err(ZstdError::CorruptFseTable));
+        assert!(br.try_advance(64).is_ok());
+    }
+
+    #[test]
+    fn bitreader_zero_pads_past_the_start() {
+        // Terminator 0x81: highest bit at position 7 -> 7 useful bits
+        // (only bit 0 is set). A lenient 10-bit read walks three
+        // positions below zero and zero-pads (the reference register
+        // model does the same): the useful bit ends up shifted into the
+        // MSB slot after three pad zeros -> 0b1000.
+        let mut rdr = BitReader::new(&[0x81]).unwrap();
+        let value = rdr
+            .read_bits(10, false, ZstdError::SeqStreamOverread)
+            .unwrap();
+        assert_eq!(value, 8);
+        assert_eq!(rdr.remaining(), -3);
+    }
+
+    // -- FSE table building ---------------------------------------------------
+
+    #[test]
+    fn build_d_table_rejects_corrupt_distributions() {
+        // More low-probability (-1) symbols than table rows.
+        let norm = [-1i16; 33];
+        assert_err_with(
+            build_d_table(&norm, 33, 5, false),
+            ZstdError::CorruptFseTable,
+        );
+        // Exactly table_size low-probability symbols: the threshold walk
+        // lands below zero with nothing left to place.
+        let norm = [-1i16; 32];
+        assert_err_with(
+            build_d_table(&norm, 32, 5, false),
+            ZstdError::CorruptFseTable,
+        );
+        // The placement walk must land back on position 0.
+        let mut norm = [0i16; 32];
+        norm[0] = 1;
+        assert_err_with(
+            build_d_table(&norm, 2, 5, false),
+            ZstdError::CorruptFseTable,
+        );
+        // A row whose symbol has no normalized count references state 0.
+        // table_log 3 makes the modular step collapse (8 == 0 mod 8), so
+        // the placement never advances and rows stay zero-filled.
+        let norm = [0i16, 1];
+        assert_err_with(
+            build_d_table(&norm, 2, 3, false),
+            ZstdError::CorruptFseTable,
+        );
+        // A transition state above the table log overflows the shift math.
+        let mut norm = [0i16; 32];
+        norm[0] = 64;
+        assert_err_with(
+            build_d_table(&norm, 32, 5, false),
+            ZstdError::CorruptFseTable,
+        );
+        // A zero-bit self-loop row would spin forever.
+        let mut norm = [0i16; 32];
+        norm[0] = 32;
+        assert_err_with(
+            build_d_table(&norm, 32, 5, false),
+            ZstdError::CorruptFseTable,
+        );
+    }
+
+    #[test]
+    fn transform_table_rejects_symbol_out_of_range() {
+        // Symbols beyond the table type's vocabulary fail closed.
+        let mut norm = [0i16; 256];
+        norm[40] = 16;
+        norm[41] = 16;
+        let mut dt = match build_d_table(&norm, 42, 5, false) {
+            Ok(dt) => dt,
+            Err(e) => panic!("valid placement: {e:?}"),
+        };
+        assert_eq!(
+            transform_table(&mut dt, &symbol_tables::ll()),
+            Err(ZstdError::CorruptSymbolRange)
+        );
+    }
+
+    // -- FSE header reader ----------------------------------------------------
+
+    #[test]
+    fn read_n_count_header_errors() {
+        // Fewer than 4 bytes to start.
+        let mut br = ByteReader::new(&[1, 2, 3]);
+        assert_err_with(
+            read_n_count(&mut br, 9, None, ZstdError::CorruptFseTable),
+            ZstdError::Truncated,
+        );
+        // Table log above the variant cap.
+        let mut br = ByteReader::new(&[0xFF, 0, 0, 0]);
+        assert_err_with(
+            read_n_count(&mut br, 9, None, ZstdError::CorruptFseTable),
+            ZstdError::CorruptFseTable,
+        );
+        // Zero-count symbols repeated near the end: every iteration adds
+        // to the bit count without a realignment opportunity, and the
+        // wrapping accounting crosses 32 before the close checks.
+        let mut br = ByteReader::new(&[0x00, 0x00, 0x00, 0x00]);
+        assert_err_with(
+            read_n_count(&mut br, 9, None, ZstdError::CorruptFseTable),
+            ZstdError::CorruptFseTable,
+        );
+        // The charnum cap exits the loop with an unfinished distribution.
+        let mut br = ByteReader::new(&[0x20, 0x00, 0x00, 0x00]);
+        assert_err_with(
+            read_n_count(&mut br, 9, Some(1), ZstdError::CorruptFseTable),
+            ZstdError::CorruptFseTable,
+        );
+    }
+
+    #[test]
+    fn read_n_count_zero_run_near_end() {
+        // Zero-run encoding near the very end of the section: the 16-bit
+        // run check hits the short-remain else branch, the 2-bit tail
+        // walk consumes the rest, and the zero symbols fill the table.
+        // Layout: nibble 0 = table log 5; symbol 1 reads count raw=1
+        // (count 0 -> previous0); bytes 1..5 = FE FF FF 7F give the
+        // 0xFFFF-run after the byte realignment; the trailing zeros keep
+        // the distribution unfinished so the close checks reject.
+        let mut br = ByteReader::new(&[0x10, 0xFE, 0xFF, 0xFF, 0x7F, 0x00]);
+        assert_err_with(
+            read_n_count(&mut br, 9, None, ZstdError::CorruptFseTable),
+            ZstdError::CorruptFseTable,
+        );
+    }
+
+    #[test]
+    fn read_n_count_zero_run_over_255_rejected() {
+        // Zero-run accumulation crossing the 255-symbol cap: symbol 1
+        // reads raw count 1 (count 0 -> previous0), then the long run of
+        // 0xFFFF groups plus the 2-bit tail pushes n0 past 255 before the
+        // guard fires. Layout: nibble 0 = table log 5; byte 1 = 0xFE sets
+        // bit 1 for the post-realignment 0xFFFF pattern; the 0xFF filler
+        // feeds twelve 24-step iterations.
+        let mut bytes = vec![0x10, 0xFE];
+        bytes.extend_from_slice(&[0xFF; 26]);
+        let mut br = ByteReader::new(&bytes);
+        assert_err_with(
+            read_n_count(&mut br, 9, None, ZstdError::CorruptFseTable),
+            ZstdError::CorruptFseTable,
+        );
+    }
+
+    #[test]
+    fn read_n_count_single_symbol_distribution_rejected() {
+        // A distribution that completes after a single symbol: the path-2
+        // raw count 63 (63 >= threshold 32, minus max 30 = 33, minus one
+        // = 32) drains `remaining` from 33 to 1 with charnum still 1;
+        // the inner while halves the threshold down to 1 without the
+        // `threshold == 1` guard firing (remaining 1 is never < 1), the
+        // outer loop ends, and the close check rejects symbol_len <= 1
+        // (a table needs at least two symbols). Layout: nibble 0 =
+        // table log 5; stream bits 4-9 = 63 (path 2: low 5 bits >= max
+        // 30, full 6-bit count 63). Bytes: 0xF0 sets stream bits 4-7,
+        // 0x03 sets stream bits 8-9.
+        let mut br = ByteReader::new(&[0xF0, 0x03, 0x00, 0x00]);
+        assert_err_with(
+            read_n_count(&mut br, 9, None, ZstdError::CorruptFseTable),
+            ZstdError::CorruptFseTable,
+        );
+    }
+
+    #[test]
+    fn weights_fse_s2_finished_break() {
+        // Two-symbol distribution (table log 5, counts 16/16) followed by
+        // an all-zero bitstream: the initial state lands on symbol 1's
+        // first row, then states collapse to 0; the stream exhausts
+        // exactly at an s2 transition and the s2.finished break flushes
+        // the state pair (7 full iterations + one s1 step + the break).
+        let section = [0x10, 0x3F, 0x00, 0x00, 0x00, 0x03];
+        let mut expected = vec![0u8; 17];
+        expected[0] = 1;
+        assert_eq!(decode_weights(&section), Ok(expected));
+    }
+
+    #[test]
+    fn weights_fse_output_cap_mid_loop() {
+        // Same distribution with a long all-ones stream: every row has
+        // nb_bits=1, so each iteration emits two symbols; the 255-symbol
+        // cap fires mid-loop before the stream runs out.
+        let mut section = vec![0x10, 0x3F, 0x00, 0x00, 0x00, 0x03];
+        section.extend_from_slice(&[0xFF; 29]);
+        section.push(0x04); // terminator at bit 2 of the last byte
+        assert_eq!(decode_weights(&section), Err(ZstdError::CorruptHuffWeights));
+    }
+
+    #[test]
+    fn weights_fse_output_cap_after_break() {
+        // Stream sized so the exhaustion lands exactly on the s1.finished
+        // break with 254 symbols already out: the break pushes two more,
+        // crossing the 255 cap after the loop.
+        let mut section = vec![0x10, 0x3F, 0x00, 0x00, 0x00, 0x03];
+        section.extend_from_slice(&[0xFF; 29]);
+        section.push(0x01); // terminator at bit 0 of the last byte
+        assert_eq!(decode_weights(&section), Err(ZstdError::CorruptHuffWeights));
+    }
+
+    #[test]
+    fn weights_fse_overread_close_rejects() {
+        // Table log 8 distribution (counts 128/128 — every row has
+        // nb_bits=1) with a two-byte trailing stream: the first state
+        // read consumes a full 8 bits, the second state's init then
+        // partially over-reads the single remaining bit (lenient
+        // zero-padding drives `avail` to -7), the s1.finished break
+        // fires, and the exact-consumption close check rejects the
+        // negative remainder. Header encoding: nibble 0 = 3 (table log
+        // 8); stream bits 0-7 = 129 (path-1 raw count for symbol 0:
+        // 129 < max 254); stream bits 8-15 = 255 (path-2 raw count for
+        // symbol 1: low 7 bits 127 >= max 126, full 8-bit count 255 >=
+        // 128 -> minus max 126 -> 129). The parse consumes three bytes
+        // in total (one realignment advance plus the final two-byte
+        // advance), leaving bytes [3..5] as the payload.
+        let section = [0x13, 0xF8, 0x0F, 0x00, 0x03];
+        assert_eq!(decode_weights(&section), Err(ZstdError::CorruptHuffWeights));
+    }
+
+    // -- Huffman table reading --------------------------------------------------
+
+    #[test]
+    fn huff_table_rejects_corrupt_weight_sets() {
+        // Empty / single-byte input.
+        assert_err_with(read_huff_table(&[]), ZstdError::LiteralsSectionTooSmall);
+        // Direct weights truncated mid-description.
+        assert_err_with(
+            read_huff_table(&[0xFF, 0x11]),
+            ZstdError::LiteralsSectionTooSmall,
+        );
+        // FSE weights truncated mid-description.
+        assert_err_with(
+            read_huff_table(&[0x05, 0x10, 0x3F]),
+            ZstdError::LiteralsSectionTooSmall,
+        );
+        // A weight above the table log cap.
+        assert_err_with(
+            read_huff_table(&[0x81, 0xC0]),
+            ZstdError::CorruptHuffWeights,
+        );
+        // All-zero weights: no Kraft mass at all.
+        assert_err_with(
+            read_huff_table(&[0x81, 0x00]),
+            ZstdError::CorruptHuffWeights,
+        );
+        // Four weight-11 symbols overflow the table log cap.
+        assert_err_with(
+            read_huff_table(&[0x83, 0xBB, 0xBB]),
+            ZstdError::CorruptHuffWeights,
+        );
+        // Weights [3, 1]: total 5 rounds to 8, remainder 3 is not a power
+        // of two (Kraft equality fails).
+        assert_err_with(
+            read_huff_table(&[0x81, 0x31]),
+            ZstdError::CorruptHuffWeights,
+        );
+        // A single weight-2 symbol leaves zero weight-1 symbols.
+        assert_err_with(
+            read_huff_table(&[0x80, 0x20]),
+            ZstdError::CorruptHuffWeights,
+        );
+    }
+
+    // -- Huffman stream decoding ------------------------------------------------
+
+    /// The shared test table: direct weights [1, 1] -> table log 2.
+    fn test_huff_table() -> HuffTable {
+        match read_huff_table(&[129, 0x11]) {
+            Ok((table, _)) => table,
+            Err(e) => panic!("table: {e:?}"),
+        }
+    }
+
+    #[test]
+    fn huff_decode_1x_error_paths() {
+        let table = test_huff_table();
+        // More symbols in the stream than the target allows.
+        assert_eq!(
+            huff_decode_1x(&table, &[0x11], 1),
+            Err(ZstdError::HuffOutputOverrun)
+        );
+        // A code consuming past the terminator overreads: one useful bit
+        // left, but the 2-bit code advances the cursor below zero.
+        assert_eq!(
+            huff_decode_1x(&table, &[0x02], 2),
+            Err(ZstdError::HuffStreamOverread)
+        );
+        // Clean exhaustion before the target size is reached: 0x05 holds
+        // exactly one 2-bit code, target asks for two symbols.
+        assert_eq!(
+            huff_decode_1x(&table, &[0x05], 2),
+            Err(ZstdError::HuffStreamNotConsumed)
+        );
+    }
+
+    #[test]
+    fn huff_decode_4x_layout_and_slots() {
+        let table = test_huff_table();
+        // Input shorter than the length header.
+        assert_eq!(
+            huff_decode_4x(&table, &[0; 5], 4),
+            Err(ZstdError::LiteralsSectionTooSmall)
+        );
+        // A stream reaching exactly the input end is rejected
+        // (klauspost parity): lengths [1, 0, 0], stream byte at the very
+        // end -> first slice check hits the boundary.
+        let mut input: Vec<u8> = Vec::new();
+        for len in [1u16, 0, 0] {
+            input.extend_from_slice(&len.to_le_bytes());
+        }
+        input.push(0x05);
+        assert_eq!(huff_decode_4x(&table, &input, 4), Err(ZstdError::Truncated));
+
+        // Happy path: four single-symbol streams (target 4).
+        let mut input: Vec<u8> = Vec::new();
+        for len in [1u16, 1, 1] {
+            input.extend_from_slice(&len.to_le_bytes());
+        }
+        input.extend_from_slice(&[0x05, 0x05, 0x05, 0x05]);
+        assert_eq!(huff_decode_4x(&table, &input, 4).unwrap(), vec![1, 1, 1, 1]);
+
+        // Slot clamping: target 5 -> slots [2, 2, 1, 0]; the last slot is
+        // skipped entirely. Bit order (LSB-first, first-read bit lands in
+        // the MSB slot): 0x11 has its terminator at bit 4, useful bits
+        // 0,0,0,1 -> first peek 0b00 -> symbol 0, second 0b01 -> symbol 1.
+        // The trailing byte keeps stream 2 from reaching the input end
+        // (which the reference rejects); slot 3 is zero, never decoded.
+        let mut input: Vec<u8> = Vec::new();
+        for len in [1u16, 1, 1] {
+            input.extend_from_slice(&len.to_le_bytes());
+        }
+        input.extend_from_slice(&[0x11, 0x11, 0x05, 0x00]);
+        let out = huff_decode_4x(&table, &input, 5).unwrap();
+        assert_eq!(out.len(), 5);
+        // Streams 0/1 decode two symbols each, stream 2 one (0x05 -> 1).
+        assert_eq!(&out[..2], &[0, 1]);
+        assert_eq!(&out[2..4], &[0, 1]);
+        assert_eq!(out[4], 1);
+    }
+
+    // -- Literals section --------------------------------------------------------
+
+    #[test]
+    fn literals_header_shapes_and_caps() {
+        let mut none = None;
+        // Shorter than any header.
+        assert_eq!(
+            decode_literals(&[0x00], 1024, &mut none),
+            Err(ZstdError::BlockTooSmall)
+        );
+        // Raw, 3-byte regen header truncated.
+        assert_eq!(
+            decode_literals(&[0x0C, 0x05], 1024, &mut none),
+            Err(ZstdError::BlockTooSmall)
+        );
+        // Raw, 3-byte regen header valid but body missing.
+        assert_eq!(
+            decode_literals(&[0x0C, 0x05, 0x00], 1024, &mut none),
+            Err(ZstdError::BlockTooSmall)
+        );
+        // Compressed, 3-byte header truncated.
+        assert_eq!(
+            decode_literals(&[0x22, 0x00], 1024, &mut none),
+            Err(ZstdError::BlockTooSmall)
+        );
+        // Compressed, 4-byte header truncated.
+        assert_eq!(
+            decode_literals(&[0x2A, 0x00, 0x00], 1024, &mut none),
+            Err(ZstdError::BlockTooSmall)
+        );
+        // Compressed, 5-byte header truncated.
+        assert_eq!(
+            decode_literals(&[0x2E, 0x00, 0x00, 0x00], 1024, &mut none),
+            Err(ZstdError::BlockTooSmall)
+        );
+        // Zero-length compressed bodies fail inside the table reader.
+        assert_eq!(
+            decode_literals(&[0x2A, 0x00, 0x00, 0x00], 1024, &mut none),
+            Err(ZstdError::LiteralsSectionTooSmall)
+        );
+        assert_eq!(
+            decode_literals(&[0x2E, 0x00, 0x00, 0x00, 0x00], 1024, &mut none),
+            Err(ZstdError::LiteralsSectionTooSmall)
+        );
+        // Regeneration beyond the window cap fails closed.
+        assert_eq!(
+            decode_literals(&[0xF2, 0x3F, 0x00], 100, &mut none),
+            Err(ZstdError::LiteralsTooLarge)
+        );
+        // RLE literals expand a single byte.
+        let (lits, consumed) = decode_literals(&[0x19, 0xAB], 1024, &mut none).unwrap();
+        assert_eq!(lits, vec![0xAB; 3]);
+        assert_eq!(consumed, 2);
+    }
+
+    #[test]
+    fn literals_twelve_bit_size_format() {
+        let mut none = None;
+        // Raw literals with the 12-bit size format: b0 carries the low
+        // size nibble in bits 4-7, data[1] the upper eight. regen = 2 |
+        // (1 << 4) = 18.
+        let mut data = vec![0x24, 0x01];
+        data.extend_from_slice(&[0xA5; 18]);
+        let (lits, consumed) = decode_literals(&data, 1024, &mut none).unwrap();
+        assert_eq!(lits.len(), 18);
+        assert!(lits.iter().all(|&b| b == 0xA5));
+        assert_eq!(consumed, 20);
+        // RLE literals with the same header shape: one body byte expands
+        // to the declared 18.
+        let (lits, consumed) = decode_literals(&[0x25, 0x01, 0xAB], 1024, &mut none).unwrap();
+        assert_eq!(lits, vec![0xAB; 18]);
+        assert_eq!(consumed, 3);
+    }
+
+    #[test]
+    fn treeless_and_compressed_four_stream_literals() {
+        // Treeless with four streams: history table reused, four
+        // single-symbol streams (lengths [1, 1, 1]).
+        let mut hist = Some(test_huff_table());
+        let data = [
+            0x47, 0x80, 0x02, // header: type 3, format 1 (4x), regen 4, comp 10
+            1, 0, 1, 0, 1, 0, // stream lengths
+            0x05, 0x05, 0x05, 0x05, // one symbol each
+        ];
+        let (lits, _) = decode_literals(&data, 1024, &mut hist).unwrap();
+        assert_eq!(lits, vec![1, 1, 1, 1]);
+
+        // Treeless single-stream: two bytes give exactly four symbols.
+        let mut hist = Some(test_huff_table());
+        let data = [0x43, 0x80, 0x00, 0x00, 0x01];
+        let (lits, _) = decode_literals(&data, 1024, &mut hist).unwrap();
+        assert_eq!(lits, vec![0, 0, 0, 0]);
+
+        // Compressed four streams: the table description prefixes the body.
+        let mut hist = None;
+        let data = [
+            0x46, 0x00, 0x03, // header: type 2, format 1 (4x), regen 4, comp 12
+            129, 0x11, // direct weights [1, 1]
+            1, 0, 1, 0, 1, 0, // stream lengths
+            0x05, 0x05, 0x05, 0x05, // one symbol each
+        ];
+        let (lits, _) = decode_literals(&data, 1024, &mut hist).unwrap();
+        assert_eq!(lits, vec![1, 1, 1, 1]);
+        // The history table was stored for later treeless blocks.
+        assert!(hist.is_some());
+    }
+
+    // -- Sequences section ---------------------------------------------------------
+
+    /// Builds the `decode_sequences` argument scaffolding with the given
+    /// repeat-offset history.
+    fn seq_scaffold(prev: [u32; 3]) -> ([Option<FseTable>; 3], [u32; 3], Vec<u8>) {
+        ([None, None, None], prev, Vec::new())
+    }
+
+    #[test]
+    fn sequences_header_shapes() {
+        // Empty section.
+        let (mut tables, mut prev, mut out) = seq_scaffold([1, 4, 8]);
+        assert_eq!(
+            decode_sequences(&[], b"", 1024, &mut tables, &mut prev, &mut out, &[]),
+            Err(ZstdError::BlockTooSmall)
+        );
+        // Two-byte sequence count without the second byte.
+        assert_eq!(
+            decode_sequences(&[200], b"", 1024, &mut tables, &mut prev, &mut out, &[]),
+            Err(ZstdError::BlockTooSmall)
+        );
+        // 0xFF count prefix without both extension bytes.
+        assert_eq!(
+            decode_sequences(&[255, 5], b"", 1024, &mut tables, &mut prev, &mut out, &[]),
+            Err(ZstdError::BlockTooSmall)
+        );
+        // Full 0xFF count form, then the mode byte is missing.
+        assert_eq!(
+            decode_sequences(
+                &[255, 0, 0],
+                b"",
+                1024,
+                &mut tables,
+                &mut prev,
+                &mut out,
+                &[]
+            ),
+            Err(ZstdError::BlockTooSmall)
+        );
+        // One sequence, no mode byte.
+        assert_eq!(
+            decode_sequences(&[1], b"", 1024, &mut tables, &mut prev, &mut out, &[]),
+            Err(ZstdError::BlockTooSmall)
+        );
+        // Reserved mode bits.
+        assert_eq!(
+            decode_sequences(&[1, 1], b"", 1024, &mut tables, &mut prev, &mut out, &[]),
+            Err(ZstdError::SequencesModeReservedBits)
+        );
+    }
+
+    #[test]
+    fn sequences_table_modes() {
+        // Predefined distributions for all three tables; the bitstream is
+        // missing entirely -> init fails.
+        let (mut tables, mut prev, mut out) = seq_scaffold([1, 4, 8]);
+        assert_eq!(
+            decode_sequences(&[1, 0], b"", 1024, &mut tables, &mut prev, &mut out, &[]),
+            Err(ZstdError::SeqStreamOverread)
+        );
+        // RLE mode for all three tables (mode byte 0x54: bit pairs
+        // 01/01/01, reserved low bits 00): missing symbol byte.
+        let (mut tables, mut prev, mut out) = seq_scaffold([1, 4, 8]);
+        assert_eq!(
+            decode_sequences(&[1, 0x54], b"", 1024, &mut tables, &mut prev, &mut out, &[]),
+            Err(ZstdError::BlockTooSmall)
+        );
+        // RLE symbol beyond the table vocabulary.
+        let (mut tables, mut prev, mut out) = seq_scaffold([1, 4, 8]);
+        assert_eq!(
+            decode_sequences(
+                &[1, 0x40, 36],
+                b"",
+                1024,
+                &mut tables,
+                &mut prev,
+                &mut out,
+                &[]
+            ),
+            Err(ZstdError::CorruptSymbolRange)
+        );
+        // Repeat mode without a history table fails at state init.
+        let (mut tables, mut prev, mut out) = seq_scaffold([1, 4, 8]);
+        assert_eq!(
+            decode_sequences(
+                &[1, 0xC0, 0x01],
+                b"",
+                1024,
+                &mut tables,
+                &mut prev,
+                &mut out,
+                &[]
+            ),
+            Err(ZstdError::CorruptFseTable)
+        );
+    }
+
+    #[test]
+    fn sequences_repeat_offset_resolution() {
+        // OF code 0 (baseline 0), LL code 0, ML code 0 (baseline 3): the
+        // zero-offset rules shift the repeat offset through the history.
+        let (mut tables, mut prev, mut out) = seq_scaffold([1, 4, 8]);
+        // Section: nSeqs=1, mode 0x54 (RLE everywhere), symbols
+        // LL=0, OF=0, ML=0; bitstream 0x01 has no useful bits (all
+        // add_bits are 0 -> zero reads, exact close passes).
+        let section = [1u8, 0x54, 0, 0, 0, 0x01];
+        // mo resolves to prev_offsets[1] = 4 via the repeat path.
+        assert_eq!(
+            decode_sequences(
+                &section,
+                b"",
+                1024,
+                &mut tables,
+                &mut prev,
+                &mut out,
+                b"ABCDEFGH"
+            ),
+            Ok(())
+        );
+        // The match copied from history: offset 4 into an 8-byte history
+        // starts at 'E', match length 3 (ML baseline).
+        assert_eq!(out, b"EFG");
+    }
+
+    #[test]
+    fn sequences_validation_errors() {
+        let (mut tables, mut prev, mut out) = seq_scaffold([0, 0, 0]);
+        // Zero offset with a positive match length.
+        let section = [1u8, 0x54, 1, 0, 0, 0x01];
+        assert_eq!(
+            decode_sequences(
+                &section,
+                b"\xAA",
+                1024,
+                &mut tables,
+                &mut prev,
+                &mut out,
+                &[]
+            ),
+            Err(ZstdError::BadSequence)
+        );
+
+        // Literal budget underflow: LL=3 with two literal bytes.
+        let (mut tables, mut prev, mut out) = seq_scaffold([1, 4, 8]);
+        let section = [1u8, 0x54, 3, 0, 0, 0x01];
+        assert_eq!(
+            decode_sequences(
+                &section,
+                b"\xAA\xBB",
+                1024,
+                &mut tables,
+                &mut prev,
+                &mut out,
+                &[]
+            ),
+            Err(ZstdError::BadSequence)
+        );
+
+        // In-loop output cap: window 4, match length 5 (ML code 2).
+        let (mut tables, mut prev, mut out) = seq_scaffold([1, 4, 8]);
+        let section = [1u8, 0x54, 0, 0, 2, 0x01];
+        assert_eq!(
+            decode_sequences(&section, b"", 4, &mut tables, &mut prev, &mut out, &[]),
+            Err(ZstdError::BlockOutputTooLarge)
+        );
+
+        // Post-loop output cap: the leftover literals push the total over.
+        let (mut tables, mut prev, mut out) = seq_scaffold([1, 4, 8]);
+        let section = [1u8, 0x54, 0, 0, 0, 0x01];
+        let lits = vec![0xAA; 10];
+        assert_eq!(
+            decode_sequences(&section, &lits, 4, &mut tables, &mut prev, &mut out, &[]),
+            Err(ZstdError::BlockOutputTooLarge)
+        );
+
+        // Match offset beyond the decoded history: window 4 with an empty
+        // history, the repeat path resolves mo to prev_offsets[1] = 4 and
+        // the execute-phase bound check rejects it.
+        let (mut tables, mut prev, mut out) = seq_scaffold([1, 4, 8]);
+        let section = [1u8, 0x54, 0, 0, 0, 0x01];
+        assert_eq!(
+            decode_sequences(&section, b"", 4, &mut tables, &mut prev, &mut out, &[]),
+            Err(ZstdError::BadMatchOffset)
+        );
+    }
+
+    #[test]
+    fn sequences_close_requires_exact_consumption() {
+        // Two RLE sequences with a one-bit leftover: the state update runs
+        // through the zero-bit path, then the strict close rejects.
+        let (mut tables, mut prev, mut out) = seq_scaffold([1, 4, 8]);
+        let section = [2u8, 0x54, 0, 0, 0, 0x03];
+        assert_eq!(
+            decode_sequences(&section, b"", 1024, &mut tables, &mut prev, &mut out, &[]),
+            Err(ZstdError::SeqStreamNotConsumed)
+        );
+    }
+
+    #[test]
+    fn sequences_history_copy_branches() {
+        // Offset 4 with a 4-byte history and match length 6: the copy
+        // spans the history tail and then overlaps the block output.
+        let (mut tables, mut prev, mut out) = seq_scaffold([4, 4, 4]);
+        // LL code 1 (baseline 1), OF code 0, ML code 3 (baseline 6).
+        let section = [1u8, 0x54, 1, 0, 3, 0x01];
+        decode_sequences(
+            &section,
+            b"\xAA",
+            1024,
+            &mut tables,
+            &mut prev,
+            &mut out,
+            b"\x01\x02\x03\x04",
+        )
+        .expect("decode");
+        // literals + history tail (3 bytes) + overlapping repeat (3).
+        assert_eq!(out, vec![0xAA, 0x02, 0x03, 0x04, 0xAA, 0x02, 0x03]);
+    }
+
+    #[test]
+    fn sequences_repeat_offset_history_shift() {
+        // Two sequences with OF code 1 (baseline 1, one extra bit): the
+        // first reads extra 0 -> mo 1 (Repeated_Offset1: the third
+        // history slot does NOT shift), the second reads extra 1 -> mo 2
+        // (Repeated_Offset2: the history pair shifts). Bitstream 0x05
+        // carries terminator bit 2; payload bits are read cursor-down
+        // (bit 1 = 0 first, then bit 0 = 1).
+        let (mut tables, mut prev, mut out) = seq_scaffold([1, 4, 8]);
+        // 2 sequences, all-RLE mode; LL code 1, OF code 1, ML code 3.
+        let section = [2u8, 0x54, 1, 1, 3, 0x05];
+        decode_sequences(
+            &section,
+            b"\xAA\xBB",
+            1024,
+            &mut tables,
+            &mut prev,
+            &mut out,
+            b"\x01\x02\x03\x04",
+        )
+        .expect("decode");
+        // The second sequence shifted the pair and stored Repeated_Offset2.
+        assert_eq!(prev, [8, 4, 1]);
+        // literals + history tail (3) + overlap (3) + literal + overlap (6).
+        assert_eq!(
+            out,
+            vec![
+                0xAA, 0x02, 0x03, 0x04, 0xAA, 0x02, 0x03, 0xBB, 0xAA, 0x02, 0x03, 0x04, 0xAA, 0x02,
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_repeat_offset_arms() {
+        // Code 3 subtracts one from Repeated_Offset1; zero fails closed.
+        assert_eq!(
+            resolve_repeat_offset(3, &[0, 0, 0]),
+            Err(ZstdError::ZeroRepeatOffset)
+        );
+        assert_eq!(resolve_repeat_offset(3, &[5, 0, 0]).unwrap(), 4);
+        // Codes 1/2 index the history directly.
+        assert_eq!(resolve_repeat_offset(1, &[9, 4, 8]).unwrap(), 4);
+        assert_eq!(resolve_repeat_offset(2, &[9, 4, 8]).unwrap(), 8);
+    }
+
+    #[test]
+    fn compressed_block_too_small() {
+        let mut tables = [None, None, None];
+        let mut prev = [1, 4, 8];
+        let mut huff = None;
+        let mut out = Vec::new();
+        assert_eq!(
+            decode_compressed_block(
+                &[0x00],
+                1024,
+                &mut tables,
+                &mut prev,
+                &mut huff,
+                &[],
+                &mut out
+            ),
+            Err(ZstdError::BlockTooSmall)
+        );
+    }
+
+    // -- Frame-level corruption shapes --------------------------------------------
+
+    #[test]
+    fn skippable_frame_truncation() {
+        // Skippable signature without the size field.
+        let input = [0x50, 0x2A, 0x4D, 0x18, 1, 2, 3];
+        assert_eq!(
+            decode_frame(&input, 1 << 20).unwrap_err(),
+            ZstdError::Truncated
+        );
+        // Declared payload larger than the input.
+        let mut input = vec![0x50, 0x2A, 0x4D, 0x18];
+        input.extend_from_slice(&10u32.to_le_bytes());
+        input.extend_from_slice(&[1, 2, 3, 4, 5]);
+        assert_eq!(
+            decode_frame(&input, 1 << 20).unwrap_err(),
+            ZstdError::Truncated
+        );
+    }
+
+    #[test]
+    fn frame_header_truncation_shapes() {
+        // Magic only: the FHD byte is missing.
+        assert_eq!(
+            decode_frame(&FRAME_MAGIC, 1 << 20).unwrap_err(),
+            ZstdError::Truncated
+        );
+        // Non-single-segment without the window descriptor.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x00);
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap_err(),
+            ZstdError::Truncated
+        );
+        // Single segment without the FCS byte.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x20);
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap_err(),
+            ZstdError::Truncated
+        );
+        // Block header truncated mid-field.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x20);
+        frame.push(1);
+        frame.push(0x01);
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap_err(),
+            ZstdError::Truncated
+        );
+        // Checksum flagged but absent.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x24); // single segment + checksum
+        frame.push(1);
+        frame.extend_from_slice(&raw_block(true, b"x"));
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap_err(),
+            ZstdError::Truncated
+        );
+    }
+
+    #[test]
+    fn dictionary_id_widths_and_truncation() {
+        // Two-byte dictionary ID (zero) decodes.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x02); // FHD: dict size 2
+        frame.push(0x00); // window descriptor (1 KiB)
+        frame.extend_from_slice(&[0, 0]); // dictionary ID
+        frame.extend_from_slice(&raw_block(true, b"x"));
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap().content,
+            b"x".to_vec()
+        );
+        // Four-byte dictionary ID (zero) decodes.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x03); // FHD: dict size 4
+        frame.push(0x00);
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        frame.extend_from_slice(&raw_block(true, b"y"));
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap().content,
+            b"y".to_vec()
+        );
+        // Truncated dictionary ID.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x02);
+        frame.push(0x00);
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap_err(),
+            ZstdError::Truncated
+        );
+        // Non-zero dictionary ID fails closed.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x02);
+        frame.push(0x00);
+        frame.extend_from_slice(&[1, 0]);
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap_err(),
+            ZstdError::DictionaryUnsupported
+        );
+    }
+
+    #[test]
+    fn wide_fcs_fields_and_reserved_values() {
+        // 4-byte FCS field.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0xA0); // v=2 (4-byte FCS) + single segment
+        frame.extend_from_slice(&3u32.to_le_bytes());
+        frame.extend_from_slice(&raw_block(true, b"abc"));
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap().content,
+            b"abc".to_vec()
+        );
+        // 8-byte FCS field.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0xE0); // v=3 (8-byte FCS) + single segment
+        frame.extend_from_slice(&2u64.to_le_bytes());
+        frame.extend_from_slice(&raw_block(true, b"ab"));
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap().content,
+            b"ab".to_vec()
+        );
+        // RFC-reserved FCS values fail closed (D-35 deviation).
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0xE0);
+        frame.extend_from_slice(&u64::MAX.to_le_bytes());
+        frame.extend_from_slice(&raw_block(true, b""));
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap_err(),
+            ZstdError::ReservedFrameContentSize
+        );
+    }
+
+    #[test]
+    fn single_segment_window_cap_and_block_shapes() {
+        // Compressed block declaring a size below the minimum.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x20);
+        frame.push(1);
+        frame.extend_from_slice(&[13, 0, 0]); // btype 2, size 1
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap_err(),
+            ZstdError::BlockTooSmall
+        );
+
+        // RLE block without its data byte.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x20);
+        frame.push(1);
+        frame.extend_from_slice(&[11, 0, 0]); // btype 1, size 1
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap_err(),
+            ZstdError::Truncated
+        );
+
+        // Compressed block truncated mid-body.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x20);
+        frame.push(5);
+        frame.extend_from_slice(&[45, 0, 0]); // btype 2, size 5
+        frame.extend_from_slice(&[0x22, 0xC0, 0x00]); // only 3 bytes present
+        assert_eq!(
+            decode_frame(&frame, 1 << 20).unwrap_err(),
+            ZstdError::Truncated
+        );
+    }
+
+    #[test]
+    fn in_loop_decoded_cap() {
+        // Two 600-byte raw blocks under a 1 KiB window: the second block
+        // pushes the content past the caller's hard cap.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x00); // non-single-segment
+        frame.push(0x00); // window descriptor (1 KiB)
+        frame.extend_from_slice(&raw_block(false, &vec![0xAA; 600]));
+        frame.extend_from_slice(&raw_block(true, &vec![0xBB; 600]));
+        assert_eq!(
+            decode_frame(&frame, 1024).unwrap_err(),
+            ZstdError::MaxDecodedExceeded
+        );
+    }
+
+    #[test]
+    fn single_segment_window_hard_cap() {
+        // Single-segment frame: the window derives from the FCS and must
+        // stay under the caller's hard cap.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(0x20);
+        frame.push(200); // FCS = 200 -> window = max(200, 1024) = 1024
+        frame.extend_from_slice(&raw_block(true, b"ab"));
+        assert_eq!(
+            decode_frame(&frame, 512).unwrap_err(),
+            ZstdError::MaxDecodedExceeded
         );
     }
 }

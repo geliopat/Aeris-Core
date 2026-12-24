@@ -620,8 +620,10 @@ impl Decoder<'_> {
                     .buffer
                     .get(next..next + 3)
                     .ok_or(MmdbError::Truncated)?;
+                // Three-byte big-endian length (the zero pad sits at the
+                // low end, not the high end).
                 (
-                    65821 + u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], 0])),
+                    65821 + u64::from(u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]])),
                     next + 3,
                 )
             }
@@ -851,13 +853,14 @@ impl Decoder<'_> {
     }
 }
 
+/// Test-only database builders shared across the crate's test modules
+/// (the mmdb reader tests and the matcher geodata tests). Not compiled
+/// outside `cfg(test)`.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod test_builders {
+    use super::{METADATA_MARKER, SEPARATOR_SIZE};
 
-    // -- test database builders -------------------------------------------
-
-    fn enc_string(text: &str) -> Vec<u8> {
+    pub(crate) fn enc_string(text: &str) -> Vec<u8> {
         let len = text.len();
         let mut out = Vec::with_capacity(len + 4);
         // Control byte with the spec's size escapes: < 29 inline, 29 →
@@ -883,7 +886,7 @@ mod tests {
         out
     }
 
-    fn enc_uint32(value: u32) -> Vec<u8> {
+    pub(crate) fn enc_uint32(value: u32) -> Vec<u8> {
         let bytes = value.to_be_bytes();
         // Minimal width; zero encodes as size 0 (spec: zero length = 0).
         let width = if value == 0 {
@@ -896,7 +899,7 @@ mod tests {
         out
     }
 
-    fn enc_uint64(value: u64) -> Vec<u8> {
+    pub(crate) fn enc_uint64(value: u64) -> Vec<u8> {
         let bytes = value.to_be_bytes();
         let width = if value == 0 {
             0
@@ -909,7 +912,7 @@ mod tests {
         out
     }
 
-    fn enc_map(pairs: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    pub(crate) fn enc_map(pairs: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut out = vec![0xE0 | pairs.len() as u8]; // type 7 (map)
         for (key, value) in pairs {
             out.extend_from_slice(&enc_string(key));
@@ -918,7 +921,7 @@ mod tests {
         out
     }
 
-    fn enc_metadata(
+    pub(crate) fn enc_metadata(
         database_type: &str,
         node_count: u32,
         record_size: u32,
@@ -940,7 +943,7 @@ mod tests {
 
     /// Builds a small IPv4 database: 2 nodes, 24-bit records, node 0
     /// left → data pointer at offset 0, both right records → empty.
-    fn build_country_db() -> Vec<u8> {
+    pub(crate) fn build_country_db() -> Vec<u8> {
         let node_count = 2u32;
         let data_pointer = node_count + SEPARATOR_SIZE as u32; // → data offset 0
         let mut tree = Vec::new();
@@ -962,6 +965,36 @@ mod tests {
         db
     }
 
+    /// Builds a small IPv4 ASN database (the `GeoLite2-ASN` record shape
+    /// the reference `ASNReader.LookupASN` reads): every address resolves
+    /// to the given ASN pair.
+    pub(crate) fn build_asn_db(asn: u32, org: &str) -> Vec<u8> {
+        let node_count = 2u32;
+        let data_pointer = node_count + SEPARATOR_SIZE as u32; // → data offset 0
+        let mut tree = Vec::new();
+        tree.extend_from_slice(&data_pointer.to_be_bytes()[1..]);
+        tree.extend_from_slice(&node_count.to_be_bytes()[1..]);
+        tree.extend_from_slice(&node_count.to_be_bytes()[1..]);
+        tree.extend_from_slice(&node_count.to_be_bytes()[1..]);
+        assert_eq!(tree.len(), 12);
+
+        let data = enc_map(&[
+            ("autonomous_system_number", enc_uint32(asn)),
+            ("autonomous_system_organization", enc_string(org)),
+        ]);
+        let mut db = tree;
+        db.extend_from_slice(&[0u8; SEPARATOR_SIZE]);
+        db.extend_from_slice(&data);
+        db.extend_from_slice(&enc_metadata("GeoLite2-ASN", node_count, 24, 4));
+        db
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_builders::*;
+    use super::*;
+
     // -- tests ---------------------------------------------------------------
 
     #[test]
@@ -977,6 +1010,11 @@ mod tests {
     fn missing_marker_rejected() {
         assert!(matches!(
             Mmdb::parse(b"no marker anywhere in this file......."),
+            Err(MmdbError::MissingMarker)
+        ));
+        // Input shorter than the marker itself.
+        assert!(matches!(
+            Mmdb::parse(b"short"),
             Err(MmdbError::MissingMarker)
         ));
     }
@@ -1163,5 +1201,526 @@ mod tests {
         let ip: IpAddr = "8.8.8.8".parse().unwrap();
         let value = db.lookup(ip).expect("lookup").expect("record");
         assert_eq!(value.get_map("k").and_then(MmdbValue::as_str), Some("v"));
+    }
+
+    // -- Error taxonomy -------------------------------------------------------
+
+    #[test]
+    fn mmdb_error_display_parity() {
+        // Every MmdbError arm renders a stable diagnostics message.
+        let cases: &[(MmdbError, &str)] = &[
+            (MmdbError::MissingMarker, "mmdb: missing metadata marker"),
+            (
+                MmdbError::MetadataTooLarge,
+                "mmdb: metadata section exceeds 128 KiB",
+            ),
+            (
+                MmdbError::MetadataInvalid("database_type"),
+                "mmdb: invalid metadata key \"database_type\"",
+            ),
+            (
+                MmdbError::UnsupportedRecordSize(20),
+                "mmdb: unsupported record size 20",
+            ),
+            (
+                MmdbError::UnsupportedIpVersion(5),
+                "mmdb: unsupported ip version 5",
+            ),
+            (
+                MmdbError::InconsistentSections,
+                "mmdb: search tree overlaps the data section",
+            ),
+            (MmdbError::Truncated, "mmdb: truncated input"),
+            (MmdbError::Utf8, "mmdb: invalid UTF-8 in string field"),
+            (MmdbError::UnknownType(12), "mmdb: unknown data type 12"),
+            (MmdbError::BadSize, "mmdb: bad payload size for type"),
+            (MmdbError::BadPointer, "mmdb: pointer outside the section"),
+            (
+                MmdbError::DepthExceeded,
+                "mmdb: data structure depth exceeded",
+            ),
+            (
+                MmdbError::ValueBudgetExceeded,
+                "mmdb: decoded value budget exceeded",
+            ),
+            (MmdbError::BadKey, "mmdb: map key is not a bounded string"),
+            (
+                MmdbError::FamilyMismatch,
+                "mmdb: IPv6 address in an IPv4-only database",
+            ),
+            (MmdbError::InvalidNode, "mmdb: invalid node in search tree"),
+            (MmdbError::Overflow, "mmdb: arithmetic overflow"),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), *expected);
+        }
+    }
+
+    #[test]
+    fn mmdb_debug_does_not_dump_the_bytes() {
+        // The Debug impl summarizes geometry without the owned buffer.
+        let db = Mmdb::parse(&build_country_db()).expect("parse");
+        let text = format!("{db:?}");
+        assert!(text.starts_with("Mmdb {"));
+        assert!(text.contains("GeoIP2-Country"));
+        // The owned buffer never reaches the output: the metadata marker
+        // present in the raw bytes must not appear in the summary.
+        assert!(
+            !text
+                .as_bytes()
+                .windows(METADATA_MARKER.len())
+                .any(|w| w == METADATA_MARKER)
+        );
+    }
+
+    // -- Parser geometry --------------------------------------------------------
+
+    /// Wraps a metadata block into a bare file: empty search tree, the
+    /// 16-byte separator, an empty data section, then the metadata.
+    fn meta_only(metadata: Vec<u8>) -> Vec<u8> {
+        let mut bytes = vec![0u8; SEPARATOR_SIZE];
+        bytes.extend_from_slice(&metadata);
+        bytes
+    }
+
+    #[test]
+    fn metadata_section_over_the_spec_bound_is_rejected() {
+        // Marker + more than 128 KiB of trailing bytes.
+        let mut bytes = METADATA_MARKER.to_vec();
+        bytes.extend_from_slice(&vec![0u8; MAX_METADATA_SIZE]);
+        assert_eq!(
+            Mmdb::parse(&bytes).unwrap_err(),
+            MmdbError::MetadataTooLarge
+        );
+    }
+
+    #[test]
+    fn unsupported_ip_version_is_rejected() {
+        let bytes = meta_only(enc_metadata("x", 0, 24, 5));
+        assert_eq!(
+            Mmdb::parse(&bytes).unwrap_err(),
+            MmdbError::UnsupportedIpVersion(5)
+        );
+    }
+
+    #[test]
+    fn search_tree_overlapping_the_data_section_is_rejected() {
+        // A million 24-bit nodes need 6 MiB of tree; the file has none.
+        let bytes = meta_only(enc_metadata("x", 1_000_000, 24, 4));
+        assert_eq!(
+            Mmdb::parse(&bytes).unwrap_err(),
+            MmdbError::InconsistentSections
+        );
+    }
+
+    #[test]
+    fn metadata_root_must_be_a_map() {
+        let mut bytes = METADATA_MARKER.to_vec();
+        bytes.extend_from_slice(&enc_string("not a map"));
+        assert_eq!(
+            Mmdb::parse(&bytes).unwrap_err(),
+            MmdbError::MetadataInvalid("root")
+        );
+    }
+
+    #[test]
+    fn unknown_metadata_keys_are_ignored() {
+        // meta_only expects the metadata block to start with the marker;
+        // enc_metadata is marker + map, so build the block explicitly.
+        let mut metadata = METADATA_MARKER.to_vec();
+        metadata.extend_from_slice(&enc_map(&[
+            ("database_type", enc_string("x")),
+            ("ip_version", enc_uint32(4)),
+            ("node_count", enc_uint32(0)),
+            ("record_size", enc_uint32(24)),
+            ("build_epoch", enc_uint64(7)),
+            ("description", enc_string("ignored extra key")),
+        ]));
+        let db = Mmdb::parse(&meta_only(metadata)).expect("parse");
+        assert_eq!(db.metadata().build_epoch, 7);
+    }
+
+    // -- Search tree geometry ----------------------------------------------------
+
+    /// Builds a database of the given type with 24-bit node records.
+    fn tree_db_typed(
+        database_type: &str,
+        node_count: u32,
+        ip_version: u32,
+        records: &[u32],
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut db = Vec::new();
+        for record in records {
+            db.extend_from_slice(&record.to_be_bytes()[1..]);
+        }
+        db.extend_from_slice(&[0u8; SEPARATOR_SIZE]);
+        db.extend_from_slice(data);
+        db.extend_from_slice(&enc_metadata(database_type, node_count, 24, ip_version));
+        db
+    }
+
+    /// Builds a 24-bit-record database of type `test`.
+    fn tree_db(node_count: u32, ip_version: u32, records: &[u32], data: &[u8]) -> Vec<u8> {
+        tree_db_typed("test", node_count, ip_version, records, data)
+    }
+
+    #[test]
+    fn ipv6_start_follows_left_branches() {
+        // IPv6 database: node 0 left -> 1, everything else -> 2 (== node
+        // count). The 96-branch walk stops at node 2.
+        let db_bytes = tree_db(2, 6, &[1, 2, 2, 2], &[]);
+        let db = Mmdb::parse(&db_bytes).expect("parse");
+        assert_eq!(db.ipv4_start(), 2);
+        // A native IPv6 address walks into the empty record.
+        let ip: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(db.lookup(ip), Ok(None));
+        // IPv4-mapped enters through the IPv4 start node (also empty).
+        let mapped: IpAddr = "::ffff:1.2.3.4".parse().unwrap();
+        assert_eq!(db.lookup(mapped), Ok(None));
+    }
+
+    #[test]
+    fn ipv4_start_stops_at_a_zero_node_count() {
+        // No nodes at all: the walk breaks on the first iteration.
+        let db = tree_db(0, 6, &[], &[]);
+        let db = Mmdb::parse(&db).expect("parse");
+        assert_eq!(db.ipv4_start(), 0);
+        let ip: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(db.lookup(ip), Ok(None));
+    }
+
+    #[test]
+    fn search_tree_ending_on_a_node_is_invalid() {
+        // Node 1 loops back to itself on the left branch: after all 32
+        // bits the walk still sits on node 1 < node_count.
+        let db_bytes = tree_db(2, 4, &[1, 2, 1, 2], &[]);
+        let db = Mmdb::parse(&db_bytes).expect("parse");
+        let ip: IpAddr = "0.0.0.0".parse().unwrap();
+        assert_eq!(db.lookup(ip), Err(MmdbError::InvalidNode));
+    }
+
+    #[test]
+    fn record_size_28_round_trip() {
+        // 28-bit records: node 0 left = 17 (data pointer), right = 1
+        // (empty). Left encoding: node[2] carries the value; right: the
+        // second record lives in bytes 3 (nibble) .. 6.
+        let mut tree = vec![0u8; 7];
+        tree[2] = 17; // left record = 17
+        tree[6] = 1; // right record = 1 == node_count
+        let mut db = tree;
+        db.extend_from_slice(&[0u8; SEPARATOR_SIZE]);
+        db.extend_from_slice(&enc_map(&[(
+            "country",
+            enc_map(&[("iso_code", enc_string("US"))]),
+        )]));
+        db.extend_from_slice(&enc_metadata("GeoIP2-Country", 1, 28, 4));
+
+        let db = Mmdb::parse(&db).expect("parse");
+        let ip: IpAddr = "1.2.3.4".parse().unwrap(); // first bit 0 -> left
+        assert_eq!(db.lookup_code(ip), vec!["us".to_owned()]);
+        let ip: IpAddr = "128.0.0.1".parse().unwrap(); // first bit 1 -> empty
+        assert_eq!(db.lookup_code(ip), Vec::<String>::new());
+    }
+
+    #[test]
+    fn record_size_32_round_trip() {
+        // 32-bit records: left in bytes 0..4, right in bytes 4..8.
+        let mut tree = vec![0u8; 8];
+        tree[3] = 17; // left record = 17
+        tree[7] = 1; // right record = 1 == node_count
+        let mut db = tree;
+        db.extend_from_slice(&[0u8; SEPARATOR_SIZE]);
+        db.extend_from_slice(&enc_map(&[(
+            "country",
+            enc_map(&[("iso_code", enc_string("US"))]),
+        )]));
+        db.extend_from_slice(&enc_metadata("GeoIP2-Country", 1, 32, 4));
+
+        let db = Mmdb::parse(&db).expect("parse");
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        assert_eq!(db.lookup_code(ip), vec!["us".to_owned()]);
+        let ip: IpAddr = "128.0.0.1".parse().unwrap();
+        assert_eq!(db.lookup_code(ip), Vec::<String>::new());
+    }
+
+    // -- lookup_code database-type branches --------------------------------------
+
+    /// Builds a single-node database whose record is `data`.
+    fn record_db(database_type: &str, data: &[u8]) -> Vec<u8> {
+        let node_count = 1u32;
+        let data_pointer = node_count + SEPARATOR_SIZE as u32;
+        let mut tree = Vec::new();
+        tree.extend_from_slice(&data_pointer.to_be_bytes()[1..]);
+        tree.extend_from_slice(&data_pointer.to_be_bytes()[1..]);
+        let mut db = tree;
+        db.extend_from_slice(&[0u8; SEPARATOR_SIZE]);
+        db.extend_from_slice(data);
+        db.extend_from_slice(&enc_metadata(database_type, node_count, 24, 4));
+        db
+    }
+
+    #[test]
+    fn lookup_code_sing_geoip_branch() {
+        let db = Mmdb::parse(&record_db("sing-geoip", &enc_string("SG"))).expect("parse");
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        assert_eq!(db.lookup_code(ip), vec!["SG".to_owned()]);
+
+        // Empty string yields nothing.
+        let db = Mmdb::parse(&record_db("sing-geoip", &enc_string(""))).expect("parse");
+        assert_eq!(db.lookup_code(ip), Vec::<String>::new());
+
+        // Non-string values yield nothing.
+        let db = Mmdb::parse(&record_db("sing-geoip", &enc_uint32(5))).expect("parse");
+        assert_eq!(db.lookup_code(ip), Vec::<String>::new());
+    }
+
+    #[test]
+    fn lookup_code_meta_geoip0_branch() {
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+
+        // Plain string record.
+        let db = Mmdb::parse(&record_db("Meta-geoip0", &enc_string("US"))).expect("parse");
+        assert_eq!(db.lookup_code(ip), vec!["US".to_owned()]);
+
+        // Array record: strings keep their order, other items are skipped.
+        let mut array = vec![0x02, 0x04]; // extended type 11 (array), 2 items
+        array.extend_from_slice(&enc_string("A"));
+        array.extend_from_slice(&enc_string("B"));
+        array.extend_from_slice(&enc_uint32(7)); // skipped: not a string
+        let db = Mmdb::parse(&record_db("Meta-geoip0", &array)).expect("parse");
+        assert_eq!(db.lookup_code(ip), vec!["A".to_owned(), "B".to_owned()]);
+
+        // Empty string and non-string/non-array shapes yield nothing.
+        let db = Mmdb::parse(&record_db("Meta-geoip0", &enc_string(""))).expect("parse");
+        assert_eq!(db.lookup_code(ip), Vec::<String>::new());
+        let db = Mmdb::parse(&record_db("Meta-geoip0", &enc_uint32(5))).expect("parse");
+        assert_eq!(db.lookup_code(ip), Vec::<String>::new());
+    }
+
+    #[test]
+    fn lookup_asn_empty_records_yield_reference_empties() {
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        // GeoLite2-ASN with an empty record reads as ASN "0".
+        let asn_db =
+            Mmdb::parse(&tree_db_typed("GeoLite2-ASN", 1, 4, &[1, 1], &[])).expect("parse");
+        assert_eq!(asn_db.lookup_asn(ip), ("0".to_owned(), String::new()));
+
+        // The ipinfo shape yields empty strings.
+        let asn_db = Mmdb::parse(&tree_db_typed(
+            "ipinfo generic_asn_free.mmdb",
+            1,
+            4,
+            &[1, 1],
+            &[],
+        ))
+        .expect("parse");
+        assert_eq!(asn_db.lookup_asn(ip), (String::new(), String::new()));
+    }
+
+    // -- MmdbValue accessors --------------------------------------------------------
+
+    #[test]
+    fn value_accessors_match_only_their_own_variant() {
+        let map = MmdbValue::Map(vec![("a".to_owned(), MmdbValue::Uint(1))]);
+        assert_eq!(map.get_map("a"), Some(&MmdbValue::Uint(1)));
+        assert_eq!(map.get_map("b"), None);
+        assert_eq!(MmdbValue::Uint(1).get_map("a"), None);
+        assert_eq!(MmdbValue::Str("s".to_owned()).as_str(), Some("s"));
+        assert_eq!(MmdbValue::Uint(1).as_str(), None);
+        assert_eq!(MmdbValue::Uint(7).as_uint(), Some(7));
+        assert_eq!(MmdbValue::Str("s".to_owned()).as_uint(), None);
+        assert_eq!(
+            MmdbValue::Array(vec![MmdbValue::Uint(1)]).as_array(),
+            Some(&[MmdbValue::Uint(1)][..])
+        );
+        assert_eq!(MmdbValue::Array(vec![]).as_array(), Some(&[][..]));
+        assert_eq!(MmdbValue::Uint(1).as_array(), None);
+    }
+
+    // -- Decoder type arms -----------------------------------------------------------
+
+    /// Decodes the single value at offset 0 of `buffer`.
+    fn decode_one(buffer: &[u8]) -> Result<MmdbValue, MmdbError> {
+        let mut decoder = Decoder {
+            buffer,
+            budget: MAX_VALUE_BUDGET,
+        };
+        decoder.value(0, 0).map(|(value, _)| value)
+    }
+
+    #[test]
+    fn decoder_fixed_width_types() {
+        // float64: control type 3, size 8.
+        let mut buffer = vec![0x68];
+        buffer.extend_from_slice(&1.5f64.to_be_bytes());
+        assert_eq!(decode_one(&buffer), Ok(MmdbValue::Float(1.5)));
+        // float64 with the wrong size.
+        assert_eq!(decode_one(&[0x69, 0x00]), Err(MmdbError::BadSize));
+        // float64 with a truncated payload.
+        assert_eq!(decode_one(&[0x68]), Err(MmdbError::Truncated));
+
+        // bytes: control type 4.
+        assert_eq!(
+            decode_one(&[0x83, 1, 2, 3]),
+            Ok(MmdbValue::Bytes(vec![1, 2, 3]))
+        );
+
+        // uint16: control type 5, size 2.
+        assert_eq!(decode_one(&[0xA2, 0x01, 0x00]), Ok(MmdbValue::Uint(256)));
+        // uint16 oversized payload.
+        assert_eq!(decode_one(&[0xA3, 1, 2, 3]), Err(MmdbError::BadSize));
+
+        // uint32: control type 6.
+        assert_eq!(decode_one(&[0xC2, 0x01, 0x02]), Ok(MmdbValue::Uint(0x0102)));
+
+        // float32: extended type 15 (next byte 8), size 4.
+        let mut buffer = vec![0x04, 0x08];
+        buffer.extend_from_slice(&1.0f32.to_be_bytes());
+        assert_eq!(decode_one(&buffer), Ok(MmdbValue::Float(1.0)));
+        // float32 with the wrong size.
+        assert_eq!(decode_one(&[0x05, 0x08]), Err(MmdbError::BadSize));
+    }
+
+    #[test]
+    fn decoder_extended_types() {
+        // uint128: extended type 10 (next byte 3), size 16, big-endian
+        // payload accumulation.
+        let mut buffer = vec![0x10, 0x03];
+        buffer.extend_from_slice(&[0u8; 14]);
+        buffer.push(0xAB);
+        buffer.push(0xCD);
+        assert_eq!(decode_one(&buffer), Ok(MmdbValue::Uint(0xABCD)));
+        // uint128 oversized size.
+        assert_eq!(decode_one(&[0x11, 0x03]), Err(MmdbError::BadSize));
+        // uint128 truncated payload.
+        assert_eq!(
+            decode_one(&[0x10, 0x03, 0x01, 0x02]),
+            Err(MmdbError::Truncated)
+        );
+
+        // int32: extended type 8 (next byte 1), size 4, two's complement.
+        assert_eq!(
+            decode_one(&[0x04, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]),
+            Ok(MmdbValue::Int(-1))
+        );
+        // int32 oversized size.
+        assert_eq!(decode_one(&[0x05, 0x01]), Err(MmdbError::BadSize));
+
+        // bool: extended type 14 (next byte 7); the size bit carries the
+        // value.
+        assert_eq!(decode_one(&[0x01, 0x07]), Ok(MmdbValue::Bool(true)));
+        assert_eq!(decode_one(&[0x00, 0x07]), Ok(MmdbValue::Bool(false)));
+        // bool oversized size.
+        assert_eq!(decode_one(&[0x02, 0x07]), Err(MmdbError::BadSize));
+
+        // Unknown extended type: next byte 5 resolves to type 12.
+        assert_eq!(decode_one(&[0x00, 0x05]), Err(MmdbError::UnknownType(12)));
+
+        // Extended control truncated (no type byte).
+        assert_eq!(decode_one(&[0x00]), Err(MmdbError::Truncated));
+    }
+
+    #[test]
+    fn decoder_array_and_map_shapes() {
+        // Array of two strings: extended type 11, size 2.
+        let mut buffer = vec![0x02, 0x04];
+        buffer.extend_from_slice(&enc_string("a"));
+        buffer.extend_from_slice(&enc_string("b"));
+        assert_eq!(
+            decode_one(&buffer),
+            Ok(MmdbValue::Array(vec![
+                MmdbValue::Str("a".to_owned()),
+                MmdbValue::Str("b".to_owned())
+            ]))
+        );
+
+        // Map with a duplicate key: the later value replaces the earlier.
+        // Both key/value pairs are single-byte strings (control 0x41).
+        let buffer = [0xE2, 0x41, b'k', 0x41, b'v', 0x41, b'k', 0x41, b'w'];
+        assert_eq!(
+            decode_one(&buffer),
+            Ok(MmdbValue::Map(vec![(
+                "k".to_owned(),
+                MmdbValue::Str("w".to_owned())
+            )]))
+        );
+    }
+
+    #[test]
+    fn decoder_string_escapes_and_failures() {
+        // Size escape 29 (+1 byte).
+        let text = "x".repeat(300);
+        let buffer = enc_string(&text);
+        assert_eq!(decode_one(&buffer), Ok(MmdbValue::Str(text)));
+        // Size escape 31 (+3 bytes).
+        let text = "y".repeat(70_000);
+        let buffer = enc_string(&text);
+        assert_eq!(decode_one(&buffer), Ok(MmdbValue::Str(text)));
+        // Escape 29 without its extra byte.
+        assert_eq!(decode_one(&[0x5D]), Err(MmdbError::Truncated));
+        // String payload truncated.
+        assert_eq!(decode_one(&[0x43, b'a']), Err(MmdbError::Truncated));
+        // Invalid UTF-8.
+        assert_eq!(decode_one(&[0x42, 0xFF, 0xFE]), Err(MmdbError::Utf8));
+    }
+
+    #[test]
+    fn decoder_pointer_resolution() {
+        // 1-byte pointer (size class 0, prefix 0) targeting a string:
+        // the target byte follows the control, and the string lives at
+        // offset 2.
+        let mut buffer = vec![0x20, 0x02];
+        buffer.extend_from_slice(&enc_string("p"));
+        assert_eq!(decode_one(&buffer), Ok(MmdbValue::Str("p".to_owned())));
+
+        // 4-byte pointer: the prefix collapses to zero.
+        let mut buffer = vec![0x38, 0, 0, 0, 5];
+        buffer.extend_from_slice(&enc_string("q"));
+        assert_eq!(decode_one(&buffer), Ok(MmdbValue::Str("q".to_owned())));
+
+        // Pointer past the section end.
+        assert_eq!(decode_one(&[0x20, 0x63]), Err(MmdbError::BadPointer));
+
+        // Pointer cycle: the depth guard fires before the budget. The
+        // guard permits 513 nested frames (reference parity:
+        // maxminddb-golang caps at the same 512), which exceeds the
+        // harness thread stack, so the decode runs on a thread with a
+        // generous explicit stack.
+        let handle = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| decode_one(&[0x20u8, 0x00]))
+            .expect("spawn");
+        let decoded = handle.join().expect("thread completes");
+        assert_eq!(decoded, Err(MmdbError::DepthExceeded));
+    }
+
+    #[test]
+    fn decoder_value_budget_guard() {
+        // The budget check precedes any decoding.
+        let mut decoder = Decoder {
+            buffer: &[0x40],
+            budget: 0,
+        };
+        assert_eq!(
+            decoder.value(0, 0).err(),
+            Some(MmdbError::ValueBudgetExceeded)
+        );
+    }
+
+    #[test]
+    fn decoder_key_failure_shapes() {
+        // Key that is neither a string nor a pointer chain.
+        assert_eq!(
+            decode_one(&[0xE1, 0xC1, 0x05, 0x00]),
+            Err(MmdbError::BadKey)
+        );
+        // Key pointer past the section end.
+        assert_eq!(
+            decode_one(&[0xE1, 0x20, 0x63, 0x41, b'v']),
+            Err(MmdbError::BadPointer)
+        );
+        // Key pointer cycling into itself exceeds the hop cap.
+        assert_eq!(decode_one(&[0xE1, 0x20, 0x01]), Err(MmdbError::BadKey));
     }
 }

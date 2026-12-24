@@ -844,4 +844,115 @@ mod tests {
         assert!(member_alive(&table, "zzz", "http://t"));
         assert_eq!(member_delay(&table, "zzz", "http://t"), NO_DELAY);
     }
+
+    #[test]
+    fn segments_view_error_display_and_blank_segment() {
+        // The `segments()` read-only view mirrors the parsed list exactly.
+        let ranges = parse_status_spec("200/400-499,500")
+            .expect("parse")
+            .expect("non-empty spec");
+        assert_eq!(
+            ranges.segments(),
+            &[
+                StatusRange {
+                    start: 200,
+                    end: 200
+                },
+                StatusRange {
+                    start: 400,
+                    end: 499
+                },
+                StatusRange {
+                    start: 500,
+                    end: 500
+                },
+            ]
+        );
+        assert!(ranges.check(404));
+        assert!(!ranges.check(302));
+
+        // Both Display arms (reference error texts).
+        let too_many = parse_status_spec(
+            &(1..=MAX_STATUS_RANGES + 1)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
+        .expect_err("29 segments must exceed the cap");
+        assert_eq!(too_many, StatusRangeError::TooManyRanges);
+        assert_eq!(
+            too_many.to_string(),
+            format!("too many ranges (maximum {MAX_STATUS_RANGES})")
+        );
+        let invalid = parse_status_spec("200/abc").expect_err("abc is not a bound");
+        assert_eq!(invalid, StatusRangeError::InvalidRange("abc".into()));
+        assert_eq!(invalid.to_string(), "invalid range: abc");
+
+        // A whitespace-only segment passes the outer empty-string skip but
+        // hits the blank guard inside `parse_status_segment`: reference
+        // `newIntRange("")` maps to 0..=0, matching here.
+        let blank = parse_status_spec("200/ /404")
+            .expect("parse")
+            .expect("non-empty spec");
+        assert_eq!(
+            blank.segments(),
+            &[
+                StatusRange {
+                    start: 200,
+                    end: 200
+                },
+                StatusRange { start: 0, end: 0 },
+                StatusRange {
+                    start: 404,
+                    end: 404
+                },
+            ]
+        );
+        assert!(blank.check(0));
+    }
+
+    #[test]
+    fn members_iterator_is_deterministic_and_testing_flag_tracks_rounds() {
+        // `members()` iterates the BTreeMap keys (deterministic order).
+        let mut table = MemberHealthTable::new();
+        let url = "http://health.test";
+        table.record(
+            "c",
+            url,
+            ProbeOutcome::Alive {
+                delay_ms: 30,
+                status: Some(200),
+            },
+            None,
+        );
+        table.record(
+            "a",
+            url,
+            ProbeOutcome::Alive {
+                delay_ms: 10,
+                status: Some(200),
+            },
+            None,
+        );
+        table.record("b", url, ProbeOutcome::Failed, None);
+        assert_eq!(table.members().collect::<Vec<_>>(), vec!["a", "b", "c"]);
+
+        // `testing()` mirrors the begin/end guard: a running round blocks
+        // re-entry, dial success keeps the failure count during a round,
+        // and the round tail clears both.
+        let mut state = HealthState::new();
+        assert!(!state.testing());
+        assert!(state.begin_health_check(1_000));
+        assert!(state.testing());
+        assert!(!state.begin_health_check(2_000), "dedup: round running");
+        for _ in 0..4 {
+            state.on_dial_failed(DialFailureKind::Transport, &HealthPolicy::default(), 3_000);
+        }
+        state.on_dial_success();
+        // on_dial_success during a round must not reset the count: one more
+        // failure still reaches the trigger at max_failed_times (5).
+        assert!(state.on_dial_failed(DialFailureKind::Transport, &HealthPolicy::default(), 3_100,));
+        state.end_health_check();
+        assert!(!state.testing());
+    }
 }
