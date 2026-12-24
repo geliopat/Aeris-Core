@@ -6,7 +6,7 @@
 //! TLS upgrade → VMess handshake → typed session (TCP stream / UDP datagram /
 //! packet-addr / XUDP-Mux).
 //!
-//! # Transport surface (slice A + P2 срезы H, I)
+//! # Transport surface (slice A + P2 срезы H, I, J, K)
 //!
 //! Proven and served here: **TCP + TLS** (the `connect_node` pattern, mirrored
 //! function-by-function) with all four VMess session commands, plus the P2
@@ -14,11 +14,15 @@
 //! upgrade`) и **plain HTTP** (`network: http`, Mihomo `StreamHTTPConn`
 //! семантика), plus the P2 срез I transport: **GUN** (`network: grpc`,
 //! `aeris-gun`), plus the P2 срез J transport: **h2** (`network: h2`,
-//! `aeris-h2`). Fail-closed on everything else:
+//! `aeris-h2`), plus the P2 срез K transport: **mKCP** (`network:
+//! mkcp`/`kcp`, `aeris-kcp`; TLS **сверх** KCP-соединения — семантика
+//! оркл `vmess.go dialContext` + default-ветка `StreamConnContext`).
+//! Fail-closed on everything else:
 //!
-//! * `network` other than `tcp`/`ws`/`http`/`grpc`/`h2` (mkcp/mekya/quic) —
-//!   [`ConnectError::Unsupported`]; Mihomo transport parity is the P2 queue
-//!   (PARITY §8), the gap is Aeris-level and identical across protocols.
+//! * `network` other than `tcp`/`ws`/`http`/`grpc`/`h2`/`mkcp`
+//!   (mekya/quic) — [`ConnectError::Unsupported`]; Mihomo transport parity
+//!   is the P2 queue (PARITY §8), the gap is Aeris-level and identical
+//!   across protocols.
 //! * `tls: false` (plaintext) — [`ConnectError::Unsupported`], mirroring the
 //!   VLESS slice precedent (TLS is mandatory on this surface).
 //! * `reality-opts` on a VMess node — [`ConnectError::Unsupported`]: clean
@@ -52,7 +56,7 @@ use std::sync::Arc;
 use aeris_transport::Transport;
 use rustls::ClientConfig;
 
-use crate::{ConnectError, GrpcOpts, H2Opts, HttpOpts, NodeNetwork, TargetSpec, WsOpts};
+use crate::{ConnectError, GrpcOpts, H2Opts, HttpOpts, MkcpOpts, NodeNetwork, TargetSpec, WsOpts};
 
 // ---------------------------------------------------------------------------
 // Session type aliases over the transport stream (P2 срез H)
@@ -130,6 +134,10 @@ pub struct VmessNodeSpec {
     /// `h2-opts` (используется только при `network == H2`; при другом
     /// транспорте инертен — семантика mihomo).
     pub h2_opts: Option<H2Opts>,
+    /// `mkcp-opts` (используется только при `network == Mkcp`; при другом
+    /// транспорте инертен — семантика mihomo). VMess — **единственный**
+    /// носитель mKCP (mihomo vless/trojan kcp-веток не имеют).
+    pub mkcp_opts: Option<MkcpOpts>,
     /// Нодный `alpn` (ALPN-матрица — [`crate::transport_alpn`]: vmess ws →
     /// хардкод `http/1.1`, нодный `alpn` игнорируется; http → нодный `alpn`;
     /// tcp → профиль вызывающей стороны без изменений).
@@ -145,8 +153,8 @@ impl VmessNodeSpec {
     /// concern from node identity.
     ///
     /// Fail-closed on this slice's scope (see the module docs): VMess over
-    /// TCP / WebSocket / plain HTTP / GUN with TLS is served; a `network`
-    /// outside that set (h2/mkcp/quic/…), `tls: false`, `reality-opts`, an
+    /// TCP / WebSocket / plain HTTP / GUN / h2 / mKCP with TLS is served; a
+    /// `network` outside that set (quic/…), `tls: false`, `reality-opts`, an
     /// unknown `cipher`/`packet-encoding` value, a missing `uuid`/`cipher`,
     /// or a malformed field is rejected rather than silently downgraded.
     pub fn from_proxy_json(
@@ -179,10 +187,10 @@ impl VmessNodeSpec {
             .and_then(|p| u16::try_from(p).ok())
             .ok_or(ConnectError::InvalidField("proxies[].port"))?;
 
-        // Network: `tcp` (default), `ws`, `http`, `grpc` и `h2` имеют
-        // проверенные connect-пути (P2 срез I добавил grpc, срез J — h2);
-        // остальное отклоняется fail-closed (quic/mkcp — очередь P2,
-        // PARITY §8).
+        // Network: `tcp` (default), `ws`, `http`, `grpc`, `h2` и
+        // `mkcp`/`kcp` имеют проверенные connect-пути (P2 срез I добавил
+        // grpc, срез J — h2, срез K — mkcp); остальное отклоняется
+        // fail-closed (quic/mekya — очередь P2, PARITY §8).
         let network = match obj
             .get("network")
             .and_then(serde_json::Value::as_str)
@@ -193,6 +201,7 @@ impl VmessNodeSpec {
             "http" => NodeNetwork::Http,
             "grpc" => NodeNetwork::Grpc,
             "h2" => NodeNetwork::H2,
+            "mkcp" | "kcp" => NodeNetwork::Mkcp,
             _ => return Err(ConnectError::Unsupported("network")),
         };
 
@@ -266,13 +275,14 @@ impl VmessNodeSpec {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
 
-        // Transport option blocks (P2 срез H + I + J): разбираются
+        // Transport option blocks (P2 срез H + I + J + K): разбираются
         // fail-closed независимо от `network`; при несоответствующем
         // транспорте блок инертен (семантика mihomo).
         let ws_opts = crate::parse_ws_opts(obj)?;
         let http_opts = crate::parse_http_opts(obj)?;
         let grpc_opts = crate::parse_grpc_opts(obj)?;
         let h2_opts = crate::parse_h2_opts(obj)?;
+        let mkcp_opts = crate::parse_mkcp_opts(obj)?;
         let alpn = crate::optional_str_array(obj, "alpn", "proxies[].alpn")?;
 
         Ok(Self {
@@ -292,6 +302,7 @@ impl VmessNodeSpec {
             http_opts,
             grpc_opts,
             h2_opts,
+            mkcp_opts,
             alpn,
             target,
         })
@@ -482,6 +493,19 @@ async fn dial_stream(
         NodeNetwork::H2 => Some(crate::h2_config_vless_vmess(spec.h2_opts.as_ref())),
         _ => None,
     };
+    // mKCP-параметры (оркл `vmess.go dialContext` case "mkcp"/"kcp":
+    // UDP-dial + `mkcp.Dial(MKCPOpts.Build())`; валидация инвариантов
+    // выполнена на разборе — `parse_mkcp_opts`).
+    let mkcp = match spec.network {
+        NodeNetwork::Mkcp => Some(
+            spec.mkcp_opts
+                .as_ref()
+                .map(MkcpOpts::to_config)
+                .transpose()?
+                .unwrap_or_default(),
+        ),
+        _ => None,
+    };
     crate::dial_transport(
         transport,
         &spec.server,
@@ -494,6 +518,7 @@ async fn dial_stream(
             http,
             gun,
             h2,
+            mkcp,
         },
     )
     .await
@@ -1060,9 +1085,10 @@ mod tests {
             VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "uuid": "" })), target()),
             Err(ConnectError::InvalidField("proxies[].uuid"))
         ));
-        // Unsupported networks: P2 срезы H/I/J подают tcp/ws/http/grpc/h2;
-        // остальное (gun/quic/mkcp — очередь P2) отклоняется fail-closed.
-        for net in ["gun", "quic", "mkcp"] {
+        // Unsupported networks: P2 срезы H/I/J/K подают tcp/ws/http/grpc/
+        // h2/mkcp; остальное (gun/quic/mekya — очередь P2) отклоняется
+        // fail-closed.
+        for net in ["gun", "quic", "mekya"] {
             assert!(
                 matches!(
                     VmessNodeSpec::from_proxy_json(
@@ -1121,6 +1147,128 @@ mod tests {
             VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "udp": "yes" })), target()),
             Err(ConnectError::InvalidField("proxies[].udp"))
         ));
+    }
+
+    #[test]
+    fn mkcp_network_accepted_and_opts_fail_closed() {
+        // P2 срез K: `mkcp`/`kcp` принимаются (VMess — единственный
+        // носитель mKCP).
+        for net in ["mkcp", "kcp"] {
+            let spec =
+                VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "network": net })), target())
+                    .expect("mkcp parse");
+            assert_eq!(spec.network, NodeNetwork::Mkcp, "network={net}");
+            assert!(spec.mkcp_opts.is_none());
+        }
+        // Полный блок: значения доходят до спеки без потерь.
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "network": "mkcp",
+                "mkcp-opts": {
+                    "mtu": 1200,
+                    "tti": 30,
+                    "uplink-capacity": 10,
+                    "downlink-capacity": 40,
+                    "congestion": true,
+                    "write-buffer": 1048576,
+                    "read-buffer": 1048576,
+                    "seed": "top-secret-seed",
+                    "header": "srtp"
+                }
+            })),
+            target(),
+        )
+        .expect("mkcp opts parse");
+        let opts = spec.mkcp_opts.expect("opts");
+        assert_eq!(opts.mtu, 1200);
+        assert_eq!(opts.tti, 30);
+        assert_eq!(opts.uplink_capacity, 10);
+        assert_eq!(opts.downlink_capacity, 40);
+        assert!(opts.congestion);
+        assert_eq!(opts.write_buffer, 1048576);
+        assert_eq!(opts.read_buffer, 1048576);
+        assert_eq!(opts.seed, "top-secret-seed");
+        assert_eq!(opts.header, "srtp");
+        // Блок инертен при чужой сети (парсится, не используется).
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "network": "tcp", "mkcp-opts": { "mtu": 1200 } })),
+            target(),
+        )
+        .expect("tcp parse");
+        assert!(spec.mkcp_opts.is_some());
+        // Неизвестный ключ → отказ (прецедент aeris-config).
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(
+                &vmess_json(json!({ "network": "mkcp", "mkcp-opts": { "mtp": 1 } })),
+                target(),
+            ),
+            Err(ConnectError::InvalidField("proxies[].mkcp-opts"))
+        ));
+        // Инварианты оркл: tti > 1000 (деление на 0 в оркл), mtu < 21
+        // (гейт Xray), буфер < mtu (вечная блокировка Write) — отказ на
+        // разборе; путь поля — без значений (секрет-гейт ниже).
+        for bad in [
+            json!({ "tti": 1001 }),
+            json!({ "mtu": 20 }),
+            json!({ "mtu": 65536 }),
+            json!({ "mtu": 1350, "write-buffer": 1000 }),
+            json!({ "mtu": 1350, "read-buffer": 1000 }),
+        ] {
+            assert!(
+                matches!(
+                    VmessNodeSpec::from_proxy_json(
+                        &vmess_json(json!({ "network": "mkcp", "mkcp-opts": bad })),
+                        target(),
+                    ),
+                    Err(ConnectError::InvalidField(_))
+                ),
+                "bad opts {bad}"
+            );
+        }
+        // Строгие типы: не-uint32 / не-bool / не-строка → отказ.
+        for bad in [
+            json!({ "mtu": -1 }),
+            json!({ "mtu": 1.5 }),
+            json!({ "congestion": "yes" }),
+            json!({ "seed": 42 }),
+            json!({ "header": true }),
+        ] {
+            assert!(
+                matches!(
+                    VmessNodeSpec::from_proxy_json(
+                        &vmess_json(json!({ "network": "mkcp", "mkcp-opts": bad })),
+                        target(),
+                    ),
+                    Err(ConnectError::InvalidField("proxies[].mkcp-opts"))
+                ),
+                "bad opts {bad}"
+            );
+        }
+        // `null`-значения эквивалентны отсутствию (оркл-дефолты).
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "network": "mkcp", "mkcp-opts": { "mtu": null, "seed": null } })),
+            target(),
+        )
+        .expect("null opts parse");
+        let opts = spec.mkcp_opts.expect("opts");
+        assert_eq!(opts.mtu, 0);
+        assert!(opts.seed.is_empty());
+    }
+
+    #[test]
+    fn mkcp_diagnostics_never_carry_the_seed() {
+        // Secret hygiene (AGENTS §2): путь поля — без значений; seed не
+        // утекает в текст ошибки.
+        let err = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "network": "mkcp",
+                "mkcp-opts": { "tti": 5000, "seed": "sup3r-s3cr3t-seed" }
+            })),
+            target(),
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(!text.contains("sup3r-s3cr3t-seed"), "seed leaked: {text}");
     }
 
     #[test]

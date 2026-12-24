@@ -23,8 +23,10 @@ use crate::{Error, mapping, nonempty, sequence, shape};
 
 /// `network` values the reference dispatches on (`Vless.StreamConnContext`;
 /// an absent value takes the default `tcp` branch). Case-sensitive: the
-/// reference switches on the exact string.
-const NETWORKS: &[&str] = &["tcp", "ws", "http", "h2", "grpc", "xhttp"];
+/// reference switches on the exact string. `mkcp`/`kcp` — mKCP-транспорт
+/// (Mihomo `vmess.go dialContext`; носитель — только vmess: carrier-гейт
+/// на уровне connect-слоя, прецедент h2/trojan).
+const NETWORKS: &[&str] = &["tcp", "ws", "http", "h2", "grpc", "xhttp", "mkcp", "kcp"];
 
 /// `flow` values for VLESS. The reference accepts only `xtls-rprx-vision`
 /// (`vless.XRV`) once the field reaches 16 bytes and silently drops shorter
@@ -261,6 +263,30 @@ const H2_STRING_FIELDS: &[&str] = &["path"];
 /// `:authority`; оркл выбирает случайный элемент на стрим).
 const H2_BLOCK_FIELDS: &[&str] = &["host"];
 
+/// `MKCPOptions` plain-string fields (Mihomo `adapter/outbound/vmess.go` @
+/// `af0c8cd6`: `Seed`, `Header`; носитель — только vmess: у vless/trojan
+/// kcp-блока нет). `seed` — секрет: схема проверяет только форму, значение
+/// в диагностику не выводится.
+const MKCP_STRING_FIELDS: &[&str] = &["seed", "header"];
+
+/// `MKCPOptions` integer fields (Go `uint32`: `MTU`, `TTI`, `UplinkCapacity`,
+/// `DownlinkCapacity`, `WriteBuffer`, `ReadBuffer`). Shape-level check only
+/// — диапазоны инвариантов оркл (tti 1..=1000, mtu 21..=65535, буферы не
+/// меньше mtu) валидирует connect-слой (`MkcpConfig::validate`);
+/// отрицательные и вне-`u32` значения отклоняются здесь (строго,
+/// прецедент `max-early-data`).
+const MKCP_INT_FIELDS: &[&str] = &[
+    "mtu",
+    "tti",
+    "uplink-capacity",
+    "downlink-capacity",
+    "write-buffer",
+    "read-buffer",
+];
+
+/// `MKCPOptions` bool fields (Go `bool`: `Congestion`).
+const MKCP_BOOL_FIELDS: &[&str] = &["congestion"];
+
 /// Validates the protocol-specific fields of one `proxies[]` entry. `kind` is
 /// the already-checked `type` value. Called after the common shape checks
 /// (name/type/server/port/dialer-proxy) in `ConfigDocument::check`.
@@ -412,6 +438,17 @@ pub(super) fn check_proxy(p: &Map<String, Value>, kind: &str) -> Result<(), Erro
             return Err(shape("proxies[].h2-opts"));
         }
         check_h2_opts(value, "proxies[].h2-opts")?;
+    }
+
+    if let Some(value) = p.get("mkcp-opts").filter(|v| !v.is_null()) {
+        // The reference carries `mkcp-opts` on vmess only
+        // (`VmessOption`.MKCPOpts): vless/trojan adapters have no kcp
+        // branch (mihomo их network dispatch тихо падает в TCP-default —
+        // Aeris несоответствие носителя отклоняет на connect-слое).
+        if kind != "vmess" {
+            return Err(shape("proxies[].mkcp-opts"));
+        }
+        check_mkcp_opts(value, "proxies[].mkcp-opts")?;
     }
 
     Ok(())
@@ -621,6 +658,31 @@ fn check_h2_opts(value: &Value, prefix: &str) -> Result<(), Error> {
     Ok(())
 }
 
+fn check_mkcp_opts(value: &Value, prefix: &str) -> Result<(), Error> {
+    let opts = mapping(value, prefix)?;
+    for key in opts.keys() {
+        let known = MKCP_STRING_FIELDS.contains(&key.as_str())
+            || MKCP_INT_FIELDS.contains(&key.as_str())
+            || MKCP_BOOL_FIELDS.contains(&key.as_str());
+        if !known {
+            return Err(shape(prefix));
+        }
+    }
+    for field in MKCP_STRING_FIELDS {
+        optional_string_at(opts, field, prefix)?;
+    }
+    for field in MKCP_INT_FIELDS {
+        optional_uint32_at(opts, field, prefix)?;
+    }
+    for field in MKCP_BOOL_FIELDS {
+        bool_field_at(opts, field, &format!("{prefix}.{field}"))?;
+    }
+    // Диапазонные инварианты оркл (tti 1..=1000, mtu 21..=65535, буферы
+    // >= mtu) — на уровне connect-слоя (`MkcpConfig::validate`); здесь —
+    // только форма (прецедент GRPC_INT_FIELDS).
+    Ok(())
+}
+
 /// Header map with multi-value semantics (Mihomo `HTTPOptions.Headers`,
 /// `map[string][]string`): non-empty keys, values are sequences of strings.
 /// Unlike [`check_string_map`], a plain string value is rejected — the
@@ -739,6 +801,17 @@ fn optional_int_at(map: &Map<String, Value>, field: &str, prefix: &str) -> Resul
     match map.get(field) {
         None | Some(Value::Null) => Ok(()),
         Some(value) if value.as_i64().is_some() => Ok(()),
+        Some(_) => Err(shape(&format!("{prefix}.{field}"))),
+    }
+}
+
+/// Path-aware optional-uint32 check. The reference unmarshals `MKCPOptions`
+/// numerics as Go `uint32`: negatives, floats and quoted numbers fail there
+/// too (строго, чем [`optional_int_at`] — соответствие оркл-типу).
+fn optional_uint32_at(map: &Map<String, Value>, field: &str, prefix: &str) -> Result<(), Error> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(()),
+        Some(value) if value.as_u64().is_some() => Ok(()),
         Some(_) => Err(shape(&format!("{prefix}.{field}"))),
     }
 }
@@ -1513,5 +1586,112 @@ mod tests {
         // Unknown key: опечатка отклоняется (референс игнорирует).
         let proxy = with(&base("vless"), "h2-opts", json!({ "hosts": ["a.example"] }));
         assert!(check(&proxy, "vless").is_err());
+    }
+
+    #[test]
+    fn mkcp_opts_schema_and_placement() {
+        let opts = json!({
+            "mtu": 1350,
+            "tti": 50,
+            "uplink-capacity": 5,
+            "downlink-capacity": 20,
+            "congestion": false,
+            "write-buffer": 2097152,
+            "read-buffer": 2097152,
+            "seed": "",
+            "header": "",
+        });
+        // The reference carries mkcp-opts on vmess only
+        // (`VmessOption`.MKCPOpts): vless/trojan kcp-веток не имеют.
+        assert!(check(&with(&base("vmess"), "mkcp-opts", opts.clone()), "vmess").is_ok());
+        // VLESS/Trojan: misplacement fails closed (kcp-транспорт
+        // отсутствует — носитель только vmess).
+        assert!(check(&with(&base("vless"), "mkcp-opts", opts.clone()), "vless").is_err());
+        assert!(check(&with(&base("trojan"), "mkcp-opts", opts.clone()), "trojan").is_err());
+        // Other protocol kinds: misplacement fails closed.
+        assert!(check(&with(&base("ss"), "mkcp-opts", opts.clone()), "ss").is_err());
+        // Null block is not set; a non-mapping block fails.
+        assert!(check(&with(&base("vmess"), "mkcp-opts", Value::Null), "vmess").is_ok());
+        assert!(check(&with(&base("vmess"), "mkcp-opts", json!("mkcp")), "vmess").is_err());
+        // Minimal block: пустой mkcp-opts допустим (все поля — оркл-
+        // дефолты; нулевые значения интерпретирует connect-слой).
+        assert!(check(&with(&base("vmess"), "mkcp-opts", json!({})), "vmess").is_ok());
+    }
+
+    #[test]
+    fn mkcp_opts_field_types() {
+        // seed/header: string only.
+        assert!(
+            check(
+                &with(&base("vmess"), "mkcp-opts", json!({ "seed": 42 })),
+                "vmess"
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &with(&base("vmess"), "mkcp-opts", json!({ "header": true })),
+                "vmess"
+            )
+            .is_err()
+        );
+        // Числовые поля: строгий uint32 (отрицательные/дробные/строки —
+        // fail; оркл-тип Go uint32).
+        for bad in [
+            json!({ "mtu": -1 }),
+            json!({ "tti": 1.5 }),
+            json!({ "mtu": "1350" }),
+            json!({ "write-buffer": -5 }),
+            json!({ "uplink-capacity": true }),
+        ] {
+            assert!(
+                check(&with(&base("vmess"), "mkcp-opts", bad.clone()), "vmess").is_err(),
+                "{bad}"
+            );
+        }
+        // congestion: строгий bool (null — fail-closed, прецедент
+        // bool_field_at).
+        assert!(
+            check(
+                &with(&base("vmess"), "mkcp-opts", json!({ "congestion": "yes" })),
+                "vmess"
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &with(&base("vmess"), "mkcp-opts", json!({ "congestion": null })),
+                "vmess"
+            )
+            .is_err()
+        );
+        // Null-значения числовых/строковых полей — не установлены
+        // (оркл-дефолты применит connect-слой).
+        let proxy = with(
+            &base("vmess"),
+            "mkcp-opts",
+            json!({ "mtu": null, "seed": null, "header": null }),
+        );
+        assert!(check(&proxy, "vmess").is_ok());
+        // Unknown key: опечатка отклоняется (референс игнорирует).
+        let proxy = with(&base("vmess"), "mkcp-opts", json!({ "mtp": 1 }));
+        assert!(check(&proxy, "vmess").is_err());
+        // Полный валидный блок.
+        let proxy = with(
+            &base("vmess"),
+            "mkcp-opts",
+            json!({
+                "mtu": 1200,
+                "tti": 30,
+                "uplink-capacity": 10,
+                "downlink-capacity": 40,
+                "congestion": true,
+                "write-buffer": 1048576,
+                "read-buffer": 1048576,
+                "seed": "s",
+                "header": "srtp"
+            }),
+        );
+        assert!(check(&proxy, "vmess").is_ok());
     }
 }

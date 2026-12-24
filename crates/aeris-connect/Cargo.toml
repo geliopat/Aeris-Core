@@ -100,6 +100,12 @@ aeris-gun = { version = "=0.1.0", path = "../aeris-gun" }
 # (h2/http/bytes/tokio/aws-lc-rs) уже в lock graph — единственный новый узел
 # графа — сам крейт (DEPENDENCY-POLICY).
 aeris-h2 = { version = "=0.1.0", path = "../aeris-h2" }
+# KCP/mKCP transport (P2 срез K): clean-room паритет mihomo `transport/mkcp`
+# @ af0c8cd6 (сегменты KCP + simpleAuth/GCM-обёртка + маскировки-заголовки +
+# машина состояний). Wire-формат идентичен Xray `transport/internet/kcp`
+# @ cb0b20e (наследие v2ray). Зависимости крейта (tokio/aws-lc-rs) уже в
+# lock graph — единственный новый узел графа — сам крейт (DEPENDENCY-POLICY).
+aeris-kcp = { version = "=0.1.0", path = "../aeris-kcp" }
 # SHA-1 one-shot digest for the VMess UUIDv5 derivation fallback (the
 # sing-vmess client resolves non-canonical user ids via uuid.NewV5(Nil, id);
 # gofrs/uuid parity vectors committed in the module tests). D-30 backend:

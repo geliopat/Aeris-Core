@@ -54,7 +54,7 @@
 | HTTP (plain) | ❌ (удалён в Xray 26 → XHTTP stream-one) | ✅ http-opts | ✅ срез P2-H (PR #50): `plain_http.rs` — побайтовый паритет первого запроса с оркл `metacubex/http`; mock-сервер + оракл-векторы; trojan `network: http` → fail-closed отказ | паритет закрыт (решение владельца — вариант «а») |
 | gRPC (GUN) | ✅ grpc (Xray 26 — настоящий grpc-go: путь `/<serviceName>/Tun`, `Hunk{data=1}`; деприкейт-варнинг) | ✅ gun @ `af0c8cd6` (`ServiceNameToPath` = `"/" + name + "/Tun"` — путь совпал с Xray 26) | ✅ срез P2-I: крейт `aeris-gun` (вендоренный форк h2 =0.4.21, ноль новых узлов графа); интероп 5/5 против реального Xray + стенд 3/3 + браузерная реплика 3/3 (владелец); разрывы: рантайм-PING (паритет конфигурации), рантайм-пулинг (отложен), h2c/no-grpc-header (отклонены/вне скоупа) | паритет закрыт |
 | HTTP/2 (h2-транспорт) | ❌ (Xray 26 отвергает `h2`/`h3`/`http` как удалённые) | ✅ h2-opts (mihomo-only; носители — vless/vmess, у trojan h2-транспорта нет) | ✅ срез P2-J: крейт `aeris-h2` — clean-room паритет `transport/vmess/h2.go` @ `af0c8cd6` + форк `metacubex/http` v0.1.8 (`3ffb994`): PUT-стрим, случайный `:authority` из `h2-opts.host` (пустой список → дефолт `www.example.com` — кривая mihomo `Default()`), `:path` пустой → `/`, `accept-encoding: identity`, `user-agent: Go-http-client/2.0`, БЕЗ content-length (потоковое тело); ALPN хардкод `["h2"]` (нодный `alpn` игнорируется); SNI = servername ?? хост узла; trojan `network: h2` → fail-closed отказ; отклонение от оркл: гейт `:status == 200` (fail-closed, прецедент GUN — оркл статус не сверяет); реконнект-ветка оркл мертва (форк никогда не ставит `Response.Close` в h2) → один PUT-стрим на коннект; интероп: мок-сервер + оракл-векторы головы (прецедент среза H) + стенд 4/4 против официального оркла Xray v24.11.30 (последний релиз с h2-сервером, удалён в `ae62a0fb`; зонд vless/vmess TCP+UDP) + браузерная реплика D-49 (ipleak.net, «работает») | паритет закрыт (mihomo-only фича) |
-| KCP / mKCP | ✅ kcp | ✅ mkcp/kcptun | ❌ | паритет (низкий приоритет — DPI-чувствительный транспорт) |
+| KCP / mKCP | ✅ kcp | ✅ mkcp/kcptun | ✅ срез P2-K: крейт `aeris-kcp` — clean-room паритет `transport/mkcp` @ `af0c8cd6` (сегментный wire: conv/cmd/option BE, timestamp/number/sendingNext/payloadLen, ACK-окна, CmdOnly, RTT-оценка srtt/rttVar с квирком «ACK с номером 0 не обновляет RTT», flush-цикл TTI, idle/terminating-таймауты, cwnd×20 при Congestion, PING 3000 мс; обёртки simple-auth `[fnv1a32][len BE][plain]` + xorfwd и AES-128-GCM `sha256(seed)[:16]` с 12B nonce; заголовки none/srtp/utp/wechat-video/dtls/wireguard); носитель — **только vmess** (`network: mkcp`/`kcp`), VLESS/trojan mkcp — fail-closed отказ (прецедент REALITY-гейта); kcptun — заблокированный носитель (отдельный протокол плагина classic-Shadowsocks, задокументировано); Xray-сервер (`kcpSettings` + `finalmask.udp` `mkcp-legacy`) покрывает все три формы масок: simple / AES-GCM (`value`) / srtp-заголовок (`header`); **порядок масок Xray — JSON `[auth, header]`** (`NewFinalMask` реверсит список → wire `[header][sealed]` — подтверждено Go-зондом на оркле Xray 26, иначе сервер берёт 4 байта заголовка из области подписи → `invalid auth`); интероп: оракул-фикстуры 44 вектора (Go-оркл харнесс, коммитятся) + стенд 4/4 (default/seed/header/комбо GCM+srtp: эхо-байты, egress IP стенда, example.com HTTP 200) | паритет закрыт (DPI-чувствительный транспорт; низкий приоритет — см. D-42) |
 | QUIC/HTTP-3 (самостоят.) | ✅ quic | ✅ (через транспорты) | 🟡 (h3 как транспорт XHTTP ✅; самостоятельный QUIC-транспорт VLESS ❌) | паритет |
 | MeKya | ❌ | ✅ mekya-opts | ❌ | вне Xray; D-34-кандидат |
 | Hysteria/Masque/ShadowQuic-транспорты | ✅/—/— | ✅ | ❌ | см. протоколы |
@@ -161,8 +161,8 @@ STATUS); решение владельца 2026-12-24: ретрай с друг�
 нужен — инстанс :61102 погашен, раунд закрыт как невыполнимый на
 стенде (UFW не тронут).
 
-**P2 (паритет транспортов Mihomo-конфигов):** закрыты срезы H, I и J —
-срез H: WebSocket, HTTPUpgrade, plain `network: http` (PR #50 — крейт
+**P2 (паритет транспортов Mihomo-конфигов):** закрыты все четыре среза
+— срез H: WebSocket, HTTPUpgrade, plain `network: http` (PR #50 — крейт
 `aeris-websocket`, интероп против реального Xray + стенд + браузерная
 реплика); срез I: gRPC/GUN (крейт `aeris-gun`, интероп 5/5 против
 реального Xray + стенд 3/3 + браузерная реплика 3/3; разрывы —
@@ -170,8 +170,11 @@ STATUS); решение владельца 2026-12-24: ретрай с друг�
 `aeris-h2` — mihomo-only фича, Xray 26 транспорт отвергает; мок-сервер +
 оракул-векторы головы PUT-запроса; стенд 4/4 против официального оркла
 Xray v24.11.30 — последний релиз с h2-сервером, пин в sources.json — +
-браузерная реплика D-49 ipleak.net, «работает»; см. STATUS);
-остаток: KCP/mKCP (P2-K, низкий приоритет).
+браузерная реплика D-49 ipleak.net, «работает»; см. STATUS); срез K:
+KCP/mKCP (крейт `aeris-kcp`, носитель — vmess; оракул-фикстуры 44
+вектора + стенд 4/4 против Xray 26 во всех трёх формах масок;
+порядок масок Xray `[auth, header]` задокументирован по Go-зонду — см.
+§2 и STATUS).
 
 **P3 (этапы 7–11 по ROADMAP):** DNS-рантайм, маршрутизация/группы, TUN, DPI.
 
@@ -207,9 +210,11 @@ P1→P2→P3 после аудита.
 
 Каждая строка матрицы с этапом 1–8 теперь либо ✅ закрыта (доказательства
 9.1), либо явно закреплена: **P1** — PROTO-02 + остаток WG/AWG (D-42);
-**P2** — `network: h2` (P2-J), затем KCP/mKCP (P2-K);
-WebSocket/HTTPUpgrade/plain HTTP закрыты срезом H (PR #50),
-gRPC/GUN — срезом I (крейт `aeris-gun`, интероп 5/5 + стенд 3/3);
+**P2** — закрыт полностью: WebSocket/HTTPUpgrade/plain HTTP — срез H
+(PR #50), gRPC/GUN — срез I (крейт `aeris-gun`, интероп 5/5 + стенд
+3/3), `network: h2` — срез J (крейт `aeris-h2`, стенд 4/4 + браузерная
+реплика), KCP/mKCP — срез K (крейт `aeris-kcp`, оракул-фикстуры +
+стенд 4/4, носитель vmess; kcptun — заблокированный носитель);
 **P3** — DNS-остаток этапа 7 (system/dhcp/rcode, redir-host,
 use-system-hosts/lan, DNSSEC-цепочка до корня), рантайм-применение
 маршрутизации/групп/провайдеров/гео (этап 11, D-45), TUN (этап 9),
