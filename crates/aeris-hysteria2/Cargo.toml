@@ -1,0 +1,40 @@
+[package]
+name = "aeris-hysteria2"
+description = "Hysteria2 protocol codec and sessions for Aeris (PROTO-02, P1 slice D)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# QUIC + HTTP/3 стек: те же залоченные версии, что и aeris-dns (DoQ/DoH-H3)
+# и aeris-xhttp-transport — новых upstream не добавляет (DEPENDENCY-POLICY).
+# D-30: крипто только через aws-lc-rs (форк rustls 0.23.49), без ring.
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+# HTTP/3 для auth-обмена (POST https://hysteria/auth → 233): h3 + quinn-адаптер,
+# те же пины, что и DoH H3 в aeris-dns (Cargo.lock, cargo-deny clean).
+h3 = "=0.0.9"
+h3-quinn = "=0.0.12"
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+# Async-рантайм для QUIC I/O (тот же baseline, что и aeris-dns + "net" для UDP
+# + "sync" для mpsc-диспетчеризации UDP-сессий).
+tokio = { version = "=1.54.1", features = ["rt", "time", "io-util", "net", "sync"] }
+# Bytes — тип датаграмм quinn::send_datagram (тот же пин, что в локе через
+# h3-quinn/hyper — новых узлов не добавляет).
+bytes = "=1.12.2"
+# hyper::Request — тип запроса для h3::client (как в doh_h3.rs / aeris-xhttp-transport).
+hyper = { version = "=1.13.1", features = ["client"] }
+# OS CSPRNG для паддингов/сессионных идентификаторов (тот же пин и бэкенд,
+# что и aeris-shadowsocks2022/aeris-vmess — D-30: только aws-lc-rs; узел уже
+# в графе лока через форк rustls). Случайность инжектируется через Rng-трейт,
+# чтобы юнит-тесты оставались детерминированными (конвенция ss2022).
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
+
+[dev-dependencies]
+# Base64 (стандартный алфавит) — разбор PEM-сертификата в интероп-спайке и
+# пробах. В lib не используется.
+base64 = "=0.23.1"
+# tokio: макрос для #[tokio::test] в удалённых пробах (те же пины/фичи, что в
+# dev-deps aeris-shadowsocks2022 — прецедент среза C; в прод-зависимости
+# фичи не добавляются).
+tokio = { version = "=1.54.1", features = ["macros"] }
