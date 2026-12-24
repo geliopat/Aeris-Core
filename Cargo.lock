@@ -13,6 +13,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-anytls"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "md5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "aeris-config"
 version = "0.1.0"
 dependencies = [

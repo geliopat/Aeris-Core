@@ -1,0 +1,38 @@
+[package]
+name = "aeris-anytls"
+description = "AnyTLS protocol codec, session multiplexer and client for Aeris (PROTO-02, P1 slice F)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Async-рантайм: тот же baseline, что у aeris-tuic ("net" — TCP-сокет,
+# "sync" — mpsc-очереди multiplexer'а, "time" — SYN-watcher/таймауты).
+tokio = { version = "=1.54.1", features = ["rt", "time", "io-util", "net", "sync"] }
+# TLS-стек: форк rustls 0.23.49 (D-30: крипто только через aws-lc-rs, без
+# ring) + tokio-rustls для асинхронного TCP+TLS-стрима. Те же пины и фичи,
+# что в aeris-tuic (rustls) и aeris-connect (tokio-rustls) — новых узлов
+# графа зависимостей нет (DEPENDENCY-POLICY).
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+# SHA-256 для аутентификации (sha256(password) — 32 байта на wire).
+# sha2 =0.10.9 уже в локе через aeris-vmess/aeris-trojan — прямого нового
+# узла нет.
+sha2 = "=0.10.9"
+# MD5 для padding-md5 в settings-кадре (сравнение схем с сервером).
+# md5 =0.7.0 уже в локе через aeris-vmess — прямого нового узла нет.
+md5 = "=0.7.0"
+# OS CSPRNG для случайных размеров padding-записей (случайность
+# инжектируется через Rng-трейт — конвенция ss2022/hy2/tuic; прод — OsRng
+# через aws-lc-rs, D-30). Узел уже в графе лока через форк rustls.
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
+
+[dev-dependencies]
+# tokio: макрос #[tokio::test] + multi-thread рантайм для интероп-тестов
+# (прецедент среза C/D/E).
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net"] }
+# Оркл-фикстуры (тесты реплея кодека): те же залоченные пины, что в
+# aeris-tuic / aeris-shadowsocks2022 / aeris-hysteria2.
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
