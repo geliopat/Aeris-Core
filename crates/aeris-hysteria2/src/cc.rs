@@ -61,6 +61,27 @@
 //!    влияния нет).
 //! 6. **RTT** — `RttEstimator::get()` (smoothed или latest) ≈ `SmoothedRTT()`
 //!    референса; до первого ACK → 10240 (референс: ветка `rtt <= 0`).
+//! 7. **Floor окна 2×MTU вместо 1×.** Референс клампит cwnd снизу
+//!    `maxDatagramSize`. У quinn врата отправки
+//!    `in_flight + segment_size >= window` (`quinn-proto/src/connection/
+//!    mod.rs`, строгое `>=`): окно, равное размеру сегмента, блокирует
+//!    отправку даже при `in_flight == 0`, а ACK для разблокировки никогда
+//!    не придёт — взаимная блокировка на низкортовом пути, где
+//!    `bps · rtt < MTU` (loopback/LAN/близкий VPS при малом `bps`).
+//!    Floor = `2 · maxDatagramSize` — идиома самого quinn
+//!    (`NewReno/Cubic::minimum_window == 2 * current_mtu`):
+//!    `0 + MTU < 2·MTU` — прогресс гарантирован.
+//! 8. **Ограничение скорости на низкортовых путях деградирует.** У
+//!    референса скорость держит токен-бакет-пейсер (пакетный уровень,
+//!    `internal/congestion/common/pacer.go`), а cwnd — рыхлый задний
+//!    предел. API `Controller` у quinn хука задержки отправки не имеет, а
+//!    встроенный pacer производен от `window / RTT`
+//!    (`quinn-proto/src/connection/pacing.rs`): при `bps · RTT < 2·MTU`
+//!    доминирует floor-окно и устойчивая скорость ≈ `2·MTU / RTT` > bps —
+//!    отправка идёт быстрее заданной (без зависаний). Точное ограничение
+//!    при любом RTT требует пакетного пейсера, которого API quinn не
+//!    даёт — физический блокер паритета; на WAN-путях (`bps · RTT >>
+//!    2·MTU`) поведение точно как у референса (интероп-раунд стенда mw).
 //!
 //! # Зависимость от `quinn-proto`
 //!
@@ -167,6 +188,11 @@ const MIN_SAMPLE_COUNT: u64 = 50;
 const MIN_ACK_RATE: f64 = 0.8;
 /// Окно при неизвестном RTT (референс `GetCongestionWindow`: `rtt <= 0`).
 const RTT_UNKNOWN_WINDOW: u64 = 10_240;
+/// Floor-множитель окна brutal (отклонение 7 в доке модуля): врата quinn
+/// `in_flight + segment >= window` со строгим `>=` блокируют пакет,
+/// равный окну, → окно должно строго превышать сегмент; `2 · MTU` —
+/// идиома quinn (`NewReno/Cubic::minimum_window`).
+const WINDOW_FLOOR_MULTIPLIER: u64 = 2;
 
 /// Счётчики одного секундного слота (референс `pktInfo`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,8 +282,8 @@ impl BrutalCore {
     }
 }
 
-/// Окно brutal (адаптация `GetCongestionWindow` референса; отклонение 1 —
-/// множитель свёрнут в ×1, см. доку модуля).
+/// Окно brutal (адаптация `GetCongestionWindow` референса; отклонения 1 и 7
+/// в доке модуля — множитель свёрнут в ×1, floor удвоен).
 ///
 /// f64-арифметика как в референсе (Go `float64`); усечение к `u64`
 /// насыщающее; не-финитные значения → потолок окна.
@@ -272,8 +298,10 @@ fn compute_window(bps: u64, rtt: Duration, ack_rate: f64, max_datagram_size: u64
     }
     // Усечение как в референсе (Go float→int truncates); насыщение безопасно.
     let cwnd = cwnd as u64;
-    // Референс: `if cwnd < maxDatagramSize { cwnd = maxDatagramSize }`.
-    cwnd.max(max_datagram_size)
+    // Референс: `if cwnd < maxDatagramSize { cwnd = maxDatagramSize }`;
+    // у нас floor = 2·MTU (отклонение 7): врата quinn `>=` требуют окно,
+    // строго большее сегмента, иначе взаимная блокировка на низком RTT.
+    cwnd.max(max_datagram_size.saturating_mul(WINDOW_FLOOR_MULTIPLIER))
 }
 
 // ---------------------------------------------------------------------------
@@ -654,10 +682,10 @@ mod tests {
             compute_window(1_000_000, Duration::from_millis(50), 0.8, 1200),
             62_500
         );
-        // Floor: окно не меньше maxDatagramSize.
+        // Floor: окно не меньше 2·MTU (отклонение 7 — врата quinn `>=`).
         assert_eq!(
             compute_window(1_000, Duration::from_millis(1), 1.0, 1200),
-            1200
+            2400
         );
         // RTT нулевой → ветка референса `rtt <= 0`.
         assert_eq!(
@@ -666,7 +694,32 @@ mod tests {
         );
         // Насыщение без паники (гигантский bps).
         let huge = compute_window(u64::MAX, Duration::from_secs(1), 1.0, 1200);
-        assert!(huge >= 1200, "насыщение: {huge}");
+        assert!(huge >= 2400, "насыщение: {huge}");
+    }
+
+    /// Регрессия взаимной блокировки (отклонение 7): на низкортовом пути
+    /// (loopback/LAN, интероп Xray 127.0.0.1) `bps · rtt` мало — floor-
+    /// окно должно СТРОГО превышать размер сегмента, иначе врата quinn
+    /// `in_flight(0) + segment >= window` блокируют отправку навсегда
+    /// (ACK для разблокировки не появляется).
+    #[test]
+    fn compute_window_low_rtt_strictly_above_segment() {
+        for mtu in [1200u64, 1472] {
+            for bps in [262_144u64, 1_000_000, 10_000_000, 100_000_000] {
+                for rtt_us in [50u64, 200, 1_000] {
+                    let window = compute_window(bps, Duration::from_micros(rtt_us), 1.0, mtu);
+                    assert!(
+                        window > mtu,
+                        "окно {window} должно строго превышать сегмент {mtu} \
+                         (bps={bps}, rtt={rtt_us}мкс)"
+                    );
+                    assert!(window >= mtu * WINDOW_FLOOR_MULTIPLIER);
+                }
+            }
+        }
+        // ACK-rate < 1 увеличивает cwnd, но floor действует всегда.
+        let w = compute_window(262_144, Duration::from_micros(50), 0.8, 1472);
+        assert!(w >= 1472 * 2, "floor при ack_rate=0.8: {w}");
     }
 
     // --- BrutalCore: слоты и ackRate ---
