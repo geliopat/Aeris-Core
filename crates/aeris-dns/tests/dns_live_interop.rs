@@ -424,6 +424,256 @@ fn dnssec_live_cloudflare() {
     println!("GATE PASS: DNSSEC DS anchor digest matches a DNSKEY (RFC 4034 §5.1.4)");
 }
 
+/// P3-B live gate (D-51): DNSSEC chain validation to the IANA root
+/// anchor, two parts.
+/// 1. **Wiring** — the orchestrator with the `dnssec` gate ON resolves a
+///    live signed zone (www.cloudflare.com) through the owner stand's DoH
+///    endpoint: a valid signed answer must pass end-to-end (failover on
+///    broken chains is unit-tested; the gate must not false-reject).
+/// 2. **Chain proof** — the raw answer sections are fetched with the DO
+///    bit and walked by `validate_chain_to_root` with a DoH-backed
+///    off-path fetcher: hard assert `Secure` — the full delegation walk
+///    (www.cloudflare.com → cloudflare.com → com → root) validated
+///    against the IANA root anchors on REAL data.
+///
+/// Both parts use DoH: UDP 53 on the owner ISP path arrives with RRSIG
+/// stripped (DPI, documented 23.12 in `dnssec_live_cloudflare`).
+#[test]
+#[ignore = "live network gate: DNSSEC chain to root (P3-B)"]
+fn dnssec_live_root_chain() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use aeris_dns::{
+        ChainVerdict, DnsCache, DnsPolicy, DnssecFetchError, DnssecFetcher, OrchestratedResolver,
+        RawDnsConfig, Sections, parse_sections, root_anchors, validate_chain_to_root,
+    };
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+
+    // Owner prod config shape with the dnssec gate on (D-51).
+    let policy = DnsPolicy::from_config(&RawDnsConfig {
+        nameserver: vec!["https://dns.sweetyyoba.com/dns-query#RU".to_string()],
+        default_nameserver: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+        dnssec: true,
+        ..Default::default()
+    })
+    .expect("owner policy with dnssec must parse");
+    assert!(policy.dnssec, "config dnssec flag must reach the policy");
+
+    let bootstrap = aeris_dns::BootstrapResolver::new(
+        policy
+            .bootstrap
+            .iter()
+            .filter_map(|s| format!("{s}:53").parse().ok())
+            .collect(),
+    );
+    let tls: aeris_dns::TlsConfigProvider = Arc::new(|| {
+        aeris_tls::system_client_config()
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    });
+
+    // Part 1 — orchestrator wiring with the gate enabled. (The resolver
+    // takes ownership; part 2 keeps a clone for the fetch endpoint.)
+    let mut resolver =
+        OrchestratedResolver::new(bootstrap.clone(), tls, DnsCache::new()).with_dnssec(true);
+    let plan = policy.chain_for("www.cloudflare.com");
+    let resp = resolver
+        .resolve(&plan, "www.cloudflare.com", Qtype::A)
+        .expect("dnssec gate must pass a valid signed answer");
+    assert_eq!(resp.rcode, 0);
+    assert!(!resp.answers.is_empty());
+    println!("GATE PASS part 1: orchestrated resolve with dnssec gate (owner DoH)");
+
+    // Part 2 — direct chain walk to the IANA root anchor.
+    struct DohFetcher {
+        doh: aeris_dns::DohTransport,
+    }
+    impl DnssecFetcher for DohFetcher {
+        fn fetch(&self, name: &str, rtype: u16) -> Result<Sections, DnssecFetchError> {
+            let qtype = Qtype::from_u16(rtype)
+                .ok_or_else(|| DnssecFetchError(format!("unsupported rtype {rtype}")))?;
+            let q = aeris_dns::encode_query_do(0xD55C, name, qtype)
+                .map_err(|e| DnssecFetchError(e.to_string()))?;
+            let raw = self
+                .doh
+                .query(&q)
+                .map_err(|e| DnssecFetchError(e.to_string()))?;
+            parse_sections(&raw).map_err(|e| DnssecFetchError(e.to_string()))
+        }
+    }
+    let resolved = bootstrap
+        .resolve("dns.sweetyyoba.com", 443)
+        .expect("bootstrap owner stand");
+    let fetcher = DohFetcher {
+        doh: aeris_dns::DohTransport {
+            addr: resolved.addr,
+            path: "/dns-query".into(),
+            server_name: "dns.sweetyyoba.com".into(),
+            config: tls_config(),
+        },
+    };
+    let q = aeris_dns::encode_query_do(0xD55D, "www.cloudflare.com", Qtype::A).expect("encode");
+    let raw = fetcher.doh.query(&q).expect("A answer with DO");
+    let secs = parse_sections(&raw).expect("answer sections");
+    let verdict = validate_chain_to_root(
+        &secs,
+        &root_anchors(),
+        now,
+        &fetcher,
+        "www.cloudflare.com",
+        1,
+    );
+    assert_eq!(
+        verdict,
+        ChainVerdict::Secure,
+        "live chain must validate to the IANA root anchor"
+    );
+    println!("GATE PASS part 2: chain to IANA root anchor validated (Secure)");
+}
+
+/// Resolver-independence gate (P3-B, owner question 25.12 «а если поменять
+/// условия, резолвер и т.д.»): the SAME signed zone must validate to the IANA
+/// root anchors through DIFFERENT independent resolvers. This isolates the
+/// resolver variable — the chain walk, the RSA/ECDSA key handling and the
+/// off-path DS/DNSKEY fetching must be resolver-agnostic, not tuned to one
+/// endpoint. A controlled experiment plus a zone-diversity readout.
+///
+/// Hard asserts: `www.cloudflare.com` (proven signed, direct A) and
+/// `www.iana.org` (CNAME chain to a cloudflare.net edge — exercises the
+/// RFC 4035 §5.3.1 chain walk live) validate `Secure` through every
+/// resolver. Other zones are printed as a diversity readout (signing
+/// status is a property of the zone, not a code gate).
+#[test]
+#[ignore = "live network gate: DNSSEC through multiple independent resolvers"]
+fn dnssec_live_multi_resolver() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use aeris_dns::{
+        ChainVerdict, DnssecFetchError, DnssecFetcher, Sections, parse_sections, root_anchors,
+        validate_chain_to_root,
+    };
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+
+    /// Off-path fetcher bound to one resolver's DoH endpoint. The transport
+    /// is boxed because resolvers differ: Quad9 serves DoH over HTTP/2 only
+    /// (its HTTP/1.1 endpoint answers 505, probed 25.12), the others work
+    /// over HTTP/1.1.
+    struct DohFetcher {
+        doh: Box<dyn DnsTransport>,
+    }
+    impl DnssecFetcher for DohFetcher {
+        fn fetch(&self, name: &str, rtype: u16) -> Result<Sections, DnssecFetchError> {
+            let qtype = Qtype::from_u16(rtype)
+                .ok_or_else(|| DnssecFetchError(format!("unsupported rtype {rtype}")))?;
+            let q = aeris_dns::encode_query_do(0xD55C, name, qtype)
+                .map_err(|e| DnssecFetchError(e.to_string()))?;
+            let raw = self
+                .doh
+                .query(&q)
+                .map_err(|e| DnssecFetchError(e.to_string()))?;
+            parse_sections(&raw).map_err(|e| DnssecFetchError(e.to_string()))
+        }
+    }
+
+    fn transport_for(ip: [u8; 4], sni: &str, h2: bool) -> Box<dyn DnsTransport> {
+        let addr = SocketAddr::from((ip, 443));
+        if h2 {
+            Box::new(aeris_dns::DohH2Transport {
+                addr,
+                path: "/dns-query".into(),
+                server_name: sni.into(),
+                config: tls_config(),
+            })
+        } else {
+            Box::new(DohTransport {
+                addr,
+                path: "/dns-query".into(),
+                server_name: sni.into(),
+                config: tls_config(),
+            })
+        }
+    }
+
+    // (label, resolver IP, DoH SNI, HTTP/2-only transport). All four are
+    // full DNSSEC validators; the owner stand is primary, the public ones
+    // independent supplementary validators (owner decision 23.12). IPs are
+    // stable anycast / stand IPs.
+    let resolvers = [
+        (
+            "owner-adguard",
+            [179, 198, 50, 176],
+            "dns.sweetyyoba.com",
+            false,
+        ),
+        ("cloudflare", [1, 1, 1, 1], "cloudflare-dns.com", false),
+        ("google", [8, 8, 8, 8], "dns.google", false),
+        ("quad9", [9, 9, 9, 9], "dns.quad9.net", true),
+    ];
+    // Proven-signed zones (hard gate): www.cloudflare.com (direct A) and
+    // www.iana.org (CNAME chain to a cloudflare.net edge — exercises the
+    // RFC 4035 §5.3.1 walk live, probed Secure 25.12). Diversity readout
+    // across other zones.
+    let gate_zones = ["www.cloudflare.com", "www.iana.org"];
+    let diversity_zones = ["www.google.com", "wikipedia.org", "www.ietf.org"];
+
+    let mut failures: Vec<String> = Vec::new();
+    for (rlab, rip, rsni, rh2) in resolvers {
+        let fetcher = DohFetcher {
+            doh: transport_for(rip, rsni, rh2),
+        };
+        for zone in gate_zones
+            .iter()
+            .copied()
+            .chain(diversity_zones.iter().copied())
+        {
+            let hard = gate_zones.contains(&zone);
+            let q = aeris_dns::encode_query_do(0xD55D, zone, Qtype::A).expect("encode");
+            match fetcher.doh.query(&q) {
+                Ok(raw) => match parse_sections(&raw) {
+                    Ok(secs) => {
+                        let verdict =
+                            validate_chain_to_root(&secs, &root_anchors(), now, &fetcher, zone, 1);
+                        println!("[{rlab:>13}] {zone:<20} A -> {verdict:?}");
+                        if hard && verdict != ChainVerdict::Secure {
+                            failures.push(format!("{rlab}/{zone}: {verdict:?}"));
+                        }
+                    }
+                    Err(e) => {
+                        println!("[{rlab:>13}] {zone:<20} A -> PARSE ERR {e}");
+                        if hard {
+                            failures.push(format!("{rlab}/{zone}: parse {e}"));
+                        }
+                    }
+                },
+                Err(e) => {
+                    println!("[{rlab:>13}] {zone:<20} A -> QUERY ERR {e}");
+                    if hard {
+                        failures.push(format!("{rlab}/{zone}: query {e}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "multi-resolver DNSSEC gate failures:\n{}",
+        failures.join("\n")
+    );
+    println!(
+        "GATE PASS: {:?} validated to the IANA root through all {} resolvers",
+        gate_zones,
+        resolvers.len()
+    );
+}
+
 /// Live gate for the P3-A system/DHCP/hosts-file layers:
 /// - system layer: the platform refresh must succeed where supported
 ///   (hard gate); the full adapter table is printed as documentation

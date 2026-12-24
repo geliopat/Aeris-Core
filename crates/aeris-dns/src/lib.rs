@@ -50,10 +50,11 @@ pub use system::{SYSTEM_DNS_FLUSH_TIME, SystemResolver};
 pub use cache::{DnsCache, NEGATIVE_TTL_SECS};
 pub use client::{DnsClient, DnsResolveError, build_client};
 pub use dnssec::{
-    DnsKey, DnssecStatus, RawRecord, Rrsig, RrsigHeader, Sections, TrustAnchor,
-    canonical_name_wire, canonical_rr_for_rrsig, dnskey_rdata, ds_digest, key_tag, not_expired,
-    parse_dnskey, parse_rrsig_header, parse_sections, root_anchors, validate_message,
-    validate_sections, verify_rrset_signature, verify_signature,
+    ChainValidator, ChainVerdict, DnsKey, DnssecFetchError, DnssecFetcher, DnssecStatus, RawRecord,
+    Rrsig, RrsigHeader, Sections, TrustAnchor, canonical_name_wire, canonical_rr_for_rrsig,
+    dnskey_rdata, ds_digest, key_tag, not_expired, parse_dnskey, parse_rrsig_header,
+    parse_sections, root_anchors, validate_chain_to_root, validate_message, validate_sections,
+    verify_rrset_signature, verify_signature,
 };
 pub use doh_h2::DohH2Transport;
 pub use doh_h3::DohH3Transport;

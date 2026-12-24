@@ -576,6 +576,13 @@ impl ConfigDocument {
             // value is type-checked (same optional-bool precedent).
             optional_bool_field(dns, "use-hosts")?;
             optional_bool_field(dns, "use-system-hosts")?;
+            // dnssec: an Aeris extension, NOT part of the pinned Mihomo
+            // RawDNS key set (mihomo delegates DNSSEC validation upstream and
+            // has no toggle). CONFIGURATION.md lists "DNSSEC optional" as a
+            // required schema element, so the key is accepted here as an
+            // opt-in bool (absent = false); the mihomo parity fixture stays
+            // reference-pure (D-50).
+            optional_bool_field(dns, "dnssec")?;
             for field in ["enable", "ipv6", "respect-rules"] {
                 bool_field(dns, field)?;
             }

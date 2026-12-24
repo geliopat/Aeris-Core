@@ -310,6 +310,11 @@ pub struct DnsPolicy {
     pub use_hosts: bool,
     /// use-system-hosts gate (OS hosts file layer).
     pub use_system_hosts: bool,
+    /// DNSSEC validation gate (opt-in, default off — D-51). When true the
+    /// resolver validates answer RRsets up to a trust anchor (off-path
+    /// DS/DNSKEY fetching) and rejects Bogus/Indeterminate results
+    /// (fail-closed); Secure/Insecure answers pass.
+    pub dnssec: bool,
 }
 
 impl Default for DnsPolicy {
@@ -329,6 +334,7 @@ impl Default for DnsPolicy {
             fake_ip_ttl: 1,
             use_hosts: true,
             use_system_hosts: true,
+            dnssec: false,
         }
     }
 }
@@ -414,6 +420,8 @@ pub struct RawDnsConfig {
     pub use_hosts: bool,
     /// `use-system-hosts` gate for the OS hosts file layer.
     pub use_system_hosts: bool,
+    /// `dnssec` gate (reference: absent = false). Opt-in DNSSEC validation.
+    pub dnssec: bool,
 }
 
 impl Default for RawDnsConfig {
@@ -433,6 +441,7 @@ impl Default for RawDnsConfig {
             fake_ip_ttl: 1,
             use_hosts: true,
             use_system_hosts: true,
+            dnssec: false,
         }
     }
 }
@@ -507,6 +516,7 @@ impl DnsPolicy {
             fake_ip_ttl,
             use_hosts: raw.use_hosts,
             use_system_hosts: raw.use_system_hosts,
+            dnssec: raw.dnssec,
         })
     }
 

@@ -22,7 +22,10 @@ pub struct BootstrapAddress {
 /// Plain-DNS bootstrap resolver over an ordered chain of UDP/TCP 53
 /// servers (config `default-nameserver`). Fail-closed: no answer from
 /// any server is an error; the caller never falls back to the system
-/// resolver (D-36: explicit config only).
+/// resolver (D-36: explicit config only). Clone lets the DNSSEC
+/// off-path fetcher own an independent chain (the underlying transports
+/// are `Arc`-shared).
+#[derive(Clone)]
 pub struct BootstrapResolver {
     servers: Vec<Arc<dyn DnsTransport>>,
 }

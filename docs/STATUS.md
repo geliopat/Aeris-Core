@@ -633,7 +633,9 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
     топология Cloudflare (самозаверенные DNSKEY-наборы на уровне
     хостнейма, DS на том же имени) зацикливает рекурсию
     `validate_sections` без внешних DS — полный ход до якоря отложен
-    на этап 8+. Юнит 81/81 PASS, clippy 0, живой матрикс PASS.
+    на этап 8+ **[закрыто P3-B, 25.12 — см. секцию «Срез 2026-12-25
+    (P3 срез B: DNSSEC до корня)»]**. Юнит 81/81 PASS, clippy 0,
+    живой матрикс PASS.
   - **п.19 QUIC-сниффинг (23.12)**: модуль
     `crates/aeris-dns/src/quic_sniff.rs` — статичная расшифровка
     клиентских Initial-пакетов (RFC 9001 §5.2–5.4 + RFC 8446 §7.1):
@@ -2101,5 +2103,88 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   каптура (`%TEMP%\aeris_dhcp.etl`/`.txt`) — не коммитятся (D-37).
 - **Следующий шаг по D-42** — P3-B (DNSSEC до корня) → P3-C (TUN) →
   P3-D (DPI) → P3-E (интеграция), затем пост-аудит
+  [D-46](DECISIONS.md).
+
+## Срез 2026-12-25 (P3 срез B: DNSSEC до корня — ядро + гейт `dnssec` + живые гейты)
+
+- **aeris-dns (крейт, P3 срез B, [D-51](DECISIONS.md))**: ядро
+  валидации DNSSEC «до корня» в `dnssec.rs`. `ChainValidator` —
+  рекурсивный обход цепочки до IANA root-якоря (KSK 20326/38696) с
+  off-path-выборкой DS/DNSKEY через трейт `DnssecFetcher`
+  (мемоизация по (имя, тип), `ensure`); якорные DNSKEY сеются в
+  merged-view; не-якорные подписывающие ключи якорной зоны
+  (root ZSK) аутентифицируются через `dnskey_rrset_authenticated`
+  (DNSKEY-RRset рута, подписанный якорным KSK, RFC 4035 §5.3).
+  `ChainVerdict`: Secure/Insecure → принять; Bogus/Indeterminate →
+  отклонить (fail-closed, D-35). **CNAME-обход** (RFC 4035 §5.3.1):
+  `validate` идёт цепочкой хоп-за-хопом (вердикт — слабейшее звено;
+  стражи цикла/длины >16 → Indeterminate); CNAME-rdata
+  **декомпрессизируется на парсинге** (`parse_raw_record`: указатели
+  `0xC0..` разрешаются по полному буферу сообщения — живой кейс
+  `www.github.com` = `c0 10`). **RSA**: wire→SPKI-нормализация
+  (`with_spki`/`rsa_wire_to_spki`, long-form DER-длины), порог
+  алгоритмов 8/10 понижен до 1024 бит (диапазон 1024..=8192,
+  `*_FOR_LEGACY_USE_ONLY` в aws-lc-rs; обоснование: .org подписывает
+  DS RSA-1024 ZSK, все развёрнутые валидаторы принимают, RFC 4034/
+  4035 минимума не задают; <1024 — fail-closed). Фиксированный
+  RSA-1024 вектор сгенерирован внешним инструментом (PS .NET
+  `RSACryptoServiceProvider`, кросс-проверен Python `cryptography`
+  51.0.1) и зашит в юнит-тесты (D-37: скрипты генерации — в
+  `%TEMP%\opencode`, не коммитятся).
+- **orchestrator.rs**: проводка гейта — поле `dnssec` (дефолт false)
+  + билдер `with_dnssec`; гейт on → DO-бит (`encode_query_do`),
+  сырой wire ответа провайдится в валидацию (`dnssec_inputs`),
+  Bogus/Indeterminate → отклонение + фолловер (отклонённый ответ не
+  кэшируется); off-path fetcher = эндпоинт ответившего резолвера
+  (`EndpointFetcher`) / для system/dhcp — сам сервер (`..._plain`);
+  гейт off → fetcher не строится, **ноль off-path трафика** и нулевое
+  изменение поведения. Синтетические слои (hosts/fake-ip/rcode) не
+  валидируются.
+- **policy.rs / aeris-config / wire.rs**: `dnssec` — опциональный
+  булев ключ секции `dns:` (`RawDnsConfig` → `DnsPolicy`, дефолт
+  false; `optional_bool_field` в схеме; дивергенция Aeris — у Mihomo
+  ключа нет, санкционирована в CONFIGURATION.md; михо-паритет-фикстура
+  28 ключей RawDNS остаётся чистой). `wire.rs`: `encode_query_do`/
+  `encode_query_plain`, `Qtype::Ds`/`Dnskey` + `from_u16`.
+- **Проверено (живые гейты, 25.12, DoH)**: `dnssec_live_root_chain` —
+  обе части PASS (оркестрация с гейтом + цепь до якоря Secure);
+  `dnssec_live_multi_resolver` — жёсткий ассерт **www.cloudflare.com**
+  (прямой A) и **www.iana.org** (CNAME-цепочка →
+  `www.iana.org.cdn.cloudflare.net`, живое покрытие обхода) → Secure
+  через все 4 независимых резолвера (owner-adguard/cloudflare/
+  google/quad9; Quad9 — только DoH H2, HTTP/1.1 → 505); readout
+  разнообразия: www.google.com/wikipedia.org → Insecure (реально не
+  подписаны), www.ietf.org → Secure (RSA-1024 DS-уровень .org).
+  `dnssec_live_cloudflare` — miekg-паритет + DS-дайджест PASS.
+- **Живые зонды поймали два реальных бага (невидимых синтетики)**:
+  (1) порог RSA-2048 в алгоритм-константах → ложный Bogus
+  www.ietf.org (диагностика: `sdlen=79` совпал с ручным расчётом,
+  `keylen=132` = RSA-1024 ZSK org); (2) сжатые CNAME-указатели в
+  rdata → подписанные данные строились из сжатых байт: ложный Bogus
+  www.freebsd.org + `Indeterminate("malformed CNAME rdata")` для
+  www.github.com/cdn.jsdelivr.net; после декомпрессии — корректные
+  вердикты (github/jsdelivr/freebsd — Insecure: зоны действительно
+  не подписаны; iana.org — Secure).
+- **Проверено (гейты, exit 0)**: aeris-dns юниты **146/146** (dnssec-
+  модуль: CNAME-обход 5 кейсов, RSA-векторы 1024/порог, тампер,
+  цикл, мультислойная цепь); `cargo test --workspace` — зелёный;
+  `cargo clippy --all-targets -D warnings`, `cargo fmt --check`,
+  MSRV `cargo +1.89.0 check`, `cargo deny check`, `cargo doc
+  --no-deps` — чисто (детали прогона — в PR).
+- **Не проверено и почему / ограничения (задокументированы)**:
+  NSEC/NSEC3 (authenticated denial, детект стриппинга подписей) —
+  бэклог: без них «нет RRSIG» = Insecure (принят, не доказан), не
+  Bogus. Прод-проводка «YAML → оркестратор» (`DnsPolicy.dnssec` →
+  `with_dnssec`) — этап 11 (ядро + схема + enforcement в
+  оркестраторе готовы). Root-якоря зашиты (снимок 23.12) — ролл IANA
+  потребует обновления. CNAME-обход — только in-band (спекулятивный
+  off-path CNAME-фетч не выполняется — удвоил бы число запросов).
+  RSA <1024 и неподдерживаемые алгоритмы → отклонение (fail-closed).
+  UDP 53 на ISP-пути владельца приходит без RRSIG (DPI-стриппинг) —
+  живые DNSSEC-гейты выполняются через DoH. Ручная проверка —
+  сводным раундом после полного P3 ([D-50](DECISIONS.md)): **ожидает
+  сводного раунда**, не PASS.
+- **Следующий шаг по D-42** — P3-C (TUN, этап 9) → P3-D (DPI) →
+  P3-E (интеграция + основная браузерная реплика), затем пост-аудит
   [D-46](DECISIONS.md).
 
