@@ -43,6 +43,22 @@ proxies:
     tls: true
     network: ws
     client-fingerprint: none
+  - name: vmess-mkcp
+    type: vmess
+    server: proxy5.example
+    port: 443
+    tls: true
+    network: mkcp
+    mkcp-opts:
+      mtu: 1350
+      tti: 50
+      uplink-capacity: 5
+      downlink-capacity: 20
+      congestion: false
+      write-buffer: 2097152
+      read-buffer: 2097152
+      seed: ""
+      header: srtp
   - name: trojan-tcp
     type: trojan
     server: proxy3.example

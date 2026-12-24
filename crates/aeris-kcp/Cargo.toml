@@ -1,0 +1,30 @@
+[package]
+name = "aeris-kcp"
+description = "mKCP transport for Mihomo `network: mkcp`/`kcp` parity (PROTO-02, P2 slice K)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Async stream surface + task runtime (reader/flush tasks, timers, datagram
+# split). Same pin/features baseline as aeris-h2/aeris-gun/aeris-websocket;
+# already in the workspace lock graph - no new node (DEPENDENCY-POLICY).
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "time", "sync", "rt", "net", "macros"] }
+# AES-128-GCM (seed mode) + SHA-256 (seed key derivation): pins already in
+# the workspace lock graph via aeris-vmess (aes-gcm/aead/sha2 approved there;
+# zero new nodes - DEPENDENCY-POLICY).
+aes-gcm = "=0.10.3"
+aead = "=0.5.2"
+sha2 = "=0.10.9"
+# CSPRNG (GCM nonce, header seeds, conversation counter): D-30 backend,
+# already in the lock graph via rustls/aeris-tls - no new node.
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
+
+[dev-dependencies]
+# Test runtime: real loopback UDP datagrams + async tests (h2_stream.rs
+# precedent - the stream is driven through a tokio runtime in tests).
+tokio = { version = "=1.54.1", features = ["rt", "rt-multi-thread", "macros", "io-util", "time", "net"] }
+# Committed oracle vector fixtures (JSON); pins match the workspace lock.
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"

@@ -1,0 +1,263 @@
+{
+  "segments": [
+    {
+      "name": "data",
+      "hex": "12340100aabbccdd00000007000000030003010203",
+      "size": 21
+    },
+    {
+      "name": "data_empty_close",
+      "hex": "000101010000000000000000000000000000",
+      "size": 18
+    },
+    {
+      "name": "ack",
+      "hex": "010200000000006400000032000003e70300000028000000290000002a",
+      "size": 29
+    },
+    {
+      "name": "ack_empty",
+      "hex": "0005000000000000000000000000000000",
+      "size": 17
+    },
+    {
+      "name": "ping",
+      "hex": "000203000000000a0000001400000064",
+      "size": 16
+    },
+    {
+      "name": "terminate_close",
+      "hex": "00020201000000000000000000000000",
+      "size": 16
+    },
+    {
+      "name": "unknown_cmd_99",
+      "hex": "00036300000000010000000200000003",
+      "size": 16
+    }
+  ],
+  "auth": [
+    {
+      "plain_hex": "",
+      "seal_hex": "117697cd1176"
+    },
+    {
+      "plain_hex": "00",
+      "seal_hex": "24ae7d4e24af7d"
+    },
+    {
+      "plain_hex": "0001",
+      "seal_hex": "ccc88cecccca8ced"
+    },
+    {
+      "plain_hex": "000102",
+      "seal_hex": "458e8a1f458d8a1e47"
+    },
+    {
+      "plain_hex": "00010203",
+      "seal_hex": "dceec52ddceac52cdee9"
+    },
+    {
+      "plain_hex": "0001020304",
+      "seal_hex": "4878be0e487dbe0f4a7eba"
+    },
+    {
+      "plain_hex": "000102030405",
+      "seal_hex": "e7a1e1ace7a7e1ade5a4e5a8"
+    },
+    {
+      "plain_hex": "00010203040506",
+      "seal_hex": "4551f46f4556f46e4755f06b41"
+    },
+    {
+      "plain_hex": "0001020304050607",
+      "seal_hex": "061acf8d0612cf8c0411cb890216"
+    },
+    {
+      "plain_hex": "000102030405060708",
+      "seal_hex": "2d6981162d6081172f63851229648d"
+    },
+    {
+      "plain_hex": "00010203040506070809",
+      "seal_hex": "4934d774493ed7754b3dd3704d3adb79"
+    },
+    {
+      "plain_hex": "000102030405060708090a",
+      "seal_hex": "7a2aa18f7a21a18e7822a58b7e25ad8274"
+    },
+    {
+      "plain_hex": "000102030405060708090a0b",
+      "seal_hex": "802f11fd802311fc822015f984271df08e2c"
+    },
+    {
+      "plain_hex": "000102030405060708090a0b0c",
+      "seal_hex": "04121ed6041f1ed7061c1ad2001b12db0a101e"
+    },
+    {
+      "plain_hex": "000102030405060708090a0b0c0d",
+      "seal_hex": "c3046ee4c30a6ee5c1096ae0c70e62e9cd056ee4"
+    },
+    {
+      "plain_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263",
+      "seal_hex": "1914272d1970272c1b7323291d742b20177f272d1970373c0b6323291d743b30076f272d1970070c3b5323291d740b00375f272d1970171c2b4323291d741b10274f272d1970676c5b3323291d746b60573f272d1970777c4b2323291d747b70472f272d1970474c7b13"
+    },
+    {
+      "plain_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6",
+      "seal_hex": "4a725f7a499a5f7b4b995b7e4d9e537747955f7a499a4f6b5b895b7e4d9e436757855f7a499a7f5b6bb95b7e4d9e735767b55f7a499a6f4b7ba95b7e4d9e634777a55f7a499a1f3b0bd95b7e4d9e133707d55f7a499a0f2b1bc95b7e4d9e032717c55f7a499a3f1b2bf95b7e4d9e331727f55f7a499a2f0b3be95b7e4d9e230737e55f7a499adffbcb195b7e4d9ed3f7c7155f7a499acfebdb095b7e4d9ec3e7d7055f7a499affdbeb395b7e4d9ef3d7e7355f7a499aefcbfb295b7e4d9ee3c7f7255f7a499a9fbb8b595b7e4d9e93b787555f7a499a8fab9b495b7e4d9e83a797455f7a499abf9bab795b7e4d9eb397a7755f7a499aaf8bbb695b7e4d9ea387b79ea285b49aa783b392ae89b89ea387b78eb295a49aa783b382be99a89ea387b7be82a5949aa783b3b28ea9989ea387b7ae92b5849aa783b3a29eb9889ea387b7dee2c5f49aa783b3d2eec9f89ea387b7cef2d5e49aa783b3c2fed9e89ea387b7fec2e5d49aa783b3f2cee9d89ea387b7eed2f5c49aa783b3e2def9c89ea387b71e2205349aa783b3122e09389ea387b70e3215249aa783b3023e19289ea387b73e0225149aa783b3320e29189ea387b72e1235049aa783b3221e39089ea387b75e6245749aa783b3526e49789ea387b74e7255649aa783b3427e59689ea387b77e4265549aa783b3724e69589ea387b76e5275449aa783b3625e79b3635c7ab7665a7dbf6f5076b3625e79a3734c6ab7665a7daf7f4066b3625e7993437c5ab7665a7d9f4f7056b3625e7983536c4ab7665a7d8f5f6046b3625e79f3231c3ab7665a7dff2f1036b3625e79e3330c2ab7665a7def3f0026b3625e79d3033c1ab7665a7ddf0f3016b3625e79c3132c0ab7665a7dcf1f2006b3625e7933e3dcfab7665a7d3fefd0f6b3625e7923f3cceab7665a7d2fffc0e6b3625e7913c3fcdab7665a7d1fcff0d6b3625e7903d3eccab7665a7d0fdfe0c6b3625e7973a39cbab7665a7d7faf90b6b3625e7963b38caab7665a7d6fbf80a6b3625e795383bc9ab7665a7d5f8fb096b3625e794393ac8ab7665a7d4f9fa07d4e9da3794b9ba4714291af7d4f9fa06d5e8db3794b9ba4615281bf7d4f9fa05d6ebd83794b9ba45162b18f7d4f9fa04d7ead93794b9ba44172a19f7d4f9fa03d0edde3794b9ba43102d1ef7d4f9fa02d1ecdf3794b9ba42112c1ff7d4f9fa01d2efdc3794b9ba41122f1cf7d4f9fa00d3eedd3794b9ba40132e1df7d4f9fa0fdce1d23794b9ba4f1c2112f7d4f9fa0edde0d33794b9ba4e1d2013f7d4f9fa0ddee3d03794b9ba4d1e2310f7d4f9fa0cdfe2d13794b9ba4c1f2211f7d4f9fa0bd8e5d63794b9ba4b182516f7d4f9fa0ad9e4d73794b9ba4a192417f7d4f9fa09dae7d43794b9ba491a2714f7d4f9fa08dbe6d53794b9b"
+    }
+  ],
+  "windows": [
+    {
+      "mtu": 0,
+      "tti": 0,
+      "uplink": 0,
+      "downlink": 0,
+      "write_buffer": 0,
+      "read_buffer": 0,
+      "sending_in_flight": 194,
+      "receiving_in_flight": 776,
+      "sending_buffer": 1553,
+      "receiving_buffer": 1553
+    },
+    {
+      "mtu": 65535,
+      "tti": 1000,
+      "uplink": 1,
+      "downlink": 1,
+      "write_buffer": 0,
+      "read_buffer": 0,
+      "sending_in_flight": 16,
+      "receiving_in_flight": 16,
+      "sending_buffer": 32,
+      "receiving_buffer": 32
+    },
+    {
+      "mtu": 1350,
+      "tti": 7,
+      "uplink": 5,
+      "downlink": 20,
+      "write_buffer": 0,
+      "read_buffer": 0,
+      "sending_in_flight": 27,
+      "receiving_in_flight": 109,
+      "sending_buffer": 1553,
+      "receiving_buffer": 1553
+    },
+    {
+      "mtu": 1350,
+      "tti": 50,
+      "uplink": 4096,
+      "downlink": 4096,
+      "write_buffer": 0,
+      "read_buffer": 0,
+      "sending_in_flight": 8,
+      "receiving_in_flight": 8,
+      "sending_buffer": 1553,
+      "receiving_buffer": 1553
+    },
+    {
+      "mtu": 21,
+      "tti": 50,
+      "uplink": 5,
+      "downlink": 20,
+      "write_buffer": 0,
+      "read_buffer": 0,
+      "sending_in_flight": 12483,
+      "receiving_in_flight": 49932,
+      "sending_buffer": 99864,
+      "receiving_buffer": 99864
+    },
+    {
+      "mtu": 1000,
+      "tti": 0,
+      "uplink": 0,
+      "downlink": 0,
+      "write_buffer": 4096,
+      "read_buffer": 8192,
+      "sending_in_flight": 262,
+      "receiving_in_flight": 1048,
+      "sending_buffer": 4,
+      "receiving_buffer": 8
+    }
+  ],
+  "headers": [
+    {
+      "name": "",
+      "size": 0,
+      "first_hex": "",
+      "second_hex": ""
+    },
+    {
+      "name": "none",
+      "size": 0,
+      "first_hex": "",
+      "second_hex": ""
+    },
+    {
+      "name": "noop",
+      "size": 0,
+      "first_hex": "",
+      "second_hex": ""
+    },
+    {
+      "name": "srtp",
+      "size": 4,
+      "first_hex": "b5e88db6",
+      "second_hex": "b5e88db7"
+    },
+    {
+      "name": "utp",
+      "size": 4,
+      "first_hex": "8e6e0100",
+      "second_hex": "8e6e0100"
+    },
+    {
+      "name": "wechat-video",
+      "size": 13,
+      "first_hex": "a108000096e700101118302230",
+      "second_hex": "a108000096e800101118302230"
+    },
+    {
+      "name": "wechat",
+      "size": 13,
+      "first_hex": "a1080000564800101118302230",
+      "second_hex": "a1080000564900101118302230"
+    },
+    {
+      "name": "dtls",
+      "size": 13,
+      "first_hex": "17fefd23ab0000000000000011",
+      "second_hex": "17fefd23ab0000000000010022"
+    },
+    {
+      "name": "wireguard",
+      "size": 4,
+      "first_hex": "04000000",
+      "second_hex": "04000000"
+    },
+    {
+      "name": "bogus",
+      "size": 0,
+      "first_hex": "",
+      "second_hex": ""
+    }
+  ],
+  "gcm_keys": [
+    {
+      "seed": "",
+      "key_hex": "e3b0c44298fc1c149afbf4c8996fb924"
+    },
+    {
+      "seed": "test-seed",
+      "key_hex": "d63cd08d82aa4eb48e0cc64fb466e909"
+    },
+    {
+      "seed": "s3cr3t",
+      "key_hex": "4e738ca5563c06cfd0018299933d58db"
+    },
+    {
+      "seed": "длинный-секрет-для-проверки",
+      "key_hex": "1de1ae86251af4bda8171f4e294ae233"
+    }
+  ]
+}

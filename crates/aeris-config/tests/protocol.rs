@@ -51,6 +51,21 @@ fn accepts_valid_protocol_fields() {
         ),
     );
     assert!(check(&source).is_ok());
+    // P2 срез K: vmess + mKCP (mkcp-opts — единственный носитель).
+    let source = config_with_proxy(
+        "vmess",
+        true,
+        concat!(
+            "    tls: true\n",
+            "    network: mkcp\n",
+            "    mkcp-opts:\n",
+            "      mtu: 1350\n",
+            "      tti: 50\n",
+            "      seed: \"\"\n",
+            "      header: srtp\n",
+        ),
+    );
+    assert!(check(&source).is_ok());
     // Unknown proxy fields stay ignored (outside the protocol schema).
     let source = config_with_proxy("ss", true, "    udp: true\n    some-future-key: 1\n");
     assert!(check(&source).is_ok());
@@ -115,6 +130,25 @@ fn rejects_invalid_protocol_fields() {
         (
             config_with_proxy("vmess", true, "    xhttp-opts:\n      mode: auto\n"),
             "proxies[].xhttp-opts",
+        ),
+        // P2 срез K: mkcp-opts — только vmess (u vless/trojan kcp-блока нет).
+        (
+            config_with_proxy("vless", true, "    mkcp-opts:\n      mtu: 1350\n"),
+            "proxies[].mkcp-opts",
+        ),
+        (
+            config_with_proxy("trojan", false, "    mkcp-opts:\n      mtu: 1350\n"),
+            "proxies[].mkcp-opts",
+        ),
+        // Неизвестный ключ mkcp-opts: опечатка отклоняется.
+        (
+            config_with_proxy("vmess", true, "    mkcp-opts:\n      mtp: 1\n"),
+            "proxies[].mkcp-opts",
+        ),
+        // Отрицательный uint32: оркл-тип Go uint32 — fail-closed.
+        (
+            config_with_proxy("vmess", true, "    mkcp-opts:\n      mtu: -1\n"),
+            "proxies[].mkcp-opts.mtu",
         ),
         (
             config_with_proxy("vless", true, "    xhttp-opts:\n      mode: bogus\n"),

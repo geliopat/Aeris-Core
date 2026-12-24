@@ -255,6 +255,42 @@ impl Transport {
         })
     }
 
+    /// Connects a UDP socket to `address` (`connect(2)` semantics: every
+    /// datagram is exchanged only with that peer). Used by the KCP transport
+    /// family (mihomo `transport/mkcp` dial path), which needs a connected
+    /// socket rather than the bound socket of [`Self::bind_udp`].
+    pub async fn connect_udp(&self, address: SocketAddr) -> Result<UdpConnection, Error> {
+        let permit = self.control.reserve().await?;
+        let socket = self
+            .control
+            .io(
+                Operation::Connect,
+                self.control.settings.connect_timeout,
+                async {
+                    // Bind a wildcard socket of the target family (IPv4 and
+                    // IPv6 peers both supported), then connect it.
+                    let wildcard = if address.is_ipv6() {
+                        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0u16))
+                    } else {
+                        SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0u16))
+                    };
+                    let socket = UdpSocket::bind(wildcard).await?;
+                    socket.connect(address).await?;
+                    Ok::<_, std::io::Error>(socket)
+                },
+            )
+            .await?;
+        // Fail closed, as in `connect_tcp`.
+        if self.stopped() {
+            return Err(Error::Cancelled);
+        }
+        Ok(UdpConnection {
+            socket,
+            control: Arc::clone(&self.control),
+            _permit: permit,
+        })
+    }
+
     pub async fn bind_udp(&self, address: SocketAddr) -> Result<UdpConnection, Error> {
         let permit = self.control.reserve().await?;
         let socket = self
@@ -274,6 +310,42 @@ impl Transport {
             control: Arc::clone(&self.control),
             _permit: permit,
         })
+    }
+}
+
+/// A streaming view of a connected transport UDP socket, produced by
+/// [`UdpConnection::into_stream`]. Used by datagram-oriented transport
+/// families (KCP/mKCP) that need the raw socket for their own reader/flush
+/// loops instead of the per-operation datagram API of [`UdpConnection`].
+///
+/// It retains the connection's capacity permit, mirroring
+/// [`TcpStreamHandle`]: the permit is released when the handle is dropped.
+/// The per-operation transport I/O deadline is intentionally **not** applied
+/// (a KCP connection is long-lived and legitimately idle); the transport's
+/// shutdown contract is unchanged.
+pub struct UdpStreamHandle {
+    socket: Arc<UdpSocket>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl UdpStreamHandle {
+    /// A shared clone of the underlying connected socket.
+    pub fn socket(&self) -> Arc<UdpSocket> {
+        Arc::clone(&self.socket)
+    }
+
+    /// Local address of the underlying socket.
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> {
+        self.socket
+            .local_addr()
+            .map_err(|err| Error::Io(Operation::Address, err.kind()))
+    }
+
+    /// Peer address of the underlying socket.
+    pub fn peer_addr(&self) -> Result<SocketAddr, Error> {
+        self.socket
+            .peer_addr()
+            .map_err(|err| Error::Io(Operation::Address, err.kind()))
     }
 }
 
@@ -482,5 +554,20 @@ impl UdpConnection {
                 self.socket.recv_from(buffer),
             )
             .await
+    }
+
+    /// Consume the connection and return a [`UdpStreamHandle`] for
+    /// long-lived streaming over the socket (datagram transport families).
+    ///
+    /// The capacity permit is retained, so the socket still counts against
+    /// the transport's socket limit and is released when the handle is
+    /// dropped. The per-operation transport I/O deadline is intentionally
+    /// **not** applied to the handle (mirrors [`TcpConnection::into_stream`]).
+    #[must_use]
+    pub fn into_stream(self) -> UdpStreamHandle {
+        UdpStreamHandle {
+            socket: Arc::new(self.socket),
+            _permit: self._permit,
+        }
     }
 }

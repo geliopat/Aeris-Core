@@ -143,6 +143,14 @@ pub enum NodeNetwork {
     /// (mihomo trojan-адаптер: только tcp/ws/grpc) — на разборе
     /// отклоняется.
     H2,
+    /// VMess over mKCP (Mihomo `network: mkcp`/`kcp`, `transport/mkcp`;
+    /// P2 срез K): UDP-датаграммы KCP-сегментов + simpleAuth/GCM-обёртка +
+    /// маскировки-заголовки, TLS ложится **сверх** KCP-соединения (оркл
+    /// `vmess.go dialContext` + default-ветка `StreamConnContext`).
+    /// Носитель — **только vmess** (у vless/trojan kcp-веток в mihomo нет —
+    /// на разборе отклоняется). Nодный `alpn` применяется как есть
+    /// (семантика оркл `NextProtos: v.option.ALPN`).
+    Mkcp,
 }
 
 /// `ws-opts` блок (Mihomo `WSOptions` @ `af0c8cd6`; носители — vless/vmess/
@@ -228,6 +236,76 @@ pub struct H2Opts {
     pub path: String,
 }
 
+/// `mkcp-opts` блок (Mihomo `MKCPOptions` @ `af0c8cd6`; носитель — **только
+/// vmess**: у vless/trojan kcp-веток в mihomo нет). Инертен при
+/// `network != mkcp/kcp` (семантика mihomo: поле структуры разбирается, но
+/// используется только KCP-веткой).
+///
+/// Нулевые/пустые значения — оркл-дефолты (см. [`aeris_kcp::MkcpConfig`]:
+/// mtu 1350, tti 50, up 5 / down 20 МБ/с, буферы 2 МиБ).
+#[derive(Clone, Debug, Default)]
+pub struct MkcpOpts {
+    /// MTU датаграммы (оркл `MTU`; 0 → 1350).
+    pub mtu: u32,
+    /// Интервал передачи, мс (оркл `TTI`; 0 → 50).
+    pub tti: u32,
+    /// Пропускная способность аплинка, МБ/с (оркл `UplinkCapacity`; 0 → 5).
+    pub uplink_capacity: u32,
+    /// Пропускная способность даунлинка, МБ/с (оркл `DownlinkCapacity`;
+    /// 0 → 20).
+    pub downlink_capacity: u32,
+    /// Включить контрольный окна (оркл `Congestion`).
+    pub congestion: bool,
+    /// Буфер отправки, байт (оркл `WriteBuffer`; 0 → 2 МиБ).
+    pub write_buffer: u32,
+    /// Буфер приёма, байт (оркл `ReadBuffer`; 0 → 2 МиБ).
+    pub read_buffer: u32,
+    /// Seed шифрования (оркл `Seed`; пусто → simpleAuth, иначе
+    /// AES-128-GCM). Секрет — не логировать, в диагностику не выводить.
+    pub seed: String,
+    /// Имя заголовка-маскировки (оркл `Header`; `none/noop/""` → нет,
+    /// иначе `srtp`/`utp`/`wechat-video`/`wechat`/`dtls`/`wireguard`;
+    /// неизвестное имя → noop — семантика оркл `newPacketHeader`).
+    pub header: String,
+}
+
+impl MkcpOpts {
+    /// Конвертация в [`aeris_kcp::MkcpConfig`] с fail-closed валидацией
+    /// инвариантов оркл (tti/mtu/буферы — [`aeris_kcp::MkcpConfig::validate`];
+    /// вызывается на разборе спеки, чтобы конфиг отклонялся до dial-пути).
+    pub(crate) fn to_config(&self) -> Result<aeris_kcp::MkcpConfig, ConnectError> {
+        let cfg = aeris_kcp::MkcpConfig {
+            mtu: self.mtu,
+            tti: self.tti,
+            uplink_capacity: self.uplink_capacity,
+            downlink_capacity: self.downlink_capacity,
+            congestion: self.congestion,
+            write_buffer: self.write_buffer,
+            read_buffer: self.read_buffer,
+            seed: self.seed.clone(),
+            header: self.header.clone(),
+        };
+        cfg.validate()
+            .map_err(|err| ConnectError::InvalidField(err_field_path(&err)))?;
+        Ok(cfg)
+    }
+}
+
+/// Путь поля ошибки конфигурации mKCP (`aeris_kcp::Error::InvalidConfig`
+/// несёт путь вида `mkcp-opts.tti` — не секрет; префиксуем `proxies[]`).
+fn err_field_path(err: &aeris_kcp::Error) -> &'static str {
+    match err {
+        aeris_kcp::Error::InvalidConfig(path) => match *path {
+            "mkcp-opts.tti" => "proxies[].mkcp-opts.tti",
+            "mkcp-opts.mtu" => "proxies[].mkcp-opts.mtu",
+            "mkcp-opts.write-buffer" => "proxies[].mkcp-opts.write-buffer",
+            "mkcp-opts.read-buffer" => "proxies[].mkcp-opts.read-buffer",
+            _ => "proxies[].mkcp-opts",
+        },
+        _ => "proxies[].mkcp-opts",
+    }
+}
+
 /// Стрим, над которым работает сессия протокола (транспортная поверхность
 /// P2 среза H):
 ///
@@ -267,6 +345,67 @@ pub enum TransportStream {
     /// H2 (PUT-стрим `network: h2`; P2 срез J). Box: та же причина, что
     /// у [`Self::Gun`] (h2-хендлы соединения/стримов).
     H2(Box<aeris_h2::H2Stream<tokio_rustls::client::TlsStream<aeris_transport::TcpStreamHandle>>>),
+    /// mKCP + TLS (`network: mkcp`/`kcp`; P2 срез K): TLS ложится
+    /// **сверх** KCP-соединения (семантика оркл `vmess.go dialContext`:
+    /// UDP-dial → `mkcp.Dial` → default-ветка `streamTLSConn`).
+    Mkcp(MkcpTlsStream),
+}
+
+/// mKCP-стрим с TLS-хендшейком (P2 срез K). UDP-гард
+/// ([`aeris_transport::UdpStreamHandle`]) удерживает capacity-permit
+/// транспорта до завершения стрима — прецедент [`aeris_transport::TcpStreamHandle`];
+/// делегирует [`AsyncRead`] / [`AsyncWrite`] внутреннему TLS-стриму.
+pub struct MkcpTlsStream {
+    _udp_guard: aeris_transport::UdpStreamHandle,
+    inner: tokio_rustls::client::TlsStream<aeris_kcp::MkcpStream>,
+}
+
+impl MkcpTlsStream {
+    pub(crate) fn new(
+        udp_guard: aeris_transport::UdpStreamHandle,
+        inner: tokio_rustls::client::TlsStream<aeris_kcp::MkcpStream>,
+    ) -> Self {
+        Self {
+            _udp_guard: udp_guard,
+            inner,
+        }
+    }
+}
+
+impl AsyncRead for MkcpTlsStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // `MkcpTlsStream` авто-Unpin (гард и TlsStream<MkcpStream> —
+        // Unpin: MkcpStream = Arc<Mutex<…>>).
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for MkcpTlsStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 impl AsyncRead for TransportStream {
@@ -283,6 +422,7 @@ impl AsyncRead for TransportStream {
             Self::Http(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Gun(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::H2(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Mkcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -299,6 +439,7 @@ impl AsyncWrite for TransportStream {
             Self::Http(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Gun(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::H2(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Mkcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -312,6 +453,7 @@ impl AsyncWrite for TransportStream {
             Self::Http(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Gun(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::H2(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Mkcp(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -325,6 +467,7 @@ impl AsyncWrite for TransportStream {
             Self::Http(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Gun(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::H2(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Mkcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -367,6 +510,12 @@ pub struct NodeSpec {
     /// `h2-opts` (параметры h2-транспорта); `None` → значения по
     /// умолчанию. Используется только при `network == H2`.
     pub h2_opts: Option<H2Opts>,
+    /// `mkcp-opts` (параметры mKCP-транспорта); `None` → значения по
+    /// умолчанию. VLESS kcp-ветку не имеет (mihomo vless-адаптер) —
+    /// `network: mkcp/kcp` отклоняется на разборе; блок парсится
+    /// fail-closed и инертен (семантика mihomo: поле структуры
+    /// используется только своей веткой).
+    pub mkcp_opts: Option<MkcpOpts>,
     /// Нодный `alpn` (Mihomo `ALPN []string`): `None` → поле отсутствовало
     /// (протокольный дефолт / профиль вызывающей стороны); `Some(vec![])` →
     /// присутствует, но пусто (ALPN-расширение не отправляется — mihomo
@@ -423,6 +572,10 @@ pub enum ConnectError {
     /// H2-хендшейк или сессионный I/O транспорта (P2 срез J; диагностика
     /// крейта несёт пути полей / коды статуса, никогда — секреты).
     H2(aeris_h2::Error),
+    /// mKCP-соединение или сессионный I/O транспорта (P2 срез K;
+    /// диагностика крейта несёт пути полей / коды статуса, никогда —
+    /// секреты `seed`).
+    Kcp(aeris_kcp::Error),
     /// Отказ CSPRNG при случайном выборе параметров транспорта
     /// (путь/хост/значения заголовков plain HTTP); fail-closed.
     Random,
@@ -458,6 +611,7 @@ impl std::fmt::Display for ConnectError {
             Self::Websocket(err) => write!(f, "websocket transport failed: {err}"),
             Self::Gun(err) => write!(f, "gun transport failed: {err}"),
             Self::H2(err) => write!(f, "h2 transport failed: {err}"),
+            Self::Kcp(err) => write!(f, "kcp transport failed: {err}"),
             Self::Random => f.write_str("random selection of transport parameters failed (CSPRNG)"),
             Self::InvalidTarget => f.write_str("target host is not a valid proxy address"),
             Self::MissingField(path) => write!(f, "config field is required: {path}"),
@@ -503,10 +657,12 @@ impl NodeSpec {
             .ok_or(ConnectError::InvalidField("proxies[].port"))?;
         let mut reality: Option<RealityOpts> = None;
 
-        // Network: `tcp` (default), `xhttp`, `ws`, `http`, `grpc` и `h2`
-        // имеют проверенные connect-пути (P2 срез I добавил grpc, срез J
-        // — h2); остальное отклоняется fail-closed (quic/mkcp — очередь
-        // P2, PARITY.md §2).
+        // Network: `tcp` (default), `xhttp`, `ws`, `http`, `grpc`, `h2` и
+        // `mkcp`/`kcp` разбираются; mKCP — носитель **только vmess**
+        // (mihomo vless-адаптер kcp-ветку не имеет: тихо падает в TCP —
+        // Aeris отклоняет явно, прецедент «отклонять, а не молча
+        // ухудшать»); остальное (quic/mekya/…) отклоняется fail-closed
+        // (PARITY §8).
         let network = match obj
             .get("network")
             .and_then(serde_json::Value::as_str)
@@ -518,6 +674,11 @@ impl NodeSpec {
             "http" => NodeNetwork::Http,
             "grpc" => NodeNetwork::Grpc,
             "h2" => NodeNetwork::H2,
+            "mkcp" | "kcp" => {
+                return Err(ConnectError::Unsupported(
+                    "network (mkcp): carrier is vmess only",
+                ));
+            }
             _ => return Err(ConnectError::Unsupported("network")),
         };
         // Vision flow: supported on this slice (PROTO-01 stage 5) via
@@ -609,14 +770,15 @@ impl NodeSpec {
             _ => None,
         };
 
-        // Transport option blocks (P2 срез H): разбираются fail-closed
-        // независимо от `network` — при несоответствующем транспорте блок
-        // инертен (семантика mihomo: поле структуры используется только
-        // своей веткой dispatch).
+        // Transport option blocks (P2 срез H + I + J + K): разбираются
+        // fail-closed независимо от `network` — при несоответствующем
+        // транспорте блок инертен (семантика mihomo: поле структуры
+        // используется только своей веткой dispatch).
         let ws_opts = parse_ws_opts(obj)?;
         let http_opts = parse_http_opts(obj)?;
         let grpc_opts = parse_grpc_opts(obj)?;
         let h2_opts = parse_h2_opts(obj)?;
+        let mkcp_opts = parse_mkcp_opts(obj)?;
         let alpn = optional_str_array(obj, "alpn", "proxies[].alpn")?;
 
         Ok(NodeSpec {
@@ -632,6 +794,7 @@ impl NodeSpec {
             http_opts,
             grpc_opts,
             h2_opts,
+            mkcp_opts,
             alpn,
             target,
         })
@@ -1259,6 +1422,98 @@ pub(crate) fn parse_h2_opts(
     Ok(Some(H2Opts { hosts, path }))
 }
 
+/// Разбор `mkcp-opts` блока (Mihomo `MKCPOptions` @ `af0c8cd6`; носитель —
+/// только vmess, но блок парсится fail-closed независимо от `network` —
+/// инертен при другом транспорте, семантика mihomo).
+///
+/// Ключи (оркл YAML-теги): `mtu`, `tti`, `uplink-capacity`,
+/// `downlink-capacity` (uint32), `congestion` (bool), `write-buffer`,
+/// `read-buffer` (uint32), `seed`, `header` (string). Неизвестные ключи
+/// отклоняются (прецедент aeris-config); `null`-значения эквивалентны
+/// отсутствию (оркл-дефолты); диапазоны инвариантов оркл валидируются
+/// [`MkcpOpts::to_config`] (`MkcpConfig::validate`) — конфиг, ломающий
+/// оркл-семантику (tti > 1000, mtu < 21, буферы < mtu), отклоняется на
+/// разборе.
+pub(crate) fn parse_mkcp_opts(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<MkcpOpts>, ConnectError> {
+    const PREFIX: &str = "proxies[].mkcp-opts";
+    let value = match obj.get("mkcp-opts") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let opts = value
+        .as_object()
+        .ok_or(ConnectError::InvalidField(PREFIX))?;
+    // Неизвестные ключи отклоняются (прецедент aeris-config: отклонять, а
+    // не молча игнорировать).
+    for key in opts.keys() {
+        if !matches!(
+            key.as_str(),
+            "mtu"
+                | "tti"
+                | "uplink-capacity"
+                | "downlink-capacity"
+                | "congestion"
+                | "write-buffer"
+                | "read-buffer"
+                | "seed"
+                | "header"
+        ) {
+            return Err(ConnectError::InvalidField(PREFIX));
+        }
+    }
+    // Числовые поля: строгий uint32 (отрицательные/дробные → отказ);
+    // `null`/отсутствие → 0 = оркл-дефолт.
+    let uint32_field = |key: &str| -> Result<u32, ConnectError> {
+        match opts.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(0),
+            Some(v) => {
+                let n = v.as_u64().ok_or(ConnectError::InvalidField(PREFIX))?;
+                u32::try_from(n).map_err(|_| ConnectError::InvalidField(PREFIX))
+            }
+        }
+    };
+    let mtu = uint32_field("mtu")?;
+    let tti = uint32_field("tti")?;
+    let uplink_capacity = uint32_field("uplink-capacity")?;
+    let downlink_capacity = uint32_field("downlink-capacity")?;
+    let write_buffer = uint32_field("write-buffer")?;
+    let read_buffer = uint32_field("read-buffer")?;
+    // congestion: строгий bool (оркл `bool`); `null`/отсутствие → false.
+    let congestion = match opts.get("congestion") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => return Err(ConnectError::InvalidField(PREFIX)),
+    };
+    // seed/header: строки; `null`/отсутствие → "" (оркл-дефолты:
+    // simpleAuth / noop-заголовок). seed — секрет: в диагностику не
+    // выводим, только путь поля.
+    let string_field = |key: &str| -> Result<String, ConnectError> {
+        match opts.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(String::new()),
+            Some(serde_json::Value::String(s)) => Ok(s.clone()),
+            Some(_) => Err(ConnectError::InvalidField(PREFIX)),
+        }
+    };
+    let seed = string_field("seed")?;
+    let header = string_field("header")?;
+    let parsed = MkcpOpts {
+        mtu,
+        tti,
+        uplink_capacity,
+        downlink_capacity,
+        congestion,
+        write_buffer,
+        read_buffer,
+        seed,
+        header,
+    };
+    // Fail-closed валидация инвариантов оркл на разборе (не на dial-пути).
+    parsed.to_config()?;
+    Ok(Some(parsed))
+}
+
 /// Разрешить параметры первого HTTP-запроса на каждое соединение (семантика
 /// mihomo `http.go`): случайный выбор пути/значений заголовков, слоты Host/
 /// User-Agent, канониклизованный и отсортированный батч. Wire-валидация
@@ -1368,6 +1623,9 @@ pub(crate) fn ws_tls_sni(
 ///   игнорируется — h2-обмен возможен только по h2);
 /// * `h2` → `["h2"]` хардкод для vless/vmess (оркл: `streamTLSConn(isH2)`:
 ///   `NextProtos = []string{"h2"}` — нодный `alpn` игнорируется);
+/// * `mkcp` → нодный `alpn` как есть (оркл: `NextProtos: v.option.ALPN`
+///   без переопределений; `None` → профиль вызывающей стороны без
+///   изменений — задокументированное отклонение, прецедент `http`);
 /// * `tcp`/`xhttp` → без изменений (профиль вызывающей стороны как есть;
 ///   скоуп среза H).
 ///
@@ -1395,7 +1653,7 @@ pub(crate) fn transport_alpn(
                 Some(vec![b"http/1.1".to_vec()])
             }
         }
-        NodeNetwork::Http => node_alpn.map(to_protocols),
+        NodeNetwork::Http | NodeNetwork::Mkcp => node_alpn.map(to_protocols),
         NodeNetwork::Grpc => Some(vec![b"h2".to_vec()]),
         NodeNetwork::H2 => Some(vec![b"h2".to_vec()]),
         NodeNetwork::Tcp | NodeNetwork::XHttp => None,
@@ -1493,6 +1751,9 @@ pub(crate) struct TransportUpgrade<'a> {
     pub gun: Option<aeris_gun::GunConfig>,
     /// Параметры h2-подключения (`network == H2`).
     pub h2: Option<aeris_h2::H2Config>,
+    /// Параметры mKCP-соединения (`network == Mkcp`); валидированный
+    /// [`aeris_kcp::MkcpConfig`] (инварианты оркл проверены на разборе).
+    pub mkcp: Option<aeris_kcp::MkcpConfig>,
 }
 
 /// Задиспаться к узлу по его транспортная сеть (dual-stack, адрес за
@@ -1508,6 +1769,16 @@ pub(crate) async fn dial_transport(
     tls: &Arc<ClientConfig>,
     upgrade: TransportUpgrade<'_>,
 ) -> Result<TransportStream, ConnectError> {
+    // mKCP — единственный UDP-транспорт поверхности: свой диал-путь
+    // (UDP → KCP → TLS сверх; оркл `vmess.go dialContext`), отдельный от
+    // TCP-цикла ниже.
+    if network == NodeNetwork::Mkcp {
+        let cfg = upgrade
+            .mkcp
+            .as_ref()
+            .ok_or(ConnectError::Unsupported("mkcp params (network=mkcp)"))?;
+        return dial_mkcp(transport, server, port, cfg, tls_sni, tls).await;
+    }
     let addrs = resolve_server(server, port).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
@@ -1569,7 +1840,48 @@ pub(crate) async fn dial_transport(
                 Ok(TransportStream::H2(Box::new(h2)))
             }
             NodeNetwork::XHttp => Err(ConnectError::Unsupported("xhttp (dial path)")),
+            // Недостижимо: Mkcp уходит в `dial_mkcp` до цикла.
+            NodeNetwork::Mkcp => Err(ConnectError::Unsupported("mkcp (dial path)")),
         };
+    }
+    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+}
+
+/// mKCP-диал (оркл `vmess.go dialContext` case `"mkcp", "kcp"` @
+/// `af0c8cd6`): UDP-dial → `mkcp.Dial` → TLS **сверх** KCP-соединения
+/// (default-ветка `StreamConnContext`; SNI/ALPN — общая семантика узла).
+/// Dual-stack: адрес за адресом; транспортная ошибка — к следующему
+/// адресу, протокольная/конфигурационная — авторитетна (прецедент
+/// `dial_transport`).
+async fn dial_mkcp(
+    transport: &Transport,
+    server: &str,
+    port: u16,
+    cfg: &aeris_kcp::MkcpConfig,
+    tls_sni: ServerName<'static>,
+    tls: &Arc<ClientConfig>,
+) -> Result<TransportStream, ConnectError> {
+    let addrs = resolve_server(server, port).await?;
+    let mut last_err: Option<ConnectError> = None;
+    for addr in addrs {
+        let guard = match transport.connect_udp(addr).await {
+            Ok(conn) => conn.into_stream(),
+            Err(err) => {
+                last_err = Some(ConnectError::Transport(err));
+                continue;
+            }
+        };
+        // KCP-соединение: конфигурация уже проверена на разборе
+        // (`MkcpOpts::to_config`); здесь возможен только CSPRNG-сбой —
+        // авторитетная ошибка.
+        let kcp = aeris_kcp::MkcpStream::new(guard.socket(), addr, cfg.clone())
+            .map_err(ConnectError::Kcp)?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
+        let tls_stream = connector
+            .connect(tls_sni.clone(), kcp)
+            .await
+            .map_err(ConnectError::Tls)?;
+        return Ok(TransportStream::Mkcp(MkcpTlsStream::new(guard, tls_stream)));
     }
     Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
 }
@@ -1674,6 +1986,9 @@ async fn dial_node_stream(
             http,
             gun,
             h2,
+            // VLESS kcp-ветку не имеет — `network == Mkcp` отсекается на
+            // разборе (`from_proxy_json`); блок инертен.
+            mkcp: None,
         },
     )
     .await
@@ -2463,6 +2778,7 @@ mod tests {
             http_opts: None,
             grpc_opts: None,
             h2_opts: None,
+            mkcp_opts: None,
             alpn: None,
             target: TargetSpec {
                 host: "127.0.0.1".to_owned(),
@@ -2633,9 +2949,9 @@ mod tests {
             NodeSpec::from_proxy_json(&plaintext, target()),
             Err(ConnectError::Unsupported(_))
         ));
-        // Сети вне подаваемого набора (P2 срезы H/I/J: tcp/ws/http/grpc/h2)
-        // — fail-closed.
-        for net in ["gun", "quic", "mkcp"] {
+        // Сети вне подаваемого набора (P2 срезы H/I/J/K: tcp/ws/http/grpc/
+        // h2/mkcp) — fail-closed.
+        for net in ["gun", "quic", "mekya"] {
             let mut bad = minimal_vless();
             bad.as_object_mut()
                 .unwrap()
@@ -2644,6 +2960,23 @@ mod tests {
                 matches!(
                     NodeSpec::from_proxy_json(&bad, target()),
                     Err(ConnectError::Unsupported("network"))
+                ),
+                "network={net}"
+            );
+        }
+        // P2 срез K: mkcp/kcp — носитель только vmess (mihomo vless-
+        // адаптер kcp-ветку не имеет); VLESS-разбор отклоняет явно.
+        for net in ["mkcp", "kcp"] {
+            let mut bad = minimal_vless();
+            bad.as_object_mut()
+                .unwrap()
+                .insert("network".into(), serde_json::json!(net));
+            assert!(
+                matches!(
+                    NodeSpec::from_proxy_json(&bad, target()),
+                    Err(ConnectError::Unsupported(
+                        "network (mkcp): carrier is vmess only"
+                    ))
                 ),
                 "network={net}"
             );

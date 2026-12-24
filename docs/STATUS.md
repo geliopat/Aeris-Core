@@ -1906,6 +1906,88 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   секреты не логируются. Provenance форка `metacubex/http` v0.1.8 =
   `3ffb994` и оркла `XTLS/Xray-core` v24.11.30 = `98a72b6` — в
   `upstream/sources.json`.
-- **Следующий шаг по D-42** — P2-K (KCP/mKCP), затем P3 → пост-аудит
+## Срез 2026-12-24 (P2 срез K: KCP/mKCP — код + стенд закрыты)
+
+- **aeris-kcp (крейт, P2 срез K, [D-42](DECISIONS.md))**: clean-room
+  паритет mihomo `transport/mkcp` @ `af0c8cd6` (запиненный baseline
+  `upstream/sources.json`; ноль новых узлов графа — крейт использует
+  только существующие пины tokio/aws-lc-rs). Wire-контракт: сегмент
+  `[header][nonce (12B, только GCM)][sealed]` (паритет `packet.go`
+  `writeSegment`); общий заголовок (conv u16 BE, cmd u8, option u8);
+  DATA (timestamp/number/sendingNext u32 + payloadLen u16), ACK
+  (окна, timestamp, номера), TERMINATE, CmdOnly (16B). Obёртки:
+  simple-auth (seed==`""`) — `[fnv1a32 BE по (len16+plain)][len u16
+  BE][plain]` + xorfwd-паддинг (длина пишется ДО хеширования);
+  AES-128-GCM (seed≠`""`) — ключ `sha256(seed)[:16]`, случайный 12B
+  nonce перед шифротекстом (в overhead НЕ входит — влияет на mss).
+  Заголовки: none/noop→0; srtp→`[0xb5e8][number u16]`; utp→`[connID
+  u16][0x01][0x00]`; wechat-video/wechat→13B; dtls→13B;
+  wireguard→`[04 00 00 00]`; неизвестное→noop. Машина состояний
+  `conn.rs` — полный паритет mihomo: Active/ReadyToClose/PeerClosed/
+  Terminating/PeerTerminating/Terminated; flush-цикл TTI; таймауты
+  idle 30000/15000/8000/4000; ACK-планирование `current +
+  max(rto/2, 20)`; cwnd×20 при Congestion; PING каждые 3000 мс; RTT
+  `srtt=(7srtt+rtt)/8`, `rttVar=(3rttVar+Δ)/4`, пол minRtt=tti, кап
+  rto 10000, рост rto·5/4; квирк «ACK с номером 0 не обновляет RTT»
+  сохранён тестом. 52 юнит/стрим-теста + 5 оркл-фикстур-тестов
+  (`tests/fixtures/mkcp_vectors_mihomo.json` — 44 вектора из
+  Go-оркл харнесса, по D-37 коммитятся как фикстуры).
+- **aeris-connect**: `NodeNetwork::Mkcp` + парсинг `"mkcp"`/`"kcp"` —
+  носитель **только vmess** (VLESS mkcp — fail-closed отказ, прецедент
+  REALITY-гейта; trojan — отказная ветка, у mihomo trojan+mkcp нет).
+  `MkcpOpts` + `parse_mkcp_opts` (строгая типизация, неизвестные ключи
+  → отказ, путь ошибки `proxies[].mkcp-opts.*` БЕЗ значений —
+  seed-секрет-гейт) + `to_config()` (инварианты при разборе);
+  `TransportStream::Mkcp` (бокс — `MkcpTlsStream`, TLS поверх KCP,
+  SNI `server_name_for`); `dial_mkcp` — отдельный resolve-цикл
+  (транспорт-ошибка → следующий адрес; конфиг/CSPRNG → авторитетны);
+  `aeris-transport`: `connect_udp` (wildcard-бинд по семье цели +
+  connect), `UdpStreamHandle::socket()`, `UdpConnection::into_stream`
+  (+87 строк, чисто аддитивно). 112/112 lib-тестов.
+- **aeris-config**: `NETWORKS += mkcp/kcp`; `MKCP_STRING/INT/BOOL_FIELDS`
+  + `check_mkcp_opts` (размещение — только vmess); юнит + интеграционные
+  тесты + фикстура `protocol.yaml` (нода vmess-mkcp) — все зелёные.
+- **Стенд-раунд (авто, 2026-12-24, порт 61117/udp, Xray 26.12.22
+  `cb0b20e` — официальный оркл сервера по D-47/D-48)**: UFW-правило
+  `aeris-interop-stand-mkcp` добавлено (не удалять до релиза).
+  **4/4 PASS** живым трафиком зонда `vmess_mkcp_tunnel_proxy.rs`
+  (уникод-зеркало `vmess_tunnel_proxy`, по D-37 не коммитится):
+  default (simple-auth) — эхо 14B↔14B, api.ipify egress=80.87.199.150,
+  example.com HTTP 200 577B; seed (AES-128-GCM) — эхо 18B↔18B + то же;
+  header (srtp) — эхо 21B↔21B + то же; комбо (GCM+srtp) — эхо 24B↔24B +
+  то же. Серверный лог комбо-раунда: ноль ошибок, чистые закрытия
+  kcp-соединений. Инстансы погашены после каждого раунда (политика),
+  UFW-правила сохранены до релиза.
+- **Диагностика header-режима (корневая причина — стенд, не Aeris)**:
+  первый прогон дал `invalid auth` на сервере. Go-зонд на оркле Xray 26
+  (`NewFinalMask` + `wrapUDPMasks`) зафиксировал: **`NewFinalMask`
+  реверсит список масок** (`slices.Reverse`), поэтому JSON-порядок
+  `[header, auth]` даёт `conns=[simple, srtp]` → wire
+  `seal(header‖payload)` (заголовок ВНУТРИ подписи) — НЕ формат mihomo;
+  правильный порядок для mihomo-совместимости `[header][seal(payload)]`
+  — JSON **`[auth, header]`**. Ручной пакет в точном формате Aeris
+  (`b5e8 <number>` + simple-seal) сервер извлёк успешно — формат
+  проводки подтверждён; конфиг стенда исправлен, раунд повторён —
+  PASS. Xray значение srtp-заголовка не валидирует (только срезает
+  `Size()`) — значение клиента произвольное.
+- **Зависимости** (DEPENDENCY-POLICY): ноль новых внешних узлов графа
+  (дифф Cargo.lock: запись workspace-пакета `aeris-kcp` + рёбра
+  `tokio`/`aws-lc-rs`/`aeris-transport` — все пины в графе до среза);
+  D-30: `ring` отсутствует в runtime-дереве; `#![forbid(unsafe_code)]`;
+  секреты (seed) не логируются, пути ошибок без значений.
+- **Исключение среды (предсуществующее)**: два IPv6-теста
+  `aeris-transport/loopback.rs` падают локально (IPv6 loopback и
+  внешний сломаны на машине — `ping -6 ::1` 100% loss; сырой Python
+  UDP/TCP на `::1` также fails; те же падения в прогоне от 22.12 —
+  ДО среза K; в CI зелёные; прецедент задокументирован ранее в
+  STATUS/VLESS-IMPLEMENTATION). Дифф среза K аддитивен — не регрессия.
+- **Гейты (локально, exit 0)**: `cargo fmt --all --check`; `cargo
+  clippy --workspace --all-targets --locked -D warnings`; `cargo deny
+  check` (advisories/bans/licenses/sources); `cargo +1.89.0 check
+  --workspace --locked` (MSRV); `cargo doc --workspace --no-deps`
+  (ноль предупреждений в 4 крейтах среза); `check_docs.py`;
+  монитор-unittests 14/14; полный набор workspace-тестов — 77 наборов
+  OK (+ исключение IPv6 выше).
+- **Следующий шаг по D-42** — P3 (этапы 7–11), затем пост-аудит
   [D-46](DECISIONS.md).
 

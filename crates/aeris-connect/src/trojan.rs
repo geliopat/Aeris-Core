@@ -319,9 +319,10 @@ async fn dial_stream(
         NodeNetwork::Tcp => crate::server_name_for(&spec.server, spec.server_name.as_deref())?,
         // Отсекается на разборе (from_proxy_json): только tcp/ws/grpc
         // (mihomo trojan-адаптер h2-транспорт не имеет — http/h2 провали
-        // в default TCP-ветку оркл; Aeris отклоняет явно, строже —
-        // документированное отклонение, прецедент среза H).
-        NodeNetwork::Http | NodeNetwork::XHttp | NodeNetwork::H2 => {
+        // в default TCP-ветку оркл; kcp-ветки у trojan тоже нет —
+        // Aeris отклоняет явно, строже — документированное отклонение,
+        // прецедент среза H).
+        NodeNetwork::Http | NodeNetwork::XHttp | NodeNetwork::H2 | NodeNetwork::Mkcp => {
             return Err(ConnectError::Unsupported("network"));
         }
     };
@@ -380,6 +381,9 @@ async fn dial_stream(
             // h2: trojan-адаптер mihomo h2-транспорт не имеет (отсекается
             // на разборе — см. выше).
             h2: None,
+            // mKCP: kcp-ветки у trojan-адаптера mihomo нет (отсекается на
+            // разборе — см. выше).
+            mkcp: None,
         },
     )
     .await
