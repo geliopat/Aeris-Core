@@ -130,6 +130,10 @@ pub enum NodeNetwork {
     /// Trojan не поддерживает этот транспорт (mihomo trojan-адаптер:
     /// только tcp/ws/grpc) — на разборе отклоняется.
     Http,
+    /// VLESS/VMess/Trojan over GUN (Mihomo `network: grpc`,
+    /// `transport/gun`): один h2-стрим с Hunk-фреймингом поверх TCP+TLS
+    /// (P2 срез I; ALPN хардкод `["h2"]`, нодный `alpn` игнорируется).
+    Grpc,
 }
 
 /// `ws-opts` блок (Mihomo `WSOptions` @ `af0c8cd6`; носители — vless/vmess/
@@ -174,6 +178,33 @@ pub struct HttpOpts {
     pub headers: Vec<(String, Vec<String>)>,
 }
 
+/// `grpc-opts` блок (Mihomo `GrpcOptions` @ `af0c8cd6`; носители — vless/
+/// vmess/trojan). Инертен при `network != grpc` (семантика mihomo: поле
+/// структуры разбирается, но используется только GUN-веткой).
+///
+/// Рантайм-пулинг (`max_connections`/`min_streams`/`max_streams`) — поля
+/// mihomo `gun.NewClient`: в архитектуре Aeris диал на сессию (1 h2-
+/// коннект + 1 стрим), поля принимаются и валидируются, рантайм-пулинг
+/// отложен с документированием (PARITY/STATUS среза I).
+#[derive(Clone, Debug, Default)]
+pub struct GrpcOpts {
+    /// Имя сервиса (`""` → дефолт крейта `GunService`; значение с `/` —
+    /// кастомный путь как есть).
+    pub service_name: String,
+    /// User-Agent (`""` → дефолт крейта `grpc-go/1.36.0`).
+    pub user_agent: String,
+    /// Период h2-PING-keepalive, сек (`0` = выкл). Принят для паритета
+    /// конфигурации; рантайм-отправка не осуществляется (известный разрыв
+    /// — [`aeris_gun`] модульный док).
+    pub ping_interval: u32,
+    /// Пул: потолок соединений (рантайм-пулинг отложен — см. выше).
+    pub max_connections: u32,
+    /// Пул: минимум стримов (рантайм-пулинг отложен — см. выше).
+    pub min_streams: u32,
+    /// Пул: максимум стримов (рантайм-пулинг отложен — см. выше).
+    pub max_streams: u32,
+}
+
 /// Стрим, над которым работает сессия протокола (транспортная поверхность
 /// P2 среза H):
 ///
@@ -202,6 +233,14 @@ pub enum TransportStream {
             tokio_rustls::client::TlsStream<aeris_transport::TcpStreamHandle>,
         >,
     ),
+    /// GUN (один h2-стрим с Hunk-фреймингом; P2 срез I). Box: вариант
+    /// заметно крупнее остальных (h2-хендлы соединения/стримов) —
+    /// `clippy::large_enum_variant`.
+    Gun(
+        Box<
+            aeris_gun::GunStream<tokio_rustls::client::TlsStream<aeris_transport::TcpStreamHandle>>,
+        >,
+    ),
 }
 
 impl AsyncRead for TransportStream {
@@ -210,12 +249,13 @@ impl AsyncRead for TransportStream {
         cx: &mut std::task::Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        // Все варианты — Unpin (TcpStreamHandle, Upgraded и PlainHttpStream
-        // авто-Unpin при Unpin внутреннего стрима).
+        // Все варианты — Unpin (TcpStreamHandle, Upgraded, PlainHttpStream
+        // и GunStream авто-Unpin при Unpin внутреннего стрима).
         match self.get_mut() {
             Self::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Ws(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Http(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Gun(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -230,6 +270,7 @@ impl AsyncWrite for TransportStream {
             Self::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Ws(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Http(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Gun(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -241,6 +282,7 @@ impl AsyncWrite for TransportStream {
             Self::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Ws(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Http(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Gun(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -252,6 +294,7 @@ impl AsyncWrite for TransportStream {
             Self::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Ws(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Http(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Gun(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -288,6 +331,9 @@ pub struct NodeSpec {
     /// `http-opts` (параметры plain HTTP-транспорта); `None` → значения по
     /// умолчанию. Используется только при `network == Http`.
     pub http_opts: Option<HttpOpts>,
+    /// `grpc-opts` (параметры GUN-транспорта); `None` → значения по
+    /// умолчанию. Используется только при `network == Grpc`.
+    pub grpc_opts: Option<GrpcOpts>,
     /// Нодный `alpn` (Mihomo `ALPN []string`): `None` → поле отсутствовало
     /// (протокольный дефолт / профиль вызывающей стороны); `Some(vec![])` →
     /// присутствует, но пусто (ALPN-расширение не отправляется — mihomo
@@ -338,6 +384,9 @@ pub enum ConnectError {
     /// (P2 срез H; диагностика крейта несёт пути полей / коды статуса,
     /// никогда — секреты).
     Websocket(aeris_websocket::Error),
+    /// GUN-хендшейк или сессионный I/O транспорта (P2 срез I; диагностика
+    /// крейта несёт пути полей / коды статуса, никогда — секреты).
+    Gun(aeris_gun::Error),
     /// Отказ CSPRNG при случайном выборе параметров транспорта
     /// (путь/хост/значения заголовков plain HTTP); fail-closed.
     Random,
@@ -371,6 +420,7 @@ impl std::fmt::Display for ConnectError {
             Self::XHttp(err) => write!(f, "xhttp failed: {err}"),
             Self::Reality(err) => write!(f, "reality failed: {err}"),
             Self::Websocket(err) => write!(f, "websocket transport failed: {err}"),
+            Self::Gun(err) => write!(f, "gun transport failed: {err}"),
             Self::Random => f.write_str("random selection of transport parameters failed (CSPRNG)"),
             Self::InvalidTarget => f.write_str("target host is not a valid proxy address"),
             Self::MissingField(path) => write!(f, "config field is required: {path}"),
@@ -416,9 +466,9 @@ impl NodeSpec {
             .ok_or(ConnectError::InvalidField("proxies[].port"))?;
         let mut reality: Option<RealityOpts> = None;
 
-        // Network: `tcp` (default), `xhttp`, `ws` и `http` имеют проверенные
-        // connect-пути (P2 срез H добавил ws/http); остальное отклоняется
-        // fail-closed (grpc/h2/quic/mkcp — очередь P2, PARITY.md §2).
+        // Network: `tcp` (default), `xhttp`, `ws`, `http` и `grpc` имеют
+        // проверенные connect-пути (P2 срез I добавил grpc); остальное
+        // отклоняется fail-closed (h2/quic/mkcp — очередь P2, PARITY.md §2).
         let network = match obj
             .get("network")
             .and_then(serde_json::Value::as_str)
@@ -428,6 +478,7 @@ impl NodeSpec {
             "xhttp" => NodeNetwork::XHttp,
             "ws" => NodeNetwork::Ws,
             "http" => NodeNetwork::Http,
+            "grpc" => NodeNetwork::Grpc,
             _ => return Err(ConnectError::Unsupported("network")),
         };
         // Vision flow: supported on this slice (PROTO-01 stage 5) via
@@ -472,12 +523,20 @@ impl NodeSpec {
                 short_id,
             });
         }
-        // REALITY + ws/http: mihomo тихо игнорирует reality в WS-/HTTP-ветке
-        // (не передаёт `Reality` в TLS-конфиг этой ветки); Aeris отклоняет
-        // такую комбинацию вместо молчаливого отката до открытого TLS
-        // (прецедент client-fingerprint: отклонять, а не тихо ухудшать).
-        if reality.is_some() && matches!(network, NodeNetwork::Ws | NodeNetwork::Http) {
-            return Err(ConnectError::Unsupported("reality-opts over ws/http"));
+        // REALITY + ws/http/grpc: mihomo тихо игнорирует reality в WS-/HTTP-
+        // ветке (не передаёт `Reality` в TLS-конфиг этой ветки); GUN-ветка
+        // передаёт его, но рантайм-путь REALITY в Aeris (record-слой) в
+        // `dial_transport` не воткнут — Aeris отклоняет такую комбинацию
+        // вместо молчаливого отката до открытого TLS (прецедент client-
+        // fingerprint: отклонять, а не тихо ухудшать; документированное
+        // отклонение от оркл — PARITY среза I).
+        if reality.is_some()
+            && matches!(
+                network,
+                NodeNetwork::Ws | NodeNetwork::Http | NodeNetwork::Grpc
+            )
+        {
+            return Err(ConnectError::Unsupported("reality-opts over ws/http/grpc"));
         }
         match obj.get("tls").and_then(serde_json::Value::as_bool) {
             Some(true) => {}
@@ -515,6 +574,7 @@ impl NodeSpec {
         // своей веткой dispatch).
         let ws_opts = parse_ws_opts(obj)?;
         let http_opts = parse_http_opts(obj)?;
+        let grpc_opts = parse_grpc_opts(obj)?;
         let alpn = optional_str_array(obj, "alpn", "proxies[].alpn")?;
 
         Ok(NodeSpec {
@@ -528,6 +588,7 @@ impl NodeSpec {
             fingerprint,
             ws_opts,
             http_opts,
+            grpc_opts,
             alpn,
             target,
         })
@@ -841,6 +902,27 @@ fn opt_bool(
     }
 }
 
+/// Неотрицательное целое, вкладывающееся в `u32`, в блоке опций:
+/// отсутствующий/null → `0`. mihomo-поле — Go `int` (знаковое); отрицательное
+/// значение и переполнение `u32` отклоняются (Aeris строгее референса:
+/// отрицательный GUN-параметр смысла не имеет — прецедент `max-early-data`).
+fn opt_u32_at(
+    opts: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &'static str,
+) -> Result<u32, ConnectError> {
+    match opts.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(0),
+        Some(v) => {
+            let n = v.as_i64().ok_or(ConnectError::InvalidField(path))?;
+            if n < 0 {
+                return Err(ConnectError::InvalidField(path));
+            }
+            u32::try_from(n).map_err(|_| ConnectError::InvalidField(path))
+        }
+    }
+}
+
 /// Разбор `ws-opts` (отсутствующий/null → `None`). Fail-closed (см.
 /// [`WsOpts`]: неизвестные ключи, типы, tchar-ключи, дубликаты после
 /// канониклизации, управляющие в значениях, отрицательный `max-early-data`).
@@ -1012,6 +1094,68 @@ pub(crate) fn parse_http_opts(
     }))
 }
 
+/// Разбор `grpc-opts` (отсутствующий/null → `None`). Fail-closed (см.
+/// [`GrpcOpts`]): неизвестные ключи, неверные типы, отрицательные целочисленные
+/// поля и переполнение `u32` (Aeris строгее mihomo-`int` — см. [`opt_u32_at`]).
+pub(crate) fn parse_grpc_opts(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<GrpcOpts>, ConnectError> {
+    const PREFIX: &str = "proxies[].grpc-opts";
+    let value = match obj.get("grpc-opts") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let opts = value
+        .as_object()
+        .ok_or(ConnectError::InvalidField(PREFIX))?;
+    // Неизвестные ключи отклоняются (прецедент aeris-config: отклонять, а
+    // не молча игнорировать).
+    for key in opts.keys() {
+        let known = matches!(
+            key.as_str(),
+            "grpc-service-name"
+                | "grpc-user-agent"
+                | "ping-interval"
+                | "max-connections"
+                | "min-streams"
+                | "max-streams"
+        );
+        if !known {
+            return Err(ConnectError::InvalidField(PREFIX));
+        }
+    }
+    let service_name = match opts.get("grpc-service-name") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => {
+            return Err(ConnectError::InvalidField(
+                "proxies[].grpc-opts.grpc-service-name",
+            ));
+        }
+    };
+    let user_agent = match opts.get("grpc-user-agent") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => {
+            return Err(ConnectError::InvalidField(
+                "proxies[].grpc-opts.grpc-user-agent",
+            ));
+        }
+    };
+    Ok(Some(GrpcOpts {
+        service_name,
+        user_agent,
+        ping_interval: opt_u32_at(opts, "ping-interval", "proxies[].grpc-opts.ping-interval")?,
+        max_connections: opt_u32_at(
+            opts,
+            "max-connections",
+            "proxies[].grpc-opts.max-connections",
+        )?,
+        min_streams: opt_u32_at(opts, "min-streams", "proxies[].grpc-opts.min-streams")?,
+        max_streams: opt_u32_at(opts, "max-streams", "proxies[].grpc-opts.max-streams")?,
+    }))
+}
+
 /// Разрешить параметры первого HTTP-запроса на каждое соединение (семантика
 /// mihomo `http.go`): случайный выбор пути/значений заголовков, слоты Host/
 /// User-Agent, канониклизованный и отсортированный батч. Wire-валидация
@@ -1116,6 +1260,9 @@ pub(crate) fn ws_tls_sni(
 /// * `http` → нодный `alpn` (`None` → профиль вызывающей стороны без
 ///   изменений: задокументированное отклонение — mihomo при nil не отправляет
 ///   ALPN-расширение, Aeris держит ALPN fingerprint-профиля);
+/// * `grpc` → `["h2"]` хардкод для всех трёх носителей (оркл: `NextProtos:
+///   []string{"h2"}` в GUN-ветке vless/vmess/trojan; нодный `alpn`
+///   игнорируется — h2-обмен возможен только по h2);
 /// * `tcp`/`xhttp` → без изменений (профиль вызывающей стороны как есть;
 ///   скоуп среза H).
 ///
@@ -1144,6 +1291,7 @@ pub(crate) fn transport_alpn(
             }
         }
         NodeNetwork::Http => node_alpn.map(to_protocols),
+        NodeNetwork::Grpc => Some(vec![b"h2".to_vec()]),
         NodeNetwork::Tcp | NodeNetwork::XHttp => None,
     }
 }
@@ -1185,14 +1333,38 @@ pub(crate) fn upgrade_options(
     }
 }
 
-/// Параметры транспортного апгрейда после TLS (P2 срез H): ровно одно
-/// поле непусто, соответствует `network` узла (Ws → ws, Http → http, Tcp →
-/// ни одного).
+/// Параметры GUN-подключения для носителей vless/vmess (оркл vless.go/
+/// vmess.go @ `af0c8cd6`: gun Host = `servername ?? host:port` — с портом,
+/// в отличие от TLS SNI; `grpc-opts` — сервис/UA/PING).
+pub(crate) fn gun_config_vless_vmess(
+    server: &str,
+    port: u16,
+    server_name: Option<&str>,
+    grpc_opts: Option<&GrpcOpts>,
+) -> aeris_gun::GunConfig {
+    let opts = grpc_opts.cloned().unwrap_or_default();
+    let host = server_name
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{server}:{port}"));
+    aeris_gun::GunConfig {
+        service_name: opts.service_name,
+        user_agent: opts.user_agent,
+        host,
+        ping_interval_secs: opts.ping_interval,
+    }
+}
+
+/// Параметры транспортного апгрейда после TLS (P2 срез H + I): ровно одно
+/// поле непусто, соответствует `network` узла (Ws → ws, Http → http, Grpc →
+/// gun, Tcp → ни одного).
 pub(crate) struct TransportUpgrade<'a> {
     /// WS/HTTPUpgrade-опции (`network == Ws`).
     pub ws: Option<&'a aeris_websocket::UpgradeOptions>,
     /// Параметры первого plain HTTP-запроса (`network == Http`).
     pub http: Option<ResolvedHttpParams>,
+    /// Параметры GUN-подключения (`network == Grpc`).
+    pub gun: Option<aeris_gun::GunConfig>,
 }
 
 /// Задиспаться к узлу по его транспортная сеть (dual-stack, адрес за
@@ -1241,6 +1413,19 @@ pub(crate) async fn dial_transport(
                 Ok(TransportStream::Http(plain_http::PlainHttpStream::new(
                     tls_stream, params,
                 )))
+            }
+            NodeNetwork::Grpc => {
+                let config = upgrade
+                    .gun
+                    .as_ref()
+                    .ok_or(ConnectError::Unsupported("gun params (network=grpc)"))?;
+                // GUN-хендшейк (h2 + POST-голова) — ленивая фаза статуса на
+                // первом чтении (семантика крейта); ошибки конфигурации/
+                // хендшейка — немедленные.
+                let gun = aeris_gun::gun_connect(tls_stream, config)
+                    .await
+                    .map_err(ConnectError::Gun)?;
+                Ok(TransportStream::Gun(Box::new(gun)))
             }
             NodeNetwork::XHttp => Err(ConnectError::Unsupported("xhttp (dial path)")),
         };
@@ -1319,6 +1504,16 @@ async fn dial_node_stream(
         }
         _ => None,
     };
+    // GUN-параметры (оркл: gun Host = servername ?? host:port).
+    let gun = match spec.network {
+        NodeNetwork::Grpc => Some(gun_config_vless_vmess(
+            &spec.server,
+            spec.port,
+            spec.server_name.as_deref(),
+            spec.grpc_opts.as_ref(),
+        )),
+        _ => None,
+    };
     dial_transport(
         transport,
         &spec.server,
@@ -1329,6 +1524,7 @@ async fn dial_node_stream(
         TransportUpgrade {
             ws: ws_options.as_ref(),
             http,
+            gun,
         },
     )
     .await
@@ -2116,6 +2312,7 @@ mod tests {
             fingerprint: None,
             ws_opts: None,
             http_opts: None,
+            grpc_opts: None,
             alpn: None,
             target: TargetSpec {
                 host: "127.0.0.1".to_owned(),
@@ -2286,9 +2483,9 @@ mod tests {
             NodeSpec::from_proxy_json(&plaintext, target()),
             Err(ConnectError::Unsupported(_))
         ));
-        // Сети вне подаваемого набора (P2 срез H: tcp/ws/http) —
+        // Сети вне подаваемого набора (P2 срез I: tcp/ws/http/grpc) —
         // fail-closed.
-        for net in ["h2", "grpc", "gun", "quic", "mkcp"] {
+        for net in ["h2", "gun", "quic", "mkcp"] {
             let mut bad = minimal_vless();
             bad.as_object_mut()
                 .unwrap()
@@ -2314,24 +2511,37 @@ mod tests {
             .insert("network".into(), serde_json::json!("http"));
         let spec = NodeSpec::from_proxy_json(&http, target()).expect("http parse");
         assert_eq!(spec.network, NodeNetwork::Http);
-        // reality + ws/http: mihomo тихо игнорирует reality в этих ветках;
-        // Aeris отклоняет комбинацию вместо отката до открытого TLS.
-        let mut reality_ws = minimal_vless();
-        {
-            let map = reality_ws.as_object_mut().unwrap();
-            map.insert("network".into(), serde_json::json!("ws"));
-            map.insert(
-                "reality-opts".into(),
-                serde_json::json!({
-                    "public-key": "QRFJmRDB5q4YqI2XmB4kR4kq4kq4kq4kq4kq4kq4kq4",
-                    "short-id": "0123456789abcdef"
-                }),
+        // P2 срез I: grpc принимается.
+        let mut grpc = minimal_vless();
+        grpc.as_object_mut()
+            .unwrap()
+            .insert("network".into(), serde_json::json!("grpc"));
+        let spec = NodeSpec::from_proxy_json(&grpc, target()).expect("grpc parse");
+        assert_eq!(spec.network, NodeNetwork::Grpc);
+        // reality + ws/http/grpc: mihomo тихо игнорирует reality в этих
+        // ветках (или рантайм-путь не воткнут — grpc); Aeris отклоняет
+        // комбинацию вместо отката до открытого TLS.
+        for net in ["ws", "grpc"] {
+            let mut reality_ws = minimal_vless();
+            {
+                let map = reality_ws.as_object_mut().unwrap();
+                map.insert("network".into(), serde_json::json!(net));
+                map.insert(
+                    "reality-opts".into(),
+                    serde_json::json!({
+                        "public-key": "QRFJmRDB5q4YqI2XmB4kR4kq4kq4kq4kq4kq4kq4kq4",
+                        "short-id": "0123456789abcdef"
+                    }),
+                );
+            }
+            assert!(
+                matches!(
+                    NodeSpec::from_proxy_json(&reality_ws, target()),
+                    Err(ConnectError::Unsupported(_))
+                ),
+                "reality+{net}"
             );
         }
-        assert!(matches!(
-            NodeSpec::from_proxy_json(&reality_ws, target()),
-            Err(ConnectError::Unsupported(_))
-        ));
         // Vision flow: xtls-rprx-vision теперь поддерживается (этап 5).
         let mut vision = minimal_vless();
         vision
@@ -2418,5 +2628,150 @@ mod tests {
             .insert("servername".into(), serde_json::json!("sni.example"));
         let spec = NodeSpec::from_proxy_json(&spec_json, target()).expect("ok");
         assert_eq!(spec.server_name.as_deref(), Some("sni.example"));
+    }
+
+    #[test]
+    fn grpc_opts_parse_defaults_and_values() {
+        // Отсутствующий блок → None (инертен при любой сети).
+        let spec = NodeSpec::from_proxy_json(&minimal_vless(), target()).expect("ok");
+        assert!(spec.grpc_opts.is_none());
+        // Null-блок → None.
+        let mut null_opts = minimal_vless();
+        null_opts
+            .as_object_mut()
+            .unwrap()
+            .insert("grpc-opts".into(), serde_json::Value::Null);
+        let spec = NodeSpec::from_proxy_json(&null_opts, target()).expect("null opts");
+        assert!(spec.grpc_opts.is_none());
+        // Полный блок — значения проходят как есть.
+        let mut full = minimal_vless();
+        full.as_object_mut().unwrap().insert(
+            "grpc-opts".into(),
+            serde_json::json!({
+                "grpc-service-name": "MyService",
+                "grpc-user-agent": "aeris-test/1.0",
+                "ping-interval": 60,
+                "max-connections": 4,
+                "min-streams": 1,
+                "max-streams": 8,
+            }),
+        );
+        let spec = NodeSpec::from_proxy_json(&full, target()).expect("full opts");
+        let opts = spec.grpc_opts.expect("opts");
+        assert_eq!(opts.service_name, "MyService");
+        assert_eq!(opts.user_agent, "aeris-test/1.0");
+        assert_eq!(opts.ping_interval, 60);
+        assert_eq!(opts.max_connections, 4);
+        assert_eq!(opts.min_streams, 1);
+        assert_eq!(opts.max_streams, 8);
+        // Пустой блок — дефолты (пустые строки / 0).
+        let mut empty = minimal_vless();
+        empty
+            .as_object_mut()
+            .unwrap()
+            .insert("grpc-opts".into(), serde_json::json!({}));
+        let spec = NodeSpec::from_proxy_json(&empty, target()).expect("empty opts");
+        let opts = spec.grpc_opts.expect("empty");
+        assert!(opts.service_name.is_empty());
+        assert!(opts.user_agent.is_empty());
+        assert_eq!(opts.ping_interval, 0);
+    }
+
+    #[test]
+    fn grpc_opts_parse_fail_closed() {
+        // Неизвестный ключ (опечатка) — отклоняется.
+        let mut typo = minimal_vless();
+        typo.as_object_mut().unwrap().insert(
+            "grpc-opts".into(),
+            serde_json::json!({ "ping_interval": 60 }),
+        );
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&typo, target()),
+            Err(ConnectError::InvalidField("proxies[].grpc-opts"))
+        ));
+        // Не-строка в строковом поле.
+        let mut bad_str = minimal_vless();
+        bad_str.as_object_mut().unwrap().insert(
+            "grpc-opts".into(),
+            serde_json::json!({ "grpc-service-name": 42 }),
+        );
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&bad_str, target()),
+            Err(ConnectError::InvalidField(
+                "proxies[].grpc-opts.grpc-service-name"
+            ))
+        ));
+        // Отрицательный int — отклоняется (Aeris строгее mihomo `int`).
+        for field in [
+            "ping-interval",
+            "max-connections",
+            "min-streams",
+            "max-streams",
+        ] {
+            let mut negative = minimal_vless();
+            negative
+                .as_object_mut()
+                .unwrap()
+                .insert("grpc-opts".into(), serde_json::json!({ field: -1 }));
+            assert!(
+                matches!(
+                    NodeSpec::from_proxy_json(&negative, target()),
+                    Err(ConnectError::InvalidField(_))
+                ),
+                "field={field}"
+            );
+        }
+        // Не-целое в целочисленном поле.
+        let mut bad_int = minimal_vless();
+        bad_int.as_object_mut().unwrap().insert(
+            "grpc-opts".into(),
+            serde_json::json!({ "ping-interval": "60" }),
+        );
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&bad_int, target()),
+            Err(ConnectError::InvalidField(
+                "proxies[].grpc-opts.ping-interval"
+            ))
+        ));
+        // grpc-opts инертны при чужой сети: блок парсится, сеть — tcp.
+        let mut inert = minimal_vless();
+        inert.as_object_mut().unwrap().insert(
+            "grpc-opts".into(),
+            serde_json::json!({ "grpc-service-name": "S" }),
+        );
+        let spec = NodeSpec::from_proxy_json(&inert, target()).expect("inert parse");
+        assert_eq!(spec.network, NodeNetwork::Tcp);
+        assert!(spec.grpc_opts.is_some());
+    }
+
+    #[test]
+    fn gun_alpn_and_host_semantics() {
+        // ALPN-матрица: grpc → ["h2"] хардкод для всех носителей (нодный
+        // alpn игнорируется — оркл NextProtos хардкод).
+        let node_alpn = vec!["http/1.1".to_owned()];
+        for trojan in [false, true] {
+            let alpn = super::transport_alpn(NodeNetwork::Grpc, trojan, Some(&node_alpn));
+            assert_eq!(alpn, Some(vec![b"h2".to_vec()]), "trojan={trojan}");
+        }
+        // gun Host vless/vmess: servername ?? host:port (оркл vless.go).
+        let cfg = super::gun_config_vless_vmess("node.example", 8443, Some("sni.example"), None);
+        assert_eq!(cfg.host, "sni.example");
+        let cfg = super::gun_config_vless_vmess("node.example", 8443, None, None);
+        assert_eq!(cfg.host, "node.example:8443");
+        // Пустой servername → фолбэк на host:port (оркл `== ""`).
+        let cfg = super::gun_config_vless_vmess("node.example", 443, Some(""), None);
+        assert_eq!(cfg.host, "node.example:443");
+        // Сервис/UA/PING — из grpc-opts.
+        let opts = GrpcOpts {
+            service_name: "S".to_owned(),
+            user_agent: "U".to_owned(),
+            ping_interval: 30,
+            ..Default::default()
+        };
+        let cfg = super::gun_config_vless_vmess("n.example", 443, None, Some(&opts));
+        assert_eq!(cfg.service_name, "S");
+        assert_eq!(cfg.user_agent, "U");
+        assert_eq!(cfg.ping_interval_secs, 30);
+        assert_eq!(cfg.host, "n.example:443");
     }
 }

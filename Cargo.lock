@@ -42,6 +42,7 @@ version = "0.1.0"
 dependencies = [
  "aeris-anytls",
  "aeris-config",
+ "aeris-gun",
  "aeris-hysteria2",
  "aeris-reality",
  "aeris-shadowsocks2022",
@@ -99,6 +100,16 @@ dependencies = [
  "quinn-proto",
  "rustls",
  "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "aeris-gun"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "h2",
+ "http",
  "tokio",
 ]
 
