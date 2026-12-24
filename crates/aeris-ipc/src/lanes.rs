@@ -2,6 +2,11 @@
 //! control lane is small and immediate (overflow closes the session), bulk
 //! lane drops the oldest events and counts drops. The writer thread blocks
 //! on [`EventQueue::pop`]; the runtime never blocks on a slow client.
+//!
+//! Delivery order (D-53 resolution): [`EventQueue::pop`] serves the oldest
+//! Control/Result message before any Bulk message — control events must not
+//! queue behind the bulk backlog (IPC-CONTRACT §6 «control (сразу, не
+//! отбрасываются)»); within equal priority the order is push order (FIFO).
 
 use crate::contract::{ServerMessage, streams};
 use std::collections::VecDeque;
@@ -139,9 +144,27 @@ impl EventQueue {
     }
 
     /// Blocks until a message is available or the queue is closed.
+    ///
+    /// Delivery order honours the backpressure contract (§6): the oldest
+    /// Control/Result message is served before any Bulk message, so a
+    /// control event never waits behind the bulk backlog. Within equal
+    /// priority the order is push order (FIFO).
     pub fn pop(&self) -> Option<ServerMessage> {
         let mut guard = lock(&self.state);
         loop {
+            // Prefer the oldest Control/Result message over any Bulk
+            // message (control is immediate, §6).
+            if let Some(position) = guard
+                .messages
+                .iter()
+                .position(|(lane, _)| *lane != Lane::Bulk)
+            {
+                // The position came from this deque under this lock, so the
+                // removal cannot fail.
+                let (_, message) = guard.messages.remove(position).expect("queued");
+                return Some(message);
+            }
+            // No reliable message queued: serve the oldest bulk (FIFO).
             if let Some((_, message)) = guard.messages.pop_front() {
                 return Some(message);
             }

@@ -80,6 +80,15 @@ pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
 /// over `path`. Readers see either the old or the new file, never a partial
 /// write. On any failure the temporary file is removed and the original
 /// `path` is left untouched.
+///
+/// # Concurrency
+///
+/// Simultaneous replacements of the same `path` from several threads or
+/// processes can transiently fail with `ACCESS_DENIED` (Windows rename/
+/// delete-pending contention). Failure is a permitted outcome per the
+/// contract above; callers that may write concurrently must serialize
+/// writers or retry. The old-or-new invariant for readers holds either
+/// way.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = temp_sibling(path);
     let written = (|| -> io::Result<()> {

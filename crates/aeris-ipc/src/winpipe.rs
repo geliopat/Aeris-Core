@@ -734,8 +734,25 @@ pub fn connect_client(name: &str) -> Result<ClientPipe, IpcError> {
     let mode: u32 = PIPE_READMODE_MESSAGE | PIPE_WAIT;
     // SAFETY: the handle is valid here; SetNamedPipeHandleState mutates the
     // handle's mode, documented for client-side handles.
-    unsafe {
-        SetNamedPipeHandleState(handle, &mode, std::ptr::null_mut(), std::ptr::null_mut());
+    let mode_set = unsafe {
+        SetNamedPipeHandleState(handle, &mode, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    if mode_set == FALSE {
+        // Fail-closed: a client left in byte mode would silently break message
+        // framing (contract: one frame per read/write), so the handle is
+        // closed and the failure surfaced as a typed error instead.
+        let error = map_last_error();
+        // SAFETY: the handle was created by this function and is not used
+        // afterwards on this path.
+        unsafe { CloseHandle(handle) };
+        return Err(IpcError::new(
+            if error == ERROR_ACCESS_DENIED {
+                ErrorCode::PermissionDenied
+            } else {
+                ErrorCode::Io
+            },
+            "cannot set pipe message mode",
+        ));
     }
     Ok(ClientPipe {
         handle,
@@ -747,8 +764,10 @@ pub fn connect_client(name: &str) -> Result<ClientPipe, IpcError> {
 /// Reads the SID string of the given token handle (TokenUser → SID string).
 fn token_user_sid(token: HANDLE) -> Option<String> {
     let mut size = 0u32;
-    // SAFETY: first call discovers the buffer size; a zero-size answer with
-    // no error is treated as "no token user" below.
+    // SAFETY: first call discovers the buffer size. The return value is
+    // deliberately not inspected: on failure (including a non-INSUFFICIENT_BUFFER
+    // error) `size` stays 0 or is undefined, and any such outcome maps to
+    // `None` below — callers treat `None` as deny/omit, i.e. fail-closed.
     unsafe {
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size);
     }
@@ -897,7 +916,9 @@ fn verify_admin_thread() -> bool {
 
 fn has_administrators_group(token: HANDLE) -> bool {
     let mut size = 0u32;
-    // SAFETY: size-discovery call; see token_user_sid for the pattern.
+    // SAFETY: size-discovery call; see token_user_sid for the pattern — any
+    // failure leaves `size` 0/undefined and maps to `false` (deny), which is
+    // fail-closed because callers of this check reject on `false`.
     unsafe {
         GetTokenInformation(token, TokenGroups, std::ptr::null_mut(), 0, &mut size);
     }
@@ -936,7 +957,8 @@ fn has_administrators_group(token: HANDLE) -> bool {
 
 fn has_high_integrity(token: HANDLE) -> bool {
     let mut size = 0u32;
-    // SAFETY: size-discovery call; see token_user_sid for the pattern.
+    // SAFETY: size-discovery call; see token_user_sid for the pattern — any
+    // failure maps to `false` (deny), which is fail-closed.
     unsafe {
         GetTokenInformation(
             token,
