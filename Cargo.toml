@@ -18,6 +18,7 @@ members = [
     "crates/aeris-reload",
     "crates/aeris-vmess",
     "crates/aeris-trojan",
+    "crates/aeris-shadowsocks2022",
 ]
 # Vendored forks consumed via [patch.crates-io] below; kept out of the
 # workspace so their own test suites can run independently.

@@ -51,6 +51,13 @@ aeris-vmess = { version = "=0.1.0", path = "../aeris-vmess" }
 # for SHA-224) is already in the workspace lock graph via aeris-vmess — no
 # new dependency node (DEPENDENCY-POLICY).
 aeris-trojan = { version = "=0.1.0", path = "../aeris-trojan" }
+# Shadowsocks 2022 node dispatch (PROTO-02, P1 slice C): the proven
+# aeris-shadowsocks2022 codec/session crate (oracle-verified against the
+# Mihomo sing-shadowsocks2 v0.2.8 reference, cross-checked with Xray
+# cb0b20e + independent Python verification). The crate's dependencies
+# (blake3, aes, aes-gcm, chacha20poly1305, cipher, aead) are already in
+# the workspace lock graph — no new dependency node (DEPENDENCY-POLICY).
+aeris-shadowsocks2022 = { version = "=0.1.0", path = "../aeris-shadowsocks2022" }
 # TLS upgrade of the transport stream for the VMess dispatcher (same pin and
 # features as aeris-tls/aeris-vless/aeris-xhttp-transport; already in the
 # workspace lock graph — no new dependency node).

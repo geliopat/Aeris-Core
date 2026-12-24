@@ -1,0 +1,68 @@
+[package]
+name = "aeris-shadowsocks2022"
+description = "Shadowsocks 2022 protocol codec and sessions for Aeris (PROTO-02, P1 slice C)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Async stream surface for the TCP session layer (AsyncRead/AsyncWrite
+# traits). Same pin/features baseline as aeris-vmess/aeris-trojan (D-30
+# workspace crypto stack). The crate never touches sockets itself - the
+# caller wires the stream.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
+# OS CSPRNG for session salts/ids and the chacha20 UDP nonces (same pin and
+# backend as aeris-vmess/aeris-tls/aeris-reality - D-30: aws-lc-rs only;
+# already in the lock graph). Randomness is injected via the Rng trait so
+# oracle/unit tests stay deterministic (aeris-vmess chunk.rs precedent).
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
+
+# AEAD primitives. All pins already in the workspace lock graph via
+# aeris-vmess/aeris-transport/aeris-reality (DEPENDENCY-POLICY - no new
+# nodes): aes-gcm =0.10.3 (AES-128/256-GCM stream + UDP body),
+# chacha20poly1305 =0.10.1 (ChaCha20-Poly1305 stream + XChaCha20-Poly1305
+# for the chacha UDP path - the crate's X variant carries the 24-byte
+# nonce), aes =0.8.4 (raw AES blocks for the UDP header block and the
+# multi-PSK EIH encryption), cipher/aead trait surfaces.
+aes-gcm = "=0.10.3"
+chacha20poly1305 = "=0.10.1"
+aes = "=0.8.4"
+cipher = "=0.4.4"
+aead = "=0.5.2"
+
+# BLAKE3: session/identity subkey derivation (derive-key mode with the
+# reference context strings), PSK hashes (Sum512 truncated to 16 bytes) for
+# the multi-PSK EIH headers. NEW graph node: blake3 =1.8.9 (BLAKE3-team
+# official upstream implementation, CC0-1.0 OR Apache-2.0 OR Apache-2.0
+# WITH LLVM-exception - covered by the deny.toml allow list via the
+# Apache-2.0 branch). Transitive new nodes: arrayvec =0.7.9 (MIT OR
+# Apache-2.0) and constant_time_eq =0.6.2 (CC0-1.0 OR MIT-0 OR Apache-2.0);
+# cc/cfg-if/rustversion/cpufeatures already in the graph on this HEAD -
+# blake3 reuses the pre-existing cpufeatures 0.3.2 node (the two-version
+# cpufeatures split predates this slice; multiple-versions is warn-level in
+# deny.toml). AVX-512
+# backend disabled per the project policy (RUSTSEC-2026-0620 discipline:
+# no AVX-512 code paths in the Aeris build). Full record:
+# DEPENDENCY-POLICY.md.
+blake3 = { version = "=1.8.9", default-features = false, features = ["std", "no_avx512"] }
+
+# Base64 (standard alphabet, padded) for the ss2022 key parsing - Mihomo
+# sing-shadowsocks2 semantics (strict base64 per PSK part). Same pin as
+# aeris-connect's dependency (already in the workspace lock graph).
+base64 = "=0.23.1"
+
+[dev-dependencies]
+# Oracle-vector tests over in-memory duplex streams (no network required).
+# "time": the cancel-safety regression test drives a select!-pump race with
+# tokio timers (test-only; the production dep above stays io-util-only, and
+# tokio/time is already in the workspace lock graph via aeris-connect).
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "rt", "time"] }
+# Test-only JSON vector parsing of committed oracle fixtures. Pins match the
+# workspace lock (single serde/serde_json generation).
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+# Base64 (standard padded alphabet) for building fixture passwords in the
+# oracle tests. Same pin as the crate dependency above — already in the lock
+# graph, no new node (DEPENDENCY-POLICY).
+base64 = "=0.23.1"

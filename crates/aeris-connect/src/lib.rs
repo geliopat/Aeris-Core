@@ -53,6 +53,13 @@ pub use trojan::{
     connect_trojan_udp,
 };
 
+/// Shadowsocks 2022 node dispatch slice (PROTO-02, P1 slice C).
+pub mod shadowsocks2022;
+pub use shadowsocks2022::{
+    Shadowsocks2022NodeSpec, Shadowsocks2022TcpSession, Shadowsocks2022UdpConnection,
+    connect_shadowsocks2022, connect_shadowsocks2022_udp,
+};
+
 /// The destination requested through the proxy node (what the proxy forwards
 /// traffic to). Mirrors [`aeris_vless::client::VlessTarget`] but kept as a
 /// plain host string so the spec can be built from unvalidated config text.
@@ -138,6 +145,9 @@ pub enum ConnectError {
     Vmess(aeris_vmess::Error),
     /// The Trojan header exchange or session I/O failed.
     Trojan(aeris_trojan::Error),
+    /// The Shadowsocks 2022 method/PSK parsing, handshake or session I/O
+    /// failed (the codec error carries a static detail only — no secret).
+    Shadowsocks2022(aeris_shadowsocks2022::Error),
     /// XHTTP wire-format preparation or transport execution failed.
     XHttp(aeris_xhttp::Error),
     /// The REALITY handshake or its data exchange failed.
@@ -165,6 +175,7 @@ impl std::fmt::Display for ConnectError {
             Self::Tls(err) => write!(f, "tls handshake failed: {err}"),
             Self::Vmess(err) => write!(f, "vmess failed: {err}"),
             Self::Trojan(err) => write!(f, "trojan failed: {err}"),
+            Self::Shadowsocks2022(err) => write!(f, "shadowsocks 2022 failed: {err}"),
             Self::XHttp(err) => write!(f, "xhttp failed: {err}"),
             Self::Reality(err) => write!(f, "reality failed: {err}"),
             Self::InvalidTarget => f.write_str("target host is not a valid proxy address"),
