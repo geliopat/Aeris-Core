@@ -173,7 +173,25 @@ where
     let limit = tokio::time::Instant::now() + deadline;
     while buf.len() < min_bytes && tokio::time::Instant::now() < limit {
         match tokio::time::timeout(Duration::from_secs(5), recv_stream.data()).await {
-            Ok(Some(Ok(frame))) => buf.extend_from_slice(&frame),
+            Ok(Some(Ok(frame))) => {
+                // h2 flow-control discipline (fork `share.rs` FlowControl
+                // docs): the application MUST release capacity after
+                // consuming a frame, else the peer's send window is never
+                // replenished. Without it, a response larger than the
+                // advertised stream window (Chromium 6 MiB / Firefox
+                // 16 KiB) stalls the server, and the per-frame budget
+                // below would silently truncate the body — data corruption
+                // in the tunnel (negative control: 5.02s stall +
+                // truncation at the window boundary). Release-then-copy
+                // keeps the wire cadence identical to the captured
+                // browsers (h2 batches WINDOW_UPDATE at window/2 — the
+                // exact Edge cadence documented above).
+                let len = frame.len();
+                buf.extend_from_slice(&frame);
+                if recv_stream.flow_control().release_capacity(len).is_err() {
+                    break;
+                }
+            }
             Ok(Some(Err(_))) | Ok(None) => break,
             Err(_) => break,
         }
@@ -269,7 +287,17 @@ where
             _ = &mut connection => break,
             _ = tokio::time::sleep(Duration::from_secs(5)) => break,
         } {
-            Some(Ok(frame)) => buf.extend_from_slice(&frame),
+            Some(Ok(frame)) => {
+                // h2 flow-control discipline (спавн-вариант выше): явный
+                // возврат ёмкости после потребления фрейма, иначе окно
+                // противной стороны не восстанавливается и крупный тело
+                // молча усечётся по 5-секундному бюджету.
+                let len = frame.len();
+                buf.extend_from_slice(&frame);
+                if recv_stream.flow_control().release_capacity(len).is_err() {
+                    break;
+                }
+            }
             Some(Err(_)) | None => break,
         }
     }
