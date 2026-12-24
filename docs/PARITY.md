@@ -27,7 +27,7 @@
 | Trojan | ✅ | ✅ | ✅ срез B (P1, PR #44): кодек побайтово против Go-оракла Xray `cb0b20e` (6 ключевых + 4 TCP + 3 UDP + 6 edge векторов; независимая Python-верификация — ноль расхождений; кросс-сверка Mihomo `af0c8cd6` байт-в-байт), сессии TCP (сырые байты после заголовка запроса)/UDP (ассоциация с фиксированным назначением, потолок чтения 8192), диспетч `aeris-connect::trojan` (TCP+TLS; секреты редуцированы в Debug), **интероп PASS против реального Xray** (TCP-эхо + UDP 17/4096 байт + fail-closed, `trojan_interop.rs`), прод-стенд 2/2 (HTTP 200 + UDP DNS) + браузерный раунд (ручная реплика владельца) | P1 остаток: REALITY-композиция для Trojan-нод (фоллоу-ап API aeris-reality), надстройки Mihomo (ss-opts/shadow-tls/restls/jls/ech) и не-tcp транспорты — P2 (§2) |
 | Shadowsocks | ✅ | ✅ | ❌ | PROTO-02: legacy-шифры (AEAD 2013+/CFB/старые) — вне среза C (срез C закрыт только методами `2022-blake3-*`; отказ на парсинге — fail-closed); отдельная очередь P1 |
 | Shadowsocks-2022 | ✅ | ✅ | ✅ срез C (P1, PR #45): кодек побайтово против Go-оракла Mihomo `sing-shadowsocks2 v0.2.8` (первичный, 18 векторов) + кросс-сверка Xray `cb0b20e` (вторичный, 32 вектора); независимая Python-верификация — ноль расхождений (389 побайтовых проверок), KDF-паритет доказан кросс-форком; три метода `2022-blake3-{aes-128-gcm, aes-256-gcm, chacha20-poly1305}`, EIH multi-PSK (блок i = хеш `psk[i+1]`), фрейминг `Seal(BE16(len)) ‖ Seal(data)`, cancel-safe рид-путь (репро-тест `select!`-гонки), сессии TCP (ленивый ответ, padding 1..=900)/UDP (строгие транзиции, session_id = первые 8 байт XOF-потока, padding только порт 53), диспетч `aeris-connect::shadowsocks2022` (TCP без TLS — SIP022; UDP bind+фикс. цель; legacy/plugin/UOT/non-tcp — fail-closed), **интероп PASS против реального Xray** (TCP/UDP эхо ×3 метода + неверный PSK + `udp`-флаг, `ss2022_interop.rs`), прод-стенд (UDP DNS-зонд PASS) + браузерный раунд (DOM example.com + выходной IP через туннель) | P1 остаток: legacy-шифры (строка 28) — отдельная очередь; ss2022+REALITY/TLS-композиция — P2 (фоллоу-ап API aeris-reality) |
-| Hysteria (v1/v2) | ✅ hysteria | ✅ hysteria + hysteria2 | ❌ | PROTO-02: Hysteria2 |
+| Hysteria (v1/v2) | ✅ v2 (`hysteria` + `version: 2`; [D-48](DECISIONS.md)); v1-протокол — нет (v1 — только транспорт, §2) | ✅ hysteria + hysteria2 | ❌ | PROTO-02: Hysteria2 (срез D) |
 | TUIC | ❌ | ✅ | ❌ | PROTO-02 (только Mihomo) |
 | AnyTLS | ❌ | ✅ | ❌ | PROTO-02 (только Mihomo) |
 | ShadowQuic | ❌ | ✅ | ❌ | вне PROTO-02; кандидат D-29-мониторинга |
@@ -140,11 +140,13 @@ D-34-мониторинг (оценка по D-26 при появлении в �
 
 **P1 (PROTO-02, этап 6):** закрыты срез A VMess (PR #43), срез B Trojan
 (PR #44), срез C SS/2022 (PR #45); остаток: Hysteria2, TUIC, AnyTLS (срез
-D/E/F по [D-42](DECISIONS.md)/[D-47](DECISIONS.md) — тест против
-оффициальных серверных реализаций на стенде владельца), legacy-шифры
-Shadowsocks (§1 строка 28), WG/AWG остаток (цепочки I1–I5, TX-флаги,
-паритет tools, WFP, интеграция — ядро закрыто PR #38; решение D-30 по
-`ring` → aws-lc-rs реализовано).
+D/E/F по [D-42](DECISIONS.md); срез D — двойной оркл Mihomo+Xray и
+интероп против реального Xray, оффициальный сервер — третья
+реализация, [D-48](DECISIONS.md); срезы E/F — тест против оффициальных
+серверных реализаций на стенде владельца, [D-47](DECISIONS.md)),
+legacy-шифры Shadowsocks (§1 строка 28), WG/AWG остаток (цепочки I1–I5,
+TX-флаги, паритет tools, WFP, интеграция — ядро закрыто PR #38;
+решение D-30 по `ring` → aws-lc-rs реализовано).
 
 **P2 (паритет транспортов Mihomo-конфигов):** WebSocket, HTTPUpgrade, gRPC,
 самостоятельный `network: h2`; затем KCP/mKCP (низкий приоритет).
