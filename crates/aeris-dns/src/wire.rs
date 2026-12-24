@@ -6,7 +6,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use thiserror::Error;
 
-/// DNS query type (subset needed for stage 7 resolution + fake-ip tests).
+/// DNS query type (subset needed for stage 7 resolution, fake-ip tests
+/// and off-path DNSSEC fetching (P3-B): DS/DNSKEY queries carry the DO
+/// bit and are issued by the resolver wiring, never parsed into
+/// [`Record`] — answer parsing stays at the resolution subset).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Qtype {
@@ -16,6 +19,25 @@ pub enum Qtype {
     Cname = 5,
     /// AAAA record (IPv6).
     Aaaa = 28,
+    /// DS record (delegation signer) — off-path DNSSEC fetching only.
+    Ds = 43,
+    /// DNSKEY record — off-path DNSSEC fetching only.
+    Dnskey = 48,
+}
+
+impl Qtype {
+    /// Map a wire type number to [`Qtype`]; `None` for type numbers
+    /// outside the modeled subset (callers fail closed).
+    pub fn from_u16(rtype: u16) -> Option<Qtype> {
+        match rtype {
+            1 => Some(Qtype::A),
+            5 => Some(Qtype::Cname),
+            28 => Some(Qtype::Aaaa),
+            43 => Some(Qtype::Ds),
+            48 => Some(Qtype::Dnskey),
+            _ => None,
+        }
+    }
 }
 
 /// One parsed answer record.
@@ -86,14 +108,21 @@ pub fn encode_query_do(id: u16, name: &str, qtype: Qtype) -> Result<Vec<u8>, Dns
     out.extend_from_slice(&0x0100u16.to_be_bytes());
     out.extend_from_slice(&[0u8; 8]);
     out[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT
-    for label in name.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return Err(DnsWireError::MalformedRecord);
+    // Root name: a single zero-length label (RFC 1035 §3.1) — needed for
+    // off-path DNSKEY fetches of the root zone (P3-B). Any other name is
+    // encoded label-wise; empty labels are rejected.
+    if name == "." {
+        out.push(0);
+    } else {
+        for label in name.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                return Err(DnsWireError::MalformedRecord);
+            }
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
         }
-        out.push(label.len() as u8);
-        out.extend_from_slice(label.as_bytes());
+        out.push(0);
     }
-    out.push(0);
     out.extend_from_slice(&(qtype as u16).to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
     out[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT = 1
@@ -180,15 +209,20 @@ fn encode_query_inner(
     out.extend_from_slice(&0x0100u16.to_be_bytes());
     out.extend_from_slice(&[0u8; 8]); // counts below patched after question
     out[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT
-    // Name labels.
-    for label in name.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return Err(DnsWireError::MalformedRecord);
+    // Name labels; the root name is a single zero-length label
+    // (RFC 1035 §3.1), needed for root-zone DNSKEY fetches (P3-B).
+    if name == "." {
+        out.push(0);
+    } else {
+        for label in name.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                return Err(DnsWireError::MalformedRecord);
+            }
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
         }
-        out.push(label.len() as u8);
-        out.extend_from_slice(label.as_bytes());
+        out.push(0); // root label
     }
-    out.push(0); // root label
     out.extend_from_slice(&(qtype as u16).to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
     if let Some((addr, prefix_len)) = ecs {
@@ -381,6 +415,22 @@ pub fn first_addr(resp: &DnsResponse) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qtype_from_u16_maps_modeled_subset() {
+        // P3-B: DS/DNSKEY exist for off-path fetching; anything else
+        // outside the modeled subset fails closed (None).
+        assert_eq!(Qtype::from_u16(1), Some(Qtype::A));
+        assert_eq!(Qtype::from_u16(5), Some(Qtype::Cname));
+        assert_eq!(Qtype::from_u16(28), Some(Qtype::Aaaa));
+        assert_eq!(Qtype::from_u16(43), Some(Qtype::Ds));
+        assert_eq!(Qtype::from_u16(48), Some(Qtype::Dnskey));
+        assert_eq!(Qtype::from_u16(2), None);
+        assert_eq!(Qtype::from_u16(255), None);
+        // Wire values are stable (RFC 1035 / RFC 4034 / RFC 2538).
+        assert_eq!(Qtype::Ds as u16, 43);
+        assert_eq!(Qtype::Dnskey as u16, 48);
+    }
 
     #[test]
     fn ecs_query_carries_opt_record() {

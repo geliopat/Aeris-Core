@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::bootstrap::{BootstrapError, BootstrapResolver};
 use crate::cache::DnsCache;
 use crate::dhcp::DhcpResolver;
+use crate::dnssec::{ChainVerdict, DnssecFetchError, DnssecFetcher, Sections};
 use crate::hosts_file::HostsFile;
 use crate::policy::{EndpointKind, PolicyError, ResolutionPlan, ResolverEndpoint};
 use crate::system::SystemResolver;
@@ -29,6 +30,12 @@ const QUERY_ID: u16 = 0x5566;
 /// TLS config provider for encrypted endpoints (system roots in prod).
 pub type TlsConfigProvider =
     Arc<dyn Fn() -> Result<Arc<rustls::ClientConfig>, String> + Send + Sync>;
+
+/// DNSSEC validation inputs for one answer (P3-B wiring): the raw wire
+/// image of the final message plus the off-path fetch endpoint. Both
+/// are required together — the pair is either present or absent, so an
+/// active gate can never see half the inputs.
+type DnssecInputs<'a> = Option<(&'a [u8], &'a dyn DnssecFetcher)>;
 
 /// Errors of the orchestrated resolve path.
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +68,13 @@ pub struct OrchestratedResolver {
     /// TTL (seconds) stamped on synthetic fake-ip answers (reference
     /// `FakeIPTTL`, minimum 1).
     fake_ip_ttl: u32,
+    /// DNSSEC validation gate (config `dnssec`, default off — D-51). When
+    /// on, network answers are queried with the DO bit and validated up
+    /// to the IANA root anchors through the answering endpoint (off-path
+    /// DS/DNSKEY fetching); Bogus/Indeterminate answers are rejected
+    /// (fail-closed) so the plan fails over. Synthetic layers (hosts,
+    /// fake-ip, rcode) are config-driven and never validated.
+    dnssec: bool,
 }
 
 impl OrchestratedResolver {
@@ -75,6 +89,7 @@ impl OrchestratedResolver {
             dhcp: DhcpResolver::new(),
             hosts_file: None,
             fake_ip_ttl: 1,
+            dnssec: false,
         }
     }
 
@@ -97,6 +112,15 @@ impl OrchestratedResolver {
     /// `dns.fake-ip-ttl`, clamped to the reference minimum of 1).
     pub fn with_fake_ip_ttl(mut self, ttl: u32) -> Self {
         self.fake_ip_ttl = ttl.max(1);
+        self
+    }
+
+    /// Enable the DNSSEC validation gate (config `dnssec`, opt-in —
+    /// D-51). Network answers then carry the DO bit and are validated
+    /// up to the IANA root anchors; Bogus/Indeterminate answers are
+    /// rejected (fail-closed) and the plan fails over. Default off.
+    pub fn with_dnssec(mut self, enabled: bool) -> Self {
+        self.dnssec = enabled;
         self
     }
 
@@ -298,8 +322,16 @@ impl OrchestratedResolver {
         for addr in servers {
             let socket = std::net::SocketAddr::new(*addr, 53);
             match self.query_plain_udp(socket, name, qtype) {
-                Ok(resp) => {
-                    if let Some(resp) = self.accept_response(resp, name, qtype, label, errors) {
+                Ok((resp, raw)) => {
+                    // DNSSEC off-path fetching goes back to the same
+                    // server that answered (gated on `dnssec`).
+                    let fetcher = self.dnssec_fetcher_plain(*addr, 53);
+                    let inputs = fetcher
+                        .as_ref()
+                        .map(|f| (raw.as_slice(), f as &dyn DnssecFetcher));
+                    if let Some(resp) =
+                        self.accept_response(resp, inputs, name, qtype, label, errors)
+                    {
                         return Some(resp);
                     }
                 }
@@ -328,7 +360,13 @@ impl OrchestratedResolver {
             };
             let addr = std::net::SocketAddr::new(ip, ep.port.unwrap_or(53));
             return match self.query_plain_udp(addr, name, qtype) {
-                Ok(resp) => self.accept_response(resp, name, qtype, "plain", errors),
+                Ok((resp, raw)) => {
+                    let fetcher = self.dnssec_fetcher(ep);
+                    let inputs = fetcher
+                        .as_ref()
+                        .map(|f| (raw.as_slice(), f as &dyn DnssecFetcher));
+                    self.accept_response(resp, inputs, name, qtype, "plain", errors)
+                }
                 Err(e) => {
                     errors.push(format!("{}: {e}", ep.host));
                     None
@@ -345,19 +383,35 @@ impl OrchestratedResolver {
                 }
             };
             let addr = std::net::SocketAddr::new(ip, ep.port.unwrap_or(53));
-            let wire = match wire::encode_query_plain(QUERY_ID, name, qtype) {
+            // DNSSEC on: request RRSIGs in-band (DO bit); otherwise keep
+            // the reference plain encoding (EDNS0 4096, no DO).
+            let wire = match if self.dnssec {
+                wire::encode_query_do(QUERY_ID, name, qtype)
+            } else {
+                wire::encode_query_plain(QUERY_ID, name, qtype)
+            } {
                 Ok(w) => w,
                 Err(e) => {
                     errors.push(format!("encode: {e}"));
                     return None;
                 }
             };
-            let result: Result<DnsResponse, String> = TcpTransport { addr }
+            let result: Result<(DnsResponse, Vec<u8>), String> = TcpTransport { addr }
                 .query(&wire)
                 .map_err(|e| e.to_string())
-                .and_then(|raw| wire::parse_response(&raw).map_err(|e| e.to_string()));
+                .and_then(|raw| {
+                    wire::parse_response(&raw)
+                        .map(|resp| (resp, raw))
+                        .map_err(|e| e.to_string())
+                });
             return match result {
-                Ok(resp) => self.accept_response(resp, name, qtype, "tcp", errors),
+                Ok((resp, raw)) => {
+                    let fetcher = self.dnssec_fetcher(ep);
+                    let inputs = fetcher
+                        .as_ref()
+                        .map(|f| (raw.as_slice(), f as &dyn DnssecFetcher));
+                    self.accept_response(resp, inputs, name, qtype, "tcp", errors)
+                }
                 Err(e) => {
                     errors.push(format!("{}: {e}", ep.host));
                     None
@@ -372,7 +426,13 @@ impl OrchestratedResolver {
                 return None;
             }
         };
-        let wire = match wire::encode_query(QUERY_ID, name, qtype) {
+        // DNSSEC on: request RRSIGs in-band (DO bit); otherwise the
+        // reference no-EDNS encoding (mihomo encrypted queries).
+        let wire = match if self.dnssec {
+            wire::encode_query_do(QUERY_ID, name, qtype)
+        } else {
+            wire::encode_query(QUERY_ID, name, qtype)
+        } {
             Ok(w) => w,
             Err(e) => {
                 errors.push(format!("encode: {e}"));
@@ -380,11 +440,19 @@ impl OrchestratedResolver {
             }
         };
         let result = match transport.query(&wire) {
-            Ok(raw) => wire::parse_response(&raw).map_err(|e| e.to_string()),
+            Ok(raw) => wire::parse_response(&raw)
+                .map(|resp| (resp, raw))
+                .map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
         };
         match result {
-            Ok(resp) => self.accept_response(resp, name, qtype, &ep.host, errors),
+            Ok((resp, raw)) => {
+                let fetcher = self.dnssec_fetcher(ep);
+                let inputs = fetcher
+                    .as_ref()
+                    .map(|f| (raw.as_slice(), f as &dyn DnssecFetcher));
+                self.accept_response(resp, inputs, name, qtype, &ep.host, errors)
+            }
             Err(e) => {
                 errors.push(format!("{}: {e}", ep.host));
                 None
@@ -392,32 +460,46 @@ impl OrchestratedResolver {
         }
     }
 
-    /// Plain UDP query with EDNS0 (4096 payload) and the reference
-    /// TC=1 → TCP retry rule (`dns/client.go`: truncated UDP answers
-    /// are retried over TCP).
+    /// Plain UDP query with EDNS0 and the reference TC=1 → TCP retry
+    /// rule (`dns/client.go`: truncated UDP answers are retried over
+    /// TCP). Returns the parsed response AND the raw wire of the final
+    /// message — DNSSEC validation works on the raw sections because
+    /// [`DnsResponse`] drops RRSIG/DNSKEY/DS carriers. With the DNSSEC
+    /// gate on, the query carries the DO bit (RRSIGs in-band).
     fn query_plain_udp(
         &self,
         addr: std::net::SocketAddr,
         name: &str,
         qtype: Qtype,
-    ) -> Result<DnsResponse, String> {
-        let wire = wire::encode_query_plain(QUERY_ID, name, qtype).map_err(|e| e.to_string())?;
+    ) -> Result<(DnsResponse, Vec<u8>), String> {
+        let wire = if self.dnssec {
+            wire::encode_query_do(QUERY_ID, name, qtype)
+        } else {
+            wire::encode_query_plain(QUERY_ID, name, qtype)
+        }
+        .map_err(|e| e.to_string())?;
         let udp = UdpTransport { addr };
         let raw = udp.query(&wire).map_err(|e| e.to_string())?;
         let mut resp = wire::parse_response(&raw).map_err(|e| e.to_string())?;
+        let mut final_raw = raw;
         if resp.truncated {
             let tcp = TcpTransport { addr };
-            let raw2 = tcp.query(&wire).map_err(|e| e.to_string())?;
-            resp = wire::parse_response(&raw2).map_err(|e| e.to_string())?;
+            final_raw = tcp.query(&wire).map_err(|e| e.to_string())?;
+            resp = wire::parse_response(&final_raw).map_err(|e| e.to_string())?;
         }
-        Ok(resp)
+        Ok((resp, final_raw))
     }
 
-    /// Accept-or-reject one real-resolution answer: rebinding guard +
-    /// cache on success, typed error accumulation otherwise.
+    /// Accept-or-reject one real-resolution answer: rebinding guard,
+    /// optional DNSSEC gate, cache on success, typed error accumulation
+    /// otherwise. `dnssec_inputs` carries the raw wire image of the
+    /// final message (parsed [`DnsResponse`] drops the RRSIG carriers)
+    /// and the off-path fetch endpoint; an active gate without inputs
+    /// fails closed (Indeterminate → reject).
     fn accept_response(
         &mut self,
         resp: DnsResponse,
+        dnssec_inputs: DnssecInputs<'_>,
         name: &str,
         qtype: Qtype,
         label: &str,
@@ -432,6 +514,23 @@ impl OrchestratedResolver {
                 errors.push(format!("{label}: rebinding guard rejected ({private:?})"));
                 return None;
             }
+            // DNSSEC gate (D-51, opt-in `dnssec`): validate the answer
+            // chain to the IANA root anchors. Bogus/Indeterminate reject
+            // (fail-closed) so the plan fails over to the next endpoint;
+            // the rejected answer is never cached.
+            if self.dnssec {
+                let verdict = match dnssec_inputs {
+                    Some((raw, fetcher)) => self.validate_answer(raw, fetcher, name, qtype),
+                    // Unreachable from the try_chain paths (an active
+                    // gate always builds both pieces); fail closed as a
+                    // security invariant (D-35).
+                    None => ChainVerdict::Indeterminate("dnssec inputs unavailable".into()),
+                };
+                if !verdict.is_acceptable() {
+                    errors.push(format!("{label}: dnssec {verdict:?}"));
+                    return None;
+                }
+            }
             self.cache.put(name, qtype, resp.clone());
             return Some(resp);
         }
@@ -439,74 +538,203 @@ impl OrchestratedResolver {
         None
     }
 
-    /// Build one transport for an endpoint, resolving named hosts
-    /// through the bootstrap layer (owner decision 23.12). System/dhcp/
-    ///rcode kinds never reach here (handled in [`OrchestratedResolver::try_chain`]).
+    /// Validate one network answer up to the root anchors (P3-B). Raw
+    /// wire in → [`ChainVerdict`] out; structural defects (parse
+    /// failure) map to [`ChainVerdict::Indeterminate`] — fail closed
+    /// (D-35).
+    fn validate_answer(
+        &self,
+        raw: &[u8],
+        fetcher: &dyn DnssecFetcher,
+        name: &str,
+        qtype: Qtype,
+    ) -> ChainVerdict {
+        let secs = match crate::dnssec::parse_sections(raw) {
+            Ok(s) => s,
+            Err(e) => {
+                return ChainVerdict::Indeterminate(format!("parse answer sections: {e}"));
+            }
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        crate::dnssec::validate_chain_to_root(
+            &secs,
+            &crate::dnssec::root_anchors(),
+            now,
+            fetcher,
+            name,
+            qtype as u16,
+        )
+    }
+
+    /// Off-path DNSSEC fetch endpoint for a configured resolver
+    /// endpoint. `None` when the gate is off (no fetcher is ever built,
+    /// so no off-path traffic when `dnssec` is disabled).
+    fn dnssec_fetcher(&self, ep: &ResolverEndpoint) -> Option<EndpointFetcher> {
+        if !self.dnssec {
+            return None;
+        }
+        Some(EndpointFetcher {
+            bootstrap: self.bootstrap.clone(),
+            tls: self.tls.clone(),
+            endpoint: ep.clone(),
+        })
+    }
+
+    /// Off-path DNSSEC fetch endpoint for a bare server address — the
+    /// system/dhcp kinds expand to IP lists without a configured
+    /// endpoint, so the answering server itself is the fetch target.
+    fn dnssec_fetcher_plain(&self, addr: std::net::IpAddr, port: u16) -> Option<EndpointFetcher> {
+        if !self.dnssec {
+            return None;
+        }
+        Some(EndpointFetcher {
+            bootstrap: self.bootstrap.clone(),
+            tls: self.tls.clone(),
+            endpoint: ResolverEndpoint {
+                kind: EndpointKind::Plain,
+                host: addr.to_string(),
+                port: Some(port),
+                group: None,
+            },
+        })
+    }
+
+    /// Build one transport for an endpoint (see [`build_transport_for`]).
     fn build_transport(
         &self,
         ep: &ResolverEndpoint,
     ) -> Result<Arc<dyn DnsTransport>, OrchestratorError> {
-        match &ep.kind {
-            EndpointKind::Plain => {
-                let ip: std::net::IpAddr = ep
-                    .host
-                    .parse::<std::net::IpAddr>()
-                    .map_err(|e| OrchestratorError::Tls(e.to_string()))?;
-                let addr = std::net::SocketAddr::new(ip, ep.port.unwrap_or(53));
-                Ok(Arc::new(UdpTransport { addr }))
-            }
-            EndpointKind::Tcp => {
-                let ip: std::net::IpAddr = ep
-                    .host
-                    .parse::<std::net::IpAddr>()
-                    .map_err(|e| OrchestratorError::Tls(e.to_string()))?;
-                let addr = std::net::SocketAddr::new(ip, ep.port.unwrap_or(53));
-                Ok(Arc::new(TcpTransport { addr }))
-            }
-            EndpointKind::Doh => {
-                let resolved = self.bootstrap.resolve(&ep.host, ep.port.unwrap_or(443))?;
-                let config = (self.tls)().map_err(OrchestratorError::Tls)?;
-                Ok(Arc::new(DohTransport {
-                    addr: resolved.addr,
-                    path: "/dns-query".to_owned(),
-                    server_name: ep.host.clone(),
-                    config,
-                }))
-            }
-            EndpointKind::DohPlain => {
-                let resolved = self.bootstrap.resolve(&ep.host, ep.port.unwrap_or(80))?;
-                Ok(Arc::new(DohPlainTransport {
-                    addr: resolved.addr,
-                    path: "/dns-query".to_owned(),
-                    server_name: ep.host.clone(),
-                }))
-            }
-            EndpointKind::Dot => {
-                let resolved = self.bootstrap.resolve(&ep.host, ep.port.unwrap_or(853))?;
-                let config = (self.tls)().map_err(OrchestratorError::Tls)?;
-                Ok(Arc::new(DotTransport {
-                    addr: resolved.addr,
-                    server_name: ep.host.clone(),
-                    config,
-                }))
-            }
-            EndpointKind::Doq => {
-                let resolved = self.bootstrap.resolve(&ep.host, ep.port.unwrap_or(853))?;
-                let config = (self.tls)().map_err(OrchestratorError::Tls)?;
-                Ok(Arc::new(crate::doq::DoqTransport {
-                    addr: resolved.addr,
-                    server_name: ep.host.clone(),
-                    config,
-                }))
-            }
-            // Unreachable: try_chain handles these kinds before
-            // transport construction; fail closed if ever reached.
-            EndpointKind::System | EndpointKind::Dhcp(_) | EndpointKind::Rcode(_) => {
-                Err(OrchestratorError::AllEndpointsFailed(
-                    "system/dhcp/rcode kinds do not build transports".into(),
-                ))
-            }
+        build_transport_for(&self.bootstrap, &self.tls, ep)
+    }
+}
+
+/// Build one transport for an endpoint (shared by the resolver and the
+/// DNSSEC off-path fetcher): named hosts resolve through `bootstrap`,
+/// encrypted kinds through the TLS provider. System/dhcp/rcode kinds
+/// never build transports (callers handle them); fail closed if reached.
+fn build_transport_for(
+    bootstrap: &BootstrapResolver,
+    tls: &TlsConfigProvider,
+    ep: &ResolverEndpoint,
+) -> Result<Arc<dyn DnsTransport>, OrchestratorError> {
+    match &ep.kind {
+        EndpointKind::Plain => {
+            let ip: std::net::IpAddr = ep
+                .host
+                .parse::<std::net::IpAddr>()
+                .map_err(|e| OrchestratorError::Tls(e.to_string()))?;
+            let addr = std::net::SocketAddr::new(ip, ep.port.unwrap_or(53));
+            Ok(Arc::new(UdpTransport { addr }))
         }
+        EndpointKind::Tcp => {
+            let ip: std::net::IpAddr = ep
+                .host
+                .parse::<std::net::IpAddr>()
+                .map_err(|e| OrchestratorError::Tls(e.to_string()))?;
+            let addr = std::net::SocketAddr::new(ip, ep.port.unwrap_or(53));
+            Ok(Arc::new(TcpTransport { addr }))
+        }
+        EndpointKind::Doh => {
+            let resolved = bootstrap.resolve(&ep.host, ep.port.unwrap_or(443))?;
+            let config = (tls)().map_err(OrchestratorError::Tls)?;
+            Ok(Arc::new(DohTransport {
+                addr: resolved.addr,
+                path: "/dns-query".to_owned(),
+                server_name: ep.host.clone(),
+                config,
+            }))
+        }
+        EndpointKind::DohPlain => {
+            let resolved = bootstrap.resolve(&ep.host, ep.port.unwrap_or(80))?;
+            Ok(Arc::new(DohPlainTransport {
+                addr: resolved.addr,
+                path: "/dns-query".to_owned(),
+                server_name: ep.host.clone(),
+            }))
+        }
+        EndpointKind::Dot => {
+            let resolved = bootstrap.resolve(&ep.host, ep.port.unwrap_or(853))?;
+            let config = (tls)().map_err(OrchestratorError::Tls)?;
+            Ok(Arc::new(DotTransport {
+                addr: resolved.addr,
+                server_name: ep.host.clone(),
+                config,
+            }))
+        }
+        EndpointKind::Doq => {
+            let resolved = bootstrap.resolve(&ep.host, ep.port.unwrap_or(853))?;
+            let config = (tls)().map_err(OrchestratorError::Tls)?;
+            Ok(Arc::new(crate::doq::DoqTransport {
+                addr: resolved.addr,
+                server_name: ep.host.clone(),
+                config,
+            }))
+        }
+        // Unreachable: try_chain handles these kinds before
+        // transport construction; fail closed if ever reached.
+        EndpointKind::System | EndpointKind::Dhcp(_) | EndpointKind::Rcode(_) => {
+            Err(OrchestratorError::AllEndpointsFailed(
+                "system/dhcp/rcode kinds do not build transports".into(),
+            ))
+        }
+    }
+}
+
+/// Transport-backed off-path DNSSEC fetcher (D-51): issues DS/DNSKEY
+/// queries with the DO bit to the endpoint that answered the primary
+/// query, returning the full parsed sections so RRSIG carriers come
+/// along. Owns clones of the bootstrap chain and TLS provider, so it
+/// never borrows the resolver (fetch happens while the resolver is
+/// mutably borrowed for caching).
+struct EndpointFetcher {
+    bootstrap: BootstrapResolver,
+    tls: TlsConfigProvider,
+    endpoint: ResolverEndpoint,
+}
+
+impl EndpointFetcher {
+    /// One query round-trip: transport query with TC=1 → TCP retry for
+    /// plain UDP endpoints (the reference parity rule; encrypted and
+    /// TCP transports never truncate).
+    fn query_roundtrip(&self, wire: &[u8]) -> Result<Vec<u8>, DnssecFetchError> {
+        let transport = build_transport_for(&self.bootstrap, &self.tls, &self.endpoint)
+            .map_err(|e| DnssecFetchError(e.to_string()))?;
+        let mut raw = transport
+            .query(wire)
+            .map_err(|e| DnssecFetchError(e.to_string()))?;
+        // TC bit (RFC 1035 §4.1.1): flags byte 2, bit 0x02.
+        let truncated = raw.len() >= 4 && raw[2] & 0x02 != 0;
+        if truncated && self.endpoint.kind == EndpointKind::Plain {
+            let ip: std::net::IpAddr = self
+                .endpoint
+                .host
+                .parse::<std::net::IpAddr>()
+                .map_err(|e| DnssecFetchError(e.to_string()))?;
+            let addr = std::net::SocketAddr::new(ip, self.endpoint.port.unwrap_or(53));
+            raw = TcpTransport { addr }
+                .query(wire)
+                .map_err(|e| DnssecFetchError(e.to_string()))?;
+        }
+        Ok(raw)
+    }
+}
+
+impl DnssecFetcher for EndpointFetcher {
+    fn fetch(&self, name: &str, rtype: u16) -> Result<Sections, DnssecFetchError> {
+        // Only the DNSSEC record types the chain walk requests are
+        // encodable; anything else fails closed.
+        let qtype = Qtype::from_u16(rtype)
+            .ok_or_else(|| DnssecFetchError(format!("unsupported rtype {rtype}")))?;
+        let wire = wire::encode_query_do(QUERY_ID, name, qtype)
+            .map_err(|e| DnssecFetchError(e.to_string()))?;
+        let raw = self.query_roundtrip(&wire)?;
+        // NXDOMAIN/NODATA parse to empty sections — the validator reads
+        // that as "record absent" (insecure delegation / no DNSKEY), and
+        // structural defects fail closed as fetch errors.
+        crate::dnssec::parse_sections(&raw).map_err(|e| DnssecFetchError(e.to_string()))
     }
 }
 
@@ -912,5 +1140,104 @@ mod tests {
             )
             .expect_err("closed port must fail");
         assert!(matches!(err, OrchestratorError::AllEndpointsFailed(_)));
+    }
+
+    // --- P3-B dnssec gate wiring (D-51) ---
+
+    /// Never-fetch off-path source: every fetch comes back empty
+    /// (NXDOMAIN/NODATA semantics). The gate tests below only need the
+    /// fetcher to EXIST; unsigned answers never trigger a fetch.
+    struct NullFetcher;
+
+    impl DnssecFetcher for NullFetcher {
+        fn fetch(&self, _name: &str, _rtype: u16) -> Result<Sections, DnssecFetchError> {
+            Ok(Sections::default())
+        }
+    }
+
+    fn parsed_a(raw: &[u8]) -> DnsResponse {
+        crate::wire::parse_response(raw).expect("parse fixture")
+    }
+
+    /// Gate OFF (default): the accept path is unchanged — no validation
+    /// inputs, answer cached.
+    #[test]
+    fn dnssec_gate_off_accepts_without_validation() {
+        let mut res = dead_resolver();
+        let raw = raw_a_response(std::net::Ipv4Addr::new(142, 250, 10, 1));
+        let resp = parsed_a(&raw);
+        let mut errors = Vec::new();
+        let out = res.accept_response(resp, None, "www.example", Qtype::A, "test", &mut errors);
+        assert!(out.is_some(), "gate off must accept: {errors:?}");
+        assert!(errors.is_empty());
+        assert!(res.cache.get("www.example", Qtype::A).is_some());
+    }
+
+    /// Gate ON without validation inputs: the security invariant fails
+    /// closed (Indeterminate → reject) — an unverifiable answer is
+    /// never cached.
+    #[test]
+    fn dnssec_gate_on_missing_inputs_rejects() {
+        let mut res = dead_resolver().with_dnssec(true);
+        let resp = parsed_a(&raw_a_response(std::net::Ipv4Addr::new(142, 250, 10, 1)));
+        let mut errors = Vec::new();
+        let out = res.accept_response(resp, None, "www.example", Qtype::A, "test", &mut errors);
+        assert!(out.is_none(), "missing inputs must reject");
+        assert!(errors.iter().any(|e| e.contains("dnssec")), "{errors:?}");
+        assert!(res.cache.get("www.example", Qtype::A).is_none());
+    }
+
+    /// Gate ON, unsigned answer (no RRSIG anywhere): the chain walk has
+    /// no signature candidate → Insecure → accepted (not proven, but a
+    /// security failure is not reported — D-51 scope decision).
+    #[test]
+    fn dnssec_gate_on_unsigned_answer_accepted_insecure() {
+        let mut res = dead_resolver().with_dnssec(true);
+        let raw = raw_a_response(std::net::Ipv4Addr::new(142, 250, 10, 1));
+        let resp = parsed_a(&raw);
+        let fetcher = NullFetcher;
+        let inputs = Some((raw.as_slice(), &fetcher as &dyn DnssecFetcher));
+        let mut errors = Vec::new();
+        let out = res.accept_response(resp, inputs, "www.example", Qtype::A, "test", &mut errors);
+        assert!(out.is_some(), "unsigned must pass as Insecure: {errors:?}");
+        assert!(errors.is_empty());
+    }
+
+    /// Gate ON, answer carrying a malformed RRSIG (unparseable signer
+    /// name): the chain walk fails closed (Indeterminate/Bogus) → the
+    /// answer is rejected and never cached.
+    #[test]
+    fn dnssec_gate_on_broken_rrsig_rejects() {
+        // raw_a_response fixture + one extra answer record: an RRSIG
+        // (type 46) over the A RRset whose signer name is truncated
+        // garbage → validate_candidate cannot parse it → reject.
+        let mut raw = raw_a_response(std::net::Ipv4Addr::new(142, 250, 10, 1));
+        raw[7] = 2; // ANCOUNT 1 → 2
+        // RRSIG rdata: type_covered A, alg 13, labels 3, ttl/expiry/
+        // inception, keytag, then a 1-byte "name" 0x03 (length 3
+        // label with no bytes left) → read_name fails closed.
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&1u16.to_be_bytes()); // type covered = A
+        rdata.push(13); // alg ECDSA P-256
+        rdata.push(3); // labels
+        rdata.extend_from_slice(&60u32.to_be_bytes()); // original ttl
+        rdata.extend_from_slice(&0u32.to_be_bytes()); // expiration
+        rdata.extend_from_slice(&0u32.to_be_bytes()); // inception
+        rdata.extend_from_slice(&1u16.to_be_bytes()); // keytag
+        rdata.push(3); // truncated label length → parse fails
+        raw.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x2E, 0x00, 0x01]); // owner ptr, type 46, IN
+        raw.extend_from_slice(&60u32.to_be_bytes()); // ttl
+        raw.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        raw.extend_from_slice(&rdata);
+
+        let mut res = dead_resolver().with_dnssec(true);
+        let resp = parsed_a(&raw);
+        let fetcher = NullFetcher;
+        let inputs = Some((raw.as_slice(), &fetcher as &dyn DnssecFetcher));
+        let mut errors = Vec::new();
+        let out = res.accept_response(resp, inputs, "www.example", Qtype::A, "test", &mut errors);
+        assert!(out.is_none(), "broken RRSIG must reject");
+        assert!(errors.iter().any(|e| e.contains("dnssec")), "{errors:?}");
+        assert!(res.cache.get("www.example", Qtype::A).is_none());
     }
 }
