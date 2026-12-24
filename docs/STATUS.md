@@ -843,3 +843,83 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   браузер продолжил без прерывания сервиса.
 - **Следующий шаг по D-42** — P1 срез B: Trojan (ветка `p1-trojan-slice-b`).
 
+## Срез 2026-12-24 (P1 срез B: Trojan — закрыт)
+
+- **aeris-trojan** (новый крейт, PROTO-02/этап 6, [D-42](DECISIONS.md)):
+  Trojan-провод — ключ hex(SHA-224(password)) (56 строчных hex ASCII),
+  заголовок key(56)+CRLF+cmd(1 TCP/3 UDP)+socks5addr (порт последний)+CRLF,
+  семейные байты 0x01/0x04/0x03 (отличаются от VMess-серилизатора — не
+  кросс-портятся); CRLF на чтении референс пропускает без валидации
+  (зеркалим); `CommandMux` 0x7f (только mihomo-listener) отклоняется при
+  разборе; TCP-ответ — сырые байты без заголовка; UDP-датаграмм =
+  socks5addr + u16BE(len) + CRLF + payload, чтение ≤8192 (контракт
+  провода), пустой датаграмм = len 0. Сессии: TCP (passthrough), UDP
+  (ассоциация с фиксированным назначением — семантика клиента Mihomo).
+  `#![forbid(unsafe_code)]`. Оракульная верификация (D-37) против
+  эталона Xray `cb0b20e` (Go-генератор `trojanoracle`) + независимая
+  Python-верификация (hashlib.sha224 + ручная сборка байтов) — ноль
+  расхождений: 6 ключевых векторов (включая пустой/UTF-8/1000 символов)
+  + 4 TCP (v4/v6/домен) + 3 UDP (9/1000/0-байтные датаграммы) + 6
+  edge-кейсов (домен 255/256, чарсет, oversize-чтение, граница записи
+  8181/переполнение 8182); кросс-сверка Mihomo `af0c8cd6`
+  (`WriteHeader`/`WritePacket`/`Key`) байт-в-байт. Документированные
+  расхождения (fail-closed): домен >255 отклоняется на encode (референс
+  трюкает байт длины в 0), пустой домен отклоняется (референс паникует
+  на `domain[0]`), IP-префикс-домены на чтении — строгий отказ.
+- **aeris-connect::trojan** (диспетч): `TrojanNodeSpec::from_proxy_json`
+  (fail-closed: пароль непустой, сеть ≠ tcp, plaintext tls,
+  `reality-opts` и Mihomo-надстройки `ss-opts`/`shadow-tls-opts`/
+  `restls-opts`/`jls-opts`/`ech-opts` — `Unsupported`); `sni` → TLS SNI
+  (Trojan-карты используют `sni`, VMess-карты — `servername`; референсы
+  сохраняют этот раздел, Aeris зеркалит); `connect_trojan`/
+  `connect_trojan_udp` — TCP+TLS, зеркало `connect_node`. Гигиена
+  секретов: пароль/провод-ключ не входят в диагностику ошибок, Debug
+  редуцирован.
+- **Интероп PASS** против реального Xray v26.12.22 (`cb0b20e`): TCP+TLS
+  эхо-раунд + UDP-ассоциация (17 и 4096 байт) + fail-closed без
+  `udp: true` — 3/3 × 2 прогона (стабильно;
+  `crates/aeris-connect/tests/trojan_interop.rs`). По ходу найден и
+  исправлен баг самого теста (эхо-буфер 2048 обрезал 4096-байтный
+  датаграмм) — продуктовый код не затронут.
+- **Прод-стенд (D-37)**: `mw.sweetyyoba.com:61101` (`trojan-stand.json`,
+  LE-сертификат `mw.sweetyyoba.com`, полная верификация системным стором
+  — `skip-cert-verify` в connect-слое не существует). Зонд (untracked,
+  гейт `AERIS_TROJAN_REMOTE=1`) 2/2 PASS: TCP+TLS — example.com:80
+  HTTP GET → `HTTP/1.1 200 OK` (931 Б, 1.25 с); UDP — DNS
+  A(example.com) → 1.1.1.1:53, ответ 61 Б ANCOUNT=2 (200 мс).
+- **Браузерный раунд (ручная реплика владельца)**: харнесс-туннель
+  `crates/aeris-connect/examples/trojan_tunnel_proxy.rs` (untracked) —
+  локальный HTTP CONNECT-прокси `127.0.0.1:21892` → полный путь Aeris →
+  стенд → freedom → цель. 56 CONNECT-соединений (ipleak.net + 45
+  сабдомен-зондов WebRTC-проверки, yandex.ru, ya.ru, queuev4.vk.ru,
+  vkvideo.ru, api.vkvideo.ru, dc.services.visualstudio.com,
+  sec.api.browser.yandex.ru); серверный лог подтверждает принятие от IP
+  владельца (`88.206.60.51`) и успешные дилы
+  (`...-45.ipleak.net:443` → `95.85.16.212:443`). Владелец: «работает» —
+  PASS. Известные ограничения раунда (не баги продукта):
+  `ipv6.ipleak.net`-зонды с `s2c=0` — у стенда нет IPv6-маршрута
+  (серверный лог: `cannot assign requested address`), фолбэк ipleak
+  отработал как designed; WebRTC/STUN (UDP) идёт мимо TCP-only
+  харнесса (в продукте TUN-режим Wintun+RIPS захватит UDP). Инстанс
+  погашен после раунда (`STOPPED pid=925937`), UFW-правила не менялись
+  (до релиза).
+- **Зависимости**: ноль новых узлов графа — `sha2 =0.10.9` уже в
+  lock-графе через aeris-vmess (DEPENDENCY-POLICY); D-30: `ring`
+  отсутствует в runtime-дереве.
+- **Гейты**: тесты aeris-trojan 51 (24 unit + 27 оркл-векторов) /
+  aeris-connect 46 (43 lib + 3 интероп) — PASS; clippy
+  `--all-targets -D warnings`, fmt, `cargo deny`
+  (advisories/bans/licenses/sources), MSRV 1.89.0
+  `check --workspace --all-targets --locked`, `check_docs.py` + тесты
+  инструментов 14/14, release build + CLI smoke (`Aeris Core 0.1.0` × 2)
+  — exit 0. D-29: дельты нет (mihomo `af0c8cd6`, xray `cb0b20e` —
+  закреплённые базлайны).
+- **Ограничения среза** (задокументированы, не блокеры): REALITY-
+  композиция для Trojan-нод — фоллоу-ап API aeris-reality (поверхность
+  сегодня VLESS-формы), fail-closed `Unsupported`; не-tcp транспорты
+  (ws/grpc/h2/gun) — дыра уровня Aeris у всех протоколов (PARITY §2,
+  очередь P2); Mihomo-надстройки (ss-opts, shadow-tls, restls, jls, ech)
+  — P2; per-datagram destination override — вне скоупа (фиксированное
+  назначение = семантика клиента Mihomo).
+- **Следующий шаг по D-42** — P1 срез C: SS/2022.
+
