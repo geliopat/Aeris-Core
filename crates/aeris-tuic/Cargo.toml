@@ -1,0 +1,36 @@
+[package]
+name = "aeris-tuic"
+description = "TUIC v5 protocol codec and sessions for Aeris (PROTO-02, P1 slice E)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# QUIC: те же залоченные версии, что и aeris-dns (DoQ) / aeris-hysteria2 —
+# новых upstream не добавляет (DEPENDENCY-POLICY). D-30: крипто только через
+# aws-lc-rs (форк rustls 0.23.49), без ring. TUIC — «голый» QUIC (строки +
+# датаграммы), HTTP/3-стек не нужен.
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+# TLS 1.3 (требование QUIC); ALPN — конфиг-поверхность (дефолт экосистемы
+# "h3": wind/Itsusinn клиент фолбэчит на h3, их сервер требует h3 по умолчанию).
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+# Async-рантайм для QUIC I/O (тот же baseline, что и aeris-hysteria2: "net" —
+# для UDP-сокетов, "sync" — для mpsc-диспетчеризации UDP-сессий).
+tokio = { version = "=1.54.1", features = ["rt", "time", "io-util", "net", "sync"] }
+# Bytes — тип датаграмм quinn (тот же пин, что в локе через h3-quinn/hyper).
+bytes = "=1.12.2"
+# OS CSPRNG для идентификаторов сессий (ASSOC_ID/PKT_ID) — D-30: только
+# aws-lc-rs; узел уже в графе лока через форк rustls. Случайность
+# инжектируется через Rng-трейт (конвенция ss2022/aeris-hysteria2).
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
+
+[dev-dependencies]
+# Base64 (стандартный алфавит) — разбор PEM-сертификата в пробах стенда.
+base64 = "=0.23.1"
+# tokio: макрос для #[tokio::test] в удалённых пробах (прецедент среза C/D).
+tokio = { version = "=1.54.1", features = ["macros"] }
+# Оркл-фикстуры (тесты реплея кодека): те же залоченные пины, что в
+# aeris-shadowsocks2022 / aeris-hysteria2 (уже в workspace-локе).
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
