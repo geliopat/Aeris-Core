@@ -1,15 +1,31 @@
-//! VLESS client orchestration over a TLS channel (PROTO-01, stage 5).
+//! VLESS client orchestration (PROTO-01, stage 5).
 //!
-//! The client is stream-agnostic: it upgrades any [`AsyncRead`] +
-//! [`AsyncWrite`] stream to TLS (using a caller-supplied [`ClientConfig`],
-//! which in production comes from `aeris-tls`'s system trust store), performs
-//! the VLESS request/response header exchange using the crate's codec, and
-//! exposes the resulting session for proxying application data.
+//! The session is **transport-agnostic**: it performs the VLESS
+//! request/response header exchange over any [`AsyncRead`] + [`AsyncWrite`]
+//! stream and exposes the result for proxying application data. Two entry
+//! points:
+//!
+//! * [`connect`] / [`connect_udp`] — upgrade the given stream to TLS (using a
+//!   caller-supplied [`ClientConfig`], in production from `aeris-tls`'s system
+//!   trust store), then run the header exchange. The returned session is
+//!   `VlessSession<TlsStream<S>>` / `VlessUdpSession<TlsStream<S>>`.
+//! * [`connect_over`] — run the header exchange over an already-established
+//!   stream (no TLS here). This is the primitive the connect layer uses to run
+//!   VLESS over a WebSocket or plain-HTTP transport: the caller upgrades the
+//!   socket itself (TCP → TLS → WS/HTTP) and hands the resulting stream in.
 //!
 //! It does not open sockets and does not depend on `aeris-transport`; wiring a
-//! transport connection (for example `TcpConnection::into_stream`) into
-//! [`connect`] is the caller's responsibility. This keeps the protocol layer
-//! decoupled from the socket lifecycle.
+//! transport connection into these functions is the caller's responsibility.
+//! This keeps the protocol layer decoupled from the socket lifecycle.
+//!
+//! # Session lifecycle
+//!
+//! Like the [`aeris_vmess`] / [`aeris_trojan`] sessions, a VLESS session owns
+//! its stream and is torn down by dropping it (the underlying transport close
+//! is the caller's / transport's concern); there is no session-level `shutdown`
+//! because the close semantics are transport-specific (TLS `close_notify` vs
+//! WebSocket close frame vs plain HTTP) and cannot be unified over a generic
+//! [`AsyncWrite`].
 //!
 //! The 16-byte account id is secret material: it is written to the wire but
 //! never logged or included in error messages (AGENTS §2, SPECIFICATION §7).
@@ -34,6 +50,23 @@ pub struct VlessTarget {
     pub port: u16,
 }
 
+/// Transport-agnostic VLESS request parameters, consumed by [`connect_over`].
+///
+/// These are exactly the fields of [`VlessClientConfig`] minus the TLS material
+/// (`tls` / `server_name`): [`connect_over`] runs the header exchange over an
+/// already-established stream, so it needs only the account id, the target and
+/// the Vision flag. [`VlessClientConfig`] is the TLS-flavoured superset used by
+/// [`connect`] / [`connect_udp`].
+pub struct VlessRequestConfig {
+    /// The 16-byte VLESS account id (UUID). Secret; never logged.
+    pub account_id: [u8; 16],
+    /// Destination to request.
+    pub target: VlessTarget,
+    /// Vision flow (`xtls-rprx-vision`); see [`VlessClientConfig::vision`].
+    /// Meaningful for TCP sessions only (UDP has no Vision framing).
+    pub vision: bool,
+}
+
 /// Configuration for a VLESS client connection.
 pub struct VlessClientConfig {
     /// The 16-byte VLESS account id (UUID). Secret; never logged.
@@ -53,15 +86,18 @@ pub struct VlessClientConfig {
     pub vision: bool,
 }
 
-/// An established VLESS session: TLS is up and the VLESS request header has
-/// been sent. The VLESS response header is validated lazily on the first
-/// [`VlessSession::read`] (see [`connect`]); application data is proxied over
-/// [`VlessSession::read`] / [`VlessSession::write`].
+/// An established VLESS session: the transport stream is up (TLS handshake or
+/// WebSocket / plain-HTTP upgrade already performed) and the VLESS request
+/// header has been sent. The VLESS response header is validated lazily on the
+/// first [`VlessSession::read`] (see [`connect`]); application data is proxied
+/// over [`VlessSession::read`] / [`VlessSession::write`].
 ///
-/// Generic over the underlying stream type `S` (the stream passed to
-/// [`connect`]); the session holds the TLS stream wrapping it.
+/// Generic over the underlying stream type `S`: the session owns `S` directly.
+/// [`connect`] produces `VlessSession<TlsStream<S>>` (TLS done internally);
+/// [`connect_over`] produces `VlessSession<S>` over a caller-established stream
+/// (e.g. a WebSocket or plain-HTTP transport).
 pub struct VlessSession<S> {
-    tls: tokio_rustls::client::TlsStream<S>,
+    stream: S,
     /// `true` until the VLESS response header has been consumed by a read.
     ///
     /// The reference Xray server batches the response header with the first
@@ -101,16 +137,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessSession<S> {
         // bare `bufferWriter`); Vision framing covers only the body blocks.
         // So the header is consumed raw in both modes.
         if self.response_pending {
-            read_response_header(&mut self.tls).await?;
+            read_response_header(&mut self.stream).await?;
             self.response_pending = false;
         }
         match self.vision.as_mut() {
-            None => self.tls.read(buf).await.map_err(Error::from),
+            None => self.stream.read(buf).await.map_err(Error::from),
             Some(state) => {
                 if state.pending_plain.is_empty() {
                     // Read one raw chunk, strip Vision frames from it.
                     let mut raw = vec![0u8; buf.len().max(256)];
-                    let n = self.tls.read(&mut raw).await.map_err(Error::from)?;
+                    let n = self.stream.read(&mut raw).await.map_err(Error::from)?;
                     if n == 0 {
                         return Ok(0); // EOF
                     }
@@ -128,12 +164,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessSession<S> {
     /// returned byte count.
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize> {
         match self.vision.as_mut() {
-            None => self.tls.write(buf).await.map_err(Error::from),
+            None => self.stream.write(buf).await.map_err(Error::from),
             Some(state) => {
                 if state.uplink_framed {
                     // Reference receiver switched to raw passthrough after
                     // the End block; everything after it is raw bytes.
-                    return self.tls.write(buf).await.map_err(Error::from);
+                    return self.stream.write(buf).await.map_err(Error::from);
                 }
                 if buf.is_empty() {
                     return Ok(0);
@@ -145,36 +181,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessSession<S> {
                     buf,
                     &random_padding()?,
                 )?;
-                self.tls.write_all(&frame).await.map_err(Error::from)?;
+                self.stream.write_all(&frame).await.map_err(Error::from)?;
                 state.uplink_framed = true;
                 Ok(buf.len())
             }
         }
-    }
-
-    /// Half-close the write side of the session.
-    pub async fn shutdown(&mut self) -> Result<()> {
-        self.tls.shutdown().await.map_err(Error::from)
     }
 }
 
 /// Read and validate the VLESS response header: version (1) + addons length
 /// (1) + addons. Blocks until the header arrives; a real server may only send
 /// it together with the first body data (see [`connect`]). Shared by the TCP
-/// ([`VlessSession`]) and UDP ([`VlessUdpSession`]) sessions.
-async fn read_response_header<S>(tls: &mut tokio_rustls::client::TlsStream<S>) -> Result<()>
+/// ([`VlessSession`]) and UDP ([`VlessUdpSession`]) sessions, over any
+/// transport stream (TLS, WebSocket, plain HTTP).
+async fn read_response_header<S>(stream: &mut S) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // read_exact handles partial TLS reads correctly.
+    // read_exact handles partial reads correctly.
     let mut version = [0u8; 1];
-    tls.read_exact(&mut version).await.map_err(Error::from)?;
+    stream.read_exact(&mut version).await.map_err(Error::from)?;
     let mut addons_len = [0u8; 1];
-    tls.read_exact(&mut addons_len).await.map_err(Error::from)?;
+    stream
+        .read_exact(&mut addons_len)
+        .await
+        .map_err(Error::from)?;
     let len = addons_len[0] as usize;
     let mut addons_buf = vec![0u8; len];
     if len > 0 {
-        tls.read_exact(&mut addons_buf).await.map_err(Error::from)?;
+        stream
+            .read_exact(&mut addons_buf)
+            .await
+            .map_err(Error::from)?;
     }
 
     // Reassemble and validate the response header via the codec.
@@ -193,19 +231,22 @@ fn validate_response_header(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// An established VLESS **UDP** session: TLS is up and a `Command::Udp`
-/// request header (target address/port) has been sent. Datagrams are framed
-/// with the 2-byte big-endian length prefix — parity with the reference
-/// `MultiLengthPacketWriter` (write) / `LengthPacketReader` (read) used by the
-/// Xray inbound whenever `request.Command == UDP`
+/// An established VLESS **UDP** session: the transport stream is up and a
+/// `Command::Udp` request header (target address/port) has been sent.
+/// Datagrams are framed with the 2-byte big-endian length prefix — parity with
+/// the reference `MultiLengthPacketWriter` (write) / `LengthPacketReader`
+/// (read) used by the Xray inbound whenever `request.Command == UDP`
 /// (`proxy/vless/encoding/addons.go`).
+///
+/// Generic over the underlying stream type `S` (owned directly), like
+/// [`VlessSession`]; [`connect_udp`] produces `VlessUdpSession<TlsStream<S>>`.
 ///
 /// Like [`VlessSession`], the VLESS response header is consumed lazily on the
 /// first [`VlessUdpSession::recv_datagram`]: the reference server batches it
 /// with the first body data, so reading it eagerly in `connect_udp` would
 /// deadlock whenever the caller has not sent a datagram yet.
 pub struct VlessUdpSession<S> {
-    tls: tokio_rustls::client::TlsStream<S>,
+    stream: S,
     /// `true` until the VLESS response header has been consumed by a recv.
     response_pending: bool,
 }
@@ -217,7 +258,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessUdpSession<S> {
     pub async fn send_datagram(&mut self, payload: &[u8]) -> Result<()> {
         let mut frame = Vec::with_capacity(payload.len() + 2);
         crate::frame_udp_datagram(payload, &mut frame)?;
-        self.tls.write_all(&frame).await.map_err(Error::from)
+        self.stream.write_all(&frame).await.map_err(Error::from)
     }
 
     /// Receive one datagram into `buf`, returning its byte length. The first
@@ -225,12 +266,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessUdpSession<S> {
     /// zero-length datagram or one larger than `buf` is rejected (fail-closed).
     pub async fn recv_datagram(&mut self, buf: &mut [u8]) -> Result<usize> {
         if self.response_pending {
-            read_response_header(&mut self.tls).await?;
+            read_response_header(&mut self.stream).await?;
             self.response_pending = false;
         }
         // Length prefix (2 bytes, big-endian), then exactly that many bytes.
         let mut len_bytes = [0u8; 2];
-        self.tls
+        self.stream
             .read_exact(&mut len_bytes)
             .await
             .map_err(Error::from)?;
@@ -241,43 +282,75 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessUdpSession<S> {
         if len > buf.len() {
             return Err(Error::protocol("UDP datagram exceeds receive buffer"));
         }
-        self.tls
+        self.stream
             .read_exact(&mut buf[..len])
             .await
             .map_err(Error::from)?;
         Ok(len)
     }
-
-    /// Half-close the write side of the session.
-    pub async fn shutdown(&mut self) -> Result<()> {
-        self.tls.shutdown().await.map_err(Error::from)
-    }
 }
 
 /// Perform the VLESS-over-TLS handshake over `stream` and return an
-/// established session.
+/// established session (`VlessSession<TlsStream<S>>`).
 ///
-/// Flow: TLS handshake → send the VLESS request header (TCP command, the
-/// configured target). The VLESS response header is deliberately NOT read
-/// here: the reference Xray server buffers it and only flushes it together
-/// with the first body data, so reading it eagerly would deadlock whenever
-/// the caller has not sent application data yet. The response header is
-/// consumed and validated lazily by the first [`VlessSession::read`],
-/// mirroring the reference client (Xray `responseReader`). Servers that send
-/// the response header immediately are handled identically.
+/// Flow: TLS handshake → [`connect_over`] (VLESS request header exchange). The
+/// response header is consumed lazily by the first [`VlessSession::read`] (see
+/// [`connect_over`] for the deadlock reasoning).
 ///
 /// The account id is treated as secret and never surfaced in errors.
-pub async fn connect<S>(stream: S, config: VlessClientConfig) -> Result<VlessSession<S>>
+pub async fn connect<S>(
+    stream: S,
+    config: VlessClientConfig,
+) -> Result<VlessSession<tokio_rustls::client::TlsStream<S>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     // TLS handshake.
     let connector = TlsConnector::from(Arc::clone(&config.tls));
-    let mut tls = connector
+    let tls = connector
         .connect(config.server_name.clone(), stream)
         .await
         .map_err(|err| Error::protocol(format!("tls handshake failed: {err}")))?;
 
+    // Header exchange over the established TLS stream.
+    connect_over(
+        tls,
+        VlessRequestConfig {
+            account_id: config.account_id,
+            target: config.target,
+            vision: config.vision,
+        },
+    )
+    .await
+}
+
+/// Perform the VLESS request/response header exchange over an already
+/// established `stream` (no TLS is performed here) and return a session.
+///
+/// This is the transport primitive: the caller owns the stream lifecycle. For
+/// a plain TCP+TLS connection it is the `TlsStream` produced by [`connect`]'s
+/// handshake; for the WebSocket or plain-HTTP transports the caller upgrades
+/// the socket first (TCP → TLS → WS/HTTP upgrade) and hands the resulting
+/// stream in. Vision framing (when enabled) is a VLESS-layer concern and
+/// applies over any transport.
+///
+/// The VLESS response header is deliberately NOT read here: the reference
+/// Xray server buffers it and only flushes it together with the first body
+/// data, so reading it eagerly would deadlock whenever the caller has not sent
+/// any data yet. The response header is consumed and validated lazily by the
+/// first [`VlessSession::read`], mirroring the reference client (Xray
+/// `responseReader`). Servers that send the response header immediately are
+/// handled identically.
+///
+/// The request header is flushed after writing so it reaches the wire before
+/// the client waits for the response — essential when the stream buffers
+/// (WebSocket framing / plain HTTP request), and a no-op for a raw TLS stream.
+///
+/// The account id is treated as secret and never surfaced in errors.
+pub async fn connect_over<S>(stream: S, config: VlessRequestConfig) -> Result<VlessSession<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // Build and send the VLESS request header (TCP command to the target).
     let mut addons = crate::Addons::default();
     if config.vision {
@@ -295,7 +368,10 @@ where
         &request,
         &mut header,
     )?;
-    tls.write_all(&header).await.map_err(Error::from)?;
+
+    let mut stream = stream;
+    stream.write_all(&header).await.map_err(Error::from)?;
+    stream.flush().await.map_err(Error::from)?;
 
     let vision = config.vision.then(|| VisionState {
         account_id: config.account_id,
@@ -305,7 +381,7 @@ where
     });
 
     Ok(VlessSession {
-        tls,
+        stream,
         response_pending: true,
         vision,
     })
@@ -337,7 +413,10 @@ fn random_padding() -> Result<Vec<u8>> {
 /// [`connect`]): the reference Xray server flushes it only together with the
 /// first body data, so the first [`VlessUdpSession::recv_datagram`] consumes
 /// it. The account id is treated as secret and never surfaced in errors.
-pub async fn connect_udp<S>(stream: S, config: VlessClientConfig) -> Result<VlessUdpSession<S>>
+pub async fn connect_udp<S>(
+    stream: S,
+    config: VlessClientConfig,
+) -> Result<VlessUdpSession<tokio_rustls::client::TlsStream<S>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -364,7 +443,7 @@ where
     tls.write_all(&header).await.map_err(Error::from)?;
 
     Ok(VlessUdpSession {
-        tls,
+        stream: tls,
         response_pending: true,
     })
 }

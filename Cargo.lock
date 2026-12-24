@@ -51,6 +51,7 @@ dependencies = [
  "aeris-tuic",
  "aeris-vless",
  "aeris-vmess",
+ "aeris-websocket",
  "aeris-wireguard",
  "aeris-xhttp",
  "aeris-xhttp-transport",

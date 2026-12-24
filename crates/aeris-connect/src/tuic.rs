@@ -23,7 +23,7 @@
 //!   semantics: write → FIN; the server validates asynchronously and
 //!   closes/rejects later), so connect-time errors are transport-class
 //!   ([`aeris_tuic::ErrorKind::Io`], incl. handshake timeouts): those try
-//!   the next address (Happy-Eye-Balls style, `dial_tls_stream`
+//!   the next address (Happy-Eye-Balls style, `dial_transport`
 //!   precedent); every other kind is authoritative on a reachable
 //!   address (Trojan precedent).
 //! * **TCP tunnel** — [`connect_tuic_tcp`] = connect + `dial_tcp`

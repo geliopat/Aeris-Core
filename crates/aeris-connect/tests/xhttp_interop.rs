@@ -214,6 +214,9 @@ async fn connect_xhttp_over_tls_against_real_xray() {
         network: aeris_connect::NodeNetwork::Tcp,
         vision: false,
         fingerprint: None,
+        ws_opts: None,
+        http_opts: None,
+        alpn: None,
         target: TargetSpec {
             host: "127.0.0.1".to_owned(),
             port: echo_port,
@@ -368,6 +371,9 @@ async fn connect_xhttp_multi_post_against_real_xray() {
         network: aeris_connect::NodeNetwork::Tcp,
         vision: false,
         fingerprint: None,
+        ws_opts: None,
+        http_opts: None,
+        alpn: None,
         target: TargetSpec {
             host: "127.0.0.1".to_owned(),
             port: echo_port,

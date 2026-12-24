@@ -7,18 +7,24 @@
 //!
 //! ```text
 //! NodeSpec ──► DNS resolve ──► aeris-transport (TCP) ──► into_stream
-//!          ──► rustls ClientConfig (caller-supplied) ──► aeris-vless::connect
-//!          ──► VlessSession
+//!          ──► rustls ClientConfig (caller-supplied) ──► TLS
+//!          ──► transport upgrade по `network` узла:
+//!                tcp  ──► TCP+TLS
+//!                ws   ──► aeris-websocket (RFC 6455 / HTTPUpgrade)
+//!                http ──► plain_http (Mihomo StreamHTTPConn)
+//!          ──► aeris-vless::connect_over ──► VlessSession<TransportStream>
 //! ```
 //!
 //! This crate owns only the *wiring*: address resolution, transport selection,
-//! TLS-config handoff and the VLESS header exchange. It adds no cryptography of
+//! TLS-config handoff and the protocol header exchanges. It adds no cryptography of
 //! its own (D-33: the TLS layer stays on the audited rustls stack; the caller
 //! supplies the [`rustls::ClientConfig`] — the system trust store via
 //! `aeris-tls` in production, a pinned root in tests).
 //!
-//! Scope of the first slice: VLESS-over-TCP. XHTTP and REALITY transports are
-//! layered on the same [`NodeSpec`] in later sub-steps.
+//! Transport surface (P2 срез H): VLESS/VMess/Trojan над TCP+TLS,
+//! WebSocket/HTTPUpgrade (`network: ws`) и plain HTTP (`network: http`,
+//! VLESS/VMess); XHTTP/REALITY — отдельные пути этого же слоя. grpc/h2/
+//! KCP-семейство — очередь P2 (PARITY §8).
 //!
 //! The VLESS account id (UUID) is secret material: it is parsed and written to
 //! the wire but never logged and never included in error diagnostics
@@ -30,9 +36,10 @@ use std::time::Duration;
 
 use aeris_transport::{Settings, Transport};
 use aeris_vless::Address;
-use aeris_vless::client::{VlessClientConfig, VlessTarget, connect};
+use aeris_vless::client::{VlessRequestConfig, VlessTarget, connect_over};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// WireGuard/AmneziaWG connect slice (PROTO-03, stage 6).
 pub mod wireguard;
@@ -41,16 +48,16 @@ pub use wireguard::{WireGuardConnectError, WireGuardNodeSpec};
 /// VMess node dispatch slice (PROTO-02, stage 6, P1 slice A).
 pub mod vmess;
 pub use vmess::{
-    VmessNodeSpec, VmessPacketAddrSession, VmessTcpSession, VmessTlsStream, VmessUdpSession,
-    VmessXudpSession, connect_vmess, connect_vmess_packet_addr, connect_vmess_udp,
+    VmessNodeSpec, VmessPacketAddrSession, VmessStream, VmessTcpSession, VmessTlsStream,
+    VmessUdpSession, VmessXudpSession, connect_vmess, connect_vmess_packet_addr, connect_vmess_udp,
     connect_vmess_xudp,
 };
 
 /// Trojan node dispatch slice (PROTO-02, P1 slice B).
 pub mod trojan;
 pub use trojan::{
-    TrojanNodeSpec, TrojanTcpSession, TrojanTlsStream, TrojanUdpSession, connect_trojan,
-    connect_trojan_udp,
+    TrojanNodeSpec, TrojanStream, TrojanTcpSession, TrojanTlsStream, TrojanUdpSession,
+    connect_trojan, connect_trojan_udp,
 };
 
 /// Shadowsocks 2022 node dispatch slice (PROTO-02, P1 slice C).
@@ -76,6 +83,12 @@ pub use anytls::{
     AnytlsNodeSpec, AnytlsTcpTunnel, AnytlsUdpTunnel, connect_anytls, connect_anytls_tcp,
     connect_anytls_udp,
 };
+
+/// Plain HTTP transport slice (P2 срез H): Mihomo `StreamHTTPConn`
+/// semantics — первый Write = полный HTTP-запрос, первый Read пропускает
+/// status line + заголовки ответа ([`plain_http::PlainHttpStream`]).
+pub mod plain_http;
+pub use plain_http::{PlainHttpStream, ResolvedHttpParams};
 
 /// The destination requested through the proxy node (what the proxy forwards
 /// traffic to). Mirrors [`aeris_vless::client::VlessTarget`] but kept as a
@@ -110,6 +123,137 @@ pub enum NodeNetwork {
     /// stream-one mode over the REALITY record layer is the connect path
     /// (`connect_xhttp_reality`).
     XHttp,
+    /// VLESS/VMess/Trojan over WebSocket (RFC 6455) or HTTPUpgrade
+    /// (`ws-opts.v2ray-http-upgrade`) over TCP+TLS (P2 срез H).
+    Ws,
+    /// VLESS/VMess over plain HTTP (Mihomo `StreamHTTPConn`, P2 срез H).
+    /// Trojan не поддерживает этот транспорт (mihomo trojan-адаптер:
+    /// только tcp/ws/grpc) — на разборе отклоняется.
+    Http,
+}
+
+/// `ws-opts` блок (Mihomo `WSOptions` @ `af0c8cd6`; носители — vless/vmess/
+/// trojan). Разбирается fail-closed (оборона в глубину поверх shape-проверки
+/// `aeris-config`): неизвестные ключи, неверные типы, ключи заголовков вне
+/// tchar-набора, дубликаты после канониклизации, управляющие байты в
+/// значениях, отрицательный `max-early-data` — [`ConnectError::InvalidField`].
+/// Инертен при `network != ws` (семантика mihomo: поле структуры
+/// разбирается, но используется только WS-веткой).
+#[derive(Clone, Debug, Default)]
+pub struct WsOpts {
+    /// Путь запроса (может содержать query); пустой → `/`.
+    pub path: String,
+    /// Дополнительные заголовки (`map[string]string`); ключи как записаны
+    /// (канониклизация — на записи, паритет `Header.Add`).
+    pub headers: Vec<(String, String)>,
+    /// Потолок 0-RTT early data (0 = выкл). `> 0` → отказ на хендшейке
+    /// (ленивая прокладка — фап-коммит среза H; `aeris-websocket`
+    /// `Error::EarlyDataUnsupported`).
+    pub max_early_data: usize,
+    /// Имя заголовка для early data (`None`/пусто → режим path).
+    pub early_data_header_name: Option<String>,
+    /// v2ray-http-upgrade: без `Sec-WebSocket-Key`, сырой дуплекс после 101.
+    pub v2ray_http_upgrade: bool,
+    /// Fast-open вариант (принят для паритета проксирования).
+    pub v2ray_http_upgrade_fast_open: bool,
+}
+
+/// `http-opts` блок (Mihomo `HTTPOptions` @ `af0c8cd6`; носители — vless/
+/// vmess; trojan HTTP-транспорт не имеет). Семантика случайного выбора на
+/// каждое соединение — в [`resolve_http_params`]. Инертен при
+/// `network != http`.
+#[derive(Clone, Debug, Default)]
+pub struct HttpOpts {
+    /// Метод запроса; пустой → `GET` (Go `valueOrDefault`).
+    pub method: String,
+    /// Кандидаты пути (случайный выбор на соединение); пустой список → `/`.
+    /// Каждый непустой и начинается с `/` (иначе start-line невалиден).
+    pub path: Vec<String>,
+    /// Заголовки (`map[string][]string`): случайное значение каждого ключа
+    /// на соединение; пустые списки инертны (Go `if len(list) > 0`).
+    pub headers: Vec<(String, Vec<String>)>,
+}
+
+/// Стрим, над которым работает сессия протокола (транспортная поверхность
+/// P2 среза H):
+///
+/// * [`Self::Tls`] — TCP + TLS (без апгрейда);
+/// * [`Self::Ws`] — WebSocket (кадры RFC 6455) или сырой дуплекс
+///   HTTPUpgrade после 101-апгрейда поверх TCP+TLS
+///   ([`aeris_websocket::Upgraded`]);
+/// * [`Self::Http`] — plain HTTP ([`plain_http::PlainHttpStream`]).
+///
+/// Делегирует [`tokio::io::AsyncRead`] / [`AsyncWrite`] (и `Unpin` при
+/// `Unpin` внутреннего стрима), поэтому любая сессия, generic-ная над своим
+/// стримом (VLESS / VMess / Trojan), принимает его без изменений.
+pub enum TransportStream {
+    /// TCP + TLS.
+    Tls(tokio_rustls::client::TlsStream<aeris_transport::TcpStreamHandle>),
+    /// WebSocket / HTTPUpgrade-дуплекс после 101-апгрейда.
+    Ws(
+        aeris_websocket::Upgraded<
+            tokio_rustls::client::TlsStream<aeris_transport::TcpStreamHandle>,
+        >,
+    ),
+    /// Plain HTTP (первый Write = полный запрос; первый Read пропускает
+    /// заголовки ответа).
+    Http(
+        plain_http::PlainHttpStream<
+            tokio_rustls::client::TlsStream<aeris_transport::TcpStreamHandle>,
+        >,
+    ),
+}
+
+impl AsyncRead for TransportStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // Все варианты — Unpin (TcpStreamHandle, Upgraded и PlainHttpStream
+        // авто-Unpin при Unpin внутреннего стрима).
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Ws(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Http(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for TransportStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Ws(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Http(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Ws(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Http(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Ws(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Http(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
 }
 
 /// A typed description of one proxy node, sufficient to establish a VLESS
@@ -138,6 +282,18 @@ pub struct NodeSpec {
     /// via the registry (interim: all browser families → captured Chromium
     /// profile; per-browser cards land with their captures, PARITY.md §3).
     pub fingerprint: Option<String>,
+    /// `ws-opts` (параметры WS/HTTPUpgrade-транспорта); `None` → значения
+    /// по умолчанию. Используется только при `network == Ws`.
+    pub ws_opts: Option<WsOpts>,
+    /// `http-opts` (параметры plain HTTP-транспорта); `None` → значения по
+    /// умолчанию. Используется только при `network == Http`.
+    pub http_opts: Option<HttpOpts>,
+    /// Нодный `alpn` (Mihomo `ALPN []string`): `None` → поле отсутствовало
+    /// (протокольный дефолт / профиль вызывающей стороны); `Some(vec![])` →
+    /// присутствует, но пусто (ALPN-расширение не отправляется — mihomo
+    /// yaml-декод отличает `alpn: []` от отсутствия). Матрица применения —
+    /// [`transport_alpn`].
+    pub alpn: Option<Vec<String>>,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -178,6 +334,13 @@ pub enum ConnectError {
     XHttp(aeris_xhttp::Error),
     /// The REALITY handshake or its data exchange failed.
     Reality(aeris_reality::Error),
+    /// WebSocket/HTTPUpgrade-хендшейк или сессионный I/O транспорта
+    /// (P2 срез H; диагностика крейта несёт пути полей / коды статуса,
+    /// никогда — секреты).
+    Websocket(aeris_websocket::Error),
+    /// Отказ CSPRNG при случайном выборе параметров транспорта
+    /// (путь/хост/значения заголовков plain HTTP); fail-closed.
+    Random,
     /// The target host could not be represented as a protocol wire address
     /// (VLESS/VMess), or the TLS SNI name is not a valid domain.
     InvalidTarget,
@@ -207,6 +370,8 @@ impl std::fmt::Display for ConnectError {
             Self::Anytls(err) => write!(f, "anytls failed: {err}"),
             Self::XHttp(err) => write!(f, "xhttp failed: {err}"),
             Self::Reality(err) => write!(f, "reality failed: {err}"),
+            Self::Websocket(err) => write!(f, "websocket transport failed: {err}"),
+            Self::Random => f.write_str("random selection of transport parameters failed (CSPRNG)"),
             Self::InvalidTarget => f.write_str("target host is not a valid proxy address"),
             Self::MissingField(path) => write!(f, "config field is required: {path}"),
             Self::InvalidField(path) => write!(f, "config field has invalid type/format: {path}"),
@@ -251,9 +416,9 @@ impl NodeSpec {
             .ok_or(ConnectError::InvalidField("proxies[].port"))?;
         let mut reality: Option<RealityOpts> = None;
 
-        // Network: `tcp` (default) and `xhttp` have proven connect paths;
-        // anything else fails closed (ws/grpc/h2/quic transports are parity
-        // follow-ups — PARITY.md §2).
+        // Network: `tcp` (default), `xhttp`, `ws` и `http` имеют проверенные
+        // connect-пути (P2 срез H добавил ws/http); остальное отклоняется
+        // fail-closed (grpc/h2/quic/mkcp — очередь P2, PARITY.md §2).
         let network = match obj
             .get("network")
             .and_then(serde_json::Value::as_str)
@@ -261,6 +426,8 @@ impl NodeSpec {
         {
             "tcp" => NodeNetwork::Tcp,
             "xhttp" => NodeNetwork::XHttp,
+            "ws" => NodeNetwork::Ws,
+            "http" => NodeNetwork::Http,
             _ => return Err(ConnectError::Unsupported("network")),
         };
         // Vision flow: supported on this slice (PROTO-01 stage 5) via
@@ -305,6 +472,13 @@ impl NodeSpec {
                 short_id,
             });
         }
+        // REALITY + ws/http: mihomo тихо игнорирует reality в WS-/HTTP-ветке
+        // (не передаёт `Reality` в TLS-конфиг этой ветки); Aeris отклоняет
+        // такую комбинацию вместо молчаливого отката до открытого TLS
+        // (прецедент client-fingerprint: отклонять, а не тихо ухудшать).
+        if reality.is_some() && matches!(network, NodeNetwork::Ws | NodeNetwork::Http) {
+            return Err(ConnectError::Unsupported("reality-opts over ws/http"));
+        }
         match obj.get("tls").and_then(serde_json::Value::as_bool) {
             Some(true) => {}
             Some(false) => return Err(ConnectError::Unsupported("tls (plaintext)")),
@@ -335,6 +509,14 @@ impl NodeSpec {
             _ => None,
         };
 
+        // Transport option blocks (P2 срез H): разбираются fail-closed
+        // независимо от `network` — при несоответствующем транспорте блок
+        // инертен (семантика mihomo: поле структуры используется только
+        // своей веткой dispatch).
+        let ws_opts = parse_ws_opts(obj)?;
+        let http_opts = parse_http_opts(obj)?;
+        let alpn = optional_str_array(obj, "alpn", "proxies[].alpn")?;
+
         Ok(NodeSpec {
             uuid: uuid.to_owned(),
             server: server.to_owned(),
@@ -344,6 +526,9 @@ impl NodeSpec {
             network,
             vision,
             fingerprint,
+            ws_opts,
+            http_opts,
+            alpn,
             target,
         })
     }
@@ -522,27 +707,508 @@ pub(crate) fn optional_str_array(
     }
 }
 
-/// Establish a VLESS-over-TCP connection to `spec` using `transport`, with the
-/// caller-supplied TLS configuration `tls`.
-///
-/// Flow: parse the account id → resolve the server → transport TCP connect →
-/// streaming handle → VLESS handshake over TLS. The VLESS response header is
-/// consumed lazily by the first [`aeris_vless::client::VlessSession::read`]
-/// (see `aeris-vless::client::connect`), so this function returns as soon as
-/// the request header is sent.
-pub async fn connect_node(
-    spec: &NodeSpec,
-    transport: &Transport,
-    tls: Arc<ClientConfig>,
-) -> Result<aeris_vless::client::VlessSession<aeris_transport::TcpStreamHandle>, ConnectError> {
-    let account_id = parse_account_id(&spec.uuid)?;
-    let server_name = server_name(spec)?;
-    let address = target_address(&spec.target.host)?;
-    let addrs = resolve_server(&spec.server, spec.port).await?;
+// ---------------------------------------------------------------------------
+// Transport option parsing + resolution (P2 срез H)
+// ---------------------------------------------------------------------------
 
-    // Try each resolved address until the transport connects, then commit to
-    // the protocol exchange (a protocol failure on a reachable address is
-    // authoritative and is not retried against other families of the same node).
+/// Байт допустимого имени поля заголовка / метода (RFC 9110 `tchar`:
+/// DIGIT / ALPHA / `!#$%&'*+-.^_`|~`) — паритет с Go `validHeaderFieldByte`
+/// (`net/textproto`); тот же набор, что в `aeris-websocket/src/handshake.rs`
+/// (общий оркл: `textproto.CanonicalMIMEHeaderKey`).
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Есть ли управляющие байты (CR/LF/прочий control) — защита от инъекций в
+/// строку запроса / заголовки. Строже Go: Go санитизирует молча
+/// (newline→space), Aeris отклоняет (задокументированное отклонение).
+fn contains_control(bytes: &[u8]) -> bool {
+    bytes.iter().any(|b| b.is_ascii_control())
+}
+
+/// MIME-канониклизация ключа заголовка (семантика Go
+/// `CanonicalMIMEHeaderKey`: первая буква и буквы после `-` — в верхний
+/// регистр, остальные — в нижний; ключ из tchar-набора).
+///
+/// Строже Go (fail-closed): ключ с байтами вне набора токена (пробел, `:`,
+/// управляющие, не-ASCII) отклоняется — Go оставляет такой ключ как есть, а
+/// `writeSubset` молча его теряет; Aeris отклоняет явной ошибкой конфига.
+fn canonical_header_key(key: &str, path: &'static str) -> Result<String, ConnectError> {
+    if key.is_empty() || !key.bytes().all(is_token_char) {
+        return Err(ConnectError::InvalidField(path));
+    }
+    let mut out = String::with_capacity(key.len());
+    let mut upper = true;
+    for b in key.bytes() {
+        let c = if upper {
+            b.to_ascii_uppercase()
+        } else {
+            b.to_ascii_lowercase()
+        };
+        out.push(c as char);
+        upper = b == b'-';
+    }
+    Ok(out)
+}
+
+/// Заголовки, управляемые самим транспортом (Go `reqWriteExcludeHeader`:
+/// `Request.Write` обрабатывает их отдельными слотами): `Host` (отдельный
+/// слот — хост запроса), `User-Agent` (отдельный слот — дефолт/переопределение/
+/// опускание), transfer-ключи (исключены из `writeSubset`). Проверяется по
+/// уже каноникализованному ключу.
+fn is_controlled_http_header(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "Host" | "User-Agent" | "Content-Length" | "Transfer-Encoding" | "Trailer"
+    )
+}
+
+/// Случайный индекс `0..len` (CSPRNG aws-lc-rs — D-30). Смещение остатка от
+/// деления 2^64 пренебрежимо для списков размера конфигурации (документировано).
+fn random_index(len: usize) -> Result<usize, ConnectError> {
+    debug_assert!(len > 0);
+    let mut bytes = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| ConnectError::Random)?;
+    Ok(u64::from_le_bytes(bytes) as usize % len)
+}
+
+/// Метод запроса: набор токена (RFC 9110) — управляющие и пробелы
+/// отклоняются (Go метод не валидирует — Aeris строгее, fail-closed).
+fn validate_method(method: &str, path: &'static str) -> Result<(), ConnectError> {
+    if method.is_empty() || !method.bytes().all(is_token_char) {
+        return Err(ConnectError::InvalidField(path));
+    }
+    Ok(())
+}
+
+/// Request-target (путь): обязан начинаться с `/`, без управляющих и пробелов
+/// (пробел ломает разбор start-line сервером; Go молча экранирует путь —
+/// Aeris требует wire-чистый target). `?` отправляется как есть (готовый
+/// request-target; паритет с WS-транспортом).
+fn validate_request_target(path: &str, p: &'static str) -> Result<(), ConnectError> {
+    if !path.starts_with('/') || contains_control(path.as_bytes()) || path.contains(' ') {
+        return Err(ConnectError::InvalidField(p));
+    }
+    Ok(())
+}
+
+/// Значение заголовка `Host`: без управляющих байтов и пробелов (паритет с
+/// WS-хендшейком; Go обнуляет невалидный Host — Aeris отклоняет).
+fn validate_host_header(host: &str, p: &'static str) -> Result<(), ConnectError> {
+    if contains_control(host.as_bytes()) || host.contains(' ') {
+        return Err(ConnectError::InvalidField(p));
+    }
+    Ok(())
+}
+
+/// Значение заголовка: управляющие байты отклоняются (защита от инъекции в
+/// заголовочную строку; Go санитизирует newline→space + `TrimString` — Aeris
+/// отклоняет, строгее и задокументировано).
+fn validate_header_value(value: &str, p: &'static str) -> Result<(), ConnectError> {
+    if contains_control(value.as_bytes()) {
+        return Err(ConnectError::InvalidField(p));
+    }
+    Ok(())
+}
+
+/// Строгий bool в блоке опций: отсутствующий/null → `false`.
+fn opt_bool(
+    opts: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &'static str,
+) -> Result<bool, ConnectError> {
+    match opts.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(ConnectError::InvalidField(path)),
+    }
+}
+
+/// Разбор `ws-opts` (отсутствующий/null → `None`). Fail-closed (см.
+/// [`WsOpts`]: неизвестные ключи, типы, tchar-ключи, дубликаты после
+/// канониклизации, управляющие в значениях, отрицательный `max-early-data`).
+pub(crate) fn parse_ws_opts(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<WsOpts>, ConnectError> {
+    const PREFIX: &str = "proxies[].ws-opts";
+    let value = match obj.get("ws-opts") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let opts = value
+        .as_object()
+        .ok_or(ConnectError::InvalidField(PREFIX))?;
+    // Неизвестные ключи отклоняются (прецедент aeris-config: отклонять, а
+    // не молча игнорировать).
+    for key in opts.keys() {
+        let known = matches!(
+            key.as_str(),
+            "path"
+                | "headers"
+                | "max-early-data"
+                | "early-data-header-name"
+                | "v2ray-http-upgrade"
+                | "v2ray-http-upgrade-fast-open"
+        );
+        if !known {
+            return Err(ConnectError::InvalidField(PREFIX));
+        }
+    }
+    let path = match opts.get("path") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => return Err(ConnectError::InvalidField("proxies[].ws-opts.path")),
+    };
+    // headers: map[string]string. Дедуп канонических ключей: два сырых
+    // ключа с одной канонической формой — конфликт конфигурации (в Go
+    // недетерминирован из-за порядка map, Aeris отклоняет).
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(headers_value) = opts.get("headers").filter(|v| !v.is_null()) {
+        let map = headers_value
+            .as_object()
+            .ok_or(ConnectError::InvalidField("proxies[].ws-opts.headers"))?;
+        let mut seen: Vec<String> = Vec::with_capacity(map.len());
+        for (key, value) in map {
+            let canonical = canonical_header_key(key, "proxies[].ws-opts.headers")?;
+            if seen.contains(&canonical) {
+                return Err(ConnectError::InvalidField("proxies[].ws-opts.headers"));
+            }
+            seen.push(canonical);
+            let value = value
+                .as_str()
+                .ok_or(ConnectError::InvalidField("proxies[].ws-opts.headers"))?;
+            validate_header_value(value, "proxies[].ws-opts.headers")?;
+            headers.push((key.clone(), value.to_owned()));
+        }
+    }
+    // max-early-data: неотрицательное целое (Go `int`; отрицательное mihomo
+    // трактует как 0 — Aeris отклоняет, строгее).
+    let max_early_data = match opts.get("max-early-data") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(v) => {
+            let n = v.as_i64().ok_or(ConnectError::InvalidField(
+                "proxies[].ws-opts.max-early-data",
+            ))?;
+            if n < 0 {
+                return Err(ConnectError::InvalidField(
+                    "proxies[].ws-opts.max-early-data",
+                ));
+            }
+            usize::try_from(n)
+                .map_err(|_| ConnectError::InvalidField("proxies[].ws-opts.max-early-data"))?
+        }
+    };
+    let early_data_header_name = optional_nonempty_str(
+        opts,
+        "early-data-header-name",
+        "proxies[].ws-opts.early-data-header-name",
+    )?;
+    Ok(Some(WsOpts {
+        path,
+        headers,
+        max_early_data,
+        early_data_header_name,
+        v2ray_http_upgrade: opt_bool(
+            opts,
+            "v2ray-http-upgrade",
+            "proxies[].ws-opts.v2ray-http-upgrade",
+        )?,
+        v2ray_http_upgrade_fast_open: opt_bool(
+            opts,
+            "v2ray-http-upgrade-fast-open",
+            "proxies[].ws-opts.v2ray-http-upgrade-fast-open",
+        )?,
+    }))
+}
+
+/// Разбор `http-opts` (отсутствующий/null → `None`). Fail-closed (см.
+/// [`HttpOpts`]).
+pub(crate) fn parse_http_opts(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<HttpOpts>, ConnectError> {
+    const PREFIX: &str = "proxies[].http-opts";
+    let value = match obj.get("http-opts") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let opts = value
+        .as_object()
+        .ok_or(ConnectError::InvalidField(PREFIX))?;
+    for key in opts.keys() {
+        if !matches!(key.as_str(), "method" | "path" | "headers") {
+            return Err(ConnectError::InvalidField(PREFIX));
+        }
+    }
+    let method = match opts.get("method") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => return Err(ConnectError::InvalidField("proxies[].http-opts.method")),
+    };
+    if !method.is_empty() {
+        validate_method(&method, "proxies[].http-opts.method")?;
+    }
+    // path: последовательность непустых строк, каждая начинается с `/`.
+    let mut path = Vec::new();
+    if let Some(path_value) = opts.get("path").filter(|v| !v.is_null()) {
+        let items = path_value
+            .as_array()
+            .ok_or(ConnectError::InvalidField("proxies[].http-opts.path"))?;
+        for item in items {
+            let s = item
+                .as_str()
+                .ok_or(ConnectError::InvalidField("proxies[].http-opts.path"))?;
+            validate_request_target(s, "proxies[].http-opts.path")?;
+            path.push(s.to_owned());
+        }
+    }
+    // headers: map[string][]string; дедуп канонических ключей (см. parse_ws_opts).
+    let mut headers: Vec<(String, Vec<String>)> = Vec::new();
+    if let Some(headers_value) = opts.get("headers").filter(|v| !v.is_null()) {
+        let map = headers_value
+            .as_object()
+            .ok_or(ConnectError::InvalidField("proxies[].http-opts.headers"))?;
+        let mut seen: Vec<String> = Vec::with_capacity(map.len());
+        for (key, value) in map {
+            let canonical = canonical_header_key(key, "proxies[].http-opts.headers")?;
+            if seen.contains(&canonical) {
+                return Err(ConnectError::InvalidField("proxies[].http-opts.headers"));
+            }
+            seen.push(canonical);
+            let items = value
+                .as_array()
+                .ok_or(ConnectError::InvalidField("proxies[].http-opts.headers"))?;
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or(ConnectError::InvalidField("proxies[].http-opts.headers"))?;
+                validate_header_value(s, "proxies[].http-opts.headers")?;
+                values.push(s.to_owned());
+            }
+            headers.push((key.clone(), values));
+        }
+    }
+    Ok(Some(HttpOpts {
+        method,
+        path,
+        headers,
+    }))
+}
+
+/// Разрешить параметры первого HTTP-запроса на каждое соединение (семантика
+/// mihomo `http.go`): случайный выбор пути/значений заголовков, слоты Host/
+/// User-Agent, канониклизованный и отсортированный батч. Wire-валидация
+/// выполнена на разборе — здесь отказ возможен только от CSPRNG
+/// ([`ConnectError::Random`]).
+pub(crate) fn resolve_http_params(
+    node_host: &str,
+    http_opts: &HttpOpts,
+) -> Result<ResolvedHttpParams, ConnectError> {
+    // Метод: пустой → GET (Go `valueOrDefault`); непустой прошёл валидацию.
+    let method = if http_opts.method.is_empty() {
+        "GET".to_owned()
+    } else {
+        http_opts.method.clone()
+    };
+    // Путь: случайный выбор из списка; пустой список → "/".
+    let path = if http_opts.path.is_empty() {
+        "/".to_owned()
+    } else {
+        http_opts.path[random_index(http_opts.path.len())?].clone()
+    };
+    // Entries: пустые списки инертны (Go `if len(list) > 0`), случайное
+    // значение каждого ключа.
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for (key, values) in &http_opts.headers {
+        if !values.is_empty() {
+            entries.push((key.clone(), values[random_index(values.len())?].clone()));
+        }
+    }
+    // Host: ЛИТЕРАЛЬНЫЙ ключ "Host" (сырая карта конфига, регистрозависимо —
+    // http.go ищет `Headers["Host"]` до канониклизации); присутствующая
+    // запись (список был непустым) → её значение; иначе хост узла.
+    let host = match entries.iter().find(|(k, _)| k == "Host") {
+        Some((_, value)) => {
+            validate_host_header(value, "proxies[].http-opts.headers")?;
+            value.clone()
+        }
+        None => node_host.to_owned(),
+    };
+    // Слот User-Agent: канонический ключ (регистронезависимо — Go
+    // канониклизует через Set, ищет канонически); пустое значение → заголовок
+    // опущен; отсутствие → дефолт.
+    let user_agent = match entries
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+    {
+        Some((_, value)) if !value.is_empty() => Some(value.clone()),
+        Some(_) => None,
+        None => Some(plain_http::DEFAULT_USER_AGENT.to_owned()),
+    };
+    // Батч: controlled-ключи исключены (отдельные слоты / Go exclude),
+    // канониклизация + байтовая сортировка (паритет `writeSubset`).
+    let mut batch: Vec<(String, String)> = Vec::new();
+    for (key, value) in entries {
+        let canonical = canonical_header_key(&key, "proxies[].http-opts.headers")?;
+        if is_controlled_http_header(&canonical) {
+            continue;
+        }
+        batch.push((canonical, value));
+    }
+    batch.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(ResolvedHttpParams {
+        method,
+        host,
+        path,
+        user_agent,
+        headers: batch,
+    })
+}
+
+/// TLS SNI для WebSocket-транспорта (mihomo vless.go/vmess.go @ `af0c8cd6`:
+/// `serverName := host; if ServerName != "" → ServerName; else if
+/// ws-opts.headers Host != "" → оно`). Пустой servername считается
+/// отсутствующим (семантика Go `!= ""`). Для trojan — без fallback на
+/// кастомный Host (trojan.go: `ServerName = SNI`; websocket.go откатывается
+/// к `wsOpts.Host` = SNI ?? хост узла).
+pub(crate) fn ws_tls_sni(
+    server: &str,
+    servername: Option<&str>,
+    ws_opts: Option<&WsOpts>,
+) -> String {
+    if let Some(name) = servername.filter(|s| !s.is_empty()) {
+        return name.to_owned();
+    }
+    if let Some(ws_opts) = ws_opts
+        && let Some((_, host)) = ws_opts
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        && !host.is_empty()
+    {
+        return host.clone();
+    }
+    server.to_owned()
+}
+
+/// Матрица ALPN для TLS-хендшейка (mihomo af0c8cd6, outbound-адаптеры):
+///
+/// * `ws` + vless/vmess → `["http/1.1"]` хардкод (нодный `alpn` игнорируется);
+/// * `ws` + trojan → нодный `alpn`, иначе `["http/1.1"]`
+///   (`trojan.DefaultWebsocketALPN`);
+/// * `http` → нодный `alpn` (`None` → профиль вызывающей стороны без
+///   изменений: задокументированное отклонение — mihomo при nil не отправляет
+///   ALPN-расширение, Aeris держит ALPN fingerprint-профиля);
+/// * `tcp`/`xhttp` → без изменений (профиль вызывающей стороны как есть;
+///   скоуп среза H).
+///
+/// `None` — профиль вызывающей стороны применяется без изменений;
+/// `Some(protocols)` — переопределяет `ClientConfig::alpn_protocols`.
+pub(crate) fn transport_alpn(
+    network: NodeNetwork,
+    trojan: bool,
+    node_alpn: Option<&[String]>,
+) -> Option<Vec<Vec<u8>>> {
+    let to_protocols = |alpn: &[String]| {
+        alpn.iter()
+            .map(|p| p.as_bytes().to_vec())
+            .collect::<Vec<_>>()
+    };
+    match network {
+        NodeNetwork::Ws => {
+            if trojan {
+                Some(
+                    node_alpn
+                        .map(to_protocols)
+                        .unwrap_or_else(|| vec![b"http/1.1".to_vec()]),
+                )
+            } else {
+                Some(vec![b"http/1.1".to_vec()])
+            }
+        }
+        NodeNetwork::Http => node_alpn.map(to_protocols),
+        NodeNetwork::Tcp | NodeNetwork::XHttp => None,
+    }
+}
+
+/// Применить ALPN-переопределение (если есть) к TLS-конфигу вызывающей
+/// стороны (rustls `ClientConfig: Clone` — clone на соединение, конфиг
+/// вызывающей стороны не мутируется).
+pub(crate) fn tls_with_alpn(
+    tls: &Arc<ClientConfig>,
+    override_alpn: Option<Vec<Vec<u8>>>,
+) -> Arc<ClientConfig> {
+    match override_alpn {
+        None => Arc::clone(tls),
+        Some(protocols) => {
+            // Явный clone внутреннего значения: `(*tls).clone()` скопировал
+            // бы сам `Arc` (указатель), а не конфиг.
+            let mut config = ClientConfig::clone(&**tls);
+            config.alpn_protocols = protocols;
+            Arc::new(config)
+        }
+    }
+}
+
+/// Собрать WS-опции апгрейда из [`WsOpts`] (дефолт `Host` передаёт
+/// вызывающий: хост узла для vless/vmess, SNI ?? хост узла для trojan).
+pub(crate) fn upgrade_options(
+    host: String,
+    ws_opts: Option<&WsOpts>,
+) -> aeris_websocket::UpgradeOptions {
+    let opts = ws_opts.cloned().unwrap_or_default();
+    aeris_websocket::UpgradeOptions {
+        host,
+        path: opts.path,
+        headers: opts.headers,
+        max_early_data: opts.max_early_data,
+        early_data_header_name: opts.early_data_header_name,
+        v2ray_http_upgrade: opts.v2ray_http_upgrade,
+        v2ray_http_upgrade_fast_open: opts.v2ray_http_upgrade_fast_open,
+    }
+}
+
+/// Параметры транспортного апгрейда после TLS (P2 срез H): ровно одно
+/// поле непусто, соответствует `network` узла (Ws → ws, Http → http, Tcp →
+/// ни одного).
+pub(crate) struct TransportUpgrade<'a> {
+    /// WS/HTTPUpgrade-опции (`network == Ws`).
+    pub ws: Option<&'a aeris_websocket::UpgradeOptions>,
+    /// Параметры первого plain HTTP-запроса (`network == Http`).
+    pub http: Option<ResolvedHttpParams>,
+}
+
+/// Задиспаться к узлу по его транспортная сеть (dual-stack, адрес за
+/// адресом) и вернуть стрим сессии: TCP+TLS, TCP+TLS+WS/HTTPUpgrade-апгрейд
+/// или TCP+TLS+plain HTTP. Протокольный отказ на доступном адресе
+/// авторитетен (без ретрая по другим семьям) — прецедент `connect_node`.
+pub(crate) async fn dial_transport(
+    transport: &Transport,
+    server: &str,
+    port: u16,
+    network: NodeNetwork,
+    tls_sni: ServerName<'static>,
+    tls: &Arc<ClientConfig>,
+    upgrade: TransportUpgrade<'_>,
+) -> Result<TransportStream, ConnectError> {
+    let addrs = resolve_server(server, port).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
         let stream = match transport.connect_tcp(addr).await {
@@ -552,23 +1218,120 @@ pub async fn connect_node(
                 continue;
             }
         };
-        return connect(
-            stream,
-            VlessClientConfig {
-                account_id,
-                target: VlessTarget {
-                    address: address.clone(),
-                    port: spec.target.port,
-                },
-                tls: Arc::clone(&tls),
-                server_name: server_name.clone(),
-                vision: spec.vision,
-            },
-        )
-        .await
-        .map_err(ConnectError::Protocol);
+        let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
+        let tls_stream = connector
+            .connect(tls_sni.clone(), stream)
+            .await
+            .map_err(ConnectError::Tls)?;
+        return match network {
+            NodeNetwork::Tcp => Ok(TransportStream::Tls(tls_stream)),
+            NodeNetwork::Ws => {
+                let opts = upgrade
+                    .ws
+                    .ok_or(ConnectError::Unsupported("ws upgrade options (network=ws)"))?;
+                let upgraded = aeris_websocket::upgrade(tls_stream, opts)
+                    .await
+                    .map_err(ConnectError::Websocket)?;
+                Ok(TransportStream::Ws(upgraded))
+            }
+            NodeNetwork::Http => {
+                let params = upgrade
+                    .http
+                    .ok_or(ConnectError::Unsupported("http params (network=http)"))?;
+                Ok(TransportStream::Http(plain_http::PlainHttpStream::new(
+                    tls_stream, params,
+                )))
+            }
+            NodeNetwork::XHttp => Err(ConnectError::Unsupported("xhttp (dial path)")),
+        };
     }
     Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+}
+
+/// Establish a VLESS connection to `spec` over its transport network (TCP+TLS,
+/// WebSocket/HTTPUpgrade, or plain HTTP) using `transport`, with the
+/// caller-supplied TLS configuration `tls`.
+///
+/// Flow: parse the account id → dial + transport upgrade per [`NodeNetwork`]
+/// (SNI/ALPN/WS/HTTP semantics — mihomo vless.go @ `af0c8cd6`) → VLESS header
+/// exchange ([`connect_over`]). The VLESS response header is consumed lazily
+/// by the first [`aeris_vless::client::VlessSession::read`], so this function
+/// returns as soon as the request header is sent.
+pub async fn connect_node(
+    spec: &NodeSpec,
+    transport: &Transport,
+    tls: Arc<ClientConfig>,
+) -> Result<aeris_vless::client::VlessSession<TransportStream>, ConnectError> {
+    let account_id = parse_account_id(&spec.uuid)?;
+    let address = target_address(&spec.target.host)?;
+    let stream = dial_node_stream(spec, transport, &tls).await?;
+    connect_over(
+        stream,
+        VlessRequestConfig {
+            account_id,
+            target: VlessTarget {
+                address,
+                port: spec.target.port,
+            },
+            vision: spec.vision,
+        },
+    )
+    .await
+    .map_err(ConnectError::Protocol)
+}
+
+/// Dial + transport upgrade для VLESS-узла (SNI/ALPN/WS/HTTP-семантика по
+/// сети — mihomo vless.go @ `af0c8cd6`).
+async fn dial_node_stream(
+    spec: &NodeSpec,
+    transport: &Transport,
+    tls: &Arc<ClientConfig>,
+) -> Result<TransportStream, ConnectError> {
+    // TLS SNI по сети: ws → servername → кастомный Host → хост узла
+    // (`ws_tls_sni`); tcp/http → существующая семантика `server_name`
+    // (servername → хост узла; пустой servername → InvalidTarget).
+    let tls_sni = match spec.network {
+        NodeNetwork::Ws => ServerName::try_from(ws_tls_sni(
+            &spec.server,
+            spec.server_name.as_deref(),
+            spec.ws_opts.as_ref(),
+        ))
+        .map_err(|_| ConnectError::InvalidTarget)?,
+        _ => server_name(spec)?,
+    };
+    // ALPN-матрица: ws → хардкод http/1.1 (нодный alpn игнорируется);
+    // http → нодный alpn; tcp → без изменений (профиль вызывающей стороны).
+    let tls_cfg = tls_with_alpn(
+        tls,
+        transport_alpn(spec.network, false, spec.alpn.as_deref()),
+    );
+    // WS-опции апгрейда (Host = хост узла; кастомный Host переопределяет в
+    // хендшейке — семантика aeris-websocket).
+    let ws_options = match spec.network {
+        NodeNetwork::Ws => Some(upgrade_options(spec.server.clone(), spec.ws_opts.as_ref())),
+        _ => None,
+    };
+    // Параметры plain HTTP (случайный выбор один раз на соединение).
+    let http = match spec.network {
+        NodeNetwork::Http => {
+            let opts = spec.http_opts.clone().unwrap_or_default();
+            Some(resolve_http_params(&spec.server, &opts)?)
+        }
+        _ => None,
+    };
+    dial_transport(
+        transport,
+        &spec.server,
+        spec.port,
+        spec.network,
+        tls_sni,
+        &tls_cfg,
+        TransportUpgrade {
+            ws: ws_options.as_ref(),
+            http,
+        },
+    )
+    .await
 }
 
 /// Establish a VLESS-over-XHTTP (packet-up) exchange over TLS and return the
@@ -1351,6 +2114,9 @@ mod tests {
             network: NodeNetwork::Tcp,
             vision: false,
             fingerprint: None,
+            ws_opts: None,
+            http_opts: None,
+            alpn: None,
             target: TargetSpec {
                 host: "127.0.0.1".to_owned(),
                 port: 80,
@@ -1520,13 +2286,50 @@ mod tests {
             NodeSpec::from_proxy_json(&plaintext, target()),
             Err(ConnectError::Unsupported(_))
         ));
-        // Non-TCP network unsupported.
+        // Сети вне подаваемого набора (P2 срез H: tcp/ws/http) —
+        // fail-closed.
+        for net in ["h2", "grpc", "gun", "quic", "mkcp"] {
+            let mut bad = minimal_vless();
+            bad.as_object_mut()
+                .unwrap()
+                .insert("network".into(), serde_json::json!(net));
+            assert!(
+                matches!(
+                    NodeSpec::from_proxy_json(&bad, target()),
+                    Err(ConnectError::Unsupported("network"))
+                ),
+                "network={net}"
+            );
+        }
+        // P2 срез H: ws/http принимаются.
         let mut ws = minimal_vless();
         ws.as_object_mut()
             .unwrap()
             .insert("network".into(), serde_json::json!("ws"));
+        let spec = NodeSpec::from_proxy_json(&ws, target()).expect("ws parse");
+        assert_eq!(spec.network, NodeNetwork::Ws);
+        let mut http = minimal_vless();
+        http.as_object_mut()
+            .unwrap()
+            .insert("network".into(), serde_json::json!("http"));
+        let spec = NodeSpec::from_proxy_json(&http, target()).expect("http parse");
+        assert_eq!(spec.network, NodeNetwork::Http);
+        // reality + ws/http: mihomo тихо игнорирует reality в этих ветках;
+        // Aeris отклоняет комбинацию вместо отката до открытого TLS.
+        let mut reality_ws = minimal_vless();
+        {
+            let map = reality_ws.as_object_mut().unwrap();
+            map.insert("network".into(), serde_json::json!("ws"));
+            map.insert(
+                "reality-opts".into(),
+                serde_json::json!({
+                    "public-key": "QRFJmRDB5q4YqI2XmB4kR4kq4kq4kq4kq4kq4kq4kq4",
+                    "short-id": "0123456789abcdef"
+                }),
+            );
+        }
         assert!(matches!(
-            NodeSpec::from_proxy_json(&ws, target()),
+            NodeSpec::from_proxy_json(&reality_ws, target()),
             Err(ConnectError::Unsupported(_))
         ));
         // Vision flow: xtls-rprx-vision теперь поддерживается (этап 5).
