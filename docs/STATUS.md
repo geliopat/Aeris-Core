@@ -1758,3 +1758,64 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Следующий шаг по D-42** — P2 срез I: gRPC, затем P2-J (`network: h2`),
   P2-K (KCP/mKCP), затем P3 → пост-аудит [D-46](DECISIONS.md).
 
+## Срез 2026-12-24 (P2 срез I: gRPC/GUN — закрыт)
+
+- **aeris-gun (крейт, PROTO-02, P2 срез I, [D-42](DECISIONS.md))**:
+  GUN-транспорт (gRPC-фрейминг поверх HTTP/2) для паритета
+  `network: grpc`. Wire-факты — по исходникам обоих эталонов: Xray 26
+  `cb0b20e` переписал grpc-транспорт на настоящий grpc-go (сервис
+  `xray.transport.internet.grpc.encoding.GRPCService`, h2-путь
+  `/<serviceName>/Tun`, фрейминг `Hunk{data=1}` = тег 0x0A + uvarint +
+  данные); михомо `af0c8cd6` использует ТОТ ЖЕ путь (`ServiceNameToPath`
+  = `"/" + name + "/Tun"` — не старый `"/" + name`). API: `GunConfig`,
+  `gun_connect`, `GunStream` (AsyncRead/Write), `service_name_to_path`,
+  encode/decode_hunk. Fail-closed отклонения от оркл (задокументированы
+  в коде): проверка `:status == 200`; валидация фрейминга; потолок
+  чанка 64 MiB; усечённый чанк на EOF → ошибка; пустой `host` →
+  InvalidConfig; валидация URI-пути. h2-движок — вендоренный форк
+  `third_party/h2` =0.4.21 (D-35 priority-патч, owner-approved
+  2026-12-22); срез I форк НЕ менял. 14 тестов (7 юнит + 7
+  интеграционных: хендшейк/стримы/flow-control/ошибки).
+- **aeris-connect**: `NodeNetwork::Grpc` + парсинг `"grpc"`
+  (vless/vmess/trojan), `GrpcOpts` + `parse_grpc_opts`
+  (`grpc-service-name`/`grpc-user-agent` — строки; `ping-interval`/
+  `max-connections`/`min-streams`/`max-streams` — int; отрицательные
+  и >u32::MAX — отказ, строгее оркл), ALPN `["h2"]` для всех трёх
+  носителей (оркл-хардкод `NextProtos: []string{"h2"}`, нодный `alpn`
+  игнорируется), SNI/Host-семантика по оркл (vless/vmess: `servername`
+  ?? хост; trojan: `sni` ?? сервер), `TransportStream::Gun` (бокс —
+  `large_enum_variant`). Гейты: `reality+grpc` — отклонение;
+  `tls: false` (h2c) — отклонение глобально; `no-grpc-header` — вне
+  скоупа.
+- **aeris-config**: `GRPC_STRING_FIELDS`/`GRPC_INT_FIELDS` +
+  `check_grpc_opts` — 2 теста (размещение/типы).
+- **Проверено**: интероп 5/5 против реального Xray 26.12.22 `cb0b20e`
+  (`grpc_interop.rs`: vless/vmess/trojan+GUN эхо, кастомный сервис
+  через `grpc-opts`, 1 MiB — дисциплина возврата ёмкости `release_capacity`
+  против окна grpc-go 64 KiB); стенд-зонды 3/3 против
+  `grpc-stand.json` (vless :61110 — 200 OK 231 мс, vmess :61111 —
+  200 OK 1.29 с, trojan :61112 — 200 OK 1.26 с; серверный лог
+  `received request`/`accepted` — доказательство); гейты:
+  `cargo test` — aeris-connect 108/108 lib, aeris-gun 14/14,
+  aeris-config/aeris-core зелёные; `cargo clippy -D warnings` /
+  `cargo fmt --check` — чисто (aeris-gun/connect/config/core).
+- **Браузерная реплика (D-49)**: раунд владельца — в процессе;
+  харнесс `grpc_tunnel_proxy` (127.0.0.1:21902, режим vless-grpc)
+  поднят, лог — вне репозитория; результат фиксируется обновлением
+  этой записи до мерджа.
+- **Не проверено / отложено** (задокументировано, не блокеры):
+  рантайм-PING (`ping-interval` — паритет конфигурации, PING-кадры не
+  отправляются); рантайм-пулинг соединений михомо (отложен — диал
+  «1 h2-коннект + 1 стрим», инлайн-драйв через `accept()`); h2c
+  (`tls: false`) — отклонён (дефолт оркл — TLS).
+- **Зависимости** (DEPENDENCY-POLICY): ноль новых внешних узлов графа
+  (дифф Cargo.lock: запись workspace-пакета `aeris-gun` + рёбра
+  `bytes`/`h2`/`http`/`tokio` — все пины в графе до среза); D-30:
+  `ring` отсутствует в runtime-дереве; `#![forbid(unsafe_code)]`;
+  секреты не логируются.
+- **Харнесс**: профиль 4r `grpc_interop` в `run-xray-interop.ps1`
+  (`--test-threads=1` — прецедент среза H).
+- **Следующий шаг по D-42** — P2 срез J: самостоятельный
+  `network: h2`, затем P2-K (KCP/mKCP), P3 → пост-аудит
+  [D-46](DECISIONS.md).
+

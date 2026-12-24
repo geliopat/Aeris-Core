@@ -194,3 +194,31 @@ workspace-локе, в прод-зависимости не добавляютс
 соблюдён: `ring` в runtime-дереве крейта отсутствует; MSRV 1.89
 совместимость подтверждена `cargo +1.89.0 check --workspace
 --all-targets --locked` (exit 0, 2026-12-24, мердж `04f43ca`).
+
+## Учёт новых узлов графа — `aeris-gun` (PROTO-02, P2 срез I)
+
+Срез I не добавил в lock-граф ни одного нового внешнего узла (сверено
+`git diff main...p2-transport-slice-i -- Cargo.lock`: добавлены только
+запись workspace-пакета `aeris-gun` и её рёбра `bytes`/`h2`/`http`/
+`tokio`; удалений нет). h2-движок — вендоренный форк `third_party/h2`
+(потребляется через `[patch.crates-io]` в workspace `Cargo.toml`):
+upstream [hyperium/h2](https://github.com/hyperium/h2) v0.4.21
+(MIT OR Apache-2.0 — обе лицензии в allowlist `deny.toml`;
+вендоренный файл LICENSE — MIT), форк заведён ранее (D-35
+priority-патч + пер-браузерный SETTINGS-слой, ревизии `c2920ca`/
+`081ec2d`, owner-approved 2026-12-22); срез I форк НЕ менял. Все
+прямые пины крейта зафиксированы `=`; новых upstream-источников
+(локальные патчи сверх существующего форка) нет:
+
+| Пин (прямой) | Upstream | Лицензия | Присутствие в графе до среза |
+| --- | --- | --- | --- |
+| `h2 =0.4.21` | [hyperium/h2](https://github.com/hyperium/h2) (форк `third_party/h2`, `[patch.crates-io]`) | MIT OR Apache-2.0 | `aeris-xhttp-transport` (форк, D-35) |
+| `http =1.6.0` | [hyperium/http](https://github.com/hyperium/http) | MIT OR Apache-2.0 | `aeris-xhttp-transport` / hyper 1.x |
+| `bytes =1.12.2` | [tokio-rs/bytes](https://github.com/tokio-rs/bytes) | MIT | базовые библиотеки графа (h3-quinn/hyper) |
+| `tokio =1.54.1` (фича io-util) | [tokio-rs](https://github.com/tokio-rs) | MIT | базовые библиотеки графа |
+
+Dev-пины (`serde`/`serde_json` — те же залоченные пины, что в срезах
+A–H) в прод-зависимости не добавляются. Инвариант D-30 соблюдён:
+`ring` в runtime-дереве крейта отсутствует; AVX-512-бэкенды не
+включаются (дисциплина RUSTSEC-20620); MSRV 1.89 подтверждён сборкой
+`cargo +1.89.0 check -p aeris-gun --all-targets`.

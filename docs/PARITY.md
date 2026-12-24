@@ -52,7 +52,7 @@
 | WebSocket | ✅ websocket | ✅ ws-opts | ✅ срез P2-H (PR #50, merge `04f43ca`): крейт `aeris-websocket` — RFC 6455 clean-room, побайтовый паритет хендшейка с Go 1.27.1, `MAX_FRAME_LEN` 16 MiB, duplex-стрим; интероп 5/5 против реального Xray + стенд-раунд + браузерная реплика | паритет закрыт |
 | HTTPUpgrade | ✅ httpupgrade | ✅ (v2ray-http-upgrade поверх WS) | ✅ срез P2-H (PR #50): флаг `v2ray-http-upgrade` в ws-opts; интероп против реального Xray (инбаунд читает `httpupgradeSettings`) | паритет закрыт |
 | HTTP (plain) | ❌ (удалён в Xray 26 → XHTTP stream-one) | ✅ http-opts | ✅ срез P2-H (PR #50): `plain_http.rs` — побайтовый паритет первого запроса с оркл `metacubex/http`; mock-сервер + оракл-векторы; trojan `network: http` → fail-closed отказ | паритет закрыт (решение владельца — вариант «а») |
-| gRPC | ✅ grpc | ✅ grpc-opts | ❌ | паритет |
+| gRPC (GUN) | ✅ grpc (Xray 26 — настоящий grpc-go: путь `/<serviceName>/Tun`, `Hunk{data=1}`; деприкейт-варнинг) | ✅ gun @ `af0c8cd6` (`ServiceNameToPath` = `"/" + name + "/Tun"` — путь совпал с Xray 26) | ✅ срез P2-I: крейт `aeris-gun` (вендоренный форк h2 =0.4.21, ноль новых узлов графа); интероп 5/5 против реального Xray + стенд 3/3; разрывы: рантайм-PING (паритет конфигурации), рантайм-пулинг (отложен), h2c/no-grpc-header (отклонены/вне скоупа) | паритет закрыт |
 | HTTP/2 (h2-транспорт) | ✅ | ✅ h2-opts | 🟡 (как транспорт XHTTP ✅; как самостоятельный транспорт VLESS ❌) | паритет: `network: h2` вне XHTTP |
 | KCP / mKCP | ✅ kcp | ✅ mkcp/kcptun | ❌ | паритет (низкий приоритет — DPI-чувствительный транспорт) |
 | QUIC/HTTP-3 (самостоят.) | ✅ quic | ✅ (через транспорты) | 🟡 (h3 как транспорт XHTTP ✅; самостоятельный QUIC-транспорт VLESS ❌) | паритет |
@@ -161,11 +161,13 @@ STATUS); решение владельца 2026-12-24: ретрай с друг�
 нужен — инстанс :61102 погашен, раунд закрыт как невыполнимый на
 стенде (UFW не тронут).
 
-**P2 (паритет транспортов Mihomo-конфигов):** закрыт срез H —
-WebSocket, HTTPUpgrade, plain `network: http` (PR #50 — крейт
+**P2 (паритет транспортов Mihomo-конфигов):** закрыты срезы H и I —
+срез H: WebSocket, HTTPUpgrade, plain `network: http` (PR #50 — крейт
 `aeris-websocket`, интероп против реального Xray + стенд + браузерная
-реплика); остаток: gRPC (P2-I), самостоятельный `network: h2` (P2-J),
-затем KCP/mKCP (P2-K, низкий приоритет).
+реплика); срез I: gRPC/GUN (крейт `aeris-gun`, интероп 5/5 против
+реального Xray + стенд 3/3; разрывы — рантайм-PING/пулинг, h2c);
+остаток: самостоятельный `network: h2` (P2-J), затем KCP/mKCP
+(P2-K, низкий приоритет).
 
 **P3 (этапы 7–11 по ROADMAP):** DNS-рантайм, маршрутизация/группы, TUN, DPI.
 
@@ -201,8 +203,9 @@ P1→P2→P3 после аудита.
 
 Каждая строка матрицы с этапом 1–8 теперь либо ✅ закрыта (доказательства
 9.1), либо явно закреплена: **P1** — PROTO-02 + остаток WG/AWG (D-42);
-**P2** — gRPC/`network: h2` (P2-I/P2-J), затем KCP/mKCP (P2-K);
-WebSocket/HTTPUpgrade/plain HTTP закрыты срезом H (PR #50);
+**P2** — `network: h2` (P2-J), затем KCP/mKCP (P2-K);
+WebSocket/HTTPUpgrade/plain HTTP закрыты срезом H (PR #50),
+gRPC/GUN — срезом I (крейт `aeris-gun`, интероп 5/5 + стенд 3/3);
 **P3** — DNS-остаток этапа 7 (system/dhcp/rcode, redir-host,
 use-system-hosts/lan, DNSSEC-цепочка до корня), рантайм-применение
 маршрутизации/групп/провайдеров/гео (этап 11, D-45), TUN (этап 9),
