@@ -1,0 +1,391 @@
+{
+  "meta": {
+    "batch": "1-derivations",
+    "confirmed": "authID= AES-128(time BE-u64 ‖ rand4 ‖ CRC32IEEE(0:12) BE-u32) под KDF16(cmdKey,'AES Auth ID Encryption'); адрес в заголовке — порт BE-u16 ПЕРЕД atyp+адрес (PortThenAddress); Xray v26 AEAD-only, legacy — только Mihomo/sing-vmess при alterId\u003e0",
+    "mihomo": "af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0",
+    "note": "Xray↔sing кросс-сверки где семантика общая; legacy-путь (alterId\u003e0) — партия 2 (провод-записи)",
+    "sing_vmess": "v0.2.5",
+    "xray_baseline": "cb0b20ee851d7fd68a903756b0c6ae3cd6486349"
+  },
+  "cmdkeys": [
+    {
+      "uuid": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+      "xray": "b3423234ffc370480b59e1174c1fde53",
+      "sing": "b3423234ffc370480b59e1174c1fde53",
+      "equal": true
+    },
+    {
+      "uuid": "00000000-0000-0000-0000-000000000000",
+      "xray": "5e20f3239545e3f48e0ff445aa7c4c3b",
+      "sing": "5e20f3239545e3f48e0ff445aa7c4c3b",
+      "equal": true
+    },
+    {
+      "uuid": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+      "xray": "a035fe56c2625a0133674c173a886c81",
+      "sing": "a035fe56c2625a0133674c173a886c81",
+      "equal": true
+    },
+    {
+      "uuid": "39a2164f-30e5-4a03-8dcd-2a2d28f4b3a1",
+      "xray": "bfc6e68c48eb6b21909d91d6ce93033e",
+      "sing": "bfc6e68c48eb6b21909d91d6ce93033e",
+      "equal": true
+    }
+  ],
+  "alterids": [
+    {
+      "uuid": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+      "chain": [
+        "6ba7b8109dad11d180b400c04fd430c8",
+        "193bef5725337c0e3c5e181ebf8bd339",
+        "c78ca5a34fb5b5365694b24d27c7bcff",
+        "c597a2a69542697f01d91edae20f7ddb",
+        "25bb74c5e9709f06a0632e949aea1bd8"
+      ]
+    },
+    {
+      "uuid": "00000000-0000-0000-0000-000000000000",
+      "chain": [
+        "00000000000000000000000000000000",
+        "74ac967400fd0bcf89862cffff98bd99",
+        "3a84e1d4dc898b056fe4dfa31ba24155",
+        "d5baea6d9edc0643ad07d766b44625ff",
+        "83e3671577143ecb4201deb7ff52e8dc"
+      ]
+    }
+  ],
+  "kdfs": [
+    {
+      "key": "key16",
+      "path": [
+        "AES Auth ID Encryption"
+      ],
+      "xray": "9fa4289c41650861a45b34aeab3879fe4785dce57ab3f68cfb0cc60fca69460a",
+      "xray16": "9fa4289c41650861a45b34aeab3879fe",
+      "sing": "9fa4289c41650861a45b34aeab3879fe4785dce57ab3f68cfb0cc60fca69460a",
+      "equal": true
+    },
+    {
+      "key": "key16",
+      "path": [
+        "AEAD Resp Header Len Key"
+      ],
+      "xray": "1dbcdc6d886515862212014a20172f03aaf00a9aba6e984bff0fc99e435cf857",
+      "xray16": "1dbcdc6d886515862212014a20172f03",
+      "sing": "1dbcdc6d886515862212014a20172f03aaf00a9aba6e984bff0fc99e435cf857",
+      "equal": true
+    },
+    {
+      "key": "key16",
+      "path": [
+        "AEAD Resp Header Len IV"
+      ],
+      "xray": "c10dd09b55bbeca420a83f5800cd00bfe428065ce01a686e4e76094a254909f6",
+      "xray16": "c10dd09b55bbeca420a83f5800cd00bf",
+      "sing": "c10dd09b55bbeca420a83f5800cd00bfe428065ce01a686e4e76094a254909f6",
+      "equal": true
+    },
+    {
+      "key": "key16",
+      "path": [
+        "AEAD Resp Header Key"
+      ],
+      "xray": "e8c31fe70c8376b328379ee4bacfa47b556051faa19ca5c3da09b6a0e5703b75",
+      "xray16": "e8c31fe70c8376b328379ee4bacfa47b",
+      "sing": "e8c31fe70c8376b328379ee4bacfa47b556051faa19ca5c3da09b6a0e5703b75",
+      "equal": true
+    },
+    {
+      "key": "key16",
+      "path": [
+        "AEAD Resp Header IV"
+      ],
+      "xray": "4c594d26e9cb8a2feeee9ccabdd8e35a324dbd4820cb292a067697e928eb82cb",
+      "xray16": "4c594d26e9cb8a2feeee9ccabdd8e35a",
+      "sing": "4c594d26e9cb8a2feeee9ccabdd8e35a324dbd4820cb292a067697e928eb82cb",
+      "equal": true
+    },
+    {
+      "key": "key16",
+      "path": [
+        "VMess Header AEAD Key_Length",
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+        "0102030405060708"
+      ],
+      "xray": "e75e21d5f2ea1a1542f3ce5c251c08e812d47ca8e30aaa49e2b065530cd6b516",
+      "xray16": "e75e21d5f2ea1a1542f3ce5c251c08e8",
+      "sing": "e75e21d5f2ea1a1542f3ce5c251c08e812d47ca8e30aaa49e2b065530cd6b516",
+      "equal": true
+    },
+    {
+      "key": "key16",
+      "path": [
+        "VMess Header AEAD Nonce_Length",
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+        "0102030405060708"
+      ],
+      "xray": "790ebfbb32be24c273d1156b6968a64d6fd66efd4fa8518142bb4ec460b78aa7",
+      "xray16": "790ebfbb32be24c273d1156b6968a64d",
+      "sing": "790ebfbb32be24c273d1156b6968a64d6fd66efd4fa8518142bb4ec460b78aa7",
+      "equal": true
+    },
+    {
+      "key": "key16",
+      "path": [
+        "VMess Header AEAD Key",
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+        "0102030405060708"
+      ],
+      "xray": "363cc340921b14a6b5bca4df09455842b52646baddf3c66e8a25e21ebc8e10a1",
+      "xray16": "363cc340921b14a6b5bca4df09455842",
+      "sing": "363cc340921b14a6b5bca4df09455842b52646baddf3c66e8a25e21ebc8e10a1",
+      "equal": true
+    },
+    {
+      "key": "key16",
+      "path": [
+        "VMess Header AEAD Nonce",
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+        "0102030405060708"
+      ],
+      "xray": "d2ccbc34776f09a1fa22f16c7001d649a4847b730d3852b49905b93e6cfdae96",
+      "xray16": "d2ccbc34776f09a1fa22f16c7001d649",
+      "sing": "d2ccbc34776f09a1fa22f16c7001d649a4847b730d3852b49905b93e6cfdae96",
+      "equal": true
+    },
+    {
+      "key": "key16",
+      "path": [
+        "auth_len"
+      ],
+      "xray": "1dccf11d87f6b6c6ffbaa5b90794383cc545c3407e3116bcc48f5891d4acb9eb",
+      "xray16": "1dccf11d87f6b6c6ffbaa5b90794383c",
+      "sing": "1dccf11d87f6b6c6ffbaa5b90794383cc545c3407e3116bcc48f5891d4acb9eb",
+      "equal": true
+    },
+    {
+      "key": "cmdkey",
+      "path": [
+        "AES Auth ID Encryption"
+      ],
+      "xray": "6a40983a2ab7632f8959619f95c745ca18fa03c2eeba5e2fc4ea0fca5a49ea2b",
+      "xray16": "6a40983a2ab7632f8959619f95c745ca",
+      "sing": "6a40983a2ab7632f8959619f95c745ca18fa03c2eeba5e2fc4ea0fca5a49ea2b",
+      "equal": true
+    },
+    {
+      "key": "cmdkey",
+      "path": [
+        "AEAD Resp Header Len Key"
+      ],
+      "xray": "0b2e3c6007874c64633a82402fca41768c8a9550bbae532ad1840fd953520e1b",
+      "xray16": "0b2e3c6007874c64633a82402fca4176",
+      "sing": "0b2e3c6007874c64633a82402fca41768c8a9550bbae532ad1840fd953520e1b",
+      "equal": true
+    },
+    {
+      "key": "cmdkey",
+      "path": [
+        "AEAD Resp Header Len IV"
+      ],
+      "xray": "0978a5c091317b5a08893bf68c578053aa72db10dbb15b9474d58956491d5e97",
+      "xray16": "0978a5c091317b5a08893bf68c578053",
+      "sing": "0978a5c091317b5a08893bf68c578053aa72db10dbb15b9474d58956491d5e97",
+      "equal": true
+    },
+    {
+      "key": "cmdkey",
+      "path": [
+        "AEAD Resp Header Key"
+      ],
+      "xray": "8e9d5a471b51e3d5e77fbab5440b5d60b8c099602c8ed485b6d8824262139ded",
+      "xray16": "8e9d5a471b51e3d5e77fbab5440b5d60",
+      "sing": "8e9d5a471b51e3d5e77fbab5440b5d60b8c099602c8ed485b6d8824262139ded",
+      "equal": true
+    },
+    {
+      "key": "cmdkey",
+      "path": [
+        "AEAD Resp Header IV"
+      ],
+      "xray": "e5d7f6a1e75f711c370efca29714b110f3b394c2299b5f565a9fbe83c68c6941",
+      "xray16": "e5d7f6a1e75f711c370efca29714b110",
+      "sing": "e5d7f6a1e75f711c370efca29714b110f3b394c2299b5f565a9fbe83c68c6941",
+      "equal": true
+    },
+    {
+      "key": "cmdkey",
+      "path": [
+        "VMess Header AEAD Key_Length",
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+        "0102030405060708"
+      ],
+      "xray": "fa6bd6b969f186a86ea4883c3fee17b7f3c49699de6febb2c7671b5c763692f4",
+      "xray16": "fa6bd6b969f186a86ea4883c3fee17b7",
+      "sing": "fa6bd6b969f186a86ea4883c3fee17b7f3c49699de6febb2c7671b5c763692f4",
+      "equal": true
+    },
+    {
+      "key": "cmdkey",
+      "path": [
+        "VMess Header AEAD Nonce_Length",
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+        "0102030405060708"
+      ],
+      "xray": "af8953a3248e0d286bda474ef9a32c94266bf5fae37ba7903a2ecec231ecf601",
+      "xray16": "af8953a3248e0d286bda474ef9a32c94",
+      "sing": "af8953a3248e0d286bda474ef9a32c94266bf5fae37ba7903a2ecec231ecf601",
+      "equal": true
+    },
+    {
+      "key": "cmdkey",
+      "path": [
+        "VMess Header AEAD Key",
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+        "0102030405060708"
+      ],
+      "xray": "db6fd23a004dd0f7477d7ee8352666f380e30f52f100c27d1cbe44a749627d9d",
+      "xray16": "db6fd23a004dd0f7477d7ee8352666f3",
+      "sing": "db6fd23a004dd0f7477d7ee8352666f380e30f52f100c27d1cbe44a749627d9d",
+      "equal": true
+    },
+    {
+      "key": "cmdkey",
+      "path": [
+        "VMess Header AEAD Nonce",
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+        "0102030405060708"
+      ],
+      "xray": "1f21804bc5ccde31fbbf7c9a699cb678c600c95f9b43f89947fc22eb34276d21",
+      "xray16": "1f21804bc5ccde31fbbf7c9a699cb678",
+      "sing": "1f21804bc5ccde31fbbf7c9a699cb678c600c95f9b43f89947fc22eb34276d21",
+      "equal": true
+    },
+    {
+      "key": "cmdkey",
+      "path": [
+        "auth_len"
+      ],
+      "xray": "a37910ba306c11d8024261da2c7dea4df20bfd5215da9ad870fee0f23c43710a",
+      "xray16": "a37910ba306c11d8024261da2c7dea4d",
+      "sing": "a37910ba306c11d8024261da2c7dea4df20bfd5215da9ad870fee0f23c43710a",
+      "equal": true
+    }
+  ],
+  "chacha_keys": [
+    {
+      "key": "000102030405060708090a0b0c0d0e0f",
+      "xray": "1ac1ef01e96caf1be0d329331a4fc2a8e0542db5418c43d256a6a643afa553fe",
+      "sing": "1ac1ef01e96caf1be0d329331a4fc2a8e0542db5418c43d256a6a643afa553fe",
+      "equal": true
+    }
+  ],
+  "fnv": [
+    {
+      "data": "01100f0e0d0c0b0a09080706050403020100000102030405060708090a0b0c0d0e0f10",
+      "value": 2158783628
+    },
+    {
+      "data": "6165726973",
+      "value": 3728262047
+    },
+    {
+      "data": "",
+      "value": 2166136261
+    }
+  ],
+  "authids": [
+    {
+      "cmdkey": "b3423234ffc370480b59e1174c1fde53",
+      "time": 1735000000,
+      "rand4": "deadbeef",
+      "plaintext": "000000006769ffc0deadbeefefdc59aa",
+      "ciphertext": "8a4fbfe5ed0a5cbbb73464d96e255175",
+      "decoded_time": 1735000000,
+      "crc_ok": true,
+      "create_authid_prop_ok": true
+    },
+    {
+      "cmdkey": "b3423234ffc370480b59e1174c1fde53",
+      "time": 0,
+      "rand4": "deadbeef",
+      "plaintext": "0000000000000000deadbeef260dba29",
+      "ciphertext": "ddd3c00d96d815d099b6e65e986264d8",
+      "decoded_time": 0,
+      "crc_ok": true,
+      "create_authid_prop_ok": true
+    },
+    {
+      "cmdkey": "b3423234ffc370480b59e1174c1fde53",
+      "time": 2147483647,
+      "rand4": "deadbeef",
+      "plaintext": "000000007fffffffdeadbeefefeb1f65",
+      "ciphertext": "083247155dc2f8d1ecd97a76f82f3f68",
+      "decoded_time": 2147483647,
+      "crc_ok": true,
+      "create_authid_prop_ok": true
+    }
+  ],
+  "shake": [
+    {
+      "iv": "0f0e0d0c0b0a09080706050403020100",
+      "sizes": [
+        0,
+        1,
+        100,
+        300,
+        16384,
+        65535
+      ],
+      "wires": [
+        "68b5",
+        "8b9e",
+        "262a",
+        "b4d1",
+        "c608",
+        "217c"
+      ],
+      "paddings": [
+        20,
+        30,
+        30,
+        42,
+        40
+      ],
+      "decode_ok": true
+    }
+  ],
+  "chunk_nonces": [
+    {
+      "iv": "0f0e0d0c0b0a09080706050403020100",
+      "size": 12,
+      "nonces": [
+        "00000d0c0b0a090807060504",
+        "00010d0c0b0a090807060504",
+        "00020d0c0b0a090807060504",
+        "00030d0c0b0a090807060504",
+        "00040d0c0b0a090807060504"
+      ]
+    }
+  ],
+  "seal_headers": [
+    {
+      "cmdkey": "b3423234ffc370480b59e1174c1fde53",
+      "data": "010f0e0d0c0b0a09080706050403020100000102030405060708090a0b0c0d0e0f5a0150000101bb02046165726973aabbeadf8939",
+      "sealed_len": 111,
+      "expect_len": 111,
+      "roundtrip": true,
+      "bytes_read": 95,
+      "auth_failed": false
+    }
+  ],
+  "resp_keys": [
+    {
+      "req_key": "000102030405060708090a0b0c0d0e0f",
+      "req_iv": "0f0e0d0c0b0a09080706050403020100",
+      "resp_key": "be45cb2605bf36bebde684841a28f0fd",
+      "resp_iv": "1f919296baf10802bb9783851d948bf3"
+    }
+  ]
+}

@@ -16,6 +16,7 @@ members = [
     "crates/aeris-dns",
     "crates/aeris-routing",
     "crates/aeris-reload",
+    "crates/aeris-vmess",
 ]
 # Vendored forks consumed via [patch.crates-io] below; kept out of the
 # workspace so their own test suites can run independently.

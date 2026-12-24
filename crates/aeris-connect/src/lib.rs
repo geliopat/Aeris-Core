@@ -38,6 +38,14 @@ use rustls::pki_types::ServerName;
 pub mod wireguard;
 pub use wireguard::{WireGuardConnectError, WireGuardNodeSpec};
 
+/// VMess node dispatch slice (PROTO-02, stage 6, P1 slice A).
+pub mod vmess;
+pub use vmess::{
+    VmessNodeSpec, VmessPacketAddrSession, VmessTcpSession, VmessTlsStream, VmessUdpSession,
+    VmessXudpSession, connect_vmess, connect_vmess_packet_addr, connect_vmess_udp,
+    connect_vmess_xudp,
+};
+
 /// The destination requested through the proxy node (what the proxy forwards
 /// traffic to). Mirrors [`aeris_vless::client::VlessTarget`] but kept as a
 /// plain host string so the spec can be built from unvalidated config text.
@@ -115,18 +123,26 @@ pub enum ConnectError {
     Transport(aeris_transport::Error),
     /// The TLS handshake or the VLESS header exchange failed.
     Protocol(aeris_vless::Error),
+    /// The TLS upgrade of the transport stream failed (VMess dispatcher:
+    /// tokio-rustls wraps handshake and stream errors as `io::Error`, the
+    /// rustls message preserved as the payload).
+    Tls(std::io::Error),
+    /// The VMess handshake or session I/O failed.
+    Vmess(aeris_vmess::Error),
     /// XHTTP wire-format preparation or transport execution failed.
     XHttp(aeris_xhttp::Error),
     /// The REALITY handshake or its data exchange failed.
     Reality(aeris_reality::Error),
-    /// The target host could not be represented as a VLESS address.
+    /// The target host could not be represented as a protocol wire address
+    /// (VLESS/VMess), or the TLS SNI name is not a valid domain.
     InvalidTarget,
     /// A required config field is absent or not of the expected shape.
     MissingField(&'static str),
     /// A config field is present but of the wrong type or format.
     InvalidField(&'static str),
     /// A config requests a feature not supported by this connect slice
-    /// (plaintext TLS, non-TCP transport, Vision flow, REALITY). Fail-closed.
+    /// (plaintext TLS, non-TCP transport, Vision flow, REALITY, VMess
+    /// `packet-encoding`/`reality-opts`). Fail-closed.
     Unsupported(&'static str),
 }
 
@@ -137,9 +153,11 @@ impl std::fmt::Display for ConnectError {
             Self::Resolve(kind) => write!(f, "node server address resolution failed: {kind:?}"),
             Self::Transport(err) => write!(f, "transport failed: {err}"),
             Self::Protocol(err) => write!(f, "protocol failed: {err}"),
+            Self::Tls(err) => write!(f, "tls handshake failed: {err}"),
+            Self::Vmess(err) => write!(f, "vmess failed: {err}"),
             Self::XHttp(err) => write!(f, "xhttp failed: {err}"),
             Self::Reality(err) => write!(f, "reality failed: {err}"),
-            Self::InvalidTarget => f.write_str("target host is not a valid VLESS address"),
+            Self::InvalidTarget => f.write_str("target host is not a valid proxy address"),
             Self::MissingField(path) => write!(f, "config field is required: {path}"),
             Self::InvalidField(path) => write!(f, "config field has invalid type/format: {path}"),
             Self::Unsupported(field) => {
@@ -327,9 +345,17 @@ fn target_address(host: &str) -> Result<Address, ConnectError> {
 
 /// Derive the TLS SNI name: an explicit override, else the node server host
 /// (only when it is a domain; IP literals have no SNI, handled by caller).
-fn server_name(spec: &NodeSpec) -> Result<ServerName<'static>, ConnectError> {
-    let name = spec.server_name.as_deref().unwrap_or(spec.server.as_str());
+fn server_name_for(
+    server: &str,
+    override_name: Option<&str>,
+) -> Result<ServerName<'static>, ConnectError> {
+    let name = override_name.unwrap_or(server);
     ServerName::try_from(name.to_owned()).map_err(|_| ConnectError::InvalidTarget)
+}
+
+/// [`server_name_for`] for a [`NodeSpec`].
+fn server_name(spec: &NodeSpec) -> Result<ServerName<'static>, ConnectError> {
+    server_name_for(&spec.server, spec.server_name.as_deref())
 }
 
 /// Establish a VLESS-over-TCP connection to `spec` using `transport`, with the

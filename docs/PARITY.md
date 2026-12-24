@@ -23,7 +23,7 @@
 | Протокол | Xray | Mihomo | Aeris | Этап / примечание |
 |---|---|---|---|---|
 | VLESS | ✅ | ✅ | ✅ полный (кодек побайтово против Go-оракла, клиент, TLS, Vision, XUDP, connect, CLI) | этап 5 закрыт |
-| VMess | ✅ | ✅ | ❌ | PROTO-02 (этап 6) |
+| VMess | ✅ | ✅ | ✅ срез A (P1, PR #43): кодек побайтово против Go-оракла sing-vmess/mihomo (36 векторов + capture 20/20 + примитивы + живой verify-rust 7/7), security 1/3/4/5 + опции chunk-stream/chunk-mask/global-padding/authenticated-length, сессии TCP/UDP/XUDP/packet-addr, диспетч `aeris-connect::vmess` (TCP+TLS; резолв uuid — паритет gofrs v5.4.0 + UUIDv5(Nil)-фолбэк через aws-lc-rs SHA-1), **интероп PASS против реального Xray** (AEAD TCP/UDP, `vmess_interop.rs`) | P1 остаток: VMess+REALITY/XHTTP-композиция (фоллоу-ап API aeris-reality), NTP-время, прод-смок VMess-узлов (нет в подписке — D-36 фоллоу-ап); транспорты — P2 (§2) |
 | Trojan | ✅ | ✅ | ❌ | PROTO-02 (этап 6) |
 | Shadowsocks | ✅ | ✅ | ❌ | PROTO-02: SS/2022 (этап 6) |
 | Shadowsocks-2022 | ✅ | ✅ | ❌ | PROTO-02 |
@@ -167,7 +167,7 @@ P1→P2→P3 после аудита.
 | 3 | закрыт (чекпоинт) | нативный транспорт — PR #18/#19 (merge `a43d38e`/`f6ae423`): lifecycle-аудит, нагрузочные измерения, D-26-ревизия runtime |
 | 4 | закрыт (чекпоинт) | TLS-фундамент — PR #22 (merge `464fa91`): `aeris-tls` (rustls `=0.23.49` + aws-lc-rs, D-30), interop handshake 2/2; REALITY-криптоядро — PR #35 + прямые коммиты (`a716dff` и далее): живой HMAC-верификатор, интероп PASS; фингерпринты — фаза A (реестр) + фазы B/C (захваты 22–23.12, пул с весами, GREASE, матрица 7/7) |
 | 5 | закрыт (чекпоинт ROADMAP 23.12) | VLESS/Vision/XHTTP/XUDP — STATUS «Закрытие этапа 5»: 4 режима XHTTP × h1/h2(Chromium)/h3, интероп 10/10 профилей против реального Xray, REALITY/Vision/XUDP/`aeris-connect`/CLI; D-35 все задокументированные разрывы закрыты |
-| 6 | срез закрыт, остаток — P1 | WG/AWG — PR #38 (merge `08acdb2`): форк boringtun без `ring`, `aeris-wireguard`, обфускация AWG 2.0, прод-интероп PASS ×2 сервера, сквозной интероп; PROTO-02 (VMess/Trojan/SS/2022/Hysteria2/TUIC/AnyTLS) — очередь P1 (D-42); остаток WG/AWG (цепочки I1–I5, TX-флаги, паритет tools, WFP, интеграция) — P1 |
+| 6 | срез закрыт, остаток — P1 | WG/AWG — PR #38 (merge `08acdb2`): форк boringtun без `ring`, `aeris-wireguard`, обфускация AWG 2.0, прод-интероп PASS ×2 сервера, сквозной интероп; PROTO-02: **VMess срез A закрыт** (PR #43 — крейт `aeris-vmess` (оракул sing-vmess/mihomo) + диспетч `aeris-connect::vmess` + интероп PASS против реального Xray AEAD TCP/UDP + прод-смок 19/19), Trojan/SS/2022/Hysteria2/TUIC/AnyTLS — очередь P1 (D-42); остаток WG/AWG (цепочки I1–I5, TX-флаги, паритет tools, WFP, интеграция) — P1 |
 | 7 | срез закрыт, остаток — P3 | DNS п.1–19 — PR #38: `aeris-dns` (транспорты UDP/TCP/DoH/DoT/DoH-H2/DoQ/DoH-H3, stamps, кэш, политики, оркестратор, сниффер SNI/Host + QUIC, Fake-IP, CLI `resolve`); живые гейты PASS (матрикс, сквозной, DNSSEC, RFC 9001-векторы, quinn-proto интероп); остаток (system/dhcp/rcode, redir-host/normal, use-system-hosts/lan, цепочка DNSSEC до корня) — P3 (DNS-рантайм); живой гейт DoQ — фоллоу-ап F2 |
 | 8 | **закрыт** | PR #39–#42: движок правил + группы (оракули), rule-providers + MRS/zstd/PSL (оракули), GeoData + reload `aeris-reload` (оракул 78 векторов, прод-смок 19/19 + 4 БД); рантайм-применение — этап 11 (D-45) |
 

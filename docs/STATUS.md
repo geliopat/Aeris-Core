@@ -690,3 +690,65 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
      этап 9/11. Пример `pcapng_probe` оставлен как воспроизводимый
      диагностический инструмент (`cargo run -p aeris-dns --example
      pcapng_probe -- <файл>`).
+
+## Срез 2026-12-24 (P1 срез A: VMess — закрыт)
+
+- **aeris-vmess** (новый крейт, PROTO-02/этап 6, [D-42](DECISIONS.md)): полный
+  VMess-кодек — security 1/3/4/5 (legacy CFB+HMAC-MD5 с id-префиксом,
+  AEAD AES-128-GCM/ChaCha20-Poly1305/none), опции
+  chunk-stream/chunk-mask/global-padding/authenticated-length, KDF,
+  authID, cmdKey/alterId; сессии TCP(1)/UDP(2)/XUDP(3+кадры+globalID),
+  packet-addr (magic-адрес); `#![forbid(unsafe_code)]`, случайность
+  хендшейка инъектируется (`HandshakeMaterial`), прод — OS CSPRNG
+  (aws-lc-rs, D-30). Оракульная верификация (D-37) против эталона
+  sing-vmess/mihomo (бейзлайны `af0c8cd6`/`cb0b20e`): 36 векторов
+  batch1 + capture 20/20 (реальный Client↔Service через net.Pipe) +
+  примитивы + живой verify-rust 7/7 (`AERIS_VMESS_ORACLE_BIN`);
+  фикстуры закоммичены.
+- **aeris-connect::vmess** (диспетч): `VmessNodeSpec::from_proxy_json`
+  (fail-closed: сеть ≠ tcp, plaintext tls, reality-opts, неизвестные
+  cipher/packet-encoding); резолв uuid с паритетом gofrs/uuid v5.4.0
+  (версия бейзлайна Mihomo) — 17 оркульных векторов (канонический/
+  32-hex/braces/urn/короткие строки), кросс-чек с Xray `uuid.ParseString`;
+  UUIDv5(Nil)-фолбэк через aws-lc-rs SHA-1 (ноль новых узлов графа);
+  маппинг cipher→security (регистронезависимо, как mihomo
+  `strings.ToLower`), сахар packet-encoding (`packetaddr`/`packet`/
+  `xudp`), приоритет XUDP над packet-addr (паритет `NewVmess`);
+  `connect_vmess`/`connect_vmess_udp`/`connect_vmess_packet_addr`/
+  `connect_vmess_xudp` — TCP+TLS, зеркало `connect_node` (адрес цели
+  → резолв → транспорт → TLS → VMess-хендшейк). Гигиена секретов: uuid и
+  производные ключи не входят в диагностику ошибок (только пути полей).
+- **aeris-config**: shape-проверки vmess-полей (uuid/alterId/cipher/
+  булевы опции/packet-encoding) + тесты формы; значение-семантика —
+  на connect-слое (паритет vless-прецедента).
+- **Интероп PASS** против реального Xray v26.12.22 (`cb0b20e`): TCP+UDP
+  AEAD-эхо 2/2 (`crates/aeris-connect/tests/vmess_interop.rs`, профиль
+  4n `tools/run-xray-interop.ps1`). Xray удалил legacy VMess в v26.x —
+  legacy-паритет доказан орклом sing-vmess (реплеи + verify-rust
+  legacy-сценарий); Xray VMess-inbound не поддерживает XUDP-кадры/
+  packet-addr (Mux там — иной механизм) — эти сессии оракульно сверены
+  на уровне провода.
+- **Прод-смок (D-37)**: провайдеры 19/19 PASS против реального профиля
+  владельца (обновлённый aeris-config не сломал парсинг); результаты
+  вне репозитория. VMess-узлов в текущей подписке нет — прод-смок
+  VMess-пути — фоллоу-ап по D-36.
+- **Зависимости**: 7 новых узлов графа (aes/aes-gcm/ctr/ghash/md5/
+  polyval/sha2 — залоченные пины, лицензии сверены по манифестам,
+  секция «Учёт новых узлов графа — aeris-vmess» в DEPENDENCY-POLICY);
+  дискретные зависимости aeris-connect (aeris-vmess path,
+  tokio-rustls =0.26.6, aws-lc-rs =1.20.0) — нуль новых узлов;
+  D-30: `ring` отсутствует в runtime-дереве (`cargo tree -i ring`).
+- **Гейты**: тесты aeris-config 96 / aeris-connect 49 / aeris-vmess 64
+  (живой оркл) — PASS; clippy `--all-targets -D warnings`, fmt,
+  `cargo deny` (advisories/bans/licenses/sources), MSRV 1.89
+  `check --workspace --all-targets --locked`, `check_docs.py`, CLI
+  smoke — exit 0. D-29: дельты нет (mihomo `af0c8cd6`, xray
+  `cb0b20e` — закреплённые базлайны).
+- **Ограничения среза** (задокументированы, не блокеры): транспорты
+  ws/h2/grpc/mkcp/mekya/gun — дыра уровня Aeris у всех протоколов
+  (PARITY §2, очередь P2); VMess+REALITY/XHTTP-композиция — фоллоу-ап
+  API aeris-reality (долговременная сессия внутри closure exchange),
+  fail-closed `Unsupported`; NTP-время; серверная верификация
+  packet-addr против sing-vmess.
+- **Следующий шаг по D-42** — P1 срез B: Trojan.
+
