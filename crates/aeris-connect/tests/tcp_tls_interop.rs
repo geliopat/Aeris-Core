@@ -220,6 +220,7 @@ async fn connect_node_vless_over_tls_against_real_xray() {
         ws_opts: None,
         http_opts: None,
         grpc_opts: None,
+        h2_opts: None,
         alpn: None,
         target: TargetSpec {
             host: "127.0.0.1".to_owned(),
@@ -565,6 +566,7 @@ async fn connect_with_grease_client_hello_against_real_xray() {
         ws_opts: None,
         http_opts: None,
         grpc_opts: None,
+        h2_opts: None,
         alpn: None,
         target: TargetSpec {
             host: "127.0.0.1".to_owned(),

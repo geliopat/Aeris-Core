@@ -1,0 +1,32 @@
+[package]
+name = "aeris-h2"
+description = "HTTP/2 PUT-stream transport for Mihomo `network: h2` parity (PROTO-02, P2 slice J)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# HTTP/2 engine: local fork of hyperium/h2 0.4.21 (D-35 priority-field patch,
+# owner-approved 2026-12-22). Already in the lock graph via
+# aeris-xhttp-transport/aeris-gun - zero new external nodes (DEPENDENCY-POLICY).
+h2 = "=0.4.21"
+# Request/HeaderMap/Uri types for the PUT head. Already in the lock graph
+# via hyper (1.x line); same pin as aeris-gun. MIT OR Apache-2.0.
+http = "=1.6.0"
+# Byte buffer for DATA payloads (Bytes::from / extend). Already in the lock
+# graph via hyper/h2. MIT.
+bytes = "=1.12.2"
+# Async stream surface (AsyncRead/AsyncWrite traits) for the duplex stream.
+# Same pin/features baseline as aeris-gun/aeris-websocket (io-util).
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
+# CSPRNG for the per-stream random :authority pick (оркл `randv2.IntN` over
+# `h2-opts.host`; mihomo `transport/vmess/h2.go` @ af0c8cd6). D-30 backend:
+# aws-lc-rs is already in the lock graph via rustls/aeris-tls/aeris-websocket
+# - the direct dependency adds no new graph node (DEPENDENCY-POLICY).
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
+
+[dev-dependencies]
+# Async test runtime (the stream is driven through a tokio runtime in tests;
+# the h2 server fixture runs on real loopback TCP, gun_stream.rs precedent).
+tokio = { version = "=1.54.1", features = ["rt", "macros", "io-util", "time", "net"] }

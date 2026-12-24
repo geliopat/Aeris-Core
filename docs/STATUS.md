@@ -1818,6 +1818,94 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Харнесс**: профиль 4r `grpc_interop` в `run-xray-interop.ps1`
   (`--test-threads=1` — прецедент среза H).
 - **Следующий шаг по D-42** — P2 срез J: самостоятельный
-  `network: h2`, затем P2-K (KCP/mKCP), P3 → пост-аудит
+  `network: h2` (закрыт — см. секцию ниже), затем P2-K (KCP/mKCP),
+  P3 → пост-аудит [D-46](DECISIONS.md).
+
+## Срез 2026-12-24 (P2 срез J: самостоятельный `network: h2` — код + стенд закрыты)
+
+- **aeris-h2 (крейт, PROTO-02, P2 срез J, [D-42](DECISIONS.md))**:
+  самостоятельный h2-транспорт для паритета `network: h2` — mihomo-only
+  фича (Xray 26 отвергает `h2`/`h3`/`http` как удалённые; носители в
+  mihomo — только vless/vmess). Wire-контракт выведен по исходникам
+  оркл `transport/vmess/h2.go` @ `af0c8cd6` + форк `metacubex/http`
+  v0.1.8 (`3ffb994`): PUT-запрос; `:authority` — случайный элемент
+  `h2-opts.host` (пустой список → дефолт `www.example.com` — кривая
+  mihomo `Default()`); `:path` пустой → `/`; `:scheme` https; заголовки
+  `accept-encoding: identity` + `user-agent: Go-http-client/2.0`;
+  БЕЗ content-length (потоковое тело неизвестной длины —
+  `shouldSendReqContentLength`); ALPN хардкод `["h2"]` (нодный `alpn`
+  игнорируется); SNI = servername ?? хост узла. API: `H2Config`,
+  `h2_connect`, `H2Stream` (AsyncRead/Write), `pick_host`, `resolve_path`.
+  h2-движок — вендоренный форк `third_party/h2` =0.4.21 (D-35
+  priority-патч, owner-approved 2026-12-22); срез J форк НЕ менял.
+  **Отклонения от оркл (задокументированы, fail-closed)**: гейт
+  `:status == 200` (оркл статус не сверяет — прецедент GUN); реконнект-
+  ветка оркл мертва (форк никогда не ставит `Response.Close` в h2-
+  ответах) → один PUT-стрим на коннект; `tls: false` (h2c) отклонён
+  (прецедент vless/vmess: TLS обязателен); пустой список хостов
+  отклоняется крейтом (дефолт `www.example.com` — забота connect-слоя
+  `h2_config_vless_vmess`). 14 тестов (6 юнит + 8 интеграционных:
+  оракул-головa/эхо, дефолт `/`, гейт статуса, пустые хосты,
+  множественный `:authority`, крупная передача > окна 65535
+  (дисциплина `release_capacity`), частичные чтения, холостой read).
+- **aeris-connect**: `NodeNetwork::H2` + парсинг `"h2"` (vless/vmess;
+  trojan — отклонение, u mihomo h2-транспорта у trojan нет), `H2Opts` +
+  `parse_h2_opts` (`host` — список непустых строк, валидация
+  `validate_host_header`; `path` — `validate_request_target`-прецедент;
+  неизвестные ключи/типы — отказ), `h2_config_vless_vmess` (дефолт
+  `www.example.com`), ALPN `["h2"]` для vless/vmess, `TransportStream::H2`
+  (бокс — `large_enum_variant`), ветка `dial_transport`,
+  `ConnectError::H2`. Гейты: `reality+h2` — отклонение (рантайм-путь
+  REALITY не воткнут — прецедент ws/http/grpc); `tls: false` — отклонение
+  глобально.
+- **aeris-config**: `H2_STRING_FIELDS`/`H2_BLOCK_FIELDS` + `check_h2_opts`
+  (размещение — только vless/vmess; `host` — список непустых строк,
+  пустой список допустим → дефолт; `path` — строка) — 2 теста.
+- **Проверено (локально)**: `h2_interop.rs` — инлайн мок-сервер (TLS
+  rcgen + ALPN h2 + h2 + инкрементальный VLESS-разбор + эхо) 2/2
+  (полный путь `connect_node` vless+h2 + оракул-головa PUT-запроса;
+  гейт статуса 404 — fail-closed); Xray h2-сервера не имеет → мок +
+  оракул-векторы головы — прецедент среза H (plain-http). Гейты:
+  `cargo test` — aeris-connect 110/110 lib + 2/2 h2_interop,
+  aeris-h2 14/14, aeris-config зелёные, полный набор aeris-connect
+  (включая Xray-интероп) зелёный; `cargo clippy -D warnings` /
+  `cargo fmt --check` — чисто (aeris-h2/connect/config).
+- **Стенд-раунд (авто, 2026-12-24)**: серверная сторона — Xray v24.11.30
+  (`98a72b6`) — **последний релиз с h2-сервером транспорта** (удалён
+  апстримом `ae62a0fb` 2024-12-02; Xray 26 отвергает h2; mihomo h2
+  клиентский — его inbound vless/vmess поддерживает только ws/grpc/xhttp)
+  — официальный оркл по D-47/D-48, пин в `upstream/sources.json`; стенд
+  `/opt/aeris-interop/xray-h2/` (61109 vless+h2, 61114 vmess+h2; TLS LE
+  `mw.sweetyyoba.com`, системная верификация; UFW-правила добавлены;
+  lifecycle `h2-start.sh`/`h2-stop.sh`). Зонд `h2_remote_probe.rs`
+  (гейт `AERIS_H2_REMOTE`, по D-37 в историю не коммитится) — **4/4 PASS**
+  живым трафиком: vless+h2 → example.com:80 (HTTP 200, 931B, 1.27s);
+  vmess+h2 (YAML-профиль → aeris-config → спека) → example.com:80
+  (HTTP 200, 931B, 1.22s); vmess+h2 → 127.0.0.1:80 стенд-nginx (HTTP 301);
+  vmess+h2 UDP → 1.1.1.1:53 (DNS-ответ 61B, ID-эхо, 0.19s — UDP-
+  ассоциации через отдельные h2-соединения). Серверные доказательства
+  (access log): `accepted tcp:example.com:80` ×2, `tcp:127.0.0.1:80`,
+  `udp:1.1.1.1:53`. **VMess+H2 полностековый интероп подтверждён на
+  стенде** (ранее документированный разрыв закрыт).
+- **Браузерная реплика D-49 (2026-12-24)**: харнесс
+  `examples/h2_tunnel_proxy.rs` (по D-37 в историю не коммитится),
+  `127.0.0.1:21894`, vless+h2, `fingerprint=random` (прод-путь резолва
+  отпечатков); самотест curl: HTTP 200 (c2s=659B, s2c=5812B); владелец
+  подтвердил: «работает». 56 CONNECT (ipleak.net + CDN-поддомены +
+  фоновый шум браузера), отпечатки: chromium/shuffle=30, safari_26_3=20,
+  firefox=5; `ipv6.ipleak.net` — s2c=0B (известный паттерн среды: нет
+  IPv6-маршрута, не отказ туннеля); 1 транзиентный TLS-alert из 56
+  (`AlertReceived(UnexpectedMessage)` — класс WAN-флоу интероп-тестов;
+  браузер перекрыл ретраями). Сервер: `accepted tcp:*ipleak.net:443`.
+  Инстансы погашены после раунда (политика), UFW-правила сохранены до
+  релиза.
+- **Зависимости** (DEPENDENCY-POLICY): ноль новых внешних узлов графа
+  (дифф Cargo.lock: запись workspace-пакета `aeris-h2` + рёбра
+  `h2`/`http`/`bytes`/`tokio`/`aws-lc-rs` — все пины в графе до среза);
+  D-30: `ring` отсутствует в runtime-дереве; `#![forbid(unsafe_code)]`;
+  секреты не логируются. Provenance форка `metacubex/http` v0.1.8 =
+  `3ffb994` и оркла `XTLS/Xray-core` v24.11.30 = `98a72b6` — в
+  `upstream/sources.json`.
+- **Следующий шаг по D-42** — P2-K (KCP/mKCP), затем P3 → пост-аудит
   [D-46](DECISIONS.md).
 

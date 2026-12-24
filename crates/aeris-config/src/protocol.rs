@@ -253,6 +253,14 @@ const GRPC_INT_FIELDS: &[&str] = &[
     "max-streams",
 ];
 
+/// `HTTP2Options` plain-string fields (Mihomo `adapter/outbound/vmess.go` @
+/// `af0c8cd6`: `Path`; носители — vless/vmess, у trojan h2-транспорта нет).
+const H2_STRING_FIELDS: &[&str] = &["path"];
+
+/// `HTTP2Options` sequence fields (`Host []string` — кандидаты
+/// `:authority`; оркл выбирает случайный элемент на стрим).
+const H2_BLOCK_FIELDS: &[&str] = &["host"];
+
 /// Validates the protocol-specific fields of one `proxies[]` entry. `kind` is
 /// the already-checked `type` value. Called after the common shape checks
 /// (name/type/server/port/dialer-proxy) in `ConfigDocument::check`.
@@ -394,6 +402,16 @@ pub(super) fn check_proxy(p: &Map<String, Value>, kind: &str) -> Result<(), Erro
             return Err(shape("proxies[].grpc-opts"));
         }
         check_grpc_opts(value, "proxies[].grpc-opts")?;
+    }
+
+    if let Some(value) = p.get("h2-opts").filter(|v| !v.is_null()) {
+        // The reference carries `h2-opts` on vless/vmess only
+        // (`VlessOption`/`VmessOption`.HTTP2Opts): the trojan adapter has
+        // no h2 transport (its network dispatch is ws/grpc/tcp-default).
+        if !matches!(kind, "vless" | "vmess") {
+            return Err(shape("proxies[].h2-opts"));
+        }
+        check_h2_opts(value, "proxies[].h2-opts")?;
     }
 
     Ok(())
@@ -574,6 +592,31 @@ fn check_grpc_opts(value: &Value, prefix: &str) -> Result<(), Error> {
     }
     for field in GRPC_INT_FIELDS {
         optional_int_at(opts, field, prefix)?;
+    }
+    Ok(())
+}
+
+fn check_h2_opts(value: &Value, prefix: &str) -> Result<(), Error> {
+    let opts = mapping(value, prefix)?;
+    for key in opts.keys() {
+        let known =
+            H2_STRING_FIELDS.contains(&key.as_str()) || H2_BLOCK_FIELDS.contains(&key.as_str());
+        if !known {
+            return Err(shape(prefix));
+        }
+    }
+    for field in H2_STRING_FIELDS {
+        optional_string_at(opts, field, prefix)?;
+    }
+    // Candidate `:authority` values the reference picks from randomly per
+    // stream; an empty entry would produce an invalid `:authority`
+    // (fail-closed). An EMPTY list is valid: the Mihomo `Default()` quirk
+    // fills it with `www.example.com` (vless.go/vmess.go @ af0c8cd6) —
+    // the connect layer applies the same default.
+    if let Some(host) = opts.get("host").filter(|v| !v.is_null()) {
+        for item in sequence(host, &format!("{prefix}.host"))? {
+            nonempty(item, &format!("{prefix}.host[]"))?;
+        }
     }
     Ok(())
 }
@@ -1411,6 +1454,64 @@ mod tests {
         assert!(check(&proxy, "vless").is_ok());
         // Unknown key: typo'd field fails closed (reference ignores).
         let proxy = with(&base("vless"), "grpc-opts", json!({ "ping_interval": 60 }));
+        assert!(check(&proxy, "vless").is_err());
+    }
+
+    #[test]
+    fn h2_opts_schema_and_placement() {
+        let opts = json!({
+            "host": ["a.example", "b.example"],
+            "path": "/tunnel",
+        });
+        // The reference carries h2-opts on vless/vmess only (trojan has no
+        // h2 transport — `VlessOption`/`VmessOption`.HTTP2Opts).
+        for kind in ["vless", "vmess"] {
+            let proxy = with(&base(kind), "h2-opts", opts.clone());
+            assert!(check(&proxy, kind).is_ok(), "{kind}");
+        }
+        // Trojan: misplacement fails closed (h2-транспорт отсутствует).
+        assert!(check(&with(&base("trojan"), "h2-opts", opts.clone()), "trojan").is_err());
+        // Other protocol kinds: misplacement fails closed.
+        assert!(check(&with(&base("ss"), "h2-opts", opts.clone()), "ss").is_err());
+        assert!(check(&with(&base("socks5"), "h2-opts", opts), "socks5").is_err());
+        // Null block is not set; a non-mapping block fails.
+        assert!(check(&with(&base("vless"), "h2-opts", Value::Null), "vless").is_ok());
+        assert!(check(&with(&base("vless"), "h2-opts", json!("h2")), "vless").is_err());
+        // Minimal block: empty h2-opts is accepted (reference zero value;
+        // пустой host-список допустим — кривая mihomo `Default()`).
+        assert!(check(&with(&base("vless"), "h2-opts", json!({})), "vless").is_ok());
+        assert!(
+            check(
+                &with(&base("vless"), "h2-opts", json!({ "host": [] })),
+                "vless"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn h2_opts_field_types() {
+        // path: string only.
+        let proxy = with(&base("vless"), "h2-opts", json!({ "path": 42 }));
+        assert!(check(&proxy, "vless").is_err());
+        // host: sequence of strings (plain string fails — как у
+        // multi-value полей: референс типизирует срез).
+        let proxy = with(&base("vless"), "h2-opts", json!({ "host": "a.example" }));
+        assert!(check(&proxy, "vless").is_err());
+        // Пустая запись host: невалидный :authority — fail-closed.
+        let proxy = with(&base("vless"), "h2-opts", json!({ "host": [""] }));
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(&base("vless"), "h2-opts", json!({ "host": [42] }));
+        assert!(check(&proxy, "vless").is_err());
+        // Валидный список.
+        let proxy = with(
+            &base("vmess"),
+            "h2-opts",
+            json!({ "host": ["a.example", "b.example"], "path": "" }),
+        );
+        assert!(check(&proxy, "vmess").is_ok());
+        // Unknown key: опечатка отклоняется (референс игнорирует).
+        let proxy = with(&base("vless"), "h2-opts", json!({ "hosts": ["a.example"] }));
         assert!(check(&proxy, "vless").is_err());
     }
 }

@@ -57,6 +57,8 @@
 //! `poll_read`/`poll_write` (прецедент `h2_exchange_inline`: стрим не
 //! требует `'static`/`Send`).
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};

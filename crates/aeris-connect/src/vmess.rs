@@ -13,9 +13,10 @@
 //! срез H transports: **WebSocket** (`network: ws`, включая `v2ray-http-
 //! upgrade`) и **plain HTTP** (`network: http`, Mihomo `StreamHTTPConn`
 //! семантика), plus the P2 срез I transport: **GUN** (`network: grpc`,
-//! `aeris-gun`). Fail-closed on everything else:
+//! `aeris-gun`), plus the P2 срез J transport: **h2** (`network: h2`,
+//! `aeris-h2`). Fail-closed on everything else:
 //!
-//! * `network` other than `tcp`/`ws`/`http`/`grpc` (h2/mkcp/mekya/quic) —
+//! * `network` other than `tcp`/`ws`/`http`/`grpc`/`h2` (mkcp/mekya/quic) —
 //!   [`ConnectError::Unsupported`]; Mihomo transport parity is the P2 queue
 //!   (PARITY §8), the gap is Aeris-level and identical across protocols.
 //! * `tls: false` (plaintext) — [`ConnectError::Unsupported`], mirroring the
@@ -51,7 +52,7 @@ use std::sync::Arc;
 use aeris_transport::Transport;
 use rustls::ClientConfig;
 
-use crate::{ConnectError, GrpcOpts, HttpOpts, NodeNetwork, TargetSpec, WsOpts};
+use crate::{ConnectError, GrpcOpts, H2Opts, HttpOpts, NodeNetwork, TargetSpec, WsOpts};
 
 // ---------------------------------------------------------------------------
 // Session type aliases over the transport stream (P2 срез H)
@@ -126,6 +127,9 @@ pub struct VmessNodeSpec {
     /// `grpc-opts` (используется только при `network == Grpc`; при другом
     /// транспорте инертен — семантика mihomo).
     pub grpc_opts: Option<GrpcOpts>,
+    /// `h2-opts` (используется только при `network == H2`; при другом
+    /// транспорте инертен — семантика mihomo).
+    pub h2_opts: Option<H2Opts>,
     /// Нодный `alpn` (ALPN-матрица — [`crate::transport_alpn`]: vmess ws →
     /// хардкод `http/1.1`, нодный `alpn` игнорируется; http → нодный `alpn`;
     /// tcp → профиль вызывающей стороны без изменений).
@@ -175,9 +179,10 @@ impl VmessNodeSpec {
             .and_then(|p| u16::try_from(p).ok())
             .ok_or(ConnectError::InvalidField("proxies[].port"))?;
 
-        // Network: `tcp` (default), `ws`, `http` и `grpc` имеют проверенные
-        // connect-пути (P2 срез I добавил grpc); остальное отклоняется
-        // fail-closed (h2/quic/mkcp — очередь P2, PARITY §8).
+        // Network: `tcp` (default), `ws`, `http`, `grpc` и `h2` имеют
+        // проверенные connect-пути (P2 срез I добавил grpc, срез J — h2);
+        // остальное отклоняется fail-closed (quic/mkcp — очередь P2,
+        // PARITY §8).
         let network = match obj
             .get("network")
             .and_then(serde_json::Value::as_str)
@@ -187,6 +192,7 @@ impl VmessNodeSpec {
             "ws" => NodeNetwork::Ws,
             "http" => NodeNetwork::Http,
             "grpc" => NodeNetwork::Grpc,
+            "h2" => NodeNetwork::H2,
             _ => return Err(ConnectError::Unsupported("network")),
         };
 
@@ -260,12 +266,13 @@ impl VmessNodeSpec {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
 
-        // Transport option blocks (P2 срез H + I): разбираются fail-closed
-        // независимо от `network`; при несоответствующем транспорте блок
-        // инертен (семантика mihomo).
+        // Transport option blocks (P2 срез H + I + J): разбираются
+        // fail-closed независимо от `network`; при несоответствующем
+        // транспорте блок инертен (семантика mihomo).
         let ws_opts = crate::parse_ws_opts(obj)?;
         let http_opts = crate::parse_http_opts(obj)?;
         let grpc_opts = crate::parse_grpc_opts(obj)?;
+        let h2_opts = crate::parse_h2_opts(obj)?;
         let alpn = crate::optional_str_array(obj, "alpn", "proxies[].alpn")?;
 
         Ok(Self {
@@ -284,6 +291,7 @@ impl VmessNodeSpec {
             ws_opts,
             http_opts,
             grpc_opts,
+            h2_opts,
             alpn,
             target,
         })
@@ -467,6 +475,13 @@ async fn dial_stream(
         )),
         _ => None,
     };
+    // h2-параметры (оркл: :authority — случайный элемент h2-opts.host,
+    // дефолт www.example.com; SNI — servername ?? хост узла — общая
+    // семантика `server_name_for`).
+    let h2 = match spec.network {
+        NodeNetwork::H2 => Some(crate::h2_config_vless_vmess(spec.h2_opts.as_ref())),
+        _ => None,
+    };
     crate::dial_transport(
         transport,
         &spec.server,
@@ -478,6 +493,7 @@ async fn dial_stream(
             ws: ws_options.as_ref(),
             http,
             gun,
+            h2,
         },
     )
     .await
@@ -912,6 +928,99 @@ mod tests {
     }
 
     #[test]
+    fn h2_network_parses_with_opts() {
+        // P2 срез J: сеть h2 принимается; h2-opts разбираются fail-closed
+        // и инертны для чужого транспорта (семантика mihomo).
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "network": "h2",
+                "h2-opts": { "host": ["a.example", "b.example"], "path": "/tunnel" },
+                "ws-opts": { "path": "/ignored" }
+            })),
+            target(),
+        )
+        .expect("h2");
+        assert_eq!(spec.network, NodeNetwork::H2);
+        let opts = spec.h2_opts.expect("h2-opts");
+        assert_eq!(
+            opts.hosts,
+            vec!["a.example".to_owned(), "b.example".to_owned()]
+        );
+        assert_eq!(opts.path, "/tunnel");
+        // ws-opts при network=h2 разобраны, но инертны (mihomo).
+        assert!(spec.ws_opts.is_some());
+
+        // Пустой/отсутствующий h2-opts → дефолты (кривая mihomo
+        // `Default()`: hosts → www.example.com — в h2_config_vless_vmess).
+        let spec =
+            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "network": "h2" })), target())
+                .expect("h2 bare");
+        assert!(spec.h2_opts.is_none());
+        let config = crate::h2_config_vless_vmess(spec.h2_opts.as_ref());
+        assert_eq!(config.hosts, vec!["www.example.com".to_owned()]);
+        assert!(config.path.is_empty());
+        // Пустой список host — допустим (тот же дефолт).
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "network": "h2", "h2-opts": { "host": [] } })),
+            target(),
+        )
+        .expect("h2 empty hosts");
+        let config = crate::h2_config_vless_vmess(spec.h2_opts.as_ref());
+        assert_eq!(config.hosts, vec!["www.example.com".to_owned()]);
+    }
+
+    #[test]
+    fn h2_opts_fail_closed() {
+        // Пустая запись host: невалидный :authority — отклоняем на разборе
+        // (оркл упал бы в рантайме — строгее, прецедент http-opts.path).
+        let err = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "network": "h2", "h2-opts": { "host": [""] } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        // Путь без ведущего `/` — невалидный request-target.
+        let err = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "network": "h2", "h2-opts": { "path": "tunnel" } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        // Не-массив host.
+        let err = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "network": "h2", "h2-opts": { "host": "a.example" } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        // Не-строковая запись host.
+        let err = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "network": "h2", "h2-opts": { "host": [42] } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        // Неизвестный ключ.
+        let err = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "network": "h2", "h2-opts": { "hosts": ["a"] } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        // REALITY на VMess отклоняется безусловно (след VMess-диспетчера:
+        // `reality-opts (vmess)` — до транспортно-сетевого гейта).
+        let err = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "network": "h2",
+                "reality-opts": { "public-key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8" }
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::Unsupported(_)));
+    }
+
+    #[test]
     fn alpn_parsed_and_empty_array_is_present() {
         let spec =
             VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "alpn": ["h3", "h2"] })), target())
@@ -951,9 +1060,9 @@ mod tests {
             VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "uuid": "" })), target()),
             Err(ConnectError::InvalidField("proxies[].uuid"))
         ));
-        // Unsupported networks: P2 срез I подаёт tcp/ws/http/grpc; остальное
-        // (h2/gun/quic/mkcp — очередь P2) отклоняется fail-closed.
-        for net in ["h2", "gun", "quic", "mkcp"] {
+        // Unsupported networks: P2 срезы H/I/J подают tcp/ws/http/grpc/h2;
+        // остальное (gun/quic/mkcp — очередь P2) отклоняется fail-closed.
+        for net in ["gun", "quic", "mkcp"] {
             assert!(
                 matches!(
                     VmessNodeSpec::from_proxy_json(

@@ -95,6 +95,11 @@ aeris-websocket = { version = "=0.1.0", path = "../aeris-websocket" }
 # patch.crates-io, http/bytes/tokio) уже в графе workspace — ноль новых
 # внешних узлов (DEPENDENCY-POLICY).
 aeris-gun = { version = "=0.1.0", path = "../aeris-gun" }
+# H2 transport (P2 срез J): clean-room паритет mihomo `transport/vmess/h2.go`
+# @ af0c8cd6 (PUT-стрим + случайный :authority + оркл-заголовки). Зависимости
+# (h2/http/bytes/tokio/aws-lc-rs) уже в lock graph — единственный новый узел
+# графа — сам крейт (DEPENDENCY-POLICY).
+aeris-h2 = { version = "=0.1.0", path = "../aeris-h2" }
 # SHA-1 one-shot digest for the VMess UUIDv5 derivation fallback (the
 # sing-vmess client resolves non-canonical user ids via uuid.NewV5(Nil, id);
 # gofrs/uuid parity vectors committed in the module tests). D-30 backend:
@@ -122,6 +127,11 @@ aeris-config = { version = "=0.1.0", path = "../aeris-config" }
 # (aeris-tls is a regular dependency above — no separate dev pin needed).
 rcgen = "=0.14.12"
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+# H2 interop mock server (P2 срез J): h2-движок + типы заголовков уже в
+# lock graph через aeris-h2/aeris-gun (вендоренный форк h2 через
+# patch.crates-io) — ноль новых узлов графа (DEPENDENCY-POLICY).
+h2 = "=0.4.21"
+http = "=1.6.0"
 # REALITY interop: X25519 key derivation for the server fixture + base64url
 # encoding of the public key into the proxy JSON (same pins as aeris-reality).
 torajs-crypto = "=0.1.0"
