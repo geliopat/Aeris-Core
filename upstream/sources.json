@@ -409,5 +409,22 @@
     "license_metadata": "BSD-3-Clause",
     "license_status": "verified-reference-only",
     "verification": "Локальный checkout git 2026-12-24: HEAD 3ffb994bb87614dd9f1fc40e036613b04b4a8ffd = тег v0.1.8 (2026-09-30); LICENSE = Go BSD 3-clause (Go Authors + Google LLC non-endorsement); module github.com/metacubex/http (go.mod, go 1.20) — форк стандартного net/http; clean-room семантика только, код не переносится (AGENTS §2)"
+  },
+  {
+    "repository": "XTLS/Xray-core",
+    "ref": "v24.11.30",
+    "baseline": "98a72b6fb49bcc403c4cae1ff529b9def43e6ad8",
+    "interval_hours": 8760,
+    "purpose": "Серверный оркл h2-транспорта для стенд-верификации P2 среза J: ПОСЛЕДНИЙ релиз с h2-сервером (network: h2 → транспорт-пакет http: ServeHTTP — проверка host/path, 200 + двусторонний пайп тела, метод не проверяется; ALPN-дефолт [\"h2\", \"http/1.1\"]); h2-транспорт удалён апстримом ae62a0fb (2024-12-02, 'Transport: Remove HTTP'), Xray 26 отвергает h2; mihomo h2 клиентский (inbound vless/vmess — только ws/grpc/xhttp). D-47/D-48: тест mihomo-only протокола против официальной серверной реализации",
+    "role": "test-only oracle (h2 server, stand infra)",
+    "roadmap_stages": [3, 4, 5],
+    "applicability": "стенд-верификация h2-транспорта (носители vless/vmess): бинарник — тест-инфра стенда (вне графа продукта); замороженная старая версия (в актуальных релизах h2-сервера нет); код не переносится",
+    "observed_sha": "98a72b6fb49bcc403c4cae1ff529b9def43e6ad8",
+    "observed_on": "2026-12-24",
+    "researched_sha": null,
+    "approved_implementation_sha": null,
+    "license_metadata": "MPL-2.0",
+    "license_status": "verified-reference-only",
+    "verification": "Локальный checkout git 2026-12-24: тег v24.11.30 = 98a72b6f (2024-11-30), LICENSE = MPL-2.0; удаление h2 — ae62a0fb (2024-12-02), первый тег после удаления v1.250306.0 (git tag --contains); бинарник Xray-linux-64.zip v24.11.30 (SHA256 679d6ec1...9554, MD5 e2f8226a...b2 — сверены с релизным .dgst) развёрнут на стенде /opt/aeris-interop/xray-h2/ (порты 61109 vless+h2, 61114 vmess+h2); стенд-раунд 2026-12-24: зонд 4/4 + браузерная реплика D-49 (56 CONNECT на ipleak.net)"
   }
 ]
