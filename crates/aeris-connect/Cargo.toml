@@ -58,6 +58,27 @@ aeris-trojan = { version = "=0.1.0", path = "../aeris-trojan" }
 # (blake3, aes, aes-gcm, chacha20poly1305, cipher, aead) are already in
 # the workspace lock graph — no new dependency node (DEPENDENCY-POLICY).
 aeris-shadowsocks2022 = { version = "=0.1.0", path = "../aeris-shadowsocks2022" }
+# Hysteria2 node dispatch (PROTO-02, P1 slice D remainder): the proven
+# aeris-hysteria2 crate owns the full transport stack (QUIC quinn + TLS +
+# auth h3 + obfuscation + CC + TCP/UDP sessions — dual oracle Xray cb0b20e
+# + sing-quic/mihomo, stand v2.14.1). Dispatch wires node config + sessions
+# only; no new crypto surface — the crate's dependency graph (quinn, h3,
+# h3-quinn, blake2, salamander-style obfs primitives) is already locked via
+# the crate merge (PR #46), so the edge aeris-connect → aeris-hysteria2
+# adds zero new graph nodes (DEPENDENCY-POLICY).
+aeris-hysteria2 = { version = "=0.1.0", path = "../aeris-hysteria2" }
+# TUIC v5 node dispatch (PROTO-02, P1 slice E remainder): the proven
+# aeris-tuic crate owns the full transport stack (QUIC quinn + TLS +
+# TUIC v5 framing + sessions + heartbeat — oracle mihomo af0c8cd6 +
+# canonical server wind/Itsusinn de1ae6a4, stand v2.5.0). Dispatch wires
+# node config + sessions only; zero new graph nodes (crate merged PR #47).
+aeris-tuic = { version = "=0.1.0", path = "../aeris-tuic" }
+# AnyTLS node dispatch (PROTO-02, P1 slice F remainder): the proven
+# aeris-anytls crate owns the full transport stack (TCP+TLS rustls +
+# framing v1/v2 + sha256 auth + multiplexer + session pool + UoT UDP —
+# oracle mihomo af0c8cd6, reference stand anytls-go fd6167a). Dispatch
+# wires node config + sessions only; zero new graph nodes (PR #48).
+aeris-anytls = { version = "=0.1.0", path = "../aeris-anytls" }
 # TLS upgrade of the transport stream for the VMess dispatcher (same pin and
 # features as aeris-tls/aeris-vless/aeris-xhttp-transport; already in the
 # workspace lock graph — no new dependency node).
