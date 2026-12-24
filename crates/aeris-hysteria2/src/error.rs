@@ -31,6 +31,9 @@ pub enum ErrorKind {
     AuthFailed,
     /// Peer capability mismatch (e.g. datagrams not supported by the peer).
     Unsupported,
+    /// Invalid local configuration (e.g. obfuscation parameters: PSK too
+    /// short, gecko min/max sizes). Fail-closed at construction.
+    InvalidConfig,
     /// Connection or session closed locally or by the peer.
     Closed,
 }
@@ -49,6 +52,7 @@ impl ErrorKind {
             Self::DialFailed => "dial_failed",
             Self::AuthFailed => "auth_failed",
             Self::Unsupported => "unsupported",
+            Self::InvalidConfig => "invalid_config",
             Self::Closed => "closed",
         }
     }

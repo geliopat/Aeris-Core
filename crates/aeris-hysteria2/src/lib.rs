@@ -31,6 +31,8 @@
 //! * [`frame`] — TCP request/response + UDP message кодеки.
 //! * [`padding`] — генерация паддингов (диапазоны + charset референса).
 //! * [`frag`] — фрагментация/дефрагментация UDP-сообщений.
+//! * [`obfs`] — обфускация wire-уровня (salamander/gecko): конфиг
+//!   [`obfs::ObfsConfig`], обёртка UDP-сокета ниже QUIC.
 //! * [`connect`] — QUIC+TLS+auth: [`connect::connect`] → [`connect::Hysteria2Connection`].
 //! * [`tcp`] — TCP-туннель [`tcp::TcpSession`] над сырым QUIC-стримом.
 //! * [`udp`] — UDP-сессии [`udp::UdpSessionManager`] / [`udp::UdpSession`]
@@ -39,8 +41,9 @@
 //! # Фазы
 //!
 //! * **Фаза 1 (ядро/интероп)** — QUIC+TLS+auth+TCP+UDP с дефолтным CC quinn.
-//! * **Фаза 2 (паритет)** — brutal/bbr как `quinn::CongestionController`,
-//!   обфускация salamander/gecko как обёртка `AsyncUdpSocket`.
+//! * **Фаза 2a (обфускация)** — salamander/gecko как обёртка
+//!   [`obfs`] `AsyncUdpSocket` (реализовано).
+//! * **Фаза 2b (CC)** — brutal/bbr как `quinn::CongestionController`.
 
 #![forbid(unsafe_code)]
 
@@ -49,6 +52,7 @@ mod errmap;
 pub mod connect;
 pub mod frag;
 pub mod frame;
+pub mod obfs;
 pub mod padding;
 pub mod tcp;
 pub mod udp;
@@ -58,6 +62,7 @@ mod error;
 
 pub use connect::{AuthInfo, ConnectOptions, Hysteria2Connection, connect};
 pub use error::{Error, ErrorKind, Result};
+pub use obfs::ObfsConfig;
 pub use tcp::TcpSession;
 pub use udp::{UdpRecv, UdpSession, UdpSessionManager};
 

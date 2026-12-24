@@ -66,7 +66,10 @@ impl PaddingSpec {
 /// `bound` must be ≥ 1. Uses the smallest byte-width `k` with `2^k >= bound`,
 /// masks to `k` bits and rejects values `>= bound` (expected iterations < 2;
 /// unbiased — no modulo bias).
-fn uniform_below(bound: usize, rng: &mut dyn Rng) -> Result<usize> {
+///
+/// `pub(crate)`: переиспользуется gecko-обфускацией (число чанков, padLen —
+/// безотбрацовая выборка вместо модульной в референсе).
+pub(crate) fn uniform_below(bound: usize, rng: &mut dyn Rng) -> Result<usize> {
     debug_assert!(bound >= 1);
     if bound <= 1 {
         return Ok(0);

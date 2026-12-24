@@ -31,6 +31,11 @@
 //! CC selection after auth (reference L149-167) is phase-2 work (brutal/bbr
 //! as `quinn::CongestionController`); phase 1 keeps quinn's default CC —
 //! wire-compatible either way (the stand server reports cc-rx 0 = unlimited).
+//!
+//! Obfuscation (phase 2a): при включённом `ConnectOptions::obfs` эндпоинт
+//! конструируется поверх обёртки `AsyncUdpSocket` ([`crate::obfs`]) через
+//! `Endpoint::new_with_abstract_socket`; весь остальной поток (TLS, handshake,
+//! auth, сессии) не меняется.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -39,6 +44,7 @@ use std::time::Duration;
 use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
 
 use crate::errmap::map_conn_error;
+use crate::obfs::{ObfsConfig, ObfsSocket};
 use crate::padding::AUTH_PADDING;
 use crate::tcp::TcpSession;
 use crate::udp::UdpSessionManager;
@@ -74,11 +80,16 @@ pub struct ConnectOptions {
     pub dial_timeout: Duration,
     /// QUIC keep-alive interval (reference client default: 10s).
     pub keep_alive_interval: Duration,
+    /// Wire obfuscation (оффициальный конфиг `obfs.type`): по умолчанию
+    /// [`ObfsConfig::None`]. Password обфускации НЕ совпадает с password
+    /// аутентификации (оффициальный конфиг — отдельные поля).
+    pub obfs: ObfsConfig,
 }
 
 impl ConnectOptions {
     /// Options with reference-default timings (handshake/dial 10s,
-    /// keep-alive 10s) and `client_rx = 0` (server-side detection).
+    /// keep-alive 10s), `client_rx = 0` (server-side detection) and
+    /// [`ObfsConfig::None`].
     pub fn new(server_name: impl Into<String>, password: impl Into<String>) -> Self {
         Self {
             server_name: server_name.into(),
@@ -87,12 +98,21 @@ impl ConnectOptions {
             handshake_timeout: Duration::from_secs(10),
             dial_timeout: Duration::from_secs(10),
             keep_alive_interval: Duration::from_secs(10),
+            obfs: ObfsConfig::None,
         }
+    }
+
+    /// Builder: установить обфускацию (оффициальный `obfs.type`).
+    #[must_use]
+    pub fn with_obfs(mut self, obfs: ObfsConfig) -> Self {
+        self.obfs = obfs;
+        self
     }
 }
 
 /// Manual `Debug`: the password is a SECRET and must never reach logs
-/// (AGENTS §2) — redacted unconditionally.
+/// (AGENTS §2) — redacted unconditionally. [`ObfsConfig`]'s `Debug` redacts
+/// its own passwords.
 impl std::fmt::Debug for ConnectOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectOptions")
@@ -102,6 +122,7 @@ impl std::fmt::Debug for ConnectOptions {
             .field("handshake_timeout", &self.handshake_timeout)
             .field("dial_timeout", &self.dial_timeout)
             .field("keep_alive_interval", &self.keep_alive_interval)
+            .field("obfs", &self.obfs)
             .finish()
     }
 }
@@ -239,8 +260,44 @@ pub async fn connect(
         std::net::IpAddr::V4(_) => "0.0.0.0:0".parse().expect("static bind addr"),
         std::net::IpAddr::V6(_) => "[::]:0".parse().expect("static bind addr"),
     };
-    let mut endpoint = Endpoint::client(bind)
-        .map_err(|e| Error::with_context(ErrorKind::Io, "quic endpoint", e.to_string()))?;
+    let mut endpoint = match &opts.obfs {
+        ObfsConfig::None => Endpoint::client(bind)
+            .map_err(|e| Error::with_context(ErrorKind::Io, "quic endpoint", e.to_string()))?,
+        // Обфускация: наша обёртка `AsyncUdpSocket` ниже quinn (см. модуль
+        // `crate::obfs`). Сокет биндится по семейству адреса, как и путь без
+        // обфускации: dual-stack не нужен — семейство определяет server_addr.
+        // Валидация конфигурации (PSK/gecko-размеры) — fail-closed внутри
+        // `ObfsSocket::new`.
+        _ => {
+            let socket = std::net::UdpSocket::bind(bind).map_err(|e| {
+                Error::with_context(ErrorKind::Io, "obfs socket bind", e.to_string())
+            })?;
+            // tokio требует nonblocking до `from_std` (иначе ошибка);
+            // опция наследуется duplicate-дескриптором.
+            socket.set_nonblocking(true).map_err(|e| {
+                Error::with_context(ErrorKind::Io, "obfs socket nonblocking", e.to_string())
+            })?;
+            // Duplicate того же эндпоинта (WSADuplicateSocketW): сырая
+            // отправка минует реактор токio (контракт quinn: одно-попыточная
+            // `try_send` с WouldBlock от ядра напрямую).
+            let raw = socket.try_clone().map_err(|e| {
+                Error::with_context(ErrorKind::Io, "obfs socket clone", e.to_string())
+            })?;
+            let io = tokio::net::UdpSocket::from_std(socket).map_err(|e| {
+                Error::with_context(ErrorKind::Io, "obfs socket tokio", e.to_string())
+            })?;
+            let obfs_socket = Arc::new(ObfsSocket::new(io, raw, &opts.obfs)?);
+            Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                obfs_socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(|e| {
+                Error::with_context(ErrorKind::Io, "quic endpoint (obfs)", e.to_string())
+            })?
+        }
+    };
     endpoint.set_default_client_config(client_config);
 
     // --- QUIC handshake ---
@@ -411,9 +468,26 @@ mod tests {
         assert_eq!(opts.handshake_timeout, Duration::from_secs(10));
         assert_eq!(opts.dial_timeout, Duration::from_secs(10));
         assert_eq!(opts.keep_alive_interval, Duration::from_secs(10));
+        // Obfs по умолчанию выключен.
+        assert_eq!(opts.obfs, ObfsConfig::None);
         // Secret redaction: Debug never contains the password.
         let dbg = format!("{opts:?}");
         assert!(!dbg.contains("secret"), "password leaked into Debug: {dbg}");
         assert!(dbg.contains("sni.example"));
+    }
+
+    #[test]
+    fn with_obfs_builder_and_debug_redaction() {
+        // Builder устанавливает обфускацию.
+        let opts = ConnectOptions::new("sni.example", "auth-secret").with_obfs(ObfsConfig::Gecko {
+            password: "obfs-secret".into(),
+            min_packet_size: 0,
+            max_packet_size: 0,
+        });
+        assert!(matches!(opts.obfs, ObfsConfig::Gecko { .. }));
+        // Оба секрета редактируются.
+        let dbg = format!("{opts:?}");
+        assert!(!dbg.contains("auth-secret"), "auth password leaked: {dbg}");
+        assert!(!dbg.contains("obfs-secret"), "obfs password leaked: {dbg}");
     }
 }
