@@ -52,7 +52,7 @@
 | WebSocket | ✅ websocket | ✅ ws-opts | ✅ срез P2-H (PR #50, merge `04f43ca`): крейт `aeris-websocket` — RFC 6455 clean-room, побайтовый паритет хендшейка с Go 1.27.1, `MAX_FRAME_LEN` 16 MiB, duplex-стрим; интероп 5/5 против реального Xray + стенд-раунд + браузерная реплика | паритет закрыт |
 | HTTPUpgrade | ✅ httpupgrade | ✅ (v2ray-http-upgrade поверх WS) | ✅ срез P2-H (PR #50): флаг `v2ray-http-upgrade` в ws-opts; интероп против реального Xray (инбаунд читает `httpupgradeSettings`) | паритет закрыт |
 | HTTP (plain) | ❌ (удалён в Xray 26 → XHTTP stream-one) | ✅ http-opts | ✅ срез P2-H (PR #50): `plain_http.rs` — побайтовый паритет первого запроса с оркл `metacubex/http`; mock-сервер + оракл-векторы; trojan `network: http` → fail-closed отказ | паритет закрыт (решение владельца — вариант «а») |
-| gRPC (GUN) | ✅ grpc (Xray 26 — настоящий grpc-go: путь `/<serviceName>/Tun`, `Hunk{data=1}`; деприкейт-варнинг) | ✅ gun @ `af0c8cd6` (`ServiceNameToPath` = `"/" + name + "/Tun"` — путь совпал с Xray 26) | ✅ срез P2-I: крейт `aeris-gun` (вендоренный форк h2 =0.4.21, ноль новых узлов графа); интероп 5/5 против реального Xray + стенд 3/3; разрывы: рантайм-PING (паритет конфигурации), рантайм-пулинг (отложен), h2c/no-grpc-header (отклонены/вне скоупа) | паритет закрыт |
+| gRPC (GUN) | ✅ grpc (Xray 26 — настоящий grpc-go: путь `/<serviceName>/Tun`, `Hunk{data=1}`; деприкейт-варнинг) | ✅ gun @ `af0c8cd6` (`ServiceNameToPath` = `"/" + name + "/Tun"` — путь совпал с Xray 26) | ✅ срез P2-I: крейт `aeris-gun` (вендоренный форк h2 =0.4.21, ноль новых узлов графа); интероп 5/5 против реального Xray + стенд 3/3 + браузерная реплика 3/3 (владелец); разрывы: рантайм-PING (паритет конфигурации), рантайм-пулинг (отложен), h2c/no-grpc-header (отклонены/вне скоупа) | паритет закрыт |
 | HTTP/2 (h2-транспорт) | ✅ | ✅ h2-opts | 🟡 (как транспорт XHTTP ✅; как самостоятельный транспорт VLESS ❌) | паритет: `network: h2` вне XHTTP |
 | KCP / mKCP | ✅ kcp | ✅ mkcp/kcptun | ❌ | паритет (низкий приоритет — DPI-чувствительный транспорт) |
 | QUIC/HTTP-3 (самостоят.) | ✅ quic | ✅ (через транспорты) | 🟡 (h3 как транспорт XHTTP ✅; самостоятельный QUIC-транспорт VLESS ❌) | паритет |
@@ -165,7 +165,8 @@ STATUS); решение владельца 2026-12-24: ретрай с друг�
 срез H: WebSocket, HTTPUpgrade, plain `network: http` (PR #50 — крейт
 `aeris-websocket`, интероп против реального Xray + стенд + браузерная
 реплика); срез I: gRPC/GUN (крейт `aeris-gun`, интероп 5/5 против
-реального Xray + стенд 3/3; разрывы — рантайм-PING/пулинг, h2c);
+реального Xray + стенд 3/3 + браузерная реплика 3/3; разрывы —
+рантайм-PING/пулинг, h2c);
 остаток: самостоятельный `network: h2` (P2-J), затем KCP/mKCP
 (P2-K, низкий приоритет).
 
