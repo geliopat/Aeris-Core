@@ -96,6 +96,8 @@ dependencies = [
  "hyper",
  "quinn",
  "rustls",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

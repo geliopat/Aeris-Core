@@ -38,3 +38,7 @@ base64 = "=0.23.1"
 # dev-deps aeris-shadowsocks2022 — прецедент среза C; в прод-зависимости
 # фичи не добавляются).
 tokio = { version = "=1.54.1", features = ["macros"] }
+# Оркл-фикстуры (тесты реплея кодеров): те же залоченные пины, что и
+# aeris-shadowsocks2022 / aeris-trojan (уже в workspace-локе, новых узлов нет).
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
