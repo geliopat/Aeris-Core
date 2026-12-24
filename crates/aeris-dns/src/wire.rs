@@ -49,6 +49,10 @@ pub struct DnsResponse {
     pub id: u16,
     /// RCODE (0 = NOERROR).
     pub rcode: u8,
+    /// TC bit (RFC 1035 §4.1.1): the response was truncated and the
+    /// client MUST retry over TCP (mihomo `dns/client.go` parity: the
+    /// UDP schema retries on TC=1).
+    pub truncated: bool,
     /// Answer-section records.
     pub answers: Vec<Record>,
 }
@@ -108,6 +112,43 @@ pub fn encode_query_do(id: u16, name: &str, qtype: Qtype) -> Result<Vec<u8>, Dns
 /// Encode a DNS query message (RFC 1035, one question, no EDNS).
 pub fn encode_query(id: u16, name: &str, qtype: Qtype) -> Result<Vec<u8>, DnsWireError> {
     encode_query_inner(id, name, qtype, None)
+}
+
+/// Plain-DNS query parity with the reference stack: miekg/dns
+/// `D.Client{UDPSize: 4096}` (mihomo `dns/client.go`) advertises an
+/// EDNS0 OPT record with a 4096-byte UDP payload so large answers
+/// (DNSSEC, TXT bundles) fit in one datagram instead of forcing the
+/// TC=1 → TCP retry path. No DO bit, no options.
+pub fn encode_query_plain(id: u16, name: &str, qtype: Qtype) -> Result<Vec<u8>, DnsWireError> {
+    let mut out = encode_query_inner(id, name, qtype, None)?;
+    out[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT = 1
+    // OPT pseudo-record: root name, type 41, CLASS = requested UDP
+    // payload size, TTL = 0 (no flags), RDLEN = 0.
+    out.push(0); // root name
+    out.extend_from_slice(&41u16.to_be_bytes()); // OPT type
+    out.extend_from_slice(&4096u16.to_be_bytes()); // CLASS = payload size
+    out.extend_from_slice(&0u32.to_be_bytes()); // TTL (no EDNS flags)
+    out.extend_from_slice(&0u16.to_be_bytes()); // RDLEN
+    Ok(out)
+}
+
+/// Synthesize the response for an `rcode://` endpoint (mihomo
+/// `dns/rcode.go` parity): echo the query message with QR set and the
+/// requested RCODE in the flags low nibble; question and any additional
+/// section (e.g. the EDNS0 OPT of a plain query) pass through
+/// unchanged, answer/authority counts stay as sent. Pure function —
+/// no network involved.
+pub fn encode_rcode_response(query: &[u8], rcode: u8) -> Result<Vec<u8>, DnsWireError> {
+    if query.len() < 12 {
+        return Err(DnsWireError::ShortHeader(query.len()));
+    }
+    if rcode > 0x0F {
+        return Err(DnsWireError::MalformedRecord);
+    }
+    let mut out = query.to_vec();
+    out[2] |= 0x80; // QR = response
+    out[3] = rcode; // AA/TC clear, RCODE = requested
+    Ok(out)
 }
 
 /// Encode a query with an EDNS Client Subnet option (RFC 7871 §6,
@@ -239,6 +280,10 @@ pub fn parse_response(msg: &[u8]) -> Result<DnsResponse, DnsWireError> {
     }
     let id = u16::from_be_bytes([msg[0], msg[1]]);
     let rcode = msg[3] & 0x0F;
+    // TC bit lives in the flags low byte (msg[2]), bit 0x02 (RFC 1035
+    // §4.1.1). Surfed so the orchestrator can retry truncated UDP
+    // answers over TCP (mihomo client.go parity).
+    let truncated = msg[2] & 0x02 != 0;
     let ancount = u16::from_be_bytes([msg[6], msg[7]]);
 
     // Skip the question section.
@@ -302,7 +347,12 @@ pub fn parse_response(msg: &[u8]) -> Result<DnsResponse, DnsWireError> {
         pos += rdlen;
     }
 
-    Ok(DnsResponse { id, rcode, answers })
+    Ok(DnsResponse {
+        id,
+        rcode,
+        truncated,
+        answers,
+    })
 }
 
 /// Convenience: first A record as an IPv4 address.
@@ -452,5 +502,71 @@ mod tests {
         let parsed = parse_response(&resp).expect("parse question echo");
         assert_eq!(parsed.id, 0x4242);
         assert!(parsed.answers.is_empty());
+    }
+
+    #[test]
+    fn plain_query_carries_edns0_4096() {
+        // Parity with miekg UDPSize 4096 (mihomo dns/client.go).
+        let q = encode_query_plain(0x9999, "www.example.com", Qtype::A).expect("encode");
+        assert_eq!(u16::from_be_bytes([q[10], q[11]]), 1); // ARCOUNT = 1
+        // OPT pseudo-record tail (11 bytes): root, type 41, class 4096,
+        // ttl 0, rdlen 0.
+        let tail = &q[q.len() - 11..];
+        assert_eq!(tail[0], 0); // root name
+        assert_eq!(u16::from_be_bytes([tail[1], tail[2]]), 41); // OPT type
+        assert_eq!(u16::from_be_bytes([tail[3], tail[4]]), 4096); // payload size
+        assert_eq!(u32::from_be_bytes([tail[5], tail[6], tail[7], tail[8]]), 0); // no flags
+        assert_eq!(u16::from_be_bytes([tail[9], tail[10]]), 0); // RDLEN
+        // Question section untouched vs encode_query (ARCOUNT differs
+        // by design: the plain query carries the OPT record; plain ends
+        // exactly at the question end, so the slice bounds align).
+        let plain = encode_query(0x9999, "www.example.com", Qtype::A).expect("plain");
+        assert_eq!(&q[..10], &plain[..10]);
+        assert_eq!(&q[12..plain.len()], &plain[12..]);
+    }
+
+    #[test]
+    fn tc_bit_surfaced_on_parse() {
+        let mut m = build_response();
+        m[2] |= 0x02; // TC = 1
+        let resp = parse_response(&m).expect("parse");
+        assert!(resp.truncated);
+        // Baseline fixture has TC clear.
+        assert!(!parse_response(&build_response()).expect("parse").truncated);
+    }
+
+    #[test]
+    fn rcode_response_synthesis_all_values() {
+        // mihomo dns/rcode.go parity: six supported values.
+        let cases: [(&str, u8); 6] = [
+            ("success", 0),
+            ("format_error", 1),
+            ("server_failure", 2),
+            ("name_error", 3),
+            ("not_implemented", 4),
+            ("refused", 5),
+        ];
+        let q = encode_query_plain(0x7777, "www.example.com", Qtype::A).expect("encode");
+        for (_, code) in cases {
+            let synth = encode_rcode_response(&q, code).expect("synth");
+            let parsed = parse_response(&synth).expect("parse synth");
+            assert_eq!(parsed.rcode, code);
+            assert!(parsed.answers.is_empty());
+            assert_eq!(parsed.id, 0x7777);
+            // QR set, question echoed (name survives round-trip).
+            assert!(synth[2] & 0x80 != 0);
+        }
+    }
+
+    #[test]
+    fn rcode_response_fail_closed() {
+        let q = encode_query(0x1111, "x.example", Qtype::A).expect("encode");
+        // Short input rejected.
+        assert!(matches!(
+            encode_rcode_response(&[0u8; 8], 0),
+            Err(DnsWireError::ShortHeader(_))
+        ));
+        // RCODE above the 4-bit field rejected.
+        assert!(encode_rcode_response(&q, 16).is_err());
     }
 }

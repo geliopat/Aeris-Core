@@ -24,17 +24,35 @@ pub struct ResolverEndpoint {
     pub group: Option<String>,
 }
 
-/// Endpoint transport kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Endpoint transport kind. Mirrors the mihomo `parseNameServer` scheme
+/// set (pinned `af0c8cd6`); `ts/tailscale` and `et/easytier` are out of
+/// the Aeris parity contract (PARITY §DNS row) and fail closed at parse.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EndpointKind {
-    /// `https://` — DNS-over-HTTPS (RFC 8484).
+    /// `https://` — DNS-over-HTTPS (RFC 8484 over TLS).
     Doh,
+    /// `http://` — DNS-over-HTTPS over plaintext HTTP/1.1 (mihomo
+    /// keeps the scheme in the DoH client address; port 80 default).
+    DohPlain,
     /// `tls://` or `dot://` — DNS-over-TLS (RFC 7858).
     Dot,
-    /// `quic://` — DNS-over-QUIC (stage 7 DoQ transport pending).
+    /// `quic://` — DNS-over-QUIC (RFC 9250).
     Doq,
-    /// Bare IP — plain DNS (UDP/TCP 53).
+    /// Bare IP or `udp://` — plain DNS (UDP 53, TC=1 retries over TCP;
+    /// mihomo `dns/client.go` semantics).
     Plain,
+    /// `tcp://` — plain DNS over TCP 53 only (no UDP fallback).
+    Tcp,
+    /// `system` / `system://` — OS-configured resolvers
+    /// (Windows: GetAdaptersAddresses chain).
+    System,
+    /// `dhcp://<iface>` — resolvers learned via DHCPv4 option 6 on the
+    /// named interface. Legacy `dhcp://system` maps to [`EndpointKind::System`]
+    /// (mihomo compatibility alias).
+    Dhcp(String),
+    /// `rcode://<name>` — synthetic answer with the requested RCODE
+    /// (six values, mihomo `dns/rcode.go` parity).
+    Rcode(u8),
 }
 
 /// Policy parsing errors (typed, no secrets).
@@ -46,9 +64,20 @@ pub enum PolicyError {
     /// A nameserver-policy domain pattern is malformed.
     #[error("dns policy: bad domain pattern '{0}'")]
     BadDomainPattern(String),
+    /// `dns.enhanced-mode` outside the reference enum set.
+    #[error("dns policy: bad enhanced-mode '{0}'")]
+    BadEnhancedMode(String),
+    /// `dns.fake-ip-range` is not a valid IPv4 prefix (mihomo requires
+    /// an IPv4 prefix when fake-ip mode is active).
+    #[error("dns policy: bad fake-ip-range '{0}'")]
+    BadFakeIpRange(String),
 }
 
-/// Parse one Mihomo-style DNS endpoint string.
+/// Parse one Mihomo-style DNS endpoint string. Scheme set mirrors
+/// mihomo `config.parseNameServer` (pinned `af0c8cd6`): bare IP gets
+/// the implicit `udp://` prefix (`parsePureDNSServer`); `dhcp://` takes
+/// the raw suffix (the reference notes some notations cannot survive
+/// `url.Parse`); `dhcp://system` is the legacy system alias.
 pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
     let raw = raw.trim();
     // Strip the `#Группа` routing suffix.
@@ -56,13 +85,32 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
         Some((b, g)) if !g.trim().is_empty() => (b.trim(), Some(g.trim().to_owned())),
         _ => (raw, None),
     };
+    // Bare `system` (parsePureDNSServer maps it to `system://`).
+    if base == "system" || base == "system://" {
+        return Ok(ResolverEndpoint {
+            kind: EndpointKind::System,
+            host: String::new(),
+            port: None,
+            group,
+        });
+    }
     if let Some(rest) = base.strip_prefix("https://") {
         let (hostport, _) = rest.split_once('/').unwrap_or((rest, ""));
         let (host, port) = split_hostport(hostport);
         return Ok(ResolverEndpoint {
             kind: EndpointKind::Doh,
             host,
-            port,
+            port: Some(port.unwrap_or(443)),
+            group,
+        });
+    }
+    if let Some(rest) = base.strip_prefix("http://") {
+        let (hostport, _) = rest.split_once('/').unwrap_or((rest, ""));
+        let (host, port) = split_hostport(hostport);
+        return Ok(ResolverEndpoint {
+            kind: EndpointKind::DohPlain,
+            host,
+            port: Some(port.unwrap_or(80)),
             group,
         });
     }
@@ -89,19 +137,116 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             group,
         });
     }
-    // Bare IP → plain DNS.
+    if let Some(rest) = base.strip_prefix("udp://") {
+        let (hostport, _) = rest.split_once('/').unwrap_or((rest, ""));
+        let (host, port) = split_hostport(hostport);
+        // Parity deviation (documented): the reference resolves named
+        // udp:// hosts through its internal dialer chain; Aeris fails
+        // closed to IP literals only (owner prod uses literals).
+        // Bracketed IPv6 literals are stored unbracketed (std parses
+        // them without brackets; the reference re-adds them at dial).
+        let host = strip_brackets(&host);
+        if host.parse::<IpAddr>().is_err() {
+            return Err(PolicyError::BadEndpoint(raw.to_owned()));
+        }
+        return Ok(ResolverEndpoint {
+            kind: EndpointKind::Plain,
+            host,
+            port: Some(port.unwrap_or(53)),
+            group,
+        });
+    }
+    if let Some(rest) = base.strip_prefix("tcp://") {
+        let (hostport, _) = rest.split_once('/').unwrap_or((rest, ""));
+        let (host, port) = split_hostport(hostport);
+        let host = strip_brackets(&host);
+        if host.parse::<IpAddr>().is_err() {
+            return Err(PolicyError::BadEndpoint(raw.to_owned()));
+        }
+        return Ok(ResolverEndpoint {
+            kind: EndpointKind::Tcp,
+            host,
+            port: Some(port.unwrap_or(53)),
+            group,
+        });
+    }
+    if let Some(rest) = base.strip_prefix("dhcp://") {
+        // mihomo takes the raw suffix, not the parsed URL host.
+        let iface = rest.trim();
+        if iface == "system" {
+            // Legacy compatibility alias (`dhcp://system` == system).
+            return Ok(ResolverEndpoint {
+                kind: EndpointKind::System,
+                host: String::new(),
+                port: None,
+                group,
+            });
+        }
+        if iface.is_empty() {
+            return Err(PolicyError::BadEndpoint(raw.to_owned()));
+        }
+        return Ok(ResolverEndpoint {
+            kind: EndpointKind::Dhcp(iface.to_owned()),
+            host: String::new(),
+            port: None,
+            group,
+        });
+    }
+    if let Some(rest) = base.strip_prefix("rcode://") {
+        let code = match rest.trim() {
+            "success" => 0,
+            "format_error" => 1,
+            "server_failure" => 2,
+            "name_error" => 3,
+            "not_implemented" => 4,
+            "refused" => 5,
+            _ => return Err(PolicyError::BadEndpoint(raw.to_owned())),
+        };
+        return Ok(ResolverEndpoint {
+            kind: EndpointKind::Rcode(code),
+            host: String::new(),
+            port: None,
+            group,
+        });
+    }
+    // ts/tailscale, et/easytier: outside the Aeris parity contract —
+    // fail closed rather than silently mis-resolve.
+    // Bare IP → plain DNS (implicit udp://, port 53).
     if base.parse::<IpAddr>().is_ok() {
         return Ok(ResolverEndpoint {
             kind: EndpointKind::Plain,
             host: base.to_owned(),
-            port: None,
+            port: Some(53),
             group,
         });
     }
     Err(PolicyError::BadEndpoint(raw.to_owned()))
 }
 
+/// Strip brackets from an IPv6 literal (`[::1]` → `::1`); other hosts
+/// pass through unchanged.
+fn strip_brackets(host: &str) -> String {
+    if host.starts_with('[') && host.ends_with(']') {
+        host[1..host.len() - 1].to_owned()
+    } else {
+        host.to_owned()
+    }
+}
+
+/// Split `host[:port]`, honouring bracketed IPv6 literals (`[::1]:53`).
 fn split_hostport(s: &str) -> (String, Option<u16>) {
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some((inner, tail)) = rest.split_once(']')
+    {
+        // Bracketed literal wins; a bracket followed by something other
+        // than `:port` (or an unparseable port) keeps the bare literal.
+        if let Some(port) = tail.strip_prefix(':')
+            && let Ok(p) = port.parse::<u16>()
+        {
+            return (format!("[{inner}]"), Some(p));
+        }
+        return (format!("[{inner}]"), None);
+    }
     match s.rsplit_once(':') {
         Some((h, p)) => match p.parse::<u16>() {
             Ok(port) => (h.to_owned(), Some(port)),
@@ -135,7 +280,7 @@ pub struct PolicyRule {
 }
 
 /// Full DNS policy over the three layers.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DnsPolicy {
     /// Layer 2: primary resolvers (proxy DNS).
     pub nameserver: Vec<ResolverEndpoint>,
@@ -153,10 +298,93 @@ pub struct DnsPolicy {
     pub fallback_filter: FallbackFilter,
     /// respect-rules flag (stage 8 routing integration).
     pub respect_rules: bool,
+    /// enhanced-mode (reference default redir-host).
+    pub enhanced_mode: DnsMode,
+    /// fake-ip-range (empty = reference default 198.18.0.1/16).
+    pub fake_ip_range: String,
+    /// fake-ip-filter entries.
+    pub fake_ip_filter: Vec<String>,
+    /// fake-ip-ttl seconds (minimum 1 enforced).
+    pub fake_ip_ttl: u32,
+    /// use-hosts gate (config hosts layer).
+    pub use_hosts: bool,
+    /// use-system-hosts gate (OS hosts file layer).
+    pub use_system_hosts: bool,
+}
+
+impl Default for DnsPolicy {
+    fn default() -> Self {
+        Self {
+            nameserver: Vec::new(),
+            fallback: Vec::new(),
+            bootstrap: Vec::new(),
+            direct_nameserver: Vec::new(),
+            hosts: HashMap::new(),
+            policy_rules: Vec::new(),
+            fallback_filter: FallbackFilter::default(),
+            respect_rules: false,
+            enhanced_mode: DnsMode::default(),
+            fake_ip_range: String::new(),
+            fake_ip_filter: Vec::new(),
+            fake_ip_ttl: 1,
+            use_hosts: true,
+            use_system_hosts: true,
+        }
+    }
+}
+
+/// Reference default fake-ip range (mihomo `FakeIPRange` default).
+pub const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
+
+/// Mihomo dedups identical nameserver entries (`slices.ContainsFunc`
+/// on `NameServer.Equal`); Aeris equivalence key: (kind, host, port,
+/// group). First occurrence wins, order preserved.
+fn dedup_endpoints(list: Vec<ResolverEndpoint>) -> Vec<ResolverEndpoint> {
+    let mut out: Vec<ResolverEndpoint> = Vec::with_capacity(list.len());
+    for ep in list {
+        let dup = out.iter().any(|o| {
+            o.kind == ep.kind && o.host == ep.host && o.port == ep.port && o.group == ep.group
+        });
+        if !dup {
+            out.push(ep);
+        }
+    }
+    out
+}
+
+/// `dns.enhanced-mode` typed mode (mihomo `constant.DNSMode` parity;
+/// `UnmarshalText` lowercases before mapping).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DnsMode {
+    /// `normal` — resolution only, no fake-ip front, no mapping.
+    Normal,
+    /// `fake-ip` — synthetic fake-IP answers for unfiltered names.
+    FakeIp,
+    /// `redir-host` (reference default) — real resolution; the fake-IP
+    /// ↔ real-IP mapping is applied at connection-metadata level
+    /// (tunnel wiring, stage 11), not inside this crate.
+    #[default]
+    RedirHost,
+}
+
+impl DnsMode {
+    /// Parse the reference enum set case-insensitively (mihomo
+    /// `DNSMode.UnmarshalText`). Fail-closed on anything else.
+    pub fn parse(s: &str) -> Result<Self, PolicyError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "normal" => Ok(DnsMode::Normal),
+            "fake-ip" => Ok(DnsMode::FakeIp),
+            "redir-host" => Ok(DnsMode::RedirHost),
+            other => Err(PolicyError::BadEnhancedMode(other.to_owned())),
+        }
+    }
 }
 
 /// Raw Mihomo-style dns config input for [`DnsPolicy::from_config`].
-#[derive(Clone, Debug, Default)]
+/// Defaults mirror the reference (`config.go` DNS defaults): use-hosts
+/// and use-system-hosts on, enhanced-mode redir-host, fake-ip-range
+/// 198.18.0.1/16, fake-ip-ttl 1s (minimum enforced at parse).
+#[derive(Clone, Debug)]
 pub struct RawDnsConfig {
     /// `nameserver` entries.
     pub nameserver: Vec<String>,
@@ -174,6 +402,39 @@ pub struct RawDnsConfig {
     pub fallback_filter: FallbackFilter,
     /// `respect-rules`.
     pub respect_rules: bool,
+    /// `enhanced-mode` (empty string = reference default redir-host).
+    pub enhanced_mode: String,
+    /// `fake-ip-range` (empty string = reference default 198.18.0.1/16).
+    pub fake_ip_range: String,
+    /// `fake-ip-filter` entries (reference default: empty).
+    pub fake_ip_filter: Vec<String>,
+    /// `fake-ip-ttl` seconds for synthetic answers (reference minimum 1).
+    pub fake_ip_ttl: u32,
+    /// `use-hosts` gate for the config hosts layer.
+    pub use_hosts: bool,
+    /// `use-system-hosts` gate for the OS hosts file layer.
+    pub use_system_hosts: bool,
+}
+
+impl Default for RawDnsConfig {
+    fn default() -> Self {
+        Self {
+            nameserver: Vec::new(),
+            fallback: Vec::new(),
+            default_nameserver: Vec::new(),
+            direct_nameserver: Vec::new(),
+            hosts: HashMap::new(),
+            policy_pairs: Vec::new(),
+            fallback_filter: FallbackFilter::default(),
+            respect_rules: false,
+            enhanced_mode: String::new(),
+            fake_ip_range: String::new(),
+            fake_ip_filter: Vec::new(),
+            fake_ip_ttl: 1,
+            use_hosts: true,
+            use_system_hosts: true,
+        }
+    }
 }
 
 impl DnsPolicy {
@@ -213,15 +474,39 @@ impl DnsPolicy {
                 endpoints: eps,
             });
         }
+        // enhanced-mode: empty = reference default (redir-host);
+        // otherwise the reference enum set, case-insensitive.
+        let enhanced_mode = if raw.enhanced_mode.trim().is_empty() {
+            DnsMode::default()
+        } else {
+            DnsMode::parse(&raw.enhanced_mode)?
+        };
+        // fake-ip-range: empty = reference default; otherwise a valid
+        // IPv4 prefix (mihomo rejects non-IPv4 prefixes at config load).
+        let fake_ip_range = if raw.fake_ip_range.trim().is_empty() {
+            DEFAULT_FAKE_IP_RANGE.to_owned()
+        } else {
+            crate::fakeip::parse_range(raw.fake_ip_range.trim())
+                .map_err(|_| PolicyError::BadFakeIpRange(raw.fake_ip_range.clone()))?;
+            raw.fake_ip_range.trim().to_owned()
+        };
+        // fake-ip-ttl: reference clamps values below 1 up to 1.
+        let fake_ip_ttl = raw.fake_ip_ttl.max(1);
         Ok(Self {
-            nameserver: nameserver_vec,
-            fallback: fallback_vec,
+            nameserver: dedup_endpoints(nameserver_vec),
+            fallback: dedup_endpoints(fallback_vec),
             bootstrap: raw.default_nameserver.clone(),
-            direct_nameserver: direct_vec,
+            direct_nameserver: dedup_endpoints(direct_vec),
             hosts: raw.hosts.clone(),
             policy_rules: rules,
             fallback_filter: raw.fallback_filter.clone(),
             respect_rules: raw.respect_rules,
+            enhanced_mode,
+            fake_ip_range,
+            fake_ip_filter: raw.fake_ip_filter.clone(),
+            fake_ip_ttl,
+            use_hosts: raw.use_hosts,
+            use_system_hosts: raw.use_system_hosts,
         })
     }
 
@@ -230,7 +515,10 @@ impl DnsPolicy {
     /// synthetic-hosts hit when applicable.
     pub fn chain_for(&self, name: &str) -> ResolutionPlan {
         let name = name.to_lowercase();
-        if let Some(ip) = self.hosts.get(&name) {
+        // use-hosts gate (mihomo adds the hosts middleware only when on).
+        if self.use_hosts
+            && let Some(ip) = self.hosts.get(&name)
+        {
             return ResolutionPlan::Hosts(*ip);
         }
         // Longest suffix match wins (Mihomo semantics).
@@ -269,6 +557,21 @@ impl DnsPolicy {
             && self.fallback_filter.ipcidr.is_empty()
             && !self.fallback_filter.geoip_enabled
     }
+
+    /// Build the Fake-IP front engine from this policy (stage 7
+    /// remainder wiring): `None` unless enhanced-mode is fake-ip. Range
+    /// comes from `dns.fake-ip-range` (reference default applied at
+    /// parse), filters from `dns.fake-ip-filter`. The reference
+    /// `fake-ip-ttl` stamps synthetic answers (orchestrator side), not
+    /// the mapping expiry, so the engine keeps its default mapping TTL.
+    pub fn fake_ip_engine(&self) -> Result<Option<crate::fakeip::FakeIpEngine>, PolicyError> {
+        if self.enhanced_mode != DnsMode::FakeIp {
+            return Ok(None);
+        }
+        crate::fakeip::FakeIpEngine::new(&self.fake_ip_range, &self.fake_ip_filter, None)
+            .map(Some)
+            .map_err(PolicyError::BadFakeIpRange)
+    }
 }
 
 /// Ordered resolution plan for one name.
@@ -296,7 +599,9 @@ mod tests {
             .expect("parse");
         assert_eq!(e.kind, EndpointKind::Doh);
         assert_eq!(e.host, "dns.sweetyyoba.com");
-        assert_eq!(e.port, None);
+        // Reference parity: hostWithDefaultPort materialises the scheme
+        // default port explicitly (443 for https).
+        assert_eq!(e.port, Some(443));
         assert!(e.group.is_some());
     }
 
@@ -318,6 +623,180 @@ mod tests {
             parse_endpoint("ftp://x"),
             Err(PolicyError::BadEndpoint(_))
         ));
+        // ts/et schemes: outside the Aeris parity contract.
+        assert!(matches!(
+            parse_endpoint("ts://mesh-node"),
+            Err(PolicyError::BadEndpoint(_))
+        ));
+        assert!(matches!(
+            parse_endpoint("et://overlay"),
+            Err(PolicyError::BadEndpoint(_))
+        ));
+    }
+
+    #[test]
+    fn parse_system_schemes() {
+        // Bare `system`, `system://`, and the legacy `dhcp://system`
+        // alias all map to the system resolver (mihomo parseNameServer).
+        for raw in ["system", "system://", "dhcp://system"] {
+            let e = parse_endpoint(raw).expect(raw);
+            assert_eq!(e.kind, EndpointKind::System, "for {raw}");
+        }
+    }
+
+    #[test]
+    fn parse_dhcp_iface() {
+        let e = parse_endpoint("dhcp://Ethernet").expect("dhcp");
+        assert_eq!(e.kind, EndpointKind::Dhcp("Ethernet".to_owned()));
+        // Raw suffix semantics: spaces preserved as-is (mihomo takes
+        // the suffix, not the parsed URL host).
+        let e2 = parse_endpoint("dhcp://Wi-Fi 2").expect("dhcp2");
+        assert_eq!(e2.kind, EndpointKind::Dhcp("Wi-Fi 2".to_owned()));
+        // Empty iface fails closed.
+        assert!(matches!(
+            parse_endpoint("dhcp://"),
+            Err(PolicyError::BadEndpoint(_))
+        ));
+    }
+
+    #[test]
+    fn parse_rcode_values() {
+        let cases = [
+            ("rcode://success", 0u8),
+            ("rcode://format_error", 1),
+            ("rcode://server_failure", 2),
+            ("rcode://name_error", 3),
+            ("rcode://not_implemented", 4),
+            ("rcode://refused", 5),
+        ];
+        for (raw, code) in cases {
+            let e = parse_endpoint(raw).expect(raw);
+            assert_eq!(e.kind, EndpointKind::Rcode(code), "for {raw}");
+        }
+        // Unsupported value fails closed (mihomo panics; we type the error).
+        assert!(matches!(
+            parse_endpoint("rcode://bogus"),
+            Err(PolicyError::BadEndpoint(_))
+        ));
+    }
+
+    #[test]
+    fn parse_udp_tcp_schemes() {
+        // Bare IP keeps the implicit udp:// default port 53.
+        let p = parse_endpoint("1.1.1.1").expect("plain");
+        assert_eq!(p.kind, EndpointKind::Plain);
+        assert_eq!(p.port, Some(53));
+        // Explicit udp:// with custom port.
+        let u = parse_endpoint("udp://9.9.9.9:5353").expect("udp");
+        assert_eq!(u.kind, EndpointKind::Plain);
+        assert_eq!(u.port, Some(5353));
+        // tcp:// — no UDP fallback semantics.
+        let t = parse_endpoint("tcp://9.9.9.9").expect("tcp");
+        assert_eq!(t.kind, EndpointKind::Tcp);
+        assert_eq!(t.port, Some(53));
+        // Bracketed IPv6 literal (stored unbracketed for std parsing).
+        let v6 = parse_endpoint("udp://[::1]:5353").expect("v6");
+        assert_eq!(v6.kind, EndpointKind::Plain);
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, Some(5353));
+        // Named hosts fail closed (documented deviation: reference
+        // resolves them through its internal dialer chain).
+        assert!(matches!(
+            parse_endpoint("udp://dns.google"),
+            Err(PolicyError::BadEndpoint(_))
+        ));
+        assert!(matches!(
+            parse_endpoint("tcp://dns.google"),
+            Err(PolicyError::BadEndpoint(_))
+        ));
+    }
+
+    #[test]
+    fn parse_http_doh_plaintext() {
+        let e = parse_endpoint("http://dns.example/dns-query").expect("http doh");
+        assert_eq!(e.kind, EndpointKind::DohPlain);
+        assert_eq!(e.port, Some(80));
+        let e2 = parse_endpoint("http://127.0.0.1:8053/dns-query").expect("http doh port");
+        assert_eq!(e2.port, Some(8053));
+    }
+
+    #[test]
+    fn enhanced_mode_and_defaults() {
+        // Empty mode = reference default redir-host.
+        let p = DnsPolicy::from_config(&RawDnsConfig::default()).expect("default");
+        assert_eq!(p.enhanced_mode, DnsMode::RedirHost);
+        assert_eq!(p.fake_ip_range, DEFAULT_FAKE_IP_RANGE);
+        assert_eq!(p.fake_ip_ttl, 1);
+        assert!(p.use_hosts && p.use_system_hosts);
+        // Case-insensitive enum (mihomo UnmarshalText lowercases).
+        let p2 = DnsPolicy::from_config(&RawDnsConfig {
+            enhanced_mode: "FAKE-IP".to_owned(),
+            ..Default::default()
+        })
+        .expect("fake-ip");
+        assert_eq!(p2.enhanced_mode, DnsMode::FakeIp);
+        // Unknown mode fails closed.
+        assert!(matches!(
+            DnsPolicy::from_config(&RawDnsConfig {
+                enhanced_mode: "hybrid".to_owned(),
+                ..Default::default()
+            }),
+            Err(PolicyError::BadEnhancedMode(_))
+        ));
+        // Bad fake-ip-range fails closed (non-IPv4 prefix).
+        assert!(matches!(
+            DnsPolicy::from_config(&RawDnsConfig {
+                fake_ip_range: "2001:db8::/64".to_owned(),
+                ..Default::default()
+            }),
+            Err(PolicyError::BadFakeIpRange(_))
+        ));
+        // TTL below the reference minimum clamps up to 1.
+        let p3 = DnsPolicy::from_config(&RawDnsConfig {
+            fake_ip_ttl: 0,
+            ..Default::default()
+        })
+        .expect("ttl clamp");
+        assert_eq!(p3.fake_ip_ttl, 1);
+    }
+
+    #[test]
+    fn nameserver_dedup_first_wins() {
+        // Mihomo skips duplicate nameserver entries; order preserved.
+        let p = DnsPolicy::from_config(&RawDnsConfig {
+            nameserver: vec![
+                "1.1.1.1".to_string(),
+                "1.1.1.1".to_string(),
+                "udp://1.1.1.1:53".to_string(),
+                "9.9.9.9".to_string(),
+            ],
+            ..Default::default()
+        })
+        .expect("dedup");
+        assert_eq!(p.nameserver.len(), 2);
+        assert_eq!(p.nameserver[0].host, "1.1.1.1");
+        assert_eq!(p.nameserver[1].host, "9.9.9.9");
+    }
+
+    #[test]
+    fn use_hosts_gate_disabled() {
+        let mut hosts = HashMap::new();
+        hosts.insert("static.test".to_string(), loopback());
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            hosts,
+            use_hosts: false,
+            nameserver: vec!["1.1.1.1".to_string()],
+            ..Default::default()
+        })
+        .expect("policy");
+        // use-hosts off → hosts layer skipped, chain used instead.
+        match policy.chain_for("static.test") {
+            ResolutionPlan::Chain(eps, _, _) => {
+                assert_eq!(eps.len(), 1);
+                assert_eq!(eps[0].host, "1.1.1.1");
+            }
+            other => panic!("expected chain: {other:?}"),
+        }
     }
 
     #[test]

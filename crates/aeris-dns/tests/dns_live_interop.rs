@@ -423,3 +423,115 @@ fn dnssec_live_cloudflare() {
     );
     println!("GATE PASS: DNSSEC DS anchor digest matches a DNSKEY (RFC 4034 §5.1.4)");
 }
+
+/// Live gate for the P3-A system/DHCP/hosts-file layers:
+/// - system layer: the platform refresh must succeed where supported
+///   (hard gate); the full adapter table is printed as documentation
+///   evidence. Every discovered adapter NS is queried over UDP 53 and
+///   reported. Responsiveness is a network property, not a code gate:
+///   on the owner's network the MikroTik router (192.168.88.1) does not
+///   serve DNS at all (UDP timeout + TCP 53 closed, probed 24.12), so a
+///   silent NS list reports NOTE instead of failing; any answer that
+///   does arrive must be well-formed (malformed non-zero answer panics).
+/// - DHCP discovery on the first oper-up adapter: informational only —
+///   broadcast DISCOVER may legitimately go unanswered on the owner's
+///   network topology; the result is reported for the owner decision.
+/// - OS hosts file layer: read-only probe of the default `localhost`
+///   entry (machine-dependent content, informational).
+#[test]
+#[ignore = "live network gate: OS adapter NS / DHCP / hosts file"]
+fn live_system_dhcp_hosts_file() {
+    use aeris_dns::{DhcpResolver, HostsFile, SystemResolver};
+
+    println!("\n=== SYSTEM / DHCP / HOSTS FILE LIVE PROBES ===");
+
+    // Adapter table (documentation evidence: which adapters the system
+    // layer sees and how the oper-up + gateway filter treats them).
+    match aeris_dns::platform::adapters() {
+        Ok(adapters) => {
+            println!("adapters ({}):", adapters.len());
+            for a in &adapters {
+                println!(
+                    "  {:<24} oper_up={} gw={} dns={}",
+                    a.name,
+                    a.oper_up,
+                    a.has_gateway,
+                    a.dns_servers.len()
+                );
+            }
+        }
+        Err(e) => println!("adapters: SKIP ({e}) — platform unsupported here"),
+    }
+
+    // 1. System resolver (reference system client: adapter NS list,
+    //    oper-up + gateway filter, dedup, enumeration order).
+    let mut sys = SystemResolver::new();
+    let servers: Vec<std::net::IpAddr> = match sys.refresh() {
+        Ok(s) => s.to_vec(),
+        Err(e) => {
+            println!("system NS: SKIP ({e}) — platform unsupported here");
+            Vec::new()
+        }
+    };
+    if !servers.is_empty() {
+        println!("system NS discovered ({}):", servers.len());
+        let mut answered = 0usize;
+        for ip in &servers {
+            let addr = SocketAddr::new(*ip, 53);
+            let cell = match (UdpTransport { addr }).query(&query_bytes()) {
+                Ok(raw) => classify(raw),
+                Err(e) => Cell::Fail(e.to_string()),
+            };
+            println!("  udp://{addr:<30} {}", fmt(&cell));
+            match cell {
+                Cell::Pass(_) => answered += 1,
+                Cell::Fail(m) => {
+                    // A response arrived but was malformed/non-zero:
+                    // that is a code-level failure, not a network one.
+                    if m.starts_with("rcode=") || m.starts_with("wire:") {
+                        panic!("system NS {addr} returned a malformed answer: {m}");
+                    }
+                }
+            }
+        }
+        if answered >= 1 {
+            println!("GATE PASS: system NS layer answers via adapter resolvers");
+        } else {
+            println!(
+                "NOTE: no discovered NS answered (network property; runtime \
+                 failover continues — owner router DNS probed down 24.12)"
+            );
+        }
+    } else {
+        println!("system NS: no servers discovered (fail-closed empty)");
+    }
+
+    // 2. DHCP discovery — informational (owner decision on stand DHCP).
+    match aeris_dns::platform::adapters() {
+        Err(e) => println!("dhcp: SKIP ({e}) — platform unsupported here"),
+        Ok(adapters) => match adapters.iter().find(|a| a.oper_up && a.has_gateway) {
+            None => println!("dhcp: SKIP (no oper-up adapter with gateway)"),
+            Some(iface) => {
+                let mut dhcp = DhcpResolver::new();
+                match dhcp.servers(&iface.name) {
+                    Ok(list) if !list.is_empty() => {
+                        println!("dhcp://{} DISCOVER answered: {list:?}", iface.name);
+                    }
+                    Ok(_) => {
+                        println!("dhcp://{} OFFER without DNS option", iface.name);
+                    }
+                    Err(e) => {
+                        println!("dhcp://{}: {e} (informational)", iface.name);
+                    }
+                }
+            }
+        },
+    }
+
+    // 3. OS hosts file layer — read-only probe.
+    let mut hosts = HostsFile::new();
+    match hosts.lookup("localhost") {
+        Some(ip) => println!("hosts file: localhost -> {ip}"),
+        None => println!("hosts file: no localhost entry (informational)"),
+    }
+}

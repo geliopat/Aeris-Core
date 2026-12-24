@@ -3,34 +3,49 @@
 //! resilient client that falls through blocked transports. Policy routing
 //! (nameserver-policy, fallback-filter) and Fake-IP (DNS-03) build on top;
 //! DPI uses the same rules per D-38 (no separate DNS contour).
+//!
+//! Stage 7 remainder (P3-A, DNS runtime): the full reference endpoint
+//! scheme set (`system`/`dhcp://`/`rcode://`/`udp://`/`tcp://`/`http://`),
+//! the OS hosts file layer with reference gates, enhanced-mode config
+//! wiring (fake-ip range/TTL from config), EDNS0 plain queries with the
+//! TC=1 → TCP retry rule, and synthetic rcode answers.
+#![warn(unsafe_code)]
 
 pub mod bootstrap;
 pub mod cache;
 pub mod client;
+pub mod dhcp;
 pub mod dnssec;
 pub mod doh_h2;
 pub mod doh_h3;
 pub mod doq;
 pub mod fakeip;
 pub mod fakestore;
+pub mod hosts_file;
 pub mod orchestrator;
+pub mod platform;
 pub mod policy;
 pub mod quic_sniff;
 pub mod rebind;
 pub mod sniffer;
 pub mod stamps;
+pub mod system;
 mod tls;
 pub mod transports;
 pub mod wire;
 
 pub use bootstrap::{BootstrapAddress, BootstrapError, BootstrapResolver, resolve_endpoint};
+pub use dhcp::{DHCP_TIMEOUT, DHCP_TTL, DhcpError, DhcpResolver};
+pub use hosts_file::{CACHE_MAX_AGE, HostsFile, system_hosts_enabled};
 pub use orchestrator::{OrchestratedResolver, OrchestratorError, TlsConfigProvider};
+pub use platform::{AdapterInfo, PlatformError};
 pub use policy::{
-    DnsPolicy, EndpointKind, FallbackFilter, PolicyError, PolicyRule, RawDnsConfig, ResolutionPlan,
-    ResolverEndpoint, parse_endpoint,
+    DEFAULT_FAKE_IP_RANGE, DnsMode, DnsPolicy, EndpointKind, FallbackFilter, PolicyError,
+    PolicyRule, RawDnsConfig, ResolutionPlan, ResolverEndpoint, parse_endpoint,
 };
 pub use quic_sniff::{INITIAL_SALT, QuicInitialInfo, QuicSniffError, sniff_quic_initial};
 pub use rebind::{RebindGuard, guard_response, is_private_addr};
+pub use system::{SYSTEM_DNS_FLUSH_TIME, SystemResolver};
 
 pub use cache::{DnsCache, NEGATIVE_TTL_SECS};
 pub use client::{DnsClient, DnsResolveError, build_client};
@@ -48,10 +63,11 @@ pub use fakestore::{FakeIpStore, FakeIpStoreError};
 pub use sniffer::{SniffError, SniffResult, sniff_http_host, sniff_tls_sni};
 pub use stamps::parse_stamp;
 pub use transports::{
-    DnsTransport, DnsTransportError, DohTransport, DotTransport, TcpTransport, UdpTransport,
+    DnsTransport, DnsTransportError, DohPlainTransport, DohTransport, DotTransport, TcpTransport,
+    UdpTransport,
 };
 pub use wire::encode_query_do;
 pub use wire::{
-    DnsResponse, DnsWireError, Qtype, Record, RecordData, encode_query, encode_query_ecs, first_a,
-    first_aaaa, first_addr, parse_response,
+    DnsResponse, DnsWireError, Qtype, Record, RecordData, encode_query, encode_query_ecs,
+    encode_query_plain, encode_rcode_response, first_a, first_aaaa, first_addr, parse_response,
 };

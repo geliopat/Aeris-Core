@@ -143,6 +143,7 @@ mod tests {
         DnsResponse {
             id: 1,
             rcode,
+            truncated: false,
             answers: answers
                 .into_iter()
                 .map(|ttl| crate::wire::Record {

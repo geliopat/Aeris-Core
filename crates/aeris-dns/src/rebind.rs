@@ -68,6 +68,7 @@ mod tests {
         DnsResponse {
             id: 1,
             rcode: 0,
+            truncated: false,
             answers: vec![Record {
                 name: "public.example".into(),
                 qtype: Qtype::A,
