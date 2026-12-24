@@ -242,7 +242,21 @@ async fn read_until_h2(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while accumulated.len() < needed && tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_secs(5), downlink.recv_mut().data()).await {
-            Ok(Some(Ok(frame))) => accumulated.extend_from_slice(&frame),
+            Ok(Some(Ok(frame))) => {
+                // h2 flow-control дисциплина: явный возврат ёмкости после
+                // потребления фрейма (форк `share.rs`) — без него окно
+                // сервера не пополняется и крупный даунклинк встаёт.
+                let len = frame.len();
+                accumulated.extend_from_slice(&frame);
+                if downlink
+                    .recv_mut()
+                    .flow_control()
+                    .release_capacity(len)
+                    .is_err()
+                {
+                    break;
+                }
+            }
             Ok(Some(Err(_))) | Ok(None) => break,
             Err(_) => break,
         }
