@@ -60,6 +60,23 @@ pub use shadowsocks2022::{
     connect_shadowsocks2022, connect_shadowsocks2022_udp,
 };
 
+/// Hysteria2 node dispatch slice (PROTO-02, P1 slice D remainder).
+pub mod hysteria2;
+pub use hysteria2::{
+    Hysteria2NodeSpec, Hysteria2TcpTunnel, connect_hysteria2, connect_hysteria2_tcp,
+};
+
+/// TUIC v5 node dispatch slice (PROTO-02, P1 slice E remainder).
+pub mod tuic;
+pub use tuic::{TuicNodeSpec, TuicTcpTunnel, connect_tuic, connect_tuic_tcp};
+
+/// AnyTLS node dispatch slice (PROTO-02, P1 slice F remainder).
+pub mod anytls;
+pub use anytls::{
+    AnytlsNodeSpec, AnytlsTcpTunnel, AnytlsUdpTunnel, connect_anytls, connect_anytls_tcp,
+    connect_anytls_udp,
+};
+
 /// The destination requested through the proxy node (what the proxy forwards
 /// traffic to). Mirrors [`aeris_vless::client::VlessTarget`] but kept as a
 /// plain host string so the spec can be built from unvalidated config text.
@@ -148,6 +165,15 @@ pub enum ConnectError {
     /// The Shadowsocks 2022 method/PSK parsing, handshake or session I/O
     /// failed (the codec error carries a static detail only — no secret).
     Shadowsocks2022(aeris_shadowsocks2022::Error),
+    /// The Hysteria2 QUIC connect/auth or session I/O failed (the crate
+    /// error carries a static detail + non-secret peer context only).
+    Hysteria2(aeris_hysteria2::Error),
+    /// The TUIC v5 QUIC connect/auth or session I/O failed (the crate
+    /// error carries a static detail + non-secret peer context only).
+    Tuic(aeris_tuic::Error),
+    /// The AnyTLS TLS/auth framing or session I/O failed (the crate error
+    /// carries a static detail + non-secret peer context only).
+    Anytls(aeris_anytls::Error),
     /// XHTTP wire-format preparation or transport execution failed.
     XHttp(aeris_xhttp::Error),
     /// The REALITY handshake or its data exchange failed.
@@ -176,6 +202,9 @@ impl std::fmt::Display for ConnectError {
             Self::Vmess(err) => write!(f, "vmess failed: {err}"),
             Self::Trojan(err) => write!(f, "trojan failed: {err}"),
             Self::Shadowsocks2022(err) => write!(f, "shadowsocks 2022 failed: {err}"),
+            Self::Hysteria2(err) => write!(f, "hysteria2 failed: {err}"),
+            Self::Tuic(err) => write!(f, "tuic failed: {err}"),
+            Self::Anytls(err) => write!(f, "anytls failed: {err}"),
             Self::XHttp(err) => write!(f, "xhttp failed: {err}"),
             Self::Reality(err) => write!(f, "reality failed: {err}"),
             Self::InvalidTarget => f.write_str("target host is not a valid proxy address"),
@@ -377,6 +406,120 @@ fn server_name_for(
 /// [`server_name_for`] for a [`NodeSpec`].
 fn server_name(spec: &NodeSpec) -> Result<ServerName<'static>, ConnectError> {
     server_name_for(&spec.server, spec.server_name.as_deref())
+}
+
+/// Whether an add-on block counts as "enabled" (a feature request). Empty
+/// objects and explicitly-disabled blocks (`enabled: false` — the Mihomo
+/// gate for `ss-opts`) are inert; anything with content, or a non-bool
+/// `enabled`, fails closed (defence in depth over the aeris-config shape
+/// check). Shared by the dispatch slices that reject add-on blocks they
+/// cannot serve (trojan/anytls precedent).
+pub(crate) fn addon_enabled(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::Object(map) => match map.get("enabled") {
+            Some(serde_json::Value::Bool(true)) => true,
+            Some(serde_json::Value::Bool(false)) => false,
+            Some(_) => true,
+            None => !map.is_empty(),
+        },
+        _ => true,
+    }
+}
+
+/// Gate for an add-on block keyed by an explicit `enable` bool (Mihomo
+/// `ECHOptions` / `Hysteria2RealmOption` @ `af0c8cd6`: the block is active
+/// ONLY when `enable: true`; `enable: false` / absent = inert — the
+/// content fields are ignored by Mihomo when disabled). A non-bool
+/// `enable` or a non-object block fails closed.
+pub(crate) fn enable_gated(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &'static str,
+) -> Result<bool, ConnectError> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Object(map)) => match map.get("enable") {
+            None | Some(serde_json::Value::Null) => Ok(false),
+            Some(serde_json::Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(ConnectError::InvalidField(path)),
+        },
+        Some(_) => Err(ConnectError::InvalidField(path)),
+    }
+}
+
+/// Gate for a content-keyed add-on block (Mihomo `ShadowTLSOptions` /
+/// `RestlsOptions` / `JLSOptions` @ `af0c8cd6`: NO `enable` key — the
+/// block is active when ANY field holds a non-empty string or a non-zero
+/// integer; empty strings / zero ints / absent = inert, matching the
+/// Mihomo `Parse()` zero-value gates). Non-string/non-number/non-object
+/// content fails closed.
+pub(crate) fn content_gated(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &'static str,
+) -> Result<bool, ConnectError> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Object(map)) => {
+            for value in map.values() {
+                match value {
+                    serde_json::Value::Null => {}
+                    serde_json::Value::String(s) if s.is_empty() => {}
+                    serde_json::Value::String(_) => return Ok(true),
+                    serde_json::Value::Number(n) => match n.as_i64() {
+                        Some(0) => {}
+                        Some(_) => return Ok(true),
+                        None => return Err(ConnectError::InvalidField(path)),
+                    },
+                    _ => return Err(ConnectError::InvalidField(path)),
+                }
+            }
+            Ok(false)
+        }
+        Some(_) => Err(ConnectError::InvalidField(path)),
+    }
+}
+
+/// Optional non-empty string field: absent/null/`""` → `None`; non-string
+/// → [`ConnectError::InvalidField`] at `path` (defence in depth over the
+/// aeris-config shape check). Shared by the dispatch specs (`sni`, `ip`).
+pub(crate) fn optional_nonempty_str(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &'static str,
+) -> Result<Option<String>, ConnectError> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) if s.is_empty() => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(ConnectError::InvalidField(path)),
+    }
+}
+
+/// Optional string-array field (Mihomo `alpn: []string`): absent/null →
+/// `None` (the caller-side/crate default applies); an array of strings →
+/// `Some(vec)` (an EMPTY array is a present, meaningful value — Mihomo
+/// yaml decode keeps `alpn: []` distinct from absent); any other shape →
+/// [`ConnectError::InvalidField`] at `path`.
+pub(crate) fn optional_str_array(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &'static str,
+) -> Result<Option<Vec<String>>, ConnectError> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or(ConnectError::InvalidField(path))
+            })
+            .collect::<Result<Vec<String>, ConnectError>>()
+            .map(Some),
+        Some(_) => Err(ConnectError::InvalidField(path)),
+    }
 }
 
 /// Establish a VLESS-over-TCP connection to `spec` using `transport`, with the

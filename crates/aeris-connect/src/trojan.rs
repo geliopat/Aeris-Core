@@ -177,7 +177,7 @@ impl TrojanNodeSpec {
                 // An explicitly disabled/empty block is not a feature
                 // request: `ss-opts: {enabled: false}` / empty objects pass;
                 // anything with content fails closed.
-                if addon_enabled(v) {
+                if crate::addon_enabled(v) {
                     return Err(ConnectError::Unsupported("trojan addon block"));
                 }
             }
@@ -210,24 +210,6 @@ impl TrojanNodeSpec {
     /// The resolved codec client (wire key derived from the password).
     pub(crate) fn client(&self) -> aeris_trojan::TrojanClient {
         aeris_trojan::TrojanClient::new(&self.password)
-    }
-}
-
-/// Whether an add-on block counts as "enabled" (a feature request). Empty
-/// objects and explicitly-disabled blocks (`enabled: false` — the Mihomo
-/// gate for `ss-opts`) are inert; anything with content, or a non-bool
-/// `enabled`, fails closed (defence in depth over the aeris-config shape
-/// check).
-fn addon_enabled(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => false,
-        serde_json::Value::Object(map) => match map.get("enabled") {
-            Some(serde_json::Value::Bool(true)) => true,
-            Some(serde_json::Value::Bool(false)) => false,
-            Some(_) => true,
-            None => !map.is_empty(),
-        },
-        _ => true,
     }
 }
 

@@ -40,12 +40,15 @@ dependencies = [
 name = "aeris-connect"
 version = "0.1.0"
 dependencies = [
+ "aeris-anytls",
  "aeris-config",
+ "aeris-hysteria2",
  "aeris-reality",
  "aeris-shadowsocks2022",
  "aeris-tls",
  "aeris-transport",
  "aeris-trojan",
+ "aeris-tuic",
  "aeris-vless",
  "aeris-vmess",
  "aeris-wireguard",
