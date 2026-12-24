@@ -32,7 +32,7 @@
 - **Полный TLS-handshake против реального внешнего endpoint** — не гонялся (нет тестового сервера в этом прогоне; interop-тест локальный на duplex-стримах).
 - **REALITY-протокол и uTLS-fingerprints** — не реализованы (этап 5, PROTO-01). COMPATIBILITY VLESS/REALITY остаётся «Цель».
 - **Interop с реальным Xray-сервером** — этап 5, где есть слой VLESS и настоящий Xray для межоперационности.
-- **ML-KEM в реальном TLS-handshake** — примитив доступен и проверен isolated, но消费 его в handshake (post-quantum key exchange в реальном соединении) не проверено в этом прогоне.
+- **ML-KEM в реальном TLS-handshake** — примитив доступен и проверен isolated, но использование его в handshake (post-quantum key exchange в реальном соединении) не проверено в этом прогоне.
 - **Интеграция с `aeris-transport`** — не выполнена: `TcpConnection` не реализует `AsyncRead/AsyncWrite` (у него собственные read/write с таймаутами). Интеграция TLS поверх транспорта — этап 5.
 
 ## Источники

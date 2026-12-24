@@ -169,7 +169,7 @@ XHTTP и DPI сохраняют шестичасовой приоритет. Н�
 
 Плановое обновление до текущего HEAD по постоянному разрешению D-29 (-before начала этапа 5 / PROTO-01). Дельта: 3 коммита (`fccb346..0176bef`, diverged +3/-1), 37 файлов. Затронуты зоны, прямо относящиеся к PROTO-01:
 
-- **`881d5ab`** — uTLS/REALITY: отключён `DynamicRecordSizing`; применён Chrome 30s handshake timeout; всегда suppress CloseNotify для uTLS. Изменены `transport/internet/reality/{reality.go (+13/-19), config.go (+3/-2)}`. Влияет на поведение REALITY-handshake, которое будет研究的 для PROTO-01.
+- **`881d5ab`** — uTLS/REALITY: отключён `DynamicRecordSizing`; применён Chrome 30s handshake timeout; всегда suppress CloseNotify для uTLS. Изменены `transport/internet/reality/{reality.go (+13/-19), config.go (+3/-2)}`. Влияет на поведение REALITY-handshake, которое будет исследоваться в рамках PROTO-01.
 - **`58d5fcd`** — XHTTP/2 client: переход на кастомную библиотеку `common/http2` (новый vendored http2, ~10k строк: `frame.go`, `transport.go`, `httpcommon/`, `httpsfv/` и др.); поддержка `h2Params` и ALPN negotiation. Изменены `transport/internet/splithttp/{client.go, config.go, dialer.go, hub.go}`. Signifиканное изменение XHTTP-транспорта — зона PROTO-01 (XHTTP 4 режима).
 - **`0176bef`** — TUN inbound: опциональный per-handler flow admission hook (`proxy/tun/handler.go`). Не прямая зона PROTO-01 (TUN — этап 7+), зафиксирована для полноты дельты.
 
