@@ -45,6 +45,12 @@ aeris-wireguard = { version = "=0.1.0", path = "../aeris-wireguard" }
 # codec/session crate (oracle-verified against the sing-vmess reference). No
 # new crypto surface — the crate only wires the dispatcher.
 aeris-vmess = { version = "=0.1.0", path = "../aeris-vmess" }
+# Trojan node dispatch (PROTO-02, P1 slice B): the proven aeris-trojan
+# codec/session crate (oracle-verified against the Xray cb0b20e reference,
+# cross-checked with Mihomo af0c8cd6). The crate's only dependency (sha2
+# for SHA-224) is already in the workspace lock graph via aeris-vmess — no
+# new dependency node (DEPENDENCY-POLICY).
+aeris-trojan = { version = "=0.1.0", path = "../aeris-trojan" }
 # TLS upgrade of the transport stream for the VMess dispatcher (same pin and
 # features as aeris-tls/aeris-vless/aeris-xhttp-transport; already in the
 # workspace lock graph — no new dependency node).

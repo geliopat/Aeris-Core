@@ -46,6 +46,13 @@ pub use vmess::{
     connect_vmess_xudp,
 };
 
+/// Trojan node dispatch slice (PROTO-02, P1 slice B).
+pub mod trojan;
+pub use trojan::{
+    TrojanNodeSpec, TrojanTcpSession, TrojanTlsStream, TrojanUdpSession, connect_trojan,
+    connect_trojan_udp,
+};
+
 /// The destination requested through the proxy node (what the proxy forwards
 /// traffic to). Mirrors [`aeris_vless::client::VlessTarget`] but kept as a
 /// plain host string so the spec can be built from unvalidated config text.
@@ -129,6 +136,8 @@ pub enum ConnectError {
     Tls(std::io::Error),
     /// The VMess handshake or session I/O failed.
     Vmess(aeris_vmess::Error),
+    /// The Trojan header exchange or session I/O failed.
+    Trojan(aeris_trojan::Error),
     /// XHTTP wire-format preparation or transport execution failed.
     XHttp(aeris_xhttp::Error),
     /// The REALITY handshake or its data exchange failed.
@@ -142,7 +151,7 @@ pub enum ConnectError {
     InvalidField(&'static str),
     /// A config requests a feature not supported by this connect slice
     /// (plaintext TLS, non-TCP transport, Vision flow, REALITY, VMess
-    /// `packet-encoding`/`reality-opts`). Fail-closed.
+    /// `packet-encoding`/`reality-opts`, Trojan add-on blocks). Fail-closed.
     Unsupported(&'static str),
 }
 
@@ -155,6 +164,7 @@ impl std::fmt::Display for ConnectError {
             Self::Protocol(err) => write!(f, "protocol failed: {err}"),
             Self::Tls(err) => write!(f, "tls handshake failed: {err}"),
             Self::Vmess(err) => write!(f, "vmess failed: {err}"),
+            Self::Trojan(err) => write!(f, "trojan failed: {err}"),
             Self::XHttp(err) => write!(f, "xhttp failed: {err}"),
             Self::Reality(err) => write!(f, "reality failed: {err}"),
             Self::InvalidTarget => f.write_str("target host is not a valid proxy address"),

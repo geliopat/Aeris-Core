@@ -30,6 +30,7 @@ dependencies = [
  "aeris-reality",
  "aeris-tls",
  "aeris-transport",
+ "aeris-trojan",
  "aeris-vless",
  "aeris-vmess",
  "aeris-wireguard",
@@ -171,6 +172,14 @@ dependencies = [
 name = "aeris-transport"
 version = "0.1.0"
 dependencies = [
+ "tokio",
+]
+
+[[package]]
+name = "aeris-trojan"
+version = "0.1.0"
+dependencies = [
+ "sha2",
  "tokio",
 ]
 

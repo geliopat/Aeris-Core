@@ -1,0 +1,23 @@
+[package]
+name = "aeris-trojan"
+description = "Trojan protocol codec and sessions for Aeris (PROTO-02, P1 slice B)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Async stream surface for the session layer (AsyncRead/AsyncWrite traits).
+# Same pin/features baseline as aeris-vmess/aeris-vless (D-30 workspace crypto
+# stack). The crate never touches sockets itself — the caller wires the stream.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
+# SHA-224 for the wire key derivation: hex(SHA-224(password)) as 56 ASCII hex
+# chars (reference: Xray hexSha224 / Mihomo trojan.Key — both `sha256.New224()`
+# / `sha256.Sum224` + lowercase hex). sha2 =0.10.9 (RustCrypto/hashes, MIT OR
+# Apache-2.0) is already in the workspace lock graph via aeris-vmess — the
+# direct dependency adds no new graph node (DEPENDENCY-POLICY).
+sha2 = "=0.10.9"
+
+[dev-dependencies]
+# Oracle-vector tests over in-memory duplex streams (no network required).
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "rt"] }
