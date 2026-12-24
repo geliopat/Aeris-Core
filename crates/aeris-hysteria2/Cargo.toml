@@ -11,6 +11,12 @@ publish.workspace = true
 # и aeris-xhttp-transport — новых upstream не добавляет (DEPENDENCY-POLICY).
 # D-30: крипто только через aws-lc-rs (форк rustls 0.23.49), без ring.
 quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+# quinn-proto: публичный API congestion control (`congestion::Controller` /
+# `ControllerFactory` + `RttEstimator` — единственный источник RTT для
+# `on_ack`; quinn не реэкспортирует RttEstimator). Узел уже в графе через
+# quinn (требование `^0.11.18`, лок 0.11.19); точный пин +
+# `default-features = false` — граф и лок не меняются (DEPENDENCY-POLICY).
+quinn-proto = { version = "=0.11.19", default-features = false }
 # HTTP/3 для auth-обмена (POST https://hysteria/auth → 233): h3 + quinn-адаптер,
 # те же пины, что и DoH H3 в aeris-dns (Cargo.lock, cargo-deny clean).
 h3 = "=0.0.9"

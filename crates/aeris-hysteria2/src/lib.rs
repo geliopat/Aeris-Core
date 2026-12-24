@@ -33,6 +33,8 @@
 //! * [`frag`] — фрагментация/дефрагментация UDP-сообщений.
 //! * [`obfs`] — обфускация wire-уровня (salamander/gecko): конфиг
 //!   [`obfs::ObfsConfig`], обёртка UDP-сокета ниже QUIC.
+//! * [`cc`] — congestion control (фаза 2b): [`cc::CcConfig`] (bbr/reno +
+//!   brutal), выбор CC после auth.
 //! * [`connect`] — QUIC+TLS+auth: [`connect::connect`] → [`connect::Hysteria2Connection`].
 //! * [`tcp`] — TCP-туннель [`tcp::TcpSession`] над сырым QUIC-стримом.
 //! * [`udp`] — UDP-сессии [`udp::UdpSessionManager`] / [`udp::UdpSession`]
@@ -43,12 +45,14 @@
 //! * **Фаза 1 (ядро/интероп)** — QUIC+TLS+auth+TCP+UDP с дефолтным CC quinn.
 //! * **Фаза 2a (обфускация)** — salamander/gecko как обёртка
 //!   [`obfs`] `AsyncUdpSocket` (реализовано).
-//! * **Фаза 2b (CC)** — brutal/bbr как `quinn::CongestionController`.
+//! * **Фаза 2b (CC)** — brutal (токен-бакет + loss-компенсация) и выбор
+//!   сконфигурированного CC после auth ([`cc`], реализовано).
 
 #![forbid(unsafe_code)]
 
 mod errmap;
 
+pub mod cc;
 pub mod connect;
 pub mod frag;
 pub mod frame;
@@ -60,6 +64,7 @@ pub mod varint;
 
 mod error;
 
+pub use cc::{CcConfig, CcType};
 pub use connect::{AuthInfo, ConnectOptions, Hysteria2Connection, connect};
 pub use error::{Error, ErrorKind, Result};
 pub use obfs::ObfsConfig;

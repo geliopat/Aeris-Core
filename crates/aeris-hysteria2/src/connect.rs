@@ -28,9 +28,13 @@
 //!    NOT tear down on request completion, so retaining the sender is the
 //!    wire-compatible behaviour.
 //!
-//! CC selection after auth (reference L149-167) is phase-2 work (brutal/bbr
-//! as `quinn::CongestionController`); phase 1 keeps quinn's default CC —
-//! wire-compatible either way (the stand server reports cc-rx 0 = unlimited).
+//! 5. CC selection after auth (reference `core/client/client.go`): `RxAuto`
+//!    → сконфигурированный CC ([`crate::cc::CcConfig`]); иначе
+//!    `actualTx = min(serverRx, max_tx)` → brutal. Референс меняет CC на
+//!    живом соединении (`SetCongestionControl` — фича форка quic-go); quinn
+//!    фиксирует фабрику при dial → делегирующая обёртка с общим хэндлом
+//!    ([`crate::cc::SharedCc`]). Выбранная скорость —
+//!    [`Hysteria2Connection::negotiated_tx`] (референс `HandshakeInfo.Tx`).
 //!
 //! Obfuscation (phase 2a): при включённом `ConnectOptions::obfs` эндпоинт
 //! конструируется поверх обёртки `AsyncUdpSocket` ([`crate::obfs`]) через
@@ -43,6 +47,7 @@ use std::time::Duration;
 
 use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
 
+use crate::cc::{CcConfig, CcSelection, SharedCc, SwapCcFactory, select_cc};
 use crate::errmap::map_conn_error;
 use crate::obfs::{ObfsConfig, ObfsSocket};
 use crate::padding::AUTH_PADDING;
@@ -84,6 +89,10 @@ pub struct ConnectOptions {
     /// [`ObfsConfig::None`]. Password обфускации НЕ совпадает с password
     /// аутентификации (оффициальный конфиг — отдельные поля).
     pub obfs: ObfsConfig,
+    /// Congestion control (референс `CongestionConfig` + `BandwidthConfig`):
+    /// тип (bbr — дефолт / reno), лимит отправки клиента и loss-компенсация
+    /// brutal. Выбор — после auth (см. [`crate::cc`]).
+    pub cc: CcConfig,
 }
 
 impl ConnectOptions {
@@ -99,6 +108,7 @@ impl ConnectOptions {
             dial_timeout: Duration::from_secs(10),
             keep_alive_interval: Duration::from_secs(10),
             obfs: ObfsConfig::None,
+            cc: CcConfig::default(),
         }
     }
 
@@ -106,6 +116,14 @@ impl ConnectOptions {
     #[must_use]
     pub fn with_obfs(mut self, obfs: ObfsConfig) -> Self {
         self.obfs = obfs;
+        self
+    }
+
+    /// Builder: установить конфигурацию CC (референс `CongestionConfig` +
+    /// `BandwidthConfig`).
+    #[must_use]
+    pub fn with_cc(mut self, cc: CcConfig) -> Self {
+        self.cc = cc;
         self
     }
 }
@@ -123,6 +141,7 @@ impl std::fmt::Debug for ConnectOptions {
             .field("dial_timeout", &self.dial_timeout)
             .field("keep_alive_interval", &self.keep_alive_interval)
             .field("obfs", &self.obfs)
+            .field("cc", &self.cc)
             .finish()
     }
 }
@@ -156,6 +175,9 @@ pub struct Hysteria2Connection {
     #[allow(dead_code)] // поле-удерживатель: читается только через Drop-семантику
     h3_sender: H3Sender,
     dial_timeout: Duration,
+    /// Скорость brutal, выбранная после auth (байты/с); 0 = действует
+    /// сконфигурированный CC (референс `HandshakeInfo.Tx`).
+    negotiated_tx: u64,
 }
 
 impl std::fmt::Debug for Hysteria2Connection {
@@ -164,6 +186,7 @@ impl std::fmt::Debug for Hysteria2Connection {
             .field("remote", &self.conn.remote_address())
             .field("auth", &self.info)
             .field("udp", &self.udp.is_some())
+            .field("negotiated_tx", &self.negotiated_tx)
             .finish_non_exhaustive()
     }
 }
@@ -173,6 +196,13 @@ impl Hysteria2Connection {
     #[must_use]
     pub fn auth_info(&self) -> AuthInfo {
         self.info
+    }
+
+    /// Скорость brutal, выбранная после auth (байты/с); `0` = действует
+    /// сконфигурированный CC (референс `HandshakeInfo.Tx`).
+    #[must_use]
+    pub fn negotiated_tx(&self) -> u64 {
+        self.negotiated_tx
     }
 
     /// The underlying QUIC connection (advanced use / diagnostics).
@@ -252,6 +282,15 @@ pub async fn connect(
     // --- QUIC transport: quinn defaults + keep-alive (reference client) ---
     let mut transport = TransportConfig::default();
     transport.keep_alive_interval(Some(opts.keep_alive_interval));
+    // CC: сменяемый контроллер. Референс меняет CC на живом соединении после
+    // auth (`SetCongestionControl` — фича форка quic-go); quinn фиксирует
+    // фабрику при dial → делегирующая обёртка + общий хэндл (см. `crate::cc`,
+    // отклонения задокументированы в доке модуля).
+    let cc_shared = SharedCc::new();
+    transport.congestion_controller_factory(Arc::new(SwapCcFactory {
+        shared: Arc::clone(&cc_shared),
+        cc_type: opts.cc.cc_type,
+    }));
     let mut client_config = ClientConfig::new(Arc::new(quic_crypto));
     client_config.transport_config(Arc::new(transport));
 
@@ -312,6 +351,16 @@ pub async fn connect(
     // --- HTTP/3 auth ---
     let (info, h3_driver, h3_sender) = auth(&conn, opts, rng).await?;
 
+    // --- Выбор CC после auth (референс `client.go`: RxAuto → configured;
+    // иначе actualTx = min(serverRx, maxTx) → brutal).
+    let negotiated_tx = match select_cc(&info, &opts.cc) {
+        CcSelection::KeepConfigured => 0,
+        CcSelection::Brutal { bps } => {
+            cc_shared.switch_to_brutal(bps, opts.cc.disable_loss_compensation);
+            bps
+        }
+    };
+
     // --- UDP session manager only when enabled (reference clientImpl) ---
     let udp = if info.udp_enabled {
         Some(UdpSessionManager::spawn(conn.clone()))
@@ -327,6 +376,7 @@ pub async fn connect(
         h3_driver,
         h3_sender,
         dial_timeout: opts.dial_timeout,
+        negotiated_tx,
     })
 }
 
@@ -470,10 +520,26 @@ mod tests {
         assert_eq!(opts.keep_alive_interval, Duration::from_secs(10));
         // Obfs по умолчанию выключен.
         assert_eq!(opts.obfs, ObfsConfig::None);
+        // CC по умолчанию: bbr, без лимитов, компенсация включена.
+        assert_eq!(opts.cc, CcConfig::default());
         // Secret redaction: Debug never contains the password.
         let dbg = format!("{opts:?}");
         assert!(!dbg.contains("secret"), "password leaked into Debug: {dbg}");
         assert!(dbg.contains("sni.example"));
+    }
+
+    #[test]
+    fn with_cc_builder() {
+        let cc = CcConfig {
+            cc_type: crate::cc::CcType::Reno,
+            max_tx: 1_000_000,
+            disable_loss_compensation: true,
+        };
+        let opts = ConnectOptions::new("sni.example", "secret").with_cc(cc);
+        assert_eq!(opts.cc, cc);
+        // Debug содержит не-секретные поля CC.
+        let dbg = format!("{opts:?}");
+        assert!(dbg.contains("max_tx"), "cc в Debug: {dbg}");
     }
 
     #[test]

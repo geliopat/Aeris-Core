@@ -97,6 +97,7 @@ dependencies = [
  "h3-quinn",
  "hyper",
  "quinn",
+ "quinn-proto",
  "rustls",
  "serde",
  "serde_json",
