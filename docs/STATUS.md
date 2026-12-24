@@ -1818,6 +1818,72 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Харнесс**: профиль 4r `grpc_interop` в `run-xray-interop.ps1`
   (`--test-threads=1` — прецедент среза H).
 - **Следующий шаг по D-42** — P2 срез J: самостоятельный
-  `network: h2`, затем P2-K (KCP/mKCP), P3 → пост-аудит
+  `network: h2` (закрыт — см. секцию ниже), затем P2-K (KCP/mKCP),
+  P3 → пост-аудит [D-46](DECISIONS.md).
+
+## Срез 2026-12-24 (P2 срез J: самостоятельный `network: h2` — код закрыт)
+
+- **aeris-h2 (крейт, PROTO-02, P2 срез J, [D-42](DECISIONS.md))**:
+  самостоятельный h2-транспорт для паритета `network: h2` — mihomo-only
+  фича (Xray 26 отвергает `h2`/`h3`/`http` как удалённые; носители в
+  mihomo — только vless/vmess). Wire-контракт выведен по исходникам
+  оркл `transport/vmess/h2.go` @ `af0c8cd6` + форк `metacubex/http`
+  v0.1.8 (`3ffb994`): PUT-запрос; `:authority` — случайный элемент
+  `h2-opts.host` (пустой список → дефолт `www.example.com` — кривая
+  mihomo `Default()`); `:path` пустой → `/`; `:scheme` https; заголовки
+  `accept-encoding: identity` + `user-agent: Go-http-client/2.0`;
+  БЕЗ content-length (потоковое тело неизвестной длины —
+  `shouldSendReqContentLength`); ALPN хардкод `["h2"]` (нодный `alpn`
+  игнорируется); SNI = servername ?? хост узла. API: `H2Config`,
+  `h2_connect`, `H2Stream` (AsyncRead/Write), `pick_host`, `resolve_path`.
+  h2-движок — вендоренный форк `third_party/h2` =0.4.21 (D-35
+  priority-патч, owner-approved 2026-12-22); срез J форк НЕ менял.
+  **Отклонения от оркл (задокументированы, fail-closed)**: гейт
+  `:status == 200` (оркл статус не сверяет — прецедент GUN); реконнект-
+  ветка оркл мертва (форк никогда не ставит `Response.Close` в h2-
+  ответах) → один PUT-стрим на коннект; `tls: false` (h2c) отклонён
+  (прецедент vless/vmess: TLS обязателен); пустой список хостов
+  отклоняется крейтом (дефолт `www.example.com` — забота connect-слоя
+  `h2_config_vless_vmess`). 14 тестов (6 юнит + 8 интеграционных:
+  оракул-головa/эхо, дефолт `/`, гейт статуса, пустые хосты,
+  множественный `:authority`, крупная передача > окна 65535
+  (дисциплина `release_capacity`), частичные чтения, холостой read).
+- **aeris-connect**: `NodeNetwork::H2` + парсинг `"h2"` (vless/vmess;
+  trojan — отклонение, u mihomo h2-транспорта у trojan нет), `H2Opts` +
+  `parse_h2_opts` (`host` — список непустых строк, валидация
+  `validate_host_header`; `path` — `validate_request_target`-прецедент;
+  неизвестные ключи/типы — отказ), `h2_config_vless_vmess` (дефолт
+  `www.example.com`), ALPN `["h2"]` для vless/vmess, `TransportStream::H2`
+  (бокс — `large_enum_variant`), ветка `dial_transport`,
+  `ConnectError::H2`. Гейты: `reality+h2` — отклонение (рантайм-путь
+  REALITY не воткнут — прецедент ws/http/grpc); `tls: false` — отклонение
+  глобально.
+- **aeris-config**: `H2_STRING_FIELDS`/`H2_BLOCK_FIELDS` + `check_h2_opts`
+  (размещение — только vless/vmess; `host` — список непустых строк,
+  пустой список допустим → дефолт; `path` — строка) — 2 теста.
+- **Проверено (локально)**: `h2_interop.rs` — инлайн мок-сервер (TLS
+  rcgen + ALPN h2 + h2 + инкрементальный VLESS-разбор + эхо) 2/2
+  (полный путь `connect_node` vless+h2 + оракул-головa PUT-запроса;
+  гейт статуса 404 — fail-closed); Xray h2-сервера не имеет → мок +
+  оракул-векторы головы — прецедент среза H (plain-http). Гейты:
+  `cargo test` — aeris-connect 110/110 lib + 2/2 h2_interop,
+  aeris-h2 14/14, aeris-config зелёные, полный набор aeris-connect
+  (включая Xray-интероп) зелёный; `cargo clippy -D warnings` /
+  `cargo fmt --check` — чисто (aeris-h2/connect/config).
+- **Не проверено / следующий шаг** (задокументировано): стенд-раунд
+  (Go-мост h2-туннеля как тест-инфра — реальной серверной реализации
+  mihomo h2 на стенде нет; Xray 26 транспорт отвергает) + браузерная
+  реплика D-49 (требует действия владельца — ассистент окон браузера не
+  открывает). VMess+H2 полностековый интероп — стендовый уровень
+  (сессионный слой VMess ортогонален транспорту; общий `dial_transport`
+  путь покрыт мок-тестом + юнит-парсингом).
+- **Зависимости** (DEPENDENCY-POLICY): ноль новых внешних узлов графа
+  (дифф Cargo.lock: запись workspace-пакета `aeris-h2` + рёбра
+  `h2`/`http`/`bytes`/`tokio`/`aws-lc-rs` — все пины в графе до среза);
+  D-30: `ring` отсутствует в runtime-дереве; `#![forbid(unsafe_code)]`;
+  секреты не логируются. Provenance форка `metacubex/http` v0.1.8 =
+  `3ffb994` — в UPSTREAM.md.
+- **Следующий шаг по D-42** — стенд-раунд h2 (Go-мост) + браузерная
+  реплика D-49, затем P2-K (KCP/mKCP), P3 → пост-аудит
   [D-46](DECISIONS.md).
 

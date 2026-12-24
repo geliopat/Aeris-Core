@@ -222,3 +222,35 @@ A–H) в прод-зависимости не добавляются. Инва�
 `ring` в runtime-дереве крейта отсутствует; AVX-512-бэкенды не
 включаются (дисциплина RUSTSEC-20620); MSRV 1.89 подтверждён сборкой
 `cargo +1.89.0 check -p aeris-gun --all-targets`.
+
+## Учёт новых узлов графа — `aeris-h2` (PROTO-02, P2 срез J)
+
+Срез J не добавил в lock-граф ни одного нового внешнего узла (сверено
+`git diff main...p2-transport-slice-j -- Cargo.lock`: добавлены только
+запись workspace-пакета `aeris-h2` и её рёбра `h2`/`http`/`bytes`/
+`tokio`/`aws-lc-rs`; удалений нет). h2-движок — тот же вендоренный форк
+`third_party/h2` (потребляется через `[patch.crates-io]` в workspace
+`Cargo.toml`): upstream [hyperium/h2](https://github.com/hyperium/h2)
+v0.4.21 (MIT OR Apache-2.0 — обе лицензии в allowlist `deny.toml`;
+вендоренный файл LICENSE — MIT), форк заведён ранее (D-35
+priority-патч + пер-браузерный SETTINGS-слой, ревизии `c2920ca`/
+`081ec2d`, owner-approved 2026-12-22); срез J форк НЕ менял. Wire-
+контракт оркл — `transport/vmess/h2.go` @ mihomo `af0c8cd6` + форк
+[metacubex/http](https://github.com/MetaCubeX/metacubex) v0.1.8
+(`3ffb994`) — зафиксирован в UPSTREAM.md (чистая комната, код не
+переносится). Все прямые пины крейта зафиксированы `=`; новых
+upstream-источников (локальные патчи сверх существующего форка) нет:
+
+| Пин (прямой) | Upstream | Лицензия | Присутствие в графе до среза |
+| --- | --- | --- | --- |
+| `h2 =0.4.21` | [hyperium/h2](https://github.com/hyperium/h2) (форк `third_party/h2`, `[patch.crates-io]`) | MIT OR Apache-2.0 | `aeris-xhttp-transport` / `aeris-gun` (форк, D-35) |
+| `http =1.6.0` | [hyperium/http](https://github.com/hyperium/http) | MIT OR Apache-2.0 | `aeris-xhttp-transport` / hyper 1.x |
+| `bytes =1.12.2` | [tokio-rs/bytes](https://github.com/tokio-rs/bytes) | MIT | базовые библиотеки графа (h3-quinn/hyper) |
+| `tokio =1.54.1` (фича io-util) | [tokio-rs](https://github.com/tokio-rs) | MIT | базовые библиотеки графа |
+| `aws-lc-rs =1.20.0` (CSPRNG `:authority`) | [aws/aws-lc-rs](https://github.com/aws/aws-lc-rs) | Apache-2.0 OR ISC | rustls / aeris-tls / aeris-websocket (D-30) |
+
+Dev-пины (`h2`/`http` мок-сервера в `aeris-connect` — те же залоченные
+пины, что в прод-зависимостях) новых узлов не добавляют. Инвариант D-30
+соблюдён: `ring` в runtime-дереве крейта отсутствует; AVX-512-бэкенды
+не включаются (дисциплина RUSTSEC-20620); MSRV 1.89 подтверждён сборкой
+`cargo +1.89.0 check -p aeris-h2 --all-targets`.

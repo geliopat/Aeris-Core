@@ -392,5 +392,22 @@
     "license_metadata": "NONE (no LICENSE file; no license statement in README)",
     "license_status": "no-license-grant-test-infrastructure-only",
     "verification": "GitHub repo inspection 2026-12-24: LICENSE-файл отсутствует (root listing), в README упоминаний лицензии нет — лицензионного гранта нет; README позиционирует репозиторий как «参考实现» (референсная/демо-реализация; небезопасные дефолты сервера/клиента) — использование строго как тест-инфраструктура стенда (бинарник вне графа продукта); семантика — clean-room по docs/protocol.md + наблюдениям wire; клиентская семантика tie-breaker — Mihomo af0c8cd6 transport/anytls (AGENTS §2); baseline = HEAD main (2026-08-03; функциональный тег v0.0.13 = 9666872, 2026-06-27); альтернативы отклонены: anytls/sing-anytls (плагин sing-box), break-gfw/anytls-rs (сторонняя реализация) — не каноничны"
+  },
+  {
+    "repository": "MetaCubeX/http",
+    "ref": "main",
+    "baseline": "3ffb994bb87614dd9f1fc40e036613b04b4a8ffd",
+    "interval_hours": 24,
+    "purpose": "Fork Go net/http (module github.com/metacubex/http) — wire-format oracle h2-транспорта: кодировка HEADERS/псевдозаголовков (h2_bundle.go), UA + отсутствие content-length для потокового тела (internal/httpcommon/httpcommon.go); связка с mihomo transport/vmess/h2.go @ af0c8cd6 (P2 срез J); также оркл plain-HTTP StreamHTTPConn (P2 срез H)",
+    "role": "supplementary reference (h2 wire oracle)",
+    "roadmap_stages": [3, 4, 5],
+    "applicability": "h2-транспорт wire-формат (PUT-стрим, :authority/:path/псевдозаголовки, accept-encoding/user-agent, отсутствие content-length); clean-room семантика — код не переносится",
+    "observed_sha": "3ffb994bb87614dd9f1fc40e036613b04b4a8ffd",
+    "observed_on": "2026-12-24",
+    "researched_sha": null,
+    "approved_implementation_sha": null,
+    "license_metadata": "BSD-3-Clause",
+    "license_status": "verified-reference-only",
+    "verification": "Локальный checkout git 2026-12-24: HEAD 3ffb994bb87614dd9f1fc40e036613b04b4a8ffd = тег v0.1.8 (2026-09-30); LICENSE = Go BSD 3-clause (Go Authors + Google LLC non-endorsement); module github.com/metacubex/http (go.mod, go 1.20) — форк стандартного net/http; clean-room семантика только, код не переносится (AGENTS §2)"
   }
 ]
