@@ -288,3 +288,16 @@ dependencies пакета `aeris-dns`; записей пакетов не доб
   MSRV 1.89 проекта; подтверждено `cargo +1.89.0 check -p aeris-dns`.
 - `cargo deny check` (advisories/bans/licenses/sources) — чисто на
   изменённом графе.
+## Учёт dev-инструментария измерения покрытия — `cargo-llvm-cov` (D-54)
+
+Инструмент измерения базиса покрытия (D-54: «каждая строчка, каждый файл») —
+`cargo-llvm-cov =0.9.4` ([taiki-e/cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov),
+лицензия `Apache-2.0 OR MIT`, сверено по `Cargo.toml` в реестровом кэше при
+установке `cargo install cargo-llvm-cov --locked`). Статус: **dev-инструмент
+вне графа поставки** — не зависит ни от одного крейта workspace, не попадает
+в `Cargo.lock` продукта, в runtime-дерево бинарников (D-30) не входит;
+устанавливается отдельно (`rustup component add llvm-tools-preview` +
+`cargo install --locked`), в CI-гейтах не используется (измерение — локальная
+процедура отчётов срезов). Ограничение платформы, зафиксированное смоуком:
+на Windows/MSVC LLVM branch-coverage недоступна (`Branches = 0`), ветви
+учитываются через regions; MSRV-гейт и продуктовые гейты не затрагиваются.
