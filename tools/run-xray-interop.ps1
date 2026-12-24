@@ -171,6 +171,27 @@ Write-Host "`n=== aeris-connect VMess over TCP+TLS interop ===" -ForegroundColor
 cargo test -p aeris-connect --test vmess_interop -- --test-threads=1 --nocapture
 $vmessExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit"
+# 4o. Trojan dispatch slice (PROTO-02, P1 slice B): Mihomo-style profile ->
+#     TrojanNodeSpec::from_proxy_json -> connect_trojan / connect_trojan_udp ->
+#     real Xray Trojan inbound (TLS) -> freedom echo.
+Write-Host "`n=== aeris-connect Trojan over TCP+TLS interop ===" -ForegroundColor Cyan
+# --test-threads=1: тесты поднимают Xray-процесс; параллельный старт
+# гоняет free_port/конфиг-запись (транзиентный bind-коллижн на Windows).
+cargo test -p aeris-connect --test trojan_interop -- --test-threads=1 --nocapture
+$trojanExit = $LASTEXITCODE
+
+# 4p. Shadowsocks 2022 dispatch slice (PROTO-02, P1 slice C): Mihomo-style
+#     profile -> Shadowsocks2022NodeSpec::from_proxy_json -> connect_shadowsocks2022 /
+#     connect_shadowsocks2022_udp -> real Xray ss2022 inbound (raw TCP / UDP,
+#     NO TLS — SIP022 carries its own AEAD) -> freedom echo. Coverage: three
+#     standard 2022 methods (AES-128/256-GCM, ChaCha20-Poly1305) TCP+UDP echo
+#     round-trips + wrong-PSK rejection + udp-flag fail-closed.
+Write-Host "`n=== aeris-connect Shadowsocks 2022 interop ===" -ForegroundColor Cyan
+# --test-threads=1: тесты поднимают Xray-процесс; параллельный старт
+# гоняет free_port/конфиг-запись (транзиентный bind-коллижн на Windows).
+cargo test -p aeris-connect --test ss2022_interop -- --test-threads=1 --nocapture
+$ss2022Exit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit"
 exit $exit

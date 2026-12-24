@@ -1,0 +1,365 @@
+{
+  "edge": [
+    {
+      "name": "stream_zero_length_frame",
+      "detail": "StreamReader rejects a zero-length chunk (Aeris mirrors the gate)",
+      "err": "proxy/shadowsocks_2022: invalid request"
+    },
+    {
+      "name": "stream_valid_frame",
+      "detail": "sanity: framed chunk round-trips",
+      "out_hex": "68656c6c6f"
+    },
+    {
+      "name": "addr_invalid_family",
+      "detail": "family byte 0x02 is not on the wire (Aeris fails closed on 1/4/3 only)",
+      "err": "proxy/shadowsocks_2022: unknown address type"
+    },
+    {
+      "name": "addr_truncated_ipv4",
+      "detail": "v4 address shorter than 4 bytes",
+      "err": "proxy/shadowsocks_2022: packet too short"
+    },
+    {
+      "name": "tcp_domain_256_write",
+      "detail": "256-char domain on the write side (Aeris fails closed above 255)"
+    },
+    {
+      "name": "chacha_multi_psk_codec",
+      "detail": "chacha20-poly1305 with two PSKs at the codec level (Aeris rejects at parse time)",
+      "err": "proxy/shadowsocks_2022: multi-key is not supported for chacha20-poly1305"
+    }
+  ],
+  "kdf": [
+    {
+      "method": "2022-blake3-aes-128-gcm",
+      "key_len": 16,
+      "psk_hex": "01010101010101010101010101010101",
+      "salt_hex": "02020202020202020202020202020202",
+      "session_subkey_hex": "b27cf8a17708b2dd18731ee5226e9934",
+      "identity_subkey_hex": "7c11923819aa592c20bcfda396512255",
+      "psk_hash_hex": "4c6343d67f36fad1677f2f455cfcc6a7"
+    },
+    {
+      "method": "2022-blake3-aes-128-gcm",
+      "key_len": 16,
+      "psk_hex": "abababababababababababababababab",
+      "salt_hex": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "session_subkey_hex": "017f2be5c036c6a23e44a691f60031d2",
+      "identity_subkey_hex": "681b3f752eef6fbbc2740b3dd4a0e7c4",
+      "psk_hash_hex": "5feb60311c17c5414cda543e3554f70e"
+    },
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "key_len": 32,
+      "psk_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+      "salt_hex": "0202020202020202020202020202020202020202020202020202020202020202",
+      "session_subkey_hex": "baabab69eee7fdb2757a9dbf6b6835b69a2fca63910607a73af4476e073a125c",
+      "identity_subkey_hex": "404ee82573b11824dedcb1cc9c2da93f223e860c667c9028258e5a7f71a14c85",
+      "psk_hash_hex": "9515049071ed913149a80d3bb7891fcd"
+    },
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "key_len": 32,
+      "psk_hex": "61657269732d7373323032322d6f7261636c652d70736b21",
+      "salt_hex": "73616c742d73616c742d31323334353637383930313233343536",
+      "session_subkey_hex": "6f37ee1fd423e966f31a90473b021cdd92bc28efd1bcc89bf59db1de5b62a6ec",
+      "identity_subkey_hex": "e3dc02535ff59d43adb6c1ad8b2b08ed566abc10d46696bc6aa612b60e353370",
+      "psk_hash_hex": "ab5b4690a2035b234203f307aae393a1"
+    },
+    {
+      "method": "2022-blake3-chacha20-poly1305",
+      "key_len": 32,
+      "psk_hex": "7777777777777777777777777777777777777777777777777777777777777777",
+      "salt_hex": "8888888888888888888888888888888888888888888888888888888888888888",
+      "session_subkey_hex": "7a7230babfdc494f04daccc5f7bd3b583fdec4ecf0779691a1f50e03531a6d7b",
+      "identity_subkey_hex": "e2531064fb3b61253e7eb825e5068b220c35c14ac8184b7dda48ce5d60edab0c",
+      "psk_hash_hex": "42de8288b4cd62903cc8a0ad87a92974"
+    }
+  ],
+  "psk_list": [
+    {
+      "name": "single_valid",
+      "password": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+      "key_len": 32,
+      "psks_hex": [
+        "0101010101010101010101010101010101010101010101010101010101010101"
+      ]
+    },
+    {
+      "name": "multi_valid",
+      "password": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=:AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+      "key_len": 32,
+      "psks_hex": [
+        "0101010101010101010101010101010101010101010101010101010101010101",
+        "0202020202020202020202020202020202020202020202020202020202020202"
+      ]
+    },
+    {
+      "name": "not_base64",
+      "password": "!!!not-base64!!!",
+      "key_len": 32,
+      "err": "proxy/shadowsocks_2022: bad key"
+    },
+    {
+      "name": "wrong_length",
+      "password": "AQEBAQEBAQEBAQEBAQEBAQ==",
+      "key_len": 32,
+      "err": "proxy/shadowsocks_2022: bad key"
+    },
+    {
+      "name": "empty_parts",
+      "password": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=:",
+      "key_len": 32,
+      "err": "proxy/shadowsocks_2022: bad key"
+    }
+  ],
+  "tcp": [
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "psks_hex": [
+        "0101010101010101010101010101010101010101010101010101010101010101"
+      ],
+      "target": "ipv4",
+      "port": 443,
+      "salt_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "timestamp": 1798076156,
+      "padding_len": 244,
+      "var_len": 253,
+      "eih_blocks_hex": null,
+      "wire_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5b72d862e236d3948bc5b338a3680b18f247c613a7f4494fe921b4376f6ace99d95f428ae42272f936d84098e83c93f53071db42f2160824ecdacc7e33a6fe0796834fddc511aedc10d008ee35af328e3ee2cca1ee26baeb4442f119342497d247539761f693464827b4e2536b26b07621455086a4039dee60e5e5e6e3c7f21d76c183d86f390287132679811493233619580404468b617c50f6decdf328549e1ecfe609fab956df42ef0c8181e5e1b2f1af86ea05057fab8036b3d02db29a83e950d284f56be5f5061eb99eeb7dc0989531cf8c62c5719ebbdc068ab4a55417cd537780ac39d462bb19ae3da7aa118a9e6bbfa1fd80f26bb2737003e05a12861e2ba7c946df3bdd7b551d1f649f4d5011c68b11b7637a9ee5a99b0f837ecd91d5bd00e50e3a82f7b",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "psks_hex": [
+        "0101010101010101010101010101010101010101010101010101010101010101"
+      ],
+      "target": "ipv6_loopback",
+      "port": 8080,
+      "salt_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "timestamp": 1798076156,
+      "padding_len": 13,
+      "var_len": 34,
+      "eih_blocks_hex": null,
+      "wire_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5b72d862e236d3948bc5bec5ee8d70fe4efd9dbc79c6f04ab4063ad73ab1431bf944f285a42272f936d84098f9c593f5e071db42f2160824ecdacc7e33a099de8b97680c8432fe10924af35d97b",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "psks_hex": [
+        "0101010101010101010101010101010101010101010101010101010101010101"
+      ],
+      "target": "domain",
+      "port": 443,
+      "salt_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "timestamp": 1798076156,
+      "padding_len": 647,
+      "var_len": 664,
+      "eih_blocks_hex": null,
+      "wire_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5b72d862e236d3948bc5956d43b92c695a66ce00ee76bd6df452bed74a07149def93f443f6c4440fe6c3f0b0983c93f53071db42f2160824ecdacc7e33a6fe0796834fddc511aedc10d008ee35af328e3ee2cca1ee26baeb4442f119342497d247539761f693464827b4e2536b26b07621455086a4039dee60e5e5e6e3c7f21d76c183d86f390287132679811493233619580404468b617c50f6decdf328549e1ecfe609fab956df42ef0c8181e5e1b2f1af86ea05057fab8036b3d02db29a83e950d284f56be5f5061eb99eeb7dc0989531cf8c62c5719ebbdc068ab4a55417cd537780ac39d462bb19ae3da7aa118a9e6bbfa1fd80f26bb2737003e05a12861e2ba7c946df3bdd7b551d1f649f4d5011c68b11b7637a9ee8979d1fb72082cdcefb8527458a81e8bb3bd46b78f1d950331f1c0c7c6e58c248304c622e21e1de6c5cd9320f532d74ddb3282bedc558152c6b1b8dfbfa6cda0bbb7367a896357d9e5fd3b5b1b232f1dfb0619a801c0622fd5c5bc2c46551ebe2c742cd86546fd1791a5a287e589fca918573f4a81a6842ec0c15f162dc06d82c6b282089ef0fc746d3c79f7c1512d379ad119c11c74052634cf574d5a8c13cab3c0714f05975ba54d164666dd705438e1991de559cb3fc68ce8f096922e285a1fb1e8210dbb46dea37e82af701a85b173157338d6225981de9ef5afc7a2f2699c4c971f1d93ee8d4c05f26503d9a35dcfc16d15a2a2910030e6ff48d69fdb5d2150c010b542bf272a0784b18cc3f1aad3b698717d62e79d7387a74c1bda4048d88b02f61ed0d521ccb3e6aed1af95f92b82d11515d1c974dc1a07152f371a10d4a05a4d1c040d2bcbd79f817da6ff8a62ba42decb88a1ce4f5a5aad0ea3cfaa49ecc3bcfa45b7d3a0828f3d7d0a76227217b41e3cff1f93150b7533b054a0f61fd0b763796f86b9e644344aebd33c2b3451ff08ed60e3200fa69d7649ddef92883b0337f9994ab93efbf9",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "psks_hex": [
+        "0101010101010101010101010101010101010101010101010101010101010101"
+      ],
+      "target": "domain_255",
+      "port": 80,
+      "salt_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "timestamp": 1798076156,
+      "padding_len": 375,
+      "var_len": 636,
+      "eih_blocks_hex": null,
+      "wire_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5b72d862e236d3948bc59b2501033bc85eeae65daf33af972b984ad74547550def52e493b23464ef20ce568efe2a85e32667cd54e4001e32faccda6825b0e811809559cbd307b8ca06c61ef823b9249828f4dab7f830acfd5254e70f223281c451458177e085505e31a2f4457d30a66037534690b2158bf876f3f3f0f5d1e40b60d795ce792f149105306f97028535200f4e1212509d776a46e0c8dbe53e428808d9f01fecaf40c954f91a9797f3f7a4e7b990fc131369bd9620a5c63ba48c95ff46c492e37df3e31008af88fd6bd68e8327d99a74d36788adca109ca2b34201db456196ba2fc274ad0fb82bb1bc079c887da9b7eb96e47da4656615f64c0490083db1df50c92dcb6d430b0972895b4607d09d07a1756c88fe818b09a72582dabefb8527458a81e8bb3bd46b78f1d950331f1c0c7c6e58c248304c622e21e1de6c5cd9320f532d74ddb3282bedc558152c6b1b8dfbfa6cda0bbb7367a896357d9e5fd3b5b1b232f1dfb0619a801c0622fd5c5bc2c46551ebe2c742cd86546fd1791a5a287e589fca918573f4a81a6842ec0c15f162dc06d82c6b282089ef0fc746d3c79f7c1512d379ad119c11c74052634cf574d5a8c13cab3c0714f05975ba54d164666dd705438e1991de559cb3fc68ce8f096922e285a1fb1e8210dbb46dea37e82af701a85b173157338d6225981de9ef5afc7a2f2699c4c971f1d93ee8d4c05f26503d9a35dcfc16d15a2a2910030e6ff48d69fdb5d2150c010b542bf272a0784b18cc3f1aad3b698717d62e79d7387a74c1bda4048d88b02f61ed0d521ccb3e6aed1af95f92b82d11515d1c974dc1a07152f371a10d4a05a4d1c040d2bcbd79f817da6ff8a62ba42decb88a1ce4f5a5aad0ea3cfaa49ecc3bcfa45b7d3a0828f3d7d0a76227217b41e3cff1f93150b7533b054a0ac1a7d05b0aabc8ea143d06d56875823",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "psks_hex": [
+        "0101010101010101010101010101010101010101010101010101010101010101",
+        "0202020202020202020202020202020202020202020202020202020202020202"
+      ],
+      "target": "domain",
+      "port": 443,
+      "salt_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "timestamp": 1798076156,
+      "padding_len": 520,
+      "var_len": 537,
+      "eih_blocks_hex": [
+        "37e520d35f57e1de7318bb85e0661b15"
+      ],
+      "wire_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a537e520d35f57e1de7318bb85e0661b15f013ee439450259fa9b4248e04d68bf37858531320b594da60b6e10d9307768130b6872442be455a5fae94946765f3450d68f172a2060a1c30f56aa14220f2f0eee2f6ac3082caf51d605d764856f1de3cdcc75319fa44184f61979fed028310efc2b2630e8dd7218b26a2cb66c187bcdb8cf26268e6c78f1f25e5c34397ddd1efad9539a52568a844db36b68798735a8654faa4f2d60614ea8f3190f812198b0059b5059c4b809a1f62289c22b8d333ee3f0d6b5d8c6cf9a12f81f9c4949bf7c71269efa65fe176e87fd9e7f88556b5a0ffd5d44f5a607c882ce7e77d7f941a88923f449539ac87dd54cad56204ae1fd7534ca2428eb2a42a4edfece0087bc1e7f82b376ff5372b2935bb4362cc640bf9d68bb2c4764b2ef527f97cca5223d078fece41e7dc67805fa1c5289552b653cd11fefb57313321200f5a56c559b7cfe3832d9ad1e9cf81dc33f9bd74975f0660c5aaa812a681c749e9f868081c89077a16ebd790120d942d8b324f22623f1499c386f2da563516a896e36f7cb2d83078ec8716056b86055e8de0a5412701cb32c39e6693e3cf1720cf274bab3582f05f9540faf992eba2d2fd2a492245b16547c8fd880072179b40b40f3de8d1ef144f3a68ac3c8f92ac7054785e4b0a61a526020112a0ced480ccc63a98a372f23c52b798ef202f8fc4188998e76be9e3dacc0a1cf4daae2a4c9ca37809de97c6aa5ccfd6870db30cd9f998736a629c87a67c6bc506ba77b3a71c63ee175263c1309573a3d7612ddc209baa9c1a46f6d562e67dfdcdf536b359c3b752a1408e4b5d5484a56d",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-aes-128-gcm",
+      "psks_hex": [
+        "01010101010101010101010101010101"
+      ],
+      "target": "ipv4",
+      "port": 443,
+      "salt_hex": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+      "timestamp": 1798076156,
+      "padding_len": 24,
+      "var_len": 33,
+      "eih_blocks_hex": null,
+      "wire_hex": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c2056172d2dc60dc8ef9275ac67c53821180fef4f312335eda832d56a1704c577e1b289eedeaef5778d75875c508d20d805a9396e1d30c120bfc4abba06322e6856cc02b10f72de50e5aaf4aa",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-chacha20-poly1305",
+      "psks_hex": [
+        "7777777777777777777777777777777777777777777777777777777777777777"
+      ],
+      "target": "ipv4",
+      "port": 443,
+      "salt_hex": "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b",
+      "timestamp": 1798076156,
+      "padding_len": 79,
+      "var_len": 88,
+      "eih_blocks_hex": null,
+      "wire_hex": "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b1c5138ae8abfa329452168b6c1b83d840d86d0fb754337b1d124d449742292af48d3862ec9007a08513050e07f1263f0263a292beb6ba2aa5b4c6bddb9463e54fd95e2915c545c4a8973d874b409db1a62b7d44e193dc0343d81ea8b37083fa84b5015d5c43ba210445646b87d2f1ca519216f0e7c90556b20b1e3ae72fa6288f5cc42",
+      "round_trip": "ok"
+    }
+  ],
+  "udp_client": [
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "psks_hex": [
+        "0101010101010101010101010101010101010101010101010101010101010101"
+      ],
+      "session_id": 13366861441585460298,
+      "packet_id": 0,
+      "timestamp": 1798076156,
+      "padding_len": 0,
+      "target": "93.184.216.34",
+      "port": 443,
+      "payload_hex": "68656c6c6f20756470",
+      "wire_hex": "1447baf2cd5b211b4826bdbeb24351a8fa76e964f5377728b7ceed02087fa3a798965f732e64dd448f9fb12354991ac695c728b0e87c0528123a3a",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "psks_hex": [
+        "0101010101010101010101010101010101010101010101010101010101010101",
+        "0202020202020202020202020202020202020202020202020202020202020202"
+      ],
+      "session_id": 13118854943790351401,
+      "packet_id": 0,
+      "timestamp": 1798076156,
+      "padding_len": 0,
+      "target": "1.1.1.1",
+      "port": 443,
+      "payload_hex": "6d756c74692070736b",
+      "wire_hex": "211c2f025f116101562a279e5a61fec78732f98dcffa290be89b182844cd192356ca739782cb5a2fb15d4ed3c68b1b3f54123a135fa2a26eda941d557299903eec37295722ec7369270066",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "psks_hex": [
+        "0101010101010101010101010101010101010101010101010101010101010101"
+      ],
+      "session_id": 18165081749868993494,
+      "packet_id": 0,
+      "timestamp": 1798076156,
+      "padding_len": 407,
+      "target": "8.8.8.8",
+      "port": 53,
+      "payload_hex": "646e73207175657279",
+      "wire_hex": "839a6e19b1fe816ead8fc81b92c30f89a549e1e15e120ecd18967106fd1d185abef0d6174bbe9b0f2a5f5f7d223c39278f83ee32e1d732696d0d753441d6e8517ebcbcb71c9f238117a59a13143371c82a57c30b7b0713aed2342defed707bd228eb41ba7a09d4123866215f1b230f43e83175a2b1b1a76a58d5dc80f2d6605e78ae995134ce2e590f1b40237c01e942b924b91dcc63ff8fcee70217f7c4bbf7f6ed0987f47aa0bf244d9ea0928c664d213aca51152083e3243e781d8e333a5114b36e75ffc910ef9d6e70dd8027577423be1ed4b106270c1a866d1bf1e2d19ab2fe8260828b7d52171f46d39368caffc5299b5497b5a760c043de5906ca47c3436d29a3e1b2bfe0e0f56428213f58df4f11c78853deb12172a912b1124843525a051b0ec39fa1f47d249c0159586f624a1de9210cd6877f9c06656b773955f408e614228c0a2307c3ee99ea124a64e8623e597c822cec71e80fbed4dd2f3641deea99a00ca48a644004c9c55f58759855da43b2f61115dea3e2a108b57a91683c87643442b5a4434e9aa546234514bfe0803294018aa9627319a7f1e16031187ffd3b7d73401344664ee2244ffc3497f18244d10b93f2996e396e88e86594db6cf48afb4a5c47e5232187679bbaf8734de2",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-aes-128-gcm",
+      "psks_hex": [
+        "01010101010101010101010101010101"
+      ],
+      "session_id": 9358631512983688062,
+      "packet_id": 0,
+      "timestamp": 1798076156,
+      "padding_len": 0,
+      "target": "94.140.14.14",
+      "port": 80,
+      "payload_hex": "616573313238",
+      "wire_hex": "c662c6e669c2d7f9d72f17027dc868873f3c436897fff8b5450978177a19b05f7b57092d2e99cfe8706bbb0f219b5cc45fb8175a0dd62c5a",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-chacha20-poly1305",
+      "psks_hex": [
+        "7777777777777777777777777777777777777777777777777777777777777777"
+      ],
+      "session_id": 17631607799434603480,
+      "packet_id": 0,
+      "timestamp": 1798076156,
+      "padding_len": 0,
+      "target": "9.9.9.9",
+      "port": 443,
+      "payload_hex": "63686163686120756470",
+      "nonce_hex": "f698e11a24687b434d82216369eee7caf8932c350d60b308",
+      "wire_hex": "f698e11a24687b434d82216369eee7caf8932c350d60b308329198408d9d3204b34e9aa8c9b42804f41401be30755bc72076c41d3f13a1a1c2efb1ebab1e6c128288aa56a43029f9a4f567753c24c0b41840b363",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "psks_hex": [
+        "0101010101010101010101010101010101010101010101010101010101010101"
+      ],
+      "session_id": 8256569979155138718,
+      "packet_id": 0,
+      "timestamp": 1798076156,
+      "padding_len": 0,
+      "target": "dns.example",
+      "port": 5353,
+      "payload_hex": "",
+      "wire_hex": "94d062766cbaa01a4a080d10f0caa31cdd2b45f6b56de753eede45067e427fd4539d8700b4c3987bb492da0845862d5e7f62131dd4cf89bf7052",
+      "round_trip": "ok"
+    }
+  ],
+  "udp_server": [
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "psk_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+      "client_session_id": 1234605616436508552,
+      "server_session_id": 12550255019996063108,
+      "packet_id": 0,
+      "timestamp": 1798076156,
+      "padding_len": 0,
+      "target": "93.184.216.34",
+      "port": 443,
+      "payload_hex": "736572766572207265706c79",
+      "wire_hex": "2334f1549f296ec4d647e407210334ac4bfdc4082f138a216ae0bd331d14862e0751c0b6675080507b373fe3140ccb906813a5e0d69caf14e347d0d51a9334bc831d28d6fa9b",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-aes-256-gcm",
+      "psk_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+      "client_session_id": 1234605616436508552,
+      "server_session_id": 17676086523349686390,
+      "packet_id": 0,
+      "timestamp": 1798076156,
+      "padding_len": 0,
+      "target": "8.8.8.8",
+      "port": 53,
+      "payload_hex": "646e73207265706c79",
+      "wire_hex": "bf20b954b931fa6cd8e67bdbf8110cd94d25a74f3467900e86ee81cda5a7f67d3e7f5cf4539ee978f8300a26e5a94f5738d33f5adbd0335147bb75c7b22ce1978a4a95",
+      "round_trip": "ok"
+    },
+    {
+      "method": "2022-blake3-chacha20-poly1305",
+      "psk_hex": "7777777777777777777777777777777777777777777777777777777777777777",
+      "client_session_id": 11072869122414935808,
+      "server_session_id": 4654513511536231965,
+      "packet_id": 0,
+      "timestamp": 1798076156,
+      "padding_len": 0,
+      "target": "1.0.0.1",
+      "port": 443,
+      "payload_hex": "63686163686120736572766572",
+      "wire_hex": "19189b33ae36ae84132f4ff0437fad251ca5f3762664ddac3a5cac8485602ab97161000b2756998f847140f23b3a9ec15f0f4d5eb11108986d4584e8ab015fa30c8667be504339bd007630ffdea0274db2ce76809f10bcb0dbad2418b2ae5a",
+      "round_trip": "ok"
+    }
+  ]
+}
