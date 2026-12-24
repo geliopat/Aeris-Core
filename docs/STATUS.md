@@ -2009,3 +2009,85 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Следующий шаг по D-42** — P3 (этапы 7–11), затем пост-аудит
   [D-46](DECISIONS.md).
 
+## Срез 2026-12-25 (P3 срез A: DNS-рантайм — остаток этапа 7: system/DHCP/hosts/rcode + enhanced-mode)
+
+- **aeris-dns (крейт, P3 срез A, [D-42](DECISIONS.md))**: остаток этапа 7
+  — рантайм-слои DNS-оркестратора. `system.rs` — SystemResolver: NS-список
+  адаптеров через `GetAdaptersAddresses` (фильтр oper-up + наличие
+  шлюза, дедупликация, порядок перечисления); пустой системный набор →
+  fail-closed (без скрытого fallback на хардкод-DNS); System/DHCP NS —
+  последовательный фолловер (не параллельный). `dhcp.rs` — clean-room
+  DHCP по RFC 2131: DISCOVER (опции 53=DISCOVER, 55=[6], 57=576, END;
+  broadcast-флаг 0x8000; cookie; xid из aws-lc-rs), `parse_offer`
+  (опция 6), кэш 1ч, таймаут 60с; юнит-тест формы пакета
+  `discover_packet_shape`. `hosts_file.rs` — файл OS hosts: кэш 5с +
+  mtime/size, гейты `use-system-hosts` + env `DISABLE_SYSTEM_HOSTS`,
+  первый адрес из списка. `platform.rs` — адаптеры на windows-sys
+  (`AdapterInfo.ipv4_addrs` из `FirstUnicastAddress`); IPv6 с ненулевым
+  zone id — пропуск. `transports.rs` — `DohPlainTransport` (`http://`
+  DoH, порт 80, plaintext HTTP/1.1) + общий `doh_request`. `policy.rs` —
+  `EndpointKind`/`DnsMode`, `RawDnsConfig` (enhanced_mode,
+  `fake_ip_range`/`fake_ip_ttl`, `use_hosts`/`use_system_hosts`),
+  `fake_ip_engine()` (дефолты 198.18.0.1/16 и 1с, мин 1), дедуп,
+  `split_hostport`/`strip_brackets`; `udp://`/`tcp://` с именованным
+  хостом → BadEndpoint (только IP-литералы); `ts/tailscale`,
+  `et/easytier` → BadEndpoint; `dhcp://system` — легаси-алиас на System.
+  `wire.rs` — EDNS0 4096 только в plain-запросах. `orchestrator.rs` —
+  `rcode://` short-circuit синтез; TC=1 → ретрай по TCP только для
+  udp-семантики; порядок слоёв hosts → системный hosts → fake-ip →
+  chain; system/dhcp фолловер; `QUERY_ID`.
+- **Привилегии/unsafe (D-35)**: `#![warn(unsafe_code)]` на корень
+  крейта; unsafe строго в `platform.rs` и в одной функции `dhcp.rs`
+  (SAFETY-комментарии). Windows-бинд DHCP эмпирически проверен 24.12:
+  WSAStartup(0x0202) → `socket(AF_INET, SOCK_DGRAM)` → **SO_REUSEADDR
+  ДО bind** → bind `<iface-ip>:68` → `set_broadcast`; порядок
+  load-bearing — служба Dhcp Windows держит `0.0.0.0:68` без reuse,
+  bind без reuse → 10048. `pick_bind_ipv4` — первый не-link-local
+  адрес (паритет `pickIPAddr`); не-Windows путь — std wildcard bind.
+- **aeris-config**: гейты `use-hosts`/`use-system-hosts` + тесты.
+- **Зависимости** (DEPENDENCY-POLICY): ребро `windows-sys =0.101.0`
+  в aeris-dns — секция учёта записана в DEPENDENCY-POLICY.md; ноль
+  иных новых узлов графа. D-30: `ring` отсутствует в runtime-дереве;
+  секреты не логируются; `cargo deny check` чист.
+- **Проверено (гейты, exit 0)**: aeris-dns юниты 124/124;
+  `cargo test --workspace` — 1600 passed / 0 failed (живые стенд-тесты
+  в составе прогона зелёные; детальная матрица ранее в сессии: стенд
+  DoH/DoH2/UDP53/TCP53 PASS, DoH3/DoT/DoQ — документированные ISP-
+  отказы); `cargo clippy --all-targets -D warnings`, `cargo fmt
+  --check`, MSRV `cargo +1.89.0 check`, `cargo deny check`, `cargo doc
+  --no-deps` — чисто (aeris-dns/aeris-config). Previously документированное
+  локальное IPv6-исключение (aeris-transport/loopback) в этом прогоне
+  НЕ воспроизвелось — весь workspace зелёный.
+- **Проверено (живые зонды, 25.12)**: зонд
+  `live_system_dhcp_hosts_file` (после доработки DHCP-бинда):
+  системный слой — NS 192.168.88.1 → 8 ответов (hard gate PASS);
+  DHCP — informational таймаут (первый oper-up адаптер машины — Radmin
+  VPN, виртуальный адаптер без DHCP-сервера — ожидаемо); hosts-файл —
+  нет записи localhost (стандартная выборка Microsoft, только
+  комментарии). Корректность DISCOVER доказана pktmon-каптуром
+  владельца (админ, 25.12): пакет уходит через Ethernet — src-MAC
+  `30-56-0F-A4-A2-AB` (MAC Ethernet, не Radmin), L2-broadcast,
+  `192.168.88.253:68 → 255.255.255.255:67`, UDP length 255; форма —
+  RFC 2131-корректна (`discover_packet_shape`).
+- **Не проверено и почему**: живой DHCP OFFER. Каптур показывает НОЛЬ
+  пакетов от роутера `192.168.88.1` на порт 68 — MikroTik не ответил на
+  DISCOVER. Гипотезы опровергнуты: «эгресс через Radmin» — каптур (пакет
+  ушёл через Ethernet); «входящий фаервол» — тест владельца 24.12
+  (временное разрешение UDP/68 входящих для exe зонда → перезапуск →
+  таймаут сохранился). Вероятная окружностная причина (ГИПОТЕЗА, не
+  доказана): у хоста активная аренда `192.168.88.253` (24.12 23:30),
+  роутер игнорирует DISCOVER от уже привязанного MAC. Решение владельца
+  25.12: `dhcp://` остаётся ради паритета; гейт закрывается как NOTE с
+  доказательной базой каптура.
+- **Отклонения/предположения (задокументированы)**: пустой системный NS
+  → fail-closed; последовательный (не параллельный) фолловер
+  System/DHCP; `udp://`/`tcp://` — только IP-литералы; hosts — первый
+  адрес из списка; DHCP-бинд на IP интерфейса (не 0.0.0.0) +
+  SO_REUSEADDR до bind — техника паритета mihomo (fallback-bind);
+  `redir-host`-маппинг — этап 11 (enhanced-mode fake-ip реализован,
+  redir-host wiring отложен); харнесс `examples/dhcp_probe.rs` и дампы
+  каптура (`%TEMP%\aeris_dhcp.etl`/`.txt`) — не коммитятся (D-37).
+- **Следующий шаг по D-42** — P3-B (DNSSEC до корня) → P3-C (TUN) →
+  P3-D (DPI) → P3-E (интеграция), затем пост-аудит
+  [D-46](DECISIONS.md).
+

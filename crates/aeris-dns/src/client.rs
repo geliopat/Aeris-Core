@@ -258,6 +258,7 @@ mod tests {
             crate::wire::DnsResponse {
                 id: 1,
                 rcode: 0,
+                truncated: false,
                 answers: vec![],
             },
         );

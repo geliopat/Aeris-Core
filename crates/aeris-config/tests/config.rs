@@ -761,6 +761,21 @@ fn fake_ip_disable_mapping_is_an_optional_bool() {
 }
 
 #[test]
+fn use_hosts_and_use_system_hosts_are_optional_bools() {
+    // Reference defaults are true and an absent key keeps the default;
+    // a present non-null value must use the go-yaml v3 boolean
+    // spellings (same optional-bool precedent as the test above).
+    for key in ["use-hosts", "use-system-hosts"] {
+        for value in ["true", "false", "True", "False", "TRUE", "FALSE"] {
+            let source = format!("mode: rule\ndns:\n  {key}: {value}\n");
+            assert!(parse(&source).check().is_ok(), "accepted {key}: {value}");
+        }
+        let source = format!("mode: rule\ndns:\n  {key}: sometimes\n");
+        assert!(parse(&source).check().is_err(), "rejected {key}: sometimes");
+    }
+}
+
+#[test]
 fn fake_ip_range_validated_only_in_fake_ip_mode() {
     // In fake-ip mode the reference parses fake-ip-range as a CIDR prefix.
     assert!(

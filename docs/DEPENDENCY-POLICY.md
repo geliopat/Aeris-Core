@@ -254,3 +254,37 @@ Dev-пины (`h2`/`http` мок-сервера в `aeris-connect` — те же
 соблюдён: `ring` в runtime-дереве крейта отсутствует; AVX-512-бэкенды
 не включаются (дисциплина RUSTSEC-20620); MSRV 1.89 подтверждён сборкой
 `cargo +1.89.0 check -p aeris-h2 --all-targets`.
+
+## Учёт новых узлов графа — `aeris-dns` (DNS-рантайм, P3 срез A)
+
+Срез P3-A не добавил в lock-граф ни одного нового внешнего узла:
+узел `windows-sys 0.101.0` был в графе и до среза (тот же пин `=`
+зафиксировали `aeris-ipc`/`aeris-store`). Срез добавил только
+target-ребро `aeris-dns → windows-sys 0.101.0` (сверено
+`git diff -- Cargo.lock`: одна строка `+ "windows-sys 0.101.0"` в
+dependencies пакета `aeris-dns`; записей пакетов не добавлено/удалено)
+и набор фич.
+
+| Пин (прямой, `[target.'cfg(windows)']`) | Upstream | Лицензия | Присутствие в графе до среза |
+| --- | --- | --- | --- |
+| `windows-sys =0.101.0` (фичи: `Win32_Foundation`, `Win32_NetworkManagement_IpHelper`, `Win32_NetworkManagement_Ndis`, `Win32_Networking_WinSock`) | [microsoft/windows-rs](https://github.com/microsoft/windows-rs) | MIT OR Apache-2.0 | `aeris-ipc` / `aeris-store` (тот же пин `=0.101.0`) |
+
+Примечания:
+
+- **Фичи-унификация**: cargo объединяет фичи одного узла по всему графу;
+  итоговый набор фич `windows-sys 0.101.0` — объединение требований
+  `aeris-ipc`/`aeris-store`/`aeris-dns`. UB-кода из-за этого не
+  возникает (узлы разделяют одну компиляцию), объём кода узла растёт
+  только за счёт новых `#[link]`-обёрток.
+- **Unsafe-дисциплина** (прецедент `aeris-store::platform`): FFI
+  `GetAdaptersAddresses`/`setsockopt` confined в `aeris_dns::platform` и
+  одну функцию `set_reuseaddr_windows` в `aeris_dns::dhcp`; на корень
+  крейта `#![warn(unsafe_code)]`, на границах локальный
+  `#[allow(unsafe_code)]` c SAFETY-комментариями на каждый вызов.
+- **D-30**: `ring` в runtime-дереве `aeris-dns` отсутствует (CSPRNG для
+  DHCP-транзакции — `aws-lc-rs::rand::fill`, уже залоченный
+  `=1.20.0`); AVX-512-бэкенды не включаются (RUSTSEC-20620).
+- **MSRV**: `windows-sys 0.101.0` требует Rust ≥1.85 — совместим с
+  MSRV 1.89 проекта; подтверждено `cargo +1.89.0 check -p aeris-dns`.
+- `cargo deny check` (advisories/bans/licenses/sources) — чисто на
+  изменённом графе.

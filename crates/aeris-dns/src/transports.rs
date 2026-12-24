@@ -143,11 +143,7 @@ impl DnsTransport for DohTransport {
         tls_start(&mut tls, &mut stream)?;
 
         // Base64url (RFC 4648 §5) of the wire message for the ?dns= param.
-        let b64 = base64url(wire);
-        let request = format!(
-            "GET {}?dns={b64} HTTP/1.1\r\nHost: {}\r\nAccept: application/dns-message\r\nConnection: close\r\n\r\n",
-            self.path, self.server_name
-        );
+        let request = doh_request(&self.path, &self.server_name, wire);
         tls.writer()
             .write_all(request.as_bytes())
             .map_err(|e: std::io::Error| DnsTransportError::Io(e.to_string()))?;
@@ -177,6 +173,51 @@ impl DnsTransport for DohTransport {
     fn describe(&self) -> String {
         format!("doh://{}", self.server_name)
     }
+}
+
+/// DoH over plaintext HTTP/1.1 (`http://` scheme, mihomo keeps the
+/// scheme in the DoH client address: no TLS wrapper). Same RFC 8484
+/// GET semantics and pre-resolved address contract as [`DohTransport`].
+pub struct DohPlainTransport {
+    /// Pre-resolved endpoint address.
+    pub addr: SocketAddr,
+    /// URL path prefix, e.g. `/dns-query`.
+    pub path: String,
+    /// Host header name.
+    pub server_name: String,
+}
+
+impl DnsTransport for DohPlainTransport {
+    fn query(&self, wire: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
+        let mut stream = connect_tcp(&self.addr)?;
+        stream
+            .write_all(doh_request(&self.path, &self.server_name, wire).as_bytes())
+            .map_err(io_err)?;
+        stream.flush().map_err(io_err)?;
+        // Read the whole response until EOF (Connection: close).
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+        parse_doh_response(&raw)
+    }
+    fn describe(&self) -> String {
+        format!("doh-plain://{}", self.server_name)
+    }
+}
+
+/// Build the RFC 8484 GET request head shared by TLS/plaintext DoH.
+fn doh_request(path: &str, host: &str, wire: &[u8]) -> String {
+    let b64 = base64url(wire);
+    format!(
+        "GET {path}?dns={b64} HTTP/1.1\r\nHost: {host}\r\nAccept: application/dns-message\r\nConnection: close\r\n\r\n"
+    )
 }
 
 /// Extract the body of a minimal HTTP/1.1 response (status + headers +

@@ -29,6 +29,18 @@ h3-quinn = "=0.0.12"
 
 aws-lc-rs = "=1.20.0"
 
+# System resolver (stage 7 remainder, P3-A): GetAdaptersAddresses via
+# iphlpapi. The 0.101.0 node is already locked in the graph (pinned by
+# aeris-ipc/aeris-store); this adds a target edge + features only — no
+# new dependency node (DEPENDENCY-POLICY accounting section records it).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.101.0", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
+
 [dev-dependencies]
 # Live interop gate against real resolvers (DoH/DoT/TCP 53) is blocking-IO
 # based in the first cut; async runtime joins with the DNS-02 policy slice.

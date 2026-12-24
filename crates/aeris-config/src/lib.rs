@@ -571,6 +571,11 @@ impl ConfigDocument {
             // a plain bool: an absent value means false, so only a present
             // non-null value is type-checked.
             optional_bool_field(dns, "fake-ip-disable-mapping")?;
+            // use-hosts / use-system-hosts: reference defaults are true and
+            // an absent key keeps the default, so only a present non-null
+            // value is type-checked (same optional-bool precedent).
+            optional_bool_field(dns, "use-hosts")?;
+            optional_bool_field(dns, "use-system-hosts")?;
             for field in ["enable", "ipv6", "respect-rules"] {
                 bool_field(dns, field)?;
             }
