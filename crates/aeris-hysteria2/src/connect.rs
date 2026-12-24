@@ -1,0 +1,559 @@
+//! QUIC + TLS + HTTP/3 authentication — the Hysteria2 connection entry point
+//! (reference `core/client/client.go` `connect()`).
+//!
+//! Flow (validated live by `examples/auth_spike.rs` against the official
+//! server, status 233):
+//!
+//! 1. TLS: caller-provided [`rustls::ClientConfig`] (trust/profile is the
+//!    caller's concern — aeris-tls); ALPN is FORCED to `h3` here (protocol
+//!    requirement, reference quic-go client).
+//! 2. QUIC handshake via quinn (defaults + keep-alive; reference client:
+//!    keepalive 10s, idle 30s — quinn's idle default already matches).
+//! 3. Auth: `POST https://hysteria/auth` over HTTP/3 with headers
+//!    `Hysteria-Auth` (password), `Hysteria-CC-RX` (client rx limit; 0 =
+//!    ask the server to run bandwidth detection), `Hysteria-Padding`
+//!    (random [256, 2048) charset bytes). Expected status: 233
+//!    (`StatusAuthOK`). Response headers parsed: `Hysteria-UDP` (lenient
+//!    bool — parse failure means false, reference `ParseBool` error is
+//!    ignored), `Hysteria-CC-RX` ("auto" → [`AuthInfo::rx_auto`], else u64;
+//!    parse failure means 0).
+//! 4. The h3 driver task AND one [`h3::client::SendRequest`] clone are kept
+//!    for the connection lifetime (reference: the HTTP/3 session persists;
+//!    raw streams/datagrams for TCP/UDP are driven by quinn's own
+//!    ConnectionDriver and do not depend on h3). The sender clone is a hard
+//!    requirement of h3 0.0.9: `Drop for SendRequest` treats the LAST sender
+//!    dropping as a connection-level error (H3_NO_ERROR "Connection closed
+//!    by client") and closes the whole QUIC connection — verified live
+//!    against the stand (2026-12-24 bisect). quic-go's http3 session does
+//!    NOT tear down on request completion, so retaining the sender is the
+//!    wire-compatible behaviour.
+//!
+//! 5. CC selection after auth (reference `core/client/client.go`): `RxAuto`
+//!    → сконфигурированный CC ([`crate::cc::CcConfig`]); иначе
+//!    `actualTx = min(serverRx, max_tx)` → brutal. Референс меняет CC на
+//!    живом соединении (`SetCongestionControl` — фича форка quic-go); quinn
+//!    фиксирует фабрику при dial → делегирующая обёртка с общим хэндлом
+//!    ([`crate::cc::SharedCc`]). Выбранная скорость —
+//!    [`Hysteria2Connection::negotiated_tx`] (референс `HandshakeInfo.Tx`).
+//!
+//! Obfuscation (phase 2a): при включённом `ConnectOptions::obfs` эндпоинт
+//! конструируется поверх обёртки `AsyncUdpSocket` ([`crate::obfs`]) через
+//! `Endpoint::new_with_abstract_socket`; весь остальной поток (TLS, handshake,
+//! auth, сессии) не меняется.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
+
+use crate::cc::{CcConfig, CcSelection, SharedCc, SwapCcFactory, select_cc};
+use crate::errmap::map_conn_error;
+use crate::obfs::{ObfsConfig, ObfsSocket};
+use crate::padding::AUTH_PADDING;
+use crate::tcp::TcpSession;
+use crate::udp::UdpSessionManager;
+use crate::{Error, ErrorKind, Result, Rng};
+
+/// Connection close code on success (reference `closeErrCodeOK` = HTTP/3
+/// `ErrCodeNoError` = 0x100).
+const CLOSE_CODE_OK: VarInt = VarInt::from_u32(0x100);
+/// Connection close code on protocol error (reference `closeErrCodeProtocolError`).
+const CLOSE_CODE_PROTOCOL_ERROR: VarInt = VarInt::from_u32(0x101);
+
+/// Auth status OK (reference `StatusAuthOK`).
+const STATUS_AUTH_OK: u16 = 233;
+
+/// h3 client sender for our stack (h3-quinn adapter over quinn; body buffer
+/// type fixed to `Bytes` by `h3::client::new`). One clone is retained for
+/// the connection lifetime: dropping the LAST sender in h3 0.0.9 closes the
+/// entire QUIC connection (see module docs, step 4).
+type H3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>;
+
+/// Dial/timeout options for [`connect`] and [`Hysteria2Connection::dial_tcp`].
+pub struct ConnectOptions {
+    /// TLS SNI / certificate name (reference `ServerName`).
+    pub server_name: String,
+    /// Auth password (secret — redacted in `Debug`, never logged).
+    pub password: String,
+    /// Client RX limit advertised in `Hysteria-CC-RX`. `0` = unknown — asks
+    /// the server to run bandwidth detection (reference `AuthRequest.Rx`).
+    pub client_rx: u64,
+    /// QUIC handshake + auth operation timeout.
+    pub handshake_timeout: Duration,
+    /// TCP dial (stream open + request/response) timeout.
+    pub dial_timeout: Duration,
+    /// QUIC keep-alive interval (reference client default: 10s).
+    pub keep_alive_interval: Duration,
+    /// Wire obfuscation (оффициальный конфиг `obfs.type`): по умолчанию
+    /// [`ObfsConfig::None`]. Password обфускации НЕ совпадает с password
+    /// аутентификации (оффициальный конфиг — отдельные поля).
+    pub obfs: ObfsConfig,
+    /// Congestion control (референс `CongestionConfig` + `BandwidthConfig`):
+    /// тип (bbr — дефолт / reno), лимит отправки клиента и loss-компенсация
+    /// brutal. Выбор — после auth (см. [`crate::cc`]).
+    pub cc: CcConfig,
+}
+
+impl ConnectOptions {
+    /// Options with reference-default timings (handshake/dial 10s,
+    /// keep-alive 10s), `client_rx = 0` (server-side detection) and
+    /// [`ObfsConfig::None`].
+    pub fn new(server_name: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            server_name: server_name.into(),
+            password: password.into(),
+            client_rx: 0,
+            handshake_timeout: Duration::from_secs(10),
+            dial_timeout: Duration::from_secs(10),
+            keep_alive_interval: Duration::from_secs(10),
+            obfs: ObfsConfig::None,
+            cc: CcConfig::default(),
+        }
+    }
+
+    /// Builder: установить обфускацию (оффициальный `obfs.type`).
+    #[must_use]
+    pub fn with_obfs(mut self, obfs: ObfsConfig) -> Self {
+        self.obfs = obfs;
+        self
+    }
+
+    /// Builder: установить конфигурацию CC (референс `CongestionConfig` +
+    /// `BandwidthConfig`).
+    #[must_use]
+    pub fn with_cc(mut self, cc: CcConfig) -> Self {
+        self.cc = cc;
+        self
+    }
+}
+
+/// Manual `Debug`: the password is a SECRET and must never reach logs
+/// (AGENTS §2) — redacted unconditionally. [`ObfsConfig`]'s `Debug` redacts
+/// its own passwords.
+impl std::fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("server_name", &self.server_name)
+            .field("password", &"<redacted>")
+            .field("client_rx", &self.client_rx)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("dial_timeout", &self.dial_timeout)
+            .field("keep_alive_interval", &self.keep_alive_interval)
+            .field("obfs", &self.obfs)
+            .field("cc", &self.cc)
+            .finish()
+    }
+}
+
+/// Parsed auth response (reference `AuthResponse`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthInfo {
+    /// Server allows UDP sessions (reference `UDPEnabled`).
+    pub udp_enabled: bool,
+    /// Server asked the client to use bandwidth detection (`Hysteria-CC-RX: auto`).
+    pub rx_auto: bool,
+    /// Server RX limit in bytes/s; `0` = unlimited (only meaningful when
+    /// `rx_auto` is false).
+    pub rx: u64,
+}
+
+/// An authenticated Hysteria2 connection: QUIC + successful auth. Provides
+/// TCP dialing and (when the server enabled it) UDP sessions.
+pub struct Hysteria2Connection {
+    /// QUIC endpoint — MUST outlive the connection: quinn's endpoint driver
+    /// task terminates when all `Endpoint` clones are dropped, and it is the
+    /// driver that pumps socket I/O for every connection.
+    endpoint: quinn::Endpoint,
+    conn: quinn::Connection,
+    info: AuthInfo,
+    udp: Option<Arc<UdpSessionManager>>,
+    h3_driver: tokio::task::JoinHandle<()>,
+    /// h3 sender kept ALIVE for the connection lifetime: the last `SendRequest`
+    /// dropping in h3 0.0.9 closes the whole QUIC connection (module docs,
+    /// step 4). Dropped together with the connection (after `close`).
+    #[allow(dead_code)] // поле-удерживатель: читается только через Drop-семантику
+    h3_sender: H3Sender,
+    dial_timeout: Duration,
+    /// Скорость brutal, выбранная после auth (байты/с); 0 = действует
+    /// сконфигурированный CC (референс `HandshakeInfo.Tx`).
+    negotiated_tx: u64,
+}
+
+impl std::fmt::Debug for Hysteria2Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hysteria2Connection")
+            .field("remote", &self.conn.remote_address())
+            .field("auth", &self.info)
+            .field("udp", &self.udp.is_some())
+            .field("negotiated_tx", &self.negotiated_tx)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Hysteria2Connection {
+    /// Auth info received during the handshake.
+    #[must_use]
+    pub fn auth_info(&self) -> AuthInfo {
+        self.info
+    }
+
+    /// Скорость brutal, выбранная после auth (байты/с); `0` = действует
+    /// сконфигурированный CC (референс `HandshakeInfo.Tx`).
+    #[must_use]
+    pub fn negotiated_tx(&self) -> u64 {
+        self.negotiated_tx
+    }
+
+    /// The underlying QUIC connection (advanced use / diagnostics).
+    #[must_use]
+    pub fn conn(&self) -> &quinn::Connection {
+        &self.conn
+    }
+
+    /// The QUIC endpoint (advanced use: idle waits, future rebind). Held
+    /// primarily to keep quinn's endpoint I/O driver alive — the driver
+    /// task terminates when all `Endpoint` clones are dropped.
+    #[must_use]
+    pub fn endpoint(&self) -> &quinn::Endpoint {
+        &self.endpoint
+    }
+
+    /// Current maximum outbound datagram payload (None = datagrams
+    /// unavailable). Tracks PMTU/peer limits.
+    #[must_use]
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.conn.max_datagram_size()
+    }
+
+    /// Dial a TCP destination ("host:port" string — opaque on the wire, the
+    /// server hands it to its dialer). Performs the request/response
+    /// handshake; on server refusal returns [`ErrorKind::DialFailed`] with
+    /// the server's message in [`Error::context`].
+    pub async fn dial_tcp(&self, addr: &str, rng: &mut dyn Rng) -> Result<TcpSession> {
+        TcpSession::handshake(&self.conn, addr, rng, self.dial_timeout).await
+    }
+
+    /// The UDP session manager (error [`ErrorKind::Unsupported`] when the
+    /// server did not enable UDP).
+    pub fn udp(&self) -> Result<Arc<UdpSessionManager>> {
+        self.udp.clone().ok_or(Error::new(
+            ErrorKind::Unsupported,
+            "udp not enabled by server",
+        ))
+    }
+
+    /// Gracefully close the connection (reference `Close()`:
+    /// CloseWithError(0x100) + transport/socket close). Idempotent; dropping
+    /// the connection also closes it.
+    pub fn close(&self) {
+        self.conn.close(CLOSE_CODE_OK, b"");
+        self.h3_driver.abort();
+    }
+}
+
+impl Drop for Hysteria2Connection {
+    fn drop(&mut self) {
+        self.conn.close(CLOSE_CODE_OK, b"");
+        self.h3_driver.abort();
+    }
+}
+
+/// Establish and authenticate a Hysteria2 connection.
+///
+/// * `server_addr` — pre-resolved server address (DNS is the caller's
+///   concern — aeris-connect/bootstrap layer, owner decision precedent).
+/// * `tls` — caller-built TLS config (trust store, cipher/browser profile);
+///   ALPN is overridden to `h3` internally.
+/// * `opts` — SNI, password, timeouts.
+/// * `rng` — randomness for the auth padding.
+pub async fn connect(
+    server_addr: SocketAddr,
+    tls: Arc<rustls::ClientConfig>,
+    opts: &ConnectOptions,
+    rng: &mut dyn Rng,
+) -> Result<Hysteria2Connection> {
+    // --- TLS: force ALPN h3; everything else is the caller's decision ---
+    let mut tls = (*tls).clone();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+        .map_err(|e| Error::with_context(ErrorKind::Io, "quic tls config", e.to_string()))?;
+
+    // --- QUIC transport: quinn defaults + keep-alive (reference client) ---
+    let mut transport = TransportConfig::default();
+    transport.keep_alive_interval(Some(opts.keep_alive_interval));
+    // CC: сменяемый контроллер. Референс меняет CC на живом соединении после
+    // auth (`SetCongestionControl` — фича форка quic-go); quinn фиксирует
+    // фабрику при dial → делегирующая обёртка + общий хэндл (см. `crate::cc`,
+    // отклонения задокументированы в доке модуля).
+    let cc_shared = SharedCc::new();
+    transport.congestion_controller_factory(Arc::new(SwapCcFactory {
+        shared: Arc::clone(&cc_shared),
+        cc_type: opts.cc.cc_type,
+    }));
+    let mut client_config = ClientConfig::new(Arc::new(quic_crypto));
+    client_config.transport_config(Arc::new(transport));
+
+    // --- Endpoint bound per server address family (doh_h3.rs pattern) ---
+    let bind: SocketAddr = match server_addr.ip() {
+        std::net::IpAddr::V4(_) => "0.0.0.0:0".parse().expect("static bind addr"),
+        std::net::IpAddr::V6(_) => "[::]:0".parse().expect("static bind addr"),
+    };
+    let mut endpoint = match &opts.obfs {
+        ObfsConfig::None => Endpoint::client(bind)
+            .map_err(|e| Error::with_context(ErrorKind::Io, "quic endpoint", e.to_string()))?,
+        // Обфускация: наша обёртка `AsyncUdpSocket` ниже quinn (см. модуль
+        // `crate::obfs`). Сокет биндится по семейству адреса, как и путь без
+        // обфускации: dual-stack не нужен — семейство определяет server_addr.
+        // Валидация конфигурации (PSK/gecko-размеры) — fail-closed внутри
+        // `ObfsSocket::new`.
+        _ => {
+            let socket = std::net::UdpSocket::bind(bind).map_err(|e| {
+                Error::with_context(ErrorKind::Io, "obfs socket bind", e.to_string())
+            })?;
+            // tokio требует nonblocking до `from_std` (иначе ошибка);
+            // опция наследуется duplicate-дескриптором.
+            socket.set_nonblocking(true).map_err(|e| {
+                Error::with_context(ErrorKind::Io, "obfs socket nonblocking", e.to_string())
+            })?;
+            // Duplicate того же эндпоинта (WSADuplicateSocketW): сырая
+            // отправка минует реактор токio (контракт quinn: одно-попыточная
+            // `try_send` с WouldBlock от ядра напрямую).
+            let raw = socket.try_clone().map_err(|e| {
+                Error::with_context(ErrorKind::Io, "obfs socket clone", e.to_string())
+            })?;
+            let io = tokio::net::UdpSocket::from_std(socket).map_err(|e| {
+                Error::with_context(ErrorKind::Io, "obfs socket tokio", e.to_string())
+            })?;
+            let obfs_socket = Arc::new(ObfsSocket::new(io, raw, &opts.obfs)?);
+            Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                obfs_socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(|e| {
+                Error::with_context(ErrorKind::Io, "quic endpoint (obfs)", e.to_string())
+            })?
+        }
+    };
+    endpoint.set_default_client_config(client_config);
+
+    // --- QUIC handshake ---
+    let connecting = endpoint
+        .connect(server_addr, opts.server_name.as_str())
+        .map_err(|e| Error::with_context(ErrorKind::Io, "quic connect setup", e.to_string()))?;
+    let conn = tokio::time::timeout(opts.handshake_timeout, connecting)
+        .await
+        .map_err(|_| Error::new(ErrorKind::Io, "quic handshake timed out"))?
+        .map_err(map_conn_error)?;
+
+    // --- HTTP/3 auth ---
+    let (info, h3_driver, h3_sender) = auth(&conn, opts, rng).await?;
+
+    // --- Выбор CC после auth (референс `client.go`: RxAuto → configured;
+    // иначе actualTx = min(serverRx, maxTx) → brutal).
+    let negotiated_tx = match select_cc(&info, &opts.cc) {
+        CcSelection::KeepConfigured => 0,
+        CcSelection::Brutal { bps } => {
+            cc_shared.switch_to_brutal(bps, opts.cc.disable_loss_compensation);
+            bps
+        }
+    };
+
+    // --- UDP session manager only when enabled (reference clientImpl) ---
+    let udp = if info.udp_enabled {
+        Some(UdpSessionManager::spawn(conn.clone()))
+    } else {
+        None
+    };
+
+    Ok(Hysteria2Connection {
+        endpoint,
+        conn,
+        info,
+        udp,
+        h3_driver,
+        h3_sender,
+        dial_timeout: opts.dial_timeout,
+        negotiated_tx,
+    })
+}
+
+/// Auth exchange over HTTP/3 (reference `connect()` auth section). Returns
+/// the parsed [`AuthInfo`], the h3 driver task (kept for connection
+/// lifetime; aborted by [`Hysteria2Connection::close`]) and one retained
+/// [`H3Sender`] clone (the last sender dropping would close the QUIC
+/// connection — module docs, step 4).
+async fn auth(
+    conn: &quinn::Connection,
+    opts: &ConnectOptions,
+    rng: &mut dyn Rng,
+) -> Result<(AuthInfo, tokio::task::JoinHandle<()>, H3Sender)> {
+    let timeout = opts.handshake_timeout;
+
+    let quic_conn = h3_quinn::Connection::new(conn.clone());
+    let (mut driver, mut send_request) = tokio::time::timeout(timeout, h3::client::new(quic_conn))
+        .await
+        .map_err(|_| Error::new(ErrorKind::Io, "h3 client timed out"))?
+        .map_err(|e| Error::with_context(ErrorKind::Io, "h3 client", e.to_string()))?;
+    // Retain one sender for the connection lifetime (h3 0.0.9 closes the
+    // QUIC connection when the LAST SendRequest drops — see module docs).
+    let retained_sender = send_request.clone();
+    // Drive the h3 layer in the background (doh_h3.rs pattern). The driver
+    // stays alive for the connection lifetime; raw streams/datagrams are
+    // independent of it (quinn's own ConnectionDriver does the I/O).
+    let driver_task = tokio::spawn(async move {
+        let _ = std::future::poll_fn(move |cx| driver.poll_close(cx)).await;
+    });
+
+    // Auth padding: [256, 2048) charset bytes (reference authRequestPadding).
+    // The charset is ASCII by construction; from_utf8 is a fail-closed guard.
+    let padding = AUTH_PADDING.generate(rng)?;
+    let padding_str = String::from_utf8(padding)
+        .map_err(|_| Error::new(ErrorKind::InvalidFrame, "padding is not valid UTF-8"))?;
+
+    let request = hyper::Request::builder()
+        .method(hyper::Method::POST)
+        .uri("https://hysteria/auth")
+        .header("Hysteria-Auth", opts.password.as_str())
+        .header("Hysteria-CC-RX", opts.client_rx.to_string())
+        .header("Hysteria-Padding", padding_str.as_str())
+        .body(())
+        .map_err(|e| Error::with_context(ErrorKind::Io, "auth request build", e.to_string()))?;
+
+    let mut stream = tokio::time::timeout(timeout, send_request.send_request(request))
+        .await
+        .map_err(|_| Error::new(ErrorKind::Io, "h3 send_request timed out"))?
+        .map_err(|e| Error::with_context(ErrorKind::Io, "h3 send_request", e.to_string()))?;
+    // No body (reference: nil Body) → END_STREAM via finish().
+    stream
+        .finish()
+        .await
+        .map_err(|e| Error::with_context(ErrorKind::Io, "h3 finish", e.to_string()))?;
+
+    let response = tokio::time::timeout(timeout, stream.recv_response())
+        .await
+        .map_err(|_| Error::new(ErrorKind::Io, "h3 recv_response timed out"))?
+        .map_err(|e| Error::with_context(ErrorKind::Io, "h3 recv_response", e.to_string()))?;
+
+    let status = response.status().as_u16();
+    if status != STATUS_AUTH_OK {
+        // Reference: AuthError{StatusCode} + CloseWithError(protocolError).
+        conn.close(CLOSE_CODE_PROTOCOL_ERROR, b"");
+        driver_task.abort();
+        return Err(Error::with_context(
+            ErrorKind::AuthFailed,
+            "auth rejected",
+            format!("status {status}"),
+        ));
+    }
+
+    // Parse response headers (reference AuthResponseFromHeader; the response
+    // Hysteria-Padding is ignored — the reference client never reads it).
+    let mut udp_enabled = false;
+    let mut rx_auto = false;
+    let mut rx = 0u64;
+    for (name, value) in response.headers() {
+        // Non-UTF8 header values are skipped (fail-safe: defaults stand).
+        let Ok(v) = value.to_str() else { continue };
+        match name.as_str() {
+            "hysteria-udp" => udp_enabled = parse_bool_lenient(v),
+            "hysteria-cc-rx" => {
+                if v == "auto" {
+                    rx_auto = true;
+                } else {
+                    // Reference ignores ParseUint errors → 0.
+                    rx = v.parse::<u64>().unwrap_or(0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok((
+        AuthInfo {
+            udp_enabled,
+            rx_auto,
+            rx,
+        },
+        driver_task,
+        // The local `send_request` drops here (end of auth()) — the retained
+        // clone keeps sender_count >= 1, so h3 does NOT tear the connection
+        // down (verified: without it the connection dies immediately after
+        // auth; the live bisect on 2026-12-24 pinned this exact mechanism).
+        retained_sender,
+    ))
+}
+
+/// Lenient bool parse mirroring `strconv.ParseBool` with the error ignored
+/// (reference: parse failure → false). Accepts the canonical forms only.
+fn parse_bool_lenient(s: &str) -> bool {
+    matches!(s, "1" | "t" | "T" | "true" | "TRUE" | "True")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bool_lenient_matches_strconv_parsebool() {
+        // strconv.ParseBool true-forms.
+        for s in ["1", "t", "T", "true", "TRUE", "True"] {
+            assert!(parse_bool_lenient(s), "{s:?} should parse true");
+        }
+        // False-forms and garbage → false (error ignored → default false).
+        for s in [
+            "0", "f", "F", "false", "FALSE", "False", "", "yes", "2", "tru",
+        ] {
+            assert!(!parse_bool_lenient(s), "{s:?} should parse false");
+        }
+    }
+
+    #[test]
+    fn options_default_timing() {
+        let opts = ConnectOptions::new("sni.example", "secret");
+        assert_eq!(opts.server_name, "sni.example");
+        assert_eq!(opts.client_rx, 0);
+        assert_eq!(opts.handshake_timeout, Duration::from_secs(10));
+        assert_eq!(opts.dial_timeout, Duration::from_secs(10));
+        assert_eq!(opts.keep_alive_interval, Duration::from_secs(10));
+        // Obfs по умолчанию выключен.
+        assert_eq!(opts.obfs, ObfsConfig::None);
+        // CC по умолчанию: bbr, без лимитов, компенсация включена.
+        assert_eq!(opts.cc, CcConfig::default());
+        // Secret redaction: Debug never contains the password.
+        let dbg = format!("{opts:?}");
+        assert!(!dbg.contains("secret"), "password leaked into Debug: {dbg}");
+        assert!(dbg.contains("sni.example"));
+    }
+
+    #[test]
+    fn with_cc_builder() {
+        let cc = CcConfig {
+            cc_type: crate::cc::CcType::Reno,
+            max_tx: 1_000_000,
+            disable_loss_compensation: true,
+        };
+        let opts = ConnectOptions::new("sni.example", "secret").with_cc(cc);
+        assert_eq!(opts.cc, cc);
+        // Debug содержит не-секретные поля CC.
+        let dbg = format!("{opts:?}");
+        assert!(dbg.contains("max_tx"), "cc в Debug: {dbg}");
+    }
+
+    #[test]
+    fn with_obfs_builder_and_debug_redaction() {
+        // Builder устанавливает обфускацию.
+        let opts = ConnectOptions::new("sni.example", "auth-secret").with_obfs(ObfsConfig::Gecko {
+            password: "obfs-secret".into(),
+            min_packet_size: 0,
+            max_packet_size: 0,
+        });
+        assert!(matches!(opts.obfs, ObfsConfig::Gecko { .. }));
+        // Оба секрета редактируются.
+        let dbg = format!("{opts:?}");
+        assert!(!dbg.contains("auth-secret"), "auth password leaked: {dbg}");
+        assert!(!dbg.contains("obfs-secret"), "obfs password leaked: {dbg}");
+    }
+}

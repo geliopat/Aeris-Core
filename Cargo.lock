@@ -85,6 +85,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-hysteria2"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "blake2",
+ "bytes",
+ "digest 0.10.7",
+ "h3",
+ "h3-quinn",
+ "hyper",
+ "quinn",
+ "quinn-proto",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "aeris-ipc"
 version = "0.1.0"
 dependencies = [
