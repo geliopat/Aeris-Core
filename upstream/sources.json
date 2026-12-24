@@ -375,5 +375,22 @@
     "license_metadata": "GPL-3.0",
     "license_status": "verified-copyleft-reference-only",
     "verification": "GitHub license API (GPL-3.0) 2026-12-24; baseline = тег v2.5.0 (2026-12-19; TUIC v5 по SPEC.md tuic-protocol/tuic); клиентская семантика tie-breaker — Mihomo af0c8cd6 (AGENTS §2); clean-room semantics only, no code transfer (AGENTS §2)"
+  },
+  {
+    "repository": "anytls/anytls-go",
+    "ref": "main",
+    "baseline": "fd6167acd6d73b9fa3e607659951847fbc9e6c50",
+    "interval_hours": 24,
+    "purpose": "AnyTLS protocol reference implementation (D-47): reference server on stand + protocol specification (docs/protocol.md)",
+    "role": "primary stage 6 reference (AnyTLS live oracle)",
+    "roadmap_stages": [6],
+    "applicability": "AnyTLS server behaviour for live interop on stand (D-47); Go reference implementation (cmd/anytls-server, cmd/anytls-client); stand binary is test infrastructure, outside the product dependency graph; semantics via clean-room (docs/protocol.md + wire observations)",
+    "observed_sha": "fd6167acd6d73b9fa3e607659951847fbc9e6c50",
+    "observed_on": "2026-12-24",
+    "researched_sha": null,
+    "approved_implementation_sha": null,
+    "license_metadata": "NONE (no LICENSE file; no license statement in README)",
+    "license_status": "no-license-grant-test-infrastructure-only",
+    "verification": "GitHub repo inspection 2026-12-24: LICENSE-файл отсутствует (root listing), в README упоминаний лицензии нет — лицензионного гранта нет; README позиционирует репозиторий как «参考实现» (референсная/демо-реализация; небезопасные дефолты сервера/клиента) — использование строго как тест-инфраструктура стенда (бинарник вне графа продукта); семантика — clean-room по docs/protocol.md + наблюдениям wire; клиентская семантика tie-breaker — Mihomo af0c8cd6 transport/anytls (AGENTS §2); baseline = HEAD main (2026-08-03; функциональный тег v0.0.13 = 9666872, 2026-06-27); альтернативы отклонены: anytls/sing-anytls (плагин sing-box), break-gfw/anytls-rs (сторонняя реализация) — не каноничны"
   }
 ]
