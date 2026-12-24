@@ -1694,4 +1694,103 @@ mod tests {
         );
         assert!(check(&proxy, "vmess").is_ok());
     }
+
+    // --- D-54 batch 2: type guards on the remaining scalar arms ----------
+
+    #[test]
+    fn reality_short_id_must_be_a_string() {
+        // check_reality_opts: a present non-string short-id fails closed
+        // (the null filter keeps `short-id: null` = "not set").
+        let proxy = with(
+            &base("vless"),
+            "reality-opts",
+            json!({ "public-key": TEST_PUBLIC_KEY, "short-id": 123 }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(
+            &base("vless"),
+            "reality-opts",
+            json!({ "public-key": TEST_PUBLIC_KEY, "short-id": null }),
+        );
+        assert!(check(&proxy, "vless").is_ok());
+    }
+
+    #[test]
+    fn xhttp_mode_must_be_a_string() {
+        // check_xhttp_opts: mode is shape-checked as a string; null keeps
+        // the reference "auto" default, a non-string fails closed.
+        let proxy = with(&base("vless"), "xhttp-opts", json!({ "mode": 123 }));
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(&base("vless"), "xhttp-opts", json!({ "mode": null }));
+        assert!(check(&proxy, "vless").is_ok());
+    }
+
+    #[test]
+    fn http_opts_headers_reject_blank_keys() {
+        // check_multi_value_headers: blank keys fail closed (the value
+        // shapes are covered by http_opts_field_types).
+        let proxy = with(
+            &base("vless"),
+            "http-opts",
+            json!({ "headers": { "  ": ["x"] } }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        // A valid multi-value map stays accepted.
+        let proxy = with(
+            &base("vless"),
+            "http-opts",
+            json!({ "headers": { "Host": ["cdn.example", "alt.example"] } }),
+        );
+        assert!(check(&proxy, "vless").is_ok());
+    }
+
+    #[test]
+    fn download_settings_special_blocks_and_unknown_keys() {
+        // Unknown key fails closed.
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "download-settings": { "typo-field": 1 } }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        // headers: check_string_map semantics (non-empty keys, plain string
+        // values, empty values allowed).
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({
+                "download-settings": { "headers": { "Host": "dl.example", "X-Empty": "" } }
+            }),
+        );
+        assert!(check(&proxy, "vless").is_ok());
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "download-settings": { "headers": { " ": "x" } } }),
+        );
+        assert!(check(&proxy, "vless").is_err()); // blank key
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "download-settings": { "headers": { "Host": ["x"] } } }),
+        );
+        assert!(check(&proxy, "vless").is_err()); // not a plain string
+        // reuse-settings: the XMUX schema applies inside download-settings.
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({
+                "download-settings": {
+                    "reuse-settings": { "max-concurrency": "4", "h-keep-alive-period": 30 }
+                }
+            }),
+        );
+        assert!(check(&proxy, "vless").is_ok());
+        let proxy = with(
+            &base("vless"),
+            "xhttp-opts",
+            json!({ "download-settings": { "reuse-settings": { "max-conn": "4" } } }),
+        );
+        assert!(check(&proxy, "vless").is_err()); // unknown XMUX key
+    }
 }

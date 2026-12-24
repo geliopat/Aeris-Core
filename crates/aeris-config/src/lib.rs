@@ -27,14 +27,13 @@ const BUILTINS: &[&str] = &[
     "ZAPRET",
     "DIRECT-NO-ZAPRET",
 ];
-const GROUP_TYPES: &[&str] = &[
-    "select",
-    "url-test",
-    "fallback",
-    "load-balance",
-    "smart",
-    "adaptive",
-];
+// The Mihomo baseline group types. `relay` was removed upstream; the
+// FlClash-ecosystem extensions `smart`/`adaptive` are excluded from the
+// Aeris scope by owner decision D-39 — aeris-routing rejects them at
+// compile time (GroupKind::parse), so the config boundary fails closed
+// at the earliest point instead of accepting types the runtime cannot
+// compile.
+const GROUP_TYPES: &[&str] = &["select", "url-test", "fallback", "load-balance"];
 const PROTOCOLS: &[&str] = &[
     "vless",
     "vmess",
@@ -962,6 +961,11 @@ impl UserRules {
         let mut remaining = MAX_DECODED_SCALAR_BYTES;
         for entry in &entries {
             let size = entry.text.len();
+            // Defensive double-check (unreachable through the current
+            // constructors): UserRule::new already caps every entry at
+            // MAX_INPUT_BYTES and the decoder bounds parsed scalars below
+            // it; the guard fails closed if a future constructor bypasses
+            // the bound.
             if size > MAX_INPUT_BYTES {
                 return Err(Error::TooLarge);
             }

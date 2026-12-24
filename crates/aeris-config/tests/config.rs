@@ -986,3 +986,236 @@ geox-url: 'x'\n",
     assert!(doc.proxy_providers().is_none());
     assert!(doc.geox_url().is_none());
 }
+
+// ---------------------------------------------------------------------------
+// D-54 batch 2: per-line gap closure (config boundary)
+// ---------------------------------------------------------------------------
+
+/// Unique temp directory under the system temp folder; removed on drop.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "aeris-config-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("temp dir created");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn error_display_messages_carry_paths_only() {
+    // Every variant renders a generic message; Shape/Reference carry the
+    // field path only, never a supplied value (diagnostics policy).
+    assert_eq!(Error::Read.to_string(), "cannot read configuration");
+    assert_eq!(
+        Error::TooLarge.to_string(),
+        "configuration exceeds input size limit"
+    );
+    assert_eq!(Error::Encoding.to_string(), "configuration is not UTF-8");
+    assert_eq!(
+        Error::Syntax.to_string(),
+        "invalid, duplicate, or unsupported YAML; input omitted"
+    );
+    assert_eq!(
+        Error::Shape("a.b".to_owned()).to_string(),
+        "invalid structure at a.b"
+    );
+    assert_eq!(
+        Error::Reference("a.b".to_owned()).to_string(),
+        "unresolved reference at a.b"
+    );
+    assert_eq!(Error::Cycle.to_string(), "cyclic proxy/group dependency");
+    assert_eq!(
+        Error::DuplicateName.to_string(),
+        "duplicate or reserved proxy/group name"
+    );
+    // The std::error::Error surface adds no source detail.
+    assert!(std::error::Error::source(&Error::Cycle).is_none());
+}
+
+#[test]
+fn group_types_outside_the_approved_set_fail_closed() {
+    // D-39: the approved group-type set is select/url-test/fallback/
+    // load-balance. `relay` was removed upstream; the FlClash extensions
+    // `smart`/`adaptive` are out of scope. aeris-routing rejects them at
+    // compile time (GroupKind::parse), so the config boundary must fail
+    // closed at the earliest point.
+    for kind in ["bogus", "relay", "smart", "adaptive"] {
+        let source = format!("proxy-groups: [{{name: A, type: {kind}, proxies: [DIRECT]}}]");
+        assert_eq!(
+            parse(&source).check(),
+            Err(Error::Shape("proxy-groups[].type".to_owned())),
+            "type {kind:?} must be rejected"
+        );
+    }
+    for kind in ["select", "url-test", "fallback", "load-balance"] {
+        let source = format!("proxy-groups: [{{name: A, type: {kind}, proxies: [DIRECT]}}]");
+        parse(&source).check().expect("approved type {kind}");
+    }
+}
+
+#[test]
+fn tun_section_without_stack_passes_the_enum_guard() {
+    // enum_field's absent-field branch: `tun` present without `stack`
+    // keeps the reference default (every tun field is optional).
+    let source = "mode: rule\ntun:\n  enable: true\n";
+    parse(source).check().expect("tun without stack");
+    // A present non-string stack still fails closed.
+    let source = "mode: rule\ntun:\n  stack: 42\n";
+    assert_eq!(
+        parse(source).check(),
+        Err(Error::Shape("stack".to_owned())),
+        "non-string stack rejected"
+    );
+}
+
+#[test]
+fn fake_ip_range_non_string_types_fail_closed() {
+    // fake-ip-range/range6 shape checks apply while fake-ip mode is
+    // active; a present non-string value fails closed.
+    let source = "mode: rule\ndns:\n  enhanced-mode: fake-ip\n  fake-ip-range: 42\n";
+    assert_eq!(
+        parse(source).check(),
+        Err(Error::Shape("fake-ip-range".to_owned()))
+    );
+    let source = "mode: rule\ndns:\n  enhanced-mode: fake-ip\n  fake-ip-range6: [192.168.0.0/56]\n";
+    assert_eq!(
+        parse(source).check(),
+        Err(Error::Shape("fake-ip-range6".to_owned()))
+    );
+    // Null keeps the reference default (not set).
+    let source = "mode: rule\ndns:\n  enhanced-mode: fake-ip\n  fake-ip-range: null\n";
+    parse(source).check().expect("null fake-ip-range");
+}
+
+#[test]
+fn match_and_matcher_rules_reject_empty_parts() {
+    // MATCH: the target must be present, non-empty and the only part.
+    for source in ["rules: ['MATCH,']", "rules: ['MATCH, DIRECT, extra']"] {
+        assert_eq!(
+            parse(source).check(),
+            Err(Error::Shape("rules[].MATCH".to_owned())),
+            "{source}"
+        );
+    }
+    // Matcher rules: matcher and target both required and non-empty.
+    for source in [
+        "rules: ['DOMAIN,,DIRECT']",
+        "rules: ['DOMAIN-SUFFIX,example.org,']",
+        "rules: ['IP-CIDR,198.18.0.0/16,']",
+    ] {
+        assert_eq!(
+            parse(source).check(),
+            Err(Error::Shape("rules[]".to_owned())),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn provider_names_reject_blank_keys() {
+    // provider_names: a blank provider name fails closed at the boundary.
+    for field in ["rule-providers", "proxy-providers"] {
+        let source = format!("{field}: {{\"   \": {{}}}}\n");
+        assert_eq!(
+            parse(&source).check(),
+            Err(Error::Shape(field.to_owned())),
+            "{field} blank key"
+        );
+    }
+}
+
+#[test]
+fn graph_sort_visits_nodes_with_several_predecessors() {
+    // check_graph topological sort: C has two predecessors, so its
+    // in-degree passes through 2 -> 1 (no push) before 1 -> 0 (push).
+    let source = concat!(
+        "proxy-groups:\n",
+        "  - {name: A, type: select, proxies: [C]}\n",
+        "  - {name: B, type: select, proxies: [C]}\n",
+        "  - {name: C, type: select, proxies: [DIRECT]}\n",
+        "rules: ['MATCH,A']",
+    );
+    parse(source)
+        .check()
+        .expect("valid DAG with a shared child");
+}
+
+#[test]
+fn user_rules_after_match_are_counted() {
+    // User rules are checked before provider rules; a MATCH inside the
+    // user rules sets the matched flag, later user rules and the provider
+    // rules are counted as post-MATCH.
+    let rules = UserRules::parse("['MATCH,DIRECT', 'DOMAIN,example.org,DIRECT']").expect("rules");
+    let document = parse("mode: rule\nrules: ['MATCH,DIRECT']");
+    let report = document.check_with_user_rules(Some(&rules)).expect("check");
+    assert_eq!(report.user_rules_after_match, 1);
+    assert_eq!(report.rules_after_match, 1);
+}
+
+#[test]
+fn proxies_accessor_exposes_the_raw_array_only() {
+    // proxies(): the raw decoded array; no validation, no defaults.
+    let document = parse(
+        "mode: rule\nproxies:\n  - {name: A, type: socks5, server: proxy.example, port: 1080}\n  - {name: B, type: socks5, server: proxy.example, port: 1081}\n",
+    );
+    assert_eq!(document.proxies().map(<[_]>::len), Some(2));
+    // Absent.
+    assert_eq!(parse("mode: rule").proxies(), None);
+    // Not an array: strict raw read yields None (parse does not validate).
+    assert_eq!(parse("mode: rule\nproxies: 42").proxies(), None);
+}
+
+#[test]
+fn read_files_apply_size_and_encoding_guards() {
+    // ConfigDocument::read and UserRules::read share the bounded-read,
+    // size-limit and UTF-8 policy; diagnostics never carry the path.
+    let dir = TempDir::new("bounded-read");
+    // Missing file.
+    assert!(matches!(
+        ConfigDocument::read(&dir.path().join("absent.yaml")),
+        Err(Error::Read)
+    ));
+    assert!(matches!(
+        UserRules::read(&dir.path().join("absent.yaml")),
+        Err(Error::Read)
+    ));
+    // Oversized file: the bounded read stops at MAX_INPUT_BYTES + 1.
+    let big = dir.path().join("big.yaml");
+    std::fs::write(&big, vec![b'a'; MAX_INPUT_BYTES + 1]).expect("write oversized file");
+    assert!(matches!(ConfigDocument::read(&big), Err(Error::TooLarge)));
+    assert!(matches!(UserRules::read(&big), Err(Error::TooLarge)));
+    // Invalid UTF-8.
+    let bad = dir.path().join("bad.yaml");
+    std::fs::write(&bad, [0xff, 0xfe, 0x00, 0x80]).expect("write invalid utf-8");
+    assert!(matches!(ConfigDocument::read(&bad), Err(Error::Encoding)));
+    assert!(matches!(UserRules::read(&bad), Err(Error::Encoding)));
+    // A valid file round-trips through the same pipeline (both readers).
+    let good = dir.path().join("good.yaml");
+    std::fs::write(&good, b"['DOMAIN,example.org,DIRECT']").expect("write valid rules");
+    let rules = UserRules::read(&good).expect("user rules");
+    assert_eq!(rules.entries().len(), 1);
+    assert_eq!(rules.entries()[0].text(), "DOMAIN,example.org,DIRECT");
+    // ConfigDocument::read succeeds on a valid profile and keeps the text.
+    let profile = dir.path().join("profile.yaml");
+    std::fs::write(&profile, b"mode: rule\n").expect("write valid profile");
+    let document = ConfigDocument::read(&profile).expect("document");
+    assert_eq!(document.original(), "mode: rule\n");
+    assert!(document.check().is_ok());
+}
