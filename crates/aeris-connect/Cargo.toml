@@ -89,6 +89,12 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws
 # itself (DEPENDENCY-POLICY: pinned workspace-internal crate, no external
 # surface).
 aeris-websocket = { version = "=0.1.0", path = "../aeris-websocket" }
+# GUN transport (P2 срез I): clean-room паритет mihomo `transport/gun`
+# @ af0c8cd6, проводной формат совместим с Xray `transport/internet/grpc`
+# @ cb0b20e. Зависимости крейта (h2 — вендоренный форк через
+# patch.crates-io, http/bytes/tokio) уже в графе workspace — ноль новых
+# внешних узлов (DEPENDENCY-POLICY).
+aeris-gun = { version = "=0.1.0", path = "../aeris-gun" }
 # SHA-1 one-shot digest for the VMess UUIDv5 derivation fallback (the
 # sing-vmess client resolves non-canonical user ids via uuid.NewV5(Nil, id);
 # gofrs/uuid parity vectors committed in the module tests). D-30 backend:

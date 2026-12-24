@@ -6,19 +6,20 @@
 //! TLS upgrade → Trojan request header → typed session (TCP stream / UDP
 //! datagram association).
 //!
-//! # Transport surface (slice B + P2 срез H)
+//! # Transport surface (slice B + P2 срезы H, I)
 //!
 //! Proven and served here: **TCP + TLS** (the `connect_node` pattern,
 //! mirrored function-by-function) with both session commands (TCP header +
 //! raw stream; UDP association with per-datagram framing), plus the P2
 //! срез H **WebSocket** transport (`network: ws`, включая `v2ray-http-
-//! upgrade`). Fail-closed on everything else:
+//! upgrade`), plus the P2 срез I **GUN** transport (`network: grpc`,
+//! [`aeris_gun`]). Fail-closed on everything else:
 //!
-//! * `network` other than `tcp`/`ws` (http/h2/grpc/gun) —
+//! * `network` other than `tcp`/`ws`/`grpc` (http/h2/mkcp/quic) —
 //!   [`ConnectError::Unsupported`]. NOTE: `network: http` — mihomo-курёзность
 //!   (trojan-адаптер проваливает http в ветку tcp); Aeris отклоняет явно
 //!   (строже, документированное отклонение). Mihomo transport parity
-//!   (grpc/h2/gun) — очередь P2 (PARITY §8).
+//!   (h2/mkcp/quic) — очередь P2 (PARITY §8).
 //! * `tls: false` (plaintext) — [`ConnectError::Unsupported`], mirroring the
 //!   VLESS/VMess slice precedent (TLS is mandatory on this surface).
 //! * `reality-opts` on a Trojan node — [`ConnectError::Unsupported`]: the
@@ -45,7 +46,8 @@
 //! * `client-fingerprint`: not consumed by this slice (VMess slice A
 //!   precedent); the TLS configuration comes from the caller. `alpn` —
 //!   consumed by the P2 срез H ALPN-матрица (ws → нодный `alpn` ??
-//!   `DefaultWebsocketALPN`; tcp → профиль вызывающей стороны без изменений).
+//!   `DefaultWebsocketALPN`; grpc → хардкод `["h2"]`, нодный `alpn`
+//!   игнорируется; tcp → профиль вызывающей стороны без изменений).
 //!
 //! # Secret hygiene
 //!
@@ -58,7 +60,7 @@ use std::sync::Arc;
 use aeris_transport::Transport;
 use rustls::ClientConfig;
 
-use crate::{ConnectError, NodeNetwork, TargetSpec, WsOpts};
+use crate::{ConnectError, GrpcOpts, NodeNetwork, TargetSpec, WsOpts};
 
 // ---------------------------------------------------------------------------
 // Session type aliases over the transport stream (P2 срез H)
@@ -99,13 +101,16 @@ pub struct TrojanNodeSpec {
     pub server_name: Option<String>,
     /// `udp`: the node accepts UDP associations.
     pub udp: bool,
-    /// Transport network (`proxies[].network`): `tcp` (default) или `ws`;
-    /// всё прочее (включая mihomo-курёзность `http` → tcp-ветка)
+    /// Transport network (`proxies[].network`): `tcp` (default), `ws` или
+    /// `grpc`; всё прочее (включая mihomo-курёзность `http` → tcp-ветка)
     /// отклоняется на разборе.
     pub network: NodeNetwork,
     /// `ws-opts` (используется только при `network == Ws`; при другом
     /// транспорте инертен — семантика mihomo).
     pub ws_opts: Option<WsOpts>,
+    /// `grpc-opts` (используется только при `network == Grpc`; при другом
+    /// транспорте инертен — семантика mihomo).
+    pub grpc_opts: Option<GrpcOpts>,
     /// Нодный `alpn` (ALPN-матрица — [`crate::transport_alpn`]: trojan ws →
     /// нодный `alpn` ?? `DefaultWebsocketALPN`; tcp → профиль вызывающей
     /// стороны без изменений).
@@ -135,7 +140,7 @@ impl TrojanNodeSpec {
     /// concern from node identity.
     ///
     /// Fail-closed on this slice's scope (see the module docs): Trojan over
-    /// TCP or WebSocket with TLS is served; a `network` outside that set
+    /// TCP, WebSocket or GUN with TLS is served; a `network` outside that set
     /// (включая mihomo-курёзность `http`), `tls: false`, `reality-opts`, the
     /// Mihomo-only add-on blocks, or a missing/empty `password` are rejected
     /// rather than silently downgraded.
@@ -171,11 +176,11 @@ impl TrojanNodeSpec {
             .and_then(|p| u16::try_from(p).ok())
             .ok_or(ConnectError::InvalidField("proxies[].port"))?;
 
-        // Network: `tcp` (default) и `ws` имеют проверенные connect-пути
-        // (P2 срез H добавил ws). `http` — mihomo-курёзность (trojan-адаптер
-        // проваливает http в ветку tcp); Aeris отклоняет явно (строже,
-        // документированное отклонение). grpc/h2/gun — очередь P2
-        // (PARITY §8).
+        // Network: `tcp` (default), `ws` и `grpc` имеют проверенные
+        // connect-пути (P2 срез I добавил grpc). `http` — mihomo-курёзность
+        // (trojan-адаптер проваливает http в ветку tcp); Aeris отклоняет
+        // явно (строже, документированное отклонение). h2/mkcp/quic —
+        // очередь P2 (PARITY §8).
         let network = match obj
             .get("network")
             .and_then(serde_json::Value::as_str)
@@ -183,6 +188,7 @@ impl TrojanNodeSpec {
         {
             "tcp" => NodeNetwork::Tcp,
             "ws" => NodeNetwork::Ws,
+            "grpc" => NodeNetwork::Grpc,
             _ => return Err(ConnectError::Unsupported("network")),
         };
 
@@ -226,11 +232,12 @@ impl TrojanNodeSpec {
             Some(_) => return Err(ConnectError::InvalidField("proxies[].udp")),
         };
 
-        // Transport option blocks (P2 срез H): ws-opts разбираются
-        // fail-closed независимо от `network` (при network=tcp инертен —
-        // семантика mihomo); http-opts у троjan-носителя нет (mihomo
-        // trojan-адаптер: только ws-opts + grpc-opts).
+        // Transport option blocks (P2 срез H + I): ws-opts/grpc-opts
+        // разбираются fail-closed независимо от `network` (при network=tcp
+        // инертен — семантика mihomo); http-opts у trojan-носителя нет
+        // (mihomo trojan-адаптер: только ws-opts + grpc-opts).
         let ws_opts = crate::parse_ws_opts(obj)?;
+        let grpc_opts = crate::parse_grpc_opts(obj)?;
         let alpn = crate::optional_str_array(obj, "alpn", "proxies[].alpn")?;
 
         Ok(Self {
@@ -241,6 +248,7 @@ impl TrojanNodeSpec {
             udp,
             network,
             ws_opts,
+            grpc_opts,
             alpn,
             target,
         })
@@ -279,21 +287,24 @@ fn trojan_target_address(host: &str) -> Result<aeris_trojan::Address, ConnectErr
 /// доступном адресе авторитетен (без cross-family retry), matching
 /// `connect_node`.
 ///
-/// SNI/Host-семантика (mihomo trojan.go + transport/trojan/websocket.go @
-/// `af0c8cd6`): TLS ServerName = `sni` (пустой/отсутствующий → хост узла —
-/// отката на кастомный Host из ws-opts НЕТ, в отличие от vless/vmess);
-/// WS Host (дефолт апгрейда) = `sni` ?? хост узла (`wsOpts.Host`), кастомный
-/// `Host` из ws-opts.headers переопределяет в хендшейке.
+/// SNI/Host-семантика (mihomo trojan.go + transport/trojan/websocket.go +
+/// GUN-ветка trojan.go @ `af0c8cd6`): TLS ServerName = `sni` ?? хост узла
+/// (оркл дефолтит SNI сервером на инициализации, trojan.go:286-287; отката
+/// на кастомный Host из ws-opts НЕТ, в отличие от vless/vmess); WS Host
+/// (дефолт апгрейда) = `sni` ?? хост узла (`wsOpts.Host`), кастомный `Host`
+/// из ws-opts.headers переопределяет в хендшейке; GUN Host (`:authority`) =
+/// тот же разрешённый `sni` ?? хост узла (оркл GUN-ветка: `option.SNI`
+/// после дефолта).
 async fn dial_stream(
     spec: &TrojanNodeSpec,
     transport: &Transport,
     tls: &Arc<ClientConfig>,
 ) -> Result<TrojanStream, ConnectError> {
-    // TLS SNI: существующая семантика (`server_name_for`: сервер → перекрытие;
-    // пустая строка → InvalidTarget) для tcp; для ws пустой `sni` откатывается
-    // на хост узла (websocket.go: wsOpts.Host = sni ?? host).
+    // TLS SNI: ws и grpc — `sni` ?? хост узла (оркл-дефолт SNI = сервер);
+    // tcp — существующая семантика (`server_name_for`: сервер → перекрытие;
+    // пустая строка → InvalidTarget).
     let tls_sni = match spec.network {
-        NodeNetwork::Ws => {
+        NodeNetwork::Ws | NodeNetwork::Grpc => {
             let name = spec
                 .server_name
                 .as_deref()
@@ -303,13 +314,14 @@ async fn dial_stream(
                 .map_err(|_| ConnectError::InvalidTarget)?
         }
         NodeNetwork::Tcp => crate::server_name_for(&spec.server, spec.server_name.as_deref())?,
-        // Отсекается на разборе (from_proxy_json): только tcp/ws.
+        // Отсекается на разборе (from_proxy_json): только tcp/ws/grpc.
         NodeNetwork::Http | NodeNetwork::XHttp => {
             return Err(ConnectError::Unsupported("network"));
         }
     };
     // ALPN-матрица: trojan ws → нодный alpn ?? DefaultWebsocketALPN
-    // (["http/1.1"]); tcp → профиль вызывающей стороны без изменений.
+    // (["http/1.1"]); grpc → хардкод ["h2"] (нодный alpn игнорируется);
+    // tcp → профиль вызывающей стороны без изменений.
     let tls_cfg = crate::tls_with_alpn(
         tls,
         crate::transport_alpn(spec.network, true, spec.alpn.as_deref()),
@@ -327,6 +339,27 @@ async fn dial_stream(
         }
         _ => None,
     };
+    // GUN-параметры (оркл trojan.go GUN-ветка: gun Host = `option.SNI` —
+    // после оркл-дефолта SNI = сервер; тот же разрешённый путь, что и TLS
+    // SNI; фолбэка на кастомный Host нет).
+    let gun = match spec.network {
+        NodeNetwork::Grpc => {
+            let opts = spec.grpc_opts.clone().unwrap_or_default();
+            let host = spec
+                .server_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&spec.server)
+                .to_owned();
+            Some(aeris_gun::GunConfig {
+                service_name: opts.service_name,
+                user_agent: opts.user_agent,
+                host,
+                ping_interval_secs: opts.ping_interval,
+            })
+        }
+        _ => None,
+    };
     crate::dial_transport(
         transport,
         &spec.server,
@@ -337,6 +370,7 @@ async fn dial_stream(
         crate::TransportUpgrade {
             ws: ws_options.as_ref(),
             http: None,
+            gun,
         },
     )
     .await
@@ -476,11 +510,11 @@ mod tests {
 
     #[test]
     fn unsupported_networks_rejected() {
-        // P2 срез H: подаются tcp/ws. `http` — mihomo-курёзность (троjan-
-        // адаптер проваливает http в ветку tcp); Aeris отклоняет явно
-        // (строже, документированное отклонение). grpc/h2/gun/quic/mkcp —
+        // P2 срез I: подаются tcp/ws/grpc. `http` — mihomo-курёзность
+        // (trojan-адаптер проваливает http в ветку tcp); Aeris отклоняет
+        // явно (строже, документированное отклонение). h2/gun/quic/mkcp —
         // очередь P2 (PARITY §8).
-        for net in ["http", "h2", "grpc", "gun", "quic", "mkcp"] {
+        for net in ["http", "h2", "gun", "quic", "mkcp"] {
             let err =
                 TrojanNodeSpec::from_proxy_json(&trojan_json(json!({ "network": net })), target())
                     .unwrap_err();
@@ -505,6 +539,29 @@ mod tests {
         // tcp по умолчанию.
         let spec = TrojanNodeSpec::from_proxy_json(&trojan_json(json!({})), target()).expect("tcp");
         assert_eq!(spec.network, NodeNetwork::Tcp);
+    }
+
+    #[test]
+    fn grpc_network_parses_with_opts() {
+        // P2 срез I: grpc принимается; grpc-opts парсятся (инертны при
+        // чужой сети — семантика mihomo).
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "network": "grpc",
+                "grpc-opts": { "grpc-service-name": "TrojanSvc", "max-streams": 4 }
+            })),
+            target(),
+        )
+        .expect("grpc");
+        assert_eq!(spec.network, NodeNetwork::Grpc);
+        let opts = spec.grpc_opts.expect("grpc-opts");
+        assert_eq!(opts.service_name, "TrojanSvc");
+        assert_eq!(opts.max_streams, 4);
+        // Пустой grpc-opts блок отсутствует → None (дефолты на диале).
+        let spec =
+            TrojanNodeSpec::from_proxy_json(&trojan_json(json!({ "network": "grpc" })), target())
+                .expect("grpc bare");
+        assert!(spec.grpc_opts.is_none());
     }
 
     #[test]

@@ -6,15 +6,16 @@
 //! TLS upgrade → VMess handshake → typed session (TCP stream / UDP datagram /
 //! packet-addr / XUDP-Mux).
 //!
-//! # Transport surface (slice A + P2 срез H)
+//! # Transport surface (slice A + P2 срезы H, I)
 //!
 //! Proven and served here: **TCP + TLS** (the `connect_node` pattern, mirrored
 //! function-by-function) with all four VMess session commands, plus the P2
 //! срез H transports: **WebSocket** (`network: ws`, включая `v2ray-http-
 //! upgrade`) и **plain HTTP** (`network: http`, Mihomo `StreamHTTPConn`
-//! семантика). Fail-closed on everything else:
+//! семантика), plus the P2 срез I transport: **GUN** (`network: grpc`,
+//! `aeris-gun`). Fail-closed on everything else:
 //!
-//! * `network` other than `tcp`/`ws`/`http` (h2/grpc/mkcp/mekya/gun/quic) —
+//! * `network` other than `tcp`/`ws`/`http`/`grpc` (h2/mkcp/mekya/quic) —
 //!   [`ConnectError::Unsupported`]; Mihomo transport parity is the P2 queue
 //!   (PARITY §8), the gap is Aeris-level and identical across protocols.
 //! * `tls: false` (plaintext) — [`ConnectError::Unsupported`], mirroring the
@@ -50,7 +51,7 @@ use std::sync::Arc;
 use aeris_transport::Transport;
 use rustls::ClientConfig;
 
-use crate::{ConnectError, HttpOpts, NodeNetwork, TargetSpec, WsOpts};
+use crate::{ConnectError, GrpcOpts, HttpOpts, NodeNetwork, TargetSpec, WsOpts};
 
 // ---------------------------------------------------------------------------
 // Session type aliases over the transport stream (P2 срез H)
@@ -122,6 +123,9 @@ pub struct VmessNodeSpec {
     pub ws_opts: Option<WsOpts>,
     /// `http-opts` (используется только при `network == Http`).
     pub http_opts: Option<HttpOpts>,
+    /// `grpc-opts` (используется только при `network == Grpc`; при другом
+    /// транспорте инертен — семантика mihomo).
+    pub grpc_opts: Option<GrpcOpts>,
     /// Нодный `alpn` (ALPN-матрица — [`crate::transport_alpn`]: vmess ws →
     /// хардкод `http/1.1`, нодный `alpn` игнорируется; http → нодный `alpn`;
     /// tcp → профиль вызывающей стороны без изменений).
@@ -137,8 +141,8 @@ impl VmessNodeSpec {
     /// concern from node identity.
     ///
     /// Fail-closed on this slice's scope (see the module docs): VMess over
-    /// TCP / WebSocket / plain HTTP with TLS is served; a `network` outside
-    /// that set (h2/grpc/gun/mkcp/…), `tls: false`, `reality-opts`, an
+    /// TCP / WebSocket / plain HTTP / GUN with TLS is served; a `network`
+    /// outside that set (h2/mkcp/quic/…), `tls: false`, `reality-opts`, an
     /// unknown `cipher`/`packet-encoding` value, a missing `uuid`/`cipher`,
     /// or a malformed field is rejected rather than silently downgraded.
     pub fn from_proxy_json(
@@ -171,9 +175,9 @@ impl VmessNodeSpec {
             .and_then(|p| u16::try_from(p).ok())
             .ok_or(ConnectError::InvalidField("proxies[].port"))?;
 
-        // Network: `tcp` (default), `ws` и `http` имеют проверенные
-        // connect-пути (P2 срез H добавил ws/http); остальное отклоняется
-        // fail-closed (h2/grpc/gun/mkcp/quic — очередь P2, PARITY §8).
+        // Network: `tcp` (default), `ws`, `http` и `grpc` имеют проверенные
+        // connect-пути (P2 срез I добавил grpc); остальное отклоняется
+        // fail-closed (h2/quic/mkcp — очередь P2, PARITY §8).
         let network = match obj
             .get("network")
             .and_then(serde_json::Value::as_str)
@@ -182,6 +186,7 @@ impl VmessNodeSpec {
             "tcp" => NodeNetwork::Tcp,
             "ws" => NodeNetwork::Ws,
             "http" => NodeNetwork::Http,
+            "grpc" => NodeNetwork::Grpc,
             _ => return Err(ConnectError::Unsupported("network")),
         };
 
@@ -255,11 +260,12 @@ impl VmessNodeSpec {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
 
-        // Transport option blocks (P2 срез H): разбираются fail-closed
+        // Transport option blocks (P2 срез H + I): разбираются fail-closed
         // независимо от `network`; при несоответствующем транспорте блок
         // инертен (семантика mihomo).
         let ws_opts = crate::parse_ws_opts(obj)?;
         let http_opts = crate::parse_http_opts(obj)?;
+        let grpc_opts = crate::parse_grpc_opts(obj)?;
         let alpn = crate::optional_str_array(obj, "alpn", "proxies[].alpn")?;
 
         Ok(Self {
@@ -277,6 +283,7 @@ impl VmessNodeSpec {
             network,
             ws_opts,
             http_opts,
+            grpc_opts,
             alpn,
             target,
         })
@@ -450,6 +457,16 @@ async fn dial_stream(
         }
         _ => None,
     };
+    // GUN-параметры (оркл: gun Host = servername ?? host:port).
+    let gun = match spec.network {
+        NodeNetwork::Grpc => Some(crate::gun_config_vless_vmess(
+            &spec.server,
+            spec.port,
+            spec.server_name.as_deref(),
+            spec.grpc_opts.as_ref(),
+        )),
+        _ => None,
+    };
     crate::dial_transport(
         transport,
         &spec.server,
@@ -460,6 +477,7 @@ async fn dial_stream(
         crate::TransportUpgrade {
             ws: ws_options.as_ref(),
             http,
+            gun,
         },
     )
     .await
@@ -933,9 +951,9 @@ mod tests {
             VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "uuid": "" })), target()),
             Err(ConnectError::InvalidField("proxies[].uuid"))
         ));
-        // Unsupported networks: P2 срез H подаёт tcp/ws/http; остальное
-        // (h2/grpc/gun/quic/mkcp — очередь P2) отклоняется fail-closed.
-        for net in ["h2", "grpc", "gun", "quic", "mkcp"] {
+        // Unsupported networks: P2 срез I подаёт tcp/ws/http/grpc; остальное
+        // (h2/gun/quic/mkcp — очередь P2) отклоняется fail-closed.
+        for net in ["h2", "gun", "quic", "mkcp"] {
             assert!(
                 matches!(
                     VmessNodeSpec::from_proxy_json(
@@ -947,6 +965,23 @@ mod tests {
                 "network={net}"
             );
         }
+        // P2 срез I: grpc принимается.
+        let spec =
+            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "network": "grpc" })), target())
+                .expect("grpc parse");
+        assert_eq!(spec.network, NodeNetwork::Grpc);
+        // grpc-opts парсятся независимо от сети (инертны при чужой).
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "network": "grpc",
+                "grpc-opts": { "grpc-service-name": "Svc", "ping-interval": 30 }
+            })),
+            target(),
+        )
+        .expect("grpc opts parse");
+        let opts = spec.grpc_opts.expect("opts");
+        assert_eq!(opts.service_name, "Svc");
+        assert_eq!(opts.ping_interval, 30);
         assert!(matches!(
             VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "tls": false })), target()),
             Err(ConnectError::Unsupported("tls (plaintext)"))

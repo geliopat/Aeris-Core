@@ -1,0 +1,27 @@
+[package]
+name = "aeris-gun"
+description = "GUN transport (gRPC-style framing over HTTP/2) for Mihomo `network: grpc` parity (PROTO-02, P2 slice I)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# HTTP/2 engine: local fork of hyperium/h2 0.4.21 (D-35 priority-field patch,
+# owner-approved 2026-12-22). Already in the lock graph via
+# aeris-xhttp-transport — zero new external nodes (DEPENDENCY-POLICY).
+h2 = "=0.4.21"
+# Request/HeaderMap/Uri types for the POST head. Already in the lock graph
+# via hyper (1.x line); same pin as the lock entry. MIT OR Apache-2.0.
+http = "=1.6.0"
+# Byte buffer for DATA payloads (Bytes::from / extend). Already in the lock
+# graph via hyper/h2. MIT.
+bytes = "=1.12.2"
+# Async stream surface (AsyncRead/AsyncWrite traits) for the duplex stream.
+# Same pin/features baseline as aeris-websocket (io-util).
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
+
+[dev-dependencies]
+# Async test runtime (the stream is driven through a tokio runtime in tests;
+# the h2 server fixture runs on real loopback TCP + tokio::io::duplex).
+tokio = { version = "=1.54.1", features = ["rt", "macros", "io-util", "time", "net"] }

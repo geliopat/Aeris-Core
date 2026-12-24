@@ -238,6 +238,21 @@ const HTTP_STRING_FIELDS: &[&str] = &["method"];
 /// `HTTPOptions` block fields (`Path []string`, `Headers map[string][]string`).
 const HTTP_BLOCK_FIELDS: &[&str] = &["path", "headers"];
 
+/// `GrpcOptions` plain-string fields (Mihomo `adapter/outbound/vmess.go` @
+/// `af0c8cd6`: `GrpcServiceName`, `GrpcUserAgent`).
+const GRPC_STRING_FIELDS: &[&str] = &["grpc-service-name", "grpc-user-agent"];
+
+/// `GrpcOptions` integer fields (Go `int`: `PingInterval`, `MaxConnections`,
+/// `MinStreams`, `MaxStreams`). Shape-level check only — negatives and
+/// out-of-`u32` values are rejected by the connect layer's parser (stricter
+/// than the reference; precedent `max-early-data`).
+const GRPC_INT_FIELDS: &[&str] = &[
+    "ping-interval",
+    "max-connections",
+    "min-streams",
+    "max-streams",
+];
+
 /// Validates the protocol-specific fields of one `proxies[]` entry. `kind` is
 /// the already-checked `type` value. Called after the common shape checks
 /// (name/type/server/port/dialer-proxy) in `ConfigDocument::check`.
@@ -369,6 +384,16 @@ pub(super) fn check_proxy(p: &Map<String, Value>, kind: &str) -> Result<(), Erro
             return Err(shape("proxies[].http-opts"));
         }
         check_http_opts(value, "proxies[].http-opts")?;
+    }
+
+    if let Some(value) = p.get("grpc-opts").filter(|v| !v.is_null()) {
+        // The reference carries `grpc-opts` on vless/vmess/trojan only
+        // (`VlessOption`/`VmessOption`/`TrojanOption`; the gost-rerelay
+        // variant is out of scope).
+        if !tls_transport {
+            return Err(shape("proxies[].grpc-opts"));
+        }
+        check_grpc_opts(value, "proxies[].grpc-opts")?;
     }
 
     Ok(())
@@ -531,6 +556,24 @@ fn check_http_opts(value: &Value, prefix: &str) -> Result<(), Error> {
     }
     if let Some(headers) = opts.get("headers").filter(|v| !v.is_null()) {
         check_multi_value_headers(headers, &format!("{prefix}.headers"))?;
+    }
+    Ok(())
+}
+
+fn check_grpc_opts(value: &Value, prefix: &str) -> Result<(), Error> {
+    let opts = mapping(value, prefix)?;
+    for key in opts.keys() {
+        let known =
+            GRPC_STRING_FIELDS.contains(&key.as_str()) || GRPC_INT_FIELDS.contains(&key.as_str());
+        if !known {
+            return Err(shape(prefix));
+        }
+    }
+    for field in GRPC_STRING_FIELDS {
+        optional_string_at(opts, field, prefix)?;
+    }
+    for field in GRPC_INT_FIELDS {
+        optional_int_at(opts, field, prefix)?;
     }
     Ok(())
 }
@@ -1310,6 +1353,64 @@ mod tests {
         assert!(check(&proxy, "vless").is_ok());
         // Unknown key fails closed.
         let proxy = with(&base("vless"), "http-opts", json!({ "paths": ["/a"] }));
+        assert!(check(&proxy, "vless").is_err());
+    }
+
+    #[test]
+    fn grpc_opts_schema_and_placement() {
+        let opts = json!({
+            "grpc-service-name": "GunService",
+            "grpc-user-agent": "grpc-go/1.36.0",
+            "ping-interval": 60,
+            "max-connections": 4,
+            "min-streams": 0,
+            "max-streams": 0,
+        });
+        // The reference carries grpc-opts on vless/vmess/trojan.
+        for kind in ["vless", "vmess", "trojan"] {
+            let proxy = with(&base(kind), "grpc-opts", opts.clone());
+            assert!(check(&proxy, kind).is_ok(), "{kind}");
+        }
+        // Other protocol kinds: misplacement fails closed.
+        assert!(check(&with(&base("ss"), "grpc-opts", opts.clone()), "ss").is_err());
+        assert!(check(&with(&base("socks5"), "grpc-opts", opts), "socks5").is_err());
+        // Null block is not set; a non-mapping block fails.
+        assert!(check(&with(&base("vless"), "grpc-opts", Value::Null), "vless").is_ok());
+        assert!(check(&with(&base("vless"), "grpc-opts", json!("grpc")), "vless").is_err());
+        // Minimal block: empty grpc-opts is accepted (reference zero value).
+        assert!(check(&with(&base("vless"), "grpc-opts", json!({})), "vless").is_ok());
+    }
+
+    #[test]
+    fn grpc_opts_field_types() {
+        // grpc-service-name / grpc-user-agent: string only.
+        let proxy = with(
+            &base("vless"),
+            "grpc-opts",
+            json!({ "grpc-service-name": 42 }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(
+            &base("vless"),
+            "grpc-opts",
+            json!({ "grpc-user-agent": true }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        // Int fields: int only (YAML float/quoted number fails, as in Go).
+        let proxy = with(
+            &base("vless"),
+            "grpc-opts",
+            json!({ "ping-interval": "60" }),
+        );
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(&base("vless"), "grpc-opts", json!({ "max-connections": 4 }));
+        assert!(check(&proxy, "vless").is_ok());
+        let proxy = with(&base("vless"), "grpc-opts", json!({ "min-streams": 1.5 }));
+        assert!(check(&proxy, "vless").is_err());
+        let proxy = with(&base("vless"), "grpc-opts", json!({ "max-streams": 8 }));
+        assert!(check(&proxy, "vless").is_ok());
+        // Unknown key: typo'd field fails closed (reference ignores).
+        let proxy = with(&base("vless"), "grpc-opts", json!({ "ping_interval": 60 }));
         assert!(check(&proxy, "vless").is_err());
     }
 }
