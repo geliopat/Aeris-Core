@@ -552,6 +552,55 @@ mod tests {
         assert_eq!(rfc3339_utc(1_709_164_800), "2024-02-29T00:00:00Z");
     }
 
+    /// Inverse of [`civil_from_days`] (Hinnant's `days_from_civil`), written
+    /// inside the test module so the round-trip below is an independent
+    /// cross-check rather than a restatement of the same arithmetic.
+    fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+        let year = if month <= 2 { year - 1 } else { year };
+        let era = if year >= 0 { year } else { year - 399 } / 400;
+        let year_of_era = year - era * 400;
+        let month_prime = if month > 2 {
+            month as i64 - 3
+        } else {
+            month as i64 + 9
+        };
+        let day_of_year = (153 * month_prime + 2) / 5 + day as i64 - 1;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+        era * 146_097 + day_of_era - 719_468
+    }
+
+    #[test]
+    fn civil_from_days_round_trips_before_the_epoch() {
+        // D-54: the negative-shifted branch (days < -719_468) had no test at
+        // all — current dates never reach it. The round-trip against an
+        // independently written inverse pins every branch.
+        for days in [-1i64, -92, -366, -25_566, -100_000, -730_000] {
+            let (year, month, day) = civil_from_days(days);
+            assert!((1..=31).contains(&day), "days {days}: day {day}");
+            assert!((1..=12).contains(&month), "days {days}: month {month}");
+            assert_eq!(
+                days_from_civil(year, month, day),
+                days,
+                "round-trip failed for days {days}"
+            );
+        }
+    }
+
+    #[test]
+    fn civil_from_days_anchors_before_the_epoch() {
+        // Hand-verifiable anchors: the algorithm's era/month-prime branches
+        // for pre-1970 dates.
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(-365), (1969, 1, 1));
+        assert_eq!(civil_from_days(-366), (1968, 12, 31));
+        // 1900 was not a leap year: 70 years of 365 days + 17 leap days
+        // (1904..=1968), so 1900-01-01 is -25_567 days from the epoch.
+        assert_eq!(civil_from_days(-25_567), (1900, 1, 1));
+        assert_eq!(civil_from_days(-25_566), (1900, 1, 2));
+        // October exercises the month_prime >= 9 branch before the epoch.
+        assert_eq!(civil_from_days(-92), (1969, 10, 1));
+    }
+
     #[test]
     fn rfc3339_modern_date() {
         // 2026-12-20T12:34:56Z.
@@ -574,6 +623,9 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let result = execute_placeholder_cancelled(&cancel);
         assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+        // A clear flag passes through to the success shape.
+        let cancel = AtomicBool::new(false);
+        assert!(execute_placeholder_cancelled(&cancel).is_ok());
     }
 
     // Minimal stand-in that mirrors execute()'s first check without needing a

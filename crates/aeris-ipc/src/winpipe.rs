@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
     ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    ERROR_PIPE_NOT_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -82,7 +82,12 @@ fn classify_pipe_error(error: u32) -> ReadOutcome {
         // No error (stale last-error) or a cancelled overlapped operation: the
         // pipe is being torn down locally, not a peer disconnect.
         0 | ERROR_OPERATION_ABORTED => ReadOutcome::Closed,
-        ERROR_BROKEN_PIPE | ERROR_NO_DATA => ReadOutcome::Disconnected,
+        // Peer-gone family: the other end closed or was fully disconnected
+        // (233 ERROR_PIPE_NOT_CONNECTED is what a client read observes when
+        // the server instance was disconnected and closed before the read —
+        // pinned by the D-54 probe; it is the same semantic class as
+        // BROKEN_PIPE/NO_DATA, not a generic I/O failure).
+        ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED => ReadOutcome::Disconnected,
         ERROR_ACCESS_DENIED => ReadOutcome::Error(IpcError::new(
             ErrorCode::PermissionDenied,
             "pipe access denied",
@@ -618,10 +623,6 @@ pub struct ClientPipe {
 }
 
 impl ClientPipe {
-    pub fn handle(&self) -> HANDLE {
-        self.handle
-    }
-
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
@@ -1014,6 +1015,12 @@ mod tests {
         ));
         assert!(matches!(
             classify_pipe_error(ERROR_NO_DATA),
+            ReadOutcome::Disconnected
+        ));
+        // D-54 probe finding: a server-side disconnect observed by a client
+        // read surfaces as 233, which must classify as Disconnected too.
+        assert!(matches!(
+            classify_pipe_error(ERROR_PIPE_NOT_CONNECTED),
             ReadOutcome::Disconnected
         ));
         match classify_pipe_error(ERROR_ACCESS_DENIED) {
