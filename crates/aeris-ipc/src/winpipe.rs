@@ -598,6 +598,10 @@ pub fn accept_connection(pipe: &ServerPipe, shutdown: &AtomicBool) -> Result<(),
                     return Ok(());
                 }
                 windows_sys::Win32::Foundation::WAIT_TIMEOUT => continue,
+                // WaitForSingleObject only fails on an invalid handle or a
+                // waited-on object that was closed; neither can happen to this
+                // function's own event. Fail-closed: cancel the pending connect
+                // and surface a typed Io error rather than spin.
                 _ => {
                     unsafe {
                         CancelIoEx(pipe.handle, std::ptr::null_mut());

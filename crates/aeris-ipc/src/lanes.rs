@@ -196,6 +196,11 @@ fn stream_name(message: &ServerMessage) -> &str {
     }
 }
 
+/// Locks the queue state, recovering from a poisoned lock instead of
+/// propagating the panic. The guarded data is a plain message deque with no
+/// invariant a panicked writer could violate, so a poisoned lock here means
+/// "another thread panicked elsewhere", not "the queue is corrupt" — keeping
+/// the queue serviceable avoids cascading one panic into every lane user.
 fn lock(state: &Mutex<Queued>) -> MutexGuard<'_, Queued> {
     state
         .lock()
