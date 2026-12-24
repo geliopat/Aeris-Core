@@ -753,3 +753,40 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   packet-addr против sing-vmess.
 - **Следующий шаг по D-42** — P1 срез B: Trojan.
 
+## Срез 2026-12-24 (VLESS-матрица на стенде владельца: TCP/XHTTP × TLS/REALITY)
+
+- **Стенд**: `mw.sweetyyoba.com:61100-61103`, Xray v26.12.22 (`cb0b20e`,
+  linux/amd64), изолированный `/opt/aeris-interop/`; UFW-порты не менялись
+  (до релиза); инстанс жил только на время раунда (погашен —
+  `STOPPED pid=921259`).
+- **Матрица 4/4 PASS** (цель example.com:80, реальный HTTP GET →
+  `HTTP/1.1 200`; зонд `crates/aeris-connect/tests/vless_remote_probe.rs`,
+  untracked, гейт `AERIS_VLESS_REMOTE=1`; все комбинации — с первой
+  попытки, без ретраев):
+  - TCP+TLS (`connect_node`, 61100): 200 OK, 931 Б, 196 мс;
+  - TCP+REALITY (`connect_reality`, 61101): 200 OK, 931 Б, 5.18 с
+    (первый тест раунда — холодный DNS/хендшейк);
+  - XHTTP packet-up+TLS (`connect_xhttp`, 61102): 200 OK, 931 Б, 283 мс;
+  - XHTTP stream-one+REALITY (`connect_xhttp_reality`, 61103): 200 OK,
+    928 Б payload, 231 мс.
+- **REALITY camo-target — прод-форма владельца**: unix-сокет
+  `/dev/shm/nginx.sock` (контейнер nginx-selfsteal, `listen unix:... ssl
+  proxy_protocol`, TLS 1.2/1.3, сертификат `mw.sweetyyoba.com`) + `xver: 1`
+  (PROXY protocol v1) — ровно как в прод-конфигурации владельца. Сокет
+  верифицирован заранее независимо: PROXY-заголовок → TLS 1.3 → HTTP 200.
+  Xray `cb0b20e` принимает оба поля (`infra/conf/transport_security.go`:
+  `Target` приоритетнее `Dest`; строка с `/`/`@` → `type=unix`).
+- **Серверные доказательства**: лог `received request for
+  tcp:example.com:80` ×4 (по одному на комбинацию); REALITY-хендшейк:
+  `hs.c.conn == conn: true` (живой HMAC-верификатор — пир владеет
+  приватным ключом), shortId `0123456789abcdef`, AEAD GCM, ServerHello от
+  camo-цели (сертификат 3433 Б); ноль ошибок кроме ожидаемого GFW-
+  предупреждения о не-443 портах.
+- **Что доказано**: полный VLESS-коннект-путь Aeris на стенде владельца —
+  оба TLS-транспорта (обычный TLS с полной верификацией системным стором +
+  REALITY с камуфляжем на unix-сокет) и оба XHTTP-режима, доказанных
+  интеропом (packet-up поверх TLS, stream-one поверх REALITY), против
+  реального Xray с внешним прикладным трафиком.
+- **Следующий шаг по D-42** — P1 срез B: Trojan (ветка
+  `p1-trojan-slice-b`).
+
