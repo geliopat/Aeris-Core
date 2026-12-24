@@ -21,6 +21,7 @@ members = [
     "crates/aeris-shadowsocks2022",
     "crates/aeris-hysteria2",
     "crates/aeris-tuic",
+    "crates/aeris-anytls",
 ]
 # Vendored forks consumed via [patch.crates-io] below; kept out of the
 # workspace so their own test suites can run independently.
