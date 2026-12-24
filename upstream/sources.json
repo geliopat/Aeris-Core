@@ -324,5 +324,22 @@
     "license_metadata": "GPL-3.0",
     "license_status": "verified-copyleft-reference-only",
     "verification": "GitHub license API (GPL-3.0); clean-room semantics only, no code transfer (AGENTS §2)"
+  },
+  {
+    "repository": "HyNetworks/hysteria",
+    "ref": "master",
+    "baseline": "9e099131c474a699d2c310bab676d0d717c497f0",
+    "interval_hours": 24,
+    "purpose": "Hysteria2 protocol reference (wire authority, D-26/D-48) + official server on stand (live third implementation, D-47)",
+    "role": "primary stage 6 reference",
+    "roadmap_stages": [6],
+    "applicability": "Hysteria2 wire protocol semantics (client codec) and official server behaviour for live interop (D-48); stand binary is test infrastructure, outside the product dependency graph",
+    "observed_sha": "9e099131c474a699d2c310bab676d0d717c497f0",
+    "observed_on": "2026-12-24",
+    "researched_sha": null,
+    "approved_implementation_sha": null,
+    "license_metadata": "MIT",
+    "license_status": "verified",
+    "verification": "GitHub license API (MIT) 2026-12-24; tag app/v2.14.1 = master@9e09913 (ревизия стенда и семантический базлайн порта, срез D); clean-room semantics only, no code transfer (AGENTS §2)"
   }
 ]

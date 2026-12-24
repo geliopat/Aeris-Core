@@ -27,7 +27,7 @@
 | Trojan | ✅ | ✅ | ✅ срез B (P1, PR #44): кодек побайтово против Go-оракла Xray `cb0b20e` (6 ключевых + 4 TCP + 3 UDP + 6 edge векторов; независимая Python-верификация — ноль расхождений; кросс-сверка Mihomo `af0c8cd6` байт-в-байт), сессии TCP (сырые байты после заголовка запроса)/UDP (ассоциация с фиксированным назначением, потолок чтения 8192), диспетч `aeris-connect::trojan` (TCP+TLS; секреты редуцированы в Debug), **интероп PASS против реального Xray** (TCP-эхо + UDP 17/4096 байт + fail-closed, `trojan_interop.rs`), прод-стенд 2/2 (HTTP 200 + UDP DNS) + браузерный раунд (ручная реплика владельца) | P1 остаток: REALITY-композиция для Trojan-нод (фоллоу-ап API aeris-reality), надстройки Mihomo (ss-opts/shadow-tls/restls/jls/ech) и не-tcp транспорты — P2 (§2) |
 | Shadowsocks | ✅ | ✅ | ❌ | PROTO-02: legacy-шифры (AEAD 2013+/CFB/старые) — вне среза C (срез C закрыт только методами `2022-blake3-*`; отказ на парсинге — fail-closed); отдельная очередь P1 |
 | Shadowsocks-2022 | ✅ | ✅ | ✅ срез C (P1, PR #45): кодек побайтово против Go-оракла Mihomo `sing-shadowsocks2 v0.2.8` (первичный, 18 векторов) + кросс-сверка Xray `cb0b20e` (вторичный, 32 вектора); независимая Python-верификация — ноль расхождений (389 побайтовых проверок), KDF-паритет доказан кросс-форком; три метода `2022-blake3-{aes-128-gcm, aes-256-gcm, chacha20-poly1305}`, EIH multi-PSK (блок i = хеш `psk[i+1]`), фрейминг `Seal(BE16(len)) ‖ Seal(data)`, cancel-safe рид-путь (репро-тест `select!`-гонки), сессии TCP (ленивый ответ, padding 1..=900)/UDP (строгие транзиции, session_id = первые 8 байт XOF-потока, padding только порт 53), диспетч `aeris-connect::shadowsocks2022` (TCP без TLS — SIP022; UDP bind+фикс. цель; legacy/plugin/UOT/non-tcp — fail-closed), **интероп PASS против реального Xray** (TCP/UDP эхо ×3 метода + неверный PSK + `udp`-флаг, `ss2022_interop.rs`), прод-стенд (UDP DNS-зонд PASS) + браузерный раунд (DOM example.com + выходной IP через туннель) | P1 остаток: legacy-шифры (строка 28) — отдельная очередь; ss2022+REALITY/TLS-композиция — P2 (фоллоу-ап API aeris-reality) |
-| Hysteria (v1/v2) | ✅ v2 (`hysteria` + `version: 2`; [D-48](DECISIONS.md)); v1-протокол — нет (v1 — только транспорт, §2) | ✅ hysteria + hysteria2 | ❌ | PROTO-02: Hysteria2 (срез D) |
+| Hysteria (v1/v2) | ✅ v2 (`hysteria` + `version: 2`; [D-48](DECISIONS.md)); v1-протокол — нет (v1 — только транспорт, §2) | ✅ hysteria + hysteria2 | ✅ срез D (P1, PR #46): крейт `aeris-hysteria2` — полный транспортный стек (QUIC quinn + TLS rustls/aws-lc-rs + auth h3 + обфускация salamander/gecko + CC brutal + сессии TCP/UDP); двойной оркл Xray `cb0b20e` + sing-quic/mihomo (96 векторов, кросс-форковый паритет); **интероп PASS против реального Xray** 6/6 (включая фикс взаимной блокировки brutal-окна — floor 2×MTU, отклонение 8 задокументировано); прод-стенд — оффициальный сервер v2.14.1 `9e09913`: матрица 6/6 × 4 конфигурации + обфускация 4/4+4/4 + браузерный раунд 2/2; спайк ChromeParrot/ECH — вне матрицы паритета Hysteria2 (кандидат D-34-мониторинга, STATUS) | P1 остаток: интеграция диспетча в `aeris-connect` (отдельная очередь); ChromeParrot/ECH — D-34-мониторинг (спайк: выполнимы в quinn+rustls, физических блокеров нет) |
 | TUIC | ❌ | ✅ | ❌ | PROTO-02 (только Mihomo) |
 | AnyTLS | ❌ | ✅ | ❌ | PROTO-02 (только Mihomo) |
 | ShadowQuic | ❌ | ✅ | ❌ | вне PROTO-02; кандидат D-29-мониторинга |
@@ -139,14 +139,15 @@ D-34-мониторинг (оценка по D-26 при появлении в �
     доказательство (правило отложения D-36).
 
 **P1 (PROTO-02, этап 6):** закрыты срез A VMess (PR #43), срез B Trojan
-(PR #44), срез C SS/2022 (PR #45); остаток: Hysteria2, TUIC, AnyTLS (срез
-D/E/F по [D-42](DECISIONS.md); срез D — двойной оркл Mihomo+Xray и
-интероп против реального Xray, оффициальный сервер — третья
-реализация, [D-48](DECISIONS.md); срезы E/F — тест против оффициальных
-серверных реализаций на стенде владельца, [D-47](DECISIONS.md)),
-legacy-шифры Shadowsocks (§1 строка 28), WG/AWG остаток (цепочки I1–I5,
-TX-флаги, паритет tools, WFP, интеграция — ядро закрыто PR #38;
-решение D-30 по `ring` → aws-lc-rs реализовано).
+(PR #44), срез C SS/2022 (PR #45), срез D Hysteria2 (PR #46 — двойной оркл
+Mihomo+Xray и интероп против реального Xray, оффициальный сервер — третья
+реализация, [D-48](DECISIONS.md)); остаток: TUIC, AnyTLS (срезы E/F по
+[D-42](DECISIONS.md) — тест против оффициальных серверных реализаций на
+стенде владельца, [D-47](DECISIONS.md)), интеграция диспетча Hysteria2 в
+`aeris-connect` (отдельная очередь), legacy-шифры Shadowsocks (§1 строка
+28), WG/AWG остаток (цепочки I1–I5, TX-флаги, паритет tools, WFP,
+интеграция — ядро закрыто PR #38; решение D-30 по `ring` → aws-lc-rs
+реализовано).
 
 **P2 (паритет транспортов Mihomo-конфигов):** WebSocket, HTTPUpgrade, gRPC,
 самостоятельный `network: h2`; затем KCP/mKCP (низкий приоритет).
@@ -154,8 +155,11 @@ TX-флаги, паритет tools, WFP, интеграция — ядро за
 **P3 (этапы 7–11 по ROADMAP):** DNS-рантайм, маршрутизация/группы, TUN, DPI.
 
 **Наблюдения D-34 (без немедленного включения):** ShadowQuic, MeKya, SSR,
-JLS/ReTLS/TLS-Mirror, ECH, SOCKS5/HTTP-клиент — кандидаты на оценку по D-26
-при появлении запроса владельца или в подписках (D-29-мониторинг).
+JLS/ReTLS/TLS-Mirror, ECH, ChromeParrot (QUIC-фингерпринт оффициального
+Hysteria2 — спайк среза D: вне матрицы паритета Hysteria2 (в референсах
+Xray `proxy/hysteria`/Mihomo отсутствует), выполним в quinn+rustls без
+физических блокеров, STATUS), SOCKS5/HTTP-клиент — кандидаты на оценку
+по D-26 при появлении запроса владельца или в подписках (D-29-мониторинг).
 
 ## 9. Аудит D-43 (2026-12-24) — сверка этапов 1–8 после полного закрытия этапа 8
 
@@ -174,7 +178,7 @@ P1→P2→P3 после аудита.
 | 3 | закрыт (чекпоинт) | нативный транспорт — PR #18/#19 (merge `a43d38e`/`f6ae423`): lifecycle-аудит, нагрузочные измерения, D-26-ревизия runtime |
 | 4 | закрыт (чекпоинт) | TLS-фундамент — PR #22 (merge `464fa91`): `aeris-tls` (rustls `=0.23.49` + aws-lc-rs, D-30), interop handshake 2/2; REALITY-криптоядро — PR #35 + прямые коммиты (`a716dff` и далее): живой HMAC-верификатор, интероп PASS; фингерпринты — фаза A (реестр) + фазы B/C (захваты 22–23.12, пул с весами, GREASE, матрица 7/7) |
 | 5 | закрыт (чекпоинт ROADMAP 23.12) | VLESS/Vision/XHTTP/XUDP — STATUS «Закрытие этапа 5»: 4 режима XHTTP × h1/h2(Chromium)/h3, интероп 10/10 профилей против реального Xray, REALITY/Vision/XUDP/`aeris-connect`/CLI; D-35 все задокументированные разрывы закрыты |
-| 6 | срез закрыт, остаток — P1 | WG/AWG — PR #38 (merge `08acdb2`): форк boringtun без `ring`, `aeris-wireguard`, обфускация AWG 2.0, прод-интероп PASS ×2 сервера, сквозной интероп; PROTO-02: **VMess срез A закрыт** (PR #43 — крейт `aeris-vmess` (оракул sing-vmess/mihomo) + диспетч `aeris-connect::vmess` + интероп PASS против реального Xray AEAD TCP/UDP + прод-смок 19/19), **Trojan срез B закрыт** (PR #44 — крейт `aeris-trojan` (оркл Xray cb0b20e + независимая Python-верификация) + диспетч `aeris-connect::trojan` + интероп PASS + прод-стенд 2/2 + браузерный раунд), **SS/2022 срез C закрыт** (PR #45 — крейт `aeris-shadowsocks2022` (оркл Mihomo sing-shadowsocks2 v0.2.8 + кросс-сверка Xray cb0b20e + независимая Python-верификация, cancel-safe рид-путь) + диспетч `aeris-connect::shadowsocks2022` + интероп PASS + прод-стенд + браузерный раунд), Hysteria2/TUIC/AnyTLS — очередь P1 (D-42); остаток WG/AWG (цепочки I1–I5, TX-флаги, паритет tools, WFP, интеграция) — P1 |
+| 6 | срез закрыт, остаток — P1 | WG/AWG — PR #38 (merge `08acdb2`): форк boringtun без `ring`, `aeris-wireguard`, обфускация AWG 2.0, прод-интероп PASS ×2 сервера, сквозной интероп; PROTO-02: **VMess срез A закрыт** (PR #43 — крейт `aeris-vmess` (оракул sing-vmess/mihomo) + диспетч `aeris-connect::vmess` + интероп PASS против реального Xray AEAD TCP/UDP + прод-смок 19/19), **Trojan срез B закрыт** (PR #44 — крейт `aeris-trojan` (оркл Xray cb0b20e + независимая Python-верификация) + диспетч `aeris-connect::trojan` + интероп PASS + прод-стенд 2/2 + браузерный раунд), **SS/2022 срез C закрыт** (PR #45 — крейт `aeris-shadowsocks2022` (оркл Mihomo sing-shadowsocks2 v0.2.8 + кросс-сверка Xray cb0b20e + независимая Python-верификация, cancel-safe рид-путь) + диспетч `aeris-connect::shadowsocks2022` + интероп PASS + прод-стенд + браузерный раунд), **Hysteria2 срез D закрыт** (PR #46 — крейт `aeris-hysteria2` (двойной оркл Xray `cb0b20e` + sing-quic/mihomo, 96 векторов, обфускация salamander/gecko, CC brutal, фикс взаимной блокировки окна — floor 2×MTU) + интероп PASS против реального Xray + прод-стенд оффициального сервера v2.14.1 + браузерный раунд 2/2), TUIC/AnyTLS — очередь P1 (D-42); остаток WG/AWG (цепочки I1–I5, TX-флаги, паритет tools, WFP, интеграция) — P1 |
 | 7 | срез закрыт, остаток — P3 | DNS п.1–19 — PR #38: `aeris-dns` (транспорты UDP/TCP/DoH/DoT/DoH-H2/DoQ/DoH-H3, stamps, кэш, политики, оркестратор, сниффер SNI/Host + QUIC, Fake-IP, CLI `resolve`); живые гейты PASS (матрикс, сквозной, DNSSEC, RFC 9001-векторы, quinn-proto интероп); остаток (system/dhcp/rcode, redir-host/normal, use-system-hosts/lan, цепочка DNSSEC до корня) — P3 (DNS-рантайм); живой гейт DoQ — фоллоу-ап F2 |
 | 8 | **закрыт** | PR #39–#42: движок правил + группы (оракули), rule-providers + MRS/zstd/PSL (оракули), GeoData + reload `aeris-reload` (оракул 78 векторов, прод-смок 19/19 + 4 БД); рантайм-применение — этап 11 (D-45) |
 

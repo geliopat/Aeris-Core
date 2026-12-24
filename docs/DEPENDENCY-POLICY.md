@@ -60,3 +60,34 @@ D-30 соблюдён: `ring` в runtime-дереве крейта отсутс�
 blake3 отключён (`no_avx512` — дисциплина RUSTSEC-2026-0620, см. также
 заметку в `Cargo.toml` крейта); MSRV 1.89 совместимость подтверждена
 сборкой `cargo +1.89.0 check --workspace --all-targets --locked`.
+
+## Учёт новых узлов графа — `aeris-hysteria2` (PROTO-02, этап 6, P1 срез D)
+
+Крейт `aeris-hysteria2` (Hysteria2-стек, чистая комната по D-26/D-48) не
+добавил в lock-граф ни одного нового внешнего узла (сверено `git diff
+6b8014a..ec94430 -- Cargo.lock`: добавлена только запись workspace-
+пакета `aeris-hysteria2`; `cargo deny check` — exit 0). QUIC/HTTP-3 стек
+уже был в графе через `aeris-dns` (DoQ/DoH-H3) и `aeris-xhttp-transport`,
+BLAKE2b/digest — через `aeris-reload` (срез R1: blake2b-256-хэш) и
+boringtun-форк. Все прямые пины крейта зафиксированы `=`; новых
+upstream-источников (git/локальные патчи) нет:
+
+| Пин (прямой) | Upstream | Лицензия | Присутствие в графе до среза |
+| --- | --- | --- | --- |
+| `quinn =0.11.12` | [quinn-rs/quinn](https://github.com/quinn-rs/quinn) | MIT OR Apache-2.0 | `aeris-dns` (DoQ) |
+| `quinn-proto =0.11.19` | [quinn-rs/quinn](https://github.com/quinn-rs/quinn) | MIT OR Apache-2.0 | транзитивно через quinn (требование `^0.11.18`); новый прямой пин — публичный API `RttEstimator`/`congestion` (единственный источник RTT для `on_ack`; quinn не реэкспортирует) |
+| `h3 =0.0.9` | [h3-h3/h3](https://github.com/h3-h3/h3) | MIT | `aeris-dns` (DoH-H3) |
+| `h3-quinn =0.0.12` | [h3-h3/h3-quinn](https://github.com/h3-h3/h3-quinn) | MIT | `aeris-dns` (DoH-H3) |
+| `hyper =1.13.1` | [hyperium/hyper](https://github.com/hyperium/hyper) | MIT | `aeris-dns` (doh_h3) / `aeris-xhttp-transport` |
+| `rustls =0.23.49` | [rustls/rustls](https://github.com/rustls/rustls) | Apache-2.0 OR ISC OR MIT | `aeris-tls` / `aeris-dns` (D-30) |
+| `aws-lc-rs =1.20.0` | [awslc/aws-lc-rs](https://github.com/awslc/aws-lc-rs) | ISC AND (Apache-2.0 OR ISC) | форк rustls (D-30) |
+| `blake2 =0.10.6` | [RustCrypto/blake2](https://github.com/RustCrypto/blake2) | MIT OR Apache-2.0 | `aeris-reload` (R1) / boringtun-форк |
+| `digest =0.10.7` | [RustCrypto/traits](https://github.com/RustCrypto/traits) | MIT OR Apache-2.0 | `aeris-reload` / vmess-стек |
+| `tokio =1.54.1`, `bytes =1.12.2` | [tokio-rs](https://github.com/tokio-rs) | MIT | базовые библиотеки графа (bytes — через h3-quinn/hyper) |
+
+Dev-пины (`base64 =0.23.1`, `serde =1.0.230`, `serde_json =1.0.157` —
+MIT OR Apache-2.0) — те же залоченные пины, что в срезах A/C (уже в
+workspace-локе, в прод-зависимости не добавляются). Инвариант D-30
+соблюдён: `ring` в runtime-дереве крейта отсутствует; MSRV 1.89
+совместимость подтверждена `cargo +1.89.0 check --workspace --all-targets
+--locked`.
