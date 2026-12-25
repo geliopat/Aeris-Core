@@ -307,6 +307,10 @@ pub fn encode_frame(frame: &Frame, out: &mut Vec<u8>) -> Result<()> {
     }
 
     // meta_len excludes the two length bytes themselves.
+    // J (D-54): объём метаданных структурно ограничен (~800 байт:
+    // session/status/options + до 3×(network+addrport, домен ≤ 255) +
+    // global_id) — переполнение u16 недостижимо через публичный API;
+    // ветка защитная (fail-closed).
     let meta_len = u16::try_from(out.len() - meta_start - 2)
         .map_err(|_| MuxError::protocol("frame metadata too large for u16 length"))?;
     out[meta_start..meta_start + 2].copy_from_slice(&meta_len.to_be_bytes());
@@ -662,12 +666,14 @@ mod tests {
     }
 
     // NOTE: a New UDP frame carrying the 8-byte global_id (the "user proxy
-    // request" case) is intentionally not round-trip tested here: the reference
-    // `FrameMetadata.Unmarshal` takes a `readSourceAndLocal` flag, and with it
-    // true the inbound loop would consume the global_id bytes as a source
-    // destination. Real Xray frames such packets through the separate
-    // `xudp.PacketReader`, not this metadata path. The encode side still emits
-    // the global_id faithfully to `FrameMetadata.WriteTo`.
+    // request" case): кодек честно round-trit кадры с `global_id[0] == 0`
+    // (входящий цикл source ломается на нулевом байте — см.
+    // `udp_new_frame_with_global_id_roundtrips`). Кадры с ненулевым первым
+    // байтом gid вне этого metadata-пути: оркл `FrameMetadata.Unmarshal`
+    // принимает флаг `readSourceAndLocal`, который при true съел бы байты
+    // gid как source-назначение; реальный Xray такие пакеты проносит
+    // через отдельный `xudp.PacketReader`. Encode-сторона эммитит
+    // global_id добросовестно по `FrameMetadata.WriteTo`.
 
     #[test]
     fn truncated_metadata_fails_closed() {
@@ -697,5 +703,217 @@ mod tests {
         // meta_len=4, status byte = 0x7f (invalid).
         let input = hex("000400077f00");
         assert!(decode_frame(&input, 0).is_err());
+    }
+
+    // =====================================================================
+    // D-54 батч 3 срез 1: статусы/сети, категории MuxError, границы длин,
+    // UDP-ветки кодека, усечения внутренних чтений.
+    // =====================================================================
+
+    #[test]
+    fn keepalive_status_byte_roundtrips() {
+        // KeepAlive: as_byte (0x04) при encode + from_byte при decode.
+        let frame = Frame {
+            session_id: 5,
+            status: FrameStatus::KeepAlive,
+            options: FrameOptions::default(),
+            target: None,
+            source: None,
+            local: None,
+            global_id: None,
+            payload: None,
+        };
+        let mut out = Vec::new();
+        encode_frame(&frame, &mut out).unwrap();
+        let (decoded, next) = decode_frame(&out, 0).unwrap();
+        assert_eq!(next, out.len());
+        assert_eq!(decoded.status, FrameStatus::KeepAlive);
+        assert_eq!(decoded.session_id, 5);
+    }
+
+    #[test]
+    fn unknown_network_type_fails_closed() {
+        // Network-байт 0x05 в target: MuxNetwork::from_byte отклоняет.
+        // meta_len=8: session(2)+status(1)+options(1)+network(1)+port(2)+
+        // family(1).
+        let input = hex("0008000701000501bb00");
+        let err = decode_frame(&input, 0).unwrap_err();
+        assert_eq!(err.kind(), "protocol");
+    }
+
+    #[test]
+    fn mux_error_kind_display_and_source() {
+        // Все три категории ошибок: kind()/Display/source().
+        // UnexpectedEof: усечённое внутреннее чтение.
+        let eof_err = decode_frame(&[0x00, 0x00], 0).unwrap_err();
+        assert_eq!(eof_err.kind(), "unexpected-eof");
+        assert_eq!(eof_err.to_string(), "unexpected end of input");
+        assert!(std::error::Error::source(&eof_err).is_none());
+        // Protocol: неизвестный статус-байт.
+        let proto_err = decode_frame(&hex("000400077f00"), 0).unwrap_err();
+        assert_eq!(proto_err.kind(), "protocol");
+        assert!(proto_err.to_string().starts_with("mux protocol error: "));
+        assert!(std::error::Error::source(&proto_err).is_none());
+        // Vless: неизвестный семейный байт адреса (через конверсию
+        // From<aeris_vless::Error>).
+        let vless_err = decode_frame(&hex("0008000701000101bb05"), 0).unwrap_err();
+        assert_eq!(vless_err.kind(), "vless");
+        assert!(vless_err.to_string().starts_with("address decode: "));
+        assert!(std::error::Error::source(&vless_err).is_some());
+    }
+
+    #[test]
+    fn new_frame_requires_target() {
+        // New без target: отказ до записи байтов (fail-closed).
+        let frame = Frame {
+            session_id: 1,
+            status: FrameStatus::New,
+            options: FrameOptions::default(),
+            target: None,
+            source: None,
+            local: None,
+            global_id: None,
+            payload: None,
+        };
+        let mut out = Vec::new();
+        let err = encode_frame(&frame, &mut out).unwrap_err();
+        assert_eq!(err.kind(), "protocol");
+    }
+
+    #[test]
+    fn udp_new_frame_with_global_id_roundtrips() {
+        // New UDP без inbound + данные: encode эммитит global_id после
+        // target; decode восстанавливает его (цикл source ломается на
+        // gid[0]==0).
+        let gid = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        let target = Target {
+            network: MuxNetwork::Udp,
+            port: 5060,
+            address: aeris_vless::Address::Ipv4([127, 0, 0, 1]),
+        };
+        let frame = Frame {
+            session_id: 11,
+            status: FrameStatus::New,
+            options: FrameOptions::default().with_data(),
+            target: Some(target.clone()),
+            source: None,
+            local: None,
+            global_id: Some(gid),
+            payload: Some(b"datagram".to_vec()),
+        };
+        let mut out = Vec::new();
+        encode_frame(&frame, &mut out).unwrap();
+        let (decoded, next) = decode_frame(&out, 0).unwrap();
+        assert_eq!(next, out.len());
+        assert_eq!(decoded.session_id, 11);
+        assert_eq!(decoded.global_id, Some(gid));
+        assert_eq!(decoded.payload.as_deref(), Some(&b"datagram"[..]));
+        assert_eq!(decoded.target, Some(target));
+    }
+
+    #[test]
+    fn udp_new_frame_without_global_id_omits_gid_bytes() {
+        // New UDP без inbound и без gid: байты global_id не эммитятся
+        // (ветка `if let Some(gid)` — false).
+        let frame = Frame {
+            session_id: 13,
+            status: FrameStatus::New,
+            options: FrameOptions::default(),
+            target: Some(Target {
+                network: MuxNetwork::Udp,
+                port: 5353,
+                address: aeris_vless::Address::Ipv4([10, 0, 0, 1]),
+            }),
+            source: None,
+            local: None,
+            global_id: None,
+            payload: None,
+        };
+        let mut out = Vec::new();
+        encode_frame(&frame, &mut out).unwrap();
+        // Метаданные: meta_len(2)+session(2)+status(1)+options(1)+
+        // network(1)+port(2)+family(1)+ipv4(4) = 14; gid отсутствует.
+        assert_eq!(out.len(), 14);
+        let (decoded, next) = decode_frame(&out, 0).unwrap();
+        assert_eq!(next, out.len());
+        assert_eq!(decoded.global_id, None);
+        assert_eq!(decoded.session_id, 13);
+    }
+
+    #[test]
+    fn keep_frame_with_udp_target_roundtrips() {
+        // Не-New кадр с UDP-целью: encode эммитит network+addrport после
+        // options; decode детектит UDP-маркер (meta_len > 4) и
+        // восстанавливает цель.
+        let target = Target {
+            network: MuxNetwork::Udp,
+            port: 5353,
+            address: aeris_vless::Address::Domain("example.test".to_string()),
+        };
+        let frame = Frame {
+            session_id: 12,
+            status: FrameStatus::Keep,
+            options: FrameOptions::default().with_data(),
+            target: Some(target.clone()),
+            source: None,
+            local: None,
+            global_id: None,
+            payload: Some(b"query".to_vec()),
+        };
+        let mut out = Vec::new();
+        encode_frame(&frame, &mut out).unwrap();
+        let (decoded, next) = decode_frame(&out, 0).unwrap();
+        assert_eq!(next, out.len());
+        assert_eq!(decoded.status, FrameStatus::Keep);
+        assert_eq!(decoded.target, Some(target));
+        assert_eq!(decoded.payload.as_deref(), Some(&b"query"[..]));
+    }
+
+    #[test]
+    fn insufficient_metadata_for_target_fails_closed() {
+        // Keep-кадр с UDP-маркером, но meta_len < 8: нехватка метаданных
+        // для target. meta_len=5: session(2)+status(Keep)+options+
+        // UDP-маркерный байт.
+        let input = hex("00050007020002");
+        let err = decode_frame(&input, 0).unwrap_err();
+        assert_eq!(err.kind(), "protocol");
+    }
+
+    #[test]
+    fn payload_length_boundary_and_overflow() {
+        // Граница u16 длины payload: 65535 — ок, 65536 — отказ.
+        let mk = |len: usize| Frame {
+            session_id: 1,
+            status: FrameStatus::Keep,
+            options: FrameOptions::default().with_data(),
+            target: None,
+            source: None,
+            local: None,
+            global_id: None,
+            payload: Some(vec![0u8; len]),
+        };
+        let mut out = Vec::new();
+        encode_frame(&mk(65535), &mut out).unwrap();
+        let mut out2 = Vec::new();
+        let err = encode_frame(&mk(65536), &mut out2).unwrap_err();
+        assert_eq!(err.kind(), "protocol");
+    }
+
+    #[test]
+    fn truncated_payload_fails_closed() {
+        // Data-опция заявляет 10 байт, доступно 3: eof.
+        // meta_len=4: session(2)+status(Keep)+options(Data); далее
+        // data_len=10 + 3 байт «хвоста».
+        let input = hex("000400070201000a010203");
+        let err = decode_frame(&input, 0).unwrap_err();
+        assert_eq!(err.kind(), "unexpected-eof");
+    }
+
+    #[test]
+    fn truncated_inner_reads_fail_closed() {
+        // meta_len=0: чтение session_id уходит за конец (read_u16_be).
+        assert!(decode_frame(&[0x00, 0x00], 0).is_err());
+        // meta_len=2 в границах, но байт options отсутствует (read_u8).
+        assert!(decode_frame(&hex("0002000701"), 0).is_err());
     }
 }
