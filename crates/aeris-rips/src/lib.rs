@@ -66,5 +66,6 @@ pub mod state;
 pub mod tcp;
 pub mod timer;
 pub mod udp;
+pub mod xmit;
 
 pub use error::RipsError;

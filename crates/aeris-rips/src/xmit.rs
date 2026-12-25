@@ -1,0 +1,2123 @@
+//! Send-side transmission control (slice C.4c-4a).
+//!
+//! The machinery between "the state machine said send" and "bytes are
+//! on the wire" for one connection: the send queue that keeps what was
+//! sent until it is acknowledged ([`SndQueue`]), and the congestion /
+//! loss-recovery control that decides how much may go out, what is
+//! lost, and what goes out again ([`TxControl`]).
+//!
+//! Reference basis (clean-room semantics, pinned revisions, no code
+//! copied):
+//! - Xray `cb0b20e` (MPL-2.0) `proxy/tun/tcp_lightweight.go`: the
+//!   acknowledgement pipeline (`acknowledge` 534-626), the congestion
+//!   reaction (`congested` 671-676), the retransmission loops
+//!   (`resend` 722-744, `retransmit` 883-903), the send-space rule
+//!   (`space` 747-753), the flight accounting (`flight` 699-718), the
+//!   send queue (`sndQueue`/`release` 836-846, `queued` 907-924), and
+//!   the slow-start/congestion-avoidance growth rules (568-581).
+//! - mipstack `9a80a07` (MPL-2.0) `tcp.go`: the tail-loss-probe grammar
+//!   (`selectRetransmission` TLP branch 3060-3069,
+//!   `tailLossProbeDelay` 11317-11333, probe resolution 7880).
+//! - RFC 5681 (slow start, fast retransmit, congestion avoidance),
+//!   RFC 6298 (via [`crate::rto`]), RFC 2018 (via [`crate::sack`]).
+//!
+//! # Division of labour
+//!
+//! [`crate::state`] owns the sequence numbers and the state machine;
+//! this module is pure control logic over caller-supplied `snd.una` /
+//! `snd.nxt` values and returns ranges to retransmit plus flags for
+//! the caller to act on (wire segments, timer stall reset via
+//! [`crate::timer::RetransmitTimer::note_head_retransmit`], RTT sample
+//! folding via [`crate::timer::RetransmitTimer::clocked`]). The wire
+//! slicing of a retransmit range against [`SndQueue`] (including the
+//! FIN special case of the reference `retransmit` 883-903) joins with
+//! the integration slice C.4c-5.
+//!
+//! # Deliberate divergences from the reference (documented)
+//!
+//! - [`SndQueue::slice`] fails closed (`None`) when a range leaves the
+//!   queued span; the reference `queued` silently sends whatever it
+//!   finds (a short segment). Fail-closed at the public boundary
+//!   (D-35); the caller decides what a `None` means on the wire.
+//! - [`SndQueue`] has no `writing` count: the reference protects a
+//!   concurrent writer releasing chunks mid-send; this engine is
+//!   single-threaded per connection, so `release_acked` is pure.
+//! - The head-of-line retransmission during recovery (reference 603-611)
+//!   does NOT advance the reference's `resent` cursor, so the `resend`
+//!   that follows in the same acknowledgement re-emits the very same
+//!   head range - contradicting the reference's own comment ("It is
+//!   sent once more, and only once"). We advance the cursor past the
+//!   head-of-line range: one head retransmission per event, matching
+//!   the stated intent.
+//! - The tail-loss probe is a clean-room SUBSET of the mipstack
+//!   grammar: no ECN-hold condition (our [`crate::congestion`] trait
+//!   does not model an ECN hold), no controller hook when the probe
+//!   recovers (joins with the CC-trait pacing extension), and the
+//!   "RTT sample count advanced since the last probe" guard is
+//!   simplified to "a sample exists" (the in-flight `tlp_active` flag
+//!   already blocks re-arming; the consequence is that a probe may
+//!   re-fire on a stale estimate, bounded by the RTO-deadline
+//!   comparison anyway). The peer-SACK requirement (mipstack line
+//!   3060 first condition) IS kept: a tail probe is only scheduled
+//!   when the peer understands SACK.
+//! - The reference divides by `cwnd` unguarded in the congestion-
+//!   avoidance branch (unreachable there: `cwnd >= ssthresh >= 2*mss`
+//!   after any loss). We fail closed on a zero `cwnd` instead of
+//!   panicking.
+//! - `congested` also clears an armed tail-loss probe (mipstack clears
+//!   `tailProbeActive` on every loss/recovery event, lines 8796/9998/
+//!   10031); the reference has no TLP at all.
+//!
+//! # Serial arithmetic
+//!
+//! All sequence comparisons go through [`seqnum::Value`] /
+//! [`seqnum::Size`] (RFC 1982 half-space rules). Raw-word wrapped
+//! subtraction appears exactly where the reference computes uint32
+//! distances (`int32(a - b)` idiom).
+
+use crate::rto::{RttEstimator, TCP_TICK_NS};
+use crate::sack::SackScoreboard;
+use crate::seqnum::{Size, Value};
+use crate::tcp::SackBlock;
+
+/// Initial congestion window in segments before any acknowledgement
+/// (Xray `tcpStart`, pinned `cb0b20e` line 47; Linux parity).
+pub const TCP_START_SEGMENTS: u32 = 10;
+
+/// Floor of the tail-loss-probe delay (mipstack `tailLossProbeDelay`,
+/// pinned `9a80a07` line 11326).
+pub const TLP_MIN_DELAY_NS: u64 = 10 * 1_000_000;
+
+/// Allowance added to the tail-loss-probe delay when a single segment
+/// is outstanding (mipstack `tcpTailLossProbeACKDelay`, line 192): one
+/// extra round for an unknown peer whose answer may be a bare ACK.
+pub const TLP_SINGLE_SEGMENT_NS: u64 = 200 * 1_000_000;
+
+/// The send queue: what was handed to the stack and is not yet
+/// acknowledged, addressable by absolute sequence number.
+///
+/// The reference keeps a `buf.MultiBuffer` anchored at `sndBase` and
+/// releases chunks only when the cumulative ACK covers them fully
+/// (`release` 836-846); retransmissions read the same queue by
+/// sequence (`queued` 907-924). This is the same model with plain
+/// owned chunks: the queue covers `[base, base + queued_bytes)` in
+/// serial space, chunks in order.
+#[derive(Debug, Clone, Default)]
+pub struct SndQueue {
+    chunks: Vec<Vec<u8>>,
+    base: Value,
+    queued: u64,
+}
+
+impl SndQueue {
+    /// An empty queue anchored at sequence zero.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// An empty queue anchored at `base` (the reference sets `sndBase`
+    /// to the acknowledged sequence at establishment, line 514).
+    #[must_use]
+    pub fn with_base(base: Value) -> Self {
+        Self {
+            chunks: Vec::new(),
+            base,
+            queued: 0,
+        }
+    }
+
+    /// The sequence number of the first queued byte.
+    #[must_use]
+    pub fn base(&self) -> Value {
+        self.base
+    }
+
+    /// Total bytes still queued (not yet released by ACKs).
+    #[must_use]
+    pub fn queued_bytes(&self) -> u64 {
+        self.queued
+    }
+
+    /// Appends `data` after the last queued byte. An empty slice is a
+    /// no-op (no zero-length chunk ever enters the queue).
+    pub fn push(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.queued += data.len() as u64;
+        self.chunks.push(data.to_vec());
+    }
+
+    /// Drops every chunk the cumulative `una` covers fully and advances
+    /// `base` past them (reference `release` parity, minus the
+    /// concurrent-writer `writing` count - see the module docs). A
+    /// chunk the ACK only partially covers stays; the scan stops at
+    /// the first uncovered chunk.
+    pub fn release_acked(&mut self, una: Value) {
+        while let Some(first) = self.chunks.first() {
+            let end = self.base.add(Size::from_raw(first.len() as u32));
+            if una.less_than(end) {
+                break;
+            }
+            self.base = end;
+            self.queued -= first.len() as u64;
+            self.chunks.remove(0);
+        }
+    }
+
+    /// The bytes of `[start, end)` in serial space, or `None` when the
+    /// range leaves the queued span (fail-closed divergence - see the
+    /// module docs). An empty range (`start == end`) yields `Some`
+    /// with an empty vector.
+    #[must_use]
+    pub fn slice(&self, start: Value, end: Value) -> Option<Vec<u8>> {
+        if !start.less_than(end) {
+            if start.raw() == end.raw() {
+                return Some(Vec::new());
+            }
+            return None;
+        }
+        if start.less_than(self.base) {
+            return None;
+        }
+        let need = start.size(end).raw() as usize;
+        let mut out = Vec::with_capacity(need);
+        let mut offset = self.base.size(start).raw() as usize;
+        let mut consumed = 0usize;
+        let mut pos = 0usize;
+        for chunk in &self.chunks {
+            if consumed == need {
+                break;
+            }
+            let len = chunk.len();
+            let start_off = pos;
+            pos += len;
+            if pos <= offset {
+                continue;
+            }
+            let within = offset - start_off;
+            let take = std::cmp::min(need - consumed, len - within);
+            out.extend_from_slice(&chunk[within..within + take]);
+            consumed += take;
+            offset += take;
+        }
+        if consumed < need {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+/// One acknowledgement's worth of input for [`TxControl::on_ack`].
+///
+/// Field semantics follow the reference `acknowledge` (Xray 534-626):
+/// `ack`/`snd_una`/`snd_nxt` are the wire values and the connection's
+/// current send edges; `peer_window` is the segment's window already
+/// scaled by the window scale; `payload_len`/`fin` feed the duplicate-
+/// ACK rule; `sack_blocks` are the parsed SACK blocks of the segment
+/// (the wire site validates them further - see [`TxControl::on_ack`]);
+/// `rtt` is read for the head-of-line threshold (the sample itself is
+/// folded by the caller through the outcome's `measurement_ns`).
+#[derive(Clone, Copy)]
+pub struct AckInput<'a> {
+    /// Monotonic timestamp of the acknowledgement (ns).
+    pub now_ns: u64,
+    /// The segment's acknowledgement number.
+    pub ack: Value,
+    /// The connection's current `snd.una` (BEFORE this ack applies).
+    pub snd_una: Value,
+    /// The connection's current `snd.nxt`.
+    pub snd_nxt: Value,
+    /// The segment's window, already scaled by the send window scale.
+    pub peer_window: u32,
+    /// The sender's current MSS.
+    pub mss: u32,
+    /// Payload bytes the segment carried.
+    pub payload_len: u32,
+    /// The segment carried FIN.
+    pub fin: bool,
+    /// Parsed SACK blocks of the segment (empty when the peer does
+    /// not negotiate SACK).
+    pub sack_blocks: &'a [SackBlock],
+    /// The RTT estimator (read-only here).
+    pub rtt: &'a RttEstimator,
+}
+
+/// What one [`TxControl::on_ack`] owes the caller.
+#[derive(Debug, Default)]
+pub struct AckOutcome {
+    /// Ranges to put on the wire again, in order (head-of-line first,
+    /// then the cwnd-bounded resend loop). The caller slices each
+    /// range from the [`SndQueue`] and sends it.
+    pub retransmits: Vec<(Value, Value)>,
+    /// A fast-retransmit trigger fired on this acknowledgement (the
+    /// congestion reaction already applied; `ssthresh`/`cwnd` moved).
+    pub fast_retransmit: bool,
+    /// A retransmission starting at `snd.una` went out: the caller
+    /// resets the timer's stall counters
+    /// ([`crate::timer::RetransmitTimer::note_head_retransmit`]).
+    pub head_reset_stall: bool,
+    /// An untimed-retransmitted segment's round trip completed: the
+    /// caller folds the sample via
+    /// [`crate::timer::RetransmitTimer::clocked`] (Karn's algorithm,
+    /// RFC 6298 section 3).
+    pub measurement_ns: Option<u64>,
+    /// An armed tail-loss probe was resolved by this acknowledgement.
+    pub tlp_cleared: bool,
+    /// The acknowledgement was stale (behind `snd.una` or past
+    /// `snd.nxt`) and nothing changed (reference lines 536-538).
+    pub stale_ack: bool,
+}
+
+/// The tail-loss-probe plan handed to the caller's timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlpPlan {
+    /// When the probe is due (monotonic ns).
+    pub deadline_ns: u64,
+    /// The sequence end the probe targets (the tail segment).
+    pub end: Value,
+}
+
+/// Input for [`TxControl::plan_tail_loss_probe`].
+pub struct TlpInput<'a> {
+    /// When the LAST outstanding segment was transmitted (the probe
+    /// base; mipstack line 3063).
+    pub last_sent_ns: u64,
+    /// The RTO deadline the probe must beat (mipstack line 3066).
+    pub rto_deadline_ns: u64,
+    /// The connection's current `snd.nxt` (the probe targets the tail).
+    pub snd_nxt: Value,
+    /// Outstanding segments in flight (the single-segment allowance).
+    pub outstanding: usize,
+    /// The peer's current window (zero blocks the probe, mipstack
+    /// line 3060).
+    pub peer_window: u32,
+    /// The RTT estimator (needs a sample).
+    pub rtt: &'a RttEstimator,
+}
+
+/// Congestion and loss-recovery control for one connection's send side
+/// (Xray `tcpConn` send-half parity, clean-room).
+///
+/// Ownership: the caller owns the sequence numbers ([`crate::state`])
+/// and the wire; this type owns the congestion window, the slow-start
+/// threshold, the SACK scoreboard ([`crate::sack::SackScoreboard`]),
+/// the recovery bookkeeping (`recover`/`lost`/`resent`), the
+/// duplicate-ACK count, the Karn measurement anchor, and the tail-loss
+/// probe state.
+#[derive(Debug)]
+pub struct TxControl {
+    /// The stack's per-connection window ceiling (reference `window`:
+    /// `tcpWindow` 256 KiB, or `tcpLargeWindow` 1 MiB with a
+    /// segmenting TUN).
+    stack_window: u32,
+    cwnd: u32,
+    ssthresh: u32,
+    scoreboard: SackScoreboard,
+    recovering: bool,
+    recover: Value,
+    lost: Value,
+    resent: Value,
+    dup_acks: u32,
+    /// The peer negotiated SACK (reference `sack`, set at SYN sync).
+    peer_sacks: bool,
+    /// The peer window last seen on a non-stale segment (reference
+    /// `sndWnd`; the duplicate-ACK rule compares against it).
+    snd_wnd: u32,
+    /// End of the segment the pending RTT measurement spans (Karn).
+    timed: Value,
+    /// When that segment went out, if a measurement is pending.
+    timed_at_ns: Option<u64>,
+    /// When the head segment was retransmitted during recovery (the
+    /// head-of-line retransmit clock; reference `headAt`).
+    head_at_ns: Option<u64>,
+    /// A tail-loss probe is armed and unanswered.
+    tlp_active: bool,
+    /// The sequence end the armed probe targets.
+    tlp_end: Value,
+}
+
+impl TxControl {
+    /// Control for a connection inside a `stack_window` ceiling. The
+    /// slow-start threshold starts at the ceiling (reference line
+    /// 223); `cwnd` stays zero until [`TxControl::synchronize`].
+    #[must_use]
+    pub fn new(stack_window: u32) -> Self {
+        Self {
+            stack_window,
+            cwnd: 0,
+            ssthresh: stack_window,
+            scoreboard: SackScoreboard::new(),
+            recovering: false,
+            recover: Value::from_raw(0),
+            lost: Value::from_raw(0),
+            resent: Value::from_raw(0),
+            dup_acks: 0,
+            peer_sacks: false,
+            snd_wnd: 0,
+            timed: Value::from_raw(0),
+            timed_at_ns: None,
+            head_at_ns: None,
+            tlp_active: false,
+            tlp_end: Value::from_raw(0),
+        }
+    }
+
+    /// Records whether the peer negotiated SACK (call at SYN sync,
+    /// before establishment).
+    pub fn set_peer_sacks(&mut self, peer_sacks: bool) {
+        self.peer_sacks = peer_sacks;
+    }
+
+    /// The SYN exchange completed with the peer's `mss`: open the
+    /// initial window (reference `synchronize` line 259:
+    /// `tcpStart * mss`).
+    pub fn synchronize(&mut self, mss: u32) {
+        self.cwnd = TCP_START_SEGMENTS.saturating_mul(mss);
+    }
+
+    /// The current congestion window in bytes.
+    #[must_use]
+    pub fn cwnd(&self) -> u32 {
+        self.cwnd
+    }
+
+    /// The current slow-start threshold in bytes.
+    #[must_use]
+    pub fn ssthresh(&self) -> u32 {
+        self.ssthresh
+    }
+
+    /// True while recovery from a loss is in progress.
+    #[must_use]
+    pub fn recovering(&self) -> bool {
+        self.recovering
+    }
+
+    /// The duplicate-ACK count since the last cumulative advance.
+    #[must_use]
+    pub fn dup_acks(&self) -> u32 {
+        self.dup_acks
+    }
+
+    /// The sender-side SACK scoreboard.
+    #[must_use]
+    pub fn scoreboard(&self) -> &SackScoreboard {
+        &self.scoreboard
+    }
+
+    /// The peer window last seen on a non-stale segment.
+    #[must_use]
+    pub fn snd_wnd(&self) -> u32 {
+        self.snd_wnd
+    }
+
+    /// The retransmission cursor (how far the resend loop already
+    /// re-sent during this recovery).
+    #[must_use]
+    pub fn resent(&self) -> Value {
+        self.resent
+    }
+
+    /// The end of what is considered lost.
+    #[must_use]
+    pub fn lost(&self) -> Value {
+        self.lost
+    }
+
+    /// True while an RTT measurement anchor is pending.
+    #[must_use]
+    pub fn measurement_armed(&self) -> bool {
+        self.timed_at_ns.is_some()
+    }
+
+    /// When the head segment was last retransmitted during recovery
+    /// (None when no head retransmission is pending).
+    #[must_use]
+    pub fn head_at_ns(&self) -> Option<u64> {
+        self.head_at_ns
+    }
+
+    /// True while a tail-loss probe is armed and unanswered.
+    #[must_use]
+    pub fn tlp_active(&self) -> bool {
+        self.tlp_active
+    }
+
+    /// Starts the very first measurement anchor at connection birth
+    /// (reference `newTCPConn` line 224 arms `timedAt` at construction;
+    /// the first sample then spans from there).
+    pub fn start_measurement(&mut self, now_ns: u64) {
+        self.timed_at_ns = Some(now_ns);
+    }
+
+    /// Notes that the segment ending at `end` went out at `now_ns`:
+    /// the FIRST unacknowledged segment starts the measurement clock
+    /// (reference lines 1179-1181); later segments do not re-anchor.
+    pub fn note_sent(&mut self, end: Value, now_ns: u64) {
+        if self.timed_at_ns.is_none() {
+            self.timed = end;
+            self.timed_at_ns = Some(now_ns);
+        }
+    }
+
+    /// Drops a pending measurement anchor without folding a sample
+    /// (reference line 490/1003: a SYN retransmit clears `timedAt`).
+    pub fn clear_measurement(&mut self) {
+        self.timed_at_ns = None;
+    }
+
+    /// Bytes still outstanding on the wire (reference `flight` parity
+    /// via [`SackScoreboard::flight_size`]).
+    #[must_use]
+    pub fn flight(&self, snd_una: Value, snd_nxt: Value) -> u32 {
+        self.scoreboard
+            .flight_size(snd_una, snd_nxt, self.recovering, self.resent, self.lost)
+            .raw()
+    }
+
+    /// How much may be sent right now (reference `space` 747-753):
+    /// the peer window and the congestion window both bound it, less
+    /// what is already sent and in flight.
+    #[must_use]
+    pub fn space(&self, snd_una: Value, snd_nxt: Value) -> u32 {
+        let window = std::cmp::min(self.snd_wnd, self.stack_window);
+        let sent = snd_una.size(snd_nxt).raw();
+        let flight = self.flight(snd_una, snd_nxt);
+        if sent >= window || flight >= self.cwnd {
+            return 0;
+        }
+        std::cmp::min(window - sent, self.cwnd - flight)
+    }
+
+    /// Processes one acknowledgement (reference `acknowledge` 534-626,
+    /// step order preserved exactly):
+    ///
+    /// 1. stale acks (`ack` behind `snd.una` or past `snd.nxt`) change
+    ///    nothing (536-538);
+    /// 2. a cumulative advance resets the duplicate count, releases
+    ///    scoreboard blocks, clamps the resend cursor, folds a pending
+    ///    Karn sample, moves recovery (exit at `recover`, extend `lost`
+    ///    short of it), and grows `cwnd` (slow start below `ssthresh`,
+    ///    congestion avoidance at or above it, neither while
+    ///    recovering in the avoidance branch);
+    /// 3. an exact-duplicate pure ACK with an unchanged window counts
+    ///    toward fast retransmit (582-584);
+    /// 4. SACK blocks land on the scoreboard, validated against the
+    ///    UPDATED `snd.una` (585-595);
+    /// 5. fast retransmit fires outside recovery when the scoreboard
+    ///    holds a block or three duplicates landed (596-601);
+    /// 6. during recovery: the head-of-line retransmit check (603-611,
+    ///    with the cursor divergence documented above) and the
+    ///    cwnd-bounded resend loop (612, 722-744).
+    pub fn on_ack(&mut self, input: &AckInput<'_>) -> AckOutcome {
+        let mut out = AckOutcome::default();
+        let acked = input.snd_una.size(input.ack);
+        let sent = input.snd_una.size(input.snd_nxt);
+        if acked.raw() > sent.raw() {
+            out.stale_ack = true;
+            return out;
+        }
+        let advanced = !acked.is_zero();
+        let cur_una = if advanced { input.ack } else { input.snd_una };
+        if advanced {
+            self.dup_acks = 0;
+            self.scoreboard.remove_acked(input.ack);
+            if self.resent.less_than(input.ack) {
+                self.resent = input.ack;
+            }
+            if let Some(timed_at) = self.timed_at_ns
+                && !input.ack.less_than(self.timed)
+            {
+                self.timed_at_ns = None;
+                out.measurement_ns = Some(input.now_ns.saturating_sub(timed_at));
+            }
+            let recovering = self.recovering;
+            if recovering {
+                if !input.ack.less_than(self.recover) {
+                    self.recovering = false;
+                } else {
+                    // The retransmitted head arrived but `recover` did
+                    // not: everything up to one MSS past the new head
+                    // is lost too (reference 561-565).
+                    let reach = std::cmp::min(input.mss, input.ack.size(self.recover).raw());
+                    let end = input.ack.add(Size::from_raw(reach));
+                    if end.greater_than(self.lost) {
+                        self.lost = end;
+                    }
+                    self.head_at_ns = Some(input.now_ns);
+                }
+            }
+            // Growth rules (reference 568-581). `sent` is the PRE-ack
+            // unacked span, exactly as the reference computes it.
+            if sent.raw() >= self.cwnd / 2 {
+                if self.cwnd < self.ssthresh {
+                    let mut grow = acked.raw();
+                    if recovering {
+                        // After a timeout one retransmitted segment can
+                        // acknowledge everything past it, which says
+                        // nothing about the path (reference 571-575).
+                        grow = std::cmp::min(grow, input.mss.saturating_mul(2));
+                    }
+                    self.cwnd = std::cmp::min(self.cwnd.saturating_add(grow), self.ssthresh);
+                } else if !self.recovering && self.cwnd > 0 {
+                    // One segment's worth per window that arrives
+                    // (reference 577-579); the zero-cwnd guard is the
+                    // documented fail-closed divergence.
+                    let inc = ((input.mss as u64).saturating_mul(u64::from(acked.raw()))
+                        / u64::from(self.cwnd))
+                    .max(1)
+                    .min(u64::from(u32::MAX));
+                    self.cwnd =
+                        std::cmp::min(self.cwnd.saturating_add(inc as u32), self.stack_window);
+                }
+            }
+            if self.tlp_active && !input.ack.less_than(self.tlp_end) {
+                self.tlp_active = false;
+                out.tlp_cleared = true;
+            }
+        } else if !sent.is_zero()
+            && input.peer_window == self.snd_wnd
+            && input.payload_len == 0
+            && !input.fin
+        {
+            self.dup_acks = self.dup_acks.saturating_add(1);
+        }
+        // SACK blocks, relative to the updated `snd.una`
+        // (reference 585-595): a block touching `snd.una` is already
+        // covered, a block past `snd.nxt` is a lie, an inverted block
+        // is nonsense - all skipped (and the scoreboard itself would
+        // reject an inverted interval).
+        if self.peer_sacks {
+            let span = cur_una.size(input.snd_nxt).raw();
+            for block in input.sack_blocks {
+                let rel_start = block.start.raw().wrapping_sub(cur_una.raw());
+                let rel_end = block.end.raw().wrapping_sub(cur_una.raw());
+                if rel_start != 0 && rel_start < rel_end && rel_end <= span {
+                    self.scoreboard.add(
+                        Value::from_raw(cur_una.raw().wrapping_add(rel_start)),
+                        Value::from_raw(cur_una.raw().wrapping_add(rel_end)),
+                    );
+                }
+            }
+        }
+        // Fast retransmit (reference 596-601): the peer says it has
+        // something past `snd.una`, or says the same thing three times
+        // when it cannot say what it has.
+        let cur_span = cur_una.size(input.snd_nxt);
+        if !self.recovering
+            && !cur_span.is_zero()
+            && (!self.scoreboard.is_empty() || (!self.peer_sacks && self.dup_acks >= 3))
+        {
+            self.congested(cur_una, input.snd_nxt, input.mss);
+            let reach = std::cmp::min(input.mss, cur_span.raw());
+            self.lost = cur_una.add(Size::from_raw(reach));
+            out.fast_retransmit = true;
+        }
+        if self.recovering {
+            // Head-of-line retransmission (reference 603-611): the head
+            // went out longer ago than an answer takes and the peer
+            // still answers what comes after it - the head is lost too.
+            if acked.is_zero() && input.rtt.has_sample() && self.head_at_ns.is_some() {
+                let srtt = input.rtt.srtt_ns();
+                let threshold = std::cmp::max(
+                    srtt.saturating_add(std::cmp::max(
+                        srtt / 4,
+                        input.rtt.rttvar_ns().saturating_mul(4),
+                    )),
+                    TCP_TICK_NS / 4,
+                );
+                let elapsed = self
+                    .head_at_ns
+                    .is_some_and(|h| input.now_ns.saturating_sub(h) > threshold);
+                if elapsed {
+                    let (start, end) = self.scoreboard.first_hole(cur_una, self.lost);
+                    if start.raw() == cur_una.raw() && start.less_than(end) {
+                        let reach = std::cmp::min(start.size(end).raw(), input.mss);
+                        let send_end = start.add(Size::from_raw(reach));
+                        out.retransmits.push((start, send_end));
+                        // Documented divergence: advance the cursor so
+                        // the resend below does not repeat the head.
+                        if self.resent.less_than(send_end) {
+                            self.resent = send_end;
+                        }
+                        self.head_at_ns = None;
+                        out.head_reset_stall = true;
+                    }
+                }
+            }
+            self.resend(cur_una, input.snd_nxt, input.mss, input.now_ns, &mut out);
+        }
+        self.snd_wnd = input.peer_window;
+        out
+    }
+
+    /// The timer said the head is lost (reference `tick` established
+    /// branch 1004-1013): re-run the congestion reaction, keep the
+    /// existing threshold when recovery was already in progress,
+    /// collapse `cwnd` to one MSS, treat everything as lost, and
+    /// resend from the head.
+    #[must_use]
+    pub fn on_timeout_loss(
+        &mut self,
+        snd_una: Value,
+        snd_nxt: Value,
+        mss: u32,
+        now_ns: u64,
+    ) -> Vec<(Value, Value)> {
+        let saved_ssthresh = self.ssthresh;
+        let recovering = self.recovering;
+        self.congested(snd_una, snd_nxt, mss);
+        if recovering {
+            // The loss was seen already: the threshold stays where the
+            // first loss put it (reference 1006-1011).
+            self.ssthresh = saved_ssthresh;
+        }
+        self.cwnd = mss;
+        self.lost = snd_nxt;
+        let mut out = AckOutcome::default();
+        self.resend(snd_una, snd_nxt, mss, now_ns, &mut out);
+        out.retransmits
+    }
+
+    /// Plans a tail-loss probe (mipstack `selectRetransmission` TLP
+    /// branch 3060-3069, clean-room subset - see the module docs).
+    /// Arms the probe state when the plan wins; returns `None` (and
+    /// arms nothing) when a condition fails or the probe would not
+    /// beat the RTO deadline.
+    #[must_use]
+    pub fn plan_tail_loss_probe(&mut self, input: &TlpInput<'_>) -> Option<TlpPlan> {
+        if !self.peer_sacks
+            || input.peer_window == 0
+            || self.tlp_active
+            || self.recovering
+            || !self.scoreboard.is_empty()
+            || !input.rtt.has_sample()
+        {
+            return None;
+        }
+        let single = input.outstanding == 1;
+        let delay = tail_loss_probe_delay(input.rtt.srtt_ns(), input.rtt.rto_ns(), single);
+        let deadline_ns = input.last_sent_ns.saturating_add(delay);
+        if deadline_ns >= input.rto_deadline_ns {
+            return None;
+        }
+        self.tlp_active = true;
+        self.tlp_end = input.snd_nxt;
+        Some(TlpPlan {
+            deadline_ns,
+            end: input.snd_nxt,
+        })
+    }
+
+    /// The congestion reaction (reference `congested` 671-676): the
+    /// threshold takes half of what the path was given (never below
+    /// two MSS), `cwnd` collapses onto it, recovery starts at the
+    /// current tail, the resend cursor restarts at `snd.una`, and the
+    /// pending measurement and head-of-line clock clear (Karn; the
+    /// reference clears `timedAt`/`headAt` at line 675). The armed
+    /// tail-loss probe clears too (mipstack loss-event parity).
+    fn congested(&mut self, snd_una: Value, snd_nxt: Value, mss: u32) {
+        let span = snd_una.size(snd_nxt).raw();
+        let half = std::cmp::min(self.cwnd, span) / 2;
+        let floor = mss.saturating_mul(2);
+        self.ssthresh = std::cmp::max(half, floor);
+        self.cwnd = self.ssthresh;
+        self.recovering = true;
+        self.recover = snd_nxt;
+        self.resent = snd_una;
+        self.timed_at_ns = None;
+        self.head_at_ns = None;
+        self.tlp_active = false;
+    }
+
+    /// The resend loop (reference 722-744): re-send the holes from the
+    /// cursor up to `lost`; the head hole goes out regardless of the
+    /// congestion window (its answer is awaited from now on), later
+    /// holes stop when the window is full. Each emitted range lands on
+    /// `out.retransmits`; a range starting at `snd.una` re-anchors the
+    /// head-of-line clock and asks the caller to reset the stall
+    /// counters.
+    fn resend(
+        &mut self,
+        snd_una: Value,
+        snd_nxt: Value,
+        mss: u32,
+        now_ns: u64,
+        out: &mut AckOutcome,
+    ) {
+        if mss == 0 {
+            // Fail-closed: no progress is possible with a zero MSS.
+            return;
+        }
+        loop {
+            let (start, mut end) = self.scoreboard.first_hole(self.resent, self.lost);
+            if !start.less_than(end) {
+                return;
+            }
+            let mut room = mss;
+            if start.raw() != snd_una.raw() {
+                let flight = self.flight(snd_una, snd_nxt);
+                if flight.saturating_add(room) > self.cwnd {
+                    return;
+                }
+                room = self.cwnd - flight;
+            }
+            let span = start.size(end).raw();
+            end = start.add(Size::from_raw(std::cmp::min(span, room)));
+            if start.raw() == snd_una.raw() {
+                self.head_at_ns = Some(now_ns);
+                out.head_reset_stall = true;
+            }
+            out.retransmits.push((start, end));
+            self.resent = end;
+        }
+    }
+}
+
+/// The tail-loss-probe delay (mipstack `tailLossProbeDelay` 11317-11333
+/// parity): two smooth round trips, one more when a single segment is
+/// outstanding (the peer's answer may be a bare ACK we cannot time),
+/// floored at [`TLP_MIN_DELAY_NS`], capped at the RTO. A missing
+/// estimate falls back to the RTO itself.
+///
+/// Quirk kept from the reference: when the RTO is below the floor, the
+/// cap wins and the delay ends up BELOW the floor (the reference
+/// applies floor-then-cap in that order).
+#[must_use]
+pub fn tail_loss_probe_delay(srtt_ns: u64, rto_ns: u64, single_segment: bool) -> u64 {
+    let mut delay = if srtt_ns == 0 {
+        rto_ns
+    } else {
+        let doubled = srtt_ns.saturating_mul(2);
+        if single_segment {
+            doubled.saturating_add(TLP_SINGLE_SEGMENT_NS)
+        } else {
+            doubled
+        }
+    };
+    delay = std::cmp::max(delay, TLP_MIN_DELAY_NS);
+    std::cmp::min(delay, rto_ns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── SndQueue ──────────────────────────────────────────────────
+
+    #[test]
+    fn queue_starts_empty() {
+        let q = SndQueue::new();
+        assert_eq!(q.base().raw(), 0);
+        assert_eq!(q.queued_bytes(), 0);
+        assert_eq!(
+            q.slice(Value::from_raw(0), Value::from_raw(0)),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn push_appends_and_tracks_total() {
+        let mut q = SndQueue::with_base(Value::from_raw(100));
+        q.push(b"abcde");
+        q.push(b"fg");
+        assert_eq!(q.queued_bytes(), 7);
+        assert_eq!(q.base().raw(), 100);
+        // The span is contiguous: [100, 107).
+        assert_eq!(
+            q.slice(Value::from_raw(100), Value::from_raw(107)),
+            Some(b"abcdefg".to_vec())
+        );
+    }
+
+    #[test]
+    fn push_ignores_empty() {
+        let mut q = SndQueue::new();
+        q.push(b"");
+        assert_eq!(q.queued_bytes(), 0);
+        // An empty push must not create a chunk that shifts offsets.
+        q.push(b"x");
+        assert_eq!(
+            q.slice(Value::from_raw(0), Value::from_raw(1)),
+            Some(vec![b'x'])
+        );
+    }
+
+    #[test]
+    fn release_drops_fully_covered_chunks() {
+        let mut q = SndQueue::with_base(Value::from_raw(100));
+        q.push(&[0u8; 10]); // [100, 110)
+        q.push(&[1u8; 10]); // [110, 120)
+        q.release_acked(Value::from_raw(110));
+        assert_eq!(q.base().raw(), 110);
+        assert_eq!(q.queued_bytes(), 10);
+        // Partial cover stops the scan: the second chunk stays.
+        q.release_acked(Value::from_raw(115));
+        assert_eq!(q.base().raw(), 110);
+        assert_eq!(q.queued_bytes(), 10);
+        q.release_acked(Value::from_raw(120));
+        assert_eq!(q.base().raw(), 120);
+        assert_eq!(q.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn release_stops_at_first_uncovered_chunk() {
+        let mut q = SndQueue::with_base(Value::from_raw(0));
+        q.push(&[7u8; 10]); // [0, 10)
+        q.push(&[8u8; 10]); // [10, 20)
+        // 5 covers nothing fully: the first chunk ends at 10 > 5.
+        q.release_acked(Value::from_raw(5));
+        assert_eq!(q.base().raw(), 0);
+        assert_eq!(q.queued_bytes(), 20);
+    }
+
+    #[test]
+    fn slice_gathers_within_one_chunk() {
+        let mut q = SndQueue::with_base(Value::from_raw(1000));
+        q.push(&(0..20).collect::<Vec<u8>>());
+        assert_eq!(
+            q.slice(Value::from_raw(1005), Value::from_raw(1015)),
+            Some((5..15).collect::<Vec<u8>>())
+        );
+    }
+
+    #[test]
+    fn slice_spans_chunks() {
+        let mut q = SndQueue::with_base(Value::from_raw(0));
+        q.push(b"abc"); // [0, 3)
+        q.push(b"def"); // [3, 6)
+        q.push(b"ghi"); // [6, 9)
+        assert_eq!(
+            q.slice(Value::from_raw(2), Value::from_raw(7)),
+            Some(b"cdefg".to_vec())
+        );
+    }
+
+    #[test]
+    fn slice_out_of_queue_fails_closed() {
+        let mut q = SndQueue::with_base(Value::from_raw(100));
+        q.push(b"abc"); // [100, 103)
+        // Before the base.
+        assert_eq!(q.slice(Value::from_raw(99), Value::from_raw(101)), None);
+        // Past the end.
+        assert_eq!(q.slice(Value::from_raw(102), Value::from_raw(105)), None);
+        // Straddling the end.
+        assert_eq!(q.slice(Value::from_raw(100), Value::from_raw(200)), None);
+    }
+
+    #[test]
+    fn slice_empty_and_inverted_ranges() {
+        let mut q = SndQueue::with_base(Value::from_raw(50));
+        q.push(b"abc");
+        // Empty range: Some(empty).
+        assert_eq!(
+            q.slice(Value::from_raw(50), Value::from_raw(50)),
+            Some(vec![])
+        );
+        // Inverted range: fail closed.
+        assert_eq!(q.slice(Value::from_raw(52), Value::from_raw(51)), None);
+    }
+
+    #[test]
+    fn slice_wraps_around_u32_max() {
+        let mut q = SndQueue::with_base(Value::from_raw(0xFFFF_FFF0));
+        q.push(&(0..20).collect::<Vec<u8>>()); // [FFF0, 0004) wrapping
+        // [FFF8, 0002): 10 bytes, wrapping through zero.
+        let got = q.slice(Value::from_raw(0xFFFF_FFF8), Value::from_raw(0x0000_0002));
+        assert_eq!(got, Some((8..18).collect::<Vec<u8>>()));
+    }
+
+    #[test]
+    fn release_wraps_base_forward() {
+        let mut q = SndQueue::with_base(Value::from_raw(0xFFFF_FFF8));
+        q.push(&[1u8; 10]); // [FFF8, 0002)
+        q.release_acked(Value::from_raw(0x0000_0002));
+        assert_eq!(q.base().raw(), 0x0000_0002);
+        assert_eq!(q.queued_bytes(), 0);
+    }
+
+    // ── TxControl: setup and basics ───────────────────────────────
+
+    fn established(mss: u32, window: u32) -> TxControl {
+        let mut tx = TxControl::new(window);
+        tx.synchronize(mss);
+        tx
+    }
+
+    #[test]
+    fn new_starts_with_window_threshold_and_zero_cwnd() {
+        let tx = TxControl::new(65_536);
+        assert_eq!(tx.ssthresh(), 65_536);
+        assert_eq!(tx.cwnd(), 0);
+        assert!(!tx.recovering());
+        assert_eq!(tx.dup_acks(), 0);
+        assert!(!tx.measurement_armed());
+        assert!(!tx.tlp_active());
+    }
+
+    #[test]
+    fn synchronize_opens_ten_segments() {
+        let tx = established(1448, 65_536);
+        assert_eq!(tx.cwnd(), 14_480);
+    }
+
+    #[test]
+    fn synchronize_saturates_on_huge_mss() {
+        let mut tx = TxControl::new(u32::MAX);
+        tx.synchronize(u32::MAX);
+        // 10 * u32::MAX saturates instead of wrapping.
+        assert_eq!(tx.cwnd(), u32::MAX);
+    }
+
+    fn rtt_sampled(srtt_ns: u64) -> RttEstimator {
+        let mut r = RttEstimator::new();
+        r.sample(srtt_ns);
+        r
+    }
+
+    fn ack_input<'a>(
+        now_ns: u64,
+        ack: Value,
+        snd_una: Value,
+        snd_nxt: Value,
+        mss: u32,
+        rtt: &'a RttEstimator,
+    ) -> AckInput<'a> {
+        AckInput {
+            now_ns,
+            ack,
+            snd_una,
+            snd_nxt,
+            peer_window: 5000,
+            mss,
+            payload_len: 0,
+            fin: false,
+            sack_blocks: &[],
+            rtt,
+        }
+    }
+
+    // ── Stale acks and duplicate counting ─────────────────────────
+
+    #[test]
+    fn stale_ack_changes_nothing() {
+        let mut tx = established(1000, 65_536);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        // ack behind snd.una: the wrapped distance is huge.
+        let mut inp = ack_input(
+            100,
+            Value::from_raw(900),
+            una,
+            Value::from_raw(2000),
+            1000,
+            &r,
+        );
+        inp.peer_window = 7777;
+        let out = tx.on_ack(&inp);
+        assert!(out.stale_ack);
+        // The window did NOT update (reference returns before line 614).
+        assert_eq!(tx.snd_wnd(), 0);
+        assert_eq!(tx.cwnd(), 10_000);
+    }
+
+    #[test]
+    fn ack_past_nxt_is_stale() {
+        let mut tx = established(1000, 65_536);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        let out = tx.on_ack(&ack_input(
+            100,
+            Value::from_raw(3000),
+            una,
+            Value::from_raw(2000),
+            1000,
+            &r,
+        ));
+        assert!(out.stale_ack);
+        assert_eq!(tx.snd_wnd(), 0);
+    }
+
+    #[test]
+    fn exact_dup_counts_only_with_unchanged_window() {
+        let mut tx = established(1000, 65_536);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(2000);
+        // First segment with window 5000: differs from snd_wnd (0),
+        // so it does not count; the window records.
+        tx.on_ack(&ack_input(200, una, una, nxt, 1000, &r));
+        assert_eq!(tx.dup_acks(), 0);
+        assert_eq!(tx.snd_wnd(), 5000);
+        // Same window, pure ACK: counts.
+        tx.on_ack(&ack_input(300, una, una, nxt, 1000, &r));
+        assert_eq!(tx.dup_acks(), 1);
+        // Window moved: no count.
+        let mut inp = ack_input(400, una, una, nxt, 1000, &r);
+        inp.peer_window = 5001;
+        tx.on_ack(&inp);
+        assert_eq!(tx.dup_acks(), 1);
+        // Payload: no count.
+        let mut inp = ack_input(500, una, una, nxt, 1000, &r);
+        inp.peer_window = 5001;
+        inp.payload_len = 10;
+        tx.on_ack(&inp);
+        assert_eq!(tx.dup_acks(), 1);
+        // FIN: no count.
+        let mut inp = ack_input(600, una, una, nxt, 1000, &r);
+        inp.peer_window = 5001;
+        inp.fin = true;
+        tx.on_ack(&inp);
+        assert_eq!(tx.dup_acks(), 1);
+        // Empty flight: no count (sent == 0).
+        tx.on_ack(&ack_input(700, una, una, una, 1000, &r));
+        assert_eq!(tx.dup_acks(), 1);
+    }
+
+    // ── Cumulative ack: release, clamp, sample, counters ──────────
+
+    #[test]
+    fn cumulative_ack_samples_and_releases() {
+        let mut tx = established(1000, 65_536);
+        tx.note_sent(Value::from_raw(2000), 1000);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        let mut inp = ack_input(
+            6000,
+            Value::from_raw(2000),
+            una,
+            Value::from_raw(2000),
+            1000,
+            &r,
+        );
+        inp.payload_len = 10;
+        let out = tx.on_ack(&inp);
+        // The measurement spanned 1000 -> 6000.
+        assert_eq!(out.measurement_ns, Some(5000));
+        assert!(!tx.measurement_armed());
+        // sent (1000) < cwnd/2 (5000): no growth.
+        assert_eq!(tx.cwnd(), 10_000);
+        assert_eq!(tx.snd_wnd(), 5000);
+    }
+
+    #[test]
+    fn note_sent_anchors_only_the_first_segment() {
+        let mut tx = established(1000, 65_536);
+        tx.note_sent(Value::from_raw(2000), 100);
+        tx.note_sent(Value::from_raw(3000), 200); // ignored
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        // Acking up to 2000 closes the FIRST anchor: sample from t=100.
+        let out = tx.on_ack(&ack_input(
+            500,
+            Value::from_raw(2000),
+            una,
+            Value::from_raw(3000),
+            1000,
+            &r,
+        ));
+        assert_eq!(out.measurement_ns, Some(400));
+        // A new anchor arms for the next unacked segment.
+        tx.note_sent(Value::from_raw(3000), 600);
+        assert!(tx.measurement_armed());
+    }
+
+    #[test]
+    fn ack_short_of_timed_end_does_not_sample() {
+        let mut tx = established(1000, 65_536);
+        tx.note_sent(Value::from_raw(3000), 100);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        // Partial ack: 2000 < timed (3000): no sample, anchor stays.
+        let out = tx.on_ack(&ack_input(
+            500,
+            Value::from_raw(2000),
+            una,
+            Value::from_raw(3000),
+            1000,
+            &r,
+        ));
+        assert_eq!(out.measurement_ns, None);
+        assert!(tx.measurement_armed());
+    }
+
+    #[test]
+    fn clear_measurement_drops_the_anchor() {
+        let mut tx = established(1000, 65_536);
+        tx.start_measurement(50);
+        assert!(tx.measurement_armed());
+        tx.clear_measurement();
+        assert!(!tx.measurement_armed());
+    }
+
+    #[test]
+    fn start_measurement_arms_without_an_end() {
+        let mut tx = established(1000, 65_536);
+        tx.start_measurement(100);
+        let r = RttEstimator::new();
+        // timed stays 0: any advancing ack covers it. The fold runs
+        // in the cumulative branch only (reference line 541 gate).
+        let out = tx.on_ack(&ack_input(
+            600,
+            Value::from_raw(1000),
+            Value::from_raw(500),
+            Value::from_raw(1000),
+            1000,
+            &r,
+        ));
+        assert_eq!(out.measurement_ns, Some(500));
+    }
+
+    // ── Recovery: exit and extend ─────────────────────────────────
+
+    #[test]
+    fn recovery_extends_lost_short_of_recover() {
+        let mut tx = established(1000, 65_536);
+        // Force a recovery state: recover ahead, lost behind.
+        tx.recovering = true;
+        tx.recover = Value::from_raw(500);
+        tx.lost = Value::from_raw(300);
+        tx.resent = Value::from_raw(100);
+        tx.head_at_ns = None;
+        let r = RttEstimator::new();
+        let una = Value::from_raw(100);
+        // Ack to 300: short of recover (500): lost extends to
+        // 300 + min(mss 100, 200) = 400; the head clock re-anchors.
+        tx.on_ack(&ack_input(
+            700,
+            Value::from_raw(300),
+            una,
+            Value::from_raw(900),
+            100,
+            &r,
+        ));
+        assert!(tx.recovering());
+        assert_eq!(tx.lost().raw(), 400);
+        assert_eq!(tx.head_at_ns(), Some(700));
+    }
+
+    #[test]
+    fn recovery_exits_when_recover_acked() {
+        let mut tx = established(1000, 65_536);
+        tx.recovering = true;
+        tx.recover = Value::from_raw(500);
+        tx.lost = Value::from_raw(300);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(100);
+        // Ack exactly at recover: recovery ends.
+        tx.on_ack(&ack_input(
+            700,
+            Value::from_raw(500),
+            una,
+            Value::from_raw(900),
+            100,
+            &r,
+        ));
+        assert!(!tx.recovering());
+    }
+
+    // ── Growth rules ──────────────────────────────────────────────
+
+    #[test]
+    fn slow_start_grows_by_acked_capped_at_ssthresh() {
+        let mut tx = TxControl::new(65_536);
+        tx.cwnd = 1000;
+        tx.ssthresh = 5000;
+        let r = RttEstimator::new();
+        let una = Value::from_raw(100);
+        // sent = 1000 >= cwnd/2 = 500; acked = 500.
+        tx.on_ack(&ack_input(
+            100,
+            Value::from_raw(600),
+            una,
+            Value::from_raw(1100),
+            100,
+            &r,
+        ));
+        assert_eq!(tx.cwnd(), 1500);
+        // A big ack caps at ssthresh: sent 4500 >= 750, acked 3500,
+        // cwnd 1500 + 3500 = 5000 exactly at the threshold.
+        tx.on_ack(&ack_input(
+            200,
+            Value::from_raw(5000),
+            Value::from_raw(1500),
+            Value::from_raw(6000),
+            100,
+            &r,
+        ));
+        assert_eq!(tx.cwnd(), 5000);
+    }
+
+    #[test]
+    fn slow_start_during_recovery_caps_growth_at_two_mss() {
+        let mut tx = TxControl::new(65_536);
+        tx.cwnd = 1000;
+        tx.ssthresh = 5000;
+        tx.recovering = true;
+        tx.recover = Value::from_raw(9000);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(100);
+        // sent = 5900 >= 500; acked = 5000; recovering: grow caps at
+        // 2 * mss = 200.
+        tx.on_ack(&ack_input(
+            100,
+            Value::from_raw(5100),
+            una,
+            Value::from_raw(6000),
+            100,
+            &r,
+        ));
+        assert_eq!(tx.cwnd(), 1200);
+        assert!(tx.recovering());
+    }
+
+    #[test]
+    fn congestion_avoidance_grows_one_segment_per_window() {
+        let mut tx = TxControl::new(65_536);
+        tx.cwnd = 5000;
+        tx.ssthresh = 5000;
+        let r = RttEstimator::new();
+        let una = Value::from_raw(100);
+        // sent = 5000 >= 2500; acked = 100; inc = max(100*100/5000, 1)
+        // = 2.
+        tx.on_ack(&ack_input(
+            100,
+            Value::from_raw(200),
+            una,
+            Value::from_raw(5100),
+            100,
+            &r,
+        ));
+        assert_eq!(tx.cwnd(), 5002);
+    }
+
+    #[test]
+    fn congestion_avoidance_growth_caps_at_stack_window() {
+        let mut tx = TxControl::new(5001);
+        tx.cwnd = 5000;
+        tx.ssthresh = 5000;
+        let r = RttEstimator::new();
+        let una = Value::from_raw(100);
+        tx.on_ack(&ack_input(
+            100,
+            Value::from_raw(200),
+            una,
+            Value::from_raw(5100),
+            100,
+            &r,
+        ));
+        assert_eq!(tx.cwnd(), 5001);
+    }
+
+    #[test]
+    fn no_growth_during_recovery_in_avoidance_branch() {
+        let mut tx = TxControl::new(65_536);
+        tx.cwnd = 5000;
+        tx.ssthresh = 5000;
+        tx.recovering = true;
+        tx.recover = Value::from_raw(9000);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(100);
+        tx.on_ack(&ack_input(
+            100,
+            Value::from_raw(200),
+            una,
+            Value::from_raw(5100),
+            100,
+            &r,
+        ));
+        assert_eq!(tx.cwnd(), 5000);
+    }
+
+    #[test]
+    fn growth_requires_half_window_sent() {
+        let mut tx = TxControl::new(65_536);
+        tx.cwnd = 1000;
+        tx.ssthresh = 5000;
+        let r = RttEstimator::new();
+        let una = Value::from_raw(100);
+        // sent = 100 < cwnd/2 = 500: no growth even with a big ack.
+        tx.on_ack(&ack_input(
+            100,
+            Value::from_raw(200),
+            una,
+            Value::from_raw(200),
+            100,
+            &r,
+        ));
+        assert_eq!(tx.cwnd(), 1000);
+    }
+
+    #[test]
+    fn zero_cwnd_never_divides_in_avoidance() {
+        // Degenerate: cwnd == ssthresh == 0 must not panic.
+        let mut tx = TxControl::new(0);
+        tx.cwnd = 0;
+        tx.ssthresh = 0;
+        let r = RttEstimator::new();
+        let una = Value::from_raw(100);
+        tx.on_ack(&ack_input(
+            100,
+            Value::from_raw(200),
+            una,
+            Value::from_raw(200),
+            100,
+            &r,
+        ));
+        assert_eq!(tx.cwnd(), 0);
+    }
+
+    // ── Fast retransmit ───────────────────────────────────────────
+
+    #[test]
+    fn fast_retransmit_on_three_dup_acks() {
+        let mut tx = established(1448, 65_536);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(1000 + 3 * 1448); // span 4344
+        // First ack sets the window without counting (see the dup
+        // rule); acks 2-4 count 1, 2, 3 - the third fires.
+        for (i, now) in [200u64, 300, 400, 500].into_iter().enumerate() {
+            tx.on_ack(&ack_input(now, una, una, nxt, 1448, &r));
+            if i < 3 {
+                assert_eq!(tx.dup_acks(), u32::try_from(i).unwrap());
+            }
+        }
+        // Congestion reaction: span 4344, half = 2172, floor = 2896.
+        assert_eq!(tx.ssthresh(), 2896);
+        assert_eq!(tx.cwnd(), 2896);
+        assert!(tx.recovering());
+        // lost = una + min(mss, span) = 1000 + 1448 = 2448.
+        assert_eq!(tx.lost().raw(), 2448);
+        // The resend emitted the head hole [1000, 2448) only: the next
+        // hole starts at 2448 == lost.
+        assert_eq!(tx.scoreboard().len(), 0);
+        // (range checked below via on_ack outcome on a fresh control)
+    }
+
+    #[test]
+    fn fast_retransmit_emits_head_range_and_flags() {
+        let mut tx = established(1448, 65_536);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(1000 + 3 * 1448);
+        for now in [200u64, 300, 400] {
+            tx.on_ack(&ack_input(now, una, una, nxt, 1448, &r));
+        }
+        let out = tx.on_ack(&ack_input(500, una, una, nxt, 1448, &r));
+        assert!(out.fast_retransmit);
+        assert!(out.head_reset_stall);
+        // One range: the head hole, mss-bounded.
+        assert_eq!(out.retransmits.len(), 1);
+        assert_eq!(
+            out.retransmits[0],
+            (Value::from_raw(1000), Value::from_raw(2448))
+        );
+        assert_eq!(tx.resent().raw(), 2448);
+        // Karn: the loss cleared any pending measurement.
+        assert!(!tx.measurement_armed());
+    }
+
+    #[test]
+    fn sack_block_triggers_fast_retransmit_and_bounds_resend() {
+        let mut tx = established(1448, 65_536);
+        tx.set_peer_sacks(true);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(1000 + 4344);
+        // A SACK block [1500, 2000): relative start 500 != 0, end
+        // 1000 <= span 4344 - it lands and triggers.
+        let blocks = [SackBlock {
+            start: Value::from_raw(1500),
+            end: Value::from_raw(2000),
+        }];
+        let mut inp = ack_input(300, una, una, nxt, 1448, &r);
+        inp.sack_blocks = &blocks;
+        let out = tx.on_ack(&inp);
+        assert!(out.fast_retransmit);
+        // congested: ssthresh = max(min(14480, 4344)/2, 2896) = 2896.
+        assert_eq!(tx.ssthresh(), 2896);
+        // lost = una + min(mss, span) = 2448.
+        assert_eq!(tx.lost().raw(), 2448);
+        // Resend: first hole [1000, 1500) (the block caps it); the
+        // head goes out (room = mss). The next hole [2000, 2448)
+        // starts past the head: flight_size = 4344 - 500 (block) -
+        // 448 (cursor 1500 -> lost 2448) = 3396 (the block start
+        // equals the cursor, so no cursor-span deduction). 3396 +
+        // 1448 > 2896: the window is full, resend stops.
+        assert_eq!(out.retransmits.len(), 1);
+        assert_eq!(
+            out.retransmits[0],
+            (Value::from_raw(1000), Value::from_raw(1500))
+        );
+        assert_eq!(tx.flight(una, nxt), 3396);
+    }
+
+    #[test]
+    fn dupack_path_disabled_when_peer_sacks() {
+        let mut tx = established(1000, 65_536);
+        tx.set_peer_sacks(true);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(2000);
+        // Four identical-window pure acks: with SACK on, duplicates do
+        // NOT trigger fast retransmit (reference line 596: the peer
+        // can say what it has).
+        for now in [100u64, 200, 300, 400] {
+            let out = tx.on_ack(&ack_input(now, una, una, nxt, 1000, &r));
+            assert!(!out.fast_retransmit);
+        }
+        assert_eq!(tx.dup_acks(), 3);
+        assert!(!tx.recovering());
+    }
+
+    #[test]
+    fn sack_block_validation_skips_bad_blocks() {
+        let mut tx = established(1000, 65_536);
+        tx.set_peer_sacks(true);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(2000); // span 1000
+        // rel_start == 0 (block touches una): skipped.
+        // rel_end > span: skipped. Inverted: skipped. Below una: skipped.
+        let blocks = [
+            SackBlock {
+                start: Value::from_raw(1000),
+                end: Value::from_raw(1100),
+            },
+            SackBlock {
+                start: Value::from_raw(1100),
+                end: Value::from_raw(2100),
+            },
+            SackBlock {
+                start: Value::from_raw(1500),
+                end: Value::from_raw(1200),
+            },
+            SackBlock {
+                start: Value::from_raw(900),
+                end: Value::from_raw(950),
+            },
+        ];
+        let mut inp = ack_input(100, una, una, nxt, 1000, &r);
+        inp.sack_blocks = &blocks;
+        let out = tx.on_ack(&inp);
+        assert!(tx.scoreboard().is_empty());
+        // No trigger: the scoreboard stayed empty and dup counting
+        // needs three acks.
+        assert!(!out.fast_retransmit);
+    }
+
+    #[test]
+    fn sack_blocks_are_relative_to_the_updated_una() {
+        let mut tx = established(1000, 65_536);
+        tx.set_peer_sacks(true);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(3000);
+        // Ack advances una to 2000; the block [2200, 2400) is relative
+        // to the NEW una (rel 200..400 <= span 1000): it lands at the
+        // absolute values.
+        let blocks = [SackBlock {
+            start: Value::from_raw(2200),
+            end: Value::from_raw(2400),
+        }];
+        let mut inp = ack_input(100, Value::from_raw(2000), una, nxt, 1000, &r);
+        inp.sack_blocks = &blocks;
+        tx.on_ack(&inp);
+        assert_eq!(tx.scoreboard().len(), 1);
+        let b = tx.scoreboard().blocks()[0];
+        assert_eq!(b.start.raw(), 2200);
+        assert_eq!(b.end.raw(), 2400);
+    }
+
+    // ── Head-of-line retransmission ───────────────────────────────
+
+    #[test]
+    fn hol_retransmits_head_and_advances_the_cursor() {
+        let mut tx = established(500, 65_536);
+        tx.cwnd = 10_000;
+        // Recovery state: head hole [1000, 1200) bounded by a block,
+        // lost at 3000, cursor at 1000, head clock at t=0.
+        tx.recovering = true;
+        tx.recover = Value::from_raw(10_000);
+        tx.lost = Value::from_raw(3000);
+        tx.resent = Value::from_raw(1000);
+        tx.head_at_ns = Some(0);
+        tx.scoreboard
+            .add(Value::from_raw(1200), Value::from_raw(1400));
+        // srtt 100ms, rttvar 50ms: threshold = max(100 + max(25, 200),
+        // 25) = 300ms. Elapsed 400ms: the head is late.
+        let r = rtt_sampled(100_000_000);
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(5000);
+        let out = tx.on_ack(&ack_input(400_000_000, una, una, nxt, 500, &r));
+        assert!(out.head_reset_stall);
+        // HoL: [1000, 1000 + min(200, 500)) = [1000, 1200); the cursor
+        // advances past it (divergence), then resend emits [1400, 3000)
+        // (the block skipped 1200..1400).
+        assert_eq!(
+            out.retransmits,
+            vec![
+                (Value::from_raw(1000), Value::from_raw(1200)),
+                (Value::from_raw(1400), Value::from_raw(3000)),
+            ]
+        );
+        assert_eq!(tx.resent().raw(), 3000);
+        // The HoL cleared the head clock; resend's head check does not
+        // re-anchor it (the head range no longer starts at una).
+        assert_eq!(tx.head_at_ns(), None);
+    }
+
+    #[test]
+    fn hol_waits_for_the_rtt_threshold() {
+        let mut tx = established(500, 65_536);
+        tx.cwnd = 10_000;
+        tx.recovering = true;
+        tx.recover = Value::from_raw(10_000);
+        tx.lost = Value::from_raw(3000);
+        tx.resent = Value::from_raw(1000);
+        // Head clock at t=300ms; threshold 300ms; elapsed 100ms.
+        tx.head_at_ns = Some(300_000_000);
+        tx.scoreboard
+            .add(Value::from_raw(1200), Value::from_raw(1400));
+        let r = rtt_sampled(100_000_000);
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(5000);
+        let out = tx.on_ack(&ack_input(400_000_000, una, una, nxt, 500, &r));
+        // No HoL range: the resend loop emits the head hole [1000,
+        // 1200) (re-anchoring the clock) and then [1400, 3000) past
+        // the block (flight 2200 leaves room under cwnd 10000).
+        assert_eq!(
+            out.retransmits,
+            vec![
+                (Value::from_raw(1000), Value::from_raw(1200)),
+                (Value::from_raw(1400), Value::from_raw(3000)),
+            ]
+        );
+        assert_eq!(tx.head_at_ns(), Some(400_000_000));
+    }
+
+    #[test]
+    fn hol_needs_a_sample_and_a_head_clock() {
+        let mut tx = established(500, 65_536);
+        tx.cwnd = 10_000;
+        tx.recovering = true;
+        tx.recover = Value::from_raw(10_000);
+        tx.lost = Value::from_raw(3000);
+        tx.resent = Value::from_raw(1000);
+        tx.head_at_ns = Some(0);
+        tx.scoreboard
+            .add(Value::from_raw(1200), Value::from_raw(1400));
+        // No RTT sample: the HoL check stays off.
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(5000);
+        let out = tx.on_ack(&ack_input(900_000_000, una, una, nxt, 500, &r));
+        // Only the resend loop ran: [1000, 1200) then [1400, 3000).
+        assert_eq!(
+            out.retransmits,
+            vec![
+                (Value::from_raw(1000), Value::from_raw(1200)),
+                (Value::from_raw(1400), Value::from_raw(3000)),
+            ]
+        );
+        // The head clock re-anchored via the resend head rule.
+        assert_eq!(tx.head_at_ns(), Some(900_000_000));
+    }
+
+    // ── Timeout loss ──────────────────────────────────────────────
+
+    #[test]
+    fn timeout_loss_collapses_cwnd_and_resends_head() {
+        let mut tx = established(500, 65_536);
+        // cwnd 2500 after synchronize... override to a clean setup.
+        tx.cwnd = 10_000;
+        tx.ssthresh = 10_000;
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(3000); // span 2000
+        let ranges = tx.on_timeout_loss(una, nxt, 500, 100);
+        // First loss: ssthresh = max(min(10000, 2000)/2, 1000) = 1000.
+        assert_eq!(tx.ssthresh(), 1000);
+        // cwnd collapses to one MSS; everything past una is lost.
+        assert_eq!(tx.cwnd(), 500);
+        assert_eq!(tx.lost().raw(), 3000);
+        assert!(tx.recovering());
+        // Resend: head [1000, 1500) goes out (room = mss); the next
+        // hole starts at 1500 != una: flight = 2000 - 500 (resent
+        // span) = 1500; 1500 + 500 > 500: the window is full.
+        assert_eq!(ranges, vec![(Value::from_raw(1000), Value::from_raw(1500))]);
+    }
+
+    #[test]
+    fn timeout_loss_keeps_the_threshold_when_recovering() {
+        let mut tx = TxControl::new(65_536);
+        tx.cwnd = 2000;
+        tx.ssthresh = 800;
+        tx.recovering = true;
+        tx.recover = Value::from_raw(5000);
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(3000);
+        // The head goes out again: [1000, 1500), then the window is
+        // full (flight 500 + mss 500 > cwnd 500).
+        assert_eq!(
+            tx.on_timeout_loss(una, nxt, 500, 100),
+            vec![(Value::from_raw(1000), Value::from_raw(1500))]
+        );
+        // congested computed max(min(2000, 2000)/2, 1000) = 1000, but
+        // recovery was already in progress: the old threshold stays.
+        assert_eq!(tx.ssthresh(), 800);
+        assert_eq!(tx.cwnd(), 500);
+    }
+
+    #[test]
+    fn timeout_loss_clears_the_measurement() {
+        let mut tx = established(500, 65_536);
+        tx.note_sent(Value::from_raw(3000), 100);
+        let _ = tx.on_timeout_loss(Value::from_raw(1000), Value::from_raw(3000), 500, 200);
+        assert!(!tx.measurement_armed());
+    }
+
+    // ── Flight and space ──────────────────────────────────────────
+
+    #[test]
+    fn flight_is_the_unacked_span_outside_recovery() {
+        let tx = established(1000, 65_536);
+        assert_eq!(
+            tx.flight(Value::from_raw(1000), Value::from_raw(3000)),
+            2000
+        );
+    }
+
+    #[test]
+    fn flight_excludes_sacked_and_resent_during_recovery() {
+        let mut tx = established(1000, 65_536);
+        tx.recovering = true;
+        tx.resent = Value::from_raw(1500);
+        tx.lost = Value::from_raw(2500);
+        tx.scoreboard
+            .add(Value::from_raw(1200), Value::from_raw(1400));
+        // unacked 2000 - block 200 - cursor-to-lost (2500-1500 = 1000)
+        // = 800.
+        assert_eq!(tx.flight(Value::from_raw(1000), Value::from_raw(3000)), 800);
+    }
+
+    #[test]
+    fn space_bounded_by_window_and_cwnd() {
+        let mut tx = established(1000, 10_000);
+        tx.snd_wnd = 8000;
+        tx.cwnd = 3000;
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(3000); // sent 2000, flight 2000
+        // min(8000 - 2000, 3000 - 2000) = 1000.
+        assert_eq!(tx.space(una, nxt), 1000);
+        // Flight fills the window.
+        tx.cwnd = 2000;
+        assert_eq!(tx.space(una, nxt), 0);
+        // Peer window exhausted.
+        tx.cwnd = 10_000;
+        tx.snd_wnd = 1500;
+        assert_eq!(tx.space(una, nxt), 0);
+        // Stack window caps the peer window.
+        tx.snd_wnd = 100_000;
+        // min(10000, 10000) - 2000 = 8000 vs cwnd-flight = 8000.
+        assert_eq!(tx.space(una, nxt), 8000);
+    }
+
+    #[test]
+    fn space_zero_with_zero_window() {
+        let tx = established(1000, 10_000);
+        // snd_wnd starts at 0: nothing may go out.
+        assert_eq!(tx.space(Value::from_raw(1000), Value::from_raw(2000)), 0);
+    }
+
+    // ── Tail-loss probe ───────────────────────────────────────────
+
+    #[test]
+    fn tlp_delay_form() {
+        // No sample: the RTO itself.
+        assert_eq!(
+            tail_loss_probe_delay(0, 1_000_000_000, false),
+            1_000_000_000
+        );
+        // Two round trips.
+        assert_eq!(
+            tail_loss_probe_delay(200_000_000, 1_000_000_000, false),
+            400_000_000
+        );
+        // Single segment adds the bare-ACK allowance.
+        assert_eq!(
+            tail_loss_probe_delay(200_000_000, 1_000_000_000, true),
+            600_000_000
+        );
+        // Floor wins when the delay is tiny.
+        assert_eq!(
+            tail_loss_probe_delay(1_000_000, 1_000_000_000, false),
+            10_000_000
+        );
+        // Cap wins when the delay overshoots the RTO.
+        assert_eq!(
+            tail_loss_probe_delay(600_000_000, 1_000_000_000, false),
+            1_000_000_000
+        );
+        // Reference quirk: RTO below the floor - the cap applies last,
+        // so the result stays below the floor.
+        assert_eq!(tail_loss_probe_delay(0, 5_000_000, false), 5_000_000);
+    }
+
+    fn tlp_input<'a>(
+        last_sent_ns: u64,
+        rto_deadline_ns: u64,
+        snd_nxt: Value,
+        outstanding: usize,
+        peer_window: u32,
+        rtt: &'a RttEstimator,
+    ) -> TlpInput<'a> {
+        TlpInput {
+            last_sent_ns,
+            rto_deadline_ns,
+            snd_nxt,
+            outstanding,
+            peer_window,
+            rtt,
+        }
+    }
+
+    #[test]
+    fn tlp_arms_when_every_condition_holds() {
+        let mut tx = established(500, 65_536);
+        tx.set_peer_sacks(true);
+        let r = rtt_sampled(100_000_000); // srtt 100ms, rto 300ms
+        let nxt = Value::from_raw(5000);
+        let plan = tx.plan_tail_loss_probe(&tlp_input(1_000_000, 2_000_000_000, nxt, 2, 5000, &r));
+        // Delay 200ms (two round trips, not single): deadline 201ms.
+        assert_eq!(
+            plan,
+            Some(TlpPlan {
+                deadline_ns: 201_000_000,
+                end: nxt,
+            })
+        );
+        assert!(tx.tlp_active());
+    }
+
+    #[test]
+    fn tlp_single_segment_gets_the_allowance() {
+        let mut tx = established(500, 65_536);
+        tx.set_peer_sacks(true);
+        // srtt 250ms: rttvar 125ms, rto 750ms. Single-segment delay
+        // = 500 + 200 = 700ms, under the RTO cap.
+        let r = rtt_sampled(250_000_000);
+        let plan = tx.plan_tail_loss_probe(&tlp_input(
+            1_000_000,
+            2_000_000_000,
+            Value::from_raw(5000),
+            1,
+            5000,
+            &r,
+        ));
+        assert_eq!(plan.map(|p| p.deadline_ns), Some(701_000_000));
+    }
+
+    #[test]
+    fn tlp_blocked_by_every_negative_condition() {
+        let r = rtt_sampled(100_000_000);
+        // Peer without SACK.
+        let mut tx = established(500, 65_536);
+        assert!(
+            tx.plan_tail_loss_probe(&tlp_input(0, u64::MAX, Value::from_raw(10), 1, 5000, &r))
+                .is_none()
+        );
+        // Zero peer window.
+        let mut tx = established(500, 65_536);
+        tx.set_peer_sacks(true);
+        assert!(
+            tx.plan_tail_loss_probe(&tlp_input(0, u64::MAX, Value::from_raw(10), 1, 0, &r))
+                .is_none()
+        );
+        // Already armed.
+        let mut tx = established(500, 65_536);
+        tx.set_peer_sacks(true);
+        tx.tlp_active = true;
+        assert!(
+            tx.plan_tail_loss_probe(&tlp_input(0, u64::MAX, Value::from_raw(10), 1, 5000, &r))
+                .is_none()
+        );
+        // Recovering.
+        let mut tx = established(500, 65_536);
+        tx.set_peer_sacks(true);
+        tx.recovering = true;
+        assert!(
+            tx.plan_tail_loss_probe(&tlp_input(0, u64::MAX, Value::from_raw(10), 1, 5000, &r))
+                .is_none()
+        );
+        // Scoreboard holds a block.
+        let mut tx = established(500, 65_536);
+        tx.set_peer_sacks(true);
+        tx.scoreboard
+            .add(Value::from_raw(100), Value::from_raw(200));
+        assert!(
+            tx.plan_tail_loss_probe(&tlp_input(0, u64::MAX, Value::from_raw(10), 1, 5000, &r))
+                .is_none()
+        );
+        // No RTT sample.
+        let plain = RttEstimator::new();
+        let mut tx = established(500, 65_536);
+        tx.set_peer_sacks(true);
+        assert!(
+            tx.plan_tail_loss_probe(&tlp_input(
+                0,
+                u64::MAX,
+                Value::from_raw(10),
+                1,
+                5000,
+                &plain
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn tlp_not_armed_when_it_would_not_beat_the_rto() {
+        let mut tx = established(500, 65_536);
+        tx.set_peer_sacks(true);
+        let r = rtt_sampled(100_000_000); // delay 200ms
+        // Last sent at t=0, RTO deadline at 100ms: the probe (200ms)
+        // loses.
+        assert!(
+            tx.plan_tail_loss_probe(&tlp_input(0, 100_000_000, Value::from_raw(10), 2, 5000, &r))
+                .is_none()
+        );
+        assert!(!tx.tlp_active());
+        // Equal deadlines: the probe does not win (strictly-before).
+        assert!(
+            tx.plan_tail_loss_probe(&tlp_input(0, 200_000_000, Value::from_raw(10), 2, 5000, &r))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tlp_resolves_on_cumulative_ack() {
+        let mut tx = established(500, 65_536);
+        tx.set_peer_sacks(true);
+        let r = rtt_sampled(100_000_000);
+        assert!(
+            tx.plan_tail_loss_probe(&tlp_input(
+                0,
+                2_000_000_000,
+                Value::from_raw(5000),
+                2,
+                5000,
+                &r
+            ))
+            .is_some()
+        );
+        assert!(tx.tlp_active());
+        let una = Value::from_raw(1000);
+        // An ack short of the probe end does not resolve.
+        let out = tx.on_ack(&ack_input(
+            100,
+            Value::from_raw(4000),
+            una,
+            Value::from_raw(5000),
+            500,
+            &r,
+        ));
+        assert!(!out.tlp_cleared);
+        assert!(tx.tlp_active());
+        // The ack reaches the probe end: resolved.
+        let out = tx.on_ack(&ack_input(
+            200,
+            Value::from_raw(5000),
+            Value::from_raw(4000),
+            Value::from_raw(5000),
+            500,
+            &r,
+        ));
+        assert!(out.tlp_cleared);
+        assert!(!tx.tlp_active());
+    }
+
+    #[test]
+    fn tlp_clears_on_congestion() {
+        let mut tx = established(1448, 65_536);
+        tx.set_peer_sacks(true);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(1000 + 4344);
+        // Arm via a SACK-block-free path: force the state directly.
+        tx.tlp_active = true;
+        tx.tlp_end = nxt;
+        // Three dup acks would need SACK off; use a SACK block instead.
+        let blocks = [SackBlock {
+            start: Value::from_raw(1500),
+            end: Value::from_raw(2000),
+        }];
+        let mut inp = ack_input(300, una, una, nxt, 1448, &r);
+        inp.sack_blocks = &blocks;
+        tx.on_ack(&inp);
+        // The fast retransmit ran: congestion cleared the probe.
+        assert!(!tx.tlp_active());
+    }
+
+    // ── Resend cursor clamping ────────────────────────────────────
+
+    #[test]
+    fn ack_clamps_the_resent_cursor() {
+        let mut tx = TxControl::new(65_536);
+        tx.cwnd = 10_000;
+        tx.resent = Value::from_raw(500);
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        tx.on_ack(&ack_input(
+            100,
+            Value::from_raw(2000),
+            una,
+            Value::from_raw(3000),
+            500,
+            &r,
+        ));
+        // The cursor jumped behind the new una: clamped up.
+        assert_eq!(tx.resent().raw(), 2000);
+    }
+
+    // ── Coverage-fill tests: implicit else branches and guards ────
+
+    #[test]
+    fn slice_stops_at_a_chunk_boundary_with_more_behind() {
+        let mut q = SndQueue::new();
+        q.push(b"abc");
+        q.push(b"def");
+        // Ends exactly at the first chunk's end: the loop breaks
+        // before touching the second chunk.
+        assert_eq!(
+            q.slice(Value::from_raw(0), Value::from_raw(3)),
+            Some(b"abc".to_vec())
+        );
+        // Starts exactly at the second chunk: the first chunk is
+        // skipped by the before-cursor rule.
+        assert_eq!(
+            q.slice(Value::from_raw(3), Value::from_raw(6)),
+            Some(b"def".to_vec())
+        );
+    }
+
+    #[test]
+    fn slice_from_mid_queue_skips_earlier_chunks() {
+        let mut q = SndQueue::new();
+        q.push(b"abc");
+        q.push(b"def");
+        q.push(b"ghi");
+        // Offset 6 lands in the third chunk: the first two are
+        // skipped entirely.
+        assert_eq!(
+            q.slice(Value::from_raw(6), Value::from_raw(8)),
+            Some(b"gh".to_vec())
+        );
+    }
+
+    #[test]
+    fn resent_clamp_only_moves_forward() {
+        let mut tx = TxControl::new(65_536);
+        tx.cwnd = 10_000;
+        // The cursor is AHEAD of the ack: the clamp leaves it.
+        tx.resent = Value::from_raw(5000);
+        let r = RttEstimator::new();
+        tx.on_ack(&ack_input(
+            100,
+            Value::from_raw(2000),
+            Value::from_raw(1000),
+            Value::from_raw(3000),
+            500,
+            &r,
+        ));
+        assert_eq!(tx.resent().raw(), 5000);
+    }
+
+    #[test]
+    fn recovery_extend_stops_at_an_ahead_lost() {
+        let mut tx = established(1000, 65_536);
+        tx.recovering = true;
+        tx.recover = Value::from_raw(900);
+        // lost already sits ahead of the extend target.
+        tx.lost = Value::from_raw(500);
+        let r = RttEstimator::new();
+        // ack 300: extend target 300 + min(100, 600) = 400 <= 500:
+        // lost does not move.
+        tx.on_ack(&ack_input(
+            700,
+            Value::from_raw(300),
+            Value::from_raw(100),
+            Value::from_raw(1000),
+            100,
+            &r,
+        ));
+        assert_eq!(tx.lost().raw(), 500);
+        assert!(tx.recovering());
+    }
+
+    #[test]
+    fn hol_skips_when_the_hole_is_not_at_the_head() {
+        let mut tx = established(500, 65_536);
+        tx.cwnd = 10_000;
+        tx.recovering = true;
+        tx.recover = Value::from_raw(10_000);
+        tx.lost = Value::from_raw(3000);
+        tx.resent = Value::from_raw(1000);
+        tx.head_at_ns = Some(0);
+        // A block COVERING the head: the hole starts past una, so the
+        // head-of-line rule stays silent even though the clock is late.
+        tx.scoreboard
+            .add(Value::from_raw(1000), Value::from_raw(1200));
+        let r = rtt_sampled(100_000_000);
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(5000);
+        let out = tx.on_ack(&ack_input(400_000_000, una, una, nxt, 500, &r));
+        // No HoL range; the resend emits [1200, 3000) (flight 2000
+        // leaves room under cwnd 10000). The head clock is untouched.
+        assert_eq!(
+            out.retransmits,
+            vec![(Value::from_raw(1200), Value::from_raw(3000))]
+        );
+        assert_eq!(tx.head_at_ns(), Some(0));
+    }
+
+    #[test]
+    fn hol_does_not_roll_back_an_ahead_cursor() {
+        let mut tx = established(500, 65_536);
+        tx.cwnd = 10_000;
+        tx.recovering = true;
+        tx.recover = Value::from_raw(10_000);
+        tx.lost = Value::from_raw(3000);
+        // The cursor sits INSIDE the block region, ahead of the head
+        // hole's end: the HoL advance guard leaves it.
+        tx.resent = Value::from_raw(1300);
+        tx.head_at_ns = Some(0);
+        tx.scoreboard
+            .add(Value::from_raw(1200), Value::from_raw(1400));
+        let r = rtt_sampled(100_000_000);
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(5000);
+        let out = tx.on_ack(&ack_input(400_000_000, una, una, nxt, 500, &r));
+        // HoL emits [1000, 1200) without touching the cursor; resend
+        // then emits [1400, 3000) from the cursor.
+        assert_eq!(
+            out.retransmits,
+            vec![
+                (Value::from_raw(1000), Value::from_raw(1200)),
+                (Value::from_raw(1400), Value::from_raw(3000)),
+            ]
+        );
+        assert_eq!(tx.resent().raw(), 3000);
+        assert_eq!(tx.head_at_ns(), None);
+    }
+
+    #[test]
+    fn zero_mss_makes_no_progress() {
+        let mut tx = established(500, 65_536);
+        // Degenerate zero MSS: the resend guard stops without a loop.
+        let ranges = tx.on_timeout_loss(Value::from_raw(1000), Value::from_raw(3000), 0, 100);
+        assert!(ranges.is_empty());
+    }
+}

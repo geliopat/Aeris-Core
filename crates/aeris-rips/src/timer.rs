@@ -231,6 +231,17 @@ impl RetransmitTimer {
         self.stalled = 0;
     }
 
+    /// A retransmission of the HEAD segment went out on an
+    /// acknowledgement event (the head-of-line retransmit, reference
+    /// line 609, or the resend loop's head rule, reference line 739):
+    /// the ticks without an acknowledgment of the awaited head start
+    /// fresh. Added with slice C.4c-4a for [`crate::xmit`] - the
+    /// engine decides WHEN the head retransmitted, the timer owns the
+    /// counter.
+    pub fn note_head_retransmit(&mut self) {
+        self.stalled = 0;
+    }
+
     /// One tick of the grid in `wait` (the reference `tick` switch
     /// parity). `established` selects the SYN vs data rules. The
     /// caller drives this once per elapsed tick and acts on the
@@ -505,6 +516,25 @@ mod tests {
         // The other counters are untouched.
         assert_eq!(t.retransmits(), 1);
         assert_eq!(t.lost_ticks(), 0);
+    }
+
+    #[test]
+    fn head_retransmit_resets_stalled_only() {
+        let mut t = RetransmitTimer::new();
+        // Accumulate stalls below the due threshold, then a head
+        // retransmit goes out on an ack event (reference lines 609
+        // and 739): the head count restarts, everything else holds.
+        for _ in 0..2 {
+            t.on_tick(WaitState::InFlight, true);
+        }
+        assert_eq!(t.stalled(), 2);
+        t.note_head_retransmit();
+        assert_eq!(t.stalled(), 0);
+        assert_eq!(t.retransmits(), 0);
+        assert_eq!(t.lost_ticks(), 0);
+        // The grid keeps counting from zero afterwards.
+        t.on_tick(WaitState::InFlight, true);
+        assert_eq!(t.stalled(), 1);
     }
 
     #[test]
