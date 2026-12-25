@@ -96,6 +96,10 @@ pub enum RipsError {
     // =================== congestion control ===================
     #[error("congestion control config invalid: {reason}")]
     CongestionConfigInvalid { reason: &'static str },
+
+    // ======================= keepalive =========================
+    #[error("keepalive config invalid: {reason}")]
+    KeepAliveConfigInvalid { reason: &'static str },
 }
 
 #[cfg(test)]
@@ -243,6 +247,12 @@ mod tests {
                     reason: "mss must be >= 1",
                 },
                 "congestion control config invalid: mss must be >= 1",
+            ),
+            (
+                RipsError::KeepAliveConfigInvalid {
+                    reason: "interval must be >= 1ns",
+                },
+                "keepalive config invalid: interval must be >= 1ns",
             ),
         ];
         for (err, want) in cases {
