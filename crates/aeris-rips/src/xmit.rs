@@ -365,8 +365,9 @@ pub struct TxControl {
     /// RFC 7323 wire limit independently.
     stack_window: u32,
     /// The selected congestion-control algorithm; owns `cwnd`/`ssthresh`
-    /// and the pacing rate (C.7a wiring).
-    controller: Box<dyn CongestionControl>,
+    /// and the pacing rate (C.7a wiring). The Send bound rides the
+    /// C.7d4 threaded-runtime amendment.
+    controller: Box<dyn CongestionControl + Send>,
     scoreboard: SackScoreboard,
     recovering: bool,
     recover: Value,

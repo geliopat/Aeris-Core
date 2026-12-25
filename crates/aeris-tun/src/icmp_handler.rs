@@ -127,7 +127,10 @@ pub enum IcmpOutcome {
 /// reports feeding the TCP session registry.
 pub struct IcmpHandler {
     mtu: u32,
-    ids: Box<dyn IssSource>,
+    // The Send bound (C.7d4): the runtime loop executes the session
+    // layer on a dedicated thread — the injected sources cross the
+    // thread boundary.
+    ids: Box<dyn IssSource + Send>,
 }
 
 impl std::fmt::Debug for IcmpHandler {
@@ -143,8 +146,9 @@ impl std::fmt::Debug for IcmpHandler {
 impl IcmpHandler {
     /// Build over the device MTU and the injected identification
     /// source (the reference draws from its per-path counter group;
-    /// Aeris injects one sequence - documented divergence).
-    pub fn new(mtu: u32, ids: impl IssSource + 'static) -> Self {
+    /// Aeris injects one sequence - documented divergence). The Send
+    /// bound rides the C.7d4 threaded-runtime amendment.
+    pub fn new(mtu: u32, ids: impl IssSource + Send + 'static) -> Self {
         Self {
             mtu,
             ids: Box::new(ids),

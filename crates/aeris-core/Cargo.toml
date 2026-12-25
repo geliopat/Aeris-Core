@@ -18,6 +18,10 @@ aeris-tun = { version = "=0.1.0", path = "../aeris-tun" }
 # chain, group set, metadata). Workspace path pin — acyclic, NO new
 # graph node.
 aeris-routing = { version = "=0.1.0", path = "../aeris-routing" }
+# C.7d4: the iphlpapi boundary (interface enumeration for the AVTO
+# occupied-names composition). Workspace path pin — acyclic, NO new
+# graph node (the boundary crate follows the C.2a precedent).
+aeris-iphlpapi = { version = "=0.1.0", path = "../aeris-iphlpapi" }
 # DNS slice for the `aeris resolve` diagnostic command (stage 7).
 aeris-dns = { version = "=0.1.0", path = "../aeris-dns" }
 aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }

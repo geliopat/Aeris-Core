@@ -479,7 +479,9 @@ pub enum StepOutcome {
 /// Ownership: the device, the policy, the wiring snapshot and the UDP
 /// flow registry all live here; the handler side reaches the registry
 /// through [`Forwarder::registry`] / [`Forwarder::registry_mut`]
-/// (drain API). Threads/lifetime land with C.7d.
+/// (drain API) and the device through [`Forwarder::device`] /
+/// [`Forwarder::device_mut`]. The threaded loop lifetime landed with
+/// C.7d4 (aeris-core `tun_runtime`).
 pub struct Forwarder<D: TunDevice> {
     device: D,
     policy: ForwardPolicy,
@@ -536,10 +538,18 @@ impl<D: TunDevice> Forwarder<D> {
     }
 
     /// The device the forwarder drives (diagnostics; the write-back
-    /// assertions and the C.7d loop inspect it through this handle).
+    /// assertions and the C.7d4 runtime loop inspect it through this
+    /// handle).
     #[must_use]
     pub fn device(&self) -> &D {
         &self.device
+    }
+
+    /// The device the forwarder drives (mutable handle: the C.7d
+    /// runtime loop closes it through this accessor on the shutdown
+    /// path — the ownership stays with the forwarder).
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.device
     }
 
     /// One pump step (contract decision 2): expire stale fragments →
@@ -576,9 +586,7 @@ impl<D: TunDevice> Forwarder<D> {
         // (contract decision 9) instead of failing the write.
         let mut replies = Vec::new();
         dispatch.drain_replies(&mut replies);
-        for reply in replies {
-            self.write_back_reply(&reply);
-        }
+        self.write_back_replies(&mut replies);
         Ok(Some(outcome))
     }
 
@@ -659,6 +667,21 @@ impl<D: TunDevice> Forwarder<D> {
             self.stats.replies_written += 1;
         } else {
             self.stats.reply_write_drops += 1;
+        }
+    }
+
+    /// Write a batch of replies back to the device (C.7d4: the
+    /// runtime loop's pipeline-replica entry point).
+    ///
+    /// Every reply rides [`Self::write_back_reply`] (the MTU-fit
+    /// path or the fragment writer — the fragmentation discipline,
+    /// the counters and the identification sequence are shared with
+    /// the dispatch replies, NOT duplicated). On return the vector is
+    /// CLEARED (the caller owns the buffer; the clear signals
+    /// consumption — a stale reply never rides a second batch).
+    pub fn write_back_replies(&mut self, replies: &mut Vec<Vec<u8>>) {
+        for reply in replies.drain(..) {
+            self.write_back_reply(&reply);
         }
     }
 
@@ -776,6 +799,7 @@ impl<D: TunDevice> Forwarder<D> {
                 ip_offset + header.header_len(),
                 UdpAddr::V4(header.src_addr()),
                 UdpAddr::V4(dst),
+                now_ms,
             ),
             _ => {
                 self.stats.dropped_protocol += 1;
@@ -979,7 +1003,7 @@ impl<D: TunDevice> Forwarder<D> {
                     let upper_offset = iter.parse_offset();
                     if upper_offset == 0 {
                         // Clean frame: dispatch the raw bytes directly.
-                        return self.dispatch_v6_upper(frame, protocol, &header, dispatch);
+                        return self.dispatch_v6_upper(frame, protocol, &header, dispatch, now_ms);
                     }
                     if synthetic {
                         // Bounded unwrap budget (documented): a
@@ -1107,6 +1131,7 @@ impl<D: TunDevice> Forwarder<D> {
         protocol: u8,
         header: &Ipv6Header<'_>,
         dispatch: &mut impl FrameDispatch,
+        now_ms: u64,
     ) -> StepOutcome {
         match protocol {
             PROTO_TCP => {
@@ -1128,6 +1153,7 @@ impl<D: TunDevice> Forwarder<D> {
                     ipv6_grammar::FIXED_HEADER_SIZE,
                     UdpAddr::V6(header.src_addr()),
                     UdpAddr::V6(header.dst_addr()),
+                    now_ms,
                 )
             }
             _ => {
@@ -1149,6 +1175,7 @@ impl<D: TunDevice> Forwarder<D> {
         udp_start: usize,
         src: UdpAddr,
         dst: UdpAddr,
+        now_ms: u64,
     ) -> StepOutcome {
         let Some(udp_header) = UdpHeader::parse(frame.get(udp_start..).unwrap_or(&[])).ok() else {
             self.stats.dropped_invalid += 1;
@@ -1166,7 +1193,13 @@ impl<D: TunDevice> Forwarder<D> {
             dst_port: udp_header.destination_port(),
             payload: frame[udp_start + udp_grammar::MIN_SIZE..udp_start + udp_len].to_vec(),
         };
-        let outcome = self.registry.enqueue(datagram);
+        // The registry activity clock is nanosecond-scale (the idle
+        // sweep horizon); the pump clock is milliseconds (the d1
+        // consumer-API precedent) — the conversion is exact at this
+        // magnitude (saturating: a pathological clock never wraps).
+        let outcome = self
+            .registry
+            .enqueue(datagram, now_ms.saturating_mul(1_000_000));
         match outcome {
             EnqueueOutcome::Queued => self.stats.udp_enqueued += 1,
             EnqueueOutcome::DroppedFlowFull
@@ -1538,7 +1571,7 @@ mod tests {
             src: UdpAddr::V4(src),
             src_port: 5353,
         };
-        let drained = forwarder.registry_mut().dequeue(&key);
+        let drained = forwarder.registry_mut().dequeue(&key, 0);
         match drained {
             crate::udp_flow::DequeueOutcome::Datagram(datagram) => {
                 assert_eq!(datagram.src_port, 5353);
@@ -1604,7 +1637,7 @@ mod tests {
             src: UdpAddr::V6(src),
             src_port: 5353,
         };
-        match forwarder.registry_mut().dequeue(&key) {
+        match forwarder.registry_mut().dequeue(&key, 0) {
             crate::udp_flow::DequeueOutcome::Datagram(datagram) => {
                 assert_eq!(datagram.dst, UdpAddr::V6(dst));
                 assert_eq!(datagram.dst_port, 53);
@@ -1817,7 +1850,7 @@ mod tests {
             src_port: 5353,
         };
         assert!(matches!(
-            forwarder.registry_mut().dequeue(&key),
+            forwarder.registry_mut().dequeue(&key, 0),
             crate::udp_flow::DequeueOutcome::Datagram(_)
         ));
     }
@@ -3184,7 +3217,7 @@ mod tests {
             src: UdpAddr::V6(V6_SRC),
             src_port: 5353,
         };
-        match forwarder.registry_mut().dequeue(&key) {
+        match forwarder.registry_mut().dequeue(&key, 0) {
             crate::udp_flow::DequeueOutcome::Datagram(dg) => {
                 assert_eq!(dg.dst, UdpAddr::V6(V6_DST));
                 assert_eq!(dg.dst_port, 53);

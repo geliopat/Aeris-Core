@@ -83,8 +83,9 @@ pub struct DeviceStartRequest {
     /// `tun.device` spelling (empty selects AVTO).
     pub device: String,
     /// Snapshot of occupied interface names (AVTO scan input). The
-    /// live enumeration lands with C.7d (the lifecycle injects it);
-    /// tests inject explicit lists.
+    /// live enumeration landed with C.7d4a (the runtime's
+    /// `occupied_adapter_names` composition helper feeds it); tests
+    /// inject explicit lists.
     pub occupied_names: Vec<String>,
     /// Explicit ring capacity; `None` selects [`DEFAULT_RING_CAPACITY`].
     pub ring_capacity: Option<usize>,

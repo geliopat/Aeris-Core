@@ -1,0 +1,27 @@
+[package]
+name = "aeris-iphlpapi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# iphlpapi FFI boundary (TUN lifecycle, P3-C C.7d4): IP helper API
+# (GetAdaptersAddresses) ships with the OS in iphlpapi.dll — a system
+# component, no third-party binary is distributed. Declarations come
+# from the pinned windows-sys Win32 metadata bindings (the existing
+# "=0.101.0" pin shared with aeris-dns/aeris-wfp — no new external
+# graph node); the call grammar follows the aeris-dns platform
+# precedent (initial buffer, ERROR_BUFFER_OVERFLOW retry with a
+# progress guard, bounded walk) — clean-room semantics research, no
+# reference code copied (UPSTREAM-LICENSES).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.101.0", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    # IP_ADAPTER_ADDRESSES_LH references sockaddr types from WinSock
+    # (the metadata gate); the boundary itself converts NO addresses —
+    # the feature satisfies the struct gate only.
+    "Win32_Networking_WinSock",
+] }
+thiserror = "2"

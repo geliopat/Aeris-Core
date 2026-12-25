@@ -187,7 +187,7 @@ fn full_forward_cycle_from_config() {
         src: UdpAddr::V4(global_src),
         src_port: 5353,
     };
-    match forwarder.registry_mut().dequeue(&key) {
+    match forwarder.registry_mut().dequeue(&key, 0) {
         DequeueOutcome::Datagram(datagram) => {
             assert_eq!(datagram.dst, UdpAddr::V4(global_dst));
             assert_eq!(datagram.dst_port, 53);

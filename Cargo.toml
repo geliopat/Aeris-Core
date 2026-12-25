@@ -29,6 +29,7 @@ members = [
     "crates/aeris-tun",
     "crates/aeris-wintun",
     "crates/aeris-wfp",
+    "crates/aeris-iphlpapi",
     "crates/aeris-rips",
 ]
 # Vendored forks consumed via [patch.crates-io] below; kept out of the

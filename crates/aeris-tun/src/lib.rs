@@ -151,13 +151,14 @@ pub use resolve::{
 pub use routes::{RoutePlan, derive_gateway_v4, derive_gateway_v6, subtract_v4, subtract_v6};
 pub use stack::{ParseNote, TunStack};
 pub use tcp_session::{
-    AdmissionOutcome, IssError, IssSource, PmtudOutcome, RandomIss, TCP_SESSION_CAP, TcpSessionKey,
-    TcpSessionRegistry, TcpSessionStats, TcpTerminationProfile, TcpTerminator, TimeSource,
+    AdmissionOutcome, IssError, IssSource, PmtudOutcome, RandomIss, TCP_SESSION_CAP,
+    TCP_SESSION_IDLE_HORIZON_NS, TcpSessionKey, TcpSessionRegistry, TcpSessionStats,
+    TcpTerminationProfile, TcpTerminator, TimeSource,
 };
 pub use tcp_wire::{ParsedTcpFrame, ReplyTarget, TcpAddr, TcpWireFamily, parse_tcp_frame};
 pub use udp_flow::{
-    DequeueOutcome, EnqueueOutcome, NIC_DATAGRAM_CAP, UDP_FLOW_QUEUE_CAPACITY, UdpAddr,
-    UdpDatagram, UdpFlowKey, UdpFlowRegistry, UdpFlowStats,
+    DequeueOutcome, EnqueueOutcome, NIC_DATAGRAM_CAP, UDP_FLOW_IDLE_HORIZON_NS,
+    UDP_FLOW_QUEUE_CAPACITY, UdpAddr, UdpDatagram, UdpFlowKey, UdpFlowRegistry, UdpFlowStats,
 };
 pub use udp_reply::build_udp_reply_frame;
 #[cfg(windows)]

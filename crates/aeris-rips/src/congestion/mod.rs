@@ -277,11 +277,13 @@ pub trait CongestionControl {
     fn state_name(&self) -> &'static str;
 }
 
-/// Construct the controller for `algorithm` under `config`.
+/// Construct the controller for `algorithm` under `config`. The Send
+/// bound rides the C.7d4 threaded-runtime amendment (the session
+/// layer crosses the runtime thread boundary).
 pub fn create(
     algorithm: CongestionAlgorithm,
     config: &CongestionConfig,
-) -> Box<dyn CongestionControl> {
+) -> Box<dyn CongestionControl + Send> {
     match algorithm {
         CongestionAlgorithm::Cubic => Box::new(Cubic::new(config)),
         CongestionAlgorithm::Bbr => Box::new(Bbr::new(config)),

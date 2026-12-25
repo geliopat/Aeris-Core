@@ -16,8 +16,9 @@
 //!    Wintun contract; ownership enforces it).
 //!
 //! Interface configuration (addresses/DNS/NLMTU/routes via iphlpapi,
-//! its own retry cycle) lands with C.7d — the lifecycle slice owns
-//! that new FFI surface (AGENTS §2 boundaries).
+//! its own retry cycle) lands with C.7d4c (ELEVATED live gates) over
+//! the dedicated `aeris-iphlpapi` boundary crate (C.7d4a shipped the
+//! enumeration surface — AGENTS §2 boundaries).
 
 use std::time::Duration;
 

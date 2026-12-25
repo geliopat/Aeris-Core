@@ -80,6 +80,7 @@ dependencies = [
  "aeris-config",
  "aeris-connect",
  "aeris-dns",
+ "aeris-iphlpapi",
  "aeris-routing",
  "aeris-tls",
  "aeris-tun",
@@ -159,6 +160,14 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_json",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "aeris-iphlpapi"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
  "windows-sys 0.101.0",
 ]
 

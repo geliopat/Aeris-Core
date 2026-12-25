@@ -60,6 +60,14 @@ use crate::tcp_wire::{ParsedTcpFrame, ReplyTarget, TcpAddr, TcpWireFamily, parse
 /// with the diagnostic counter.
 pub const TCP_SESSION_CAP: usize = 1024;
 
+/// The default idle-reclamation horizon (C.7d4): five minutes, the
+/// parity default shared with the UDP side (mihomo `UDPTimeout` —
+/// journal FACT D4-5). The horizon reclaims ONLY keepalive-disabled
+/// profiles: with probing enabled the keepalive grammar (15s/15s/1024,
+/// the gvisor lineage) owns liveness and idle sessions are never
+/// killed early (reference parity).
+pub const TCP_SESSION_IDLE_HORIZON_NS: u64 = 5 * 60 * 1_000_000_000;
+
 /// The ISS entropy source (contract decision 4). Trait injection keeps
 /// the registry deterministic in tests (D-54); the production source
 /// is [`RandomIss`].
@@ -223,8 +231,14 @@ pub struct TcpSessionStats {
     pub dropped_admission: u64,
     /// Sessions reclaimed lazily (ingest/tick found a terminal engine).
     pub reaped: u64,
-    /// Sessions removed by [`TcpSessionRegistry::sweep`].
+    /// Sessions removed by [`TcpSessionRegistry::sweep`] as TERMINAL
+    /// (the engine declared them dead — the keepalive/retransmission
+    /// grammar).
     pub swept: u64,
+    /// Sessions removed by [`TcpSessionRegistry::sweep`] as IDLE
+    /// (silent past the horizon — ONLY reachable when the profile
+    /// disables keepalive probing; C.7d4 documented extension).
+    pub idle_swept: u64,
     /// Reply serialization failures (the wire encoder rejected a
     /// segment - an internal invariant break; counted, never panics).
     pub reply_encode_drops: u64,
@@ -257,7 +271,9 @@ struct Session {
 /// LISTEN-free - the mipstack precedent).
 pub struct TcpSessionRegistry {
     sessions: HashMap<TcpSessionKey, Session>,
-    iss: Box<dyn IssSource>,
+    // The Send bound (C.7d4 threaded-runtime amendment): the loop
+    // executes the session layer on a dedicated thread.
+    iss: Box<dyn IssSource + Send>,
     profile: TcpTerminationProfile,
     stats: TcpSessionStats,
 }
@@ -278,7 +294,9 @@ impl std::fmt::Debug for TcpSessionRegistry {
 
 impl TcpSessionRegistry {
     /// An empty registry with the injected ISS source and profile.
-    pub fn new(iss: impl IssSource + 'static, profile: TcpTerminationProfile) -> Self {
+    /// The Send bound rides the C.7d4 threaded-runtime amendment (the
+    /// loop executes the session layer on a dedicated thread).
+    pub fn new(iss: impl IssSource + Send + 'static, profile: TcpTerminationProfile) -> Self {
         Self {
             sessions: HashMap::new(),
             iss: Box::new(iss),
@@ -572,22 +590,45 @@ impl TcpSessionRegistry {
         }
     }
 
-    /// Reclaim the TERMINAL sessions (contract decision 5 explicit
-    /// reclamation). The idle-time horizon joins with C.7d4
-    /// (documented divergence from the contract sketch `sweep(now_ns)`
-    /// - a dead parameter would be dead code, AGENTS §3).
-    pub fn sweep(&mut self) {
-        let expired: Vec<TcpSessionKey> = self
-            .sessions
-            .iter()
-            .filter(|(_, session)| session.engine.error().is_some())
-            .map(|(key, _)| *key)
-            .collect();
-        let count = expired.len();
-        for key in expired {
-            self.sessions.remove(&key);
+    /// Reclaim sessions (contract decision 5 explicit reclamation +
+    /// the C.7d4 idle horizon): the TERMINAL engines (the keepalive/
+    /// retransmission grammar declared them dead) plus — ONLY when
+    /// the profile disables keepalive probing — sessions silent past
+    /// the idle horizon. The keepalive-disabled arm is the documented
+    /// Aeris extension: with probing off nothing else reclaims a
+    /// silent session; keepalive-enabled sessions follow the
+    /// reference grammar (15s/15s/1024) and are never idle-killed
+    /// early (parity). The clock discipline stands: the caller
+    /// injects `now_ns` (the d1 divergence resolves — the parameter
+    /// is alive).
+    ///
+    /// Returns the reclaimed keys (terminal first, then idle — both
+    /// groups in unspecified internal order; tests sort): the
+    /// runtime evicts its proxy-session cache with them, so a swept
+    /// session never leaves a stale cache entry behind.
+    pub fn sweep(&mut self, now_ns: u64, idle_horizon_ns: u64) -> Vec<TcpSessionKey> {
+        let keepalive_off = self.profile.keepalive.is_none();
+        let mut terminal: Vec<TcpSessionKey> = Vec::new();
+        let mut idle: Vec<TcpSessionKey> = Vec::new();
+        for (key, session) in &self.sessions {
+            if session.engine.error().is_some() {
+                terminal.push(*key);
+            } else if keepalive_off
+                && now_ns.saturating_sub(session.last_activity_ns) > idle_horizon_ns
+            {
+                idle.push(*key);
+            }
         }
-        self.stats.swept += count as u64;
+        for key in &terminal {
+            self.sessions.remove(key);
+        }
+        for key in &idle {
+            self.sessions.remove(key);
+        }
+        self.stats.swept += terminal.len() as u64;
+        self.stats.idle_swept += idle.len() as u64;
+        terminal.extend(idle);
+        terminal
     }
 
     /// Serialize engine segments into reply frames (the shared write
@@ -618,7 +659,9 @@ impl TcpSessionRegistry {
 /// [`TimeSource`].
 pub struct TcpTerminator {
     registry: TcpSessionRegistry,
-    clock: Box<dyn TimeSource>,
+    // The Send bound (C.7d4 threaded-runtime amendment): the loop
+    // clock crosses the thread boundary with the terminator.
+    clock: Box<dyn TimeSource + Send>,
     icmp: IcmpHandler,
     replies: Vec<Vec<u8>>,
 }
@@ -633,10 +676,10 @@ impl TcpTerminator {
     /// posture stays probabilistic in both, D-54 keeps the tests
     /// deterministic).
     pub fn new(
-        iss: impl IssSource + 'static,
+        iss: impl IssSource + Send + 'static,
         profile: TcpTerminationProfile,
-        clock: impl TimeSource + 'static,
-        frag_ids: impl IssSource + 'static,
+        clock: impl TimeSource + Send + 'static,
+        frag_ids: impl IssSource + Send + 'static,
     ) -> Self {
         // The ICMP handler rides the profile MTU (the echo replies
         // fragment through the same device bound the sessions use).
@@ -667,6 +710,17 @@ impl TcpTerminator {
         self.registry.stats()
     }
 
+    /// The loop clock (C.7d4: the runtime loop drives EVERY phase
+    /// timestamp from this single source — the activity stamps the
+    /// session layer writes (on_tcp/on_icmp) and the sweep horizons
+    /// compare against share one monotonic base; divergent clocks
+    /// would make the idle comparisons meaningless. The composition
+    /// injects the clock here; the loop borrows it through this
+    /// handle).
+    pub fn clock_mut(&mut self) -> &mut (dyn TimeSource + Send) {
+        &mut *self.clock
+    }
+
     /// Drain the received payloads (contract decision 9): `(key,
     /// bytes)` pairs ride `out`; the owed replies (the read's ACK
     /// obligation) buffer for [`TcpTerminator::drain_replies`].
@@ -680,9 +734,12 @@ impl TcpTerminator {
         self.registry.tick_all(now_ns, &mut self.replies);
     }
 
-    /// Reclaim the terminal sessions (contract decision 5).
-    pub fn sweep(&mut self) {
-        self.registry.sweep();
+    /// Reclaim sessions (contract decision 5 + the C.7d4 idle
+    /// horizon): terminal engines plus keepalive-disabled idle
+    /// sessions; returns the reclaimed keys for the consumer cache
+    /// eviction (the registry sweep semantics).
+    pub fn sweep(&mut self, now_ns: u64, idle_horizon_ns: u64) -> Vec<TcpSessionKey> {
+        self.registry.sweep(now_ns, idle_horizon_ns)
     }
 }
 
@@ -1182,16 +1239,71 @@ mod tests {
             registry.close_session(&test_key(4000), 3, &mut replies),
             "the session exists"
         );
-        // The session is terminal now; sweep reclaims it.
-        registry.sweep();
+        // The session is terminal now; sweep reclaims it. The keepalive
+        // profile is ON (default): the idle arm never fires, the clock
+        // value is inert here.
+        let swept = registry.sweep(0, TCP_SESSION_IDLE_HORIZON_NS);
+        assert_eq!(swept, vec![test_key(4000)]);
         assert_eq!(registry.len(), 0);
         assert_eq!(registry.stats().swept, 1);
+        assert_eq!(registry.stats().idle_swept, 0);
         // A second sweep finds nothing (idempotent).
-        registry.sweep();
+        assert!(registry.sweep(0, TCP_SESSION_IDLE_HORIZON_NS).is_empty());
         assert_eq!(registry.stats().swept, 1);
         // Closing an unknown session: false, never panics.
         assert!(!registry.close_session(&test_key(4000), 4, &mut replies));
         assert!(!registry.write_to_session(&test_key(4000), b"x", 4, &mut replies));
+    }
+
+    #[test]
+    fn sweep_reclaims_idle_sessions_only_without_keepalive() {
+        // Keepalive OFF: a session silent past the horizon is reclaimed
+        // (the documented Aeris extension — with probing disabled
+        // nothing else reclaims a silent session).
+        let profile = TcpTerminationProfile {
+            keepalive: None,
+            ..Default::default()
+        };
+        let mut registry = TcpSessionRegistry::new(FixedIss(ISS), profile);
+        handshake(&mut registry, 4000, 0);
+        // Within the horizon (difference == horizon, NOT past it): the
+        // session stays — the comparison is strict.
+        assert!(
+            registry
+                .sweep(TCP_SESSION_IDLE_HORIZON_NS, TCP_SESSION_IDLE_HORIZON_NS)
+                .is_empty()
+        );
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.stats().idle_swept, 0);
+        // Past the horizon: reclaimed, the key returned (the runtime
+        // evicts its proxy-session cache with it). The handshake's
+        // final ACK refreshed the activity to now_ns + 1 = 1, so the
+        // sweep clock must exceed horizon + 1.
+        let swept = registry.sweep(TCP_SESSION_IDLE_HORIZON_NS + 2, TCP_SESSION_IDLE_HORIZON_NS);
+        assert_eq!(swept, vec![test_key(4000)]);
+        assert_eq!(registry.len(), 0);
+        assert_eq!(registry.stats().idle_swept, 1);
+        assert_eq!(registry.stats().swept, 0);
+    }
+
+    #[test]
+    fn sweep_never_idle_kills_keepalive_sessions() {
+        // Keepalive ON (the reference grammar 15s/15s/1024 owns
+        // liveness): even far past the horizon a silent session
+        // survives — the keepalive probes (or the engine error) decide,
+        // never the idle arm (reference parity).
+        let mut registry = TcpSessionRegistry::new(FixedIss(ISS), TcpTerminationProfile::default());
+        handshake(&mut registry, 4000, 0);
+        assert!(
+            registry
+                .sweep(
+                    10 * TCP_SESSION_IDLE_HORIZON_NS,
+                    TCP_SESSION_IDLE_HORIZON_NS
+                )
+                .is_empty()
+        );
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.stats().idle_swept, 0);
     }
 
     #[test]
@@ -1686,7 +1798,8 @@ mod tests {
                 .close_session(&test_key(4000), 3, &mut Vec::new())
         );
         // sweep reclaims the terminal session (the tick grid skipped).
-        terminator.sweep();
+        let swept = terminator.sweep(0, TCP_SESSION_IDLE_HORIZON_NS);
+        assert_eq!(swept, vec![test_key(4000)]);
         assert_eq!(terminator.registry().len(), 0);
         assert_eq!(terminator.stats().swept, 1);
         // The tick grid still runs on the (now empty) registry.
