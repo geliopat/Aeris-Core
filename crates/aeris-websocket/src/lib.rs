@@ -293,12 +293,56 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn display_covers_variants() {
-        assert!(!Error::Csprng.to_string().is_empty());
-        assert!(Error::UnexpectedStatus(403).to_string().contains("403"));
+    fn display_covers_all_variants() {
+        // Все ветки Display (D-54 батч 3 срез 1).
+        assert_eq!(
+            Error::Io(std::io::Error::other("x")).to_string(),
+            "websocket io: x"
+        );
+        assert_eq!(Error::Csprng.to_string(), "websocket: CSPRNG failure");
+        assert_eq!(
+            Error::InvalidPath.to_string(),
+            "websocket: invalid upgrade path"
+        );
+        assert_eq!(
+            Error::InvalidHeader("h").to_string(),
+            "websocket: invalid header: h"
+        );
+        assert_eq!(
+            Error::UnexpectedStatus(403).to_string(),
+            "websocket: unexpected status 403"
+        );
+        assert_eq!(
+            Error::BadUpgradeHeaders("c").to_string(),
+            "websocket: bad upgrade headers: c"
+        );
+        assert_eq!(
+            Error::BadAccept.to_string(),
+            "websocket: Sec-WebSocket-Accept mismatch"
+        );
+        assert_eq!(Error::Frame("f").to_string(), "websocket: invalid frame: f");
+        assert_eq!(
+            Error::FrameTooLarge.to_string(),
+            "websocket: frame exceeds size limit"
+        );
         assert!(Error::EarlyDataUnsupported.to_string().contains("0-RTT"));
+        assert_eq!(Error::Closed.to_string(), "websocket: connection closed");
+    }
+
+    #[test]
+    fn error_conversions_roundtrip() {
+        // From<io::Error> for Error.
+        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "nf");
+        let wrapped: Error = io_err.into();
+        assert!(matches!(wrapped, Error::Io(_)));
+        // From<Error> for io::Error: custom payload сохраняется, kind=Other.
+        let back: std::io::Error = Error::BadAccept.into();
+        assert_eq!(back.kind(), std::io::ErrorKind::Other);
+        assert!(back.get_ref().is_some_and(|e| e.is::<Error>()));
     }
 
     #[test]
@@ -306,5 +350,140 @@ mod tests {
         let o = UpgradeOptions::default();
         assert_eq!(o.max_early_data, 0);
         assert!(!o.v2ray_http_upgrade);
+    }
+
+    #[tokio::test]
+    async fn upgrade_early_data_unsupported() {
+        // max_early_data > 0 — отказ ДО записи запроса (ленивая 0-RTT
+        // прокладка не поддержана; fail-closed вместо downgrade).
+        let (client, server) = tokio::io::duplex(64);
+        drop(server);
+        let opts = UpgradeOptions {
+            host: "example.com".into(),
+            path: "/".into(),
+            max_early_data: 1024,
+            ..Default::default()
+        };
+        assert!(matches!(
+            upgrade(client, &opts).await,
+            Err(Error::EarlyDataUnsupported)
+        ));
+    }
+
+    /// Echo-сервер-фикстура: читает GET-запрос, пишет 101 (accept
+    /// вычисляется из ключа, если он есть), затем эхо-ит данные (сырьём
+    /// для http-upgrade либо WS-кадрами иначе).
+    ///
+    /// Обычная `fn` (не `async`): `tokio::spawn` должен выполниться
+    /// НЕМЕДЛЕННО при вызове — иначе задача не запускается до первого
+    /// `await` её future, и хендшейк клиента зависает на чтении 101.
+    fn spawn_echo_server(
+        mut server: tokio::io::DuplexStream,
+        ws: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            // Хендшейк: читать заголовки запроса до \r\n\r\n.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = server.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "EOF до заголовков запроса");
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            let head = String::from_utf8(buf[..header_end].to_vec()).unwrap();
+            let key = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("sec-websocket-key:"))
+                .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+            let mut resp = Vec::new();
+            resp.extend_from_slice(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n",
+            );
+            if let Some(k) = &key {
+                let accept = frame::compute_accept(k.as_bytes()).unwrap();
+                resp.extend_from_slice(format!("Sec-WebSocket-Accept: {accept}\r\n").as_bytes());
+            }
+            resp.extend_from_slice(b"\r\n");
+            server.write_all(&resp).await.unwrap();
+            server.flush().await.unwrap();
+            // Эхо-фаза.
+            let mut echo_buf = [0u8; 4096];
+            if ws {
+                let mut stream = WsStream::new(server, Vec::new());
+                loop {
+                    let n = stream.read(&mut echo_buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    stream.write_all(&echo_buf[..n]).await.unwrap();
+                    stream.flush().await.unwrap();
+                }
+            } else {
+                loop {
+                    let n = server.read(&mut echo_buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    server.write_all(&echo_buf[..n]).await.unwrap();
+                    server.flush().await.unwrap();
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn upgrade_raw_handshake_and_delegation() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let echo = spawn_echo_server(server, false);
+        let opts = UpgradeOptions {
+            host: "example.com".into(),
+            path: "/ws".into(),
+            v2ray_http_upgrade: true,
+            ..Default::default()
+        };
+        let mut upgraded = upgrade(client, &opts).await.unwrap();
+        assert!(matches!(upgraded, Upgraded::Raw(_)));
+        // inner() делегирует во внутренний стрим.
+        let _inner: &tokio::io::DuplexStream = upgraded.inner();
+        // Делегирование write/flush/read/shutdown через Upgraded::Raw.
+        upgraded.write_all(b"ping").await.unwrap();
+        upgraded.flush().await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(5), upgraded.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        upgraded.shutdown().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), echo).await;
+    }
+
+    #[tokio::test]
+    async fn upgrade_websocket_handshake_and_delegation() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let echo = spawn_echo_server(server, true);
+        let opts = UpgradeOptions {
+            host: "example.com".into(),
+            path: "/ws".into(),
+            ..Default::default()
+        };
+        let mut upgraded = upgrade(client, &opts).await.unwrap();
+        assert!(matches!(upgraded, Upgraded::WebSocket(_)));
+        // inner() делегирует во внутренний стрим.
+        let _inner: &tokio::io::DuplexStream = upgraded.inner();
+        // Делегирование write/flush/read/shutdown через Upgraded::WebSocket.
+        upgraded.write_all(b"hello-ws").await.unwrap();
+        upgraded.flush().await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(5), upgraded.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello-ws");
+        upgraded.shutdown().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), echo).await;
     }
 }
