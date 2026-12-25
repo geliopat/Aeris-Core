@@ -31,6 +31,35 @@ fn accepts_mips_tun_stack_from_flclashx_reference() {
 }
 
 #[test]
+fn accepts_tun_stack_case_variants_per_reference_unmarshal() {
+    // The pinned reference lowercases stack values before matching
+    // (constant/tun.go `TUNStack.UnmarshalText` resolves through
+    // `StackTypeMapping` with lowercased keys), so `stack: System` is a
+    // valid Mihomo config and must not be rejected here (CFG-01 parity,
+    // discovered during the P3-C C.1 slice).
+    for variant in [
+        "stack: System",
+        "stack: SyStEm",
+        "stack: RIPS",
+        "stack: MiXeD",
+        "stack: AUTO",
+        "stack: Mips",
+    ] {
+        let source = include_str!("fixtures/basic.yaml").replace("stack: rips", variant);
+        let document = parse(&source);
+        document
+            .check()
+            .unwrap_or_else(|err| panic!("{variant} must be accepted: {err}"));
+    }
+    // `gvisor` stays rejected: D-04 replaces the gvisor/mips lineage
+    // with the native RIPS stack (the reference would accept it).
+    let gvisor = include_str!("fixtures/basic.yaml").replace("stack: rips", "stack: gvisor");
+    assert!(parse(&gvisor).check().is_err());
+    let gvisor_ci = include_str!("fixtures/basic.yaml").replace("stack: rips", "stack: gVisor");
+    assert!(parse(&gvisor_ci).check().is_err());
+}
+
+#[test]
 fn accepts_explicit_null_list_fields_from_flclashx_reference() {
     // FlClashX emits explicit `null` for unused list fields
     // (`direct-nameserver: null`, `nameserver-policy: null`, ...); the

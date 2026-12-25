@@ -154,19 +154,10 @@ fn required<'a>(map: &'a Map<String, Value>, field: &str, path: &str) -> Result<
     nonempty(map.get(field).ok_or_else(|| shape(path))?, path)
 }
 
-fn enum_field(map: &Map<String, Value>, field: &str, allowed: &[&str]) -> Result<(), Error> {
-    if let Some(value) = map.get(field) {
-        let value = nonempty(value, field)?;
-        if !allowed.contains(&value) {
-            return Err(shape(field));
-        }
-    }
-    Ok(())
-}
-
 /// Case-insensitive enum check. The pinned Mihomo unmarshals these enums with
 /// `strings.ToLower` (TunnelMode, LogLevel, FindProcessMode, DNSMode,
-/// FilterMode), so the accepted set is matched without regard to case.
+/// FilterMode) or via a lowercasing `UnmarshalText` (TUNStack, see
+/// constant/tun.go), so the accepted set is matched without regard to case.
 fn enum_field_ci(map: &Map<String, Value>, field: &str, allowed: &[&str]) -> Result<(), Error> {
     if let Some(value) = map.get(field) {
         let value = nonempty(value, field)?;
@@ -544,7 +535,13 @@ impl ConfigDocument {
             // `mips` is emitted by the FlClashX (MIPS variant) reference core
             // (owner prod config 23.12); the reference accepts it, so the
             // schema must not reject it (CONFIGURATION parity, CFG-01).
-            enum_field(tun, "stack", &["system", "rips", "mixed", "auto", "mips"])?;
+            // Case-insensitive: the pinned reference lowercases stack values
+            // before matching (constant/tun.go `TUNStack.UnmarshalText`
+            // resolves through `StackTypeMapping` with lowercased keys), so
+            // `stack: System` is valid there and must not be rejected here.
+            // `gvisor` stays OUT of the accepted set: D-04 replaces the
+            // gvisor/mips lineage with the native RIPS stack.
+            enum_field_ci(tun, "stack", &["system", "rips", "mixed", "auto", "mips"])?;
             for field in [
                 "enable",
                 "auto-route",
