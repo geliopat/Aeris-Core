@@ -212,7 +212,10 @@ func loadWorkloads(dir string) ([]*Workload, error) {
 }
 
 // measureAll runs the full measurement protocol over the workload
-// directory and prints the report lines (the shared format).
+// directory and prints the report lines (the shared format). The line
+// carries its methodology notes (the C.6c contract): the gvisor line
+// skips the fork-unsupported CC workloads explicitly; the system line
+// documents the Mpps-zero divergence.
 func measureAll(stack string, run func(*Workload, bool) (*RunResult, error), dir string) error {
 	workloads, err := loadWorkloads(dir)
 	if err != nil {
@@ -221,6 +224,24 @@ func measureAll(stack string, run func(*Workload, bool) (*RunResult, error), dir
 	fmt.Printf("# C.6 measured protocol (%s): time-box %d ns/iteration-set, warmup max(1, n/10) discarded, nearest-rank p99, spread over iteration walls\n",
 		stack, timeboxNs)
 	fmt.Println("# line format: name | protocol | cc | direction | segments | mss | iters | wall_ms | p50_us/event | p99_us/event | Mpps | MiB/s | spread")
+	if stack == "gvisor" {
+		// The C.6c boundary: the fork's CC set is {reno, cubic}; the
+		// owner-set bbr/bbr3 workloads are skipped EXPLICITLY (never a
+		// silent substitution - the axis lives on the RIPS/mipstack
+		// lines).
+		fmt.Println("# gvisor line: the fork's CC set is {reno, cubic}; bbr/bbr3 workloads skipped (the axis lives on the RIPS/mipstack lines)")
+		filtered := make([]*Workload, 0, len(workloads))
+		for _, w := range workloads {
+			if w.CC == CCCubic {
+				filtered = append(filtered, w)
+			}
+		}
+		workloads = filtered
+	}
+	if stack == "system" {
+		// The Q6 methodology notes (documented divergences).
+		fmt.Println("# system line: loopback methodology (Q6), outside the packet axis; Mpps column is 0 (kernel segmentation not observable via net.Conn); the cc column is the workload label (the kernel CC is the OS's)")
+	}
 	for _, w := range workloads {
 		report, err := measureStack(w, run)
 		if err != nil {

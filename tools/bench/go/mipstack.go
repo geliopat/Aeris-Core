@@ -102,7 +102,7 @@ type RunResult struct {
 // DriverError mirrors the Rust DriverError (fail-closed; the run
 // never hangs).
 type DriverError struct {
-	// Kind names the failure: watchdog, dial, wire, write,
+	// Kind names the failure: watchdog, cc, dial, wire, write,
 	// handshake-stuck, delivery-stuck, close-stuck, ack-observed.
 	Kind string
 	// Detail carries the message.
@@ -120,6 +120,8 @@ func (e *DriverError) Error() string {
 	switch e.Kind {
 	case "watchdog":
 		return "phase watchdog fired (stack closed): " + e.Detail
+	case "cc":
+		return "stack CC boundary: " + e.Detail
 	case "dial":
 		return fmt.Sprintf("dial failed: %v", e.Err)
 	case "wire":

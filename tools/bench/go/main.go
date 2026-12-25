@@ -15,9 +15,11 @@
 //
 //	-stack=mipstack (default; the primary RIPS-vs-MIPS axis of the
 //	  owner mandate).
-//	-stack=gvisor: explicit refusal - the gvisor line lands in C.6c
-//	  (the harness scaffolding reserves the slot; the proxy pin is
-//	  already resolved, journal 25.12).
+//	-stack=gvisor: the second userspace line (C.6c); the fork's CC set
+//	  is {reno, cubic}, so the owner-set bbr/bbr3 workloads are an
+//	  explicit refusal/skip (never a silent substitution).
+//	-stack=system: the OS kernel stack over loopback (C.6c, Q6
+//	  methodology - outside the packet axis; the Mpps column is 0).
 //
 // Run from tools/bench/go:
 //
@@ -34,7 +36,7 @@ import (
 
 func main() {
 	mode := flag.String("mode", "smoke", "smoke | measure")
-	stack := flag.String("stack", "mipstack", "mipstack | gvisor")
+	stack := flag.String("stack", "mipstack", "mipstack | gvisor | system")
 	dir := flag.String("dir", workloadDirDefault, "workload directory (*.bench files)")
 	flag.Parse()
 
@@ -46,11 +48,9 @@ func main() {
 
 func run(mode, stack, dir string) error {
 	switch stack {
-	case "mipstack":
-	case "gvisor":
-		return fmt.Errorf("stack gvisor: the driver lands in C.6c (the harness scaffolding reserves the slot)")
+	case "mipstack", "gvisor", "system":
 	default:
-		return fmt.Errorf("stack %q: unknown stack (mipstack | gvisor)", stack)
+		return fmt.Errorf("stack %q: unknown stack (mipstack | gvisor | system)", stack)
 	}
 
 	switch mode {
@@ -66,6 +66,10 @@ func run(mode, stack, dir string) error {
 		switch stack {
 		case "mipstack":
 			driver = runMipstack
+		case "gvisor":
+			driver = runGvisor
+		case "system":
+			driver = runSystem
 		}
 		return measureAll(stack, driver, dir)
 	default:
@@ -102,15 +106,24 @@ func smoke(stack, dir string) error {
 	if err != nil {
 		return fmt.Errorf("smoke workload: %w", err)
 	}
-	if err = smokeScenario(small, "smoke_small"); err != nil {
+	if err = smokeScenario(stack, small, "smoke_small"); err != nil {
 		return err
 	}
 
-	// 3. The multi-round scenario (the Rust mirror: 200 x 1460).
+	// 3. The multi-round scenario (the Rust mirror: 200 x 1460). The
+	//    cc of the multi scenario follows the line: mipstack mirrors
+	//    the Rust smoke (bbr); the gvisor line is cubic-only (the
+	//    fork's CC set); the system line's cc is a label (the kernel
+	//    algorithm is the OS's) - cubic keeps the file parsable by
+	//    every line.
+	multiCC := "bbr"
+	if stack != "mipstack" {
+		multiCC = "cubic"
+	}
 	multi, err := ParseWorkload(strings.Join([]string{
 		"name = smoke_multi",
 		"protocol = tcp",
-		"cc = bbr",
+		"cc = " + multiCC,
 		"segments = 200",
 		"mss = 1460",
 		"direction = send",
@@ -119,7 +132,7 @@ func smoke(stack, dir string) error {
 	if err != nil {
 		return fmt.Errorf("smoke workload: %w", err)
 	}
-	if err = smokeScenario(multi, "smoke_multi"); err != nil {
+	if err = smokeScenario(stack, multi, "smoke_multi"); err != nil {
 		return err
 	}
 
@@ -127,11 +140,26 @@ func smoke(stack, dir string) error {
 	return nil
 }
 
-// smokeScenario runs one workload end to end (unmeasured) and
-// asserts the integrity contract. The stack is already narrowed to
-// mipstack by run(); the gvisor slot lands in C.6c.
-func smokeScenario(w *Workload, label string) error {
-	result, err := runMipstack(w, false)
+// smokeScenario runs one workload end to end (unmeasured) on the given
+// line and asserts the integrity contract. The common assertions hold
+// for every line; the packet-axis assertions (segment/event counts,
+// terminal state) and the system-line divergence pins (zeros) follow
+// the C.6c contract.
+func smokeScenario(stack string, w *Workload, label string) error {
+	var (
+		result *RunResult
+		err    error
+	)
+	switch stack {
+	case "mipstack":
+		result, err = runMipstack(w, false)
+	case "gvisor":
+		result, err = runGvisor(w, false)
+	case "system":
+		result, err = runSystem(w, false)
+	default:
+		return fmt.Errorf("smoke: stack %q unreachable (run validates first)", stack)
+	}
 	if err != nil {
 		return fmt.Errorf("%s: run: %w", label, err)
 	}
@@ -146,6 +174,20 @@ func smokeScenario(w *Workload, label string) error {
 		return fmt.Errorf("%s: delivered %d bytes, expected %d",
 			label, result.BytesDelivered, w.PayloadBytes())
 	}
+	if stack == "system" {
+		// The system line's documented divergences (Q6): the kernel
+		// segmentation and the kernel state are not observable
+		// through net.Conn - the fields stay zero. A non-zero value
+		// here indicts the harness wiring.
+		if result.DataSegmentsOut != 0 || result.Events != 0 || result.FinalState != "" {
+			return fmt.Errorf("%s: system line must report zero segments/events/state "+
+				"(got %d/%d/%q)", label, result.DataSegmentsOut, result.Events,
+				result.FinalState)
+		}
+		fmt.Printf("smoke: %s OK (system line: payload=%d verified)\n",
+			label, result.BytesDelivered)
+		return nil
+	}
 	// Lower bound: every segment carries at most MSS bytes. The exact
 	// count is a measurement output, not a contract (sub-MSS window
 	// fills are legitimate - the C.6a lesson).
@@ -157,8 +199,8 @@ func smokeScenario(w *Workload, label string) error {
 		return fmt.Errorf("%s: no wire events processed", label)
 	}
 	// The close phase reached the stack's terminal state (the Rust
-	// mirror asserts CLOSED after its virtual-clock jump; the Go side
-	// records TIME-WAIT or CLOSED - documented divergence).
+	// mirror asserts CLOSED after its virtual-clock jump; both Go
+	// lines record TIME-WAIT or CLOSED - documented divergence).
 	if result.FinalState != "TIME-WAIT" && result.FinalState != "CLOSED" {
 		return fmt.Errorf("%s: final state %q, expected TIME-WAIT or CLOSED",
 			label, result.FinalState)
