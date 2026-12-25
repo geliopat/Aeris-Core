@@ -60,6 +60,42 @@ fn accepts_tun_stack_case_variants_per_reference_unmarshal() {
 }
 
 #[test]
+fn accepts_tun_congestion_controller_values_per_reference_validation() {
+    // The pinned reference lowercases the value and validates it against
+    // the registered mipstack names (sing-tun `NewMipstack`); the Aeris
+    // set is {cubic, bbr, bbr3} and `reno` is accepted as a mapped
+    // spelling (owner decision 25.12).
+    for variant in [
+        "congestion-controller: cubic",
+        "congestion-controller: bbr",
+        "congestion-controller: bbr3",
+        "congestion-controller: reno",
+        "congestion-controller: BBR",
+        "congestion-controller: Bbr3",
+        "congestion-controller: CUBIC",
+        "congestion-controller: Reno",
+    ] {
+        let source = include_str!("fixtures/basic.yaml")
+            .replace("stack: rips", &format!("stack: rips\n  {variant}"));
+        let document = parse(&source);
+        document
+            .check()
+            .unwrap_or_else(|err| panic!("{variant} must be accepted: {err}"));
+    }
+    // Unknown controllers still fail closed (the reference rejects them
+    // too: "invalid TCP congestion control").
+    let bad = include_str!("fixtures/basic.yaml").replace(
+        "stack: rips",
+        "stack: rips\n  congestion-controller: westwood",
+    );
+    assert!(parse(&bad).check().is_err());
+    // A non-string value fails closed.
+    let bad = include_str!("fixtures/basic.yaml")
+        .replace("stack: rips", "stack: rips\n  congestion-controller: 42");
+    assert!(parse(&bad).check().is_err());
+}
+
+#[test]
 fn accepts_explicit_null_list_fields_from_flclashx_reference() {
     // FlClashX emits explicit `null` for unused list fields
     // (`direct-nameserver: null`, `nameserver-policy: null`, ...); the

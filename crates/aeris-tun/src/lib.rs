@@ -5,6 +5,10 @@
 //! diagnostics. The Wintun device layer (C.2) and the native user-space
 //! RIPS stack (C.3+) build on this foundation.
 //!
+//! Slice C.4b (25.12): the `tun.congestion-controller` value set
+//! {cubic, bbr, bbr3} with the reference mapping (`reno` -> cubic plus
+//! an explicit diagnostic; owner decision 25.12, PARITY §8).
+//!
 //! Reference basis (clean-room semantics research, pinned revisions):
 //! - Mihomo `af0c8cd6` (v1.19.35) `config.RawTun`/`parseTun`/`parseIPV6`
 //!   — field set, TUN IPv4 address derivation (fake-ip range -> /30),
@@ -29,6 +33,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod congestion;
 mod error;
 mod resolve;
 mod stack;
@@ -36,8 +41,10 @@ mod stack;
 pub use config::{
     Ipv4Cidr, Ipv6Cidr, RawTunConfig, TunBuildOptions, TunConfig, TunWiring, UnsignedRange,
 };
+pub use congestion::{CongestionAlgorithm, CongestionParseNote};
 pub use error::TunError;
 pub use resolve::{
-    DiagnosticKind, StackAvailability, StackDiagnostic, StackResolution, resolve_stack,
+    DiagnosticKind, StackAvailability, StackDiagnostic, StackResolution,
+    congestion_note_diagnostic, resolve_stack,
 };
 pub use stack::{ParseNote, TunStack};

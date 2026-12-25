@@ -18,6 +18,7 @@
 //! with real probes. An unresolvable request fails closed with
 //! [`TunError::DeviceUnavailable`] — never a silent downgrade.
 
+use crate::congestion::CongestionParseNote;
 use crate::error::TunError;
 use crate::stack::{ParseNote, TunStack};
 
@@ -207,6 +208,23 @@ pub fn resolve_stack(
         resolved,
         diagnostics,
     })
+}
+
+/// Diagnostic for a non-obvious congestion-controller resolution (C.4b).
+///
+/// The `reno` mapping surfaces as an explicit Info diagnostic (the Aeris
+/// algorithm set is {cubic, bbr, bbr3} per the owner decision 25.12; the
+/// divergence is recorded in PARITY §8). Exact spellings and the
+/// documented default carry no diagnostic.
+pub fn congestion_note_diagnostic(note: CongestionParseNote) -> Option<StackDiagnostic> {
+    match note {
+        CongestionParseNote::RenoMappedToCubic => Some(info(
+            "tun.congestion-controller \"reno\" mapped to cubic — the Aeris \
+             algorithm set is {cubic, bbr, bbr3} (owner decision 25.12); \
+             reno is not ported (divergence recorded in PARITY §8)",
+        )),
+        CongestionParseNote::Exact | CongestionParseNote::AbsentResolvedToCubic => None,
+    }
 }
 
 #[cfg(test)]
@@ -438,5 +456,20 @@ mod tests {
                 .message
                 .contains("auto resolution")
         );
+    }
+
+    #[test]
+    fn reno_congestion_note_surfaces_as_info_diagnostic() {
+        let diagnostic = congestion_note_diagnostic(CongestionParseNote::RenoMappedToCubic)
+            .expect("reno mapping carries a diagnostic");
+        assert_eq!(diagnostic.kind, DiagnosticKind::Info);
+        assert!(diagnostic.message.contains("\"reno\" mapped"));
+        assert!(diagnostic.message.contains("PARITY"));
+    }
+
+    #[test]
+    fn exact_and_absent_congestion_notes_carry_no_diagnostic() {
+        assert!(congestion_note_diagnostic(CongestionParseNote::Exact).is_none());
+        assert!(congestion_note_diagnostic(CongestionParseNote::AbsentResolvedToCubic).is_none());
     }
 }

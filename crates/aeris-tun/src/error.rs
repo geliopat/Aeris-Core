@@ -9,6 +9,14 @@ pub enum TunError {
     #[error("unknown tun stack: {0:?}")]
     UnknownStack(String),
 
+    /// `tun.congestion-controller` carries a value outside the approved
+    /// Aeris set (`cubic`/`bbr`/`bbr3`; `reno` is accepted as a mapped
+    /// spelling per the owner decision 25.12). The reference rejects
+    /// unknown controllers too (sing-tun `NewMipstack`: "invalid TCP
+    /// congestion control").
+    #[error("unknown congestion controller: {0:?}")]
+    UnknownCongestionController(String),
+
     /// No TUN device is available for the requested mode (Wintun driver
     /// missing / adapter not creatable). Explicit diagnostics, never a
     /// silent policy change (SPECIFICATION §4).
@@ -35,6 +43,12 @@ mod tests {
     fn display_messages_are_field_bound() {
         let err = TunError::UnknownStack("quic".to_owned());
         assert_eq!(err.to_string(), "unknown tun stack: \"quic\"");
+
+        let err = TunError::UnknownCongestionController("westwood".to_owned());
+        assert_eq!(
+            err.to_string(),
+            "unknown congestion controller: \"westwood\""
+        );
 
         let err = TunError::DeviceUnavailable("wintun adapter creation failed".to_owned());
         assert!(err.to_string().contains("wintun adapter"), "{err}");

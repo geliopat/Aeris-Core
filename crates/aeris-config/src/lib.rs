@@ -542,6 +542,19 @@ impl ConfigDocument {
             // `gvisor` stays OUT of the accepted set: D-04 replaces the
             // gvisor/mips lineage with the native RIPS stack.
             enum_field_ci(tun, "stack", &["system", "rips", "mixed", "auto", "mips"])?;
+            // tun.congestion-controller: the pinned reference lowercases
+            // the value and validates it against the registered mipstack
+            // names (sing-tun `NewMipstack`: empty passes, anything
+            // else outside AvailableCongestionControls() fails with
+            // "invalid TCP congestion control"); the registered set is
+            // {cubic, reno, bbr, bbr3} (mipstack congestion_api.go).
+            // Aeris accepts the same spellings: `reno` maps to cubic
+            // with an explicit diagnostic (owner decision 25.12).
+            enum_field_ci(
+                tun,
+                "congestion-controller",
+                &["cubic", "bbr", "bbr3", "reno"],
+            )?;
             for field in [
                 "enable",
                 "auto-route",

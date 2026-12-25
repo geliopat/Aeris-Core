@@ -26,6 +26,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::congestion::{CongestionAlgorithm, CongestionParseNote};
 use crate::error::TunError;
 use crate::stack::{ParseNote, TunStack};
 
@@ -338,7 +339,8 @@ pub struct RawTunConfig {
     pub icmp_timeout: Option<i64>,
     /// `tun.disable-icmp-forwarding`.
     pub disable_icmp_forwarding: bool,
-    /// `tun.congestion-controller` (validated at the stack layer, C.3+).
+    /// `tun.congestion-controller` (raw YAML spelling; parsed into
+    /// [`CongestionAlgorithm`] at the config layer, C.4b).
     pub congestion_controller: String,
     /// `tun.file-descriptor` (inherited TUN fd).
     pub file_descriptor: Option<i32>,
@@ -549,8 +551,10 @@ pub struct TunConfig {
     pub icmp_timeout: Option<i64>,
     /// `tun.disable-icmp-forwarding`.
     pub disable_icmp_forwarding: bool,
-    /// `tun.congestion-controller`.
-    pub congestion_controller: String,
+    /// `tun.congestion-controller` (typed; C.4b).
+    pub congestion_algorithm: CongestionAlgorithm,
+    /// How the raw congestion-controller spelling resolved (C.4b).
+    pub congestion_parse_note: CongestionParseNote,
     /// `tun.file-descriptor`.
     pub file_descriptor: Option<i32>,
     /// `tun.inet4-route-address`.
@@ -597,12 +601,15 @@ pub struct TunWiring {
 impl TunConfig {
     /// Validate a raw configuration and derive the resolved model.
     ///
-    /// Deterministic error order: stack spelling first, then fields in
-    /// reference struct order. Every failure is an explicit
-    /// [`TunError::InvalidField`] carrying the YAML key path (fail-closed,
-    /// D-35); nothing is silently repaired.
+    /// Deterministic error order: stack spelling first, then the
+    /// congestion-controller spelling, then fields in reference struct
+    /// order. Every failure is an explicit [`TunError::InvalidField`]
+    /// carrying the YAML key path (fail-closed, D-35); nothing is
+    /// silently repaired.
     pub fn from_raw(raw: &RawTunConfig, opts: &TunBuildOptions) -> Result<Self, TunError> {
         let (stack, stack_parse_note) = TunStack::parse(&raw.stack)?;
+        let (congestion_algorithm, congestion_parse_note) =
+            CongestionAlgorithm::parse(&raw.congestion_controller)?;
 
         let parse_v4_list = |list: &[String], field: &'static str| {
             list.iter()
@@ -735,7 +742,8 @@ impl TunConfig {
             udp_timeout: raw.udp_timeout,
             icmp_timeout: raw.icmp_timeout,
             disable_icmp_forwarding: raw.disable_icmp_forwarding,
-            congestion_controller: raw.congestion_controller.clone(),
+            congestion_algorithm,
+            congestion_parse_note,
             file_descriptor: raw.file_descriptor,
             inet4_route_address,
             inet6_route_address,
@@ -1245,7 +1253,8 @@ mod tests {
         assert_eq!(config.udp_timeout, Some(300_000_000));
         assert_eq!(config.icmp_timeout, Some(60_000_000_000));
         assert!(config.disable_icmp_forwarding);
-        assert_eq!(config.congestion_controller, "bbr");
+        assert_eq!(config.congestion_algorithm, CongestionAlgorithm::Bbr);
+        assert_eq!(config.congestion_parse_note, CongestionParseNote::Exact);
         assert_eq!(config.file_descriptor, Some(7));
         assert_eq!(config.inet4_route_address, vec![v4("10.0.0.0/8")]);
         assert_eq!(config.inet6_route_address, vec![v6("fd00::/8")]);
@@ -1283,5 +1292,49 @@ mod tests {
         assert!(wiring.inet4_route_exclude_addresses.is_empty());
         assert!(wiring.inet6_route_exclude_addresses.is_empty());
         assert!(wiring.loopback_addresses.is_empty());
+    }
+
+    #[test]
+    fn congestion_controller_resolves_with_deterministic_notes() {
+        let raw = RawTunConfig {
+            congestion_controller: "bbr".to_owned(),
+            ..RawTunConfig::default()
+        };
+        let config = TunConfig::from_raw(&raw, &TunBuildOptions::default()).expect("builds");
+        assert_eq!(config.congestion_algorithm, CongestionAlgorithm::Bbr);
+        assert_eq!(config.congestion_parse_note, CongestionParseNote::Exact);
+
+        // Absent spelling: documented default cubic + absent note.
+        let raw = RawTunConfig::default();
+        let config = TunConfig::from_raw(&raw, &TunBuildOptions::default()).expect("builds");
+        assert_eq!(config.congestion_algorithm, CongestionAlgorithm::Cubic);
+        assert_eq!(
+            config.congestion_parse_note,
+            CongestionParseNote::AbsentResolvedToCubic
+        );
+
+        // reno spelling (any case): maps to cubic with a mapping note.
+        let raw = RawTunConfig {
+            congestion_controller: "RENO".to_owned(),
+            ..RawTunConfig::default()
+        };
+        let config = TunConfig::from_raw(&raw, &TunBuildOptions::default()).expect("builds");
+        assert_eq!(config.congestion_algorithm, CongestionAlgorithm::Cubic);
+        assert_eq!(
+            config.congestion_parse_note,
+            CongestionParseNote::RenoMappedToCubic
+        );
+
+        // Unknown spelling: fails closed with the typed error.
+        let raw = RawTunConfig {
+            congestion_controller: "westwood".to_owned(),
+            ..RawTunConfig::default()
+        };
+        let err = TunConfig::from_raw(&raw, &TunBuildOptions::default())
+            .expect_err("unknown controller rejected");
+        assert!(
+            matches!(err, TunError::UnknownCongestionController(ref v) if v == "westwood"),
+            "{err:?}"
+        );
     }
 }
