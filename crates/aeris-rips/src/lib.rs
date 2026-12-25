@@ -37,13 +37,22 @@
 //! panics; fragment reassembly drops the whole datagram on any
 //! overlap/conflict (RFC 8200 section 4.5 parity, Linux-parity for
 //! IPv4). No secrets are logged (there is no logging in this crate).
+//!
+//! # Determinism
+//!
+//! The fragment reassembly table is clock-agnostic: the caller injects
+//! monotonic milliseconds into [`fragment::Fragmentation::process`] and
+//! [`fragment::Fragmentation::evict_expired`], which keeps timeout
+//! behaviour fully deterministic in tests (D-54 depth).
 
 #![forbid(unsafe_code)]
 
 pub mod checksum;
 pub mod error;
+pub mod fragment;
 pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_ext;
+pub mod route;
 
 pub use error::RipsError;
