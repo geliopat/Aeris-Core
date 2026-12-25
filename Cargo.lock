@@ -304,6 +304,7 @@ dependencies = [
 name = "aeris-tun"
 version = "0.1.0"
 dependencies = [
+ "aeris-wfp",
  "thiserror",
 ]
 
@@ -349,6 +350,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "aeris-wfp"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

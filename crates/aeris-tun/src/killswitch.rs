@@ -138,6 +138,18 @@ pub const WEIGHT_BLOCK_DEFAULT: u8 = 10;
 /// DNS leak ports blocked by the strict/persistent modes.
 pub const DNS_LEAK_PORTS: [u16; 2] = [53, 853];
 
+/// `FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT` (fwpmu.h; parity finding of
+/// C.5c, 25.12): a "hard" permit whose action lower-weight sublayers
+/// — including Windows Firewall rules — cannot override (only a
+/// callout veto can). Both pinned references mark the VPN app's own
+/// transport permit hard (sing-tun `tun_windows.go` "protect
+/// ipv4/ipv6"; Xray `tun_windows_wfp.go` `selfFlags` on "permit
+/// Xray"): without it a firewall block rule could cut the client's
+/// reconnection path, breaking the Kill Switch invariant. Exclusion
+/// apps stay ordinary permits (the references harden only their own
+/// transport; firewall rules keep governing the excluded apps).
+pub const FILTER_FLAG_CLEAR_ACTION_RIGHT: u32 = 8;
+
 /// `IPPROTO_ICMPV6` (the NDP guard conditions).
 const IPPROTO_ICMPV6: u8 = 58;
 
@@ -237,6 +249,10 @@ pub struct FilterDescriptor {
     pub action: WfpAction,
     /// Ladder weight (higher evaluates first).
     pub weight: u8,
+    /// SDK filter flags (the `FWPM_FILTER0` `flags` field): the
+    /// transport permits carry [`FILTER_FLAG_CLEAR_ACTION_RIGHT`],
+    /// every other filter carries 0.
+    pub flags: u32,
     /// AND-ed conditions (empty = match everything at the layer).
     pub conditions: Vec<Condition>,
 }
@@ -316,6 +332,10 @@ impl WfpPlan {
                 layer,
                 action: WfpAction::Permit,
                 weight: WEIGHT_PERMIT_APP,
+                // Hard permit (reference parity): a lower sublayer or
+                // a Windows Firewall block rule must not cut the
+                // reconnect path.
+                flags: FILTER_FLAG_CLEAR_ACTION_RIGHT,
                 conditions: vec![Condition {
                     field: ConditionField::AppId,
                     match_type: MatchType::Equal,
@@ -337,6 +357,10 @@ impl WfpPlan {
                     layer,
                     action: WfpAction::Permit,
                     weight: WEIGHT_PERMIT_APP,
+                    // Ordinary permit: firewall rules keep governing
+                    // the excluded apps (reference parity hardens
+                    // only the VPN transport permit).
+                    flags: 0,
                     conditions: vec![Condition {
                         field: ConditionField::AppId,
                         match_type: MatchType::Equal,
@@ -353,6 +377,7 @@ impl WfpPlan {
             layer: WfpLayer::AleAuthConnectV4,
             action: WfpAction::Permit,
             weight: WEIGHT_PERMIT_TUN,
+            flags: 0,
             conditions: vec![Condition {
                 field: ConditionField::LocalInterfaceIndex,
                 match_type: MatchType::Equal,
@@ -365,6 +390,7 @@ impl WfpPlan {
                 layer: WfpLayer::AleAuthConnectV6,
                 action: WfpAction::Permit,
                 weight: WEIGHT_PERMIT_TUN,
+                flags: 0,
                 conditions: vec![Condition {
                     field: ConditionField::LocalInterfaceIndex,
                     match_type: MatchType::Equal,
@@ -417,6 +443,7 @@ impl WfpPlan {
                         layer: WfpLayer::AleAuthConnectV6,
                         action: WfpAction::Permit,
                         weight: WEIGHT_PERMIT_TUN,
+                        flags: 0,
                         conditions,
                     });
                 }
@@ -434,6 +461,7 @@ impl WfpPlan {
                         layer,
                         action: WfpAction::Block,
                         weight: WEIGHT_BLOCK_DNS,
+                        flags: 0,
                         conditions: vec![Condition {
                             field: ConditionField::IpRemotePort,
                             match_type: MatchType::Equal,
@@ -455,6 +483,7 @@ impl WfpPlan {
                 layer,
                 action: WfpAction::Block,
                 weight: WEIGHT_BLOCK_DEFAULT,
+                flags: 0,
                 conditions: Vec::new(),
             });
         }
@@ -569,6 +598,11 @@ mod tests {
         // default blocks (10); no DNS blocks in proxy-only.
         let weights: Vec<u8> = plan.filters.iter().map(|f| f.weight).collect();
         assert_eq!(weights, vec![13, 13, 12, 12, 10, 10]);
+        // Flags (C.5c parity fix): the transport permits are HARD
+        // (CLEAR_ACTION_RIGHT — firewall rules cannot cut the
+        // reconnect path); every other filter carries 0.
+        let flags: Vec<u32> = plan.filters.iter().map(|f| f.flags).collect();
+        assert_eq!(flags, vec![8, 8, 0, 0, 0, 0]);
         // Transport permits carry the AppId condition with the
         // injected blob.
         assert_eq!(
@@ -635,8 +669,11 @@ mod tests {
             ]
         );
         // Exclusion permits sit at the transport weight and carry
-        // their own blob.
+        // their own blob; they stay ordinary (flags 0 — the
+        // references harden only the VPN transport permit).
         assert_eq!(plan.filters[2].weight, WEIGHT_PERMIT_APP);
+        assert_eq!(plan.filters[2].flags, 0);
+        assert_eq!(plan.filters[3].flags, 0);
         assert_eq!(
             plan.filters[2].conditions[0].value,
             ConditionValue::ByteBlob(app(0x11))
@@ -685,6 +722,11 @@ mod tests {
         assert_eq!(plan.filters[5].conditions.len(), 3);
         // NDP weights sit with the tunnel permits (12).
         assert_eq!(rs.weight, WEIGHT_PERMIT_TUN);
+        // NDP guards and DNS blocks are ordinary filters (flags 0 —
+        // only the transport permits are hard).
+        assert_eq!(rs.flags, 0);
+        assert_eq!(plan.filters[6].flags, 0);
+        assert_eq!(plan.filters[10].flags, 0);
         // DNS blocks at weight 11, below the permits, above default.
         assert_eq!(plan.filters[6].weight, WEIGHT_BLOCK_DNS);
         assert_eq!(
@@ -735,6 +777,10 @@ mod tests {
             let transport = &plan.filters[0];
             assert_eq!(transport.display_name, "Aeris: protect transport v4");
             assert_eq!(transport.action, WfpAction::Permit);
+            // Hard permit in every active mode (C.5c parity fix):
+            // the reconnect path survives lower-sublayer blocks.
+            assert_eq!(transport.flags, FILTER_FLAG_CLEAR_ACTION_RIGHT);
+            assert_eq!(plan.filters[1].flags, FILTER_FLAG_CLEAR_ACTION_RIGHT);
             let max_weight = plan
                 .filters
                 .iter()

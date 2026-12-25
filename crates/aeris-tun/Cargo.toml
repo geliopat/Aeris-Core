@@ -12,4 +12,11 @@ publish.workspace = true
 # upstream node in this slice: thiserror is an existing workspace pin.
 thiserror = "2"
 
+# C.5c: the WFP plan bridge (Windows-only) translates the kill-switch
+# plan onto the `aeris-wfp` boundary specs. The domain crate stays
+# `#![forbid(unsafe_code)]` — all raw fwpuclnt calls are confined to
+# the boundary (aeris-wintun precedent).
+[target.'cfg(windows)'.dependencies]
+aeris-wfp = { path = "../aeris-wfp" }
+
 [dev-dependencies]

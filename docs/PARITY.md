@@ -119,7 +119,7 @@ D-34-мониторинг (оценка по D-26 при появлении в �
 |---|---|---|---|
 | DPI-механизм (Zapret2-семантика как полноценный outbound) | Zapret2/Flowseal | ❌ (D-31 закреплён; `dpi: unavailable` честно) | этап 10 |
 | WinDivert | ✅ | ❌ | этап 10 |
-| Kill Switch / независимые циклы VPN/DNS/DPI | — | 🟡 влит (C.5b, 25.12): грамматика режимов {off, proxy-only, strict, persistent} + WFP-план как чистые данные (`aeris-tun::killswitch`), YAML-контракт `kill-switch.mode` зафиксирован до кода (CONFIGURATION §6, ARCHITECTURE §5); рантайм-применение через `fwpuclnt` — C.5c, интеграция в оркестратор — C.7 | независимые циклы VPN/DNS/DPI — C.7/этап 11 |
+| Kill Switch / независимые циклы VPN/DNS/DPI | — | 🟡 влит (C.5b+C.5c, 25.12): грамматика режимов {off, proxy-only, strict, persistent} + WFP-план как чистые данные (`aeris-tun::killswitch`), YAML-контракт `kill-switch.mode` зафиксирован до кода (CONFIGURATION §6, ARCHITECTURE §5); рантайм-применение через `fwpuclnt` — крейт `aeris-wfp` (FFI-граница) + мост `aeris-tun::wfp_bridge` (C.5c), живой гейт `AERIS_WFP_LIVE` (админ, F4 §9.3); интеграция в оркестратор — C.7 | независимые циклы VPN/DNS/DPI — C.7/этап 11 |
 
 ## 8. Сводка разрывов по приоритету
 
@@ -421,8 +421,9 @@ workload'ы RIPS vs gvisor-линейка vs системный стек; ста
    keep-путь буферного retention (находка 13) — C.7.
 
 **P3-C C.5 находки (25.12, промежуточная запись — будет дополнена на
-закрытии C.5d) — маршруты + Kill Switch/WFP-план (`aeris-tun`, ветка
-`p3c-tun`, коммиты `b0bef81` + C.5b).**
+закрытии C.5d) — маршруты + Kill Switch/WFP-план + WFP-рантайм
+(`aeris-tun`, `aeris-wfp`, ветка `p3c-tun`, коммиты `b0bef81` + C.5b +
+C.5c).**
 
 Чистая комната по запиненным ревизиям (UPSTREAM-LICENSES §«P3-C C.4
 референс-ревизии»): sing-tun `28b73db` (маршруты/шлюзы/strict-route
@@ -464,10 +465,53 @@ WFP-лестница), mihomo `af0c8cd6` (смешанные `route-address` с�
    `wfp_block.go`) — TUN-02 требует четырёх режимов, не xray-
    грамматику; кандидат C.7 (политика DNS-05). Исключения моделируются
    как список AppId-дескрипторов + интерфейсы.
-6. **Не проверено и почему (D-36)**: рантайм-применение WFP
-   (`fwpuclnt` FFI) — C.5c, живой гейт `AERIS_WFP_LIVE` (админ, F4
-   §9.3); WintunSetLogger-диагностика + интеграционные гейты — C.5d;
-   интеграция плана в оркестратор — C.7.
+6. **C.5c — WFP-рантайм (`aeris-wfp` + мост `aeris-tun::wfp_bridge`)**:
+   новый крейт `aeris-wfp` — домен-агонстичная FFI-граница (прецедент
+   `aeris-wintun`): `fwpuclnt.dll` — системная DLL Windows (нет
+   редистрибуции), объявления из запиненных `windows-sys =0.101.0`
+   Win32-метаданных (`windows_link` режим "system" — анти-hijack),
+   НОЛЬ новых зависимостей (lock-диф = запись пакета + рёбра).
+   Семантика clean-room по запиненным ревизиям (sing-tun `28b73db` +
+   Xray `cb0b20e`); GUID-векторы — литералы-оракулы этих ревизий
+   (слои ALE_AUTH_CONNECT V4/V6, условия ALE_APP_ID/IP_PROTOCOL/
+   IP_REMOTE_ADDRESS/IP_REMOTE_PORT); `FWPM_CONDITION_LOCAL_INTERFACE_INDEX`
+   в Win32-метаданных ОТСУТСТВУЕТ — локальная константа-оракул
+   (sing-tun constants.go:132); ICMP-алиасы: `ICMP_TYPE` = GUID
+   `IP_LOCAL_PORT`, `ICMP_CODE` = GUID `IP_REMOTE_PORT` (алиасы —
+   Xray tun_windows_wfp.go:72/76 + sing-tun constants.go:121-122).
+   Архитектура: ЧИСТые билдеры/маршаллинг структур (тестируемы без
+   DLL и без админа) + тонкие unsafe-оболочки с SAFETY-аргументами;
+   RAII: `Engine` (Drop = close; динамическая сессия = teardown всех
+   объектов — путь очистки Kill Switch), `Transaction` (Drop = abort
+   если не committer — брошенная транзакция не держит write-lock
+   BFE); condition-поддержки (ByteArray16/ByteBlob) — heap-boxes с
+   keep-alive до конца синхронного вызова; типизированные ошибки
+   `WfpError` + `error_name` для известных HRESULT (E_ACCESSDENIED/
+   E_HANDLE/E_INVALIDARG); валидация имён/путей до DLL-вызова
+   (fail-closed). Мост `wfp_bridge` (cfg(windows)) — план→спеки
+   пословно (домен решает политику, граница исполняет); ключ
+   подслоя передаётся аргументом (аппликатор создаёт подслой первым).
+   Лейауты SDK-структур (FWPM_SESSION0=72, FWPM_SUBLAYER0=72,
+   FWPM_FILTER0=200, FWPM_FILTER_CONDITION0=40) — ручные трассы
+   x64-оффсетов + ассерты в тестах (ABI-drift guard); расхождение
+   192↔200 ловлено ручным прогоном (арифметика хвоста).
+7. **Паритет-фикс C.5b (в рамках C.5c)**: `FILTER_FLAG_CLEAR_ACTION_RIGHT`
+   (флаг 8) на транспорт-permit — «жёсткий» permit, который нижние
+   подслои/правила Windows Firewall не могут переопределить (эталон:
+   sing-tun «protect ipv4/ipv6», Xray `selfFlags` на «permit Xray»);
+   исключения-приложения — обычные permit (флаг 0). Поле
+   `flags: u32` в `FilterDescriptor`; инвариант-тесты: транспорт = 8
+   во всех активных режимах, остальное = 0.
+8. **Не проверено и почему (D-36)**: живой WFP-прогон (полный
+   lifecycle: open→transaction→sublayer→фильтры→teardown по ключам) —
+   F4 (нет прав администратора на dev-хосте, §9.3); ручной путь:
+   `$env:AERIS_WFP_LIVE = "1"; cargo test -p aeris-wfp --test
+   wfp_live_gates -- --nocapture` в elevated-оболочке. Покрытие:
+   `aeris-wfp` 88.30% Lines (остаток — FFI-оболочки, достижимые
+   только с админом, + ветка отказа `UuidCreate`, недостижимая без
+   fault-injection); `aeris-tun` мост 100% Lines; WintunSetLogger-
+   диагностика + интеграционные гейты — C.5d; интеграция плана в
+   оркестратор — C.7.
 
 ## 9. Аудит D-43 (2026-12-24) — сверка этапов 1–8 после полного закрытия этапа 8
 

@@ -52,6 +52,8 @@ mod killswitch;
 mod resolve;
 mod routes;
 mod stack;
+#[cfg(windows)]
+mod wfp_bridge;
 
 pub use config::{
     IpCidr, Ipv4Cidr, Ipv6Cidr, RawTunConfig, TunBuildOptions, TunConfig, TunWiring, UnsignedRange,
@@ -68,3 +70,5 @@ pub use resolve::{
 };
 pub use routes::{RoutePlan, derive_gateway_v4, derive_gateway_v6, subtract_v4, subtract_v6};
 pub use stack::{ParseNote, TunStack};
+#[cfg(windows)]
+pub use wfp_bridge::{filter_spec, plan_specs, sublayer_spec};
