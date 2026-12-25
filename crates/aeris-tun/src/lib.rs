@@ -44,6 +44,15 @@
 //! on the `aeris-wintun` FFI boundary: reuse-open → create fallback,
 //! one adapter — one session, ring-full send drops with diagnostics.
 //!
+//! Slice C.7c (25.12): forwarder semantics — frame classification
+//! (length threshold, grammar validation, 4in6 policy), destination
+//! filtering (broadcast/non-forwardable silent drops), exception-list
+//! diagnostics (no-leak posture), loopback UDP reflection with
+//! checksum maintenance, the per-flow UDP queue registry (full-cone
+//! source-only keys, 1024-per-flow capacity, NIC pending cap, closeAll
+//! discipline) and the synchronous pump step. TCP/ICMP handlers, the
+//! engine segment conversion and the loop lifetime land with C.7d.
+//!
 //! # Security posture
 //!
 //! `#![forbid(unsafe_code)]` (D-35). Fail-closed validation at the config
@@ -61,10 +70,12 @@ mod device_test;
 #[cfg(windows)]
 mod device_wintun;
 mod error;
+mod forwarder;
 mod killswitch;
 mod resolve;
 mod routes;
 mod stack;
+mod udp_flow;
 #[cfg(windows)]
 mod wfp_bridge;
 
@@ -84,6 +95,10 @@ pub use device_test::FakeTunDevice;
 #[cfg(windows)]
 pub use device_wintun::WintunTunDevice;
 pub use error::TunError;
+pub use forwarder::{
+    ForwardPolicy, ForwardStats, Forwarder, FrameClass, FrameDispatch, MIN_FRAME_LEN, StepOutcome,
+    classify_frame, is_forwardable_v4, is_forwardable_v6,
+};
 pub use killswitch::{
     Condition, ConditionField, ConditionValue, FilterDescriptor, KillSwitchMode,
     KillSwitchParseNote, MatchType, SublayerDescriptor, WfpAction, WfpLayer, WfpPlan, WfpPlanInput,
@@ -94,5 +109,9 @@ pub use resolve::{
 };
 pub use routes::{RoutePlan, derive_gateway_v4, derive_gateway_v6, subtract_v4, subtract_v6};
 pub use stack::{ParseNote, TunStack};
+pub use udp_flow::{
+    DequeueOutcome, EnqueueOutcome, NIC_DATAGRAM_CAP, UDP_FLOW_QUEUE_CAPACITY, UdpAddr,
+    UdpDatagram, UdpFlowKey, UdpFlowRegistry, UdpFlowStats,
+};
 #[cfg(windows)]
 pub use wfp_bridge::{filter_spec, plan_specs, sublayer_spec};

@@ -11,6 +11,12 @@ publish.workspace = true
 # user-space RIPS stack (C.3+) join on the same locked graph. No new
 # upstream node in this slice: thiserror is an existing workspace pin.
 thiserror = "2"
+# C.7c: the forwarder consumes the RIPS packet grammar (IPv4/IPv6/UDP
+# parsers, address classification, checksum helpers) for frame
+# classification, filtering and loopback reflection. Workspace path
+# pin; the dependency is acyclic (aeris-rips depends only on thiserror)
+# and adds NO new graph node.
+aeris-rips = { version = "=0.1.0", path = "../aeris-rips" }
 # C.7b: the device-GUID derivation (deterministic adapter identity from
 # the device name). BLAKE3 is an EXISTING locked graph node (the
 # aeris-shadowsocks2022 pin, license approved per DEPENDENCY-POLICY);

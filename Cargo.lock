@@ -304,6 +304,7 @@ dependencies = [
 name = "aeris-tun"
 version = "0.1.0"
 dependencies = [
+ "aeris-rips",
  "aeris-wfp",
  "aeris-wintun",
  "blake3",
