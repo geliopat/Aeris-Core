@@ -286,11 +286,18 @@ impl Transport {
                     } else {
                         SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0u16))
                     };
+                    // J (D-54): обе `?`-ветки ниже защитные — bind
+                    // wildcard-адреса (UNSPECIFIED, порт 0) и UDP-connect
+                    // на валидный unicast OS-ошибок не отбрасывают;
+                    // ошибки прокидываются через io(), но детерминированно
+                    // недостижимы.
                     let socket = UdpSocket::bind(wildcard).await?;
                     socket.connect(address).await?;
                     Ok::<_, std::io::Error>(socket)
                 },
             )
+            // J (D-54): ветка ошибки io() — защитная (внутренние отказы
+            // bind/connect выше недостижимы).
             .await?;
         // Fail closed, as in `connect_tcp` (same J-class race-window double
         // check; the biased-select cancelled branch is the primary path).

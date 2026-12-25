@@ -329,3 +329,36 @@ async fn stop_interrupts_receive_and_waiting_capacity() {
         Err(Error::Cancelled)
     ));
 }
+
+// =====================================================================
+// D-54 батч 3 срез 1: детерминированные OS-ошибки сокета — региональные
+// ветки маппинга io()-обёртки Control.
+// =====================================================================
+
+#[tokio::test]
+async fn connect_to_refused_port_maps_io_error() {
+    // 127.0.0.1:1 (tcpmux) не слушает ни один процесс — OS отбрасывает
+    // connect немедленно (WSAECONNREFUSED/ECONNREFUSED), без таймаута;
+    // ошибка проходит через `Error::Io`-маппинг обёртки io().
+    let transport = Transport::new(settings()).expect("transport");
+    let refused = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+    match transport.connect_tcp(refused).await {
+        Err(Error::Io(Operation::Connect, _)) => {}
+        Ok(_) => panic!("expected refused connect to fail"),
+        Err(other) => panic!("unexpected error: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn bind_udp_on_unassigned_address_maps_io_error() {
+    // 192.0.2.0/24 — TEST-NET-1 (RFC 5737): документальный диапазон,
+    // не назначаемый интерфейсам; bind отбрасывается OS немедленно
+    // (WSAEADDRNOTAVAIL/EADDRNOTAVAIL) — ветка ошибки Bind в io().
+    let transport = Transport::new(settings()).expect("transport");
+    let test_net = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 0));
+    match transport.bind_udp(test_net).await {
+        Err(Error::Io(Operation::Bind, _)) => {}
+        Ok(_) => panic!("expected bind on unassigned address to fail"),
+        Err(other) => panic!("unexpected error: {other}"),
+    }
+}
