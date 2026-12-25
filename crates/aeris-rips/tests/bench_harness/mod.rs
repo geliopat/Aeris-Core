@@ -10,17 +10,20 @@
 //! (std + `black_box` only; the criterion/divan harnesses are absent
 //! from the workspace by the DEPENDENCY-POLICY).
 //!
-//! # The two CC axes (C.6a design finding, journal 25.12)
+//! # The two CC axes (C.6a design finding, journal 25.12; updated
+//! C.7a)
 //!
-//! The C.4c engine ships with the Xray `tcp_lightweight` parity window
-//! model ([`aeris_rips::xmit::TxControl`]); the pluggable controllers
-//! of C.4b ([`aeris_rips::congestion`]: Cubic/Bbr/Bbr3) are NOT wired
-//! into the engine yet (the selection field is the C.7 product
-//! integration). The harness therefore measures two axes:
+//! Since C.7a the pluggable controllers of C.4b ([`aeris_rips::
+//! congestion`]: Cubic/Bbr/Bbr3) ARE wired into the engine: the
+//! selected algorithm owns the congestion window (the engine's
+//! `EngineConfig::with_congestion` selects it, the default is Cubic).
+//! The harness therefore measures two axes:
 //!
 //! 1. **ENGINE axis** ([`driver`]): the delivered engine pipeline end
 //!    to end (wire bytes in, wire bytes out, scripted peer verifying
-//!    the payload pattern).
+//!    the payload pattern) with the workload's selected controller -
+//!    the run records the engine's own `cc_name` so the report
+//!    cannot drift away from the selection.
 //! 2. **CC axis** ([`cc_axis`]): the pure controllers driven by
 //!    identical deterministic event scripts (virtual clock injection,
 //!    D-54), directly comparable with the Go-side controller runs.

@@ -129,6 +129,9 @@ direction = send
     let result = driver::run(&w, false).expect("smoke run");
     assert!(result.established);
     assert!(result.mismatches.is_empty(), "{:?}", result.mismatches);
+    // C.7a honest ENGINE axis: the workload picked cubic, the engine
+    // reports cubic.
+    assert_eq!(result.cc_name, w.cc.as_str());
     assert_eq!(result.bytes_delivered, 400);
     // mss >= the engine's minimum send MSS: one segment per chunk.
     assert_eq!(result.data_segments_out, 4);
@@ -158,6 +161,9 @@ direction = send
     let result = driver::run(&w, false).expect("multi run");
     assert!(result.established);
     assert!(result.mismatches.is_empty(), "{:?}", result.mismatches);
+    // C.7a honest ENGINE axis: the workload picked bbr, the engine
+    // reports bbr.
+    assert_eq!(result.cc_name, w.cc.as_str());
     assert_eq!(result.bytes_delivered, payload);
     // Lower bound: every segment carries at most MSS bytes, so 200
     // segments is the floor. The engine may ALSO emit sub-MSS
@@ -237,6 +243,9 @@ fn measured_rips_bench() {
         while runs.len() < MAX_ITERS && (runs.len() < MIN_ITERS || cumulative_ns < TIMEBOX_NS) {
             let result =
                 driver::run(w, true).unwrap_or_else(|err| panic!("{}: run: {err}", w.name));
+            // C.7a honest ENGINE axis: no report line may drift away
+            // from the selection.
+            assert_eq!(result.cc_name, w.cc.as_str(), "{}: cc drift", w.name);
             assert!(
                 result.mismatches.is_empty(),
                 "{}: peer mismatches: {:?}",

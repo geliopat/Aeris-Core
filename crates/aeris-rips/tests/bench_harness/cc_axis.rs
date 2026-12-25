@@ -1,12 +1,13 @@
-//! The CC axis driver (C.6a design finding: two axes).
+//! The CC axis driver (C.6a design finding: two axes; updated C.7a).
 //!
-//! The C.4c engine ships the Xray `tcp_lightweight` parity window
-//! model; the pluggable controllers of C.4b ([`aeris_rips::
-//! congestion`]) are not wired into the engine yet (the selection
-//! field is the C.7 product integration). This axis therefore drives
-//! the PURE controllers with identical deterministic event scripts -
-//! the same scripts the Go-side harness runs against the mipstack/
-//! gvisor controllers (C.6b) - and reports:
+//! Since C.7a the pluggable controllers of C.4b ([`aeris_rips::
+//! congestion`]) ARE wired into the engine (the selected algorithm
+//! owns the congestion window). This axis still drives the PURE
+//! controllers with identical deterministic event scripts - the
+//! same scripts the Go-side harness runs against the mipstack/
+//! gvisor controllers (C.6b) - so the controller arithmetic stays
+//! directly comparable across stacks, independent of the engine
+//! wiring. It reports:
 //!
 //! - the per-event processing cost (virtual-clock events, wall-sampled
 //!   by the caller through the same pattern as the engine axis);

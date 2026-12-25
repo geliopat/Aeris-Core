@@ -19,11 +19,14 @@
 //!
 //! - [`crate::state::arrive`] decides the state transition and the owed
 //!   actions; the engine applies them (it owns the mutable counters).
-//! - [`crate::xmit::TxControl`] owns the congestion window, the SACK
-//!   scoreboard, the recovery bookkeeping and the Karn anchor; the
-//!   engine feeds it every acknowledgement (including duplicates, so
-//!   the duplicate-ACK count feeds fast retransmit) and slices the wire
-//!   bytes from the [`crate::xmit::SndQueue`] for its retransmits.
+//! - [`crate::xmit::TxControl`] owns the SACK scoreboard, the recovery
+//!   bookkeeping and the Karn anchor, and routes the window events to
+//!   the selected [`crate::congestion`] controller (C.7a: the chosen
+//!   algorithm - `{cubic, bbr, bbr3}` via [`EngineConfig::
+//!   with_congestion`], default Cubic - owns the congestion window);
+//!   the engine feeds it every acknowledgement (including duplicates,
+//!   so the duplicate-ACK count feeds fast retransmit) and slices the
+//!   wire bytes from the [`crate::xmit::SndQueue`] for its retransmits.
 //! - [`crate::rcv::RcvQueue`] owns the receive edge (RCV.NXT is its
 //!   [`crate::rcv::RcvQueue::rcv_nxt`], the single source of truth the
 //!   snapshot reads), the delivery queue, the hold shelf and the data-
@@ -95,6 +98,7 @@
 //!   machine has no transition for the FIN of a connection that never
 //!   synchronized); see [`Engine::close`].
 
+use crate::congestion::{CongestionAlgorithm, CongestionConfig};
 use crate::error::RipsError;
 use crate::keepalive::{KeepAlive, KeepAliveAction, KeepAliveConfig};
 use crate::rcv::{Drain, RcvQueue, RcvSegment};
@@ -130,7 +134,10 @@ pub struct EngineConfig {
     /// The receive window in bytes (advertised to the peer).
     pub recv_window: u32,
     /// The send-side stack window ceiling (the [`crate::xmit::TxControl`]
-    /// `stack_window`: the congestion window never grows past it).
+    /// `stack_window`). It bounds the send through the peer/stack side of
+    /// the space rule; since C.7a the controller's own congestion window
+    /// grows to the RFC 7323 wire limit independently (the stack window
+    /// still caps what actually goes out).
     pub stack_window: u32,
     /// Our initial sequence number (ISS).
     pub iss: Value,
@@ -138,6 +145,14 @@ pub struct EngineConfig {
     pub sack: bool,
     /// The keepalive schedule, or `None` to disable probing.
     pub keepalive: Option<KeepAliveConfig>,
+    /// The selected congestion-control algorithm (C.7a; owner decision
+    /// 25.12: `{cubic, bbr, bbr3}`, default cubic - PARITY §8). Set with
+    /// [`EngineConfig::with_congestion`].
+    pub congestion: CongestionAlgorithm,
+    /// The congestion config derived (and validated) from `mss`; feeds
+    /// the controller construction in [`Engine::dial`]. Private: an
+    /// internal detail of the wiring.
+    cc_config: CongestionConfig,
 }
 
 impl EngineConfig {
@@ -166,6 +181,11 @@ impl EngineConfig {
                 reason: "engine stack_window must be >= 1",
             });
         }
+        // C.7a: the congestion config validates the MSS domain (the
+        // RFC 7323 wire limit and the initial window that must fit it);
+        // fail closed HERE so the engine never carries an unusable
+        // controller config into construction.
+        let cc_config = CongestionConfig::new(mss)?;
         Ok(Self {
             mss,
             recv_window,
@@ -173,7 +193,19 @@ impl EngineConfig {
             iss,
             sack,
             keepalive,
+            congestion: CongestionAlgorithm::default(),
+            cc_config,
         })
+    }
+
+    /// Select the congestion-control algorithm (C.7a). The default is
+    /// [`CongestionAlgorithm::Cubic`] (the owner-approved set
+    /// `{cubic, bbr, bbr3}`, PARITY §8). The algorithm is a closed enum,
+    /// so this needs no validation; the controller is built at dial.
+    #[must_use]
+    pub fn with_congestion(mut self, algorithm: CongestionAlgorithm) -> Self {
+        self.congestion = algorithm;
+        self
     }
 }
 
@@ -290,7 +322,9 @@ impl Engine {
     fn new_inner(cfg: EngineConfig, state: TcpState, passive_open: bool) -> Self {
         let mut rcv = RcvQueue::new(cfg.recv_window);
         rcv.set_peer_sack(cfg.sack);
-        let tx = TxControl::new(cfg.stack_window);
+        // C.7a: the selected algorithm owns the congestion window from
+        // birth (the config was validated in `EngineConfig::try_new`).
+        let tx = TxControl::new(cfg.stack_window, cfg.congestion, cfg.cc_config);
         Self {
             cfg,
             state,
@@ -335,6 +369,14 @@ impl Engine {
     #[must_use]
     pub fn error(&self) -> Option<EngineError> {
         self.err
+    }
+
+    /// The name of the congestion-control algorithm this connection
+    /// runs (C.7a; the honest ENGINE-axis attribution - the harness
+    /// reports it next to the selected workload's `cc`).
+    #[must_use]
+    pub fn cc_name(&self) -> &'static str {
+        self.tx.cc_name()
     }
 
     /// Bytes the caller wrote that have not left the stack yet: the
@@ -534,7 +576,7 @@ impl Engine {
             .max(crate::tcp::MIN_SEND_MSS as u32);
         self.tx.set_peer_sacks(self.peer_sacks);
         self.rcv.set_peer_sack(self.peer_sacks);
-        self.tx.synchronize(self.send_mss, seg.window);
+        self.tx.synchronize(seg.window);
         // The handshake RTT sample: the SYN-ACK answers the anchor
         // armed at dial (reference input 469-471 + `clocked` 631-641).
         // A retransmitted SYN cleared the anchor (xmit parity), and
@@ -566,6 +608,10 @@ impl Engine {
             mss: self.send_mss,
             payload_len: seg.payload.len() as u32,
             fin: seg.flags.contains(Flags::FIN),
+            // C.7a: nothing queued to send => the sender is
+            // application-limited this interval (the controller uses it
+            // for rate sampling / the BBR ProbeRTT drain decision).
+            app_limited: self.snd.queued_bytes() == 0,
             sack_blocks: seg.sack_blocks,
             rtt,
         };
@@ -649,6 +695,12 @@ impl Engine {
             if self.snd_una == start {
                 self.timer.on_idle_send();
             }
+            // C.7a: the FIRST transmission of new data feeds the
+            // controller's send hook (BBR delivery sampler / CUBIC idle
+            // epoch). `flight_before` is the network flight ahead of this
+            // segment; retransmissions ride `retransmit`, not here.
+            let flight_before = self.tx.flight(self.snd_una, start);
+            self.tx.on_data_sent(avail, flight_before, now_ns);
             self.emit(start, flags, &part, &[], None, now_ns);
             self.tx.note_sent(end, now_ns);
             self.snd_nxt = end;
@@ -1080,6 +1132,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn config_rejects_mss_outside_the_controller_domain() {
+        // C.7a fail-closed: the congestion config validates the MSS
+        // domain - one MSS past the RFC 7323 wire limit cannot feed a
+        // controller, and neither can an initial window that cannot
+        // fit the limit (D-35).
+        let err = EngineConfig::try_new(
+            crate::congestion::MAX_WINDOW + 1,
+            4096,
+            65_535,
+            v(ISS),
+            false,
+            None,
+        )
+        .expect_err("MSS past the wire limit");
+        assert!(matches!(err, RipsError::CongestionConfigInvalid { .. }));
+        let err = EngineConfig::try_new(
+            crate::congestion::MAX_WINDOW, // 10 * mss cannot fit the limit
+            4096,
+            65_535,
+            v(ISS),
+            false,
+            None,
+        )
+        .expect_err("initial window past the wire limit");
+        assert!(matches!(err, RipsError::CongestionConfigInvalid { .. }));
+    }
+
+    #[test]
+    fn with_congestion_selects_and_reports_every_algorithm() {
+        // C.7a: the default is Cubic (the owner-approved set,
+        // PARITY §8), and every approved algorithm builds through the
+        // engine and reports its own name (the honest ENGINE-axis
+        // attribution).
+        let eng = Engine::dial(config(1460, false, None), 0);
+        assert_eq!(eng.cc_name(), "cubic");
+        for (algorithm, name) in [
+            (CongestionAlgorithm::Cubic, "cubic"),
+            (CongestionAlgorithm::Bbr, "bbr"),
+            (CongestionAlgorithm::Bbr3, "bbr3"),
+        ] {
+            let eng = Engine::dial(config(1460, false, None).with_congestion(algorithm), 0);
+            assert_eq!(eng.cc_name(), name);
+        }
+    }
+
     // ==================== handshake ====================
 
     #[test]
@@ -1274,6 +1372,45 @@ mod tests {
         assert_eq!(out[0].payload.len(), 100);
         assert!(out[0].psh());
         assert_eq!(eng.queued(), 0);
+    }
+
+    #[test]
+    fn delivery_wires_every_approved_algorithm_end_to_end() {
+        // C.7a: the selected controller drives the real pipeline -
+        // flush feeds on_send, cumulative ACKs feed on_ack with the
+        // app-limited signal, and the delivery contract is identical
+        // for every approved algorithm (the dynamics differ, the
+        // delivery does not).
+        for algorithm in [
+            CongestionAlgorithm::Cubic,
+            CongestionAlgorithm::Bbr,
+            CongestionAlgorithm::Bbr3,
+        ] {
+            let mut eng = Engine::dial(config(100, false, None).with_congestion(algorithm), 0);
+            eng.take_outbox();
+            let syn_ack = InSegment {
+                seq: v(PEER_SEQ),
+                ack: v(ISS + 1),
+                flags: Flags::SYN | Flags::ACK,
+                window: 4096,
+                payload: &[],
+                sack_blocks: &[],
+                syn: Some(syn_opts(1460, false)),
+            };
+            eng.ingest(&syn_ack, 1_000_000);
+            eng.take_outbox();
+            eng.write(&[b'C'; 250], 2_000_000);
+            let out = eng.take_outbox();
+            // The initial window (ten segments) and the 4096-byte peer
+            // window admit all three segments at once.
+            assert_eq!(out.len(), 3, "{algorithm}");
+            assert_eq!(eng.queued(), 0, "{algorithm}");
+            // Everything acknowledged: the queue stays drained and the
+            // connection stays clean.
+            eng.ingest(&peer_ack(ISS + 251, 4096), 3_000_000);
+            assert_eq!(eng.queued(), 0, "{algorithm}");
+            assert_eq!(eng.error(), None, "{algorithm}");
+        }
     }
 
     // ==================== receive path ====================

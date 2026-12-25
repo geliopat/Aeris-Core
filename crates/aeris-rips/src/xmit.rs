@@ -10,11 +10,14 @@
 //! copied):
 //! - Xray `cb0b20e` (MPL-2.0) `proxy/tun/tcp_lightweight.go`: the
 //!   acknowledgement pipeline (`acknowledge` 534-626), the congestion
-//!   reaction (`congested` 671-676), the retransmission loops
-//!   (`resend` 722-744, `retransmit` 883-903), the send-space rule
-//!   (`space` 747-753), the flight accounting (`flight` 699-718), the
-//!   send queue (`sndQueue`/`release` 836-846, `queued` 907-924), and
-//!   the slow-start/congestion-avoidance growth rules (568-581).
+//!   reaction (`congested` 671-676 - its BOOKKEEPING half only; the
+//!   window half is delegated, see C.7a below), the retransmission
+//!   loops (`resend` 722-744, `retransmit` 883-903), the send-space
+//!   rule (`space` 747-753), the flight accounting (`flight` 699-718),
+//!   the send queue (`sndQueue`/`release` 836-846, `queued` 907-924),
+//!   and the slow-start/congestion-avoidance growth rules (568-581) -
+//!   which the reference keeps inline while C.7a delegates the whole
+//!   window dynamic to [`crate::congestion`].
 //! - mipstack `9a80a07` (MPL-2.0) `tcp.go`: the tail-loss-probe grammar
 //!   (`selectRetransmission` TLP branch 3060-3069,
 //!   `tailLossProbeDelay` 11317-11333, probe resolution 7880).
@@ -60,11 +63,23 @@
 //!   comparison anyway). The peer-SACK requirement (mipstack line
 //!   3060 first condition) IS kept: a tail probe is only scheduled
 //!   when the peer understands SACK.
+//! - The reference keeps the congestion window INLINE: its growth
+//!   rules (568-581) and `congested` halving (671-676). C.7a
+//!   delegates the whole window dynamic to the selected
+//!   [`crate::congestion`] controller (`{cubic, bbr, bbr3}`): this
+//!   module keeps the bookkeeping (recovery episode, scoreboard,
+//!   cursor, measurement, TLP) and feeds the controller the events
+//!   (`on_send` / `on_ack` / `on_loss` / `on_timeout`). The window
+//!   bound is the controller's; the peer/stack side of the space rule
+//!   is unchanged. Consequence: the controller may grow `cwnd` past
+//!   `stack_window` up to the RFC 7323 wire limit - the stack window
+//!   still caps what actually goes out.
 //! - The reference divides by `cwnd` unguarded in the congestion-
-//!   avoidance branch (unreachable there: `cwnd >= ssthresh >= 2*mss`
-//!   after any loss). We fail closed on a zero `cwnd` instead of
-//!   panicking.
-//! - `congested` also clears an armed tail-loss probe (mipstack clears
+//!   avoidance branch; the C.7a controllers fail closed on a zero
+//!   window instead of panicking (and `space` guards `flight >= cwnd`
+//!   before subtracting).
+//! - `begin_recovery` (the reference's `congested` bookkeeping half)
+//!   also clears an armed tail-loss probe (mipstack clears
 //!   `tailProbeActive` on every loss/recovery event, lines 8796/9998/
 //!   10031); the reference has no TLP at all.
 //!
@@ -75,6 +90,10 @@
 //! subtraction appears exactly where the reference computes uint32
 //! distances (`int32(a - b)` idiom).
 
+use crate::congestion::{
+    self, AckInfo, CongestionAlgorithm, CongestionConfig, CongestionControl, LossInfo, SendInfo,
+    TimeoutInfo,
+};
 use crate::rto::{RttEstimator, TCP_TICK_NS};
 use crate::sack::SackScoreboard;
 use crate::seqnum::{Size, Value};
@@ -251,6 +270,11 @@ pub struct AckInput<'a> {
     pub payload_len: u32,
     /// The segment carried FIN.
     pub fin: bool,
+    /// The sender was application-limited during this acknowledgement
+    /// interval (nothing queued to send). The engine derives this from
+    /// its send queue; the controller uses it for rate sampling and the
+    /// BBR ProbeRTT drain decision (C.7a wiring).
+    pub app_limited: bool,
     /// Parsed SACK blocks of the segment (empty when the peer does
     /// not negotiate SACK).
     pub sack_blocks: &'a [SackBlock],
@@ -314,20 +338,35 @@ pub struct TlpInput<'a> {
 /// Congestion and loss-recovery control for one connection's send side
 /// (Xray `tcpConn` send-half parity, clean-room).
 ///
-/// Ownership: the caller owns the sequence numbers ([`crate::state`])
-/// and the wire; this type owns the congestion window, the slow-start
-/// threshold, the SACK scoreboard ([`crate::sack::SackScoreboard`]),
+/// Ownership (slice C.7a): the caller owns the sequence numbers
+/// ([`crate::state`]) and the wire; this type owns the STACK
+/// bookkeeping - the SACK scoreboard ([`crate::sack::SackScoreboard`]),
 /// the recovery bookkeeping (`recover`/`lost`/`resent`), the
 /// duplicate-ACK count, the Karn measurement anchor, and the tail-loss
-/// probe state.
-#[derive(Debug)]
+/// probe state - and DELEGATES the congestion window itself to the
+/// selected [`CongestionControl`] algorithm (owner decision 25.12:
+/// `{cubic, bbr, bbr3}`, default cubic; PARITY §8). The window growth /
+/// shrink dynamics are therefore the algorithm's, not this type's; the
+/// Xray `tcp_lightweight` parity this module keeps is the acknowledgement
+/// pipeline, the flight/space accounting, the recovery and retransmission
+/// grammar, and the send queue (the documented divergence - the window
+/// algorithm - is recorded in PARITY at the C.7 reporting slice).
+///
+/// Delivery attribution is interval-level: `retrans_since_ack` counts the
+/// bytes re-sent since the last cumulative ACK advance so the controller
+/// sees `delivered_bytes = acked - retrans` (the [`AckInfo`] contract).
+/// Per-transmission packet-state cookies remain a refinement
+/// ([`crate::congestion`] module docs).
 pub struct TxControl {
     /// The stack's per-connection window ceiling (reference `window`:
     /// `tcpWindow` 256 KiB, or `tcpLargeWindow` 1 MiB with a
-    /// segmenting TUN).
+    /// segmenting TUN). Bounds the send via the peer/stack side of
+    /// [`TxControl::space`]; the controller's own window grows to the
+    /// RFC 7323 wire limit independently.
     stack_window: u32,
-    cwnd: u32,
-    ssthresh: u32,
+    /// The selected congestion-control algorithm; owns `cwnd`/`ssthresh`
+    /// and the pacing rate (C.7a wiring).
+    controller: Box<dyn CongestionControl>,
     scoreboard: SackScoreboard,
     recovering: bool,
     recover: Value,
@@ -350,18 +389,48 @@ pub struct TxControl {
     tlp_active: bool,
     /// The sequence end the armed probe targets.
     tlp_end: Value,
+    /// Bytes re-sent since the last cumulative ACK advance (interval
+    /// delivery attribution; see the type docs).
+    retrans_since_ack: u32,
+}
+
+impl std::fmt::Debug for TxControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Hand-rolled: the boxed `dyn CongestionControl` is not itself
+        // `Debug` (the trait does not require it); the algorithm name and
+        // live window stand in for it.
+        f.debug_struct("TxControl")
+            .field("stack_window", &self.stack_window)
+            .field("algorithm", &self.controller.name())
+            .field("cwnd", &self.controller.cwnd())
+            .field("ssthresh", &self.controller.ssthresh())
+            .field("recovering", &self.recovering)
+            .field("dup_acks", &self.dup_acks)
+            .field("snd_wnd", &self.snd_wnd)
+            .field("retrans_since_ack", &self.retrans_since_ack)
+            .finish()
+    }
 }
 
 impl TxControl {
-    /// Control for a connection inside a `stack_window` ceiling. The
-    /// slow-start threshold starts at the ceiling (reference line
-    /// 223); `cwnd` stays zero until [`TxControl::synchronize`].
+    /// Control for a connection inside a `stack_window` ceiling, driven
+    /// by the `algorithm` congestion controller under `cc_config`.
+    ///
+    /// The controller opens at its initial window (RFC 6928: ten
+    /// segments by default) and owns it from here on; [`TxControl::
+    /// synchronize`] adopts the peer window at establishment. Before
+    /// synchronization the send side is idle anyway: `snd_wnd` is zero,
+    /// so [`TxControl::space`] reports no room (and the engine only
+    /// flushes once established).
     #[must_use]
-    pub fn new(stack_window: u32) -> Self {
+    pub fn new(
+        stack_window: u32,
+        algorithm: CongestionAlgorithm,
+        cc_config: CongestionConfig,
+    ) -> Self {
         Self {
             stack_window,
-            cwnd: 0,
-            ssthresh: stack_window,
+            controller: congestion::create(algorithm, &cc_config),
             scoreboard: SackScoreboard::new(),
             recovering: false,
             recover: Value::from_raw(0),
@@ -375,6 +444,7 @@ impl TxControl {
             head_at_ns: None,
             tlp_active: false,
             tlp_end: Value::from_raw(0),
+            retrans_since_ack: 0,
         }
     }
 
@@ -384,31 +454,48 @@ impl TxControl {
         self.peer_sacks = peer_sacks;
     }
 
-    /// The SYN exchange completed with the peer's `mss` and advertised
-    /// window: open the initial congestion window (reference
-    /// `synchronize` line 259: `tcpStart * mss`) and adopt the peer
-    /// window (reference line 240: `sndWnd = syn.window`). The engine
-    /// calls this once at establishment - the handshake segment never
-    /// rides [`TxControl::on_ack`] (reference input 453-478), so this
-    /// is the only path the peer window takes into the send side.
+    /// The SYN exchange completed with the peer's advertised window:
+    /// adopt the peer window (reference `synchronize` line 240:
+    /// `sndWnd = syn.window`). The engine calls this once at
+    /// establishment - the handshake segment never rides
+    /// [`TxControl::on_ack`] (reference input 453-478), so this is the
+    /// only path the peer window takes into the send side.
     ///
-    /// Signature extended with slice C.4c-5 (the window parameter);
-    /// the reference folds both into the same synchronize call.
-    pub fn synchronize(&mut self, mss: u32, peer_window: u32) {
-        self.cwnd = TCP_START_SEGMENTS.saturating_mul(mss);
+    /// The congestion window is NOT set here: the controller already
+    /// opened at its initial window (C.7a), matching the reference's
+    /// `tcpStart * mss` start (ten segments, [`TCP_START_SEGMENTS`] =
+    /// [`CongestionConfig::DEFAULT_INITIAL_CWND_MSS`]). The `mss`
+    /// parameter the pre-C.7a signature carried is gone for the same
+    /// reason.
+    pub fn synchronize(&mut self, peer_window: u32) {
         self.snd_wnd = peer_window;
     }
 
-    /// The current congestion window in bytes.
+    /// The current congestion window in bytes (owned by the selected
+    /// controller, C.7a).
     #[must_use]
     pub fn cwnd(&self) -> u32 {
-        self.cwnd
+        self.controller.cwnd()
     }
 
-    /// The current slow-start threshold in bytes.
+    /// The current slow-start threshold in bytes (owned by the selected
+    /// controller, C.7a).
     #[must_use]
     pub fn ssthresh(&self) -> u32 {
-        self.ssthresh
+        self.controller.ssthresh()
+    }
+
+    /// The selected congestion-control algorithm's name (diagnostics;
+    /// the honest ENGINE-axis attribution of slice C.7a).
+    #[must_use]
+    pub fn cc_name(&self) -> &'static str {
+        self.controller.name()
+    }
+
+    /// The controller's state-machine phase name (diagnostics).
+    #[must_use]
+    pub fn cc_state(&self) -> &'static str {
+        self.controller.state_name()
     }
 
     /// True while recovery from a loss is in progress.
@@ -494,6 +581,19 @@ impl TxControl {
         }
     }
 
+    /// C.7a: the FIRST transmission of `bytes` new data at `now_ns`,
+    /// with `flight_before` bytes already on the wire. Feeds the
+    /// controller's send hook (the BBR delivery sampler / the CUBIC
+    /// idle-epoch bookkeeping). Retransmissions do NOT ride this path
+    /// (they are not first transmissions).
+    pub fn on_data_sent(&mut self, bytes: u32, flight_before: u32, now_ns: u64) {
+        self.controller.on_send(&SendInfo {
+            now_ns,
+            bytes,
+            flight_bytes: flight_before,
+        });
+    }
+
     /// Drops a pending measurement anchor without folding a sample
     /// (reference line 490/1003: a SYN retransmit clears `timedAt`).
     pub fn clear_measurement(&mut self) {
@@ -517,10 +617,13 @@ impl TxControl {
         let window = std::cmp::min(self.snd_wnd, self.stack_window);
         let sent = snd_una.size(snd_nxt).raw();
         let flight = self.flight(snd_una, snd_nxt);
-        if sent >= window || flight >= self.cwnd {
+        // C.7a: the congestion bound is the controller's window; the
+        // peer/stack side still applies `stack_window` on top of it.
+        let cwnd = self.cwnd();
+        if sent >= window || flight >= cwnd {
             return 0;
         }
-        std::cmp::min(window - sent, self.cwnd - flight)
+        std::cmp::min(window - sent, cwnd - flight)
     }
 
     /// Processes one acknowledgement (reference `acknowledge` 534-626,
@@ -531,9 +634,9 @@ impl TxControl {
     /// 2. a cumulative advance resets the duplicate count, releases
     ///    scoreboard blocks, clamps the resend cursor, folds a pending
     ///    Karn sample, moves recovery (exit at `recover`, extend `lost`
-    ///    short of it), and grows `cwnd` (slow start below `ssthresh`,
-    ///    congestion avoidance at or above it, neither while
-    ///    recovering in the avoidance branch);
+    ///    short of it), and feeds the selected controller, which grows
+    ///    `cwnd` per its algorithm (C.7a - the built-in slow-start /
+    ///    congestion-avoidance growth rules are the controller's now);
     /// 3. an exact-duplicate pure ACK with an unchanged window counts
     ///    toward fast retransmit (582-584);
     /// 4. SACK blocks land on the scoreboard, validated against the
@@ -581,30 +684,35 @@ impl TxControl {
                     self.head_at_ns = Some(input.now_ns);
                 }
             }
-            // Growth rules (reference 568-581). `sent` is the PRE-ack
-            // unacked span, exactly as the reference computes it.
-            if sent.raw() >= self.cwnd / 2 {
-                if self.cwnd < self.ssthresh {
-                    let mut grow = acked.raw();
-                    if recovering {
-                        // After a timeout one retransmitted segment can
-                        // acknowledge everything past it, which says
-                        // nothing about the path (reference 571-575).
-                        grow = std::cmp::min(grow, input.mss.saturating_mul(2));
-                    }
-                    self.cwnd = std::cmp::min(self.cwnd.saturating_add(grow), self.ssthresh);
-                } else if !self.recovering && self.cwnd > 0 {
-                    // One segment's worth per window that arrives
-                    // (reference 577-579); the zero-cwnd guard is the
-                    // documented fail-closed divergence.
-                    let inc = ((input.mss as u64).saturating_mul(u64::from(acked.raw()))
-                        / u64::from(self.cwnd))
-                    .max(1)
-                    .min(u64::from(u32::MAX));
-                    self.cwnd =
-                        std::cmp::min(self.cwnd.saturating_add(inc as u32), self.stack_window);
-                }
-            }
+            // C.7a: the controller owns the window. Feed it this ACK
+            // and let the selected algorithm grow `cwnd` (CUBIC slow
+            // start / congestion avoidance, BBR delivery-rate model, ...).
+            // The pre-C.7a built-in growth rules (reference 568-581) are
+            // GONE - the window dynamics are the algorithm's now.
+            //
+            // Delivery attribution is interval-level: `delivered` is the
+            // newly acknowledged volume minus what was re-sent since the
+            // last cumulative advance (the [`AckInfo`] contract wants
+            // non-retransmission bytes). Per-transmission cookies remain
+            // a refinement (crate::congestion module docs).
+            let delivered = acked.raw().saturating_sub(self.retrans_since_ack);
+            let flight_now = self.flight(cur_una, input.snd_nxt);
+            self.controller.on_ack(&AckInfo {
+                now_ns: input.now_ns,
+                ack_seq: input.ack.raw(),
+                send_next: input.snd_nxt.raw(),
+                acked_bytes: acked.raw(),
+                delivered_bytes: delivered,
+                flight_bytes: flight_now,
+                lost_bytes: 0,
+                rtt_ns: out.measurement_ns,
+                srtt_ns: input.rtt.srtt_ns(),
+                in_recovery: recovering,
+                app_limited: input.app_limited,
+            });
+            // The retransmits issued BELOW (resend / head-of-line) land
+            // on the NEXT interval's attribution.
+            self.retrans_since_ack = 0;
             if self.tlp_active && !input.ack.less_than(self.tlp_end) {
                 self.tlp_active = false;
                 out.tlp_cleared = true;
@@ -636,15 +744,24 @@ impl TxControl {
         }
         // Fast retransmit (reference 596-601): the peer says it has
         // something past `snd.una`, or says the same thing three times
-        // when it cannot say what it has.
+        // when it cannot say what it has. C.7a: the recovery
+        // bookkeeping stays here; the WINDOW reaction is the
+        // controller's `on_loss` (each algorithm shrinks its own way -
+        // CUBIC multiplicative decrease, BBR packet conservation).
         let cur_span = cur_una.size(input.snd_nxt);
         if !self.recovering
             && !cur_span.is_zero()
             && (!self.scoreboard.is_empty() || (!self.peer_sacks && self.dup_acks >= 3))
         {
-            self.congested(cur_una, input.snd_nxt, input.mss);
+            self.begin_recovery(cur_una, input.snd_nxt);
             let reach = std::cmp::min(input.mss, cur_span.raw());
             self.lost = cur_una.add(Size::from_raw(reach));
+            let flight_now = self.flight(cur_una, input.snd_nxt);
+            self.controller.on_loss(&LossInfo {
+                now_ns: input.now_ns,
+                lost_bytes: reach,
+                flight_bytes: flight_now,
+            });
             out.fast_retransmit = true;
         }
         if self.recovering {
@@ -669,6 +786,9 @@ impl TxControl {
                         let reach = std::cmp::min(start.size(end).raw(), input.mss);
                         let send_end = start.add(Size::from_raw(reach));
                         out.retransmits.push((start, send_end));
+                        // C.7a: interval delivery attribution - this
+                        // re-send counts against the next ACK interval.
+                        self.retrans_since_ack = self.retrans_since_ack.saturating_add(reach);
                         // Documented divergence: advance the cursor so
                         // the resend below does not repeat the head.
                         if self.resent.less_than(send_end) {
@@ -686,10 +806,13 @@ impl TxControl {
     }
 
     /// The timer said the head is lost (reference `tick` established
-    /// branch 1004-1013): re-run the congestion reaction, keep the
-    /// existing threshold when recovery was already in progress,
-    /// collapse `cwnd` to one MSS, treat everything as lost, and
-    /// resend from the head.
+    /// branch 1004-1013): begin recovery, treat everything as lost,
+    /// and resend from the head. C.7a: the WINDOW reaction is the
+    /// controller's `on_timeout` - all three approved algorithms reset
+    /// `cwnd` to one MSS there (RFC 6298/Linux parity) and manage their
+    /// own threshold, so the pre-C.7a built-in "collapse to one MSS /
+    /// keep the threshold when already recovering" specifics are the
+    /// controller's concern now.
     #[must_use]
     pub fn on_timeout_loss(
         &mut self,
@@ -698,16 +821,10 @@ impl TxControl {
         mss: u32,
         now_ns: u64,
     ) -> Vec<(Value, Value)> {
-        let saved_ssthresh = self.ssthresh;
-        let recovering = self.recovering;
-        self.congested(snd_una, snd_nxt, mss);
-        if recovering {
-            // The loss was seen already: the threshold stays where the
-            // first loss put it (reference 1006-1011).
-            self.ssthresh = saved_ssthresh;
-        }
-        self.cwnd = mss;
+        self.begin_recovery(snd_una, snd_nxt);
         self.lost = snd_nxt;
+        // RTO: the controller resets its window (one MSS) and threshold.
+        self.controller.on_timeout(&TimeoutInfo { now_ns });
         let mut out = AckOutcome::default();
         self.resend(snd_una, snd_nxt, mss, now_ns, &mut out);
         out.retransmits
@@ -743,19 +860,19 @@ impl TxControl {
         })
     }
 
-    /// The congestion reaction (reference `congested` 671-676): the
-    /// threshold takes half of what the path was given (never below
-    /// two MSS), `cwnd` collapses onto it, recovery starts at the
-    /// current tail, the resend cursor restarts at `snd.una`, and the
-    /// pending measurement and head-of-line clock clear (Karn; the
-    /// reference clears `timedAt`/`headAt` at line 675). The armed
-    /// tail-loss probe clears too (mipstack loss-event parity).
-    fn congested(&mut self, snd_una: Value, snd_nxt: Value, mss: u32) {
-        let span = snd_una.size(snd_nxt).raw();
-        let half = std::cmp::min(self.cwnd, span) / 2;
-        let floor = mss.saturating_mul(2);
-        self.ssthresh = std::cmp::max(half, floor);
-        self.cwnd = self.ssthresh;
+    /// Begin a loss-recovery episode (reference `congested` 671-676,
+    /// the bookkeeping half): recovery starts at the current tail, the
+    /// resend cursor restarts at `snd.una`, and the pending measurement
+    /// and head-of-line clock clear (Karn; the reference clears
+    /// `timedAt`/`headAt` at line 675). The armed tail-loss probe clears
+    /// too (mipstack loss-event parity).
+    ///
+    /// C.7a: the window half of the old `congested` (threshold halving +
+    /// `cwnd` collapse) is GONE - the controller owns the window and
+    /// reacts through `on_loss`/`on_timeout` at the call sites, so the
+    /// reduction is the algorithm's (CUBIC multiplicative decrease, BBR
+    /// packet conservation, ...), not a fixed halving.
+    fn begin_recovery(&mut self, snd_una: Value, snd_nxt: Value) {
         self.recovering = true;
         self.recover = snd_nxt;
         self.resent = snd_una;
@@ -783,6 +900,9 @@ impl TxControl {
             // Fail-closed: no progress is possible with a zero MSS.
             return;
         }
+        // C.7a: the congestion bound is the controller's window (stable
+        // across this resend - no events fire inside the loop).
+        let cwnd = self.cwnd();
         loop {
             let (start, mut end) = self.scoreboard.first_hole(self.resent, self.lost);
             if !start.less_than(end) {
@@ -791,10 +911,10 @@ impl TxControl {
             let mut room = mss;
             if start.raw() != snd_una.raw() {
                 let flight = self.flight(snd_una, snd_nxt);
-                if flight.saturating_add(room) > self.cwnd {
+                if flight.saturating_add(room) > cwnd {
                     return;
                 }
-                room = self.cwnd - flight;
+                room = cwnd - flight;
             }
             let span = start.size(end).raw();
             end = start.add(Size::from_raw(std::cmp::min(span, room)));
@@ -803,6 +923,9 @@ impl TxControl {
                 out.head_reset_stall = true;
             }
             out.retransmits.push((start, end));
+            // C.7a: interval delivery attribution - this re-send counts
+            // against the next ACK interval's delivered volume.
+            self.retrans_since_ack = self.retrans_since_ack.saturating_add(start.size(end).raw());
             self.resent = end;
         }
     }
@@ -999,17 +1122,40 @@ mod tests {
 
     // ── TxControl: setup and basics ───────────────────────────────
 
+    /// TxControl under the Cubic controller and `mss`. The controller
+    /// opens at the RFC 6928 initial window, so `cwnd` starts at
+    /// `10 * mss` (C.7a: the controller owns the window).
+    fn tx(window: u32, mss: u32) -> TxControl {
+        TxControl::new(
+            window,
+            CongestionAlgorithm::Cubic,
+            CongestionConfig::new(mss).expect("test mss is in the config domain"),
+        )
+    }
+
+    /// TxControl under an explicit algorithm (the C.7a delegation tests).
+    fn tx_alg(window: u32, mss: u32, algorithm: CongestionAlgorithm) -> TxControl {
+        TxControl::new(
+            window,
+            algorithm,
+            CongestionConfig::new(mss).expect("test mss is in the config domain"),
+        )
+    }
+
     fn established(mss: u32, window: u32) -> TxControl {
-        let mut tx = TxControl::new(window);
-        tx.synchronize(mss, window);
+        let mut tx = tx(window, mss);
+        tx.synchronize(window);
         tx
     }
 
     #[test]
-    fn new_starts_with_window_threshold_and_zero_cwnd() {
-        let tx = TxControl::new(65_536);
-        assert_eq!(tx.ssthresh(), 65_536);
-        assert_eq!(tx.cwnd(), 0);
+    fn new_starts_at_the_controller_window_with_idle_bookkeeping() {
+        // C.7a: the controller owns the window from birth - Cubic opens
+        // at ten segments (10 * mss) with the wire-limit threshold.
+        let tx = tx(65_536, 1000);
+        assert_eq!(tx.cwnd(), 10_000);
+        assert_eq!(tx.ssthresh(), crate::congestion::MAX_WINDOW);
+        assert_eq!(tx.cc_name(), "cubic");
         assert!(!tx.recovering());
         assert_eq!(tx.dup_acks(), 0);
         assert!(!tx.measurement_armed());
@@ -1017,21 +1163,41 @@ mod tests {
     }
 
     #[test]
-    fn synchronize_opens_ten_segments_and_adopts_the_peer_window() {
+    fn synchronize_adopts_the_peer_window_and_keeps_the_controller_window() {
         let tx = established(1448, 65_536);
+        // The controller opened at ten segments; synchronize does not
+        // touch it (C.7a) - it only adopts the peer window.
         assert_eq!(tx.cwnd(), 14_480);
-        // The handshake window rides the same synchronize call
-        // (reference line 240: sndWnd = syn.window).
         assert_eq!(tx.snd_wnd(), 65_536);
     }
 
     #[test]
-    fn synchronize_saturates_on_huge_mss() {
-        let mut tx = TxControl::new(u32::MAX);
-        tx.synchronize(u32::MAX, 0);
-        // 10 * u32::MAX saturates instead of wrapping.
-        assert_eq!(tx.cwnd(), u32::MAX);
-        assert_eq!(tx.snd_wnd(), 0);
+    fn cc_name_and_state_reflect_every_approved_algorithm() {
+        // C.7a: the selection is real - each approved algorithm builds
+        // and reports its own name/phase (the honest ENGINE-axis label).
+        for (algorithm, name) in [
+            (CongestionAlgorithm::Cubic, "cubic"),
+            (CongestionAlgorithm::Bbr, "bbr"),
+            (CongestionAlgorithm::Bbr3, "bbr3"),
+        ] {
+            let tx = tx_alg(65_536, 1460, algorithm);
+            assert_eq!(tx.cc_name(), name);
+            assert!(!tx.cc_state().is_empty());
+            // The initial window is the RFC 6928 default for all three.
+            assert_eq!(tx.cwnd(), 14_600);
+        }
+    }
+
+    #[test]
+    fn debug_reports_the_algorithm_and_the_live_window() {
+        // The hand-rolled Debug stands in for the boxed controller
+        // (the trait does not require Debug): the algorithm name and
+        // the live window appear in the rendering.
+        let tx = tx_alg(65_536, 1000, CongestionAlgorithm::Bbr3);
+        let rendered = format!("{tx:?}");
+        assert!(rendered.contains("TxControl"));
+        assert!(rendered.contains("bbr3"));
+        assert!(rendered.contains("10000"));
     }
 
     fn rtt_sampled(srtt_ns: u64) -> RttEstimator {
@@ -1057,6 +1223,9 @@ mod tests {
             mss,
             payload_len: 0,
             fin: false,
+            // Bookkeeping tests drive the window through explicit ACK
+            // scripts; the app-limited signal stays off (C.7a).
+            app_limited: false,
             sack_blocks: &[],
             rtt,
         }
@@ -1163,7 +1332,9 @@ mod tests {
         // The measurement spanned 1000 -> 6000.
         assert_eq!(out.measurement_ns, Some(5000));
         assert!(!tx.measurement_armed());
-        // sent (1000) < cwnd/2 (5000): no growth.
+        // sent < cwnd/2 was the OLD growth gate; C.7a: the controller
+        // sees flight 0 against cwnd 10000 - app-limited, so Cubic
+        // leaves the window alone.
         assert_eq!(tx.cwnd(), 10_000);
         assert_eq!(tx.snd_wnd(), 5000);
     }
@@ -1284,155 +1455,93 @@ mod tests {
         assert!(!tx.recovering());
     }
 
-    // ── Growth rules ──────────────────────────────────────────────
+    // ── Controller delegation (C.7a) ──────────────────────────────
+    //
+    // The pre-C.7a built-in window dynamics (slow-start / congestion-
+    // avoidance growth, the `congested` halving) are GONE: the selected
+    // controller owns the window, and its own dynamics are covered in
+    // `crate::congestion` (the C.4b unit tests + the CC bench axis).
+    // These tests verify the WIRING - that TxControl feeds the events
+    // and the controller's window is what TxControl reports and bounds
+    // its sends by.
 
-    #[test]
-    fn slow_start_grows_by_acked_capped_at_ssthresh() {
-        let mut tx = TxControl::new(65_536);
-        tx.cwnd = 1000;
-        tx.ssthresh = 5000;
-        let r = RttEstimator::new();
-        let una = Value::from_raw(100);
-        // sent = 1000 >= cwnd/2 = 500; acked = 500.
-        tx.on_ack(&ack_input(
-            100,
-            Value::from_raw(600),
-            una,
-            Value::from_raw(1100),
-            100,
-            &r,
-        ));
-        assert_eq!(tx.cwnd(), 1500);
-        // A big ack caps at ssthresh: sent 4500 >= 750, acked 3500,
-        // cwnd 1500 + 3500 = 5000 exactly at the threshold.
-        tx.on_ack(&ack_input(
-            200,
-            Value::from_raw(5000),
-            Value::from_raw(1500),
-            Value::from_raw(6000),
-            100,
-            &r,
-        ));
-        assert_eq!(tx.cwnd(), 5000);
+    /// A clean-channel ACK script: `segments` cumulative ACKs of one MSS
+    /// each against a DEEP flight (20 segments), on the injected virtual
+    /// clock (D-54 deterministic). The deep flight keeps the ACKs
+    /// WINDOW-LIMITED (Cubic grows only when the sender fills the pipe:
+    /// flight within one MSS of cwnd), and the missing RTT samples keep
+    /// HyStart++ out of CSS mode.
+    fn clean_ack_script(tx: &mut TxControl, mss: u32, segments: u32, r: &RttEstimator) {
+        let base = Value::from_raw(1000);
+        let nxt = base.add(Size::from_raw(20 * mss));
+        let mut ack = base;
+        let mut now = 100u64;
+        for _ in 0..segments {
+            let next_ack = ack.add(Size::from_raw(mss));
+            tx.on_ack(&ack_input(now, next_ack, ack, nxt, mss, r));
+            ack = next_ack;
+            now += 100;
+        }
     }
 
     #[test]
-    fn slow_start_during_recovery_caps_growth_at_two_mss() {
-        let mut tx = TxControl::new(65_536);
-        tx.cwnd = 1000;
-        tx.ssthresh = 5000;
-        tx.recovering = true;
-        tx.recover = Value::from_raw(9000);
+    fn clean_channel_acks_grow_the_cubic_window_through_tx_control() {
+        // TxControl feeds each cumulative ACK to the controller; Cubic
+        // slow-starts, so the window grows past its initial value on a
+        // clean channel.
+        let mut tx = established(1000, 100_000);
+        let r = rtt_sampled(10_000_000);
+        let initial = tx.cwnd();
+        clean_ack_script(&mut tx, 1000, 10, &r);
+        assert!(
+            tx.cwnd() > initial,
+            "the controller must grow on a clean channel"
+        );
+        assert!(tx.cwnd() <= crate::congestion::MAX_WINDOW);
+    }
+
+    #[test]
+    fn every_algorithm_survives_a_clean_script_within_the_wire_limit() {
+        // Delegation sanity: each approved algorithm processes the same
+        // ACK script through TxControl; the window stays within the RFC
+        // 7323 limit and nothing panics (fail-closed, D-35). The growth
+        // SHAPE differs per algorithm (BBR is rate-driven), so only the
+        // bounds are asserted here - the dynamics live in congestion/.
+        for algorithm in [
+            CongestionAlgorithm::Cubic,
+            CongestionAlgorithm::Bbr,
+            CongestionAlgorithm::Bbr3,
+        ] {
+            let mut tx = tx_alg(100_000, 1000, algorithm);
+            tx.synchronize(100_000);
+            let r = rtt_sampled(10_000_000);
+            clean_ack_script(&mut tx, 1000, 10, &r);
+            assert!(tx.cwnd() <= crate::congestion::MAX_WINDOW);
+            assert!(tx.cwnd() >= 1000, "the window stays positive");
+        }
+    }
+
+    #[test]
+    fn loss_reaction_is_the_controllers_not_a_fixed_halving() {
+        // C.7a: a fast retransmit routes through `on_loss`, so the
+        // window reduction is the algorithm's (CUBIC multiplicative
+        // decrease), NOT the old fixed "half the flight" rule. Cubic at
+        // the initial window reduces by its beta, landing above the
+        // pre-C.7a halving floor for this script.
+        let mut tx = established(1000, 65_536);
         let r = RttEstimator::new();
-        let una = Value::from_raw(100);
-        // sent = 5900 >= 500; acked = 5000; recovering: grow caps at
-        // 2 * mss = 200.
-        tx.on_ack(&ack_input(
-            100,
-            Value::from_raw(5100),
-            una,
-            Value::from_raw(6000),
-            100,
-            &r,
-        ));
-        assert_eq!(tx.cwnd(), 1200);
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(1000 + 3 * 1000);
+        // Three duplicate ACKs fire fast retransmit.
+        for now in [200u64, 300, 400, 500] {
+            tx.on_ack(&ack_input(now, una, una, nxt, 1000, &r));
+        }
         assert!(tx.recovering());
-    }
-
-    #[test]
-    fn congestion_avoidance_grows_one_segment_per_window() {
-        let mut tx = TxControl::new(65_536);
-        tx.cwnd = 5000;
-        tx.ssthresh = 5000;
-        let r = RttEstimator::new();
-        let una = Value::from_raw(100);
-        // sent = 5000 >= 2500; acked = 100; inc = max(100*100/5000, 1)
-        // = 2.
-        tx.on_ack(&ack_input(
-            100,
-            Value::from_raw(200),
-            una,
-            Value::from_raw(5100),
-            100,
-            &r,
-        ));
-        assert_eq!(tx.cwnd(), 5002);
-    }
-
-    #[test]
-    fn congestion_avoidance_growth_caps_at_stack_window() {
-        let mut tx = TxControl::new(5001);
-        tx.cwnd = 5000;
-        tx.ssthresh = 5000;
-        let r = RttEstimator::new();
-        let una = Value::from_raw(100);
-        tx.on_ack(&ack_input(
-            100,
-            Value::from_raw(200),
-            una,
-            Value::from_raw(5100),
-            100,
-            &r,
-        ));
-        assert_eq!(tx.cwnd(), 5001);
-    }
-
-    #[test]
-    fn no_growth_during_recovery_in_avoidance_branch() {
-        let mut tx = TxControl::new(65_536);
-        tx.cwnd = 5000;
-        tx.ssthresh = 5000;
-        tx.recovering = true;
-        tx.recover = Value::from_raw(9000);
-        let r = RttEstimator::new();
-        let una = Value::from_raw(100);
-        tx.on_ack(&ack_input(
-            100,
-            Value::from_raw(200),
-            una,
-            Value::from_raw(5100),
-            100,
-            &r,
-        ));
-        assert_eq!(tx.cwnd(), 5000);
-    }
-
-    #[test]
-    fn growth_requires_half_window_sent() {
-        let mut tx = TxControl::new(65_536);
-        tx.cwnd = 1000;
-        tx.ssthresh = 5000;
-        let r = RttEstimator::new();
-        let una = Value::from_raw(100);
-        // sent = 100 < cwnd/2 = 500: no growth even with a big ack.
-        tx.on_ack(&ack_input(
-            100,
-            Value::from_raw(200),
-            una,
-            Value::from_raw(200),
-            100,
-            &r,
-        ));
-        assert_eq!(tx.cwnd(), 1000);
-    }
-
-    #[test]
-    fn zero_cwnd_never_divides_in_avoidance() {
-        // Degenerate: cwnd == ssthresh == 0 must not panic.
-        let mut tx = TxControl::new(0);
-        tx.cwnd = 0;
-        tx.ssthresh = 0;
-        let r = RttEstimator::new();
-        let una = Value::from_raw(100);
-        tx.on_ack(&ack_input(
-            100,
-            Value::from_raw(200),
-            una,
-            Value::from_raw(200),
-            100,
-            &r,
-        ));
-        assert_eq!(tx.cwnd(), 0);
+        // Cubic reduced the window (beta * initial), not a fixed halving
+        // of the flight: the exact value is the controller's, the
+        // invariant is that it moved down from the initial window.
+        assert!(tx.cwnd() < 10_000, "on_loss must reduce the window");
+        assert!(tx.cwnd() >= 2000, "the reduction keeps a sane floor");
     }
 
     // ── Fast retransmit ───────────────────────────────────────────
@@ -1451,9 +1560,10 @@ mod tests {
                 assert_eq!(tx.dup_acks(), u32::try_from(i).unwrap());
             }
         }
-        // Congestion reaction: span 4344, half = 2172, floor = 2896.
-        assert_eq!(tx.ssthresh(), 2896);
-        assert_eq!(tx.cwnd(), 2896);
+        // C.7a: the controller owns the reaction - Cubic takes
+        // beta * window (14480 * 7/10 = 10136, floor 2 MSS = 2896).
+        assert_eq!(tx.ssthresh(), 10_136);
+        assert_eq!(tx.cwnd(), 10_136);
         assert!(tx.recovering());
         // lost = una + min(mss, span) = 1000 + 1448 = 2448.
         assert_eq!(tx.lost().raw(), 2448);
@@ -1503,22 +1613,28 @@ mod tests {
         inp.sack_blocks = &blocks;
         let out = tx.on_ack(&inp);
         assert!(out.fast_retransmit);
-        // congested: ssthresh = max(min(14480, 4344)/2, 2896) = 2896.
-        assert_eq!(tx.ssthresh(), 2896);
+        // C.7a: the controller owns the reaction - Cubic takes
+        // beta * window (14480 * 7/10 = 10136, floor 2 MSS = 2896).
+        assert_eq!(tx.ssthresh(), 10_136);
         // lost = una + min(mss, span) = 2448.
         assert_eq!(tx.lost().raw(), 2448);
         // Resend: first hole [1000, 1500) (the block caps it); the
         // head goes out (room = mss). The next hole [2000, 2448)
-        // starts past the head: flight_size = 4344 - 500 (block) -
-        // 448 (cursor 1500 -> lost 2448) = 3396 (the block start
-        // equals the cursor, so no cursor-span deduction). 3396 +
-        // 1448 > 2896: the window is full, resend stops.
-        assert_eq!(out.retransmits.len(), 1);
+        // starts past the head: at the decision point (cursor 1500)
+        // flight_size = 4344 - 500 (block) - 448 (block end -> lost)
+        // = 3396; 3396 + 1448 <= 10136, so the C.7a controller window
+        // leaves room and the tail hole goes out too (the pre-C.7a
+        // halving floor 2896 had stopped the loop here). Afterwards
+        // the cursor sits AT lost, so the cursor-span and lost
+        // deductions vanish: flight = 4344 - 500 (block) = 3844.
         assert_eq!(
-            out.retransmits[0],
-            (Value::from_raw(1000), Value::from_raw(1500))
+            out.retransmits,
+            vec![
+                (Value::from_raw(1000), Value::from_raw(1500)),
+                (Value::from_raw(2000), Value::from_raw(2448)),
+            ]
         );
-        assert_eq!(tx.flight(una, nxt), 3396);
+        assert_eq!(tx.flight(una, nxt), 3844);
     }
 
     #[test]
@@ -1602,8 +1718,9 @@ mod tests {
 
     #[test]
     fn hol_retransmits_head_and_advances_the_cursor() {
+        // mss 500 => the controller opens at 5000; the resend loop
+        // below needs room for 1800 bytes past the block, which fits.
         let mut tx = established(500, 65_536);
-        tx.cwnd = 10_000;
         // Recovery state: head hole [1000, 1200) bounded by a block,
         // lost at 3000, cursor at 1000, head clock at t=0.
         tx.recovering = true;
@@ -1639,7 +1756,6 @@ mod tests {
     #[test]
     fn hol_waits_for_the_rtt_threshold() {
         let mut tx = established(500, 65_536);
-        tx.cwnd = 10_000;
         tx.recovering = true;
         tx.recover = Value::from_raw(10_000);
         tx.lost = Value::from_raw(3000);
@@ -1654,7 +1770,8 @@ mod tests {
         let out = tx.on_ack(&ack_input(400_000_000, una, una, nxt, 500, &r));
         // No HoL range: the resend loop emits the head hole [1000,
         // 1200) (re-anchoring the clock) and then [1400, 3000) past
-        // the block (flight 2200 leaves room under cwnd 10000).
+        // the block (flight 2000 leaves room under the controller
+        // window 5000).
         assert_eq!(
             out.retransmits,
             vec![
@@ -1668,7 +1785,6 @@ mod tests {
     #[test]
     fn hol_needs_a_sample_and_a_head_clock() {
         let mut tx = established(500, 65_536);
-        tx.cwnd = 10_000;
         tx.recovering = true;
         tx.recover = Value::from_raw(10_000);
         tx.lost = Value::from_raw(3000);
@@ -1698,29 +1814,30 @@ mod tests {
     #[test]
     fn timeout_loss_collapses_cwnd_and_resends_head() {
         let mut tx = established(500, 65_536);
-        // cwnd 2500 after synchronize... override to a clean setup.
-        tx.cwnd = 10_000;
-        tx.ssthresh = 10_000;
+        // C.7a: the controller owns the timeout reaction - Cubic takes
+        // beta * window as the new threshold (5000 * 7/10 = 3500, floor
+        // 2 MSS = 1000) and resets cwnd to one MSS (RFC 6298 parity).
         let una = Value::from_raw(1000);
         let nxt = Value::from_raw(3000); // span 2000
         let ranges = tx.on_timeout_loss(una, nxt, 500, 100);
-        // First loss: ssthresh = max(min(10000, 2000)/2, 1000) = 1000.
-        assert_eq!(tx.ssthresh(), 1000);
+        assert_eq!(tx.ssthresh(), 3500);
         // cwnd collapses to one MSS; everything past una is lost.
         assert_eq!(tx.cwnd(), 500);
         assert_eq!(tx.lost().raw(), 3000);
         assert!(tx.recovering());
         // Resend: head [1000, 1500) goes out (room = mss); the next
-        // hole starts at 1500 != una: flight = 2000 - 500 (resent
-        // span) = 1500; 1500 + 500 > 500: the window is full.
+        // hole starts at 1500 != una: flight = 2000 - (3000-1500) =
+        // 500; 500 + 500 > 500: the window is full.
         assert_eq!(ranges, vec![(Value::from_raw(1000), Value::from_raw(1500))]);
     }
 
     #[test]
-    fn timeout_loss_keeps_the_threshold_when_recovering() {
-        let mut tx = TxControl::new(65_536);
-        tx.cwnd = 2000;
-        tx.ssthresh = 800;
+    fn timeout_during_recovery_resets_through_the_controller() {
+        // C.7a: the pre-C.7a "keep the threshold when already
+        // recovering" specificity is gone - the controller owns the
+        // threshold and resets its window on EVERY timeout, recovery
+        // state or not (RFC 6298 parity).
+        let mut tx = established(500, 65_536);
         tx.recovering = true;
         tx.recover = Value::from_raw(5000);
         let una = Value::from_raw(1000);
@@ -1731,9 +1848,8 @@ mod tests {
             tx.on_timeout_loss(una, nxt, 500, 100),
             vec![(Value::from_raw(1000), Value::from_raw(1500))]
         );
-        // congested computed max(min(2000, 2000)/2, 1000) = 1000, but
-        // recovery was already in progress: the old threshold stays.
-        assert_eq!(tx.ssthresh(), 800);
+        // The controller reset its window to one MSS even though the
+        // episode was already in progress.
         assert_eq!(tx.cwnd(), 500);
     }
 
@@ -1771,24 +1887,28 @@ mod tests {
 
     #[test]
     fn space_bounded_by_window_and_cwnd() {
-        let mut tx = established(1000, 10_000);
+        // mss 300 => the controller opens at 3000 (C.7a: the
+        // controller owns the window; the initial value is ten
+        // segments), and the resend/space bounds follow it.
+        let mut tx = established(300, 10_000);
         tx.snd_wnd = 8000;
-        tx.cwnd = 3000;
         let una = Value::from_raw(1000);
         let nxt = Value::from_raw(3000); // sent 2000, flight 2000
         // min(8000 - 2000, 3000 - 2000) = 1000.
         assert_eq!(tx.space(una, nxt), 1000);
-        // Flight fills the window.
-        tx.cwnd = 2000;
-        assert_eq!(tx.space(una, nxt), 0);
+        // Flight fills the congestion window (3000 == cwnd).
+        let full = Value::from_raw(4000);
+        assert_eq!(tx.space(una, full), 0);
         // Peer window exhausted.
-        tx.cwnd = 10_000;
         tx.snd_wnd = 1500;
         assert_eq!(tx.space(una, nxt), 0);
-        // Stack window caps the peer window.
-        tx.snd_wnd = 100_000;
-        // min(10000, 10000) - 2000 = 8000 vs cwnd-flight = 8000.
-        assert_eq!(tx.space(una, nxt), 8000);
+        // The stack window caps the peer window: with a huge peer
+        // window the stack ceiling binds while the controller window
+        // (10 * 1500 = 15000) stays above it.
+        let mut tx2 = established(1500, 10_000);
+        tx2.snd_wnd = 100_000;
+        // min(10000, 10000) - 2000 = 8000 vs cwnd-flight = 13000.
+        assert_eq!(tx2.space(una, nxt), 8000);
     }
 
     #[test]
@@ -2034,8 +2154,11 @@ mod tests {
 
     #[test]
     fn ack_clamps_the_resent_cursor() {
-        let mut tx = TxControl::new(65_536);
-        tx.cwnd = 10_000;
+        let mut tx = TxControl::new(
+            65_536,
+            CongestionAlgorithm::Cubic,
+            CongestionConfig::new(500).expect("test mss is in the config domain"),
+        );
         tx.resent = Value::from_raw(500);
         let r = RttEstimator::new();
         let una = Value::from_raw(1000);
@@ -2088,8 +2211,11 @@ mod tests {
 
     #[test]
     fn resent_clamp_only_moves_forward() {
-        let mut tx = TxControl::new(65_536);
-        tx.cwnd = 10_000;
+        let mut tx = TxControl::new(
+            65_536,
+            CongestionAlgorithm::Cubic,
+            CongestionConfig::new(500).expect("test mss is in the config domain"),
+        );
         // The cursor is AHEAD of the ack: the clamp leaves it.
         tx.resent = Value::from_raw(5000);
         let r = RttEstimator::new();
@@ -2129,7 +2255,6 @@ mod tests {
     #[test]
     fn hol_skips_when_the_hole_is_not_at_the_head() {
         let mut tx = established(500, 65_536);
-        tx.cwnd = 10_000;
         tx.recovering = true;
         tx.recover = Value::from_raw(10_000);
         tx.lost = Value::from_raw(3000);
@@ -2143,8 +2268,9 @@ mod tests {
         let una = Value::from_raw(1000);
         let nxt = Value::from_raw(5000);
         let out = tx.on_ack(&ack_input(400_000_000, una, una, nxt, 500, &r));
-        // No HoL range; the resend emits [1200, 3000) (flight 2000
-        // leaves room under cwnd 10000). The head clock is untouched.
+        // No HoL range; the resend emits [1200, 3000) (flight 1800
+        // leaves room under the controller window 5000). The head
+        // clock is untouched.
         assert_eq!(
             out.retransmits,
             vec![(Value::from_raw(1200), Value::from_raw(3000))]
@@ -2155,7 +2281,6 @@ mod tests {
     #[test]
     fn hol_does_not_roll_back_an_ahead_cursor() {
         let mut tx = established(500, 65_536);
-        tx.cwnd = 10_000;
         tx.recovering = true;
         tx.recover = Value::from_raw(10_000);
         tx.lost = Value::from_raw(3000);

@@ -160,6 +160,9 @@ impl std::error::Error for DriverError {}
 pub struct RunResult {
     /// The handshake completed.
     pub established: bool,
+    /// The congestion-control algorithm the engine ran (C.7a honest
+    /// ENGINE-axis attribution; equals the workload's `cc`).
+    pub cc_name: &'static str,
     /// Payload bytes the peer verified against the pattern.
     pub bytes_delivered: u64,
     /// Data segments emitted inside the measurement window.
@@ -188,10 +191,15 @@ pub fn run(workload: &Workload, measured: bool) -> Result<RunResult, DriverError
     let stack_window =
         u32::try_from(payload_len).expect("the workload guardrail bounds the payload below 2^32");
     let cfg = EngineConfig::try_new(workload.mss, RECV_WINDOW, stack_window, iss, false, None)
-        .expect("the workload domains satisfy the engine config");
+        .expect("the workload domains satisfy the engine config")
+        .with_congestion(workload.cc);
 
     let mut clock = Clock::new();
     let mut engine = Engine::dial(cfg, clock.now_ns);
+    // The honest ENGINE-axis attribution (C.7a): the engine runs the
+    // workload's selected controller; record its name so the report
+    // cannot drift away from the selection.
+    let cc_name = engine.cc_name();
     let mut peer = Peer::new(iss, workload.mss);
     let mut builder = DatagramBuilder::new();
     let mut events: u64 = 0;
@@ -289,6 +297,7 @@ pub fn run(workload: &Workload, measured: bool) -> Result<RunResult, DriverError
 
     Ok(RunResult {
         established: true,
+        cc_name,
         bytes_delivered: peer.acked_bytes,
         data_segments_out,
         events,

@@ -111,6 +111,8 @@ fn soak_engine_session_churn() {
     assert_eq!(first.bytes_delivered, expected_bytes);
     assert!(first.mismatches.is_empty(), "{:?}", first.mismatches);
     assert_eq!(first.final_state, TcpState::Closed);
+    // C.7a honest ENGINE axis: the engine ran the workload's pick.
+    assert_eq!(first.cc_name, workload.cc.as_str());
     for session in 1..CHURN_SESSIONS {
         let result = driver::run(&workload, false)
             .unwrap_or_else(|err| panic!("churn session {session} failed: {err}"));
