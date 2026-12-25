@@ -256,4 +256,33 @@ mod tests {
             Err(Error::Auth)
         ));
     }
+
+    #[test]
+    fn simple_open_rejects_u16_length_truncation() {
+        // Оркл simple_seal пишет длину как uint16: payload > 65535
+        // байт усёкся в поле длины; FNV при этом совпадает (хеш
+        // считается над теми же байтами), но объявленная длина ≠
+        // фактической → fail-closed (оркл Open: "mkcp: invalid
+        // auth"). В проде недостижимо (mss ≤ mtu ≤ 65535) —
+        // фиксируем поведение кодека на границе.
+        for plain_len in [65536usize, 65541] {
+            let plain = vec![0xa5u8; plain_len];
+            let sealed = simple_seal(&plain);
+            assert_eq!(sealed.len(), 6 + plain_len);
+            assert!(
+                matches!(simple_open(&sealed), Err(Error::Auth)),
+                "отказ для длины {plain_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonce12_size_gate() {
+        // Прямая проверка приватного гейта: публичные API типизированы
+        // на &[u8; 12], но хелпер отклоняет любой иной размер.
+        assert!(nonce12(&[0u8; 12]).is_ok());
+        assert!(matches!(nonce12(&[0u8; 11]), Err(Error::Auth)));
+        assert!(matches!(nonce12(&[0u8; 13]), Err(Error::Auth)));
+        assert!(matches!(nonce12(&[]), Err(Error::Auth)));
+    }
 }

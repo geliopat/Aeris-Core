@@ -113,3 +113,30 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn display_messages_carry_no_secret_material() {
+        // Display: путь поля / статический текст — seed никогда не
+        // попадает в сообщение (контракт модуля).
+        assert_eq!(
+            Error::InvalidConfig("mkcp-opts.tti").to_string(),
+            "mkcp config is invalid: mkcp-opts.tti"
+        );
+        assert_eq!(Error::Csprng.to_string(), "mkcp CSPRNG failure");
+        assert_eq!(
+            Error::Auth.to_string(),
+            "mkcp package authentication failed"
+        );
+    }
+
+    #[test]
+    fn error_trait_object() {
+        // Error: dyn-объект без паники (типизированные ошибки — AGENTS §4).
+        let boxed: Box<dyn std::error::Error> = Box::new(Error::InvalidConfig("mkcp-opts.mtu"));
+        assert_eq!(boxed.to_string(), "mkcp config is invalid: mkcp-opts.mtu");
+    }
+}

@@ -347,6 +347,9 @@ mod tests {
         let (seg, consumed) = Segment::parse(&buf).unwrap();
         assert_eq!(consumed, 16);
         match seg {
+            // D (D-54 б3): ветка паники мертва — cmd=99 гарантированно
+            // парсится как CmdOnly (оркл default-ветка); достижима
+            // только при поломке самого теста.
             Segment::CmdOnly(s) => assert_eq!(s.cmd, 99),
             _ => panic!("expected CmdOnly"),
         }
@@ -382,5 +385,80 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0], a);
         assert_eq!(parsed[1], b);
+    }
+
+    #[test]
+    fn accessors_conversation_command_option() {
+        // Оркл conversation()/command()/option() — все три формы.
+        let data = Segment::Data(DataSegment {
+            conv: 0x1234,
+            option: 2,
+            timestamp: 0,
+            number: 0,
+            sending_next: 0,
+            payload: vec![],
+        });
+        let ack = Segment::Ack(AckSegment {
+            conv: 0x0102,
+            option: OPTION_CLOSE,
+            receiving_window: 0,
+            receiving_next: 0,
+            timestamp: 0,
+            numbers: vec![],
+        });
+        let cmd = Segment::CmdOnly(CmdOnlySegment {
+            conv: 0x0304,
+            cmd: COMMAND_TERMINATE,
+            option: 0,
+            sending_next: 0,
+            receiving_next: 0,
+            peer_rto: 0,
+        });
+        assert_eq!(data.conversation(), 0x1234);
+        assert_eq!(data.command(), COMMAND_DATA);
+        assert_eq!(data.option(), 2);
+        assert_eq!(ack.conversation(), 0x0102);
+        assert_eq!(ack.command(), COMMAND_ACK);
+        assert_eq!(ack.option(), OPTION_CLOSE);
+        assert_eq!(cmd.conversation(), 0x0304);
+        assert_eq!(cmd.command(), COMMAND_TERMINATE);
+        assert_eq!(cmd.option(), 0);
+    }
+
+    #[test]
+    fn parse_truncated_exact_boundaries() {
+        // DATA: ровно 13 байт после общего заголовка (< 14) → None.
+        let mut buf = vec![0u8; 4 + 13];
+        buf[2] = COMMAND_DATA;
+        assert!(Segment::parse(&buf).is_none());
+        // DATA: ровно 14+0 — валидный сегмент с пустым payload.
+        let mut buf = vec![0u8; 4 + 14];
+        buf[2] = COMMAND_DATA;
+        let (seg, consumed) = Segment::parse(&buf).expect("14 байт хватает");
+        assert_eq!(consumed, 18);
+        assert!(matches!(seg, Segment::Data(ref s) if s.payload.is_empty()));
+        // ACK: ровно 12 байт после заголовка (< 13) → None.
+        let mut buf = vec![0u8; 4 + 12];
+        buf[2] = COMMAND_ACK;
+        assert!(Segment::parse(&buf).is_none());
+        // ACK: ровно 13 + count*4 — валиден (count=0).
+        let mut buf = vec![0u8; 4 + 13];
+        buf[2] = COMMAND_ACK;
+        let (seg, consumed) = Segment::parse(&buf).expect("13 байт хватает");
+        assert_eq!(consumed, 17);
+        assert!(matches!(seg, Segment::Ack(ref a) if a.numbers.is_empty()));
+        // ACK: count=1, нехватка одного числа → None.
+        let mut buf = vec![0u8; 4 + 13 + 3];
+        buf[2] = COMMAND_ACK;
+        buf[4 + 12] = 1;
+        assert!(Segment::parse(&buf).is_none());
+        // CmdOnly (любое неизвестное cmd): ровно 12 — валиден.
+        let mut buf = vec![0u8; 4 + 12];
+        buf[2] = 7;
+        let (seg, consumed) = Segment::parse(&buf).expect("12 байт хватает");
+        assert_eq!(consumed, 16);
+        assert!(matches!(seg, Segment::CmdOnly(_)));
+        // Пустой буфер → None (граница < 4).
+        assert!(Segment::parse(&[]).is_none());
     }
 }
