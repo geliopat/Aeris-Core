@@ -181,6 +181,9 @@ impl Address {
             }
             Self::Domain { name, port } => {
                 out[0] = scheme.fqdn_byte();
+                // J (D-54 б3 с2): ветка отказа try_from недостижима — encode()
+                // ВЫЗЫВАЕТ encoded_len()? ПЕРЕД печатью (тот же условию:
+                // name.len() > 255 уже вернул Err там).
                 out[1] = u8::try_from(name.len()).map_err(|_| {
                     Error::new(
                         ErrorKind::InvalidAddress,
@@ -449,5 +452,128 @@ mod tests {
             Address::domain("example.com", 80).unwrap().display(),
             "example.com:80"
         );
+        // IPv6 — скобочная нотация (паритет parse_host_port).
+        // 2001:0db8::1 = 20 01 0d b8 + 10 нулей + 01.
+        let v6 = Address::ipv6(
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            443,
+        );
+        assert_eq!(v6.display(), "[2001:db8::1]:443");
+    }
+
+    #[test]
+    fn encode_buffer_too_small_fails() {
+        // Граница: буфер меньше закодированной длины — ошибка, не паника.
+        let a = Address::ipv4([1, 2, 3, 4], 80);
+        let mut out = vec![0u8; 6]; // нужно 7.
+        assert!(a.encode(&mut out, FamilyScheme::Socksaddr).is_err());
+        let mut out = vec![0u8; 7]; // ровно — ок.
+        assert_eq!(a.encode(&mut out, FamilyScheme::Socksaddr).unwrap(), 7);
+        // IPv6-граница.
+        let v6 = Address::ipv6([0u8; 16], 1);
+        let mut out = vec![0u8; 18]; // нужно 19.
+        assert!(v6.encode(&mut out, FamilyScheme::Uot).is_err());
+    }
+
+    #[test]
+    fn encoded_len_domain_overflow_direct_construction() {
+        // Variant-конструирование обходит валидацию конструктора —
+        // encoded_len обязан отказательно отработать (защита от прямого
+        // конструирования, доку метода).
+        let big = Address::Domain {
+            name: vec![b'a'; 256],
+            port: 80,
+        };
+        assert!(big.encoded_len().is_err());
+        // J (D-54 б3 с2): ветка u8::try_from в encode() недостижима —
+        // encoded_len() уже отказал выше по тому же условию.
+        assert!(big.to_bytes(FamilyScheme::Socksaddr).is_err());
+    }
+
+    #[test]
+    fn domain_255_bytes_encodes_fits_u8() {
+        // Граница: ровно 255 — максимум u8-префикса.
+        let a = Address::domain(vec![b'z'; 255], 65535).unwrap();
+        assert_eq!(a.encoded_len().unwrap(), 1 + 1 + 255 + 2);
+        let bytes = a.to_bytes(FamilyScheme::Socksaddr).unwrap();
+        assert_eq!(bytes.len(), 259);
+        assert_eq!(bytes[1], 255);
+        assert_eq!(&bytes[257..], &[0xFF, 0xFF]);
+        let (decoded, n) = Address::decode(&bytes, FamilyScheme::Socksaddr).unwrap();
+        assert_eq!(n, 259);
+        assert_eq!(decoded, a);
+    }
+
+    #[test]
+    fn decode_ipv6_truncated_and_unknown_family_uot() {
+        // IPv6: тег верный, тела не хватает — Truncated.
+        assert!(Address::decode(&[0x04, 1, 2, 3], FamilyScheme::Socksaddr).is_err());
+        // Uot-семейство: свои теги (0x00/0x01/0x02); чужой байт — ошибка.
+        assert!(Address::decode(&[0x01, 0], FamilyScheme::Uot).is_err()); // 0x01 в Uot = IPv6, усечён
+        assert!(Address::decode(&[0x03], FamilyScheme::Uot).is_err()); // 0x03 — Socksaddr-тег, в Uot неизвестен
+        // FQDN в Uot: только тег без байта длины — Truncated.
+        assert!(Address::decode(&[0x02], FamilyScheme::Uot).is_err());
+    }
+
+    #[test]
+    fn decode_fqdn_zero_length_name() {
+        // Граница: длина 0 — валидный (хотя пустой и неконструируемый)
+        // wire-адрес: декодер обязан вернуть его без паники.
+        let bytes = [0x03u8, 0x00, 0x1F, 0x90]; // FQDN("") + порт 8080
+        let (addr, n) = Address::decode(&bytes, FamilyScheme::Socksaddr).unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(
+            addr,
+            Address::Domain {
+                name: vec![],
+                port: 8080
+            }
+        );
+        // J (D-54 б3 с2): конструктор такой адрес не создаёт (пустое имя
+        // — ошибка) — ветка декодера защитная.
+    }
+
+    #[test]
+    fn parse_host_port_ipv6_edge_cases() {
+        // Скобки есть, тело — не IPv6 — ошибка.
+        assert!(parse_host_port("[not-an-ip]:80").is_err());
+        // Пустые скобки.
+        assert!(parse_host_port("[]:80").is_err());
+        // IPv6 в скобках + порт 65535 — граница.
+        let v6 = parse_host_port("[::1]:65535").unwrap();
+        assert_eq!(v6.port(), 65535);
+        //IPv4-границы: 255.255.255.255 ок; 256-октет — домен (не IPv4).
+        assert!(parse_host_port("255.255.255.255:1").is_ok());
+        assert!(matches!(
+            parse_host_port("256.0.0.1:1").unwrap(),
+            Address::Domain { .. }
+        ));
+        // Нечисловой/дробный порт — ошибка (u16 parse строгий).
+        // (Ведущий '+' Rust принимает — это NOT ошибка, не тестируем.)
+        assert!(parse_host_port("example.com: 80").is_err());
+        assert!(parse_host_port("example.com:80x").is_err());
+        assert!(parse_host_port("example.com:8.0").is_err());
+    }
+
+    #[test]
+    fn port_accessor_all_families() {
+        assert_eq!(Address::ipv4([1, 2, 3, 4], 100).port(), 100);
+        assert_eq!(Address::ipv6([0u8; 16], 200).port(), 200);
+        assert_eq!(Address::domain("a", 300).unwrap().port(), 300);
+    }
+
+    #[test]
+    fn encode_exact_bytes_both_schemes() {
+        // Точная байтовая раскладка IPv6 в обеих схемах (кросс-сверка
+        // тегов 0x04/0x01 и порядка порт-BE-в-хвосте).
+        let octets = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let a = Address::ipv6(octets, 0x1234);
+        let socks = a.to_bytes(FamilyScheme::Socksaddr).unwrap();
+        assert_eq!(socks[0], 0x04);
+        assert_eq!(&socks[1..17], &octets[..]);
+        assert_eq!(&socks[17..], &[0x12, 0x34]);
+        let uot = a.to_bytes(FamilyScheme::Uot).unwrap();
+        assert_eq!(uot[0], 0x01);
+        assert_eq!(&uot[17..], &[0x12, 0x34]);
     }
 }

@@ -386,6 +386,10 @@ impl Session {
             }),
         );
         // Проверка смерти после регистрации (mihomo: select die).
+        // J (D-54 б3 с2): ветка достижима ТОЛЬКО гонкой параллельного
+        // shutdown — open_stream синхронен (нет точек ожидания), die не
+        // меняется между входной проверкой и регистрацией в
+        // однопоточном контексте; детерминированного триггера нет.
         if inner.is_closed() {
             inner.remove_stream(sid);
             return Err(Error::new(ErrorKind::Closed, "session closed"));
@@ -469,6 +473,10 @@ impl AnytlsStream {
         let mut off = 0;
         while off < buf.len() {
             let n = self.read(&mut buf[off..]).await?;
+            // J (D-54 б3 с2): ветка n==0 недостижима — read_exact зовёт
+            // read только для НЕпустого среза (off < buf.len()), а read()
+            // возвращает n >= 1 (пустой PSH-чанк проглатывается внутри
+            // read: pending пуст → следующий rx.recv()).
             if n == 0 {
                 return Err(Error::new(ErrorKind::Closed, "stream closed"));
             }
@@ -591,6 +599,10 @@ pub(crate) async fn writer_task<R: Rng + Send + 'static>(
         let cmd = tokio::select! {
             cmd = rx.recv() => match cmd {
                 Some(cmd) => cmd,
+                // J (D-54 б3 с2): ветка None недостижима — таск владеет
+                // Arc<SessionInner>, а SessionInner владеет write_tx:
+                // sender жив всё время жизни таска (закрытие сессии
+                // обработано веткой writer_wake ниже).
                 None => break, // канал закрыт — все senders дропнуты
             },
             _ = inner.writer_wake.notified() => break,
@@ -636,6 +648,10 @@ pub(crate) async fn writer_task<R: Rng + Send + 'static>(
                         sid,
                         data: chunk.to_vec(),
                     };
+                    // J (D-54 б3 с2): ветки отказа кодирования (и ниже —
+                    // блок encode_err) недостижимы: data.chunks(MAX_FRAME_
+                    // DATA_LEN) даёт чанки <= 0xFFFF = u16::MAX, а
+                    // Frame::encode отказывает ТОЛЬКО на длине > u16.
                     if let Err(e) = f.encode(&mut frame) {
                         encode_err = Some(e);
                         break;
@@ -940,5 +956,1381 @@ mod tests {
         assert!(ws.buffering());
         ws.set_buffering(false);
         assert!(!ws.buffering());
+    }
+
+    // -----------------------------------------------------------------------
+    // TLS-харнес-тесты (D-54 б3 с2): writer/recv-таски, диспетч, watcher.
+    //
+    // Конвенция: `scheme_no_padding()` (stop=0) — запись напрямую (кадр =
+    // TLS-запись), наблюдение детерминировано; дефолтная схема — для
+    // проверок padding-поведения. Скрипт сервер→клиент — через
+    // `ScriptedServer::script_tx` ПОСЛЕ регистрации стрима (иначе гонка
+    // «кадр раньше реестра»).
+    // -----------------------------------------------------------------------
+
+    use crate::tls_harness::{
+        client_config, client_connect, client_session, frame_bytes, server_config,
+        spawn_scripted_server, spawn_tls_server, wait_until,
+    };
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn scheme_no_padding() -> PaddingScheme {
+        PaddingScheme::parse(b"stop=0").expect("stop=0 валиден")
+    }
+
+    type ObsRx = tokio::sync::mpsc::UnboundedReceiver<(Command, u32, Vec<u8>)>;
+
+    async fn next_frame(obs_rx: &mut ObsRx) -> (Command, u32, Vec<u8>) {
+        tokio::time::timeout(TEST_TIMEOUT, obs_rx.recv())
+            .await
+            .expect("кадр от клиента вовремя")
+            .expect("серверный хендлер жив")
+    }
+
+    async fn next_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientEvent>) -> ClientEvent {
+        tokio::time::timeout(TEST_TIMEOUT, rx.recv())
+            .await
+            .expect("событие сессии вовремя")
+            .expect("канал событий жив")
+    }
+
+    /// Peer v2: отправить ServerSettings(v=2) и дождаться применения.
+    async fn set_peer_v2(scripted: &crate::tls_harness::ScriptedServer, inner: &Arc<SessionInner>) {
+        scripted
+            .script_tx
+            .send(frame_bytes(
+                Command::ServerSettings,
+                0,
+                &wire::encode_settings(&[("v", "2")]),
+            ))
+            .unwrap();
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                inner.peer_version.load(Ordering::Acquire) == 2
+            })
+            .await,
+            "peer_version стал 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn writer_control_and_data_frames_reach_server() {
+        // Паритет packet 1: SYN буферизуется (buffering=true), первый
+        // реальный writeConn сбрасывает буфер+данные как ОДИН пакет —
+        // сервер видит SYN, затем PSH (stop=0: запись напрямую).
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            5,
+            Duration::from_secs(5),
+        )
+        .await;
+        let stream = ls.session.open_stream().unwrap();
+        assert_eq!(stream.id(), 1);
+        // SYN буферизуется (packet 1); первый write сбрасывает буфер —
+        // сервер видит SYN, затем PSH.
+        stream.write(b"hello").await.unwrap();
+        let (cmd, sid, data) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Syn);
+        assert_eq!(sid, 1);
+        assert!(data.is_empty());
+        let (cmd, sid, data) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Push);
+        assert_eq!(sid, 1);
+        assert_eq!(data, b"hello");
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn writer_data_fragmentation_contiguous() {
+        // PSH > 0xFFFF: ВСЕ кадры одним writeConn (контiguousность —
+        // mihomo writeDataFrame): сервер видит 65535 + остаток.
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let stream = ls.session.open_stream().unwrap();
+        let payload = vec![0xA5u8; 70_000];
+        stream.write(&payload).await.unwrap();
+        // SYN (из буфера packet 1).
+        let (cmd, _, _) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Syn);
+        let (cmd, sid, d1) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Push);
+        assert_eq!(sid, 1);
+        assert_eq!(d1.len(), 0xFFFF);
+        let (cmd, sid, d2) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Push);
+        assert_eq!(sid, 1);
+        assert_eq!(d2.len(), 70_000 - 0xFFFF);
+        // Контiguousность: склейка = исходные данные.
+        let mut joined = d1;
+        joined.extend_from_slice(&d2);
+        assert_eq!(joined, payload);
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn writer_empty_data_noop() {
+        // mihomo writeDataFrame: len 0 → no-op (кадра нет).
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        inner.set_buffering(false).unwrap();
+        inner.write_data(1, Vec::new()).unwrap();
+        // Небольшой зазор: если бы no-op не сработал, кадр бы появился.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(matches!(
+            scripted.obs_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        // Реальные данные проходят.
+        inner.write_data(1, b"x".to_vec()).unwrap();
+        let (cmd, sid, data) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Push);
+        assert_eq!(sid, 1);
+        assert_eq!(data, b"x");
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn writer_control_encode_failure_shuts_down() {
+        // Fail-closed: контрольный кадр с данными > u16 не сериализуется —
+        // сессия закрывается (поток не портим).
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let mut ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        inner
+            .write_control(Command::Push, 1, vec![0u8; 70_000])
+            .unwrap();
+        assert!(
+            wait_until(TEST_TIMEOUT, || ls.writer.is_finished()).await,
+            "writer завершился после ошибки кодирования"
+        );
+        assert!(ls.session.is_closed());
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::SessionDied(1)
+        ));
+        // На проводе — ничего.
+        assert!(matches!(
+            scripted.obs_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        // J (D-54 б3 с2): ветка encode_err для DATA-чанков недостижима —
+        // `data.chunks(MAX_FRAME_DATA_LEN)` гарантирует длину чанка
+        // <= u16::MAX, Frame::encode для такого чанка не падает.
+        // J (D-54 б3 с2): ветка таймаута control-записи недостижима
+        // локально — контрольные данные <= u16 (кадр сериализуется),
+        // буфер любого TCP-сокета поглощает запись мгновенно.
+    }
+
+    #[tokio::test]
+    async fn session_dies_when_transport_fails() {
+        // Сервер рвёт соединение сразу после хендшейка: любая ошибка
+        // транспорта (чтение recv / запись writer) → shutdown сессии.
+        let server = spawn_tls_server(server_config(&[]), |_tls| async move {}).await;
+        let mut ls = client_session(&server, scheme_no_padding(), 3, Duration::from_secs(5)).await;
+        let stream = ls.session.open_stream().unwrap();
+        // Пишем до смерти сессии: после закрытия сервера запись
+        // рано или поздно падает (RST/EOF) — либо умрёт чтение.
+        for _ in 0..100 {
+            if ls.session.is_closed() {
+                break;
+            }
+            let _ = stream.write(b"probe").await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            wait_until(TEST_TIMEOUT, || ls.session.is_closed()).await,
+            "сессия мертва после обрыва транспорта"
+        );
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::SessionDied(3)
+        ));
+    }
+
+    #[tokio::test]
+    async fn recv_push_to_known_stream() {
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut stream = ls.session.open_stream().unwrap();
+        // Стрим зарегистрирован (open_stream вернулся) — шлём данные.
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, b"hello"))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hello");
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_push_unknown_sid_discarded() {
+        // mihomo: неизвестный sid → прочитать и отбросить; сессия жива.
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut stream = ls.session.open_stream().unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 999, b"ghost"))
+            .unwrap();
+        // Затем валидный кадр — доказывает, что поток не десинхронизирован.
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, b"ok"))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ok");
+        assert!(!ls.session.is_closed());
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_syn_from_server_closes_session() {
+        // Отклонение от mihomo (документировано): сервер НЕ инициирует
+        // стримы; входящий SYN — аномалия → fail-closed закрытие.
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let mut ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let _stream = ls.session.open_stream().unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Syn, 7, b""))
+            .unwrap();
+        assert!(
+            wait_until(TEST_TIMEOUT, || ls.session.is_closed()).await,
+            "SYN от сервера убил сессию"
+        );
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::SessionDied(1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn recv_synack_text_refuses_stream() {
+        // SYNACK с текстом = отказ открытия: стрим умирает с
+        // RemoteStreamError("remote: <текст>"), FIN серверу + пул-событие
+        // (mihomo closeWithError → streamClosed).
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let mut ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut stream = ls.session.open_stream().unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::SynAck, 1, b"denied"))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let err = stream.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RemoteStreamError);
+        assert_eq!(err.detail(), "stream open failed");
+        assert_eq!(err.context(), Some("remote: denied"));
+        // FIN серверу (после SYN из буфера packet 1).
+        let (cmd, _, _) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Syn);
+        let (cmd, sid, _) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Fin);
+        assert_eq!(sid, 1);
+        // Пул-событие (сессия жива — dieHook).
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::StreamClosed(1)
+        ));
+        assert!(!ls.session.is_closed());
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_synack_text_unknown_sid_noop() {
+        // SYNACK-отказ для неизвестного sid: take_stream → None; FIN/
+        // событий нет; сессия жива (защитная ветка).
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::SynAck, 999, b"ghost"))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!ls.session.is_closed());
+        assert!(matches!(
+            scripted.obs_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        ls.session.close();
+    }
+
+    // REAL-TIME (не start_paused): фича tokio "test-util" не подключена,
+    // а Cargo.toml менять запрещено (D-54 б3 с2); watcher-тесты ждут
+    // реальные 3s — приемлемо для юнит-набора.
+    #[tokio::test]
+    async fn synack_cancels_watcher() {
+        // Любой SYNACK снимает текущий watcher (mihomo): после
+        // подтверждения таймаут НЕ срабатывает.
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        set_peer_v2(&scripted, &inner).await;
+        let _s1 = ls.session.open_stream().unwrap(); // sid=1: без watcher
+        let _s2 = ls.session.open_stream().unwrap(); // sid=2: watcher
+        assert!(inner.syn_watcher.lock().unwrap().is_some());
+        // Подтверждение снимает watcher.
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::SynAck, 2, b""))
+            .unwrap();
+        assert!(
+            wait_until(TEST_TIMEOUT, || inner.syn_watcher.lock().unwrap().is_none()).await,
+            "watcher снят SYNACK"
+        );
+        // За 3+ секунды сессия обязана остаться живой.
+        tokio::time::sleep(SYN_WATCHER_TIMEOUT + Duration::from_millis(200)).await;
+        assert!(!ls.session.is_closed());
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn watcher_timeout_closes_session() {
+        // Таймаут SYN-watcher без SYNACK → Close сессии (mihomo
+        // DeadlineWatcher; таймаут = 3s).
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let mut ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            4,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        set_peer_v2(&scripted, &inner).await;
+        let _s1 = ls.session.open_stream().unwrap(); // sid=1: без watcher
+        let _s2 = ls.session.open_stream().unwrap(); // sid=2 → watcher
+        assert!(inner.syn_watcher.lock().unwrap().is_some());
+        tokio::time::sleep(SYN_WATCHER_TIMEOUT + Duration::from_millis(200)).await;
+        assert!(ls.session.is_closed(), "таймаут watcher закрыл сессию");
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::SessionDied(4)
+        ));
+        // Таски убиты (abort при shutdown).
+        assert!(wait_until(TEST_TIMEOUT, || ls.writer.is_finished()).await);
+        assert!(wait_until(TEST_TIMEOUT, || ls.recv.is_finished()).await);
+    }
+
+    #[tokio::test]
+    async fn new_open_stream_cancels_previous_watcher() {
+        // ОДИН слот watcher (mihomo synDone): новый OpenStream отменяет
+        // предыдущий; отмена подтверждается тем, что после отмены и
+        // подтверждения второго таймаут НЕ срабатывает.
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        set_peer_v2(&scripted, &inner).await;
+        let _s1 = ls.session.open_stream().unwrap(); // sid=1: без watcher
+        let _s2 = ls.session.open_stream().unwrap(); // watcher A (sid=2)
+        assert!(inner.syn_watcher.lock().unwrap().is_some());
+        // Копия хендла A до подмены слота (проверка abort).
+        let watcher_a = inner
+            .syn_watcher
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("watcher A поставлен выше");
+        let _s3 = ls.session.open_stream().unwrap(); // A отменён (abort); watcher B (sid=3)
+        assert!(
+            wait_until(TEST_TIMEOUT, || watcher_a.is_finished()).await,
+            "watcher A должен быть abort'нут новым OpenStream"
+        );
+        assert!(inner.syn_watcher.lock().unwrap().is_some()); // B на месте
+        // Подтверждаем sid=3 — снимается ТЕКУЩИЙ (B) слот.
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::SynAck, 3, b""))
+            .unwrap();
+        assert!(wait_until(TEST_TIMEOUT, || inner.syn_watcher.lock().unwrap().is_none()).await);
+        // Если A выжил бы — сессия умерла бы на 3-й секунде.
+        tokio::time::sleep(SYN_WATCHER_TIMEOUT + Duration::from_millis(200)).await;
+        assert!(!ls.session.is_closed(), "отменённый watcher не сработал");
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn no_watcher_for_sid_one() {
+        // sid < 2 — watcher НЕ ставится (mihomo: sid>=2 && v>=2).
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        set_peer_v2(&scripted, &inner).await;
+        let _s1 = ls.session.open_stream().unwrap();
+        assert!(inner.syn_watcher.lock().unwrap().is_none());
+        tokio::time::sleep(SYN_WATCHER_TIMEOUT + Duration::from_millis(200)).await;
+        assert!(!ls.session.is_closed());
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn no_watcher_below_peer_v2() {
+        // peer_version < 2 — watcher НЕ ставится даже при sid>=2.
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        let _s2 = ls.session.open_stream().unwrap(); // без ServerSettings
+        assert_eq!(inner.peer_version.load(Ordering::Acquire), 0);
+        assert!(inner.syn_watcher.lock().unwrap().is_none());
+        tokio::time::sleep(SYN_WATCHER_TIMEOUT + Duration::from_millis(200)).await;
+        assert!(!ls.session.is_closed());
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_fin_closes_stream_not_session() {
+        // FIN закрывает СТРИМ, не сессию (mihomo closeLocally: без
+        // FIN-ответа; пул-событие — dieHook).
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let mut ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut stream = ls.session.open_stream().unwrap();
+        stream.write(b"data").await.unwrap();
+        // Дренаж SYN + PSH.
+        let _ = next_frame(&mut scripted.obs_rx).await;
+        let _ = next_frame(&mut scripted.obs_rx).await;
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Fin, 1, b""))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let err = stream.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.detail(), "stream closed by peer");
+        // Сессия жива; пул-событие.
+        assert!(!ls.session.is_closed());
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::StreamClosed(1)
+        ));
+        // FIN-ответа НЕТ (mihomo closeLocally).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(matches!(
+            scripted.obs_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_fin_unknown_sid_noop() {
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Fin, 999, b""))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!ls.session.is_closed());
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_waste_and_settings_discarded() {
+        // Waste/Settings (обе длины: >0 и 0) — прочитать и отбросить;
+        // поток остаётся синхронизированным.
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut stream = ls.session.open_stream().unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Waste, 0, b"junk-bytes"))
+            .unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Waste, 0, b""))
+            .unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Settings, 0, b"v=2"))
+            .unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Settings, 0, b""))
+            .unwrap();
+        // Валидный кадр после «мусора» — доказательство синхронности.
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, b"alive"))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"alive");
+        assert!(!ls.session.is_closed());
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_alert_text_closes_session() {
+        // cmdAlert с текстом: сессия закрывается (mihomo: сервер
+        // закрывает сессию после отправки).
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let mut ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut stream = ls.session.open_stream().unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Alert, 0, b"bad news"))
+            .unwrap();
+        assert!(
+            wait_until(TEST_TIMEOUT, || ls.session.is_closed()).await,
+            "Alert убил сессию"
+        );
+        // Стрим — локальная смерть (сессия закрыта).
+        let mut buf = [0u8; 16];
+        assert!(stream.read(&mut buf).await.is_err());
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::SessionDied(1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn recv_alert_empty_skipped() {
+        // mihomo: закрытие ТОЛЬКО при непустом тексте; пустой Alert —
+        // пропуск.
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut stream = ls.session.open_stream().unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Alert, 0, b""))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!ls.session.is_closed());
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, b"still-here"))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"still-here");
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_update_padding_scheme_valid_replaces() {
+        // Сервер обновляет схему: scheme_store заменяется (mihomo
+        // atomic.Pointer → async RwLock); снапшот writer берёт на каждый
+        // writeConn (Load-семантика).
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            PaddingScheme::default_scheme().unwrap(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        // Plan пакета 1 = фикс 20: PSH-кадр (заголовок 7 + 1 байт = 8) →
+        // чанк = кадр + waste(20-8-7 = РОВНО 5) — детерминированный
+        // признак НОВОЙ схемы (дефолт 100-400 дал бы waste 85-384).
+        let new_raw = b"stop=2\n0=5-5\n1=20-20".to_vec();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::UpdatePaddingScheme, 0, &new_raw))
+            .unwrap();
+        // Poll до применения (дедлайн — TEST_TIMEOUT).
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if inner.scheme_store.read().await.raw() == new_raw.as_slice() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "схема не применилась");
+        }
+        inner.set_buffering(false).unwrap();
+        inner.write_data(1, b"q".to_vec()).unwrap();
+        let (cmd, sid, data) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Push);
+        assert_eq!(sid, 1);
+        assert_eq!(data, b"q");
+        // Хвост чанка — waste-кадр длиной РОВНО 5 (план новой схемы).
+        let (cmd, sid, data) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Waste);
+        assert_eq!(sid, 0);
+        assert_eq!(data.len(), 5);
+        assert!(data.iter().all(|&b| b == 0));
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_update_padding_scheme_invalid_keeps_old() {
+        // Неуспешный парсинг — старая схема остаётся (mihomo: warn).
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            PaddingScheme::default_scheme().unwrap(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        let before = inner.scheme_store.read().await.raw().to_vec();
+        // "not-a-scheme" — строка без '=' → пустой map → ошибка парсинга.
+        scripted
+            .script_tx
+            .send(frame_bytes(
+                Command::UpdatePaddingScheme,
+                0,
+                b"not-a-scheme",
+            ))
+            .unwrap();
+        // Canary: валидное обновление сразу ПОСЛЕ — доказывает, что
+        // невалидный кадр уже обработан (порядок каналов).
+        let good_raw = b"stop=2\n0=4-4".to_vec();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::UpdatePaddingScheme, 0, &good_raw))
+            .unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if inner.scheme_store.read().await.raw() == good_raw.as_slice() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "canary-схема не применилась");
+        }
+        // Промежуточное состояние (дефолт) потеряно навсегда — но
+        // невалидный кадр НЕ сломал хранение: финал = canary.
+        assert_ne!(before, good_raw);
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_update_padding_scheme_empty_noop() {
+        // len=0 — пропуск (тело не читается, схема не меняется).
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            PaddingScheme::default_scheme().unwrap(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        let before = inner.scheme_store.read().await.raw().to_vec();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::UpdatePaddingScheme, 0, b""))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(inner.scheme_store.read().await.raw(), before.as_slice());
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_heart_request_answered() {
+        // HeartRequest → ответ HeartResponse тем же sid (mihomo; клиент
+        // heartbeat НЕ инициирует — только отвечает).
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        // Снять буферизацию, чтобы ответ ушёл напрямую.
+        inner.set_buffering(false).unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::HeartRequest, 0, b""))
+            .unwrap();
+        let (cmd, sid, _) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::HeartResponse);
+        assert_eq!(sid, 0);
+        // Входящий HeartResponse — no-op (активный keepalive не
+        // реализован в mihomo): сессия жива.
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::HeartResponse, 0, b""))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!ls.session.is_closed());
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_server_settings_sets_peer_version() {
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        set_peer_v2(&scripted, &inner).await;
+        // v=2 → watcher армается на sid=2 (sid=1 — без watcher).
+        let _s1 = ls.session.open_stream().unwrap();
+        let _s2 = ls.session.open_stream().unwrap();
+        assert!(inner.syn_watcher.lock().unwrap().is_some());
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_server_settings_bad_values_keeps_version() {
+        // mihomo: peerVersion = byte(v) при успешном Atoi; иначе —
+        // значение НЕ меняется.
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        // len=0 — пропуск.
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::ServerSettings, 0, b""))
+            .unwrap();
+        // v без числа.
+        scripted
+            .script_tx
+            .send(frame_bytes(
+                Command::ServerSettings,
+                0,
+                &wire::encode_settings(&[("v", "abc")]),
+            ))
+            .unwrap();
+        // Ключ отсутствует.
+        scripted
+            .script_tx
+            .send(frame_bytes(
+                Command::ServerSettings,
+                0,
+                &wire::encode_settings(&[("x", "1")]),
+            ))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(inner.peer_version.load(Ordering::Acquire), 0);
+        // Canary: валидное значение применяется; 300 & 0xFF = 44.
+        scripted
+            .script_tx
+            .send(frame_bytes(
+                Command::ServerSettings,
+                0,
+                &wire::encode_settings(&[("v", "300")]),
+            ))
+            .unwrap();
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                inner.peer_version.load(Ordering::Acquire) == 44
+            })
+            .await,
+            "byte(v) при v=300 → 44"
+        );
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_invalid_header_closes_session() {
+        // Неизвестная команда (11) — fail-closed закрытие сессии
+        // (отклонение от mihomo «игнор»: документировано в wire.rs).
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut bad = vec![11u8];
+        bad.extend_from_slice(&0u32.to_be_bytes());
+        bad.extend_from_slice(&0u16.to_be_bytes());
+        scripted.script_tx.send(bad).unwrap();
+        assert!(
+            wait_until(TEST_TIMEOUT, || ls.session.is_closed()).await,
+            "неизвестная команда убила сессию"
+        );
+    }
+
+    #[tokio::test]
+    async fn recv_truncated_payload_closes_session() {
+        // Заголовок обещает 100 байт, пир рвёт соединение на 3 —
+        // ошибка чтения → shutdown (EOF → Closed).
+        let server = spawn_tls_server(server_config(&[]), |mut tls| async move {
+            let mut hdr = [0u8; 7];
+            hdr[0] = Command::Push.as_u8();
+            hdr[5..].copy_from_slice(&100u16.to_be_bytes());
+            let _ = tls.write_all(&hdr).await;
+            let _ = tls.write_all(b"abc").await;
+            drop(tls); // закрытие → read_exact клиента падает.
+        })
+        .await;
+        let ls = client_session(&server, scheme_no_padding(), 1, Duration::from_secs(5)).await;
+        assert!(
+            wait_until(TEST_TIMEOUT, || ls.session.is_closed()).await,
+            "усечённый payload убил сессию"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_close_wakes_idle_tasks() {
+        // permit-wake: shutdown будит writer (rx.recv) и recv (чтение) —
+        // таски завершаются; SessionDied ровно один.
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let mut ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            2,
+            Duration::from_secs(5),
+        )
+        .await;
+        ls.session.close();
+        assert!(wait_until(TEST_TIMEOUT, || ls.writer.is_finished()).await);
+        assert!(wait_until(TEST_TIMEOUT, || ls.recv.is_finished()).await);
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::SessionDied(2)
+        ));
+        // Повторный close — идемпотентен: событий больше нет.
+        ls.session.close();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(matches!(
+            ls.events_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn open_stream_on_closed_session_errors() {
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        ls.session.close();
+        let err = ls.session.open_stream().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+    }
+
+    #[test]
+    fn open_stream_sid_exhaustion_fails_closed() {
+        // Переполнение sid-пространства: следующий после u32::MAX = 0
+        // (зарезервирован под контрольные кадры) → Exhausted вместо
+        // тихого переиспользования.
+        let (inner, _wrx, _erx) = test_inner(1);
+        inner.next_sid.store(0, Ordering::Relaxed);
+        let session = Session::new(Arc::clone(&inner));
+        let err = session.open_stream().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Exhausted);
+        // J (D-54 б3 с2): ветка «смерть после регистрации» (remove_stream
+        // + Err Closed) в open_stream — гонка spawn/shutdown, детерминированно
+        // недостижима в юнит-тесте.
+    }
+
+    #[tokio::test]
+    async fn writer_breaks_when_session_already_dead() {
+        // die до команды: writer просыпается, видит is_closed → выход
+        // (без записи).
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let inner = Arc::clone(&ls.session.inner);
+        inner.die.store(true, Ordering::Release);
+        // Команда в канал (senders жив — SessionInner владеет write_tx).
+        inner.write_data(1, b"x".to_vec()).unwrap();
+        assert!(
+            wait_until(TEST_TIMEOUT, || ls.writer.is_finished()).await,
+            "writer вышел по is_closed"
+        );
+        // На проводе — ничего.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(matches!(
+            scripted.obs_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_write_after_death_errors() {
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        // (a) Локальное закрытие стрима → запись ошибки.
+        let mut stream = ls.session.open_stream().unwrap();
+        stream.close().await.unwrap();
+        let err = stream.write(b"x").await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        // (b) Смерть сессии помечает ВСЕ стримы → запись ошибки.
+        let s2 = ls.session.open_stream().unwrap();
+        ls.session.close();
+        let err = s2.write(b"y").await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.detail(), "session closed");
+    }
+
+    #[tokio::test]
+    async fn stream_read_exact_glues_fragments() {
+        // read_exact склеивает фрагменты PSH; хвост меньшего read
+        // дренируется первым (порядок «данные прежде смерти»).
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut stream = ls.session.open_stream().unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, b"ab"))
+            .unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, b"cd"))
+            .unwrap();
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"abcd");
+        // Хвост: read с меньшим buf — сначала дренируется остаток чанка.
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, b"hello"))
+            .unwrap();
+        let mut small = [0u8; 2];
+        let n = stream.read(&mut small).await.unwrap();
+        assert_eq!(&small[..n], b"he");
+        let n = stream.read(&mut small).await.unwrap();
+        assert_eq!(&small[..n], b"ll");
+        let n = stream.read(&mut small).await.unwrap();
+        assert_eq!(&small[..n], b"o");
+        // J (D-54 б3 с2): ветка n==0 в read_exact недостижима — read
+        // возвращает Ok(n>=1) только при непустом хвосте, иначе Err.
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn stream_drop_sends_fin_and_pool_event() {
+        // Drop без явного close = закрытие (FIN по возможности;
+        // best-effort, все операции синхронны).
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let mut ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            6,
+            Duration::from_secs(5),
+        )
+        .await;
+        {
+            let stream = ls.session.open_stream().unwrap();
+            assert_eq!(stream.id(), 1);
+        } // drop здесь.
+        // SYN + FIN (буфер packet 1 сброшен FIN-записью).
+        let (cmd, _, _) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Syn);
+        let (cmd, sid, _) = next_frame(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Fin);
+        assert_eq!(sid, 1);
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::StreamClosed(6)
+        ));
+        assert!(!ls.session.is_closed());
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn stream_close_after_session_death_no_fin() {
+        // Сессия уже мертва: реестр drained; FIN НЕ шлётся; пул-событий
+        // нет (mihomo streamClosed: IsClosed → ErrClosedPipe).
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let mut ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut stream = ls.session.open_stream().unwrap();
+        ls.session.close();
+        // close стрима после смерти сессии — Ok, без побочных эффектов.
+        stream.close().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(matches!(
+            scripted.obs_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        // SessionDied уже был (один); StreamClosed — нет.
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::SessionDied(1)
+        ));
+        assert!(matches!(
+            ls.events_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_debug_format() {
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        let stream = ls.session.open_stream().unwrap();
+        let dbg = format!("{stream:?}");
+        assert!(dbg.contains("AnytlsStream"));
+        assert!(dbg.contains("sid: 1"));
+        assert!(dbg.contains("session_seq: 1"));
+        assert!(dbg.contains("closed: false"));
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn session_accessors_and_idle_since() {
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            42,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(ls.session.seq(), 42);
+        assert!(!ls.session.is_closed());
+        let t = Instant::now() - Duration::from_secs(5);
+        ls.session.set_idle_since(t);
+        assert_eq!(ls.session.idle_since(), t);
+        ls.session.close();
+        assert!(ls.session.is_closed());
+    }
+
+    #[test]
+    fn writer_channel_death_maps_to_closed() {
+        // Канал команд мёртв (writer не запущен, rx дропнут): ошибка =
+        // Closed (mihomo: ошибка записи → Close сессии).
+        let (inner, wrx, _erx) = test_inner(1);
+        drop(wrx);
+        let err = inner
+            .write_control(Command::Syn, 1, Vec::new())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.detail(), "session writer died");
+        assert!(inner.set_buffering(false).is_err());
+        assert!(inner.write_data(1, vec![1]).is_err());
+        // J (D-54 б3 с2): ветка None в rx.recv() writer_task'а
+        // производственно недостижима — единственный sender (write_tx)
+        // владеет SessionInner, а writer держит Arc<SessionInner>.
+    }
+
+    // -----------------------------------------------------------------------
+    // D-54 б3 с2 (построчная классификация): глубокие тесты достижимых
+    // веток из карты непокрытых строк.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn emit_stream_closed_after_shutdown_silent() {
+        // Событие «стрим закрыт» на МЁРТВОЙ сессии: dieHook видит
+        // закрытую сессию → пул-события НЕТ (mihomo: if !IsClosed).
+        let (inner, _wrx, mut erx) = test_inner(5);
+        inner.shutdown();
+        inner.emit_stream_closed();
+        // Единственное событие — SessionDied от shutdown; StreamClosed нет.
+        assert!(matches!(erx.try_recv(), Ok(ClientEvent::SessionDied(5))));
+        assert!(matches!(
+            erx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn write_on_dead_stream_returns_death_error() {
+        // write() на мёртвом стриме — ошибка смерти (стрим убит
+        // shutdown'ом сессии), а не ошибка канала/записи.
+        let (inner, _wrx, _erx) = test_inner(6);
+        let session = Session::new(Arc::clone(&inner));
+        let stream = session.open_stream().unwrap();
+        session.close(); // смерть всех стримов: "session closed"
+        let err = stream.write(b"x").await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.detail(), "session closed");
+    }
+
+    #[tokio::test]
+    async fn write_dead_stream_without_saved_err_uses_fallback() {
+        // Окно гонки mark_dead: `die.swap(true)` исполняется ДО записи
+        // ошибки (die=true, err=None между двумя операциями) — в этом
+        // окне is_dead() == true, а peek_err() == None → fallback-
+        // замыкание write() («stream closed») — ЕДИНСТВЕННЫЙ достижимый
+        // путь строки; детерминированно моделируется прямой установкой
+        // промежуточного состояния (все места mark_dead пишут ошибку
+        // ПОСЛЕ swap, окно реально существует в многопоточном рантайме).
+        let (inner, _wrx, _erx) = test_inner(7);
+        let session = Session::new(Arc::clone(&inner));
+        let stream = session.open_stream().unwrap();
+        // Промежуточное состояние ДРУГОЙ нити внутри mark_dead.
+        stream.death.die.store(true, Ordering::Release);
+        assert!(stream.death.is_dead());
+        assert!(
+            stream.death.peek_err().is_none(),
+            "окно гонки: ошибка ещё не записана"
+        );
+        let err = stream.write(b"x").await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.detail(), "stream closed");
+    }
+
+    #[tokio::test]
+    async fn control_write_timeout_fails_session() {
+        // Сервер: хендшейк завершён, дальше — МОЛЧАНИЕ (не читает).
+        // Схема: пакет 1 = 30 слотов по 65535 → первый реальный кадр
+        // (FIN после close) раздувается до ~2 МБ → запись блокируется
+        // об окно сокета → control_write_timeout срабатывает.
+        let server = spawn_tls_server(server_config(&[]), |tls| async move {
+            let _hold = tls; // соединение живо, пока жив тест
+            std::future::pending::<()>().await;
+        })
+        .await;
+        let mut plan = String::from("stop=2\n0=30-30\n1=");
+        for i in 0..30 {
+            if i > 0 {
+                plan.push(',');
+            }
+            plan.push_str("65535-65535");
+        }
+        let scheme = PaddingScheme::parse(plan.as_bytes()).expect("раздувная схема");
+        let mut ls = client_session(&server, scheme, 1, Duration::from_millis(500)).await;
+        let mut stream = ls.session.open_stream().unwrap(); // SYN буферизуется
+        stream.close().await.unwrap(); // FIN — первый реальный writeConn
+        assert!(
+            wait_until(TEST_TIMEOUT, || ls.writer.is_finished()).await,
+            "writer завершился после таймаута контрольной записи"
+        );
+        assert!(ls.session.is_closed());
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::StreamClosed(1)
+        ));
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::SessionDied(1)
+        ));
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn writer_write_error_kills_session() {
+        // Схема: пакет 1 = слот 70000 → waste 6999x > u16::MAX →
+        // write_conn ОШИБКА (не таймаут) → writer: result.is_err() →
+        // shutdown (ветка ошибки записи).
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let scheme = PaddingScheme::parse(b"stop=2\n0=30-30\n1=70000-70000").expect("схема теста");
+        let mut ls = client_session(&scripted.server, scheme, 1, Duration::from_secs(5)).await;
+        let stream = ls.session.open_stream().unwrap();
+        // write() ставит команду в канал (Ok); ошибка всплывает в writer'е.
+        stream.write(b"q").await.unwrap();
+        assert!(
+            wait_until(TEST_TIMEOUT, || ls.writer.is_finished()).await,
+            "writer завершился после ошибки записи"
+        );
+        assert!(ls.session.is_closed());
+        assert!(matches!(
+            next_event(&mut ls.events_rx).await,
+            ClientEvent::SessionDied(1)
+        ));
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_task_wakes_on_shutdown_before_registration() {
+        // Гонка «shutdown до регистрации таска» (permit-wake): recv-таск
+        // запущен БЕЗ register_task — shutdown не может его abort'нуть,
+        // но будит через recv_wake → ветка выхода из select.
+        let server = spawn_tls_server(server_config(&[]), |tls| async move {
+            let _hold = tls; // молчание: recv блокирован на чтении
+            std::future::pending::<()>().await;
+        })
+        .await;
+        let tls = client_connect(server.addr, client_config(true), "localhost").await;
+        let (read_half, write_half) = tokio::io::split(tls);
+        let (inner, _wrx, mut erx) = test_inner(8);
+        let recv = tokio::spawn(crate::session::recv_task(read_half, Arc::clone(&inner)));
+        // БЕЗ register_task — моделируем окно гонки spawn/shutdown.
+        // yield'ы ДАЮТ таску стартовать при ЖИВОЙ сессии: без них
+        // планировщик не опросил таск до shutdown, и он выходил бы по
+        // ПЕРВОЙ проверке is_closed() (верх цикла) — ветка permit-wake
+        // из select! не исполнялась бы вовсе.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        inner.shutdown();
+        assert!(
+            wait_until(TEST_TIMEOUT, || recv.is_finished()).await,
+            "recv-таск вышел через recv_wake (permit-wake)"
+        );
+        assert!(matches!(
+            next_event(&mut erx).await,
+            ClientEvent::SessionDied(8)
+        ));
+        drop(write_half);
+    }
+
+    #[tokio::test]
+    async fn recv_push_zero_len_skipped_without_body_read() {
+        // PSH с len=0: тело НЕ читается (ветка header.len==0), пустой
+        // чанк доставляется в стрим (read() его проглатывает: pending
+        // пуст → следующий rx.recv()), затем данные следующего PSH.
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(
+            &scripted.server,
+            scheme_no_padding(),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        // write — &self, read — &mut self: mut нужен для чтения.
+        let mut stream = ls.session.open_stream().unwrap();
+        // SYN буферизуется (packet 1); первый write сбрасывает буфер —
+        // сервер видит SYN, затем PSH. Дренаж гарантирует, что скрипт
+        // сервер→клиент уходит ПОСЛЕ регистрации стрима (гонка «кадр
+        // раньше реестра» исключён).
+        stream.write(b"w").await.unwrap();
+        let _ = next_frame(&mut scripted.obs_rx).await; // SYN
+        let _ = next_frame(&mut scripted.obs_rx).await; // PSH
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, &[]))
+            .unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, b"HELLO"))
+            .unwrap();
+        let mut buf = [0u8; 5];
+        tokio::time::timeout(TEST_TIMEOUT, stream.read(&mut buf))
+            .await
+            .expect("данные вовремя")
+            .expect("чтение успешно");
+        assert_eq!(&buf, b"HELLO");
+        ls.session.close();
     }
 }

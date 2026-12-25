@@ -116,21 +116,40 @@ impl UdpStream {
         self.stream.write(&buf).await
     }
 
-    /// Принять датаграмму: адрес + payload (склейка фрагментов PSH —
+    /// Принять датаграммы: адрес + payload (склейка фрагментов PSH —
     /// внутри [`AnytlsStream::read_exact`]).
     pub async fn recv(&mut self) -> Result<(Address, Vec<u8>)> {
         // 1. Байт семейства адреса (AddrParser).
         let mut family = [0u8; 1];
         self.stream.read_exact(&mut family).await?;
-        // 2. Полная длина адреса (зависит от семейства).
-        let total = match family[0] {
-            0x00 => 1 + 4 + 2,  // IPv4
-            0x01 => 1 + 16 + 2, // IPv6
+        // 2. Wire-адрес (размер зависит от семейства). Байт длины FQDN —
+        //    ЧАСТЬ wire-адреса (симметрично `to_bytes(Uot)`: отправка
+        //    пишет `[0x02][len][name][port]`; приём восстанавливает его —
+        //    иначе декодер примет первый байт имени за длину).
+        let addr_bytes: Vec<u8> = match family[0] {
+            0x00 => {
+                // IPv4: family + 4 байт адреса + порт.
+                let mut b = vec![0u8; 1 + 4 + 2];
+                b[0] = family[0];
+                self.stream.read_exact(&mut b[1..]).await?;
+                b
+            }
+            0x01 => {
+                // IPv6: family + 16 байт адреса + порт.
+                let mut b = vec![0u8; 1 + 16 + 2];
+                b[0] = family[0];
+                self.stream.read_exact(&mut b[1..]).await?;
+                b
+            }
             0x02 => {
                 // FQDN: u8-длина + имя + порт.
                 let mut len_byte = [0u8; 1];
                 self.stream.read_exact(&mut len_byte).await?;
-                1 + 1 + len_byte[0] as usize + 2
+                let mut b = vec![0u8; 1 + 1 + len_byte[0] as usize + 2];
+                b[0] = family[0];
+                b[1] = len_byte[0];
+                self.stream.read_exact(&mut b[2..]).await?;
+                b
             }
             other => {
                 return Err(Error::with_context(
@@ -140,11 +159,8 @@ impl UdpStream {
                 ));
             }
         };
-        let mut addr_bytes = vec![0u8; total];
-        addr_bytes[0] = family[0];
-        self.stream.read_exact(&mut addr_bytes[1..]).await?;
         let (addr, n) = Address::decode(&addr_bytes, FamilyScheme::Uot)?;
-        debug_assert_eq!(n, total);
+        debug_assert_eq!(n, addr_bytes.len());
         // 3. u16 BE длина + payload.
         let mut len_be = [0u8; 2];
         self.stream.read_exact(&mut len_be).await?;
@@ -319,5 +335,302 @@ mod tests {
             Address::Domain { name, .. } => assert_eq!(name, UOT_V2_MAGIC.as_bytes()),
             _ => panic!("expected domain"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // D-54 б3 с2: recv-декод (семейства/усечения), отказы send, close/Debug.
+    // Конвенция: сессия поверх скриптованного сервера, схема stop=0
+    // (чистые кадры); датаграмм-блоки шлются PSH-кадрами после регистрации
+    // стрима.
+    // -----------------------------------------------------------------------
+
+    use crate::tls_harness::{client_session, frame_bytes, server_config, spawn_scripted_server};
+    use crate::wire::Command;
+    use std::time::Duration;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn scheme_no_padding() -> crate::padding::PaddingScheme {
+        crate::padding::PaddingScheme::parse(b"stop=0").expect("stop=0 валиден")
+    }
+
+    /// Сессия + UdpStream (стрим зарегистрирован; кадрами шлём PSH sid'а).
+    async fn uot_with_server() -> (
+        crate::tls_harness::ScriptedServer,
+        crate::tls_harness::LocalSession,
+        UdpStream,
+    ) {
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(&scripted.server, scheme_no_padding(), 1, TEST_TIMEOUT).await;
+        let stream = ls.session.open_stream().unwrap();
+        let sid = stream.id();
+        let dest = Address::domain("assoc.test", 53).unwrap();
+        let uot = UdpStream::new(stream, &dest, false).unwrap();
+        assert_eq!(uot.stream_id(), sid);
+        assert_eq!(uot.session_seq(), 1);
+        (scripted, ls, uot)
+    }
+
+    async fn recv_timeout(uot: &mut UdpStream) -> crate::Result<(Address, Vec<u8>)> {
+        tokio::time::timeout(TEST_TIMEOUT, uot.recv())
+            .await
+            .expect("recv вовремя")
+    }
+
+    #[tokio::test]
+    async fn recv_ipv4_datagram() {
+        let (scripted, ls, mut uot) = uot_with_server().await;
+        // [0x00][127.0.0.1][61106 BE][len BE][payload].
+        let payload = b"ping";
+        let mut block = vec![0x00u8, 127, 0, 0, 1];
+        block.extend_from_slice(&61106u16.to_be_bytes());
+        block.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        block.extend_from_slice(payload);
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, &block))
+            .unwrap();
+        let (addr, got) = recv_timeout(&mut uot).await.unwrap();
+        assert_eq!(addr, Address::ipv4([127, 0, 0, 1], 61106));
+        assert_eq!(got, payload);
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_ipv6_datagram() {
+        let (scripted, ls, mut uot) = uot_with_server().await;
+        // 2001:0db8::1 — 16 байт (8 слов BE).
+        let ip = [0x2001u16, 0x0db8, 0, 0, 0, 0, 0, 1]
+            .iter()
+            .flat_map(|w| w.to_be_bytes())
+            .collect::<Vec<u8>>();
+        assert_eq!(ip.len(), 16);
+        let mut block = vec![0x01u8];
+        block.extend_from_slice(&ip);
+        block.extend_from_slice(&53u16.to_be_bytes());
+        block.extend_from_slice(&1u16.to_be_bytes());
+        block.push(0xAB);
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, &block))
+            .unwrap();
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&ip);
+        let (addr, got) = recv_timeout(&mut uot).await.unwrap();
+        assert_eq!(addr, Address::ipv6(octets, 53));
+        assert_eq!(got, b"\xAB");
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_fqdn_datagram() {
+        let (scripted, ls, mut uot) = uot_with_server().await;
+        let name = b"udp.example";
+        let payload = b"query-bytes";
+        let mut block = vec![0x02u8, name.len() as u8];
+        block.extend_from_slice(name);
+        block.extend_from_slice(&5353u16.to_be_bytes());
+        block.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        block.extend_from_slice(payload);
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, &block))
+            .unwrap();
+        let (addr, got) = recv_timeout(&mut uot).await.unwrap();
+        assert_eq!(
+            addr,
+            Address::Domain {
+                name: name.to_vec(),
+                port: 5353
+            }
+        );
+        assert_eq!(got, payload);
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_glues_fragments_across_psh_frames() {
+        // Сервер фрагментирует крупную датаграмму (writeDataFrame):
+        // read_exact склеивает PSH-фрагменты.
+        let (scripted, ls, mut uot) = uot_with_server().await;
+        let payload = vec![0x5Au8; 300];
+        let mut block = vec![0x00u8, 10, 1, 2, 3];
+        block.extend_from_slice(&1234u16.to_be_bytes());
+        block.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        block.extend_from_slice(&payload);
+        // Разрыв посередине payload.
+        let cut = 1 + 4 + 2 + 2 + 100;
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, &block[..cut]))
+            .unwrap();
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, &block[cut..]))
+            .unwrap();
+        let (addr, got) = recv_timeout(&mut uot).await.unwrap();
+        assert_eq!(addr, Address::ipv4([10, 1, 2, 3], 1234));
+        assert_eq!(got, payload);
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_two_datagrams_back_to_back() {
+        // Две датаграммы в ОДНОМ PSH-кадре + вторая в следующем.
+        let (scripted, ls, mut uot) = uot_with_server().await;
+        let mut block = Vec::new();
+        let dgrams: [([u8; 4], Vec<u8>); 2] = [
+            ([9, 9, 9, 9], b"first".to_vec()),
+            ([8, 8, 8, 8], b"second".to_vec()),
+        ];
+        for (ip, msg) in dgrams {
+            block.push(0x00);
+            block.extend_from_slice(&ip);
+            block.extend_from_slice(&53u16.to_be_bytes());
+            block.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+            block.extend_from_slice(&msg);
+        }
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, &block))
+            .unwrap();
+        let (addr1, p1) = recv_timeout(&mut uot).await.unwrap();
+        assert_eq!(addr1, Address::ipv4([9, 9, 9, 9], 53));
+        assert_eq!(p1, b"first");
+        let (addr2, p2) = recv_timeout(&mut uot).await.unwrap();
+        assert_eq!(addr2, Address::ipv4([8, 8, 8, 8], 53));
+        assert_eq!(p2, b"second");
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_unknown_family_byte_fails_closed() {
+        // Байт семейства вне {0x00,0x01,0x02} → InvalidFrame (поток не
+        // десинхронизирован молча).
+        let (scripted, ls, mut uot) = uot_with_server().await;
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, &[0x07u8]))
+            .unwrap();
+        let err = recv_timeout(&mut uot).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidFrame);
+        assert_eq!(err.detail(), "unknown uot address family byte");
+        assert_eq!(err.context(), Some("0x07"));
+        ls.session.close();
+    }
+
+    #[tokio::test]
+    async fn recv_truncated_block_kills_session() {
+        // FQDN-длина обещает 200 байт имени, пир шлёт 3 и рвёт
+        // соединение → сессия мертва → ошибка чтения стрима.
+        let scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(&scripted.server, scheme_no_padding(), 1, TEST_TIMEOUT).await;
+        let stream = ls.session.open_stream().unwrap();
+        let dest = Address::domain("assoc.test", 53).unwrap();
+        let mut uot = UdpStream::new(stream, &dest, false).unwrap();
+        let mut block = vec![0x02u8, 200];
+        block.extend_from_slice(b"abc");
+        scripted
+            .script_tx
+            .send(frame_bytes(Command::Push, 1, &block))
+            .unwrap();
+        drop(scripted.script_tx); // handler завершится → соединение закрыто.
+        let err = recv_timeout(&mut uot).await.unwrap_err();
+        // Сессия мертва (обрыв транспорта) — ошибка чтения стрима.
+        assert!(
+            ls.session.is_closed() || err.kind() == ErrorKind::Closed,
+            "обрыв зафиксирован: {:?}",
+            err.kind()
+        );
+    }
+
+    #[tokio::test]
+    async fn send_payload_over_u16_fails_closed() {
+        // Отклонение от mihomo (документировано): mihomo УСЕЧАЕТ длину
+        // (повреждённая датаграмма); мы — ошибка.
+        let (stream, mut write_rx) = make_test_stream_with_rx();
+        let dest = Address::ipv4([127, 0, 0, 1], 53);
+        let mut uot = UdpStream::new(stream, &dest, false).unwrap();
+        let payload = vec![0u8; u16::MAX as usize + 1];
+        let err = uot.send(&dest, &payload).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidFrame);
+        assert_eq!(err.detail(), "udp payload exceeds u16");
+        let ctx = payload.len().to_string();
+        assert_eq!(err.context(), Some(ctx.as_str()));
+        // Канал команд НЕ загрязнён DATA-кадром (контрольные команды
+        // open_stream — SYN/SetBuffering — drained).
+        let mut cmds = Vec::new();
+        while let Ok(cmd) = write_rx.try_recv() {
+            cmds.push(cmd);
+        }
+        assert!(
+            cmds.iter()
+                .all(|c| !matches!(c, crate::session::WriteCmd::Data { .. })),
+            "DATA-кадра не было"
+        );
+        // Граница: РОВНО u16::MAX — валидно.
+        let payload = vec![0u8; u16::MAX as usize];
+        uot.send(&dest, &payload).await.unwrap();
+        let _ = drain_until_data(&mut write_rx).await;
+    }
+
+    #[tokio::test]
+    async fn send_invalid_dest_fails_closed() {
+        // Домен > 255 байт (прямой вариант) → ошибка кодирования адреса.
+        let (stream, _write_rx) = make_test_stream_with_rx();
+        let dest = Address::ipv4([127, 0, 0, 1], 53);
+        let mut uot = UdpStream::new(stream, &dest, false).unwrap();
+        let bad = Address::Domain {
+            name: vec![b'a'; 256],
+            port: 53,
+        };
+        let err = uot.send(&bad, b"x").await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidAddress);
+    }
+
+    #[tokio::test]
+    async fn close_sends_fin_and_is_idempotent() {
+        // close стрима: FIN на проводе (после SYN из буфера packet 1);
+        // повторный close — идемпотентен (без нового FIN).
+        let mut scripted = spawn_scripted_server(server_config(&[])).await;
+        let ls = client_session(&scripted.server, scheme_no_padding(), 1, TEST_TIMEOUT).await;
+        let stream = ls.session.open_stream().unwrap();
+        let sid = stream.id();
+        let dest = Address::domain("assoc.test", 53).unwrap();
+        let mut uot = UdpStream::new(stream, &dest, false).unwrap();
+        uot.close().await.unwrap();
+        let (cmd, _, _) = next_frame_obs(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Syn);
+        let (cmd, fin_sid, _) = next_frame_obs(&mut scripted.obs_rx).await;
+        assert_eq!(cmd, Command::Fin);
+        assert_eq!(fin_sid, sid);
+        // Повторный close: без паники, без дополнительного FIN.
+        uot.close().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(matches!(
+            scripted.obs_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        ls.session.close();
+    }
+
+    async fn next_frame_obs(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<(Command, u32, Vec<u8>)>,
+    ) -> (Command, u32, Vec<u8>) {
+        tokio::time::timeout(TEST_TIMEOUT, rx.recv())
+            .await
+            .expect("кадр вовремя")
+            .expect("канал жив")
+    }
+
+    #[tokio::test]
+    async fn udp_stream_debug_format() {
+        let (_scripted, _ls, uot) = uot_with_server().await;
+        let dbg = format!("{uot:?}");
+        assert!(dbg.contains("UdpStream"));
+        assert!(dbg.contains("stream_id: 1"));
+        assert!(dbg.contains("session_seq: 1"));
+        assert!(dbg.contains("request_written: false"));
+        assert!(dbg.contains("is_connect: false"));
     }
 }

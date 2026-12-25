@@ -30,3 +30,79 @@ pub(crate) fn map_io_error(e: std::io::Error) -> Error {
 pub(crate) fn map_tls_error(e: impl std::fmt::Display) -> Error {
     Error::with_context(ErrorKind::Tls, "tls error", e.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_error_clean_eof_maps_to_closed() {
+        // mihomo-семантика: пир закрыл соединение — это CLOSED, а не
+        // «транспортная ошибка» (различие видимости реле-логики).
+        let e = map_io_error(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "eof from peer",
+        ));
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        assert_eq!(e.detail(), "connection closed by peer");
+        assert_eq!(e.context(), None);
+    }
+
+    #[test]
+    fn io_error_refused_maps_to_io_with_os_context() {
+        let e = map_io_error(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "os diagnostic refused",
+        ));
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert_eq!(e.detail(), "connection refused");
+        // OS-диагностика travelling в context (не секрет — транспортный
+        // текст ОС); тип — Io.
+        assert!(e.context().unwrap().contains("os diagnostic refused"));
+    }
+
+    #[test]
+    fn io_error_timed_out_maps_to_timeout() {
+        let e = map_io_error(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "slow peer",
+        ));
+        assert_eq!(e.kind(), ErrorKind::Timeout);
+        assert_eq!(e.detail(), "operation timed out");
+        assert!(e.context().unwrap().contains("slow peer"));
+    }
+
+    #[test]
+    fn io_error_other_kinds_map_to_io() {
+        // Reset/broken-pipe/любые прочие — Io сOS-диагностикой.
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::NotConnected,
+        ] {
+            let e = map_io_error(std::io::Error::new(kind, "diag"));
+            assert_eq!(e.kind(), ErrorKind::Io, "{kind:?}");
+            assert_eq!(e.detail(), "transport error");
+            assert!(e.context().unwrap().contains("diag"));
+        }
+    }
+
+    #[test]
+    fn tls_error_maps_to_tls_with_flat_diagnostic() {
+        // rustls-цепочка рендерится плоским текстом Display; секретов в
+        // транспортном тексте нет (дизайн модуля).
+        struct ChainError;
+        impl std::fmt::Display for ChainError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "peer closed: received fatal alert: certificate_unknown")
+            }
+        }
+        let e = map_tls_error(ChainError);
+        assert_eq!(e.kind(), ErrorKind::Tls);
+        assert_eq!(e.detail(), "tls error");
+        assert_eq!(
+            e.context(),
+            Some("peer closed: received fatal alert: certificate_unknown")
+        );
+    }
+}

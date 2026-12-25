@@ -129,6 +129,9 @@ impl ClientInner {
         let mut st = self.state.lock().expect("client state");
         let alive = st.active.get(&seq).map(|s| !s.is_closed()).unwrap_or(false);
         if alive {
+            // J (D-54 б3 с2): ветка None недостижима — `alive` вычислен из
+            // ТОГО ЖЕ active.get(&seq) под ТОЙ ЖЕ блокировкой, между
+            // проверками мутаций нет (двойной lookup — защитный).
             if let Some(s) = st.active.get(&seq) {
                 s.set_idle_since(Instant::now());
             }
@@ -183,6 +186,10 @@ impl ClientInner {
                 st.idle.remove(&(u64::MAX - seq));
                 st.active.remove(&seq)
             };
+            // J (D-54 б3 с2): ветка None недостижима — to_close содержит
+            // только seq, проверенные в active ЭТИМ ЖЕ синхронным проходом
+            // (у idle_cleanup НЕТ точек ожидания; чужие close-события
+            // обрабатывает супервайзер-таск — вне синхронного тела).
             if let Some(s) = session {
                 s.close();
             }
@@ -327,5 +334,494 @@ pub(crate) async fn idle_cleanup_task(inner: Arc<ClientInner>) {
             break;
         }
         inner.idle_cleanup();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ConnectOptions;
+    use crate::session::{ClientEvent, Session, SessionInner};
+    use crate::tls_harness::{
+        build_client_inner, client_config, dead_addr, server_config, spawn_echo_server, wait_until,
+    };
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    use std::time::Duration;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Тестовая сессия без транспорта (только реестр/атомы/пул-логика).
+    fn test_session(seq: u64) -> Arc<Session> {
+        let (write_tx, _write_rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let scheme = Arc::new(tokio::sync::RwLock::new(Arc::new(
+            PaddingScheme::default_scheme().unwrap(),
+        )));
+        let inner = Arc::new(SessionInner::new(
+            seq,
+            write_tx,
+            events_tx,
+            scheme,
+            Duration::from_secs(5),
+        ));
+        Arc::new(Session::new(inner))
+    }
+
+    fn test_inner(seq_counter: u64, opts: ConnectOptions) -> Arc<ClientInner> {
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        Arc::new(ClientInner {
+            server_addr: dead_addr(),
+            tls: (*client_config(true)).clone(),
+            opts,
+            password_sha256: [0u8; 32],
+            scheme: Arc::new(tokio::sync::RwLock::new(Arc::new(
+                PaddingScheme::default_scheme().unwrap(),
+            ))),
+            seq_counter: AtomicU64::new(seq_counter),
+            events_tx,
+            state: Mutex::new(empty_state()),
+            die: AtomicBool::new(false),
+        })
+    }
+
+    fn default_opts() -> ConnectOptions {
+        ConnectOptions::new("localhost", "test-password").unwrap()
+    }
+
+    #[test]
+    fn next_seq_monotonic_from_one() {
+        // mihomo sessionCounter: монотонно с 1.
+        let inner = test_inner(0, default_opts());
+        assert_eq!(inner.next_seq(), 1);
+        assert_eq!(inner.next_seq(), 2);
+        assert_eq!(inner.next_seq(), 3);
+        // Ненулевой стартовый счётчик — продолжение.
+        let inner2 = test_inner(100, default_opts());
+        assert_eq!(inner2.next_seq(), 101);
+    }
+
+    #[test]
+    fn register_session_and_counts() {
+        let inner = test_inner(0, default_opts());
+        let s1 = test_session(1);
+        let s2 = test_session(2);
+        inner.register_session(Arc::clone(&s1));
+        inner.register_session(Arc::clone(&s2));
+        assert_eq!(inner.state.lock().unwrap().active.len(), 2);
+        // Дубль seq = замена (идемпотентно).
+        inner.register_session(Arc::clone(&s1));
+        assert_eq!(inner.state.lock().unwrap().active.len(), 2);
+    }
+
+    #[test]
+    fn take_idle_candidate_returns_newest() {
+        // Скип-лист: ключ `u64::MAX - seq` — наименьший ключ = САМАЯ
+        // НОВАЯ сессия (семантика mihomo skiplist.IdleSession).
+        let inner = test_inner(0, default_opts());
+        let s1 = test_session(1);
+        let s5 = test_session(5);
+        inner.register_session(Arc::clone(&s1));
+        inner.register_session(Arc::clone(&s5));
+        inner.handle_stream_closed(1);
+        inner.handle_stream_closed(5);
+        assert_eq!(inner.state.lock().unwrap().idle.len(), 2);
+        let taken = inner.take_idle_candidate().unwrap();
+        assert_eq!(taken.seq(), 5, "изъятие — самая новая сессия");
+        // Ключ удалён; повторное изъятие — старая.
+        assert!(
+            !inner
+                .state
+                .lock()
+                .unwrap()
+                .idle
+                .contains_key(&(u64::MAX - 5))
+        );
+        assert_eq!(inner.take_idle_candidate().unwrap().seq(), 1);
+        assert!(inner.take_idle_candidate().is_none());
+    }
+
+    #[test]
+    fn forget_session_removes_both_registries() {
+        let inner = test_inner(0, default_opts());
+        let s = test_session(3);
+        inner.register_session(Arc::clone(&s));
+        inner.handle_stream_closed(3);
+        assert_eq!(inner.state.lock().unwrap().idle.len(), 1);
+        inner.forget_session(3);
+        let st = inner.state.lock().unwrap();
+        assert!(st.active.is_empty());
+        assert!(st.idle.is_empty());
+        // J (D-54 б3 с2): защитные ветки idle_cleanup — «сессия умерла
+        // между снимком и проверкой» (continue) и «сессия удалена из
+        // active перед close-петлёй» (None в `if let Some(s)`) — гонки
+        // многопоточного рантайма, детерминированно в юнит-тесте
+        // не воспроизводимы.
+    }
+
+    #[test]
+    fn handle_stream_closed_disable_reuse_closes_session() {
+        // mihomo dieHook: DisableReuse → сессия закрывается, в пул не
+        // попадает.
+        let opts =
+            default_opts().with_pool(Duration::from_secs(30), Duration::from_secs(30), 0, true);
+        let inner = test_inner(0, opts);
+        let s = test_session(1);
+        inner.register_session(Arc::clone(&s));
+        inner.handle_stream_closed(1);
+        assert!(s.is_closed());
+        assert!(inner.state.lock().unwrap().idle.is_empty());
+    }
+
+    #[test]
+    fn handle_stream_closed_dead_session_not_pooled() {
+        // Сессия мертва — в пул не возвращается (alive-проверка).
+        let inner = test_inner(0, default_opts());
+        let s = test_session(1);
+        inner.register_session(Arc::clone(&s));
+        s.close();
+        inner.handle_stream_closed(1);
+        assert!(inner.state.lock().unwrap().idle.is_empty());
+    }
+
+    #[test]
+    fn handle_stream_closed_unknown_seq_noop() {
+        let inner = test_inner(0, default_opts());
+        inner.handle_stream_closed(42); // не зарегистрирована.
+        assert!(inner.state.lock().unwrap().idle.is_empty());
+    }
+
+    #[test]
+    fn idle_cleanup_closes_expired_beyond_min() {
+        // Просроченная сессия (min_idle=0) — закрывается + удаляется из
+        // обоих реестров.
+        let opts =
+            default_opts().with_pool(Duration::from_secs(30), Duration::from_secs(1), 0, false);
+        let inner = test_inner(0, opts);
+        let s = test_session(1);
+        inner.register_session(Arc::clone(&s));
+        // idleSince — в прошлом (далеко за таймаутом).
+        s.set_idle_since(Instant::now() - Duration::from_secs(10));
+        inner.state.lock().unwrap().idle.insert(u64::MAX - 1, 1);
+        inner.idle_cleanup();
+        assert!(s.is_closed());
+        let st = inner.state.lock().unwrap();
+        assert!(st.active.is_empty());
+        assert!(st.idle.is_empty());
+    }
+
+    #[test]
+    fn idle_cleanup_keeps_min_idle_newest() {
+        // Очистка от НОВЫХ к старым: первые `min_idle_session` самых
+        // свежих сохраняются (idleSince обновляется), остальные
+        // просроченные — закрываются.
+        let opts =
+            default_opts().with_pool(Duration::from_secs(30), Duration::from_secs(1), 1, false);
+        let inner = test_inner(0, opts);
+        let old = test_session(1);
+        let new = test_session(5);
+        inner.register_session(Arc::clone(&old));
+        inner.register_session(Arc::clone(&new));
+        let past = Instant::now() - Duration::from_secs(10);
+        old.set_idle_since(past);
+        new.set_idle_since(past);
+        {
+            let mut st = inner.state.lock().unwrap();
+            st.idle.insert(u64::MAX - 1, 1);
+            st.idle.insert(u64::MAX - 5, 5);
+        }
+        inner.idle_cleanup();
+        // seq=5 (самая новая) — сохранена (idleSince обновлён, в пуле).
+        assert!(!new.is_closed());
+        assert!(new.idle_since() > past);
+        // seq=1 — закрыта и удалена из обоих реестров.
+        assert!(old.is_closed());
+        let st = inner.state.lock().unwrap();
+        assert!(st.active.contains_key(&5));
+        assert!(st.idle.contains_key(&(u64::MAX - 5)));
+        assert!(!st.idle.contains_key(&(u64::MAX - 1)));
+    }
+
+    #[test]
+    fn idle_cleanup_keeps_fresh_sessions() {
+        // idleSince >= exp — сессия свежая: сохраняется.
+        let opts =
+            default_opts().with_pool(Duration::from_secs(30), Duration::from_secs(10), 0, false);
+        let inner = test_inner(0, opts);
+        let s = test_session(1);
+        inner.register_session(Arc::clone(&s));
+        s.set_idle_since(Instant::now());
+        inner.state.lock().unwrap().idle.insert(u64::MAX - 1, 1);
+        inner.idle_cleanup();
+        assert!(!s.is_closed());
+        assert_eq!(inner.state.lock().unwrap().active.len(), 1);
+    }
+
+    #[test]
+    fn idle_cleanup_stale_idle_key_without_session() {
+        // Ключ пула без сессии в active (умерла между снимком и
+        // проверкой) — пропуск без паники.
+        let inner = test_inner(0, default_opts());
+        inner.state.lock().unwrap().idle.insert(u64::MAX - 999, 999);
+        inner.idle_cleanup(); // не паникует.
+        // Ключ устарел — очистится супервайзером (SessionDied); здесь
+        // просто проверяем отсутствие паники/закрытий.
+    }
+
+    #[test]
+    fn idle_cleanup_underflow_timeout_max() {
+        // checked_sub(now, Duration::MAX) → None → exp = now: ВСЕ
+        // кандидаты с idleSince в прошлом — просрочены.
+        let opts = default_opts().with_pool(Duration::from_secs(30), Duration::MAX, 0, false);
+        let inner = test_inner(0, opts);
+        let s = test_session(1);
+        inner.register_session(Arc::clone(&s));
+        s.set_idle_since(Instant::now() - Duration::from_millis(1));
+        inner.state.lock().unwrap().idle.insert(u64::MAX - 1, 1);
+        inner.idle_cleanup();
+        assert!(s.is_closed(), "exp=now → сессия просрочена");
+    }
+
+    #[tokio::test]
+    async fn supervisor_task_forgets_and_pools() {
+        // События → реестры; закрытие канала (все senders дропнуты) →
+        // таск завершается штатно.
+        // inner.events_tx — «дымка» (сессии в тесте — test_session со
+        // своим каналом); рабочий канал отдельный, закрывается ниже.
+        let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel();
+        let inner = Arc::new(ClientInner {
+            server_addr: dead_addr(),
+            tls: (*client_config(true)).clone(),
+            opts: default_opts(),
+            password_sha256: [0u8; 32],
+            scheme: Arc::new(tokio::sync::RwLock::new(Arc::new(
+                PaddingScheme::default_scheme().unwrap(),
+            ))),
+            seq_counter: AtomicU64::new(0),
+            events_tx: dummy_tx,
+            state: Mutex::new(empty_state()),
+            die: AtomicBool::new(false),
+        });
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(supervisor_task(Arc::clone(&inner), events_rx));
+        // SessionDied → forget; StreamClosed (живая сессия) → пул.
+        let s1 = test_session(1);
+        let s2 = test_session(2);
+        inner.register_session(Arc::clone(&s1));
+        inner.register_session(Arc::clone(&s2));
+        events_tx.send(ClientEvent::SessionDied(1)).unwrap();
+        events_tx.send(ClientEvent::StreamClosed(2)).unwrap();
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                let st = inner.state.lock().unwrap();
+                // Сессия в пуле остаётся в active (idle — вторичный
+                // ключ-реестр); просранная — удалена из обоих.
+                st.active.len() == 1
+                    && st.active.contains_key(&2)
+                    && st.idle.len() == 1
+                    && st.idle.contains_key(&(u64::MAX - 2))
+            })
+            .await,
+            "супервайзер обработал события"
+        );
+        // Закрытие канала → таск завершается.
+        drop(events_tx);
+        tokio::time::timeout(TEST_TIMEOUT, task)
+            .await
+            .expect("супервайзер завершился")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_cleanup_task_runs_and_stops_on_die() {
+        // Интервальная очистка: тик закрывает просроченную сессию; die →
+        // следующий тик завершает таск.
+        let opts =
+            default_opts().with_pool(Duration::from_millis(50), Duration::from_secs(1), 0, false);
+        let inner = test_inner(0, opts);
+        let s = test_session(1);
+        inner.register_session(Arc::clone(&s));
+        s.set_idle_since(Instant::now() - Duration::from_secs(10));
+        inner.state.lock().unwrap().idle.insert(u64::MAX - 1, 1);
+        let task = tokio::spawn(idle_cleanup_task(Arc::clone(&inner)));
+        assert!(
+            wait_until(TEST_TIMEOUT, || s.is_closed()).await,
+            "тик очистки закрыл просроченную сессию"
+        );
+        inner.die.store(true, Ordering::Release);
+        assert!(
+            wait_until(TEST_TIMEOUT, || task.is_finished()).await,
+            "die остановил таск очистки"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_stream_reuses_pooled_session() {
+        // Интеграция: connect → create_stream → roundtrip; после закрытия
+        // стрима сессия возвращается в пул и ВТОРАЯ ассоциация
+        // переиспользует то же TLS-соединение (одно AUTH-соединение).
+        let echo = spawn_echo_server(server_config(&[]), "test-password").await;
+        let client =
+            crate::connect::connect(echo.server.addr, client_config(true), &default_opts())
+                .await
+                .unwrap();
+        let dest = Address::domain("echo.test", 80).unwrap();
+        {
+            let mut s1 = client.create_stream(&dest).await.unwrap();
+            s1.write(b"ping").await.unwrap();
+            let mut buf = [0u8; 16];
+            let n = s1.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"ping");
+        } // drop → FIN → пул (супервайзер).
+        assert!(
+            wait_until(TEST_TIMEOUT, || client.idle_session_count() == 1).await,
+            "сессия в пуле после закрытия стрима"
+        );
+        let mut s2 = client.create_stream(&dest).await.unwrap();
+        s2.write(b"pong").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = s2.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"pong");
+        assert_eq!(
+            echo.authed.load(AtomicOrdering::Relaxed),
+            1,
+            "сессия переиспользована (одно TLS-соединение)"
+        );
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn create_stream_disable_reuse_new_session() {
+        // DisableReuse: каждая ассоциация — НОВАЯ сессия (mihomo
+        // ListenPacketContext/CreateProxy семантика пула).
+        let echo = spawn_echo_server(server_config(&[]), "test-password").await;
+        let opts =
+            default_opts().with_pool(Duration::from_secs(30), Duration::from_secs(30), 0, true);
+        let client = crate::connect::connect(echo.server.addr, client_config(true), &opts)
+            .await
+            .unwrap();
+        let dest = Address::domain("echo.test", 80).unwrap();
+        let mut s1 = client.create_stream(&dest).await.unwrap();
+        s1.write(b"a").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = s1.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"a");
+        drop(s1);
+        // Сессия закрыта (не в пуле): реестр пустеет.
+        assert!(
+            wait_until(TEST_TIMEOUT, || client.session_count() == 0).await,
+            "сессия закрыта при disable_reuse"
+        );
+        let mut s2 = client.create_stream(&dest).await.unwrap();
+        s2.write(b"b").await.unwrap();
+        let n = s2.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"b");
+        assert_eq!(
+            echo.authed.load(AtomicOrdering::Relaxed),
+            2,
+            "каждая ассоциация — новая сессия"
+        );
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn acquire_session_skips_dead_idle_candidate() {
+        // Мёртвая сессия в пуле (ключ не очищен — супервайзер не
+        // запущен) — изъятие пропускает её и создаёт НОВУЮ сессию.
+        let echo = spawn_echo_server(server_config(&[]), "test-password").await;
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let inner = build_client_inner(
+            echo.server.addr,
+            default_opts(),
+            client_config(true),
+            events_tx,
+        );
+        let dead = test_session(77);
+        inner.register_session(Arc::clone(&dead));
+        inner.handle_stream_closed(77); // в пуле.
+        dead.close(); // die=true; ключ пула НЕ очищен.
+        assert_eq!(inner.state.lock().unwrap().idle.len(), 1);
+        let client = AnytlsClient::new(Arc::clone(&inner), Vec::new());
+        let dest = Address::domain("echo.test", 80).unwrap();
+        let mut s = client.create_stream(&dest).await.unwrap();
+        s.write(b"x").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = s.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"x");
+        // Мёртвый кандидат пропущен → создана НОВАЯ сессия (AUTH
+        // валидирован сервером — эхо доказывает живость соединения).
+        assert_eq!(echo.authed.load(AtomicOrdering::Relaxed), 1);
+        client.close();
+    }
+
+    #[test]
+    fn client_close_idempotent_and_debug() {
+        let inner = test_inner(0, default_opts());
+        let client = AnytlsClient::new(Arc::clone(&inner), Vec::new());
+        let dbg = format!("{client:?}");
+        assert!(dbg.contains("AnytlsClient"));
+        assert!(dbg.contains("sessions: 0"));
+        assert!(dbg.contains("idle_sessions: 0"));
+        client.close();
+        assert!(inner.die.load(Ordering::Relaxed));
+        client.close(); // идемпотентен.
+        drop(client); // Drop → close (идемпотентен).
+    }
+
+    // -----------------------------------------------------------------------
+    // D-54 б3 с2 (построчная классификация): достижимые ветки.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn handle_stream_closed_disable_reuse_unknown_seq_noop() {
+        // disable_reuse + сессия НЕ зарегистрирована: ложная ветка
+        // `if let Some` — close'овать нечего, пул не трогается.
+        let opts =
+            default_opts().with_pool(Duration::from_secs(30), Duration::from_secs(30), 0, true);
+        let inner = test_inner(0, opts);
+        inner.handle_stream_closed(42);
+        let st = inner.state.lock().unwrap();
+        assert!(st.active.is_empty());
+        assert!(st.idle.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_udp_stream_sends_uot_magic_destination() {
+        // create_udp_stream: ПЕРВЫЙ PSH — магическое UoT v2-назначение
+        // (uot_request_destination; echo-сервер пропускает его как
+        // назначение), стрим обёрнут в UdpStream с РЕАЛЬНЫМ назначением.
+        let mut echo = spawn_echo_server(server_config(&[]), "test-password").await;
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let inner = build_client_inner(
+            echo.server.addr,
+            default_opts(),
+            client_config(true),
+            events_tx,
+        );
+        let client = AnytlsClient::new(Arc::clone(&inner), Vec::new());
+        let dest = Address::domain("udp.test", 53).unwrap();
+        let udp = client.create_udp_stream(&dest).await.unwrap();
+        assert_eq!(udp.session_seq(), 1);
+        assert_eq!(udp.stream_id(), 1);
+        // Сервер наблюдал магическое назначение: первый PSH sid=1 —
+        // после кадров Settings/Syn сессии (пропускаем до Push).
+        let expect = crate::addr::uot_request_destination()
+            .to_bytes(FamilyScheme::Socksaddr)
+            .unwrap();
+        loop {
+            let (cmd, sid, data) = tokio::time::timeout(TEST_TIMEOUT, echo.observed_rx.recv())
+                .await
+                .expect("кадры вовремя")
+                .expect("канал жив");
+            if cmd == crate::wire::Command::Push {
+                assert_eq!(sid, 1);
+                assert_eq!(data, expect);
+                break;
+            }
+        }
+        client.close();
     }
 }
