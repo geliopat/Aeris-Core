@@ -118,6 +118,9 @@ impl HandshakeMaterial {
 pub fn auto_security() -> u8 {
     match std::env::consts::ARCH {
         "x86_64" | "aarch64" | "s390x" => 3,
+        // J (D-54 б3 с2): Aeris ships Windows x64/arm64 only — the chacha
+        // fallback arm is unreachable on supported platforms (the reference
+        // keeps it for other ISAs).
         _ => 4,
     }
 }
@@ -523,6 +526,9 @@ where
         .await
         .map_err(io_to_error)?;
     let len_plain = aead_open(AeadAlgorithm::Aes128Gcm, len_key, len_nonce, &[], &len_seal)?;
+    // J (D-54 б3 с2): unreachable — len_seal is a fixed 18-byte buffer, so a
+    // valid GCM open always yields exactly 2 plaintext bytes; the check is
+    // defensive fidelity for the variable-length reference reader.
     if len_plain.len() != 2 {
         return Err(Error::new(
             ErrorKind::BadChunkLength,
@@ -869,5 +875,311 @@ where
             self.stream_buf.drain(..self.stream_pos);
             self.stream_pos = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal in-memory `AsyncRead` over a byte slice.
+    struct SliceReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> SliceReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self { data, pos: 0 }
+        }
+    }
+
+    impl tokio::io::AsyncRead for SliceReader<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let n = (self.data.len() - self.pos).min(buf.remaining());
+            buf.put_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Stream that fails every read with a fixed io error kind.
+    struct FailingReader(std::io::ErrorKind);
+
+    impl AsyncRead for FailingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                self.0,
+                "test stream failure with detail that must never surface",
+            )))
+        }
+    }
+
+    /// RNG filling every byte with a fixed value (deterministic material).
+    struct FixedRng(u8);
+
+    impl Rng for FixedRng {
+        fn fill_random(&mut self, buf: &mut [u8]) -> Result<()> {
+            for b in buf.iter_mut() {
+                *b = self.0;
+            }
+            Ok(())
+        }
+    }
+
+    /// RNG that must never be called by the path under test.
+    struct NoRng;
+
+    impl Rng for NoRng {
+        fn fill_random(&mut self, _buf: &mut [u8]) -> Result<()> {
+            Err(Error::new(
+                ErrorKind::CsprngFailure,
+                "path must not draw randomness",
+            ))
+        }
+    }
+
+    /// `unwrap_err` alternative: the Ok type ([`BodyReader`]) intentionally
+    /// does not implement Debug (it holds decrypted wire bytes — secret
+    /// hygiene), so the panic-free extraction goes through a match.
+    fn err_of<T>(r: Result<T>) -> Error {
+        match r {
+            Err(e) => e,
+            Ok(_) => panic!("expected an error, got Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn io_error_classification() {
+        let req_key = [0u8; 16];
+        let req_nonce = [0u8; 16];
+        // UnexpectedEof → Eof classification.
+        let mut r = FailingReader(std::io::ErrorKind::UnexpectedEof);
+        let e =
+            err_of(establish_response_reader(&mut r, true, 1, 1, &req_key, &req_nonce, 0x5a).await);
+        assert_eq!(e.kind(), ErrorKind::Eof);
+        // Generic io error → Io classification; the underlying message never
+        // surfaces (no leak of stream context).
+        let mut r = FailingReader(std::io::ErrorKind::ConnectionReset);
+        let e =
+            err_of(establish_response_reader(&mut r, true, 1, 1, &req_key, &req_nonce, 0x5a).await);
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert_eq!(e.detail(), "stream error");
+        assert!(!e.to_string().contains("test stream failure"));
+    }
+
+    #[test]
+    fn os_rng_and_clock() {
+        let mut rng = OsRng;
+        let mut buf = [0u8; 32];
+        rng.fill_random(&mut buf).expect("os rng");
+        // Two independent fills must differ (sanity; collision ~2^-256).
+        let mut buf2 = [0u8; 32];
+        rng.fill_random(&mut buf2).expect("os rng");
+        assert_ne!(buf, buf2);
+        // System clock is well past the VMess era (NTP sync out of scope).
+        assert!(now_unix() > 1_700_000_000);
+    }
+
+    #[test]
+    fn handshake_material_generation() {
+        // Padding length follows the reference mRand.Intn(16) = byte % 16.
+        let m = HandshakeMaterial::generate(&mut FixedRng(0xFF)).unwrap();
+        assert_eq!(m.padding.len(), 15); // 255 % 16
+        assert_eq!(m.padding, vec![0xFF; 15]);
+        assert_eq!(m.response_header, 0xFF);
+        assert_eq!(m.auth_rand4, [0xFF; 4]);
+        assert_eq!(m.conn_nonce, [0xFF; 8]);
+        assert_eq!(m.request_key, [0xFF; 16]);
+        assert_eq!(m.request_nonce, [0xFF; 16]);
+        assert!(m.unix_time > 1_700_000_000);
+
+        // Zero draw → empty padding boundary.
+        let m0 = HandshakeMaterial::generate(&mut FixedRng(0x00)).unwrap();
+        assert!(m0.padding.is_empty());
+
+        // Fail-closed: an RNG failure anywhere aborts generation.
+        struct FailingRng;
+        impl Rng for FailingRng {
+            fn fill_random(&mut self, _buf: &mut [u8]) -> Result<()> {
+                Err(Error::new(ErrorKind::CsprngFailure, "test rng failure"))
+            }
+        }
+        let mut failing = FailingRng;
+        assert_eq!(
+            HandshakeMaterial::generate(&mut failing)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::CsprngFailure
+        );
+    }
+
+    #[test]
+    fn client_config_validation() {
+        let uuid = [0x39u8; 16];
+        // Unsupported security bytes → fail-closed with a static detail
+        // string (no secret material can reach errors — D-35).
+        for bad in [0u8, 2, 6, 255] {
+            let e = VmessClient::new(&uuid, 0, bad, false, false).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::UnsupportedSecurity);
+            assert_eq!(e.detail(), "vmess security byte");
+        }
+        // Accepted modes resolve; the alter-id key branch differs.
+        for ok in [1u8, 3, 4, 5] {
+            let c = VmessClient::new(&uuid, 0, ok, false, false).unwrap();
+            let legacy = VmessClient::new(&uuid, 65, ok, true, true).unwrap();
+            assert_eq!(c.cmd_key(), legacy.cmd_key());
+        }
+        // cmd key wiring: derived from the uuid via the documented chain.
+        let c = VmessClient::new(&uuid, 1, 3, false, false).unwrap();
+        assert_eq!(c.cmd_key(), &kdf::cmd_key(&uuid));
+        // The alter-id chain element differs from the raw uuid.
+        assert_ne!(kdf::alter_id_key(&uuid), uuid);
+    }
+
+    #[tokio::test]
+    async fn legacy_response_reader_paths() {
+        use tokio::io::AsyncReadExt;
+
+        let req_key = [0x11u8; 16];
+        let req_nonce = [0x22u8; 16];
+        let resp_header = 0x5a;
+        let (rk, rn) = kdf::legacy_response_keys(&req_key, &req_nonce);
+
+        // Echo mismatch → BadResponseHeader.
+        let mut head = [0x00u8, 1, 0, 0];
+        Cfb128::new_encrypt(&rk, &rn).process(&mut head);
+        let mut r = SliceReader::new(&head);
+        let e = err_of(
+            establish_response_reader(&mut r, true, 1, 1, &req_key, &req_nonce, resp_header).await,
+        );
+        assert_eq!(e.kind(), ErrorKind::BadResponseHeader);
+
+        // (b) Extra command bytes are skipped raw; the CFB stream state
+        // after the 4-byte header continues into the body.
+        let mut stream = Cfb128::new_encrypt(&rk, &rn);
+        let mut head = [resp_header, 1, 0, 3]; // byte 3: cmd_len = 3
+        stream.process(&mut head);
+        let mut wire = head.to_vec();
+        wire.extend_from_slice(&[0xDE, 0xAD, 0xBE]); // raw skip bytes
+        let piece = [0xAAu8, 0xBB];
+        let mut body = Vec::new();
+        body.extend_from_slice(&6u16.to_be_bytes()); // 4 (checksum) + 2 (piece)
+        body.extend_from_slice(&crate::hash::fnv1a32(&piece).to_be_bytes());
+        body.extend_from_slice(&piece);
+        stream.process(&mut body);
+        wire.extend_from_slice(&body);
+
+        let mut r = SliceReader::new(&wire);
+        let mut reader =
+            establish_response_reader(&mut r, true, 1, 1, &req_key, &req_nonce, resp_header)
+                .await
+                .unwrap();
+        let mut rest = Vec::new();
+        r.read_to_end(&mut rest).await.unwrap();
+        let out = reader.feed(&rest).unwrap();
+        assert_eq!(out.chunks.len(), 1);
+        assert_eq!(&out.chunks[0], &piece[..]);
+    }
+
+    #[tokio::test]
+    async fn aead_response_reader_paths() {
+        let req_key = [0x11u8; 16];
+        let req_nonce = [0x22u8; 16];
+        let resp_header = 0x5a;
+        let resp_key_full = kdf::aead_response_keys(&req_key, &req_nonce);
+        let (rk, rn) = resp_key_full;
+        let len_key_full = kdf::kdf(&rk, kdf::SALT_RESP_HEADER_LEN_KEY, &[]);
+        let len_nonce_full = kdf::kdf(&rn, kdf::SALT_RESP_HEADER_LEN_IV, &[]);
+        let hdr_key_full = kdf::kdf(&rk, kdf::SALT_RESP_HEADER_PAYLOAD_KEY, &[]);
+        let hdr_nonce_full = kdf::kdf(&rn, kdf::SALT_RESP_HEADER_PAYLOAD_IV, &[]);
+        let len_key = &len_key_full[..16];
+        let len_nonce = &len_nonce_full[..12];
+        let hdr_key = &hdr_key_full[..16];
+        let hdr_nonce = &hdr_nonce_full[..12];
+
+        // Build `sealedLen ‖ sealedHeader` for a chosen header plaintext.
+        let wire_for = |hdr_plain: &[u8]| {
+            let len_seal = crate::crypto::aead_seal(
+                AeadAlgorithm::Aes128Gcm,
+                len_key,
+                len_nonce,
+                &[],
+                &(hdr_plain.len() as u16).to_be_bytes(),
+            )
+            .unwrap();
+            let hdr_seal = crate::crypto::aead_seal(
+                AeadAlgorithm::Aes128Gcm,
+                hdr_key,
+                hdr_nonce,
+                &[],
+                hdr_plain,
+            )
+            .unwrap();
+            let mut w = len_seal;
+            w.extend_from_slice(&hdr_seal);
+            w
+        };
+
+        // (a) Corrupted length seal → auth failure propagates.
+        let mut wire = wire_for(&[resp_header, 5, 0, 0]);
+        wire[0] ^= 0xFF;
+        let mut r = SliceReader::new(&wire);
+        assert_eq!(
+            err_of(
+                establish_response_reader(&mut r, false, 3, 5, &req_key, &req_nonce, resp_header)
+                    .await
+            )
+            .kind(),
+            ErrorKind::AuthFailed
+        );
+
+        // (b) Header plaintext shorter than 4 bytes.
+        let wire = wire_for(&[resp_header, 5, 0]);
+        let mut r = SliceReader::new(&wire);
+        assert_eq!(
+            err_of(
+                establish_response_reader(&mut r, false, 3, 5, &req_key, &req_nonce, resp_header)
+                    .await
+            )
+            .kind(),
+            ErrorKind::BadResponseHeader
+        );
+
+        // (c) Echo mismatch (documented stricter-than-reference deviation).
+        let wire = wire_for(&[0x00, 5, 0, 0]);
+        let mut r = SliceReader::new(&wire);
+        assert_eq!(
+            err_of(
+                establish_response_reader(&mut r, false, 3, 5, &req_key, &req_nonce, resp_header)
+                    .await
+            )
+            .kind(),
+            ErrorKind::BadResponseHeader
+        );
+
+        // (d) Happy path: reader established on response-direction keys;
+        // a gcm stream chunk (option 5, no gp → no randomness draws) decodes.
+        let wire = wire_for(&[resp_header, 5, 0, 0]);
+        let mut r = SliceReader::new(&wire);
+        let mut reader =
+            establish_response_reader(&mut r, false, 3, 5, &req_key, &req_nonce, resp_header)
+                .await
+                .unwrap();
+        let mut writer = BodyWriter::new(3, 5, &req_key, &req_nonce, &rk, &rn).unwrap();
+        let mut rng = NoRng;
+        let mut body = Vec::new();
+        writer.write(b"resp payload", &mut rng, &mut body).unwrap();
+        let out = reader.feed(&body).unwrap();
+        assert_eq!(out.chunks.len(), 1);
+        assert_eq!(&out.chunks[0], b"resp payload");
     }
 }

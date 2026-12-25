@@ -208,3 +208,67 @@ impl std::error::Error for Error {}
 
 /// Crate result alias.
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_kind_names_stable_unique_and_boring() {
+        let kinds = [
+            ErrorKind::InvalidUuid,
+            ErrorKind::UnsupportedSecurity,
+            ErrorKind::InvalidAddress,
+            ErrorKind::Truncated,
+            ErrorKind::BadVersion,
+            ErrorKind::BadHeaderChecksum,
+            ErrorKind::AuthFailed,
+            ErrorKind::BadResponseHeader,
+            ErrorKind::BadChunkLength,
+            ErrorKind::BadChecksum,
+            ErrorKind::BadFrame,
+            ErrorKind::RemoteClosed,
+            ErrorKind::CsprngFailure,
+            ErrorKind::Eof,
+            ErrorKind::Io,
+        ];
+        let names: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
+        // Every variant maps to a distinct name (exhaustive match guard).
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        let unique = sorted.len();
+        sorted.dedup();
+        assert_eq!(unique, kinds.len());
+        assert_eq!(sorted.len(), kinds.len());
+        // Names are machine-readable slugs — never contain runtime data.
+        for n in &names {
+            assert!(
+                n.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "unexpected name shape: {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_display_detail_and_io_conversion() {
+        let e = Error::new(ErrorKind::Truncated, "wire ended");
+        assert_eq!(e.kind(), ErrorKind::Truncated);
+        assert_eq!(e.detail(), "wire ended");
+        assert_eq!(e.to_string(), "vmess: truncated (wire ended)");
+        // std::error::Error surface: no source chain (no secret context kept).
+        let as_dyn: &dyn std::error::Error = &e;
+        assert!(as_dyn.source().is_none());
+        // io::Error conversion drops the underlying message entirely: no
+        // paths, keys, or peer data can leak through errors/logs (AGENTS §2).
+        let io_err = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "secret-path /keys/uuid.pem",
+        );
+        let converted: Error = io_err.into();
+        assert_eq!(converted.kind(), ErrorKind::Io);
+        assert_eq!(converted.detail(), "stream error");
+        assert!(!converted.to_string().contains("secret"));
+        // Debug formatting stays available for diagnostics.
+        assert!(format!("{e:?}").contains("Truncated"));
+    }
+}

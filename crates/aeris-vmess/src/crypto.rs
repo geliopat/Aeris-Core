@@ -138,6 +138,9 @@ pub fn aead_seal(
                         aad,
                     },
                 )
+                // J (D-54 б3 с2): unreachable — encryption cannot fail once
+                // key length (new_from_slice) and nonce length (nonce12) are
+                // validated; the arm is defensive only.
                 .map_err(|_| Error::new(ErrorKind::AuthFailed, "aes-gcm seal"))
         }
         AeadAlgorithm::ChaCha20Poly1305 => {
@@ -151,6 +154,9 @@ pub fn aead_seal(
                         aad,
                     },
                 )
+                // J (D-54 б3 с2): unreachable — encryption cannot fail once
+                // key length (new_from_slice) and nonce length (nonce12) are
+                // validated; the arm is defensive only.
                 .map_err(|_| Error::new(ErrorKind::AuthFailed, "chacha seal"))
         }
     }
@@ -408,5 +414,113 @@ mod tests {
         assert_eq!(nonce[0], 0x01);
         assert_eq!(nonce[1], 0x02);
         assert_eq!(&nonce[2..], &[0xFFu8; 10]);
+    }
+
+    #[test]
+    fn aead_bad_nonce_length_fails_closed() {
+        // Both algorithms require exactly 12 bytes; wrong lengths must be
+        // rejected before any cipher state is created.
+        assert_eq!(
+            aead_seal(AeadAlgorithm::Aes128Gcm, &[0u8; 16], &[0u8; 11], b"", b"x")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Truncated
+        );
+        assert_eq!(
+            aead_open(
+                AeadAlgorithm::ChaCha20Poly1305,
+                &[0u8; 32],
+                &[0u8; 13],
+                b"",
+                b"x"
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Truncated
+        );
+    }
+
+    #[test]
+    fn aead_bad_key_length_fails_closed() {
+        let nonce = [0u8; 12];
+        // AES-128-GCM requires exactly 16 bytes.
+        assert_eq!(
+            aead_seal(AeadAlgorithm::Aes128Gcm, &[0u8; 15], &nonce, b"", b"x")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Io
+        );
+        assert_eq!(
+            aead_open(AeadAlgorithm::Aes128Gcm, &[0u8; 17], &nonce, b"", b"x")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Io
+        );
+        // ChaCha20-Poly1305 requires exactly 32 bytes.
+        assert_eq!(
+            aead_seal(
+                AeadAlgorithm::ChaCha20Poly1305,
+                &[0u8; 16],
+                &nonce,
+                b"",
+                b"x"
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Io
+        );
+        assert_eq!(
+            aead_open(
+                AeadAlgorithm::ChaCha20Poly1305,
+                &[0u8; 31],
+                &nonce,
+                b"",
+                b"x"
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Io
+        );
+    }
+
+    #[test]
+    fn chacha_open_auth_failure_fails_closed() {
+        let key = [0x42u8; 32];
+        let nonce = [0x07u8; 12];
+        let sealed = aead_seal(
+            AeadAlgorithm::ChaCha20Poly1305,
+            &key,
+            &nonce,
+            b"",
+            b"payload",
+        )
+        .unwrap();
+        let mut corrupt = sealed.clone();
+        corrupt[0] ^= 0xFF;
+        assert_eq!(
+            aead_open(AeadAlgorithm::ChaCha20Poly1305, &key, &nonce, b"", &corrupt)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+    }
+
+    #[test]
+    fn shake_read_bytes_stream_continuity() {
+        // Raw-byte reads must follow the same XOF order as next_u16: two
+        // sequential 5-byte reads equal one 10-byte read on a fresh stream.
+        let mut split = ShakeU16::new(b"seed");
+        let five_a = split.read_bytes(5);
+        let five_b = split.read_bytes(5);
+        let mut one = ShakeU16::new(b"seed");
+        let ten = one.read_bytes(10);
+        let mut combined = five_a;
+        combined.extend_from_slice(&five_b);
+        assert_eq!(combined, ten);
+        // Different seeds diverge.
+        let mut other = ShakeU16::new(b"seed2");
+        assert_ne!(other.read_bytes(10), ten);
+        // Zero-length reads are harmless.
+        assert!(ShakeU16::new(b"seed").read_bytes(0).is_empty());
     }
 }

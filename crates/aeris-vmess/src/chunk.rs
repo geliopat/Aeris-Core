@@ -229,6 +229,9 @@ impl BodyWriter {
                 self.outer_count = self.outer_count.wrapping_add(1);
                 aead_seal(*alg, key, &nonce, &[], piece)
             }
+            // J (D-54 б3 с2): unreachable — seal_outer is only reached for
+            // security 3|4 (write/write_piece gate on it), where
+            // outer_algorithm/outer_key are always Some.
             _ => Ok(piece.to_vec()),
         }
     }
@@ -290,6 +293,8 @@ impl BodyWriter {
         let sealed_len_value = (sealed.len() + padding_len - CIPHER_OVERHEAD) as u16;
         let (alg, key) = match (self.length_algorithm, &self.length_key) {
             (Some(a), Some(k)) => (a, k),
+            // J (D-54 б3 с2): unreachable — write_piece dispatches here only
+            // for security 3|4, where length_algorithm/length_key are Some.
             _ => return Err(Error::new(ErrorKind::UnsupportedSecurity, "length aead")),
         };
         let nonce = chunk_nonce(&self.length_nonce_base, self.length_count);
@@ -597,6 +602,10 @@ impl BodyReader {
                 let nonce = chunk_nonce(&self.length_nonce_base, self.length_count);
                 self.length_count = self.length_count.wrapping_add(1);
                 let len_plain = aead_open(alg, key, &nonce, &[], &buf[..2 + CIPHER_OVERHEAD])?;
+                // J (D-54 б3 с2): unreachable — the length seal is read from
+                // a fixed 18-byte slice, so a valid GCM open always yields
+                // exactly 2 plaintext bytes; the check is defensive fidelity
+                // for the variable-length reference reader.
                 if len_plain.len() != 2 {
                     return Err(Error::new(
                         ErrorKind::BadChunkLength,
@@ -748,6 +757,24 @@ mod tests {
     }
 
     #[test]
+    fn gcm_options_without_mask_bit_roundtrip() {
+        // The reference `compute_option` always couples global padding with
+        // the chunk-mask bit for gcm/chacha, but the public codec accepts any
+        // option byte; writer and reader must stay self-consistent for the
+        // combinations the reference never emits. Pins both false edges of
+        // the gp/mask stream branches (no stream at all; padding without
+        // masking) — no panic, no corruption, exact round-trip.
+        let payload = vec![0x33u8; 200];
+        // chunk-stream only: neither side creates a gp/mask stream.
+        assert_eq!(roundtrip(3, 1, &payload), payload);
+        // global padding without the mask bit: padLen is consumed on both
+        // sides, the length field stays unmasked.
+        assert_eq!(roundtrip(3, 1 | 8, &payload), payload);
+        // chacha behaves identically (same stream logic, other cipher).
+        assert_eq!(roundtrip(4, 1 | 8, &payload), payload);
+    }
+
+    #[test]
     fn gcm_authenticated_length() {
         let payload = vec![0x77u8; 500];
         assert_eq!(roundtrip(3, 5 | 16, &payload), payload);
@@ -832,5 +859,243 @@ mod tests {
         )
         .unwrap();
         assert!(reader.feed(&wire).is_err());
+    }
+
+    /// RNG that always fails — verifies fail-closed propagation of padding
+    /// randomness draws (a weakened source must never silently continue).
+    struct FailingRng;
+
+    impl Rng for FailingRng {
+        fn fill_random(&mut self, _buf: &mut [u8]) -> Result<()> {
+            Err(Error::new(ErrorKind::CsprngFailure, "test rng failure"))
+        }
+    }
+
+    /// Deterministically find an outer nonce whose SHAKE128 gp padLen lands
+    /// in `range` (padLen = first u16 of the stream % 64).
+    fn nonce_with_padding_in(range: std::ops::RangeInclusive<usize>) -> ([u8; 16], usize) {
+        let mut nonce = [0u8; 16];
+        loop {
+            let pad = ShakeU16::new(&nonce).next_u16() as usize % MAX_PADDING_SIZE;
+            if range.contains(&pad) {
+                return (nonce, pad);
+            }
+            nonce[0] = nonce[0].wrapping_add(1);
+        }
+    }
+
+    #[test]
+    fn unsupported_security_write_fails_closed() {
+        // security=2 is a reserved wire value: the piece layer must reject it
+        // before touching the stream (fail-closed, D-35).
+        let mut writer =
+            BodyWriter::new(2, 0, &[0u8; 16], &[0u8; 16], &[0u8; 16], &[0u8; 16]).unwrap();
+        let mut rng = TestRng(0);
+        let mut out = Vec::new();
+        let e = writer.write(b"data", &mut rng, &mut out).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::UnsupportedSecurity);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn rng_failure_propagates_fail_closed() {
+        // gp padding draws randomness; an RNG failure must surface as an
+        // error — never zero-filled padding, never a silent continue.
+        let request_key = [0x11u8; 16];
+        let (nonce, pad) = nonce_with_padding_in(1..=MAX_PADDING_SIZE);
+        assert!(pad > 0);
+
+        // Stream variant (gcm, gp without al).
+        let mut writer =
+            BodyWriter::new(3, 5 | 8, &request_key, &nonce, &request_key, &nonce).unwrap();
+        let mut rng = FailingRng;
+        let mut out = Vec::new();
+        let e = writer.write(b"payload", &mut rng, &mut out).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CsprngFailure);
+
+        // al variant (chacha, gp + al).
+        let mut writer =
+            BodyWriter::new(4, 5 | 8 | 16, &request_key, &nonce, &request_key, &nonce).unwrap();
+        let mut rng = FailingRng;
+        let mut out = Vec::new();
+        let e = writer.write(b"payload", &mut rng, &mut out).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CsprngFailure);
+    }
+
+    #[test]
+    fn zero_length_chunk_is_eof() {
+        // Reference semantics: a zero-length stream chunk terminates the body.
+        let mut reader =
+            BodyReader::new(5, 1, &[0u8; 16], &[0u8; 16], &[0u8; 16], &[0u8; 16]).unwrap();
+        let out = reader.feed(&[0x00, 0x00]).unwrap();
+        assert!(out.eof);
+        assert!(out.chunks.is_empty());
+        // Subsequent feeds stay at EOF without producing chunks.
+        let out = reader.feed(b"trailing").unwrap();
+        assert!(out.eof);
+        assert!(out.chunks.is_empty());
+    }
+
+    #[test]
+    fn legacy_chunk_checksum_failures() {
+        let request_key = [0x11u8; 16];
+        let request_nonce = [0x22u8; 16];
+        let encrypt = |plain: &[u8]| {
+            let mut buf = plain.to_vec();
+            Cfb128::new_encrypt(&request_key, &request_nonce).process(&mut buf);
+            buf
+        };
+
+        // Truncated checksum field: length field says 3, so the 4-byte FNV
+        // field cannot fit — the payload region is too short.
+        let plain = [0x00u8, 0x03, 0xAA, 0xBB, 0xCC];
+        let wire = encrypt(&plain);
+        let mut reader = BodyReader::new(
+            1,
+            1,
+            &request_key,
+            &request_nonce,
+            &request_key,
+            &request_nonce,
+        )
+        .unwrap();
+        assert_eq!(reader.feed(&wire).unwrap_err().kind(), ErrorKind::Truncated);
+
+        // Bad checksum: valid framing, wrong FNV trailer (deliberately off
+        // by one from the true hash — a guaranteed mismatch).
+        let piece = [0x01u8, 0x02, 0x03, 0x04];
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&8u16.to_be_bytes()); // 4 (checksum) + 4 (piece)
+        plain.extend_from_slice(&(fnv1a32(&piece) ^ 1).to_be_bytes());
+        plain.extend_from_slice(&piece);
+        let wire = encrypt(&plain);
+        let mut reader = BodyReader::new(
+            1,
+            1,
+            &request_key,
+            &request_nonce,
+            &request_key,
+            &request_nonce,
+        )
+        .unwrap();
+        assert_eq!(
+            reader.feed(&wire).unwrap_err().kind(),
+            ErrorKind::BadChecksum
+        );
+    }
+
+    #[test]
+    fn al_reader_rejects_missing_length_aead() {
+        // security=5 combined with the authenticated-length bit is a
+        // nonsensical configuration: no length algorithm exists, decoding
+        // must fail closed rather than misparse the stream.
+        let mut reader = BodyReader::new(
+            5,
+            OPT_CHUNK_STREAM | OPT_AUTHENTICATED_LENGTH,
+            &[0u8; 16],
+            &[0u8; 16],
+            &[0u8; 16],
+            &[0u8; 16],
+        )
+        .unwrap();
+        let e = reader.feed(&[0u8; 2 + CIPHER_OVERHEAD]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::UnsupportedSecurity);
+    }
+
+    #[test]
+    fn al_decode_error_paths() {
+        let request_key = [0x11u8; 16];
+        let request_nonce = [0x22u8; 16];
+        let length_key = &kdf::kdf(&request_key, SALT_AUTH_LEN, &[])[..16];
+        let seal_len = |value: &[u8]| {
+            aead_seal(
+                AeadAlgorithm::Aes128Gcm,
+                length_key,
+                &chunk_nonce(&request_nonce, 0),
+                &[],
+                value,
+            )
+            .unwrap()
+        };
+        // option: chunk-stream | gp | al (mask is never combined with al).
+        let option = OPT_CHUNK_STREAM | OPT_GLOBAL_PADDING | OPT_AUTHENTICATED_LENGTH;
+        // Outer nonce whose padLen lands in [17, 63]: large enough to exceed
+        // the minimum chunk length (16) and to drive the EOF boundary.
+        let (outer_nonce, pad) = nonce_with_padding_in(17..=MAX_PADDING_SIZE);
+
+        // Padding exceeds the sealed length (length = 0 + 16 < pad).
+        let seal = seal_len(&0u16.to_be_bytes());
+        let mut reader = BodyReader::new(
+            3,
+            option,
+            &request_key,
+            &request_nonce,
+            &request_key,
+            &outer_nonce,
+        )
+        .unwrap();
+        assert_eq!(
+            reader.feed(&seal).unwrap_err().kind(),
+            ErrorKind::BadChunkLength
+        );
+
+        // Sealed length exactly cancels the padding → zero-length chunk = EOF.
+        let seal = seal_len(&((pad as u16 - 16).to_be_bytes()));
+        let mut reader = BodyReader::new(
+            3,
+            option,
+            &request_key,
+            &request_nonce,
+            &request_key,
+            &outer_nonce,
+        )
+        .unwrap();
+        let out = reader.feed(&seal).unwrap();
+        assert!(out.eof);
+        assert!(out.chunks.is_empty());
+    }
+
+    #[test]
+    fn al_dribble_pending_chunk() {
+        // Multi-feed decode of an al chunk exercises the pending-chunk park
+        // and resume paths.
+        let request_key = [0x11u8; 16];
+        let request_nonce = [0x22u8; 16];
+        let (outer_nonce, _pad) = nonce_with_padding_in(1..=MAX_PADDING_SIZE);
+        let option = OPT_CHUNK_STREAM | OPT_GLOBAL_PADDING | OPT_AUTHENTICATED_LENGTH;
+        let payload = b"al dribble payload!!";
+
+        let mut writer = BodyWriter::new(
+            3,
+            option,
+            &request_key,
+            &request_nonce,
+            &request_key,
+            &outer_nonce,
+        )
+        .unwrap();
+        let mut rng = TestRng(9);
+        let mut wire = Vec::new();
+        writer.write(payload, &mut rng, &mut wire).unwrap();
+        // Wire layout: length seal (18) ‖ sealed piece ‖ pad bytes.
+        assert!(wire.len() > 18 + payload.len());
+
+        let mut reader = BodyReader::new(
+            3,
+            option,
+            &request_key,
+            &request_nonce,
+            &request_key,
+            &outer_nonce,
+        )
+        .unwrap();
+        // Fragment 1: length seal complete, piece/padding incomplete → parked.
+        let out = reader.feed(&wire[..30]).unwrap();
+        assert!(out.chunks.is_empty());
+        assert!(!out.eof);
+        // Fragment 2: completes the chunk.
+        let out = reader.feed(&wire[30..]).unwrap();
+        assert_eq!(out.chunks.len(), 1);
+        assert_eq!(&out.chunks[0], payload);
     }
 }
