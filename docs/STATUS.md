@@ -2428,3 +2428,79 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   P3-E (интеграция + браузерная реплика [D-49](DECISIONS.md)/
   [D-50](DECISIONS.md)), пост-аудит [D-46](DECISIONS.md).
 
+## Срез 2026-12-25 (P3-C C.4: TUN — транспорт RIPS: грамматики, CC-набор, TCP-машина + движок, крейты `aeris-rips` + `aeris-tun`)
+
+- **Объём и метод**: ветка `p3c-tun`. C.4 плана P3-C (TUN, этап 9,
+  TUN-01/TUN-02): транспортный слой нативного RIPS-стека. Чистая
+  комната по запиненным ревизиям (UPSTREAM-LICENSES §«P3-C C.4
+  референс-ревизии»): mipstack `9a80a07` (MPL-2.0 — TCP/CC
+  грамматика), Xray `cb0b20e` v26.12.22 (MPL-2.0 — TCP-движок),
+  sing-tun `28b73db` / gvisor `e2cbcd6` (Apache-2.0 — границы
+  заголовков, буферы). Код не копировался; `#![forbid(unsafe_code)]`
+  (D-35). CC-набор: выбираемое {cubic, bbr, bbr3} — уточнение
+  владельца 25.12 («добавляй только если могут быть лучше трёх»);
+  reno исключён из выбираемого набора, конфиг-маппинг `reno`→cubic +
+  явная Info-диагностика, неизвестное — отказ парсинга (PARITY §8).
+- **C.4a** (коммиты `e4c0880` + `1093160` + `491232e`): `seqnum`
+  (RFC 1982 арифметика последовательностей), `tcp` (заголовок +
+  опции + Acceptable/TCPValid/Encode), `checksum` (RFC 1071), `udp`
+  (UDPValid паритет nf_conntrack + правила чексумм + Normalize),
+  `icmp4`, `icmp6`, `ndp` + `ndp_options` (NS/NA/RS/RA + опции;
+  ошибки NdpTooShort/NdpBadType/NdpOptionMalformed).
+- **C.4b** (коммиты `7fed75c` + `ae72f3b`): трейт
+  `CongestionControl` + CUBIC (дефолт) + HyStart++ (RFC 9406,
+  внутренний модификатор старта CUBIC) + BBR v1 (probeBW/probeRTT/
+  drain, BtlBw/RTprop) + BBR v3 (ECN, ускоренный refill,
+  loss-avoidance — draft-cardwell-iccrg); `aeris-tun`: конфиг-
+  маппинг + resolve стека/CC.
+- **C.4c** (коммиты `b6486dc` + `8fd5f12` + `946aad0` + `d29e67f` +
+  `94cbd64` + `4705b76` + `77c53c2`): TCP-машина состояний
+  (RFC 793/9293): `sack` (скорборд RFC 2018 кап 1024 + wire-блоки
+  4/3 с timestamps), `rto` + `timer` (RFC 6298 + tick-гранулярность
+  Xray: порог 3 тика, удвоение, потолок 600 тиков, 5 SYN-ретранс-
+  миссий + give-up, window-пробы каждые 10 тиков, FIN-linger 30 с),
+  `state` (машина §3.10.7, строгий RST-вердикт RFC 5961, TIME-WAIT
+  2·MSL + Linux-совместимый refresh, simultaneous open), `xmit`
+  (send-half Xray: cwnd/ssthresh, RACK-стиль recovery-exit, HoL-
+  ретрансмиссия, TLP-грамматика), `rcv` (конвейер receive 756-833
+  в точном порядке эталона, буферы 1..20 КиБ gvisor-parity, полка
+  удержания кап 1024), `keepalive` (15с/15с/1024 `tun_defaults`),
+  `engine` (интеграция: dial/ingest/tick/write/read/close/
+  take_outbox — паритет Xray `tcpConn`, инъекция часов,
+  детерминизм D-54).
+- **Проверено (гейты, exit 0)**: fmt 0; clippy -D warnings 0;
+  тесты: aeris-rips lib **729 PASSED** (C.4a 259 + CC-раунды +
+  C.4c: sack 48, rto 10, timer 15, state 66, xmit 62, rcv 49,
+  keepalive 18, engine 35 — сценарии движка протрассированы вручную
+  до прогона, D-54); aeris-tun + aeris-config 154 PASSED (C.4b).
+  Workspace-гейты C.4a: deny 0, check_docs 0. Покрытие
+  (полный снос `llvm-cov-target` перед каждым замером): все модули
+  C.4 — 100% Lines/Regions/Functions (engine 1213, xmit 1365,
+  state 823, rcv 709, timer 304, keepalive 230 инстр. строк),
+  TOTAL aeris-rips **99.65% Lines**.
+- **Дивергенции (задокументированы в коде + PARITY §8)**: TIME-WAIT
+  RFC vs мгновенный аборт Xray; close до установки → RST vs Xray-FIN;
+  TLP-проводка и пейсер → C.7 (планировщик); MSS-фолбэк 536; PSH
+  queue-tail; обработка ACK за sequence-приемлемостью vs
+  безусловный `acknowledge()` Xray; строгий RST-вердикт RFC 5961 vs
+  пермиссивная формула Xray 481; полная машина состояний vs
+  lightweight без состояний (RIPS шире — «не хуже mips»).
+- **Не проверено и почему / ограничения (D-36)**: живые драйверные
+  прогоны — F4 (нет прав администратора на dev-хосте, §9.3); замеры
+  throughput/latency/CPU против эталонной линейки — C.6 (MIPS-
+  сравнение обязательное, TUN-01/D-26); TLP/пейсер-проводка,
+  forwarder-семантика, байтовая кодировка/чексумма TUN-кадров —
+  C.5/C.7; ModerateReceiveBuffer — N/A (явный drain, задокументировано
+  в `rcv`); zero-copy keep-путь буферного retention — C.7. CI на
+  `77c53c2` — после пуша (однократная проверка; при fail — фикс на
+  ветке).
+- **Следующий шаг по D-42**: C.5 (маршруты/routes + исключения
+  TUN/DPI/core + согласование WFP/Kill Switch TUN-02 — интеграционные
+  тесты на реальных Windows) → C.6 (MIPS-сравнение + замеры —
+  throughput/latency/CPU + стабильность, обязательное) → C.7
+  (интеграция в `aeris-core`: вход TUN → метаданные → правила →
+  группа + device-слой/MTU + forwarder-семантика + пейсер/TLP-
+  проводка + тесты зацикливания DNS↔proxy), затем P3-D (DPI) →
+  P3-E (интеграция + браузерная реплика [D-49](DECISIONS.md)/
+  [D-50](DECISIONS.md)), пост-аудит [D-46](DECISIONS.md).
+

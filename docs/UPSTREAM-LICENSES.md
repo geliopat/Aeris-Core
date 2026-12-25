@@ -58,3 +58,24 @@ Preliminary project-license candidate: GPL-3.0 for Aeris and Aeris-Core if compa
 переработки). Обновление списка — отдельное решение с повторной
 скачкой/конверсией/сверкой и обновлением хэшей (процедура —
 `data/README.md`).
+
+## P3-C C.4 референс-ревизии (2026-12-25)
+
+Срез C.4 (транспорт RIPS, крейты `aeris-rips` + `aeris-tun`, ветка
+`p3c-tun`, коммиты `e4c0880`..`77c53c2`) — чистая комната (D-26/D-40)
+по запиненным ниже ревизиям: код апстрима НЕ копировался —
+диктовалась собственная реализация по семантике/RFC-поведению.
+`#![forbid(unsafe_code)]` (D-35).
+
+| Референс | Ревизия | Лицензия | Использование в C.4 |
+|---|---|---|---|
+| [MetaCubeX/mipstack](https://github.com/MetaCubeX/mipstack) | `9a80a07eaeb9404d5bf416288e989ba7f947c899` | MPL-2.0 | TCP/CC грамматика: машина состояний, приемлемость Table 6, динамика CC, TLP-грамматика, keepAlive |
+| [XTLS/Xray-core](https://github.com/XTLS/Xray-core) | `cb0b20e` (v26.12.22) | MPL-2.0 | TCP-движок `proxy/tun/tcp_lightweight.go`: порядок конвейера input/acknowledge/receive, таймеры, close |
+| [metacubex/sing-tun](https://github.com/metacubex/sing-tun) | `28b73db26483ea2360c2890c510d1737fc4bf5cc` (v0.4.30) | Apache-2.0 | Линейка C.3: границы транспорт-заголовков (грамматики C.4a) |
+| [metacubex/gvisor](https://github.com/metacubex/gvisor) | `e2cbcd6e74001f78951025900d9b3fee1664d6c2` | Apache-2.0 | Лимиты буферов/очередей (1..20 КиБ), семантика SACK-скорборда |
+
+Xray-находки приняты как РЕШЕНИЯ (журнал сверки «сравни с xray tun,
+перенеси полезные решения» — указание владельца 25.12), не как
+копия. Лицензии относятся к указанным ревизиям; перед любым
+заимствованием/распространением — отдельная проверка конкретных
+файлов и уведомлений по [DEPENDENCY-POLICY](DEPENDENCY-POLICY.md).
