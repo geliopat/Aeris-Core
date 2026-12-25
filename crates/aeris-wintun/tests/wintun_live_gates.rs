@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 
-use aeris_wintun::{WintunError, WintunLibrary};
+use aeris_wintun::{WintunError, WintunLibrary, WintunLoggerLevel};
 
 /// Load the library when the env gate is present; `None` skips the test.
 fn library() -> Option<WintunLibrary> {
@@ -100,4 +100,21 @@ fn adapter_lifecycle_is_explicit_with_or_without_driver() {
         }
         Err(other) => panic!("unexpected adapter creation error: {other}"),
     }
+}
+
+#[test]
+fn logger_registration_roundtrip() {
+    let Some(library) = library() else {
+        eprintln!("skip: no AERIS_WINTUN_DLL");
+        return;
+    };
+    // C.5d: WintunSetLogger is a pure user-mode global setter — the
+    // call itself needs no admin rights or driver. Register a sink,
+    // then disable it (None = the pinned disable path). Message
+    // delivery needs adapter activity (driver) — out of this gate's
+    // scope; the pinned concurrency contract lives on the callback type.
+    extern "system" fn sink(_level: WintunLoggerLevel, _timestamp: u64, _message: *const u16) {}
+    library.set_logger(Some(sink));
+    library.set_logger(None);
+    println!("logger registered + disabled (delivery needs driver activity)");
 }

@@ -22,9 +22,10 @@
 //!
 //! # Deferred surface
 //!
-//! `WintunSetLogger` (concurrent callback serialization — diagnostics
-//! consolidation slice) and `WintunDeleteDriver` (installer/uninstaller
-//! concern, stage 12) are intentionally not bound here.
+//! `WintunDeleteDriver` (installer/uninstaller concern, stage 12) is
+//! intentionally not bound here. `WintunSetLogger` was deferred in C.2
+//! and bound in C.5d (diagnostics consolidation — see `set_logger` and
+//! [`decode_logger_message`]).
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
@@ -242,6 +243,82 @@ type ReceivePacketFn = unsafe extern "system" fn(SessionHandle, *mut u32) -> *mu
 type ReleaseReceivePacketFn = unsafe extern "system" fn(SessionHandle, *const u8);
 type AllocateSendPacketFn = unsafe extern "system" fn(SessionHandle, u32) -> *mut u8;
 type SendPacketFn = unsafe extern "system" fn(SessionHandle, *const u8);
+/// `WintunSetLogger` signature (pinned wintun.h: a single nullable
+/// callback parameter — no context pointer; `None` disables).
+type SetLoggerFn = unsafe extern "system" fn(Option<WintunLoggerCallback>);
+
+/// Wintun logger message level (pinned wintun.h `WINTUN_LOGGER_LEVEL`:
+/// an anonymous enum with implicit values 0/1/2; the supported-target
+/// toolchain (MSVC, Windows x64) defaults the underlying type to int —
+/// `repr(i32)` matches that ABI; the driver emits only the defined
+/// values).
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WintunLoggerLevel {
+    /// `WINTUN_LOG_INFO` (informational).
+    Info = 0,
+    /// `WINTUN_LOG_WARN` (warning).
+    Warn = 1,
+    /// `WINTUN_LOG_ERR` (error).
+    Error = 2,
+}
+
+/// Wintun logger callback (pinned wintun.h `WINTUN_LOGGER_CALLBACK`;
+/// `CALLBACK` is the system ABI). Pinned contract (wintun.h verbatim
+/// semantics): the new logger MAY be called from various threads
+/// CONCURRENTLY — a sink that requires serialization must handle it
+/// inside the sink. Defensive engineering note (NOT a header quote):
+/// a sink must not re-enter wintun from the callback — the logger runs
+/// on driver threads, and re-entry risks deadlock against the driver's
+/// own serialization.
+///
+/// `timestamp_100ns`: 100-nanosecond intervals since 1601-01-01 UTC
+/// (the FILETIME epoch; pinned wintun.h). `message`: NUL-terminated
+/// wide string (`_In_z_ LPCWSTR`) — decode with [`decode_logger_message`].
+pub type WintunLoggerCallback = extern "system" fn(WintunLoggerLevel, u64, *const u16);
+
+/// Defensive bound for the logger message scan (code units): the pinned
+/// `_In_z_` contract guarantees NUL termination; a violating producer
+/// must not turn the decode into an unbounded read.
+const MAX_LOGGER_MESSAGE_UNITS: usize = 4096;
+
+/// Decode a logger callback message pointer (lossy UTF-16 up to the
+/// terminating NUL, bounded by [`MAX_LOGGER_MESSAGE_UNITS`]). A NULL
+/// input decodes to the empty string defensively (the pinned contract
+/// never sends one).
+///
+/// Safety of the raw pointer rests on the pinned wintun.h contract:
+/// inside a logger callback `message` is a valid NUL-terminated wide
+/// string for the callback's duration. The scan is total and
+/// defensive (null guard + hard bound), so even a contract-violating
+/// producer cannot turn the decode into an unbounded read.
+// Scoped exception (AGENTS §3): the only intended call sites are
+// extern sink functions receiving the contract-guaranteed pointer
+// from the driver; marking the helper `unsafe` would add ceremony
+// there without a safety benefit, and the defensive bound removes
+// the over-read hazard the lint guards against.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "FFI decode helper: validity guaranteed by the pinned wintun logger callback contract; null-guarded and bounded scan cannot over-read"
+)]
+#[must_use]
+pub fn decode_logger_message(message: *const u16) -> String {
+    if message.is_null() {
+        return String::new();
+    }
+    // SAFETY: `message` points at the driver's callback buffer, valid
+    // for the duration of the callback; the scan stops at the first
+    // NUL (contract-guaranteed) or at the defensive bound; the slice
+    // stays within the same allocation.
+    let units = unsafe {
+        let mut end = 0usize;
+        while end < MAX_LOGGER_MESSAGE_UNITS && *message.add(end) != 0 {
+            end += 1;
+        }
+        std::slice::from_raw_parts(message, end)
+    };
+    String::from_utf16_lossy(units)
+}
 
 /// Resolved function table of one loaded wintun.dll instance.
 #[derive(Clone, Copy)]
@@ -258,6 +335,7 @@ struct WintunFns {
     release_receive_packet: ReleaseReceivePacketFn,
     allocate_send_packet: AllocateSendPacketFn,
     send_packet: SendPacketFn,
+    set_logger: SetLoggerFn,
 }
 
 /// A loaded wintun.dll instance with its resolved function table.
@@ -473,7 +551,7 @@ impl WintunLibrary {
 
     fn from_module(module: HMODULE) -> Result<Self, WintunError> {
         // J (P3-C C.2): unit tests exercise the FIRST symbol only (via a
-        // non-wintun DLL mismatch); the remaining eleven resolve only with
+        // non-wintun DLL mismatch); the remaining twelve resolve only with
         // the official wintun.dll — live gate tests/wintun_live_gates.rs.
         let fns = WintunFns {
             create_adapter: resolve_symbol!(module, "WintunCreateAdapter", CreateAdapterFn)?,
@@ -504,6 +582,8 @@ impl WintunLibrary {
                 AllocateSendPacketFn
             )?,
             send_packet: resolve_symbol!(module, "WintunSendPacket", SendPacketFn)?,
+            // C.5d: diagnostics wiring (deferred surface of C.2 closed).
+            set_logger: resolve_symbol!(module, "WintunSetLogger", SetLoggerFn)?,
         };
         Ok(Self { module, fns })
     }
@@ -584,6 +664,33 @@ impl WintunLibrary {
             return Err(WintunError::DriverNotLoaded);
         }
         Ok(version)
+    }
+
+    /// Set the process-global wintun logger (pinned wintun.h
+    /// `WintunSetLogger`); `None` disables it (the pinned contract
+    /// allows a NULL callback).
+    ///
+    /// Concurrency contract (pinned wintun.h): the new logger MAY be
+    /// called from various threads CONCURRENTLY — a sink that requires
+    /// serialization handles it inside the sink. Defensive note (not a
+    /// header quote): the sink must not re-enter wintun (the logger
+    /// runs on driver threads; re-entry risks deadlock). The pinned
+    /// header does not document thread-safety of `WintunSetLogger`
+    /// itself: register early (start-up) before device activity, or
+    /// treat a mid-run switch as a race inherent to the API.
+    ///
+    /// Infallible: a pure user-mode global setter with no failure
+    /// channel; symbol presence is guaranteed by load-time resolution.
+    // J (P3-C C.5d): the call itself needs the official wintun.dll —
+    // live gate tests/wintun_live_gates.rs (message delivery needs
+    // driver activity).
+    pub fn set_logger(&self, callback: Option<WintunLoggerCallback>) {
+        // SAFETY: `self.fns.set_logger` is a resolved export of the
+        // loaded module (load-time resolution); the argument is
+        // pointer-sized (the `Option<fn>` null niche matches the pinned
+        // nullable parameter); a `Some` callback is code — a function
+        // pointer valid for the process lifetime.
+        unsafe { (self.fns.set_logger)(callback) };
     }
 }
 
@@ -1046,6 +1153,44 @@ mod tests {
             Err(WintunError::LibraryUnavailable(_)) => {} // expected absence.
             Err(other) => panic!("unexpected load_default error: {other}"),
         }
+    }
+
+    // ----- C.5d logger diagnostics (decode: no DLL needed) -----
+
+    #[test]
+    fn logger_level_discriminants_match_pinned_header() {
+        // wintun.h WINTUN_LOGGER_LEVEL: INFO/WARN/ERR = 0/1/2.
+        assert_eq!(WintunLoggerLevel::Info as i32, 0);
+        assert_eq!(WintunLoggerLevel::Warn as i32, 1);
+        assert_eq!(WintunLoggerLevel::Error as i32, 2);
+    }
+
+    #[test]
+    fn decode_logger_message_matrix() {
+        // NULL decodes defensively to empty (the contract never sends one).
+        assert_eq!(decode_logger_message(ptr::null()), "");
+        // Empty message: NUL immediately.
+        let empty: Vec<u16> = vec![0];
+        assert_eq!(decode_logger_message(empty.as_ptr()), "");
+        // ASCII roundtrip up to the NUL.
+        let ascii: Vec<u16> = "adapter up"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        assert_eq!(decode_logger_message(ascii.as_ptr()), "adapter up");
+        // Non-ASCII roundtrips through UTF-16 code units.
+        let uni: Vec<u16> = "туннель".encode_utf16().chain(std::iter::once(0)).collect();
+        assert_eq!(decode_logger_message(uni.as_ptr()), "туннель");
+        // A lone surrogate decodes lossily (replacement char), no panic.
+        let surrogate: Vec<u16> = vec![0xD800, 0];
+        assert_eq!(decode_logger_message(surrogate.as_ptr()), "\u{FFFD}");
+        // A contract-violating producer (no NUL within the bound) must
+        // not hang or read out of bounds: the decode stops at the bound.
+        let bounded: Vec<u16> = vec![b'x' as u16; MAX_LOGGER_MESSAGE_UNITS];
+        assert_eq!(
+            decode_logger_message(bounded.as_ptr()).len(),
+            MAX_LOGGER_MESSAGE_UNITS
+        );
     }
 
     /// Deterministic-ish unique suffix for temp file names (no rand dep:

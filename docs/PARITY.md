@@ -82,7 +82,7 @@
 
 | Фича | Mihomo | Aeris | Этап |
 |---|---|---|---|
-| TUN (Wintun/системный) | ✅ stack gvisor/mixed/system + маршруты | 🟡 влит (C.1+C.2a+C.3, 25.12): крейт `aeris-tun` — типизированная модель tun-секции (полный набор `RawTun` + дефолты эталона), деривация IPv4-/30 из fake-ip-range, IPv6-гейт, детерминированный резолв стека с явной диагностикой (Auto: RIPS только при стабильности, иначе System с причиной; Mixed — обе половины; fail-closed без тихих смен политики); крейт `aeris-wintun` — FFI-граница Wintun (restricted-load DLL, RAII adapter/session/ring-пакеты, типизированный маппинг ошибок; 12 юнит + 2 L-гейта); крейт `aeris-rips` — ядро нативного RIPS-стека (IPv4/IPv6 заголовки + грамматики опций, цепочка IPv6 extension headers, реассембли фрагментов v4/v6 с Linux-parity лимитами, CIDR-маршрутизация + LPM; 144 юнит; находки и матрица паритета — §8); парсинг сам по себе TUN-01 НЕ закрывает (TESTING) | транспорт RIPS (TCP SACK/RACK + cubic/bbr/bbr3/reno, UDP, ICMP+ND) — C.4; диагностики/очереди — C.5; device-слой + применение MTU + forwarder-семантика — C.7; живые драйверные гейты — F4 (§9.3, физический блокер); MIPS-сравнение — C.6 (обязательное) |
+| TUN (Wintun/системный) | ✅ stack gvisor/mixed/system + маршруты | 🟡 влит (C.1+C.2a+C.3+C.4+C.5, 25.12): крейт `aeris-tun` — типизированная модель tun-секции (полный набор `RawTun` + дефолты эталона), деривация IPv4-/30 из fake-ip-range, IPv6-гейт, детерминированный резолв стека с явной диагностикой (Auto: RIPS только при стабильности, иначе System с причиной; Mixed — обе половины; fail-closed без тихих смен политики); крейт `aeris-wintun` — FFI-граница Wintun (restricted-load DLL, RAII adapter/session/ring-пакеты, типизированный маппинг ошибок; 14 юнит + 3 L-гейта (C.5d: логгер-диагностика)); крейт `aeris-rips` — ядро нативного RIPS-стека (IPv4/IPv6 заголовки + грамматики опций, цепочка IPv6 extension headers, реассембли фрагментов v4/v6 с Linux-parity лимитами, CIDR-маршрутизация + LPM — C.3; транспорт TCP/CC + UDP + ICMP/ND — C.4; находки и матрица паритета — §8); маршруты + Kill Switch/WFP-план + рантайм-применение — C.5 (§7); парсинг сам по себе TUN-01 НЕ закрывает (TESTING) | транспорт RIPS (TCP SACK/RACK + cubic/bbr/bbr3/reno, UDP, ICMP+ND) — C.4; диагностика Wintun — C.5d (влита; мост в лог-канал ядра — при появлении канала, backend OBS-01 — кандидат); очереди по-флоу (UDP 1024/флоу + кап датаграмм NIC) + device-слой + применение MTU + forwarder-семантика — C.7; живые драйверные гейты — F4 (§9.3, физический блокер); MIPS-сравнение — C.6 (обязательное) |
 | DNS-резолверы (udp/tcp/tls/https/quic/system/dhcp/rcode) | ✅ полный набор | ✅ **закрыто P3-A (24.12)**: полный набор схем эндпоинтов эталона — `udp://`/`tcp://` (IP-литералы, документированное отклонение: именованные хосты → fail-closed `BadEndpoint`), `tls://`/`https://`/`http://` (DoH plaintext HTTP/1.1)/`quic://`, `system://` (адаптерные NS: oper-up+gateway-фильтр, дедуп, flush 5 мин; пустой список → fail-closed без неявного публичного фолбэка), `dhcp://<iface>` (чистая комната RFC 2131: DISCOVER→OFFER, фильтр xid/53/опция 6, кэш 1 ч, таймаут 60 с; легаси-алиас `dhcp://system` → system), `rcode://` (синтез QR=1+rcode без сети/кэша); EDNS0 4096 в plain-запросах + правило TC=1→TCP-ретрай (паритет `dns/client.go`); `ts://`/`et://` вне парити-контракта → `BadEndpoint`. Отклонения (задокументированы): system/dhcp — последовательный фолловер вместо параллельной гонки эталона; IPv6 с ненулевым zone id пропускается; `udp/tcp` только IP-литералы | живой матрикс-гейт PASS (стенд DoH/UDP53/TCP53 + публичные); юнит-гейт TC→TCP с локальным стендом; системный/DHCP/hosts-зонд 24.12 (см. STATUS P3-A: DNS роутера владельца не отвечает — сетевое свойство); DoQ живой гейт — фоллоуау F2 (§9) |
 | fake-ip / redir-host / normal | ✅ | ✅ **закрыто P3-A (24.12)** в объёме DNS-контура: `enhanced-mode` (normal/fake-ip/redir-host, дефолт redir-host) + гейты `use-hosts`/`use-system-hosts` (дефолт true) в `DnsPolicy`/`RawDnsConfig`; fake-ip-движок строится из конфига (`fake_ip_engine`: диапазон из `fake-ip-range`, дефолт 198.18.0.1/16, обязательный IPv4-префикс; фильтры из `fake-ip-filter`); `fake-ip-ttl` (дефолт 1, мин 1) штампует TTL синтетических ответов; порядок слоёв как в эталоне: hosts (конфиг+системный файл) → fake-ip → резолвер; redir-host-mapping — уровень connection-метаданных (туннельная проводка), этап 11 | рантайм-интеграция mapping в движок — этап 11 |
 | DNS-политики (nameserver-policy, default-nameserver, proxy-server-nameserver, fallback + fallback-filter) | ✅ | 🟡 влит (этап 7): парсер Mihomo-формата эндпоинтов (#Группа-суффикс), longest-suffix policy-матчинг, hosts-приоритет, fallback-фильтр, оркестратор (bootstrap→транспорт→кэш→фолбэк); живой сквозной гейт PASS; P3-A: оркестратор обрабатывает все виды эндпоинтов (system/dhcp/rcode включены), порядок слоёв hosts→fake-ip→резолвер как в эталоне | рантайм-интеграция в движок — этап 11 |
@@ -119,7 +119,7 @@ D-34-мониторинг (оценка по D-26 при появлении в �
 |---|---|---|---|
 | DPI-механизм (Zapret2-семантика как полноценный outbound) | Zapret2/Flowseal | ❌ (D-31 закреплён; `dpi: unavailable` честно) | этап 10 |
 | WinDivert | ✅ | ❌ | этап 10 |
-| Kill Switch / независимые циклы VPN/DNS/DPI | — | 🟡 влит (C.5b+C.5c, 25.12): грамматика режимов {off, proxy-only, strict, persistent} + WFP-план как чистые данные (`aeris-tun::killswitch`), YAML-контракт `kill-switch.mode` зафиксирован до кода (CONFIGURATION §6, ARCHITECTURE §5); рантайм-применение через `fwpuclnt` — крейт `aeris-wfp` (FFI-граница) + мост `aeris-tun::wfp_bridge` (C.5c), живой гейт `AERIS_WFP_LIVE` (админ, F4 §9.3); интеграция в оркестратор — C.7 | независимые циклы VPN/DNS/DPI — C.7/этап 11 |
+| Kill Switch / независимые циклы VPN/DNS/DPI | — | 🟡 влит (C.5b+C.5c+C.5d, 25.12): грамматика режимов {off, proxy-only, strict, persistent} + WFP-план как чистые данные (`aeris-tun::killswitch`), YAML-контракт `kill-switch.mode` зафиксирован до кода (CONFIGURATION §6, ARCHITECTURE §5); рантайм-применение через `fwpuclnt` — крейт `aeris-wfp` (FFI-граница) + мост `aeris-tun::wfp_bridge` (C.5c), живой гейт `AERIS_WFP_LIVE` (админ, F4 §9.3); интеграционный гейт плана через мост+движок — `aeris-tun/tests/wfp_plan_gates.rs` (C.5d); интеграция в оркестратор — C.7 | независимые циклы VPN/DNS/DPI — C.7/этап 11 |
 
 ## 8. Сводка разрывов по приоритету
 
@@ -346,7 +346,7 @@ workspace НЕТ — собственный микробенч-харнесс (s
 throughput (Mpps/Gbps), latency p50/p99, CPU/пакет, идентичные
 workload'ы RIPS vs gvisor-линейка vs системный стек; стабильность:
 мутационный корпус на каждый парсер, ресурсные лимиты (фрагменты —
-реализованы; TCP-буферы 1..20 КиБ — C.4; очереди/таймауты — C.5),
+реализованы; TCP-буферы 1..20 КиБ — C.4; таймауты — C.3/C.4; очереди по-флоу (UDP 1024/флоу) + кап датаграмм NIC — C.7),
 ни один невалидный пакет не роняет процесс, soak-прогон
 #[ignore]/env-гейт (прецедент `wintun_live_gates`).
 
@@ -420,10 +420,8 @@ workload'ы RIPS vs gvisor-линейка vs системный стек; ста
    N/A (явный drain, задокументировано в `rcv`); zero-copy
    keep-путь буферного retention (находка 13) — C.7.
 
-**P3-C C.5 находки (25.12, промежуточная запись — будет дополнена на
-закрытии C.5d) — маршруты + Kill Switch/WFP-план + WFP-рантайм
-(`aeris-tun`, `aeris-wfp`, ветка `p3c-tun`, коммиты `b0bef81` + C.5b +
-C.5c).**
+**P3-C C.5 находки (25.12, закрыто C.5d) — маршруты + Kill Switch/WFP-план + WFP-рантайм + диагностика
+(`aeris-tun`, `aeris-wfp`, `aeris-wintun`, ветка `p3c-tun`, коммиты `b0bef81` + C.5b + C.5c + C.5d).**
 
 Чистая комната по запиненным ревизиям (UPSTREAM-LICENSES §«P3-C C.4
 референс-ревизии»): sing-tun `28b73db` (маршруты/шлюзы/strict-route
@@ -509,9 +507,42 @@ WFP-лестница), mihomo `af0c8cd6` (смешанные `route-address` с�
    wfp_live_gates -- --nocapture` в elevated-оболочке. Покрытие:
    `aeris-wfp` 88.30% Lines (остаток — FFI-оболочки, достижимые
    только с админом, + ветка отказа `UuidCreate`, недостижимая без
-   fault-injection); `aeris-tun` мост 100% Lines; WintunSetLogger-
-   диагностика + интеграционные гейты — C.5d; интеграция плана в
+   fault-injection); `aeris-tun` мост 100% Lines; интеграция плана в
    оркестратор — C.7.
+9. **C.5d — диагностика Wintun + интеграционные гейты (закрытие C.5)**:
+   отложенная поверхность C.2a забинжена: `WintunSetLogger` →
+   `WintunLibrary::set_logger` (необлигающий, процесс-глобальный;
+   `None` = выключить) + `WintunLoggerCallback` (extern "system" fn;
+   null-ниша `Option` = фиксируемый nullable-параметр) +
+   `WintunLoggerLevel` (repr(i32) = C-enum ABI; INFO/WARN/ERR = 0/1/2
+   — wintun.h) + `decode_logger_message` (lossy UTF-16 до NUL,
+   защитный предел 4096 кодовых единиц против нарушителя контракта,
+   NULL → пусто). Конкурентный контракт зафиксирован по wintun.h:
+   драйвер MAY вызывает callback Конкурентно — sink сериализует сам;
+   RE-вход в wintun из callback — защитная пометка (не цитата:
+   логгер работает на потоках драйвера, ре-вход рискует дедлоком);
+   потокобезопасность самого `WintunSetLogger` в wintun.h НЕ
+   документирована — регистрация рано (start-up), подмена в рантайме
+   — гонка, свойственная API.
+   Мост в лог-канал ядра — КОНТРАКТНО заблокирован (TBD, не
+   отложение): logging-backend = кандидат (ARCHITECTURE §89
+   «tracing остаётся кандидатом», D-21/D-22, OBS-01); AGENTS §1
+   запрещает выдавать предположение за решение. Точка проводки
+   определена: единственный вызов `set_logger(Some(sink))` в момент
+   появления канала (рантайм ядра — C.7); callback-тип публичен и
+   домен-агонстичен — дополнительной FFI-работы не требуется.
+   Интеграционный гейт `aeris-tun/tests/wfp_plan_gates.rs`
+   (`AERIS_WFP_LIVE`, админ F4 §9.3): strict-план — подслой +
+   фильтры через мост → движок, commit, teardown по ключам; off-план
+   — только подслой, ноль фильтров, пустая транзакция. Живое
+   применение маршрутов в OS — device-слой (C.7) + на dev-хосте нет
+   адаптера (F4). Покрытие: `decode_logger_message` +
+   `WintunLoggerLevel` — 100% Lines (матрица null/пусто/ASCII/
+   юникод/суррогат/предел); `aeris-wintun` всего 66.80% Lines
+   (было 64.97% — прирост чистая логика; остаток = J-класс
+   FFI-оболочки, живые гейты). Устаревшие указатели исправлены
+   (§4 строка TUN, §8-C.3): очереди по-флоу — C.7 дизайн
+   (UDP 1024/флоу + кап датаграмм NIC), не C.5.
 
 ## 9. Аудит D-43 (2026-12-24) — сверка этапов 1–8 после полного закрытия этапа 8
 

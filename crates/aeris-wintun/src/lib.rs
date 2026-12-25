@@ -34,9 +34,13 @@
 //!
 //! # Deferred surface (documented, not silently missing)
 //!
-//! - `WintunSetLogger` (concurrent callback serialization) and
-//!   `WintunDeleteDriver` (installer/uninstaller concern, stage 12) are
+//! - `WintunDeleteDriver` (installer/uninstaller concern, stage 12) is
 //!   intentionally NOT bound in this slice.
+//! - `WintunSetLogger` was deferred in C.2 and bound in C.5d
+//!   (diagnostics consolidation): [`WintunLibrary::set_logger`] with
+//!   the [`WintunLoggerCallback`] type (concurrency contract pinned:
+//!   the driver may call concurrently — sinks serialize themselves),
+//!   [`WintunLoggerLevel`] and the [`decode_logger_message`] helper.
 //!
 //! The crate is Windows-only by design; on other targets it compiles to
 //! an empty crate.
@@ -47,5 +51,6 @@ mod platform;
 #[cfg(windows)]
 pub use platform::{
     Adapter, Guid, GuidError, MAX_IP_PACKET_SIZE, MAX_RING_CAPACITY, MIN_RING_CAPACITY, SendPacket,
-    Session, WaitOutcome, WintunError, WintunLibrary,
+    Session, WaitOutcome, WintunError, WintunLibrary, WintunLoggerCallback, WintunLoggerLevel,
+    decode_logger_message,
 };
