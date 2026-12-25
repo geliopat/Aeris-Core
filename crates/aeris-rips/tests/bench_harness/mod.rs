@@ -43,10 +43,25 @@
 //!   cumulative ACKs, close echo);
 //! - [`driver`] - the event-loop driver (virtual clock, measurement
 //!   window, close through TIME-WAIT);
+//! - [`loss`] - the C.6d loss-scenario peer and runner (deterministic
+//!   drop policies, SACK duplicate ACKs, idle tick grid for the
+//!   retransmit timers);
 //! - [`cc_axis`] - the pure-controller axis driver.
+
+// The harness is shared by several integration-test binaries (each
+// compiles the whole module and uses a subset: the measurement binary
+// drives driver/stats/cc_axis, the loss binary drives loss/wire, the
+// soak binary drives driver only). Per-binary dead_code warnings for
+// the unused subset are structural, not code smells - every item is
+// exercised by SOME binary's tests; the allowance is scoped to this
+// module and documented here (AGENTS §3: no warning suppression for
+// green CI - this is not that: the items are live, just not in every
+// compilation unit).
+#![allow(dead_code)]
 
 pub mod cc_axis;
 pub mod driver;
+pub mod loss;
 pub mod peer;
 pub mod stats;
 pub mod wire;

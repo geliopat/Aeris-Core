@@ -21,19 +21,23 @@
 //! Fail-closed (D-35): every malformed or mismatched input is a typed
 //! error - never a panic, never a silent accept.
 //!
-//! # C.6a scope note (documented, not silent)
+//! # C.6d scope note (extends the C.6a clean-channel note)
 //!
-//! Established-segment SACK blocks are NOT parsed on the inbound side
-//! (C.6a is a clean channel: no loss, no SACK); the loss scenarios
-//! that exercise them land in C.6d. The adapter passes an empty block
-//! slice, so the engine sees the clean-channel truth.
+//! Established-segment SACK blocks ARE parsed on the inbound side
+//! since C.6d (the loss scenarios need them: out-of-order arrivals
+//! answer with SACK-carrying duplicate ACKs). SYN-flagged segments
+//! keep the SYN-option route (SACK-permitted lives in [`SynOptions`]);
+//! non-SYN segments parse established options via
+//! [`aeris_rips::tcp::parse_options`]. The clean-channel measurement
+//! path is unaffected: its segments never carry SACK blocks, so the
+//! parsed slice stays empty there (pinned by the wire tests).
 
 use aeris_rips::checksum;
 use aeris_rips::engine::{InSegment, OutSegment};
 use aeris_rips::error::RipsError;
 use aeris_rips::ipv4::Ipv4Header;
 use aeris_rips::seqnum::Value;
-use aeris_rips::tcp::{Flags, SynOptions, TcpHeader};
+use aeris_rips::tcp::{Flags, SackBlock, SynOptions, TcpHeader};
 
 /// The harness-local address plan (one unfragmented subnet, MTU 1500
 /// scale: MSS never exceeds 1460 by the workload guardrail).
@@ -255,7 +259,8 @@ pub fn build_segment(
 }
 
 /// One parsed inbound datagram, ready to feed the engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// (Copy dropped in C.6d: the SACK board is a Vec.)
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parsed<'a> {
     /// The source address.
     pub src_ip: [u8; 4],
@@ -273,6 +278,9 @@ pub struct Parsed<'a> {
     pub payload: &'a [u8],
     /// The parsed SYN options (present on SYN / SYN-ACK segments).
     pub syn: Option<SynOptions>,
+    /// The SACK blocks of an established segment (C.6d: empty on the
+    /// clean channel and on SYN-flagged segments).
+    pub sack_blocks: Vec<SackBlock>,
 }
 
 /// Parses one inbound datagram for the local side, fail-closed: the
@@ -319,6 +327,13 @@ pub fn parse_datagram(
     let syn = header.flags().contains(Flags::SYN).then(|| {
         aeris_rips::tcp::parse_syn_options(header.options(), header.flags().contains(Flags::ACK))
     });
+    // C.6d: established-segment options carry the SACK blocks; the
+    // SYN route keeps SACK-permitted inside the SYN options instead.
+    let sack_blocks = if header.flags().contains(Flags::SYN) {
+        Vec::new()
+    } else {
+        aeris_rips::tcp::parse_options(header.options()).sack_blocks
+    };
     Ok(Parsed {
         src_ip: ip.src_addr(),
         dst_ip: ip.dst_addr(),
@@ -328,20 +343,23 @@ pub fn parse_datagram(
         window: u32::from(header.window_size()),
         payload: header.payload(),
         syn,
+        sack_blocks,
     })
 }
 
 /// Builds an [`InSegment`] from a parsed datagram for
-/// [`aeris_rips::engine::Engine::ingest`]. The SACK block slice is
-/// empty (the C.6a clean-channel scope note above).
-pub fn to_in_segment<'a>(parsed: &Parsed<'a>) -> InSegment<'a> {
+/// [`aeris_rips::engine::Engine::ingest`]. The returned segment borrows
+/// the payload from the wire bytes and the SACK blocks from `parsed`
+/// (C.6d: the two-source lifetime split keeps both views live for the
+/// duration of the ingest call).
+pub fn to_in_segment<'a, 'b>(parsed: &'b Parsed<'a>) -> InSegment<'b> {
     InSegment {
         seq: parsed.seq,
         ack: parsed.ack,
         flags: parsed.flags,
         window: parsed.window,
         payload: parsed.payload,
-        sack_blocks: &[],
+        sack_blocks: &parsed.sack_blocks,
         syn: parsed.syn,
     }
 }
@@ -594,5 +612,49 @@ mod tests {
         assert_eq!(in_seg.payload, &[9, 9, 9]);
         assert!(in_seg.sack_blocks.is_empty());
         assert!(in_seg.syn.is_none());
+    }
+
+    #[test]
+    fn sack_blocks_roundtrip_through_the_wire() {
+        // C.6d: an established segment carrying two SACK blocks must
+        // survive build -> parse -> to_in_segment with the blocks
+        // intact (wire order preserved by the encode/parse pair).
+        let mut builder = DatagramBuilder::new();
+        let mut seg = data_seg(5, &[9; 3]);
+        seg.sack_blocks = vec![
+            SackBlock {
+                start: Value::from_raw(1000),
+                end: Value::from_raw(2000),
+            },
+            SackBlock {
+                start: Value::from_raw(3000),
+                end: Value::from_raw(4000),
+            },
+        ];
+        let wire = build_segment(&seg, LOCAL_IP, PEER_IP, LOCAL_PORT, PEER_PORT, &mut builder)
+            .expect("encode");
+        let parsed = parse_datagram(&wire, LOCAL_IP, PEER_IP).expect("parse");
+        assert_eq!(parsed.sack_blocks.len(), 2);
+        assert_eq!(parsed.sack_blocks[0].start.raw(), 1000);
+        assert_eq!(parsed.sack_blocks[0].end.raw(), 2000);
+        assert_eq!(parsed.sack_blocks[1].start.raw(), 3000);
+        assert_eq!(parsed.sack_blocks[1].end.raw(), 4000);
+        let in_seg = to_in_segment(&parsed);
+        assert_eq!(in_seg.sack_blocks.len(), 2);
+        assert_eq!(in_seg.sack_blocks[1].end, Value::from_raw(4000));
+        // The clean-channel truth stays pinned: a segment WITHOUT
+        // blocks parses to an empty slice (not garbage options).
+        let plain = data_seg(5, &[9; 3]);
+        let wire2 = build_segment(
+            &plain,
+            LOCAL_IP,
+            PEER_IP,
+            LOCAL_PORT,
+            PEER_PORT,
+            &mut builder,
+        )
+        .expect("encode plain");
+        let parsed2 = parse_datagram(&wire2, LOCAL_IP, PEER_IP).expect("parse plain");
+        assert!(parsed2.sack_blocks.is_empty());
     }
 }

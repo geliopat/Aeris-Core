@@ -160,11 +160,14 @@ impl<'a> Ipv4Header<'a> {
     /// Fragment offset in BYTES (13-bit field * 8, RFC 791). The
     /// offset field is the low 13 bits of the flags/fragment word;
     /// masking first prevents both flag-bit pollution and the << 3
-    /// overflow (max 511 * 8 = 4088 < u16::MAX).
+    /// overflow (max 8191 * 8 = 65528 < u16::MAX). The C.6d mutation
+    /// corpus caught a 9-bit mask (`0x1ff`) that silently truncated
+    /// offsets above 4088 bytes - the 13-bit mask is the pinned RFC
+    /// 791 semantics (unit test covers the 512/8191 boundary).
     #[must_use]
     pub fn fragment_offset(&self) -> u16 {
         let raw = u16::from_be_bytes([self.raw[FLAGS_FRAG], self.raw[FLAGS_FRAG + 1]]);
-        (raw & 0x1ff) << 3
+        (raw & 0x1fff) << 3
     }
 
     /// Time to Live.
@@ -651,6 +654,24 @@ mod tests {
         b[FLAGS_FRAG..FLAGS_FRAG + 2].copy_from_slice(&(1u16 << 15).to_be_bytes());
         let h = Ipv4Header::parse(&b).expect("parse");
         assert!(h.reserved_bit());
+        // 13-bit offset domain boundaries (C.6d mutation corpus finding:
+        // a 9-bit mask truncated everything above 4088 bytes). Units
+        // 512 is the first value invisible to a 9-bit mask; units 8191
+        // is the field ceiling (8191 * 8 = 65528 < u16::MAX).
+        b[FLAGS_FRAG..FLAGS_FRAG + 2].copy_from_slice(&512u16.to_be_bytes());
+        let h = Ipv4Header::parse(&b).expect("parse");
+        assert_eq!(h.fragment_offset(), 4096);
+        assert!(h.is_fragment());
+        b[FLAGS_FRAG..FLAGS_FRAG + 2].copy_from_slice(&8191u16.to_be_bytes());
+        let h = Ipv4Header::parse(&b).expect("parse");
+        assert_eq!(h.fragment_offset(), 65528);
+        assert!(h.is_fragment());
+        // The full word with all flags set keeps the offset intact.
+        b[FLAGS_FRAG..FLAGS_FRAG + 2].copy_from_slice(&0xffffu16.to_be_bytes());
+        let h = Ipv4Header::parse(&b).expect("parse");
+        assert_eq!(h.flags(), 7);
+        assert!(h.more_fragments() && h.dont_fragment() && h.reserved_bit());
+        assert_eq!(h.fragment_offset(), 65528);
         // Clean datagram.
         b[FLAGS_FRAG..FLAGS_FRAG + 2].copy_from_slice(&0u16.to_be_bytes());
         let h = Ipv4Header::parse(&b).expect("parse");
