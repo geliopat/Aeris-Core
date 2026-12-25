@@ -67,3 +67,111 @@ pub(crate) fn map_send_error(e: SendDatagramError) -> Error {
         SendDatagramError::ConnectionLost(c) => map_conn_error(c),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use quinn::{ConnectionClose, TransportErrorCode, VarInt};
+
+    /// `ConnectionError::ConnectionClosed` с конструируемым payload
+    /// (все поля публичны — харнес не нужен).
+    fn conn_closed() -> ConnectionError {
+        ConnectionError::ConnectionClosed(ConnectionClose {
+            error_code: TransportErrorCode::INTERNAL_ERROR,
+            frame_type: None,
+            reason: Bytes::new(),
+        })
+    }
+
+    #[test]
+    fn map_conn_error_all_arms() {
+        let e = map_conn_error(ConnectionError::LocallyClosed);
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        assert_eq!(e.detail(), "connection closed locally");
+        assert_eq!(e.context(), None);
+
+        let e = map_conn_error(conn_closed());
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        assert_eq!(e.detail(), "connection closed by peer");
+
+        // Прочие варианты — диагностика quinn travelling в context
+        // (не секрет: транспортные ошибки пира).
+        for other in [
+            ConnectionError::VersionMismatch,
+            ConnectionError::Reset,
+            ConnectionError::TimedOut,
+            ConnectionError::CidsExhausted,
+        ] {
+            let e = map_conn_error(other);
+            assert_eq!(e.kind(), ErrorKind::Io);
+            assert_eq!(e.detail(), "quinn connection error");
+            assert!(e.context().is_some());
+            // Секретов в контексте нет — это Display исходной ошибки.
+            assert!(!e.context().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn map_read_error_all_arms() {
+        let e = map_read_error(ReadError::Reset(VarInt::from_u32(42)));
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        assert_eq!(e.detail(), "stream reset by peer");
+        assert_eq!(e.context().unwrap(), "error code 42");
+
+        let e = map_read_error(ReadError::ConnectionLost(ConnectionError::LocallyClosed));
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        assert_eq!(e.detail(), "connection closed locally");
+
+        let e = map_read_error(ReadError::ClosedStream);
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        assert_eq!(e.detail(), "stream closed");
+
+        let e = map_read_error(ReadError::IllegalOrderedRead);
+        assert_eq!(e.kind(), ErrorKind::InvalidFrame);
+        assert_eq!(e.detail(), "ordered read after unordered read");
+
+        let e = map_read_error(ReadError::ZeroRttRejected);
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert_eq!(e.detail(), "0-RTT rejected");
+    }
+
+    #[test]
+    fn map_write_error_all_arms() {
+        let e = map_write_error(WriteError::Stopped(VarInt::from_u32(7)));
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        assert_eq!(e.detail(), "sending stopped by peer");
+        assert_eq!(e.context().unwrap(), "error code 7");
+
+        let e = map_write_error(WriteError::ConnectionLost(conn_closed()));
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        assert_eq!(e.detail(), "connection closed by peer");
+
+        let e = map_write_error(WriteError::ClosedStream);
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        assert_eq!(e.detail(), "stream closed");
+
+        let e = map_write_error(WriteError::ZeroRttRejected);
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert_eq!(e.detail(), "0-RTT rejected");
+    }
+
+    #[test]
+    fn map_send_error_all_arms() {
+        let e = map_send_error(SendDatagramError::UnsupportedByPeer);
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert_eq!(e.detail(), "datagrams not supported by peer");
+
+        let e = map_send_error(SendDatagramError::Disabled);
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert_eq!(e.detail(), "datagram support disabled locally");
+
+        let e = map_send_error(SendDatagramError::TooLarge);
+        assert_eq!(e.kind(), ErrorKind::InvalidFrame);
+        assert_eq!(e.detail(), "datagram too large");
+
+        let e = map_send_error(SendDatagramError::ConnectionLost(ConnectionError::Reset));
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert_eq!(e.detail(), "quinn connection error");
+    }
+}

@@ -189,4 +189,87 @@ mod tests {
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains("hunter2"));
     }
+
+    #[test]
+    fn default_impl_is_nil_placeholder_state() {
+        // Default — тестовая заглушка (Nil-UUID, пустой секрет/SNI); прод
+        // обязан строить через `new` (fail-closed валидация).
+        let opts = ConnectOptions::default();
+        assert!(opts.server_name.is_empty());
+        assert_eq!(opts.uuid, [0u8; 16]);
+        assert!(opts.password.is_empty());
+        assert_eq!(opts.udp_relay_mode, UdpRelayMode::Native);
+        assert_eq!(opts.alpn, vec!["h3".to_string()]);
+        assert_eq!(opts.handshake_timeout, Duration::from_secs(10));
+        assert_eq!(opts.dial_timeout, Duration::from_secs(10));
+        assert_eq!(opts.heartbeat_interval, Duration::from_secs(3));
+        // Заглушка невалидна для прода (пустой пароль) — fail-closed.
+        assert_eq!(
+            opts.validate().unwrap_err().kind(),
+            ErrorKind::InvalidConfig
+        );
+    }
+
+    #[test]
+    fn zero_timeouts_rejected_fail_closed() {
+        let mut opts = ConnectOptions {
+            password: "pw".to_string(),
+            ..Default::default()
+        };
+
+        opts.handshake_timeout = Duration::ZERO;
+        let e = opts.validate().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidConfig);
+        assert_eq!(e.detail(), "timeouts must be positive");
+
+        opts.handshake_timeout = Duration::from_secs(1);
+        opts.dial_timeout = Duration::ZERO;
+        assert_eq!(
+            opts.validate().unwrap_err().detail(),
+            "timeouts must be positive"
+        );
+
+        // Zero heartbeat ДОПУСТИМ (отключён — документированное отклонение).
+        opts.dial_timeout = Duration::from_secs(1);
+        opts.heartbeat_interval = Duration::ZERO;
+        assert!(opts.validate().is_ok());
+    }
+
+    #[test]
+    fn builders_override_defaults() {
+        let opts = ConnectOptions::new(
+            "sni.example",
+            "3a738e45-6ca6-4a4e-a9ff-552e7be34be1",
+            "secret",
+        )
+        .unwrap()
+        .with_udp_relay_mode(UdpRelayMode::Quic)
+        .with_alpn(vec!["h3".to_string(), "sanic".to_string()])
+        .with_heartbeat(Duration::from_millis(500));
+        assert_eq!(opts.udp_relay_mode, UdpRelayMode::Quic);
+        assert_eq!(opts.alpn, vec!["h3".to_string(), "sanic".to_string()]);
+        assert_eq!(opts.heartbeat_interval, Duration::from_millis(500));
+        // Пустой ALPN-список — валидная конфигурация (без ALPN-расширения).
+        let no_alpn = opts.with_alpn(vec![]);
+        assert!(no_alpn.alpn.is_empty());
+        assert!(no_alpn.validate().is_ok());
+    }
+
+    #[test]
+    fn validation_errors_never_carry_the_password() {
+        // Fail-closed + секреты: ошибки валидации — статические, пароль
+        // (даже невалидной конфигурации) в них не появляется.
+        let mut opts = ConnectOptions {
+            password: "sup3r-s3cret-password".to_string(),
+            ..Default::default()
+        };
+        opts.handshake_timeout = Duration::ZERO;
+        let e = opts.validate().unwrap_err();
+        let rendered = format!("{e} {e:?}");
+        assert!(!rendered.contains("sup3r-s3cret-password"));
+        // И сам конструктор: невалидный UUID — ошибка без утечки секрета.
+        let bad = ConnectOptions::new("sni.example", "not-a-uuid", "sup3r-s3cret-password");
+        let rendered = format!("{:?}", bad.unwrap_err());
+        assert!(!rendered.contains("sup3r-s3cret-password"));
+    }
 }

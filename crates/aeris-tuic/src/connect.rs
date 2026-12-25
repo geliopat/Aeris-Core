@@ -136,11 +136,19 @@ pub async fn connect(
         std::net::IpAddr::V4(_) => "0.0.0.0:0".parse().expect("static bind addr"),
         std::net::IpAddr::V6(_) => "[::]:0".parse().expect("static bind addr"),
     };
+    // J (D-54 б3): bind на :0 (эфемерный порт) отказывает только при
+    // исчерпании ресурсов ОС (порты/права) — детерминированно
+    // недостижимо; маппер — fail-closed страховка.
     let mut endpoint = Endpoint::client(bind)
         .map_err(|e| Error::with_context(ErrorKind::Io, "quic endpoint", e.to_string()))?;
     endpoint.set_default_client_config(client_config);
 
     // --- QUIC handshake ---
+    // J (D-54 б3): синхронные отказы endpoint.connect() недостижимы от-
+    // сюда: дефолтный конфиг всегда задан, эндпоинт свежий (не stopping),
+    // бинд согласован с семейством адреса (ветки выше); валидация
+    // server_name отложена до первого пакета сервера (стала бы
+    // асинхронной ошибкой handshake). Маппер — fail-closed страховка.
     let connecting = endpoint
         .connect(server_addr, opts.server_name.as_str())
         .map_err(|e| Error::with_context(ErrorKind::Io, "quic connect setup", e.to_string()))?;
@@ -176,4 +184,271 @@ async fn send_auth(conn: &quinn::Connection, opts: &ConnectOptions) -> Result<()
     // FIN: сервер читает до EOF и валидирует токен (mihomo: stream.Close()).
     let _ = send.finish();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness;
+    use crate::wire::CommandTag;
+    use std::sync::{Arc, Mutex};
+
+    /// Дождаться, пока `cond` станет истинным (или упасть по таймауту —
+    /// харнесы loopback детерминированы, таймаут = отказ харнесса).
+    async fn wait_for<T: Send>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(v) = f() {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("харнес-ожидание истекло")
+    }
+
+    /// connect(): успешный handshake + auth-кадр; сервер валидирует токен
+    /// собственным RFC 5705-экспортом (паритет с живым TUIC-сервером).
+    #[tokio::test]
+    async fn connect_happy_path_with_auth_parity() {
+        let verdict: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let cap = verdict.clone();
+        let server = harness::test_server(None, move |conn| {
+            let cap = cap.clone();
+            Box::pin(async move {
+                let verdict = async {
+                    let uuid = wire::parse_uuid(harness::TEST_UUID).expect("harness uuid");
+                    let expected =
+                        auth::export_token(&conn, &uuid, harness::TEST_PASSWORD.as_bytes()).ok()?;
+                    let mut stream = conn.accept_uni().await.ok()?;
+                    let frame = stream.read_to_end(128).await.ok()?;
+                    let (got_uuid, got_token, consumed) = wire::parse_auth(&frame).ok()?;
+                    Some(consumed == frame.len() && got_uuid == uuid && got_token == expected)
+                };
+                *cap.lock().unwrap() = Some(verdict.await.unwrap_or(false));
+            })
+        });
+
+        let tc = crate::connect::connect(server.addr, harness::client_tls(), &harness::test_opts())
+            .await
+            .expect("connect");
+
+        // Вердикт сервера по auth-кадру (паритет токена).
+        let auth_ok = wait_for(Duration::from_secs(5), || verdict.lock().unwrap().take()).await;
+        assert!(auth_ok, "сервер отклонил auth-токен");
+
+        // Аксессоры + диагностика.
+        assert_eq!(tc.udp().session_count(), 0);
+        assert_eq!(tc.udp().mode(), crate::config::UdpRelayMode::Native);
+        let dbg = format!("{tc:?}");
+        assert!(dbg.contains("TuicConnection"));
+        assert!(dbg.contains("udp_sessions"));
+
+        // conn()-аксессор осмыслен: экспорт по живому соединению.
+        let uuid = wire::parse_uuid(harness::TEST_UUID).expect("harness uuid");
+        let token = auth::export_token(tc.conn(), &uuid, harness::TEST_PASSWORD.as_bytes())
+            .expect("export over live conn");
+        assert_eq!(token.len(), auth::TOKEN_LEN);
+
+        // Drop: мягкое закрытие QUIC-соединения (код 0).
+        drop(tc);
+    }
+
+    /// Heartbeat = 0: QUIC keep-alive включается, heartbeat-таск не
+    /// спавнится (документированное отклонение).
+    #[tokio::test]
+    async fn connect_zero_heartbeat_uses_quic_keepalive() {
+        let server = harness::test_server(None, |_| Box::pin(async {}));
+        let opts = harness::test_opts().with_heartbeat(Duration::ZERO);
+        let tc = crate::connect::connect(server.addr, harness::client_tls(), &opts)
+            .await
+            .expect("connect with zero heartbeat");
+        assert_eq!(tc.udp().mode(), crate::config::UdpRelayMode::Native);
+        drop(tc);
+    }
+
+    /// Невалидные опции — ошибка ДО любой сетевой I/O (fail-closed);
+    /// секрет (пароль) не попадает в поверхность ошибки.
+    #[tokio::test]
+    async fn connect_invalid_options_fail_fast() {
+        // Нулевой dial-таймаут при непустом пароле: валидация отклоняет
+        // опции до создания эндпоинта/сокета.
+        let mut opts = harness::test_opts();
+        opts.dial_timeout = Duration::ZERO;
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let e = crate::connect::connect(addr, harness::client_tls(), &opts)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidConfig);
+        assert_eq!(e.detail(), "timeouts must be positive");
+        // Значение пароля (секрет) не присутствует ни в Display, ни в Debug.
+        let rendered = format!("{e} {e:?}");
+        assert!(!rendered.contains(harness::TEST_PASSWORD));
+    }
+
+    /// Handshake в «чёрную дыру» (UDP-сокет без ответа) — типизированный
+    /// таймаут, а не зависание.
+    #[tokio::test]
+    async fn connect_handshake_timeout_on_blackhole() {
+        // Сокет связан, но никогда не читает: QUIC Initial остаётся без
+        // ответа → ретрансляции → таймаут харнесс-конфига.
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind blackhole");
+        let addr = socket.local_addr().expect("blackhole addr");
+        let mut opts = harness::test_opts();
+        opts.handshake_timeout = Duration::from_millis(200);
+        let e = crate::connect::connect(addr, harness::client_tls(), &opts)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert_eq!(e.detail(), "quic handshake timed out");
+    }
+
+    /// Несовпадение SNI с SAN сертификата — handshake падает на проверке
+    /// имени (fail-closed до какой-либо прикладной команды).
+    #[tokio::test]
+    async fn connect_server_name_mismatch_fails_handshake() {
+        let server = harness::test_server(None, |_| Box::pin(async {}));
+        let mut opts = harness::test_opts();
+        opts.server_name = "wrong.example".to_string();
+        let e = crate::connect::connect(server.addr, harness::client_tls(), &opts)
+            .await
+            .unwrap_err();
+        // Ошибка транспорта (не таймаут): сертификат не принят клиентом.
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert_ne!(e.detail(), "quic handshake timed out");
+    }
+
+    /// Ветвь V6 бинда эндпоинта (`[::]:0`): цель — v6-адрес без сервера.
+    /// Исход детерминированно «не успех»: либо таймаут (Io), либо ранний
+    /// отказ транспорта (Closed) — главное: типизированная ошибка, не паника
+    /// и не успешное соединение.
+    #[tokio::test]
+    async fn connect_v6_endpoint_arm() {
+        let v6_target: SocketAddr = "[::1]:9".parse().unwrap();
+        let mut opts = harness::test_opts();
+        opts.handshake_timeout = Duration::from_millis(150);
+        let e = crate::connect::connect(v6_target, harness::client_tls(), &opts)
+            .await
+            .expect_err("v6-цель без сервера не может аутентифицироваться");
+        assert!(
+            matches!(e.kind(), ErrorKind::Io | ErrorKind::Closed),
+            "неожиданный класс ошибки: {:?}",
+            e.kind()
+        );
+    }
+
+    /// dial_tcp(): bi-стрим + Connect-заголовок с адресом (байты на wire).
+    #[tokio::test]
+    async fn dial_tcp_writes_connect_header() {
+        /// Захват сервера: тег + IPv4-адрес Connect-заголовка.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct Captured {
+            tag: u8,
+            octets: [u8; 4],
+            port: u16,
+        }
+        // Сервер захватывает байты заголовка: тег + адрес.
+        let captured: Arc<Mutex<Option<Captured>>> = Arc::new(Mutex::new(None));
+        let cap = captured.clone();
+        let server = harness::test_server(None, move |conn| {
+            let cap = cap.clone();
+            Box::pin(async move {
+                let (_send, mut recv) = match conn.accept_bi().await {
+                    Ok(x) => x,
+                    Err(_) => return,
+                };
+                // IPv4-адрес: заголовок(2) + адрес(7) = ровно 9 байт.
+                let mut acc = Vec::new();
+                let mut buf = [0u8; 32];
+                while acc.len() < 9 {
+                    match recv.read(&mut buf).await {
+                        Ok(Some(n)) => acc.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                if acc.len() == 9
+                    && let Ok((addr, _)) = wire::parse_address(&acc[2..])
+                    && let wire::Address::Ipv4(octets, port) = addr
+                {
+                    *cap.lock().unwrap() = Some(Captured {
+                        tag: acc[1],
+                        octets,
+                        port,
+                    });
+                }
+            })
+        });
+
+        let tc = crate::connect::connect(server.addr, harness::client_tls(), &harness::test_opts())
+            .await
+            .expect("connect");
+        let target = Address::ipv4([192, 0, 2, 1], 443);
+        let session = tc.dial_tcp(&target).await.expect("dial_tcp");
+        let got = wait_for(Duration::from_secs(5), || captured.lock().unwrap().take()).await;
+        assert_eq!(got.tag, CommandTag::Connect.as_u8());
+        assert_eq!(got.octets, [192, 0, 2, 1]);
+        assert_eq!(got.port, 443);
+        // SPEC: сервер не отвечает — сессия готова к релею сразу после
+        // заголовка (релей read/write/close — см. тесты `tcp`).
+        drop(session);
+        drop(tc);
+    }
+
+    /// send_auth на закрытом локально соединении — типизированная ошибка
+    /// (открыть стрим уже нельзя), без паники.
+    #[tokio::test]
+    async fn send_auth_after_local_close_is_typed_error() {
+        let server = harness::test_server(None, |_| Box::pin(async {}));
+        let tc = crate::connect::connect(server.addr, harness::client_tls(), &harness::test_opts())
+            .await
+            .expect("connect");
+        tc.conn().close(0u32.into(), b"");
+        let opts = harness::test_opts();
+        let e = send_auth(tc.conn(), &opts).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        drop(tc);
+    }
+
+    /// Пустой список ALPN: переопределение ALPN TLS-конфига
+    /// пропускается — клиент уходит без ALPN-расширения; сервер
+    /// харнесса требует h3 → сервер закрывает соединение (нет общего
+    /// протокола) → типизированный класс Closed, не паника и не успех.
+    #[tokio::test]
+    async fn connect_empty_alpn_list_skips_override_and_peer_rejects() {
+        let server = harness::test_server(None, |_| Box::pin(async {}));
+        let mut opts = harness::test_opts();
+        opts.alpn = vec![];
+        let e = crate::connect::connect(server.addr, harness::client_tls(), &opts)
+            .await
+            .unwrap_err();
+        // Отказ соединения (нет общего протокола), не таймаут.
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        assert_ne!(e.detail(), "quic handshake timed out");
+    }
+
+    /// Провайдер без TLS1.3-сьюиты с QUIC-парой: quinn'у нужен initial
+    /// suite (поиск TLS13_AES_128_GCM_SHA256 в `cipher_suites`
+    /// провайдера) — NoInitialCipherSuite → типизированная ошибка КОНФИГА
+    /// до любой сетевой I/O (эндпоинт не создаётся, сервер не нужен).
+    #[tokio::test]
+    async fn connect_provider_without_quic_initial_suite_fails_fast() {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.cipher_suites.retain(|cs| {
+            cs.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 || cs.tls13().is_none()
+        });
+        let tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .expect("protocol versions")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let e = crate::connect::connect(addr, tls, &harness::test_opts())
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert_eq!(e.detail(), "quic tls config");
+    }
 }

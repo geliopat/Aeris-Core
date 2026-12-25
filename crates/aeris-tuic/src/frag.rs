@@ -271,6 +271,10 @@ impl DeFrager {
             // нужна — кап грубый, достаточный для защиты памяти).
             let excess = self.entries.len() - DEFRAG_MAX_ENTRIES;
             for _ in 0..excess {
+                // J (D-54 б3): ветка `None` недостижима — цикл
+                // исполняется только при len > DEFRAG_MAX_ENTRIES, и на
+                // каждой итерации len ≥ DEFRAG_MAX_ENTRIES+1 > 0 (карта
+                // непуста, min_by_key всегда Some); `if let` — дефенсив.
                 if let Some(oldest) = self
                     .entries
                     .iter()
@@ -387,5 +391,52 @@ mod tests {
         assert_eq!(out.data, b"aaaabbbbcccc");
         // Адрес — из ПЕРВОГО фрагмента.
         assert_eq!(out.address, addr());
+    }
+
+    #[test]
+    fn plan_multi_fragment_header_guards() {
+        // Ветвь 97-98: payload > first_len, но продолжения невозможны.
+        // (a) first_len == 0: лимит впритык под заголовок первого фрагмента.
+        assert_eq!(
+            plan_datagrams(10, 17, 17, 11).unwrap_err(),
+            PlanError::HeaderTooLarge
+        );
+        // (b) limit <= later_header при ненулевом first_len.
+        assert_eq!(
+            plan_datagrams(5, 12, 10, 15).unwrap_err(),
+            PlanError::HeaderTooLarge
+        );
+        // Граница (b): limit == later_header + 1 → одно продолжение влезает.
+        let plan = plan_datagrams(7, 16, 10, 15).unwrap();
+        assert_eq!(plan.total, 2);
+        assert_eq!(plan.stride, 1);
+    }
+
+    #[test]
+    fn defrag_default_is_empty() {
+        let df = DeFrager::default();
+        assert!(df.entries.is_empty());
+    }
+
+    #[test]
+    fn defrag_sweep_keeps_capacity_under_abuse() {
+        let mut df = DeFrager::new();
+        let addr = addr();
+        // Абьюз: > DEFRAG_MAX_ENTRIES незавершённых сообщений (каждый —
+        // FRAG_TOTAL=2, приходит только FRAG_ID=0 → ничего не собирается).
+        // sweep_expired вызывается на каждом feed ПЕРЕД вставкой: при
+        // len > капаса вытесняются самые давние записи; кап грубый (см.
+        // комментарий модуля) — максимум MAX+1 после вставки.
+        let feeds = DEFRAG_MAX_ENTRIES as u16 + 2;
+        for pkt_id in 0..feeds {
+            assert!(df.feed(pkt_id, 2, 0, 7, &addr, b"x").is_none());
+        }
+        // Вытеснение состоялось: капасы не превышены.
+        assert!(df.entries.len() <= DEFRAG_MAX_ENTRIES + 1);
+        // Функциональность сохраняется: полное сообщение собирается после
+        // давления на капас.
+        assert!(df.feed(60000, 2, 0, 7, &addr, b"aa").is_none());
+        let out = df.feed(60000, 2, 1, 7, &addr, b"bb").unwrap();
+        assert_eq!(out.data, b"aabb");
     }
 }
