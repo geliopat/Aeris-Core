@@ -50,11 +50,14 @@
 pub mod checksum;
 pub mod error;
 pub mod fragment;
+pub mod icmp4;
+pub mod icmp6;
 pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_ext;
 pub mod route;
 pub mod seqnum;
 pub mod tcp;
+pub mod udp;
 
 pub use error::RipsError;

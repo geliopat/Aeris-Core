@@ -61,6 +61,16 @@ pub enum RipsError {
         available: usize,
     },
 
+    // ============================ UDP ============================
+    #[error("udp datagram too short: need {needed} bytes, have {available}")]
+    UdpTooShort { needed: usize, available: usize },
+
+    // ============================ ICMP ===========================
+    #[error(
+        "icmp message too short: need {needed} bytes, have {available} (family-specific minimum)"
+    )]
+    IcmpTooShort { needed: usize, available: usize },
+
     // ================= checksum maintenance =================
     #[error("checksum address update failed: {reason}")]
     ChecksumAddressUpdate { reason: &'static str },
@@ -178,6 +188,20 @@ mod tests {
                     reason: "address lengths differ",
                 },
                 "checksum address update failed: address lengths differ",
+            ),
+            (
+                RipsError::UdpTooShort {
+                    needed: 8,
+                    available: 5,
+                },
+                "udp datagram too short: need 8 bytes, have 5",
+            ),
+            (
+                RipsError::IcmpTooShort {
+                    needed: 8,
+                    available: 6,
+                },
+                "icmp message too short: need 8 bytes, have 6 (family-specific minimum)",
             ),
         ];
         for (err, want) in cases {
