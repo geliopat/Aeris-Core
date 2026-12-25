@@ -71,6 +71,16 @@ pub enum RipsError {
     )]
     IcmpTooShort { needed: usize, available: usize },
 
+    // ============================ NDP ============================
+    #[error("ndp message too short: need {needed} bytes, have {available}")]
+    NdpTooShort { needed: usize, available: usize },
+
+    #[error("ndp message type {got} does not match the expected type {want} (RFC 4861)")]
+    NdpBadType { got: u8, want: u8 },
+
+    #[error("ndp option type {kind} malformed: {reason}")]
+    NdpOptionMalformed { kind: u8, reason: &'static str },
+
     // ================= checksum maintenance =================
     #[error("checksum address update failed: {reason}")]
     ChecksumAddressUpdate { reason: &'static str },
@@ -202,6 +212,27 @@ mod tests {
                     available: 6,
                 },
                 "icmp message too short: need 8 bytes, have 6 (family-specific minimum)",
+            ),
+            (
+                RipsError::NdpTooShort {
+                    needed: 24,
+                    available: 20,
+                },
+                "ndp message too short: need 24 bytes, have 20",
+            ),
+            (
+                RipsError::NdpBadType {
+                    got: 136,
+                    want: 135,
+                },
+                "ndp message type 136 does not match the expected type 135 (RFC 4861)",
+            ),
+            (
+                RipsError::NdpOptionMalformed {
+                    kind: 3,
+                    reason: "zero-valued length field",
+                },
+                "ndp option type 3 malformed: zero-valued length field",
             ),
         ];
         for (err, want) in cases {

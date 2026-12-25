@@ -55,6 +55,8 @@ pub mod icmp6;
 pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_ext;
+pub mod ndp;
+pub mod ndp_options;
 pub mod route;
 pub mod seqnum;
 pub mod tcp;

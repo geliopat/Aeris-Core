@@ -13,10 +13,11 @@
 //!
 //! - [`Icmpv6Header::parse`] enforces the 4-byte HEADER (type, code,
 //!   checksum), NOT the 8-byte message minimum: Router Solicitation
-//!   messages are 4 bytes plus options (RFC 4861 section 4.1), so a
-//!   blanket minimum would reject valid NDP. Per-type minimums are
-//!   enforced by the callers: echo/error message bodies (C.7) use
-//!   [`MIN_SIZE`]; NDP message bodies land in `ndp.rs` (C.4a-c).
+//!   messages are header plus a reserved quad plus options (RFC 4861
+//!   section 4.1), so a blanket minimum would reject valid NDP shapes.
+//!   Per-type minimums are enforced by the callers: echo/error message
+//!   bodies (C.7) use [`MIN_SIZE`]; NDP message bodies land in
+//!   `ndp.rs` (C.4a-c).
 //! - [`Icmpv6Header::payload`] is fail-SOFT on short messages (empty
 //!   slice below [`MIN_SIZE`]) for the same NDP reason; it never
 //!   panics (D-35).
