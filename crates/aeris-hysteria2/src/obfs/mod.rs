@@ -243,7 +243,14 @@ impl ObfsSocket {
     fn send_wire(&self, wire: &[u8], destination: SocketAddr) -> io::Result<()> {
         match self.raw.send_to(wire, destination) {
             Ok(_) => Ok(()),
+            // J (D-54 б3): WouldBlock — переполнение буфера отправки ядра
+            // (пиковая нагрузка); недостижимо детерминированно на loopback
+            // (объёмы буферов вариативны между ОС/конфигами). Паритет
+            // quinn-udp: пробрасываем наверх — quinn повторит отправку.
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+            // J (D-54 б3): толерантность «всё кроме WouldBlock = потеря
+            // пакета» недостижима детерминированно — требует инъекции
+            // WSAECONNRESET/фильтром на loopback (гонка с ICMP), не UT-сигнал.
             Err(_) => Ok(()),
         }
     }
@@ -263,6 +270,10 @@ impl ObfsSocket {
                 // wrap пишет в СЛАЙС (длина = len Vec): ресайз под payload+salt.
                 scratch.clear();
                 scratch.resize(chunk.len() + salamander::SALT_LEN, 0);
+                // J (D-54 б3): salamander::wrap → None только при сбое Rng
+                // (OsRng — в проде практически невозможен) или когда `out`
+                // мал (scratch заресайжен ровно под payload+salt). Обе
+                // дороги недостижимы из send_chunk — защитная тотальность.
                 let wire_len = salamander::wrap(password.as_bytes(), chunk, &mut rng, scratch)
                     .ok_or_else(|| io::Error::other("obfs: salamander wrap failed"))?;
                 self.send_wire(&scratch[..wire_len], destination)
@@ -274,6 +285,9 @@ impl ObfsSocket {
                     let mut rng = OsRng;
                     scratch.clear();
                     scratch.resize(chunk.len() + salamander::SALT_LEN, 0);
+                    // J (D-54 б3): та же тотальность, что в Salamander-ветке
+                    // выше — wrap недостижим отказ здесь (OsRng не сбоит,
+                    // scratch = payload+salt).
                     let wire_len =
                         salamander::wrap(self.obfs.password().as_bytes(), chunk, &mut rng, scratch)
                             .ok_or_else(|| io::Error::other("obfs: salamander wrap failed"))?;
@@ -305,6 +319,10 @@ impl ObfsSocket {
             } else {
                 start + chunk_size
             };
+            // J (D-54 б3): точки отказа encode_gecko_frame недостижимы —
+            // random_pad_len/fill валидируют размеры на конструкте (min≤max)
+            // и OsRng не сбоит, кадр всегда помещается в scratch (= frame_len).
+            // map_err — защитная тотальность.
             let wire_len = self
                 .encode_gecko_frame(msg_id, index as u8, total, &chunk[start..end], scratch)
                 .map_err(|e| io::Error::other(e.to_string()))?;
@@ -382,11 +400,20 @@ impl ObfsSocket {
         meta: &mut [RecvMeta],
         index: usize,
     ) -> bool {
+        // J (D-54 б3): ветка `get_mut(index)` недостижима — `index = filled`
+        // гарантированно < bufs.len() (врата цикла в poll_recv, строка выше),
+        // срез всегда валиден; `else` — защитная тотальность.
         let Some(dst) = bufs.get_mut(index) else {
             return false;
         };
         // DerefMut-коэрция: &mut IoSliceMut → &mut [u8] (стабильно).
         let dst: &mut [u8] = dst;
+        // Длина > слота — ДОКУМЕНТИРОВАННЫЙ fail-safe (док `deliver` выше):
+        // пир может прислать датаграмм крупнее анонсенного нами
+        // `max_udp_payload_size` (на loopback лимит не enforce'ится) → слот
+        // меньше сообщения → тихий дроп (QUIC ретрансмиттит). Ветка
+        // достижима и покрыта тестами (маленький буфер приёма):
+        // salamander/gecko-passthrough/gecko-fragmented oversized.
         if message.len() > dst.len() {
             return false;
         }
@@ -496,6 +523,9 @@ impl AsyncUdpSocket for ObfsSocket {
                     // - WSAEMSGSIZE — входящий датаграмм больше сырого
                     //   буфера (мусор/атака): дроп, endpoint не роняем;
                     // - WouldBlock — гонка готовностей: повторный poll.
+                    // J (D-54 б3): ConnectionReset/WouldBlock — гонка
+                    // готовностей/инъекция фильтром: недетерминированна на
+                    // loopback; WSAEMSGSIZE (ниже) покрыт тестом.
                     if e.kind() == io::ErrorKind::ConnectionReset
                         || e.kind() == io::ErrorKind::WouldBlock
                     {
@@ -505,6 +535,10 @@ impl AsyncUdpSocket for ObfsSocket {
                     if e.raw_os_error() == Some(WSAEMSGSIZE) {
                         continue;
                     }
+                    // J (D-54 б3): возврат прочего ошибки приёма (не
+                    // ConnectionReset/WouldBlock/WSAEMSGSIZE) — на loopback
+                    // недостижим детерминированно (требует сбоя сокета/сети,
+                    // не UT-сигнала); паритет quinn: пробрасываем наверх.
                     return Poll::Ready(Err(e));
                 }
                 Poll::Pending => {
@@ -799,6 +833,552 @@ mod tests {
             &buf[..meta[0].len],
             &packet[..],
             "gecko roundtrip расхождение"
+        );
+    }
+
+    // --- helpers ---
+
+    /// Опрос `poll_recv` до первого не-Pending результата (bounded; данные
+    /// на loopback доставлены синхронно — гонки нет, лимит = защита от
+    /// зависания теста).
+    async fn poll_recv_once(
+        socket: &ObfsSocket,
+        buf: &mut [u8],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let mut bufs = [std::io::IoSliceMut::new(buf)];
+        for _ in 0..100 {
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            match socket.poll_recv(&mut cx, &mut bufs, meta) {
+                Poll::Pending => tokio::task::yield_now().await,
+                other => return other,
+            }
+        }
+        Poll::Pending
+    }
+
+    /// Plain-сокет-отправитель (без обфускации): шлёт сырые байты в B.
+    fn raw_sender() -> std::net::UdpSocket {
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap()
+    }
+
+    fn salamander_pair() -> (Arc<ObfsSocket>, Arc<ObfsSocket>, SocketAddr) {
+        let (io_a, raw_a) = bind_test_socket("127.0.0.1:0");
+        let (io_b, raw_b) = bind_test_socket("127.0.0.1:0");
+        let addr_b = io_b.local_addr().unwrap();
+        let pw = ObfsConfig::Salamander {
+            password: "unit-test-pw".into(),
+        };
+        (
+            Arc::new(ObfsSocket::new(io_a, raw_a, &pw).unwrap()),
+            Arc::new(ObfsSocket::new(io_b, raw_b, &pw).unwrap()),
+            addr_b,
+        )
+    }
+
+    // --- try_send: границы и сегментация ---
+
+    #[tokio::test]
+    async fn try_send_empty_contents_is_noop() {
+        let (a, b, _addr_b) = salamander_pair();
+        // Пустой payload → Ok(()) (защитный паритет WriteTo (0, nil)).
+        let transmit = Transmit {
+            destination: "127.0.0.1:1".parse().unwrap(),
+            ecn: None,
+            contents: &[],
+            segment_size: None,
+            src_ip: None,
+        };
+        assert!(a.try_send(&transmit).is_ok());
+        // Ничего не отправлено: B пуст.
+        let mut buf = [0u8; 64];
+        let mut meta = [RecvMeta::default()];
+        assert!(matches!(
+            poll_recv_once(&b, &mut buf, &mut meta).await,
+            Poll::Pending
+        ));
+    }
+
+    #[tokio::test]
+    async fn try_send_malformed_segment_size_rejected() {
+        let (a, _b, addr_b) = salamander_pair();
+        let contents = [1u8; 10];
+        // segment_size = 0 → InvalidInput.
+        let transmit = Transmit {
+            destination: addr_b,
+            ecn: None,
+            contents: &contents,
+            segment_size: Some(0),
+            src_ip: None,
+        };
+        let err = a.try_send(&transmit).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // segment_size > длины → InvalidInput.
+        let transmit = Transmit {
+            segment_size: Some(contents.len() + 1),
+            ..transmit
+        };
+        let err = a.try_send(&transmit).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // Ровно длина — ок (один сегмент).
+        let transmit = Transmit {
+            segment_size: Some(contents.len()),
+            ..transmit
+        };
+        assert!(a.try_send(&transmit).is_ok());
+    }
+
+    #[tokio::test]
+    async fn try_send_multi_segment_each_datagram() {
+        // 10 байт с segment_size=4 → 3 датаграммы (4/4/2) — тотальная
+        // обработка многосегментных Transmit.
+        let (a, b, addr_b) = salamander_pair();
+        let contents: Vec<u8> = (0..10u8).collect();
+        let transmit = Transmit {
+            destination: addr_b,
+            ecn: None,
+            contents: &contents,
+            segment_size: Some(4),
+            src_ip: None,
+        };
+        a.try_send(&transmit).unwrap();
+        let mut buf = [0u8; 64];
+        let mut meta = [RecvMeta::default(); 4];
+        // Ожидаемые сегменты: 4/4/2 байт по порядку.
+        let expected: [&[u8]; 3] = [&contents[..4], &contents[4..8], &contents[8..]];
+        for (round, want) in expected.iter().enumerate() {
+            match poll_recv_once(&b, &mut buf, &mut meta).await {
+                Poll::Ready(Ok(1)) => {
+                    assert_eq!(
+                        &buf[..meta[0].len],
+                        *want,
+                        "раунд {round}: содержимое сегмента"
+                    );
+                }
+                other => panic!("раунд {round}: {other:?}"),
+            }
+        }
+        // Четвёртого датаграммы нет.
+        assert!(matches!(
+            poll_recv_once(&b, &mut buf, &mut meta).await,
+            Poll::Pending
+        ));
+    }
+
+    // --- gecko: passthrough, битые кадры, неполная сборка ---
+
+    #[tokio::test]
+    async fn gecko_short_header_passthrough_roundtrip() {
+        // Короткий заголовок (бит 0x80 сброшен) → насквозь через
+        // salamander, БЕЗ фрагментации (оффициальный WriteTo).
+        let (io_a, raw_a) = bind_test_socket("127.0.0.1:0");
+        let (io_b, raw_b) = bind_test_socket("127.0.0.1:0");
+        let addr_b = io_b.local_addr().unwrap();
+        let cfg = ObfsConfig::Gecko {
+            password: "passthrough-pw".into(),
+            min_packet_size: 0,
+            max_packet_size: 0,
+        };
+        let a = Arc::new(ObfsSocket::new(io_a, raw_a, &cfg).unwrap());
+        let b = Arc::new(ObfsSocket::new(io_b, raw_b, &cfg).unwrap());
+        let mut packet: Vec<u8> = (1..=300u32).map(|i| i as u8).collect();
+        packet[0] &= !gecko::FRAGMENT_FLAG; // короткий заголовок
+        let transmit = Transmit {
+            destination: addr_b,
+            ecn: None,
+            contents: &packet,
+            segment_size: None,
+            src_ip: None,
+        };
+        a.try_send(&transmit).unwrap();
+        // Одна датаграмма (не 2..8 фрагментов) → готова сразу.
+        let mut buf = [0u8; 2048];
+        let mut meta = [RecvMeta::default()];
+        match poll_recv_once(&b, &mut buf, &mut meta).await {
+            Poll::Ready(Ok(1)) => {}
+            other => panic!("passthrough: {other:?}"),
+        }
+        assert_eq!(&buf[..meta[0].len], &packet[..]);
+    }
+
+    /// Собрать salamander-обёрнутый gecko-кадр (для ручных инъекций).
+    fn wrap_gecko_frame(password: &str, msg_id: u8, idx: u8, total: u8, chunk: &[u8]) -> Vec<u8> {
+        let mut rng = crate::test_harness::LcgRng(7);
+        let mut frame = vec![0u8; gecko::HEADER_LEN + chunk.len()];
+        gecko::write_fragment_frame(&mut frame, msg_id, idx, total, 0, chunk, &mut rng).unwrap();
+        let mut wire = vec![0u8; salamander::SALT_LEN + frame.len()];
+        salamander::wrap(password.as_bytes(), &frame, &mut rng, &mut wire).unwrap();
+        wire
+    }
+
+    #[tokio::test]
+    async fn gecko_broken_frame_dropped_socket_survives() {
+        // Кадр с FRAGMENT_FLAG, но total=1 (вне [2,8]) → decode_frame None
+        // → тихий дроп; сокет жив: следующий валидный пакет доставляется.
+        let (io_a, raw_a) = bind_test_socket("127.0.0.1:0");
+        let (io_b, raw_b) = bind_test_socket("127.0.0.1:0");
+        let addr_b = io_b.local_addr().unwrap();
+        let cfg = ObfsConfig::Gecko {
+            password: "broken-frame-pw".into(),
+            min_packet_size: 0,
+            max_packet_size: 0,
+        };
+        let a = Arc::new(ObfsSocket::new(io_a, raw_a, &cfg).unwrap());
+        let b = Arc::new(ObfsSocket::new(io_b, raw_b, &cfg).unwrap());
+        let sender = raw_sender();
+        // Битый кадр: total=1.
+        let broken = wrap_gecko_frame("broken-frame-pw", 3, 0, 1, b"junk");
+        sender.send_to(&broken, addr_b).unwrap();
+        let mut buf = [0u8; 2048];
+        let mut meta = [RecvMeta::default()];
+        assert!(matches!(
+            poll_recv_once(&b, &mut buf, &mut meta).await,
+            Poll::Pending
+        ));
+        // Валидный короткий заголовок — доставляется (сокет не убит).
+        let mut packet = vec![7u8; 100];
+        packet[0] &= !gecko::FRAGMENT_FLAG;
+        let transmit = Transmit {
+            destination: addr_b,
+            ecn: None,
+            contents: &packet,
+            segment_size: None,
+            src_ip: None,
+        };
+        a.try_send(&transmit).unwrap();
+        match poll_recv_once(&b, &mut buf, &mut meta).await {
+            Poll::Ready(Ok(1)) => {}
+            other => panic!("после битого кадра: {other:?}"),
+        }
+        assert_eq!(&buf[..meta[0].len], &packet[..]);
+    }
+
+    #[tokio::test]
+    async fn gecko_incomplete_fragment_pending_then_complete() {
+        // Чанк 0 из 2 → сообщение не собрано → Pending; чанк 1 → сборка.
+        let (io_b, raw_b) = bind_test_socket("127.0.0.1:0");
+        let addr_b = io_b.local_addr().unwrap();
+        let cfg = ObfsConfig::Gecko {
+            password: "incomplete-pw".into(),
+            min_packet_size: 0,
+            max_packet_size: 0,
+        };
+        let b = Arc::new(ObfsSocket::new(io_b, raw_b, &cfg).unwrap());
+        let sender = raw_sender();
+        let frag0 = wrap_gecko_frame("incomplete-pw", 42, 0, 2, b"hello ");
+        let frag1 = wrap_gecko_frame("incomplete-pw", 42, 1, 2, b"world");
+        sender.send_to(&frag0, addr_b).unwrap();
+        let mut buf = [0u8; 2048];
+        let mut meta = [RecvMeta::default()];
+        // Только чанк 0 → Pending (реассембли ждёт второй).
+        assert!(matches!(
+            poll_recv_once(&b, &mut buf, &mut meta).await,
+            Poll::Pending
+        ));
+        sender.send_to(&frag1, addr_b).unwrap();
+        match poll_recv_once(&b, &mut buf, &mut meta).await {
+            Poll::Ready(Ok(1)) => {}
+            other => panic!("после второго чанка: {other:?}"),
+        }
+        assert_eq!(&buf[..meta[0].len], b"hello world");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn oversized_datagram_dropped_not_fatal() {
+        // Датаграмм больше сырого буфера (2048) → WSAEMSGSIZE → дроп,
+        // endpoint не роняем (модуль-док «Отклонения»): мусорный пакет не
+        // убивает соединение.
+        let (a, b, addr_b) = salamander_pair();
+        let sender = raw_sender();
+        let junk = vec![0x5au8; 4000];
+        sender.send_to(&junk, addr_b).unwrap();
+        let mut buf = [0u8; 2048];
+        let mut meta = [RecvMeta::default()];
+        // Дроп → Pending (ошибки нет).
+        assert!(matches!(
+            poll_recv_once(&b, &mut buf, &mut meta).await,
+            Poll::Pending
+        ));
+        // Валидный пакет после мусора доставляется.
+        let packet = vec![9u8; 64];
+        let transmit = Transmit {
+            destination: addr_b,
+            ecn: None,
+            contents: &packet,
+            segment_size: None,
+            src_ip: None,
+        };
+        a.try_send(&transmit).unwrap();
+        match poll_recv_once(&b, &mut buf, &mut meta).await {
+            Poll::Ready(Ok(1)) => {}
+            other => panic!("после WSAEMSGSIZE: {other:?}"),
+        }
+    }
+
+    // --- poll_recv: пустые буферы ---
+
+    #[tokio::test]
+    async fn poll_recv_empty_bufs_returns_zero() {
+        let (_a, b, _addr_b) = salamander_pair();
+        let mut bufs: [std::io::IoSliceMut<'_>; 0] = [];
+        let mut meta: [RecvMeta; 0] = [];
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match b.poll_recv(&mut cx, &mut bufs, &mut meta) {
+            Poll::Ready(Ok(0)) => {}
+            other => panic!("пустые буферы: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_recv_short_wire_dropped_then_valid_delivered() {
+        // Wire ≤ SALT_LEN (8 байт) → unwrap None → дроп; сокет жив.
+        let (a, b, addr_b) = salamander_pair();
+        let sender = raw_sender();
+        sender.send_to(&[1, 2, 3, 4], addr_b).unwrap();
+        let mut buf = [0u8; 64];
+        let mut meta = [RecvMeta::default()];
+        assert!(matches!(
+            poll_recv_once(&b, &mut buf, &mut meta).await,
+            Poll::Pending
+        ));
+        // Валидный пакет — доставляется.
+        let packet = vec![3u8; 32];
+        let transmit = Transmit {
+            destination: addr_b,
+            ecn: None,
+            contents: &packet,
+            segment_size: None,
+            src_ip: None,
+        };
+        a.try_send(&transmit).unwrap();
+        match poll_recv_once(&b, &mut buf, &mut meta).await {
+            Poll::Ready(Ok(1)) => {}
+            other => panic!("после короткого wire: {other:?}"),
+        }
+        assert_eq!(&buf[..meta[0].len], &packet[..]);
+    }
+
+    // --- локальные адреса, Debug, poller ---
+
+    #[tokio::test]
+    async fn local_addr_and_debug_and_poller() {
+        let (io_a, raw_a) = bind_test_socket("127.0.0.1:0");
+        let expected = io_a.local_addr().unwrap();
+        let socket = Arc::new(
+            ObfsSocket::new(
+                io_a,
+                raw_a,
+                &ObfsConfig::Salamander {
+                    password: "debug-pw-secret".into(),
+                },
+            )
+            .unwrap(),
+        );
+        // local_addr делегирует токио-дескриптору.
+        assert_eq!(socket.local_addr().unwrap(), expected);
+        // Debug: пароль редактируется, тип виден.
+        let dbg = format!("{:?}", socket);
+        assert!(!dbg.contains("debug-pw-secret"), "пароль в Debug: {dbg}");
+        assert!(dbg.contains("salamander"), "{dbg}");
+        // Gecko-вариант Debug: секреты скрыты, размеры видны.
+        let (io_g, raw_g) = bind_test_socket("127.0.0.1:0");
+        let g = ObfsSocket::new(
+            io_g,
+            raw_g,
+            &ObfsConfig::Gecko {
+                password: "gecko-secret".into(),
+                min_packet_size: 600,
+                max_packet_size: 1300,
+            },
+        )
+        .unwrap();
+        let dbg = format!("{g:?}");
+        assert!(!dbg.contains("gecko-secret"), "пароль в Debug: {dbg}");
+        assert!(dbg.contains("600") && dbg.contains("1300"), "{dbg}");
+        // create_io_poller + poll_writable: делегирование в
+        // `UdpSocket::poll_send_ready`. Готовность записи — состояние
+        // реактора токio (у свежезарегистрированного UDP-сокета событий
+        // готовности нет → Pending; та же семантика, на которую полагается
+        // штатный tokio-адаптер quinn). Контракт: без паники и без ошибки.
+        let mut poller = Arc::clone(&socket).create_io_poller();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match poller.as_mut().poll_writable(&mut cx) {
+            Poll::Ready(Ok(())) | Poll::Pending => {}
+            Poll::Ready(Err(e)) => panic!("poll_writable error: {e}"),
+        }
+    }
+
+    // --- encode_gecko_frame: не-gecko сокет ---
+
+    #[tokio::test]
+    async fn encode_gecko_frame_rejects_non_gecko_socket() {
+        let (io, raw) = bind_test_socket("127.0.0.1:0");
+        let socket = ObfsSocket::new(
+            io,
+            raw,
+            &ObfsConfig::Salamander {
+                password: "non-gecko".into(),
+            },
+        )
+        .unwrap();
+        let mut scratch = Vec::new();
+        let err = socket
+            .encode_gecko_frame(1, 0, 2, b"chunk", &mut scratch)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidConfig);
+    }
+
+    // --- poll_recv: нулевой датаграмм, частичное заполнение, deliver-дроп ---
+
+    /// obfs/mod.rs (ветка `read_buf.filled().is_empty()`): датаграмм нулевой
+    /// длины пропускается (оффициальный gecko: n == 0 → continue), следующий
+    /// валидный доставляется.
+    #[tokio::test]
+    async fn poll_recv_skips_zero_length_datagram() {
+        let (io_b, raw_b) = bind_test_socket("127.0.0.1:0");
+        let addr_b = io_b.local_addr().unwrap();
+        let pw = ObfsConfig::Salamander {
+            password: "zero-len-pw".into(),
+        };
+        let b = Arc::new(ObfsSocket::new(io_b, raw_b, &pw).unwrap());
+        let sender = raw_sender();
+        // (1) Нулевой датаграмм — должен быть пропущен.
+        sender.send_to(&[], addr_b).unwrap();
+        // (2) Валидный salamander-кадр — доставляется.
+        let payload = b"hello-zero-len";
+        let mut rng = crate::test_harness::LcgRng(7);
+        let mut wire = vec![0u8; salamander::SALT_LEN + payload.len()];
+        salamander::wrap(b"zero-len-pw", payload, &mut rng, &mut wire).unwrap();
+        sender.send_to(&wire, addr_b).unwrap();
+        let mut buf = [0u8; 2048];
+        let mut meta = [RecvMeta::default()];
+        match poll_recv_once(&b, &mut buf, &mut meta).await {
+            Poll::Ready(Ok(1)) => {}
+            other => panic!("валидный после нулевого: {other:?}"),
+        }
+        assert_eq!(&buf[..meta[0].len], payload);
+    }
+
+    /// obfs/mod.rs (ветка `Poll::Pending` при `filled > 0`): два слота приёма,
+    /// один датаграмм — после доставки заполняющий слот poll_recv возвращает
+    /// `Ready(Ok(1))` (частичный успех), а не `Pending`.
+    #[tokio::test]
+    async fn poll_recv_returns_partial_when_remaining_slot_empty() {
+        let (a, b, addr_b) = salamander_pair();
+        let contents = [0x5au8; 20];
+        let transmit = Transmit {
+            destination: addr_b,
+            ecn: None,
+            contents: &contents,
+            segment_size: None,
+            src_ip: None,
+        };
+        a.try_send(&transmit).unwrap();
+        // Два слота: первый заполнится, второй пуст → Ready(Ok(1)).
+        let mut buf1 = [0u8; 64];
+        let mut buf2 = [0u8; 64];
+        let mut bufs = [
+            std::io::IoSliceMut::new(&mut buf1),
+            std::io::IoSliceMut::new(&mut buf2),
+        ];
+        let mut meta = [RecvMeta::default(), RecvMeta::default()];
+        let mut result = Poll::Pending;
+        for _ in 0..100 {
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            match b.poll_recv(&mut cx, &mut bufs, &mut meta) {
+                Poll::Pending => tokio::task::yield_now().await,
+                other => {
+                    result = other;
+                    break;
+                }
+            }
+        }
+        match result {
+            Poll::Ready(Ok(1)) => {}
+            other => panic!("ожидался частичный Ready(Ok(1)): {other:?}"),
+        }
+        assert_eq!(&buf1[..meta[0].len], &contents[..]);
+    }
+
+    /// obfs/mod.rs (deliver: длина > слота → `false`, ветка `continue` в
+    /// salamander-ветке): сообщение крупнее слота приёма дропается
+    /// (документированный fail-safe), poll_recv возвращает Pending.
+    #[tokio::test]
+    async fn deliver_drops_oversized_salamander_message() {
+        let (io_b, raw_b) = bind_test_socket("127.0.0.1:0");
+        let addr_b = io_b.local_addr().unwrap();
+        let pw = ObfsConfig::Salamander {
+            password: "oversized-pw".into(),
+        };
+        let b = Arc::new(ObfsSocket::new(io_b, raw_b, &pw).unwrap());
+        let sender = raw_sender();
+        // Payload 40 байт > слот 16 байт.
+        let payload = vec![0xcd_u8; 40];
+        let mut rng = crate::test_harness::LcgRng(7);
+        let mut wire = vec![0u8; salamander::SALT_LEN + payload.len()];
+        salamander::wrap(b"oversized-pw", &payload, &mut rng, &mut wire).unwrap();
+        sender.send_to(&wire, addr_b).unwrap();
+        // Маленький слот (16) < сообщение (40) → deliver false → дроп.
+        let mut buf = [0u8; 16];
+        let mut meta = [RecvMeta::default()];
+        assert!(
+            matches!(poll_recv_once(&b, &mut buf, &mut meta).await, Poll::Pending),
+            "oversized → тихий дроп (Pending)"
+        );
+    }
+
+    /// obfs/mod.rs (deliver-дроп в gecko passthrough-ветке): кадр с
+    /// FRAGMENT_FLAG=0 крупнее слота → `false` → continue ( Pending).
+    #[tokio::test]
+    async fn deliver_drops_oversized_gecko_passthrough() {
+        let (io_b, raw_b) = bind_test_socket("127.0.0.1:0");
+        let addr_b = io_b.local_addr().unwrap();
+        let pw = ObfsConfig::Gecko {
+            password: "gecko-oversized-pw".into(),
+            min_packet_size: 0,
+            max_packet_size: 0,
+        };
+        let b = Arc::new(ObfsSocket::new(io_b, raw_b, &pw).unwrap());
+        let sender = raw_sender();
+        // «Пакет» с коротким заголовком (FRAGMENT_FLAG=0), 40 байт > слот 16.
+        let mut packet = vec![0x77_u8; 40];
+        packet[0] &= !gecko::FRAGMENT_FLAG;
+        let mut rng = crate::test_harness::LcgRng(7);
+        let mut wire = vec![0u8; salamander::SALT_LEN + packet.len()];
+        salamander::wrap(b"gecko-oversized-pw", &packet, &mut rng, &mut wire).unwrap();
+        sender.send_to(&wire, addr_b).unwrap();
+        let mut buf = [0u8; 16];
+        let mut meta = [RecvMeta::default()];
+        assert!(
+            matches!(poll_recv_once(&b, &mut buf, &mut meta).await, Poll::Pending),
+            "gecko passthrough oversized → дроп"
+        );
+    }
+
+    /// obfs/mod.rs (deliver-дроп в gecko fragmented-ветке): фрагменты
+    /// собираются в сообщение крупнее слота → `false` → continue (Pending).
+    #[tokio::test]
+    async fn deliver_drops_oversized_gecko_fragmented() {
+        let (io_b, raw_b) = bind_test_socket("127.0.0.1:0");
+        let addr_b = io_b.local_addr().unwrap();
+        let pw = ObfsConfig::Gecko {
+            password: "gecko-frag-pw".into(),
+            min_packet_size: 0,
+            max_packet_size: 0,
+        };
+        let b = Arc::new(ObfsSocket::new(io_b, raw_b, &pw).unwrap());
+        let sender = raw_sender();
+        // Два фрагмента (msg_id=5, из 2) → собранное сообщение 40 > слот 16.
+        let frag0 = wrap_gecko_frame("gecko-frag-pw", 5, 0, 2, &[0x11_u8; 20]);
+        let frag1 = wrap_gecko_frame("gecko-frag-pw", 5, 1, 2, &[0x22_u8; 20]);
+        sender.send_to(&frag0, addr_b).unwrap();
+        sender.send_to(&frag1, addr_b).unwrap();
+        let mut buf = [0u8; 16];
+        let mut meta = [RecvMeta::default()];
+        assert!(
+            matches!(poll_recv_once(&b, &mut buf, &mut meta).await, Poll::Pending),
+            "gecko fragmented oversized → дроп"
         );
     }
 }

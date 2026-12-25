@@ -224,4 +224,49 @@ mod tests {
         assert_eq!(v2, 0);
         assert_eq!(n2, 1);
     }
+
+    /// append: значение вне 62-битного диапазона → Varint, буфер не изменён.
+    #[test]
+    fn append_out_of_range_fails() {
+        let mut vec = vec![0xaa];
+        assert_eq!(
+            append(&mut vec, MAX8 + 1).unwrap_err().kind(),
+            ErrorKind::Varint
+        );
+        // Отказ ДО ресайза: исходное содержимое целое.
+        assert_eq!(vec, vec![0xaa]);
+        assert_eq!(
+            append(&mut vec, u64::MAX).unwrap_err().kind(),
+            ErrorKind::Varint
+        );
+        // Граница: MAX8 ещё кодируется (8 байт), результат парсится обратно.
+        append(&mut vec, MAX8).unwrap();
+        assert_eq!(vec.len(), 9);
+        let (v, n) = parse(&vec[1..]).unwrap();
+        assert_eq!(v, MAX8);
+        assert_eq!(n, 8);
+    }
+
+    /// parse: ширины 4/8 байт при полном буфере; хвостовые байты игнорируются
+    /// (возвращается ширина префикса); неполный многобайтный префикс →
+    /// Truncated.
+    #[test]
+    fn parse_widths_and_ignores_trailing() {
+        // 4-байтный: префикс 0x80, старшие 6 бит = 0 → значение 1
+        // (не-минимальная кодировка; хвост 0xff игнорируется).
+        let buf4 = [0x80u8, 0x00, 0x00, 0x01, 0xff];
+        let (v, n) = parse(&buf4).unwrap();
+        assert_eq!((v, n), (1, 4));
+        // Неполный 4-байтный префикс → Truncated.
+        assert_eq!(parse(&buf4[..3]).unwrap_err().kind(), ErrorKind::Truncated);
+        // 8-байтный: префикс 0xc0 в старшем байте (топ-2 бита = 11),
+        // остальные 7 байт — значение big-endian (0x…02 = 2).
+        let mut buf8 = [0u8; 8];
+        buf8[0] = 0xc0;
+        buf8[7] = 2;
+        let (v, n) = parse(&buf8).unwrap();
+        assert_eq!((v, n), (2, 8));
+        // Неполный 8-байтный префикс → Truncated.
+        assert_eq!(parse(&buf8[..7]).unwrap_err().kind(), ErrorKind::Truncated);
+    }
 }

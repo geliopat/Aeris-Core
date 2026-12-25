@@ -93,6 +93,9 @@ pub fn unwrap(password: &[u8], wire: &[u8], out: &mut [u8]) -> Option<usize> {
     if out_len == 0 || out.len() < out_len {
         return None;
     }
+    // J (D-54 б3): срез `wire[..SALT_LEN]` при доказанной длине ≥ SALT_LEN+1
+    // (проверена выше) всегда даёт слайс ровно SALT_LEN → try_into формально
+    // успешен; `?` — защитная тотальность, недостижима для теста.
     let salt: &[u8; SALT_LEN] = wire[..SALT_LEN].try_into().ok()?;
     let k = key(password, salt);
     for (index, byte) in wire[SALT_LEN..].iter().enumerate() {
@@ -351,5 +354,62 @@ mod tests {
         let mut w3 = vec![0u8; 3 + SALT_LEN];
         wrap(b"pw-pw", payload, &mut rng3, &mut w3).unwrap();
         assert_ne!(w1[..SALT_LEN], w3[..SALT_LEN]);
+    }
+
+    /// Сбой Rng при генерации соли → wrap возвращает None (не паникует,
+    /// не выпускает пакет без соли).
+    #[test]
+    fn wrap_rng_failure_is_none() {
+        let mut rng = crate::test_harness::FailRng;
+        let mut out = vec![0u8; 16 + SALT_LEN];
+        assert!(wrap(b"password", &[0u8; 16], &mut rng, &mut out).is_none());
+    }
+
+    /// unwrap: выходной буфер мал под payload (wire > SALT_LEN, но
+    /// out.len() < out_len, где out_len = payload = wire - SALT_LEN) → None
+    /// (дроп, не паника, не частичная запись).
+    #[test]
+    fn unwrap_out_too_small_is_none() {
+        let salt = [3u8; SALT_LEN];
+        let payload = [7u8; 12];
+        let mut wire = vec![0u8; payload.len() + SALT_LEN];
+        wrap_with_salt(b"password", &salt, &payload, &mut wire).unwrap();
+        // out ровно на 1 байт меньше необходимого (out_len = 12).
+        let mut out = vec![0u8; payload.len() - 1];
+        assert!(unwrap(b"password", &wire, &mut out).is_none());
+        // Ровно впритык — ок.
+        let mut exact = vec![0u8; payload.len()];
+        assert_eq!(
+            unwrap(b"password", &wire, &mut exact).unwrap(),
+            payload.len()
+        );
+        assert_eq!(exact, payload);
+        // out больше необходимого — лишний хвост не читается.
+        let mut roomy = vec![0xff; payload.len() + 8];
+        assert_eq!(
+            unwrap(b"password", &wire, &mut roomy).unwrap(),
+            payload.len()
+        );
+        assert_eq!(&roomy[..payload.len()], &payload[..]);
+        // Хвост нетронут (заполнен 0xff до вызова).
+        assert!(roomy[payload.len()..].iter().all(|&b| b == 0xff));
+        // wire ≤ SALT_LEN → дроп: короче соли и ровно соль (out_len=0).
+        let mut sink = [0u8; 16];
+        assert!(unwrap(b"password", &[1, 2, 3], &mut sink).is_none());
+        assert!(unwrap(b"password", &[9u8; SALT_LEN], &mut sink).is_none());
+    }
+
+    /// Ключ зависит от СОЛИ и пароля одновременно (инъективность на малых
+    /// входах): разные соли/пароли → разные ключи.
+    #[test]
+    fn key_depends_on_password_and_salt() {
+        let salt_a = [0u8; SALT_LEN];
+        let salt_b = [1u8; SALT_LEN];
+        assert_ne!(key(b"pw", &salt_a), key(b"pw", &salt_b));
+        assert_ne!(key(b"pw", &salt_a), key(b"pw2", &salt_a));
+        // Пустой пароль валидируется отдельно (validate_psk); сама функция
+        // ключа тотальна.
+        let k_empty = key(b"", &salt_a);
+        assert_eq!(k_empty.len(), KEY_LEN);
     }
 }
