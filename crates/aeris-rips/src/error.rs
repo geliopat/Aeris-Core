@@ -92,6 +92,10 @@ pub enum RipsError {
     // ========================= prefixes =========================
     #[error("invalid CIDR prefix: {reason}")]
     InvalidCidr { reason: &'static str },
+
+    // =================== congestion control ===================
+    #[error("congestion control config invalid: {reason}")]
+    CongestionConfigInvalid { reason: &'static str },
 }
 
 #[cfg(test)]
@@ -233,6 +237,12 @@ mod tests {
                     reason: "zero-valued length field",
                 },
                 "ndp option type 3 malformed: zero-valued length field",
+            ),
+            (
+                RipsError::CongestionConfigInvalid {
+                    reason: "mss must be >= 1",
+                },
+                "congestion control config invalid: mss must be >= 1",
             ),
         ];
         for (err, want) in cases {

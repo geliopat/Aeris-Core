@@ -48,6 +48,7 @@
 #![forbid(unsafe_code)]
 
 pub mod checksum;
+pub mod congestion;
 pub mod error;
 pub mod fragment;
 pub mod icmp4;
