@@ -17,6 +17,13 @@ pub enum TunError {
     #[error("unknown congestion controller: {0:?}")]
     UnknownCongestionController(String),
 
+    /// `kill-switch.mode` carries a value outside the approved Aeris
+    /// set (`off`/`proxy-only`/`strict`/`persistent`); the contract is
+    /// fixed in ARCHITECTURE §5 (C.5b, 25.12). Fail-closed: an
+    /// unknown spelling never silently selects a weaker mode.
+    #[error("unknown kill switch mode: {0:?}")]
+    UnknownKillSwitchMode(String),
+
     /// No TUN device is available for the requested mode (Wintun driver
     /// missing / adapter not creatable). Explicit diagnostics, never a
     /// silent policy change (SPECIFICATION §4).

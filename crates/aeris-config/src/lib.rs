@@ -567,6 +567,24 @@ impl ConfigDocument {
                 string_list(tun, field)?;
             }
         }
+        // kill-switch: Aeris-specific policy section (ARCHITECTURE §5;
+        // the C.5b contract fixed 25.12 — the exact value set is
+        // pinned in YAML before the code). Top-level `kill-switch.mode`
+        // with the set {off, proxy-only, strict, persistent}, matched
+        // case-insensitively (the house stack/congestion grammar shape).
+        // An absent key resolves to the DEFAULTS default `proxy-only`
+        // in the semantic layer (aeris-tun `KillSwitchMode::parse`);
+        // a null section is treated as not set (the Aeris `profile`
+        // precedent). Unknown spellings fail closed here AND in the
+        // semantic layer — they never silently select a weaker mode.
+        if let Some(value) = root.get("kill-switch").filter(|v| !v.is_null()) {
+            let kill_switch = mapping(value, "kill-switch")?;
+            enum_field_ci(
+                kill_switch,
+                "mode",
+                &["off", "proxy-only", "strict", "persistent"],
+            )?;
+        }
         if let Some(value) = root.get("dns") {
             let dns = mapping(value, "dns")?;
             // DNSMode unmarshals case-insensitively; the pinned reference
@@ -735,6 +753,7 @@ impl ConfigDocument {
             "geox-url",
             "profile",
             "tun",
+            "kill-switch",
             "dns",
             "hosts",
             "proxies",

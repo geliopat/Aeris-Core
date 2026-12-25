@@ -16,6 +16,12 @@
 //! address` lists split by family at the wiring boundary (reference
 //! `[]netip.Prefix` parity).
 //!
+//! Slice C.5b (25.12): Kill Switch (TUN-02) — the `killswitch` module
+//! carries the mode grammar {off, proxy-only, strict, persistent}
+//! (contract fixed before code, ARCHITECTURE §5) and the WFP plan
+//! builder (pure data: sublayer/filters/conditions; the runtime
+//! marshalling is C.5c).
+//!
 //! Reference basis (clean-room semantics research, pinned revisions):
 //! - Mihomo `af0c8cd6` (v1.19.35) `config.RawTun`/`parseTun`/`parseIPV6`
 //!   — field set, TUN IPv4 address derivation (fake-ip range -> /30),
@@ -42,6 +48,7 @@
 mod config;
 mod congestion;
 mod error;
+mod killswitch;
 mod resolve;
 mod routes;
 mod stack;
@@ -51,6 +58,10 @@ pub use config::{
 };
 pub use congestion::{CongestionAlgorithm, CongestionParseNote};
 pub use error::TunError;
+pub use killswitch::{
+    Condition, ConditionField, ConditionValue, FilterDescriptor, KillSwitchMode,
+    KillSwitchParseNote, MatchType, SublayerDescriptor, WfpAction, WfpLayer, WfpPlan, WfpPlanInput,
+};
 pub use resolve::{
     DiagnosticKind, StackAvailability, StackDiagnostic, StackResolution,
     congestion_note_diagnostic, resolve_stack,

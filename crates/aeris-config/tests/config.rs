@@ -96,6 +96,58 @@ fn accepts_tun_congestion_controller_values_per_reference_validation() {
 }
 
 #[test]
+fn accepts_kill_switch_modes_per_c5b_contract() {
+    // Top-level `kill-switch.mode` with the value set
+    // {off, proxy-only, strict, persistent} (C.5b contract, pinned
+    // 25.12 before the code); case-insensitive (the house
+    // stack/congestion grammar shape).
+    for variant in [
+        "off",
+        "proxy-only",
+        "strict",
+        "persistent",
+        "PROXY-ONLY",
+        "Strict",
+        "Persistent",
+        "Off",
+    ] {
+        let source = format!(
+            "kill-switch:\n  mode: {variant}\n{}",
+            include_str!("fixtures/basic.yaml")
+        );
+        let document = parse(&source);
+        let report = document
+            .check()
+            .unwrap_or_else(|err| panic!("{variant} must be accepted: {err}"));
+        assert_eq!(report.unchecked_top_level_fields, 0);
+    }
+    // A null section is treated as not set (the Aeris `profile`
+    // precedent); the DEFAULTS default resolves downstream.
+    let source = format!("kill-switch:\n{}", include_str!("fixtures/basic.yaml"));
+    let document = parse(&source);
+    document.check().expect("null kill-switch treated as unset");
+    // An unknown mode fails closed — it never silently selects a
+    // weaker policy.
+    let bad = format!(
+        "kill-switch:\n  mode: permissive\n{}",
+        include_str!("fixtures/basic.yaml")
+    );
+    assert!(parse(&bad).check().is_err());
+    // A non-string mode fails closed.
+    let bad = format!(
+        "kill-switch:\n  mode: 42\n{}",
+        include_str!("fixtures/basic.yaml")
+    );
+    assert!(parse(&bad).check().is_err());
+    // A non-mapping section fails closed.
+    let bad = format!(
+        "kill-switch: strict\n{}",
+        include_str!("fixtures/basic.yaml")
+    );
+    assert!(parse(&bad).check().is_err());
+}
+
+#[test]
 fn accepts_explicit_null_list_fields_from_flclashx_reference() {
     // FlClashX emits explicit `null` for unused list fields
     // (`direct-nameserver: null`, `nameserver-policy: null`, ...); the
