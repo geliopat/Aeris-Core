@@ -162,6 +162,8 @@ impl Error {
 fn pick_host(hosts: &[String]) -> Result<String, Error> {
     debug_assert!(!hosts.is_empty());
     let mut bytes = [0u8; 8];
+    // J (D-54): отказ CSPRNG недостижим в тестах (без unsafe не
+    // внедряется); fail-closed через Error::Random.
     aws_lc_rs::rand::fill(&mut bytes).map_err(|_| Error::Random)?;
     let idx = u64::from_le_bytes(bytes) as usize % hosts.len();
     Ok(hosts[idx].clone())
@@ -433,6 +435,8 @@ where
         return Err(Error::InvalidConfig("hosts (:authority) must not be empty"));
     }
     // :authority — случайный элемент списка (оркл randv2.IntN).
+    // J (D-54): ошибка pick_host — только отказ CSPRNG (см. выше);
+    // ветка защитная.
     let host = pick_host(&config.hosts)?;
     // Валидный URI (повторная wire-проверка поверх разбора connect-слоя).
     let uri = http::uri::Builder::new()
@@ -481,6 +485,8 @@ where
         .map_err(|_| Error::InvalidConfig("request"))?;
     *request.headers_mut() = headers;
 
+    // J (D-54): send_request сразу после успешного хендшейка не
+    // отбрасывает — ветка защитная (fail-closed).
     let (head, send) = send_request
         .send_request(request, false)
         .map_err(Error::H2)?;
