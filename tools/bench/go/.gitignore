@@ -1,0 +1,3 @@
+# The built benchmark binary (`go build` in this directory names it
+# after the module directory); build artifacts never enter the repo.
+go.exe
