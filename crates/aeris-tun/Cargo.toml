@@ -17,6 +17,11 @@ thiserror = "2"
 # pin; the dependency is acyclic (aeris-rips depends only on thiserror)
 # and adds NO new graph node.
 aeris-rips = { version = "=0.1.0", path = "../aeris-rips" }
+# C.7d1: the ISS entropy source for the TCP session registry (contract
+# decision 4). EXISTING locked graph node (the aeris-xhttp pin, already
+# resolved in the workspace lock): NO new graph node enters the tree.
+# Apache-2.0 OR MIT (DEPENDENCY-POLICY).
+getrandom = "=0.4.4"
 # C.7b: the device-GUID derivation (deterministic adapter identity from
 # the device name). BLAKE3 is an EXISTING locked graph node (the
 # aeris-shadowsocks2022 pin, license approved per DEPENDENCY-POLICY);

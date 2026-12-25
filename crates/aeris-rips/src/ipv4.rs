@@ -4,6 +4,7 @@
 //! (field offsets, validation bounds, option grammar) and RFC 791.
 //! Zero-copy: [`Ipv4Header`] borrows the incoming datagram bytes.
 
+use crate::checksum;
 use crate::error::RipsError;
 
 // Field offsets (RFC 791 page 11 diagram; sing-tun offsets mirror).
@@ -477,6 +478,77 @@ pub fn is_private_unicast(addr: [u8; 4]) -> bool {
     (addr[0] == 10)
         || (addr[0] == 172 && (16..=31).contains(&addr[1]))
         || (addr[0] == 192 && addr[1] == 168)
+}
+
+// ===================== header encoding (C.7d1) =====================
+
+/// The field set describing an IPv4 fixed header to encode (the
+/// additive counterpart of the parser view; C.7d1 contract decision
+/// 7). Options are NOT supported: the encoder emits the fixed 20-byte
+/// header only (documented limitation — the Aeris wire profile never
+/// uses IPv4 options).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeFields {
+    /// TOS/DSN field (RFC 791; the Aeris profile uses 0).
+    pub tos: u8,
+    /// Identification field.
+    pub identification: u16,
+    /// Don't Fragment flag (the flags/fragment word bit 14; the Aeris
+    /// TCP profile sets it — reference `putIPHeader` parity).
+    pub df: bool,
+    /// Time to Live.
+    pub ttl: u8,
+    /// Protocol number (IANA).
+    pub protocol: u8,
+    /// Source address.
+    pub src: [u8; 4],
+    /// Destination address.
+    pub dst: [u8; 4],
+}
+
+/// Encodes the fixed IPv4 header into `buf` (at least
+/// [`MIN_HEADER_SIZE`] bytes), filling the total-length field with
+/// `MIN_HEADER_SIZE + payload_len` and computing the header checksum
+/// over the finished header (RFC 791 section 3.1; reference
+/// `putIPHeader`/`setIPLength` parity, clean-room).
+///
+/// Returns the header size (always [`MIN_HEADER_SIZE`]). Fail-closed
+/// (D-35): a too-small buffer or a total length beyond the 16-bit
+/// field is a typed error; the buffer is left untouched on rejection.
+pub fn encode(
+    fields: &EncodeFields,
+    payload_len: usize,
+    buf: &mut [u8],
+) -> Result<usize, RipsError> {
+    if buf.len() < MIN_HEADER_SIZE {
+        return Err(RipsError::Ipv4TooShort {
+            needed: MIN_HEADER_SIZE,
+            available: buf.len(),
+        });
+    }
+    let total_len = MIN_HEADER_SIZE + payload_len;
+    if total_len > usize::from(u16::MAX) {
+        return Err(RipsError::Ipv4TotalLengthOverflow { needed: total_len });
+    }
+    // Clear first (reference parity), then set the fields; the
+    // checksum field stays zero while the checksum sums the header.
+    buf[..MIN_HEADER_SIZE].fill(0);
+    // Version 4; IHL 5 (fixed header only, no options area).
+    buf[VERS_IHL] = 0x45;
+    buf[TOS] = fields.tos;
+    buf[TOTAL_LEN..TOTAL_LEN + 2].copy_from_slice(&(total_len as u16).to_be_bytes());
+    buf[ID..ID + 2].copy_from_slice(&fields.identification.to_be_bytes());
+    // The flags/fragment word: bit 14 = DF (the high byte carries it;
+    // the fragment offset stays zero — the encoder never fragments).
+    let flags_frag: u16 = if fields.df { 1 << 14 } else { 0 };
+    buf[FLAGS_FRAG..FLAGS_FRAG + 2].copy_from_slice(&flags_frag.to_be_bytes());
+    buf[TTL] = fields.ttl;
+    buf[PROTOCOL] = fields.protocol;
+    buf[SRC_ADDR..SRC_ADDR + 4].copy_from_slice(&fields.src);
+    buf[DST_ADDR..DST_ADDR + 4].copy_from_slice(&fields.dst);
+    let xsum = checksum::compute(&buf[..MIN_HEADER_SIZE]);
+    buf[CHECKSUM..CHECKSUM + 2].copy_from_slice(&xsum.to_be_bytes());
+    Ok(MIN_HEADER_SIZE)
 }
 
 #[cfg(test)]
@@ -987,5 +1059,119 @@ mod tests {
         assert_eq!(MIN_PROCESSABLE_DATAGRAM_SIZE, 576);
         assert_eq!(MIN_MTU, 68);
         assert_eq!(MIN_FRAGMENT_PAYLOAD_SIZE, 8);
+    }
+
+    // ===================== Encoding (C.7d1) =====================
+
+    fn encode_fields() -> EncodeFields {
+        EncodeFields {
+            tos: 0,
+            identification: 0x1234,
+            df: true,
+            ttl: 64,
+            protocol: 6,
+            src: [192, 0, 2, 1],
+            dst: [198, 51, 100, 2],
+        }
+    }
+
+    #[test]
+    fn encode_writes_the_fixed_header_with_checksum() {
+        let mut buf = [0u8; 40];
+        let n = encode(&encode_fields(), 20, &mut buf).expect("encode");
+        assert_eq!(n, 20);
+        // Version 4, IHL 5.
+        assert_eq!(buf[0], 0x45);
+        assert_eq!(buf[1], 0); // TOS
+        // Total length = 20 + 20.
+        assert_eq!(u16::from_be_bytes([buf[2], buf[3]]), 40);
+        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 0x1234);
+        // DF set (bit 14 of the flags/fragment word), offset zero.
+        assert_eq!(u16::from_be_bytes([buf[6], buf[7]]), 1 << 14);
+        assert_eq!(buf[8], 64); // TTL
+        assert_eq!(buf[9], 6); // protocol
+        assert_eq!(&buf[12..16], &[192, 0, 2, 1]);
+        assert_eq!(&buf[16..20], &[198, 51, 100, 2]);
+        // The checksum verifies over the whole header (RFC 1071
+        // verification property: the fold equals 0xffff).
+        assert!(checksum::verify(&buf[..20]));
+        // The parser accepts the encoded header and reads it back.
+        // The declared total length spans the payload area too (the
+        // parser validates it against the provided buffer), so the
+        // roundtrip parses header + the zeroed payload room.
+        let h = Ipv4Header::parse(&buf[..40]).expect("parse roundtrip");
+        assert_eq!(h.header_len(), 20);
+        assert_eq!(h.total_len(), 40);
+        assert_eq!(h.payload_len(), 20);
+        assert_eq!(h.id(), 0x1234);
+        assert_eq!(h.ttl(), 64);
+        assert_eq!(h.protocol(), 6);
+        assert_eq!(h.src_addr(), [192, 0, 2, 1]);
+        assert_eq!(h.dst_addr(), [198, 51, 100, 2]);
+        assert!(h.dont_fragment()); // DF visible through the accessor
+        assert!(!h.is_fragment());
+        assert!(h.verify_checksum());
+    }
+
+    #[test]
+    fn encode_without_df_clears_the_flag() {
+        let fields = EncodeFields {
+            df: false,
+            ..encode_fields()
+        };
+        let mut buf = [0u8; 20];
+        encode(&fields, 0, &mut buf).expect("encode");
+        assert_eq!(u16::from_be_bytes([buf[6], buf[7]]), 0);
+        assert_eq!(u16::from_be_bytes([buf[2], buf[3]]), 20);
+        assert!(checksum::verify(&buf[..20]));
+    }
+
+    #[test]
+    fn encode_rejects_a_small_buffer_without_touching_it() {
+        let mut buf = [0xaa; 19];
+        let err = encode(&encode_fields(), 0, &mut buf).expect_err("too small");
+        assert!(matches!(
+            err,
+            RipsError::Ipv4TooShort {
+                needed: 20,
+                available: 19
+            }
+        ));
+        // Fail-closed: the buffer is untouched on rejection.
+        assert!(buf.iter().all(|&b| b == 0xaa));
+    }
+
+    #[test]
+    fn encode_rejects_total_length_overflow() {
+        let mut buf = [0u8; 20];
+        let err = encode(&encode_fields(), usize::from(u16::MAX), &mut buf).expect_err("overflow");
+        assert!(matches!(
+            err,
+            RipsError::Ipv4TotalLengthOverflow { needed }
+            if needed == 20 + usize::from(u16::MAX)
+        ));
+        // The boundary value itself encodes (total length exactly
+        // 65535: payload 65515).
+        encode(&encode_fields(), usize::from(u16::MAX) - 20, &mut buf).expect("boundary");
+        assert_eq!(u16::from_be_bytes([buf[2], buf[3]]), u16::MAX);
+    }
+
+    #[test]
+    fn encode_checksum_covers_address_changes() {
+        // Two headers differing only in the destination address carry
+        // different checksums (the checksum coverage contract).
+        let a = EncodeFields {
+            dst: [1, 1, 1, 1],
+            ..encode_fields()
+        };
+        let b = EncodeFields {
+            dst: [8, 8, 8, 8],
+            ..encode_fields()
+        };
+        let mut buf_a = [0u8; 20];
+        let mut buf_b = [0u8; 20];
+        encode(&a, 0, &mut buf_a).expect("encode a");
+        encode(&b, 0, &mut buf_b).expect("encode b");
+        assert_ne!(buf_a[10..12], buf_b[10..12]);
     }
 }

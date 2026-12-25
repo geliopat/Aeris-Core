@@ -308,6 +308,7 @@ dependencies = [
  "aeris-wfp",
  "aeris-wintun",
  "blake3",
+ "getrandom 0.4.4",
  "thiserror",
 ]
 

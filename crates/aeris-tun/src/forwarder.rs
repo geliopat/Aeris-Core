@@ -308,17 +308,25 @@ fn reflect_udp_v6(frame: &[u8]) -> Option<Vec<u8>> {
     Some(copy)
 }
 
-/// Handler boundary (contract decision 10): concrete TCP/ICMP
-/// handlers land with C.7d (engine/proxy context). The UDP path is
+/// Handler boundary (contract decision 10, C.7d1 amendment): the TCP
+/// handler landed with C.7d1 (the session registry + terminator in
+/// `tcp_session`); the ICMP handlers join with C.7d2. The UDP path is
 /// complete in C.7c via the flow registry (the handler side dequeues).
 pub trait FrameDispatch {
     /// A TCP frame reached the dispatch boundary (raw frame bytes;
-    /// segment conversion lands with C.7d).
+    /// the C.7d1 terminator converts and terminates).
     fn on_tcp(&mut self, frame: &[u8]);
 
     /// An ICMP frame reached the dispatch boundary (echo/reject
-    /// handling lands with C.7d).
+    /// handling lands with C.7d2).
     fn on_icmp(&mut self, frame: &[u8]);
+
+    /// The replies the dispatch side owes the wire (C.7d1 contract
+    /// decision 6): the pump writes them back through the device
+    /// after the dispatch (the drop state rides the stats counters).
+    /// The default is empty - a dispatch side that owes nothing (the
+    /// UDP path, test doubles) does not override it.
+    fn drain_replies(&mut self, _out: &mut Vec<Vec<u8>>) {}
 }
 
 /// Cumulative pump diagnostics (contract decisions 4/9/11).
@@ -350,6 +358,11 @@ pub struct ForwardStats {
     pub udp_reflected: u64,
     /// Reflection write-back drops (send ring full).
     pub reflection_write_drops: u64,
+    /// Dispatch replies written back to the device (C.7d1).
+    pub replies_written: u64,
+    /// Dispatch reply write-back drops (ring full / device error /
+    /// oversized frame; C.7d1 contract decision 6).
+    pub reply_write_drops: u64,
 }
 
 /// Outcome of one pump step (contract decision 2).
@@ -451,7 +464,27 @@ impl<D: TunDevice> Forwarder<D> {
             return Ok(None);
         };
         self.stats.frames_read += 1;
-        Ok(Some(self.process_frame(&frame, dispatch)))
+        let outcome = self.process_frame(&frame, dispatch);
+        // The dispatch-side replies ride the write-back (C.7d1
+        // contract decision 6): the device stays in the forwarder's
+        // ownership, the allocations stay explicit.
+        let mut replies = Vec::new();
+        dispatch.drain_replies(&mut replies);
+        for reply in replies {
+            match self.device.write_frame(&reply) {
+                Ok(crate::device::FrameWrite::Written) => {
+                    self.stats.replies_written += 1;
+                }
+                Ok(crate::device::FrameWrite::DroppedRingFull) | Err(_) => {
+                    // Ring full or device error (closed/inactive/
+                    // oversized): counted as a drop, the step never
+                    // propagates device write errors (the reference
+                    // loop keeps running - the reflection parity).
+                    self.stats.reply_write_drops += 1;
+                }
+            }
+        }
+        Ok(Some(outcome))
     }
 
     fn process_frame(&mut self, frame: &[u8], dispatch: &mut impl FrameDispatch) -> StepOutcome {
@@ -1589,5 +1622,120 @@ mod tests {
         assert_eq!(outcome, StepOutcome::UdpReflected);
         assert_eq!(forwarder.stats().dropped_invalid, 1);
         assert_eq!(forwarder.stats().udp_reflected, 0);
+    }
+
+    /// A dispatch that owes canned replies (the C.7d1 write-back
+    /// path): every drain hands the buffer over, mirroring the
+    /// terminator's buffered-replies discipline.
+    struct ReplyingDispatch {
+        owed: Vec<Vec<u8>>,
+    }
+
+    impl FrameDispatch for ReplyingDispatch {
+        fn on_tcp(&mut self, _frame: &[u8]) {}
+        fn on_icmp(&mut self, _frame: &[u8]) {}
+        fn drain_replies(&mut self, out: &mut Vec<Vec<u8>>) {
+            out.append(&mut self.owed);
+        }
+    }
+
+    #[test]
+    fn pump_step_writes_back_dispatch_replies() {
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_frame(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"syn",
+        ));
+        device.push_rx_frame(v4_frame(
+            PROTO_ICMP_V4,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"icmp",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = ReplyingDispatch {
+            owed: vec![v4_frame(
+                PROTO_TCP,
+                [203, 0, 113, 2],
+                [198, 51, 100, 1],
+                b"syn-ack",
+            )],
+        };
+        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        // The dispatch outcome is unchanged by the write-back (the
+        // dispatch path ran; the replies ride afterwards).
+        assert_eq!(outcome, StepOutcome::TcpDispatched);
+        assert_eq!(forwarder.stats().replies_written, 1);
+        assert_eq!(forwarder.stats().reply_write_drops, 0);
+        // The reply rode the device write path.
+        assert_eq!(forwarder.device().tx_log().len(), 1);
+        // The drain emptied the owed buffer (the terminator parity:
+        // a second step writes nothing new).
+        assert!(dispatch.owed.is_empty());
+        // The second step dispatches the ICMP frame (the double's
+        // no-op body runs; the drain hands over nothing new).
+        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        assert_eq!(outcome, StepOutcome::IcmpDispatched);
+        assert_eq!(forwarder.stats().replies_written, 1);
+        assert_eq!(forwarder.device().tx_log().len(), 1);
+    }
+
+    #[test]
+    fn pump_step_reply_write_drop_paths() {
+        // (a) Ring full: the reply drops with the counter; the step
+        // outcome stays TcpDispatched (the path ran).
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.set_ring_full(true);
+        device.push_rx_frame(v4_frame(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"syn",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = ReplyingDispatch {
+            owed: vec![v4_frame(
+                PROTO_TCP,
+                [203, 0, 113, 2],
+                [198, 51, 100, 1],
+                b"syn-ack",
+            )],
+        };
+        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        assert_eq!(outcome, StepOutcome::TcpDispatched);
+        assert_eq!(forwarder.stats().replies_written, 0);
+        assert_eq!(forwarder.stats().reply_write_drops, 1);
+        assert!(forwarder.device().tx_log().is_empty());
+
+        // (b) Write error (reply over MTU): counted as a drop; the
+        // step never propagates device write errors (the reference
+        // loop keeps running - the reflection parity).
+        let mut device = FakeTunDevice::new("aeris1", 68);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_frame(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"syn",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = ReplyingDispatch {
+            owed: vec![v4_frame(
+                PROTO_TCP,
+                [203, 0, 113, 2],
+                [198, 51, 100, 1],
+                &[9u8; 60],
+            )],
+        };
+        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        assert_eq!(outcome, StepOutcome::TcpDispatched);
+        assert_eq!(forwarder.stats().reply_write_drops, 1);
     }
 }

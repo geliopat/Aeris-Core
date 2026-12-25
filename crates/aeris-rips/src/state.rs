@@ -26,12 +26,15 @@
 //!
 //! # Scope: the ten reachable states
 //!
-//! The RFC 9293 machine has eleven states; LISTEN is excluded because
-//! the Aeris TUN stack never listens (dial-only forwarding, the
-//! mipstack enum agrees - its listener machinery lives outside the
-//! per-connection states). A passive SYN-RECEIVED therefore cannot
-//! "return to LISTEN" on a reset or a stray SYN: the connection is
-//! simply gone (documented below).
+//! The RFC 9293 machine has eleven states; LISTEN is excluded: the
+//! Aeris TUN stack terminates connections at the SESSION-registry
+//! level (C.7d1: [`crate::engine::Engine::passive`] constructs the
+//! SYN-RECEIVED connection from the received SYN; the mipstack enum
+//! agrees - its listener machinery lives outside the per-connection
+//! states). The per-connection machine therefore never persists a
+//! LISTEN state, and a passive SYN-RECEIVED cannot "return to LISTEN"
+//! on a reset or a stray SYN: the connection is simply gone
+//! (documented below).
 //!
 //! # Deliberate divergences (parity wins, documented)
 //!
@@ -41,7 +44,12 @@
 //!   simultaneous-open answer from SYN-SENT) follows the
 //!   synchronized-state rules instead (RFC 9293 section 3.10.7.4
 //!   fourth step); the engine tracks the origin (MUST-11) in
-//!   [`ConnSnapshot::passive_open`].
+//!   [`ConnSnapshot::passive_open`]. A SYN whose sequence is exactly
+//!   one below RCV.NXT is NOT stray: it re-sends the consumed peer SYN
+//!   (the peer missed our handshake answer), so SYN-RECEIVED answers
+//!   it with the handshake segment again and stays (Xray line-488
+//!   parity - the loss-recovery path a terminating stack needs;
+//!   C.7d1).
 //! - A validated RST ends TIME-WAIT (RFC 9293 literal: "If the RST
 //!   bit is set, then enter the CLOSED state"; validated = the strict
 //!   verdict's Reset arm). mipstack instead keeps the RFC 1337
@@ -466,6 +474,23 @@ fn arrive_syn_received(conn: &ConnSnapshot, seg: &SegmentView) -> Transition {
             }
         }
     }
+    // A retransmitted peer SYN (its sequence exactly one below RCV.NXT
+    // - the consumed SYN the peer re-sends because our handshake answer
+    // went missing): answer again, STAY in SYN-RECEIVED (Xray line-488
+    // parity: `!established && seq+1 == rcvNxt`; the loss-recovery path
+    // a terminating stack needs). The check runs BEFORE the Table 6
+    // gate: the consumed SYN sits entirely behind RCV.NXT by
+    // construction, and the reference runs its SYN handling ahead of
+    // any acceptability logic.
+    if seg.flags.contains(Flags::SYN) && seg.seq.add(Size::from_raw(1)) == conn.rcv_nxt {
+        return Transition {
+            state: conn.state,
+            actions: Actions {
+                send_syn_ack: true,
+                ..Default::default()
+            },
+        };
+    }
     // Sequence acceptability (Table 6).
     if !segment_acceptable(seg.seq, seg.len, conn.rcv_nxt, conn.rcv_wnd) {
         let actions = Actions {
@@ -477,7 +502,8 @@ fn arrive_syn_received(conn: &ConnSnapshot, seg: &SegmentView) -> Transition {
             actions,
         };
     }
-    // SYN bit: passive origin -> gone (no LISTEN to return to);
+    // SYN bit: a stray NEW SYN (the retransmission edge above already
+    // returned). Passive origin -> gone (no LISTEN to return to);
     // active origin -> synchronized-state challenge.
     if seg.flags.contains(Flags::SYN) {
         let mut actions = Actions::default();
@@ -968,6 +994,31 @@ mod tests {
         let t = arrive(&c, &seg(Flags::SYN, 300, 0, 0));
         assert_eq!(t.state, TcpState::SynReceived);
         assert!(t.actions.send_challenge_ack);
+    }
+
+    #[test]
+    fn syn_received_retransmitted_syn_answers_again_passive() {
+        // The consumed peer SYN sits exactly one below RCV.NXT (the
+        // fixture receives edge 300, so the retransmission carries
+        // 299): the peer missed our handshake answer - answer again,
+        // STAY in SYN-RECEIVED (Xray line-488 parity, C.7d1).
+        let c = conn(TcpState::SynReceived);
+        let t = arrive(&c, &seg(Flags::SYN, 299, 0, 0));
+        assert_eq!(t.state, TcpState::SynReceived);
+        assert!(t.actions.send_syn_ack);
+        assert!(!t.actions.closed);
+    }
+
+    #[test]
+    fn syn_received_retransmitted_syn_answers_again_active_origin() {
+        // The retransmission check precedes the origin branch (the
+        // reference line-488 condition carries no origin test).
+        let mut c = conn(TcpState::SynReceived);
+        c.passive_open = false;
+        let t = arrive(&c, &seg(Flags::SYN, 299, 0, 0));
+        assert_eq!(t.state, TcpState::SynReceived);
+        assert!(t.actions.send_syn_ack);
+        assert!(!t.actions.send_challenge_ack);
     }
 
     #[test]

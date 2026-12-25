@@ -40,25 +40,29 @@
 //!   gate (drained send queue, nothing outstanding - mipstack
 //!   `keepAliveEligible` 2650-2659 parity).
 //!
-//! # Scope: dial-only, segment-level
+//! # Scope: segment-level, dial + passive open (C.7d1)
 //!
-//! - The stack is dial-only (the [`crate::state`] module excludes
-//!   LISTEN): [`Engine::dial`] is the active open. The passive side of
-//!   a test exchange is a scripted peer (the test double), matching the
-//!   P3-C journal's "scripted peer / two in-process endpoints" plan; a
-//!   passive TUN-side accept joins the C.5/C.7 device integration.
+//! - [`Engine::dial`] is the active open. The passive TUN-side accept
+//!   joined with C.7d1: [`Engine::passive`] constructs the connection
+//!   directly in SYN-RECEIVED from the received SYN (the listener
+//!   machinery lives at the session-registry level - the mipstack
+//!   architecture precedent; the [`crate::state`] machine stays
+//!   per-connection and keeps its ten-state scope).
 //! - The engine exchanges STRUCTURED segments ([`InSegment`] /
 //!   [`OutSegment`]), not wire bytes: byte encoding (option layout,
 //!   [`crate::tcp::encode`]) and the transport checksum (the pseudo-
-//!   header needs the IP addresses the TUN layer owns) join the C.5/C.7
-//!   device integration. The engine decides WHAT goes on the wire (the
+//!   header needs the IP addresses the TUN layer owns) stay the
+//!   caller's job - the C.7d1 TUN layer composes them from the rips
+//!   primitives. The engine decides WHAT goes on the wire (the
 //!   payload slice, the SACK blocks, the flags, the sequence/ack
 //!   numbers); the caller serialises it.
-//! - Window scaling and timestamps are OFF in this slice (the window
-//!   field carries the raw byte count, no TS option): they ride the
-//!   option-negotiation wiring of C.5/C.7. The engine keeps the hooks
-//!   (the SYN options carry the peer's capabilities) but does not scale
-//!   or stamp yet.
+//! - Window scaling joined with C.7d1 (contract decision 2): the
+//!   negotiated shift rides the SYN options ([`EngineConfig::
+//!   with_window_scale`]); inbound windows scale by the peer shift and
+//!   outbound window fields carry the wire value (SYN/SYN-ACK raw per
+//!   RFC 7323 section 2.1, the rest scaled). Timestamps stay OFF (the
+//!   machine carries no PAWS state; documented divergence for the
+//!   PARITY audit).
 //!
 //! # Determinism (D-54)
 //!
@@ -153,6 +157,13 @@ pub struct EngineConfig {
     /// the controller construction in [`Engine::dial`]. Private: an
     /// internal detail of the wiring.
     cc_config: CongestionConfig,
+    /// Our advertised window-scale shift (C.7d1 decision 2; RFC 7323
+    /// section 3.2). `None` keeps the scaling off (the window field
+    /// carries the raw byte count). Set with
+    /// [`EngineConfig::with_window_scale`]; clamped to
+    /// [`crate::tcp::MAX_WND_SCALE`] (the wire field is 4 bits).
+    /// Private: an internal detail of the wiring.
+    ws: Option<u8>,
 }
 
 impl EngineConfig {
@@ -195,6 +206,7 @@ impl EngineConfig {
             keepalive,
             congestion: CongestionAlgorithm::default(),
             cc_config,
+            ws: None,
         })
     }
 
@@ -205,6 +217,20 @@ impl EngineConfig {
     #[must_use]
     pub fn with_congestion(mut self, algorithm: CongestionAlgorithm) -> Self {
         self.congestion = algorithm;
+        self
+    }
+
+    /// Advertise window scaling with the given shift (C.7d1 decision
+    /// 2; RFC 7323 section 3.2). The shift is clamped to
+    /// [`crate::tcp::MAX_WND_SCALE`] (the wire field is 4 bits; the
+    /// reference clamps the peer's value the same way - Xray
+    /// `synchronize` line 247). Scaling activates only when BOTH sides
+    /// advertise it (RFC 7323 section 2.1): the engine tracks the
+    /// activation and scales the inbound/outbound window fields
+    /// accordingly. The default (unset) keeps the scaling off.
+    #[must_use]
+    pub fn with_window_scale(mut self, shift: u8) -> Self {
+        self.ws = Some(shift.min(crate::tcp::MAX_WND_SCALE));
         self
     }
 }
@@ -220,8 +246,9 @@ pub struct InSegment<'a> {
     pub ack: Value,
     /// The flag byte.
     pub flags: Flags,
-    /// The peer's advertised window in bytes (raw; scaling is off in
-    /// this slice).
+    /// The peer's advertised window as the RAW wire value (the 16-bit
+    /// field unscaled; C.7d1). The engine scales it by the negotiated
+    /// peer shift when window scaling is active.
     pub window: u32,
     /// The payload bytes (SYN/FIN sequence-space consumption is NOT
     /// included - the [`crate::state`] convention).
@@ -243,7 +270,12 @@ pub struct OutSegment {
     pub ack: Value,
     /// The flag byte.
     pub flags: Flags,
-    /// The advertised window in bytes (raw; scaling is off).
+    /// The window field value for the WIRE (C.7d1 decision 2): the raw
+    /// byte count for SYN/SYN-ACK segments (capped at 65535 - RFC 7323
+    /// section 2.1 keeps the handshake window unscaled) and the scaled
+    /// value (`bytes >> negotiated shift`) for the other segments when
+    /// window scaling is active; the raw byte count capped at 65535
+    /// otherwise. The caller writes it verbatim.
     pub window: u32,
     /// The payload bytes.
     pub payload: Vec<u8>,
@@ -272,6 +304,14 @@ pub struct Engine {
     snd_nxt: Value,
     fin_sent: Option<Value>,
     passive_open: bool,
+    // --- window scaling negotiation (C.7d1 decision 2) ---
+    /// The peer's advertised window-scale shift (from its handshake
+    /// SYN options; `None` when the peer did not advertise).
+    peer_ws: Option<u8>,
+    /// Scaling active: BOTH sides advertised a shift (RFC 7323 section
+    /// 2.1). Computed at the earliest handshake information and at
+    /// establishment; the window fields scale on this flag only.
+    ws_active: bool,
     // --- flow flags ---
     established: bool,
     blocked: bool,
@@ -319,6 +359,59 @@ impl Engine {
         eng
     }
 
+    /// The passive open (C.7d1 decision 1): the TUN-side SYN already
+    /// arrived and was parsed by the caller; the connection is born in
+    /// SYN-RECEIVED with the handshake half-consumed and the SYN-ACK
+    /// owes the wire. The listener machinery (which endpoint accepts,
+    /// the session registry) lives ABOVE the engine - the mipstack
+    /// architecture precedent (the [`crate::state`] machine stays
+    /// per-connection, ten states).
+    ///
+    /// `syn` is the received SYN as an [`InSegment`] (the caller parsed
+    /// the header, verified nothing - the trusted-local-TUN posture -
+    /// and read the options). The SYN occupies one sequence space of
+    /// the peer edge (`rcv.synchronize`), the peer capabilities parse
+    /// AT CONSTRUCTION (the handshake's final ACK carries no options;
+    /// [`Engine::on_established`] must not re-parse), and the
+    /// measurement clock arms at the SYN-ACK send (the RTT anchor).
+    #[must_use]
+    pub fn passive(cfg: EngineConfig, syn: &InSegment<'_>, now_ns: u64) -> Self {
+        let mut eng = Self::new_inner(cfg, TcpState::SynReceived, true);
+        // SND.UNA = ISS at birth; the SYN-ACK occupies ISS.
+        let iss = eng.cfg.iss;
+        eng.snd_una = iss;
+        eng.snd_nxt = iss.add(Size::from_raw(1));
+        // The SYN binds the receive edge one past its sequence.
+        eng.rcv.synchronize(syn.seq);
+        // The peer capabilities from the SYN options (the same parse
+        // the establishment path runs for a dial; the guard there keeps
+        // this construction from being overwritten by the option-less
+        // final ACK).
+        if let Some(opts) = syn.syn {
+            eng.peer_mss = opts.mss;
+            eng.peer_ws = opts.ws;
+            eng.peer_sacks = opts.sack_permitted && eng.cfg.sack;
+        } else {
+            // No options: a conservative MSS (the establishment path's
+            // documented RFC reading).
+            eng.peer_mss = DEFAULT_MSS.min(eng.cfg.mss);
+            eng.peer_sacks = false;
+        }
+        eng.send_mss = eng
+            .cfg
+            .mss
+            .min(eng.peer_mss)
+            .max(crate::tcp::MIN_SEND_MSS as u32);
+        eng.tx.set_peer_sacks(eng.peer_sacks);
+        eng.rcv.set_peer_sack(eng.peer_sacks);
+        // The measurement clock arms at the SYN-ACK send (the dial arms
+        // it at the SYN send; the reference arms `timedAt` at
+        // construction, xmit parity).
+        eng.tx.start_measurement(now_ns);
+        eng.emit_syn_ack(now_ns);
+        eng
+    }
+
     fn new_inner(cfg: EngineConfig, state: TcpState, passive_open: bool) -> Self {
         let mut rcv = RcvQueue::new(cfg.recv_window);
         rcv.set_peer_sack(cfg.sack);
@@ -332,6 +425,8 @@ impl Engine {
             snd_nxt: Value::from_raw(0),
             fin_sent: None,
             passive_open,
+            peer_ws: None,
+            ws_active: false,
             established: false,
             blocked: false,
             closed: false,
@@ -436,6 +531,22 @@ impl Engine {
         let is_ack = seg.flags.contains(Flags::ACK);
         let is_fin = seg.flags.contains(Flags::FIN);
 
+        // The handshake SYN options carry the peer's window-scale
+        // shift (C.7d1 decision 2): record it as early as the segment
+        // is seen - the simultaneous-open SYN-ACK answer and the
+        // establishment both read it (the passive open parses it at
+        // construction instead).
+        if is_syn && let Some(opts) = seg.syn {
+            self.peer_ws = opts.ws;
+        }
+
+        // The SYN-RECEIVED origin of a pending handshake answer (C.7d1):
+        // the machine answers a RETRANSMITTED peer SYN (its sequence one
+        // below RCV.NXT) while staying in SYN-RECEIVED; the simultaneous-
+        // open answer instead arrives FROM SYN-SENT. The distinction
+        // drives the RTT-anchor rule below (Karn parity).
+        let was_syn_received = self.state == TcpState::SynReceived;
+
         // The snapshot reads the receive edge from the receive engine
         // (the single source of truth for RCV.NXT / RCV.FIN).
         let snapshot = ConnSnapshot {
@@ -516,6 +627,14 @@ impl Engine {
 
         // The owed segments.
         if actions.send_syn_ack {
+            // A retransmission answer (the machine stayed in
+            // SYN-RECEIVED) clears the RTT anchor: the re-sent
+            // handshake segment is not a valid sample (Karn; reference
+            // `timedAt` reset, input line 490 - the same rule the
+            // dial-side SYN retransmit rides).
+            if was_syn_received {
+                self.tx.clear_measurement();
+            }
             self.emit_syn_ack(now_ns);
         }
         if actions.send_rst {
@@ -555,17 +674,25 @@ impl Engine {
 
     fn on_established(&mut self, seg: &InSegment<'_>, now_ns: u64) {
         self.established = true;
-        if let Some(syn) = seg.syn {
-            self.peer_mss = syn.mss;
-            self.peer_sacks = syn.sack_permitted && self.cfg.sack;
-        } else {
-            // No options (a peer that sent none): a conservative MSS.
-            // Divergence from the reference, which keeps its MTU-derived
-            // MSS when the peer sends no option (line 230/245): the RFC
-            // reading wins here - an unadvertised MSS bounds the send
-            // side at the well-known minimum.
-            self.peer_mss = DEFAULT_MSS.min(self.cfg.mss);
-            self.peer_sacks = false;
+        // The option parse runs ONCE per connection (C.7d1 decision 1):
+        // the passive open parsed the peer's SYN at construction (the
+        // handshake's final ACK carries no options), the dial path
+        // parses here. The guard is `peer_mss == 0` - never set before
+        // a handshake parse (the SYN-option grammar clamps MSS to
+        // MIN_SEND_MSS, so a parsed value is never zero).
+        if self.peer_mss == 0 {
+            if let Some(syn) = seg.syn {
+                self.peer_mss = syn.mss;
+                self.peer_sacks = syn.sack_permitted && self.cfg.sack;
+            } else {
+                // No options (a peer that sent none): a conservative MSS.
+                // Divergence from the reference, which keeps its MTU-derived
+                // MSS when the peer sends no option (line 230/245): the RFC
+                // reading wins here - an unadvertised MSS bounds the send
+                // side at the well-known minimum.
+                self.peer_mss = DEFAULT_MSS.min(self.cfg.mss);
+                self.peer_sacks = false;
+            }
         }
         // The peer's MSS bounds our sends (reference line 245/258-259),
         // never below the smallest legal segment.
@@ -576,7 +703,12 @@ impl Engine {
             .max(crate::tcp::MIN_SEND_MSS as u32);
         self.tx.set_peer_sacks(self.peer_sacks);
         self.rcv.set_peer_sack(self.peer_sacks);
-        self.tx.synchronize(seg.window);
+        // Window scaling activates when BOTH sides advertised a shift
+        // (RFC 7323 section 2.1; C.7d1 decision 2). The peer_ws
+        // tracking runs in `ingest` (SYN segments) / at passive
+        // construction; our own advertisement is the config.
+        self.ws_active = self.cfg.ws.is_some() && self.peer_ws.is_some();
+        self.tx.synchronize(self.scale_peer_window(seg.window));
         // The handshake RTT sample: the SYN-ACK answers the anchor
         // armed at dial (reference input 469-471 + `clocked` 631-641).
         // A retransmitted SYN cleared the anchor (xmit parity), and
@@ -604,7 +736,9 @@ impl Engine {
             ack: seg.ack,
             snd_una: self.snd_una,
             snd_nxt: self.snd_nxt,
-            peer_window: seg.window,
+            // The raw wire window scaled by the negotiated peer shift
+            // when active (C.7d1 decision 2); the raw value otherwise.
+            peer_window: self.scale_peer_window(seg.window),
             mss: self.send_mss,
             payload_len: seg.payload.len() as u32,
             fin: seg.flags.contains(Flags::FIN),
@@ -964,36 +1098,57 @@ impl Engine {
         self.rcv.note_sent();
         let mut window = self.rcv.advertised_window();
         if flags.contains(Flags::SYN) {
-            // The SYN advertises the full initial window (scaling is
-            // off; the wire field is the raw byte count).
+            // The SYN advertises the full initial window.
             window = self.cfg.recv_window;
         }
+        // The wire value (C.7d1 decision 2): the handshake segments
+        // keep the window UNSCALED (RFC 7323 section 2.1 - the shift
+        // is not in effect until the handshake completes), capped at
+        // the 16-bit field; the other segments carry the scaled value
+        // when scaling is active, the raw capped value otherwise.
+        let wire_window = if flags.contains(Flags::SYN) || !self.ws_active {
+            window.min(u32::from(u16::MAX))
+        } else {
+            (window >> self.cfg.ws.unwrap_or(0)).min(u32::from(u16::MAX))
+        };
         self.outbox.push(OutSegment {
             seq,
             ack: self.rcv.rcv_nxt(),
             flags,
-            window,
+            window: wire_window,
             payload: payload.to_vec(),
             sack_blocks: sack_blocks.to_vec(),
             syn,
         });
     }
 
-    fn syn_options(&self) -> SynOptions {
+    fn syn_options(&self, advertise_ws: bool) -> SynOptions {
         SynOptions {
             mss: self.cfg.mss,
             sack_permitted: self.cfg.sack,
+            // C.7d1 decision 2: the shift rides the handshake options
+            // when configured AND the caller allows advertising it
+            // (the SYN-ACK answer echoes only a peer-advertised shift -
+            // RFC 7323 section 2.1 activation is symmetric).
+            ws: if advertise_ws { self.cfg.ws } else { None },
             ..Default::default()
         }
     }
 
     fn emit_syn(&mut self, now_ns: u64) {
-        let opts = self.syn_options();
+        // Our SYN advertises the configured shift unconditionally: the
+        // peer's support is still unknown (Xray `DialTCP` parity - the
+        // shift rides our SYN; activation needs the peer's too).
+        let opts = self.syn_options(true);
         self.emit(self.snd_una, Flags::SYN, &[], &[], Some(opts), now_ns);
     }
 
     fn emit_syn_ack(&mut self, now_ns: u64) {
-        let opts = self.syn_options();
+        // The SYN-ACK echoes the window scale only when the peer's SYN
+        // advertised it (Xray `synchronize` parity: the shift is set
+        // from the peer options before the answer goes out).
+        let advertise_ws = self.peer_ws.is_some();
+        let opts = self.syn_options(advertise_ws);
         self.emit(
             self.snd_una,
             Flags::SYN | Flags::ACK,
@@ -1002,6 +1157,22 @@ impl Engine {
             Some(opts),
             now_ns,
         );
+    }
+
+    /// The peer's raw wire window scaled by the negotiated shift when
+    /// active (C.7d1 decision 2; RFC 7323 section 2.1). The inactive
+    /// path passes the value through unchanged (the pre-C.7d1
+    /// behaviour, byte-for-byte). The active path clamps an
+    /// adversarial value to the 16-bit wire field before shifting -
+    /// D-35: malformed input never panics - and the shift stays
+    /// within `u32` (65535 << 14 < 2^31; both advertisement paths
+    /// clamp the shift to [`crate::tcp::MAX_WND_SCALE`]).
+    fn scale_peer_window(&self, raw: u32) -> u32 {
+        if self.ws_active {
+            raw.min(u32::from(u16::MAX)) << self.peer_ws.unwrap_or(0)
+        } else {
+            raw
+        }
     }
 
     fn emit_ack(&mut self, now_ns: u64) {
@@ -2052,5 +2223,303 @@ mod tests {
         eng.ingest(&syn_ack, 5_000_000);
         assert_eq!(eng.state(), TcpState::Established);
         assert!(eng.established());
+    }
+
+    // ==================== passive open (C.7d1 decision 1) ====================
+
+    /// The peer's SYN for a passive open (the TUN layer parsed it).
+    fn peer_syn(mss: u32, sack: bool, ws: Option<u8>) -> InSegment<'static> {
+        InSegment {
+            seq: v(PEER_SEQ),
+            ack: v(0),
+            flags: Flags::SYN,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: Some(SynOptions {
+                mss,
+                sack_permitted: sack,
+                ws,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The handshake's final ACK: no options (the parse-once guard).
+    fn final_ack(ack: u32, window: u32) -> InSegment<'static> {
+        InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ack),
+            flags: Flags::ACK,
+            window,
+            payload: &[],
+            sack_blocks: &[],
+            syn: None,
+        }
+    }
+
+    #[test]
+    fn passive_opens_syn_received_and_emits_syn_ack() {
+        let mut eng = Engine::passive(config(1460, false, None), &peer_syn(1460, false, None), 0);
+        assert_eq!(eng.state(), TcpState::SynReceived);
+        assert!(!eng.established());
+        assert_eq!(eng.error(), None);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        let syn_ack = &out[0];
+        assert_eq!(syn_ack.seq, v(ISS));
+        assert_eq!(syn_ack.ack, v(PEER_SEQ + 1));
+        assert_eq!(syn_ack.flags, Flags::SYN | Flags::ACK);
+        assert!(syn_ack.payload.is_empty());
+        // The handshake window stays RAW (RFC 7323 section 2.1).
+        assert_eq!(syn_ack.window, 4096);
+        let opts = syn_ack.syn.as_ref().expect("SYN-ACK carries the options");
+        assert_eq!(opts.mss, 1460);
+        assert!(!opts.sack_permitted);
+        assert_eq!(opts.ws, None);
+    }
+
+    #[test]
+    fn passive_syn_without_options_uses_conservative_mss() {
+        // A bare SYN with NO options at all (an options-less peer):
+        // the conservative-MSS path (the establishment path's
+        // documented RFC reading) - peer_mss caps DEFAULT_MSS at our
+        // own MSS, and the SYN-ACK answer still rides (the handshake
+        // proceeds on the conservative capability).
+        let bare_syn = InSegment {
+            seq: v(PEER_SEQ),
+            ack: v(0),
+            flags: Flags::SYN,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: None,
+        };
+        let mut eng = Engine::passive(config(1460, true, None), &bare_syn, 0);
+        assert_eq!(eng.state(), TcpState::SynReceived);
+        // DEFAULT_MSS (536) caps below our 1460: the conservative
+        // reading wins.
+        assert_eq!(eng.peer_mss(), DEFAULT_MSS.min(1460));
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        let syn_ack = &out[0];
+        assert_eq!(syn_ack.flags, Flags::SYN | Flags::ACK);
+        assert_eq!(syn_ack.ack, v(PEER_SEQ + 1));
+    }
+
+    #[test]
+    fn passive_handshake_completes_on_final_ack() {
+        let mut eng = Engine::passive(config(1460, false, None), &peer_syn(1460, false, None), 0);
+        eng.take_outbox();
+        eng.ingest(&final_ack(ISS + 1, 4096), 1_000_000);
+        assert_eq!(eng.state(), TcpState::Established);
+        assert!(eng.established());
+        assert_eq!(eng.peer_mss(), 1460);
+        // The passive side owes NO answer to the final ACK (the peer
+        // acknowledged our SYN-ACK; nothing waits): the outbox stays
+        // empty and a write flows from SND.NXT.
+        assert!(eng.take_outbox().is_empty());
+        eng.write(&[b'P'; 100], 2_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].seq, v(ISS + 1));
+        assert_eq!(out[0].payload.len(), 100);
+    }
+
+    #[test]
+    fn passive_keeps_syn_options_against_optionless_final_ack() {
+        // The parse-once guard (C.7d1 decision 1): the construction
+        // parsed MSS 1460; the option-less final ACK must NOT reset
+        // the peer capabilities to the no-option defaults.
+        let mut eng = Engine::passive(config(5000, false, None), &peer_syn(1460, false, None), 0);
+        assert_eq!(eng.peer_mss(), 1460);
+        eng.take_outbox();
+        eng.ingest(&final_ack(ISS + 1, 4096), 1_000_000);
+        assert_eq!(eng.state(), TcpState::Established);
+        assert_eq!(eng.peer_mss(), 1460);
+        // The send side stays bounded by the peer's MSS.
+        eng.write(&[b'Q'; 2000], 2_000_000);
+        let out = eng.take_outbox();
+        assert!(!out.is_empty());
+        for seg in &out {
+            assert!(seg.payload.len() <= 1460);
+        }
+    }
+
+    #[test]
+    fn passive_sack_negotiates_when_both_support() {
+        let mut eng = Engine::passive(config(1460, true, None), &peer_syn(1460, true, None), 0);
+        assert!(eng.peer_sacks());
+        let out = eng.take_outbox();
+        assert!(out[0].syn.as_ref().expect("opts").sack_permitted);
+    }
+
+    #[test]
+    fn passive_stray_new_syn_closes() {
+        // A SYN whose sequence is NOT the consumed one (rcv_nxt - 1):
+        // the passive connection is gone (no LISTEN to return to).
+        let mut eng = Engine::passive(config(1460, false, None), &peer_syn(1460, false, None), 0);
+        eng.take_outbox();
+        let stray = InSegment {
+            seq: v(PEER_SEQ + 500),
+            ..peer_syn(1460, false, None)
+        };
+        eng.ingest(&stray, 1_000_000);
+        assert_eq!(eng.state(), TcpState::Closed);
+        assert_eq!(eng.error(), Some(EngineError::Closed));
+    }
+
+    #[test]
+    fn passive_validated_rst_closes_without_refusal() {
+        // RST exactly at RCV.NXT (the strict verdict's Reset arm):
+        // passive origin -> Closed, NOT Refused (the refusal is the
+        // active-open verdict).
+        let mut eng = Engine::passive(config(1460, false, None), &peer_syn(1460, false, None), 0);
+        eng.take_outbox();
+        let rst = InSegment {
+            seq: v(PEER_SEQ + 1),
+            flags: Flags::RST,
+            ..peer_syn(1460, false, None)
+        };
+        eng.ingest(&rst, 1_000_000);
+        assert_eq!(eng.state(), TcpState::Closed);
+        assert_eq!(eng.error(), Some(EngineError::Reset));
+    }
+
+    #[test]
+    fn passive_retransmitted_syn_answers_again() {
+        // The peer missed our SYN-ACK and re-sends its SYN (sequence
+        // exactly one below RCV.NXT): answer again, stay
+        // SYN-RECEIVED (Xray line-488 parity, C.7d1). The RTT anchor
+        // clears (Karn) - internal bookkeeping; the state machine
+        // tests pin the transition.
+        let mut eng = Engine::passive(config(1460, false, None), &peer_syn(1460, false, None), 0);
+        eng.take_outbox();
+        eng.ingest(&peer_syn(1460, false, None), 2_000_000);
+        assert_eq!(eng.state(), TcpState::SynReceived);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::SYN | Flags::ACK);
+        assert_eq!(out[0].seq, v(ISS));
+        assert_eq!(out[0].ack, v(PEER_SEQ + 1));
+        // The handshake still completes afterwards.
+        eng.ingest(&final_ack(ISS + 1, 4096), 3_000_000);
+        assert_eq!(eng.state(), TcpState::Established);
+    }
+
+    // ==================== window scaling (C.7d1 decision 2) ====================
+
+    #[test]
+    fn dial_syn_advertises_configured_window_scale() {
+        let mut eng = Engine::dial(config(1460, false, None).with_window_scale(7), 0);
+        let out = eng.take_outbox();
+        let opts = out[0].syn.as_ref().expect("SYN options");
+        assert_eq!(opts.ws, Some(7));
+    }
+
+    #[test]
+    fn window_scale_clamps_to_the_wire_limit() {
+        let mut eng = Engine::dial(config(1460, false, None).with_window_scale(20), 0);
+        let out = eng.take_outbox();
+        let opts = out[0].syn.as_ref().expect("SYN options");
+        assert_eq!(opts.ws, Some(crate::tcp::MAX_WND_SCALE));
+    }
+
+    #[test]
+    fn syn_ack_echoes_ws_only_when_peer_advertises() {
+        // Peer advertised the shift: the SYN-ACK echoes it.
+        let mut eng = Engine::passive(
+            config(1460, false, None).with_window_scale(5),
+            &peer_syn(1460, false, Some(5)),
+            0,
+        );
+        let out = eng.take_outbox();
+        assert_eq!(out[0].syn.as_ref().expect("opts").ws, Some(5));
+        // Peer did NOT: the SYN-ACK stays silent about scaling.
+        let mut eng = Engine::passive(
+            config(1460, false, None).with_window_scale(5),
+            &peer_syn(1460, false, None),
+            0,
+        );
+        let out = eng.take_outbox();
+        assert_eq!(out[0].syn.as_ref().expect("opts").ws, None);
+    }
+
+    #[test]
+    fn ws_active_scales_inbound_and_outbound_windows() {
+        // Both sides advertise shift 7: the SYN-ACK window stays RAW
+        // (handshake), the post-establishment fields scale.
+        let mut eng = Engine::passive(
+            config(100, false, None).with_window_scale(7),
+            &peer_syn(1460, false, Some(7)),
+            0,
+        );
+        let out = eng.take_outbox();
+        assert_eq!(out[0].window, 4096); // raw handshake window
+        // The final ACK carries the peer's raw window 100: the send
+        // side sees 100 << 7 = 12800.
+        eng.ingest(&final_ack(ISS + 1, 100), 1_000_000);
+        // The outbound window field scales: the advertised window
+        // (4096 bytes, nothing received) rides as 4096 >> 7 = 32.
+        eng.write(&[b'W'; 200], 2_000_000);
+        let out = eng.take_outbox();
+        // space = min(12800 peer window, cwnd 1000): both segments fit.
+        assert_eq!(out.len(), 2);
+        for seg in &out {
+            assert_eq!(seg.window, 32);
+        }
+    }
+
+    #[test]
+    fn ws_inactive_without_peer_advertisement() {
+        // We advertise, the peer does not: scaling stays off (RFC 7323
+        // section 2.1 - both sides required). The peer window 100 stays
+        // raw: only the first segment fits.
+        let mut eng = Engine::passive(
+            config(100, false, None).with_window_scale(7),
+            &peer_syn(1460, false, None),
+            0,
+        );
+        eng.take_outbox();
+        eng.ingest(&final_ack(ISS + 1, 100), 1_000_000);
+        eng.write(&[b'W'; 200], 2_000_000);
+        let out = eng.take_outbox();
+        // space = min(100, cwnd 1000): ONE segment of 100 leaves.
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].payload.len(), 100);
+        assert_eq!(out[0].window, 4096); // raw capped window
+    }
+
+    #[test]
+    fn dial_ws_activates_only_with_peer_syn_ack() {
+        // The dial side: our SYN advertises; the peer's SYN-ACK decides
+        // activation. With the peer shift: the establishment window
+        // scales and later fields ride scaled.
+        let mut eng = Engine::dial(config(100, false, None).with_window_scale(7), 0);
+        eng.take_outbox();
+        let syn_ack = InSegment {
+            seq: v(PEER_SEQ),
+            ack: v(ISS + 1),
+            flags: Flags::SYN | Flags::ACK,
+            window: 100,
+            payload: &[],
+            sack_blocks: &[],
+            syn: Some(SynOptions {
+                mss: 1460,
+                ws: Some(7),
+                ..Default::default()
+            }),
+        };
+        eng.ingest(&syn_ack, 0);
+        // The third ACK rides the scaled window field: advertised 4096
+        // >> 7 = 32.
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::ACK);
+        assert_eq!(out[0].window, 32);
+        // space = min(100 << 7, cwnd): the write flows in two segments.
+        eng.write(&[b'W'; 200], 1_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 2);
     }
 }

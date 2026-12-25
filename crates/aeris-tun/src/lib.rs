@@ -50,8 +50,18 @@
 //! diagnostics (no-leak posture), loopback UDP reflection with
 //! checksum maintenance, the per-flow UDP queue registry (full-cone
 //! source-only keys, 1024-per-flow capacity, NIC pending cap, closeAll
-//! discipline) and the synchronous pump step. TCP/ICMP handlers, the
-//! engine segment conversion and the loop lifetime land with C.7d.
+//! discipline) and the synchronous pump step.
+//!
+//! Slice C.7d1 (25.12): TCP termination — the engine passive open +
+//! window-scaling wiring (aeris-rips), the additive IPv4/IPv6 header
+//! builders (aeris-rips), the wire serialization ([`tcp_wire`]: frame
+//! parsing, segment framing, the reference `refuse()` RST), the
+//! directed-flow session registry ([`tcp_session`]: Xray `handleTCP`
+//! admission parity, 1024-session cap, injected ISS, lazy + explicit
+//! reclamation) and the terminator dispatch integration
+//! ([`FrameDispatch`] drain/write-back). The ICMP handlers, the UDP
+//! registry consumption, the aeris-core wiring and the loop lifetime
+//! land with C.7d2-d4.
 //!
 //! # Security posture
 //!
@@ -75,6 +85,8 @@ mod killswitch;
 mod resolve;
 mod routes;
 mod stack;
+mod tcp_session;
+mod tcp_wire;
 mod udp_flow;
 #[cfg(windows)]
 mod wfp_bridge;
@@ -109,6 +121,11 @@ pub use resolve::{
 };
 pub use routes::{RoutePlan, derive_gateway_v4, derive_gateway_v6, subtract_v4, subtract_v6};
 pub use stack::{ParseNote, TunStack};
+pub use tcp_session::{
+    AdmissionOutcome, IssError, IssSource, RandomIss, TCP_SESSION_CAP, TcpSessionKey,
+    TcpSessionRegistry, TcpSessionStats, TcpTerminationProfile, TcpTerminator, TimeSource,
+};
+pub use tcp_wire::{ParsedTcpFrame, ReplyTarget, TcpAddr, TcpWireFamily, parse_tcp_frame};
 pub use udp_flow::{
     DequeueOutcome, EnqueueOutcome, NIC_DATAGRAM_CAP, UDP_FLOW_QUEUE_CAPACITY, UdpAddr,
     UdpDatagram, UdpFlowKey, UdpFlowRegistry, UdpFlowStats,

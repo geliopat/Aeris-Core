@@ -259,6 +259,70 @@ pub fn eui64_from_mac(mac: [u8; 6]) -> [u8; 8] {
     iid
 }
 
+// ===================== header encoding (C.7d1) =====================
+
+/// The field set describing an IPv6 fixed header to encode (the
+/// additive counterpart of the parser view; C.7d1 contract decision
+/// 7). Extension headers are NOT supported: the encoder emits the
+/// fixed 40-byte header only (documented — the Aeris wire profile
+/// carries no extension headers on its own sends).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeFields {
+    /// Traffic class (8 bits: DSCP 6 + ECN 2; the Aeris profile uses
+    /// 0 — reference `putIPHeader` parity).
+    pub traffic_class: u16,
+    /// Flow label (20 bits, RFC 8200 section 3.2; the Aeris profile
+    /// uses 0 — no PMTUD flow-label signalling on own sends).
+    pub flow_label: u32,
+    /// Next header field (upper-layer protocol number).
+    pub next_header: u8,
+    /// Hop limit (the Aeris profile uses 64).
+    pub hop_limit: u8,
+    /// Source address.
+    pub src: [u8; 16],
+    /// Destination address.
+    pub dst: [u8; 16],
+}
+
+/// Encodes the fixed IPv6 header into `buf` (at least
+/// [`FIXED_HEADER_SIZE`] bytes), filling the payload-length field with
+/// `payload_len` (RFC 8200 section 3). No checksum exists for IPv6
+/// headers (the transport checksum covers the pseudo-header instead).
+///
+/// Returns the header size (always [`FIXED_HEADER_SIZE`]). Fail-closed
+/// (D-35): a too-small buffer or a payload length beyond the 16-bit
+/// field is a typed error; the buffer is left untouched on rejection.
+pub fn encode(
+    fields: &EncodeFields,
+    payload_len: usize,
+    buf: &mut [u8],
+) -> Result<usize, RipsError> {
+    if buf.len() < FIXED_HEADER_SIZE {
+        return Err(RipsError::Ipv6TooShort {
+            needed: FIXED_HEADER_SIZE,
+            available: buf.len(),
+        });
+    }
+    if payload_len > usize::from(u16::MAX) {
+        return Err(RipsError::Ipv6PayloadLengthOverflow {
+            needed: payload_len,
+        });
+    }
+    // Clear first (reference parity), then set the fields.
+    buf[..FIXED_HEADER_SIZE].fill(0);
+    // First word: version(4) | traffic class(8) | flow label(20).
+    let first_word: u32 = (6u32 << 28)
+        | ((u32::from(fields.traffic_class) & 0xff) << 20)
+        | (fields.flow_label & 0x000f_ffff);
+    buf[VERSION_TC_FL..VERSION_TC_FL + 4].copy_from_slice(&first_word.to_be_bytes());
+    buf[PAYLOAD_LEN..PAYLOAD_LEN + 2].copy_from_slice(&(payload_len as u16).to_be_bytes());
+    buf[NEXT_HEADER] = fields.next_header;
+    buf[HOP_LIMIT] = fields.hop_limit;
+    buf[SRC_ADDR..SRC_ADDR + ADDRESS_SIZE].copy_from_slice(&fields.src);
+    buf[DST_ADDR..DST_ADDR + ADDRESS_SIZE].copy_from_slice(&fields.dst);
+    Ok(FIXED_HEADER_SIZE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +547,98 @@ mod tests {
         assert_eq!(MIN_MTU, 1280);
         assert_eq!(IID_SIZE, 8);
         assert_eq!(ETHERTYPE, 0x86dd);
+    }
+
+    // ===================== Encoding (C.7d1) =====================
+
+    fn encode_fields() -> EncodeFields {
+        let mut src = [0u8; 16];
+        src[0] = 0x20;
+        src[1] = 0x01;
+        src[14..16].copy_from_slice(&[0x00, 0x01]);
+        EncodeFields {
+            traffic_class: 0,
+            flow_label: 0,
+            next_header: 6,
+            hop_limit: 64,
+            src,
+            dst: [
+                0x20, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x01,
+            ],
+        }
+    }
+
+    #[test]
+    fn encode_writes_the_fixed_header() {
+        let mut buf = [0u8; 60];
+        let n = encode(&encode_fields(), 20, &mut buf).expect("encode");
+        assert_eq!(n, 40);
+        // Version 6 in the top nibble; TC/flow label zero.
+        assert_eq!(
+            u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) >> 28,
+            6
+        );
+        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 20); // payload len
+        assert_eq!(buf[6], 6); // next header: TCP
+        assert_eq!(buf[7], 64); // hop limit
+        assert_eq!(&buf[8..24], &encode_fields().src);
+        assert_eq!(&buf[24..40], &encode_fields().dst);
+        // The parser accepts the encoded header and reads it back.
+        // The declared payload length spans the payload area too (the
+        // parser validates it against the provided buffer), so the
+        // roundtrip parses header + the zeroed payload room.
+        let h = Ipv6Header::parse(&buf[..60]).expect("parse roundtrip");
+        assert_eq!(h.version(), 6);
+        assert_eq!(h.traffic_class(), 0);
+        assert_eq!(h.flow_label(), 0);
+        assert_eq!(h.payload_len(), 20);
+        assert_eq!(h.next_header(), 6);
+        assert_eq!(h.hop_limit(), 64);
+        assert_eq!(h.src_addr(), encode_fields().src);
+        assert_eq!(h.dst_addr(), encode_fields().dst);
+    }
+
+    #[test]
+    fn encode_carries_traffic_class_and_flow_label() {
+        let fields = EncodeFields {
+            traffic_class: 0xa5,
+            flow_label: 0x00_01_23,
+            ..encode_fields()
+        };
+        let mut buf = [0u8; 40];
+        encode(&fields, 0, &mut buf).expect("encode");
+        let h = Ipv6Header::parse(&buf).expect("parse roundtrip");
+        assert_eq!(h.traffic_class(), 0xa5);
+        assert_eq!(h.flow_label(), 0x00_01_23);
+    }
+
+    #[test]
+    fn encode_rejects_a_small_buffer_without_touching_it() {
+        let mut buf = [0xaa; 39];
+        let err = encode(&encode_fields(), 0, &mut buf).expect_err("too small");
+        assert!(matches!(
+            err,
+            RipsError::Ipv6TooShort {
+                needed: 40,
+                available: 39
+            }
+        ));
+        // Fail-closed: the buffer is untouched on rejection.
+        assert!(buf.iter().all(|&b| b == 0xaa));
+    }
+
+    #[test]
+    fn encode_rejects_payload_length_overflow() {
+        let mut buf = [0u8; 40];
+        let err =
+            encode(&encode_fields(), usize::from(u16::MAX) + 1, &mut buf).expect_err("overflow");
+        assert!(matches!(
+            err,
+            RipsError::Ipv6PayloadLengthOverflow { needed: 65_536 }
+        ));
+        // The boundary value itself encodes.
+        encode(&encode_fields(), usize::from(u16::MAX), &mut buf).expect("boundary");
+        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), u16::MAX);
     }
 }

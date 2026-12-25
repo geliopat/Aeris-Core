@@ -30,6 +30,9 @@ pub enum RipsError {
     #[error("ipv4 option malformed at header offset {offset}: {reason}")]
     Ipv4OptionMalformed { offset: usize, reason: &'static str },
 
+    #[error("ipv4 total length {needed} exceeds the 16-bit header field (C.7d1 encode boundary)")]
+    Ipv4TotalLengthOverflow { needed: usize },
+
     // ============================ IPv6 ============================
     #[error("ipv6 header too short: need {needed} bytes, have {available}")]
     Ipv6TooShort { needed: usize, available: usize },
@@ -41,6 +44,9 @@ pub enum RipsError {
         "ipv6 datagram truncated: payload length declares {payload_len} bytes, have {available}"
     )]
     Ipv6Truncated { payload_len: u16, available: usize },
+
+    #[error("ipv6 payload length {needed} exceeds the 16-bit header field (C.7d1 encode boundary)")]
+    Ipv6PayloadLengthOverflow { needed: usize },
 
     // ==================== IPv6 extension headers ====================
     #[error("ipv6 extension header malformed: {reason}")]
@@ -148,11 +154,19 @@ mod tests {
                 "ipv4 option malformed at header offset 22: length below minimum",
             ),
             (
+                RipsError::Ipv4TotalLengthOverflow { needed: 70_000 },
+                "ipv4 total length 70000 exceeds the 16-bit header field (C.7d1 encode boundary)",
+            ),
+            (
                 RipsError::Ipv6TooShort {
                     needed: 40,
                     available: 10,
                 },
                 "ipv6 header too short: need 40 bytes, have 10",
+            ),
+            (
+                RipsError::Ipv6PayloadLengthOverflow { needed: 70_000 },
+                "ipv6 payload length 70000 exceeds the 16-bit header field (C.7d1 encode boundary)",
             ),
             (
                 RipsError::Ipv6BadVersion(4),
