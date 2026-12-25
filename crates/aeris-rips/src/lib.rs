@@ -58,6 +58,7 @@ pub mod ipv6;
 pub mod ipv6_ext;
 pub mod ndp;
 pub mod ndp_options;
+pub mod rcv;
 pub mod route;
 pub mod rto;
 pub mod sack;
