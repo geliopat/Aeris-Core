@@ -343,8 +343,12 @@ impl Shadowsocks2022UdpConnection {
             .decode(&buf[..len], aeris_shadowsocks2022::now_unix())
             .map_err(ConnectError::Shadowsocks2022)?;
         if payload.len() > buf.len() {
-            // Unreachable: decode derives the payload from the received
-            // datagram, which fit `buf` by construction of recv_from.
+            // J (D-54 б4): защитная ветка — `payload` происходит из декода
+            // полученного датаграмм, который поместился в `buf` по
+            // конструкции `recv_from(buf)` (len ≤ buf.len()); превышение
+            // недостижимо. Unreachable: decode derives the payload from the
+            // received datagram, which fit `buf` by construction of
+            // recv_from.
             return Err(ConnectError::Shadowsocks2022(
                 aeris_shadowsocks2022::Error::new(
                     aeris_shadowsocks2022::ErrorKind::OversizePacket,
@@ -642,5 +646,333 @@ mod tests {
             }),
             Err(ConnectError::InvalidTarget)
         ));
+    }
+
+    // --- D-54 б4: транспорт-ветки поверх лупбэк-моков -------------------------
+    //
+    // ss2022 не имеет TLS-слоя, поэтому все ветки connect/UDP мокируются
+    // детерминированно: лупбэк-acceptor (TCP), лупбэк-эхо-сервер протокола
+    // (UDP) и остановленный `Transport` (детерминированный Cancelled без
+    // реальной сети).
+
+    use aeris_shadowsocks2022::{
+        AesBlock, CipherMethod, HEADER_TYPE_CLIENT, HEADER_TYPE_SERVER, MAX_DATAGRAM_LEN,
+        StreamAead, method::derive_session_subkey, now_unix,
+    };
+    use aeris_transport::Settings;
+
+    fn test_transport() -> Transport {
+        Transport::new(Settings::default()).expect("default settings valid")
+    }
+
+    /// Спек узла на лупбэк-адресе (сервер-литерал → resolve без DNS).
+    fn loopback_spec(server: &str, port: u16, udp: bool) -> Shadowsocks2022NodeSpec {
+        Shadowsocks2022NodeSpec::from_proxy_json(
+            &json!({
+                "cipher": "2022-blake3-aes-256-gcm",
+                "password": PSK_32,
+                "server": server,
+                "port": u64::from(port),
+                "udp": udp,
+            }),
+            target(),
+        )
+        .expect("loopback spec parses")
+    }
+
+    /// Спек с невалидным для getaddrinfo `server` (пробел + `@` — отклоняется
+    /// локально, без DNS-запроса; ветка отказа resolve).
+    fn unresolvable_spec(udp: bool) -> Shadowsocks2022NodeSpec {
+        Shadowsocks2022NodeSpec::from_proxy_json(
+            &json!({
+                "cipher": "2022-blake3-aes-256-gcm",
+                "password": PSK_32,
+                "server": "inv@lid host",
+                "port": 8388,
+                "udp": udp,
+            }),
+            target(),
+        )
+        .expect("spec parses (форма server на разборе не проверяется)")
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_success_over_loopback_acceptor() {
+        // Ветки успеха `connect_shadowsocks2022`: resolve (IP-литерал) →
+        // `transport.connect_tcp` (Ok) → клиентский хендшейк поверх сырого
+        // стрима. Ответ хендшейка ленивый (первый Read), поэтому
+        // acceptor-заглушке достаточно принять и УДЕРЖАТЬ стрим (иначе
+        // drop → RST мог бы прервать запись — гонка).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tokio::spawn(async move {
+            let (stream, _peer) = listener.accept().await.expect("accept");
+            stream
+        });
+        let spec = loopback_spec("127.0.0.1", addr.port(), false);
+        let transport = test_transport();
+        let session = connect_shadowsocks2022(&spec, &transport)
+            .await
+            .expect("tcp connect");
+        // Сессия владеет стримом, установленным именно на узел:
+        let handle = session.into_inner();
+        assert_eq!(handle.peer_addr().expect("peer addr"), addr);
+        drop(acceptor);
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_transport_error_after_shutdown() {
+        // Ветка ошибки транспорта: остановленный `Transport` отклоняет
+        // `connect_tcp` (Cancelled — biased-select до реальной попытки) →
+        // `last_err` → Err после исчерпания адресов.
+        let spec = loopback_spec("127.0.0.1", 9, false);
+        let transport = test_transport();
+        transport.shutdown();
+        let err = connect_shadowsocks2022(&spec, &transport)
+            .await
+            .expect_err("connect fails after shutdown");
+        assert!(matches!(
+            err,
+            ConnectError::Transport(aeris_transport::Error::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_resolve_failure_fails_closed() {
+        // Невалидный для getaddrinfo server: локальный отказ (без
+        // DNS-запроса) → `ConnectError::Resolve` до цикла адресов.
+        let spec = unresolvable_spec(false);
+        let transport = test_transport();
+        let err = connect_shadowsocks2022(&spec, &transport)
+            .await
+            .expect_err("resolve fails");
+        assert!(matches!(err, ConnectError::Resolve(_)));
+    }
+
+    /// Минимальный ss2022 UDP-«сервер» (AES-метод, один PSK) для
+    /// лупбэк-мока: декодирует клиентский датаграмм (зеркало
+    /// `UdpSession::encode_aes` codec-крейта: AES-ECB-заголовок + AEAD-тело
+    /// под `session_subkey(psk, session_id)`) и перекодирует ответ в формате
+    /// `parse_plain_server` (`HEADER_TYPE_SERVER` + эхом клиентской сессии,
+    /// pad=0). Тестовый мокинг протокольного пира — продуктовый код не
+    /// затрагивается.
+    struct Ss2022UdpEcho {
+        socket: tokio::net::UdpSocket,
+        method: CipherMethod,
+        psk: Vec<u8>,
+        server_session: u64,
+        server_packet: u64,
+    }
+
+    impl Ss2022UdpEcho {
+        fn new(
+            socket: tokio::net::UdpSocket,
+            client: &aeris_shadowsocks2022::Shadowsocks2022Client,
+        ) -> Self {
+            Self {
+                socket,
+                method: client.method(),
+                psk: client.psk(0).to_vec(),
+                server_session: 0x5E45_C011_E7A1_0001,
+                server_packet: 0,
+            }
+        }
+
+        /// Декодировать клиентский датаграмм → (клиентская сессия, dest,
+        /// payload).
+        fn decode_client(&self, packet: &[u8]) -> Option<(u64, AddrPort, Vec<u8>)> {
+            if packet.len() < 16 + 11 {
+                return None;
+            }
+            let mut raw = [0u8; 16];
+            raw.copy_from_slice(&packet[..16]);
+            let block = AesBlock::new(self.method, &self.psk).ok()?;
+            block.decrypt_block(&mut raw);
+            let client_session = u64::from_be_bytes(raw[..8].try_into().unwrap());
+            let body_key = derive_session_subkey(&self.psk, &raw[..8], self.method.key_len());
+            let aead = StreamAead::new(self.method, &body_key).ok()?;
+            let plain = aead.open(&raw[4..16], &packet[16..]).ok()?;
+            // Клиентский формат тела: type ‖ BE64(now) ‖ BE16(pad) ‖
+            // padding ‖ addrport ‖ payload.
+            if plain.len() < 11 || plain[0] != HEADER_TYPE_CLIENT {
+                return None;
+            }
+            let pad_len = u16::from_be_bytes([plain[9], plain[10]]) as usize;
+            if plain.len() < 11 + pad_len {
+                return None;
+            }
+            let (addr, port, consumed) = Addr::read_from(&plain[11 + pad_len..]).ok()?;
+            let payload = plain[11 + pad_len + consumed..].to_vec();
+            Some((client_session, AddrPort::new(addr, port), payload))
+        }
+
+        /// Закодировать серверный ответ (формат, который `decode_aes`
+        /// клиента принимает как новую серверную сессию — slot 2).
+        fn encode_server(
+            &mut self,
+            client_session: u64,
+            dest: &AddrPort,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let mut raw = [0u8; 16];
+            raw[..8].copy_from_slice(&self.server_session.to_be_bytes());
+            raw[8..].copy_from_slice(&self.server_packet.to_be_bytes());
+            self.server_packet = self.server_packet.wrapping_add(1);
+            let mut header_block = raw;
+            AesBlock::new(self.method, &self.psk)
+                .expect("aes block")
+                .encrypt_block(&mut header_block);
+            let body_key = derive_session_subkey(&self.psk, &raw[..8], self.method.key_len());
+            let mut plain = Vec::with_capacity(19 + dest.len() + payload.len());
+            plain.push(HEADER_TYPE_SERVER);
+            plain.extend_from_slice(&now_unix().to_be_bytes());
+            plain.extend_from_slice(&client_session.to_be_bytes());
+            plain.extend_from_slice(&0u16.to_be_bytes()); // серверный pad = 0
+            dest.write_to(&mut plain).expect("addrport writes");
+            plain.extend_from_slice(payload);
+            let sealed = StreamAead::new(self.method, &body_key)
+                .expect("aead")
+                .seal(&raw[4..16], &plain)
+                .expect("seal");
+            let mut out = Vec::with_capacity(16 + sealed.len());
+            out.extend_from_slice(&header_block);
+            out.extend_from_slice(&sealed);
+            out
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_connect_and_roundtrip_over_loopback_echo() {
+        // Ветки успеха: `connect_shadowsocks2022_udp` (V4 bind + сессия),
+        // `send` (encode + send_to), `recv` (recv_from + успешный decode
+        // серверного пакета) + аксессоры (`peer_addr`/`local_addr`/
+        // `session_id`).
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = socket.local_addr().unwrap();
+        let spec = loopback_spec("127.0.0.1", server_addr.port(), true);
+        let mut echo = Ss2022UdpEcho::new(socket, spec.client());
+        // Эхо-задача: один запрос → валидный серверный ответ с эхом dest.
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = echo.socket.recv_from(&mut buf).await.expect("recv");
+            let (client_session, dest, payload) = echo
+                .decode_client(&buf[..n])
+                .expect("client datagram decodes");
+            let resp = echo.encode_server(client_session, &dest, &payload);
+            echo.socket.send_to(&resp, peer).await.expect("reply");
+        });
+
+        let transport = test_transport();
+        let mut conn = connect_shadowsocks2022_udp(&spec, &transport)
+            .await
+            .expect("udp connect");
+        assert_eq!(conn.peer_addr(), server_addr);
+        assert!(conn.local_addr().is_ok());
+        let _session_id = conn.session_id();
+
+        conn.send(b"ping").await.expect("send");
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        let (dest, len) = conn.recv(&mut buf).await.expect("recv decodes");
+        // Эхо-назначение = фиксированная цель спека (ассоциация-семантика):
+        assert_eq!(dest.addr(), &Addr::Ipv4([127, 0, 0, 1]));
+        assert_eq!(dest.port(), 80);
+        assert_eq!(&buf[..len], b"ping");
+        echo_task.await.expect("echo task");
+    }
+
+    #[tokio::test]
+    async fn udp_recv_garbage_reply_maps_to_codec_error() {
+        // `recv_from` успешен, но decode мусора падает (AEAD-тег) →
+        // `ConnectError::Shadowsocks2022` (ветка map_err декода).
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = socket.local_addr().unwrap();
+        let reply = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (_n, peer) = socket.recv_from(&mut buf).await.expect("recv");
+            // Мусор ≥ минимального заголовка (30): декод обязан упасть.
+            socket
+                .send_to(&[0xA5u8; 48], peer)
+                .await
+                .expect("garbage reply");
+        });
+        let spec = loopback_spec("127.0.0.1", server_addr.port(), true);
+        let transport = test_transport();
+        let mut conn = connect_shadowsocks2022_udp(&spec, &transport)
+            .await
+            .expect("udp connect");
+        conn.send(b"x").await.expect("send");
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        let err = conn.recv(&mut buf).await.unwrap_err();
+        assert!(matches!(err, ConnectError::Shadowsocks2022(_)));
+        reply.await.expect("reply task");
+    }
+
+    #[tokio::test]
+    async fn udp_send_recv_after_transport_shutdown_fail_closed() {
+        // `send_to`/`recv_from` через остановленный транспорт → Cancelled →
+        // `ConnectError::Transport` (ветки map_err транспорта в send/recv).
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = socket.local_addr().unwrap();
+        let spec = loopback_spec("127.0.0.1", server_addr.port(), true);
+        let transport = test_transport();
+        let mut conn = connect_shadowsocks2022_udp(&spec, &transport)
+            .await
+            .expect("udp connect");
+        drop(socket); // пир не используется
+        transport.shutdown();
+        let err = conn.send(b"x").await.unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::Transport(aeris_transport::Error::Cancelled)
+        ));
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        let err = conn.recv(&mut buf).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::Transport(aeris_transport::Error::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn udp_connect_after_transport_shutdown_fails_closed() {
+        // `bind_udp` отклоняется остановленным транспортом → ветка ошибки
+        // цикла (last_err) → Err после исчерпания адресов.
+        let spec = loopback_spec("127.0.0.1", 8388, true);
+        let transport = test_transport();
+        transport.shutdown();
+        let err = connect_shadowsocks2022_udp(&spec, &transport)
+            .await
+            .err()
+            .expect("bind fails after shutdown");
+        assert!(matches!(
+            err,
+            ConnectError::Transport(aeris_transport::Error::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn udp_connect_v6_loopback_binds_v6_wildcard() {
+        // Ветка V6 цикла: resolve "::1" → bind `[::]:0` (семейственный
+        // матч; IPv6-лупбэк штатен на целевой Win11 x64).
+        let spec = loopback_spec("::1", 8388, true);
+        let transport = test_transport();
+        let conn = connect_shadowsocks2022_udp(&spec, &transport)
+            .await
+            .expect("v6 bind");
+        assert!(conn.peer_addr().is_ipv6());
+        assert_eq!(conn.peer_addr().port(), 8388);
+    }
+
+    #[tokio::test]
+    async fn udp_connect_resolve_failure_fails_closed() {
+        // Невалидный для getaddrinfo server → локальный отказ → Resolve
+        // до bind.
+        let spec = unresolvable_spec(true);
+        let transport = test_transport();
+        let err = connect_shadowsocks2022_udp(&spec, &transport)
+            .await
+            .err()
+            .expect("resolve fails");
+        assert!(matches!(err, ConnectError::Resolve(_)));
     }
 }

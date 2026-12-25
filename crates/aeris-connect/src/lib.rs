@@ -825,6 +825,9 @@ async fn resolve_server(host: &str, port: u16) -> Result<Vec<SocketAddr>, Connec
         .map_err(|err| ConnectError::Resolve(err.kind()))?
         .collect();
     if addrs.is_empty() {
+        // J (D-54 б4): защитная fail-closed ветка — резолвер (getaddrinfo)
+        // для валидного хоста либо возвращает ошибку, либо ≥1 адрес;
+        // «успех с пустым списком» недостижим на практике.
         return Err(ConnectError::Resolve(std::io::ErrorKind::NotFound));
     }
     Ok(addrs)
@@ -1199,6 +1202,9 @@ pub(crate) fn parse_ws_opts(
                     "proxies[].ws-opts.max-early-data",
                 ));
             }
+            // J (D-54 б4): защитный маппер — после гейта `n < 0` преобразование
+            // `usize::try_from(i64)` не может отказать на x64 (usize = u64
+            // перекрывает весь диапазон i64); ветка — fail-closed страховка.
             usize::try_from(n)
                 .map_err(|_| ConnectError::InvalidField("proxies[].ws-opts.max-early-data"))?
         }
@@ -1840,7 +1846,8 @@ pub(crate) async fn dial_transport(
                 Ok(TransportStream::H2(Box::new(h2)))
             }
             NodeNetwork::XHttp => Err(ConnectError::Unsupported("xhttp (dial path)")),
-            // Недостижимо: Mkcp уходит в `dial_mkcp` до цикла.
+            // J (D-54 б4): недостижимо — `network == Mkcp` уходит в
+            // `dial_mkcp` до цикла (ветка 1775-1781); защитный страж.
             NodeNetwork::Mkcp => Err(ConnectError::Unsupported("mkcp (dial path)")),
         };
     }
@@ -2099,6 +2106,9 @@ pub async fn connect_xhttp(
             .chunks(usize::try_from(max_each).unwrap_or(usize::MAX))
             .enumerate()
         {
+            // J (D-54 б4): защитный маппер — `chunk_index` из `enumerate()`
+            // по `chunks()` заведомо влезает в u64 на x64 (usize = u64);
+            // ветка — fail-closed страховка, конструктивно недостижима.
             let seq = u64::try_from(chunk_index).map_err(|_| {
                 ConnectError::XHttp(aeris_xhttp::Error::InvalidRange { field: "seq-index" })
             })?;
@@ -2534,6 +2544,10 @@ async fn connect_xhttp_reality_split(
             aeris_xhttp::mode::Mode::PacketUp => {
                 "xhttp packet-up requires explicit mode: packet-up"
             }
+            // J (D-54 б4): ветка — требование исчерпывающей полноты матча по
+            // `Mode`; оба публичных вызова движка (connect_xhttp_reality_
+            // stream_up / connect_xhttp_reality_packet_up) фиксируют
+            // expected (StreamUp / PacketUp) — StreamOne недостижим.
             aeris_xhttp::mode::Mode::StreamOne => "xhttp stream-one uses connect_xhttp_reality",
         };
         return Err(ConnectError::Unsupported(reason));
@@ -2874,6 +2888,340 @@ mod tests {
         let opts = super::xhttp_options_from_proxy(&bare);
         assert_eq!(opts.mode, "");
         assert_eq!(opts.path, "/xhttp");
+    }
+
+    /// Спек для xhttp/reality-тестов: сервер-литерал (resolve без DNS), порт 1
+    /// (discard — TCP-диал падает мгновенно), валидный target.
+    fn xhttp_spec(reality: Option<RealityOpts>, network: NodeNetwork) -> NodeSpec {
+        NodeSpec {
+            uuid: "11223344-5566-7788-9900-aabbccddeeff".to_owned(),
+            server: "127.0.0.1".to_owned(),
+            port: 1,
+            server_name: None,
+            reality,
+            network,
+            vision: false,
+            fingerprint: None,
+            ws_opts: None,
+            http_opts: None,
+            grpc_opts: None,
+            h2_opts: None,
+            mkcp_opts: None,
+            alpn: None,
+            target: target(),
+        }
+    }
+
+    /// REALITY-креденшиалы фиксированной формы (для гейт/транспорт-тестов
+    /// рукопожатие не выполняется — важны только наличие и тип).
+    fn reality_opts() -> RealityOpts {
+        RealityOpts {
+            public_key: [7u8; 32],
+            short_id: [3u8; 8],
+        }
+    }
+
+    /// `connect_xhttp`: детерминированный префикс (VLESS-payload → settings →
+    /// session-id → запросы) проходит с валидным спеком; закрытый порт роняет
+    /// обмен (GET-даунлинк / POST-аплинк) в XHttp — loopback-отказ мгновенен.
+    #[tokio::test]
+    async fn connect_xhttp_closed_port_fails_in_exchange() {
+        let spec = xhttp_spec(None, NodeNetwork::XHttp);
+        let err = super::connect_xhttp(
+            &spec,
+            empty_trust_tls(),
+            &aeris_xhttp::XHttpOptions::default(),
+            b"uplink",
+        )
+        .await
+        .expect_err("closed port");
+        assert!(matches!(err, ConnectError::XHttp(_)), "{err:?}");
+    }
+
+    /// `connect_reality`: гейт креденшиалов (Unsupported — до всякого I/O) →
+    /// невалидный хост (Resolve — резолв до TCP) → закрытый порт (Transport —
+    /// отказ на адресе + хвостовой возврат).
+    #[tokio::test]
+    async fn connect_reality_gates_and_closed_port() {
+        let deadline = std::time::Instant::now();
+        // REALITY-опции отсутствуют → Unsupported ("reality-opts").
+        let spec = xhttp_spec(None, NodeNetwork::Tcp);
+        let err = super::connect_reality(&spec, b"", deadline)
+            .await
+            .expect_err("no creds");
+        assert!(
+            matches!(err, ConnectError::Unsupported("reality-opts")),
+            "{err:?}"
+        );
+        // Невалидный хост → Resolve (lookup_host отказывает до TCP-диала).
+        let mut spec = xhttp_spec(Some(reality_opts()), NodeNetwork::Tcp);
+        spec.server = "inv@lid host".to_owned();
+        let err = super::connect_reality(&spec, b"", deadline)
+            .await
+            .expect_err("resolve fails");
+        assert!(matches!(err, ConnectError::Resolve(_)), "{err:?}");
+        // Закрытый порт → Transport (последний адрес + хвост 2238-класс).
+        let spec = xhttp_spec(Some(reality_opts()), NodeNetwork::Tcp);
+        let err = super::connect_reality(&spec, b"uplink", deadline)
+            .await
+            .expect_err("closed port");
+        assert!(matches!(err, ConnectError::Transport(_)), "{err:?}");
+    }
+
+    /// `connect_xhttp_reality`: гейт креденшиалов → гейт режима (только
+    /// stream-one) → авто-резолв ("", reality → stream-one) на закрытом
+    /// порту (полный детерминированный префикс до TCP-отказа).
+    #[tokio::test]
+    async fn connect_xhttp_reality_gates_and_closed_port() {
+        let deadline = std::time::Instant::now();
+        // REALITY-опции отсутствуют → Unsupported.
+        let spec = xhttp_spec(None, NodeNetwork::XHttp);
+        let err = super::connect_xhttp_reality(
+            &spec,
+            &aeris_xhttp::XHttpOptions::default(),
+            b"",
+            deadline,
+        )
+        .await
+        .expect_err("no creds");
+        assert!(
+            matches!(err, ConnectError::Unsupported("reality-opts")),
+            "{err:?}"
+        );
+        // Режим не stream-one → Unsupported (гейт до построения запроса).
+        let opts = aeris_xhttp::XHttpOptions {
+            mode: "stream-up".to_owned(),
+            ..Default::default()
+        };
+        let spec = xhttp_spec(Some(reality_opts()), NodeNetwork::XHttp);
+        let err = super::connect_xhttp_reality(&spec, &opts, b"", deadline)
+            .await
+            .expect_err("mode gate");
+        assert!(
+            matches!(
+                err,
+                ConnectError::Unsupported("xhttp mode over reality (only stream-one proven)")
+            ),
+            "{err:?}"
+        );
+        // Авто-режим ("" + reality → stream-one) + закрытый порт → Transport.
+        let err = super::connect_xhttp_reality(
+            &spec,
+            &aeris_xhttp::XHttpOptions::default(),
+            b"uplink",
+            deadline,
+        )
+        .await
+        .expect_err("closed port");
+        assert!(matches!(err, ConnectError::Transport(_)), "{err:?}");
+    }
+
+    /// Split-движок (stream-up/packet-up): гейт креденшиалов → гейт режима
+    /// (явный mode обязателен; обе ветки reason-матча) — всё до всякого I/O.
+    #[tokio::test]
+    async fn connect_xhttp_reality_split_mode_gates() {
+        let deadline = std::time::Instant::now();
+        // REALITY-опции отсутствуют → Unsupported.
+        let spec = xhttp_spec(None, NodeNetwork::XHttp);
+        let err = super::connect_xhttp_reality_stream_up(
+            &spec,
+            &aeris_xhttp::XHttpOptions::default(),
+            b"",
+            deadline,
+        )
+        .await
+        .expect_err("no creds");
+        assert!(
+            matches!(err, ConnectError::Unsupported("reality-opts")),
+            "{err:?}"
+        );
+        // Stream-up требует явный режим (ветка StreamUp reason-матча).
+        let opts = aeris_xhttp::XHttpOptions {
+            mode: "stream-one".to_owned(),
+            ..Default::default()
+        };
+        let spec = xhttp_spec(Some(reality_opts()), NodeNetwork::XHttp);
+        let err = super::connect_xhttp_reality_stream_up(&spec, &opts, b"", deadline)
+            .await
+            .expect_err("stream-up mode gate");
+        assert!(
+            matches!(
+                err,
+                ConnectError::Unsupported("xhttp stream-up requires explicit mode: stream-up")
+            ),
+            "{err:?}"
+        );
+        // Packet-up требует явный режим (ветка PacketUp reason-матча).
+        let err = super::connect_xhttp_reality_packet_up(&spec, &opts, b"", deadline)
+            .await
+            .expect_err("packet-up mode gate");
+        assert!(
+            matches!(
+                err,
+                ConnectError::Unsupported("xhttp packet-up requires explicit mode: packet-up")
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// Split-движок на закрытом порту: обе REALITY-соединения (даунлоад +
+    /// аплоад) падают на TCP-диале (loopback — мгновенно); хвостовой возврат —
+    /// Transport. Покрываются обе ветки upload-запроса (stream/packet) и
+    /// детерминированный префикс (payload → settings → session → конфиг).
+    #[tokio::test]
+    async fn connect_xhttp_reality_split_closed_port() {
+        let deadline = std::time::Instant::now();
+        let spec = xhttp_spec(Some(reality_opts()), NodeNetwork::XHttp);
+        // Stream-up: upload-запрос — stream-ветка матча.
+        let opts = aeris_xhttp::XHttpOptions {
+            mode: "stream-up".to_owned(),
+            ..Default::default()
+        };
+        let err = super::connect_xhttp_reality_stream_up(&spec, &opts, b"uplink", deadline)
+            .await
+            .expect_err("closed port");
+        assert!(matches!(err, ConnectError::Transport(_)), "{err:?}");
+        // Packet-up: upload-запрос — packet-ветка матча (seq=0).
+        let opts = aeris_xhttp::XHttpOptions {
+            mode: "packet-up".to_owned(),
+            ..Default::default()
+        };
+        let err = super::connect_xhttp_reality_packet_up(&spec, &opts, b"uplink", deadline)
+            .await
+            .expect_err("closed port");
+        assert!(matches!(err, ConnectError::Transport(_)), "{err:?}");
+    }
+
+    /// Loopback-слушатель: каждое соединение принимается и МГНОВЕННО
+    /// закрывается. Детерминированный триггер Ok-руки TCP-диала без живого
+    /// хаба: обмен падает на закрытом пире (REALITY-hendшейк / HTTP-обмен).
+    fn spawn_accept_close_listener() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        std::thread::spawn(move || {
+            // Приём-и-дроп: FIN/RST мгновенно; поток живёт до конца прогона.
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        addr
+    }
+
+    /// PAT-закрытие (оркестратор, раунд 2 замер): закрытый порт покрывает
+    /// только Err-руку адресного цикла; Ok-рука `TcpStream::connect` +
+    /// вызов `reality_exchange` + `map_err` достижимы детерминированно
+    /// через accept-and-close пир (обмен падает на REALITY-hendшейке до
+    /// замыкания — тела замыканий остаются L-остатком живого хаба).
+    #[tokio::test]
+    async fn connect_reality_accept_close_fails_at_handshake() {
+        let addr = spawn_accept_close_listener();
+        let mut spec = xhttp_spec(Some(reality_opts()), NodeNetwork::Tcp);
+        spec.port = addr.port();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let err = super::connect_reality(&spec, b"uplink", deadline)
+            .await
+            .expect_err("closed peer");
+        assert!(matches!(err, ConnectError::Reality(_)), "{err:?}");
+    }
+
+    /// Тот же приём для `connect_xhttp_reality` (авто-режим stream-one):
+    /// Ok-рука диала + вызов обмена + `map_err(Reality)` — детерминированно.
+    #[tokio::test]
+    async fn connect_xhttp_reality_accept_close_fails_at_handshake() {
+        let addr = spawn_accept_close_listener();
+        let mut spec = xhttp_spec(Some(reality_opts()), NodeNetwork::XHttp);
+        spec.port = addr.port();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let err = super::connect_xhttp_reality(
+            &spec,
+            &aeris_xhttp::XHttpOptions::default(),
+            b"uplink",
+            deadline,
+        )
+        .await
+        .expect_err("closed peer");
+        assert!(matches!(err, ConnectError::Reality(_)), "{err:?}");
+    }
+
+    /// Split-движок (обе upload-ветки): accept-and-close роняет оба
+    /// соединения на REALITY-hendшейке; даунлинк-ошибка авторитарна
+    /// (последняя строка матча: `Some(err).or(up_err)` — Some побеждает).
+    #[tokio::test]
+    async fn connect_xhttp_reality_split_accept_close_fails_at_handshake() {
+        let addr = spawn_accept_close_listener();
+        let mut spec = xhttp_spec(Some(reality_opts()), NodeNetwork::XHttp);
+        spec.port = addr.port();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let opts = aeris_xhttp::XHttpOptions {
+            mode: "stream-up".to_owned(),
+            ..Default::default()
+        };
+        let err = super::connect_xhttp_reality_stream_up(&spec, &opts, b"uplink", deadline)
+            .await
+            .expect_err("closed peer");
+        assert!(
+            matches!(err, ConnectError::Reality(_)),
+            "stream-up: {err:?}"
+        );
+        let opts = aeris_xhttp::XHttpOptions {
+            mode: "packet-up".to_owned(),
+            ..Default::default()
+        };
+        let err = super::connect_xhttp_reality_packet_up(&spec, &opts, b"uplink", deadline)
+            .await
+            .expect_err("closed peer");
+        assert!(
+            matches!(err, ConnectError::Reality(_)),
+            "packet-up: {err:?}"
+        );
+    }
+
+    /// `connect_xhttp` (packet-up луп): диал внутри HTTP-клиента; на
+    /// accept-и-закрой пир обмен (GET-даунлинк / POST-аплинк) падает на
+    /// HTTP/TLS-уровне — тот же XHttp-класс, но теперь исполняется полная
+    /// рука цикла чанков до первого отказа обмена.
+    #[tokio::test]
+    async fn connect_xhttp_accept_close_fails_in_exchange() {
+        let addr = spawn_accept_close_listener();
+        let mut spec = xhttp_spec(None, NodeNetwork::XHttp);
+        spec.port = addr.port();
+        let err = super::connect_xhttp(
+            &spec,
+            empty_trust_tls(),
+            &aeris_xhttp::XHttpOptions::default(),
+            b"uplink",
+        )
+        .await
+        .expect_err("closed peer");
+        assert!(matches!(err, ConnectError::XHttp(_)), "{err:?}");
+    }
+
+    #[test]
+    fn parse_h2_opts_empty_path_string_skips_validation() {
+        // Пустая строка path — валидный вариант String-ветки матча:
+        // валидация request-target пропускается (гейт `!s.is_empty()`),
+        // нормализация в "/" — ниже по треку.
+        let mut outer = serde_json::Map::new();
+        outer.insert("h2-opts".into(), serde_json::json!({ "path": "" }));
+        let opts = super::parse_h2_opts(&outer).unwrap().expect("some");
+        assert_eq!(opts.path, "");
+        assert!(opts.hosts.is_empty());
+    }
+
+    #[test]
+    fn resolve_http_params_empty_values_list_is_inert() {
+        // Пустой список значений — инертная запись (оркл `if len(list) > 0`):
+        // ключ не попадает ни в entries, ни в батч.
+        let opts = HttpOpts {
+            headers: vec![
+                ("X-Empty".to_owned(), vec![]),
+                ("X-Ok".to_owned(), vec!["v".to_owned()]),
+            ],
+            ..Default::default()
+        };
+        let params = super::resolve_http_params("node.example", &opts).unwrap();
+        assert_eq!(params.headers.len(), 1);
+        assert_eq!(params.headers[0].0, "X-Ok");
     }
 
     #[test]
@@ -3271,5 +3619,1266 @@ mod tests {
         assert_eq!(cfg.user_agent, "U");
         assert_eq!(cfg.ping_interval_secs, 30);
         assert_eq!(cfg.host, "n.example:443");
+    }
+
+    // --- D-54 б4: юнит-матрица хелперов + ветки dial_transport ---------------
+    //
+    // Таксономия: все чистые хелперы/парсеры тестируются прямыми вызовами;
+    // ветки апгрейда `dial_transport` — локальными TLS-моками (dual-stack
+    // ретрай `localhost`, детерминированный остановленный транспорт для
+    // отказов). Глубокие XHTTP/REALITY-пути и mKCP-success классифицированы
+    // в отчёте (L: env-гейт интероп-зонды / нет серверного API крейта).
+
+    use serde_json::json;
+    use tokio::sync::oneshot;
+
+    #[test]
+    fn connect_error_display_matrix() {
+        // Каждый вариант Display-матрицы форматируется; диагностика несёт
+        // только категорию/путь (никогда — секреты).
+        assert_eq!(
+            ConnectError::InvalidUuid.to_string(),
+            "node uuid is not a canonical UUID"
+        );
+        let text = ConnectError::Resolve(std::io::ErrorKind::NotFound).to_string();
+        assert!(text.contains("resolution failed"), "{text}");
+        let text = ConnectError::Transport(aeris_transport::Error::Cancelled).to_string();
+        assert!(text.contains("transport failed"), "{text}");
+        // VLESS: публичный API — декод заголовка ответа с не-протокольной
+        // версией (детерминированный отказ без ввода-вывода).
+        let vless_err = aeris_vless::decode_response_header(&[0xFFu8], 0).expect_err("bad version");
+        let text = ConnectError::Protocol(vless_err).to_string();
+        assert!(text.contains("protocol failed"), "{text}");
+        let text = ConnectError::Tls(std::io::Error::new(std::io::ErrorKind::InvalidData, "test"))
+            .to_string();
+        assert!(text.contains("tls handshake failed"), "{text}");
+        // VMess: публичный конструктор ошибки крейта.
+        let vmess_err =
+            aeris_vmess::Error::new(aeris_vmess::ErrorKind::UnsupportedSecurity, "test");
+        let text = ConnectError::Vmess(vmess_err).to_string();
+        assert!(text.contains("vmess failed"), "{text}");
+        let text = ConnectError::Trojan(aeris_trojan::Error::new(
+            aeris_trojan::ErrorKind::Eof,
+            "test",
+        ))
+        .to_string();
+        assert!(text.contains("trojan failed"), "{text}");
+        let text = ConnectError::Shadowsocks2022(aeris_shadowsocks2022::Error::new(
+            aeris_shadowsocks2022::ErrorKind::InvalidKey,
+            "test",
+        ))
+        .to_string();
+        assert!(text.contains("shadowsocks 2022 failed"), "{text}");
+        let text = ConnectError::Hysteria2(aeris_hysteria2::Error::new(
+            aeris_hysteria2::ErrorKind::Eof,
+            "test",
+        ))
+        .to_string();
+        assert!(text.contains("hysteria2 failed"), "{text}");
+        let text = ConnectError::Tuic(aeris_tuic::Error::new(
+            aeris_tuic::ErrorKind::Version,
+            "test",
+        ))
+        .to_string();
+        assert!(text.contains("tuic failed"), "{text}");
+        let text = ConnectError::Anytls(aeris_anytls::Error::new(
+            aeris_anytls::ErrorKind::InvalidConfig,
+            "test",
+        ))
+        .to_string();
+        assert!(text.contains("anytls failed"), "{text}");
+        let text = ConnectError::XHttp(aeris_xhttp::Error::InvalidMode).to_string();
+        assert!(text.contains("xhttp failed"), "{text}");
+        let text = ConnectError::Reality(aeris_reality::Error::Handshake).to_string();
+        assert!(text.contains("reality failed"), "{text}");
+        let text = ConnectError::Websocket(aeris_websocket::Error::BadAccept).to_string();
+        assert!(text.contains("websocket transport failed"), "{text}");
+        let text = ConnectError::Gun(aeris_gun::Error::InvalidConfig("test")).to_string();
+        assert!(text.contains("gun transport failed"), "{text}");
+        let text = ConnectError::H2(aeris_h2::Error::InvalidConfig("test")).to_string();
+        assert!(text.contains("h2 transport failed"), "{text}");
+        let text = ConnectError::Kcp(aeris_kcp::Error::Csprng).to_string();
+        assert!(text.contains("kcp transport failed"), "{text}");
+        let text = ConnectError::Random.to_string();
+        assert!(text.contains("random selection"), "{text}");
+        let text = ConnectError::InvalidTarget.to_string();
+        assert!(text.contains("target host"), "{text}");
+        assert_eq!(
+            ConnectError::MissingField("proxies[].x").to_string(),
+            "config field is required: proxies[].x"
+        );
+        assert_eq!(
+            ConnectError::InvalidField("proxies[].x").to_string(),
+            "config field has invalid type/format: proxies[].x"
+        );
+        assert_eq!(
+            ConnectError::Unsupported("feat").to_string(),
+            "config requests unsupported feature: feat"
+        );
+    }
+
+    #[test]
+    fn err_field_path_maps_mkcp_errors() {
+        // Известные пути → точное отображение; неизвестный путь и не-конфиг
+        // ошибки → общий префикс блока.
+        assert_eq!(
+            err_field_path(&aeris_kcp::Error::InvalidConfig("mkcp-opts.tti")),
+            "proxies[].mkcp-opts.tti"
+        );
+        assert_eq!(
+            err_field_path(&aeris_kcp::Error::InvalidConfig("mkcp-opts.mtu")),
+            "proxies[].mkcp-opts.mtu"
+        );
+        assert_eq!(
+            err_field_path(&aeris_kcp::Error::InvalidConfig("mkcp-opts.write-buffer")),
+            "proxies[].mkcp-opts.write-buffer"
+        );
+        assert_eq!(
+            err_field_path(&aeris_kcp::Error::InvalidConfig("mkcp-opts.read-buffer")),
+            "proxies[].mkcp-opts.read-buffer"
+        );
+        assert_eq!(
+            err_field_path(&aeris_kcp::Error::InvalidConfig("other")),
+            "proxies[].mkcp-opts"
+        );
+        assert_eq!(
+            err_field_path(&aeris_kcp::Error::Csprng),
+            "proxies[].mkcp-opts"
+        );
+        assert_eq!(
+            err_field_path(&aeris_kcp::Error::Auth),
+            "proxies[].mkcp-opts"
+        );
+    }
+
+    #[test]
+    fn addon_gate_helpers_matrix() {
+        // addon_enabled: пустой/выключенный блок инертен; содержательный или
+        // не-bool `enabled` — активен; не-объект — активен (fail-closed).
+        assert!(!addon_enabled(&json!(null)));
+        assert!(!addon_enabled(&json!({})));
+        assert!(addon_enabled(&json!({ "x": 1 })));
+        assert!(!addon_enabled(&json!({ "enabled": false })));
+        assert!(addon_enabled(&json!({ "enabled": true })));
+        assert!(addon_enabled(&json!({ "enabled": "yes" })));
+        assert!(addon_enabled(&json!(42)));
+        assert!(addon_enabled(&json!("str")));
+        // enable_gated: активен ТОЛЬКО при `enable: true`.
+        let mut map = serde_json::Map::new();
+        map.insert("ech".into(), json!({ "enable": true }));
+        assert!(enable_gated(&map, "ech", "p").unwrap());
+        map.insert("ech2".into(), json!({ "enable": false }));
+        assert!(!enable_gated(&map, "ech2", "p").unwrap());
+        map.insert("ech3".into(), json!({}));
+        assert!(!enable_gated(&map, "ech3", "p").unwrap());
+        map.insert("ech4".into(), json!(null));
+        assert!(!enable_gated(&map, "ech4", "p").unwrap());
+        map.insert("ech5".into(), json!({ "enable": "yes" }));
+        assert!(matches!(
+            enable_gated(&map, "ech5", "p"),
+            Err(ConnectError::InvalidField("p"))
+        ));
+        map.insert("bad".into(), json!(42));
+        assert!(matches!(
+            enable_gated(&map, "bad", "p"),
+            Err(ConnectError::InvalidField("p"))
+        ));
+        // content_gated: активен при непустой строке / ненулевом целом.
+        map.insert("c1".into(), json!({}));
+        assert!(!content_gated(&map, "c1", "p").unwrap());
+        map.insert("c2".into(), json!({ "a": null, "b": "", "n": 0 }));
+        assert!(!content_gated(&map, "c2", "p").unwrap());
+        map.insert("c3".into(), json!({ "s": "x" }));
+        assert!(content_gated(&map, "c3", "p").unwrap());
+        map.insert("c4".into(), json!({ "n": 5 }));
+        assert!(content_gated(&map, "c4", "p").unwrap());
+        map.insert("c5".into(), json!({ "n": 1.5 }));
+        assert!(matches!(
+            content_gated(&map, "c5", "p"),
+            Err(ConnectError::InvalidField("p"))
+        ));
+        map.insert("c6".into(), json!({ "b": true }));
+        assert!(matches!(
+            content_gated(&map, "c6", "p"),
+            Err(ConnectError::InvalidField("p"))
+        ));
+        map.insert("cbad".into(), json!(42));
+        assert!(matches!(
+            content_gated(&map, "cbad", "p"),
+            Err(ConnectError::InvalidField("p"))
+        ));
+        // optional_nonempty_str: ""/null/отсутствие → None; не-строка → отказ.
+        map.insert("s".into(), json!(""));
+        assert_eq!(optional_nonempty_str(&map, "s", "p").unwrap(), None);
+        map.insert("s".into(), json!("v"));
+        assert_eq!(
+            optional_nonempty_str(&map, "s", "p").unwrap(),
+            Some("v".to_owned())
+        );
+        map.insert("s".into(), json!(42));
+        assert!(matches!(
+            optional_nonempty_str(&map, "s", "p"),
+            Err(ConnectError::InvalidField("p"))
+        ));
+    }
+
+    #[test]
+    fn header_token_validators_matrix() {
+        // is_token_char: tchar-набор RFC 9110 (паритет Go textproto).
+        assert!(is_token_char(b'-'));
+        assert!(is_token_char(b'!'));
+        assert!(is_token_char(b'~'));
+        assert!(is_token_char(b'^'));
+        assert!(is_token_char(b'`'));
+        assert!(is_token_char(b'|'));
+        assert!(is_token_char(b'Z'));
+        assert!(is_token_char(b'9'));
+        assert!(!is_token_char(b' '));
+        assert!(!is_token_char(b':'));
+        assert!(!is_token_char(0x7f));
+        // contains_control
+        assert!(contains_control(b"a\r\nb"));
+        assert!(!contains_control(b"abc"));
+        // canonical_header_key: MIME-канониклизация + tchar-гейт.
+        assert_eq!(
+            canonical_header_key("content-TYPE", "p").unwrap(),
+            "Content-Type"
+        );
+        assert!(matches!(
+            canonical_header_key("", "p"),
+            Err(ConnectError::InvalidField("p"))
+        ));
+        assert!(matches!(
+            canonical_header_key("bad key", "p"),
+            Err(ConnectError::InvalidField("p"))
+        ));
+        assert!(matches!(
+            canonical_header_key("bad:key", "p"),
+            Err(ConnectError::InvalidField("p"))
+        ));
+        // is_controlled_http_header: управляемые транспортом ключи.
+        for controlled in [
+            "Host",
+            "User-Agent",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Trailer",
+        ] {
+            assert!(is_controlled_http_header(controlled), "{controlled}");
+        }
+        assert!(!is_controlled_http_header("X-Custom"));
+        // validate_method
+        assert!(validate_method("GET", "p").is_ok());
+        assert!(validate_method("", "p").is_err());
+        assert!(validate_method("GET POST", "p").is_err());
+        // validate_request_target
+        assert!(validate_request_target("/path", "p").is_ok());
+        assert!(validate_request_target("/path?q=1", "p").is_ok());
+        assert!(validate_request_target("path", "p").is_err());
+        assert!(validate_request_target("/a b", "p").is_err());
+        assert!(validate_request_target("/a\r\nb", "p").is_err());
+        // validate_host_header
+        assert!(validate_host_header("a.example", "p").is_ok());
+        assert!(validate_host_header("a b", "p").is_err());
+        assert!(validate_host_header("a\nb", "p").is_err());
+        // validate_header_value
+        assert!(validate_header_value("v", "p").is_ok());
+        assert!(validate_header_value("v\r\nX: y", "p").is_err());
+    }
+
+    #[test]
+    fn opt_field_helpers_matrix() {
+        let mut map = serde_json::Map::new();
+        // opt_bool
+        map.insert("b".into(), json!(true));
+        assert!(opt_bool(&map, "b", "p").unwrap());
+        map.insert("b2".into(), json!(null));
+        assert!(!opt_bool(&map, "b2", "p").unwrap());
+        map.insert("b3".into(), json!("yes"));
+        assert!(matches!(
+            opt_bool(&map, "b3", "p"),
+            Err(ConnectError::InvalidField("p"))
+        ));
+        // opt_u32_at
+        map.insert("n".into(), json!(5));
+        assert_eq!(opt_u32_at(&map, "n", "p").unwrap(), 5);
+        map.insert("n2".into(), json!(null));
+        assert_eq!(opt_u32_at(&map, "n2", "p").unwrap(), 0);
+        map.insert("n3".into(), json!(-1));
+        assert!(opt_u32_at(&map, "n3", "p").is_err());
+        map.insert("n4".into(), json!("60"));
+        assert!(opt_u32_at(&map, "n4", "p").is_err());
+        map.insert("n5".into(), json!(4294967296u64));
+        assert!(opt_u32_at(&map, "n5", "p").is_err());
+        // random_index: всегда в диапазоне 0..len.
+        for len in [1usize, 7, 64] {
+            for _ in 0..16 {
+                assert!(random_index(len).unwrap() < len);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_ws_opts_fail_closed_branches() {
+        let mut map = serde_json::Map::new();
+        // Неизвестный ключ / не-объект.
+        map.insert("ws-opts".into(), json!({ "path-x": "/x" }));
+        assert!(matches!(
+            parse_ws_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].ws-opts"))
+        ));
+        map.insert("ws-opts".into(), json!(42));
+        assert!(matches!(
+            parse_ws_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].ws-opts"))
+        ));
+        // Пустой блок: path → "" (оркл-дефолт), остальное — выключено.
+        map.insert("ws-opts".into(), json!({}));
+        let opts = parse_ws_opts(&map).unwrap().expect("some");
+        assert_eq!(opts.path, "");
+        assert_eq!(opts.max_early_data, 0);
+        // path не-строка.
+        map.insert("ws-opts".into(), json!({ "path": 42 }));
+        assert!(matches!(
+            parse_ws_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].ws-opts.path"))
+        ));
+        // Дубликаты канонических ключей заголовков.
+        map.insert(
+            "ws-opts".into(),
+            json!({ "headers": { "Host": "a", "host": "b" } }),
+        );
+        assert!(matches!(
+            parse_ws_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].ws-opts.headers"))
+        ));
+        // headers: не-объект / не-строковое значение / управляющие.
+        map.insert("ws-opts".into(), json!({ "headers": 42 }));
+        assert!(matches!(
+            parse_ws_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].ws-opts.headers"))
+        ));
+        map.insert("ws-opts".into(), json!({ "headers": { "X": 42 } }));
+        assert!(matches!(
+            parse_ws_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].ws-opts.headers"))
+        ));
+        map.insert("ws-opts".into(), json!({ "headers": { "X": "a\r\nb" } }));
+        assert!(matches!(
+            parse_ws_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].ws-opts.headers"))
+        ));
+        // max-early-data: не-целое / отрицательное / успешный путь.
+        map.insert("ws-opts".into(), json!({ "max-early-data": "x" }));
+        assert!(matches!(
+            parse_ws_opts(&map),
+            Err(ConnectError::InvalidField(
+                "proxies[].ws-opts.max-early-data"
+            ))
+        ));
+        map.insert("ws-opts".into(), json!({ "max-early-data": -1 }));
+        assert!(matches!(
+            parse_ws_opts(&map),
+            Err(ConnectError::InvalidField(
+                "proxies[].ws-opts.max-early-data"
+            ))
+        ));
+        map.insert("ws-opts".into(), json!({ "max-early-data": 1024 }));
+        let opts = parse_ws_opts(&map).unwrap().expect("some");
+        assert_eq!(opts.max_early_data, 1024);
+        // v2ray-http-upgrade не-bool.
+        map.insert("ws-opts".into(), json!({ "v2ray-http-upgrade": "yes" }));
+        assert!(matches!(
+            parse_ws_opts(&map),
+            Err(ConnectError::InvalidField(
+                "proxies[].ws-opts.v2ray-http-upgrade"
+            ))
+        ));
+    }
+
+    #[test]
+    fn parse_http_opts_fail_closed_branches() {
+        let mut map = serde_json::Map::new();
+        // Неизвестный ключ / не-объект.
+        map.insert("http-opts".into(), json!({ "method-x": "GET" }));
+        assert!(matches!(
+            parse_http_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].http-opts"))
+        ));
+        map.insert("http-opts".into(), json!(42));
+        assert!(matches!(
+            parse_http_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].http-opts"))
+        ));
+        // method: не-строка / невалидный токен.
+        map.insert("http-opts".into(), json!({ "method": 42 }));
+        assert!(matches!(
+            parse_http_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].http-opts.method"))
+        ));
+        map.insert("http-opts".into(), json!({ "method": "GET POST" }));
+        assert!(matches!(
+            parse_http_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].http-opts.method"))
+        ));
+        // path: не-массив / элемент не-строка / элемент без `/`.
+        map.insert("http-opts".into(), json!({ "path": "/x" }));
+        assert!(matches!(
+            parse_http_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].http-opts.path"))
+        ));
+        map.insert("http-opts".into(), json!({ "path": ["/ok", "bad"] }));
+        assert!(matches!(
+            parse_http_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].http-opts.path"))
+        ));
+        map.insert("http-opts".into(), json!({ "path": [42] }));
+        assert!(matches!(
+            parse_http_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].http-opts.path"))
+        ));
+        // headers: успешный путь + все отказные ветки блока.
+        map.insert(
+            "http-opts".into(),
+            json!({ "headers": { "X-Test": ["a", "b"] } }),
+        );
+        let opts = parse_http_opts(&map).unwrap().expect("some");
+        assert_eq!(opts.headers.len(), 1);
+        assert_eq!(opts.headers[0].1.len(), 2);
+        map.insert("http-opts".into(), json!({ "headers": 42 }));
+        assert!(matches!(
+            parse_http_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].http-opts.headers"))
+        ));
+        map.insert(
+            "http-opts".into(),
+            json!({ "headers": { "X-T": ["a"], "x-t": ["b"] } }),
+        );
+        assert!(matches!(
+            parse_http_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].http-opts.headers"))
+        ));
+        map.insert("http-opts".into(), json!({ "headers": { "X-T": "a" } }));
+        assert!(matches!(
+            parse_http_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].http-opts.headers"))
+        ));
+        map.insert("http-opts".into(), json!({ "headers": { "X-T": [42] } }));
+        assert!(matches!(
+            parse_http_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].http-opts.headers"))
+        ));
+        map.insert(
+            "http-opts".into(),
+            json!({ "headers": { "X-T": ["a\r\nb"] } }),
+        );
+        assert!(matches!(
+            parse_http_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].http-opts.headers"))
+        ));
+    }
+
+    #[test]
+    fn parse_grpc_h2_opts_remaining_branches() {
+        let mut map = serde_json::Map::new();
+        // grpc-user-agent не-строка.
+        map.insert("grpc-opts".into(), json!({ "grpc-user-agent": 42 }));
+        assert!(matches!(
+            parse_grpc_opts(&map),
+            Err(ConnectError::InvalidField(
+                "proxies[].grpc-opts.grpc-user-agent"
+            ))
+        ));
+        // h2 path: не-строка / пробел в target / успешный путь / пустой.
+        map.insert("h2-opts".into(), json!({ "path": 42 }));
+        assert!(matches!(
+            parse_h2_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].h2-opts.path"))
+        ));
+        map.insert("h2-opts".into(), json!({ "path": "/a b" }));
+        assert!(matches!(
+            parse_h2_opts(&map),
+            Err(ConnectError::InvalidField("proxies[].h2-opts.path"))
+        ));
+        map.insert(
+            "h2-opts".into(),
+            json!({ "host": ["a.example"], "path": "/t" }),
+        );
+        let opts = parse_h2_opts(&map).unwrap().expect("some");
+        assert_eq!(opts.path, "/t");
+        map.insert("h2-opts".into(), json!({}));
+        let opts = parse_h2_opts(&map).unwrap().expect("some");
+        assert_eq!(opts.path, "");
+        assert!(opts.hosts.is_empty());
+    }
+
+    #[test]
+    fn resolve_http_params_covers_all_slots() {
+        // Пустые опции: GET / + дефолтный UA + хост узла.
+        let params = resolve_http_params("node.example", &HttpOpts::default()).unwrap();
+        assert_eq!(params.method, "GET");
+        assert_eq!(params.path, "/");
+        assert_eq!(params.host, "node.example");
+        assert_eq!(
+            params.user_agent.as_deref(),
+            Some(plain_http::DEFAULT_USER_AGENT)
+        );
+        assert!(params.headers.is_empty());
+        // Полная карта слотов: явный метод, список путей, Host/UA/батч.
+        let opts = HttpOpts {
+            method: "PUT".to_owned(),
+            path: vec!["/p1".to_owned(), "/p2".to_owned()],
+            headers: vec![
+                ("Host".to_owned(), vec!["h.example".to_owned()]),
+                ("User-Agent".to_owned(), vec![String::new()]),
+                (
+                    "X-Custom".to_owned(),
+                    vec!["v1".to_owned(), "v2".to_owned()],
+                ),
+                ("Content-Length".to_owned(), vec!["1".to_owned()]),
+            ],
+        };
+        let params = resolve_http_params("node.example", &opts).unwrap();
+        assert_eq!(params.method, "PUT");
+        assert!(params.path == "/p1" || params.path == "/p2");
+        assert_eq!(params.host, "h.example");
+        // Пустое значение UA → заголовок опущен (None).
+        assert_eq!(params.user_agent, None);
+        // Батч: controlled-ключи исключены, остальные канониклизованы.
+        assert_eq!(params.headers.len(), 1);
+        assert_eq!(params.headers[0].0, "X-Custom");
+        assert!(params.headers[0].1 == "v1" || params.headers[0].1 == "v2");
+        // Непустое значение UA → слот занят.
+        let opts = HttpOpts {
+            headers: vec![("user-agent".to_owned(), vec!["aeris-test/1.0".to_owned()])],
+            ..Default::default()
+        };
+        let params = resolve_http_params("node.example", &opts).unwrap();
+        assert_eq!(params.user_agent.as_deref(), Some("aeris-test/1.0"));
+        // Невалидный Host → отказ на резолве.
+        let opts = HttpOpts {
+            headers: vec![("Host".to_owned(), vec!["a b".to_owned()])],
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_http_params("node.example", &opts),
+            Err(ConnectError::InvalidField("proxies[].http-opts.headers"))
+        ));
+    }
+
+    #[test]
+    fn from_proxy_json_xhttp_vision_reality_branches() {
+        // xhttp-сеть принимается на разборе (диал-путь — отдельный).
+        let mut value = minimal_vless();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("network".into(), json!("xhttp"));
+        let spec = NodeSpec::from_proxy_json(&value, target()).expect("xhttp parse");
+        assert_eq!(spec.network, NodeNetwork::XHttp);
+        // Vision поверх xhttp — отклоняется (xhttp не несёт рантайм- framing).
+        let mut value = minimal_vless();
+        {
+            let map = value.as_object_mut().unwrap();
+            map.insert("network".into(), json!("xhttp"));
+            map.insert("flow".into(), json!("xtls-rprx-vision"));
+        }
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&value, target()),
+            Err(ConnectError::Unsupported("flow (Vision) over xhttp"))
+        ));
+        // reality-opts без short-id → дефолт [0; 8].
+        let mut value = minimal_vless();
+        value.as_object_mut().unwrap().insert(
+            "reality-opts".into(),
+            json!({ "public-key": "QRFJmRDB5q4YqI2XmB4kR4kq4kq4kq4kq4kq4kq4kq4" }),
+        );
+        let spec = NodeSpec::from_proxy_json(&value, target()).expect("reality parse");
+        let reality = spec.reality.expect("reality");
+        assert_eq!(reality.short_id, [0u8; 8]);
+    }
+
+    // --- dial_transport: остановленный транспорт + mKCP-страж ----------------
+
+    #[tokio::test]
+    async fn dial_transport_stopped_transport_and_mkcp_guard() {
+        let transport = Transport::new(Settings::default()).expect("transport");
+        transport.shutdown();
+        let tls = empty_trust_tls();
+        let sni = ServerName::try_from("127.0.0.1".to_owned()).expect("sni");
+        // tcp: resolve (литерал) → connect_tcp отменён → последняя ошибка
+        // цикла (dual-stack ретрай исчерпан).
+        let err = dial_transport(
+            &transport,
+            "127.0.0.1",
+            9,
+            NodeNetwork::Tcp,
+            sni.clone(),
+            &tls,
+            TransportUpgrade {
+                ws: None,
+                http: None,
+                gun: None,
+                h2: None,
+                mkcp: None,
+            },
+        )
+        .await
+        .err()
+        .expect("tcp fails");
+        assert!(
+            matches!(
+                err,
+                ConnectError::Transport(aeris_transport::Error::Cancelled)
+            ),
+            "{err:?}"
+        );
+        // mkcp без параметров → Unsupported до всякого диала.
+        let err = dial_transport(
+            &transport,
+            "127.0.0.1",
+            9,
+            NodeNetwork::Mkcp,
+            sni.clone(),
+            &tls,
+            TransportUpgrade {
+                ws: None,
+                http: None,
+                gun: None,
+                h2: None,
+                mkcp: None,
+            },
+        )
+        .await
+        .err()
+        .expect("mkcp guard fails");
+        assert!(
+            matches!(err, ConnectError::Unsupported("mkcp params (network=mkcp)")),
+            "{err:?}"
+        );
+        // mkcp с параметрами → `dial_mkcp`: connect_udp отменён.
+        let cfg = MkcpOpts::default().to_config().expect("mkcp config");
+        let err = dial_transport(
+            &transport,
+            "127.0.0.1",
+            9,
+            NodeNetwork::Mkcp,
+            sni,
+            &tls,
+            TransportUpgrade {
+                ws: None,
+                http: None,
+                gun: None,
+                h2: None,
+                mkcp: Some(cfg),
+            },
+        )
+        .await
+        .err()
+        .expect("dial_mkcp fails");
+        assert!(
+            matches!(
+                err,
+                ConnectError::Transport(aeris_transport::Error::Cancelled)
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// Спек VLESS для матрицы `dial_node_stream`: сервер-литерал (resolve без
+    /// DNS), порт 9 (диала не будет: транспорт остановлен).
+    fn vless_dial_spec(network: &str) -> NodeSpec {
+        let mut value = minimal_vless();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("network".into(), json!(network));
+        let mut spec = NodeSpec::from_proxy_json(&value, target()).expect("spec");
+        spec.server = "127.0.0.1".to_owned();
+        spec.port = 9;
+        spec
+    }
+
+    #[tokio::test]
+    async fn dial_node_stream_setup_matrix_before_transport() {
+        // Setup-ветки `dial_node_stream` (SNI/ALPN/WS/HTTP/GUN/h2) выполняются
+        // ДО диала; остановленный транспорт роняет `dial_transport`.
+        let transport = Transport::new(Settings::default()).expect("transport");
+        transport.shutdown();
+        let tls = empty_trust_tls();
+        for network in ["tcp", "ws", "http", "grpc", "h2"] {
+            let err = connect_node(&vless_dial_spec(network), &transport, Arc::clone(&tls))
+                .await
+                .err()
+                .expect("dial fails");
+            assert!(
+                matches!(err, ConnectError::Transport(_)),
+                "net={network}: {err:?}"
+            );
+        }
+        // ws: SNI-перекрытие (ветка ws_tls_sni).
+        let mut spec = vless_dial_spec("ws");
+        spec.server_name = Some("cdn.example".to_owned());
+        let err = connect_node(&spec, &transport, Arc::clone(&tls))
+            .await
+            .err()
+            .expect("ws/sni fails");
+        assert!(matches!(err, ConnectError::Transport(_)), "{err:?}");
+        // ws: невалидный SNI → InvalidTarget (до транспорта).
+        let mut spec = vless_dial_spec("ws");
+        spec.server_name = Some("inv@lid host".to_owned());
+        let err = connect_node(&spec, &transport, Arc::clone(&tls))
+            .await
+            .err()
+            .expect("ws/bad-sni fails");
+        assert!(matches!(err, ConnectError::InvalidTarget), "{err:?}");
+        // tcp: пустое перекрытие → InvalidTarget (server_name_for).
+        let mut spec = vless_dial_spec("tcp");
+        spec.server_name = Some(String::new());
+        let err = connect_node(&spec, &transport, Arc::clone(&tls))
+            .await
+            .err()
+            .expect("tcp/empty-sni fails");
+        assert!(matches!(err, ConnectError::InvalidTarget), "{err:?}");
+    }
+
+    // --- Ветки апгрейда `dial_transport` поверх локальных TLS-моков ----------
+
+    fn self_signed() -> rcgen::CertifiedKey<rcgen::KeyPair> {
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen test cert")
+    }
+
+    /// TLS-конфиг с пустым хранилищем доверия: в setup-тестах хендшейк не
+    /// выполняется (транспорт падает раньше) — важен только тип.
+    fn empty_trust_tls() -> Arc<ClientConfig> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("provider versions")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        )
+    }
+
+    /// Клиентский конфиг, доверяющий ровно тестовому сертификату (ALPN
+    /// `http/1.1`; серверный мок предлагает `h2` + `http/1.1` — ALPN
+    /// согласуется по сети узла через `tls_with_alpn`).
+    fn trust_only(cert: &rcgen::Certificate) -> Arc<ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).expect("add test root");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("provider versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(cfg)
+    }
+
+    fn server_config(certified: &rcgen::CertifiedKey<rcgen::KeyPair>) -> rustls::ServerConfig {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("provider versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::from(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(
+                        certified.signing_key.serialize_der(),
+                    ),
+                ),
+            )
+            .expect("single cert");
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        cfg
+    }
+
+    /// Мок: TLS accept → закрыть стрим (EOF для клиента) `conns` раз.
+    fn spawn_tls_close_mock(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        conns: usize,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            for _ in 0..conns {
+                let (stream, _peer) = listener.accept().await.expect("accept");
+                let tls_stream = acceptor.accept(stream).await.expect("tls accept");
+                drop(tls_stream);
+            }
+        })
+    }
+
+    /// Мок: TLS accept → эхо-луп до EOF (ветка Tls дeлегирования).
+    fn spawn_tls_echo_mock(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (stream, _peer) = listener.accept().await.expect("accept");
+            let mut tls_stream = acceptor.accept(stream).await.expect("tls accept");
+            let mut buf = [0u8; 256];
+            loop {
+                // EOF ИЛИ ошибка стрима (клиентский teardown) — конец эха.
+                match tls_stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        tls_stream.write_all(&buf[..n]).await.expect("echo write");
+                        tls_stream.flush().await.expect("echo flush");
+                    }
+                }
+            }
+        })
+    }
+
+    /// Мок: TLS accept → WS 101-апгрейд (+ text-кадр "ECHO") → держать до EOF.
+    fn spawn_ws_mock(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (stream, _peer) = listener.accept().await.expect("accept");
+            let mut tls_stream = acceptor.accept(stream).await.expect("tls accept");
+            // HTTP-заголовок апгрейда до \r\n\r\n.
+            let mut head: Vec<u8> = Vec::with_capacity(512);
+            let mut chunk = [0u8; 256];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls_stream.read(&mut chunk).await.expect("ws head read");
+                assert!(n > 0, "eof в WS-хендшейке");
+                head.extend_from_slice(&chunk[..n]);
+                assert!(head.len() <= 8192, "WS-заголовок раздут");
+            }
+            let head_text = String::from_utf8_lossy(&head).into_owned();
+            let key = head_text
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("sec-websocket-key:"))
+                .and_then(|line| {
+                    line.split_once(':')
+                        .map(|(_, value)| value.trim().to_owned())
+                })
+                .expect("sec-websocket-key");
+            let accept =
+                aeris_websocket::frame::compute_accept(key.as_bytes()).expect("accept key");
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            tls_stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("101 write");
+            // Text-кадр сервер→клиент (без маски): "ECHO".
+            tls_stream
+                .write_all(&[0x81, 0x04, b'E', b'C', b'H', b'O'])
+                .await
+                .expect("frame write");
+            tls_stream.flush().await.expect("frame flush");
+            // Держим соединение до EOF (клиентский close → EOF).
+            let mut sink = [0u8; 64];
+            while let Ok(n) = tls_stream.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Мок: TLS accept → HTTP-ответ с эхо-телом (ветка Http дeлегирования).
+    fn spawn_http_mock(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (stream, _peer) = listener.accept().await.expect("accept");
+            let mut tls_stream = acceptor.accept(stream).await.expect("tls accept");
+            let mut head: Vec<u8> = Vec::with_capacity(512);
+            let mut chunk = [0u8; 256];
+            let head_end = loop {
+                let n = tls_stream.read(&mut chunk).await.expect("http head read");
+                assert!(n > 0, "eof в HTTP-запросе");
+                head.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                assert!(head.len() <= 8192, "HTTP-заголовок раздут");
+            };
+            let head_text = String::from_utf8_lossy(&head[..head_end]).into_owned();
+            let body_len: usize = head_text
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                .and_then(|line| {
+                    line.split_once(':')
+                        .and_then(|(_, value)| value.trim().parse().ok())
+                })
+                .unwrap_or(0);
+            let mut body = head[head_end..].to_vec();
+            while body.len() < body_len {
+                let n = tls_stream.read(&mut chunk).await.expect("http body read");
+                assert!(n > 0, "eof в теле HTTP-запроса");
+                body.extend_from_slice(&chunk[..n]);
+            }
+            body.truncate(body_len);
+            let response_head =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            tls_stream
+                .write_all(response_head.as_bytes())
+                .await
+                .expect("resp head");
+            tls_stream.write_all(&body).await.expect("resp body");
+            tls_stream.flush().await.expect("resp flush");
+            let mut sink = [0u8; 64];
+            while let Ok(n) = tls_stream.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Мок: TLS accept → h2-серверный хендшейк (SETTINGS уходят сразу) →
+    /// держать соединение до сигнала. Strимы клиента НЕ обрабатываются
+    /// (ленивая фаза — ответа не ждём), но хендлы ПРИНИМАЮТСЯ И УДЕРЖИВАЮТСЯ:
+    /// дроп `RecvStream`/`SendResponse` деаллоцирует стрим в реестре h2 —
+    /// клиент получил бы RST вместо тихого Pending. Драйв через `accept()`
+    /// необходим: серверный preface+SETTINGS отправляются только при прогоне
+    /// полла соединения.
+    fn spawn_h2_mock(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        mut done_rx: oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let (stream, _peer) = listener.accept().await.expect("accept");
+            let tls_stream = acceptor.accept(stream).await.expect("tls accept");
+            let mut connection = h2::server::handshake(tls_stream)
+                .await
+                .expect("h2 handshake");
+            // Удерживаем принятые стримы до завершения мока.
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    res = connection.accept() => {
+                        match res {
+                            // `None` — соединение закрыто; `Err` — сбой
+                            // протокола/IO: оба случая — конец мока.
+                            None | Some(Err(_)) => break,
+                            Some(Ok(item)) => held.push(item),
+                        }
+                    }
+                    _ = &mut done_rx => break,
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn dial_transport_xhttp_and_ws_failure_branches() {
+        let certified = self_signed();
+        let transport = Transport::new(Settings::default()).expect("transport");
+        let sni = ServerName::try_from("localhost".to_owned()).expect("sni");
+        let tls = trust_only(&certified.cert);
+        let acceptor = || tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&certified)));
+
+        // XHTTP: TLS проходит, но транспорт на этом пути не обслуживается.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = spawn_tls_close_mock(listener, acceptor(), 1);
+        let err = dial_transport(
+            &transport,
+            "localhost",
+            addr.port(),
+            NodeNetwork::XHttp,
+            sni.clone(),
+            &tls,
+            TransportUpgrade {
+                ws: None,
+                http: None,
+                gun: None,
+                h2: None,
+                mkcp: None,
+            },
+        )
+        .await
+        .err()
+        .expect("xhttp unsupported");
+        assert!(
+            matches!(err, ConnectError::Unsupported("xhttp (dial path)")),
+            "{err:?}"
+        );
+        mock.await.expect("xhttp mock");
+
+        // WS: мок закрывает после TLS. (1) без ws-опций → Unsupported;
+        // (2) с опциями → EOF-отказ апгрейда.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = spawn_tls_close_mock(listener, acceptor(), 2);
+        let err = dial_transport(
+            &transport,
+            "localhost",
+            addr.port(),
+            NodeNetwork::Ws,
+            sni.clone(),
+            &tls,
+            TransportUpgrade {
+                ws: None,
+                http: None,
+                gun: None,
+                h2: None,
+                mkcp: None,
+            },
+        )
+        .await
+        .err()
+        .expect("ws no-opts fails");
+        assert!(
+            matches!(
+                err,
+                ConnectError::Unsupported("ws upgrade options (network=ws)")
+            ),
+            "{err:?}"
+        );
+        let err = dial_transport(
+            &transport,
+            "localhost",
+            addr.port(),
+            NodeNetwork::Ws,
+            sni,
+            &tls,
+            TransportUpgrade {
+                ws: Some(&upgrade_options("localhost".to_owned(), None)),
+                http: None,
+                gun: None,
+                h2: None,
+                mkcp: None,
+            },
+        )
+        .await
+        .err()
+        .expect("ws eof fails");
+        assert!(matches!(err, ConnectError::Websocket(_)), "{err:?}");
+        mock.await.expect("ws mock");
+    }
+
+    #[tokio::test]
+    async fn dial_transport_tcp_delegation_over_echo_mock() {
+        // Ветка Tls: дeлегирование read/write/flush/shutdown через
+        // `TransportStream` (эхо-мок подтверждает раунд-трип).
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let certified = self_signed();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = spawn_tls_echo_mock(
+            listener,
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&certified))),
+        );
+        let transport = Transport::new(Settings::default()).expect("transport");
+        let mut stream = dial_transport(
+            &transport,
+            "localhost",
+            addr.port(),
+            NodeNetwork::Tcp,
+            ServerName::try_from("localhost".to_owned()).expect("sni"),
+            &trust_only(&certified.cert),
+            TransportUpgrade {
+                ws: None,
+                http: None,
+                gun: None,
+                h2: None,
+                mkcp: None,
+            },
+        )
+        .await
+        .expect("tcp dial");
+        stream.write_all(b"HELLO").await.expect("write");
+        stream.flush().await.expect("flush");
+        // Ровно 5 байт эха: `read_exact` заполняет ВЕСЬ буфер — буфер
+        // обязан совпадать с длиной эхо-ответа мока (иначе дедлок
+        // ожидания недостающих байт).
+        let mut echoed = [0u8; 5];
+        stream.read_exact(&mut echoed).await.expect("read");
+        assert_eq!(&echoed, b"HELLO");
+        stream.shutdown().await.expect("shutdown");
+        mock.await.expect("echo mock");
+    }
+
+    #[tokio::test]
+    async fn dial_transport_ws_branch_over_local_mock() {
+        // Ветка Ws (успех): 101-апгрейд + дeлегирование Ws-ветки; серверный
+        // text-кадр "ECHO" возвращается сессии.
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let certified = self_signed();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = spawn_ws_mock(
+            listener,
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&certified))),
+        );
+        let transport = Transport::new(Settings::default()).expect("transport");
+        let mut stream = dial_transport(
+            &transport,
+            "localhost",
+            addr.port(),
+            NodeNetwork::Ws,
+            ServerName::try_from("localhost".to_owned()).expect("sni"),
+            &trust_only(&certified.cert),
+            TransportUpgrade {
+                ws: Some(&upgrade_options("localhost".to_owned(), None)),
+                http: None,
+                gun: None,
+                h2: None,
+                mkcp: None,
+            },
+        )
+        .await
+        .expect("ws dial");
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("ws read timeout")
+            .expect("ws read");
+        assert_eq!(&buf[..n], b"ECHO");
+        stream.write_all(b"PING").await.expect("ws write");
+        stream.flush().await.expect("ws flush");
+        stream.shutdown().await.expect("ws shutdown");
+        mock.await.expect("ws mock");
+    }
+
+    #[tokio::test]
+    async fn dial_transport_http_branch_over_local_mock() {
+        // Ветка Http: PlainHttpStream-обёртка + дeлегирование Http-ветки
+        // (первый Write = запрос, первый Read = тело ответа мока).
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let certified = self_signed();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = spawn_http_mock(
+            listener,
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&certified))),
+        );
+        let transport = Transport::new(Settings::default()).expect("transport");
+        let mut stream = dial_transport(
+            &transport,
+            "localhost",
+            addr.port(),
+            NodeNetwork::Http,
+            ServerName::try_from("localhost".to_owned()).expect("sni"),
+            &trust_only(&certified.cert),
+            TransportUpgrade {
+                ws: None,
+                http: Some(ResolvedHttpParams {
+                    method: "GET".to_owned(),
+                    host: "localhost".to_owned(),
+                    path: "/".to_owned(),
+                    user_agent: None,
+                    headers: vec![],
+                }),
+                gun: None,
+                h2: None,
+                mkcp: None,
+            },
+        )
+        .await
+        .expect("http dial");
+        stream.write_all(b"ECHO").await.expect("http write");
+        stream.flush().await.expect("http flush");
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("http read timeout")
+            .expect("http read");
+        assert_eq!(&buf[..n], b"ECHO");
+        stream.shutdown().await.expect("http shutdown");
+        mock.await.expect("http mock");
+    }
+
+    #[tokio::test]
+    async fn dial_transport_grpc_branch_over_h2_mock() {
+        // Ветка Grpc: GUN-хендшейк (h2 + POST-голова) completes against the
+        // h2-мок; дeлегирование Gun-ветки — write/flush/shutdown; ленивая фаза
+        // статуса: чтение таймаутится (мок не отвечает).
+        use tokio::io::AsyncWriteExt as _;
+        let certified = self_signed();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = oneshot::channel();
+        let mock = spawn_h2_mock(
+            listener,
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&certified))),
+            done_rx,
+        );
+        let transport = Transport::new(Settings::default()).expect("transport");
+        let mut stream = dial_transport(
+            &transport,
+            "localhost",
+            addr.port(),
+            NodeNetwork::Grpc,
+            ServerName::try_from("localhost".to_owned()).expect("sni"),
+            &trust_only(&certified.cert),
+            TransportUpgrade {
+                ws: None,
+                http: None,
+                gun: Some(gun_config_vless_vmess("localhost", 443, None, None)),
+                h2: None,
+                mkcp: None,
+            },
+        )
+        .await
+        .expect("grpc dial");
+        // Ленивая фаза: серверного ответа нет → чтение висит (Pending).
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = [0u8; 16];
+        let read = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await;
+        assert!(read.is_err(), "ленивая фаза не должна получить ответ мока");
+        stream.write_all(b"data").await.expect("gun write");
+        stream.flush().await.expect("gun flush");
+        stream.shutdown().await.expect("gun shutdown");
+        done_tx.send(()).expect("done signal");
+        mock.await.expect("h2 mock");
+    }
+
+    #[tokio::test]
+    async fn dial_transport_h2_branch_over_h2_mock() {
+        // Ветка H2: h2_connect (PUT-голова) completes; дeлегирование H2-ветки;
+        // ленивая фаза статуса — чтение таймаутится.
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let certified = self_signed();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = oneshot::channel();
+        let mock = spawn_h2_mock(
+            listener,
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&certified))),
+            done_rx,
+        );
+        let transport = Transport::new(Settings::default()).expect("transport");
+        let mut stream = dial_transport(
+            &transport,
+            "localhost",
+            addr.port(),
+            NodeNetwork::H2,
+            ServerName::try_from("localhost".to_owned()).expect("sni"),
+            &trust_only(&certified.cert),
+            TransportUpgrade {
+                ws: None,
+                http: None,
+                gun: None,
+                h2: Some(h2_config_vless_vmess(None)),
+                mkcp: None,
+            },
+        )
+        .await
+        .expect("h2 dial");
+        let mut buf = [0u8; 16];
+        let read = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await;
+        assert!(read.is_err(), "ленивая фаза не должна получить ответ мока");
+        stream.write_all(b"data").await.expect("h2 write");
+        stream.flush().await.expect("h2 flush");
+        stream.shutdown().await.expect("h2 shutdown");
+        done_tx.send(()).expect("done signal");
+        mock.await.expect("h2 mock");
     }
 }
