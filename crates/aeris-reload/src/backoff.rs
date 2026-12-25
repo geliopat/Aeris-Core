@@ -196,4 +196,16 @@ mod tests {
             Duration::from_nanos(3_000_000_000)
         );
     }
+
+    #[test]
+    fn decay_factor_clamps_up_to_min() {
+        // A decay factor (< 1) makes the raw duration fall below Min; the
+        // parity clamp raises it back to Min (the `dur < min` arm).
+        let backoff = Backoff::new(0.5, Duration::from_secs(1), Duration::from_secs(10));
+        assert_eq!(backoff.for_attempt(1.0), Duration::from_secs(1)); // 0.5s < Min
+        assert_eq!(backoff.for_attempt(2.0), Duration::from_secs(1)); // 0.25s < Min
+        // The clamp never exceeds Max either.
+        let backoff = Backoff::new(0.5, Duration::ZERO, Duration::ZERO);
+        assert_eq!(backoff.for_attempt(1.0), Duration::from_millis(100));
+    }
 }

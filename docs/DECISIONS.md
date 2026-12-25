@@ -241,6 +241,10 @@ Aeris. Утверждённый набор типов прокси-групп �
 - `aeris-routing`: `GroupKind::parse` отклоняет `smart`/`adaptive`
   как unsupported (fail-closed ошибка компиляции) — поведение уже
   соответствует решению;
+- `aeris-config`: `GROUP_TYPES` содержит только утверждённый набор;
+  прочие значения `proxy-groups[].type` (включая `smart`/`adaptive` и
+  удалённый `relay`) отклоняются fail-closed на границе конфигурации
+  (D-54 срез, 2026-12-25);
 - типы DNS-групп (включая `smart` в DNS-маршрутизации, ARCHITECTURE §4
   и CONFIGURATION §5) решением не затронуты — отдельная подсистема;
 - weights/least latency/least connections (ROUTE-03) решением не

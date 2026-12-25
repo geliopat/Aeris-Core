@@ -210,6 +210,9 @@ impl VisionUnpadder {
                     let take = usize::from(self.remaining_content).min(available);
                     out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
                     self.pos += take;
+                    // J (D-54 б3 с2): take <= remaining_content <= u16::MAX
+                    // (оба слагаемых не превышают разрядности u16), поэтому
+                    // `try_from` тотальна и ошибка недостижима.
                     self.remaining_content -= u16::try_from(take)
                         .map_err(|_| Error::protocol("vision: content overlong"))?;
                     if self.remaining_content == 0 {
@@ -220,6 +223,8 @@ impl VisionUnpadder {
                     if available > 0 {
                         let take = usize::from(self.remaining_padding).min(available);
                         self.pos += take;
+                        // J (D-54 б3 с2): та же тотальность — take <=
+                        // remaining_padding <= u16::MAX.
                         self.remaining_padding -= u16::try_from(take)
                             .map_err(|_| Error::protocol("vision: padding overlong"))?;
                     }
@@ -345,5 +350,32 @@ mod tests {
         unpadder.feed(&frame, &mut out).expect("feed");
         assert!(out.is_empty());
         assert!(unpadder.passthrough());
+    }
+
+    #[test]
+    fn direct_command_roundtrip() {
+        // D-54 б3 с2: Direct (0x02) — to_byte/from_byte и passthrough
+        // после блока (наравне с End).
+        assert_eq!(VisionCommand::Direct.to_byte(), 0x02);
+        assert_eq!(
+            VisionCommand::from_byte(0x02).unwrap(),
+            VisionCommand::Direct
+        );
+        let frame = frame_uplink(&UUID, true, VisionCommand::Direct, b"x", &[0u8; 2]).expect("f");
+        let mut out = Vec::new();
+        let mut unpadder = VisionUnpadder::new(UUID);
+        unpadder.feed(&frame, &mut out).expect("feed");
+        assert_eq!(out, b"x");
+        assert!(unpadder.passthrough());
+    }
+
+    #[test]
+    fn oversized_content_and_padding_rejected() {
+        // D-54 б3 с2: длины сверх u16 отклоняются до проверки общего
+        // размера кадра.
+        let content = vec![0u8; 65_536];
+        assert!(frame_uplink(&UUID, true, VisionCommand::End, &content, &[]).is_err());
+        let padding = vec![0u8; 65_536];
+        assert!(frame_uplink(&UUID, true, VisionCommand::End, b"x", &padding).is_err());
     }
 }

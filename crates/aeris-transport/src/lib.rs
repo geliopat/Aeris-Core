@@ -96,6 +96,10 @@ async fn cancelled(mut stop: watch::Receiver<bool>) {
         if *stop.borrow_and_update() {
             return;
         }
+        // Defensive channel-closed exit (J-class): the sender lives inside
+        // `Control`, which outlives every `run()` borrow, so the watch can
+        // never close while this future is polled. Kept so the future can
+        // only ever terminate, never panic on a closed channel.
         if stop.changed().await.is_err() {
             return;
         }
@@ -242,9 +246,17 @@ impl Transport {
         // Fail closed: a transport that stopped while the socket was being
         // established must not hand out a handle that can never do I/O. The
         // stream and its capacity permit are released on this path.
+        //
+        // J-class race-window double check: `run()` already cancels on the
+        // stop signal, so this fires only when shutdown lands between the
+        // connect completing and this check - a few-instruction window the
+        // biased-select cancelled branch wins whenever shutdown precedes
+        // completion, hence no deterministic test can target it.
         if self.stopped() {
             return Err(Error::Cancelled);
         }
+        // J-class defensive mapping: a freshly connected socket is valid, so
+        // `set_nodelay` cannot fail here.
         stream
             .set_nodelay(self.control.settings.tcp_nodelay)
             .map_err(|err| Error::Io(Operation::Connect, err.kind()))?;
@@ -274,13 +286,21 @@ impl Transport {
                     } else {
                         SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0u16))
                     };
+                    // J (D-54): обе `?`-ветки ниже защитные — bind
+                    // wildcard-адреса (UNSPECIFIED, порт 0) и UDP-connect
+                    // на валидный unicast OS-ошибок не отбрасывают;
+                    // ошибки прокидываются через io(), но детерминированно
+                    // недостижимы.
                     let socket = UdpSocket::bind(wildcard).await?;
                     socket.connect(address).await?;
                     Ok::<_, std::io::Error>(socket)
                 },
             )
+            // J (D-54): ветка ошибки io() — защитная (внутренние отказы
+            // bind/connect выше недостижимы).
             .await?;
-        // Fail closed, as in `connect_tcp`.
+        // Fail closed, as in `connect_tcp` (same J-class race-window double
+        // check; the biased-select cancelled branch is the primary path).
         if self.stopped() {
             return Err(Error::Cancelled);
         }
@@ -301,7 +321,8 @@ impl Transport {
                 UdpSocket::bind(address),
             )
             .await?;
-        // Fail closed, as in `connect_tcp`.
+        // Fail closed, as in `connect_tcp` (same J-class race-window double
+        // check; the biased-select cancelled branch is the primary path).
         if self.stopped() {
             return Err(Error::Cancelled);
         }
@@ -338,6 +359,8 @@ impl UdpStreamHandle {
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
         self.socket
             .local_addr()
+            // Defensive (J-class): the owned socket stays live for the
+            // handle's lifetime, so the address query cannot fail here.
             .map_err(|err| Error::Io(Operation::Address, err.kind()))
     }
 
@@ -345,6 +368,8 @@ impl UdpStreamHandle {
     pub fn peer_addr(&self) -> Result<SocketAddr, Error> {
         self.socket
             .peer_addr()
+            // Defensive (J-class): the owned socket stays live for the
+            // handle's lifetime, so the address query cannot fail here.
             .map_err(|err| Error::Io(Operation::Address, err.kind()))
     }
 }
@@ -359,12 +384,16 @@ impl TcpConnection {
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
         self.stream
             .local_addr()
+            // Defensive (J-class): the owned socket stays live for the
+            // handle's lifetime, so the address query cannot fail here.
             .map_err(|err| Error::Io(Operation::Address, err.kind()))
     }
 
     pub fn peer_addr(&self) -> Result<SocketAddr, Error> {
         self.stream
             .peer_addr()
+            // Defensive (J-class): the owned socket stays live for the
+            // handle's lifetime, so the address query cannot fail here.
             .map_err(|err| Error::Io(Operation::Address, err.kind()))
     }
 
@@ -439,6 +468,8 @@ impl TcpStreamHandle {
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
         self.stream
             .local_addr()
+            // Defensive (J-class): the owned socket stays live for the
+            // handle's lifetime, so the address query cannot fail here.
             .map_err(|err| Error::Io(Operation::Address, err.kind()))
     }
 
@@ -446,6 +477,8 @@ impl TcpStreamHandle {
     pub fn peer_addr(&self) -> Result<SocketAddr, Error> {
         self.stream
             .peer_addr()
+            // Defensive (J-class): the owned socket stays live for the
+            // handle's lifetime, so the address query cannot fail here.
             .map_err(|err| Error::Io(Operation::Address, err.kind()))
     }
 }
@@ -525,6 +558,8 @@ impl UdpConnection {
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
         self.socket
             .local_addr()
+            // Defensive (J-class): the owned socket stays live for the
+            // handle's lifetime, so the address query cannot fail here.
             .map_err(|err| Error::Io(Operation::Address, err.kind()))
     }
 
@@ -569,5 +604,109 @@ impl UdpConnection {
             socket: Arc::new(self.socket),
             _permit: self._permit,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Display contract for every error variant (D-54 batch 3 slice 1).
+    #[test]
+    fn error_display_covers_every_variant() {
+        assert_eq!(
+            Error::InvalidSettings.to_string(),
+            "invalid transport settings"
+        );
+        assert_eq!(Error::Cancelled.to_string(), "transport stopped");
+        assert_eq!(
+            Error::CapacityQueueFull.to_string(),
+            "transport socket wait queue is full"
+        );
+        assert_eq!(
+            Error::Timeout(Operation::Capacity).to_string(),
+            "transport Capacity timed out"
+        );
+        assert_eq!(
+            Error::Timeout(Operation::Receive).to_string(),
+            "transport Receive timed out"
+        );
+        assert_eq!(
+            Error::Io(Operation::Read, io::ErrorKind::UnexpectedEof).to_string(),
+            "transport Read failed: UnexpectedEof"
+        );
+        assert_eq!(
+            Error::Io(Operation::Send, io::ErrorKind::TimedOut).to_string(),
+            "transport Send failed: TimedOut"
+        );
+        assert_eq!(
+            Error::DatagramTooLarge.to_string(),
+            "datagram exceeds transport payload limit"
+        );
+        assert_eq!(
+            Error::ReceiveBufferTooSmall.to_string(),
+            "UDP receive buffer too small"
+        );
+    }
+
+    /// `reserve` fails closed with `Cancelled` when the capacity semaphore is
+    /// closed underneath it (the shutdown race the public API cannot target
+    /// deterministically - the biased-select cancelled branch wins there - so
+    /// the contract is pinned at the `Control` level with a hand-built
+    /// control plane).
+    #[tokio::test]
+    async fn reserve_reports_cancelled_when_capacity_is_closed() {
+        let capacity = Arc::new(Semaphore::new(1));
+        capacity.close();
+        let control = Control {
+            settings: Settings::default(),
+            capacity,
+            pending: Semaphore::new(1),
+            stop: watch::channel(false).0,
+        };
+        assert!(
+            matches!(control.reserve().await, Err(Error::Cancelled)),
+            "closed capacity must surface as Cancelled, not a hang"
+        );
+    }
+
+    /// Same fail-closed contract for the pending queue: capacity exhausted
+    /// (so the fast path declines) and the pending semaphore closed underneath.
+    #[tokio::test]
+    async fn reserve_reports_cancelled_when_pending_queue_is_closed() {
+        let capacity = Arc::new(Semaphore::new(1));
+        let _held = capacity.acquire().await.expect("hold the only permit");
+        let pending = Semaphore::new(1);
+        pending.close();
+        let control = Control {
+            settings: Settings::default(),
+            // Clone, not move: `_held` borrows the binding until drop.
+            capacity: Arc::clone(&capacity),
+            pending,
+            stop: watch::channel(false).0,
+        };
+        assert!(
+            matches!(control.reserve().await, Err(Error::Cancelled)),
+            "closed pending queue must surface as Cancelled, not a hang"
+        );
+    }
+
+    /// The waiting path converts pending exhaustion into `CapacityQueueFull`
+    /// while the capacity wait stays bounded by `capacity_timeout`.
+    #[tokio::test]
+    async fn reserve_reports_queue_full_when_pending_is_exhausted() {
+        let capacity = Arc::new(Semaphore::new(1));
+        let _held = capacity.acquire().await.expect("hold the only permit");
+        let control = Control {
+            settings: Settings::default(),
+            // Clone, not move: `_held` borrows the binding until drop.
+            capacity: Arc::clone(&capacity),
+            pending: Semaphore::new(0),
+            stop: watch::channel(false).0,
+        };
+        assert!(matches!(
+            control.reserve().await,
+            Err(Error::CapacityQueueFull)
+        ));
     }
 }

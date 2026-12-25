@@ -288,15 +288,19 @@ impl Obfuscator {
         msg[..4].copy_from_slice(&h.to_le_bytes());
 
         if self.hpk.is_some() {
-            // Nonce = first 12 wire bytes. With prefix >= 12 (parse-time
-            // invariant when HPK is set) that is exactly the prefix;
-            // shorter prefixes fall back to the message head.
+            // Nonce source: the class prefix carries the first wire
+            // bytes. With prefix >= 12 (parse-time invariant when HPK
+            // is set) that is exactly wire[0..12]. Shorter prefixes
+            // cannot source the remainder from the wire — wire[prefix..12]
+            // carries keystream-encrypted bytes, so any message-derived
+            // copy would be circular (the TX nonce must exist before the
+            // keystream it depends on). The remainder is therefore
+            // zero-padded, mirrored by deobfuscate_in. (D-54 б3
+            // consistency fix; direct construction only — parse rejects
+            // S < 12 together with HPK.)
             let mut nonce = [0u8; 12];
             let head = class.prefix.min(12);
             nonce[..head].copy_from_slice(&prefix[..head]);
-            if class.prefix < 12 && msg.len() >= 12 {
-                nonce[class.prefix..12].copy_from_slice(&msg[class.prefix..12]);
-            }
 
             let n = msg.len();
             match self.align {
@@ -392,8 +396,14 @@ impl Obfuscator {
                 if wire.len() < 12 {
                     continue;
                 }
+                // Nonce source mirrors obfuscate_out: the class prefix
+                // carries the wire bytes; short prefixes zero-pad the
+                // remainder (a message-derived copy would be circular —
+                // wire[prefix..12] is keystream-encrypted). For
+                // prefix >= 12 this is exactly wire[0..12] as before.
                 let mut nonce = [0u8; 12];
-                nonce.copy_from_slice(&wire[..12]);
+                let head = class.prefix.min(12);
+                nonce[..head].copy_from_slice(&wire[..head]);
                 // typeHash = keystream over 4 zero bytes; recovered type
                 // = wire type ^ typeHash (reference receive.go:150-165).
                 let mut type_hash = [0u8; 4];
@@ -446,7 +456,17 @@ impl Obfuscator {
 
             let mut msg = match typ {
                 TYPE_TRANSPORT => wire[class.prefix..].to_vec(),
-                _ => wire[class.prefix..class.prefix + class.size].to_vec(),
+                _ => {
+                    // Handshake classes carry a fixed size: a type match
+                    // that is truncated below the class size is a size
+                    // mismatch -> dropped silently (module contract,
+                    // reference receive.go:248); slicing it anyway would
+                    // panic on untrusted wire input (D-54 б3 fix).
+                    if wire.len() < class.prefix + class.size {
+                        continue;
+                    }
+                    wire[class.prefix..class.prefix + class.size].to_vec()
+                }
             };
             // Wire type bytes carry the HPK-encrypted value; boringtun
             // expects the canonical type — restore it (lossless: RX only
@@ -681,5 +701,233 @@ mod tests {
         let back = obf.deobfuscate_in(&mut wire.clone()).expect("deobfuscate");
         assert_eq!(&back[4..], &orig[4..]);
         assert_eq!(&back[..4], &TYPE_INITIATION.to_le_bytes());
+    }
+
+    #[test]
+    fn hpk_active_reports_key_presence() {
+        let plain = Obfuscator::new(params(), None);
+        assert!(!plain.hpk_active());
+        let protected = Obfuscator::new(params(), Some(hpk()));
+        assert!(protected.hpk_active());
+    }
+
+    #[test]
+    fn junk_packets_zero_jc_is_empty() {
+        let mut p = params();
+        p.jc = 0;
+        let obf = Obfuscator::new(p, None);
+        assert!(obf.junk_packets().is_empty());
+    }
+
+    #[test]
+    fn chain_hex_digits_uppercase_and_odd_length() {
+        // Digit and uppercase arms of hex_decode (the lowercase arm is
+        // covered by the deadbeef fixture above).
+        let ok: Vec<String> = vec!["I1 = <b 0x0ABCDEF0>".to_string(), "S1 = 12".to_string()];
+        let p = crate::parse_amneziawg_params(&ok).expect("parse");
+        let obf = Obfuscator::new(p, None);
+        let packs = obf.chain_packets().expect("emit");
+        assert_eq!(packs[0], vec![0x0a, 0xbc, 0xde, 0xf0]);
+
+        // Odd hex length is fail-closed (no implicit truncation).
+        let odd: Vec<String> = vec!["I1 = <b 0xabc>".to_string(), "S1 = 12".to_string()];
+        let p = crate::parse_amneziawg_params(&odd).expect("parse");
+        let obf = Obfuscator::new(p, None);
+        let err = obf
+            .chain_packets()
+            .expect_err("odd-length hex must fail closed");
+        assert!(matches!(err, WireGuardConfigError::BadChainHex { .. }));
+    }
+
+    #[test]
+    fn chain_random_chars_are_letters() {
+        let lines: Vec<String> = vec!["I1 = <rc 7>".to_string(), "S1 = 12".to_string()];
+        let p = crate::parse_amneziawg_params(&lines).expect("parse");
+        let obf = Obfuscator::new(p, None);
+        let packs = obf.chain_packets().expect("emit");
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].len(), 7);
+        assert!(packs[0].iter().all(|b| b.is_ascii_alphabetic()));
+    }
+
+    #[test]
+    fn chain_data_segments_collapse_and_empty_buf_skipped() {
+        // Empty-source semantics (reference send.go:139-147 emits chains
+        // with ObfuscatedLen(0)): `d`/`ds` contribute zero bytes; a
+        // chain whose buffer stays empty is not emitted at all.
+        let lines: Vec<String> = vec![
+            "I1 = <d><ds>".to_string(),
+            "I2 = <b 0xaa><d><ds>".to_string(),
+            "S1 = 12".to_string(),
+        ];
+        let p = crate::parse_amneziawg_params(&lines).expect("parse");
+        let obf = Obfuscator::new(p, None);
+        let packs = obf.chain_packets().expect("emit");
+        assert_eq!(packs.len(), 1, "empty-buffer chain must not emit");
+        assert_eq!(packs[0], vec![0xaa]);
+    }
+
+    #[test]
+    fn obfuscate_out_rejects_packet_below_type_field() {
+        let obf = Obfuscator::new(params(), None);
+        let err = obf
+            .obfuscate_out(&[1, 2, 3])
+            .expect_err("len < 4 must fail closed");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::BadWirePacket { len: 3 }
+        ));
+    }
+
+    #[test]
+    fn h_values_substitute_response_and_cookie_types() {
+        // H-substitution arms for the response (h2) and cookie-reply
+        // (h3) classes; initiation/transport are covered elsewhere.
+        let mut p = params();
+        p.h2 = 0x1122_3344;
+        p.h3 = 0x5566_7788;
+        let (s2, s3) = (p.s2 as usize, p.s3 as usize);
+        let obf = Obfuscator::new(p, None);
+
+        let mut resp = vec![0u8; SIZE_RESPONSE];
+        resp[..4].copy_from_slice(&TYPE_RESPONSE.to_le_bytes());
+        let batch = obf.obfuscate_out(&resp).expect("obfuscate response");
+        let wire = batch.last().unwrap();
+        assert_eq!(&wire[s2..s2 + 4], &0x1122_3344u32.to_le_bytes());
+
+        let mut cookie = vec![0u8; SIZE_COOKIE_REPLY];
+        cookie[..4].copy_from_slice(&TYPE_COOKIE_REPLY.to_le_bytes());
+        let batch = obf.obfuscate_out(&cookie).expect("obfuscate cookie");
+        let wire = batch.last().unwrap();
+        assert_eq!(&wire[s3..s3 + 4], &0x5566_7788u32.to_le_bytes());
+    }
+
+    #[test]
+    fn hpk_short_prefix_nonce_fallback_roundtrips() {
+        // Parse rejects S < 12 together with HPK, but Obfuscator::new
+        // accepts params directly. For short prefixes both sides must
+        // zero-pad the nonce remainder (a message-derived nonce would
+        // be circular: wire[prefix..12] carries encrypted bytes);
+        // otherwise the two sides derive different keystreams and the
+        // roundtrip breaks (D-54 б3 consistency fix).
+        let mut p = params();
+        p.s1 = 4;
+        p.jc = 0;
+        let obf = Obfuscator::new(p, Some(hpk()));
+        let orig = fake_initiation(); // 148 B >= 12
+        let batch = obf.obfuscate_out(&orig).expect("obfuscate");
+        let wire = batch.last().unwrap().clone();
+        assert_eq!(wire.len(), 4 + SIZE_INITIATION);
+        let mut w = wire;
+        let back = obf.deobfuscate_in(&mut w).expect("deobfuscate");
+        assert_eq!(back, orig, "fallback nonce must align TX with RX");
+    }
+
+    #[test]
+    fn hpk_rx_packet_below_nonce_window_dropped() {
+        // Bypassing parse (tiny prefixes): the packet passes the
+        // per-class size gate but stays below the 12-byte nonce window
+        // -> every class drops it; result None, no panic.
+        let mut p = params();
+        p.s1 = 4;
+        p.s2 = 4;
+        p.s3 = 4;
+        p.s4 = 4;
+        p.jc = 0;
+        let obf = Obfuscator::new(p, Some(hpk()));
+        let mut wire = vec![0xEEu8; 10]; // >= prefix + 4 = 8, < 12
+        assert!(obf.deobfuscate_in(&mut wire).is_none());
+    }
+
+    /// Build a wire packet that deobfuscate_in accepts by type under
+    /// HPK: a fixed prefix (nonce source) followed by the canonical
+    /// type bytes XORed with the ChaCha20 type hash over that prefix
+    /// (exactly the TX-side transformation of the type field).
+    fn hpk_typed_wire(obf: &Obfuscator, typ: u32) -> Vec<u8> {
+        let prefix = [0x5au8; 12];
+        let mut type_hash = [0u8; 4];
+        obf.keystream(&prefix, &mut type_hash);
+        let mut wire = prefix.to_vec();
+        let mut type_bytes = typ.to_le_bytes();
+        for (b, h) in type_bytes.iter_mut().zip(type_hash) {
+            *b ^= h;
+        }
+        wire.extend_from_slice(&type_bytes);
+        wire
+    }
+
+    #[test]
+    fn hpk_transport_minimal_header_roundtrips() {
+        // Boundary: a transport packet carrying exactly the type field.
+        // RX type detection succeeds but hdr_end == prefix + 4, so the
+        // header-XOR guard takes its else path (nothing to decrypt) and
+        // the packet passes through with the canonical type restored.
+        let obf = Obfuscator::new(params(), Some(hpk()));
+        let mut wire = hpk_typed_wire(&obf, TYPE_TRANSPORT);
+        assert_eq!(wire.len(), 16);
+        let back = obf
+            .deobfuscate_in(&mut wire)
+            .expect("minimal transport header must pass");
+        assert_eq!(back, TYPE_TRANSPORT.to_le_bytes());
+    }
+
+    #[test]
+    fn hpk_truncated_handshake_dropped_symmetric() {
+        // Regression (D-54 б3): type detection succeeds but the packet
+        // is truncated below the fixed handshake size. Contract: silent
+        // drop (reference receive.go:248) — previously this sliced out
+        // of bounds and panicked on untrusted input. The RX body guard
+        // takes its else path (body_end == prefix + 4).
+        let obf = Obfuscator::new(params(), Some(hpk()));
+        let mut wire = hpk_typed_wire(&obf, TYPE_INITIATION);
+        assert_eq!(wire.len(), 16);
+        assert!(
+            obf.deobfuscate_in(&mut wire).is_none(),
+            "truncated handshake must drop silently"
+        );
+    }
+
+    #[test]
+    fn hpk_reference_compat_minimal_packet_dropped() {
+        // TX side: ReferenceCompat with a 4-byte message takes the
+        // n <= 4 else path (head4 only). RX side: the truncated match
+        // drops silently; the ReferenceCompat body guard takes its else
+        // path (body_end == prefix + 4).
+        let obf = Obfuscator::new(params(), Some(hpk())).with_align(HpkAlign::ReferenceCompat);
+        let mut short = Vec::new();
+        short.extend_from_slice(&TYPE_INITIATION.to_le_bytes());
+        let batch = obf.obfuscate_out(&short).expect("tx minimal");
+        let wire = batch.last().unwrap().clone();
+        assert_eq!(wire.len(), 12 + 4, "head4-only obfuscation, no trailer");
+        let mut w = wire;
+        assert!(obf.deobfuscate_in(&mut w).is_none());
+    }
+
+    #[test]
+    fn random_trailers_capped_at_udp_window() {
+        // wire.len() >= DEFAULT_UDP_WINDOW leaves cap == 0: no trailer
+        // is appended (the saturating_sub guard's else path).
+        let mut p = params();
+        p.random_trailers = true;
+        p.s1 = DEFAULT_UDP_WINDOW as u32; // 500 + 148 >= 500 window
+        p.jc = 0;
+        let obf = Obfuscator::new(p, None);
+        let batch = obf.obfuscate_out(&fake_initiation()).expect("obfuscate");
+        let wire = batch.last().unwrap();
+        assert_eq!(
+            wire.len(),
+            DEFAULT_UDP_WINDOW + SIZE_INITIATION,
+            "no trailer when the window cap is exhausted"
+        );
+    }
+
+    #[test]
+    fn packet_shorter_than_class_prefix_dropped() {
+        // D-54 б3: untrusted input below the first class window
+        // (prefix + 4 type bytes) is skipped by the length guard and
+        // yields no plaintext (fail-closed).
+        let obf = Obfuscator::new(params(), None);
+        let mut wire = [0u8; 2];
+        assert!(obf.deobfuscate_in(&mut wire).is_none());
     }
 }

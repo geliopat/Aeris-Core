@@ -52,3 +52,6 @@ pub use proto::{
 };
 pub use regex::{Regex, RegexError};
 pub use zstd::{DecodedFrame, FRAME_MAGIC, ZstdError, decode_frame};
+
+#[cfg(test)]
+pub(crate) use mmdb::test_builders;

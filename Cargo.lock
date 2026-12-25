@@ -102,6 +102,7 @@ dependencies = [
  "hyper-util",
  "quinn",
  "quinn-proto",
+ "rcgen",
  "rustls",
  "thiserror",
  "tokio",
@@ -344,7 +345,6 @@ dependencies = [
  "base64 0.22.1",
  "boringtun",
  "chacha20 0.9.1",
- "ip_network",
  "rand 0.8.8",
  "thiserror",
 ]

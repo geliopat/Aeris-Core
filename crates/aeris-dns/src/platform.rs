@@ -349,4 +349,41 @@ mod tests {
         assert!(unsafe { read_pwstr(std::ptr::null()) }.is_empty());
         assert!(unsafe { read_pstr(std::ptr::null()) }.is_empty());
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn sockaddr_to_ip_synthetic_families() {
+        // D-54: synthetic sockaddrs pin the family/length arms that the
+        // live adapter buffer may never produce on a given machine.
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+        // sockaddr_in: family(2) + port(2) + addr(4) + zero(8) = 16 bytes.
+        let mut sin = [0u8; 16];
+        sin[0..2].copy_from_slice(&AF_INET.to_ne_bytes());
+        sin[4..8].copy_from_slice(&[198, 51, 100, 1]); // TEST-NET-2
+        let ip = unsafe { sockaddr_to_ip(sin.as_ptr().cast(), 16, AF_INET, AF_INET6) };
+        assert_eq!(ip, Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+        // Truncated sockaddr_in (len < 16) → None.
+        assert!(unsafe { sockaddr_to_ip(sin.as_ptr().cast(), 8, AF_INET, AF_INET6) }.is_none());
+        // sockaddr_in6: family(2) + port(2) + flow(4) + addr(16) + scope(4).
+        let mut sin6 = [0u8; 28];
+        sin6[0..2].copy_from_slice(&AF_INET6.to_ne_bytes());
+        sin6[8..24].copy_from_slice(&{
+            let mut a = [0u8; 16];
+            a[0..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]); // 2001:db8::
+            a
+        });
+        let ip6 = unsafe { sockaddr_to_ip(sin6.as_ptr().cast(), 28, AF_INET, AF_INET6) };
+        assert_eq!(ip6, Some("2001:db8::".parse::<IpAddr>().unwrap()));
+        // Truncated sockaddr_in6 (len < 28) → None.
+        assert!(unsafe { sockaddr_to_ip(sin6.as_ptr().cast(), 16, AF_INET, AF_INET6) }.is_none());
+        // Zone-qualified (scope != 0) → skipped (documented deviation).
+        sin6[24..28].copy_from_slice(&7u32.to_ne_bytes());
+        assert!(unsafe { sockaddr_to_ip(sin6.as_ptr().cast(), 28, AF_INET, AF_INET6) }.is_none());
+        // Unknown family → None.
+        let mut unknown = [0u8; 28];
+        unknown[0..2].copy_from_slice(&99u16.to_ne_bytes());
+        assert!(
+            unsafe { sockaddr_to_ip(unknown.as_ptr().cast(), 28, AF_INET, AF_INET6) }.is_none()
+        );
+    }
 }

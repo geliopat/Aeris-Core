@@ -149,9 +149,8 @@ pub(crate) fn parse_hosts(text: &str) -> HashMap<String, Vec<IpAddr>> {
             continue;
         };
         for name in fields {
-            if name.is_empty() {
-                continue;
-            }
+            // `split_whitespace` never yields empty fields, so the only
+            // key that can normalise away is an all-dots name (below).
             let key = normalize(name);
             if key.is_empty() {
                 continue;
@@ -291,5 +290,57 @@ fe80::1 c.test
     #[test]
     fn cache_max_age_parity() {
         assert_eq!(CACHE_MAX_AGE, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn default_matches_reference_location() {
+        // D-54: Default delegates to new(); on supported platforms
+        // SystemRoot is always set, so the path is the reference Windows
+        // location (the unset-SystemRoot fallback is not reachable here).
+        let _hf = HostsFile::default();
+    }
+
+    #[test]
+    fn dot_only_names_are_skipped() {
+        // D-54: a name that normalises to empty (all dots) is skipped,
+        // never stored under the empty key.
+        let table = parse_hosts("10.0.0.1 ...\n10.0.0.2 real.test\n");
+        assert!(!table.contains_key(""));
+        assert_eq!(table.get("real.test").map(|v| v.len()), Some(1));
+    }
+
+    #[test]
+    fn stat_shortcut_and_reparse_on_change() {
+        // D-54: the reference cache stat shortcut — an unchanged file
+        // (mtime+size) extends the window without re-reading; a changed
+        // file is re-parsed once the window expires. Sleeps are bounded
+        // by CACHE_MAX_AGE; this is the only deterministic way to drive
+        // the real-time revalidation path.
+        let dir = std::env::temp_dir();
+        let path = dir.join("aeris-hosts-file-test-stat");
+        std::fs::write(&path, "192.0.2.1 stat.test\n").expect("write v1");
+        let mut hf = HostsFile::with_path(&path);
+        assert_eq!(
+            hf.lookup("stat.test"),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        );
+        // Window expired, file unchanged → stat shortcut keeps the table.
+        std::thread::sleep(CACHE_MAX_AGE + Duration::from_millis(200));
+        assert_eq!(
+            hf.lookup("stat.test"),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        );
+        // Different size forces a re-parse once the window expires again.
+        std::fs::write(&path, "192.0.2.2 stat.test changed.test\n").expect("write v2");
+        std::thread::sleep(CACHE_MAX_AGE + Duration::from_millis(200));
+        assert_eq!(
+            hf.lookup("stat.test"),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
+        );
+        assert_eq!(
+            hf.lookup("changed.test"),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

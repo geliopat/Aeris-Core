@@ -272,6 +272,9 @@ fn effective_tld_plus_one_inner<'d>(table: Option<&PslTable>, domain: &'d str) -
         return None;
     }
     let i = domain.len() - suffix_len - 1;
+    // J (defensive, unreachable): `suffix_start_inner` only ever returns
+    // a label start (the byte before it is '.') or 0 / the domain length
+    // (caught by the length check above), mirroring list.go's guard.
     if domain.as_bytes()[i] != b'.' {
         return None;
     }
@@ -533,5 +536,44 @@ mod tests {
         // An IP literal passed directly degrades to the prevailing star
         // (the reference key derivation pins IP literals before here).
         assert_eq!(effective_tld_plus_one("1.2.3.4"), Some("3.4"));
+    }
+
+    #[test]
+    fn rule_error_display_and_no_table_degradation() {
+        // Defensive error type: the committed asset never trips it, but the
+        // message must stay stable for diagnostics.
+        let err = PslRuleError {
+            line: 3,
+            rule: "NOT-CANONICAL".to_owned(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "PSL rule line 3: not canonical ASCII: \"NOT-CANONICAL\""
+        );
+        let _: &dyn std::error::Error = &err;
+
+        // A non-parseable pinned asset degrades every lookup to the
+        // prevailing `*` rule instead of panicking (the `None` table path).
+        assert_eq!(
+            suffix_start_inner(None, "a.b.co.uk"),
+            rightmost_label_start("a.b.co.uk")
+        );
+        assert_eq!(
+            suffix_start_inner(None, "nodots"),
+            rightmost_label_start("nodots")
+        );
+        assert_eq!(
+            effective_tld_plus_one_inner(None, "a.b.co.uk"),
+            // Prevailing `*`: the suffix is only the rightmost label, so
+            // eTLD+1 is `co.uk`, not `b.co.uk`.
+            Some("co.uk")
+        );
+
+        // Exception rule covering the whole domain: the suffix ends up at
+        // the domain end, so the boundary check (no dot before the suffix)
+        // rejects it — reference `EffectiveTLDPlusOne` error parity.
+        let t = table_of("!ck");
+        assert_eq!(etld(&t, "ck"), None);
+        assert_eq!(ps(&t, "ck"), "ck");
     }
 }

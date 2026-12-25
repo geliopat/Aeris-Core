@@ -407,6 +407,8 @@ fn static_path_of(key: &str) -> &'static str {
         "max-stream-receive-window" => "proxies[].max-stream-receive-window",
         "initial-connection-receive-window" => "proxies[].initial-connection-receive-window",
         "max-connection-receive-window" => "proxies[].max-connection-receive-window",
+        // J (D-54 б4): фолбэк недостижим — вызовы идут только с ключей
+        // фиксированных списков выше (строковые/целые гейты).
         _ => "proxies[]",
     }
 }
@@ -822,5 +824,229 @@ mod tests {
             hysteria2_target_addr(&empty),
             Err(ConnectError::InvalidTarget)
         ));
+    }
+
+    // --- D-54 б4: опции, ветки типов хелперов, пути connect ---------------
+
+    /// TLS-конфиг с пустым хранилищем доверия: в этих тестах QUIC-хендшейк
+    /// не выполняется (отказ до handshake) — важен только тип.
+    fn empty_trust_tls() -> Arc<ClientConfig> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("provider versions")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        )
+    }
+
+    #[test]
+    fn connect_options_matrix() {
+        // Минимальный спек: SNI-фолбэк = server (ветка замыкания); obfs none;
+        // без таймаут-оверрайда → crate-дефолт 10s.
+        let spec = Hysteria2NodeSpec::from_proxy_json(&hy2_json(json!({})), target()).expect("ok");
+        let opts = spec.connect_options();
+        assert_eq!(opts.server_name, "node.example");
+        assert_eq!(opts.obfs, ObfsConfig::None);
+        assert_eq!(opts.handshake_timeout, Duration::from_secs(10));
+        // Полный спек: sni → SNI; salamander obfs; таймаут-оверрайд.
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({
+                "sni": "cdn.example",
+                "obfs": "salamander",
+                "obfs-password": "obfs-psk",
+                "handshake-timeout": 5
+            })),
+            target(),
+        )
+        .expect("ok");
+        let opts = spec.connect_options();
+        assert_eq!(opts.server_name, "cdn.example");
+        assert_eq!(
+            opts.obfs,
+            ObfsConfig::Salamander {
+                password: "obfs-psk".to_owned()
+            }
+        );
+        assert_eq!(opts.handshake_timeout, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn helper_type_error_arms() {
+        // nonneg_int: gecko-размеры не-числом.
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({
+                "obfs": "gecko", "obfs-password": "p", "obfs-min-packet-size": "x"
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("proxies[].obfs-min-packet-size")
+        ));
+        // positive_seconds: не-число и float (as_i64 → None).
+        for bad in [
+            json!({ "handshake-timeout": "x" }),
+            json!({ "handshake-timeout": 1.5 }),
+        ] {
+            let err =
+                Hysteria2NodeSpec::from_proxy_json(&hy2_json(bad.clone()), target()).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConnectError::InvalidField("proxies[].handshake-timeout")
+                ),
+                "{bad}"
+            );
+        }
+        // parse_obfs: не-строковый тип обфускации.
+        let err = Hysteria2NodeSpec::from_proxy_json(&hy2_json(json!({ "obfs": 5 })), target())
+            .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField("proxies[].obfs")));
+    }
+
+    #[test]
+    fn static_path_wrong_type_matrix() {
+        // Строковые гейты: не-строковое значение → InvalidField(стат-путь).
+        for (field, path) in [
+            ("up", "proxies[].up"),
+            ("down", "proxies[].down"),
+            ("ports", "proxies[].ports"),
+            ("hop-interval", "proxies[].hop-interval"),
+            ("bbr-profile", "proxies[].bbr-profile"),
+        ] {
+            let err = Hysteria2NodeSpec::from_proxy_json(&hy2_json(json!({ field: 5 })), target())
+                .unwrap_err();
+            assert!(
+                matches!(err, ConnectError::InvalidField(p) if p == path),
+                "{field}: {err:?}"
+            );
+        }
+        // Целые гейты: не-числовое значение → InvalidField(стат-путь).
+        for (field, path) in [
+            ("cwnd", "proxies[].cwnd"),
+            ("udp-mtu", "proxies[].udp-mtu"),
+            (
+                "initial-stream-receive-window",
+                "proxies[].initial-stream-receive-window",
+            ),
+            (
+                "max-stream-receive-window",
+                "proxies[].max-stream-receive-window",
+            ),
+            (
+                "initial-connection-receive-window",
+                "proxies[].initial-connection-receive-window",
+            ),
+            (
+                "max-connection-receive-window",
+                "proxies[].max-connection-receive-window",
+            ),
+        ] {
+            let err =
+                Hysteria2NodeSpec::from_proxy_json(&hy2_json(json!({ field: "x" })), target())
+                    .unwrap_err();
+            assert!(
+                matches!(err, ConnectError::InvalidField(p) if p == path),
+                "{field}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_hysteria2_resolve_failure_fails_closed() {
+        let mut spec =
+            Hysteria2NodeSpec::from_proxy_json(&hy2_json(json!({})), target()).expect("ok");
+        spec.server = "inv@lid host".to_owned();
+        let err = connect_hysteria2(&spec, empty_trust_tls())
+            .await
+            .expect_err("resolve fails");
+        assert!(matches!(err, ConnectError::Resolve(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn connect_hysteria2_invalid_obfs_authoritative() {
+        // Парсер проверяет лишь непустоту PSK; crate-конструкция ObfsSocket
+        // валидирует >= 4 байта / gecko-размеры → InvalidConfig (≠ Io) →
+        // авторитетная ветка connect_hysteria2 (возврат без ретрая адресов).
+        // Детерминированно и быстро: валидация до QUIC-handshake.
+        let mut spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "obfs": "salamander", "obfs-password": "abc" })),
+            target(),
+        )
+        .expect("ok");
+        spec.server = "127.0.0.1".to_owned();
+        let err = connect_hysteria2(&spec, empty_trust_tls())
+            .await
+            .expect_err("short psk fails");
+        assert!(
+            matches!(err, ConnectError::Hysteria2(ref e) if e.kind() == ErrorKind::InvalidConfig),
+            "{err:?}"
+        );
+        // Gecko: min > max.
+        let mut spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({
+                "obfs": "gecko", "obfs-password": "abcd",
+                "obfs-min-packet-size": 100, "obfs-max-packet-size": 50
+            })),
+            target(),
+        )
+        .expect("ok");
+        spec.server = "127.0.0.1".to_owned();
+        let err = connect_hysteria2(&spec, empty_trust_tls())
+            .await
+            .expect_err("inverted gecko sizes fail");
+        assert!(
+            matches!(err, ConnectError::Hysteria2(ref e) if e.kind() == ErrorKind::InvalidConfig),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_hysteria2_io_error_exhausts_addresses() {
+        // Blackhole-адрес (сокет-ловушка держит порт: датаграммы поглощаются
+        // ОС, без ICMP) + handshake-timeout 1s → таймаут quinn → Io →
+        // ретрай-луп исчерпан → Err(last_err).
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("sink bind");
+        let port = sink.local_addr().expect("sink addr").port();
+        let mut spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "handshake-timeout": 1 })),
+            target(),
+        )
+        .expect("ok");
+        spec.server = "127.0.0.1".to_owned();
+        spec.port = port;
+        let res = tokio::time::timeout(
+            Duration::from_secs(8),
+            connect_hysteria2(&spec, empty_trust_tls()),
+        )
+        .await
+        .expect("connect completes within guard");
+        let err = res.expect_err("blackhole fails");
+        assert!(
+            matches!(err, ConnectError::Hysteria2(ref e) if e.kind() == ErrorKind::Io),
+            "{err:?}"
+        );
+        // Ловушка держится до конца теста.
+        drop(sink);
+    }
+
+    #[tokio::test]
+    async fn connect_hysteria2_tcp_resolve_failure_propagates() {
+        // TCP-обёртка делегирует `connect_hysteria2` (отказ до QUIC-I/O):
+        // ошибка резолва проходит через `?`-ветку обёртки. (Успешный
+        // `dial_tcp`-путь требует ответившего сервера — стенд.)
+        let mut spec =
+            Hysteria2NodeSpec::from_proxy_json(&hy2_json(json!({})), target()).expect("ok");
+        spec.server = "inv@lid host".to_owned();
+        let res = connect_hysteria2_tcp(&spec, empty_trust_tls()).await;
+        // Ok-тип без Debug → `expect_err` неприменим; явный разбор.
+        let err = match res {
+            Err(e) => e,
+            Ok(_) => panic!("resolve fails"),
+        };
+        assert!(matches!(err, ConnectError::Resolve(_)), "{err:?}");
     }
 }

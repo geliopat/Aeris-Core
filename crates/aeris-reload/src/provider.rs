@@ -796,6 +796,10 @@ fn http_config(
 /// `yaml.Marshal(ProxySchema{Proxies})` — Aeris spelling: JSON with the
 /// same shape; documented divergence).
 fn serialize_inline_payload(payload: &[Value]) -> Result<Vec<u8>, ProviderError> {
+    // Defensive error arm (J-class, D-54): `serde_json::to_vec` over a
+    // `Value` tree cannot fail — values only originate from `json!`/parsing,
+    // so no non-serializable state (e.g. NaN) can reach the writer. The
+    // error class stays for API completeness (parity error shape).
     serde_json::to_vec(&serde_json::json!({ "proxies": payload }))
         .map_err(|error| ProviderError::InlinePayload(error.to_string()))
 }
@@ -1257,5 +1261,296 @@ mod tests {
             header_of(&recorded, "subscription-userinfo").as_deref(),
             Some("upload=1")
         );
+    }
+
+    // ------------------------------------------------------------------
+    // D-54 deep coverage: handle accessors/Debug, lifecycle arms,
+    // fail-closed path validation, HTTP wiring.
+    // ------------------------------------------------------------------
+
+    /// Layout WITHOUT the unsafe-path gate (parity default: home-only).
+    fn strict_layout(root: &str) -> PathLayout {
+        PathLayout::new(root)
+    }
+
+    #[test]
+    fn rule_handle_debug_and_set_accessors() {
+        let layout = test_layout(r"C:\aeris-test-home");
+        // Set kind (file vehicle): Debug + fetcher-backed accessors.
+        let mapping = json!({
+            "type": "file", "behavior": "domain", "path": r"rules\x.yaml",
+        });
+        let handle =
+            parse_rule_provider("rp", &mapping, &layout, &HttpWiring::defaults(), None, None)
+                .unwrap();
+        assert_eq!(handle.name(), "rp");
+        // Parity inlinePayload: None for fetcher-backed providers.
+        assert!(handle.inline_payload().is_none());
+        // Parity UpdatedAt: UNIX_EPOCH until the first successful update.
+        assert_eq!(handle.updated_at(), std::time::UNIX_EPOCH);
+        let debug = format!("{handle:?}");
+        assert!(debug.contains("RuleProviderHandle"));
+        assert!(debug.contains("kind: \"set\""));
+        // Inline kind: Debug takes the other inner arm.
+        let inline = parse_rule_provider(
+            "rp",
+            &rule_mapping("inline"),
+            &layout,
+            &HttpWiring::defaults(),
+            None,
+            None,
+        )
+        .unwrap();
+        let debug = format!("{inline:?}");
+        assert!(debug.contains("kind: \"inline\""));
+    }
+
+    #[tokio::test]
+    async fn rule_inline_lifecycle_bumps_timestamp_on_update() {
+        let layout = test_layout(r"C:\aeris-test-home");
+        let handle = parse_rule_provider(
+            "rp",
+            &rule_mapping("inline"),
+            &layout,
+            &HttpWiring::defaults(),
+            None,
+            None,
+        )
+        .unwrap();
+        // Parity inlineProvider.Initial: nil (no vehicle/fetcher).
+        handle.initial().await.unwrap();
+        // Parity inlineProvider.Update: bump updateAt.
+        let before = handle.updated_at();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle.update().await.unwrap();
+        assert!(handle.updated_at() > before);
+        // Parity inlineProvider.Close: nothing to stop.
+        handle.close().await;
+    }
+
+    #[tokio::test]
+    async fn rule_set_update_cycle_refreshes_strategy_and_closes() {
+        let root = std::env::temp_dir().join(format!(
+            "aeris-reload-provider-{}-update",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = test_layout(root.to_str().unwrap());
+        let file_path = root.join("rules").join("x.yaml");
+        std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        std::fs::write(&file_path, "example.com\n").unwrap();
+        let mapping = json!({
+            "type": "file", "behavior": "domain", "path": r"rules\x.yaml",
+            "format": "text",
+        });
+        let handle =
+            parse_rule_provider("rp", &mapping, &layout, &HttpWiring::defaults(), None, None)
+                .unwrap();
+        handle.initial().await.unwrap();
+        assert_eq!(handle.count(), 1);
+        assert!(handle.updated_at() > std::time::UNIX_EPOCH);
+        // Second cycle: the refreshed file replaces the strategy wholesale.
+        std::fs::write(&file_path, "a.example\nb.example\nc.example\n").unwrap();
+        handle.update().await.unwrap();
+        assert_eq!(handle.count(), 3);
+        handle.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rule_unsafe_paths_fail_closed() {
+        let layout = strict_layout(r"C:\aeris-test-home");
+        // File vehicle: a path escaping home is rejected (parity
+        // ErrNotSafePath — fail closed, no fetch constructed).
+        let mapping = json!({
+            "type": "file", "behavior": "domain", "path": r"..\..\..\evil.yaml",
+        });
+        assert!(matches!(
+            parse_rule_provider("rp", &mapping, &layout, &HttpWiring::defaults(), None, None),
+            Err(ProviderError::UnsafePath(_))
+        ));
+        // HTTP vehicle with an explicit escaping `path` override.
+        let mapping = json!({
+            "type": "http", "behavior": "domain", "url": "http://example.com/r.yaml",
+            "path": r"..\..\..\evil.yaml",
+        });
+        assert!(matches!(
+            parse_rule_provider("rp", &mapping, &layout, &HttpWiring::defaults(), None, None),
+            Err(ProviderError::UnsafePath(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn http_provider_sends_schema_headers_and_size_limit() {
+        let payload = b"example.com\n";
+        let (url, recorded, server) = spawn_server(vec![Scripted::ok(payload)]).await;
+        let layout = test_layout(r"C:\aeris-test-home");
+        // Multi-value headers (sorted key order — documented divergence)
+        // and a positive size-limit reach the vehicle config.
+        let mapping = json!({
+            "type": "http", "behavior": "domain", "url": url,
+            "format": "text",
+            "header": {"X-A": ["1", "2"], "X-B": ["3"]},
+            "size-limit": 1024,
+        });
+        let handle =
+            parse_rule_provider("rp", &mapping, &layout, &HttpWiring::defaults(), None, None)
+                .unwrap();
+        handle.initial().await.unwrap();
+        handle.close().await;
+        server.abort();
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        // Wire spelling is lowercased by the HTTP stack; match folded.
+        let values: Vec<&str> = requests[0]
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("X-A"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(values, vec!["1", "2"]);
+        assert_eq!(header_of(&requests[0], "X-B").as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn proxy_handle_debug_and_updated_at_both_kinds() {
+        let layout = test_layout(r"C:\aeris-test-home");
+        // Set kind (file vehicle): Debug + epoch timestamp pre-initial.
+        let mapping = json!({"type": "file", "path": r"proxies\p.yaml"});
+        let handle = parse_proxy_provider(
+            "pp",
+            &mapping,
+            &layout,
+            &HttpWiring::defaults(),
+            identity_parser(),
+        )
+        .unwrap();
+        assert_eq!(handle.name(), "pp");
+        assert_eq!(handle.updated_at(), std::time::UNIX_EPOCH);
+        let debug = format!("{handle:?}");
+        assert!(debug.contains("ProxyProviderHandle"));
+        // Inline kind: updated_at set at construction (> epoch).
+        let inline = parse_proxy_provider(
+            "pp",
+            &json!({"type": "inline"}),
+            &layout,
+            &HttpWiring::defaults(),
+            identity_parser(),
+        )
+        .unwrap();
+        assert!(inline.updated_at() > std::time::UNIX_EPOCH);
+        let debug = format!("{inline:?}");
+        assert!(debug.contains("ProxyProviderHandle"));
+    }
+
+    #[tokio::test]
+    async fn proxy_inline_lifecycle_bumps_timestamp_on_update() {
+        let layout = test_layout(r"C:\aeris-test-home");
+        let handle = parse_proxy_provider(
+            "pp",
+            &json!({"type": "inline"}),
+            &layout,
+            &HttpWiring::defaults(),
+            identity_parser(),
+        )
+        .unwrap();
+        // Parity inlineProvider.Initial: nil.
+        handle.initial().await.unwrap();
+        let before = handle.updated_at();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle.update().await.unwrap();
+        assert!(handle.updated_at() > before);
+        handle.close().await;
+    }
+
+    #[tokio::test]
+    async fn proxy_set_update_cycle_refreshes_mappings_and_closes() {
+        let root = std::env::temp_dir().join(format!(
+            "aeris-reload-provider-{}-proxy-update",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = test_layout(root.to_str().unwrap());
+        let file_path = root.join("proxies").join("p.yaml");
+        std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file_path,
+            br#"{"proxies": [{"name": "p1", "type": "ss"}]}"#,
+        )
+        .unwrap();
+        let mapping = json!({"type": "file", "path": r"proxies\p.yaml"});
+        let handle = parse_proxy_provider(
+            "pp",
+            &mapping,
+            &layout,
+            &HttpWiring::defaults(),
+            identity_parser(),
+        )
+        .unwrap();
+        handle.initial().await.unwrap();
+        // The initial load fires setProxies: store + version bump.
+        assert_eq!(handle.proxies().len(), 1);
+        assert_eq!(handle.version(), 1);
+        assert!(handle.updated_at() > std::time::UNIX_EPOCH);
+        // Second cycle: updated mappings replace the snapshot.
+        std::fs::write(
+            &file_path,
+            br#"{"proxies": [{"name": "p2", "type": "vmess"}]}"#,
+        )
+        .unwrap();
+        handle.update().await.unwrap();
+        let proxies = handle.proxies();
+        assert_eq!(proxies.len(), 1);
+        assert_eq!(proxies[0]["name"], json!("p2"));
+        assert_eq!(handle.version(), 2);
+        handle.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proxy_unsafe_paths_fail_closed() {
+        let layout = strict_layout(r"C:\aeris-test-home");
+        // File vehicle: escaping path rejected.
+        let mapping = json!({"type": "file", "path": r"..\..\..\evil.yaml"});
+        assert!(matches!(
+            parse_proxy_provider(
+                "pp",
+                &mapping,
+                &layout,
+                &HttpWiring::defaults(),
+                identity_parser()
+            ),
+            Err(ProviderError::UnsafePath(_))
+        ));
+        // HTTP vehicle with an explicit escaping `path` override.
+        let mapping = json!({
+            "type": "http", "url": "http://example.com/sub", "path": r"..\..\..\evil.yaml",
+        });
+        assert!(matches!(
+            parse_proxy_provider(
+                "pp",
+                &mapping,
+                &layout,
+                &HttpWiring::defaults(),
+                identity_parser()
+            ),
+            Err(ProviderError::UnsafePath(_))
+        ));
+    }
+
+    #[test]
+    fn proxy_unsupported_vehicle_type() {
+        let layout = test_layout(r"C:\aeris-test-home");
+        let mapping = json!({"type": "carrier-pigeon"});
+        assert!(matches!(
+            parse_proxy_provider(
+                "pp",
+                &mapping,
+                &layout,
+                &HttpWiring::defaults(),
+                identity_parser()
+            ),
+            Err(ProviderError::UnsupportedVehicle)
+        ));
     }
 }

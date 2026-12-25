@@ -212,6 +212,10 @@ impl From<io::Error> for Error {
 }
 
 impl From<prost::EncodeError> for Error {
+    // J (D-54 б3 с2): недостижимо — `prost::EncodeError::new` имеет
+    // видимость pub(crate), а encode в динамически растущий Vec
+    // непроверяемо падуч (ёмкость всегда растёт). Конверсия нужна
+    // для `?` на пути encode_addons (полнота поверхности ошибок).
     fn from(err: prost::EncodeError) -> Self {
         Self::protocol(format!("addons encode: {err}"))
     }
@@ -427,6 +431,8 @@ fn decode_typed_address(input: &[u8], pos: &mut usize) -> Result<Address> {
             if !is_valid_domain(domain) {
                 return Err(Error::protocol("invalid domain name"));
             }
+            // J (D-54 б3 с2): ошибка UTF-8 недостижима — проверка
+            // алфавита выше принимает только ASCII-байты, а ASCII ⊂ UTF-8.
             let domain_str = String::from_utf8(domain.to_vec())
                 .map_err(|_| Error::protocol("domain is not valid UTF-8"))?;
             *pos += domain_len;
@@ -722,5 +728,235 @@ mod tests {
         let e = Error::protocol("bad thing");
         assert_eq!(e.kind(), "protocol");
         assert!(e.to_string().contains("bad thing"));
+    }
+
+    // -----------------------------------------------------------------------
+    // D-54 б3 с2: поверхности ошибок, границы кодека, Rvs.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rvs_command_decoded_without_address() {
+        // D-54 б3 с2: команда 0x04 (Rvs) — без адреса, как Mux.
+        let id = test_account_id();
+        let mut buf = Vec::new();
+        buf.push(VERSION);
+        buf.extend_from_slice(&id);
+        buf.push(0); // no addons
+        buf.push(0x04); // Rvs
+        let (decoded, port, next) = decode_request_header(&buf, 0).unwrap();
+        assert_eq!(decoded.command, Command::Rvs);
+        assert_eq!(decoded.address, None);
+        assert_eq!(port, 0);
+        assert_eq!(next, buf.len());
+        // Не-каноничный байт команды отклоняется (существовавший тест
+        // покрывает 0x09; здесь — соседняя граница 0x05).
+        buf[18] = 0x05;
+        assert!(decode_request_header(&buf, 0).is_err());
+    }
+
+    #[test]
+    fn tcp_command_without_address_rejected() {
+        // D-54 б3 с2: TCP/UDP требуют адрес на encode.
+        let id = test_account_id();
+        let header = RequestHeader {
+            command: Command::Tcp,
+            address: None,
+            addons: Addons::default(),
+        };
+        let mut buf = Vec::new();
+        let err = encode_request_header(&id, 443, &header, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), "protocol");
+    }
+
+    #[test]
+    fn oversized_addons_rejected() {
+        // D-54 б3 с2: protobuf addons > 255 байт не влезают в
+        // однобайтовую длину-префикс wire-формата.
+        let id = test_account_id();
+        let addons = Addons {
+            flow: String::new(),
+            seed: vec![0xAB; 300],
+        };
+        let header = RequestHeader {
+            command: Command::Tcp,
+            address: Some(Address::Ipv4([10, 0, 0, 1])),
+            addons,
+        };
+        let mut buf = Vec::new();
+        let err = encode_request_header(&id, 443, &header, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), "protocol");
+    }
+
+    #[test]
+    fn ipv6_address_roundtrip_and_truncation() {
+        // D-54 б3 с2: IPv6-ветка encode/decode + усечение.
+        let ip = [0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut buf = Vec::new();
+        encode_addrport(8443, &Address::Ipv6(ip), &mut buf).unwrap();
+        assert_eq!(&buf[0..2], &8443u16.to_be_bytes());
+        assert_eq!(buf[2], ADDR_IPV6);
+        assert_eq!(&buf[3..19], &ip);
+        let mut pos = 0;
+        let (port, addr) = decode_addrport(&buf, &mut pos).unwrap();
+        assert_eq!(port, 8443);
+        assert_eq!(addr, Address::Ipv6(ip));
+        // Усечённый IPv6-блок — unexpected-eof.
+        let short = buf[..10].to_vec();
+        let mut pos2 = 0;
+        assert!(matches!(
+            decode_addrport(&short, &mut pos2),
+            Err(e) if e.kind() == "unexpected-eof"
+        ));
+    }
+
+    #[test]
+    fn domain_bounds_enforced_on_encode() {
+        // D-54 б3 с2: пустой домен и домен > 255 отклоняются; 255 — ок.
+        let mut buf = Vec::new();
+        assert!(encode_addrport(80, &Address::Domain(String::new()), &mut buf).is_err());
+        let long = "a".repeat(256);
+        let mut buf2 = Vec::new();
+        assert!(encode_addrport(80, &Address::Domain(long), &mut buf2).is_err());
+        let ok = "a".repeat(255);
+        let mut buf3 = Vec::new();
+        encode_addrport(80, &Address::Domain(ok), &mut buf3).unwrap();
+    }
+
+    /// Собрать request-заголовок (version+id+пустые addons+TCP+порт) с
+    /// данным адрес-блоком.
+    fn request_with_addr_block(block: &[u8]) -> Vec<u8> {
+        let mut buf = vec![VERSION];
+        buf.extend_from_slice(&[0x11; 16]);
+        buf.push(0); // no addons
+        buf.push(Command::Tcp as u8);
+        buf.extend_from_slice(&443u16.to_be_bytes());
+        buf.extend_from_slice(block);
+        buf
+    }
+
+    #[test]
+    fn request_version_mismatch_rejected() {
+        // D-54 б3 с2: версия запроса != 0.
+        let mut buf = request_with_addr_block(&[ADDR_IPV4, 1, 2, 3, 4]);
+        buf[0] = 0xFF;
+        let err = decode_request_header(&buf, 0).unwrap_err();
+        assert_eq!(err.kind(), "protocol");
+    }
+
+    #[test]
+    fn response_version_mismatch_rejected() {
+        // D-54 б3 с2: версия ответа != 0.
+        let err = decode_response_header(&[0xFF, 0x00], 0).unwrap_err();
+        assert_eq!(err.kind(), "protocol");
+    }
+
+    #[test]
+    fn truncated_account_id_eof() {
+        // D-54 б3 с2: id короче 16 байт.
+        let mut buf = vec![VERSION];
+        buf.extend_from_slice(&[0x11; 10]);
+        assert!(matches!(
+            decode_request_header(&buf, 0),
+            Err(e) if e.kind() == "unexpected-eof"
+        ));
+    }
+
+    #[test]
+    fn truncated_addons_eof() {
+        // D-54 б3 с2: заявленная длина addons превышает остаток.
+        let mut buf = vec![VERSION];
+        buf.extend_from_slice(&[0x11; 16]);
+        buf.push(5); // addons_len = 5, байт нет
+        assert!(matches!(
+            decode_request_header(&buf, 0),
+            Err(e) if e.kind() == "unexpected-eof"
+        ));
+    }
+
+    #[test]
+    fn invalid_addons_protobuf_rejected() {
+        // D-54 б3 с2: 0xFF — тег с невалидным wire type (7).
+        let mut buf = vec![VERSION];
+        buf.extend_from_slice(&[0x11; 16]);
+        buf.push(1);
+        buf.push(0xFF);
+        let err = decode_request_header(&buf, 0).unwrap_err();
+        assert_eq!(err.kind(), "protocol");
+    }
+
+    #[test]
+    fn domain_decode_guards() {
+        // D-54 б3 с2: нулевая длина домена, усечённый домен, неизвестный
+        // тип адреса, усечённый порт.
+        // Нулевая длина.
+        let buf = request_with_addr_block(&[ADDR_DOMAIN, 0]);
+        assert_eq!(
+            decode_request_header(&buf, 0).unwrap_err().kind(),
+            "protocol"
+        );
+        // Усечённый домен (заявлено 5, есть 3).
+        let mut buf = request_with_addr_block(&[ADDR_DOMAIN, 5]);
+        buf.extend_from_slice(b"abc");
+        assert!(matches!(
+            decode_request_header(&buf, 0),
+            Err(e) if e.kind() == "unexpected-eof"
+        ));
+        // Неизвестный тип адреса.
+        let buf = request_with_addr_block(&[0x09]);
+        assert_eq!(
+            decode_request_header(&buf, 0).unwrap_err().kind(),
+            "protocol"
+        );
+        // Усечённый порт (нет 2 байт после команды).
+        let mut buf = vec![VERSION];
+        buf.extend_from_slice(&[0x11; 16]);
+        buf.push(0);
+        buf.push(Command::Tcp as u8);
+        assert!(matches!(
+            decode_request_header(&buf, 0),
+            Err(e) if e.kind() == "unexpected-eof"
+        ));
+    }
+
+    #[test]
+    fn udp_datagram_guards() {
+        // D-54 б3 с2: границы UDP-фрейминга.
+        // Payload > u16 при frame.
+        let mut buf = Vec::new();
+        let big = vec![0u8; 65_536];
+        assert_eq!(
+            frame_udp_datagram(&big, &mut buf).unwrap_err().kind(),
+            "protocol"
+        );
+        // Нулевая длина при parse.
+        assert_eq!(
+            parse_udp_datagram(&[0x00, 0x00], 0).unwrap_err().kind(),
+            "protocol"
+        );
+        // Усечённый payload при parse.
+        assert!(matches!(
+            parse_udp_datagram(&[0x00, 0x05, b'a', b'b'], 0),
+            Err(e) if e.kind() == "unexpected-eof"
+        ));
+    }
+
+    #[test]
+    fn error_surfaces_io_eof_protocol() {
+        // D-54 б3 с2: полная поверхность Error: kind/Display/source/From.
+        // Io-конверсия.
+        let io_err = Error::from(std::io::Error::other("boom"));
+        assert_eq!(io_err.kind(), "io");
+        assert!(io_err.to_string().starts_with("io error:"));
+        assert!(std::error::Error::source(&io_err).is_some());
+        // Eof-ветка.
+        let eof_err = decode_request_header(&[], 0).unwrap_err();
+        assert_eq!(eof_err.kind(), "unexpected-eof");
+        assert_eq!(eof_err.to_string(), "unexpected end of input");
+        assert!(std::error::Error::source(&eof_err).is_none());
+        // Protocol-ветка.
+        let proto_err = decode_request_header(&[0xFF], 0).unwrap_err();
+        assert_eq!(proto_err.kind(), "protocol");
+        assert!(proto_err.to_string().starts_with("protocol error:"));
+        assert!(std::error::Error::source(&proto_err).is_none());
     }
 }

@@ -256,4 +256,133 @@ mod tests {
         assert_eq!(AddrPort::new(addr, port), pair);
         assert_eq!(consumed, out.len());
     }
+
+    #[test]
+    fn addrport_accessors() {
+        let pair = AddrPort::new(Addr::Ipv6([0x20; 16]), 8080);
+        assert_eq!(pair.addr(), &Addr::Ipv6([0x20; 16]));
+        assert_eq!(pair.port(), 8080);
+        assert_eq!(pair.len(), 19); // 1 (family) + 16 (IPv6) + 2 (port)
+        assert!(!pair.is_empty(), "валидный адрес никогда не пуст");
+        let owned = pair.clone().into_addr();
+        assert_eq!(owned, Addr::Ipv6([0x20; 16]));
+        // addr_len без порта.
+        assert_eq!(owned.addr_len(), 17);
+    }
+
+    #[test]
+    fn read_domain_family_byte_alone_truncated() {
+        // 0x03 без байта длины — усечение на первой границе domain-ветки.
+        let err = Addr::read_from(&[0x03]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Truncated);
+        assert_eq!(err.detail(), "domain length byte");
+    }
+
+    #[test]
+    fn read_ipv6_truncated_by_one_byte() {
+        // 0x04 + 16 байт + 1 байт из двух/port — не хватает одного.
+        let mut data = vec![0x04u8];
+        data.extend_from_slice(&[0xABu8; 16]);
+        data.push(0x00);
+        let err = Addr::read_from(&data).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Truncated);
+        assert_eq!(err.detail(), "ipv6 addrport");
+    }
+
+    #[test]
+    fn read_ipv4_exact_boundary_and_trailing_garbage() {
+        // Ровно 7 байт — граница валидности.
+        let exact = [0x01u8, 10, 0, 0, 1, 0x1F, 0x90];
+        let (addr, port, consumed) = Addr::read_from(&exact).unwrap();
+        assert_eq!(addr, Addr::Ipv4([10, 0, 0, 1]));
+        assert_eq!(port, 8080);
+        assert_eq!(consumed, 7);
+        // Хвостовой мусор игнорируется: consumed ровно 7.
+        let mut with_tail = exact.to_vec();
+        with_tail.extend_from_slice(&[0xFF, 0xFF]);
+        let (_, _, consumed) = Addr::read_from(&with_tail).unwrap();
+        assert_eq!(consumed, 7);
+    }
+
+    #[test]
+    fn domain_255_roundtrip_and_port_max() {
+        // 255-байтный домен — проводной максимум длины; порт 65535.
+        let domain = "a".repeat(255);
+        let addr = Addr::Domain(domain);
+        let mut out = Vec::new();
+        addr.write_to(&mut out, 65535).unwrap();
+        assert_eq!(out.len(), 1 + 1 + 255 + 2);
+        let (parsed, port, consumed) = Addr::read_from(&out).unwrap();
+        assert_eq!(parsed, addr);
+        assert_eq!(port, 65535);
+        assert_eq!(consumed, 259);
+    }
+
+    #[test]
+    fn domain_multibyte_utf8_length_is_in_bytes() {
+        // Длина домена считается в БАЙТАХ: 128 двухбайтных символов = 256
+        // байт → сверх лимита; 127 символов = 254 байта → валидно.
+        // Символ задаётся escape-последовательностью (U+0430, 2 байта UTF-8)
+        // — явная кириллица, без неоднозначности алфавита.
+        const TWO_BYTE: char = '\u{0430}';
+        assert_eq!(TWO_BYTE.len_utf8(), 2);
+        let over: String = std::iter::repeat_n(TWO_BYTE, 128).collect();
+        assert_eq!(over.len(), 256);
+        let mut out = Vec::new();
+        assert!(Addr::Domain(over).write_to(&mut out, 80).is_err());
+        let ok: String = std::iter::repeat_n(TWO_BYTE, 127).collect();
+        assert_eq!(ok.len(), 254);
+        let mut out = Vec::new();
+        Addr::Domain(ok.clone()).write_to(&mut out, 80).unwrap();
+        assert_eq!(out[1] as usize, 254);
+        let (parsed, _, _) = Addr::read_from(&out).unwrap();
+        assert_eq!(parsed, Addr::Domain(ok));
+        // Порт после многобайтного домена читается корректно.
+        let mut out2 = Vec::new();
+        Addr::Domain(std::iter::repeat_n(TWO_BYTE, 127).collect::<String>())
+            .write_to(&mut out2, 1)
+            .unwrap();
+        let (_, port, _) = Addr::read_from(&out2).unwrap();
+        assert_eq!(port, 1);
+    }
+
+    #[test]
+    fn port_zero_boundary_roundtrip() {
+        let addr = Addr::Ipv4([0, 0, 0, 0]);
+        let mut out = Vec::new();
+        addr.write_to(&mut out, 0).unwrap();
+        assert_eq!(&out[5..], &[0x00, 0x00]);
+        let (_, port, _) = Addr::read_from(&out).unwrap();
+        assert_eq!(port, 0);
+    }
+
+    #[test]
+    fn read_domain_truncation_boundaries() {
+        // Длина обещает 5, доступно 4 после заголовка → усечение.
+        let mut data = vec![0x03u8, 5];
+        data.extend_from_slice(b"abcd");
+        data.extend_from_slice(&[0x00, 0x50]); // порт есть, но домен короче
+        // 2 + 5 + 2 = 9 > data.len() (8)? Нет: 8 < 9 → усечение.
+        let err = Addr::read_from(&data).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Truncated);
+        // Ровно в границе: длина 4, доступно 4 + порт.
+        let mut ok = vec![0x03u8, 4];
+        ok.extend_from_slice(b"abcd");
+        ok.extend_from_slice(&[0x00, 0x50]);
+        let (addr, port, consumed) = Addr::read_from(&ok).unwrap();
+        assert_eq!(addr, Addr::Domain("abcd".into()));
+        assert_eq!(port, 80);
+        assert_eq!(consumed, 8);
+    }
+
+    #[test]
+    fn read_unknown_family_detail_is_static() {
+        // Значение байта семьи никогда не попадает в диагностику (секретность/
+        // стабильность): detail статичен для любого неизвестного байта.
+        for byte in [0x00u8, 0x02, 0x05, 0xFF] {
+            let err = Addr::read_from(&[byte]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidAddress);
+            assert_eq!(err.detail(), "unknown address family byte");
+        }
+    }
 }

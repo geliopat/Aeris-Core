@@ -188,6 +188,8 @@ mod tests {
         assert!(parse_range("198.18.0.1").is_err());
         assert!(parse_range("x/16").is_err());
         assert!(parse_range("198.18.0.1/99").is_err());
+        // D-54: non-numeric prefix fails at parse time, not the range check.
+        assert!(parse_range("198.18.0.1/abc").is_err());
     }
 
     #[test]
@@ -263,5 +265,41 @@ mod tests {
             assert!(seen.insert(ip), "duplicate fake IP at {i}");
             assert!(ip.octets() >= [198, 18, 0, 2]);
         }
+    }
+
+    #[test]
+    fn exhausted_range_fails_closed() {
+        // D-54: /30 leaves 3 usable hosts (.1 reserved gateway-ish); the
+        // 4th name must return None after the wraparound scan skips the
+        // occupied offsets, never alias a live binding.
+        let mut e = FakeIpEngine::new("198.18.0.0/30", &[], None).expect("range");
+        let a = e.allocate("one.test").expect("a");
+        let b = e.allocate("two.test").expect("b");
+        let c = e.allocate("three.test").expect("c");
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_ne!(a, c);
+        assert!(e.allocate("four.test").is_none(), "range must fail closed");
+    }
+
+    #[test]
+    fn reverse_rejects_ipv6() {
+        // D-54: the fake-IP space is v4-only; a v6 lookup must be None.
+        let e = engine(&[]);
+        let v6: IpAddr = "2001:4860:4860::8888".parse().unwrap();
+        assert!(e.reverse(v6).is_none());
+    }
+
+    #[test]
+    fn purge_expired_drops_reverse_mapping() {
+        // D-54: purge must remove BOTH the name binding and its reverse
+        // index entry, so a purged fake IP no longer resolves to a name.
+        let mut e = FakeIpEngine::new(OWNER_FAKE_IP_RANGE, &[], Some(Duration::from_millis(1)))
+            .expect("range");
+        let ip = e.allocate("gone.test").expect("alloc");
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(e.purge_expired(), 1);
+        assert!(e.reverse(IpAddr::V4(ip)).is_none());
+        assert!(e.snapshot().is_empty());
     }
 }

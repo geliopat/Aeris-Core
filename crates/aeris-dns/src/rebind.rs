@@ -115,4 +115,29 @@ mod tests {
         let resp = resp_with(IpAddr::V4(Ipv4Addr::new(142, 250, 10, 1)));
         assert_eq!(guard_response(&resp, "public.example"), RebindGuard::Accept);
     }
+
+    #[test]
+    fn private_v6_answer_rejected() {
+        // D-54: the AAAA arm — a private IPv6 answer is rejected like v4.
+        let fd00: IpAddr = "fd00::1".parse().unwrap();
+        let resp = resp_with(fd00);
+        assert_eq!(
+            guard_response(&resp, "public.example"),
+            RebindGuard::Rejected(vec![fd00])
+        );
+    }
+
+    #[test]
+    fn non_address_records_do_not_trigger_reject() {
+        // D-54: CNAME records carry no address and must be skipped by the
+        // guard rather than rejected or panicking.
+        let mut resp = resp_with(IpAddr::V4(Ipv4Addr::new(142, 250, 10, 1)));
+        resp.answers.push(Record {
+            name: "public.example".into(),
+            qtype: Qtype::A,
+            ttl: 60,
+            data: RecordData::Cname("cdn.example.net".into()),
+        });
+        assert_eq!(guard_response(&resp, "public.example"), RebindGuard::Accept);
+    }
 }

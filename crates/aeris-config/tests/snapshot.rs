@@ -1,4 +1,4 @@
-use aeris_config::{ConfigDocument, ProfileStore, StoreError, UserRule, UserRules};
+use aeris_config::{ConfigDocument, Error, ProfileStore, StoreError, UserRule, UserRules};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -244,4 +244,72 @@ fn concurrent_user_edit_and_provider_refresh_cannot_lose_a_change_silently() {
     };
     assert_eq!(winner.generation(), 2);
     assert!(Arc::ptr_eq(&winner, &store.current().expect("current")));
+}
+
+// ---------------------------------------------------------------------------
+// D-54 batch 2: per-line gap closure (snapshot surface)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn store_error_display_is_generic_and_stable() {
+    // Every StoreError variant renders a fixed diagnostic; Invalid wraps
+    // the config error verbatim (field paths only, never values).
+    assert_eq!(
+        StoreError::Invalid(Error::Shape("a.b".to_owned())).to_string(),
+        "invalid structure at a.b"
+    );
+    assert_eq!(
+        StoreError::Conflict.to_string(),
+        "profile generation changed"
+    );
+    assert_eq!(
+        StoreError::NoPrevious.to_string(),
+        "no previous profile snapshot"
+    );
+    assert_eq!(
+        StoreError::Unavailable.to_string(),
+        "profile store unavailable"
+    );
+    assert_eq!(
+        StoreError::GenerationExhausted.to_string(),
+        "profile generation exhausted"
+    );
+    // The std::error::Error surface adds no source detail.
+    for error in [
+        StoreError::Conflict,
+        StoreError::NoPrevious,
+        StoreError::Unavailable,
+        StoreError::GenerationExhausted,
+    ] {
+        assert!(std::error::Error::source(&error).is_none());
+    }
+}
+
+#[test]
+fn report_accessor_tracks_the_published_snapshot() {
+    let store = ProfileStore::new(document("mode: rule"), UserRules::default()).expect("store");
+    let current = store.current().expect("current");
+    // A bare profile checks clean.
+    assert_eq!(current.report().rules_after_match, 0);
+    // Publishing keeps both snapshots' reports independently readable.
+    let updated = store
+        .replace(
+            1,
+            document("mode: rule\nrules: ['MATCH,DIRECT', 'DOMAIN,example.org,DIRECT']"),
+            UserRules::default(),
+        )
+        .expect("updated");
+    assert_eq!(updated.report().rules_after_match, 1);
+    assert_eq!(current.report().rules_after_match, 0);
+}
+
+#[test]
+fn rollback_with_a_stale_generation_conflicts() {
+    let store = ProfileStore::new(document("mode: rule"), UserRules::default()).expect("store");
+    store
+        .replace(1, document("mode: global"), UserRules::default())
+        .expect("gen 2");
+    // The generation precondition fails closed before touching state.
+    assert!(matches!(store.rollback(1), Err(StoreError::Conflict)));
+    assert_eq!(store.current().expect("current").generation(), 2);
 }

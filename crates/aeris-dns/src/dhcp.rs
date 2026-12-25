@@ -532,4 +532,156 @@ mod tests {
         assert_eq!(DHCP_TIMEOUT, Duration::from_secs(60));
         assert_eq!(DHCP_TTL, Duration::from_secs(3600));
     }
+
+    // -- D-54 gap closure: parse_offer guard arms, cache logic, eq_iface --
+
+    /// D-54 helper: a syntactically valid BOOTREPLY + cookie + xid packet
+    /// with a caller-chosen options area, so each guard arm can be isolated.
+    fn offer_skeleton(xid: u32, options: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 240 + 4 + options.len()];
+        out[0] = 2; // BOOTREPLY
+        out[4..8].copy_from_slice(&xid.to_be_bytes());
+        out[240..244].copy_from_slice(&MAGIC_COOKIE);
+        out[244..244 + options.len()].copy_from_slice(options);
+        out
+    }
+
+    #[test]
+    fn parse_offer_guard_arms() {
+        let xid = 0xABCD_0001;
+        // (a) Magic cookie mismatch → NoDnsOption (line 152).
+        let mut pkt = offer_skeleton(xid, &[OPT_MESSAGE_TYPE, 1, MSG_OFFER, OPT_END]);
+        pkt[240] = 0x00; // corrupt the cookie
+        assert!(matches!(
+            parse_offer(&pkt, xid),
+            Err(DhcpError::NoDnsOption)
+        ));
+        // (b) Message type != OFFER in an otherwise valid packet (line 191).
+        //     DECLINE (4) is a valid type but not an OFFER.
+        let pkt = offer_skeleton(
+            xid,
+            &[
+                OPT_MESSAGE_TYPE,
+                1,
+                4,
+                OPT_DOMAIN_NAME_SERVER,
+                4,
+                1,
+                1,
+                1,
+                1,
+                OPT_END,
+            ],
+        );
+        assert!(matches!(
+            parse_offer(&pkt, xid),
+            Err(DhcpError::NoDnsOption)
+        ));
+        // (c) OPT_PAD (code 0) is skipped without consuming a length byte
+        //     (lines 162-164): PAD then a real OFFER type + DNS.
+        let pkt = offer_skeleton(
+            xid,
+            &[
+                OPT_PAD,
+                OPT_MESSAGE_TYPE,
+                1,
+                MSG_OFFER,
+                OPT_DOMAIN_NAME_SERVER,
+                4,
+                8,
+                8,
+                8,
+                8,
+                OPT_END,
+            ],
+        );
+        let dns = parse_offer(&pkt, xid).expect("PAD skipped, offer parsed");
+        assert_eq!(dns, vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]);
+        // (d) DNS option length not a multiple of 4 → ignored, so dns stays
+        //     empty → NoDnsOption (line 178 guard).
+        let pkt = offer_skeleton(
+            xid,
+            &[
+                OPT_MESSAGE_TYPE,
+                1,
+                MSG_OFFER,
+                OPT_DOMAIN_NAME_SERVER,
+                3, // 3 bytes: not a whole IPv4
+                1,
+                2,
+                3,
+                OPT_END,
+            ],
+        );
+        assert!(matches!(
+            parse_offer(&pkt, xid),
+            Err(DhcpError::NoDnsOption)
+        ));
+        // (e) Truncated option: declared length runs past the packet end →
+        //     fail closed (lines 172-173), parser must not panic.
+        let pkt = offer_skeleton(xid, &[OPT_DOMAIN_NAME_SERVER, 200]); // len 200, no data
+        let _ = parse_offer(&pkt, xid); // Ok(empty→Err) or Err, never panic
+        // (f) Option code as the very last byte (no length byte) → break at
+        //     line 168-169, no panic.
+        let pkt = offer_skeleton(
+            xid,
+            &[
+                OPT_MESSAGE_TYPE,
+                1,
+                MSG_OFFER,
+                OPT_DOMAIN_NAME_SERVER,
+                4,
+                1,
+                1,
+                1,
+                1,
+            ],
+        );
+        // ends without OPT_END and the trailing DNS option is complete; the
+        // loop ends at packet end. Must not panic.
+        let _ = parse_offer(&pkt, xid);
+    }
+
+    #[test]
+    fn servers_cache_hit_within_ttl() {
+        // D-54: a fresh cache entry is returned without touching the
+        // platform/network (covers the cache-hit short circuit).
+        let mut r = DhcpResolver::new();
+        let cached = vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))];
+        r.cache
+            .insert("eth-test".to_owned(), (cached.clone(), Instant::now()));
+        assert_eq!(r.servers("eth-test").expect("cache hit"), cached);
+    }
+
+    #[test]
+    fn servers_cache_expired_triggers_discover() {
+        // D-54: an entry older than DHCP_TTL is a cache miss → discover()
+        // runs. A bogus interface name makes discover fail closed WITHOUT
+        // touching the network (iface lookup precedes socket bind), so the
+        // expiry branch is deterministically exercised offline.
+        let old = match Instant::now().checked_sub(Duration::from_secs(DHCP_TTL.as_secs() + 1)) {
+            Some(t) => t,
+            None => return, // monotonic uptime < TTL: skip (documented)
+        };
+        let mut r = DhcpResolver::new();
+        let iface = "aeris-d54-nonexistent-iface";
+        r.cache.insert(
+            iface.to_owned(),
+            (vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))], old),
+        );
+        // Cache miss → discover → IfaceNotFound (or Unsupported off-Windows).
+        let err = r.servers(iface).expect_err("expired cache must not hit");
+        assert!(
+            matches!(err, DhcpError::IfaceNotFound(_) | DhcpError::Unsupported),
+            "unexpected: {err:?}"
+        );
+    }
+
+    #[test]
+    fn eq_iface_is_case_insensitive() {
+        // D-54: Windows interface names vary by locale/casing.
+        assert!(eq_iface("Ethernet", "ethernet"));
+        assert!(eq_iface("Wi-Fi 2", "wi-fi 2"));
+        assert!(!eq_iface("Ethernet", "ethernet0"));
+    }
 }

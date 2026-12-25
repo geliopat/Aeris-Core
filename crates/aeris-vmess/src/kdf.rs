@@ -116,6 +116,8 @@ pub fn alter_id_key(uuid: &[u8; 16]) -> [u8; 16] {
         if bytes != *uuid {
             return bytes;
         }
+        // J (D-54 б3 с2): tie-break branch requires MD5(uuid‖salt) == uuid —
+        // a 128-bit preimage; unreachable in tests by construction.
         hasher.consume(ALTER_ID_TIEBREAK);
     }
 }
@@ -264,6 +266,9 @@ mod tests {
         auth_id[0] ^= 0xFF; // corrupt → decrypt yields wrong CRC (usually)
         // Decryption of a corrupted block will not match the CRC (with overwhelming
         // probability); the function must return None or a mismatching plaintext.
+        // J (D-54 б3 с2): the Some arm is a ~2^-32 probability event (the
+        // corrupted block would have to pass the CRC check); the None path
+        // is what fires deterministically.
         if let Some(plain) = open_auth_id(&cmd_key, &auth_id) {
             let crc = crc32ieee(&plain[..12]);
             assert_ne!(crc.to_be_bytes(), plain[12..16]);
@@ -287,5 +292,28 @@ mod tests {
             input.extend_from_slice(&ts.to_be_bytes());
         }
         assert_eq!(iv, md5_16(&input));
+    }
+
+    #[test]
+    fn kdf_long_key_rfc2104_hashing_path() {
+        // RFC 2104 key handling inside the KDF chain: a key/salt longer than
+        // the SHA-256 block size is hashed by the parent level before padding
+        // (VMess wire values never exceed the block size; this path exists
+        // for fidelity and is exercised here directly).
+        let long = [0xa5u8; 65];
+        let block_size = [0xa5u8; 64];
+        let out_long = kdf(b"key16bytes123456", &long, &[]);
+        let out_block = kdf(b"key16bytes123456", &block_size, &[]);
+        assert_eq!(out_long.len(), 32);
+        // Determinism.
+        assert_eq!(out_long, kdf(b"key16bytes123456", &long, &[]));
+        // Length change alters the derivation (hashing vs. direct padding).
+        assert_ne!(out_long, out_block);
+        // The long-key path also engages through a path element.
+        let path: Vec<&[u8]> = vec![&long];
+        assert_eq!(
+            kdf(b"key16bytes123456", b"saltvalue", &path),
+            kdf(b"key16bytes123456", b"saltvalue", &path)
+        );
     }
 }

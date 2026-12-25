@@ -142,3 +142,81 @@ impl std::error::Error for Error {}
 
 /// Crate result alias (прецедент aeris-tuic / aeris-hysteria2).
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_as_str_covers_all_variants() {
+        // Стабильные машинно-читаемые имена (логи/тесты); покрываем ВСЕ
+        // варианты — новое представление обязано получить имя.
+        let all = [
+            ErrorKind::InvalidAddress,
+            ErrorKind::InvalidFrame,
+            ErrorKind::Truncated,
+            ErrorKind::InvalidScheme,
+            ErrorKind::InvalidConfig,
+            ErrorKind::RemoteAlert,
+            ErrorKind::RemoteStreamError,
+            ErrorKind::Closed,
+            ErrorKind::Exhausted,
+            ErrorKind::Timeout,
+            ErrorKind::Io,
+            ErrorKind::Tls,
+            ErrorKind::CsprngFailure,
+            ErrorKind::Unsupported,
+        ];
+        let mut names: Vec<&str> = all.iter().map(|&k| k.as_str()).collect();
+        // Уникальность: коллизия имён сломала бы машинную обработку логов.
+        let uniq = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), uniq, "имена ErrorKind обязаны быть уникальны");
+        // Точечные значения (стабильный контракт).
+        assert_eq!(ErrorKind::InvalidAddress.as_str(), "invalid_address");
+        assert_eq!(ErrorKind::RemoteStreamError.as_str(), "remote_stream_error");
+        assert_eq!(ErrorKind::CsprngFailure.as_str(), "csprng_failure");
+    }
+
+    #[test]
+    fn error_accessors_and_context() {
+        let e = Error::new(ErrorKind::Closed, "session closed");
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        assert_eq!(e.detail(), "session closed");
+        assert_eq!(e.context(), None);
+
+        let e2 = Error::with_context(ErrorKind::RemoteAlert, "alert from server", "bye");
+        assert_eq!(e2.context(), Some("bye"));
+        // Контекст принимает String/Box<str>/форматируемое.
+        let e3 = Error::with_context(ErrorKind::Timeout, "t", format!("n={}", 42));
+        assert_eq!(e3.context(), Some("n=42"));
+    }
+
+    #[test]
+    fn display_formats_with_and_without_context() {
+        let e = Error::new(ErrorKind::Closed, "session closed");
+        assert_eq!(e.to_string(), "closed: session closed");
+        let e2 = Error::with_context(
+            ErrorKind::RemoteStreamError,
+            "stream open failed",
+            "remote: denied",
+        );
+        assert_eq!(
+            e2.to_string(),
+            "remote_stream_error: stream open failed: remote: denied"
+        );
+    }
+
+    #[test]
+    fn error_traits_clone_eq_debug_source() {
+        let e = Error::with_context(ErrorKind::Io, "transport error", "diag");
+        let cloned = e.clone();
+        assert_eq!(cloned, e);
+        assert_eq!(format!("{e:?}"), format!("{cloned:?}"));
+        // std::error::Error: source отсутствует (тип не хранит цепочку).
+        fn assert_error<T: std::error::Error>() {}
+        assert_error::<Error>();
+        assert!(std::error::Error::source(&e).is_none());
+    }
+}

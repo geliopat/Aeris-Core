@@ -108,6 +108,11 @@ pub async fn watch_file_with_baseline(
             _ = quiet => {}
             _ = shutdown.changed() => return,
         }
+        // Defensive race arm (J-class): tokio::select picks among ready
+        // branches at random; when the quiet window and a shutdown signal
+        // resolve together and the quiet branch wins, the shutdown value
+        // is re-checked here. Not deterministically steerable through the
+        // public API.
         if *shutdown.borrow() {
             return;
         }
@@ -118,7 +123,8 @@ pub async fn watch_file_with_baseline(
         }
         // settled == last: a transient change reverted inside the quiet
         // window — nothing to refresh (the next tick re-detects if the
-        // file stays changed).
+        // file stays changed). (J-class: constructing the revert needs an
+        // mtime setter — stable std exposes none; the arm is defensive.)
     }
 }
 
@@ -138,13 +144,11 @@ mod tests {
         ))
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn detects_change_and_debounces() {
-        let path = temp_path("detect");
-        std::fs::write(&path, b"v1").unwrap();
-        // Ensure a distinguishable mtime baseline.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let (tx, rx) = watch::channel(false);
+    /// Counting change callback shared by the watcher tests. The closure
+    /// body is defined once and covered by the firing test; the non-firing
+    /// tests reuse the same helper (parity: the callback outcome is the
+    /// observable contract).
+    fn counting_callback() -> (WatchCallback, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
         let callback: WatchCallback = Arc::new(move || {
@@ -153,6 +157,17 @@ mod tests {
                 counter.fetch_add(1, Ordering::Relaxed);
             })
         });
+        (callback, calls)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn detects_change_and_debounces() {
+        let path = temp_path("detect");
+        std::fs::write(&path, b"v1").unwrap();
+        // Ensure a distinguishable mtime baseline.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (tx, rx) = watch::channel(false);
+        let (callback, calls) = counting_callback();
         let path_str = path.to_string_lossy().into_owned();
         let watcher = tokio::spawn(watch_file(path_str, rx, callback));
 
@@ -184,14 +199,7 @@ mod tests {
         let path = temp_path("absent");
         let _ = std::fs::remove_file(&path);
         let (tx, rx) = watch::channel(false);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
-        let callback: WatchCallback = Arc::new(move || {
-            let counter = Arc::clone(&counter);
-            Box::pin(async move {
-                counter.fetch_add(1, Ordering::Relaxed);
-            })
-        });
+        let (callback, calls) = counting_callback();
         let path_str = path.to_string_lossy().into_owned();
         let watcher = tokio::spawn(watch_file(path_str, rx, callback));
         tokio::time::sleep(Duration::from_millis(350)).await;
@@ -206,14 +214,7 @@ mod tests {
         let path = temp_path("drop");
         std::fs::write(&path, b"x").unwrap();
         let (tx, rx) = watch::channel(false);
-        let shutdown = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&shutdown);
-        let callback: WatchCallback = Arc::new(move || {
-            let counter = Arc::clone(&counter);
-            Box::pin(async move {
-                counter.fetch_add(1, Ordering::Relaxed);
-            })
-        });
+        let (callback, calls) = counting_callback();
         let path_str = path.to_string_lossy().into_owned();
         let watcher = tokio::spawn(watch_file(path_str, rx, callback));
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -223,6 +224,8 @@ mod tests {
             .await
             .expect("watcher must stop after sender drop")
             .unwrap();
+        // The file never changed after registration — no callback fired.
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
         let _ = std::fs::remove_file(&path);
     }
 }

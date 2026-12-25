@@ -323,6 +323,8 @@ fn valid_and_split_domain(domain: &str) -> Result<Vec<String>, DomainPatternErro
     let parts: Vec<&str> = lowered.split('.').collect();
     if parts.len() == 1 {
         if parts[0].is_empty() {
+            // Defensive only: a single empty part requires an empty
+            // domain, which the early check above already rejects.
             return Err(DomainPatternError::Empty);
         }
     } else if parts[1..].iter().any(|part| part.is_empty()) {
@@ -815,6 +817,8 @@ pub fn compile_provider(
                     for key in keys {
                         let pattern = mrs_pattern_from_key(&key)
                             .map_err(|_| ProviderError::Mrs(MrsError::InvalidBody))?;
+                        // The pattern passed the shared validator above,
+                        // so the insert itself cannot fail (defensive).
                         builder
                             .domains
                             .insert(&pattern)
@@ -1729,5 +1733,85 @@ mod tests {
         ));
         assert_eq!(md.network(), Some(Network::Udp));
         assert_eq!(md.dst_port(), Some(443));
+    }
+
+    #[test]
+    fn vocabulary_accessors_and_error_display_parity() {
+        // The reference spellings round-trip through `as_str`.
+        assert_eq!(RuleFormat::Yaml.as_str(), "yaml");
+        assert_eq!(RuleFormat::Text.as_str(), "text");
+        assert_eq!(RuleFormat::Mrs.as_str(), "mrs");
+        assert_eq!(RuleBehavior::Domain.as_str(), "domain");
+        assert_eq!(RuleBehavior::IpCidr.as_str(), "ipcidr");
+        assert_eq!(RuleBehavior::Classical.as_str(), "classical");
+
+        // Display texts of the error taxonomy (diagnostics stability).
+        assert_eq!(
+            RuleFormatError::Unsupported.to_string(),
+            "unsupported rule-provider format"
+        );
+        assert_eq!(
+            RuleBehaviorError::Unsupported.to_string(),
+            "unsupported rule-provider behavior"
+        );
+        assert_eq!(
+            ProviderError::NoPayload.to_string(),
+            "rule-provider payload has no payload/rules head"
+        );
+        assert_eq!(
+            ProviderError::InvalidEncoding.to_string(),
+            "rule-provider payload is not valid UTF-8"
+        );
+        let mrs_err = ProviderError::Mrs(MrsError::ClassicalBehavior);
+        assert!(
+            mrs_err
+                .to_string()
+                .starts_with("mrs rule-provider payload: ")
+        );
+    }
+
+    #[test]
+    fn range_decomposition_full_and_reversed_spaces() {
+        // Whole-space v4 range decomposes to a single /0 (the alignment
+        // cap fires immediately).
+        let prefixes = range_to_prefixes(
+            "0.0.0.0".parse().unwrap(),
+            "255.255.255.255".parse().unwrap(),
+        )
+        .expect("valid range");
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(prefixes[0].bits(), 0);
+
+        // Reversed v6 range: the reference `IPRange.IsValid` gate rejects.
+        assert!(
+            range_to_prefixes(
+                "2001:db8::3".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+            )
+            .is_none()
+        );
+
+        // Whole-space v6 range: the maximal-slack guard yields one /0.
+        let prefixes = range_to_prefixes(
+            "::".parse().unwrap(),
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
+        )
+        .expect("valid range");
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(prefixes[0].bits(), 0);
+    }
+
+    #[test]
+    fn yaml_post_head_decode_failure_is_skipped() {
+        // The head block establishes the state; a following body line that
+        // breaks the YAML syntax fails `decode_block` — the reference
+        // skips the line and keeps the persisted state (parity).
+        let text = "rules:\n  - DOMAIN,a.com,PROXY\n  - 'unterminated\n";
+        let (strategy, stats) = compile_yaml(RuleBehavior::Classical, text).unwrap();
+        assert_eq!(stats.inserted, 1);
+        let RuleSetStrategy::Classical(rules) = strategy else {
+            panic!("classical strategy expected");
+        };
+        assert_eq!(rules.len(), 1);
     }
 }

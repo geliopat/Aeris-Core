@@ -424,16 +424,15 @@ async fn pull_loop<V: Send + 'static>(
     mut shutdown: watch::Receiver<bool>,
     force_update: bool,
 ) {
-    // Parity: `initialInterval := f.interval - time.Since(f.updatedAt)`
-    // (saturating arithmetic subsumes the reference's upper clamp).
+    // Parity: `initialInterval := f.interval - time.Since(f.updatedAt)`.
+    // Saturating arithmetic subsumes the reference's upper clamp: the
+    // result never exceeds `interval` (D-54: the explicit clamp was dead
+    // code — removed per AGENTS §3).
     let updated_at = shared.lock_state().updated_at;
     let since = SystemTime::now()
         .duration_since(updated_at)
         .unwrap_or(Duration::ZERO);
     let mut initial = shared.interval.saturating_sub(since);
-    if initial > shared.interval {
-        initial = shared.interval;
-    }
     if force_update {
         shared.update_with_log().await;
     }
@@ -492,7 +491,7 @@ fn touch_file(path: &str, now: SystemTime) {
 mod tests {
     use super::*;
     use crate::vehicle::{FileVehicle, ReadFuture, ReadOutcome};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// Scripted mock vehicle: each `read` pops the next scripted outcome
     /// (front of the queue); an exhausted script falls back to `default`.
@@ -504,6 +503,9 @@ mod tests {
         reads: AtomicUsize,
         writes: AtomicUsize,
         stored: Mutex<Vec<u8>>,
+        /// Write-error injection (D-54): exercises the fetcher's
+        /// write-back failure path without a real disk fault.
+        fail_write: AtomicBool,
     }
 
     impl MockVehicle {
@@ -518,6 +520,7 @@ mod tests {
                 reads: AtomicUsize::new(0),
                 writes: AtomicUsize::new(0),
                 stored: Mutex::new(Vec::new()),
+                fail_write: AtomicBool::new(false),
             }
         }
 
@@ -560,6 +563,11 @@ mod tests {
         }
 
         fn write(&self, buf: &[u8]) -> Result<(), crate::vehicle::VehicleError> {
+            if self.fail_write.load(Ordering::Relaxed) {
+                return Err(crate::vehicle::VehicleError::Io(std::io::Error::other(
+                    "disk full",
+                )));
+            }
             *self.stored.lock().unwrap() = buf.to_vec();
             self.writes.fetch_add(1, Ordering::Relaxed);
             Ok(())
@@ -997,7 +1005,274 @@ mod tests {
         );
         assert!(fetcher.initial().await.is_err());
         assert_eq!(fetcher.updated_at(), mtime);
+        // D-54: a subsequent update runs the parser's success branch on
+        // the default payload (script exhausted) — the else arm above.
+        let (contents, _) = fetcher.update().await.unwrap();
+        assert_eq!(contents.as_deref(), Some("default"));
         fetcher.close().await;
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ------------------------------------------------------------------
+    // D-54 deep coverage: accessors, cascade fall-throughs, write-back
+    // failures, watcher restart, backoff acceleration, helper timeout.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn fetcher_accessors_parity() {
+        let path = temp_path("accessors");
+        let vehicle = Arc::new(MockVehicle::new(path.to_string_lossy().as_ref()));
+        let fetcher: Fetcher<String> = Fetcher::new(
+            "acc-name",
+            Duration::from_secs(300),
+            Arc::clone(&vehicle) as Arc<dyn Vehicle>,
+            None,
+            utf8_parser,
+            None,
+        );
+        // Parity Name()/Vehicle()/VehicleType().
+        assert_eq!(fetcher.name(), "acc-name");
+        assert_eq!(fetcher.vehicle().path(), vehicle.path());
+        assert_eq!(fetcher.vehicle_type(), VehicleType::Http);
+        // The mock's url()/proxy() trait surface (parity accessors).
+        let v = fetcher.vehicle();
+        assert_eq!(v.url(), format!("mock://{}", vehicle.path()));
+        assert_eq!(v.proxy(), "");
+    }
+
+    #[tokio::test]
+    async fn initial_bundle_parse_error_falls_back_to_remote() {
+        let path = temp_path("bundle-parse-fail");
+        let _ = std::fs::remove_file(&path);
+        let vehicle = Arc::new(MockVehicle::new(path.to_string_lossy().as_ref()));
+        vehicle.script_outcomes(vec![outcome(b"remote-ok")]);
+        let bundle: BundleReader = Arc::new(|| {
+            Ok(BundleBuf {
+                bytes: b"bad-bundle".to_vec(),
+                mod_time: Some(SystemTime::now()),
+            })
+        });
+        let parser = |buf: &[u8]| -> Result<String, std::io::Error> {
+            if buf == b"bad-bundle" {
+                Err(std::io::Error::other("bad bundle"))
+            } else {
+                utf8_parser(buf)
+            }
+        };
+        let fetcher: Fetcher<String> = Fetcher::new(
+            "bundle-parse-fail",
+            Duration::from_secs(300),
+            Arc::clone(&vehicle) as Arc<dyn Vehicle>,
+            Some(bundle),
+            parser,
+            None,
+        );
+        // Parity: a bundle PARSE error falls through to remote (unlike a
+        // bundle read error, which also falls through).
+        let contents = fetcher.initial().await.unwrap();
+        assert_eq!(contents.as_deref(), Some("remote-ok"));
+        // The bundle attempt added a backoff attempt; remote success reset it.
+        assert_eq!(fetcher.backoff_attempts(), 0.0);
+        fetcher.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn update_nil_buffer_with_different_hash_reports_same() {
+        let path = temp_path("nil-buffer-diff-hash");
+        let _ = std::fs::remove_file(&path);
+        let vehicle = Arc::new(MockVehicle::new(path.to_string_lossy().as_ref()));
+        let fetcher: Fetcher<String> = Fetcher::new(
+            "nil-buffer-diff-hash",
+            Duration::from_secs(300),
+            Arc::clone(&vehicle) as Arc<dyn Vehicle>,
+            None,
+            utf8_parser,
+            None,
+        );
+        fetcher.side_update(b"v1".to_vec()).unwrap();
+        // Parity nil-buffer contract: a nil buffer means "unchanged" EVEN
+        // when the hash differs (the reference treats the race as
+        // should-not-happen → no error, no write, state untouched).
+        vehicle.script_outcomes(vec![Ok(ReadOutcome {
+            buf: None,
+            hash: ContentHash::of(b"different"),
+        })]);
+        let (contents, same) = fetcher.update().await.unwrap();
+        assert_eq!(contents, None);
+        assert!(same);
+        // Only the side_update write happened.
+        assert_eq!(vehicle.write_count(), 1);
+        // The recorded hash stays v1: a following same-hash update still
+        // sees the pre-nil state.
+        vehicle.script_outcomes(vec![outcome(b"v1")]);
+        let (contents, same) = fetcher.update().await.unwrap();
+        assert_eq!(contents, None);
+        assert!(same);
+        fetcher.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn update_write_error_surfaces_and_state_untouched() {
+        let path = temp_path("write-error");
+        let _ = std::fs::remove_file(&path);
+        let vehicle = Arc::new(MockVehicle::new(path.to_string_lossy().as_ref()));
+        vehicle.fail_write.store(true, Ordering::Relaxed);
+        let fetcher: Fetcher<String> = Fetcher::new(
+            "write-error",
+            Duration::from_secs(300),
+            Arc::clone(&vehicle) as Arc<dyn Vehicle>,
+            None,
+            utf8_parser,
+            None,
+        );
+        // New content parses, but the write-back fails → error surfaced;
+        // parity: state stays untouched on a write error.
+        let err = fetcher.update().await.unwrap_err();
+        assert!(err.to_string().contains("disk full"));
+        // Retry with writes enabled: the SAME content applies (the failed
+        // attempt did not advance the recorded hash).
+        vehicle.fail_write.store(false, Ordering::Relaxed);
+        let (contents, same) = fetcher.update().await.unwrap();
+        assert_eq!(contents.as_deref(), Some("default"));
+        assert!(!same);
+        assert_eq!(vehicle.write_count(), 1);
+        fetcher.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn double_initial_same_file_restarts_watcher_without_touch() {
+        let path = temp_path("double-initial");
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"v1").unwrap();
+        let vehicle = Arc::new(FileVehicle::new(path.to_string_lossy().as_ref()));
+        let fetcher: Fetcher<String> = Fetcher::new(
+            "double-initial",
+            Duration::from_secs(300),
+            Arc::clone(&vehicle) as Arc<dyn Vehicle>,
+            None,
+            utf8_parser,
+            None,
+        );
+        let first = fetcher.initial().await.unwrap();
+        assert_eq!(first.as_deref(), Some("v1"));
+        // Second initial() with unchanged content: the same-hash path with
+        // update_file=false (File vehicle → no touch/write) yields no
+        // contents; the watcher task RESTARTS (the previous task is
+        // aborted — parity overwrites the watcher field).
+        let second = fetcher.initial().await.unwrap();
+        assert_eq!(second, None);
+        // The file is untouched (no chtimes, no write).
+        assert_eq!(std::fs::read(&path).unwrap(), b"v1");
+        fetcher.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pull_loop_backoff_acceleration_after_failed_ticks() {
+        let path = temp_path("backoff-accel");
+        let _ = std::fs::remove_file(&path);
+        // Local file with an OLD mtime (1 h) → initialInterval saturates to
+        // 0 → the forced refresh AND the first tick run immediately.
+        std::fs::write(&path, b"seed").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let vehicle = Arc::new(MockVehicle::new(path.to_string_lossy().as_ref()));
+        // Two parse failures, then success. Interval 60 s → Min 10 s,
+        // Max 60 s: after attempt=2 the backoff duration (40 s) is below
+        // the interval → the loop accelerates (parity pullLoop).
+        vehicle.script_outcomes(vec![outcome(b"bad1"), outcome(b"bad2"), outcome(b"good")]);
+        let parser = |buf: &[u8]| -> Result<String, std::io::Error> {
+            if buf.starts_with(b"bad") {
+                Err(std::io::Error::other("bad"))
+            } else {
+                utf8_parser(buf)
+            }
+        };
+        let fetcher: Fetcher<String> = Fetcher::new(
+            "backoff-accel",
+            Duration::from_secs(60),
+            Arc::clone(&vehicle) as Arc<dyn Vehicle>,
+            None,
+            parser,
+            None,
+        );
+        let contents = fetcher.initial().await.unwrap();
+        // Local seed parsed (no vehicle read yet).
+        assert_eq!(contents.as_deref(), Some("seed"));
+        // Virtual-time budget: the accelerated deadline is 40 s — poll past it.
+        for _ in 0..60 {
+            if vehicle.read_count() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        // Forced refresh + tick 1 (both parse failures) + tick 2 (success).
+        assert_eq!(vehicle.read_count(), 3);
+        // Success reset the attempt counter (the accelerated interval was
+        // computed while attempt > 0 — the acceleration branch ran).
+        assert_eq!(fetcher.backoff_attempts(), 0.0);
+        fetcher.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pull_loop_first_wait_shortened_by_failed_remote() {
+        let path = temp_path("backoff-first-wait");
+        let _ = std::fs::remove_file(&path);
+        // Local content the parser rejects, with a FRESH mtime.
+        std::fs::write(&path, b"bad-local").unwrap();
+        let vehicle = Arc::new(MockVehicle::new(path.to_string_lossy().as_ref()));
+        // The remote also fails parsing (attempt=1 before the loop starts);
+        // the loop tick then succeeds.
+        vehicle.script_outcomes(vec![outcome(b"bad-remote"), outcome(b"good")]);
+        let parser = |buf: &[u8]| -> Result<String, std::io::Error> {
+            if buf.starts_with(b"bad") {
+                Err(std::io::Error::other("bad"))
+            } else {
+                utf8_parser(buf)
+            }
+        };
+        let fetcher: Fetcher<String> = Fetcher::new(
+            "backoff-first-wait",
+            Duration::from_secs(60),
+            Arc::clone(&vehicle) as Arc<dyn Vehicle>,
+            None,
+            parser,
+            None,
+        );
+        // Local parse error → remote parse error: initial() surfaces the
+        // failure; updated_at stays at the fresh local mtime.
+        assert!(fetcher.initial().await.is_err());
+        // Loop start: initial = 60 s − ~0 = 60 s; attempt=1 → duration
+        // (20 s) < initial → the first wait shortens (parity fast retry —
+        // the initial-deadline acceleration assignment runs). The tick at
+        // +20 s reads "good" → success resets the counter.
+        for _ in 0..30 {
+            if vehicle.read_count() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        // Remote attempt + the tick success.
+        assert_eq!(vehicle.read_count(), 2);
+        assert_eq!(fetcher.backoff_attempts(), 0.0);
+        fetcher.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_until_times_out() {
+        // The predicate never holds → the 100-iteration budget expires and
+        // the helper reports false. Paused time keeps the 5 s virtual
+        // budget instant.
+        assert!(!wait_until(|| false).await);
     }
 }

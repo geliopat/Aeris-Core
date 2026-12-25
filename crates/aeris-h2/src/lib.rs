@@ -162,6 +162,8 @@ impl Error {
 fn pick_host(hosts: &[String]) -> Result<String, Error> {
     debug_assert!(!hosts.is_empty());
     let mut bytes = [0u8; 8];
+    // J (D-54): отказ CSPRNG недостижим в тестах (без unsafe не
+    // внедряется); fail-closed через Error::Random.
     aws_lc_rs::rand::fill(&mut bytes).map_err(|_| Error::Random)?;
     let idx = u64::from_le_bytes(bytes) as usize % hosts.len();
     Ok(hosts[idx].clone())
@@ -313,6 +315,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for H2Stream<S> {
                 return Poll::Ready(Ok(()));
             }
             let Some(recv) = this.recv.as_mut() else {
+                // J-class defensive: `poll_head` above either resolves the
+                // head (which sets `recv`) or returns an error, and the
+                // initial state always carries a head - so `recv == None`
+                // here is unreachable through the public surface. Fail
+                // closed anyway.
                 return Poll::Ready(Err(this.closed_error().into_io()));
             };
             match recv.poll_data(cx) {
@@ -323,6 +330,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for H2Stream<S> {
                     let len = chunk.len();
                     this.pending.extend_from_slice(&chunk);
                     if let Err(err) = recv.flow_control().release_capacity(len) {
+                        // J-class defensive: releasing exactly the length
+                        // of the chunk just received cannot overflow the
+                        // capacity accounting (the chunk was accounted
+                        // when received). Fail closed anyway.
                         return Poll::Ready(Err(Error::H2(err).into_io()));
                     }
                     // Цикл: выгрузим накопленное выше.
@@ -365,7 +376,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for H2Stream<S> {
         match this.send.send_data(Bytes::copy_from_slice(buf), false) {
             Ok(()) => {}
             Err(err) => {
-                // Ошибка отправки: стрим/соединение закрыты.
+                // J-class: the `connection_done` re-check is belt-and-
+                // braces - nothing between the early return above and
+                // here can set the flag - so the closed_error arm is
+                // unreachable today; kept so a future refactor that moves
+                // the check still reports the closed-state error rather
+                // than a raw h2 error.
                 let mapped = if this.connection_done {
                     this.closed_error()
                 } else {
@@ -419,6 +435,8 @@ where
         return Err(Error::InvalidConfig("hosts (:authority) must not be empty"));
     }
     // :authority — случайный элемент списка (оркл randv2.IntN).
+    // J (D-54): ошибка pick_host — только отказ CSPRNG (см. выше);
+    // ветка защитная.
     let host = pick_host(&config.hosts)?;
     // Валидный URI (повторная wire-проверка поверх разбора connect-слоя).
     let uri = http::uri::Builder::new()
@@ -432,6 +450,8 @@ where
                 .parse::<http::uri::PathAndQuery>()
                 .map_err(|_| Error::InvalidConfig("path"))?,
         )
+        // J-class defensive: scheme + authority + path_and_query are all
+        // set and individually validated above, so `build` cannot fail.
         .build()
         .map_err(|_| Error::InvalidConfig("request uri"))?;
 
@@ -456,6 +476,8 @@ where
 
     // PUT-запрос (оркл `h2.go establishConn`: Method PUT + заголовки
     // выше; тело потоковое — end_of_stream = false).
+    // J-class defensive: method + uri are set and the uri passed the
+    // `build` validation above, so the request builder cannot fail.
     let mut request = http::Request::builder()
         .method(http::Method::PUT)
         .uri(uri)
@@ -463,6 +485,8 @@ where
         .map_err(|_| Error::InvalidConfig("request"))?;
     *request.headers_mut() = headers;
 
+    // J (D-54): send_request сразу после успешного хендшейка не
+    // отбрасывает — ветка защитная (fail-closed).
     let (head, send) = send_request
         .send_request(request, false)
         .map_err(Error::H2)?;
@@ -550,5 +574,124 @@ mod tests {
                 .contains("connection closed")
         );
         assert!(Error::Random.to_string().contains("CSPRNG"));
+    }
+
+    /// Поток с всегда отказывающей ЗАПИСЬЮ — гонит h2-хендшейк в ветку
+    /// ошибки: клиентский хендшейк ленив (единственный I/O на нём —
+    /// запись префикса `bind_connection`), серверы и сокеты не нужны
+    /// (D-54 батч 3 срез 1).
+    struct FailingWrite;
+
+    impl AsyncRead for FailingWrite {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "probe",
+            )))
+        }
+    }
+
+    impl AsyncWrite for FailingWrite {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "probe",
+            )))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Отказ хендшейка → `Error::Handshake`; Display-ветка и `source()`
+    /// (цепочка к h2-ошибке) — D-54 батч 3 срез 1.
+    #[tokio::test]
+    async fn handshake_failure_maps_and_displays() {
+        use std::error::Error as _;
+        let config = H2Config {
+            hosts: vec!["probe.invalid".to_owned()],
+            path: String::new(),
+        };
+        let err = h2_connect(FailingWrite, &config).await.unwrap_err();
+        assert!(matches!(err, Error::Handshake(_)), "получено: {err:?}");
+        assert_eq!(err.to_string(), "h2: handshake failed");
+        assert!(err.source().is_some(), "h2-ошибка должна цепочиться");
+    }
+
+    /// Невалидный `:authority` отклоняется до хендшейка (повторная
+    /// wire-проверка; D-54 батч 3 срез 1). Единственный хост в списке —
+    /// выбор детерминирован; кандидаты — запрещанные символы URI.
+    #[tokio::test]
+    async fn invalid_authority_rejected() {
+        for host in ["host with space", "host\u{1}x"] {
+            let config = H2Config {
+                hosts: vec![host.to_owned()],
+                path: String::new(),
+            };
+            let err = h2_connect(FailingWrite, &config).await.unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidConfig(what) if *what == "host (:authority)"),
+                "{host:?}: получено {err:?}"
+            );
+        }
+    }
+
+    /// Невалидный `:path` отклоняется до хендшейка (повторная
+    /// wire-проверка; D-54 батч 3 срез 1).
+    #[tokio::test]
+    async fn invalid_path_rejected() {
+        for path in ["/bad\u{0}path", "/bad\u{1}path"] {
+            let config = H2Config {
+                hosts: vec!["probe.invalid".to_owned()],
+                path: path.to_owned(),
+            };
+            let err = h2_connect(FailingWrite, &config).await.unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidConfig(what) if *what == "path"),
+                "{path:?}: получено {err:?}"
+            );
+        }
+    }
+
+    /// Контракт проб-заглушки `FailingWrite`: хендшейк-тесты достигают
+    /// только записи, но остальная поверхность трейта закреплена здесь
+    /// — чтение отказывает `ConnectionReset`, flush/shutdown — `Ok(())`
+    /// (D-54 батч 3 срез 1).
+    #[test]
+    fn failing_write_probe_contract() {
+        // Пустой waker: стабы контекст не используют (Rust 1.85+).
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+        let mut io = FailingWrite;
+        let mut buf = [0u8; 4];
+        let mut rb = tokio::io::ReadBuf::new(&mut buf);
+        assert!(
+            matches!(
+                Pin::new(&mut io).poll_read(&mut cx, &mut rb),
+                Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset
+            ),
+            "чтение проб-заглушки должно отказывать"
+        );
+        assert!(matches!(
+            Pin::new(&mut io).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            Pin::new(&mut io).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
     }
 }

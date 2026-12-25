@@ -239,4 +239,92 @@ mod tests {
         assert!(got.contains_key("www.youtube.com"));
         fs::remove_file(&p).ok();
     }
+
+    // -- D-54 gap closure: empty shape, escapes, parser arms, IO errors --
+
+    #[test]
+    fn empty_map_roundtrip() {
+        // D-54: the "{}" fast path of parse_store.
+        let p = tmpfile("empty");
+        FakeIpStore::save(&p, &HashMap::new()).expect("save");
+        let got = FakeIpStore::load(&p).expect("load");
+        assert!(got.is_empty());
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn escape_roundtrip_special_chars() {
+        // D-54: names carrying quote/backslash/newline/CR/tab and a
+        // control char survive the save→load roundtrip through the
+        // escaper and unescaper arms.
+        let p = tmpfile("esc");
+        let mut map = HashMap::new();
+        map.insert(
+            "we\"ird\\name\n\t\r".to_string(),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 4)),
+        );
+        map.insert(
+            "ctrl\u{1}char".to_string(),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)),
+        );
+        FakeIpStore::save(&p, &map).expect("save");
+        let got = FakeIpStore::load(&p).expect("load");
+        assert_eq!(got, map);
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn unquote_escape_arms() {
+        // D-54: direct arms of the unescaper.
+        assert_eq!(unquote("\"\\q\""), ""); // unknown escape: dropped
+        assert_eq!(unquote("\"\\uD800\""), ""); // lone surrogate: dropped
+        assert_eq!(unquote("\"\\u0041\""), "A"); // valid BMP escape
+        assert_eq!(unquote("noquotes"), "noquotes"); // passthrough
+    }
+
+    #[test]
+    fn parse_json_string_arms() {
+        // D-54: string scanner arms (non-string, unterminated, escaped).
+        assert_eq!(parse_json_string("abc"), None);
+        assert_eq!(parse_json_string("\"abc"), None);
+        assert_eq!(parse_json_string("\"a\\\"b\""), Some(6));
+        assert_eq!(parse_json_string("\"abc\""), Some(5));
+    }
+
+    #[test]
+    fn corrupt_shapes_fail_closed() {
+        // D-54: structural corruptions the happy-path tests miss.
+        // Unquoted key.
+        let p = tmpfile("nokeyquote");
+        fs::write(&p, "{a.test:\"1.2.3.4\"}").expect("write");
+        assert!(matches!(
+            FakeIpStore::load(&p),
+            Err(FakeIpStoreError::Corrupt)
+        ));
+        // Missing colon between key and value.
+        fs::write(&p, "{\"a.test\" \"1.2.3.4\"}").expect("write");
+        assert!(matches!(
+            FakeIpStore::load(&p),
+            Err(FakeIpStoreError::Corrupt)
+        ));
+        // Unterminated value string.
+        fs::write(&p, "{\"a.test\":\"1.2.3.4}").expect("write");
+        assert!(matches!(
+            FakeIpStore::load(&p),
+            Err(FakeIpStoreError::Corrupt)
+        ));
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn load_non_notfound_error_is_io() {
+        // D-54: a read error that is NOT NotFound surfaces as Io — the
+        // store never silently degrades to an empty map on real errors.
+        // (A directory read is NOT usable as the probe: Windows reports
+        // it as NotFound (os 3), which the NotFound arm absorbs. An
+        // invalid-filename path gives os 123 → InvalidFilename.)
+        let bad = std::env::temp_dir().join("aeris<>invalid|name.json");
+        let err = FakeIpStore::load(&bad).expect_err("invalid name must fail");
+        assert!(matches!(err, FakeIpStoreError::Io(_)));
+    }
 }

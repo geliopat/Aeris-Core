@@ -64,6 +64,9 @@ pub mod varint;
 
 mod error;
 
+#[cfg(test)]
+mod test_harness;
+
 pub use cc::{CcConfig, CcType};
 pub use connect::{AuthInfo, ConnectOptions, Hysteria2Connection, connect};
 pub use error::{Error, ErrorKind, Result};
@@ -90,5 +93,23 @@ pub struct OsRng;
 impl Rng for OsRng {
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<()> {
         aws_lc_rs::rand::fill(buf).map_err(|_| Error::new(ErrorKind::CsprngFailure, "os rng"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// OsRng заполняет буфер через aws-lc-rs CSPRNG (D-30). 64 случайных
+    /// байта, совпадающих с заполненными нулями, — вероятность ~2^-512.
+    #[test]
+    fn os_rng_fills_buffer() {
+        let mut rng = OsRng;
+        let mut buf = [0u8; 64];
+        rng.fill_random(&mut buf).expect("os rng");
+        assert!(buf.iter().any(|&b| b != 0), "os rng produced all zeros");
+        // Пустой буфер — ок (CSPRNG не требует длины).
+        let mut empty: [u8; 0] = [];
+        rng.fill_random(&mut empty).expect("os rng empty");
     }
 }

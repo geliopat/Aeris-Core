@@ -133,6 +133,9 @@ impl CidrPrefix {
                 };
                 u128::from(a) & mask == u128::from(b) & mask
             }
+            // J (defensive, unreachable): the family check above already
+            // rejects mixed families, so only same-family pairs reach the
+            // arms; the fallback cannot be taken.
             _ => false,
         }
     }
@@ -1019,5 +1022,130 @@ mod tests {
         assert!(!rule.requires_resource());
         let rule = parse_line("GEOSITE,category-canonical,Proxy").unwrap();
         assert!(rule.requires_resource());
+    }
+
+    #[test]
+    fn aligned_prefix_guards_and_diagnostics_accessors() {
+        // `from_aligned` rejects out-of-range bit counts and non-aligned
+        // addresses (MRS range decomposition contract).
+        assert!(CidrPrefix::from_aligned("10.0.0.0".parse().unwrap(), 33).is_none());
+        assert!(CidrPrefix::from_aligned("2001:db8::".parse().unwrap(), 129).is_none());
+        assert!(CidrPrefix::from_aligned("10.0.0.1".parse().unwrap(), 24).is_none());
+        assert!(CidrPrefix::from_aligned("2001:db8::1".parse().unwrap(), 32).is_none());
+        let prefix = CidrPrefix::from_aligned("10.0.0.0".parse().unwrap(), 24).expect("aligned");
+        assert!(prefix.contains("10.0.0.7".parse().unwrap()));
+        // Mixed families never match (the early guard makes the catch-all
+        // arm of `contains` defensive only).
+        assert!(!prefix.contains("2001:db8::1".parse().unwrap()));
+
+        // Diagnostics accessors across the variant set the engine warns on.
+        assert_eq!(
+            parse_line("DOMAIN-KEYWORD,ads,DIRECT").unwrap().type_name(),
+            "DOMAIN-KEYWORD"
+        );
+        assert_eq!(
+            parse_line("IP-CIDR,10.0.0.0/8,DIRECT").unwrap().type_name(),
+            "IP-CIDR"
+        );
+        assert_eq!(
+            parse_line("PROCESS-NAME,a.exe,DIRECT").unwrap().type_name(),
+            "PROCESS-NAME"
+        );
+        assert_eq!(
+            parse_line(r"PROCESS-PATH,C:\Apps\a.exe,DIRECT")
+                .unwrap()
+                .type_name(),
+            "PROCESS-PATH"
+        );
+        assert_eq!(
+            parse_line("AND,((DOMAIN,a.com)),Proxy")
+                .unwrap()
+                .type_name(),
+            "AND"
+        );
+        assert_eq!(
+            parse_line("OR,((DOMAIN,a.com)),Proxy").unwrap().type_name(),
+            "OR"
+        );
+        // NOT rejects the single-paren form (zero surviving groups,
+        // reference parity) — the double-paren form is the valid shape.
+        assert_eq!(
+            parse_line("NOT,((DOMAIN,a.com)),Proxy")
+                .unwrap()
+                .type_name(),
+            "NOT"
+        );
+        let sub = parse_line("SUB-RULE,(DOMAIN,a.com),set1").unwrap();
+        assert_eq!(sub.type_name(), "SUB-RULE");
+        // SubRule exposes the set name (diagnostics), not a target.
+        assert_eq!(sub.target(), "set1");
+        assert_eq!(parse_line("MATCH,Proxy").unwrap().type_name(), "MATCH");
+        let deferred = parse_line("DST-PORT,80,DIRECT").unwrap();
+        assert_eq!(deferred.type_name(), "DST-PORT");
+        // Unsupported exposes its written target.
+        assert_eq!(deferred.target(), "DIRECT");
+    }
+
+    #[test]
+    fn logic_shape_errors_parity() {
+        // A logic type with no parts at all lacks its target.
+        assert!(matches!(
+            parse_line("AND").unwrap_err(),
+            ParseError::MissingTarget
+        ));
+        // A deferred (inert) type still requires a target, reference format
+        // check parity; an empty trailing target is the same error.
+        assert!(matches!(
+            parse_line("DST-PORT").unwrap_err(),
+            ParseError::MissingTarget
+        ));
+        assert!(matches!(
+            parse_line("DST-PORT,").unwrap_err(),
+            ParseError::MissingTarget
+        ));
+        // Unbalanced parentheses inside a logic payload: the payload still
+        // starts with `(` and ends with `)`, so the stack check fires.
+        let err = parse_line("AND,((a),(b),Proxy").unwrap_err();
+        assert!(matches!(err, ParseError::Logic(ref m) if m == "format error is missing )"));
+        // SUB-RULE must contain exactly one rule (reference parity). The
+        // zero-group shape (a payload without inner parentheses: the whole
+        // range is skipped, nothing survives) reaches the count check.
+        let err = parse_line("SUB-RULE,DOMAIN,set1").unwrap_err();
+        assert!(matches!(
+            err,
+            ParseError::Logic(ref m) if m == "Sub-Rule rule must contain one rule"
+        ));
+    }
+
+    #[test]
+    fn inner_logic_rule_type_arms() {
+        // Every simple-type arm inside a logic group compiles; inner rules
+        // carry no target of their own.
+        let rule = parse_line(
+            "AND,(GEOIP,RU),(GEOSITE,category-ads),(IP-ASN,15169),\
+             (PROCESS-PATH,C:\\p\\a.exe),(DOMAIN-KEYWORD,ads),Proxy",
+        )
+        .unwrap();
+        match rule {
+            Rule::And { rules, target } => {
+                assert_eq!(target, "Proxy");
+                assert_eq!(rules.len(), 5);
+                assert!(matches!(rules[0], Rule::GeoIp { ref payload, .. } if payload == "RU"));
+                assert!(matches!(
+                    rules[1],
+                    Rule::GeoSite { ref payload, .. } if payload == "category-ads"
+                ));
+                assert!(matches!(
+                    rules[2],
+                    Rule::IpAsn { ref payload, .. } if payload == "15169"
+                ));
+                assert!(matches!(rules[3], Rule::ProcessPath { .. }));
+                assert!(matches!(
+                    rules[4],
+                    Rule::DomainKeyword { ref payload, .. } if payload == "ads"
+                ));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

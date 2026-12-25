@@ -200,6 +200,20 @@ mod tests {
         }
     }
 
+    /// D-54: transport echoing a valid response but with a corrupted id —
+    /// exercises the sequential anti-spoofing mismatch arm.
+    struct WrongIdTransport;
+    impl DnsTransport for WrongIdTransport {
+        fn query(&self, wire: &[u8]) -> Result<Vec<u8>, crate::transports::DnsTransportError> {
+            let mut out = EchoTransport(std::time::Duration::ZERO).query(wire)?;
+            out[0] ^= 0xFF; // corrupt the echoed transaction id
+            Ok(out)
+        }
+        fn describe(&self) -> String {
+            "wrongid://test".into()
+        }
+    }
+
     #[test]
     fn racing_picks_valid_over_garbage_and_dead() {
         let mut client = DnsClient::new(
@@ -275,5 +289,80 @@ mod tests {
             addr: SocketAddr::from(([127, 0, 0, 1], 53)),
         })]);
         assert_eq!(client.describe(), vec!["tcp://127.0.0.1:53"]);
+    }
+
+    // -- D-54: sequential resolve arms, racing cache hit, describe arms --
+
+    #[test]
+    fn sequential_resolve_caches_valid_answer() {
+        // D-54: the Ok/id-match/cache arm of sequential resolve.
+        let mut client = build_client(vec![Arc::new(EchoTransport(std::time::Duration::ZERO))]);
+        let resp = client
+            .resolve("seq.example", Qtype::A)
+            .expect("valid answer");
+        assert!(!resp.answers.is_empty());
+        // Swap the chain to dead: the cache must still serve the answer.
+        client.transports = vec![Arc::new(DeadTransport)];
+        let again = client.resolve("seq.example", Qtype::A).expect("cache hit");
+        assert_eq!(again.rcode, resp.rcode);
+    }
+
+    #[test]
+    fn sequential_id_mismatch_rejected() {
+        // D-54: anti-spoofing id check on the sequential path.
+        let mut client = build_client(vec![Arc::new(WrongIdTransport), Arc::new(DeadTransport)]);
+        let err = client
+            .resolve("id.example", Qtype::A)
+            .expect_err("mismatch must fail");
+        match err {
+            DnsResolveError::AllTransportsFailed(msg) => {
+                assert!(msg.contains("id mismatch"), "msg = {msg}");
+            }
+            other => panic!("expected AllTransportsFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sequential_garbage_falls_through() {
+        // D-54: the wire-parse error arm of sequential resolve — garbage
+        // is recorded and the chain continues to a valid responder.
+        let mut client = build_client(vec![
+            Arc::new(GarbageTransport),
+            Arc::new(EchoTransport(std::time::Duration::ZERO)),
+        ]);
+        let resp = client.resolve("garb.example", Qtype::A).expect("echo wins");
+        assert!(!resp.answers.is_empty());
+    }
+
+    #[test]
+    fn racing_cache_hit_short_circuits() {
+        // D-54: resolve_racing serves cached entries before touching any
+        // transport (a dead chain must not matter).
+        let mut client = build_client(vec![Arc::new(DeadTransport)]);
+        client.cache.put(
+            "rc.example",
+            Qtype::A,
+            DnsResponse {
+                id: 1,
+                rcode: 0,
+                truncated: false,
+                answers: vec![],
+            },
+        );
+        let resp = client
+            .resolve_racing("rc.example", Qtype::A)
+            .expect("cache hit");
+        assert_eq!(resp.rcode, 0);
+    }
+
+    #[test]
+    fn transport_describe_strings() {
+        // D-54: diagnostic descriptors of the fake transports.
+        assert_eq!(GarbageTransport.describe(), "garbage://test");
+        assert_eq!(
+            EchoTransport(std::time::Duration::ZERO).describe(),
+            "echo://test"
+        );
+        assert_eq!(WrongIdTransport.describe(), "wrongid://test");
     }
 }

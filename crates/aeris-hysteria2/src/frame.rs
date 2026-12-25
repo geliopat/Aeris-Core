@@ -496,4 +496,318 @@ mod tests {
             ErrorKind::InvalidAddress
         );
     }
+
+    // --- decode_tcp_request: каждая ветка отказов ---
+
+    /// Собрать «тело» запроса (без 0x401) из полей для тестов отказов.
+    fn tcp_request_body(addr_len: u64, addr: &[u8], pad_len: u64, pad: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        varint::append(&mut buf, addr_len).unwrap();
+        buf.extend_from_slice(addr);
+        varint::append(&mut buf, pad_len).unwrap();
+        buf.extend_from_slice(pad);
+        buf
+    }
+
+    #[test]
+    fn decode_tcp_request_all_failure_branches() {
+        // Пустой буфер: варинт addrLen не читается.
+        assert_eq!(
+            decode_tcp_request(&[]).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // addrLen = 0.
+        assert_eq!(
+            decode_tcp_request(&tcp_request_body(0, b"", 0, b""))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidAddress
+        );
+        // addrLen > MAX_ADDRESS_LENGTH (до чтения байтов адреса).
+        let too_long = MAX_ADDRESS_LENGTH as u64 + 1;
+        assert_eq!(
+            decode_tcp_request(&tcp_request_body(too_long, b"a:b", 0, b""))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidAddress
+        );
+        // Адрес заявлен, но буфер короче.
+        assert_eq!(
+            decode_tcp_request(&tcp_request_body(5, b"a:b", 0, b""))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Truncated
+        );
+        // Адрес не-UTF-8.
+        assert_eq!(
+            decode_tcp_request(&tcp_request_body(2, &[0xff, 0xfe], 0, b""))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidAddress
+        );
+        // Варинт padLen усечён (буфер обрывается сразу после адреса).
+        let mut truncated_pad_varint = tcp_request_body(3, b"a:b", 0, b"");
+        truncated_pad_varint.truncate(4); // варинт padLen не влезает
+        assert_eq!(
+            decode_tcp_request(&truncated_pad_varint)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Truncated
+        );
+        // padLen > MAX_PADDING_LENGTH.
+        assert_eq!(
+            decode_tcp_request(&tcp_request_body(
+                3,
+                b"a:b",
+                MAX_PADDING_LENGTH as u64 + 1,
+                b""
+            ))
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidFrame
+        );
+        // Паддинг усечён.
+        assert_eq!(
+            decode_tcp_request(&tcp_request_body(3, b"a:b", 10, &[1, 2, 3]))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Truncated
+        );
+    }
+
+    #[test]
+    fn decode_tcp_request_boundaries_and_trailing() {
+        // Адрес ровно MAX_ADDRESS_LENGTH — допустим (граница включения).
+        let addr = "a".repeat(MAX_ADDRESS_LENGTH);
+        let body = tcp_request_body(addr.len() as u64, addr.as_bytes(), 0, b"");
+        let (decoded, consumed) = decode_tcp_request(&body).unwrap();
+        assert_eq!(decoded, addr);
+        assert_eq!(consumed, body.len());
+        // Паддинг ровно MAX_PADDING_LENGTH — допустим.
+        let pad = vec![0x61; MAX_PADDING_LENGTH];
+        let body = tcp_request_body(3, b"a:b", pad.len() as u64, &pad);
+        let (decoded, consumed) = decode_tcp_request(&body).unwrap();
+        assert_eq!(decoded, "a:b");
+        assert_eq!(consumed, body.len());
+        // Хвостовые байты после кадра игнорируются (возвращается consumed).
+        let mut body = tcp_request_body(3, b"a:b", 2, b"xy");
+        body.extend_from_slice(b"trailing-junk");
+        let (decoded, consumed) = decode_tcp_request(&body).unwrap();
+        assert_eq!(decoded, "a:b");
+        assert_eq!(consumed, body.len() - b"trailing-junk".len());
+    }
+
+    // --- encode_tcp_response: ветки отказов ---
+
+    #[test]
+    fn encode_tcp_response_rejects_oversize() {
+        let long_msg = "m".repeat(MAX_MESSAGE_LENGTH + 1);
+        assert_eq!(
+            encode_tcp_response(true, &long_msg, b"")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidFrame
+        );
+        let big_pad = vec![0u8; MAX_PADDING_LENGTH + 1];
+        assert_eq!(
+            encode_tcp_response(true, "ok", &big_pad)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidFrame
+        );
+        // Границы включения: сообщение ровно MAX, паддинг ровно MAX.
+        let ok_msg = "m".repeat(MAX_MESSAGE_LENGTH);
+        let ok_pad = vec![0x62; MAX_PADDING_LENGTH];
+        let enc = encode_tcp_response(false, &ok_msg, &ok_pad).unwrap();
+        let (ok, msg, consumed) = decode_tcp_response(&enc).unwrap();
+        assert!(!ok);
+        assert_eq!(msg.len(), MAX_MESSAGE_LENGTH);
+        assert_eq!(consumed, enc.len());
+    }
+
+    // --- decode_tcp_response: каждая ветка отказов ---
+
+    #[test]
+    fn decode_tcp_response_all_failure_branches() {
+        // Пустой буфер (нет даже status-байта).
+        assert_eq!(
+            decode_tcp_response(&[]).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // Варинт msgLen усечён.
+        assert_eq!(
+            decode_tcp_response(&[0x00, 0x40]).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // msgLen > MAX_MESSAGE_LENGTH.
+        let mut buf = vec![0x00];
+        varint::append(&mut buf, MAX_MESSAGE_LENGTH as u64 + 1).unwrap();
+        assert_eq!(
+            decode_tcp_response(&buf).unwrap_err().kind(),
+            ErrorKind::InvalidFrame
+        );
+        // Сообщение усечено.
+        let mut buf = vec![0x00];
+        varint::append(&mut buf, 10).unwrap();
+        buf.extend_from_slice(b"short");
+        assert_eq!(
+            decode_tcp_response(&buf).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // Сообщение не-UTF-8.
+        let mut buf = vec![0x00];
+        varint::append(&mut buf, 2).unwrap();
+        buf.extend_from_slice(&[0xff, 0xfe]);
+        assert_eq!(
+            decode_tcp_response(&buf).unwrap_err().kind(),
+            ErrorKind::InvalidFrame
+        );
+        // Варинт padLen усечён (после сообщения).
+        let mut buf = vec![0x00];
+        varint::append(&mut buf, 1).unwrap();
+        buf.push(b'x');
+        buf.push(0x40); // префикс 2-байтного варинта, второго байта нет
+        assert_eq!(
+            decode_tcp_response(&buf).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // padLen > MAX_PADDING_LENGTH.
+        let mut buf = vec![0x00];
+        varint::append(&mut buf, 0).unwrap();
+        varint::append(&mut buf, MAX_PADDING_LENGTH as u64 + 1).unwrap();
+        assert_eq!(
+            decode_tcp_response(&buf).unwrap_err().kind(),
+            ErrorKind::InvalidFrame
+        );
+        // Паддинг усечён.
+        let mut buf = vec![0x00];
+        varint::append(&mut buf, 0).unwrap();
+        varint::append(&mut buf, 100).unwrap();
+        buf.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            decode_tcp_response(&buf).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+    }
+
+    #[test]
+    fn decode_tcp_response_status_byte_semantics() {
+        // Reference: status == 0 → ok; ЛЮБОЙ другой байт → ошибка (значение
+        // самого байта не валидируется).
+        for status in [0x01u8, 0x02, 0x7f, 0xff] {
+            let mut buf = vec![status];
+            varint::append(&mut buf, 0).unwrap(); // пустое сообщение
+            varint::append(&mut buf, 0).unwrap(); // пустой паддинг
+            let (ok, msg, consumed) = decode_tcp_response(&buf).unwrap();
+            assert!(!ok, "status {status:#04x} должен означать ошибку");
+            assert!(msg.is_empty());
+            assert_eq!(consumed, buf.len());
+        }
+    }
+
+    // --- UDP: границы, длинный адрес, фрагмент-поля, экстремумы ---
+
+    #[test]
+    fn udp_message_address_boundaries() {
+        // Адрес ровно MAX_MESSAGE_LENGTH — допустим (encode и decode).
+        let addr = "h".repeat(MAX_MESSAGE_LENGTH);
+        let msg = UdpMessage {
+            session_id: 7,
+            packet_id: 8,
+            frag_id: 0,
+            frag_count: 1,
+            addr: addr.clone(),
+            data: vec![0x01],
+        };
+        let enc = encode_udp_message(&msg).unwrap();
+        let dec = decode_udp_message(&enc).unwrap();
+        assert_eq!(dec.addr, addr);
+        // Адрес > MAX_MESSAGE_LENGTH → отказ encode (fail-closed).
+        let too_long = UdpMessage {
+            addr: "h".repeat(MAX_MESSAGE_LENGTH + 1),
+            ..msg.clone()
+        };
+        assert_eq!(
+            encode_udp_message(&too_long).unwrap_err().kind(),
+            ErrorKind::InvalidAddress
+        );
+    }
+
+    #[test]
+    fn udp_message_decode_rejects_bad_addresses() {
+        // addrLen > MAX_MESSAGE_LENGTH: заголовок 8 байт + варинт длины.
+        let mut buf = vec![0u8; 8];
+        varint::append(&mut buf, MAX_MESSAGE_LENGTH as u64 + 1).unwrap();
+        buf.extend_from_slice(&[0u8; 4]); // хвост, чтобы буфер не был пуст
+        assert_eq!(
+            decode_udp_message(&buf).unwrap_err().kind(),
+            ErrorKind::InvalidAddress
+        );
+        // Адрес заявлен, но усечён.
+        let mut buf = vec![0u8; 8];
+        varint::append(&mut buf, 10).unwrap();
+        buf.extend_from_slice(b"short");
+        assert_eq!(
+            decode_udp_message(&buf).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // Адрес не-UTF-8 (с валидным хвостом-данными).
+        let mut buf = vec![0u8; 8];
+        varint::append(&mut buf, 2).unwrap();
+        buf.extend_from_slice(&[0xff, 0xfe, 0x00]);
+        assert_eq!(
+            decode_udp_message(&buf).unwrap_err().kind(),
+            ErrorKind::InvalidAddress
+        );
+        // Варинт addrLen усечён (префикс 2 байт, есть только первый).
+        let mut buf = vec![0u8; 9];
+        buf[8] = 0x40;
+        assert_eq!(
+            decode_udp_message(&buf).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+    }
+
+    #[test]
+    fn udp_message_long_addr_varint_width_and_fields() {
+        // Адрес длиной 100 → варинт длины 2-байтный: header_size учитывает
+        // фактическую ширину.
+        let addr = "z".repeat(100);
+        let msg = UdpMessage {
+            session_id: u32::MAX,
+            packet_id: u16::MAX,
+            frag_id: 200,
+            frag_count: 250,
+            addr: addr.clone(),
+            data: vec![0xa5; 300],
+        };
+        // 8 фикс + 2 (варинт 100) + 100 = 110.
+        assert_eq!(msg.header_size(), 110);
+        assert_eq!(msg.size(), 410);
+        let enc = encode_udp_message(&msg).unwrap();
+        assert_eq!(enc.len(), 410);
+        let dec = decode_udp_message(&enc).unwrap();
+        assert_eq!(dec, msg);
+        // Экстремальные session_id/packet_id сохранились (BE-порядок).
+        assert_eq!(dec.session_id, u32::MAX);
+        assert_eq!(dec.packet_id, u16::MAX);
+        assert_eq!(dec.frag_id, 200);
+        assert_eq!(dec.frag_count, 250);
+    }
+
+    #[test]
+    fn udp_message_minimal_payload() {
+        // Минимальный валидный кадр: 8 + 1 (addrLen) + 1 (адрес) + 1 (данные).
+        let msg = UdpMessage {
+            session_id: 0,
+            packet_id: 0,
+            frag_id: 0,
+            frag_count: 1,
+            addr: "a".to_owned(),
+            data: vec![0xff],
+        };
+        let enc = encode_udp_message(&msg).unwrap();
+        assert_eq!(enc, vec![0, 0, 0, 0, 0, 0, 0, 1, 1, b'a', 0xff]);
+        assert_eq!(decode_udp_message(&enc).unwrap(), msg);
+    }
 }

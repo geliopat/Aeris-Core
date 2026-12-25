@@ -148,6 +148,11 @@ where
     });
 
     let end_of_stream = body.is_none();
+    // J (D-54 б3): `send_request`/`send_data` — синхронные вызовы сразу после
+    // `handshake` без точки ожидания между ними (спавненному таску соединения
+    // ещё не давали выполняться), поэтому соединение/стрим не может быть в
+    // терминальном состоянии: Err-амы ниже недостижимы дефенсивно. Оставлены
+    // fail-closed.
     let (response_future, mut send_stream) = send_request
         .send_request(request, end_of_stream)
         .map_err(|_| Error::Transport)?;
@@ -188,6 +193,10 @@ where
                 // exact Edge cadence documented above).
                 let len = frame.len();
                 buf.extend_from_slice(&frame);
+                // J (D-54 б3): release_capacity ошибается только при
+                // освобждении больше принятой ёмкости или при sz >
+                // MAX_WINDOW_SIZE (h2 share.rs) — сразу после потребления
+                // фрейма длиной ≤ окна это недостижимо; дефенсивный break.
                 if recv_stream.flow_control().release_capacity(len).is_err() {
                     break;
                 }
@@ -242,6 +251,8 @@ where
         .map_err(|_| Error::Transport)?;
 
     let end_of_stream = body.is_none();
+    // J (D-54 б3): как в spawned-варианте — синхронные вызовы сразу после
+    // handshake без точки ожидания; Err-амы недостижимы дефенсивно.
     let (mut response_future, mut send_stream) = send_request
         .send_request(request, end_of_stream)
         .map_err(|_| Error::Transport)?;
@@ -294,6 +305,8 @@ where
                 // молча усечётся по 5-секундному бюджету.
                 let len = frame.len();
                 buf.extend_from_slice(&frame);
+                // J (D-54 б3): как в spawned-варианте — дефенсивный break
+                // (освободить можно ровно потреблённую ёмкость фрейма).
                 if recv_stream.flow_control().release_capacity(len).is_err() {
                     break;
                 }
@@ -344,6 +357,8 @@ where
         .handshake(stream)
         .await
         .map_err(|_| Error::Transport)?;
+    // J (D-54 б3): синхронные вызовы сразу после handshake без точки
+    // ожидания; Err-амы недостижимы дефенсивно (см. spawned-вариант).
     let (_response_future, mut send_stream) = send_request
         .send_request(request, false)
         .map_err(|_| Error::Transport)?;
@@ -410,6 +425,9 @@ where
     });
 
     let streaming = body_rx.is_some();
+    // J (D-54 б3): синхронный вызов сразу после handshake (спавн соединения
+    // не даёт таску выполняться — точки ожидания нет); Err-ама недостижима
+    // дефенсивно.
     let (response_future, mut send_stream) = send_request
         .send_request(request, !streaming)
         .map_err(|_| Error::Transport)?;
@@ -485,6 +503,9 @@ where
         let _ = connection.await;
     });
 
+    // J (D-54 б3): синхронный вызов сразу после handshake (спавн соединения
+    // не даёт таска выполняться — точки ожидания нет); Err-ама недостижима
+    // дефенсивно.
     let (_response_future, mut send_stream) = send_request
         .send_request(request, false)
         .map_err(|_| Error::Transport)?;
@@ -561,5 +582,56 @@ mod tests {
             h2_builder_for_profile(None).initial_target_connection_window_size(),
             Some(CHROMIUM_CONN_WINDOW)
         );
+    }
+
+    /// D-54 б3: status-check boundaries around the 2xx window (the open path
+    /// routes every status through here).
+    #[test]
+    fn expect_success_h2_boundaries() {
+        assert!(matches!(
+            expect_success_h2(199),
+            Err(Error::UnexpectedStatus(199))
+        ));
+        assert_eq!(expect_success_h2(200), Ok(()));
+        assert_eq!(expect_success_h2(204), Ok(()));
+        assert_eq!(expect_success_h2(299), Ok(()));
+        assert!(matches!(
+            expect_success_h2(300),
+            Err(Error::UnexpectedStatus(300))
+        ));
+        assert!(matches!(
+            expect_success_h2(404),
+            Err(Error::UnexpectedStatus(404))
+        ));
+        assert!(matches!(
+            expect_success_h2(500),
+            Err(Error::UnexpectedStatus(500))
+        ));
+    }
+
+    /// D-54 б3: `prepared_body` maps every [`BodyKind`] variant — Empty →
+    /// None, Bytes → Some, Stream → fail-closed StreamNotSupported.
+    #[test]
+    fn prepared_body_maps_all_kinds() {
+        let mk = |body: aeris_xhttp::BodyKind| aeris_xhttp::PreparedRequest {
+            method: "GET".to_string(),
+            path: "/xhttp/SESS".to_string(),
+            query: vec![],
+            headers: vec![],
+            cookies: vec![],
+            body,
+        };
+        assert_eq!(
+            prepared_body(&mk(aeris_xhttp::BodyKind::Empty)).unwrap(),
+            None
+        );
+        assert_eq!(
+            prepared_body(&mk(aeris_xhttp::BodyKind::Bytes(vec![1, 2, 3]))).unwrap(),
+            Some(Bytes::from_static(&[1, 2, 3]))
+        );
+        assert!(matches!(
+            prepared_body(&mk(aeris_xhttp::BodyKind::Stream)),
+            Err(Error::StreamNotSupported)
+        ));
     }
 }

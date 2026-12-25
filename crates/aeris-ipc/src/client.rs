@@ -312,6 +312,8 @@ fn connect_with_retry(pipe_name: &str) -> Result<ClientPipe, IpcError> {
             }
         }
     }
-    Err(last_error
-        .unwrap_or_else(|| IpcError::new(ErrorCode::NotFound, "pipe endpoint is not available")))
+    // CONNECT_ATTEMPTS >= 1, so the loop body runs at least once and records
+    // an error on every non-returning iteration; a last error always exists.
+    // (The former `unwrap_or_else` fallback here was unreachable dead code.)
+    Err(last_error.expect("the retry loop always records an error"))
 }

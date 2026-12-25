@@ -122,3 +122,88 @@ impl std::error::Error for Error {}
 
 /// Crate result alias.
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Стабильные machine-readable имена ВСЕХ вариантов (контракт логов/
+    /// тестов: строка закреплена за вариантом навсегда).
+    #[test]
+    fn error_kind_as_str_stable_names() {
+        let expected: [(ErrorKind, &str); 12] = [
+            (ErrorKind::InvalidAddress, "invalid_address"),
+            (ErrorKind::InvalidFrame, "invalid_frame"),
+            (ErrorKind::Truncated, "truncated"),
+            (ErrorKind::Varint, "varint"),
+            (ErrorKind::Eof, "eof"),
+            (ErrorKind::Io, "io"),
+            (ErrorKind::CsprngFailure, "csprng_failure"),
+            (ErrorKind::DialFailed, "dial_failed"),
+            (ErrorKind::AuthFailed, "auth_failed"),
+            (ErrorKind::Unsupported, "unsupported"),
+            (ErrorKind::InvalidConfig, "invalid_config"),
+            (ErrorKind::Closed, "closed"),
+        ];
+        for (kind, name) in expected {
+            assert_eq!(kind.as_str(), name, "имя варианта {} изменилось", name);
+        }
+        // Isolated: как каждое имя уникально (машиночитаемый контракт).
+        let mut names: Vec<&str> = expected.iter().map(|&(_, n)| n).collect();
+        let len = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), len, "имена вариантов должны быть уникальны");
+    }
+
+    #[test]
+    fn accessors_and_clone_eq() {
+        let err = Error::new(ErrorKind::Io, "disk gone");
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert_eq!(err.detail(), "disk gone");
+        assert_eq!(err.context(), None);
+        // Clone + Eq: типичный сценарий сравнения ошибок в ретраях.
+        let cloned = err.clone();
+        assert_eq!(cloned, err);
+        assert_ne!(cloned, Error::new(ErrorKind::Io, "other"));
+        assert_ne!(
+            Error::new(ErrorKind::Io, "same"),
+            Error::new(ErrorKind::Eof, "same")
+        );
+    }
+
+    #[test]
+    fn display_without_and_with_context() {
+        let plain = Error::new(ErrorKind::InvalidFrame, "bad frame");
+        assert_eq!(plain.to_string(), "hysteria2: invalid_frame (bad frame)");
+        let ctx = Error::with_context(ErrorKind::DialFailed, "server refused dial", "boom: why");
+        assert_eq!(
+            ctx.to_string(),
+            "hysteria2: dial_failed (server refused dial): boom: why"
+        );
+        assert_eq!(ctx.context(), Some("boom: why"));
+        // Debug-представление содержит kind/detail (производный Debug).
+        let dbg = format!("{:?}", ctx);
+        assert!(dbg.contains("DialFailed"), "{dbg}");
+        assert!(dbg.contains("server refused dial"), "{dbg}");
+    }
+
+    #[test]
+    fn std_error_impl_no_source() {
+        use std::error::Error as _;
+        let err = Error::with_context(ErrorKind::Io, "io", "ctx");
+        // У ошибки крейта нет причины-источника (контекст — не source).
+        assert!(err.source().is_none());
+    }
+
+    /// Fail-closed + секреты: конструкторы не фильтруют контент, но крейт
+    /// кладёт в detail/context только не-секретные строки (контракт модуля).
+    /// Проверяем, что пустой context через with_context("") остаётся Some("")
+    /// (не подменяется None) — ветка форматирования Display с пустым контекстом.
+    #[test]
+    fn empty_context_renders_trailing_colon() {
+        let err = Error::with_context(ErrorKind::Closed, "gone", "");
+        assert_eq!(err.context(), Some(""));
+        assert_eq!(err.to_string(), "hysteria2: closed (gone): ");
+    }
+}

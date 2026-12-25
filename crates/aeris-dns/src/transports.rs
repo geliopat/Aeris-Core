@@ -112,6 +112,13 @@ impl DnsTransport for DotTransport {
         let mut framed = vec![0u8; 2 + wire.len()];
         framed[..2].copy_from_slice(&(wire.len() as u16).to_be_bytes());
         framed[2..].copy_from_slice(wire);
+        // D-54 fix: the framed query must enter the TLS writer before
+        // write_tls flushes — previously it was built but never handed
+        // over, so the server never received a query and the client
+        // blocked until the IO timeout.
+        tls.writer()
+            .write_all(&framed)
+            .map_err(|e: std::io::Error| DnsTransportError::Io(e.to_string()))?;
         tls.write_tls(&mut stream).map_err(io_err)?;
         stream.flush().map_err(io_err)?;
         read_tls_framed(&mut tls, &mut stream)
@@ -316,5 +323,48 @@ mod tests {
         let mut raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n\r\n".to_vec();
         raw.extend_from_slice(b"DNSBODY");
         assert_eq!(parse_doh_response(&raw).expect("ok"), b"DNSBODY");
+    }
+
+    // -- D-54 gap closure: describe surfaces, error-mapping arms --
+
+    #[test]
+    fn udp_describe_surface() {
+        // D-54: diagnostics descriptor never leaks beyond the endpoint.
+        let t = UdpTransport {
+            addr: SocketAddr::from(([198, 51, 100, 1], 53)),
+        };
+        assert_eq!(t.describe(), "udp://198.51.100.1:53");
+        let t = TcpTransport {
+            addr: SocketAddr::from(([198, 51, 100, 1], 53)),
+        };
+        assert_eq!(t.describe(), "tcp://198.51.100.1:53");
+    }
+
+    #[test]
+    fn doh_empty_body_is_closed_early() {
+        // D-54: a 200 with an empty body carries no DNS message.
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert!(matches!(
+            parse_doh_response(raw),
+            Err(DnsTransportError::ClosedEarly)
+        ));
+    }
+
+    #[test]
+    fn io_error_mapping_arms() {
+        // D-54: the timeout classification arm (a live 8s timeout test
+        // would only re-prove the same mapping slowly).
+        let timed_out = io_err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        assert!(matches!(timed_out, DnsTransportError::Timeout));
+        let other = io_err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert!(matches!(other, DnsTransportError::Io(_)));
+    }
+
+    #[test]
+    fn tls_error_mapping_arm() {
+        // D-54: rustls errors surface as typed Tls without payload echo.
+        let e = tls_err(rustls::Error::General("synthetic failure".to_owned()));
+        assert!(matches!(e, DnsTransportError::Tls(_)));
+        assert!(e.to_string().contains("synthetic failure"));
     }
 }

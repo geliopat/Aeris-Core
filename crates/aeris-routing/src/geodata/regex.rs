@@ -208,6 +208,8 @@ fn in_shortcut(kind: char, c: char) -> bool {
         'd' => c.is_ascii_digit(),
         'w' => c.is_ascii_alphanumeric() || c == '_',
         's' => matches!(c, '\t' | '\n' | '\u{C}' | '\r' | ' '),
+        // Defensive: members are only built via `shortcut_members`, which
+        // lowercases the d/w/s vocabulary, so this arm cannot fire.
         _ => false,
     }
 }
@@ -488,6 +490,8 @@ impl Parser<'_> {
                 Some('}') => None,
                 Some(c) if c.is_ascii_digit() => match self.parse_digit_run() {
                     Some(digits) => Some(digits),
+                    // Defensive: the digit guard above guarantees the run
+                    // consumes at least one digit, so `None` cannot fire.
                     None => {
                         self.pos = save;
                         return Ok(None);
@@ -747,6 +751,8 @@ impl Compiler {
                 Ok(())
             }
             Ast::Class(class) => {
+                // Defensive: MAX_PATTERN_LEN caps the class count per
+                // pattern far below u16::MAX, so the cast cannot fail.
                 let idx = u16::try_from(self.classes.len())
                     .map_err(|_| RegexError::Unsupported("character class table overflow"))?;
                 self.classes.push(class.clone());
@@ -774,6 +780,8 @@ impl Compiler {
     /// spurious match at the current position.
     fn compile_alt(&mut self, branches: &[Ast]) -> Result<(), RegexError> {
         if branches.len() == 1 {
+            // Defensive: `parse_alt_inner` only builds `Ast::Alt` for two
+            // or more branches; a single branch is returned unwrapped.
             return self.compile_ast(&branches[0]);
         }
         let n = branches.len();
@@ -1102,5 +1110,142 @@ mod tests {
     fn pattern_accessor_roundtrips() {
         let re = Regex::new(r"^a\.b$").unwrap();
         assert_eq!(re.pattern(), r"^a\.b$");
+    }
+
+    #[test]
+    fn regex_error_display_parity() {
+        // Every RegexError arm renders a stable diagnostics message.
+        assert_eq!(
+            RegexError::Unsupported("lookaround").to_string(),
+            "regex: unsupported construct: lookaround"
+        );
+        assert_eq!(
+            RegexError::BadEscape('q').to_string(),
+            "regex: invalid escape sequence \\q"
+        );
+        assert_eq!(
+            RegexError::UnclosedGroup.to_string(),
+            "regex: missing closing )"
+        );
+        assert_eq!(
+            RegexError::UnclosedClass.to_string(),
+            "regex: missing closing ]"
+        );
+        assert_eq!(
+            RegexError::BadClassRange.to_string(),
+            "regex: invalid character class range"
+        );
+        assert_eq!(
+            RegexError::MissingRepeatArgument.to_string(),
+            "regex: missing repeat argument"
+        );
+        assert_eq!(
+            RegexError::EmptyRepeatBody.to_string(),
+            "regex: repeat body can match empty string"
+        );
+        assert_eq!(
+            RegexError::BadRepeatBounds { min: 2, max: 1 }.to_string(),
+            "regex: repeat bounds 2..1 are out of order"
+        );
+        assert_eq!(
+            RegexError::RepeatTooLarge.to_string(),
+            "regex: repeat count exceeds the unroll cap"
+        );
+        assert_eq!(
+            RegexError::PatternTooLong.to_string(),
+            "regex: pattern exceeds the length cap"
+        );
+        assert_eq!(
+            RegexError::NestingTooDeep.to_string(),
+            "regex: nesting exceeds the depth cap"
+        );
+        assert_eq!(
+            RegexError::UnexpectedEnd.to_string(),
+            "regex: pattern ended mid-token"
+        );
+    }
+
+    #[test]
+    fn control_escape_extensions() {
+        // The remaining control escapes beyond \t and \n.
+        assert!(matches(r"\r", "a\rb"));
+        assert!(matches(r"\f", "a\u{C}b"));
+        assert!(matches(r"\v", "a\u{B}b"));
+        assert!(matches(r"\a", "a\u{7}b"));
+        // Each binds its own character only.
+        assert!(!matches(r"\r", "a\tb"));
+        assert!(!matches(r"\v", "a\u{C}b"));
+    }
+
+    #[test]
+    fn class_escape_members() {
+        // Escaped control characters inside a character class.
+        let class = r"[\n\r\t\f\v\a]";
+        for ch in ['\n', '\r', '\t', '\u{C}', '\u{B}', '\u{7}'] {
+            assert!(matches(class, &ch.to_string()), "escape {ch:?}");
+        }
+        assert!(!matches(class, "x"));
+        // A punctuation escape is a literal class member.
+        assert!(matches(r"[\-]", "-"));
+        assert!(!matches(r"[\-]", "x"));
+        // An alphanumeric escape inside a class is invalid.
+        assert_eq!(rejects(r"[\q]"), RegexError::BadEscape('q'));
+    }
+
+    #[test]
+    fn shortcut_followed_by_dash_rejected() {
+        // A class shortcut cannot anchor a range (the reference rejects
+        // `[0-\d]`; the shortcut side is symmetric).
+        assert_eq!(rejects(r"[\d-x]"), RegexError::BadClassRange);
+        assert_eq!(rejects(r"[\w-x]"), RegexError::BadClassRange);
+    }
+
+    #[test]
+    fn brace_repeat_malformed_tails() {
+        // `{m,x}` (non-digit after the comma) and `{m,nx}` (bad tail after
+        // the digit run) both leave the brace literal (Go/PCRE behavior).
+        assert!(matches("a{2,x}", "a{2,x}"));
+        assert!(matches("a{2,3x", "a{2,3x}"));
+        // The literal forms do not match the quantifier interpretation.
+        assert!(!matches("a{2,x}", "aa"));
+    }
+
+    #[test]
+    fn lazy_bounded_repeat_respects_minimum() {
+        // Lazy bounded `{m,n}?`: existence semantics still require `min`
+        // copies; the lazy split order only changes preference.
+        assert!(matches("a{1,3}?", "a"));
+        assert!(matches("a{1,3}?", "aaa"));
+        assert!(!matches("a{1,3}?", ""));
+        assert!(matches("a{2,3}?", "aaa"));
+    }
+
+    #[test]
+    fn vm_depth_guard_fails_closed() {
+        // A literal longer than the VM depth cap cannot be walked without
+        // tripping the guard: the match fails closed instead of risking
+        // unbounded recursion (documented divergence from Go, which
+        // handles such patterns natively).
+        let literal = "a".repeat(MAX_VM_DEPTH + 76);
+        let re = Regex::new(&literal).expect("compile");
+        assert!(!re.is_match(&literal));
+        // Just under the cap the same shape still matches.
+        let short = "a".repeat(MAX_VM_DEPTH - 24);
+        let re = Regex::new(&short).expect("compile");
+        assert!(re.is_match(&short));
+    }
+
+    #[test]
+    fn parse_nesting_depth_guard() {
+        // Group nesting beyond the parse depth cap fails closed; nesting
+        // within the cap compiles and matches.
+        let deep = format!(
+            "{}a{}",
+            "(".repeat(MAX_PARSE_DEPTH + 80),
+            ")".repeat(MAX_PARSE_DEPTH + 80)
+        );
+        assert_eq!(rejects(&deep), RegexError::NestingTooDeep);
+        let shallow = format!("{}a{}", "(".repeat(100), ")".repeat(100));
+        assert!(matches(&shallow, "a"));
     }
 }

@@ -20,8 +20,10 @@ base64 = "=0.23.1"
 aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
 
 [dev-dependencies]
-# Async test runtime (the stream is driven through a tokio runtime in tests).
-tokio = { version = "=1.54.1", features = ["rt", "macros", "io-util"] }
+# Async test runtime (the stream is driven through a tokio runtime in tests;
+# bounded read deadlines via tokio::time::timeout — same dev-feature baseline
+# as aeris-h2 / aeris-gun in this slice).
+tokio = { version = "=1.54.1", features = ["rt", "macros", "io-util", "time"] }
 # Vector test harness: deserialize committed oracle JSON vectors.
 # Same pins as aeris-config / aeris-xhttp (already in the workspace lock).
 serde = { version = "=1.0.230", features = ["derive"] }

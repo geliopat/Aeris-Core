@@ -90,3 +90,62 @@ async fn into_stream_addresses_are_available() {
     assert_eq!(stream.peer_addr().expect("peer"), address);
     assert!(stream.local_addr().expect("local").is_ipv4());
 }
+
+/// `TcpConnection::local_addr` reports the ephemeral endpoint the OS picked
+/// for the outbound connection (D-54 batch 3 slice 1).
+#[tokio::test]
+async fn tcp_connection_local_addr_is_the_bound_endpoint() {
+    let address = spawn_echo().await;
+    let transport = Transport::new(settings(2, Duration::from_millis(100))).expect("transport");
+    let connection = transport.connect_tcp(address).await.expect("connect");
+    let local = connection.local_addr().expect("local");
+    assert!(local.is_ipv4());
+    assert_ne!(local.port(), 0);
+    // The peer side still matches the connect target.
+    assert_eq!(connection.peer_addr().expect("peer"), address);
+}
+
+/// Streaming handles expose `flush` and `shutdown` through `AsyncWrite`
+/// without the per-operation transport deadline; the write side must
+/// terminate cleanly and the peer must observe the half-close (D-54 batch 3
+/// slice 1).
+#[tokio::test]
+async fn into_stream_flush_and_shutdown_finish_the_write_side() {
+    // Server: read until the client half-closes, then echo everything it got.
+    let listener = TcpListener::bind(loopback()).await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut payload = Vec::new();
+        let mut chunk = [0u8; 64];
+        loop {
+            let count = stream.read(&mut chunk).await.expect("server read");
+            if count == 0 {
+                break;
+            }
+            payload.extend_from_slice(&chunk[..count]);
+        }
+        stream.write_all(&payload).await.expect("server echo");
+        stream.shutdown().await.expect("server shutdown");
+    });
+
+    let transport = Transport::new(settings(2, Duration::from_millis(100))).expect("transport");
+    let connection = transport.connect_tcp(address).await.expect("connect");
+    let mut stream = connection.into_stream();
+
+    // Flush pushes the buffered write out; shutdown closes the write side so
+    // the server's read loop terminates.
+    stream.flush().await.expect("flush");
+    stream.write_all(b"half-close-me").await.expect("write");
+    stream.shutdown().await.expect("shutdown");
+
+    let echoed = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buffer = Vec::new();
+        stream.read_to_end(&mut buffer).await.expect("read echo");
+        buffer
+    })
+    .await
+    .expect("echo deadline");
+    assert_eq!(echoed, b"half-close-me");
+    server.await.expect("server join");
+}

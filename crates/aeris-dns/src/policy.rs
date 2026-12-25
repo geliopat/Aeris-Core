@@ -886,4 +886,112 @@ mod tests {
             ResolutionPlan::Hosts(IpAddr::V4(_))
         ));
     }
+
+    // -- D-54 gap closure: split edges, default surface, mode arms,
+    //    direct nameservers, pattern gate, longest-match, empty chain --
+
+    #[test]
+    fn split_hostport_edge_forms() {
+        // D-54: bracketed literal without a valid port keeps the bare form.
+        assert_eq!(split_hostport("[::1]"), ("[::1]".to_owned(), None));
+        assert_eq!(split_hostport("[::1]notaport"), ("[::1]".to_owned(), None));
+        // Bracketed with valid port.
+        assert_eq!(
+            split_hostport("[::1]:5353"),
+            ("[::1]".to_owned(), Some(5353))
+        );
+        // Unparseable port keeps the whole string as host.
+        assert_eq!(split_hostport("host:abc"), ("host:abc".to_owned(), None));
+        // Plain host without port.
+        assert_eq!(split_hostport("host"), ("host".to_owned(), None));
+    }
+
+    #[test]
+    fn policy_default_matches_reference_defaults() {
+        // D-54: the DnsPolicy::default() surface.
+        let p = DnsPolicy::default();
+        assert!(p.nameserver.is_empty());
+        assert!(p.use_hosts && p.use_system_hosts);
+        assert_eq!(p.enhanced_mode, DnsMode::RedirHost);
+        assert_eq!(p.fake_ip_ttl, 1);
+        assert!(!p.dnssec);
+    }
+
+    #[test]
+    fn dns_mode_parse_all_reference_values() {
+        // D-54: the full reference enum set, case-insensitive with trim.
+        assert_eq!(DnsMode::parse("normal").unwrap(), DnsMode::Normal);
+        assert_eq!(DnsMode::parse("NORMAL").unwrap(), DnsMode::Normal);
+        assert_eq!(DnsMode::parse("fake-ip").unwrap(), DnsMode::FakeIp);
+        assert_eq!(DnsMode::parse("redir-host").unwrap(), DnsMode::RedirHost);
+        assert_eq!(DnsMode::parse(" Redir-Host ").unwrap(), DnsMode::RedirHost);
+        assert!(DnsMode::parse("").is_err());
+    }
+
+    #[test]
+    fn from_config_direct_nameserver_and_custom_range() {
+        // D-54: direct-nameserver entries parse (and dedup); an explicit
+        // valid fake-ip-range is kept as given.
+        let p = DnsPolicy::from_config(&RawDnsConfig {
+            direct_nameserver: vec!["223.5.5.5".to_string(), "udp://223.5.5.5:53".to_string()],
+            fake_ip_range: "198.18.0.1/16".to_owned(),
+            ..Default::default()
+        })
+        .expect("policy");
+        // Bare and explicit udp forms are equivalent entries → dedup.
+        assert_eq!(p.direct_nameserver.len(), 1);
+        assert_eq!(p.fake_ip_range, "198.18.0.1/16");
+    }
+
+    #[test]
+    fn empty_policy_pattern_fails_closed() {
+        // D-54: a pattern that normalises to empty ("+") is rejected.
+        assert!(matches!(
+            DnsPolicy::from_config(&RawDnsConfig {
+                policy_pairs: vec![("+".to_string(), vec!["1.1.1.1".to_string()])],
+                ..Default::default()
+            }),
+            Err(PolicyError::BadDomainPattern(_))
+        ));
+    }
+
+    #[test]
+    fn longest_suffix_match_without_hosts() {
+        // D-54: two matching rules, the longer suffix wins (the hosts
+        // layer is not involved, unlike the gated earlier test).
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            policy_pairs: vec![
+                ("example".to_string(), vec!["1.1.1.1".to_string()]),
+                ("sub.example".to_string(), vec!["8.8.8.8".to_string()]),
+            ],
+            ..Default::default()
+        })
+        .expect("policy");
+        match policy.chain_for("x.sub.example") {
+            ResolutionPlan::Chain(eps, _, _) => {
+                assert_eq!(eps.len(), 1);
+                assert_eq!(eps[0].host, "8.8.8.8", "longest suffix must win");
+            }
+            other => panic!("expected chain: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_nameserver_yields_empty_primary_chain() {
+        // D-54: no nameserver configured → empty primary chain, fallback
+        // chain carried with the empty-filter gate open.
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            fallback: vec!["9.9.9.9".to_string()],
+            ..Default::default()
+        })
+        .expect("policy");
+        match policy.chain_for("anything.test") {
+            ResolutionPlan::Chain(eps, fb, gated) => {
+                assert!(eps.is_empty());
+                assert_eq!(fb.len(), 1);
+                assert!(gated);
+            }
+            other => panic!("expected chain: {other:?}"),
+        }
+    }
 }

@@ -117,6 +117,9 @@ fn read_file_if_present(path: &Path) -> Result<Vec<u8>, PersistError> {
 fn ensure_strict_dacl(path: &Path) -> Result<(), PersistError> {
     aeris_store::apply_strict_dacl(path).map_err(|_| PersistError::Storage)?;
     let described = aeris_store::describe_dacl(path).map_err(|_| PersistError::Storage)?;
+    // Defense in depth: apply_strict_dacl either enforces the exact DACL
+    // or fails; the re-check cannot be steered into a wrong verdict
+    // through the public API, and it fails closed regardless.
     if !described.starts_with("D:P")
         || !described.contains("(A;;FA;;;SY)")
         || !described.contains("(A;;FA;;;BA)")

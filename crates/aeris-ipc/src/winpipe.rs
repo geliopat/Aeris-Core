@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
     ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    ERROR_PIPE_NOT_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -82,7 +82,12 @@ fn classify_pipe_error(error: u32) -> ReadOutcome {
         // No error (stale last-error) or a cancelled overlapped operation: the
         // pipe is being torn down locally, not a peer disconnect.
         0 | ERROR_OPERATION_ABORTED => ReadOutcome::Closed,
-        ERROR_BROKEN_PIPE | ERROR_NO_DATA => ReadOutcome::Disconnected,
+        // Peer-gone family: the other end closed or was fully disconnected
+        // (233 ERROR_PIPE_NOT_CONNECTED is what a client read observes when
+        // the server instance was disconnected and closed before the read —
+        // pinned by the D-54 probe; it is the same semantic class as
+        // BROKEN_PIPE/NO_DATA, not a generic I/O failure).
+        ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED => ReadOutcome::Disconnected,
         ERROR_ACCESS_DENIED => ReadOutcome::Error(IpcError::new(
             ErrorCode::PermissionDenied,
             "pipe access denied",
@@ -593,6 +598,10 @@ pub fn accept_connection(pipe: &ServerPipe, shutdown: &AtomicBool) -> Result<(),
                     return Ok(());
                 }
                 windows_sys::Win32::Foundation::WAIT_TIMEOUT => continue,
+                // WaitForSingleObject only fails on an invalid handle or a
+                // waited-on object that was closed; neither can happen to this
+                // function's own event. Fail-closed: cancel the pending connect
+                // and surface a typed Io error rather than spin.
                 _ => {
                     unsafe {
                         CancelIoEx(pipe.handle, std::ptr::null_mut());
@@ -618,10 +627,6 @@ pub struct ClientPipe {
 }
 
 impl ClientPipe {
-    pub fn handle(&self) -> HANDLE {
-        self.handle
-    }
-
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
@@ -734,8 +739,25 @@ pub fn connect_client(name: &str) -> Result<ClientPipe, IpcError> {
     let mode: u32 = PIPE_READMODE_MESSAGE | PIPE_WAIT;
     // SAFETY: the handle is valid here; SetNamedPipeHandleState mutates the
     // handle's mode, documented for client-side handles.
-    unsafe {
-        SetNamedPipeHandleState(handle, &mode, std::ptr::null_mut(), std::ptr::null_mut());
+    let mode_set = unsafe {
+        SetNamedPipeHandleState(handle, &mode, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    if mode_set == FALSE {
+        // Fail-closed: a client left in byte mode would silently break message
+        // framing (contract: one frame per read/write), so the handle is
+        // closed and the failure surfaced as a typed error instead.
+        let error = map_last_error();
+        // SAFETY: the handle was created by this function and is not used
+        // afterwards on this path.
+        unsafe { CloseHandle(handle) };
+        return Err(IpcError::new(
+            if error == ERROR_ACCESS_DENIED {
+                ErrorCode::PermissionDenied
+            } else {
+                ErrorCode::Io
+            },
+            "cannot set pipe message mode",
+        ));
     }
     Ok(ClientPipe {
         handle,
@@ -747,8 +769,10 @@ pub fn connect_client(name: &str) -> Result<ClientPipe, IpcError> {
 /// Reads the SID string of the given token handle (TokenUser → SID string).
 fn token_user_sid(token: HANDLE) -> Option<String> {
     let mut size = 0u32;
-    // SAFETY: first call discovers the buffer size; a zero-size answer with
-    // no error is treated as "no token user" below.
+    // SAFETY: first call discovers the buffer size. The return value is
+    // deliberately not inspected: on failure (including a non-INSUFFICIENT_BUFFER
+    // error) `size` stays 0 or is undefined, and any such outcome maps to
+    // `None` below — callers treat `None` as deny/omit, i.e. fail-closed.
     unsafe {
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size);
     }
@@ -897,7 +921,9 @@ fn verify_admin_thread() -> bool {
 
 fn has_administrators_group(token: HANDLE) -> bool {
     let mut size = 0u32;
-    // SAFETY: size-discovery call; see token_user_sid for the pattern.
+    // SAFETY: size-discovery call; see token_user_sid for the pattern — any
+    // failure leaves `size` 0/undefined and maps to `false` (deny), which is
+    // fail-closed because callers of this check reject on `false`.
     unsafe {
         GetTokenInformation(token, TokenGroups, std::ptr::null_mut(), 0, &mut size);
     }
@@ -936,7 +962,8 @@ fn has_administrators_group(token: HANDLE) -> bool {
 
 fn has_high_integrity(token: HANDLE) -> bool {
     let mut size = 0u32;
-    // SAFETY: size-discovery call; see token_user_sid for the pattern.
+    // SAFETY: size-discovery call; see token_user_sid for the pattern — any
+    // failure maps to `false` (deny), which is fail-closed.
     unsafe {
         GetTokenInformation(
             token,
@@ -970,4 +997,151 @@ fn has_high_integrity(token: HANDLE) -> bool {
         unsafe { sid_to_string(label.Label.Sid) },
         Some(sid) if sid == SID_HIGH_INTEGRITY
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn classify_pipe_error_maps_every_arm() {
+        // D-54: the pure Win32-code mapping — every arm pinned without any
+        // Win32 involvement (the end-to-end paths are in tests/).
+        assert!(matches!(classify_pipe_error(0), ReadOutcome::Closed));
+        assert!(matches!(
+            classify_pipe_error(ERROR_OPERATION_ABORTED),
+            ReadOutcome::Closed
+        ));
+        assert!(matches!(
+            classify_pipe_error(ERROR_BROKEN_PIPE),
+            ReadOutcome::Disconnected
+        ));
+        assert!(matches!(
+            classify_pipe_error(ERROR_NO_DATA),
+            ReadOutcome::Disconnected
+        ));
+        // D-54 probe finding: a server-side disconnect observed by a client
+        // read surfaces as 233, which must classify as Disconnected too.
+        assert!(matches!(
+            classify_pipe_error(ERROR_PIPE_NOT_CONNECTED),
+            ReadOutcome::Disconnected
+        ));
+        match classify_pipe_error(ERROR_ACCESS_DENIED) {
+            ReadOutcome::Error(error) => {
+                assert_eq!(error.code, ErrorCode::PermissionDenied);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match classify_pipe_error(ERROR_MORE_DATA) {
+            ReadOutcome::Error(error) => {
+                assert_eq!(error.code, ErrorCode::Protocol);
+                assert_eq!(error.message, "frame exceeds the maximum size");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // An unknown code falls back to the typed Io error.
+        match classify_pipe_error(1234) {
+            ReadOutcome::Error(error) => assert_eq!(error.code, ErrorCode::Io),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn into_io_error_maps_every_arm() {
+        // D-54: the write-side error conversion covers all four variants —
+        // Error passes through untouched, the rest map to typed Io errors.
+        let timeout = IpcError::new(ErrorCode::Timeout, "t");
+        let mapped = ReadOutcome::Error(timeout.clone()).into_io_error();
+        assert_eq!(mapped.code, ErrorCode::Timeout);
+        assert_eq!(mapped.message, "t");
+        let mapped = ReadOutcome::Disconnected.into_io_error();
+        assert_eq!(mapped.code, ErrorCode::Io);
+        assert_eq!(mapped.message, "pipe disconnected");
+        let mapped = ReadOutcome::Closed.into_io_error();
+        assert_eq!(mapped.code, ErrorCode::Io);
+        assert_eq!(mapped.message, "pipe closed");
+        let mapped = ReadOutcome::Frame(vec![1, 2]).into_io_error();
+        assert_eq!(mapped.code, ErrorCode::Io);
+        assert_eq!(mapped.message, "unexpected pipe state");
+    }
+
+    #[test]
+    fn read_buffer_recovers_from_a_poisoned_lock() {
+        // D-54: the panic-under-lock recovery arm — a thread that panicked
+        // while holding the buffer lock must not wedge subsequent reads.
+        let buffer = Arc::new(ReadBuffer(Mutex::new(Vec::new())));
+        let join_result = {
+            let buffer = Arc::clone(&buffer);
+            std::thread::spawn(move || {
+                let mut guard = buffer.0.lock().expect("lock");
+                guard.resize(16, 7);
+                panic!("poison under lock");
+            })
+            .join()
+        };
+        assert!(join_result.is_err(), "thread must panic under the lock");
+        // The recovery arm hands out the poisoned buffer at full size.
+        let guard = buffer.acquire();
+        assert_eq!(guard.len(), MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn token_helpers_reject_a_foreign_handle_type() {
+        // D-54: GetTokenInformation validates the handle type before any
+        // dereference — an event handle must map to the deny outcomes
+        // (None/false), never a panic or a wrong verdict.
+        // SAFETY: unnamed auto-reset event with default security; owned here
+        // and closed below.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        assert!(token_user_sid(event).is_none());
+        assert!(!has_administrators_group(event));
+        assert!(!has_high_integrity(event));
+        // SAFETY: the event handle is owned here.
+        unsafe { CloseHandle(event) };
+    }
+
+    #[test]
+    fn verify_admin_thread_without_impersonation_denies() {
+        // D-54: OpenThreadToken(AsSelf=FALSE) without a prior impersonation
+        // fails (ERROR_NO_TOKEN) — the deny arm must not panic.
+        assert!(!verify_admin_thread());
+    }
+
+    #[test]
+    fn own_process_token_inspection_is_total() {
+        // D-54: the full inspection bodies run against the test runner's own
+        // token. The verdicts are environment-dependent (admin group,
+        // integrity level), so the invariants pinned are totality (no
+        // panic) and repeatability (pure inspection of the same token).
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: GetCurrentProcess is a pseudo-handle valid for the call;
+        // OpenProcessToken allocates a query handle closed below.
+        unsafe {
+            assert_ne!(
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                FALSE
+            );
+        }
+        let admins = has_administrators_group(token);
+        let high = has_high_integrity(token);
+        // SAFETY: the token handle is owned here.
+        unsafe { CloseHandle(token) };
+        // Re-running the inspection on a fresh handle must agree.
+        let mut token2: HANDLE = std::ptr::null_mut();
+        // SAFETY: same pattern as above.
+        unsafe {
+            assert_ne!(
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token2),
+                FALSE
+            );
+        }
+        assert_eq!(admins, has_administrators_group(token2));
+        assert_eq!(high, has_high_integrity(token2));
+        // SAFETY: the token handle is owned here.
+        unsafe { CloseHandle(token2) };
+        // The process token always exposes a user SID on Windows.
+        assert!(current_user_sid().is_some());
+    }
 }

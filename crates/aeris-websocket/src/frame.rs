@@ -242,6 +242,8 @@ pub fn compute_accept(sec_key: &[u8]) -> Result<String, Error> {
 /// fail-closed при отказе).
 pub fn random_key_16() -> Result<[u8; 16], Error> {
     let mut buf = [0u8; 16];
+    // J (D-54): отказ CSPRNG недостижим в тестах (без unsafe не
+    // внедряется); fail-closed.
     aws_lc_rs::rand::fill(&mut buf).map_err(|_| Error::Csprng)?;
     Ok(buf)
 }
@@ -249,6 +251,8 @@ pub fn random_key_16() -> Result<[u8; 16], Error> {
 /// Сгенерировать 4-байтовый ключ маски (CSPRNG; fail-closed).
 pub fn random_mask_key() -> Result<[u8; 4], Error> {
     let mut buf = [0u8; 4];
+    // J (D-54): отказ CSPRNG недостижим в тестах (без unsafe не
+    // внедряется); fail-closed.
     aws_lc_rs::rand::fill(&mut buf).map_err(|_| Error::Csprng)?;
     Ok(buf)
 }
@@ -343,6 +347,17 @@ mod tests {
     }
 
     #[test]
+    fn parse_header_rejects_control_without_fin() {
+        // 0x08: FIN=0 + opcode CLOSE — control-кадры не фрагментируются
+        // (RFC 6455 §5.5): FIN обязан быть установлен.
+        let buf = [0x08, 0x00];
+        assert!(matches!(parse_header(&buf), Err(Error::Frame(_))));
+        // 0x09 (PING) с FIN=0 — то же отклонение.
+        let buf = [0x09, 0x00];
+        assert!(matches!(parse_header(&buf), Err(Error::Frame(_))));
+    }
+
+    #[test]
     fn mask_is_involution() {
         let key = [1, 2, 3, 4];
         let data = b"the quick brown fox";
@@ -364,9 +379,9 @@ mod tests {
     fn random_keys_differ() {
         let a = random_mask_key().unwrap();
         let b = random_mask_key().unwrap();
-        // Статистически почти никогда не совпадут; не строгый тест, но ловит
-        // константный RNG.
-        assert!(a != b || true); // не падаем; основная проверка — ниже
+        // Статистически почти никогда не совпадут; не строгий тест, но
+        // ловит константный RNG (4 байта: коллизия ~2^-32 на прогон).
+        assert_ne!(a, b);
         let k1 = random_key_16().unwrap();
         let k2 = random_key_16().unwrap();
         assert_ne!(k1, k2);
@@ -383,5 +398,87 @@ mod tests {
         let mut code = CLOSE_NORMAL.to_be_bytes();
         apply_mask_in_place(key, &mut code);
         assert_eq!(&out[6..8], &code);
+    }
+
+    #[test]
+    fn parse_header_too_short() {
+        // Меньше 2 байт — не хватает даже на базовый заголовок (D-54 б3 с1).
+        assert!(parse_header(&[]).unwrap().is_none());
+        assert!(parse_header(&[0x82]).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_header_16bit_needs_more() {
+        // 16-битное расширение (len7=126), но байт ещё не дочитан (нужно 4).
+        let buf = [0x82, MASK_BIT | LEN7_16, 0x00];
+        assert_eq!(buf[1] & 0x7F, LEN7_16);
+        assert!(parse_header(&buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_header_64bit_msb_set() {
+        // 64-битная длина со старшим битом — отклонение (RFC 6455 §5.2).
+        let mut buf = vec![0x82, MASK_BIT | LEN7_64];
+        buf.extend_from_slice(&0x8000_0000_0000_0000u64.to_be_bytes());
+        assert!(matches!(
+            parse_header(&buf),
+            Err(Error::Frame("64-bit length has MSB set"))
+        ));
+    }
+
+    #[test]
+    fn parse_header_mask_incomplete() {
+        // Маскированный кадр, но байты ключа маски ещё не пришли.
+        let mut buf = vec![0x82, MASK_BIT | 0x05]; // len=5, маска
+        buf.extend_from_slice(&[0x01, 0x02]); // только 2 из 4 байт ключа
+        // header_len=2, нужно 2+4=6, в буфере 4 → Ok(None).
+        assert!(parse_header(&buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn unmask_in_place_variants() {
+        let key = [1, 2, 3, 4];
+        let hdr = FrameHeader {
+            fin: true,
+            rsv1: false,
+            rsv2: false,
+            rsv3: false,
+            opcode: OPCODE_BINARY,
+            masked: true,
+            len: 4,
+            mask_key: Some(key),
+        };
+        // Маскированный заголовок: unmask восстанавливает исходные байты
+        // (инволюция маскирования).
+        let mut payload = b"AAAA".to_vec();
+        apply_mask_in_place(key, &mut payload);
+        unmask_in_place(&hdr, &mut payload);
+        assert_eq!(&payload, b"AAAA");
+        // Немаскированный заголовок: payload без изменений.
+        let hdr_plain = FrameHeader {
+            masked: false,
+            mask_key: None,
+            ..hdr
+        };
+        let mut keep = b"BBBB".to_vec();
+        unmask_in_place(&hdr_plain, &mut keep);
+        assert_eq!(&keep, b"BBBB");
+    }
+
+    #[test]
+    fn encode_frame_64bit_layout() {
+        // Payload >= 65536 → 64-битное расширение длины (ветка `else`).
+        let key = [7, 8, 9, 10];
+        let payload = vec![0xCD; 65_536];
+        let mut out = Vec::new();
+        encode_frame(true, OPCODE_BINARY, &payload, key, &mut out);
+        assert_eq!(out[0], 0x82);
+        assert_eq!(out[1] & 0x7F, LEN7_64);
+        assert_eq!(u64::from_be_bytes(out[2..10].try_into().unwrap()), 65_536);
+        assert_eq!(out.len(), 2 + 8 + 4 + 65_536);
+        // Round-trip: parse_header понимает такой заголовок.
+        let (hdr, hlen) = parse_header(&out).unwrap().unwrap();
+        assert_eq!(hdr.len, 65_536);
+        assert_eq!(hlen, 14); // 2 + 8 (BE64) + 4 (маска)
     }
 }

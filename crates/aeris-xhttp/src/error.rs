@@ -124,3 +124,82 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_messages_carry_field_paths_only() {
+        // Every variant renders with the crate prefix; diagnostics carry
+        // field paths (and the status code), never supplied values — config
+        // values may contain secrets.
+        let cases: [(Error, &str); 22] = [
+            (Error::InvalidMode, "unsupported mode"),
+            (
+                Error::InvalidPlacement { field: "f" },
+                "unsupported value for `f`",
+            ),
+            (
+                Error::PlacementNotAllowed { field: "f" },
+                "placement not allowed for `f`",
+            ),
+            (
+                Error::UplinkMethodNotAllowed,
+                "GET is only allowed in packet-up mode",
+            ),
+            (Error::HeaderHostConflict, "must not contain a `host` key"),
+            (Error::InvalidRange { field: "f" }, "invalid range for `f`"),
+            (
+                Error::RangeMustBePositive { field: "f" },
+                "must be greater than zero",
+            ),
+            (Error::SessionSpaceTooSmall, "admit too few session IDs"),
+            (
+                Error::SessionLengthTooSmall,
+                "`session-length` must be greater than zero",
+            ),
+            (Error::SessionTableNonAscii, "only ASCII characters"),
+            (
+                Error::InvalidPaddingMethod { field: "f" },
+                "unsupported value for `f`",
+            ),
+            (Error::Entropy, "OS entropy source failed"),
+            (Error::Uuid, "UUID generation failed"),
+            (Error::InvalidUtf8, "value is not valid UTF-8"),
+            (Error::Transport, "transport error"),
+            (Error::UnexpectedStatus(503), "unexpected HTTP status 503"),
+            (Error::TlsHandshake, "TLS handshake failed"),
+            (Error::InvalidUrl, "invalid URL"),
+            (Error::InvalidMethod, "invalid HTTP method"),
+            (Error::RequestBuild, "request build failed"),
+            (
+                Error::StreamNotSupported,
+                "streaming body not supported for this request",
+            ),
+            (Error::PoolExhausted, "connection pool exhausted"),
+        ];
+        for (err, fragment) in cases {
+            let text = err.to_string();
+            assert!(
+                text.starts_with("aeris-xhttp: "),
+                "{err} lacks the crate prefix"
+            );
+            assert!(
+                text.contains(fragment),
+                "{err} missing fragment {fragment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_implements_std_error() {
+        // The typed error is usable as std::error::Error (Display via the
+        // trait object, no panicking).
+        let err = Error::UnexpectedStatus(404);
+        let dyn_err: &dyn std::error::Error = &err;
+        assert_eq!(dyn_err.to_string(), err.to_string());
+        assert_eq!(err, Error::UnexpectedStatus(404));
+        assert_ne!(err, Error::UnexpectedStatus(500));
+    }
+}

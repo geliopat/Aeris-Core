@@ -111,6 +111,10 @@ impl XmuxManager {
                 sem.clone()
                     .acquire_owned()
                     .await
+                    // J (D-54 б3): acquire_owned fails only on a CLOSED
+                    // semaphore; the manager never closes it (the Arc lives
+                    // as long as the manager), so this mapping is
+                    // defensive-unreachable. Kept fail-closed.
                     .map_err(|_| Error::PoolExhausted)?,
             )
         } else {
@@ -131,6 +135,15 @@ impl XmuxManager {
         }
 
         // 3. Check pool bounds (fail-closed).
+        //
+        // D-53 (D-54 б3) решение: истёкшие по h_max_reusable_secs записи не
+        // вытесняются — find_reusable их отклоняет, но слот занимают. При
+        // max_connections == числу таких записей acquire отклоняется
+        // PoolExhausted (см. тест expired_pool_at_bound_rejects_acquire).
+        // Оркл (Mihomo ReuseManager / Xray reuseEntry) истёкшие записи
+        // вытесняет — зафиксированное УПРОЩЕНИЕ, не паритет; фоллоу-ап срез
+        // может добавить eviction здесь. Менять поведение в тестовом срезе
+        // нельзя без решения оркестратора (D-36/D-53: зафиксировано).
         if self.config.max_connections.to > 0
             && pool.len() >= self.config.max_connections.to as usize
         {
@@ -190,6 +203,12 @@ impl XmuxManager {
                     return false;
                 }
             }
+            // D (D-54 б3): обе проверки лимитов ниже дублируют гейты
+            // release_conn и недостижимы: в пул попадает только запись,
+            // прошедшая release_conn (reuse_count < c_max_reuse_times,
+            // request_count < h_max_request_times), а счётчики в пуле не
+            // меняются. Оставлено как belt-and-braces (fail-closed), в
+            // отчёте D-54 помечено как мёртвый код.
             // Check reuse limits.
             if self.config.c_max_reuse_times.to > 0
                 && conn.reuse_count >= self.config.c_max_reuse_times.to
@@ -362,5 +381,152 @@ mod tests {
         let _p1 = mgr.acquire().await.unwrap();
         let _p2 = mgr.acquire().await.unwrap();
         let _p3 = mgr.acquire().await.unwrap();
+    }
+
+    /// Idle expiry: a pooled connection idle longer than
+    /// `h_max_reusable_secs` is not reused (find_reusable rejects it) and a
+    /// fresh token is created instead. Also pins the documented simplification:
+    /// the expired record keeps its pool slot (no eviction — see the decision
+    /// comment in `acquire` step 3).
+    #[tokio::test]
+    async fn idle_expired_connection_not_reused() {
+        let config = XmuxConfig {
+            h_max_reusable_secs: range(0, 1), // 1s idle expiry
+            ..default_config()
+        };
+        let mgr = XmuxManager::new(config).unwrap();
+
+        let p1 = mgr.acquire().await.unwrap();
+        p1.release(&mgr);
+        assert_eq!(mgr.pool_len(), 1);
+
+        // Idle the pooled connection past the reusable window.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        let p2 = mgr.acquire().await.unwrap(); // fresh token (no reuse)
+        assert_eq!(mgr.pool_len(), 1, "expired record keeps its slot");
+        p2.release(&mgr); // fresh conn age ~0 → pushed
+        assert_eq!(
+            mgr.pool_len(),
+            2,
+            "expired record was NOT reused (still parked) + fresh record pushed"
+        );
+    }
+
+    /// Fail-closed bound check: when every pooled record is idle-expired and
+    /// the pool sits at `max_connections`, acquire rejects with
+    /// PoolExhausted instead of creating an unbounded connection (the expired
+    /// records are not evicted — pinned simplification, see decision comment
+    /// in `acquire` step 3 and the D-54 б3 report).
+    #[tokio::test]
+    async fn expired_pool_at_bound_rejects_acquire() {
+        let config = XmuxConfig {
+            max_connections: range(0, 1),
+            h_max_reusable_secs: range(0, 1),
+            ..default_config()
+        };
+        let mgr = XmuxManager::new(config).unwrap();
+
+        let p1 = mgr.acquire().await.unwrap();
+        p1.release(&mgr); // pool = [conn], len 1 == max
+        assert_eq!(mgr.pool_len(), 1);
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        // The record is idle-expired → not reusable; pool at bound → reject.
+        assert_eq!(mgr.acquire().await.err(), Some(Error::PoolExhausted));
+    }
+
+    /// Release-time age check: a connection older than `h_max_reusable_secs`
+    /// (measured from creation) is discarded instead of pooled.
+    #[tokio::test]
+    async fn release_discards_connection_older_than_reusable_secs() {
+        let config = XmuxConfig {
+            h_max_reusable_secs: range(0, 1),
+            ..default_config()
+        };
+        let mgr = XmuxManager::new(config).unwrap();
+
+        let p1 = mgr.acquire().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        p1.release(&mgr); // created_at elapsed ≥ 1s → discard
+        assert_eq!(mgr.pool_len(), 0);
+    }
+
+    /// Pool-bound discard on release: when the pool already holds
+    /// `max_connections` records, a further release drops the connection
+    /// instead of growing the pool past the bound.
+    #[tokio::test]
+    async fn release_when_pool_full_discards() {
+        let config = XmuxConfig {
+            max_connections: range(0, 1),
+            ..default_config()
+        };
+        let mgr = XmuxManager::new(config).unwrap();
+
+        let p1 = mgr.acquire().await.unwrap(); // fresh (pool empty)
+        let p2 = mgr.acquire().await.unwrap(); // fresh (pool empty)
+        p1.release(&mgr); // len 0 < 1 → push
+        assert_eq!(mgr.pool_len(), 1);
+        p2.release(&mgr); // len 1 >= 1 → discard
+        assert_eq!(mgr.pool_len(), 1);
+    }
+
+    /// Defensive contract of `release`: `acquire` always constructs permits
+    /// with `conn: Some(...)` (steps 2 and 4), so the `conn: None` branch is
+    /// production-unreachable; pinned here (same-module construction) as a
+    /// safe no-op — no panic, pool untouched. Covers the implicit-else of
+    /// `if let Some(conn)` (llvm-cov D-54 б3: line stayed uncovered).
+    #[test]
+    fn release_without_conn_token_is_noop() {
+        let mgr = XmuxManager::new(default_config()).unwrap();
+        let permit = XmuxPermit {
+            _permit: None,
+            conn: None,
+        };
+        permit.release(&mgr);
+        assert_eq!(mgr.pool_len(), 0);
+    }
+
+    /// Reuse inside the window: with `h_max_reusable_secs` set, a FRESH
+    /// pooled connection (idle < limit) passes `find_reusable`'s idle check
+    /// and is reused. The expired-only tests never exercise the not-expired
+    /// fall-through (llvm-cov D-54 б3: the inner idle-check else stayed
+    /// uncovered while every pooled record was expired).
+    #[tokio::test]
+    async fn fresh_connection_reused_within_reusable_window() {
+        let config = XmuxConfig {
+            h_max_reusable_secs: range(0, 60), // 60s window
+            ..default_config()
+        };
+        let mgr = XmuxManager::new(config).unwrap();
+        let p1 = mgr.acquire().await.unwrap();
+        p1.release(&mgr); // fresh (age ~0) → pooled
+        assert_eq!(mgr.pool_len(), 1);
+        let p2 = mgr.acquire().await.unwrap(); // idle ~0 < 60s → reused
+        assert_eq!(mgr.pool_len(), 0);
+        p2.release(&mgr); // age ~0 < 60s → pooled again
+        assert_eq!(mgr.pool_len(), 1);
+    }
+
+    /// Concurrency permit is actually returned on release: with
+    /// max_concurrency=1 a blocked acquire unblocks once the holder releases.
+    #[tokio::test]
+    async fn release_frees_concurrency_slot() {
+        let config = XmuxConfig {
+            max_concurrency: range(0, 1),
+            ..default_config()
+        };
+        let mgr = XmuxManager::new(config).unwrap();
+
+        let p1 = mgr.acquire().await.unwrap();
+        // Second acquire blocks (slot held).
+        let blocked = tokio::time::timeout(Duration::from_millis(50), mgr.acquire()).await;
+        assert!(blocked.is_err(), "slot must be held by p1");
+
+        p1.release(&mgr);
+        // Slot freed → the next acquire succeeds.
+        let p2 = mgr.acquire().await.unwrap();
+        p2.release(&mgr);
     }
 }

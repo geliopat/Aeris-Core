@@ -332,4 +332,121 @@ mod tests {
         assert_eq!(port, 443);
         assert_eq!(addr, Address::Domain(b"sp.packet-addr.v2fly.arpa".to_vec()));
     }
+
+    #[test]
+    fn domain_length_bounds() {
+        // Empty and >255-byte domains are rejected fail-closed.
+        assert_eq!(
+            Address::domain("").unwrap_err().kind(),
+            ErrorKind::InvalidAddress
+        );
+        assert_eq!(
+            Address::domain(&"a".repeat(256)).unwrap_err().kind(),
+            ErrorKind::InvalidAddress
+        );
+        // 255 is the inclusive wire maximum.
+        let ok = Address::domain(&"a".repeat(255)).unwrap();
+        assert_eq!(ok.header_len(), 1 + 1 + 255);
+    }
+
+    #[test]
+    fn describe_renders_all_families() {
+        assert_eq!(Address::V4([192, 0, 2, 1]).describe(), "192.0.2.1");
+        // IPv6 groups render as `{:x}{:x}` per byte pair — compact, NOT
+        // zero-padded per byte (documented "keep it compact"; logs/tests
+        // only, never wire-facing). Pinning the actual rendering here.
+        assert_eq!(
+            Address::V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]).describe(),
+            "201:db8:00:00:00:00:00:01"
+        );
+        assert_eq!(
+            Address::domain("aeris.example").unwrap().describe(),
+            "aeris.example"
+        );
+        // The Domain arm of header_bytes is exercised directly: the public
+        // serializer handles domains in its own match arm and never routes
+        // them through header_bytes.
+        assert_eq!(Address::domain("abc").unwrap().header_bytes(), b"abc");
+    }
+
+    #[test]
+    fn header_len_pins_every_family_width() {
+        // Port-first wire width = 2 (port) + atyp(1) + payload; the reference
+        // header serializer writes exactly these widths. Pins the V6 arm
+        // (handshake fixtures never carried an IPv6 destination).
+        assert_eq!(Address::V4([0; 4]).header_len(), 1 + 4);
+        assert_eq!(Address::V6([0; 16]).header_len(), 1 + 16);
+        assert_eq!(Address::domain("abc").unwrap().header_len(), 1 + 1 + 3);
+        // addrport_len consistency: port prefix + header width, all families.
+        assert_eq!(addrport_len(&Address::V4([0; 4])), 2 + 1 + 4);
+        assert_eq!(addrport_len(&Address::V6([0; 16])), 2 + 1 + 16);
+        assert_eq!(
+            addrport_len(&Address::domain("resolver.example").unwrap()),
+            2 + 1 + 1 + "resolver.example".len()
+        );
+    }
+
+    #[test]
+    fn addrport_truncation_and_unknown_family() {
+        // Header region shorter than port(2) + atyp(1).
+        assert_eq!(
+            read_addrport(&[0x1f, 0x40], 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // IPv6: atyp present, fewer than 16 address bytes.
+        let mut buf = vec![0x00, 0x53, 3];
+        buf.resize(5, 0);
+        assert_eq!(
+            read_addrport(&buf, 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // Domain: atyp present, length byte missing.
+        let buf = vec![0x00, 0x53, 2];
+        assert_eq!(
+            read_addrport(&buf, 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // Domain: length byte present (5), domain bytes truncated.
+        let buf = vec![0x00, 0x53, 2, 5];
+        assert_eq!(
+            read_addrport(&buf, 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // Unknown family byte → InvalidAddress (not Truncated).
+        let buf = vec![0x00, 0x53, 7];
+        let e = read_addrport(&buf, 0).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidAddress);
+        // Detail strings are static and carry no wire content.
+        assert_eq!(e.detail(), "unknown address family byte");
+    }
+
+    #[test]
+    fn packetaddr_truncation_and_unknown_family() {
+        // atyp byte missing.
+        assert_eq!(
+            read_packetaddr(&[], 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // IPv4: atyp present, fewer than 4 + 2 bytes.
+        let buf = vec![1u8; 1 + 4 + 1];
+        assert_eq!(
+            read_packetaddr(&buf, 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // IPv6: atyp present, fewer than 16 + 2 bytes.
+        let buf = vec![2u8; 1 + 16 + 1];
+        assert_eq!(
+            read_packetaddr(&buf, 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+        // Family byte 3 exists in the header serializer but NOT in the
+        // packet-addr serializer (only 1=v4, 2=v6).
+        let buf = [3u8; 19];
+        let e = read_packetaddr(&buf, 0).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidAddress);
+        assert_eq!(e.detail(), "unknown packetaddr family byte");
+        // V6 length arm.
+        let v6 = Address::V6([7; 16]);
+        assert_eq!(packetaddr_len(&v6).unwrap(), 1 + 16 + 2);
+    }
 }

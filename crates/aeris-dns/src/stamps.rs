@@ -91,6 +91,11 @@ mod tests {
         let t = parse_stamp("tls://1.1.1.1").expect("tls");
         assert_eq!(t.kind, EndpointKind::Dot);
         assert_eq!(t.port, Some(853));
+        // D-54: the dot:// spelling maps to the same DoT kind.
+        let d = parse_stamp("dot://1.0.0.1").expect("dot");
+        assert_eq!(d.kind, EndpointKind::Dot);
+        assert_eq!(d.host, "1.0.0.1");
+        assert_eq!(d.port, Some(853));
         let q = parse_stamp("quic://8.8.8.8:8853").expect("quic");
         assert_eq!(q.port, Some(8853));
         let h3 = parse_stamp("h3://dns.google/dns-query").expect("h3");

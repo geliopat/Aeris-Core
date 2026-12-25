@@ -406,6 +406,11 @@ fn validate_and_enumerate(
 
         // nextNodeId = countZeros(labelBitmap, bm+1)
         let next_node = bm + 1 - index.ones_before(bitmap, bm + 1) as usize;
+        // Defensive validation: isolating this branch needs a crafted
+        // bitmap that trips the label-bounds or select guards below first
+        // (the edge position must stay inside `labels` while the computed
+        // child escapes the node range). Kept fail-closed for malformed
+        // bodies; the reachable corruption shapes are covered above.
         if next_node == 0 || next_node >= nodes {
             return Err(MrsError::InvalidBody);
         }
@@ -416,7 +421,9 @@ fn validate_and_enumerate(
             .ok_or(MrsError::InvalidBody)?;
         if visited[next_node] {
             // A valid trie is a tree: every node has one incoming
-            // edge and is visited once.
+            // edge and is visited once. Defensive validation: reaching a
+            // revisit needs a bitmap whose two edge ranks collapse onto
+            // one node without tripping the guards above first.
             return Err(MrsError::InvalidBody);
         }
         if stack.len() >= MAX_MRS_TRIE_DEPTH {
@@ -435,7 +442,10 @@ fn validate_and_enumerate(
         });
         if index.get(leaves, next_node).ok_or(MrsError::InvalidBody)? {
             // The root push above is a single empty key and cannot hit
-            // the count cap; only the descent emits accumulate.
+            // the count cap; only the descent emits accumulate. The caps
+            // guard against decompression-bomb-shaped bodies: reaching
+            // them needs millions of leaves (or 64 MiB of pattern bytes),
+            // disproportionate for a unit test — fail-closed by design.
             if out.len() >= MAX_MRS_PATTERN_COUNT {
                 return Err(MrsError::InvalidBody);
             }
@@ -512,6 +522,9 @@ impl BitIndex {
                 seen += 1;
             }
         }
+        // J (defensive, unreachable): `cum` is derived from the bitmap at
+        // build time, so whenever `j < total` the selected word holds
+        // more than `within` set bits and the loop always finds it.
         Err(MrsError::InvalidBody)
     }
 }
@@ -585,10 +598,17 @@ mod tests {
 
     /// Magic + FHD(no flags) + 1 KiB window descriptor + blocks.
     fn plain_frame(blocks: &[Vec<u8>]) -> Vec<u8> {
+        frame_with_window(0x00, blocks)
+    }
+
+    /// Same as [`plain_frame`] but with an explicit window-descriptor byte
+    /// (`window_log = 10 + (wd >> 3)`); large raw blocks need a window at
+    /// least as big as the block cap the decoder applies.
+    fn frame_with_window(wd: u8, blocks: &[Vec<u8>]) -> Vec<u8> {
         let mut frame = Vec::new();
         frame.extend_from_slice(&zstd::FRAME_MAGIC);
         frame.push(0x00);
-        frame.push(0x00);
+        frame.push(wd);
         for b in blocks {
             frame.extend_from_slice(b);
         }
@@ -1116,5 +1136,180 @@ mod tests {
         assert_eq!(index.select(&bitmap, 0).unwrap(), 1);
         assert_eq!(index.select(&bitmap, 1).unwrap(), 4);
         assert!(index.select(&bitmap, 2).is_err());
+    }
+
+    #[test]
+    fn mrs_error_display_parity() {
+        // Every error arm renders a stable diagnostics message.
+        assert_eq!(
+            MrsError::CorruptFrame(ZstdError::MagicMismatch).to_string(),
+            "mrs payload zstd frame is corrupt"
+        );
+        assert_eq!(
+            MrsError::InvalidMagic.to_string(),
+            "mrs envelope magic bytes are invalid"
+        );
+        assert_eq!(
+            MrsError::BehaviorMismatch.to_string(),
+            "mrs envelope behavior byte does not match"
+        );
+        assert_eq!(
+            MrsError::ClassicalBehavior.to_string(),
+            "mrs format has no classical behavior representation"
+        );
+        assert_eq!(
+            MrsError::NegativeCount.to_string(),
+            "mrs envelope entry count is negative"
+        );
+        assert_eq!(
+            MrsError::NegativeLength.to_string(),
+            "mrs envelope extra length is negative"
+        );
+        assert_eq!(
+            MrsError::Truncated.to_string(),
+            "mrs payload ended mid-structure"
+        );
+        assert_eq!(
+            MrsError::InvalidBody.to_string(),
+            "mrs body format is invalid"
+        );
+    }
+
+    /// Serializes one succinct domain body (version 1) from its parts.
+    fn serialize_set_body(leaves: &[u64], bitmap: &[u64], labels: &[u8]) -> Vec<u8> {
+        let mut body = vec![1u8];
+        body.extend_from_slice(&(leaves.len() as i64).to_be_bytes());
+        for word in leaves {
+            body.extend_from_slice(&word.to_be_bytes());
+        }
+        body.extend_from_slice(&(bitmap.len() as i64).to_be_bytes());
+        for word in bitmap {
+            body.extend_from_slice(&word.to_be_bytes());
+        }
+        body.extend_from_slice(&(labels.len() as i64).to_be_bytes());
+        body.extend_from_slice(labels);
+        body
+    }
+
+    #[test]
+    fn body_bitmap_word_count_mismatch_rejected() {
+        // An extra bitmap word (population untouched) fails the exact
+        // word-count check before anything else consults the bitmap.
+        let keys = vec![rev("a.com")];
+        let (leaves, bitmap, labels) = build_set(&keys);
+        let mut bitmap = bitmap;
+        bitmap.push(0);
+        let body = serialize_set_body(&leaves, &bitmap, &labels);
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, 1, &body);
+        assert_eq!(
+            decode_mrs(&payload, BEHAVIOR_DOMAIN),
+            Err(MrsError::InvalidBody)
+        );
+    }
+
+    #[test]
+    fn body_high_bit_garbage_keeps_population() {
+        // Garbage above the logical bitmap end with the population kept
+        // intact: the boundary check (not the count check) must fire.
+        let keys = vec![rev("a.com")];
+        let (leaves, mut bitmap, labels) = build_set(&keys);
+        let logical_bits = 2 * labels.len() + 1;
+        let high = logical_bits % 64;
+        assert_ne!(high, 0, "test input must leave boundary bits");
+        // Clear the lowest set bit below the logical end, then set bit 63:
+        // the population stays at `nodes`, only the boundary changes.
+        let mut cleared = false;
+        for bit in 0..high {
+            if bitmap[0] >> bit & 1 != 0 {
+                bitmap[0] &= !(1u64 << bit);
+                cleared = true;
+                break;
+            }
+        }
+        assert!(cleared, "the small set must carry a clearable bit");
+        bitmap[0] |= 1u64 << 63;
+        let body = serialize_set_body(&leaves, &bitmap, &labels);
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, 1, &body);
+        assert_eq!(
+            decode_mrs(&payload, BEHAVIOR_DOMAIN),
+            Err(MrsError::InvalidBody)
+        );
+    }
+
+    #[test]
+    fn body_leaves_words_missing_rejected() {
+        // nodes > 64 needs two leaf words; a one-word leaves array fails
+        // the coverage check.
+        let key: Vec<u8> = (0..70u8).map(|i| b'!' + i).collect();
+        let (leaves, bitmap, labels) = build_set(&[key]);
+        assert!(
+            labels.len() + 1 > 64,
+            "test input must exceed one leaf word"
+        );
+        // Serialize with the leaves length field truncated to one word.
+        let mut body = vec![1u8];
+        body.extend_from_slice(&1i64.to_be_bytes());
+        body.extend_from_slice(&leaves[0].to_be_bytes());
+        body.extend_from_slice(&(bitmap.len() as i64).to_be_bytes());
+        for word in &bitmap {
+            body.extend_from_slice(&word.to_be_bytes());
+        }
+        body.extend_from_slice(&(labels.len() as i64).to_be_bytes());
+        body.extend_from_slice(&labels);
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, 1, &body);
+        assert_eq!(
+            decode_mrs(&payload, BEHAVIOR_DOMAIN),
+            Err(MrsError::InvalidBody)
+        );
+    }
+
+    #[test]
+    fn body_root_leaf_enumerates_empty_key() {
+        // The root-leaf push is only reachable with a non-empty labels
+        // array (`read_array_length` rejects a zero-length one), so build a
+        // valid single-key set and additionally mark the root as a leaf.
+        // Validation never cross-checks leaf bits against the structure, so
+        // the root push enumerates the empty key alongside the real one.
+        let key = vec![b'x'];
+        let (mut leaves, bitmap, labels) = build_set(std::slice::from_ref(&key));
+        leaves[0] |= 1; // set the root leaf bit
+        let body = serialize_set_body(&leaves, &bitmap, &labels);
+        let payload = mrs_payload(BEHAVIOR_DOMAIN, 1, &body);
+        let decoded = decode_mrs(&payload, BEHAVIOR_DOMAIN).expect("valid structure");
+        let MrsBody::DomainPatterns(patterns) = decoded.body else {
+            panic!("domain body expected");
+        };
+        // Empty key (root leaf) plus the built key, in traversal order.
+        assert_eq!(patterns, vec![Vec::<u8>::new(), key]);
+    }
+
+    #[test]
+    fn body_trie_depth_cap_rejected() {
+        // A single key longer than the depth cap: the iterative DFS stack
+        // must trip the guard instead of growing without bound. The frame
+        // declares a 256 KiB window so the ~96 KiB raw block fits under the
+        // decoder's `min(window, MAX_COMPRESSED_BLOCK_SIZE)` cap.
+        let key = vec![b'a'; 70_000];
+        let (leaves, bitmap, labels) = build_set(&[key]);
+        let body = serialize_set_body(&leaves, &bitmap, &labels);
+        let payload = frame_with_window(
+            0x40,
+            &[raw_block(true, &envelope(BEHAVIOR_DOMAIN, 1, &[], &body))],
+        );
+        assert_eq!(
+            decode_mrs(&payload, BEHAVIOR_DOMAIN),
+            Err(MrsError::InvalidBody)
+        );
+    }
+
+    #[test]
+    fn ip_set_bad_version_rejected() {
+        // The CIDR-set body pins version 1; anything else fails closed.
+        let body = vec![2u8];
+        let payload = mrs_payload(BEHAVIOR_IPCIDR, 0, &body);
+        assert_eq!(
+            decode_mrs(&payload, BEHAVIOR_IPCIDR),
+            Err(MrsError::InvalidBody)
+        );
     }
 }

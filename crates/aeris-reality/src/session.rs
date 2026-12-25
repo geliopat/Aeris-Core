@@ -75,6 +75,8 @@ pub fn seal_session_id(
     let mut buf = plaintext.to_vec();
     let tag = less_safe
         .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), &mut buf)
+        // J (D-54 б3 с2): AES-256-GCM sealing with a valid 32-byte key and
+        // a 12-byte nonce cannot fail; the error branch is defensive only.
         .map_err(|_| Error::SessionSeal)?;
 
     let mut out = [0u8; SEALED_SESSION_LEN];
@@ -113,6 +115,9 @@ pub fn open_session_id(
         .map_err(|_| Error::SessionOpen)?;
 
     if plaintext.len() != SESSION_PLAINTEXT_LEN {
+        // J (D-54 б3 с2): `open_in_place` authenticates first and yields
+        // `sealed.len() - TAG_LEN` bytes; `sealed` is a fixed [u8; 32], so
+        // the plaintext is always 16 bytes. Unreachable defensive guard.
         return Err(Error::SessionPlaintextLength);
     }
 
@@ -208,5 +213,89 @@ mod tests {
         let nonce = fixed_nonce();
         let sealed = seal_session_id(&key, &nonce, (1, 0, 0), 0, [0u8; 8], b"aad").expect("seal");
         assert_eq!(sealed.len(), 32);
+    }
+
+    /// A single flipped ciphertext bit must fail authentication closed —
+    /// the server must never accept a tampered session ID.
+    #[test]
+    fn open_with_tampered_ciphertext_fails() {
+        let key = [0x11u8; 32];
+        let nonce = fixed_nonce();
+        let aad = b"aad bytes";
+        let mut sealed =
+            seal_session_id(&key, &nonce, (1, 26, 3), 1_700_000_000, [0xAA; 8], aad).expect("seal");
+        sealed[0] ^= 0x01;
+        assert_eq!(
+            open_session_id(&key, &nonce, &sealed, aad),
+            Err(Error::SessionOpen),
+            "fail closed on ciphertext tamper"
+        );
+    }
+
+    /// A flipped tag byte must fail authentication closed as well.
+    #[test]
+    fn open_with_tampered_tag_fails() {
+        let key = [0x11u8; 32];
+        let nonce = fixed_nonce();
+        let aad = b"aad bytes";
+        let mut sealed =
+            seal_session_id(&key, &nonce, (1, 0, 0), 42, [0xBB; 8], aad).expect("seal");
+        let last = sealed.len() - 1;
+        sealed[last] ^= 0x80;
+        assert_eq!(
+            open_session_id(&key, &nonce, &sealed, aad),
+            Err(Error::SessionOpen),
+            "fail closed on tag tamper"
+        );
+    }
+
+    /// Empty AAD and a zero session round-trip: the reserved byte stays
+    /// zero and the timestamp survives the big-endian layout.
+    #[test]
+    fn seal_open_empty_aad_zero_session() {
+        let key = [0x22u8; 32];
+        let nonce = [0u8; 12];
+        let sealed = seal_session_id(&key, &nonce, (0, 0, 0), 0, [0u8; 8], b"").expect("seal");
+        let session = open_session_id(&key, &nonce, &sealed, b"").expect("open");
+        assert_eq!(session.version, (0, 0, 0));
+        assert_eq!(session.timestamp, 0);
+        assert_eq!(session.short_id, [0u8; 8]);
+    }
+
+    /// Boundary field values: maximum version bytes and the `u32::MAX`
+    /// timestamp must survive the seal/open round trip unchanged.
+    #[test]
+    fn seal_open_boundary_values() {
+        let key = [0x33u8; 32];
+        let nonce = [0xFFu8; 12];
+        let aad = b"";
+        let sealed = seal_session_id(
+            &key,
+            &nonce,
+            (u8::MAX, u8::MAX, u8::MAX),
+            u32::MAX,
+            [0xFF; 8],
+            aad,
+        )
+        .expect("seal");
+        let session = open_session_id(&key, &nonce, &sealed, aad).expect("open");
+        assert_eq!(session.version, (u8::MAX, u8::MAX, u8::MAX));
+        assert_eq!(session.timestamp, u32::MAX);
+        assert_eq!(session.short_id, [0xFF; 8]);
+    }
+
+    /// A nonce reuse across two sessions is the caller's responsibility
+    /// (`try_assume_unique_for_key`), but distinct nonces must produce
+    /// distinct sealed outputs for identical inputs.
+    #[test]
+    fn distinct_nonces_produce_distinct_seals() {
+        let key = [0x44u8; 32];
+        let aad = b"aad";
+        let s1 = seal_session_id(&key, &[0x01u8; 12], (1, 0, 0), 7, [0xCC; 8], aad).expect("seal");
+        let s2 = seal_session_id(&key, &[0x02u8; 12], (1, 0, 0), 7, [0xCC; 8], aad).expect("seal");
+        assert_ne!(s1, s2, "nonce change must change the ciphertext");
+        // each opens under its own nonce
+        assert!(open_session_id(&key, &[0x01u8; 12], &s1, aad).is_ok());
+        assert!(open_session_id(&key, &[0x02u8; 12], &s2, aad).is_ok());
     }
 }

@@ -407,6 +407,8 @@ pub async fn connect_anytls(
 ) -> Result<AnytlsClient, ConnectError> {
     let opts = spec.connect_options()?;
     let addrs = crate::resolve_server(&spec.server, spec.port).await?;
+    // J (D-54 б4): resolve_server не возвращает пустой список без ошибки —
+    // `ok_or`-ветка защитная (единственный привязанный адрес, модуль-док).
     let addr = addrs
         .first()
         .copied()
@@ -820,5 +822,160 @@ mod tests {
         assert_eq!(opts.idle_session_check_interval, Duration::from_secs(3));
         assert_eq!(opts.min_idle_session, 2);
         assert!(opts.disable_reuse);
+    }
+
+    // --- D-54 б4: ветки опций/типов хелперов + пути connect ---------------
+
+    /// TLS-конфиг с пустым хранилищем доверия: ленивый пул не выполняет
+    /// I/O до первого стрима; в этих тестах хендшейк не достигается —
+    /// важен только тип.
+    fn empty_trust_tls() -> Arc<ClientConfig> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("provider versions")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        )
+    }
+
+    /// Порт, который гарантированно закрыт: листенер биндится и
+    /// дропается — connect получает немедленный RST (loopback).
+    fn closed_tcp_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").port()
+    }
+
+    #[test]
+    fn connect_options_remaining_branches() {
+        // Минимальный спек: нет sni → SNI-фолбэк = server (ветка замыкания);
+        // alpn и idle_session_timeout — оверрайды crate-значений.
+        let spec = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({
+                "alpn": ["h2"],
+                "idle-session-timeout": 42
+            })),
+            target(),
+        )
+        .expect("ok");
+        let opts = spec.connect_options().expect("options");
+        assert_eq!(opts.server_name, "node.example");
+        assert_eq!(opts.alpn, vec!["h2".to_owned()]);
+        assert_eq!(opts.idle_session_timeout, Duration::from_secs(42));
+    }
+
+    #[test]
+    fn helper_type_error_arms() {
+        // positive_seconds: не-число.
+        let err = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "idle-session-timeout": "x" })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("proxies[].idle-session-timeout")
+        ));
+        // nonneg_i64: float (as_i64 → None) и не-число.
+        for bad in [
+            json!({ "min-idle-session": 1.5 }),
+            json!({ "min-idle-session": "x" }),
+        ] {
+            let err =
+                AnytlsNodeSpec::from_proxy_json(&anytls_json(bad.clone()), target()).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConnectError::InvalidField("proxies[].min-idle-session")
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_anytls_lazy_pool_performs_no_io() {
+        // Crate-connect — ленивый пул (без сетевого I/O): IP-литерал →
+        // resolve → опции → Ok(клиент) без единого пакета.
+        let mut spec =
+            AnytlsNodeSpec::from_proxy_json(&anytls_json(json!({})), target()).expect("ok");
+        spec.server = "127.0.0.1".to_owned();
+        let _client = connect_anytls(&spec, empty_trust_tls())
+            .await
+            .expect("lazy connect");
+    }
+
+    #[tokio::test]
+    async fn connect_anytls_resolve_failure_fails_closed() {
+        let mut spec =
+            AnytlsNodeSpec::from_proxy_json(&anytls_json(json!({})), target()).expect("ok");
+        spec.server = "inv@lid host".to_owned();
+        let err = connect_anytls(&spec, empty_trust_tls())
+            .await
+            .expect_err("resolve fails");
+        assert!(matches!(err, ConnectError::Resolve(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn connect_anytls_tcp_refused_server_surfaces() {
+        // Пул ленив: TCP-отказ происходит при create_stream (первый стрим) —
+        // авторитетная ошибка (единственный привязанный адрес, модуль-док).
+        let port = closed_tcp_port();
+        let mut spec =
+            AnytlsNodeSpec::from_proxy_json(&anytls_json(json!({})), target()).expect("ok");
+        spec.server = "127.0.0.1".to_owned();
+        spec.port = port;
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_anytls_tcp(&spec, empty_trust_tls()),
+        )
+        .await
+        .expect("refused surfaces promptly");
+        // Ok-тип без Debug → `expect_err` неприменим; явный разбор.
+        let err = match res {
+            Err(e) => e,
+            Ok(_) => panic!("refused server fails"),
+        };
+        assert!(matches!(err, ConnectError::Anytls(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn connect_anytls_udp_gates_and_refused() {
+        // Гейт udp-флага: false → Unsupported до всякого I/O (Mihomo
+        // ResolveUDP parity).
+        let mut spec =
+            AnytlsNodeSpec::from_proxy_json(&anytls_json(json!({})), target()).expect("ok");
+        spec.server = "127.0.0.1".to_owned();
+        let res = connect_anytls_udp(&spec, empty_trust_tls()).await;
+        // Ok-тип без Debug → `expect_err` неприменим; явный разбор.
+        let err = match res {
+            Err(e) => e,
+            Ok(_) => panic!("udp gate"),
+        };
+        assert!(
+            matches!(err, ConnectError::Unsupported(msg) if msg.contains("udp")),
+            "{err:?}"
+        );
+        // udp: true + отказавший сервер → установление UoT-стрима падает
+        // (TCP-отказ пул-соединения) — авторитетно.
+        let port = closed_tcp_port();
+        let mut spec =
+            AnytlsNodeSpec::from_proxy_json(&anytls_json(json!({ "udp": true })), target())
+                .expect("ok");
+        spec.server = "127.0.0.1".to_owned();
+        spec.port = port;
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_anytls_udp(&spec, empty_trust_tls()),
+        )
+        .await
+        .expect("refused surfaces promptly");
+        // Ok-тип без Debug → `expect_err` неприменим; явный разбор.
+        let err = match res {
+            Err(e) => e,
+            Ok(_) => panic!("udp tunnel fails"),
+        };
+        assert!(matches!(err, ConnectError::Anytls(_)), "{err:?}");
     }
 }

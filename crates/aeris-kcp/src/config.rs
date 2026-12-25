@@ -235,5 +235,16 @@ mod tests {
             cfg.validate(),
             Err(Error::InvalidConfig("mkcp-opts.write-buffer"))
         ));
+        // read-buffer < mtu — симметричная ветка гарда (оркестратор:
+        // пропуск агента батча, закрыт замером покрытия).
+        let cfg = MkcpConfig {
+            mtu: 1350,
+            read_buffer: 1000,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(Error::InvalidConfig("mkcp-opts.read-buffer"))
+        ));
     }
 }

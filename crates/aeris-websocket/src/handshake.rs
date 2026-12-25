@@ -69,6 +69,8 @@ where
     let sec_key_b64 = if opts.v2ray_http_upgrade {
         None
     } else {
+        // J (D-54): отказ CSPRNG недостижим в тестах (без unsafe не
+        // внедряется); ветка защитная.
         let raw = frame::random_key_16()?;
         Some(STANDARD.encode(raw))
     };
@@ -219,6 +221,8 @@ where
     let head_str = std::str::from_utf8(head)
         .map_err(|_| Error::BadUpgradeHeaders("non-UTF8 response headers"))?;
     let mut lines = head_str.split("\r\n");
+    // J (D-54): `split` всегда даёт хотя бы один элемент — `.next()` не
+    // возвращает None; ветка защитная.
     let status_line = lines
         .next()
         .ok_or(Error::BadUpgradeHeaders("empty response"))?;
@@ -251,6 +255,8 @@ where
     //    v2ray-http-upgrade, где ключ не отправлялся).
     if let Some(key) = sec_key_b64 {
         let accept = find_header(&headers, "sec-websocket-accept").unwrap_or_default();
+        // J (D-54): compute_accept тотальна (SHA1 + base64 не отбрасывают);
+        // ветка защитная.
         let expect = frame::compute_accept(key.as_bytes())?;
         if accept != expect {
             return Err(Error::BadAccept);
@@ -717,5 +723,369 @@ mod tests {
         assert!(contains_control(b"a\r\nb"));
         assert!(contains_control(b"a\x00b"));
         assert!(!contains_control(b"normal/path-1_2"));
+    }
+
+    #[tokio::test]
+    async fn user_agent_with_control_rejected() {
+        // Значение User-Agent с управляющими байтами — отклонение (строка
+        // заголовка ломается) (D-54 б3 с1).
+        let mut sink = VecSink::default();
+        let opts = UpgradeOptions {
+            host: "example.com".into(),
+            path: "/".into(),
+            headers: vec![("user-agent".into(), "bad\r\nvalue".into())],
+            ..Default::default()
+        };
+        assert!(matches!(
+            write_upgrade_request(&mut sink, &opts).await,
+            Err(Error::InvalidHeader("user-agent"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn custom_header_value_control_rejected() {
+        // Значение кастомного заголовка с управляющими байтами — отклонение
+        // (защита от инъекции в заголовочную строку).
+        let mut sink = VecSink::default();
+        let opts = UpgradeOptions {
+            host: "example.com".into(),
+            path: "/".into(),
+            headers: vec![("x-custom".into(), "bad\x01value".into())],
+            ..Default::default()
+        };
+        assert!(matches!(
+            write_upgrade_request(&mut sink, &opts).await,
+            Err(Error::InvalidHeader("header value"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn vec_sink_supports_shutdown() {
+        // Mock-стек поддерживает весь AsyncWrite-поверхность (включая
+        // shutdown) — регрессия на полноту трейта.
+        let mut sink = VecSink::default();
+        sink.write_all(b"x").await.unwrap();
+        sink.flush().await.unwrap();
+        sink.shutdown().await.unwrap();
+        assert_eq!(sink.0, b"x");
+    }
+
+    // --- read_upgrade_response (парсинг/валидация 101-ответа) ---
+
+    /// Каноничный ключ/accept из RFC 6455 §1.3 (сверено с
+    /// `accept_matches_rfc_example`).
+    const RFC_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+    const RFC_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+    /// Собрать HTTP-ответ: status line + заголовки + CRLFCRLF + leftover.
+    fn response_bytes(status_line: &str, headers: &[(&str, &str)], leftover: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(status_line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        for (k, v) in headers {
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(v.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(leftover);
+        out
+    }
+
+    /// Прогнать `read_upgrade_response` поверх duplex-стрима с заданным
+    /// ответом; вернуть результат.
+    async fn read_response(response: Vec<u8>, sec_key: Option<&str>) -> Result<Vec<u8>, Error> {
+        let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+        // Ответ небольшой — буфер duplex вмещает целиком (без дедлока).
+        writer.write_all(&response).await.unwrap();
+        drop(writer); // EOF после ответа
+        let opts = UpgradeOptions::default();
+        read_upgrade_response(&mut reader, &opts, sec_key).await
+    }
+
+    #[tokio::test]
+    async fn read_upgrade_response_valid_and_leftover() {
+        let resp = response_bytes(
+            "HTTP/1.1 101 Switching Protocols",
+            &[
+                ("Connection", "upgrade"),
+                ("Upgrade", "websocket"),
+                ("Sec-WebSocket-Accept", RFC_ACCEPT),
+            ],
+            b"tail-bytes",
+        );
+        let leftover = read_response(resp, Some(RFC_KEY)).await.unwrap();
+        assert_eq!(&leftover, b"tail-bytes");
+    }
+
+    #[tokio::test]
+    async fn read_upgrade_response_skips_colonless_header_lines() {
+        // Строка заголовка без ':' — пропускается молча (терпимость к
+        // повреждённым заголовкам; валидация идёт по найденным парам).
+        let mut resp = Vec::new();
+        resp.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
+        resp.extend_from_slice(b"Connection: upgrade\r\n");
+        resp.extend_from_slice(b"malformed-line-no-colon\r\n");
+        resp.extend_from_slice(b"Upgrade: websocket\r\n");
+        resp.extend_from_slice(format!("Sec-WebSocket-Accept: {RFC_ACCEPT}\r\n").as_bytes());
+        resp.extend_from_slice(b"\r\n");
+        let leftover = read_response(resp, Some(RFC_KEY)).await.unwrap();
+        assert!(leftover.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_upgrade_response_unexpected_status() {
+        let resp = response_bytes("HTTP/1.1 403 Forbidden", &[], b"");
+        assert!(matches!(
+            read_response(resp, None).await,
+            Err(Error::UnexpectedStatus(403))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_upgrade_response_bad_connection() {
+        let resp = response_bytes(
+            "HTTP/1.1 101 Switching Protocols",
+            &[("Connection", "keep-alive"), ("Upgrade", "websocket")],
+            b"",
+        );
+        assert!(matches!(
+            read_response(resp, None).await,
+            Err(Error::BadUpgradeHeaders("Connection != upgrade"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_upgrade_response_bad_upgrade() {
+        let resp = response_bytes(
+            "HTTP/1.1 101 Switching Protocols",
+            &[("Connection", "upgrade"), ("Upgrade", "http/1.1")],
+            b"",
+        );
+        assert!(matches!(
+            read_response(resp, None).await,
+            Err(Error::BadUpgradeHeaders("Upgrade != websocket"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_upgrade_response_bad_accept() {
+        let resp = response_bytes(
+            "HTTP/1.1 101 Switching Protocols",
+            &[
+                ("Connection", "upgrade"),
+                ("Upgrade", "websocket"),
+                ("Sec-WebSocket-Accept", "wrong-accept"),
+            ],
+            b"",
+        );
+        assert!(matches!(
+            read_response(resp, Some(RFC_KEY)).await,
+            Err(Error::BadAccept)
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_upgrade_response_http_upgrade_skips_accept() {
+        // v2ray-http-upgrade: ключ не отправлялся (sec_key=None) →
+        // валидация accept пропускается даже без Sec-WebSocket-Accept.
+        let resp = response_bytes(
+            "HTTP/1.1 101 Switching Protocols",
+            &[("Connection", "upgrade"), ("Upgrade", "websocket")],
+            b"",
+        );
+        assert!(read_response(resp, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn read_upgrade_response_truncated() {
+        // EOF до конца заголовков — пир закрыл соединение.
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        writer.write_all(b"HTTP/1.1 101 partial\r\n").await.unwrap();
+        drop(writer);
+        let opts = UpgradeOptions::default();
+        assert!(matches!(
+            read_upgrade_response(&mut reader, &opts, None).await,
+            Err(Error::BadUpgradeHeaders("response truncated"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_upgrade_response_non_utf8_headers() {
+        // Не-UTF8 байты в заголовочной области — отклонение.
+        let mut resp = b"HTTP/1.1 101 x\r\nX: ".to_vec();
+        resp.extend_from_slice(&[0xFF, 0xFE]);
+        resp.extend_from_slice(b"\r\n\r\n");
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        writer.write_all(&resp).await.unwrap();
+        drop(writer);
+        let opts = UpgradeOptions::default();
+        assert!(matches!(
+            read_upgrade_response(&mut reader, &opts, None).await,
+            Err(Error::BadUpgradeHeaders("non-UTF8 response headers"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_upgrade_response_malformed_status_code() {
+        // Status line без числового кода — отклонение разбора статуса.
+        let resp = b"HTTP/1.1 xyz\r\n\r\n".to_vec();
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        writer.write_all(&resp).await.unwrap();
+        drop(writer);
+        let opts = UpgradeOptions::default();
+        assert!(matches!(
+            read_upgrade_response(&mut reader, &opts, None).await,
+            Err(Error::BadUpgradeHeaders("malformed status code"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn find_header_case_insensitive() {
+        // Регистронезависимый поиск заголовка (прямая проверка helper'а).
+        let headers = vec![
+            ("Connection".to_string(), "upgrade".to_string()),
+            ("X-Custom".to_string(), "v".to_string()),
+        ];
+        assert_eq!(
+            find_header(&headers, "connection").as_deref(),
+            Some("upgrade")
+        );
+        assert_eq!(
+            find_header(&headers, "CONNECTION").as_deref(),
+            Some("upgrade")
+        );
+        assert_eq!(find_header(&headers, "x-custom").as_deref(), Some("v"));
+        assert_eq!(find_header(&headers, "missing"), None);
+    }
+
+    // --- D-54 б3 с1: фикстуры отказов I/O (региональные `?`-ветки) ---
+
+    /// AsyncWrite, всегда отбрасывающий запись.
+    struct FailWriteStream;
+
+    impl AsyncWrite for FailWriteStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("write fail")))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// AsyncWrite: запись успешна, flush отбрасывается.
+    struct FailFlushStream;
+
+    impl AsyncWrite for FailFlushStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("flush fail")))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// AsyncRead, всегда отбрасывающий чтение.
+    struct FailReadStream;
+
+    impl AsyncRead for FailReadStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("read fail")))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_upgrade_request_write_error_propagates() {
+        // Ошибка записи — прокидывается из write_all (D-54 б3 с1).
+        let mut stream = FailWriteStream;
+        let opts = UpgradeOptions {
+            host: "example.com".into(),
+            path: "/".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            write_upgrade_request(&mut stream, &opts).await,
+            Err(Error::Io(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn write_upgrade_request_flush_error_propagates() {
+        // Ошибка flush — прокидывается после успешной записи (D-54 б3 с1).
+        let mut stream = FailFlushStream;
+        let opts = UpgradeOptions {
+            host: "example.com".into(),
+            path: "/".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            write_upgrade_request(&mut stream, &opts).await,
+            Err(Error::Io(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_upgrade_response_read_error_propagates() {
+        // Ошибка чтения — прокидывается из stream.read (D-54 б3 с1).
+        let mut stream = FailReadStream;
+        let opts = UpgradeOptions::default();
+        assert!(matches!(
+            read_upgrade_response(&mut stream, &opts, Some(RFC_KEY)).await,
+            Err(Error::Io(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fail_fixtures_complete_async_write_surface() {
+        // Фикстуры реализуют полную AsyncWrite-поверхность: методы
+        // отказа (poll_flush/poll_shutdown) в сценариях выше не
+        // достигаются — прогоняем их напрямую (прецедент:
+        // `write_fixtures_delegate_flush_and_shutdown` в stream.rs).
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut write_fail = FailWriteStream;
+        assert!(matches!(
+            std::pin::Pin::new(&mut write_fail).poll_flush(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            std::pin::Pin::new(&mut write_fail).poll_shutdown(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        let mut flush_fail = FailFlushStream;
+        assert!(matches!(
+            std::pin::Pin::new(&mut flush_fail).poll_shutdown(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
     }
 }

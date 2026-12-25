@@ -370,11 +370,16 @@ impl WireGuardNodeSpec {
                     addr = Some((socket, candidate));
                     break;
                 }
+                // J (D-54 б4): отказ bind эфемерного порта — только исчерпание
+                // ресурсов ОС (порты/права); детерминированно недостижим в UT.
                 Err(err) => last_err = Some(WireGuardConnectError::Io(err.kind())),
             }
         }
         let (socket, peer) = match addr {
             Some(pair) => pair,
+            // J (D-54 б4): `None` требует отказа bind У ВСЕХ кандидатов — та же
+            // ОС-гонка; `unwrap_or`-фолбэк — страховка маппера (addrs пуст не
+            // бывает: resolve_server/литерал всегда дают >= 1 адрес).
             None => {
                 return Err(last_err
                     .unwrap_or(WireGuardConnectError::Resolve(std::io::ErrorKind::NotFound)));
@@ -386,9 +391,14 @@ impl WireGuardNodeSpec {
         let initiated = tunn.encapsulate(plaintext, &mut buf);
         let plain_packet = match initiated {
             boringtun::noise::TunnResult::WriteToNetwork(bytes) => bytes.to_vec(),
+            // J (D-54 б4): Err от первого encapsulate недостижим — ключи
+            // валидированы при парсинге (base64/32 байта), x25519-скаляр
+            // принимает любые 32 байта; маппер — fail-closed страховка.
             boringtun::noise::TunnResult::Err(err) => {
                 return Err(WireGuardConnectError::Noise(format!("{err:?}")));
             }
+            // J (D-54 б4): прочие состояния первого вызова конструктивно
+            // недостижимы (инициация всегда WriteToNetwork); страховка.
             _other => {
                 return Err(WireGuardConnectError::InvalidField(
                     "proxies[].unexpected-handshake-state",
@@ -410,6 +420,10 @@ impl WireGuardNodeSpec {
         //    tunnel reply after confirm is Ok(None), not a failure.
         let src_ip = match peer.ip() {
             std::net::IpAddr::V4(v4) => IpAddr::V4(v4),
+            // J (D-54 б4): V6-ветка зеркальна и конструктивно недостижима —
+            // сокет привязан к `0.0.0.0:0` (IPv4, bind-литерал выше), V6-пир
+            // валит send_to (несовпадение семейств адресов — отправка выше)
+            // раньше входа в этот матч.
             std::net::IpAddr::V6(v6) => IpAddr::V6(v6),
         };
         let mut confirmed = false;
@@ -490,6 +504,8 @@ async fn resolve_endpoint(host: &str, port: u16) -> Result<Vec<SocketAddr>, Wire
         .await
         .map_err(|err| WireGuardConnectError::Resolve(err.kind()))?
         .collect();
+    // J (D-54 б4): пустой список без ошибки lookup_host не бывает (успешный
+    // резолв всегда даёт >= 1 адрес); ветка — защитная.
     if addrs.is_empty() {
         return Err(WireGuardConnectError::Resolve(std::io::ErrorKind::NotFound));
     }
@@ -642,5 +658,372 @@ mod tests {
         let obj = wg_json(serde_json::json!({ "random-trailers": true }));
         let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("bool flag must parse");
         assert!(spec.amnezia.random_trailers);
+    }
+
+    // --- D-54 б4: точные строки Display, ветки парсинга, setup-пути handshake
+
+    #[test]
+    fn display_matrix_all_arms() {
+        use aeris_wireguard::WireGuardConfigError;
+        assert_eq!(
+            WireGuardConnectError::MissingField("p").to_string(),
+            "config field is required: p"
+        );
+        assert_eq!(
+            WireGuardConnectError::InvalidField("p").to_string(),
+            "config field has invalid type/format: p"
+        );
+        assert_eq!(
+            WireGuardConnectError::Resolve(std::io::ErrorKind::NotFound).to_string(),
+            "endpoint resolution failed: NotFound"
+        );
+        assert_eq!(
+            WireGuardConnectError::Io(std::io::ErrorKind::ConnectionRefused).to_string(),
+            "udp transport failed: ConnectionRefused"
+        );
+        assert_eq!(
+            WireGuardConnectError::Wire(WireGuardConfigError::EmptyServer).to_string(),
+            "wireguard wire format error: server: endpoint host must not be empty"
+        );
+        assert_eq!(
+            WireGuardConnectError::HandshakeTimeout.to_string(),
+            "wireguard handshake timed out"
+        );
+        assert_eq!(
+            WireGuardConnectError::Noise("boom".to_owned()).to_string(),
+            "wireguard noise layer failed: boom"
+        );
+    }
+
+    #[test]
+    fn chain_field_canonical_mapping() {
+        // i1-i5 → канонические имена конфига; `_`-ветка — i5 (и любое иное).
+        assert_eq!(chain_field("i1"), "I1");
+        assert_eq!(chain_field("i2"), "I2");
+        assert_eq!(chain_field("i3"), "I3");
+        assert_eq!(chain_field("i4"), "I4");
+        assert_eq!(chain_field("i5"), "I5");
+        assert_eq!(chain_field("bogus"), "I5");
+        // Каноническое имя доезжает до chains спецификации.
+        let obj = wg_json(serde_json::json!({ "i5": "<r 2><b 0xdeadbeef>" }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("i5 chain parses");
+        assert_eq!(spec.amnezia.chains[0].0, "I5");
+    }
+
+    #[test]
+    fn parse_lo_hi_matrix() {
+        assert_eq!(parse_lo_hi("10-20"), Some((10, 20)));
+        assert_eq!(parse_lo_hi(" 10 - 20 "), Some((10, 20))); // trim
+        assert_eq!(parse_lo_hi("5-5"), Some((5, 5))); // равные границы — ок
+        assert_eq!(parse_lo_hi("10"), None); // нет дефиса
+        assert_eq!(parse_lo_hi("abc"), None); // нет дефиса
+        assert_eq!(parse_lo_hi("a-b"), None); // не-числа
+        assert_eq!(parse_lo_hi("10-20-30"), None); // hi не-число
+        assert_eq!(parse_lo_hi("20-10"), None); // инверсия
+        assert_eq!(parse_lo_hi("-5"), None); // пустое lo
+        assert_eq!(parse_lo_hi("5-"), None); // пустое hi
+    }
+
+    #[test]
+    fn field_shape_errors_matrix() {
+        // Не-объект.
+        assert!(matches!(
+            WireGuardNodeSpec::from_proxy_json(&serde_json::json!(5)),
+            Err(WireGuardConnectError::MissingField("proxies[]"))
+        ));
+        // public-key / server отсутствуют.
+        let mut obj = wg_json(serde_json::json!({}));
+        obj.as_object_mut().expect("obj").remove("public-key");
+        assert!(matches!(
+            WireGuardNodeSpec::from_proxy_json(&obj),
+            Err(WireGuardConnectError::MissingField("proxies[].public-key"))
+        ));
+        let mut obj = wg_json(serde_json::json!({}));
+        obj.as_object_mut().expect("obj").remove("server");
+        assert!(matches!(
+            WireGuardNodeSpec::from_proxy_json(&obj),
+            Err(WireGuardConnectError::MissingField("proxies[].server"))
+        ));
+        // port: отсутствует / строка / float / вне u16 / отрицательный.
+        let mut obj = wg_json(serde_json::json!({}));
+        obj.as_object_mut().expect("obj").remove("port");
+        assert!(matches!(
+            WireGuardNodeSpec::from_proxy_json(&obj),
+            Err(WireGuardConnectError::InvalidField("proxies[].port"))
+        ));
+        for bad in [
+            serde_json::json!({ "port": "443" }),
+            serde_json::json!({ "port": 443.5 }),
+            serde_json::json!({ "port": 70000 }),
+            serde_json::json!({ "port": -1 }),
+        ] {
+            let obj = wg_json(bad.clone());
+            assert!(
+                matches!(
+                    WireGuardNodeSpec::from_proxy_json(&obj),
+                    Err(WireGuardConnectError::InvalidField("proxies[].port"))
+                ),
+                "{bad}"
+            );
+        }
+        // Ключи: валидный base64, но длина не 32 байта → конфиг-ветка.
+        let obj = wg_json(serde_json::json!({ "private-key": "AAECAwQFBgcICQoLDA0ODw==" }));
+        assert!(matches!(
+            WireGuardNodeSpec::from_proxy_json(&obj),
+            Err(WireGuardConnectError::InvalidField(
+                "proxies[].wireguard-keys"
+            ))
+        ));
+        // Целое amnezia-число вне u32.
+        let obj = wg_json(serde_json::json!({ "jc": 5000000000u64 }));
+        assert!(matches!(
+            WireGuardNodeSpec::from_proxy_json(&obj),
+            Err(WireGuardConnectError::InvalidField("proxies[].amnezia"))
+        ));
+    }
+
+    #[test]
+    fn allowed_ips_variants() {
+        // Массив: не-строковые элементы отбрасываются (filter_map).
+        let obj = wg_json(serde_json::json!({
+            "allowed-ips": ["0.0.0.0/0", 5, "10.0.0.0/8"]
+        }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("array form");
+        assert_eq!(
+            spec.config.allowed_ips,
+            vec!["0.0.0.0/0".to_owned(), "10.0.0.0/8".to_owned()]
+        );
+        // Строка: comma-разделён, trim, пустые сегменты отброшены.
+        let obj = wg_json(serde_json::json!({ "allowed-ips": " 1.1.1.1/32 , , 2.2.2.2/32 " }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("string form");
+        assert_eq!(
+            spec.config.allowed_ips,
+            vec!["1.1.1.1/32".to_owned(), "2.2.2.2/32".to_owned()]
+        );
+        // Пустая строка → пустой список.
+        let obj = wg_json(serde_json::json!({ "allowed-ips": "" }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("empty string");
+        assert!(spec.config.allowed_ips.is_empty());
+        // Прочий тип → пустой список (не ошибка: нулевое значение).
+        let obj = wg_json(serde_json::json!({ "allowed-ips": 5 }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("numeric type");
+        assert!(spec.config.allowed_ips.is_empty());
+    }
+
+    #[test]
+    fn optional_fields_mapping() {
+        let obj = wg_json(serde_json::json!({
+            "preshared-key": "lZ7BufdcnB2986TB8nkyiWIjjzNdEv3/8WGlvABHuQ0=",
+            "reserved": "AwID",
+            "persistent-keepalive": 30
+        }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("optional fields");
+        assert!(spec.config.preshared_key.is_some());
+        assert_eq!(spec.config.reserved, Some([0x03, 0x02, 0x03]));
+        assert_eq!(spec.config.persistent_keepalive, Some(30));
+        // Пустые preshared/reserved = отсутствуют (фильтр).
+        let obj = wg_json(serde_json::json!({
+            "preshared-key": "", "reserved": "  "
+        }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("empty optionals");
+        assert!(spec.config.preshared_key.is_none());
+        assert!(spec.config.reserved.is_none());
+        // keepalive: не-число / вне u16 → None (не ошибка).
+        let obj = wg_json(serde_json::json!({ "persistent-keepalive": "30" }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("string keepalive");
+        assert!(spec.config.persistent_keepalive.is_none());
+        let obj = wg_json(serde_json::json!({ "persistent-keepalive": 70000 }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("oversize keepalive");
+        assert!(spec.config.persistent_keepalive.is_none());
+    }
+
+    #[test]
+    fn hpk_matrix() {
+        const HPK32: &str = "lZ7BufdcnB2986TB8nkyiWIjjzNdEv3/8WGlvABHuQ0=";
+        // Невалидный base64.
+        let obj = wg_json(serde_json::json!({ "header-protection-key": "!!!" }));
+        assert!(matches!(
+            WireGuardNodeSpec::from_proxy_json(&obj),
+            Err(WireGuardConnectError::InvalidField(
+                "proxies[].header-protection-key"
+            ))
+        ));
+        // Валидный base64, длина не 32 байта.
+        let obj = wg_json(serde_json::json!({
+            "header-protection-key": "AAECAwQFBgcICQoLDA0ODw=="
+        }));
+        assert!(matches!(
+            WireGuardNodeSpec::from_proxy_json(&obj),
+            Err(WireGuardConnectError::InvalidField(
+                "proxies[].header-protection-key"
+            ))
+        ));
+        // Пустая строка = отсутствие.
+        let obj = wg_json(serde_json::json!({ "header-protection-key": "" }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("empty hpk");
+        assert!(spec.amnezia.header_protection_key.is_none());
+        // Валидные 32 байта + s1-s4 >= 12.
+        let obj = wg_json(serde_json::json!({
+            "header-protection-key": HPK32, "s1": 12, "s2": 12, "s3": 12, "s4": 12
+        }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("valid hpk");
+        assert!(spec.amnezia.header_protection_key.is_some());
+        // HPK + короткий паддинг (< 12) → fail-closed.
+        let obj = wg_json(serde_json::json!({
+            "header-protection-key": HPK32, "s1": 11, "s2": 12, "s3": 12, "s4": 12
+        }));
+        let err = WireGuardNodeSpec::from_proxy_json(&obj).unwrap_err();
+        // Guard — только на верхнем уровне паттерна матча (не внутри
+        // `Err(...)`), поэтому разбор через unwrap_err.
+        assert!(
+            matches!(err, WireGuardConnectError::InvalidField(p) if p.contains("s1-s4")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn flags_and_timing_matrix() {
+        // "off" → false; регистронезависимые "ON"/"Off".
+        let obj = wg_json(serde_json::json!({
+            "random-trailers": "off", "disable-cookies": "ON"
+        }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("off/on flags");
+        assert!(!spec.amnezia.random_trailers);
+        assert!(spec.amnezia.disable_cookies);
+        let obj = wg_json(serde_json::json!({ "random-trailers": "Off" }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("mixed case");
+        assert!(!spec.amnezia.random_trailers);
+        // Не-bool не-строка → InvalidField (`_`-ветка матча флага).
+        let obj = wg_json(serde_json::json!({ "disable-cookies": 5 }));
+        assert!(matches!(
+            WireGuardNodeSpec::from_proxy_json(&obj),
+            Err(WireGuardConnectError::InvalidField(
+                "proxies[].random-trailers/disable-cookies"
+            ))
+        ));
+        // Тайминг: битый формат → InvalidField; пустая строка → пропуск.
+        let obj = wg_json(serde_json::json!({ "rekey-after-time": "abc" }));
+        assert!(matches!(
+            WireGuardNodeSpec::from_proxy_json(&obj),
+            Err(WireGuardConnectError::InvalidField(
+                "proxies[].timing-range"
+            ))
+        ));
+        let obj = wg_json(serde_json::json!({ "keepalive-timeout": "" }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("empty timing");
+        assert!(spec.amnezia.keepalive_timeout.is_none());
+    }
+
+    /// Handshake с IP-литералом endpoint'а и уже истёкшим дедлайном:
+    /// приёмный луп не выполняется, но весь setup-путь (resolve литерал →
+    /// bind → initiation → obfuscate → отправка) проходит детерминированно.
+    /// Socket-ловушка держит порт: датаграммы поглощаются ОС (без ICMP →
+    /// без преждевременных Io-ошибок), ответчика нет.
+    #[tokio::test]
+    async fn handshake_ip_literal_past_deadline_times_out() {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("sink bind");
+        let port = sink.local_addr().expect("sink addr").port();
+        let obj = wg_json(serde_json::json!({ "server": "127.0.0.1", "port": port }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("spec");
+        let err = spec
+            .handshake(b"\x45\x00\x00\x00\x00\x00\x00\x00", Instant::now())
+            .await
+            .expect_err("past deadline");
+        assert!(
+            matches!(err, WireGuardConnectError::HandshakeTimeout),
+            "{err:?}"
+        );
+        // Ловушка держится до конца теста (датаграмма могла быть в полёте).
+        drop(sink);
+    }
+
+    #[tokio::test]
+    async fn handshake_resolve_failure_fails_closed() {
+        let obj = wg_json(serde_json::json!({ "server": "inv@lid host" }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("spec parses");
+        let err = spec
+            .handshake(b"\x00", Instant::now() + Duration::from_secs(5))
+            .await
+            .expect_err("resolve fails");
+        assert!(matches!(err, WireGuardConnectError::Resolve(_)), "{err:?}");
+    }
+
+    /// V6-пир при IPv4-бинде сокета: `send_to` отказывает ОС
+    /// (несовпадение семейств адресов) → Io-маппер отправки. Детерминировано
+    /// (проверено probe-прогоном: `Io(Uncategorized)`); дедлайн не важен —
+    /// отказ происходит до приёмного лупа.
+    #[tokio::test]
+    async fn handshake_v6_peer_send_fails_closed() {
+        let obj = wg_json(serde_json::json!({ "server": "::1", "port": 9 }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("spec");
+        let err = spec
+            .handshake(b"\x45\x00\x00\x00\x00\x00\x00\x00", Instant::now())
+            .await
+            .expect_err("v6 peer");
+        assert!(matches!(err, WireGuardConnectError::Io(_)), "{err:?}");
+    }
+
+    /// Мусорный ответ меньше класса обфускации (дефолтные параметры: префикс
+    /// 0 + 4 байта типа) → `deobfuscate_in` возвращает `None` → пакет молча
+    /// отброшен (семантика референса receive.go:248); следующий `recv`
+    /// истекает по таймауту → дедлайн → HandshakeTimeout.
+    #[tokio::test]
+    async fn handshake_junk_reply_dropped_then_times_out() {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("sink bind");
+        let port = sink.local_addr().expect("sink addr").port();
+        let echo = sink.try_clone().expect("clone");
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 1500];
+            if let Ok((_n, src)) = echo.recv_from(&mut buf) {
+                // 2 байта < класса (prefix+4=4 при дефолтных s1..s4=0) →
+                // деобфускация не находит класс → тихий дроп.
+                let _ = echo.send_to(&[0xAB, 0xCD], src);
+            }
+        });
+        let obj = wg_json(serde_json::json!({ "server": "127.0.0.1", "port": port }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("spec");
+        let err = spec
+            .handshake(
+                b"\x45\x00\x00\x00\x00\x00\x00\x00",
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .expect_err("junk dropped, then silence");
+        assert!(
+            matches!(err, WireGuardConnectError::HandshakeTimeout),
+            "{err:?}"
+        );
+        handle.join().expect("echo thread");
+        drop(sink);
+    }
+
+    /// Oversize-мусор (нулевые байты): дефолтная обфускация — passthrough,
+    /// `deobfuscate_in` возвращает `Some` (тип 0, усечённый до размера
+    /// класса), boringtun `decapsulate` отклоняет формат → Noise (до
+    /// подтверждения — авторитетный отказ).
+    #[tokio::test]
+    async fn handshake_oversize_junk_fails_decapsulate() {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("sink bind");
+        let port = sink.local_addr().expect("sink addr").port();
+        let echo = sink.try_clone().expect("clone");
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 1500];
+            if let Ok((_n, src)) = echo.recv_from(&mut buf) {
+                // 200 нулевых байт ≥ SIZE_INITIATION (148): Some(msg) с типом 0.
+                let _ = echo.send_to(&[0u8; 200], src);
+            }
+        });
+        let obj = wg_json(serde_json::json!({ "server": "127.0.0.1", "port": port }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("spec");
+        let err = spec
+            .handshake(
+                b"\x45\x00\x00\x00\x00\x00\x00\x00",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect_err("decapsulate rejects junk");
+        assert!(matches!(err, WireGuardConnectError::Noise(_)), "{err:?}");
+        handle.join().expect("echo thread");
+        drop(sink);
     }
 }

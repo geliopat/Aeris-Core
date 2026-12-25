@@ -194,6 +194,27 @@ mod tests {
         assert!(frags.iter().all(|f| f.size() <= 20));
     }
 
+    /// `max_payload == 0` ветка (frag.rs:36): `max_size` ровно равен
+    /// `header_size` при непустом payload — нет ни байта места под данные.
+    /// ГРАНИЦЫ: `header_size - 1` (checked_sub → None) и `header_size + 1`
+    /// (один байт на фрагмент).
+    #[test]
+    fn fragment_max_payload_zero_is_none() {
+        let m = msg(0, 0, 1, &[0xab; 5]);
+        let hdr = m.header_size();
+        // Payload непустой → size() > header_size: в max_size == header
+        // сообщение не помещается (мимо проходит строку 31), но
+        // max_payload == 0 → None.
+        assert!(m.size() > hdr);
+        assert!(fragment(&m, hdr).is_none());
+        // Граница ниже: max_size < header_size → checked_sub → None.
+        assert!(fragment(&m, hdr - 1).is_none());
+        // Граница выше: max_payload == 1 → по фрагменту на байт (5 шт).
+        let frags = fragment(&m, hdr + 1).unwrap();
+        assert_eq!(frags.len(), 5);
+        assert!(frags.iter().all(|f| f.size() <= hdr + 1));
+    }
+
     #[test]
     fn defragger_passthrough_unfragmented() {
         let mut d = Defragger::new();

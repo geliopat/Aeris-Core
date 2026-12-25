@@ -1240,4 +1240,330 @@ mod tests {
         assert!(errors.iter().any(|e| e.contains("dnssec")), "{errors:?}");
         assert!(res.cache.get("www.example", Qtype::A).is_none());
     }
+
+    // -- D-54 gap closure: transport construction, fetcher gates, plain
+    //    success + off-path fetch over a local fake UDP responder --
+
+    /// D-54 helper: a local UDP responder that answers the first query
+    /// with a FULL (non-truncated) A record for `ip`, echoing the question.
+    /// Returns the bound port and the server thread handle.
+    fn spawn_udp_full_a(ip: std::net::Ipv4Addr) -> (u16, std::thread::JoinHandle<()>) {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp bind");
+        let port = udp.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            if let Ok((n, peer)) = udp.recv_from(&mut buf) {
+                let q = &buf[..n];
+                let mut resp = Vec::with_capacity(64);
+                resp.extend_from_slice(&q[0..2]); // echo id
+                resp.extend_from_slice(&[0x81, 0x80]); // QR|RD, RA, rcode 0
+                resp.extend_from_slice(&[0x00, 0x01]); // QDCOUNT 1
+                resp.extend_from_slice(&[0x00, 0x01]); // ANCOUNT 1
+                resp.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // NSCOUNT, ARCOUNT 0
+                // Echo the question section (name labels → root + qtype/qclass).
+                let mut pos = 12usize;
+                while pos < q.len() && q[pos] != 0 {
+                    pos += 1 + q[pos] as usize;
+                }
+                pos = (pos + 1).min(q.len()); // include the root label byte
+                resp.extend_from_slice(&q[12..pos]);
+                if q.len() >= pos + 4 {
+                    resp.extend_from_slice(&q[pos..pos + 4]);
+                }
+                // Answer RR: name pointer → offset 12, TYPE A, CLASS IN, ttl 60.
+                resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+                resp.extend_from_slice(&60u32.to_be_bytes());
+                resp.extend_from_slice(&4u16.to_be_bytes());
+                resp.extend_from_slice(&ip.octets());
+                let _ = udp.send_to(&resp, peer);
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn build_transport_for_construction_branches() {
+        // D-54: every build arm, offline (construction never touches the
+        // network; IP-literal hosts short-circuit bootstrap resolution).
+        let bootstrap = BootstrapResolver::new(vec![]);
+        let mk = |kind: EndpointKind, host: &str, port: Option<u16>| ResolverEndpoint {
+            kind,
+            host: host.to_owned(),
+            port,
+            group: None,
+        };
+        // Plain / Tcp with a valid IP literal build the matching transport.
+        let t = build_transport_for(
+            &bootstrap,
+            &dead_tls(),
+            &mk(EndpointKind::Plain, "192.0.2.1", Some(5353)),
+        )
+        .expect("plain builds");
+        assert_eq!(t.describe(), "udp://192.0.2.1:5353");
+        let t = build_transport_for(
+            &bootstrap,
+            &dead_tls(),
+            &mk(EndpointKind::Tcp, "192.0.2.2", None),
+        )
+        .expect("tcp builds");
+        assert_eq!(t.describe(), "tcp://192.0.2.2:53");
+        // Invalid host → typed Tls error (parse failure arm).
+        assert!(matches!(
+            build_transport_for(
+                &bootstrap,
+                &dead_tls(),
+                &mk(EndpointKind::Plain, "not an ip", None)
+            ),
+            Err(OrchestratorError::Tls(_))
+        ));
+        assert!(matches!(
+            build_transport_for(
+                &bootstrap,
+                &dead_tls(),
+                &mk(EndpointKind::Tcp, "bad host!", None)
+            ),
+            Err(OrchestratorError::Tls(_))
+        ));
+        // DohPlain needs no TLS: an IP literal builds straight through.
+        let t = build_transport_for(
+            &bootstrap,
+            &dead_tls(),
+            &mk(EndpointKind::DohPlain, "192.0.2.3", Some(8080)),
+        )
+        .expect("doh-plain builds");
+        assert_eq!(t.describe(), "doh-plain://192.0.2.3");
+        // Doh / Dot / Doq: bootstrap resolves the literal, then the dead
+        // TLS provider fails the build (typed Tls).
+        for kind in [EndpointKind::Doh, EndpointKind::Dot, EndpointKind::Doq] {
+            let label = format!("{kind:?}");
+            assert!(
+                matches!(
+                    build_transport_for(&bootstrap, &dead_tls(), &mk(kind, "192.0.2.9", None)),
+                    Err(OrchestratorError::Tls(_))
+                ),
+                "{label} must fail on dead tls"
+            );
+        }
+        // System / Dhcp / Rcode never build transports — fail closed.
+        for kind in [
+            EndpointKind::System,
+            EndpointKind::Dhcp("eth0".to_owned()),
+            EndpointKind::Rcode(3),
+        ] {
+            let label = format!("{kind:?}");
+            assert!(
+                matches!(
+                    build_transport_for(&bootstrap, &dead_tls(), &mk(kind, "", None)),
+                    Err(OrchestratorError::AllEndpointsFailed(_))
+                ),
+                "{label} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn dnssec_fetcher_gate_branches() {
+        // D-54: the off-path fetcher is built ONLY when the gate is on
+        // (no off-path traffic when dnssec is disabled).
+        let ep = ResolverEndpoint {
+            kind: EndpointKind::Doh,
+            host: "dns.example".to_owned(),
+            port: None,
+            group: None,
+        };
+        let off = dead_resolver();
+        assert!(off.dnssec_fetcher(&ep).is_none());
+        assert!(
+            off.dnssec_fetcher_plain(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 53)
+                .is_none()
+        );
+        let on = dead_resolver().with_dnssec(true);
+        assert!(on.dnssec_fetcher(&ep).is_some());
+        assert!(
+            on.dnssec_fetcher_plain(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+                53
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn plain_endpoint_success_via_udp_and_cached() {
+        // D-54: a Plain endpoint whose local UDP responder returns a full
+        // public A record is accepted, cached, and surfaced (covers the
+        // plain success path of try_transport_endpoint + query_plain_udp
+        // non-truncated branch + accept_response).
+        let (port, handle) = spawn_udp_full_a(std::net::Ipv4Addr::new(93, 184, 216, 34));
+        let mut res = dead_resolver();
+        let ep = ResolverEndpoint {
+            kind: EndpointKind::Plain,
+            host: "127.0.0.1".to_owned(),
+            port: Some(port),
+            group: None,
+        };
+        let resp = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                "www.example",
+                Qtype::A,
+            )
+            .expect("udp success");
+        handle.join().unwrap();
+        assert_eq!(resp.rcode, 0);
+        assert!(!resp.truncated);
+        assert_eq!(resp.answers.len(), 1);
+        match &resp.answers[0].data {
+            wire::RecordData::A(ip) => {
+                assert_eq!(*ip, std::net::Ipv4Addr::new(93, 184, 216, 34));
+            }
+            other => panic!("expected A, got {other:?}"),
+        }
+        // The accepted answer is cached (single source of truth).
+        assert!(res.cache.get("www.example", Qtype::A).is_some());
+    }
+
+    #[test]
+    fn rebinding_guard_rejects_then_plan_fails_over() {
+        // D-54: a Plain endpoint whose responder returns a PRIVATE answer
+        // for a public name is rejected by the rebinding guard; with no
+        // other endpoint the plan fails closed (covers accept_response
+        // reject branch + error accumulation).
+        let (port, handle) = spawn_udp_full_a(std::net::Ipv4Addr::LOCALHOST);
+        let mut res = dead_resolver();
+        let ep = ResolverEndpoint {
+            kind: EndpointKind::Plain,
+            host: "127.0.0.1".to_owned(),
+            port: Some(port),
+            group: None,
+        };
+        let err = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                "www.example",
+                Qtype::A,
+            )
+            .expect_err("private answer must reject");
+        handle.join().unwrap();
+        assert!(matches!(err, OrchestratorError::AllEndpointsFailed(_)));
+        assert!(err.to_string().contains("rebinding guard"), "{err}");
+        // Rejected answer is never cached.
+        assert!(res.cache.get("www.example", Qtype::A).is_none());
+    }
+
+    /// D-54 helper: an off-path fetcher aimed at a local Plain endpoint.
+    fn fetcher_for(port: u16) -> EndpointFetcher {
+        EndpointFetcher {
+            bootstrap: BootstrapResolver::new(vec![]),
+            tls: dead_tls(),
+            endpoint: ResolverEndpoint {
+                kind: EndpointKind::Plain,
+                host: "127.0.0.1".to_owned(),
+                port: Some(port),
+                group: None,
+            },
+        }
+    }
+
+    /// D-54: the off-path DNSSEC fetcher round-trips a Plain endpoint
+    /// through the local UDP responder (encode_query_do → transport →
+    /// parse_sections) and fails closed on rtypes outside the modeled
+    /// subset (the validator only ever asks for A/DS/DNSKEY).
+    #[test]
+    fn endpoint_fetcher_plain_roundtrip_and_rtype_guard() {
+        let (port, handle) = spawn_udp_full_a(std::net::Ipv4Addr::new(93, 184, 216, 34));
+        let f = fetcher_for(port);
+        let secs = f.fetch("www.example", 1).expect("udp fetch");
+        handle.join().unwrap();
+        // One A answer with the responder's payload.
+        let a: Vec<_> = secs.answers.iter().filter(|r| r.rtype == 1).collect();
+        assert_eq!(a.len(), 1, "expected one A record: {:?}", secs.answers);
+        assert_eq!(a[0].rdata, vec![93, 184, 216, 34]);
+        // rtype 999 is outside the modeled subset → typed fail-closed.
+        let err = f
+            .fetch("www.example", 999)
+            .expect_err("unsupported rtype must fail");
+        assert!(err.0.contains("unsupported rtype 999"), "{err}");
+    }
+
+    /// D-54: `query_roundtrip`'s TC=1 → TCP retry for Plain endpoints
+    /// (the reference parity rule, RFC 1035 §4.1.1). The UDP responder
+    /// truncates; the fetcher must fall back to TCP on the same port and
+    /// surface the FULL answer. Covers the truncated-arm of
+    /// query_roundtrip (an encrypted transport would never take it).
+    #[test]
+    fn endpoint_fetcher_tc_triggers_tcp_retry() {
+        // UDP: answers every query with TC=1 and no records.
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp bind");
+        let port = udp.local_addr().expect("addr").port();
+        // TCP on the SAME port (different protocol — Windows allows it).
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", port)).expect("tcp bind");
+
+        let udp_handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            if let Ok((n, peer)) = udp.recv_from(&mut buf) {
+                let q = &buf[..n];
+                let mut resp = vec![0u8; 12];
+                resp[0..2].copy_from_slice(&q[0..2]); // echo id
+                resp[2] = 0x83; // QR | TC | RD
+                resp[3] = 0x80; // RA, rcode 0
+                resp[4..6].copy_from_slice(&[0x00, 0x01]); // QDCOUNT
+                // Echo the question section (labels → root + qtype/qclass).
+                let mut pos = 12usize;
+                while pos < q.len() && q[pos] != 0 {
+                    pos += 1 + q[pos] as usize;
+                }
+                pos = (pos + 1).min(q.len());
+                resp.extend_from_slice(&q[12..pos]);
+                if q.len() >= pos + 4 {
+                    resp.extend_from_slice(&q[pos..pos + 4]);
+                }
+                let _ = udp.send_to(&resp, peer);
+            }
+        });
+        let tcp_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _peer)) = tcp.accept() {
+                use std::io::{Read, Write};
+                let mut len_buf = [0u8; 2];
+                if stream.read_exact(&mut len_buf).is_ok() {
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let mut q = vec![0u8; len];
+                    if stream.read_exact(&mut q).is_ok() {
+                        // Question end: scan labels to the root.
+                        let mut pos = 12usize;
+                        while q[pos] != 0 {
+                            pos += 1 + q[pos] as usize;
+                        }
+                        pos += 1 + 4;
+                        // Full A-record answer: 93.184.216.34, no TC.
+                        let mut resp = q[..pos].to_vec();
+                        resp[2] = 0x81; // QR | RD
+                        resp[3] = 0x80;
+                        resp[6..8].copy_from_slice(&[0x00, 0x01]); // ANCOUNT
+                        resp[10..12].copy_from_slice(&[0x00, 0x00]); // ARCOUNT
+                        resp.extend_from_slice(&[0xC0, 0x0C]); // name ptr → 12
+                        resp.extend_from_slice(&[0x00, 0x01]); // TYPE A
+                        resp.extend_from_slice(&[0x00, 0x01]); // CLASS IN
+                        resp.extend_from_slice(&60u32.to_be_bytes());
+                        resp.extend_from_slice(&4u16.to_be_bytes());
+                        resp.extend_from_slice(&[93, 184, 216, 34]);
+                        let mut framed = vec![0u8; 2 + resp.len()];
+                        framed[..2].copy_from_slice(&(resp.len() as u16).to_be_bytes());
+                        framed[2..].copy_from_slice(&resp);
+                        let _ = stream.write_all(&framed);
+                    }
+                }
+            }
+        });
+
+        let f = fetcher_for(port);
+        let secs = f.fetch("www.example", 1).expect("tcp retry fetch");
+        udp_handle.join().unwrap();
+        tcp_handle.join().unwrap();
+        // The answer can only have come from the TCP responder (the UDP
+        // one sent zero records): the retry replaced the truncated body.
+        let a: Vec<_> = secs.answers.iter().filter(|r| r.rtype == 1).collect();
+        assert_eq!(a.len(), 1, "TCP retry must surface the full answer");
+        assert_eq!(a[0].rdata, vec![93, 184, 216, 34]);
+    }
 }

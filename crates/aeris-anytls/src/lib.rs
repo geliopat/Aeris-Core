@@ -72,6 +72,12 @@ pub mod wire;
 
 mod error;
 
+// Локальный TLS-харнес юнит-тестов (D-54 б3 с2): сессия/connect оперируют
+// конкретным типом TlsTcpStream — подменить его duplex'ом нельзя, поэтому
+// тесты поднимают локальный TLS-сервер на 127.0.0.1:0 (см. модуль).
+#[cfg(test)]
+mod tls_harness;
+
 pub use client::AnytlsClient;
 pub use config::ConnectOptions;
 pub use connect::connect;
@@ -99,5 +105,31 @@ pub struct OsRng;
 impl Rng for OsRng {
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<()> {
         aws_lc_rs::rand::fill(buf).map_err(|_| Error::new(ErrorKind::CsprngFailure, "os rng"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_rng_fills_buffer() {
+        let mut rng = OsRng;
+        // Пустой буфер — Ok (граница).
+        rng.fill_random(&mut []).unwrap();
+        // Прод-путь: CSPRNG заполняет буфер; два независимых заполнения
+        // НЕ совпадают (вероятность совпадения 2^-256 — детерминированно
+        // различимо).
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        rng.fill_random(&mut a).unwrap();
+        rng.fill_random(&mut b).unwrap();
+        assert_ne!(a, b, "OsRng обязан быть криптостойко случайным");
+        // Не все байты нулевые (заполнение действительно происходит).
+        assert!(a.iter().any(|&x| x != 0));
     }
 }

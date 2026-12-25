@@ -87,8 +87,9 @@ pub(crate) fn uniform_below(bound: usize, rng: &mut dyn Rng) -> Result<usize> {
         if byte_width <= 8 {
             rng.fill_random(&mut buf[..byte_width])?;
         } else {
-            // bound > 2^64 is impossible for usize on supported targets, but
-            // keep the path total: fill everything.
+            // J (D-54 б3): byte_width > 8 ⟺ bits > 64 ⟺ bound > 2^64 —
+            // невозможно для usize на поддерживаемых целевых платформах
+            // (64-битный лимит); `?`-тотальность, недостижима для теста.
             rng.fill_random(&mut buf)?;
         }
         let mut value = 0usize;
@@ -206,5 +207,72 @@ mod tests {
         for _ in 0..500 {
             assert!(uniform_below(3, &mut rng).unwrap() < 3);
         }
+    }
+
+    /// Границы ширины: 1 бит (bound=2), 2 байта (bound=257), битовая маска
+    /// полного размера слова (bound ≥ 2^63+1 и usize::MAX).
+    #[test]
+    fn uniform_below_width_boundaries() {
+        let mut rng = LcgRng(0xc0ffee);
+        // bound=2: битов 1, значения {0, 1}, оба встречаются.
+        let mut saw0 = false;
+        let mut saw1 = false;
+        for _ in 0..200 {
+            match uniform_below(2, &mut rng).unwrap() {
+                0 => saw0 = true,
+                1 => saw1 = true,
+                v => panic!("значение {v} вне [0, 2)"),
+            }
+        }
+        assert!(saw0 && saw1, "распределение при bound=2 выродилось");
+        // bound=257: требуется 2-байтная ширина; значения < 257.
+        for _ in 0..500 {
+            assert!(uniform_below(257, &mut rng).unwrap() < 257);
+        }
+        // bound = 2^63 + 1: ветка маски полного слова (bits >= usize::BITS).
+        // Половина случайных значений отбраковывается — цикл отказов работает.
+        let huge = (1usize << 63) + 1;
+        for _ in 0..200 {
+            assert!(uniform_below(huge, &mut rng).unwrap() < huge);
+        }
+        // bound = usize::MAX: отбраковка лишь при значении usize::MAX
+        // (вероятность 2^-64) — возврат практически мгновенный.
+        assert!(uniform_below(usize::MAX, &mut rng).unwrap() < usize::MAX);
+    }
+
+    /// Сбой Rng прокидывается наружу (fail-closed: без энтропии — ошибка,
+    /// никогда не «псевдослучайный» паддинг).
+    #[test]
+    fn rng_failure_propagates() {
+        let mut rng = crate::test_harness::FailRng;
+        assert_eq!(
+            TCP_REQUEST_PADDING.generate(&mut rng).unwrap_err().kind(),
+            ErrorKind::CsprngFailure
+        );
+        assert_eq!(
+            uniform_below(62, &mut rng).unwrap_err().kind(),
+            ErrorKind::CsprngFailure
+        );
+    }
+
+    /// Вырожденные диапазоны: min=0 допустим (длина может быть 0);
+    /// max <= min — отказ (уже покрыт degenerate_spec_fails для равных/
+    /// инвертированных, здесь — нулевая нижняя граница).
+    #[test]
+    fn zero_lower_bound_ranges() {
+        let mut rng = LcgRng(99);
+        // [0, 1): единственная возможная длина — 0.
+        let pad = PaddingSpec { min: 0, max: 1 }.generate(&mut rng).unwrap();
+        assert!(pad.is_empty());
+        // [0, 2): длины 0 или 1, обе достижимы.
+        let mut saw0 = false;
+        let mut saw1 = false;
+        for _ in 0..100 {
+            let pad = PaddingSpec { min: 0, max: 2 }.generate(&mut rng).unwrap();
+            assert!(pad.len() <= 1);
+            saw0 |= pad.is_empty();
+            saw1 |= pad.len() == 1;
+        }
+        assert!(saw0 && saw1, "длина [0,2) выродилась");
     }
 }

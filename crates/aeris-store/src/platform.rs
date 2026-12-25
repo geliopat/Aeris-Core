@@ -80,6 +80,15 @@ pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
 /// over `path`. Readers see either the old or the new file, never a partial
 /// write. On any failure the temporary file is removed and the original
 /// `path` is left untouched.
+///
+/// # Concurrency
+///
+/// Simultaneous replacements of the same `path` from several threads or
+/// processes can transiently fail with `ACCESS_DENIED` (Windows rename/
+/// delete-pending contention). Failure is a permitted outcome per the
+/// contract above; callers that may write concurrently must serialize
+/// writers or retry. The old-or-new invariant for readers holds either
+/// way.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = temp_sibling(path);
     let written = (|| -> io::Result<()> {
@@ -231,4 +240,31 @@ unsafe fn take_wide_string(ptr: *mut u16) -> io::Result<String> {
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     String::from_utf16(slice)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-16 in SDDL"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_wide_string_rejects_lone_surrogate() {
+        // D-54: a lone high surrogate followed by the NUL terminator —
+        // the scan stops at the NUL, from_utf16 fails, and the error is
+        // the fixed InvalidData mapping that never echoes input content.
+        let buffer: Vec<u16> = vec![0xD800, 0x0000];
+        let result = unsafe { take_wide_string(buffer.as_ptr() as *mut u16) };
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "invalid UTF-16 in SDDL");
+    }
+
+    #[test]
+    fn take_wide_string_accepts_valid_utf16() {
+        // The happy path of the same helper: a valid NUL-terminated buffer
+        // round-trips exactly (guards against an off-by-one in the scan).
+        let mut buffer: Vec<u16> = OsStr::new("D:(A;;FA;;;SY)").encode_wide().collect();
+        buffer.push(0);
+        let text = unsafe { take_wide_string(buffer.as_ptr() as *mut u16) };
+        assert_eq!(text.expect("valid UTF-16"), "D:(A;;FA;;;SY)");
+    }
 }

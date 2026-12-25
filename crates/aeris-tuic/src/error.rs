@@ -129,3 +129,86 @@ impl std::error::Error for Error {}
 
 /// Crate result alias (прецедент aeris-hysteria2 / aeris-shadowsocks2022).
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_has_a_stable_machine_name() {
+        // Имена — публичный контракт (логи/тесты); каждая ветка match.
+        let cases = [
+            (ErrorKind::InvalidAddress, "invalid_address"),
+            (ErrorKind::InvalidFrame, "invalid_frame"),
+            (ErrorKind::Truncated, "truncated"),
+            (ErrorKind::Version, "version"),
+            (ErrorKind::Eof, "eof"),
+            (ErrorKind::Io, "io"),
+            (ErrorKind::CsprngFailure, "csprng_failure"),
+            (ErrorKind::Unsupported, "unsupported"),
+            (ErrorKind::PayloadTooLarge, "payload_too_large"),
+            (ErrorKind::InvalidConfig, "invalid_config"),
+            (ErrorKind::Closed, "closed"),
+            (ErrorKind::Exhausted, "exhausted"),
+        ];
+        for (kind, name) in cases {
+            assert_eq!(kind.as_str(), name);
+        }
+    }
+
+    #[test]
+    fn accessors_and_display_without_context() {
+        let e = Error::new(ErrorKind::Io, "disk on fire");
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert_eq!(e.detail(), "disk on fire");
+        assert_eq!(e.context(), None);
+        // Display: "<kind>: <detail>" — без хвоста контекста.
+        assert_eq!(e.to_string(), "io: disk on fire");
+        // std::error::Error impl (объеккт-безопасность).
+        let as_dyn: &dyn std::error::Error = &e;
+        assert_eq!(as_dyn.to_string(), "io: disk on fire");
+    }
+
+    #[test]
+    fn display_with_context_appends_peer_diagnostic() {
+        let e = Error::with_context(ErrorKind::Io, "quinn connection error", "peer reset");
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert_eq!(e.detail(), "quinn connection error");
+        assert_eq!(e.context(), Some("peer reset"));
+        assert_eq!(e.to_string(), "io: quinn connection error: peer reset");
+        // Контекст принимает String (Into<Box<str>>).
+        let owned: String = format!("code {}", 42);
+        let e2 = Error::with_context(ErrorKind::InvalidFrame, "bad tag", owned);
+        assert_eq!(e2.context(), Some("code 42"));
+        assert_eq!(e2.to_string(), "invalid_frame: bad tag: code 42");
+    }
+
+    #[test]
+    fn equality_includes_context() {
+        let a = Error::new(ErrorKind::Closed, "stream closed");
+        let b = Error::new(ErrorKind::Closed, "stream closed");
+        let c = Error::with_context(ErrorKind::Closed, "stream closed", "x");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(
+            Error::new(ErrorKind::Closed, "stream closed"),
+            Error::new(ErrorKind::Io, "stream closed")
+        );
+    }
+
+    #[test]
+    fn debug_rendering_is_log_safe_surface() {
+        // Debug (derive) — поверхность для логов: рендерит kind/detail/
+        // context. Секреты в крейтовские ошибки не попадают по построению
+        // (статические детали; контекст — только диагностика пира; пароль
+        // redacted в Debug ConnectOptions — см. config::tests).
+        let e = Error::new(ErrorKind::Io, "tls exporter failed");
+        let dbg = format!("{e:?}");
+        assert!(dbg.contains("tls exporter failed"));
+        assert!(dbg.contains("Io"));
+        let e2 = Error::with_context(ErrorKind::Io, "quinn connection error", "peer reset");
+        let dbg2 = format!("{e2:?}");
+        assert!(dbg2.contains("peer reset"));
+        assert!(dbg2.contains("quinn connection error"));
+    }
+}

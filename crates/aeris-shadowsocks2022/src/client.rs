@@ -213,6 +213,9 @@ where
 
         // Fixed chunk plaintext: type ‖ BE64(now) ‖ BE16(var_len).
         let var_len = dest.len() + 2 + padding_len;
+        // J (D-54 б3): максимум var_len = 259 (домен 255 + family + длина)
+        // + 2 + 900 = 1161 < 65536 — превышение недостижимо; ветка
+        // защитная (симметрия с проводным полем BE16 у оркла).
         if var_len > u16::MAX as usize {
             return Err(Error::new(
                 ErrorKind::InvalidAddress,
@@ -240,6 +243,9 @@ where
         handshake.extend_from_slice(&salt);
         for i in 0..client.psk_count() - 1 {
             let identity_subkey = derive_identity_subkey(client.psk(i), &salt, key_len);
+            // J (D-54 б3): identity_subkey длиной key_len всегда валиден для
+            // AES-методов; multi-PSK с chacha отклоняется на parse — ветка
+            // ошибки конструктора защитная.
             let block = AesBlock::new(client.method(), &identity_subkey)?;
             let mut eih_plain = *client.psk_hash(i);
             block.encrypt_block(&mut eih_plain);
@@ -381,15 +387,21 @@ where
         let len_end = self.raw_pos + 2 + AEAD_TAG_SIZE;
         self.fill_to(len_end).await?;
         let chunk_len = {
+            // J (D-54 б3): read_cipher всегда Some после успешного
+            // ensure_response (response_done) — ветка защитная.
             let cipher = self
                 .read_cipher
                 .as_mut()
                 .ok_or_else(|| Error::new(ErrorKind::Io, "read cipher missing"))?;
             let len_plain = cipher.peek_open(&self.raw[self.raw_pos..len_end])?;
+            // J (D-54 б3): срез фиксирован (2 + тег) — open на валидном теге
+            // всегда возвращает ровно 2 байта; ветка защитная.
             if len_plain.len() != 2 {
                 return Err(Error::new(ErrorKind::Truncated, "chunk length frame"));
             }
             let chunk_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
+            // J (D-54 б3): chunk_len из u16, MAX_INCOMING_FRAME_LEN ==
+            // u16::MAX — превышение недостижимо; ветка ради паритета с орклом.
             if chunk_len == 0 || chunk_len > MAX_INCOMING_FRAME_LEN {
                 return Err(Error::new(
                     ErrorKind::InvalidFrame,
@@ -406,6 +418,8 @@ where
         // Commit atomically (no awaits): advance the length slot, open the
         // data frame under the next nonce, then move the cursor.
         let frame = {
+            // J (D-54 б3): read_cipher всегда Some (см. ветку выше) —
+            // защитная.
             let cipher = self
                 .read_cipher
                 .as_mut()
@@ -456,6 +470,8 @@ where
         let server_salt = self.raw[start..salt_end].to_vec();
 
         let session_key = derive_session_subkey(&self.psk_last, &server_salt, key_len);
+        // J (D-54 б3): session_key длиной key_len всегда валиден для метода —
+        // ветка ошибки конструктора защитная.
         let mut read_cipher = StreamCipher::new(StreamAead::new(self.method, &session_key)?);
 
         // Fixed response chunk: type(1) ‖ BE64(now) ‖ echoed-salt(key_len)
@@ -467,6 +483,9 @@ where
         // is committed below together with the payload open.
         let fixed_plain = {
             let plain = read_cipher.peek_open(&self.raw[salt_end..fixed_end])?;
+            // J (D-54 б3): срез фиксирован (fixed_len срезан из фикс. арифметики
+            // выше) — open на валидном теге всегда возвращает ровно эту длину;
+            // ветка защитная.
             if plain.len() != 1 + 8 + key_len + 2 {
                 return Err(Error::new(ErrorKind::Truncated, "response fixed chunk"));
             }
@@ -506,6 +525,8 @@ where
 
         // Commit atomically (no awaits): open the fixed chunk (nonce slot 0)
         // and the payload (nonce slot 1), then move the cursor.
+        // J (D-54 б3): те же байты под тем же нонсом уже прошли peek_open
+        // выше — ошибка открытия недостижима; `?` оставлен ради единообразия.
         {
             let _fixed = read_cipher.open(&self.raw[salt_end..fixed_end])?;
             if payload_len > 0 {
@@ -600,13 +621,15 @@ mod tests {
 
     /// Build the response wire bytes (server salt + fixed chunk + optional
     /// payload chunk) and the response-direction cipher whose nonce state
-    /// is ready for the body frames.
+    /// is ready for the body frames. `type_override` builds responses with
+    /// a non-server type byte (fail-closed tests).
     fn build_response(
         client: &Shadowsocks2022Client,
         request_salt: &[u8],
         now: u64,
         initial_payload: &[u8],
         echo_override: Option<&[u8]>,
+        type_override: Option<u8>,
     ) -> (Vec<u8>, StreamCipher) {
         let key_len = client.method().key_len();
         let mut server_salt = vec![0u8; key_len];
@@ -618,7 +641,7 @@ mod tests {
         let mut resp_cipher =
             StreamCipher::new(StreamAead::new(client.method(), &resp_key).unwrap());
         let mut fixed_plain = Vec::with_capacity(11 + key_len);
-        fixed_plain.push(HEADER_TYPE_SERVER);
+        fixed_plain.push(type_override.unwrap_or(HEADER_TYPE_SERVER));
         fixed_plain.extend_from_slice(&now.to_be_bytes());
         fixed_plain.extend_from_slice(echoed);
         fixed_plain.extend_from_slice(&(initial_payload.len() as u16).to_be_bytes());
@@ -653,8 +676,14 @@ mod tests {
         let server_client = client.clone();
         let server = tokio::spawn(async move {
             let (_, _, _, salt) = read_request(&mut server_stream, &server_client).await;
-            let (response, _resp_cipher) =
-                build_response(&server_client, &salt, now, b"payload-after-cancel", None);
+            let (response, _resp_cipher) = build_response(
+                &server_client,
+                &salt,
+                now,
+                b"payload-after-cancel",
+                None,
+                None,
+            );
             // Salt prefix first (lands well before the pump's competing
             // branch), then a long pause, then the remainder.
             server_stream.write_all(&response[..16]).await.unwrap();
@@ -714,7 +743,7 @@ mod tests {
             assert!((1..=900).contains(&pad_len), "padding in 1..=900");
             assert!(early.is_empty(), "Aeris sends no early data");
             let (response, mut resp_cipher) =
-                build_response(&server_client, &salt, now, b"early-response", None);
+                build_response(&server_client, &salt, now, b"early-response", None, None);
             server_stream.write_all(&response).await.unwrap();
             server_stream.flush().await.unwrap();
             // A length-framed body chunk follows the handshake
@@ -768,7 +797,8 @@ mod tests {
         let server = tokio::spawn(async move {
             let (_parsed, _pad, _early, salt) =
                 read_request(&mut server_stream, &server_client).await;
-            let (response, mut resp_cipher) = build_response(&server_client, &salt, now, b"", None);
+            let (response, mut resp_cipher) =
+                build_response(&server_client, &salt, now, b"", None, None);
             server_stream.write_all(&response).await.unwrap();
             server_stream.flush().await.unwrap();
             write_framed(&mut resp_cipher, &mut server_stream, b"first-body-frame")
@@ -800,7 +830,8 @@ mod tests {
                 read_request(&mut server_stream, &server_client).await;
             // Echo the WRONG salt (all zeros of the same length).
             let wrong = vec![0u8; salt.len()];
-            let (response, _cipher) = build_response(&server_client, &salt, now, b"", Some(&wrong));
+            let (response, _cipher) =
+                build_response(&server_client, &salt, now, b"", Some(&wrong), None);
             server_stream.write_all(&response).await.unwrap();
             server_stream.flush().await.unwrap();
         });
@@ -826,7 +857,8 @@ mod tests {
         let server = tokio::spawn(async move {
             let (_parsed, _pad, _early, salt) =
                 read_request(&mut server_stream, &server_client).await;
-            let (response, _cipher) = build_response(&server_client, &salt, now - 120, b"", None);
+            let (response, _cipher) =
+                build_response(&server_client, &salt, now - 120, b"", None, None);
             server_stream.write_all(&response).await.unwrap();
             server_stream.flush().await.unwrap();
         });
@@ -982,5 +1014,709 @@ mod tests {
             .await;
         assert!(session.is_ok());
         server.await.unwrap();
+    }
+
+    // -- Fixtures: deterministic streams and rng for the response paths -----
+
+    /// `Rng`, воспроизводящий байтовый сценарий (исчерпание → ошибка).
+    struct ScriptRng {
+        script: Vec<u8>,
+        pos: usize,
+    }
+
+    impl Rng for ScriptRng {
+        fn fill_random(&mut self, buf: &mut [u8]) -> Result<()> {
+            for byte in buf.iter_mut() {
+                *byte = *self
+                    .script
+                    .get(self.pos)
+                    .ok_or_else(|| Error::new(ErrorKind::Io, "script rng exhausted"))?;
+                self.pos += 1;
+            }
+            Ok(())
+        }
+    }
+
+    /// Детерминированный `Rng` для connect: соль = `key_len × 0xA5`, разряд
+    /// длины padding'а = BE16(0) → `padding_len == 1` (граница 1..=900).
+    fn script_rng_for(key_len: usize) -> ScriptRng {
+        let mut script = vec![0xA5u8; key_len];
+        script.extend_from_slice(&[0x00, 0x00]);
+        ScriptRng { script, pos: 0 }
+    }
+
+    /// Соль, которая выдаст `script_rng_for` (для `build_response`).
+    fn scripted_salt(key_len: usize) -> Vec<u8> {
+        vec![0xA5u8; key_len]
+    }
+
+    /// Детерминированный стрим: чтение отдаёт подготовленный байтовый блок
+    /// (одним куском или по одному байту за poll), запись отбрасывается.
+    /// Тесты пути ответа без spawn/sleep.
+    struct BlobStream {
+        blob: Vec<u8>,
+        pos: usize,
+        drip: bool,
+    }
+
+    impl BlobStream {
+        fn new(blob: Vec<u8>) -> Self {
+            Self {
+                blob,
+                pos: 0,
+                drip: false,
+            }
+        }
+
+        fn dripping(blob: Vec<u8>) -> Self {
+            Self {
+                blob,
+                pos: 0,
+                drip: true,
+            }
+        }
+    }
+
+    impl AsyncRead for BlobStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.pos >= this.blob.len() {
+                // EOF: 0 заполненных байт при Ok(()) (контракт tokio ≥1.54).
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let max = if this.drip { 1 } else { buf.remaining() };
+            let n = max.min(this.blob.len() - this.pos);
+            buf.put_slice(&this.blob[this.pos..this.pos + n]);
+            this.pos += n;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for BlobStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len())) // отбрасываем
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Стрим, чтение которого всегда падает с заданным `io::ErrorKind` —
+    /// ветки маппинга ошибок `read_into_raw`.
+    struct ReadErrStream(std::io::ErrorKind);
+
+    impl AsyncRead for ReadErrStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let kind = self.get_mut().0;
+            std::task::Poll::Ready(Err(std::io::Error::new(kind, "failing-read fixture")))
+        }
+    }
+
+    impl AsyncWrite for ReadErrStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Стрим, запись которого всегда падает — отказ handshake-записи.
+    struct WriteErrStream(std::io::ErrorKind);
+
+    impl AsyncRead for WriteErrStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(())) // EOF: 0 заполненных байт
+        }
+    }
+
+    impl AsyncWrite for WriteErrStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let kind = self.get_mut().0;
+            std::task::Poll::Ready(Err(std::io::Error::new(kind, "failing-write fixture")))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Стрим, flush которого падает, начиная с N-го вызова.
+    struct FlushErrStream {
+        fail_after: usize,
+        flushes: usize,
+    }
+
+    impl AsyncRead for FlushErrStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(())) // EOF: 0 заполненных байт
+        }
+    }
+
+    impl AsyncWrite for FlushErrStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.flushes >= this.fail_after {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "failing-flush fixture",
+                )));
+            }
+            this.flushes += 1;
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Serialize framed bytes through `write_framed` (duplex capture:
+    /// буфер duplex переживает дроп пишущей половины).
+    async fn framed_bytes(cipher: &mut StreamCipher, data: &[u8]) -> Vec<u8> {
+        let (mut ws, mut rs) = duplex(64 * 1024);
+        write_framed(cipher, &mut ws, data).await.unwrap();
+        drop(ws);
+        let mut out = Vec::new();
+        rs.read_to_end(&mut out).await.unwrap();
+        out
+    }
+
+    // -- Client construction / accessors -------------------------------------
+
+    #[test]
+    fn client_new_propagates_method_and_password_errors() {
+        // Неизвестное имя метода → UnsupportedMethod.
+        let err = Shadowsocks2022Client::new("2022-blake3-aes-512-gcm", "dHJ1c2Q=").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedMethod);
+        // Валидный метод, невалидный пароль → InvalidKey (строго base64).
+        let err = Shadowsocks2022Client::new(crate::method::METHOD_AES_128_GCM, "not-base64!")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidKey);
+        // Пустой пароль → InvalidKey.
+        let err = Shadowsocks2022Client::new(crate::method::METHOD_AES_256_GCM, "").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidKey);
+    }
+
+    #[test]
+    fn client_accessors_expose_psks() {
+        let psk0 = [0x01u8; 32];
+        let psk1 = [0x02u8; 32];
+        let client = Shadowsocks2022Client::new(
+            crate::method::METHOD_AES_256_GCM,
+            &format!("{}:{}", STANDARD.encode(psk0), STANDARD.encode(psk1)),
+        )
+        .unwrap();
+        assert_eq!(client.method(), crate::method::CipherMethod::Aes256Gcm);
+        assert_eq!(client.psk_count(), 2);
+        assert_eq!(client.psk(0), &psk0);
+        assert_eq!(client.psk(1), &psk1);
+        assert_eq!(client.psk_last(), &psk1);
+        assert_eq!(client.psk_first(), &psk0);
+        assert_eq!(client.psk_hash(0), &crate::method::psk_hash(&psk1));
+        assert_eq!(client.psks().len(), 2);
+        // Diagnostics: Debug редктирует PSK (контракт секретности).
+        let debug = format!("{client:?}");
+        assert!(!debug.contains(&STANDARD.encode(psk0)));
+    }
+
+    // -- Connect failure paths ------------------------------------------------
+
+    #[tokio::test]
+    async fn connect_propagates_rng_failure() {
+        struct FailRng;
+        impl Rng for FailRng {
+            fn fill_random(&mut self, _buf: &mut [u8]) -> Result<()> {
+                Err(Error::new(ErrorKind::CsprngFailure, "fixture rng"))
+            }
+        }
+        let client = test_client(crate::method::METHOD_AES_256_GCM, &[0x42u8; 32]);
+        let dest = ipv4_addr_port([10, 0, 0, 1], 80);
+        let (_a, stream) = duplex(1024);
+        let err = client
+            .connect_tcp(stream, &dest, &mut FailRng)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CsprngFailure);
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_empty_domain_destination() {
+        // dest.write_to отклоняет пустой домен → InvalidAddress (до отправки
+        // по стриму; fail-closed).
+        let client = test_client(crate::method::METHOD_AES_256_GCM, &[0x42u8; 32]);
+        let dest = AddrPort::new(crate::address::Addr::Domain(String::new()), 80);
+        let (client_stream, _server) = duplex(1024);
+        let mut rng = script_rng_for(32);
+        let err = TcpSession::connect(client_stream, &client, &dest, &mut rng, now_unix())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidAddress);
+    }
+
+    #[tokio::test]
+    async fn connect_stream_write_failure_maps_to_io() {
+        let client = test_client(crate::method::METHOD_AES_256_GCM, &[0x42u8; 32]);
+        let dest = ipv4_addr_port([10, 0, 0, 1], 80);
+        let mut rng = script_rng_for(32);
+        let stream = WriteErrStream(std::io::ErrorKind::ConnectionReset);
+        let err = TcpSession::connect(stream, &client, &dest, &mut rng, now_unix())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert_eq!(err.detail(), "stream write (request handshake)");
+    }
+
+    #[tokio::test]
+    async fn connect_stream_flush_failure_maps_to_io() {
+        let client = test_client(crate::method::METHOD_AES_256_GCM, &[0x42u8; 32]);
+        let dest = ipv4_addr_port([10, 0, 0, 1], 80);
+        let mut rng = script_rng_for(32);
+        // fail_after = 0: первый же flush падает — на handshake.
+        let stream = FlushErrStream {
+            fail_after: 0,
+            flushes: 0,
+        };
+        let err = TcpSession::connect(stream, &client, &dest, &mut rng, now_unix())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert_eq!(err.detail(), "stream flush (request handshake)");
+    }
+
+    #[tokio::test]
+    async fn session_flush_failure_maps_to_io() {
+        let client = test_client(crate::method::METHOD_AES_256_GCM, &[0x42u8; 32]);
+        let dest = ipv4_addr_port([10, 0, 0, 1], 80);
+        let mut rng = script_rng_for(32);
+        // fail_after = 1: flush connect'а (1-й) проходит, session.flush (2-й)
+        // падает.
+        let stream = FlushErrStream {
+            fail_after: 1,
+            flushes: 0,
+        };
+        let mut session = TcpSession::connect(stream, &client, &dest, &mut rng, now_unix())
+            .await
+            .unwrap();
+        let err = session.flush().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert_eq!(err.detail(), "stream flush");
+    }
+
+    #[tokio::test]
+    async fn into_inner_returns_underlying_stream() {
+        let client = test_client(crate::method::METHOD_AES_128_GCM, &[0x77u8; 16]);
+        let dest = ipv4_addr_port([1, 1, 1, 1], 53);
+        // Ответ ленивый: connect не читает стрим, поэтому серверная сторона
+        // не нужна — достаточно слить всё, что ушло по стриму.
+        let (client_stream, mut server_stream) = duplex(256 * 1024);
+        let session = client
+            .connect_tcp(client_stream, &dest, &mut FixedRng(0x11))
+            .await
+            .unwrap();
+        let mut stream = session.into_inner();
+        stream.write_all(b"raw-after-session").await.unwrap();
+        stream.flush().await.unwrap();
+        drop(stream);
+        let mut got = Vec::new();
+        server_stream.read_to_end(&mut got).await.unwrap();
+        assert!(got.ends_with(b"raw-after-session"));
+    }
+
+    // -- Response path (deterministic blob streams) ---------------------------
+
+    #[tokio::test]
+    async fn read_drains_partial_buffer_across_calls() {
+        // 100-байтовый начальный payload, буфер 32 → несколько частичных
+        // сливов read_cache.
+        let client = test_client(crate::method::METHOD_AES_256_GCM, &[0x42u8; 32]);
+        let dest = ipv4_addr_port([10, 0, 0, 1], 80);
+        let now = now_unix();
+        let salt = scripted_salt(32);
+        let payload: Vec<u8> = (0..100u32).map(|i| (i % 251) as u8).collect();
+        let (response, _cipher) = build_response(&client, &salt, now, &payload, None, None);
+        let mut session = TcpSession::connect(
+            BlobStream::new(response),
+            &client,
+            &dest,
+            &mut script_rng_for(32),
+            now,
+        )
+        .await
+        .unwrap();
+
+        let mut buf = [0u8; 32];
+        let mut got = Vec::new();
+        for _ in 0..16 {
+            let n = session.read(&mut buf).await.unwrap();
+            assert!(n > 0, "данные должны присутствовать");
+            got.extend_from_slice(&buf[..n]);
+            if got.len() >= payload.len() {
+                break;
+            }
+        }
+        assert_eq!(got, payload);
+    }
+
+    #[tokio::test]
+    async fn read_empty_buffer_returns_zero() {
+        // Пустой буфер → Ok(0); хендшейк при этом всё равно выполняется
+        // (ленивый ответ), данные сохраняются для следующего чтения.
+        let client = test_client(crate::method::METHOD_AES_128_GCM, &[0x77u8; 16]);
+        let dest = ipv4_addr_port([1, 1, 1, 1], 53);
+        let now = now_unix();
+        let salt = scripted_salt(16);
+        let (response, _cipher) = build_response(&client, &salt, now, b"x", None, None);
+        let mut session = TcpSession::connect(
+            BlobStream::new(response),
+            &client,
+            &dest,
+            &mut script_rng_for(16),
+            now,
+        )
+        .await
+        .unwrap();
+        let mut empty: [u8; 0] = [];
+        // Первый вызов: хендшейк выполняется, возврат 0.
+        assert_eq!(session.read(&mut empty).await.unwrap(), 0);
+        // Второй: response_done уже — тот же Ok(0), данные не потеряны.
+        assert_eq!(session.read(&mut empty).await.unwrap(), 0);
+        let mut buf = [0u8; 8];
+        let n = session.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"x");
+    }
+
+    #[tokio::test]
+    async fn response_rejects_bad_header_type() {
+        // Тип-байт ответа = 0 (клиентский) → BadHeaderType.
+        let client = test_client(crate::method::METHOD_AES_256_GCM, &[0x42u8; 32]);
+        let dest = ipv4_addr_port([10, 0, 0, 1], 80);
+        let now = now_unix();
+        let salt = scripted_salt(32);
+        let (response, _cipher) =
+            build_response(&client, &salt, now, b"", None, Some(HEADER_TYPE_CLIENT));
+        let mut session = TcpSession::connect(
+            BlobStream::new(response),
+            &client,
+            &dest,
+            &mut script_rng_for(32),
+            now,
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 16];
+        let err = session.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BadHeaderType);
+    }
+
+    #[tokio::test]
+    async fn response_payload_truncation_maps_to_eof() {
+        // Fixed-часть обещает payload len=3, но стрим обрывается после
+        // fixed-чанка → Eof на fill_to(payload_end).
+        let client = test_client(crate::method::METHOD_AES_256_GCM, &[0x42u8; 32]);
+        let dest = ipv4_addr_port([10, 0, 0, 1], 80);
+        let now = now_unix();
+        let salt = scripted_salt(32);
+        let (response, _cipher) = build_response(&client, &salt, now, b"abc", None, None);
+        // Отрезаем payload-чанк (3 + 16 байт): остаётся соль + fixed-чанк.
+        let key_len = 32;
+        let split = key_len + (1 + 8 + key_len + 2 + AEAD_TAG_SIZE);
+        let truncated = response[..split].to_vec();
+        let mut session = TcpSession::connect(
+            BlobStream::new(truncated),
+            &client,
+            &dest,
+            &mut script_rng_for(32),
+            now,
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 16];
+        let err = session.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Eof);
+    }
+
+    #[tokio::test]
+    async fn response_corrupted_fixed_chunk_fails_aead() {
+        // Испортированный байт fixed-чанка → Aead на peek_open.
+        let client = test_client(crate::method::METHOD_AES_256_GCM, &[0x42u8; 32]);
+        let dest = ipv4_addr_port([10, 0, 0, 1], 80);
+        let now = now_unix();
+        let salt = scripted_salt(32);
+        let (mut response, _cipher) = build_response(&client, &salt, now, b"", None, None);
+        // байт внутри fixed-чанка (сразу после соли) — портим.
+        response[32 + 5] ^= 0xFF;
+        let mut session = TcpSession::connect(
+            BlobStream::new(response),
+            &client,
+            &dest,
+            &mut script_rng_for(32),
+            now,
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 16];
+        let err = session.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Aead);
+    }
+
+    #[tokio::test]
+    async fn body_frame_zero_length_rejected_by_session() {
+        // Ответ без payload + zero-length frame → InvalidFrame (Xray-guard
+        // на уровне сессии).
+        let client = test_client(crate::method::METHOD_AES_128_GCM, &[0x77u8; 16]);
+        let dest = ipv4_addr_port([8, 8, 8, 8], 53);
+        let now = now_unix();
+        let salt = scripted_salt(16);
+        let (response, mut resp_cipher) = build_response(&client, &salt, now, b"", None, None);
+        let zero_frame = resp_cipher.seal(&[0, 0]).unwrap();
+        let mut blob = response;
+        blob.extend_from_slice(&zero_frame);
+        let mut session = TcpSession::connect(
+            BlobStream::new(blob),
+            &client,
+            &dest,
+            &mut script_rng_for(16),
+            now,
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 16];
+        let err = session.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidFrame);
+    }
+
+    #[tokio::test]
+    async fn body_frame_garbage_length_fails_aead() {
+        // 18 мусорных байт вместо кадра длины → Aead на peek_open.
+        let client = test_client(crate::method::METHOD_AES_128_GCM, &[0x77u8; 16]);
+        let dest = ipv4_addr_port([8, 8, 8, 8], 53);
+        let now = now_unix();
+        let salt = scripted_salt(16);
+        let (response, _cipher) = build_response(&client, &salt, now, b"", None, None);
+        let mut blob = response;
+        blob.extend_from_slice(&[0u8; 18]);
+        let mut session = TcpSession::connect(
+            BlobStream::new(blob),
+            &client,
+            &dest,
+            &mut script_rng_for(16),
+            now,
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 16];
+        let err = session.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Aead);
+    }
+
+    #[tokio::test]
+    async fn read_into_raw_error_kinds_map_to_static_details() {
+        // Каждая ветка маппинга io::ErrorKind в диагностику read_into_raw.
+        let cases: [(std::io::ErrorKind, ErrorKind, &str); 8] = [
+            (
+                std::io::ErrorKind::UnexpectedEof,
+                ErrorKind::Eof,
+                "stream eof",
+            ),
+            (
+                std::io::ErrorKind::ConnectionReset,
+                ErrorKind::Io,
+                "stream read (ConnectionReset)",
+            ),
+            (
+                std::io::ErrorKind::ConnectionAborted,
+                ErrorKind::Io,
+                "stream read (ConnectionAborted)",
+            ),
+            (
+                std::io::ErrorKind::ConnectionRefused,
+                ErrorKind::Io,
+                "stream read (ConnectionRefused)",
+            ),
+            (
+                std::io::ErrorKind::NotConnected,
+                ErrorKind::Io,
+                "stream read (NotConnected)",
+            ),
+            (
+                std::io::ErrorKind::BrokenPipe,
+                ErrorKind::Io,
+                "stream read (BrokenPipe)",
+            ),
+            (
+                std::io::ErrorKind::TimedOut,
+                ErrorKind::Io,
+                "stream read (TimedOut)",
+            ),
+            (
+                std::io::ErrorKind::Interrupted,
+                ErrorKind::Io,
+                "stream read",
+            ),
+        ];
+        let client = test_client(crate::method::METHOD_AES_256_GCM, &[0x42u8; 32]);
+        let dest = ipv4_addr_port([10, 0, 0, 1], 80);
+        for (kind, expected, detail) in cases {
+            let mut rng = script_rng_for(32);
+            let mut session =
+                TcpSession::connect(ReadErrStream(kind), &client, &dest, &mut rng, now_unix())
+                    .await
+                    .unwrap_or_else(|e| panic!("connect не должен падать на записи: {e}"));
+            let mut buf = [0u8; 16];
+            let err = session.read(&mut buf).await.unwrap_err();
+            assert_eq!(err.kind(), expected, "{kind:?}");
+            assert_eq!(err.detail(), detail, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn drip_stream_response_assembles_framed_body() {
+        // По одному байту за poll: fill_to циклически дочитывает; данные
+        // (начальный payload + framed-чанк) собираются целыми.
+        let client = test_client(crate::method::METHOD_AES_128_GCM, &[0x77u8; 16]);
+        let dest = ipv4_addr_port([8, 8, 8, 8], 53);
+        let now = now_unix();
+        let salt = scripted_salt(16);
+        let (response, mut resp_cipher) = build_response(&client, &salt, now, b"init", None, None);
+        let framed = framed_bytes(&mut resp_cipher, b"drip-body-frame").await;
+        let mut blob = response;
+        blob.extend_from_slice(&framed);
+        let mut session = TcpSession::connect(
+            BlobStream::dripping(blob),
+            &client,
+            &dest,
+            &mut script_rng_for(16),
+            now,
+        )
+        .await
+        .unwrap();
+        let expected = b"initdrip-body-frame";
+        let mut got = Vec::new();
+        let mut buf = [0u8; 7];
+        for _ in 0..64 {
+            let n = session.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+            if got.len() >= expected.len() {
+                break;
+            }
+        }
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn bulk_response_exercises_compact_no_drain_path() {
+        // Blob читается целиком за один poll: raw_len >> raw_pos →
+        // compact_raw НЕ дренирует; кадр тела разбирается из буфера без
+        // новых чтений стрима.
+        let client = test_client(crate::method::METHOD_AES_256_GCM, &[0x42u8; 32]);
+        let dest = ipv4_addr_port([10, 0, 0, 1], 443);
+        let now = now_unix();
+        let salt = scripted_salt(32);
+        let (response, mut resp_cipher) = build_response(&client, &salt, now, b"", None, None);
+        let framed = framed_bytes(&mut resp_cipher, b"tail").await;
+        let mut blob = response;
+        blob.extend_from_slice(&framed);
+        // Хвостовой мусор: удерживает raw_len заметно больше 2×raw_pos.
+        blob.extend_from_slice(&[0xEEu8; 200]);
+        let mut session = TcpSession::connect(
+            BlobStream::new(blob),
+            &client,
+            &dest,
+            &mut script_rng_for(32),
+            now,
+        )
+        .await
+        .unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4];
+        for _ in 0..16 {
+            let n = session.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+            if got.len() >= b"tail".len() {
+                break;
+            }
+        }
+        assert_eq!(got, b"tail");
     }
 }

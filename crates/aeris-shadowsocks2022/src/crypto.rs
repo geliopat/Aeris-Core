@@ -89,6 +89,9 @@ impl StreamAead {
             aad: &[],
         };
         match self {
+            // J (D-54 б3): seal с валидными ключом/нонсом и пустым AAD не
+            // терпит сбоя в этих крипах (шифрование не имеет достижимого
+            // отказа при проверенных параметрах) — ветки маппинга защитные.
             Self::Aes128Gcm(c) => c
                 .encrypt(&n, payload)
                 .map_err(|_| aead_error("aes-128-gcm seal")),
@@ -149,6 +152,8 @@ impl UdpChaCha {
                     aad: &[],
                 },
             )
+            // J (D-54 б3): seal с валидным 32-байтным ключом и 24-байтным
+            // нонсом не терпит сбоя — ветка маппинга защитная.
             .map_err(|_| aead_error("xchacha20-poly1305 seal"))
     }
 
@@ -318,5 +323,144 @@ mod tests {
     #[test]
     fn aes_block_chacha_method_rejected() {
         assert!(AesBlock::new(CipherMethod::ChaCha20Poly1305, &[0u8; 32]).is_err());
+    }
+
+    /// `unwrap_err` без требования `T: Debug` (крипто-типы Debug не имеют —
+    /// ключевые материалы не должны попадать в диагностику).
+    fn err_kind<T>(res: crate::Result<T>) -> ErrorKind {
+        match res {
+            Err(e) => e.kind(),
+            Ok(_) => panic!("ожидалась ошибка"),
+        }
+    }
+
+    #[test]
+    fn stream_aead_key_length_guards_per_method() {
+        // Конструктор каждого метода отклоняет ключ неверной длины.
+        assert_eq!(
+            err_kind(StreamAead::new(CipherMethod::Aes128Gcm, &[0u8; 32])),
+            ErrorKind::InvalidKey
+        );
+        assert_eq!(
+            err_kind(StreamAead::new(CipherMethod::Aes256Gcm, &[0u8; 16])),
+            ErrorKind::InvalidKey
+        );
+        assert_eq!(
+            err_kind(StreamAead::new(CipherMethod::ChaCha20Poly1305, &[0u8; 16])),
+            ErrorKind::InvalidKey
+        );
+        // Границы: ровно key_len — валидно.
+        assert!(StreamAead::new(CipherMethod::Aes128Gcm, &[0u8; 16]).is_ok());
+        assert!(StreamAead::new(CipherMethod::Aes256Gcm, &[0u8; 32]).is_ok());
+        assert!(StreamAead::new(CipherMethod::ChaCha20Poly1305, &[0u8; 32]).is_ok());
+    }
+
+    #[test]
+    fn stream_aead_open_failure_per_cipher() {
+        // Ветку маппинга ошибки open покрывает каждый шифр (неверный ключ).
+        let cases: [(CipherMethod, usize); 3] = [
+            (CipherMethod::Aes128Gcm, 16),
+            (CipherMethod::Aes256Gcm, 32),
+            (CipherMethod::ChaCha20Poly1305, 32),
+        ];
+        let nonce = [0x01u8; 12];
+        for (method, key_len) in cases {
+            let sealed = StreamAead::new(method, &vec![0xAAu8; key_len])
+                .unwrap()
+                .seal(&nonce, b"data")
+                .unwrap();
+            let other = StreamAead::new(method, &vec![0xBBu8; key_len]).unwrap();
+            let err = other.open(&nonce, &sealed).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Aead, "{method:?}");
+        }
+    }
+
+    #[test]
+    fn stream_aead_nonce_guard_on_open() {
+        // Нонс неверной длины отклоняется и на пути open (не только seal).
+        let aead = StreamAead::new(CipherMethod::Aes256Gcm, &[0u8; 32]).unwrap();
+        let err = aead.open(&[0u8; 13], &[0u8; 32]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Truncated);
+    }
+
+    #[test]
+    fn stream_aead_empty_plaintext_roundtrip() {
+        // Граница: пустой plaintext → наwire только тег (16 байт).
+        let methods = [
+            CipherMethod::Aes128Gcm,
+            CipherMethod::Aes256Gcm,
+            CipherMethod::ChaCha20Poly1305,
+        ];
+        for method in methods {
+            let aead = StreamAead::new(method, &vec![0x5Cu8; method.key_len()]).unwrap();
+            let sealed = aead.seal(&[0u8; 12], b"").unwrap();
+            assert_eq!(sealed.len(), crate::AEAD_TAG_SIZE, "{method:?}");
+            assert!(aead.open(&[0u8; 12], &sealed).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn udp_chacha_key_length_guard_and_empty_plaintext() {
+        assert_eq!(err_kind(UdpChaCha::new(&[0u8; 31])), ErrorKind::InvalidKey);
+        assert_eq!(err_kind(UdpChaCha::new(&[0u8; 33])), ErrorKind::InvalidKey);
+        let udp = UdpChaCha::new(&[0u8; 32]).unwrap();
+        let sealed = udp.seal(&[0u8; 24], b"").unwrap();
+        assert_eq!(sealed.len(), 16);
+        assert!(udp.open(&[0u8; 24], &sealed).unwrap().is_empty());
+    }
+
+    #[test]
+    fn aes_block_fips197_vectors_both_sizes() {
+        // Публичные стандартные векторы FIPS-197 (примеры C.1 и C.3) —
+        // покрывают обе ветки encrypt_block/decrypt_block блока.
+        let pt = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
+            0xEE, 0xFF,
+        ];
+        // C.1: AES-128, ключ 000102...0f.
+        let mut key128 = [0u8; 16];
+        for (i, b) in key128.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let ct128 = [
+            0x69, 0xC4, 0xE0, 0xD8, 0x6A, 0x7B, 0x04, 0x30, 0xD8, 0xCD, 0xB7, 0x80, 0x70, 0xB4,
+            0xC5, 0x5A,
+        ];
+        let blk = AesBlock::new(CipherMethod::Aes128Gcm, &key128).unwrap();
+        let mut data = pt;
+        blk.encrypt_block(&mut data);
+        assert_eq!(data, ct128);
+        blk.decrypt_block(&mut data);
+        assert_eq!(data, pt);
+        // C.3: AES-256, ключ 000102...1f.
+        let mut key256 = [0u8; 32];
+        for (i, b) in key256.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let ct256 = [
+            0x8E, 0xA2, 0xB7, 0xCA, 0x51, 0x67, 0x45, 0xBF, 0xEA, 0xFC, 0x49, 0x90, 0x4B, 0x49,
+            0x60, 0x89,
+        ];
+        let blk256 = AesBlock::new(CipherMethod::Aes256Gcm, &key256).unwrap();
+        let mut data = pt;
+        blk256.encrypt_block(&mut data);
+        assert_eq!(data, ct256);
+        blk256.decrypt_block(&mut data);
+        assert_eq!(data, pt);
+    }
+
+    #[test]
+    fn aes_block_key_length_guards() {
+        assert_eq!(
+            err_kind(AesBlock::new(CipherMethod::Aes128Gcm, &[0u8; 32])),
+            ErrorKind::InvalidKey
+        );
+        assert_eq!(
+            err_kind(AesBlock::new(CipherMethod::Aes256Gcm, &[0u8; 16])),
+            ErrorKind::InvalidKey
+        );
+        // Границы: ровно размер блока — валидно.
+        assert!(AesBlock::new(CipherMethod::Aes128Gcm, &[0u8; 16]).is_ok());
+        assert!(AesBlock::new(CipherMethod::Aes256Gcm, &[0u8; 32]).is_ok());
     }
 }

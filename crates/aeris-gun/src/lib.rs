@@ -124,8 +124,6 @@ pub enum Error {
     InvalidFrame(&'static str),
     /// Соединение закрыто до конца стрима.
     ConnectionClosed,
-    /// Отправляющая половина стрима закрыта.
-    StreamClosed,
 }
 
 impl fmt::Display for Error {
@@ -137,7 +135,6 @@ impl fmt::Display for Error {
             Self::UnexpectedStatus(code) => write!(f, "gun: unexpected HTTP status {code}"),
             Self::InvalidFrame(what) => write!(f, "gun: invalid frame: {what}"),
             Self::ConnectionClosed => write!(f, "gun: connection closed"),
-            Self::StreamClosed => write!(f, "gun: stream closed"),
         }
     }
 }
@@ -192,7 +189,10 @@ fn read_uvarint(buf: &[u8]) -> Option<Option<(usize, usize)>> {
             return None;
         }
         let digit = (byte & 0x7F) as usize;
-        // Переполнение сдвига: uvarint не шире `usize`.
+        // J (D-54 б3 с1): `?`-ветка защитная — страж выше ограничивает i <= 9,
+        // поэтому сдвиг <= 63 < 64 и на 64-битных целях checked_shl не
+        // отбрасывает (отказ только при сдвиге >= разрядности); ветка
+        // достижима лишь на 32-битных платформах (вне целевых).
         let shifted = digit.checked_shl(7 * i as u32)?;
         if byte & 0x80 == 0 {
             if i > 0 && digit == 0 && buf[..i].iter().all(|&b| b & 0x80 != 0) {
@@ -444,6 +444,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for GunStream<S> {
                 }
                 Decode::Incomplete => {
                     // Нужны данные: читаем h2 DATA-фреймы.
+                    // J (D-54): `recv` может быть `None` только до обработки
+                    // головы, но `poll_head` с `Ok` гарантированно выставляет
+                    // `recv = Some` — ветка защитная (недостижима).
                     let Some(recv) = this.recv.as_mut() else {
                         return Poll::Ready(Err(this.closed_error().into_io()));
                     };
@@ -463,6 +466,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for GunStream<S> {
                             // читает).
                             let len = chunk.len();
                             this.raw.extend_from_slice(&chunk);
+                            // J (D-54): нарушение учёта ёмкости недостижимо
+                            // в корректном h2-стеке (возврат ≤ потреблённого)
+                            // — ветка защитная (fail-closed).
                             if let Err(err) = recv.flow_control().release_capacity(len) {
                                 return Poll::Ready(Err(Error::H2(err).into_io()));
                             }
@@ -519,6 +525,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for GunStream<S> {
             Ok(()) => {}
             Err(err) => {
                 // Ошибка отправки: стрим/соединение закрыты.
+                // J (D-54): между проверкой `connection_done` выше и
+                // `send_data` состояние соединения не меняется (драйва нет)
+                // — ветка `true` защитная (перепроверка).
                 let mapped = if this.connection_done {
                     this.closed_error()
                 } else {
@@ -580,6 +589,8 @@ where
             path.parse::<http::uri::PathAndQuery>()
                 .map_err(|_| Error::InvalidConfig("service path"))?,
         )
+        // J (D-54): валиные scheme+authority+path всегда собираются в Uri —
+        // ветка защитная (fail-closed).
         .build()
         .map_err(|_| Error::InvalidConfig("request uri"))?;
 
@@ -608,6 +619,8 @@ where
     let (mut send_request, connection) =
         builder.handshake(stream).await.map_err(Error::Handshake)?;
 
+    // J (D-54): POST + валидный Uri + тело `()` всегда собираются —
+    // ветка защитная (fail-closed).
     let mut request = http::Request::builder()
         .method(http::Method::POST)
         .uri(uri)
@@ -615,6 +628,8 @@ where
         .map_err(|_| Error::InvalidConfig("request"))?;
     *request.headers_mut() = headers;
 
+    // J (D-54): send_request сразу после успешного хендшейка не
+    // отбрасывает — ветка защитная (fail-closed).
     let (head, send) = send_request
         .send_request(request, false)
         .map_err(Error::H2)?;
@@ -680,6 +695,35 @@ mod tests {
         assert_eq!(read_uvarint(&overflow), None);
         // Не-каноничный ведущий ноль — отклоняем (fail-closed).
         assert_eq!(read_uvarint(&[0x80, 0x00]), None);
+    }
+
+    #[test]
+    fn uvarint_ten_continuations_without_terminator() {
+        // 10 продолжений без терминатора: цикл завершается, длина
+        // >= 10 — невалидно (D-54 б3 с1: ветка None в конце функции).
+        // Наблюдение (отчёт среза): 10-байтовый uvarint с высоким
+        // последним байтом (>= 0x02) НЕ отклоняется — checked_shl не
+        // детектит потерю битов, значение оборачивается в usize;
+        // downstream-ограничение MAX_HUNK_PAYLOAD отскает обёрнутую
+        // длину (fail-closed).
+        assert_eq!(read_uvarint(&[0x80; 10]), None);
+    }
+
+    #[tokio::test]
+    async fn gun_connect_rejects_invalid_user_agent() {
+        // Невалидный User-Agent (управляющий символ) — http::HeaderValue
+        // отбрасывает; ошибка конфигурации ДО h2-хендшейка, стрим не
+        // трогается (D-54 б3 с1: map_err-ветка вставки UA-заголовка).
+        let (client, _server) = tokio::io::duplex(64);
+        let config = GunConfig {
+            host: "example.com".into(),
+            user_agent: "bad\nvalue".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            gun_connect(client, &config).await,
+            Err(Error::InvalidConfig("user-agent"))
+        ));
     }
 
     #[test]
@@ -757,5 +801,81 @@ mod tests {
         assert_eq!(config.service_name, "");
         assert_eq!(config.user_agent, "");
         assert_eq!(config.ping_interval_secs, 0);
+    }
+
+    // =====================================================================
+    // D-54 батч 3 срез 1: Display/source всех вариантов + лимит длины чанка.
+    // =====================================================================
+
+    #[tokio::test]
+    async fn error_display_and_source() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // Handshake: мусорный стрим → отказ h2-хендшейка (до всякого
+        // запроса). Ключ валиден — доходит до хендшейка.
+        let config = GunConfig {
+            host: "example.invalid".to_owned(),
+            ..Default::default()
+        };
+        let (mut client, server) = tokio::io::duplex(1024);
+        client.write_all(b"garbage-not-h2-preface").await.unwrap();
+        drop(server); // EOF: хендшейк не завершится.
+        let handshake_err = gun_connect(client, &config).await.unwrap_err();
+        assert!(
+            matches!(handshake_err, Error::Handshake(_)),
+            "ожидался Handshake, получено: {handshake_err:?}"
+        );
+        assert_eq!(handshake_err.to_string(), "gun: h2 handshake failed");
+        assert!(std::error::Error::source(&handshake_err).is_some());
+
+        // H2: второй мусорный хендшейк — извлекаем h2::Error для ветки
+        // рантайм-ошибки (Display/source строкятся отдельно).
+        let (mut client2, server2) = tokio::io::duplex(1024);
+        client2.write_all(b"more-garbage-here").await.unwrap();
+        drop(server2);
+        let h2_err = match gun_connect(client2, &config).await.unwrap_err() {
+            Error::Handshake(e) => e,
+            other => panic!("ожидался Handshake, получено: {other:?}"),
+        };
+        let runtime_err = Error::H2(h2_err);
+        assert_eq!(runtime_err.to_string(), "gun: h2 stream error");
+        assert!(std::error::Error::source(&runtime_err).is_some());
+
+        // Остальные варианты: конструируются напрямую.
+        assert_eq!(
+            Error::InvalidConfig("x").to_string(),
+            "gun: invalid config: x"
+        );
+        assert_eq!(
+            Error::UnexpectedStatus(503).to_string(),
+            "gun: unexpected HTTP status 503"
+        );
+        assert_eq!(
+            Error::InvalidFrame("f").to_string(),
+            "gun: invalid frame: f"
+        );
+        assert_eq!(
+            Error::ConnectionClosed.to_string(),
+            "gun: connection closed"
+        );
+        // source() → None для не-h2 вариантов.
+        assert!(std::error::Error::source(&Error::InvalidConfig("x")).is_none());
+        assert!(std::error::Error::source(&Error::UnexpectedStatus(404)).is_none());
+        assert!(std::error::Error::source(&Error::InvalidFrame("f")).is_none());
+        assert!(std::error::Error::source(&Error::ConnectionClosed).is_none());
+    }
+
+    #[test]
+    fn decode_hunk_chunk_length_exceeds_limit() {
+        // Длина тела выше MAX_HUNK_PAYLOAD → отклонение ДО сверки
+        // объявленной длины (fail-closed; оркл потолка не имеет).
+        let mut raw = vec![0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x0A];
+        write_uvarint(&mut raw, MAX_HUNK_PAYLOAD + 1);
+        match decode_hunk(&raw) {
+            Decode::Invalid(what) => {
+                assert_eq!(what, "chunk length exceeds limit");
+            }
+            other => panic!("ожидался Invalid, получено: {other:?}"),
+        }
     }
 }

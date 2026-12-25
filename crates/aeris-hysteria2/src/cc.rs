@@ -567,14 +567,41 @@ fn build_configured(cc_type: CcType, now: Instant, mtu: u16) -> Box<dyn Controll
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quinn::TransportConfig;
 
-    /// Тестовый контроллер-маркер для проверки делегирования.
+    /// Тестовый контроллер-маркер для проверки делегирования: `marker`
+    /// возвращаются из window/initial_window, `log` — журнал вызовов
+    /// делегируемых хуков.
     #[derive(Clone)]
     struct DummyController {
         marker: u64,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl DummyController {
+        fn new(marker: u64) -> Self {
+            Self {
+                marker,
+                log: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
     }
 
     impl Controller for DummyController {
+        fn on_sent(&mut self, _now: Instant, _bytes: u64, _last_packet_number: u64) {
+            self.log.lock().expect("мок").push("on_sent");
+        }
+
+        fn on_end_acks(
+            &mut self,
+            _now: Instant,
+            _in_flight: u64,
+            _app_limited: bool,
+            _largest_packet_num_acked: Option<u64>,
+        ) {
+            self.log.lock().expect("мок").push("on_end_acks");
+        }
+
         fn on_congestion_event(
             &mut self,
             _now: Instant,
@@ -582,9 +609,12 @@ mod tests {
             _is_persistent_congestion: bool,
             _lost_bytes: u64,
         ) {
+            self.log.lock().expect("мок").push("on_congestion_event");
         }
 
-        fn on_mtu_update(&mut self, _new_mtu: u16) {}
+        fn on_mtu_update(&mut self, _new_mtu: u16) {
+            self.log.lock().expect("мок").push("on_mtu_update");
+        }
 
         fn window(&self) -> u64 {
             self.marker
@@ -844,7 +874,7 @@ mod tests {
     fn swap_delegates_and_switches() {
         let shared = SharedCc::new();
         // Ручная инициализация внутренним маркером (build не вызывался).
-        *shared.inner.lock().expect("мок") = Some(Box::new(DummyController { marker: 777 }));
+        *shared.inner.lock().expect("мок") = Some(Box::new(DummyController::new(777)));
         let swap = SwapController {
             shared: Arc::clone(&shared),
         };
@@ -857,6 +887,27 @@ mod tests {
         // clone_box сохраняет общий хэндл (state пути).
         let cloned = swap.clone_box();
         assert_eq!(cloned.window(), RTT_UNKNOWN_WINDOW);
+    }
+
+    /// `BrutalController::clone_box` (cc.rs:401-403): quinn клонирует
+    /// контроллер при смене пути (quinn-proto `paths.rs`
+    /// `prev.congestion.clone_box()`). Для brutal — прямой clone (состояние
+    /// копируется). В проде quinn клонирует лишь обёртку `SwapController`,
+    /// но метод вызывается напрямую через траит — проверяем контракт.
+    #[test]
+    fn brutal_controller_clone_box_copies_state() {
+        let c = BrutalController::new(1_500_000, false, 1400);
+        // До первого ACK окно = 10240 (RTT не измерен).
+        assert_eq!(c.window(), RTT_UNKNOWN_WINDOW);
+        let cloned = c.clone_box();
+        // Клон сохраняет состояние: то же окно, тот же тип.
+        assert_eq!(cloned.window(), RTT_UNKNOWN_WINDOW);
+        assert!(
+            cloned
+                .into_any()
+                .downcast_ref::<BrutalController>()
+                .is_some()
+        );
     }
 
     #[test]
@@ -876,6 +927,153 @@ mod tests {
         // Второй build (пересоздание пути) — тот же внутренний контроллер.
         let c2 = factory.build(now, 1200);
         assert_eq!(c2.window(), w1);
+    }
+
+    /// Не-финитный cwnd → потолок окна u64::MAX (защитная ветка):
+    /// ackRate = 0.0 даёт inf (x > 0) и NaN (x == 0) — обе дороги.
+    #[test]
+    fn compute_window_non_finite_saturates() {
+        // x / 0.0 = +inf при x > 0.
+        assert_eq!(
+            compute_window(1_000_000, Duration::from_millis(50), 0.0, 1200),
+            u64::MAX
+        );
+        // 0.0 / 0.0 = NaN.
+        assert_eq!(
+            compute_window(0, Duration::from_millis(50), 0.0, 1200),
+            u64::MAX
+        );
+    }
+
+    /// Делегирование SwapController: КАЖДЫЙ хук уходит внутреннему
+    /// контроллеру (on_ack не юнит-тестируется — требует RttEstimator из
+    /// quinn; покрывается харнесс-тестом ниже).
+    #[test]
+    fn swap_delegates_every_hook() {
+        let shared = SharedCc::new();
+        let inner = DummyController::new(42);
+        let log = Arc::clone(&inner.log);
+        *shared.inner.lock().expect("мок") = Some(Box::new(inner));
+        let mut swap = SwapController {
+            shared: Arc::clone(&shared),
+        };
+        let now = Instant::now();
+        swap.on_sent(now, 100, 7);
+        swap.on_end_acks(now, 0, false, Some(3));
+        swap.on_congestion_event(now, now, false, 1200);
+        swap.on_mtu_update(1400);
+        let recorded = log.lock().expect("мок");
+        assert_eq!(
+            &*recorded,
+            &[
+                "on_sent",
+                "on_end_acks",
+                "on_congestion_event",
+                "on_mtu_update"
+            ],
+            "порядок/состав делегирования"
+        );
+    }
+
+    /// `with_inner` при `None` — громкая паника (недостижимо: quinn зовёт
+    /// контроллер только после build; проверяем контракт через catch_unwind).
+    #[test]
+    fn swap_with_inner_none_panics_loudly() {
+        let shared = SharedCc::new();
+        // inner = None (build не вызывался).
+        let swap = SwapController {
+            shared: Arc::clone(&shared),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| swap.window()));
+        assert!(result.is_err(), "None-ветка обязана паниковать");
+    }
+
+    /// `into_any`: оба контроллера отдают себя для downcast-контракта трейта.
+    #[test]
+    fn into_any_downcasts_to_concrete_types() {
+        let brutal: Box<dyn Controller> = Box::new(BrutalController::new(1000, false, 1200));
+        let any = brutal.into_any();
+        assert!(any.downcast_ref::<BrutalController>().is_some());
+        let shared = SharedCc::new();
+        let swap: Box<dyn Controller> = Box::new(SwapController {
+            shared: Arc::clone(&shared),
+        });
+        let any = swap.into_any();
+        assert!(any.downcast_ref::<SwapController>().is_some());
+    }
+
+    /// Фабрика: Bbr-ветка `build_configured` (дефолт референса) — внутренний
+    /// контроллер сконструирован, окно > 0, MTU записан в общий хэндл.
+    #[test]
+    fn factory_builds_bbr_by_default() {
+        let shared = SharedCc::new();
+        let factory = Arc::new(SwapCcFactory {
+            shared: Arc::clone(&shared),
+            cc_type: CcType::Bbr,
+        });
+        let c = factory.build(Instant::now(), 1400);
+        assert!(c.window() > 0, "окно BBR: {}", c.window());
+        assert_eq!(shared.last_mtu.load(Ordering::Relaxed), 1400);
+    }
+
+    /// Харнесс: `BrutalController::on_ack` + ветка `window()` Some — на
+    /// РЕАЛЬНОМ соединении, где quinn сам зовёт on_ack с живым
+    /// RttEstimator (конструктор RttEstimator — pub(crate) в quinn-proto,
+    /// юнит-инъекция невозможна).
+    ///
+    /// Наблюдаемый сигнал: bps = u64::MAX → при Some(smoothed_rtt) окно
+    /// `bps·rtt/ackRate` недостижимо велико (> 1 МБ при любом loopback-RTT
+    /// ≥ микросекунд), при None — строго 10240 (ветка rtt <= 0).
+    #[tokio::test]
+    async fn brutal_on_ack_via_real_connection() {
+        let shared = SharedCc::new();
+        let mut transport = TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(SwapCcFactory {
+            shared: Arc::clone(&shared),
+            cc_type: CcType::Bbr,
+        }));
+        let pair = crate::test_harness::quinn_pair_with(transport).await;
+        // Handshake завершён → build() уже вызван: внутренний BBR на месте.
+        assert!(shared.inner.lock().expect("мок").is_some());
+        // Подмена на brutal с заведомо гигантским bps.
+        shared.switch_to_brutal(u64::MAX, false);
+        // Передача данных → ACK-eliciting пакеты → quinn зовёт
+        // SwapController::on_ack → делегирование → RTT-кэш brutal.
+        // Серверное эхо обязательно: без него cr.read_exact висит вечно
+        // (ответ никто не шлёт) — ACK-путь при этом работает, но ассерт
+        // не достигается.
+        let (mut cs, mut cr) = pair.client.open_bi().await.expect("open_bi");
+        let server_conn = pair.server.clone();
+        let echo = tokio::spawn(async move {
+            // accept_bi() → (SendStream, RecvStream).
+            let (mut send, mut recv) = server_conn.accept_bi().await.expect("серверный accept_bi");
+            let mut buf = [0u8; 4096];
+            recv.read_exact(&mut buf).await.expect("серверный read");
+            send.write_all(&buf).await.expect("серверное эхо");
+            send.finish().expect("серверный finish");
+        });
+        cs.write_all(&[0xa5u8; 4096]).await.expect("write");
+        cs.finish().expect("finish");
+        let mut sink = [0u8; 4096];
+        tokio::time::timeout(Duration::from_secs(10), cr.read_exact(&mut sink))
+            .await
+            .expect("read timeout")
+            .expect("read");
+        echo.await.expect("паника эхо-таска");
+        // Опрос: окно > 1 МБ ⟺ smoothed_rtt = Some (иначе строго 10240).
+        let ok = crate::test_harness::wait_until(Duration::from_secs(10), || {
+            shared
+                .inner
+                .lock()
+                .expect("мок")
+                .as_ref()
+                .is_some_and(|c| c.window() > 1_000_000)
+        })
+        .await;
+        assert!(
+            ok,
+            "on_ack не обновил RTT-кэш brutal-контроллера (окно осталось 10240)"
+        );
     }
 
     // --- Конфиг ---

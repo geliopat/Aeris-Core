@@ -1121,6 +1121,17 @@ mod tests {
             VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "tls": false })), target()),
             Err(ConnectError::Unsupported("tls (plaintext)"))
         ));
+        // tls ОТСУТСТВУЕТ → MissingField (fail-closed; отдельная ветка от
+        // явного tls:false).
+        let mut no_tls = serde_json::Map::new();
+        no_tls.insert("uuid".into(), json!("39a2164f-30e5-4a03-8dcd-2a2d28f4b3a1"));
+        no_tls.insert("server".into(), json!("node.example"));
+        no_tls.insert("port".into(), json!(443));
+        no_tls.insert("cipher".into(), json!("auto"));
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(&serde_json::Value::Object(no_tls), target()),
+            Err(ConnectError::MissingField("proxies[].tls"))
+        ));
         assert!(matches!(
             VmessNodeSpec::from_proxy_json(
                 &vmess_json(json!({ "reality-opts": { "public-key": "x" } })),
@@ -1285,5 +1296,492 @@ mod tests {
             "cipher leaked: {text}"
         );
         assert!(!text.contains("39a2164f"), "uuid leaked: {text}");
+    }
+
+    // --- D-54 б4: таргет-ветки + dial-матрица + успех поверх TLS-мока ---------
+
+    use aeris_transport::Settings;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    #[test]
+    fn vmess_target_address_branches() {
+        // Все ветки `vmess_target_address`: V4/V6/домен/пустота/>255.
+        assert_eq!(
+            vmess_target_address("93.184.216.34").unwrap(),
+            aeris_vmess::Address::V4([93, 184, 216, 34])
+        );
+        assert_eq!(
+            vmess_target_address("::1").unwrap(),
+            aeris_vmess::Address::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        );
+        assert_eq!(
+            vmess_target_address("example.com").unwrap(),
+            aeris_vmess::Address::Domain(b"example.com".to_vec())
+        );
+        // Пустой хост — явный connect-time отказ; домен длиннее u8::MAX
+        // отклоняет кодик → InvalidTarget.
+        assert!(matches!(
+            vmess_target_address(""),
+            Err(ConnectError::InvalidTarget)
+        ));
+        assert!(matches!(
+            vmess_target_address(&"a".repeat(256)),
+            Err(ConnectError::InvalidTarget)
+        ));
+    }
+
+    /// TLS-конфиг с пустым хранилищем доверия: в setup-тестах TLS-хендшейк
+    /// никогда не выполняется (транспорт падает раньше) — важен только тип.
+    fn setup_tls() -> Arc<ClientConfig> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("provider versions")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        )
+    }
+
+    /// Спек для dial-тестов: сервер-литерал (resolve без DNS), порт 9
+    /// (discard — реального диала не будет: транспорт остановлен).
+    fn dial_spec(extra: serde_json::Value) -> VmessNodeSpec {
+        let mut spec = VmessNodeSpec::from_proxy_json(&vmess_json(extra), target()).expect("spec");
+        spec.server = "127.0.0.1".to_owned();
+        spec.port = 9;
+        spec
+    }
+
+    #[tokio::test]
+    async fn dial_stream_setup_matrix_before_transport() {
+        // Setup-ветки `dial_stream` (TLS SNI / ALPN / WS-опции / HTTP-параметры
+        // / GUN / h2 / mKCP) выполняются ДО диала; остановленный транспорт
+        // роняет `dial_transport` детерминированно (Cancelled — biased-select
+        // до реальной попытки). Матрица network×sni покрывается без сети.
+        let transport = Transport::new(Settings::default()).expect("transport");
+        transport.shutdown();
+        let tls = setup_tls();
+
+        // tcp: SNI = сервер (перекрытия нет) → отказ на транспорте.
+        let err = connect_vmess(&dial_spec(json!({})), &transport, Arc::clone(&tls))
+            .await
+            .err()
+            .expect("tcp fails");
+        assert!(matches!(err, ConnectError::Transport(_)), "{err:?}");
+        // tcp: явное перекрытие SNI — ветка `server_name_for`.
+        let mut spec = dial_spec(json!({}));
+        spec.server_name = Some("cdn.example".to_owned());
+        let err = connect_vmess(&spec, &transport, Arc::clone(&tls))
+            .await
+            .err()
+            .expect("tcp/sni fails");
+        assert!(matches!(err, ConnectError::Transport(_)), "{err:?}");
+        // tcp: пустое перекрытие → InvalidTarget (до транспорта).
+        let mut spec = dial_spec(json!({}));
+        spec.server_name = Some(String::new());
+        let err = connect_vmess(&spec, &transport, Arc::clone(&tls))
+            .await
+            .err()
+            .expect("tcp/empty-sni fails");
+        assert!(matches!(err, ConnectError::InvalidTarget), "{err:?}");
+
+        // ws: SNI ?? сервер (фильтр пустой строки) + кастомный Host из
+        // ws-opts + WS-опции апгрейда.
+        for extra in [
+            json!({ "network": "ws" }),
+            json!({
+                "network": "ws",
+                "ws-opts": { "path": "/ray", "headers": { "Host": "cdn.example" } }
+            }),
+        ] {
+            let err = connect_vmess(&dial_spec(extra.clone()), &transport, Arc::clone(&tls))
+                .await
+                .err()
+                .expect("ws fails");
+            assert!(
+                matches!(err, ConnectError::Transport(_)),
+                "{extra}: {err:?}"
+            );
+        }
+        // ws: пустое перекрытие → откат на сервер/Host (не отказ).
+        let mut spec = dial_spec(json!({ "network": "ws" }));
+        spec.server_name = Some(String::new());
+        let err = connect_vmess(&spec, &transport, Arc::clone(&tls))
+            .await
+            .err()
+            .expect("ws/empty-sni fails");
+        assert!(matches!(err, ConnectError::Transport(_)), "{err:?}");
+        // ws: невалидный SNI → InvalidTarget (ServerName::try_from).
+        let mut spec = dial_spec(json!({ "network": "ws" }));
+        spec.server_name = Some("inv@lid host".to_owned());
+        let err = connect_vmess(&spec, &transport, Arc::clone(&tls))
+            .await
+            .err()
+            .expect("ws/bad-sni fails");
+        assert!(matches!(err, ConnectError::InvalidTarget), "{err:?}");
+
+        // http: дефолтные параметры + явные http-opts (ветка resolve).
+        for extra in [
+            json!({ "network": "http" }),
+            json!({ "network": "http", "http-opts": { "method": "PUT", "path": ["/p"] } }),
+        ] {
+            let err = connect_vmess(&dial_spec(extra.clone()), &transport, Arc::clone(&tls))
+                .await
+                .err()
+                .expect("http fails");
+            assert!(
+                matches!(err, ConnectError::Transport(_)),
+                "{extra}: {err:?}"
+            );
+        }
+        // grpc: GUN-конфиг (дефолт grpc-opts + явные).
+        for extra in [
+            json!({ "network": "grpc" }),
+            json!({ "network": "grpc", "grpc-opts": { "grpc-service-name": "VmSvc" } }),
+        ] {
+            let err = connect_vmess(&dial_spec(extra.clone()), &transport, Arc::clone(&tls))
+                .await
+                .err()
+                .expect("grpc fails");
+            assert!(
+                matches!(err, ConnectError::Transport(_)),
+                "{extra}: {err:?}"
+            );
+        }
+        // h2: h2-конфиг (дефолт www.example.com + явный список хостов).
+        for extra in [
+            json!({ "network": "h2" }),
+            json!({ "network": "h2", "h2-opts": { "host": ["a.example"], "path": "/t" } }),
+        ] {
+            let err = connect_vmess(&dial_spec(extra.clone()), &transport, Arc::clone(&tls))
+                .await
+                .err()
+                .expect("h2 fails");
+            assert!(
+                matches!(err, ConnectError::Transport(_)),
+                "{extra}: {err:?}"
+            );
+        }
+        // mkcp: дефолтный конфиг + явные mkcp-opts (ветка to_config).
+        for extra in [
+            json!({ "network": "mkcp" }),
+            json!({ "network": "mkcp", "mkcp-opts": { "mtu": 1350, "tti": 20 } }),
+        ] {
+            let err = connect_vmess(&dial_spec(extra.clone()), &transport, Arc::clone(&tls))
+                .await
+                .err()
+                .expect("mkcp fails");
+            assert!(
+                matches!(err, ConnectError::Transport(_)),
+                "{extra}: {err:?}"
+            );
+        }
+        // ALPN-матрица: нодный alpn вычисляется для каждой сети (ws/grpc/h2 —
+        // хардкод, http/mkcp — нодный, tcp — без изменений); сам хендшейк не
+        // выполняется, важен путь вычисления до диала.
+        for network in ["tcp", "ws", "http", "grpc", "h2", "mkcp"] {
+            let err = connect_vmess(
+                &dial_spec(json!({ "network": network, "alpn": ["h3", "h2"] })),
+                &transport,
+                Arc::clone(&tls),
+            )
+            .await
+            .err()
+            .expect("alpn matrix fails");
+            assert!(
+                matches!(err, ConnectError::Transport(_)),
+                "net={network}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_association_gates() {
+        // Branch-гейты `connect_vmess_udp`/`_packet_addr`/`_xudp`: флаги узла
+        // проверяются ДО диала (остановленный транспорт — страховка: при
+        // случайном пробросе вернулась бы Cancelled, а не Unsupported).
+        let transport = Transport::new(Settings::default()).expect("transport");
+        transport.shutdown();
+        let tls = setup_tls();
+
+        // udp отсутствует (false) → все три ассоциации отклоняются.
+        let spec = dial_spec(json!({}));
+        assert!(
+            matches!(
+                connect_vmess_udp(&spec, &transport, Arc::clone(&tls)).await,
+                Err(ConnectError::Unsupported(_))
+            ),
+            "udp gate"
+        );
+        assert!(
+            matches!(
+                connect_vmess_packet_addr(&spec, &transport, Arc::clone(&tls)).await,
+                Err(ConnectError::Unsupported(_))
+            ),
+            "packet-addr gate"
+        );
+        assert!(
+            matches!(
+                connect_vmess_xudp(&spec, &transport, Arc::clone(&tls), &[0; 8]).await,
+                Err(ConnectError::Unsupported(_))
+            ),
+            "xudp gate (udp)"
+        );
+        // udp есть, xudp нет → XUDP отклоняется (гейт xudp).
+        let spec = dial_spec(json!({ "udp": true }));
+        assert!(
+            matches!(
+                connect_vmess_xudp(&spec, &transport, Arc::clone(&tls), &[0; 8]).await,
+                Err(ConnectError::Unsupported(_))
+            ),
+            "xudp gate (xudp)"
+        );
+    }
+
+    fn self_signed() -> rcgen::CertifiedKey<rcgen::KeyPair> {
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen test cert")
+    }
+
+    /// Клиентский конфиг, доверяющий ровно тестовому сертификату
+    /// (ALPN `http/1.1` — паритет с серверным; сеть tcp сохраняет профиль
+    /// вызывающей стороны без изменений).
+    fn trust_only(cert: &rcgen::Certificate) -> Arc<ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).expect("add test root");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("provider versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(cfg)
+    }
+
+    fn server_config(certified: &rcgen::CertifiedKey<rcgen::KeyPair>) -> rustls::ServerConfig {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("provider versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::from(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(
+                        certified.signing_key.serialize_der(),
+                    ),
+                ),
+            )
+            .expect("single cert");
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        cfg
+    }
+
+    /// Мок-сервер VMess: TLS accept → читать, пока AEAD-конверт не декодируется
+    /// публичным декодером крейта → отдать заголовок тесту → держать стрим до
+    /// сигнала завершения (детерминированный teardown без RST-гонки).
+    struct VmessMock {
+        handle: tokio::task::JoinHandle<()>,
+        header_rx: oneshot::Receiver<aeris_vmess::header::RequestHeader>,
+        done_tx: oneshot::Sender<()>,
+    }
+
+    fn spawn_vmess_mock(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        cmd_key: [u8; 16],
+    ) -> VmessMock {
+        let (header_tx, header_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let (stream, _peer) = listener.accept().await.expect("accept");
+            let mut tls_stream = acceptor.accept(stream).await.expect("tls accept");
+            let mut buf: Vec<u8> = Vec::with_capacity(256);
+            let mut chunk = [0u8; 64];
+            let decoded = loop {
+                if let Ok(d) = aeris_vmess::header::decode_handshake_aead(&cmd_key, &buf) {
+                    break d;
+                }
+                let n = tls_stream.read(&mut chunk).await.expect("mock read");
+                assert!(n > 0, "peer closed before the handshake decoded");
+                buf.extend_from_slice(&chunk[..n]);
+                assert!(buf.len() <= 2048, "handshake envelope oversized");
+            };
+            let _ = header_tx.send(decoded.header);
+            // Стрим держим открытым, пока клиент не сигнализирует завершение.
+            let _ = done_rx.await;
+        });
+        VmessMock {
+            handle,
+            header_rx,
+            done_tx,
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_vmess_tcp_success_over_local_tls_mock() {
+        // Полный путь успеха `connect_vmess` (network=tcp): `dial_stream` →
+        // `dial_transport` (TCP+TLS к локальному моку, dual-stack ретрай
+        // `localhost`) → VMess AEAD-хендшейк (команда 1). Мок декодирует
+        // конверт публичным декодером крейта и проверяет таргет.
+        let certified = self_signed();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut spec = dial_spec(json!({ "cipher": "aes-128-gcm" }));
+        spec.server = "localhost".to_owned();
+        spec.port = addr.port();
+        let cmd_key = aeris_vmess::kdf::cmd_key(&spec.uuid);
+        let mock = spawn_vmess_mock(
+            listener,
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&certified))),
+            cmd_key,
+        );
+
+        let transport = Transport::new(Settings::default()).expect("transport");
+        let session = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_vmess(&spec, &transport, trust_only(&certified.cert)),
+        )
+        .await
+        .expect("connect timeout")
+        .expect("connect vmess tcp");
+        let header = tokio::time::timeout(Duration::from_secs(10), mock.header_rx)
+            .await
+            .expect("mock timeout")
+            .expect("mock header");
+        assert_eq!(header.version, aeris_vmess::VERSION);
+        assert_eq!(header.command, aeris_vmess::COMMAND_TCP);
+        assert_eq!(header.security, 3);
+        assert_eq!(header.port, 80);
+        assert_eq!(
+            header.address,
+            Some(aeris_vmess::Address::V4([127, 0, 0, 1]))
+        );
+        drop(session);
+        mock.done_tx.send(()).expect("done signal");
+        mock.handle.await.expect("mock task");
+    }
+
+    #[tokio::test]
+    async fn connect_vmess_udp_success_over_local_tls_mock() {
+        // Успех `connect_vmess_udp` (команда 2): заголовок с целевым адресом;
+        // тело-датаграммы — ленивы (первый `send`), здесь покрыт именно
+        // установочный путь диспетчера.
+        let certified = self_signed();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut spec = dial_spec(json!({ "cipher": "aes-128-gcm", "udp": true }));
+        spec.server = "localhost".to_owned();
+        spec.port = addr.port();
+        let cmd_key = aeris_vmess::kdf::cmd_key(&spec.uuid);
+        let mock = spawn_vmess_mock(
+            listener,
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&certified))),
+            cmd_key,
+        );
+
+        let transport = Transport::new(Settings::default()).expect("transport");
+        let session = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_vmess_udp(&spec, &transport, trust_only(&certified.cert)),
+        )
+        .await
+        .expect("connect timeout")
+        .expect("connect vmess udp");
+        let header = tokio::time::timeout(Duration::from_secs(10), mock.header_rx)
+            .await
+            .expect("mock timeout")
+            .expect("mock header");
+        assert_eq!(header.command, aeris_vmess::COMMAND_UDP);
+        assert_eq!(header.port, 80);
+        assert_eq!(
+            header.address,
+            Some(aeris_vmess::Address::V4([127, 0, 0, 1]))
+        );
+        drop(session);
+        mock.done_tx.send(()).expect("done signal");
+        mock.handle.await.expect("mock task");
+    }
+
+    #[tokio::test]
+    async fn connect_vmess_packet_addr_success_over_local_tls_mock() {
+        // Успех `connect_vmess_packet_addr` (команда 2 + magic-назначение):
+        // установочный заголовок несёт magic-порт/адрес крейта.
+        let certified = self_signed();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut spec = dial_spec(json!({ "cipher": "aes-128-gcm", "udp": true }));
+        spec.server = "localhost".to_owned();
+        spec.port = addr.port();
+        let cmd_key = aeris_vmess::kdf::cmd_key(&spec.uuid);
+        let mock = spawn_vmess_mock(
+            listener,
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&certified))),
+            cmd_key,
+        );
+        let (magic_port, magic_addr) = aeris_vmess::address::packet_addr_magic();
+
+        let transport = Transport::new(Settings::default()).expect("transport");
+        let session = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_vmess_packet_addr(&spec, &transport, trust_only(&certified.cert)),
+        )
+        .await
+        .expect("connect timeout")
+        .expect("connect vmess packet-addr");
+        let header = tokio::time::timeout(Duration::from_secs(10), mock.header_rx)
+            .await
+            .expect("mock timeout")
+            .expect("mock header");
+        assert_eq!(header.command, aeris_vmess::COMMAND_UDP);
+        assert_eq!(header.port, magic_port);
+        assert_eq!(header.address, Some(magic_addr));
+        drop(session);
+        mock.done_tx.send(()).expect("done signal");
+        mock.handle.await.expect("mock task");
+    }
+
+    #[tokio::test]
+    async fn connect_vmess_xudp_success_over_local_tls_mock() {
+        // Успех `connect_vmess_xudp` (команда 3 / Mux): заголовок без адреса
+        // (назначения едут в кадрах), порт 0.
+        let certified = self_signed();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut spec = dial_spec(json!({ "cipher": "aes-128-gcm", "udp": true, "xudp": true }));
+        spec.server = "localhost".to_owned();
+        spec.port = addr.port();
+        let cmd_key = aeris_vmess::kdf::cmd_key(&spec.uuid);
+        let mock = spawn_vmess_mock(
+            listener,
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_config(&certified))),
+            cmd_key,
+        );
+
+        let transport = Transport::new(Settings::default()).expect("transport");
+        let session = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_vmess_xudp(
+                &spec,
+                &transport,
+                trust_only(&certified.cert),
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+            ),
+        )
+        .await
+        .expect("connect timeout")
+        .expect("connect vmess xudp");
+        let header = tokio::time::timeout(Duration::from_secs(10), mock.header_rx)
+            .await
+            .expect("mock timeout")
+            .expect("mock header");
+        assert_eq!(header.command, aeris_vmess::COMMAND_MUX);
+        assert_eq!(header.port, 0);
+        assert!(header.address.is_none(), "mux header carries no address");
+        drop(session);
+        mock.done_tx.send(()).expect("done signal");
+        mock.handle.await.expect("mock task");
     }
 }

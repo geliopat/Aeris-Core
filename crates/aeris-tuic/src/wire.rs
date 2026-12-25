@@ -833,4 +833,209 @@ mod tests {
         let edge = vec![0u8; u16::MAX as usize];
         assert!(encode_packet(1, 1, 1, 0, &Address::none(), &edge, &mut buf).is_ok());
     }
+
+    #[test]
+    fn unknown_address_tag_is_fail_closed() {
+        // Тег 0x03 не определён SPEC (перечислены 0x00/0x01/0x02/0xff).
+        let e = parse_address(&[0x03, 0, 0, 0, 0, 0, 0]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidFrame);
+        assert_eq!(e.detail(), "unknown address tag");
+        // Диагностика пира (не секрет) — в context.
+        assert_eq!(e.context().unwrap(), "0x03");
+        // Пустой ввод — тег отсутствует.
+        let e = parse_address(&[]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Truncated);
+        assert_eq!(e.detail(), "address tag missing");
+    }
+
+    #[test]
+    fn address_port_accessor() {
+        assert_eq!(
+            Address::domain("example.com", 8443).unwrap().port(),
+            Some(8443)
+        );
+        assert_eq!(Address::ipv4([192, 0, 2, 1], 443).port(), Some(443));
+        assert_eq!(
+            Address::ipv6(
+                [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                53
+            )
+            .port(),
+            Some(53)
+        );
+        // None-адрес (не первый фрагмент) порта не имеет.
+        assert_eq!(Address::none().port(), None);
+    }
+
+    #[test]
+    fn encoded_len_guards_directly_constructed_domain() {
+        // Конструктор `domain` отсекает >255; прямая конструкция variant'ом —
+        // защита `encoded_len` (fail-closed вместо усечения префикса длины).
+        let oversized = Address::Domain {
+            name: vec![b'x'; u8::MAX as usize + 1],
+            port: 80,
+        };
+        let e = oversized.encoded_len().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidAddress);
+        assert_eq!(e.detail(), "domain name longer than 255 bytes");
+        // Ровно 255 — валидно: 1 тег + 1 длина + 255 имя + 2 порт.
+        let max_name = Address::Domain {
+            name: vec![b'x'; u8::MAX as usize],
+            port: 80,
+        };
+        assert_eq!(max_name.encoded_len().unwrap(), 1 + 1 + 255 + 2);
+        // Длины остальных тегов.
+        assert_eq!(Address::none().encoded_len().unwrap(), 1);
+        assert_eq!(Address::ipv4([0; 4], 1).encoded_len().unwrap(), 7);
+        assert_eq!(Address::ipv6([0; 16], 1).encoded_len().unwrap(), 1 + 16 + 2);
+    }
+
+    #[test]
+    fn encode_into_undersized_buffer_is_refused() {
+        // IPv4-адресу нужно 7 байт; буфер меньше — fail-closed.
+        let addr = Address::ipv4([192, 0, 2, 1], 443);
+        let e = addr.encode(&mut [0u8; 6]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidFrame);
+        assert_eq!(e.detail(), "address buffer too small");
+        // Ровно в размер — ок (граница).
+        let mut exact = [0u8; 7];
+        assert_eq!(addr.encode(&mut exact).unwrap(), 7);
+        // None-адрес: 1 байт.
+        let mut one = [0u8; 1];
+        assert_eq!(Address::none().encode(&mut one).unwrap(), 1);
+        assert_eq!(one[0], 0xff);
+    }
+
+    #[test]
+    fn to_display_renders_all_tags() {
+        assert_eq!(Address::none().to_display(), "<none>");
+        assert_eq!(
+            Address::ipv4([192, 0, 2, 1], 443).to_display(),
+            "192.0.2.1:443"
+        );
+        assert_eq!(
+            Address::ipv6(
+                [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                53
+            )
+            .to_display(),
+            "[2001:db8::1]:53"
+        );
+        assert_eq!(
+            Address::domain("example.com", 8443).unwrap().to_display(),
+            "example.com:8443"
+        );
+        // Не-UTF8 имя (прямая конструкция variant'ом) — lossy, без паники.
+        let invalid_utf8 = Address::Domain {
+            name: vec![0xff, 0xfe],
+            port: 80,
+        };
+        assert!(invalid_utf8.to_display().ends_with(":80"));
+    }
+
+    #[test]
+    fn parse_address_truncated_fields() {
+        // IPv4: тег есть, октеты обрезаны.
+        let e = parse_address(&[0x01, 192, 0, 2]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Truncated);
+        assert_eq!(e.detail(), "address field truncated");
+        // IPv4: октеты есть, порт обрезан.
+        assert!(parse_address(&[0x01, 192, 0, 2, 1, 0]).is_err());
+        // IPv6: тело обрезано.
+        assert!(parse_address(&[0x02, 0x20, 0x01]).is_err());
+        // Домен: длина заявлена, имя/порт обрезаны.
+        assert!(parse_address(&[0x00, 5, b'e', b'x']).is_err());
+        assert!(parse_address(&[0x00, 1, b'e', 0]).is_err());
+    }
+
+    #[test]
+    fn parse_packet_rejects_wrong_tag_and_short_body() {
+        // Заголовок валиден, но тег не Packet (Heartbeat).
+        let e = parse_packet(&HEARTBEAT_FRAME).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidFrame);
+        assert_eq!(e.detail(), "expected Packet command");
+        // Packet-кадр с обрезанными фикс-полями (< 8 байт тела).
+        let e = parse_packet(&[VERSION, 0x02, 0x00, 0x01]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Truncated);
+        assert_eq!(e.detail(), "packet fixed fields truncated");
+        // Packet-кадр с валидным заголовком, но тег Auth.
+        let mut auth = Vec::new();
+        encode_auth(&[0x11; 16], &[0x22; 32], &mut auth).unwrap();
+        assert_eq!(
+            parse_packet(&auth).unwrap_err().detail(),
+            "expected Packet command"
+        );
+    }
+
+    #[test]
+    fn parse_auth_rejects_wrong_tag_and_short_body() {
+        // CONNECT-кадр вместо AUTH.
+        let mut connect = Vec::new();
+        encode_connect(&Address::ipv4([192, 0, 2, 1], 443), &mut connect).unwrap();
+        let e = parse_auth(&connect).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidFrame);
+        assert_eq!(e.detail(), "expected Authenticate command");
+        // AUTH-кадр с обрезанным телом (< 48 байт).
+        let e = parse_auth(&[VERSION, 0x00, 0x11, 0x22]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Truncated);
+        assert_eq!(e.detail(), "auth body truncated");
+    }
+
+    #[test]
+    fn parse_dissociate_rejects_wrong_tag_and_short_body() {
+        // PACKET-кадр вместо DISSOCIATE.
+        let mut pkt = Vec::new();
+        encode_packet(1, 2, 1, 0, &Address::none(), &[], &mut pkt).unwrap();
+        let e = parse_dissociate(&pkt).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidFrame);
+        assert_eq!(e.detail(), "expected Dissociate command");
+        // DISSOCIATE с одним байтом ASSOC_ID.
+        let e = parse_dissociate(&[VERSION, 0x03, 0xab]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Truncated);
+        assert_eq!(e.detail(), "dissociate assoc id truncated");
+    }
+
+    #[test]
+    fn parse_heartbeat_rejects_wrong_tag() {
+        // PACKET-кадр вместо HEARTBEAT.
+        let mut pkt = Vec::new();
+        encode_packet(1, 2, 1, 0, &Address::none(), &[], &mut pkt).unwrap();
+        let e = parse_heartbeat(&pkt).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidFrame);
+        assert_eq!(e.detail(), "expected Heartbeat command");
+    }
+
+    #[test]
+    fn host_port_edge_cases() {
+        // Невалидный IPv6-литерал в скобках.
+        assert_eq!(
+            parse_host_port("[not-an-ip]:80").unwrap_err().kind(),
+            ErrorKind::InvalidAddress
+        );
+        // Пустые скобки.
+        assert!(parse_host_port("[]:80").is_err());
+        // Пустой хост (":80") — домен пуст → ошибка.
+        assert!(parse_host_port(":80").is_err());
+        // Порт вне u16 (отрицательный/большой) — ошибка парсинга.
+        assert!(parse_host_port("example.com:-1").is_err());
+        // IPv4-допустимая граница порта.
+        assert_eq!(
+            parse_host_port("192.0.2.1:65535").unwrap(),
+            Address::ipv4([192, 0, 2, 1], 65535)
+        );
+    }
+
+    #[test]
+    fn uuid_hyphen_positions_are_strict() {
+        // Каноничная форма, но дефис на позиции 13 заменён символом.
+        let broken = "3a738e45-6ca6a4a4e-a9ff-552e7be34be1";
+        assert_eq!(broken.len(), 36);
+        let e = parse_uuid(broken).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidAddress);
+        assert_eq!(e.detail(), "uuid hyphen position");
+        // Дефис на позиции 23 заменён.
+        let broken2 = "3a738e45-6ca6-4a4e-a9ff552e-7be34be1";
+        assert_eq!(broken2.len(), 36);
+        assert!(parse_uuid(broken2).is_err());
+    }
 }

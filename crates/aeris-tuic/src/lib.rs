@@ -50,6 +50,9 @@
 
 mod errmap;
 
+#[cfg(test)]
+mod harness;
+
 pub mod auth;
 pub mod config;
 pub mod connect;
@@ -87,5 +90,23 @@ pub struct OsRng;
 impl Rng for OsRng {
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<()> {
         aws_lc_rs::rand::fill(buf).map_err(|_| Error::new(ErrorKind::CsprngFailure, "os rng"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_rng_fills_with_distinct_randomness() {
+        let mut rng = OsRng;
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        rng.fill_random(&mut a).expect("os rng fill");
+        rng.fill_random(&mut b).expect("os rng fill");
+        // Два независимых заполнения CSPRNG не совпадают (вероятность
+        // коллизии 32 байт ≈ 2^-256; детерминированного источника у OS-RNG
+        // нет по построению — проверяем сам факт заполнения и различимость).
+        assert_ne!(a, b);
     }
 }

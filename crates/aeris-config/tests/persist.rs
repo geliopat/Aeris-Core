@@ -310,3 +310,119 @@ fn diagnostics_do_not_echo_profile_content_or_ids() {
         assert!(!message.contains("secret"), "diagnostic leaked content");
     }
 }
+
+// ---------------------------------------------------------------------------
+// D-54 batch 2: per-line gap closure (storage boundary)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn history_directory_ignores_foreign_file_names() {
+    // history_index accepts only NNNNNN.yaml; foreign entries are skipped
+    // by index discovery, trimming and counting alike (and survive).
+    let (_root, store) = open_store("junk-history");
+    store.save("p", b"version: 1\n").expect("save 1");
+    store.save("p", b"version: 2\n").expect("save 2");
+    let history = store.root().join("p").join("history");
+    let junk = [
+        "junk.txt",
+        "abc.yaml",
+        "toolongname.yaml",
+        "00001.yaml",
+        "1234567.yaml",
+    ];
+    for name in junk {
+        fs::write(history.join(name), b"x").expect("write junk");
+    }
+    // Counting sees only the valid archive.
+    assert_eq!(store.history_len("p").expect("history"), 1);
+    // The next save indexes past the junk (000001 exists -> 000002).
+    store.save("p", b"version: 3\n").expect("save 3");
+    assert_eq!(store.history_len("p").expect("history"), 2);
+    assert!(history.join("000002.yaml").is_file());
+    for name in junk {
+        assert!(history.join(name).is_file(), "junk {name} must survive");
+    }
+}
+
+#[test]
+fn load_fails_closed_when_current_is_a_directory() {
+    // A directory where current.yaml must be: the read error is not
+    // NotFound, so the store fails closed with Storage (no fallback).
+    let (_root, store) = open_store("dir-current");
+    fs::create_dir_all(store.root().join("p").join("current.yaml")).expect("dir as current");
+    assert_eq!(store.load("p"), Err(PersistError::Storage));
+    // last-good is simply absent.
+    assert_eq!(store.load_last_good("p"), Err(PersistError::NotFound));
+}
+
+#[test]
+fn history_len_fails_closed_when_history_is_a_file() {
+    // history is a regular file: read_dir fails with a non-NotFound
+    // error, so history_len fails closed with Storage.
+    let (_root, store) = open_store("history-file");
+    let profile = store.root().join("p");
+    fs::create_dir_all(&profile).expect("profile dir");
+    fs::write(profile.join("history"), b"not a directory").expect("history as file");
+    assert_eq!(store.history_len("p"), Err(PersistError::Storage));
+}
+
+#[test]
+fn rollback_skips_archiving_when_current_is_absent() {
+    // rollback_to_last_good with last-good present but current absent:
+    // the archive step is skipped and the snapshot restores directly.
+    let (_root, store) = open_store("rollback-no-current");
+    store.save("p", b"version: 1\n").expect("save");
+    store.confirm_last_good("p").expect("confirm");
+    fs::remove_file(store.root().join("p").join("current.yaml")).expect("remove current");
+    store
+        .rollback_to_last_good("p")
+        .expect("rollback without current");
+    assert_eq!(store.load("p").expect("load"), b"version: 1\n");
+    // No archive was created.
+    assert_eq!(store.history_len("p").expect("history"), 0);
+}
+
+#[test]
+fn list_skips_loose_files_under_the_root() {
+    // A regular file directly under the root is not a profile directory.
+    let (_root, store) = open_store("loose-root-file");
+    store.save("p", b"x").expect("save");
+    fs::write(store.root().join("loose.txt"), b"not a profile").expect("loose file");
+    assert_eq!(store.list().expect("list"), vec!["p"]);
+}
+
+#[test]
+fn open_default_requires_a_usable_localappdata() {
+    // open_default reads LOCALAPPDATA (no fallback location): missing or
+    // empty fails closed; a usable base creates <base>/Aeris/profiles.
+    //
+    // SAFETY (test-only): environment manipulation is process-global. No
+    // other test in this binary reads LOCALAPPDATA, and std::env::temp_dir
+    // consults TMP/TEMP via GetTempPathW, not LOCALAPPDATA. The variable
+    // is restored before any assertion runs.
+    let saved = std::env::var_os("LOCALAPPDATA");
+    unsafe { std::env::remove_var("LOCALAPPDATA") };
+    let missing = ProfileDir::open_default();
+    unsafe { std::env::set_var("LOCALAPPDATA", "") };
+    let empty = ProfileDir::open_default();
+    let base = TempRoot::new("open-default");
+    unsafe { std::env::set_var("LOCALAPPDATA", base.path()) };
+    let opened = ProfileDir::open_default();
+    match saved {
+        Some(value) => unsafe { std::env::set_var("LOCALAPPDATA", value) },
+        None => unsafe { std::env::remove_var("LOCALAPPDATA") },
+    }
+    assert!(
+        matches!(missing, Err(PersistError::Storage)),
+        "missing LOCALAPPDATA fails closed"
+    );
+    assert!(
+        matches!(empty, Err(PersistError::Storage)),
+        "empty LOCALAPPDATA fails closed"
+    );
+    let store = opened.expect("usable base opens");
+    assert_eq!(
+        store.root(),
+        base.path().join("Aeris").join("profiles").as_path()
+    );
+}

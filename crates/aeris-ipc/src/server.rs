@@ -294,6 +294,10 @@ impl Session {
             while let Some(message) = queue.pop() {
                 let frame = match codec::encode_frame(&message) {
                     Ok(frame) => frame,
+                    // Encode fails only when a message exceeds the frame size
+                    // bound; no skeleton producer emits such a payload, so this
+                    // is a fail-closed guard — tear the session down rather than
+                    // drop the frame silently.
                     Err(_) => break,
                 };
                 if pipe.write_frame(&frame).is_err() {
@@ -465,6 +469,11 @@ impl Session {
             );
             return;
         }
+        // Defense in depth: `required_capability` returns None only for a
+        // method outside the contract table, which the allowlist check above
+        // already rejects. The table coverage is pinned by the contract test
+        // `required_capability_covers_every_known_method`, so this arm is
+        // unreachable by construction — kept as a fail-closed guard.
         let Some(required) = required_capability(method) else {
             self.push_result_err(
                 correlation_id,

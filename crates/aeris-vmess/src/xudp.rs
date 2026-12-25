@@ -276,6 +276,8 @@ mod tests {
                 assert_eq!(port, 53);
                 assert_eq!(addr, src);
             }
+            // J (D-54 б3 с2): defensive panic arm of the test itself —
+            // the fixture frame above always decodes to a datagram.
             other => panic!("unexpected event: {other:?}"),
         }
     }
@@ -331,6 +333,123 @@ mod tests {
     #[test]
     fn truncated_frame_reports_truncated() {
         let frame = [0u8; 4];
+        assert_eq!(
+            decode_server_frame(&frame, 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+    }
+
+    /// Build a minimal 6-byte frame header (len, sid, status, option).
+    fn frame_header(length: u16, status: u8, option: u8) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&length.to_be_bytes());
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        frame.push(status);
+        frame.push(option);
+        frame
+    }
+
+    #[test]
+    fn decode_status_new_is_protocol_error() {
+        // The server never sends StatusNew on an established session.
+        let frame = frame_header(4, STATUS_NEW, OPTION_DATA);
+        assert_eq!(
+            decode_server_frame(&frame, 0).unwrap_err().kind(),
+            ErrorKind::BadFrame
+        );
+    }
+
+    #[test]
+    fn decode_unknown_status_is_bad_frame() {
+        let frame = frame_header(4, 9, 0);
+        assert_eq!(
+            decode_server_frame(&frame, 0).unwrap_err().kind(),
+            ErrorKind::BadFrame
+        );
+    }
+
+    #[test]
+    fn decode_keep_alive_frame_is_skipped() {
+        // KeepAlive with the data bit clear: skip, keep parsing.
+        let frame = frame_header(4, STATUS_KEEP_ALIVE, 0);
+        let (consumed, event) = decode_server_frame(&frame, 0).unwrap();
+        assert_eq!(consumed, 6);
+        assert!(matches!(event, FrameEvent::Skipped));
+    }
+
+    #[test]
+    fn decode_dataless_frames_are_skipped() {
+        // StatusKeep with length == 4 (no address) and the data bit clear.
+        // The reference still requires the payload-len field to be present
+        // even when no payload follows.
+        let mut frame = frame_header(4, STATUS_KEEP, 0);
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        let (consumed, event) = decode_server_frame(&frame, 0).unwrap();
+        assert_eq!(consumed, 6);
+        assert!(matches!(event, FrameEvent::Skipped));
+
+        // length == 4 but the payload-len field is missing.
+        let frame = frame_header(4, STATUS_KEEP, OPTION_DATA);
+        assert_eq!(
+            decode_server_frame(&frame, 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+    }
+
+    #[test]
+    fn decode_keep_frame_length_and_body_truncation() {
+        // length < 4 → BadFrame (cannot even hold the frame overhead).
+        let frame = frame_header(3, STATUS_KEEP, OPTION_DATA);
+        assert_eq!(
+            decode_server_frame(&frame, 0).unwrap_err().kind(),
+            ErrorKind::BadFrame
+        );
+
+        // Addressed frame (length > 4) whose body is cut short.
+        let mut frame = frame_header(10, STATUS_KEEP, OPTION_DATA);
+        frame.resize(10, 0); // needs 6 + (10 - 2) = 14 bytes
+        assert_eq!(
+            decode_server_frame(&frame, 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+    }
+
+    #[test]
+    fn decode_addressed_frame_payload_len_field_missing() {
+        // The length field under-declares: the address parses, but the
+        // payload-len field is absent (fail-closed, not a misparse).
+        let src = Address::V4([1, 2, 3, 4]);
+        let mut addrport = Vec::new();
+        address::write_addrport(&mut addrport, 53, &src);
+        let mut frame = frame_header(5, STATUS_KEEP, OPTION_DATA);
+        frame.push(NETWORK_UDP);
+        frame.extend_from_slice(&addrport);
+        // 6 + 1 + addrport.len() bytes total; no payload-len field.
+        assert_eq!(
+            decode_server_frame(&frame, 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+    }
+
+    #[test]
+    fn decode_payload_field_truncation() {
+        // Data bit set but the payload-len field itself is absent
+        // (keep-alive-style frame carrying the data option).
+        let frame = frame_header(4, STATUS_KEEP_ALIVE, OPTION_DATA);
+        assert_eq!(
+            decode_server_frame(&frame, 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+
+        // Fully addressed datagram frame whose payload is cut short.
+        let src = Address::V4([1, 2, 3, 4]);
+        let mut addrport = Vec::new();
+        address::write_addrport(&mut addrport, 53, &src);
+        let mut frame = frame_header((5 + addrport.len()) as u16, STATUS_KEEP, OPTION_DATA);
+        frame.push(NETWORK_UDP);
+        frame.extend_from_slice(&addrport);
+        frame.extend_from_slice(&8u16.to_be_bytes()); // payload-len = 8
+        frame.extend_from_slice(&[0xAAu8; 3]); // only 3 of 8 bytes
         assert_eq!(
             decode_server_frame(&frame, 0).unwrap_err().kind(),
             ErrorKind::Truncated

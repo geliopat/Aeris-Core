@@ -910,4 +910,168 @@ mod tests {
         // exporter; never logged).
         assert_eq!(opts.password, "test-password");
     }
+
+    // --- D-54 б4: ветки гейтов/дефолтов опций + путь resolve connect_tuic ---
+
+    /// TLS-конфиг с пустым хранилищем доверия: в этих тестах хендшейк не
+    /// выполняется (отказ до QUIC-I/O) — важен только тип.
+    fn empty_trust_tls() -> Arc<ClientConfig> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("provider versions")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        )
+    }
+
+    #[test]
+    fn connect_options_fallbacks_and_defaults() {
+        // Минимальный спек: нет sni → SNI-фолбэк = server (ветка замыкания);
+        // heartbeat = Mihomo-дефолт 10s (перекрывает crate-дефолт 3s);
+        // alpn отсутствует → crate-дефолт ["h3"] (with_alpn не вызывается).
+        let spec = TuicNodeSpec::from_proxy_json(&tuic_json(json!({})), target()).expect("ok");
+        let opts = spec.connect_options().expect("options");
+        assert_eq!(opts.server_name, "node.example");
+        assert_eq!(opts.udp_relay_mode, UdpRelayMode::Native);
+        assert_eq!(opts.heartbeat_interval, Duration::from_secs(10));
+        assert_eq!(opts.alpn, vec!["h3".to_owned()]);
+    }
+
+    #[test]
+    fn connect_options_empty_password_fails_closed() {
+        // Прямая конструкция в обход парсера (парсер пустой пароль отсекает):
+        // crate `ConnectOptions::new` валидирует при конструировании →
+        // ConnectError::Tuic из connect_options (до любых адресов/I/O).
+        let mut spec = TuicNodeSpec::from_proxy_json(&tuic_json(json!({})), target()).expect("ok");
+        spec.password = String::new();
+        let err = spec.connect_options().unwrap_err();
+        assert!(
+            matches!(err, ConnectError::Tuic(ref e) if e.kind() == ErrorKind::InvalidConfig),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn gate_type_error_arms() {
+        // nonzero_int_gate: float (as_i64 → None) и не-число.
+        for field in [
+            "max-open-streams",
+            "recv-window",
+            "max-udp-relay-packet-size",
+        ] {
+            let err = TuicNodeSpec::from_proxy_json(&tuic_json(json!({ field: 1.5 })), target())
+                .unwrap_err();
+            assert!(
+                matches!(err, ConnectError::InvalidField(_)),
+                "{field} float"
+            );
+            let err = TuicNodeSpec::from_proxy_json(&tuic_json(json!({ field: "x" })), target())
+                .unwrap_err();
+            assert!(matches!(err, ConnectError::InvalidField(_)), "{field} str");
+        }
+        // Отрицательное целое ≠ 0 →feature-запрос (true) → Unsupported.
+        let err = TuicNodeSpec::from_proxy_json(&tuic_json(json!({ "recv-window": -5 })), target())
+            .unwrap_err();
+        assert!(matches!(err, ConnectError::Unsupported(_)));
+        // nonempty_str_gate: не-строка.
+        let err = TuicNodeSpec::from_proxy_json(
+            &tuic_json(json!({ "congestion-controller": 5 })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("proxies[].congestion-controller")
+        ));
+        // heartbeat: float и не-число.
+        for bad in [
+            json!({ "heartbeat-interval": 1.5 }),
+            json!({ "heartbeat-interval": "x" }),
+        ] {
+            let err = TuicNodeSpec::from_proxy_json(&tuic_json(bad.clone()), target()).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConnectError::InvalidField("proxies[].heartbeat-interval")
+                ),
+                "{bad}"
+            );
+        }
+        // token: null — инертный; не-строка не-null → InvalidField.
+        TuicNodeSpec::from_proxy_json(&tuic_json(json!({ "token": null })), target())
+            .expect("null token inert");
+        let err =
+            TuicNodeSpec::from_proxy_json(&tuic_json(json!({ "token": 5 })), target()).unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField("proxies[].token")));
+    }
+
+    #[tokio::test]
+    async fn connect_tuic_resolve_failure_fails_closed() {
+        let mut spec = TuicNodeSpec::from_proxy_json(&tuic_json(json!({})), target()).expect("ok");
+        spec.server = "inv@lid host".to_owned();
+        let err = connect_tuic(&spec, empty_trust_tls())
+            .await
+            .expect_err("resolve fails");
+        assert!(matches!(err, ConnectError::Resolve(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn connect_tuic_invalid_options_propagate_before_io() {
+        // Прямая конструкция в обход парсера (парсер пустой пароль отсекает):
+        // `connect_options()?` в connect_tuic — Err ДО resolve/адресов/I/O
+        // (детерминированно, без единого пакета).
+        let mut spec = TuicNodeSpec::from_proxy_json(&tuic_json(json!({})), target()).expect("ok");
+        spec.password = String::new();
+        let err = connect_tuic(&spec, empty_trust_tls())
+            .await
+            .expect_err("invalid options fail fast");
+        assert!(
+            matches!(err, ConnectError::Tuic(ref e) if e.kind() == ErrorKind::InvalidConfig),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_tuic_io_error_exhausts_addresses() {
+        // Blackhole-адрес (сокет-ловушка держит порт: датаграммы поглощаются
+        // ОС, без ICMP) → таймаут QUIC-хендшейка (дефолт крейта 10s — срез
+        // таймаут не экспонирует) → ErrorKind::Io → ретрай-луп исчерпан →
+        // Err(last_err). Guard-таймаут теста: 25s.
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("sink bind");
+        let port = sink.local_addr().expect("sink addr").port();
+        let mut spec = TuicNodeSpec::from_proxy_json(&tuic_json(json!({})), target()).expect("ok");
+        spec.server = "127.0.0.1".to_owned();
+        spec.port = port;
+        let res = tokio::time::timeout(
+            Duration::from_secs(25),
+            connect_tuic(&spec, empty_trust_tls()),
+        )
+        .await
+        .expect("connect completes within guard");
+        let err = res.expect_err("blackhole fails");
+        assert!(
+            matches!(err, ConnectError::Tuic(ref e) if e.kind() == ErrorKind::Io),
+            "{err:?}"
+        );
+        // Ловушка держится до конца теста (датаграмма могла быть в полёте).
+        drop(sink);
+    }
+
+    #[tokio::test]
+    async fn connect_tuic_tcp_resolve_failure_propagates() {
+        // TCP-обёртка делегирует `connect_tuic` (отказ до QUIC-I/O): ошибка
+        // резолва проходит через `?`-ветку обёртки. (Успешный `dial_tcp`-путь
+        // требует ответившего сервера — стенд.)
+        let mut spec = TuicNodeSpec::from_proxy_json(&tuic_json(json!({})), target()).expect("ok");
+        spec.server = "inv@lid host".to_owned();
+        let res = connect_tuic_tcp(&spec, empty_trust_tls()).await;
+        // Ok-тип без Debug → `expect_err` неприменим; явный разбор.
+        let err = match res {
+            Err(e) => e,
+            Ok(_) => panic!("resolve fails"),
+        };
+        assert!(matches!(err, ConnectError::Resolve(_)), "{err:?}");
+    }
 }

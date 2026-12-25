@@ -134,14 +134,23 @@ pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClien
     let base = ClientConfig::new()
         .with_server_name(sni)
         .with_groups(REALITY_GROUPS)
+        // J (D-54 б3 с2): REALITY_GROUPS is a static list of four valid
+        // named groups; with_groups cannot fail on it.
         .map_err(|_| Error::Handshake)?
         .with_alpn(alpn)
+        // J (D-54 б3 с2): alpn is CHROMIUM_ALPN or a non-empty static
+        // registry-card list (the filter above drops empty ones); both are
+        // valid by construction, so with_alpn cannot fail.
         .map_err(|_| Error::Handshake)?;
     // The suite slice borrows from `config` (same lifetime as the SNI), so
     // it outlives the returned hello.
     let tls_config = match config.cipher_suite.as_ref().map(std::slice::from_ref) {
         Some(suites) => base
             .with_cipher_suites(suites)
+            // J (D-54 б3 с2): a single-suite slice is never empty or
+            // duplicate, and without the `tls12` feature every available
+            // `CipherSuite` variant is a TLS 1.3 suite — the config-time
+            // check cannot fail here.
             .map_err(|_| Error::Handshake)?,
         None => base,
     };
@@ -161,6 +170,9 @@ pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClien
     // 4. Extract client random from the handshake buffer.
     // Layout: [0]=type(1), [1..4]=length, [4..6]=version, [6..38]=random.
     if buffer.len() < 38 {
+        // J (D-54 б3 с2): a TLS 1.3 ClientHello carrying the hybrid
+        // X25519MLKEM768 key share alone exceeds 1200 bytes; `encode`
+        // cannot produce a buffer shorter than the 38-byte prefix.
         return Err(Error::Handshake);
     }
     let mut client_random = [0u8; 32];
@@ -184,6 +196,9 @@ pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClien
 
     // 8. Build AAD: handshake buffer with session ID slot zeroed.
     if buffer.len() < CLIENT_HELLO_SESSION_ID_OFFSET + CLIENT_HELLO_SESSION_ID_LEN {
+        // J (D-54 б3 с2): same bound as above — the encoded ClientHello is
+        // far longer than 71 bytes (hybrid key share), so the session-ID
+        // slot always fits; defensive only.
         return Err(Error::Handshake);
     }
     let mut aad = buffer.clone();
@@ -219,6 +234,9 @@ pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClien
     let mut record = vec![0u8; buffer.len() + 5];
     let rec_len = hello
         .encode_record(&mut record)
+        // J (D-54 б3 с2): `record` is sized `buffer.len() + 5`, exactly the
+        // room `encode_record` needs (5-byte TLS record header + payload);
+        // the failure branch is defensive only.
         .map_err(|_| Error::Handshake)?;
 
     Ok(RealityClientHello {
@@ -250,20 +268,72 @@ mod tests {
     use super::*;
     use crate::session::open_session_id;
 
+    /// A valid, non-low-order X25519 public key: the fixed interop scalar
+    /// ([0x5d; 32], same as `tests/xray_reality_server.rs`) run through
+    /// the same RFC 7748 scalar multiplication the client uses.
+    fn valid_server_public_key() -> [u8; 32] {
+        let sk = torajs_crypto::x25519::SecretKey::from_bytes([0x5du8; 32]);
+        *sk.public_key().as_bytes()
+    }
+
     #[test]
     fn build_reality_client_hello_compiles() {
         let config = RealityConfig {
-            public_key: [0x01u8; 32],
+            public_key: valid_server_public_key(),
             short_id: [0xAAu8; 8],
             server_name: "localhost".to_string(),
             fingerprint: None,
             max_time_diff_secs: 60,
             cipher_suite: None,
         };
+        // With a genuine curve point the build must succeed end to end:
+        // sealed session-ID slot present, record framing consistent.
+        let ch = build_reality_client_hello(&config).expect("build with valid key");
+        assert!(ch.buffer.len() >= 71);
+        assert_ne!(&ch.buffer[39..71], &[0u8; 32], "session ID slot sealed");
+        assert_eq!(ch.record[0], 0x16, "TLS handshake record type");
+        assert_eq!(ch.rec_len, ch.buffer.len() + 5, "record = header + buffer");
+    }
+
+    /// An invalid (all-zero, low-order) X25519 public key must fail the
+    /// second ECDH closed with [`Error::Handshake`] — never a panic, never
+    /// a zeroed auth key.
+    #[test]
+    fn build_reality_client_hello_invalid_key_fails() {
+        let config = RealityConfig {
+            public_key: [0x00u8; 32],
+            short_id: [0xAAu8; 8],
+            server_name: "localhost".to_string(),
+            fingerprint: None,
+            max_time_diff_secs: 60,
+            cipher_suite: None,
+        };
+        // `matches!` instead of `expect_err`: the Ok type does not
+        // implement Debug, and a match panic-arm would be an uncovered
+        // line (coverage artifact).
         let result = build_reality_client_hello(&config);
-        if let Ok(ch) = result {
-            assert!(ch.buffer.len() >= 71);
-        }
+        assert!(
+            matches!(result, Err(Error::Handshake)),
+            "invalid public key must fail closed with Handshake"
+        );
+    }
+
+    /// A pinned cipher suite takes the `Some` arm of the suite selection:
+    /// the build succeeds and the record framing stays consistent.
+    #[test]
+    fn build_with_pinned_cipher_suite() {
+        let config = RealityConfig {
+            public_key: valid_server_public_key(),
+            short_id: [0xA5u8; 8],
+            server_name: "example.test".to_string(),
+            fingerprint: None,
+            max_time_diff_secs: 60,
+            cipher_suite: Some(torajs_tls::CipherSuite::Aes128GcmSha256),
+        };
+        let ch = build_reality_client_hello(&config).expect("pinned suite build");
+        assert!(ch.buffer.len() >= 71);
+        assert_eq!(ch.record[0], 0x16);
+        assert_eq!(ch.rec_len, ch.buffer.len() + 5);
     }
 
     /// Round-trip proof: the sealed session ID written into the `ClientHello`

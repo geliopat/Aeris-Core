@@ -304,6 +304,9 @@ fn get_update_time(layout: &PathLayout) -> Result<SystemTime, GeoError> {
         if let Ok(meta) = std::fs::metadata(&path) {
             // Parity: os.Stat success → ModTime (Rust reports the mtime
             // separately; a metadata read failure falls through).
+            // Defensive arm (J-class, D-54): `metadata()` already
+            // succeeded, so `modified()` fails only on platforms without
+            // mtime support — unreachable on the supported Windows targets.
             if let Ok(mtime) = meta.modified() {
                 return Ok(mtime);
             }
@@ -971,6 +974,145 @@ mod tests {
             updater.spawn_scheduler(),
             Err(GeoError::InvalidInterval)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // D-54 deep coverage: enabled-set branches, encoder edge vectors,
+    // task early exit, periodic loop under paused time.
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn update_databases_all_disabled_noop() {
+        // Every enable flag off → nothing fetched, home stays empty.
+        let dir = temp_home("all-disabled");
+        let layout = layout_in(&dir);
+        let updater = GeoUpdater::new(GeoSettings::default(), layout, HttpWiring::defaults());
+        updater.update_databases().await.unwrap();
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(entries.is_empty(), "no geo file may be created");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_databases_asn_and_geosite_enabled() {
+        let dir = temp_home("asn-geosite");
+        let layout = layout_in(&dir);
+        let mmdb = build_minimal_mmdb();
+        let geosite = build_minimal_geosite();
+        let (asn_url, _r1, s1) = spawn_server(vec![Scripted::ok(&mmdb)]).await;
+        let (geosite_url, _r2, s2) = spawn_server(vec![Scripted::ok(&geosite)]).await;
+        let settings = GeoSettings {
+            asn_enable: true,
+            asn_url,
+            geo_site_enable: true,
+            geo_site_url: geosite_url,
+            ..Default::default()
+        };
+        let updater = GeoUpdater::new(settings, layout.clone(), HttpWiring::defaults());
+        updater.update_databases().await.unwrap();
+        assert_eq!(std::fs::read(layout.asn()).unwrap(), mmdb);
+        assert_eq!(std::fs::read(layout.geo_site()).unwrap(), geosite);
+        s1.abort();
+        s2.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoder_edge_vectors() {
+        // enc_string: len >= 29 switches to the two-byte type-size form.
+        let long = "a".repeat(30);
+        let enc = enc_string(&long);
+        assert_eq!(enc[0], 0x40 | 29);
+        assert_eq!(enc[1], 1); // 30 - 29
+        assert_eq!(&enc[2..], long.as_bytes());
+        // Short form stays single-byte (fixture shapes rely on it).
+        let short = enc_string("US");
+        assert_eq!(short[0], 0x40 | 2);
+        // enc_uint32/enc_uint64: zero takes the zero-width form.
+        assert_eq!(enc_uint32(0), vec![0xC0]);
+        assert_eq!(enc_uint64(0), vec![0, 2]);
+        // Non-zero widths: type marker + minimal big-endian payload.
+        assert_eq!(enc_uint32(255), vec![0xC1, 255]);
+        assert_eq!(enc_uint32(256), vec![0xC2, 1, 0]);
+        let enc = enc_uint64(1_700_000_000);
+        assert_eq!(enc[0], 4); // width byte
+        assert_eq!(enc[1], 2); // fixed type marker
+        assert_eq!(&enc[2..], &1_700_000_000u64.to_be_bytes()[4..]);
+        // put_varint: single-byte for < 128, multi-byte LEB128 beyond.
+        let mut out = Vec::new();
+        put_varint(&mut out, 0);
+        assert_eq!(out, vec![0]);
+        let mut out = Vec::new();
+        put_varint(&mut out, 300);
+        assert_eq!(out, vec![0xAC, 0x02]);
+    }
+
+    #[tokio::test]
+    async fn spawn_scheduler_task_exits_without_geo_files() {
+        let dir = temp_home("sched-noexit");
+        let layout = layout_in(&dir);
+        let updater = Arc::new(GeoUpdater::new(
+            GeoSettings::default(),
+            layout,
+            HttpWiring::defaults(),
+        ));
+        // Interval valid (24 h) but NO geo files exist → the task's
+        // immediate phase errors (NoGeoFiles) → early return, no loop.
+        let handle = updater.spawn_scheduler().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("task must exit without geo files")
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_loop_ticks_on_interval_phase() {
+        let dir = temp_home("sched-periodic");
+        let layout = layout_in(&dir);
+        let geoip = build_minimal_geoip();
+        let (url, recorded, server) =
+            spawn_server(vec![Scripted::ok(&geoip), Scripted::ok(&geoip)]).await;
+        // Seed a placeholder: mtime ≈ now → the immediate phase is FRESH
+        // (no update there); the periodic loop owns the ticks.
+        std::fs::write(layout.geo_ip(), b"placeholder").unwrap();
+        let settings = GeoSettings {
+            geo_ip_enable: true,
+            geodata_mode: true, // → update_geoip
+            geo_ip_url: url,
+            update_interval_hours: 1,
+            ..Default::default()
+        };
+        let updater = Arc::new(GeoUpdater::new(
+            settings,
+            layout.clone(),
+            HttpWiring::defaults(),
+        ));
+        let handle = updater.spawn_scheduler().unwrap();
+        // 2.5 h of virtual time → ticks anchored at +1 h and +2 h.
+        tokio::time::sleep(Duration::from_secs(2 * 3600 + 1800)).await;
+        // The ticks hit a REAL localhost socket: their responses complete
+        // in real time, so poll (virtual-time slices) until both hits are
+        // recorded instead of asserting at the wake instant. The script
+        // holds exactly two entries — a third connection is never
+        // recorded (the server stops accepting), so the count is capped.
+        // The sleep line below runs only when a response lags the virtual
+        // wake (timing-dependent scaffolding, D-54 J-class).
+        let mut hits = 0;
+        for _ in 0..200 {
+            hits = recorded.lock().unwrap().len();
+            if hits >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(hits, 2, "both interval ticks must hit the server");
+        // Tick 1 replaced the placeholder; tick 2 read the unchanged file
+        // (hash-equal skip) — the file content is the served payload.
+        assert_eq!(std::fs::read(layout.geo_ip()).unwrap(), geoip);
+        handle.abort();
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

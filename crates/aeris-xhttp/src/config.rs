@@ -754,4 +754,372 @@ mod tests {
         assert_eq!(s.effective_mode(true, false).unwrap(), Mode::StreamOne);
         assert_eq!(s.effective_mode(true, true).unwrap(), Mode::StreamUp);
     }
+
+    #[test]
+    fn mode_spec_accepts_every_reference_spelling() {
+        // Every accepted spelling round-trips through mode_spec(); explicit
+        // modes are not rewritten by validation.
+        for mode in ["", "auto", "packet-up", "stream-up", "stream-one"] {
+            let s = XHttpSettings::try_new(&XHttpOptions {
+                mode: mode.into(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(s.mode_spec(), mode);
+        }
+    }
+
+    #[test]
+    fn malformed_range_fields_fail_closed() {
+        // Every range-parsed field rejects garbage with InvalidRange.
+        for field in [
+            "x-padding-bytes",
+            "uplink-chunk-size",
+            "sc-max-each-post-bytes",
+        ] {
+            let opts = XHttpOptions {
+                x_padding_bytes: if field == "x-padding-bytes" {
+                    "abc".into()
+                } else {
+                    Default::default()
+                },
+                uplink_chunk_size: if field == "uplink-chunk-size" {
+                    "1-2-3".into()
+                } else {
+                    Default::default()
+                },
+                sc_max_each_post_bytes: if field == "sc-max-each-post-bytes" {
+                    "-1".into()
+                } else {
+                    Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(
+                XHttpSettings::try_new(&opts).is_err(),
+                "field {field} must reject garbage"
+            );
+        }
+        // x-padding-bytes "0-100": upper bound positive, lower zero → rejected.
+        assert_eq!(
+            XHttpSettings::try_new(&XHttpOptions {
+                x_padding_bytes: "0-100".into(),
+                ..Default::default()
+            })
+            .unwrap_err(),
+            Error::RangeMustBePositive {
+                field: "x-padding-bytes"
+            }
+        );
+        // sc-max-each-post-bytes "1000-0": inverted ranges are caught by
+        // Range::parse first (InvalidRange), before the positivity check.
+        assert_eq!(
+            XHttpSettings::try_new(&XHttpOptions {
+                sc_max_each_post_bytes: "1000-0".into(),
+                ..Default::default()
+            })
+            .unwrap_err(),
+            Error::InvalidRange {
+                field: "sc-max-each-post-bytes"
+            }
+        );
+        // "0-0" passes the parse (not inverted) and fails positivity.
+        assert_eq!(
+            XHttpSettings::try_new(&XHttpOptions {
+                sc_max_each_post_bytes: "0-0".into(),
+                ..Default::default()
+            })
+            .unwrap_err(),
+            Error::RangeMustBePositive {
+                field: "sc-max-each-post-bytes"
+            }
+        );
+        // sc-min-posts-interval-ms garbage fails too.
+        assert!(
+            XHttpSettings::try_new(&XHttpOptions {
+                sc_min_posts_interval_ms: "1x2".into(),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn x_padding_key_header_defaults_and_overrides() {
+        // Defaults (reference normalization).
+        let s = XHttpSettings::try_new(&XHttpOptions::default()).unwrap();
+        assert_eq!(s.x_padding_key(), "x_padding");
+        assert_eq!(s.x_padding_header(), "X-Padding");
+        assert!(!s.x_padding_obfs_mode());
+        // Explicit values win.
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            x_padding_key: "tok".into(),
+            x_padding_header: "X-Tok".into(),
+            x_padding_obfs_mode: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.x_padding_key(), "tok");
+        assert_eq!(s.x_padding_header(), "X-Tok");
+        assert!(s.x_padding_obfs_mode());
+    }
+
+    #[test]
+    fn x_padding_placement_accepts_every_reference_spelling() {
+        // "" and "queryInHeader" both normalize to QueryInHeader; header,
+        // query and cookie pass through unchanged.
+        let cases = [
+            ("", Placement::QueryInHeader),
+            ("queryInHeader", Placement::QueryInHeader),
+            ("header", Placement::Header),
+            ("query", Placement::Query),
+            ("cookie", Placement::Cookie),
+        ];
+        for (value, expected) in cases {
+            let s = XHttpSettings::try_new(&XHttpOptions {
+                x_padding_placement: value.into(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(s.x_padding_placement(), expected, "value {value:?}");
+        }
+        // Case-sensitive rejection (reference switches on exact strings).
+        assert!(
+            XHttpSettings::try_new(&XHttpOptions {
+                x_padding_placement: "Header".into(),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn x_padding_method_tokenish_accepted() {
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            x_padding_method: "tokenish".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.x_padding_method(), PaddingMethod::Tokenish);
+        assert_eq!(s.x_padding_method().as_str(), "tokenish");
+        assert_eq!(PaddingMethod::RepeatX.as_str(), "repeat-x");
+    }
+
+    #[test]
+    fn uplink_data_placement_auto_and_body_accepted() {
+        // "auto" behaves as body and needs no packet-up mode.
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            uplink_data_placement: "auto".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.uplink_data_placement(), Placement::Auto);
+        // Explicit "body" likewise.
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            uplink_data_placement: "body".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.uplink_data_placement(), Placement::Body);
+        // Configured keys are kept even for non-body placements.
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            mode: "packet-up".into(),
+            uplink_data_placement: "cookie".into(),
+            uplink_data_key: "my-data".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.uplink_data_key(), "my-data");
+        // query/queryInHeader are not valid uplink placements.
+        for value in ["query", "queryInHeader"] {
+            assert_eq!(
+                XHttpSettings::try_new(&XHttpOptions {
+                    uplink_data_placement: value.into(),
+                    ..Default::default()
+                })
+                .unwrap_err(),
+                Error::PlacementNotAllowed {
+                    field: "uplink-data-placement"
+                },
+                "value {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uplink_data_placement_unknown_value_fails_at_parse() {
+        // Values outside the placement vocabulary never reach the
+        // mode-conditional check: Placement::parse rejects them first
+        // (case-sensitive, fail-closed). Covers the `?` propagation
+        // edge of the parse call in try_new.
+        for value in ["Path", "garbage", "query InHeader"] {
+            assert_eq!(
+                XHttpSettings::try_new(&XHttpOptions {
+                    uplink_data_placement: value.into(),
+                    ..Default::default()
+                })
+                .unwrap_err(),
+                Error::InvalidPlacement {
+                    field: "uplink-data-placement"
+                },
+                "value {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn meta_placement_rejects_non_meta_values() {
+        // body/auto/queryInHeader are invalid for session/seq placement; the
+        // error carries the wire field name (hyphenated).
+        for (field, value_field) in [
+            ("session-placement", "session_placement"),
+            ("seq-placement", "seq_placement"),
+        ] {
+            for value in ["body", "auto", "queryInHeader"] {
+                let opts = XHttpOptions {
+                    session_placement: if value_field == "session_placement" {
+                        value.into()
+                    } else {
+                        Default::default()
+                    },
+                    seq_placement: if value_field == "seq_placement" {
+                        value.into()
+                    } else {
+                        Default::default()
+                    },
+                    ..Default::default()
+                };
+                assert_eq!(
+                    XHttpSettings::try_new(&opts).unwrap_err(),
+                    Error::PlacementNotAllowed { field },
+                    "{field}={value:?}"
+                );
+            }
+        }
+        // Cookie placement for seq gets the cookie/query key default.
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            seq_placement: "cookie".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.seq_key(), "x_seq");
+    }
+
+    #[test]
+    fn session_generator_errors_propagate_from_settings() {
+        // Table/length validation errors surface through try_new.
+        assert_eq!(
+            XHttpSettings::try_new(&XHttpOptions {
+                session_table: "таблица".into(),
+                ..Default::default()
+            })
+            .unwrap_err(),
+            Error::SessionTableNonAscii
+        );
+        assert!(
+            XHttpSettings::try_new(&XHttpOptions {
+                session_table: "ab".into(),
+                session_length: "10-10".into(),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        // The generator itself is reachable from settings.
+        let s = XHttpSettings::try_new(&XHttpOptions::default()).unwrap();
+        let id = s
+            .session_generator()
+            .generate(&mut crate::test_rng::TestRng::new(1))
+            .unwrap();
+        assert_eq!(id.len(), 32);
+    }
+
+    #[test]
+    fn chunk_size_passthrough_when_above_minimum() {
+        // Explicit chunk sizes with from >= 64 pass through unchanged.
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            mode: "packet-up".into(),
+            uplink_chunk_size: "100-200".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            (s.uplink_chunk_size().from, s.uplink_chunk_size().to),
+            (100, 200)
+        );
+        // Exactly at the boundary: from == 64 stays.
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            mode: "packet-up".into(),
+            uplink_chunk_size: "64-64".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            (s.uplink_chunk_size().from, s.uplink_chunk_size().to),
+            (64, 64)
+        );
+    }
+
+    #[test]
+    fn path_edge_cases() {
+        // Path already starts with '/' and ends with '/', query placement:
+        // no trailing-slash push.
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            path: "/base/".into(),
+            session_placement: "query".into(),
+            seq_placement: "query".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.normalized_path(), "/base/");
+        // Path placement with a path already ending in '/': no doubling.
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            path: "/base/".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.normalized_path(), "/base/");
+        // Only the first '?' splits: later '?' stay in the query part.
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            path: "/a?b=1?c=2".into(),
+            session_placement: "query".into(),
+            seq_placement: "query".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.normalized_path(), "/a");
+        assert_eq!(s.config_query(), "b=1?c=2");
+        // Empty path with query placement stays "/" (leading slash inserted,
+        // no trailing push).
+        let s = XHttpSettings::try_new(&XHttpOptions {
+            path: "?ed=1".into(),
+            session_placement: "query".into(),
+            seq_placement: "query".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.normalized_path(), "/");
+        assert_eq!(s.config_query(), "ed=1");
+    }
+
+    #[test]
+    fn scalar_getters_reflect_options() {
+        let opts = XHttpOptions {
+            host: "cdn.example.net".into(),
+            headers: [("X-A".to_string(), "1".to_string())].into(),
+            no_grpc_header: true,
+            max_receive_buffer_per_stream: Some(4096),
+            ..Default::default()
+        };
+        let s = XHttpSettings::try_new(&opts).unwrap();
+        assert_eq!(s.host(), "cdn.example.net");
+        assert_eq!(s.headers().get("X-A").map(String::as_str), Some("1"));
+        assert!(s.no_grpc_header());
+        assert_eq!(s.max_receive_buffer_per_stream(), Some(4096));
+        // Default options: no receive-buffer cap, grpc header enabled.
+        let s = XHttpSettings::try_new(&XHttpOptions::default()).unwrap();
+        assert_eq!(s.host(), "");
+        assert!(s.headers().is_empty());
+        assert!(!s.no_grpc_header());
+        assert_eq!(s.max_receive_buffer_per_stream(), None);
+    }
 }

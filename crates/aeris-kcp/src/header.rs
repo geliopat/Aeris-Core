@@ -247,6 +247,9 @@ mod tests {
         }
         // sequence инкрементируется после записи: 0, 1, 2, ...
         match h {
+            // D (D-54 б3): ветка паники мертва — h гарантированно
+            // Dtls (тест конструирует его сам); достижима только при
+            // поломке самого теста.
             PacketHeader::Dtls { sequence, .. } => assert_eq!(sequence, 7),
             _ => panic!("expected dtls"),
         }
@@ -263,6 +266,9 @@ mod tests {
         h.serialize(&mut buf);
         assert_eq!(u32::from_be_bytes([buf[7], buf[8], buf[9], buf[10]]), 5);
         match h {
+            // D (D-54 б3): ветка паники мертва — h гарантированно Dtls
+            // (тест конструирует его сам); достижима только при
+            // поломке самого теста.
             PacketHeader::Dtls { sequence, .. } => assert_eq!(sequence, 6),
             _ => panic!("expected dtls"),
         }

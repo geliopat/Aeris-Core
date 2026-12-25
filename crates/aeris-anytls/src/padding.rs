@@ -418,6 +418,9 @@ impl WriteState {
             if pkt >= scheme.stop() {
                 // Односторонний переход: дальше — прямые записи.
                 self.send_padding = false;
+                // J (D-54 б3 с2): ложная ветка сравнения недостижима —
+                // выше `pkt < scheme.stop()` уже вернула; условие — точная
+                // инверсия того же сравнения.
             }
         }
         chunks.push(full.to_vec());
@@ -668,5 +671,148 @@ mod tests {
     #[test]
     fn hex_matches_md5_compute() {
         assert_eq!(hex_lower(&[0x00, 0xFF, 0x10]), "00ff10");
+    }
+
+    #[test]
+    fn raw_accessor_returns_original_bytes() {
+        let raw = b"stop=2\n0=30-30\n1=5-5";
+        let s = PaddingScheme::parse(raw).unwrap();
+        assert_eq!(s.raw(), raw);
+        // md5 — от ПЕРВИЧНЫХ байт (поле `padding-md5` Settings-кадра).
+        assert_eq!(s.md5_hex(), hex_lower(&md5::compute(raw)[..]));
+    }
+
+    #[test]
+    fn non_numeric_and_empty_rule_keys_skipped() {
+        // Нечисловой ключ пакета — никогда не ищется генератором: пропуск.
+        let s = PaddingScheme::parse(b"stop=3\nabc=10-10\n0=30-30\n1=").unwrap();
+        let mut rng = TestRng::new(9);
+        // "abc" не создаёт правил; "1=" — пустой план (пакет пишется
+        // напрямую, генератор возвращает пустой список).
+        assert!(s.record_payload_sizes(1, &mut rng).unwrap().is_empty());
+        assert_eq!(s.record_payload_sizes(0, &mut rng).unwrap(), vec![30]);
+        // Пакет вне ключей — пустой список.
+        assert!(s.record_payload_sizes(2, &mut rng).unwrap().is_empty());
+    }
+
+    #[test]
+    fn element_forms_skipped_or_trimmed() {
+        // "5" (без '-') — пропуск; "1-" (пустая половина) — пропуск;
+        // пробелы вокруг чисел — trim (принимается).
+        let s = PaddingScheme::parse(b"stop=2\n0= 5 - 5 ,5,1-,9-9").unwrap();
+        let mut rng = TestRng::new(10);
+        // " 5 - 5 " → фикс 5; "5"/"1-" → пропуск; "9-9" → фикс 9.
+        assert_eq!(s.record_payload_sizes(0, &mut rng).unwrap(), vec![5, 9]);
+    }
+
+    #[test]
+    fn max_zero_swaps_then_skipped() {
+        // "5-0": min>max → swap → (0,5) → min<=0 → пропуск (обе половины
+        // проверки min<=0 || max<=0).
+        let s = PaddingScheme::parse(b"stop=2\n0=5-0\n1=4-4").unwrap();
+        let mut rng = TestRng::new(11);
+        assert!(s.record_payload_sizes(0, &mut rng).unwrap().is_empty());
+        assert_eq!(s.record_payload_sizes(1, &mut rng).unwrap(), vec![4]);
+    }
+
+    #[test]
+    fn padding0_len_edge_forms() {
+        let mut rng = TestRng::new(12);
+        // Пакет 0 отсутствует → 0 (спецификация: supports only фикс/рандом).
+        let s = PaddingScheme::parse(b"stop=1\n1=10-10").unwrap();
+        assert_eq!(s.padding0_len(&mut rng).unwrap(), 0);
+        // CheckMark в пакете 0 → 0 (отклонение от mihomo: у него вышло
+        // бы 65535 при нулевом заполнителе — десинк).
+        let s = PaddingScheme::parse(b"stop=1\n0=c").unwrap();
+        assert_eq!(s.padding0_len(&mut rng).unwrap(), 0);
+        // > u16::MAX — ошибка (fail-closed вместо десинка).
+        let s = PaddingScheme::parse(b"stop=1\n0=65536-65536").unwrap();
+        let err = s.padding0_len(&mut rng).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidScheme);
+        // Граница: ровно 65535 — ок.
+        let s = PaddingScheme::parse(b"stop=1\n0=65535-65535").unwrap();
+        assert_eq!(s.padding0_len(&mut rng).unwrap(), 65535);
+    }
+
+    #[test]
+    fn uniform_below_range_one_is_fixed() {
+        // Range{5,6}: range=1 → ранний выход min (без обращения к Rng).
+        struct NoRng;
+        impl Rng for NoRng {
+            fn fill_random(&mut self, _buf: &mut [u8]) -> Result<()> {
+                panic!("Rng не должен вызываться при range<=1");
+            }
+        }
+        let s = PaddingScheme::parse(b"stop=1\n0=5-6").unwrap();
+        assert_eq!(s.record_payload_sizes(0, &mut NoRng).unwrap(), vec![5]);
+    }
+
+    #[test]
+    fn rng_failure_propagates_from_scheme_paths() {
+        // Ошибка Rng — fail-closed на всех путях генерации.
+        struct FailRng;
+        impl Rng for FailRng {
+            fn fill_random(&mut self, _buf: &mut [u8]) -> Result<()> {
+                Err(Error::new(ErrorKind::CsprngFailure, "test rng failure"))
+            }
+        }
+        let s = PaddingScheme::parse(b"stop=2\n0=30-30\n1=100-400").unwrap();
+        // Range-слот требует Rng → ошибка.
+        assert!(s.record_payload_sizes(1, &mut FailRng).is_err());
+        // padding0 через диапазонный план — ошибка.
+        let s2 = PaddingScheme::parse(b"stop=1\n0=10-20").unwrap();
+        assert!(s2.padding0_len(&mut FailRng).is_err());
+        // write_conn с диапазонным слотом — ошибка.
+        let mut st = WriteState::new();
+        st.buffering = false;
+        assert!(st.write_conn(b"x", &s, &mut FailRng).is_err());
+    }
+
+    #[test]
+    fn write_conn_pure_waste_slot() {
+        // Слот при остаток==0 — чистый waste-кадр (ветка 407-410).
+        let scheme = PaddingScheme::parse(b"stop=2\n0=30-30\n1=10-10,5-5").unwrap();
+        let mut st = WriteState::new();
+        st.buffering = false;
+        let mut rng = TestRng::new(13);
+        // данные 10 байт: слот 10 → чанк=10 (waste<0); слот 5 → остаток 0
+        // → чистый waste(5).
+        let chunks = st
+            .write_conn(b"0123456789", &scheme, &mut rng)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0], b"0123456789");
+        // waste-кадр: [00][00000000][0005][5 нулей] = 12 байт.
+        assert_eq!(chunks[1].len(), HEADER_LEN + 5);
+        assert_eq!(chunks[1][0], 0x00);
+        assert_eq!(&chunks[1][1..5], &[0, 0, 0, 0]);
+        assert_eq!(u16::from_be_bytes([chunks[1][5], chunks[1][6]]), 5);
+        assert!(chunks[1][7..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn write_state_default_equals_new() {
+        let mut d = WriteState::default();
+        assert!(d.buffering());
+        // Default == new (буферизация packet 1 включена).
+        let scheme = PaddingScheme::default_scheme().unwrap();
+        let mut rng = TestRng::new(14);
+        assert!(d.write_conn(b"x", &scheme, &mut rng).unwrap().is_none());
+    }
+
+    #[test]
+    fn stop_boundary_values() {
+        // stop=0 — валиден: padding никогда не применяется.
+        let s = PaddingScheme::parse(b"stop=0\n0=30-30").unwrap();
+        assert_eq!(s.stop(), 0);
+        let mut st = WriteState::new();
+        st.buffering = false;
+        let mut rng = TestRng::new(15);
+        let chunks = st.write_conn(b"DATA", &s, &mut rng).unwrap().unwrap();
+        assert_eq!(chunks, vec![b"DATA".to_vec()]);
+        // stop=u32::MAX — граница (валидно); выше — ошибка.
+        assert!(PaddingScheme::parse(b"stop=4294967295").is_ok());
+        assert!(PaddingScheme::parse(b"stop=4294967296").is_err());
     }
 }

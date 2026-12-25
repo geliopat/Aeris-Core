@@ -138,6 +138,8 @@ impl Carrier {
             global_id: None,
             payload: None,
         };
+        // J (D-54): End-кадр не содержит target/payload — encode_frame
+        // для него не отбрасывает; ветка защитная.
         encode_frame(&frame, &mut self.out)?;
         self.sessions.insert(session_id, SessionState::Closed);
         Ok(())
@@ -168,6 +170,9 @@ impl Carrier {
                 FrameStatus::New => {
                     self.sessions.insert(frame.session_id, SessionState::Open);
                     if frame.options.has_data() {
+                        // J (D-54): после успешного decode_frame Data-
+                        // опция всегда несёт payload Some — false-ветка
+                        // ниже защитная (недостижима).
                         if let Some(payload) = frame.payload {
                             events.push(Inbound::Data {
                                 session_id: frame.session_id,
@@ -341,5 +346,117 @@ mod tests {
     fn close_on_unknown_session_fails_closed() {
         let mut c = Carrier::new();
         assert!(c.close(999, false).is_err());
+    }
+
+    // =====================================================================
+    // D-54 батч 3 срез 1: Default, исчерпание id, ветки receive
+    // (New+Data, Keep без данных, KeepAlive).
+    // =====================================================================
+
+    #[test]
+    fn carrier_default_matches_new() {
+        // Default делегирует в new(): id начинается с 1.
+        let mut c = Carrier::default();
+        assert_eq!(c.open(target()).unwrap(), 1);
+        assert!(c.is_open(1));
+    }
+
+    #[test]
+    fn session_id_space_exhaustion_fails_closed() {
+        // id 1..=65534 выдаются; 65535-й open переполняет next_id →
+        // protocol-ошибка (fail-closed, без wraparound).
+        let mut c = Carrier::new();
+        for expected in 1..=65534u16 {
+            assert_eq!(c.open(target()).unwrap(), expected);
+        }
+        let err = c.open(target()).unwrap_err();
+        assert_eq!(err.kind(), "protocol");
+    }
+
+    #[test]
+    fn receive_new_frame_with_data_yields_data_event() {
+        // New + Data-опция с инлайн-payload: диспетч как Data (оркл
+        // допускает payload в открывающем кадре). Carrier.open не эммитит
+        // data-кадры — собираем вручную.
+        let frame = Frame {
+            session_id: 21,
+            status: FrameStatus::New,
+            options: FrameOptions::default().with_data(),
+            target: Some(target()),
+            source: None,
+            local: None,
+            global_id: None,
+            payload: Some(b"inline".to_vec()),
+        };
+        let mut wire = Vec::new();
+        encode_frame(&frame, &mut wire).unwrap();
+        let mut receiver = Carrier::new();
+        let events = receiver.receive(&wire).unwrap();
+        assert_eq!(
+            events,
+            vec![Inbound::Data {
+                session_id: 21,
+                payload: b"inline".to_vec(),
+            }]
+        );
+        assert!(receiver.is_open(21));
+    }
+
+    #[test]
+    fn receive_keep_without_data_is_ignored() {
+        // Keep-кадр без Data-бита: событий нет (роутинг игнорирует).
+        // meta_len=4: session(2)+status(Keep=0x02)+options(0x00).
+        let wire = vec![0x00, 0x04, 0x00, 0x09, 0x02, 0x00];
+        let mut receiver = Carrier::new();
+        let events = receiver.receive(&wire).unwrap();
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn receive_keepalive_yields_control_event() {
+        // KeepAlive-кадр: Control-событие (liveness роутингом игнорируется).
+        let frame = Frame {
+            session_id: 31,
+            status: FrameStatus::KeepAlive,
+            options: FrameOptions::default(),
+            target: None,
+            source: None,
+            local: None,
+            global_id: None,
+            payload: None,
+        };
+        let mut wire = Vec::new();
+        encode_frame(&frame, &mut wire).unwrap();
+        let mut receiver = Carrier::new();
+        let events = receiver.receive(&wire).unwrap();
+        assert_eq!(events, vec![Inbound::Control { session_id: 31 }]);
+    }
+
+    // =====================================================================
+    // D-54 батч 3 срез 1 (раунд 2): региональные ветки ошибок Carrier.
+    // =====================================================================
+
+    #[test]
+    fn open_with_oversized_domain_fails_closed() {
+        // encode_addrport отбрасывает домен > 255 — open() прокидывает
+        // ошибку; сессия не создаётся (раунд 2: `?`-ветка encode).
+        let mut c = Carrier::new();
+        let oversized = Target {
+            network: MuxNetwork::Tcp,
+            port: 80,
+            address: Address::Domain("a".repeat(256)),
+        };
+        let err = c.open(oversized).unwrap_err();
+        assert_eq!(err.kind(), "vless");
+        assert!(!c.is_open(1));
+    }
+
+    #[test]
+    fn receive_invalid_wire_fails_closed() {
+        // Битый статус-байт во входе — decode_frame отбрасывает,
+        // receive прокидывает (раунд 2: `?`-ветка декода).
+        let mut c = Carrier::new();
+        let wire = vec![0x00, 0x04, 0x00, 0x09, 0x7f, 0x00];
+        assert!(c.receive(&wire).is_err());
     }
 }

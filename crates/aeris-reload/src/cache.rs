@@ -339,4 +339,14 @@ mod tests {
         );
         std::fs::remove_file(&path).unwrap();
     }
+
+    #[test]
+    fn path_accessor_returns_the_open_path() {
+        let path = temp_cache("accessor");
+        let _ = std::fs::remove_file(&path);
+        let cache = EtagCache::open(&path);
+        // Parity accessor: the configured cache file location.
+        assert_eq!(cache.path(), path.as_path());
+        let _ = std::fs::remove_file(&path);
+    }
 }

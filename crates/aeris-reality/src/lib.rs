@@ -40,6 +40,9 @@ pub mod stream;
 pub mod transport;
 pub mod verify;
 
+#[cfg(test)]
+mod testing;
+
 pub use config::RealityConfig;
 pub use error::Error;
 pub use session::RealitySession;

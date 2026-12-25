@@ -248,7 +248,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for PlainHttpStream<S> {
                     mut pos,
                 } => {
                     if pos >= leftover.len() {
-                        // Хвост исчерпан → сырой режим.
+                        // J (D-54 б4): защитный страж — `Draining`
+                        // создаётся только с непустым хвостом и pos=0
+                        // (288-291) и исчерпанный хвост переводит в `Raw`
+                        // (269-270), поэтому повторный вход с
+                        // `pos >= len` недостижим по конструкции;
+                        // ветка — дешёвая проверка инварианта.
                         this.read_state = ReadState::Raw;
                         continue;
                     }
@@ -409,6 +414,10 @@ fn parse_response_head(head: &[u8]) -> Result<(), io::Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::task::Waker;
+
     use super::*;
 
     // --- mock-стримы -------------------------------------------------------
@@ -661,5 +670,324 @@ mod tests {
     fn find_header_end_locates_terminator() {
         assert_eq!(find_header_end(b"HTTP/1.1 200\r\n\r\ndata"), Some(16));
         assert_eq!(find_header_end(b"partial\r\n"), None);
+    }
+
+    // --- D-54 б4: покрытие веток выталкивания/чтения ------------------------
+    // (Векер ручных poll — `Waker::noop()`: моки-стримы отвечают Ready
+    // сразу; Pending-моки не пробуждают — проверяется состояние, а не
+    // планировщик.)
+
+    /// Sink: пока `release == false` — `Ok(0)` («было бы блокировать»,
+    /// семантика tokio); после — пишет всё. `Rc<Cell<..>>` — доступ к
+    /// гейту, пока стрим держит `&mut sink` (тест однопоточный).
+    struct GatedOkZeroSink {
+        written: Vec<u8>,
+        release: Rc<Cell<bool>>,
+    }
+
+    impl AsyncWrite for GatedOkZeroSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if !this.release.get() {
+                return Poll::Ready(Ok(0));
+            }
+            this.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_ok_zero_is_pending_and_state_survives() {
+        // Ветка `Ok(0)` → `Poll::Pending` с сохранением `Sending{pos}`:
+        // после разблокировки повторный poll дописывает тот же буфер.
+        let release = Rc::new(Cell::new(false));
+        let mut sink = GatedOkZeroSink {
+            written: Vec::new(),
+            release: release.clone(),
+        };
+        let mut stream = PlainHttpStream::new(&mut sink, params());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut pin = Pin::new(&mut stream);
+        assert!(pin.as_mut().poll_write(&mut cx, b"BODY").is_pending());
+        // Состояние `Sending` сохранено (pos=0): разблокируем и продолжаем.
+        release.set(true);
+        let out = pin.as_mut().poll_write(&mut cx, b"BODY");
+        let n = match out {
+            Poll::Ready(res) => res.expect("write ok"),
+            Poll::Pending => panic!("expected ready poll after release"),
+        };
+        assert_eq!(n, 4);
+        let text = String::from_utf8(sink.written.clone()).unwrap();
+        // Запрос собран ровно один раз и заканчивается телом.
+        assert_eq!(text.matches("GET ").count(), 1);
+        assert!(text.ends_with("BODY"));
+    }
+
+    /// Sink: пишет не более `chunk` байт за один `poll_write` —
+    /// выталкивание собранного запроса идёт порциями (ветка частичной
+    /// записи `pos < pending.len()` → сохранение `Sending` + цикл).
+    struct ChunkySink {
+        written: Vec<u8>,
+        chunk: usize,
+    }
+
+    impl AsyncWrite for ChunkySink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let take = this.chunk.min(buf.len());
+            this.written.extend_from_slice(&buf[..take]);
+            Poll::Ready(Ok(take))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_survives_partial_inner_writes() {
+        // chunk=2 < длина собранного запроса: промежуточные итерации
+        // цикла сохраняют `Sending{pos}` и продолжают выталкивание.
+        let mut sink = ChunkySink {
+            written: Vec::new(),
+            chunk: 2,
+        };
+        let mut stream = PlainHttpStream::new(&mut sink, params());
+        let n = tokio::io::AsyncWriteExt::write(&mut stream, b"BODY")
+            .await
+            .unwrap();
+        assert_eq!(n, 4);
+        let text = String::from_utf8(sink.written.clone()).unwrap();
+        assert_eq!(text.matches("GET ").count(), 1);
+        assert!(text.ends_with("BODY"));
+    }
+
+    /// Sink: все записи падают (ошибка нижележащего стрима).
+    struct FailingWriteSink;
+
+    impl AsyncWrite for FailingWriteSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "sink broken",
+            )))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_error_propagates_and_preserves_sending_state() {
+        // Ветка `Poll::Ready(Err)` → ошибка наружу + `Sending` сохранено:
+        // повторная попытка снова выталкивает тот же буфер (и снова падает).
+        let mut stream = PlainHttpStream::new(FailingWriteSink, params());
+        let err = tokio::io::AsyncWriteExt::write(&mut stream, b"BODY")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        let err2 = tokio::io::AsyncWriteExt::write(&mut stream, b"MORE")
+            .await
+            .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    /// Sink: пока `release == false` — `Poll::Pending` без пробуждения.
+    struct GatedPendingSink {
+        written: Vec<u8>,
+        release: Rc<Cell<bool>>,
+    }
+
+    impl AsyncWrite for GatedPendingSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if !this.release.get() {
+                return Poll::Pending;
+            }
+            this.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_inner_pending_is_forwarded_with_state_preserved() {
+        // Ветка `Poll::Pending` от нижележащего стрима → Pending наружу,
+        // `Sending{pos}` сохранено; после разблокировки запись завершается.
+        let release = Rc::new(Cell::new(false));
+        let mut sink = GatedPendingSink {
+            written: Vec::new(),
+            release: release.clone(),
+        };
+        let mut stream = PlainHttpStream::new(&mut sink, params());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut pin = Pin::new(&mut stream);
+        assert!(pin.as_mut().poll_write(&mut cx, b"BODY").is_pending());
+        release.set(true);
+        let out = pin.as_mut().poll_write(&mut cx, b"BODY");
+        let n = match out {
+            Poll::Ready(res) => res.expect("write ok"),
+            Poll::Pending => panic!("expected ready poll after release"),
+        };
+        assert_eq!(n, 4);
+        let text = String::from_utf8(sink.written.clone()).unwrap();
+        assert_eq!(text.matches("GET ").count(), 1);
+        assert!(text.ends_with("BODY"));
+    }
+
+    #[tokio::test]
+    async fn flush_and_shutdown_delegate_to_inner() {
+        // Делегирование `poll_flush`/`poll_shutdown` нижележащему стриму.
+        let mut sink = VecSink::default();
+        {
+            let mut stream = PlainHttpStream::new(&mut sink, params());
+            tokio::io::AsyncWriteExt::write_all(&mut stream, b"X")
+                .await
+                .unwrap();
+            tokio::io::AsyncWriteExt::flush(&mut stream).await.unwrap();
+            tokio::io::AsyncWriteExt::shutdown(&mut stream)
+                .await
+                .unwrap();
+        }
+        let text = String::from_utf8(sink.0.clone()).unwrap();
+        assert!(text.ends_with("X"));
+    }
+
+    /// Source: все чтения падают (ошибка нижележащего стрима в Headers).
+    struct FailingReadSource;
+
+    impl AsyncRead for FailingReadSource {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "reset by peer",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn read_error_during_headers_propagates() {
+        // Ветка `Poll::Ready(Err)` при накоплении заголовков → ошибка
+        // наружу, состояние `Headers` сохранено.
+        let mut stream = PlainHttpStream::new(FailingReadSource, params());
+        let mut buf = [0u8; 8];
+        let err = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
+    async fn draining_zero_capacity_read_is_noop_and_keeps_leftover() {
+        // Ветка `take == 0` (у вызывающего нулевая ёмкость): холостой
+        // `Ready(Ok(()))`, `Draining{buf,pos}` сохранено — следующий poll
+        // с реальной ёмкостью отдаёт тот же хвост.
+        let source = ChunkedSource::new(b"HTTP/1.1 200 OK\r\n\r\nTAIL", 64);
+        let mut stream = PlainHttpStream::new(source, params());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut empty = [0u8; 0];
+        {
+            let mut rb = ReadBuf::new(&mut empty);
+            let out = Pin::new(&mut stream).poll_read(&mut cx, &mut rb);
+            assert!(out.is_ready());
+            assert_eq!(rb.filled().len(), 0);
+        }
+        let mut buf = [0u8; 8];
+        let mut rb = ReadBuf::new(&mut buf);
+        let out = Pin::new(&mut stream).poll_read(&mut cx, &mut rb);
+        assert!(out.is_ready());
+        assert_eq!(rb.filled(), b"TAIL");
+    }
+
+    #[tokio::test]
+    async fn user_agent_none_omits_header() {
+        // `user_agent == None` (пустое переопределение) → заголовок
+        // опускается (семантика Go `request.Write`).
+        let p = ResolvedHttpParams {
+            user_agent: None,
+            ..params()
+        };
+        let mut sink = VecSink::default();
+        let mut stream = PlainHttpStream::new(&mut sink, p);
+        tokio::io::AsyncWriteExt::write_all(&mut stream, b"X")
+            .await
+            .unwrap();
+        drop(stream);
+        let text = String::from_utf8(sink.0.clone()).unwrap();
+        assert!(!text.contains("User-Agent"));
+        assert!(text.contains("Host: node.example"));
+        assert!(text.ends_with("\r\n\r\nX"));
+    }
+
+    #[tokio::test]
+    async fn empty_status_line_rejected() {
+        // Пустая status line (`filter` отбрасывает пустую строку) →
+        // явная ошибка «status line is empty».
+        let source = ChunkedSource::new(b"\r\n\r\n", 64);
+        let mut stream = PlainHttpStream::new(source, params());
+        let mut buf = [0u8; 8];
+        let err = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("status line is empty"));
+    }
+
+    #[tokio::test]
+    async fn whitespace_only_status_line_rejected() {
+        // Строка непустая, но `split_whitespace` пуста → `proto` отсутствует
+        // → «status line is empty» (вторая ok_or_else-ветка разбора).
+        let source = ChunkedSource::new(b"   \t \r\n\r\n", 64);
+        let mut stream = PlainHttpStream::new(source, params());
+        let mut buf = [0u8; 8];
+        let err = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("status line is empty"));
+    }
+
+    #[test]
+    fn inner_accessor_returns_inner() {
+        // Аксессор `inner()` отдаёт нижележащий стрим (тот же объект).
+        let sink = VecSink::default();
+        let stream = PlainHttpStream::new(&sink, params());
+        assert!(std::ptr::eq(*stream.inner(), &sink));
     }
 }

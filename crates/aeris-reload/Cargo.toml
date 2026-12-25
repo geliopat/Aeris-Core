@@ -52,3 +52,8 @@ aeris-routing = { path = "../aeris-routing", version = "=0.1.0" }
 # free of config concerns, and aeris-config does not depend on
 # aeris-reload (no cycle).
 aeris-config = { path = "../aeris-config", version = "=0.1.0" }
+# Paused-time tests (D-54: the pull-loop backoff acceleration and the
+# wait_until timeout are verified under virtual time). Same locked tokio
+# pin, dev-only `test-util` feature - the aeris-xhttp-transport precedent,
+# no new upstream (docs/DEPENDENCY-POLICY.md).
+tokio = { version = "=1.54.1", features = ["rt", "time", "sync", "fs", "macros", "net", "io-util", "test-util"] }

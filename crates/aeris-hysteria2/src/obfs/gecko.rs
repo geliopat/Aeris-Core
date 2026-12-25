@@ -534,4 +534,198 @@ mod tests {
         let src = addr(9999);
         assert!(table.accept_chunk(src, 0, 0, 2, b"n", now).is_none());
     }
+
+    // --- write_fragment_frame: границы буфера и Rng ---
+
+    #[test]
+    fn write_frame_buffer_bounds() {
+        let mut rng = LcgRng(11);
+        let chunk = b"abcde";
+        // Ровно впритык — ок.
+        let mut exact = vec![0u8; HEADER_LEN + chunk.len()];
+        let n = write_fragment_frame(&mut exact, 1, 0, 2, 0, chunk, &mut rng).unwrap();
+        assert_eq!(n, exact.len());
+        // На 1 байт меньше → Truncated (отказ до записи).
+        let mut tiny = vec![0u8; HEADER_LEN + chunk.len() - 1];
+        assert_eq!(
+            write_fragment_frame(&mut tiny, 1, 0, 2, 0, chunk, &mut rng)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Truncated
+        );
+        // Пустой чанк при непустом заголовке.
+        let mut hdr_only = vec![0u8; HEADER_LEN];
+        let n = write_fragment_frame(&mut hdr_only, 2, 1, 2, 0, b"", &mut rng).unwrap();
+        assert_eq!(n, HEADER_LEN);
+    }
+
+    /// padLen = 0 → Rng НЕ вызывается (паддинга нет); сбойный Rng не мешает.
+    #[test]
+    fn write_frame_zero_pad_skips_rng() {
+        let mut rng = crate::test_harness::FailRng;
+        let mut frame = vec![0u8; HEADER_LEN + 4];
+        let n = write_fragment_frame(&mut frame, 9, 1, 2, 0, b"tail", &mut rng).unwrap();
+        assert_eq!(n, frame.len());
+        assert_eq!(frame[0], FRAGMENT_FLAG);
+        assert_eq!(frame[1], 9);
+        assert_eq!(frame[2], (1 << 4) | 2);
+        assert_eq!(&frame[3..5], &[0, 0]);
+        assert_eq!(&frame[HEADER_LEN..], b"tail");
+    }
+
+    /// padLen > 0 → Rng вызывается; сбойный Rng → ошибка прокидывается.
+    #[test]
+    fn write_frame_pad_uses_rng() {
+        let mut rng = crate::test_harness::FailRng;
+        let mut frame = vec![0u8; HEADER_LEN + 3 + 2];
+        assert!(write_fragment_frame(&mut frame, 1, 0, 2, 3, b"ab", &mut rng).is_err());
+    }
+
+    // --- random_pad_len: граница base == max ---
+
+    #[test]
+    fn pad_len_boundary_base_equals_max() {
+        // base = SALT_LEN + HEADER_LEN + chunk_len = 8 + 5 + 1187 = 1200 = max
+        // → lo = max → extra = 0 → pad = 0, wire == max (не отказ).
+        let mut rng = LcgRng(12);
+        let (min, max) = (512, 1200);
+        let chunk_len = max - (salamander::SALT_LEN + HEADER_LEN);
+        for _ in 0..50 {
+            let pad = random_pad_len(chunk_len, min, max, &mut rng).unwrap();
+            assert_eq!(pad, 0, "при base == max паддинг обязан быть 0");
+        }
+        // base == min - 1 → lo = min → pad >= min - base = 1.
+        let chunk_len = min - (salamander::SALT_LEN + HEADER_LEN) - 1;
+        for _ in 0..50 {
+            let pad = random_pad_len(chunk_len, min, max, &mut rng).unwrap() as usize;
+            assert!(pad >= min - (salamander::SALT_LEN + HEADER_LEN + chunk_len));
+        }
+    }
+
+    // --- Reassembly: Инспекция internals (тот же модуль) ---
+
+    /// drop_entry: удаление несуществующего ключа — тихий возврат;
+    /// переполнение per_source-счётчика до нуля удаляет запись источника.
+    #[test]
+    fn drop_entry_missing_key_and_source_removal() {
+        let mut table = Reassembly::new();
+        let now = Instant::now();
+        let src = addr(4100);
+        // Удаление чужого ключа — no-op (защитная ветка is_none()).
+        table.drop_entry(&ReassemblyKey {
+            addr: addr(4999),
+            msg_id: 0,
+        });
+        assert!(table.per_source.is_empty());
+        // Создание записи → счётчик 1; полная сборка → drop_entry → 0 →
+        // запись источника удалена.
+        assert!(table.accept_chunk(src, 5, 0, 2, b"x", now).is_none());
+        assert_eq!(table.per_source.get(&src), Some(&1));
+        assert!(table.accept_chunk(src, 5, 1, 2, b"y", now).is_some());
+        assert!(!table.per_source.contains_key(&src));
+        assert!(!table.entries.contains_key(&ReassemblyKey {
+            addr: src,
+            msg_id: 5
+        }));
+    }
+
+    /// accept_chunk: chunk_idx >= total → дроп (защитная ветка, достижима
+    /// при вызове мимо decode_frame); запись остаётся (best-effort).
+    #[test]
+    fn accept_chunk_index_out_of_range_dropped() {
+        let mut table = Reassembly::new();
+        let now = Instant::now();
+        let src = addr(4101);
+        assert!(table.accept_chunk(src, 9, 5, 3, b"x", now).is_none());
+        // Запись создана с total=3, индекс 5 вне диапазона → слот не заполнен.
+        let entry = table
+            .entries
+            .get(&ReassemblyKey {
+                addr: src,
+                msg_id: 9,
+            })
+            .expect("запись создана");
+        assert_eq!(entry.received, 0);
+        // Валидные чанки той же записи доводятся до конца.
+        assert!(table.accept_chunk(src, 9, 0, 3, b"a", now).is_none());
+        assert!(table.accept_chunk(src, 9, 1, 3, b"b", now).is_none());
+        assert_eq!(table.accept_chunk(src, 9, 2, 3, b"c", now).unwrap(), b"abc");
+    }
+
+    /// evict_oldest: при детерминированно разнесённых дедлайнах вытесняется
+    /// запись с САМЫМ ранним дедлайном (не HashMap-порядок).
+    #[test]
+    fn evict_oldest_deadline_deterministic() {
+        let mut table = Reassembly::new();
+        let t0 = Instant::now();
+        let oldest_src = addr(4200);
+        // Самая ранняя запись: дедлайн t0 + TTL.
+        assert!(table.accept_chunk(oldest_src, 0, 0, 2, b"x", t0).is_none());
+        // Все остальные — на 1 секунду ПОЗЖЕ (дедлайн t0+1s+TTL), чтобы
+        // вытеснение было однозначным. Sweep не мешает: 1s < TTL/2.
+        let t1 = t0 + Duration::from_secs(1);
+        for source in 0..512u16 {
+            let src = addr(4300 + source);
+            for msg_id in 0..MAX_PER_SOURCE as u8 {
+                assert!(table.accept_chunk(src, msg_id, 0, 2, b"x", t1).is_none());
+            }
+        }
+        // Теперь записей 1 + 512*8 = 4097 > MAX_REASSEMBLY: вытеснение уже
+        // сработало при создании 4097-й; проверим, что именно самая ранняя.
+        assert!(
+            !table.entries.contains_key(&ReassemblyKey {
+                addr: oldest_src,
+                msg_id: 0
+            }),
+            "должна была вытесниться самая ранняя запись"
+        );
+        // per_source старого источника очищен (счётчик 1 → 0).
+        assert!(!table.per_source.contains_key(&oldest_src));
+        // Поздние записи целы.
+        assert!(table.entries.contains_key(&ReassemblyKey {
+            addr: addr(4300),
+            msg_id: 0
+        }));
+    }
+
+    /// Ленивый sweep: порог ровно TTL/2 (>=), записи с дедлайном < now
+    /// вычищаются; last_sweep обновляется только при срабатывании.
+    #[test]
+    fn sweep_threshold_and_last_sweep_updates() {
+        let mut table = Reassembly::new();
+        let t0 = Instant::now();
+        let src = addr(4250);
+        assert!(table.accept_chunk(src, 0, 0, 2, b"x", t0).is_none());
+        // Ровно TTL/2 после последнего sweep → sweep запускается, но
+        // дедлайн (t0+8s) ещё не наступил → запись цела.
+        let t_half = t0 + REASSEMBLY_TTL / 2;
+        assert!(table.accept_chunk(src, 1, 0, 2, b"y", t_half).is_none());
+        assert_eq!(table.last_sweep, t_half);
+        assert_eq!(table.entries.len(), 2);
+        // Меньше TTL/2 после обновления → sweep НЕ запускается.
+        let t_early = t_half + REASSEMBLY_TTL / 2 - Duration::from_secs(1);
+        assert!(table.accept_chunk(src, 2, 0, 2, b"z", t_early).is_none());
+        assert_eq!(table.last_sweep, t_half);
+        // t_late = t0 + 11s: следующий sweep (>= TTL/2 после t_half)
+        // вычищает просрочанные записи. Дедлайны: msg0 = t0+8s (просрочен),
+        // msg1 = t0+12s, msg2 = t0+15s (целы).
+        let t_late = t_early + REASSEMBLY_TTL / 2;
+        assert!(table.accept_chunk(src, 3, 0, 2, b"w", t_late).is_none());
+        assert_eq!(table.last_sweep, t_late);
+        assert!(
+            !table.entries.contains_key(&ReassemblyKey {
+                addr: src,
+                msg_id: 0
+            }),
+            "просроченная запись должна быть вычищена"
+        );
+        assert!(table.entries.contains_key(&ReassemblyKey {
+            addr: src,
+            msg_id: 1
+        }));
+        assert!(table.entries.contains_key(&ReassemblyKey {
+            addr: src,
+            msg_id: 3
+        }));
+    }
 }

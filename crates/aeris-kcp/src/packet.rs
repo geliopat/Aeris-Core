@@ -122,6 +122,9 @@ impl PacketCodec {
             }
             Security::Gcm(key) => {
                 let mut nonce = [0u8; GCM_NONCE_SIZE];
+                // J (D-54 б3): сбой системного CSPRNG не инжектируется
+                // из теста — защитная ветка (оркл `crypto/rand.Read`
+                // паникует аналогично недостижимо).
                 aws_lc_rs::rand::fill(&mut nonce)
                     .map_err(|_| std::io::Error::other("mkcp CSPRNG"))?;
                 out.extend_from_slice(&nonce);
@@ -315,6 +318,9 @@ mod tests {
         };
         let codec = PacketCodec::new(&cfg_gcm).unwrap();
         match codec.security() {
+            // D (D-54 б3): ветка паники мертва — конфиг с seed даёт
+            // GCM по контракту `security()`; достижима только при
+            // поломке самого теста.
             Security::Gcm(key) => assert_eq!(*key, auth::gcm_key("s3cr3t")),
             _ => panic!("expected GCM"),
         }

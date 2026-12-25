@@ -71,6 +71,25 @@ async fn default_capacity_admits_256_sockets_and_bounds_the_257th() {
 }
 
 #[tokio::test]
+async fn connect_udp_capacity_exhaustion_maps_timeout() {
+    // D-54: региональная `?`-ветка резерва capacity в connect_udp —
+    // тот же путь исчерпания, что и для TCP/UDP-bind, но через отдельный
+    // вызываемый сайт (строка резерва у connect_udp).
+    let transport = Transport::new(Settings {
+        max_sockets: 1,
+        capacity_timeout: Duration::from_millis(100),
+        ..settings()
+    })
+    .expect("transport");
+    let occupied = transport.bind_udp(loopback()).await.expect("occupy");
+    assert_capacity_timeout(
+        transport.connect_udp(loopback()).await,
+        "connect_udp under saturation",
+    );
+    drop(occupied);
+}
+
+#[tokio::test]
 async fn pending_wait_queue_is_bounded_and_shutdown_releases_waiters() {
     // max_sockets=1, max_pending_sockets=2: one slot, two queued waiters,
     // the third waiter is refused immediately.

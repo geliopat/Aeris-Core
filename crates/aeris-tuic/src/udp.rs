@@ -161,6 +161,9 @@ impl UdpSessionManager {
     pub fn new_session(&self) -> Result<UdpSession> {
         let assoc_id = self.alloc_assoc_id()?;
         let (tx, rx) = tokio::sync::mpsc::channel(SESSION_CHANNEL_SIZE);
+        // J (D-54 б3): отравление мьютекса недостижимо — под захватом
+        // нет паникующего кода (HashMap::insert не паникует); ветка
+        // ошибки — дефенсив.
         self.sessions
             .lock()
             .map_err(|_| Error::new(ErrorKind::Io, "session map poisoned"))?
@@ -197,10 +200,16 @@ impl UdpSessionManager {
     /// Выделить `ASSOC_ID`: случайный `0..=0xFFFE` (исключая 0xFFFF —
     /// диапазон mihomo), ретрай при коллизии.
     fn alloc_assoc_id(&self) -> Result<u16> {
+        // J (D-54 б3): отравление мьютекса недостижимо — под захватом
+        // нет паникующего кода (OsRng::fill_random возвращает Result);
+        // ветка ошибки — дефенсив.
         let mut rng = self
             .rng
             .lock()
             .map_err(|_| Error::new(ErrorKind::Io, "rng poisoned"))?;
+        // J (D-54 б3): отравление мьютекса недостижимо — под захватом
+        // нет паникующего кода (HashSet::insert не паникует); ветка
+        // ошибки — дефенсив.
         let mut in_use = self
             .assoc_in_use
             .lock()
@@ -490,6 +499,10 @@ impl UdpSession {
         let mut send = self.conn.open_uni().await.map_err(map_conn_error)?;
         let mut frame =
             Vec::with_capacity(2 + wire::PACKET_FIXED_LEN + addr.encoded_len()? + data.len());
+        // J (D-54 б3): `?` — дефенсив: оба источника отказа encode_packet
+        // исключены выше (payload ≤ u16::MAX проверен на входе send_quic;
+        // адрес уже прошёл `encoded_len()?` строкой выше — при отказе
+        // выход был бы там).
         wire::encode_packet(
             self.assoc_id,
             self.random_pkt_id()?,
@@ -508,6 +521,9 @@ impl UdpSession {
     /// Случайный `PKT_ID` (инжектированная случайность).
     fn random_pkt_id(&self) -> Result<u16> {
         let mut buf = [0u8; 2];
+        // J (D-54 б3): отравление мьютекса недостижимо — под захватом
+        // нет паникующего кода (OsRng::fill_random возвращает Result);
+        // ветка ошибки — дефенсив.
         self.rng
             .lock()
             .map_err(|_| Error::new(ErrorKind::Io, "rng poisoned"))?
@@ -532,6 +548,10 @@ impl UdpSession {
     /// таблицы очищаются (канал + занятый ASSOC_ID); серверная сторона
     /// живёт до её GC (документированное отклонение).
     fn deregister(&self) {
+        // J (D-54 б3): ветки ошибки блокировки (отравление мьютексов)
+        // недостижимы — под захватом нет паникующего кода
+        // (HashMap/HashSet::remove не паникует); `if let` — дефенсив
+        // (дерегистрация при drop не должна паниковать).
         if let Ok(mut map) = self.sessions.lock() {
             map.remove(&self.assoc_id);
         }
@@ -616,5 +636,750 @@ mod tests {
         assert!(17 + offsets[1] - offsets[0] <= 1200);
         assert!(11 + offsets[2] - offsets[1] <= 1200);
         assert!(11 + 3000 - offsets[2] <= 1200);
+    }
+
+    // -------------------------------------------------------------------------
+    // HARNESS-тесты (локальная QUIC-пара; без реальной сети)
+    // -------------------------------------------------------------------------
+
+    use crate::harness;
+    use quinn::TransportConfig;
+    use std::time::Duration;
+
+    /// Дождаться, пока `f` вернёт `Some` (или упасть по таймауту —
+    /// loopback-харнес детерминирован, таймаут = отказ харнесса).
+    async fn wait_for<T: Send>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(v) = f() {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("харнес-ожидание истекло")
+    }
+
+    /// Менеджер: аксессоры, Debug, deregistration по Drop сессии (без
+    /// `Dissociate` — документированное отклонение), abort тасков по Drop
+    /// менеджера.
+    #[tokio::test]
+    async fn manager_accessors_debug_and_drop_semantics() {
+        let server = harness::test_server(None, |_| Box::pin(async {}));
+        let client = harness::raw_client(server.addr).await;
+        let manager =
+            UdpSessionManager::spawn(client.conn.clone(), UdpRelayMode::Native, Duration::ZERO);
+
+        assert_eq!(manager.session_count(), 0);
+        assert_eq!(manager.mode(), UdpRelayMode::Native);
+        assert_eq!(manager.conn().remote_address(), server.addr);
+
+        let s1 = manager.new_session().expect("session 1");
+        let s2 = manager.new_session().expect("session 2");
+        assert_eq!(manager.session_count(), 2);
+        assert_ne!(s1.assoc_id(), s2.assoc_id());
+
+        let mdbg = format!("{manager:?}");
+        assert!(mdbg.contains("UdpSessionManager"));
+        let sdbg = format!("{s1:?}");
+        assert!(sdbg.contains("UdpSession"));
+        assert!(sdbg.contains(&s1.assoc_id().to_string()));
+        let pdbg = format!(
+            "{:?}",
+            UdpPacket {
+                pkt_id: 1,
+                frag_total: 2,
+                frag_id: 0,
+                address: Address::none(),
+                data: vec![7],
+            }
+        );
+        assert!(pdbg.contains("UdpPacket"));
+
+        // Drop сессии — deregistration (таблица сессий чистеет).
+        drop(s1);
+        assert_eq!(manager.session_count(), 1);
+        drop(s2);
+        assert_eq!(manager.session_count(), 0);
+
+        // Drop менеджера — abort диспетчерских/heartbeat-тасков.
+        drop(manager);
+        drop(client);
+    }
+
+    /// `spawn_with`: ASSOC_ID из инжектированной случайности — 0xFFFF
+    /// пропускается (диапазон mihomo), коллизии ретраятся.
+    #[tokio::test]
+    async fn new_session_ids_from_injected_rng() {
+        let server = harness::test_server(None, |_| Box::pin(async {}));
+        let client = harness::raw_client(server.addr).await;
+        // Последовательность: 0xFFFF (пропуск) → 7 (свободен); затем 7
+        // (коллизия) → 7 (коллизия; повтор последнего) → 9 (свободен).
+        let manager = UdpSessionManager::spawn_with(
+            client.conn.clone(),
+            UdpRelayMode::Native,
+            Duration::ZERO,
+            Box::new(SeqRng::new(&[0xFFFF, 7, 7, 9])),
+        );
+        let s1 = manager.new_session().expect("session 1");
+        let s2 = manager.new_session().expect("session 2");
+        assert_eq!(s1.assoc_id(), 7);
+        assert_eq!(s2.assoc_id(), 9);
+        drop(manager);
+        drop(client);
+    }
+
+    /// Native round-trip: `send` (датаграммы) → сервер парсит `Packet` и
+    /// эхо-отвечает → `recv` сессии возвращает полный пакет.
+    #[tokio::test]
+    async fn native_roundtrip_send_recv_via_datagrams() {
+        let server = harness::test_server(None, |conn| {
+            Box::pin(async move {
+                let Ok(d) = conn.read_datagram().await else {
+                    return;
+                };
+                let Ok(pkt) = wire::parse_packet(&d) else {
+                    return;
+                };
+                let mut frame = Vec::new();
+                let ok = wire::encode_packet(
+                    pkt.assoc_id,
+                    pkt.pkt_id,
+                    1,
+                    0,
+                    &pkt.address,
+                    b"pong",
+                    &mut frame,
+                )
+                .is_ok();
+                if ok {
+                    let _ = conn.send_datagram(Bytes::from(frame));
+                }
+            })
+        });
+        let client = harness::raw_client(server.addr).await;
+        let manager =
+            UdpSessionManager::spawn(client.conn.clone(), UdpRelayMode::Native, Duration::ZERO);
+        let mut session = manager.new_session().expect("session");
+
+        let target = Address::ipv4([192, 0, 2, 1], 443);
+        session.send(&target, b"ping").await.expect("native send");
+        let out = tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .expect("эхо-датаграмма не пришла")
+            .expect("recv");
+        assert_eq!(out.data, b"pong");
+        assert_eq!(out.address, target);
+        assert_eq!(out.assoc_id, session.assoc_id());
+
+        drop(session);
+        drop(manager);
+        drop(client);
+    }
+
+    /// Native-фрагментация: payload превышает лимит датаграммы — план
+    /// режется на несколько датаграмм (один PKT_ID; первый фрагмент — с
+    /// адресом, остальные — `None`); сервер собирает фрагменты, сверяет
+    /// структуру и содержимое, отвечает коротким эхо.
+    ///
+    /// TP сервера — дефолтный (большой): лимит клиента связывается MTU
+    /// (~1162 байт), поэтому датаграммы заведомо влезают в приёмное окно
+    /// сервера. (При малом явном TP клиент заполняет фрагменты до лимита
+    /// `TP-9`, а приёмный контроль quinn — `TP-16`: гонка QUIC-реализации,
+    /// см. отчёт D-54 б3; здесь она не достигается.)
+    #[tokio::test]
+    async fn native_send_fragments_oversized_payload() {
+        // Ожидаемый payload (детерминированный паттерн; > лимита →
+        // многофрагментный план при любом значении лимита ≳ 1000).
+        let expected: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+        let exp = expected.clone();
+        let verdict: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let cap = verdict.clone();
+        let server = harness::test_server(None, move |conn| {
+            let cap = cap.clone();
+            let exp = exp.clone();
+            Box::pin(async move {
+                // DATAGRAM-поток не гарантирует порядок: собираем по
+                // FRAG_ID до FRAG_TOTAL штук (FRAG_TOTAL — из первого
+                // кадра; план адаптивен к лимиту клиента).
+                let mut map: HashMap<u8, (u16, Vec<u8>, Address)> = HashMap::new();
+                let mut total: u8 = 0;
+                let mut assoc_id: u16 = 0;
+                let mut complete = false;
+                for _ in 0..16 {
+                    let d = match tokio::time::timeout(Duration::from_secs(5), conn.read_datagram())
+                        .await
+                    {
+                        Ok(Ok(d)) => d,
+                        _ => break,
+                    };
+                    let Ok(pkt) = wire::parse_packet(&d) else {
+                        continue;
+                    };
+                    if total == 0 {
+                        total = pkt.frag_total;
+                        assoc_id = pkt.assoc_id;
+                    }
+                    map.insert(pkt.frag_id, (pkt.pkt_id, pkt.data.to_vec(), pkt.address));
+                    if map.len() == total as usize {
+                        complete = true;
+                        break;
+                    }
+                }
+                // Структура: ≥ 2 фрагмента, один PKT_ID, первый — с
+                // адресом, остальные — None; сборка по порядку == паттерн.
+                let ok = complete
+                    && total >= 2
+                    && map.len() == total as usize
+                    && map.values().map(|v| v.0).collect::<HashSet<u16>>().len() == 1
+                    && map[&0].2.port().is_some()
+                    && (1..total)
+                        .all(|i| map.get(&i).map(|v| v.2 == Address::None).unwrap_or(false));
+                let reassembled = if ok {
+                    let mut p = Vec::new();
+                    for i in 0..total {
+                        p.extend_from_slice(&map[&i].1);
+                    }
+                    p
+                } else {
+                    Vec::new()
+                };
+                let ok = ok && reassembled == exp;
+                *cap.lock().unwrap() = Some(ok);
+                // Короткое эхо (длинное не влезло бы в лимит отправки
+                // сервера — он связывается MTU клиента).
+                if ok {
+                    let echo_addr = map[&0].2.clone();
+                    let mut frame = Vec::new();
+                    let sent = wire::encode_packet(
+                        assoc_id, 0xBEEF, 1, 0, &echo_addr, b"frag-ok", &mut frame,
+                    )
+                    .is_ok()
+                        && conn.send_datagram(Bytes::from(frame)).is_ok();
+                    debug_assert!(sent);
+                }
+            })
+        });
+        let client = harness::raw_client(server.addr).await;
+        let manager =
+            UdpSessionManager::spawn(client.conn.clone(), UdpRelayMode::Native, Duration::ZERO);
+        let mut session = manager.new_session().expect("session");
+
+        let target = Address::ipv4([192, 0, 2, 1], 443);
+        session
+            .send(&target, &expected)
+            .await
+            .expect("fragmented send");
+        let out = tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .expect("эхо не пришло")
+            .expect("recv");
+        assert_eq!(out.data, b"frag-ok");
+        assert!(
+            verdict.lock().unwrap().unwrap_or(false),
+            "сервер не подтвердил структуру/содержимое фрагментов"
+        );
+
+        drop(session);
+        drop(manager);
+        drop(client);
+    }
+
+    /// Native без поддержки датаграмм у пира: типизированный `Unsupported`
+    /// (до какой-либо отправки).
+    #[tokio::test]
+    async fn native_send_unsupported_without_peer_datagram_support() {
+        let mut transport = TransportConfig::default();
+        transport.datagram_receive_buffer_size(None);
+        let server = harness::test_server(Some(transport), |_| Box::pin(async {}));
+        let client = harness::raw_client(server.addr).await;
+        // предусловие: пир не анонсировал поддержку датаграмм.
+        assert_eq!(client.conn.max_datagram_size(), None);
+        let manager =
+            UdpSessionManager::spawn(client.conn.clone(), UdpRelayMode::Native, Duration::ZERO);
+        let session = manager.new_session().expect("session");
+        let e = session
+            .send(&Address::ipv4([192, 0, 2, 1], 80), b"x")
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert_eq!(e.detail(), "peer does not support datagrams (native mode)");
+        drop(session);
+        drop(manager);
+        drop(client);
+    }
+
+    /// Native при лимите датаграммы ниже заголовка TUIC-кадра:
+    /// типизированный `Unsupported` (TP=20 → лимит 20-9 = 11 < 17).
+    #[tokio::test]
+    async fn native_send_header_too_large_is_typed_error() {
+        let mut transport = TransportConfig::default();
+        transport.datagram_receive_buffer_size(Some(20));
+        let server = harness::test_server(Some(transport), |_| Box::pin(async {}));
+        let client = harness::raw_client(server.addr).await;
+        assert_eq!(client.conn.max_datagram_size(), Some(11));
+        let manager =
+            UdpSessionManager::spawn(client.conn.clone(), UdpRelayMode::Native, Duration::ZERO);
+        let session = manager.new_session().expect("session");
+        let e = session
+            .send(&Address::ipv4([192, 0, 2, 1], 80), b"x")
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert_eq!(e.detail(), "datagram limit below TUIC packet header size");
+        drop(session);
+        drop(manager);
+        drop(client);
+    }
+
+    /// Native при payload > 255 фрагментов: типизированный
+    /// `PayloadTooLarge` (до отправки; потолок MAX_FRAGMENTS).
+    #[tokio::test]
+    async fn native_send_too_many_fragments_is_typed_error() {
+        let mut transport = TransportConfig::default();
+        transport.datagram_receive_buffer_size(Some(300));
+        let server = harness::test_server(Some(transport), |_| Box::pin(async {}));
+        let client = harness::raw_client(server.addr).await;
+        let manager =
+            UdpSessionManager::spawn(client.conn.clone(), UdpRelayMode::Native, Duration::ZERO);
+        let session = manager.new_session().expect("session");
+        // Лимит 291: первый фрагмент 274, последующие 280; 80 000 байт →
+        // 1 + ceil((80000-274)/280) = 286 фрагментов > 255.
+        let payload = vec![0u8; 80_000];
+        let e = session
+            .send(&Address::ipv4([192, 0, 2, 1], 80), &payload)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PayloadTooLarge);
+        assert_eq!(e.detail(), "udp packet exceeds 255 fragments");
+        drop(session);
+        drop(manager);
+        drop(client);
+    }
+
+    /// Отклонения `send` без ввода-вывода: `Address::None` (адрес обязателен)
+    /// и payload > u16 SIZE в quic-режиме (фрагментации в нём нет).
+    #[tokio::test]
+    async fn send_rejects_none_address_and_oversized_quic_payload() {
+        let server = harness::test_server(None, |_| Box::pin(async {}));
+        let client = harness::raw_client(server.addr).await;
+        let manager = UdpSessionManager::spawn_with(
+            client.conn.clone(),
+            UdpRelayMode::Quic,
+            Duration::ZERO,
+            Box::new(SeqRng::new(&[7])),
+        );
+        let session = manager.new_session().expect("session");
+
+        let e = session.send(&Address::none(), b"x").await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidAddress);
+        assert_eq!(e.detail(), "udp send address must not be None");
+
+        let big = vec![0u8; u16::MAX as usize + 1];
+        let e = session
+            .send(&Address::ipv4([192, 0, 2, 1], 80), &big)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PayloadTooLarge);
+        assert_eq!(
+            e.detail(),
+            "quic mode does not fragment; payload exceeds u16 size"
+        );
+
+        drop(session);
+        drop(manager);
+        drop(client);
+    }
+
+    /// Quic-режим: один кадр на uni-стрим (без фрагментации); сервер
+    /// валидирует кадр и отвечает ДАТАГРАММОЙ (диспетчер принимает оба
+    /// транспорта в обоих режимах — документированное отклонение).
+    #[tokio::test]
+    async fn quic_mode_send_one_frame_per_stream() {
+        let verdict: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let cap = verdict.clone();
+        let server = harness::test_server(None, move |conn| {
+            let cap = cap.clone();
+            Box::pin(async move {
+                let Ok(mut s) = conn.accept_uni().await else {
+                    return;
+                };
+                let Ok(buf) = s.read_to_end(MAX_PACKET_FRAME_LEN).await else {
+                    return;
+                };
+                let ok = matches!(wire::parse_packet(&buf), Ok(pkt) if
+                    pkt.assoc_id == 7
+                        && pkt.frag_total == 1
+                        && pkt.frag_id == 0
+                        && pkt.address == Address::ipv4([192, 0, 2, 1], 443)
+                        && pkt.data == b"ping".to_vec());
+                *cap.lock().unwrap() = Some(ok);
+                if ok {
+                    let mut frame = Vec::new();
+                    let sent = wire::encode_packet(
+                        7,
+                        0xCAFE,
+                        1,
+                        0,
+                        &Address::ipv4([192, 0, 2, 1], 443),
+                        b"pong",
+                        &mut frame,
+                    )
+                    .is_ok()
+                        && conn.send_datagram(Bytes::from(frame)).is_ok();
+                    debug_assert!(sent);
+                }
+            })
+        });
+        let client = harness::raw_client(server.addr).await;
+        let manager = UdpSessionManager::spawn_with(
+            client.conn.clone(),
+            UdpRelayMode::Quic,
+            Duration::ZERO,
+            Box::new(SeqRng::new(&[7])),
+        );
+        let mut session = manager.new_session().expect("session");
+        assert_eq!(session.assoc_id(), 7);
+
+        let target = Address::ipv4([192, 0, 2, 1], 443);
+        session.send(&target, b"ping").await.expect("quic send");
+        let out = tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .expect("эхо-датаграмма не пришла")
+            .expect("recv");
+        assert_eq!(out.data, b"pong");
+        assert!(
+            verdict.lock().unwrap().unwrap_or(false),
+            "сервер не принял кадр quic-режима"
+        );
+
+        drop(session);
+        drop(manager);
+        drop(client);
+    }
+
+    /// `dissociate`: кадр `Dissociate` (`0x05 0x03` + ASSOC_ID BE) через
+    /// uni-стрим (паритет с mihomo/wind) + deregistration обеих таблиц.
+    #[tokio::test]
+    async fn dissociate_sends_frame_and_deregisters() {
+        let verdict: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let cap = verdict.clone();
+        let server = harness::test_server(None, move |conn| {
+            let cap = cap.clone();
+            Box::pin(async move {
+                let Ok(mut s) = conn.accept_uni().await else {
+                    return;
+                };
+                let Ok(buf) = s.read_to_end(64).await else {
+                    return;
+                };
+                let ok = matches!(wire::parse_dissociate(&buf), Ok((7, n)) if n == buf.len());
+                *cap.lock().unwrap() = Some(ok);
+            })
+        });
+        let client = harness::raw_client(server.addr).await;
+        let manager = UdpSessionManager::spawn_with(
+            client.conn.clone(),
+            UdpRelayMode::Native,
+            Duration::ZERO,
+            Box::new(SeqRng::new(&[7])),
+        );
+        let session = manager.new_session().expect("session");
+        assert_eq!(session.assoc_id(), 7);
+        assert_eq!(manager.session_count(), 1);
+
+        session.dissociate().await.expect("dissociate");
+        // Deregistration: сессия исчезла из таблицы (кадр ушёл).
+        assert_eq!(manager.session_count(), 0);
+        assert!(
+            wait_for(Duration::from_secs(5), || verdict.lock().unwrap().take()).await,
+            "сервер не получил валидный кадр Dissociate"
+        );
+
+        drop(manager);
+        drop(client);
+    }
+
+    /// `recv` после deregistration: единственный Sender исчез — канал
+    /// закрыт → типизированный `Closed` (без паники/зависания).
+    #[tokio::test]
+    async fn recv_after_deregister_is_typed_closed_error() {
+        let server = harness::test_server(None, |_| Box::pin(async {}));
+        let client = harness::raw_client(server.addr).await;
+        let manager = UdpSessionManager::spawn_with(
+            client.conn.clone(),
+            UdpRelayMode::Native,
+            Duration::ZERO,
+            Box::new(SeqRng::new(&[7])),
+        );
+        let mut session = manager.new_session().expect("session");
+        // Приватный deregister (тот же модуль): remove из обеих таблиц.
+        session.deregister();
+        let e = session.recv().await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Closed);
+        assert_eq!(e.detail(), "udp session closed");
+        drop(session);
+        drop(manager);
+        drop(client);
+    }
+
+    /// `recv` при неполном наборе фрагментов: ждёт остальные; сборка из
+    /// фрагментов, пришедших не по порядку (DATAGRAM-поток неупорядочен).
+    #[tokio::test]
+    async fn recv_waits_for_out_of_order_fragments() {
+        let server = harness::test_server(None, |conn| {
+            Box::pin(async move {
+                // Триггер клиента даёт ASSOC_ID и гарантию порядка: сессия
+                // уже зарегистрирована, когда придут ответы.
+                let Ok(d) = conn.read_datagram().await else {
+                    return;
+                };
+                let Ok(pkt) = wire::parse_packet(&d) else {
+                    return;
+                };
+                // Фрагмент 1 — ПЕРВЫМ (нарушение порядка), адрес — только
+                // у фрагмента 0.
+                let mut f1 = Vec::new();
+                let ok = wire::encode_packet(
+                    pkt.assoc_id,
+                    0x1234,
+                    2,
+                    1,
+                    &Address::none(),
+                    b"bb",
+                    &mut f1,
+                )
+                .is_ok();
+                if ok {
+                    let _ = conn.send_datagram(Bytes::from(f1));
+                }
+                let mut f0 = Vec::new();
+                let ok =
+                    wire::encode_packet(pkt.assoc_id, 0x1234, 2, 0, &pkt.address, b"aa", &mut f0)
+                        .is_ok();
+                if ok {
+                    let _ = conn.send_datagram(Bytes::from(f0));
+                }
+            })
+        });
+        let client = harness::raw_client(server.addr).await;
+        let manager =
+            UdpSessionManager::spawn(client.conn.clone(), UdpRelayMode::Native, Duration::ZERO);
+        let mut session = manager.new_session().expect("session");
+        let target = Address::ipv4([192, 0, 2, 1], 443);
+        session.send(&target, b"trigger").await.expect("trigger");
+        let out = tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .expect("сборка не завершилась")
+            .expect("recv");
+        assert_eq!(out.data, b"aabb");
+        // Адрес — из ПЕРВОГО фрагмента (пришёл вторым).
+        assert_eq!(out.address, target);
+        drop(session);
+        drop(manager);
+        drop(client);
+    }
+
+    /// Датаграмм-диспетчер: heartbeat пропускается; битый кадр дропается
+    /// (цикл жив); незарегистрированный ASSOC_ID игнорируется;
+    /// зарегистрированный — маршрутизируется.
+    #[tokio::test]
+    async fn datagram_loop_skips_heartbeat_garbage_and_unknown_assoc() {
+        let server = harness::test_server(None, |conn| {
+            Box::pin(async move {
+                let Ok(d) = conn.read_datagram().await else {
+                    return;
+                };
+                let Ok(pkt) = wire::parse_packet(&d) else {
+                    return;
+                };
+                // 1) Heartbeat — пропуск (прикладной семантики нет).
+                let _ = conn.send_datagram(Bytes::from_static(&wire::HEARTBEAT_FRAME));
+                // 2) Битый кадр (неизвестный тег) — дроп, цикл жив.
+                let _ = conn.send_datagram(Bytes::from_static(&[wire::VERSION, 0x09, 1, 2, 3]));
+                // 3) Незарегистрированный ASSOC_ID (≥ 0x8000 — вне
+                // диапазона аллокатора) — игнор.
+                let mut ghost = Vec::new();
+                let ok = wire::encode_packet(
+                    pkt.assoc_id ^ 0x8000,
+                    1,
+                    1,
+                    0,
+                    &pkt.address,
+                    b"ghost",
+                    &mut ghost,
+                )
+                .is_ok();
+                if ok {
+                    let _ = conn.send_datagram(Bytes::from(ghost));
+                }
+                // 4) Зарегистрированная сессия — маршрутизация.
+                let mut real = Vec::new();
+                let ok =
+                    wire::encode_packet(pkt.assoc_id, 2, 1, 0, &pkt.address, b"routed", &mut real)
+                        .is_ok();
+                if ok {
+                    let _ = conn.send_datagram(Bytes::from(real));
+                }
+            })
+        });
+        let client = harness::raw_client(server.addr).await;
+        let manager =
+            UdpSessionManager::spawn(client.conn.clone(), UdpRelayMode::Native, Duration::ZERO);
+        let mut session = manager.new_session().expect("session");
+        let target = Address::ipv4([192, 0, 2, 1], 443);
+        session.send(&target, b"trigger").await.expect("trigger");
+        // Если бы heartbeat/битый кадр/чужой ASSOC_ID были
+        // маршрутизированы, recv вернул бы не те данные или завис.
+        let out = tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .expect("маршрутизация не сработала")
+            .expect("recv");
+        assert_eq!(out.data, b"routed");
+        drop(session);
+        drop(manager);
+        drop(client);
+    }
+
+    /// Uni-стрим-диспетчер: валидный кадр маршрутизируется; битый кадр
+    /// дропается; ошибка чтения (reset стрима) — stop стрима, цикл
+    /// продолжается.
+    #[tokio::test]
+    async fn uni_stream_loop_routes_and_survives_bad_frames() {
+        let server = harness::test_server(None, |conn| {
+            Box::pin(async move {
+                // Триггер: ASSOC_ID + порядок (см. выше).
+                let Ok(d) = conn.read_datagram().await else {
+                    return;
+                };
+                let Ok(pkt) = wire::parse_packet(&d) else {
+                    return;
+                };
+                // 1) Битый кадр на стриме — парсинг не удался, дроп.
+                if let Ok(mut s) = conn.open_uni().await {
+                    let _ = s.write_all(&[wire::VERSION, 0x09, 1, 2, 3]).await;
+                    let _ = s.finish();
+                }
+                // 2) Ошибка чтения: часть данных + reset — stop стрима,
+                // цикл продолжается.
+                if let Ok(mut s) = conn.open_uni().await {
+                    let _ = s.write_all(&[wire::VERSION]).await;
+                    let _ = s.reset(0u32.into());
+                }
+                // 3) Валидный кадр — маршрутизация в сессию.
+                if let Ok(mut s) = conn.open_uni().await {
+                    let mut frame = Vec::new();
+                    let ok = wire::encode_packet(
+                        pkt.assoc_id,
+                        0xC0DE,
+                        1,
+                        0,
+                        &pkt.address,
+                        b"uni-ok",
+                        &mut frame,
+                    )
+                    .is_ok();
+                    if ok {
+                        let _ = s.write_all(&frame).await;
+                        let _ = s.finish();
+                    }
+                }
+            })
+        });
+        let client = harness::raw_client(server.addr).await;
+        let manager =
+            UdpSessionManager::spawn(client.conn.clone(), UdpRelayMode::Native, Duration::ZERO);
+        let mut session = manager.new_session().expect("session");
+        let target = Address::ipv4([10, 0, 0, 1], 53);
+        session.send(&target, b"trigger").await.expect("trigger");
+        let out = tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .expect("uni-ответ не пришёл")
+            .expect("recv");
+        assert_eq!(out.data, b"uni-ok");
+        drop(session);
+        drop(manager);
+        drop(client);
+    }
+
+    /// Heartbeat: периодическая датаграмма `[0x05 0x04]` (SPEC §Heartbeat).
+    #[tokio::test]
+    async fn heartbeat_sends_datagram_frames() {
+        let seen: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let cap = seen.clone();
+        let server = harness::test_server(None, move |conn| {
+            let cap = cap.clone();
+            Box::pin(async move {
+                if let Ok(Ok(d)) =
+                    tokio::time::timeout(Duration::from_secs(5), conn.read_datagram()).await
+                {
+                    *cap.lock().unwrap() = Some(d.to_vec());
+                }
+            })
+        });
+        let client = harness::raw_client(server.addr).await;
+        let manager = UdpSessionManager::spawn(
+            client.conn.clone(),
+            UdpRelayMode::Native,
+            Duration::from_millis(50),
+        );
+        let frame = wait_for(Duration::from_secs(5), || seen.lock().unwrap().take()).await;
+        assert_eq!(frame, wire::HEARTBEAT_FRAME.to_vec());
+        // Drop менеджера — abort heartbeat-таска.
+        drop(manager);
+        drop(client);
+    }
+
+    /// Heartbeat без поддержки датаграмм у пира: первая отправка падает
+    /// (`UnsupportedByPeer`) — таск замолкает (документированное отклонение:
+    /// фолбэка нет, keep-alive остаётся на QUIC-стороне).
+    #[tokio::test]
+    async fn heartbeat_goes_quiet_without_datagram_support() {
+        let mut transport = TransportConfig::default();
+        transport.datagram_receive_buffer_size(None);
+        let server = harness::test_server(Some(transport), |_| Box::pin(async {}));
+        let client = harness::raw_client(server.addr).await;
+        // предусловие: пир не анонсировал датаграммы.
+        assert_eq!(client.conn.max_datagram_size(), None);
+        let manager = UdpSessionManager::spawn(
+            client.conn.clone(),
+            UdpRelayMode::Native,
+            Duration::from_millis(50),
+        );
+        // Heartbeat-цикл выходит на первой неудачной отправке; щедрый
+        // запас (≥ 3 интервалов) — loopback, гонок реальной сети нет.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Менеджер работоспособен; паник в тасках не было.
+        assert_eq!(manager.session_count(), 0);
+        drop(manager);
+        drop(client);
+    }
+
+    /// Закрытие соединения: оба диспетчерских цикла завершаются (ошибка
+    /// `read_datagram` / `accept_uni`); менеджер остаётся опросим, его
+    /// Drop — abort тасков.
+    #[tokio::test]
+    async fn dispatch_loops_exit_on_connection_close() {
+        let server = harness::test_server(None, |_| Box::pin(async {}));
+        let client = harness::raw_client(server.addr).await;
+        let manager = UdpSessionManager::spawn_with(
+            client.conn.clone(),
+            UdpRelayMode::Native,
+            Duration::ZERO,
+            Box::new(SeqRng::new(&[7])),
+        );
+        let session = manager.new_session().expect("session");
+        assert_eq!(session.assoc_id(), 7);
+
+        // Закрытие: диспетчеры видят ошибку и выходят.
+        client.conn.close(0u32.into(), b"");
+        // Щедрый запас: на loopback циклы выходят сразу после закрытия.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Таблица сессий не тронута (deregistration — семантика сессии).
+        assert_eq!(manager.session_count(), 1);
+        drop(session);
+        drop(manager);
+        drop(client);
     }
 }

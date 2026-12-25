@@ -276,4 +276,129 @@ mod tests {
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains("hunter2"));
     }
+
+    #[test]
+    fn builders_set_fields() {
+        let opts = ConnectOptions::new("s", "p")
+            .unwrap()
+            .with_client_metadata("aeris-test/1.0")
+            .with_alpn(vec!["h2".into(), "http/1.1".into()])
+            .with_pool(Duration::from_secs(60), Duration::from_secs(45), 3, true);
+        assert_eq!(opts.client_metadata, "aeris-test/1.0");
+        assert_eq!(opts.alpn, vec!["h2".to_string(), "http/1.1".to_string()]);
+        assert_eq!(opts.idle_session_check_interval, Duration::from_secs(60));
+        assert_eq!(opts.idle_session_timeout, Duration::from_secs(45));
+        assert_eq!(opts.min_idle_session, 3);
+        assert!(opts.disable_reuse);
+        // Builders сохраняют валидность.
+        assert!(opts.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_zero_timeouts() {
+        // Handshake/control нулевые — ошибка конфигурации.
+        let mut opts = ConnectOptions {
+            password: "p".into(),
+            ..Default::default()
+        };
+        assert!(opts.validate().is_ok());
+        opts.handshake_timeout = Duration::ZERO;
+        assert!(opts.validate().is_err());
+        opts.handshake_timeout = Duration::from_secs(1);
+        opts.control_write_timeout = Duration::ZERO;
+        assert!(opts.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_zero_pool_intervals() {
+        let mut opts = ConnectOptions {
+            password: "p".into(),
+            ..Default::default()
+        };
+        opts.idle_session_check_interval = Duration::ZERO;
+        assert!(opts.validate().is_err());
+        opts.idle_session_check_interval = Duration::from_secs(30);
+        opts.idle_session_timeout = Duration::ZERO;
+        assert!(opts.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_negative_min_idle() {
+        let opts = ConnectOptions {
+            password: "p".into(),
+            min_idle_session: -1,
+            ..Default::default()
+        };
+        let err = opts.validate().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidConfig);
+        assert_eq!(err.detail(), "min_idle_session must be non-negative");
+    }
+
+    #[test]
+    fn validate_password_checked_first() {
+        // Пустой пароль — ошибка даже при валидных остальных полях.
+        let opts = ConnectOptions::default();
+        let err = opts.validate().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidConfig);
+        assert_eq!(err.detail(), "anytls password is empty");
+    }
+
+    #[test]
+    fn default_struct_fields() {
+        // Default — «для тестов»: пустой секрет/SNI, валидные интервалы.
+        let opts = ConnectOptions::default();
+        assert!(opts.server_name.is_empty());
+        assert!(opts.password.is_empty());
+        assert!(opts.client_metadata.is_empty());
+        assert!(opts.alpn.is_empty());
+        assert_eq!(opts.handshake_timeout, Duration::from_secs(10));
+        assert_eq!(opts.control_write_timeout, Duration::from_secs(5));
+        assert_eq!(opts.idle_session_check_interval, Duration::from_secs(30));
+        assert_eq!(opts.idle_session_timeout, Duration::from_secs(30));
+        assert_eq!(opts.min_idle_session, 0);
+        assert!(!opts.disable_reuse);
+    }
+
+    #[test]
+    fn clone_preserves_all_fields() {
+        let opts = ConnectOptions::new("sni", "pw")
+            .unwrap()
+            .with_client_metadata("md")
+            .with_alpn(vec!["x".into()])
+            .with_pool(Duration::from_secs(11), Duration::from_secs(22), 5, true);
+        let cloned = opts.clone();
+        assert_eq!(cloned.server_name, "sni");
+        assert_eq!(cloned.password, "pw");
+        assert_eq!(cloned.client_metadata, "md");
+        assert_eq!(cloned.alpn, vec!["x".to_string()]);
+        assert_eq!(cloned.handshake_timeout, opts.handshake_timeout);
+        assert_eq!(cloned.control_write_timeout, opts.control_write_timeout);
+        assert_eq!(
+            cloned.idle_session_check_interval,
+            opts.idle_session_check_interval
+        );
+        assert_eq!(cloned.idle_session_timeout, opts.idle_session_timeout);
+        assert_eq!(cloned.min_idle_session, 5);
+        assert!(cloned.disable_reuse);
+    }
+
+    #[test]
+    fn normalize_pool_leaves_large_intervals_untouched() {
+        // Граница: ровно 5s → нормализуется; 5s+1ns — нет.
+        let opts = ConnectOptions::new("s", "p").unwrap().with_pool(
+            Duration::from_secs(5),
+            Duration::from_millis(5_001),
+            0,
+            false,
+        );
+        let norm = opts.normalize_pool();
+        assert_eq!(norm.idle_session_check_interval, Duration::from_secs(30));
+        assert_eq!(
+            norm.idle_session_timeout,
+            Duration::from_millis(5_001),
+            "> 5s — без изменений"
+        );
+        // Нормализация НЕ мутирует исходник.
+        assert_eq!(opts.idle_session_check_interval, Duration::from_secs(5));
+    }
 }

@@ -162,6 +162,9 @@ fn next_conv() -> u16 {
         let mut buf = [0u8; 2];
         let start = aws_lc_rs::rand::fill(&mut buf)
             .map(|_| u32::from(u16::from_be_bytes(buf)))
+            // J (D-54 б3): сбой системного CSPRNG (aws_lc_rs::rand)
+            // не инжектируется из теста — защитная ветка; conv не
+            // секрет, fallback на время допустим.
             .unwrap_or_else(|_| {
                 // Fallback (conv не секрет): время в мс как u32.
                 std::time::SystemTime::now()
@@ -1109,6 +1112,8 @@ impl Drop for MkcpStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Wake;
 
     fn test_cfg() -> MkcpConfig {
         MkcpConfig::default()
@@ -1459,6 +1464,9 @@ mod tests {
                 assert_eq!(s.timestamp, current);
                 assert_eq!(s.option, 0);
             }
+            // D (D-54 б3): ветка паники мертва — flush_send всегда
+            // возвращает DATA-сегменты из send_window; достижима
+            // только при поломке самого теста.
             _ => panic!("expected data"),
         }
         assert_eq!(st.total_in_flight_size, 3);
@@ -1486,6 +1494,9 @@ mod tests {
         let segs = st.flush_send(current);
         match &segs[0] {
             Segment::Data(s) => assert_eq!(s.option, OPTION_CLOSE),
+            // D (D-54 б3): ветка паники мертва — окно непусто,
+            // flush_send возвращает DATA; достижима только при
+            // поломке самого теста.
             _ => panic!("expected data"),
         }
     }
@@ -1522,10 +1533,14 @@ mod tests {
         assert_eq!(segs.len(), 2);
         match &segs[0] {
             Segment::Ack(a) => assert_eq!(a.numbers.len(), 128),
+            // D (D-54 б3): ветка паники мертва — чанк 128 гарантирован
+            // (200 элементов); достижима только при поломке теста.
             _ => panic!("expected ack"),
         }
         match &segs[1] {
             Segment::Ack(a) => assert_eq!(a.numbers.len(), 72),
+            // D (D-54 б3): ветка паники мертва — остаток 72
+            // гарантирован; достижима только при поломке теста.
             _ => panic!("expected ack"),
         }
         // nextFlush = current + max(rto/2, 20) = current + 50.
@@ -1729,5 +1744,876 @@ mod tests {
             .expect("read timeout")
             .unwrap();
         assert_eq!(n, 0, "ожидался EOF после закрытия");
+    }
+
+    // -----------------------------------------------------------------------
+    // D-54 б3: углубление покрытия — детерминированные инъекции состояния
+    // (прямые вызовы flush_once/write_segments/poll_* с управляемым
+    // состоянием и waker-счётчиком; без sleep-гонок).
+    // -----------------------------------------------------------------------
+
+    /// Счётчик пробуждений для ручных `Context` в poll_*-тестах.
+    struct WakeCounter(Arc<AtomicUsize>);
+
+    impl WakeCounter {
+        fn shared() -> Arc<Self> {
+            Arc::new(Self(Arc::new(AtomicUsize::new(0))))
+        }
+        fn count(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Стрим без фоновых задач: poll_*-тесты не требуют рантайма.
+    fn stream_without_tasks(cfg: MkcpConfig) -> (MkcpStream, Arc<Mutex<ConnInner>>) {
+        let inner = Arc::new(Mutex::new(test_inner(cfg)));
+        let stream = MkcpStream {
+            inner: Arc::clone(&inner),
+        };
+        (stream, inner)
+    }
+
+    /// Ожидание предиката над состоянием: yield-цикл + общий таймаут
+    /// (детерминированная замена sleep-гонок).
+    async fn wait_until(
+        inner: &Arc<Mutex<ConnInner>>,
+        pred: impl Fn(&ConnInner) -> bool,
+        limit: Duration,
+    ) {
+        tokio::time::timeout(limit, async {
+            loop {
+                if pred(&lock(inner)) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("состояние достигнуто в пределах таймаута");
+    }
+
+    /// Дать фоновым задачам завершиться (наблюдение `done`) после
+    /// терминализации: возврат функций reader/flusher-циклов.
+    async fn settle_tasks() {
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn cmd_only(conv: u16, cmd: u8, option: u8) -> Segment {
+        Segment::CmdOnly(crate::segment::CmdOnlySegment {
+            conv,
+            cmd,
+            option,
+            sending_next: 0,
+            receiving_next: 0,
+            peer_rto: 0,
+        })
+    }
+
+    fn pending(number: u32, transmit: u32, timeout: u32) -> PendingSegment {
+        PendingSegment {
+            segment: data_seg_to_data(number),
+            transmit,
+            timeout,
+        }
+    }
+
+    fn ack_seg(
+        receiving_window: u32,
+        receiving_next: u32,
+        timestamp: u32,
+        numbers: Vec<u32>,
+    ) -> Segment {
+        Segment::Ack(crate::segment::AckSegment {
+            conv: 0x0102,
+            option: 0,
+            receiving_window,
+            receiving_next,
+            timestamp,
+            numbers,
+        })
+    }
+
+    #[test]
+    fn set_state_active_branch_and_idempotence() {
+        // Ветка `Active => {}` (переход из другого состояния).
+        let mut st = test_inner(test_cfg());
+        st.set_state(ConnState::ReadyToClose);
+        st.set_state(ConnState::Active);
+        assert_eq!(st.state, ConnState::Active);
+        // Идемпотентность: повтор того же состояния — ранний возврат
+        // (state_begin не сдвигается).
+        let begin = st.state_begin;
+        st.set_state(ConnState::Active);
+        assert_eq!(st.state_begin, begin);
+    }
+
+    #[test]
+    fn input_empty_segment_list_is_noop() {
+        let mut st = test_inner(test_cfg());
+        assert_eq!(st.input(&[]), (false, false));
+    }
+
+    #[test]
+    fn input_data_at_receive_window_boundary() {
+        // Оркл: ACK/кэш ставятся только при
+        // `number - recvNext < receivingInFlightSize`.
+        let mut st = test_inner(test_cfg());
+        let window = st.cfg.receiving_in_flight_size();
+        // Ровно на границе (== окно) — ВНЕ окна приёма: deliver/
+        // wake_flush выполняются, но ACK не ставится.
+        let (wake, terminate) = st.input(&[data_seg(0x0102, window, b"outside")]);
+        assert!(wake);
+        assert!(!terminate);
+        assert!(st.ack_list.is_empty());
+        assert!(st.recv_cache.is_empty());
+        // Неупорядоченно (recvNext == 0) — не доставлено.
+        assert!(st.read_buf.is_empty());
+        // Граница окно-1 — ВНУТРИ окна.
+        st.input(&[data_seg(0x0102, window - 1, b"inside")]);
+        assert_eq!(st.ack_list.len(), 1);
+        assert_eq!(st.ack_list[0].number, window - 1);
+        assert!(st.recv_cache.contains_key(&(window - 1)));
+    }
+
+    #[test]
+    fn input_ack_with_empty_numbers_continues() {
+        // Оркл: пустой список ACK → `continue` до wake_flush;
+        // окно приёма и receivingNext обрабатываются ранее.
+        let mut st = test_inner(test_cfg());
+        st.remote_recv_win = 10;
+        let ack = ack_seg(50, 3, st.elapsed(), vec![]);
+        let (wake, terminate) = st.input(&[ack]);
+        assert!(!wake, "пустой ACK-список не будит flush");
+        assert!(!terminate);
+        assert_eq!(st.remote_recv_win, 50, "окно приёма обновлено");
+    }
+
+    #[test]
+    fn input_ack_stale_rtt_not_applied() {
+        // Оркл: RTT обновляется только при `rtt < 10000`; старый
+        // timestamp (≥ 10000 мс) — ACK обрабатывается, RTT нет.
+        let mut st = test_inner(test_cfg());
+        st.send_window.push(pending(5, 1, 0));
+        st.send_next = 6;
+        st.first_unacked = 5;
+        let current = st.elapsed();
+        // timestamp на 10000 мс в прошлом → rtt == 10000 → отказ.
+        let ack = ack_seg(32, 0, current.wrapping_sub(10_000), vec![5]);
+        let (wake, _) = st.input(&[ack]);
+        assert!(wake);
+        // Сегмент удалён (process_ack сработал)...
+        assert!(st.send_window.is_empty());
+        // ...но RTT не тронут (единственный сегмент удалён →
+        // handle_fast_ack при пустом окне — ранний возврат).
+        assert_eq!(st.srtt, 0);
+        assert_eq!(st.rto, 100);
+    }
+
+    #[test]
+    fn process_ack_decrements_in_flight_and_misses() {
+        // Удаление из окна уменьшает totalInFlightSize (оркл
+        // `if c.totalInFlightSize > 0`).
+        let mut st = test_inner(test_cfg());
+        st.send_window.push(pending(0, 1, 0));
+        st.send_window.push(pending(1, 1, 0));
+        st.send_next = 2;
+        st.first_unacked = 0;
+        st.total_in_flight_size = 3; // +1 «на проводе» вне окна
+        assert!(st.process_ack(0));
+        assert_eq!(st.total_in_flight_size, 2);
+        assert_eq!(st.send_window.len(), 1);
+        // total == 0 → вычитание пропускается (не уходит под 0).
+        st.total_in_flight_size = 0;
+        st.send_window.push(pending(2, 1, 0));
+        st.send_next = 3;
+        assert!(st.process_ack(1));
+        assert_eq!(st.total_in_flight_size, 0);
+    }
+
+    #[test]
+    fn process_ack_number_not_in_window() {
+        // Номер проходит гейты (равенство границ не строгое), но
+        // отсутствует в окне → false, окно не тронуто.
+        let mut st = test_inner(test_cfg());
+        st.send_next = 5;
+        st.first_unacked = 5; // пустое окно: firstUnacked == sendNext
+        // 5 + 0x7fffffff: оба гейта проходят (== 0x7fffffff).
+        assert!(!st.process_ack(5u32.wrapping_add(0x7fffffff)));
+        assert!(st.send_window.is_empty());
+        // Гейт 1: номер далеко позади firstUnacked → отказ.
+        assert!(!st.process_ack(0));
+    }
+
+    #[test]
+    fn handle_fast_ack_all_branches() {
+        let mut st = test_inner(test_cfg());
+        // Пустое окно → ранний возврат.
+        st.handle_fast_ack(5);
+        // rto < 3 → reduction == 0 → возврат без изменений.
+        st.rto = 2;
+        st.send_window.push(pending(10, 1, 100));
+        st.handle_fast_ack(15);
+        assert_eq!(st.send_window[0].timeout, 100);
+        // rto = 100 → reduction = 33; transmit > 0, timeout >
+        // reduction → ускорение.
+        st.rto = 100;
+        st.handle_fast_ack(15);
+        assert_eq!(st.send_window[0].timeout, 67);
+        // transmit == 0 → без изменения.
+        st.send_window[0].transmit = 0;
+        st.handle_fast_ack(15);
+        assert_eq!(st.send_window[0].timeout, 67);
+        // number == seg.number → возврат без ускорения.
+        st.send_window[0].transmit = 1;
+        st.handle_fast_ack(10);
+        assert_eq!(st.send_window[0].timeout, 67);
+        // timeout <= reduction → без изменения.
+        st.send_window[0].timeout = 10;
+        st.handle_fast_ack(15);
+        assert_eq!(st.send_window[0].timeout, 10);
+        // number позади сегмента (переполнение > 0x7fffffff) →
+        // возврат.
+        st.send_window[0].timeout = 100;
+        st.handle_fast_ack(200); // 200 - 10 = 190 — не переполнение
+        assert_eq!(st.send_window[0].timeout, 67); // 100 - 33
+        st.handle_fast_ack(5); // 5 - 10 = переполнение → возврат
+        assert_eq!(st.send_window[0].timeout, 67);
+    }
+
+    #[test]
+    fn update_rtt_rejects_huge_and_accepts_boundary() {
+        let mut st = test_inner(test_cfg());
+        // > 0x7fffffff → отказ (оркл: знаковое сравнение).
+        st.update_rtt(0x8000_0000, 0);
+        assert_eq!(st.srtt, 0);
+        st.update_rtt(u32::MAX, 0);
+        assert_eq!(st.srtt, 0);
+        // Ровно 0x7fffffff — проходит (первый замер).
+        st.update_rtt(0x7fff_ffff, 1);
+        assert_eq!(st.srtt, 0x7fff_ffff);
+    }
+
+    #[test]
+    fn on_packet_loss_rto_zero_is_noop() {
+        let mut st = test_inner(test_cfg());
+        st.rto = 0;
+        st.control_window = 100;
+        st.on_packet_loss(100);
+        assert_eq!(st.control_window, 100, "rto == 0 → ранний возврат");
+    }
+
+    #[test]
+    fn ack_and_ping_segments_mark_ready_to_close() {
+        let mut st = test_inner(test_cfg());
+        // Active → option 0.
+        assert_eq!(st.new_ack_segment().option, 0);
+        st.first_unacked = 7;
+        st.recv_next = 3;
+        st.rto = 100;
+        let current = st.elapsed();
+        let ping = st.ping_segment(COMMAND_PING, current);
+        assert!(matches!(
+            ping,
+            Segment::CmdOnly(ref s)
+                if s.option == 0
+                    && s.cmd == COMMAND_PING
+                    && s.sending_next == 7
+                    && s.receiving_next == 3
+                    && s.peer_rto == 100
+        ));
+        assert_eq!(st.last_ping, current);
+        // ReadyToClose → OPTION_CLOSE (закрывающийся узел маркирует
+        // ACK/ping — оркл newAckSegmentLocked/pingSegmentLocked).
+        st.set_state(ConnState::ReadyToClose);
+        assert_eq!(st.new_ack_segment().option, OPTION_CLOSE);
+        let ping = st.ping_segment(COMMAND_PING, st.elapsed());
+        assert!(matches!(ping, Segment::CmdOnly(ref s) if s.option == OPTION_CLOSE));
+    }
+
+    #[test]
+    fn input_terminate_remaining_state_transitions() {
+        // ReadyToClose + TERMINATE → Terminating (не Terminated).
+        let mut st = test_inner(test_cfg());
+        st.set_state(ConnState::ReadyToClose);
+        let (wake, terminate) = st.input(&[cmd_only(0x0102, COMMAND_TERMINATE, 0)]);
+        assert_eq!(st.state, ConnState::Terminating);
+        assert!(!terminate);
+        assert!(!wake, "CmdOnly не будит flush");
+        // PeerTerminating + TERMINATE → без изменений (ветка `_`).
+        let mut st = test_inner(test_cfg());
+        st.set_state(ConnState::PeerTerminating);
+        let (_, terminate) = st.input(&[cmd_only(0x0102, COMMAND_TERMINATE, 0)]);
+        assert_eq!(st.state, ConnState::PeerTerminating);
+        assert!(!terminate);
+        // PeerClosed + TERMINATE → PeerTerminating.
+        let mut st = test_inner(test_cfg());
+        st.set_state(ConnState::PeerClosed);
+        let (_, terminate) = st.input(&[cmd_only(0x0102, COMMAND_TERMINATE, 0)]);
+        assert_eq!(st.state, ConnState::PeerTerminating);
+        assert!(!terminate);
+    }
+
+    #[test]
+    fn flush_acks_deferred_candidates_and_timestamp_gate() {
+        // Отложенные кандидаты (nextFlush > current) + кап 128 +
+        // гейт timestamp (разница >= 0x7fffffff → ACK-timestamp не
+        // обновляется) + пол timeout (rto/2 < 20 → 20).
+        let mut st = test_inner(test_cfg());
+        st.rto = 10; // rto/2 = 5 < 20 → пол 20
+        st.ack_dirty = true;
+        // A: немедленный flush, timestamp 0.
+        st.ack_list.push(AckItem {
+            number: 0,
+            timestamp: 0,
+            next_flush: 0,
+        });
+        // B: немедленный flush, далёкий timestamp → пропускается.
+        st.ack_list.push(AckItem {
+            number: 1,
+            timestamp: 0x8000_0000,
+            next_flush: 0,
+        });
+        // 129 отложенных кандидатов при капе 128.
+        for number in 100..229u32 {
+            st.ack_list.push(AckItem {
+                number,
+                timestamp: 0,
+                next_flush: u32::MAX,
+            });
+        }
+        let current = st.elapsed();
+        let segs = st.flush_acks(current);
+        // Один ACK-сегмент: 2 немедленных + 126 кандидатов = 128.
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].byte_size(), 17 + 4 * 128);
+        // ACK timestamp == 0 (B с 0x80000000 пропущен гейтом).
+        let raw = {
+            let mut raw = vec![0u8; segs[0].byte_size()];
+            segs[0].serialize(&mut raw);
+            raw
+        };
+        assert_eq!(u32::from_be_bytes([raw[12], raw[13], raw[14], raw[15]]), 0);
+        // A/B: nextFlush = current + пол (20).
+        assert_eq!(st.ack_list[0].next_flush, current.wrapping_add(20));
+        assert_eq!(st.ack_list[1].next_flush, current.wrapping_add(20));
+        // Кандидаты не сдвинуты.
+        assert_eq!(st.ack_list[2].next_flush, u32::MAX);
+        assert!(!st.ack_dirty);
+    }
+
+    #[test]
+    fn flush_send_clamps_cwnd_to_remote_window() {
+        // cwnd = min(sendingInFlightSize, remoteRecvWin -
+        // firstUnacked), затем ×20: 1 × 20 = 20 из 30.
+        let mut st = test_inner(test_cfg());
+        st.remote_recv_win = 1;
+        st.first_unacked = 0;
+        for number in 0..30u32 {
+            st.send_window.push(pending(number, 0, 0));
+        }
+        st.send_next = 30;
+        let segs = st.flush_send(st.elapsed());
+        assert_eq!(segs.len(), 20);
+        assert_eq!(st.total_in_flight_size, 20);
+    }
+
+    #[test]
+    fn flush_send_congestion_clamps_cwnd() {
+        // Congestion: cwnd ≤ controlWindow; 32 → 2, ×20 = 40 из 50.
+        let mut st = test_inner(test_cfg());
+        st.cfg.congestion = true;
+        st.control_window = 2;
+        for number in 0..50u32 {
+            st.send_window.push(pending(number, 0, 0));
+        }
+        st.send_next = 50;
+        let segs = st.flush_send(st.elapsed());
+        assert_eq!(segs.len(), 40);
+    }
+
+    #[test]
+    fn flush_send_retransmit_counts_loss() {
+        // Повторная передача (transmit > 0) → lost; при Congestion
+        // считается rate и корректируется controlWindow; timeout =
+        // max(rto, tti) → пол tti.
+        let mut st = test_inner(test_cfg());
+        st.cfg.congestion = true;
+        st.rto = 10; // < tti 50 → timeout = 50
+        st.send_window.push(pending(0, 1, 0)); // повтор → lost
+        st.send_window.push(pending(1, 0, 0)); // первая → total
+        st.send_next = 2;
+        let before_cw = st.control_window;
+        let current = st.elapsed();
+        let segs = st.flush_send(current);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(st.send_window[0].timeout, current.wrapping_add(50));
+        assert_eq!(st.send_window[1].timeout, current.wrapping_add(50));
+        assert_eq!(st.total_in_flight_size, 1);
+        // rate = 1×100/1 = 100 ≥ 15 → controlWindow ×3/4.
+        assert_eq!(st.control_window, before_cw * 3 / 4);
+    }
+
+    #[tokio::test]
+    async fn write_segments_retries_then_gives_up() {
+        // Оркл writeSegments: до 5 попыток, сон 100 мс, итоговая
+        // ошибка игнорируется. IPv4-сокет + IPv6-адрес назначения —
+        // детерминированная ошибка отправки (WSAEADDRNOTAVAIL).
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut codec = PacketCodec::new(&test_cfg()).unwrap();
+        let other: SocketAddr = "[::1]:9".parse().unwrap();
+        let start = tokio::time::Instant::now();
+        write_segments(
+            &socket,
+            other,
+            &mut codec,
+            vec![cmd_only(0x0102, COMMAND_PING, 0)],
+        )
+        .await;
+        // 4 паузы × 100 мс до отказа после 5-й попытки.
+        assert!(
+            start.elapsed() >= Duration::from_millis(350),
+            "оживались повторы с паузами"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_done_plan_is_noop() {
+        // done == true → FlushPlan::Done: без сегментов, без
+        // изменений состояния.
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let inner = Arc::new(Mutex::new(test_inner(test_cfg())));
+        lock(&inner).done = true;
+        let mut codec = PacketCodec::new(&test_cfg()).unwrap();
+        flush_once(&inner, &Arc::new(sink), sink_addr, &mut codec).await;
+        let st = lock(&inner);
+        assert!(st.done);
+        assert_eq!(st.state, ConnState::Active);
+    }
+
+    #[tokio::test]
+    async fn flush_idle_transition_to_terminating() {
+        // Оркл: Active + простой ≥ 30000 мс → ReadyToClose; пустое
+        // окно → Terminating; TERMINATE-ping отправляется.
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let inner = Arc::new(Mutex::new(test_inner(test_cfg())));
+        {
+            let mut st = lock(&inner);
+            st.created = Instant::now() - Duration::from_millis(31_000);
+        }
+        let mut codec = PacketCodec::new(&test_cfg()).unwrap();
+        flush_once(&inner, &Arc::new(sink), sink_addr, &mut codec).await;
+        let st = lock(&inner);
+        assert_eq!(st.state, ConnState::Terminating);
+        assert!(!st.done);
+    }
+
+    #[tokio::test]
+    async fn flush_terminating_timeout_terminates() {
+        // Terminating + > 8000 мс → Terminated + do_terminate.
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let inner = Arc::new(Mutex::new(test_inner(test_cfg())));
+        {
+            let mut st = lock(&inner);
+            st.set_state(ConnState::Terminating);
+            st.state_begin = st.elapsed().wrapping_sub(9_000);
+        }
+        let mut codec = PacketCodec::new(&test_cfg()).unwrap();
+        flush_once(&inner, &Arc::new(sink), sink_addr, &mut codec).await;
+        let st = lock(&inner);
+        assert_eq!(st.state, ConnState::Terminated);
+        assert!(st.done, "do_terminate выполнен");
+    }
+
+    #[tokio::test]
+    async fn flush_peer_terminating_timeout_to_terminating() {
+        // PeerTerminating + > 4000 мс → Terminating.
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let inner = Arc::new(Mutex::new(test_inner(test_cfg())));
+        {
+            let mut st = lock(&inner);
+            st.set_state(ConnState::PeerTerminating);
+            st.state_begin = st.elapsed().wrapping_sub(5_000);
+        }
+        let mut codec = PacketCodec::new(&test_cfg()).unwrap();
+        flush_once(&inner, &Arc::new(sink), sink_addr, &mut codec).await;
+        let st = lock(&inner);
+        assert_eq!(st.state, ConnState::Terminating);
+        assert!(!st.done);
+    }
+
+    #[tokio::test]
+    async fn flush_ready_to_close_timeout_with_pending_window() {
+        // ReadyToClose + > 15000 мс → Terminating; непустое окно
+        // пропускает ранний переход (379); ping по таймеру 3000 мс
+        // добавляется в том же цикле.
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let inner = Arc::new(Mutex::new(test_inner(test_cfg())));
+        {
+            let mut st = lock(&inner);
+            st.set_state(ConnState::ReadyToClose);
+            st.state_begin = st.elapsed().wrapping_sub(16_000);
+            st.last_ping = st.elapsed().wrapping_sub(3_000);
+            st.send_window.push(pending(0, 0, 0));
+            st.send_next = 1;
+        }
+        let mut codec = PacketCodec::new(&test_cfg()).unwrap();
+        flush_once(&inner, &Arc::new(sink), sink_addr, &mut codec).await;
+        let st = lock(&inner);
+        assert_eq!(st.state, ConnState::Terminating);
+        assert!(!st.done);
+    }
+
+    #[tokio::test]
+    async fn flush_normal_plan_terminates_terminated_state() {
+        // Состояние Terminated при done == false достижимо в проде в
+        // окне между input() (установка Terminated) и do_terminate
+        // (установка done) — reader разжимает мьютекс между ними.
+        // flush_once обязан завершить соединение.
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let inner = Arc::new(Mutex::new(test_inner(test_cfg())));
+        lock(&inner).set_state(ConnState::Terminated);
+        let mut codec = PacketCodec::new(&test_cfg()).unwrap();
+        flush_once(&inner, &Arc::new(sink), sink_addr, &mut codec).await;
+        let st = lock(&inner);
+        assert!(st.done);
+        assert_eq!(st.state, ConnState::Terminated);
+    }
+
+    #[test]
+    fn poll_write_empty_buffer_is_ready_zero() {
+        let (mut stream, _inner) = stream_without_tasks(test_cfg());
+        let counter = WakeCounter::shared();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = Pin::new(&mut stream);
+        // Оркл: `Write([])` → (0, nil) — состояние не проверяется.
+        assert!(matches!(
+            pinned.as_mut().poll_write(&mut cx, &[]),
+            Poll::Ready(Ok(0))
+        ));
+    }
+
+    #[test]
+    fn poll_write_closed_state_is_broken_pipe() {
+        // Оркл: не-Active → io.ErrClosedPipe (BrokenPipe).
+        for state in [
+            ConnState::ReadyToClose,
+            ConnState::PeerClosed,
+            ConnState::Terminating,
+            ConnState::PeerTerminating,
+            ConnState::Terminated,
+        ] {
+            let (mut stream, inner) = stream_without_tasks(test_cfg());
+            lock(&inner).set_state(state);
+            let counter = WakeCounter::shared();
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut cx = Context::from_waker(&waker);
+            let mut pinned = Pin::new(&mut stream);
+            // Контракт AsyncWrite: ошибка с kind BrokenPipe
+            // (конструкция — в poll_write).
+            assert!(
+                matches!(
+                    pinned.as_mut().poll_write(&mut cx, b"x"),
+                    Poll::Ready(Err(_))
+                ),
+                "состояние {state:?} — отказ записи"
+            );
+        }
+    }
+
+    #[test]
+    fn poll_write_backpressure_short_write_and_wake() {
+        // write_buffer == mtu → sendingBufferSize == 1: окно растёт
+        // до размера+1 (квирк `<=` оркл), затем backpressure с
+        // короткой записью; освобождение окна будит write-waker.
+        let cfg = MkcpConfig {
+            mtu: 21,
+            write_buffer: 21,
+            read_buffer: 21,
+            ..Default::default()
+        };
+        let (mut stream, inner) = stream_without_tasks(cfg);
+        assert_eq!(stream.mss(), 576, "минимальный mss оркл");
+        let counter = WakeCounter::shared();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = Pin::new(&mut stream);
+
+        // 1200 байт при mss 576: 576 + 576 принимаются (окно 0→1→2),
+        // третий чанк — окно забито (len 2 > 1) → короткая запись.
+        let data = vec![0xa5u8; 1200];
+        assert!(matches!(
+            pinned.as_mut().poll_write(&mut cx, &data),
+            Poll::Ready(Ok(1152))
+        ));
+        {
+            let st = lock(&inner);
+            assert_eq!(st.send_window.len(), 2);
+            assert!(st.write_waker.is_some(), "waker ожидания окна");
+        }
+        // ACK номера 0 → process_ack → signal_write будит.
+        let wakes = counter.count();
+        let ack = ack_seg(32, 0, lock(&inner).elapsed(), vec![0]);
+        lock(&inner).input(&[ack]);
+        assert_eq!(counter.count(), wakes + 1, "signal_write разбудил");
+        assert_eq!(lock(&inner).send_window.len(), 1);
+        // Хвост 48 байт: окно 1 <= 1 → запись проходит полностью.
+        assert!(matches!(
+            pinned.as_mut().poll_write(&mut cx, &data[1152..]),
+            Poll::Ready(Ok(48))
+        ));
+    }
+
+    #[test]
+    fn poll_write_pending_when_window_full_at_entry() {
+        // Окно забито до входа (written == 0) → Pending + waker;
+        // освобождение через receivingNext (состояние Active) →
+        // следующая запись проходит.
+        let cfg = MkcpConfig {
+            mtu: 21,
+            write_buffer: 21,
+            read_buffer: 21,
+            ..Default::default()
+        };
+        let (mut stream, inner) = stream_without_tasks(cfg);
+        {
+            let mut st = lock(&inner);
+            st.send_window.push(pending(0, 0, 0));
+            st.send_window.push(pending(1, 0, 0));
+            st.send_next = 2;
+        }
+        let counter = WakeCounter::shared();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = Pin::new(&mut stream);
+        let wakes = counter.count();
+        assert!(matches!(
+            pinned.as_mut().poll_write(&mut cx, b"x"),
+            Poll::Pending
+        ));
+        assert!(lock(&inner).write_waker.is_some());
+        // receivingNext == 2 → отсечение всего окна → signal_write.
+        let ack = ack_seg(32, 2, lock(&inner).elapsed(), vec![]);
+        lock(&inner).input(&[ack]);
+        assert!(counter.count() > wakes, "окно освобождено — пробуждение");
+        assert_eq!(lock(&inner).state, ConnState::Active);
+        assert!(matches!(
+            pinned.as_mut().poll_write(&mut cx, b"y"),
+            Poll::Ready(Ok(1))
+        ));
+    }
+
+    #[test]
+    fn poll_flush_is_noop_ready() {
+        // Оркл: буферизации сверх окна отправки нет — flush no-op.
+        let (mut stream, _inner) = stream_without_tasks(test_cfg());
+        let counter = WakeCounter::shared();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = Pin::new(&mut stream);
+        assert!(matches!(
+            pinned.as_mut().poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn poll_shutdown_done_immediate() {
+        // done → Ready(Ok) немедленно (идемпотентность).
+        let (mut stream, inner) = stream_without_tasks(test_cfg());
+        lock(&inner).done = true;
+        let counter = WakeCounter::shared();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = Pin::new(&mut stream);
+        assert!(matches!(
+            pinned.as_mut().poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn poll_shutdown_peer_terminating_terminates_now() {
+        // PeerTerminating → Terminated + do_terminate → Ready(Ok).
+        let (mut stream, inner) = stream_without_tasks(test_cfg());
+        lock(&inner).set_state(ConnState::PeerTerminating);
+        let counter = WakeCounter::shared();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = Pin::new(&mut stream);
+        assert!(matches!(
+            pinned.as_mut().poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(lock(&inner).done);
+        assert_eq!(lock(&inner).state, ConnState::Terminated);
+    }
+
+    #[test]
+    fn poll_shutdown_active_pending_then_woken() {
+        // Active → ReadyToClose + Pending; close-waker зарегистрирован;
+        // do_terminate будит (завершение handshake).
+        let (mut stream, inner) = stream_without_tasks(test_cfg());
+        let counter = WakeCounter::shared();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = Pin::new(&mut stream);
+        assert!(matches!(
+            pinned.as_mut().poll_shutdown(&mut cx),
+            Poll::Pending
+        ));
+        assert_eq!(lock(&inner).state, ConnState::ReadyToClose);
+        assert!(lock(&inner).close_waker.is_some());
+        let wakes = counter.count();
+        do_terminate(&inner);
+        assert!(counter.count() > wakes, "close-waker пробуждён");
+        assert!(lock(&inner).done);
+    }
+
+    #[test]
+    fn drop_peer_terminating_terminates() {
+        // Drop при PeerTerminating → terminate_now → do_terminate
+        // (идемпотентный close после удаления стрима).
+        let (stream, inner) = stream_without_tasks(test_cfg());
+        lock(&inner).set_state(ConnState::PeerTerminating);
+        drop(stream);
+        assert!(lock(&inner).done, "Drop завершил соединение");
+        assert_eq!(lock(&inner).state, ConnState::Terminated);
+    }
+
+    #[test]
+    fn drop_active_initiates_close_only() {
+        // Drop при Active → только ReadyToClose (handshake фоновыми
+        // задачами; done не выставляется синхронно).
+        let (stream, inner) = stream_without_tasks(test_cfg());
+        drop(stream);
+        assert_eq!(lock(&inner).state, ConnState::ReadyToClose);
+        assert!(!lock(&inner).done);
+    }
+
+    #[tokio::test]
+    async fn public_constructor_and_accessors() {
+        // MkcpStream::new: валидный конфиг + conv из глобального
+        // счётчика; невалидный → Err до запуска задач.
+        let sa = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let cfg = MkcpConfig {
+            tti: 10,
+            ..Default::default()
+        };
+        let a = MkcpStream::new(Arc::new(sa), sink_addr, cfg.clone()).unwrap();
+        // conv стабилен (любое u16 из счётчика); mss — оркл-формула.
+        let conv = a.conversation();
+        assert_eq!(a.conversation(), conv);
+        assert_eq!(a.mss(), stream_mss(cfg.mtu_v(), 6));
+        // Невалидный конфиг → Err (задачи не запускаются).
+        let sb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bad = MkcpConfig {
+            tti: 1001,
+            ..Default::default()
+        };
+        assert!(MkcpStream::new(Arc::new(sb), sink_addr, bad).is_err());
+    }
+
+    #[tokio::test]
+    async fn reader_drops_junk_and_stays_alive() {
+        // Оркл packetReader.read: ошибка аутентификации → отброс
+        // датаграммы (соединение не рвётся); валидная обёртка с
+        // непарсящимся остатком → тоже отброс; трафик идёт дальше.
+        let sa = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = sa.local_addr().unwrap();
+        let addr_b = sb.local_addr().unwrap();
+        let cfg = MkcpConfig {
+            tti: 10,
+            ..Default::default()
+        };
+        let mut a =
+            MkcpStream::with_conversation(Arc::new(sa), addr_b, cfg.clone(), 0x4242).unwrap();
+        let mut b = MkcpStream::with_conversation(Arc::new(sb), addr_a, cfg, 0x4242).unwrap();
+
+        // Мусор с испорченным FNV → Err(Auth) → отброс.
+        let src = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut junk = crate::auth::simple_seal(b"payload that never parses");
+        junk[0] ^= 0xff;
+        src.send_to(&junk, addr_b).await.unwrap();
+        // Валидная simple-обёртка, внутри 3 байта (< минимального
+        // сегмента) → parse_all пуст → отброс.
+        let valid_junk = crate::auth::simple_seal(&[1, 2, 3]);
+        src.send_to(&valid_junk, addr_b).await.unwrap();
+
+        // Соединение живо: настоящий трафик доставляется.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        a.write_all(b"alive").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(5), b.read(&mut buf))
+            .await
+            .expect("read timeout")
+            .unwrap();
+        assert_eq!(&buf[..n], b"alive");
+        assert_eq!(b.conversation(), 0x4242);
+        // Состояние B не постраало от мусора.
+        // (проверка через публичный доступ невозможен — состояние
+        // видно косвенно: чтение работает.)
+    }
+
+    #[tokio::test]
+    async fn full_close_handshake_both_sides_terminate() {
+        // Полный handshake: обе стороны инициализируют close →
+        // ReadyToClose → Terminating → обмен TERMINATE → каждая
+        // сторона получает TERMINATE другой в состоянии Terminating →
+        // Terminated + terminate (reader-путь do_terminate) → задачи
+        // видят done и возвращаются.
+        let sa = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = sa.local_addr().unwrap();
+        let addr_b = sb.local_addr().unwrap();
+        let cfg = MkcpConfig {
+            tti: 10,
+            ..Default::default()
+        };
+        let mut a =
+            MkcpStream::with_conversation(Arc::new(sa), addr_b, cfg.clone(), 0x4242).unwrap();
+        let mut b = MkcpStream::with_conversation(Arc::new(sb), addr_a, cfg, 0x4242).unwrap();
+        let inner_a = Arc::clone(&a.inner);
+        let inner_b = Arc::clone(&b.inner);
+
+        use tokio::io::AsyncWriteExt;
+        let handle_a = tokio::spawn(async move { a.shutdown().await.unwrap() });
+        let handle_b = tokio::spawn(async move { b.shutdown().await.unwrap() });
+
+        // Обе стороны достигают терминализации (обмен TERMINATE).
+        wait_until(&inner_a, |st| st.done, Duration::from_secs(15)).await;
+        wait_until(&inner_b, |st| st.done, Duration::from_secs(15)).await;
+        // Задачи reader/flusher видят done и завершают циклы.
+        settle_tasks().await;
+        // Завершённые shutdown-будущности не паникуют.
+        tokio::time::timeout(Duration::from_secs(5), handle_a)
+            .await
+            .expect("a shutdown")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle_b)
+            .await
+            .expect("b shutdown")
+            .unwrap();
+        assert!(lock(&inner_a).done && lock(&inner_b).done);
     }
 }

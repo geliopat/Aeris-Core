@@ -2,6 +2,11 @@
 //! control lane is small and immediate (overflow closes the session), bulk
 //! lane drops the oldest events and counts drops. The writer thread blocks
 //! on [`EventQueue::pop`]; the runtime never blocks on a slow client.
+//!
+//! Delivery order (D-53 resolution): [`EventQueue::pop`] serves the oldest
+//! Control/Result message before any Bulk message — control events must not
+//! queue behind the bulk backlog (IPC-CONTRACT §6 «control (сразу, не
+//! отбрасываются)»); within equal priority the order is push order (FIFO).
 
 use crate::contract::{ServerMessage, streams};
 use std::collections::VecDeque;
@@ -139,9 +144,27 @@ impl EventQueue {
     }
 
     /// Blocks until a message is available or the queue is closed.
+    ///
+    /// Delivery order honours the backpressure contract (§6): the oldest
+    /// Control/Result message is served before any Bulk message, so a
+    /// control event never waits behind the bulk backlog. Within equal
+    /// priority the order is push order (FIFO).
     pub fn pop(&self) -> Option<ServerMessage> {
         let mut guard = lock(&self.state);
         loop {
+            // Prefer the oldest Control/Result message over any Bulk
+            // message (control is immediate, §6).
+            if let Some(position) = guard
+                .messages
+                .iter()
+                .position(|(lane, _)| *lane != Lane::Bulk)
+            {
+                // The position came from this deque under this lock, so the
+                // removal cannot fail.
+                let (_, message) = guard.messages.remove(position).expect("queued");
+                return Some(message);
+            }
+            // No reliable message queued: serve the oldest bulk (FIFO).
             if let Some((_, message)) = guard.messages.pop_front() {
                 return Some(message);
             }
@@ -173,6 +196,11 @@ fn stream_name(message: &ServerMessage) -> &str {
     }
 }
 
+/// Locks the queue state, recovering from a poisoned lock instead of
+/// propagating the panic. The guarded data is a plain message deque with no
+/// invariant a panicked writer could violate, so a poisoned lock here means
+/// "another thread panicked elsewhere", not "the queue is corrupt" — keeping
+/// the queue serviceable avoids cascading one panic into every lane user.
 fn lock(state: &Mutex<Queued>) -> MutexGuard<'_, Queued> {
     state
         .lock()
@@ -227,6 +255,48 @@ mod tests {
             ServerMessage::Event { seq, .. } => assert_eq!(seq, 1),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn default_queue_matches_new() {
+        // D-54: the Default impl must behave identically to new() —
+        // push/pop/close all work on a default-constructed queue.
+        let queue = EventQueue::default();
+        assert_eq!(
+            queue.push(Lane::Control, event(streams::STATUS, 1)),
+            PushOutcome::Accepted
+        );
+        assert!(queue.pop().is_some());
+        queue.close();
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn bulk_displacement_counts_non_event_under_empty_stream() {
+        // D-54: the stream_name fallback for non-Event messages — a
+        // displaced Result in the bulk lane is counted under the empty
+        // stream name without panicking (the drop accounting must stay
+        // total for whatever the producers push).
+        let queue = EventQueue::new();
+        for index in 0..crate::contract::BULK_LANE_CAPACITY {
+            assert_eq!(
+                queue.push(
+                    Lane::Bulk,
+                    ServerMessage::result_ok(index as u64, serde_json::json!({})),
+                ),
+                PushOutcome::Accepted
+            );
+        }
+        // One more non-Event push displaces the oldest Result.
+        assert_eq!(
+            queue.push(
+                Lane::Bulk,
+                ServerMessage::result_ok(999, serde_json::json!({})),
+            ),
+            PushOutcome::Accepted
+        );
+        let dropped = queue.drain_dropped();
+        assert_eq!(dropped, vec![("".to_owned(), 1u64)]);
     }
 
     #[test]
