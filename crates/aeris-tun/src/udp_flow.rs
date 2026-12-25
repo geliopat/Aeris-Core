@@ -86,8 +86,11 @@ pub enum EnqueueOutcome {
     DroppedFlowFull,
     /// The NIC pending cap hit: dropped with the diagnostic counter.
     DroppedNicCap,
-    /// The registry is closed: dropped (the handler side observes EOF
-    /// via dequeue).
+    /// The registry or the target flow is closed: dropped (the
+    /// handler side observes EOF via dequeue). The C.7d2 amendment
+    /// extended the variant from the registry-level close to the
+    /// per-flow close ([`UdpFlowRegistry::close`]) - a late enqueue
+    /// into a closed flow refuses here too (documented).
     DroppedFlowClosed,
 }
 
@@ -114,7 +117,8 @@ pub struct UdpFlowStats {
     pub dropped_flow_full: u64,
     /// Drops: NIC pending cap.
     pub dropped_nic_cap: u64,
-    /// Drops: closed registry.
+    /// Drops: closed registry or closed target flow (the C.7d2
+    /// per-flow close shares the counter).
     pub dropped_closed: u64,
 }
 
@@ -158,6 +162,16 @@ impl UdpFlowRegistry {
             return EnqueueOutcome::DroppedFlowClosed;
         }
         let key = datagram.flow_key();
+        // A closed flow refuses late datagrams (the C.7d2 per-flow
+        // close: the variant semantics extended from the registry
+        // level; the drain-first discipline stands - pending bytes
+        // still dequeue, then EOF).
+        if let Some(flow) = self.flows.get(&key)
+            && flow.closed
+        {
+            self.stats.dropped_closed += 1;
+            return EnqueueOutcome::DroppedFlowClosed;
+        }
         // Existing-flow overflow: per-flow diagnostic first (the two
         // reference limits are equal at 1024 — with the global gate
         // first this outcome would be unreachable, i.e. a dead
@@ -212,6 +226,25 @@ impl UdpFlowRegistry {
         for flow in self.flows.values_mut() {
             flow.closed = true;
         }
+    }
+
+    /// Close ONE flow (the C.7d2 consumer surface): the flow drains
+    /// its pending datagrams first, then reports EOF (the closeAll
+    /// discipline per flow). A late enqueue into the closed flow
+    /// refuses with [`EnqueueOutcome::DroppedFlowClosed`] (the variant
+    /// semantics extended - documented). Unknown keys are inert (no
+    /// allocation on read - the dequeue discipline stands).
+    pub fn close(&mut self, key: &UdpFlowKey) {
+        if let Some(flow) = self.flows.get_mut(key) {
+            flow.closed = true;
+        }
+    }
+
+    /// Iterate the materialised flow keys (the consumer pipeline's
+    /// flow detection - C.7d3). The HashMap order is NOT stable:
+    /// tests collect and sort for determinism (D-54).
+    pub fn flow_keys(&self) -> impl Iterator<Item = &UdpFlowKey> + '_ {
+        self.flows.keys()
     }
 
     /// Number of materialised flows (diagnostics; idle reclamation
@@ -413,6 +446,66 @@ mod tests {
         // Unknown flow after close: UnknownFlow (no allocation on read).
         assert_eq!(registry.dequeue(&key(9999)), DequeueOutcome::UnknownFlow);
         assert_eq!(registry.pending_total(), 0);
+    }
+
+    #[test]
+    fn per_flow_close_drains_then_eof_and_refuses_late() {
+        let mut registry = UdpFlowRegistry::new();
+        registry.enqueue(datagram(1000, 53, b"pending"));
+        registry.enqueue(datagram(2000, 53, b"other"));
+
+        // Close ONE flow: the other stays open.
+        registry.close(&key(1000));
+        // The closed flow drains its pending datagram first, THEN EOF
+        // (the closeAll discipline per flow).
+        assert!(matches!(
+            registry.dequeue(&key(1000)),
+            DequeueOutcome::Datagram(_)
+        ));
+        assert_eq!(registry.dequeue(&key(1000)), DequeueOutcome::Eof);
+        // A late enqueue into the closed flow refuses (the extended
+        // variant semantics - the shared dropped_closed counter).
+        assert_eq!(
+            registry.enqueue(datagram(1000, 53, b"late")),
+            EnqueueOutcome::DroppedFlowClosed
+        );
+        assert_eq!(registry.stats().dropped_closed, 1);
+        // The open flow still enqueues and dequeues.
+        assert_eq!(
+            registry.enqueue(datagram(2000, 53, b"fresh")),
+            EnqueueOutcome::Queued
+        );
+        assert!(matches!(
+            registry.dequeue(&key(2000)),
+            DequeueOutcome::Datagram(_)
+        ));
+        // Unknown key: inert (no allocation on read).
+        registry.close(&key(9999));
+        assert_eq!(registry.flow_count(), 2);
+        // The registry-level close still covers everything: the open
+        // flow drains its remaining datagram first, then EOF.
+        registry.close_all();
+        assert!(registry.is_closed());
+        assert!(matches!(
+            registry.dequeue(&key(2000)),
+            DequeueOutcome::Datagram(_)
+        ));
+        assert_eq!(registry.dequeue(&key(2000)), DequeueOutcome::Eof);
+    }
+
+    #[test]
+    fn flow_keys_lists_materialised_flows() {
+        let mut registry = UdpFlowRegistry::new();
+        assert_eq!(registry.flow_keys().count(), 0);
+        registry.enqueue(datagram(1000, 53, b"a"));
+        registry.enqueue(datagram(2000, 53, b"b"));
+        registry.enqueue(datagram(1000, 443, b"c"));
+        // The full-cone key merges the destinations: two materialised
+        // flows (the HashMap order is unstable - sort for the
+        // determinism check, D-54).
+        let mut keys: Vec<u16> = registry.flow_keys().map(|k| k.src_port).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![1000, 2000]);
     }
 
     #[test]

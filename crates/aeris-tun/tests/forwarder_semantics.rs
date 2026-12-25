@@ -142,32 +142,32 @@ fn full_forward_cycle_from_config() {
 
     // 1. TCP dispatch.
     assert_eq!(
-        forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+        forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
         StepOutcome::TcpDispatched
     );
     // 2. UDP into the full-cone registry.
     assert_eq!(
-        forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+        forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
         StepOutcome::UdpEnqueued(EnqueueOutcome::Queued)
     );
     // 3. Excluded destination: dropped excluded (no leak through the
     //    tunnel — the wiring exception list is consumed).
     assert_eq!(
-        forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+        forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
         StepOutcome::DroppedExcluded
     );
     // 4. Multicast: silent filter drop.
     assert_eq!(
-        forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+        forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
         StepOutcome::DroppedFiltered
     );
     // 5. Loopback UDP: reflected back to the device.
     assert_eq!(
-        forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+        forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
         StepOutcome::UdpReflected
     );
     // Empty ring afterwards.
-    assert_eq!(forwarder.pump_step(&mut dispatch).unwrap(), None);
+    assert_eq!(forwarder.pump_step(&mut dispatch, 0).unwrap(), None);
 
     // Stats: every frame accounted exactly once.
     let stats: &ForwardStats = forwarder.stats();
@@ -236,7 +236,7 @@ fn closed_registry_drops_through_forwarder() {
     forwarder.registry_mut().close_all();
     let mut dispatch = RecordingDispatch::default();
 
-    let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+    let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
     assert_eq!(
         outcome,
         StepOutcome::UdpEnqueued(EnqueueOutcome::DroppedFlowClosed)
@@ -244,7 +244,7 @@ fn closed_registry_drops_through_forwarder() {
     assert_eq!(forwarder.stats().udp_dropped, 1);
     assert_eq!(forwarder.stats().udp_enqueued, 0);
     // The loop keeps running (the reference loop never stops on drops).
-    assert_eq!(forwarder.pump_step(&mut dispatch).unwrap(), None);
+    assert_eq!(forwarder.pump_step(&mut dispatch, 0).unwrap(), None);
 }
 
 /// Configured broadcast address drops silently (policy context).
@@ -266,7 +266,7 @@ fn configured_broadcast_address_drops() {
     let mut forwarder = Forwarder::new(device, policy, wiring);
     let mut dispatch = RecordingDispatch::default();
 
-    let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+    let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
     assert_eq!(outcome, StepOutcome::DroppedFiltered);
     assert_eq!(forwarder.stats().dropped_filtered, 1);
     assert!(dispatch.tcp.is_empty());
@@ -282,7 +282,76 @@ fn configured_broadcast_address_drops() {
     ));
     let mut forwarder2 = Forwarder::new(device2, ForwardPolicy::default(), wiring2);
     assert_eq!(
-        forwarder2.pump_step(&mut dispatch).unwrap().unwrap(),
+        forwarder2.pump_step(&mut dispatch, 0).unwrap().unwrap(),
         StepOutcome::TcpDispatched
     );
+}
+
+/// An IPv4 fragment frame (the unit suite carries the grammar matrix;
+/// this file carries the END-TO-END reassembly cycle).
+fn v4_fragment(
+    protocol: u8,
+    src: [u8; 4],
+    dst: [u8; 4],
+    id: u16,
+    offset_bytes: u16,
+    more: bool,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut frame = v4_frame(protocol, src, dst, payload);
+    frame[4..6].copy_from_slice(&id.to_be_bytes());
+    // The flags/fragment word: bits 12..0 = the offset field in
+    // 8-byte units, bit 13 = MF (0x2000 in the high byte).
+    let word = (offset_bytes / 8) | if more { 0x2000 } else { 0 };
+    frame[6..8].copy_from_slice(&word.to_be_bytes());
+    frame
+}
+
+/// The fragmentation cycle end-to-end: fragments buffer, the
+/// completion re-enters the pipeline (depth 1) and dispatches the
+/// synthetic CLEAN frame through the config wiring.
+#[test]
+fn fragment_reassembly_cycle_from_config() {
+    let wiring = config_wiring(&[]);
+    let src = [198, 51, 100, 1];
+    let dst = [203, 0, 113, 2];
+    let mut device = FakeTunDevice::new("aeris0", 1500);
+    device.start_session().unwrap();
+    device.push_rx_frame(v4_fragment(PROTO_TCP, src, dst, 7, 0, true, b"AAAAAAAA"));
+    device.push_rx_frame(v4_fragment(PROTO_TCP, src, dst, 7, 8, false, b"BBBBBBBB"));
+    let mut forwarder = Forwarder::new(device, ForwardPolicy::default(), wiring);
+    let mut dispatch = RecordingDispatch::default();
+
+    // 1. The first fragment buffers.
+    assert_eq!(
+        forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+        StepOutcome::FragmentPending
+    );
+    // 2. The completion re-enters and dispatches the synthetic frame.
+    assert_eq!(
+        forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+        StepOutcome::TcpDispatched
+    );
+    // Empty ring afterwards.
+    assert_eq!(forwarder.pump_step(&mut dispatch, 0).unwrap(), None);
+
+    let stats = forwarder.stats();
+    assert_eq!(stats.frames_read, 2);
+    assert_eq!(stats.fragments_buffered, 1);
+    assert_eq!(stats.reassembled, 1);
+    assert_eq!(stats.tcp_dispatched, 1);
+
+    // The dispatched frame: the synthetic CLEAN header (atomic, the
+    // identification round-trips the wire field, the checksum fresh
+    // under the INDEPENDENT oracle) and the concatenated payload.
+    assert_eq!(dispatch.tcp.len(), 1);
+    let dispatched = &dispatch.tcp[0];
+    let header = Ipv4Header::parse(dispatched).expect("grammar valid");
+    assert_eq!(header.id(), 7);
+    assert_eq!(header.total_len(), 36);
+    assert!(!header.is_fragment());
+    assert!(header.verify_checksum(), "v4 header checksum");
+    let mut expected = b"AAAAAAAA".to_vec();
+    expected.extend_from_slice(b"BBBBBBBB");
+    assert_eq!(&dispatched[20..], &expected);
 }

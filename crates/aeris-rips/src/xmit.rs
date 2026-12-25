@@ -600,6 +600,29 @@ impl TxControl {
         self.timed_at_ns = None;
     }
 
+    /// Marks the whole outstanding flight lost and arms recovery
+    /// (reference `shrink` lines 941-945, C.7d2 PMTUD): the path could
+    /// not carry the flight, so recovery starts at the send edge
+    /// (`recover = lost = snd.nxt`), the resend cursor restarts at the
+    /// first retransmit window's end (`resent` - the caller already
+    /// sent that window), the head-of-line clock arms, and the pending
+    /// measurement clears (Karn). The armed tail-loss probe clears too
+    /// (the loss-event parity of [`TxControl::begin_recovery`]).
+    ///
+    /// The controller is NOT fed a loss event: a PMTUD shrink is not
+    /// congestion - the reference shrink leaves `cwnd`/`ssthresh`
+    /// untouched (line 941 comment: "as what is lost, without the way
+    /// taking less for it").
+    pub fn mark_flight_lost(&mut self, snd_nxt: Value, resend_end: Value, now_ns: u64) {
+        self.recovering = true;
+        self.recover = snd_nxt;
+        self.lost = snd_nxt;
+        self.resent = resend_end;
+        self.head_at_ns = Some(now_ns);
+        self.timed_at_ns = None;
+        self.tlp_active = false;
+    }
+
     /// Bytes still outstanding on the wire (reference `flight` parity
     /// via [`SackScoreboard::flight_size`]).
     #[must_use]
@@ -2172,6 +2195,31 @@ mod tests {
         ));
         // The cursor jumped behind the new una: clamped up.
         assert_eq!(tx.resent().raw(), 2000);
+    }
+
+    // ── PMTUD loss marking (C.7d2) ────────────────────────────────
+
+    #[test]
+    fn mark_flight_lost_arms_recovery_without_touching_the_window() {
+        // The reference shrink bookkeeping (941-945): the whole flight
+        // is lost, recovery arms at the send edge, the resend cursor
+        // restarts at the first window's end, the head clock arms and
+        // the measurement clears. The controller window stays untouched
+        // (PMTUD is not congestion).
+        let mut tx = TxControl::new(
+            65_536,
+            CongestionAlgorithm::Cubic,
+            CongestionConfig::new(500).expect("test mss is in the config domain"),
+        );
+        tx.start_measurement(1_000);
+        let cwnd_before = tx.cwnd();
+        tx.mark_flight_lost(Value::from_raw(3000), Value::from_raw(1501), 2_000);
+        assert!(tx.recovering());
+        assert_eq!(tx.lost().raw(), 3000);
+        assert_eq!(tx.resent().raw(), 1501);
+        assert_eq!(tx.head_at_ns(), Some(2_000));
+        assert!(!tx.measurement_armed(), "the anchor cleared (Karn)");
+        assert_eq!(tx.cwnd(), cwnd_before, "PMTUD is not congestion");
     }
 
     // ── Coverage-fill tests: implicit else branches and guards ────

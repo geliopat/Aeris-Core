@@ -36,6 +36,12 @@
 //!   system clock). The consumer-driven APIs ([`TcpTerminator::
 //!   drain_payloads`], [`TcpTerminator::tick_all`]) take `now_ns`
 //!   from the caller (contract decision 9 signature).
+//! - C.7d2 amendment: [`TcpSessionRegistry::apply_pmtud`] feeds the
+//!   ICMP error reports into the sessions (the reference `undelivered`
+//!   dispatch); [`TcpTerminator::new`] gained the FOURTH parameter -
+//!   the identification source for the ICMP reply path (API change
+//!   from the d1 signature, documented); `on_icmp` delegates to
+//!   [`IcmpHandler`].
 
 use std::collections::HashMap;
 
@@ -46,6 +52,7 @@ use aeris_rips::tcp::{Flags, MIN_SEND_MSS};
 
 use crate::device::DEFAULT_TUN_MTU;
 use crate::forwarder::FrameDispatch;
+use crate::icmp_handler::{IcmpHandler, IcmpOutcome};
 use crate::tcp_wire::{ParsedTcpFrame, ReplyTarget, TcpAddr, TcpWireFamily, parse_tcp_frame};
 
 /// Session capacity: 1024 (the gvisor-forwarder limit recorded in the
@@ -182,6 +189,21 @@ pub enum AdmissionOutcome {
     DroppedAdmission,
 }
 
+/// The outcome of [`TcpSessionRegistry::apply_pmtud`] (C.7d2): what
+/// the PMTUD report found at the quoted session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmtudOutcome {
+    /// The session shrank its send MSS (the report carried an MTU);
+    /// the owed retransmit segments ride the replies.
+    Shrunk,
+    /// The session's opening aborted (the report carried no MTU -
+    /// `errTCPUnreachable`; no frame goes out).
+    Unreachable,
+    /// The quoted flow is unknown: silence (the reference `c == nil`
+    /// parity).
+    UnknownFlow,
+}
+
 /// The registry diagnostics (drop diagnostics per contract decision 5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TcpSessionStats {
@@ -206,6 +228,19 @@ pub struct TcpSessionStats {
     /// Reply serialization failures (the wire encoder rejected a
     /// segment - an internal invariant break; counted, never panics).
     pub reply_encode_drops: u64,
+    /// PMTUD reports applied to a known session through
+    /// [`TcpSessionRegistry::apply_pmtud`] (the counter records the
+    /// reported event - the engine guards may still no-op it; C.7d2).
+    pub pmtud_shrunk: u64,
+    /// Unreachable reports that aborted a known opening session
+    /// (C.7d2).
+    pub pmtud_unreachable: u64,
+    /// Echo requests answered (reply frames produced by the ICMP
+    /// handler; C.7d2 - the terminator counts the outcome).
+    pub icmp_echo_replies: u64,
+    /// Echo replies dropped before the wire (ISS exhaustion / the
+    /// fragment floor; C.7d2).
+    pub icmp_reply_drops: u64,
 }
 
 /// One session: the engine + the reply addressing + the activity stamp
@@ -256,6 +291,13 @@ impl TcpSessionRegistry {
     #[must_use]
     pub fn stats(&self) -> &TcpSessionStats {
         &self.stats
+    }
+
+    /// Mutable diagnostics access (the C.7d2 terminator layer counts
+    /// the ICMP outcomes through it; the registry itself counts the
+    /// admission/PMTUD events inline).
+    pub fn stats_mut(&mut self) -> &mut TcpSessionStats {
+        &mut self.stats
     }
 
     /// The live session count.
@@ -449,6 +491,45 @@ impl TcpSessionRegistry {
         true
     }
 
+    /// Apply one PMTUD report to the quoted session (C.7d2, the
+    /// reference `undelivered` dispatch 628-632): an MTU hint shrinks
+    /// the send MSS (the owed retransmit segments ride `replies`); no
+    /// hint aborts the opening (`errTCPUnreachable` - the abort emits
+    /// NO frame, so the outbox stays untouched here). An unknown flow
+    /// is silence (the reference `c == nil` parity); the session goes
+    /// terminal through the engine error and reclaims on the next
+    /// tick/sweep (the lazy discipline stands).
+    pub fn apply_pmtud(
+        &mut self,
+        key: &TcpSessionKey,
+        seq: Value,
+        mtu_hint: u32,
+        ip_size: u32,
+        now_ns: u64,
+        replies: &mut Vec<Vec<u8>>,
+    ) -> PmtudOutcome {
+        let Some(session) = self.sessions.get_mut(key) else {
+            // Unknown flow: silence (reference parity - the report
+            // quotes a connection the stack does not hold).
+            return PmtudOutcome::UnknownFlow;
+        };
+        session.last_activity_ns = now_ns;
+        if mtu_hint == 0 {
+            // No MTU: the opening wait ends (the reference
+            // unreachable branch). The abort emits no frame - no
+            // outbox drain runs (AGENTS §3: no dead work).
+            session.engine.unreachable(seq);
+            self.stats.pmtud_unreachable += 1;
+            return PmtudOutcome::Unreachable;
+        }
+        session.engine.shrink(seq, mtu_hint, ip_size, now_ns);
+        let outbox = session.engine.take_outbox();
+        let target = session.reply_target;
+        Self::serialize_outbox(outbox, &target, &mut self.stats, replies);
+        self.stats.pmtud_shrunk += 1;
+        PmtudOutcome::Shrunk
+    }
+
     /// Drain the received payloads of every session (contract decision
     /// 9): `(key, bytes)` pairs ride `out`; the read's ACK obligation
     /// (the engine emits it inside `read`) rides `replies`. The shelf
@@ -538,20 +619,32 @@ impl TcpSessionRegistry {
 pub struct TcpTerminator {
     registry: TcpSessionRegistry,
     clock: Box<dyn TimeSource>,
+    icmp: IcmpHandler,
     replies: Vec<Vec<u8>>,
 }
 
 impl TcpTerminator {
-    /// Build the terminator over the injected ISS source, profile and
-    /// clock.
+    /// Build the terminator over the injected ISS source, profile,
+    /// clock and the identification source for the ICMP reply path
+    /// (the C.7d2 amendment: the FOURTH parameter - an API change
+    /// from the d1 signature, documented; the reference draws its
+    /// identification from a per-path counter group with a random
+    /// seed, Aeris injects one sequence per producer - the collision
+    /// posture stays probabilistic in both, D-54 keeps the tests
+    /// deterministic).
     pub fn new(
         iss: impl IssSource + 'static,
         profile: TcpTerminationProfile,
         clock: impl TimeSource + 'static,
+        frag_ids: impl IssSource + 'static,
     ) -> Self {
+        // The ICMP handler rides the profile MTU (the echo replies
+        // fragment through the same device bound the sessions use).
+        let mtu = profile.mtu;
         Self {
             registry: TcpSessionRegistry::new(iss, profile),
             clock: Box::new(clock),
+            icmp: IcmpHandler::new(mtu, frag_ids),
             replies: Vec::new(),
         }
     }
@@ -606,9 +699,22 @@ impl FrameDispatch for TcpTerminator {
             .ingest_frame(&parsed, now_ns, &mut self.replies);
     }
 
-    fn on_icmp(&mut self, _frame: &[u8]) {
-        // The ICMP handlers join with C.7d2 (contract boundary): the
-        // terminator acknowledges the dispatch without consuming.
+    fn on_icmp(&mut self, frame: &[u8]) {
+        // The C.7d2 delegation: the handler answers echo requests and
+        // feeds the PMTUD reports into the registry; the terminator
+        // counts the reply/drop diagnostics from the outcome (the
+        // registry counts its own PMTUD events inline).
+        let now_ns = self.clock.now_ns();
+        match self
+            .icmp
+            .handle(frame, &mut self.registry, &mut self.replies, now_ns)
+        {
+            IcmpOutcome::EchoReply => self.registry.stats_mut().icmp_echo_replies += 1,
+            IcmpOutcome::ReplyDroppedIss | IcmpOutcome::ReplyDroppedFragment => {
+                self.registry.stats_mut().icmp_reply_drops += 1;
+            }
+            _ => {}
+        }
     }
 
     fn drain_replies(&mut self, out: &mut Vec<Vec<u8>>) {
@@ -659,6 +765,9 @@ mod tests {
     const REMOTE: [u8; 4] = [203, 0, 113, 2];
     const PEER_SEQ: u32 = 1000;
     const ISS: u32 = 1234;
+    /// The identification seed for the ICMP reply path (distinct from
+    /// the session ISS sequence - the two producers draw independently).
+    const FRAG_ID_SEED: u32 = 0x5100_0000;
 
     /// A v4 frame carrying the TCP segment.
     fn v4_frame(payload: &[u8]) -> Vec<u8> {
@@ -755,6 +864,63 @@ mod tests {
             dst: TcpAddr::V4(REMOTE),
             dst_port: 80,
         }
+    }
+
+    /// A v4 ICMP echo request frame (LOCAL -> REMOTE): type 8 code 0,
+    /// the fixed ident/seq, the payload filler. The inbound checksum
+    /// posture does not verify it either way; computed for grammar
+    /// completeness.
+    fn echo_request_frame(payload_len: usize) -> Vec<u8> {
+        let mut icmp = vec![8, 0, 0, 0];
+        icmp.extend_from_slice(&0x1234u16.to_be_bytes()); // ident
+        icmp.extend_from_slice(&0x5678u16.to_be_bytes()); // seq
+        icmp.resize(8 + payload_len, 0xAB); // payload
+        let xsum = aeris_rips::checksum::compute(&icmp);
+        icmp[2..4].copy_from_slice(&xsum.to_be_bytes());
+        v4_icmp_frame(&icmp)
+    }
+
+    /// An ICMP error frame (v4 type 3 code 4) quoting the stack's
+    /// outgoing segment: the embedded header REMOTE -> LOCAL with the
+    /// TCP ports 80 -> src_port and the given sequence (the reference
+    /// `undelivered` extraction reverses it into the incoming frame
+    /// key). The Next-Hop MTU rides the message bytes 6..8.
+    fn frag_needed_frame(src_port: u16, seq: u32, mtu: u16) -> Vec<u8> {
+        // The embedded TCP segment head (the ports + the sequence).
+        let mut embedded_tcp = vec![0u8; 20];
+        embedded_tcp[0..2].copy_from_slice(&80u16.to_be_bytes()); // src (stack)
+        embedded_tcp[2..4].copy_from_slice(&src_port.to_be_bytes()); // dst (OS)
+        embedded_tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        embedded_tcp[12] = 5 << 4; // data offset 20
+        // The embedded v4 header: REMOTE -> LOCAL, protocol TCP.
+        let mut embedded = vec![0x45, 0x00, 0, 0, 0, 1, 0, 0, 64, 6, 0, 0];
+        embedded.extend_from_slice(&REMOTE);
+        embedded.extend_from_slice(&LOCAL);
+        embedded.extend_from_slice(&embedded_tcp);
+        let total = embedded.len() as u16;
+        embedded[2..4].copy_from_slice(&total.to_be_bytes());
+        let xsum = aeris_rips::checksum::compute(&embedded[..20]);
+        embedded[10..12].copy_from_slice(&xsum.to_be_bytes());
+        // The ICMP message: type 3 code 4, unused bytes 4..6, the
+        // Next-Hop MTU at bytes 6..8, the embedded datagram at 8...
+        let mut icmp = vec![3, 4, 0, 0, 0, 0];
+        icmp.extend_from_slice(&mtu.to_be_bytes());
+        icmp.extend_from_slice(&embedded);
+        v4_icmp_frame(&icmp)
+    }
+
+    /// Wraps an ICMP message into a v4 frame (LOCAL -> REMOTE,
+    /// protocol 1).
+    fn v4_icmp_frame(icmp: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0x45, 0x00, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0];
+        frame.extend_from_slice(&LOCAL);
+        frame.extend_from_slice(&REMOTE);
+        frame.extend_from_slice(icmp);
+        let total = frame.len() as u16;
+        frame[2..4].copy_from_slice(&total.to_be_bytes());
+        let xsum = aeris_rips::checksum::compute(&frame[..20]);
+        frame[10..12].copy_from_slice(&xsum.to_be_bytes());
+        frame
     }
 
     /// Run the SYN + final-ACK handshake; returns the replies (the
@@ -1126,6 +1292,75 @@ mod tests {
         assert!(!registry.write_to_session(&test_key(4001), b"x", 3, &mut Vec::new()));
     }
 
+    // ===== PMTUD (C.7d2) =====
+
+    #[test]
+    fn apply_pmtud_shrinks_a_known_session() {
+        let mut registry = TcpSessionRegistry::new(FixedIss(ISS), TcpTerminationProfile::default());
+        handshake(&mut registry, 4000, 0);
+        let mut replies = Vec::new();
+        registry.write_to_session(&test_key(4000), &[b'Z'; 500], 2, &mut replies);
+        replies.clear();
+        // The report quotes the head of the outstanding flight: the
+        // shrink fires and the retransmit window rides the replies.
+        let outcome = registry.apply_pmtud(
+            &test_key(4000),
+            Value::from_raw(ISS + 1),
+            600,
+            20,
+            3,
+            &mut replies,
+        );
+        assert_eq!(outcome, PmtudOutcome::Shrunk);
+        assert_eq!(registry.stats().pmtud_shrunk, 1);
+        assert!(
+            !replies.is_empty(),
+            "the retransmit window rides the replies"
+        );
+        // An unknown flow: silence (the reference c == nil parity).
+        assert_eq!(
+            registry.apply_pmtud(
+                &test_key(9999),
+                Value::from_raw(0),
+                600,
+                20,
+                4,
+                &mut replies
+            ),
+            PmtudOutcome::UnknownFlow
+        );
+        assert_eq!(registry.stats().pmtud_unreachable, 0);
+    }
+
+    #[test]
+    fn apply_pmtud_unreachable_aborts_the_opening() {
+        let mut registry = TcpSessionRegistry::new(FixedIss(ISS), TcpTerminationProfile::default());
+        // The opening session: the bare SYN admitted, the handshake
+        // answer not yet arrived (the engine stays not established).
+        let mut replies = Vec::new();
+        let syn_wire = syn_frame(4000);
+        let syn = parse_tcp_frame(&syn_wire).expect("SYN parses");
+        assert_eq!(
+            registry.ingest_frame(&syn, 1, &mut replies),
+            AdmissionOutcome::Opened
+        );
+        // The SYN-ACK of the admission is not the abort's output.
+        replies.clear();
+        // No MTU hint: the opening wait ends (errTCPUnreachable).
+        let outcome = registry.apply_pmtud(
+            &test_key(4000),
+            Value::from_raw(ISS),
+            0,
+            20,
+            2,
+            &mut replies,
+        );
+        assert_eq!(outcome, PmtudOutcome::Unreachable);
+        assert_eq!(registry.stats().pmtud_unreachable, 1);
+        // The abort emits NO frame (the reference abort discipline).
+        assert!(replies.is_empty(), "the abort is silent on the wire");
+    }
+
     // ===== terminator integration =====
 
     #[test]
@@ -1134,6 +1369,7 @@ mod tests {
             FixedIss(ISS),
             TcpTerminationProfile::default(),
             FixedClock(0),
+            FixedIss(FRAG_ID_SEED),
         );
         // The SYN through the dispatch boundary.
         terminator.on_tcp(&syn_frame(4000));
@@ -1177,19 +1413,90 @@ mod tests {
     }
 
     #[test]
-    fn terminator_icmp_is_a_documented_noop_until_d2() {
+    fn terminator_answers_echo_through_the_handler() {
         let mut terminator = TcpTerminator::new(
             FixedIss(ISS),
             TcpTerminationProfile::default(),
             FixedClock(0),
+            FixedIss(FRAG_ID_SEED),
         );
-        // The ICMP dispatch acknowledges without consuming (the
-        // handlers join with C.7d2).
-        terminator.on_icmp(&[0x45, 0x00]);
+        terminator.on_icmp(&echo_request_frame(16));
         let mut replies = Vec::new();
         terminator.drain_replies(&mut replies);
-        assert!(replies.is_empty());
-        assert!(terminator.registry().is_empty());
+        assert_eq!(replies.len(), 1, "the echo reply rides the drain");
+        assert_eq!(terminator.stats().icmp_echo_replies, 1);
+        // The reply: the v4 header reversed, the ICMP type swapped to
+        // the reply, the ident/seq/payload preserved, both checksums
+        // valid.
+        let reply = &replies[0];
+        let header = aeris_rips::ipv4::Ipv4Header::parse(reply).expect("the reply header parses");
+        assert_eq!(header.protocol(), 1);
+        assert_eq!(header.src_addr(), REMOTE, "the addresses reversed");
+        assert_eq!(header.dst_addr(), LOCAL);
+        assert!(
+            aeris_rips::checksum::verify(&reply[..20]),
+            "the header checksum"
+        );
+        let msg = &reply[header.header_len()..];
+        assert_eq!(msg[0], 0, "the type swapped to the reply");
+        assert_eq!(msg[1], 0);
+        assert_eq!(
+            u16::from_be_bytes([msg[4], msg[5]]),
+            0x1234,
+            "the ident preserved"
+        );
+        assert_eq!(
+            u16::from_be_bytes([msg[6], msg[7]]),
+            0x5678,
+            "the seq preserved"
+        );
+        assert!(aeris_rips::checksum::verify(msg), "the ICMP checksum");
+        assert!(msg[8..].iter().all(|&b| b == 0xAB), "the payload preserved");
+    }
+
+    #[test]
+    fn terminator_counts_the_icmp_reply_drops() {
+        // The failing identification source on the reply path: the v4
+        // echo reply owes a draw ALWAYS (the field rides the wire) -
+        // the drop counts, the wire stays silent.
+        let mut terminator = TcpTerminator::new(
+            FixedIss(ISS),
+            TcpTerminationProfile::default(),
+            FixedClock(0),
+            BrokenIss,
+        );
+        terminator.on_icmp(&echo_request_frame(16));
+        assert_eq!(terminator.stats().icmp_reply_drops, 1);
+        assert_eq!(terminator.stats().icmp_echo_replies, 0);
+        let mut replies = Vec::new();
+        terminator.drain_replies(&mut replies);
+        assert!(replies.is_empty(), "the dropped reply owes no frame");
+    }
+
+    #[test]
+    fn terminator_icmp_feeds_pmtud_through_the_handler() {
+        let mut terminator = TcpTerminator::new(
+            FixedIss(ISS),
+            TcpTerminationProfile::default(),
+            FixedClock(5),
+            FixedIss(FRAG_ID_SEED),
+        );
+        // The established session with an outstanding flight.
+        terminator.on_tcp(&syn_frame(4000));
+        terminator.on_tcp(&final_ack_frame(4000));
+        terminator.registry_mut().write_to_session(
+            &test_key(4000),
+            &[b'Z'; 500],
+            5,
+            &mut Vec::new(),
+        );
+        // The PMTUD report through the dispatch boundary: the quoted
+        // sequence is the head of the outstanding flight.
+        terminator.on_icmp(&frag_needed_frame(4000, ISS + 1, 600));
+        let mut replies = Vec::new();
+        terminator.drain_replies(&mut replies);
+        assert_eq!(terminator.stats().pmtud_shrunk, 1);
+        assert!(!replies.is_empty(), "the shrink retransmit rides the drain");
     }
 
     // ===== ISS source and registry diagnostics =====
@@ -1356,6 +1663,7 @@ mod tests {
             FixedIss(ISS),
             TcpTerminationProfile::default(),
             FixedClock(0),
+            FixedIss(FRAG_ID_SEED),
         );
         // The handshake through the dispatch boundary.
         terminator.on_tcp(&syn_frame(4000));

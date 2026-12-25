@@ -20,19 +20,35 @@
 //!   checksums via the rips helpers (zero-checksum marker parity);
 //!   ICMP/TCP reflection and the concrete TCP/ICMP handlers land with
 //!   C.7d (engine/proxy context).
-//! - Fragmented frames: counted, not dispatched — the reassembler
-//!   wiring lands with C.7d; the closed fragment semantics stay
-//!   untouched (journal NIC-cap fact).
+//! - Fragmented frames (C.7d2): fed into the rips reassembler table
+//!   (reference `add()` parity: boundary guards BEFORE the table,
+//!   stale expiry on every pump step — counted as fragment drops,
+//!   documented extension; memory-accounting eviction instead of the
+//!   reference packet cap — the rips divergence). A completed
+//!   datagram is rebuilt as a synthetic CLEAN frame (fixed header +
+//!   payload) and re-enters the pipeline exactly once (depth-1
+//!   recursion; the synthetic frame carries no extensions and is
+//!   never fragmented). IPv6 extension chains are walked with the
+//!   rips iterator (fail-closed); an atomic fragment skips the table
+//!   (direct dispatch via reconstruction — documented divergence
+//!   from the reference instant completion).
 //! - Exception lists (route-exclude): a matching destination DROPS —
 //!   excluded traffic never leaks through the tunnel (no-leak
 //!   posture, AGENTS §2); routing-level prevention lands with C.7d.
 //! - 4in6 frames: classified `V4InV6`; the destination filter applies
 //!   the v4 rule set to the extracted v4 address (documented policy);
-//!   reflection is NOT supported for 4in6 (C.7d candidate).
+//!   loopback reflection reverses the OUTER v6 addresses and reflects
+//!   the embedded v4 through the existing v4 logic (C.7d2).
 
 use aeris_rips::checksum;
+use aeris_rips::fragment::{
+    self as fragment_grammar, FragmentKey, FragmentSpan, Fragmentation, ProcessOutcome,
+};
 use aeris_rips::ipv4::{self as ipv4_grammar, Ipv4Header};
 use aeris_rips::ipv6::{self as ipv6_grammar, Ipv6Header};
+use aeris_rips::ipv6_ext::{
+    self as ipv6_ext_grammar, ExtHeaderItem, Ipv6FragmentHeader, Ipv6PayloadIterator,
+};
 use aeris_rips::udp::{self as udp_grammar, UdpHeader};
 
 use crate::config::{Ipv4Cidr, Ipv6Cidr, TunWiring};
@@ -53,6 +69,12 @@ const V4_CHECKSUM_OFF: usize = 10;
 // RFC 8200 fixed-header address offsets (same reasoning).
 const V6_SRC_OFF: usize = 8;
 const V6_DST_OFF: usize = 24;
+
+// RFC 8200 fixed-header field offsets for the synthetic rebuild
+// (payload length, next header; the layout is validated by the
+// parser before any rewrite — C.7d2).
+const V6_PAYLOAD_LEN_OFF: usize = 4;
+const V6_NEXT_HEADER_OFF: usize = 6;
 
 // IANA protocol numbers (forwarder dispatch paths).
 const PROTO_ICMP_V4: u8 = 1;
@@ -209,16 +231,20 @@ fn contains_v6(cidr: &Ipv6Cidr, addr: [u8; 16]) -> bool {
     true
 }
 
-/// Reflection family: the caller classifies loopback frames as pure
-/// v4/v6 BEFORE reflection (4in6 reflection is unsupported — the
-/// wrapper never sees those classes). Exhaustive match, no dead arm
-/// (AGENTS §3).
+/// Reflection family: the caller classifies loopback frames BEFORE
+/// reflection (C.7d2: 4in6 joins the families — the outer v6 addresses
+/// reverse and the embedded v4 reflects). Exhaustive match, no dead
+/// arm (AGENTS §3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReflectFamily {
     /// IPv4 loopback frame.
     V4,
     /// IPv6 loopback frame.
     V6,
+    /// 4in6 loopback frame (C.7d2): the embedded v4 destination is
+    /// loopback; the reflection reverses the outer v6 addresses AND
+    /// reflects the embedded v4 through the existing v4 logic.
+    V4InV6,
 }
 
 /// Reflect a loopback UDP frame (contract decision 5): swap source and
@@ -232,11 +258,14 @@ enum ReflectFamily {
 /// checksum is broken input — the forwarder does not fabricate one
 /// (the handler side rejects fail-closed).
 ///
-/// 4in6 reflection is NOT supported (documented; C.7d candidate).
+/// 4in6 (C.7d2): the embedded v4 part reflects through the v4 logic
+/// (the UDP pseudo-header covers the EMBEDDED addresses — the
+/// effective flow identity), the outer v6 addresses reverse.
 fn reflect_udp_frame(frame: &[u8], family: ReflectFamily) -> Option<Vec<u8>> {
     match family {
         ReflectFamily::V4 => reflect_udp_v4(frame),
         ReflectFamily::V6 => reflect_udp_v6(frame),
+        ReflectFamily::V4InV6 => reflect_udp_v4in6(frame),
     }
 }
 
@@ -308,6 +337,44 @@ fn reflect_udp_v6(frame: &[u8]) -> Option<Vec<u8>> {
     Some(copy)
 }
 
+/// 4in6 reflection (C.7d2 contract item д): the embedded v4 part
+/// reflects through the existing v4 logic on the sub-frame (addresses,
+/// ports, header checksum, UDP pseudo-header over the EMBEDDED
+/// addresses — the effective flow identity), then the outer v6
+/// addresses reverse (RFC 8200 offsets; IPv6 has no header checksum).
+fn reflect_udp_v4in6(frame: &[u8]) -> Option<Vec<u8>> {
+    // The embedded reflection runs on the sub-frame starting at the
+    // fixed v6 header end; a too-short frame refuses here.
+    let embedded = reflect_udp_v4(frame.get(ipv6_grammar::FIXED_HEADER_SIZE..)?)?;
+    let mut out = frame.to_vec();
+    out[ipv6_grammar::FIXED_HEADER_SIZE..].copy_from_slice(&embedded);
+    // Outer address reversal (both offsets live below the embedded
+    // area; the source reads stay on the immutable original).
+    out[V6_SRC_OFF..V6_SRC_OFF + 16].copy_from_slice(&frame[V6_DST_OFF..V6_DST_OFF + 16]);
+    out[V6_DST_OFF..V6_DST_OFF + 16].copy_from_slice(&frame[V6_SRC_OFF..V6_SRC_OFF + 16]);
+    Some(out)
+}
+
+/// Rebuild a clean synthetic frame for the depth-1 re-entry (C.7d2):
+/// the fixed-header template of the source frame (version/TC/flow/
+/// addresses/hop limit preserved) with the payload-length and
+/// next-header fields rewritten (reference `setIPLength` parity),
+/// followed by `payload`. The synthetic frame carries NO extension
+/// headers, so the terminator's raw re-parse sees a clean grammar.
+///
+/// Soundness: every caller bounds `payload` by the declared u16
+/// payload length (the parser validated it against the frame), so the
+/// length field never overflows.
+fn build_v6_synthetic(frame: &[u8], next_header: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ipv6_grammar::FIXED_HEADER_SIZE + payload.len());
+    out.extend_from_slice(&frame[..ipv6_grammar::FIXED_HEADER_SIZE]);
+    out[V6_PAYLOAD_LEN_OFF..V6_PAYLOAD_LEN_OFF + 2]
+        .copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    out[V6_NEXT_HEADER_OFF] = next_header;
+    out.extend_from_slice(payload);
+    out
+}
+
 /// Handler boundary (contract decision 10, C.7d1 amendment): the TCP
 /// handler landed with C.7d1 (the session registry + terminator in
 /// `tcp_session`); the ICMP handlers join with C.7d2. The UDP path is
@@ -342,8 +409,14 @@ pub struct ForwardStats {
     pub dropped_filtered: u64,
     /// Drops: exception lists matched (route-exclude diagnostics).
     pub dropped_excluded: u64,
-    /// Drops: fragmented frame (reassembler wiring lands with C.7d).
+    /// Drops: fragmented frame — malformed grammar, overlap/conflict,
+    /// boundary guard or stale expiry (C.7d2; the expiry extension is
+    /// documented: the reference resets stale entries silently).
     pub dropped_fragmented: u64,
+    /// Fragments buffered into the reassembler table (C.7d2).
+    pub fragments_buffered: u64,
+    /// Datagrams reassembled from fragments (C.7d2).
+    pub reassembled: u64,
     /// Drops: protocol without a forwarder path.
     pub dropped_protocol: u64,
     /// Frames dispatched to the TCP handler.
@@ -385,7 +458,12 @@ pub enum StepOutcome {
     DroppedShort,
     /// Grammar invalid.
     DroppedInvalid,
-    /// Fragmented frame (reassembler pending — C.7d).
+    /// Fragmented frame buffered into the reassembler table (C.7d2):
+    /// the datagram completes on a later fragment or expires (the
+    /// expiry counts as [`StepOutcome::DroppedFragmented`]).
+    FragmentPending,
+    /// Fragmented frame dropped: malformed grammar, overlap/conflict,
+    /// boundary guard or stale expiry (C.7d2).
     DroppedFragmented,
     /// Protocol without a forwarder path.
     DroppedProtocol,
@@ -402,6 +480,9 @@ pub struct Forwarder<D: TunDevice> {
     policy: ForwardPolicy,
     wiring: TunWiring,
     registry: UdpFlowRegistry,
+    /// Fragment reassembly table (C.7d2; the rips defaults — the
+    /// injectable configuration lands with d3 if the wiring needs it).
+    fragments: Fragmentation,
     stats: ForwardStats,
 }
 
@@ -416,6 +497,7 @@ impl<D: TunDevice> Forwarder<D> {
             policy,
             wiring,
             registry: UdpFlowRegistry::new(),
+            fragments: Fragmentation::with_defaults(),
             stats: ForwardStats::default(),
         }
     }
@@ -450,8 +532,13 @@ impl<D: TunDevice> Forwarder<D> {
         &self.device
     }
 
-    /// One pump step (contract decision 2): read → classify → filter →
-    /// dispatch → reflect/write-back.
+    /// One pump step (contract decision 2): expire stale fragments →
+    /// read → classify → filter → dispatch → reflect/write-back.
+    ///
+    /// `now_ms` is the caller's monotonic milliseconds (C.7d2: the
+    /// reassembler expiry needs a clock; the explicit parameter follows
+    /// the consumer-API precedent of d1 — the signature change is a
+    /// documented deviation).
     ///
     /// `Ok(None)` = the receive ring held no frame right now (the
     /// caller decides wait/retry — device trait docs); device errors
@@ -459,12 +546,19 @@ impl<D: TunDevice> Forwarder<D> {
     pub fn pump_step(
         &mut self,
         dispatch: &mut impl FrameDispatch,
+        now_ms: u64,
     ) -> Result<Option<StepOutcome>, TunError> {
+        // C.7d2: stale reassemblers expire on EVERY step — time passes
+        // regardless of ring activity. The reference resets a stale
+        // entry silently on next use; Aeris counts each expiry as a
+        // fragment drop (documented extension of `dropped_fragmented`).
+        let expired = self.fragments.evict_expired(now_ms);
+        self.stats.dropped_fragmented += expired as u64;
         let Some(frame) = self.device.read_frame()? else {
             return Ok(None);
         };
         self.stats.frames_read += 1;
-        let outcome = self.process_frame(&frame, dispatch);
+        let outcome = self.process_frame(&frame, dispatch, now_ms, false);
         // The dispatch-side replies ride the write-back (C.7d1
         // contract decision 6): the device stays in the forwarder's
         // ownership, the allocations stay explicit.
@@ -487,7 +581,18 @@ impl<D: TunDevice> Forwarder<D> {
         Ok(Some(outcome))
     }
 
-    fn process_frame(&mut self, frame: &[u8], dispatch: &mut impl FrameDispatch) -> StepOutcome {
+    /// Frame processing pipeline. `synthetic` marks a rebuilt frame
+    /// re-entering exactly once (C.7d2 depth-1 recursion): the v6 arm
+    /// bounds the unwrap budget there; the v4 arms ignore it (the v4
+    /// synthetic frames are clean by construction — the encoder never
+    /// fragments and carries no options).
+    fn process_frame(
+        &mut self,
+        frame: &[u8],
+        dispatch: &mut impl FrameDispatch,
+        now_ms: u64,
+        synthetic: bool,
+    ) -> StepOutcome {
         match classify_frame(frame) {
             FrameClass::TooShort => {
                 self.stats.dropped_short += 1;
@@ -497,26 +602,33 @@ impl<D: TunDevice> Forwarder<D> {
                 self.stats.dropped_invalid += 1;
                 StepOutcome::DroppedInvalid
             }
-            FrameClass::V4 => self.process_v4_family(frame, 0, false, dispatch),
+            FrameClass::V4 => self.process_v4_family(frame, 0, false, dispatch, now_ms),
             FrameClass::V4InV6 => {
                 // 4in6: the embedded v4 header starts at the fixed v6
                 // header end; the v4 rule set applies to the extracted
                 // destination (documented policy).
-                self.process_v4_family(frame, ipv6_grammar::FIXED_HEADER_SIZE, true, dispatch)
+                self.process_v4_family(
+                    frame,
+                    ipv6_grammar::FIXED_HEADER_SIZE,
+                    true,
+                    dispatch,
+                    now_ms,
+                )
             }
-            FrameClass::V6 => self.process_v6(frame, dispatch),
+            FrameClass::V6 => self.process_v6(frame, dispatch, now_ms, synthetic),
         }
     }
 
     /// Shared v4 processing for pure v4 frames (`ip_offset = 0`) and
-    /// 4in6 frames (`ip_offset = 40`, `in_v6 = true`: reflection is
-    /// unsupported there — documented).
+    /// 4in6 frames (`ip_offset = 40`, `in_v6 = true`: the reflection
+    /// reverses the outer v6 addresses — C.7d2).
     fn process_v4_family(
         &mut self,
         frame: &[u8],
         ip_offset: usize,
         in_v6: bool,
         dispatch: &mut impl FrameDispatch,
+        now_ms: u64,
     ) -> StepOutcome {
         let Some(header) = Ipv4Header::parse(frame.get(ip_offset..).unwrap_or(&[])).ok() else {
             self.stats.dropped_invalid += 1;
@@ -527,10 +639,16 @@ impl<D: TunDevice> Forwarder<D> {
 
         // Loopback reflection precedes the forwardability filter
         // (loopback is "non-global" under the filter rule set; the
-        // reference reflects loopback — documented order).
+        // reference reflects loopback — documented order). The 4in6
+        // family reverses the outer v6 addresses as well (C.7d2).
         if ipv4_grammar::is_loopback(dst) {
-            if self.policy.reflect_loopback && !in_v6 && protocol == udp_grammar::PROTOCOL_NUMBER {
-                return self.reflect_udp(frame, ReflectFamily::V4);
+            if self.policy.reflect_loopback && protocol == udp_grammar::PROTOCOL_NUMBER {
+                let family = if in_v6 {
+                    ReflectFamily::V4InV6
+                } else {
+                    ReflectFamily::V4
+                };
+                return self.reflect_udp(frame, family);
             }
             self.stats.dropped_filtered += 1;
             return StepOutcome::DroppedFiltered;
@@ -550,11 +668,15 @@ impl<D: TunDevice> Forwarder<D> {
             self.stats.dropped_excluded += 1;
             return StepOutcome::DroppedExcluded;
         }
-        // Fragmentation: the reassembler wiring lands with C.7d (the
-        // closed fragment semantics stay untouched).
+        // Fragmentation (C.7d2): the reassembler table (reference
+        // `add()` parity: boundary guards BEFORE the table, stale
+        // expiry on every pump step; the memory-accounting eviction
+        // replaces the reference packet cap — documented rips
+        // divergence). For 4in6 frames the key carries the EMBEDDED
+        // v4 addresses (the effective flow identity — documented
+        // policy) and the completion rebuilds a pure v4 frame.
         if header.is_fragment() {
-            self.stats.dropped_fragmented += 1;
-            return StepOutcome::DroppedFragmented;
+            return self.feed_v4_fragment(&header, protocol, now_ms, dispatch);
         }
 
         match protocol {
@@ -581,12 +703,121 @@ impl<D: TunDevice> Forwarder<D> {
         }
     }
 
-    fn process_v6(&mut self, frame: &[u8], dispatch: &mut impl FrameDispatch) -> StepOutcome {
+    /// Feed one IPv4 fragment into the reassembler table (C.7d2).
+    ///
+    /// Identity: `{src, dst, id, proto}` (RFC 791 section 2.3; the id
+    /// round-trips the wire u16 field). The boundary guard runs BEFORE
+    /// the table (reference `add()` pre-check parity): non-empty
+    /// payload + the v4 reassembly bound — 65535 − 20, the reference
+    /// `most` check expressed in the inclusive-end convention (the
+    /// last byte offset stays within 65515).
+    fn feed_v4_fragment(
+        &mut self,
+        header: &Ipv4Header<'_>,
+        protocol: u8,
+        now_ms: u64,
+        dispatch: &mut impl FrameDispatch,
+    ) -> StepOutcome {
+        let src = header.src_addr();
+        let dst = header.dst_addr();
+        // The fragment payload: everything after the v4 header,
+        // bounded by the declared total length (the parser validated
+        // the bound against the frame).
+        let data = header.payload();
+        let start = usize::from(header.fragment_offset());
+        if fragment_grammar::validate_fragment_payload(
+            start,
+            data.len(),
+            fragment_grammar::MAX_PAYLOAD_V4 - 20,
+        )
+        .is_err()
+        {
+            self.stats.dropped_fragmented += 1;
+            return StepOutcome::DroppedFragmented;
+        }
+        let key = FragmentKey::V4 {
+            src,
+            dst,
+            id: u32::from(header.id()),
+            proto: protocol,
+        };
+        let span = FragmentSpan {
+            first: header.fragment_offset(),
+            // Soundness: the guard above bounds start + len <= 65516
+            // (len >= 1 behind it), so the inclusive last fits the
+            // u16 domain; the fallback degrades to a rips argument
+            // rejection (fail-closed), never to corruption.
+            last: u16::try_from(start + data.len() - 1).unwrap_or(u16::MAX),
+        };
+        match self
+            .fragments
+            .process(now_ms, key, span, header.more_fragments(), protocol, data)
+        {
+            Ok(ProcessOutcome::Incomplete) => {
+                self.stats.fragments_buffered += 1;
+                StepOutcome::FragmentPending
+            }
+            Ok(ProcessOutcome::Complete { proto, data }) => {
+                self.stats.reassembled += 1;
+                // The synthetic frame: the fixed 20-byte header
+                // through the rips encoder (DF clear — the synthetic
+                // frame is never fragmented; TTL 64 — the Aeris
+                // profile default) + the reassembled payload.
+                let mut hdr = [0u8; ipv4_grammar::MIN_HEADER_SIZE];
+                let fields = ipv4_grammar::EncodeFields {
+                    tos: 0,
+                    identification: header.id(),
+                    df: false,
+                    ttl: 64,
+                    protocol: proto,
+                    src,
+                    dst,
+                };
+                if ipv4_grammar::encode(&fields, data.len(), &mut hdr).is_err() {
+                    // Edge: the reassembled payload fills the 16-bit
+                    // total-length domain exactly (65516 + 20); the
+                    // synthetic frame cannot be represented —
+                    // fail-closed drop.
+                    self.stats.dropped_fragmented += 1;
+                    return StepOutcome::DroppedFragmented;
+                }
+                let mut synthetic = hdr.to_vec();
+                synthetic.extend_from_slice(&data);
+                // Depth-1 re-entry: the synthetic frame is clean
+                // (atomic, no options) — it dispatches or drops on
+                // this pass alone.
+                self.process_frame(&synthetic, dispatch, now_ms, true)
+            }
+            Ok(ProcessOutcome::Dropped(_)) => {
+                // Overlap/conflict: the whole reassembler is gone.
+                self.stats.dropped_fragmented += 1;
+                StepOutcome::DroppedFragmented
+            }
+            Err(_) => {
+                // Malformed fragment grammar (MF alignment / span-data
+                // mismatch — the latter unreachable behind the guard):
+                // fail-closed drop.
+                self.stats.dropped_fragmented += 1;
+                StepOutcome::DroppedFragmented
+            }
+        }
+    }
+
+    fn process_v6(
+        &mut self,
+        frame: &[u8],
+        dispatch: &mut impl FrameDispatch,
+        now_ms: u64,
+        synthetic: bool,
+    ) -> StepOutcome {
         let Ok(header) = Ipv6Header::parse(frame) else {
             self.stats.dropped_invalid += 1;
             return StepOutcome::DroppedInvalid;
         };
         let dst = header.dst_addr();
+        // The RAW next-header field drives the loopback reflection
+        // check: the C.7c check order is preserved (the extension
+        // walk below only refines the DISPATCH decision — documented).
         let next_header = header.next_header();
 
         // Loopback reflection precedes the filter (same order as v4).
@@ -611,7 +842,192 @@ impl<D: TunDevice> Forwarder<D> {
             return StepOutcome::DroppedExcluded;
         }
 
-        match next_header {
+        // C.7d2: the extension-header chain walk (the rips iterator,
+        // fail-closed, bounded by the declared payload length): the
+        // chain refines WHICH protocol rides the payload; a fragment
+        // header diverts to the reassembler (or to the direct atomic
+        // dispatch).
+        let payload = header.payload();
+        let mut iter = Ipv6PayloadIterator::new(payload, next_header);
+        loop {
+            match iter.next() {
+                // J (C.7d2): unreachable by construction — every
+                // iterator arm yields a terminal item, an error
+                // (done) or advances the chain, and this loop
+                // consumes those. Defensive fail-closed guard.
+                None => {
+                    self.stats.dropped_invalid += 1;
+                    return StepOutcome::DroppedInvalid;
+                }
+                Some(Err(_)) => {
+                    // Malformed extension grammar: fail-closed.
+                    self.stats.dropped_invalid += 1;
+                    return StepOutcome::DroppedInvalid;
+                }
+                Some(Ok(
+                    ExtHeaderItem::HopByHop(_)
+                    | ExtHeaderItem::Routing(_)
+                    | ExtHeaderItem::DestinationOptions(_)
+                    | ExtHeaderItem::Experiment { .. },
+                )) => continue,
+                Some(Ok(ExtHeaderItem::NoNextHeader)) => {
+                    self.stats.dropped_protocol += 1;
+                    return StepOutcome::DroppedProtocol;
+                }
+                Some(Ok(ExtHeaderItem::Fragment(frag))) => {
+                    if synthetic {
+                        // Bounded unwrap budget (see the UpperLayer
+                        // arm): a fragment header inside a synthetic
+                        // frame is neither fed nor unwrapped again.
+                        self.stats.dropped_protocol += 1;
+                        return StepOutcome::DroppedProtocol;
+                    }
+                    // The fragment payload: everything after the
+                    // 8-byte fragment header, bounded by the declared
+                    // payload length. The table identity rides the
+                    // key (RFC 8200 section 4.5: no protocol field).
+                    let data = &payload[iter.parse_offset()..];
+                    let key = FragmentKey::V6 {
+                        src: header.src_addr(),
+                        dst,
+                        id: frag.id,
+                    };
+                    return self.handle_v6_fragment(frame, key, data, &frag, now_ms, dispatch);
+                }
+                Some(Ok(ExtHeaderItem::UpperLayer { protocol })) => {
+                    let upper_offset = iter.parse_offset();
+                    if upper_offset == 0 {
+                        // Clean frame: dispatch the raw bytes directly.
+                        return self.dispatch_v6_upper(frame, protocol, &header, dispatch);
+                    }
+                    if synthetic {
+                        // Bounded unwrap budget (documented): a
+                        // synthetic frame gets exactly one chain walk;
+                        // further extension unwrapping does not
+                        // recurse. The reference drops these shapes
+                        // after the fragment header anyway (its walk
+                        // stops there).
+                        self.stats.dropped_protocol += 1;
+                        return StepOutcome::DroppedProtocol;
+                    }
+                    // Reconstruct: fixed header (next = upper
+                    // protocol) + the upper-layer bytes. The
+                    // terminator re-parses raw frames, so the
+                    // extension chain cannot ride the dispatch
+                    // boundary.
+                    let upper = &payload[upper_offset..];
+                    let rebuilt = build_v6_synthetic(frame, protocol, upper);
+                    return self.process_frame(&rebuilt, dispatch, now_ms, true);
+                }
+            }
+        }
+    }
+
+    /// The fragment-header arm of the v6 chain walk (C.7d2): atomic
+    /// fragments dispatch directly (reconstruction, no table), the
+    /// rest feed the reassembler. `data` is the fragment payload
+    /// (after the fragment header, bounded by the declared length);
+    /// `key` is the precomputed table identity (RFC 8200 section 4.5).
+    /// The synthetic-budget guard lives at the call site (the flag
+    /// never reaches this method).
+    fn handle_v6_fragment(
+        &mut self,
+        frame: &[u8],
+        key: FragmentKey,
+        data: &[u8],
+        frag: &Ipv6FragmentHeader,
+        now_ms: u64,
+        dispatch: &mut impl FrameDispatch,
+    ) -> StepOutcome {
+        if frag.is_atomic() {
+            if frag.next_header == ipv6_ext_grammar::EXT_FRAGMENT {
+                // A fragment header pointing at another fragment
+                // header: the reference chain walk stops at the
+                // fragment header and proto 44 has no dispatch
+                // handler — parity drop.
+                self.stats.dropped_protocol += 1;
+                return StepOutcome::DroppedProtocol;
+            }
+            // Atomic fragment (offset 0, MF clear): direct dispatch
+            // via reconstruction — the reassembler table is skipped
+            // (the reference completes it instantly through `add()`;
+            // the outcome is identical, the allocation is not —
+            // documented divergence).
+            let rebuilt = build_v6_synthetic(frame, frag.next_header, data);
+            return self.process_frame(&rebuilt, dispatch, now_ms, true);
+        }
+        // Non-atomic: feed the reassembler table.
+        // Guard BEFORE the table (reference `add()` pre-check parity):
+        // non-empty payload + the family reassembly bound.
+        let start = frag.fragment_offset_bytes();
+        if fragment_grammar::validate_fragment_payload(
+            start,
+            data.len(),
+            fragment_grammar::MAX_PAYLOAD_V6,
+        )
+        .is_err()
+        {
+            self.stats.dropped_fragmented += 1;
+            return StepOutcome::DroppedFragmented;
+        }
+        let span = FragmentSpan {
+            first: u16::try_from(start).unwrap_or(u16::MAX),
+            // Soundness: the guard bounds start + len <= 65535 (len >=
+            // 1 behind it); the fallback degrades to a rips argument
+            // rejection (fail-closed), never to corruption.
+            last: u16::try_from(start + data.len() - 1).unwrap_or(u16::MAX),
+        };
+        match self.fragments.process(
+            now_ms,
+            key,
+            span,
+            frag.more_fragments,
+            frag.next_header,
+            data,
+        ) {
+            Ok(ProcessOutcome::Incomplete) => {
+                self.stats.fragments_buffered += 1;
+                StepOutcome::FragmentPending
+            }
+            Ok(ProcessOutcome::Complete { proto, data }) => {
+                self.stats.reassembled += 1;
+                if proto == ipv6_ext_grammar::EXT_FRAGMENT {
+                    // Fail-closed: the reassembled payload IS a
+                    // fragment header — the synthetic frame would
+                    // carry next 44, which has no dispatch handler
+                    // (reference parity).
+                    self.stats.dropped_fragmented += 1;
+                    return StepOutcome::DroppedFragmented;
+                }
+                let rebuilt = build_v6_synthetic(frame, proto, &data);
+                self.process_frame(&rebuilt, dispatch, now_ms, true)
+            }
+            Ok(ProcessOutcome::Dropped(_)) => {
+                // Overlap/conflict: the whole reassembler is gone.
+                self.stats.dropped_fragmented += 1;
+                StepOutcome::DroppedFragmented
+            }
+            Err(_) => {
+                // Malformed fragment grammar (MF alignment / span-data
+                // mismatch — the latter unreachable behind the guard):
+                // fail-closed drop.
+                self.stats.dropped_fragmented += 1;
+                StepOutcome::DroppedFragmented
+            }
+        }
+    }
+
+    /// Dispatch a clean v6 upper layer (C.7d2: the chain walk reached
+    /// the terminal at offset 0 — the raw frame carries the protocol
+    /// directly, or the synthetic rebuild made it so).
+    fn dispatch_v6_upper(
+        &mut self,
+        frame: &[u8],
+        protocol: u8,
+        header: &Ipv6Header<'_>,
+        dispatch: &mut impl FrameDispatch,
+    ) -> StepOutcome {
+        match protocol {
             PROTO_TCP => {
                 self.stats.tcp_dispatched += 1;
                 dispatch.on_tcp(frame);
@@ -623,14 +1039,14 @@ impl<D: TunDevice> Forwarder<D> {
                 StepOutcome::IcmpDispatched
             }
             udp_grammar::PROTOCOL_NUMBER => {
-                // Direct next-header policy: the UDP header starts at
-                // the fixed header end (no extension walking — C.7c
-                // bounded path, documented).
+                // The upper layer rides at the fixed-header end: the
+                // walk consumed the extensions, and a synthetic frame
+                // carries none (C.7d2).
                 self.enqueue_udp(
                     frame,
                     ipv6_grammar::FIXED_HEADER_SIZE,
                     UdpAddr::V6(header.src_addr()),
-                    UdpAddr::V6(dst),
+                    UdpAddr::V6(header.dst_addr()),
                 )
             }
             _ => {
@@ -1006,11 +1422,11 @@ mod tests {
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
 
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::TcpDispatched);
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::IcmpDispatched);
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::IcmpDispatched);
         assert_eq!(forwarder.stats().tcp_dispatched, 1);
         assert_eq!(forwarder.stats().icmp_dispatched, 2);
@@ -1030,7 +1446,7 @@ mod tests {
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
 
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert!(matches!(
             outcome,
             StepOutcome::UdpEnqueued(EnqueueOutcome::Queued)
@@ -1054,6 +1470,38 @@ mod tests {
     }
 
     #[test]
+    fn pump_udp_late_datagram_after_flow_close_counts_the_drop() {
+        // The C.7d2 per-flow close: a datagram arriving for a closed
+        // flow refuses at the registry boundary - the forwarder counts
+        // the drop (the dispatch stats parity).
+        let src = [198, 51, 100, 1];
+        let dst = [203, 0, 113, 2];
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_udp_frame(5353, 80, src, dst, b"first", false));
+        device.push_rx_frame(v4_udp_frame(5353, 80, src, dst, b"late", false));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert!(matches!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::UdpEnqueued(EnqueueOutcome::Queued)
+        ));
+        // The consumer closes the flow; the late datagram refuses.
+        let key = UdpFlowKey {
+            src: UdpAddr::V4(src),
+            src_port: 5353,
+        };
+        forwarder.registry_mut().close(&key);
+        assert!(matches!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::UdpEnqueued(EnqueueOutcome::DroppedFlowClosed)
+        ));
+        assert_eq!(forwarder.stats().udp_enqueued, 1);
+        assert_eq!(forwarder.stats().udp_dropped, 1);
+    }
+
+    #[test]
     fn pump_udp_v6_enqueues_with_v6_endpoints() {
         let mut device = FakeTunDevice::new("aeris0", 1500);
         device.start_session().unwrap();
@@ -1064,7 +1512,7 @@ mod tests {
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert!(matches!(
             outcome,
             StepOutcome::UdpEnqueued(EnqueueOutcome::Queued)
@@ -1096,7 +1544,7 @@ mod tests {
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
 
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::UdpReflected);
         assert_eq!(forwarder.stats().udp_reflected, 1);
         // Exactly one reflected frame written back to the device.
@@ -1136,7 +1584,7 @@ mod tests {
         };
         let mut forwarder = Forwarder::new(device, policy, test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::DroppedFiltered);
         assert_eq!(forwarder.stats().dropped_filtered, 1);
         assert_eq!(forwarder.stats().udp_reflected, 0);
@@ -1155,9 +1603,12 @@ mod tests {
             [192, 168, 5, 5],
             b"e",
         ));
-        // Fragmented frame: dropped fragmented.
+        // Fragmented frame with a 1-byte MF payload: the reassembler
+        // rejects it (MF sizes are multiples of 8 — reference `add()`
+        // pre-check parity; C.7d2). The MF bit is bit 13 of the
+        // flags/fragment word = 0x20 in the HIGH byte (offset 6).
         let mut fragmented = v4_frame(PROTO_TCP, [198, 51, 100, 1], [203, 0, 113, 2], b"f");
-        fragmented[6] |= 0x01; // MF flag set.
+        fragmented[6] |= 0x20; // MF flag set.
         device.push_rx_frame(fragmented);
         // Unknown protocol (GRE): dropped protocol.
         device.push_rx_frame(v4_frame(47, [198, 51, 100, 1], [203, 0, 113, 2], b"g"));
@@ -1169,19 +1620,19 @@ mod tests {
         );
         let mut dispatch = RecordingDispatch::default();
         assert_eq!(
-            forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::DroppedFiltered
         );
         assert_eq!(
-            forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::DroppedExcluded
         );
         assert_eq!(
-            forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::DroppedFragmented
         );
         assert_eq!(
-            forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::DroppedProtocol
         );
         let stats = forwarder.stats();
@@ -1191,7 +1642,7 @@ mod tests {
         assert_eq!(stats.dropped_protocol, 1);
         assert!(dispatch.tcp.is_empty(), "no dispatch on drop paths");
         // Empty ring: None.
-        assert_eq!(forwarder.pump_step(&mut dispatch).unwrap(), None);
+        assert_eq!(forwarder.pump_step(&mut dispatch, 0).unwrap(), None);
     }
 
     #[test]
@@ -1206,11 +1657,11 @@ mod tests {
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
         assert_eq!(
-            forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::DroppedShort
         );
         assert_eq!(
-            forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::DroppedInvalid
         );
         assert_eq!(forwarder.stats().dropped_short, 1);
@@ -1274,7 +1725,7 @@ mod tests {
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert!(matches!(
             outcome,
             StepOutcome::UdpEnqueued(EnqueueOutcome::Queued)
@@ -1306,7 +1757,7 @@ mod tests {
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
         for _ in 0..3 {
-            forwarder.pump_step(&mut dispatch).unwrap();
+            forwarder.pump_step(&mut dispatch, 0).unwrap();
         }
         let stats = forwarder.stats();
         assert_eq!(stats.frames_read, 3);
@@ -1397,7 +1848,7 @@ mod tests {
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
-        forwarder.pump_step(&mut dispatch).unwrap();
+        forwarder.pump_step(&mut dispatch, 0).unwrap();
         // Immutable registry access (handler-side inspection).
         assert_eq!(forwarder.registry().flow_count(), 1);
         assert_eq!(forwarder.registry().pending_total(), 1);
@@ -1428,7 +1879,7 @@ mod tests {
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::DroppedInvalid);
         assert_eq!(forwarder.stats().dropped_invalid, 1);
     }
@@ -1441,7 +1892,7 @@ mod tests {
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
-        let outcome = forwarder.process_v6(&[0x50u8; 48], &mut dispatch);
+        let outcome = forwarder.process_v6(&[0x50u8; 48], &mut dispatch, 0, false);
         assert_eq!(outcome, StepOutcome::DroppedInvalid);
         assert_eq!(forwarder.stats().dropped_invalid, 1);
     }
@@ -1502,27 +1953,27 @@ mod tests {
         );
         let mut dispatch = RecordingDispatch::default();
         assert_eq!(
-            forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::UdpReflected
         );
         assert_eq!(
-            forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::DroppedFiltered
         );
         assert_eq!(
-            forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::DroppedExcluded
         );
         assert_eq!(
-            forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::TcpDispatched
         );
         assert_eq!(
-            forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::DroppedProtocol
         );
         assert_eq!(
-            forwarder.pump_step(&mut dispatch).unwrap().unwrap(),
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
             StepOutcome::DroppedFiltered
         );
         let stats = forwarder.stats();
@@ -1560,7 +2011,7 @@ mod tests {
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
         for _ in 0..3 {
-            let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+            let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
             assert_eq!(outcome, StepOutcome::DroppedInvalid);
         }
         assert_eq!(forwarder.stats().dropped_invalid, 3);
@@ -1585,7 +2036,7 @@ mod tests {
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
         let mut dispatch = RecordingDispatch::default();
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::UdpReflected);
         assert_eq!(forwarder.stats().udp_reflected, 0);
         assert_eq!(forwarder.stats().reflection_write_drops, 1);
@@ -1605,7 +2056,7 @@ mod tests {
         ));
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::UdpReflected);
         assert_eq!(forwarder.stats().reflection_write_drops, 1);
 
@@ -1618,7 +2069,7 @@ mod tests {
         device.push_rx_frame(broken);
         let mut forwarder =
             Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::UdpReflected);
         assert_eq!(forwarder.stats().dropped_invalid, 1);
         assert_eq!(forwarder.stats().udp_reflected, 0);
@@ -1665,7 +2116,7 @@ mod tests {
                 b"syn-ack",
             )],
         };
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         // The dispatch outcome is unchanged by the write-back (the
         // dispatch path ran; the replies ride afterwards).
         assert_eq!(outcome, StepOutcome::TcpDispatched);
@@ -1678,7 +2129,7 @@ mod tests {
         assert!(dispatch.owed.is_empty());
         // The second step dispatches the ICMP frame (the double's
         // no-op body runs; the drain hands over nothing new).
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::IcmpDispatched);
         assert_eq!(forwarder.stats().replies_written, 1);
         assert_eq!(forwarder.device().tx_log().len(), 1);
@@ -1707,7 +2158,7 @@ mod tests {
                 b"syn-ack",
             )],
         };
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::TcpDispatched);
         assert_eq!(forwarder.stats().replies_written, 0);
         assert_eq!(forwarder.stats().reply_write_drops, 1);
@@ -1734,8 +2185,855 @@ mod tests {
                 &[9u8; 60],
             )],
         };
-        let outcome = forwarder.pump_step(&mut dispatch).unwrap().unwrap();
+        let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::TcpDispatched);
         assert_eq!(forwarder.stats().reply_write_drops, 1);
+    }
+
+    // ===== C.7d2: fragmentation + v6 extension walk + 4in6 reflection =====
+
+    const V6_SRC: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    const V6_DST: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+    /// An IPv4 fragment frame: the base v4 frame with the
+    /// identification and the flags/fragment word patched (the
+    /// inbound checksum goes stale — the forwarder does NOT verify
+    /// inbound checksums, the trusted-local-TUN posture).
+    fn v4_fragment(
+        protocol: u8,
+        src: [u8; 4],
+        dst: [u8; 4],
+        id: u16,
+        offset_bytes: u16,
+        more: bool,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = v4_frame(protocol, src, dst, payload);
+        frame[4..6].copy_from_slice(&id.to_be_bytes());
+        // The flags/fragment word: bits 12..0 = the offset field in
+        // 8-byte units, bit 13 = MF (0x2000 in the high byte).
+        let word = (offset_bytes / 8) | if more { 0x2000 } else { 0 };
+        frame[6..8].copy_from_slice(&word.to_be_bytes());
+        frame
+    }
+
+    /// An IPv6 fragment header (the wire grammar: next, reserved,
+    /// offset/reserved/M, id).
+    fn v6_frag_hdr(next_header: u8, offset_bytes: u16, more: bool, id: u32) -> Vec<u8> {
+        let mut v = vec![next_header, 0];
+        let raw = ((offset_bytes / 8) << 3) | u16::from(more);
+        v.extend_from_slice(&raw.to_be_bytes());
+        v.extend_from_slice(&id.to_be_bytes());
+        v
+    }
+
+    /// The v4-mapped IPv6 address form (::ffff:a.b.c.d).
+    fn v4_mapped(v4: [u8; 4]) -> [u8; 16] {
+        let mut a = [0u8; 16];
+        a[10] = 0xff;
+        a[11] = 0xff;
+        a[12..16].copy_from_slice(&v4);
+        a
+    }
+
+    #[test]
+    fn pump_v4_fragment_reassembly_completes_to_dispatch() {
+        let src = [198, 51, 100, 1];
+        let dst = [203, 0, 113, 2];
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        // Fragment 1: offset 0, MF set, 8 bytes.
+        device.push_rx_frame(v4_fragment(PROTO_TCP, src, dst, 7, 0, true, b"AAAAAAAA"));
+        // Fragment 2: offset 8, MF clear, 8 bytes — completes.
+        device.push_rx_frame(v4_fragment(PROTO_TCP, src, dst, 7, 8, false, b"BBBBBBBB"));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        // The completion re-enters the pipeline (depth 1) and
+        // dispatches the synthetic CLEAN frame.
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::TcpDispatched
+        );
+        let stats = forwarder.stats();
+        assert_eq!(stats.fragments_buffered, 1);
+        assert_eq!(stats.reassembled, 1);
+        assert_eq!(stats.tcp_dispatched, 1);
+        // The re-entry does NOT inflate the read counter.
+        assert_eq!(stats.frames_read, 2);
+        assert_eq!(dispatch.tcp.len(), 1);
+        let dispatched = &dispatch.tcp[0];
+        let header = Ipv4Header::parse(dispatched).unwrap();
+        assert_eq!(header.version(), 4);
+        assert_eq!(header.header_len(), 20);
+        assert_eq!(header.total_len(), 36);
+        assert_eq!(header.payload_len(), 16);
+        // The identification round-trips the wire field; the synthetic
+        // header is atomic (DF clear, no fragment bits) and the
+        // checksum is fresh.
+        assert_eq!(header.id(), 7);
+        assert_eq!(header.protocol(), PROTO_TCP);
+        assert_eq!(header.src_addr(), src);
+        assert_eq!(header.dst_addr(), dst);
+        assert!(!header.dont_fragment());
+        assert!(!header.is_fragment());
+        assert!(header.verify_checksum());
+        let mut expected = b"AAAAAAAA".to_vec();
+        expected.extend_from_slice(b"BBBBBBBB");
+        assert_eq!(&dispatched[20..], &expected);
+    }
+
+    #[test]
+    fn pump_v4_fragment_boundary_guard_before_table() {
+        // Offset 8191 units = 65528 bytes: the reassembled bound
+        // (65535 - 20) rejects BEFORE the table (reference `add()`
+        // pre-check parity).
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_fragment(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            1,
+            65528,
+            true,
+            b"AAAAAAAA",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedFragmented
+        );
+        assert_eq!(forwarder.stats().dropped_fragmented, 1);
+        assert_eq!(forwarder.stats().fragments_buffered, 0);
+    }
+
+    #[test]
+    fn pump_v4_fragment_empty_payload_rejected() {
+        // MF set but zero payload bytes: the guard rejects (the
+        // reference `len(fragment) == 0` pre-check).
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_fragment(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            2,
+            0,
+            true,
+            b"",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedFragmented
+        );
+        assert_eq!(forwarder.stats().dropped_fragmented, 1);
+    }
+
+    #[test]
+    fn pump_v4_fragment_overlap_drops_whole_reassembler() {
+        let src = [198, 51, 100, 1];
+        let dst = [203, 0, 113, 2];
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        // Fragments [0..15] and [8..23] overlap.
+        device.push_rx_frame(v4_fragment(PROTO_TCP, src, dst, 3, 0, true, &[b'A'; 16]));
+        device.push_rx_frame(v4_fragment(PROTO_TCP, src, dst, 3, 8, true, &[b'B'; 16]));
+        // A fresh fragment of the SAME key after the drop: the
+        // reassembler is gone — the new one starts empty.
+        device.push_rx_frame(v4_fragment(PROTO_TCP, src, dst, 3, 0, true, &[b'C'; 8]));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedFragmented
+        );
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        assert_eq!(forwarder.stats().dropped_fragmented, 1);
+        assert_eq!(forwarder.stats().fragments_buffered, 2);
+    }
+
+    #[test]
+    fn pump_v4_fragment_expiry_counts_dropped() {
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        // Two distinct identities buffer; both expire at the v4
+        // timeout (30 s default) on the NEXT step (the expiry runs
+        // before the read — time passes regardless of the ring).
+        device.push_rx_frame(v4_fragment(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            1,
+            0,
+            true,
+            b"AAAAAAAA",
+        ));
+        device.push_rx_frame(v4_fragment(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            2,
+            0,
+            true,
+            b"AAAAAAAA",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        // Empty ring at the expiry boundary: both reassemblers go.
+        assert_eq!(forwarder.pump_step(&mut dispatch, 30_000).unwrap(), None);
+        assert_eq!(forwarder.stats().dropped_fragmented, 2);
+        // One millisecond earlier: nothing expires.
+        let mut device2 = FakeTunDevice::new("aeris1", 1500);
+        device2.start_session().unwrap();
+        device2.push_rx_frame(v4_fragment(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            1,
+            0,
+            true,
+            b"AAAAAAAA",
+        ));
+        let mut forwarder2 =
+            Forwarder::new(device2, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch2 = RecordingDispatch::default();
+        forwarder2.pump_step(&mut dispatch2, 0).unwrap();
+        assert_eq!(forwarder2.pump_step(&mut dispatch2, 29_999).unwrap(), None);
+        assert_eq!(forwarder2.stats().dropped_fragmented, 0);
+    }
+
+    #[test]
+    fn pump_v4_fragment_identity_separates_ids() {
+        // The id is part of the key (RFC 791 section 2.3): fragments
+        // with different ids never complete each other.
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_fragment(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            1,
+            0,
+            true,
+            b"AAAAAAAA",
+        ));
+        device.push_rx_frame(v4_fragment(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            2,
+            8,
+            false,
+            b"BBBBBBBB",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        assert_eq!(forwarder.stats().reassembled, 0);
+        assert_eq!(forwarder.stats().tcp_dispatched, 0);
+    }
+
+    #[test]
+    fn pump_v4_fragment_completion_total_len_overflow_drops() {
+        // The edge: the reassembled payload fills the 16-bit
+        // total-length domain exactly (65516 + 20 > 65535) — the
+        // synthetic frame cannot be represented: fail-closed drop.
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_fragment(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            3,
+            0,
+            true,
+            &[b'A'; 65512],
+        ));
+        device.push_rx_frame(v4_fragment(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            3,
+            65512,
+            false,
+            b"BBBB",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedFragmented
+        );
+        assert_eq!(forwarder.stats().reassembled, 1);
+        assert_eq!(forwarder.stats().dropped_fragmented, 1);
+        assert!(dispatch.tcp.is_empty());
+    }
+
+    #[test]
+    fn pump_v6_fragment_reassembly_completes_to_dispatch() {
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        // Fragment 1: next=TCP, offset 0, MF, 8 bytes.
+        let mut frag1_payload = v6_frag_hdr(PROTO_TCP, 0, true, 9);
+        frag1_payload.extend_from_slice(b"AAAAAAAA");
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &frag1_payload));
+        // Fragment 2: offset 8, MF clear, 8 bytes — completes.
+        let mut frag2_payload = v6_frag_hdr(PROTO_TCP, 8, false, 9);
+        frag2_payload.extend_from_slice(b"BBBBBBBB");
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &frag2_payload));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::TcpDispatched
+        );
+        let stats = forwarder.stats();
+        assert_eq!(stats.fragments_buffered, 1);
+        assert_eq!(stats.reassembled, 1);
+        assert_eq!(stats.tcp_dispatched, 1);
+        assert_eq!(stats.frames_read, 2, "the re-entry does not re-read");
+        assert_eq!(dispatch.tcp.len(), 1);
+        let dispatched = &dispatch.tcp[0];
+        let header = Ipv6Header::parse(dispatched).unwrap();
+        // The synthetic frame: the template of the COMPLETING fragment
+        // (addresses preserved), next = the first fragment's protocol,
+        // the payload length rewritten.
+        assert_eq!(header.next_header(), PROTO_TCP);
+        assert_eq!(header.payload_len(), 16);
+        assert_eq!(header.src_addr(), V6_SRC);
+        assert_eq!(header.dst_addr(), V6_DST);
+        let mut expected = b"AAAAAAAA".to_vec();
+        expected.extend_from_slice(b"BBBBBBBB");
+        assert_eq!(&dispatched[40..], &expected);
+    }
+
+    #[test]
+    fn pump_v6_atomic_fragment_dispatches_without_table() {
+        // Atomic fragment (offset 0, MF clear): direct dispatch via
+        // reconstruction — the table stays untouched (the counters
+        // prove the bypass; the reference completes instantly through
+        // `add()` — the outcome is identical).
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        let mut payload = v6_frag_hdr(PROTO_TCP, 0, false, 3);
+        payload.extend_from_slice(b"payload12");
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &payload));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::TcpDispatched
+        );
+        let stats = forwarder.stats();
+        assert_eq!(stats.fragments_buffered, 0);
+        assert_eq!(stats.reassembled, 0);
+        assert_eq!(stats.tcp_dispatched, 1);
+        let dispatched = &dispatch.tcp[0];
+        let header = Ipv6Header::parse(dispatched).unwrap();
+        assert_eq!(header.next_header(), PROTO_TCP);
+        assert_eq!(header.payload_len(), 9);
+        assert_eq!(&dispatched[40..], b"payload12");
+    }
+
+    #[test]
+    fn pump_v6_atomic_fragment_next_fragment_header_drops_protocol() {
+        // A fragment header pointing at another fragment header: the
+        // reference chain walk stops at the fragment header and proto
+        // 44 has no dispatch handler — parity drop.
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        let mut payload = v6_frag_hdr(44, 0, false, 4);
+        payload.extend_from_slice(b"nested");
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &payload));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedProtocol
+        );
+        assert_eq!(forwarder.stats().dropped_protocol, 1);
+    }
+
+    #[test]
+    fn pump_v6_fragment_misaligned_mf_rejected() {
+        // MF set with a 4-byte payload: the size is not a multiple of
+        // 8 — the rips argument validation rejects (fail-closed).
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        let mut payload = v6_frag_hdr(PROTO_TCP, 0, true, 5);
+        payload.extend_from_slice(b"AAAA");
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &payload));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedFragmented
+        );
+        assert_eq!(forwarder.stats().dropped_fragmented, 1);
+    }
+
+    #[test]
+    fn pump_v6_fragment_boundary_guard_before_table() {
+        // Offset 65528 bytes + 8 bytes of payload: beyond the family
+        // bound (65535) — rejected BEFORE the table.
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        let mut payload = v6_frag_hdr(PROTO_TCP, 65528, true, 6);
+        payload.extend_from_slice(b"AAAAAAAA");
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &payload));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedFragmented
+        );
+        assert_eq!(forwarder.stats().dropped_fragmented, 1);
+    }
+
+    #[test]
+    fn pump_v6_fragment_overlap_drops_whole_reassembler() {
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        // [0..15] and [8..23] overlap.
+        let mut frag1 = v6_frag_hdr(PROTO_TCP, 0, true, 7);
+        frag1.extend_from_slice(&[b'A'; 16]);
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &frag1));
+        let mut frag2 = v6_frag_hdr(PROTO_TCP, 8, true, 7);
+        frag2.extend_from_slice(&[b'B'; 16]);
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &frag2));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedFragmented
+        );
+        assert_eq!(forwarder.stats().dropped_fragmented, 1);
+    }
+
+    #[test]
+    fn pump_v6_completion_with_fragment_proto_rejected() {
+        // The first fragment marks next=44: the completion carries
+        // proto 44 — the synthetic frame would have no dispatch
+        // handler: fail-closed drop (reference parity).
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        let mut frag1 = v6_frag_hdr(44, 0, true, 8);
+        frag1.extend_from_slice(b"AAAAAAAA");
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &frag1));
+        let mut frag2 = v6_frag_hdr(udp_grammar::PROTOCOL_NUMBER, 8, false, 8);
+        frag2.extend_from_slice(b"BBBBBBBB");
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &frag2));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedFragmented
+        );
+        assert_eq!(forwarder.stats().reassembled, 1);
+        assert_eq!(forwarder.stats().dropped_fragmented, 1);
+    }
+
+    #[test]
+    fn pump_v6_fragment_expiry_counts_dropped() {
+        // The v6 timeout default is 60 s.
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        let mut payload = v6_frag_hdr(PROTO_TCP, 0, true, 9);
+        payload.extend_from_slice(b"AAAAAAAA");
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &payload));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        assert_eq!(forwarder.pump_step(&mut dispatch, 60_000).unwrap(), None);
+        assert_eq!(forwarder.stats().dropped_fragmented, 1);
+    }
+
+    #[test]
+    fn pump_v6_extension_chain_walks_to_upper_layer() {
+        // [Hop-by-Hop, TCP]: the chain walk consumes the extension
+        // and rebuilds the synthetic clean frame (next=TCP + the
+        // upper-layer bytes).
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        let mut payload = vec![PROTO_TCP, 0, 0, 0, 0, 0, 0, 0];
+        payload.extend_from_slice(b"seg1234");
+        device.push_rx_frame(v6_frame(0, V6_SRC, V6_DST, &payload));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::TcpDispatched
+        );
+        let dispatched = &dispatch.tcp[0];
+        let header = Ipv6Header::parse(dispatched).unwrap();
+        assert_eq!(header.next_header(), PROTO_TCP);
+        assert_eq!(header.payload_len(), 7);
+        assert_eq!(&dispatched[40..], b"seg1234");
+        // The routing and destination-options arms walk the same way.
+        let mut device2 = FakeTunDevice::new("aeris1", 1500);
+        device2.start_session().unwrap();
+        // Routing: [next=TCP, ext_len=0, type=2, segments=0, pad].
+        let mut routing_payload = vec![PROTO_TCP, 0, 2, 0, 0, 0, 0, 0];
+        routing_payload.extend_from_slice(b"routed!");
+        device2.push_rx_frame(v6_frame(43, V6_SRC, V6_DST, &routing_payload));
+        // Destination options: [next=TCP, ext_len=0, pad...].
+        let mut do_payload = vec![PROTO_TCP, 0, 0, 0, 0, 0, 0, 0];
+        do_payload.extend_from_slice(b"destopt!");
+        device2.push_rx_frame(v6_frame(60, V6_SRC, V6_DST, &do_payload));
+        // Experiment (253): no-op semantics, the chain continues.
+        let mut exp_payload = vec![PROTO_TCP, 0, 0, 0, 0, 0, 0, 0];
+        exp_payload.extend_from_slice(b"experi!");
+        device2.push_rx_frame(v6_frame(253, V6_SRC, V6_DST, &exp_payload));
+        let mut forwarder2 =
+            Forwarder::new(device2, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch2 = RecordingDispatch::default();
+        for _ in 0..3 {
+            assert_eq!(
+                forwarder2.pump_step(&mut dispatch2, 0).unwrap().unwrap(),
+                StepOutcome::TcpDispatched
+            );
+        }
+        assert_eq!(forwarder2.stats().tcp_dispatched, 3);
+    }
+
+    #[test]
+    fn pump_v6_loopback_check_uses_raw_next_header() {
+        // The C.7c check order is preserved: the loopback reflection
+        // reads the RAW next-header field — a [HbH, UDP] frame to ::1
+        // does NOT reflect (the raw field is 0), it filters.
+        let mut v6_loop = [0u8; 16];
+        v6_loop[15] = 1;
+        let mut payload = vec![udp_grammar::PROTOCOL_NUMBER, 0, 0, 0, 0, 0, 0, 0];
+        payload.extend_from_slice(&udp_datagram(1, 2, b"x", &V6_SRC, &v6_loop, false));
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.push_rx_frame(v6_frame(0, V6_SRC, v6_loop, &payload));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedFiltered
+        );
+        assert_eq!(forwarder.stats().dropped_filtered, 1);
+    }
+
+    #[test]
+    fn pump_v6_terminal_and_unknown_paths() {
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        // No Next Header (59): no upper layer rides the frame.
+        device.push_rx_frame(v6_frame(59, V6_SRC, V6_DST, b""));
+        // GRE (47) at offset 0: the upper layer without a forwarder
+        // path.
+        device.push_rx_frame(v6_frame(47, V6_SRC, V6_DST, b"g"));
+        // Malformed extension grammar: a 3-byte "HbH" (the declared
+        // payload truncates the length-based header).
+        device.push_rx_frame(v6_frame(0, V6_SRC, V6_DST, &[17, 0, 0]));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedProtocol
+        );
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedProtocol
+        );
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedInvalid
+        );
+        let stats = forwarder.stats();
+        assert_eq!(stats.dropped_protocol, 2);
+        assert_eq!(stats.dropped_invalid, 1);
+    }
+
+    #[test]
+    fn pump_v6_hop_by_hop_udp_enqueues_and_icmp_dispatches() {
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        // [HbH, UDP]: the rebuild lands the datagram in the registry
+        // under the v6 addressing.
+        let mut udp_payload = vec![udp_grammar::PROTOCOL_NUMBER, 0, 0, 0, 0, 0, 0, 0];
+        udp_payload.extend_from_slice(&udp_datagram(5353, 53, b"q", &V6_SRC, &V6_DST, false));
+        device.push_rx_frame(v6_frame(0, V6_SRC, V6_DST, &udp_payload));
+        // [HbH, ICMPv6]: the dispatch boundary receives the synthetic
+        // frame (the handler side validates the grammar).
+        let mut icmp_payload = vec![58, 0, 0, 0, 0, 0, 0, 0];
+        icmp_payload.extend_from_slice(&[0x80, 0x00, 0x00, 0x00, 0, 0, 0, 0]);
+        device.push_rx_frame(v6_frame(0, V6_SRC, V6_DST, &icmp_payload));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert!(matches!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::UdpEnqueued(EnqueueOutcome::Queued)
+        ));
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::IcmpDispatched
+        );
+        let key = UdpFlowKey {
+            src: UdpAddr::V6(V6_SRC),
+            src_port: 5353,
+        };
+        match forwarder.registry_mut().dequeue(&key) {
+            crate::udp_flow::DequeueOutcome::Datagram(dg) => {
+                assert_eq!(dg.dst, UdpAddr::V6(V6_DST));
+                assert_eq!(dg.dst_port, 53);
+                assert_eq!(dg.payload, b"q");
+            }
+            other => panic!("unexpected dequeue: {other:?}"),
+        }
+        assert_eq!(dispatch.icmp.len(), 1);
+        let icmp_frame = &dispatch.icmp[0];
+        let header = Ipv6Header::parse(icmp_frame).unwrap();
+        assert_eq!(header.next_header(), 58);
+        assert_eq!(header.payload_len(), 8);
+    }
+
+    #[test]
+    fn pump_v6_synthetic_frames_get_one_unwrap_budget() {
+        // (a) An atomic fragment with next=HbH: the rebuild carries
+        // the extension chain; the re-entry walk reaches the upper
+        // layer at offset > 0 — the synthetic budget refuses further
+        // reconstruction (the reference drops these shapes after the
+        // fragment header anyway).
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        let mut payload = v6_frag_hdr(0, 0, false, 10);
+        payload.extend_from_slice(&[PROTO_TCP, 0, 0, 0, 0, 0, 0, 0]);
+        payload.extend_from_slice(b"seg");
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &payload));
+        // (b) A completion whose reassembled payload STARTS with a
+        // fragment header (reached via an HbH marked next=44): the
+        // re-entry Fragment arm refuses inside the synthetic frame.
+        let mut frag1 = v6_frag_hdr(0, 0, true, 11);
+        frag1.extend_from_slice(&[44, 0, 0, 0, 0, 0, 0, 0]);
+        frag1.extend_from_slice(&v6_frag_hdr(udp_grammar::PROTOCOL_NUMBER, 0, false, 12));
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &frag1));
+        let mut frag2 = v6_frag_hdr(udp_grammar::PROTOCOL_NUMBER, 16, false, 11);
+        frag2.extend_from_slice(b"BBBBBBBB");
+        device.push_rx_frame(v6_frame(44, V6_SRC, V6_DST, &frag2));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedProtocol
+        );
+        // (b): the fragments buffer...
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        // ...and the completion re-entering with the nested fragment
+        // header hits the synthetic budget.
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::DroppedProtocol
+        );
+        assert_eq!(forwarder.stats().dropped_protocol, 2);
+    }
+
+    #[test]
+    fn pump_4in6_loopback_reflection_reverses_both_layers() {
+        // The embedded v4 loopback destination triggers the C.7d2
+        // reflection: the embedded v4 reflects through the existing
+        // logic AND the outer v6 addresses reverse.
+        let embedded_src = [127, 0, 0, 1];
+        let embedded_dst = [127, 0, 0, 2];
+        let outer_src = V6_SRC;
+        let outer_dst = v4_mapped(embedded_dst);
+        let embedded = v4_udp_frame(1111, 2222, embedded_src, embedded_dst, b"loop4in6", false);
+        let frame = v6_frame(4, outer_src, outer_dst, &embedded);
+        assert_eq!(classify_frame(&frame), FrameClass::V4InV6);
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.push_rx_frame(frame);
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::UdpReflected
+        );
+        assert_eq!(forwarder.stats().udp_reflected, 1);
+        let tx = forwarder.device().tx_log();
+        assert_eq!(tx.len(), 1);
+        let reflected = &tx[0];
+        // Outer v6 addresses reversed.
+        assert_eq!(&reflected[V6_SRC_OFF..V6_SRC_OFF + 16], &outer_dst);
+        assert_eq!(&reflected[V6_DST_OFF..V6_DST_OFF + 16], &outer_src);
+        // The embedded v4 reflects: addresses + ports swapped, header
+        // checksum fresh, UDP checksum valid under the swapped
+        // EMBEDDED addresses.
+        let embedded_header = Ipv4Header::parse(&reflected[40..]).unwrap();
+        assert!(embedded_header.verify_checksum());
+        assert_eq!(embedded_header.src_addr(), embedded_dst);
+        assert_eq!(embedded_header.dst_addr(), embedded_src);
+        let udp = &reflected[60..];
+        let udp_len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+        assert_eq!(u16::from_be_bytes([udp[0], udp[1]]), 2222);
+        assert_eq!(u16::from_be_bytes([udp[2], udp[3]]), 1111);
+        assert!(udp_checksum_ok(
+            &udp[..udp_len],
+            &embedded_dst,
+            &embedded_src
+        ));
+        assert_eq!(&udp[8..16], b"loop4in6");
+    }
+
+    #[test]
+    fn pump_4in6_loopback_broken_embedded_udp_drops_invalid() {
+        // The embedded reflection refuses (the UDP length field below
+        // the minimum): the step counts an invalid drop (the existing
+        // reflect_udp None discipline).
+        let embedded_src = [127, 0, 0, 1];
+        let embedded_dst = [127, 0, 0, 2];
+        let mut embedded = v4_udp_frame(1111, 2222, embedded_src, embedded_dst, b"x", false);
+        // The UDP datagram starts at the embedded offset 20; its
+        // length field at embedded offset 24.
+        embedded[24..26].copy_from_slice(&4u16.to_be_bytes());
+        let frame = v6_frame(4, V6_SRC, v4_mapped(embedded_dst), &embedded);
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.push_rx_frame(frame);
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::UdpReflected
+        );
+        assert_eq!(forwarder.stats().dropped_invalid, 1);
+        assert_eq!(forwarder.stats().udp_reflected, 0);
+        assert!(forwarder.device().tx_log().is_empty());
+    }
+
+    #[test]
+    fn pump_4in6_fragment_reassembles_to_pure_v4() {
+        // The 4in6 fragments feed the V4 table key (the EMBEDDED
+        // addresses — the effective flow identity) and the completion
+        // rebuilds a PURE v4 frame (the synthetic header carries the
+        // embedded addressing).
+        let embedded_src = [198, 51, 100, 1];
+        let embedded_dst = [203, 0, 113, 2];
+        let outer_src = V6_SRC;
+        let outer_dst = v4_mapped(embedded_dst);
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        let frag1 = v4_fragment(
+            PROTO_TCP,
+            embedded_src,
+            embedded_dst,
+            5,
+            0,
+            true,
+            b"AAAAAAAA",
+        );
+        device.push_rx_frame(v6_frame(4, outer_src, outer_dst, &frag1));
+        let frag2 = v4_fragment(
+            PROTO_TCP,
+            embedded_src,
+            embedded_dst,
+            5,
+            8,
+            false,
+            b"BBBBBBBB",
+        );
+        device.push_rx_frame(v6_frame(4, outer_src, outer_dst, &frag2));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::FragmentPending
+        );
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::TcpDispatched
+        );
+        assert_eq!(forwarder.stats().reassembled, 1);
+        assert_eq!(dispatch.tcp.len(), 1);
+        let dispatched = &dispatch.tcp[0];
+        // The synthetic frame is PURE v4 (20-byte fixed header).
+        let header = Ipv4Header::parse(dispatched).unwrap();
+        assert_eq!(header.version(), 4);
+        assert_eq!(header.header_len(), 20);
+        assert_eq!(header.id(), 5);
+        assert_eq!(header.protocol(), PROTO_TCP);
+        assert_eq!(header.src_addr(), embedded_src);
+        assert_eq!(header.dst_addr(), embedded_dst);
+        assert!(header.verify_checksum());
+        let mut expected = b"AAAAAAAA".to_vec();
+        expected.extend_from_slice(b"BBBBBBBB");
+        assert_eq!(&dispatched[20..], &expected);
     }
 }

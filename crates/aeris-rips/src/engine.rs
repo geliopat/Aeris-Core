@@ -127,6 +127,12 @@ pub enum EngineError {
     Refused,
     /// The connection closed cleanly.
     Closed,
+    /// The path declared the opening undeliverable (the reference
+    /// `errTCPUnreachable`, C.7d2): an ICMP error quoted the still
+    /// unacknowledged opening segment, so the wait for the handshake
+    /// answer ends. No frame goes out (the reference abort emits no
+    /// reset).
+    Unreachable,
 }
 
 /// The immutable configuration of one connection.
@@ -1081,6 +1087,91 @@ impl Engine {
         // (the InFlight branch covers the sequence span).
     }
 
+    // ==================== PMTUD (C.7d2) ====================
+
+    /// Shrink the send MSS so the segments fit a path that takes
+    /// `mtu` bytes (reference `shrink` 926-947, clean-room): the ICMP
+    /// "fragmentation needed" quoted the segment at `seq`, which did
+    /// not fit. The new send MSS is `mtu - ip_size - 20` floored at
+    /// [`crate::tcp::MIN_SEND_MSS`] (the reference formula; timestamps
+    /// are OFF in this machine - no stamp subtraction, documented).
+    ///
+    /// Belief rule (reference comment 928): only what is said about a
+    /// segment that was SENT and is NOT acknowledged is believed - the
+    /// quoted sequence must sit inside the unacknowledged span, the
+    /// machine must be established and error-free, and the new MSS
+    /// must actually shrink.
+    ///
+    /// On acceptance: the whole flight is marked lost (the path could
+    /// not carry it - NOT a congestion event, the controller keeps its
+    /// window), the pending measurement clears (Karn), the first
+    /// retransmit window `[SND.UNA, SND.UNA + min(mss, flight))` goes
+    /// out at once with the new MSS; the rest of the flight retransmits
+    /// through the existing recovery machinery (SACK holes / duplicate
+    /// acks / timeout) at the new size.
+    pub fn shrink(&mut self, seq: Value, mtu: u32, ip_size: u32, now_ns: u64) {
+        if self.err.is_some() || !self.established {
+            return;
+        }
+        let flight = self.snd_una.size(self.snd_nxt).raw();
+        // The quoted sequence must sit inside [SND.UNA, SND.NXT):
+        // the wrapping span comparison is the reference's
+        // `seq-c.sndUna >= c.sndNxt-c.sndUna` guard (line 937) - the
+        // distance from SND.UNA to the quoted sequence. An empty
+        // flight makes the comparison true for every sequence (the
+        // distance is zero), so no separate empty-arm exists.
+        let quoted = self.snd_una.size(seq).raw();
+        if quoted >= flight {
+            return;
+        }
+        // The reference formula (line 932-936): mtu less the IP header
+        // less the TCP header, floored at the smallest believable MSS.
+        // TS is OFF in this machine: no `tcpStamps` subtraction (the
+        // reference subtracts it only when stamps negotiated - line
+        // 933-935; documented divergence).
+        let header_room = mtu.saturating_sub(ip_size).saturating_sub(20);
+        let mss = header_room.max(crate::tcp::MIN_SEND_MSS as u32);
+        if mss >= self.send_mss {
+            return;
+        }
+        self.send_mss = mss;
+        // The first retransmit window at the new MSS (reference line
+        // 944-946): the resend cursor restarts at its end, the
+        // head-of-line clock arms, the measurement clears.
+        let resent = self.snd_una.add(Size::from_raw(mss.min(flight)));
+        self.tx.mark_flight_lost(self.snd_nxt, resent, now_ns);
+        self.retransmit(self.snd_una, resent, now_ns);
+    }
+
+    /// End the wait for the handshake answer at `seq` (reference
+    /// `unreachable` 949-956, clean-room): an ICMP error declared the
+    /// opening undeliverable. Only while the machine is opening (not
+    /// established) and the quoted sequence IS the unacknowledged head
+    /// (the opening segment itself) does the abort fire.
+    ///
+    /// The abort (reference 1041-1064): the error stands
+    /// ([`EngineError::Unreachable`]), the queues drop, and NO frame
+    /// goes out - the reference abort emits no reset (the system side
+    /// learns through the connection error, not the wire). No clock
+    /// parameter: the abort touches no deadline (the tick grid goes
+    /// inert on the error; a dead parameter would be dead code, AGENTS
+    /// section 3 - the d1 `sweep()` precedent).
+    pub fn unreachable(&mut self, seq: Value) {
+        // The reference guard (line 953): `c.err == nil &&
+        // c.opened != nil && seq == c.sndUna` - `opened` stands for
+        // the handshake still running (cleared at establishment, line
+        // 474), i.e. `!established` here.
+        if self.err.is_some() || self.established || seq != self.snd_una {
+            return;
+        }
+        self.err = Some(EngineError::Unreachable);
+        self.state = TcpState::Closed;
+        // The terminal-state shape of the GiveUp/LingerExpired paths
+        // (lines 939-943/953-960): the queues drop; the receive shelf
+        // dies with the reclaimed session.
+        self.flush_queues();
+    }
+
     // ==================== emit helpers ====================
 
     /// Build one outgoing segment: the ack number is RCV.NXT and the
@@ -1766,6 +1857,118 @@ mod tests {
         assert_eq!(out[0].flags, Flags::ACK);
         assert_eq!(out[0].seq, v(ISS));
         assert!(out[0].payload.is_empty());
+    }
+
+    // ==================== PMTUD (C.7d2) ====================
+
+    #[test]
+    fn shrink_retransmits_the_head_window_at_the_new_mss() {
+        // The reference shrink (926-947): the quoted segment did not
+        // fit the path; the first retransmit window goes out at the
+        // new MSS at once, the rest of the flight recovers through the
+        // existing machinery at the new size.
+        let mut eng = connected(1460, false, None);
+        let data: Vec<u8> = (0..2000u32).map(|i| i as u8).collect();
+        eng.write(&data, 2_000_000);
+        eng.take_outbox(); // two segments (1460 + 540), flight 2000
+        // The path takes 600: the new send MSS = 600 - 20 - 20 = 560.
+        eng.shrink(v(ISS + 1), 600, 20, 3_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1, "one immediate retransmit window");
+        assert_eq!(out[0].seq, v(ISS + 1));
+        assert_eq!(out[0].payload, data[..560]);
+        assert_eq!(out[0].flags, Flags::ACK);
+        // The recovery rides the timeout grid: the remaining flight
+        // retransmits at the NEW size (never the old 1460).
+        for i in 1..=6u64 {
+            eng.tick(3_000_000 + i * TCP_TICK_NS);
+        }
+        let out = eng.take_outbox();
+        assert!(!out.is_empty(), "the timeout grid retransmits");
+        for seg in &out {
+            assert!(
+                seg.payload.len() <= 560,
+                "retransmit segments respect the shrunk MSS"
+            );
+        }
+        assert_eq!(out[0].payload, data[..560]);
+    }
+
+    #[test]
+    fn shrink_floors_at_the_smallest_mss() {
+        // The reference floor (line 936): an absurdly small MTU cannot
+        // push the send MSS below MIN_SEND_MSS (48).
+        let mut eng = connected(1460, false, None);
+        eng.write(&[b'E'; 100], 2_000_000);
+        eng.take_outbox();
+        // mtu 50 - 20 - 20 = 10 < 48: the floor binds.
+        eng.shrink(v(ISS + 1), 50, 20, 3_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].payload.len(), 48, "the floor caps the window");
+    }
+
+    #[test]
+    fn shrink_guards_are_no_ops() {
+        // Guard matrix (reference line 937): error / not established /
+        // sequence outside the unacknowledged span / MSS not smaller.
+        let mut eng = connected(1460, false, None);
+        eng.write(&[b'F'; 100], 2_000_000);
+        eng.take_outbox();
+        // The quoted sequence sits BEHIND SND.UNA: not believed.
+        eng.shrink(v(ISS), 600, 20, 3_000_000);
+        assert!(eng.take_outbox().is_empty());
+        // The quoted sequence sits AT/PAST SND.NXT: not believed.
+        eng.shrink(v(ISS + 1000), 600, 20, 3_000_000);
+        assert!(eng.take_outbox().is_empty());
+        // The new MSS is not smaller than the current one (1460): no-op.
+        eng.shrink(v(ISS + 1), 1500, 20, 3_000_000);
+        assert!(eng.take_outbox().is_empty());
+        // Not established: the opening machine ignores the shrink.
+        let mut opening = Engine::dial(config(1460, false, None), 0);
+        opening.take_outbox();
+        opening.shrink(v(ISS + 1), 600, 20, 1_000_000);
+        assert!(opening.take_outbox().is_empty());
+        assert_eq!(opening.state(), TcpState::SynSent);
+    }
+
+    #[test]
+    fn unreachable_aborts_the_opening_without_a_frame() {
+        // The reference unreachable (949-956) + abort (1041-1064): the
+        // opening wait ends with the error; NO frame goes out.
+        let mut eng = Engine::dial(config(1460, false, None), 0);
+        eng.take_outbox(); // the first SYN
+        // A sequence other than SND.UNA: not believed.
+        eng.unreachable(v(ISS + 5));
+        assert_eq!(eng.error(), None);
+        // The quoted sequence IS the unacknowledged head: abort.
+        eng.unreachable(v(ISS));
+        assert_eq!(eng.error(), Some(EngineError::Unreachable));
+        assert_eq!(eng.state(), TcpState::Closed);
+        assert!(eng.take_outbox().is_empty(), "the abort emits nothing");
+    }
+
+    #[test]
+    fn unreachable_ignores_established_and_errored() {
+        // The guard matrix: an established machine (the answer already
+        // came) and an errored one ignore the report.
+        let mut eng = connected(1460, false, None);
+        eng.take_outbox();
+        eng.unreachable(v(ISS + 1));
+        assert_eq!(eng.error(), None, "established: not the opening");
+        let mut dead = Engine::dial(config(1460, false, None), 0);
+        dead.take_outbox();
+        // Drive it to the give-up timeout first.
+        for i in 1..=189u64 {
+            dead.tick(i * TCP_TICK_NS);
+        }
+        assert_eq!(dead.error(), Some(EngineError::Timeout));
+        dead.unreachable(v(ISS));
+        assert_eq!(
+            dead.error(),
+            Some(EngineError::Timeout),
+            "first error stands"
+        );
     }
 
     // ==================== close ====================

@@ -59,9 +59,21 @@
 //! directed-flow session registry ([`tcp_session`]: Xray `handleTCP`
 //! admission parity, 1024-session cap, injected ISS, lazy + explicit
 //! reclamation) and the terminator dispatch integration
-//! ([`FrameDispatch`] drain/write-back). The ICMP handlers, the UDP
-//! registry consumption, the aeris-core wiring and the loop lifetime
-//! land with C.7d2-d4.
+//! ([`FrameDispatch`] drain/write-back).
+//!
+//! Slice C.7d2 (25.12): ICMP handlers + UDP consumption surfaces +
+//! 4in6 reflection + fragmentation/v6-ext bypass. PMTUD on the rips
+//! side (engine shrink/unreachable — reference parity), the fragment
+//! writer ([`frag_write`]: reference `writeFragments` parity), the
+//! ICMP handler ([`IcmpHandler`]: echo answers + PMTUD reports into
+//! the session registry), the forwarder reassembly table (reference
+//! `add()` parity: guards before the table, per-step expiry,
+//! depth-1 synthetic re-entry), the IPv6 extension-chain walk with
+//! the bounded synthetic unwrap budget, the per-flow UDP close and
+//! key-iteration surfaces ([`UdpFlowRegistry`]) and the 4in6
+//! loopback reflection. The explicit pump clock lands with the same
+//! slice (documented signature change). The aeris-core wiring and
+//! the loop lifetime land with C.7d3-d4.
 //!
 //! # Security posture
 //!
@@ -81,6 +93,8 @@ mod device_test;
 mod device_wintun;
 mod error;
 mod forwarder;
+mod frag_write;
+mod icmp_handler;
 mod killswitch;
 mod resolve;
 mod routes;
@@ -111,6 +125,8 @@ pub use forwarder::{
     ForwardPolicy, ForwardStats, Forwarder, FrameClass, FrameDispatch, MIN_FRAME_LEN, StepOutcome,
     classify_frame, is_forwardable_v4, is_forwardable_v6,
 };
+pub use frag_write::{FragmentFamily, fragment_frames};
+pub use icmp_handler::{IcmpHandler, IcmpOutcome};
 pub use killswitch::{
     Condition, ConditionField, ConditionValue, FilterDescriptor, KillSwitchMode,
     KillSwitchParseNote, MatchType, SublayerDescriptor, WfpAction, WfpLayer, WfpPlan, WfpPlanInput,
@@ -122,7 +138,7 @@ pub use resolve::{
 pub use routes::{RoutePlan, derive_gateway_v4, derive_gateway_v6, subtract_v4, subtract_v6};
 pub use stack::{ParseNote, TunStack};
 pub use tcp_session::{
-    AdmissionOutcome, IssError, IssSource, RandomIss, TCP_SESSION_CAP, TcpSessionKey,
+    AdmissionOutcome, IssError, IssSource, PmtudOutcome, RandomIss, TCP_SESSION_CAP, TcpSessionKey,
     TcpSessionRegistry, TcpSessionStats, TcpTerminationProfile, TcpTerminator, TimeSource,
 };
 pub use tcp_wire::{ParsedTcpFrame, ReplyTarget, TcpAddr, TcpWireFamily, parse_tcp_frame};
