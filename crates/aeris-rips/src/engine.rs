@@ -1,0 +1,1919 @@
+//! The TCP connection engine (slice C.4c-5): the glue that drives the
+//! pure C.4c modules into one working connection.
+//!
+//! The C.4c slices delivered the pure halves of a TCP connection - the
+//! state machine ([`crate::state`]), the send-side control
+//! ([`crate::xmit`]), the receive-side delivery ([`crate::rcv`]), the
+//! RTT/retransmit timer ([`crate::timer`], [`crate::rto`]) and the
+//! keepalive schedule ([`crate::keepalive`]). This module owns the
+//! mutable connection and wires them together exactly the way the
+//! reference `tcpConn` actor does (Xray `cb0b20e` MPL-2.0
+//! `proxy/tun/tcp_lightweight.go`, clean-room semantics, no code
+//! copied): the segment-arrives pipeline ([`crate::state::arrive`] 447-
+//! 531 parity), the acknowledgement pipeline (534-626), the send path
+//! (1116-1207), the retransmit path with the FIN special case
+//! (883-903), the tick grid (971-1031) and the close path
+//! (1218-1241).
+//!
+//! # Division of labour (what the engine owns vs delegates)
+//!
+//! - [`crate::state::arrive`] decides the state transition and the owed
+//!   actions; the engine applies them (it owns the mutable counters).
+//! - [`crate::xmit::TxControl`] owns the congestion window, the SACK
+//!   scoreboard, the recovery bookkeeping and the Karn anchor; the
+//!   engine feeds it every acknowledgement (including duplicates, so
+//!   the duplicate-ACK count feeds fast retransmit) and slices the wire
+//!   bytes from the [`crate::xmit::SndQueue`] for its retransmits.
+//! - [`crate::rcv::RcvQueue`] owns the receive edge (RCV.NXT is its
+//!   [`crate::rcv::RcvQueue::rcv_nxt`], the single source of truth the
+//!   snapshot reads), the delivery queue, the hold shelf and the data-
+//!   path acknowledgement decision; the engine feeds it every admitted
+//!   segment and merges its answer with the state machine's.
+//! - [`crate::timer::RetransmitTimer`] owns the stall/retransmit/lost-
+//!   tick counters and the RTT estimate; the engine drives it once per
+//!   tick and acts on its [`crate::timer::TickOutcome`].
+//! - [`crate::keepalive::KeepAlive`] owns the probe schedule; the
+//!   engine checks it on the tick grid behind the probe-eligibility
+//!   gate (drained send queue, nothing outstanding - mipstack
+//!   `keepAliveEligible` 2650-2659 parity).
+//!
+//! # Scope: dial-only, segment-level
+//!
+//! - The stack is dial-only (the [`crate::state`] module excludes
+//!   LISTEN): [`Engine::dial`] is the active open. The passive side of
+//!   a test exchange is a scripted peer (the test double), matching the
+//!   P3-C journal's "scripted peer / two in-process endpoints" plan; a
+//!   passive TUN-side accept joins the C.5/C.7 device integration.
+//! - The engine exchanges STRUCTURED segments ([`InSegment`] /
+//!   [`OutSegment`]), not wire bytes: byte encoding (option layout,
+//!   [`crate::tcp::encode`]) and the transport checksum (the pseudo-
+//!   header needs the IP addresses the TUN layer owns) join the C.5/C.7
+//!   device integration. The engine decides WHAT goes on the wire (the
+//!   payload slice, the SACK blocks, the flags, the sequence/ack
+//!   numbers); the caller serialises it.
+//! - Window scaling and timestamps are OFF in this slice (the window
+//!   field carries the raw byte count, no TS option): they ride the
+//!   option-negotiation wiring of C.5/C.7. The engine keeps the hooks
+//!   (the SYN options carry the peer's capabilities) but does not scale
+//!   or stamp yet.
+//!
+//! # Determinism (D-54)
+//!
+//! Every entry point takes caller-injected monotonic nanoseconds; the
+//! engine never reads a clock. The caller drives the tick grid (the
+//! reference arms `tcpTick` = 100 ms while a wait is pending); long
+//! deadlines (TIME-WAIT 2*MSL, the FIN linger) are deadline-checked so
+//! a caller may jump the clock to them.
+//!
+//! # Deliberate divergences (documented)
+//!
+//! - Non-blocking write: [`Engine::write`] queues and flushes what fits
+//!   now; the rest leaves on later acknowledgements (the reference
+//!   blocks the writer on a full window - the engine reports the queued
+//!   remainder instead, the TUN layer owns backpressure).
+//! - The duplicate-ACK count feeds through [`crate::xmit::TxControl`]
+//!   on EVERY acknowledgement-flagged segment of a synchronized
+//!   connection (the reference calls `acknowledge` per segment too);
+//!   the state machine's `apply_ack` only advances SND.UNA.
+//! - One acknowledgement per ingest: the state machine's control ACK
+//!   and the receive engine's data ACK merge into a single segment (the
+//!   ack number is RCV.NXT either way; the SACK blocks come from the
+//!   receive shelf).
+//! - The FIN linger / reset backstop mirrors the reference tick's
+//!   closed branch; the primary close flow is the state machine's.
+//!   Where the reference aborts a fully acknowledged connection the
+//!   moment both FINs are in (input 526-529), this engine keeps the
+//!   RFC 9293 TIME-WAIT (2 * MSL) and closes on its expiry.
+//! - The tail-loss probe ([`crate::xmit::TxControl::plan_tail_loss_probe`],
+//!   a mipstack feature the reference does not carry) is NOT armed by
+//!   the engine in this slice: its deadline rides the send scheduler's
+//!   device queue (C.7), which owns the last-send stamp the probe
+//!   compares against. The control exposes the plan; the engine joins
+//!   it at the device integration.
+//! - A close before the handshake completed aborts with a reset
+//!   instead of the reference's unconditional FIN (the dial-only
+//!   machine has no transition for the FIN of a connection that never
+//!   synchronized); see [`Engine::close`].
+
+use crate::error::RipsError;
+use crate::keepalive::{KeepAlive, KeepAliveAction, KeepAliveConfig};
+use crate::rcv::{Drain, RcvQueue, RcvSegment};
+use crate::rto::TCP_TICK_NS;
+use crate::seqnum::{Size, Value};
+use crate::state::{self, ConnSnapshot, SegmentView, TCP_TIME_WAIT_NS, TcpState};
+use crate::tcp::{DEFAULT_MSS, Flags, MAX_SACK_BLOCKS, SackBlock, SynOptions};
+use crate::timer::{RetransmitTimer, TCP_LINGER_NS, TickOutcome, WaitState};
+use crate::xmit::{AckInput, SndQueue, TxControl};
+
+/// Why a connection stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineError {
+    /// The retransmit budget ran out, or the keepalive declared the
+    /// peer dead (the reference `errTCPTimeout`).
+    Timeout,
+    /// A validated reset ended the connection (the reference
+    /// `errTCPReset`), or the close had unread data (abortive).
+    Reset,
+    /// The active open was refused (a reset in SYN-SENT with an
+    /// acceptable ack - the reference `errTCPRefused`).
+    Refused,
+    /// The connection closed cleanly.
+    Closed,
+}
+
+/// The immutable configuration of one connection.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// Our send MSS in bytes (the peer's MSS bounds the peer's sends;
+    /// this bounds ours).
+    pub mss: u32,
+    /// The receive window in bytes (advertised to the peer).
+    pub recv_window: u32,
+    /// The send-side stack window ceiling (the [`crate::xmit::TxControl`]
+    /// `stack_window`: the congestion window never grows past it).
+    pub stack_window: u32,
+    /// Our initial sequence number (ISS).
+    pub iss: Value,
+    /// Negotiate SACK with the peer (SYN option + receive shelf blocks).
+    pub sack: bool,
+    /// The keepalive schedule, or `None` to disable probing.
+    pub keepalive: Option<KeepAliveConfig>,
+}
+
+impl EngineConfig {
+    /// Fail-closed construction: the MSS and the windows must be
+    /// positive (D-35).
+    pub fn try_new(
+        mss: u32,
+        recv_window: u32,
+        stack_window: u32,
+        iss: Value,
+        sack: bool,
+        keepalive: Option<KeepAliveConfig>,
+    ) -> Result<Self, RipsError> {
+        if mss == 0 {
+            return Err(RipsError::CongestionConfigInvalid {
+                reason: "engine mss must be >= 1",
+            });
+        }
+        if recv_window == 0 {
+            return Err(RipsError::CongestionConfigInvalid {
+                reason: "engine recv_window must be >= 1",
+            });
+        }
+        if stack_window == 0 {
+            return Err(RipsError::CongestionConfigInvalid {
+                reason: "engine stack_window must be >= 1",
+            });
+        }
+        Ok(Self {
+            mss,
+            recv_window,
+            stack_window,
+            iss,
+            sack,
+            keepalive,
+        })
+    }
+}
+
+/// One segment the engine consumes: the parsed wire segment the TUN
+/// layer hands up (it parsed the header with [`crate::tcp::TcpHeader`]
+/// and the options, and computed/verified the checksum).
+#[derive(Clone, Copy)]
+pub struct InSegment<'a> {
+    /// SEG.SEQ.
+    pub seq: Value,
+    /// SEG.ACK (meaningful with the ACK flag).
+    pub ack: Value,
+    /// The flag byte.
+    pub flags: Flags,
+    /// The peer's advertised window in bytes (raw; scaling is off in
+    /// this slice).
+    pub window: u32,
+    /// The payload bytes (SYN/FIN sequence-space consumption is NOT
+    /// included - the [`crate::state`] convention).
+    pub payload: &'a [u8],
+    /// The parsed SACK blocks of an established segment (empty when
+    /// the peer lacks SACK or the option is absent).
+    pub sack_blocks: &'a [SackBlock],
+    /// The peer's SYN options (present on SYN / SYN-ACK).
+    pub syn: Option<SynOptions>,
+}
+
+/// One segment the engine owes the wire. The caller serialises it
+/// (options layout + checksum + IP wrapping) and transmits it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutSegment {
+    /// SEG.SEQ.
+    pub seq: Value,
+    /// SEG.ACK (= RCV.NXT at the time of the send).
+    pub ack: Value,
+    /// The flag byte.
+    pub flags: Flags,
+    /// The advertised window in bytes (raw; scaling is off).
+    pub window: u32,
+    /// The payload bytes.
+    pub payload: Vec<u8>,
+    /// The SACK option blocks (empty = no SACK option).
+    pub sack_blocks: Vec<SackBlock>,
+    /// Our SYN options (present on SYN / SYN-ACK).
+    pub syn: Option<SynOptions>,
+}
+
+impl OutSegment {
+    /// True when the segment carries the PSH flag.
+    #[must_use]
+    pub fn psh(&self) -> bool {
+        self.flags.contains(Flags::PSH)
+    }
+}
+
+/// The connection engine: the mutable owner that drives the pure C.4c
+/// modules into one TCP connection.
+#[derive(Debug)]
+pub struct Engine {
+    cfg: EngineConfig,
+    // --- the state machine's mutable counters ---
+    state: TcpState,
+    snd_una: Value,
+    snd_nxt: Value,
+    fin_sent: Option<Value>,
+    passive_open: bool,
+    // --- flow flags ---
+    established: bool,
+    blocked: bool,
+    closed: bool,
+    // --- peer capabilities ---
+    peer_mss: u32,
+    peer_sacks: bool,
+    /// The effective send MSS: our configured MSS bounded by the
+    /// peer's advertised one (reference `synchronize` line 245/258-259:
+    /// the peer's MSS option caps `c.mss`, which bounds every send).
+    /// Zero until the handshake parses the peer's options.
+    send_mss: u32,
+    // --- the pure halves ---
+    snd: SndQueue,
+    tx: TxControl,
+    rcv: RcvQueue,
+    timer: RetransmitTimer,
+    keepalive: KeepAlive,
+    // --- activity clocks (keepalive input) ---
+    last_ack_activity_ns: Option<u64>,
+    last_data_ns: Option<u64>,
+    // --- deadlines ---
+    delayed_ack_due_ns: Option<u64>,
+    time_wait_due_ns: Option<u64>,
+    linger_due_ns: Option<u64>,
+    // --- output and termination ---
+    outbox: Vec<OutSegment>,
+    err: Option<EngineError>,
+}
+
+impl Engine {
+    /// The active open (dial): SYN-SENT, the SYN goes out immediately,
+    /// the measurement clock arms at the send (the reference arms
+    /// `timedAt` at construction, xmit parity).
+    #[must_use]
+    pub fn dial(cfg: EngineConfig, now_ns: u64) -> Self {
+        let mut eng = Self::new_inner(cfg, TcpState::SynSent, false);
+        // SND.UNA = ISS at birth; the SYN occupies ISS, so SND.NXT is
+        // one past it.
+        let iss = eng.cfg.iss;
+        eng.snd_una = iss;
+        eng.snd_nxt = iss.add(Size::from_raw(1));
+        eng.tx.start_measurement(now_ns);
+        eng.emit_syn(now_ns);
+        eng
+    }
+
+    fn new_inner(cfg: EngineConfig, state: TcpState, passive_open: bool) -> Self {
+        let mut rcv = RcvQueue::new(cfg.recv_window);
+        rcv.set_peer_sack(cfg.sack);
+        let tx = TxControl::new(cfg.stack_window);
+        Self {
+            cfg,
+            state,
+            snd_una: Value::from_raw(0),
+            snd_nxt: Value::from_raw(0),
+            fin_sent: None,
+            passive_open,
+            established: false,
+            blocked: false,
+            closed: false,
+            peer_mss: 0,
+            peer_sacks: false,
+            send_mss: 0,
+            snd: SndQueue::new(),
+            tx,
+            rcv,
+            timer: RetransmitTimer::new(),
+            keepalive: KeepAlive::new(),
+            last_ack_activity_ns: None,
+            last_data_ns: None,
+            delayed_ack_due_ns: None,
+            time_wait_due_ns: None,
+            linger_due_ns: None,
+            outbox: Vec::new(),
+            err: None,
+        }
+    }
+
+    /// The current state.
+    #[must_use]
+    pub fn state(&self) -> TcpState {
+        self.state
+    }
+
+    /// True once the handshake completed.
+    #[must_use]
+    pub fn established(&self) -> bool {
+        self.established
+    }
+
+    /// Why the connection stopped, once it has.
+    #[must_use]
+    pub fn error(&self) -> Option<EngineError> {
+        self.err
+    }
+
+    /// Bytes the caller wrote that have not left the stack yet: the
+    /// unsent remainder of the queue, `[SND.NXT, pushed end)`. The
+    /// sent-but-unacknowledged bytes are NOT part of it - they wait
+    /// for their acknowledgements, and a close leaves them alone
+    /// (the reference releases the queue only when everything in it
+    /// is acknowledged).
+    #[must_use]
+    pub fn queued(&self) -> u64 {
+        self.unsent_bytes()
+    }
+
+    /// The unsent remainder of the send queue in bytes. The pushed
+    /// end is `base + queued`; the signed distance SND.NXT -> pushed
+    /// end is the remainder while SND.NXT stays behind it (the flush
+    /// invariant), and reads negative once the FIN of a close has
+    /// carried SND.NXT past the drained queue.
+    fn unsent_bytes(&self) -> u64 {
+        let queued = self.snd.queued_bytes();
+        if queued == 0 {
+            return 0;
+        }
+        let queued_end = self.snd.base().add(Size::from_raw(queued as u32));
+        let dist = self.snd_nxt.size(queued_end).raw() as i32;
+        if dist <= 0 { 0 } else { dist as u64 }
+    }
+
+    /// The peer's advertised MSS (from its SYN options; a conservative
+    /// default before the handshake).
+    #[must_use]
+    pub fn peer_mss(&self) -> u32 {
+        self.peer_mss
+    }
+
+    /// True when the peer negotiated SACK (SYN option, both sides
+    /// configured for it).
+    #[must_use]
+    pub fn peer_sacks(&self) -> bool {
+        self.peer_sacks
+    }
+
+    /// The segments owed to the wire, drained.
+    pub fn take_outbox(&mut self) -> Vec<OutSegment> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    // ==================== receive path ====================
+
+    /// One segment arrives from the wire.
+    pub fn ingest(&mut self, seg: &InSegment<'_>, now_ns: u64) {
+        if self.err.is_some() {
+            return;
+        }
+        let is_syn = seg.flags.contains(Flags::SYN);
+        let is_rst = seg.flags.contains(Flags::RST);
+        let is_ack = seg.flags.contains(Flags::ACK);
+        let is_fin = seg.flags.contains(Flags::FIN);
+
+        // The snapshot reads the receive edge from the receive engine
+        // (the single source of truth for RCV.NXT / RCV.FIN).
+        let snapshot = ConnSnapshot {
+            state: self.state,
+            snd_una: self.snd_una,
+            snd_nxt: self.snd_nxt,
+            iss: self.cfg.iss,
+            rcv_nxt: self.rcv.rcv_nxt(),
+            rcv_wnd: self.cfg.recv_window,
+            rcv_fin: self.rcv.fin(),
+            fin_sent: self.fin_sent,
+            passive_open: self.passive_open,
+        };
+        let segview = SegmentView {
+            seq: seg.seq,
+            ack: seg.ack,
+            len: seg.payload.len() as u32,
+            flags: seg.flags,
+        };
+        let tr = state::arrive(&snapshot, &segview);
+        self.state = tr.state;
+        let actions = tr.actions;
+
+        // The SYN edge binds the receive edge to the peer's sequence.
+        if actions.consume_syn {
+            self.rcv.synchronize(seg.seq);
+        }
+
+        // Establishment: parse the peer capabilities, open the window.
+        if actions.established {
+            self.on_established(seg, now_ns);
+        }
+
+        // The send-side acknowledgement runs on EVERY ack-flagged
+        // segment of a synchronized connection (the duplicate count
+        // feeds fast retransmit); it reads the PRE-update SND.UNA.
+        // The handshake segment itself is exempt (reference input
+        // 453-478/508-524: the SYN-ACK path sets the counters directly
+        // and never calls `acknowledge`, so the scoreboard does not
+        // grow the window on the handshake ack).
+        let synchronized = self.is_synchronized();
+        if is_ack && synchronized && !actions.established {
+            self.process_ack(seg, now_ns);
+        }
+
+        // apply_ack advances SND.UNA and resets the wait counters.
+        if actions.apply_ack {
+            self.snd_una = seg.ack;
+            self.snd.release_acked(self.snd_una);
+            self.timer.on_ack();
+            if self.is_synchronized() {
+                self.keepalive.on_current_ack();
+            }
+            self.last_ack_activity_ns = Some(now_ns);
+        }
+
+        // The receive plane: delivery + the data-path ack decision.
+        let mut ack_wanted = actions.send_ack || actions.send_challenge_ack;
+        if !is_syn && !is_rst {
+            let rx = self.rcv.ingest(&RcvSegment {
+                seq: seg.seq,
+                payload: seg.payload,
+                fin: is_fin,
+            });
+            if rx.send_ack {
+                ack_wanted = true;
+            }
+            if rx.arm_delayed_ack {
+                self.delayed_ack_due_ns = Some(now_ns.saturating_add(TCP_TICK_NS));
+            }
+            if rx.reset {
+                self.emit_reset(now_ns);
+            }
+            if rx.delivered_bytes > 0 || rx.delivered_fin {
+                self.last_data_ns = Some(now_ns);
+            }
+        }
+
+        // The owed segments.
+        if actions.send_syn_ack {
+            self.emit_syn_ack(now_ns);
+        }
+        if actions.send_rst {
+            self.emit_reset(now_ns);
+        }
+        if ack_wanted {
+            self.emit_ack(now_ns);
+        }
+
+        // TIME-WAIT arming / refresh.
+        if actions.start_time_wait || actions.restart_time_wait {
+            self.time_wait_due_ns = Some(now_ns.saturating_add(TCP_TIME_WAIT_NS));
+        }
+
+        // Termination signals. A reset verdict (the strict admission)
+        // ends the connection as a reset; every other closed transition
+        // (the final ACK of LAST-ACK, the keepalive-free clean close)
+        // ends it cleanly.
+        if actions.refused {
+            self.err = Some(EngineError::Refused);
+            self.flush_queues();
+        } else if actions.closed {
+            self.established = false;
+            self.flush_queues();
+            self.err = Some(if is_rst {
+                EngineError::Reset
+            } else {
+                EngineError::Closed
+            });
+        }
+
+        // Space may have opened: flush the queued send data.
+        if self.established && !self.closed {
+            self.flush(now_ns);
+        }
+    }
+
+    fn on_established(&mut self, seg: &InSegment<'_>, now_ns: u64) {
+        self.established = true;
+        if let Some(syn) = seg.syn {
+            self.peer_mss = syn.mss;
+            self.peer_sacks = syn.sack_permitted && self.cfg.sack;
+        } else {
+            // No options (a peer that sent none): a conservative MSS.
+            // Divergence from the reference, which keeps its MTU-derived
+            // MSS when the peer sends no option (line 230/245): the RFC
+            // reading wins here - an unadvertised MSS bounds the send
+            // side at the well-known minimum.
+            self.peer_mss = DEFAULT_MSS.min(self.cfg.mss);
+            self.peer_sacks = false;
+        }
+        // The peer's MSS bounds our sends (reference line 245/258-259),
+        // never below the smallest legal segment.
+        self.send_mss = self
+            .cfg
+            .mss
+            .min(self.peer_mss)
+            .max(crate::tcp::MIN_SEND_MSS as u32);
+        self.tx.set_peer_sacks(self.peer_sacks);
+        self.rcv.set_peer_sack(self.peer_sacks);
+        self.tx.synchronize(self.send_mss, seg.window);
+        // The handshake RTT sample: the SYN-ACK answers the anchor
+        // armed at dial (reference input 469-471 + `clocked` 631-641).
+        // A retransmitted SYN cleared the anchor (xmit parity), and
+        // then there is no untimed sample to fold.
+        if self.tx.measurement_armed()
+            && let Some(anchor) = self.tx.timed_at_ns()
+        {
+            self.timer.clocked(now_ns.saturating_sub(anchor));
+            self.tx.clear_measurement();
+        }
+        self.timer.on_ack();
+        self.last_ack_activity_ns = Some(now_ns);
+        self.last_data_ns = Some(now_ns);
+        if self.cfg.keepalive.is_some() {
+            self.keepalive.enable(now_ns);
+        }
+    }
+
+    fn process_ack(&mut self, seg: &InSegment<'_>, now_ns: u64) {
+        // The RTT reference and the SACK blocks borrow independently of
+        // the mutable TxControl (disjoint fields).
+        let rtt = self.timer.rtt();
+        let input = AckInput {
+            now_ns,
+            ack: seg.ack,
+            snd_una: self.snd_una,
+            snd_nxt: self.snd_nxt,
+            peer_window: seg.window,
+            mss: self.send_mss,
+            payload_len: seg.payload.len() as u32,
+            fin: seg.flags.contains(Flags::FIN),
+            sack_blocks: seg.sack_blocks,
+            rtt,
+        };
+        let outcome = self.tx.on_ack(&input);
+        if outcome.head_reset_stall {
+            self.timer.note_head_retransmit();
+        }
+        if let Some(sample) = outcome.measurement_ns {
+            self.timer.clocked(sample);
+        }
+        for &(start, end) in &outcome.retransmits {
+            self.retransmit(start, end, now_ns);
+        }
+    }
+
+    // ==================== send path ====================
+
+    /// Queue application data and flush what fits now (non-blocking:
+    /// the remainder leaves on later acknowledgements).
+    pub fn write(&mut self, data: &[u8], now_ns: u64) {
+        if self.err.is_some() || self.closed {
+            return;
+        }
+        // Anchor an empty queue at the current send edge so the queued
+        // bytes carry the right sequences (the reference anchors
+        // sndBase at establishment).
+        if self.snd.queued_bytes() == 0 {
+            self.snd.set_base(self.snd_nxt);
+        }
+        self.snd.push(data);
+        self.flush(now_ns);
+    }
+
+    fn flush(&mut self, now_ns: u64) {
+        loop {
+            if self.snd.queued_bytes() == 0 {
+                self.blocked = false;
+                return;
+            }
+            let space = self.tx.space(self.snd_una, self.snd_nxt);
+            if space == 0 {
+                // Nothing may go now: the peer window is closed (the
+                // persist probe will fire) or congestion is full.
+                self.blocked = self.tx.snd_wnd() == 0;
+                return;
+            }
+            // The unsent remainder of the queue: [SND.NXT, base+queued).
+            let queued_end = self
+                .snd
+                .base()
+                .add(Size::from_raw(self.snd.queued_bytes() as u32));
+            let unsent = self.snd_nxt.size(queued_end).raw();
+            if unsent == 0 {
+                self.blocked = false;
+                return;
+            }
+            let room = space.min(self.send_mss);
+            let avail = unsent.min(room);
+            let start = self.snd_nxt;
+            let end = start.add(Size::from_raw(avail));
+            // The range stays within the queued span: SND.NXT never
+            // passes the pushed end (the loop bounds `avail` by the
+            // unsent remainder), and the base never passes SND.UNA.
+            let part = self
+                .snd
+                .slice(start, end)
+                .expect("flush range within the queued span");
+            // PSH on the segment that carries the last queued byte:
+            // queue-tail semantics. The reference anchors the flag per
+            // write call (`end` fixed at the call entry, line 1169-
+            // 1171): a concurrent append during a blocked flush would
+            // move the earlier call's PSH onto the later segment here.
+            // PSH is advisory (documented divergence, C.4c-5).
+            let psh = end == queued_end;
+            let mut flags = Flags::ACK;
+            if psh {
+                flags |= Flags::PSH;
+            }
+            // The first unacknowledged segment: the stall clock counts
+            // from it (reference 1174-1177).
+            if self.snd_una == start {
+                self.timer.on_idle_send();
+            }
+            self.emit(start, flags, &part, &[], None, now_ns);
+            self.tx.note_sent(end, now_ns);
+            self.snd_nxt = end;
+            self.blocked = false;
+        }
+    }
+
+    /// The retransmit path (reference `retransmit` 883-903): clamp a
+    /// range that reaches SND.NXT back to the FIN boundary and re-send
+    /// the FIN itself once the data up to it has gone.
+    fn retransmit(&mut self, mut seq: Value, mut end: Value, now_ns: u64) {
+        let mut send_fin = false;
+        if !end.less_than(self.snd_nxt) {
+            // The range reaches (or passes) SND.NXT: clamp to it, and
+            // if a FIN was sent, back off one byte so the data stops
+            // just before the FIN and the FIN rides separately.
+            end = self.snd_nxt;
+            if self.fin_sent.is_some() {
+                send_fin = true;
+                end = end.add(Size::from_raw(u32::MAX)); // end - 1
+            }
+        }
+        while seq.less_than(end) {
+            let room = self.send_mss.min(seq.size(end).raw());
+            // The scoreboard only reports holes at or above SND.UNA,
+            // and the queue holds every unacknowledged byte, so the
+            // range stays within the queued span.
+            let part = self
+                .snd
+                .slice(seq, seq.add(Size::from_raw(room)))
+                .expect("retransmit range within the queued span");
+            // A retransmission is a plain ACK segment (reference 897);
+            // it does NOT re-anchor the Karn clock.
+            self.emit(seq, Flags::ACK, &part, &[], None, now_ns);
+            seq = seq.add(Size::from_raw(part.len() as u32));
+        }
+        if send_fin
+            && seq == end
+            && let Some(fin_seq) = self.fin_sent
+        {
+            self.emit(fin_seq, Flags::FIN | Flags::ACK, &[], &[], None, now_ns);
+        }
+    }
+
+    // ==================== timer grid ====================
+
+    /// One tick of the grid. The caller drives this at the `tcpTick`
+    /// cadence while a wait is pending; long deadlines are
+    /// deadline-checked so the clock may jump to them.
+    pub fn tick(&mut self, now_ns: u64) {
+        if self.err.is_some() {
+            return;
+        }
+        // TIME-WAIT expiration (the retained tuple is dropped).
+        if let Some(due) = self.time_wait_due_ns
+            && now_ns >= due
+        {
+            self.time_wait_due_ns = None;
+            self.state = TcpState::Closed;
+            self.err = Some(EngineError::Closed);
+            return;
+        }
+        // Delayed-ACK expiry first (reference tick 979-981: the
+        // outstanding receive acknowledgement flushes before the
+        // wait-state switch).
+        if let Some(due) = self.delayed_ack_due_ns
+            && now_ns >= due
+        {
+            self.delayed_ack_due_ns = None;
+            if self.rcv.ack_pending() {
+                self.emit_ack(now_ns);
+            }
+        }
+        // The wait-state grid (reference tick 982-1030). The FIN
+        // linger branch is deadline-gated: while the armed linger
+        // stands, the grid does not run (the reference arms a separate
+        // tcpLinger timer, 1028-1029); at the expiry the grid runs
+        // once more, the timer confirms the expired linger (its
+        // `lingered` flag), and the engine answers with the wire reset
+        // (reference `reset` 1034-1036).
+        if self.linger_due_ns.is_none_or(|due| now_ns >= due)
+            && let Some(wait) = self.wait_state()
+        {
+            let established = self.is_synchronized();
+            match self.timer.on_tick(wait, established) {
+                TickOutcome::Nothing => {}
+                TickOutcome::RetransmitData => {
+                    let retransmits = self.tx.on_timeout_loss(
+                        self.snd_una,
+                        self.snd_nxt,
+                        self.send_mss.max(1),
+                        now_ns,
+                    );
+                    for &(start, end) in &retransmits {
+                        self.retransmit(start, end, now_ns);
+                    }
+                }
+                TickOutcome::RetransmitSyn => {
+                    self.tx.clear_measurement();
+                    self.emit_syn(now_ns);
+                }
+                TickOutcome::GiveUp => {
+                    self.state = TcpState::Closed;
+                    self.err = Some(EngineError::Timeout);
+                    self.flush_queues();
+                }
+                TickOutcome::WindowProbe => {
+                    // A zero-window probe: a pure ACK at SND.UNA - 1
+                    // (reference 1019-1021).
+                    let probe_seq = self.snd_una.add(Size::from_raw(u32::MAX));
+                    self.emit(probe_seq, Flags::ACK, &[], &[], None, now_ns);
+                }
+                TickOutcome::ArmLinger => {
+                    self.linger_due_ns = Some(now_ns.saturating_add(TCP_LINGER_NS));
+                }
+                TickOutcome::LingerExpired => {
+                    // The armed linger expired (the deadline gate let
+                    // the grid run once more): the half-open peer gets
+                    // the wire reset (reference `reset` 1034-1036).
+                    self.emit_reset(now_ns);
+                    self.state = TcpState::Closed;
+                    self.err = Some(EngineError::Reset);
+                }
+            }
+        }
+        // Keepalive (synchronized, not closing).
+        if self.cfg.keepalive.is_some() && self.is_synchronized() && !self.closed {
+            self.check_keepalive(now_ns);
+        }
+    }
+
+    fn wait_state(&self) -> Option<WaitState> {
+        if self.snd_una != self.snd_nxt {
+            Some(WaitState::InFlight)
+        } else if self.blocked {
+            Some(WaitState::Blocked)
+        } else if self.closed
+            && self.fin_sent.is_some()
+            // TIME-WAIT owns its own deadline: the FIN linger is the
+            // half-open backstop (reference tick closed branch
+            // 1023-1029), not a timer over a retained tuple.
+            && self.time_wait_due_ns.is_none()
+        {
+            Some(WaitState::Closed)
+        } else {
+            None
+        }
+    }
+
+    fn check_keepalive(&mut self, now_ns: u64) {
+        let cfg = self.cfg.keepalive.expect("checked");
+        let activity = self
+            .last_ack_activity_ns
+            .unwrap_or(0)
+            .max(self.last_data_ns.unwrap_or(0));
+        match self.keepalive.check(activity, now_ns, &cfg) {
+            KeepAliveAction::Nothing => {}
+            KeepAliveAction::Probe => {
+                // The eligibility gate: nothing outstanding, the send
+                // queue drained (mipstack keepAliveEligible 2650-2659).
+                if self.tx.flight(self.snd_una, self.snd_nxt) == 0 && self.snd.queued_bytes() == 0 {
+                    let probe_seq = self.snd_nxt.add(Size::from_raw(u32::MAX));
+                    self.emit(probe_seq, Flags::ACK, &[], &[], None, now_ns);
+                    self.keepalive.on_probe_sent(now_ns);
+                }
+            }
+            KeepAliveAction::Fail => {
+                self.state = TcpState::Closed;
+                self.err = Some(EngineError::Timeout);
+                self.flush_queues();
+            }
+        }
+    }
+
+    // ==================== app API ====================
+
+    /// Drain up to `max_bytes` of received data. The `taken` rule of
+    /// the drain may owe an acknowledgement, which the engine emits.
+    pub fn read(&mut self, max_bytes: usize, now_ns: u64) -> Option<Vec<u8>> {
+        let drain: Drain = self.rcv.take(max_bytes)?;
+        if drain.ack_wanted {
+            self.emit_ack(now_ns);
+        }
+        Some(drain.bytes)
+    }
+
+    /// Close the local side: a clean FIN when nothing waits unread or
+    /// unsent, an abortive reset otherwise (reference Close
+    /// 1218-1241: `unread || writing` answers with the reset - the
+    /// system has to know). The state follows the close ORDER
+    /// (mipstack line 8668-8670 parity): closing first reaches
+    /// FIN-WAIT-1, closing after the peer's FIN reaches LAST-ACK, and
+    /// a close while the machine already closes leaves the state to
+    /// the pending acknowledgement.
+    ///
+    /// A close before the handshake completed aborts without a FIN:
+    /// the dial-only machine has no transition for an acknowledged
+    /// FIN of a connection that never synchronized, so the wire
+    /// answer is the reset (documented divergence from the reference,
+    /// which sends the FIN regardless, line 1236).
+    pub fn close(&mut self, now_ns: u64) {
+        if self.closed || self.err.is_some() {
+            return;
+        }
+        self.closed = true;
+        let unread = self.rcv.delivery_len() > 0;
+        // The unsent remainder of the queue (the reference `writing`
+        // analogue): in-flight-but-unacknowledged bytes are NOT an
+        // abort trigger - they finish on their own acknowledgements.
+        let unsent = self.unsent_bytes() > 0;
+        // Drop any undelivered receive data (the reference releases it).
+        self.rcv.set_closed(true);
+        if unread || unsent {
+            // Something was not read or not sent: the system must know.
+            self.emit_reset(now_ns);
+            self.flush_queues();
+            self.state = TcpState::Closed;
+            self.err = Some(EngineError::Reset);
+            return;
+        }
+        if !self.established {
+            // Not synchronized: nothing to FIN cleanly - abort.
+            self.emit_reset(now_ns);
+            self.state = TcpState::Closed;
+            self.err = Some(EngineError::Closed);
+            return;
+        }
+        // Send the FIN at SND.NXT; it occupies one sequence number.
+        let fin_seq = self.snd_nxt;
+        self.emit(fin_seq, Flags::FIN | Flags::ACK, &[], &[], None, now_ns);
+        self.fin_sent = Some(fin_seq);
+        self.snd_nxt = fin_seq.add(Size::from_raw(1));
+        // The two open states are the only ones reachable here: every
+        // close-related state carries a sent FIN, and a sent FIN
+        // implies an earlier close(), which the guard above rejected.
+        // Closing first reaches FIN-WAIT-1; closing after the peer's
+        // FIN reaches LAST-ACK (mipstack line 8668-8670 parity).
+        self.state = if self.state == TcpState::Established {
+            TcpState::FinWait1
+        } else {
+            TcpState::LastAck
+        };
+        // The tick grid retransmits the FIN until it is acknowledged
+        // (the InFlight branch covers the sequence span).
+    }
+
+    // ==================== emit helpers ====================
+
+    /// Build one outgoing segment: the ack number is RCV.NXT and the
+    /// window the advertised one; every send records the receive-side
+    /// ack/advertised state (reference `header` 349-350).
+    fn emit(
+        &mut self,
+        seq: Value,
+        flags: Flags,
+        payload: &[u8],
+        sack_blocks: &[SackBlock],
+        syn: Option<SynOptions>,
+        _now_ns: u64,
+    ) {
+        self.rcv.note_sent();
+        let mut window = self.rcv.advertised_window();
+        if flags.contains(Flags::SYN) {
+            // The SYN advertises the full initial window (scaling is
+            // off; the wire field is the raw byte count).
+            window = self.cfg.recv_window;
+        }
+        self.outbox.push(OutSegment {
+            seq,
+            ack: self.rcv.rcv_nxt(),
+            flags,
+            window,
+            payload: payload.to_vec(),
+            sack_blocks: sack_blocks.to_vec(),
+            syn,
+        });
+    }
+
+    fn syn_options(&self) -> SynOptions {
+        SynOptions {
+            mss: self.cfg.mss,
+            sack_permitted: self.cfg.sack,
+            ..Default::default()
+        }
+    }
+
+    fn emit_syn(&mut self, now_ns: u64) {
+        let opts = self.syn_options();
+        self.emit(self.snd_una, Flags::SYN, &[], &[], Some(opts), now_ns);
+    }
+
+    fn emit_syn_ack(&mut self, now_ns: u64) {
+        let opts = self.syn_options();
+        self.emit(
+            self.snd_una,
+            Flags::SYN | Flags::ACK,
+            &[],
+            &[],
+            Some(opts),
+            now_ns,
+        );
+    }
+
+    fn emit_ack(&mut self, now_ns: u64) {
+        // The SACK blocks (if the peer understands SACK and the shelf
+        // is non-empty) ride the acknowledgement.
+        let mut blocks = [const {
+            SackBlock {
+                start: Value::from_raw(0),
+                end: Value::from_raw(0),
+            }
+        }; MAX_SACK_BLOCKS];
+        let n = self.rcv.ack_blocks(&mut blocks);
+        if n > 0 {
+            self.emit(self.snd_nxt, Flags::ACK, &[], &blocks[..n], None, now_ns);
+        } else {
+            self.emit(self.snd_nxt, Flags::ACK, &[], &[], None, now_ns);
+        }
+    }
+
+    fn emit_reset(&mut self, now_ns: u64) {
+        self.emit(
+            self.snd_nxt,
+            Flags::RST | Flags::ACK,
+            &[],
+            &[],
+            None,
+            now_ns,
+        );
+    }
+
+    fn flush_queues(&mut self) {
+        // A terminal connection drops its queues (the reference abort).
+        self.snd = SndQueue::new();
+    }
+
+    // ==================== predicates ====================
+
+    fn is_synchronized(&self) -> bool {
+        matches!(
+            self.state,
+            TcpState::Established
+                | TcpState::FinWait1
+                | TcpState::FinWait2
+                | TcpState::CloseWait
+                | TcpState::Closing
+                | TcpState::LastAck
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timer::TCP_PROBE_TICKS;
+
+    // ==================== scripted peer fixtures ====================
+
+    const ISS: u32 = 1000;
+    /// The peer's SYN sequence number.
+    const PEER_SEQ: u32 = 5000;
+    /// The peer's SND.NXT after its SYN: pure peer ACKs carry it, and
+    /// the peer's first data byte sits at PEER_SEQ + 1.
+    const PEER_NXT: u32 = 5001;
+
+    fn v(x: u32) -> Value {
+        Value::from_raw(x)
+    }
+
+    fn config(mss: u32, sack: bool, ka: Option<KeepAliveConfig>) -> EngineConfig {
+        EngineConfig::try_new(mss, 4096, 65_535, v(ISS), sack, ka).expect("valid config")
+    }
+
+    fn syn_opts(mss: u32, sack: bool) -> SynOptions {
+        SynOptions {
+            mss,
+            sack_permitted: sack,
+            ..Default::default()
+        }
+    }
+
+    /// A pure peer ACK at the peer's send edge (no payload): the
+    /// sequence stays at PEER_NXT, so the receive engine does not
+    /// answer it (reference receive 764-769 answers only segments
+    /// behind RCV.NXT).
+    fn peer_ack(ack: u32, window: u32) -> InSegment<'static> {
+        InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ack),
+            flags: Flags::ACK,
+            window,
+            payload: &[],
+            sack_blocks: &[],
+            syn: None,
+        }
+    }
+
+    /// The active handshake against the scripted peer: dial at t=0,
+    /// the SYN-ACK arrives at t=0, the third ACK drains. The peer
+    /// advertises MSS 1460 and the 4096-byte window.
+    fn connected(mss: u32, sack: bool, ka: Option<KeepAliveConfig>) -> Engine {
+        let mut eng = Engine::dial(config(mss, sack, ka), 0);
+        eng.take_outbox();
+        let syn_ack = InSegment {
+            seq: v(PEER_SEQ),
+            ack: v(ISS + 1),
+            flags: Flags::SYN | Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: Some(syn_opts(1460, sack)),
+        };
+        eng.ingest(&syn_ack, 0);
+        eng.take_outbox();
+        eng
+    }
+
+    // ==================== configuration ====================
+
+    #[test]
+    fn config_rejects_zero_fields() {
+        // Fail-closed construction (D-35): every size field positive.
+        assert!(EngineConfig::try_new(0, 4096, 65_535, v(ISS), false, None).is_err());
+        assert!(EngineConfig::try_new(1460, 0, 65_535, v(ISS), false, None).is_err());
+        assert!(EngineConfig::try_new(1460, 4096, 0, v(ISS), false, None).is_err());
+        assert!(
+            EngineConfig::try_new(1460, 4096, 65_535, v(ISS), false, None).is_ok(),
+            "the valid configuration constructs"
+        );
+    }
+
+    // ==================== handshake ====================
+
+    #[test]
+    fn dial_emits_syn_at_iss() {
+        let mut eng = Engine::dial(config(1460, false, None), 0);
+        assert_eq!(eng.state(), TcpState::SynSent);
+        assert!(!eng.established());
+        assert_eq!(eng.error(), None);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        let syn = &out[0];
+        assert_eq!(syn.seq, v(ISS));
+        assert_eq!(syn.flags, Flags::SYN);
+        assert!(syn.payload.is_empty());
+        let opts = syn.syn.as_ref().expect("SYN carries the options");
+        assert_eq!(opts.mss, 1460);
+        assert!(!opts.sack_permitted);
+    }
+
+    #[test]
+    fn handshake_completes_on_syn_ack() {
+        let mut eng = Engine::dial(config(100, false, None), 0);
+        eng.take_outbox();
+        let syn_ack = InSegment {
+            seq: v(PEER_SEQ),
+            ack: v(ISS + 1),
+            flags: Flags::SYN | Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: Some(syn_opts(1460, false)),
+        };
+        eng.ingest(&syn_ack, 0);
+        assert_eq!(eng.state(), TcpState::Established);
+        assert!(eng.established());
+        assert_eq!(eng.peer_mss(), 1460);
+        // The third ACK: our SND.NXT (the SYN consumed ISS), the
+        // peer's SYN plus one.
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].seq, v(ISS + 1));
+        assert_eq!(out[0].ack, v(PEER_SEQ + 1));
+        assert_eq!(out[0].flags, Flags::ACK);
+        // The send queue opened at ten segments of the negotiated
+        // MSS: a 250-byte write leaves three segments (100/100/50).
+        eng.write(&[b'A'; 250], 1_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].payload.len(), 100);
+        assert_eq!(out[1].payload.len(), 100);
+        assert_eq!(out[2].payload.len(), 50);
+    }
+
+    #[test]
+    fn blind_ack_in_syn_sent_draws_reset() {
+        let mut eng = Engine::dial(config(100, false, None), 0);
+        eng.take_outbox();
+        // SEG.ACK <= ISS: a blind ack - the connection is told.
+        let bad = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS),
+            flags: Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&bad, 1);
+        assert_eq!(eng.state(), TcpState::SynSent);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::RST | Flags::ACK);
+    }
+
+    #[test]
+    fn reset_with_good_ack_refuses() {
+        let mut eng = Engine::dial(config(100, false, None), 0);
+        eng.take_outbox();
+        let rst = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 1),
+            flags: Flags::RST | Flags::ACK,
+            window: 0,
+            payload: &[],
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&rst, 1);
+        assert_eq!(eng.state(), TcpState::Closed);
+        assert_eq!(eng.error(), Some(EngineError::Refused));
+        // Nothing further is owed, and late segments are ignored.
+        assert!(eng.take_outbox().is_empty());
+        eng.ingest(&rst, 2);
+        assert!(eng.take_outbox().is_empty());
+        eng.tick(3);
+        assert!(eng.take_outbox().is_empty());
+    }
+
+    #[test]
+    fn bare_syn_answers_syn_ack_simultaneous_open() {
+        let mut eng = Engine::dial(config(100, false, None), 0);
+        eng.take_outbox();
+        // A bare SYN (no ack) in SYN-SENT: the simultaneous open.
+        let syn = InSegment {
+            seq: v(PEER_SEQ),
+            ack: v(0),
+            flags: Flags::SYN,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: Some(syn_opts(1460, false)),
+        };
+        eng.ingest(&syn, 1_000_000);
+        assert_eq!(eng.state(), TcpState::SynReceived);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::SYN | Flags::ACK);
+        assert_eq!(out[0].seq, v(ISS));
+        assert_eq!(out[0].ack, v(PEER_SEQ + 1));
+        // The peer's final ACK completes the handshake.
+        let ack = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 1),
+            flags: Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&ack, 2_000_000);
+        assert_eq!(eng.state(), TcpState::Established);
+        assert!(eng.established());
+        // No options on the final ACK: the conservative default MSS
+        // bounds the send side (documented divergence).
+        assert_eq!(eng.peer_mss(), crate::tcp::DEFAULT_MSS.min(100));
+    }
+
+    // ==================== send path ====================
+
+    #[test]
+    fn write_flushes_segments_with_psh_on_last() {
+        let mut eng = connected(100, false, None);
+        eng.write(&[b'A'; 250], 2_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 3);
+        // Sequences contiguous from SND.NXT, sizes bounded by the MSS.
+        assert_eq!(out[0].seq, v(ISS + 1));
+        assert_eq!(out[1].seq, v(ISS + 101));
+        assert_eq!(out[2].seq, v(ISS + 201));
+        assert_eq!(out[0].payload.len(), 100);
+        assert_eq!(out[1].payload.len(), 100);
+        assert_eq!(out[2].payload.len(), 50);
+        // PSH rides the segment carrying the last queued byte only.
+        assert!(!out[0].psh());
+        assert!(!out[1].psh());
+        assert!(out[2].psh());
+        for seg in &out {
+            assert!(seg.flags.contains(Flags::ACK));
+            assert_eq!(seg.window, 4096); // the advertised window (nothing received)
+        }
+        assert_eq!(eng.queued(), 0);
+    }
+
+    #[test]
+    fn write_respects_peer_window_and_flushes_on_ack() {
+        // A peer that advertises only 150 bytes.
+        let mut eng = Engine::dial(config(100, false, None), 0);
+        eng.take_outbox();
+        let syn_ack = InSegment {
+            seq: v(PEER_SEQ),
+            ack: v(ISS + 1),
+            flags: Flags::SYN | Flags::ACK,
+            window: 150,
+            payload: &[],
+            sack_blocks: &[],
+            syn: Some(syn_opts(1460, false)),
+        };
+        eng.ingest(&syn_ack, 0);
+        eng.take_outbox();
+        eng.write(&[b'B'; 250], 2_000_000);
+        let out = eng.take_outbox();
+        // space = min(150, cwnd 1000): 100 + 50 leave, 100 stay queued.
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].payload.len(), 100);
+        assert_eq!(out[1].payload.len(), 50);
+        assert_eq!(eng.queued(), 100);
+        // The peer acknowledges everything sent: the remainder leaves.
+        eng.ingest(&peer_ack(ISS + 151, 150), 3_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].seq, v(ISS + 151));
+        assert_eq!(out[0].payload.len(), 100);
+        assert!(out[0].psh());
+        assert_eq!(eng.queued(), 0);
+    }
+
+    // ==================== receive path ====================
+
+    #[test]
+    fn in_order_data_delivers_and_acks_on_delayed_timer() {
+        let mut eng = connected(100, false, None);
+        let data = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 1),
+            flags: Flags::PSH | Flags::ACK,
+            window: 4096,
+            payload: b"hello",
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&data, 2_000_000);
+        // A small in-order delivery owes a DELAYED acknowledgement.
+        assert!(eng.take_outbox().is_empty());
+        // The tick grid expiry flushes it at RCV.NXT.
+        eng.tick(2_000_000 + TCP_TICK_NS);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::ACK);
+        assert_eq!(out[0].seq, v(ISS + 1));
+        assert_eq!(out[0].ack, v(PEER_NXT + 5));
+        // The data reads out; the acknowledgement is already sent.
+        assert_eq!(eng.read(64, 2_500_000), Some(b"hello".to_vec()));
+        assert!(eng.take_outbox().is_empty());
+    }
+
+    #[test]
+    fn out_of_order_holds_then_merges_in_order() {
+        let mut eng = connected(100, false, None);
+        // The second piece first: held, answered at RCV.NXT.
+        let second = InSegment {
+            seq: v(PEER_NXT + 5),
+            ack: v(ISS + 1),
+            flags: Flags::ACK,
+            window: 4096,
+            payload: b"world",
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&second, 2_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::ACK);
+        assert_eq!(out[0].ack, v(PEER_NXT)); // the duplicate at RCV.NXT
+        // The first piece arrives: delivery merges the held tail.
+        let first = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 1),
+            flags: Flags::ACK,
+            window: 4096,
+            payload: b"hello",
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&first, 2_500_000);
+        // The merge owes an acknowledgement (the shelf was non-empty).
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ack, v(PEER_NXT + 10));
+        // Both pieces read out in order.
+        assert_eq!(eng.read(64, 3_000_000), Some(b"helloworld".to_vec()));
+    }
+
+    #[test]
+    fn read_on_empty_returns_none() {
+        let mut eng = connected(100, false, None);
+        assert_eq!(eng.read(64, 0), None);
+    }
+
+    // ==================== retransmission ====================
+
+    #[test]
+    fn timeout_retransmits_head_segment() {
+        let mut eng = connected(100, false, None);
+        eng.write(&[b'C'; 100], 2_000_000);
+        eng.take_outbox(); // the data segment
+        // Three grid ticks without an acknowledgement: the third due.
+        eng.tick(2_000_000 + TCP_TICK_NS);
+        eng.tick(2_000_000 + 2 * TCP_TICK_NS);
+        assert!(eng.take_outbox().is_empty());
+        eng.tick(2_000_000 + 3 * TCP_TICK_NS);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].seq, v(ISS + 1));
+        assert_eq!(out[0].payload, vec![b'C'; 100]);
+        assert_eq!(out[0].flags, Flags::ACK);
+    }
+
+    #[test]
+    fn syn_retransmits_on_the_tick_grid() {
+        let mut eng = Engine::dial(config(100, false, None), 0);
+        eng.take_outbox(); // the first SYN
+        eng.tick(TCP_TICK_NS);
+        eng.tick(2 * TCP_TICK_NS);
+        assert!(eng.take_outbox().is_empty());
+        eng.tick(3 * TCP_TICK_NS);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::SYN);
+        assert_eq!(out[0].seq, v(ISS));
+    }
+
+    #[test]
+    fn syn_give_up_after_five_retransmits() {
+        let mut eng = Engine::dial(config(100, false, None), 0);
+        eng.take_outbox();
+        // The doubling schedule puts the due events at ticks
+        // 3, 9, 21, 45, 93 (five SYNs) and the sixth at 189 gives up.
+        let mut syns = 0;
+        for i in 1..=189u64 {
+            eng.tick(i * TCP_TICK_NS);
+            syns += eng.take_outbox().len() as u64;
+        }
+        assert_eq!(syns, 5);
+        assert_eq!(eng.error(), Some(EngineError::Timeout));
+        assert_eq!(eng.state(), TcpState::Closed);
+    }
+
+    #[test]
+    fn sack_blocks_drive_fast_retransmit() {
+        let mut eng = connected(100, true, None);
+        let data: Vec<u8> = (0..300u32).map(|i| i as u8).collect();
+        eng.write(&data, 2_000_000);
+        eng.take_outbox(); // three data segments
+        // The peer has segments 1 [1001,1101) and 3 [1201,1301);
+        // segment 2 [1101,1201) is lost. Its answer: the cumulative
+        // ack of segment 1 plus the SACK block of segment 3.
+        let dup = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 101),
+            flags: Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[SackBlock {
+                start: v(ISS + 201),
+                end: v(ISS + 301),
+            }],
+            syn: None,
+        };
+        eng.ingest(&dup, 3_000_000);
+        let out = eng.take_outbox();
+        // The hole [1101, 1201) retransmits without waiting for RTO.
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].seq, v(ISS + 101));
+        assert_eq!(out[0].payload, data[100..200]);
+        assert_eq!(out[0].flags, Flags::ACK);
+    }
+
+    #[test]
+    fn blocked_writer_probes_the_closed_window() {
+        // A peer that advertises a zero window from the start.
+        let mut eng = Engine::dial(config(100, false, None), 0);
+        eng.take_outbox();
+        let syn_ack = InSegment {
+            seq: v(PEER_SEQ),
+            ack: v(ISS + 1),
+            flags: Flags::SYN | Flags::ACK,
+            window: 0,
+            payload: &[],
+            sack_blocks: &[],
+            syn: Some(syn_opts(1460, false)),
+        };
+        eng.ingest(&syn_ack, 0);
+        eng.take_outbox();
+        eng.write(&[b'D'; 5], 1_000_000);
+        // Nothing could leave: the writer's data stays queued.
+        assert_eq!(eng.queued(), 5);
+        // The probe cadence: every TCP_PROBE_TICKS grid ticks.
+        for i in 1..TCP_PROBE_TICKS as u64 {
+            eng.tick(1_000_000 + i * TCP_TICK_NS);
+        }
+        assert!(eng.take_outbox().is_empty());
+        eng.tick(1_000_000 + TCP_PROBE_TICKS as u64 * TCP_TICK_NS);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        // The zero-window probe: a pure ACK at SND.UNA - 1.
+        assert_eq!(out[0].flags, Flags::ACK);
+        assert_eq!(out[0].seq, v(ISS));
+        assert!(out[0].payload.is_empty());
+    }
+
+    // ==================== close ====================
+
+    #[test]
+    fn close_walks_fin_wait_and_time_wait() {
+        let mut eng = connected(100, false, None);
+        eng.close(2_000_000);
+        let out = eng.take_outbox();
+        // The FIN rides SND.NXT and occupies one sequence number.
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::FIN | Flags::ACK);
+        assert_eq!(out[0].seq, v(ISS + 1));
+        assert_eq!(eng.state(), TcpState::FinWait1);
+        // The peer acknowledges our FIN: FIN-WAIT-2, nothing owed.
+        eng.ingest(&peer_ack(ISS + 2, 4096), 3_000_000);
+        assert_eq!(eng.state(), TcpState::FinWait2);
+        assert!(eng.take_outbox().is_empty());
+        // The peer closes its side: TIME-WAIT, the FIN acknowledged.
+        let peer_fin = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 2),
+            flags: Flags::FIN | Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&peer_fin, 4_000_000);
+        assert_eq!(eng.state(), TcpState::TimeWait);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::ACK);
+        // The peer's FIN consumed one sequence number.
+        assert_eq!(out[0].ack, v(PEER_NXT + 1));
+        // TIME-WAIT owns the clock: a tick before the expiry runs no
+        // grid (the FIN linger does not fire over a retained tuple).
+        eng.tick(4_500_000);
+        assert!(eng.take_outbox().is_empty());
+        // TIME-WAIT expires on the injected clock.
+        eng.tick(4_000_000 + TCP_TIME_WAIT_NS);
+        assert_eq!(eng.state(), TcpState::Closed);
+        assert_eq!(eng.error(), Some(EngineError::Closed));
+    }
+
+    #[test]
+    fn close_with_unread_data_resets() {
+        let mut eng = connected(100, false, None);
+        let data = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 1),
+            flags: Flags::PSH | Flags::ACK,
+            window: 4096,
+            payload: b"unread",
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&data, 2_000_000);
+        eng.close(3_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::RST | Flags::ACK);
+        assert_eq!(eng.state(), TcpState::Closed);
+        assert_eq!(eng.error(), Some(EngineError::Reset));
+    }
+
+    #[test]
+    fn close_with_unsent_data_resets() {
+        // A narrow peer window leaves data queued; closing with the
+        // unsent remainder is abortive (the reference `writing`).
+        let mut eng = Engine::dial(config(100, false, None), 0);
+        eng.take_outbox();
+        let syn_ack = InSegment {
+            seq: v(PEER_SEQ),
+            ack: v(ISS + 1),
+            flags: Flags::SYN | Flags::ACK,
+            window: 50,
+            payload: &[],
+            sack_blocks: &[],
+            syn: Some(syn_opts(1460, false)),
+        };
+        eng.ingest(&syn_ack, 0);
+        eng.take_outbox();
+        eng.write(&[b'E'; 250], 2_000_000);
+        eng.take_outbox();
+        assert_eq!(eng.queued(), 200);
+        eng.close(3_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::RST | Flags::ACK);
+        assert_eq!(eng.error(), Some(EngineError::Reset));
+    }
+
+    #[test]
+    fn close_before_establishment_aborts() {
+        let mut eng = Engine::dial(config(100, false, None), 0);
+        eng.take_outbox(); // the SYN
+        eng.close(1);
+        let out = eng.take_outbox();
+        // The dial-only machine aborts a never-synchronized close.
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::RST | Flags::ACK);
+        assert_eq!(eng.state(), TcpState::Closed);
+        assert_eq!(eng.error(), Some(EngineError::Closed));
+    }
+
+    #[test]
+    fn validated_reset_ends_connection() {
+        let mut eng = connected(100, false, None);
+        // RST exactly at RCV.NXT: the strict verdict resets.
+        let rst = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 1),
+            flags: Flags::RST | Flags::ACK,
+            window: 0,
+            payload: &[],
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&rst, 2_000_000);
+        assert_eq!(eng.state(), TcpState::Closed);
+        assert_eq!(eng.error(), Some(EngineError::Reset));
+        assert!(eng.take_outbox().is_empty());
+    }
+
+    // ==================== keepalive ====================
+
+    #[test]
+    fn keepalive_probes_then_fails() {
+        let ka = KeepAliveConfig::try_new(1000, 1000, 2, None).expect("valid");
+        let mut eng = connected(100, false, Some(ka));
+        // Before the idle deadline: nothing.
+        eng.tick(999);
+        assert!(eng.take_outbox().is_empty());
+        // At the deadline: the first probe, a pure ACK at SND.NXT - 1.
+        eng.tick(1000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::ACK);
+        assert_eq!(out[0].seq, v(ISS));
+        assert!(out[0].payload.is_empty());
+        // The second probe chains past the probe interval.
+        eng.tick(2000);
+        assert_eq!(eng.take_outbox().len(), 1);
+        // The count is exhausted: the third due check fails.
+        eng.tick(3000);
+        assert_eq!(eng.error(), Some(EngineError::Timeout));
+        assert_eq!(eng.state(), TcpState::Closed);
+        assert!(eng.take_outbox().is_empty());
+    }
+
+    // ==================== misc ====================
+
+    #[test]
+    fn write_after_close_is_ignored() {
+        let mut eng = connected(100, false, None);
+        eng.write(b"x", 1_000_000);
+        assert_eq!(eng.queued(), 0); // flushed: the window is open
+        eng.close(2_000_000);
+        eng.take_outbox();
+        eng.write(b"y", 3_000_000);
+        assert_eq!(eng.queued(), 0);
+        assert!(eng.take_outbox().is_empty());
+    }
+
+    // ==================== coverage of the remaining branches ====================
+
+    #[test]
+    fn fin_retransmits_on_timeout() {
+        let mut eng = connected(100, false, None);
+        eng.close(2_000_000);
+        eng.take_outbox(); // the FIN
+        // Three ticks without the FIN's acknowledgement: the retransmit
+        // path clamps the range back to the FIN and re-sends it.
+        eng.tick(2_000_000 + TCP_TICK_NS);
+        eng.tick(2_000_000 + 2 * TCP_TICK_NS);
+        assert!(eng.take_outbox().is_empty());
+        eng.tick(2_000_000 + 3 * TCP_TICK_NS);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::FIN | Flags::ACK);
+        assert_eq!(out[0].seq, v(ISS + 1));
+    }
+
+    #[test]
+    fn half_open_close_lingers_then_resets() {
+        let mut eng = connected(100, false, None);
+        eng.close(2_000_000);
+        eng.take_outbox(); // the FIN
+        // The peer acknowledges our FIN but never closes its side.
+        eng.ingest(&peer_ack(ISS + 2, 4096), 3_000_000);
+        assert_eq!(eng.state(), TcpState::FinWait2);
+        // The first grid tick arms the 30-second linger.
+        eng.tick(4_000_000);
+        assert!(eng.take_outbox().is_empty());
+        // Ticks before the expiry own nothing: the linger stands.
+        eng.tick(4_000_000 + TCP_TICK_NS);
+        assert!(eng.take_outbox().is_empty());
+        // At the expiry the half-open peer gets the wire reset.
+        eng.tick(4_000_000 + TCP_LINGER_NS);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::RST | Flags::ACK);
+        assert_eq!(eng.state(), TcpState::Closed);
+        assert_eq!(eng.error(), Some(EngineError::Reset));
+    }
+
+    #[test]
+    fn simultaneous_close_reaches_time_wait() {
+        let mut eng = connected(100, false, None);
+        eng.close(2_000_000);
+        eng.take_outbox(); // our FIN
+        // The peer's FIN acknowledges our FIN in the same segment:
+        // the machine moves FIN-WAIT-1 -> FIN-WAIT-2 -> TIME-WAIT.
+        let peer_fin = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 2),
+            flags: Flags::FIN | Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&peer_fin, 3_000_000);
+        assert_eq!(eng.state(), TcpState::TimeWait);
+        // The peer's FIN is acknowledged; TIME-WAIT is armed.
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::ACK);
+        assert_eq!(out[0].ack, v(PEER_NXT + 1));
+        // TIME-WAIT expires cleanly.
+        eng.tick(3_000_000 + TCP_TIME_WAIT_NS);
+        assert_eq!(eng.state(), TcpState::Closed);
+        assert_eq!(eng.error(), Some(EngineError::Closed));
+    }
+
+    #[test]
+    fn close_after_peer_fin_reaches_last_ack() {
+        let mut eng = connected(100, false, None);
+        // The peer closes first: CLOSE-WAIT.
+        let peer_fin = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 1),
+            flags: Flags::FIN | Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&peer_fin, 2_000_000);
+        assert_eq!(eng.state(), TcpState::CloseWait);
+        eng.take_outbox();
+        // Our close answers the peer's FIN: LAST-ACK.
+        eng.close(3_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::FIN | Flags::ACK);
+        assert_eq!(eng.state(), TcpState::LastAck);
+        // The peer's acknowledgement ends it cleanly. The peer's FIN
+        // consumed its send edge: the pure ACK rides SEQ = 5002 (the
+        // peer's SND.NXT after its FIN), NOT the stale 5001 - a
+        // sequence-unacceptable segment draws a plain ACK only.
+        let final_ack = InSegment {
+            seq: v(PEER_NXT + 1),
+            ack: v(ISS + 2),
+            flags: Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&final_ack, 4_000_000);
+        assert_eq!(eng.state(), TcpState::Closed);
+        assert_eq!(eng.error(), Some(EngineError::Closed));
+    }
+
+    #[test]
+    fn second_write_appends_to_the_unacked_queue() {
+        let mut eng = connected(100, false, None);
+        eng.write(&[b'F'; 100], 1_000_000);
+        // The first write's bytes are still queued (sent, unacked):
+        // the second write must NOT re-anchor the base.
+        eng.write(&[b'G'; 50], 2_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].seq, v(ISS + 1));
+        assert_eq!(out[0].payload, vec![b'F'; 100]);
+        assert_eq!(out[1].seq, v(ISS + 101));
+        assert_eq!(out[1].payload, vec![b'G'; 50]);
+        // Each write's tail segment carries PSH (reference 1169-1171:
+        // the flag rides the segment reaching the call's own end).
+        assert!(out[0].psh());
+        assert!(out[1].psh());
+    }
+
+    #[test]
+    fn delayed_ack_suppressed_when_another_ack_left() {
+        let mut eng = connected(100, false, None);
+        // Small in-order delivery: the acknowledgement is delayed.
+        let data = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 1),
+            flags: Flags::PSH | Flags::ACK,
+            window: 4096,
+            payload: b"hello",
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&data, 2_000_000);
+        // An empty segment behind RCV.NXT draws the immediate answer,
+        // which records the acknowledgement as sent.
+        let probe = InSegment {
+            seq: v(PEER_NXT - 1),
+            ack: v(ISS + 1),
+            flags: Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&probe, 2_050_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ack, v(PEER_NXT + 5));
+        // The delayed expiry finds nothing pending: no second ACK.
+        eng.tick(2_000_000 + TCP_TICK_NS);
+        assert!(eng.take_outbox().is_empty());
+    }
+
+    #[test]
+    fn keepalive_probe_waits_for_a_drained_flight() {
+        let ka = KeepAliveConfig::try_new(1000, 1000, 100, None).expect("valid");
+        let mut eng = connected(100, false, Some(ka));
+        // Data in flight at the deadline: the probe stays queued out.
+        eng.write(&[b'H'; 100], 0);
+        eng.take_outbox();
+        eng.tick(1000);
+        assert!(eng.take_outbox().is_empty());
+        // The peer acknowledges the data: the flight drains.
+        eng.ingest(&peer_ack(ISS + 101, 4096), 1500);
+        eng.take_outbox();
+        // The next deadline fires the probe (activity moved to 1500;
+        // the probe rides SND.NXT - 1 past the acknowledged data).
+        eng.tick(2500);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::ACK);
+        assert_eq!(out[0].seq, v(ISS + 100));
+    }
+
+    #[test]
+    fn read_answers_a_pending_acknowledgement() {
+        let mut eng = connected(100, false, None);
+        let data = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 1),
+            flags: Flags::PSH | Flags::ACK,
+            window: 4096,
+            payload: b"hello",
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&data, 2_000_000);
+        assert!(eng.take_outbox().is_empty()); // the ACK is delayed
+        // The drain owes the acknowledgement before the tick fires.
+        assert_eq!(eng.read(64, 2_500_000), Some(b"hello".to_vec()));
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::ACK);
+        assert_eq!(out[0].ack, v(PEER_NXT + 5));
+    }
+
+    #[test]
+    fn double_close_is_idempotent() {
+        let mut eng = connected(100, false, None);
+        eng.close(2_000_000);
+        assert_eq!(eng.take_outbox().len(), 1); // the FIN
+        eng.close(3_000_000);
+        assert!(eng.take_outbox().is_empty()); // the second close does nothing
+    }
+
+    #[test]
+    fn data_after_close_resets() {
+        let mut eng = connected(100, false, None);
+        eng.close(2_000_000);
+        eng.take_outbox(); // the FIN
+        // The peer, unaware of our close, pushes data at its stale
+        // send edge: the read side is closed, so the wire answer is
+        // the reset (reference receive: RST for payload at a closed
+        // read side). The ack stays at ISS + 1 - the peer has not
+        // seen our FIN yet.
+        let data = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 1),
+            flags: Flags::PSH | Flags::ACK,
+            window: 4096,
+            payload: b"late",
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&data, 3_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::RST | Flags::ACK);
+    }
+
+    #[test]
+    fn ack_carries_the_sack_blocks_of_the_shelf() {
+        let mut eng = connected(100, true, None);
+        assert!(eng.peer_sacks());
+        // An out-of-order segment parks on the shelf; the answer is
+        // the duplicate ACK carrying the SACK block.
+        let held = InSegment {
+            seq: v(PEER_NXT + 5),
+            ack: v(ISS + 1),
+            flags: Flags::ACK,
+            window: 4096,
+            payload: b"x",
+            sack_blocks: &[],
+            syn: None,
+        };
+        eng.ingest(&held, 2_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].flags, Flags::ACK);
+        assert_eq!(out[0].ack, v(PEER_NXT));
+        assert_eq!(
+            out[0].sack_blocks,
+            vec![SackBlock {
+                start: v(PEER_NXT + 5),
+                end: v(PEER_NXT + 6),
+            }]
+        );
+    }
+
+    #[test]
+    fn syn_retransmit_clears_the_handshake_sample() {
+        let mut eng = Engine::dial(config(100, false, None), 0);
+        eng.take_outbox();
+        // The SYN retransmits: the measurement anchor clears.
+        for i in 1..=3u64 {
+            eng.tick(i * TCP_TICK_NS);
+        }
+        assert_eq!(eng.take_outbox().len(), 1); // the retransmitted SYN
+        // The SYN-ACK arrives with no anchor left: no sample folds.
+        let syn_ack = InSegment {
+            seq: v(PEER_SEQ),
+            ack: v(ISS + 1),
+            flags: Flags::SYN | Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: Some(syn_opts(1460, false)),
+        };
+        eng.ingest(&syn_ack, 5_000_000);
+        assert_eq!(eng.state(), TcpState::Established);
+        assert!(eng.established());
+    }
+}

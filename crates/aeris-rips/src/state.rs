@@ -543,7 +543,12 @@ fn arrive_synchronized(conn: &ConnSnapshot, seg: &SegmentView) -> Transition {
         }
     }
     // Sequence acceptability (Table 6): an unacceptable segment
-    // elicits a plain ACK and drops.
+    // elicits a plain ACK and drops. Divergence from the reference,
+    // which acknowledges unconditionally (input 522-524: acknowledge()
+    // runs before receive() with no sequence gate): a closing ACK
+    // riding a sequence-unacceptable segment (a retransmitted peer
+    // FIN, say) is dropped here; the FIN retransmit grid and the RST
+    // backstop bound the stall (C.4c-5 journal).
     if !segment_acceptable(seg.seq, seg.len, conn.rcv_nxt, conn.rcv_wnd) {
         let actions = Actions {
             send_ack: true,

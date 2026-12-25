@@ -133,6 +133,20 @@ impl SndQueue {
         self.base
     }
 
+    /// Re-anchor an EMPTY queue at `base`. The connection engine calls
+    /// this before the first push of a send burst so the queued bytes
+    /// carry the current send-edge sequences (the reference anchors
+    /// `sndBase` at establishment, line 514); a NON-empty queue keeps
+    /// its anchor - the bytes already queued keep their sequences - so
+    /// the caller must only call this while [`Self::queued_bytes`] is
+    /// zero (debug-asserted; the engine guards it in release).
+    ///
+    /// Added with slice C.4c-5 for the connection engine.
+    pub fn set_base(&mut self, base: Value) {
+        debug_assert_eq!(self.queued, 0, "set_base on a non-empty queue");
+        self.base = base;
+    }
+
     /// Total bytes still queued (not yet released by ACKs).
     #[must_use]
     pub fn queued_bytes(&self) -> u64 {
@@ -370,11 +384,19 @@ impl TxControl {
         self.peer_sacks = peer_sacks;
     }
 
-    /// The SYN exchange completed with the peer's `mss`: open the
-    /// initial window (reference `synchronize` line 259:
-    /// `tcpStart * mss`).
-    pub fn synchronize(&mut self, mss: u32) {
+    /// The SYN exchange completed with the peer's `mss` and advertised
+    /// window: open the initial congestion window (reference
+    /// `synchronize` line 259: `tcpStart * mss`) and adopt the peer
+    /// window (reference line 240: `sndWnd = syn.window`). The engine
+    /// calls this once at establishment - the handshake segment never
+    /// rides [`TxControl::on_ack`] (reference input 453-478), so this
+    /// is the only path the peer window takes into the send side.
+    ///
+    /// Signature extended with slice C.4c-5 (the window parameter);
+    /// the reference folds both into the same synchronize call.
+    pub fn synchronize(&mut self, mss: u32, peer_window: u32) {
         self.cwnd = TCP_START_SEGMENTS.saturating_mul(mss);
+        self.snd_wnd = peer_window;
     }
 
     /// The current congestion window in bytes.
@@ -430,6 +452,16 @@ impl TxControl {
     #[must_use]
     pub fn measurement_armed(&self) -> bool {
         self.timed_at_ns.is_some()
+    }
+
+    /// The pending measurement anchor, when there is one. The engine
+    /// folds the handshake RTT sample through it (reference input
+    /// line 469-471: the SYN-ACK answers the anchor armed at dial);
+    /// the anchor itself stays private so the folding order stays
+    /// the engine's decision. Added with slice C.4c-5.
+    #[must_use]
+    pub fn timed_at_ns(&self) -> Option<u64> {
+        self.timed_at_ns
     }
 
     /// When the head segment was last retransmitted during recovery
@@ -846,6 +878,33 @@ mod tests {
     }
 
     #[test]
+    fn set_base_reanchors_an_empty_queue() {
+        // The engine anchors the first push of a burst at the current
+        // send edge: a fresh queue starts at zero, re-anchor moves it.
+        let mut q = SndQueue::new();
+        assert_eq!(q.base().raw(), 0);
+        q.set_base(Value::from_raw(1000));
+        assert_eq!(q.base().raw(), 1000);
+        // The queued bytes now carry the re-anchored sequences.
+        q.push(b"abc");
+        assert_eq!(q.queued_bytes(), 3);
+        assert_eq!(
+            q.slice(Value::from_raw(1000), Value::from_raw(1003)),
+            Some(b"abc".to_vec())
+        );
+        // A slice below the new base is outside the queue (fail-closed).
+        assert_eq!(q.slice(Value::from_raw(999), Value::from_raw(1002)), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "set_base on a non-empty queue")]
+    fn set_base_on_non_empty_is_a_debug_assert() {
+        let mut q = SndQueue::with_base(Value::from_raw(0));
+        q.push(b"x");
+        q.set_base(Value::from_raw(500));
+    }
+
+    #[test]
     fn release_drops_fully_covered_chunks() {
         let mut q = SndQueue::with_base(Value::from_raw(100));
         q.push(&[0u8; 10]); // [100, 110)
@@ -942,7 +1001,7 @@ mod tests {
 
     fn established(mss: u32, window: u32) -> TxControl {
         let mut tx = TxControl::new(window);
-        tx.synchronize(mss);
+        tx.synchronize(mss, window);
         tx
     }
 
@@ -958,17 +1017,21 @@ mod tests {
     }
 
     #[test]
-    fn synchronize_opens_ten_segments() {
+    fn synchronize_opens_ten_segments_and_adopts_the_peer_window() {
         let tx = established(1448, 65_536);
         assert_eq!(tx.cwnd(), 14_480);
+        // The handshake window rides the same synchronize call
+        // (reference line 240: sndWnd = syn.window).
+        assert_eq!(tx.snd_wnd(), 65_536);
     }
 
     #[test]
     fn synchronize_saturates_on_huge_mss() {
         let mut tx = TxControl::new(u32::MAX);
-        tx.synchronize(u32::MAX);
+        tx.synchronize(u32::MAX, 0);
         // 10 * u32::MAX saturates instead of wrapping.
         assert_eq!(tx.cwnd(), u32::MAX);
+        assert_eq!(tx.snd_wnd(), 0);
     }
 
     fn rtt_sampled(srtt_ns: u64) -> RttEstimator {
@@ -1018,8 +1081,9 @@ mod tests {
         inp.peer_window = 7777;
         let out = tx.on_ack(&inp);
         assert!(out.stale_ack);
-        // The window did NOT update (reference returns before line 614).
-        assert_eq!(tx.snd_wnd(), 0);
+        // The window did NOT update (reference returns before line 614):
+        // the synchronized handshake window stands, not the stale 7777.
+        assert_eq!(tx.snd_wnd(), 65_536);
         assert_eq!(tx.cwnd(), 10_000);
     }
 
@@ -1037,7 +1101,8 @@ mod tests {
             &r,
         ));
         assert!(out.stale_ack);
-        assert_eq!(tx.snd_wnd(), 0);
+        // The stale ack changes nothing: the synchronized window stands.
+        assert_eq!(tx.snd_wnd(), 65_536);
     }
 
     #[test]
@@ -1046,8 +1111,9 @@ mod tests {
         let r = RttEstimator::new();
         let una = Value::from_raw(1000);
         let nxt = Value::from_raw(2000);
-        // First segment with window 5000: differs from snd_wnd (0),
-        // so it does not count; the window records.
+        // First segment with window 5000: differs from the
+        // synchronized handshake window (65_536), so it does not
+        // count; the window records.
         tx.on_ack(&ack_input(200, una, una, nxt, 1000, &r));
         assert_eq!(tx.dup_acks(), 0);
         assert_eq!(tx.snd_wnd(), 5000);
@@ -1727,8 +1793,11 @@ mod tests {
 
     #[test]
     fn space_zero_with_zero_window() {
-        let tx = established(1000, 10_000);
-        // snd_wnd starts at 0: nothing may go out.
+        // A peer advertising a zero window: synchronize adopts it
+        // (reference line 240), and nothing may go out.
+        let tx = established(1000, 0);
+        assert_eq!(tx.cwnd(), 10_000);
+        assert_eq!(tx.snd_wnd(), 0);
         assert_eq!(tx.space(Value::from_raw(1000), Value::from_raw(2000)), 0);
     }
 
