@@ -10,6 +10,11 @@
 //! AmneziaWG obfuscation layer (classic S1-S4/Jc/H1-H4 + AWG 2.0 HPK)
 //! lives in [`obf`]; clean-room semantics per the pinned reference
 //! `amneziawg-go` `1015ffbe5c7c17b1911521bdd9c8f63b8bfc5c11` (D-26).
+//!
+//! Safety contract: `#![forbid(unsafe_code)]` (D-30/D-35 pattern shared
+//! with the sibling protocol crates); all randomness comes from `rand`.
+
+#![forbid(unsafe_code)]
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use boringtun::noise::Tunn;
@@ -817,6 +822,285 @@ mod tests {
         assert!(matches!(err, WireGuardConfigError::BadReserved));
     }
 
+    #[test]
+    fn chain_spec_unclosed_angle_rejected() {
+        // `<` without a closing `>`: fail-closed BadRange carrying the
+        // whole spec as value.
+        let err = parse_obf_chain("I1", "<r 2").expect_err("unclosed tag must fail");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::BadRange { field: "I1", .. }
+        ));
+    }
+
+    #[test]
+    fn chain_empty_tag_rejected() {
+        // `<>`: no tag name at all -> UnsupportedObfTag with empty tag.
+        let err = parse_obf_chain("I2", "<>").expect_err("empty tag must fail");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::UnsupportedObfTag {
+                field: "I2",
+                ref tag
+            } if tag.is_empty()
+        ));
+    }
+
+    #[test]
+    fn chain_arg_tags_without_arg_rejected() {
+        // `<b>`, `<r>`, `<rc>`, `<rd>`, `<dz>` — every arg-carrying tag
+        // demands its argument.
+        for spec in ["<b>", "<r>", "<rc>", "<rd>", "<dz>"] {
+            let err = parse_obf_chain("I1", spec).expect_err("missing arg must fail");
+            assert!(
+                matches!(err, WireGuardConfigError::BadRange { field: "I1", .. }),
+                "spec {spec}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chain_arg_tags_with_non_numeric_arg_rejected() {
+        // `<r xx>`, `<rc xyz>`, `<rd 1.5>`, `<dz -1>` — the argument must
+        // parse as u32; anything else is fail-closed.
+        for spec in ["<r xx>", "<rc xyz>", "<rd 1.5>", "<dz -1>"] {
+            let err = parse_obf_chain("I3", spec).expect_err("bad arg must fail");
+            assert!(matches!(
+                err,
+                WireGuardConfigError::BadRange { field: "I3", .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn range_field_requires_dash_and_numeric_endpoints() {
+        // No dash at all.
+        let err = parse_amneziawg_params(&conf_lines(&[("RekeyAfterTime", "100")]))
+            .expect_err("range without dash must fail");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::BadRange {
+                field: "RekeyAfterTime",
+                ..
+            }
+        ));
+        // Non-numeric endpoints on either side (including empty).
+        for value in ["abc-120", "100-xyz", " -5", "10-"] {
+            let err = parse_amneziawg_params(&conf_lines(&[("KeepaliveTimeout", value)]))
+                .expect_err("bad range endpoints must fail");
+            assert!(
+                matches!(err, WireGuardConfigError::BadRange { .. }),
+                "value {value:?}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_conf_lines_are_skipped() {
+        // A line without `=` and lines with empty values are skipped
+        // (tolerant scanning); the valid params still parse.
+        let lines = vec![
+            "garbage without equals".to_string(),
+            "Jc = ".to_string(),
+            "Jc = 5".to_string(),
+            "S1 = ".to_string(),
+        ];
+        let p = parse_amneziawg_params(&lines).expect("malformed lines must skip");
+        assert_eq!(p.jc, 5);
+        assert_eq!(p.s1, 0);
+    }
+
+    #[test]
+    fn onoff_off_values_accepted_case_insensitive() {
+        let lines = conf_lines(&[("RandomTrailers", "off"), ("DisableCookies", "OFF")]);
+        let p = parse_amneziawg_params(&lines).expect("off values must parse");
+        assert!(!p.random_trailers);
+        assert!(!p.disable_cookies);
+    }
+
+    #[test]
+    fn disable_cookies_bad_onoff_rejected() {
+        let err = parse_amneziawg_params(&conf_lines(&[("DisableCookies", "maybe")]))
+            .expect_err("non on/off must fail");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::BadOnOff {
+                field: "DisableCookies",
+                value: ref v
+            } if v == "maybe"
+        ));
+    }
+
+    #[test]
+    fn all_chain_fields_i1_to_i5_parsed() {
+        let lines = conf_lines(&[
+            ("I1", "<t>"),
+            ("I2", "<d>"),
+            ("I3", "<ds>"),
+            ("I4", "<b 0xaa>"),
+            ("I5", "<r 1>"),
+        ]);
+        let p = parse_amneziawg_params(&lines).expect("I1-I5 must parse");
+        let fields: Vec<&str> = p.chains.iter().map(|(f, _)| *f).collect();
+        assert_eq!(fields, ["I1", "I2", "I3", "I4", "I5"]);
+        use ObfChainSegment as S;
+        assert!(matches!(p.chains[0].1.as_slice(), [S::Timestamp]));
+        assert!(matches!(p.chains[1].1.as_slice(), [S::Data]));
+        assert!(matches!(p.chains[2].1.as_slice(), [S::DataString]));
+        assert!(matches!(p.chains[3].1.as_slice(), [S::LiteralBytes(_)]));
+        assert!(matches!(p.chains[4].1.as_slice(), [S::RandomBytes(1)]));
+    }
+
+    #[test]
+    fn preshared_key_decoded_and_blank_treated_as_absent() {
+        let psk = B64.encode([0x11u8; 32]);
+        let cfg =
+            WireGuardProxyConfig::new(KEY_A, KEY_B, "1.2.3.4", 1, &[], Some(&psk), None, None)
+                .expect("psk config must parse");
+        assert_eq!(cfg.preshared_key, Some([0x11u8; 32]));
+        // build_tunn must accept the PSK (Noise PSK32 extension).
+        let _tunn = cfg.build_tunn(0);
+        // Whitespace-only PSK counts as absent.
+        let cfg2 =
+            WireGuardProxyConfig::new(KEY_A, KEY_B, "1.2.3.4", 1, &[], Some("   "), None, None)
+                .expect("blank psk must pass");
+        assert_eq!(cfg2.preshared_key, None);
+    }
+
+    #[test]
+    fn bad_preshared_key_fails_closed_without_leaking() {
+        let err = WireGuardProxyConfig::new(
+            KEY_A,
+            KEY_B,
+            "1.2.3.4",
+            1,
+            &[],
+            Some("not-base64!!"),
+            None,
+            None,
+        )
+        .expect_err("bad psk must fail");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("not-base64"),
+            "error must not echo the supplied secret: {msg}"
+        );
+        assert!(matches!(err, WireGuardConfigError::BadBase64 { .. }));
+    }
+
+    #[test]
+    fn validation_errors_do_not_echo_key_material() {
+        // Fail-closed contract: typed errors carry field names and
+        // lengths, never the supplied secret bytes.
+        let short = B64.encode([0x5au8; 16]);
+        let err = WireGuardProxyConfig::new(&short, KEY_B, "1.2.3.4", 1, &[], None, None, None)
+            .expect_err("16-byte key must fail");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(&short),
+            "error must not echo the supplied key: {msg}"
+        );
+        assert!(matches!(err, WireGuardConfigError::BadLength { .. }));
+    }
+
+    #[test]
+    fn cidr_bounds_and_malformed_entries_fail_closed() {
+        // prefix > 128 (either family), IPv4 prefix > 32, wrong octet
+        // counts, non-numeric octets, empty prefix, hostnames.
+        for bad in [
+            "10.0.0.0/200",
+            "fe80::/200",
+            "10.0.0.0/64",
+            "example.com/24",
+            "1.2.3.4.5/24",
+            "10.0.0/24",
+            "256.0.0.1/24",
+            "1.2.3.4/",
+        ] {
+            let err = WireGuardProxyConfig::new(
+                KEY_A,
+                KEY_B,
+                "1.2.3.4",
+                1,
+                &[String::from(bad)],
+                None,
+                None,
+                None,
+            )
+            .expect_err("bad cidr must fail");
+            assert!(
+                matches!(err, WireGuardConfigError::BadAllowedIp { index: 0, .. }),
+                "{bad}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cidr_boundary_values_accepted() {
+        // v4 /0 and /32, v6 /0 and /128 — inclusive bounds of the
+        // minimal sanity check (full range semantics belong to stage 9).
+        let ok = [
+            "0.0.0.0/0",
+            "10.0.0.0/8",
+            "192.168.0.1/32",
+            "::/0",
+            "2001:db8::/32",
+            "fe80::1/128",
+        ];
+        let owned: Vec<String> = ok.iter().map(|s| s.to_string()).collect();
+        let cfg = WireGuardProxyConfig::new(KEY_A, KEY_B, "1.2.3.4", 1, &owned, None, None, None)
+            .expect("boundary cidrs must pass");
+        assert_eq!(cfg.allowed_ips.len(), ok.len());
+    }
+
+    #[test]
+    fn reserved_base64_triple_accepted() {
+        // 3 raw bytes in base64 (4 chars, no padding): "AAEC" == [0,1,2].
+        let cfg =
+            WireGuardProxyConfig::new(KEY_A, KEY_B, "1.2.3.4", 1, &[], None, Some("AAEC"), None)
+                .expect("b64 triple reserved must parse");
+        assert_eq!(cfg.reserved, Some([0, 1, 2]));
+        // 4-byte base64 is not a reserved shape -> falls through to the
+        // comma form -> BadReserved.
+        let err = WireGuardProxyConfig::new(
+            KEY_A,
+            KEY_B,
+            "1.2.3.4",
+            1,
+            &[],
+            None,
+            Some("AAECAQ=="),
+            None,
+        )
+        .expect_err("4-byte b64 reserved must fail");
+        assert!(matches!(err, WireGuardConfigError::BadReserved));
+    }
+
+    /// Pins the boringtun contract the loopback harness relies on: a
+    /// second encapsulate while the handshake is already in progress
+    /// must NOT emit a second initiation — boringtun queues the payload
+    /// and answers Done (mod.rs: format_handshake_initiation short-circuits).
+    /// This is why the harness match panic arms are defensive: within the
+    /// controlled flow WriteToNetwork is the only observable variant.
+    #[test]
+    fn duplicate_encapsulate_during_handshake_returns_done() {
+        let client = WireGuardProxyConfig::new(KEY_A, KEY_B, "127.0.0.1", 1, &[], None, None, None)
+            .expect("client config");
+        let mut a = client.build_tunn(0);
+        let mut buf1 = [0u8; 256];
+        let first = a.encapsulate(&[0u8; 64], &mut buf1);
+        assert!(
+            matches!(first, boringtun::noise::TunnResult::WriteToNetwork(_)),
+            "fresh Tunn must initiate: {first:?}"
+        );
+        let mut buf2 = [0u8; 256];
+        let second = a.encapsulate(&[0u8; 32], &mut buf2);
+        assert!(
+            matches!(second, boringtun::noise::TunnResult::Done),
+            "handshake in progress must suppress duplicate initiation: {second:?}"
+        );
+    }
+
     /// Loopback handshake + transport proof: two Tunn instances exchange
     /// Noise_XX handshake and encrypted data without any network stack.
     /// This is the protocol-level interop gate before the real-server run
@@ -895,6 +1179,11 @@ mod tests {
         let out = a.encapsulate(&plaintext, &mut buf);
         let init_bytes = match out {
             boringtun::noise::TunnResult::WriteToNetwork(bytes) => bytes.to_vec(),
+            // J (D-54 б3): defensive arm — a fresh Tunn without an
+            // in-progress handshake always answers encapsulate with
+            // WriteToNetwork (boringtun mod.rs: encapsulate ->
+            // format_handshake_initiation); the harness feeds no fault
+            // state, so Done/Err/WriteToTunnel are unreachable here.
             other => panic!("expected handshake initiation, got {other:?}"),
         };
 
@@ -946,6 +1235,11 @@ mod tests {
                 let r = drain_addr(&mut b, bytes, &mut srv_dec, &mut srv_src);
                 let _ = r;
             }
+            // J (D-54 б3): defensive arm — the session is established by
+            // this point, so encapsulate takes the format_packet_data
+            // path which only yields WriteToNetwork (boringtun mod.rs);
+            // Done would require an in-progress handshake, Err a broken
+            // session state — neither reachable in the controlled flow.
             other => panic!("expected confirm data packet, got {other:?}"),
         }
 
@@ -954,6 +1248,9 @@ mod tests {
         let reply = b.encapsulate(&reply_pkt, &mut buf);
         let enc = match reply {
             boringtun::noise::TunnResult::WriteToNetwork(bytes) => bytes.to_vec(),
+            // J (D-54 б3): defensive arm — same reasoning as the confirm
+            // arm above: the responder session exists, the encrypted
+            // data path yields WriteToNetwork exclusively.
             other => panic!("expected encrypted data packet, got {other:?}"),
         };
         let mut dec_buf = [0u8; 256];
@@ -963,6 +1260,11 @@ mod tests {
                 assert_eq!(plain, &reply_pkt[..]);
                 assert_eq!(addr, std::net::Ipv4Addr::LOCALHOST);
             }
+            // J (D-54 б3): defensive arm — `enc` is freshly produced by
+            // the peer Tunn with the matching session keys, so AEAD
+            // verification succeeds and the IPv4 payload path is taken;
+            // Err would require a corrupted MAC, which this harness
+            // never produces.
             other => panic!("expected decrypted tunnel payload, got {other:?}"),
         }
     }
