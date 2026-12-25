@@ -2188,3 +2188,76 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   P3-E (интеграция + основная браузерная реплика), затем пост-аудит
   [D-46](DECISIONS.md).
 
+## Срез 2026-12-25 (P3-C C.1: TUN — крейт `aeris-tun`: модель конфига, резолв стека, диагностика)
+
+- **Объём и метод**: ветка `p3c-tun` от main `d380f3b`. Срез C.1 плана
+  P3-C (TUN, этап 9, TUN-01/TUN-02): типизированная модель tun-секции +
+  семантика эталона + детерминированный резолв стека с явной
+  диагностикой; устройство/драйвер/стек — не в срезе (C.2+). Чистая
+  комната по запиненным ревизиям: mihomo `af0c8cd6` (`config.RawTun`/
+  `DefaultRawConfig`/`parseTun`/`parseIPV6`, `constant/tun.go`
+  `TUNStack.UnmarshalText`, `listener/config/tun.go` `LC.Tun`,
+  `common/utils` грамматика диапазонов), sing-tun `v0.4.30` (`NewStack`).
+  Коммиты: `65a0808` (фикс паритета aeris-config), `9a8475c` (крейт
+  aeris-tun: 8 файлов, +2047).
+- **aeris-tun (новый workspace-крейт)**: `stack.rs` — `TunStack
+  {System,Rips,Mixed,Auto}` + `ParseNote {Exact, MipsMappedToRips,
+  AbsentResolvedToAuto}`; парсинг case-insensitive (паритет
+  `UnmarshalText` эталона), `mips` → Rips с заметкой (D-04), отсутствующее
+  написание → `Auto` (DEFAULTS: RIPS не объявлять готовым до
+  стабильности), `gvisor` отвергнут (замена D-04). `config.rs` —
+  `RawTunConfig` (полный набор полей `RawTun` + дефолты эталона:
+  dns-hijack `0.0.0.0:53`, auto-route/auto-detect-interface true, inet6
+  `fdfe:dcba:9876::1/126`, recvmsgx true, sendmsgx false,
+  processors-per-channel 1), `TunBuildOptions` (инъекция fake_ip_range/
+  ipv6/ipv6_capable), `TunConfig::from_raw` (валидация + деривация
+  единственного IPv4-/30 префикса из адреса fake-ip-range — адрес НЕ
+  маскируется, паритет `netip.PrefixFrom`; IPv6-гейт: верхнеуровневый
+  флаг + способность хоста, валидация списка ДО отбрасывания),
+  `TunWiring` (адресная витрина для C.2/P3-E); `Ipv4Cidr`/`Ipv6Cidr`/
+  `UnsignedRange` без новых зависимостей (thiserror — существующий пин,
+  новых upstream-узлов в локе нет). `resolve.rs` — `StackAvailability
+  {system, rips, rips_stable}` (дефолт fail-closed) + `resolve_stack`:
+  Auto → RIPS только при подтверждённой стабильности, иначе System
+  **с явной причиной** (SPECIFICATION §4: без скрытой смены политики);
+  ничего недоступного → `DeviceUnavailable`; Mixed требует ОБЕ половины
+  (без тихого частичного запуска); явный rips без стабильности →
+  Warning. `error.rs` — `TunError` с путями YAML-ключей.
+- **Находка паритета (исправлена в срезе, D-53)**: эталон принимает
+  `stack: System` (case-insensitive `UnmarshalText`), а shape-check
+  aeris-config использовал строгий `enum_field` и отвергал валидный
+  Mihomo-конфиг (CFG-01). Фикс: `enum_field_ci` + тест
+  `accepts_tun_stack_case_variants_per_reference_unmarshal` (gvisor
+  остаётся отвергнут — D-04); осиротевший `enum_field` удалён (мёртвых
+  ветвей не оставляем).
+- **Документированные расхождения (fail-closed, PARITY §8)**: (1) дефолт
+  stack — отсутствующий (→Auto с диагностикой) вместо явного `mips`
+  эталона; (2) переполнение ширины диапазона (порт >65535, UID >u32) →
+  отказ вместо тихого wrap через u64-каст эталона; (3) whitespace-only
+  элемент диапазона → skip вместо материализации `0-0`; (4) длина
+  префикса — только ASCII-цифры (`Atoi` эталона принял бы «+8»); (5)
+  отрицательные udp/icmp-timeout → отказ; (6) IPv6-зоны в адресах →
+  отказ (строже `netip.ParseAddr`).
+- **Проверено (гейты, exit 0)**: юнит-тесты aeris-tun **36/36** (матрицы
+  грамматики, деривация /30 без маскирования, IPv6-гейт, матрица
+  резолвера, порядок диагностик); aeris-config **108** (включая новый
+  тест case-вариантов); workspace-гейты на дереве `9a8475c`:
+  `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+  --locked -D warnings` (только пресуществующие boringtun),
+  `cargo test --workspace --locked`, `cargo deny check` — все зелёные
+  (25.12).
+- **Не проверено и почему / ограничения**:=device/драйверный слой
+  (Wintun), нативный RIPS-стек, маршруты, живые прогоны — C.2–C.5
+  (TESTING: реальные Windows-машины, драйверные прогоны не подменять;
+  «опция только парсится» не закрывает TUN-01). `StackAvailability` —
+  инъекция; реальные зонды (`verifyIP6`-паритет + проверка драйвера) —
+  рантайм-слой C.2. MIPS-сравнение — C.6 (обязательное, TUN-01/D-26).
+  CI новой ветки не запускался (p3c-tun ещё не запушена на момент
+  записи; пуш — после документ-фикса).
+- **Следующий шаг по D-42**: C.2 (Wintun: устройство, чтение/запись
+  кадров, MTU — официальные подписанные бинарники через документированный
+  API, пин `ec0a6b9` в UPSTREAM-LICENSES) → C.3+ (нативный RIPS-стек) →
+  C.6 (MIPS-сравнение) → C.7 (интеграция в ядро), затем P3-D (DPI) →
+  P3-E (интеграция + браузерная реплика [D-49](DECISIONS.md)/
+  [D-50](DECISIONS.md)), пост-аудит [D-46](DECISIONS.md).
+
