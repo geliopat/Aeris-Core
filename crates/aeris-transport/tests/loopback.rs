@@ -12,6 +12,32 @@ fn loopback_v6() -> SocketAddr {
     SocketAddr::from((Ipv6Addr::LOCALHOST, 0))
 }
 
+/// IPv6 loopback health probe (D-54 environment gate).
+///
+/// Some hosts carry a broken IPv6 stack: a leftover third-party TUN
+/// adapter binding TCP/IPv6 makes `ping ::1` fail with "General failure"
+/// and TCP connects to `[::1]` fail with WSAEACCES (`PermissionDenied`).
+/// Observed 2026-12-25 on the development host while IPv4 loopback and
+/// the whole rest of the workspace suite stayed green. The IPv6 loopback
+/// tests below gate on a std-level bind+connect probe so they skip with
+/// an explicit note on such hosts and run unchanged on healthy
+/// environments (CI). The probe isolates OS availability from the
+/// transport code under test; rejection on a broken stack is immediate,
+/// so no bounded wait is needed.
+fn ipv6_loopback_available() -> bool {
+    let listener = match std::net::TcpListener::bind(loopback_v6()) {
+        Ok(listener) => listener,
+        Err(_) => return false,
+    };
+    let address = match listener.local_addr() {
+        Ok(address) => address,
+        Err(_) => return false,
+    };
+    // The kernel completes the handshake from the listen backlog even
+    // without an accept(), so a successful connect proves reachability.
+    std::net::TcpStream::connect(address).is_ok()
+}
+
 fn settings() -> Settings {
     Settings {
         max_sockets: 2,
@@ -54,6 +80,10 @@ async fn tcp_round_trip_and_half_close() {
 
 #[tokio::test]
 async fn tcp_round_trip_and_half_close_ipv6() {
+    if !ipv6_loopback_available() {
+        eprintln!("SKIP: IPv6 loopback unavailable in this environment");
+        return;
+    }
     tcp_round_trip(loopback_v6()).await;
 }
 
@@ -149,6 +179,10 @@ async fn udp_round_trip_and_buffer_limits() {
 
 #[tokio::test]
 async fn udp_round_trip_and_buffer_limits_ipv6() {
+    if !ipv6_loopback_available() {
+        eprintln!("SKIP: IPv6 loopback unavailable in this environment");
+        return;
+    }
     udp_round_trip(loopback_v6()).await;
 }
 
