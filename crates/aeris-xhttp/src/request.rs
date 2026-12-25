@@ -142,6 +142,8 @@ pub fn prepare_packet_request(
             }
         }
         // Settings validation rejects anything else.
+        // J (D-54 б3): unreachable — XHttpSettings validation restricts
+        // uplink-data-placement to body/auto/cookie/header.
         _ => {
             return Err(Error::PlacementNotAllowed {
                 field: "uplink-data-placement",
@@ -193,6 +195,8 @@ fn apply_padding(
 ) -> Result<()> {
     let length = settings.x_padding_bytes().rand(rng)?;
     let padding = xpadding::generate_padding(settings.x_padding_method(), length, rng)?;
+    // J (D-54 б3): unreachable — settings validation forces both x-padding-bytes
+    // bounds >= 1, so `length >= 1` and neither method yields an empty string.
     if padding.is_empty() {
         return Ok(());
     }
@@ -225,6 +229,8 @@ fn apply_padding(
         Placement::Cookie => req.cookies.push((key.to_owned(), padding)),
         Placement::Query => set_query(&mut req.query, key, &padding),
         // Settings validation restricts obfs placement to these four.
+        // J (D-54 б3): unreachable — non-obfs mode hardcodes QueryInHeader and
+        // obfs placement validation accepts only the four arms above.
         _ => {
             return Err(Error::PlacementNotAllowed {
                 field: "x-padding-placement",
@@ -251,6 +257,8 @@ fn apply_meta(
                 req.cookies
                     .push((settings.session_key().to_owned(), session_id.to_owned()));
             }
+            // J (D-54 б3): unreachable — parse_meta_placement restricts
+            // session-placement to path/query/header/cookie.
             _ => {}
         }
     }
@@ -263,6 +271,8 @@ fn apply_meta(
             Placement::Cookie => {
                 req.cookies.push((settings.seq_key().to_owned(), seq_str));
             }
+            // J (D-54 б3): unreachable — parse_meta_placement restricts
+            // seq-placement to path/query/header/cookie.
             _ => {}
         }
     }
@@ -285,6 +295,8 @@ fn uplink_chunks(
         let max_chunk = settings.uplink_chunk_size().rand(rng)? as usize;
         let end = (offset + max_chunk).min(encoded.len());
         // base64url is ASCII; from_utf8 is infallible here.
+        // J (D-54 б3): the map_err branch is unreachable — base64url output is
+        // pure ASCII, hence valid UTF-8 by construction.
         chunks.push(
             String::from_utf8(encoded[offset..end].to_vec()).map_err(|_| Error::InvalidUtf8)?,
         );
@@ -323,6 +335,9 @@ pub fn extract_meta(settings: &XHttpSettings, request: &RequestView) -> (String,
                 session_id = (*part).to_owned();
                 path_part += 1;
             }
+            // J (D-54 б3): the else edge is unreachable — `split('/')`
+            // always yields at least one element, so get(0) is always
+            // Some here (path_part starts at 0).
         }
         Placement::Query => {
             session_id = request
@@ -342,6 +357,8 @@ pub fn extract_meta(settings: &XHttpSettings, request: &RequestView) -> (String,
                 .unwrap_or("")
                 .to_owned();
         }
+        // J (D-54 б3): unreachable — parse_meta_placement restricts
+        // session-placement to path/query/header/cookie.
         _ => {}
     }
 
@@ -363,6 +380,8 @@ pub fn extract_meta(settings: &XHttpSettings, request: &RequestView) -> (String,
         Placement::Cookie => {
             seq_str = request.cookie(settings.seq_key()).unwrap_or("").to_owned();
         }
+        // J (D-54 б3): unreachable — parse_meta_placement restricts
+        // seq-placement to path/query/header/cookie.
         _ => {}
     }
 
@@ -730,5 +749,265 @@ mod tests {
             !pad.bytes().all(|b| b == b'X'),
             "tokenish must not be plain repeat-x"
         );
+    }
+
+    #[test]
+    fn obfs_padding_cookie_and_query_placements() {
+        // Cookie placement: padding lands in a cookie under the configured key.
+        let opts = XHttpOptions {
+            x_padding_obfs_mode: true,
+            x_padding_placement: "cookie".to_string(),
+            x_padding_key: "tok".to_string(),
+            x_padding_bytes: "20-20".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+        let mut rng = TestRng::new(15);
+        let req = prepare_download_request(&settings, &target(), "", &mut rng).unwrap();
+        assert_eq!(
+            req.cookies
+                .iter()
+                .find(|(k, _)| k == "tok")
+                .map(|(_, v)| v.len()),
+            Some(20),
+            "cookie padding must carry the raw repeat-x run"
+        );
+        // Query placement: padding lands in the request query.
+        let opts = XHttpOptions {
+            x_padding_obfs_mode: true,
+            x_padding_placement: "query".to_string(),
+            x_padding_key: "tok".to_string(),
+            x_padding_bytes: "20-20".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+        let mut rng = TestRng::new(16);
+        let req = prepare_download_request(&settings, &target(), "", &mut rng).unwrap();
+        assert_eq!(
+            req.query
+                .iter()
+                .find(|(k, _)| k == "tok")
+                .map(|(_, v)| v.len()),
+            Some(20)
+        );
+        // Non-obfs mode ignores the configured placement/key/header and uses
+        // the hardcoded queryInHeader/x_padding/Referer triple.
+        let opts = XHttpOptions {
+            x_padding_obfs_mode: false,
+            x_padding_placement: "cookie".to_string(),
+            x_padding_key: "tok".to_string(),
+            x_padding_header: "X-Custom".to_string(),
+            x_padding_bytes: "10-10".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+        let mut rng = TestRng::new(17);
+        let req = prepare_download_request(&settings, &target(), "", &mut rng).unwrap();
+        assert!(req.cookies.is_empty(), "non-obfs must not use cookies");
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, v)| k == "Referer" && v.contains("?x_padding="))
+        );
+        assert!(
+            !req.headers.iter().any(|(k, _)| k == "X-Custom"),
+            "non-obfs must ignore the configured header name"
+        );
+    }
+
+    #[test]
+    fn session_and_seq_cookie_meta() {
+        let opts = XHttpOptions {
+            session_placement: "cookie".to_string(),
+            seq_placement: "cookie".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+        let mut rng = TestRng::new(18);
+        let req = prepare_packet_request(&settings, &target(), "SID", 5, b"x", &mut rng).unwrap();
+        // Default cookie keys: x_session / x_seq.
+        assert!(
+            req.cookies
+                .iter()
+                .any(|(k, v)| k == "x_session" && v == "SID")
+        );
+        assert!(req.cookies.iter().any(|(k, v)| k == "x_seq" && v == "5"));
+        // Path untouched (no path meta).
+        assert_eq!(req.path, "/");
+    }
+
+    #[test]
+    fn set_query_replaces_config_value_with_same_key() {
+        // Config query carries a stale x_session; the meta must replace it
+        // (Go url.Values.Set semantics), not duplicate it.
+        let opts = XHttpOptions {
+            path: "/base?x_session=stale&ed=1".to_string(),
+            session_placement: "query".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+        let mut rng = TestRng::new(19);
+        let req = prepare_download_request(&settings, &target(), "FRESH", &mut rng).unwrap();
+        let sessions: Vec<_> = req.query.iter().filter(|(k, _)| k == "x_session").collect();
+        assert_eq!(sessions.len(), 1, "query: {:?}", req.query);
+        assert_eq!(sessions[0].1, "FRESH");
+        // The unrelated config pair survives.
+        assert!(req.query.contains(&("ed".to_string(), "1".to_string())));
+    }
+
+    #[test]
+    fn set_header_replaces_configured_value() {
+        // A configured header with the same name as the generated session key
+        // is replaced (Go http.Header.Set), not duplicated.
+        let opts = XHttpOptions {
+            headers: [("X-Session".to_string(), "stale".to_string())].into(),
+            session_placement: "header".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+        let mut rng = TestRng::new(20);
+        let req = prepare_download_request(&settings, &target(), "FRESH", &mut rng).unwrap();
+        let sessions: Vec<_> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "X-Session")
+            .collect();
+        assert_eq!(sessions.len(), 1, "headers: {:?}", req.headers);
+        assert_eq!(sessions[0].1, "FRESH");
+    }
+
+    #[test]
+    fn header_data_placement_with_empty_payload_emits_no_chunks() {
+        let opts = XHttpOptions {
+            mode: "packet-up".to_string(),
+            uplink_data_placement: "header".to_string(),
+            uplink_chunk_size: "64-64".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+        let mut rng = TestRng::new(21);
+        let req = prepare_packet_request(&settings, &target(), "S", 0, b"", &mut rng).unwrap();
+        assert!(
+            req.headers.iter().all(|(k, _)| !k.starts_with("X-Data-")),
+            "empty payload must not produce data headers: {:?}",
+            req.headers
+        );
+        // Same for cookie placement.
+        let opts = XHttpOptions {
+            mode: "packet-up".to_string(),
+            uplink_data_placement: "cookie".to_string(),
+            uplink_chunk_size: "64-64".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+        let mut rng = TestRng::new(23);
+        let req = prepare_packet_request(&settings, &target(), "S", 0, b"", &mut rng).unwrap();
+        assert!(
+            req.cookies.iter().all(|(k, _)| !k.starts_with("x_data_")),
+            "empty payload must not produce data cookies: {:?}",
+            req.cookies
+        );
+    }
+
+    #[test]
+    fn extract_meta_missing_prefix_and_keys() {
+        // Path placement with a longer base path: normalized "/base/".
+        let opts = XHttpOptions {
+            path: "/base".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+
+        // Prefix mismatch: strip_prefix finds nothing → empty remainder →
+        // empty session/seq.
+        let request = RequestView {
+            path: "/other".to_string(),
+            ..Default::default()
+        };
+        let (session, seq) = extract_meta(&settings, &request);
+        assert_eq!((session.as_str(), seq.as_str()), ("", ""));
+
+        // Exactly one remaining part: session takes it, seq finds nothing
+        // (subpath.get(1) is None).
+        let request = RequestView {
+            path: "/base/x".to_string(),
+            ..Default::default()
+        };
+        let (session, seq) = extract_meta(&settings, &request);
+        assert_eq!(session, "x");
+        assert_eq!(seq, "");
+
+        // Query/cookie placements with absent keys yield "".
+        let opts = XHttpOptions {
+            session_placement: "query".to_string(),
+            seq_placement: "cookie".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+        let request = RequestView::default();
+        let (session, seq) = extract_meta(&settings, &request);
+        assert_eq!((session.as_str(), seq.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn extract_meta_header_lookup_is_case_insensitive() {
+        let opts = XHttpOptions {
+            session_placement: "header".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+        // Received name differs in case from the configured key.
+        let request = RequestView {
+            headers: vec![("x-session".to_string(), "SID".to_string())],
+            ..Default::default()
+        };
+        let (session, _) = extract_meta(&settings, &request);
+        assert_eq!(session, "SID");
+    }
+
+    #[test]
+    fn download_request_padding_referer_escapes_path() {
+        // The pseudo-Referer carries the path-escaped base path (Go builds
+        // u.String() from the escaped URL); a path with spaces exercises the
+        // escaper inside the Referer value. Padding is applied before meta,
+        // so the Referer shows the base path without the session suffix.
+        let opts = XHttpOptions {
+            path: "/a b".to_string(),
+            x_padding_bytes: "10-10".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+        let mut rng = TestRng::new(24);
+        let req = prepare_download_request(&settings, &target(), "S", &mut rng).unwrap();
+        let referer = req
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Referer")
+            .expect("Referer header")
+            .1
+            .clone();
+        assert!(
+            referer.starts_with("https://example.com/a%20b/?x_padding="),
+            "referer: {referer}"
+        );
+        // The logical path stays unescaped and carries the session suffix
+        // (transport escapes it later).
+        assert_eq!(req.path, "/a b/S");
+    }
+
+    #[test]
+    fn stream_request_carries_configured_uplink_method() {
+        let opts = XHttpOptions {
+            mode: "packet-up".to_string(),
+            uplink_http_method: "put".to_string(),
+            ..Default::default()
+        };
+        let settings = XHttpSettings::try_new(&opts).unwrap();
+        let mut rng = TestRng::new(25);
+        // prepare_stream_request mirrors OpenStream with a body: it uses the
+        // configured uplink method (upper-cased by settings validation).
+        let req = prepare_stream_request(&settings, &target(), "S", &mut rng).unwrap();
+        assert_eq!(req.method, "PUT");
+        assert_eq!(req.body, BodyKind::Stream);
     }
 }

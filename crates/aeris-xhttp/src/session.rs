@@ -160,6 +160,9 @@ fn room_is_sufficient(base: usize, from: u32, to: u32) -> bool {
         power = match power.checked_mul(base) {
             Some(p) => p,
             // Overflow means an astronomically large term: sufficient.
+            // J (D-54 б3): unreachable on 64-bit — base <= 2^64-1 and power <
+            // 2^31 here (the >= ROOM_MIN check below exits earlier), so the
+            // product stays below 2^95 and cannot overflow u128.
             None => return true,
         };
         if power >= ROOM_MIN {
@@ -177,6 +180,9 @@ fn room_is_sufficient(base: usize, from: u32, to: u32) -> bool {
         }
         power = match power.checked_mul(base) {
             Some(p) => p,
+            // J (D-54 б3): unreachable on 64-bit — the checks at the top of
+            // this loop body keep power < 2^31 and base <= 2^64-1, so the
+            // product stays below 2^95 and cannot overflow u128.
             None => return true,
         };
     }
@@ -311,5 +317,77 @@ mod tests {
         assert!(room_is_sufficient(1, 0, u32::MAX - 1)); // 2^32 - 1 >= 2^31
         assert!(room_is_sufficient(1, 0, u32::MAX));
         assert!(!room_is_sufficient(1, 0, 100)); // 101 distinct IDs only
+    }
+
+    #[test]
+    fn room_sufficient_branch_coverage() {
+        // Early exit: the first exponent alone reaches 2^31.
+        assert!(room_is_sufficient(62, 31, 31));
+        assert!(room_is_sufficient(2, 31, u32::MAX));
+        // Sum crossing: base 7, lengths 1..=11 — the running sum reaches
+        // 2^31 only after adding the final term 7^11 (the top-of-loop power
+        // stays below 2^31 the whole way).
+        assert!(room_is_sufficient(7, 1, 11));
+        // One length short: the sum stays below 2^31 (final-exit false).
+        assert!(!room_is_sufficient(7, 1, 10));
+        // Base 2 with a partial sum just below the threshold: sum(2^1..2^30)
+        // = 2^31 - 2 < 2^31, while the loop-top power check fires only at
+        // exponent 31 — excluded here by `to`.
+        assert!(!room_is_sufficient(2, 1, 30));
+    }
+
+    #[test]
+    fn all_predefined_tables_resolve() {
+        // Every predefined name resolves to its exact charset (names are
+        // case-sensitive; a wrong-case name is treated as a custom table).
+        let cases = [
+            ("ALPHABET", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+            (
+                "Alphabet",
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+            ),
+            ("BASE36", "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+            (
+                "Base62",
+                "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+            ),
+            ("HEX", "0123456789ABCDEF"),
+            ("alphabet", "abcdefghijklmnopqrstuvwxyz"),
+            ("base36", "0123456789abcdefghijklmnopqrstuvwxyz"),
+            ("hex", "0123456789abcdef"),
+            ("number", "0123456789"),
+        ];
+        for (name, chars) in cases {
+            let generator = SessionIdGenerator::new(name, "11-11").unwrap();
+            let mut rng = TestRng::new(17);
+            let id = generator.generate(&mut rng).unwrap();
+            assert_eq!(id.len(), 11, "table {name}");
+            assert!(
+                id.bytes().all(|b| chars.as_bytes().contains(&b)),
+                "table {name}: id {id}"
+            );
+        }
+        // Wrong-case name resolves as a custom table and must still pass the
+        // room check on its own (8 chars, length 11: 8^11 = 2^33).
+        let generator = SessionIdGenerator::new("AlPhAbEt", "11-11").unwrap();
+        let mut rng = TestRng::new(18);
+        let id = generator.generate(&mut rng).unwrap();
+        assert!(id.bytes().all(|b| b"AlPhAbEt".contains(&b)), "id {id}");
+    }
+
+    #[test]
+    fn table_generation_beyond_default_length_range() {
+        // Length specs outside the 16-32 default are honored.
+        let generator = SessionIdGenerator::new("Base62", "40-50").unwrap();
+        let mut rng = TestRng::new(19);
+        for _ in 0..50 {
+            let id = generator.generate(&mut rng).unwrap();
+            assert!((40..=50).contains(&id.len()), "id {id}");
+        }
+        // Room check with from >= 31 passes on the early exit alone
+        // (2^31 IDs guaranteed regardless of table size).
+        assert!(SessionIdGenerator::new("ab", "31-31").is_ok());
+        // Malformed length spec fails closed.
+        assert!(SessionIdGenerator::new("Base62", "abc").is_err());
     }
 }

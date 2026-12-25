@@ -80,4 +80,25 @@ mod tests {
         // 'X' is an 8-bit code: two 'X' -> 16 bits -> 2 bytes (Go oracle).
         assert_eq!(huffman_encode_length(b"XX"), 2);
     }
+
+    #[test]
+    fn every_byte_value_indexed_consistently() {
+        // All 256 table slots are reachable and each single-byte encoded
+        // length equals ceil(code_len / 8) with code lengths in 5..=30.
+        for b in 0u16..=255 {
+            let len = CODE_LEN[b as usize];
+            assert!((5..=30).contains(&len), "byte {b}: {len} bits");
+            assert_eq!(
+                huffman_encode_length(&[b as u8]),
+                u64::from(len).div_ceil(8),
+                "byte {b}"
+            );
+        }
+        // Mixed-width strings sum per-byte lengths before the final round-up.
+        // 'a'(5) + '0'(5) + 'A'(6) = 16 bits -> 2 bytes.
+        assert_eq!(huffman_encode_length(b"a0A"), 2);
+        // A run of the widest code (30 bits, byte 0x0A): 3 chars -> 90 bits
+        // -> 12 bytes.
+        assert_eq!(huffman_encode_length(&[0x0A, 0x0A, 0x0A]), 12);
+    }
 }

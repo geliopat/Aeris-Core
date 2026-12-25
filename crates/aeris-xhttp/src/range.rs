@@ -169,4 +169,37 @@ mod tests {
         assert!(seen[2] && seen[3] && seen[4] && seen[5]);
         assert!(!seen[0] && !seen[1]);
     }
+
+    #[test]
+    fn rand_rejection_loop_exercised() {
+        // span > 2^31: the cutoff sits just above 2^31, so roughly half the
+        // draws fall in the rejection region — the loop-continue path runs
+        // many times within a bounded number of draws.
+        let r = Range::new(0, 2_147_483_649); // span = 2^31 + 2
+        let mut rng = TestRng::new(123);
+        for _ in 0..200 {
+            let v = r.rand(&mut rng).unwrap();
+            assert!(v <= 2_147_483_649, "value {v} out of bounds");
+        }
+    }
+
+    #[test]
+    fn parse_boundary_and_odd_shapes() {
+        // u32::MAX boundary passes; one above fails.
+        let r = Range::parse("f", "0-4294967295", "").unwrap();
+        assert_eq!((r.from, r.to), (0, u32::MAX));
+        assert!(Range::parse("f", "4294967296-4294967296", "").is_err());
+        // Trailing dash: empty second component fails to parse.
+        assert!(Range::parse("f", "5-", "").is_err());
+        // Leading dash with a positive second part: empty first component.
+        assert!(Range::parse("f", "-5", "").is_err());
+        // Whitespace-only components.
+        assert!(Range::parse("f", " - ", "").is_err());
+        // A leading '+' parses (Go strconv.Atoi parity: Atoi("+5") == 5).
+        let r = Range::parse("f", "+5", "").unwrap();
+        assert_eq!((r.from, r.to), (5, 5));
+        // Equal bounds are valid (degenerate range).
+        let r = Range::parse("f", "7-7", "").unwrap();
+        assert_eq!((r.from, r.to), (7, 7));
+    }
 }

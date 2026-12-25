@@ -109,6 +109,9 @@ fn safari_version(now_unix_secs: i64, rng: &mut impl Rng) -> Result<String> {
     }
     // Go integer division truncates toward zero; the index is non-negative by
     // construction above, clamp only guards pathological clocks.
+    // J (D-54 б3): the clamp never fires — after the rollback above, now_days
+    // is always >= split (now lies inside `year`, so it is after Sep 23 of
+    // `year - 1` plus at most 74 delayed days).
     let index = ((now_days - split) / 15).max(0);
     let minor = MINOR_MAP[index.min(24) as usize];
     Ok(format!("{}.{minor}", year - 1999))
@@ -120,6 +123,10 @@ fn civil_year(unix_secs: i64) -> i64 {
     // via binary search over a narrow window around the estimate.
     let approx = 1970 + unix_secs / 31_556_952;
     let mut year = approx;
+    // D (D-54 б3): the increment loop body is unreachable — for any date the
+    // estimate `approx` is >= the March-anchored true year (days(Mar 1, Y) is
+    // always >= (Y - 1970) * 365.2425), so `year` never starts below the true
+    // year. Kept as defensive code (report-only, not removed per D-54 б3).
     while days_from_civil(year + 1, 3, 1) <= unix_secs.div_euclid(86_400) {
         year += 1;
     }
@@ -281,11 +288,16 @@ pub fn apply_fetch_masquerade(
             BrowserProfile::Chrome | BrowserProfile::Edge => Some("u=1, i"),
             BrowserProfile::Firefox => Some("u=4"),
             BrowserProfile::Safari => Some("u=3, i"),
+            // J (D-54 б3): unreachable — Curl and Golang return above before
+            // the fetch-context block, so this arm never runs here.
             BrowserProfile::Curl | BrowserProfile::Golang => None,
         };
         if let Some(p) = priority {
             headers.push(("Priority".to_owned(), p.to_owned()));
         }
+        // J (D-54 б3): the else edge is unreachable — only Chrome/Edge/
+        // Firefox/Safari reach the fetch block (Curl/Golang returned
+        // above), and each of those maps to Some(priority).
     }
     set_header_if_absent(headers, "Cache-Control", "no-cache");
     set_header_if_absent(headers, "Pragma", "no-cache");
@@ -323,6 +335,8 @@ pub fn apply_default_masquerade(
 /// Current system time in Unix seconds (fail-open to 0 is impossible; the
 /// clock is always available on Windows 10/11).
 fn now_unix_secs() -> i64 {
+    // J (D-54 б3): the `unwrap_or(0)` fallback is unreachable — the system
+    // clock is never before the Unix epoch on supported Windows targets.
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -475,5 +489,194 @@ mod tests {
         assert!(safari.starts_with("27."), "safari version {safari}");
         let curl = curl_version(now, &mut rng).unwrap();
         assert!(curl.starts_with("8."), "curl version {curl}");
+    }
+
+    #[test]
+    fn edge_profile_appends_edg_token() {
+        let now = days_from_civil(2026, 12, 22) * 86_400;
+        let mut headers = Vec::new();
+        let mut rng = TestRng::new(51);
+        apply_fetch_masquerade(&mut headers, BrowserProfile::Edge, now, &mut rng).unwrap();
+        let ua = find(&headers, "User-Agent").expect("UA").to_string();
+        assert!(ua.contains("Chrome/"), "ua: {ua}");
+        // Edge carries the Edg/ token after the Chrome base UA.
+        let edg_pos = ua.find("Edg/").expect("Edg token");
+        let chrome_pos = ua.find("Chrome/").expect("Chrome token");
+        assert!(edg_pos > chrome_pos, "ua: {ua}");
+        assert!(
+            find(&headers, "Sec-CH-UA")
+                .expect("Sec-CH-UA")
+                .contains("Microsoft Edge")
+        );
+        assert_eq!(find(&headers, "Priority"), Some("u=1, i"));
+    }
+
+    #[test]
+    fn curl_and_golang_profiles_stop_after_ua() {
+        let now = days_from_civil(2026, 12, 22) * 86_400;
+
+        // Curl: UA only, no fetch-context headers.
+        let mut headers = Vec::new();
+        let mut rng = TestRng::new(61);
+        apply_fetch_masquerade(&mut headers, BrowserProfile::Curl, now, &mut rng).unwrap();
+        let ua = find(&headers, "User-Agent").expect("UA").to_string();
+        assert!(ua.starts_with("curl/8."), "ua: {ua}");
+        assert_eq!(
+            headers.len(),
+            1,
+            "curl must not add more headers: {headers:?}"
+        );
+
+        // Golang: the default UA is removed and nothing else is added.
+        let mut headers = vec![("User-Agent".to_string(), "Go/1.0".to_string())];
+        let mut rng = TestRng::new(62);
+        apply_fetch_masquerade(&mut headers, BrowserProfile::Golang, now, &mut rng).unwrap();
+        assert!(headers.is_empty(), "golang must delete the UA: {headers:?}");
+    }
+
+    #[test]
+    fn safari_year_rollback_before_release() {
+        // civil_year is March-anchored: May 2027 belongs to era 2027, and
+        // May is before Sep 23 — the reference rolls the anchor year back to
+        // 2026, which formats as "27.x" (releaseYear - 1999). Without the
+        // rollback the same date would report "28.x", so the prefix proves
+        // the rollback ran. The minor varies with the delayed-days draw.
+        let now = days_from_civil(2027, 5, 1) * 86_400;
+        let mut rng = TestRng::new(71);
+        let version = safari_version(now, &mut rng).unwrap();
+        assert!(version.starts_with("27."), "safari version {version}");
+
+        // The day before Sep 23 also rolls back (split includes the delay):
+        // era 2027 → anchor 2026 → "27.x".
+        let now = days_from_civil(2027, 9, 22) * 86_400;
+        let mut rng = TestRng::new(72);
+        let version = safari_version(now, &mut rng).unwrap();
+        let year: u32 = version
+            .split('.')
+            .next()
+            .expect("major")
+            .parse()
+            .expect("numeric major");
+        assert_eq!(year, 27, "safari version {version}");
+    }
+
+    #[test]
+    fn curl_version_clamps_at_zero_before_anchor() {
+        // Far before the 2023-03-20 anchor the minor clamps to 0.
+        let now = days_from_civil(2000, 1, 1) * 86_400;
+        let mut rng = TestRng::new(81);
+        assert_eq!(curl_version(now, &mut rng).unwrap(), "8.0.0");
+        // Two weeks after the anchor minus the 60-day grace: still 0.
+        let now = days_from_civil(2023, 4, 1) * 86_400;
+        let mut rng = TestRng::new(82);
+        assert_eq!(curl_version(now, &mut rng).unwrap(), "8.0.0");
+    }
+
+    #[test]
+    fn civil_year_sweep_covers_both_search_directions() {
+        // Sweep July 1 of every year from 1971 through 2035: the search
+        // conditions must land on the exact year everywhere.
+        for year in 1971..=2035 {
+            let secs = days_from_civil(year, 7, 1) * 86_400;
+            assert_eq!(civil_year(secs), year, "year {year}");
+        }
+        // Jan 1 of a year belongs to the previous March-anchored era, and
+        // the 31_556_952s estimate has already drifted past the anchor:
+        // the decrement loop runs (approx year is one too high).
+        let secs = days_from_civil(2025, 1, 1) * 86_400;
+        assert_eq!(civil_year(secs), 2024);
+        // Pre-epoch clocks: the decrement loop runs as well.
+        assert_eq!(civil_year(-86_400), 1969);
+    }
+
+    #[test]
+    fn greased_ch_ua_non_chromium_forks_have_no_fork_brand() {
+        // Firefox/Safari/etc. never add a third (fork) brand: the shuffle
+        // still fills three slots, leaving the fork slot empty — the joined
+        // value ends with ", " (reference strings.Join parity).
+        let ua = greased_ch_ua(158, BrowserProfile::Firefox);
+        let brands: Vec<&str> = ua.split(", ").collect();
+        assert_eq!(brands.len(), 3, "ua: {ua}");
+        assert_eq!(brands[2], "", "fork slot must stay empty: {ua}");
+        assert!(ua.contains("\"Chromium\";v=\"158\""));
+        assert!(!ua.contains("Firefox"));
+        let safari = greased_ch_ua(158, BrowserProfile::Safari);
+        assert!(safari.ends_with(", "), "ua: {safari}");
+        assert!(!safari.contains("Safari"));
+    }
+
+    #[test]
+    fn greased_invalid_brand_charset_is_bounded() {
+        // All three NA versions and every charset pair position appear for
+        // seeds spanning the tables.
+        let mut versions = std::collections::HashSet::new();
+        for seed in 0..33 {
+            let ua = greased_ch_ua(seed, BrowserProfile::Chrome);
+            for token in ["\"8\"", "\"99\"", "\"24\""] {
+                if ua.contains(&format!("Brand\";v={token}")) {
+                    versions.insert(token);
+                }
+            }
+        }
+        assert_eq!(versions.len(), 3, "seen: {versions:?}");
+        // Negative seeds stay in range (rem_euclid).
+        let ua = greased_ch_ua(-1, BrowserProfile::Chrome);
+        assert!(ua.contains("Brand"), "ua: {ua}");
+    }
+
+    #[test]
+    fn default_dispatch_matrix_every_special_value() {
+        let now = days_from_civil(2026, 12, 22) * 86_400;
+        // Each special UA value dispatches to its profile.
+        for value in ["chrome", "edge", "firefox", "safari", "curl", "golang"] {
+            let mut headers = vec![("User-Agent".to_string(), value.to_string())];
+            let mut rng = TestRng::new(91);
+            apply_default_masquerade(&mut headers, now, &mut rng).unwrap();
+            let ua = find(&headers, "User-Agent");
+            match value {
+                "chrome" => assert!(ua.is_some_and(|v| v.contains("Chrome/")), "{headers:?}"),
+                "edge" => assert!(ua.is_some_and(|v| v.contains("Edg/")), "{headers:?}"),
+                "firefox" => assert!(ua.is_some_and(|v| v.contains("Firefox/")), "{headers:?}"),
+                "safari" => assert!(ua.is_some_and(|v| v.contains("Safari/")), "{headers:?}"),
+                "curl" => assert!(ua.is_some_and(|v| v.starts_with("curl/")), "{headers:?}"),
+                // Golang deletes the UA entirely.
+                "golang" => assert!(ua.is_none(), "{headers:?}"),
+                _ => unreachable!(),
+            }
+        }
+        // Case-sensitive matching: "Chrome" (capitalized) is a custom UA.
+        let mut headers = vec![("User-Agent".to_string(), "Chrome".to_string())];
+        let mut rng = TestRng::new(92);
+        apply_default_masquerade(&mut headers, now, &mut rng).unwrap();
+        assert_eq!(find(&headers, "User-Agent"), Some("Chrome"));
+        assert!(find(&headers, "Sec-Fetch-Mode").is_none());
+    }
+
+    #[test]
+    fn if_absent_headers_do_not_overwrite_configured_values() {
+        let now = days_from_civil(2026, 12, 22) * 86_400;
+        let mut headers = vec![
+            ("Cache-Control".to_string(), "max-age=60".to_string()),
+            ("Pragma".to_string(), "custom".to_string()),
+            ("Accept".to_string(), "text/html".to_string()),
+        ];
+        let mut rng = TestRng::new(93);
+        apply_fetch_masquerade(&mut headers, BrowserProfile::Firefox, now, &mut rng).unwrap();
+        assert_eq!(find(&headers, "Cache-Control"), Some("max-age=60"));
+        assert_eq!(find(&headers, "Pragma"), Some("custom"));
+        assert_eq!(find(&headers, "Accept"), Some("text/html"));
+        // No duplicates were appended: 3 initial + UA + DNT + Accept-Language
+        // + 3 Sec-Fetch-* + Priority = 10.
+        assert_eq!(headers.len(), 10, "headers: {headers:?}");
+    }
+
+    #[test]
+    fn apply_default_masquerade_now_uses_system_clock() {
+        // Production entry point: applies masquerade for the real clock.
+        let mut headers = Vec::new();
+        let mut rng = TestRng::new(94);
+        apply_default_masquerade_now(&mut headers, &mut rng).unwrap();
+        assert!(find(&headers, "User-Agent").is_some());
+        assert!(find(&headers, "Sec-Fetch-Mode").is_some());
     }
 }

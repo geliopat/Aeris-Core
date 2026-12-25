@@ -100,4 +100,15 @@ mod tests {
             Error::InvalidMode
         );
     }
+
+    #[test]
+    fn mode_as_str_round_trips_through_resolution() {
+        assert_eq!(Mode::PacketUp.as_str(), "packet-up");
+        assert_eq!(Mode::StreamUp.as_str(), "stream-up");
+        assert_eq!(Mode::StreamOne.as_str(), "stream-one");
+        // Each spelling resolves back to the same mode (explicit passthrough).
+        for mode in [Mode::PacketUp, Mode::StreamUp, Mode::StreamOne] {
+            assert_eq!(effective_mode(mode.as_str(), false, false).unwrap(), mode);
+        }
+    }
 }

@@ -103,9 +103,15 @@ fn generate_tokenish(target: u32, rng: &mut impl Rng) -> Result<String> {
         } else if chars.len() > 1 {
             chars.pop();
         } else {
+            // J (D-54 б3): unreachable — a single base62/adjuster character
+            // Huffman-encodes to at most 1 byte (codes are <= 8 bits), so
+            // diff = 1 - target <= 0 for every target >= 1 (target 0 returns
+            // earlier); the tolerance check always breaks first.
             break;
         }
     }
+    // J (D-54 б3): the map_err branch is unreachable — BASE62 plus the 'X'/'Z'
+    // adjusters are pure ASCII, hence valid UTF-8 by construction.
     String::from_utf8(chars).map_err(|_| Error::InvalidUtf8)
 }
 
@@ -380,5 +386,177 @@ mod tests {
             &request_no_cookie,
         );
         assert_eq!(got.as_deref(), Some("from-header-url"));
+    }
+
+    #[test]
+    fn extract_empty_values_are_skipped() {
+        // Non-obfs: an empty Referer falls through to the request query.
+        let request = RequestView {
+            headers: vec![("Referer".to_string(), String::new())],
+            query: vec![("x_padding".to_string(), "Q1".to_string())],
+            ..Default::default()
+        };
+        let got = extract_padding(
+            false,
+            Placement::QueryInHeader,
+            "x_padding",
+            "X-Padding",
+            &request,
+        );
+        assert_eq!(got.as_deref(), Some("Q1"));
+
+        // Non-obfs: a Referer without '?' yields "" (key absent in the
+        // pseudo-URL query), not the request query — the reference returns
+        // the empty Referer result.
+        let request = RequestView {
+            headers: vec![(
+                "Referer".to_string(),
+                "https://example.com/noquery".to_string(),
+            )],
+            query: vec![("x_padding".to_string(), "Q1".to_string())],
+            ..Default::default()
+        };
+        let got = extract_padding(
+            false,
+            Placement::QueryInHeader,
+            "x_padding",
+            "X-Padding",
+            &request,
+        );
+        assert_eq!(got.as_deref(), Some(""));
+
+        // Obfs: empty cookie and empty header values are skipped.
+        let request = RequestView {
+            query: vec![("k".to_string(), "from-query".to_string())],
+            headers: vec![("X-Custom".to_string(), String::new())],
+            cookies: vec![("k".to_string(), String::new())],
+            ..Default::default()
+        };
+        let got = extract_padding(true, Placement::Header, "k", "X-Custom", &request);
+        assert_eq!(got.as_deref(), Some("from-query"));
+
+        // Obfs: nothing present at all → None.
+        let request = RequestView::default();
+        let got = extract_padding(true, Placement::Header, "k", "X-Custom", &request);
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn extract_obfs_header_without_query_string_yields_empty() {
+        // Query-in-header placement with a header value lacking '?': the
+        // pseudo-URL query is empty → key not found → "".
+        let request = RequestView {
+            headers: vec![("X-Custom".to_string(), "plain-value".to_string())],
+            ..Default::default()
+        };
+        let got = extract_padding(true, Placement::QueryInHeader, "k", "X-Custom", &request);
+        assert_eq!(got.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn tokenish_very_small_targets_terminate() {
+        // Tiny targets exercise the shrink-to-one-character break branch:
+        // a single base62/adjuster character Huffman-encodes to 1 byte, so
+        // targets >= 4 cannot reach the ±2 window and the loop breaks at
+        // length 1 instead of panicking.
+        let mut rng = TestRng::new(0xBEEF);
+        for target in [1u32, 2, 3, 4, 5, 6, 7] {
+            let pad = generate_padding(PaddingMethod::Tokenish, target, &mut rng).unwrap();
+            assert!(!pad.is_empty(), "target {target}");
+            assert!(
+                pad.bytes().all(|b| b.is_ascii_alphanumeric()),
+                "target {target}: {pad}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_bounds_edge_cases() {
+        // Saturating lower bound: from < tolerance floors at 0 without
+        // wrapping.
+        assert!(is_padding_valid("X", 0, 1, PaddingMethod::RepeatX));
+        // Tokenish with a huge upper bound saturates instead of overflowing.
+        let pad = "a".repeat(100);
+        assert!(is_padding_valid(&pad, 0, u32::MAX, PaddingMethod::Tokenish));
+        // Repeat-x bounds are exact (no tolerance): length outside [from, to]
+        // fails even where the tokenish check with ±2 would pass.
+        assert!(!is_padding_valid(
+            &"X".repeat(3),
+            1,
+            2,
+            PaddingMethod::RepeatX
+        ));
+        assert!(is_padding_valid(
+            &"X".repeat(3),
+            1,
+            2,
+            PaddingMethod::Tokenish
+        ));
+    }
+
+    /// Rng drawing the fixed 32-bit word `word` for every 4-byte request
+    /// (Range::rand reads one u32 word per draw).
+    struct FixedWordRng(u32);
+
+    impl Rng for FixedWordRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
+            let word = self.0.to_le_bytes();
+            for (i, b) in dest.iter_mut().enumerate() {
+                *b = word[i % 4];
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tokenish_shrink_branch_is_deterministic() {
+        // 'X' (BASE62 index 33) Huffman-encodes to 8 bits, so a fixed draw
+        // of index 33 makes every initial character 8 bits wide: the encoded
+        // length equals the character count (15 for target 12), above the
+        // ±2 window — the pop branch shrinks exactly one character.
+        let mut rng = FixedWordRng(33);
+        let pad = generate_padding(PaddingMethod::Tokenish, 12, &mut rng).unwrap();
+        assert_eq!(pad.len(), 14);
+        assert!(pad.bytes().all(|b| b == b'X'), "pad: {pad}");
+        // Invariant holds: 14 * 8 bits = 14 bytes, |14 - 12| = 2.
+        assert_eq!(huffman_encode_length(pad.as_bytes()), 14);
+    }
+
+    #[test]
+    fn tokenish_grow_branch_is_deterministic() {
+        // '0' (index 0) Huffman-encodes to 5 bits: 125 initial characters
+        // (ceil(5*100/4)) encode to 79 bytes — 21 below target 100 — so the
+        // grow branch appends alternating 'X'/'Z' adjusters (8 bits = exactly
+        // one encoded byte each) until the window is reached: 19 pushes.
+        let mut rng = FixedWordRng(0);
+        let pad = generate_padding(PaddingMethod::Tokenish, 100, &mut rng).unwrap();
+        assert_eq!(pad.len(), 144); // 125 initial + 19 adjusters
+        assert!(pad.starts_with(&"0".repeat(125)));
+        for (i, c) in pad[125..].bytes().enumerate() {
+            assert_eq!(c, if i % 2 == 0 { b'X' } else { b'Z' }, "adjuster {i}");
+        }
+        let encoded = huffman_encode_length(pad.as_bytes());
+        assert!((98..=102).contains(&encoded), "encoded {encoded}");
+    }
+
+    #[test]
+    fn request_view_lookup_case_rules() {
+        // Headers are matched case-insensitively; cookies and query keys
+        // exactly (Go http.Header canonicalization vs raw cookie/query keys).
+        let request = RequestView {
+            headers: vec![("X-Custom".to_string(), "hv".to_string())],
+            cookies: vec![("k".to_string(), "cv".to_string())],
+            query: vec![("q".to_string(), "qv".to_string())],
+            ..Default::default()
+        };
+        assert_eq!(request.header("x-custom"), Some("hv"));
+        assert_eq!(request.header("X-CUSTOM"), Some("hv"));
+        assert_eq!(request.cookie("K"), None);
+        assert_eq!(request.cookie("k"), Some("cv"));
+        assert_eq!(request.query_value("Q"), None);
+        assert_eq!(request.query_value("q"), Some("qv"));
+        assert_eq!(request.header("Missing"), None);
+        assert_eq!(request.cookie("Missing"), None);
+        assert_eq!(request.query_value("Missing"), None);
     }
 }

@@ -212,4 +212,72 @@ mod tests {
         let pairs = parse_query(raw);
         assert_eq!(encode_query(&pairs), "a=1+x&b=2");
     }
+
+    #[test]
+    fn query_unescape_invalid_utf8_drops_pair() {
+        // Decoded bytes must form valid UTF-8; otherwise the pair is dropped
+        // (Go QueryUnescape error → URL.Query() ignores the pair).
+        assert_eq!(parse_query("a=%FF"), vec![]);
+        assert_eq!(parse_query("a=%FF&b=2"), vec![("b".into(), "2".into())]);
+        // Truncated 2-byte sequence: invalid continuation byte.
+        assert_eq!(parse_query("a=%C3%28"), vec![]);
+        // Key-side invalid UTF-8 drops the pair too.
+        assert_eq!(parse_query("%FF=1"), vec![]);
+        // Trailing '%' and a single hex digit at end of input.
+        assert_eq!(parse_query("a=1%"), vec![]);
+        assert_eq!(parse_query("a=%2"), vec![]);
+        // '%' followed by whitespace is not a hex pair.
+        assert_eq!(parse_query("a=% 1"), vec![]);
+    }
+
+    #[test]
+    fn query_unescape_valid_multibyte_utf8() {
+        // %C3%A9 decodes to 'é' (valid 2-byte UTF-8); 3-byte sequences work.
+        assert_eq!(parse_query("a=%C3%A9"), vec![("a".into(), "é".into())]);
+        assert_eq!(parse_query("a=%E2%82%AC"), vec![("a".into(), "€".into())]);
+        // '+' still decodes to space between escapes.
+        assert_eq!(
+            parse_query("a=%C3%A9+%C3%A9"),
+            vec![("a".into(), "é é".into())]
+        );
+    }
+
+    #[test]
+    fn parse_query_edge_shapes() {
+        // Value containing '=' keeps everything after the first '='.
+        assert_eq!(parse_query("a=1=2"), vec![("a".into(), "1=2".into())]);
+        // Key without '=' maps to an empty value.
+        assert_eq!(parse_query("=1"), vec![("".into(), "1".into())]);
+        // Whole query empty → no pairs.
+        assert_eq!(parse_query(""), vec![]);
+        // Only separators → no pairs.
+        assert_eq!(parse_query("&&&"), vec![]);
+    }
+
+    #[test]
+    fn encode_query_escapes_keys_and_values() {
+        let pairs = vec![("a b".to_string(), "c&d".to_string())];
+        assert_eq!(encode_query(&pairs), "a+b=c%26d");
+        // Non-ASCII bytes escape per-byte and keys sort bytewise: "аб"
+        // (D0 B0 ...) precedes "ключ" (D0 BA ...).
+        let pairs = vec![
+            ("ключ".to_string(), "a".to_string()),
+            ("аб".to_string(), "b".to_string()),
+        ];
+        assert_eq!(
+            encode_query(&pairs),
+            "%D0%B0%D0%B1=b&%D0%BA%D0%BB%D1%8E%D1%87=a"
+        );
+        // Round trip through parse_query reproduces the pairs (in encoded,
+        // i.e. sorted, order — parse preserves insertion order).
+        let encoded = encode_query(&pairs);
+        assert!(encoded.is_ascii());
+        assert_eq!(
+            parse_query(&encoded),
+            vec![
+                ("аб".to_string(), "b".to_string()),
+                ("ключ".to_string(), "a".to_string())
+            ]
+        );
+    }
 }
