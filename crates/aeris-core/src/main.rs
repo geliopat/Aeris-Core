@@ -1,8 +1,10 @@
+// The TUN command layer and the payload pipeline live in the crate's
+// library surface (src/lib.rs): the binary is a thin CLI over them.
 use aeris_config::{ConfigDocument, UserRules};
 use std::path::Path;
 use std::process::ExitCode;
 
-const HELP: &str = "Aeris Core (development scaffold)\nUsage: aeris help\n       aeris version\n       aeris config <check|test> FILE [--user-rules FILE]\n       aeris connect FILE PROXY --target HOST:PORT\n       aeris resolve --doh URL --bootstrap IP[,IP] --name NAME [--qtype A|AAAA]\n       (connect: VLESS-over-TCP or VLESS-over-REALITY to a node;\n        resolve: diagnostic DoH query through the plain-DNS bootstrap layer)";
+const HELP: &str = "Aeris Core (development scaffold)\nUsage: aeris help\n       aeris version\n       aeris config <check|test> FILE [--user-rules FILE]\n       aeris connect FILE PROXY --target HOST:PORT\n       aeris resolve --doh URL --bootstrap IP[,IP] --name NAME [--qtype A|AAAA]\n       aeris tun plan FILE [--user-rules FILE]\n       (connect: VLESS-over-TCP or VLESS-over-REALITY to a node;\n        resolve: diagnostic DoH query through the plain-DNS bootstrap layer;\n        tun plan: diagnostic derivation of the TUN model from a config file)";
 
 /// `aeris resolve` — diagnostic DoH query: bootstrap-resolves the DoH
 /// endpoint host through plain DNS (config default-nameserver layer),
@@ -443,6 +445,17 @@ fn main() -> ExitCode {
         }
         [connect, path, proxy, flag, target] if connect == "connect" && flag == "--target" => {
             run_connect(Path::new(path), proxy.as_os_str(), target.as_os_str())
+        }
+        // C.7d3: the diagnostic TUN derivation command. The dispatcher
+        // owns usage errors (exit 2); the derivation itself returns
+        // 0/1 (contract decision 3).
+        [tun, plan, path] if tun == "tun" && plan == "plan" => {
+            aeris_core::tun_command::run_tun_plan(Path::new(path), None)
+        }
+        [tun, plan, path, flag, user_path]
+            if tun == "tun" && plan == "plan" && flag == "--user-rules" =>
+        {
+            aeris_core::tun_command::run_tun_plan(Path::new(path), Some(Path::new(user_path)))
         }
         [first, rest @ ..] if first.as_os_str() == "resolve" => run_resolve(rest),
         _ => {

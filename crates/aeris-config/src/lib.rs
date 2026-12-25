@@ -418,6 +418,48 @@ impl ConfigDocument {
             .map(Vec::as_slice)
     }
 
+    /// The raw `tun` mapping as parsed, or `None` when absent, not a map, or
+    /// explicitly null (C.7d3). Exposes the already-decoded values for the
+    /// TUN wiring layer (aeris-core `tun_command`); it performs no validation
+    /// and applies no defaults — the reference defaults are the caller's.
+    /// [`ConfigDocument::check`] must run first (it type-checks the TUN
+    /// section and rejects a null section outright, so the null read here is
+    /// defensive only).
+    pub fn tun_section(&self) -> Option<&Map<String, Value>> {
+        self.parsed
+            .get("tun")
+            .filter(|value| !value.is_null())
+            .and_then(Value::as_object)
+    }
+
+    /// The top-level `ipv6` flag as a bool, or `None` when absent/not a bool
+    /// (C.7d3). Reference default when absent: true (`RawConfig.IPv6`).
+    /// [`ConfigDocument::check`] must run first (it type-checks the flag).
+    pub fn ipv6_enabled(&self) -> Option<bool> {
+        self.parsed.get("ipv6").and_then(Value::as_bool)
+    }
+
+    /// The raw `dns` mapping as parsed, or `None` when absent/not a map
+    /// (C.7d3). The TUN wiring consumes `dns.fake-ip-range` from it (the
+    /// derived IPv4 address rule); values pass through verbatim.
+    /// [`ConfigDocument::check`] must run first.
+    pub fn dns_section(&self) -> Option<&Map<String, Value>> {
+        self.parsed.get("dns").and_then(Value::as_object)
+    }
+
+    /// The raw `kill-switch.mode` spelling, or `None` when the section,
+    /// the key, or a non-string value is absent (C.7d3). The empty
+    /// spelling is the semantic layer's absent-key convention (the
+    /// DEFAULTS default resolves there, not here); [`ConfigDocument::check`]
+    /// must run first (it validates the approved value set).
+    pub fn kill_switch_mode(&self) -> Option<&str> {
+        self.parsed
+            .get("kill-switch")
+            .and_then(Value::as_object)
+            .and_then(|section| section.get("mode"))
+            .and_then(Value::as_str)
+    }
+
     // -- Lazy reload/geo accessors (stage 8 п.4) ---------------------------
     //
     // These expose already-decoded raw values for the reload/geo integration

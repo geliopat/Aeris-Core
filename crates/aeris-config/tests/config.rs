@@ -1103,3 +1103,53 @@ geox-url: 'x'\n",
     assert!(doc.proxy_providers().is_none());
     assert!(doc.geox_url().is_none());
 }
+
+// -- C.7d3 TUN wiring accessors -------------------------------------------
+
+#[test]
+fn tun_wiring_accessors_read_the_fixture_sections() {
+    // The basic fixture carries the tun/dns sections and the ipv6 flag;
+    // the accessors expose the decoded values verbatim (no validation, no
+    // defaults — the consumer owns both).
+    let doc = parse(include_str!("fixtures/basic.yaml"));
+    let tun = doc.tun_section().expect("tun section present");
+    assert_eq!(tun.get("enable").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(tun.get("stack").and_then(|v| v.as_str()), Some("rips"));
+    assert_eq!(doc.ipv6_enabled(), Some(true));
+    let dns = doc.dns_section().expect("dns section present");
+    assert_eq!(
+        dns.get("enhanced-mode").and_then(|v| v.as_str()),
+        Some("fake-ip")
+    );
+    // The basic fixture carries no kill-switch section → None; a present
+    // spelling reads verbatim (the semantic layer owns the default).
+    assert_eq!(doc.kill_switch_mode(), None);
+    let doc = parse("mode: rule\n\nkill-switch:\n  mode: strict\n");
+    assert_eq!(doc.kill_switch_mode(), Some("strict"));
+}
+
+#[test]
+fn tun_wiring_accessors_return_none_when_absent_or_wrong_type() {
+    // Absent sections/flags → None (reference defaults are the consumer's
+    // job, the strict-read precedent of the reload accessors).
+    let doc = parse("mode: rule\n");
+    assert!(doc.tun_section().is_none());
+    assert!(doc.dns_section().is_none());
+    assert_eq!(doc.ipv6_enabled(), None);
+
+    // Wrong types → None (raw reads stay strict; parse() does not validate).
+    let doc = parse(
+        "mode: rule\n\
+tun: []\n\
+dns: 'x'\n\
+ipv6: 'yes'\n",
+    );
+    assert!(doc.tun_section().is_none());
+    assert!(doc.dns_section().is_none());
+    assert_eq!(doc.ipv6_enabled(), None);
+
+    // A null tun section reads as not set (defensive only: check() rejects
+    // a null section outright — the C.5b kill-switch precedent).
+    let doc = parse("mode: rule\n\ntun: null\n");
+    assert!(doc.tun_section().is_none());
+}

@@ -75,6 +75,18 @@
 //! slice (documented signature change). The aeris-core wiring and
 //! the loop lifetime land with C.7d3-d4.
 //!
+//! Slice C.7d3 (26.12): the payload pipeline's write-back surfaces in
+//! aeris-tun. The UDP reply frame builder ([`udp_reply`] /
+//! [`build_udp_reply_frame`]: the reversed datagram addressing plus
+//! the u16 total-length guard that refuses an overflowing reply —
+//! the pipeline in aeris-core feeds it the proxy responses) and the
+//! forwarder's fragmenting write-back (`write_back_reply`: the atomic
+//! <= MTU fast path, the oversize family split through
+//! [`FragmentFamily`] / [`fragment_frames`], the per-forwarder
+//! identification counter). The TUN command derivation and the
+//! synchronous payload pipeline itself live in aeris-core (C.7d3);
+//! the threaded loop lifetime lands with C.7d4.
+//!
 //! # Security posture
 //!
 //! `#![forbid(unsafe_code)]` (D-35). Fail-closed validation at the config
@@ -102,6 +114,7 @@ mod stack;
 mod tcp_session;
 mod tcp_wire;
 mod udp_flow;
+mod udp_reply;
 #[cfg(windows)]
 mod wfp_bridge;
 
@@ -146,5 +159,6 @@ pub use udp_flow::{
     DequeueOutcome, EnqueueOutcome, NIC_DATAGRAM_CAP, UDP_FLOW_QUEUE_CAPACITY, UdpAddr,
     UdpDatagram, UdpFlowKey, UdpFlowRegistry, UdpFlowStats,
 };
+pub use udp_reply::build_udp_reply_frame;
 #[cfg(windows)]
 pub use wfp_bridge::{filter_spec, plan_specs, sublayer_spec};

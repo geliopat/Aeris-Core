@@ -1,0 +1,1586 @@
+//! C.7d3: the payload pipeline — the synchronous bridge between the
+//! TUN session layer and the proxy dialer (contract decisions 5-8).
+//!
+//! The pipeline sits between the session layer (the TCP terminator's
+//! payload shelf and the UDP flow registry, fed by the forwarder pump)
+//! and the proxy side: it drains the received payloads, routes each
+//! flow through the injected [`RuleChain`] / [`GroupSet`], dials the
+//! winning proxy through the injected [`ProxyDialer`], and writes the
+//! proxy responses back through the session layer (`write_to_session`
+//! for TCP, [`aeris_tun::build_udp_reply_frame`] for UDP).
+//!
+//! Boundaries (C.7d3 contract):
+//! - The chain and the group set are INJECTED structures — assembling
+//!   them from the config document is P3-E (the document exposes no
+//!   compiled chains yet).
+//! - The dialer is INJECTED: the trait is synchronous and the runtime
+//!   slice (d4) bridges it to the async VLESS sessions; the tests use
+//!   fakes (D-54 determinism).
+//! - [`RouteOutcome::Direct`] drops with a counter — direct-dial is a
+//!   separate slice (contract decision 6); [`RouteOutcome::Reject`]
+//!   closes the TCP session (the engine emits the owed FIN/reset) and
+//!   drops UDP datagrams.
+//! - Sessions cache by flow key; an EOF on the proxy read closes the
+//!   local session and evicts the cache entry (contract decision 7).
+//! - The pump grid advances each session once per step (the synchronous
+//!   discipline): one TCP read per session per `pump_tcp`; the UDP
+//!   response read is bounded per flow per `pump_udp` so the step
+//!   stays finite (the d4 async bridge replaces the discipline with
+//!   real event loops).
+//! - The frame builders own the reply grammar: the UDP reply rides
+//!   [`aeris_tun::build_udp_reply_frame`] (aeris-tun d3); the TCP
+//!   replies ride the session engine's outbox.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use aeris_routing::{GroupSet, MemberHealthTable, Metadata, Network, RuleChain, SelectionContext};
+use aeris_tun::{
+    DequeueOutcome, FrameDispatch, TcpAddr, TcpSessionKey, TcpTerminator, UdpAddr, UdpDatagram,
+    UdpFlowKey, UdpFlowRegistry, build_udp_reply_frame,
+};
+
+/// The routing outcome of a flow (contract decision 6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteOutcome {
+    /// DIRECT built-in: the pipeline drops the flow with a counter
+    /// (direct-dial is a separate slice — the tunnel never dials the
+    /// raw internet side itself).
+    Direct,
+    /// REJECT built-in: the TCP session closes (the engine emits the
+    /// owed FIN/reset); UDP datagrams drop.
+    Reject,
+    /// The named proxy carries the flow (a group member name after
+    /// expansion, or a plain proxy name).
+    Proxy(String),
+}
+
+/// The read buffer of one TCP pump step (the pump-grid discipline).
+const TCP_READ_BUF: usize = 64 * 1024;
+/// The response-read bound per UDP flow per pump step (keeps the
+/// synchronous step finite; the d4 event loops replace it).
+const UDP_RESPONSE_CAP: usize = 64;
+
+fn tcp_addr_to_ip(addr: &TcpAddr) -> IpAddr {
+    match addr {
+        TcpAddr::V4(bytes) => IpAddr::V4(Ipv4Addr::from(*bytes)),
+        TcpAddr::V6(bytes) => IpAddr::V6(Ipv6Addr::from(*bytes)),
+    }
+}
+
+fn udp_addr_to_ip(addr: &UdpAddr) -> IpAddr {
+    match addr {
+        UdpAddr::V4(bytes) => IpAddr::V4(Ipv4Addr::from(*bytes)),
+        UdpAddr::V6(bytes) => IpAddr::V6(Ipv6Addr::from(*bytes)),
+    }
+}
+
+/// Build the routing metadata of a TCP session key (the directed
+/// flow: src = the local side, dst = the remote side).
+#[must_use]
+pub fn tcp_frame_meta(key: &TcpSessionKey) -> Metadata {
+    Metadata::new()
+        .with_network(Network::Tcp)
+        .with_src_ip(tcp_addr_to_ip(&key.src))
+        .with_dst_ip(tcp_addr_to_ip(&key.dst))
+        .with_dst_port(key.dst_port)
+}
+
+/// Build the routing metadata of a UDP datagram (the full-cone flow:
+/// the key is source-only, the destination rides per-packet).
+#[must_use]
+pub fn udp_frame_meta(dg: &UdpDatagram) -> Metadata {
+    Metadata::new()
+        .with_network(Network::Udp)
+        .with_src_ip(udp_addr_to_ip(&dg.src))
+        .with_dst_ip(udp_addr_to_ip(&dg.dst))
+        .with_dst_port(dg.dst_port)
+}
+
+/// Resolve the first-match decision of the chain into a route outcome
+/// (contract decision 6). The built-in spellings map directly; any
+/// other target expands through the group set when the name is a
+/// group (the member selection rides the injected health table), else
+/// it is a plain proxy name. `None` from the chain (no rule matched)
+/// drops fail-closed as [`RouteOutcome::Direct`] — the document-level
+/// fallback (the MATCH default) lands with the P3-E assembly.
+pub fn route_target(
+    chain: &RuleChain,
+    groups: &mut GroupSet,
+    health: &MemberHealthTable,
+    now_ms: u64,
+    md: &mut Metadata,
+) -> RouteOutcome {
+    let Some(decision) = chain.first_match(md, None) else {
+        return RouteOutcome::Direct;
+    };
+    match decision.target {
+        "DIRECT" => RouteOutcome::Direct,
+        "REJECT" | "REJECT-DROP" => RouteOutcome::Reject,
+        target => {
+            if groups.get(target).is_none() {
+                // Not a group: a plain proxy name.
+                return RouteOutcome::Proxy(target.to_owned());
+            }
+            // The existence check above holds the same set immutable
+            // (no concurrent mutation path between the two calls).
+            let group = groups
+                .get_mut(target)
+                .expect("the existence check holds the same set");
+            let ctx = SelectionContext::new(now_ms);
+            RouteOutcome::Proxy(group.select(health, &ctx, true).name)
+        }
+    }
+}
+
+/// A dialled TCP proxy session (the injectable dialer's product).
+pub trait TcpProxySession {
+    /// Write payload bytes toward the remote side through the proxy.
+    fn write_payload(&mut self, buf: &[u8]) -> io::Result<()>;
+    /// Read response bytes from the remote side; `Ok(0)` signals the
+    /// proxy-side EOF (the local session closes).
+    fn read_response(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+/// A dialled UDP proxy path.
+pub trait UdpProxySession {
+    /// Send one datagram toward the remote side through the proxy.
+    fn send_payload(&mut self, buf: &[u8]) -> io::Result<()>;
+    /// Read one response datagram; `Ok(0)` signals nothing pending,
+    /// `Err` signals the path closed (the cache entry evicts).
+    fn recv_response(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+/// The injectable dialer boundary (contract decision 5): the runtime
+/// slice (d4) implements it over the async VLESS sessions; the tests
+/// use fakes.
+pub trait ProxyDialer {
+    /// The dialled TCP session product.
+    type Tcp: TcpProxySession;
+    /// The dialled UDP path product.
+    type Udp: UdpProxySession;
+    /// Dial the named proxy for the destination (fail-closed on any
+    /// error — the payload drops with a counter).
+    fn dial_tcp(&mut self, proxy: &str, dst_ip: IpAddr, dst_port: u16) -> io::Result<Self::Tcp>;
+    /// Dial the named proxy UDP path.
+    fn dial_udp(&mut self, proxy: &str, dst_ip: IpAddr, dst_port: u16) -> io::Result<Self::Udp>;
+}
+
+/// Cumulative pipeline diagnostics (drop counters per contract decision
+/// 6 — every drop rides a counter, AGENTS §2 no silent drops).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PipelineStats {
+    /// TCP payloads routed through the bridge.
+    pub tcp_payloads_routed: u64,
+    /// TCP flows dropped as DIRECT (direct-dial — separate slice).
+    pub tcp_direct_drops: u64,
+    /// TCP sessions closed by a REJECT decision.
+    pub tcp_reject_closes: u64,
+    /// TCP proxy sessions dialled and cached.
+    pub tcp_sessions_opened: u64,
+    /// TCP proxy sessions evicted (EOF/error).
+    pub tcp_sessions_closed: u64,
+    /// TCP dial failures (the payload drops).
+    pub tcp_dial_errors: u64,
+    /// TCP proxy write failures (the session closes).
+    pub tcp_write_errors: u64,
+    /// TCP proxy read failures (the session closes).
+    pub tcp_read_errors: u64,
+    /// TCP proxy responses written into the session layer.
+    pub tcp_responses_written: u64,
+    /// UDP datagrams routed through the bridge.
+    pub udp_datagrams_routed: u64,
+    /// UDP datagrams dropped as DIRECT.
+    pub udp_direct_drops: u64,
+    /// UDP datagrams dropped as REJECT.
+    pub udp_reject_drops: u64,
+    /// UDP proxy paths dialled and cached.
+    pub udp_sessions_opened: u64,
+    /// UDP proxy paths evicted (EOF/error).
+    pub udp_sessions_closed: u64,
+    /// UDP dial failures (the datagram drops).
+    pub udp_dial_errors: u64,
+    /// UDP proxy send failures (the path closes).
+    pub udp_send_errors: u64,
+    /// UDP response read failures (the path closes).
+    pub udp_recv_errors: u64,
+    /// UDP response frames built for the write-back.
+    pub udp_responses_built: u64,
+    /// UDP response frames the reply builder refused (u16 length
+    /// overflow — the v4 total length refuses earlier than the UDP
+    /// field; the response datagram is lost with the counter).
+    pub udp_responses_refused: u64,
+    /// UDP response reads stopped by the per-step cap.
+    pub udp_response_cap_hits: u64,
+}
+
+/// The synchronous payload pipeline (contract decisions 5-8).
+pub struct Pipeline<'a, D: ProxyDialer> {
+    terminator: &'a mut TcpTerminator,
+    udp_registry: &'a mut UdpFlowRegistry,
+    chain: &'a RuleChain,
+    groups: &'a mut GroupSet,
+    health: MemberHealthTable,
+    dialer: D,
+    /// The TCP proxy session cache (contract decision 7): keyed by the
+    /// directed flow key.
+    tcp_sessions: HashMap<TcpSessionKey, D::Tcp>,
+    /// The UDP proxy path cache: keyed by the full-cone flow key.
+    udp_sessions: HashMap<UdpFlowKey, D::Udp>,
+    stats: PipelineStats,
+}
+
+impl<'a, D: ProxyDialer> Pipeline<'a, D> {
+    /// Build the pipeline over the injected session layer, chain,
+    /// group set and dialer.
+    pub fn new(
+        terminator: &'a mut TcpTerminator,
+        udp_registry: &'a mut UdpFlowRegistry,
+        chain: &'a RuleChain,
+        groups: &'a mut GroupSet,
+        dialer: D,
+    ) -> Self {
+        Self {
+            terminator,
+            udp_registry,
+            chain,
+            groups,
+            health: MemberHealthTable::new(),
+            dialer,
+            tcp_sessions: HashMap::new(),
+            udp_sessions: HashMap::new(),
+            stats: PipelineStats::default(),
+        }
+    }
+
+    /// The cumulative diagnostics.
+    #[must_use]
+    pub fn stats(&self) -> &PipelineStats {
+        &self.stats
+    }
+
+    /// The number of cached TCP proxy sessions.
+    #[must_use]
+    pub fn tcp_session_count(&self) -> usize {
+        self.tcp_sessions.len()
+    }
+
+    /// The number of cached UDP proxy paths.
+    #[must_use]
+    pub fn udp_session_count(&self) -> usize {
+        self.udp_sessions.len()
+    }
+
+    /// The routing resolution of one flow (the shared decision core
+    /// of both pumps).
+    fn route(&mut self, now_ns: u64, md: &mut Metadata) -> RouteOutcome {
+        route_target(
+            self.chain,
+            self.groups,
+            &self.health,
+            now_ns / 1_000_000,
+            md,
+        )
+    }
+
+    /// The TCP bridge step (contract decision 5): drain the payload
+    /// shelf, route each flow, forward through the proxy cache and
+    /// write the responses back through the session engine.
+    pub fn pump_tcp(&mut self, now_ns: u64, replies: &mut Vec<Vec<u8>>) {
+        let mut payloads: Vec<(TcpSessionKey, Vec<u8>)> = Vec::new();
+        self.terminator.drain_payloads(now_ns, &mut payloads);
+        // The read's ACK obligations ride the terminator's internal
+        // buffer: flush first so the local-side frames precede the
+        // proxy responses on the wire.
+        FrameDispatch::drain_replies(self.terminator, replies);
+        for (key, payload) in payloads {
+            self.stats.tcp_payloads_routed += 1;
+            let mut md = tcp_frame_meta(&key);
+            match self.route(now_ns, &mut md) {
+                RouteOutcome::Direct => {
+                    // direct-dial — отдельный срез (contract decision 6).
+                    self.stats.tcp_direct_drops += 1;
+                }
+                RouteOutcome::Reject => {
+                    self.stats.tcp_reject_closes += 1;
+                    self.terminator
+                        .registry_mut()
+                        .close_session(&key, now_ns, replies);
+                    self.tcp_sessions.remove(&key);
+                }
+                RouteOutcome::Proxy(name) => {
+                    self.forward_tcp(&key, &payload, name, now_ns, replies);
+                }
+            }
+        }
+    }
+
+    /// Forward one TCP payload through the proxy cache (contract
+    /// decision 7): dial on miss, write, then ONE response read per
+    /// pump step (the pump-grid discipline). EOF/errors close the
+    /// local session and evict the cache entry.
+    fn forward_tcp(
+        &mut self,
+        key: &TcpSessionKey,
+        payload: &[u8],
+        proxy: String,
+        now_ns: u64,
+        replies: &mut Vec<Vec<u8>>,
+    ) {
+        // Dial on cache miss.
+        if !self.tcp_sessions.contains_key(key) {
+            let dst_ip = tcp_addr_to_ip(&key.dst);
+            match self.dialer.dial_tcp(&proxy, dst_ip, key.dst_port) {
+                Ok(session) => {
+                    self.tcp_sessions.insert(*key, session);
+                    self.stats.tcp_sessions_opened += 1;
+                }
+                Err(_) => {
+                    // Fail-closed: the payload drops with the counter;
+                    // the session engine keeps the read obligation.
+                    self.stats.tcp_dial_errors += 1;
+                    return;
+                }
+            }
+        }
+        // Write the payload. The entry exists: the miss path above
+        // inserted it (a dial failure returned already).
+        let session = self
+            .tcp_sessions
+            .get_mut(key)
+            .expect("the dial path inserted the entry");
+        if session.write_payload(payload).is_err() {
+            self.stats.tcp_write_errors += 1;
+            self.close_tcp_session(key, now_ns, replies);
+            return;
+        }
+        // One response read per pump step.
+        let mut buf = vec![0u8; TCP_READ_BUF];
+        let session = self
+            .tcp_sessions
+            .get_mut(key)
+            .expect("the write above proved the entry exists");
+        match session.read_response(&mut buf) {
+            Ok(0) => {
+                // Proxy-side EOF: close the local session (the engine
+                // emits the owed FIN/reset).
+                self.close_tcp_session(key, now_ns, replies);
+            }
+            Ok(n) => {
+                self.terminator
+                    .registry_mut()
+                    .write_to_session(key, &buf[..n], now_ns, replies);
+                self.stats.tcp_responses_written += 1;
+            }
+            Err(_) => {
+                self.stats.tcp_read_errors += 1;
+                self.close_tcp_session(key, now_ns, replies);
+            }
+        }
+    }
+
+    /// Close a TCP proxy session: evict the cache entry and let the
+    /// session engine emit the owed FIN/reset.
+    fn close_tcp_session(&mut self, key: &TcpSessionKey, now_ns: u64, replies: &mut Vec<Vec<u8>>) {
+        self.tcp_sessions.remove(key);
+        self.stats.tcp_sessions_closed += 1;
+        self.terminator
+            .registry_mut()
+            .close_session(key, now_ns, replies);
+    }
+
+    /// The UDP bridge step (contract decision 5): dequeue every flow's
+    /// pending datagrams, route, forward through the UDP path cache
+    /// and build the response frames for the write-back.
+    pub fn pump_udp(&mut self, now_ns: u64, replies: &mut Vec<Vec<u8>>) {
+        // Collect the flow keys first: the dequeue needs the registry
+        // mutably (the borrow discipline).
+        let keys: Vec<UdpFlowKey> = self.udp_registry.flow_keys().cloned().collect();
+        for key in keys {
+            loop {
+                match self.udp_registry.dequeue(&key) {
+                    DequeueOutcome::Datagram(dg) => {
+                        self.forward_udp(dg, now_ns, replies);
+                    }
+                    DequeueOutcome::Eof => {
+                        // The handler side closed the flow: evict the
+                        // proxy path (journal closeAll discipline).
+                        if self.udp_sessions.remove(&key).is_some() {
+                            self.stats.udp_sessions_closed += 1;
+                        }
+                        break;
+                    }
+                    DequeueOutcome::Empty | DequeueOutcome::UnknownFlow => break,
+                }
+            }
+        }
+    }
+
+    /// Forward one UDP datagram through the path cache and pump the
+    /// bounded response reads (contract decision 7 + the per-step cap).
+    fn forward_udp(&mut self, dg: UdpDatagram, now_ns: u64, replies: &mut Vec<Vec<u8>>) {
+        self.stats.udp_datagrams_routed += 1;
+        let flow_key = dg.flow_key();
+        let mut md = udp_frame_meta(&dg);
+        // The outcome owns the routing decision; the proxy arm carries
+        // the whole forward sequence (the name binding stays in scope).
+        match self.route(now_ns, &mut md) {
+            RouteOutcome::Direct => {
+                self.stats.udp_direct_drops += 1;
+            }
+            RouteOutcome::Reject => {
+                self.stats.udp_reject_drops += 1;
+            }
+            RouteOutcome::Proxy(name) => {
+                self.forward_udp_proxy(&flow_key, &dg, name, replies);
+            }
+        }
+    }
+
+    /// The proxy-side UDP sequence: dial on miss, send, then the
+    /// bounded response read.
+    fn forward_udp_proxy(
+        &mut self,
+        flow_key: &UdpFlowKey,
+        dg: &UdpDatagram,
+        proxy: String,
+        replies: &mut Vec<Vec<u8>>,
+    ) {
+        // Dial on cache miss.
+        if !self.udp_sessions.contains_key(flow_key) {
+            let dst_ip = udp_addr_to_ip(&dg.dst);
+            match self.dialer.dial_udp(&proxy, dst_ip, dg.dst_port) {
+                Ok(session) => {
+                    self.udp_sessions.insert(flow_key.clone(), session);
+                    self.stats.udp_sessions_opened += 1;
+                }
+                Err(_) => {
+                    self.stats.udp_dial_errors += 1;
+                    return;
+                }
+            }
+        }
+        // Send the datagram. The entry exists: the miss path above
+        // inserted it (a dial failure returned already).
+        let session = self
+            .udp_sessions
+            .get_mut(flow_key)
+            .expect("the dial path inserted the entry");
+        if session.send_payload(&dg.payload).is_err() {
+            self.stats.udp_send_errors += 1;
+            self.udp_sessions.remove(flow_key);
+            self.stats.udp_sessions_closed += 1;
+            return;
+        }
+        // The bounded response read (the per-step cap keeps the
+        // synchronous step finite; the bound itself is the detection
+        // — no hidden state).
+        let mut buf = vec![0u8; TCP_READ_BUF];
+        let mut reads = 0usize;
+        loop {
+            let session = self
+                .udp_sessions
+                .get_mut(flow_key)
+                .expect("the send above proved the entry exists");
+            match session.recv_response(&mut buf) {
+                Ok(0) => break, // nothing pending right now
+                Ok(n) => {
+                    // The reply frame reverses the datagram addressing
+                    // (aeris-tun udp_reply builder owns the grammar).
+                    match build_udp_reply_frame(dg.dst, dg.src, dg.dst_port, dg.src_port, &buf[..n])
+                    {
+                        Some(frame) => {
+                            replies.push(frame);
+                            self.stats.udp_responses_built += 1;
+                        }
+                        // Refused grammar (the u16 length overflow):
+                        // the response datagram is lost — counted, no
+                        // silent drop (AGENTS §2).
+                        None => self.stats.udp_responses_refused += 1,
+                    }
+                }
+                Err(_) => {
+                    // The path closed: evict the cache entry.
+                    self.udp_sessions.remove(flow_key);
+                    self.stats.udp_sessions_closed += 1;
+                    self.stats.udp_recv_errors += 1;
+                    break;
+                }
+            }
+            reads += 1;
+            if reads >= UDP_RESPONSE_CAP {
+                self.stats.udp_response_cap_hits += 1;
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aeris_routing::{ChainRule, GroupKind, GroupSet, GroupSpec, RuleProviderSet, RuleSource};
+    use aeris_tun::{EnqueueOutcome, IssError, IssSource, TcpTerminationProfile, TimeSource};
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::rc::Rc;
+
+    // ===== Test doubles (D-54 determinism) =====
+
+    /// The deterministic ISS source (the tcp_session test precedent).
+    struct FixedIss(u32);
+
+    impl IssSource for FixedIss {
+        fn next_u32(&mut self) -> Result<u32, IssError> {
+            let value = self.0;
+            self.0 = self.0.wrapping_add(0x9e37_79b9);
+            Ok(value)
+        }
+    }
+
+    /// The deterministic clock.
+    struct FixedClock(u64);
+
+    impl TimeSource for FixedClock {
+        fn now_ns(&mut self) -> u64 {
+            self.0
+        }
+    }
+
+    // ===== Frame builders (test-local grammars) =====
+
+    const LOCAL: [u8; 4] = [198, 51, 100, 1];
+    const REMOTE: [u8; 4] = [203, 0, 113, 2];
+    const PEER_SEQ: u32 = 1000;
+    const ISS: u32 = 1234;
+    const FRAG_ID_SEED: u32 = 0x5100_0000;
+
+    /// RFC 1071 one's complement sum over the 20-byte v4 header.
+    fn ipv4_checksum(header: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        for pair in header.chunks(2) {
+            sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !sum as u16
+    }
+
+    /// A v4 frame carrying the TCP segment (the inbound posture does
+    /// not verify the checksum; computed for grammar completeness).
+    fn v4_tcp_frame(segment: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0x45, 0x00];
+        frame.extend_from_slice(&[0, 0]); // total_len placeholder
+        frame.extend_from_slice(&[0, 1]); // id
+        frame.extend_from_slice(&[0, 0]); // flags/fragment
+        frame.push(64); // TTL
+        frame.push(6); // TCP
+        frame.extend_from_slice(&[0, 0]); // checksum placeholder
+        frame.extend_from_slice(&LOCAL);
+        frame.extend_from_slice(&REMOTE);
+        frame.extend_from_slice(segment);
+        let total = frame.len() as u16;
+        frame[2..4].copy_from_slice(&total.to_be_bytes());
+        let xsum = ipv4_checksum(&frame[..20]);
+        frame[10..12].copy_from_slice(&xsum.to_be_bytes());
+        frame
+    }
+
+    /// A raw TCP segment (the eight arguments mirror the wire grammar
+    /// one-to-one — the tcp_session test-helper precedent).
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_segment(
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        options: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let doff = 20 + options.len();
+        let mut seg = vec![0u8; doff + payload.len()];
+        seg[0..2].copy_from_slice(&src_port.to_be_bytes());
+        seg[2..4].copy_from_slice(&dst_port.to_be_bytes());
+        seg[4..8].copy_from_slice(&seq.to_be_bytes());
+        seg[8..12].copy_from_slice(&ack.to_be_bytes());
+        seg[12] = u8::try_from((doff / 4) << 4).unwrap();
+        seg[13] = flags;
+        seg[14..16].copy_from_slice(&window.to_be_bytes());
+        seg[20..doff].copy_from_slice(options);
+        seg[doff..].copy_from_slice(payload);
+        seg
+    }
+
+    /// The bare SYN frame (with the MSS option).
+    fn syn_frame(src_port: u16) -> Vec<u8> {
+        let mut opts = [0u8; 4];
+        opts[0] = 2; // MSS
+        opts[1] = 4;
+        opts[2..4].copy_from_slice(&1460u16.to_be_bytes());
+        v4_tcp_frame(&tcp_segment(
+            src_port, 80, PEER_SEQ, 0, 0x02, 64240, &opts, b"",
+        ))
+    }
+
+    /// The handshake's final ACK frame.
+    fn final_ack_frame(src_port: u16) -> Vec<u8> {
+        v4_tcp_frame(&tcp_segment(
+            src_port,
+            80,
+            PEER_SEQ + 1,
+            ISS + 1,
+            0x10,
+            64240,
+            &[],
+            b"",
+        ))
+    }
+
+    /// The data frame (PSH|ACK).
+    fn data_frame(src_port: u16, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
+        v4_tcp_frame(&tcp_segment(
+            src_port,
+            80,
+            seq,
+            ack,
+            0x18,
+            64240,
+            &[],
+            payload,
+        ))
+    }
+
+    /// The directed test key (port 4000 -> 80).
+    fn test_key(src_port: u16) -> TcpSessionKey {
+        TcpSessionKey {
+            src: TcpAddr::V4(LOCAL),
+            src_port,
+            dst: TcpAddr::V4(REMOTE),
+            dst_port: 80,
+        }
+    }
+
+    // ===== Harness fixtures =====
+
+    /// Feed the terminator the full handshake plus one data frame.
+    fn feed_handshake_and_data(terminator: &mut TcpTerminator, payload: &[u8]) {
+        FrameDispatch::on_tcp(terminator, &syn_frame(4000));
+        FrameDispatch::on_tcp(terminator, &final_ack_frame(4000));
+        FrameDispatch::on_tcp(
+            terminator,
+            &data_frame(4000, PEER_SEQ + 1, ISS + 1, payload),
+        );
+    }
+
+    /// Feed the terminator the bare handshake (SYN + final ACK): the
+    /// session lands in the registry, the payload shelf stays empty
+    /// (the white-box forward test drives the payload explicitly).
+    fn feed_handshake(terminator: &mut TcpTerminator) {
+        FrameDispatch::on_tcp(terminator, &syn_frame(4000));
+        FrameDispatch::on_tcp(terminator, &final_ack_frame(4000));
+    }
+
+    /// A chain matching the test remote with the given target.
+    fn chain_with(target: &str) -> RuleChain {
+        RuleChain::compile(
+            &[ChainRule::new(
+                format!("IP-CIDR,203.0.113.0/24,{target}"),
+                RuleSource::Provider,
+            )],
+            &BTreeMap::new(),
+            &RuleProviderSet::new(),
+        )
+        .expect("chain compiles")
+    }
+
+    /// An empty chain (nothing can match).
+    fn empty_chain() -> RuleChain {
+        RuleChain::compile(&[], &BTreeMap::new(), &RuleProviderSet::new())
+            .expect("empty chain compiles")
+    }
+
+    /// A select group with two members (no pin -> the first member).
+    fn groups_with_select() -> GroupSet {
+        GroupSet::compile(&[GroupSpec::new(
+            "proxy-group",
+            GroupKind::Select,
+            vec!["member-a".to_owned(), "member-b".to_owned()],
+        )])
+        .expect("groups compile")
+    }
+
+    // ===== Fake dialer =====
+
+    /// A scripted TCP session profile.
+    #[derive(Default)]
+    struct TcpScript {
+        fail_write: bool,
+        fail_read: bool,
+        /// Responses served per read (empty -> EOF on the first read).
+        responses: Vec<Vec<u8>>,
+    }
+
+    /// A scripted UDP path profile.
+    #[derive(Default)]
+    struct UdpScript {
+        fail_send: bool,
+        fail_recv: bool,
+        /// Greedy mode: every read returns one byte forever (the cap
+        /// test).
+        greedy: bool,
+        responses: Vec<Vec<u8>>,
+    }
+
+    /// The shared observation log (the sessions push into it; the test
+    /// reads it after the pump — the pipeline owns the sessions).
+    #[derive(Default)]
+    struct FakeState {
+        fail_tcp_dial: bool,
+        fail_udp_dial: bool,
+        tcp_scripts: VecDeque<TcpScript>,
+        udp_scripts: VecDeque<UdpScript>,
+        tcp_dials: Vec<(String, IpAddr, u16)>,
+        udp_dials: Vec<(String, IpAddr, u16)>,
+        tcp_writes: Vec<Vec<u8>>,
+        udp_sends: Vec<Vec<u8>>,
+    }
+
+    struct FakeDialer {
+        state: Rc<RefCell<FakeState>>,
+    }
+
+    impl FakeDialer {
+        fn new(state: Rc<RefCell<FakeState>>) -> Self {
+            Self { state }
+        }
+    }
+
+    impl ProxyDialer for FakeDialer {
+        type Tcp = FakeTcpSession;
+        type Udp = FakeUdpSession;
+
+        fn dial_tcp(
+            &mut self,
+            proxy: &str,
+            dst_ip: IpAddr,
+            dst_port: u16,
+        ) -> io::Result<FakeTcpSession> {
+            let mut state = self.state.borrow_mut();
+            state.tcp_dials.push((proxy.to_owned(), dst_ip, dst_port));
+            if state.fail_tcp_dial {
+                return Err(io::Error::other("dial refused"));
+            }
+            let script = state.tcp_scripts.pop_front().unwrap_or_default();
+            Ok(FakeTcpSession {
+                state: Rc::clone(&self.state),
+                responses: VecDeque::from(script.responses),
+                fail_write: script.fail_write,
+                fail_read: script.fail_read,
+            })
+        }
+
+        fn dial_udp(
+            &mut self,
+            proxy: &str,
+            dst_ip: IpAddr,
+            dst_port: u16,
+        ) -> io::Result<FakeUdpSession> {
+            let mut state = self.state.borrow_mut();
+            state.udp_dials.push((proxy.to_owned(), dst_ip, dst_port));
+            if state.fail_udp_dial {
+                return Err(io::Error::other("dial refused"));
+            }
+            let script = state.udp_scripts.pop_front().unwrap_or_default();
+            Ok(FakeUdpSession {
+                state: Rc::clone(&self.state),
+                responses: VecDeque::from(script.responses),
+                fail_send: script.fail_send,
+                fail_recv: script.fail_recv,
+                greedy: script.greedy,
+            })
+        }
+    }
+
+    struct FakeTcpSession {
+        state: Rc<RefCell<FakeState>>,
+        responses: VecDeque<Vec<u8>>,
+        fail_write: bool,
+        fail_read: bool,
+    }
+
+    impl TcpProxySession for FakeTcpSession {
+        fn write_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+            if self.fail_write {
+                return Err(io::Error::other("write refused"));
+            }
+            self.state.borrow_mut().tcp_writes.push(buf.to_vec());
+            Ok(())
+        }
+
+        fn read_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.fail_read {
+                return Err(io::Error::other("read refused"));
+            }
+            match self.responses.pop_front() {
+                Some(response) => {
+                    let n = response.len().min(buf.len());
+                    buf[..n].copy_from_slice(&response[..n]);
+                    Ok(n)
+                }
+                // Exhausted script: the proxy-side EOF.
+                None => Ok(0),
+            }
+        }
+    }
+
+    struct FakeUdpSession {
+        state: Rc<RefCell<FakeState>>,
+        responses: VecDeque<Vec<u8>>,
+        fail_send: bool,
+        fail_recv: bool,
+        greedy: bool,
+    }
+
+    impl UdpProxySession for FakeUdpSession {
+        fn send_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+            if self.fail_send {
+                return Err(io::Error::other("send refused"));
+            }
+            self.state.borrow_mut().udp_sends.push(buf.to_vec());
+            Ok(())
+        }
+
+        fn recv_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.fail_recv {
+                return Err(io::Error::other("recv refused"));
+            }
+            if self.greedy {
+                buf[0] = 0x5A;
+                return Ok(1);
+            }
+            match self.responses.pop_front() {
+                Some(response) => {
+                    let n = response.len().min(buf.len());
+                    buf[..n].copy_from_slice(&response[..n]);
+                    Ok(n)
+                }
+                // Exhausted script: nothing pending right now.
+                None => Ok(0),
+            }
+        }
+    }
+
+    /// The fixture bundle: everything a pipeline test owns (the test
+    /// builds the pipeline over DISJOINT field borrows — the struct
+    /// keeps the ownership straight).
+    struct Harness {
+        state: Rc<RefCell<FakeState>>,
+        terminator: TcpTerminator,
+        registry: UdpFlowRegistry,
+        chain: RuleChain,
+        groups: GroupSet,
+    }
+
+    impl Harness {
+        fn new(target: &str) -> Self {
+            Self {
+                state: Rc::new(RefCell::new(FakeState::default())),
+                terminator: TcpTerminator::new(
+                    FixedIss(ISS),
+                    TcpTerminationProfile::default(),
+                    FixedClock(0),
+                    FixedIss(FRAG_ID_SEED),
+                ),
+                registry: UdpFlowRegistry::new(),
+                chain: chain_with(target),
+                groups: groups_with_select(),
+            }
+        }
+    }
+
+    // ===== Metadata builders =====
+
+    #[test]
+    fn tcp_frame_meta_maps_the_v4_quadruple() {
+        let md = tcp_frame_meta(&test_key(4000));
+        assert_eq!(md.network(), Some(Network::Tcp));
+        assert_eq!(md.src_ip(), Some(IpAddr::V4(Ipv4Addr::from(LOCAL))));
+        assert_eq!(md.dst_ip(), Some(IpAddr::V4(Ipv4Addr::from(REMOTE))));
+        assert_eq!(md.dst_port(), Some(80));
+    }
+
+    #[test]
+    fn tcp_frame_meta_maps_v6_addresses() {
+        let key = TcpSessionKey {
+            src: TcpAddr::V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            src_port: 4000,
+            dst: TcpAddr::V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+            dst_port: 443,
+        };
+        let md = tcp_frame_meta(&key);
+        assert_eq!(md.network(), Some(Network::Tcp));
+        assert_eq!(md.dst_port(), Some(443));
+        assert!(matches!(md.src_ip(), Some(IpAddr::V6(_))));
+        assert!(matches!(md.dst_ip(), Some(IpAddr::V6(_))));
+    }
+
+    #[test]
+    fn udp_frame_meta_maps_the_v4_datagram() {
+        let dg = UdpDatagram {
+            src: UdpAddr::V4(LOCAL),
+            src_port: 4000,
+            dst: UdpAddr::V4(REMOTE),
+            dst_port: 53,
+            payload: vec![0u8; 4],
+        };
+        let md = udp_frame_meta(&dg);
+        assert_eq!(md.network(), Some(Network::Udp));
+        assert_eq!(md.src_ip(), Some(IpAddr::V4(Ipv4Addr::from(LOCAL))));
+        assert_eq!(md.dst_ip(), Some(IpAddr::V4(Ipv4Addr::from(REMOTE))));
+        assert_eq!(md.dst_port(), Some(53));
+    }
+
+    #[test]
+    fn udp_frame_meta_maps_v6_addresses() {
+        let dg = UdpDatagram {
+            src: UdpAddr::V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            src_port: 4000,
+            dst: UdpAddr::V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+            dst_port: 5353,
+            payload: vec![0u8; 4],
+        };
+        let md = udp_frame_meta(&dg);
+        assert_eq!(md.network(), Some(Network::Udp));
+        assert!(matches!(md.src_ip(), Some(IpAddr::V6(_))));
+        assert!(matches!(md.dst_ip(), Some(IpAddr::V6(_))));
+        assert_eq!(md.dst_port(), Some(5353));
+    }
+
+    // ===== route_target =====
+
+    #[test]
+    fn route_target_no_match_drops_direct() {
+        let mut groups = groups_with_select();
+        let health = MemberHealthTable::new();
+        let mut md = tcp_frame_meta(&test_key(4000));
+        let outcome = route_target(&empty_chain(), &mut groups, &health, 0, &mut md);
+        assert_eq!(outcome, RouteOutcome::Direct);
+    }
+
+    #[test]
+    fn route_target_maps_the_builtin_spellings() {
+        let health = MemberHealthTable::new();
+        for (target, expected) in [
+            ("DIRECT", RouteOutcome::Direct),
+            ("REJECT", RouteOutcome::Reject),
+            ("REJECT-DROP", RouteOutcome::Reject),
+        ] {
+            let mut groups = groups_with_select();
+            let chain = chain_with(target);
+            let mut md = tcp_frame_meta(&test_key(4000));
+            let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
+            assert_eq!(outcome, expected, "{target}");
+        }
+    }
+
+    #[test]
+    fn route_target_plain_proxy_name_passes_through() {
+        let mut groups = groups_with_select();
+        let health = MemberHealthTable::new();
+        let chain = chain_with("solo-proxy");
+        let mut md = tcp_frame_meta(&test_key(4000));
+        let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
+        assert_eq!(outcome, RouteOutcome::Proxy("solo-proxy".to_owned()));
+    }
+
+    #[test]
+    fn route_target_expands_the_select_group() {
+        let mut groups = groups_with_select();
+        let health = MemberHealthTable::new();
+        let chain = chain_with("proxy-group");
+        let mut md = tcp_frame_meta(&test_key(4000));
+        let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
+        // Select without a pin: the first member (reference parity).
+        assert_eq!(outcome, RouteOutcome::Proxy("member-a".to_owned()));
+    }
+
+    // ===== pump_tcp =====
+
+    #[test]
+    fn pump_tcp_forwards_payload_and_writes_response() {
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().tcp_scripts.push_back(TcpScript {
+            responses: vec![b"world".to_vec()],
+            ..Default::default()
+        });
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(10, &mut replies);
+
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_payloads_routed, 1);
+        assert_eq!(stats.tcp_sessions_opened, 1);
+        assert_eq!(stats.tcp_responses_written, 1);
+        assert_eq!(stats.tcp_direct_drops, 0);
+        assert_eq!(pipeline.tcp_session_count(), 1);
+        // The dial carried the routed target and the flow destination.
+        let dials = harness.state.borrow().tcp_dials.clone();
+        assert_eq!(
+            dials,
+            vec![(
+                "testproxy".to_owned(),
+                IpAddr::V4(Ipv4Addr::from(REMOTE)),
+                80
+            )]
+        );
+        // The payload reached the proxy session.
+        assert_eq!(harness.state.borrow().tcp_writes, vec![b"hello".to_vec()]);
+        // The wire owed the SYN-ACK plus the response segment.
+        assert!(replies.len() >= 2, "replies: {replies:?}");
+        // The last reply carries the response payload behind the
+        // fixed headers (v4 20 + TCP 20).
+        let last = replies.last().expect("last reply");
+        assert!(last.len() > 40);
+        assert_eq!(&last[40..45], b"world");
+    }
+
+    #[test]
+    fn pump_tcp_direct_drops_with_counter() {
+        let mut harness = Harness::new("DIRECT");
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_payloads_routed, 1);
+        assert_eq!(stats.tcp_direct_drops, 1);
+        assert_eq!(stats.tcp_sessions_opened, 0);
+        assert!(harness.state.borrow().tcp_dials.is_empty());
+        assert_eq!(pipeline.tcp_session_count(), 0);
+    }
+
+    #[test]
+    fn pump_tcp_reject_closes_session() {
+        let mut harness = Harness::new("REJECT");
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_reject_closes, 1);
+        assert_eq!(stats.tcp_sessions_opened, 0);
+        assert!(harness.state.borrow().tcp_dials.is_empty());
+        // The close emits the owed FIN/reset on top of the SYN-ACK.
+        assert!(replies.len() >= 2, "replies: {replies:?}");
+    }
+
+    #[test]
+    fn pump_tcp_dial_failure_drops_payload() {
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().fail_tcp_dial = true;
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_dial_errors, 1);
+        assert_eq!(stats.tcp_sessions_opened, 0);
+        assert_eq!(pipeline.tcp_session_count(), 0);
+        // The payload dropped: no response written.
+        assert_eq!(stats.tcp_responses_written, 0);
+    }
+
+    #[test]
+    fn pump_tcp_write_error_closes_and_evicts() {
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().tcp_scripts.push_back(TcpScript {
+            fail_write: true,
+            ..Default::default()
+        });
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_write_errors, 1);
+        assert_eq!(stats.tcp_sessions_closed, 1);
+        assert_eq!(pipeline.tcp_session_count(), 0);
+    }
+
+    #[test]
+    fn pump_tcp_read_error_closes_and_evicts() {
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().tcp_scripts.push_back(TcpScript {
+            fail_read: true,
+            ..Default::default()
+        });
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_read_errors, 1);
+        assert_eq!(stats.tcp_sessions_closed, 1);
+        assert_eq!(pipeline.tcp_session_count(), 0);
+    }
+
+    #[test]
+    fn pump_tcp_proxy_eof_closes_and_evicts() {
+        // The empty script: the first read hits the EOF.
+        let mut harness = Harness::new("testproxy");
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_sessions_opened, 1);
+        assert_eq!(stats.tcp_responses_written, 0);
+        assert_eq!(stats.tcp_sessions_closed, 1);
+        assert_eq!(pipeline.tcp_session_count(), 0);
+    }
+
+    #[test]
+    fn pump_tcp_merges_contiguous_frames_into_one_forward() {
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().tcp_scripts.push_back(TcpScript {
+            responses: vec![b"w1".to_vec()],
+            ..Default::default()
+        });
+        // Two CONTIGUOUS data frames on the SAME flow (the second seq
+        // follows the first payload). The receive edge coalesces them
+        // into ONE read (the reference `ReadMultiBuffer` parity), so
+        // one pump step forwards the merged stream once.
+        FrameDispatch::on_tcp(&mut harness.terminator, &syn_frame(4000));
+        FrameDispatch::on_tcp(&mut harness.terminator, &final_ack_frame(4000));
+        FrameDispatch::on_tcp(
+            &mut harness.terminator,
+            &data_frame(4000, PEER_SEQ + 1, ISS + 1, b"hello"),
+        );
+        FrameDispatch::on_tcp(
+            &mut harness.terminator,
+            &data_frame(4000, PEER_SEQ + 6, ISS + 1, b"again"),
+        );
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(10, &mut replies);
+        let stats = *pipeline.stats();
+        // ONE merged payload, ONE dial, ONE write of the merged bytes.
+        assert_eq!(stats.tcp_payloads_routed, 1);
+        assert_eq!(stats.tcp_sessions_opened, 1);
+        assert_eq!(
+            harness.state.borrow().tcp_writes,
+            vec![b"helloagain".to_vec()]
+        );
+        assert_eq!(stats.tcp_responses_written, 1);
+        assert_eq!(pipeline.tcp_session_count(), 1);
+    }
+
+    #[test]
+    fn forward_tcp_reuses_the_cached_session_across_calls() {
+        // Decision 7's dial-once discipline, driven directly (the pump
+        // coalesces contiguous frames into a single read, so the
+        // cross-step reuse is exercised at the forward layer here and
+        // end-to-end in the d4 integration run).
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().tcp_scripts.push_back(TcpScript {
+            responses: vec![b"w1".to_vec(), b"w2".to_vec()],
+            ..Default::default()
+        });
+        // Establish the session in the registry (handshake only; the
+        // shelf stays empty - the forwards below pass the payload).
+        feed_handshake(&mut harness.terminator);
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let key = test_key(4000);
+        let mut replies = Vec::new();
+        // First forward: dial on the cache miss, write, read.
+        pipeline.forward_tcp(&key, b"hello", "testproxy".to_owned(), 10, &mut replies);
+        assert_eq!(pipeline.tcp_session_count(), 1);
+        // Second forward: the cache hit reuses the session.
+        pipeline.forward_tcp(&key, b"again", "testproxy".to_owned(), 10, &mut replies);
+        // ONE dial, TWO writes (the cache discipline).
+        assert_eq!(harness.state.borrow().tcp_dials.len(), 1);
+        assert_eq!(harness.state.borrow().tcp_writes.len(), 2);
+        assert_eq!(harness.state.borrow().tcp_writes[0], b"hello");
+        assert_eq!(harness.state.borrow().tcp_writes[1], b"again");
+        assert_eq!(pipeline.tcp_session_count(), 1);
+    }
+
+    #[test]
+    fn pump_tcp_different_flows_get_separate_sessions() {
+        let mut harness = Harness::new("testproxy");
+        // Two flows: port 4000 and port 4001 (empty scripts: EOF after
+        // the first read — the test counts the dials, not responses).
+        FrameDispatch::on_tcp(&mut harness.terminator, &syn_frame(4000));
+        FrameDispatch::on_tcp(&mut harness.terminator, &final_ack_frame(4000));
+        FrameDispatch::on_tcp(
+            &mut harness.terminator,
+            &data_frame(4000, PEER_SEQ + 1, ISS + 1, b"a"),
+        );
+        FrameDispatch::on_tcp(&mut harness.terminator, &syn_frame(4001));
+        FrameDispatch::on_tcp(&mut harness.terminator, &final_ack_frame(4001));
+        FrameDispatch::on_tcp(
+            &mut harness.terminator,
+            &data_frame(4001, PEER_SEQ + 1, ISS + 1, b"b"),
+        );
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_payloads_routed, 2);
+        assert_eq!(stats.tcp_sessions_opened, 2);
+        assert_eq!(pipeline.tcp_session_count(), 0, "both hit the EOF");
+    }
+
+    // ===== pump_udp =====
+
+    fn test_datagram(port: u16, payload: &[u8]) -> UdpDatagram {
+        UdpDatagram {
+            src: UdpAddr::V4(LOCAL),
+            src_port: port,
+            dst: UdpAddr::V4(REMOTE),
+            dst_port: 53,
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn pump_udp_forwards_and_builds_the_reply_frame() {
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().udp_scripts.push_back(UdpScript {
+            responses: vec![b"answer".to_vec()],
+            ..Default::default()
+        });
+        assert_eq!(
+            harness.registry.enqueue(test_datagram(4000, b"query")),
+            EnqueueOutcome::Queued
+        );
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_udp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_datagrams_routed, 1);
+        assert_eq!(stats.udp_sessions_opened, 1);
+        assert_eq!(stats.udp_responses_built, 1);
+        // The send carried the payload; the dial the routed target.
+        assert_eq!(harness.state.borrow().udp_sends, vec![b"query".to_vec()]);
+        let dials = harness.state.borrow().udp_dials.clone();
+        assert_eq!(
+            dials,
+            vec![(
+                "testproxy".to_owned(),
+                IpAddr::V4(Ipv4Addr::from(REMOTE)),
+                53
+            )]
+        );
+        // The reply frame reverses the addressing (the builder owns
+        // the grammar; the test checks the wire bytes).
+        assert_eq!(replies.len(), 1);
+        let frame = &replies[0];
+        assert_eq!(frame[0] >> 4, 4);
+        assert_eq!(frame[9], 17, "UDP protocol");
+        assert_eq!(&frame[12..16], &REMOTE, "reply source");
+        assert_eq!(&frame[16..20], &LOCAL, "reply destination");
+        assert_eq!(u16::from_be_bytes([frame[20], frame[21]]), 53);
+        assert_eq!(u16::from_be_bytes([frame[22], frame[23]]), 4000);
+        assert_eq!(&frame[28..], b"answer");
+        assert_eq!(pipeline.udp_session_count(), 1);
+    }
+
+    #[test]
+    fn pump_udp_direct_and_reject_drop_with_counters() {
+        {
+            let mut harness = Harness::new("DIRECT");
+            harness.registry.enqueue(test_datagram(4000, b"q"));
+            let mut pipeline = Pipeline::new(
+                &mut harness.terminator,
+                &mut harness.registry,
+                &harness.chain,
+                &mut harness.groups,
+                FakeDialer::new(Rc::clone(&harness.state)),
+            );
+            let mut replies = Vec::new();
+            pipeline.pump_udp(10, &mut replies);
+            assert_eq!(pipeline.stats().udp_direct_drops, 1);
+            assert!(harness.state.borrow().udp_dials.is_empty());
+        }
+        {
+            let mut harness = Harness::new("REJECT");
+            harness.registry.enqueue(test_datagram(4000, b"q"));
+            let mut pipeline = Pipeline::new(
+                &mut harness.terminator,
+                &mut harness.registry,
+                &harness.chain,
+                &mut harness.groups,
+                FakeDialer::new(Rc::clone(&harness.state)),
+            );
+            let mut replies = Vec::new();
+            pipeline.pump_udp(10, &mut replies);
+            assert_eq!(pipeline.stats().udp_reject_drops, 1);
+            assert!(harness.state.borrow().udp_dials.is_empty());
+        }
+    }
+
+    #[test]
+    fn pump_udp_dial_failure_drops_datagram() {
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().fail_udp_dial = true;
+        harness.registry.enqueue(test_datagram(4000, b"q"));
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_udp(10, &mut replies);
+        assert_eq!(pipeline.stats().udp_dial_errors, 1);
+        assert_eq!(pipeline.udp_session_count(), 0);
+        assert!(replies.is_empty());
+    }
+
+    #[test]
+    fn pump_udp_send_error_evicts_path() {
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().udp_scripts.push_back(UdpScript {
+            fail_send: true,
+            ..Default::default()
+        });
+        harness.registry.enqueue(test_datagram(4000, b"q"));
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_udp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_send_errors, 1);
+        assert_eq!(stats.udp_sessions_closed, 1);
+        assert_eq!(pipeline.udp_session_count(), 0);
+    }
+
+    #[test]
+    fn pump_udp_recv_error_evicts_path() {
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().udp_scripts.push_back(UdpScript {
+            fail_recv: true,
+            ..Default::default()
+        });
+        harness.registry.enqueue(test_datagram(4000, b"q"));
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_udp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_send_errors, 0, "the send succeeded");
+        assert_eq!(stats.udp_recv_errors, 1);
+        assert_eq!(stats.udp_sessions_closed, 1);
+        assert_eq!(pipeline.udp_session_count(), 0);
+    }
+
+    #[test]
+    fn pump_udp_response_cap_stops_the_reads() {
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().udp_scripts.push_back(UdpScript {
+            greedy: true,
+            ..Default::default()
+        });
+        harness.registry.enqueue(test_datagram(4000, b"q"));
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_udp(10, &mut replies);
+        let stats = *pipeline.stats();
+        // The cap bound: exactly UDP_RESPONSE_CAP one-byte responses.
+        assert_eq!(stats.udp_responses_built, UDP_RESPONSE_CAP as u64);
+        assert_eq!(stats.udp_response_cap_hits, 1);
+        assert_eq!(replies.len(), UDP_RESPONSE_CAP);
+    }
+
+    #[test]
+    fn pump_udp_refused_reply_grammar_counts() {
+        // A response filling the whole read buffer overflows the v4
+        // total length (20 + 8 + 65536 > 65535): the builder refuses.
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().udp_scripts.push_back(UdpScript {
+            responses: vec![vec![0xAB; TCP_READ_BUF]],
+            ..Default::default()
+        });
+        harness.registry.enqueue(test_datagram(4000, b"q"));
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_udp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_responses_refused, 1);
+        assert_eq!(stats.udp_responses_built, 0);
+        assert!(replies.is_empty());
+    }
+
+    #[test]
+    fn pump_udp_flow_eof_evicts_the_path() {
+        let mut harness = Harness::new("testproxy");
+        harness.registry.enqueue(test_datagram(4000, b"q"));
+        // The handler closes the flow BEFORE the consumer observes it:
+        // the drain-first discipline delivers the datagram, then the
+        // EOF evicts the cached path (one pump step covers both).
+        let key = UdpFlowKey {
+            src: UdpAddr::V4(LOCAL),
+            src_port: 4000,
+        };
+        harness.registry.close(&key);
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_udp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_datagrams_routed, 1);
+        assert_eq!(stats.udp_sessions_opened, 1);
+        assert_eq!(stats.udp_sessions_closed, 1);
+        assert_eq!(pipeline.udp_session_count(), 0);
+    }
+
+    #[test]
+    fn pump_udp_two_datagrams_one_dial() {
+        let mut harness = Harness::new("testproxy");
+        harness.registry.enqueue(test_datagram(4000, b"q1"));
+        harness.registry.enqueue(test_datagram(4000, b"q2"));
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_udp(10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_datagrams_routed, 2);
+        // ONE dial, TWO sends (the full-cone flow key).
+        assert_eq!(stats.udp_sessions_opened, 1);
+        assert_eq!(harness.state.borrow().udp_dials.len(), 1);
+        assert_eq!(harness.state.borrow().udp_sends.len(), 2);
+    }
+
+    #[test]
+    fn pump_udp_eof_without_cached_path_is_inert() {
+        // The false branch of the EOF eviction: a flow whose datagram
+        // all dropped (Direct) leaves NO cached path, so the EOF after
+        // the drain removes nothing and bumps no counter.
+        let mut harness = Harness::new("DIRECT");
+        harness.registry.enqueue(test_datagram(4000, b"q"));
+        let key = UdpFlowKey {
+            src: UdpAddr::V4(LOCAL),
+            src_port: 4000,
+        };
+        harness.registry.close(&key);
+        let mut pipeline = Pipeline::new(
+            &mut harness.terminator,
+            &mut harness.registry,
+            &harness.chain,
+            &mut harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_udp(10, &mut replies);
+        let stats = *pipeline.stats();
+        // The datagram dropped (Direct); the EOF found no cached path.
+        assert_eq!(stats.udp_direct_drops, 1);
+        assert_eq!(stats.udp_sessions_closed, 0);
+        assert_eq!(pipeline.udp_session_count(), 0);
+    }
+}

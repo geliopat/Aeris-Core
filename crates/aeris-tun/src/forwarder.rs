@@ -54,6 +54,7 @@ use aeris_rips::udp::{self as udp_grammar, UdpHeader};
 use crate::config::{Ipv4Cidr, Ipv6Cidr, TunWiring};
 use crate::device::TunDevice;
 use crate::error::TunError;
+use crate::frag_write::{FragmentFamily, fragment_frames};
 use crate::udp_flow::{EnqueueOutcome, UdpAddr, UdpDatagram, UdpFlowRegistry};
 
 /// Minimum forwardable frame length: the IPv4 header minimum (the
@@ -436,6 +437,10 @@ pub struct ForwardStats {
     /// Dispatch reply write-back drops (ring full / device error /
     /// oversized frame; C.7d1 contract decision 6).
     pub reply_write_drops: u64,
+    /// Replies that left through the fragment writer (C.7d3: the
+    /// reply exceeded the device MTU — counted per reply, success or
+    /// drop alike; the atomic path never touches it).
+    pub replies_fragmented: u64,
 }
 
 /// Outcome of one pump step (contract decision 2).
@@ -483,6 +488,10 @@ pub struct Forwarder<D: TunDevice> {
     /// Fragment reassembly table (C.7d2; the rips defaults — the
     /// injectable configuration lands with d3 if the wiring needs it).
     fragments: Fragmentation,
+    /// Identification sequence for the outgoing fragment writer
+    /// (C.7d3; starts at 1, wraps — the collision posture stays
+    /// probabilistic, the frag_write module docs).
+    fragment_ids: u32,
     stats: ForwardStats,
 }
 
@@ -498,6 +507,7 @@ impl<D: TunDevice> Forwarder<D> {
             wiring,
             registry: UdpFlowRegistry::new(),
             fragments: Fragmentation::with_defaults(),
+            fragment_ids: 1,
             stats: ForwardStats::default(),
         }
     }
@@ -561,24 +571,95 @@ impl<D: TunDevice> Forwarder<D> {
         let outcome = self.process_frame(&frame, dispatch, now_ms, false);
         // The dispatch-side replies ride the write-back (C.7d1
         // contract decision 6): the device stays in the forwarder's
-        // ownership, the allocations stay explicit.
+        // ownership, the allocations stay explicit. C.7d3: an
+        // oversized reply leaves through the fragment writer
+        // (contract decision 9) instead of failing the write.
         let mut replies = Vec::new();
         dispatch.drain_replies(&mut replies);
         for reply in replies {
-            match self.device.write_frame(&reply) {
+            self.write_back_reply(&reply);
+        }
+        Ok(Some(outcome))
+    }
+
+    /// Write one dispatch reply back to the device (C.7d3).
+    ///
+    /// A reply that fits the MTU writes as-is (the C.7d1 path). An
+    /// oversized reply leaves as a sequence of IP fragments: the
+    /// family comes from the version nibble, the fixed-header template
+    /// rides the leading bytes (the reply producers build fixed headers
+    /// only — a v4 reply carrying options refuses), the identification
+    /// draws from the forwarder sequence. The reply counts as written
+    /// when every fragment landed; ANY failure drops the whole reply
+    /// once — a partial write already on the ring cannot be undone (the
+    /// receiver discards the incomplete datagram on timeout). The step
+    /// never propagates device write errors (the reference loop keeps
+    /// running — the reflection parity).
+    fn write_back_reply(&mut self, reply: &[u8]) {
+        let mtu = self.device.mtu() as usize;
+        if reply.len() <= mtu {
+            match self.device.write_frame(reply) {
                 Ok(crate::device::FrameWrite::Written) => {
                     self.stats.replies_written += 1;
                 }
                 Ok(crate::device::FrameWrite::DroppedRingFull) | Err(_) => {
-                    // Ring full or device error (closed/inactive/
-                    // oversized): counted as a drop, the step never
-                    // propagates device write errors (the reference
-                    // loop keeps running - the reflection parity).
+                    // Ring full or device error (closed/inactive):
+                    // counted as a drop, the step keeps running.
                     self.stats.reply_write_drops += 1;
                 }
             }
+            return;
         }
-        Ok(Some(outcome))
+        // C.7d3: oversized reply — the fragment writer takes over.
+        self.stats.replies_fragmented += 1;
+        let family = match reply.first().map(|byte| byte >> 4) {
+            Some(4) => FragmentFamily::V4,
+            Some(6) => FragmentFamily::V6,
+            // Not an IP frame at all: refuse (fail-closed).
+            _ => {
+                self.stats.reply_write_drops += 1;
+                return;
+            }
+        };
+        // The v4 template is the fixed header only: an options word
+        // would be cut by the 20-byte template (the producers never
+        // emit options — parity posture).
+        if family == FragmentFamily::V4 && reply.first().is_some_and(|byte| byte & 0x0f != 5) {
+            self.stats.reply_write_drops += 1;
+            return;
+        }
+        let template_len = match family {
+            FragmentFamily::V4 => 20,
+            FragmentFamily::V6 => 40,
+        };
+        let Some((template, payload)) = reply.split_at_checked(template_len) else {
+            // Shorter than the fixed template: refuse.
+            self.stats.reply_write_drops += 1;
+            return;
+        };
+        let id = self.fragment_ids;
+        self.fragment_ids = self.fragment_ids.wrapping_add(1);
+        let Some(frames) = fragment_frames(family, template, payload, self.device.mtu(), id) else {
+            // Not fragmentable (the MTU leaves no fragment room):
+            // counted as a drop.
+            self.stats.reply_write_drops += 1;
+            return;
+        };
+        let mut written = true;
+        for frame in frames {
+            match self.device.write_frame(&frame) {
+                Ok(crate::device::FrameWrite::Written) => {}
+                Ok(crate::device::FrameWrite::DroppedRingFull) | Err(_) => {
+                    written = false;
+                    break;
+                }
+            }
+        }
+        if written {
+            self.stats.replies_written += 1;
+        } else {
+            self.stats.reply_write_drops += 1;
+        }
     }
 
     /// Frame processing pipeline. `synthetic` marks a rebuilt frame
@@ -2122,6 +2203,8 @@ mod tests {
         assert_eq!(outcome, StepOutcome::TcpDispatched);
         assert_eq!(forwarder.stats().replies_written, 1);
         assert_eq!(forwarder.stats().reply_write_drops, 0);
+        // The reply fit the MTU: the atomic path, no fragmentation.
+        assert_eq!(forwarder.stats().replies_fragmented, 0);
         // The reply rode the device write path.
         assert_eq!(forwarder.device().tx_log().len(), 1);
         // The drain emptied the owed buffer (the terminator parity:
@@ -2164,9 +2247,10 @@ mod tests {
         assert_eq!(forwarder.stats().reply_write_drops, 1);
         assert!(forwarder.device().tx_log().is_empty());
 
-        // (b) Write error (reply over MTU): counted as a drop; the
-        // step never propagates device write errors (the reference
-        // loop keeps running - the reflection parity).
+        // (b) C.7d3 behaviour change: the oversized reply no longer
+        // fails the write — it leaves through the fragment writer.
+        // MTU 68: the 80-byte reply becomes 48+12-byte fragments
+        // (the room rounds down to a multiple of 8), both land.
         let mut device = FakeTunDevice::new("aeris1", 68);
         device.start_session().unwrap();
         device.push_rx_frame(v4_frame(
@@ -2187,7 +2271,264 @@ mod tests {
         };
         let outcome = forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap();
         assert_eq!(outcome, StepOutcome::TcpDispatched);
+        assert_eq!(forwarder.stats().reply_write_drops, 0);
+        assert_eq!(forwarder.stats().replies_written, 1);
+        assert_eq!(forwarder.stats().replies_fragmented, 1);
+        assert_eq!(forwarder.device().tx_log().len(), 2);
+    }
+
+    // ===== C.7d3: fragment-capable reply write-back =====
+
+    #[test]
+    fn pump_step_fragmentes_oversized_v4_reply() {
+        // MTU 1500: a 2020-byte reply leaves as 1480 + 520 fragments
+        // (the fragment room rounds down to a multiple of 8). The
+        // fragmentation path is protocol-agnostic — the oversized
+        // UDP reply is the practical case, the grammar bytes here are
+        // inert for the writer.
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_frame(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"syn",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = ReplyingDispatch {
+            owed: vec![v4_frame(
+                PROTO_TCP,
+                [203, 0, 113, 2],
+                [198, 51, 100, 1],
+                &[7u8; 2000],
+            )],
+        };
+        forwarder.pump_step(&mut dispatch, 0).unwrap();
+        let stats = forwarder.stats();
+        assert_eq!(stats.replies_written, 1);
+        assert_eq!(stats.replies_fragmented, 1);
+        assert_eq!(stats.reply_write_drops, 0);
+        let tx = forwarder.device().tx_log();
+        assert_eq!(tx.len(), 2);
+        // First fragment: MF set, offset 0, identification from the
+        // forwarder sequence (starts at 1); the writer recomputes the
+        // header checksum per fragment.
+        let first = Ipv4Header::parse(&tx[0]).expect("first fragment");
+        assert!(first.more_fragments());
+        assert_eq!(first.fragment_offset(), 0);
+        assert_eq!(first.id(), 1);
+        assert!(first.verify_checksum());
+        // Last fragment: MF clear, byte offset 1480.
+        let last = Ipv4Header::parse(&tx[1]).expect("last fragment");
+        assert!(!last.more_fragments());
+        assert_eq!(last.fragment_offset(), 1480);
+        assert_eq!(last.id(), 1);
+        assert!(last.verify_checksum());
+        // The template rides every fragment (same protocol/addresses).
+        assert_eq!(first.protocol(), last.protocol());
+        assert_eq!(first.src_addr(), last.src_addr());
+    }
+
+    #[test]
+    fn pump_step_fragment_id_sequence_advances_per_reply() {
+        // Two oversized replies draw the identification sequence in
+        // order (1, then 2) — deterministic for tests (the collision
+        // posture stays probabilistic, frag_write docs).
+        let mut device = FakeTunDevice::new("aeris0", 68);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_frame(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"syn",
+        ));
+        device.push_rx_frame(v4_frame(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"syn",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = ReplyingDispatch {
+            owed: vec![
+                v4_frame(PROTO_TCP, [203, 0, 113, 2], [198, 51, 100, 1], &[1u8; 60]),
+                v4_frame(PROTO_TCP, [203, 0, 113, 2], [198, 51, 100, 1], &[2u8; 60]),
+            ],
+        };
+        forwarder.pump_step(&mut dispatch, 0).unwrap();
+        forwarder.pump_step(&mut dispatch, 0).unwrap();
+        let tx = forwarder.device().tx_log();
+        assert_eq!(tx.len(), 4);
+        assert_eq!(Ipv4Header::parse(&tx[0]).expect("hdr").id(), 1);
+        assert_eq!(Ipv4Header::parse(&tx[2]).expect("hdr").id(), 2);
+    }
+
+    #[test]
+    fn pump_step_fragment_path_rejects_broken_templates() {
+        // (a) Non-IP reply (version nibble outside {4, 6}): refuse.
+        let mut device = FakeTunDevice::new("aeris0", 68);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_frame(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"syn",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut non_ip = vec![0u8; 80];
+        non_ip[0] = 0x50; // version 5: not an IP frame
+        let mut dispatch = ReplyingDispatch { owed: vec![non_ip] };
+        forwarder.pump_step(&mut dispatch, 0).unwrap();
+        assert_eq!(forwarder.stats().replies_fragmented, 1);
         assert_eq!(forwarder.stats().reply_write_drops, 1);
+        assert_eq!(forwarder.stats().replies_written, 0);
+
+        // (b) v4 with options (IHL != 5): the 20-byte template would
+        // cut the options word — refuse (the producers emit fixed
+        // headers only, parity posture).
+        let mut device = FakeTunDevice::new("aeris1", 68);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_frame(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"syn",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut optioned = v4_frame(PROTO_TCP, [203, 0, 113, 2], [198, 51, 100, 1], &[3u8; 60]);
+        optioned[0] = 0x46; // version 4, IHL 6 (an options word)
+        let mut dispatch = ReplyingDispatch {
+            owed: vec![optioned],
+        };
+        forwarder.pump_step(&mut dispatch, 0).unwrap();
+        assert_eq!(forwarder.stats().replies_fragmented, 1);
+        assert_eq!(forwarder.stats().reply_write_drops, 1);
+        assert_eq!(forwarder.stats().replies_written, 0);
+    }
+
+    #[test]
+    fn pump_step_fragment_refuses_unfragmentable_mtu() {
+        // The fragment writer refuses an MTU that leaves no fragment
+        // room (mtu <= the 20-byte v4 prefix): the reply counts as a
+        // drop (fail-closed). The test-double device takes the 19-byte
+        // MTU (the domain bounds live in the config layer).
+        let mut device = FakeTunDevice::new("aeris0", 19);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_frame(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"syn",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        // A 20-byte reply (fixed header only) exceeds the 19-byte MTU.
+        let mut dispatch = ReplyingDispatch {
+            owed: vec![v4_frame(
+                PROTO_TCP,
+                [203, 0, 113, 2],
+                [198, 51, 100, 1],
+                b"",
+            )],
+        };
+        forwarder.pump_step(&mut dispatch, 0).unwrap();
+        assert_eq!(forwarder.stats().replies_fragmented, 1);
+        assert_eq!(forwarder.stats().reply_write_drops, 1);
+        assert_eq!(forwarder.stats().replies_written, 0);
+    }
+
+    #[test]
+    fn pump_step_fragmentes_oversized_v6_reply() {
+        // The V6 family arm: an oversized v6 reply leaves through the
+        // fragment writer (the 40-byte template + the v6 fragmentation
+        // grammar the writer owns). The forwarder only routes the
+        // family; the fragment count stays the writer's concern.
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_frame(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"syn",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = ReplyingDispatch {
+            owed: vec![v6_frame(PROTO_TCP, V6_SRC, V6_DST, &[7u8; 2000])],
+        };
+        forwarder.pump_step(&mut dispatch, 0).unwrap();
+        let stats = forwarder.stats();
+        assert_eq!(stats.replies_written, 1);
+        assert_eq!(stats.replies_fragmented, 1);
+        assert_eq!(stats.reply_write_drops, 0);
+        // The 2040-byte reply left as fragments (more than one frame).
+        assert!(forwarder.device().tx_log().len() >= 2);
+    }
+
+    #[test]
+    fn pump_step_ring_full_drops_mid_fragment() {
+        // The fragment-path drop: the ring is full, so the FIRST
+        // fragment write refuses — the writer stops mid-sequence and
+        // the whole reply counts as a drop (a partial write cannot be
+        // undone; the journal documents the posture).
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.set_ring_full(true);
+        device.push_rx_frame(v4_frame(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"syn",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut dispatch = ReplyingDispatch {
+            owed: vec![v4_frame(
+                PROTO_TCP,
+                [203, 0, 113, 2],
+                [198, 51, 100, 1],
+                &[7u8; 2000],
+            )],
+        };
+        forwarder.pump_step(&mut dispatch, 0).unwrap();
+        let stats = forwarder.stats();
+        assert_eq!(stats.replies_fragmented, 1);
+        assert_eq!(stats.replies_written, 0);
+        assert_eq!(stats.reply_write_drops, 1);
+        // The first fragment refused: nothing landed on the wire.
+        assert!(forwarder.device().tx_log().is_empty());
+    }
+
+    #[test]
+    fn pump_step_refuses_reply_shorter_than_template() {
+        // The truncated-frame guard: a reply longer than the MTU but
+        // shorter than the fixed template refuses fail-closed. The
+        // 15-byte v4-shaped frame exceeds the 10-byte MTU yet cannot
+        // supply the 20-byte template (the domain bounds live in the
+        // config layer; the double takes the small MTU).
+        let mut device = FakeTunDevice::new("aeris0", 10);
+        device.start_session().unwrap();
+        device.push_rx_frame(v4_frame(
+            PROTO_TCP,
+            [198, 51, 100, 1],
+            [203, 0, 113, 2],
+            b"syn",
+        ));
+        let mut forwarder =
+            Forwarder::new(device, ForwardPolicy::default(), test_wiring(Vec::new()));
+        let mut short = vec![0x45u8; 15]; // v4 version/IHL nibble + filler
+        let mut dispatch = ReplyingDispatch {
+            owed: vec![std::mem::take(&mut short)],
+        };
+        forwarder.pump_step(&mut dispatch, 0).unwrap();
+        let stats = forwarder.stats();
+        assert_eq!(stats.replies_fragmented, 1);
+        assert_eq!(stats.reply_write_drops, 1);
+        assert_eq!(stats.replies_written, 0);
     }
 
     // ===== C.7d2: fragmentation + v6 extension walk + 4in6 reflection =====

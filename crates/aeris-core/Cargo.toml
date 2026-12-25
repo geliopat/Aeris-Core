@@ -9,6 +9,15 @@ publish.workspace = true
 aeris-config = { version = "=0.1.0", path = "../aeris-config" }
 # Connection orchestration + TLS trust store for the `aeris connect` command.
 aeris-connect = { version = "=0.1.0", path = "../aeris-connect" }
+# C.7d3: the TUN wiring layer for the `aeris tun plan` command and the
+# payload pipeline (config model, device/forwarder/terminator surfaces).
+# Workspace path pin — the dependency is acyclic and adds NO new graph
+# node (the aeris-tun -> aeris-rips precedent).
+aeris-tun = { version = "=0.1.0", path = "../aeris-tun" }
+# C.7d3: the routing decision layer of the payload pipeline (rule
+# chain, group set, metadata). Workspace path pin — acyclic, NO new
+# graph node.
+aeris-routing = { version = "=0.1.0", path = "../aeris-routing" }
 # DNS slice for the `aeris resolve` diagnostic command (stage 7).
 aeris-dns = { version = "=0.1.0", path = "../aeris-dns" }
 aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
