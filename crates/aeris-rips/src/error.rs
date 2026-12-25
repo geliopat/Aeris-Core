@@ -1,0 +1,163 @@
+//! Typed errors of the RIPS stack core (C.3).
+//!
+//! Fail-closed posture (D-35): every parsing/validation boundary maps
+//! its rejection to a typed variant; no panics on malformed input.
+//! Error payloads are `Copy`-friendly primitives or `&'static str`
+//! reasons so variants stay `Clone + PartialEq + Eq`.
+
+/// One error type for the whole IP-layer slice; variants are grouped by
+/// subsystem so callers can match on a family.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RipsError {
+    // ============================ IPv4 ============================
+    #[error("ipv4 header too short: need {needed} bytes, have {available}")]
+    Ipv4TooShort { needed: usize, available: usize },
+
+    #[error("ipv4 bad version: got {0}, want 4")]
+    Ipv4BadVersion(u8),
+
+    #[error("ipv4 header length field {0} (IHL) out of range: header must be 20..=60 bytes")]
+    Ipv4BadHeaderLength(u8),
+
+    #[error(
+        "ipv4 datagram truncated: header needs {needed} bytes, total length declares {total_len}"
+    )]
+    Ipv4Truncated { needed: usize, total_len: u16 },
+
+    #[error("ipv4 checksum mismatch: computed {computed:#06x}, field holds {expected:#06x}")]
+    Ipv4ChecksumMismatch { computed: u16, expected: u16 },
+
+    #[error("ipv4 option malformed at header offset {offset}: {reason}")]
+    Ipv4OptionMalformed { offset: usize, reason: &'static str },
+
+    // ============================ IPv6 ============================
+    #[error("ipv6 header too short: need {needed} bytes, have {available}")]
+    Ipv6TooShort { needed: usize, available: usize },
+
+    #[error("ipv6 bad version: got {0}, want 6")]
+    Ipv6BadVersion(u8),
+
+    #[error(
+        "ipv6 datagram truncated: payload length declares {payload_len} bytes, have {available}"
+    )]
+    Ipv6Truncated { payload_len: u16, available: usize },
+
+    // ==================== IPv6 extension headers ====================
+    #[error("ipv6 extension header malformed: {reason}")]
+    Ipv6ExtMalformed { reason: &'static str },
+
+    #[error("ipv6 extension header type {0} is not supported by this stack")]
+    Ipv6ExtUnsupported(u8),
+
+    // ========================= fragments =========================
+    #[error("ipv6 fragment malformed: {reason}")]
+    FragmentMalformed { reason: &'static str },
+
+    // ========================= prefixes =========================
+    #[error("invalid CIDR prefix: {reason}")]
+    InvalidCidr { reason: &'static str },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RipsError;
+
+    // Display formatting of every variant is part of the typed-error
+    // contract (diagnostics must stay human-readable and stable).
+    #[test]
+    fn display_covers_every_variant() {
+        let cases: Vec<(RipsError, &str)> = vec![
+            (
+                RipsError::Ipv4TooShort {
+                    needed: 20,
+                    available: 3,
+                },
+                "ipv4 header too short: need 20 bytes, have 3",
+            ),
+            (
+                RipsError::Ipv4BadVersion(5),
+                "ipv4 bad version: got 5, want 4",
+            ),
+            (
+                RipsError::Ipv4BadHeaderLength(4),
+                "ipv4 header length field 4 (IHL) out of range: header must be 20..=60 bytes",
+            ),
+            (
+                RipsError::Ipv4Truncated {
+                    needed: 24,
+                    total_len: 20,
+                },
+                "ipv4 datagram truncated: header needs 24 bytes, total length declares 20",
+            ),
+            (
+                RipsError::Ipv4ChecksumMismatch {
+                    computed: 0x1234,
+                    expected: 0x5678,
+                },
+                "ipv4 checksum mismatch: computed 0x1234, field holds 0x5678",
+            ),
+            (
+                RipsError::Ipv4OptionMalformed {
+                    offset: 22,
+                    reason: "length below minimum",
+                },
+                "ipv4 option malformed at header offset 22: length below minimum",
+            ),
+            (
+                RipsError::Ipv6TooShort {
+                    needed: 40,
+                    available: 10,
+                },
+                "ipv6 header too short: need 40 bytes, have 10",
+            ),
+            (
+                RipsError::Ipv6BadVersion(4),
+                "ipv6 bad version: got 4, want 6",
+            ),
+            (
+                RipsError::Ipv6Truncated {
+                    payload_len: 100,
+                    available: 50,
+                },
+                "ipv6 datagram truncated: payload length declares 100 bytes, have 50",
+            ),
+            (
+                RipsError::Ipv6ExtMalformed {
+                    reason: "truncated extension header",
+                },
+                "ipv6 extension header malformed: truncated extension header",
+            ),
+            (
+                RipsError::Ipv6ExtUnsupported(50),
+                "ipv6 extension header type 50 is not supported by this stack",
+            ),
+            (
+                RipsError::FragmentMalformed {
+                    reason: "more-fragment size not a multiple of 8",
+                },
+                "ipv6 fragment malformed: more-fragment size not a multiple of 8",
+            ),
+            (
+                RipsError::InvalidCidr {
+                    reason: "prefix length out of range",
+                },
+                "invalid CIDR prefix: prefix length out of range",
+            ),
+        ];
+        for (err, want) in cases {
+            assert_eq!(err.to_string(), want);
+            // Debug must render too (diagnostics logging contract).
+            let dbg = format!("{err:?}");
+            assert!(!dbg.is_empty());
+        }
+    }
+
+    // Variants stay equality-comparable (typed-error contract for tests).
+    #[test]
+    fn variants_are_clone_and_eq() {
+        let a = RipsError::Ipv4BadVersion(4);
+        let b = a.clone();
+        assert_eq!(a, b);
+        assert_ne!(a, RipsError::Ipv4BadVersion(5));
+    }
+}

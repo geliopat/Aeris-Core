@@ -220,6 +220,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-rips"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "aeris-routing"
 version = "0.1.0"
 dependencies = [

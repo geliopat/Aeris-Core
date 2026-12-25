@@ -1,0 +1,25 @@
+[package]
+name = "aeris-rips"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# RIPS slice (TUN-01/TUN-02, stage 9, C.3): core of the own native
+# user-space IP stack (IPv4/IPv6 headers, options, extension-header
+# chain walk, fragment reassembly, prefix routing).
+#
+# Clean-room against the pinned references (semantics and RFC behaviour
+# only, NO code copied - Apache-2.0):
+# - metacubex/sing-tun v0.4.30 = 28b73db26483ea2360c2890c510d1737fc4bf5cc
+#   (internal/gtcpip/header/* - reduced gvisor headers);
+# - metacubex/gvisor v0.0.0-20260922041103-e2cbcd6e7400 =
+#   e2cbcd6e74001f78951025900d9b3fee1664d6c2 (pkg/tcpip/network/*,
+#   internal/fragmentation).
+#
+# No new upstream node in this slice: thiserror is an existing
+# workspace pin (DEPENDENCY-POLICY).
+thiserror = "2"
+
+[dev-dependencies]
