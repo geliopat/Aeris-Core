@@ -11,7 +11,6 @@ boringtun = "0.7.1"
 # AWG header-protection keystream (ChaCha20, RFC 8439) — same RustCrypto
 # family the boringtun fork uses for transport AEAD (D-30: no ring).
 chacha20 = "0.9.1"
-ip_network = "0.4.1"
 rand = "0.8"
 thiserror = "2"
 
