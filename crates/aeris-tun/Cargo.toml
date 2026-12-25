@@ -1,0 +1,15 @@
+[package]
+name = "aeris-tun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# TUN slice (TUN-01/TUN-02, stage 9): config model + stack resolution +
+# diagnostics first (C.1); Wintun device layer (C.2) and the native
+# user-space RIPS stack (C.3+) join on the same locked graph. No new
+# upstream node in this slice: thiserror is an existing workspace pin.
+thiserror = "2"
+
+[dev-dependencies]

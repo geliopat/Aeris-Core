@@ -294,6 +294,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-tun"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "aeris-vless"
 version = "0.1.0"
 dependencies = [
