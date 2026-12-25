@@ -307,6 +307,8 @@ pub struct OsRng;
 
 impl Rng for OsRng {
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<()> {
+        // J (D-54 б3): aws_lc_rs::rand::fill не возвращает ошибку ни на одной
+        // из поддерживаемых платформ (BCrypt/genrandom) — ветка защитная.
         aws_lc_rs::rand::fill(buf).map_err(|_| Error::new(ErrorKind::CsprngFailure, "os rng"))
     }
 }
@@ -317,6 +319,8 @@ pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
+        // J (D-54 б3): системные часы никогда не раньше UNIX_EPOCH на
+        // поддерживаемых платформах — ветка запасная.
         .unwrap_or(0)
 }
 
@@ -342,5 +346,143 @@ pub(crate) fn rand_below(rng: &mut dyn Rng, bound: usize) -> Result<usize> {
         if value < limit {
             return Ok((value % bound) as usize);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Rng`, всегда терпящий сбой (проверка распространения ошибки наружу).
+    struct FailingRng;
+
+    impl Rng for FailingRng {
+        fn fill_random(&mut self, _buf: &mut [u8]) -> Result<()> {
+            Err(Error::new(ErrorKind::CsprngFailure, "fixture rng"))
+        }
+    }
+
+    /// `Rng`, воспроизводящий заданный байтовый сценарий (исчерпание → ошибка).
+    struct ScriptRng {
+        script: Vec<u8>,
+        pos: usize,
+    }
+
+    impl Rng for ScriptRng {
+        fn fill_random(&mut self, buf: &mut [u8]) -> Result<()> {
+            for byte in buf.iter_mut() {
+                *byte = *self
+                    .script
+                    .get(self.pos)
+                    .ok_or_else(|| Error::new(ErrorKind::Io, "script rng exhausted"))?;
+                self.pos += 1;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn error_kind_names_are_stable_and_unique() {
+        // Контракт логов: каждое имя непустое, уникальное, машинно-читаемое
+        // (строчные ASCII + подчёркивание).
+        let kinds = [
+            ErrorKind::InvalidKey,
+            ErrorKind::UnsupportedMethod,
+            ErrorKind::UnsupportedConfig,
+            ErrorKind::BadHeaderType,
+            ErrorKind::BadTimestamp,
+            ErrorKind::SaltMismatch,
+            ErrorKind::Truncated,
+            ErrorKind::OversizePacket,
+            ErrorKind::Replay,
+            ErrorKind::SessionTransition,
+            ErrorKind::Aead,
+            ErrorKind::InvalidFrame,
+            ErrorKind::BadClientSession,
+            ErrorKind::InvalidAddress,
+            ErrorKind::Eof,
+            ErrorKind::Io,
+            ErrorKind::CsprngFailure,
+        ];
+        let mut names: Vec<&'static str> = kinds.iter().map(|k| k.as_str()).collect();
+        assert_eq!(names.len(), 17, "все варианты ErrorKind должны именоваться");
+        names.sort_unstable();
+        let mut unique = names.clone();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            names.len(),
+            "имена ErrorKind должны быть уникальны"
+        );
+        for name in &names {
+            assert!(
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "имя {name:?} должно быть строчным snake_case"
+            );
+        }
+    }
+
+    #[test]
+    fn error_display_and_std_error_integration() {
+        let err = Error::new(ErrorKind::InvalidKey, "fixture detail");
+        assert_eq!(err.kind(), ErrorKind::InvalidKey);
+        assert_eq!(err.detail(), "fixture detail");
+        let text = format!("{err}");
+        assert!(text.contains("invalid_key"), "{text}");
+        assert!(text.contains("fixture detail"), "{text}");
+        // std::error::Error: dyn-использование, source отсутствует.
+        let dyn_err: &dyn std::error::Error = &err;
+        assert!(dyn_err.source().is_none());
+    }
+
+    #[test]
+    fn os_rng_fills_buffer() {
+        // Продакшн-источник случайности: сбой не допустим (детерминизм
+        // тестов обеспечивают внепренённые Rng).
+        let mut buf = [0u8; 64];
+        OsRng.fill_random(&mut buf).unwrap();
+        let mut again = [0u8; 64];
+        OsRng.fill_random(&mut again).unwrap();
+        // CSPRNG может случайно совпасть; проверяем только отсутствие сбоя
+        // и ненулевую длину заполнения.
+        assert!(!buf.is_empty());
+    }
+
+    #[test]
+    fn now_unix_is_after_2020() {
+        // Независимо известное время: после 2020-01-01T00:00:00Z.
+        assert!(now_unix() > 1_577_836_800);
+    }
+
+    #[test]
+    fn rand_below_unit_bound_always_zero() {
+        // bound = 1: limit = 65536 → любое значение проходит, 7 % 1 == 0.
+        let mut rng = ScriptRng {
+            script: vec![0x12, 0x34],
+            pos: 0,
+        };
+        assert_eq!(rand_below(&mut rng, 1).unwrap(), 0);
+    }
+
+    #[test]
+    fn rand_below_rejects_above_limit_then_succeeds() {
+        // bound = 900 → limit = (65536 / 900) * 900 = 64800: значение ровно
+        // limit отклоняется (цикл повторяется), следующее — 911 % 900 = 11.
+        let mut rng = ScriptRng {
+            script: vec![
+                0xFD, 0x20, // 64800 — ровно limit → отклонить
+                0x03, 0x8F, // 911 → принять
+            ],
+            pos: 0,
+        };
+        assert_eq!(rand_below(&mut rng, 900).unwrap(), 11);
+        assert_eq!(rng.pos, 4, "оба разряда должны быть израсходованы");
+    }
+
+    #[test]
+    fn rand_below_propagates_rng_error() {
+        let mut rng = FailingRng;
+        let err = rand_below(&mut rng, 900).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CsprngFailure);
     }
 }

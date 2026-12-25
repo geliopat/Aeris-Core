@@ -161,11 +161,14 @@ impl PskSet {
     /// The final PSK — the one that derives session keys (reference
     /// `pskList[len-1]`).
     pub fn psk_last(&self) -> &[u8] {
+        // J (D-54 б3): список PSK гарантированно непустой — `parse` отклоняет
+        // пустой пароль, а `split(':')` непустой строки всегда даёт ≥ 1 часть.
         self.psks.last().expect("psk list is non-empty").as_slice()
     }
 
     /// The first PSK — the one that encrypts the UDP header block.
     pub fn psk_first(&self) -> &[u8] {
+        // J (D-54 б3): список PSK гарантированно непустой (см. `psk_last`).
         self.psks.first().expect("psk list is non-empty").as_slice()
     }
 
@@ -340,6 +343,31 @@ mod tests {
         // Salt sensitivity.
         let salt2 = [0x23u8; 32];
         assert_ne!(full32, derive_session_subkey(&psk, &salt2, 32));
+    }
+
+    #[test]
+    fn parse_colon_separator_edge_parts() {
+        // ':' — разделитель списка; пустые части (хвостовая, ведущая, двойная
+        // точка) декодируются в 0 байт → ошибка длины (fail-closed).
+        let psk16 = b64(&[0xABu8; 16]);
+        assert!(PskSet::parse(CipherMethod::Aes128Gcm, &format!("{psk16}:")).is_err());
+        assert!(PskSet::parse(CipherMethod::Aes128Gcm, &format!(":{psk16}")).is_err());
+        assert!(PskSet::parse(CipherMethod::Aes128Gcm, &format!("{psk16}:{psk16}:")).is_err());
+        // Невалидная часть среди валидных — fail-closed.
+        assert!(PskSet::parse(CipherMethod::Aes128Gcm, &format!("{psk16}:zzz")).is_err());
+    }
+
+    #[test]
+    fn psk_set_accessors_and_is_empty() {
+        let psk = [0x11u8; 16];
+        let set = PskSet::parse(CipherMethod::Aes128Gcm, &b64(&psk)).unwrap();
+        // parse никогда не дает пустой набор — is_empty ложно (контракт).
+        assert!(!set.is_empty());
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.psk(0), &psk);
+        assert_eq!(set.method(), CipherMethod::Aes128Gcm);
+        // Одиночный PSK: EIH-хэшей нет (индекс i в 0..len-1 пуст для len=1).
+        assert!(set.psk_hashes.is_empty());
     }
 
     #[test]

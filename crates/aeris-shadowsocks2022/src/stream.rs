@@ -146,10 +146,15 @@ where
     let mut len_frame = [0u8; 2 + AEAD_TAG_SIZE];
     read_exact_or_eof(stream, &mut len_frame).await?;
     let len_plain = cipher.open(&len_frame)?;
+    // J (D-54 б3): буфер len_frame фиксирован (2 + тег) — AEAD open на
+    // валидном теге всегда возвращает ровно 2 байта; ветка защитная.
     if len_plain.len() != 2 {
         return Err(Error::new(ErrorKind::Truncated, "chunk length frame"));
     }
     let chunk_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
+    // J (D-54 б3): chunk_len декодирован из u16, а MAX_INCOMING_FRAME_LEN ==
+    // u16::MAX — превышение недостижимо; ветка оставлена ради симметрии с
+    // орклом (Xray StreamReader).
     if chunk_len == 0 || chunk_len > MAX_INCOMING_FRAME_LEN {
         return Err(Error::new(
             ErrorKind::InvalidFrame,
@@ -306,5 +311,172 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Aead);
+    }
+
+    // -- Fixtures: deterministic stream failures ----------------------------
+
+    /// Reader, всегда возвращающий ошибку стрима — ветка «не-Eof» в
+    /// `read_exact_or_eof`.
+    struct ErrorReader(std::io::ErrorKind);
+
+    impl AsyncRead for ErrorReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let kind = self.get_mut().0;
+            std::task::Poll::Ready(Err(std::io::Error::new(kind, "failing-read fixture")))
+        }
+    }
+
+    /// Writer, отказывающий на N-й записи — обе ветка ошибок `write_framed`.
+    struct FailingWriter {
+        fail_on: usize,
+        writes: usize,
+    }
+
+    impl AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            this.writes += 1;
+            if this.writes == this.fail_on {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "failing-write fixture",
+                )))
+            } else {
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn framed_read_maps_non_eof_stream_error_to_io() {
+        let mut cipher = StreamCipher::new(test_aead());
+        let mut reader = ErrorReader(std::io::ErrorKind::ConnectionReset);
+        let err = read_framed(&mut cipher, &mut reader).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert_eq!(err.detail(), "stream read");
+    }
+
+    #[tokio::test]
+    async fn framed_write_maps_stream_errors_to_io() {
+        // Отказ ПЕРВОЙ записи — длина кадра.
+        let mut cipher = StreamCipher::new(test_aead());
+        let mut writer = FailingWriter {
+            fail_on: 1,
+            writes: 0,
+        };
+        let err = write_framed(&mut cipher, &mut writer, b"payload")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert_eq!(err.detail(), "stream write (chunk length)");
+
+        // Отказ ВТОРОЙ записи — данные кадра.
+        let mut cipher = StreamCipher::new(test_aead());
+        let mut writer = FailingWriter {
+            fail_on: 2,
+            writes: 0,
+        };
+        let err = write_framed(&mut cipher, &mut writer, b"payload")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert_eq!(err.detail(), "stream write (chunk data)");
+    }
+
+    #[tokio::test]
+    async fn framed_write_empty_data_writes_nothing() {
+        // Пустые данные: чанков нет — записей нет, счётчик не движется.
+        let mut cipher = StreamCipher::new(test_aead());
+        let mut writer = FailingWriter {
+            fail_on: usize::MAX,
+            writes: 0,
+        };
+        write_framed(&mut cipher, &mut writer, b"").await.unwrap();
+        assert_eq!(writer.writes, 0);
+        assert_eq!(cipher.nonce(), &[0u8; 12]);
+    }
+
+    #[tokio::test]
+    async fn framed_read_data_frame_corruption_fails_aead() {
+        // Валидный кадр длины + испорченный кадр данных → Aead на open.
+        let (mut client_stream, mut server_stream) = duplex(4096);
+        let mut writer = StreamCipher::new(test_aead());
+        let len_frame = writer.seal(&[0, 8]).unwrap(); // BE16(8), nonce 0
+        let mut data_frame = writer.seal(b"12345678").unwrap(); // nonce 1
+        data_frame[0] ^= 0xFF;
+        client_stream.write_all(&len_frame).await.unwrap();
+        client_stream.write_all(&data_frame).await.unwrap();
+        drop(client_stream);
+        let mut reader = StreamCipher::new(test_aead());
+        let err = read_framed(&mut reader, &mut server_stream)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Aead);
+    }
+
+    #[tokio::test]
+    async fn framed_read_eof_mid_data_frame() {
+        // Кадр длины полный, кадр данных усечён → Eof на read_exact.
+        let (mut client_stream, mut server_stream) = duplex(4096);
+        let mut writer = StreamCipher::new(test_aead());
+        let len_frame = writer.seal(&[0, 100]).unwrap(); // обещает 100 байт
+        let data_frame = writer.seal(&[0xABu8; 100]).unwrap(); // 116 байт
+        client_stream.write_all(&len_frame).await.unwrap();
+        client_stream.write_all(&data_frame[..20]).await.unwrap();
+        drop(client_stream);
+        let mut reader = StreamCipher::new(test_aead());
+        let err = read_framed(&mut reader, &mut server_stream)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Eof);
+    }
+
+    #[test]
+    fn peek_open_then_advance_matches_advancing_open() {
+        // Cancel-safe путь сессии (peek + advance + open) обязан дать ту же
+        // последовательность nonce, что и обычный open.
+        let mut writer = StreamCipher::new(test_aead());
+        let frame_a = writer.seal(b"chunk-a").unwrap(); // nonce 0
+        let frame_b = writer.seal(b"chunk-b").unwrap(); // nonce 1
+
+        let mut peek_cipher = StreamCipher::new(test_aead());
+        assert_eq!(peek_cipher.peek_open(&frame_a).unwrap(), b"chunk-a");
+        assert_eq!(peek_cipher.nonce(), &[0u8; 12], "peek не двигает счётчик");
+        peek_cipher.advance_nonce();
+        assert_eq!(peek_cipher.nonce()[0], 1);
+        assert_eq!(peek_cipher.open(&frame_b).unwrap(), b"chunk-b");
+        assert_eq!(peek_cipher.nonce()[0], 2);
+
+        let mut plain_cipher = StreamCipher::new(test_aead());
+        assert_eq!(plain_cipher.open(&frame_a).unwrap(), b"chunk-a");
+        assert_eq!(plain_cipher.open(&frame_b).unwrap(), b"chunk-b");
+        assert_eq!(peek_cipher.nonce(), plain_cipher.nonce());
+
+        // Неудачный peek тоже не потребляет слот нонса.
+        let fail_cipher = StreamCipher::new(test_aead());
+        assert!(fail_cipher.peek_open(&frame_b).is_err()); // нонс-матч не сошёлся
+        assert_eq!(fail_cipher.nonce(), &[0u8; 12]);
     }
 }
