@@ -23,10 +23,15 @@
 //!   would additionally accept a `+` sign).
 //! - Negative `udp-timeout`/`icmp-timeout` are rejected (the reference
 //!   passes them through unchecked).
+//! - Explicit `tun.mtu` is validated against the device domain
+//!   (68..=65535, C.7b) — the reference passes the raw `uint32`
+//!   through unchecked; absent selects the documented stack default
+//!   ([`TunConfig::effective_mtu`]).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::congestion::{CongestionAlgorithm, CongestionParseNote};
+use crate::device::{DEFAULT_TUN_MTU, validate_mtu};
 use crate::error::TunError;
 use crate::stack::{ParseNote, TunStack};
 
@@ -320,7 +325,9 @@ pub struct RawTunConfig {
     pub auto_route: bool,
     /// `tun.auto-detect-interface`.
     pub auto_detect_interface: bool,
-    /// `tun.mtu` (absent = stack default).
+    /// `tun.mtu` (absent = stack default; see
+    /// [`TunConfig::effective_mtu`]). Explicit values are validated
+    /// against the device domain at build time (C.7b).
     pub mtu: Option<u32>,
     /// `tun.gso`.
     pub gso: bool,
@@ -669,6 +676,12 @@ impl TunConfig {
         let (stack, stack_parse_note) = TunStack::parse(&raw.stack)?;
         let (congestion_algorithm, congestion_parse_note) =
             CongestionAlgorithm::parse(&raw.congestion_controller)?;
+        // C.7b: type-level scalar checked before derived lists (the
+        // reference unmarshals scalar fields before list parsing); the
+        // device domain bound is the single source of truth.
+        if let Some(mtu) = raw.mtu {
+            validate_mtu(mtu)?;
+        }
 
         let parse_v4_list = |list: &[String], field: &'static str| {
             list.iter()
@@ -817,6 +830,15 @@ impl TunConfig {
             sendmsgx: raw.sendmsgx,
             processors_per_channel: raw.processors_per_channel,
         })
+    }
+
+    /// Effective MTU consumed by the device layer: the explicit
+    /// `tun.mtu` or the documented default (C.7b internal decision:
+    /// Xray reference default 1500 — journal 25.12; the reference
+    /// schema leaves the field optional and unchecked).
+    #[must_use]
+    pub fn effective_mtu(&self) -> u32 {
+        self.mtu.unwrap_or(DEFAULT_TUN_MTU)
     }
 
     /// Derived addressing view (device layer / routing integration).
@@ -1265,6 +1287,45 @@ mod tests {
         let err = TunConfig::from_raw(&raw_with("gvisor"), &TunBuildOptions::default())
             .expect_err("gvisor rejected (D-04 replacement)");
         assert!(matches!(err, TunError::UnknownStack(v) if v == "gvisor"));
+    }
+
+    #[test]
+    fn from_raw_mtu_domain_validation_and_default() {
+        use crate::device::{DEFAULT_TUN_MTU, MAX_TUN_MTU, MIN_TUN_MTU};
+
+        // Boundaries and interior values build; the value passes
+        // through verbatim (C.1 parity shape).
+        for mtu in [MIN_TUN_MTU, 1500, 9000, MAX_TUN_MTU] {
+            let raw = RawTunConfig {
+                mtu: Some(mtu),
+                ..RawTunConfig::default()
+            };
+            let config = TunConfig::from_raw(&raw, &TunBuildOptions::default())
+                .expect("in-domain mtu builds");
+            assert_eq!(config.mtu, Some(mtu));
+            assert_eq!(config.effective_mtu(), mtu);
+        }
+        // Out-of-domain values fail closed with the config field path
+        // (below-min, above-max; zero is below-min).
+        for mtu in [0, MIN_TUN_MTU - 1, MAX_TUN_MTU + 1, u32::MAX] {
+            let raw = RawTunConfig {
+                mtu: Some(mtu),
+                ..RawTunConfig::default()
+            };
+            let err = TunConfig::from_raw(&raw, &TunBuildOptions::default())
+                .expect_err("out-of-domain mtu rejected");
+            assert!(
+                matches!(err, TunError::InvalidField { field, .. } if field == "tun.mtu"),
+                "{err:?}"
+            );
+        }
+        // Absent mtu builds; the effective view applies the documented
+        // stack default (C.7b internal decision).
+        let config = TunConfig::from_raw(&RawTunConfig::default(), &TunBuildOptions::default())
+            .expect("absent mtu builds");
+        assert_eq!(config.mtu, None);
+        assert_eq!(config.effective_mtu(), DEFAULT_TUN_MTU);
+        assert_eq!(DEFAULT_TUN_MTU, 1500);
     }
 
     #[test]

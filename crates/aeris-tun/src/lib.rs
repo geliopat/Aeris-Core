@@ -35,6 +35,15 @@
 //! is no longer mandatory, but the comparison against MIPS and suitable
 //! alternatives stays obligatory at stage 9 (C.6).
 //!
+//! Slice C.7b (25.12): device layer — naming (AVTO scan over occupied
+//! names), deterministic adapter identity derivation (BLAKE3 preimage;
+//! documented divergence from the reference MD5 — identity-only),
+//! ring/MTU/frame policies, the retry-driven start contract (15 × 1 s)
+//! and the safe [`TunDevice`] abstraction with a public test double
+//! ([`FakeTunDevice`]). The Windows backend ([`WintunTunDevice`]) builds
+//! on the `aeris-wintun` FFI boundary: reuse-open → create fallback,
+//! one adapter — one session, ring-full send drops with diagnostics.
+//!
 //! # Security posture
 //!
 //! `#![forbid(unsafe_code)]` (D-35). Fail-closed validation at the config
@@ -47,6 +56,10 @@
 
 mod config;
 mod congestion;
+mod device;
+mod device_test;
+#[cfg(windows)]
+mod device_wintun;
 mod error;
 mod killswitch;
 mod resolve;
@@ -59,6 +72,17 @@ pub use config::{
     IpCidr, Ipv4Cidr, Ipv6Cidr, RawTunConfig, TunBuildOptions, TunConfig, TunWiring, UnsignedRange,
 };
 pub use congestion::{CongestionAlgorithm, CongestionParseNote};
+pub use device::{
+    AVTO_NAME_BASE, AdapterSource, DEFAULT_RING_CAPACITY, DEFAULT_TUN_MTU,
+    DEVICE_START_RETRY_ATTEMPTS, DEVICE_START_RETRY_DELAY, DeviceStartRequest, FrameWrite,
+    GUID_PREIMAGE_PREFIX, MAX_RING_CAPACITY, MAX_TUN_MTU, MIN_RING_CAPACITY, MIN_TUN_MTU,
+    TUNNEL_TYPE, TunDevice, derive_guid, open_or_create_adapter, resolve_device_name,
+    validate_device_name, validate_frame_size, validate_mtu, validate_ring_capacity,
+    with_device_start_retry,
+};
+pub use device_test::FakeTunDevice;
+#[cfg(windows)]
+pub use device_wintun::WintunTunDevice;
 pub use error::TunError;
 pub use killswitch::{
     Condition, ConditionField, ConditionValue, FilterDescriptor, KillSwitchMode,
