@@ -189,7 +189,10 @@ fn read_uvarint(buf: &[u8]) -> Option<Option<(usize, usize)>> {
             return None;
         }
         let digit = (byte & 0x7F) as usize;
-        // Переполнение сдвига: uvarint не шире `usize`.
+        // J (D-54 б3 с1): `?`-ветка защитная — страж выше ограничивает i <= 9,
+        // поэтому сдвиг <= 63 < 64 и на 64-битных целях checked_shl не
+        // отбрасывает (отказ только при сдвиге >= разрядности); ветка
+        // достижима лишь на 32-битных платформах (вне целевых).
         let shifted = digit.checked_shl(7 * i as u32)?;
         if byte & 0x80 == 0 {
             if i > 0 && digit == 0 && buf[..i].iter().all(|&b| b & 0x80 != 0) {
@@ -625,6 +628,8 @@ where
         .map_err(|_| Error::InvalidConfig("request"))?;
     *request.headers_mut() = headers;
 
+    // J (D-54): send_request сразу после успешного хендшейка не
+    // отбрасывает — ветка защитная (fail-closed).
     let (head, send) = send_request
         .send_request(request, false)
         .map_err(Error::H2)?;
@@ -690,6 +695,35 @@ mod tests {
         assert_eq!(read_uvarint(&overflow), None);
         // Не-каноничный ведущий ноль — отклоняем (fail-closed).
         assert_eq!(read_uvarint(&[0x80, 0x00]), None);
+    }
+
+    #[test]
+    fn uvarint_ten_continuations_without_terminator() {
+        // 10 продолжений без терминатора: цикл завершается, длина
+        // >= 10 — невалидно (D-54 б3 с1: ветка None в конце функции).
+        // Наблюдение (отчёт среза): 10-байтовый uvarint с высоким
+        // последним байтом (>= 0x02) НЕ отклоняется — checked_shl не
+        // детектит потерю битов, значение оборачивается в usize;
+        // downstream-ограничение MAX_HUNK_PAYLOAD отскает обёрнутую
+        // длину (fail-closed).
+        assert_eq!(read_uvarint(&[0x80; 10]), None);
+    }
+
+    #[tokio::test]
+    async fn gun_connect_rejects_invalid_user_agent() {
+        // Невалидный User-Agent (управляющий символ) — http::HeaderValue
+        // отбрасывает; ошибка конфигурации ДО h2-хендшейка, стрим не
+        // трогается (D-54 б3 с1: map_err-ветка вставки UA-заголовка).
+        let (client, _server) = tokio::io::duplex(64);
+        let config = GunConfig {
+            host: "example.com".into(),
+            user_agent: "bad\nvalue".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            gun_connect(client, &config).await,
+            Err(Error::InvalidConfig("user-agent"))
+        ));
     }
 
     #[test]
