@@ -111,6 +111,10 @@ impl<S> WsStream<S> {
         if hdr.len > MAX_FRAME_LEN as u64 {
             return Err(Error::FrameTooLarge);
         }
+        // J (D-54): арифметика ниже защитная — `hdr.len` уже ограничен
+        // MAX_FRAME_LEN (проверка выше), `recv_pos` ограничен размером
+        // буфера, а `try_from(u64 → usize)` тождественен на 64-битных
+        // целевых платформах; переполнение/отказ недостижимы.
         let fend = self
             .recv_pos
             .checked_add(hlen)

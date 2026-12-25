@@ -486,4 +486,55 @@ mod tests {
         upgraded.shutdown().await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(5), echo).await;
     }
+
+    // =====================================================================
+    // D-54 батч 3 срез 1: региональные ветки прокидывания ошибок
+    // хендшейка в upgrade().
+    // =====================================================================
+
+    #[tokio::test]
+    async fn upgrade_rejects_invalid_path_before_io() {
+        // Невалидный путь (управляющие символы) — отказ до записи
+        // запроса: normalize_target отбрасывает; стрим не трогается.
+        let (client, server) = tokio::io::duplex(64);
+        drop(server);
+        let opts = UpgradeOptions {
+            host: "example.com".into(),
+            path: "/foo\r\nX: y".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            upgrade(client, &opts).await,
+            Err(Error::InvalidPath)
+        ));
+    }
+
+    #[tokio::test]
+    async fn upgrade_propagates_unexpected_status() {
+        // Сервер отвечает не 101 — ошибка прокидывается из
+        // read_upgrade_response в upgrade().
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let responder = tokio::spawn(async move {
+            let mut server = server;
+            server
+                .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+            // Держим конец живым до завершения клиента (иначе EOF мог
+            // бы опередить запись ответа); после дропа клиента — выход.
+            let mut drain = [0u8; 64];
+            while server.read(&mut drain).await.unwrap() > 0 {}
+        });
+        let opts = UpgradeOptions {
+            host: "example.com".into(),
+            path: "/ws".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            upgrade(client, &opts).await,
+            Err(Error::UnexpectedStatus(400))
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(5), responder).await;
+    }
 }

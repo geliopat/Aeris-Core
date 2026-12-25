@@ -242,6 +242,8 @@ pub fn compute_accept(sec_key: &[u8]) -> Result<String, Error> {
 /// fail-closed при отказе).
 pub fn random_key_16() -> Result<[u8; 16], Error> {
     let mut buf = [0u8; 16];
+    // J (D-54): отказ CSPRNG недостижим в тестах (без unsafe не
+    // внедряется); fail-closed.
     aws_lc_rs::rand::fill(&mut buf).map_err(|_| Error::Csprng)?;
     Ok(buf)
 }
@@ -249,6 +251,8 @@ pub fn random_key_16() -> Result<[u8; 16], Error> {
 /// Сгенерировать 4-байтовый ключ маски (CSPRNG; fail-closed).
 pub fn random_mask_key() -> Result<[u8; 4], Error> {
     let mut buf = [0u8; 4];
+    // J (D-54): отказ CSPRNG недостижим в тестах (без unsafe не
+    // внедряется); fail-closed.
     aws_lc_rs::rand::fill(&mut buf).map_err(|_| Error::Csprng)?;
     Ok(buf)
 }
@@ -375,9 +379,9 @@ mod tests {
     fn random_keys_differ() {
         let a = random_mask_key().unwrap();
         let b = random_mask_key().unwrap();
-        // Статистически почти никогда не совпадут; не строгый тест, но ловит
-        // константный RNG.
-        assert!(a != b || true); // не падаем; основная проверка — ниже
+        // Статистически почти никогда не совпадут; не строгий тест, но
+        // ловит константный RNG (4 байта: коллизия ~2^-32 на прогон).
+        assert_ne!(a, b);
         let k1 = random_key_16().unwrap();
         let k2 = random_key_16().unwrap();
         assert_ne!(k1, k2);

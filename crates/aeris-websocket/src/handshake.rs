@@ -69,6 +69,8 @@ where
     let sec_key_b64 = if opts.v2ray_http_upgrade {
         None
     } else {
+        // J (D-54): отказ CSPRNG недостижим в тестах (без unsafe не
+        // внедряется); ветка защитная.
         let raw = frame::random_key_16()?;
         Some(STANDARD.encode(raw))
     };
@@ -219,6 +221,8 @@ where
     let head_str = std::str::from_utf8(head)
         .map_err(|_| Error::BadUpgradeHeaders("non-UTF8 response headers"))?;
     let mut lines = head_str.split("\r\n");
+    // J (D-54): `split` всегда даёт хотя бы один элемент — `.next()` не
+    // возвращает None; ветка защитная.
     let status_line = lines
         .next()
         .ok_or(Error::BadUpgradeHeaders("empty response"))?;
@@ -251,6 +255,8 @@ where
     //    v2ray-http-upgrade, где ключ не отправлялся).
     if let Some(key) = sec_key_b64 {
         let accept = find_header(&headers, "sec-websocket-accept").unwrap_or_default();
+        // J (D-54): compute_accept тотальна (SHA1 + base64 не отбрасывают);
+        // ветка защитная.
         let expect = frame::compute_accept(key.as_bytes())?;
         if accept != expect {
             return Err(Error::BadAccept);
@@ -952,5 +958,134 @@ mod tests {
         );
         assert_eq!(find_header(&headers, "x-custom").as_deref(), Some("v"));
         assert_eq!(find_header(&headers, "missing"), None);
+    }
+
+    // --- D-54 б3 с1: фикстуры отказов I/O (региональные `?`-ветки) ---
+
+    /// AsyncWrite, всегда отбрасывающий запись.
+    struct FailWriteStream;
+
+    impl AsyncWrite for FailWriteStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("write fail")))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// AsyncWrite: запись успешна, flush отбрасывается.
+    struct FailFlushStream;
+
+    impl AsyncWrite for FailFlushStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("flush fail")))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// AsyncRead, всегда отбрасывающий чтение.
+    struct FailReadStream;
+
+    impl AsyncRead for FailReadStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("read fail")))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_upgrade_request_write_error_propagates() {
+        // Ошибка записи — прокидывается из write_all (D-54 б3 с1).
+        let mut stream = FailWriteStream;
+        let opts = UpgradeOptions {
+            host: "example.com".into(),
+            path: "/".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            write_upgrade_request(&mut stream, &opts).await,
+            Err(Error::Io(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn write_upgrade_request_flush_error_propagates() {
+        // Ошибка flush — прокидывается после успешной записи (D-54 б3 с1).
+        let mut stream = FailFlushStream;
+        let opts = UpgradeOptions {
+            host: "example.com".into(),
+            path: "/".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            write_upgrade_request(&mut stream, &opts).await,
+            Err(Error::Io(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_upgrade_response_read_error_propagates() {
+        // Ошибка чтения — прокидывается из stream.read (D-54 б3 с1).
+        let mut stream = FailReadStream;
+        let opts = UpgradeOptions::default();
+        assert!(matches!(
+            read_upgrade_response(&mut stream, &opts, Some(RFC_KEY)).await,
+            Err(Error::Io(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fail_fixtures_complete_async_write_surface() {
+        // Фикстуры реализуют полную AsyncWrite-поверхность: методы
+        // отказа (poll_flush/poll_shutdown) в сценариях выше не
+        // достигаются — прогоняем их напрямую (прецедент:
+        // `write_fixtures_delegate_flush_and_shutdown` в stream.rs).
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut write_fail = FailWriteStream;
+        assert!(matches!(
+            std::pin::Pin::new(&mut write_fail).poll_flush(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            std::pin::Pin::new(&mut write_fail).poll_shutdown(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        let mut flush_fail = FailFlushStream;
+        assert!(matches!(
+            std::pin::Pin::new(&mut flush_fail).poll_shutdown(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
     }
 }
