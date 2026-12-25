@@ -49,6 +49,22 @@ pub enum RipsError {
     #[error("ipv6 extension header type {0} is not supported by this stack")]
     Ipv6ExtUnsupported(u8),
 
+    // ============================ TCP ============================
+    #[error("tcp segment too short: need {needed} bytes, have {available}")]
+    TcpTooShort { needed: usize, available: usize },
+
+    #[error(
+        "tcp data offset {data_offset} invalid: header must be at least 20 bytes and fit within the {available}-byte segment"
+    )]
+    TcpBadDataOffset {
+        data_offset: usize,
+        available: usize,
+    },
+
+    // ================= checksum maintenance =================
+    #[error("checksum address update failed: {reason}")]
+    ChecksumAddressUpdate { reason: &'static str },
+
     // ========================= fragments =========================
     #[error("ipv6 fragment malformed: {reason}")]
     FragmentMalformed { reason: &'static str },
@@ -142,6 +158,26 @@ mod tests {
                     reason: "prefix length out of range",
                 },
                 "invalid CIDR prefix: prefix length out of range",
+            ),
+            (
+                RipsError::TcpTooShort {
+                    needed: 20,
+                    available: 7,
+                },
+                "tcp segment too short: need 20 bytes, have 7",
+            ),
+            (
+                RipsError::TcpBadDataOffset {
+                    data_offset: 16,
+                    available: 20,
+                },
+                "tcp data offset 16 invalid: header must be at least 20 bytes and fit within the 20-byte segment",
+            ),
+            (
+                RipsError::ChecksumAddressUpdate {
+                    reason: "address lengths differ",
+                },
+                "checksum address update failed: address lengths differ",
             ),
         ];
         for (err, want) in cases {

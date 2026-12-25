@@ -62,6 +62,68 @@ pub fn verify_with_field(header: &[u8], field_offset: usize) -> bool {
     header.len() >= field_offset + 2 && verify(header)
 }
 
+/// Running one's complement sum seeded with `initial` (already-folded
+/// partial checksum), folded to 16 bits. Mirrors the reference
+/// `Checksum(data, partial)` accumulation used to combine pseudo-header,
+/// header, and payload contributions (RFC 1071 section 3, additive
+/// associativity).
+#[must_use]
+pub fn sum_with(data: &[u8], initial: u16) -> u16 {
+    fold(sum_raw(data) + u32::from(initial))
+}
+
+/// Combines two folded partial checksums into one (RFC 1071 section 3:
+/// addition is associative; carries fold back in).
+#[must_use]
+pub fn combine(a: u16, b: u16) -> u16 {
+    fold(u32::from(a) + u32::from(b))
+}
+
+/// Pseudo-header checksum for a transport-layer checksum (RFC 793 section
+/// 7.1 for TCP, RFC 768/2460 section 8.1 for UDP, RFC 4443 for ICMPv6):
+/// sum of source address, destination address, protocol-specific zero
+/// padding + protocol number, and the transport length as a big-endian
+/// 16-bit word.
+#[must_use]
+pub fn pseudo_header_checksum(protocol: u8, src: &[u8], dst: &[u8], total_len: u16) -> u16 {
+    let mut xsum = sum(src);
+    xsum = sum_with(dst, xsum);
+    xsum = sum_with(&total_len.to_be_bytes(), xsum);
+    sum_with(&[0, protocol], xsum)
+}
+
+/// Incremental update of a checksum after a 16-bit word changed in place
+/// (RFC 1071 section 3 paragraph 4): `C' = C + (-old) + new`. The value
+/// must have started at a 2-byte boundary of the summed buffer.
+#[must_use]
+pub fn update_u16(xsum: u16, old: u16, new: u16) -> u16 {
+    if old == new {
+        return xsum;
+    }
+    combine(xsum, combine(new, !old))
+}
+
+/// Incremental update of a checksum after an address field changed in
+/// place (RFC 1071 section 3 paragraph 4, applied per 2-byte word).
+///
+/// Both addresses must have the same even length (IPv4: 4 bytes, IPv6:
+/// 16 bytes). Unlike the reference implementation (which panics on a
+/// contract violation), this returns `None` - fail-closed without
+/// panics (D-35).
+#[must_use]
+pub fn update_address(xsum: u16, old: &[u8], new: &[u8]) -> Option<u16> {
+    if old.len() != new.len() || !old.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut xsum = xsum;
+    for i in (0..old.len()).step_by(2) {
+        let old_word = u16::from_be_bytes([old[i], old[i + 1]]);
+        let new_word = u16::from_be_bytes([new[i], new[i + 1]]);
+        xsum = update_u16(xsum, old_word, new_word);
+    }
+    Some(xsum)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +234,99 @@ mod tests {
         ab.extend_from_slice(&b);
         assert_eq!(sum_raw(&ab), sum_raw(&a) + sum_raw(&b));
         assert_eq!(fold(sum_raw(&ab)), fold(sum_raw(&a)) + fold(sum_raw(&b)));
+    }
+
+    // ---------- C.4 additions: running sums, pseudo-header,
+    // ---------- incremental updates (hand-computed vectors).
+
+    #[test]
+    fn sum_with_seeds_and_folds() {
+        // sum_with(data, 0) == sum(data).
+        let data = [0x01, 0x02, 0x03, 0x04];
+        assert_eq!(sum_with(&data, 0), sum(&data)); // 0x0102 + 0x0304 = 0x0406
+        assert_eq!(sum_with(&data, 0x0003), 0x0409);
+        // Carry folds through the seed: 0xffff + 1 -> 0x0000 + 1.
+        assert_eq!(sum_with(&[0xff, 0xff], 0x0001), 0x0001);
+        // Empty data with nonzero seed is the seed itself.
+        assert_eq!(sum_with(&[], 0x1234), 0x1234);
+    }
+
+    #[test]
+    fn combine_algebra() {
+        assert_eq!(combine(0xffff, 0x0001), 0x0001); // carry folds
+        assert_eq!(combine(0x8000, 0x8000), 0x0001); // 0x10000 -> 0x0000 + 1
+        assert_eq!(combine(0x1234, 0x0000), 0x1234); // identity
+        // Commutativity and associativity on a small set.
+        assert_eq!(combine(0xabcd, 0x4321), combine(0x4321, 0xabcd));
+        assert_eq!(
+            combine(combine(0xffff, 0x0002), 0x0003),
+            combine(0x0002, combine(0xffff, 0x0003))
+        );
+    }
+
+    #[test]
+    fn pseudo_header_hand_computed() {
+        // src 192.0.2.1, dst 192.0.2.2, protocol 6 (TCP), len 20:
+        // sum(src)  = 0xc000 + 0x0201 = 0xc201
+        // + dst     = 0xc000 + 0x0202 -> acc 0x18403 -> fold 0x8404
+        // + len BE  = 0x0014 -> 0x8418
+        // + [0, 6]  = 0x0006 -> 0x841e
+        assert_eq!(
+            pseudo_header_checksum(6, &[192, 0, 2, 1], &[192, 0, 2, 2], 20),
+            0x841e
+        );
+        // All-zero addresses, protocol 6, len 20: only 0x0014 + 0x0006.
+        assert_eq!(pseudo_header_checksum(6, &[0; 4], &[0; 4], 20), 0x001a);
+        // IPv6 pseudo-header shape: 16-byte addresses fold as 8 words
+        // each; all-zero v6 with protocol 58 and len 8: 0x0008 + 0x003a.
+        assert_eq!(
+            pseudo_header_checksum(58, &[0; 16], &[0; 16], 8),
+            0x0008 + 0x003a
+        );
+    }
+
+    #[test]
+    fn update_u16_algebra() {
+        // C' = C + (-old) + new.
+        assert_eq!(update_u16(0x0000, 0x0001, 0x0002), 0x0001);
+        // old == new is the identity.
+        assert_eq!(update_u16(0x1234, 0x00aa, 0x00aa), 0x1234);
+        // Removing 0xffff is a no-op in one's complement (-0xffff == 0).
+        assert_eq!(update_u16(0x0005, 0xffff, 0x0000), 0x0005);
+        // Property: incremental update equals recomputation over the
+        // mutated buffer.
+        let initial = 0x0007u16;
+        let mut buf = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let before = sum_with(&buf, initial);
+        let old_word = u16::from_be_bytes([buf[2], buf[3]]); // 0x3344
+        let new_word = 0x9911u16;
+        buf[2] = 0x99;
+        buf[3] = 0x11;
+        let after = sum_with(&buf, initial);
+        assert_eq!(after, update_u16(before, old_word, new_word));
+    }
+
+    #[test]
+    fn update_address_v4_and_v6() {
+        // v4: second word changes 0x0201 -> 0x0202.
+        let old = [192, 0, 2, 1];
+        let new = [192, 0, 2, 2];
+        let initial = 0x0009u16;
+        let before = sum_with(&old, initial);
+        let updated = update_address(before, &old, &new).expect("even equal lengths");
+        assert_eq!(updated, sum_with(&new, initial));
+        // v6: 16-byte addresses (2001:db8:: repeated four times).
+        let pattern = [0x20u8, 0x01, 0x0d, 0xb8];
+        let old6: [u8; 16] = std::array::from_fn(|i| pattern[i % 4]);
+        let mut new6 = old6;
+        new6[15] = 0x01;
+        let before6 = sum_with(&old6, initial);
+        let updated6 = update_address(before6, &old6, &new6).expect("even lengths");
+        assert_eq!(updated6, sum_with(&new6, initial));
+        // Contract violations: None, never a panic.
+        assert!(update_address(0, &[1, 2, 3, 4], &[1, 2, 3]).is_none()); // length differs
+        assert!(update_address(0, &[1, 2, 3], &[4, 5, 6]).is_none()); // odd length
+        // No-op address change keeps the checksum.
+        assert_eq!(update_address(before, &old, &old), Some(before));
     }
 }

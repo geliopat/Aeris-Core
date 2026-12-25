@@ -54,5 +54,7 @@ pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_ext;
 pub mod route;
+pub mod seqnum;
+pub mod tcp;
 
 pub use error::RipsError;
