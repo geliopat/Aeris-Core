@@ -356,6 +356,8 @@ pub fn decode_frame(input: &[u8], offset: usize) -> Result<(Frame, usize)> {
             return Err(MuxError::protocol("insufficient metadata for target"));
         }
         mp = meta_start + 4;
+        // J (D-54): внутреннее чтение защитное — проверка `meta_len < 8`
+        // выше гарантирует границы метаданных.
         let network = MuxNetwork::from_byte(read_u8(input, &mut mp)?)?;
         let (port, address) = aeris_vless::decode_addrport(input, &mut mp)?;
         target = Some(Target {
@@ -372,6 +374,8 @@ pub fn decode_frame(input: &[u8], offset: usize) -> Result<(Frame, usize)> {
             if mp >= meta_end || input[mp] == 0 {
                 break;
             }
+            // J (D-54): внутреннее чтение защитное — условие цикла
+            // `mp < meta_end` гарантирует границу.
             let network = MuxNetwork::from_byte(read_u8(input, &mut mp)?)?;
             let (port, address) = aeris_vless::decode_addrport(input, &mut mp)?;
             let t = Target {
@@ -915,5 +919,125 @@ mod tests {
         assert!(decode_frame(&[0x00, 0x00], 0).is_err());
         // meta_len=2 в границах, но байт options отсутствует (read_u8).
         assert!(decode_frame(&hex("0002000701"), 0).is_err());
+    }
+
+    // =====================================================================
+    // D-54 батч 3 срез 1 (раунд 2): региональные ветки ошибок декодера
+    // и encode-позиций метаданных.
+    // =====================================================================
+
+    #[test]
+    fn oversized_domain_rejected_per_encode_slot() {
+        // encode_addrport отбрасывает домен > 255 байт
+        // (MAX_DOMAIN_LEN); каждая позиция метаданных — отдельная
+        // региональная `?`-ветка.
+        let long = aeris_vless::Address::Domain("a".repeat(256));
+
+        // Target (New).
+        let frame = Frame {
+            session_id: 1,
+            status: FrameStatus::New,
+            options: FrameOptions::default(),
+            target: Some(Target {
+                network: MuxNetwork::Tcp,
+                port: 80,
+                address: long.clone(),
+            }),
+            source: None,
+            local: None,
+            global_id: None,
+            payload: None,
+        };
+        let mut out = Vec::new();
+        assert_eq!(encode_frame(&frame, &mut out).unwrap_err().kind(), "vless");
+
+        // Source (New): target валиден, source — переростший домен.
+        let frame = Frame {
+            session_id: 1,
+            status: FrameStatus::New,
+            options: FrameOptions::default(),
+            target: Some(domain_target(80, "example.test")),
+            source: Some(Target {
+                network: MuxNetwork::Udp,
+                port: 53,
+                address: long.clone(),
+            }),
+            local: None,
+            global_id: None,
+            payload: None,
+        };
+        let mut out = Vec::new();
+        assert_eq!(encode_frame(&frame, &mut out).unwrap_err().kind(), "vless");
+
+        // Local (New): target+source валидны, local — переростший домен.
+        let frame = Frame {
+            session_id: 1,
+            status: FrameStatus::New,
+            options: FrameOptions::default(),
+            target: Some(domain_target(80, "example.test")),
+            source: Some(Target {
+                network: MuxNetwork::Tcp,
+                port: 443,
+                address: aeris_vless::Address::Ipv4([127, 0, 0, 1]),
+            }),
+            local: Some(Target {
+                network: MuxNetwork::Tcp,
+                port: 8080,
+                address: long.clone(),
+            }),
+            global_id: None,
+            payload: None,
+        };
+        let mut out = Vec::new();
+        assert_eq!(encode_frame(&frame, &mut out).unwrap_err().kind(), "vless");
+
+        // Keep с UDP-целью: переростший домен.
+        let frame = Frame {
+            session_id: 1,
+            status: FrameStatus::Keep,
+            options: FrameOptions::default(),
+            target: Some(Target {
+                network: MuxNetwork::Udp,
+                port: 5353,
+                address: long,
+            }),
+            source: None,
+            local: None,
+            global_id: None,
+            payload: None,
+        };
+        let mut out = Vec::new();
+        assert_eq!(encode_frame(&frame, &mut out).unwrap_err().kind(), "vless");
+    }
+
+    #[test]
+    fn truncated_header_reads_fail_closed() {
+        // meta_len-поле обрезано (< 2 байт): read_u16_be отбрасывает.
+        assert!(decode_frame(&[0x00], 0).is_err());
+        // Статус-байт отсутствует (meta_len=2: только session-блок).
+        assert!(decode_frame(&hex("00020007"), 0).is_err());
+    }
+
+    #[test]
+    fn source_slot_decode_errors_fail_closed() {
+        // Source-слот: неизвестный network-байт (метаданные:
+        // session(2)+status(1)+options(1)+target(8)+source-network(1)).
+        let input = hex("000d000701000101bb017f00000105");
+        assert_eq!(decode_frame(&input, 0).unwrap_err().kind(), "protocol");
+        // Source-слот: невалидный семейный байт адреса
+        // (+ source-network(1)+port(2)+family(1)).
+        let input = hex("0010000701000101bb017f00000101005005");
+        assert_eq!(decode_frame(&input, 0).unwrap_err().kind(), "vless");
+    }
+
+    #[test]
+    fn data_option_without_length_prefix_fails_closed() {
+        // Data-опция, но байты data_len отсутствуют (meta_end совпадает
+        // с концом входа): read_u16_be отбрасывает.
+        let input = hex("000400070201");
+        assert_eq!(
+            decode_frame(&input, 0).unwrap_err().kind(),
+            "unexpected-eof"
+        );
     }
 }

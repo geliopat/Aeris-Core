@@ -138,6 +138,8 @@ impl Carrier {
             global_id: None,
             payload: None,
         };
+        // J (D-54): End-кадр не содержит target/payload — encode_frame
+        // для него не отбрасывает; ветка защитная.
         encode_frame(&frame, &mut self.out)?;
         self.sessions.insert(session_id, SessionState::Closed);
         Ok(())
@@ -428,5 +430,33 @@ mod tests {
         let mut receiver = Carrier::new();
         let events = receiver.receive(&wire).unwrap();
         assert_eq!(events, vec![Inbound::Control { session_id: 31 }]);
+    }
+
+    // =====================================================================
+    // D-54 батч 3 срез 1 (раунд 2): региональные ветки ошибок Carrier.
+    // =====================================================================
+
+    #[test]
+    fn open_with_oversized_domain_fails_closed() {
+        // encode_addrport отбрасывает домен > 255 — open() прокидывает
+        // ошибку; сессия не создаётся (раунд 2: `?`-ветка encode).
+        let mut c = Carrier::new();
+        let oversized = Target {
+            network: MuxNetwork::Tcp,
+            port: 80,
+            address: Address::Domain("a".repeat(256)),
+        };
+        let err = c.open(oversized).unwrap_err();
+        assert_eq!(err.kind(), "vless");
+        assert!(!c.is_open(1));
+    }
+
+    #[test]
+    fn receive_invalid_wire_fails_closed() {
+        // Битый статус-байт во входе — decode_frame отбрасывает,
+        // receive прокидывает (раунд 2: `?`-ветка декода).
+        let mut c = Carrier::new();
+        let wire = vec![0x00, 0x04, 0x00, 0x09, 0x7f, 0x00];
+        assert!(c.receive(&wire).is_err());
     }
 }
