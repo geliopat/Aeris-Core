@@ -48,6 +48,8 @@ impl RealityConfig {
             let mut out = [0u8; 32];
             for i in 0..32 {
                 out[i] = u8::from_str_radix(&t[i * 2..i * 2 + 2], 16)
+                    // J (D-54 б3 с2): the guard above admits ASCII hexdigits
+                    // only, so from_str_radix(radix 16) cannot fail here.
                     .map_err(|_| Error::InvalidPublicKey)?;
             }
             return Ok(out);
@@ -156,6 +158,48 @@ mod tests {
         assert!(RealityConfig::parse_key32("").is_err());
     }
 
+    /// Characters outside the base64url-no-pad alphabet must hit the
+    /// decoder's invalid-character branch and fail closed — including
+    /// standard-base64 `+`/`/` and `=` padding, which Xray keys never carry.
+    #[test]
+    fn parse_key32_invalid_base64_chars_fail() {
+        assert!(matches!(
+            RealityConfig::parse_key32("not!base64!chars!here!!"),
+            Err(Error::InvalidPublicKey)
+        ));
+        // 44 chars with '=' padding: not the no-pad alphabet
+        let padded = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        assert_eq!(padded.len(), 44);
+        assert!(RealityConfig::parse_key32(padded).is_err());
+        // standard alphabet '+' inside an otherwise valid-length string
+        assert!(RealityConfig::parse_key32("AAAAAAAAAAAAAAAAAAAA+AAAAAAAAAAAAAAAAAA").is_err());
+    }
+
+    /// A base64url-no-pad string that decodes to the wrong byte count
+    /// (31 bytes here) must be rejected by the length filter, not silently
+    /// truncated or padded.
+    #[test]
+    fn parse_key32_base64_wrong_length_fails() {
+        // 42 chars of 'A' decode to 31 bytes + 4 leftover bits.
+        let b64_31 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert_eq!(b64_31.len(), 42);
+        assert!(matches!(
+            RealityConfig::parse_key32(b64_31),
+            Err(Error::InvalidPublicKey)
+        ));
+    }
+
+    /// Uppercase hex and surrounding whitespace take the same parse path
+    /// as the lowercase fixture above.
+    #[test]
+    fn parse_key32_uppercase_hex_trimmed() {
+        let hex = "  0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF  ";
+        let key = RealityConfig::parse_key32(hex).expect("trimmed uppercase hex");
+        assert_eq!(key[0], 0x01);
+        assert_eq!(key[15], 0xEF);
+        assert_eq!(key[31], 0xEF);
+    }
+
     #[test]
     fn parse_short_id_valid() {
         let sid = RealityConfig::parse_short_id("aabbccdd").expect("short id");
@@ -171,6 +215,34 @@ mod tests {
     #[test]
     fn parse_short_id_too_long_fails() {
         assert!(RealityConfig::parse_short_id("0123456789abcdef0").is_err());
+    }
+
+    /// Non-hex characters must be rejected by the dedicated branch (the
+    /// length guard alone would let short non-hex strings through).
+    #[test]
+    fn parse_short_id_non_hex_fails() {
+        assert!(matches!(
+            RealityConfig::parse_short_id("0x12345678"),
+            Err(Error::InvalidShortId)
+        ));
+        assert!(RealityConfig::parse_short_id("zz").is_err());
+        // a non-ASCII digit lookalike is not an ASCII hexdigit
+        assert!(RealityConfig::parse_short_id("００").is_err());
+    }
+
+    /// Empty input is valid (zero-padded to 8 bytes); uppercase hex and
+    /// surrounding whitespace are handled by the same parse path.
+    #[test]
+    fn parse_short_id_empty_uppercase_trimmed() {
+        assert_eq!(RealityConfig::parse_short_id("").expect("empty"), [0u8; 8]);
+        assert_eq!(
+            RealityConfig::parse_short_id("AABBCCDDEEFF0011").expect("uppercase"),
+            [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11]
+        );
+        assert_eq!(
+            RealityConfig::parse_short_id("  aabb  ").expect("trimmed"),
+            [0xAA, 0xBB, 0, 0, 0, 0, 0, 0]
+        );
     }
 
     #[test]

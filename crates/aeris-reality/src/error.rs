@@ -98,3 +98,101 @@ impl Error {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every variant maps to a stable diagnostic field path. The map is
+    /// the observable contract of `Error::field` (paths only, never
+    /// values — see the module docs); pinning it keeps diagnostics
+    /// greppable and proves every match arm is reachable.
+    #[test]
+    fn field_paths_per_variant() {
+        let cases: [(Error, &str); 17] = [
+            (Error::InvalidPublicKey, "public_key"),
+            (Error::InvalidShortId, "session_id"),
+            (Error::SessionSeal, "session_id"),
+            (Error::SessionOpen, "session_id"),
+            (Error::SessionPlaintextLength, "session_id"),
+            (Error::AuthKeyDerivation, "auth_key"),
+            (Error::TimestampExpired, "timestamp"),
+            (Error::ShortIdMismatch, "short_id"),
+            (Error::CertHmacMismatch, "certificate"),
+            (Error::MldsaVerifyFailed, "certificate.extensions"),
+            (Error::InvalidMldsaKey, "mldsa65"),
+            (Error::Handshake, "tls"),
+            (
+                Error::ServerAlert {
+                    level: 2,
+                    description: 40,
+                },
+                "tls",
+            ),
+            (Error::Io(std::io::ErrorKind::BrokenPipe), "transport"),
+            (Error::Timeout, "deadline"),
+            (Error::RecordTooLarge, "payload"),
+            (
+                Error::Config {
+                    field: "public_key",
+                },
+                "config",
+            ),
+        ];
+        for (err, expected) in &cases {
+            assert_eq!(err.field(), *expected, "field path for {err:?}");
+        }
+    }
+
+    /// Variants carrying typed payloads must surface them in `Display`
+    /// (the kind, the alert bytes, the config field name) while carrying
+    /// no secret material — no variant holds key bytes at all.
+    #[test]
+    fn display_formats_typed_payloads() {
+        let io = Error::Io(std::io::ErrorKind::ConnectionReset).to_string();
+        assert!(io.contains("ConnectionReset"), "{io}");
+        let alert = Error::ServerAlert {
+            level: 2,
+            description: 42,
+        }
+        .to_string();
+        assert!(alert.contains('2') && alert.contains("42"), "{alert}");
+        let cfg = Error::Config {
+            field: "server_name",
+        }
+        .to_string();
+        assert!(cfg.contains("server_name"), "{cfg}");
+    }
+
+    /// Every variant renders a non-empty message (diagnostics contract:
+    /// `thiserror` messages exist for all arms).
+    #[test]
+    fn display_non_empty_for_every_variant() {
+        let errors = [
+            Error::InvalidPublicKey,
+            Error::InvalidShortId,
+            Error::SessionSeal,
+            Error::SessionOpen,
+            Error::SessionPlaintextLength,
+            Error::AuthKeyDerivation,
+            Error::TimestampExpired,
+            Error::ShortIdMismatch,
+            Error::CertHmacMismatch,
+            Error::MldsaVerifyFailed,
+            Error::InvalidMldsaKey,
+            Error::Handshake,
+            Error::ServerAlert {
+                level: 1,
+                description: 0,
+            },
+            Error::Io(std::io::ErrorKind::UnexpectedEof),
+            Error::Timeout,
+            Error::RecordTooLarge,
+            Error::Config { field: "short_id" },
+        ];
+        for err in &errors {
+            assert!(!err.to_string().is_empty(), "empty display for {err:?}");
+            assert!(!err.field().is_empty(), "empty field for {err:?}");
+        }
+    }
+}

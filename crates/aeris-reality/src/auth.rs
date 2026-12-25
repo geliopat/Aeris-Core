@@ -29,6 +29,8 @@ pub fn generate_ephemeral_keypair() -> Result<EphemeralKeyPair, Error> {
         agreement::PrivateKey::generate(&agreement::X25519).map_err(|_| Error::Handshake)?;
     let public_key = private_key
         .compute_public_key()
+        // J (D-54 б3 с2): a CSPRNG-generated X25519 private key always has
+        // a computable public key; the failure branch is defensive only.
         .map_err(|_| Error::Handshake)?;
     Ok(EphemeralKeyPair {
         private_key,
@@ -59,9 +61,13 @@ pub fn derive_auth_key(
     let prk = salt.extract(shared_secret);
     let okm = prk
         .expand(&[b"REALITY"], Key32)
+        // J (D-54 б3 с2): HKDF-Expand fails only when the output exceeds
+        // 255 * Hash.len(); Key32 asks for 32 bytes, always within limits.
         .map_err(|_| Error::AuthKeyDerivation)?;
     let mut auth_key = [0u8; 32];
     okm.fill(&mut auth_key)
+        // J (D-54 б3 с2): fill writes exactly Key32.len() bytes into a
+        // same-length buffer; the failure branch is defensive only.
         .map_err(|_| Error::AuthKeyDerivation)?;
     Ok(auth_key)
 }
@@ -77,6 +83,8 @@ pub fn compute_shared_secret(
 ) -> Result<[u8; 32], Error> {
     agreement::agree(client_private, server_public, Error::Handshake, |bytes| {
         if bytes.len() != 32 {
+            // J (D-54 б3 с2): X25519 ECDH yields exactly 32 bytes or fails
+            // inside `agree`; the length guard is unreachable defensive code.
             return Err(Error::Handshake);
         }
         let mut arr = [0u8; 32];
@@ -160,6 +168,22 @@ mod tests {
         let zero_key = parse_server_public_key(&[0u8; 32]);
         let result = compute_shared_secret(kp.private_key(), &zero_key);
         assert!(result.is_err(), "zero public key must fail ECDH");
+    }
+
+    /// Happy path through the `agree` callback: a genuine curve point
+    /// yields the 32-byte shared secret deterministically. The public key
+    /// is the fixed interop scalar ([0x5d; 32] in `tests/xray_reality_server.rs`)
+    /// run through the same RFC 7748 scalar multiplication.
+    #[test]
+    fn compute_shared_secret_valid_key_succeeds() {
+        let kp = generate_ephemeral_keypair().expect("kp");
+        let bob = torajs_crypto::x25519::SecretKey::from_bytes([0x5du8; 32]);
+        let bob_pub = bob.public_key();
+        let server_pub = parse_server_public_key(bob_pub.as_bytes());
+        let s1 = compute_shared_secret(kp.private_key(), &server_pub).expect("ecdh");
+        let s2 = compute_shared_secret(kp.private_key(), &server_pub).expect("ecdh");
+        assert_eq!(s1, s2, "ECDH must be deterministic");
+        assert_ne!(s1, [0u8; 32], "shared secret must not be all zeros");
     }
 
     #[test]
