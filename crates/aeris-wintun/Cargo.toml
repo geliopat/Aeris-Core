@@ -1,0 +1,22 @@
+[package]
+name = "aeris-wintun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Wintun FFI boundary (TUN-02, stage 9): the official signed wintun.dll is
+# loaded at runtime through the documented API (UPSTREAM-LICENSES:
+# prebuilt-binaries license permits distribution alongside software using
+# the permitted API; source pin ec0a6b9 in UPSTREAM.md). Declarations
+# verified against the pinned revision (api/wintun.h + api/exports.def).
+# windows-sys supplies only the loader/wait primitives - Wintun itself is
+# not a Win32 API surface, so its symbols are resolved manually.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.101.0", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+thiserror = "2"
