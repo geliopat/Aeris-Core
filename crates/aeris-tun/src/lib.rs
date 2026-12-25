@@ -9,6 +9,13 @@
 //! {cubic, bbr, bbr3} with the reference mapping (`reno` -> cubic plus
 //! an explicit diagnostic; owner decision 25.12, PARITY §8).
 //!
+//! Slice C.5a (25.12): route planning (TUN-02) — the `routes` module
+//! builds the OS route plan (auto-route covers, exclusion set
+//! difference, gateway derivation, strict-route WFP flag) from the
+//! derived wiring; the mixed-family `route-address`/`route-exclude-
+//! address` lists split by family at the wiring boundary (reference
+//! `[]netip.Prefix` parity).
+//!
 //! Reference basis (clean-room semantics research, pinned revisions):
 //! - Mihomo `af0c8cd6` (v1.19.35) `config.RawTun`/`parseTun`/`parseIPV6`
 //!   — field set, TUN IPv4 address derivation (fake-ip range -> /30),
@@ -36,10 +43,11 @@ mod config;
 mod congestion;
 mod error;
 mod resolve;
+mod routes;
 mod stack;
 
 pub use config::{
-    Ipv4Cidr, Ipv6Cidr, RawTunConfig, TunBuildOptions, TunConfig, TunWiring, UnsignedRange,
+    IpCidr, Ipv4Cidr, Ipv6Cidr, RawTunConfig, TunBuildOptions, TunConfig, TunWiring, UnsignedRange,
 };
 pub use congestion::{CongestionAlgorithm, CongestionParseNote};
 pub use error::TunError;
@@ -47,4 +55,5 @@ pub use resolve::{
     DiagnosticKind, StackAvailability, StackDiagnostic, StackResolution,
     congestion_note_diagnostic, resolve_stack,
 };
+pub use routes::{RoutePlan, derive_gateway_v4, derive_gateway_v6, subtract_v4, subtract_v6};
 pub use stack::{ParseNote, TunStack};

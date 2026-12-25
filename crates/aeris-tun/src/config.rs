@@ -58,6 +58,21 @@ pub struct Ipv6Cidr {
     pub bits: u8,
 }
 
+/// A CIDR prefix of either address family — the typed mirror of the
+/// reference `[]netip.Prefix` fields that accept mixed input (mihomo
+/// `RawTun.RouteAddress`/`RouteExcludeAddress`, pinned rev `af0c8cd6`).
+/// The family split mirrors the reference `Filter(Is4)`/`Filter(Is6)`
+/// cut (mihomo `listener/sing_tun/server.go`): a pure dotted-quad
+/// spelling is IPv4, everything else `netip` would parse (including
+/// IPv4-mapped v6 spellings such as `::ffff:1.2.3.4`) is IPv6.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IpCidr {
+    /// IPv4 variant.
+    V4(Ipv4Cidr),
+    /// IPv6 variant.
+    V6(Ipv6Cidr),
+}
+
 /// An inclusive range of unsigned endpoints (UID / port lists).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnsignedRange {
@@ -129,6 +144,44 @@ fn parse_ipv6_cidr(value: &str, field: &'static str) -> Result<Ipv6Cidr, TunErro
         ));
     }
     Ok(Ipv6Cidr { addr, bits })
+}
+
+/// Parse a CIDR prefix of either family (mixed `route-address` lists).
+/// Pure dotted-quad spellings resolve to IPv4 first; everything else
+/// that `netip` would parse as IPv6 (including `::ffff:a.b.c.d`
+/// v4-mapped forms, which `netip.Is4()` rejects) resolves to IPv6 —
+/// parity with the reference family split.
+fn parse_ip_cidr(value: &str, field: &'static str) -> Result<IpCidr, TunError> {
+    let (addr_part, bits_part) = value.split_once('/').ok_or_else(|| {
+        invalid(
+            field,
+            format!("\"{value}\" is not a CIDR prefix (missing \"/\")"),
+        )
+    })?;
+    if let Ok(addr) = addr_part.parse::<Ipv4Addr>() {
+        let bits = parse_prefix_bits(bits_part, field)?;
+        if bits > 32 {
+            return Err(invalid(
+                field,
+                format!("IPv4 prefix length {bits} exceeds 32"),
+            ));
+        }
+        return Ok(IpCidr::V4(Ipv4Cidr { addr, bits }));
+    }
+    if let Ok(addr) = addr_part.parse::<Ipv6Addr>() {
+        let bits = parse_prefix_bits(bits_part, field)?;
+        if bits > 128 {
+            return Err(invalid(
+                field,
+                format!("IPv6 prefix length {bits} exceeds 128"),
+            ));
+        }
+        return Ok(IpCidr::V6(Ipv6Cidr { addr, bits }));
+    }
+    Err(invalid(
+        field,
+        format!("\"{addr_part}\" is not a valid IPv4 or IPv6 address"),
+    ))
 }
 
 /// Prefix-length grammar: pure ASCII digits (no sign, no whitespace),
@@ -505,12 +558,13 @@ pub struct TunConfig {
     pub loopback_address: Vec<IpAddr>,
     /// `tun.strict-route`.
     pub strict_route: bool,
-    /// `tun.route-address`.
-    pub route_address: Vec<Ipv4Cidr>,
+    /// `tun.route-address` (mixed-family list; the reference type is
+    /// `[]netip.Prefix`).
+    pub route_address: Vec<IpCidr>,
     /// `tun.route-address-set`.
     pub route_address_set: Vec<String>,
-    /// `tun.route-exclude-address`.
-    pub route_exclude_address: Vec<Ipv4Cidr>,
+    /// `tun.route-exclude-address` (mixed-family list).
+    pub route_exclude_address: Vec<IpCidr>,
     /// `tun.route-exclude-address-set`.
     pub route_exclude_address_set: Vec<String>,
     /// `tun.include-interface`.
@@ -584,10 +638,15 @@ pub struct TunWiring {
     pub inet6_addresses: Vec<Ipv6Cidr>,
     /// Loopback addresses.
     pub loopback_addresses: Vec<IpAddr>,
-    /// `tun.route-address`.
-    pub route_addresses: Vec<Ipv4Cidr>,
-    /// `tun.route-exclude-address`.
-    pub route_exclude_addresses: Vec<Ipv4Cidr>,
+    /// `tun.route-address` IPv4 entries (reference family split:
+    /// mihomo `Filter(Is4)` over the mixed list, order preserved).
+    pub route_addresses_v4: Vec<Ipv4Cidr>,
+    /// `tun.route-address` IPv6 entries (reference `Filter(Is6)`).
+    pub route_addresses_v6: Vec<Ipv6Cidr>,
+    /// `tun.route-exclude-address` IPv4 entries.
+    pub route_exclude_addresses_v4: Vec<Ipv4Cidr>,
+    /// `tun.route-exclude-address` IPv6 entries.
+    pub route_exclude_addresses_v6: Vec<Ipv6Cidr>,
     /// `tun.inet4-route-address`.
     pub inet4_route_addresses: Vec<Ipv4Cidr>,
     /// `tun.inet4-route-exclude-address`.
@@ -621,6 +680,11 @@ impl TunConfig {
                 .map(|item| parse_ipv6_cidr(item, field))
                 .collect::<Result<Vec<_>, _>>()
         };
+        let parse_mixed_list = |list: &[String], field: &'static str| {
+            list.iter()
+                .map(|item| parse_ip_cidr(item, field))
+                .collect::<Result<Vec<_>, _>>()
+        };
 
         // Validate the IPv6 list BEFORE the gate discards it: the
         // reference unmarshals (and type-errors) the raw values before
@@ -639,9 +703,9 @@ impl TunConfig {
             .map(|item| parse_ip_addr(item, "tun.loopback-address"))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let route_address = parse_v4_list(&raw.route_address, "tun.route-address")?;
+        let route_address = parse_mixed_list(&raw.route_address, "tun.route-address")?;
         let route_exclude_address =
-            parse_v4_list(&raw.route_exclude_address, "tun.route-exclude-address")?;
+            parse_mixed_list(&raw.route_exclude_address, "tun.route-exclude-address")?;
         let include_uid_range =
             parse_unsigned_ranges(&raw.include_uid_range, UID_MAX, "tun.include-uid-range")?;
         let exclude_uid_range =
@@ -759,18 +823,40 @@ impl TunConfig {
     ///
     /// [`Self::inet4_address`] always holds exactly one prefix (the
     /// derivation guarantees it), so the view exposes it directly.
+    /// The mixed-family `route-address`/`route-exclude-address` lists
+    /// are split by family here — the reference cut point (mihomo
+    /// `listener/sing_tun/server.go` `Filter(Is4)`/`Filter(Is6)`),
+    /// order preserved within each family.
     pub fn wiring(&self) -> TunWiring {
         let inet4_address = self
             .inet4_address
             .first()
             .copied()
             .expect("derivation guarantees exactly one IPv4 prefix");
+        let mut route_addresses_v4 = Vec::new();
+        let mut route_addresses_v6 = Vec::new();
+        let mut route_exclude_addresses_v4 = Vec::new();
+        let mut route_exclude_addresses_v6 = Vec::new();
+        for item in &self.route_address {
+            match *item {
+                IpCidr::V4(cidr) => route_addresses_v4.push(cidr),
+                IpCidr::V6(cidr) => route_addresses_v6.push(cidr),
+            }
+        }
+        for item in &self.route_exclude_address {
+            match *item {
+                IpCidr::V4(cidr) => route_exclude_addresses_v4.push(cidr),
+                IpCidr::V6(cidr) => route_exclude_addresses_v6.push(cidr),
+            }
+        }
         TunWiring {
             inet4_address,
             inet6_addresses: self.inet6_address.clone(),
             loopback_addresses: self.loopback_address.clone(),
-            route_addresses: self.route_address.clone(),
-            route_exclude_addresses: self.route_exclude_address.clone(),
+            route_addresses_v4,
+            route_addresses_v6,
+            route_exclude_addresses_v4,
+            route_exclude_addresses_v6,
             inet4_route_addresses: self.inet4_route_address.clone(),
             inet4_route_exclude_addresses: self.inet4_route_exclude_address.clone(),
             inet6_route_addresses: self.inet6_route_address.clone(),
@@ -1285,13 +1371,168 @@ mod tests {
             }
         );
         assert_eq!(wiring.inet6_addresses, config.inet6_address);
-        assert_eq!(wiring.route_addresses, vec![v4("0.0.0.0/1")]);
-        assert_eq!(wiring.route_exclude_addresses, vec![v4("192.168.0.0/16")]);
+        assert_eq!(wiring.route_addresses_v4, vec![v4("0.0.0.0/1")]);
+        assert!(wiring.route_addresses_v6.is_empty());
+        assert_eq!(
+            wiring.route_exclude_addresses_v4,
+            vec![v4("192.168.0.0/16")]
+        );
+        assert!(wiring.route_exclude_addresses_v6.is_empty());
         assert_eq!(wiring.inet4_route_addresses, vec![v4("10.0.0.0/8")]);
         assert_eq!(wiring.inet6_route_addresses, vec![v6("fd00::/8")]);
         assert!(wiring.inet4_route_exclude_addresses.is_empty());
         assert!(wiring.inet6_route_exclude_addresses.is_empty());
         assert!(wiring.loopback_addresses.is_empty());
+    }
+
+    #[test]
+    fn mixed_route_address_splits_by_family_order_preserved() {
+        // Parity with the reference `[]netip.Prefix` fields: mixed
+        // spellings are accepted and split family-wise at the wiring
+        // boundary (mihomo server.go Filter(Is4)/Filter(Is6)).
+        let raw = RawTunConfig {
+            route_address: vec![
+                "fd00::/8".to_owned(),
+                "10.0.0.0/8".to_owned(),
+                "192.168.0.0/16".to_owned(),
+                "fc00::/7".to_owned(),
+            ],
+            route_exclude_address: vec![
+                "10.1.0.0/16".to_owned(),
+                "fd00:1::/16".to_owned(),
+                "172.16.0.0/12".to_owned(),
+            ],
+            ..RawTunConfig::default()
+        };
+        let config = TunConfig::from_raw(&raw, &TunBuildOptions::default()).expect("builds");
+        assert_eq!(
+            config.route_address,
+            vec![
+                IpCidr::V6(v6("fd00::/8")),
+                IpCidr::V4(v4("10.0.0.0/8")),
+                IpCidr::V4(v4("192.168.0.0/16")),
+                IpCidr::V6(v6("fc00::/7")),
+            ]
+        );
+        let wiring = config.wiring();
+        // Order preserved within each family.
+        assert_eq!(
+            wiring.route_addresses_v4,
+            vec![v4("10.0.0.0/8"), v4("192.168.0.0/16")]
+        );
+        assert_eq!(
+            wiring.route_addresses_v6,
+            vec![v6("fd00::/8"), v6("fc00::/7")]
+        );
+        assert_eq!(
+            wiring.route_exclude_addresses_v4,
+            vec![v4("10.1.0.0/16"), v4("172.16.0.0/12")]
+        );
+        assert_eq!(wiring.route_exclude_addresses_v6, vec![v6("fd00:1::/16")]);
+    }
+
+    #[test]
+    fn v4_mapped_v6_spelling_resolves_to_v6_family() {
+        // netip.Is4() rejects v4-in-v6 spellings; parity: "::ffff:..."
+        // lands in the IPv6 family.
+        let raw = RawTunConfig {
+            route_address: vec!["::ffff:1.2.3.4/128".to_owned()],
+            ..RawTunConfig::default()
+        };
+        let config = TunConfig::from_raw(&raw, &TunBuildOptions::default()).expect("builds");
+        assert_eq!(
+            config.route_address,
+            vec![IpCidr::V6(Ipv6Cidr {
+                addr: "::ffff:1.2.3.4".parse().expect("valid v6"),
+                bits: 128,
+            })]
+        );
+        assert!(config.wiring().route_addresses_v4.is_empty());
+        assert_eq!(config.wiring().route_addresses_v6.len(), 1);
+    }
+
+    #[test]
+    fn mixed_route_address_rejects_invalid_spellings() {
+        // Missing slash.
+        let raw = RawTunConfig {
+            route_address: vec!["10.0.0.1".to_owned()],
+            ..RawTunConfig::default()
+        };
+        let err = TunConfig::from_raw(&raw, &TunBuildOptions::default())
+            .expect_err("missing slash rejected");
+        assert!(
+            matches!(err, TunError::InvalidField { field, .. } if field == "tun.route-address"),
+            "unexpected error: {err:?}"
+        );
+        // Neither family parses.
+        let raw = RawTunConfig {
+            route_address: vec!["10.0.0.256/8".to_owned()],
+            ..RawTunConfig::default()
+        };
+        assert!(TunConfig::from_raw(&raw, &TunBuildOptions::default()).is_err());
+        // v4 address with an over-long prefix.
+        let raw = RawTunConfig {
+            route_address: vec!["10.0.0.0/33".to_owned()],
+            ..RawTunConfig::default()
+        };
+        assert!(TunConfig::from_raw(&raw, &TunBuildOptions::default()).is_err());
+        // v6 address with an over-long prefix.
+        let raw = RawTunConfig {
+            route_address: vec!["fd00::/129".to_owned()],
+            ..RawTunConfig::default()
+        };
+        assert!(TunConfig::from_raw(&raw, &TunBuildOptions::default()).is_err());
+        // Exclude list uses the same grammar.
+        let raw = RawTunConfig {
+            route_exclude_address: vec!["not-an-ip/8".to_owned()],
+            ..RawTunConfig::default()
+        };
+        let err = TunConfig::from_raw(&raw, &TunBuildOptions::default())
+            .expect_err("invalid exclude rejected");
+        assert!(
+            matches!(err, TunError::InvalidField { field, .. }
+                if field == "tun.route-exclude-address"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn width_overflow_branches_and_loopback_propagation() {
+        // Prefix length within u32 but beyond u8 (the try_from branch).
+        let raw = RawTunConfig {
+            route_address: vec!["10.0.0.0/300".to_owned()],
+            ..RawTunConfig::default()
+        };
+        let err = TunConfig::from_raw(&raw, &TunBuildOptions::default())
+            .expect_err("u8-overflowing prefix rejected");
+        assert!(
+            matches!(err, TunError::InvalidField { field, .. } if field == "tun.route-address"),
+            "unexpected error: {err:?}"
+        );
+        // Range endpoint beyond u64 width (the parse map_err branch).
+        let raw = RawTunConfig {
+            exclude_uid_range: vec!["99999999999999999999999".to_owned()],
+            ..RawTunConfig::default()
+        };
+        let err = TunConfig::from_raw(&raw, &TunBuildOptions::default())
+            .expect_err("u64-overflowing endpoint rejected");
+        assert!(
+            matches!(err, TunError::InvalidField { field, .. }
+                if field == "tun.exclude-uid-range"),
+            "unexpected error: {err:?}"
+        );
+        // Invalid loopback address propagates through the collect.
+        let raw = RawTunConfig {
+            loopback_address: vec!["not-an-ip".to_owned()],
+            ..RawTunConfig::default()
+        };
+        let err = TunConfig::from_raw(&raw, &TunBuildOptions::default())
+            .expect_err("invalid loopback rejected");
+        assert!(
+            matches!(err, TunError::InvalidField { field, .. }
+                if field == "tun.loopback-address"),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]
