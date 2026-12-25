@@ -162,3 +162,32 @@ impl std::error::Error for Error {}
 
 /// Crate result alias.
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_kind_as_str_stable_names() {
+        // D-54 б3 с2: все шесть имён классификатора стабильны (машинные
+        // имена — часть диагностики, не секрет).
+        assert_eq!(ErrorKind::InvalidAddress.as_str(), "invalid_address");
+        assert_eq!(ErrorKind::BadCommand.as_str(), "bad_command");
+        assert_eq!(ErrorKind::Truncated.as_str(), "truncated");
+        assert_eq!(ErrorKind::OversizePacket.as_str(), "oversize_packet");
+        assert_eq!(ErrorKind::Eof.as_str(), "eof");
+        assert_eq!(ErrorKind::Io.as_str(), "io");
+    }
+
+    #[test]
+    fn error_detail_and_display() {
+        // D-54 б3 с2: detail() отдаёт статическую строку; Display
+        // форматирует `trojan: <kind> (<detail>)`; Error — std::error.
+        let e = Error::new(ErrorKind::BadCommand, "command byte");
+        assert_eq!(e.detail(), "command byte");
+        assert_eq!(e.kind(), ErrorKind::BadCommand);
+        assert_eq!(e.to_string(), "trojan: bad_command (command byte)");
+        let as_err: &dyn std::error::Error = &e;
+        assert!(as_err.to_string().starts_with("trojan: "));
+    }
+}

@@ -444,4 +444,354 @@ mod tests {
         let n = session.read(&mut buf).await.expect("read");
         assert_eq!(n, 0);
     }
+
+    // -----------------------------------------------------------------------
+    // D-54 б3 с2: фикстуры и тесты отказных/буферных путей.
+    // -----------------------------------------------------------------------
+
+    /// Поток с инжектированными отказами чтения/записи.
+    ///
+    /// Запись «успешна» (заявляет полную длину) если `write_err` не задан;
+    /// чтение падает с `read_err` если задан, иначе отдаёт EOF (0 байт).
+    struct FailStream {
+        read_err: Option<std::io::Error>,
+        write_err: Option<std::io::Error>,
+    }
+
+    /// Извлечь ошибку из результата сессии без Debug-гранса на T
+    /// (D-54 б3 с2: `unwrap_err` требует `T: Debug`, а сессии его не несут).
+    fn session_err<T>(r: Result<T>) -> Error {
+        match r {
+            Ok(_) => panic!("expected an error, got Ok"),
+            Err(e) => e,
+        }
+    }
+
+    impl AsyncRead for FailStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match &self.read_err {
+                Some(e) => std::task::Poll::Ready(Err(std::io::Error::new(e.kind(), "injected"))),
+                None => std::task::Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    impl AsyncWrite for FailStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            match &self.write_err {
+                Some(e) => std::task::Poll::Ready(Err(std::io::Error::new(e.kind(), "injected"))),
+                None => std::task::Poll::Ready(Ok(buf.len())),
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn debug_output_is_redacted() {
+        // D-54 б3 с2: Debug не раскрывает ключ (AGENTS §2, секреты).
+        let client = TrojanClient::new("password");
+        let rendered = format!("{client:?}");
+        assert!(rendered.contains("<redacted>"));
+        let key = String::from_utf8_lossy(client.key()).into_owned();
+        assert!(!rendered.contains(&key));
+    }
+
+    #[tokio::test]
+    async fn udp_recv_hard_address_error_propagates() {
+        // D-54 б3 с2: не-Truncated ошибка read_addrport (неизвестный
+        // семейный байт) прокидывается из recv немедленно.
+        let (client_side, mut server_side) = duplex(65_536);
+        let client = TrojanClient::new("password");
+        let addr = Address::V4([9, 9, 9, 9]);
+        let mut session = client
+            .connect_udp(client_side, &addr, 53)
+            .await
+            .expect("connect");
+        // atyp=0x7f — байт Mux-слушателя Mihomo, клиент его не шлёт.
+        server_side
+            .write_all(b"\x7f\x00\x00\x00\x00\x00\x00\x00")
+            .await
+            .expect("write");
+        server_side.flush().await.expect("flush");
+        let err = session_err(session.recv().await);
+        assert_eq!(err.kind(), ErrorKind::InvalidAddress);
+    }
+
+    #[tokio::test]
+    async fn fail_stream_read_none_arm_reports_eof() {
+        // D-54 б3 с2: ветка None у чтения фикстуры — 0 байт = EOF.
+        let client = TrojanClient::new("password");
+        let addr = Address::V4([1, 1, 1, 1]);
+        let mut stream = FailStream {
+            read_err: None,
+            write_err: None,
+        };
+        let mut session = client
+            .connect_tcp(&mut stream, &addr, 80)
+            .await
+            .expect("connect");
+        let mut buf = [0u8; 16];
+        let n = session.read(&mut buf).await.expect("read");
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn fail_fixture_supports_shutdown() {
+        // D-54 б3 с2: фикстура реализует всю AsyncWrite-поверхность
+        // (прецедент: write_fixtures_delegate_flush_and_shutdown).
+        let mut stream = FailStream {
+            read_err: None,
+            write_err: None,
+        };
+        stream.shutdown().await.expect("shutdown");
+        stream.flush().await.expect("flush");
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_write_error_maps_to_io_kind() {
+        // D-54 б3 с2: io_to_error — не-EOF ветка (Io).
+        let client = TrojanClient::new("password");
+        let addr = Address::V4([1, 1, 1, 1]);
+        let mut stream = FailStream {
+            read_err: None,
+            write_err: Some(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            )),
+        };
+        let err = session_err(client.connect_tcp(&mut stream, &addr, 80).await);
+        assert_eq!(err.kind(), ErrorKind::Io);
+    }
+
+    #[tokio::test]
+    async fn connect_udp_write_error_maps_to_io_kind() {
+        // D-54 б3 с2: тот же маппинг на UDP-ассоциации.
+        let client = TrojanClient::new("password");
+        let addr = Address::V4([1, 1, 1, 1]);
+        let mut stream = FailStream {
+            read_err: None,
+            write_err: Some(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            )),
+        };
+        let err = session_err(client.connect_udp(&mut stream, &addr, 53).await);
+        assert_eq!(err.kind(), ErrorKind::Io);
+    }
+
+    #[tokio::test]
+    async fn tcp_read_unexpected_eof_maps_to_eof_kind() {
+        // D-54 б3 с2: io_to_error — ветка UnexpectedEof (Eof).
+        let client = TrojanClient::new("password");
+        let addr = Address::V4([1, 1, 1, 1]);
+        let mut stream = FailStream {
+            read_err: Some(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof",
+            )),
+            write_err: None,
+        };
+        let mut session = client
+            .connect_tcp(&mut stream, &addr, 80)
+            .await
+            .expect("connect");
+        let mut buf = [0u8; 16];
+        let err = session_err(session.read(&mut buf).await);
+        assert_eq!(err.kind(), ErrorKind::Eof);
+    }
+
+    #[tokio::test]
+    async fn tcp_session_into_inner_returns_stream() {
+        // D-54 б3 с2: into_inner возвращает поток; заголовок при этом жив.
+        let (client_side, mut server_side) = duplex(65_536);
+        let client = TrojanClient::new("password");
+        let addr = Address::V4([1, 1, 1, 1]);
+        let session = client
+            .connect_tcp(client_side, &addr, 80)
+            .await
+            .expect("connect");
+        let _stream = session.into_inner();
+        let mut buf = vec![0u8; 128];
+        let n = server_side.read(&mut buf).await.expect("server read");
+        assert!(n > 0);
+    }
+
+    #[tokio::test]
+    async fn udp_session_into_inner_returns_stream() {
+        // D-54 б3 с2: into_inner UDP-сессии.
+        let (client_side, mut server_side) = duplex(65_536);
+        let client = TrojanClient::new("password");
+        let addr = Address::V4([1, 1, 1, 1]);
+        let session = client
+            .connect_udp(client_side, &addr, 53)
+            .await
+            .expect("connect");
+        let _stream = session.into_inner();
+        let mut buf = vec![0u8; 128];
+        let n = server_side.read(&mut buf).await.expect("server read");
+        assert!(n > 0);
+    }
+
+    #[tokio::test]
+    async fn udp_recv_compacts_fully_consumed_buffer() {
+        // D-54 б3 с2: после полного разбора буфер очищается
+        // (read_pos == len) перед следующим чтением.
+        let (client_side, mut server_side) = duplex(65_536);
+        let client = TrojanClient::new("password");
+        let addr = Address::V4([9, 9, 9, 9]);
+        let mut session = client
+            .connect_udp(client_side, &addr, 53)
+            .await
+            .expect("connect");
+        let pkt = b"\x01\x09\x09\x09\x09\x00\x35\x00\x02\r\nhi";
+        server_side.write_all(pkt).await.expect("write");
+        server_side.flush().await.expect("flush");
+        let (_, _, p1) = session.recv().await.expect("recv1");
+        assert_eq!(p1, b"hi");
+        // Буфер полностью потреблён: следующий recv чистит его до чтения.
+        let pkt2 = b"\x01\x09\x09\x09\x09\x00\x35\x00\x02\r\nho";
+        server_side.write_all(pkt2).await.expect("write2");
+        server_side.flush().await.expect("flush2");
+        let (_, _, p2) = session.recv().await.expect("recv2");
+        assert_eq!(p2, b"ho");
+    }
+
+    #[tokio::test]
+    async fn udp_recv_drains_large_consumed_prefix() {
+        // D-54 б3 с2: read_pos >= 4096 при непустом остатке — drain
+        // потребленного префикса перед чтением.
+        let (client_side, mut server_side) = duplex(65_536);
+        let client = TrojanClient::new("password");
+        let addr = Address::V4([9, 9, 9, 9]);
+        let mut session = client
+            .connect_udp(client_side, &addr, 53)
+            .await
+            .expect("connect");
+        // Крупный пакет: payload 5000 байт -> read_pos ~ 5011 >= 4096.
+        let mut big = vec![0x01, 9, 9, 9, 9, 0x00, 0x35, 0x13, 0x88, b'\r', b'\n'];
+        big.extend(std::iter::repeat_n(b'z', 5000));
+        // Усечённый хвост (IPv6: нужно ещё 13 байт) — в этом чанке не
+        // завершён, поэтому второй recv сначала чистит большой префикс.
+        big.extend_from_slice(&[0x04, 9, 9, 9, 9, 0x00]);
+        server_side.write_all(&big).await.expect("write");
+        server_side.flush().await.expect("flush");
+        let (_, _, payload) = session.recv().await.expect("recv1");
+        assert_eq!(payload.len(), 5000);
+        // Добор хвоста из конкурентной задачи: recv2 не должен зависать.
+        let writer = tokio::spawn(async move {
+            let mut rest = vec![9u8; 11];
+            rest.extend_from_slice(&[0x00, 0x35, 0x00, 0x02, b'\r', b'\n']);
+            rest.extend_from_slice(b"ho");
+            server_side.write_all(&rest).await.expect("write rest");
+            server_side.flush().await.expect("flush rest");
+        });
+        let (src2, port2, p2) = session.recv().await.expect("recv2");
+        // Хвост: [9,9,9,9,0] из первого чанка + 11 байт из второго.
+        assert_eq!(
+            src2,
+            Address::V6([9, 9, 9, 9, 0, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9])
+        );
+        assert_eq!(port2, 53);
+        assert_eq!(p2, b"ho");
+        writer.await.expect("writer");
+    }
+
+    #[tokio::test]
+    async fn udp_recv_truncated_prefix_waits_for_more() {
+        // D-54 б3 с2: неполный addrport -> Ok(None), чтение продолжается.
+        let (client_side, mut server_side) = duplex(65_536);
+        let client = TrojanClient::new("password");
+        let addr = Address::V4([9, 9, 9, 9]);
+        let mut session = client
+            .connect_udp(client_side, &addr, 53)
+            .await
+            .expect("connect");
+        server_side.write_all(b"\x01\x01\x02").await.expect("write");
+        server_side.flush().await.expect("flush");
+        let writer = tokio::spawn(async move {
+            server_side
+                .write_all(b"\x03\x04\x00\x35\x00\x02\r\nok")
+                .await
+                .expect("write2");
+            server_side.flush().await.expect("flush2");
+        });
+        let (src, port, payload) = session.recv().await.expect("recv");
+        assert_eq!(src, Address::V4([1, 2, 3, 4]));
+        assert_eq!(port, 53);
+        assert_eq!(payload, b"ok");
+        writer.await.expect("writer");
+    }
+
+    #[tokio::test]
+    async fn udp_recv_missing_len_field_waits() {
+        // D-54 б3 с2: полный addrport без 2-байтного поля длины -> None.
+        let (client_side, mut server_side) = duplex(65_536);
+        let client = TrojanClient::new("password");
+        let addr = Address::V4([9, 9, 9, 9]);
+        let mut session = client
+            .connect_udp(client_side, &addr, 53)
+            .await
+            .expect("connect");
+        server_side
+            .write_all(b"\x01\x01\x02\x03\x04\x00\x35")
+            .await
+            .expect("write");
+        server_side.flush().await.expect("flush");
+        let writer = tokio::spawn(async move {
+            server_side
+                .write_all(b"\x00\x02\r\nyo")
+                .await
+                .expect("write2");
+            server_side.flush().await.expect("flush2");
+        });
+        let (_, port, payload) = session.recv().await.expect("recv");
+        assert_eq!(port, 53);
+        assert_eq!(payload, b"yo");
+        writer.await.expect("writer");
+    }
+
+    #[tokio::test]
+    async fn udp_recv_split_payload_waits() {
+        // D-54 б3 с2: поле длины известно, payload добран не полностью.
+        let (client_side, mut server_side) = duplex(65_536);
+        let client = TrojanClient::new("password");
+        let addr = Address::V4([9, 9, 9, 9]);
+        let mut session = client
+            .connect_udp(client_side, &addr, 53)
+            .await
+            .expect("connect");
+        server_side
+            .write_all(b"\x01\x01\x02\x03\x04\x00\x35\x00\x0a\r\nab")
+            .await
+            .expect("write");
+        server_side.flush().await.expect("flush");
+        let writer = tokio::spawn(async move {
+            server_side.write_all(b"cdefghijkl").await.expect("write2");
+            server_side.flush().await.expect("flush2");
+        });
+        let (_, _, payload) = session.recv().await.expect("recv");
+        assert_eq!(payload, b"abcdefghij");
+        writer.await.expect("writer");
+    }
 }

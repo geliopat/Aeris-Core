@@ -96,13 +96,13 @@ pub fn addrport_len(addr: &Address) -> usize {
 /// Append the port-last serialization `atyp ‖ addr ‖ BE16(port)`.
 pub fn write_addrport(out: &mut Vec<u8>, port: u16, addr: &Address) {
     out.push(addr.family());
-    match addr {
-        Address::Domain(d) => {
-            out.push(d.len() as u8);
-            out.extend_from_slice(d);
-        }
-        other => out.extend_from_slice(other.bytes()),
+    // Domain carries a length prefix before the raw bytes; every family
+    // then appends `bytes()` verbatim (D-54 б3 с2: единый путь — все ветки
+    // `bytes()` достижимы, мёртвой Domain-ветки нет).
+    if let Address::Domain(d) = addr {
+        out.push(d.len() as u8);
     }
+    out.extend_from_slice(addr.bytes());
     out.extend_from_slice(&port.to_be_bytes());
 }
 
@@ -139,6 +139,8 @@ pub fn read_addrport(buf: &[u8], pos: usize) -> Result<(usize, u16, Address)> {
         }
         0x03 => {
             if buf.len() < p + 1 {
+                // J (D-54 б3 с2): недостижимо — входной страж выше уже
+                // требует buf.len() >= pos + 3, а p = pos + 1.
                 return Err(Error::new(ErrorKind::Truncated, "domain length byte"));
             }
             let dlen = buf[p] as usize;
@@ -170,6 +172,9 @@ pub fn read_addrport(buf: &[u8], pos: usize) -> Result<(usize, u16, Address)> {
         }
     };
     if buf.len() < p + 2 {
+        // J (D-54 б3 с2): недостижимо — проверки каждого семейства выше
+        // гарантируют p + 2 доступных байта (V4: pos+7, V6: pos+19,
+        // Domain: pos + 4 + dlen) перед увеличением p.
         return Err(Error::new(ErrorKind::Truncated, "addrport port"));
     }
     let port = u16::from_be_bytes([buf[p], buf[p + 1]]);
@@ -269,6 +274,40 @@ mod tests {
         assert_eq!(
             Address::domain("example.com").unwrap().describe(),
             "example.com"
+        );
+    }
+
+    #[test]
+    fn describe_v6_renders_hex_groups() {
+        // D-54 б3 с2: V6-ветка describe — 8 групп по паре байт, каждая
+        // печатается как `{:x}{:x}` без дополнения нулей (рендер для
+        // логов/тестов, не RFC 5952).
+        let mut a = [0u8; 16];
+        a[0] = 0x20;
+        a[1] = 0x01;
+        a[15] = 0x01;
+        assert_eq!(Address::V6(a).describe(), "201:00:00:00:00:00:00:01");
+    }
+
+    #[test]
+    fn truncated_ipv6_addrport() {
+        // D-54 б3 с2: atyp=4, но 16+2 байт не добраны.
+        let mut buf = vec![0x04];
+        buf.extend_from_slice(&[0u8; 10]);
+        assert_eq!(
+            read_addrport(&buf, 0).unwrap_err().kind(),
+            ErrorKind::Truncated
+        );
+    }
+
+    #[test]
+    fn empty_domain_rejected_fail_closed() {
+        // D-54 б3 с2: atyp=3, dlen=0 — референс паникует на domain[0];
+        // Aeris отклоняет (см. комментарий в read_addrport).
+        let buf = vec![0x03, 0x00, 0x00, 0x50];
+        assert_eq!(
+            read_addrport(&buf, 0).unwrap_err().kind(),
+            ErrorKind::InvalidAddress
         );
     }
 }
