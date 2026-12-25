@@ -15,8 +15,10 @@ thiserror = "2"
 # C.5c: the WFP plan bridge (Windows-only) translates the kill-switch
 # plan onto the `aeris-wfp` boundary specs. The domain crate stays
 # `#![forbid(unsafe_code)]` — all raw fwpuclnt calls are confined to
-# the boundary (aeris-wintun precedent).
+# the boundary (aeris-wintun precedent). The version pin is the
+# workspace path-dependency convention (cargo-deny `wildcards = "deny"`
+# flags a version-less path requirement).
 [target.'cfg(windows)'.dependencies]
-aeris-wfp = { path = "../aeris-wfp" }
+aeris-wfp = { version = "=0.1.0", path = "../aeris-wfp" }
 
 [dev-dependencies]
