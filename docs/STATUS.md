@@ -2261,3 +2261,90 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   P3-E (интеграция + браузерная реплика [D-49](DECISIONS.md)/
   [D-50](DECISIONS.md)), пост-аудит [D-46](DECISIONS.md).
 
+## Срез 2026-12-25 (P3-C C.2a: TUN — Wintun FFI-граница, крейт `aeris-wintun`)
+
+- **Объём и метод**: ветка `p3c-tun`. C.2a плана P3-C (TUN, этап 9,
+  TUN-02): выделенный FFI-крейт для устройствного слоя Wintun по
+  прецеденту `aeris-store` (доменно-агностичный, unsafe локализован в `platform`-
+  модуле с per-call SAFETY-доками); `aeris-tun` сохраняет
+  `#![forbid(unsafe_code)]`. Чистая комната по запиненной ревизии
+  wintun `ec0a6b9` (`api/wintun.h` + `api/exports.def`; 14 экспортов —
+  12 забинжены, Logger/DeleteDriver отложены документированно).
+  Коммит: `ef416c9` (workspace member + лок + крейт — один коммит для
+  (--locked)-совместимости, прецедент C.1).
+- **aeris-wintun (новый workspace-крейт)**: `WintunLibrary` — загрузка
+  restricted search (`LOAD_LIBRARY_SEARCH_APPLICATION_DIR|SYSTEM32` —
+  запрещает поиск в cwd/PATH, анти-DLL-hijack) либо явный путь
+  (`load_from`); таблица 12 символов через макрос `resolve_symbol!`
+  (transmute требует конкретный тип: FARPROC=`Option<fn>` → явный
+  match → thin-fn→thin-fn); FreeLibrary не вызывается (DLL живёт до
+  конца процесса — задокументировано). RAII с сингулярным владением:
+  `Adapter` (Drop = CloseAdapter + удаление адаптера), `Session`
+  (Drop = EndSession), `ReceivedPacket` (Deref/DerefMut + Drop =
+  ReleaseReceivePacket), `SendPacket` (send консумит буфер и
+  освобождает слот — у Wintun нет cancel API: дроп неотправленного
+  пакета течёт до конца сессии, задокументировано). `Guid` — бинарный
+  layout Windows (Data1/2/3 LE по значениям, Data4 вербатим), строгий
+  парсер 8-4-4-4-12, дисбаланс фигурных скобок отвергнут. Валидация
+  на границе ДО FFI: capacity = степень двойки в [0x20000, 0x4000000],
+  пакет ≤ 0xFFFF, имена — непустые без внутренних NUL. Маппинг
+  ошибок: ERROR_HANDLE_EOF → AdapterTerminating, ERROR_NO_MORE_ITEMS
+  → BufferExhausted, ERROR_INVALID_DATA → BufferCorrupt,
+  ERROR_BUFFER_OVERFLOW → BufferFull, версия драйвера 0 →
+  DriverNotLoaded; Win32-коды не несут содержимого ввода (D-35).
+  `wait_on_event` (WaitForSingleObject; INFINITE при None; насыщение
+  при >u32::MAX мс). Отложено (задокументировано, не «молча
+  отсутствует»): WintunSetLogger (конкурентная сериализация
+  callback'ов — C.5 диагностика), WintunDeleteDriver (инсталлятор —
+  стадия 12). Новых зависимостей нет: thiserror =2 / windows-sys
+  =0.101.0 — существующие пины; в локе +8 строк — только запись
+  `aeris-wintun`, новых upstream-узлов нет (паритет заметки C.1).
+- **Уточнение декомпозиции (по доказательствам)**: C.2a закрывает
+  FFI-границу (устройство + чтение/запись кадров на безопасном
+  слое); проводка device-слоя в `aeris-tun` (безопасная обвязка +
+  кадровой цикл + применение `tun.mtu` — у Wintun API MTU-поверхности
+  нет, модель поля — C.1) перенесена в C.7, где её контракт
+  определяется интеграцией в ядро (вход TUN → метаданные → правила →
+  группа); проектировать её раньше — риск переработки (AGENTS §1:
+  не расширять scope).
+- **Проверено (гейты, exit 0)**: юнит-тесты aeris-wintun **12/12**
+  (матрицы capacity/размера пакета/имён, GUID layout + round-trip +
+  все ветки отказа включая дисбаланс скобок в обе стороны,
+  load_from(отсутствующий/NUL/чужая DLL) — явные ошибки, wait на
+  собственном CreateEventW — Timeout/Signaled, wait на невалидном
+  хендле — WaitFailed (инъекция отказа), load_default — явная
+  ошибка без wintun.dll); L-гейты **2** (`tests/wintun_live_gates.rs`
+  — коммитятся по прецеденту `awg_connect_interop`, самоскип без
+  `AERIS_WINTUN_DLL`); замер покрытия `cargo llvm-cov -p aeris-wintun
+  --locked --summary-only` (после полного сноса `llvm-cov-target`):
+  **64.97% Lines** (158/451), Regions 66.36%, Functions 62.00%;
+  остаток классифицирован: J-регионы (драйвер-зависимые FFI-пути —
+  комментарий-конвенция `// J (P3-C C.2)` + указание на live-гейт;
+  номера батчей D-54 закрыты — для P3 используется срез-тег) и
+  артефакты тест-кода; T-класс закрыт полностью. Workspace-гейты на
+  дереве перед коммитом: `cargo fmt --all --check` 0, `cargo clippy
+  --workspace --all-targets --locked -D warnings` 0 (только
+  пресуществующий шум boringtun), `cargo test --workspace --locked`
+  зелёный, `cargo deny check` 0 (25.12). Инцидент прогона: первый
+  тест-гейт упал на линковке тяжёлых таргетов (aeris-connect/
+  aeris-reload) — причина: диск dev-хоста заполнен на 100% (0 GB
+  свободных из 474); после сноса `target\debug\incremental` (21 GB)
+  гейт зелёный — ресурс-конкуренция, не регрессия кода.
+- **Не проверено и почему / ограничения (D-36)**: живые драйверные
+  прогоны (создание адаптера, обмен кадрами, жизненный цикл сессии
+  с реальным wintun) — физический блокер: на dev-хосте нет прав
+  администратора (`IsInRole(Administrator)=False`, установка
+  драйвера Wintun = админ), Wintun-адаптеров нет; стенд
+  80.87.199.150 — Linux, не кандидат. Фоллоу-ау **F4** (PARITY
+  §9.3). Покрытие ниже 100% — именно J-класс (нужен официальный
+  подписанный wintun.dll); заглушками не подменяли (TESTING:
+  реальные драйверные прогоны не подменять). CI на `ef416c9` —
+  после пуша (однократная проверка; при fail — фикс на ветке).
+- **Следующий шаг по D-42**: C.3 (ядро нативного RIPS-стека —
+  IPv4/IPv6 парсеры, дефрагментация, маршрутизация — чистая логика,
+  полностью тестируема на хосте) → C.4 (TCP CUBIC/BBR3 + UDP + ICMP)
+  → C.6 (MIPS-сравнение — обязательное, TUN-01/D-26) → C.7
+  (интеграция в ядро + device-слой/MTU), затем P3-D (DPI) →
+  P3-E (интеграция + браузерная реплика [D-49](DECISIONS.md)/
+  [D-50](DECISIONS.md)), пост-аудит [D-46](DECISIONS.md).
+
