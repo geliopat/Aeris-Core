@@ -1,0 +1,11 @@
+# C.6a workload: TCP send, clean channel, CUBIC (owner CC set).
+# Grammar: `key = value` per line; whole-line comments start with '#';
+# blank lines are skipped. Required keys: name, protocol, cc,
+# segments, mss, direction. Unknown keys and duplicates are rejected
+# (fail-closed, D-35). Values are case-sensitive.
+name = tcp_cubic_send
+protocol = tcp
+cc = cubic
+segments = 1000
+mss = 1460
+direction = send

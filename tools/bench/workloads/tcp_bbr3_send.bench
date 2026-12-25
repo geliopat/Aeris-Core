@@ -1,0 +1,9 @@
+# C.6a workload: TCP send, clean channel, BBR v3 (owner CC set).
+# Identical wire workload to tcp_cubic_send; see tcp_bbr_send.bench
+# for the two-axis note.
+name = tcp_bbr3_send
+protocol = tcp
+cc = bbr3
+segments = 1000
+mss = 1460
+direction = send

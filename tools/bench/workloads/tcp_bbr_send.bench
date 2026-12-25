@@ -1,0 +1,10 @@
+# C.6a workload: TCP send, clean channel, BBR v1 (owner CC set).
+# Identical wire workload to tcp_cubic_send; the `cc` key selects the
+# controller on the CC axis (the ENGINE axis reports the delivered
+# window model - engine+CC wiring is the C.7 product integration).
+name = tcp_bbr_send
+protocol = tcp
+cc = bbr
+segments = 1000
+mss = 1460
+direction = send
