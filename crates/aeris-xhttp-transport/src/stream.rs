@@ -234,6 +234,9 @@ impl StreamUpSessionH2 {
 mod tests {
     use super::*;
     use http_body_util::BodyExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
@@ -248,6 +251,52 @@ mod tests {
         let body = BytesBody::empty();
         let collected = body.collect().await.expect("collect").to_bytes();
         assert!(collected.is_empty());
+    }
+
+    /// [`box_body`] type-erases any `Body<Data=Bytes, Error=io::Error>` into
+    /// the uniform [`BoxedBody`] alias the client consumes.
+    #[tokio::test]
+    async fn box_body_wraps_into_uniform_alias() {
+        let boxed: BoxedBody = box_body(BytesBody::new(Bytes::from_static(b"boxed")));
+        let collected = boxed.collect().await.expect("collect").to_bytes();
+        assert_eq!(&collected[..], b"boxed");
+    }
+
+    /// Size-hint boundaries: unsent non-empty body advertises its exact
+    /// length; empty and fully-sent bodies collapse to exact 0.
+    #[test]
+    fn bytes_body_size_hint_boundaries() {
+        let empty = BytesBody::empty();
+        assert!(empty.is_end_stream(), "empty body ends immediately");
+        assert_eq!(empty.size_hint().exact(), Some(0));
+
+        let body = BytesBody::new(Bytes::from_static(b"12345"));
+        assert!(!body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(5));
+
+        // Poll once through a noop waker: the single frame emits, then the
+        // body reports ended with a collapsed hint.
+        let mut pinned = std::pin::pin!(body);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            pinned.as_mut().poll_frame(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert!(pinned.is_end_stream());
+        assert_eq!(pinned.size_hint().exact(), Some(0));
+        assert!(matches!(
+            pinned.as_mut().poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
+    }
+
+    /// StreamBody never reports end-of-stream up front — the length is
+    /// unknown and [`Body::poll_frame`] drives the stream to EOF.
+    #[test]
+    fn stream_body_is_end_stream_always_false() {
+        let (_tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(1);
+        let body = StreamBody::from_receiver(rx);
+        assert!(!body.is_end_stream());
     }
 
     #[tokio::test]
@@ -293,5 +342,161 @@ mod tests {
             .expect("collect")
             .to_bytes();
         assert_eq!(&collected[..], b"ping");
+    }
+
+    /// Reader error is relayed into the body as the terminal frame error
+    /// (fail-closed): the consumer sees the exact I/O failure.
+    struct FailingReader;
+
+    impl tokio::io::AsyncRead for FailingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("read-boom")))
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_body_reader_error_propagates() {
+        let err = StreamBody::from_reader(FailingReader)
+            .collect()
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "read-boom");
+    }
+
+    /// Structural test for the relay-exit path: dropping the body drops the
+    /// relay's receiver, so the next chunk send fails and the task breaks out
+    /// (the `is_err() → break` arm). The exit is silent by design (no handle
+    /// escapes `from_reader`), so the assertion is that the runtime completes
+    /// the path without hang/panic while bytes keep flowing into the void.
+    #[tokio::test]
+    async fn stream_body_reader_relay_exits_when_receiver_dropped() {
+        let (mut a, b) = tokio::io::duplex(256);
+        let body = StreamBody::from_reader(b);
+        drop(body); // receiver gone → relay must exit on the next chunk
+        a.write_all(b"payload-after-drop").await.expect("write");
+        a.shutdown().await.expect("shutdown");
+        // Yield repeatedly so the relay task observes the dropped receiver.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// [`UplinkGuard`] aborts the background uplink task on drop (observable:
+    /// the task's increment counter freezes).
+    #[tokio::test]
+    async fn uplink_guard_aborts_task_on_drop() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let c = counter.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                c.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        // Wait for the task to start ticking (bounded).
+        for _ in 0..200 {
+            if counter.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(counter.load(Ordering::SeqCst) > 0, "task started");
+
+        let guard = UplinkGuard::new(handle);
+        drop(guard); // abort()
+
+        let first = counter.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            first,
+            counter.load(Ordering::SeqCst),
+            "aborted task must stop incrementing"
+        );
+    }
+
+    /// [`StreamUpSessionH2`] assembly over a real local h2 stream: the
+    /// downlink is readable through `recv_mut` and dropping the session
+    /// aborts the background uplink task via the guard.
+    #[tokio::test]
+    async fn stream_up_session_h2_assembles_and_guard_drops() {
+        // Local h2 pair over a duplex stream (no TLS, no real network):
+        // server side answers one GET with a small body.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io)
+                .await
+                .expect("server handshake");
+            if let Some(Ok((_req, mut respond))) = connection.accept().await {
+                let resp = hyper::http::Response::new(());
+                let mut send = respond.send_response(resp, false).expect("send_response");
+                let _ = send.send_data(Bytes::from_static(b"downlink-data"), false);
+                // Drive the connection until the client closes it.
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    while let Some(_r) = connection.accept().await {}
+                })
+                .await;
+            }
+        });
+
+        let request = hyper::http::Request::builder()
+            .method("GET")
+            .uri("https://example.invalid/xhttp/SESS")
+            .body(())
+            .expect("request");
+        let (status, mut downlink, uplink_guard) = crate::h2_chromium::h2_open_with_profile(
+            client_io,
+            request,
+            None, // no body channel → end-of-stream GET
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect("h2 open over duplex");
+        assert_eq!(status, 200);
+        assert!(uplink_guard.is_none(), "no body channel → no pump task");
+
+        // Downlink frame readable through the borrow accessor. Fork h2
+        // `data()` output is `Option<Result<Bytes, h2::Error>>`.
+        let frame = tokio::time::timeout(Duration::from_secs(5), downlink.recv_mut().data())
+            .await
+            .expect("frame within budget")
+            .expect("frame present")
+            .expect("frame ok");
+        assert_eq!(&frame[..], b"downlink-data");
+
+        // Assemble the session with a ticking background task; dropping the
+        // session must abort it through the guard.
+        let counter = Arc::new(AtomicUsize::new(0));
+        let c = counter.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                c.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        for _ in 0..200 {
+            if counter.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let session = StreamUpSessionH2::new(downlink, UplinkGuard::new(handle));
+        drop(session);
+
+        let first = counter.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            first,
+            counter.load(Ordering::SeqCst),
+            "session drop must abort the uplink task"
+        );
+        // Detach the server task: its accept loop only ends when the client
+        // connection closes, which happens at runtime shutdown after this
+        // test returns (the task is cancelled then).
+        drop(server);
     }
 }
