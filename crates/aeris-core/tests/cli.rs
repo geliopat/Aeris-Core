@@ -36,6 +36,44 @@ fn unsupported_command_fails() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+// D-54 б4: the remaining main() dispatch arms (no args, connect, resolve).
+
+#[test]
+fn no_arguments_prints_help() {
+    let output = Command::new(env!("CARGO_BIN_EXE_aeris-core"))
+        .output()
+        .expect("run CLI");
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Usage: aeris"));
+}
+
+#[test]
+fn connect_dispatch_reports_unreadable_config_without_path() {
+    let secret_path = "nonexistent-aeris-connect-token-55.yaml";
+    let output = Command::new(env!("CARGO_BIN_EXE_aeris-core"))
+        .args([
+            "connect",
+            secret_path,
+            "any-proxy",
+            "--target",
+            "127.0.0.1:80",
+        ])
+        .output()
+        .expect("run CLI");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(secret_path));
+}
+
+#[test]
+fn resolve_dispatch_requires_its_flags() {
+    let output = Command::new(env!("CARGO_BIN_EXE_aeris-core"))
+        .arg("resolve")
+        .output()
+        .expect("run CLI");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires --doh"));
+}
+
 #[test]
 fn configuration_check_and_test_alias_work() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
