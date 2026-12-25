@@ -43,6 +43,23 @@ enum ServerMode {
     Echo,
     /// 404 (гейт статуса — отклонение от оркл).
     NotFound,
+    /// 200 + эхо до полу-закрытия клиента, затем EOS и чистое закрытие
+    /// соединения (FIN) — клиент видит завершение соединения.
+    CloseAfterEcho,
+    /// 200 + ожидание первого клиентского DATA, затем abrupt GOAWAY
+    /// (`Connection::abrupt_shutdown`) — соединение закрывается после
+    /// флеша кадра, стримы клиента завершаются ошибкой.
+    AbruptAfterTrigger,
+    /// RST_STREAM вместо заголовков ответа — head-стрим умирает.
+    ResetBeforeHeaders,
+    /// 200 + дроп стрима тела запроса (неявный RST_STREAM, RFC 7540 8.1);
+    /// соединение живо — ошибка клиента на уровне стрима.
+    RstBodyAfterHeaders,
+    /// FIN без ответа — голова Pending, соединение завершается драйвом.
+    CloseBeforeHeaders,
+    /// 200 (без EOS) + FIN с задержкой — голова резолвится, затем
+    /// соединение завершается драйвом poll_data.
+    CloseAfterHeaders,
 }
 
 /// Запустить h2-сервер-фикстуру; вернуть адрес и хендл с захваченной
@@ -90,6 +107,12 @@ async fn spawn_fixture(
         let status = match mode {
             ServerMode::Echo => 200u16,
             ServerMode::NotFound => 404,
+            ServerMode::CloseAfterEcho => 200,
+            ServerMode::AbruptAfterTrigger => 200,
+            ServerMode::ResetBeforeHeaders => 200,
+            ServerMode::RstBodyAfterHeaders => 200,
+            ServerMode::CloseBeforeHeaders => 200,
+            ServerMode::CloseAfterHeaders => 200,
         };
         let response = http::Response::builder().status(status).body(()).unwrap();
         let mut chunks = 0usize;
@@ -100,6 +123,121 @@ async fn spawn_fixture(
                 while connection.accept().await.is_some() {}
             })
             .await;
+            return (Some(head), chunks);
+        }
+        if mode == ServerMode::ResetBeforeHeaders {
+            // RST_STREAM вместо заголовков: клиентский head-стрим
+            // завершается ошибкой h2-слоя.
+            respond.send_reset(h2::Reason::INTERNAL_ERROR);
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while connection.accept().await.is_some() {}
+            })
+            .await;
+            return (Some(head), chunks);
+        }
+        if mode == ServerMode::RstBodyAfterHeaders {
+            // 200-голова + дроп ВСЕХ ссылок на стрим: h2 шлёт неявный
+            // RST_STREAM (maybe_cancel, RFC 7540 8.1); соединение
+            // остаётся живым — ошибка клиента на уровне стрима.
+            // Ссылки: SendStream (из send_response), RecvStream (тело
+            // запроса) и сам SendResponse — дропнуть все, иначе
+            // ref_count не обнулится и reset не запланируется.
+            let sr = respond.send_response(response, false);
+            drop(sr.unwrap());
+            drop(request.into_body());
+            drop(respond);
+            // Один прогон драйва: голова + RST уходят во флеше.
+            let _ = tokio::time::timeout(Duration::from_millis(100), connection.accept()).await;
+            // Держим соединение живым, пока клиент не завершится.
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while connection.accept().await.is_some() {}
+            })
+            .await;
+            return (Some(head), chunks);
+        }
+        if mode == ServerMode::CloseBeforeHeaders || mode == ServerMode::CloseAfterHeaders {
+            if mode == ServerMode::CloseAfterHeaders {
+                let _ = respond.send_response(response, false);
+                // Прогон драйва: голова уходит во флеш до FIN.
+                let _ = tokio::time::timeout(Duration::from_millis(100), connection.accept()).await;
+                // Задержка: клиент успевает зарезолвить голову и
+                // заснуть на poll_data до прихода FIN.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            // FIN без EOS: клиентская голова/стрим завершаются драйвом
+            // соединения.
+            drop(connection);
+            return (None, chunks);
+        }
+        if mode == ServerMode::CloseAfterEcho || mode == ServerMode::AbruptAfterTrigger {
+            let mut send_stream = match respond.send_response(response, false) {
+                Ok(s) => s,
+                Err(_) => return (Some(head), chunks),
+            };
+            let mut recv_stream = request.into_body();
+            loop {
+                tokio::select! {
+                    d = recv_stream.data() => match d {
+                        Some(Ok(chunk)) => {
+                            let len = chunk.len();
+                            if len > 0 {
+                                if send_stream.send_data(chunk, false).is_err() {
+                                    return (Some(head), chunks);
+                                }
+                                chunks += 1;
+                            }
+                            let _ = recv_stream.flow_control().release_capacity(len);
+                            if mode == ServerMode::AbruptAfterTrigger {
+                                // Первый непустой DATA клиента — триггер
+                                // жёсткого reset.
+                                break;
+                            }
+                        }
+                        Some(Err(_)) => break,
+                        None => {
+                            // Полу-закрытие клиента: EOS ответа, затем
+                            // чистое закрытие соединения.
+                            if mode == ServerMode::CloseAfterEcho {
+                                let _ = send_stream.send_data(bytes::Bytes::new(), true);
+                                // Один прогон драйва, чтобы EOS-кадр
+                                // ушёл в флеш до дропа: h2 буферизует
+                                // кадры, дроп соединения их теряет.
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(100),
+                                    connection.accept(),
+                                )
+                                .await;
+                            }
+                            break;
+                        }
+                    },
+                    a = connection.accept() => {
+                        if a.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if mode == ServerMode::AbruptAfterTrigger {
+                // Триггер сработал: abrupt GOAWAY — соединение
+                // закрывается после флеша кадра; необработанные стримы
+                // его не удерживают. Стримы/соединение клиента
+                // завершаются ошибкой (fail-closed пути).
+                connection.abrupt_shutdown(h2::Reason::INTERNAL_ERROR);
+                // Продолжаем драйвить, пока соединение не закроется
+                // (GOAWAY уйдёт в флеше) — accept() драйвит I/O через
+                // poll_closed.
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    while connection.accept().await.is_some() {}
+                })
+                .await;
+            }
+            // Дроп всего. AbruptAfterTrigger: GOAWAY уже закрыл
+            // соединение (абрунт — стримы клиента завершены ошибкой);
+            // CloseAfterEcho: FIN клиенту.
+            drop(send_stream);
+            drop(recv_stream);
+            drop(connection);
             return (Some(head), chunks);
         }
         let mut send_stream = match respond.send_response(response, false) {
@@ -435,6 +573,241 @@ async fn h2_zero_capacity_read() {
     let n0 = stream.read(&mut empty).await.unwrap();
     assert_eq!(n0, 0);
     stream.shutdown().await.unwrap();
+    drop(stream);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+}
+
+/// Ручной Debug-облик `H2Stream` + чистое завершение соединения: после
+/// серверного FIN драйв соединения завершается, операции постфактум
+/// дают закрытую ошибку (ветка `None` `closed_error`), а Debug-печать
+/// отражает состояние (D-54 батч 3 срез 1).
+#[tokio::test(flavor = "current_thread")]
+async fn h2_clean_close_then_closed_errors() {
+    let (addr, server) = spawn_fixture(ServerMode::CloseAfterEcho).await;
+    let config = H2Config {
+        hosts: vec!["close.example".to_owned()],
+        path: "/".to_owned(),
+    };
+    let mut stream = connect_fixture(addr, &config).await;
+
+    // Debug-облик: печатается только состояние стрима (ручной Debug).
+    let debug = format!("{stream:?}");
+    assert!(debug.contains("H2Stream"), "{debug}");
+    assert!(debug.contains("connection_done: false"), "{debug}");
+    assert!(debug.contains("pending_len"), "{debug}");
+
+    // Обмен + полу-закрытие: сервер шлёт EOS, затем закрывает
+    // соединение (FIN).
+    stream.write_all(b"bye").await.unwrap();
+    let mut buf = [0u8; 8];
+    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"bye");
+    stream.shutdown().await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0, "EOF после серверного EOS");
+
+    // Драйв до завершения соединения (FIN обработан): bounded-цикл
+    // (Debug-облик — внешний наблюдатель состояния драйва).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            stream.flush().await.unwrap();
+            if format!("{stream:?}").contains("connection_done: true") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("соединение должно завершиться после серверного FIN");
+
+    // Драйв при уже завершённом соединении — ранний выход (и flush
+    // по-прежнему Ok).
+    stream.flush().await.unwrap();
+
+    // Запись после завершения соединения: чистая ветка closed_error.
+    let err = stream.write(b"x").await.unwrap_err();
+    let payload = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
+    assert!(
+        matches!(payload, Some(Error::ConnectionClosed)),
+        "ожидался ConnectionClosed, получено: {err:?}"
+    );
+    // Shutdown при завершённом соединении: guard `!connection_done`
+    // пропускает тело (END_STREAM уже не отправить) — Ok(()) идемпотентно.
+    stream.shutdown().await.unwrap();
+    drop(stream);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+}
+
+/// Abrupt GOAWAY (`Connection::abrupt_shutdown`) после триггерного DATA:
+/// драйв детектит смерть соединения, чтение/запись завершаются
+/// fail-closed ошибкой h2-слоя (D-54 батч 3 срез 1).
+#[tokio::test(flavor = "current_thread")]
+async fn h2_connection_reset_fails_closed() {
+    let (addr, server) = spawn_fixture(ServerMode::AbruptAfterTrigger).await;
+    let config = H2Config {
+        hosts: vec!["rst.example".to_owned()],
+        path: "/".to_owned(),
+    };
+    let mut stream = connect_fixture(addr, &config).await;
+
+    // Триггер: сервер видит этот DATA и рубит соединение (abrupt GOAWAY).
+    stream.write_all(b"trigger").await.unwrap();
+
+    // Драйв до приземления GOAWAY (bounded-цикл по Debug-облику).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            stream.flush().await.unwrap();
+            if format!("{stream:?}").contains("connection_done: true") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("GOAWAY должен приземлиться");
+
+    // Драйв при уже завершённом соединении — ранний выход.
+    stream.flush().await.unwrap();
+
+    // Чтение после завершения соединения — fail-closed.
+    let mut buf = [0u8; 8];
+    let err = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("read deadline")
+        .unwrap_err();
+    let payload = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
+    assert!(
+        matches!(payload, Some(Error::H2(_)) | Some(Error::ConnectionClosed)),
+        "ожидалась h2-ошибка закрытия, получено: {err:?}"
+    );
+
+    // Запись после завершения соединения — та же закрытая ошибка.
+    let err = stream.write(b"x").await.unwrap_err();
+    let payload = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
+    assert!(
+        matches!(payload, Some(Error::H2(_)) | Some(Error::ConnectionClosed)),
+        "ожидалась h2-ошибка закрытия, получено: {err:?}"
+    );
+    drop(stream);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+}
+
+/// RST_STREAM вместо заголовков ответа: ленивая фаза головы завершается
+/// ошибкой h2-слоя (fail-closed; D-54 батч 3 срез 1).
+#[tokio::test(flavor = "current_thread")]
+async fn h2_reset_before_headers_fails_closed() {
+    let (addr, server) = spawn_fixture(ServerMode::ResetBeforeHeaders).await;
+    let config = H2Config {
+        hosts: vec!["nohead.example".to_owned()],
+        path: "/".to_owned(),
+    };
+    let mut stream = connect_fixture(addr, &config).await;
+    let mut buf = [0u8; 8];
+    let err = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("read deadline")
+        .unwrap_err();
+    let payload = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
+    assert!(
+        matches!(payload, Some(Error::H2(_)) | Some(Error::ConnectionClosed)),
+        "ожидалась h2-ошибка, получено: {err:?}"
+    );
+    drop(stream);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+}
+
+/// Ошибка уровня стрима: неявный RST_STREAM после 200-головы (дроп
+/// стрима тела на серверной стороне) — чтение возвращает h2-ошибку,
+/// запись в мёртвый стрим тоже отказывает (соединение живо;
+/// D-54 батч 3 срез 1).
+#[tokio::test(flavor = "current_thread")]
+async fn h2_stream_reset_after_headers_fails_closed() {
+    let (addr, server) = spawn_fixture(ServerMode::RstBodyAfterHeaders).await;
+    let config = H2Config {
+        hosts: vec!["rstbody.example".to_owned()],
+        path: "/".to_owned(),
+    };
+    let mut stream = connect_fixture(addr, &config).await;
+
+    // Чтение: голова резолвится (200), затем RST_STREAM убивает стрим.
+    let mut buf = [0u8; 8];
+    let err = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("read deadline")
+        .unwrap_err();
+    let payload = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
+    assert!(
+        matches!(payload, Some(Error::H2(_))),
+        "ожидалась h2-ошибка стрима, получено: {err:?}"
+    );
+    // Display-ветка Error::H2 (не раскрывает деталей).
+    assert_eq!(payload.unwrap().to_string(), "h2: stream error");
+
+    // Запись в мёртвый стрим (соединение живо): ошибка send_data.
+    let err = tokio::time::timeout(Duration::from_secs(5), stream.write(b"x"))
+        .await
+        .expect("write deadline")
+        .unwrap_err();
+    let payload = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
+    assert!(
+        matches!(payload, Some(Error::H2(_))),
+        "ожидалась h2-ошибка стрима на записи, получено: {err:?}"
+    );
+    drop(stream);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+}
+
+/// FIN без ответа: голова Pending, драйв завершает соединение —
+/// fail-closed ошибка (D-54 батч 3 срез 1).
+#[tokio::test(flavor = "current_thread")]
+async fn h2_connection_close_before_headers_fails_closed() {
+    let (addr, server) = spawn_fixture(ServerMode::CloseBeforeHeaders).await;
+    let config = H2Config {
+        hosts: vec!["noresp.example".to_owned()],
+        path: "/".to_owned(),
+    };
+    let mut stream = connect_fixture(addr, &config).await;
+    let mut buf = [0u8; 8];
+    let err = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("read deadline")
+        .unwrap_err();
+    let payload = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
+    assert!(
+        matches!(payload, Some(Error::H2(_)) | Some(Error::ConnectionClosed)),
+        "ожидалась ошибка закрытия, получено: {err:?}"
+    );
+    drop(stream);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+}
+
+/// FIN после 200-головы (без EOS): голова резолвится, затем poll_data
+/// драйвит соединение до завершения — fail-closed ошибка (D-54 батч 3
+/// срез 1).
+#[tokio::test(flavor = "current_thread")]
+async fn h2_connection_close_after_headers_fails_closed() {
+    let (addr, server) = spawn_fixture(ServerMode::CloseAfterHeaders).await;
+    let config = H2Config {
+        hosts: vec!["latefin.example".to_owned()],
+        path: "/".to_owned(),
+    };
+    let mut stream = connect_fixture(addr, &config).await;
+    let mut buf = [0u8; 8];
+    let err = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("read deadline")
+        .unwrap_err();
+    let payload = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
+    assert!(
+        matches!(payload, Some(Error::H2(_)) | Some(Error::ConnectionClosed)),
+        "ожидалась ошибка закрытия, получено: {err:?}"
+    );
     drop(stream);
     let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
 }
