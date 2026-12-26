@@ -52,9 +52,18 @@
 //!   `jmin` otherwise — mirrored exactly (not the looser inclusive
 //!   "[Jmin, Jmax]" doc wording).
 //! - **Trailer window**: the reference peer window grows to the largest
-//!   observed transport packet (`peer.udpWindow`); we use the fixed
-//!   `DefaultUdpWindow = 500` until the long-session device layer lands
-//!   (A8.2). Identical while no transport packet exceeds 500 bytes.
+//!   observed transport packet (`peer.udpWindow`, peer.go:60/84; reset
+//!   on endpoint change). A8.2 closed the former fixed-window
+//!   divergence: [`Obfuscator::obfuscate_out_with_window`] takes the
+//!   caller's adaptive window (the connect-layer session tracks it per
+//!   peer — send.go:602-605 TX, receive.go:518-521 RX); plain
+//!   [`Obfuscator::obfuscate_out`] keeps the default 500 for
+//!   one-shot callers.
+//! - **Minimum message size correction (A8.2)**: the reference
+//!   `MinMessageSize` is 32 (16 header + `poly1305.TagSize` 16), not 28
+//!   as the stage-6 notes recorded — the 12 belongs to the ChaCha20
+//!   nonce. [`MIN_MESSAGE_SIZE`] and the transport size gate now mirror
+//!   the reference exactly (receive.go:137-139, 649-651).
 
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit as _, StreamCipher as _, generic_array::GenericArray};
@@ -104,11 +113,24 @@ pub const SIZE_TRANSPORT_HEADER: usize = 16;
 /// up to a random size below this window.
 pub const DEFAULT_UDP_WINDOW: usize = 500;
 
-/// Minimum received message size (reference constants.go
-/// `MinMessageSize = 28`, receive.go:137-139): anything shorter is
-/// dropped before processing — this also guarantees the 12-byte HPK
-/// nonce read never underflows.
-pub const MIN_MESSAGE_SIZE: usize = 28;
+/// Poly1305 tag size on the wire (ChaCha20-Poly1305, RFC 8439; Go
+/// `golang.org/x/crypto/poly1305.TagSize = 16`).
+pub const TAG_SIZE: usize = 16;
+
+/// Minimum received message size (reference constants.go:
+/// `MinMessageSize = MessageKeepaliveSize = MessageTransportSize =
+/// MessageTransportHeaderSize + poly1305.TagSize = 16 + 16 = 32`,
+/// receive.go:137-139): anything shorter is dropped before processing —
+/// this also guarantees the 12-byte HPK nonce read never underflows.
+///
+/// Correction (A8.2): the earlier value `28` ("16 + 12 tag") was a
+/// misreading of the reference — `poly1305.TagSize` is 16 (the 12
+/// belongs to the ChaCha20 *nonce*). The boringtun fork always agreed
+/// with 32 (`AEAD_SIZE = 16`, `DATA_OVERHEAD_SZ = 32`); only this gate
+/// was lax, accepting 28..=31-byte wire packets the reference drops at
+/// receive.go:137 (boringtun rejected them later anyway — no functional
+/// change, exact parity restored).
+pub const MIN_MESSAGE_SIZE: usize = 32;
 
 /// Per-message-class obfuscation parameters.
 #[derive(Debug, Clone, Copy)]
@@ -275,12 +297,33 @@ impl Obfuscator {
         Ok(out)
     }
 
-    /// Obfuscate one outgoing wire packet produced by boringtun.
+    /// Obfuscate one outgoing wire packet produced by boringtun, using
+    /// the fixed default trailer window ([`DEFAULT_UDP_WINDOW`]).
     ///
     /// Returns the wire batch to transmit. For initiations the junk
     /// buffers come first (reference batch order: junk then handshake,
     /// send.go:139-182); callers send the batch as-is.
+    ///
+    /// Long-lived sessions use [`Obfuscator::obfuscate_out_with_window`]
+    /// with the adaptive per-peer window (A8.2).
     pub fn obfuscate_out(&self, plain: &[u8]) -> Result<Vec<Vec<u8>>, WireGuardConfigError> {
+        self.obfuscate_out_with_window(plain, DEFAULT_UDP_WINDOW)
+    }
+
+    /// Obfuscate one outgoing wire packet with an explicit trailer window.
+    ///
+    /// The window is the reference per-peer `udpWindow` (peer.go:60,84 —
+    /// initialized to [`DEFAULT_UDP_WINDOW`], grown to the largest
+    /// observed transport size, reset on endpoint change): handshake
+    /// trailers fill the packet up to `fastrandn(window - packetSize)`
+    /// (send.go:564-574). Transport-class trailers are NOT drawn here —
+    /// they ride inside the AEAD and are appended by the session layer
+    /// via `Tunn::encapsulate_with_padding` (send.go:622-638).
+    pub fn obfuscate_out_with_window(
+        &self,
+        plain: &[u8],
+        window: usize,
+    ) -> Result<Vec<Vec<u8>>, WireGuardConfigError> {
         if plain.len() < 4 {
             return Err(WireGuardConfigError::BadWirePacket { len: plain.len() });
         }
@@ -350,17 +393,18 @@ impl Obfuscator {
         wire.extend_from_slice(&prefix);
         wire.extend_from_slice(&msg);
 
-        // RandomTrailers (reference send.go:152-176, constants.go
-        // DefaultUdpWindow=500): handshake-class messages carry a random
+        // RandomTrailers (reference send.go:152-176 + peer.randomTrailer
+        // send.go:564-574): handshake-class messages carry a random
         // trailer of `fastrandn(window - packetSize)` bytes AFTER the
         // MACed region (the reference computes MAC1/MAC2 over the message
         // before the trailer is appended, send.go:162+175-176), so RX
         // type detection by exact prefix offset stays correct and the
-        // trailer is stripped before MAC validation. Transport trailers
-        // live INSIDE the AEAD and are appended by the boringtun fork
-        // (format_packet_data) — never after the tag.
+        // trailer is stripped before MAC validation. `window < packetSize`
+        // → zero trailer (reference branch). Transport trailers live
+        // INSIDE the AEAD and are drawn by the session layer
+        // (`Tunn::encapsulate_with_padding`) — never after the tag.
         if self.params.random_trailers && typ != TYPE_TRANSPORT {
-            let cap = DEFAULT_UDP_WINDOW.saturating_sub(wire.len());
+            let cap = window.saturating_sub(wire.len());
             if cap > 0 {
                 let len = OsRng.gen_range(0..cap);
                 let mut trailer = vec![0u8; len];
@@ -406,9 +450,11 @@ impl Obfuscator {
             // Size gate FIRST (reference DeterminePacketTypeAndPadding):
             // handshake classes match the exact size, longer only when
             // RandomTrailers is on (the trailer is stripped below);
-            // transport accepts anything >= prefix + 16.
+            // transport accepts anything >= prefix + MessageTransportSize
+            // (receive.go:649-651: expectedSize = padding + 16 + TagSize
+            // = padding + 32, condition `size >= expectedSize`).
             let sized = if class.typ == TYPE_TRANSPORT {
-                wire.len() >= class.prefix + SIZE_TRANSPORT_HEADER
+                wire.len() >= class.prefix + SIZE_TRANSPORT_HEADER + TAG_SIZE
             } else if wire.len() == class.prefix + class.size {
                 true
             } else {
@@ -740,14 +786,72 @@ mod tests {
         assert!(obf.deobfuscate_in(&mut wire).is_none());
     }
 
-    /// MinMessageSize=28 gate (reference receive.go:137-139): anything
-    /// shorter drops unconditionally.
+    /// MinMessageSize=32 gate (reference constants.go + receive.go:137-139):
+    /// anything shorter drops unconditionally.
     #[test]
     fn below_min_message_size_dropped() {
         let obf = Obfuscator::new(params(), None);
         let mut wire = vec![0u8; MIN_MESSAGE_SIZE - 1];
         wire[..4].copy_from_slice(&TYPE_INITIATION.to_le_bytes());
         assert!(obf.deobfuscate_in(&mut wire).is_none());
+    }
+
+    /// A8.2 correction regression: transport-shaped wire packets of
+    /// 28..=31 bytes must drop at the obfuscation gate. The old lax gate
+    /// (`prefix + 16`) accepted them and handed a sub-32-byte "transport"
+    /// to boringtun (which rejected it later anyway — reference
+    /// MessageTransportSize = 16 + poly1305.TagSize = 32).
+    #[test]
+    fn short_transport_shapes_dropped() {
+        let obf = Obfuscator::new(params(), None);
+        for len in 28..32 {
+            let mut wire = vec![0u8; len];
+            // S4 = 12 in `params()`: type bytes at offset 12.
+            if len > 12 {
+                wire[12..16].copy_from_slice(&TYPE_TRANSPORT.to_le_bytes());
+            }
+            assert!(
+                obf.deobfuscate_in(&mut wire).is_none(),
+                "{len}-byte transport shape must drop (MinMessageSize/MessageTransportSize = 32)"
+            );
+        }
+        // Exactly 32 bytes (S4=0 form) with the transport type passes the
+        // size gate (empty-content keepalive shape: 16 header + 16 tag).
+        let mut wire = vec![0u8; SIZE_TRANSPORT_HEADER + TAG_SIZE];
+        wire[..4].copy_from_slice(&TYPE_TRANSPORT.to_le_bytes());
+        let p0 = AmneziaWGParams { s4: 0, ..params() };
+        let obf0 = Obfuscator::new(p0, None);
+        assert!(obf0.deobfuscate_in(&mut wire).is_some());
+    }
+
+    /// A8.2 window parameter: handshake trailers are capped by the
+    /// caller-supplied window (reference peer.randomTrailer, send.go:564-574),
+    /// not by the fixed default.
+    #[test]
+    fn trailer_window_parameter() {
+        let mut p = params();
+        p.random_trailers = true;
+        let obf = Obfuscator::new(p, None);
+        let orig = fake_initiation();
+        // Window == packet size (12 + 148): zero trailer (fastrandn(0)).
+        let batch = obf
+            .obfuscate_out_with_window(&orig, 12 + SIZE_INITIATION)
+            .expect("obfuscate");
+        assert_eq!(batch.last().unwrap().len(), 12 + SIZE_INITIATION);
+        // Window below packet size: zero trailer (reference `> window` branch).
+        let batch = obf
+            .obfuscate_out_with_window(&orig, 100)
+            .expect("obfuscate");
+        assert_eq!(batch.last().unwrap().len(), 12 + SIZE_INITIATION);
+        // Generous window: trailer fills up to (but never past) the window.
+        for _ in 0..32 {
+            let batch = obf
+                .obfuscate_out_with_window(&orig, 1000)
+                .expect("obfuscate");
+            let wire = batch.last().unwrap();
+            assert!(wire.len() >= 12 + SIZE_INITIATION);
+            assert!(wire.len() <= 1000, "wire {} past window", wire.len());
+        }
     }
 
     /// A8.1 defect-3 regression: RX detects against the configured H

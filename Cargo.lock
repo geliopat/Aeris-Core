@@ -68,6 +68,7 @@ dependencies = [
  "bytes",
  "h2",
  "http",
+ "rand 0.8.8",
  "rcgen",
  "rustls",
  "rustls-native-certs",

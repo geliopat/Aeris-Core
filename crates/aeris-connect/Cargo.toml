@@ -154,6 +154,11 @@ base64 = "=0.23.1"
 # boringtun types appear in the WireGuard connect error channel; consumed
 # via the workspace [patch.crates-io] fork (D-30, ring-free).
 boringtun = "0.7.1"
+# Long-lived WireGuard session timers (A8.2): reference jitter draws
+# (fastrandn(334), trailer/window sizing). Same pin as aeris-wireguard -
+# rand 0.8.8 is already in the workspace lock graph (zero new nodes,
+# DEPENDENCY-POLICY).
+rand = "0.8"
 
 [dev-dependencies]
 # Interop against a real Xray server: self-signed cert + async runtime.

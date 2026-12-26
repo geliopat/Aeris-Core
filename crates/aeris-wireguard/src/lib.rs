@@ -630,9 +630,12 @@ impl WireGuardProxyConfig {
 
     /// Assemble the boringtun protocol object for this config.
     ///
-    /// `index` is the peer slot id (0 for a single-peer proxy); the rate
-    /// limiter stays internal (default policy) until the device layer
-    /// lands in stage 9 (TUN integration).
+    /// `index` is the peer slot id (0 for a single-peer proxy). The
+    /// `DisableCookies` wiring (A8.2) is the CALLER's job — this method
+    /// has no access to [`AmneziaWGParams`]; apply
+    /// [`boringtun::noise::Tunn::set_cookies_disabled`] right after
+    /// building (the connect layer does so in `handshake()` and in the
+    /// long-session constructor).
     pub fn build_tunn(&self, index: u32) -> Tunn {
         let secret = x25519::StaticSecret::from(self.private_key);
         Tunn::new(

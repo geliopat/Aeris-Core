@@ -149,6 +149,23 @@ impl Tunn {
         self.timers.clear();
     }
 
+    /// Aeris fork patch (A8.2): parity amneziawg-go give-up path
+    /// (timers.go:80-110 `expiredRetransmitHandshake` giving-up branch +
+    /// `ZeroAndFlushAll`): drop every staged packet and session key, reset
+    /// the timer frame, clear the responder cookie, and mark the handshake
+    /// state expired so the next [`Tunn::encapsulate`] starts a fresh
+    /// initiation (a stale in-progress state would otherwise make
+    /// `format_handshake_initiation` a no-op). Divergence note: the fork's
+    /// `Handshake` keeps its static params and nonce keying material — the
+    /// reference zeroes the whole keychain; for the client/initiator path
+    /// (the Aeris use case) the observable behaviour is identical: no
+    /// session keys survive, recovery needs a fresh exchange.
+    pub fn zero_and_flush(&mut self) {
+        self.clear_all();
+        self.handshake.set_expired();
+        self.handshake.clear_cookie();
+    }
+
     fn update_session_timers(&mut self, time_now: Duration) {
         let timers = &mut self.timers;
 

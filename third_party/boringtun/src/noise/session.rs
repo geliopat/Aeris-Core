@@ -13,9 +13,6 @@ use aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 use parking_lot::Mutex;
 use portable_atomic::{AtomicU64, Ordering};
-// Aeris fork patch (stage 6): RandomTrailers parity — random zero-padding
-// inside the AEAD content (amneziawg-go send.go RoutineEncryption).
-use rand_core::{OsRng, RngCore};
 
 pub struct Session {
     pub(crate) receiving_index: u32,
@@ -182,6 +179,14 @@ impl Session {
         self.receiving_index as usize
     }
 
+    /// Aeris fork patch (A8.2): the current send nonce — the connect-layer
+    /// session mirrors the reference nonce bounds (`keepKeyFreshSending`:
+    /// `sendNonce > RekeyAfterMessages = 2^60`; `SendStagedPackets`:
+    /// `>= RejectAfterMessages`), amneziawg-go send.go:291-300/443.
+    pub fn sending_nonce(&self) -> u64 {
+        self.sending_key_counter.load(Ordering::Relaxed)
+    }
+
     /// Returns true if receiving counter is good to use
     fn receiving_counter_quick_check(&self, counter: u64) -> Result<(), WireGuardError> {
         let counter_validator = self.receiving_key_counter.lock();
@@ -201,7 +206,23 @@ impl Session {
     /// src - an IP packet from the interface
     /// dst - pre-allocated space to hold the encapsulating UDP packet to send over the network
     /// returns the size of the formatted packet
-    pub(super) fn format_packet_data<'a>(&self, src: &[u8], dst: &'a mut [u8]) -> &'a mut [u8] {
+    ///
+    /// Aeris fork patch (A8.2): `pad` — the number of random ZERO bytes
+    /// appended INSIDE the AEAD content before Seal (parity amneziawg-go
+    /// `RoutineEncryption`: trailer/addition/alignment padding chain,
+    /// send.go:622-638; the receiver trims them by the IPv4 total-length
+    /// field, receive.go:534-539). The padding POLICY lives in the caller
+    /// (the connect-layer session owns the reference window/trailer
+    /// rules); the fork stays policy-free. The stage-6 interim built-in
+    /// draw (fixed 500 window, flag-agnostic, S4-blind) is removed:
+    /// `Tunn::encapsulate` delegates with pad=0 and the session layer
+    /// draws the reference pad via `Tunn::encapsulate_with_padding`.
+    pub(super) fn format_packet_data<'a>(
+        &self,
+        src: &[u8],
+        dst: &'a mut [u8],
+        pad: usize,
+    ) -> &'a mut [u8] {
         if dst.len() < src.len() + super::DATA_OVERHEAD_SZ {
             panic!("The destination buffer is too small");
         }
@@ -216,28 +237,11 @@ impl Session {
         receiver_index.copy_from_slice(&self.sending_index.to_le_bytes());
         counter.copy_from_slice(&sending_key_counter.to_le_bytes());
 
-        // Aeris fork patch (stage 6): RandomTrailers parity. The reference
-        // appends a random number of zero bytes INSIDE the AEAD content
-        // before Seal (amneziawg-go send.go RoutineEncryption: randomTrailer
-        // → "append trailing zeroes" → Seal); the receiver trims them by the
-        // IPv4 total-length field (receive.go:534-539). Cap by the reference
-        // UDP window (constants.go DefaultUdpWindow=500) and by the room in
-        // `dst` (buffer reuse safety). Random 0..cap, matching fastrandn.
-        const UDP_WINDOW: usize = 500;
-        let used = DATA_OFFSET + src.len() + AEAD_SIZE;
-        // `data` spans dst minus the 16-byte header (split_at_mut above),
-        // so dst.len() == DATA_OFFSET + data.len() — borrow-safe form.
-        let dst_len = DATA_OFFSET + data.len();
-        let cap = UDP_WINDOW
-            .saturating_sub(used)
-            .min(dst_len.saturating_sub(used));
-        let pad = if cap == 0 {
-            0
-        } else {
-            // rand_core 0.6 has no gen_range; next_u64 % cap is fine for
-            // padding sizes (no security requirement on uniformity).
-            (OsRng.next_u64() % cap as u64) as usize
-        };
+        // Clamp pad to the room left in `dst` (buffer-reuse safety): the
+        // sealed region + AEAD tag must fit. The caller's policy draw
+        // already respects the UDP window; this guard only catches
+        // pathological buffers.
+        let pad = pad.min(data.len().saturating_sub(src.len() + AEAD_SIZE));
         let sealed_len = src.len() + pad;
         data[..src.len()].copy_from_slice(src);
         data[src.len()..sealed_len].fill(0);

@@ -4,7 +4,7 @@ use crate::noise::{HandshakeInit, HandshakeResponse, Packet, Tunn, TunnResult, W
 
 #[cfg(feature = "mock-instant")]
 use mock_instant::Instant;
-use portable_atomic::{AtomicU64, Ordering};
+use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 use std::net::IpAddr;
 
 #[cfg(not(feature = "mock-instant"))]
@@ -50,6 +50,12 @@ pub struct RateLimiter {
     count: AtomicU64,
     /// The time last reset was performed on this rate limiter
     last_reset: Mutex<Instant>,
+    /// Aeris fork patch (A8.2): parity amneziawg-go `DisableCookies`
+    /// (device.go:131; README: client-side). When set, the whole
+    /// underload defense — rate-limit counting, MAC2 check, cookie
+    /// reply — is skipped on RX; MAC1 verification stays unconditional
+    /// (reference: MAC1 is always checked).
+    cookies_disabled: AtomicBool,
 }
 
 impl RateLimiter {
@@ -66,7 +72,21 @@ impl RateLimiter {
             limit,
             count: AtomicU64::new(0),
             last_reset: Mutex::new(Instant::now()),
+            cookies_disabled: AtomicBool::new(false),
         }
+    }
+
+    /// Aeris fork patch (A8.2): enable/disable the underload defense
+    /// (parity amneziawg-go `DisableCookies`). Default: enabled
+    /// (standard WireGuard behaviour).
+    pub fn set_cookies_disabled(&self, disabled: bool) {
+        self.cookies_disabled.store(disabled, Ordering::Relaxed);
+    }
+
+    /// Aeris fork patch (A8.2): observability hook for the flag (see
+    /// `Tunn::cookies_disabled`).
+    pub fn cookies_disabled(&self) -> bool {
+        self.cookies_disabled.load(Ordering::Relaxed)
     }
 
     fn rand_bytes() -> [u8; 32] {
@@ -170,7 +190,10 @@ impl RateLimiter {
             verify_slices_are_equal(&computed_mac1[..16], mac1)
                 .map_err(|_| TunnResult::Err(WireGuardError::InvalidMac))?;
 
-            if self.is_under_load() {
+            // Aeris fork patch (A8.2): `DisableCookies` skips the whole
+            // underload branch (counting included — the reference disables
+            // the rate limiter outright, receive.go:372-387).
+            if !self.cookies_disabled.load(Ordering::Relaxed) && self.is_under_load() {
                 let addr = match src_addr {
                     None => return Err(TunnResult::Err(WireGuardError::UnderLoad)),
                     Some(addr) => addr,

@@ -170,7 +170,9 @@ pub enum Packet<'a> {
 
 impl Tunn {
     #[inline(always)]
-    pub fn parse_incoming_packet(src: &[u8]) -> Result<Packet, WireGuardError> {
+    // Aeris fork patch (A8.2 lint hygiene): explicit elided output
+    // lifetime (`mismatched_lifetime_syntaxes`); signature unchanged.
+    pub fn parse_incoming_packet(src: &[u8]) -> Result<Packet<'_>, WireGuardError> {
         if src.len() < 4 {
             return Err(WireGuardError::InvalidPacket);
         }
@@ -198,7 +200,7 @@ impl Tunn {
                 nonce: &src[8..32],
                 encrypted_cookie: &src[32..64],
             }),
-            (DATA, DATA_OVERHEAD_SZ..=std::usize::MAX) => Packet::PacketData(PacketData {
+            (DATA, DATA_OVERHEAD_SZ..=usize::MAX) => Packet::PacketData(PacketData {
                 receiver_idx: u32::from_le_bytes(src[4..8].try_into().unwrap()),
                 counter: u64::from_le_bytes(src[8..16].try_into().unwrap()),
                 encrypted_encapsulated_packet: &src[16..],
@@ -286,17 +288,67 @@ impl Tunn {
         }
     }
 
+    /// Aeris fork patch (A8.2): parity amneziawg-go `DisableCookies`
+    /// (device.go:131; README: client-side semantics). Delegates to the
+    /// rate limiter: the RX underload defense (rate-limit counting, MAC2
+    /// check, cookie reply) is skipped; MAC1 stays verified. Note:
+    /// [`Tunn::set_static_private`] replaces the limiter instance and
+    /// thus resets the flag — the Aeris client path never re-keys the
+    /// static key after construction.
+    pub fn set_cookies_disabled(&self, disabled: bool) {
+        self.rate_limiter.set_cookies_disabled(disabled);
+    }
+
+    /// Aeris fork patch (A8.2): observability hook — whether the
+    /// `DisableCookies` underload-defense skip is active (the connect
+    /// layer wires it from the proxy spec and tests assert the wiring).
+    pub fn cookies_disabled(&self) -> bool {
+        self.rate_limiter.cookies_disabled()
+    }
+
+    /// Aeris fork patch (A8.2): the send nonce of the current session
+    /// (0 when no session is established) — the session layer mirrors
+    /// the reference nonce bounds (`keepKeyFreshSending`: > 2^60;
+    /// `SendStagedPackets`: >= RejectAfterMessages), amneziawg-go
+    /// send.go:291-300/443.
+    pub fn current_send_nonce(&self) -> u64 {
+        self.sessions[self.current % N_SESSIONS]
+            .as_ref()
+            .map_or(0, |s| s.sending_nonce())
+    }
+
     /// Encapsulate a single packet from the tunnel interface.
     /// Returns TunnResult.
+    ///
+    /// Aeris fork patch (A8.2): canonical zero padding — the reference
+    /// trailer/addition/alignment policy belongs to the caller (the
+    /// connect-layer session); see [`Tunn::encapsulate_with_padding`].
     ///
     /// # Panics
     /// Panics if dst buffer is too small.
     /// Size of dst should be at least src.len() + 32, and no less than 148 bytes.
     pub fn encapsulate<'a>(&mut self, src: &[u8], dst: &'a mut [u8]) -> TunnResult<'a> {
+        self.encapsulate_with_padding(src, dst, 0)
+    }
+
+    /// Aeris fork patch (A8.2): encapsulate with a caller-drawn in-AEAD
+    /// zero-pad count (parity amneziawg-go `RoutineEncryption` padding
+    /// chain: contentPaddingAddition > randomTrailer > 16-alignment,
+    /// send.go:622-638 — the zeros ride INSIDE the sealed content, and
+    /// the receiver trims them by the IPv4 total-length field).
+    ///
+    /// # Panics
+    /// Panics if dst buffer is too small.
+    pub fn encapsulate_with_padding<'a>(
+        &mut self,
+        src: &[u8],
+        dst: &'a mut [u8],
+        pad: usize,
+    ) -> TunnResult<'a> {
         let current = self.current;
         if let Some(ref session) = self.sessions[current % N_SESSIONS] {
             // Send the packet using an established session
-            let packet = session.format_packet_data(src, dst);
+            let packet = session.format_packet_data(src, dst, pad);
             self.timer_tick(TimerName::TimeLastPacketSent);
             // Exclude Keepalive packets from timer update.
             if !src.is_empty() {
@@ -398,7 +450,13 @@ impl Tunn {
 
         let session = self.handshake.receive_handshake_response(p)?;
 
-        let keepalive_packet = session.format_packet_data(&[], dst);
+        // Aeris fork patch (A8.2): pad 0 — this upstream convenience
+        // keepalive is formatted before any policy layer can run. The
+        // connect-layer session DISCARDS it and sends its own keepalive
+        // with reference `SendKeepalive` semantics (staged-aware, padded);
+        // kept for API compatibility (the one-shot `handshake()` path and
+        // the fork tests consume it as the post-response confirm).
+        let keepalive_packet = session.format_packet_data(&[], dst, 0);
         // Store new session in ring buffer
         let l_idx = session.local_index();
         let index = l_idx % N_SESSIONS;
@@ -590,6 +648,26 @@ impl Tunn {
 
     fn dequeue_packet(&mut self) -> Option<Vec<u8>> {
         self.packet_queue.pop_front()
+    }
+
+    /// Aeris fork patch (A8.2): observability hook for the staged-packet
+    /// queue. The connect-layer session mirrors the reference queue
+    /// semantics (amneziawg-go): `SendKeepalive` fires only when the
+    /// staged queue is empty (send.go:88
+    /// `len(peer.queue.staged) == 0`); boringtun's `packet_queue` is the
+    /// counterpart of the reference staged queue (packets captured while
+    /// no session exists, sent once one is established).
+    pub fn has_queued_packets(&self) -> bool {
+        !self.packet_queue.is_empty()
+    }
+
+    /// Aeris fork patch (A8.2): drop all staged packets without sending
+    /// them — reference `FlushStagedPackets` (timers.go:93: "drop all
+    /// packets without a keypair and don't try again"). The session layer
+    /// calls this when the handshake attempt budget is exhausted
+    /// (giving-up path).
+    pub fn clear_packet_queue(&mut self) {
+        self.packet_queue.clear();
     }
 
     fn estimate_loss(&self) -> f32 {

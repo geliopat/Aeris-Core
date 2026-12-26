@@ -17,6 +17,12 @@ pub mod noise;
 #[cfg(not(feature = "mock-instant"))]
 pub(crate) mod sleepyinstant;
 
+// Aeris fork patch (A8.2 lint hygiene): the key-string parser is
+// consumed only by the feature-gated device API (device/api.rs), which
+// this workspace never enables; gating it with the same feature keeps
+// the tree warning-free under the features we build (dead-code +
+// deprecated-base64 warnings otherwise).
+#[cfg(feature = "device")]
 pub(crate) mod serialization;
 
 /// Re-export of the x25519 types

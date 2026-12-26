@@ -14,6 +14,18 @@
 //!
 //! Key material is secret: parsed and written to the wire, never logged,
 //! never surfaced in diagnostics (field paths only).
+//!
+//! Two consumption shapes live here:
+//! - [`WireGuardNodeSpec::handshake`] — the one-shot exchange (stage 6
+//!   interop gate shape);
+//! - [`WireGuardSession`] (parity A8.2, [`session`]) — the long-lived
+//!   peer session owning the reference timer state machine
+//!   (amneziawg-go `device/timers.go`), the adaptive UDP window and the
+//!   staged-packet queue.
+
+mod session;
+
+pub use session::WireGuardSession;
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -52,6 +64,10 @@ pub enum WireGuardConnectError {
     /// The handshake failed at the Noise layer (debug form of the typed
     /// boringtun error; the type itself is private upstream).
     Noise(String),
+    /// A plaintext packet exceeds the session TX buffer (MTU-class
+    /// content + trailer window slack); the runtime layer owns MTU
+    /// policy (A8.2 session divergence notes).
+    PacketTooLarge(usize),
 }
 
 impl std::fmt::Display for WireGuardConnectError {
@@ -64,6 +80,12 @@ impl std::fmt::Display for WireGuardConnectError {
             Self::Wire(err) => write!(f, "wireguard wire format error: {err}"),
             Self::HandshakeTimeout => f.write_str("wireguard handshake timed out"),
             Self::Noise(err) => write!(f, "wireguard noise layer failed: {err}"),
+            Self::PacketTooLarge(len) => {
+                write!(
+                    f,
+                    "wireguard packet too large for the session buffer: {len} bytes"
+                )
+            }
         }
     }
 }
@@ -397,6 +419,9 @@ impl WireGuardNodeSpec {
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, WireGuardConnectError> {
         let mut tunn = self.config.build_tunn(0);
+        // DisableCookies wiring (A8.2): same flag as the long-session
+        // constructor (session.rs) — reference device.disableCookies.
+        tunn.set_cookies_disabled(self.amnezia.disable_cookies);
         let obf = Obfuscator::new(self.amnezia.clone(), self.amnezia.header_protection_key);
 
         let addrs = resolve_endpoint(&self.config.server, self.config.port).await?;
