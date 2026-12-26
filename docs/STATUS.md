@@ -3954,4 +3954,36 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   - **Следующий шаг:** d4c.2 (ELEVATED) — WFP-рантайм-применение +
     живые гейты; затем d4c.3 — рантайм-композиция + живой трафик;
     финальный отчёт.
+- **d4c.2 (WFP-рантайм, ELEVATED) — закрыт 26.12:**
+  - `aeris-tun`: модуль `wfp_runtime` (cfg(windows)) — хост-зонды
+    `resolve_tun_if_index` (энумерация → сопоставление имени адаптера,
+    форма A8.3; `Ok(None)` ≠ ошибка энумерации), `resolve_app_id` /
+    `resolve_app_ids` (путь → AppId, engine-independent, fail-closed
+    на первом сбое); жизненный цикл `open_wfp_engine` (persistent =
+    план) → `apply_wfp_plan` (транзакция → сублейер → фильтры в
+    порядке плана → commit; сбой до commit = abort на drop гарда) →
+    `WfpApplication` (записанные ключи) + `teardown_sequence` (чистые
+    данные: фильтры → сублейер) + `teardown`. Граница `&Engine` —
+    конкретная (не трейт): `Transaction<'e>` не компонуется с
+    самовладеющим раннером; дисциплина верифицируется ELEVATED-
+    гейтами. Mode `off` — решение о неприменении — уровень
+    композиции (d4c.3).
+  - **ELEVATED-гейты (элевация 26.12):** `wfp_runtime_live_gates`
+    3/3 PASS — lifecycle roundtrip (сублейер + 10 фильтров strict,
+    teardown по ключам); app-id зонд (314 байт, текущий exe); живая
+    композиция (реальный Wintun-адаптер → зонд → реальный индекс 5 →
+    план с реальным индексом в tunnel permits → драйвер apply/
+    teardown → close).
+  - **Гейты:** fmt/clippy `-D warnings`/check --workspace/test
+    --locked — зелёно; aeris-tun 273 lib (+3 новых: зонд индекса на
+    реальных адаптерах, пустой путь до FFI, дисциплина teardown как
+    чистые данные); интеграционные гейты (включая существующие
+    wfp_plan/killswitch/wintun) — без регрессий; cargo deny ok;
+    check_docs 0; tools unittest 14 OK; llvm-cov `wfp_runtime.rs`
+    67/91 (остаток — ELEVATED-пути движка, верифицированы живыми
+    гейтами — тот же паттерн, что platform.rs в d4c.1).
+  - **Следующий шаг:** d4c.3 (ELEVATED) — рантайм-композиция
+    (старт → конфигурация → WFP → петля → watchdog/health → слив в
+    обратном порядке) + живые Wintun/WFP-гейты + реальный трафик;
+    финальный отчёт.
 
