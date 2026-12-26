@@ -632,7 +632,9 @@ mod tests {
     }
 
     impl ScriptSession {
-        /// Pop one scripted response into `buf` (EOF past the script).
+        /// Pop one scripted response into `buf`; past the script
+        /// nothing is pending (C.7d4b decision 3: `Ok(0)` is the
+        /// pending-none signal on BOTH the TCP and the UDP side).
         fn pop_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let response = self
                 .state

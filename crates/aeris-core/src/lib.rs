@@ -15,6 +15,7 @@
 //! (reachable by the production composition and by integration
 //! tests), not dead code awaiting a caller.
 
+pub mod tun_bridge;
 pub mod tun_command;
 pub mod tun_pipeline;
 pub mod tun_runtime;

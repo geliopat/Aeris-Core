@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use aeris_transport::{Settings, Transport};
 use aeris_vless::Address;
-use aeris_vless::client::{VlessRequestConfig, VlessTarget, connect_over};
+use aeris_vless::client::{VlessRequestConfig, VlessTarget, connect_over, connect_over_udp};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -1918,6 +1918,43 @@ pub async fn connect_node(
     .map_err(ConnectError::Protocol)
 }
 
+/// Establish a VLESS **UDP** session to `spec` over its transport network
+/// (TCP+TLS, WebSocket/HTTPUpgrade, or plain HTTP) using `transport`, with
+/// the caller-supplied TLS configuration `tls`.
+///
+/// The UDP mirror of [`connect_node`]: same parse → dial → upgrade flow, but
+/// the VLESS request carries the `Command::Udp` byte and the body exchanges
+/// length-prefixed datagrams ([`aeris_vless::client::VlessUdpSession`]). The
+/// node `vision` flag is passed through but IGNORED for UDP (Vision framing
+/// is a TCP-session concern — [`connect_over_udp`] documents this). The
+/// response header is consumed lazily by the first
+/// [`aeris_vless::client::VlessUdpSession::recv_datagram`], so this function
+/// returns as soon as the request header is sent.
+pub async fn connect_node_udp(
+    spec: &NodeSpec,
+    transport: &Transport,
+    tls: Arc<ClientConfig>,
+) -> Result<aeris_vless::client::VlessUdpSession<TransportStream>, ConnectError> {
+    let account_id = parse_account_id(&spec.uuid)?;
+    let address = target_address(&spec.target.host)?;
+    let stream = dial_node_stream(spec, transport, &tls).await?;
+    connect_over_udp(
+        stream,
+        VlessRequestConfig {
+            account_id,
+            target: VlessTarget {
+                address,
+                port: spec.target.port,
+            },
+            // Ignored for UDP (connect_over_udp documents it); passed
+            // through so this function stays a true mirror of connect_node.
+            vision: spec.vision,
+        },
+    )
+    .await
+    .map_err(ConnectError::Protocol)
+}
+
 /// Dial + transport upgrade для VLESS-узла (SNI/ALPN/WS/HTTP-семантика по
 /// сети — mihomo vless.go @ `af0c8cd6`).
 async fn dial_node_stream(
@@ -2761,6 +2798,62 @@ mod tests {
             target_address(""),
             Err(ConnectError::InvalidTarget)
         ));
+    }
+
+    /// Build the inert transport + TLS pair the [`connect_node_udp`] shape
+    /// tests need. The shapes fail closed BEFORE any dial/TLS, so these
+    /// values are never touched (empty root store: no handshake is possible
+    /// on these paths even if the code order ever changed).
+    fn inert_transport_and_tls() -> (aeris_transport::Transport, Arc<ClientConfig>) {
+        let transport = aeris_transport::Transport::new(aeris_transport::Settings::default())
+            .expect("default transport settings");
+        let tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("safe default protocol versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        );
+        (transport, tls)
+    }
+
+    #[tokio::test]
+    async fn connect_node_udp_rejects_malformed_uuid_before_dialing() {
+        let mut spec = NodeSpec::from_proxy_json(&proxy_json(minimal_vless()), target())
+            .expect("minimal vless spec");
+        spec.uuid = "not-a-uuid".to_owned();
+        let (transport, tls) = inert_transport_and_tls();
+        // Fail-closed: the uuid parse precedes any dial — the inert
+        // transport/TLS above can never be touched.
+        let err = match connect_node_udp(&spec, &transport, tls).await {
+            Err(err) => err,
+            Ok(_) => panic!("malformed uuid must fail closed"),
+        };
+        assert!(matches!(err, ConnectError::InvalidUuid));
+        // Diagnostics never carry the secret value (D-39 discipline).
+        assert!(!err.to_string().contains("not-a-uuid"));
+    }
+
+    #[tokio::test]
+    async fn connect_node_udp_rejects_invalid_target_before_dialing() {
+        // Empty target host: the uuid is canonical, so the failure must come
+        // from the target parse — again before any dial.
+        let spec = NodeSpec::from_proxy_json(
+            &proxy_json(minimal_vless()),
+            TargetSpec {
+                host: String::new(),
+                port: 80,
+            },
+        )
+        .expect("minimal vless spec");
+        let (transport, tls) = inert_transport_and_tls();
+        let err = match connect_node_udp(&spec, &transport, tls).await {
+            Err(err) => err,
+            Ok(_) => panic!("empty target host must fail closed"),
+        };
+        assert!(matches!(err, ConnectError::InvalidTarget));
     }
 
     #[test]

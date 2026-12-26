@@ -27,6 +27,16 @@
 //! WebSocket close frame vs plain HTTP) and cannot be unified over a generic
 //! [`AsyncWrite`].
 //!
+//! # Concurrent halves (C.7d4b)
+//!
+//! A session's stream is owned as a [`tokio::io::split`] pair:
+//! [`VlessSession::split`] / [`VlessUdpSession::split`] hand the read and
+//! write halves to separate tasks so the two directions drive concurrently
+//! (the TUN bridge runs each session as an uplink + downlink task pair).
+//! `read`/`write` (and the datagram pair) delegate to the half
+//! implementations — the protocol logic lives in ONE place; the split inner
+//! mutex guards a single poll at a time (the standard tokio mechanism).
+//!
 //! The 16-byte account id is secret material: it is written to the wire but
 //! never logged or included in error messages (AGENTS §2, SPECIFICATION §7).
 
@@ -34,7 +44,7 @@ use std::sync::Arc;
 
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio_rustls::TlsConnector;
 
 use crate::{
@@ -92,12 +102,22 @@ pub struct VlessClientConfig {
 /// first [`VlessSession::read`] (see [`connect`]); application data is proxied
 /// over [`VlessSession::read`] / [`VlessSession::write`].
 ///
-/// Generic over the underlying stream type `S`: the session owns `S` directly.
-/// [`connect`] produces `VlessSession<TlsStream<S>>` (TLS done internally);
-/// [`connect_over`] produces `VlessSession<S>` over a caller-established stream
-/// (e.g. a WebSocket or plain-HTTP transport).
+/// Generic over the underlying stream type `S`: the session owns `S` as a
+/// [`tokio::io::split`] pair (the read and write halves — see
+/// [`VlessSession::split`]). [`connect`] produces `VlessSession<TlsStream<S>>`
+/// (TLS done internally); [`connect_over`] produces `VlessSession<S>` over a
+/// caller-established stream (e.g. a WebSocket or plain-HTTP transport).
 pub struct VlessSession<S> {
-    stream: S,
+    reader: VlessReadHalf<S>,
+    writer: VlessWriteHalf<S>,
+}
+
+/// The read half of a split VLESS session (C.7d4b): consumes the lazy
+/// response header and strips Vision downlink frames. The TUN bridge drives
+/// [`VlessReadHalf::read`] from a dedicated task; the half is independently
+/// droppable (dropping it with the write half tears the session down).
+pub struct VlessReadHalf<S> {
+    stream: ReadHalf<S>,
     /// `true` until the VLESS response header has been consumed by a read.
     ///
     /// The reference Xray server batches the response header with the first
@@ -109,22 +129,63 @@ pub struct VlessSession<S> {
     /// would deadlock against a real server whenever the caller has not sent
     /// any data yet.
     response_pending: bool,
-    /// Vision state (PROTO-01 stage 5): `Some` when the session negotiated
-    /// `xtls-rprx-vision`. `unpadder` strips downlink frames; `uplink_framed`
-    /// flips after the first (End-command) uplink frame — the reference
-    /// receiver switches to raw passthrough after an End block.
-    vision: Option<VisionState>,
+    /// Vision downlink state (PROTO-01 stage 5): `Some` when the session
+    /// negotiated `xtls-rprx-vision`; `unpadder` strips downlink frames.
+    vision: Option<VisionReadState>,
 }
 
-struct VisionState {
-    account_id: [u8; 16],
+/// The write half of a split VLESS session (C.7d4b): applies Vision uplink
+/// framing. The TUN bridge drives [`VlessWriteHalf::write`] from a dedicated
+/// task.
+pub struct VlessWriteHalf<S> {
+    stream: WriteHalf<S>,
+    /// Vision uplink state (PROTO-01 stage 5): `Some` when the session
+    /// negotiated `xtls-rprx-vision`. `uplink_framed` flips after the first
+    /// (End-command) uplink frame — the reference receiver switches to raw
+    /// passthrough after an End block.
+    vision: Option<VisionWriteState>,
+}
+
+/// Vision downlink state: the frame unpadder and the plain bytes it produced
+/// but `read` has not copied out yet.
+struct VisionReadState {
     unpadder: crate::vision::VisionUnpadder,
-    uplink_framed: bool,
     /// Plain bytes produced by the unpadder but not yet copied out by `read`.
     pending_plain: Vec<u8>,
 }
 
+/// Vision uplink state: the account id (secret; never logged) and the
+/// first-frame flag (the reference receiver switches to raw passthrough after
+/// the End block).
+struct VisionWriteState {
+    account_id: [u8; 16],
+    uplink_framed: bool,
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> VlessSession<S> {
+    /// Read up to `buf.len()` bytes of proxied application data. Zero with a
+    /// nonempty buffer means EOF. Delegates to [`VlessReadHalf::read`].
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.reader.read(buf).await
+    }
+
+    /// Write one partial write of application data; the caller advances by the
+    /// returned byte count. Delegates to [`VlessWriteHalf::write`].
+    pub async fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        self.writer.write(buf).await
+    }
+
+    /// Split into the concurrent read/write halves (C.7d4b): the halves move
+    /// to separate tasks (the TUN bridge drives both directions of a session
+    /// from its own task pair). The split uses [`tokio::io::split`] — the
+    /// inner mutex guards one poll at a time (the standard mechanism).
+    #[must_use]
+    pub fn split(self) -> (VlessReadHalf<S>, VlessWriteHalf<S>) {
+        (self.reader, self.writer)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> VlessReadHalf<S> {
     /// Read up to `buf.len()` bytes of proxied application data. Zero with a
     /// nonempty buffer means EOF.
     ///
@@ -159,7 +220,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessSession<S> {
             }
         }
     }
+}
 
+impl<S: AsyncRead + AsyncWrite + Unpin> VlessWriteHalf<S> {
     /// Write one partial write of application data; the caller advances by the
     /// returned byte count.
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize> {
@@ -192,11 +255,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessSession<S> {
 /// Read and validate the VLESS response header: version (1) + addons length
 /// (1) + addons. Blocks until the header arrives; a real server may only send
 /// it together with the first body data (see [`connect`]). Shared by the TCP
-/// ([`VlessSession`]) and UDP ([`VlessUdpSession`]) sessions, over any
+/// ([`VlessReadHalf`]) and UDP ([`VlessUdpReadHalf`]) read halves, over any
 /// transport stream (TLS, WebSocket, plain HTTP).
 async fn read_response_header<S>(stream: &mut S) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + Unpin,
 {
     // read_exact handles partial reads correctly.
     let mut version = [0u8; 1];
@@ -238,29 +301,56 @@ fn validate_response_header(bytes: &[u8]) -> Result<()> {
 /// (read) used by the Xray inbound whenever `request.Command == UDP`
 /// (`proxy/vless/encoding/addons.go`).
 ///
-/// Generic over the underlying stream type `S` (owned directly), like
-/// [`VlessSession`]; [`connect_udp`] produces `VlessUdpSession<TlsStream<S>>`.
+/// Generic over the underlying stream type `S` (owned as a [`tokio::io::split`]
+/// pair — see [`VlessUdpSession::split`]), like [`VlessSession`];
+/// [`connect_udp`] produces `VlessUdpSession<TlsStream<S>>`.
 ///
 /// Like [`VlessSession`], the VLESS response header is consumed lazily on the
-/// first [`VlessUdpSession::recv_datagram`]: the reference server batches it
+/// first [`VlessUdpReadHalf::recv_datagram`]: the reference server batches it
 /// with the first body data, so reading it eagerly in `connect_udp` would
 /// deadlock whenever the caller has not sent a datagram yet.
 pub struct VlessUdpSession<S> {
-    stream: S,
+    reader: VlessUdpReadHalf<S>,
+    writer: VlessUdpWriteHalf<S>,
+}
+
+/// The read half of a split VLESS UDP session (C.7d4b): consumes the lazy
+/// response header and reads length-prefixed datagrams. The TUN bridge drives
+/// [`VlessUdpReadHalf::recv_datagram`] from a dedicated task.
+pub struct VlessUdpReadHalf<S> {
+    stream: ReadHalf<S>,
     /// `true` until the VLESS response header has been consumed by a recv.
     response_pending: bool,
 }
 
+/// The write half of a split VLESS UDP session (C.7d4b): sends
+/// length-prefixed datagrams. The TUN bridge drives
+/// [`VlessUdpWriteHalf::send_datagram`] from a dedicated task.
+pub struct VlessUdpWriteHalf<S> {
+    stream: WriteHalf<S>,
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> VlessUdpSession<S> {
-    /// Send one datagram, framed with the 2-byte big-endian length prefix.
-    /// Empty payloads and payloads that do not fit a `u16` length are rejected
-    /// by the codec (parity with `MultiLengthPacketWriter`, which skips them).
+    /// Send one datagram. Delegates to [`VlessUdpWriteHalf::send_datagram`].
     pub async fn send_datagram(&mut self, payload: &[u8]) -> Result<()> {
-        let mut frame = Vec::with_capacity(payload.len() + 2);
-        crate::frame_udp_datagram(payload, &mut frame)?;
-        self.stream.write_all(&frame).await.map_err(Error::from)
+        self.writer.send_datagram(payload).await
     }
 
+    /// Receive one datagram into `buf`. Delegates to
+    /// [`VlessUdpReadHalf::recv_datagram`].
+    pub async fn recv_datagram(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.reader.recv_datagram(buf).await
+    }
+
+    /// Split into the concurrent read/write halves (C.7d4b — the same
+    /// discipline as [`VlessSession::split`]).
+    #[must_use]
+    pub fn split(self) -> (VlessUdpReadHalf<S>, VlessUdpWriteHalf<S>) {
+        (self.reader, self.writer)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> VlessUdpReadHalf<S> {
     /// Receive one datagram into `buf`, returning its byte length. The first
     /// call consumes (and validates) the VLESS response header first. A
     /// zero-length datagram or one larger than `buf` is rejected (fail-closed).
@@ -287,6 +377,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessUdpSession<S> {
             .await
             .map_err(Error::from)?;
         Ok(len)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> VlessUdpWriteHalf<S> {
+    /// Send one datagram, framed with the 2-byte big-endian length prefix.
+    /// Empty payloads and payloads that do not fit a `u16` length are rejected
+    /// by the codec (parity with `MultiLengthPacketWriter`, which skips them).
+    pub async fn send_datagram(&mut self, payload: &[u8]) -> Result<()> {
+        let mut frame = Vec::with_capacity(payload.len() + 2);
+        crate::frame_udp_datagram(payload, &mut frame)?;
+        self.stream.write_all(&frame).await.map_err(Error::from)
     }
 }
 
@@ -373,17 +474,79 @@ where
     stream.write_all(&header).await.map_err(Error::from)?;
     stream.flush().await.map_err(Error::from)?;
 
-    let vision = config.vision.then(|| VisionState {
-        account_id: config.account_id,
-        unpadder: crate::vision::VisionUnpadder::new(config.account_id),
-        uplink_framed: false,
-        pending_plain: Vec::new(),
-    });
-
+    // C.7d4b: the session owns the stream as a split pair — the halves carry
+    // the protocol state (the response-header flag rides the read half; the
+    // Vision state splits along the read/write usage).
+    let (read_stream, write_stream) = tokio::io::split(stream);
     Ok(VlessSession {
-        stream,
-        response_pending: true,
-        vision,
+        reader: VlessReadHalf {
+            stream: read_stream,
+            response_pending: true,
+            vision: config.vision.then(|| VisionReadState {
+                unpadder: crate::vision::VisionUnpadder::new(config.account_id),
+                pending_plain: Vec::new(),
+            }),
+        },
+        writer: VlessWriteHalf {
+            stream: write_stream,
+            // `then_some`: the state is a pure 16-byte copy + flag (clippy:
+            // the lazy closure is unnecessary here).
+            vision: config.vision.then_some(VisionWriteState {
+                account_id: config.account_id,
+                uplink_framed: false,
+            }),
+        },
+    })
+}
+
+/// Run the VLESS **UDP** request/response header exchange over an
+/// already-established `stream` (no TLS is performed here) and return a
+/// [`VlessUdpSession`].
+///
+/// The UDP mirror of [`connect_over`]: the request command byte is `0x02`
+/// (UDP), the target rides the request header, and the body exchanges as
+/// length-prefixed datagrams ([`VlessUdpReadHalf::recv_datagram`] /
+/// [`VlessUdpWriteHalf::send_datagram`]). `config.vision` is IGNORED for UDP
+/// (the Vision framing is a TCP-session concern — see
+/// [`VlessRequestConfig::vision`]).
+///
+/// The response header is deliberately NOT read here (same lazy reasoning as
+/// [`connect_over`]): the first [`VlessUdpReadHalf::recv_datagram`] consumes
+/// it. The account id is treated as secret and never surfaced in errors.
+pub async fn connect_over_udp<S>(
+    stream: S,
+    config: VlessRequestConfig,
+) -> Result<VlessUdpSession<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // Build and send the VLESS request header (UDP command to the target).
+    let request = RequestHeader {
+        command: Command::Udp,
+        address: Some(config.target.address.clone()),
+        addons: crate::Addons::default(),
+    };
+    let mut header = Vec::new();
+    encode_request_header(
+        &config.account_id,
+        config.target.port,
+        &request,
+        &mut header,
+    )?;
+
+    let mut stream = stream;
+    stream.write_all(&header).await.map_err(Error::from)?;
+    stream.flush().await.map_err(Error::from)?;
+
+    let (read_stream, write_stream) = tokio::io::split(stream);
+    Ok(VlessUdpSession {
+        reader: VlessUdpReadHalf {
+            stream: read_stream,
+            response_pending: true,
+        },
+        writer: VlessUdpWriteHalf {
+            stream: write_stream,
+        },
     })
 }
 
@@ -442,8 +605,16 @@ where
     )?;
     tls.write_all(&header).await.map_err(Error::from)?;
 
+    // C.7d4b: the session owns the TLS stream as a split pair (the same
+    // discipline as `connect_over`).
+    let (read_stream, write_stream) = tokio::io::split(tls);
     Ok(VlessUdpSession {
-        stream: tls,
-        response_pending: true,
+        reader: VlessUdpReadHalf {
+            stream: read_stream,
+            response_pending: true,
+        },
+        writer: VlessUdpWriteHalf {
+            stream: write_stream,
+        },
     })
 }

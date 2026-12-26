@@ -28,8 +28,20 @@ aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
 # XHTTP options for the `aeris connect` node dispatch (XHttpOptions::default
 # → mode `auto`, which resolves per reference semantics).
 aeris-xhttp = { version = "=0.1.0", path = "../aeris-xhttp" }
-# Async runtime for the connect command (DNS + TLS + VLESS handshake).
-tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time"] }
+# Async runtime for the connect command (DNS + TLS + VLESS handshake) +
+# C.7d4b: the TUN bridge tasks (io-util: the session halves' async I/O;
+# sync: the bounded queues + the shutdown broadcast; macros: select! in
+# the bridge tasks). Same pin — the features ride the existing graph
+# node (no lock change).
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
+# C.7d4b: the TUN bridge dials through the connect layer's Transport
+# boundary (workspace path pin - in the lock graph via aeris-connect,
+# acyclic, NO new graph node).
+aeris-transport = { version = "=0.1.0", path = "../aeris-transport" }
+# C.7d4b: the split VLESS session halves the bridge product rides (the
+# dialer names them in the task spawn signatures). Workspace path pin -
+# in the lock graph via aeris-connect, acyclic, NO new graph node.
+aeris-vless = { version = "=0.1.0", path = "../aeris-vless" }
 # rustls stack for the `aeris resolve` command (same pinned version as aeris-dns).
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 # Config proxy values are serde_json::Value (aeris-config exposes them as such).

@@ -1,0 +1,1184 @@
+//! C.7d4b: the TUN bridge — the production [`ProxyDialer`] over the
+//! async VLESS sessions (contract decisions 5-7 of the d4b slice).
+//!
+//! # Architecture
+//!
+//! The pipeline's dialer trait is synchronous (the pump grid is a
+//! synchronous step); the VLESS sessions are async. The bridge spans
+//! the two worlds with ONE session pair per flow direction-set:
+//!
+//! - [`VlessTunDialer`] resolves the proxy name to a node template
+//!   ([`NodeSpec`]), overrides the target with the flow's destination
+//!   (the dialer forms the target from the IP — `IpAddr::to_string`
+//!   round-trips through `target_address`), and dials through
+//!   [`aeris_connect::connect_node`] / [`aeris_connect::connect_node_udp`]
+//!   with `Handle::block_on`.
+//! - The session splits into its concurrent halves
+//!   ([`aeris_vless::client::VlessSession::split`] — C.7d4b part A);
+//!   an uplink task and a downlink task drive the halves.
+//! - The tasks and the synchronous handles ride bounded queues: the
+//!   uplink queue carries pipeline writes toward the proxy, the
+//!   downlink queue carries proxy responses back. The handles are the
+//!   trait products ([`BridgeTcpSession`] / [`BridgeUdpSession`]).
+//!
+//! # Semantics mapping (the contract decision 3 alignment)
+//!
+//! - `write_payload` / `send_payload`: `try_send` into the uplink
+//!   queue. A FULL queue maps to `WouldBlock` (backpressure — the
+//!   pipeline closes the session / evicts the path); a closed task
+//!   maps to `BrokenPipe`.
+//! - `read_response` / `recv_response`: `try_recv` from the downlink
+//!   queue. `Empty` maps to `Ok(0)` — "nothing pending right now"
+//!   (the C.7d4b decision 3 semantics BOTH the pipeline and the bridge
+//!   share). `Disconnected` (the downlink task exited: EOF or write
+//!   error) maps to `Err` — the pipeline closes the session / evicts
+//!   the path. Queued messages survive the task exit: the pipeline
+//!   drains the remaining responses before the close surfaces.
+//!
+//! # Shutdown discipline (RAII)
+//!
+//! Dropping a handle fires the shutdown broadcast: the downlink task's
+//! blocked read cancels (safe — the session is being discarded, no
+//! data loss), the uplink task ends, both halves drop and the
+//! transport closes. The tasks also broadcast on their own exit paths
+//! (uplink write error, downlink EOF) so the pair dies together
+//! instead of lingering.
+//!
+//! # Boundaries (documented limitations)
+//!
+//! - C.7d4b decision 7: the synchronous dial methods run
+//!   `Handle::block_on` — legal ONLY from a non-worker thread of the
+//!   runtime (the d4a loop runs the pumps on a dedicated std::thread).
+//!   Calling a bridge dial from a tokio worker thread would panic —
+//!   the documented boundary, not a hidden fallback.
+//! - The caller keeps the runtime alive for the dialer's lifetime (the
+//!   composition owns both; the runtime must outlive the dialer).
+//! - Downlink backpressure: the downlink task blocks on a FULL
+//!   downlink queue (standard flow control — the unread proxy data
+//!   buffers toward the server's TCP window). The pipeline's poll
+//!   phase drains every cached session each step, so the stall is
+//!   bounded by one step.
+//! - UDP first-destination binding stays a PIPELINE concern (contract
+//!   decision 6 — the `UdpFlowKey` cache dials once per flow); the
+//!   dialer itself is stateless per dial.
+//! - The composition from the config document (ConfigDocument →
+//!   dialer, RuleChain/GroupSet assembly) is P3-E.
+//!
+//! # Task observability
+//!
+//! [`spawn_tcp_bridge`] / [`spawn_udp_bridge`] return the session plus
+//! the named task join handles: the production dialer drops them (the
+//! tasks detach), the tests await them for deterministic exit
+//! observation.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
+use aeris_connect::{NodeSpec, TargetSpec, connect_node, connect_node_udp};
+use aeris_transport::Transport;
+use aeris_vless::client::{VlessReadHalf, VlessUdpReadHalf, VlessUdpWriteHalf, VlessWriteHalf};
+use rustls::ClientConfig;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::runtime::Handle;
+use tokio::sync::{
+    broadcast,
+    mpsc::{self, Receiver, Sender, error::TryRecvError, error::TrySendError},
+};
+use tokio::task::JoinHandle;
+
+/// The default per-direction queue depth (mirrors the pipeline caps —
+/// 64 messages): the memory bound is depth × message size per session
+/// per direction; the queues ride bounded channels (backpressure, not
+/// unbounded buffering).
+pub const DEFAULT_QUEUE_DEPTH: usize = 64;
+
+/// The downlink read buffer of the TCP bridge tasks: pairs with the
+/// pipeline's `TCP_READ_BUF` (64 KiB) — a response chunk never exceeds
+/// the pipeline read buffer (the [`BridgeTcpSession::read_response`]
+/// pairing is documented there).
+const TCP_DOWNLINK_BUF: usize = 64 * 1024;
+
+/// The downlink buffer of the UDP bridge tasks: the VLESS datagram
+/// framing caps a datagram at `u16::MAX` (the codec refuses longer).
+const UDP_DOWNLINK_BUF: usize = u16::MAX as usize;
+
+/// The shared channel bundle a bridge session rides.
+#[derive(Debug)]
+struct BridgeHandles {
+    /// Pipeline writes toward the proxy (the uplink task consumes).
+    uplink_tx: Sender<Vec<u8>>,
+    /// Proxy responses toward the pipeline (the downlink task produces).
+    downlink_rx: Receiver<Vec<u8>>,
+    /// The shutdown broadcast (the handle Drop fires it; the tasks
+    /// also fire it on their own exit paths).
+    shutdown_tx: broadcast::Sender<()>,
+}
+
+impl Drop for BridgeHandles {
+    fn drop(&mut self) {
+        // Wake both tasks: the downlink read cancels (safe — the
+        // session is being discarded), the uplink ends (its sender
+        // drops with the bundle anyway; the broadcast makes the wake
+        // immediate even mid-write).
+        let _ = self.shutdown_tx.send(());
+    }
+}
+
+/// Map a full/closed uplink queue onto the io error kinds the pipeline
+/// treats as session close (contract decision 3): `WouldBlock` is the
+/// backpressure signal, `BrokenPipe` the dead-task signal.
+fn map_try_send(err: TrySendError<Vec<u8>>) -> io::Error {
+    match err {
+        TrySendError::Full(_) => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "bridge uplink queue full (backpressure)",
+        ),
+        TrySendError::Closed(_) => {
+            io::Error::new(io::ErrorKind::BrokenPipe, "bridge session closed")
+        }
+    }
+}
+
+/// Copy one queued message into the caller buffer; the pipeline pairs
+/// its 64 KiB read buffer with the bridge downlink buffers (TCP:
+/// `TCP_DOWNLINK_BUF`, UDP: datagrams ≤ `u16::MAX`) — truncation is
+/// unreachable for the pipeline caller.
+fn copy_message(msg: &[u8], buf: &mut [u8]) -> usize {
+    debug_assert!(msg.len() <= buf.len(), "the buffer pairing holds");
+    let n = msg.len().min(buf.len());
+    buf[..n].copy_from_slice(&msg[..n]);
+    n
+}
+
+/// Spawn the TCP bridge task pair over an established session's split
+/// halves (C.7d4b decision 5): the uplink task drives the write half
+/// (the partial-write discipline — `VlessSession::write` advances by
+/// the returned count), the downlink task drives the read half.
+///
+/// Returns the synchronous TCP handle plus the task join handles (the
+/// production dialer drops them — the tasks detach; the tests await
+/// them for deterministic exit observation).
+fn spawn_tcp_bridge<S>(
+    handle: &Handle,
+    reader: VlessReadHalf<S>,
+    writer: VlessWriteHalf<S>,
+    queue_depth: usize,
+) -> (BridgeTcpSession, JoinHandle<()>, JoinHandle<()>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (uplink_tx, uplink_rx) = mpsc::channel::<Vec<u8>>(queue_depth);
+    let (downlink_tx, downlink_rx) = mpsc::channel::<Vec<u8>>(queue_depth);
+    let (shutdown_tx, _) = broadcast::channel(1);
+
+    // The uplink task: queue payloads toward the proxy write half.
+    // (The task owns the ONLY receiver: its exit closes the channel —
+    // the handle's next send surfaces BrokenPipe, no void writes.)
+    let shutdown_tx_up = shutdown_tx.clone();
+    let mut shutdown_rx_up = shutdown_tx.subscribe();
+    let uplink_task = handle.spawn(async move {
+        let mut writer = writer;
+        let mut uplink_rx = uplink_rx;
+        loop {
+            tokio::select! {
+                payload = uplink_rx.recv() => {
+                    let Some(payload) = payload else { break };
+                    // The partial-write discipline: advance by the
+                    // returned byte count. `Ok(0)` on a nonempty buf
+                    // would spin — treat it as a failure.
+                    let mut off = 0;
+                    let mut failed = false;
+                    while off < payload.len() {
+                        match writer.write(&payload[off..]).await {
+                            Ok(0) => { failed = true; break; }
+                            Ok(n) => off += n,
+                            Err(_) => { failed = true; break; }
+                        }
+                    }
+                    if failed {
+                        // The session died: the post-loop broadcast
+                        // wakes the downlink.
+                        break;
+                    }
+                }
+                // The handle dropped (or the peer task died): exit.
+                _ = shutdown_rx_up.recv() => break,
+            }
+        }
+        // Every exit path: the receiver drops with the task (the
+        // handle's next send surfaces BrokenPipe) and the broadcast
+        // wakes the downlink.
+        let _ = shutdown_tx_up.send(());
+    });
+
+    // The downlink task: proxy responses toward the queue. A blocked
+    // send on a FULL queue is the flow-control posture (the unread
+    // proxy data buffers toward the server window); the send errors
+    // when the handle drops (no stall past the handle's lifetime).
+    let shutdown_tx_down = shutdown_tx.clone();
+    let mut shutdown_rx_down = shutdown_tx.subscribe();
+    let downlink_task = handle.spawn(async move {
+        let mut reader = reader;
+        let mut buf = vec![0u8; TCP_DOWNLINK_BUF];
+        loop {
+            tokio::select! {
+                // The handle dropped: cancel the blocked read (safe —
+                // the session is discarded, no data loss).
+                _ = shutdown_rx_down.recv() => break,
+                r = reader.read(&mut buf) => {
+                    match r {
+                        // EOF: the proxy closed the session.
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if downlink_tx.send(buf[..n].to_vec()).await.is_err() {
+                                // The handle dropped mid-send.
+                                break;
+                            }
+                        }
+                        Err(_) => break, // the session died
+                    }
+                }
+            }
+        }
+        // Every exit path: dropping `downlink_tx` surfaces the close
+        // to the handle's next `try_recv` (after the queued messages
+        // drain), and the broadcast wakes the uplink.
+        drop(downlink_tx);
+        let _ = shutdown_tx_down.send(());
+    });
+
+    (
+        BridgeTcpSession {
+            handles: BridgeHandles {
+                uplink_tx,
+                downlink_rx,
+                shutdown_tx,
+            },
+        },
+        uplink_task,
+        downlink_task,
+    )
+}
+
+/// Spawn the UDP bridge task pair (the UDP mirror of
+/// [`spawn_tcp_bridge`]): the uplink drives `send_datagram` (the
+/// length-prefixed framing rides the half), the downlink drives
+/// `recv_datagram` — one queued message per datagram (the boundaries
+/// survive the queues).
+fn spawn_udp_bridge<S>(
+    handle: &Handle,
+    reader: VlessUdpReadHalf<S>,
+    writer: VlessUdpWriteHalf<S>,
+    queue_depth: usize,
+) -> (BridgeUdpSession, JoinHandle<()>, JoinHandle<()>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (uplink_tx, uplink_rx) = mpsc::channel::<Vec<u8>>(queue_depth);
+    let (downlink_tx, downlink_rx) = mpsc::channel::<Vec<u8>>(queue_depth);
+    let (shutdown_tx, _) = broadcast::channel(1);
+
+    // The uplink task: queue datagrams toward the proxy write half.
+    // (The single-receiver discipline — the TCP uplink mirror.)
+    let shutdown_tx_up = shutdown_tx.clone();
+    let mut shutdown_rx_up = shutdown_tx.subscribe();
+    let uplink_task = handle.spawn(async move {
+        let mut writer = writer;
+        let mut uplink_rx = uplink_rx;
+        loop {
+            tokio::select! {
+                payload = uplink_rx.recv() => {
+                    let Some(payload) = payload else { break };
+                    // A whole datagram per message (the framing is
+                    // atomic inside the half). An empty payload is
+                    // refused by the codec — fail-closed session death.
+                    if writer.send_datagram(&payload).await.is_err() {
+                        break;
+                    }
+                }
+                _ = shutdown_rx_up.recv() => break,
+            }
+        }
+        let _ = shutdown_tx_up.send(());
+    });
+
+    // The downlink task: one datagram per queued message.
+    let shutdown_tx_down = shutdown_tx.clone();
+    let mut shutdown_rx_down = shutdown_tx.subscribe();
+    let downlink_task = handle.spawn(async move {
+        let mut reader = reader;
+        let mut buf = vec![0u8; UDP_DOWNLINK_BUF];
+        loop {
+            tokio::select! {
+                _ = shutdown_rx_down.recv() => break,
+                r = reader.recv_datagram(&mut buf) => {
+                    match r {
+                        Ok(n) => {
+                            if downlink_tx
+                                .send(buf[..n].to_vec())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        // The datagram framing refuses zero-length /
+                        // oversized payloads — any error closes.
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        drop(downlink_tx);
+        let _ = shutdown_tx_down.send(());
+    });
+
+    (
+        BridgeUdpSession {
+            handles: BridgeHandles {
+                uplink_tx,
+                downlink_rx,
+                shutdown_tx,
+            },
+        },
+        uplink_task,
+        downlink_task,
+    )
+}
+
+/// The synchronous TCP bridge handle (the [`ProxyDialer::Tcp`] product):
+/// the pipeline writes/reads through the bounded queues; the trait
+/// semantics ride the contract decision 3 alignment.
+#[derive(Debug)]
+pub struct BridgeTcpSession {
+    handles: BridgeHandles,
+}
+
+impl TcpProxySession for BridgeTcpSession {
+    fn write_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.handles
+            .uplink_tx
+            .try_send(buf.to_vec())
+            .map_err(map_try_send)
+    }
+
+    fn read_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.handles.downlink_rx.try_recv() {
+            Ok(msg) => Ok(copy_message(&msg, buf)),
+            // Nothing pending right now (the decision 3 semantics —
+            // the pipeline poll phase drives the idle reads).
+            Err(TryRecvError::Empty) => Ok(0),
+            // The downlink task exited (EOF or write error): the
+            // queued messages drained already; the session closes.
+            Err(TryRecvError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "bridge session closed",
+            )),
+        }
+    }
+}
+
+/// The synchronous UDP bridge handle (the [`ProxyDialer::Udp`]
+/// product): one queued message per datagram (the boundaries survive).
+#[derive(Debug)]
+pub struct BridgeUdpSession {
+    handles: BridgeHandles,
+}
+
+impl UdpProxySession for BridgeUdpSession {
+    fn send_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.handles
+            .uplink_tx
+            .try_send(buf.to_vec())
+            .map_err(map_try_send)
+    }
+
+    fn recv_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.handles.downlink_rx.try_recv() {
+            Ok(msg) => Ok(copy_message(&msg, buf)),
+            Err(TryRecvError::Empty) => Ok(0),
+            Err(TryRecvError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "bridge path closed",
+            )),
+        }
+    }
+}
+
+/// The production dialer (contract decision 5): proxy name → node
+/// template → VLESS session → bridge task pair. The dialer holds the
+/// runtime [`Handle`] (the composition owns the runtime and keeps it
+/// alive — the documented boundary above) and dials through the
+/// connect layer (`connect_node` / `connect_node_udp`).
+pub struct VlessTunDialer {
+    handle: Handle,
+    /// The proxy-name → node-template map (the composition builds it
+    /// from the config document — P3-E).
+    nodes: HashMap<String, NodeSpec>,
+    transport: Transport,
+    tls: Arc<ClientConfig>,
+    queue_depth: usize,
+}
+
+impl VlessTunDialer {
+    /// Build the dialer over the runtime handle, the node templates,
+    /// the transport boundary and the TLS configuration. The queue
+    /// depth starts at [`DEFAULT_QUEUE_DEPTH`] (the
+    /// [`VlessTunDialer::with_queue_depth`] builder adjusts it).
+    pub fn new(
+        handle: Handle,
+        nodes: HashMap<String, NodeSpec>,
+        transport: Transport,
+        tls: Arc<ClientConfig>,
+    ) -> Self {
+        Self {
+            handle,
+            nodes,
+            transport,
+            tls,
+            queue_depth: DEFAULT_QUEUE_DEPTH,
+        }
+    }
+
+    /// The per-direction queue depth builder (the tests drive the
+    /// backpressure mapping with a shallow depth).
+    #[must_use]
+    pub fn with_queue_depth(mut self, depth: usize) -> Self {
+        self.queue_depth = depth;
+        self
+    }
+
+    /// The node template with the flow-target override: the template's
+    /// target is replaced by the flow's destination (the dialer forms
+    /// the target from the IP — `IpAddr::to_string` round-trips
+    /// through `target_address`; an unknown proxy name fails closed).
+    fn spec_for(&self, proxy: &str, dst_ip: IpAddr, dst_port: u16) -> io::Result<NodeSpec> {
+        let mut spec = self
+            .nodes
+            .get(proxy)
+            .cloned()
+            .ok_or_else(|| io::Error::other(format!("unknown proxy: {proxy}")))?;
+        spec.target = TargetSpec {
+            host: dst_ip.to_string(),
+            port: dst_port,
+        };
+        Ok(spec)
+    }
+}
+
+impl ProxyDialer for VlessTunDialer {
+    type Tcp = BridgeTcpSession;
+    type Udp = BridgeUdpSession;
+
+    fn dial_tcp(
+        &mut self,
+        proxy: &str,
+        dst_ip: IpAddr,
+        dst_port: u16,
+    ) -> io::Result<BridgeTcpSession> {
+        let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        // C.7d4b decision 7: block_on from the non-worker pump thread.
+        let session = self
+            .handle
+            .block_on(connect_node(&spec, &self.transport, Arc::clone(&self.tls)))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let (reader, writer) = session.split();
+        let (bridge, uplink_task, downlink_task) =
+            spawn_tcp_bridge(&self.handle, reader, writer, self.queue_depth);
+        // The production discipline: the tasks detach (the join
+        // handles drop); the exit observation rides the tests.
+        drop((uplink_task, downlink_task));
+        Ok(bridge)
+    }
+
+    fn dial_udp(
+        &mut self,
+        proxy: &str,
+        dst_ip: IpAddr,
+        dst_port: u16,
+    ) -> io::Result<BridgeUdpSession> {
+        let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        // C.7d4b decision 7: block_on from the non-worker pump thread.
+        let session = self
+            .handle
+            .block_on(connect_node_udp(
+                &spec,
+                &self.transport,
+                Arc::clone(&self.tls),
+            ))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let (reader, writer) = session.split();
+        let (bridge, uplink_task, downlink_task) =
+            spawn_udp_bridge(&self.handle, reader, writer, self.queue_depth);
+        drop((uplink_task, downlink_task));
+        Ok(bridge)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aeris_vless::client::{VlessRequestConfig, VlessTarget, connect_over, connect_over_udp};
+    use aeris_vless::{
+        Addons, Address, Command, ResponseHeader, decode_request_header, encode_response_header,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio::sync::oneshot;
+
+    /// The test account id (never secret material in tests; fixed for
+    /// determinism).
+    const ACCOUNT: [u8; 16] = [0x11; 16];
+
+    /// The directed test target (documentation range).
+    fn request_config() -> VlessRequestConfig {
+        VlessRequestConfig {
+            account_id: ACCOUNT,
+            target: VlessTarget {
+                address: Address::Ipv4([203, 0, 113, 2]),
+                port: 443,
+            },
+            vision: false,
+        }
+    }
+
+    /// Encode an empty-addons VLESS response header (version + zero
+    /// length) — the same grammar fixture `aeris-vless`'s split tests
+    /// use (the PUBLIC codec, no grammar duplication).
+    fn encode_empty_response() -> Vec<u8> {
+        let response = ResponseHeader {
+            addons: Addons::default(),
+        };
+        let mut header = Vec::new();
+        encode_response_header(&response, &mut header).expect("encode response");
+        header
+    }
+
+    /// Decode the VLESS request header from the peer side by
+    /// accumulating bytes until the codec can decode them (the lazy
+    /// fixture discipline through the PUBLIC codec).
+    async fn peer_read_request(peer: &mut DuplexStream) -> aeris_vless::RequestHeader {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            match decode_request_header(&buf, 0) {
+                Ok((header, _port, consumed)) => {
+                    // The fixture never batches body data with the
+                    // header; the leftover stays empty by construction.
+                    assert!(consumed == buf.len(), "no body may precede the header");
+                    return header;
+                }
+                Err(err) if err.kind() == "unexpected-eof" => {
+                    let n = peer.read(&mut tmp).await.expect("peer read");
+                    assert!(n > 0, "the client closed before the request header");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(err) => panic!("request header decode failed: {err}"),
+            }
+        }
+    }
+
+    /// The TCP echo peer: request header in; response header ahead of
+    /// the first body data (the reference batching posture); echo out
+    /// until EOF.
+    async fn tcp_echo_peer(mut peer: DuplexStream) {
+        let header = peer_read_request(&mut peer).await;
+        assert_eq!(header.command, Command::Tcp, "TCP command byte");
+        peer.write_all(&encode_empty_response())
+            .await
+            .expect("peer response header");
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = peer.read(&mut buf).await.expect("peer echo read");
+            if n == 0 {
+                break;
+            }
+            peer.write_all(&buf[..n]).await.expect("peer echo write");
+        }
+    }
+
+    /// The UDP echo peer: request header in; response header out; one
+    /// datagram in, one datagram out (the lengths differ on purpose —
+    /// the framing round-trips asymmetrically); keep-alive until the
+    /// client halves drop.
+    async fn udp_echo_peer(mut peer: DuplexStream) {
+        let header = peer_read_request(&mut peer).await;
+        assert_eq!(header.command, Command::Udp, "UDP command byte");
+        peer.write_all(&encode_empty_response())
+            .await
+            .expect("peer response header");
+        let mut len_bytes = [0u8; 2];
+        peer.read_exact(&mut len_bytes)
+            .await
+            .expect("peer datagram len");
+        let len = u16::from_be_bytes(len_bytes) as usize;
+        let mut payload = vec![0u8; len];
+        peer.read_exact(&mut payload)
+            .await
+            .expect("peer datagram body");
+        assert_eq!(payload, b"query", "the datagram payload");
+        let mut frame = Vec::with_capacity(b"answer".len() + 2);
+        frame.extend_from_slice(&(b"answer".len() as u16).to_be_bytes());
+        frame.extend_from_slice(b"answer");
+        peer.write_all(&frame).await.expect("peer datagram out");
+        let mut tmp = [0u8; 16];
+        let _ = peer.read(&mut tmp).await;
+    }
+
+    /// The silent-peer fixture for the capacity tests: the peer
+    /// completes the handshake (request in; the 2-byte response header
+    /// out — inside the tiny buffer) and then goes silent, holding the
+    /// stream until the returned close signal fires (the stream drops
+    /// there — the peer close that errors the parked writes: tokio
+    /// duplex semantics, a dropped peer errors pending writes with
+    /// BrokenPipe).
+    fn silent_peer_handshake(peer: DuplexStream, command: Command) -> oneshot::Sender<()> {
+        let (close_tx, close_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut peer = peer;
+            let header = peer_read_request(&mut peer).await;
+            assert_eq!(header.command, command, "command byte");
+            peer.write_all(&encode_empty_response())
+                .await
+                .expect("peer response header");
+            // Silent until the test signals the close.
+            let _ = close_rx.await;
+        });
+        close_tx
+    }
+
+    /// The bounded yield-poll for a bridge read: the tasks progress at
+    /// the test's await points (the current-thread runtime); the bound
+    /// keeps the test deterministic — no sleeps.
+    async fn read_until_data(session: &mut BridgeTcpSession, buf: &mut [u8]) -> usize {
+        for _ in 0..1000 {
+            match session.read_response(buf) {
+                Ok(0) => tokio::task::yield_now().await,
+                Ok(n) => return n,
+                Err(err) => panic!("the bridge read failed: {err}"),
+            }
+        }
+        panic!("the bridge read stayed empty past the poll bound");
+    }
+
+    /// The UDP mirror of [`read_until_data`].
+    async fn recv_until_data(session: &mut BridgeUdpSession, buf: &mut [u8]) -> usize {
+        for _ in 0..1000 {
+            match session.recv_response(buf) {
+                Ok(0) => tokio::task::yield_now().await,
+                Ok(n) => return n,
+                Err(err) => panic!("the bridge recv failed: {err}"),
+            }
+        }
+        panic!("the bridge recv stayed empty past the poll bound");
+    }
+
+    // ===== the TCP bridge =====
+
+    #[tokio::test]
+    async fn bridge_tcp_round_trip() {
+        let (client_stream, peer_stream) = duplex(64 * 1024);
+        let peer_task = tokio::spawn(tcp_echo_peer(peer_stream));
+        let session = connect_over(client_stream, request_config())
+            .await
+            .expect("connect_over");
+        let (reader, writer) = session.split();
+        let handle = tokio::runtime::Handle::current();
+        let (mut handles, uplink_task, downlink_task) =
+            spawn_tcp_bridge(&handle, reader, writer, DEFAULT_QUEUE_DEPTH);
+
+        handles.write_payload(b"ping").expect("the uplink send");
+        let mut buf = [0u8; 1024];
+        let n = read_until_data(&mut handles, &mut buf).await;
+        assert_eq!(&buf[..n], b"ping", "the echoed uplink");
+
+        // The handle drop fires the shutdown: both tasks exit (the
+        // joins resolve), both halves drop, the peer observes the EOF.
+        drop(handles);
+        uplink_task.await.expect("uplink task");
+        downlink_task.await.expect("downlink task");
+        peer_task.await.expect("peer task");
+    }
+
+    #[tokio::test]
+    async fn bridge_tcp_unsolicited_downlink_without_an_uplink() {
+        // The idle pickup at the bridge level: the peer sends data
+        // WITHOUT the client writing anything — the downlink surfaces
+        // it (the pipeline poll phase drives exactly this case).
+        let (client_stream, mut peer) = duplex(64 * 1024);
+        let peer_task = tokio::spawn(async move {
+            let header = peer_read_request(&mut peer).await;
+            assert_eq!(header.command, Command::Tcp);
+            let mut out = encode_empty_response();
+            out.extend_from_slice(b"late");
+            peer.write_all(&out).await.expect("peer unsolicited");
+            // Keep the stream alive until the client halves drop.
+            let mut tmp = [0u8; 16];
+            let _ = peer.read(&mut tmp).await;
+        });
+        let session = connect_over(client_stream, request_config())
+            .await
+            .expect("connect_over");
+        let (reader, writer) = session.split();
+        let handle = tokio::runtime::Handle::current();
+        let (mut handles, uplink_task, downlink_task) =
+            spawn_tcp_bridge(&handle, reader, writer, DEFAULT_QUEUE_DEPTH);
+
+        let mut buf = [0u8; 1024];
+        let n = read_until_data(&mut handles, &mut buf).await;
+        assert_eq!(&buf[..n], b"late", "the unsolicited downlink");
+
+        drop(handles);
+        uplink_task.await.expect("uplink task");
+        downlink_task.await.expect("downlink task");
+        peer_task.await.expect("peer task");
+    }
+
+    #[tokio::test]
+    async fn bridge_tcp_eof_surfaces_as_error_after_the_queue_drains() {
+        // Decision 3 mapping: the peer close rides the downlink task
+        // exit; the queued response drains FIRST, then the handle
+        // surfaces Err (the pipeline closes the session).
+        let (client_stream, mut peer) = duplex(64 * 1024);
+        let peer_task = tokio::spawn(async move {
+            let header = peer_read_request(&mut peer).await;
+            assert_eq!(header.command, Command::Tcp);
+            let mut out = encode_empty_response();
+            out.extend_from_slice(b"tail");
+            peer.write_all(&out).await.expect("peer tail");
+            // The stream drops here: the peer close.
+        });
+        let session = connect_over(client_stream, request_config())
+            .await
+            .expect("connect_over");
+        let (reader, writer) = session.split();
+        let handle = tokio::runtime::Handle::current();
+        let (mut handles, uplink_task, downlink_task) =
+            spawn_tcp_bridge(&handle, reader, writer, DEFAULT_QUEUE_DEPTH);
+
+        let mut buf = [0u8; 1024];
+        let n = read_until_data(&mut handles, &mut buf).await;
+        assert_eq!(&buf[..n], b"tail", "the queued response");
+        // The downlink task observed the close and exited — the join
+        // is deterministic (no polling needed).
+        downlink_task.await.expect("downlink task");
+        match handles.read_response(&mut buf) {
+            Err(_) => {}
+            Ok(other) => panic!("expected the closed signal, got {other} bytes"),
+        }
+        drop(handles);
+        uplink_task.await.expect("uplink task");
+        peer_task.await.expect("peer task");
+    }
+
+    #[tokio::test]
+    async fn bridge_tcp_shutdown_drops_both_tasks_and_closes_the_stream() {
+        // The RAII discipline: the handle drop cancels the blocked
+        // downlink read, ends the uplink, drops both halves — the
+        // peer observes the EOF (the join resolves deterministically).
+        let (client_stream, mut peer) = duplex(64 * 1024);
+        let peer_task = tokio::spawn(async move {
+            let header = peer_read_request(&mut peer).await;
+            assert_eq!(header.command, Command::Tcp);
+            let mut tmp = [0u8; 16];
+            let n = peer.read(&mut tmp).await.expect("peer read after shutdown");
+            assert_eq!(n, 0, "the peer observes the session close");
+        });
+        let session = connect_over(client_stream, request_config())
+            .await
+            .expect("connect_over");
+        let (reader, writer) = session.split();
+        let handle = tokio::runtime::Handle::current();
+        let (handles, uplink_task, downlink_task) =
+            spawn_tcp_bridge(&handle, reader, writer, DEFAULT_QUEUE_DEPTH);
+
+        drop(handles);
+        uplink_task.await.expect("uplink task");
+        downlink_task.await.expect("downlink task");
+        peer_task.await.expect("peer task");
+    }
+
+    #[tokio::test]
+    async fn bridge_tcp_parked_write_error_kills_the_pair() {
+        // The uplink write-error branch, driven deterministically:
+        // the silent peer + the tiny duplex buffer park the uplink
+        // task on the oversized write (the partial-write loop
+        // advances by the returned count — the 4-byte buffer takes
+        // the first slice, then parks); the close signal drops the
+        // peer, which errors the parked write (tokio duplex: a
+        // dropped peer errors pending writes) — the pair dies, the
+        // handle surfaces the close. (The yield bound gives the task
+        // its scheduling turns; the park is forced by the buffer
+        // capacity.)
+        let (client_stream, peer) = duplex(4);
+        let close_tx = silent_peer_handshake(peer, Command::Tcp);
+        let session = connect_over(client_stream, request_config())
+            .await
+            .expect("connect_over");
+        let (reader, writer) = session.split();
+        let handle = tokio::runtime::Handle::current();
+        let (mut handles, uplink_task, downlink_task) =
+            spawn_tcp_bridge(&handle, reader, writer, 1);
+
+        handles
+            .write_payload(&[0xABu8; 100])
+            .expect("the queue accepted the payload");
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        // The peer close: the parked write errors, the pair dies.
+        close_tx.send(()).expect("the close signal");
+        uplink_task.await.expect("uplink task");
+        downlink_task.await.expect("downlink task");
+        match handles.read_response(&mut [0u8; 16]) {
+            Err(_) => {}
+            Ok(other) => panic!("expected the closed signal, got {other} bytes"),
+        }
+        // The dead-task send mapping: the uplink receiver dropped
+        // with the exited task — the next send surfaces BrokenPipe
+        // (the pipeline's session-close signal, decision 3).
+        match handles.write_payload(b"late") {
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::BrokenPipe),
+            Ok(()) => panic!("expected the closed queue signal"),
+        }
+        drop(handles);
+    }
+
+    #[tokio::test]
+    async fn bridge_tcp_backpressure_maps_to_would_block() {
+        // The capacity argument: the silent peer + the tiny duplex
+        // buffer park the uplink task on the first oversized write;
+        // the queue (depth 1) then saturates — within depth+1 sends at
+        // least one `WouldBlock` is forced (no timing assumption).
+        let (client_stream, peer) = duplex(4);
+        let close_tx = silent_peer_handshake(peer, Command::Tcp);
+        let session = connect_over(client_stream, request_config())
+            .await
+            .expect("connect_over");
+        let (reader, writer) = session.split();
+        let handle = tokio::runtime::Handle::current();
+        let (mut handles, uplink_task, downlink_task) =
+            spawn_tcp_bridge(&handle, reader, writer, 1);
+
+        let payload = vec![0xABu8; 100]; // far beyond the 4-byte buffer
+        let mut would_block = 0;
+        for _ in 0..4 {
+            match handles.write_payload(&payload) {
+                Ok(()) => {}
+                Err(err) => {
+                    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+                    would_block += 1;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(would_block >= 1, "the queue saturation is forced");
+        // Release: the close signal drops the peer — the uplink's
+        // parked write errors and the task exits (the shutdown
+        // broadcast alone cannot cancel it: the write future lives
+        // inside the select branch body).
+        drop(handles);
+        close_tx.send(()).expect("the close signal");
+        uplink_task.await.expect("uplink task");
+        downlink_task.await.expect("downlink task");
+    }
+
+    #[tokio::test]
+    async fn bridge_tcp_downlink_parked_send_errors_on_handle_drop() {
+        // The downlink send-error path: the queue (depth 1)
+        // saturates — the first chunk fills it, the second parks the
+        // send inside the branch body; the handle drop drops the
+        // receiver, which errors the parked send (the shutdown
+        // broadcast cannot cancel it — it lives inside the body) —
+        // the task exits on the send-error path. The yield gap
+        // between the peer's writes keeps the chunks from
+        // coalescing (the TCP stream has no message boundaries).
+        let (client_stream, mut peer) = duplex(64 * 1024);
+        let peer_task = tokio::spawn(async move {
+            let header = peer_read_request(&mut peer).await;
+            assert_eq!(header.command, Command::Tcp);
+            peer.write_all(&encode_empty_response())
+                .await
+                .expect("peer response header");
+            peer.write_all(b"one").await.expect("peer chunk1");
+            // Yield gap: the downlink task consumes chunk1 (fills
+            // the depth-1 queue) before chunk2 arrives.
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            peer.write_all(b"two").await.expect("peer chunk2");
+            // Hold the stream until the client halves drop.
+            let mut tmp = [0u8; 16];
+            let _ = peer.read(&mut tmp).await;
+        });
+        let session = connect_over(client_stream, request_config())
+            .await
+            .expect("connect_over");
+        let (reader, writer) = session.split();
+        let handle = tokio::runtime::Handle::current();
+        let (handles, uplink_task, downlink_task) = spawn_tcp_bridge(&handle, reader, writer, 1);
+
+        // Give the downlink task its turns to park on the saturated
+        // send (chunk2 arrived; the queue holds chunk1).
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        // The handle drop: the receiver drops — the parked send errors.
+        drop(handles);
+        uplink_task.await.expect("uplink task");
+        downlink_task.await.expect("downlink task");
+        peer_task.await.expect("peer task");
+    }
+
+    // ===== the UDP bridge =====
+
+    #[tokio::test]
+    async fn bridge_udp_round_trip() {
+        let (client_stream, peer_stream) = duplex(64 * 1024);
+        let peer_task = tokio::spawn(udp_echo_peer(peer_stream));
+        let session = connect_over_udp(client_stream, request_config())
+            .await
+            .expect("connect_over_udp");
+        let (reader, writer) = session.split();
+        let handle = tokio::runtime::Handle::current();
+        let (mut handles, uplink_task, downlink_task) =
+            spawn_udp_bridge(&handle, reader, writer, DEFAULT_QUEUE_DEPTH);
+
+        handles.send_payload(b"query").expect("the uplink send");
+        let mut buf = [0u8; 1024];
+        let n = recv_until_data(&mut handles, &mut buf).await;
+        assert_eq!(&buf[..n], b"answer", "the framed response datagram");
+
+        drop(handles);
+        uplink_task.await.expect("uplink task");
+        downlink_task.await.expect("downlink task");
+        peer_task.await.expect("peer task");
+    }
+
+    #[tokio::test]
+    async fn bridge_udp_parked_send_error_kills_the_pair() {
+        // The UDP mirror of the parked-write test: the frame (2 + 100
+        // bytes) far exceeds the 4-byte duplex buffer — the uplink
+        // task parks mid-frame; the close signal drops the peer,
+        // which errors the parked send — the pair dies, the handle
+        // surfaces the close.
+        let (client_stream, peer) = duplex(4);
+        let close_tx = silent_peer_handshake(peer, Command::Udp);
+        let session = connect_over_udp(client_stream, request_config())
+            .await
+            .expect("connect_over_udp");
+        let (reader, writer) = session.split();
+        let handle = tokio::runtime::Handle::current();
+        let (mut handles, uplink_task, downlink_task) =
+            spawn_udp_bridge(&handle, reader, writer, 1);
+
+        handles
+            .send_payload(&[0xCDu8; 100])
+            .expect("the queue accepted the datagram");
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        // The peer close: the parked send errors, the pair dies.
+        close_tx.send(()).expect("the close signal");
+        uplink_task.await.expect("uplink task");
+        downlink_task.await.expect("downlink task");
+        match handles.recv_response(&mut [0u8; 16]) {
+            Err(_) => {}
+            Ok(other) => panic!("expected the closed signal, got {other} bytes"),
+        }
+        drop(handles);
+    }
+
+    #[tokio::test]
+    async fn bridge_udp_backpressure_maps_to_would_block() {
+        // The UDP mirror of the TCP capacity argument: the frame
+        // (2 + 100 bytes) far exceeds the 4-byte duplex buffer — the
+        // uplink task parks, the queue (depth 1) saturates.
+        let (client_stream, peer) = duplex(4);
+        let close_tx = silent_peer_handshake(peer, Command::Udp);
+        let session = connect_over_udp(client_stream, request_config())
+            .await
+            .expect("connect_over_udp");
+        let (reader, writer) = session.split();
+        let handle = tokio::runtime::Handle::current();
+        let (mut handles, uplink_task, downlink_task) =
+            spawn_udp_bridge(&handle, reader, writer, 1);
+
+        let payload = vec![0xCDu8; 100];
+        let mut would_block = 0;
+        for _ in 0..4 {
+            match handles.send_payload(&payload) {
+                Ok(()) => {}
+                Err(err) => {
+                    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+                    would_block += 1;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(would_block >= 1, "the queue saturation is forced");
+        // Release: the TCP backpressure mirror (the parked send needs
+        // the peer close — the broadcast cannot cancel the branch body).
+        drop(handles);
+        close_tx.send(()).expect("the close signal");
+        uplink_task.await.expect("uplink task");
+        downlink_task.await.expect("downlink task");
+    }
+
+    #[tokio::test]
+    async fn bridge_udp_downlink_parked_send_errors_on_handle_drop() {
+        // The downlink send-error path (the UDP mirror): datagram
+        // boundaries survive the queues — the first datagram fills
+        // the depth-1 queue, the second parks the send inside the
+        // branch body; the handle drop drops the receiver, which
+        // errors the parked send — the task exits on the send-error
+        // path. (No yield gap needed on the peer side: the datagram
+        // framing keeps the boundaries — unlike the TCP stream.)
+        let (client_stream, mut peer) = duplex(64 * 1024);
+        let peer_task = tokio::spawn(async move {
+            let header = peer_read_request(&mut peer).await;
+            assert_eq!(header.command, Command::Udp);
+            peer.write_all(&encode_empty_response())
+                .await
+                .expect("peer response header");
+            // Two datagrams: the first fills the queue, the second
+            // parks the downlink send.
+            for payload in [b"one".to_vec(), b"two".to_vec()] {
+                let mut frame = Vec::with_capacity(payload.len() + 2);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&payload);
+                peer.write_all(&frame).await.expect("peer datagram");
+            }
+            // Hold the stream until the client halves drop.
+            let mut tmp = [0u8; 16];
+            let _ = peer.read(&mut tmp).await;
+        });
+        let session = connect_over_udp(client_stream, request_config())
+            .await
+            .expect("connect_over_udp");
+        let (reader, writer) = session.split();
+        let handle = tokio::runtime::Handle::current();
+        let (handles, uplink_task, downlink_task) = spawn_udp_bridge(&handle, reader, writer, 1);
+
+        // Give the downlink task its turns: it consumes the first
+        // datagram (fills the queue) and parks on the second send.
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        // The handle drop: the receiver drops — the parked send errors.
+        drop(handles);
+        uplink_task.await.expect("uplink task");
+        downlink_task.await.expect("downlink task");
+        peer_task.await.expect("peer task");
+    }
+
+    // ===== the dialer forms =====
+
+    /// A full node template for the dialer forms (the field list
+    /// mirrors the aeris-connect spec tests).
+    fn test_spec(server: &str, port: u16) -> NodeSpec {
+        NodeSpec {
+            uuid: "11223344-5566-7788-9900-aabbccddeeff".to_owned(),
+            server: server.to_owned(),
+            port,
+            server_name: None,
+            reality: None,
+            network: aeris_connect::NodeNetwork::Tcp,
+            vision: false,
+            fingerprint: None,
+            ws_opts: None,
+            http_opts: None,
+            grpc_opts: None,
+            h2_opts: None,
+            mkcp_opts: None,
+            alpn: None,
+            target: TargetSpec {
+                host: "127.0.0.1".to_owned(),
+                port: 80,
+            },
+        }
+    }
+
+    /// The inert transport + TLS pair the dialer forms need (the forms
+    /// fail closed before/within the dial — the values are never
+    /// touched; empty root store: no handshake is possible).
+    fn inert_transport_and_tls() -> (Transport, Arc<ClientConfig>) {
+        let transport =
+            Transport::new(aeris_transport::Settings::default()).expect("default settings");
+        let tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("safe default protocol versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        );
+        (transport, tls)
+    }
+
+    /// The dialer construction rides a dedicated runtime (the sync
+    /// dial methods run `block_on` — legal from a NON-worker thread:
+    /// the test thread is external to the runtime workers — the
+    /// decision 7 discipline).
+    fn dialer_with(
+        nodes: HashMap<String, NodeSpec>,
+        depth: usize,
+    ) -> (VlessTunDialer, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (transport, tls) = inert_transport_and_tls();
+        let dialer =
+            VlessTunDialer::new(rt.handle().clone(), nodes, transport, tls).with_queue_depth(depth);
+        (dialer, rt)
+    }
+
+    #[test]
+    fn dialer_unknown_proxy_fails_closed() {
+        let (mut dialer, _rt) = dialer_with(HashMap::new(), DEFAULT_QUEUE_DEPTH);
+        let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
+        assert!(dialer.dial_tcp("nope", dst, 443).is_err());
+        assert!(dialer.dial_udp("nope", dst, 443).is_err());
+    }
+
+    #[test]
+    fn dialer_refused_dial_fails_closed() {
+        // Port 1 on the loopback refuses instantly (no listener): the
+        // connect error surfaces through the io channel (the dial
+        // fails BEFORE the TLS stage — the inert config is untouched).
+        let mut nodes = HashMap::new();
+        nodes.insert("p".to_owned(), test_spec("127.0.0.1", 1));
+        let (mut dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
+        let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
+        assert!(dialer.dial_tcp("p", dst, 443).is_err());
+        assert!(dialer.dial_udp("p", dst, 443).is_err());
+    }
+
+    #[test]
+    fn dialer_target_override_rides_the_flow_destination() {
+        let mut nodes = HashMap::new();
+        nodes.insert("p".to_owned(), test_spec("node.example", 443));
+        let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
+        // IPv4 round-trips through IpAddr::to_string.
+        let spec = dialer
+            .spec_for(
+                "p",
+                IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2)),
+                443,
+            )
+            .expect("spec");
+        assert_eq!(spec.target.host, "203.0.113.2");
+        assert_eq!(spec.target.port, 443);
+        // IPv6 round-trips too (no brackets — FACT D5-8).
+        let spec = dialer
+            .spec_for(
+                "p",
+                IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+                80,
+            )
+            .expect("spec");
+        assert_eq!(spec.target.host, "2001:db8::1");
+        assert_eq!(spec.target.port, 80);
+    }
+}
