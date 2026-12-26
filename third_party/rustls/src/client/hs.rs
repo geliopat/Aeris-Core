@@ -179,6 +179,26 @@ impl ClientHelloInput {
     }
 }
 
+/// Aeris phase-C GREASE draw (capture 23.12): picks DISTINCT front/back
+/// GREASE extension types from the 0x0a0a..0xfafa pool (0x0a0a + i*0x1010).
+///
+/// Duplicate extension types within one ClientHello are rejected by the
+/// mainstream servers — Go crypto/tls answers with a fatal `decode_error`
+/// alert, BoringSSL with `illegal_parameter` — and real browsers never
+/// repeat a GREASE value inside a single message. Incident 26.12: the
+/// independent per-slot draws collided (front == back == 0xfafa) and the
+/// Xray stand rejected ~1/16 of chromium-card connections.
+///
+/// Distribution: `front` is exactly uniform over the pool (256 % 16 == 0);
+/// `back` is uniform over the 15 remaining values. The 256 % 15 == 1
+/// modulo bias on the offset byte is negligible for placeholder
+/// randomness and keeps the draw loop-free (no extra CSPRNG call).
+fn grease_ext_pair(rnd0: u8, rnd1: u8) -> (u16, u16) {
+    let front = u16::from(rnd0) % 16;
+    let back = (front + 1 + u16::from(rnd1) % 15) % 16;
+    (0x0a0a + front * 0x1010, 0x0a0a + back * 0x1010)
+}
+
 /// Emits the initial ClientHello or a ClientHello in response to
 /// a HelloRetryRequest.
 ///
@@ -360,14 +380,17 @@ fn emit_client_hello_for_retry(
     // GREASE named group FIRST in supported_groups. All values drawn from
     // the 0x0a0a..0xfafa pool (0x0a0a + i*0x1010) via the provider CSPRNG;
     // on CSPRNG failure no GREASE is emitted (capture-faithful fallback,
-    // documented).
+    // documented). The two extension placeholders are DISTINCT by
+    // construction (`grease_ext_pair`, incident 26.12): duplicate extension
+    // types get the whole ClientHello rejected by Go/BoringSSL servers.
     let mut grease_cipher: Option<u16> = None;
     let mut grease_group: Option<u16> = None;
     if config.browser_grease {
         let mut rnd = [0u8; 4];
         if config.provider.secure_random.fill(&mut rnd).is_ok() {
-            exts.grease_front_type = Some(0x0a0a + (u16::from(rnd[0]) % 16) * 0x1010);
-            exts.grease_back_type = Some(0x0a0a + (u16::from(rnd[1]) % 16) * 0x1010);
+            let (front, back) = grease_ext_pair(rnd[0], rnd[1]);
+            exts.grease_front_type = Some(front);
+            exts.grease_back_type = Some(back);
             exts.grease_back_payload = rnd[0] ^ rnd[1];
             grease_cipher = Some(0x0a0a + (u16::from(rnd[2]) % 16) * 0x1010);
             grease_group = Some(0x0a0a + (u16::from(rnd[3]) % 16) * 0x1010);
@@ -1201,5 +1224,48 @@ impl Deref for ClientSessionValue {
 
     fn deref(&self) -> &Self::Target {
         self.common()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grease_ext_pair;
+
+    /// Исчерпывающий инвариант уникальности (инцидент 26.12): каждая пара
+    /// (rnd0, rnd1) обязана давать ДВА РАЗНЫХ значения пула 0x0a0a..0xfafa;
+    /// коллизия типов расширений приводит к отклонению ClientHello серверами
+    /// Go (fatal decode_error) и BoringSSL (illegal_parameter).
+    #[test]
+    fn grease_ext_pair_is_always_distinct_and_in_pool() {
+        let in_pool = |v: u16| v >= 0x0a0a && v <= 0xfafa && (v - 0x0a0a) % 0x1010 == 0;
+        for rnd0 in 0u8..=255 {
+            for rnd1 in 0u8..=255 {
+                let (front, back) = grease_ext_pair(rnd0, rnd1);
+                assert!(in_pool(front), "front {front:#06x} вне пула");
+                assert!(in_pool(back), "back {back:#06x} вне пула");
+                assert_ne!(front, back, "коллизия при ({rnd0}, {rnd1})");
+            }
+        }
+    }
+
+    /// Санити распределения: front ровно равномерен по пулу (каждое значение
+    /// — 16 раз из 256), а back никогда не садится в слот front (включая
+    /// краевой случай front == конец пула 0xfafa).
+    #[test]
+    fn grease_ext_pair_distribution_covers_pool() {
+        let mut front_hits = [0usize; 16];
+        for rnd0 in 0u8..=255 {
+            let (front, _) = grease_ext_pair(rnd0, 0);
+            front_hits[(front - 0x0a0a) as usize / 0x1010] += 1;
+        }
+        for (i, hits) in front_hits.iter().enumerate() {
+            assert_eq!(*hits, 16, "слот {i} должен покрываться 16 разами");
+        }
+        // Край: front == 0xfafa (последний слот) — back обязан обернуться
+        // в начало пула, а не коллапсировать в front.
+        let (front, back) = grease_ext_pair(15, 255);
+        assert_eq!(front, 0xfafa);
+        assert_eq!(back, 0x0a0a);
+        assert_ne!(front, back);
     }
 }

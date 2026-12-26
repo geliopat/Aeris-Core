@@ -21,12 +21,17 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 
 # 1. Pinned baseline from sources.json (single source of truth).
+# NOTE: sources.json may carry MULTIPLE XTLS/Xray-core entries (e.g. the
+# test-only h2 stand oracle pinned at an old tag, role "test-only oracle").
+# The interop baseline is the MAIN-ref entry; require exactly one match and
+# fail loudly on ambiguity (incident 26.12: two entries made $baseline an
+# array, the interpolation joined two hashes, and the revision check threw).
 $sources = Get-Content (Join-Path $repoRoot "upstream\sources.json") -Raw | ConvertFrom-Json
-$xray = $sources | Where-Object { $_.repository -eq "XTLS/Xray-core" }
-if (-not $xray -or -not $xray.baseline) {
-    throw "XTLS/Xray-core baseline not found in upstream/sources.json"
+$xray = @($sources | Where-Object { $_.repository -eq "XTLS/Xray-core" -and $_.ref -eq "main" })
+if ($xray.Count -ne 1 -or -not $xray[0].baseline) {
+    throw "XTLS/Xray-core main-ref baseline not found (or ambiguous: $($xray.Count) matches) in upstream/sources.json"
 }
-$baseline = $xray.baseline
+$baseline = $xray[0].baseline
 Write-Host "Pinned Xray-core baseline: $baseline"
 
 # 2. Checkout at the exact baseline (shallow) and verify the revision.
