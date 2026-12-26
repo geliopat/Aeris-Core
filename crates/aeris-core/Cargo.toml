@@ -46,6 +46,21 @@ aeris-vless = { version = "=0.1.0", path = "../aeris-vless" }
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 # Config proxy values are serde_json::Value (aeris-config exposes them as such).
 serde_json = "=1.0.157"
+# A8.4: the console control handler (graceful Ctrl-C stop for the
+# foreground WG tunnel command) — the existing pinned graph node
+# (aeris-iphlpapi/aeris-wfp precedent, zero new nodes); the raw call
+# stays confined to src/console_ctrl.rs (the aeris-dns platform
+# precedent).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.101.0", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+] }
+# A8.4: the `aeris tun wg` command resolves the wintun library itself
+# (env override → beside-exe → loader default) and starts the device
+# through it. The pin is the workspace path-dependency convention;
+# the node already lives in the graph via aeris-tun — zero new nodes.
+aeris-wintun = { version = "=0.1.0", path = "../aeris-wintun" }
 
 [dev-dependencies]
 # A8.2 part 2: the WG tunnel-bridge loopback tests drive a real

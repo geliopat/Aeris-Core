@@ -4,7 +4,7 @@ use aeris_config::{ConfigDocument, UserRules};
 use std::path::Path;
 use std::process::ExitCode;
 
-const HELP: &str = "Aeris Core (development scaffold)\nUsage: aeris help\n       aeris version\n       aeris config <check|test> FILE [--user-rules FILE]\n       aeris connect FILE PROXY --target HOST:PORT\n       aeris resolve --doh URL --bootstrap IP[,IP] --name NAME [--qtype A|AAAA]\n       aeris tun plan FILE [--user-rules FILE]\n       (connect: VLESS-over-TCP or VLESS-over-REALITY to a node;\n        resolve: diagnostic DoH query through the plain-DNS bootstrap layer;\n        tun plan: diagnostic derivation of the TUN model from a config file)";
+const HELP: &str = "Aeris Core (development scaffold)\nUsage: aeris help\n       aeris version\n       aeris config <check|test> FILE [--user-rules FILE]\n       aeris connect FILE PROXY --target HOST:PORT\n       aeris resolve --doh URL --bootstrap IP[,IP] --name NAME [--qtype A|AAAA]\n       aeris tun plan FILE [--user-rules FILE]\n       aeris tun wg FILE PROXY [--duration SECS] [--device NAME]\n       (connect: VLESS-over-TCP or VLESS-over-REALITY to a node;\n        resolve: diagnostic DoH query through the plain-DNS bootstrap layer;\n        tun plan: diagnostic derivation of the TUN model from a config file;\n        tun wg: diagnostic foreground run of the WG tunnel profile —\n        real Wintun device (MTU 1420) + graceful stop (duration/Ctrl-C))";
 
 /// `aeris resolve` — diagnostic DoH query: bootstrap-resolves the DoH
 /// endpoint host through plain DNS (config default-nameserver layer),
@@ -456,6 +456,11 @@ fn main() -> ExitCode {
             if tun == "tun" && plan == "plan" && flag == "--user-rules" =>
         {
             aeris_core::tun_command::run_tun_plan(Path::new(path), Some(Path::new(user_path)))
+        }
+        // A8.4: the WG tunnel command layer owns its usage errors
+        // (exit 2); runtime refusals exit 1, the graceful end 0.
+        [tun, wg, rest @ ..] if tun == "tun" && wg == "wg" => {
+            aeris_core::tun_wg_command::run_tun_wg(rest)
         }
         [first, rest @ ..] if first.as_os_str() == "resolve" => run_resolve(rest),
         _ => {

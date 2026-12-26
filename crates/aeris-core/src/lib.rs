@@ -14,14 +14,20 @@
 //!   TUN shape (owner decision 26.12): device frames → session TX,
 //!   session RX → device write-back, the timer service on the tick
 //!   grid under the `tun_runtime` discipline.
+//! - [`tun_wg_command`]: the `aeris tun wg FILE PROXY` command layer
+//!   (parity A8.4, owner decision 26.12) — the diagnostic foreground
+//!   run of the tunnel profile over [`tun_wg`] with the graceful stop
+//!   discipline (duration watchdog + console handler).
 //!
 //! The split keeps the binary a thin CLI over the library: the
 //! pipeline and the runtime are public components of the crate
 //! (reachable by the production composition and by integration
 //! tests), not dead code awaiting a caller.
 
+mod console_ctrl;
 pub mod tun_bridge;
 pub mod tun_command;
 pub mod tun_pipeline;
 pub mod tun_runtime;
 pub mod tun_wg;
+pub mod tun_wg_command;

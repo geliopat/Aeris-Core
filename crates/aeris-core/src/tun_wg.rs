@@ -366,6 +366,13 @@ impl<D: TunDevice> WgTunnel<D> {
         &self.stats
     }
 
+    /// The bridge configuration (diagnostics; the composition reads
+    /// the pause cadence from it — the A8.4 command precedent).
+    #[must_use]
+    pub fn config(&self) -> &WgTunnelConfig {
+        &self.config
+    }
+
     /// The session accessor (diagnostics; the composition may read
     /// `established`/`udp_window` for health surfaces).
     pub fn session_mut(&mut self) -> &mut WireGuardSession {
