@@ -73,13 +73,25 @@ pub use shadowsocks2022::{
 /// Hysteria2 node dispatch slice (PROTO-02, P1 slice D remainder).
 pub mod hysteria2;
 pub use hysteria2::{
-    EchSpec, Hysteria2NodeSpec, Hysteria2TcpTunnel, connect_hysteria2, connect_hysteria2_tcp,
-    hysteria2_client_tls, resolve_ech_mode,
+    Hysteria2NodeSpec, Hysteria2TcpTunnel, connect_hysteria2, connect_hysteria2_tcp,
+    hysteria2_client_tls,
 };
+
+/// Shared ECH module (Mihomo `ECHOptions`): парсинг `ech-opts` + резолв
+/// ECH-режима. Извлечён из [`hysteria2`] (срез A4.4) в общий модуль
+/// (срез A5, D-A5-8) — Hysteria2/TUIC используют один mihomo-блок.
+/// Публичный API сохранён: `aeris_connect::EchSpec` /
+/// `aeris_connect::resolve_ech_mode`.
+pub mod ech;
+pub use ech::{EchSpec, resolve_ech_mode};
+
+/// `skip-cert-verify` верификатор (паритет Go `InsecureSkipVerify`;
+/// A4.3 realm → A5 TUIC `disable-sni`, D-A5-4). Внутренний модуль.
+pub(crate) mod skip_verify;
 
 /// TUIC v5 node dispatch slice (PROTO-02, P1 slice E remainder).
 pub mod tuic;
-pub use tuic::{TuicNodeSpec, TuicTcpTunnel, connect_tuic, connect_tuic_tcp};
+pub use tuic::{TuicNodeSpec, TuicTcpTunnel, connect_tuic, connect_tuic_tcp, tuic_client_tls};
 
 /// AnyTLS node dispatch slice (PROTO-02, P1 slice F remainder).
 pub mod anytls;

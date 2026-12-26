@@ -60,7 +60,7 @@ pub mod wire;
 
 mod error;
 
-pub use config::{ConnectOptions, UdpRelayMode};
+pub use config::{CongestionController, ConnectOptions, TransportTuning, UdpRelayMode};
 pub use connect::{TuicConnection, connect};
 pub use error::{Error, ErrorKind, Result};
 pub use frag::Reassembled;

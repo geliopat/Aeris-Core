@@ -28,6 +28,76 @@ pub enum UdpRelayMode {
     Quic,
 }
 
+/// Алгоритм congestion control (A5-паритет: карта mihomo
+/// `congestion-controller` → quinn-нативные CC через
+/// `TransportConfig::congestion_controller_factory`).
+///
+/// РАСХОЖДЕНИЕ (задокументировано, диспетчер): sender-реализации
+/// mihomo (метакюбекс-форк quic-go) ≠ quinn-нативные —
+/// «cubic» mihomo = чистый кубик, «new_reno» mihomo = КУБИК С
+/// ГИБРИДНЫМ РЕНО-СТАРТОМ (тот же, что дефолт форка), BBR v1/v2 —
+/// собственные sender-реализации с профилями; у quinn — чистые
+/// Cubic/NewReno/BBR. CC — локальная sender-сторона: на wire
+/// (пир/сервер) не влияет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CongestionController {
+    /// Чистый Cubic (дефолт quinn; mihomo «cubic»).
+    #[default]
+    Cubic,
+    /// Чистый NewReno (mihomo «new_reno» — расхождение: у mihomo
+    /// гибридный cubic+reno-старт).
+    NewReno,
+    /// BBR (mihomo «bbr»/«bbr_meta_v1»/«bbr_meta_v2»; окна —
+    /// [`TransportTuning::bbr_initial_window`]).
+    Bbr,
+}
+
+/// Тюнинг QUIC-транспорта (срез A5: паритет конфиг-поверхности
+/// mihomo `TuicOption` → quinn `TransportConfig`).
+///
+/// Все поля — ОБЯЗАТЕЛЬНЫЕ переопределения: `None`/`false` = дефолт
+/// quinn (историческое поведение крейта). Диспетчер (aeris-connect)
+/// вычисляет ЭФФЕКТИВНЫЕ значения mihomo (дефолты/клэмпсы — его
+/// семантика) и выставляет ВСЕГДА — паритет: mihomo выставляет эти
+/// параметры `quic.Config` всегда (дефолты quinn иначе).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TransportTuning {
+    /// Congestion controller (`None` → дефолт quinn Cubic — NO-OP
+    /// паритет mihomo: неизвестное/пустое значение CC оставляет
+    /// дефолт).
+    pub congestion_controller: Option<CongestionController>,
+    /// Начальное окно BBR (БАЙТЫ; mihomo `cwnd`-производное:
+    /// cwnd×1280 — константа InitialMaxDatagramSize mihomo;
+    /// `None` → дефолт `BbrConfig`). Ignored вне BBR-ветви (паритет:
+    /// mihomo использует cwnd только в BBR-ветках).
+    pub bbr_initial_window: Option<u64>,
+    /// Стрим-окно приёма (БАЙТЫ; mihomo `recv-window-conn`,
+    /// эффективный MAX-дефолт 15728640). РАСХОЖДЕНИЕ: у quic-go пара
+    /// initial/max с авто-тюнингом, у quinn ОДИН VarInt (максимум
+    /// рекламируемого окна).
+    pub stream_receive_window: Option<u64>,
+    /// Connection-окно приёма (БАЙТЫ; mihomo `recv-window`,
+    /// эффективный MAX-дефолт 67108864; дефолт quinn = VarInt::MAX —
+    /// выставлять всегда для паритета). То же расхождение initial/max.
+    pub connection_receive_window: Option<u64>,
+    /// Лимит ВХОДЯщих стримов (bidi и uni — единый лимит; mihomo
+    /// `max-open-streams` 1.1×: n + ceil(n/10); дефолт quinn 100 —
+    /// выставлять всегда для паритета: mihomo-эффект 110).
+    pub max_concurrent_streams: Option<u32>,
+    /// Отключить MTU-дискавери (mihomo `disable-mtu-discovery`;
+    /// quinn: дефолт ВКЛЮЧЁН — `true` ⇒ `mtu_discovery_config(None)`).
+    pub disable_mtu_discovery: bool,
+    /// Потолок размера QUIC-датаграммы-полезной нагрузки для
+    /// Native-фрагментации (БАЙТЫ; mihomo `max-datagram-frame-size`
+    /// эффективный: дефолт 1279 = 1252+27, клэмп ≤1400). `None` →
+    /// ёмкость path-MTU (историческое поведение крейта). Крейт
+    /// применяет `min(ёмкость, потолок)`; РАСХОЖДЕНИЕ сайзинга
+    /// чанков (mihomo uniform ≤ min(frame−27, 1170) vs крейт
+    /// header-aware план) — wire-совместимо (реассембли по
+    /// FRAG_ID/FRAG_TOTAL).
+    pub max_datagram_frame_size: Option<usize>,
+}
+
 /// Опции установки и использования TUIC-соединения.
 pub struct ConnectOptions {
     /// TLS SNI / имя для проверки сертификата (паритет с
@@ -49,9 +119,14 @@ pub struct ConnectOptions {
     /// Таймаут открытия TCP-стрима + записи Connect-заголовка.
     pub dial_timeout: Duration,
     /// Интервал TUIC-heartbeat (дефолт 3s — Itsusinn клиент). Zero —
-    /// heartbeat отключён (KEEPALIVE полагается на QUIC idle/keep-alive;
-    /// документированное отклонение: дефолт экосистемы — 3s).
+    /// heartbeat отключён; QUIC keep-alive при этом — 10s
+    /// (`QUIC_KEEP_ALIVE`). ненулевой интервал — QUIC keep-alive =
+    /// интервалу heartbeat (паритет mihomo `KeepAlivePeriod`,
+    /// tuic.go:213).
     pub heartbeat_interval: Duration,
+    /// Тюнинг QUIC-транспорта (срез A5: [`TransportTuning`]; дефолт —
+    /// историческое поведение крейта = дефолты quinn).
+    pub tuning: TransportTuning,
 }
 
 impl ConnectOptions {
@@ -72,6 +147,7 @@ impl ConnectOptions {
             handshake_timeout: Duration::from_secs(10),
             dial_timeout: Duration::from_secs(10),
             heartbeat_interval: Duration::from_secs(3),
+            tuning: TransportTuning::default(),
         };
         opts.validate()?;
         Ok(opts)
@@ -95,6 +171,13 @@ impl ConnectOptions {
     #[must_use]
     pub fn with_heartbeat(mut self, interval: Duration) -> Self {
         self.heartbeat_interval = interval;
+        self
+    }
+
+    /// Builder: тюнинг QUIC-транпорта (срез A5; [`TransportTuning`]).
+    #[must_use]
+    pub fn with_tuning(mut self, tuning: TransportTuning) -> Self {
+        self.tuning = tuning;
         self
     }
 
@@ -132,6 +215,7 @@ impl Default for ConnectOptions {
             handshake_timeout: Duration::from_secs(10),
             dial_timeout: Duration::from_secs(10),
             heartbeat_interval: Duration::from_secs(3),
+            tuning: TransportTuning::default(),
         }
     }
 }
@@ -149,6 +233,7 @@ impl std::fmt::Debug for ConnectOptions {
             .field("handshake_timeout", &self.handshake_timeout)
             .field("dial_timeout", &self.dial_timeout)
             .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("tuning", &self.tuning)
             .finish()
     }
 }
@@ -186,6 +271,65 @@ mod tests {
         )
         .unwrap();
         let dbg = format!("{opts:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("hunter2"));
+    }
+
+    // ---- A5: TransportTuning ----
+
+    /// Дефолт тюнинга = историческое поведение крейта (все
+    /// переопределения выключены — дефолты quinn).
+    #[test]
+    fn tuning_default_is_inactive() {
+        let t = TransportTuning::default();
+        assert_eq!(t.congestion_controller, None);
+        assert_eq!(t.bbr_initial_window, None);
+        assert_eq!(t.stream_receive_window, None);
+        assert_eq!(t.connection_receive_window, None);
+        assert_eq!(t.max_concurrent_streams, None);
+        assert!(!t.disable_mtu_discovery);
+        assert_eq!(t.max_datagram_frame_size, None);
+        // ConnectOptions::new выставляет дефолтный тюнинг.
+        let opts = ConnectOptions::new(
+            "sni.example",
+            "00000000-0000-0000-0000-000000000000",
+            "secret",
+        )
+        .unwrap();
+        assert_eq!(opts.tuning, TransportTuning::default());
+    }
+
+    /// CC-дефолт enum = Cubic (паритет дефолта quinn).
+    #[test]
+    fn congestion_controller_default_is_cubic() {
+        assert_eq!(CongestionController::default(), CongestionController::Cubic);
+    }
+
+    /// Builder `with_tuning` + Debug печатает тюнинг (без секретов —
+    /// тюнинг не содержит секретных полей).
+    #[test]
+    fn with_tuning_builder_and_debug() {
+        let tuning = TransportTuning {
+            congestion_controller: Some(CongestionController::Bbr),
+            bbr_initial_window: Some(32 * 1280),
+            stream_receive_window: Some(15_728_640),
+            connection_receive_window: Some(67_108_864),
+            max_concurrent_streams: Some(110),
+            disable_mtu_discovery: true,
+            max_datagram_frame_size: Some(1279),
+        };
+        let opts = ConnectOptions::new(
+            "sni.example",
+            "00000000-0000-0000-0000-000000000000",
+            "hunter2",
+        )
+        .unwrap()
+        .with_tuning(tuning.clone());
+        assert_eq!(opts.tuning, tuning);
+        let dbg = format!("{opts:?}");
+        // Тюнинг виден в диагностике; пароль — по-прежнему redacted.
+        assert!(dbg.contains("Bbr"));
+        assert!(dbg.contains("15728640"));
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains("hunter2"));
     }

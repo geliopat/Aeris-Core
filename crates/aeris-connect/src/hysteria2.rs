@@ -209,6 +209,8 @@ use aeris_hysteria2::{
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 
+use crate::ech::{EchSpec, parse_ech, resolve_ech_mode};
+use crate::skip_verify::SkipVerifyDelegatedSignatures;
 use crate::{ConnectError, TargetSpec};
 
 // ---------------------------------------------------------------------------
@@ -300,41 +302,6 @@ impl std::fmt::Debug for Hysteria2NodeSpec {
             .field("realm", &self.realm)
             .field("ech", &self.ech)
             .field("target", &self.target)
-            .finish()
-    }
-}
-
-/// ECH spec (Mihomo `ECHOptions` @ `af0c8cd6` `adapter/outbound/ech.go`;
-/// срез A4.4): активен ТОЛЬКО при `enable: true` (гейт —
-/// [`crate::enable_gated`]); иначе инертен (`None` — семантика
-/// референса: поля игнорируются при выключенном блоке).
-///
-/// Приоритет источника байтов (D-A4.4-2, паритет mihomo):
-/// непустой `config` (декодированный ECHConfigList) → статика;
-/// `None` → динамический DNS-путь (HTTPS/SVCB, тип 65).
-#[derive(Clone, Default)]
-pub struct EchSpec {
-    /// Декодированный ECHConfigList (Mihomo `config`, base64 std —
-    /// декод при парсинге, D-A4.4-1). `None` (пустая/отсутствующая
-    /// строка — паритет `!= ""`-гейта mihomo) → DNS-путь. Публичные
-    /// данные DNS-зоны (не секрет), но объёмные — Debug печатает
-    /// только длину.
-    pub config: Option<Vec<u8>>,
-    /// Перекрытие имени DNS-вопроса (Mihomo `query-server-name`);
-    /// пустая строка = нет перекрытия (паритет `!= ""` mihomo).
-    pub query_server_name: Option<String>,
-}
-
-impl std::fmt::Debug for EchSpec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // ECHConfigList — не секрет (публичные данные DNS-зоны), но
-        // объёмный: диагностика печатает длину только (гигиена §2).
-        f.debug_struct("EchSpec")
-            .field(
-                "config",
-                &self.config.as_ref().map(|c| format!("<{} bytes>", c.len())),
-            )
-            .field("query_server_name", &self.query_server_name)
             .finish()
     }
 }
@@ -797,69 +764,6 @@ fn parse_obfs(
         }),
         _ => Err(ConnectError::InvalidField("proxies[].obfs")),
     }
-}
-
-/// Разбор блока `ech-opts` (mihomo `ECHOptions` @ `af0c8cd6`): активен
-/// ТОЛЬКО при `enable: true` (гейт референса — [`crate::enable_gated`]);
-/// иначе инертен (`None` — поля игнорируются, семантика референса).
-///
-/// Base64-декод `config` — ПРИ ПАРСИНГЕ (ранняя валидация, D-A4.4-1):
-/// невалидный base64 (включая отсутствие паддинга — паритет Go
-/// `base64.StdEncoding`, проверено эмпирически 26.12) →
-/// [`ConnectError::InvalidField`]. Пустая строка → `None` (динамический
-/// DNS-путь, паритет `!= ""`-гейта mihomo).
-///
-/// # Errors
-/// [`ConnectError::InvalidField`] — шейп/тип полей (`config`,
-/// `query-server-name` — строки; не-булев `enable` — гейт).
-fn parse_ech(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Option<EchSpec>, ConnectError> {
-    if !crate::enable_gated(obj, "ech-opts", "ech-opts")? {
-        return Ok(None);
-    }
-    // `enable: true` ⇒ блок — объект (иначе enable_gated уже вернул
-    // InvalidField).
-    let block = obj
-        .get("ech-opts")
-        .and_then(serde_json::Value::as_object)
-        .expect("enable_gated(true) ⇒ объект");
-
-    // config: строка (base64 std-декод; пустая → None = DNS-путь).
-    // Невалидный base64 → InvalidField (ранняя валидация).
-    let config = match block.get("config") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) if s.is_empty() => None,
-        Some(serde_json::Value::String(s)) => {
-            use base64::Engine as _;
-            Some(
-                base64::engine::general_purpose::STANDARD
-                    .decode(s)
-                    .map_err(|_| ConnectError::InvalidField("proxies[].ech-opts.config"))?,
-            )
-        }
-        Some(_) => {
-            return Err(ConnectError::InvalidField("proxies[].ech-opts.config"));
-        }
-    };
-
-    // query-server-name: строка (пустая → None — паритет `!= ""`
-    // mihomo: перекрытие имени DNS-вопроса).
-    let query_server_name = match block.get("query-server-name") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) if s.is_empty() => None,
-        Some(serde_json::Value::String(s)) => Some(s.clone()),
-        Some(_) => {
-            return Err(ConnectError::InvalidField(
-                "proxies[].ech-opts.query-server-name",
-            ));
-        }
-    };
-
-    Ok(Some(EchSpec {
-        config,
-        query_server_name,
-    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1554,51 +1458,6 @@ fn parse_server_url(raw: &str) -> Result<ParsedServerUrl, ConnectError> {
     })
 }
 
-/// Верификатор `skip-cert-verify` (паритет Go `InsecureSkipVerify`):
-/// цепь/имя НЕ проверяются; хендшейк-подписи — делегированы
-/// алгоритмам провайдера (Go при InsecureSkipVerify подписи всё равно
-/// проверяет публичным ключом — паритет поведения, не послабление).
-#[derive(Debug)]
-struct SkipVerifyDelegatedSignatures {
-    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
-}
-
-impl rustls::client::danger::ServerCertVerifier for SkipVerifyDelegatedSignatures {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        // Цепь/имя не проверяются (паритет InsecureSkipVerify).
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.algorithms.supported_schemes()
-    }
-}
-
 /// Системный траст-стек (fail-closed: пустой стек → ошибка —
 /// дисциплина aeris-tls; контроль-плоскость — Go/mihomo-семантика:
 /// системный траст, браузерная эмуляция не применяется).
@@ -1691,79 +1550,8 @@ async fn resolve_realm_endpoints(
 }
 
 // ---------------------------------------------------------------------------
-// ECH TLS construction (A4.4 — D-A4.4-4)
+// ECH TLS construction (A4.4 — D-A4.4-4; парсер/резолв — общий `crate::ech`)
 // ---------------------------------------------------------------------------
-
-/// Resolve the ECH mode for a node (D-A4.4-4). `None` — ech-opts инертен
-/// (TLS без ECH; семантика референса). Иначе байты (статика `config` /
-/// динамический DNS-путь) → `EchConfig::new(list, ALL_SUPPORTED_SUITES)`
-/// → `EchMode::Enable`. GREASE НЕ экспонируется (механизм форка; mihomo
-/// не использует — задокументировано).
-///
-/// `server_name` — имя-DNS-вопроса для динамического пути:
-/// `ech.query_server_name ?? server_name` (вызывающая сторона передаёт
-/// `sni ?? server` — паритет mihomo `tlsConfig.ServerName`).
-///
-/// Блокирующий DNS-резолв — внутри `spawn_blocking` (aeris-dns —
-/// blocking std IO; прецедент transports-дока).
-///
-/// # Errors
-/// [`ConnectError::InvalidField`] (`proxies[].ech-opts.config`) —
-/// невалидный/несовместимый ECHConfigList (ошибка конфиг-формы,
-/// обнаруженная на коннекте; источник байтов — статика или DNS — на
-/// маппинг не влияет); [`ConnectError::Resolve`] — DNS-провал/нет
-/// записи (маппинг: NoConfig→NotFound, NoServers→AddrNotAvailable,
-/// AllServersFailed/JoinError→Other — по образцу `resolve_server`).
-pub async fn resolve_ech_mode(
-    ech: Option<&EchSpec>,
-    server_name: &str,
-) -> Result<Option<rustls::client::EchMode>, ConnectError> {
-    let Some(ech) = ech else {
-        return Ok(None);
-    };
-    let bytes: Vec<u8> = match ech.config.as_deref() {
-        // Статический путь: готовые байты спеки (паритет mihomo
-        // `config != ""` → статика; декод выполнен при парсинге).
-        Some(bytes) => bytes.to_vec(),
-        // Динамический путь: DNS HTTPS/SVCB (тип 65) по имени
-        // query-server-name ?? server_name (D-A4.4-2).
-        None => {
-            let name = ech
-                .query_server_name
-                .as_deref()
-                .unwrap_or(server_name)
-                .to_owned();
-            tokio::task::spawn_blocking(move || aeris_dns::resolve_ech_config(&name))
-                .await
-                // JoinError — паника внутри резолва (баг, не сетевой
-                // сбой): fail-closed как провал резолва, никогда — тихий
-                // успех.
-                .map_err(|_| ConnectError::Resolve(std::io::ErrorKind::Other))?
-                .map_err(map_ech_resolve_error)?
-        }
-    };
-    let config = rustls::client::EchConfig::new(
-        rustls::pki_types::EchConfigListBytes::from(bytes),
-        rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
-    )
-    .map_err(|_| ConnectError::InvalidField("proxies[].ech-opts.config"))?;
-    Ok(Some(rustls::client::EchMode::Enable(config)))
-}
-
-/// [`aeris_dns::EchResolveError`] → [`ConnectError::Resolve`] (образец
-/// `resolve_server`: типизированный io::ErrorKind; текст паритета
-/// «no ECH config found in DNS records» живёт в DNS-крейте).
-fn map_ech_resolve_error(err: aeris_dns::EchResolveError) -> ConnectError {
-    match err {
-        aeris_dns::EchResolveError::NoConfig => ConnectError::Resolve(std::io::ErrorKind::NotFound),
-        aeris_dns::EchResolveError::NoServers => {
-            ConnectError::Resolve(std::io::ErrorKind::AddrNotAvailable)
-        }
-        aeris_dns::EchResolveError::AllServersFailed(_) => {
-            ConnectError::Resolve(std::io::ErrorKind::Other)
-        }
-    }
-}
 
 /// Собрать TLS-конфиг дата-плоскости Hysteria2 (D-A4.4-4): браузерный
 /// профиль (порядки шифров/расширений) + ECH-режим (если `ech-opts`
@@ -2196,7 +1984,10 @@ mod tests {
         assert!(matches!(err, ConnectError::InvalidField(_)));
     }
 
-    // --- A4.4: ech-opts парсинг + ECH TLS-конструкция (D-54) ---
+    // --- A4.4: ech-opts WIRING (спека → EchSpec) + ECH TLS-конструкция
+    // (D-54). Юнит-тесты парсинга/резолва ECH — в `crate::ech`
+    // (общий модуль, срез A5 извлечение); здесь — проводка
+    // `Hysteria2NodeSpec` + `hysteria2_client_tls`. ---
 
     /// Валидный рукоделный EchConfigList — тот же лэйаут, что фикстур
     /// в aeris-tls (V18 0xFE0D, kem P256 0x0010, HKDF-SHA256 0x0001,
@@ -2227,16 +2018,6 @@ mod tests {
         list
     }
 
-    /// X448-вариант фикстура (kem 0x0021 — НЕТ в ALL_SUPPORTED_SUITES
-    /// форка) → NoCompatibleConfig при конструкции.
-    fn ech_fixture_x448() -> Vec<u8> {
-        let mut bytes = ech_fixture();
-        // kem_id: байты [2..4] содержимого — сдвиг: list(2) + version(2)
-        // + contents_len(2) + config_id(1) = позиция kem.
-        bytes[7..9].copy_from_slice(&[0x00, 0x21]);
-        bytes
-    }
-
     #[test]
     fn a44_ech_parse_inert_variants() {
         // absent / null / enable:false / пустой блок / контент без
@@ -2265,171 +2046,6 @@ mod tests {
         let ech = spec.ech.expect("active");
         assert_eq!(ech.config, Some(b"abcd".to_vec()));
         assert_eq!(ech.query_server_name, None);
-    }
-
-    #[test]
-    fn a44_ech_parse_empty_config_is_dns_path() {
-        // Пустая строка → None (динамический путь; паритет != "" mihomo).
-        let spec = Hysteria2NodeSpec::from_proxy_json(
-            &hy2_json(json!({ "ech-opts": { "enable": true, "config": "" } })),
-            target(),
-        )
-        .expect("ok");
-        assert_eq!(spec.ech.expect("active").config, None);
-        // Отсутствующий config → тоже None.
-        let spec = Hysteria2NodeSpec::from_proxy_json(
-            &hy2_json(json!({ "ech-opts": { "enable": true } })),
-            target(),
-        )
-        .expect("ok");
-        assert_eq!(spec.ech.expect("active").config, None);
-        // null config → None.
-        let spec = Hysteria2NodeSpec::from_proxy_json(
-            &hy2_json(json!({ "ech-opts": { "enable": true, "config": null } })),
-            target(),
-        )
-        .expect("ok");
-        assert_eq!(spec.ech.expect("active").config, None);
-    }
-
-    #[test]
-    fn a44_ech_parse_query_server_name() {
-        // Строка → Some; пустая → None (паритет != ""); не-строка →
-        // InvalidField.
-        let spec = Hysteria2NodeSpec::from_proxy_json(
-            &hy2_json(
-                json!({ "ech-opts": { "enable": true, "query-server-name": "ech.example" } }),
-            ),
-            target(),
-        )
-        .expect("ok");
-        assert_eq!(
-            spec.ech.expect("active").query_server_name,
-            Some("ech.example".to_owned())
-        );
-        let spec = Hysteria2NodeSpec::from_proxy_json(
-            &hy2_json(json!({ "ech-opts": { "enable": true, "query-server-name": "" } })),
-            target(),
-        )
-        .expect("ok");
-        assert_eq!(spec.ech.expect("active").query_server_name, None);
-        let err = Hysteria2NodeSpec::from_proxy_json(
-            &hy2_json(json!({ "ech-opts": { "enable": true, "query-server-name": 42 } })),
-            target(),
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ConnectError::InvalidField("proxies[].ech-opts.query-server-name")
-        ));
-    }
-
-    #[test]
-    fn a44_ech_parse_invalid_base64_rejected() {
-        // Паритет Go base64.StdEncoding (проверено эмпирически 26.12):
-        // "abc" (нет паддинга), "!!!!" (алфавит), "YQ" (длина 2 без
-        // паддинга) — ВСЕ невалидны → InvalidField при парсинге.
-        for bad in ["abc", "!!!!", "YQ"] {
-            let err = Hysteria2NodeSpec::from_proxy_json(
-                &hy2_json(json!({ "ech-opts": { "enable": true, "config": bad } })),
-                target(),
-            )
-            .unwrap_err();
-            assert!(
-                matches!(err, ConnectError::InvalidField("proxies[].ech-opts.config")),
-                "expected InvalidField for {bad:?}, got {err:?}"
-            );
-        }
-        // Валидный с паддингом — ок.
-        Hysteria2NodeSpec::from_proxy_json(
-            &hy2_json(json!({ "ech-opts": { "enable": true, "config": "abc=" } })),
-            target(),
-        )
-        .expect("padded base64 ok");
-        // Не-строка config → InvalidField.
-        let err = Hysteria2NodeSpec::from_proxy_json(
-            &hy2_json(json!({ "ech-opts": { "enable": true, "config": 123 } })),
-            target(),
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ConnectError::InvalidField("proxies[].ech-opts.config")
-        ));
-    }
-
-    #[tokio::test]
-    async fn a44_resolve_ech_mode_inert() {
-        // Инертный спек → None (обычный TLS без ECH).
-        assert!(
-            resolve_ech_mode(None, "node.example")
-                .await
-                .expect("inert")
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn a44_resolve_ech_mode_static_valid() {
-        // Статические байты (валидный фикстур) → Some(EchMode).
-        let ech = EchSpec {
-            config: Some(ech_fixture()),
-            query_server_name: None,
-        };
-        let mode = resolve_ech_mode(Some(&ech), "node.example")
-            .await
-            .expect("valid fixture");
-        assert!(mode.is_some());
-    }
-
-    #[tokio::test]
-    async fn a44_resolve_ech_mode_static_invalid() {
-        // Мусорные байты → EchConfig::new отклоняет → InvalidField.
-        let ech = EchSpec {
-            config: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
-            query_server_name: None,
-        };
-        let err = resolve_ech_mode(Some(&ech), "node.example")
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            ConnectError::InvalidField("proxies[].ech-opts.config")
-        ));
-    }
-
-    #[tokio::test]
-    async fn a44_resolve_ech_mode_incompatible_suite() {
-        // X448-юита вне ALL_SUPPORTED_SUITES → NoCompatibleConfig →
-        // InvalidField (ошибка конфиг-формы).
-        let ech = EchSpec {
-            config: Some(ech_fixture_x448()),
-            query_server_name: None,
-        };
-        let err = resolve_ech_mode(Some(&ech), "node.example")
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            ConnectError::InvalidField("proxies[].ech-opts.config")
-        ));
-    }
-
-    #[test]
-    fn a44_map_ech_resolve_error_kinds() {
-        // DNS-ошибки → Resolve-вариант (образец resolve_server).
-        assert!(matches!(
-            map_ech_resolve_error(aeris_dns::EchResolveError::NoConfig),
-            ConnectError::Resolve(std::io::ErrorKind::NotFound)
-        ));
-        assert!(matches!(
-            map_ech_resolve_error(aeris_dns::EchResolveError::NoServers),
-            ConnectError::Resolve(std::io::ErrorKind::AddrNotAvailable)
-        ));
-        assert!(matches!(
-            map_ech_resolve_error(aeris_dns::EchResolveError::AllServersFailed("x".into())),
-            ConnectError::Resolve(std::io::ErrorKind::Other)
-        ));
     }
 
     #[tokio::test]

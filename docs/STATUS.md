@@ -3022,3 +3022,123 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   доказана офлайн-резолдерами зонда).
 - **Следующий шаг:** A5 (TUIC) — очередь парити-программы.
 
+## 26.12.2026 (Парити-программа A5: TUIC — полный объём фич mihomo `tuic`: транспорт-тюнинг, disable-sni, ECH, стенд-раунд :61108)
+
+- **Состав (контракт A5, файлы `aeris-tuic` + `aeris-connect`):**
+  - `aeris-tuic` (крейт, основа среза E):
+    - `config.rs`: `CongestionController` (Cubic|NewReno|Bbr; дефолт
+      Cubic — паритет дефолта quinn) + `TransportTuning` (7 полей: CC,
+      `bbr_initial_window`, `stream_receive_window`,
+      `connection_receive_window`, `max_concurrent_streams` (единый
+      лимит bidi+uni), `disable_mtu_discovery`, `max_datagram_frame_size`;
+      все None/false = историческое поведение крейта) +
+      `ConnectOptions.tuning` + builder `with_tuning` (Debug без секретов);
+    - `connect.rs`: вставки тюнинга в `TransportConfig`
+      (`apply_tuning`: CC-фабрики `Arc<Cubic|NewReno|Bbr>`; окна через
+      `varint_or_err` — граница VarInt 2^62−1, выход →
+      `InvalidConfig` с именем поля, fail-closed; u32→VarInt-стримы
+      безопасны по построению; MTU-выкл); паритет QUIC keep-alive —
+      интервал TUIC-heartbeat (mihomo `tuic.go:213` выставляет
+      `KeepAlivePeriod` всегда; нулевой heartbeat → 10s-фолбэк
+      `QUIC_KEEP_ALIVE`); нюанс задокументирован: quinn keep-alive —
+      таймер-based PING (сбрасывается приёмом), quic-go — безусловный
+      pinger-цикл; оба держат NAT/idle на интервале heartbeat;
+    - `udp.rs`: ручка кадра датаграмм (`max_datagram_frame_size:
+      Option<usize>` в спавн-сигнатурах — внутренние вызовы; внешний API
+      `UdpSessionManager::spawn`/`UdpSession` не сломан).
+  - `aeris-connect` (диспетчер `tuic.rs` + общие модули):
+    - `src/ech.rs` (новый ОБЩИЙ модуль — извлечение из hysteria2.rs):
+      `EchSpec`/`parse_ech`/`resolve_ech_mode`/маппинг ошибок;
+      `src/skip_verify.rs`: `pub(crate)`-верификатор
+      `SkipVerifyDelegatedSignatures` (паритет Go InsecureSkipVerify:
+      цепь/имя не проверяются, подписи делегированы провайдеру);
+      hysteria2.rs переведён на общие модули — **публичный API сохранён**
+      (`aeris_connect::EchSpec`, `aeris_connect::resolve_ech_mode`);
+    - `tuic.rs`: поля спеки (`disable_sni`, `ech`, `cc` + `bbr_window`
+      из cwnd×1280, только BBR-ветви) + производные, выставляемые
+      ВСЕГДА (паритет: mihomo выставляет эти quic-параметры всегда):
+      `stream_window` (`recv-window-conn`, дефолт 15728640),
+      `conn_window` (`recv-window`, дефолт 67108864), `max_streams`
+      (n+ceil(n/10), дефолт 100→110), `mtu_discovery`, `datagram_frame`
+      (relay0+27, клэмп ≤1400, дефолт 1279); `connect_options()` компует
+      `TransportTuning`; `tuic_client_tls(spec, profile, shuffle)` —
+      прод-путь (браузерный профиль + ECH + disable-sni:
+      `enable_sni=false` + подмена верификатора);
+      `udp-over-stream-version` — БЕЗУСЛОВНАЯ доменная валидация
+      (0→1, {1,2} валидны, иное → `InvalidField` — паритет
+      `tuic.go:240-246`); строгость отрицательных/float (прецедент
+      heartbeat); reject-список сужен (token/fast-open/reduce-rtt/
+      udp-over-stream — `Unsupported`; bbr-profile/request-timeout —
+      шейп-гейты, инертны).
+- **Расхождения паритета (задокументированы в док-модулях):** CC
+  ""/отсутствие/неизвестное → None NO-OP (mihomo-дефолт = cubic с
+  гибридным reno-стартом, quinn-дефолт = чистый cubic); "new_reno" →
+  чистый quinn new reno (mihomo — гибрид); BBR v2-приближение
+  psz→1280 (полная sender-точная версия — крейт-ворк-айтем вне скоупа);
+  D-A5-7 КОРРЕКЦИЯ: имена полей mihomo обманчивы — `recv-window-conn`
+  есть quic-go STREAM-окно, `recv-window` — CONNECTION-окно (у quinn
+  ОДИН VarInt MAX-семантики).
+- **ECH-ОТКАЗ — паритет ПОДТВЕРЖДЁН (коррекция предыдущей гипотезы):**
+  стенд-наблюдение (сервер БЕЗ ECH-конфига отклоняет offer) → наш стек
+  fail-closed'ится alert 121 (`ServerRejectedEncryptedClientHello`, форк
+  `tls13.rs:1535-1542` — принуждение приёмки на конце рукопожатия до
+  `start_traffic`). Полная сверка источников эталона:
+  `metacubex/tls@v0.1.9` **тоже фейлится** при отказе —
+  common.go:846-849 («handshake will only succeed if ECH is successfully
+  negotiated... ECHRejectionError»), `handshake_client_tls13.go:114`
+  (несовпадение accept-confirmation) + :151-153 (alert 121 + ошибка
+  после Finished); ветка `verifyServerCertificate`
+  (handshake_client.go:1081-1106) — НЕ «продолжение», а
+  классификация ошибки: валидация outer-сертификата против cover-имени
+  (:256/:273) + сбор retry-configs; `InsecureSkipVerify` при отказе
+  ИГНОРИРУЕТСЯ (common.go:866-869); mihomo не выставляет
+  `RejectionVerify`, не обрабатывает `ECHRejectionError`, фолбэка нет.
+  **Итог: поведенческий паритет сохранён — оба стека отклоняют
+  коннект; предыдущая гипотеза «mihomo продолжает» опровергнута
+  (чтение строки 1081 вне контекста); правка TLS-стека НЕ требуется.**
+  Нюанс (не влияет на исход — оба фейлятся): Go валидирует
+  outer-сертификат ДО доклада об отказе; порядок классификации нашего
+  форка — предмет отдельной проверки при ревизии ECH-пути.
+- **ECH-ПРИЁМ — физический блокер (D-36, открытый фоллоуап):**
+  tuic-server v2.5.0 (стенд): `ech_public_names` лежит в `[sniffer]`
+  (SNI-снифер, не терминация); в `[tls]` — НЕТ ECH-ключей (эталонный
+  шаблон `tuic-server -i`); конфигурационной поверхности серверной
+  терминации нет; «локально» нечего поднимать — mihomo TUIC-КЛИЕНТ,
+  Xray TUIC-сервер не реализует. Фоллоуап записан в PARITY.
+- **Стенд-раунд :61108** (tuic-server v2.5.0; зонд
+  `tuic_a5_stand_probe.rs` untracked D-37, гейт
+  `AERIS_TUIC_A5_REMOTE=1`): 4 вектора — (1) базовый коннект +
+  дефолтный тюнинг + TCP-эхо (127.0.0.1:61105) — PASS; (2) явный
+  тюнинг (bbr/cwnd 64→окно 81920/стримы 55/кадр 1200/MTU-выкл/
+  heartbeat 5s) + TCP и UDP-эхо (61105/61106) — PASS; (3) disable-sni
+  прод-путь + TCP-эхо — PASS; (4) ECH-вектор (валидный P-256 ключ; в
+  зонде только публичная точка 047ceb...c466, приватная половина
+  уничтожена) — ЧЕСТНОЕ НАБЛЮДЕНИЕ отказа (alert 121; см. коррекцию
+  выше). UFW не тронут; временный каталог зонда со стенда снят.
+- **D-54 границы VarInt 2^62−1 (закрыты):**
+  `varint_or_err_boundaries` (0/MAX/MAX+1/i64::MAX/u64::MAX) +
+  `apply_tuning_boundaries` (дефолт NO-OP; окна на границе приняты; за
+  границей — `InvalidConfig` с именем поля; все CC-ветли + bbr-окно +
+  u32::MAX стримов + MTU-выкл) — aeris-tuic; `a5_receive_windows_huge_values`
+  (диспетчер: любое положительное i64 — сквозной пропуск, защита в
+  глубину; за i64::MAX → `InvalidField`, serde_json `as_i64` = None) —
+  aeris-connect.
+- **Проверено (гейты, exit 0, всегда `--locked`):**
+  `cargo test --workspace --locked` — все сьюты PASS (включая
+  aeris-tuic lib 30/30 и aeris-connect lib 167/167; 3 новых тестов
+  границ); `cargo fmt --check` (aeris-tuic + aeris-connect) — чисто;
+  `cargo clippy -p aeris-tuic -p aeris-connect --all-targets
+  -D warnings` — 0 (boringtun — пред-состояние dependency);
+  `cargo check --workspace --all-targets --locked` — чисто;
+  `cargo deny check` — advisories/bans/licenses/sources ok;
+  `tools/check_docs.py` — exit 0.
+- **Не проверено и почему / ограничения (D-36):** ECH-приёмка —
+  физический блокер (см. выше); комбинация ECH+disable-sni на стенде —
+  сервер без ECH (только путь отказа; комбинация задокументирована как
+  краевой кейс в док-модуле); порядок классификации ошибки при ECH-
+  отказе в нашем форке (нюанс выше); DNS-источник ECH = SystemResolver
+  (прод-паритет ProxyServerHostResolver — этап A8); стенд-раунд не
+  покрывал все ветли тюнинга по отдельности (базовый+явный вектора —
+  сводные).
+- **Следующий шаг:** A6 (AnyTLS) — очередь парити-программы.
+

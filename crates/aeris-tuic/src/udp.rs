@@ -94,6 +94,11 @@ pub struct UdpPacket {
 pub struct UdpSessionManager {
     conn: quinn::Connection,
     mode: UdpRelayMode,
+    /// Потолок размера QUIC-датаграммы-полезной нагрузки для
+    /// Native-фрагментации (байты; `None` → ёмкость path-MTU —
+    /// историческое поведение; срез A5: mihomo
+    /// `max-datagram-frame-size` эффективный).
+    max_datagram_frame_size: Option<usize>,
     sessions: Arc<Mutex<HashMap<u16, tokio::sync::mpsc::Sender<UdpPacket>>>>,
     assoc_in_use: Arc<Mutex<HashSet<u16>>>,
     rng: Arc<Mutex<Box<dyn Rng + Send>>>,
@@ -105,13 +110,23 @@ impl UdpSessionManager {
     /// Spawn для live-соединения: диспетчер (датаграммы + uni-стримы) и
     /// heartbeat-таск (интервал 0 — отключить).
     ///
+    /// `max_datagram_frame_size` — потолок QUIC-датаграммы для
+    /// Native-фрагментации (`None` → ёмкость path-MTU).
+    ///
     /// Требует tokio-рантайм (спавн тасков).
     pub fn spawn(
         conn: quinn::Connection,
         mode: UdpRelayMode,
         heartbeat_interval: std::time::Duration,
+        max_datagram_frame_size: Option<usize>,
     ) -> Arc<Self> {
-        Self::spawn_with(conn, mode, heartbeat_interval, Box::new(OsRng))
+        Self::spawn_with(
+            conn,
+            mode,
+            heartbeat_interval,
+            max_datagram_frame_size,
+            Box::new(OsRng),
+        )
     }
 
     /// Spawn с инжектированной случайностью (тесты).
@@ -119,6 +134,7 @@ impl UdpSessionManager {
         conn: quinn::Connection,
         mode: UdpRelayMode,
         heartbeat_interval: std::time::Duration,
+        max_datagram_frame_size: Option<usize>,
         rng: Box<dyn Rng + Send>,
     ) -> Arc<Self> {
         let sessions: Arc<Mutex<HashMap<u16, tokio::sync::mpsc::Sender<UdpPacket>>>> =
@@ -148,6 +164,7 @@ impl UdpSessionManager {
         Arc::new(Self {
             conn,
             mode,
+            max_datagram_frame_size,
             sessions,
             assoc_in_use,
             rng,
@@ -173,6 +190,7 @@ impl UdpSessionManager {
             assoc_in_use: self.assoc_in_use.clone(),
             conn: self.conn.clone(),
             mode: self.mode,
+            max_datagram_frame_size: self.max_datagram_frame_size,
             rng: self.rng.clone(),
         })
     }
@@ -378,6 +396,9 @@ pub struct UdpSession {
     assoc_in_use: Arc<Mutex<HashSet<u16>>>,
     conn: quinn::Connection,
     mode: UdpRelayMode,
+    /// Потолок QUIC-датаграммы-полезной нагрузки (байты; `None` →
+    /// ёмкость path-MTU; срез A5 — mihomo `max-datagram-frame-size`).
+    max_datagram_frame_size: Option<usize>,
     rng: Arc<Mutex<Box<dyn Rng + Send>>>,
 }
 
@@ -434,10 +455,17 @@ impl UdpSession {
     /// Native-отправка: фрагментация по плану (первый фрагмент — с
     /// адресом, остальные — None), датаграммы.
     async fn send_native(&self, addr: &Address, data: &[u8]) -> Result<()> {
-        let limit = self.conn.max_datagram_size().ok_or(Error::new(
+        let capacity = self.conn.max_datagram_size().ok_or(Error::new(
             ErrorKind::Unsupported,
             "peer does not support datagrams (native mode)",
         ))?;
+        // Потолок кадра датаграммы (срез A5: mihomo
+        // `max-datagram-frame-size` эффективный): минём с ёмкостью
+        // path-MTU — выше ёмкости датаграмма не уйдёт никогда.
+        let limit = match self.max_datagram_frame_size {
+            Some(cap) => capacity.min(cap),
+            None => capacity,
+        };
         let addr_len = addr.encoded_len()?;
         // Заголовки: кадр(2) + фикс-поля(8) + адрес.
         let first_header = 2 + wire::PACKET_FIXED_LEN + addr_len;
