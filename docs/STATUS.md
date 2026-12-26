@@ -2900,3 +2900,125 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Следующий шаг:** A4.4 (ECH через rustls-форк), затем A5 (TUIC) —
   очередь парити-программы.
 
+## 26.12.2026 (Парити-программа A4.4: Hysteria2 — `ech-opts`: Encrypted Client Hello (ECH), DNS HTTPS/SVCB-резолв конфига, TLS-конструкция на билд-тайме)
+
+- **Состав (контракт A4, под-срез A4.4; файлы `aeris-dns` + `aeris-tls` +
+  `aeris-connect`):**
+  - `aeris-dns` (DNS-срез, узел connect→dns — ОДНА функция шва):
+    - `wire.rs`: `Qtype::Https = 65` + `from_u16`; `HttpsRecord
+      {priority, target, ech}`; `RecordData::Https`; `parse_svcb_rdata`
+      (корневой таргет `.` = алиас владельца — локальный спец-кейс;
+      строгость `next > end`: нерасжатая метка через конец RDATA
+      отклоняется, указатели message-bounded валидны; цикл параметров,
+      ключ 5 (ech) → сырые байты); ветка rtype 65 в `parse_response` +
+      маппинг qtype; `first_ech` (первая HTTPS-запись с ech-параметром);
+    - `ech.rs` (новый модуль): `EchResolveError{NoServers, NoConfig,
+      AllServersFailed}`; `resolve_ech_config` (SystemResolver → UDP;
+      TCP-ретрай ТОЛЬКО при TC=1 или падении UDP-транспорта — строгий
+      контракт дизайна; UDP-wire-дефект и id-mismatch → Failed без TCP-
+      ретрая; TC по TCP → fail-closed; первый well-formed-ответ
+      авторитетен — паритет answer-loop mihomo); `ServerOutcome
+      {Config, NoConfig, Failed}` (ручной Debug — байты конфига не
+      печатаются, только длина); публичный двухуровневый API
+      `resolve_ech_config_over(host, &[IpAddr])` + внутренний
+      `resolve_over_addrs` (офлайн-тесты на ephemeral-портах);
+      `encode_query_plain` (EDNS0 OPT 4096 — паритет miekg UDPSize);
+    - `client.rs`: `rand_id` → `pub(crate)` (реюз без дублирования).
+  - `aeris-tls`: `ErrorKind::Ech(String)` (Display «tls ech config
+    error: {m}»); `system_client_config_with_ech(profile, shuffle, ech:
+    Option<rustls::client::EchMode>)` — ECH на БИЛД-ТАЙМЕ через форк
+    `with_ech` на `WantsVersions` (TLS 1.3-only — автоматически, паритет
+    mihomo-бампа версий; пост-фактум-инъекция в форке невозможна —
+    D-A4.4-4); три существующие конструкции — тонкие делегаты
+    (`None` → историческое поведение точно).
+  - Диспетчер `aeris-connect::hysteria2`:
+    - `EchSpec { config: Option<Vec<u8>>, query_server_name:
+      Option<String> }` — base64-декод `config` ПРИ ПАРСИНГЕ (ранняя
+      валидация, D-A4.4-1); Debug — только длина (объёмные публичные
+      данные DNS-зоны); поле `ech` в `Hysteria2NodeSpec`;
+    - `parse_ech` (замена `reject_unsupported` — функция удалена):
+      enable-гейт mihomo `ECHOptions` (`enable: true` — иначе инертен);
+      base64 std `RequireCanonical` — НЕВАЛИДНЫ «abc»/«!!!!»/«YQ»
+      (отсутствие паддинга/алфавит/длина 2) = ЭМПИРИЧЕСКИЙ паритет Go
+      `base64.StdEncoding` (проверено 26.12 обеими сторонами); пустая
+      строка/отсутствие → `None` = динамический DNS-путь (паритет
+      `!= ""`-гейта mihomo); `query-server-name`: пустая строка →
+      `None` (паритет-перекрытие); не-строки → `InvalidField`;
+    - `resolve_ech_mode` (приоритет источника — D-A4.4-2, паритет
+      mihomo): статика `config` → байты спеки; `None` → DNS HTTPS/SVCB
+      (тип 65) по имени `query-server-name ?? server_name` в
+      `spawn_blocking` (aeris-dns — blocking std IO); байты →
+      `EchConfig::new(list, ALL_SUPPORTED_SUITES)` → `EchMode::Enable`
+      (GREASE не экспонируется — mihomo не использует); маппинг ошибок:
+      конфиг-форма → `InvalidField("proxies[].ech-opts.config")`;
+      DNS: NoConfig→`Resolve(NotFound)`, NoServers→`Resolve
+      (AddrNotAvailable)`, AllServersFailed/JoinError→`Resolve(Other)`
+      (образец `resolve_server`);
+    - `hysteria2_client_tls(spec, profile, shuffle)` — прод-путь
+      вызывающей стороны: браузерный профиль + ECH →
+      `aeris_tls::system_client_config_with_ech`; имя DNS-вопроса =
+      `query-server-name ?? sni ?? server` (паритет mihomo
+      `tlsConfig.ServerName` = sni ?? host);
+    - КОНТРАКТ `connect_hysteria2`/`connect_hysteria2_tcp`/
+      `connect_hysteria2_realm` НЕ меняется (`tls: Arc<ClientConfig>`
+      от вызывающей стороны); realm-контроль-канал — БЕЗ ECH (паритет:
+      mihomo применяет `ClientHandle` только в `QuicDialerFunc` =
+      QUIC-путь).
+  - Зависимость: `aeris-connect` → `aeris-dns` (Cargo.toml + лок
+    `cargo metadata --offline`); токен-фича `rt` объявлена явно
+    (spawn_blocking вызывается напрямую); все зависимости aeris-dns уже
+    в lock graph — ноль новых внешних узлов (DEPENDENCY-POLICY).
+- **Верификация (D-47/D-54):** Go-оркл `oracle-a44` (вне репозитория,
+  `handoff-A44/oracle-a44/`, miekg/dns v1.1.63 через proxy.golang.org):
+  pack/unpack HTTPS/SVCB + `--compress`; векторы V1/V2/V3/V5 + компрессия
+  V1c/V2c вербатим-сверены round-trip → захардкожены в юнит-тесты;
+  ECH-фикстур (рукоделный, из Codec-реализаций форка `handshake.rs`:
+  V18 ‖ contents ‖ suites ‖ public_name) — в юнитах BOTH крейтов
+  (тестовое дублирование, не API).
+- **Проверено (гейты, exit 0):** `cargo test -p aeris-dns -p aeris-tls
+  -p aeris-connect --locked` — 165 + 22 + 147 PASS (20 новых dns:
+  8 wire + 12 ech; 5 новых tls; 12 новых `a44_*` connect);
+  `cargo fmt --all` — чисто; `cargo clippy -p aeris-dns -p aeris-tls
+  -p aeris-connect --all-targets --locked -- -D warnings` — 0
+  (boringtun — пред-состояние); `cargo check --workspace --all-targets
+  --locked` — чисто; `cargo deny check` — ok.
+- **Живой DNS-зонд** (untracked, D-37, гейт `AERIS_ECH_REMOTE=1`):
+  `min-ng.test.defo.ie` — HTTPS RR жив (пре-проверка DoH-ручкой:
+  priority 1, target `.`, ech-параметр); актуальность проверена ДО
+  написания зонда. `resolve_ech_config` → 72 байта (V18, KEM X25519
+  0x0020, HKDF-SHA256 + AES-128-GCM, public_name `public.test.defo.ie`)
+  — СОВПАДАЕТ с ручным декодом DoH-байтов; OS-DNS дев-хоста запрос тип
+  65 пропускает (UDP, без TC). `EchConfig::new` — конструкция успешна
+  (X25519-юита в `ALL_SUPPORTED_SUITES`, не-fips сборка). Полный
+  диспетчерский шов (proxy JSON активный `ech-opts` без `config` →
+  DNS-путь → `hysteria2_client_tls` → TLS-конфиг с ECH) — собран.
+  3/3 PASS.
+- **Стенд-наблюдение** (D-36: НЕ PASS-гейт, а фиксация ФАКТА;
+  ECH-сервер для интероп-гейта недоступен — серверная сторона ECH в
+  форке отсутствует): ECH-клиент (живой конфиг `min-ng.test.defo.ie`)
+  против постоянного стенда :61104 (сервер БЕЗ ECH, hysteria v2.14.1;
+  стенд НЕ тронут, жив): outer CH SNI = cover-name
+  `public.test.defo.ie` (форк `hs.rs:292` — безусловно при активном
+  ECH); inner (зашифрованный) CH — SNI узла; сервер отклоняет офер →
+  клиент аутентифицирует сертификат по `outer_name` (`ech.rs:516`,
+  RFC 9849 §6.1.6) → ошибка «invalid peer certificate: certificate not
+  valid for name "public.test.defo.ie"» при ДОВЕРЕННОМ якоре
+  (якорь — сертификат стенда; ошибка о ИМЕНИ, не об издателе) —
+  прямое доказательство, что ECH-расширение реально на проводе и
+  подмена имени аутентификации сработала. Гигиена: временный файл с
+  паролем стенда удалён; пароль не логировался.
+- **Не проверено и почему / ограничения (D-36):** ECH-сервер для
+  полноценного интероп-гейта (принятие офера) недоступен — серверная
+  сторона ECH в форке отсутствует, QUIC-сервер с ECH (quic-go) вне
+  эталонов; TLS 1.3-пин `with_ech` — косвенно (публичного аксессора
+  версий у `ClientConfig` нет; гарантия — успешная конструкция);
+  DNS-источник ECH-конфига = SystemResolver (OS-серверы), прод-паритет
+  mihomo (ProxyServerHostResolver = DNS-стек с nameserver-конфигом) —
+  интеграционный этап A8 (маршрутизация через DNS-оркестратор ядра);
+  port-префикс RFC 9460 §9.1 (`_{port}._https.`) НЕ реализуется —
+  паритет mihomo (голый FQDN); GREASE-режим ECH не экспонируется
+  (механизм форка, не фича mihomo); потерянные/переупорядоченные UDP-
+  ответы на живом DNS — не воспроизводились (механика TC/id-mismatch
+  доказана офлайн-резолдерами зонда).
+- **Следующий шаг:** A5 (TUIC) — очередь парити-программы.
+

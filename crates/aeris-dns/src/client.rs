@@ -125,7 +125,10 @@ impl DnsClient {
     }
 }
 
-fn rand_id() -> u16 {
+/// Cheap non-crypto transaction id (time + pointer entropy mix).
+/// `pub(crate)` so sibling modules (ech.rs, A4.4) reuse the exact same
+/// generator instead of duplicating it.
+pub(crate) fn rand_id() -> u16 {
     // Cheap non-crypto id: time + pointer entropy mix. Anti-spoofing here
     // is best-effort (stage 7); DNSSEC arrives with DNS-01 full slice.
     let t = std::time::SystemTime::now()

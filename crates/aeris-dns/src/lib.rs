@@ -19,6 +19,7 @@ pub mod dnssec;
 pub mod doh_h2;
 pub mod doh_h3;
 pub mod doq;
+pub mod ech;
 pub mod fakeip;
 pub mod fakestore;
 pub mod hosts_file;
@@ -36,6 +37,7 @@ pub mod wire;
 
 pub use bootstrap::{BootstrapAddress, BootstrapError, BootstrapResolver, resolve_endpoint};
 pub use dhcp::{DHCP_TIMEOUT, DHCP_TTL, DhcpError, DhcpResolver};
+pub use ech::{EchResolveError, resolve_ech_config, resolve_ech_config_over};
 pub use hosts_file::{CACHE_MAX_AGE, HostsFile, system_hosts_enabled};
 pub use orchestrator::{OrchestratedResolver, OrchestratorError, TlsConfigProvider};
 pub use platform::{AdapterInfo, PlatformError};

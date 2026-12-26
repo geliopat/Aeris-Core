@@ -105,6 +105,10 @@ enum ErrorKind {
     TrustStore(String),
     /// The underlying IO operation failed.
     Io(io::Error),
+    /// The client-config builder rejected an ECH mode (A4.4). The rustls
+    /// error text is structural only (protocol-version negotiation); it
+    /// never carries key material (AGENTS §2).
+    Ech(String),
 }
 
 impl Error {
@@ -118,6 +122,11 @@ impl Error {
             kind: ErrorKind::Io(err),
         }
     }
+    fn ech(msg: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Ech(msg.into()),
+        }
+    }
 
     /// A short, stable, non-secret description of the failure category.
     #[must_use]
@@ -125,6 +134,7 @@ impl Error {
         match self.kind {
             ErrorKind::TrustStore(_) => "trust-store",
             ErrorKind::Io(_) => "io",
+            ErrorKind::Ech(_) => "ech",
         }
     }
 }
@@ -134,6 +144,7 @@ impl fmt::Display for Error {
         match &self.kind {
             ErrorKind::TrustStore(m) => write!(f, "trust store error: {m}"),
             ErrorKind::Io(e) => write!(f, "io error: {e}"),
+            ErrorKind::Ech(m) => write!(f, "tls ech config error: {m}"),
         }
     }
 }
@@ -191,6 +202,21 @@ pub fn system_client_config_with_profile_and_shuffle(
     profile: Option<&fingerprints::BrowserProfile>,
     shuffle: bool,
 ) -> Result<ClientConfig> {
+    system_client_config_with_ech(profile, shuffle, None)
+}
+
+/// ECH-aware variant (A4.4): when `ech` is `Some`, the builder attaches the
+/// ECH mode at BUILDER TIME via the fork's `with_ech` surface — post-hoc
+/// injection into an already-built config is impossible in this rustls
+/// fork (D-A4.4-4). `with_ech` implicitly pins TLS 1.3 as the only
+/// supported protocol version (ECH requirement), replacing the safe
+/// default version range. `None` keeps the historic behavior exactly
+/// (the existing three constructors are thin delegates).
+pub fn system_client_config_with_ech(
+    profile: Option<&fingerprints::BrowserProfile>,
+    shuffle: bool,
+    ech: Option<rustls::client::EchMode>,
+) -> Result<ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
 
@@ -229,11 +255,18 @@ pub fn system_client_config_with_profile_and_shuffle(
         None => apply_chromium_cipher_order(&mut provider),
     }
 
-    let mut config = ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs provider supports safe default protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let builder = ClientConfig::builder_with_provider(std::sync::Arc::new(provider));
+    // A4.4: ECH pins TLS 1.3 only (fork `with_ech` contract); without ECH
+    // the safe default version range is kept.
+    let builder = match ech {
+        Some(mode) => builder
+            .with_ech(mode)
+            .map_err(|e| Error::ech(format!("ECH mode rejected by config builder: {e}")))?,
+        None => builder
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc-rs provider supports safe default protocol versions"),
+    };
+    let mut config = builder.with_root_certificates(roots).with_no_client_auth();
     match profile.and_then(|p| p.extension_order) {
         Some(order) => {
             let mut shuffled = order.to_vec();
@@ -324,5 +357,106 @@ mod tests {
         let e = Error::io(io_err);
         assert_eq!(e.kind(), "io");
         assert!(e.source().is_some());
+    }
+
+    // ---- A4.4: ECH builder surface ----
+
+    /// Error-kind stability for the ECH variant (non-secret text only).
+    #[test]
+    fn ech_error_kind_is_stable_and_non_secret() {
+        let e = Error::ech("boom");
+        assert_eq!(e.kind(), "ech");
+        assert!(e.to_string().contains("ech"));
+    }
+
+    /// Hand-built VALID EchConfigList for unit tests (D-54 fixture).
+    ///
+    /// Wire layout derived from the fork's `msgs/handshake.rs` Codec impls:
+    /// - EchConfigList = u16 total length || EchConfigPayload…
+    /// - EchConfigPayload = version (0xFE0D, V18) || u16 length || contents
+    /// - contents = config_id (u8) || kem (u16 0x0010 = DHKEM_P256_HKDF_SHA256)
+    ///   || public_key (u16 length || 65 bytes: uncompressed P-256 point)
+    ///   || symmetric_cipher_suites (u16 list length || kdf 0x0001 HKDF_SHA256
+    ///   || aead 0x0001 AES_128_GCM) || maximum_name_length (u8)
+    ///   || public_name (u8 length || plain-text name) || extensions
+    ///   (u16 list length = 0).
+    ///
+    /// The suite matches `ALL_SUPPORTED_SUITES[0]` (P256/HKDF-SHA256/
+    /// AES-128-GCM — present even under the fips feature), so
+    /// `EchConfig::new` selects it. Key material is a structural
+    /// placeholder: construction validates suite compatibility only,
+    /// not key validity (handshake-time concern).
+    fn ech_fixture() -> Vec<u8> {
+        let mut contents = Vec::new();
+        contents.push(0x00); // config_id
+        contents.extend_from_slice(&[0x00, 0x10]); // kem: DHKEM_P256_HKDF_SHA256
+        contents.extend_from_slice(&[0x00, 0x41]); // public_key length: 65
+        contents.push(0x04); // uncompressed P-256 point format
+        contents.extend(std::iter::repeat_n(0u8, 64)); // placeholder key bytes
+        contents.extend_from_slice(&[0x00, 0x04]); // suites list length: 4
+        contents.extend_from_slice(&[0x00, 0x01]); // kdf: HKDF_SHA256
+        contents.extend_from_slice(&[0x00, 0x01]); // aead: AES_128_GCM
+        contents.push(0x00); // maximum_name_length
+        contents.push(0x0B); // public_name length: 11
+        contents.extend_from_slice(b"example.com");
+        contents.extend_from_slice(&[0x00, 0x00]); // no extensions
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[0xFE, 0x0D]); // EchVersion::V18
+        payload.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&contents);
+        let mut list = Vec::new();
+        list.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        list.extend_from_slice(&payload);
+        list
+    }
+
+    /// The fixture must parse and select a compatible suite, and the
+    /// resulting mode must build a full client config through the ECH
+    /// builder path. TLS 1.3 pinning is the fork's `with_ech` contract
+    /// (it calls `with_protocol_versions(&[&TLS13])`) — asserted here
+    /// indirectly: the config builds only because the provider accepts
+    /// the pinned version set.
+    #[test]
+    fn ech_mode_enable_builds_client_config() {
+        let cfg = rustls::client::EchConfig::new(
+            rustls::pki_types::EchConfigListBytes::from(ech_fixture()),
+            rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
+        )
+        .expect("fixture suite must be compatible with aws-lc-rs provider");
+        let mode = rustls::client::EchMode::Enable(cfg);
+        let config = system_client_config_with_ech(None, false, Some(mode))
+            .expect("ECH config must build against the system trust store");
+        // Baseline fingerprint presets still applied on the ECH path.
+        assert_eq!(config.browser_extension_order, CHROMIUM_EXTENSION_ORDER);
+        assert!(!config.browser_grease);
+    }
+
+    /// Regression: `ech = None` keeps the historic behavior bit-for-bit
+    /// (the legacy constructors are delegates of the ECH variant).
+    #[test]
+    fn ech_none_matches_legacy_behavior() {
+        let legacy = system_client_config_with_profile_and_shuffle(None, false)
+            .expect("system trust store available");
+        let via_ech =
+            system_client_config_with_ech(None, false, None).expect("system trust store available");
+        assert_eq!(
+            legacy.browser_extension_order,
+            via_ech.browser_extension_order
+        );
+        assert_eq!(legacy.browser_grease, via_ech.browser_grease);
+    }
+
+    /// Garbage config bytes must be rejected AT CONSTRUCTION time
+    /// (aeris-connect maps this to InvalidField; the builder path never
+    /// sees them). Documents the fail-closed contract of EchConfig::new.
+    #[test]
+    fn garbage_ech_config_rejected_at_construction() {
+        assert!(
+            rustls::client::EchConfig::new(
+                rustls::pki_types::EchConfigListBytes::from(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+                rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
+            )
+            .is_err()
+        );
     }
 }

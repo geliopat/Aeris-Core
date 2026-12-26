@@ -41,7 +41,16 @@ rustls-native-certs = "=0.8.5"
 bytes = "=1.12.2"
 # DNS resolution of the node server address (aeris-transport is DNS-policy-free
 # by design, so the connect layer resolves the explicit address here).
-tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "time"] }
+# "rt": spawn_blocking for the A4.4 ECH DNS resolution (aeris-dns is blocking
+# std IO; the feature is already enabled in the graph via aeris-dns itself —
+# declared explicitly because aeris-connect calls it directly).
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "time", "rt"] }
+# ECH config resolution over DNS (срез A4.4, D-A4.4-3): the narrow
+# connect→dns edge — ONE function (resolve_ech_config) for the HTTPS/SVCB
+# query. All aeris-dns dependencies are already in the workspace lock graph
+# (rustls/hyper/quinn/h3/tokio/windows-sys — zero new external nodes,
+# DEPENDENCY-POLICY).
+aeris-dns = { version = "=0.1.0", path = "../aeris-dns" }
 # WireGuard/AmneziaWG connect slice (PROTO-03, stage 6): the proven
 # aeris-wireguard crate (ring-free boringtun fork + AWG obfuscation layer,
 # owner-stand interop gate PASS 23.12). No new crypto.

@@ -23,6 +23,9 @@ pub enum Qtype {
     Ds = 43,
     /// DNSKEY record — off-path DNSSEC fetching only.
     Dnskey = 48,
+    /// HTTPS record (RFC 9460) — ECH config resolution (A4.4); answers
+    /// parse into [`RecordData::Https`] (SVCB resolution subset).
+    Https = 65,
 }
 
 impl Qtype {
@@ -35,9 +38,28 @@ impl Qtype {
             28 => Some(Qtype::Aaaa),
             43 => Some(Qtype::Ds),
             48 => Some(Qtype::Dnskey),
+            65 => Some(Qtype::Https),
             _ => None,
         }
     }
+}
+
+/// HTTPS/SVCB record (RFC 9460), resolution subset for ECH (A4.4):
+/// priority + target + the `ech` parameter (SVCB key 5, raw
+/// ECHConfigList bytes). Other SVCB parameters are skipped at parse
+/// time (the resolution subset does not consume them); structural
+/// defects in the RDATA fail closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpsRecord {
+    /// SVCB priority (RFC 9460 §3.2.1).
+    pub priority: u16,
+    /// Target hostname (compression pointers resolved, dot-terminated
+    /// as emitted by [`read_name`]).
+    pub target: String,
+    /// `ech` parameter value (SVCB key 5) — the raw ECHConfigList
+    /// bytes (RFC 9460 §8.3 / draft-ietf-tls-esni); `None` when the
+    /// record carries no ECH config.
+    pub ech: Option<Vec<u8>>,
 }
 
 /// One parsed answer record.
@@ -49,6 +71,8 @@ pub enum RecordData {
     Aaaa(Ipv6Addr),
     /// Canonical name (compression pointers already resolved).
     Cname(String),
+    /// HTTPS/SVCB record (RFC 9460), ECH resolution subset (A4.4).
+    Https(HttpsRecord),
 }
 
 /// One answer-section record.
@@ -307,6 +331,59 @@ pub(crate) fn read_name(msg: &[u8], mut pos: usize) -> Result<(String, usize), D
     Ok((out, end_pos.max(pos)))
 }
 
+/// Parse SVCB/HTTPS RDATA (RFC 9460 §3.2): priority (BE16) + target
+/// name (compression pointers allowed) + SVCB parameter loop
+/// (key BE16, length BE16, value). The `ech` parameter (key 5) is
+/// extracted as raw bytes; other parameters are skipped. Structural
+/// defects (truncated priority/target/parameter) fail closed.
+///
+/// `pos` is the RDATA start; `end` is the exclusive RDATA end (the
+/// caller has already bounds-checked `pos + rdlen <= msg.len()`).
+fn parse_svcb_rdata(msg: &[u8], pos: usize, end: usize) -> Result<HttpsRecord, DnsWireError> {
+    if pos + 2 > end {
+        return Err(DnsWireError::MalformedRecord);
+    }
+    let priority = u16::from_be_bytes([msg[pos], msg[pos + 1]]);
+    let mut pos = pos + 2;
+    // Target name (RFC 9460 §3.2.1): a bare root label is the owner
+    // alias "."; read_name rejects empty names, so handle it locally.
+    // Any other target is a normal name — compression pointers allowed
+    // (they may reference any offset in the message, so name parsing
+    // stays message-bounded; strictness comes from the `next > end`
+    // check below, which rejects uncompressed labels straddling the
+    // RDATA end and pointer pairs truncated by it).
+    let (target, next) = if pos < end && msg[pos] == 0 {
+        (".".to_string(), pos + 1)
+    } else {
+        read_name(msg, pos)?
+    };
+    if next > end {
+        return Err(DnsWireError::MalformedRecord);
+    }
+    pos = next;
+    let mut ech = None;
+    while pos < end {
+        if pos + 4 > end {
+            return Err(DnsWireError::MalformedRecord);
+        }
+        let key = u16::from_be_bytes([msg[pos], msg[pos + 1]]);
+        let len = u16::from_be_bytes([msg[pos + 2], msg[pos + 3]]) as usize;
+        pos += 4;
+        if pos + len > end {
+            return Err(DnsWireError::MalformedRecord);
+        }
+        if key == 5 {
+            ech = Some(msg[pos..pos + len].to_vec());
+        }
+        pos += len;
+    }
+    Ok(HttpsRecord {
+        priority,
+        target,
+        ech,
+    })
+}
+
 /// Parse a DNS response message (header + question + answers).
 pub fn parse_response(msg: &[u8]) -> Result<DnsResponse, DnsWireError> {
     if msg.len() < 12 {
@@ -359,6 +436,7 @@ pub fn parse_response(msg: &[u8]) -> Result<DnsResponse, DnsWireError> {
                 let (cname, _) = read_name(msg, pos)?;
                 RecordData::Cname(cname)
             }
+            65 => RecordData::Https(parse_svcb_rdata(msg, pos, pos + rdlen)?),
             _ => {
                 // Unknown type: keep the record only if harmless? No —
                 // fail-closed per D-36 would reject the whole message;
@@ -373,6 +451,9 @@ pub fn parse_response(msg: &[u8]) -> Result<DnsResponse, DnsWireError> {
             qtype: match rtype {
                 1 => Qtype::A,
                 5 => Qtype::Cname,
+                65 => Qtype::Https,
+                // The only remaining reachable type at this point is 28
+                // (the data match above skipped every other rtype).
                 _ => Qtype::Aaaa,
             },
             ttl,
@@ -410,6 +491,16 @@ pub fn first_addr(resp: &DnsResponse) -> Option<IpAddr> {
     first_a(resp)
         .map(IpAddr::V4)
         .or_else(|| first_aaaa(resp).map(IpAddr::V6))
+}
+
+/// Convenience: first HTTPS record carrying an `ech` parameter (A4.4 —
+/// ECH config resolution; mihomo `dns/resolver.go` ResolveECH answer
+/// loop: first `*dns.HTTPS` with `*dns.SVCBECHConfig` wins).
+pub fn first_ech(resp: &DnsResponse) -> Option<Vec<u8>> {
+    resp.answers.iter().find_map(|r| match &r.data {
+        RecordData::Https(h) => h.ech.clone(),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -618,5 +709,240 @@ mod tests {
         ));
         // RCODE above the 4-bit field rejected.
         assert!(encode_rcode_response(&q, 16).is_err());
+    }
+
+    // ---- A4.4: HTTPS/SVCB (ECH resolution) — oracle-a44 vectors ----
+    //
+    // Vectors generated by handoff-A44/oracle-a44 (miekg/dns v1.1.63 —
+    // the exact pin of mihomo af0c8cd6) and hardcoded after verbatim
+    // pack/unpack round-trip cross-check (D-54).
+
+    fn hx(s: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(s.len() / 2);
+        for i in (0..s.len()).step_by(2) {
+            out.push(u8::from_str_radix(&s[i..i + 2], 16).expect("hex"));
+        }
+        out
+    }
+
+    /// V1: ech.example. HTTPS, priority 0, root target (owner alias),
+    /// NO parameters.
+    const V1: &str = "97b30100000100010000000003656368076578616d706c65000041000103656368076578616d706c6500004100010000003c0003000000";
+    /// V2: svc.example. HTTPS, priority 1, target svc.example., one ech
+    /// param (32 bytes 00..1f).
+    const V2: &str = "ca9a0100000100010000000003737663076578616d706c65000041000103737663076578616d706c6500004100010000003c0033000103737663076578616d706c650000050020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    /// V3: multi.example. HTTPS, priority 65001, target target.example.,
+    /// alpn=h3 + port=443 + ech=aabbccdd (non-ech params skipped).
+    const V3: &str = "39e501000001000100000000056d756c7469076578616d706c650000410001056d756c7469076578616d706c6500004100010000003c0027fde906746172676574076578616d706c6500000100030268330003000201bb00050004aabbccdd";
+    /// V5: hint.example. HTTPS, priority 0, ipv4hint + local key 65001,
+    /// NO ech param.
+    const V5: &str = "2d48010000010001000000000468696e74076578616d706c6500004100010468696e74076578616d706c6500004100010000003c002200000468696e74076578616d706c6500000400080102030405060708fde900020102";
+    /// V1c: V1 with the answer owner name compression-pointered (0xC00C).
+    const V1C: &str =
+        "dd120100000100010000000003656368076578616d706c650000410001c00c004100010000003c0003000000";
+    /// V2c: V2 with compressed owner and 16-byte ech value.
+    const V2C: &str = "eddc0100000100010000000003737663076578616d706c650000410001c00c004100010000003c0023000103737663076578616d706c650000050010000102030405060708090a0b0c0d0e0f";
+
+    #[test]
+    fn qtype_https_wire_mapping() {
+        assert_eq!(Qtype::from_u16(65), Some(Qtype::Https));
+        assert_eq!(Qtype::Https as u16, 65);
+        // Outside the modeled subset still fails closed.
+        assert_eq!(Qtype::from_u16(64), None);
+        assert_eq!(Qtype::from_u16(66), None);
+    }
+
+    #[test]
+    fn oracle_https_vectors_parse() {
+        // V1: root target (owner alias), no params.
+        let r = parse_response(&hx(V1)).expect("parse V1");
+        assert_eq!(r.id, 0x97b3);
+        assert_eq!(r.answers.len(), 1);
+        assert_eq!(r.answers[0].qtype, Qtype::Https);
+        match &r.answers[0].data {
+            RecordData::Https(h) => {
+                assert_eq!(h.priority, 0);
+                assert_eq!(h.target, ".");
+                assert_eq!(h.ech, None);
+            }
+            other => panic!("expected Https, got {other:?}"),
+        }
+        assert_eq!(first_ech(&r), None);
+
+        // V2: single ech param.
+        let r = parse_response(&hx(V2)).expect("parse V2");
+        match &r.answers[0].data {
+            RecordData::Https(h) => {
+                assert_eq!(h.priority, 1);
+                // read_name convention: labels joined with '.', no
+                // trailing dot (stage 7 semantics, pre-A4.4).
+                assert_eq!(h.target, "svc.example");
+                assert_eq!(
+                    h.ech,
+                    Some(hx(
+                        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+                    ))
+                );
+            }
+            other => panic!("expected Https, got {other:?}"),
+        }
+        assert_eq!(first_ech(&r).map(|e| e.len()), Some(32));
+
+        // V3: multi-param record — alpn/port skipped, ech extracted.
+        let r = parse_response(&hx(V3)).expect("parse V3");
+        match &r.answers[0].data {
+            RecordData::Https(h) => {
+                assert_eq!(h.priority, 65001);
+                assert_eq!(h.target, "target.example");
+                assert_eq!(h.ech, Some(hx("aabbccdd")));
+            }
+            other => panic!("expected Https, got {other:?}"),
+        }
+
+        // V5: ipv4hint + local key, no ech.
+        let r = parse_response(&hx(V5)).expect("parse V5");
+        match &r.answers[0].data {
+            RecordData::Https(h) => {
+                assert_eq!(h.priority, 0);
+                assert_eq!(h.target, "hint.example");
+                assert_eq!(h.ech, None);
+            }
+            other => panic!("expected Https, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oracle_https_compressed_owner_parses() {
+        // V1c: answer owner is a compression pointer to the question
+        // name; read_name resolves it, RDATA identical to V1.
+        let r = parse_response(&hx(V1C)).expect("parse V1c");
+        assert_eq!(r.answers[0].name, "ech.example");
+        match &r.answers[0].data {
+            RecordData::Https(h) => {
+                assert_eq!(h.priority, 0);
+                assert_eq!(h.target, ".");
+                assert_eq!(h.ech, None);
+            }
+            other => panic!("expected Https, got {other:?}"),
+        }
+
+        // V2c: compressed owner + 16-byte ech.
+        let r = parse_response(&hx(V2C)).expect("parse V2c");
+        match &r.answers[0].data {
+            RecordData::Https(h) => {
+                assert_eq!(h.priority, 1);
+                assert_eq!(h.target, "svc.example");
+                assert_eq!(h.ech, Some(hx("000102030405060708090a0b0c0d0e0f")));
+            }
+            other => panic!("expected Https, got {other:?}"),
+        }
+        assert_eq!(first_ech(&r).map(|e| e.len()), Some(16));
+    }
+
+    /// Hand-built message: header + question (svc.example HTTPS) + the
+    /// given HTTPS answer RDATA sections (each preceded by a 0xC00C
+    /// owner pointer, type 65, class IN, ttl 60).
+    fn build_https_message(rdatas: &[&[u8]]) -> Vec<u8> {
+        let mut m = Vec::new();
+        m.extend_from_slice(&[0xAB, 0xCD]); // id
+        m.extend_from_slice(&[0x81, 0x80]); // QR, RA
+        m.extend_from_slice(&[0x00, 0x01]); // QDCOUNT=1
+        m.extend_from_slice(&(rdatas.len() as u16).to_be_bytes());
+        m.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // NSCOUNT, ARCOUNT
+        // Question: svc.example HTTPS IN.
+        m.push(3);
+        m.extend_from_slice(b"svc");
+        m.push(7);
+        m.extend_from_slice(b"example");
+        m.push(0);
+        m.extend_from_slice(&[0x00, 0x41, 0x00, 0x01]);
+        for rd in rdatas {
+            m.extend_from_slice(&[0xC0, 0x0C]); // owner pointer
+            m.extend_from_slice(&[0x00, 0x41]); // type HTTPS
+            m.extend_from_slice(&[0x00, 0x01]); // class IN
+            m.extend_from_slice(&60u32.to_be_bytes()); // ttl
+            m.extend_from_slice(&(rd.len() as u16).to_be_bytes());
+            m.extend_from_slice(rd);
+        }
+        m
+    }
+
+    #[test]
+    fn first_ech_skips_records_without_ech() {
+        // mihomo answer loop: the first HTTPS record CARRYING ech wins;
+        // earlier records without the param are skipped.
+        let no_ech: &[u8] = &[0x00, 0x00, 0x00]; // priority 0, root target
+        // priority 0 + root target + key 5, len 2, value dead (9 bytes).
+        let with_ech: &[u8] = &[0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x02, 0xDE, 0xAD];
+        let m = build_https_message(&[no_ech, with_ech]);
+        let r = parse_response(&m).expect("parse");
+        assert_eq!(r.answers.len(), 2);
+        assert_eq!(first_ech(&r), Some(vec![0xDE, 0xAD]));
+    }
+
+    #[test]
+    fn svcb_structural_defects_fail_closed() {
+        // Priority truncated (rdlen 1 < 2 bytes).
+        let m = build_https_message(&[&[0x00]]);
+        assert!(matches!(
+            parse_response(&m),
+            Err(DnsWireError::MalformedRecord)
+        ));
+
+        // Uncompressed target label straddling the RDATA end: the
+        // label claims 3 bytes but RDATA stops after 1. A SECOND
+        // record follows, so the message has bytes beyond the RDATA —
+        // the parser must reject on the RDATA boundary (next > end),
+        // not consume the next section's bytes.
+        let filler: &[u8] = &[0x00, 0x00, 0x00]; // valid no-ech record
+        let m = build_https_message(&[&[0x00, 0x00, 0x03, 0x61, 0x62], filler]);
+        assert!(parse_response(&m).is_err());
+
+        // Parameter length overruns RDATA (key 5, len 100, no value).
+        let m = build_https_message(&[&[0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x64]]);
+        assert!(matches!(
+            parse_response(&m),
+            Err(DnsWireError::MalformedRecord)
+        ));
+
+        // Parameter key/len pair truncated (2 bytes left).
+        let m = build_https_message(&[&[0x00, 0x00, 0x00, 0x00, 0x00, 0x05]]);
+        assert!(parse_response(&m).is_err());
+    }
+
+    #[test]
+    fn svcb_target_pointer_within_rdata_ok() {
+        // Target given as a compression pointer to the question name
+        // (valid RFC 1035 §6.1.2 usage inside RDATA): priority 0 +
+        // pointer 0xC00C + ech param.
+        let rdata: &[u8] = &[
+            0x00, 0x01, // priority 1
+            0xC0, 0x0C, // target → question name
+            0x00, 0x05, 0x00, 0x02, 0xBE, 0xEF, // ech=bef
+        ];
+        let m = build_https_message(&[rdata]);
+        let r = parse_response(&m).expect("parse pointer target");
+        match &r.answers[0].data {
+            RecordData::Https(h) => {
+                assert_eq!(h.priority, 1);
+                assert_eq!(h.target, "svc.example");
+                assert_eq!(h.ech, Some(vec![0xBE, 0xEF]));
+            }
+            other => panic!("expected Https, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn https_query_encodes_type_65() {
+        // The ECH question itself: qtype 65 on the wire. Walk the
+        // question labels from offset 12 to the root terminator, then
+        // read QTYPE + QCLASS.
+        let q = encode_query_plain(0x4242, "svc.example", Qtype::Https).expect("encode");
+        let mut pos = 12;
+        while q[pos] != 0 {
+            pos += 1 + q[pos] as usize;
+        }
+        // q[pos] == 0: root label terminator.
+        assert_eq!(&q[pos + 1..pos + 5], &[0x00, 0x41, 0x00, 0x01]); // QTYPE=65, QCLASS=IN
     }
 }

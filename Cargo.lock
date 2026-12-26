@@ -42,6 +42,7 @@ version = "0.1.0"
 dependencies = [
  "aeris-anytls",
  "aeris-config",
+ "aeris-dns",
  "aeris-gun",
  "aeris-h2",
  "aeris-hysteria2",

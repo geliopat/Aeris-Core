@@ -73,7 +73,8 @@ pub use shadowsocks2022::{
 /// Hysteria2 node dispatch slice (PROTO-02, P1 slice D remainder).
 pub mod hysteria2;
 pub use hysteria2::{
-    Hysteria2NodeSpec, Hysteria2TcpTunnel, connect_hysteria2, connect_hysteria2_tcp,
+    EchSpec, Hysteria2NodeSpec, Hysteria2TcpTunnel, connect_hysteria2, connect_hysteria2_tcp,
+    hysteria2_client_tls, resolve_ech_mode,
 };
 
 /// TUIC v5 node dispatch slice (PROTO-02, P1 slice E remainder).
