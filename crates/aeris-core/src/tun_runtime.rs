@@ -61,6 +61,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use aeris_tun::{
     Forwarder, FrameDispatch, TCP_SESSION_IDLE_HORIZON_NS, TcpTerminator, TimeSource, TunDevice,
@@ -68,6 +69,31 @@ use aeris_tun::{
 };
 
 use crate::tun_pipeline::{Pipeline, ProxyDialer};
+
+/// The health phase configuration (C.7d4c.3b — minimal form: the
+/// cumulative error counters ride the tick grid; reaching the
+/// threshold requests the graceful stop through the shared stop
+/// handle, with the typed trigger diagnostic).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HealthConfig {
+    /// The cumulative error threshold (TCP dial errors + UDP dial
+    /// errors + reply-write drops): reaching it on the tick grid
+    /// fires the health stop. Zero is the legal degenerate shape (a
+    /// stop request on the first tick — parallel to the zero-budget
+    /// pause).
+    pub error_threshold: u64,
+}
+
+/// The health-phase trigger diagnostic (C.7d4c.3b): the cumulative
+/// error snapshot at the trigger tick — the graceful stop carries the
+/// reason, not just the flag (typed diagnostics, the d4c.3 journal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HealthStopDiagnostic {
+    /// The cumulative errors at the trigger tick.
+    pub errors: u64,
+    /// The configured threshold.
+    pub threshold: u64,
+}
 
 /// The runtime configuration (contract decision 10: every timing
 /// knob injectable — the tests run on fake clocks/pauses without
@@ -87,6 +113,10 @@ pub struct RuntimeConfig {
     /// The UDP idle-reclamation horizon (the default: the reference
     /// parity value — [`UDP_FLOW_IDLE_HORIZON_NS`]).
     pub udp_idle_horizon_ns: u64,
+    /// The health phase configuration (`None` — OFF: the d4a default
+    /// keeps the loop free of self-stopping; additive field, the
+    /// contract stays intact — C.7d4c.3b).
+    pub health: Option<HealthConfig>,
 }
 
 impl Default for RuntimeConfig {
@@ -96,6 +126,7 @@ impl Default for RuntimeConfig {
             idle_sleep_ms: 1,
             tcp_idle_horizon_ns: TCP_SESSION_IDLE_HORIZON_NS,
             udp_idle_horizon_ns: UDP_FLOW_IDLE_HORIZON_NS,
+            health: None,
         }
     }
 }
@@ -229,6 +260,10 @@ pub struct RuntimeStats {
     pub idle_closed_udp: u64,
     /// UDP flows removed closed-and-drained (the leak fix).
     pub idle_removed_udp: u64,
+    /// The health-phase trigger diagnostic (`None` — the health phase
+    /// did not fire; additive field, the d4a snapshot contract stays
+    /// intact — C.7d4c.3b).
+    pub health_stop: Option<HealthStopDiagnostic>,
 }
 
 /// The blocking loop (contract decision 4). Returns the final
@@ -296,6 +331,25 @@ where
             // empty across phases — a cheap no-op when empty).
             FrameDispatch::drain_replies(terminator, &mut replies);
             forwarder.write_back_replies(&mut replies);
+            // The health phase (C.7d4c.3b: additive, default OFF —
+            // the d4a contract stays intact): the cumulative error
+            // counters ride the tick grid; reaching the threshold
+            // requests the graceful stop through the shared handle
+            // (the typed diagnostic records the FIRST trigger
+            // snapshot; the loop exits through the existing top-of-
+            // iteration check — the shutdown discipline is untouched).
+            if let Some(health) = &config.health {
+                let errors = pipeline.stats().tcp_dial_errors
+                    + pipeline.stats().udp_dial_errors
+                    + forwarder.stats().reply_write_drops;
+                if errors >= health.error_threshold && stats.health_stop.is_none() {
+                    stats.health_stop = Some(HealthStopDiagnostic {
+                        errors,
+                        threshold: health.error_threshold,
+                    });
+                    stop.stop();
+                }
+            }
         }
         // Phase 6: the empty-ring pause (the device contract leaves
         // the wait to the caller).
@@ -385,6 +439,26 @@ where
         })
         .expect("the runtime thread spawns (resource exhaustion)");
     (handle, stop)
+}
+
+/// The runtime-level watchdog (C.7d4c.3b — minimal form): a dedicated
+/// thread requests the stop after the wall duration (the `--duration`
+/// precedent of `tun_wg_command`). The stop is idempotent — the loop
+/// exits through the existing top-of-iteration check (graceful); the
+/// shutdown discipline stays untouched.
+///
+/// Spawn failure panics with a fixed message — the fail-visible
+/// discipline (the `start` precedent: no hidden error path on the
+/// control plane).
+pub fn spawn_watchdog(stop: &StopHandle, duration: Duration) -> JoinHandle<()> {
+    let stop = stop.clone();
+    std::thread::Builder::new()
+        .name("aeris-tun-watchdog".to_owned())
+        .spawn(move || {
+            std::thread::sleep(duration);
+            stop.stop();
+        })
+        .expect("the watchdog thread spawns (resource exhaustion)")
 }
 
 /// The occupied interface names for the AVTO scan (contract decision
@@ -685,6 +759,10 @@ mod tests {
     #[derive(Default)]
     struct ScriptDialer {
         state: Arc<Mutex<ScriptState>>,
+        /// The injected dial failure (C.7d4c.3b health tests: every
+        /// dial refuses — the error counters accumulate; the session
+        /// cache never fills, so every frame retries the dial).
+        fail_dials: bool,
     }
 
     impl ScriptDialer {
@@ -696,9 +774,18 @@ mod tests {
             (
                 Self {
                     state: Arc::clone(&state),
+                    fail_dials: false,
                 },
                 state,
             )
+        }
+
+        /// The failing dialer (empty script — every dial refuses).
+        fn failing() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(ScriptState::default())),
+                fail_dials: true,
+            }
         }
     }
 
@@ -712,6 +799,9 @@ mod tests {
             _dst_ip: std::net::IpAddr,
             _dst_port: u16,
         ) -> io::Result<Self::Tcp> {
+            if self.fail_dials {
+                return Err(io::Error::other("the dial failed (injected)"));
+            }
             Ok(ScriptSession {
                 state: Arc::clone(&self.state),
             })
@@ -723,6 +813,9 @@ mod tests {
             _dst_ip: std::net::IpAddr,
             _dst_port: u16,
         ) -> io::Result<Self::Udp> {
+            if self.fail_dials {
+                return Err(io::Error::other("the dial failed (injected)"));
+            }
             Ok(ScriptSession {
                 state: Arc::clone(&self.state),
             })
@@ -1093,6 +1186,129 @@ mod tests {
         assert_eq!(stats.iterations, 2);
         assert_eq!(stats.frames_read, 0);
         assert!(stats.graceful);
+    }
+
+    // ===== The health/watchdog phase (C.7d4c.3b) =====
+
+    /// The health threshold fires: the failing dialer accumulates the
+    /// TCP dial errors (a failed dial caches nothing — every data
+    /// frame retries), the tick grid sees the cumulative count reach
+    /// the threshold, the graceful stop rides the shared handle and
+    /// the typed diagnostic records the trigger snapshot. The tick
+    /// interval shrinks to the clock step (the tick fires every
+    /// iteration — the deterministic fixture shape).
+    #[test]
+    fn health_threshold_stops_gracefully() {
+        let mut fixture = RtFixture::new(1_000_000, false);
+        fixture.device().push_rx_frame(syn_frame(4000));
+        fixture.device().push_rx_frame(final_ack_frame(4000));
+        fixture
+            .device()
+            .push_rx_frame(data_frame(4000, PEER_SEQ + 1, ISS + 1, b"one"));
+        fixture
+            .device()
+            .push_rx_frame(data_frame(4000, PEER_SEQ + 2, ISS + 1, b"two"));
+        fixture
+            .device()
+            .push_rx_frame(data_frame(4000, PEER_SEQ + 3, ISS + 1, b"three"));
+        let mut pipeline = pipeline_with(proxy_chain("testproxy"), ScriptDialer::failing());
+        let stop = StopHandle::new();
+        let mut pause = PauseGate {
+            limit: 20,
+            pauses: 0,
+            stop: stop.clone(),
+        };
+        let config = RuntimeConfig {
+            tick_interval_ms: 1,
+            health: Some(HealthConfig { error_threshold: 2 }),
+            ..RuntimeConfig::default()
+        };
+        let stats = run(
+            &mut fixture.forwarder,
+            &mut fixture.terminator,
+            &mut pipeline,
+            &mut pause,
+            &config,
+            &stop,
+        );
+        // The handshake frames ride first, then the data frames dial
+        // (every dial fails — the cache never fills). The second dial
+        // error reaches the threshold; the top check exits the NEXT
+        // iteration (the shutdown discipline ran either way).
+        assert!(stats.graceful, "the health stop is graceful");
+        assert_eq!(
+            stats.health_stop,
+            Some(HealthStopDiagnostic {
+                errors: 2,
+                threshold: 2,
+            }),
+            "the typed trigger snapshot"
+        );
+        assert_eq!(stats.tcp_dial_errors, 2);
+        // The gate never armed (the health fired first): the bound
+        // keeps the assertion robust to the pump granularity.
+        assert!(stats.iterations <= 6, "iterations: {}", stats.iterations);
+    }
+
+    /// The health OFF contract: the default config keeps the loop
+    /// free of self-stopping — the failing dialer accumulates the
+    /// errors (past any sane threshold), yet the exit rides the pause
+    /// gate and the diagnostic stays None (the d4a contract intact).
+    #[test]
+    fn health_off_keeps_the_d4a_contract() {
+        let mut fixture = RtFixture::new(1_000_000, false);
+        fixture.device().push_rx_frame(syn_frame(4000));
+        fixture.device().push_rx_frame(final_ack_frame(4000));
+        fixture
+            .device()
+            .push_rx_frame(data_frame(4000, PEER_SEQ + 1, ISS + 1, b"one"));
+        fixture
+            .device()
+            .push_rx_frame(data_frame(4000, PEER_SEQ + 2, ISS + 1, b"two"));
+        fixture
+            .device()
+            .push_rx_frame(data_frame(4000, PEER_SEQ + 3, ISS + 1, b"three"));
+        let mut pipeline = pipeline_with(proxy_chain("testproxy"), ScriptDialer::failing());
+        let stop = StopHandle::new();
+        let mut pause = PauseGate {
+            limit: 3,
+            pauses: 0,
+            stop: stop.clone(),
+        };
+        let stats = run(
+            &mut fixture.forwarder,
+            &mut fixture.terminator,
+            &mut pipeline,
+            &mut pause,
+            &RuntimeConfig::default(),
+            &stop,
+        );
+        // The errors accumulated (three data frames, three dial
+        // failures) — yet the health diagnostic never fired: the
+        // exit rode the pause gate (the default config).
+        assert_eq!(stats.tcp_dial_errors, 3);
+        assert_eq!(stats.health_stop, None, "the health phase stays off");
+        assert!(stats.graceful);
+    }
+
+    /// The watchdog shape: the detached thread requests the stop
+    /// through the shared handle after the wall duration (the
+    /// `--duration` precedent). The join makes the assertion
+    /// deterministic (no timing race).
+    #[test]
+    fn watchdog_requests_the_stop_after_the_duration() {
+        let stop = StopHandle::new();
+        let handle = spawn_watchdog(&stop, Duration::from_millis(20));
+        handle
+            .join()
+            .expect("the watchdog thread completes (fail-visible spawn)");
+        assert!(
+            stop.is_stopped(),
+            "the watchdog fired through the shared handle"
+        );
+        // The stop grammar stays idempotent (a second request clean).
+        stop.stop();
+        assert!(stop.is_stopped());
     }
 
     // ===== The composition surfaces =====

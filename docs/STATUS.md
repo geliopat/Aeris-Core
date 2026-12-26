@@ -4018,4 +4018,29 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
     (аддитивное поле RuntimeConfig, по умолчанию ВЫКЛ); затем d4c.3c
     (ELEVATED) — живые Wintun/WFP-гейты полной композиции + реальный
     трафик; финальный отчёт.
+- **d4c.3b (health/watchdog,дев-хост) — закрыт 26.12:**
+  - `tun_runtime` аддитивно (контракт d4a цел): `HealthConfig` +
+    `RuntimeConfig.health: Option<...>` (по умолчанию ВЫКЛ);
+    health-фаза на тик-сетке run() (сумма живых счётчиков dial/
+    write-drops >= порога → `stop.stop()` через общий хендл → выход
+    через существующую верхнюю проверку; дисциплина слива не
+    тронута); `HealthStopDiagnostic` + `RuntimeStats.health_stop`
+    (снимок первого срабатывания — типизированная диагностика);
+    `spawn_watchdog` — detached-поток sleep→stop (прецедент
+    `--duration`; fail-visible spawn); фикстура `ScriptDialer
+    .fail_dials` (инъекция отказа dial).
+  - **Тесты (+3):** порог срабатывает (снимок {2,2}, гейт не
+    активировался); health ВЫКЛ — ошибки копятся, диагностика None,
+    выход через гейт; watchdog join-детерминирован + идемпотентен.
+  - **Гейты:** fmt/clippy --workspace -D warnings/check
+    --workspace/test --workspace --locked — всё зелёно КРОМЕ
+    aeris-transport loopback IPv6-пары (`PermissionDenied` —
+    ОКРУЖЕНИЕ дев-хоста, преэкзистующий: подтверждено стэшем на
+    чистом HEAD; зависимость aeris-transport от aeris-core
+    исключает влияние среза; авторитетная среда — CI-раннер; D-36);
+    deny ok; check_docs 0; tools 14 OK; aeris-core 108 lib.
+  - **Следующий шаг:** d4c.3c (ELEVATED) — живые гейты полной
+    композиции (Wintun-старт → конфигурация → WFP → петля с
+    РЕАЛЬНЫМ трафиком → слив) + прогон на элевации; финальный
+    отчёт.
 
