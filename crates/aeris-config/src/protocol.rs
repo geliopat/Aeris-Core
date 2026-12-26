@@ -384,7 +384,16 @@ pub(super) fn check_proxy(p: &Map<String, Value>, kind: &str) -> Result<(), Erro
     }
 
     if let Some(value) = p.get("reality-opts").filter(|v| !v.is_null()) {
-        if !tls_transport {
+        // A1: ss-карточки несут `reality-opts` тоже (Xray-паритет:
+        // REALITY — dialer-level обёртка,
+        // `proxy/shadowsocks/client.go:70` `parent.Transport.Dial`;
+        // ss2022-срез консумирует). mihomo `ShadowSocksOption` фичи
+        // не имеет — задокументированное расширение сверх
+        // mihomo-поверхности (основание — Xray-эталон AGENTS §2).
+        // Shape-проверка единая; семантика (требование `tls: true`) —
+        // connect-time (у ss `tls` дефолт false = raw SIP022,
+        // поэтому именно connect-time, не здесь).
+        if !tls_transport && kind != "ss" {
             return Err(shape("proxies[].reality-opts"));
         }
         check_reality_opts(value, "proxies[].reality-opts")?;
@@ -1138,9 +1147,47 @@ mod tests {
     fn reality_opts_schema() {
         let vless = with(&base("vless"), "reality-opts", reality());
         assert!(check(&vless, "vless").is_ok());
-        // vless/vmess/trojan carry reality-opts in the reference; ss does not.
+        // vless/vmess/trojan carry reality-opts in the reference; ss —
+        // A1-расширение сверх mihomo-поверхности по Xray-эталону
+        // (dialer-level обёртка, ss2022-срез консумирует).
         assert!(check(&with(&base("trojan"), "reality-opts", reality()), "trojan").is_ok());
-        assert!(check(&with(&base("ss"), "reality-opts", reality()), "ss").is_err());
+        assert!(check(&with(&base("ss"), "reality-opts", reality()), "ss").is_ok());
+        // ss + явный `tls: false` — контрадикция (REALITY оборачивает
+        // TLS); у ss `tls` отсутствует по умолчанию — это НЕ ошибка
+        // формы (требование `tls: true` — connect-time семантика).
+        assert!(
+            check(
+                &with(
+                    &with(&base("ss"), "reality-opts", reality()),
+                    "tls",
+                    json!(false)
+                ),
+                "ss"
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &with(
+                    &with(&base("ss"), "reality-opts", reality()),
+                    "tls",
+                    json!(true)
+                ),
+                "ss"
+            )
+            .is_ok()
+        );
+        // Шейп-проверка блока единая для всех носителей.
+        assert!(
+            check(
+                &with(&base("ss"), "reality-opts", json!({ "short-id": "ab" })),
+                "ss"
+            )
+            .is_err()
+        );
+        // Прочие носители, не несущие reality-opts в референсе, —
+        // по-прежнему отклоняются (граница неизменна).
+        assert!(check(&with(&base("socks5"), "reality-opts", reality()), "socks5").is_err());
         // Null block is not set; a non-mapping block fails.
         assert!(check(&with(&base("vless"), "reality-opts", Value::Null), "vless").is_ok());
         assert!(check(&with(&base("vless"), "reality-opts", json!([])), "vless").is_err());

@@ -11,14 +11,28 @@
 //! Proven and served here:
 //!
 //! * **TCP** — the session rides the raw transport stream. Shadowsocks 2022
-//!   carries its own AEAD (SIP022); there is NO TLS layer (the protocol's
-//!   own encryption is the record protection — mirroring the reference,
-//!   which never wraps ss2022 in TLS).
+//!   carries its own AEAD (SIP022); the RAW path has NO TLS layer (the
+//!   protocol's own encryption is the record protection — the raw
+//!   дефолт референса, «SS не оборачивается в TLS»).
+//! * **TCP + REALITY** (A1, [`connect_shadowsocks2022_reality`]) —
+//!   паритет Xray `streamSettings` на ss-аутбаунде (dialer-level
+//!   обёртка: `raw/dialer.go:88`, `proxy/shadowsocks/client.go:70`
+//!   `parent.Transport.Dial` — REALITY не зависит от протокола);
+//!   mihomo `ShadowSocksOption` `reality-opts` НЕ имеет —
+//!   задокументированное расширение сверх mihomo-поверхности
+//!   (основание — Xray-эталон AGENTS §2). Требует `tls: true`
+//!   (mihomo «requires TLS» семантика; connect-time гейт).
+//! * **TCP + TLS** (A1, [`connect_shadowsocks2022_tls`]) — паритет
+//!   Xray `streamSettings security=tls`; mihomo TLS-поля не имеет
+//!   (только legacy-obfs `tls`/shadowtls/restls — их этот срез
+//!   отвергает) — задокументированное расширение сверх mihomo.
 //! * **UDP** (`udp: true` on the card) — a bound datagram socket per
 //!   connection; every outgoing datagram is encoded with the fixed
 //!   connection target (Mihomo association semantics precedent, same as the
 //!   Trojan slice), incoming datagrams are decoded with the session's
-//!   replay/window and session-id checks.
+//!   replay/window and session-id checks. UDP-путь композиций НЕ
+//!   меняет: датаграммы SIP022 никогда не ездят поверх TLS/REALITY-
+//!   стрима (документировано).
 //!
 //! Fail-closed on everything else:
 //!
@@ -45,10 +59,14 @@
 //! * `server` / `port` → node identity (re-checked here; aeris-config
 //!   validated the shape).
 //! * `udp` → the node accepts UDP connections on a bound datagram socket.
-//! * `client-fingerprint` / TLS fields: not consumed — ss2022 has no TLS
-//!   surface on this slice (the field is inert on plain ss cards in the
-//!   reference unless restls/jls add-ons are configured, which this slice
-//!   rejects).
+//! * `tls` (A1) → строгий bool; отсутствие/false → raw SIP022 (дефолт
+//!   референса), `true` → TLS-композиция ([`connect_shadowsocks2022_tls`]).
+//! * `servername` (A1) → TLS/REALITY SNI (`None` → хост узла).
+//! * `reality-opts` (A1) → REALITY-композиция
+//!   ([`connect_shadowsocks2022_reality`]); mihomo фичи не имеет —
+//!   расширение сверх mihomo-поверхности по Xray-эталону.
+//! * `client-fingerprint` (A1) → профиль формовки `ClientHello`
+//!   REALITY-хендшейка; инертен вне REALITY-композиции.
 //!
 //! # Secret hygiene
 //!
@@ -58,11 +76,13 @@
 //! only field paths appear in errors; the spec `Debug` is redacted).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
 use aeris_shadowsocks2022::{Addr, AddrPort, UdpSession};
 use aeris_transport::{Transport, UdpConnection};
+use rustls::ClientConfig;
 
-use crate::{ConnectError, TargetSpec};
+use crate::{ConnectError, NodeNetwork, TargetSpec};
 
 // ---------------------------------------------------------------------------
 // Session type aliases over the raw transport stream
@@ -72,6 +92,16 @@ use crate::{ConnectError, TargetSpec};
 /// The stream is the raw transport handle — ss2022 has no TLS layer.
 pub type Shadowsocks2022TcpSession =
     aeris_shadowsocks2022::TcpSession<aeris_transport::TcpStreamHandle>;
+
+/// TCP-сессия поверх REALITY-туннеля (A1: SS2022+REALITY композиция;
+/// [`aeris_reality::reality_dial`] — owned-дуплекс хендл поверх
+/// рекорд-слоя).
+pub type Shadowsocks2022RealityTcpSession =
+    aeris_shadowsocks2022::TcpSession<aeris_reality::RealityTunnel>;
+
+/// TCP-сессия поверх rustls TLS (A1: SS2022+TLS композиция;
+/// [`crate::dial_transport`] TCP+TLS — инфраструктура срезов H+).
+pub type Shadowsocks2022TlsSession = aeris_shadowsocks2022::TcpSession<crate::TransportStream>;
 
 // ---------------------------------------------------------------------------
 // Node spec
@@ -93,6 +123,29 @@ pub struct Shadowsocks2022NodeSpec {
     pub port: u16,
     /// `udp`: the node accepts UDP connections.
     pub udp: bool,
+    /// `tls` (A1): строгий bool; отсутствие/null → `false` (raw SIP022 —
+    /// дефолт референса «SS не оборачивается в TLS»). `true` →
+    /// rustls-TLS композиция ([`connect_shadowsocks2022_tls`],
+    /// Xray-паритет `streamSettings security=tls`; mihomo
+    /// `ShadowSocksOption` TLS-поля не имеет — задокументированное
+    /// расширение сверх mihomo-поверхности).
+    pub tls: bool,
+    /// TLS SNI / REALITY SNI (`servername`). `None` → хост узла.
+    /// Потребляется TLS/REALITY-композициями.
+    pub server_name: Option<String>,
+    /// `reality-opts` (A1): REALITY-композиция SS2022+REALITY (TCP) —
+    /// паритет Xray `streamSettings` на ss-аутбаунде (dialer-level
+    /// обёртка: `raw/dialer.go:88`, `proxy/shadowsocks/client.go:70`
+    /// `parent.Transport.Dial`); mihomo фичи не имеет —
+    /// задокументированное расширение сверх mihomo-поверхности
+    /// (основание — Xray-эталон AGENTS §2). Требует `tls: true`
+    /// (mihomo «requires TLS» семантика; connect-time гейт).
+    pub reality: Option<crate::RealityOpts>,
+    /// `client-fingerprint` (A1): профиль формовки `ClientHello`
+    /// REALITY-хендшейка ([`aeris_reality::RealityConfig`]).
+    /// Инертен вне REALITY-композиции (TLS-конфигурация приходит
+    /// от вызывающей стороны).
+    pub fingerprint: Option<String>,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -100,12 +153,16 @@ pub struct Shadowsocks2022NodeSpec {
 impl std::fmt::Debug for Shadowsocks2022NodeSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Redacted: the PSKs are secret material (AGENTS §2); only the
-        // method name (a registry constant) is shown.
+        // method name (a registry constant) is shown. RealityOpts::Debug
+        // redacts both fields (secret — §2).
         f.debug_struct("Shadowsocks2022NodeSpec")
             .field("method", &self.client.method().name())
             .field("server", &self.server)
             .field("port", &self.port)
             .field("udp", &self.udp)
+            .field("tls", &self.tls)
+            .field("server_name", &self.server_name)
+            .field("reality", &self.reality)
             .field("target", &self.target)
             .finish()
     }
@@ -195,6 +252,31 @@ impl Shadowsocks2022NodeSpec {
             Some(_) => return Err(ConnectError::InvalidField("proxies[].udp")),
         };
 
+        // A1: `tls` — строгий bool; отсутствие/null → false (raw
+        // SIP022 — дефолт референса «SS не оборачивается в TLS»).
+        // Семантика таблицы решений (модуль-док): `reality-opts` →
+        // REALITY-композиция; иначе `tls: true` → rustls TLS; иначе
+        // raw SIP022. Контрадикция `reality-opts`+`tls: false`
+        // отвергается aeris-config-гейтом (форма) И здесь
+        // (защита в глубину — connect-time `Unsupported`).
+        let tls = match obj.get("tls") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => return Err(ConnectError::InvalidField("proxies[].tls")),
+        };
+        let reality = crate::parse_reality_opts(obj)?;
+        if reality.is_some() && !tls {
+            return Err(ConnectError::Unsupported(
+                "reality-opts requires tls (ss2022)",
+            ));
+        }
+        // A1: SNI + профиль формовки ClientHello (единые парсеры).
+        let server_name = obj
+            .get("servername")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let fingerprint = crate::parse_client_fingerprint(obj)?;
+
         // Eager method + PSK parsing (fail at spec construction, not at first
         // connect): rejects legacy ciphers, non-standard method names,
         // malformed base64 PSK parts, wrong PSK lengths and multi-PSK with
@@ -207,6 +289,10 @@ impl Shadowsocks2022NodeSpec {
             server: server.to_owned(),
             port,
             udp,
+            tls,
+            server_name,
+            reality,
+            fingerprint,
             target,
         })
     }
@@ -274,6 +360,127 @@ pub async fn connect_shadowsocks2022(
             .map_err(ConnectError::Shadowsocks2022);
     }
     Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+}
+
+/// Установить SS2022 TCP-сессию поверх REALITY-туннеля (A1:
+/// SS2022+REALITY, паритет Xray `streamSettings` на ss-аутбаунде —
+/// dialer-level обёртка `parent.Transport.Dial`; mihomo фичи не
+/// имеет — документированное расширение сверх mihomo-поверхности).
+///
+/// Flow: адрес назначения → resolve → TCP → [`aeris_reality::reality_dial`]
+/// (рекорд-слой REALITY) → ss2022-хендшейк SIP022 поверх туннеля.
+/// `deadline` ограничивает ТОЛЬКО хендшейк REALITY; сессия владеет
+/// туннелем.
+///
+/// # Errors
+/// [`ConnectError::Unsupported`] — `reality-opts` отсутствует на
+/// спеке либо `tls: false` (mihomo «requires TLS» семантика);
+/// [`ConnectError::Reality`] — хендшейк REALITY;
+/// [`ConnectError::Shadowsocks2022`] — SIP022-хендшейк/сессия;
+/// resolve/transport — адресная фаза.
+pub async fn connect_shadowsocks2022_reality(
+    spec: &Shadowsocks2022NodeSpec,
+    deadline: std::time::Instant,
+) -> Result<Shadowsocks2022RealityTcpSession, ConnectError> {
+    let reality = spec
+        .reality
+        .as_ref()
+        .ok_or(ConnectError::Unsupported("reality-opts"))?;
+    // Защита в глубину: парсинг уже отверг `reality-opts` без
+    // `tls: true` (mihomo «requires TLS»).
+    if !spec.tls {
+        return Err(ConnectError::Unsupported(
+            "reality-opts requires tls (ss2022)",
+        ));
+    }
+    let reality_config = crate::build_reality_config(
+        reality,
+        &spec.server,
+        spec.server_name.as_deref(),
+        spec.fingerprint.as_deref(),
+    );
+    let dest = ss2022_target_addr_port(&spec.target)?;
+    let addrs = crate::resolve_server(&spec.server, spec.port).await?;
+    let mut last_err: Option<ConnectError> = None;
+    for addr in addrs {
+        let tcp = match tokio::net::TcpStream::connect(addr).await {
+            Ok(s) => s,
+            Err(err) => {
+                last_err = Some(ConnectError::Transport(aeris_transport::Error::Io(
+                    aeris_transport::Operation::Connect,
+                    err.kind(),
+                )));
+                continue;
+            }
+        };
+        // Хендшейк-фаза: отказ авторитетен на первом доступном адресе
+        // (без cross-family retry — паритет `connect_reality`).
+        let tunnel = aeris_reality::reality_dial(tcp, reality_config, deadline)
+            .await
+            .map_err(ConnectError::Reality)?;
+        return spec
+            .client()
+            .connect_tcp(tunnel, &dest, &mut aeris_shadowsocks2022::OsRng)
+            .await
+            .map_err(ConnectError::Shadowsocks2022);
+    }
+    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+}
+
+/// Установить SS2022 TCP-сессию поверх rustls TLS (A1: SS2022+TLS,
+/// паритет Xray `streamSettings security=tls`; mihomo
+/// `ShadowSocksOption` TLS-поля не имеет — документированное
+/// расширение сверх mihomo-поверхности).
+///
+/// Flow: адрес назначения → [`crate::dial_transport`] (TCP+TLS,
+/// SNI = `servername` ?? хост узла) → ss2022-хендшейк SIP022
+/// поверх TLS-стрима.
+///
+/// # Errors
+/// [`ConnectError::Unsupported`] — `tls: false` на спеке (вызов
+/// вне TLS-композиции) либо `reality-opts` присутствуют (для них —
+/// [`connect_shadowsocks2022_reality`]); TLS/resolve/transport/
+/// SIP022-ошибки — профильные варианты.
+pub async fn connect_shadowsocks2022_tls(
+    spec: &Shadowsocks2022NodeSpec,
+    transport: &Transport,
+    tls: Arc<ClientConfig>,
+) -> Result<Shadowsocks2022TlsSession, ConnectError> {
+    // Таблица решений (модуль-док): `reality-opts` → REALITY-
+    // композиция; иначе `tls: true` → этот путь; иначе raw.
+    if spec.reality.is_some() {
+        return Err(ConnectError::Unsupported(
+            "reality-opts requires connect_shadowsocks2022_reality (ss2022)",
+        ));
+    }
+    if !spec.tls {
+        return Err(ConnectError::Unsupported(
+            "tls composition requires tls: true (ss2022)",
+        ));
+    }
+    let dest = ss2022_target_addr_port(&spec.target)?;
+    let tls_sni = crate::server_name_for(&spec.server, spec.server_name.as_deref())?;
+    let stream = crate::dial_transport(
+        transport,
+        &spec.server,
+        spec.port,
+        NodeNetwork::Tcp,
+        tls_sni,
+        &tls,
+        crate::TransportUpgrade {
+            ws: None,
+            http: None,
+            gun: None,
+            h2: None,
+            mkcp: None,
+        },
+        None,
+    )
+    .await?;
+    spec.client()
+        .connect_tcp(stream, &dest, &mut aeris_shadowsocks2022::OsRng)
+        .await
+        .map_err(ConnectError::Shadowsocks2022)
 }
 
 /// A bound Shadowsocks 2022 UDP connection: one datagram socket + one codec
@@ -416,6 +623,11 @@ mod tests {
     const PSK_32: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     /// A valid 16-byte base64 PSK (2022-blake3-aes-128-gcm key length).
     const PSK_16: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
+    /// Валидный 32-байтный REALITY-ключ (64 hex-нуля — парсер
+    /// [`aeris_reality::RealityConfig::parse_key32`] принимает hex и
+    /// base64url без паддинга).
+    const TEST_REALITY_KEY: &str =
+        "0000000000000000000000000000000000000000000000000000000000000000";
 
     fn target() -> TargetSpec {
         TargetSpec {
@@ -447,6 +659,136 @@ mod tests {
         assert!(!spec.udp);
         assert_eq!(spec.client().method().name(), "2022-blake3-aes-256-gcm");
         assert_eq!(spec.client().psk_count(), 1);
+    }
+
+    /// A1: таблица решений TLS/REALITY на слое разбора спеки
+    /// (`reality-opts` → REALITY-композиция; иначе `tls: true` →
+    /// rustls TLS; иначе raw SIP022 — дефолт референса).
+    #[test]
+    fn a1_tls_reality_wiring() {
+        // Дефолт: `tls` отсутствует → raw SIP022.
+        let spec =
+            Shadowsocks2022NodeSpec::from_proxy_json(&ss_json(json!({})), target()).expect("ok");
+        assert!(!spec.tls);
+        assert!(spec.reality.is_none());
+        assert!(spec.server_name.is_none());
+        assert!(spec.fingerprint.is_none());
+
+        // `tls: true` + `servername` → TLS-композиция.
+        let spec = Shadowsocks2022NodeSpec::from_proxy_json(
+            &ss_json(json!({ "tls": true, "servername": "cdn.example" })),
+            target(),
+        )
+        .expect("tls");
+        assert!(spec.tls);
+        assert_eq!(spec.server_name.as_deref(), Some("cdn.example"));
+
+        // Строгий bool для `tls` (защита в глубину).
+        let err =
+            Shadowsocks2022NodeSpec::from_proxy_json(&ss_json(json!({ "tls": "yes" })), target())
+                .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField("proxies[].tls")));
+
+        // Активный REALITY-блок + `tls: true` → композиция.
+        let spec = Shadowsocks2022NodeSpec::from_proxy_json(
+            &ss_json(json!({
+                "tls": true,
+                "reality-opts": { "public-key": TEST_REALITY_KEY, "short-id": "6ba85179f3a2b4c5" }
+            })),
+            target(),
+        )
+        .expect("reality");
+        let reality = spec.reality.expect("reality");
+        assert_eq!(reality.public_key, [0u8; 32]);
+        assert_eq!(
+            reality.short_id,
+            [0x6b, 0xa8, 0x51, 0x79, 0xf3, 0xa2, 0xb4, 0xc5]
+        );
+        // short-id отсутствует → дефолт 8×0 (единый парсер).
+        let spec = Shadowsocks2022NodeSpec::from_proxy_json(
+            &ss_json(json!({ "tls": true, "reality-opts": { "public-key": TEST_REALITY_KEY } })),
+            target(),
+        )
+        .expect("reality no short-id");
+        assert_eq!(spec.reality.expect("reality").short_id, [0u8; 8]);
+
+        // `reality-opts` БЕЗ `tls: true` (отсутствие / `false`) →
+        // connect-time отказ (mihomo «requires TLS» семантика; для ss
+        // `tls` дефолт false = raw-дефолт, поэтому именно отказ, а не
+        // тихий откат до raw).
+        for extra in [
+            json!({ "reality-opts": { "public-key": TEST_REALITY_KEY } }),
+            json!({
+                "tls": false,
+                "reality-opts": { "public-key": TEST_REALITY_KEY }
+            }),
+        ] {
+            let err = Shadowsocks2022NodeSpec::from_proxy_json(&ss_json(extra.clone()), target())
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConnectError::Unsupported("reality-opts requires tls (ss2022)")
+                ),
+                "{extra} → {err:?}"
+            );
+        }
+
+        // Шейп-ошибки блока — fail-closed (единый парсер).
+        let err = Shadowsocks2022NodeSpec::from_proxy_json(
+            &ss_json(json!({
+                "tls": true,
+                "reality-opts": { "public-key": "x" }
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("proxies[].reality-opts.public-key")
+        ));
+        let err = Shadowsocks2022NodeSpec::from_proxy_json(
+            &ss_json(json!({
+                "tls": true,
+                "reality-opts": { "short-id": "ab" }
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::MissingField("proxies[].reality-opts.public-key")
+        ));
+
+        // `client-fingerprint`: реестр fail-closed (единый парсер).
+        let spec = Shadowsocks2022NodeSpec::from_proxy_json(
+            &ss_json(json!({ "tls": true, "client-fingerprint": "chrome" })),
+            target(),
+        )
+        .expect("fingerprint");
+        assert_eq!(spec.fingerprint.as_deref(), Some("chrome"));
+        let err = Shadowsocks2022NodeSpec::from_proxy_json(
+            &ss_json(json!({ "tls": true, "client-fingerprint": "no-such-browser" })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("client-fingerprint (unknown name)")
+        ));
+
+        // Debug: ключи редуцированы (СЕКРЕТ — §2).
+        let spec = Shadowsocks2022NodeSpec::from_proxy_json(
+            &ss_json(json!({
+                "tls": true,
+                "reality-opts": { "public-key": TEST_REALITY_KEY }
+            })),
+            target(),
+        )
+        .expect("ok");
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains(TEST_REALITY_KEY), "{dbg}");
     }
 
     #[test]

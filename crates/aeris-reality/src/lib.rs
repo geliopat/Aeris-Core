@@ -13,6 +13,7 @@
 //! - [`verify`]: HMAC-SHA512 certificate verification (+ optional ML-DSA-65).
 //! - [`config`]: REALITY configuration types.
 //! - [`error`]: typed errors without secret leakage.
+//! - [`dial`]: owned duplex tunnel for long-lived protocol sessions (A1).
 //!
 //! # Security notes
 //!
@@ -33,6 +34,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod dial;
 pub mod error;
 pub mod handshake;
 pub mod session;
@@ -41,6 +43,7 @@ pub mod transport;
 pub mod verify;
 
 pub use config::RealityConfig;
+pub use dial::{RealityTunnel, reality_dial};
 pub use error::Error;
 pub use session::RealitySession;
 pub use transport::{RealityVerifier, reality_exchange, recv_records, send_record};

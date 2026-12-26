@@ -189,6 +189,19 @@ impl ShadowsocksNodeSpec {
             return Err(ConnectError::Unsupported("plugin (obfs)"));
         }
 
+        // A1: REALITY-композиция обслуживается ТОЛЬКО срезом ss2022
+        // (Xray-паритет: REALITY — dialer-level обёртка,
+        // `proxy/shadowsocks/client.go:70`). Legacy-SS отвергает блок
+        // fail-closed (граница A2-среза — задокументированное
+        // расхождение: Xray поддерживает legacy SS через generic
+        // `streamSettings`; молчаливый игнор блока запрещён —
+        // дисциплина «отклонять, а не тихо понижать»).
+        if let Some(value) = obj.get("reality-opts")
+            && !value.is_null()
+        {
+            return Err(ConnectError::Unsupported("reality-opts (legacy ss)"));
+        }
+
         // UDP-over-TCP: возможность вне скоупа кодека этого среза
         // (отложена; расхождение задокументировано — PARITY строка 28).
         match obj.get("udp-over-tcp") {
@@ -502,6 +515,26 @@ mod tests {
                     .unwrap_err();
             assert!(matches!(err, ConnectError::Shadowsocks(_)), "{name}");
         }
+    }
+
+    #[test]
+    fn a1_reality_opts_rejected_legacy_ss() {
+        // A1: REALITY-композиция обслуживается ТОЛЬКО срезом ss2022
+        // (Xray-паритет: REALITY — dialer-level обёртка,
+        // `proxy/shadowsocks/client.go:70`). Legacy-SS отвергает блок
+        // fail-closed (граница A2-среза; молчаливый игнор запрещён).
+        let err = ShadowsocksNodeSpec::from_proxy_json(
+            &ss_json(json!({ "reality-opts": { "public-key": "x" } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("reality-opts (legacy ss)")
+        ));
+        // Null-блок — не запрос фичи (нулевое значение Go): инертен.
+        ShadowsocksNodeSpec::from_proxy_json(&ss_json(json!({ "reality-opts": null })), target())
+            .expect("null reality-opts is inert");
     }
 
     #[test]

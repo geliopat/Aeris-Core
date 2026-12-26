@@ -25,9 +25,16 @@
 //!   (`aeris-h2`), trojan его не имеет.
 //! * `tls: false` (plaintext) — [`ConnectError::Unsupported`], mirroring the
 //!   VLESS/VMess slice precedent (TLS is mandatory on this surface).
-//! * `reality-opts` on a Trojan node — [`ConnectError::Unsupported`]: the
-//!   REALITY composition for Trojan is a scheduled follow-up (the Aeris
-//!   REALITY API surface is VLESS-shaped today), not a silent passthrough.
+//! * `reality-opts` на Trojan-узле — ОБСЛУЖИВАЕТСЯ (A1):
+//!   Trojan+REALITY композиция поверх TCP ([`connect_trojan_reality`]
+//!   и UDP-ветка; пумп-туннель [`aeris_reality::reality_dial`];
+//!   `ss-opts` разрешён — SSOpts независим от securityModes,
+//!   паритет trojan.go:346-358). Взаимоисключения (паритет
+//!   trojan.go:329-344): `shadow-tls-opts`/`ech-opts` с
+//!   `reality-opts` — [`ConnectError::Unsupported`] (ECH+REALITY —
+//!   строгее mihomo: [`aeris_reality::RealityConfig`] ECH-поверхности
+//!   не имеет; честная фиксация D-36). `network` ≠ tcp с
+//!   `reality-opts` — отклоняется.
 //! * `ss-opts` (A7-2) — ОБСЛУЖИВАЕТСЯ: классический слой Shadowsocks
 //!   ([`aeris_shadowsocks_core`], чистая комната mihomo
 //!   `transport/shadowsocks` @ `af0c8cd6`); проводка —
@@ -72,11 +79,15 @@
 //!   while VMess cards use `servername` — both references keep this split;
 //!   Aeris mirrors it field-for-field).
 //! * `udp` → UDP associations allowed on the node.
-//! * `client-fingerprint`: not consumed by this slice (VMess slice A
-//!   precedent); the TLS configuration comes from the caller. `alpn` —
-//!   consumed by the P2 срез H ALPN-матрица (ws → нодный `alpn` ??
-//!   `DefaultWebsocketALPN`; grpc → хардкод `["h2"]`, нодный `alpn`
-//!   игнорируется; tcp → профиль вызывающей стороны без изменений).
+//! * `client-fingerprint` (A1): профиль формовки `ClientHello`
+//!   REALITY-хендшейка ([`TrojanNodeSpec::fingerprint`] →
+//!   [`aeris_reality::RealityConfig`]); TLS-путь вне REALITY-
+//!   композиции не потребляет — TLS-конфигурация приходит от
+//!   вызывающей стороны ([`trojan_client_tls`], профиль передаётся
+//!   вызовом). `alpn` — потребляется P2 срезом H ALPN-матрицей
+//!   (ws → нодный `alpn` ?? `DefaultWebsocketALPN`; grpc →
+//!   хардкод `["h2"]`, нодный `alpn` игнорируется; tcp → профиль
+//!   вызывающей стороны без изменений).
 //!
 //! # Secret hygiene
 //!
@@ -114,22 +125,33 @@ pub type TrojanStream = crate::TransportStream;
 /// application-байты сессии. [`TrojanDataStream::Plain`] — инертный путь
 /// (ss-opts отсутствует/выключен): нулевое число ветвлений на вызов.
 ///
+/// A1: обобщён по внутреннему стриму (`S = TrojanStream` по умолчанию —
+/// существующие алиасы и пути не меняются): REALITY-композиция
+/// ставит внутрь [`aeris_reality::RealityTunnel`] (туннель
+/// `reality_dial`), SS-слой (если `ss-opts` активен) оборачивает УЖЕ
+/// туннель — тот же паритет `streamConnContext` (SS-кадры
+/// инкапсулируют trojan-заголовок; mihomo: SSOpts независим от
+/// securityModes, trojan.go:346-358).
+///
 /// Оба варианта забксированы (`clippy::large_enum_variant`:
 /// [`TrojanStream`] ≥ 1320 B — WS-вариант; `SsStream` вложенно держит
-/// [`TrojanStream`] + буферы). Одно выделение на соединение — не на
+/// внутренний стрим + буферы). Одно выделение на соединение — не на
 /// операцию; прецедент `TransportStream::Gun`/`H2`.
 ///
 /// Делегирует [`tokio::io::AsyncRead`] / [`AsyncWrite`] (и авто-`Unpin`:
-/// оба варианта Unpin при Unpin [`TrojanStream`]), поэтому сессии
+/// оба варианта Unpin при Unpin внутреннего стрима), поэтому сессии
 /// `aeris_trojan` (generic-ные над стримом) принимают его без изменений.
-pub enum TrojanDataStream {
+pub enum TrojanDataStream<S = TrojanStream> {
     /// Апгрейденный транспортный стрим (ss-opts инертен).
-    Plain(Box<TrojanStream>),
-    /// Shadowsocks classic слой (A7-2) поверх апгрейденного стрима.
-    Ss(Box<aeris_shadowsocks_core::SsStream<TrojanStream, aeris_shadowsocks_core::OsRng>>),
+    Plain(Box<S>),
+    /// Shadowsocks classic слой (A7-2) поверх внутреннего стрима.
+    Ss(Box<aeris_shadowsocks_core::SsStream<S, aeris_shadowsocks_core::OsRng>>),
 }
 
-impl tokio::io::AsyncRead for TrojanDataStream {
+impl<S> tokio::io::AsyncRead for TrojanDataStream<S>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     fn poll_read(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -144,7 +166,10 @@ impl tokio::io::AsyncRead for TrojanDataStream {
     }
 }
 
-impl tokio::io::AsyncWrite for TrojanDataStream {
+impl<S> tokio::io::AsyncWrite for TrojanDataStream<S>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     fn poll_write(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -182,6 +207,14 @@ pub type TrojanTcpSession = aeris_trojan::TrojanTcpSession<TrojanDataStream>;
 /// UDP datagram association session (Trojan command 3).
 pub type TrojanUdpSession = aeris_trojan::TrojanUdpSession<TrojanDataStream>;
 
+/// Дата-плоскость Trojan-сессии поверх REALITY-туннеля (A1:
+/// Trojan+REALITY композиция; [`aeris_reality::reality_dial`]).
+pub type TrojanRealityDataStream = TrojanDataStream<aeris_reality::RealityTunnel>;
+/// TCP-сессия (команда 1) поверх REALITY-туннеля.
+pub type TrojanRealityTcpSession = aeris_trojan::TrojanTcpSession<TrojanRealityDataStream>;
+/// UDP-ассоциация (команда 3) поверх REALITY-туннеля.
+pub type TrojanRealityUdpSession = aeris_trojan::TrojanUdpSession<TrojanRealityDataStream>;
+
 // ---------------------------------------------------------------------------
 // Node spec
 // ---------------------------------------------------------------------------
@@ -201,6 +234,20 @@ pub struct TrojanNodeSpec {
     /// TLS SNI / certificate-verification name (Mihomo `sni`). `None`
     /// defaults to [`Self::server`].
     pub server_name: Option<String>,
+    /// `reality-opts` (A1): REALITY-композиция Trojan+REALITY (TCP) —
+    /// паритет mihomo `trojan.go` `reality-opts` + Xray
+    /// `streamSettings`. Взаимоисключения securityModes (mihomo
+    /// trojan.go:329-344): `shadow-tls-opts` и `ech-opts` с
+    /// `reality-opts` — [`ConnectError::Unsupported`]; `ss-opts`
+    /// РАЗРЕШЁН (mihomo: SSOpts независим от securityModes,
+    /// trojan.go:346-358 — SS-кадры инкапсулируют trojan-заголовок
+    /// поверх туннеля).
+    pub reality: Option<crate::RealityOpts>,
+    /// `client-fingerprint` (A1): профиль формовки `ClientHello`
+    /// REALITY-хендшейка ([`aeris_reality::RealityConfig`]).
+    /// Инертен вне REALITY-композиции (TLS-конфиг приходит от
+    /// вызывающей стороны — [`trojan_client_tls`]).
+    pub fingerprint: Option<String>,
     /// `udp`: the node accepts UDP associations.
     pub udp: bool,
     /// Transport network (`proxies[].network`): `tcp` (default), `ws` или
@@ -248,6 +295,8 @@ impl std::fmt::Debug for TrojanNodeSpec {
             .field("port", &self.port)
             .field("server_name", &self.server_name)
             .field("udp", &self.udp)
+            // RealityOpts::Debug редуцирует оба поля (СЕКРЕТ — §2).
+            .field("reality", &self.reality)
             // EchSpec сам печатает длину ECHConfigList вместо байтов
             // (публичные данные DNS-зоны, объёмные — гигиена §2).
             .field("ech", &self.ech)
@@ -268,9 +317,12 @@ impl TrojanNodeSpec {
     ///
     /// Fail-closed on this slice's scope (see the module docs): Trojan over
     /// TCP, WebSocket or GUN with TLS is served; a `network` outside that set
-    /// (включая mihomo-курёзность `http`), `tls: false`, `reality-opts`, the
-    /// Mihomo-only add-on blocks, or a missing/empty `password` are rejected
-    /// rather than silently downgraded.
+    /// (включая mihomo-курёзность `http`), `tls: false`, взаимоисключающие
+    /// securityMode-комбинации (`reality-opts`+`shadow-tls-opts`/`ech-opts`),
+    /// the Mihomo-only add-on blocks, or a missing/empty `password` are
+    /// rejected rather than silently downgraded. `reality-opts` на
+    /// `network: tcp` — обслуживается A1-композицией
+    /// ([`connect_trojan_reality`]).
     pub fn from_proxy_json(
         value: &serde_json::Value,
         target: TargetSpec,
@@ -320,35 +372,44 @@ impl TrojanNodeSpec {
         };
 
         // TLS: mandatory on this surface (plaintext fails closed, VLESS/VMess
-        // precedent). REALITY composition is a scheduled follow-up, not a
-        // silent passthrough.
+        // precedent). REALITY composition (A1) additionally REQUIRES
+        // `tls: true` — mihomo «requires TLS» семантика
+        // (trojan.go securityMode-гейт); этот гейт его уже покрывает.
         match obj.get("tls").and_then(serde_json::Value::as_bool) {
             Some(true) => {}
             Some(false) => return Err(ConnectError::Unsupported("tls (plaintext)")),
             None => return Err(ConnectError::MissingField("proxies[].tls")),
         }
-        for addon in ["reality-opts", "restls-opts", "jls-opts"] {
+        // A1: `reality-opts` УБРАН из списка отказов —
+        // ОБСЛУЖИВАЕТСЯ ([`crate::parse_reality_opts`] ниже;
+        // композция Trojan+REALITY, TCP). restls/jls остаются
+        // fail-closed (форк-ворк-айтемы — очередь A7).
+        for addon in ["restls-opts", "jls-opts"] {
             if let Some(v) = obj.get(addon) {
                 // An explicitly disabled/empty block is not a feature
                 // request: empty objects pass; anything with content fails
-                // closed. A7-1: `ech-opts` УБРАН из списка — активный блок
-                // парсится ниже ([`crate::ech::parse_ech`]) и обслуживается
-                // прод-путём [`trojan_client_tls`] (прецедент A5/A6).
-                // A7-2: `ss-opts` ТОЖЕ УБРАН — обслуживается
-                // [`parse_ss_opts`] (гейт mihomo — ключ `enabled`, НЕ
-                // контент-гейт [`crate::addon_enabled`]; задокументированное
-                // расхождение — кандидат фап-фикса, D-A7-2).
+                // closed.
                 // A7-3: `shadow-tls-opts` ТОЖЕ УБРАН — обслуживается
                 // [`parse_shadow_tls_opts`] (гейта `enabled` НЕТ — паритет
                 // оркл `ShadowTLSOptions.Parse`; инертность = нулевая
-                // пара password/version). Взаимоисключение оркл
-                // (ShadowTLS/Restls/JLS/REALITY >1 → ошибка) SUBSUMED:
-                // остальные три здесь fail-closed.
+                // пара password/version).
                 if crate::addon_enabled(v) {
                     return Err(ConnectError::Unsupported("trojan addon block"));
                 }
             }
         }
+        // A1: REALITY-композиция (единый парсер; транспорт — только
+        // TCP:/ws/grpc-сети отклоняются вместо молчаливого отката —
+        // дисциплина VLESS/VMess-гейтов).
+        let reality = crate::parse_reality_opts(obj)?;
+        if reality.is_some() && network != NodeNetwork::Tcp {
+            return Err(ConnectError::Unsupported(
+                "reality-opts over non-tcp network (trojan)",
+            ));
+        }
+        // A1: профиль формовки ClientHello REALITY (единый парсер —
+        // реестр [`aeris_tls::profile_for_fingerprint`], fail-closed).
+        let fingerprint = crate::parse_client_fingerprint(obj)?;
 
         // ech-opts (A7-1): общий парсер (паритет A4.4/A5/A6).
         let ech = crate::ech::parse_ech(obj)?;
@@ -361,6 +422,24 @@ impl TrojanNodeSpec {
         // (гейта `enabled` НЕТ; нормализация версии 0→2; v3 — отложен,
         // fail-closed `Unsupported`).
         let shadow_tls = parse_shadow_tls_opts(obj)?;
+
+        // A1: взаимоисключения securityModes (паритет mihomo
+        // trojan.go:329-344 — ShadowTLS/Restls/JLS/REALITY >1 →
+        // ошибка; restls/jls уже fail-closed выше). ECH+REALITY:
+        // [`aeris_reality::RealityConfig`] ECH-поверхности не имеет —
+        // Aeris отклоняет (СТРОЖЕ mihomo, который передаёт оба в
+        // TLSConfig; рантайм-поведение ECH+Reality в mihomo не
+        // верифицировалось — честная фиксация, D-36). `ss-opts` в
+        // securityModes НЕ входит (trojan.go:346-358 — SSOpts
+        // независим) — РАЗРЕШЁН.
+        if reality.is_some() && shadow_tls.is_some() {
+            return Err(ConnectError::Unsupported(
+                "reality-opts with shadow-tls-opts",
+            ));
+        }
+        if reality.is_some() && ech.is_some() {
+            return Err(ConnectError::Unsupported("reality-opts with ech-opts"));
+        }
 
         // SNI (Trojan cards use `sni`; VMess cards use `servername` — the
         // references keep this split, Aeris mirrors it).
@@ -389,6 +468,8 @@ impl TrojanNodeSpec {
             server: server.to_owned(),
             port,
             server_name,
+            reality,
+            fingerprint,
             udp,
             network,
             ws_opts,
@@ -863,6 +944,100 @@ pub async fn connect_trojan_udp(
 }
 
 // ---------------------------------------------------------------------------
+// REALITY connect paths (A1: Trojan+REALITY композиция, TCP)
+// ---------------------------------------------------------------------------
+
+/// Задиспаться REALITY-туннелем узла (A1): resolve → TCP-соединение
+/// (dual-stack, адрес за адресом) → [`aeris_reality::reality_dial`]
+/// (пумп-задача: хендшейк + копирующая петля рекорд-слоя) → SS-слой
+/// (если `ss-opts` активен) ПОВЕРХ туннеля (паритет mihomo
+/// `streamConnContext`: SS-кадры инкапсулируют trojan-заголовок;
+/// SSOpts независим от securityModes — trojan.go:346-358).
+///
+/// Протокольный отказ на доступном адресе авторитетен (без
+/// cross-family retry) — паритет [`crate::connect_reality`].
+/// `deadline` ограничивает ТОЛЬКО хендшейк REALITY.
+async fn dial_reality_stream(
+    spec: &TrojanNodeSpec,
+    deadline: std::time::Instant,
+) -> Result<TrojanRealityDataStream, ConnectError> {
+    let reality = spec
+        .reality
+        .as_ref()
+        .ok_or(ConnectError::Unsupported("reality-opts"))?;
+    let reality_config = crate::build_reality_config(
+        reality,
+        &spec.server,
+        spec.server_name.as_deref(),
+        spec.fingerprint.as_deref(),
+    );
+    let addrs = crate::resolve_server(&spec.server, spec.port).await?;
+    let mut last_err: Option<ConnectError> = None;
+    for addr in addrs {
+        let tcp = match tokio::net::TcpStream::connect(addr).await {
+            Ok(s) => s,
+            Err(err) => {
+                last_err = Some(ConnectError::Transport(aeris_transport::Error::Io(
+                    aeris_transport::Operation::Connect,
+                    err.kind(),
+                )));
+                continue;
+            }
+        };
+        // Хендшейк-фаза: отказ авторитетен на первом доступном адресе.
+        let tunnel = aeris_reality::reality_dial(tcp, reality_config, deadline)
+            .await
+            .map_err(ConnectError::Reality)?;
+        // A7-2: SS classic слой — над туннелем, ПЕРЕД trojan-заголовком.
+        return Ok(match spec.ss_cipher.clone() {
+            Some(cipher) => TrojanDataStream::Ss(Box::new(cipher.wrap(tunnel))),
+            None => TrojanDataStream::Plain(Box::new(tunnel)),
+        });
+    }
+    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+}
+
+/// Установить Trojan TCP-сессию (команда 1) поверх REALITY-туннеля
+/// (A1: Trojan+REALITY, паритет mihomo `trojan.go` `reality-opts`).
+///
+/// Flow: адрес назначения → resolve → TCP → `reality_dial`
+/// (рекорд-слой REALITY) → [SS-слой] → Trojan-заголовок.
+/// `deadline` ограничивает хендшейк REALITY; сессия владеет
+/// туннелем.
+pub async fn connect_trojan_reality(
+    spec: &TrojanNodeSpec,
+    deadline: std::time::Instant,
+) -> Result<TrojanRealityTcpSession, ConnectError> {
+    let address = trojan_target_address(&spec.target.host)?;
+    let stream = dial_reality_stream(spec, deadline).await?;
+    spec.client()
+        .connect_tcp(stream, &address, spec.target.port)
+        .await
+        .map_err(ConnectError::Trojan)
+}
+
+/// Установить Trojan UDP-ассоциацию (команда 3) поверх
+/// REALITY-туннеля (A1). Датаграммы едут С ПЕР-ПАКЕТНОЙ
+/// адресацией внутри туннеля (семантика команды 3); требуется
+/// флаг `udp` узла (прецедент [`connect_trojan_udp`]).
+pub async fn connect_trojan_reality_udp(
+    spec: &TrojanNodeSpec,
+    deadline: std::time::Instant,
+) -> Result<TrojanRealityUdpSession, ConnectError> {
+    if !spec.udp {
+        return Err(ConnectError::Unsupported(
+            "UDP association requires udp: true",
+        ));
+    }
+    let address = trojan_target_address(&spec.target.host)?;
+    let stream = dial_reality_stream(spec, deadline).await?;
+    spec.client()
+        .connect_udp(stream, &address, spec.target.port)
+        .await
+        .map_err(ConnectError::Trojan)
+}
+
+// ---------------------------------------------------------------------------
 // Tests (config-shape validation; no network required)
 // ---------------------------------------------------------------------------
 
@@ -891,6 +1066,12 @@ mod tests {
         }
         serde_json::Value::Object(map)
     }
+
+    /// Валидный 32-байтный REALITY-ключ (64 hex-нуля — парсер
+    /// [`aeris_reality::RealityConfig::parse_key32`] принимает hex и
+    /// base64url без паддинга).
+    const TEST_REALITY_KEY: &str =
+        "0000000000000000000000000000000000000000000000000000000000000000";
 
     #[test]
     fn minimal_spec_parses() {
@@ -1010,13 +1191,19 @@ mod tests {
 
     #[test]
     fn addon_blocks_rejected_when_enabled() {
-        // reality-opts with content
+        // A1: `reality-opts` БОЛЬШЕ НЕ отклоняется — активный блок
+        // парсится в RealityOpts (проводка — `a1_reality_wiring`);
+        // шейп-ошибки fail-closed там же (здесь — дым: не-32-байтный
+        // ключ → InvalidField, а не «аддон-блок»).
         let err = TrojanNodeSpec::from_proxy_json(
             &trojan_json(json!({ "reality-opts": { "public-key": "x" } })),
             target(),
         )
         .unwrap_err();
-        assert!(matches!(err, ConnectError::Unsupported(_)));
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("proxies[].reality-opts.public-key")
+        ));
         // inert blocks pass: disabled ss-opts, empty ech-opts
         TrojanNodeSpec::from_proxy_json(
             &trojan_json(json!({ "ss-opts": { "enabled": false } })),
@@ -1357,6 +1544,131 @@ mod tests {
         );
     }
 
+    /// A1: Trojan+REALITY проводка (слой разбора спеки; паритет
+    /// mihomo `trojan.go` `reality-opts` + securityModes-гейты).
+    #[test]
+    fn a1_reality_wiring() {
+        // Активный блок + `network: tcp` (дефолт фикстуры) →
+        // композиция; ключи разобраны (единый парсер).
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "reality-opts": { "public-key": TEST_REALITY_KEY, "short-id": "6ba85179f3a2b4c5" }
+            })),
+            target(),
+        )
+        .expect("reality");
+        let reality = spec.reality.expect("reality");
+        assert_eq!(reality.public_key, [0u8; 32]);
+        assert_eq!(
+            reality.short_id,
+            [0x6b, 0xa8, 0x51, 0x79, 0xf3, 0xa2, 0xb4, 0xc5]
+        );
+
+        // `reality-opts` при `network` ≠ tcp → отклонение (дисциплина
+        // VLESS/VMess-гейтов; trojan-сети — только tcp/ws/grpc).
+        for net in ["ws", "grpc"] {
+            let err = TrojanNodeSpec::from_proxy_json(
+                &trojan_json(json!({
+                    "network": net,
+                    "reality-opts": { "public-key": TEST_REALITY_KEY }
+                })),
+                target(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConnectError::Unsupported("reality-opts over non-tcp network (trojan)")
+                ),
+                "network={net} → {err:?}"
+            );
+        }
+
+        // Взаимоисключение securityModes (паритет trojan.go:329-344):
+        // активный shadow-tls + reality → отклонение.
+        let err = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "shadow-tls-opts": { "password": "pw" },
+                "reality-opts": { "public-key": TEST_REALITY_KEY }
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("reality-opts with shadow-tls-opts")
+        ));
+
+        // ECH + REALITY: `RealityConfig` ECH-поверхности не имеет —
+        // Aeris отклоняет (СТРОЖЕ mihomo; честная фиксация D-36).
+        use base64::Engine as _;
+        let config_b64 = base64::engine::general_purpose::STANDARD.encode(ech_fixture());
+        let err = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "ech-opts": { "enable": true, "config": config_b64 },
+                "reality-opts": { "public-key": TEST_REALITY_KEY }
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("reality-opts with ech-opts")
+        ));
+
+        // `ss-opts` РАЗРЕШЁН с reality (паритет mihomo: SSOpts
+        // независим от securityModes, trojan.go:346-358 — SS-кадры
+        // инкапсулируют trojan-заголовок поверх туннеля).
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "reality-opts": { "public-key": TEST_REALITY_KEY },
+                "ss-opts": { "enabled": true, "password": "ss-pw" }
+            })),
+            target(),
+        )
+        .expect("reality + ss-opts");
+        assert!(spec.reality.is_some());
+        assert!(spec.ss_cipher.is_some());
+
+        // Шейп-ошибки блока — fail-closed (единый парсер).
+        assert!(matches!(
+            TrojanNodeSpec::from_proxy_json(
+                &trojan_json(json!({ "reality-opts": { "short-id": "ab" } })),
+                target(),
+            ),
+            Err(ConnectError::MissingField(
+                "proxies[].reality-opts.public-key"
+            ))
+        ));
+
+        // `client-fingerprint`: реестр fail-closed (единый парсер).
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "client-fingerprint": "chrome" })),
+            target(),
+        )
+        .expect("fingerprint");
+        assert_eq!(spec.fingerprint.as_deref(), Some("chrome"));
+        let err = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "client-fingerprint": "no-such-browser" })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("client-fingerprint (unknown name)")
+        ));
+
+        // Debug: ключи редуцированы (СЕКРЕТ — §2).
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "reality-opts": { "public-key": TEST_REALITY_KEY } })),
+            target(),
+        )
+        .expect("ok");
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains(TEST_REALITY_KEY), "{dbg}");
+    }
+
     // --- A7-3: shadow-tls-opts WIRING (D-A7-3; паритет mihomo
     // ShadowTLSOptions.Parse + shadowtls.NewConfig/checkVersion @
     // af0c8cd6 + аддон-ветки trojan.go:111-124) ---
@@ -1505,9 +1817,13 @@ mod tests {
         assert!(spec.ss_cipher.is_some());
 
         // Субсампшн взаимоисключения оркл (ShadowTLS/Restls/JLS/REALITY
-        // >1 → ошибка): остальные три fail-closed на разборе — активный
-        // shadow-tls + любой из них → `Unsupported`.
-        for addon in ["reality-opts", "restls-opts", "jls-opts"] {
+        // >1 → ошибка): restls/jls fail-closed на разборе — активный
+        // shadow-tls + любой из них → `Unsupported`. A1:
+        // `reality-opts` вышел из аддон-цикла (обслуживается) — его
+        // взаимоисключение с shadow-tls проверяется отдельным гейтом
+        // (ниже, в `a1_reality_wiring`); здесь — валидный ключ, чтобы
+        // дойти именно до гейта взаимоисключения.
+        for addon in ["restls-opts", "jls-opts"] {
             let err = TrojanNodeSpec::from_proxy_json(
                 &trojan_json(json!({
                     "shadow-tls-opts": { "password": "pw" },
@@ -1521,6 +1837,21 @@ mod tests {
                 "{addon} → {err:?}"
             );
         }
+        let err = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "shadow-tls-opts": { "password": "pw" },
+                "reality-opts": { "public-key": TEST_REALITY_KEY }
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConnectError::Unsupported("reality-opts with shadow-tls-opts")
+            ),
+            "reality+shadow-tls → {err:?}"
+        );
 
         // Debug: пароль редуцирован (СЕКРЕТ — §2); версия видна.
         let spec = TrojanNodeSpec::from_proxy_json(

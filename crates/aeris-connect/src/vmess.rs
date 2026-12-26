@@ -25,10 +25,15 @@
 //!   across protocols.
 //! * `tls: false` (plaintext) — [`ConnectError::Unsupported`], mirroring the
 //!   VLESS slice precedent (TLS is mandatory on this surface).
-//! * `reality-opts` on a VMess node — [`ConnectError::Unsupported`]: clean
-//!   composition needs an `aeris-reality` API extension (handshake → stream
-//!   adapter handoff for long-lived sessions); scheduled follow-up within P1
-//!   (PARITY §9), never a silent downgrade.
+//! * `reality-opts` на VMess-узле — ОБСЛУЖИВАЕТСЯ (A1): VMess+REALITY
+//!   композиция поверх TCP ([`connect_vmess_reality`] и UDP-семейство;
+//!   пумп-туннель [`aeris_reality::reality_dial`] — owned-дуплекс
+//!   хендл поверх рекорд-слоя). `reality-opts` при `network` ≠ tcp —
+//!   [`ConnectError::Unsupported`] (прецедент VLESS: отклонять, а не
+//!   молчаливо откатывать). VMess+XHTTP+REALITY — P2-очередь
+//!   транспортов (h2-обмен Aeris one-shot ≠ долгоживущий туннель;
+//!   [`aeris_reality::RealityTunnel`] разблокирует P2-срез),
+//!   документированная фиксация D-36.
 //! * VMess over XHTTP — Xray-only combination (Mihomo has no xhttp VMess
 //!   network); P2 transport-parity queue.
 //!
@@ -82,6 +87,28 @@ pub type VmessPacketAddrSession =
 pub type VmessXudpSession = aeris_vmess::VmessXudpSession<VmessStream, aeris_vmess::OsRng>;
 
 // ---------------------------------------------------------------------------
+// REALITY compositions (A1): туннель вместо транспортно-TLS стрима
+// ---------------------------------------------------------------------------
+
+/// Стрим VMess-сессии поверх REALITY-туннеля (A1: VMess+REALITY
+/// композиция; [`aeris_reality::reality_dial`] — owned-дуплекс
+/// хендл поверх рекорд-слоя).
+pub type VmessRealityStream = aeris_reality::RealityTunnel;
+/// TCP-сессия (команда 1) поверх REALITY-туннеля.
+pub type VmessRealityTcpSession =
+    aeris_vmess::VmessTcpSession<VmessRealityStream, aeris_vmess::OsRng>;
+/// UDP-датаграммная сессия (команда 2) поверх REALITY-туннеля.
+pub type VmessRealityUdpSession =
+    aeris_vmess::VmessUdpSession<VmessRealityStream, aeris_vmess::OsRng>;
+/// packet-addr сессия (команда 2 + magic-заголовок назначения)
+/// поверх REALITY-туннеля.
+pub type VmessRealityPacketAddrSession =
+    aeris_vmess::VmessPacketAddrSession<VmessRealityStream, aeris_vmess::OsRng>;
+/// XUDP/Mux сессия (команда 3) поверх REALITY-туннеля.
+pub type VmessRealityXudpSession =
+    aeris_vmess::VmessXudpSession<VmessRealityStream, aeris_vmess::OsRng>;
+
+// ---------------------------------------------------------------------------
 // Node spec
 // ---------------------------------------------------------------------------
 
@@ -101,6 +128,17 @@ pub struct VmessNodeSpec {
     /// TLS SNI / certificate-verification name. `None` defaults to
     /// [`Self::server`].
     pub server_name: Option<String>,
+    /// `reality-opts` (A1): REALITY-композиция VMess+REALITY (TCP) —
+    /// паритет mihomo `vmess.go` `reality-opts` + Xray
+    /// `streamSettings`. Инертен при `None`; при `Some` транспорт
+    /// обязан быть `network: tcp` (гейт разбора) и `tls: true`
+    /// (существующий гейт — mihomo «requires TLS»).
+    pub reality: Option<crate::RealityOpts>,
+    /// `client-fingerprint` (A1): профиль формовки `ClientHello`
+    /// REALITY-хендшейка ([`aeris_reality::RealityConfig`]).
+    /// Инертен вне REALITY-композиции (TLS-конфиг приходит от
+    /// вызывающей стороны — прецедент VMess-среза A).
+    pub fingerprint: Option<String>,
     /// Legacy alter-id (`alterId`; Mihomo camelCase field). `0` selects the
     /// AEAD handshake; `> 0` the legacy CFB handshake (reference: sing-vmess
     /// branches on `alterId > 0`).
@@ -154,9 +192,11 @@ impl VmessNodeSpec {
     ///
     /// Fail-closed on this slice's scope (see the module docs): VMess over
     /// TCP / WebSocket / plain HTTP / GUN / h2 / mKCP with TLS is served; a
-    /// `network` outside that set (quic/…), `tls: false`, `reality-opts`, an
-    /// unknown `cipher`/`packet-encoding` value, a missing `uuid`/`cipher`,
-    /// or a malformed field is rejected rather than silently downgraded.
+    /// `network` outside that set (quic/…), `tls: false`, a `reality-opts`
+    /// over a non-tcp `network`, an unknown `cipher`/`packet-encoding`
+    /// value, a missing `uuid`/`cipher`, or a malformed field is rejected
+    /// rather than silently downgraded. `reality-opts` на `network: tcp` —
+    /// обслуживается A1-композицией ([`connect_vmess_reality`]).
     pub fn from_proxy_json(
         value: &serde_json::Value,
         target: TargetSpec,
@@ -206,16 +246,29 @@ impl VmessNodeSpec {
         };
 
         // TLS: mandatory on this surface (plaintext fails closed, VLESS
-        // precedent). REALITY composition is a scheduled follow-up, not a
-        // silent passthrough.
+        // precedent). REALITY composition (A1) additionally REQUIRES
+        // `tls: true` — mihomo «requires TLS» семантика
+        // (vmess.go securityMode-гейт); этот гейт его уже покрывает.
         match obj.get("tls").and_then(serde_json::Value::as_bool) {
             Some(true) => {}
             Some(false) => return Err(ConnectError::Unsupported("tls (plaintext)")),
             None => return Err(ConnectError::MissingField("proxies[].tls")),
         }
-        if obj.get("reality-opts").is_some() {
-            return Err(ConnectError::Unsupported("reality-opts (vmess)"));
+        // A1: REALITY-композиция VMess+REALITY (паритет mihomo
+        // `vmess.go` `reality-opts` + Xray `streamSettings`).
+        // Единый парсер ([`crate::parse_reality_opts`]); транспорт —
+        // только TCP (прецедент VLESS: ws/http/grpc/h2/mkcp
+        // отклоняются вместо молчаливого отката; VMess+XHTTP —
+        // P2-очередь транспортов, модуль-док).
+        let reality = crate::parse_reality_opts(obj)?;
+        if reality.is_some() && network != NodeNetwork::Tcp {
+            return Err(ConnectError::Unsupported(
+                "reality-opts over non-tcp network (vmess)",
+            ));
         }
+        // A1: профиль формовки ClientHello REALITY (единый парсер —
+        // реестр [`aeris_tls::profile_for_fingerprint`], fail-closed).
+        let fingerprint = crate::parse_client_fingerprint(obj)?;
 
         // Cipher: required (Mihomo passes the raw string to sing-vmess, which
         // rejects unknown values); case-insensitive per the reference
@@ -290,6 +343,8 @@ impl VmessNodeSpec {
             server: server.to_owned(),
             port,
             server_name,
+            reality,
+            fingerprint,
             alter_id,
             security,
             global_padding,
@@ -639,6 +694,150 @@ pub async fn connect_vmess_xudp(
 }
 
 // ---------------------------------------------------------------------------
+// REALITY connect paths (A1: VMess+REALITY композиция, TCP)
+// ---------------------------------------------------------------------------
+
+/// Задиспаться REALITY-туннелем узла (A1): resolve → TCP-соединение
+/// (dual-stack, адрес за адресом) → [`aeris_reality::reality_dial`]
+/// (пумп-задача: хендшейк + копирующая петля рекорд-слоя —
+/// `aeris-reality` модуль `dial`). Протокольный отказ на доступном
+/// адресе авторитетен (без cross-family retry) — паритет
+/// [`crate::connect_reality`].
+///
+/// `deadline` ограничивает ТОЛЬКО хендшейк REALITY (семантика
+/// `reality_exchange`); жизнь туннеля — до дропа хендла вызывающей
+/// стороной.
+async fn dial_reality_stream(
+    spec: &VmessNodeSpec,
+    deadline: std::time::Instant,
+) -> Result<VmessRealityStream, ConnectError> {
+    let reality = spec
+        .reality
+        .as_ref()
+        .ok_or(ConnectError::Unsupported("reality-opts"))?;
+    let reality_config = crate::build_reality_config(
+        reality,
+        &spec.server,
+        spec.server_name.as_deref(),
+        spec.fingerprint.as_deref(),
+    );
+    let addrs = crate::resolve_server(&spec.server, spec.port).await?;
+    let mut last_err: Option<ConnectError> = None;
+    for addr in addrs {
+        let tcp = match tokio::net::TcpStream::connect(addr).await {
+            Ok(s) => s,
+            Err(err) => {
+                last_err = Some(ConnectError::Transport(aeris_transport::Error::Io(
+                    aeris_transport::Operation::Connect,
+                    err.kind(),
+                )));
+                continue;
+            }
+        };
+        // Хендшейк-фаза: отказ авторитетен на первом доступном адресе.
+        return aeris_reality::reality_dial(tcp, reality_config, deadline)
+            .await
+            .map_err(ConnectError::Reality);
+    }
+    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+}
+
+/// Установить VMess TCP-сессию (команда 1) поверх REALITY-туннеля
+/// (A1: VMess+REALITY, паритет mihomo `vmess.go` `reality-opts`).
+///
+/// Flow: адрес назначения → resolve → TCP → `reality_dial`
+/// (рекорд-слой REALITY) → VMess-хендшейк поверх туннеля.
+/// `deadline` ограничивает хендшейк REALITY; сессия владеет
+/// туннелем.
+pub async fn connect_vmess_reality(
+    spec: &VmessNodeSpec,
+    deadline: std::time::Instant,
+) -> Result<VmessRealityTcpSession, ConnectError> {
+    let address = vmess_target_address(&spec.target.host)?;
+    let stream = dial_reality_stream(spec, deadline).await?;
+    let mut rng = aeris_vmess::OsRng;
+    let material =
+        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+    vmess_client(spec)?
+        .connect_tcp(stream, spec.target.port, &address, &material, rng)
+        .await
+        .map_err(ConnectError::Vmess)
+}
+
+/// Установить VMess UDP-сессию (команда 2) поверх REALITY-туннеля
+/// (A1). UDP-ассоциации едут ДАТАГРАММАМИ внутри туннеля (одна
+/// body-чанка на датаграмму — семантика команды 2); требуется
+/// флаг `udp` узла (прецедент [`connect_vmess_udp`]).
+pub async fn connect_vmess_reality_udp(
+    spec: &VmessNodeSpec,
+    deadline: std::time::Instant,
+) -> Result<VmessRealityUdpSession, ConnectError> {
+    if !spec.udp {
+        return Err(ConnectError::Unsupported(
+            "UDP association requires udp: true",
+        ));
+    }
+    let address = vmess_target_address(&spec.target.host)?;
+    let stream = dial_reality_stream(spec, deadline).await?;
+    let mut rng = aeris_vmess::OsRng;
+    let material =
+        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+    vmess_client(spec)?
+        .connect_udp(stream, spec.target.port, &address, &material, rng)
+        .await
+        .map_err(ConnectError::Vmess)
+}
+
+/// Установить VMess packet-addr сессию (команда 2 + magic-заголовок
+/// назначения) поверх REALITY-туннеля (A1). Требуется флаг `udp`
+/// узла (прецедент [`connect_vmess_packet_addr`]).
+pub async fn connect_vmess_reality_packet_addr(
+    spec: &VmessNodeSpec,
+    deadline: std::time::Instant,
+) -> Result<VmessRealityPacketAddrSession, ConnectError> {
+    if !spec.udp {
+        return Err(ConnectError::Unsupported(
+            "packet-addr association requires udp: true",
+        ));
+    }
+    let stream = dial_reality_stream(spec, deadline).await?;
+    let mut rng = aeris_vmess::OsRng;
+    let material =
+        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+    vmess_client(spec)?
+        .connect_packet_addr(stream, &material, rng)
+        .await
+        .map_err(ConnectError::Vmess)
+}
+
+/// Установить VMess XUDP/Mux сессию (команда 3) поверх
+/// REALITY-туннеля (A1). `global_id`: 8 байт из адреса-источника
+/// ассоциации (прецедент [`connect_vmess_xudp`]); требуются флаги
+/// `udp` и `xudp` узла.
+pub async fn connect_vmess_reality_xudp(
+    spec: &VmessNodeSpec,
+    deadline: std::time::Instant,
+    global_id: &[u8; 8],
+) -> Result<VmessRealityXudpSession, ConnectError> {
+    if !spec.udp {
+        return Err(ConnectError::Unsupported(
+            "XUDP association requires udp: true",
+        ));
+    }
+    if !spec.xudp {
+        return Err(ConnectError::Unsupported("XUDP requires xudp: true"));
+    }
+    let stream = dial_reality_stream(spec, deadline).await?;
+    let mut rng = aeris_vmess::OsRng;
+    let material =
+        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+    vmess_client(spec)?
+        .connect_xudp(stream, global_id, &material, rng)
+        .await
+        .map_err(ConnectError::Vmess)
+}
+
+// ---------------------------------------------------------------------------
 // Tests (oracle-derived vectors; no network required)
 // ---------------------------------------------------------------------------
 
@@ -668,6 +867,12 @@ mod tests {
         }
         serde_json::Value::Object(map)
     }
+
+    /// Валидный 32-байтный REALITY-ключ (64 hex-нуля — парсер
+    /// [`aeris_reality::RealityConfig::parse_key32`] принимает hex и
+    /// base64url без паддинга).
+    const TEST_REALITY_KEY: &str =
+        "0000000000000000000000000000000000000000000000000000000000000000";
 
     // -- UUID resolution: gofrs/uuid v5.4.0 ground-truth vectors ------------
     // Generated by the Go oracle (gofrs/uuid v5.4.0 — the exact version the
@@ -1125,12 +1330,17 @@ mod tests {
             VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "tls": false })), target()),
             Err(ConnectError::Unsupported("tls (plaintext)"))
         ));
+        // A1: `reality-opts` БОЛЬШЕ НЕ отклоняется — активный блок
+        // парсится в RealityOpts (композция VMess+REALITY, TCP);
+        // шейп-ошибки fail-closed там же.
         assert!(matches!(
             VmessNodeSpec::from_proxy_json(
                 &vmess_json(json!({ "reality-opts": { "public-key": "x" } })),
                 target(),
             ),
-            Err(ConnectError::Unsupported("reality-opts (vmess)"))
+            Err(ConnectError::InvalidField(
+                "proxies[].reality-opts.public-key"
+            ))
         ));
         // Unknown cipher.
         assert!(matches!(
@@ -1151,6 +1361,125 @@ mod tests {
             VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "udp": "yes" })), target()),
             Err(ConnectError::InvalidField("proxies[].udp"))
         ));
+    }
+
+    /// A1: VMess+REALITY проводка (слой разбора спеки; композция
+    /// VMess+REALITY TCP, паритет mihomo `vmess.go` `reality-opts`).
+    #[test]
+    fn a1_reality_wiring() {
+        // Активный блок + `network: tcp` (дефолт фикстуры) →
+        // композиция; ключи разобраны.
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "reality-opts": { "public-key": TEST_REALITY_KEY, "short-id": "6ba85179f3a2b4c5" }
+            })),
+            target(),
+        )
+        .expect("reality");
+        let reality = spec.reality.expect("reality");
+        assert_eq!(reality.public_key, [0u8; 32]);
+        assert_eq!(
+            reality.short_id,
+            [0x6b, 0xa8, 0x51, 0x79, 0xf3, 0xa2, 0xb4, 0xc5]
+        );
+        // short-id отсутствует → дефолт 8×0 (единый парсер).
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "reality-opts": { "public-key": TEST_REALITY_KEY } })),
+            target(),
+        )
+        .expect("reality no short-id");
+        assert_eq!(spec.reality.expect("reality").short_id, [0u8; 8]);
+
+        // `reality-opts` при `network` ≠ tcp → отклонение (дисциплина
+        // VLESS-гейта ws/http/grpc/h2: отклонять, а не молчаливо
+        // откатывать; VMess+XHTTP — P2-очередь транспортов).
+        for net in ["ws", "http", "grpc", "h2", "mkcp"] {
+            let err = VmessNodeSpec::from_proxy_json(
+                &vmess_json(json!({
+                    "network": net,
+                    "reality-opts": { "public-key": TEST_REALITY_KEY }
+                })),
+                target(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConnectError::Unsupported("reality-opts over non-tcp network (vmess)")
+                ),
+                "network={net} → {err:?}"
+            );
+        }
+
+        // `tls: false` + reality → существующий гейт plaintext
+        // срабатывает ПЕРЕД reality-парсингом (mihomo «requires
+        // TLS» покрыт гейтом `tls`).
+        let mut no_tls = vmess_json(json!({ "reality-opts": { "public-key": TEST_REALITY_KEY } }));
+        no_tls
+            .as_object_mut()
+            .expect("obj")
+            .insert("tls".into(), json!(false));
+        let err = VmessNodeSpec::from_proxy_json(&no_tls, target()).unwrap_err();
+        assert!(matches!(err, ConnectError::Unsupported("tls (plaintext)")));
+
+        // Шейп-ошибки блока — fail-closed (единый парсер).
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(
+                &vmess_json(json!({ "reality-opts": { "short-id": "ab" } })),
+                target(),
+            ),
+            Err(ConnectError::MissingField(
+                "proxies[].reality-opts.public-key"
+            ))
+        ));
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(
+                &vmess_json(json!({ "reality-opts": { "public-key": "x" } })),
+                target(),
+            ),
+            Err(ConnectError::InvalidField(
+                "proxies[].reality-opts.public-key"
+            ))
+        ));
+        // Явный null — запрос фичи неверной формы (VLESS-прецедент).
+        assert!(matches!(
+            VmessNodeSpec::from_proxy_json(&vmess_json(json!({ "reality-opts": null })), target(),),
+            Err(ConnectError::InvalidField("proxies[].reality-opts"))
+        ));
+
+        // `client-fingerprint`: реестр fail-closed (единый парсер);
+        // инертен вне REALITY-композиции.
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "client-fingerprint": "chrome" })),
+            target(),
+        )
+        .expect("fingerprint");
+        assert_eq!(spec.fingerprint.as_deref(), Some("chrome"));
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "client-fingerprint": "none" })),
+            target(),
+        )
+        .expect("none");
+        assert!(spec.fingerprint.is_none());
+        let err = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "client-fingerprint": "no-such-browser" })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("client-fingerprint (unknown name)")
+        ));
+
+        // Debug: ключи редуцированы (СЕКРЕТ — §2).
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "reality-opts": { "public-key": TEST_REALITY_KEY } })),
+            target(),
+        )
+        .expect("ok");
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains(TEST_REALITY_KEY), "{dbg}");
     }
 
     #[test]

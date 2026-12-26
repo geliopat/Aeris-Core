@@ -1,9 +1,10 @@
 # Builds the Xray-core binary from the pinned baseline (upstream/sources.json)
 # and runs the interop tests against a real server (VLESS-over-TLS,
 # VLESS-over-XHTTP h1 packet-up, VLESS-over-XHTTP/3, VLESS UDP, VLESS-over-
-# XHTTP stream-up/stream-one, VMess-over-TLS TCP/UDP, GUN/grpc). The reference
-# is used as a black-box server only; nothing is ported into Aeris (clean
-# room).
+# XHTTP stream-up/stream-one, VMess-over-TLS TCP/UDP, GUN/grpc, A1 REALITY/
+# TLS protocol compositions: VMess+REALITY, Trojan+REALITY, SS2022+REALITY,
+# SS2022+TLS). The reference is used as a black-box server only; nothing is
+# ported into Aeris (clean room).
 #
 # Usage:
 #   pwsh tools/run-xray-interop.ps1 [-XraySrc <dir>] [-SkipBuild]
@@ -221,6 +222,37 @@ Write-Host "`n=== aeris-connect GUN (grpc) interop ===" -ForegroundColor Cyan
 cargo test -p aeris-connect --test grpc_interop -- --test-threads=1 --nocapture
 $grpcExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0 -or $wsHttpExit -ne 0 -or $grpcExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit wsHttp=$wsHttpExit grpc=$grpcExit"
+# 4s. A1 REALITY/TLS compositions (парити-программа, матрица композиций
+#     против реального Xray): VMess+REALITY, Trojan+REALITY, SS2022+REALITY,
+#     SS2022+TLS — dialer-level обёртки поверх протокольных хендшейков.
+#     REALITY на стороне Xray — обёртка ТРАНСПОРТНОГО уровня
+#     (transport/internet/raw/hub.go:112 `reality.Server`): протокол
+#     инбаунда не важен. mihomo `ShadowSocksOption` reality/tls-полей не
+#     имеет — SS2022-композиции задокументированное расширение сверх
+#     mihomo-поверхности (основание — Xray-эталон, AGENTS §2). Покрытие:
+#     VMess/Trojan — TCP-эхо + UDP-ассоциация (команды 2/3); SS2022+
+#     REALITY — ×3 метода + неверный PSK; SS2022+TLS — ×3 метода.
+#     SIP022-датаграммы SS2022 не ездят поверх TLS/REALITY-стрима
+#     (решение среза); XUDP-фреймы VMess — серверной поддержки нет
+#     в инбаунде Xray v26 (прецедент vmess_interop.rs).
+Write-Host "`n=== aeris-connect VMess+REALITY composition interop ===" -ForegroundColor Cyan
+# --test-threads=1: каждый тест поднимает Xray-процесс; параллельный старт
+# гоняет free_port/конфиг-запись (транзиентный bind-коллижн на Windows).
+cargo test -p aeris-connect --test reality_compose_interop vmess_reality_interop -- --test-threads=1 --nocapture
+$composeVmessExit = $LASTEXITCODE
+
+Write-Host "`n=== aeris-connect Trojan+REALITY composition interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test reality_compose_interop trojan_reality_interop -- --test-threads=1 --nocapture
+$composeTrojanExit = $LASTEXITCODE
+
+Write-Host "`n=== aeris-connect SS2022+REALITY composition interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test reality_compose_interop ss2022_reality_interop -- --test-threads=1 --nocapture
+$composeSs2022RealityExit = $LASTEXITCODE
+
+Write-Host "`n=== aeris-connect SS2022+TLS composition interop ===" -ForegroundColor Cyan
+cargo test -p aeris-connect --test reality_compose_interop ss2022_tls_interop -- --test-threads=1 --nocapture
+$composeSs2022TlsExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0 -or $wsHttpExit -ne 0 -or $grpcExit -ne 0 -or $composeVmessExit -ne 0 -or $composeTrojanExit -ne 0 -or $composeSs2022RealityExit -ne 0 -or $composeSs2022TlsExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit wsHttp=$wsHttpExit grpc=$grpcExit composeVmess=$composeVmessExit composeTrojan=$composeTrojanExit composeSs2022Reality=$composeSs2022RealityExit composeSs2022Tls=$composeSs2022TlsExit"
 exit $exit

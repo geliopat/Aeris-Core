@@ -22,9 +22,10 @@ torajs-tls = { version = "=0.1.0", features = ["ed25519"] }
 torajs-crypto = "=0.1.0"
 
 # Async transport drive for the REALITY client data path (interop + connect
-# slice). Same pinned version and feature subset as aeris-connect; runtime
-# I/O only, no crypto (D-30 invariant preserved).
-tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "time"] }
+# slice). Same pinned version as aeris-connect; runtime I/O only, no crypto
+# (D-30 invariant preserved). `rt` + `sync`: the A1 pump tunnel spawns the
+# handshake/copy task and bridges it to the caller through bounded queues.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "time", "rt", "sync"] }
 
 # Browser fingerprint registry (phase B): per-profile ALPN for the sealed
 # ClientHello. aeris-tls has no dependency on this crate (no cycle); the

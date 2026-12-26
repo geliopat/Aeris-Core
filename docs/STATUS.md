@@ -3376,3 +3376,58 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   по сигналу владельца) → финальный отчёт — очередь
   парити-программы без пауз.
 
+---
+
+### A1 — REALITY-композиции VMess/Trojan/SS2022 + SS2022-TLS: парити-срез закрыт (26.12)
+
+- **Реализовано:** ядро — `aeris-reality::dial` (pump-паттерн:
+  `reality_dial(tcp, config, deadline) -> RealityTunnel`;
+  пумп-задача владеет TcpStream+Connection; дедлайн только
+  хендшейк; мост: запись `DuplexStream` 64KiB + чтение bounded mpsc
+  32×16KiB — честный backpressure, EOF пира = 0); `reality_exchange`
+  `+ Send`. `aeris-connect`: хелперы парсинга `reality-opts`
+  (VMess/Trojan/SS2022-спеки; SNI-поля: trojan → `sni`, vmess/ss →
+  `servername` — зеркалирование адаптеров mihomo), connect-функции
+  `connect_vmess_reality` (TCP/UDP/packet-addr/XUDP-формы),
+  `connect_trojan_reality`(+`_udp`), `connect_shadowsocks2022_reality`,
+  `connect_shadowsocks2022_tls`; `TrojanDataStream<S>` генеричен
+  (дефолт `S = TrojanStream`); legacy-SS отвергает `reality-opts`
+  (fail-closed). `aeris-config`: гейт `reality-opts` для kind
+  `"ss"` (расширение сверх mihomo-поверхности по Xray-эталону —
+  `proxy/shadowsocks/client.go:70` dialer-обёртка; контрадикция
+  `tls:false` — отклоняется). REALITY — транспортно-уровневая
+  обёртка (`transport/internet/raw/hub.go:112`) → матрица
+  VMess/Trojan/SS+REALITY достижима против реального Xray.
+- **Проверено (гейты, exit 0, всегда `--locked`):**
+  `cargo test -p aeris-reality` — 38 юнит (34 dial + 4 существующих);
+  `cargo test -p aeris-connect` — 193 юнит; `cargo test -p
+  aeris-config` — PASS. **Интероп 4/4 PASS против реального Xray
+  26.12.22 (`cb0b20e`)** (`reality_compose_interop.rs`):
+  VMess+REALITY (TCP-эхо + UDP-ассоциация), Trojan+REALITY
+  (TCP-эхо + UDP 17/4096), SS2022+REALITY (×3 метода + 40KB
+  payload + неверный PSK ×3), SS2022+TLS (×3 метода); SEQ-прогоны
+  стабильны. Оркестратор `tools/run-xray-interop.ps1` — 22 запуска
+  (секция 4s). `cargo fmt --all -- --check`, `cargo clippy
+  --workspace --all-targets -D warnings`, `cargo check --workspace
+  --all-targets`, `cargo deny check` (advisories/bans/licenses/
+  sources ok), `tools/check_docs.py`, юнит-тесты инструментов 14/14
+  — зелёные.
+- **Находки среды/харнесса (не кода продукта):** диск C: заполнялся
+  до 0 байт кэш-артефактами `target/` (2206 устаревших build-каталогов
+  aeris-connect — 77 GB; incremental — 28.8 GB; освобожено ≈107 GB;
+  ошибки линковки в фоновом прогоне — их следствие); харнесс-баг
+  CASES-лупа: `XrayServer::drop` сносил общий `dir` → каталог и
+  сертификаты переведены на итерацию; `AERIS_XRAY_BIN` — только
+  абсолютный путь (CWD тест-процесса = каталог крейта).
+- **Не проверено и почему (D-36):** VMess+XHTTP+REALITY — P2
+  очередь транспортов (one-shot h2 ≠ туннель; ядро разблокировано);
+  UDP-композиции SS2022 — вне скоупа (SIP022-датаграммы не ездят
+  поверх TLS/REALITY-стрима); ECH+REALITY (Trojan) — fail-closed,
+  рантайм mihomo не верифицирован; `reality`+`mkcp` — fail-closed;
+  браузерный/прод-стенд раунд A1-нод — нет A1-нод в подписке
+  (покрытие: юниты + интероп против реального Xray + оркестратор
+  22 запуска). «failed to read client hello» в серверных логах —
+  шум зонда `wait_ready`, не ошибка.
+- **Следующий шаг:** A3/A9/A10/A8 → d4c (только по сигналу
+  владельца) → финальный отчёт — очередь парити-программы без пауз.
+

@@ -51,23 +51,28 @@ pub use wireguard::{WireGuardConnectError, WireGuardNodeSpec};
 /// VMess node dispatch slice (PROTO-02, stage 6, P1 slice A).
 pub mod vmess;
 pub use vmess::{
-    VmessNodeSpec, VmessPacketAddrSession, VmessStream, VmessTcpSession, VmessTlsStream,
-    VmessUdpSession, VmessXudpSession, connect_vmess, connect_vmess_packet_addr, connect_vmess_udp,
-    connect_vmess_xudp,
+    VmessNodeSpec, VmessPacketAddrSession, VmessRealityPacketAddrSession, VmessRealityStream,
+    VmessRealityTcpSession, VmessRealityUdpSession, VmessRealityXudpSession, VmessStream,
+    VmessTcpSession, VmessTlsStream, VmessUdpSession, VmessXudpSession, connect_vmess,
+    connect_vmess_packet_addr, connect_vmess_reality, connect_vmess_reality_packet_addr,
+    connect_vmess_reality_udp, connect_vmess_reality_xudp, connect_vmess_udp, connect_vmess_xudp,
 };
 
 /// Trojan node dispatch slice (PROTO-02, P1 slice B).
 pub mod trojan;
 pub use trojan::{
-    TrojanDataStream, TrojanNodeSpec, TrojanStream, TrojanTcpSession, TrojanTlsStream,
-    TrojanUdpSession, connect_trojan, connect_trojan_udp, trojan_client_tls,
+    TrojanDataStream, TrojanNodeSpec, TrojanRealityDataStream, TrojanRealityTcpSession,
+    TrojanRealityUdpSession, TrojanStream, TrojanTcpSession, TrojanTlsStream, TrojanUdpSession,
+    connect_trojan, connect_trojan_reality, connect_trojan_reality_udp, connect_trojan_udp,
+    trojan_client_tls,
 };
 
 /// Shadowsocks 2022 node dispatch slice (PROTO-02, P1 slice C).
 pub mod shadowsocks2022;
 pub use shadowsocks2022::{
-    Shadowsocks2022NodeSpec, Shadowsocks2022TcpSession, Shadowsocks2022UdpConnection,
-    connect_shadowsocks2022, connect_shadowsocks2022_udp,
+    Shadowsocks2022NodeSpec, Shadowsocks2022RealityTcpSession, Shadowsocks2022TcpSession,
+    Shadowsocks2022TlsSession, Shadowsocks2022UdpConnection, connect_shadowsocks2022,
+    connect_shadowsocks2022_reality, connect_shadowsocks2022_tls, connect_shadowsocks2022_udp,
 };
 
 /// Shadowsocks классический — диспетчерский срез (парити-программа A2):
@@ -129,12 +134,121 @@ pub struct TargetSpec {
 /// REALITY credentials for one node (PROTO-01, stage 5). Parsed from the
 /// `reality-opts` block; both fields are secret material — never logged, never
 /// surfaced in diagnostics (only field paths).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RealityOpts {
     /// X25519 static public key of the REALITY server (32 bytes).
     pub public_key: [u8; 32],
     /// Short ID the server expects in the sealed session plaintext.
     pub short_id: [u8; 8],
+}
+
+impl std::fmt::Debug for RealityOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: оба поля — материал по контракту этого типа
+        // (никогда не логировать; AGENTS §2). A1: редуцированный
+        // Debug действует для всех спеков-носителей (VLESS/VMess/
+        // Trojan/SS2022) — производные Debug больше не печатают
+        // байты.
+        f.debug_struct("RealityOpts")
+            .field("public_key", &"<redacted>")
+            .field("short_id", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Parse the `reality-opts` block — единый источник для всех
+/// протокольных срезов (A1: извлечён из VLESS-прецедента, поведение
+/// идентично).
+///
+/// Absent block → `None` (REALITY не запрошен). Присутствие блока —
+/// запрос фичи: fail-closed на шейп-ошибках (защита в глубину;
+/// `aeris-config` уже проверил блок структурно): блок — объект,
+/// `public-key` — обязательная строка (32 байта; парсер кодека
+/// [`aeris_reality::RealityConfig`] решает формат), `short-id` —
+/// опционален (дефолт 8×0).
+///
+/// # Errors
+/// [`ConnectError::InvalidField`] / [`ConnectError::MissingField`] —
+/// шейп/тип полей блока (путь в ошибке).
+pub(crate) fn parse_reality_opts(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<RealityOpts>, ConnectError> {
+    if !obj.contains_key("reality-opts") {
+        return Ok(None);
+    }
+    // Присутствие блока (включая явный null) — запрос фичи: шейп
+    // перепроверяется здесь (VLESS-прецедент: null не проходит как
+    // объект → InvalidField; aeris-config null пропускает, гейт
+    // connect-слоя — защита в глубину).
+    let opts = obj
+        .get("reality-opts")
+        .and_then(serde_json::Value::as_object)
+        .ok_or(ConnectError::InvalidField("proxies[].reality-opts"))?;
+    let public_key = opts
+        .get("public-key")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ConnectError::MissingField(
+            "proxies[].reality-opts.public-key",
+        ))?;
+    let public_key = aeris_reality::RealityConfig::parse_key32(public_key)
+        .map_err(|_| ConnectError::InvalidField("proxies[].reality-opts.public-key"))?;
+    let short_id = match opts.get("short-id").and_then(serde_json::Value::as_str) {
+        Some(raw) => aeris_reality::RealityConfig::parse_short_id(raw)
+            .map_err(|_| ConnectError::InvalidField("proxies[].reality-opts.short-id"))?,
+        None => [0u8; 8],
+    };
+    Ok(Some(RealityOpts {
+        public_key,
+        short_id,
+    }))
+}
+
+/// `client-fingerprint` — единый парсер (A1: извлечён из
+/// VLESS-прецедента): fail-closed на именах вне реестра
+/// [`aeris_tls::profile_for_fingerprint`] (референсы предупреждают и
+/// берут дефолт; Aeris отклоняет, а не тихо понижает).
+/// Отсутствующее/пустое/`"none"` → `None`.
+///
+/// # Errors
+/// [`ConnectError::Unsupported`] — имя вне реестра.
+pub(crate) fn parse_client_fingerprint(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<String>, ConnectError> {
+    match obj
+        .get("client-fingerprint")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(name) if !name.is_empty() && name != "none" => {
+            if aeris_tls::profile_for_fingerprint(name).is_none() {
+                return Err(ConnectError::Unsupported(
+                    "client-fingerprint (unknown name)",
+                ));
+            }
+            Ok(Some(name.to_owned()))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Единая конструкция [`aeris_reality::RealityConfig`] из полей узла
+/// (A1: извлечена из `connect_reality` / `connect_xhttp_reality`):
+/// SNI = `servername` ?? хост узла; `fingerprint` — профиль
+/// формовки `ClientHello`; `max_time_diff_secs` 60; набор шифров —
+/// продакшн-дефолт (переговоры на стороне сервера).
+pub(crate) fn build_reality_config(
+    reality: &RealityOpts,
+    server: &str,
+    server_name: Option<&str>,
+    fingerprint: Option<&str>,
+) -> aeris_reality::RealityConfig {
+    aeris_reality::RealityConfig {
+        public_key: reality.public_key,
+        short_id: reality.short_id,
+        server_name: server_name.unwrap_or(server).to_owned(),
+        fingerprint: fingerprint.map(str::to_owned),
+        max_time_diff_secs: 60,
+        cipher_suite: None, // production default: server negotiates
+    }
 }
 
 /// Node transport network (the `proxies[].network` field). Fail-closed:
@@ -719,7 +833,6 @@ impl NodeSpec {
             .and_then(serde_json::Value::as_u64)
             .and_then(|p| u16::try_from(p).ok())
             .ok_or(ConnectError::InvalidField("proxies[].port"))?;
-        let mut reality: Option<RealityOpts> = None;
 
         // Network: `tcp` (default), `xhttp`, `ws`, `http`, `grpc`, `h2` и
         // `mkcp`/`kcp` разбираются; mKCP — носитель **только vmess**
@@ -761,32 +874,11 @@ impl NodeSpec {
             }
             vision = true;
         }
-        if obj.get("reality-opts").is_some() {
-            // REALITY is supported on this slice: parse the credentials.
-            // Fail-closed on shape errors (defence in depth; aeris-config
-            // already validated the block structurally).
-            let opts = obj
-                .get("reality-opts")
-                .and_then(serde_json::Value::as_object)
-                .ok_or(ConnectError::InvalidField("proxies[].reality-opts"))?;
-            let public_key = opts
-                .get("public-key")
-                .and_then(serde_json::Value::as_str)
-                .ok_or(ConnectError::MissingField(
-                    "proxies[].reality-opts.public-key",
-                ))?;
-            let public_key = aeris_reality::RealityConfig::parse_key32(public_key)
-                .map_err(|_| ConnectError::InvalidField("proxies[].reality-opts.public-key"))?;
-            let short_id = match opts.get("short-id").and_then(serde_json::Value::as_str) {
-                Some(raw) => aeris_reality::RealityConfig::parse_short_id(raw)
-                    .map_err(|_| ConnectError::InvalidField("proxies[].reality-opts.short-id"))?,
-                None => [0u8; 8],
-            };
-            reality = Some(RealityOpts {
-                public_key,
-                short_id,
-            });
-        }
+        // A1: единый парсер `reality-opts` (VLESS-прецедент извлечён в
+        // [`parse_reality_opts`] — поведение идентично: присутствие
+        // блока (включая явный null) — запрос фичи, шейп
+        // перепроверяется fail-closed).
+        let reality = parse_reality_opts(obj)?;
         // REALITY + ws/http/grpc/h2: mihomo тихо игнорирует reality в WS-/
         // HTTP-ветке (не передаёт `Reality` в TLS-конфиг этой ветки);
         // GUN-/h2-ветки передают его, но рантайм-путь REALITY в Aeris
@@ -815,24 +907,10 @@ impl NodeSpec {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
 
-        // `client-fingerprint`: fail-closed on names outside the reference
-        // registry (the references warn-and-default; Aeris rejects rather
-        // than silently downgrade). The field is carried for the connect
-        // layer's profile lookup (aeris_tls::fingerprints).
-        let fingerprint = match obj
-            .get("client-fingerprint")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some(name) if !name.is_empty() && name != "none" => {
-                if aeris_tls::profile_for_fingerprint(name).is_none() {
-                    return Err(ConnectError::Unsupported(
-                        "client-fingerprint (unknown name)",
-                    ));
-                }
-                Some(name.to_owned())
-            }
-            _ => None,
-        };
+        // `client-fingerprint`: A1 — единый парсер
+        // ([`parse_client_fingerprint`], извлечён из этого места —
+        // поведение идентично).
+        let fingerprint = parse_client_fingerprint(obj)?;
 
         // Transport option blocks (P2 срез H + I + J + K): разбираются
         // fail-closed независимо от `network` — при несоответствующем
@@ -2376,18 +2454,14 @@ pub async fn connect_reality(
     // request header is never echoed back.
     let needed = 2 + uplink_payload.len();
 
-    let reality_config = aeris_reality::RealityConfig {
-        public_key: reality.public_key,
-        short_id: reality.short_id,
-        server_name: spec
-            .server_name
-            .clone()
-            .unwrap_or_else(|| spec.server.clone()),
-        // Phase B: per-profile ALPN resolved from the card inside handshake.
-        fingerprint: spec.fingerprint.clone(),
-        max_time_diff_secs: 60,
-        cipher_suite: None, // production default: server negotiates
-    };
+    // A1: единая конструкция ([`build_reality_config`] — извлечена из
+    // этого места, поведение идентично).
+    let reality_config = build_reality_config(
+        reality,
+        &spec.server,
+        spec.server_name.as_deref(),
+        spec.fingerprint.as_deref(),
+    );
 
     let addrs = resolve_server(&spec.server, spec.port).await?;
     let mut last_err: Option<ConnectError> = None;
@@ -2546,17 +2620,14 @@ pub async fn connect_xhttp_reality(
     let request = build_h2_request(&prepared, &target).map_err(ConnectError::XHttp)?;
     let body = Bytes::from(payload);
 
-    let reality_config = aeris_reality::RealityConfig {
-        public_key: reality.public_key,
-        short_id: reality.short_id,
-        server_name: spec
-            .server_name
-            .clone()
-            .unwrap_or_else(|| spec.server.clone()),
-        fingerprint: spec.fingerprint.clone(),
-        max_time_diff_secs: 60,
-        cipher_suite: None, // production default: server negotiates
-    };
+    // A1: единая конструкция ([`build_reality_config`] — поведение
+    // идентично извлечённому инлайн-виду).
+    let reality_config = build_reality_config(
+        reality,
+        &spec.server,
+        spec.server_name.as_deref(),
+        spec.fingerprint.as_deref(),
+    );
 
     // Phase B: per-browser profile drives the h2 SETTINGS set of the inline
     // exchange (Firefox capture 23.12; Chromium otherwise).
@@ -2760,17 +2831,14 @@ async fn connect_xhttp_reality_split(
         .generate(&mut rng)
         .map_err(ConnectError::XHttp)?;
 
-    let reality_config = aeris_reality::RealityConfig {
-        public_key: reality.public_key,
-        short_id: reality.short_id,
-        server_name: spec
-            .server_name
-            .clone()
-            .unwrap_or_else(|| spec.server.clone()),
-        fingerprint: spec.fingerprint.clone(),
-        max_time_diff_secs: 60,
-        cipher_suite: None,
-    };
+    // A1: единая конструкция ([`build_reality_config`] — поведение
+    // идентично извлечённому инлайн-виду).
+    let reality_config = build_reality_config(
+        reality,
+        &spec.server,
+        spec.server_name.as_deref(),
+        spec.fingerprint.as_deref(),
+    );
 
     // Phase B: per-browser profile drives the h2 SETTINGS set of both inline
     // exchanges (Firefox capture 23.12; Chromium otherwise).

@@ -286,11 +286,18 @@ where
     // invariant and would force the future to outlive `conn`'s entire
     // scope. `'d` is an independent borrow region: the future is dropped
     // at the end of the await expression, before `conn` drops.
+    //
+    // `+ Send`: the box crosses await points inside this function, so a
+    // non-Send exchange would make the whole future non-Send and
+    // un-spawnable. The A1 pump tunnel ([`crate::dial::reality_dial`])
+    // runs the exchange on a `tokio::spawn`ed task, which requires
+    // `Send + 'static`; every in-repo caller's closure future is Send
+    // (byte vectors, `Bytes`, hyper requests, borrowed record streams).
     F: for<'a, 'b, 'd> FnOnce(
         &'d mut Connection<'a, 'b, RealityVerifier>,
         &'d mut TcpStream,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, Error>> + 'd>,
+        Box<dyn std::future::Future<Output = Result<T, Error>> + Send + 'd>,
     >,
 {
     // 1. Sealed ClientHello (crypto + record framing, single source).
