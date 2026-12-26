@@ -57,3 +57,7 @@ serde_json = "=1.0.157"
 aeris-wireguard = { version = "=0.1.0", path = "../aeris-wireguard" }
 boringtun = "0.7.1"
 base64 = "=0.23.1"
+# A8.3: the WG tunnel bridge live gates (tests/tun_wg_live_gates.rs)
+# drive the bridge over a REAL Wintun adapter through the FFI boundary
+# (the workspace pin aeris-tun already carries in prod; dev-only here).
+aeris-wintun = { version = "=0.1.0", path = "../aeris-wintun" }

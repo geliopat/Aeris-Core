@@ -92,6 +92,7 @@ dependencies = [
  "aeris-transport",
  "aeris-tun",
  "aeris-vless",
+ "aeris-wintun",
  "aeris-wireguard",
  "aeris-xhttp",
  "base64 0.23.1",
@@ -367,6 +368,7 @@ dependencies = [
 name = "aeris-tun"
 version = "0.1.0"
 dependencies = [
+ "aeris-iphlpapi",
  "aeris-rips",
  "aeris-wfp",
  "aeris-wintun",

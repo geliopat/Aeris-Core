@@ -51,3 +51,9 @@ aeris-wintun = { version = "=0.1.0", path = "../aeris-wintun" }
 # keeps the single target dependency above.
 [target.'cfg(windows)'.dev-dependencies]
 aeris-wintun = { version = "=0.1.0", path = "../aeris-wintun" }
+# A8.3: the kill-switch device live gate resolves the REAL interface
+# index of a started Wintun adapter through the enumeration boundary
+# (tests/killswitch_device_live_gates.rs). Workspace path pin —
+# acyclic (aeris-iphlpapi depends only on thiserror/windows-sys), NO
+# new graph node.
+aeris-iphlpapi = { version = "=0.1.0", path = "../aeris-iphlpapi" }

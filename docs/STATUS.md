@@ -3701,3 +3701,53 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   коммит `5b6da92`, Core CI success (run 51930129925),dependency
   policy success (51930129932) — подробности в журнале парити.
 
+## 26.12 2026 — A8.3: WFP-уровень + живые гейты (элевация доступна)
+
+- **Контекст:** все L-гейты (WFP/Wintun) были закоммичены с env-скипом
+  ещё на C.5d/C.7b — на dev-хосте не было прав администратора и
+  Wintun-адаптеров. С 26.12 элевация доступна; A8.3 закрыла живые
+  прогоны и достроила WG-срез WFP-уровня.
+- **Прогон существующих L-гейтов (все PASS):**
+  `aeris-wfp wfp_live_gates` 4/4 (админ: dynamic-сессия, roundtrip
+  плана, transaction-guard, AppId из собственного исполняемого);
+  `aeris-tun wfp_plan_gates` 2/2 (strict-план: подслой + 10 фильтров,
+  commit, teardown по ключам; off-режим: только подслой);
+  `aeris-wintun wintun_live_gates` 3/3 (официальный wintun 0.14.1,
+  подпись Valid/WireGuard LLC: версия драйвера, полный жизненный цикл
+  адаптера на реальном драйвере, логгер);
+  `aeris-tun wintun_device_live_gates` 2/2 (реальный WintunTunDevice:
+  start → кадры → close, валидация до драйвера).
+- **Новые гейты (WG-срез):**
+  - `aeris-tun/tests/killswitch_device_live_gates.rs` — WFP-уровень,
+    привязка к реальному адаптеру: старт реального WintunTunDevice
+    (MTU 1420 — якорь WG-профиля) → подлинный индекс интерфейса через
+    `aeris-iphlpapi` (реальный индекс OS, не синтетика) → strict
+    Kill Switch план на реальном индексе (ассерт: оба tunnel-permit
+    v4/v6 несут именно его) → применение через движок + teardown по
+    ключам → close адаптера.
+  - `aeris-core/tests/tun_wg_live_gates.rs` — мост `WgTunnel` на
+    РЕАЛЬНОМ устройстве: полный дата-патч (инициация → ответ →
+    established → staged-флеш → эхо, записанное в реальный драйвер-
+    ринг); oversize-граница — вердикт FrameTooLarge выносит настоящий
+    Wintun-бэкенд (MTU 300, RX 500B → счётчик дивергенции 3, фаза
+    жива). TX-инъекция через сессионный аксессор (реальный RX-ринг
+    OS-дрейвится — задокументировано в шапке гейта).
+- **Гейты (локально, все зелёные):** `cargo fmt --all -- --check`
+  exit 0; `cargo clippy --workspace --all-targets --locked -D warnings`
+  чисто; `cargo test --workspace --locked` (с включёнными live-env —
+  все L-гейты исполнены, не проскипаны) — всё зелёное (0 failed);
+  релиз-сборка `--target x86_64-pc-windows-msvc` exit 0;
+  `tools/check_docs.py` exit 0. `Cargo.lock` — два ребра dev-deps
+  (aeris-iphlpapi в aeris-tun, aeris-wintun в aeris-core; оба узла в
+  графе), ноль новых пакетов.
+- **Не проверено и почему (D-36):** WFP-фильтры живого плана не
+  проверялись периметрально (реальный трафик через WFP-лестницу —
+  это d4c/ELEVATED-срез, не начинать без сигнала владельца);
+  WFP-план на `persistent`-режиме живьём — только off/strict (для
+  persistent нужен перезапуск-переприменение рантайма — P3-E
+  композиционный корень).
+- **Следующий шаг:** A8.4 (CLI-поверхность) → A8.5 (паритет
+  amneziawg-tools) → A8.6 (доки/гейты/прод-реинтероп fl/nt + пин-фикт
+  PARITY `ea49d58`→`1015ffbe`) → d4c (только по сигналу владельца) →
+  финальный отчёт.
+
