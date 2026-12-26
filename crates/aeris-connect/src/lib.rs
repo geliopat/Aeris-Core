@@ -96,8 +96,8 @@ pub use tuic::{TuicNodeSpec, TuicTcpTunnel, connect_tuic, connect_tuic_tcp, tuic
 /// AnyTLS node dispatch slice (PROTO-02, P1 slice F remainder).
 pub mod anytls;
 pub use anytls::{
-    AnytlsNodeSpec, AnytlsTcpTunnel, AnytlsUdpTunnel, connect_anytls, connect_anytls_tcp,
-    connect_anytls_udp,
+    AnytlsNodeSpec, AnytlsTcpTunnel, AnytlsUdpTunnel, anytls_client_tls, connect_anytls,
+    connect_anytls_tcp, connect_anytls_udp,
 };
 
 /// Plain HTTP transport slice (P2 срез H): Mihomo `StreamHTTPConn`

@@ -3142,3 +3142,71 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   сводные).
 - **Следующий шаг:** A6 (AnyTLS) — очередь парити-программы.
 
+### A6 (AnyTLS) — парити-срез закрыт (26.12)
+
+- **Оракул:** mihomo `adapter/outbound/anytls.go` @ `af0c8cd6`
+  (полный текст): `AnyTLSOption` = BasicOption + password/alpn/sni/udp/
+  client-fingerprint/skip-cert-verify/name-cert-verify/fingerprint/
+  certificate/private-key/client-metadata + пул (idle-session-check-
+  interval/idle-session-timeout/min-idle-session/disable-reuse) +
+  надстройки-гейты (ech-opts/shadow-tls-opts/restls-opts/jls-opts;
+  взаимоисключение ShadowTLS/Restls/JLS >1 — ошибка конструкции,
+  anytls.go:140-152); `tlsConfig.Host = sni ?: server` (:167-169);
+  UoT: `SupportUOT()=true` + `uot.NewLazyConn` + `RequestDestination(2)`.
+- **Реализовано (срез A6):** диспетчер `aeris-connect::anytls` —
+  поле `ech: Option<EchSpec>` через общий модуль `ech.rs` (паритет
+  A4.4/A5: enable-гейт, base64-декод ПРИ ПАРСИНГЕ, `query-server-name`
+  — перекрытие); прод-путь `anytls_client_tls(spec, profile, shuffle)`
+  — `resolve_ech_mode(query-server-name ?? sni ?? server)` →
+  `aeris_tls::system_client_config_with_ech` (ECH НА БИЛД-ТАЙМЕ,
+  TLS 1.3-пин — гарантия форка); ech-opts УБРАН из reject-списка
+  (остались shadow-tls/restls/jls — `Unsupported`, PARITY §2
+  D-34-мониторинг); Debug — длина ECHConfigList вместо байтов;
+  экспорт из lib.rs. Крейт `aeris-anytls` НЕ менялся (ECH — билд-
+  тайм `Arc<ClientConfig>` вызывающей стороны, прецедент tuic).
+  AnyTLS БЕЗ `disable-sni` (поля нет в mihomo — проще среза tuic).
+- **Решения по границам (D-A6-2/3/4):** надстройки shadow-tls/restls/
+  jls — `Unsupported` (экспериментальные, §2); взаимоисключение
+  anytls.go:140-152 — задокументировано (reject срабатывает ДО
+  взаимоисключения); trust-поля (skip-cert-verify/fingerprint/
+  certificate/private-key/name-cert-verify/client-fingerprint) и
+  BaseOption-поля диалера (tfo/mptcp/interface/routing-mark/
+  ip-version/dialer-proxy) — домен вызывающей стороны/ядра (прецедент
+  tuic; маппинг client-fingerprint → профиль — вызывающая сторона).
+  UoT-маппинг сверен: крейт `uot.rs` магический FQDN = тип адреса
+  SOCKSADDR mihomo `RequestDestination(2)` — паритет юнитами + LIVE.
+- **Проверено (гейты, exit 0, всегда `--locked`):**
+  `cargo test -p aeris-connect --lib` — 170/170 PASS (новые
+  `a6_ech_wiring`, `a6_anytls_client_tls_inert_builds_plain`,
+  `a6_anytls_client_tls_static_ech_builds`); `cargo fmt` — чисто;
+  `cargo clippy -p aeris-connect --all-targets -D warnings` — 0;
+  `cargo check --workspace --all-targets` — чисто.
+- **Стенд-раунд :61107** (anytls-go @ fd6167a; зонд
+  `anytls_a6_stand_probe.rs` untracked D-37, гейт
+  `AERIS_ANYTLS_A6_REMOTE=1`) — 5/5 PASS: (1) базовый туннель +
+  TCP-эхо (127.0.0.1:61105); (2) UoT UDP-эхо (61106, попытка 1 —
+  ленивый запрос + магический FQDN LIVE); (3) `udp:false` →
+  `Unsupported` ДО сетевого I/O (Mihomo `ResolveUDP` паритет);
+  (4) параметры пула (timeout 60/interval 30/min-idle 1/
+  disable-reuse true) — wire цел, оба последовательных эхо OK;
+  (5) ECH-НАБЛЮДЕНИЕ (см. ниже). UFW не тронут; :61104/:61108 не
+  тронуты; временных правил/каталогов не создавалось.
+- **ECH-НАБЛЮДЕНИЕ (стенд, D-36) — паритет СОХРАНЁН:** anytls-go
+  (сервер БЕЗ ECH-конфигурации — поверхности ECH нет) ACTIVELY
+  ОТВЕРГАЕТ ECH-оффер → наш форк `ServerRejectedEncryptedClientHello`
+  → коннект упал (ошибка типа `Anytls(Tls)`). Это ровно семантика
+  A5-коррекции: рукопожатие успешно ТОЛЬКО при согласованном ECH,
+  отказ фатален, фолбэка нет (`metacubex/tls` common.go:846-849) —
+  AnyTLS-сервер в отличие от TUIC-стенда A5 (где ECH-расширение
+  просто игнорировалось) отвергает активно. Observational-вектор:
+  PASS при любом исходе, исход зафиксирован честно.
+- **Не проверено и почему (D-36):** ECH-приёмка на стенде —
+  физически невозможна (anytls-go: серверной ECH-терминации нет;
+  «локально» поднимать нечего — mihomo AnyTLS-клиент, Xray AnyTLS-
+  сервер не реализует; фоллоуап — общий с TUIC ECH-приёмкой);
+  вектор ECH+домен-пути (DNS HTTPS/SVCB) на стенде не покрывался
+  (только статика — DNS-путь покрыт юнитами A4.4); браузерный раунд
+  AnyTLS-нод — не выполнялся в A6 (покрытие срезов F/G: авто-раунд +
+  ручная реплика владельца 193 CONNECT).
+- **Следующий шаг:** A7 — очередь парити-программы.
+

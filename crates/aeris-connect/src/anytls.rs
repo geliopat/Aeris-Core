@@ -41,16 +41,24 @@
 //!
 //! * Mihomo-only add-ons — `shadow-tls-opts`, `restls-opts`, `jls-opts`
 //!   (content-keyed gates: active when any field holds a non-empty
-//!   string / non-zero int) and `ech-opts` (`enable`-keyed gate) →
-//!   [`ConnectError::Unsupported`] when active (trojan add-on precedent).
+//!   string / non-zero int) → [`ConnectError::Unsupported`] when active
+//!   (trojan add-on precedent; PARITY §2: JLS/ReTLS/TLS-Mirror —
+//!   D-34 monitoring). Mihomo отвергает взаимоисключающие комбинации
+//!   этих режимов (`anytls.go:140-152`) — этот факт важен только для
+//!   будущей реализации: reject здесь срабатывает ДО взаимоисключения.
 //! * `tls: false` — TLS is inherent to the protocol →
 //!   [`ConnectError::Unsupported`] (Trojan precedent; Mihomo carries no
 //!   `tls` field for anytls — the contradiction is rejected, not ignored).
 //! * TLS trust/profile fields (`skip-cert-verify`, `fingerprint`,
 //!   `certificate`, `private-key`, `name-cert-verify`,
 //!   `client-fingerprint`) — not consumed: the TLS configuration comes
-//!   from the caller (`Arc<ClientConfig>`, Trojan/VMess precedent);
-//!   aeris-config shape-checks them.
+//!   from the caller (`Arc<ClientConfig>`, Trojan/VMess precedent;
+//!   `tuic.rs` — тот же подход); aeris-config shape-checks them; прод-
+//!   путь [`anytls_client_tls`] принимает браузерный профиль
+//!   (маппинг `client-fingerprint` → профиль — забота вызывающей
+//!   стороны, прецедент A4.4/A5). BaseOption-поля диалера (tfo/mptcp/
+//!   interface/routing-mark/ip-version/dialer-proxy) — уровень ядра
+//!   (этапы 8/11), диспетчер не парсит (прецедент tuic).
 //!
 //! # Mihomo field mapping (AnyTLSOption, af0c8cd6)
 //!
@@ -76,6 +84,13 @@
 //! * `alpn` (string array) → `ConnectOptions::alpn`; absent/null → the
 //!   crate default (empty list = no ALPN extension — AnyTLS is plain TLS
 //!   over TCP, ALPN optional, unlike TUIC/h3).
+//! * `ech-opts` (A6, D-A6-1; mihomo `ECHOpts` — та же структура, что
+//!   у hy2/tuic) → [`AnytlsNodeSpec::ech`] через общий
+//!   [`crate::ech::parse_ech`] (enable-гейт; base64-декод ПРИ ПАРСИНГЕ;
+//!   `query-server-name` — перекрытие имени DNS-вопроса); ECH входит в
+//!   TLS-конструкцию ([`anytls_client_tls`], НА БИЛД-ТАЙМЕ — форк
+//!   `with_ech`, TLS 1.3-only автоматически). AnyTLS БЕЗ `disable-sni`
+//!   (нет такого поля в mihomo `AnyTLSOption` — проще среза tuic).
 //!
 //! # Secret hygiene
 //!
@@ -93,6 +108,7 @@ use std::time::Duration;
 use aeris_anytls::{AnytlsClient, ConnectOptions};
 use rustls::ClientConfig;
 
+use crate::ech::EchSpec;
 use crate::{ConnectError, TargetSpec};
 
 // ---------------------------------------------------------------------------
@@ -136,6 +152,10 @@ pub struct AnytlsNodeSpec {
     /// TLS ALPN protocols (Mihomo `alpn`). `None` → the crate default
     /// (empty list = no ALPN extension).
     pub alpn: Option<Vec<String>>,
+    /// `ech-opts` (A6, D-A6-1): общий [`crate::ech`] парсер (паритет
+    /// A4.4/A5); ECH входит в TLS-конструкцию ([`anytls_client_tls`],
+    /// билд-тайм). AnyTLS без `disable-sni` — проще среза tuic.
+    pub ech: Option<EchSpec>,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -158,6 +178,9 @@ impl std::fmt::Debug for AnytlsNodeSpec {
             .field("min_idle_session", &self.min_idle_session)
             .field("disable_reuse", &self.disable_reuse)
             .field("alpn", &self.alpn)
+            // EchSpec сам печатает длину ECHConfigList вместо байтов
+            // (публичные данные DNS-зоны, объёмные — гигиена §2).
+            .field("ech", &self.ech)
             .field("target", &self.target)
             .finish()
     }
@@ -238,6 +261,10 @@ impl AnytlsNodeSpec {
         // ALPN (absent → crate default; empty array = present).
         let alpn = crate::optional_str_array(obj, "alpn", "proxies[].alpn")?;
 
+        // ech-opts (A6, D-A6-1): общий парсер (паритет A4.4/A5) —
+        // активный блок больше НЕ отклоняется (прецедент A5 tuic).
+        let ech = crate::ech::parse_ech(obj)?;
+
         // Feature requests the crate cannot honour (fail-closed, module docs).
         reject_unsupported(obj)?;
 
@@ -264,6 +291,7 @@ impl AnytlsNodeSpec {
             min_idle_session,
             disable_reuse,
             alpn,
+            ech,
             target,
         })
     }
@@ -364,6 +392,12 @@ fn nonneg_i64(
 /// Reject feature requests the crate cannot honour (fail-closed, module
 /// docs). Inert values (absent/null/empty content/disabled addon blocks)
 /// pass. Field paths are static literals (`ConnectError` discipline).
+///
+/// A6 (D-A6-1): `ech-opts` УБРАН из списка — активный блок парсится
+/// ([`crate::ech::parse_ech`]) и обслуживается прод-путём
+/// [`anytls_client_tls`] (прецедент A5 tuic). `shadow-tls-opts`/
+/// `restls-opts`/`jls-opts` остаются `Unsupported` (PARITY §2: D-34
+/// мониторинг; прецедент trojan — P2 остаток).
 fn reject_unsupported(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), ConnectError> {
@@ -380,10 +414,6 @@ fn reject_unsupported(
         if crate::content_gated(obj, key, type_path)? {
             return Err(ConnectError::Unsupported(msg));
         }
-    }
-    // `enable`-keyed add-on block.
-    if crate::enable_gated(obj, "ech-opts", "ech-opts")? {
-        return Err(ConnectError::Unsupported("ech-opts"));
     }
     Ok(())
 }
@@ -535,6 +565,41 @@ fn anytls_target_address(target: &TargetSpec) -> Result<aeris_anytls::addr::Addr
 }
 
 // ---------------------------------------------------------------------------
+// TLS construction (A6: прод-путь вызывающей стороны — D-A6-1)
+// ---------------------------------------------------------------------------
+
+/// Собрать TLS-конфиг дата-плоскости AnyTLS (прод-путь вызывающей
+/// стороны; прецедент [`crate::tuic::tuic_client_tls`] /
+/// [`crate::hysteria2::hysteria2_client_tls`]): браузерный профиль
+/// (порядки шифров/расширений) + ECH-режим (если `ech-opts` активен —
+/// D-A6-1, общий [`crate::ech`]) + системный траст-стек (fail-closed).
+///
+/// AnyTLS БЕЗ `disable-sni` (нет такого поля в mihomo `AnyTLSOption` —
+/// проще среза tuic). Trust-поля спеки (`skip-cert-verify`/
+/// `certificate`/`private-key`/`fingerprint`/`name-cert-verify`) — домен
+/// вызывающей стороны (модуль-док): профиль передаётся параметром
+/// (маппинг `client-fingerprint` → профиль — забота вызывающей стороны).
+///
+/// # Errors
+/// Ошибки [`crate::ech::resolve_ech_mode`] (см. там) +
+/// [`aeris_tls::Error`] (траст-стоп/сборка) → [`ConnectError::Tls`]
+/// (сообщение несёт категорию ошибки сборки, без секретов).
+pub async fn anytls_client_tls(
+    spec: &AnytlsNodeSpec,
+    profile: Option<&aeris_tls::BrowserProfile>,
+    shuffle: bool,
+) -> Result<Arc<ClientConfig>, ConnectError> {
+    // Имя DNS-вопроса динамического пути (D-A4.4-2): query-server-name
+    // ?? sni ?? server (паритет mihomo `tlsConfig.Host = sni ?: server`,
+    // anytls.go:167-169).
+    let fallback = spec.server_name.as_deref().unwrap_or(&spec.server);
+    let ech_mode = crate::ech::resolve_ech_mode(spec.ech.as_ref(), fallback).await?;
+    let tls = aeris_tls::system_client_config_with_ech(profile, shuffle, ech_mode)
+        .map_err(|e| ConnectError::Tls(std::io::Error::other(e.to_string())))?;
+    Ok(Arc::new(tls))
+}
+
+// ---------------------------------------------------------------------------
 // Tests (config-shape validation; no network required)
 // ---------------------------------------------------------------------------
 
@@ -576,6 +641,7 @@ mod tests {
         assert!(spec.min_idle_session.is_none());
         assert!(!spec.disable_reuse);
         assert!(spec.alpn.is_none());
+        assert!(spec.ech.is_none());
     }
 
     #[test]
@@ -738,23 +804,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ConnectError::Unsupported(_)));
-        // enable-keyed block.
-        let err = AnytlsNodeSpec::from_proxy_json(
-            &anytls_json(json!({ "ech-opts": { "enable": true } })),
-            target(),
-        )
-        .unwrap_err();
-        assert!(matches!(err, ConnectError::Unsupported(_)));
-        AnytlsNodeSpec::from_proxy_json(
-            &anytls_json(json!({ "ech-opts": { "enable": false } })),
-            target(),
-        )
-        .expect("inert ech");
         // Non-object block fails closed.
         let err =
             AnytlsNodeSpec::from_proxy_json(&anytls_json(json!({ "jls-opts": "x" })), target())
                 .unwrap_err();
         assert!(matches!(err, ConnectError::InvalidField(_)));
+        // A6 (D-A6-1): `ech-opts` больше НЕ отклоняется — активный блок
+        // парсится в EchSpec (проводка — `a6_ech_wiring`), инертные
+        // варианты покрыты там же.
     }
 
     #[test]
@@ -820,5 +877,144 @@ mod tests {
         assert_eq!(opts.idle_session_check_interval, Duration::from_secs(3));
         assert_eq!(opts.min_idle_session, 2);
         assert!(opts.disable_reuse);
+    }
+
+    /// ech-opts WIRING (A6, D-A6-1): активный блок → [`EchSpec`] (общий
+    /// парсер A4.4; юнит-векторы парсинга — в `crate::ech`); инертные
+    /// варианты → None.
+    #[test]
+    fn a6_ech_wiring() {
+        // Инертные варианты.
+        for extra in [
+            json!({}),
+            json!({ "ech-opts": null }),
+            json!({ "ech-opts": { "enable": false } }),
+            json!({ "ech-opts": {} }),
+        ] {
+            let spec = AnytlsNodeSpec::from_proxy_json(&anytls_json(extra.clone()), target())
+                .expect("inert");
+            assert!(spec.ech.is_none(), "expected inert for {extra}");
+        }
+        // Активный блок со статикой (base64 → байты ПРИ ПАРСИНГЕ).
+        let spec = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "ech-opts": { "enable": true, "config": "YWJjZA==" } })),
+            target(),
+        )
+        .expect("ok");
+        let ech = spec.ech.expect("active");
+        assert_eq!(ech.config, Some(b"abcd".to_vec()));
+        assert!(ech.query_server_name.is_none());
+        // Активный блок БЕЗ конфига → динамический DNS-путь (паритет
+        // `!= ""`-гейта mihomo).
+        let spec = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "ech-opts": { "enable": true } })),
+            target(),
+        )
+        .expect("ok");
+        let ech = spec.ech.expect("active dns path");
+        assert!(ech.config.is_none());
+        // Перекрытие имени DNS-вопроса.
+        let spec = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({
+                "ech-opts": { "enable": true, "query-server-name": "dns.example" }
+            })),
+            target(),
+        )
+        .expect("ok");
+        let ech = spec.ech.expect("active");
+        assert_eq!(ech.query_server_name.as_deref(), Some("dns.example"));
+        // Пустой query-server-name = нет перекрытия (паритет mihomo).
+        let spec = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "ech-opts": { "enable": true, "query-server-name": "" } })),
+            target(),
+        )
+        .expect("ok");
+        assert!(spec.ech.expect("active").query_server_name.is_none());
+        // Невалидный base64 → InvalidField (ранняя валидация, паритет
+        // Go StdEncoding — проверено эмпирически в A4.4).
+        for bad in ["!!!!", "abc", "YQ"] {
+            let err = AnytlsNodeSpec::from_proxy_json(
+                &anytls_json(json!({ "ech-opts": { "enable": true, "config": bad } })),
+                target(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ConnectError::InvalidField("proxies[].ech-opts.config")),
+                "{bad}"
+            );
+        }
+        // Debug: длина вместо байтов (публичные данные объёмные — §2).
+        let spec = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "ech-opts": { "enable": true, "config": "YWJjZA==" } })),
+            target(),
+        )
+        .expect("ok");
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("<4 bytes>"), "{dbg}");
+        assert!(!dbg.contains("test-password"));
+    }
+
+    // --- A6: anytls_client_tls (D-A6-1; прод-путь вызывающей стороны —
+    // прецедент a5_tuic_client_tls_* / a44_hysteria2_client_tls_* тестов) ---
+
+    /// Валидный рукоделный EchConfigList — тот же лэйаут, что фикстур
+    /// в `crate::ech`/`aeris-tls`/`tuic.rs` (V18 0xFE0D, kem P256
+    /// 0x0010, HKDF-SHA256 0x0001, AES-128-GCM 0x0001, public_name
+    /// "example.com", без расширений). Дублирование фикстура —
+    /// тестовое (не API).
+    fn ech_fixture() -> Vec<u8> {
+        let mut contents = Vec::new();
+        contents.push(0x00); // config_id
+        contents.extend_from_slice(&[0x00, 0x10]); // kem: DHKEM_P256_HKDF_SHA256
+        contents.extend_from_slice(&[0x00, 0x41]); // public_key length: 65
+        contents.push(0x04); // uncompressed P-256 point format
+        contents.extend(std::iter::repeat_n(0u8, 64)); // placeholder key bytes
+        contents.extend_from_slice(&[0x00, 0x04]); // suites list length: 4
+        contents.extend_from_slice(&[0x00, 0x01]); // kdf: HKDF_SHA256
+        contents.extend_from_slice(&[0x00, 0x01]); // aead: AES_128_GCM
+        contents.push(0x00); // maximum_name_length
+        contents.push(0x0B); // public_name length: 11
+        contents.extend_from_slice(b"example.com");
+        contents.extend_from_slice(&[0x00, 0x00]); // no extensions
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[0xFE, 0x0D]); // EchVersion::V18
+        payload.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&contents);
+        let mut list = Vec::new();
+        list.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        list.extend_from_slice(&payload);
+        list
+    }
+
+    #[tokio::test]
+    async fn a6_anytls_client_tls_inert_builds_plain() {
+        // Инертный спек → обычный конфиг (браузерный пресет применён);
+        // SNI включён (дефолт форка).
+        let spec = AnytlsNodeSpec::from_proxy_json(&anytls_json(json!({})), target()).expect("ok");
+        let tls = anytls_client_tls(&spec, None, false).await.expect("build");
+        assert_eq!(
+            tls.browser_extension_order,
+            aeris_tls::CHROMIUM_EXTENSION_ORDER
+        );
+        assert!(!tls.browser_grease);
+        assert!(tls.enable_sni);
+    }
+
+    #[tokio::test]
+    async fn a6_anytls_client_tls_static_ech_builds() {
+        // D-A6-1: активный ech-opts со статикой → конфиг собран С ECH
+        // (без DNS-пути); TLS 1.3-пин — гарантия форка (with_ech).
+        use base64::Engine as _;
+        let config_b64 = base64::engine::general_purpose::STANDARD.encode(ech_fixture());
+        let spec = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "ech-opts": { "enable": true, "config": config_b64 } })),
+            target(),
+        )
+        .expect("parse");
+        let tls = anytls_client_tls(&spec, None, false).await.expect("build");
+        assert_eq!(
+            tls.browser_extension_order,
+            aeris_tls::CHROMIUM_EXTENSION_ORDER
+        );
     }
 }
