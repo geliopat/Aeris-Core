@@ -78,10 +78,30 @@ pub const fn ntp_epoch_to_unix_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Serializes the tests that touch the process-global offset store.
+    /// `cargo test` runs tests in parallel threads inside one binary; an
+    /// interleaved `set_offset` (e.g. the zero-reset of a sibling test)
+    /// clobbers a critical section below — CI regression 26.12 (run
+    /// 51924847334: `offset_shifts_floor` observed a zeroed offset
+    /// between its two readings). Same pattern as the `SERIAL` guards in
+    /// `tests/service_loop.rs` and
+    /// `aeris-connect/tests/vmess_ntp_interop.rs`.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Locks the offset store for the duration of one test. Poison is
+    /// tolerated: a single panicking test must not cascade-fail siblings.
+    fn lock_offset() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     /// Zero offset: `now_unix()` tracks the system clock.
     #[test]
     fn zero_offset_tracks_system() {
+        let _guard = lock_offset();
         set_offset(0);
         let a = now_unix();
         let b = i64::try_from(
@@ -99,18 +119,28 @@ mod tests {
     /// a negative offset crossing a second boundary floors, never rounds).
     #[test]
     fn offset_shifts_floor() {
+        let _guard = lock_offset();
         set_offset(90 * 1_000_000_000); // +90 s
         let shifted = now_unix();
         set_offset(-90 * 1_000_000_000); // -90 s
         let back = now_unix();
-        assert_eq!(shifted - back, 180, "90 s + 90 s apart");
         set_offset(0);
+        // floor(t1+90) - floor(t2-90) = 180 + (floor(t1) - floor(t2)); the
+        // two adjacent readings share a system second except when the pair
+        // straddles a second boundary (then -1; a wall-clock adjustment
+        // could add +1). Hence 179..=181, exact 180 the common case.
+        assert!(
+            (179..=181).contains(&(shifted - back)),
+            "shifted-back={} outside 179..=181",
+            shifted - back
+        );
     }
 
     /// The offset store is process-global and last-write-wins (mihomo
     /// atomic semantics).
     #[test]
     fn store_is_last_write_wins() {
+        let _guard = lock_offset();
         set_offset(42);
         assert_eq!(get_offset_nanos(), 42);
         set_offset(-7);
