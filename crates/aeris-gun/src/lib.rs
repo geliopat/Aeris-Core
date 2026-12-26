@@ -24,13 +24,33 @@
 //!   `0x0A` + uvarint(`len`) + данные.
 //! - Чтение: симметричный разбор (6-байтный заголовок → uvarint →
 //!   тело), частичные чтения допустимы (паритет `gun.Conn.read`).
-//! - `PingInterval` (сек, 0 = выкл): в mihomo — периодический h2-PING
-//!   (keepalive). **Известный разрыв частичной верности**: h2-крейт не
-//!   экспонирует публичный API отправки PING; поле принято и
-//!   провалидировано на уровне конфигурации, рантайм-отправка не
-//!   осуществляется (прецедент документированных разрывов: каденция
-//!   окна Firefox в `aeris-xhttp-transport`). Сервер (Xray/grpc-go)
-//!   PING-keepalive не требует.
+//! - `PingInterval` (сек, 0 = выкл): h2-PING-keepalive — паритет
+//!   mihomo `gun.Config.PingInterval` → `HTTP2Config.SendPingTimeout`
+//!   (`gun.go`: `PingTimeout: 0` → дефолт оркл-форка 15 с).
+//!   Semantics (оркл-форк `metacubex/http` v0.1.8 = x/net/http2,
+//!   `transport.go`): read-idle таймер (сброс — на принятом фрейме;
+//!   по истечении `healthCheck` → PING с дедлайном PONG 15 с →
+//!   просрочка → `closeForLostPing` = "http2: client connection
+//!   lost"). Реализация (A10) — инлайн-машина [`PingKeepalive`]
+//!   поверх публичного API h2 0.4.21 (`Connection::ping_pong` /
+//!   `PingPong::send_ping` / `poll_pong`; форк h2 НЕ менялся — D-33;
+//!   прежняя посылка «h2 не экспонирует публичный API PING» была
+//!   неверна — API существует апстрим). Остаточные расхождения
+//!   (D-36, инлайн-архитектура `h2_exchange_inline`): (a) полностью
+//!   отсоединённый туннель (ноль poll) PING не посылает —
+//!   независимая readLoop-модель mihomo (гортина на соединение)
+//!   здесь недоступна; pending-read опрос (рантайм событийного
+//!   цикла) драйвит keepalive штатно; (b) аппроксимация сброса
+//!   read-idle: принятые DATA/PONG/HEADERS ответа (оркл сбрасывает
+//!   по ЛЮБОМУ фрейму — на соединениях с одними контрольными
+//!   фреймами возможны лишние PING; безвредно: сервер авто-PONG);
+//!   (c) дедлайн PONG проверяется на следующем драйве (своего
+//!   таймера у инлайн-модели нет).
+//!   Конфигурационная рекомендация: против дефолтов Xray/grpc-go
+//!   (серверный `EnforcementPolicy.MinTime` = 5 мин, стрим Tun
+//!   активен; `grpc-go` v1.86.0 `internal/transport/http2_server.go`)
+//!   `ping-interval` < 300 с → страйки → GOAWAY `too_many_pings`
+//!   (`maxPingStrikes` = 2; у mihomo — та же судьба, паритет).
 //!
 //! # Отклонения от оркл (fail-closed, D-35)
 //!
@@ -62,6 +82,7 @@
 use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -73,6 +94,11 @@ pub const DEFAULT_USER_AGENT: &str = "grpc-go/1.36.0";
 /// Потолок длины одного чанка (узел разбора, fail-closed; оркл потолка
 /// не имеет — отклонение задокументировано в модульном доке).
 pub const MAX_HUNK_PAYLOAD: usize = 64 << 20;
+
+/// Дедлайн PONG-keepalive в секундах (паритет дефолта `PingTimeout`
+/// оркл-форка `metacubex/http` v0.1.8: `setDefault(1, MaxInt64, 15s)`;
+/// `gun.go` передаёт `PingTimeout: 0` → применяется дефолт).
+pub const PING_TIMEOUT_SECS: u64 = 15;
 
 /// Параметры GUN-подключения (оркл `gun.Config` + дефолты `Dial`).
 #[derive(Clone, Debug, Default)]
@@ -87,9 +113,11 @@ pub struct GunConfig {
     /// `servername ?? host:port`, trojan — `sni`). Пустое значение —
     /// [`Error::InvalidConfig`] (отклонение, см. модульный док).
     pub host: String,
-    /// Период h2-PING-keepalive в секундах (`0` = выкл). Принят для
-    /// паритета конфигурации; рантайм-отправка не осуществляется
-    /// (известный разрыв частичной верности, см. модульный док).
+    /// Период h2-PING-keepalive в секундах (`0` = выкл). Паритет
+    /// mihomo `gun.Config.PingInterval` → `SendPingTimeout`: PING на
+    /// read-idle + дедлайн PONG [`PING_TIMEOUT_SECS`] (рантайм
+    /// реализован — A10; остаточные расхождения инлайн-архитектуры —
+    /// в модульном доке).
     pub ping_interval_secs: u32,
 }
 
@@ -126,6 +154,10 @@ pub enum Error {
     ConnectionClosed,
     /// Отправляющая половина стрима закрыта.
     StreamClosed,
+    /// Дедлайн PONG-keepalive истёк (паритет оркл-форка
+    /// `closeForLostPing`: "http2: client connection lost" — PONG не
+    /// принят в пределах [`PING_TIMEOUT_SECS`]).
+    PingTimeout,
 }
 
 impl fmt::Display for Error {
@@ -138,6 +170,9 @@ impl fmt::Display for Error {
             Self::InvalidFrame(what) => write!(f, "gun: invalid frame: {what}"),
             Self::ConnectionClosed => write!(f, "gun: connection closed"),
             Self::StreamClosed => write!(f, "gun: stream closed"),
+            Self::PingTimeout => {
+                write!(f, "gun: ping timeout (no PONG within {PING_TIMEOUT_SECS}s)")
+            }
         }
     }
 }
@@ -286,6 +321,130 @@ fn encode_hunk(data: &[u8]) -> Bytes {
     Bytes::from(frame)
 }
 
+/// Решение PING-keepalive (итак [`PingKeepalive::tick`]).
+enum PingDecision {
+    /// Действий нет.
+    Idle,
+    /// Требуется отправка PING (решение [`PingKeepalive::decide`];
+    /// из `tick` не возникает — преобразуется в `Sent`/`Idle`/ошибку).
+    SendPing,
+    /// PING отправлен (фрейм поставлен в очередь — для флеша на провод
+    /// нужен poll соединения; драйв делает это в том же вызове).
+    Sent,
+    /// PONG принят (read-idle сброшен).
+    Pong,
+    /// Дедлайн PONG истёк (паритет `closeForLostPing` → соединение
+    /// потеряно).
+    Timeout,
+}
+
+/// Машина состояния PING-keepalive (паритет mihomo
+/// `gun.Config.PingInterval` → `SendPingTimeout` / `PingTimeout`; A10).
+///
+/// Семантика (оркл-форк `metacubex/http` v0.1.8 = x/net/http2,
+/// `transport.go`):
+/// - read-idle: PING по истечении `interval` секунд без принятых
+///   фреймов (аппроксимация — [`PingKeepalive::note_rx`], модульный
+///   док: остаточные расхождения);
+/// - сериализация: не более одного pending PING (паритет: h2-стейт
+///   `USER_STATE_PENDING_PING` отвергает второй `send_ping`;
+///   `healthCheck` форка сериен);
+/// - дедлайн: PONG в пределах `PING_TIMEOUT_SECS`, иначе соединение
+///   потеряно (паритет `closeForLostPing`).
+///
+/// Инлайн-архитектура (прецедент `h2_exchange_inline`): своего
+/// таймера/задачи нет — `tick` вызывается из
+/// [`GunStream::drive_connection`].
+struct PingKeepalive {
+    /// Read-idle интервал (`Duration::ZERO` = выкл).
+    interval: Duration,
+    /// Дедлайн PONG ([`PING_TIMEOUT_SECS`]).
+    timeout: Duration,
+    /// Время последнего принятого фрейма (якорь read-idle).
+    last_rx: Instant,
+    /// Время отправки PING (`None` — pending PING нет).
+    pending_ping: Option<Instant>,
+    /// h2-ручка (паритет `Connection::ping_pong`); `None` — выкл
+    /// (ручка не берётся при `ping_interval_secs == 0`).
+    ping_pong: Option<h2::PingPong>,
+}
+
+impl PingKeepalive {
+    fn new(interval_secs: u32, ping_pong: Option<h2::PingPong>) -> Self {
+        Self {
+            interval: Duration::from_secs(u64::from(interval_secs)),
+            timeout: Duration::from_secs(PING_TIMEOUT_SECS),
+            last_rx: Instant::now(),
+            pending_ping: None,
+            ping_pong,
+        }
+    }
+
+    /// Сброс read-idle на принятом фрейме (паритет: форк readLoop
+    /// делает `t.Reset(readIdleTimeout)` после каждого `ReadFrame`).
+    /// Аппроксимация: DATA стрима, PONG, HEADERS ответа (модульный
+    /// док — остаточные расхождения).
+    fn note_rx(&mut self, now: Instant) {
+        self.last_rx = now;
+    }
+
+    /// Чистое тайминг-решение (тестируемо синтетическими часами;
+    /// взаимодействие с ручкой — в [`PingKeepalive::tick`]).
+    fn decide(&self, now: Instant) -> PingDecision {
+        if self.interval.is_zero() {
+            return PingDecision::Idle;
+        }
+        if let Some(sent) = self.pending_ping {
+            return if now.saturating_duration_since(sent) >= self.timeout {
+                PingDecision::Timeout
+            } else {
+                PingDecision::Idle
+            };
+        }
+        if now.saturating_duration_since(self.last_rx) >= self.interval {
+            PingDecision::SendPing
+        } else {
+            PingDecision::Idle
+        }
+    }
+
+    /// Один такт keepalive: обработка PONG → тайминг-решение →
+    /// (при решении) отправка PING. `Sent` требует последующего poll
+    /// соединения для флеша фрейма на провод (драйв делает это в том
+    /// же вызове `drive_connection`).
+    fn tick(&mut self, now: Instant, cx: &mut Context<'_>) -> Result<PingDecision, h2::Error> {
+        // 1. Обработка PONG: PONG = принятый фрейм → сброс read-idle.
+        if self.pending_ping.is_some()
+            && let Some(pp) = self.ping_pong.as_mut()
+        {
+            match pp.poll_pong(cx) {
+                Poll::Ready(Ok(_)) => {
+                    self.pending_ping = None;
+                    self.last_rx = now;
+                    return Ok(PingDecision::Pong);
+                }
+                Poll::Ready(Err(err)) => return Err(err),
+                Poll::Pending => {}
+            }
+        }
+        // 2. Тайминг-решение.
+        match self.decide(now) {
+            PingDecision::SendPing => {}
+            other => return Ok(other),
+        }
+        // 3. Отправка PING (сериализация: pending исключён `decide`).
+        let Some(pp) = self.ping_pong.as_mut() else {
+            // Defensively: без ручки отправка невозможна (недостижимо
+            // на свежем соединении: `ping_pong()` однократна и всегда
+            // `Some` при первом вызове).
+            return Ok(PingDecision::Idle);
+        };
+        pp.send_ping(h2::Ping::opaque())?;
+        self.pending_ping = Some(now);
+        Ok(PingDecision::Sent)
+    }
+}
+
 /// Дуплекс-стрим GUN поверх одного h2-стрима (паритет `gun.Conn`:
 /// `Read`/`Write`/`Close` + дедлайны; дедлайны — забота вызывающей
 /// стороны, как и в рантайме Aeris).
@@ -310,6 +469,12 @@ pub struct GunStream<S> {
     /// Разобранный чанк, ожидающий выгрузки в(buf).
     payload: Vec<u8>,
     payload_off: usize,
+    /// PING-keepalive (паритет mihomo `PingInterval` → `SendPingTimeout`;
+    /// A10).
+    ping: PingKeepalive,
+    /// Дедлайн PONG истёк (паритет `closeForLostPing`: последующие
+    /// операции — [`Error::PingTimeout`]).
+    ping_timed_out: bool,
 }
 
 // Ручной Debug: derive потребовал бы `S: Debug`, а
@@ -321,6 +486,8 @@ impl<S> fmt::Debug for GunStream<S> {
             .field("connection_done", &self.connection_done)
             .field("payload_off", &self.payload_off)
             .field("raw_len", &self.raw.len())
+            .field("ping_pending", &self.ping.pending_ping.is_some())
+            .field("ping_timed_out", &self.ping_timed_out)
             .finish_non_exhaustive()
     }
 }
@@ -331,6 +498,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GunStream<S> {
     fn drive_connection(&mut self, cx: &mut Context<'_>) -> bool {
         if self.connection_done {
             return true;
+        }
+        // PING-keepalive (паритет mihomo `SendPingTimeout`/`PingTimeout`,
+        // A10): такт ДО poll соединения — `Sent` ставит фрейм в очередь,
+        // и poll ниже флешит его на провод в том же вызове.
+        match self.ping.tick(Instant::now(), cx) {
+            // `SendPing` из `tick` не возникает (преобразуется в `Sent`).
+            Ok(
+                PingDecision::Idle
+                | PingDecision::Sent
+                | PingDecision::Pong
+                | PingDecision::SendPing,
+            ) => {}
+            Ok(PingDecision::Timeout) => {
+                // Паритет `closeForLostPing`: соединение потеряно
+                // (дедлайн PONG).
+                self.connection_done = true;
+                self.ping_timed_out = true;
+                return true;
+            }
+            Err(err) => {
+                self.connection_done = true;
+                self.connection_err = Some(err);
+                return true;
+            }
         }
         match Pin::new(&mut self.connection).poll(cx) {
             Poll::Ready(Ok(())) => {
@@ -349,6 +540,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GunStream<S> {
     /// Ошибка (fail-closed) для операций после завершения соединения:
     /// сохранённая ошибка h2-слоя, либо чистое завершение.
     fn closed_error(&mut self) -> Error {
+        if self.ping_timed_out {
+            return Error::PingTimeout;
+        }
         match self.connection_err.take() {
             Some(err) => Error::H2(err),
             None => Error::ConnectionClosed,
@@ -368,6 +562,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GunStream<S> {
                 if status != 200 {
                     return Poll::Ready(Err(Error::UnexpectedStatus(status)));
                 }
+                // HEADERS ответа = принятый фрейм → сброс read-idle
+                // (паритет: форк readLoop сбрасывает таймер на любом
+                // фрейме; аппроксимация — модульный док).
+                self.ping.note_rx(Instant::now());
                 self.recv = Some(response.into_body());
                 self.head = None;
                 Poll::Ready(Ok(()))
@@ -462,6 +660,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for GunStream<S> {
                             // `poll_data` возможно только пока вызывающий
                             // читает).
                             let len = chunk.len();
+                            // DATA = принятый фрейм → сброс read-idle
+                            // (паритет: форк readLoop сбрасывает таймер
+                            // на любом фрейме; аппроксимация — док).
+                            this.ping.note_rx(Instant::now());
                             this.raw.extend_from_slice(&chunk);
                             if let Err(err) = recv.flow_control().release_capacity(len) {
                                 return Poll::Ready(Err(Error::H2(err).into_io()));
@@ -605,7 +807,7 @@ where
     // безразлично; задокументировано в STATUS среза I).
     let mut builder = h2::client::Builder::new();
     builder.enable_push(false);
-    let (mut send_request, connection) =
+    let (mut send_request, mut connection) =
         builder.handshake(stream).await.map_err(Error::Handshake)?;
 
     let mut request = http::Request::builder()
@@ -619,6 +821,16 @@ where
         .send_request(request, false)
         .map_err(Error::H2)?;
 
+    // Ручка PING-keepalive (паритет `gun.Config.PingInterval` →
+    // `SendPingTimeout`): берётся только при включённом keepalive
+    // (`0` = выкл — на выключенном пути нулевые накладные расходы;
+    // `ping_pong()` однократна).
+    let ping_pong = if config.ping_interval_secs > 0 {
+        connection.ping_pong()
+    } else {
+        None
+    };
+
     Ok(GunStream {
         send,
         head: Some(head),
@@ -629,6 +841,8 @@ where
         raw: Vec::new(),
         payload: Vec::new(),
         payload_off: 0,
+        ping: PingKeepalive::new(config.ping_interval_secs, ping_pong),
+        ping_timed_out: false,
     })
 }
 
@@ -757,5 +971,72 @@ mod tests {
         assert_eq!(config.service_name, "");
         assert_eq!(config.user_agent, "");
         assert_eq!(config.ping_interval_secs, 0);
+    }
+
+    #[test]
+    fn ping_keepalive_decide_vectors() {
+        // Синтетические часы (семантика паритета: read-idle >= интервала
+        // → PING; сериализация pending; дедлайн PONG >= таймаута →
+        // потеря соединения). `decide` — чистый тайминг (ручка не
+        // нужна; взаимодействие с h2 покрыто интеграционными тестами
+        // `tests/gun_ping.rs`).
+        let base = Instant::now();
+        let mut ka = PingKeepalive {
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(PING_TIMEOUT_SECS),
+            last_rx: base,
+            pending_ping: None,
+            ping_pong: None,
+        };
+        // Выключен (интервал нулевой) — никогда не срабатывает.
+        let off = PingKeepalive {
+            interval: Duration::ZERO,
+            timeout: Duration::from_secs(PING_TIMEOUT_SECS),
+            last_rx: base,
+            pending_ping: None,
+            ping_pong: None,
+        };
+        assert!(matches!(
+            off.decide(base + Duration::from_secs(100_000)),
+            PingDecision::Idle
+        ));
+        // Простой < интервала → Idle.
+        assert!(matches!(
+            ka.decide(base + Duration::from_millis(999)),
+            PingDecision::Idle
+        ));
+        // Граница: простой == интервал → SendPing (таймер срабатывает
+        // на >= — паритет `time.AfterFunc`).
+        assert!(matches!(
+            ka.decide(base + Duration::from_secs(1)),
+            PingDecision::SendPing
+        ));
+        // Сериализация: pending PING → Idle до дедлайна.
+        ka.pending_ping = Some(base + Duration::from_secs(1));
+        assert!(matches!(
+            ka.decide(base + Duration::from_millis(1_100)),
+            PingDecision::Idle
+        ));
+        // Граница дедлайна: < 15 с после отправки → Idle; >= 15 с →
+        // Timeout (паритет `closeForLostPing`).
+        assert!(matches!(
+            ka.decide(base + Duration::from_secs(1) + Duration::from_millis(14_999)),
+            PingDecision::Idle
+        ));
+        assert!(matches!(
+            ka.decide(base + Duration::from_secs(16)),
+            PingDecision::Timeout
+        ));
+        // `note_rx` (PONG/DATA/HEADERS): отсчёт начинается заново.
+        ka.pending_ping = None;
+        ka.note_rx(base + Duration::from_secs(16));
+        assert!(matches!(
+            ka.decide(base + Duration::from_secs(16) + Duration::from_millis(999)),
+            PingDecision::Idle
+        ));
+        assert!(matches!(
+            ka.decide(base + Duration::from_secs(17)),
+            PingDecision::SendPing
+        ));
     }
 }

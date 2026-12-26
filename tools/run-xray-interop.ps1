@@ -268,6 +268,19 @@ Write-Host "`n=== aeris-connect VMess NTP interop ===" -ForegroundColor Cyan
 cargo test -p aeris-connect --test vmess_ntp_interop -- --test-threads=1 --nocapture
 $ntpExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0 -or $wsHttpExit -ne 0 -or $grpcExit -ne 0 -or $composeVmessExit -ne 0 -or $composeTrojanExit -ne 0 -or $composeSs2022RealityExit -ne 0 -or $composeSs2022TlsExit -ne 0 -or $ntpExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit wsHttp=$wsHttpExit grpc=$grpcExit composeVmess=$composeVmessExit composeTrojan=$composeTrojanExit composeSs2022Reality=$composeSs2022RealityExit composeSs2022Tls=$composeSs2022TlsExit ntp=$ntpExit"
+# 4u. A10 GUN PING-keepalive (парити-программа): VLESS+GUN
+#     ping-interval=310 против реального Xray grpc-инбаунда —
+#     серверная политика grpc-go (дефолтный EnforcementPolicy:
+#     MinTime = 5 мин, стрим Tun активен, maxPingStrikes = 2):
+#     интервал >= 300 с → страйки не срабатывают; PING на read-idle
+#     (~310 с), сервер авто-PONG, дедлайн снят; эхо после окна
+#     330 с = туннель жив. Длинный тест (~6 мин).
+Write-Host "`n=== aeris-connect GUN PING-keepalive live interop ===" -ForegroundColor Cyan
+# --test-threads=1: тест поднимает Xray-процесс; параллельный старт
+# гоняет free_port/конфиг-запись (транзиентный bind-коллижн на Windows).
+cargo test -p aeris-connect --test grpc_ping_interop -- --test-threads=1 --nocapture
+$grpcPingExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0 -or $wsHttpExit -ne 0 -or $grpcExit -ne 0 -or $composeVmessExit -ne 0 -or $composeTrojanExit -ne 0 -or $composeSs2022RealityExit -ne 0 -or $composeSs2022TlsExit -ne 0 -or $ntpExit -ne 0 -or $grpcPingExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit wsHttp=$wsHttpExit grpc=$grpcExit composeVmess=$composeVmessExit composeTrojan=$composeTrojanExit composeSs2022Reality=$composeSs2022RealityExit composeSs2022Tls=$composeSs2022TlsExit ntp=$ntpExit grpcPing=$grpcPingExit"
 exit $exit
