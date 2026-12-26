@@ -46,3 +46,14 @@ aeris-vless = { version = "=0.1.0", path = "../aeris-vless" }
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 # Config proxy values are serde_json::Value (aeris-config exposes them as such).
 serde_json = "=1.0.157"
+
+[dev-dependencies]
+# A8.2 part 2: the WG tunnel-bridge loopback tests drive a real
+# WireGuardSession against a raw boringtun server peer (the workspace
+# fork via [patch.crates-io]) + key fixtures (base64, same pin as
+# aeris-connect) + the AWG config types. Every node already lives in
+# the lock graph (the aeris-connect chain) — zero new nodes, --locked
+# intact.
+aeris-wireguard = { version = "=0.1.0", path = "../aeris-wireguard" }
+boringtun = "0.7.1"
+base64 = "=0.23.1"

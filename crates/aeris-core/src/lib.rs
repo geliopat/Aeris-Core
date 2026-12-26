@@ -9,6 +9,11 @@
 //! - [`tun_runtime`]: the event loop (tick grid, idle reclamation,
 //!   graceful shutdown) + the composition surfaces (the clock/pause
 //!   injection, the AVTO occupied-names scan).
+//! - [`tun_wg`]: the WireGuard tunnel bridge (parity A8.2 part 2) —
+//!   the runtime driver of the connect-layer `WireGuardSession` in the
+//!   TUN shape (owner decision 26.12): device frames → session TX,
+//!   session RX → device write-back, the timer service on the tick
+//!   grid under the `tun_runtime` discipline.
 //!
 //! The split keeps the binary a thin CLI over the library: the
 //! pipeline and the runtime are public components of the crate
@@ -19,3 +24,4 @@ pub mod tun_bridge;
 pub mod tun_command;
 pub mod tun_pipeline;
 pub mod tun_runtime;
+pub mod tun_wg;

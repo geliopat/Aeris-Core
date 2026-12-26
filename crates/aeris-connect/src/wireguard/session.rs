@@ -318,6 +318,21 @@ impl WireGuardSession {
         self.last_error.take()
     }
 
+    /// Socket read-timeout policy (A8.2 runtime driver contract): the
+    /// caller owns it (module docs — `recv` maps `WouldBlock`/`TimedOut`
+    /// to `None`); the runtime bridge applies its configured timeout at
+    /// construction so an idle socket never blocks the event loop.
+    /// `None` restores the blocking default. Failures surface typed
+    /// (no hidden error paths, AGENTS §3.3).
+    pub fn set_recv_timeout(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> Result<(), WireGuardConnectError> {
+        self.socket
+            .set_read_timeout(timeout)
+            .map_err(|err| WireGuardConnectError::Io(err.kind()))
+    }
+
     // ------------------------------------------------------------------
     // TX path
     // ------------------------------------------------------------------
