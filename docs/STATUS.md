@@ -2600,3 +2600,60 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   [D-49](DECISIONS.md)/[D-50](DECISIONS.md)), пост-аудит
   [D-46](DECISIONS.md).
 
+## 26.12.2026 (Парити-программа A4.1: Hysteria2 — простые конфиг-поля mihomo: `up/down`, `cwnd`/`bbr-profile`, `udp-mtu`, QUIC-окна)
+
+- **Состав (контракт A4, под-срез A4.1; файлы `aeris-connect` +
+  `aeris-hysteria2`):**
+  - `aeris-connect::hysteria2`: парсер `string_to_bps` — точный паритет
+    семантики референса `utils.StringToBps` (mihomo `af0c8cd6`
+    `common/utils/mbps.go`: Atoi-ветка, регулярка `^(\d+)\s*([KMGT]?)([Bb])ps$`,
+    кламп `ParseUint` до u64::MAX, wrapping-умножение, деление на 8 для
+    строчной `b`); полевая валидация Go-ораклом (~60 векторов,
+    `bps_oracle` — отдельный Go-харнесс, векторы + кламп-семантика
+    сверены побайтово).
+  - Поля спека: `up` → `CcConfig::max_tx` (brutal TX), `down` →
+    `ConnectOptions::client_rx` (Hysteria-CC-RX); `cwnd` →
+    `CcConfig::cwnd_packets` (0/absent → дефолт 32 — паритет mihomo
+    `congestion.go:17-19`); `bbr-profile` — валидируется как набор
+    референса {conservative, standard, aggressive}, в стеке ИНЕРТНО
+    (отклонение 4: quinn-proto `BbrConfig` не экспонирует профили —
+    локальное решение отправителя, на wire не влияет); `udp-mtu` →
+    `ConnectOptions::udp_mtu`; `initial/max-stream-receive-window`,
+    `initial/max-connection-receive-window` →
+    `ConnectOptions::stream_receive_window` / `connection_receive_window`
+    (задокументированное приближение: quinn — одно значение на окно,
+    маппинг max первым, затем initial).
+  - `aeris-hysteria2`: `ConnectOptions` (три новых поля, Debug-редaction
+    секретов не затронута), `SwapCcFactory`/`build_configured` →
+    `BbrConfig::initial_window(cwnd × current_mtu)` (saturating_mul —
+    переполнение насичается, та же единица измерения, что референс
+    `NewBbrSender`); `UdpSendContext` — проактивная фрагментация
+    (`proactive_mtu`: серилизованный размер > порога ⇔ референс
+    `packet.go:201-205`) + реактивный TooLarge-ретрай (целое сообщение)
+    + ре-фрагментация при проактивном фрагменте выше лимита пути.
+  - `reject_unsupported` урезан до A4.2–A4.4: только `ports`/
+    `hop-interval` (A4.2), `realm-opts`/`ech-opts` (A4.3/A4.4).
+- **Проверено (гейты, exit 0):** `cargo test -p aeris-hysteria2` — 81 lib
+  + 7 + 14 интеграционных; `cargo test -p aeris-connect` — 119 lib +
+  интеграционные — все зелёные; `cargo fmt` чист; `cargo clippy
+  --all-targets -- -D warnings` — 0 (предупреждения только форка
+  boringtun — пред-состояние); `cargo check --workspace --all-targets
+  --locked` — чисто.
+- **Стенд-раунд** (:61104, оффициальный сервер v2.14.1 `9e09913`,
+  временный зонд — вне репозитория, D-37): базовая регрессия без
+  A4.1-ручек — 7/7; с ручками (`udp-mtu=500`, `cwnd=48`, окна 8/20 MiB)
+  — 7/7, включая новый `hy2_udp_mtu_proactive_roundtrip` (3000 B при
+  пороге 500 B, `MAX_DATAGRAM_SIZE` пира 1191 — e2e-сборка фрагментов
+  оффициальным сервером); порог-дефолт 1197 — UDP-тесты 3/3; brutal-
+  скорость 262144 B/s сохранена (256 KB/s за ~1.09–1.20 с).
+- **Не проверено и почему / ограничения (D-36):** `bbr-profile` инертен
+  (отклонение 4 задокументировано в `aeris-hysteria2::cc`); initial/max →
+  одно значение окна — приближение к quic-go-авто-тюнингу (задокументировано
+  в модульных доках); влияние `cwnd`/окон на скорость под нагрузкой — не
+  измерялось (стенд-раунд функциональный; тихий хост — F5, числа —
+  лист ручных); A4.2–A4.4 (hop/realm/ECH) — впереди.
+- **Следующий шаг:** A4.2 (port hopping: `HopSocket` — AsyncUdpSocket-
+  обёртка, udphop-семантика R1/R2, парсинг `ports`/`hop-interval` с
+  нормализацией mihomo R3, взаимоисключение с realm R4 + юниты +
+  стенд-раунд с DNAT-портами), затем A4.3 (realm-opts) → A4.4 (ECH).
+

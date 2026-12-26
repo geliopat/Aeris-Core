@@ -51,33 +51,50 @@ pub(crate) struct UdpSendContext {
     /// source must be thread-safe (the trait itself stays unbounded —
     /// ss2022 convention; the bound lives at the sharing site).
     rng: Mutex<Box<dyn Rng + Send>>,
+    /// Mihomo `udp-mtu` (референс sing-quic `UdpMTU`): проактивный порог
+    /// фрагментации (серилизованный размер сообщения). `None` = адаптивный
+    /// путь (целое сообщение → `TooLarge` → фрагментация по лимиту пира).
+    udp_mtu: Option<usize>,
 }
 
 impl UdpSendContext {
     /// Send one message with the reference `Send()` semantics: try the whole
     /// message first (PacketID=0); on `TooLarge`, re-send fragmented under a
-    /// fresh random PacketID (1..=0xFFFF).
+    /// fresh random PacketID (1..=0xFFFF). A configured `udp_mtu` (Mihomo
+    /// `udp-mtu`) fragments PROACTIVELY before the whole-message attempt
+    /// (референс `packet.go:201-205`: payload > mtu − header ⇔ серилизованный
+    /// размер > mtu).
     fn send_message(&self, msg: &UdpMessage) -> Result<()> {
         if msg.data.is_empty() {
             // Documented deviation: reject locally instead of letting the
             // peer reject the frame (ParseUDPMessage requires ≥1 data byte).
             return Err(Error::new(ErrorKind::InvalidFrame, "empty udp payload"));
         }
+        if let Some(mtu) = proactive_mtu(msg.size(), self.udp_mtu) {
+            return self.send_fragmented(msg, Some(mtu));
+        }
         let buf = frame::encode_udp_message(msg)?;
         match self.conn.send_datagram(Bytes::from(buf)) {
             Ok(()) => Ok(()),
-            Err(quinn::SendDatagramError::TooLarge) => self.send_fragmented(msg),
+            Err(quinn::SendDatagramError::TooLarge) => self.send_fragmented(msg, None),
             Err(e) => Err(map_send_error(e)),
         }
     }
 
-    /// Reference fragment path: fresh random PacketID, split to the peer's
-    /// CURRENT datagram limit (`max_datagram_size` tracks PMTU/peer limits).
-    fn send_fragmented(&self, msg: &UdpMessage) -> Result<()> {
-        let max = self
-            .conn
-            .max_datagram_size()
-            .ok_or(Error::new(ErrorKind::Unsupported, "datagram size unknown"))?;
+    /// Reference fragment path: fresh random PacketID, split to `configured`
+    /// (проактивный порог) либо к ТЕКУЩЕМУ лимиту датаграмм пира
+    /// (`max_datagram_size` tracks PMTU/peer limits). Fragment-отправка
+    /// слишком большого фрагмента: референс `packet.go:206-213` — при
+    /// `DatagramTooLarge` ре-фрагментация по лимиту из ошибки; здесь —
+    /// повторный проход по адаптивному пути (`configured = None`).
+    fn send_fragmented(&self, msg: &UdpMessage, configured: Option<usize>) -> Result<()> {
+        let max = match configured {
+            Some(mtu) => mtu,
+            None => self
+                .conn
+                .max_datagram_size()
+                .ok_or(Error::new(ErrorKind::Unsupported, "datagram size unknown"))?,
+        };
         let mut frag_msg = msg.clone();
         frag_msg.packet_id = random_packet_id(&self.rng)?;
         let frags = frag::fragment(&frag_msg, max).ok_or(Error::new(
@@ -86,12 +103,25 @@ impl UdpSendContext {
         ))?;
         for f in &frags {
             let buf = frame::encode_udp_message(f)?;
-            self.conn
-                .send_datagram(Bytes::from(buf))
-                .map_err(map_send_error)?;
+            match self.conn.send_datagram(Bytes::from(buf)) {
+                Ok(()) => {}
+                Err(quinn::SendDatagramError::TooLarge) if configured.is_some() => {
+                    // Проактивный порог выше реального лимита пути —
+                    // референс ре-фрагментирует по лимиту из ошибки.
+                    return self.send_fragmented(msg, None);
+                }
+                Err(e) => return Err(map_send_error(e)),
+            }
         }
         Ok(())
     }
+}
+
+/// Proactive fragmentation decision (референс `packet.go:201`:
+/// `buffer.Len() > c.udpMTU - message.headerSize()` ⇔ серилизованный
+/// размер сообщения > порога). `None` = целое сообщение.
+fn proactive_mtu(msg_size: usize, configured: Option<usize>) -> Option<usize> {
+    configured.filter(|mtu| msg_size > *mtu)
 }
 
 /// Reference `uint16(rand.Intn(0xFFFF)) + 1`: uniform over [1, 65535].
@@ -128,12 +158,17 @@ pub struct UdpSessionManager {
 impl UdpSessionManager {
     /// Spawn the manager with production randomness (OsRng). Requires a
     /// tokio runtime context (spawns the dispatch task, reference `go m.run()`).
-    pub(crate) fn spawn(conn: quinn::Connection) -> Arc<Self> {
-        Self::spawn_with(conn, Box::new(OsRng))
+    /// `udp_mtu` — проактивный порог фрагментации (Mihomo `udp-mtu`).
+    pub(crate) fn spawn(conn: quinn::Connection, udp_mtu: Option<usize>) -> Arc<Self> {
+        Self::spawn_with(conn, udp_mtu, Box::new(OsRng))
     }
 
     /// Spawn with an injected randomness source (tests).
-    pub fn spawn_with(conn: quinn::Connection, rng: Box<dyn Rng + Send>) -> Arc<Self> {
+    pub fn spawn_with(
+        conn: quinn::Connection,
+        udp_mtu: Option<usize>,
+        rng: Box<dyn Rng + Send>,
+    ) -> Arc<Self> {
         let sessions: Arc<Mutex<HashMap<u32, tokio::sync::mpsc::Sender<UdpMessage>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let dispatch_conn = conn.clone();
@@ -145,6 +180,7 @@ impl UdpSessionManager {
             // quinn::Connection — лёгкий Arc-хендл; клон для send-контекста.
             conn: conn.clone(),
             rng: Mutex::new(rng),
+            udp_mtu,
         });
         Arc::new(Self {
             conn,
@@ -322,5 +358,28 @@ impl std::fmt::Debug for UdpSession {
 fn deregister(sessions: &Arc<Mutex<HashMap<u32, tokio::sync::mpsc::Sender<UdpMessage>>>>, id: u32) {
     if let Ok(mut map) = sessions.lock() {
         map.remove(&id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proactive_mtu;
+
+    /// Референс `packet.go:201`: `buffer.Len() > c.udpMTU - headerSize()`
+    /// ⇔ серилизованный размер > порога → проактивная фрагментация.
+    #[test]
+    fn proactive_mtu_decision() {
+        // Порог не задан — всегда адаптивный путь (целое сообщение).
+        assert_eq!(proactive_mtu(5000, None), None);
+        // Задан порог: размер ≤ порога — целое сообщение.
+        assert_eq!(proactive_mtu(1197, Some(1197)), None);
+        assert_eq!(proactive_mtu(100, Some(1197)), None);
+        // Размер > порога — проактивная фрагментация по порогу.
+        // Граница: ровно порог+1 (сериализация = header + payload).
+        assert_eq!(proactive_mtu(1198, Some(1197)), Some(1197));
+        assert_eq!(proactive_mtu(5000, Some(1197)), Some(1197));
+        // Нулевой порог задан — любое непустое сообщение фрагментируется
+        // (валидация диапазона — на стороне диспетчера, крейт не молчит).
+        assert_eq!(proactive_mtu(1, Some(0)), Some(0));
     }
 }

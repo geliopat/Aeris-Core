@@ -93,6 +93,24 @@ pub struct ConnectOptions {
     /// тип (bbr — дефолт / reno), лимит отправки клиента и loss-компенсация
     /// brutal. Выбор — после auth (см. [`crate::cc`]).
     pub cc: CcConfig,
+    /// UDP-сессии порог фрагментации (Mihomo `udp-mtu` → референс sing-quic
+    /// `UdpMTU`): при заданном значении сообщение, чей сериализованный
+    /// размер больше порога, проактивно делится на фрагменты ≤ порога
+    /// (референс `packet.go:201-205`; дефолт референса 1197 = 1200−3).
+    /// `None` = адаптивный путь: целое сообщение, при `TooLarge` —
+    /// фрагментация по текущему лимиту пира (задокументированное отклонение:
+    /// наш дефолт приспосабливается к согласованному лимиту датаграмм, а не
+    /// фиксирует 1197).
+    pub udp_mtu: Option<usize>,
+    /// QUIC stream receive window (Mihomo `*-stream-receive-window` →
+    /// `TransportConfig::stream_receive_window`). quinn — одно значение
+    /// (нет initial/max-авто тюнинга quic-go); диспетчер маппит max первым,
+    /// затем initial (задокументированное приближение).
+    pub stream_receive_window: Option<u64>,
+    /// QUIC connection receive window (Mihomo `*-connection-receive-window`
+    /// → `TransportConfig::receive_window`); та же аппроксимация, что и
+    /// `stream_receive_window`.
+    pub connection_receive_window: Option<u64>,
 }
 
 impl ConnectOptions {
@@ -109,6 +127,9 @@ impl ConnectOptions {
             keep_alive_interval: Duration::from_secs(10),
             obfs: ObfsConfig::None,
             cc: CcConfig::default(),
+            udp_mtu: None,
+            stream_receive_window: None,
+            connection_receive_window: None,
         }
     }
 
@@ -142,6 +163,9 @@ impl std::fmt::Debug for ConnectOptions {
             .field("keep_alive_interval", &self.keep_alive_interval)
             .field("obfs", &self.obfs)
             .field("cc", &self.cc)
+            .field("udp_mtu", &self.udp_mtu)
+            .field("stream_receive_window", &self.stream_receive_window)
+            .field("connection_receive_window", &self.connection_receive_window)
             .finish()
     }
 }
@@ -282,6 +306,25 @@ pub async fn connect(
     // --- QUIC transport: quinn defaults + keep-alive (reference client) ---
     let mut transport = TransportConfig::default();
     transport.keep_alive_interval(Some(opts.keep_alive_interval));
+    // Flow-control windows (Mihomo `*-window` поля → ручки quinn; значения
+    // выше VarInt::MAX — fail-closed: референс передаёт как есть, наша
+    // дисциплина AGENTS §4 запрещает тихую деградацию конфигурации).
+    if let Some(v) = opts.stream_receive_window {
+        transport.stream_receive_window(VarInt::try_from(v).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidConfig,
+                "stream receive window exceeds VarInt range",
+            )
+        })?);
+    }
+    if let Some(v) = opts.connection_receive_window {
+        transport.receive_window(VarInt::try_from(v).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidConfig,
+                "connection receive window exceeds VarInt range",
+            )
+        })?);
+    }
     // CC: сменяемый контроллер. Референс меняет CC на живом соединении после
     // auth (`SetCongestionControl` — фича форка quic-go); quinn фиксирует
     // фабрику при dial → делегирующая обёртка + общий хэндл (см. `crate::cc`,
@@ -290,6 +333,7 @@ pub async fn connect(
     transport.congestion_controller_factory(Arc::new(SwapCcFactory {
         shared: Arc::clone(&cc_shared),
         cc_type: opts.cc.cc_type,
+        cwnd_packets: opts.cc.cwnd_packets,
     }));
     let mut client_config = ClientConfig::new(Arc::new(quic_crypto));
     client_config.transport_config(Arc::new(transport));
@@ -363,7 +407,7 @@ pub async fn connect(
 
     // --- UDP session manager only when enabled (reference clientImpl) ---
     let udp = if info.udp_enabled {
-        Some(UdpSessionManager::spawn(conn.clone()))
+        Some(UdpSessionManager::spawn(conn.clone(), opts.udp_mtu))
     } else {
         None
     };
@@ -534,6 +578,7 @@ mod tests {
             cc_type: crate::cc::CcType::Reno,
             max_tx: 1_000_000,
             disable_loss_compensation: true,
+            cwnd_packets: None,
         };
         let opts = ConnectOptions::new("sni.example", "secret").with_cc(cc);
         assert_eq!(opts.cc, cc);

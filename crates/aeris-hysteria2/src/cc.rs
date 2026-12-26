@@ -129,6 +129,12 @@ pub struct CcConfig {
     /// Отключить loss-компенсацию brutal (референс
     /// `BandwidthConfig.DisableLossCompensation`).
     pub disable_loss_compensation: bool,
+    /// Начальное окно BBR в датаграммах (Mihomo `cwnd` → референс
+    /// `congestion.go:17-19`: 0 → 32; `NewBbrSender` умножает на размер
+    /// датаграммы — [`SwapCcFactory`] применяет к `current_mtu` первого
+    /// build). `None` = дефолт 32 (паритет Mihomo). На reno не влияет
+    /// (референс `cwnd` — параметр BBR-ветки).
+    pub cwnd_packets: Option<u64>,
 }
 
 impl Default for CcConfig {
@@ -137,6 +143,7 @@ impl Default for CcConfig {
             cc_type: CcType::Bbr,
             max_tx: 0,
             disable_loss_compensation: false,
+            cwnd_packets: None,
         }
     }
 }
@@ -532,6 +539,9 @@ impl Controller for SwapController {
 pub(crate) struct SwapCcFactory {
     pub(crate) shared: Arc<SharedCc>,
     pub(crate) cc_type: CcType,
+    /// Mihomo `cwnd` (датаграммы; `None` → дефолт 32 — паритет
+    /// `congestion.go:17-19`). Применяется к BBR initial window.
+    pub(crate) cwnd_packets: Option<u64>,
 }
 
 impl ControllerFactory for SwapCcFactory {
@@ -543,7 +553,12 @@ impl ControllerFactory for SwapCcFactory {
                 // Первый build — сконфигурированный CC (до auth). Если подмена
                 // уже случилась (недостижимо: auth после dial), текущий
                 // контроллер сохраняется.
-                *guard = Some(build_configured(self.cc_type, now, current_mtu));
+                *guard = Some(build_configured(
+                    self.cc_type,
+                    self.cwnd_packets,
+                    now,
+                    current_mtu,
+                ));
             }
         }
         Box::new(SwapController {
@@ -552,10 +567,33 @@ impl ControllerFactory for SwapCcFactory {
     }
 }
 
+/// Дефолт Mihomo `cwnd` (датаграммы): `congestion.go:17-19` — 0 → 32.
+const DEFAULT_CWND_PACKETS: u64 = 32;
+
 /// Сконфигурированный CC из quinn-proto (отклонение 4 — см. доку модуля).
-fn build_configured(cc_type: CcType, now: Instant, mtu: u16) -> Box<dyn Controller> {
+///
+/// BBR initial window: референс `NewBbrSender(initialPacketSize,
+/// ByteCount(cwnd), profile)` умножает `cwnd` (датаграммы) на размер
+/// датаграммы; здесь `cwnd_packets` (дефолт 32) × `current_mtu` первого
+/// build — та же единица измерения. `bbr-profile` (conservative/standard/
+/// aggressive) у quinn-proto `BbrConfig` отсутствует (единственная ручка —
+/// `initial_window`); профиль — локальное решение отправителя, на wire не
+/// влияет (отклонение 4): парсинг/валидация — на стороне диспетчера,
+/// значение инертно (задокументировано в PARITY/STATUS).
+fn build_configured(
+    cc_type: CcType,
+    cwnd_packets: Option<u64>,
+    now: Instant,
+    mtu: u16,
+) -> Box<dyn Controller> {
     match cc_type {
-        CcType::Bbr => Arc::new(quinn::congestion::BbrConfig::default()).build(now, mtu),
+        CcType::Bbr => {
+            let cwnd = cwnd_packets.unwrap_or(DEFAULT_CWND_PACKETS);
+            let initial_window = cwnd.saturating_mul(u64::from(mtu));
+            let mut cfg = quinn::congestion::BbrConfig::default();
+            cfg.initial_window(initial_window);
+            Arc::new(cfg).build(now, mtu)
+        }
         CcType::Reno => Arc::new(quinn::congestion::NewRenoConfig::default()).build(now, mtu),
     }
 }
@@ -619,6 +657,7 @@ mod tests {
             cc_type: CcType::Bbr,
             max_tx: 1_000_000,
             disable_loss_compensation: false,
+            cwnd_packets: None,
         };
         // rx_auto игнорирует и serverRx, и max_tx.
         assert_eq!(
@@ -865,6 +904,7 @@ mod tests {
         let factory = Arc::new(SwapCcFactory {
             shared: Arc::clone(&shared),
             cc_type: CcType::Reno,
+            cwnd_packets: None,
         });
         let now = Instant::now();
         let c1 = factory.clone().build(now, 1200);
@@ -887,6 +927,39 @@ mod tests {
         assert_eq!(cc.cc_type, CcType::Bbr);
         assert_eq!(cc.max_tx, 0);
         assert!(!cc.disable_loss_compensation);
+        // Mihomo `cwnd`: 0 → 32 (congestion.go:17-19) — здесь None = дефолт.
+        assert_eq!(cc.cwnd_packets, None);
+        assert_eq!(DEFAULT_CWND_PACKETS, 32);
         assert_eq!(CcType::default(), CcType::Bbr);
+    }
+
+    // --- cwnd → BBR initial window (Mihomo `cwnd`, датаграммы) ---
+
+    /// Референс `NewBbrSender(initialPacketSize, ByteCount(cwnd), profile)`:
+    /// начальное окно = cwnd × размер датаграммы. Здесь та же единица —
+    /// `cwnd_packets × current_mtu` первого build.
+    #[test]
+    fn build_configured_bbr_initial_window_from_cwnd() {
+        let now = Instant::now();
+        // Явный cwnd: окно = cwnd × mtu (проверяется косвенно — контроллер
+        // BBR стартует в Startup с этим initial window).
+        let c = build_configured(CcType::Bbr, Some(64), now, 1200);
+        assert_eq!(c.initial_window(), 64 * 1200);
+        // Дефолт Mihomo: 32 × mtu.
+        let d = build_configured(CcType::Bbr, None, now, 1200);
+        assert_eq!(d.initial_window(), 32 * 1200);
+        // Reno: cwnd не влияет (референс — параметр BBR-ветки).
+        let r = build_configured(CcType::Reno, Some(64), now, 1200);
+        let r2 = build_configured(CcType::Reno, None, now, 1200);
+        assert_eq!(r.window(), r2.window());
+    }
+
+    #[test]
+    fn build_configured_bbr_cwnd_overflow_saturates() {
+        let now = Instant::now();
+        // u64::MAX датаграмм × mtu — насыщение без паники (конфиг
+        // диспетчера ограничивает диапазон, но крейт fail-safe).
+        let c = build_configured(CcType::Bbr, Some(u64::MAX), now, 1200);
+        assert_eq!(c.initial_window(), u64::MAX);
     }
 }
