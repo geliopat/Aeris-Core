@@ -11,13 +11,15 @@
 //! lives in [`obf`]; clean-room semantics per the pinned reference
 //! `amneziawg-go` `1015ffbe5c7c17b1911521bdd9c8f63b8bfc5c11` (D-26).
 
+#![forbid(unsafe_code)]
+
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use boringtun::noise::Tunn;
 use boringtun::x25519;
 use thiserror::Error;
 
 pub mod obf;
-pub use obf::{HpkAlign, Obfuscator};
+pub use obf::Obfuscator;
 
 /// One WireGuard proxy as presented by Mihomo-style configuration.
 ///
@@ -44,6 +46,76 @@ pub struct WireGuardProxyConfig {
     pub reserved: Option<[u8; 3]>,
 }
 
+/// One inclusive `[lo, hi]` range of u32 header values — clean-room
+/// equivalent of the reference `UintRange` (noise-types.go @ 1015ffbe).
+/// A single value is stored as `v-v`; `FromString`/`Contains`/`PickOne`
+/// semantics are mirrored exactly (see methods).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UintRange {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl UintRange {
+    /// Single-value range `v-v`.
+    pub fn new(v: u32) -> Self {
+        Self { lo: v, hi: v }
+    }
+
+    /// Inclusive containment check (reference `Contains`).
+    pub fn contains(&self, v: u32) -> bool {
+        self.lo <= v && v <= self.hi
+    }
+
+    /// Pairwise overlap (reference `Overlap`: `l_lo <= r_hi && r_lo <= l_hi`;
+    /// touching bounds count as overlap — the reference rejects them).
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.lo <= other.hi && other.lo <= self.hi
+    }
+
+    /// Uniform random value within `[lo, hi]` (reference `PickOne`:
+    /// `lo + fastrandn(hi - lo + 1)`, where `fastrandn(n) ∈ [0, n-1]`).
+    pub fn pick_one(&self) -> u32 {
+        use rand::Rng as _;
+        rand::rngs::OsRng.gen_range(self.lo..=self.hi)
+    }
+
+    /// Parse the reference string form (`FromString`, noise-types.go:106-131):
+    /// `"5"` (single value) or `"2-7"` (inclusive range). More than two
+    /// `-`-separated parts, non-numeric parts and `hi < lo` are rejected
+    /// (fail-closed). Surrounding whitespace is trimmed — consistent with
+    /// the conf line parser.
+    pub fn parse(s: &str) -> Option<Self> {
+        let mut parts = s.split('-');
+        let lo_s = parts.next()?.trim();
+        let hi_s = match parts.next() {
+            Some(hi) => {
+                if parts.next().is_some() {
+                    return None;
+                }
+                hi.trim()
+            }
+            None => lo_s,
+        };
+        let lo: u32 = lo_s.parse().ok()?;
+        let hi: u32 = hi_s.parse().ok()?;
+        if hi < lo {
+            return None;
+        }
+        Some(Self { lo, hi })
+    }
+}
+
+impl std::fmt::Display for UintRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.lo == self.hi {
+            write!(f, "{}", self.lo)
+        } else {
+            write!(f, "{}-{}", self.lo, self.hi)
+        }
+    }
+}
+
 /// Classic AmneziaWG obfuscation parameters (v1 wire format + AWG 2.0
 /// extensions).
 ///
@@ -52,7 +124,7 @@ pub struct WireGuardProxyConfig {
 /// fail-closed: unknown fields, inverted ranges, bad on/off values and
 /// HPK-with-short-padding are rejected explicitly; nothing is silently
 /// stripped. The wire layer applying these params lives in [`obf`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AmneziaWGParams {
     /// Jc: number of junk packets injected before the handshake.
     pub jc: u32,
@@ -64,11 +136,18 @@ pub struct AmneziaWGParams {
     pub s2: u32,
     pub s3: u32,
     pub s4: u32,
-    /// H1-H4: fake header byte patterns replacing handshake header fields.
-    pub h1: u32,
-    pub h2: u32,
-    pub h3: u32,
-    pub h4: u32,
+    /// H1-H4: fake header type values replacing the canonical WireGuard
+    /// message types on the wire. Each field is an inclusive range
+    /// (reference `UintRange`): TX draws one value uniformly per packet
+    /// (`PickOne`), RX accepts any value inside the range (`Contains`).
+    /// The canonical defaults (1/2/3/4) keep the obfuscation layer
+    /// wire-transparent, so a default param set behaves as plain
+    /// WireGuard (the derived-`0` default previously corrupted the type
+    /// bytes of every packet).
+    pub h1: UintRange,
+    pub h2: UintRange,
+    pub h3: UintRange,
+    pub h4: UintRange,
     /// AWG 2.0: HeaderProtectionKey (32 bytes) — ChaCha20 header cipher.
     pub header_protection_key: Option<[u8; 32]>,
     /// AWG 2.0: RandomTrailers — random-size tails on handshake messages.
@@ -84,6 +163,36 @@ pub struct AmneziaWGParams {
     pub max_handshake_attempts: Option<(u32, u32)>,
     /// AWG 2.0: pre-handshake obfuscation chains (I1-I5), syntax-validated.
     pub chains: Vec<(&'static str, Vec<ObfChainSegment>)>,
+}
+
+impl Default for AmneziaWGParams {
+    fn default() -> Self {
+        Self {
+            jc: 0,
+            jmin: 0,
+            jmax: 0,
+            s1: 0,
+            s2: 0,
+            s3: 0,
+            s4: 0,
+            // Canonical WireGuard message types: the default parameter
+            // set must leave the wire format untouched (plain-WireGuard
+            // parity), unlike a derived-`0` default.
+            h1: UintRange::new(1),
+            h2: UintRange::new(2),
+            h3: UintRange::new(3),
+            h4: UintRange::new(4),
+            header_protection_key: None,
+            random_trailers: false,
+            disable_cookies: false,
+            rekey_after_time: None,
+            rekey_timeout: None,
+            reject_after_time: None,
+            keepalive_timeout: None,
+            max_handshake_attempts: None,
+            chains: Vec::new(),
+        }
+    }
 }
 
 /// Fail-closed validation errors for [`WireGuardProxyConfig`].
@@ -136,6 +245,14 @@ pub enum WireGuardConfigError {
     /// An I1-I5 chain `<b ...>` segment carries malformed hex.
     #[error("amneziawg: chain {field}: malformed literal hex")]
     BadChainHex { field: &'static str },
+    /// Two H1-H4 ranges overlap (reference uapi.go:861-868 rejects with
+    /// "headers must not overlap" — overlapping ranges make the RX type
+    /// detection ambiguous).
+    #[error("amneziawg: H ranges must not overlap ({left} vs {right})")]
+    HeadersOverlap {
+        left: &'static str,
+        right: &'static str,
+    },
 }
 
 /// One segment of an AWG 2.0 obfuscation chain (`<tag args>` syntax).
@@ -287,7 +404,7 @@ pub fn parse_amneziawg_params(lines: &[String]) -> Result<AmneziaWGParams, WireG
         // parse only for known numeric keys — otherwise non-numeric known
         // keys (Address/DNS) would leak as numeric-parse errors.
         match key {
-            "Jc" | "Jmin" | "Jmax" | "S1" | "S2" | "S3" | "S4" | "H1" | "H2" | "H3" | "H4" => {
+            "Jc" | "Jmin" | "Jmax" | "S1" | "S2" | "S3" | "S4" => {
                 let num: u32 =
                     value
                         .parse()
@@ -301,11 +418,29 @@ pub fn parse_amneziawg_params(lines: &[String]) -> Result<AmneziaWGParams, WireG
                     "S1" => params.s1 = num,
                     "S2" => params.s2 = num,
                     "S3" => params.s3 = num,
-                    "S4" => params.s4 = num,
-                    "H1" => params.h1 = num,
-                    "H2" => params.h2 = num,
-                    "H3" => params.h3 = num,
-                    _ => params.h4 = num,
+                    _ => params.s4 = num,
+                }
+            }
+            "H1" | "H2" | "H3" | "H4" => {
+                // H fields carry inclusive ranges — a single value ("5")
+                // or "lo-hi" ("2-7"), the reference UintRange::FromString
+                // grammar. Fail-closed on any other shape.
+                let field: &'static str = match key {
+                    "H1" => "H1",
+                    "H2" => "H2",
+                    "H3" => "H3",
+                    _ => "H4",
+                };
+                let range =
+                    UintRange::parse(value).ok_or_else(|| WireGuardConfigError::BadRange {
+                        field,
+                        value: value.to_owned(),
+                    })?;
+                match field {
+                    "H1" => params.h1 = range,
+                    "H2" => params.h2 = range,
+                    "H3" => params.h3 = range,
+                    _ => params.h4 = range,
                 }
             }
             "Address" | "DNS" | "PrivateKey" | "Table" | "MTU" => {}
@@ -385,6 +520,30 @@ pub fn parse_amneziawg_params(lines: &[String]) -> Result<AmneziaWGParams, WireG
             jmin: params.jmin,
             jmax: params.jmax,
         });
+    }
+    // H1-H4 ranges must not overlap (reference uapi.go:861-868). The
+    // check runs against the effective set: canonical defaults fill any
+    // omission, so a partial config whose custom range covers a default
+    // fails closed. Documented divergence: the reference's zero-range
+    // defaults are a uapi transport artifact — there, two unset headers
+    // (0-0 vs 0-0) overlap and ANY partial config is rejected, so the
+    // effective strictness is equivalent for full configs and stricter
+    // (never looser) for partial ones.
+    let hs = [
+        ("H1", params.h1),
+        ("H2", params.h2),
+        ("H3", params.h3),
+        ("H4", params.h4),
+    ];
+    for i in 0..hs.len() {
+        for j in (i + 1)..hs.len() {
+            if hs[i].1.overlaps(&hs[j].1) {
+                return Err(WireGuardConfigError::HeadersOverlap {
+                    left: hs[i].0,
+                    right: hs[j].0,
+                });
+            }
+        }
     }
     // HPK nonce consumes 12 prefix bytes (reference uapi.go constraint).
     if params.header_protection_key.is_some() {
@@ -652,7 +811,96 @@ mod tests {
         let p = parse_amneziawg_params(&lines).expect("classic params must parse");
         assert_eq!((p.jc, p.jmin, p.jmax), (5, 10, 50));
         assert_eq!((p.s1, p.s4), (12, 12));
-        assert_eq!((p.h1, p.h4), (1, 4));
+        assert_eq!(p.h1, UintRange::new(1));
+        assert_eq!(p.h4, UintRange::new(4));
+    }
+
+    /// H fields accept the reference UintRange grammar: single value or
+    /// inclusive "lo-hi" range (A8.1 defect 5 — ranges were unrepresented).
+    #[test]
+    fn amneziawg_h_ranges_parse() {
+        let lines = conf_lines(&[("H1", "2-7"), ("H2", "9"), ("H3", "11-11"), ("H4", "20-30")]);
+        let p = parse_amneziawg_params(&lines).expect("H ranges must parse");
+        assert_eq!(p.h1, UintRange { lo: 2, hi: 7 });
+        assert_eq!(p.h2, UintRange::new(9));
+        assert_eq!(p.h3, UintRange::new(11));
+        assert_eq!(p.h4, UintRange { lo: 20, hi: 30 });
+        assert_eq!(p.h1.to_string(), "2-7");
+        assert_eq!(p.h3.to_string(), "11");
+    }
+
+    #[test]
+    fn amneziawg_h_bad_shapes_rejected() {
+        // Inverted range.
+        let err = parse_amneziawg_params(&conf_lines(&[("H1", "7-2")]))
+            .expect_err("inverted H range must fail");
+        assert!(matches!(err, WireGuardConfigError::BadRange { .. }));
+        // Non-numeric.
+        let err = parse_amneziawg_params(&conf_lines(&[("H1", "x")]))
+            .expect_err("non-numeric H must fail");
+        assert!(matches!(err, WireGuardConfigError::BadRange { .. }));
+        // Three parts ("1-2-3") — more than the reference allows.
+        let err = parse_amneziawg_params(&conf_lines(&[("H1", "1-2-3")]))
+            .expect_err("three-part H must fail");
+        assert!(matches!(err, WireGuardConfigError::BadRange { .. }));
+    }
+
+    /// H1-H4 ranges must not overlap (reference uapi.go:861-868).
+    #[test]
+    fn amneziawg_h_overlap_rejected() {
+        let err = parse_amneziawg_params(&conf_lines(&[("H1", "1-5"), ("H2", "4-9")]))
+            .expect_err("overlapping H ranges must fail");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::HeadersOverlap {
+                left: "H1",
+                right: "H2"
+            }
+        ));
+        // Touching bounds overlap per the reference `Overlap` predicate.
+        let err = parse_amneziawg_params(&conf_lines(&[("H3", "5-9"), ("H4", "9-12")]))
+            .expect_err("touching H bounds must fail");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::HeadersOverlap {
+                left: "H3",
+                right: "H4"
+            }
+        ));
+        // Disjoint ranges parse. All four explicit: the check runs
+        // against the effective set (canonical defaults H2=2/H3=3/H4=4
+        // fill any omission, so a partial "H1=1-3" would overlap the
+        // default H3=3 and fail closed — documented divergence: the
+        // reference's zero-range defaults are a uapi transport artifact
+        // that rejects any partial config with two unset headers).
+        let p = parse_amneziawg_params(&conf_lines(&[
+            ("H1", "1-3"),
+            ("H2", "5-7"),
+            ("H3", "9"),
+            ("H4", "11"),
+        ]))
+        .expect("disjoint ranges must parse");
+        assert!(!p.h1.overlaps(&p.h2));
+    }
+
+    #[test]
+    fn uint_range_grammar() {
+        assert_eq!(UintRange::parse("5"), Some(UintRange::new(5)));
+        assert_eq!(UintRange::parse(" 5 "), Some(UintRange::new(5)));
+        assert_eq!(UintRange::parse("2-7"), Some(UintRange { lo: 2, hi: 7 }));
+        assert_eq!(UintRange::parse("7-7"), Some(UintRange::new(7)));
+        assert_eq!(UintRange::parse("7-2"), None);
+        assert_eq!(UintRange::parse(""), None);
+        assert_eq!(UintRange::parse("-3"), None);
+        assert_eq!(UintRange::parse("1-2-3"), None);
+        assert_eq!(UintRange::parse("x"), None);
+        assert_eq!(UintRange::parse("4294967296"), None); // > u32
+        // PickOne stays inside the range (statistical spot-check).
+        let r = UintRange { lo: 10, hi: 12 };
+        for _ in 0..64 {
+            assert!((10..=12).contains(&r.pick_one()));
+        }
+        assert_eq!(UintRange::new(3).pick_one(), 3);
     }
 
     #[test]

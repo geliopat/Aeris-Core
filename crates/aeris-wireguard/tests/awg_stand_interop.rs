@@ -14,7 +14,7 @@
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
-use aeris_wireguard::{HpkAlign, Obfuscator, WireGuardProxyConfig, parse_amneziawg_params};
+use aeris_wireguard::{Obfuscator, WireGuardProxyConfig, parse_amneziawg_params};
 
 /// Minimal wg-quick conf parser for the fields this gate needs.
 struct Conf {
@@ -430,13 +430,6 @@ fn handshake_against_owner_stand() {
     // endpoint may be behind NAT, so resolution failure is non-fatal.
     let server_ip = conf.endpoint_host.parse::<std::net::IpAddr>().ok();
 
-    // Probe each alignment mode that is plausible for the stand.
-    let modes: &[HpkAlign] = if hpk.is_some() {
-        &[HpkAlign::Symmetric, HpkAlign::ReferenceCompat]
-    } else {
-        &[HpkAlign::Symmetric]
-    };
-
     let mut tunn = cfg.build_tunn(0);
     let mut buf = [0u8; 1500];
     let plaintext = [0u8; 64]; // minimal payload triggers initiation
@@ -446,124 +439,119 @@ fn handshake_against_owner_stand() {
         other => panic!("expected handshake initiation, got {other:?}"),
     };
 
-    for mode in modes {
-        let obf = Obfuscator::new(obf_params.clone(), hpk).with_align(*mode);
-        let batch = obf
-            .obfuscate_out(&plain_packet)
-            .expect("obfuscate initiation");
-        // Reference batch order: junk first, then the handshake.
-        for pkt in &batch {
-            socket
-                .send_to(pkt, (conf.endpoint_host.as_str(), conf.endpoint_port))
-                .expect("udp send");
-        }
-        eprintln!(
-            "mode={mode:?} sent batch: {} packets, last size {}",
-            batch.len(),
-            batch.last().map(|p| p.len()).unwrap_or(0)
-        );
+    // Single verified alignment (aeris-wireguard module docs; reference
+    // re-verified @ 1015ffbe on 26.12, stand gate 23.12 agreed both
+    // directions — the removed ReferenceCompat replicated a behaviour
+    // the pinned reference does not have).
+    let obf = Obfuscator::new(obf_params.clone(), hpk);
+    let batch = obf
+        .obfuscate_out(&plain_packet)
+        .expect("obfuscate initiation");
+    // Reference batch order: junk first, then the handshake.
+    for pkt in &batch {
+        socket
+            .send_to(pkt, (conf.endpoint_host.as_str(), conf.endpoint_port))
+            .expect("udp send");
+    }
+    eprintln!(
+        "sent batch: {} packets, last size {}",
+        batch.len(),
+        batch.last().map(|p| p.len()).unwrap_or(0)
+    );
 
-        // Wait for the server's reply (response or cookie reply).
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            match socket.recv(&mut buf) {
-                Ok(n) => {
-                    let wire = &buf[..n];
-                    eprintln!("received {} bytes from stand", n);
-                    let mut owned = wire.to_vec();
-                    match obf.deobfuscate_in(&mut owned) {
-                        Some(msg) => {
-                            eprintln!(
-                                "deobfuscated: type={} size={}",
-                                u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]),
-                                msg.len()
-                            );
-                            // Feed boringtun: a response completes the
-                            // client side of Noise_XX.
-                            let res = tunn.decapsulate(server_ip, &msg, &mut buf);
-                            eprintln!("boringtun result: {res:?}");
-                            assert!(
-                                !matches!(res, boringtun::noise::TunnResult::Err(_)),
-                                "server reply must consume cleanly, got {res:?}"
-                            );
+    // Wait for the server's reply (response or cookie reply).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match socket.recv(&mut buf) {
+            Ok(n) => {
+                let wire = &buf[..n];
+                eprintln!("received {} bytes from stand", n);
+                let mut owned = wire.to_vec();
+                match obf.deobfuscate_in(&mut owned) {
+                    Some(msg) => {
+                        eprintln!(
+                            "deobfuscated: type={} size={}",
+                            u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]),
+                            msg.len()
+                        );
+                        // Feed boringtun: a response completes the
+                        // client side of Noise_XX.
+                        let res = tunn.decapsulate(server_ip, &msg, &mut buf);
+                        eprintln!("boringtun result: {res:?}");
+                        assert!(
+                            !matches!(res, boringtun::noise::TunnResult::Err(_)),
+                            "server reply must consume cleanly, got {res:?}"
+                        );
 
-                            // Full loop: send boringtun's confirmation
-                            // packet, then real data, and demand a
-                            // decrypted tunnel reply — proves the whole
-                            // pipeline end-to-end (obfuscation + Noise).
-                            if let boringtun::noise::TunnResult::WriteToNetwork(confirm) = res {
-                                let confirm_vec = confirm.to_vec();
-                                // Canonical form proven on prod: the server
-                                // consumes the un-obfuscated confirm directly.
-                                socket
-                                    .send_to(
-                                        &confirm_vec,
-                                        (conf.endpoint_host.as_str(), conf.endpoint_port),
-                                    )
-                                    .expect("send confirm");
-                                eprintln!("confirm sent ({} bytes)", confirm_vec.len());
+                        // Full loop: send boringtun's confirmation
+                        // packet, then real data, and demand a
+                        // decrypted tunnel reply — proves the whole
+                        // pipeline end-to-end (obfuscation + Noise).
+                        if let boringtun::noise::TunnResult::WriteToNetwork(confirm) = res {
+                            let confirm_vec = confirm.to_vec();
+                            // Canonical form proven on prod: the server
+                            // consumes the un-obfuscated confirm directly.
+                            socket
+                                .send_to(
+                                    &confirm_vec,
+                                    (conf.endpoint_host.as_str(), conf.endpoint_port),
+                                )
+                                .expect("send confirm");
+                            eprintln!("confirm sent ({} bytes)", confirm_vec.len());
 
-                                // Real traffic gate, two-stage probe from the
-                                // client tunnel address: first an ICMP echo to
-                                // 1.1.1.1; if nothing returns within the window,
-                                // a DNS query to 1.1.1.1 (public resolvers
-                                // answer everyone, and ICMP is often filtered
-                                // server-side while UDP/53 forwarding is the
-                                // default VPN shape). A decrypted reply proves
-                                // forwarded traffic end-to-end.
-                                let tunnel_ip: [u8; 4] = conf
-                                    .interface_address
-                                    .as_deref()
-                                    .and_then(|a| a.parse::<std::net::Ipv4Addr>().ok())
-                                    .map(|ip| ip.octets())
-                                    .unwrap_or([127, 0, 0, 1]);
-                                let ping_id: u16 = 0x4b1f;
-                                let dns_txid: u16 = 0xa317;
+                            // Real traffic gate, two-stage probe from the
+                            // client tunnel address: first an ICMP echo to
+                            // 1.1.1.1; if nothing returns within the window,
+                            // a DNS query to 1.1.1.1 (public resolvers
+                            // answer everyone, and ICMP is often filtered
+                            // server-side while UDP/53 forwarding is the
+                            // default VPN shape). A decrypted reply proves
+                            // forwarded traffic end-to-end.
+                            let tunnel_ip: [u8; 4] = conf
+                                .interface_address
+                                .as_deref()
+                                .and_then(|a| a.parse::<std::net::Ipv4Addr>().ok())
+                                .map(|ip| ip.octets())
+                                .unwrap_or([127, 0, 0, 1]);
+                            let ping_id: u16 = 0x4b1f;
+                            let dns_txid: u16 = 0xa317;
 
-                                let send_probe =
-                                    |tunn: &mut boringtun::noise::Tunn,
-                                     pkt: &[u8]|
-                                     -> std::io::Result<()> {
-                                        let mut data_buf = [0u8; 1500];
-                                        if let boringtun::noise::TunnResult::WriteToNetwork(b) =
-                                            tunn.encapsulate(pkt, &mut data_buf)
-                                        {
-                                            for p in obf.obfuscate_out(b).expect("obfuscate probe")
-                                            {
-                                                socket.send_to(
-                                                    p.as_slice(),
-                                                    (
-                                                        conf.endpoint_host.as_str(),
-                                                        conf.endpoint_port,
-                                                    ),
-                                                )?;
-                                            }
-                                            Ok(())
-                                        } else {
-                                            Err(std::io::Error::other("expected encrypted data"))
-                                        }
-                                    };
+                            let send_probe = |tunn: &mut boringtun::noise::Tunn,
+                                              pkt: &[u8]|
+                             -> std::io::Result<()> {
+                                let mut data_buf = [0u8; 1500];
+                                if let boringtun::noise::TunnResult::WriteToNetwork(b) =
+                                    tunn.encapsulate(pkt, &mut data_buf)
+                                {
+                                    for p in obf.obfuscate_out(b).expect("obfuscate probe") {
+                                        socket.send_to(
+                                            p.as_slice(),
+                                            (conf.endpoint_host.as_str(), conf.endpoint_port),
+                                        )?;
+                                    }
+                                    Ok(())
+                                } else {
+                                    Err(std::io::Error::other("expected encrypted data"))
+                                }
+                            };
 
-                                let mut wait_reply =
-                                    |tunn: &mut boringtun::noise::Tunn,
-                                     secs: u64|
-                                     -> Option<Vec<u8>> {
-                                        let deadline = Instant::now() + Duration::from_secs(secs);
-                                        while Instant::now() < deadline {
-                                            match socket.recv(&mut buf) {
-                                                Ok(n) => {
-                                                    eprintln!(
-                                                        "probe-window raw ({n} bytes): {:x?}",
-                                                        &buf[..n.min(48)]
-                                                    );
-                                                    let mut owned = buf[..n].to_vec();
-                                                    if let Some(msg) =
-                                                        obf.deobfuscate_in(&mut owned)
-                                                    {
-                                                        let mut dec = [0u8; 2048];
-                                                        let res2 = tunn
-                                                            .decapsulate(server_ip, &msg, &mut dec);
-                                                        match res2 {
+                            let mut wait_reply = |tunn: &mut boringtun::noise::Tunn,
+                                                  secs: u64|
+                             -> Option<Vec<u8>> {
+                                let deadline = Instant::now() + Duration::from_secs(secs);
+                                while Instant::now() < deadline {
+                                    match socket.recv(&mut buf) {
+                                        Ok(n) => {
+                                            eprintln!(
+                                                "probe-window raw ({n} bytes): {:x?}",
+                                                &buf[..n.min(48)]
+                                            );
+                                            let mut owned = buf[..n].to_vec();
+                                            if let Some(msg) = obf.deobfuscate_in(&mut owned) {
+                                                let mut dec = [0u8; 2048];
+                                                let res2 =
+                                                    tunn.decapsulate(server_ip, &msg, &mut dec);
+                                                match res2 {
                                                             boringtun::noise::TunnResult::WriteToTunnelV4(plain, addr) => {
                                                                 eprintln!("TUNNEL REPLY: {} bytes from {addr}", plain.len());
                                                                 return Some(plain.to_vec());
@@ -590,207 +578,200 @@ fn handshake_against_owner_stand() {
                                                                 eprintln!("probe-window decapsulate result: {other:?}");
                                                             }
                                                         }
-                                                    } else {
-                                                        eprintln!(
-                                                            "probe-window packet: no class match ({n} bytes)"
-                                                        );
-                                                    }
-                                                }
-                                                Err(_) => break,
-                                            }
-                                        }
-                                        None
-                                    };
-
-                                // AERIS_AWG_PROBES=SYN: skip the ICMP/DNS
-                                // phase entirely, isolate the TCP-SYN probe
-                                // for server-side capture correlation.
-                                let only_syn = std::env::var("AERIS_AWG_PROBES")
-                                    .map(|v| v.eq_ignore_ascii_case("syn"))
-                                    .unwrap_or(false);
-                                let mut tunnel_reply = None;
-                                if !only_syn {
-                                    send_probe(
-                                        &mut tunn,
-                                        &icmp_ping(
-                                            tunnel_ip,
-                                            [1, 1, 1, 1],
-                                            ping_id,
-                                            1,
-                                            b"AerisAWG",
-                                        ),
-                                    )
-                                    .expect("send ping probe");
-                                    eprintln!("ping probe sent");
-                                    tunnel_reply = wait_reply(&mut tunn, 6);
-                                }
-                                if tunnel_reply.is_none() && !only_syn {
-                                    send_probe(
-                                        &mut tunn,
-                                        &dns_query(tunnel_ip, [1, 1, 1, 1], dns_txid),
-                                    )
-                                    .expect("send dns probe");
-                                    eprintln!("dns probe sent");
-                                    tunnel_reply = wait_reply(&mut tunn, 6);
-                                }
-                                if let Some(plain) = tunnel_reply {
-                                    assert!(plain.len() >= 28, "reply too short: {}", plain.len());
-                                    match plain[9] {
-                                        1 => {
-                                            assert_eq!(
-                                                plain[20], 0,
-                                                "reply must be echo-reply (type 0)"
-                                            );
-                                            assert_eq!(
-                                                &plain[24..26],
-                                                &ping_id.to_be_bytes(),
-                                                "reply id mismatch"
-                                            );
-                                            // Payload check is length-tolerant: the
-                                            // stand returned a 36-byte reply (8 payload
-                                            // bytes vs our 9) — server-side trim is not
-                                            // a client defect. Type/id/source match is
-                                            // the strict gate.
-                                            if plain.len() >= 37 {
-                                                assert_eq!(
-                                                    &plain[28..37],
-                                                    b"AerisAWG",
-                                                    "reply payload mismatch"
-                                                );
                                             } else {
                                                 eprintln!(
-                                                    "note: reply payload {} bytes (expected 9) — tolerating server trim",
-                                                    plain.len() - 28
+                                                    "probe-window packet: no class match ({n} bytes)"
                                                 );
                                             }
-                                            eprintln!(
-                                                "TRAFFIC GATE PASS: ICMP echo reply through the tunnel ({} bytes from {})",
-                                                plain.len(),
-                                                std::net::IpAddr::from([
-                                                    plain[12], plain[13], plain[14], plain[15]
-                                                ])
-                                            );
                                         }
-                                        17 => {
-                                            // DNS answer: UDP 53->53 from 1.1.1.1, txid echo.
-                                            assert_eq!(
-                                                &plain[22..24],
-                                                &53u16.to_be_bytes(),
-                                                "reply dport must be 53"
-                                            );
-                                            assert_eq!(
-                                                &plain[28..30],
-                                                &dns_txid.to_be_bytes(),
-                                                "dns txid mismatch"
-                                            );
-                                            eprintln!(
-                                                "TRAFFIC GATE PASS: DNS answer through the tunnel"
-                                            );
-                                        }
-                                        proto => panic!("unexpected reply protocol {proto}"),
-                                    }
-                                } else {
-                                    eprintln!(
-                                        "TRAFFIC PROBE: no reply within windows (server routing/forwarding unknown); handshake gate PASSED"
-                                    );
-                                }
-
-                                // Control probe: SYN to 1.1.1.1:443. Reachability
-                                // is proven by the ICMP gate, so if Cloudflare
-                                // answers SYN-ACK while YouTube stays silent,
-                                // our SYN shape is fine and the difference is
-                                // destination-side filtering (stage 6 diagnosis).
-                                {
-                                    let csport: u16 = 0x8f2b;
-                                    send_probe(
-                                        &mut tunn,
-                                        &tcp_syn(tunnel_ip, [1, 1, 1, 1], csport, 443, 0x5a17e002),
-                                    )
-                                    .expect("send control syn probe");
-                                    eprintln!("control syn probe sent to 1.1.1.1:443");
-                                    if let Some(reply) = wait_reply(&mut tunn, 6) {
-                                        if reply.len() >= 38 && reply[9] == 6 {
-                                            let rs = u16::from_be_bytes([reply[22], reply[23]]);
-                                            let fl = reply[33];
-                                            eprintln!(
-                                                "control syn reply: sport={rs} flags={fl:#04x} len={}",
-                                                reply.len()
-                                            );
-                                        } else {
-                                            eprintln!(
-                                                "control syn reply: not TCP (len={})",
-                                                reply.len()
-                                            );
-                                        }
-                                    } else {
-                                        eprintln!("control syn: no reply within 6s");
+                                        Err(_) => break,
                                     }
                                 }
+                                None
+                            };
 
-                                // Stage 3 (owner request, 23.12): real-world
-                                // destination — TCP SYN through the tunnel; a
-                                // SYN-ACK back proves forwarded TCP traffic to
-                                // a live destination. Target is overridable via
-                                // AERIS_AWG_TARGET_HOST (owner tests: youtube,
-                                // ipleak.net). Prefer a trusted resolver: the
-                                // local DNS returned a fake 198.18.0.0/15
-                                // address for youtube (adblock shape, 23.12).
-                                let target_host: String = std::env::var("AERIS_AWG_TARGET_HOST")
-                                    .unwrap_or_else(|_| "www.youtube.com".to_string());
-                                let yt4: Option<[u8; 4]> = dns_resolve_public(&target_host);
-                                let yt4 = match yt4 {
-                                    Some(ip) => ip,
-                                    None => {
-                                        eprintln!(
-                                            "WARN: no public A-record for {target_host} — TCP probe skipped (ICMP/control gates are authoritative)"
+                            // AERIS_AWG_PROBES=SYN: skip the ICMP/DNS
+                            // phase entirely, isolate the TCP-SYN probe
+                            // for server-side capture correlation.
+                            let only_syn = std::env::var("AERIS_AWG_PROBES")
+                                .map(|v| v.eq_ignore_ascii_case("syn"))
+                                .unwrap_or(false);
+                            let mut tunnel_reply = None;
+                            if !only_syn {
+                                send_probe(
+                                    &mut tunn,
+                                    &icmp_ping(tunnel_ip, [1, 1, 1, 1], ping_id, 1, b"AerisAWG"),
+                                )
+                                .expect("send ping probe");
+                                eprintln!("ping probe sent");
+                                tunnel_reply = wait_reply(&mut tunn, 6);
+                            }
+                            if tunnel_reply.is_none() && !only_syn {
+                                send_probe(
+                                    &mut tunn,
+                                    &dns_query(tunnel_ip, [1, 1, 1, 1], dns_txid),
+                                )
+                                .expect("send dns probe");
+                                eprintln!("dns probe sent");
+                                tunnel_reply = wait_reply(&mut tunn, 6);
+                            }
+                            if let Some(plain) = tunnel_reply {
+                                assert!(plain.len() >= 28, "reply too short: {}", plain.len());
+                                match plain[9] {
+                                    1 => {
+                                        assert_eq!(
+                                            plain[20], 0,
+                                            "reply must be echo-reply (type 0)"
                                         );
-                                        return;
-                                    }
-                                };
-                                eprintln!("tcp probe target: {target_host}");
-                                let yt_ip = std::net::IpAddr::from(yt4);
-                                let sport: u16 = 0x8f2a;
-                                let seq: u32 = 0x5a17e001;
-                                send_probe(&mut tunn, &tcp_syn(tunnel_ip, yt4, sport, 443, seq))
-                                    .expect("send tcp syn probe");
-                                eprintln!("tcp syn probe sent to {yt_ip}");
-                                if let Some(reply) = wait_reply(&mut tunn, 8) {
-                                    if reply.len() >= 38 && reply[9] == 6 {
-                                        let r_sport = u16::from_be_bytes([reply[22], reply[23]]);
-                                        let flags = reply[33];
-                                        if r_sport == sport
-                                            && (flags & 0x12) == 0x12
-                                            && reply[12..16] == yt4
-                                        {
-                                            eprintln!(
-                                                "TRAFFIC GATE PASS: TCP SYN-ACK from {target_host} ({yt_ip}) through the tunnel"
+                                        assert_eq!(
+                                            &plain[24..26],
+                                            &ping_id.to_be_bytes(),
+                                            "reply id mismatch"
+                                        );
+                                        // Payload check is length-tolerant: the
+                                        // stand returned a 36-byte reply (8 payload
+                                        // bytes vs our 9) — server-side trim is not
+                                        // a client defect. Type/id/source match is
+                                        // the strict gate.
+                                        if plain.len() >= 37 {
+                                            assert_eq!(
+                                                &plain[28..37],
+                                                b"AerisAWG",
+                                                "reply payload mismatch"
                                             );
                                         } else {
                                             eprintln!(
-                                                "WARN: target reply unexpected shape: sport={r_sport} flags={flags:#04x}"
+                                                "note: reply payload {} bytes (expected 9) — tolerating server trim",
+                                                plain.len() - 28
                                             );
                                         }
+                                        eprintln!(
+                                            "TRAFFIC GATE PASS: ICMP echo reply through the tunnel ({} bytes from {})",
+                                            plain.len(),
+                                            std::net::IpAddr::from([
+                                                plain[12], plain[13], plain[14], plain[15]
+                                            ])
+                                        );
+                                    }
+                                    17 => {
+                                        // DNS answer: UDP 53->53 from 1.1.1.1, txid echo.
+                                        assert_eq!(
+                                            &plain[22..24],
+                                            &53u16.to_be_bytes(),
+                                            "reply dport must be 53"
+                                        );
+                                        assert_eq!(
+                                            &plain[28..30],
+                                            &dns_txid.to_be_bytes(),
+                                            "dns txid mismatch"
+                                        );
+                                        eprintln!(
+                                            "TRAFFIC GATE PASS: DNS answer through the tunnel"
+                                        );
+                                    }
+                                    proto => panic!("unexpected reply protocol {proto}"),
+                                }
+                            } else {
+                                eprintln!(
+                                    "TRAFFIC PROBE: no reply within windows (server routing/forwarding unknown); handshake gate PASSED"
+                                );
+                            }
+
+                            // Control probe: SYN to 1.1.1.1:443. Reachability
+                            // is proven by the ICMP gate, so if Cloudflare
+                            // answers SYN-ACK while YouTube stays silent,
+                            // our SYN shape is fine and the difference is
+                            // destination-side filtering (stage 6 diagnosis).
+                            {
+                                let csport: u16 = 0x8f2b;
+                                send_probe(
+                                    &mut tunn,
+                                    &tcp_syn(tunnel_ip, [1, 1, 1, 1], csport, 443, 0x5a17e002),
+                                )
+                                .expect("send control syn probe");
+                                eprintln!("control syn probe sent to 1.1.1.1:443");
+                                if let Some(reply) = wait_reply(&mut tunn, 6) {
+                                    if reply.len() >= 38 && reply[9] == 6 {
+                                        let rs = u16::from_be_bytes([reply[22], reply[23]]);
+                                        let fl = reply[33];
+                                        eprintln!(
+                                            "control syn reply: sport={rs} flags={fl:#04x} len={}",
+                                            reply.len()
+                                        );
                                     } else {
                                         eprintln!(
-                                            "WARN: target reply not TCP SYN-ACK (len={})",
+                                            "control syn reply: not TCP (len={})",
                                             reply.len()
                                         );
                                     }
                                 } else {
-                                    eprintln!(
-                                        "WARN: no target reply within 8s (destination-side filtering possible; ICMP/DNS gates are authoritative)"
-                                    );
+                                    eprintln!("control syn: no reply within 6s");
                                 }
                             }
-                            return; // interop proven for this mode
+
+                            // Stage 3 (owner request, 23.12): real-world
+                            // destination — TCP SYN through the tunnel; a
+                            // SYN-ACK back proves forwarded TCP traffic to
+                            // a live destination. Target is overridable via
+                            // AERIS_AWG_TARGET_HOST (owner tests: youtube,
+                            // ipleak.net). Prefer a trusted resolver: the
+                            // local DNS returned a fake 198.18.0.0/15
+                            // address for youtube (adblock shape, 23.12).
+                            let target_host: String = std::env::var("AERIS_AWG_TARGET_HOST")
+                                .unwrap_or_else(|_| "www.youtube.com".to_string());
+                            let yt4: Option<[u8; 4]> = dns_resolve_public(&target_host);
+                            let yt4 = match yt4 {
+                                Some(ip) => ip,
+                                None => {
+                                    eprintln!(
+                                        "WARN: no public A-record for {target_host} — TCP probe skipped (ICMP/control gates are authoritative)"
+                                    );
+                                    return;
+                                }
+                            };
+                            eprintln!("tcp probe target: {target_host}");
+                            let yt_ip = std::net::IpAddr::from(yt4);
+                            let sport: u16 = 0x8f2a;
+                            let seq: u32 = 0x5a17e001;
+                            send_probe(&mut tunn, &tcp_syn(tunnel_ip, yt4, sport, 443, seq))
+                                .expect("send tcp syn probe");
+                            eprintln!("tcp syn probe sent to {yt_ip}");
+                            if let Some(reply) = wait_reply(&mut tunn, 8) {
+                                if reply.len() >= 38 && reply[9] == 6 {
+                                    let r_sport = u16::from_be_bytes([reply[22], reply[23]]);
+                                    let flags = reply[33];
+                                    if r_sport == sport
+                                        && (flags & 0x12) == 0x12
+                                        && reply[12..16] == yt4
+                                    {
+                                        eprintln!(
+                                            "TRAFFIC GATE PASS: TCP SYN-ACK from {target_host} ({yt_ip}) through the tunnel"
+                                        );
+                                    } else {
+                                        eprintln!(
+                                            "WARN: target reply unexpected shape: sport={r_sport} flags={flags:#04x}"
+                                        );
+                                    }
+                                } else {
+                                    eprintln!(
+                                        "WARN: target reply not TCP SYN-ACK (len={})",
+                                        reply.len()
+                                    );
+                                }
+                            } else {
+                                eprintln!(
+                                    "WARN: no target reply within 8s (destination-side filtering possible; ICMP/DNS gates are authoritative)"
+                                );
+                            }
                         }
-                        None => eprintln!("packet dropped (no class match)"),
+                        return; // interop proven
                     }
+                    None => eprintln!("packet dropped (no class match)"),
                 }
-                Err(e) => eprintln!("recv: {e}"),
             }
+            Err(e) => eprintln!("recv: {e}"),
         }
-        eprintln!("mode={mode:?}: no reply within timeout");
     }
-    panic!("owner stand did not answer in any HPK alignment mode");
+    eprintln!("no reply within timeout");
+    panic!("owner stand did not answer");
 }

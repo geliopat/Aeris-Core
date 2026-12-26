@@ -4,12 +4,13 @@
 //! one-shot exchange pattern: proxy JSON → typed spec → DNS resolve →
 //! UDP socket → obfuscated Noise_XX handshake → first decrypted packet.
 //!
-//! The AmneziaWG obfuscation alignment defaults to
-//! [`HpkAlign::Symmetric`](aeris_wireguard::HpkAlign::Symmetric): the
-//! owner's stand (`fl`, configured via the AmneziaVPN app) answered a
-//! fully obfuscated initiation in that mode (interop gate 23.12, see
-//! `aeris-wireguard/tests/awg_stand_interop.rs`). The reference's
-//! internally misaligned handshake HPK path is NOT replicated.
+//! The AmneziaWG HPK alignment is the single verified symmetric mode
+//! (aeris-wireguard module docs; re-verified line-by-line against the
+//! pinned reference @ `1015ffbe` on 26.12 — the earlier "reference
+//! misalignment" claim was a misreading): the owner's stand (`fl`,
+//! configured via the AmneziaVPN app) answered a fully obfuscated
+//! initiation in that mode, in both directions (interop gate 23.12, see
+//! `aeris-wireguard/tests/awg_stand_interop.rs`).
 //!
 //! Key material is secret: parsed and written to the wire, never logged,
 //! never surfaced in diagnostics (field paths only).
@@ -17,7 +18,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use aeris_wireguard::{AmneziaWGParams, HpkAlign, Obfuscator, WireGuardProxyConfig};
+use aeris_wireguard::{AmneziaWGParams, Obfuscator, UintRange, WireGuardProxyConfig};
 
 /// Typed description of one WireGuard/AmneziaWG proxy node, parsed from a
 /// Mihomo-style `proxies[]` entry. Built from validated config; this layer
@@ -27,12 +28,9 @@ pub struct WireGuardNodeSpec {
     /// Validated proxy config (keys, endpoint, allowed IPs, reserved).
     pub config: WireGuardProxyConfig,
     /// AmneziaWG parameters (classic + AWG 2.0). Absent keys mean the
-    /// node is plain WireGuard; `header_protection_key` present means the
-    /// obfuscation layer activates.
+    /// node is plain WireGuard — the default parameter set keeps the
+    /// obfuscation layer wire-transparent (canonical H1-H4, zero S/Jc).
     pub amnezia: AmneziaWGParams,
-    /// HPK alignment mode (default: Symmetric — proven against the
-    /// owner's stand; ReferenceCompat exists only for reference probing).
-    pub align: HpkAlign,
 }
 
 /// WireGuard connect errors. Diagnostics carry field paths and kinds,
@@ -94,6 +92,36 @@ fn parse_lo_hi(s: &str) -> Option<(u32, u32)> {
         return None;
     }
     Some((lo, hi))
+}
+
+/// JSON scalar → u32: numbers and numeric strings (the reference uapi
+/// text form carries every value as a string); floats, negatives, bools
+/// and anything else are rejected (fail-closed — A8.1 defect 4: silently
+/// skipping a present-but-malformed value would downgrade an obfuscated
+/// node to plain WireGuard).
+fn json_u32(v: &serde_json::Value) -> Option<u32> {
+    match v {
+        serde_json::Value::Number(n) => {
+            let u = n.as_u64()?;
+            u32::try_from(u).ok()
+        }
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// JSON H value → [`UintRange`]: number → single value (mihomo v1.x
+/// shape); string → the reference `FromString` grammar `"5"` / `"2-7"`
+/// (v2+ shape). Anything else fails closed.
+fn json_range(v: &serde_json::Value) -> Option<UintRange> {
+    match v {
+        serde_json::Value::Number(n) => {
+            let u = n.as_u64()?;
+            Some(UintRange::new(u32::try_from(u).ok()?))
+        }
+        serde_json::Value::String(s) => UintRange::parse(s),
+        _ => None,
+    }
 }
 
 fn str_field<'a>(
@@ -164,36 +192,36 @@ impl WireGuardNodeSpec {
         )
         .map_err(|_| WireGuardConnectError::InvalidField("proxies[].wireguard-keys"))?;
 
-        // AmneziaWG extensions (all optional; fail-closed on unknown).
+        // AmneziaWG extensions (all optional; fail-closed on unknown keys
+        // AND on present-but-malformed values — a silent skip would
+        // downgrade an obfuscated node to plain WireGuard).
         let mut amnezia = AmneziaWGParams::default();
-        for (key, field) in [
-            ("jc", "jc"),
-            ("jmin", "jmin"),
-            ("jmax", "jmax"),
-            ("s1", "s1"),
-            ("s2", "s2"),
-            ("s3", "s3"),
-            ("s4", "s4"),
-            ("h1", "h1"),
-            ("h2", "h2"),
-            ("h3", "h3"),
-            ("h4", "h4"),
-        ] {
-            if let Some(n) = obj.get(key).and_then(serde_json::Value::as_u64) {
-                let n = u32::try_from(n)
-                    .map_err(|_| WireGuardConnectError::InvalidField("proxies[].amnezia"))?;
-                match field {
+        for key in ["jc", "jmin", "jmax", "s1", "s2", "s3", "s4"] {
+            if let Some(v) = obj.get(key) {
+                let n =
+                    json_u32(v).ok_or(WireGuardConnectError::InvalidField("proxies[].amnezia"))?;
+                match key {
                     "jc" => amnezia.jc = n,
                     "jmin" => amnezia.jmin = n,
                     "jmax" => amnezia.jmax = n,
                     "s1" => amnezia.s1 = n,
                     "s2" => amnezia.s2 = n,
                     "s3" => amnezia.s3 = n,
-                    "s4" => amnezia.s4 = n,
-                    "h1" => amnezia.h1 = n,
-                    "h2" => amnezia.h2 = n,
-                    "h3" => amnezia.h3 = n,
-                    _ => amnezia.h4 = n,
+                    _ => amnezia.s4 = n,
+                }
+            }
+        }
+        // H fields: JSON number (mihomo v1.x shape) or string "5"/"2-7"
+        // (v2+ shape — reference UintRange grammar, A8.1 defect 4/5).
+        for key in ["h1", "h2", "h3", "h4"] {
+            if let Some(v) = obj.get(key) {
+                let range =
+                    json_range(v).ok_or(WireGuardConnectError::InvalidField("proxies[].h1-h4"))?;
+                match key {
+                    "h1" => amnezia.h1 = range,
+                    "h2" => amnezia.h2 = range,
+                    "h3" => amnezia.h3 = range,
+                    _ => amnezia.h4 = range,
                 }
             }
         }
@@ -326,12 +354,24 @@ impl WireGuardNodeSpec {
                 "proxies[].s1-s4 (HPK requires >= 12)",
             ));
         }
+        // H1-H4 ranges must not overlap (reference uapi.go:861-868).
+        let hs = [
+            ("h1", amnezia.h1),
+            ("h2", amnezia.h2),
+            ("h3", amnezia.h3),
+            ("h4", amnezia.h4),
+        ];
+        for i in 0..hs.len() {
+            for j in (i + 1)..hs.len() {
+                if hs[i].1.overlaps(&hs[j].1) {
+                    return Err(WireGuardConnectError::InvalidField(
+                        "proxies[].h1-h4 (overlap)",
+                    ));
+                }
+            }
+        }
 
-        Ok(Self {
-            config,
-            amnezia,
-            align: HpkAlign::Symmetric,
-        })
+        Ok(Self { config, amnezia })
     }
 
     /// Run the full obfuscated Noise_XX handshake against the node.
@@ -357,8 +397,7 @@ impl WireGuardNodeSpec {
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, WireGuardConnectError> {
         let mut tunn = self.config.build_tunn(0);
-        let obf = Obfuscator::new(self.amnezia.clone(), self.amnezia.header_protection_key)
-            .with_align(self.align);
+        let obf = Obfuscator::new(self.amnezia.clone(), self.amnezia.header_protection_key);
 
         let addrs = resolve_endpoint(&self.config.server, self.config.port).await?;
         let mut last_err: Option<WireGuardConnectError> = None;
@@ -528,8 +567,78 @@ mod tests {
         let spec = WireGuardNodeSpec::from_proxy_json(&wg_json(serde_json::json!({})))
             .expect("minimal spec must parse");
         assert_eq!(spec.config.port, 35884);
-        assert_eq!(spec.align, HpkAlign::Symmetric);
         assert!(spec.amnezia.header_protection_key.is_none());
+        // Default params keep the obfuscation layer wire-transparent
+        // (canonical H) — plain WireGuard nodes roundtrip unchanged.
+        assert_eq!(spec.amnezia.h1, UintRange::new(1));
+        assert_eq!(spec.amnezia.h4, UintRange::new(4));
+    }
+
+    /// A8.1 defect-4 regression: mihomo passes H as a number (v1.x) or
+    /// as a string "5"/"2-7" (v2+); the string forms must parse, and a
+    /// present-but-unparseable value must fail closed — never silently
+    /// skip (that would downgrade the node to plain WireGuard).
+    #[test]
+    fn h_value_shapes_and_fail_closed() {
+        // Number and single-value string.
+        let obj = wg_json(serde_json::json!({ "h1": 5, "h2": "7" }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("number+string H");
+        assert_eq!(spec.amnezia.h1, UintRange::new(5));
+        assert_eq!(spec.amnezia.h2, UintRange::new(7));
+        // Range string (disjoint from the canonical defaults 2/3/4).
+        let obj = wg_json(serde_json::json!({ "h1": "5-7" }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("range string H");
+        assert_eq!(spec.amnezia.h1, UintRange { lo: 5, hi: 7 });
+        // Inverted / garbage / wrong types -> fail closed.
+        for bad in [
+            serde_json::json!({ "h1": "7-2" }),
+            serde_json::json!({ "h1": "x" }),
+            serde_json::json!({ "h1": true }),
+            serde_json::json!({ "h1": [1] }),
+            serde_json::json!({ "h1": -1 }),
+            serde_json::json!({ "h1": 1.5 }),
+        ] {
+            let obj = wg_json(bad.clone());
+            assert!(
+                WireGuardNodeSpec::from_proxy_json(&obj).is_err(),
+                "malformed H must fail closed: {bad}"
+            );
+        }
+        // Numeric fields: numeric strings accepted (the reference uapi
+        // text form carries every value as a string), garbage fails.
+        let obj = wg_json(serde_json::json!({ "jc": "5", "s1": "12" }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("numeric strings");
+        assert_eq!(spec.amnezia.jc, 5);
+        for bad in [
+            serde_json::json!({ "jc": "abc" }),
+            serde_json::json!({ "jc": -3 }),
+            serde_json::json!({ "jc": true }),
+        ] {
+            let obj = wg_json(bad.clone());
+            assert!(
+                WireGuardNodeSpec::from_proxy_json(&obj).is_err(),
+                "malformed numeric field must fail closed: {bad}"
+            );
+        }
+    }
+
+    /// H1-H4 ranges must not overlap (reference uapi.go:861-868). The
+    /// check runs against the effective set: canonical defaults (2/3/4)
+    /// fill any omission, so a partial config whose custom range covers
+    /// a default fails closed (documented divergence — the reference's
+    /// zero-range defaults are a uapi artifact that rejects partial
+    /// configs with two unset headers anyway).
+    #[test]
+    fn h_overlap_fails_closed() {
+        let obj = wg_json(serde_json::json!({ "h1": "1-5", "h2": "4-9" }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+        // Partial config overlapping a canonical default fails closed.
+        let obj = wg_json(serde_json::json!({ "h1": "1-3" }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+        let obj = wg_json(serde_json::json!({
+            "h1": "1-3", "h2": "5-7", "h3": "9", "h4": "11"
+        }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_ok());
     }
 
     #[test]

@@ -16,18 +16,45 @@
 //!   (handshake) / header-only XOR (transport), nonce = first 12 packet
 //!   bytes.
 //!
-//! ## Reference divergence (verified 23.12 against source @ 1015ffbe)
+//! ## Reference alignment verification (26.12, source @ 1015ffbe)
 //!
-//! The reference handshake HPK path is internally misaligned: TX encrypts
-//! `msg[0..N]` with keystream from byte 0, while RX decrypts `msg[4..N]`
-//! with keystream starting at byte 0 (send.go:167-173 vs receive.go:144,
-//! 227-245). The transport path is aligned (send.go:650-658 vs
-//! receive.go:144,165,180). [`HpkAlign`] exposes both modes:
-//! [`Symmetric`](HpkAlign::Symmetric) is the internally consistent
-//! interpretation; [`ReferenceCompat`](HpkAlign::ReferenceCompat)
-//! replicates the reference's exact byte alignment for interop with
-//! servers running the reference as-is. Which mode the owner's stand
-//! expects is decided by the interop gate, not assumed.
+//! The HPK keystream alignment of the pinned reference was re-verified
+//! line-by-line and is INTERNALLY CONSISTENT (symmetric) on both paths —
+//! the earlier stage-6 "reference misalignment" claim was a misreading
+//! (it assumed RX restarts the keystream at byte 0 after the typeHash):
+//!
+//! - TX (send.go:167-173 handshake, 650-658 transport): a fresh ChaCha20
+//!   cipher per packet; the whole handshake message (type included) or
+//!   the 16-byte transport header is XORed with ks[0..].
+//! - RX (receive.go:144-152, 227-245): one cipher per packet; the
+//!   4-byte typeHash consumes ks[0..4] (Go `x/crypto/chacha20`
+//!   `XORKeyStream` advances sequentially — no `Seek` call exists
+//!   anywhere in the reference), so the body continues at ks[4..]:
+//!   handshake msg[4..N] ^ ks[4..N], transport header[4..16] ^ ks[4..16].
+//!
+//! Both sides match byte-for-byte. Decisive counter-proof of the old
+//! claim: under the "RX restarts at 0" reading the reference transport
+//! path would self-mismatch (TX ks[4..16] vs RX ks[0..12]), yet HPK
+//! transport works in production. The owner's stand interop gate
+//! (23.12, both directions) agrees. A single alignment is implemented;
+//! the removed `HpkAlign::ReferenceCompat` mode replicated a behaviour
+//! the pinned reference does not have.
+//!
+//! ## Documented divergences (required by our stack)
+//!
+//! - **Canonical type restore on RX**: the reference leaves the restored
+//!   H value in the type byte and hands the packet to its noise layer,
+//!   which tolerates that; boringtun dispatches on the canonical type
+//!   byte (`noise/mod.rs` Packet match), so we restore 1/2/3/4 after
+//!   detection. Byte-identical to the reference for canonical H values.
+//! - **Junk sizes**: the reference draws `jmin + fastrandn(jmax - jmin)`
+//!   (JunkPackets), i.e. `[jmin, jmax-1]` when `jmax > jmin` and exactly
+//!   `jmin` otherwise — mirrored exactly (not the looser inclusive
+//!   "[Jmin, Jmax]" doc wording).
+//! - **Trailer window**: the reference peer window grows to the largest
+//!   observed transport packet (`peer.udpWindow`); we use the fixed
+//!   `DefaultUdpWindow = 500` until the long-session device layer lands
+//!   (A8.2). Identical while no transport packet exceeds 500 bytes.
 
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit as _, StreamCipher as _, generic_array::GenericArray};
@@ -77,25 +104,23 @@ pub const SIZE_TRANSPORT_HEADER: usize = 16;
 /// up to a random size below this window.
 pub const DEFAULT_UDP_WINDOW: usize = 500;
 
-/// HPK keystream alignment for the handshake path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HpkAlign {
-    /// Internally consistent: message byte i <-> keystream byte i
-    /// (matches the reference transport path).
-    #[default]
-    Symmetric,
-    /// Byte-exact replication of the reference handshake path
-    /// (msg[0..4] via ks[0..4], msg[4..N] via ks[0..N-4]).
-    ReferenceCompat,
-}
+/// Minimum received message size (reference constants.go
+/// `MinMessageSize = 28`, receive.go:137-139): anything shorter is
+/// dropped before processing — this also guarantees the 12-byte HPK
+/// nonce read never underflows.
+pub const MIN_MESSAGE_SIZE: usize = 28;
 
 /// Per-message-class obfuscation parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct ClassObf {
     /// S-prefix length in bytes.
     pub prefix: usize,
-    /// Canonical type value used for detection and TX substitution.
+    /// Canonical type value expected from boringtun on TX and restored
+    /// on RX after detection (boringtun dispatches on the type byte).
     pub typ: u32,
+    /// Configured H range for this class: TX `PickOne` source, RX
+    /// `Contains` gate (reference DeterminePacketTypeAndPadding).
+    pub header: crate::UintRange,
     /// Exact expected message size (handshake classes); transport uses a
     /// minimum-size check instead.
     pub size: usize,
@@ -107,22 +132,11 @@ pub struct Obfuscator {
     params: AmneziaWGParams,
     /// Header protection key (32 B), if configured.
     hpk: Option<[u8; 32]>,
-    align: HpkAlign,
 }
 
 impl Obfuscator {
     pub fn new(params: AmneziaWGParams, hpk: Option<[u8; 32]>) -> Self {
-        Self {
-            params,
-            hpk,
-            align: HpkAlign::default(),
-        }
-    }
-
-    /// Select the handshake HPK alignment mode (see module docs).
-    pub fn with_align(mut self, align: HpkAlign) -> Self {
-        self.align = align;
-        self
+        Self { params, hpk }
     }
 
     /// Whether header protection is active for this peer.
@@ -136,21 +150,25 @@ impl Obfuscator {
             ClassObf {
                 prefix: p.s1 as usize,
                 typ: TYPE_INITIATION,
+                header: p.h1,
                 size: SIZE_INITIATION,
             },
             ClassObf {
                 prefix: p.s2 as usize,
                 typ: TYPE_RESPONSE,
+                header: p.h2,
                 size: SIZE_RESPONSE,
             },
             ClassObf {
                 prefix: p.s3 as usize,
                 typ: TYPE_COOKIE_REPLY,
+                header: p.h3,
                 size: SIZE_COOKIE_REPLY,
             },
             ClassObf {
                 prefix: p.s4 as usize,
                 typ: TYPE_TRANSPORT,
+                header: p.h4,
                 size: SIZE_TRANSPORT_HEADER,
             },
         ]
@@ -172,19 +190,24 @@ impl Obfuscator {
         cipher.apply_keystream(out);
     }
 
-    /// Generate `jc` junk buffers of random size in `[jmin, jmax]`
-    /// (inclusive). Content is pure CSPRNG noise — no header, no type
-    /// byte (indistinguishable by design, reference send.go:632-645).
+    /// Generate `jc` junk buffers. Content is pure CSPRNG noise — no
+    /// header, no type byte (indistinguishable by design, reference
+    /// send.go:632-645). Size semantics mirror the reference exactly:
+    /// `jmin + fastrandn(jmax - jmin)` — `[jmin, jmax-1]` when
+    /// `jmax > jmin`, exactly `jmin` otherwise (`fastrandn(0) == 0`).
     pub fn junk_packets(&self) -> Vec<Vec<u8>> {
         let p = &self.params;
         if p.jc == 0 {
             return Vec::new();
         }
-        let span = p.jmax.saturating_sub(p.jmin) + 1;
         let mut out = Vec::with_capacity(p.jc as usize);
         for _ in 0..p.jc {
-            let size = (p.jmin + OsRng.gen_range(0..span)) as usize;
-            let mut buf = vec![0u8; size];
+            let size = if p.jmax > p.jmin {
+                OsRng.gen_range(p.jmin..p.jmax)
+            } else {
+                p.jmin
+            };
+            let mut buf = vec![0u8; size as usize];
             OsRng.fill_bytes(&mut buf);
             out.push(buf);
         }
@@ -275,17 +298,18 @@ impl Obfuscator {
 
         let mut msg = plain.to_vec();
 
-        // H substitution BEFORE HPK: the wire must carry
-        // `H ^ ks[0..4]` in the type field (reference: type written with
-        // headers.transport.PickOne(), then whole-header XOR, send.go:
-        // 618+650-658). Canonical values keep RX detection exact.
-        let h = match typ {
+        // H substitution BEFORE HPK: the wire must carry the picked H
+        // value in the type field — plain when HPK is off, `H ^ ks[0..4]`
+        // when HPK encrypts below (reference: type written with
+        // `headers.X.PickOne()`, send.go:618 transport / 158-165
+        // handshake, then whole-header/whole-message XOR).
+        let h_range = match typ {
             TYPE_INITIATION => self.params.h1,
             TYPE_RESPONSE => self.params.h2,
             TYPE_COOKIE_REPLY => self.params.h3,
             _ => self.params.h4,
         };
-        msg[..4].copy_from_slice(&h.to_le_bytes());
+        msg[..4].copy_from_slice(&h_range.pick_one().to_le_bytes());
 
         if self.hpk.is_some() {
             // Nonce = first 12 wire bytes. With prefix >= 12 (parse-time
@@ -298,40 +322,26 @@ impl Obfuscator {
                 nonce[class.prefix..12].copy_from_slice(&msg[class.prefix..12]);
             }
 
-            let n = msg.len();
-            match self.align {
-                HpkAlign::Symmetric if typ == TYPE_TRANSPORT => {
-                    // Reference-aligned transport path (send.go:650-658 /
-                    // receive.go:180): header bytes 0..16 ^ ks[0..16],
-                    // AEAD content untouched. Type bytes ride ks[0..4].
-                    let hlen = n.min(SIZE_TRANSPORT_HEADER);
+            // Verified reference alignment (module docs): whole
+            // handshake message (type included) or transport header-only
+            // XOR with the keystream from byte 0; RX continues the body
+            // at ks[4..] after the 4-byte typeHash.
+            match typ {
+                TYPE_TRANSPORT => {
+                    // Header bytes 0..16 ^ ks[0..16] (send.go:650-658),
+                    // AEAD content untouched.
+                    let hlen = msg.len().min(SIZE_TRANSPORT_HEADER);
                     let mut ks = vec![0u8; hlen];
                     self.keystream(&nonce, &mut ks);
                     xor_span(&mut msg[..hlen], &ks);
                 }
-                HpkAlign::Symmetric => {
-                    // Handshake, symmetric: one pass, msg[j] ^ ks[j]
-                    // (type bytes automatically use ks[0..4], matching
-                    // RX typeHash recovery).
-                    let mut ks_full = vec![0u8; n];
+                _ => {
+                    // Handshake: one pass, msg[j] ^ ks[j] (send.go:167-173);
+                    // type bytes automatically ride ks[0..4], matching RX
+                    // typeHash recovery.
+                    let mut ks_full = vec![0u8; msg.len()];
                     self.keystream(&nonce, &mut ks_full);
                     xor_span(&mut msg, &ks_full);
-                }
-                HpkAlign::ReferenceCompat => {
-                    // Reference handshake quirk: msg[0..4] ^ ks[0..4],
-                    // msg[4..N] ^ ks[0..N-4] (receive.go:227-245 RX side;
-                    // its own TX send.go:167-173 uses ks[j] — internally
-                    // misaligned; this mode probes reference-verbatim
-                    // servers, the interop gate decides).
-                    let head4 = n.min(4);
-                    let mut ksh = vec![0u8; head4];
-                    self.keystream(&nonce, &mut ksh);
-                    xor_span(&mut msg[..head4], &ksh);
-                    if n > 4 {
-                        let mut ksb = vec![0u8; n - 4];
-                        self.keystream(&nonce, &mut ksb);
-                        xor_span(&mut msg[4..], &ksb);
-                    }
                 }
             }
         }
@@ -371,87 +381,113 @@ impl Obfuscator {
     }
 
     /// Deobfuscate one incoming wire packet. Returns the clean message
-    /// for boringtun, or `None` when the packet matches no class (junk
-    /// buffers, unknown types, size mismatches — dropped silently per
-    /// reference receive.go:248).
+    /// for boringtun (canonical type byte restored), or `None` when the
+    /// packet matches no class — junk buffers, unknown types, size
+    /// mismatches and truncations are dropped silently, exactly like the
+    /// reference receive loop (receive.go:137-249). Never panics: every
+    /// slice below is size-gated first.
+    ///
+    /// Reference ordering (DeterminePacketTypeAndPadding + receive flow):
+    /// size gate → type detection (H-range `Contains`, typeHash-restored
+    /// under HPK) → ONLY THEN in-place body decryption. The wire buffer
+    /// stays untouched until a class wins, so a losing class can never
+    /// corrupt bytes a later class still has to inspect.
     pub fn deobfuscate_in(&self, wire: &mut [u8]) -> Option<Vec<u8>> {
+        if wire.len() < MIN_MESSAGE_SIZE {
+            return None;
+        }
+        // HPK nonce: first 12 wire bytes — the MinMessageSize gate above
+        // guarantees the read never underflows.
+        let mut nonce = [0u8; 12];
+        if self.hpk.is_some() {
+            nonce.copy_from_slice(&wire[..12]);
+        }
         for class in self.classes() {
-            let need = class.prefix + 4;
-            if wire.len() < need {
+            // Size gate FIRST (reference DeterminePacketTypeAndPadding):
+            // handshake classes match the exact size, longer only when
+            // RandomTrailers is on (the trailer is stripped below);
+            // transport accepts anything >= prefix + 16.
+            let sized = if class.typ == TYPE_TRANSPORT {
+                wire.len() >= class.prefix + SIZE_TRANSPORT_HEADER
+            } else if wire.len() == class.prefix + class.size {
+                true
+            } else {
+                self.params.random_trailers && wire.len() > class.prefix + class.size
+            };
+            if !sized {
                 continue;
             }
+            // The size gates imply wire.len() >= prefix + size >=
+            // prefix + 4, so the type read never truncates (this was
+            // the stage-6 panic path on truncated handshakes).
             let mut type_bytes = [
                 wire[class.prefix],
                 wire[class.prefix + 1],
                 wire[class.prefix + 2],
                 wire[class.prefix + 3],
             ];
-            let mut typ = u32::from_le_bytes(type_bytes);
-
             if self.hpk.is_some() {
-                if wire.len() < 12 {
-                    continue;
-                }
-                let mut nonce = [0u8; 12];
-                nonce.copy_from_slice(&wire[..12]);
-                // typeHash = keystream over 4 zero bytes; recovered type
-                // = wire type ^ typeHash (reference receive.go:150-165).
+                // typeHash = keystream over 4 zero bytes (receive.go:150-157);
+                // recovered type = wire type ^ typeHash. The wire itself
+                // is not modified here — detection must stay read-only.
                 let mut type_hash = [0u8; 4];
                 self.keystream(&nonce, &mut type_hash);
-                for i in 0..4 {
-                    type_bytes[i] ^= type_hash[i];
+                for (b, h) in type_bytes.iter_mut().zip(type_hash) {
+                    *b ^= h;
                 }
-                typ = u32::from_le_bytes(type_bytes);
-                if typ != class.typ {
-                    continue;
-                }
+            }
+            // Range gate on BOTH paths (without HPK the typeHash is
+            // zero, so the wire bytes are the detected value as-is).
+            // Comparison is against the configured H RANGE (Contains),
+            // not the canonical value — custom H configurations must
+            // work (reference noise-types.go:133-136).
+            let detected = u32::from_le_bytes(type_bytes);
+            if !class.header.contains(detected) {
+                continue;
+            }
 
-                // Body decryption under the selected alignment. Message
-                // byte j (0-based within the message) sits at wire offset
-                // prefix+j; type bytes j=0..4 are handled via type_hash.
-                match self.align {
-                    HpkAlign::Symmetric if typ == TYPE_TRANSPORT => {
-                        // Header-only path mirrors TX (send.go:650-658):
-                        // header bytes 4..16 ^ ks[4..16].
-                        let hdr_end = (class.prefix + SIZE_TRANSPORT_HEADER).min(wire.len());
-                        if hdr_end > class.prefix + 4 {
-                            let len = hdr_end - class.prefix - 4;
-                            let mut ks_full = vec![0u8; SIZE_TRANSPORT_HEADER];
-                            self.keystream(&nonce, &mut ks_full);
-                            xor_span(&mut wire[class.prefix + 4..hdr_end], &ks_full[4..4 + len]);
-                        }
+            // Winner: body decryption now (verified alignment, module
+            // docs) — type bytes rode ks[0..4] via typeHash above, the
+            // body continues at ks[4..].
+            if self.hpk.is_some() {
+                match class.typ {
+                    TYPE_TRANSPORT => {
+                        // Header bytes 4..16 ^ ks[4..16] (gate ensures
+                        // prefix + 16 <= wire.len()).
+                        let mut ks = vec![0u8; SIZE_TRANSPORT_HEADER];
+                        self.keystream(&nonce, &mut ks);
+                        xor_span(
+                            &mut wire[class.prefix + 4..class.prefix + SIZE_TRANSPORT_HEADER],
+                            &ks[4..],
+                        );
                     }
-                    HpkAlign::Symmetric => {
-                        // Handshake: msg[j] ^ ks[j] for j >= 4.
-                        let body_end = (class.prefix + class.size).min(wire.len());
-                        if body_end > class.prefix + 4 {
-                            let len = body_end - class.prefix - 4;
-                            let mut ks_full = vec![0u8; class.size];
-                            self.keystream(&nonce, &mut ks_full);
-                            xor_span(&mut wire[class.prefix + 4..body_end], &ks_full[4..4 + len]);
-                        }
-                    }
-                    HpkAlign::ReferenceCompat => {
-                        // msg[4..N] uses ks[0..N-4] (reference quirk).
-                        let body_end = (class.prefix + class.size).min(wire.len());
-                        if body_end > class.prefix + 4 {
-                            let len = body_end - class.prefix - 4;
-                            let mut ks = vec![0u8; len];
-                            self.keystream(&nonce, &mut ks);
-                            xor_span(&mut wire[class.prefix + 4..body_end], &ks);
-                        }
+                    _ => {
+                        // Handshake body msg[4..size] ^ ks[4..size]; the
+                        // gate ensures prefix + size <= wire.len(), so a
+                        // RandomTrailers tail beyond the message is left
+                        // untouched (and dropped with the extraction).
+                        let mut ks = vec![0u8; class.size];
+                        self.keystream(&nonce, &mut ks);
+                        xor_span(
+                            &mut wire[class.prefix + 4..class.prefix + class.size],
+                            &ks[4..],
+                        );
                     }
                 }
             }
 
-            let mut msg = match typ {
+            // Message extraction: handshake = exact class size (trailers
+            // stripped), transport = everything from the prefix on.
+            let mut msg = match class.typ {
                 TYPE_TRANSPORT => wire[class.prefix..].to_vec(),
                 _ => wire[class.prefix..class.prefix + class.size].to_vec(),
             };
-            // Wire type bytes carry the HPK-encrypted value; boringtun
-            // expects the canonical type — restore it (lossless: RX only
-            // accepted packets whose recovered type equals the canonical).
-            msg[..4].copy_from_slice(&typ.to_le_bytes());
+            // Canonical type restore: boringtun dispatches on the type
+            // byte (noise/mod.rs Packet match), unlike the reference
+            // noise layer which tolerates the H value — required
+            // divergence, see module docs. For canonical H configurations
+            // this is a no-op.
+            msg[..4].copy_from_slice(&class.typ.to_le_bytes());
             return Some(msg);
         }
         None
@@ -477,10 +513,10 @@ mod tests {
             s2: 12,
             s3: 12,
             s4: 12,
-            h1: 1,
-            h2: 2,
-            h3: 3,
-            h4: 4,
+            h1: crate::UintRange::new(1),
+            h2: crate::UintRange::new(2),
+            h3: crate::UintRange::new(3),
+            h4: crate::UintRange::new(4),
             ..Default::default()
         }
     }
@@ -514,7 +550,8 @@ mod tests {
             "canonical H leaves type bytes unchanged"
         );
         for j in &batch[..2] {
-            assert!((10..=20).contains(&j.len()), "junk size {}", j.len());
+            // Reference size semantics: [jmin, jmax-1] (see junk_packets).
+            assert!((10..20).contains(&j.len()), "junk size {}", j.len());
         }
     }
 
@@ -528,48 +565,15 @@ mod tests {
     }
 
     #[test]
-    fn hpk_roundtrip_symmetric() {
+    fn hpk_roundtrip() {
+        // Single verified alignment (module docs): TX/RX must roundtrip
+        // exactly through the HPK path.
         let obf = Obfuscator::new(params(), Some(hpk()));
         let orig = fake_initiation();
         let batch = obf.obfuscate_out(&orig).expect("obfuscate");
         let wire = batch.last().unwrap();
         let back = obf.deobfuscate_in(&mut wire.clone()).expect("deobfuscate");
-        assert_eq!(back, orig, "symmetric HPK must roundtrip exactly");
-    }
-
-    #[test]
-    fn hpk_roundtrip_reference_compat() {
-        // ReferenceCompat pairs our RX alignment with a matching TX, so
-        // it self-roundtrips. The REFERENCE itself is internally
-        // misaligned (TX ks[j] vs RX ks[j-4]) — documented divergence;
-        // probing reference-verbatim servers is the interop gate's job.
-        let obf = Obfuscator::new(params(), Some(hpk())).with_align(HpkAlign::ReferenceCompat);
-        let orig = fake_initiation();
-        let batch = obf.obfuscate_out(&orig).expect("obfuscate");
-        let wire = batch.last().unwrap();
-        let back = obf.deobfuscate_in(&mut wire.clone()).expect("deobfuscate");
-        assert_eq!(
-            &back[..4],
-            &TYPE_INITIATION.to_le_bytes(),
-            "type via typeHash"
-        );
-        assert_eq!(&back[4..], &orig[4..], "compat body alignment roundtrips");
-    }
-
-    #[test]
-    fn cross_alignment_does_not_roundtrip() {
-        // Documents the reference divergence: a symmetric sender's packet
-        // must NOT decrypt cleanly under reference-compat alignment. The
-        // interop gate must pin the mode per server.
-        let tx = Obfuscator::new(params(), Some(hpk()));
-        let rx = Obfuscator::new(params(), Some(hpk())).with_align(HpkAlign::ReferenceCompat);
-        let orig = fake_initiation();
-        let batch = tx.obfuscate_out(&orig).expect("obfuscate");
-        let wire = batch.last().unwrap();
-        let back = rx
-            .deobfuscate_in(&mut wire.clone())
-            .expect("type detection still works");
-        assert_ne!(back, orig, "cross-alignment must not reproduce plaintext");
+        assert_eq!(back, orig, "HPK must roundtrip exactly");
     }
 
     #[test]
@@ -681,5 +685,137 @@ mod tests {
         let back = obf.deobfuscate_in(&mut wire.clone()).expect("deobfuscate");
         assert_eq!(&back[4..], &orig[4..]);
         assert_eq!(&back[..4], &TYPE_INITIATION.to_le_bytes());
+    }
+
+    /// A8.1 defect-1 regression: a truncated handshake packet (type bytes
+    /// present, message shorter than the class size) must drop silently —
+    /// the old code panicked on the `[prefix..prefix+size]` slice.
+    #[test]
+    fn truncated_handshake_dropped_no_panic() {
+        // 12 (S1) + 4 type + 34 filler = 50 bytes: passed the old
+        // `prefix + 4` gate but falls far short of the 148-byte class.
+        let mut wire = vec![0xEEu8; 12 + 4 + 34];
+        wire[12..16].copy_from_slice(&TYPE_INITIATION.to_le_bytes());
+        let plain = Obfuscator::new(params(), None);
+        assert!(plain.deobfuscate_in(&mut wire.clone()).is_none());
+        // HPK path: the size gate rejects before any keystream work.
+        let hpked = Obfuscator::new(params(), Some(hpk()));
+        assert!(hpked.deobfuscate_in(&mut wire).is_none());
+    }
+
+    /// RandomTrailers off: a handshake-class packet LONGER than the exact
+    /// size must drop (reference: `size == expected || randomTrailers &&
+    /// size > expected`). With trailers on the same packet is accepted
+    /// and the trailer stripped.
+    #[test]
+    fn oversized_handshake_trailer_semantics() {
+        let mut wire = vec![0u8; 12 + SIZE_INITIATION + 8];
+        wire[12..16].copy_from_slice(&TYPE_INITIATION.to_le_bytes());
+        let obf = Obfuscator::new(params(), None);
+        assert!(obf.deobfuscate_in(&mut wire.clone()).is_none());
+
+        let mut p = params();
+        p.random_trailers = true;
+        let obf = Obfuscator::new(p, None);
+        let back = obf.deobfuscate_in(&mut wire).expect("trailer-tolerant RX");
+        assert_eq!(back.len(), SIZE_INITIATION, "trailer must be stripped");
+        assert_eq!(&back[..4], &TYPE_INITIATION.to_le_bytes());
+    }
+
+    /// A8.1 defect-2 regression: non-HPK RX must type-check. The old code
+    /// checked the type only inside the HPK branch, so any sufficiently
+    /// long packet was classified into the first class.
+    #[test]
+    fn non_hpk_unknown_type_dropped() {
+        let obf = Obfuscator::new(params(), None);
+        // 200 bytes with type 7 at the S1 offset: the old code would
+        // have handed the first 148 bytes to boringtun as a bogus
+        // initiation.
+        let mut wire = vec![0u8; 200];
+        wire[12..16].copy_from_slice(&7u32.to_le_bytes());
+        assert!(obf.deobfuscate_in(&mut wire.clone()).is_none());
+        // Short variant: the old code panicked on the class slice.
+        let mut wire = vec![0u8; 60];
+        wire[12..16].copy_from_slice(&7u32.to_le_bytes());
+        assert!(obf.deobfuscate_in(&mut wire).is_none());
+    }
+
+    /// MinMessageSize=28 gate (reference receive.go:137-139): anything
+    /// shorter drops unconditionally.
+    #[test]
+    fn below_min_message_size_dropped() {
+        let obf = Obfuscator::new(params(), None);
+        let mut wire = vec![0u8; MIN_MESSAGE_SIZE - 1];
+        wire[..4].copy_from_slice(&TYPE_INITIATION.to_le_bytes());
+        assert!(obf.deobfuscate_in(&mut wire).is_none());
+    }
+
+    /// A8.1 defect-3 regression: RX detects against the configured H
+    /// RANGE (Contains), not the canonical value — custom H configs must
+    /// roundtrip, with the canonical type restored for boringtun.
+    #[test]
+    fn custom_h_range_roundtrip_plain() {
+        let mut p = params();
+        p.h1 = crate::UintRange { lo: 5, hi: 9 };
+        let obf = Obfuscator::new(p, None);
+        let orig = fake_initiation();
+        let batch = obf.obfuscate_out(&orig).expect("obfuscate");
+        let wire = batch.last().unwrap();
+        // TX wrote a value inside the range (PickOne), not the canonical 1.
+        let wire_typ = u32::from_le_bytes([wire[12], wire[13], wire[14], wire[15]]);
+        assert!(
+            (5..=9).contains(&wire_typ),
+            "wire type {wire_typ} outside H1 range"
+        );
+        let back = obf.deobfuscate_in(&mut wire.clone()).expect("deobfuscate");
+        assert_eq!(
+            &back[..4],
+            &TYPE_INITIATION.to_le_bytes(),
+            "canonical restored"
+        );
+        assert_eq!(&back[4..], &orig[4..]);
+    }
+
+    /// Custom H + HPK on the transport class: picked value encrypted into
+    /// the type field, recovered via typeHash, range-checked, header
+    /// decrypted, canonical type restored.
+    #[test]
+    fn custom_h_range_roundtrip_hpk_transport() {
+        let mut p = params();
+        p.h4 = crate::UintRange { lo: 100, hi: 110 };
+        let obf = Obfuscator::new(p, Some(hpk()));
+        let mut pkt = vec![0xCDu8; SIZE_TRANSPORT_HEADER + 32];
+        pkt[..4].copy_from_slice(&TYPE_TRANSPORT.to_le_bytes());
+        let batch = obf.obfuscate_out(&pkt).expect("obfuscate transport");
+        let back = obf
+            .deobfuscate_in(&mut batch[0].clone())
+            .expect("deobfuscate");
+        assert_eq!(back, pkt);
+    }
+
+    /// Junk size semantics mirror the reference exactly: `[jmin, jmax-1]`
+    /// when `jmax > jmin`, exactly `jmin` when equal.
+    #[test]
+    fn junk_size_reference_semantics() {
+        let mut p = params();
+        p.jmin = 5;
+        p.jmax = 6;
+        let obf = Obfuscator::new(p, None);
+        for j in obf.junk_packets() {
+            assert_eq!(j.len(), 5, "jmax == jmin+1 must give exactly jmin");
+        }
+        let mut p = params();
+        p.jmin = 5;
+        p.jmax = 8;
+        let obf = Obfuscator::new(p, None);
+        let mut seen_max = 0usize;
+        for _ in 0..100 {
+            for j in obf.junk_packets() {
+                assert!((5..8).contains(&j.len()), "size {} outside [5, 7]", j.len());
+                seen_max = seen_max.max(j.len());
+            }
+        }
+        // 200 draws from {5,6,7}: P(all == 5) = 3^-200 — a safe bound.
+        assert!(seen_max > 5, "distribution must reach above jmin");
     }
 }
