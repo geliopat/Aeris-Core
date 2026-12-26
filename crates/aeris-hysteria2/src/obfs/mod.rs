@@ -73,6 +73,7 @@ use quinn::AsyncUdpSocket;
 use quinn::udp::{RecvMeta, Transmit};
 
 use crate::obfs::gecko::Reassembly;
+use crate::wire::{WireSocket, recv_error_tolerable};
 use crate::{Error, ErrorKind, OsRng, Result, Rng};
 
 mod gecko;
@@ -81,11 +82,6 @@ mod salamander;
 /// Буфер приёма сырых датаграмм (оффициальные `geckoBufferSize` =
 /// `udpBufferSize` = 2048; см. модуль-док «Отклонения»).
 const RAW_BUF_SIZE: usize = 2048;
-
-/// Windows WSAEMSGSIZE: входящий датаграмм больше буфера приёма (мусор —
-/// дроп, не ошибка соединения).
-#[cfg(windows)]
-const WSAEMSGSIZE: i32 = 10040;
 
 /// Конфигурация обфускации для [`ConnectOptions`](crate::connect::ConnectOptions)
 /// (оффициальный конфиг `obfs.type` + `obfs.salamander.password` /
@@ -158,14 +154,16 @@ impl Obfs {
 /// [`quinn::AsyncUdpSocket`], подставляемая в
 /// `Endpoint::new_with_abstract_socket` (см. [`connect`](crate::connect::connect)).
 ///
-/// Два дескриптора одного сокета: `io` (tokio) — приём через реактор;
-/// `raw` (std, `try_clone`/`WSADuplicateSocketW` — тот же эндпоинт) —
-/// отправка сырым `send_to`: ядро докладывает `WSAEWOULDBLOCK` напрямую,
-/// без зависимости от состояния готовности реактора токio (холодный
-/// `try_io` вернул бы `WouldBlock` без попытки — см. модуль-док).
+/// Сетевой доступ делегируется нижележащей обёртке
+/// [`WireSocket`](crate::wire::WireSocket) (срез A4.2, контракт R2):
+/// [`NetSocket`](crate::wire::NetSocket) — прямой сокет (`io` — tokio-
+/// реактор приёма, `raw` — std-дескриптор отправки) — либо
+/// [`HopSocket`](crate::hop::HopSocket) (port hopping: поколений
+/// сокетов и переписывание порта назначения). Обфускация преобразует
+/// байты пакета пер-пакетно (без состояния между пакетами —
+/// salamander/gecko); адресация/сокет — задача нижележащего слоя.
 pub(crate) struct ObfsSocket {
-    io: tokio::net::UdpSocket,
-    raw: std::net::UdpSocket,
+    inner: Arc<dyn WireSocket>,
     obfs: Obfs,
     /// Счётчик msgID gecko (оффициальный `msgID atomic.Uint32`; первое
     /// значение 1, усечение до u8 — как `uint8(counter)` в референсе).
@@ -180,13 +178,7 @@ pub(crate) struct ObfsSocket {
 impl ObfsSocket {
     /// Констрекция с fail-closed валидацией конфигурации (оффициальная
     /// семантика: PSK salamander ≥ 4 байт; gecko — пароль + min/max).
-    /// `raw` — duplicate-дескриптор того же сокета, что и `io`
-    /// (`std::net::UdpSocket::try_clone` до передачи в `from_std`).
-    pub(crate) fn new(
-        io: tokio::net::UdpSocket,
-        raw: std::net::UdpSocket,
-        config: &ObfsConfig,
-    ) -> Result<Self> {
+    pub(crate) fn new(inner: Arc<dyn WireSocket>, config: &ObfsConfig) -> Result<Self> {
         let obfs = match config {
             ObfsConfig::None => {
                 return Err(Error::new(
@@ -222,8 +214,7 @@ impl ObfsSocket {
             }
         };
         Ok(Self {
-            io,
-            raw,
+            inner,
             obfs,
             msg_id: AtomicU32::new(0),
             tx_scratch: Mutex::new(Vec::with_capacity(RAW_BUF_SIZE + 64)),
@@ -231,21 +222,12 @@ impl ObfsSocket {
         })
     }
 
-    /// Отправка одного сырого wire-датаграммы сырым дескриптором:
-    /// недублирующая `send_to` на nonblocking-сокете — ядро напрямую
-    /// возвращает `WSAEWOULDBLOCK` (→ `WouldBlock`), без состояния
-    /// готовности реактора.
-    ///
-    /// Толерантность ошибок — паритет quinn-udp (`windows.rs` `send`): всё
-    /// кроме `WouldBlock` = потеря пакета (инъекции фильтров / ICMP),
-    /// соединение не роняем (иначе quinn убил бы соединение на любом
-    /// WSAECONNRESET от предыдущей отправки).
+    /// Отправка одной сырой wire-датаграммы через нижележащую обёртку
+    /// ([`WireSocket`](crate::wire::WireSocket): толерантность ошибок —
+    /// паритет quinn-udp (`windows.rs` `send`): всё кроме `WouldBlock` =
+    /// потеря пакета (инъекции фильтров / ICMP), соединение не роняем).
     fn send_wire(&self, wire: &[u8], destination: SocketAddr) -> io::Result<()> {
-        match self.raw.send_to(wire, destination) {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
-            Err(_) => Ok(()),
-        }
+        self.inner.send_wire(wire, destination)
     }
 
     /// Отправка одного QUIC-пакета (сегмента): все wire-датаграммы, на которые
@@ -476,33 +458,26 @@ impl AsyncUdpSocket for ObfsSocket {
             if filled == bufs.len() {
                 return Poll::Ready(Ok(filled));
             }
-            // Одна попытка сырого чтения (poll: при пустом сокете
-            // регистрирует waker).
+            // Одна попытка сырого чтения через нижележащую обёртку
+            // (poll: при пустом сокете регистрирует waker).
             let mut raw_guard = self.rx_scratch.lock().unwrap_or_else(|e| e.into_inner());
-            let mut read_buf = tokio::io::ReadBuf::new(&mut raw_guard[..]);
-            let src = match self.io.poll_recv_from(cx, &mut read_buf) {
-                Poll::Ready(Ok(addr)) => {
-                    if read_buf.filled().is_empty() {
+            let (raw_len, src) = match self.inner.poll_recv_wire(cx, &mut raw_guard[..]) {
+                Poll::Ready(Ok((len, addr))) => {
+                    if len == 0 {
                         // Defensive: датаграмм нулевой длины — пропуск
                         // (оффициальный gecko: n == 0 → continue).
                         continue;
                     }
-                    addr
+                    (len, addr)
                 }
                 Poll::Ready(Err(e)) => {
-                    // Толерантность ошибок (модуль-док):
+                    // Толерантность ошибок (wire::recv_error_tolerable):
                     // - ConnectionReset — не определён в QUIC, может
                     //   инъецироваться (паритет quinn poll_socket);
                     // - WSAEMSGSIZE — входящий датаграмм больше сырого
                     //   буфера (мусор/атака): дроп, endpoint не роняем;
                     // - WouldBlock — гонка готовностей: повторный poll.
-                    if e.kind() == io::ErrorKind::ConnectionReset
-                        || e.kind() == io::ErrorKind::WouldBlock
-                    {
-                        continue;
-                    }
-                    #[cfg(windows)]
-                    if e.raw_os_error() == Some(WSAEMSGSIZE) {
+                    if recv_error_tolerable(&e) {
                         continue;
                     }
                     return Poll::Ready(Err(e));
@@ -515,8 +490,7 @@ impl AsyncUdpSocket for ObfsSocket {
                     };
                 }
             };
-            let raw_len = read_buf.filled().len();
-            let raw = &read_buf.filled()[..raw_len];
+            let raw = &raw_guard[..raw_len];
 
             // Salamander-деобфускация (оба типа обфускации).
             let plain_len =
@@ -572,7 +546,7 @@ impl AsyncUdpSocket for ObfsSocket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.io.local_addr()
+        self.inner.local_addr()
     }
 }
 
@@ -588,7 +562,8 @@ struct ObfsIoPoller {
 
 impl quinn::UdpPoller for ObfsIoPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().socket.io.poll_send_ready(cx)
+        // Метод-синтаксис: авто-deref Arc<dyn WireSocket> → трейт-объект.
+        self.get_mut().socket.inner.poll_send_ready(cx)
     }
 }
 
@@ -621,27 +596,22 @@ mod tests {
         assert_eq!(ObfsConfig::default(), ObfsConfig::None);
     }
 
-    /// Тестовый сокет: std bind (nonblocking) → duplicate-дескриптор для
-    /// отправки + tokio-дескриптор для приёма (оба — одного эндпоинта).
-    fn bind_test_socket(addr: &str) -> (tokio::net::UdpSocket, std::net::UdpSocket) {
-        let std_socket = std::net::UdpSocket::bind(addr).unwrap();
-        std_socket.set_nonblocking(true).unwrap();
-        let raw = std_socket.try_clone().unwrap();
-        let io = tokio::net::UdpSocket::from_std(std_socket).unwrap();
-        (io, raw)
+    /// Тестовый сокет (срез A4.2): [`NetSocket`](crate::wire::NetSocket)
+    /// (std bind nonblocking + duplicate-дескриптор + tokio-дескриптор)
+    /// как нижележащая обёртка [`WireSocket`].
+    fn bind_test_socket(addr: &str) -> Arc<dyn WireSocket> {
+        let socket_addr: std::net::SocketAddr = addr.parse().unwrap();
+        Arc::new(crate::wire::NetSocket::bind(socket_addr).unwrap())
     }
 
     #[tokio::test]
     async fn socket_new_validation_fail_closed() {
         // None — ошибка (обёртка создаётся только для типов обфускации).
-        let (io, raw) = bind_test_socket("127.0.0.1:0");
-        let err = ObfsSocket::new(io, raw, &ObfsConfig::None).unwrap_err();
+        let err = ObfsSocket::new(bind_test_socket("127.0.0.1:0"), &ObfsConfig::None).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidConfig);
         // PSK < 4 байт — ошибка.
-        let (io, raw) = bind_test_socket("127.0.0.1:0");
         let err = ObfsSocket::new(
-            io,
-            raw,
+            bind_test_socket("127.0.0.1:0"),
             &ObfsConfig::Salamander {
                 password: "abc".into(),
             },
@@ -649,10 +619,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidConfig);
         // Gecko: пустой пароль — ошибка.
-        let (io, raw) = bind_test_socket("127.0.0.1:0");
         let err = ObfsSocket::new(
-            io,
-            raw,
+            bind_test_socket("127.0.0.1:0"),
             &ObfsConfig::Gecko {
                 password: String::new(),
                 min_packet_size: 0,
@@ -662,10 +630,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidConfig);
         // Gecko: max > 2048 — ошибка.
-        let (io, raw) = bind_test_socket("127.0.0.1:0");
         let err = ObfsSocket::new(
-            io,
-            raw,
+            bind_test_socket("127.0.0.1:0"),
             &ObfsConfig::Gecko {
                 password: "valid-password".into(),
                 min_packet_size: 0,
@@ -675,22 +641,18 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidConfig);
         // Валидные конфигурации — ок.
-        let (io, raw) = bind_test_socket("127.0.0.1:0");
         assert!(
             ObfsSocket::new(
-                io,
-                raw,
+                bind_test_socket("127.0.0.1:0"),
                 &ObfsConfig::Salamander {
                     password: "abcd".into()
                 }
             )
             .is_ok()
         );
-        let (io, raw) = bind_test_socket("127.0.0.1:0");
         assert!(
             ObfsSocket::new(
-                io,
-                raw,
+                bind_test_socket("127.0.0.1:0"),
                 &ObfsConfig::Gecko {
                     password: "abcd".into(),
                     min_packet_size: 0,
@@ -705,15 +667,15 @@ mod tests {
     async fn try_send_poll_recv_roundtrip_salamander() {
         // Два обёрнутых сокета на loopback: A → B. Проверяем, что QUIC-пакет
         // (длинный заголовок) проходит через обфускацию и деобфускацию.
-        let (io_a, raw_a) = bind_test_socket("127.0.0.1:0");
-        let (io_b, raw_b) = bind_test_socket("127.0.0.1:0");
-        let addr_a = io_a.local_addr().unwrap();
-        let addr_b = io_b.local_addr().unwrap();
+        let net_a = bind_test_socket("127.0.0.1:0");
+        let net_b = bind_test_socket("127.0.0.1:0");
+        let addr_a = net_a.local_addr().unwrap();
+        let addr_b = net_b.local_addr().unwrap();
         let pw = ObfsConfig::Salamander {
             password: "roundtrip-pw".into(),
         };
-        let a = Arc::new(ObfsSocket::new(io_a, raw_a, &pw).unwrap());
-        let b = Arc::new(ObfsSocket::new(io_b, raw_b, &pw).unwrap());
+        let a = Arc::new(ObfsSocket::new(net_a, &pw).unwrap());
+        let b = Arc::new(ObfsSocket::new(net_b, &pw).unwrap());
         // Long-header пакет (как QUIC Initial): бит 0x80.
         let mut packet: Vec<u8> = (0..200).map(|i| (i % 251) as u8).collect();
         packet[0] |= 0xc0; // длинный заголовок QUIC
@@ -752,17 +714,17 @@ mod tests {
     #[tokio::test]
     async fn gecko_roundtrip_long_header() {
         // Gecko: длинный заголовок фрагментируется; сборка на приёмнике.
-        let (io_a, raw_a) = bind_test_socket("127.0.0.1:0");
-        let (io_b, raw_b) = bind_test_socket("127.0.0.1:0");
-        let addr_b = io_b.local_addr().unwrap();
+        let net_a = bind_test_socket("127.0.0.1:0");
+        let net_b = bind_test_socket("127.0.0.1:0");
+        let addr_b = net_b.local_addr().unwrap();
         let pw = "gecko-roundtrip-pw";
         let cfg = ObfsConfig::Gecko {
             password: pw.into(),
             min_packet_size: 0,
             max_packet_size: 0,
         };
-        let a = Arc::new(ObfsSocket::new(io_a, raw_a, &cfg).unwrap());
-        let b = Arc::new(ObfsSocket::new(io_b, raw_b, &cfg).unwrap());
+        let a = Arc::new(ObfsSocket::new(net_a, &cfg).unwrap());
+        let b = Arc::new(ObfsSocket::new(net_b, &cfg).unwrap());
         let mut packet: Vec<u8> = (0..1000u32)
             .map(|i| (i.wrapping_mul(7) ^ 0x33) as u8)
             .collect();

@@ -45,14 +45,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
+use quinn::{AsyncUdpSocket, ClientConfig, Endpoint, TransportConfig, VarInt};
 
 use crate::cc::{CcConfig, CcSelection, SharedCc, SwapCcFactory, select_cc};
 use crate::errmap::map_conn_error;
+use crate::hop::{HopConfig, HopSocket};
 use crate::obfs::{ObfsConfig, ObfsSocket};
 use crate::padding::AUTH_PADDING;
 use crate::tcp::TcpSession;
 use crate::udp::UdpSessionManager;
+use crate::wire::{NetSocket, WireSocket};
 use crate::{Error, ErrorKind, Result, Rng};
 
 /// Connection close code on success (reference `closeErrCodeOK` = HTTP/3
@@ -111,6 +113,11 @@ pub struct ConnectOptions {
     /// → `TransportConfig::receive_window`); та же аппроксимация, что и
     /// `stream_receive_window`.
     pub connection_receive_window: Option<u64>,
+    /// Port hopping (Mihomo `ports` + `hop-interval`; срез A4.2):
+    /// [`HopConfig`] с нормализованными полями (диспетчер — mihomo-клэмп
+    /// R3). `None` = без хопа. Порядок обёрток (контракт R2): quinn →
+    /// обфускация → хоп → net (см. [`crate::hop`]).
+    pub hop: Option<HopConfig>,
 }
 
 impl ConnectOptions {
@@ -130,6 +137,7 @@ impl ConnectOptions {
             udp_mtu: None,
             stream_receive_window: None,
             connection_receive_window: None,
+            hop: None,
         }
     }
 
@@ -166,6 +174,7 @@ impl std::fmt::Debug for ConnectOptions {
             .field("udp_mtu", &self.udp_mtu)
             .field("stream_receive_window", &self.stream_receive_window)
             .field("connection_receive_window", &self.connection_receive_window)
+            .field("hop", &self.hop)
             .finish()
     }
 }
@@ -202,6 +211,12 @@ pub struct Hysteria2Connection {
     /// Скорость brutal, выбранная после auth (байты/с); 0 = действует
     /// сконфигурированный CC (референс `HandshakeInfo.Tx`).
     negotiated_tx: u64,
+    /// Сокет port hopping (A4.2; `None` — без хопа): хранится для
+    /// сигнала закрытия (`HopSocket::close`).
+    hop: Option<Arc<HopSocket>>,
+    /// Задача цикла хопа (оффициальный `hopLoop`; abort при
+    /// close/drop).
+    hop_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for Hysteria2Connection {
@@ -211,6 +226,7 @@ impl std::fmt::Debug for Hysteria2Connection {
             .field("auth", &self.info)
             .field("udp", &self.udp.is_some())
             .field("negotiated_tx", &self.negotiated_tx)
+            .field("hop", &self.hop.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -273,6 +289,14 @@ impl Hysteria2Connection {
     pub fn close(&self) {
         self.conn.close(CLOSE_CODE_OK, b"");
         self.h3_driver.abort();
+        // Port hopping (A4.2): цикл хопа останавливается (оффициальный
+        // hopLoop выходит при закрытии соединения).
+        if let Some(h) = &self.hop {
+            h.close();
+        }
+        if let Some(t) = &self.hop_task {
+            t.abort();
+        }
     }
 }
 
@@ -280,6 +304,12 @@ impl Drop for Hysteria2Connection {
     fn drop(&mut self) {
         self.conn.close(CLOSE_CODE_OK, b"");
         self.h3_driver.abort();
+        if let Some(h) = &self.hop {
+            h.close();
+        }
+        if let Some(t) = &self.hop_task {
+            t.abort();
+        }
     }
 }
 
@@ -343,33 +373,27 @@ pub async fn connect(
         std::net::IpAddr::V4(_) => "0.0.0.0:0".parse().expect("static bind addr"),
         std::net::IpAddr::V6(_) => "[::]:0".parse().expect("static bind addr"),
     };
-    let mut endpoint = match &opts.obfs {
-        ObfsConfig::None => Endpoint::client(bind)
+    // Port hopping (A4.2): конструкция с fail-closed валидацией (порты
+    // непусты, интервалы корректны); цикл хопа стартует ПОСЛЕ auth
+    // (оффициальная семантика: `go hopLoop(conn)` после аутентификации).
+    let hop_socket = match &opts.hop {
+        Some(cfg) => Some(HopSocket::new(server_addr, cfg)?),
+        None => None,
+    };
+    // Стек сокетов (контракт R2): quinn → [ObfsSocket] → [HopSocket] →
+    // net. Быстрый путь без обёрток (Endpoint::client) сохранён —
+    // проверенный путь срезов D/2a; обфускация делегирует сетевой
+    // доступ нижележащей обёртке (A4.2 рефакторинг).
+    let mut endpoint = match (&opts.obfs, hop_socket.as_ref()) {
+        (ObfsConfig::None, None) => Endpoint::client(bind)
             .map_err(|e| Error::with_context(ErrorKind::Io, "quic endpoint", e.to_string()))?,
-        // Обфускация: наша обёртка `AsyncUdpSocket` ниже quinn (см. модуль
-        // `crate::obfs`). Сокет биндится по семейству адреса, как и путь без
-        // обфускации: dual-stack не нужен — семейство определяет server_addr.
-        // Валидация конфигурации (PSK/gecko-размеры) — fail-closed внутри
-        // `ObfsSocket::new`.
-        _ => {
-            let socket = std::net::UdpSocket::bind(bind).map_err(|e| {
+        // Обфускация без хопа: NetSocket → ObfsSocket (валидация PSK/
+        // gecko-размеров — fail-closed внутри `ObfsSocket::new`).
+        (obfs, None) => {
+            let net: Arc<dyn WireSocket> = Arc::new(NetSocket::bind(bind).map_err(|e| {
                 Error::with_context(ErrorKind::Io, "obfs socket bind", e.to_string())
-            })?;
-            // tokio требует nonblocking до `from_std` (иначе ошибка);
-            // опция наследуется duplicate-дескриптором.
-            socket.set_nonblocking(true).map_err(|e| {
-                Error::with_context(ErrorKind::Io, "obfs socket nonblocking", e.to_string())
-            })?;
-            // Duplicate того же эндпоинта (WSADuplicateSocketW): сырая
-            // отправка минует реактор токio (контракт quinn: одно-попыточная
-            // `try_send` с WouldBlock от ядра напрямую).
-            let raw = socket.try_clone().map_err(|e| {
-                Error::with_context(ErrorKind::Io, "obfs socket clone", e.to_string())
-            })?;
-            let io = tokio::net::UdpSocket::from_std(socket).map_err(|e| {
-                Error::with_context(ErrorKind::Io, "obfs socket tokio", e.to_string())
-            })?;
-            let obfs_socket = Arc::new(ObfsSocket::new(io, raw, &opts.obfs)?);
+            })?);
+            let obfs_socket: Arc<dyn AsyncUdpSocket> = Arc::new(ObfsSocket::new(net, obfs)?);
             Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),
                 None,
@@ -378,6 +402,33 @@ pub async fn connect(
             )
             .map_err(|e| {
                 Error::with_context(ErrorKind::Io, "quic endpoint (obfs)", e.to_string())
+            })?
+        }
+        // Хоп без обфускации: HopSocket — сокет эндпоинта напрямую.
+        (ObfsConfig::None, Some(hop)) => {
+            let socket: Arc<dyn AsyncUdpSocket> = hop.clone();
+            Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(|e| Error::with_context(ErrorKind::Io, "quic endpoint (hop)", e.to_string()))?
+        }
+        // Обфускация + хоп (R2): обфускация преобразует байты пакета
+        // пер-пакетно, хоп решает адресацию/сокет (поколения NetSocket);
+        // при чтении хоп отдаёт пакеты из current/prev в обф.
+        (obfs, Some(hop)) => {
+            let inner: Arc<dyn WireSocket> = hop.clone();
+            let obfs_socket: Arc<dyn AsyncUdpSocket> = Arc::new(ObfsSocket::new(inner, obfs)?);
+            Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                obfs_socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(|e| {
+                Error::with_context(ErrorKind::Io, "quic endpoint (obfs+hop)", e.to_string())
             })?
         }
     };
@@ -412,6 +463,9 @@ pub async fn connect(
         None
     };
 
+    // --- Port hopping loop (A4.2; официальный `hopLoop` — после auth) ---
+    let hop_task = hop_socket.as_ref().map(|h| h.clone().start_hop_loop());
+
     Ok(Hysteria2Connection {
         endpoint,
         conn,
@@ -421,6 +475,8 @@ pub async fn connect(
         h3_sender,
         dial_timeout: opts.dial_timeout,
         negotiated_tx,
+        hop: hop_socket,
+        hop_task,
     })
 }
 

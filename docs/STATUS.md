@@ -2657,3 +2657,102 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   нормализацией mihomo R3, взаимоисключение с realm R4 + юниты +
   стенд-раунд с DNAT-портами), затем A4.3 (realm-opts) → A4.4 (ECH).
 
+## 26.12.2026 (Парити-программа A4.2: Hysteria2 — port hopping: `ports`/`hop-interval`, `HopSocket`, RX-rewrite)
+
+- **Состав (контракт A4, под-срез A4.2; файлы `aeris-hysteria2` +
+  `aeris-connect`):**
+  - `aeris-hysteria2::wire` (новый): `WireSocket`-трейт (сетевой доступ
+    нижележащего слоя: `send_wire`/`poll_recv_wire`/`poll_send_ready`/
+    `local_addr`) + `NetSocket` — прямой сокет (двухдескрипторная схема:
+    tokio-приём + сырая отправка), толерантные RX-ошибки
+    (`recv_error_tolerable`/WSAEMSGSIZE — паритет quinn-udp).
+  - `aeris-hysteria2::hop` (новый): `HopConfig` + `HopSocket` —
+    официальная udphop-семантика (R1): на каждый хоп новый локальный
+    сокет (ephemeral) + случайный порт назначения из списка
+    (`addr_index` — rejection-sampling из CSPRNG); старый
+    `current → prev` (продолжает принимать до следующего хопа — защита
+    от потерь в переходном окне); сбой создания сокета → хоп
+    пропускается (не фатален); интервал — равномерный случай
+    [min, max] включительно (официальный `HopIntervalConfig` + mihomo
+    `nextHopInterval`); garbage-guard > 100 лет; fail-closed
+    валидация; `Mutex<HopState>` {current, prev, addr_index, rx_waker,
+    write_wakers, write_epoch} — хоп/TX/RX-регистрации атомарны; хоп
+    пробуждает RX-драйвер эндпоинта + зарегистрированных писателей
+    (эпоха); `start_hop_loop` — `JoinHandle` стартует ПОСЛЕ auth,
+    `close`/`drop` соединения — close+abort задачи.
+  - Стек обёрток (R2): quinn → `ObfsSocket` → `HopSocket` → net;
+    `obfs` рефакторнут на `Arc<dyn WireSocket>` (прямой `NetSocket`
+    либо `HopSocket`); `ConnectOptions::hop: Option<HopConfig>`;
+    `Hysteria2Connection` хранит hop-сокет + `hop_task`.
+  - `aeris-connect::hysteria2` диспетчер (R3/R4): `parse_port_union`
+    (","→"/" сплит; максимум 28 частей; пустые части пропускаются;
+    u64-парсинг с усечением до u16; NewRange меняет местами
+    start>end; инклюзивная экспансия; дубликаты сохранены; пробельная
+    часть → порт 0; Trim cutset '[', ' ', ']'; '+' отклоняется —
+    `parse_go_uint` Go-паритет) и `parse_hop_interval` ("start-end":
+    0→30, <5→5, end<start→end=start); хоп-поля инертны без портов;
+    realm+ports → ошибка парсинга ДО `reject_unsupported` (R4).
+  - **Оракул (D-47)**: Go-программа `hop_oracle` (вербатим-копии
+    mihomo-функций диапазонов) — 33 порт-вектора + 18 интервал-векторов;
+    паритет достигнут после двух паритет-фиксов: (1) Go
+    `strings.Trim(s, "[ ]")` — cutset из ТРЁХ символов '[', ' ', ']';
+    (2) Rust `parse::<u64>` принимает '+', Go `ParseUint` — нет →
+    гейт `parse_go_uint`.
+  - **RX-rewrite (адаптация к quinn; стенд-раунд):** quinn-proto
+    0.11.19 молча отбрасывает на клиентской стороне ВСЕ пакеты с
+    source, отличным от подключённого remote
+    (`src/connection/mod.rs`: `handle_event` — «discarding packet from
+    unrecognized peer»; `Side::Client` — `remote_may_migrate() ==
+    false`, весь жизненный цикл; `handle_packet` — хендшейк). mihomo-
+    линия решает это sing-quic `SetRemoteAddr` на каждый хоп
+    (расширение форка quic-go — в quinn отсутствует). Эмпирика стенда:
+    хоп-порт == порт подключения — PASS; через DNAT (source ≠
+    connect) — FAIL на начальном handshake (DNAT-транспорт исправен —
+    эхо-изоляция). Фикс: `HopSocket` репорит `logical_addr`
+    (= `server_addr`) как source в `WireSocket::poll_recv_wire`
+    (покрывает оба пути: прямой `AsyncUdpSocket` и через `ObfsSocket`),
+    TX по-прежнему на РЕАЛЬНЫЙ хоп-порт (wire-level port hopping —
+    DPI-evasion-польза сохранена); свойство «без фильтрации» сохранено
+    (пакеты любого source доставляются). Задокументировано в модуль-
+    доке `hop.rs`.
+- **Проверено (гейты, exit 0):** `cargo test -p aeris-hysteria2 --locked`
+  — 100 lib (19 hop-тестов, включая 4 RX-rewrite-теста и комбинированный
+  стек `obfs_stack_preserves_logical_source_rewrite`) + 8 зондовых +
+  14 оркл-векторов; `cargo test -p aeris-connect --locked` — 123 lib
+  (вкл. 4 `a42_*`) + интеграционные — PASS; `cargo fmt --all` — чисто;
+  `cargo clippy -p aeris-hysteria2 -p aeris-connect --all-targets
+  --locked -- -D warnings` — 0 (предупреждения форка boringtun —
+  пред-состояние); `cargo check --workspace --all-targets --locked` —
+  чисто.
+- **Стенд-раунд** (:61104, оффициальный сервер v2.14.1 `9e09913`,
+  временный зонд `hy2_hop_roundtrip` — вне репозитория, D-37):
+  - hysteria v2.14.1 НЕ поддерживает мульти-порт `listen` (эмпирически
+    4 синтаксиса: comma/space-варианты → FATAL «too many colons in
+    address», YAML-список → «expected type 'string'») → единственный
+    путь мульти-порта на стенде = временный DNAT 61120:61122→:61104
+    (сигнал владельца 26.12; UFW не тронут; правило снесено после
+    раунда);
+  - ports=61104 (source == connect) — PASS: реальный трафик, три
+    поколения сокетов, TCP+UDP эхо до/после хопа;
+  - ports=61120 (через DNAT, source ≠ connect) — до фикса FAIL на
+    начальном handshake (root-cause: отбрасывание quinn — выше); после
+    RX-rewrite — PASS (реальный трафик: auth + TCP до/после хопа +
+    UDP после хопа);
+  - мульти-порт юнион `61104,61120,61121,61122` — PASS (детерминированный
+    2-секундный цикл; TCP+UDP до/после хопа);
+  - стенд восстановлен: DNAT-правило снесено; hysteria (pid 1357839)
+    работает; эхо-сервер изоляции снят.
+- **Не проверено и почему / ограничения (D-36):** скорость хопа под
+  нагрузкой — не измерялась (стенд-раунд функциональный; тихий хост —
+  F5, числа — лист ручных); серверный мульти-listen (официальный
+  firewall-DNAT на Linux) — не поднимался (мульти-listен v2.14.1
+  невозможен — эмпирика выше); связка hop+obfs НА СТЕНДЕ — не
+  проверялась (в конфиге стенда обфускации нет); комбинированный стек
+  доказан юнит-тестом `obfs_stack_preserves_logical_source_rewrite`;
+  потери в переходном окне prev-сокета — не измерялись (функциональная
+  семантика по официальной доке).
+- **Следующий шаг:** A4.3 (realm-opts: чистая комната модуля
+  sing-quic realm ~8 файлов — control-канал, STUN-дискавери, UDP-punch;
+  realm-сервер на стенде — сигнал владельца 26.12), затем A4.4 (ECH
+  через rustls-форк).
+

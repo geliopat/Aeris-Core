@@ -51,6 +51,8 @@
 #![forbid(unsafe_code)]
 
 mod errmap;
+mod hop;
+mod wire;
 
 pub mod cc;
 pub mod connect;
@@ -67,6 +69,7 @@ mod error;
 pub use cc::{CcConfig, CcType};
 pub use connect::{AuthInfo, ConnectOptions, Hysteria2Connection, connect};
 pub use error::{Error, ErrorKind, Result};
+pub use hop::HopConfig;
 pub use obfs::ObfsConfig;
 pub use tcp::TcpSession;
 pub use udp::{UdpRecv, UdpSession, UdpSessionManager};

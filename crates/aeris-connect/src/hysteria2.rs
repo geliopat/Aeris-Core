@@ -39,8 +39,15 @@
 //!
 //! Fail-closed on everything else (Mihomo `Hysteria2Option` @ `af0c8cd6`):
 //!
-//! * `ports`/`hop-interval` (port hopping) — срез A4.2 (в работе) →
-//!   [`ConnectError::Unsupported`] when present with content.
+//! * `ports` / `hop-interval` (port hopping) — срез A4.2: парсятся с
+//!   ТОЧНЫМ паритетом mihomo (`utils.NewUnsignedRanges[uint16]` +
+//!   `NewUnsignedRange[uint64]` + клэмп-нормализация @ `af0c8cd6`
+//!   `hysteria2.go:237-268`; [`parse_port_union`] / [`parse_hop_interval`]);
+//!   невалидное содержимое → [`ConnectError::InvalidField`]. Отклонение
+//!   (задокументировано): интервал > 100 лет → ошибка (в Go
+//!   `time.Duration` переполнился бы отрицательным значением).
+//!   `realm-opts` активен + порты → взаимоисключение (sing-quic
+//!   `client.go:116-118`) → [`ConnectError::InvalidField`] на `ports`.
 //! * `realm-opts` / `ech-opts` — Mihomo `enable`-keyed gate (`af0c8cd6`:
 //!   active ONLY when `enable: true`; `enable: false`/absent = inert);
 //!   срезы A4.3/A4.4 (в работе) → [`ConnectError::Unsupported`] when
@@ -110,7 +117,7 @@ use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aeris_hysteria2::{ConnectOptions, ErrorKind, Hysteria2Connection, ObfsConfig};
+use aeris_hysteria2::{ConnectOptions, ErrorKind, HopConfig, Hysteria2Connection, ObfsConfig};
 use rustls::ClientConfig;
 
 use crate::{ConnectError, TargetSpec};
@@ -163,6 +170,10 @@ pub struct Hysteria2NodeSpec {
     /// QUIC connection receive window (Mihomo initial/max-connection-
     /// receive-window; max первым). `None` → дефолт quinn.
     pub connection_receive_window: Option<u64>,
+    /// Port hopping (Mihomo `ports` + `hop-interval`; срез A4.2):
+    /// материализованный юнион портов + клэмп-нормализованные интервалы.
+    /// `None` = без хопа (поля отсутствуют/пусты — семантика референса).
+    pub hop: Option<HopConfig>,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -185,6 +196,7 @@ impl std::fmt::Debug for Hysteria2NodeSpec {
             .field("udp_mtu", &self.udp_mtu)
             .field("stream_receive_window", &self.stream_receive_window)
             .field("connection_receive_window", &self.connection_receive_window)
+            .field("hop", &self.hop)
             .field("target", &self.target)
             .finish()
     }
@@ -197,11 +209,12 @@ impl Hysteria2NodeSpec {
     /// separate concern from node identity.
     ///
     /// Fail-closed on this slice's scope (see the module docs): a missing/
-    /// empty `password`, an `obfs` type without its password, port hopping
-    /// (`ports`/`hop-interval` — срез A4.2), active `realm-opts`/`ech-opts`
-    /// (срезы A4.3/A4.4), or `tls: false` are rejected rather than silently
-    /// downgraded. Bandwidth (`up`/`down`), BBR tuning (`cwnd`,
-    /// `bbr-profile`), `udp-mtu` и QUIC-окна — парсятся (срез A4.1).
+    /// empty `password`, an `obfs` type without its password, active
+    /// `realm-opts`/`ech-opts` (срезы A4.3/A4.4), или `tls: false` are
+    /// rejected rather than silently downgraded. Bandwidth (`up`/`down`),
+    /// BBR tuning (`cwnd`, `bbr-profile`), `udp-mtu`, QUIC-окна и port
+    /// hopping (`ports`/`hop-interval` — срез A4.2, mihomo-паритет) —
+    /// парсятся.
     pub fn from_proxy_json(
         value: &serde_json::Value,
         target: TargetSpec,
@@ -285,6 +298,24 @@ impl Hysteria2NodeSpec {
             "initial-connection-receive-window",
         )?;
 
+        // --- A4.2: port hopping (mihomo hysteria2.go:237-268 паритет) ---
+        // ports: юнион-парсер + материализация (дубликаты сохранены);
+        // hop-interval: парсится ТОЛЬКО при непустых портах (гейт
+        // референса `len(serverPorts) > 0`) + клэмп-нормализация.
+        let hop = parse_hop(obj)?;
+        // mihomo hysteria2.go:266-268: `Port == 0 && len(serverPorts) == 0`
+        // → «invalid port» (порт без хоп-портов обязателен).
+        if port == 0 && hop.as_ref().is_none_or(|h| h.ports.is_empty()) {
+            return Err(ConnectError::InvalidField("proxies[].port"));
+        }
+        // sing-quic client.go:116-118: realm и port hopping
+        // взаимоисключаются — ошибка парсинга (проверяется ДО
+        // reject_unsupported: активный realm-opts без портов даёт
+        // Unsupported A4.3, а не это сообщение).
+        if hop.is_some() && crate::enable_gated(obj, "realm-opts", "realm-opts")? {
+            return Err(ConnectError::InvalidField("proxies[].ports"));
+        }
+
         // Feature requests the crate cannot honour (fail-closed, module docs).
         reject_unsupported(obj)?;
 
@@ -313,13 +344,14 @@ impl Hysteria2NodeSpec {
             udp_mtu,
             stream_receive_window,
             connection_receive_window,
+            hop,
             target,
         })
     }
 
     /// The crate connect options (SNI fallback = server, Mihomo semantics;
     /// obfuscation + handshake timeout overrides; A4.1 wiring — bandwidth,
-    /// BBR tuning, udp-mtu, QUIC windows).
+    /// BBR tuning, udp-mtu, QUIC windows; A4.2 — port hopping).
     pub(crate) fn connect_options(&self) -> ConnectOptions {
         let mut opts = ConnectOptions::new(
             self.server_name
@@ -340,6 +372,9 @@ impl Hysteria2NodeSpec {
         opts.udp_mtu = self.udp_mtu;
         opts.stream_receive_window = self.stream_receive_window;
         opts.connection_receive_window = self.connection_receive_window;
+        // A4.2: hop-конфигурация (нормализация выполнена при парсинге —
+        // клэмп-гейт крейта `HopSocket::new` — защита в глубину).
+        opts.hop = self.hop.clone();
         opts
     }
 }
@@ -620,27 +655,14 @@ fn parse_obfs(
 }
 
 /// Reject feature requests the crate cannot honour (fail-closed, module
-/// docs): port hopping (срез A4.2) и активные addon-блоки (A4.3/A4.4).
-/// Inert values (absent/null/empty strings/disabled addon blocks) pass.
-/// Bands/BBR/udp-mtu/windows — парсятся выше (срез A4.1), здесь не
-/// отклоняются.
+/// docs): активные addon-блоки (A4.3/A4.4). Inert values (absent/null/
+/// disabled addon blocks) pass. Port hopping (`ports`/`hop-interval`) —
+/// парсится с mihomo-паритетом выше ([`parse_hop`]), здесь не
+/// отклоняется; взаимоисключение realm+порты проверено в
+/// [`Hysteria2NodeSpec::from_proxy_json`].
 fn reject_unsupported(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), ConnectError> {
-    // Non-empty string feature requests (port hopping — A4.2).
-    for (key, path) in [
-        ("ports", "ports (port hopping)"),
-        ("hop-interval", "hop-interval (port hopping)"),
-    ] {
-        match obj.get(key) {
-            None | Some(serde_json::Value::Null) => {}
-            Some(serde_json::Value::String(s)) if s.is_empty() => {}
-            Some(serde_json::Value::String(_)) => {
-                return Err(ConnectError::Unsupported(path));
-            }
-            Some(_) => return Err(ConnectError::InvalidField(static_path_of(key))),
-        }
-    }
     // Addon blocks (Mihomo `enable`-keyed gate @ af0c8cd6: `ECHOptions` /
     // `Hysteria2RealmOption` are active only when `enable: true`).
     for (key, path) in [("realm-opts", "realm-opts"), ("ech-opts", "ech-opts")] {
@@ -651,16 +673,196 @@ fn reject_unsupported(
     Ok(())
 }
 
-/// Diagnostic path for a non-string value on a known Mihomo key (only
-/// keys reaching [`reject_unsupported`] — A4.1 поля парсятся выше со
-/// своими путями). Static literals keep the `&'static str` ConnectError
-/// discipline.
-fn static_path_of(key: &str) -> &'static str {
-    match key {
-        "ports" => "proxies[].ports",
-        "hop-interval" => "proxies[].hop-interval",
-        _ => "proxies[]",
+// ---------------------------------------------------------------------------
+// Port hopping parsers (A4.2 — точный паритет mihomo)
+// ---------------------------------------------------------------------------
+
+/// Минимальный интервал хопа (mihomo `minHopInterval` @ hysteria2.go:29).
+const MIN_HOP_INTERVAL_SECS: u64 = 5;
+/// Дефолтный интервал хопа (mihomo `defaultHopInterval` @ hysteria2.go:30;
+/// клэмп `start == 0 → 30`).
+const DEFAULT_HOP_INTERVAL_SECS: u64 = 30;
+/// Garbage-guard: максимум 100 лет в секундах. Отклонение от Go: там
+/// `time.Duration(start) * time.Second` переполнился бы отрицательным
+/// значением (интервал < 0 — UB-семантика таймера); мы отклоняем
+/// fail-closed. Зеркало крейтового гейта (`aeris_hysteria2::hop`).
+const HOP_INTERVAL_MAX_SECS: u64 = 3_153_600_000;
+
+/// Port hopping из `ports` + `hop-interval` (mihomo hysteria2.go:237-268):
+/// юнион портов + клэмп-нормализованные интервалы. `None` — поля
+/// отсутствуют/пусты (инертная семантика референса: хоп-поля НЕ
+/// активируются без портов).
+fn parse_hop(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<HopConfig>, ConnectError> {
+    // Тип-гейт (mihomo yaml: обе поля — string; не-string — ошибка типа,
+    // паритет прежнему поведению reject_unsupported).
+    let ports_str = match obj.get("ports") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(ConnectError::InvalidField("proxies[].ports")),
+    };
+    let hop_interval_str = match obj.get("hop-interval") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(ConnectError::InvalidField("proxies[].hop-interval")),
+    };
+    let ports = match ports_str {
+        None => Vec::new(),
+        Some(s) => parse_port_union(s)?,
+    };
+    if ports.is_empty() {
+        // Гейт референса `len(serverPorts) > 0`: hop-interval без портов
+        // ИНЕРТЕН (даже невалидный — не парсится).
+        return Ok(None);
     }
+    // Пустой/отсутствующий hop-interval → NewUnsignedRange("") = Range(0,0)
+    // → клэмп 0→30, end<start→end=start → (30s, 30s).
+    let (interval, interval_max) = match hop_interval_str {
+        None => (
+            Duration::from_secs(DEFAULT_HOP_INTERVAL_SECS),
+            Duration::from_secs(DEFAULT_HOP_INTERVAL_SECS),
+        ),
+        Some(s) => parse_hop_interval(s)?,
+    };
+    Ok(Some(HopConfig {
+        ports,
+        interval,
+        interval_max,
+    }))
+}
+
+/// [`parse_port_union`] — точный паритет mihomo
+/// `utils.NewUnsignedRanges[uint16]` + `Range()` материализации
+/// (ranges.go/range.go @ af0c8cd6):
+///
+/// 1. `TrimSpace`; пусто или `"*"` → нет диапазонов (инертно);
+/// 2. `"," → "/"` сплит; > 28 частей → ошибка;
+/// 3. пустые части пропускаются; каждая — `newIntRange`-паритет:
+///    `Trim`, `"-"` сплит (≤ 2 части), u64-парсинг с УСЕЧЕНИЕМ до u16
+///    (Go `parseUnsigned[uint16]`: `T(val)`), `NewRange` меняет местами
+///    start > end;
+/// 4. инклюзивная экспансия (dубликаты СОХРАНЯЮТСЯ — `Range()` без дедупа).
+fn parse_port_union(s: &str) -> Result<Vec<u16>, ConnectError> {
+    let expected = s.trim();
+    if expected.is_empty() || expected == "*" {
+        return Ok(Vec::new());
+    }
+    let normalized = expected.replace(',', "/");
+    let list: Vec<&str> = normalized.split('/').collect();
+    if list.len() > 28 {
+        return Err(ConnectError::InvalidField("proxies[].ports"));
+    }
+    let mut ports = Vec::new();
+    for part in list {
+        if part.is_empty() {
+            continue;
+        }
+        let (start, end) = parse_u16_range(part)?;
+        // Инклюзивная экспансия: u16::MAX как end достижим (диапазон
+        // 0..=u16::MAX валиден; Go-гард `i+1 < i` эквивалентен
+        // достижимости end при start ≤ end после NewRange-свапа).
+        for port in start..=end {
+            ports.push(port);
+        }
+    }
+    Ok(ports)
+}
+
+/// Один диапазон портов — паритет mihomo `newIntRange` + `parseUnsigned`
+/// (@ ranges.go/range.go): u64-парсинг с усечением до u16, своп при
+/// start > end (`NewRange`).
+fn parse_u16_range(part: &str) -> Result<(u16, u16), ConnectError> {
+    let invalid = || ConnectError::InvalidField("proxies[].ports");
+    let s = part.trim();
+    if s.is_empty() {
+        // newIntRange: пустая строка → Range(0, 0).
+        return Ok((0, 0));
+    }
+    let status: Vec<&str> = s.split('-').collect();
+    if status.len() > 2 {
+        return Err(invalid());
+    }
+    // Go: strings.Trim(status[i], "[] ") — обрезка '[', ' ' и ']'
+    // (см. [`trim_range_chars`]).
+    let start = parse_u16_trunc(trim_range_chars(status[0])).ok_or_else(invalid)?;
+    let end = if status.len() == 2 {
+        parse_u16_trunc(trim_range_chars(status[1])).ok_or_else(invalid)?
+    } else {
+        start
+    };
+    // NewRange: start > end → своп.
+    if start > end {
+        Ok((end, start))
+    } else {
+        Ok((start, end))
+    }
+}
+
+/// `parseUnsigned[uint16]` паритет: u64-парсинг (знак/пробелы/переполнение
+/// u64 — ошибка) с усечением до u16 (Go `T(val)`).
+fn parse_u16_trunc(s: &str) -> Option<u16> {
+    parse_go_uint(s).map(|v| v as u16)
+}
+
+/// Go `strconv.ParseUint(s, 10, 64)` паритет: ТОЛЬКО ASCII-цифры.
+/// Отклонение от Rust `parse`: Rust принимает ведущий '+' (`"+5".parse()`
+/// = Ok(5)), Go — нет (оракул: вектор `"+5"` → ошибка).
+fn parse_go_uint(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+/// Go `strings.Trim(s, "[] ")` паритет: обрезка символов '[', ' ' и ']'
+/// с обоих концов (байты эталона: 5B 20 5D — три символа, визуально
+/// «[ ]»; оракул подтвердил: `[10]` → `10`).
+fn trim_range_chars(p: &str) -> &str {
+    p.trim_matches(|c| c == '[' || c == ']' || c == ' ')
+}
+
+/// [`parse_hop_interval`] — паритет mihomo `NewUnsignedRange[uint64]`
+/// (БЕЗ усечения — T = u64) + клэмп-нормализация hysteria2.go:252-260:
+/// `start == 0 → 30`; `start < 5 → 5`; `end < start → end = start`.
+/// Garbage-guard: > 100 лет → ошибка (отклонение, [`HOP_INTERVAL_MAX_SECS`]).
+fn parse_hop_interval(s: &str) -> Result<(Duration, Duration), ConnectError> {
+    let invalid = || ConnectError::InvalidField("proxies[].hop-interval");
+    let s = s.trim();
+    let (start, end) = if s.is_empty() {
+        // newIntRange: пустая строка → Range(0, 0).
+        (0u64, 0u64)
+    } else {
+        let status: Vec<&str> = s.split('-').collect();
+        if status.len() > 2 {
+            return Err(invalid());
+        }
+        let start = parse_go_uint(trim_range_chars(status[0])).ok_or_else(invalid)?;
+        let end = if status.len() == 2 {
+            parse_go_uint(trim_range_chars(status[1])).ok_or_else(invalid)?
+        } else {
+            start
+        };
+        // NewRange: start > end → своп.
+        if start > end {
+            (end, start)
+        } else {
+            (start, end)
+        }
+    };
+    // Клэмп-нормализация референса (порядок важен: start сначала).
+    let start = if start == 0 {
+        DEFAULT_HOP_INTERVAL_SECS
+    } else if start < MIN_HOP_INTERVAL_SECS {
+        MIN_HOP_INTERVAL_SECS
+    } else {
+        start
+    };
+    let end = if end < start { start } else { end };
+    if start > HOP_INTERVAL_MAX_SECS || end > HOP_INTERVAL_MAX_SECS {
+        return Err(invalid());
+    }
+    Ok((Duration::from_secs(start), Duration::from_secs(end)))
 }
 
 // ---------------------------------------------------------------------------
@@ -961,15 +1163,8 @@ mod tests {
 
     #[test]
     fn unsupported_features_rejected() {
-        // Port hopping (срез A4.2 — в работе).
-        for field in ["ports", "hop-interval"] {
-            let err = Hysteria2NodeSpec::from_proxy_json(
-                &hy2_json(json!({ field: "20000-30000" })),
-                target(),
-            )
-            .unwrap_err();
-            assert!(matches!(err, ConnectError::Unsupported(_)), "{field}");
-        }
+        // Port hopping (срез A4.2) БОЛЬШЕ не отклоняется — парсится с
+        // mihomo-паритетом (см. a42_* тесты).
         // A4.1 поля (up/down/cwnd/bbr-profile/udp-mtu/quic-окна) БОЛЬШЕ
         // не отклоняются — парсятся (см. a41_* тесты).
         // Addon blocks (Mihomo `enable`-keyed gate).
@@ -1001,6 +1196,279 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ConnectError::InvalidField(_)));
+    }
+
+    // --- A4.2: port hopping — оракул-паритет mihomo ---
+
+    /// Оракул-векторы Go-референса (запинная ревизия `af0c8cd6`,
+    /// `common/utils/{ranges,range}.go` + `hysteria2.go:237-268`; прогон
+    /// — Temp\opencode\hop_oracle, вербатим-копия функций — D-47
+    /// прецедент): точный паритет всех ветвей, включая усечение до u16,
+    /// своп NewRange, пропуск пустых частей, порт 0 из пробельной части,
+    /// лимит 28 диапазонов и отклонение '+' (Go ParseUint).
+    #[test]
+    fn a42_port_union_oracle_vectors() {
+        // Точные векторы (малые выходы): вход → материализованный юнион.
+        const EXACT: &[(&str, &[u16])] = &[
+            ("", &[]),
+            (" ", &[]),
+            ("*", &[]),
+            ("80,443", &[80, 443]),
+            ("80/443", &[80, 443]),
+            ("1-3/7", &[1, 2, 3, 7]),
+            ("10-12", &[10, 11, 12]),
+            ("65530-65535", &[65530, 65531, 65532, 65533, 65534, 65535]),
+            ("0-10", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            // NewRange-своп (start > end).
+            ("5-3", &[3, 4, 5]),
+            // Trim("[ ]") на частях: пробелы вокруг цифр.
+            (" 10 - 20 ", &[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]),
+            // Пустые части пропускаются; пробельная часть → Range(0,0)
+            // → порт 0 (точная паритетная дикость референса).
+            ("1,,2", &[1, 2]),
+            ("1/ /2", &[1, 0, 2]),
+            // Дубликаты сохранены (Range() без дедупа).
+            ("1/1/2", &[1, 1, 2]),
+            // Усечение до u16 (Go `T(val)`): 70000 mod 65536 = 4464.
+            ("70000", &[4464]),
+            ("65536", &[0]),
+            ("18446744073709551615", &[65535]),
+            // Trim("[ ]"): скобки вокруг числа.
+            ("[10]", &[10]),
+            ("[ 10 ]", &[10]),
+            // compose: диапазон + одиночный порт.
+            (
+                "10-20/30",
+                &[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 30],
+            ),
+            ("100,200,300-302", &[100, 200, 300, 301, 302]),
+            ("0", &[0]),
+            ("0-0", &[0]),
+        ];
+        for (input, expected) in EXACT {
+            let got = parse_port_union(input).unwrap_or_else(|e| panic!("{input:?}: {e}"));
+            assert_eq!(&got, expected, "вектор {input:?}");
+        }
+
+        // Large-вектор: счётчик + границы + непрерывность (10001 порт).
+        let big = parse_port_union("20000-30000").unwrap();
+        assert_eq!(big.len(), 10001);
+        assert_eq!(big.first(), Some(&20000));
+        assert_eq!(big.last(), Some(&30000));
+        assert!(big.windows(2).all(|w| w[1] == w[0] + 1));
+
+        // 28 частей — максимум референса; 29 — ошибка.
+        let ok28 = "1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/19/20/21/22/23/24/25/26/27/28";
+        assert_eq!(parse_port_union(ok28).unwrap().len(), 28);
+        let err29 = "1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/19/20/21/22/23/24/25/26/27/28/29";
+        assert!(matches!(
+            parse_port_union(err29),
+            Err(ConnectError::InvalidField("proxies[].ports"))
+        ));
+
+        // Ошибочные входы (оракул: err=True).
+        for input in [
+            "1-2-3",                // > 2 частей после '-'
+            "abc",                  // не-цифры
+            "-5",                   // '-' — не u64
+            "+5",                   // '+' отклоняется (Go ParseUint; Rust parse принял бы)
+            "18446744073709551616", // u64-переполнение
+        ] {
+            assert!(
+                matches!(
+                    parse_port_union(input),
+                    Err(ConnectError::InvalidField("proxies[].ports"))
+                ),
+                "вектор {input:?} должен быть ошибкой"
+            );
+        }
+    }
+
+    /// [`parse_hop_interval`] — оракул-векторы (клэмп-нормализация
+    /// hysteria2.go:252-260) + задокументированное отклонение
+    /// (garbage-guard > 100 лет — в Go `time.Duration` переполнился бы).
+    #[test]
+    fn a42_hop_interval_oracle_vectors() {
+        const OK: &[(&str, u64, u64)] = &[
+            ("", 30, 30),      // пустая → Range(0,0) → клэмп 30/30
+            ("30", 30, 30),    // одиночный
+            ("10-20", 10, 20), // диапазон
+            ("20-10", 10, 20), // NewRange-своп
+            ("3", 5, 5),       // клэмп start < 5 → 5
+            ("0", 30, 30),     // клэмп start == 0 → 30
+            ("0-10", 30, 30),  // 0→30; end 10 < 30 → 30
+            ("3-2", 5, 5),     // 3→5; end 2 < 5 → 5
+            ("5-5", 5, 5),     // граница минимума
+            ("100-200", 100, 200),
+            (" 15 - 25 ", 15, 25), // пробелы вокруг цифр
+            ("1-0", 30, 30),       // своп (0,1) → 0→30 → end<start → 30
+            ("0-0", 30, 30),       // (0,0) → 30/30
+        ];
+        for (input, start, end) in OK {
+            let (got_start, got_end) =
+                parse_hop_interval(input).unwrap_or_else(|e| panic!("{input:?}: {e}"));
+            assert_eq!(
+                (got_start, got_end),
+                (Duration::from_secs(*start), Duration::from_secs(*end)),
+                "вектор {input:?}"
+            );
+        }
+        // Ошибочные входы (оракул: err=True).
+        for input in ["abc", "1-2-3", "-5"] {
+            assert!(
+                matches!(
+                    parse_hop_interval(input),
+                    Err(ConnectError::InvalidField("proxies[].hop-interval"))
+                ),
+                "вектор {input:?} должен быть ошибкой"
+            );
+        }
+        // Garbage-guard (ОТКЛОНЕНИЕ от Go: оракул отдаёт сырые значения,
+        // мы отклоняем > 100 лет — HOP_INTERVAL_MAX_SECS).
+        for input in ["99999999999", "18446744073709551615"] {
+            assert!(
+                matches!(
+                    parse_hop_interval(input),
+                    Err(ConnectError::InvalidField("proxies[].hop-interval"))
+                ),
+                "вектор {input:?} — garbage guard"
+            );
+        }
+        // Граница гейта: ровно 100 лет — принимается.
+        let max = HOP_INTERVAL_MAX_SECS;
+        assert!(parse_hop_interval(&max.to_string()).is_ok());
+        assert!(parse_hop_interval(&format!("{max}-{}", max + 1)).is_err());
+    }
+
+    /// Проводка A4.2 в спеку: поля → `HopConfig`, инертная семантика
+    /// (пустые/отсутствующие поля → None), гейт «порт без хоп-портов»,
+    /// взаимоисключение realm+порты, типы.
+    #[test]
+    fn a42_hop_wiring_from_proxy_json() {
+        // Полная конфигурация: ports + hop-interval.
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "ports": "20000-20002", "hop-interval": "10-20" })),
+            target(),
+        )
+        .expect("ok");
+        let hop = spec.hop.as_ref().expect("hop");
+        assert_eq!(hop.ports, vec![20000, 20001, 20002]);
+        assert_eq!(hop.interval, Duration::from_secs(10));
+        assert_eq!(hop.interval_max, Duration::from_secs(20));
+
+        // Пустой hop-interval с портами → дефолт 30/30 (клэмп референса).
+        let spec =
+            Hysteria2NodeSpec::from_proxy_json(&hy2_json(json!({ "ports": "443" })), target())
+                .expect("ok");
+        let hop = spec.hop.as_ref().expect("hop");
+        assert_eq!(hop.interval, Duration::from_secs(30));
+        assert_eq!(hop.interval_max, Duration::from_secs(30));
+
+        // Инерты: отсутствующие / пустые / "*" поля → None (хоп-поля без
+        // портов не активируются — гейт референса).
+        for extra in [
+            json!({}),
+            json!({ "ports": "" }),
+            json!({ "ports": "*" }),
+            json!({ "hop-interval": "10-20" }), // интервал БЕЗ портов — инертен
+        ] {
+            let spec = Hysteria2NodeSpec::from_proxy_json(&hy2_json(extra.clone()), target())
+                .unwrap_or_else(|e| panic!("{extra}: {e}"));
+            assert!(spec.hop.is_none(), "{extra} должен быть инертен");
+        }
+        // "1/ /2" — активный юнион с порт 0 (паритет референса).
+        let spec =
+            Hysteria2NodeSpec::from_proxy_json(&hy2_json(json!({ "ports": "1/ /2" })), target())
+                .expect("ok");
+        assert_eq!(spec.hop.as_ref().expect("hop").ports, vec![1, 0, 2]);
+
+        // Порт 0 без хоп-портов → «invalid port» (hysteria2.go:266-268).
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &json!({
+                "password": "p", "server": "n", "port": 0
+            }),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField("proxies[].port")));
+        // Порт 0 С хоп-портами — допустим (серверный адрес строится из портов).
+        Hysteria2NodeSpec::from_proxy_json(
+            &json!({
+                "password": "p", "server": "n", "port": 0, "ports": "443"
+            }),
+            target(),
+        )
+        .expect("порт 0 с хоп-портами");
+
+        // Взаимоисключение: realm-opts активен + порты → InvalidField(ports)
+        // (sing-quic client.go:116-118) — РАНЬШЕ Unsupported(realm-opts).
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({
+                "ports": "443",
+                "realm-opts": { "enable": true }
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField("proxies[].ports")));
+        // realm-opts активен БЕЗ портов → Unsupported (A4.3 не реализован).
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::Unsupported("realm-opts")));
+        // realm-opts инертен (enable: false) + порты — хоп работает.
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({
+                "ports": "443",
+                "realm-opts": { "enable": false }
+            })),
+            target(),
+        )
+        .expect("инертный realm + порты");
+        assert!(spec.hop.is_some());
+
+        // Тип-гейт: не-string ports/hop-interval → InvalidField.
+        let err = Hysteria2NodeSpec::from_proxy_json(&hy2_json(json!({ "ports": 443 })), target())
+            .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField("proxies[].ports")));
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "ports": "443", "hop-interval": 30 })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("proxies[].hop-interval")
+        ));
+
+        // connect_options переносит hop в крейтовые опции.
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "ports": "500-501", "hop-interval": "7" })),
+            target(),
+        )
+        .expect("ok");
+        let opts = spec.connect_options();
+        let hop = opts.hop.as_ref().expect("hop в опциях");
+        assert_eq!(hop.ports, vec![500, 501]);
+        assert_eq!(hop.interval, Duration::from_secs(7));
+        // Без полей — None.
+        let spec = Hysteria2NodeSpec::from_proxy_json(&hy2_json(json!({})), target()).expect("ok");
+        assert!(spec.connect_options().hop.is_none());
+    }
+
+    /// Debug спеки не раскрывает секреты и содержит hop-сводку.
+    #[test]
+    fn a42_spec_debug_redacts_and_reports_hop() {
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "ports": "443", "hop-interval": "10" })),
+            target(),
+        )
+        .expect("ok");
+        let dbg = format!("{spec:?}");
+        assert!(!dbg.contains("test-password"), "{dbg}");
+        assert!(dbg.contains("hop"), "{dbg}");
     }
 
     // --- A4.1: StringToBps parity + парсинг полей ---
