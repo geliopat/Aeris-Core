@@ -104,9 +104,9 @@ mod platform_stub {
         /// A prefix length is out of range for the address family.
         #[error("platform: prefix length out of range for the address family")]
         InvalidPrefix,
-        /// `SetUnicastIpAddressEntry` failed.
-        #[error("platform: SetUnicastIpAddressEntry failed (Win32 code {0})")]
-        SetUnicastAddress(i32),
+        /// `CreateUnicastIpAddressEntry` failed.
+        #[error("platform: CreateUnicastIpAddressEntry failed (Win32 code {0})")]
+        CreateUnicastAddress(i32),
         /// `DeleteUnicastIpAddressEntry` failed.
         #[error("platform: DeleteUnicastIpAddressEntry failed (Win32 code {0})")]
         DeleteUnicastAddress(i32),

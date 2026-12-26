@@ -39,10 +39,10 @@ pub enum IphlpapiError {
     /// the FFI edge with a truncated prefix (C.7d4c).
     #[error("platform: prefix length out of range for the address family")]
     InvalidPrefix,
-    /// `SetUnicastIpAddressEntry` failed with a Win32 error code
+    /// `CreateUnicastIpAddressEntry` failed with a Win32 error code
     /// (C.7d4c interface configuration).
-    #[error("platform: SetUnicastIpAddressEntry failed (Win32 code {0})")]
-    SetUnicastAddress(i32),
+    #[error("platform: CreateUnicastIpAddressEntry failed (Win32 code {0})")]
+    CreateUnicastAddress(i32),
     /// `DeleteUnicastIpAddressEntry` failed with a Win32 error code
     /// (C.7d4c interface configuration).
     #[error("platform: DeleteUnicastIpAddressEntry failed (Win32 code {0})")]
@@ -221,19 +221,21 @@ unsafe fn read_pstr(s: *const u8) -> String {
 // The configuration calls below mirror the reference product grammar
 // researched clean-room (initialise-the-row → fill the identifying
 // fields → single FFI call); no reference code is copied
-// (UPSTREAM-LICENSES). Every call requires admin rights — the live
-// configuration gates are ELEVATED (d4c.2/d4c.3); the dev-host slice
-// (d4c.1) carries the structural/validation tests only.
+// (UPSTREAM-LICENSES). Address creation uses the reference's
+// CREATE-not-SET shape (the live d4c.3c gate fact: Set on a fresh
+// entry fails ERROR_INVALID_PARAMETER). Every call requires admin
+// rights — the live configuration gates are ELEVATED (d4c.2/d4c.3);
+// the dev-host slice (d4c.1) carries the structural/validation tests
+// only.
 
 use std::net::IpAddr;
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
-    DNS_INTERFACE_SETTINGS, DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry,
-    GetIpInterfaceEntry, IP_ADDRESS_PREFIX, InitializeIpForwardEntry,
+    CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS, DeleteIpForwardEntry2,
+    DeleteUnicastIpAddressEntry, GetIpInterfaceEntry, IP_ADDRESS_PREFIX, InitializeIpForwardEntry,
     InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
     MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings, SetIpInterfaceEntry,
-    SetUnicastIpAddressEntry,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
@@ -243,6 +245,20 @@ use windows_sys::Win32::Networking::WinSock::{
 
 /// Win32 `ERROR_SUCCESS` (every configuration call returns it on success).
 const ERROR_SUCCESS: u32 = 0;
+
+/// Win32 `ERROR_ALREADY_EXISTS` — the idempotent-ensure tolerance of
+/// [`set_unicast_address`] (adapter reuse: the exact address is
+/// already present, the desired state holds).
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+/// `NL_MAX_INT_LIFETIME` — the infinite-lifetime sentinel the reference
+/// grammar sets for the static addresses it creates.
+const NL_MAX_INT_LIFETIME: u32 = 0xFFFF_FFFF;
+
+/// `NL_DAD_STATE_PREFERRED` — the DAD state the reference grammar sets
+/// for the addresses it creates (Invalid=0, Tentative=1, Duplicate=2,
+/// Deprecated=3, Preferred=4).
+const NL_DAD_STATE_PREFERRED: i32 = 4;
 
 /// Validate a prefix length against the address family (fail-closed;
 /// the boundary re-checks so a truncated prefix never reaches the FFI
@@ -260,11 +276,14 @@ fn validate_prefix(addr: IpAddr, prefix_len: u8) -> Result<(), IphlpapiError> {
 
 /// Build a `SOCKADDR_INET` from a standard address (the family rides
 /// the value; the port/flowinfo/scope fields stay zero — the
-/// configuration calls consume the address only).
+/// configuration calls consume the address only). The union rides its
+/// zeroed default and the family member is written over it, so the
+/// union tail never carries indeterminate bytes across the FFI edge.
 fn sockaddr_from(addr: IpAddr) -> SOCKADDR_INET {
+    let mut sa = SOCKADDR_INET::default();
     match addr {
-        IpAddr::V4(v4) => SOCKADDR_INET {
-            Ipv4: SOCKADDR_IN {
+        IpAddr::V4(v4) => {
+            sa.Ipv4 = SOCKADDR_IN {
                 sin_family: AF_INET,
                 sin_port: 0,
                 sin_addr: IN_ADDR {
@@ -274,10 +293,10 @@ fn sockaddr_from(addr: IpAddr) -> SOCKADDR_INET {
                     },
                 },
                 sin_zero: [0; 8],
-            },
-        },
-        IpAddr::V6(v6) => SOCKADDR_INET {
-            Ipv6: SOCKADDR_IN6 {
+            };
+        }
+        IpAddr::V6(v6) => {
+            sa.Ipv6 = SOCKADDR_IN6 {
                 sin6_family: AF_INET6,
                 sin6_port: 0,
                 sin6_flowinfo: 0,
@@ -285,9 +304,10 @@ fn sockaddr_from(addr: IpAddr) -> SOCKADDR_INET {
                     u: IN6_ADDR_0 { Byte: v6.octets() },
                 },
                 Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
-            },
-        },
+            };
+        }
     }
+    sa
 }
 
 /// Convert an interface index to its LUID (fail-closed; the DNS and
@@ -306,7 +326,21 @@ fn index_to_luid(if_index: u32) -> Result<NET_LUID_LH, IphlpapiError> {
 }
 
 /// Assign a unicast address with the given prefix length to the adapter
-/// interface (`SetUnicastIpAddressEntry`; requires admin rights).
+/// interface (`CreateUnicastIpAddressEntry`; requires admin rights).
+///
+/// Reference grammar (clean-room — sing-tun v0.4.30 `winipcfg`, the
+/// WireGuard-LLC API shape; UPSTREAM-LICENSES, no code copied):
+/// initialise the row → the identifying fields → `DadState =
+/// Preferred` + the infinite lifetimes → CREATE. The distinction
+/// matters: `SetUnicastIpAddressEntry` modifies an EXISTING entry and
+/// fails with ERROR_INVALID_PARAMETER for a fresh one (the live
+/// d4c.3c ELEVATED-gate fact); `CreateUnicastIpAddressEntry` adds.
+///
+/// Idempotent ensure: an already-present exact address
+/// (ERROR_ALREADY_EXISTS — the adapter-reuse path) is success; the
+/// desired state holds. The reference flushes the family first
+/// instead — documented divergence (less destructive on a shared
+/// host; the exact-address idempotence covers reuse).
 pub fn set_unicast_address(
     if_index: u32,
     addr: IpAddr,
@@ -323,14 +357,19 @@ pub fn set_unicast_address(
     row.InterfaceLuid = luid;
     row.InterfaceIndex = if_index;
     row.OnLinkPrefixLength = prefix_len;
+    row.DadState = NL_DAD_STATE_PREFERRED;
+    row.ValidLifetime = NL_MAX_INT_LIFETIME;
+    row.PreferredLifetime = NL_MAX_INT_LIFETIME;
     // SAFETY: `row` is fully initialized (init call + explicit fields);
     // the API reads the row and writes nothing back (const-pointer
     // contract).
-    let status = unsafe { SetUnicastIpAddressEntry(&row) };
-    if status == ERROR_SUCCESS {
-        Ok(())
-    } else {
-        Err(IphlpapiError::SetUnicastAddress(status as i32))
+    let status = unsafe { CreateUnicastIpAddressEntry(&row) };
+    match status {
+        ERROR_SUCCESS => Ok(()),
+        // The exact address already exists (adapter reuse): the
+        // desired state holds.
+        ERROR_ALREADY_EXISTS => Ok(()),
+        other => Err(IphlpapiError::CreateUnicastAddress(other as i32)),
     }
 }
 
@@ -641,10 +680,10 @@ mod tests {
     fn error_variants_carry_win32_codes() {
         // The configuration error grammar carries the Win32 code (the
         // diagnostics channel; no address content leaked — D-35).
-        let err = IphlpapiError::SetUnicastAddress(5);
+        let err = IphlpapiError::CreateUnicastAddress(5);
         assert_eq!(
             err.to_string(),
-            "platform: SetUnicastIpAddressEntry failed (Win32 code 5)"
+            "platform: CreateUnicastIpAddressEntry failed (Win32 code 5)"
         );
         let err = IphlpapiError::ConvertIdentifier(1274);
         assert!(err.to_string().contains("1274"), "{err}");
