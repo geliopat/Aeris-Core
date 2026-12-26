@@ -219,6 +219,47 @@ pub fn validate_frame_size(size: usize, mtu: u32) -> Result<(), TunError> {
     Ok(())
 }
 
+/// Run one operation through the shared retry policy grammar (the
+/// C.7b device-start policy and the C.7d4c interface-configuration
+/// policy ride the same loop — FACT D6-6: identical attempt/delay
+/// shape, different exhaustion diagnostics).
+///
+/// `scheduler` injects the wait between attempts (tests count delays;
+/// the production callers inject a real sleep). `op` receives the
+/// 1-based attempt number. `exhausted` builds the typed error from the
+/// attempt count and the last attempt's message; a zero `attempts`
+/// value fails closed (a misconfigured policy never runs silently).
+pub(crate) fn with_retry_policy<T, E>(
+    attempts: usize,
+    delay: Duration,
+    scheduler: &mut impl FnMut(Duration),
+    op: &mut impl FnMut(usize) -> Result<T, E>,
+    exhausted: impl FnOnce(usize, String) -> TunError,
+) -> Result<T, TunError>
+where
+    E: std::fmt::Display,
+{
+    if attempts == 0 {
+        return Err(exhausted(
+            0,
+            "retry policy configured with zero attempts".to_owned(),
+        ));
+    }
+    let mut last_reason = String::new();
+    for attempt in 1..=attempts {
+        match op(attempt) {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                last_reason = err.to_string();
+                if attempt < attempts {
+                    scheduler(delay);
+                }
+            }
+        }
+    }
+    Err(exhausted(attempts, last_reason))
+}
+
 /// Run one device-start attempt through the retry policy (C.7b: up to
 /// `DEVICE_START_RETRY_ATTEMPTS` attempts spaced `DEVICE_START_RETRY_
 /// DELAY`).
@@ -238,27 +279,11 @@ pub fn with_device_start_retry<T, E>(
 where
     E: std::fmt::Display,
 {
-    if attempts == 0 {
-        return Err(TunError::RetryExhausted {
-            attempts: 0,
-            last_reason: "retry policy configured with zero attempts".to_owned(),
-        });
-    }
-    let mut last_reason = String::new();
-    for attempt in 1..=attempts {
-        match op(attempt) {
-            Ok(value) => return Ok(value),
-            Err(err) => {
-                last_reason = err.to_string();
-                if attempt < attempts {
-                    scheduler(delay);
-                }
-            }
+    with_retry_policy(attempts, delay, scheduler, op, |attempts, last_reason| {
+        TunError::RetryExhausted {
+            attempts,
+            last_reason,
         }
-    }
-    Err(TunError::RetryExhausted {
-        attempts,
-        last_reason,
     })
 }
 

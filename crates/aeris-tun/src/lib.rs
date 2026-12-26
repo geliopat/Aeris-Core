@@ -107,6 +107,7 @@ mod error;
 mod forwarder;
 mod frag_write;
 mod icmp_handler;
+mod iface_config;
 mod killswitch;
 mod resolve;
 mod routes;
@@ -140,6 +141,13 @@ pub use forwarder::{
 };
 pub use frag_write::{FragmentFamily, fragment_frames};
 pub use icmp_handler::{IcmpHandler, IcmpOutcome};
+#[cfg(windows)]
+pub use iface_config::IphlpapiInterfaceOps;
+pub use iface_config::{
+    INTERFACE_CONFIG_RETRY_ATTEMPTS, INTERFACE_CONFIG_RETRY_DELAY, InterfaceAddress,
+    InterfaceConfigInput, InterfaceConfigPlan, InterfaceOps, InterfaceRoute,
+    apply_interface_config, build_interface_config_plan, teardown_interface_config,
+};
 pub use killswitch::{
     Condition, ConditionField, ConditionValue, FilterDescriptor, KillSwitchMode,
     KillSwitchParseNote, MatchType, SublayerDescriptor, WfpAction, WfpLayer, WfpPlan, WfpPlanInput,

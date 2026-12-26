@@ -29,12 +29,18 @@
 //! - String reads are NUL-bounded scans with a code-unit cap
 //!   (an unterminated string cannot run away).
 //!
-//! # Deferred surface (documented, not silently missing)
+//! # Surface (enumeration + configuration)
 //!
+//! - Enumeration ([`adapters`]) is readable without admin rights
+//!   (the C.7d4a slice).
 //! - Interface CONFIGURATION (addresses/DNS/NLMTU/routes via
 //!   `iphlpapi`, the C.7d lifecycle slice's second half) joins with
-//!   C.7d4c (ELEVATED live gates); this slice carries enumeration
-//!   only (readable without admin rights).
+//!   C.7d4c: [`set_unicast_address`], [`delete_unicast_address`],
+//!   [`add_route`], [`delete_route`], [`set_interface_dns`],
+//!   [`set_interface_nlmtu`]. Every configuration call requires admin
+//!   rights — the live configuration gates are ELEVATED (d4c.2/
+//!   d4c.3); the dev-host slice (d4c.1) carries the
+//!   structural/validation tests.
 //!
 //! The crate is Windows-only by design; on other targets it compiles
 //! to a fail-closed stub.
@@ -43,17 +49,25 @@
 mod platform;
 
 #[cfg(windows)]
-pub use platform::{AdapterInfo, IphlpapiError, adapters};
+pub use platform::{
+    AdapterInfo, IphlpapiError, adapters, add_route, delete_route, delete_unicast_address,
+    set_interface_dns, set_interface_nlmtu, set_unicast_address,
+};
 
 /// Non-Windows targets: the fail-closed stub surface (Aeris ships
 /// Windows 10 22H2 / Windows 11 x64 only).
 #[cfg(not(windows))]
-pub use platform_stub::{AdapterInfo, IphlpapiError, adapters};
+pub use platform_stub::{
+    AdapterInfo, IphlpapiError, adapters, add_route, delete_route, delete_unicast_address,
+    set_interface_dns, set_interface_nlmtu, set_unicast_address,
+};
 
 #[cfg(not(windows))]
 mod platform_stub {
     //! Non-Windows stub: every call refuses fail-closed (the domain
     //! crates never reach this path — Aeris targets Windows only).
+
+    use std::net::IpAddr;
 
     /// One enumerated network adapter (same shape as the Windows
     /// surface; the stub never produces values).
@@ -70,16 +84,104 @@ mod platform_stub {
     }
 
     /// Platform-level failure (no address details leaked into messages).
+    /// The variant set mirrors the Windows surface so consumers match
+    /// one grammar across targets.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
     pub enum IphlpapiError {
-        /// The OS introspection API is unavailable on this target.
-        #[error("platform: interface enumeration unsupported on this target")]
+        /// The OS introspection/configuration API is unavailable on
+        /// this target.
+        #[error("platform: interface API unsupported on this target")]
         Unsupported,
+        /// `GetAdaptersAddresses` failed (unreachable on the stub —
+        /// the variant keeps the cross-target grammar exhaustive).
+        #[error("platform: GetAdaptersAddresses failed (Win32 code {0})")]
+        Api(i32),
+        /// The buffer sizing loop made no progress (unreachable on the
+        /// stub — the variant keeps the cross-target grammar
+        /// exhaustive).
+        #[error("platform: adapter buffer sizing failed")]
+        Sizing,
+        /// A prefix length is out of range for the address family.
+        #[error("platform: prefix length out of range for the address family")]
+        InvalidPrefix,
+        /// `SetUnicastIpAddressEntry` failed.
+        #[error("platform: SetUnicastIpAddressEntry failed (Win32 code {0})")]
+        SetUnicastAddress(i32),
+        /// `DeleteUnicastIpAddressEntry` failed.
+        #[error("platform: DeleteUnicastIpAddressEntry failed (Win32 code {0})")]
+        DeleteUnicastAddress(i32),
+        /// `CreateIpForwardEntry2` failed.
+        #[error("platform: CreateIpForwardEntry2 failed (Win32 code {0})")]
+        AddRoute(i32),
+        /// `DeleteIpForwardEntry2` failed.
+        #[error("platform: DeleteIpForwardEntry2 failed (Win32 code {0})")]
+        DeleteRoute(i32),
+        /// `SetInterfaceDnsSettings` failed.
+        #[error("platform: SetInterfaceDnsSettings failed (Win32 code {0})")]
+        SetDns(i32),
+        /// The NLMTU update failed.
+        #[error("platform: interface NLMTU update failed (Win32 code {0})")]
+        SetNlmtu(i32),
+        /// An interface identifier conversion failed.
+        #[error("platform: interface identifier conversion failed (Win32 code {0})")]
+        ConvertIdentifier(i32),
     }
 
     /// Enumerate network adapters. Non-Windows: always refuses
     /// fail-closed.
     pub fn adapters() -> Result<Vec<AdapterInfo>, IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// Assign a unicast address. Non-Windows: always refuses
+    /// fail-closed.
+    pub fn set_unicast_address(
+        _if_index: u32,
+        _addr: IpAddr,
+        _prefix_len: u8,
+    ) -> Result<(), IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// Remove a unicast address. Non-Windows: always refuses
+    /// fail-closed.
+    pub fn delete_unicast_address(
+        _if_index: u32,
+        _addr: IpAddr,
+        _prefix_len: u8,
+    ) -> Result<(), IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// Add a route. Non-Windows: always refuses fail-closed.
+    pub fn add_route(
+        _destination: IpAddr,
+        _prefix_len: u8,
+        _next_hop: IpAddr,
+        _if_index: u32,
+        _metric: u32,
+    ) -> Result<(), IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// Remove a route. Non-Windows: always refuses fail-closed.
+    pub fn delete_route(
+        _destination: IpAddr,
+        _prefix_len: u8,
+        _next_hop: IpAddr,
+        _if_index: u32,
+    ) -> Result<(), IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// Set the interface DNS servers. Non-Windows: always refuses
+    /// fail-closed.
+    pub fn set_interface_dns(_if_index: u32, _servers: &[IpAddr]) -> Result<(), IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// Set the interface NLMTU. Non-Windows: always refuses fail-closed.
+    pub fn set_interface_nlmtu(_if_index: u32, _nlmtu: u32) -> Result<(), IphlpapiError> {
         Err(IphlpapiError::Unsupported)
     }
 }

@@ -3927,4 +3927,31 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   делай» 26.12) → под-срезы d4c.1 (конфигурация интерфейса,
   дев-хост) / d4c.2 (WFP-рантайм) / d4c.3 (рантайм-композиция +
   живые гейты) → финальный отчёт.
+- **d4c.1 (конфигурация интерфейса, дев-хост) — закрыт 26.12:**
+  - `aeris-iphlpapi`: конфигурационная поверхность (адреса
+    set/delete, маршруты add/delete, DNS set, NLMTU set) — все
+    вызовы внутри существующей фичи `Win32_NetworkManagement_
+    IpHelper` (новых узлов графа НЕТ); типизированные ошибки
+    `IphlpapiError`; unsafe конфайнён в boundary-модуле.
+  - `aeris-tun`: доменная композиция `iface_config` — трейт
+    `InterfaceOps` (инъекция), чистый билдер плана из
+    `TunWiring`+`RoutePlan`, драйверы apply (адреса→маршруты→DNS→
+    NLMTU) / teardown (реверс), продакшн-обёртка
+    `IphlpapiInterfaceOps`, общий retry-grammar (15×1s, FACT
+    D6-6), `TunError::ConfigRetryExhausted`; ребро
+    aeris-tun → aeris-iphlpapi в target-зависимостях (ациклично).
+  - **Гейты:** fmt/clippy `-D warnings`/check --workspace/test
+    --locked — зелёно; aeris-iphlpapi 7/7, aeris-tun 270 lib (+9
+    новых), aeris-core полный — регрессий нет; cargo deny ok;
+    check_docs 0; tools unittest 14 OK; llvm-cov `iface_config.rs`
+    462/467 (98.9%; остаток — тест-артефакты, классифицировано).
+  - **Верификация-pending (честно):** живое применение конфигурации
+    (запись адресов/маршрутов/DNS/NLMTU) требует админа → живые
+    ELEVATED-гейты d4c.2/d4c.3 (ридбэк `GetInterfaceDnsSettings`,
+    NLMTU-грамматика AF_INET); на дев-хосте покрыты валидация,
+    конверсии и маппинг ошибок обёртки (индекс 0 / prefix re-check —
+    падение ДО привилегированных вызовов).
+  - **Следующий шаг:** d4c.2 (ELEVATED) — WFP-рантайм-применение +
+    живые гейты; затем d4c.3 — рантайм-композиция + живой трафик;
+    финальный отчёт.
 

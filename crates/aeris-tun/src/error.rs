@@ -55,6 +55,19 @@ pub enum TunError {
         last_reason: String,
     },
 
+    /// The retry-driven interface configuration exhausted its whole
+    /// policy and still failed (C.7d4c: the same attempt/delay policy
+    /// as the device start — FACT D6-6). The last attempt's message is
+    /// carried as diagnostics (no address content beyond the boundary's
+    /// Win32 codes / fixed strings — D-35).
+    #[error("interface configuration failed after {attempts} attempts: {last_reason}")]
+    ConfigRetryExhausted {
+        /// Number of attempts the policy allowed.
+        attempts: usize,
+        /// Deterministic message of the last failed attempt.
+        last_reason: String,
+    },
+
     /// The device instance already holds its single session (pinned
     /// Wintun contract: one adapter — one session; C.7b).
     #[error("tun device session already active")]

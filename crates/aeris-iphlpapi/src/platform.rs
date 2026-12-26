@@ -33,6 +33,40 @@ pub enum IphlpapiError {
     /// The buffer sizing loop made no progress (fail-closed guard).
     #[error("platform: adapter buffer sizing failed")]
     Sizing,
+    /// A prefix length is out of range for the address family
+    /// (fail-closed input validation — v4: `0..=32`, v6: `0..=128`).
+    /// The boundary re-checks so a misconfigured caller never reaches
+    /// the FFI edge with a truncated prefix (C.7d4c).
+    #[error("platform: prefix length out of range for the address family")]
+    InvalidPrefix,
+    /// `SetUnicastIpAddressEntry` failed with a Win32 error code
+    /// (C.7d4c interface configuration).
+    #[error("platform: SetUnicastIpAddressEntry failed (Win32 code {0})")]
+    SetUnicastAddress(i32),
+    /// `DeleteUnicastIpAddressEntry` failed with a Win32 error code
+    /// (C.7d4c interface configuration).
+    #[error("platform: DeleteUnicastIpAddressEntry failed (Win32 code {0})")]
+    DeleteUnicastAddress(i32),
+    /// `CreateIpForwardEntry2` failed with a Win32 error code
+    /// (C.7d4c interface configuration).
+    #[error("platform: CreateIpForwardEntry2 failed (Win32 code {0})")]
+    AddRoute(i32),
+    /// `DeleteIpForwardEntry2` failed with a Win32 error code
+    /// (C.7d4c interface configuration).
+    #[error("platform: DeleteIpForwardEntry2 failed (Win32 code {0})")]
+    DeleteRoute(i32),
+    /// `SetInterfaceDnsSettings` failed with a Win32 error code
+    /// (C.7d4c interface configuration).
+    #[error("platform: SetInterfaceDnsSettings failed (Win32 code {0})")]
+    SetDns(i32),
+    /// `GetIpInterfaceEntry`/`SetIpInterfaceEntry` (the NLMTU update)
+    /// failed with a Win32 error code (C.7d4c interface configuration).
+    #[error("platform: interface NLMTU update failed (Win32 code {0})")]
+    SetNlmtu(i32),
+    /// An interface index → LUID → GUID conversion failed with a Win32
+    /// error code (C.7d4c interface configuration).
+    #[error("platform: interface identifier conversion failed (Win32 code {0})")]
+    ConvertIdentifier(i32),
 }
 
 /// One enumerated network adapter (the enumeration subset the TUN
@@ -182,6 +216,292 @@ unsafe fn read_pstr(s: *const u8) -> String {
     String::from_utf8_lossy(slice).into_owned()
 }
 
+// ===== Interface configuration surface (C.7d4c) =====
+//
+// The configuration calls below mirror the reference product grammar
+// researched clean-room (initialise-the-row → fill the identifying
+// fields → single FFI call); no reference code is copied
+// (UPSTREAM-LICENSES). Every call requires admin rights — the live
+// configuration gates are ELEVATED (d4c.2/d4c.3); the dev-host slice
+// (d4c.1) carries the structural/validation tests only.
+
+use std::net::IpAddr;
+
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
+    DNS_INTERFACE_SETTINGS, DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry,
+    GetIpInterfaceEntry, IP_ADDRESS_PREFIX, InitializeIpForwardEntry,
+    InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+    MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings, SetIpInterfaceEntry,
+    SetUnicastIpAddressEntry,
+};
+use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows_sys::Win32::Networking::WinSock::{
+    AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6,
+    SOCKADDR_IN6_0, SOCKADDR_INET,
+};
+
+/// Win32 `ERROR_SUCCESS` (every configuration call returns it on success).
+const ERROR_SUCCESS: u32 = 0;
+
+/// Validate a prefix length against the address family (fail-closed;
+/// the boundary re-checks so a truncated prefix never reaches the FFI
+/// edge — defence in depth, C.7d4c).
+fn validate_prefix(addr: IpAddr, prefix_len: u8) -> Result<(), IphlpapiError> {
+    let max = match addr {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    if prefix_len > max {
+        return Err(IphlpapiError::InvalidPrefix);
+    }
+    Ok(())
+}
+
+/// Build a `SOCKADDR_INET` from a standard address (the family rides
+/// the value; the port/flowinfo/scope fields stay zero — the
+/// configuration calls consume the address only).
+fn sockaddr_from(addr: IpAddr) -> SOCKADDR_INET {
+    match addr {
+        IpAddr::V4(v4) => SOCKADDR_INET {
+            Ipv4: SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: 0,
+                sin_addr: IN_ADDR {
+                    // `s_addr` is network byte order (Win32 contract).
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from(v4).to_be(),
+                    },
+                },
+                sin_zero: [0; 8],
+            },
+        },
+        IpAddr::V6(v6) => SOCKADDR_INET {
+            Ipv6: SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_port: 0,
+                sin6_flowinfo: 0,
+                sin6_addr: IN6_ADDR {
+                    u: IN6_ADDR_0 { Byte: v6.octets() },
+                },
+                Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+            },
+        },
+    }
+}
+
+/// Convert an interface index to its LUID (fail-closed; the DNS and
+/// MIB-row calls identify the adapter by LUID).
+fn index_to_luid(if_index: u32) -> Result<NET_LUID_LH, IphlpapiError> {
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: `luid` outlives the synchronous call and receives the
+    // converted LUID (Win32 contract); `if_index` is a caller-supplied
+    // interface index (the enumeration boundary's `if_index`).
+    let status = unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) };
+    if status == ERROR_SUCCESS {
+        Ok(luid)
+    } else {
+        Err(IphlpapiError::ConvertIdentifier(status as i32))
+    }
+}
+
+/// Assign a unicast address with the given prefix length to the adapter
+/// interface (`SetUnicastIpAddressEntry`; requires admin rights).
+pub fn set_unicast_address(
+    if_index: u32,
+    addr: IpAddr,
+    prefix_len: u8,
+) -> Result<(), IphlpapiError> {
+    validate_prefix(addr, prefix_len)?;
+    let luid = index_to_luid(if_index)?;
+    let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+    // SAFETY: `InitializeUnicastIpAddressEntry` fills the row with the
+    // documented defaults (Win32 contract); the row is fully
+    // initialized by the call before any field is read.
+    unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+    row.Address = sockaddr_from(addr);
+    row.InterfaceLuid = luid;
+    row.InterfaceIndex = if_index;
+    row.OnLinkPrefixLength = prefix_len;
+    // SAFETY: `row` is fully initialized (init call + explicit fields);
+    // the API reads the row and writes nothing back (const-pointer
+    // contract).
+    let status = unsafe { SetUnicastIpAddressEntry(&row) };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(IphlpapiError::SetUnicastAddress(status as i32))
+    }
+}
+
+/// Remove a unicast address previously assigned to the adapter
+/// interface (`DeleteUnicastIpAddressEntry`; requires admin rights).
+pub fn delete_unicast_address(
+    if_index: u32,
+    addr: IpAddr,
+    prefix_len: u8,
+) -> Result<(), IphlpapiError> {
+    validate_prefix(addr, prefix_len)?;
+    let luid = index_to_luid(if_index)?;
+    let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+    // SAFETY: see [`set_unicast_address`] — the init call fully
+    // initializes the row before the explicit fields are set.
+    unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+    row.Address = sockaddr_from(addr);
+    row.InterfaceLuid = luid;
+    row.InterfaceIndex = if_index;
+    row.OnLinkPrefixLength = prefix_len;
+    // SAFETY: `row` is fully initialized; the API reads it (teardown
+    // matches the address by value + prefix + interface).
+    let status = unsafe { DeleteUnicastIpAddressEntry(&row) };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(IphlpapiError::DeleteUnicastAddress(status as i32))
+    }
+}
+
+/// Add a route for `destination/prefix_len` via `next_hop` on the
+/// adapter interface (`CreateIpForwardEntry2`; requires admin rights).
+pub fn add_route(
+    destination: IpAddr,
+    prefix_len: u8,
+    next_hop: IpAddr,
+    if_index: u32,
+    metric: u32,
+) -> Result<(), IphlpapiError> {
+    validate_prefix(destination, prefix_len)?;
+    let luid = index_to_luid(if_index)?;
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    // SAFETY: `InitializeIpForwardEntry` fills the row with the
+    // documented defaults (lifetimes/protocol); the row is fully
+    // initialized by the call.
+    unsafe { InitializeIpForwardEntry(&mut row) };
+    row.InterfaceLuid = luid;
+    row.InterfaceIndex = if_index;
+    row.DestinationPrefix = IP_ADDRESS_PREFIX {
+        Prefix: sockaddr_from(destination),
+        PrefixLength: prefix_len,
+    };
+    row.NextHop = sockaddr_from(next_hop);
+    row.Metric = metric;
+    // SAFETY: `row` is fully initialized (init call + explicit fields);
+    // the API reads the row and writes nothing back.
+    let status = unsafe { CreateIpForwardEntry2(&row) };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(IphlpapiError::AddRoute(status as i32))
+    }
+}
+
+/// Remove a route previously added on the adapter interface
+/// (`DeleteIpForwardEntry2`; requires admin rights). The route is
+/// matched by destination + next hop + interface (the identifying
+/// fields of [`add_route`]).
+pub fn delete_route(
+    destination: IpAddr,
+    prefix_len: u8,
+    next_hop: IpAddr,
+    if_index: u32,
+) -> Result<(), IphlpapiError> {
+    validate_prefix(destination, prefix_len)?;
+    let luid = index_to_luid(if_index)?;
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    // SAFETY: see [`add_route`] — the init call fully initializes the
+    // row before the explicit fields are set.
+    unsafe { InitializeIpForwardEntry(&mut row) };
+    row.InterfaceLuid = luid;
+    row.InterfaceIndex = if_index;
+    row.DestinationPrefix = IP_ADDRESS_PREFIX {
+        Prefix: sockaddr_from(destination),
+        PrefixLength: prefix_len,
+    };
+    row.NextHop = sockaddr_from(next_hop);
+    // SAFETY: `row` is fully initialized; the API reads it (teardown
+    // matches the route by its identifying fields).
+    let status = unsafe { DeleteIpForwardEntry2(&row) };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(IphlpapiError::DeleteRoute(status as i32))
+    }
+}
+
+/// Set the DNS servers of the adapter interface
+/// (`SetInterfaceDnsSettings`; requires admin rights). The servers
+/// ride the `NameServer` wide string (comma-separated — the
+/// settings-field convention; the live gate verifies the exact
+/// spelling via the `GetInterfaceDnsSettings` readback). An empty
+/// slice produces an empty `NameServer` — the domain policy skips the
+/// call when there are no servers (the boundary stays faithful).
+pub fn set_interface_dns(if_index: u32, servers: &[IpAddr]) -> Result<(), IphlpapiError> {
+    let luid = index_to_luid(if_index)?;
+    // SAFETY: `windows_sys::core::GUID` is a POD struct (four integer
+    // fields); zeroing it is well-defined. The conversion fully
+    // initializes it on success, and the failure path returns before
+    // the value is read.
+    let mut guid: windows_sys::core::GUID = unsafe { std::mem::zeroed() };
+    // SAFETY: `guid` outlives the synchronous call and is fully
+    // initialized by the conversion on success (Win32 contract).
+    let status = unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) };
+    if status != ERROR_SUCCESS {
+        return Err(IphlpapiError::ConvertIdentifier(status as i32));
+    }
+    // The NameServer wide string (comma-separated, NUL-terminated);
+    // `wide` outlives the synchronous call below.
+    let joined = servers
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut wide: Vec<u16> = joined.encode_utf16().chain(std::iter::once(0)).collect();
+    let settings = DNS_INTERFACE_SETTINGS {
+        NameServer: wide.as_mut_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: `settings` is fully initialized (zeroed default + the
+    // NameServer pointer); `wide` outlives the call and the API reads
+    // `NameServer` during the synchronous call only (Win32 contract).
+    let status = unsafe { SetInterfaceDnsSettings(guid, &settings) };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(IphlpapiError::SetDns(status as i32))
+    }
+}
+
+/// Set the link MTU (NLMTU) of the adapter interface
+/// (`GetIpInterfaceEntry` → `NlMtu` → `SetIpInterfaceEntry`; requires
+/// admin rights). The row is per address family — the IPv4 row carries
+/// the link property (the live gate verifies the exact semantics; the
+/// NLMTU grammar is the one place the configuration surface still
+/// awaits live confirmation, C.7d4c).
+pub fn set_interface_nlmtu(if_index: u32, nlmtu: u32) -> Result<(), IphlpapiError> {
+    let mut row = MIB_IPINTERFACE_ROW {
+        Family: AF_INET,
+        InterfaceIndex: if_index,
+        ..Default::default()
+    };
+    // SAFETY: `row` is fully initialized (Family + InterfaceIndex set);
+    // `GetIpInterfaceEntry` fills the remaining fields (in/out
+    // contract — the row identifies the interface by family + index).
+    let status = unsafe { GetIpInterfaceEntry(&mut row) };
+    if status != ERROR_SUCCESS {
+        return Err(IphlpapiError::SetNlmtu(status as i32));
+    }
+    row.NlMtu = nlmtu;
+    // SAFETY: `row` is fully initialized (get call + the explicit
+    // NlMtu); `SetIpInterfaceEntry` reads the row (in/out — it writes
+    // nothing back).
+    let status = unsafe { SetIpInterfaceEntry(&mut row) };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(IphlpapiError::SetNlmtu(status as i32))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +557,100 @@ mod tests {
         let unterminated_ansi = vec![b'A'; 1200];
         let s = unsafe { read_pstr(unterminated_ansi.as_ptr()) };
         assert_eq!(s.len(), 1024, "the ANSI cap bounds the scan");
+    }
+
+    // ===== Configuration surface tests (C.7d4c) =====
+    //
+    // The configuration CALLS require admin rights (the live gates are
+    // ELEVATED, d4c.2/d4c.3); the dev-host slice carries the
+    // fail-closed input validation and the address-marshalling grammar
+    // (pure, no FFI) so the boundary is testable without elevation.
+
+    #[test]
+    fn prefix_validation_is_family_bound() {
+        // v4: 0..=32 accepted, 33 refused; v6: 0..=128 accepted, 129
+        // refused (fail-closed — a truncated prefix never reaches the
+        // FFI edge).
+        let v6 = std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+        assert!(validate_prefix(IpAddr::from([10, 0, 0, 1]), 32).is_ok());
+        assert!(validate_prefix(IpAddr::from([10, 0, 0, 1]), 0).is_ok());
+        assert_eq!(
+            validate_prefix(IpAddr::from([10, 0, 0, 1]), 33),
+            Err(IphlpapiError::InvalidPrefix)
+        );
+        assert!(validate_prefix(IpAddr::V6(v6), 128).is_ok());
+        assert_eq!(
+            validate_prefix(IpAddr::V6(v6), 129),
+            Err(IphlpapiError::InvalidPrefix)
+        );
+    }
+
+    #[test]
+    fn configuration_calls_refuse_bad_prefix_before_ffi() {
+        // The validation runs BEFORE any FFI call (the index→LUID
+        // conversion would otherwise need a real adapter): a bad
+        // prefix refuses with the typed error even for index 0 (no
+        // admin rights, no live adapter needed).
+        assert_eq!(
+            set_unicast_address(0, IpAddr::from([10, 0, 0, 1]), 33),
+            Err(IphlpapiError::InvalidPrefix)
+        );
+        assert_eq!(
+            delete_unicast_address(0, IpAddr::from([10, 0, 0, 1]), 33),
+            Err(IphlpapiError::InvalidPrefix)
+        );
+        assert_eq!(
+            add_route(
+                IpAddr::from([10, 0, 0, 0]),
+                33,
+                IpAddr::from([10, 0, 0, 2]),
+                0,
+                25
+            ),
+            Err(IphlpapiError::InvalidPrefix)
+        );
+        assert_eq!(
+            delete_route(
+                IpAddr::from([10, 0, 0, 0]),
+                33,
+                IpAddr::from([10, 0, 0, 2]),
+                0
+            ),
+            Err(IphlpapiError::InvalidPrefix)
+        );
+    }
+
+    #[test]
+    fn sockaddr_marshalling_covers_both_families() {
+        // The v4 grammar: family AF_INET + network-byte-order address.
+        let v4_addr = std::net::Ipv4Addr::new(192, 0, 2, 1);
+        let v4 = sockaddr_from(IpAddr::V4(v4_addr));
+        assert_eq!(unsafe { v4.Ipv4.sin_family }, AF_INET);
+        assert_eq!(
+            unsafe { v4.Ipv4.sin_addr.S_un.S_addr },
+            u32::from(v4_addr).to_be()
+        );
+        // The v6 grammar: family AF_INET6 + the 16-byte address.
+        let v6_addr = std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+        let v6 = sockaddr_from(IpAddr::V6(v6_addr));
+        assert_eq!(unsafe { v6.Ipv6.sin6_family }, AF_INET6);
+        assert_eq!(unsafe { v6.Ipv6.sin6_addr.u.Byte }, v6_addr.octets());
+    }
+
+    #[test]
+    fn error_variants_carry_win32_codes() {
+        // The configuration error grammar carries the Win32 code (the
+        // diagnostics channel; no address content leaked — D-35).
+        let err = IphlpapiError::SetUnicastAddress(5);
+        assert_eq!(
+            err.to_string(),
+            "platform: SetUnicastIpAddressEntry failed (Win32 code 5)"
+        );
+        let err = IphlpapiError::ConvertIdentifier(1274);
+        assert!(err.to_string().contains("1274"), "{err}");
+        assert_eq!(
+            IphlpapiError::InvalidPrefix.to_string(),
+            "platform: prefix length out of range for the address family"
+        );
     }
 }
