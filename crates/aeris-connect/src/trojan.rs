@@ -28,13 +28,16 @@
 //! * `reality-opts` on a Trojan node — [`ConnectError::Unsupported`]: the
 //!   REALITY composition for Trojan is a scheduled follow-up (the Aeris
 //!   REALITY API surface is VLESS-shaped today), not a silent passthrough.
-//! * `ss-opts` (A7-2) — ОБСЛУЖИВАЕТСЯ: Shadowsocks classic stream layer
+//! * `ss-opts` (A7-2) — ОБСЛУЖИВАЕТСЯ: классический слой Shadowsocks
 //!   ([`aeris_shadowsocks_core`], чистая комната mihomo
 //!   `transport/shadowsocks` @ `af0c8cd6`); проводка —
 //!   [`TrojanDataStream`] (после network-апгрейда, ПЕРЕД trojan-заголовком
-//!   — паритет `streamConnContext`). Семейства вне текущего графа
-//!   зависимостей (CCM/XCHACHA/CHACHA8/RC4/CFB) — fail-closed
-//!   (`Unsupported`, строгее mihomo; очередь A2 + DEPENDENCY-POLICY ревью).
+//!   — паритет `streamConnContext`). Реестр — полный T1+T2 (A2, решение
+//!   владельца :5514-5522): ss-opts наследует его целиком (паритет
+//!   mihomo PickCipher); отложенные семейства T3 (CCM/CHACHA8/экзоты —
+//!   задокументированное расхождение, решение владельца :5519-5522) +
+//!   неизвестные имена — fail-closed (`Unsupported`, строгее mihomo,
+//!   D-36).
 //! * Mihomo-only Trojan add-ons — `restls-opts`, `jls-opts` —
 //!   [`ConnectError::Unsupported`]: transport-level add-ons outside the
 //!   protocol codec; парити-очередь A7 (см. журнал «A7 ДИЗАЙН»:
@@ -421,10 +424,12 @@ impl TrojanNodeSpec {
 /// * `method` отсутствующий/пустой → "AES-128-GCM" (паритет
 ///   trojan.go:350-352);
 /// * метод → [`aeris_shadowsocks_core::Cipher::pick`] (UPPER + алиасы +
-///   KDF MD5-каскад); семейства вне текущего графа зависимостей
-///   (CCM/XCHACHA/CHACHA8/RC4/CFB/оригинальный ChaCha20-8-байт) —
-///   fail-closed [`ConnectError::Unsupported`] (строже mihomo, D-36;
-///   очередь A2 + DEPENDENCY-POLICY ревью).
+///   KDF MD5-каскад); реестр — полный T1+T2 (A2, решение владельца
+///   :5514-5522, включая расширение `RC4` :5517): ss-opts наследует
+///   его целиком (паритет mihomo PickCipher); отложенные семейства T3
+///   (CCM/CHACHA8/экзоты — задокументированное расхождение :5519-5522) +
+///   неизвестные имена — fail-closed [`ConnectError::Unsupported`]
+///   (строже mihomo, D-36).
 ///
 /// # Errors
 /// [`ConnectError::InvalidField`] — шейп/тип полей (блок — объект,
@@ -1181,6 +1186,17 @@ mod tests {
                 Method::Stream(StreamMethod::ChaCha20Ietf),
                 32,
             ),
+            // A2 (решение владельца :5514-5522): T2-реестр — полный;
+            // ss-opts наследует его (включая расширение RC4 :5517).
+            ("RC4-MD5", Method::Stream(StreamMethod::Rc4Md5), 16),
+            ("AES-128-CFB", Method::Stream(StreamMethod::Aes128Cfb), 16),
+            ("CHACHA20", Method::Stream(StreamMethod::ChaCha20Legacy), 32),
+            ("RC4", Method::Stream(StreamMethod::Rc4), 16),
+            (
+                "xchacha20",
+                Method::Stream(StreamMethod::XChaCha20Stream),
+                32,
+            ),
             ("DUMMY", Method::Dummy, 0),
         ] {
             let spec = TrojanNodeSpec::from_proxy_json(
@@ -1246,16 +1262,11 @@ mod tests {
             );
         }
 
-        // Отложенные семейства (вне графа: CCM/XCHACHA/RC4/CFB/оригинальный
-        // ChaCha20-8-байт — NE-паритет, D-36) + неизвестный → Unsupported.
-        for name in [
-            "AES-256-CCM",
-            "XCHACHA20-POLY1305",
-            "RC4-MD5",
-            "AES-128-CFB",
-            "CHACHA20",
-            "BOGUS-CIPHER",
-        ] {
+        // Отложенные семейства T3 (решение владельца :5519-5522 —
+        // задокументированное расхождение) + имена вне реестра
+        // (не алиасы) → Unsupported. T2-имена (RC4-MD5/CFB/CHACHA20)
+        // с A2 ОБСЛУЖИВАЮТСЯ (см. список выше).
+        for name in ["AES-256-CCM", "XCHACHA20-POLY1305", "BOGUS-CIPHER"] {
             let err = TrojanNodeSpec::from_proxy_json(
                 &trojan_json(json!({
                     "ss-opts": { "enabled": true, "method": name, "password": "pw" }

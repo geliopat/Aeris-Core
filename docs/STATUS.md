@@ -3308,3 +3308,71 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   владельцу открыт; фрейминг ss-opts переиспользовать) — очередь
   парити-программы.
 
+---
+
+### A2 — Shadowsocks legacy (T1+T2): парити-срез закрыт (26.12)
+
+Решения владельца: :5191 («оракул-векторы, без стенда»),
+:5514-5522 (T1+T2 утверждены; T3+плагины — задокументированное
+расхождение), :5517 (голый `rc4` включён по тексту решения).
+
+- **Реализовано:** крейт `aeris-shadowsocks-core` — чистая комната
+  mihomo `transport/shadowsocks` @ `af0c8cd6` + sing-shadowsocks2
+  v0.2.8 + Xray `cb0b20e` (источники прочитаны построчно): KDF
+  MD5-каскад; реестр T1 (AEAD_AES_{128,192,256}_GCM +
+  AEAD_{,X}CHACHA20_POLY1305 + алиасы `PickCipher` —
+  интероп-паритет Xray) + T2 (AES-{128,192,256}-{CTR,CFB},
+  RC4-MD5, CHACHA20-IETF, CHACHA20-оригинал 8B, XCHACHA20 24B +
+  расширение владельца `RC4`); AEAD-фрейминг (соль =
+  `max(KeySize,16)`, субключ HKDF-SHA1 `ss-subkey`, чанки ≤
+  0x3FFF, LE-нонс-цепочки 12/24B, snell-чанк, `ZeroChunk`
+  fail-closed); стрим-фрейминг; CFB128/RC4 — чистая комната (НОЛЬ
+  новых внешних узлов графа); addr-кодек SOCKS5-стиль (строже
+  Xray); `SsStream` + `TcpSession` (eager `init()` — паритет
+  `DialConn`; чтение — чистый поток БЕЗ addr — паритет
+  `readResponse`) + `UdpSession` (бессостоятельный на датаграмму:
+  `соль‖Seal(нулевой нонс)` / `IV‖свежий XOR`; лимит 65535).
+  Диспетч `aeris-connect::shadowsocks`: `ShadowsocksNodeSpec`
+  (eager-парсинг; DUMMY/plugin/UOT/non-tcp/ss2022/T3 — fail-closed
+  на построении спеки), `connect_shadowsocks` (TCP, `init()`
+  сразу), `ShadowsocksUdpConnection`/`connect_shadowsocks_udp`
+  (bind + фикс. цель); `ConnectError::Shadowsocks`; ss-opts
+  Trojana наследует реестр целиком (паритет mihomo PickCipher) —
+  A7-тест `a7_ss_opts_wiring` обновлён под расширенный реестр.
+- **Проверено (гейты, exit 0, всегда `--locked`):** крейт
+  `aeris-shadowsocks-core` 58/58 юнит; `aeris-connect` 189/189
+  юнит (177 A7-база + 12 новых тестов среза); интероп-тесты —
+  детерминированный скип (`AERIS_XRAY_BIN` не задан); `cargo fmt`
+  — чисто; `cargo clippy -p aeris-shadowsocks-core
+  -p aeris-connect --all-targets -D warnings` — 0; `cargo check
+  --locked --all-targets` (workspace) — чисто; `cargo deny check`
+  — advisories/bans/licenses/sources ok; `tools/check_docs.py` —
+  0. **Двойной оркл (15 векторов, байт-идентичны)**: Go-харнесс
+  (stdlib `crypto/rc4` + `cipher` CFB/GCM + ручной HKDF-SHA1 +
+  форк `metacubex/chacha` v0.1.5) ≡ независимый Python (ручные
+  RC4/CFB128/ChaCha20-ядро/HChaCha20 + HKDF-SHA1 +
+  `cryptography` 51.0.1); sanity: опубликованные RC4-векторы,
+  HChaCha20 (draft-arciszewski-xchacha-03), ChaCha20-ядро против
+  OpenSSL, KDF/HKDF-константы. **Находки перекрёстной сверки**
+  (разбор, не подгонка): соль UDP/HKDF = байты 00..0f (не нули —
+  ошибка оракула); ключ AES-GCM UDP = СУБКЛЮЧ HKDF, не сырой
+  KDF-ключ (паритет Xray `config.go:141-143` ≡ mihomo
+  `cipher.go:29-30`; ошибка обоих треков оракула — поймал Rust);
+  A7-тест ss-opts устарел после расширения реестра — обновлён.
+- **Не проверено и почему (D-36):** стенд-раунд/интероп с
+  реальным Xray/mihomo-сервером — НЕ проводился (решение
+  владельца :5191 — оракул-векторы без стенда); постоянные стенды
+  не тронуты, UFW не тронут; браузерный раунд не выполнялся
+  (покрытие: юниты + двойной оркл + сессионные round-trip через
+  duplex + регрессия A7-стенда инертного ss-пути Trojana).
+  T3 (17 mihomo-only экзотов) + SIP003-плагины —
+  задокументированное расхождение (:5519-5522), не работа.
+- **Расхождения (реестр 1-8 — журнал «A2 ИТОГИ»):** T3+плагины;
+  `ZeroChunk` строже; snell-чанк записи; паритет CHACHA20-orig/
+  XCHACHA20 < 2^32 блоков (256 GiB/направление); голый `RC4`
+  (:5517); UOT/плагины `Unsupported`; `aes-192-gcm` —
+  mihomo-добавление; грануляр чанков ≤ 0x3FFF.
+- **Следующий шаг:** A1 (REALITY ×3) → A3/A9/A10/A8 → d4c (только
+  по сигналу владельца) → финальный отчёт — очередь
+  парити-программы без пауз.
+

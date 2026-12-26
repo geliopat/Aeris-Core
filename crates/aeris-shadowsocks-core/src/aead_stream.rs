@@ -4,7 +4,8 @@
 //! # Wire-фрейминг (паритет `stream.go`)
 //!
 //! * Чанк ≤ [`PAYLOAD_SIZE_MASK`] (0x3FFF) = ДВА AEAD-кадра с одним
-//!   12-байтным nonce-счётчиком (старт — нули, LE-инкремент с
+//!   nonce-счётчиком семейства (12 байт — GCM/ChaCha20-Poly1305,
+//!   24 байта — XChaCha20-Poly1305; старт — нули, LE-инкремент с
 //!   переносом после каждого seal/open — паритет `increment`):
 //!   `Seal(BE16(chunk_len))` (2 + tag на wire) затем `Seal(chunk)`
 //!   (len + tag). Байтовый поток идентичен Go (отдельные Write-вызовы
@@ -17,16 +18,25 @@
 //!
 //! # Примитивы
 //!
-//! AES-GCM (128/192/256) и ChaCha20-Poly1305 — пины текущего графа
-//! воркспейса (DEPENDENCY-POLICY: ноль новых узлов); паттерн
-//! `Aead::encrypt/decrypt` + `Payload` — прецедент aeris-vmess
-//! crypto.rs.
+//! AES-GCM (128/192/256), ChaCha20-Poly1305 и XChaCha20-Poly1305 —
+//! пины текущего графа воркспейса (DEPENDENCY-POLICY: ноль новых
+//! узлов); паттерн `Aead::encrypt/decrypt` + `Payload` — прецедент
+//! aeris-vmess crypto.rs. XChaCha20-Poly1305 (`chacha20poly1305`
+//! 0.10.1: `ChaChaPoly1305<XChaCha20, U24>`): внешний 24-байтный
+//! нонс — HChaCha20(nonce[..16]) субключ ядра, ядро — IV' =
+//! [0,0,0,0] ‖ nonce[16..24], счётчик ядра = 0 на КАЖДОЕ сообщение
+//! (AEAD-вызов независим); LE-инкремент внешнего нонса идентичен
+//! x/crypto `NewX` / форку metacubex/chacha (паритет-анализ A2
+//! :5514+ — полный, развилка ядра здесь НЕ возникает).
 
-use aead::generic_array::{GenericArray, typenum::U12};
+use aead::generic_array::{
+    GenericArray,
+    typenum::{U12, U24},
+};
 use aead::{Aead as _, KeyInit as _, Payload};
 use aes::Aes192;
 use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
-use chacha20poly1305::ChaCha20Poly1305;
+use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 
 use crate::{AeadMethod, Error};
 
@@ -35,8 +45,10 @@ pub(crate) const PAYLOAD_SIZE_MASK: usize = 0x3FFF;
 /// Длина тега AEAD (GCM / ChaCha20-Poly1305 — 16; паритет
 /// `Overhead()`).
 pub(crate) const TAG_SIZE: usize = 16;
-/// Размер nonce (12 — GCM / ChaCha20-Poly1305).
+/// Размер nonce 12-байтных семейств (GCM / ChaCha20-Poly1305).
 pub(crate) const NONCE_SIZE: usize = 12;
+/// Размер nonce 24-байтного семейства (XChaCha20-Poly1305).
+pub(crate) const XNONCE_SIZE: usize = 24;
 /// Wire-длина кадра длины чанка (2 + тег).
 pub(crate) const LEN_FRAME_SIZE: usize = 2 + TAG_SIZE;
 
@@ -46,6 +58,7 @@ pub(crate) enum AeadBox {
     Aes192Gcm(AesGcm<Aes192, U12>),
     Aes256Gcm(Aes256Gcm),
     ChaCha20Poly1305(ChaCha20Poly1305),
+    XChaCha20Poly1305(XChaCha20Poly1305),
 }
 
 impl std::fmt::Debug for AeadBox {
@@ -56,6 +69,7 @@ impl std::fmt::Debug for AeadBox {
             Self::Aes192Gcm(_) => f.write_str("AeadBox(Aes192Gcm)"),
             Self::Aes256Gcm(_) => f.write_str("AeadBox(Aes256Gcm)"),
             Self::ChaCha20Poly1305(_) => f.write_str("AeadBox(ChaCha20Poly1305)"),
+            Self::XChaCha20Poly1305(_) => f.write_str("AeadBox(XChaCha20Poly1305)"),
         }
     }
 }
@@ -82,63 +96,102 @@ impl AeadBox {
             AeadMethod::ChaCha20Poly1305 => Self::ChaCha20Poly1305(
                 ChaCha20Poly1305::new_from_slice(subkey).map_err(|_| key_size_err())?,
             ),
+            AeadMethod::XChaCha20Poly1305 => Self::XChaCha20Poly1305(
+                XChaCha20Poly1305::new_from_slice(subkey).map_err(|_| key_size_err())?,
+            ),
         })
+    }
+
+    /// Размер nonce семейства (паритет `aead.NonceSize()`:
+    /// 12 — GCM/ChaCha20-Poly1305, 24 — XChaCha20-Poly1305
+    /// = x/crypto `NewX`).
+    #[must_use]
+    pub(crate) fn nonce_size(&self) -> usize {
+        match self {
+            Self::XChaCha20Poly1305(_) => XNONCE_SIZE,
+            _ => NONCE_SIZE,
+        }
+    }
+
+    /// Нулевой nonce семейства (старт счётчика — паритет
+    /// `shadowio`/Xray `GenerateAEADNonceWithSize`: 0xFF..FF →
+    /// первый инкремент = нули).
+    pub(crate) fn zero_nonce(&self) -> Vec<u8> {
+        vec![0u8; self.nonce_size()]
     }
 
     /// Seal (`ciphertext ‖ tag`); ошибка шифра →
     /// [`Error::AuthenticationFailed`] (паритет: seal не падает —
     /// но единая маппинг-точка для симметрии с open).
-    pub(crate) fn seal(
-        &self,
-        nonce: &[u8; NONCE_SIZE],
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, Error> {
-        let n = GenericArray::clone_from_slice(nonce);
+    pub(crate) fn seal(&self, nonce: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        debug_assert_eq!(nonce.len(), self.nonce_size(), "нонс семейства");
         let payload = Payload {
             msg: plaintext,
             aad: &[],
         };
         match self {
-            Self::Aes128Gcm(c) => c
-                .encrypt(&n, payload)
-                .map_err(|_| Error::AuthenticationFailed),
-            Self::Aes192Gcm(c) => c
-                .encrypt(&n, payload)
-                .map_err(|_| Error::AuthenticationFailed),
-            Self::Aes256Gcm(c) => c
-                .encrypt(&n, payload)
-                .map_err(|_| Error::AuthenticationFailed),
-            Self::ChaCha20Poly1305(c) => c
-                .encrypt(&n, payload)
-                .map_err(|_| Error::AuthenticationFailed),
+            Self::Aes128Gcm(c) => {
+                let n: GenericArray<u8, U12> = GenericArray::clone_from_slice(nonce);
+                c.encrypt(&n, payload)
+                    .map_err(|_| Error::AuthenticationFailed)
+            }
+            Self::Aes192Gcm(c) => {
+                let n: GenericArray<u8, U12> = GenericArray::clone_from_slice(nonce);
+                c.encrypt(&n, payload)
+                    .map_err(|_| Error::AuthenticationFailed)
+            }
+            Self::Aes256Gcm(c) => {
+                let n: GenericArray<u8, U12> = GenericArray::clone_from_slice(nonce);
+                c.encrypt(&n, payload)
+                    .map_err(|_| Error::AuthenticationFailed)
+            }
+            Self::ChaCha20Poly1305(c) => {
+                let n: GenericArray<u8, U12> = GenericArray::clone_from_slice(nonce);
+                c.encrypt(&n, payload)
+                    .map_err(|_| Error::AuthenticationFailed)
+            }
+            Self::XChaCha20Poly1305(c) => {
+                let n: GenericArray<u8, U24> = GenericArray::clone_from_slice(nonce);
+                c.encrypt(&n, payload)
+                    .map_err(|_| Error::AuthenticationFailed)
+            }
         }
     }
 
     /// Open (`ciphertext ‖ tag` → plaintext); провал тега →
     /// [`Error::AuthenticationFailed`] (паритет ошибки Go `Open`).
-    pub(crate) fn open(
-        &self,
-        nonce: &[u8; NONCE_SIZE],
-        ciphertext: &[u8],
-    ) -> Result<Vec<u8>, Error> {
-        let n = GenericArray::clone_from_slice(nonce);
+    pub(crate) fn open(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
+        debug_assert_eq!(nonce.len(), self.nonce_size(), "нонс семейства");
         let payload = Payload {
             msg: ciphertext,
             aad: &[],
         };
         match self {
-            Self::Aes128Gcm(c) => c
-                .decrypt(&n, payload)
-                .map_err(|_| Error::AuthenticationFailed),
-            Self::Aes192Gcm(c) => c
-                .decrypt(&n, payload)
-                .map_err(|_| Error::AuthenticationFailed),
-            Self::Aes256Gcm(c) => c
-                .decrypt(&n, payload)
-                .map_err(|_| Error::AuthenticationFailed),
-            Self::ChaCha20Poly1305(c) => c
-                .decrypt(&n, payload)
-                .map_err(|_| Error::AuthenticationFailed),
+            Self::Aes128Gcm(c) => {
+                let n: GenericArray<u8, U12> = GenericArray::clone_from_slice(nonce);
+                c.decrypt(&n, payload)
+                    .map_err(|_| Error::AuthenticationFailed)
+            }
+            Self::Aes192Gcm(c) => {
+                let n: GenericArray<u8, U12> = GenericArray::clone_from_slice(nonce);
+                c.decrypt(&n, payload)
+                    .map_err(|_| Error::AuthenticationFailed)
+            }
+            Self::Aes256Gcm(c) => {
+                let n: GenericArray<u8, U12> = GenericArray::clone_from_slice(nonce);
+                c.decrypt(&n, payload)
+                    .map_err(|_| Error::AuthenticationFailed)
+            }
+            Self::ChaCha20Poly1305(c) => {
+                let n: GenericArray<u8, U12> = GenericArray::clone_from_slice(nonce);
+                c.decrypt(&n, payload)
+                    .map_err(|_| Error::AuthenticationFailed)
+            }
+            Self::XChaCha20Poly1305(c) => {
+                let n: GenericArray<u8, U24> = GenericArray::clone_from_slice(nonce);
+                c.decrypt(&n, payload)
+                    .map_err(|_| Error::AuthenticationFailed)
+            }
         }
     }
 }
@@ -158,11 +211,12 @@ pub(crate) fn increment(nonce: &mut [u8]) {
 /// `Seal(BE16(len))` + `Seal(chunk)`, nonce инкремент между seal-ами.
 pub(crate) fn seal_chunk(
     aead: &AeadBox,
-    nonce: &mut [u8; NONCE_SIZE],
+    nonce: &mut [u8],
     chunk: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
     debug_assert!(!chunk.is_empty() && chunk.len() <= PAYLOAD_SIZE_MASK);
+    debug_assert_eq!(nonce.len(), aead.nonce_size(), "нонс семейства");
     let mut len_plain = [0u8; 2];
     len_plain.copy_from_slice(&(chunk.len() as u16).to_be_bytes());
     let sealed_len = aead.seal(nonce, &len_plain)?;
@@ -178,7 +232,7 @@ pub(crate) fn seal_chunk(
 /// ветка `len(p) == 0`): `Seal(BE16(0))`, nonce инкремент.
 pub(crate) fn seal_zero_chunk(
     aead: &AeadBox,
-    nonce: &mut [u8; NONCE_SIZE],
+    nonce: &mut [u8],
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
     let sealed_len = aead.seal(nonce, &[0, 0])?;
@@ -193,10 +247,11 @@ pub(crate) fn seal_zero_chunk(
 /// `ErrZeroChunk`); маска 0x3FFF (паритет `& payloadSizeMask`).
 pub(crate) fn open_len_frame(
     aead: &AeadBox,
-    nonce: &mut [u8; NONCE_SIZE],
+    nonce: &mut [u8],
     frame: &[u8],
 ) -> Result<usize, Error> {
     debug_assert_eq!(frame.len(), LEN_FRAME_SIZE);
+    debug_assert_eq!(nonce.len(), aead.nonce_size(), "нонс семейства");
     let len_plain = aead.open(nonce, frame)?;
     increment(nonce);
     debug_assert_eq!(len_plain.len(), 2);
@@ -211,7 +266,7 @@ pub(crate) fn open_len_frame(
 /// половина): open + инкремент nonce.
 pub(crate) fn open_data_frame(
     aead: &AeadBox,
-    nonce: &mut [u8; NONCE_SIZE],
+    nonce: &mut [u8],
     frame: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let plaintext = aead.open(nonce, frame)?;
@@ -457,6 +512,76 @@ mod tests {
                 }
             ),
             "{err}"
+        );
+        // A2: XChaCha20-Poly1305 — ключ 32 (T1).
+        let err = AeadBox::new(AeadMethod::XChaCha20Poly1305, &[0u8; 16]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::KeySize {
+                    expected: 32,
+                    got: 16
+                }
+            ),
+            "{err}"
+        );
+    }
+
+    /// A2 T1: XChaCha20-Poly1305 — фрейминг с 24-байтным нонсом
+    /// (паритет x/crypto `NewX` / mihomo `XChacha20Poly1305`):
+    /// размеры nonce/соли семейства, последовательность нонсов
+    /// (LE-инкремент 24 байт), round-trip чанков, тампер →
+    /// AuthenticationFailed. Векторы НЕЗАВИСИМОГО вычисления —
+    /// см. `independent_xchacha_framing_vectors` (Python
+    /// `cryptography` XChaCha20Poly1305 + HKDF-SHA1).
+    #[test]
+    fn xchacha_framing_structure() {
+        let aead = AeadBox::new(AeadMethod::XChaCha20Poly1305, &[0x42u8; 32]).expect("AEAD");
+        assert_eq!(aead.nonce_size(), XNONCE_SIZE);
+        assert_eq!(aead.zero_nonce(), vec![0u8; XNONCE_SIZE]);
+
+        // Round-trip: два чанка (граница 0x3FFF) + zero-чанк.
+        let mut nonce = aead.zero_nonce();
+        let mut out = Vec::new();
+        let chunk1 = vec![0xA5u8; PAYLOAD_SIZE_MASK];
+        seal_chunk(&aead, &mut nonce, &chunk1, &mut out).expect("seal 1");
+        assert_eq!(hex(&nonce[..2]), "0200", "LE-инкремент после чанка 1");
+        seal_chunk(&aead, &mut nonce, b"tail", &mut out).expect("seal 2");
+        assert_eq!(hex(&nonce[..2]), "0400", "LE-инкремент после чанка 2");
+
+        // Open-сторона.
+        let mut rnonce = aead.zero_nonce();
+        let len1 = open_len_frame(&aead, &mut rnonce, &out[..LEN_FRAME_SIZE]).expect("len1");
+        assert_eq!(len1, PAYLOAD_SIZE_MASK);
+        let data1 = open_data_frame(
+            &aead,
+            &mut rnonce,
+            &out[LEN_FRAME_SIZE..LEN_FRAME_SIZE + PAYLOAD_SIZE_MASK + TAG_SIZE],
+        )
+        .expect("data1");
+        assert_eq!(data1, chunk1);
+        let rest = &out[LEN_FRAME_SIZE + PAYLOAD_SIZE_MASK + TAG_SIZE..];
+        let len2 = open_len_frame(&aead, &mut rnonce, &rest[..LEN_FRAME_SIZE]).expect("len2");
+        assert_eq!(len2, 4);
+        let data2 = open_data_frame(&aead, &mut rnonce, &rest[LEN_FRAME_SIZE..]).expect("data2");
+        assert_eq!(data2, b"tail".to_vec());
+
+        // Тампер ТЕГА ПЕРВОГО кадра данных → AuthenticationFailed
+        // (байт тега = последний байт кадра данных первого чанка).
+        let mut tampered = out.clone();
+        let tag_of_frame1 = LEN_FRAME_SIZE + PAYLOAD_SIZE_MASK + TAG_SIZE - 1;
+        tampered[tag_of_frame1] ^= 0x01;
+        let mut tnonce = aead.zero_nonce();
+        open_len_frame(&aead, &mut tnonce, &tampered[..LEN_FRAME_SIZE]).expect("len ok");
+        let err = open_data_frame(
+            &aead,
+            &mut tnonce,
+            &tampered[LEN_FRAME_SIZE..LEN_FRAME_SIZE + PAYLOAD_SIZE_MASK + TAG_SIZE],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::AuthenticationFailed),
+            "подмена тега X: {err}"
         );
     }
 }

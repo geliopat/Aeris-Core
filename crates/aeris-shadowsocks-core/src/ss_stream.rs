@@ -42,9 +42,9 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::aead_stream::{self, AeadBox, LEN_FRAME_SIZE, NONCE_SIZE, PAYLOAD_SIZE_MASK, TAG_SIZE};
+use crate::aead_stream::{self, AeadBox, LEN_FRAME_SIZE, PAYLOAD_SIZE_MASK, TAG_SIZE};
 use crate::hkdf::hkdf_sha1;
-use crate::stream_cipher::StreamBox;
+use crate::stream_cipher::{Direction, StreamBox};
 use crate::{Cipher, Error, Method, Rng};
 
 /// Scratch-чанк чтения внутреннего стрима (макс. AEAD-кадр = 18 +
@@ -87,7 +87,9 @@ pub struct SsStream<S, R = crate::OsRng> {
 
     // --- направление записи (паритет Conn.w) ---
     write_ready: bool,
-    write_aead: Option<(AeadBox, [u8; NONCE_SIZE])>,
+    /// AEAD-направление записи: (шифр, нонс семейства — 12/24 байта,
+    /// старт нули; A2 обобщение).
+    write_aead: Option<(AeadBox, Vec<u8>)>,
     write_stream: Option<StreamBox>,
     header_buf: Vec<u8>,
     header_pos: usize,
@@ -96,7 +98,8 @@ pub struct SsStream<S, R = crate::OsRng> {
 
     // --- направление чтения (паритет Conn.r) ---
     read_ready: bool,
-    read_aead: Option<(AeadBox, [u8; NONCE_SIZE])>,
+    /// AEAD-направление чтения: (шифр, нонс семейства — 12/24 байта).
+    read_aead: Option<(AeadBox, Vec<u8>)>,
     read_stream: Option<StreamBox>,
     raw_buf: Vec<u8>,
     need_data: Option<usize>,
@@ -155,7 +158,8 @@ where
                 self.rng.fill_random(&mut salt)?;
                 let subkey = hkdf_sha1(self.cipher.key(), &salt, b"ss-subkey", m.key_size());
                 let aead = AeadBox::new(m, &subkey)?;
-                self.write_aead = Some((aead, [0u8; NONCE_SIZE]));
+                let nonce = aead.zero_nonce();
+                self.write_aead = Some((aead, nonce));
                 self.header_buf = salt;
                 self.write_ready = true;
                 Ok(())
@@ -163,7 +167,7 @@ where
             Method::Stream(m) => {
                 let mut iv = vec![0u8; m.iv_size()];
                 self.rng.fill_random(&mut iv)?;
-                let stream = StreamBox::new(m, self.cipher.key(), &iv)?;
+                let stream = StreamBox::new(m, self.cipher.key(), &iv, Direction::Encrypt)?;
                 self.write_stream = Some(stream);
                 self.header_buf = iv;
                 self.write_ready = true;
@@ -252,12 +256,13 @@ where
             Method::Aead(m) => {
                 let subkey = hkdf_sha1(self.cipher.key(), header, b"ss-subkey", m.key_size());
                 let aead = AeadBox::new(m, &subkey)?;
-                self.read_aead = Some((aead, [0u8; NONCE_SIZE]));
+                let nonce = aead.zero_nonce();
+                self.read_aead = Some((aead, nonce));
                 self.read_ready = true;
                 Ok(())
             }
             Method::Stream(m) => {
-                let stream = StreamBox::new(m, self.cipher.key(), header)?;
+                let stream = StreamBox::new(m, self.cipher.key(), header, Direction::Decrypt)?;
                 self.read_stream = Some(stream);
                 self.read_ready = true;
                 Ok(())
@@ -555,20 +560,30 @@ mod tests {
         Cipher::pick(name, "test-password").expect("метод поддерживается")
     }
 
-    /// Roundtrip всех семейств текущего графа + DUMMY: запись →
-    /// чтение (несколько write/read-вызовов — ленивая инициализация
-    /// и фрейминг в обе стороны).
+    /// Roundtrip ВСЕХ семейств T1+T2 + DUMMY: запись → чтение
+    /// (несколько write/read-вызовов — ленивая инициализация и
+    /// фрейминг в обе стороны).
     #[tokio::test]
     async fn roundtrip_all_methods() {
         for name in [
+            // T1 AEAD (5).
             "AEAD_AES_128_GCM",
             "AEAD_AES_192_GCM",
             "AEAD_AES_256_GCM",
             "AEAD_CHACHA20_POLY1305",
+            "AEAD_XCHACHA20_POLY1305",
+            // T2 стримы (10 + RC4-расширение).
             "AES-128-CTR",
             "AES-192-CTR",
             "AES-256-CTR",
+            "AES-128-CFB",
+            "AES-192-CFB",
+            "AES-256-CFB",
+            "RC4-MD5",
+            "RC4",
             "CHACHA20-IETF",
+            "CHACHA20",
+            "XCHACHA20",
             "DUMMY",
         ] {
             let (client_inner, server_inner) = duplex(64 * 1024);
@@ -717,7 +732,7 @@ mod tests {
         );
         let aead = AeadBox::new(crate::AeadMethod::Aes128Gcm, &subkey).expect("AEAD");
         let mut wire = salt;
-        let mut nonce = [0u8; NONCE_SIZE];
+        let mut nonce = aead.zero_nonce();
         aead_stream::seal_zero_chunk(&aead, &mut nonce, &mut wire).expect("zero frame");
         writer_inner.write_all(&wire).await.expect("wire");
         drop(writer_inner); // чистый EOF после кадра

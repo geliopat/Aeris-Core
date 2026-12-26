@@ -70,6 +70,15 @@ pub use shadowsocks2022::{
     connect_shadowsocks2022, connect_shadowsocks2022_udp,
 };
 
+/// Shadowsocks классический — диспетчерский срез (парити-программа A2):
+/// `aeris-shadowsocks-core` (реестр T1 AEAD ×5 + T2 потоки ×11, двойной
+/// оркл 26.12) → диспетчер. ss2022 остаётся на своём срезе (P1 slice C).
+pub mod shadowsocks;
+pub use shadowsocks::{
+    ShadowsocksNodeSpec, ShadowsocksTcpSession, ShadowsocksUdpConnection, connect_shadowsocks,
+    connect_shadowsocks_udp,
+};
+
 /// Hysteria2 node dispatch slice (PROTO-02, P1 slice D remainder).
 pub mod hysteria2;
 pub use hysteria2::{
@@ -599,6 +608,10 @@ pub enum ConnectError {
     /// The Shadowsocks 2022 method/PSK parsing, handshake or session I/O
     /// failed (the codec error carries a static detail only — no secret).
     Shadowsocks2022(aeris_shadowsocks2022::Error),
+    /// The classic Shadowsocks method/password parsing, session setup or
+    /// session I/O failed (the codec error carries a static detail +
+    /// method name only — no secret; парити-программа A2).
+    Shadowsocks(aeris_shadowsocks_core::Error),
     /// The Hysteria2 QUIC connect/auth or session I/O failed (the crate
     /// error carries a static detail + non-secret peer context only).
     Hysteria2(aeris_hysteria2::Error),
@@ -653,6 +666,7 @@ impl std::fmt::Display for ConnectError {
             Self::Vmess(err) => write!(f, "vmess failed: {err}"),
             Self::Trojan(err) => write!(f, "trojan failed: {err}"),
             Self::Shadowsocks2022(err) => write!(f, "shadowsocks 2022 failed: {err}"),
+            Self::Shadowsocks(err) => write!(f, "shadowsocks failed: {err}"),
             Self::Hysteria2(err) => write!(f, "hysteria2 failed: {err}"),
             Self::Tuic(err) => write!(f, "tuic failed: {err}"),
             Self::Anytls(err) => write!(f, "anytls failed: {err}"),

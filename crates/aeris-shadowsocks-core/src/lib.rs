@@ -1,65 +1,100 @@
-//! Shadowsocks classic stream layer (A7 `ss-opts` ядро; очередь A2 —
-//! legacy-протокол): чистая комната mihomo `transport/shadowsocks`
-//! @ `af0c8cd6` (`core/cipher.go` + `shadowaead/{cipher,stream}.go` +
-//! `shadowstream/{cipher,stream,chacha20}.go`), прочитанных полностью
-//! 26.12.
+//! Shadowsocks classic stream layer (A2 — полный объём T1+T2; потребитель
+//! A7 `ss-opts` наследует реестр целиком): чистая комната mihomo
+//! `transport/shadowsocks` @ `af0c8cd6` (`core/cipher.go` +
+//! `shadowaead/{cipher,stream,packet}.go` + `shadowstream/
+//! {cipher,stream,chacha20,packet}.go`) и sing-shadowsocks2 v0.2.8
+//! (`shadowaead/method.go` + `shadowstream/method.go` +
+//! `internal/legacykey` + `internal/shadowio`), Xray `cb0b20e`
+//! (`proxy/shadowsocks` + `common/crypto`) — прочитаны полностью
+//! построчно 26.12.
 //!
-//! # Surface (A7 phase: STREAM-only)
+//! # Surface (A2: T1+T2 полный)
 //!
 //! * **KDF** ([`kdf`]): классическая SS-спека (MD5-цепь — паритет
-//!   `core.Kdf`: `b += MD5(prev ‖ password)`, срез последних
-//!   `MD5::output_size` байт на итерацию).
+//!   `core.Kdf` / Xray `passwordToCipherKey` / sing-shadowsocks2
+//!   `legacykey.Key`).
 //! * **Реестр методов** ([`Method`] / [`Cipher::pick`]): UPPER +
-//!   алiасы `PickCipher`-паритета. Семейства ТЕКУЩЕГО графа
-//!   зависимостей (ноль новых узлов — DEPENDENCY-POLICY):
-//!   * AEAD: `AEAD_AES_{128,192,256}_GCM` (+алiасы `AES-*-GCM`),
-//!     `AEAD_CHACHA20_POLY1305` (+алiас `CHACHA20-IETF-POLY1305`);
-//!   * стрим: `AES-{128,192,256}-CTR`, `CHACHA20-IETF` (12-байтный
-//!     IETF-nonce);
-//!   * `DUMMY` — инертный passthrough (паритет `PickCipher` "DUMMY").
-//! * **Отложенные семейства** (очередь A2 + DEPENDENCY-POLICY ревью;
-//!   fail-closed [`Error::CipherNotSupported`] — строгее mihomo,
-//!   D-36 честная фиксация): `AEAD_AES_*_CCM` ×3 (нет `ccm`),
-//!   `AEAD_XCHACHA20_POLY1305` / стрим `XCHACHA20` (нет
-//!   `xsalsa20`/`salsa20`), `AEAD_{,X}CHACHA8_POLY1305` (нет
-//!   metacubex/chacha-эквивалента), стрим `RC4-MD5` (нет `rc4`;
-//!   RC4 — слабое легаси-звено), стрим `AES-*-CFB` ×3 (нет
-//!   `cfb-mode`), стрим `CHACHA20` оригинальный 8-байтный nonce
-//!   (нет эквивалента 64-битного счётчика).
+//!   алiасы `PickCipher`-паритета. **T1 (5 AEAD — интероп-паритет
+//!   Xray)**: `AEAD_AES_{128,192,256}_GCM` (+алiасы `AES-*-GCM`),
+//!   `AEAD_CHACHA20_POLY1305` (+алiас `CHACHA20-IETF-POLY1305`),
+//!   `AEAD_XCHACHA20_POLY1305` (+алiас `XCHACHA20-IETF-POLY1305`);
+//!   **T2 (10 потоков — конф-паритет mihomo)**: `AES-{128,192,256}-CTR`,
+//!   `AES-{128,192,256}-CFB` (чистая комната), `RC4-MD5` (чистая
+//!   комната), `CHACHA20-IETF`, `CHACHA20` оригинальный 8B,
+//!   `XCHACHA20` 24B + **расширение владельца** `RC4` (:5517 — вне
+//!   реестров Go-оракулов, D-36 фиксация); `DUMMY` — инертный
+//!   passthrough (паритет `PickCipher` "DUMMY").
+//! * **Отложенные семейства T3** (17 mihomo-only экзотов — решение
+//!   владельца :5519-5522, ЗАДОКУМЕНТИРОВАННОЕ РАСХОЖДЕНИЕ, не
+//!   работа): `AEAD_AES_*_CCM` ×3, `AEAD_{,X}CHACHA8_POLY1305`,
+//!   `rabbit128-poly1305`, `aes-*-gcm-siv` ×2, `aegis-*`, `aez-384`,
+//!   `deoxys-ii-256-128`, `lea-*-gcm` ×3, `ascon*` — fail-closed
+//!   [`Error::CipherNotSupported`] (строже mihomo; основание —
+//!   AGENTS §2, отсутствие интеропа с Xray, нулевое реальное
+//!   использование).
 //! * **AEAD-стрим-фрейминг** ([`aead_stream`]): паритет
-//!   `shadowaead/stream.go` — соль (свободный направление:
-//!   `SaltSize = max(KeySize, 16)`; subkey = HKDF-SHA1(psk, salt,
-//!   info `ss-subkey`)), чанки ≤ `0x3FFF`, 2-байтный BE-длина
-//!   префиксуется ОТДЕЛЬНЫМ AEAD-вызовом (LE-инкремент nonce между
-//!   вызовами), пустая запись — snell-совместимый `Seal(0,0)`-чанк,
-//!   ридер — [`Error::ZeroChunk`] на size == 0.
+//!   `shadowaead/stream.go` + Xray `AEADChunkSizeParser` — соль
+//!   (свободное направление: `SaltSize = max(KeySize, 16)`;
+//!   субключ = HKDF-SHA1(psk, salt, info `ss-subkey`)), чанки ≤
+//!   `0x3FFF`, 2-байтный BE-длина префиксуется ОТДЕЛЬНЫМ AEAD-вызовом
+//!   (LE-инкремент нонса семейства — 12/24 байта — между вызовами),
+//!   пустая запись — snell-совместимый `Seal(0,0)`-чанк, ридер —
+//!   [`Error::ZeroChunk`] на size == 0.
 //! * **Стрим-фрейминг** ([`stream_cipher`]): паритет
 //!   `shadowstream/stream.go` — IV первого write-направления
-//!   (случайный, `IVSize`: CTR = 16 / CHACHA20-IETF = 12), затем
-//!   чистый XOR-поток (буферизация 2048 — не wire-значима).
+//!   (случайный, `IVSize`: CTR/CFB/RC4* = 16 / CHACHA20-IETF = 12 /
+//!   CHACHA20-orig = 8 / XCHACHA20 = 24), затем чистый XOR-поток.
 //! * **Асинхронная обёртка** ([`SsStream`]): ленивая инициализация
 //!   направлений (первый write → соль/IV + шифр; первый read →
 //!   соль/IV + дешифр), независимые стороны (паритет mihomo `Conn`).
+//! * **TCP-сессия** ([`TcpSession`]): addr-прелюдия (SOCKS5-стиль
+//!   [`Addr`]) ПЕРВЫМ(write)-направлением внутри шифрованной области
+//!   (паритет sing-shadowsocks2 `clientConn.writeRequest` / Xray
+//!   `WriteTCPRequest`: `соль/IV ‖ шифр(addr ‖ данные)`); read —
+//!   чистый поток БЕЗ addr (паритет `readResponse` /
+//!   `ReadTCPResponse`: сервер адрес не эхоирует).
+//! * **UDP-датаграммный кодек** ([`UdpSession`]): AEAD —
+//!   `соль ‖ Seal(addr ‖ данные, нулевой нонс, без AAD)` (паритет
+//!   Xray `EncodePacket` ≡ sing-shadowsocks2 `clientPacketConn` ≡
+//!   mihomo `shadowaead.Pack`); потоки — `IV ‖ свежий XOR(addr ‖
+//!   данные)` на каждую датаграмму (паритет sing-shadowsocks2
+//!   `shadowstream.clientPacketConn` ≡ mihomo `shadowstream.Pack`).
 //!
 //! # Границы (D-26 / D-36)
 //!
-//! * PACKET-фрейминг (`shadowaead/packet.go`, `shadowstream/packet.go`)
-//!   — очередь A2 (SS legacy), не A7: trojan `ss-opts`
-//!   консумирует только `StreamConn` (mihomo `trojan.go:181-183`).
 //! * HKDF-SHA1 — через `aws-lc-rs` (D-30: в графе; отдельный `sha1`/
-//!   `hkdf` узел НЕ добавляется).
+//!   `hkdf` узел НЕ добавляется). CFB128/RC4 — чистая комната
+//!   (пины `aes`/`md5` в графе; новых узлов зависимостей НОЛЬ —
+//!   DEPENDENCY-POLICY).
 //! * CSPRNG — инъекция [`Rng`] (прецедент aeris-vmess chunk.rs):
-//!   продакшн [`SystemRng`], юниты — детерминированный.
+//!   продакшн [`OsRng`], юниты — детерминированный.
+//! * Крейт НЕ касается сокетов: TCP — [`tokio::io::AsyncRead`] +
+//!   [`tokio::io::AsyncWrite`] поверх [`SsStream`]; UDP —
+//!   датаграмм-in/датаграмм-out кодек (сокет wires-ит вызывающая
+//!   сторона — прецедент aeris-shadowsocks2022).
 //! * Паритет по построению (полный Go-оркл прочитан построчно);
-//!   байт-гейты — юниты реестра/KDF/фрейминга (структурные векторы,
-//!   ручной трейс Go-семантики).
+//!   байт-гейты — юниты реестра/KDF/фрейминга + оракул-векторы
+//!   (sing-shadowsocks2 + Go stdlib + независимый Python).
+//! * Reject-поверхность сессий: `DUMMY` в [`TcpSession`]/[`UdpSession`]
+//!   — [`Error::CipherNotSupported`] (DUMMY — внутренний passthrough
+//!   без addr-семантики сессий).
 
+#![forbid(unsafe_code)]
+
+mod addr;
 mod aead_stream;
+mod cfb;
 mod hkdf;
+mod rc4;
+mod session;
 mod ss_stream;
 mod stream_cipher;
+mod udp;
 
+pub use addr::{Addr, AddrPort};
+pub use session::TcpSession;
 pub use ss_stream::SsStream;
+pub use udp::UdpSession;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -71,7 +106,7 @@ pub use ss_stream::SsStream;
 #[derive(Debug)]
 pub enum Error {
     /// Метод не поддержан (неизвестное имя ИЛИ семейство вне
-    /// текущего графа — отложенные семейства: модуль-док).
+    /// реестра T1+T2 — отложенные семейства T3: модуль-док).
     CipherNotSupported(String),
     /// Длина ключа не паритет семейству (после алiас-маппинга
     /// недостижим из `pick` — defense in depth).
@@ -82,6 +117,15 @@ pub enum Error {
     AuthenticationFailed,
     /// Отказ OS CSPRNG (генерация соли/IV).
     Csprng,
+    /// UDP-датаграмма слишком коротка (граница соль/тег — паритет
+    /// mihomo `ErrShortPacket` / Xray `insufficient data`).
+    ShortPacket,
+    /// UDP-датаграмма превышает лимит IP/UDP (65535 — wire-контракт;
+    /// прецедент aeris-shadowsocks2022 `OversizePacket`).
+    OversizePacket,
+    /// Addr-кодек: невалидный/обрезанный адрес (статическая
+    /// детализация; байт-значение никогда не попадает в диагностику).
+    InvalidAddress(&'static str),
     /// Транспортная ошибка внутреннего стрима.
     Io(std::io::Error),
 }
@@ -103,6 +147,13 @@ impl std::fmt::Display for Error {
                 write!(f, "shadowsocks: authentication failed")
             }
             Self::Csprng => write!(f, "shadowsocks: csprng failure"),
+            Self::ShortPacket => write!(f, "shadowsocks: short packet"),
+            Self::OversizePacket => {
+                write!(f, "shadowsocks: packet exceeds the UDP datagram limit")
+            }
+            Self::InvalidAddress(detail) => {
+                write!(f, "shadowsocks: invalid address: {detail}")
+            }
             Self::Io(e) => write!(f, "shadowsocks: io: {e}"),
         }
     }
@@ -178,7 +229,8 @@ pub fn kdf(password: &str, key_len: usize) -> Vec<u8> {
 // Method registry (паритет core.PickCipher @ af0c8cd6)
 // ---------------------------------------------------------------------------
 
-/// AEAD-семейство реестра (текущий граф).
+/// AEAD-семейство реестра T1 (полный стандарт — интероп-паритет
+/// Xray + mihomo-добавление aes-192-gcm).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AeadMethod {
     /// `AEAD_AES_128_GCM` (алiас `AES-128-GCM`).
@@ -189,9 +241,14 @@ pub enum AeadMethod {
     Aes256Gcm,
     /// `AEAD_CHACHA20_POLY1305` (алiас `CHACHA20-IETF-POLY1305`).
     ChaCha20Poly1305,
+    /// `AEAD_XCHACHA20_POLY1305` (алiас `XCHACHA20-IETF-POLY1305`;
+    /// 24-байтный нонс — x/crypto `NewX` паритет).
+    XChaCha20Poly1305,
 }
 
-/// Стрим-семейство реестра (текущий граф).
+/// Стрим-семейство реестра T2 (полный — sing-shadowsocks2
+/// shadowstream.MethodList ≡ mihomo streamList + расширение
+/// владельца `Rc4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamMethod {
     /// `AES-128-CTR`.
@@ -200,8 +257,24 @@ pub enum StreamMethod {
     Aes192Ctr,
     /// `AES-256-CTR`.
     Aes256Ctr,
+    /// `AES-128-CFB` (чистая комната CFB128).
+    Aes128Cfb,
+    /// `AES-192-CFB` (чистая комната CFB128).
+    Aes192Cfb,
+    /// `AES-256-CFB` (чистая комната CFB128).
+    Aes256Cfb,
+    /// `RC4-MD5` (чистая комната RC4; ключ = MD5(KDF‖IV)).
+    Rc4Md5,
+    /// `RC4` — расширение владельца :5517 (вне реестров Go-оракулов;
+    /// D-36 фиксация; ключ = KDF-ключ напрямую).
+    Rc4,
     /// `CHACHA20-IETF` (стрим, 12-байтный IETF nonce).
     ChaCha20Ietf,
+    /// `CHACHA20` оригинальный djb (8-байтный nonce; паритет
+    /// < 2^32 блоков — документированное расхождение за границей).
+    ChaCha20Legacy,
+    /// `XCHACHA20` стрим (24-байтный nonce; HChaCha20 + соль).
+    XChaCha20Stream,
 }
 
 /// Метод шифра (паритет `PickCipher`-возврата: AEAD / стрим / DUMMY).
@@ -224,12 +297,14 @@ impl AeadMethod {
             Self::Aes192Gcm => 24,
             Self::Aes256Gcm => 32,
             Self::ChaCha20Poly1305 => 32,
+            Self::XChaCha20Poly1305 => 32,
         }
     }
 
-    /// Паритет `shadowaead` metaCipher.SaltSize: `max(KeySize, 16)`
-    /// (AES-128-GCM → 16, AES-192-GCM → 24, AES-256-GCM /
-    /// CHACHA20-POLY1305 → 32).
+    /// Паритет `shadowaead` metaCipher.SaltSize / sing-shadowsocks2
+    /// keySaltLength: `max(KeySize, 16)` (AES-128-GCM → 16,
+    /// AES-192-GCM → 24, AES-256-GCM / CHACHA20-POLY1305 /
+    /// XCHACHA20-POLY1305 → 32).
     #[must_use]
     pub fn salt_size(self) -> usize {
         let ks = self.key_size();
@@ -238,24 +313,37 @@ impl AeadMethod {
 }
 
 impl StreamMethod {
-    /// Длина ключа семейства (байт).
+    /// Длина ключа семейства (байт; паритет mihomo streamList
+    /// KeySize / sing-shadowsocks2 keyLength).
     #[must_use]
     pub fn key_size(self) -> usize {
         match self {
-            Self::Aes128Ctr => 16,
-            Self::Aes192Ctr => 24,
-            Self::Aes256Ctr => 32,
-            Self::ChaCha20Ietf => 32,
+            Self::Aes128Ctr | Self::Aes128Cfb | Self::Rc4Md5 | Self::Rc4 => 16,
+            Self::Aes192Ctr | Self::Aes192Cfb => 24,
+            Self::Aes256Ctr | Self::Aes256Cfb => 32,
+            Self::ChaCha20Ietf | Self::ChaCha20Legacy | Self::XChaCha20Stream => 32,
         }
     }
 
-    /// Паритет `shadowstream` Cipher.IVSize: CTR = BlockSize = 16,
-    /// CHACHA20-IETF = 12 (chacha.INonceSize).
+    /// Паритет `shadowstream` Cipher.IVSize / sing-shadowsocks2
+    /// saltLength: CTR/CFB = BlockSize = 16, RC4-MD5 = 16,
+    /// RC4 = 16 (расширение — паритет фрейминга rc4-md5),
+    /// CHACHA20-IETF = 12 (chacha.INonceSize), CHACHA20-orig = 8
+    /// (chacha.NonceSize), XCHACHA20 = 24 (chacha.XNonceSize).
     #[must_use]
     pub fn iv_size(self) -> usize {
         match self {
-            Self::Aes128Ctr | Self::Aes192Ctr | Self::Aes256Ctr => 16,
+            Self::Aes128Ctr
+            | Self::Aes192Ctr
+            | Self::Aes256Ctr
+            | Self::Aes128Cfb
+            | Self::Aes192Cfb
+            | Self::Aes256Cfb
+            | Self::Rc4Md5
+            | Self::Rc4 => 16,
             Self::ChaCha20Ietf => 12,
+            Self::ChaCha20Legacy => 8,
+            Self::XChaCha20Stream => 24,
         }
     }
 }
@@ -283,30 +371,39 @@ impl Method {
         }
     }
 
-    /// Паритет `PickCipher` алiас-маппинга + реестра. `None` —
-    /// семейство вне текущего графа (отложенные семейства —
-    /// модуль-док; вызывающая сторона транслирует в
+    /// Паритет `PickCipher` алiас-маппинга + реестра T1+T2. `None` —
+    /// семейство вне реестра (отложенные семейства T3 — модуль-док;
+    /// вызывающая сторона транслирует в
     /// [`Error::CipherNotSupported`]).
     fn lookup(name_upper: &str) -> Option<Method> {
         // PickCipher switch (алiасы) @ core/cipher.go:95-118.
         let canonical = match name_upper {
             "CHACHA20-IETF-POLY1305" => "AEAD_CHACHA20_POLY1305",
+            "XCHACHA20-IETF-POLY1305" => "AEAD_XCHACHA20_POLY1305",
             "AES-128-GCM" => "AEAD_AES_128_GCM",
             "AES-192-GCM" => "AEAD_AES_192_GCM",
             "AES-256-GCM" => "AEAD_AES_256_GCM",
             other => other,
         };
-        // AEAD-реестр (текущий граф).
+        // AEAD-реестр T1 (полный стандарт).
         let method = match canonical {
             "AEAD_AES_128_GCM" => Method::Aead(AeadMethod::Aes128Gcm),
             "AEAD_AES_192_GCM" => Method::Aead(AeadMethod::Aes192Gcm),
             "AEAD_AES_256_GCM" => Method::Aead(AeadMethod::Aes256Gcm),
             "AEAD_CHACHA20_POLY1305" => Method::Aead(AeadMethod::ChaCha20Poly1305),
-            // Стрим-реестр (текущий граф).
+            "AEAD_XCHACHA20_POLY1305" => Method::Aead(AeadMethod::XChaCha20Poly1305),
+            // Стрим-реестр T2 (полный + расширение RC4).
             "AES-128-CTR" => Method::Stream(StreamMethod::Aes128Ctr),
             "AES-192-CTR" => Method::Stream(StreamMethod::Aes192Ctr),
             "AES-256-CTR" => Method::Stream(StreamMethod::Aes256Ctr),
+            "AES-128-CFB" => Method::Stream(StreamMethod::Aes128Cfb),
+            "AES-192-CFB" => Method::Stream(StreamMethod::Aes192Cfb),
+            "AES-256-CFB" => Method::Stream(StreamMethod::Aes256Cfb),
+            "RC4-MD5" => Method::Stream(StreamMethod::Rc4Md5),
+            "RC4" => Method::Stream(StreamMethod::Rc4),
             "CHACHA20-IETF" => Method::Stream(StreamMethod::ChaCha20Ietf),
+            "CHACHA20" => Method::Stream(StreamMethod::ChaCha20Legacy),
+            "XCHACHA20" => Method::Stream(StreamMethod::XChaCha20Stream),
             _ => return None,
         };
         Some(method)
@@ -347,8 +444,8 @@ impl Cipher {
     ///
     /// # Errors
     /// [`Error::CipherNotSupported`] — неизвестное имя ИЛИ семейство
-    /// вне текущего графа (отложенные семейства — модуль-док: строгее
-    /// mihomo, D-36).
+    /// вне реестра T1+T2 (отложенные семейства T3 — модуль-док:
+    /// строгее mihomo, D-36).
     pub fn pick(name: &str, password: &str) -> Result<Self, Error> {
         let upper = name.to_ascii_uppercase();
         if upper == "DUMMY" {
@@ -440,14 +537,17 @@ mod tests {
         assert_eq!(hex(&kdf("", 16)), "d41d8cd98f00b204e9800998ecf8427e");
     }
 
-    /// Реестр: UPPER + алiасы + семейства текущего графа.
+    /// Реестр T1+T2: UPPER + алiасы + все семейства (строчные имена
+    /// sing-shadowsocks2 покрываются UPPER-нормализацией `pick`).
     #[test]
     fn registry_aliases_and_families() {
         for (name, expect) in [
+            // T1 AEAD (5 стандарт + алiасы mihomo).
             ("aes-128-gcm", Method::Aead(AeadMethod::Aes128Gcm)),
             ("AES-128-GCM", Method::Aead(AeadMethod::Aes128Gcm)),
             ("AEAD_AES_128_GCM", Method::Aead(AeadMethod::Aes128Gcm)),
             ("aes-192-gcm", Method::Aead(AeadMethod::Aes192Gcm)),
+            ("AEAD_AES_192_GCM", Method::Aead(AeadMethod::Aes192Gcm)),
             ("aes-256-gcm", Method::Aead(AeadMethod::Aes256Gcm)),
             (
                 "chacha20-ietf-poly1305",
@@ -457,9 +557,41 @@ mod tests {
                 "AEAD_CHACHA20_POLY1305",
                 Method::Aead(AeadMethod::ChaCha20Poly1305),
             ),
+            (
+                "CHACHA20-IETF-POLY1305",
+                Method::Aead(AeadMethod::ChaCha20Poly1305),
+            ),
+            (
+                "xchacha20-ietf-poly1305",
+                Method::Aead(AeadMethod::XChaCha20Poly1305),
+            ),
+            (
+                "AEAD_XCHACHA20_POLY1305",
+                Method::Aead(AeadMethod::XChaCha20Poly1305),
+            ),
+            (
+                "XCHACHA20-IETF-POLY1305",
+                Method::Aead(AeadMethod::XChaCha20Poly1305),
+            ),
+            // T2 стримы (10 Go-оракуль + RC4-расширение).
             ("aes-128-ctr", Method::Stream(StreamMethod::Aes128Ctr)),
-            ("AES-256-CTR", Method::Stream(StreamMethod::Aes256Ctr)),
+            ("AES-128-CTR", Method::Stream(StreamMethod::Aes128Ctr)),
+            ("aes-192-ctr", Method::Stream(StreamMethod::Aes192Ctr)),
+            ("aes-256-ctr", Method::Stream(StreamMethod::Aes256Ctr)),
+            ("aes-128-cfb", Method::Stream(StreamMethod::Aes128Cfb)),
+            ("AES-128-CFB", Method::Stream(StreamMethod::Aes128Cfb)),
+            ("aes-192-cfb", Method::Stream(StreamMethod::Aes192Cfb)),
+            ("aes-256-cfb", Method::Stream(StreamMethod::Aes256Cfb)),
+            ("rc4-md5", Method::Stream(StreamMethod::Rc4Md5)),
+            ("RC4-MD5", Method::Stream(StreamMethod::Rc4Md5)),
+            ("rc4", Method::Stream(StreamMethod::Rc4)),
+            ("RC4", Method::Stream(StreamMethod::Rc4)),
             ("chacha20-ietf", Method::Stream(StreamMethod::ChaCha20Ietf)),
+            ("CHACHA20-IETF", Method::Stream(StreamMethod::ChaCha20Ietf)),
+            ("chacha20", Method::Stream(StreamMethod::ChaCha20Legacy)),
+            ("CHACHA20", Method::Stream(StreamMethod::ChaCha20Legacy)),
+            ("xchacha20", Method::Stream(StreamMethod::XChaCha20Stream)),
+            ("XCHACHA20", Method::Stream(StreamMethod::XChaCha20Stream)),
             ("DUMMY", Method::Dummy),
             ("dummy", Method::Dummy),
         ] {
@@ -472,8 +604,15 @@ mod tests {
             ("aes-192-gcm", 24),
             ("aes-256-gcm", 32),
             ("chacha20-ietf-poly1305", 32),
+            ("xchacha20-ietf-poly1305", 32),
             ("aes-128-ctr", 16),
+            ("aes-192-cfb", 24),
+            ("aes-256-cfb", 32),
+            ("rc4-md5", 16),
+            ("rc4", 16),
             ("chacha20-ietf", 32),
+            ("chacha20", 32),
+            ("xchacha20", 32),
         ] {
             let c = Cipher::pick(name, "pw").expect("ok");
             assert_eq!(c.key_len(), len, "длина ключа {name}");
@@ -487,23 +626,47 @@ mod tests {
         assert_eq!(d.key_len(), 0);
     }
 
-    /// Отложенные семейства (вне текущего графа) — fail-closed
-    /// (строже mihomo; D-36 задокументировано в модуль-доке).
+    /// Размеры соли/IV/ключа T1 (паритет salt_size формулы
+    /// max(KeySize, 16)).
+    #[test]
+    fn salt_sizes_t1() {
+        assert_eq!(AeadMethod::Aes128Gcm.salt_size(), 16);
+        assert_eq!(AeadMethod::Aes192Gcm.salt_size(), 24);
+        assert_eq!(AeadMethod::Aes256Gcm.salt_size(), 32);
+        assert_eq!(AeadMethod::ChaCha20Poly1305.salt_size(), 32);
+        assert_eq!(AeadMethod::XChaCha20Poly1305.salt_size(), 32);
+    }
+
+    /// Отложенные семейства T3 (решение владельца :5519-5522 —
+    /// задокументированное расхождение) — fail-closed (строже
+    /// mihomo; D-36 зафиксировано в модуль-доке).
     #[test]
     fn deferred_families_fail_closed() {
         for name in [
+            // CCM ×3.
             "aes-128-ccm",
+            "AEAD_AES_128_CCM",
+            "aes-192-ccm",
             "AEAD_AES_256_CCM",
-            "xchacha20-ietf-poly1305",
-            "AEAD_XCHACHA20_POLY1305",
+            // CHACHA8/XCHACHA8.
             "chacha8-ietf-poly1305",
+            "AEAD_CHACHA8_POLY1305",
             "xchacha8-ietf-poly1305",
-            "rc4-md5",
-            "aes-128-cfb",
-            "AES-256-CFB",
-            "chacha20",
-            "xchacha20",
-            "rc4",
+            "AEAD_XCHACHA8_POLY1305",
+            // Прочие экзоты.
+            "rabbit128-poly1305",
+            "aes-128-gcm-siv",
+            "aes-256-gcm-siv",
+            "aegis-128l",
+            "aegis-256",
+            "aez-384",
+            "deoxys-ii-256-128",
+            "lea-128-gcm",
+            "lea-192-gcm",
+            "lea-256-gcm",
+            "ascon128",
+            "ascon128a",
+            // Неизвестное/пустое.
             "unknown-cipher",
             "",
         ] {
