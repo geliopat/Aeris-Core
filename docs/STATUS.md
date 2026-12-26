@@ -3986,4 +3986,36 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
     (старт → конфигурация → WFP → петля → watchdog/health → слив в
     обратном порядке) + живые Wintun/WFP-гейты + реальный трафик;
     финальный отчёт.
+- **d4c.3a (рантайм-композиция,дев-хост) — закрыт 26.12:**
+  - **FACT D7-5 (шейв):** `wfp_runtime` строго cfg(windows) → нейтральный
+    seam-трейт `WfpSessionOps` вынесен в новый модуль `wfp_session`
+    (aeris-tun; грамматика `Result<(), String>` — параллельно
+    `InterfaceOps`); реальный драйвер `WfpRuntimeSession` — в
+    `wfp_runtime`: конечный автомат (двойной apply → ошибка; пустой
+    teardown → Ok, идемпотентно; сбой → drop движка = документированный
+    recovery). Новых граф-узлов нет.
+  - **aeris-core `tun_session`:** `compose_session` — фазы (а)
+    конфигурация интерфейса (retry-грамматика d4c.1, инъекция
+    scheduler) → (б) WFP-применение (пара ops+plan; рассогласование →
+    fail-closed ДО всего; off-режим → Skipped) → (в) петля d4a
+    (замыкание вызывающей стороны — `run()` не менялся) → (г) слив:
+    WFP teardown → реверс маршрутов/адресов. `DrainGuard` — panic-safe
+    слив (killswitch не утекает после мёртвой сессии, AGENTS.md §2;
+    прецедент Transaction-guard). `SessionReport`/`PhaseOutcome` —
+    типизированная диагностика фаз; сбой шага слива пишется, слив
+    продолжается.
+  - **Тесты:** aeris-core 105 (+7: порядок фаз полного цикла; off-
+    режим; рассогласованная пара; фаза (а) — исчерпание retry (15);
+    фаза (б) — откат без петли; сбой слива — записан и продолжен;
+    паника петли — guard слил); aeris-tun 274 (+1: идемпотентный
+    пустой teardown без FFI).
+  - **Гейты:** fmt/clippy `-D warnings`/check --workspace/test
+    --locked — зелёно; cargo deny ok; check_docs 0; tools unittest
+    14 OK; llvm-cov `tun_session.rs` regions 356/379 (93.93%), lines
+    381/406 (93.84%), functions 28/33 (остаток — защитные ветви и
+    путь паники; ELEVATED-пути драйверов — d4c.3c).
+  - **Следующий шаг:** d4c.3b — health/watchdog минимальная форма
+    (аддитивное поле RuntimeConfig, по умолчанию ВЫКЛ); затем d4c.3c
+    (ELEVATED) — живые Wintun/WFP-гейты полной композиции + реальный
+    трафик; финальный отчёт.
 

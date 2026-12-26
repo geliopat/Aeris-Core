@@ -36,6 +36,7 @@ use aeris_wfp::{Engine, Guid, WfpError};
 
 use crate::killswitch::WfpPlan;
 use crate::wfp_bridge::{plan_specs, sublayer_spec};
+use crate::wfp_session::WfpSessionOps;
 
 /// Resolve the interface index of the started adapter by its device
 /// name (the host probe, contract decision 4). The enumeration shape
@@ -167,6 +168,69 @@ pub fn apply_wfp_plan(engine: &Engine, plan: &WfpPlan) -> Result<WfpApplication,
     })
 }
 
+/// The real [`WfpSessionOps`] driver (C.7d4c.3a): owns the engine
+/// session and the recorded application between apply and teardown —
+/// the composition seam of the upper layer (`tun_session`), faithful
+/// to the lifecycle discipline of this module.
+///
+/// State machine (fail-closed):
+/// - `apply` on a live session → deterministic error (a double apply
+///   would leak the first plan's objects);
+/// - `teardown` with nothing recorded → `Ok` (idempotent — the
+///   `close()` precedent of `WintunTunDevice`);
+/// - a failed `teardown` leaves the engine to drop: the dynamic
+///   session's reclaim is the documented recovery path (the
+///   [`WfpApplication::teardown`] doc).
+pub struct WfpRuntimeSession {
+    /// The WFP session display name (the caller — the CLI/service
+    /// wiring — supplies it; the composition does not know it).
+    display_name: String,
+    /// The live engine session (present between apply and teardown).
+    engine: Option<Engine>,
+    /// The recorded application (the teardown keys ride it).
+    app: Option<WfpApplication>,
+}
+
+impl WfpRuntimeSession {
+    /// The empty session: nothing applied, nothing to tear down.
+    pub fn new(display_name: &str) -> Self {
+        Self {
+            display_name: display_name.to_string(),
+            engine: None,
+            app: None,
+        }
+    }
+}
+
+impl WfpSessionOps for WfpRuntimeSession {
+    fn apply_wfp(&mut self, plan: &WfpPlan) -> Result<(), String> {
+        if self.engine.is_some() {
+            return Err("the wfp session is already applied".to_string());
+        }
+        // The session model rides the plan (contract decision 4:
+        // persistent = plan.persistent); the transaction discipline of
+        // apply_wfp_plan aborts on any failure before the commit — the
+        // engine drops with the session unheld.
+        let engine = open_wfp_engine(&self.display_name, plan).map_err(|e| e.to_string())?;
+        let app = apply_wfp_plan(&engine, plan).map_err(|e| e.to_string())?;
+        self.engine = Some(engine);
+        self.app = Some(app);
+        Ok(())
+    }
+
+    fn teardown_wfp(&mut self) -> Result<(), String> {
+        // Idempotent: nothing recorded → nothing to tear down. The
+        // recorded application consumes the engine (filters →
+        // sublayer — the module's teardown discipline); a failure
+        // leaves both to drop (the documented recovery path above).
+        let (Some(engine), Some(app)) = (self.engine.take(), self.app.take()) else {
+            return Ok(());
+        };
+        app.teardown(&engine).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +309,23 @@ mod tests {
         assert_eq!(
             empty.teardown_sequence(),
             vec![TeardownStep::Sublayer(sublayer)]
+        );
+    }
+
+    /// The composition driver's empty-state discipline: teardown with
+    /// nothing recorded is `Ok` and touches no driver (idempotent —
+    /// the `close()` precedent; testable without elevation).
+    #[test]
+    fn session_teardown_without_apply_is_idempotent() {
+        let mut session = WfpRuntimeSession::new("aeris-session-test");
+        assert!(
+            session.teardown_wfp().is_ok(),
+            "teardown on the empty session succeeds"
+        );
+        // Twice — still clean (idempotent, not a double-free shape).
+        assert!(
+            session.teardown_wfp().is_ok(),
+            "the repeated teardown stays clean"
         );
     }
 }

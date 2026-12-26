@@ -120,6 +120,7 @@ mod udp_reply;
 mod wfp_bridge;
 #[cfg(windows)]
 mod wfp_runtime;
+mod wfp_session;
 
 pub use config::{
     IpCidr, Ipv4Cidr, Ipv6Cidr, RawTunConfig, TunBuildOptions, TunConfig, TunWiring, UnsignedRange,
@@ -174,7 +175,10 @@ pub use udp_reply::build_udp_reply_frame;
 #[cfg(windows)]
 pub use wfp_bridge::{filter_spec, plan_specs, sublayer_spec};
 #[cfg(windows)]
+pub use wfp_runtime::WfpRuntimeSession;
+#[cfg(windows)]
 pub use wfp_runtime::{
     TeardownStep, WfpApplication, apply_wfp_plan, open_wfp_engine, resolve_app_id, resolve_app_ids,
     resolve_tun_if_index,
 };
+pub use wfp_session::WfpSessionOps;

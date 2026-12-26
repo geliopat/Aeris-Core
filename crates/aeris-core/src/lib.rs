@@ -29,5 +29,6 @@ pub mod tun_bridge;
 pub mod tun_command;
 pub mod tun_pipeline;
 pub mod tun_runtime;
+pub mod tun_session;
 pub mod tun_wg;
 pub mod tun_wg_command;
