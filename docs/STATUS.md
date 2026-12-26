@@ -3790,3 +3790,80 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Следующий шаг:** A8.5 (паритет amneziawg-tools) → A8.6 → d4c
   (сигнал владельца) → финальный отчёт.
 
+## 26.12 2026 — A8.5: конфиг-совместимость mihomo-декода + приём v1.5 (J1–J3/Itime)
+
+- **Скоуп (оркл-анализ):** продуктовый уровень amneziawg-tools/amnezia-client —
+  НЕ работа P1 (правка формулировки матрицы PARITY — часть A8.6); реальная
+  работа этапа 6 ROADMAP = совместимость декода `common/structure` mihomo
+  (`WeaklyTypedInput`, EqualFold, `_`→`-`) + приём AWG v1.5 (j1-j3/itime).
+- **Реализация:**
+  - `aeris-wireguard`: `AmneziaWGParams` += `controlled_chains` (J1-J3,
+    та же тег-грамматика, что I1-I5 — прецедент `ParseTagJunkGenerator`
+    device_v1 `uapi.go`:403-429) + `itime: Option<u64>`; conf-парсер
+    принимает `J1/J2/J3/Itime` (секунды; отрицательные — отказ);
+    `Default` = дефолты эталона (пусто/None → wire байт-в-байт как до A8.5).
+  - `obf.rs`: вынесен `generate_chain` (общая грамматика семейств),
+    `controlled_chain_packets` (эталон `GenerateControlledJunk`),
+    `wire_message` (общая конструкция wire), `obfuscate_initiation_batch`
+    (порядок батча эталона send.go:130-150: выбранное семейство цепочек →
+    Jc-junk → initiation); one-shot путь `obfuscate_out_with_window`
+    сохраняет семантику первого initiation.
+  - `aeris-connect/wireguard/mod.rs` (`from_proxy_json`): вложенный блок
+    `amnezia-wg-option` + матрица версий (version 3 → v3-набор; иное/
+    отсутствует → legacy-набор; плоская форма → совмещённая приёмка —
+    задокументированная дивергенция, доказанный прод-путь); дубль ключа
+    в обеих формах — отказ; неизвестные ключи блока — отказ
+    (fail-closed строже mihomo); `content-padding-addition` — отказ
+    семантики всегда (дивергенция 3 сессии); `peers[]`: len==1 →
+    нормализация (поля пира — источник; `allowed-ips` ОБЯЗАТЕЛЕН —
+    эталон wireguard.go:424-426), len≥2 → типизированный отказ
+    (однопировая сессия; мультипир = композиция этапа 9/11); алиас
+    `pre-shared-key`/`preshared-key` (расхождение — отказ); `reserved`
+    последовательность (ровно 3 байта 0..=255, weak-typed элементы);
+    weak-typing (`json_u16`/`json_u64`/`json_i64` — число или
+    числовая строка); продуктовые поля mihomo (ip/ipv6/workers/mtu/udp/
+    ip-stack/remote-dns-resolve/dns/refresh-server-ip-interval) —
+    инертная приёмка (эквиваленты = TUN-рантайм/RIPS, этап 9).
+  - `session.rs`: машина состояний выбора junk (`special_junk_fired`/
+    `next_special_junk` — эталон `SpecialHandshakeHandler`,
+    `special_handshake_handler.go`:43-71: первый initiation всегда,
+    далее только при `now > nextItime`; подавление → controlled-цепочки;
+    `draw_special_junk()` — ПОСЛЕ throttle и после формата initiation);
+    дивергенция 10: состояние per-session (эталон — device-global;
+    однопировая сессия = идентичное наблюдаемое поведение), интервал —
+    по сессионным часам.
+  - `aeris-config/protocol.rs`: шейп-гейт wireguard-ветки — все новые
+    формы (вложенный блок с фиксированным набором ключей, peers[],
+    reserved-последовательность, j1-j3/itime, продуктовые поля;
+    хелперы weak-int/weak-bool).
+- **Тесты:** `aeris-wireguard` 49/49 (+5: v1.5-ключи конф-парсера,
+  грамматика J-цепочек, выбор батча special/controlled, дефолт-формы);
+  `aeris-connect` 228/228 (+13: матрица версий legacy/v3/combined,
+  дубли/неизвестные/padding-гейты, peers-нормализация и отказы,
+  PSK-алиас, reserved-последовательность, продуктовые поля,
+  машина состояний сессии — 4 теста с реальным wire-батчем на
+  loopback-пировом сокете); `aeris-config` 32/32 (+5 шейп-гейт).
+- **Гейты:** `fmt --check` / `clippy -D warnings` / `check
+  --workspace --all-targets --locked` / `test --workspace --locked` /
+  релиз-сборка `x86_64-pc-windows-msvc` / `check_docs.py` — зелёные.
+  Live-регрессия: `tun_wg_command_live_gates` PASS (стенд-конфиг →
+  Wintun MTU 1420 → 94 итерации, 10 TX-кадров, graceful, exit 0);
+  `tun_wg_live_gates` 2/2 (мост + oversize-граница на реальном
+  устройстве); `awg_stand_interop` PASS — хендшейк + РЕАЛЬНЫЙ трафик
+  через туннель стенда (TCP SYN-ACK www.youtube.com). CI `b636781`
+  (A8.4): Core CI 51951569271 + dependency policy 51951569268 —
+  success (зафиксировано по фоновому уведомлению).
+- **Не проверено (D-36):** живой прогон новых wire-кейсов (J1-J3/Itime)
+  на стенде невозможен — пробный конфиг стенда без этих ключей;
+  семантика выбора покрыта юнитами + оракл-векторами (исходники
+  device_v1 @ `0c1c6f40ecd7`: `special_handshake_handler.go`,
+  `send.go`, `tag_junk_packet_generators.go`, `uapi.go`).
+- **Фоллоу-апы (вне A8.5):** key-case-эквивалентность mihomo-декода
+  (EqualFold + `_`→`-`) — тема всего конфиг-слоя (общие шейп-проверки
+  `lib.rs` строгие-регистр), требует решения владельца; мультипир —
+  этап 9/11; продуктовые поля → композиция этапа 9.
+- **Следующий шаг:** A8.6 (доки/гейты/прод-реинтероп + пин-фикт PARITY
+  `ea49d58`→`1015ffbe` + правка формулировки матрицы: продуктовый
+  уровень amneziawg-tools/amnezia-client = вне P1) → d4c (сигнал
+  владельца) → финальный отчёт.
+

@@ -345,14 +345,85 @@ pub(super) fn check_proxy(p: &Map<String, Value>, kind: &str) -> Result<(), Erro
                 _ => return Err(shape(&format!("proxies[].{field}"))),
             }
         }
-        for field in ["preshared-key", "reserved"] {
-            if p.get(field).is_some_and(|v| !v.is_null() && !v.is_string()) {
-                return Err(shape(&format!("proxies[].{field}")));
-            }
-        }
+        optional_string_at(p, "preshared-key", "proxies[]")?;
         match p.get("allowed-ips") {
             None | Some(Value::Null) | Some(Value::String(_)) | Some(Value::Array(_)) => {}
             Some(_) => return Err(shape("proxies[].allowed-ips")),
+        }
+
+        // ===== A8.5: mihomo-decode compatibility (ROADMAP stage 6) =====
+        // Shapes follow the reference structs (@ af0c8cd6:
+        // `WireGuardOption`, `WireGuardPeerOption`, `AmneziaWGOption`,
+        // `IPStackOption`) and the `common/structure` weak typing; the
+        // connect layer (`aeris-connect` `from_proxy_json`) is the
+        // semantic authority — this gate rejects wrong shapes early
+        // (fail-closed, the house schema pattern). Diagnostics carry
+        // field paths only, never supplied values.
+        //
+        // `pre-shared-key` — the mihomo PSK spelling (the alias pair is
+        // resolved, and conflicts refused, by the connect layer).
+        optional_string_at(p, "pre-shared-key", "proxies[]")?;
+        // `peers[]` alternative shape: a sequence of mappings. NOTE: the
+        // COMMON gate still requires the top-level server/port for every
+        // proxy (lib.rs); the connect layer resolves the peer-level
+        // values from the single entry when the sequence carries one.
+        if let Some(value) = p.get("peers").filter(|v| !v.is_null()) {
+            for entry in sequence(value, "proxies[].peers[]")? {
+                check_wireguard_peer_entry(entry)?;
+            }
+        }
+        // `reserved`: the string forms OR exactly three weak-typed byte
+        // items (mihomo `[]uint8`; the reference validates the length at
+        // wireguard.go:370-376, the byte range at the connect layer).
+        if let Some(value) = p.get("reserved").filter(|v| !v.is_null()) {
+            check_wireguard_reserved(value, "proxies[].reserved")?;
+        }
+        // AWG v1.5 flat keys (ROADMAP stage 6): controlled chains are
+        // tag-grammar strings; itime is a weak-typed integer.
+        for field in ["j1", "j2", "j3"] {
+            optional_string_at(p, field, "proxies[]")?;
+        }
+        optional_weak_int_at(p, "itime", "proxies[]")?;
+        // The nested `amnezia-wg-option` block (mihomo shape).
+        if let Some(value) = p.get("amnezia-wg-option").filter(|v| !v.is_null()) {
+            check_amnezia_wg_option(value)?;
+        }
+        // Mihomo product fields — INERT at the connect layer (they tune
+        // the mihomo userspace stack; the Aeris equivalents are the TUN
+        // runtime / RIPS — the stage-9 composition reads them from the
+        // config document). Shape gate per the Go types @ af0c8cd6.
+        optional_string_at(p, "ip", "proxies[]")?;
+        optional_string_at(p, "ipv6", "proxies[]")?;
+        optional_weak_int_at(p, "workers", "proxies[]")?;
+        optional_weak_int_at(p, "mtu", "proxies[]")?;
+        optional_weak_int_at(p, "refresh-server-ip-interval", "proxies[]")?;
+        // Weak-typed booleans: the reference admits booleans and
+        // integers (non-zero = true); strings are NOT converted.
+        for field in ["udp", "remote-dns-resolve"] {
+            match p.get(field) {
+                None | Some(Value::Null) | Some(Value::Bool(_)) | Some(Value::Number(_)) => {}
+                Some(_) => return Err(shape(&format!("proxies[].{field}"))),
+            }
+        }
+        // `dns` — the reference `[]string` (no scalar conversion).
+        if let Some(value) = p.get("dns").filter(|v| !v.is_null()) {
+            for entry in sequence(value, "proxies[].dns")? {
+                if !entry.is_string() {
+                    return Err(shape("proxies[].dns[]"));
+                }
+            }
+        }
+        // `ip-stack` — the reference `IPStackOption` struct: a mapping
+        // with the two optional string fields (no scalar conversion).
+        if let Some(value) = p.get("ip-stack").filter(|v| !v.is_null()) {
+            let stack = mapping(value, "proxies[].ip-stack")?;
+            for key in stack.keys() {
+                if key != "mode" && key != "congestion-controller" {
+                    return Err(shape("proxies[].ip-stack"));
+                }
+            }
+            optional_string_at(stack, "mode", "proxies[].ip-stack")?;
+            optional_string_at(stack, "congestion-controller", "proxies[].ip-stack")?;
         }
     }
 
@@ -825,6 +896,196 @@ fn optional_uint32_at(map: &Map<String, Value>, field: &str, prefix: &str) -> Re
     }
 }
 
+/// A8.5: weak-typed integer shape — the reference `common/structure`
+/// `WeaklyTypedInput` for Go int fields admits a number or a NUMERIC
+/// STRING (quoted scalar). Decimal only: the connect layer (the
+/// semantic authority) parses decimal strings; the Go base-0 literal
+/// forms (`0x…`) fail there too, so the gate mirrors that boundary.
+/// Range/parsability validation lives in the connect layer.
+fn optional_weak_int_at(map: &Map<String, Value>, field: &str, prefix: &str) -> Result<(), Error> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(()),
+        // Integrality only (the house precedent of `optional_int_at`:
+        // YAML floats fail); range/parsability is the connect layer's.
+        // The i64/u64 union covers the full integer span (the fields
+        // below are i64/u32/u64 at the connect layer).
+        Some(Value::Number(n)) if n.as_i64().is_some() || n.as_u64().is_some() => Ok(()),
+        Some(Value::String(s)) if !s.trim().is_empty() && s.trim().parse::<i64>().is_ok() => Ok(()),
+        Some(_) => Err(shape(&format!("{prefix}.{field}"))),
+    }
+}
+
+/// A8.5: one `peers[]` entry — the reference `WireGuardPeerOption`
+/// fixed key set (@ af0c8cd6:96-103) plus the wg-quick-lineage
+/// `preshared-key` alias the connect layer resolves. Fail-closed on
+/// unknown keys (the house schema pattern). The presence/emptiness of
+/// allowed-ips is a SEMANTIC decision (the reference requires a
+/// non-empty list per peer entry, wireguard.go:424-426) — enforced by
+/// the connect layer, not here.
+fn check_wireguard_peer_entry(value: &Value) -> Result<(), Error> {
+    const PATH: &str = "proxies[].peers[]";
+    let map = mapping(value, PATH)?;
+    for key in map.keys() {
+        if !matches!(
+            key.as_str(),
+            "public-key"
+                | "server"
+                | "port"
+                | "pre-shared-key"
+                | "preshared-key"
+                | "reserved"
+                | "allowed-ips"
+        ) {
+            return Err(shape(PATH));
+        }
+    }
+    for field in ["public-key", "server", "pre-shared-key", "preshared-key"] {
+        optional_string_at(map, field, PATH)?;
+    }
+    optional_weak_int_at(map, "port", PATH)?;
+    if let Some(value) = map.get("reserved").filter(|v| !v.is_null()) {
+        check_wireguard_reserved(value, PATH)?;
+    }
+    // The wg-quick-lineage string form is a documented connect-layer
+    // superset (the reference carries a list only).
+    match map.get("allowed-ips") {
+        None | Some(Value::Null) | Some(Value::String(_)) | Some(Value::Array(_)) => {}
+        Some(_) => return Err(shape(&format!("{PATH}.allowed-ips"))),
+    }
+    Ok(())
+}
+
+/// A8.5: the `reserved` shapes — the string forms (the wg-quick triple /
+/// base64 lineage, validated by the connect layer) OR exactly three
+/// weak-typed byte items (mihomo `[]uint8`): numbers or numeric strings
+/// in 0..=255 (the reference length validation, wireguard.go:370-376).
+fn check_wireguard_reserved(value: &Value, path: &str) -> Result<(), Error> {
+    if value.is_string() {
+        return Ok(());
+    }
+    let items = sequence(value, path)?;
+    if items.len() != 3 {
+        return Err(shape(path));
+    }
+    for item in items {
+        let n = match item {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        };
+        match n {
+            Some(n) if n <= 255 => {}
+            _ => return Err(shape(path)),
+        }
+    }
+    Ok(())
+}
+
+/// The nested `amnezia-wg-option` fixed key set — mirrors the connect
+/// layer's `AWG_OPTION_KEYS` plus the `version` selector. Deliberately
+/// duplicated: the crates are decoupled (the config gate never depends
+/// on the connect crate); a divergence fails closed at the earlier gate.
+const AWG_OPTION_GATE_KEYS: &[&str] = &[
+    "version",
+    "jc",
+    "jmin",
+    "jmax",
+    "s1",
+    "s2",
+    "s3",
+    "s4",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "header-protection-key",
+    "content-padding-addition",
+    "i1",
+    "i2",
+    "i3",
+    "i4",
+    "i5",
+    "j1",
+    "j2",
+    "j3",
+    "itime",
+    "random-trailers",
+    "disable-cookies",
+    "rekey-after-time",
+    "rekey-timeout",
+    "reject-after-time",
+    "keepalive-timeout",
+    "max-handshake-attempts",
+];
+
+/// A8.5: the nested `amnezia-wg-option` block (mihomo shape — the
+/// reference `AmneziaWGOption` struct @ af0c8cd6:105-144). Fixed key
+/// set; the value shapes mirror the reference weak typing AND the
+/// connect-layer acceptance (the semantic authority validates ranges
+/// and grammars):
+/// - int fields (`version`, `jc`-`jmax`, `s1`-`s4`, `itime`): number or
+///   numeric string;
+/// - H fields: number or string (the connect layer validates the
+///   `UintRange` grammar);
+/// - chain specs (`i1`-`i5`, `j1`-`j3`), HPK, content-padding-addition
+///   and the timing ranges: strings;
+/// - bool flags: booleans, integers, or the wg-quick-lineage `on`/`off`
+///   strings (the connect layer validates the string content).
+///
+/// The version-axis key-set gating (v3 vs legacy vs the flat-combined
+/// mode) and the `content-padding-addition` refusal are SEMANTIC
+/// decisions — they live in the connect layer, not here.
+fn check_amnezia_wg_option(value: &Value) -> Result<(), Error> {
+    const PATH: &str = "proxies[].amnezia-wg-option";
+    let map = mapping(value, PATH)?;
+    for key in map.keys() {
+        if !AWG_OPTION_GATE_KEYS.contains(&key.as_str()) {
+            return Err(shape(PATH));
+        }
+    }
+    for field in [
+        "version", "jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "itime",
+    ] {
+        optional_weak_int_at(map, field, PATH)?;
+    }
+    for field in ["h1", "h2", "h3", "h4"] {
+        match map.get(field) {
+            None | Some(Value::Null) | Some(Value::Number(_)) | Some(Value::String(_)) => {}
+            Some(_) => return Err(shape(&format!("{PATH}.{field}"))),
+        }
+    }
+    for field in [
+        "header-protection-key",
+        "content-padding-addition",
+        "i1",
+        "i2",
+        "i3",
+        "i4",
+        "i5",
+        "j1",
+        "j2",
+        "j3",
+        "rekey-after-time",
+        "rekey-timeout",
+        "reject-after-time",
+        "keepalive-timeout",
+        "max-handshake-attempts",
+    ] {
+        optional_string_at(map, field, PATH)?;
+    }
+    for field in ["random-trailers", "disable-cookies"] {
+        match map.get(field) {
+            None
+            | Some(Value::Null)
+            | Some(Value::Bool(_))
+            | Some(Value::Number(_))
+            | Some(Value::String(_)) => {}
+            Some(_) => return Err(shape(&format!("{PATH}.{field}"))),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -889,6 +1150,204 @@ mod tests {
         assert!(check(&bad_ips, "wireguard").is_err());
         // WireGuard fields do not leak into other protocol checks.
         assert!(check(&with(&base("ss"), "private-key", json!("x")), "ss").is_ok());
+    }
+
+    /// A full mihomo-shaped wireguard entry: the nested option block,
+    /// the peers[] alternative, the v1.5 flat keys and the product
+    /// fields must all pass the shape gate.
+    #[test]
+    fn wireguard_a85_shapes_accepted() {
+        let wg = json!({
+            "name": "wg",
+            "type": "wireguard",
+            "server": "fl.example",
+            "port": 35884,
+            "private-key": "gNzV4mUxLrJd0kXw9uFqMnZ1yH4tC6eB8sV2pQ0Rk3M=",
+            "public-key": "Q1xR2zN8vL5mK0jH3fD7aP9sG6tY4bW1cE0nI2uO5xQ=",
+            "pre-shared-key": "9RavwGz1JqQ0jZ5nZl0J1A==",
+            "reserved": [1, 2, 3],
+            "allowed-ips": ["0.0.0.0/0"],
+            "amnezia-wg-option": {
+                "version": 1,
+                "jc": 5, "jmin": 10, "jmax": 50,
+                "s1": 12, "s4": 12,
+                "h1": 1, "h4": "2-4",
+                "i1": "<r 2><b 0xdeadbeef>",
+                "j1": "<rc 4>",
+                "itime": "9",
+                "random-trailers": "on",
+                "disable-cookies": 0,
+                "rekey-after-time": "100-120",
+            },
+            "j1": "<b 0xfeedface>",
+            "itime": 9,
+            "ip": "10.0.0.2",
+            "ipv6": "fd00::2",
+            "workers": 2,
+            "mtu": 1408,
+            "udp": true,
+            "remote-dns-resolve": 0,
+            "dns": ["9.9.9.9"],
+            "refresh-server-ip-interval": 1800,
+            "ip-stack": { "mode": "auto", "congestion-controller": "bbr" },
+        });
+        assert!(check(&wg, "wireguard").is_ok());
+        // The weak-typed int forms and the weak-typed bool forms.
+        let weak = json!({
+            "name": "wg", "type": "wireguard",
+            "server": "fl.example", "port": 35884,
+            "private-key": "k=", "public-key": "k=",
+            "workers": "2", "mtu": "1408", "udp": 1,
+        });
+        assert!(check(&weak, "wireguard").is_ok());
+    }
+
+    #[test]
+    fn wireguard_a85_peers_shape_gated() {
+        let wg = json!({
+            "name": "wg", "type": "wireguard",
+            "server": "fl.example", "port": 35884,
+            "private-key": "k=", "public-key": "k=",
+        });
+        // A well-formed peers[] sequence passes.
+        let ok = with(
+            &wg,
+            "peers",
+            json!([
+                {
+                    "public-key": "peer.example",
+                    "server": "1.2.3.4",
+                    "port": "51820",
+                    "pre-shared-key": "psk",
+                    "reserved": [1, 2, 3],
+                    "allowed-ips": "0.0.0.0/0",
+                }
+            ]),
+        );
+        assert!(check(&ok, "wireguard").is_ok());
+        // Non-sequence peers / non-mapping entries / unknown entry keys
+        // fail closed.
+        for bad in [
+            json!(42),
+            json!({"server": "1.2.3.4"}),
+            json!(["1.2.3.4"]),
+            json!([{ "server": "1.2.3.4", "foo": 1 }]),
+            json!([{ "port": true }]),
+            json!([{ "reserved": [1, 2] }]),
+        ] {
+            let obj = with(&wg, "peers", bad.clone());
+            assert!(
+                check(&obj, "wireguard").is_err(),
+                "malformed peers must fail closed: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn wireguard_a85_reserved_shapes() {
+        let wg = json!({
+            "name": "wg", "type": "wireguard",
+            "server": "fl.example", "port": 35884,
+            "private-key": "k=", "public-key": "k=",
+        });
+        // The string forms pass; three weak-typed byte items pass.
+        for reserved in [
+            json!("1,2,3"),
+            json!("AAECAw=="),
+            json!([1, 2, 3]),
+            json!(["1", "2", 3]),
+        ] {
+            let obj = with(&wg, "reserved", reserved.clone());
+            assert!(
+                check(&obj, "wireguard").is_ok(),
+                "reserved shape must pass: {reserved}"
+            );
+        }
+        // Wrong length / out-of-range byte / non-numeric item fail.
+        for bad in [
+            json!([1, 2]),
+            json!([1, 2, 3, 4]),
+            json!([1, 2, 256]),
+            json!([-1, 2, 3]),
+            json!(["x", 2, 3]),
+            json!(42),
+        ] {
+            let obj = with(&wg, "reserved", bad.clone());
+            assert!(
+                check(&obj, "wireguard").is_err(),
+                "malformed reserved must fail closed: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn wireguard_a85_nested_option_block_gated() {
+        let wg = json!({
+            "name": "wg", "type": "wireguard",
+            "server": "fl.example", "port": 35884,
+            "private-key": "k=", "public-key": "k=",
+        });
+        // Non-mapping block / unknown key / malformed value fail.
+        for bad_block in [
+            json!("jc=5"),
+            json!([1, 2]),
+            json!({ "foo": 1 }),
+            json!({ "jc": true }),
+            json!({ "h1": [1] }),
+            json!({ "i1": 5 }),
+            json!({ "itime": "x" }),
+            json!({ "version": 1.5 }),
+        ] {
+            let obj = with(&wg, "amnezia-wg-option", bad_block.clone());
+            assert!(
+                check(&obj, "wireguard").is_err(),
+                "malformed block must fail closed: {bad_block}"
+            );
+        }
+        // The v3-only keys and the timing ranges are shape strings.
+        let ok = with(
+            &wg,
+            "amnezia-wg-option",
+            json!({
+                "version": 3,
+                "header-protection-key": "lZ7BufdcnB2986TB8nkyiWIjjzNdEv3/8WGlvABHuQ0=",
+                "content-padding-addition": "0-4",
+                "random-trailers": true,
+                "rekey-after-time": "100-120",
+                "max-handshake-attempts": "15-20",
+            }),
+        );
+        assert!(check(&ok, "wireguard").is_ok());
+    }
+
+    #[test]
+    fn wireguard_a85_product_fields_gated() {
+        let wg = json!({
+            "name": "wg", "type": "wireguard",
+            "server": "fl.example", "port": 35884,
+            "private-key": "k=", "public-key": "k=",
+        });
+        // Weak-typed bools refuse strings; dns refuses non-string items;
+        // ip-stack refuses scalars and unknown keys.
+        for (field, bad) in [
+            ("udp", json!("on")),
+            ("remote-dns-resolve", json!("yes")),
+            ("workers", json!(true)),
+            ("mtu", json!("abc")),
+            ("dns", json!("9.9.9.9")),
+            ("dns", json!([1])),
+            ("ip-stack", json!("auto")),
+            ("ip-stack", json!({ "mode": 1 })),
+            ("ip-stack", json!({ "foo": "auto" })),
+            ("ip", json!(42)),
+            ("refresh-server-ip-interval", json!([1])),
+        ] {
+            let obj = with(&wg, field, bad.clone());
+            assert!(
+                check(&obj, "wireguard").is_err(),
+                "malformed {field} must fail closed: {bad}"
+            );
+        }
     }
 
     #[test]

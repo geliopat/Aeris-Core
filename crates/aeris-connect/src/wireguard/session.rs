@@ -62,6 +62,14 @@
 //!    `SendHandshakeResponse`) — the reference client device shares
 //!    that code path, but the Aeris connect layer is initiator-only;
 //!    inbound initiations/cookie replies are dropped.
+//! 10. **v1.5 junk-selection state placement** (A8.5): the reference
+//!     `SpecialHandshakeHandler` lives on the device (shared across
+//!     peers); the Aeris session is single-peer, so the state
+//!     (`isFirstDone`/`nextItime` equivalents) lives on the session —
+//!     identical observable behaviour for the single-peer shape. The
+//!     interval is measured against the session clock (the injectable
+//!     timer base used by every other deadline here), not a raw
+//!     `time.Now()` read.
 //!
 //! Key material stays secret: it lives inside `Tunn`/`Obfuscator` and
 //! is never logged or surfaced (field paths only).
@@ -206,6 +214,15 @@ pub struct WireGuardSession {
     /// Last initiation send time — the `rekeyMinTimeout` throttle
     /// (send.go:112-127).
     last_sent_handshake: Option<Instant>,
+    /// A8.5 (v1.5 junk selection): whether the special chains (I1-I5)
+    /// fired at least once (reference `isFirstDone`,
+    /// `special_handshake_handler.go`:49-53) and when they may fire
+    /// next (reference `nextItime = now + ITimeout`, line 56). The
+    /// reference keeps the handler state on the DEVICE (shared across
+    /// peers); the single-peer session shape makes the per-session
+    /// state equivalent (divergence 10).
+    special_junk_fired: bool,
+    next_special_junk: Option<Instant>,
     /// Whether a boringtun session exists (response RX → true;
     /// `zero_and_flush` → false). Mirrors `keypair.Current() != nil`.
     established: bool,
@@ -283,6 +300,8 @@ impl WireGuardSession {
             udp_window: DEFAULT_UDP_WINDOW,
             keypair_created: None,
             last_sent_handshake: None,
+            special_junk_fired: false,
+            next_special_junk: None,
             established: false,
             staged: VecDeque::new(),
             tx_buf: vec![0u8; TX_BUFFER_SIZE],
@@ -486,9 +505,14 @@ impl WireGuardSession {
             // silent-skip shape anyway.
             _ => return Ok(()),
         };
+        // A8.5 (v1.5 junk selection): the reference draws the chain
+        // decoys INSIDE the send, after the throttle and the initiation
+        // format (send.go:130-150); the selection state is the session's
+        // ([`Self::draw_special_junk`]).
+        let special_junk = self.draw_special_junk();
         let batch = self
             .obf
-            .obfuscate_out_with_window(&wire, self.udp_window)
+            .obfuscate_initiation_batch(&wire, self.udp_window, special_junk)
             .map_err(WireGuardConnectError::Wire)?;
         // Hooks BEFORE the wire goes out (send.go:164-165).
         self.timers_any_authenticated_packet_traversal();
@@ -497,6 +521,46 @@ impl WireGuardSession {
         // send.go:186.
         self.timers_handshake_initiated();
         Ok(())
+    }
+
+    /// A8.5 (v1.5): the junk selection for ONE initiation — reference
+    /// `SpecialHandshakeHandler.GenerateSpecialJunk`
+    /// (`special_handshake_handler.go`:43-63):
+    ///
+    /// - special chains (I1-I5) not defined → `false` WITHOUT touching
+    ///   the state (the reference early-returns nil, lines 44-46 —
+    ///   `IsDefined()` is `len(generators) > 0`,
+    ///   `tag_junk_packet_generators.go`:20-22);
+    /// - the first initiation always fires (reference `isFirstDone`,
+    ///   lines 49-53);
+    /// - later initiations fire only when `now > nextItime` (the
+    ///   reference `isTimeToSendSpecial` is a strict `After`, line 62);
+    /// - every fire arms `nextItime = now + ITimeout` (line 56);
+    ///   `ITimeout` unset/0 → `nextItime = now` → the NEXT initiation
+    ///   (a strictly later clock) fires again: special junk on every
+    ///   initiation — the reference default shape (`uapi.go`:442 only
+    ///   multiplies the parsed value by a second).
+    ///
+    /// `false` makes the caller draw the controlled chains (J1-J3)
+    /// instead (reference send.go:136-143 — `GenerateControlledJunk`
+    /// has NO throttle of its own). The interval is measured against
+    /// the session clock (divergence 10).
+    fn draw_special_junk(&mut self) -> bool {
+        if self.amnezia.chains.is_empty() {
+            return false;
+        }
+        if !self.special_junk_fired {
+            self.special_junk_fired = true;
+        } else if self
+            .next_special_junk
+            .is_some_and(|next| self.clock <= next)
+        {
+            // Suppressed by itime: the controlled junk rides instead.
+            return false;
+        }
+        let itime_secs = self.amnezia.itime.unwrap_or(0);
+        self.next_special_junk = Some(self.clock + Duration::from_secs(itime_secs));
+        true
     }
 
     /// Write every buffer of one outbound batch to the peer socket.
@@ -1677,5 +1741,155 @@ mod tests {
             !session.timers.send_keepalive.is_pending(),
             "keepalive RX must not arm sendKeepalive"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // A8.5: v1.5 junk selection (send.go:130-150 + the itime state
+    // machine of special_handshake_handler.go:43-71)
+    // ------------------------------------------------------------------
+
+    /// Params with distinguishable I/J chain literals + itime=10 (via
+    /// the conf parser — the v1.5 keys are accepted there).
+    fn junk_params() -> AmneziaWGParams {
+        let lines: Vec<String> = vec![
+            "I1 = <b 0xAAAAAAAA>".to_string(),
+            "J1 = <b 0xBBBBBBBB>".to_string(),
+            "Jc = 1".to_string(),
+            "Jmin = 8".to_string(),
+            "Jmax = 8".to_string(),
+            "Itime = 10".to_string(),
+        ];
+        aeris_wireguard::parse_amneziawg_params(&lines).expect("parse")
+    }
+
+    /// A session whose peer is a SEPARATE bound socket — the initiation
+    /// batches land there for inspection (loopback UDP delivery to a
+    /// bound socket is immediate).
+    fn local_session_with_peer(amnezia: AmneziaWGParams) -> (WireGuardSession, UdpSocket) {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let peer = UdpSocket::bind("127.0.0.1:0").expect("peer bind");
+        let peer_addr = peer.local_addr().expect("peer addr");
+        let session = WireGuardSession::with_socket(&spec(amnezia, None), socket, peer_addr)
+            .expect("session");
+        (session, peer)
+    }
+
+    /// Drain every datagram currently queued at the peer socket (the
+    /// generous read timeout only fires on an empty buffer).
+    fn drain(peer: &UdpSocket) -> Vec<Vec<u8>> {
+        peer.set_read_timeout(Some(Duration::from_millis(300)))
+            .expect("timeout");
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 2048];
+        while let Ok(n) = peer.recv(&mut buf) {
+            out.push(buf[..n].to_vec());
+        }
+        out
+    }
+
+    #[test]
+    fn initiation_junk_selection_itime_state_machine() {
+        let (mut s, peer) = local_session_with_peer(junk_params());
+        let t0 = s.clock;
+
+        // 1. First initiation: the special chains fire (reference
+        //    isFirstDone branch); batch = I1 decoy + Jc junk + wire.
+        s.send_handshake_initiation(false).expect("send");
+        let batch = drain(&peer);
+        assert_eq!(batch.len(), 3, "I1 + Jc junk + initiation");
+        assert_eq!(&batch[0][..4], &[0xaa, 0xaa, 0xaa, 0xaa], "I1 head");
+        assert_eq!(batch[1].len(), 8, "Jc junk size");
+        assert!(s.special_junk_fired);
+        assert_eq!(s.next_special_junk, Some(t0 + Duration::from_secs(10)));
+
+        // 2. Within itime (past the 5 s throttle): suppressed → the
+        //    controlled chains ride instead; the window is NOT
+        //    re-armed (the reference updates nextItime only on a fire,
+        //    special_handshake_handler.go:56).
+        s.clock = t0 + Duration::from_secs(6);
+        s.send_handshake_initiation(false).expect("send");
+        let batch = drain(&peer);
+        assert_eq!(batch.len(), 3, "J1 + Jc junk + initiation");
+        assert_eq!(&batch[0][..4], &[0xbb, 0xbb, 0xbb, 0xbb], "J1 head");
+        assert_eq!(s.next_special_junk, Some(t0 + Duration::from_secs(10)));
+
+        // 3. Past itime: the special chains fire again.
+        s.clock = t0 + Duration::from_secs(11);
+        s.send_handshake_initiation(false).expect("send");
+        let batch = drain(&peer);
+        assert_eq!(&batch[0][..4], &[0xaa, 0xaa, 0xaa, 0xaa], "I1 head");
+        assert_eq!(s.next_special_junk, Some(t0 + Duration::from_secs(21)));
+
+        // 4. Throttled initiation (< 5 s since the last): nothing
+        //    leaves and the selection state must NOT advance (the
+        //    draw happens after the throttle gate).
+        s.clock = t0 + Duration::from_secs(13);
+        s.send_handshake_initiation(false).expect("send");
+        assert!(
+            drain(&peer).is_empty(),
+            "throttled initiation sends nothing"
+        );
+        assert_eq!(s.next_special_junk, Some(t0 + Duration::from_secs(21)));
+    }
+
+    #[test]
+    fn initiation_junk_itime_unset_fires_every_initiation() {
+        // itime None → the reference default (ITimeout 0 →
+        // nextItime = now + 0, special_handshake_handler.go:56): the
+        // special chains fire on every initiation.
+        let mut params = junk_params();
+        params.itime = None;
+        let (mut s, peer) = local_session_with_peer(params);
+        let t0 = s.clock;
+        for step in 0..3 {
+            s.clock = t0 + Duration::from_secs(6 * (step + 1));
+            s.send_handshake_initiation(false).expect("send");
+            let batch = drain(&peer);
+            assert_eq!(&batch[0][..4], &[0xaa, 0xaa, 0xaa, 0xaa], "step {step}");
+        }
+    }
+
+    #[test]
+    fn initiation_junk_no_special_chains_means_controlled_only() {
+        // Reference: GenerateSpecialJunk early-returns nil when the
+        // I chains are undefined (state untouched, lines 44-46) →
+        // the controlled chains ride EVERY initiation (they have no
+        // throttle of their own, lines 65-71).
+        let mut params = junk_params();
+        params.chains.clear();
+        let (mut s, peer) = local_session_with_peer(params);
+        let t0 = s.clock;
+        for step in 0..3 {
+            s.clock = t0 + Duration::from_secs(6 * (step + 1));
+            s.send_handshake_initiation(false).expect("send");
+            let batch = drain(&peer);
+            assert_eq!(&batch[0][..4], &[0xbb, 0xbb, 0xbb, 0xbb], "step {step}");
+        }
+        assert!(
+            !s.special_junk_fired,
+            "undefined chains never mark first-done"
+        );
+        assert_eq!(s.next_special_junk, None);
+    }
+
+    #[test]
+    fn initiation_junk_classic_shape_unchanged() {
+        // Classic AWG v1 shape (I chains, no J/itime): special fires
+        // every initiation; the batch shape equals the pre-A8.5
+        // initiation batch (decoys + junk + wire) — the owner's prod
+        // path keeps its wire pattern.
+        let mut params = junk_params();
+        params.controlled_chains.clear();
+        params.itime = None;
+        let (mut s, peer) = local_session_with_peer(params);
+        let t0 = s.clock;
+        for step in 0..2 {
+            s.clock = t0 + Duration::from_secs(6 * (step + 1));
+            s.send_handshake_initiation(false).expect("send");
+            let batch = drain(&peer);
+            assert_eq!(batch.len(), 3, "step {step}");
+            assert_eq!(&batch[0][..4], &[0xaa, 0xaa, 0xaa, 0xaa], "step {step}");
+            assert_eq!(batch[1].len(), 8, "step {step}");
+        }
     }
 }

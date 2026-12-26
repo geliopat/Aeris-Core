@@ -236,60 +236,89 @@ impl Obfuscator {
         out
     }
 
-    /// Generate the decoy packets of the AWG 2.0 chains (I1-I5) for the
-    /// initiation batch, per the reference send.go:139-147: each chain is
-    /// emitted with `ObfuscatedLen(0)` / `Obfuscate(buf, nil)` — i.e. with
-    /// an empty source, so length-dependent segments (`d`, `ds`, `dz`)
-    /// collapse to their zero-source form. Fail-closed on malformed hex.
+    /// Generate one chain's decoy packet, per the reference
+    /// send.go:139-147: each chain is emitted with `ObfuscatedLen(0)` /
+    /// `Obfuscate(buf, nil)` — i.e. with an empty source, so
+    /// length-dependent segments (`d`, `ds`, `dz`) collapse to their
+    /// zero-source form. Fail-closed on malformed hex. Shared by the
+    /// special (I1-I5) and controlled (J1-J3) chains — the reference
+    /// parses both grammars through one `ParseTagJunkGenerator`
+    /// (device_v1 `uapi.go`:403-429).
+    fn generate_chain(
+        &self,
+        field: &'static str,
+        segs: &[ObfChainSegment],
+    ) -> Result<Vec<u8>, WireGuardConfigError> {
+        let mut buf = Vec::new();
+        for seg in segs {
+            match seg {
+                ObfChainSegment::LiteralBytes(hex) => {
+                    let hex = hex.strip_prefix("0x").unwrap_or(hex);
+                    let bytes =
+                        hex_decode(hex).ok_or(WireGuardConfigError::BadChainHex { field })?;
+                    buf.extend_from_slice(&bytes);
+                }
+                ObfChainSegment::RandomBytes(n) => {
+                    let mut b = vec![0u8; *n as usize];
+                    OsRng.fill_bytes(&mut b);
+                    buf.extend_from_slice(&b);
+                }
+                ObfChainSegment::RandomChars(n) => {
+                    // Reference obf_randchars.go: random byte % 52 over
+                    // a-zA-Z.
+                    const CHARS52: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+                    for _ in 0..*n {
+                        buf.push(CHARS52[(OsRng.next_u32() % 52) as usize]);
+                    }
+                }
+                ObfChainSegment::RandomDigits(n) => {
+                    // Reference obf_randdigits.go: random byte % 10.
+                    for _ in 0..*n {
+                        buf.push(b'0' + (OsRng.next_u32() % 10) as u8);
+                    }
+                }
+                ObfChainSegment::Timestamp => {
+                    // Reference obf_timestamp.go: unix seconds BE u32.
+                    let t = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as u32)
+                        .unwrap_or_default();
+                    buf.extend_from_slice(&t.to_be_bytes());
+                }
+                // Empty source: `d` copies 0 bytes, `ds` base64-encodes
+                // an empty slice (0 bytes), `dz` writes the zero source
+                // length (obf_datasize.go: srcLen=0 → all-zero bytes).
+                ObfChainSegment::Data | ObfChainSegment::DataString => {}
+                ObfChainSegment::DataSize(n) => buf.extend(std::iter::repeat_n(0u8, *n as usize)),
+            }
+        }
+        Ok(buf)
+    }
+
+    /// Generate the decoy packets of the special chains (I1-I5) for the
+    /// initiation batch (reference `GenerateSpecialJunk`,
+    /// `special_handshake_handler.go`:43-59 — the session layer decides
+    /// WHEN they fire; see [`Self::obfuscate_initiation_batch`]).
     pub fn chain_packets(&self) -> Result<Vec<Vec<u8>>, WireGuardConfigError> {
         let mut out = Vec::new();
         for (field, segs) in &self.params.chains {
-            let mut buf = Vec::new();
-            for seg in segs {
-                match seg {
-                    ObfChainSegment::LiteralBytes(hex) => {
-                        let hex = hex.strip_prefix("0x").unwrap_or(hex);
-                        let bytes =
-                            hex_decode(hex).ok_or(WireGuardConfigError::BadChainHex { field })?;
-                        buf.extend_from_slice(&bytes);
-                    }
-                    ObfChainSegment::RandomBytes(n) => {
-                        let mut b = vec![0u8; *n as usize];
-                        OsRng.fill_bytes(&mut b);
-                        buf.extend_from_slice(&b);
-                    }
-                    ObfChainSegment::RandomChars(n) => {
-                        // Reference obf_randchars.go: random byte % 52 over
-                        // a-zA-Z.
-                        const CHARS52: &[u8] =
-                            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-                        for _ in 0..*n {
-                            buf.push(CHARS52[(OsRng.next_u32() % 52) as usize]);
-                        }
-                    }
-                    ObfChainSegment::RandomDigits(n) => {
-                        // Reference obf_randdigits.go: random byte % 10.
-                        for _ in 0..*n {
-                            buf.push(b'0' + (OsRng.next_u32() % 10) as u8);
-                        }
-                    }
-                    ObfChainSegment::Timestamp => {
-                        // Reference obf_timestamp.go: unix seconds BE u32.
-                        let t = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as u32)
-                            .unwrap_or_default();
-                        buf.extend_from_slice(&t.to_be_bytes());
-                    }
-                    // Empty source: `d` copies 0 bytes, `ds` base64-encodes
-                    // an empty slice (0 bytes), `dz` writes the zero source
-                    // length (obf_datasize.go: srcLen=0 → all-zero bytes).
-                    ObfChainSegment::Data | ObfChainSegment::DataString => {}
-                    ObfChainSegment::DataSize(n) => {
-                        buf.extend(std::iter::repeat_n(0u8, *n as usize))
-                    }
-                }
+            let buf = self.generate_chain(field, segs)?;
+            if !buf.is_empty() {
+                out.push(buf);
             }
+        }
+        Ok(out)
+    }
+
+    /// Generate the decoy packets of the controlled chains (J1-J3, AWG
+    /// v1.5) — the reference `GenerateControlledJunk`
+    /// (`special_handshake_handler.go`:65-71): sent on initiations while
+    /// the special junk is suppressed by `itime` (reference
+    /// `send.go`:136-140). Same tag grammar as I1-I5.
+    pub fn controlled_chain_packets(&self) -> Result<Vec<Vec<u8>>, WireGuardConfigError> {
+        let mut out = Vec::new();
+        for (field, segs) in &self.params.controlled_chains {
+            let buf = self.generate_chain(field, segs)?;
             if !buf.is_empty() {
                 out.push(buf);
             }
@@ -324,6 +353,65 @@ impl Obfuscator {
         plain: &[u8],
         window: usize,
     ) -> Result<Vec<Vec<u8>>, WireGuardConfigError> {
+        let (typ, wire) = self.wire_message(plain, window)?;
+        let mut batch = Vec::new();
+        if typ == TYPE_INITIATION {
+            // Reference batch order (send.go:139-181): chain decoys first,
+            // then junk, then the initiation message itself. First-
+            // initiation semantics (the single-call shapes — the
+            // one-shot `handshake()` path — send exactly one
+            // initiation; the reference `isFirstDone == false` branch
+            // draws the special chains). The long-lived session draws
+            // its initiations through [`Self::obfuscate_initiation_batch`]
+            // (the reference itime/controlled selection).
+            batch.extend(self.chain_packets()?);
+            batch.extend(self.junk_packets());
+        }
+        batch.push(wire);
+        Ok(batch)
+    }
+
+    /// One initiation batch with the reference junk selection
+    /// (`send.go`:130-150 + `special_handshake_handler.go`:43-71):
+    /// `special_junk == true` draws the I1-I5 chains (the reference
+    /// `GenerateSpecialJunk` fired), `false` draws the J1-J3 controlled
+    /// chains (`GenerateControlledJunk` — the special junk was
+    /// suppressed by `itime`); the Jc junk buffers always follow
+    /// (reference `CreateJunkPackets`, send.go:148-150), then the
+    /// initiation message.
+    ///
+    /// CONTRACT: the caller passes an initiation-class message and owns
+    /// the selection state (the reference `SpecialHandshakeHandler`
+    /// lives on the device; the session layer owns it per peer — the
+    /// single-peer session shape makes the two equivalent).
+    pub fn obfuscate_initiation_batch(
+        &self,
+        plain: &[u8],
+        window: usize,
+        special_junk: bool,
+    ) -> Result<Vec<Vec<u8>>, WireGuardConfigError> {
+        let (typ, wire) = self.wire_message(plain, window)?;
+        debug_assert_eq!(typ, TYPE_INITIATION, "initiation entry contract");
+        let mut batch = Vec::new();
+        if special_junk {
+            batch.extend(self.chain_packets()?);
+        } else {
+            batch.extend(self.controlled_chain_packets()?);
+        }
+        batch.extend(self.junk_packets());
+        batch.push(wire);
+        Ok(batch)
+    }
+
+    /// The wire construction shared by every TX entry: type detection →
+    /// S prefix → H substitution → HPK cipher → random trailer. Returns
+    /// the message type and the finished wire packet (junk batches are
+    /// the callers' composition, reference send.go:126-181).
+    fn wire_message(
+        &self,
+        plain: &[u8],
+        window: usize,
+    ) -> Result<(u32, Vec<u8>), WireGuardConfigError> {
         if plain.len() < 4 {
             return Err(WireGuardConfigError::BadWirePacket { len: plain.len() });
         }
@@ -413,15 +501,7 @@ impl Obfuscator {
             }
         }
 
-        let mut batch = Vec::new();
-        if typ == TYPE_INITIATION {
-            // Reference batch order (send.go:139-181): chain decoys first,
-            // then junk, then the initiation message itself.
-            batch.extend(self.chain_packets()?);
-            batch.extend(self.junk_packets());
-        }
-        batch.push(wire);
-        Ok(batch)
+        Ok((typ, wire))
     }
 
     /// Deobfuscate one incoming wire packet. Returns the clean message
@@ -720,6 +800,100 @@ mod tests {
             err,
             WireGuardConfigError::UnsupportedObfTag { .. }
         ));
+    }
+
+    // ------------------------------------------------------------------
+    // A8.5: v1.5 controlled junk (J1-J3) + itime selection surface
+    // ------------------------------------------------------------------
+
+    /// Both chain families with distinguishable literal payloads.
+    fn both_chain_params() -> AmneziaWGParams {
+        let lines: Vec<String> = vec![
+            "I1 = <b 0xAAAAAAAA>".to_string(),
+            "J1 = <b 0xBBBBBBBB>".to_string(),
+            "J2 = <r 3>".to_string(),
+            "Jc = 2".to_string(),
+            "Jmin = 10".to_string(),
+            "Jmax = 20".to_string(),
+            "S1 = 12".to_string(),
+            "Itime = 7".to_string(),
+        ];
+        crate::parse_amneziawg_params(&lines).expect("parse")
+    }
+
+    #[test]
+    fn controlled_chains_share_the_grammar_and_fail_closed() {
+        let p = both_chain_params();
+        assert_eq!(p.controlled_chains.len(), 2, "J1 + J2 parsed");
+        assert_eq!(p.controlled_chains[0].0, "J1");
+        assert_eq!(p.controlled_chains[1].0, "J2");
+        assert_eq!(p.itime, Some(7));
+        let obf = Obfuscator::new(p, None);
+        let packs = obf.controlled_chain_packets().expect("controlled emit");
+        assert_eq!(packs.len(), 2, "one packet per defined chain");
+        assert_eq!(&packs[0], &[0xbb, 0xbb, 0xbb, 0xbb]);
+        assert_eq!(packs[1].len(), 3, "<r 3> random bytes");
+        // Fail-closed on malformed hex — the I1-I5 precedent: parse
+        // stores the literal, GENERATION validates it (the reference
+        // validates at UAPI set; our boundary is the wire batch).
+        let p_bad = crate::parse_amneziawg_params(&["J1 = <b 0xzz>".to_string()])
+            .expect("parse stores the literal");
+        let obf_bad = Obfuscator::new(p_bad, None);
+        let err = obf_bad
+            .controlled_chain_packets()
+            .expect_err("bad hex must fail closed");
+        assert!(matches!(err, WireGuardConfigError::BadChainHex { .. }));
+        let bad_tag = crate::parse_amneziawg_params(&["J2 = <x 1>".to_string()])
+            .expect_err("unknown tag must fail closed");
+        assert!(matches!(
+            bad_tag,
+            WireGuardConfigError::UnsupportedObfTag { .. }
+        ));
+    }
+
+    #[test]
+    fn initiation_batch_selection_special_vs_controlled() {
+        let p = both_chain_params();
+        let obf = Obfuscator::new(p, None);
+        let initiation = fake_initiation();
+        // Reference batch order (send.go:130-150): selected chain decoys,
+        // then Jc junk (jc=2), then the initiation message.
+        let special = obf
+            .obfuscate_initiation_batch(&initiation, DEFAULT_UDP_WINDOW, true)
+            .expect("special batch");
+        assert_eq!(special.len(), 4, "1 special + 2 junk + initiation");
+        assert_eq!(&special[0][..4], &[0xaa, 0xaa, 0xaa, 0xaa], "I1 head");
+        let controlled = obf
+            .obfuscate_initiation_batch(&initiation, DEFAULT_UDP_WINDOW, false)
+            .expect("controlled batch");
+        assert_eq!(controlled.len(), 5, "2 controlled + 2 junk + initiation");
+        assert_eq!(&controlled[0][..4], &[0xbb, 0xbb, 0xbb, 0xbb], "J1 head");
+        assert_eq!(controlled[1].len(), 3, "J2 <r 3>");
+        // Jc junk sizes follow the reference semantics in both batches.
+        for junk in special[1..3].iter().chain(&controlled[2..4]) {
+            assert!((10..20).contains(&junk.len()), "junk size {}", junk.len());
+        }
+    }
+
+    #[test]
+    fn initiation_batch_without_chains_is_junk_only() {
+        // The reference default shapes: no chains defined →
+        // GenerateSpecialJunk/GenerateControlledJunk both nil → only the
+        // Jc junk rides the initiation (send.go:145-150).
+        let p = AmneziaWGParams {
+            jc: 1,
+            jmin: 8,
+            jmax: 8,
+            ..Default::default()
+        };
+        let obf = Obfuscator::new(p, None);
+        for special in [true, false] {
+            let batch = obf
+                .obfuscate_initiation_batch(&fake_initiation(), DEFAULT_UDP_WINDOW, special)
+                .expect("batch");
+            assert_eq!(batch.len(), 2, "1 junk + initiation");
+            assert_eq!(batch[0].len(), 8);
+        }
     }
 
     #[test]

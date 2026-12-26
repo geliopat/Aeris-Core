@@ -132,6 +132,52 @@ fn json_u32(v: &serde_json::Value) -> Option<u32> {
     }
 }
 
+/// JSON scalar → u16 with the mihomo weak typing (`common/structure`
+/// `WeaklyTypedInput`: a number or a numeric string; base-10 decimal —
+/// the reference `ParseInt(s, 0, bits)` also accepts the Go literal
+/// prefixes, a shape no real config carries). Anything else refuses.
+fn json_u16(v: Option<&serde_json::Value>) -> Option<u16> {
+    match v? {
+        serde_json::Value::Number(n) => {
+            let u = n.as_u64()?;
+            u16::try_from(u).ok()
+        }
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// JSON scalar → u64 with the weak typing (the `itime` shape: a number
+/// or a numeric string; negatives refuse — u64 parse fails closed).
+fn json_u64(v: &serde_json::Value) -> Option<u64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// JSON scalar → i64 with the weak typing (the `version` selector: a
+/// number or a numeric string; negatives are representable — the
+/// reference treats every non-3 value as the legacy device).
+fn json_i64(v: &serde_json::Value) -> Option<i64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Map a JSON chain key (`j1`-`j3`) to the canonical conf field name
+/// used in error messages and `AmneziaWGParams::controlled_chains`.
+fn controlled_chain_field(key: &str) -> &'static str {
+    match key {
+        "j1" => "J1",
+        "j2" => "J2",
+        _ => "J3",
+    }
+}
+
 /// JSON H value → [`UintRange`]: number → single value (mihomo v1.x
 /// shape); string → the reference `FromString` grammar `"5"` / `"2-7"`
 /// (v2+ shape). Anything else fails closed.
@@ -153,34 +199,143 @@ fn str_field<'a>(
     obj.get(key).and_then(serde_json::Value::as_str)
 }
 
+/// The AmneziaWG option key set — the reference `AmneziaWGOption` struct
+/// (@ `af0c8cd6`) minus `version` (the selector itself, nested-only).
+/// Used for the nested-block unknown-key gate and the flat/nested
+/// duplicate detection.
+const AWG_OPTION_KEYS: [&str; 29] = [
+    "jc",
+    "jmin",
+    "jmax",
+    "s1",
+    "s2",
+    "s3",
+    "s4",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "header-protection-key",
+    "content-padding-addition",
+    "i1",
+    "i2",
+    "i3",
+    "i4",
+    "i5",
+    "j1",
+    "j2",
+    "j3",
+    "itime",
+    "random-trailers",
+    "disable-cookies",
+    "rekey-after-time",
+    "rekey-timeout",
+    "reject-after-time",
+    "keepalive-timeout",
+    "max-handshake-attempts",
+];
+
+/// The option-set mode the reference device selection implies
+/// (mihomo `wireguard.go`:567-575: only `version: 3` picks the v3
+/// implementation, everything else the legacy device; the device UAPI
+/// key sets are disjoint on the v3-vs-legacy axis — device_v1 rejects
+/// the v3-only keys and vice versa, `uapi.go` default case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AwgMode {
+    /// The nested block with `version: 3`: the v3 option set only.
+    V3,
+    /// The nested block with any other/absent version (mihomo
+    /// `omitempty` int → 0 → the legacy device): the v1.x/v1.5 set.
+    Legacy,
+    /// The flat shape (wg-quick/interop lineage): no version axis —
+    /// the combined acceptance stands (documented divergence; the
+    /// proven prod path).
+    Combined,
+}
+
 impl WireGuardNodeSpec {
     /// Parse one Mihomo-style `proxies[]` entry with `type: wireguard`.
     ///
-    /// Mihomo shape: `private-key` (required), `public-key` (required,
-    /// peer key), `preshared-key` (optional), `server`, `port`,
-    /// `allowed-ips` (list or string), `reserved` (optional base64),
-    /// `persistent-keepalive` (optional u16). AmneziaWG extensions
-    /// (`jc`, `jmin`, `jmax`, `s1`-`s4`, `h1`-`h4`, `header-protection-key`)
-    /// are optional keys of the same entry; their presence activates the
-    /// obfuscation layer. Unknown obfuscation keys fail closed.
+    /// # Peer-field shapes (A8.5)
+    ///
+    /// Two shapes per the reference `WireGuardOption` (@ `af0c8cd6`):
+    /// the flat keys (`private-key` required — interface-level;
+    /// `public-key`, `server`, `port`, `allowed-ips`, `reserved`,
+    /// `preshared-key`/`pre-shared-key` — peer-level;
+    /// `persistent-keepalive` — interface-level) and the alternative
+    /// `peers[]` sequence: one entry carries the peer fields (mihomo
+    /// ignores the flat peer fields then); two or more entries are the
+    /// multi-peer device shape — REFUSED with a typed message (the
+    /// Aeris session is single-peer; the multi-peer tunnel is stage
+    /// 9/11 composition). Numeric fields accept the mihomo weak
+    /// typing (`common/structure` `WeaklyTypedInput`: numbers and
+    /// numeric strings).
+    ///
+    /// # AmneziaWG option shapes (A8.5)
+    ///
+    /// The nested `amnezia-wg-option` block (mihomo shape — fixed key
+    /// set, unknown keys inside refuse; it carries the `version`
+    /// selector) or the flat keys (the proven wg-quick/interop shape,
+    /// no version axis). A key present in BOTH forms refuses
+    /// (ambiguous). Version gating per [`AwgMode`]: `version: 3` →
+    /// the v3 set only (`j1`-`j3`/`itime` refuse — removed in v2+);
+    /// any other/absent version → the legacy set only (the v3-only
+    /// keys refuse); flat → combined acceptance. `content-padding-
+    /// addition` refuses in every mode (AWG 3.x padding — outside the
+    /// implemented scope, A8.2 divergence 3; never inert: a silently
+    /// dropped padding config would change the wire pattern).
+    ///
+    /// Unknown keys fail closed (D-36). The mihomo product fields
+    /// (`workers`, `mtu`, `ip-stack`, `dns`, ...) are accepted INERTLY:
+    /// they tune the mihomo userspace stack; their Aeris equivalents
+    /// are the TUN runtime / RIPS (stage 9 composition reads them from
+    /// the config document), not the connect layer.
     pub fn from_proxy_json(value: &serde_json::Value) -> Result<Self, WireGuardConnectError> {
         let obj = value
             .as_object()
             .ok_or(WireGuardConnectError::MissingField("proxies[]"))?;
 
+        // ===== peers[] alternative shape (A8.5) =====
+        // mihomo: `peers` non-empty → the flat peer fields are unused;
+        // one entry = the peer (its connect address), two or more =
+        // the multi-peer device (refused — single-peer session).
+        let (peer_obj, peers_single): (&serde_json::Map<String, serde_json::Value>, bool) =
+            match obj.get("peers") {
+                None | Some(serde_json::Value::Null) => (obj, false),
+                Some(serde_json::Value::Array(items)) if items.is_empty() => (obj, false),
+                Some(serde_json::Value::Array(items)) if items.len() == 1 => (
+                    items[0]
+                        .as_object()
+                        .ok_or(WireGuardConnectError::InvalidField(
+                            "proxies[].peers[] (must be a mapping)",
+                        ))?,
+                    true,
+                ),
+                Some(serde_json::Value::Array(_)) => {
+                    return Err(WireGuardConnectError::InvalidField(
+                        "proxies[].peers (multi-peer: the Aeris session is single-peer; the multi-peer tunnel is stage 9/11 composition)",
+                    ));
+                }
+                Some(_) => {
+                    return Err(WireGuardConnectError::InvalidField("proxies[].peers"));
+                }
+            };
+
         let private_key = str_field(obj, "private-key")
             .ok_or(WireGuardConnectError::MissingField("proxies[].private-key"))?;
-        let peer_public_key = str_field(obj, "public-key")
+        // Peer-level fields resolve from the peers[] entry when the
+        // sequence carries it (mihomo ignores the flat peer fields then).
+        let peer_public_key = str_field(peer_obj, "public-key")
             .ok_or(WireGuardConnectError::MissingField("proxies[].public-key"))?;
-        let server = str_field(obj, "server")
+        let server = str_field(peer_obj, "server")
             .ok_or(WireGuardConnectError::MissingField("proxies[].server"))?;
-        let port = obj
-            .get("port")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|p| u16::try_from(p).ok())
+        let port = json_u16(peer_obj.get("port"))
             .ok_or(WireGuardConnectError::InvalidField("proxies[].port"))?;
 
-        let allowed_ips: Vec<String> = match obj.get("allowed-ips") {
+        let allowed_ips: Vec<String> = match peer_obj.get("allowed-ips") {
+            // Null/absent: not set (the config-layer shape gate accepts
+            // null; the reference zero value is the empty list).
+            None | Some(serde_json::Value::Null) => Vec::new(),
             Some(serde_json::Value::Array(items)) => items
                 .iter()
                 .filter_map(serde_json::Value::as_str)
@@ -191,15 +346,71 @@ impl WireGuardNodeSpec {
                 .map(|p| p.trim().to_owned())
                 .filter(|p| !p.is_empty())
                 .collect(),
-            _ => Vec::new(),
+            Some(_) => {
+                return Err(WireGuardConnectError::InvalidField("proxies[].allowed-ips"));
+            }
         };
+        // Reference peers[] validation (wireguard.go @ af0c8cd6:424-426):
+        // every peer entry MUST carry a non-empty allowed-ips. The flat
+        // shape has no such requirement — mihomo derives the routes from
+        // the ip/ipv6 local prefixes there (genIpcConf:783-792), and the
+        // Aeris connect layer never consumes the flat list either (the
+        // stage-9 composition reads the config document).
+        if peers_single && allowed_ips.is_empty() {
+            return Err(WireGuardConnectError::InvalidField(
+                "proxies[].peers[] (missing allowed-ips)",
+            ));
+        }
 
-        let preshared = str_field(obj, "preshared-key").filter(|s| !s.trim().is_empty());
-        let reserved = str_field(obj, "reserved").filter(|s| !s.trim().is_empty());
-        let keepalive = obj
-            .get("persistent-keepalive")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|k| u16::try_from(k).ok());
+        // The PSK spelling pair: `pre-shared-key` (mihomo) and
+        // `preshared-key` (wg-quick lineage). Both present must agree.
+        let preshared = match (
+            str_field(peer_obj, "pre-shared-key"),
+            str_field(peer_obj, "preshared-key"),
+        ) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(WireGuardConnectError::InvalidField(
+                    "proxies[].pre-shared-key/preshared-key (conflicting spellings)",
+                ));
+            }
+            (Some(a), _) | (_, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+        .filter(|s| !s.trim().is_empty());
+        // reserved: the string forms (base64 / "a,b,c") or the mihomo
+        // `[]uint8` sequence (exactly three bytes 0..=255, weak-typed
+        // items). A present value of any other shape refuses.
+        let reserved_seq: Option<String> = match peer_obj.get("reserved") {
+            // Strings take the fallback below (the reference decodes a
+            // reserved string as base64; our string forms are the
+            // wg-quick lineage — a documented superset).
+            None | Some(serde_json::Value::Null) | Some(serde_json::Value::String(_)) => None,
+            Some(serde_json::Value::Array(items)) => {
+                if items.len() != 3 {
+                    return Err(WireGuardConnectError::InvalidField(
+                        "proxies[].reserved (expected three bytes)",
+                    ));
+                }
+                let mut triple = [0u8; 3];
+                for (slot, item) in triple.iter_mut().zip(items.iter()) {
+                    *slot = json_u32(item).and_then(|n| u8::try_from(n).ok()).ok_or(
+                        WireGuardConnectError::InvalidField(
+                            "proxies[].reserved (byte values 0..=255)",
+                        ),
+                    )?;
+                }
+                Some(format!("{},{},{}", triple[0], triple[1], triple[2]))
+            }
+            Some(_) => {
+                return Err(WireGuardConnectError::InvalidField("proxies[].reserved"));
+            }
+        };
+        let reserved = reserved_seq
+            .as_deref()
+            .or(str_field(peer_obj, "reserved"))
+            .filter(|s| !s.trim().is_empty());
+        // Interface-level (mihomo `WireGuardOption.PersistentKeepalive`).
+        let keepalive = json_u16(obj.get("persistent-keepalive"));
 
         // Base config with fail-closed key validation (aeris-wireguard).
         let config = WireGuardProxyConfig::new(
@@ -214,12 +425,92 @@ impl WireGuardNodeSpec {
         )
         .map_err(|_| WireGuardConnectError::InvalidField("proxies[].wireguard-keys"))?;
 
+        // ===== AmneziaWG options (A8.5: nested block + version gate) =====
+        // Source resolution: the nested `amnezia-wg-option` block (mihomo
+        // shape) or the flat keys (the proven wg-quick/interop shape);
+        // a key present in BOTH forms refuses (ambiguous config — mihomo
+        // would ignore the flat keys, we fail closed instead).
+        let nested = match obj.get("amnezia-wg-option") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(v.as_object().ok_or(WireGuardConnectError::InvalidField(
+                "proxies[].amnezia-wg-option (must be a mapping)",
+            ))?),
+        };
+        if let Some(nested) = nested.as_ref() {
+            // The reference struct is a fixed key set: unknown keys
+            // inside the block refuse (the house closed-block pattern).
+            for key in nested.keys() {
+                if key != "version" && !AWG_OPTION_KEYS.contains(&key.as_str()) {
+                    return Err(WireGuardConnectError::InvalidField(
+                        "proxies[].amnezia-wg-option (unknown key)",
+                    ));
+                }
+            }
+            for key in AWG_OPTION_KEYS {
+                if obj.contains_key(key) && nested.contains_key(key) {
+                    return Err(WireGuardConnectError::InvalidField(
+                        "proxies[].amnezia-wg-option (key duplicated in flat form)",
+                    ));
+                }
+            }
+        }
+        // The reference version selector (mihomo `wireguard.go`:567-575:
+        // only version 3 picks the v3 implementation, everything else
+        // the legacy device). Nested-form only — a top-level `version`
+        // is not a mihomo wireguard key and refuses as unknown.
+        let version: Option<i64> = match nested.as_ref().and_then(|n| n.get("version")) {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(json_i64(v).ok_or(WireGuardConnectError::InvalidField(
+                "proxies[].amnezia-wg-option.version",
+            ))?),
+        };
+        let mode = match (&nested, version) {
+            (None, _) => AwgMode::Combined,
+            (Some(_), Some(3)) => AwgMode::V3,
+            (Some(_), _) => AwgMode::Legacy,
+        };
+        let awg_src: &serde_json::Map<String, serde_json::Value> = nested.unwrap_or(obj);
+        // content-padding-addition: AWG 3.x content padding is outside
+        // the implemented scope (A8.2 session divergence 3 — not in
+        // PARITY line 35). Refused EXPLICITLY in every mode — never
+        // inert: a silently dropped padding config would change the
+        // wire pattern without the operator knowing.
+        if awg_src.contains_key("content-padding-addition") {
+            return Err(WireGuardConnectError::InvalidField(
+                "proxies[].content-padding-addition (AWG 3.x padding: outside the implemented scope)",
+            ));
+        }
+        // The mode gate mirrors the reference device key sets (the
+        // devices refuse each other's exclusive keys at UAPI set):
+        // v3 → no v1.5-only keys; legacy → no v3-only keys.
+        let forbidden: &[&str] = match mode {
+            AwgMode::V3 => &["j1", "j2", "j3", "itime"],
+            AwgMode::Legacy => &[
+                "header-protection-key",
+                "random-trailers",
+                "disable-cookies",
+                "rekey-after-time",
+                "rekey-timeout",
+                "reject-after-time",
+                "keepalive-timeout",
+                "max-handshake-attempts",
+            ],
+            AwgMode::Combined => &[],
+        };
+        for &key in forbidden {
+            if awg_src.contains_key(key) {
+                return Err(WireGuardConnectError::InvalidField(
+                    "proxies[].amnezia-wg-option (key/version incompatibility)",
+                ));
+            }
+        }
+
         // AmneziaWG extensions (all optional; fail-closed on unknown keys
         // AND on present-but-malformed values — a silent skip would
         // downgrade an obfuscated node to plain WireGuard).
         let mut amnezia = AmneziaWGParams::default();
         for key in ["jc", "jmin", "jmax", "s1", "s2", "s3", "s4"] {
-            if let Some(v) = obj.get(key) {
+            if let Some(v) = awg_src.get(key) {
                 let n =
                     json_u32(v).ok_or(WireGuardConnectError::InvalidField("proxies[].amnezia"))?;
                 match key {
@@ -236,7 +527,7 @@ impl WireGuardNodeSpec {
         // H fields: JSON number (mihomo v1.x shape) or string "5"/"2-7"
         // (v2+ shape — reference UintRange grammar, A8.1 defect 4/5).
         for key in ["h1", "h2", "h3", "h4"] {
-            if let Some(v) = obj.get(key) {
+            if let Some(v) = awg_src.get(key) {
                 let range =
                     json_range(v).ok_or(WireGuardConnectError::InvalidField("proxies[].h1-h4"))?;
                 match key {
@@ -247,7 +538,10 @@ impl WireGuardNodeSpec {
                 }
             }
         }
-        if let Some(hpk) = str_field(obj, "header-protection-key").filter(|s| !s.trim().is_empty())
+        if let Some(hpk) = awg_src
+            .get("header-protection-key")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
         {
             let raw = base64_decode(hpk).map_err(|_| {
                 WireGuardConnectError::InvalidField("proxies[].header-protection-key")
@@ -259,21 +553,59 @@ impl WireGuardNodeSpec {
             }
             amnezia.header_protection_key = Some(raw.try_into().expect("length checked"));
         }
-        // AWG 2.0 chain specs (`i1`-`i5`: "<tag args>..." strings, same
-        // grammar as the wg-quick conf parser — reused verbatim).
+        // Chain specs (`i1`-`i5` special / `j1`-`j3` controlled):
+        // "<tag args>..." strings, the shared tag grammar (the
+        // reference parses both families through one
+        // `ParseTagJunkGenerator`, device_v1 `uapi.go`:403-429). A
+        // present non-string value refuses (the mihomo weak typing
+        // stringifies numbers, but a numeric chain spec is not a valid
+        // generator — fail closed instead of skipping).
         for key in ["i1", "i2", "i3", "i4", "i5"] {
-            if let Some(spec) = str_field(obj, key).filter(|s| !s.trim().is_empty()) {
+            if let Some(v) = awg_src.get(key) {
+                let spec = match v {
+                    serde_json::Value::Null => continue,
+                    serde_json::Value::String(s) if s.trim().is_empty() => continue,
+                    serde_json::Value::String(s) => s.as_str(),
+                    _ => {
+                        return Err(WireGuardConnectError::InvalidField("proxies[].i1-i5"));
+                    }
+                };
                 let segs = aeris_wireguard::parse_obf_chain(chain_field(key), spec)
                     .map_err(|_| WireGuardConnectError::InvalidField("proxies[].i1-i5"))?;
                 amnezia.chains.push((chain_field(key), segs));
             }
         }
-        // Boolean AWG flags: accept conf-style "on"/"off" strings (owner's
-        // prod shape) and JSON booleans; anything else fails closed.
+        for key in ["j1", "j2", "j3"] {
+            if let Some(v) = awg_src.get(key) {
+                let spec = match v {
+                    serde_json::Value::Null => continue,
+                    serde_json::Value::String(s) if s.trim().is_empty() => continue,
+                    serde_json::Value::String(s) => s.as_str(),
+                    _ => {
+                        return Err(WireGuardConnectError::InvalidField("proxies[].j1-j3"));
+                    }
+                };
+                let segs = aeris_wireguard::parse_obf_chain(controlled_chain_field(key), spec)
+                    .map_err(|_| WireGuardConnectError::InvalidField("proxies[].j1-j3"))?;
+                amnezia
+                    .controlled_chains
+                    .push((controlled_chain_field(key), segs));
+            }
+        }
+        // AWG v1.5 itime (seconds; weak-typed number/string; negatives
+        // refuse — the u64 parse fails closed).
+        if let Some(v) = awg_src.get("itime") {
+            amnezia.itime =
+                Some(json_u64(v).ok_or(WireGuardConnectError::InvalidField("proxies[].itime"))?);
+        }
+        // Boolean AWG flags: conf-style "on"/"off" strings (owner's prod
+        // shape), JSON booleans and the mihomo weak-typed integers
+        // (non-zero = true); anything else fails closed.
         for (key, slot) in [("random-trailers", 0u8), ("disable-cookies", 1u8)] {
-            if let Some(v) = obj.get(key) {
+            if let Some(v) = awg_src.get(key) {
                 let on = match v {
                     serde_json::Value::Bool(b) => *b,
+                    serde_json::Value::Number(n) => n.as_i64().is_some_and(|n| n != 0),
                     serde_json::Value::String(s) => match s.to_ascii_lowercase().as_str() {
                         "on" => true,
                         "off" => false,
@@ -295,11 +627,12 @@ impl WireGuardNodeSpec {
                 }
             }
         }
-        // Timing ranges ("lo-hi", conf shape). Parsed and stored for
-        // parity/diagnostics; the reference client applies its own
-        // device-side constants (awg-constants.go @ 1015ffbe), so the
-        // connect path does NOT override boringtun timers with these —
-        // documented assumption, see docs/STATUS.md.
+        // Timing ranges ("lo-hi", conf shape; the reference v3 device
+        // parses them through the same `UintRange::FromString` grammar,
+        // device `uapi.go`). The session layer applies them to the
+        // reference timer model (A8.2 — the `timing()` helpers pick
+        // within the range); boringtun's internal timers stay untouched
+        // (the session never calls `Tunn::update_timers`).
         for (key, slot) in [
             ("rekey-after-time", 0usize),
             ("rekey-timeout", 1),
@@ -307,7 +640,17 @@ impl WireGuardNodeSpec {
             ("keepalive-timeout", 3),
             ("max-handshake-attempts", 4),
         ] {
-            if let Some(s) = str_field(obj, key).filter(|s| !s.trim().is_empty()) {
+            if let Some(v) = awg_src.get(key) {
+                let s = match v {
+                    serde_json::Value::Null => continue,
+                    serde_json::Value::String(s) if s.trim().is_empty() => continue,
+                    serde_json::Value::String(s) => s.as_str(),
+                    _ => {
+                        return Err(WireGuardConnectError::InvalidField(
+                            "proxies[].timing-range",
+                        ));
+                    }
+                };
                 let range = parse_lo_hi(s).ok_or(WireGuardConnectError::InvalidField(
                     "proxies[].timing-range",
                 ))?;
@@ -321,7 +664,15 @@ impl WireGuardNodeSpec {
             }
         }
 
-        // Unknown obfuscation-adjacent keys fail closed (D-36).
+        // Unknown keys fail closed (D-36). The known set spans the three
+        // acceptance surfaces: the peer/interface fields (flat + the
+        // peers[] alternative), the AmneziaWG options (flat + nested —
+        // `version` lives INSIDE the block only, a top-level `version`
+        // refuses), and the mihomo product fields — accepted INERTLY
+        // (they tune the mihomo userspace stack; the Aeris equivalents
+        // are the TUN runtime / RIPS, stage 9 composition reads them
+        // from the config document — the connect layer never consumes
+        // them, so their values carry no wire semantics here).
         for key in obj.keys() {
             let known = matches!(
                 key.as_str(),
@@ -331,10 +682,13 @@ impl WireGuardNodeSpec {
                     | "port"
                     | "private-key"
                     | "public-key"
+                    | "pre-shared-key"
                     | "preshared-key"
                     | "allowed-ips"
                     | "reserved"
                     | "persistent-keepalive"
+                    | "peers"
+                    | "amnezia-wg-option"
                     | "jc"
                     | "jmin"
                     | "jmax"
@@ -347,11 +701,16 @@ impl WireGuardNodeSpec {
                     | "h3"
                     | "h4"
                     | "header-protection-key"
+                    | "content-padding-addition"
                     | "i1"
                     | "i2"
                     | "i3"
                     | "i4"
                     | "i5"
+                    | "j1"
+                    | "j2"
+                    | "j3"
+                    | "itime"
                     | "random-trailers"
                     | "disable-cookies"
                     | "rekey-after-time"
@@ -359,6 +718,16 @@ impl WireGuardNodeSpec {
                     | "reject-after-time"
                     | "keepalive-timeout"
                     | "max-handshake-attempts"
+                    // Mihomo product fields (inert — see above).
+                    | "ip"
+                    | "ipv6"
+                    | "workers"
+                    | "mtu"
+                    | "udp"
+                    | "ip-stack"
+                    | "remote-dns-resolve"
+                    | "dns"
+                    | "refresh-server-ip-interval"
             );
             if !known {
                 return Err(WireGuardConnectError::InvalidField("proxies[].unknown-key"));
@@ -776,5 +1145,374 @@ mod tests {
         let obj = wg_json(serde_json::json!({ "random-trailers": true }));
         let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("bool flag must parse");
         assert!(spec.amnezia.random_trailers);
+    }
+
+    // ------------------------------------------------------------------
+    // A8.5: mihomo-decode compatibility (nested option block + version
+    // matrix, peers[], PSK alias, reserved sequence, weak typing,
+    // inert product fields)
+    // ------------------------------------------------------------------
+
+    /// Valid 32-byte base64 HPK (the owner's prod fixture shape).
+    const TEST_HPK: &str = "lZ7BufdcnB2986TB8nkyiWIjjzNdEv3/8WGlvABHuQ0=";
+    /// Valid 32-byte base64 key material (the harness keypair shape).
+    const TEST_KEY: &str = "gNzV4mUxLrJd0kXw9uFqMnZ1yH4tC6eB8sV2pQ0Rk3M=";
+
+    /// Nested block, version absent or non-3 → the LEGACY rules (the
+    /// reference mihomo `omitempty` int decodes to 0 → the legacy
+    /// device): the v1.5 set (j1-j3/itime) accepts, the v3-only set
+    /// refuses (the device UAPI key sets are disjoint).
+    #[test]
+    fn a85_nested_block_legacy_mode() {
+        let obj = wg_json(serde_json::json!({
+            "amnezia-wg-option": {
+                "jc": 5, "jmin": 10, "jmax": 50,
+                "i1": "<r 2>", "j1": "<rc 4>", "itime": 9,
+            }
+        }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("legacy block must parse");
+        assert_eq!(spec.amnezia.jc, 5);
+        assert_eq!(spec.amnezia.chains[0].0, "I1");
+        assert_eq!(spec.amnezia.controlled_chains[0].0, "J1");
+        assert_eq!(spec.amnezia.itime, Some(9));
+
+        // Version 0 / 2 / "2" → also legacy (only 3 selects v3).
+        for version in [
+            serde_json::json!(0),
+            serde_json::json!(2),
+            serde_json::json!("2"),
+            serde_json::json!(-1),
+        ] {
+            let obj = wg_json(serde_json::json!({
+                "amnezia-wg-option": { "version": version, "j1": "<rc 4>" }
+            }));
+            assert!(
+                WireGuardNodeSpec::from_proxy_json(&obj).is_ok(),
+                "version {version} must select the legacy device"
+            );
+        }
+        // The v3-only keys refuse in legacy mode (the device_v1 UAPI
+        // default case rejects them).
+        for key in [
+            "header-protection-key",
+            "random-trailers",
+            "disable-cookies",
+            "rekey-after-time",
+            "rekey-timeout",
+            "reject-after-time",
+            "keepalive-timeout",
+            "max-handshake-attempts",
+        ] {
+            let value = match key {
+                "header-protection-key" => serde_json::json!(TEST_HPK),
+                "random-trailers" | "disable-cookies" => serde_json::json!(1),
+                _ => serde_json::json!("3-7"),
+            };
+            let mut obj = wg_json(serde_json::json!({ "amnezia-wg-option": { "jc": 5 } }));
+            obj["amnezia-wg-option"]
+                .as_object_mut()
+                .expect("block")
+                .insert(key.to_owned(), value);
+            assert!(
+                WireGuardNodeSpec::from_proxy_json(&obj).is_err(),
+                "v3-only key {key} must refuse in legacy mode"
+            );
+        }
+    }
+
+    /// Nested block, version 3 → the V3 rules: the v3 set accepts,
+    /// the v1.5-only keys (j1-j3/itime — removed in v2+) refuse.
+    #[test]
+    fn a85_nested_block_v3_mode() {
+        let obj = wg_json(serde_json::json!({
+            "amnezia-wg-option": {
+                "version": 3,
+                "s1": 12, "s2": 12, "s3": 12, "s4": 12,
+                "header-protection-key": TEST_HPK,
+                "random-trailers": true,
+                "disable-cookies": 1,
+                "rekey-after-time": "100-120",
+                "max-handshake-attempts": "15-20",
+            }
+        }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("v3 block must parse");
+        assert!(spec.amnezia.header_protection_key.is_some());
+        assert!(spec.amnezia.random_trailers);
+        assert!(spec.amnezia.disable_cookies, "weak-typed int flag");
+        assert_eq!(spec.amnezia.rekey_after_time, Some((100, 120)));
+        assert_eq!(spec.amnezia.max_handshake_attempts, Some((15, 20)));
+
+        // The v1.5-only keys refuse in v3 mode.
+        for (key, value) in [
+            ("j1", serde_json::json!("<rc 4>")),
+            ("j2", serde_json::json!("<rd 3>")),
+            ("j3", serde_json::json!("<b 0xaa>")),
+            ("itime", serde_json::json!(9)),
+        ] {
+            let mut obj = wg_json(serde_json::json!({
+                "amnezia-wg-option": { "version": 3, "jc": 5 }
+            }));
+            obj["amnezia-wg-option"]
+                .as_object_mut()
+                .expect("block")
+                .insert(key.to_owned(), value);
+            assert!(
+                WireGuardNodeSpec::from_proxy_json(&obj).is_err(),
+                "v1.5 key {key} must refuse in v3 mode"
+            );
+        }
+        // A numeric-string version "3" selects v3 too (weak typing).
+        let mut obj = wg_json(serde_json::json!({
+            "amnezia-wg-option": { "version": "3", "jc": 5 }
+        }));
+        obj["amnezia-wg-option"]
+            .as_object_mut()
+            .expect("block")
+            .insert("j1".to_owned(), serde_json::json!("<rc 4>"));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+    }
+
+    /// The flat shape keeps the COMBINED acceptance (the documented
+    /// divergence: no version axis — the proven wg-quick/interop path):
+    /// v1.5 keys AND v3 keys coexist in one entry.
+    #[test]
+    fn a85_flat_combined_mode_and_v15_keys() {
+        let obj = wg_json(serde_json::json!({
+            "jc": 5, "jmin": 10, "jmax": 50,
+            "s1": 12, "s2": 12, "s3": 12, "s4": 12,
+            "header-protection-key": TEST_HPK,
+            "i1": "<r 2>",
+            "j1": "<b 0xdeadbeef>", "j2": "<rc 4>", "j3": "<rd 3>",
+            "itime": "9",
+            "random-trailers": "on",
+            "rekey-after-time": "100-120",
+        }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("flat combined must parse");
+        assert_eq!(spec.amnezia.chains[0].0, "I1");
+        assert_eq!(spec.amnezia.controlled_chains.len(), 3);
+        assert_eq!(spec.amnezia.controlled_chains[0].0, "J1");
+        assert_eq!(spec.amnezia.itime, Some(9), "numeric-string itime");
+        assert!(spec.amnezia.header_protection_key.is_some());
+        assert!(spec.amnezia.random_trailers);
+        assert_eq!(spec.amnezia.rekey_after_time, Some((100, 120)));
+        // Negative itime refuses (the u64 parse fails closed).
+        let bad = wg_json(serde_json::json!({ "itime": -1 }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&bad).is_err());
+    }
+
+    /// A key present in BOTH forms refuses (ambiguous config); the
+    /// nested block carries a fixed key set; a top-level `version`
+    /// refuses (the selector lives INSIDE the block only).
+    #[test]
+    fn a85_nested_block_gates() {
+        // Duplicate key (flat + nested) refuses.
+        let obj = wg_json(serde_json::json!({
+            "jc": 5,
+            "amnezia-wg-option": { "jc": 6 }
+        }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+        // Unknown key inside the block refuses.
+        let obj = wg_json(serde_json::json!({
+            "amnezia-wg-option": { "jc": 5, "bogus": 1 }
+        }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+        // Non-mapping block refuses.
+        let obj = wg_json(serde_json::json!({ "amnezia-wg-option": 5 }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+        // Top-level version refuses as unknown.
+        let obj = wg_json(serde_json::json!({ "version": 3 }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+        // content-padding-addition refuses in EVERY mode (AWG 3.x
+        // padding — outside the implemented scope; never inert).
+        for block in [
+            serde_json::json!({ "content-padding-addition": "0-4" }),
+            serde_json::json!({ "version": 3, "content-padding-addition": "0-4" }),
+            serde_json::json!({ "version": 1, "content-padding-addition": "0-4" }),
+        ] {
+            let obj = wg_json(serde_json::json!({
+                "amnezia-wg-option": block.clone()
+            }));
+            assert!(
+                WireGuardNodeSpec::from_proxy_json(&obj).is_err(),
+                "content-padding must refuse in every mode: {block}"
+            );
+        }
+        let obj = wg_json(serde_json::json!({ "content-padding-addition": "0-4" }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+    }
+
+    /// peers[] with one entry: the peer fields are the peer source
+    /// (mihomo ignores the flat peer fields then); private-key and
+    /// persistent-keepalive stay interface-level.
+    #[test]
+    fn a85_peers_single_entry_normalizes() {
+        let obj = wg_json(serde_json::json!({
+            "peers": [{
+                "public-key": "Q1xR2zN8vL5mK0jH3fD7aP9sG6tY4bW1cE0nI2uO5xQ=",
+                "server": "1.2.3.4",
+                "port": "51820",
+                "allowed-ips": ["10.0.0.0/8", "0.0.0.0/0"],
+                "pre-shared-key": TEST_KEY,
+            }],
+            "persistent-keepalive": 30,
+        }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("peers single must parse");
+        // Peer fields win over the flat ones.
+        assert_eq!(spec.config.server, "1.2.3.4");
+        assert_eq!(spec.config.port, 51820, "weak-typed port string");
+        assert_eq!(spec.config.allowed_ips, vec!["10.0.0.0/8", "0.0.0.0/0"]);
+        assert!(spec.config.preshared_key.is_some());
+        // Interface-level fields resolve from the top level.
+        assert_eq!(spec.config.persistent_keepalive, Some(30));
+
+        // The reference requires allowed-ips per peer entry
+        // (wireguard.go:424-426): missing / empty refuse.
+        for ips in [
+            serde_json::json!(null),
+            serde_json::json!(""),
+            serde_json::json!([]),
+        ] {
+            let mut entry = serde_json::json!({
+                "public-key": "Q1xR2zN8vL5mK0jH3fD7aP9sG6tY4bW1cE0nI2uO5xQ=",
+                "server": "1.2.3.4",
+                "port": 51820,
+            });
+            entry
+                .as_object_mut()
+                .expect("entry")
+                .insert("allowed-ips".to_owned(), ips.clone());
+            let obj = wg_json(serde_json::json!({ "peers": [entry] }));
+            assert!(
+                WireGuardNodeSpec::from_proxy_json(&obj).is_err(),
+                "empty allowed-ips {ips} must refuse in peers[] form"
+            );
+        }
+        // Absent allowed-ips refuses too.
+        let obj = wg_json(serde_json::json!({
+            "peers": [{
+                "public-key": "Q1xR2zN8vL5mK0jH3fD7aP9sG6tY4bW1cE0nI2uO5xQ=",
+                "server": "1.2.3.4",
+                "port": 51820,
+            }]
+        }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+    }
+
+    /// peers[] shapes: multi-peer refuses (single-peer session; the
+    /// multi-peer tunnel is stage 9/11 composition); non-sequence /
+    /// non-mapping refuse; an empty sequence falls back to the flat
+    /// fields; unknown keys inside an entry refuse (D-36).
+    #[test]
+    fn a85_peers_shape_gates() {
+        let entry = serde_json::json!({
+            "public-key": "Q1xR2zN8vL5mK0jH3fD7aP9sG6tY4bW1cE0nI2uO5xQ=",
+            "server": "1.2.3.4",
+            "port": 1,
+            "allowed-ips": "0.0.0.0/0",
+        });
+        // Multi-peer refuses.
+        let obj = wg_json(serde_json::json!({ "peers": [entry, entry] }));
+        assert!(matches!(
+            WireGuardNodeSpec::from_proxy_json(&obj),
+            Err(WireGuardConnectError::InvalidField(msg)) if msg.contains("multi-peer")
+        ));
+        // Non-sequence / non-mapping refuse.
+        for bad in [
+            serde_json::json!(5),
+            serde_json::json!(["x"]),
+            serde_json::json!([{ "foo": 1 }]),
+        ] {
+            let obj = wg_json(serde_json::json!({ "peers": bad.clone() }));
+            assert!(
+                WireGuardNodeSpec::from_proxy_json(&obj).is_err(),
+                "malformed peers must refuse: {bad}"
+            );
+        }
+        // Empty sequence → the flat fields stand (no peers[] requirement).
+        let obj = wg_json(serde_json::json!({ "peers": [] }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("empty peers falls back");
+        assert_eq!(spec.config.server, "fl.sweetyyoba.com");
+        assert_eq!(spec.config.port, 35884);
+    }
+
+    /// The PSK spelling pair: `pre-shared-key` (mihomo) and
+    /// `preshared-key` (wg-quick lineage); both present must agree.
+    #[test]
+    fn a85_psk_alias_pair() {
+        let obj = wg_json(serde_json::json!({ "pre-shared-key": TEST_KEY }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("mihomo PSK spelling");
+        assert!(spec.config.preshared_key.is_some());
+        // Conflicting spellings refuse.
+        let obj = wg_json(serde_json::json!({
+            "pre-shared-key": TEST_KEY,
+            "preshared-key": "Q1xR2zN8vL5mK0jH3fD7aP9sG6tY4bW1cE0nI2uO5xQ=",
+        }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_err());
+        // Equal spellings agree.
+        let obj = wg_json(serde_json::json!({
+            "pre-shared-key": TEST_KEY,
+            "preshared-key": TEST_KEY,
+        }));
+        assert!(WireGuardNodeSpec::from_proxy_json(&obj).is_ok());
+    }
+
+    /// `reserved`: the mihomo `[]uint8` sequence (exactly three
+    /// weak-typed bytes 0..=255) normalizes to the triple form; the
+    /// string forms stay unchanged.
+    #[test]
+    fn a85_reserved_sequence() {
+        let obj = wg_json(serde_json::json!({ "reserved": [1, 2, 3] }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("reserved sequence");
+        assert_eq!(spec.config.reserved, Some([1, 2, 3]));
+        // Weak-typed items.
+        let obj = wg_json(serde_json::json!({ "reserved": ["1", 2, "3"] }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("weak-typed reserved");
+        assert_eq!(spec.config.reserved, Some([1, 2, 3]));
+        // Wrong length / out-of-range / non-numeric refuse.
+        for bad in [
+            serde_json::json!([1, 2]),
+            serde_json::json!([1, 2, 3, 4]),
+            serde_json::json!([1, 2, 256]),
+            serde_json::json!([1, 2, "x"]),
+            serde_json::json!([-1, 2, 3]),
+            serde_json::json!(42),
+        ] {
+            let obj = wg_json(serde_json::json!({ "reserved": bad.clone() }));
+            assert!(
+                WireGuardNodeSpec::from_proxy_json(&obj).is_err(),
+                "malformed reserved must refuse: {bad}"
+            );
+        }
+        // The string forms stay unchanged.
+        let obj = wg_json(serde_json::json!({ "reserved": "1,2,3" }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("triple string");
+        assert_eq!(spec.config.reserved, Some([1, 2, 3]));
+    }
+
+    /// The mihomo product fields are accepted INERTLY (they tune the
+    /// mihomo userspace stack; the Aeris equivalents are the TUN
+    /// runtime / RIPS — stage 9 composition): the wire params carry
+    /// only the AWG keys.
+    #[test]
+    fn a85_product_fields_inert() {
+        let obj = wg_json(serde_json::json!({
+            "ip": "10.0.0.2",
+            "ipv6": "fd00::2",
+            "workers": 2,
+            "mtu": 1408,
+            "udp": true,
+            "ip-stack": { "mode": "auto" },
+            "remote-dns-resolve": false,
+            "dns": ["9.9.9.9"],
+            "refresh-server-ip-interval": 1800,
+            "jc": 5,
+        }));
+        let spec =
+            WireGuardNodeSpec::from_proxy_json(&obj).expect("product fields must not refuse");
+        assert_eq!(spec.amnezia.jc, 5);
+        // Defaults untouched: the inert fields carry no wire semantics.
+        assert_eq!(spec.amnezia.h1, UintRange::new(1));
+        assert!(spec.amnezia.header_protection_key.is_none());
+        assert_eq!(spec.amnezia.itime, None);
     }
 }

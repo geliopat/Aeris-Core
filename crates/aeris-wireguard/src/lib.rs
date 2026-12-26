@@ -163,6 +163,20 @@ pub struct AmneziaWGParams {
     pub max_handshake_attempts: Option<(u32, u32)>,
     /// AWG 2.0: pre-handshake obfuscation chains (I1-I5), syntax-validated.
     pub chains: Vec<(&'static str, Vec<ObfChainSegment>)>,
+    /// AWG v1.5: controlled junk chains (J1-J3) — the reference
+    /// `HandshakeHandler.ControlledJunk` (device_v1 `uapi.go`:416-429,
+    /// same tag grammar as the I1-I5 chains). Sent on handshake
+    /// initiations while the special junk is suppressed by [`Self::itime`]
+    /// (reference `send.go`:136-140). Removed in AWG v2+; accepted for
+    /// v1.5 backward compatibility (ROADMAP stage 6).
+    pub controlled_chains: Vec<(&'static str, Vec<ObfChainSegment>)>,
+    /// AWG v1.5: `Itime` — the special-junk repetition interval in
+    /// seconds (reference `HandshakeHandler.ITimeout`, device_v1
+    /// `uapi.go`:430-443; `nextItime = now + ITimeout` after each
+    /// special-junk generation, `special_handshake_handler.go`:55-62).
+    /// `None`/`0` = the reference default: special junk on every
+    /// initiation. Removed in AWG v2+.
+    pub itime: Option<u64>,
 }
 
 impl Default for AmneziaWGParams {
@@ -191,6 +205,12 @@ impl Default for AmneziaWGParams {
             keepalive_timeout: None,
             max_handshake_attempts: None,
             chains: Vec::new(),
+            // v1.5 backward-compat fields: empty/unset = the reference
+            // defaults (no controlled junk; special junk on every
+            // initiation) — the wire stays byte-identical to the
+            // pre-A8.5 behaviour.
+            controlled_chains: Vec::new(),
+            itime: None,
         }
     }
 }
@@ -389,6 +409,12 @@ fn parse_range(field: &'static str, value: &str) -> Result<(u32, u32), WireGuard
 /// keys are rejected (D-36: no silent ignoring of protocol fields);
 /// negative values rejected per the reference parser; Jmin > Jmax
 /// rejected per reference commit 08fe3d33.
+///
+/// The v1.5-only keys (`J1`-`J3`, `Itime`) are accepted for backward
+/// compatibility (ROADMAP stage 6 «актуальные версии с обратной
+/// совместимостью»): the reference device still parses them through the
+/// same tag grammar (device_v1 `uapi.go`:416-443), though the protocol
+/// removed them in v2+.
 pub fn parse_amneziawg_params(lines: &[String]) -> Result<AmneziaWGParams, WireGuardConfigError> {
     let mut params = AmneziaWGParams::default();
     for line in lines {
@@ -507,6 +533,32 @@ pub fn parse_amneziawg_params(lines: &[String]) -> Result<AmneziaWGParams, WireG
                     _ => "I5",
                 };
                 params.chains.push((field, parse_obf_chain(field, value)?));
+            }
+            // AWG v1.5 backward compatibility (ROADMAP stage 6): the
+            // controlled-junk chains share the I1-I5 tag grammar (the
+            // reference parses both through one
+            // `ParseTagJunkGenerator`, device_v1 `uapi.go`:403-429).
+            "J1" | "J2" | "J3" => {
+                let field: &'static str = match key {
+                    "J1" => "J1",
+                    "J2" => "J2",
+                    _ => "J3",
+                };
+                params
+                    .controlled_chains
+                    .push((field, parse_obf_chain(field, value)?));
+            }
+            "Itime" => {
+                // Seconds (reference `uapi.go`:436-442: ParseInt then
+                // `time.Duration(itime) * time.Second`); negatives fail
+                // closed through the shared numeric-obf error shape.
+                let secs: u64 =
+                    value
+                        .parse()
+                        .map_err(|_| WireGuardConfigError::NegativeObfField {
+                            field: key.to_owned(),
+                        })?;
+                params.itime = Some(secs);
             }
             _ => {
                 return Err(WireGuardConfigError::UnknownInterfaceField {
@@ -816,6 +868,47 @@ mod tests {
         assert_eq!((p.s1, p.s4), (12, 12));
         assert_eq!(p.h1, UintRange::new(1));
         assert_eq!(p.h4, UintRange::new(4));
+    }
+
+    /// A8.5: v1.5 backward-compat keys (ROADMAP stage 6) — J1-J3 share
+    /// the I1-I5 tag grammar; Itime is seconds.
+    #[test]
+    fn amneziawg_v15_keys_parse() {
+        let lines = conf_lines(&[
+            ("Jc", "5"),
+            ("I1", "<r 2><b 0xdeadbeef>"),
+            ("J1", "<b 0xdeadbeef>"),
+            ("J2", "<rc 4>"),
+            ("J3", "<rd 3>"),
+            ("Itime", "9"),
+        ]);
+        let p = parse_amneziawg_params(&lines).expect("v1.5 keys must parse");
+        assert_eq!(p.chains.len(), 1);
+        assert_eq!(p.chains[0].0, "I1");
+        assert_eq!(p.controlled_chains.len(), 3);
+        assert_eq!(p.controlled_chains[0].0, "J1");
+        assert_eq!(p.controlled_chains[1].0, "J2");
+        assert_eq!(p.controlled_chains[2].0, "J3");
+        assert_eq!(p.itime, Some(9));
+    }
+
+    #[test]
+    fn amneziawg_v15_bad_values_rejected() {
+        // Negative / non-numeric itime fails closed (the shared numeric
+        // obf error shape).
+        let err = parse_amneziawg_params(&conf_lines(&[("Itime", "-1")]))
+            .expect_err("negative itime must fail");
+        assert!(matches!(err, WireGuardConfigError::NegativeObfField { .. }));
+        let err = parse_amneziawg_params(&conf_lines(&[("Itime", "x")]))
+            .expect_err("non-numeric itime must fail");
+        assert!(matches!(err, WireGuardConfigError::NegativeObfField { .. }));
+        // Unknown tag inside a controlled chain fails closed.
+        let err = parse_amneziawg_params(&conf_lines(&[("J2", "<x 1>")]))
+            .expect_err("unknown tag must fail");
+        assert!(matches!(
+            err,
+            WireGuardConfigError::UnsupportedObfTag { .. }
+        ));
     }
 
     /// H fields accept the reference UintRange grammar: single value or
