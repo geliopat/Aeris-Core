@@ -47,6 +47,7 @@ dependencies = [
  "aeris-h2",
  "aeris-hysteria2",
  "aeris-kcp",
+ "aeris-ntp",
  "aeris-reality",
  "aeris-shadowsocks-core",
  "aeris-shadowsocks2022",
@@ -204,9 +205,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-ntp"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "aeris-reality"
 version = "0.1.0"
 dependencies = [
+ "aeris-ntp",
  "aeris-tls",
  "aeris-vless",
  "aws-lc-rs",

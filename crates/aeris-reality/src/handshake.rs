@@ -194,13 +194,11 @@ pub fn build_reality_client_hello(config: &RealityConfig) -> Result<RealityClien
     // 9. Seal session ID.
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&client_random[20..32]);
-    let timestamp = u32::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-    )
-    .unwrap_or_default();
+    // Session-ID timestamp through the NTP offset store (parity: mihomo
+    // reality.go uses ntp.Now; zero offset ⇒ bare system clock). The
+    // u32 cast keeps the fail-safe form: a non-representable value seals
+    // with 0 rather than failing the handshake.
+    let timestamp = u32::try_from(aeris_ntp::now_unix()).unwrap_or_default();
     let sealed = seal_session_id(
         &auth_key,
         &nonce,

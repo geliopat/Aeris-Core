@@ -32,6 +32,11 @@ tokio = { version = "=1.54.1", default-features = false, features = ["io-util", 
 # registry is pure data (no crypto), so the edge is cheap.
 aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
 
+# NTP offset store (parity slice A3): the session-ID timestamp reads through
+# aeris_ntp::now_unix (mihomo parity: reality.go wires ntp.Now). All crate
+# dependencies are already in the workspace lock graph (DEPENDENCY-POLICY).
+aeris-ntp = { version = "=0.1.0", path = "../aeris-ntp" }
+
 # Error handling: typed errors without secret leakage.
 thiserror = "=2.0.18"
 

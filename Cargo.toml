@@ -33,6 +33,7 @@ members = [
     "crates/aeris-wfp",
     "crates/aeris-iphlpapi",
     "crates/aeris-rips",
+    "crates/aeris-ntp",
 ]
 # Vendored forks consumed via [patch.crates-io] below; kept out of the
 # workspace so their own test suites can run independently.

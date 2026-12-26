@@ -3,8 +3,8 @@
 # VLESS-over-XHTTP h1 packet-up, VLESS-over-XHTTP/3, VLESS UDP, VLESS-over-
 # XHTTP stream-up/stream-one, VMess-over-TLS TCP/UDP, GUN/grpc, A1 REALITY/
 # TLS protocol compositions: VMess+REALITY, Trojan+REALITY, SS2022+REALITY,
-# SS2022+TLS). The reference is used as a black-box server only; nothing is
-# ported into Aeris (clean room).
+# SS2022+TLS, A3 VMess NTP-time skew proofs). The reference is used as a
+# black-box server only; nothing is ported into Aeris (clean room).
 #
 # Usage:
 #   pwsh tools/run-xray-interop.ps1 [-XraySrc <dir>] [-SkipBuild]
@@ -253,6 +253,21 @@ Write-Host "`n=== aeris-connect SS2022+TLS composition interop ===" -ForegroundC
 cargo test -p aeris-connect --test reality_compose_interop ss2022_tls_interop -- --test-threads=1 --nocapture
 $composeSs2022TlsExit = $LASTEXITCODE
 
-$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0 -or $wsHttpExit -ne 0 -or $grpcExit -ne 0 -or $composeVmessExit -ne 0 -or $composeTrojanExit -ne 0 -or $composeSs2022RealityExit -ne 0 -or $composeSs2022TlsExit -ne 0) { 1 } else { 0 }
-Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit wsHttp=$wsHttpExit grpc=$grpcExit composeVmess=$composeVmessExit composeTrojan=$composeTrojanExit composeSs2022Reality=$composeSs2022RealityExit composeSs2022Tls=$composeSs2022TlsExit"
+# 4t. A3 VMess NTP-время (парити-программа): офсет-стор → VMess AEAD auth
+#     timestamp → реальный Xray (окно ±120 с, aead/authid.go:110); плюс
+#     REALITY maxTimeDiff-гейт сессия-ID timestamp (паритет mihomo
+#     reality.go: ntp.Now). Покрытие: фейк-NTP с корректным временем
+#     (сервис → стор → провод → приёмка); офсет ±150 с → отказ сервера
+#     ("invalid timestamp, perhaps unsynchronized time") → EOF на первом
+#     I/O; REALITY maxTimeDiff=30000 + skew 60 с → сервер отвергает
+#     сессию (fallback на dest) → клиентский хендшейк падает; корректное
+#     время → PASS во всех фазах.
+Write-Host "`n=== aeris-connect VMess NTP interop ===" -ForegroundColor Cyan
+# --test-threads=1: тесты поднимают Xray-процесс и делят глобальный
+# офсет-стор; параллельный старт гоняет free_port/конфиг-запись.
+cargo test -p aeris-connect --test vmess_ntp_interop -- --test-threads=1 --nocapture
+$ntpExit = $LASTEXITCODE
+
+$exit = if ($vlessExit -ne 0 -or $xhttpExit -ne 0 -or $h3Exit -ne 0 -or $udpExit -ne 0 -or $streamExit -ne 0 -or $connectExit -ne 0 -or $connectXhttpExit -ne 0 -or $realityExit -ne 0 -or $connectRealityExit -ne 0 -or $visionExit -ne 0 -or $connectXhttpRealityExit -ne 0 -or $connectXhttpStreamUpExit -ne 0 -or $connectXhttpPacketUpExit -ne 0 -or $vmessExit -ne 0 -or $trojanExit -ne 0 -or $ss2022Exit -ne 0 -or $wsHttpExit -ne 0 -or $grpcExit -ne 0 -or $composeVmessExit -ne 0 -or $composeTrojanExit -ne 0 -or $composeSs2022RealityExit -ne 0 -or $composeSs2022TlsExit -ne 0 -or $ntpExit -ne 0) { 1 } else { 0 }
+Write-Host "Interop test exit codes: vless=$vlessExit xhttp=$xhttpExit h3=$h3Exit udp=$udpExit stream=$streamExit connect=$connectExit connectXhttp=$connectXhttpExit reality=$realityExit connectReality=$connectRealityExit vision=$visionExit connectXhttpReality=$connectXhttpRealityExit connectXhttpStreamUp=$connectXhttpStreamUpExit connectXhttpPacketUp=$connectXhttpPacketUpExit vmess=$vmessExit trojan=$trojanExit ss2022=$ss2022Exit wsHttp=$wsHttpExit grpc=$grpcExit composeVmess=$composeVmessExit composeTrojan=$composeTrojanExit composeSs2022Reality=$composeSs2022RealityExit composeSs2022Tls=$composeSs2022TlsExit ntp=$ntpExit"
 exit $exit

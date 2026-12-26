@@ -59,6 +59,13 @@ aeris-wireguard = { version = "=0.1.0", path = "../aeris-wireguard" }
 # codec/session crate (oracle-verified against the sing-vmess reference). No
 # new crypto surface — the crate only wires the dispatcher.
 aeris-vmess = { version = "=0.1.0", path = "../aeris-vmess" }
+# NTP offset store (parity slice A3): consumers read the VMess auth
+# timestamp and the REALITY session-ID timestamp through aeris_ntp::now_unix
+# (mihomo parity: ntp.Now is wired unconditionally; the offset defaults to 0,
+# so behavior without a running sync service is unchanged). The crate's
+# dependencies (aws-lc-rs, tokio, thiserror) are all already in the
+# workspace lock graph — no new dependency node (DEPENDENCY-POLICY).
+aeris-ntp = { version = "=0.1.0", path = "../aeris-ntp" }
 # Trojan node dispatch (PROTO-02, P1 slice B): the proven aeris-trojan
 # codec/session crate (oracle-verified against the Xray cb0b20e reference,
 # cross-checked with Mihomo af0c8cd6). The crate's only dependency (sha2

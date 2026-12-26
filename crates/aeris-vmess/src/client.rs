@@ -53,7 +53,9 @@ impl Rng for OsRng {
     }
 }
 
-/// Current Unix time in seconds (system clock; NTP sync is out of scope).
+/// Current Unix time in seconds (system clock). NTP-offset-aware callers
+/// use `aeris_ntp::now_unix()` and [`HandshakeMaterial::generate_with_time`]
+/// instead; this bare-clock form is the zero-offset default.
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -81,11 +83,17 @@ pub struct HandshakeMaterial {
 }
 
 impl HandshakeMaterial {
-    /// Generate production material from the OS CSPRNG and system clock.
+    /// Generate production material from the OS CSPRNG and the supplied
+    /// Unix timestamp.
+    ///
+    /// Time is injected explicitly (codec purity — the reference wires
+    /// `ClientWithTimeFunc(ntp.Now)` the same way): callers pass
+    /// `aeris_ntp::now_unix()` for NTP-offset awareness, or the bare
+    /// system clock via [`now_unix`].
     ///
     /// Padding length follows the reference `mRand.Intn(16)` (0..=15).
     /// Fail-closed on CSPRNG failure.
-    pub fn generate(rng: &mut dyn Rng) -> Result<Self> {
+    pub fn generate_with_time(rng: &mut dyn Rng, unix_time: i64) -> Result<Self> {
         let mut auth_rand4 = [0u8; 4];
         rng.fill_random(&mut auth_rand4)?;
         let mut conn_nonce = [0u8; 8];
@@ -108,8 +116,17 @@ impl HandshakeMaterial {
             request_nonce,
             response_header: response_header[0],
             padding,
-            unix_time: now_unix(),
+            unix_time,
         })
+    }
+
+    /// Generate production material from the OS CSPRNG and the system clock.
+    ///
+    /// Byte-identical to the pre-NTP behavior (zero offset ⇒
+    /// `aeris_ntp::now_unix() == now_unix()`); kept for callers that do
+    /// not wire the NTP offset store.
+    pub fn generate(rng: &mut dyn Rng) -> Result<Self> {
+        Self::generate_with_time(rng, now_unix())
     }
 }
 

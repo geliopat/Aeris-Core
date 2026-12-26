@@ -1,0 +1,31 @@
+[package]
+name = "aeris-ntp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# OS randomness for the SNTP TransmitTime quirk field (D-30: aws-lc-rs only).
+# Pinned to the same version as aeris-reality/aeris-tls (single-version graph).
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
+
+# Async UDP exchange + the sync service loop (runtime I/O only, no crypto).
+# Same pinned version as the rest of the workspace; `net` (UdpSocket),
+# `time` (timeout/sleep), `rt` (spawn), `sync` (Notify).
+tokio = { version = "=1.54.1", default-features = false, features = ["net", "time", "rt", "sync"] }
+
+# Typed errors without secret leakage (workspace convention).
+thiserror = "=2.0.18"
+
+[dev-dependencies]
+# Async test runtime (macros + multi-thread for the service tests).
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+# Vector fixture parsing (same pinned version as aeris-xhttp).
+serde_json = "=1.0.157"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

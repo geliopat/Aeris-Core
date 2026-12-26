@@ -610,7 +610,8 @@ pub async fn connect_vmess(
     let stream = dial_stream(spec, transport, &tls).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
-        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+        aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
+            .map_err(ConnectError::Vmess)?;
     vmess_client(spec)?
         .connect_tcp(stream, spec.target.port, &address, &material, rng)
         .await
@@ -634,7 +635,8 @@ pub async fn connect_vmess_udp(
     let stream = dial_stream(spec, transport, &tls).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
-        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+        aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
+            .map_err(ConnectError::Vmess)?;
     vmess_client(spec)?
         .connect_udp(stream, spec.target.port, &address, &material, rng)
         .await
@@ -658,7 +660,8 @@ pub async fn connect_vmess_packet_addr(
     let stream = dial_stream(spec, transport, &tls).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
-        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+        aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
+            .map_err(ConnectError::Vmess)?;
     vmess_client(spec)?
         .connect_packet_addr(stream, &material, rng)
         .await
@@ -686,7 +689,8 @@ pub async fn connect_vmess_xudp(
     let stream = dial_stream(spec, transport, &tls).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
-        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+        aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
+            .map_err(ConnectError::Vmess)?;
     vmess_client(spec)?
         .connect_xudp(stream, global_id, &material, rng)
         .await
@@ -757,7 +761,8 @@ pub async fn connect_vmess_reality(
     let stream = dial_reality_stream(spec, deadline).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
-        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+        aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
+            .map_err(ConnectError::Vmess)?;
     vmess_client(spec)?
         .connect_tcp(stream, spec.target.port, &address, &material, rng)
         .await
@@ -781,7 +786,8 @@ pub async fn connect_vmess_reality_udp(
     let stream = dial_reality_stream(spec, deadline).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
-        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+        aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
+            .map_err(ConnectError::Vmess)?;
     vmess_client(spec)?
         .connect_udp(stream, spec.target.port, &address, &material, rng)
         .await
@@ -803,7 +809,8 @@ pub async fn connect_vmess_reality_packet_addr(
     let stream = dial_reality_stream(spec, deadline).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
-        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+        aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
+            .map_err(ConnectError::Vmess)?;
     vmess_client(spec)?
         .connect_packet_addr(stream, &material, rng)
         .await
@@ -830,7 +837,8 @@ pub async fn connect_vmess_reality_xudp(
     let stream = dial_reality_stream(spec, deadline).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
-        aeris_vmess::HandshakeMaterial::generate(&mut rng).map_err(ConnectError::Vmess)?;
+        aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
+            .map_err(ConnectError::Vmess)?;
     vmess_client(spec)?
         .connect_xudp(stream, global_id, &material, rng)
         .await

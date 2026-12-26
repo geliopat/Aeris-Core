@@ -1,0 +1,238 @@
+{
+  "decode": [
+    {
+      "q32_hex": "0000000000000000",
+      "nanos": 0,
+      "secs": 0
+    },
+    {
+      "q32_hex": "0000000000000001",
+      "nanos": 0,
+      "secs": 0
+    },
+    {
+      "q32_hex": "0000000000000002",
+      "nanos": 0,
+      "secs": 0
+    },
+    {
+      "q32_hex": "0000000000000005",
+      "nanos": 1,
+      "secs": 0
+    },
+    {
+      "q32_hex": "000000000000000b",
+      "nanos": 3,
+      "secs": 0
+    },
+    {
+      "q32_hex": "000000007fffffff",
+      "nanos": 500000000,
+      "secs": 0
+    },
+    {
+      "q32_hex": "0000000080000000",
+      "nanos": 500000000,
+      "secs": 0
+    },
+    {
+      "q32_hex": "00000000ffffffff",
+      "nanos": 1000000000,
+      "secs": 1
+    },
+    {
+      "q32_hex": "0000000100000000",
+      "nanos": 1000000000,
+      "secs": 1
+    },
+    {
+      "q32_hex": "0000000180000000",
+      "nanos": 1500000000,
+      "secs": 1
+    },
+    {
+      "q32_hex": "83aa7e8000000000",
+      "nanos": 2208988800000000000,
+      "secs": 2208988800
+    },
+    {
+      "q32_hex": "b2d05e00c0000000",
+      "nanos": 3000000000750000000,
+      "secs": 3000000000
+    },
+    {
+      "q32_hex": "f486570000000000",
+      "nanos": 4102444800000000000,
+      "secs": 4102444800
+    },
+    {
+      "q32_hex": "ffffffffffffffff",
+      "nanos": 4294967296000000000,
+      "secs": 4294967296
+    }
+  ],
+  "encode": [
+    {
+      "unix_secs": 0,
+      "unix_nanos": 0,
+      "q32": 9487534653230284800
+    },
+    {
+      "unix_secs": 1,
+      "unix_nanos": 0,
+      "q32": 9487534657525252096
+    },
+    {
+      "unix_secs": 0,
+      "unix_nanos": 1,
+      "q32": 9487534653230284804
+    },
+    {
+      "unix_secs": 0,
+      "unix_nanos": 500000000,
+      "q32": 9487534655377768448
+    },
+    {
+      "unix_secs": 2208988800,
+      "unix_nanos": 0,
+      "q32": 528325232751017984
+    },
+    {
+      "unix_secs": 2208988799,
+      "unix_nanos": 999999999,
+      "q32": 528325232751017980
+    },
+    {
+      "unix_secs": 1700000000,
+      "unix_nanos": 123456789,
+      "q32": 16788979056960527671
+    },
+    {
+      "unix_secs": 1700000000,
+      "unix_nanos": 499999999,
+      "q32": 16788979058577768444
+    },
+    {
+      "unix_secs": 1700000000,
+      "unix_nanos": 500000000,
+      "q32": 16788979058577768448
+    },
+    {
+      "unix_secs": 1700000000,
+      "unix_nanos": 500000001,
+      "q32": 16788979058577768452
+    },
+    {
+      "unix_secs": 1700000000,
+      "unix_nanos": 999999999,
+      "q32": 16788979060725252092
+    },
+    {
+      "unix_secs": 4102444800,
+      "unix_nanos": 0,
+      "q32": 8660656829165993984
+    }
+  ],
+  "parse": [
+    {
+      "name": "symmetric_5s",
+      "origin_unix_nanos": 791011195000000000,
+      "rec_q32_hex": "b2d05e0000000000",
+      "xmt_q32_hex": "b2d05e0a00000000",
+      "recv_unix_nanos": 791011205000000000,
+      "offset_nanos": 5000000000,
+      "rtt_nanos": 0,
+      "time_unix": 791011210,
+      "time_unix_nanos": 791011210000000000
+    },
+    {
+      "name": "skew60_dst1",
+      "origin_unix_nanos": 1700000000000000000,
+      "rec_q32_hex": "e8fe6fbc00000000",
+      "xmt_q32_hex": "e8fe6fbc00000000",
+      "recv_unix_nanos": 1700000001000000000,
+      "offset_nanos": 59500000000,
+      "rtt_nanos": 1000000000,
+      "time_unix": 1700000060,
+      "time_unix_nanos": 1700000060000000000
+    },
+    {
+      "name": "negative_odd",
+      "origin_unix_nanos": 791011190000000000,
+      "rec_q32_hex": "b2d05e0000000000",
+      "xmt_q32_hex": "b2d05e0100000000",
+      "recv_unix_nanos": 791011210000000000,
+      "offset_nanos": 500000000,
+      "rtt_nanos": 19000000000,
+      "time_unix": 791011201,
+      "time_unix_nanos": 791011201000000000
+    },
+    {
+      "name": "fractional_half_sec",
+      "origin_unix_nanos": 791011195000000000,
+      "rec_q32_hex": "b2d05e0080000000",
+      "xmt_q32_hex": "b2d05e0a00000000",
+      "recv_unix_nanos": 791011205000000000,
+      "offset_nanos": 5250000000,
+      "rtt_nanos": 500000000,
+      "time_unix": 791011210,
+      "time_unix_nanos": 791011210000000000
+    },
+    {
+      "name": "causality_violation",
+      "origin_unix_nanos": 791011195000000000,
+      "rec_q32_hex": "b2d05e1400000000",
+      "xmt_q32_hex": "b2d05e0000000000",
+      "recv_unix_nanos": 791011205000000000,
+      "offset_nanos": 10000000000,
+      "rtt_nanos": 30000000000,
+      "time_unix": 791011200,
+      "time_unix_nanos": 791011200000000000
+    },
+    {
+      "name": "pre_epoch_server",
+      "origin_unix_nanos": -608988805000000000,
+      "rec_q32_hex": "5f5e100000000000",
+      "xmt_q32_hex": "5f5e100500000000",
+      "recv_unix_nanos": -608988795000000000,
+      "offset_nanos": 2500000000,
+      "rtt_nanos": 5000000000,
+      "time_unix": -608988795,
+      "time_unix_nanos": -608988795000000000
+    }
+  ],
+  "requests": [
+    {
+      "rand_hex": "0000000000000000",
+      "request_hex": "e30000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "mode": 3,
+      "version": 4,
+      "leap": 3,
+      "livn_mode": 227
+    },
+    {
+      "rand_hex": "ffffffffffffffff",
+      "request_hex": "e3000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffff",
+      "mode": 3,
+      "version": 4,
+      "leap": 3,
+      "livn_mode": 227
+    },
+    {
+      "rand_hex": "deadbeef01020304",
+      "request_hex": "e3000000000000000000000000000000000000000000000000000000000000000000000000000000deadbeef01020304",
+      "mode": 3,
+      "version": 4,
+      "leap": 3,
+      "livn_mode": 227
+    },
+    {
+      "rand_hex": "123456789abcdf00",
+      "request_hex": "e3000000000000000000000000000000000000000000000000000000000000000000000000000000123456789abcdf00",
+      "mode": 3,
+      "version": 4,
+      "leap": 3,
+      "livn_mode": 227
+    }
+  ]
+}
