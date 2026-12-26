@@ -127,3 +127,201 @@ async fn system_store_rejects_self_signed_server() {
         "server handshake aborts when client rejects"
     );
 }
+
+// ---- A7-3: protocol-version pin differential (shadow-tls v1 parity) ----
+//
+// The fork keeps the negotiated-version accessor `pub(crate)` (D-33: no
+// fork-surface additions), so the TLS 1.2 pin of
+// `aeris_tls::system_client_config_tls12` is proven FUNCTIONALLY as a
+// client×server matrix:
+//   1. TLS 1.2-only client  × TLS 1.2-only server  → success + data echo;
+//   2. TLS 1.2-only client  × TLS 1.3-only server  → failure (no overlap);
+//   3. default client (1.2+1.3) × TLS 1.3-only server → success (CONTROL:
+//      proves case 2's failure is version-driven, not incidental).
+
+/// Client config pinned to TLS 1.2 exclusively, mirroring the internal
+/// builder of `aeris_tls::system_client_config_tls12` but with the test
+/// root store instead of the platform store (the version pin is the test
+/// subject; the trust-store surface is covered by the tests above).
+fn tls12_pinned_client_config(certs: Vec<CertificateDer<'static>>) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    for c in certs {
+        roots.add(c).unwrap();
+    }
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    // Same cipher-order surface as the production builder (Chromium order).
+    aeris_tls::apply_chromium_cipher_order(&mut provider);
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .expect("TLS 1.2 pin must be accepted (aws-lc-rs tls12 feature)")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+/// Server config pinned to an explicit version list.
+fn server_config_pinned(
+    cert: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> ServerConfig {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .expect("version pin must be accepted")
+        .with_no_client_auth()
+        .with_single_cert(cert, key)
+        .expect("valid self-signed server config")
+}
+
+/// Case 1: TLS 1.2-only client completes a full handshake + data echo
+/// against a TLS 1.2-only server (v1 camouflage path parity).
+#[tokio::test]
+async fn tls12_pinned_client_handshakes_with_tls12_server() {
+    let (certs, key) = self_signed();
+    let acceptor = TlsAcceptor::from(Arc::new(server_config_pinned(
+        certs.clone(),
+        key,
+        &[&rustls::version::TLS12],
+    )));
+    let client_config = tls12_pinned_client_config(certs);
+
+    let (client_stream, server_stream) = duplex(8 * 1024);
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+
+    let server_task = async {
+        let mut tls = acceptor
+            .accept(server_stream)
+            .await
+            .expect("server accepts TLS 1.2 handshake");
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf)
+            .await
+            .expect("server reads request");
+        tls.write_all(&buf).await.expect("server echoes");
+    };
+    let client_task = async {
+        let connector = TlsConnector::from(client_config);
+        let mut tls = connector
+            .connect(server_name, client_stream)
+            .await
+            .expect("client connects over TLS 1.2");
+        tls.write_all(b"ping").await.expect("client writes");
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await.expect("client reads echo");
+        buf
+    };
+
+    let (_, echo) = tokio::join!(server_task, client_task);
+    assert_eq!(&echo, b"ping");
+}
+
+/// Case 2: TLS 1.2-only client REJECTS a TLS 1.3-only server (no version
+/// overlap — fail-closed, the pin cannot be silently ignored). The client
+/// trusts the server certificate, so the ONLY possible failure cause is
+/// the version mismatch (the client never reaches certificate
+/// verification — it fails at version negotiation before any
+/// ServerHello).
+#[tokio::test]
+async fn tls12_pinned_client_fails_against_tls13_server() {
+    let (certs, key) = self_signed();
+    let client_certs = certs.clone();
+    let acceptor = TlsAcceptor::from(Arc::new(server_config_pinned(
+        certs,
+        key,
+        &[&rustls::version::TLS13],
+    )));
+    let client_config = tls12_pinned_client_config(client_certs);
+
+    let (client_stream, server_stream) = duplex(8 * 1024);
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+
+    let client_task = async {
+        let connector = TlsConnector::from(client_config);
+        connector
+            .connect(server_name, client_stream)
+            .await
+            .map(|_| ())
+    };
+    let server_task = async { acceptor.accept(server_stream).await.map(|_| ()) };
+
+    let (_server_result, client_result) = tokio::join!(server_task, client_task);
+    assert!(
+        client_result.is_err(),
+        "TLS 1.2-only client must not handshake with a TLS 1.3-only server"
+    );
+    // The failure text must be version-negotiation driven, not
+    // certificate-driven (the client trusts the cert; D-54: фиксируем
+    // ПРИЧИНУ, не только факт). The fork maps a no-overlap rejection to
+    // `AlertReceived` → "received fatal alert: HandshakeFailure"
+    // (third_party/rustls/src/error.rs:989).
+    let err_text = client_result
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(
+        err_text.contains("alert") || err_text.contains("version") || err_text.contains("protocol"),
+        "failure must be version-negotiation driven (alert), not certificate-driven: {err_text}"
+    );
+    assert!(
+        !err_text.contains("certificate") && !err_text.contains("certified"),
+        "failure must NOT be certificate-driven: {err_text}"
+    );
+}
+
+/// Case 3 (CONTROL): the default client (safe range 1.2+1.3) succeeds
+/// against a TLS 1.3-only server — proves case 2's failure is driven by
+/// the client's TLS 1.2 pin, not by the server pin or the fixtures.
+#[tokio::test]
+async fn default_client_succeeds_against_tls13_server() {
+    let (certs, key) = self_signed();
+    let acceptor = TlsAcceptor::from(Arc::new(server_config_pinned(
+        certs.clone(),
+        key,
+        &[&rustls::version::TLS13],
+    )));
+
+    let mut roots = rustls::RootCertStore::empty();
+    for c in certs {
+        roots.add(c).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client_config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("safe default versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+
+    let (client_stream, server_stream) = duplex(8 * 1024);
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+
+    let server_task = async {
+        let mut tls = acceptor
+            .accept(server_stream)
+            .await
+            .expect("server accepts TLS 1.3 handshake");
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf)
+            .await
+            .expect("server reads request");
+        tls.write_all(&buf).await.expect("server echoes");
+    };
+    let client_task = async {
+        let connector = TlsConnector::from(client_config);
+        let mut tls = connector
+            .connect(server_name, client_stream)
+            .await
+            .expect("client connects over TLS 1.3");
+        tls.write_all(b"ping").await.expect("client writes");
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await.expect("client reads echo");
+        buf
+    };
+
+    let (_, echo) = tokio::join!(server_task, client_task);
+    assert_eq!(&echo, b"ping");
+}

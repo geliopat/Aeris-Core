@@ -19,6 +19,8 @@ members = [
     "crates/aeris-vmess",
     "crates/aeris-trojan",
     "crates/aeris-shadowsocks2022",
+    "crates/aeris-shadowsocks-core",
+    "crates/aeris-shadowtls-core",
     "crates/aeris-hysteria2",
     "crates/aeris-tuic",
     "crates/aeris-anytls",

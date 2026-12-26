@@ -109,6 +109,11 @@ enum ErrorKind {
     /// error text is structural only (protocol-version negotiation); it
     /// never carries key material (AGENTS §2).
     Ech(String),
+    /// The client-config builder rejected a protocol-version plan
+    /// (A7-3: the TLS 1.2 pin for shadow-tls v1). The rustls error text
+    /// is structural only (cipher-suite/version usability); it never
+    /// carries key material (AGENTS §2).
+    Versions(String),
 }
 
 impl Error {
@@ -127,6 +132,11 @@ impl Error {
             kind: ErrorKind::Ech(msg.into()),
         }
     }
+    fn versions(msg: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Versions(msg.into()),
+        }
+    }
 
     /// A short, stable, non-secret description of the failure category.
     #[must_use]
@@ -135,6 +145,7 @@ impl Error {
             ErrorKind::TrustStore(_) => "trust-store",
             ErrorKind::Io(_) => "io",
             ErrorKind::Ech(_) => "ech",
+            ErrorKind::Versions(_) => "versions",
         }
     }
 }
@@ -145,6 +156,7 @@ impl fmt::Display for Error {
             ErrorKind::TrustStore(m) => write!(f, "trust store error: {m}"),
             ErrorKind::Io(e) => write!(f, "io error: {e}"),
             ErrorKind::Ech(m) => write!(f, "tls ech config error: {m}"),
+            ErrorKind::Versions(m) => write!(f, "tls version config error: {m}"),
         }
     }
 }
@@ -217,6 +229,57 @@ pub fn system_client_config_with_ech(
     shuffle: bool,
     ech: Option<rustls::client::EchMode>,
 ) -> Result<ClientConfig> {
+    build_client_config(
+        profile,
+        shuffle,
+        match ech {
+            Some(mode) => VersionPlan::Ech(mode),
+            None => VersionPlan::Default,
+        },
+    )
+}
+
+/// TLS 1.2-only variant (A7-3 `shadow-tls-opts`, v1 parity): pins the
+/// supported protocol versions to TLS 1.2 exclusively.
+///
+/// Parity basis: mihomo `NewShadowTLS` client path @ `af0c8cd6`
+/// (`protocol/client.go`: `MinVersion = TLS 1.2` + v1 → `MaxVersion =
+/// TLS 1.2`) — the v1 camouflage handshake is a passthrough TLS 1.2
+/// handshake. ECH is NOT attachable here: the fork's `with_ech` pins
+/// TLS 1.3 only, and the A7 design gives shadow-tls priority over ECH
+/// (ECH silently ignored when both are configured — the caller drops
+/// the ECH mode before reaching this constructor).
+///
+/// The remaining surfaces (trust store, cipher/extension order, GREASE)
+/// are identical to [`system_client_config_with_profile_and_shuffle`].
+pub fn system_client_config_tls12(
+    profile: Option<&fingerprints::BrowserProfile>,
+    shuffle: bool,
+) -> Result<ClientConfig> {
+    build_client_config(profile, shuffle, VersionPlan::Tls12Only)
+}
+
+/// Protocol-version selection for the shared client-config builder
+/// (A7-3 refactor: the ECH variant grew a version pin without
+/// duplicating the trust-store/cipher/extension pipeline).
+enum VersionPlan {
+    /// Safe default version range (TLS 1.2 + 1.3), no ECH.
+    Default,
+    /// ECH mode at builder time; the fork pins TLS 1.3 only (A4.4).
+    Ech(rustls::client::EchMode),
+    /// TLS 1.2 only (shadow-tls v1 parity — A7-3).
+    Tls12Only,
+}
+
+/// Shared client-config builder: platform trust store (fail-closed),
+/// aws-lc-rs provider with the profile/Chromium cipher order, the
+/// selected [`VersionPlan`], profile/Chromium extension order and the
+/// GREASE slice. All public constructors delegate here.
+fn build_client_config(
+    profile: Option<&fingerprints::BrowserProfile>,
+    shuffle: bool,
+    plan: VersionPlan,
+) -> Result<ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
 
@@ -256,15 +319,23 @@ pub fn system_client_config_with_ech(
     }
 
     let builder = ClientConfig::builder_with_provider(std::sync::Arc::new(provider));
-    // A4.4: ECH pins TLS 1.3 only (fork `with_ech` contract); without ECH
-    // the safe default version range is kept.
-    let builder = match ech {
-        Some(mode) => builder
+    // A4.4: ECH pins TLS 1.3 only (fork `with_ech` contract); A7-3: the
+    // TLS 1.2 pin replaces the safe default range for shadow-tls v1;
+    // without a plan the safe default version range is kept.
+    let builder = match plan {
+        VersionPlan::Ech(mode) => builder
             .with_ech(mode)
             .map_err(|e| Error::ech(format!("ECH mode rejected by config builder: {e}")))?,
-        None => builder
+        VersionPlan::Default => builder
             .with_safe_default_protocol_versions()
             .expect("aws-lc-rs provider supports safe default protocol versions"),
+        VersionPlan::Tls12Only => builder
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .map_err(|e| {
+                Error::versions(format!(
+                    "TLS 1.2 version pin rejected by config builder: {e}"
+                ))
+            })?,
     };
     let mut config = builder.with_root_certificates(roots).with_no_client_auth();
     match profile.and_then(|p| p.extension_order) {
@@ -367,6 +438,31 @@ mod tests {
         let e = Error::ech("boom");
         assert_eq!(e.kind(), "ech");
         assert!(e.to_string().contains("ech"));
+    }
+
+    // ---- A7-3: TLS 1.2-only variant (shadow-tls v1 parity) ----
+
+    /// Error-kind stability for the version-pin variant (non-secret text).
+    #[test]
+    fn versions_error_kind_is_stable_and_non_secret() {
+        let e = Error::versions("boom");
+        assert_eq!(e.kind(), "versions");
+        assert!(e.to_string().contains("version"));
+    }
+
+    /// The TLS 1.2 constructor builds on the platform trust store and keeps
+    /// the same emulation presets as the default variant (cipher order via
+    /// the provider, Chromium extension order + GREASE off). The version pin
+    /// itself is proven functionally in `tests/interop.rs` (the fork keeps
+    /// the version accessor `pub(crate)` — D-33: no fork surface additions).
+    #[test]
+    fn system_client_config_tls12_builds_with_presets() {
+        let config = system_client_config_tls12(None, false).expect("system trust store available");
+        assert_eq!(
+            config.browser_extension_order, CHROMIUM_EXTENSION_ORDER,
+            "browser extension order preset must be attached to the TLS 1.2 config"
+        );
+        assert!(!config.browser_grease, "GREASE off for the None profile");
     }
 
     /// Hand-built VALID EchConfigList for unit tests (D-54 fixture).

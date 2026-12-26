@@ -28,10 +28,33 @@
 //! * `reality-opts` on a Trojan node — [`ConnectError::Unsupported`]: the
 //!   REALITY composition for Trojan is a scheduled follow-up (the Aeris
 //!   REALITY API surface is VLESS-shaped today), not a silent passthrough.
-//! * Mihomo-only Trojan add-ons — `ss-opts` (trojan-go compatibility),
-//!   `shadow-tls-opts`, `restls-opts`, `jls-opts`, `ech-opts` —
+//! * `ss-opts` (A7-2) — ОБСЛУЖИВАЕТСЯ: Shadowsocks classic stream layer
+//!   ([`aeris_shadowsocks_core`], чистая комната mihomo
+//!   `transport/shadowsocks` @ `af0c8cd6`); проводка —
+//!   [`TrojanDataStream`] (после network-апгрейда, ПЕРЕД trojan-заголовком
+//!   — паритет `streamConnContext`). Семейства вне текущего графа
+//!   зависимостей (CCM/XCHACHA/CHACHA8/RC4/CFB) — fail-closed
+//!   (`Unsupported`, строгее mihomo; очередь A2 + DEPENDENCY-POLICY ревью).
+//! * Mihomo-only Trojan add-ons — `restls-opts`, `jls-opts` —
 //!   [`ConnectError::Unsupported`]: transport-level add-ons outside the
-//!   protocol codec; parity is a P2 queue item.
+//!   protocol codec; парити-очередь A7 (см. журнал «A7 ДИЗАЙН»:
+//!   restls — физический блокер D-36, jls — форк-ворк-айтем).
+//! * `shadow-tls-opts` (A7-3) — ОБСЛУЖИВАЕТСЯ: [`parse_shadow_tls_opts`]
+//!   → [`aeris_shadowtls_core::Spec`] (чистая комната mihomo
+//!   `transport/shadowtls` @ `af0c8cd6`). v1 — passthrough-хендшейк с
+//!   TLS 1.2-пином ([`aeris_tls::system_client_config_tls12`], пароль не
+//!   используется); v2 — tee-хеш рукопожатия + app-data фрейминг
+//!   ([`aeris_shadowtls_core::HashTee`] / `V2Stream` в пути
+//!   [`crate::dial_transport`]). v3 — ОТЛОЖЕН (форк-ворк-айтем, та же
+//!   очередь, что jls): `version: 3` — fail-closed [`Unsupported`]
+//!   (строже mihomo, D-36 честная фиксация). ECH при активном
+//!   shadow-tls игнорируется без ошибки (приоритет ShadowTLS — D-A7-3).
+//! * `ech-opts` (A7-1) — ОБСЛУЖИВАЕТСЯ: общий [`crate::ech`] парсер
+//!   (паритет A4.4/A5/A6) → [`TrojanNodeSpec::ech`]; прод-путь
+//!   [`trojan_client_tls`] (ECH НА БИЛД-ТАЙМЕ). mihomo проводил ECH
+//!   во все три ветки (tcp/ws/grpc — `TLSConfig.ECH`); наш
+//!   [`trojan_client_tls`] — единый билдер конфига (применим ко
+//!   всем сетям: вызывающая сторона передаёт его в `connect_trojan*`).
 //! * `skip-cert-verify` is not wired anywhere in the connect layer (the
 //!   caller supplies the TLS configuration; production uses the system
 //!   store with full verification — there is no downgrade path).
@@ -63,6 +86,7 @@ use std::sync::Arc;
 use aeris_transport::Transport;
 use rustls::ClientConfig;
 
+use crate::ech::EchSpec;
 use crate::{ConnectError, GrpcOpts, NodeNetwork, TargetSpec, WsOpts};
 
 // ---------------------------------------------------------------------------
@@ -72,16 +96,88 @@ use crate::{ConnectError, GrpcOpts, NodeNetwork, TargetSpec, WsOpts};
 /// TLS-upgraded transport stream variant (TCP + TLS, без апгрейда).
 pub type TrojanTlsStream = tokio_rustls::client::TlsStream<aeris_transport::TcpStreamHandle>;
 
-/// Стрим, над которым работает Trojan-сессия (транспортная поверхность P2
-/// среза H): TCP+TLS или WS/HTTPUpgrade-дуплекс ([`crate::TransportStream`];
-/// plain HTTP trojan-транспортом не является — mihomo-курёзность отклоняется
-/// на разборе).
+/// Транспортный стрим после network-апгрейда (без SS-слоя): TCP+TLS или
+/// WS/HTTPUpgrade-дуплекс ([`crate::TransportStream`]; plain HTTP
+/// trojan-транспортом не является — mihomo-курёзность отклоняется на
+/// разборе).
 pub type TrojanStream = crate::TransportStream;
 
+/// Дата-плоскость Trojan-сессии: транспортный стрим ПОСЛЕ network-апгрейда
+/// и (опционально, A7-2) СЛОЕШНЫЙ Shadowsocks classic поверх него.
+///
+/// Паритет mihomo `streamConnContext` (trojan.go @ `af0c8cd6`:180-195):
+/// `ssCipher.StreamConn(c)` применяется К УЖЕ апгрейденному стриму и ДО
+/// `trojan.WriteHeader` — т.е. SS-кадры инкапсулируют и заголовок, и
+/// application-байты сессии. [`TrojanDataStream::Plain`] — инертный путь
+/// (ss-opts отсутствует/выключен): нулевое число ветвлений на вызов.
+///
+/// Оба варианта забксированы (`clippy::large_enum_variant`:
+/// [`TrojanStream`] ≥ 1320 B — WS-вариант; `SsStream` вложенно держит
+/// [`TrojanStream`] + буферы). Одно выделение на соединение — не на
+/// операцию; прецедент `TransportStream::Gun`/`H2`.
+///
+/// Делегирует [`tokio::io::AsyncRead`] / [`AsyncWrite`] (и авто-`Unpin`:
+/// оба варианта Unpin при Unpin [`TrojanStream`]), поэтому сессии
+/// `aeris_trojan` (generic-ные над стримом) принимают его без изменений.
+pub enum TrojanDataStream {
+    /// Апгрейденный транспортный стрим (ss-opts инертен).
+    Plain(Box<TrojanStream>),
+    /// Shadowsocks classic слой (A7-2) поверх апгрейденного стрима.
+    Ss(Box<aeris_shadowsocks_core::SsStream<TrojanStream, aeris_shadowsocks_core::OsRng>>),
+}
+
+impl tokio::io::AsyncRead for TrojanDataStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // Оба варианта — Unpin (SsStream авто-Unpin при Unpin внутреннего
+        // стрима: все поля — Vec/Option/булевы/Cipher/Rng).
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
+            Self::Ss(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for TrojanDataStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
+            Self::Ss(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
+            Self::Ss(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
+            Self::Ss(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
+        }
+    }
+}
+
 /// TCP stream session (Trojan command 1: header + raw bidirectional bytes).
-pub type TrojanTcpSession = aeris_trojan::TrojanTcpSession<TrojanStream>;
+pub type TrojanTcpSession = aeris_trojan::TrojanTcpSession<TrojanDataStream>;
 /// UDP datagram association session (Trojan command 3).
-pub type TrojanUdpSession = aeris_trojan::TrojanUdpSession<TrojanStream>;
+pub type TrojanUdpSession = aeris_trojan::TrojanUdpSession<TrojanDataStream>;
 
 // ---------------------------------------------------------------------------
 // Node spec
@@ -118,6 +214,24 @@ pub struct TrojanNodeSpec {
     /// нодный `alpn` ?? `DefaultWebsocketALPN`; tcp → профиль вызывающей
     /// стороны без изменений).
     pub alpn: Option<Vec<String>>,
+    /// `ech-opts` (A7-1): общий [`crate::ech`] парсер (паритет A4.4/A5/
+    /// A6); ECH входит в TLS-конструкцию ([`trojan_client_tls`],
+    /// НА БИЛД-ТАЙМЕ — форк `with_ech`, TLS 1.3-пин автоматически).
+    pub ech: Option<EchSpec>,
+    /// `ss-opts` (A7-2): Shadowsocks classic stream layer —
+    /// [`aeris_shadowsocks_core::Cipher`] (KDF-ключ СЕКРЕТЕН; Debug
+    /// редуцирует). Проводка — [`TrojanDataStream`] (после
+    /// network-апгрейда, ПЕРЕД trojan-заголовком — паритет mihomo
+    /// `streamConnContext`). Инертен при отсутствии/`enabled: false`.
+    pub ss_cipher: Option<aeris_shadowsocks_core::Cipher>,
+    /// `shadow-tls-opts` (A7-3): [`aeris_shadowtls_core::Spec`]
+    /// (пароль СЕКРЕТЕН — `Spec`'s Debug редуцирует). v1 — TLS-конфиг
+    /// с TLS 1.2-пином ([`trojan_client_tls`]); v2 — tee-хеш +
+    /// фрейминг в [`crate::dial_transport`]. Инертен при отсутствии
+    /// блока; гейта `enabled` НЕТ (асимметрия с ss-opts — паритет
+    /// оркл `ShadowTLSOptions.Parse`: инертность = `password == ""`
+    /// И `version == 0`).
+    pub shadow_tls: Option<aeris_shadowtls_core::Spec>,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -131,6 +245,13 @@ impl std::fmt::Debug for TrojanNodeSpec {
             .field("port", &self.port)
             .field("server_name", &self.server_name)
             .field("udp", &self.udp)
+            // EchSpec сам печатает длину ECHConfigList вместо байтов
+            // (публичные данные DNS-зоны, объёмные — гигиена §2).
+            .field("ech", &self.ech)
+            // Cipher::Debug редуцирует KDF-ключ (СЕКРЕТ — §2).
+            .field("ss_cipher", &self.ss_cipher)
+            // Spec::Debug редуцирует пароль (СЕКРЕТ — §2).
+            .field("shadow_tls", &self.shadow_tls)
             .field("target", &self.target)
             .finish()
     }
@@ -203,23 +324,40 @@ impl TrojanNodeSpec {
             Some(false) => return Err(ConnectError::Unsupported("tls (plaintext)")),
             None => return Err(ConnectError::MissingField("proxies[].tls")),
         }
-        for addon in [
-            "reality-opts",
-            "ss-opts",
-            "shadow-tls-opts",
-            "restls-opts",
-            "jls-opts",
-            "ech-opts",
-        ] {
+        for addon in ["reality-opts", "restls-opts", "jls-opts"] {
             if let Some(v) = obj.get(addon) {
                 // An explicitly disabled/empty block is not a feature
-                // request: `ss-opts: {enabled: false}` / empty objects pass;
-                // anything with content fails closed.
+                // request: empty objects pass; anything with content fails
+                // closed. A7-1: `ech-opts` УБРАН из списка — активный блок
+                // парсится ниже ([`crate::ech::parse_ech`]) и обслуживается
+                // прод-путём [`trojan_client_tls`] (прецедент A5/A6).
+                // A7-2: `ss-opts` ТОЖЕ УБРАН — обслуживается
+                // [`parse_ss_opts`] (гейт mihomo — ключ `enabled`, НЕ
+                // контент-гейт [`crate::addon_enabled`]; задокументированное
+                // расхождение — кандидат фап-фикса, D-A7-2).
+                // A7-3: `shadow-tls-opts` ТОЖЕ УБРАН — обслуживается
+                // [`parse_shadow_tls_opts`] (гейта `enabled` НЕТ — паритет
+                // оркл `ShadowTLSOptions.Parse`; инертность = нулевая
+                // пара password/version). Взаимоисключение оркл
+                // (ShadowTLS/Restls/JLS/REALITY >1 → ошибка) SUBSUMED:
+                // остальные три здесь fail-closed.
                 if crate::addon_enabled(v) {
                     return Err(ConnectError::Unsupported("trojan addon block"));
                 }
             }
         }
+
+        // ech-opts (A7-1): общий парсер (паритет A4.4/A5/A6).
+        let ech = crate::ech::parse_ech(obj)?;
+
+        // ss-opts (A7-2): Shadowsocks classic слой (гейт `enabled` —
+        // паритет mihomo `TrojanSSOption`; семейство → [`Cipher::pick`]).
+        let ss_cipher = parse_ss_opts(obj)?;
+
+        // shadow-tls-opts (A7-3): паритет mihomo `ShadowTLSOptions.Parse`
+        // (гейта `enabled` НЕТ; нормализация версии 0→2; v3 — отложен,
+        // fail-closed `Unsupported`).
+        let shadow_tls = parse_shadow_tls_opts(obj)?;
 
         // SNI (Trojan cards use `sni`; VMess cards use `servername` — the
         // references keep this split, Aeris mirrors it).
@@ -253,6 +391,9 @@ impl TrojanNodeSpec {
             ws_opts,
             grpc_opts,
             alpn,
+            ech,
+            ss_cipher,
+            shadow_tls,
             target,
         })
     }
@@ -261,6 +402,265 @@ impl TrojanNodeSpec {
     pub(crate) fn client(&self) -> aeris_trojan::TrojanClient {
         aeris_trojan::TrojanClient::new(&self.password)
     }
+}
+
+// ---------------------------------------------------------------------------
+// ss-opts parsing (A7-2)
+// ---------------------------------------------------------------------------
+
+/// `ss-opts` (A7-2): Shadowsocks classic stream слой — паритет mihomo
+/// `TrojanSSOption` (trojan.go @ `af0c8cd6`:72-76, 346-358):
+///
+/// * гейт — ключ `enabled` (Go bool; отсутствующий/`false` → инертен).
+///   Это НЕ контент-гейт: блок с контентом, но без `enabled: true`,
+///   инертен (нулевое значение Go `Enabled`) — расхождение с другими
+///   аддонами ([`crate::addon_enabled`]), задокументированное (D-A7-2,
+///   кандидат фап-фикса);
+/// * `enabled: true` + пустой/отсутствующий `password` → ошибка (паритет
+///   "empty password"; пароль — вход KDF, СЕКРЕТ);
+/// * `method` отсутствующий/пустой → "AES-128-GCM" (паритет
+///   trojan.go:350-352);
+/// * метод → [`aeris_shadowsocks_core::Cipher::pick`] (UPPER + алиасы +
+///   KDF MD5-каскад); семейства вне текущего графа зависимостей
+///   (CCM/XCHACHA/CHACHA8/RC4/CFB/оригинальный ChaCha20-8-байт) —
+///   fail-closed [`ConnectError::Unsupported`] (строже mihomo, D-36;
+///   очередь A2 + DEPENDENCY-POLICY ревью).
+///
+/// # Errors
+/// [`ConnectError::InvalidField`] — шейп/тип полей (блок — объект,
+/// `enabled` — bool, `method`/`password` — строки);
+/// [`ConnectError::MissingField`] — `password` отсутствует при
+/// `enabled: true`; [`ConnectError::Unsupported`] — метод вне реестра/
+/// графа.
+fn parse_ss_opts(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<aeris_shadowsocks_core::Cipher>, ConnectError> {
+    // Шейп блока: объект, либо отсутствие/null (нулевое значение Go →
+    // инертен).
+    let Some(value) = obj.get("ss-opts") else {
+        return Ok(None);
+    };
+    let Some(block) = value.as_object() else {
+        return match value {
+            serde_json::Value::Null => Ok(None),
+            _ => Err(ConnectError::InvalidField("proxies[].ss-opts")),
+        };
+    };
+
+    // Гейт — ключ `enabled` (паритет Go bool; не-булев → fail-closed).
+    let enabled = match block.get("enabled") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(ConnectError::InvalidField("proxies[].ss-opts.enabled"));
+        }
+    };
+    if !enabled {
+        return Ok(None);
+    }
+
+    // password: обязателен и непуст (паритет "empty password"; типизация —
+    // fail-closed).
+    let password = match block.get("password") {
+        None | Some(serde_json::Value::Null) => {
+            return Err(ConnectError::MissingField("proxies[].ss-opts.password"));
+        }
+        Some(serde_json::Value::String(s)) if s.is_empty() => {
+            return Err(ConnectError::InvalidField("proxies[].ss-opts.password"));
+        }
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return Err(ConnectError::InvalidField("proxies[].ss-opts.password"));
+        }
+    };
+
+    // method: отсутствующий/пустой → AES-128-GCM (паритет
+    // trojan.go:350-352).
+    let method = match block.get("method") {
+        None | Some(serde_json::Value::Null) => "AES-128-GCM",
+        Some(serde_json::Value::String(s)) if s.is_empty() => "AES-128-GCM",
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return Err(ConnectError::InvalidField("proxies[].ss-opts.method"));
+        }
+    };
+
+    // PickCipher-паритет: имя метода — конфиг-поле, не секрет; KDF-ключ
+    // не surface'ится (ошибка крейта несёт лишь имя метода).
+    aeris_shadowsocks_core::Cipher::pick(method, password)
+        .map(Some)
+        .map_err(|e| match e {
+            aeris_shadowsocks_core::Error::CipherNotSupported(_) => {
+                ConnectError::Unsupported("ss-opts method")
+            }
+            _ => ConnectError::InvalidField("proxies[].ss-opts.method"),
+        })
+}
+
+// ---------------------------------------------------------------------------
+// shadow-tls-opts parsing (A7-3)
+// ---------------------------------------------------------------------------
+
+/// `shadow-tls-opts` (A7-3): паритет mihomo `ShadowTLSOptions` +
+/// `ShadowTLSOptions.Parse` (adapter/outbound/shadowtls.go @ `af0c8cd6`)
+/// + `shadowtls.NewConfig`/`checkVersion` (transport/shadowtls/client.go):
+///
+/// * гейта `enabled` НЕТ (асимметрия с ss-opts — паритет оркл: у
+///   `ShadowTLSOptions` нет булева поля);
+/// * инертность = нулевая пара: `password == ""` И `version == 0` →
+///   `None` (паритет `Parse`: `return nil, nil`);
+/// * нормализация версии: `version == 0` → 2 (паритет `NewConfig`;
+///   достижима лишь при непустом password — активная пара);
+/// * диапазон 1..3 (паритет `checkVersion`): v1/v2 — [`Version`];
+///   **v3 — ОТЛОЖЕН** (форк-ворк-айтем, та же очередь, что jls: хуки
+///   session-id/raw ServerHello в форке не экспонируются, D-33) →
+///   [`ConnectError::Unsupported`] (СТРОЖЕ mihomo — документированное
+///   отклонение, D-36 честная фиксация); версия вне 1..3 →
+///   [`ConnectError::InvalidField`] (паритет ошибки диапазона оркл);
+/// * пароль — СЕКРЕТ: в ошибки попадает лишь путь поля, не значение
+///   (AGENTS §2); `Spec`'s Debug редуцирует.
+///
+/// # Errors
+/// [`ConnectError::InvalidField`] — шейп/тип (блок — объект,
+/// `password` — строка, `version` — целое в диапазоне);
+/// [`ConnectError::Unsupported`] — `version: 3` (отложен).
+fn parse_shadow_tls_opts(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<aeris_shadowtls_core::Spec>, ConnectError> {
+    // Шейп блока: объект, либо отсутствие/null (нулевое значение Go →
+    // инертен).
+    let Some(value) = obj.get("shadow-tls-opts") else {
+        return Ok(None);
+    };
+    let Some(block) = value.as_object() else {
+        return match value {
+            serde_json::Value::Null => Ok(None),
+            _ => Err(ConnectError::InvalidField("proxies[].shadow-tls-opts")),
+        };
+    };
+
+    // password: строка либо отсутствие/null (нулевое значение Go → "").
+    // Значение — СЕКРЕТ: в ошибки не surface'ится (лишь путь поля).
+    let password = match block.get("password") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return Err(ConnectError::InvalidField(
+                "proxies[].shadow-tls-opts.password",
+            ));
+        }
+    };
+
+    // version: целое либо отсутствие/null (нулевое значение Go → 0).
+    let version_raw = match block.get("version") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(serde_json::Value::Number(n)) => match n.as_i64() {
+            Some(v) => v,
+            // Дробное/внедиапазонное целое — не парсится как Go `int`
+            // (fail-closed, строгее молчаливого срезания).
+            None => {
+                return Err(ConnectError::InvalidField(
+                    "proxies[].shadow-tls-opts.version",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(ConnectError::InvalidField(
+                "proxies[].shadow-tls-opts.version",
+            ));
+        }
+    };
+
+    // Инертность нулевой пары (паритет `Parse`: nil, nil).
+    if password.is_empty() && version_raw == 0 {
+        return Ok(None);
+    }
+
+    // Нормализация + диапазон (паритет `NewConfig` + `checkVersion`).
+    let version = if version_raw == 0 { 2 } else { version_raw };
+    let version = match version {
+        1 => aeris_shadowtls_core::Version::V1,
+        2 => aeris_shadowtls_core::Version::V2,
+        3 => {
+            // v3 ОТЛОЖЕН (форк-ворк-айтем — модуль-док крейта);
+            // fail-closed строже mihomo (D-36).
+            return Err(ConnectError::Unsupported("shadow-tls version 3"));
+        }
+        _ => {
+            return Err(ConnectError::InvalidField(
+                "proxies[].shadow-tls-opts.version",
+            ));
+        }
+    };
+
+    Ok(Some(aeris_shadowtls_core::Spec::new(
+        version,
+        password.to_owned(),
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// TLS construction (A7: прод-путь вызывающей стороны — D-A7-1)
+// ---------------------------------------------------------------------------
+
+/// Собрать TLS-конфиг дата-плоскости Trojan (прод-путь вызывающей
+/// стороны; прецедент [`crate::anytls::anytls_client_tls`] /
+/// [`crate::tuic::tuic_client_tls`]): браузерный профиль (порядки
+/// шифров/расширений) + ECH-режим (если `ech-opts` активен — D-A7-1,
+/// общий [`crate::ech`]) + системный траст-стек (fail-closed).
+///
+/// A7-3 (`shadow-tls-opts`): при активном shadow-tls приоритет у
+/// ShadowTLS — ECH игнорируется БЕЗ ошибки (D-A7-3; паритет: оркл
+/// ws-ветка аддонов `TLSConfig` вообще без ECH-поля, trojan.go:112-124,
+/// а камуфляжный хендшейк принадлежит shadowtls-транспорту). v1
+/// дополнительно пинит TLS 1.2 ([`aeris_tls::system_client_config_tls12`]
+/// — паритет `NewShadowTLS` Min/MaxVersion; пароль клиентом не
+/// используется); v2/инерт — обычный конфиг (v2-хендшейк — обычная
+/// TLS-сессия; tee-хеш и фрейминг — забота диал-пути
+/// [`crate::dial_transport`]).
+///
+/// mihomo проводил ECH во все три ветки transport (tcp/ws/grpc —
+/// `TLSConfig.ECH`); этот билдер — ЕДИНЫЙ конфиг для всех сетей
+/// (вызывающая сторона передаёт его в [`connect_trojan`] и
+/// [`connect_trojan_udp`] независимо от `network`).
+///
+/// Trust-поля спеки (`skip-cert-verify`/`certificate`/`private-key`/
+/// `fingerprint`/`name-cert-verify`) — домен вызывающей стороны
+/// (модуль-док, прецедент tuic/anytls): профиль передаётся параметром
+/// (маппинг `client-fingerprint` → профиль — забота вызывающей
+/// стороны).
+///
+/// # Errors
+/// Ошибки [`crate::ech::resolve_ech_mode`] (см. там) +
+/// [`aeris_tls::Error`] (траст-стоп/сборка) → [`ConnectError::Tls`]
+/// (сообщение несёт категорию ошибки сборки, без секретов).
+pub async fn trojan_client_tls(
+    spec: &TrojanNodeSpec,
+    profile: Option<&aeris_tls::BrowserProfile>,
+    shuffle: bool,
+) -> Result<Arc<ClientConfig>, ConnectError> {
+    // A7-3 (D-A7-3): активный shadow-tls → ECH игнорируется (приоритет
+    // ShadowTLS, без ошибки). Иначе — общий ECH-путь (A7-1).
+    let ech_mode = if spec.shadow_tls.is_some() {
+        None
+    } else {
+        // Имя DNS-вопроса динамического пути (D-A4.4-2): query-server-name
+        // ?? sni ?? server (паритет mihomo `option.SNI = sni ?: server`,
+        // trojan.go:286-288).
+        let fallback = spec.server_name.as_deref().unwrap_or(&spec.server);
+        crate::ech::resolve_ech_mode(spec.ech.as_ref(), fallback).await?
+    };
+    let tls = match &spec.shadow_tls {
+        // v1: passthrough-хендшейк с TLS 1.2-пином (паритет
+        // `DialContextConn` case 1: пароль клиентом НЕ используется).
+        Some(s) if s.version == aeris_shadowtls_core::Version::V1 => {
+            aeris_tls::system_client_config_tls12(profile, shuffle)
+        }
+        // v2 / инертный путь: обычный конфиг (без ECH — см. выше).
+        _ => aeris_tls::system_client_config_with_ech(profile, shuffle, ech_mode),
+    };
+    let tls = tls.map_err(|e| ConnectError::Tls(std::io::Error::other(e.to_string())))?;
+    Ok(Arc::new(tls))
 }
 
 // ---------------------------------------------------------------------------
@@ -329,9 +729,18 @@ async fn dial_stream(
     // ALPN-матрица: trojan ws → нодный alpn ?? DefaultWebsocketALPN
     // (["http/1.1"]); grpc → хардкод ["h2"] (нодный alpn игнорируется);
     // tcp → профиль вызывающей стороны без изменений.
+    // A7-3: ws + активный аддон (shadow-tls) → ALPN хардкод
+    // ["http/1.1"], нодный `alpn` ПЕРЕКРЫВАЕТСЯ (паритет trojan.go:111-120:
+    // ветка аддонов `NextProtos: []string{"http/1.1"}`); tcp/grpc —
+    // без изменений (паритет: аддон-флаг на них не влияет).
     let tls_cfg = crate::tls_with_alpn(
         tls,
-        crate::transport_alpn(spec.network, true, spec.alpn.as_deref()),
+        crate::transport_alpn(
+            spec.network,
+            true,
+            spec.shadow_tls.is_some(),
+            spec.alpn.as_deref(),
+        ),
     );
     // WS-опции апгрейда (дефолт Host = sni ?? хост узла — wsOpts.Host).
     let ws_options = match spec.network {
@@ -385,6 +794,10 @@ async fn dial_stream(
             // разборе — см. выше).
             mkcp: None,
         },
+        // A7-3: shadow-tls-спека (v1 — конфиг уже запинен
+        // `trojan_client_tls`, здесь инертна; v2 — tee-хеш + фрейминг
+        // в диал-пути).
+        spec.shadow_tls.as_ref(),
     )
     .await
 }
@@ -403,6 +816,12 @@ pub async fn connect_trojan(
 ) -> Result<TrojanTcpSession, ConnectError> {
     let address = trojan_target_address(&spec.target.host)?;
     let stream = dial_stream(spec, transport, &tls).await?;
+    // A7-2: SS classic слой — ПОСЛЕ network-апгрейда, ПЕРЕД trojan-
+    // заголовком (паритет mihomo streamConnContext:180-183).
+    let stream = match spec.ss_cipher.clone() {
+        Some(cipher) => TrojanDataStream::Ss(Box::new(cipher.wrap(stream))),
+        None => TrojanDataStream::Plain(Box::new(stream)),
+    };
     spec.client()
         .connect_tcp(stream, &address, spec.target.port)
         .await
@@ -425,6 +844,13 @@ pub async fn connect_trojan_udp(
     }
     let address = trojan_target_address(&spec.target.host)?;
     let stream = dial_stream(spec, transport, &tls).await?;
+    // A7-2: SS classic слой (тот же паритет streamConnContext —
+    // UDP-ассоциация тоже обёрнута; mihomo применяет StreamConn к обоим
+    // командам).
+    let stream = match spec.ss_cipher.clone() {
+        Some(cipher) => TrojanDataStream::Ss(Box::new(cipher.wrap(stream))),
+        None => TrojanDataStream::Plain(Box::new(stream)),
+    };
     spec.client()
         .connect_udp(stream, &address, spec.target.port)
         .await
@@ -586,14 +1012,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ConnectError::Unsupported(_)));
-        // ss-opts enabled
-        let err = TrojanNodeSpec::from_proxy_json(
-            &trojan_json(json!({ "ss-opts": { "enabled": true, "method": "aes-256-gcm" } })),
-            target(),
-        )
-        .unwrap_err();
-        assert!(matches!(err, ConnectError::Unsupported(_)));
-        // inert blocks pass: empty object, disabled ss-opts, null
+        // inert blocks pass: disabled ss-opts, empty ech-opts
         TrojanNodeSpec::from_proxy_json(
             &trojan_json(json!({ "ss-opts": { "enabled": false } })),
             target(),
@@ -601,13 +1020,12 @@ mod tests {
         .expect("inert ss-opts");
         TrojanNodeSpec::from_proxy_json(&trojan_json(json!({ "ech-opts": {} })), target())
             .expect("empty ech-opts");
-        // non-bool `enabled` fails closed
-        let err = TrojanNodeSpec::from_proxy_json(
-            &trojan_json(json!({ "ss-opts": { "enabled": "false" } })),
-            target(),
-        )
-        .unwrap_err();
-        assert!(matches!(err, ConnectError::Unsupported(_)));
+        // A7-1: `ech-opts` БОЛЬШЕ НЕ отклоняется — активный блок
+        // парсится в EchSpec (проводка — `a7_ech_wiring`), инертные
+        // варианты покрыты там же.
+        // A7-2: `ss-opts` ТОЖЕ БОЛЬШЕ НЕ отклоняется — активный блок
+        // парсится в Cipher (проводка — `a7_ss_opts_wiring`); шейп-
+        // ошибки (включая не-булев `enabled`) покрыты там же.
     }
 
     #[test]
@@ -625,5 +1043,555 @@ mod tests {
             !spec_dbg.contains("test-password"),
             "spec debug must redact the password: {spec_dbg}"
         );
+    }
+
+    /// ech-opts WIRING (A7-1, D-A7-1): активный блок → [`EchSpec`]
+    /// (общий парсер A4.4; юнит-векторы парсинга — в `crate::ech`);
+    /// инертные варианты → None.
+    #[test]
+    fn a7_ech_wiring() {
+        // Инертные варианты.
+        for extra in [
+            json!({}),
+            json!({ "ech-opts": null }),
+            json!({ "ech-opts": { "enable": false } }),
+            json!({ "ech-opts": {} }),
+        ] {
+            let spec = TrojanNodeSpec::from_proxy_json(&trojan_json(extra.clone()), target())
+                .expect("inert");
+            assert!(spec.ech.is_none(), "expected inert for {extra}");
+        }
+        // Активный блок со статикой (base64 → байты ПРИ ПАРСИНГЕ).
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "ech-opts": { "enable": true, "config": "YWJjZA==" } })),
+            target(),
+        )
+        .expect("ok");
+        let ech = spec.ech.expect("active");
+        assert_eq!(ech.config, Some(b"abcd".to_vec()));
+        assert!(ech.query_server_name.is_none());
+        // Активный блок БЕЗ конфига → динамический DNS-путь (паритет
+        // `!= ""`-гейта mihomo).
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "ech-opts": { "enable": true } })),
+            target(),
+        )
+        .expect("ok");
+        assert!(spec.ech.expect("active dns path").config.is_none());
+        // Перекрытие имени DNS-вопроса.
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "ech-opts": { "enable": true, "query-server-name": "dns.example" }
+            })),
+            target(),
+        )
+        .expect("ok");
+        let ech = spec.ech.expect("active");
+        assert_eq!(ech.query_server_name.as_deref(), Some("dns.example"));
+        // Пустой query-server-name = нет перекрытия (паритет mihomo).
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "ech-opts": { "enable": true, "query-server-name": "" } })),
+            target(),
+        )
+        .expect("ok");
+        assert!(spec.ech.expect("active").query_server_name.is_none());
+        // Невалидный base64 → InvalidField (ранняя валидация, паритет
+        // Go StdEncoding — проверено эмпирически в A4.4).
+        for bad in ["!!!!", "abc", "YQ"] {
+            let err = TrojanNodeSpec::from_proxy_json(
+                &trojan_json(json!({ "ech-opts": { "enable": true, "config": bad } })),
+                target(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ConnectError::InvalidField("proxies[].ech-opts.config")),
+                "{bad}"
+            );
+        }
+        // Debug: длина вместо байтов (публичные данные объёмные — §2).
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "ech-opts": { "enable": true, "config": "YWJjZA==" } })),
+            target(),
+        )
+        .expect("ok");
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("<4 bytes>"), "{dbg}");
+        assert!(!dbg.contains("test-password"));
+    }
+
+    // --- A7-2: ss-opts WIRING (D-A7-2; паритет mihomo TrojanSSOption
+    // trojan.go @ af0c8cd6:72-76, 346-358 + streamConnContext:180-183) ---
+
+    /// Гейт `enabled` (не контент-гейт), дефолтный метод, дисциплина
+    /// пароля, шейп-ошибки, отложенные семейства — fail-closed.
+    #[test]
+    fn a7_ss_opts_wiring() {
+        use aeris_shadowsocks_core::{AeadMethod, Method, StreamMethod};
+
+        // Инертные варианты (паритет: нулевое значение Go `Enabled` —
+        // контент БЕЗ `enabled: true` инертен; расхождение с контент-
+        // гейтом [`crate::addon_enabled`] задокументировано — D-A7-2).
+        for extra in [
+            json!({}),
+            json!({ "ss-opts": null }),
+            json!({ "ss-opts": {} }),
+            json!({ "ss-opts": { "enabled": false } }),
+            json!({ "ss-opts": { "method": "AES-256-GCM", "password": "pw" } }),
+        ] {
+            let spec = TrojanNodeSpec::from_proxy_json(&trojan_json(extra.clone()), target())
+                .expect("inert");
+            assert!(spec.ss_cipher.is_none(), "expected inert for {extra}");
+        }
+
+        // Активный БЕЗ method → AES-128-GCM (паритет trojan.go:350-352);
+        // пустой method → тот же дефолт.
+        for method in [None, Some("")] {
+            let mut block = serde_json::Map::new();
+            block.insert("enabled".into(), json!(true));
+            block.insert("password".into(), json!("ss-pw"));
+            if let Some(m) = method {
+                block.insert("method".into(), json!(m));
+            }
+            let spec = TrojanNodeSpec::from_proxy_json(
+                &trojan_json(json!({ "ss-opts": serde_json::Value::Object(block) })),
+                target(),
+            )
+            .expect("ok");
+            let cipher = spec.ss_cipher.expect("active");
+            assert_eq!(
+                cipher.method(),
+                Method::Aead(AeadMethod::Aes128Gcm),
+                "method={method:?}"
+            );
+            assert_eq!(cipher.key_len(), 16);
+        }
+
+        // Реестр методов: UPPER + алиасы + длины ключей (KDF-результат).
+        for (name, expect, len) in [
+            ("aes-256-gcm", Method::Aead(AeadMethod::Aes256Gcm), 32usize),
+            ("AES-192-GCM", Method::Aead(AeadMethod::Aes192Gcm), 24),
+            (
+                "AEAD_CHACHA20_POLY1305",
+                Method::Aead(AeadMethod::ChaCha20Poly1305),
+                32,
+            ),
+            ("aes-128-ctr", Method::Stream(StreamMethod::Aes128Ctr), 16),
+            (
+                "chacha20-ietf",
+                Method::Stream(StreamMethod::ChaCha20Ietf),
+                32,
+            ),
+            ("DUMMY", Method::Dummy, 0),
+        ] {
+            let spec = TrojanNodeSpec::from_proxy_json(
+                &trojan_json(json!({
+                    "ss-opts": { "enabled": true, "method": name, "password": "ss-pw" }
+                })),
+                target(),
+            )
+            .expect("ok");
+            let cipher = spec.ss_cipher.expect("active");
+            assert_eq!(cipher.method(), expect, "метод {name}");
+            assert_eq!(cipher.key_len(), len, "длина {name}");
+        }
+
+        // password: отсутствующий → MissingField; пустой → InvalidField
+        // (паритет mihomo "empty password", trojan.go:347-349).
+        let err = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "ss-opts": { "enabled": true } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConnectError::MissingField("proxies[].ss-opts.password")
+            ),
+            "{err:?}"
+        );
+        let err = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "ss-opts": { "enabled": true, "password": "" } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConnectError::InvalidField("proxies[].ss-opts.password")
+            ),
+            "{err:?}"
+        );
+
+        // Шейп-ошибки — fail-closed (строже YAML-декода Go).
+        for (extra, path) in [
+            (
+                json!({ "ss-opts": { "enabled": "false", "password": "pw" } }),
+                "proxies[].ss-opts.enabled",
+            ),
+            (
+                json!({ "ss-opts": { "enabled": true, "method": 123, "password": "pw" } }),
+                "proxies[].ss-opts.method",
+            ),
+            (
+                json!({ "ss-opts": { "enabled": true, "method": "AES-256-GCM", "password": 1 } }),
+                "proxies[].ss-opts.password",
+            ),
+            (json!({ "ss-opts": "aes-256-gcm" }), "proxies[].ss-opts"),
+        ] {
+            let err =
+                TrojanNodeSpec::from_proxy_json(&trojan_json(extra.clone()), target()).unwrap_err();
+            assert!(
+                matches!(&err, ConnectError::InvalidField(p) if *p == path),
+                "{extra} → {err:?}"
+            );
+        }
+
+        // Отложенные семейства (вне графа: CCM/XCHACHA/RC4/CFB/оригинальный
+        // ChaCha20-8-байт — NE-паритет, D-36) + неизвестный → Unsupported.
+        for name in [
+            "AES-256-CCM",
+            "XCHACHA20-POLY1305",
+            "RC4-MD5",
+            "AES-128-CFB",
+            "CHACHA20",
+            "BOGUS-CIPHER",
+        ] {
+            let err = TrojanNodeSpec::from_proxy_json(
+                &trojan_json(json!({
+                    "ss-opts": { "enabled": true, "method": name, "password": "pw" }
+                })),
+                target(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ConnectError::Unsupported("ss-opts method")),
+                "{name} → {err:?}"
+            );
+        }
+
+        // Debug: KDF-ключ редуцирован (СЕКРЕТ — §2); метод виден.
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "ss-opts": { "enabled": true, "method": "AES-256-GCM", "password": "ss-secret-pw" }
+            })),
+            target(),
+        )
+        .expect("ok");
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains("ss-secret-pw"), "{dbg}");
+    }
+
+    // --- A7: trojan_client_tls (D-A7-1; прод-путь вызывающей стороны —
+    // прецедент a6_anytls_client_tls_* / a5_tuic_client_tls_* тестов) ---
+
+    /// Валидный рукоделный EchConfigList — тот же лэйаут, что фикстур
+    /// в `crate::ech`/`aeris-tls`/`tuic.rs`/`anytls.rs` (V18 0xFE0D,
+    /// kem P256 0x0010, HKDF-SHA256 0x0001, AES-128-GCM 0x0001,
+    /// public_name "example.com", без расширений). Дублирование
+    /// фикстура — тестовое (не API).
+    fn ech_fixture() -> Vec<u8> {
+        let mut contents = Vec::new();
+        contents.push(0x00); // config_id
+        contents.extend_from_slice(&[0x00, 0x10]); // kem: DHKEM_P256_HKDF_SHA256
+        contents.extend_from_slice(&[0x00, 0x41]); // public_key length: 65
+        contents.push(0x04); // uncompressed P-256 point format
+        contents.extend(std::iter::repeat_n(0u8, 64)); // placeholder key bytes
+        contents.extend_from_slice(&[0x00, 0x04]); // suites list length: 4
+        contents.extend_from_slice(&[0x00, 0x01]); // kdf: HKDF_SHA256
+        contents.extend_from_slice(&[0x00, 0x01]); // aead: AES_128_GCM
+        contents.push(0x00); // maximum_name_length
+        contents.push(0x0B); // public_name length: 11
+        contents.extend_from_slice(b"example.com");
+        contents.extend_from_slice(&[0x00, 0x00]); // no extensions
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[0xFE, 0x0D]); // EchVersion::V18
+        payload.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&contents);
+        let mut list = Vec::new();
+        list.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        list.extend_from_slice(&payload);
+        list
+    }
+
+    #[tokio::test]
+    async fn a7_trojan_client_tls_inert_builds_plain() {
+        // Инертный спек → обычный конфиг (браузерный пресет применён);
+        // SNI включён (дефолт форка).
+        let spec = TrojanNodeSpec::from_proxy_json(&trojan_json(json!({})), target()).expect("ok");
+        let tls = trojan_client_tls(&spec, None, false).await.expect("build");
+        assert_eq!(
+            tls.browser_extension_order,
+            aeris_tls::CHROMIUM_EXTENSION_ORDER
+        );
+        assert!(!tls.browser_grease);
+        assert!(tls.enable_sni);
+    }
+
+    #[tokio::test]
+    async fn a7_trojan_client_tls_static_ech_builds() {
+        // D-A7-1: активный ech-opts со статикой → конфиг собран С ECH
+        // (без DNS-пути); TLS 1.3-пин — гарантия форка (with_ech).
+        use base64::Engine as _;
+        let config_b64 = base64::engine::general_purpose::STANDARD.encode(ech_fixture());
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "ech-opts": { "enable": true, "config": config_b64 } })),
+            target(),
+        )
+        .expect("parse");
+        let tls = trojan_client_tls(&spec, None, false).await.expect("build");
+        assert_eq!(
+            tls.browser_extension_order,
+            aeris_tls::CHROMIUM_EXTENSION_ORDER
+        );
+    }
+
+    // --- A7-3: shadow-tls-opts WIRING (D-A7-3; паритет mihomo
+    // ShadowTLSOptions.Parse + shadowtls.NewConfig/checkVersion @
+    // af0c8cd6 + аддон-ветки trojan.go:111-124) ---
+
+    /// Гейта `enabled` НЕТ (асимметрия с ss-opts), инертность = нулевая
+    /// пара, нормализация 0→2, диапазон 1..3 (v3 отложен — fail-closed),
+    /// дисциплина шейпа, Debug-редкция пароля, субсампшн взаимоисключения.
+    #[test]
+    fn a7_shadow_tls_wiring() {
+        use aeris_shadowtls_core::Version;
+
+        // Инертные варианты (паритет `Parse`: password=="" && version==0
+        // → nil, nil; пустой блок/отсутствие/null — тоже инерт).
+        for extra in [
+            json!({}),
+            json!({ "shadow-tls-opts": null }),
+            json!({ "shadow-tls-opts": {} }),
+            json!({ "shadow-tls-opts": { "password": "" } }),
+            json!({ "shadow-tls-opts": { "version": 0 } }),
+            json!({ "shadow-tls-opts": { "password": "", "version": 0 } }),
+        ] {
+            let spec = TrojanNodeSpec::from_proxy_json(&trojan_json(extra.clone()), target())
+                .expect("inert");
+            assert!(spec.shadow_tls.is_none(), "expected inert for {extra}");
+        }
+
+        // Активные варианты: пароль БЕЗ версии → V2 (нормализация 0→2 —
+        // паритет `NewConfig`); версия БЕЗ пароля → V1 (пароль "" — v1
+        // клиентом не используется); явная пара; явный нулевой версии с
+        // паролем → V2.
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "shadow-tls-opts": { "password": "st-pw" } })),
+            target(),
+        )
+        .expect("password-only");
+        let st = spec.shadow_tls.expect("active");
+        assert_eq!(st.version, Version::V2, "0→2 нормализация");
+        assert_eq!(st.password(), "st-pw");
+
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "shadow-tls-opts": { "version": 1 } })),
+            target(),
+        )
+        .expect("version-only");
+        let st = spec.shadow_tls.expect("active");
+        assert_eq!(st.version, Version::V1);
+        assert_eq!(st.password(), "", "v1 пароль не используется");
+
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "shadow-tls-opts": { "version": 2, "password": "pw" } })),
+            target(),
+        )
+        .expect("explicit v2");
+        assert_eq!(spec.shadow_tls.expect("active").version, Version::V2);
+
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "shadow-tls-opts": { "version": 0, "password": "pw" } })),
+            target(),
+        )
+        .expect("zero version");
+        assert_eq!(spec.shadow_tls.expect("active").version, Version::V2);
+
+        // v3 — ОТЛОЖЕН (форк-ворк-айтем): fail-closed `Unsupported`
+        // (строже mihomo — D-36 честная фиксация).
+        for block in [
+            json!({ "version": 3, "password": "pw" }),
+            json!({ "version": 3 }),
+        ] {
+            let err = TrojanNodeSpec::from_proxy_json(
+                &trojan_json(json!({ "shadow-tls-opts": block.clone() })),
+                target(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ConnectError::Unsupported("shadow-tls version 3")),
+                "{block} → {err:?}"
+            );
+        }
+
+        // Вне диапазона 1..3 → InvalidField (паритет ошибки диапазона
+        // оркл `checkVersion`).
+        for version in [4i64, 5, -1] {
+            let err = TrojanNodeSpec::from_proxy_json(
+                &trojan_json(json!({
+                    "shadow-tls-opts": { "version": version, "password": "pw" }
+                })),
+                target(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ConnectError::InvalidField("proxies[].shadow-tls-opts.version")
+                ),
+                "version={version} → {err:?}"
+            );
+        }
+
+        // Шейп-ошибки — fail-closed (строже YAML-декода Go).
+        for (extra, path) in [
+            (
+                json!({ "shadow-tls-opts": "v2" }),
+                "proxies[].shadow-tls-opts",
+            ),
+            (
+                json!({ "shadow-tls-opts": { "password": 123 } }),
+                "proxies[].shadow-tls-opts.password",
+            ),
+            (
+                json!({ "shadow-tls-opts": { "password": "pw", "version": "2" } }),
+                "proxies[].shadow-tls-opts.version",
+            ),
+            (
+                json!({ "shadow-tls-opts": { "password": "pw", "version": 2.5 } }),
+                "proxies[].shadow-tls-opts.version",
+            ),
+            (
+                json!({ "shadow-tls-opts": { "version": true } }),
+                "proxies[].shadow-tls-opts.version",
+            ),
+        ] {
+            let err =
+                TrojanNodeSpec::from_proxy_json(&trojan_json(extra.clone()), target()).unwrap_err();
+            assert!(
+                matches!(&err, ConnectError::InvalidField(p) if *p == path),
+                "{extra} → {err:?}"
+            );
+        }
+
+        // Сосуществование с ech-opts и ss-opts: на разборе ошибок НЕТ —
+        // приоритет ShadowTLS над ECH применяется при построении TLS
+        // (D-A7-3), ss-ortho — поверх стрима (`streamConnContext`).
+        use base64::Engine as _;
+        let config_b64 = base64::engine::general_purpose::STANDARD.encode(ech_fixture());
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "shadow-tls-opts": { "password": "pw" },
+                "ech-opts": { "enable": true, "config": config_b64 },
+                "ss-opts": { "enabled": true, "password": "ss-pw" }
+            })),
+            target(),
+        )
+        .expect("coexist");
+        assert!(spec.shadow_tls.is_some());
+        assert!(spec.ech.is_some());
+        assert!(spec.ss_cipher.is_some());
+
+        // Субсампшн взаимоисключения оркл (ShadowTLS/Restls/JLS/REALITY
+        // >1 → ошибка): остальные три fail-closed на разборе — активный
+        // shadow-tls + любой из них → `Unsupported`.
+        for addon in ["reality-opts", "restls-opts", "jls-opts"] {
+            let err = TrojanNodeSpec::from_proxy_json(
+                &trojan_json(json!({
+                    "shadow-tls-opts": { "password": "pw" },
+                    addon: { "public-key": "x" }
+                })),
+                target(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ConnectError::Unsupported("trojan addon block")),
+                "{addon} → {err:?}"
+            );
+        }
+
+        // Debug: пароль редуцирован (СЕКРЕТ — §2); версия видна.
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "shadow-tls-opts": { "password": "st-secret-pw" } })),
+            target(),
+        )
+        .expect("ok");
+        let dbg = format!("{spec:?}");
+        // Редуцированы ОБА пароля: узла (`TrojanNodeSpec::Debug`) и
+        // shadow-tls (`Spec::Debug`).
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains("st-secret-pw"), "{dbg}");
+        assert!(!dbg.contains("test-password"), "{dbg}");
+    }
+
+    /// D-A7-3: активный shadow-tls → ECH игнорируется БЕЗ ошибки
+    /// (приоритет ShadowTLS). Дифференциал: тот же ДИНАМИЧЕСКИЙ
+    /// ech-opts (DNS-путь; `.invalid` — детерминированный провал по
+    /// RFC 6761) без shadow-tls даёт `Resolve`, а с ним — `Ok`
+    /// (`resolve_ech_mode` не вызывается — DNS-пути нет).
+    #[tokio::test]
+    async fn a7_trojan_client_tls_shadow_tls_overrides_ech() {
+        let ech_block = || {
+            json!({
+                "enable": true,
+                "query-server-name": "ech-priority.invalid"
+            })
+        };
+
+        // Без shadow-tls: динамический ECH → DNS `.invalid` → Resolve.
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "ech-opts": ech_block() })),
+            target(),
+        )
+        .expect("parse");
+        let err = trojan_client_tls(&spec, None, false).await.unwrap_err();
+        assert!(matches!(err, ConnectError::Resolve(_)), "{err:?}");
+
+        // С shadow-tls (v1 и v2): ECH игнорируется → конфиг собран.
+        for version in [1, 2] {
+            let spec = TrojanNodeSpec::from_proxy_json(
+                &trojan_json(json!({
+                    "ech-opts": ech_block(),
+                    "shadow-tls-opts": { "password": "pw", "version": version }
+                })),
+                target(),
+            )
+            .expect("parse");
+            let tls = trojan_client_tls(&spec, None, false)
+                .await
+                .expect("shadow-tls wins");
+            assert_eq!(
+                tls.browser_extension_order,
+                aeris_tls::CHROMIUM_EXTENSION_ORDER,
+                "version={version}"
+            );
+        }
+    }
+
+    /// v1/v2/инерт — все три пути [`trojan_client_tls`] собирают конфиг
+    /// с браузерным пресетом. Собственно TLS 1.2-пин v1 доказан
+    /// функциональным дифференциалом в `aeris-tls` (tests/interop.rs:
+    /// TLS12×TLS12 успех / TLS12×TLS13 провал); аксессора версий у
+    /// форка нет (D-33 — не добавлять), поэтому на уровне wiring
+    /// фиксируется выбор конструктора (код-матч) + сборка.
+    #[tokio::test]
+    async fn a7_trojan_client_tls_shadow_tls_versions_build() {
+        for block in [
+            json!({ "shadow-tls-opts": { "version": 1 } }),
+            json!({ "shadow-tls-opts": { "password": "pw" } }),
+            json!({}),
+        ] {
+            let spec = TrojanNodeSpec::from_proxy_json(&trojan_json(block.clone()), target())
+                .expect("parse");
+            let tls = trojan_client_tls(&spec, None, false)
+                .await
+                .unwrap_or_else(|e| panic!("{block} → {e}"));
+            assert_eq!(
+                tls.browser_extension_order,
+                aeris_tls::CHROMIUM_EXTENSION_ORDER,
+                "{block}"
+            );
+        }
     }
 }

@@ -48,7 +48,9 @@ dependencies = [
  "aeris-hysteria2",
  "aeris-kcp",
  "aeris-reality",
+ "aeris-shadowsocks-core",
  "aeris-shadowsocks2022",
+ "aeris-shadowtls-core",
  "aeris-tls",
  "aeris-transport",
  "aeris-trojan",
@@ -257,6 +259,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-shadowsocks-core"
+version = "0.1.0"
+dependencies = [
+ "aead",
+ "aes",
+ "aes-gcm",
+ "aws-lc-rs",
+ "chacha20 0.9.1",
+ "chacha20poly1305",
+ "cipher",
+ "ctr",
+ "md5",
+ "tokio",
+]
+
+[[package]]
 name = "aeris-shadowsocks2022"
 version = "0.1.0"
 dependencies = [
@@ -270,6 +288,14 @@ dependencies = [
  "cipher",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "aeris-shadowtls-core"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
  "tokio",
 ]
 

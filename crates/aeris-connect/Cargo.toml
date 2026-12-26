@@ -72,6 +72,21 @@ aeris-trojan = { version = "=0.1.0", path = "../aeris-trojan" }
 # (blake3, aes, aes-gcm, chacha20poly1305, cipher, aead) are already in
 # the workspace lock graph — no new dependency node (DEPENDENCY-POLICY).
 aeris-shadowsocks2022 = { version = "=0.1.0", path = "../aeris-shadowsocks2022" }
+# Shadowsocks classic stream layer (A7 ss-opts, паритет mihomo
+# `transport/shadowsocks` @ af0c8cd6): clean-room крейт воркспейса
+# (KDF + AEAD/стрим-шифры + фрейминг + асинхронная обёртка).
+# Зависимости (aes-gcm, chacha20poly1305, aes, cipher, aead, ctr,
+# chacha20, md5, aws-lc-rs, tokio) уже в lock graph workspace — ноль
+# новых внешних узлов (DEPENDENCY-POLICY; новый узел графа — сам
+# крейт).
+aeris-shadowsocks-core = { version = "=0.1.0", path = "../aeris-shadowsocks-core" }
+# Shadow-tls клиентский протокольный слой (A7-3 shadow-tls-opts, паритет
+# mihomo `transport/shadowtls` @ af0c8cd6): чистая комната крейт
+# воркспейса (v1: TLS 1.2-пин через aeris-tls; v2: tee-хеш рукопожатия +
+# app-data фрейминг). Зависимости (aws-lc-rs HMAC-SHA1, tokio io) уже в
+# lock graph workspace — ноль новых внешних узлов (DEPENDENCY-POLICY;
+# новый узел графа — сам крейт).
+aeris-shadowtls-core = { version = "=0.1.0", path = "../aeris-shadowtls-core" }
 # Hysteria2 node dispatch (PROTO-02, P1 slice D remainder): the proven
 # aeris-hysteria2 crate owns the full transport stack (QUIC quinn + TLS +
 # auth h3 + obfuscation + CC + TCP/UDP sessions — dual oracle Xray cb0b20e
@@ -135,7 +150,8 @@ boringtun = "0.7.1"
 
 [dev-dependencies]
 # Interop against a real Xray server: self-signed cert + async runtime.
-tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+# "sync": oneshot-сигнал готовности тестового пира (A7-3 лупбэк v2).
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 # AWG connect-path interop: proxy JSON construction (same pin as the
 # regular dependency above).
 serde_json = "=1.0.157"

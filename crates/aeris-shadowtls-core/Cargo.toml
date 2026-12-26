@@ -1,0 +1,23 @@
+[package]
+name = "aeris-shadowtls-core"
+description = "Shadow-tls client protocol layer (v1/v2: tee-hash handshake + app-data framing) for Aeris (A7 shadow-tls-opts)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Async stream surface (AsyncRead/AsyncWrite) for HashTee/V2Stream
+# wrappers. Same pin/features baseline as aeris-shadowsocks-core (D-30
+# workspace crypto stack): the crate never touches sockets itself.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
+# HMAC-SHA1 (v2: хеш-цепь рукопожатия + префикс первой записи) — паритет
+# mihomo `crypto/hmac` + `crypto/sha1`. Same pin/backend as
+# aeris-shadowsocks-core (D-30: aws-lc-rs only; already in the lock
+# graph — zero new external nodes).
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
+
+[dev-dependencies]
+# Oracle-vector tests over in-memory duplex streams (no network
+# required). Same baseline as aeris-shadowsocks-core dev-deps.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "rt", "time"] }

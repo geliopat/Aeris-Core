@@ -3210,3 +3210,101 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   ручная реплика владельца 193 CONNECT).
 - **Следующий шаг:** A7 — очередь парити-программы.
 
+### A7 (Trojan-надстройки) — парити-срез закрыт (26.12)
+
+- **Оракул:** mihomo `adapter/outbound/trojan.go` @ `af0c8cd6`
+  (полный текст, 403 строки) + `transport/vmess/tls.go`
+  (StreamTLSConn — диспетчер аддонов: приоритет ShadowTLS >
+  Restls > JLS > TLSMirror > обычный путь) + `transport/shadowtls`
+  (protocol/client/v2/v3) + `transport/shadowsocks` (core/cipher +
+  shadowaead/stream) + `transport/jls` + `transport/restls` +
+  кэши `metacubex/restls-client-go@v0.1.9`/`jls-tls`/`utls@v1.9.0-
+  alpha.1` (инвентарь). Trojan-надстройки mihomo: ech-opts/
+  shadow-tls-opts/restls-opts/jls-opts/ss-opts + взаимоисключение
+  security modes (trojan.go:329-344).
+- **Реализовано A7-1 (`ech-opts`):** поле спеки `pub ech:
+  Option<EchSpec>` + `parse_ech` (общий модуль `ech.rs`; прецеденты
+  A4.4/A5/A6: enable-гейт, base64-декод ПРИ ПАРСИНГЕ); прод-путь
+  `trojan_client_tls` — ECH НА БИЛД-ТАЙМЕ через форк `with_ech`
+  (TLS 1.3-пин — гарантия форка); ech-opts УБРАН из reject-списка.
+- **Реализовано A7-2 (`ss-opts`):** крейт `aeris-shadowsocks-core`
+  (чистая комната `transport/shadowsocks`: реестр/KDF MD5-каскад/
+  HKDF-SHA1/AEAD+стрим-фрейминг/асинхронная обёртка; НОЛЬ новых
+  внешних узлов графа) — семейства AEAD_AES_{128,192,256}_GCM
+  (+алиасы), AEAD_CHACHA20_POLY1305 (+алиас), AES-{128,192,256}-
+  CTR, CHACHA20-IETF, DUMMY; отложенные семейства (CCM×3,
+  XCHACHA20, CHACHA8×2, RC4-MD5, AES-CFB×3, оригинальный
+  CHACHA20) — `Unsupported` fail-closed (новые узлы графа —
+  очередь A2; строгее mihomo, D-36). Проводка `TrojanDataStream`
+  (Plain/Ss): обёртка ПОСЛЕ network-апгрейда, ПЕРЕД trojan-
+  заголовком (паритет `streamConnContext`:180-183); UDP-ассоциация
+  тоже обёрнута. Семантика гейта ключа `enabled` — паритет
+  `TrojanSSOption` (расхождение с content-гейтами — задокументировано,
+  кандидат фап-фикса D-A7-2); `method` ""→AES-128-GCM (паритет
+  trojan.go:350-352); пустой пароль → ошибка.
+- **Реализовано A7-3 (`shadow-tls-opts` v1/v2):** крейт
+  `aeris-shadowtls-core` (чистая комната `transport/shadowtls`:
+  `HashTee` — tee-хеш HMAC-SHA1 всех чтений + `V2Stream` — app-data
+  фрейминг: первая запись = 8-байтный префикс‖payload чанкится
+  вместе, чанки ≤16384, тип≠23 → ошибка); v1 — TLS 1.2-пин через
+  `aeris_tls::system_client_config_tls12` (рефакторинг: приватный
+  `VersionPlan{Default,Ech,Tls12Only}`, новый `ErrorKind::Versions`,
+  функциональный дифференциал версий в interop); v2 —
+  `HashTee::new` → рукопожатие → `into_inner` → `into_parts` →
+  `V2Stream` → апгрейды (генерики ws/gun); гард: v2 + сеть вне
+  {Tcp,Ws,Grpc} → `Unsupported`. ECH-приоритет (D-A7-3):
+  `shadow_tls.is_some()` → `ech_mode = None` (паритет
+  StreamTLSConn ShadowTLS > ECH). ALPN-матрица `transport_alpn`
+  (+флаг аддона): ws-ветка `trojan && !addon` → нодный alpn ??
+  `["http/1.1"]`, иначе хардкод (паритет trojan.go:111-120).
+  Парсинг: инертность = нулевая пара, 0→2 нормализация,
+  1→V1/2→V2/3→`Unsupported` (строже mihomo `checkVersion` 1..3 —
+  D-36), вне диапазона/нечисловой тип → `InvalidField`.
+- **Отложения с записями (D-36/D-33):** `restls-opts` — `Unsupported`,
+  ФИЗИЧЕСКИЙ блокер (внешний полный форк crypto/tls с record-
+  эмуляцией ~500KB; эквивалента в нашем стеке нет); `jls-opts` —
+  ОТЛОЖЕН как кандидат форк-ворк-айтема (≥2 хуков форка: ClientHello
+  random + raw ServerHello + HRR-детект — поверхность за границей
+  D-33; решение владельца); shadow-tls `version: 3` — ОТЛОЖЕН как
+  форк-ворк-айтем (хуки session-id/raw-SH не экспонируются форком,
+  hs.rs:113-132; прецедент jls), `version: 3` → `Unsupported`
+  fail-closed (строже mihomo).
+- **Проверено (гейты, exit 0, всегда `--locked`):** крейт
+  `aeris-shadowsocks-core` 23/23 (НЕЗАВИСИМЫЕ векторы Python
+  cryptography 51.0.1: KDF/HKDF/AEAD/CTR); крейт
+  `aeris-shadowtls-core` 13/13 (НЕЗАВИСИМЫЕ HMAC-векторы Python
+  stdlib ×5); `aeris-tls` 24 юнит + 5 интероп; `aeris-connect`
+  177/177 юнит (A7-набор: `a7_ss_opts_wiring`,
+  `a7_shadow_tls_wiring`,
+  `a7_trojan_client_tls_shadow_tls_overrides_ech`,
+  `a7_trojan_client_tls_shadow_tls_versions_build` + D-54-границы)
+  + интеграционные (`shadowtls_v2_loopback.rs` 2/2: структура
+  первой записи, значение префикса — прямой HMAC-SHA1 == `into_parts`,
+  чанки 16384/16384/7240 + склейка 40 000 B, малые/пустые записи);
+  `cargo fmt` — чисто; `cargo clippy -p aeris-shadowsocks-core
+  -p aeris-shadowtls-core -p aeris-tls -p aeris-connect
+  --all-targets -D warnings` — 0; `cargo check --workspace
+  --all-targets --locked` — чисто; `cargo deny check` —
+  advisories/bans/licenses/sources ok; `tools/check_docs.py` — 0.
+- **Стенд-раунд :61101** (регрессия инертного пути; временный
+  конфиг `trojan-a7-stand.json`: 61101 tcp + 61102 ws + 61103
+  grpc; зонд `trojan_remote_probe.rs` untracked D-37, гейт
+  `AERIS_TROJAN_REMOTE=1`) — 4/4 PASS: tcp+tls HTTP 200 (932 B,
+  1.22 s), grpc+tls HTTP 200 (929 B, 1.29 s), ws+tls HTTP 200
+  (929 B, 1.27 s), udp DNS 1.1.1.1:53 ANCOUNT=2 (61 B, 174 мс);
+  серверный лог — 4 accepted. Временный конфиг снесён, порты
+  61101-61103 свободны; постоянный grpc-стенд :61110-112 НЕ
+  тронут (pid жив); UFW не тронут.
+- **Не проверено и почему (D-36):** ss-opts/shadow-tls стенд-
+  релей невозможен (xray-стенд без ss-opts/shadow-tls серверов;
+  «локально» поднимать нечего — mihomo-клиент, Xray-сервер не
+  реализует) — shadow-tls покрыт лупбэком (полный клиентский путь
+  диал-фазы + серверная семантика v2-эхо) + оракул-векторами;
+  ss-opts покрыт независимыми векторами Python cryptography +
+  инертной регрессией стенда (Plain-путь); браузерный раунд
+  A7-нод — не выполнялся (покрытие: юниты + лупбэк + стенд-
+  регрессия инертного пути).
+- **Следующий шаг:** A2 (SS legacy-шифры; T3+плагины — вопрос
+  владельцу открыт; фрейминг ss-opts переиспользовать) — очередь
+  парити-программы.
+

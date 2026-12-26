@@ -1,0 +1,48 @@
+[package]
+name = "aeris-shadowsocks-core"
+description = "Shadowsocks classic stream layer (KDF + AEAD/stream ciphers + framing) for Aeris (A7 ss-opts; A2 legacy queue)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Async stream surface (AsyncRead/AsyncWrite) for the SsStream wrapper.
+# Same pin/features baseline as aeris-shadowsocks2022 (D-30 workspace
+# crypto stack): the crate never touches sockets itself.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
+# HKDF-SHA1 (AEAD subkey derivation, mihomo shadowaead hkdfSHA1) + OS
+# CSPRNG for salts/IVs. Same pin/backend as aeris-shadowsocks2022 (D-30:
+# aws-lc-rs only; already in the lock graph). Randomness is injected via
+# the Rng trait so oracle/unit tests stay deterministic (aeris-vmess
+# chunk.rs precedent).
+aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
+
+# AEAD primitives — all pins already in the workspace lock graph via
+# aeris-shadowsocks2022/aeris-vmess (DEPENDENCY-POLICY — no new nodes):
+# aes-gcm =0.10.3 (AEAD_AES_*_GCM), chacha20poly1305 =0.10.1
+# (AEAD_CHACHA20_POLY1305), aes =0.8.4 / cipher =0.4.4 / aead =0.5.2
+# (trait surfaces).
+aes-gcm = "=0.10.3"
+chacha20poly1305 = "=0.10.1"
+aes = "=0.8.4"
+cipher = "=0.4.4"
+aead = "=0.5.2"
+
+# Stream ciphers: AES-CTR (ctr =0.9.2) и ChaCha20-IETF (chacha20 =0.9.1)
+# — оба пина уже в графе workspace (DEPENDENCY-POLICY: ноль новых узлов).
+# LEGACY-семейства вне текущего графа (очередь A2 + DEPENDENCY-POLICY
+# ревью): AES-CFB×3 (cfb-mode), RC4-MD5 (rc4), XCHACHA20 (xsalsa),
+# CHACHA8/XCHACHA8 (metacubex-chacha эквивалент), CCM×3 (ccm),
+# ChaCha20 оригинальный 8-байтный nonce.
+ctr = "=0.9.2"
+chacha20 = "=0.9.1"
+
+# MD5 — KDF классической SS-спеки (mihomo core.Kdf: MD5-цепь). Пин уже
+# в графе workspace (DEPENDENCY-POLICY: ноль новых узлов).
+md5 = "=0.7.0"
+
+[dev-dependencies]
+# Oracle-vector tests over in-memory duplex streams (no network
+# required). Same baseline as aeris-shadowsocks2022 dev-deps.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "rt", "time"] }

@@ -59,8 +59,8 @@ pub use vmess::{
 /// Trojan node dispatch slice (PROTO-02, P1 slice B).
 pub mod trojan;
 pub use trojan::{
-    TrojanNodeSpec, TrojanStream, TrojanTcpSession, TrojanTlsStream, TrojanUdpSession,
-    connect_trojan, connect_trojan_udp,
+    TrojanDataStream, TrojanNodeSpec, TrojanStream, TrojanTcpSession, TrojanTlsStream,
+    TrojanUdpSession, connect_trojan, connect_trojan_udp, trojan_client_tls,
 };
 
 /// Shadowsocks 2022 node dispatch slice (PROTO-02, P1 slice C).
@@ -326,7 +326,12 @@ fn err_field_path(err: &aeris_kcp::Error) -> &'static str {
 /// * [`Self::Ws`] — WebSocket (кадры RFC 6455) или сырой дуплекс
 ///   HTTPUpgrade после 101-апгрейда поверх TCP+TLS
 ///   ([`aeris_websocket::Upgraded`]);
-/// * [`Self::Http`] — plain HTTP ([`plain_http::PlainHttpStream`]).
+/// * [`Self::Http`] — plain HTTP ([`plain_http::PlainHttpStream`]);
+/// * [`Self::ShadowTlsV2`] / [`Self::ShadowTlsV2Ws`] /
+///   [`Self::ShadowTlsV2Gun`] — shadow-tls v2 (A7-3): камуфляжный
+///   хендшейк через tee-хеш, затем app-data фрейминг
+///   ([`aeris_shadowtls_core::V2Stream`] вместо TLS-стрима) и, для
+///   ws/grpc, транспортный апгрейд ПОВЕРХ фреймированного стрима.
 ///
 /// Делегирует [`tokio::io::AsyncRead`] / [`AsyncWrite`] (и `Unpin` при
 /// `Unpin` внутреннего стрима), поэтому любая сессия, generic-ная над своим
@@ -358,6 +363,25 @@ pub enum TransportStream {
     /// H2 (PUT-стрим `network: h2`; P2 срез J). Box: та же причина, что
     /// у [`Self::Gun`] (h2-хендлы соединения/стримов).
     H2(Box<aeris_h2::H2Stream<tokio_rustls::client::TlsStream<aeris_transport::TcpStreamHandle>>>),
+    /// Shadow-tls v2 (A7-3): камуфляжный хендшейк через tee-хеш, затем
+    /// app-data фрейминг ([`aeris_shadowtls_core::V2Stream`] принимает
+    /// роль TLS-стрима: данные после рукопожатия идут псевдо-TLS
+    /// записями, а не TLS-сессионными записями — паритет оркл
+    /// `newClientConn(hashConn)`).
+    ShadowTlsV2(aeris_shadowtls_core::V2Stream<aeris_transport::TcpStreamHandle>),
+    /// Shadow-tls v2 + WS-апгрейд поверх фреймированного стрима
+    /// (паритет аддон-ветки trojan.go: `StreamTLSConn(ShadowTLS)` →
+    /// `StreamWebsocketConn` над ТЕМ ЖЕ конном — второго TLS нет).
+    ShadowTlsV2Ws(
+        aeris_websocket::Upgraded<aeris_shadowtls_core::V2Stream<aeris_transport::TcpStreamHandle>>,
+    ),
+    /// Shadow-tls v2 + GUN (h2-фрейминг поверх фреймированного стрима;
+    /// grpc-ветка trojan.go). Box: вариант заметно крупнее остальных
+    /// (h2-хендлы соединения/стримов) — `clippy::large_enum_variant`
+    /// (прецедент [`Self::Gun`]).
+    ShadowTlsV2Gun(
+        Box<aeris_gun::GunStream<aeris_shadowtls_core::V2Stream<aeris_transport::TcpStreamHandle>>>,
+    ),
     /// mKCP + TLS (`network: mkcp`/`kcp`; P2 срез K): TLS ложится
     /// **сверх** KCP-соединения (семантика оркл `vmess.go dialContext`:
     /// UDP-dial → `mkcp.Dial` → default-ветка `streamTLSConn`).
@@ -428,7 +452,8 @@ impl AsyncRead for TransportStream {
         buf: &mut ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         // Все варианты — Unpin (TcpStreamHandle, Upgraded, PlainHttpStream,
-        // GunStream и H2Stream авто-Unpin при Unpin внутреннего стрима).
+        // GunStream и H2Stream авто-Unpin при Unpin внутреннего стрима;
+        // V2Stream — при Unpin внутреннего стрима).
         match self.get_mut() {
             Self::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Ws(s) => std::pin::Pin::new(s).poll_read(cx, buf),
@@ -436,6 +461,9 @@ impl AsyncRead for TransportStream {
             Self::Gun(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::H2(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Mkcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::ShadowTlsV2(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -453,6 +481,9 @@ impl AsyncWrite for TransportStream {
             Self::Gun(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::H2(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Mkcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::ShadowTlsV2(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -467,6 +498,9 @@ impl AsyncWrite for TransportStream {
             Self::Gun(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::H2(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Mkcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::ShadowTlsV2(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -481,6 +515,9 @@ impl AsyncWrite for TransportStream {
             Self::Gun(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::H2(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Mkcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::ShadowTlsV2(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -1628,6 +1665,9 @@ pub(crate) fn ws_tls_sni(
 /// * `ws` + vless/vmess → `["http/1.1"]` хардкод (нодный `alpn` игнорируется);
 /// * `ws` + trojan → нодный `alpn`, иначе `["http/1.1"]`
 ///   (`trojan.DefaultWebsocketALPN`);
+/// * `ws` + trojan + активный аддон (A7-3 shadow-tls) → `["http/1.1"]`
+///   хардкод, нодный `alpn` ПЕРЕКРЫВАЕТСЯ (оркл trojan.go:111-120:
+///   ветка аддонов `NextProtos: []string{"http/1.1"}`);
 /// * `http` → нодный `alpn` (`None` → профиль вызывающей стороны без
 ///   изменений: задокументированное отклонение — mihomo при nil не отправляет
 ///   ALPN-расширение, Aeris держит ALPN fingerprint-профиля);
@@ -1647,6 +1687,7 @@ pub(crate) fn ws_tls_sni(
 pub(crate) fn transport_alpn(
     network: NodeNetwork,
     trojan: bool,
+    addon: bool,
     node_alpn: Option<&[String]>,
 ) -> Option<Vec<Vec<u8>>> {
     let to_protocols = |alpn: &[String]| {
@@ -1656,13 +1697,19 @@ pub(crate) fn transport_alpn(
     };
     match network {
         NodeNetwork::Ws => {
-            if trojan {
+            if trojan && !addon {
+                // trojan ws без аддона: нодный alpn ?? DefaultWebsocketALPN
+                // (паритет trojan.go:106-109, 132).
                 Some(
                     node_alpn
                         .map(to_protocols)
                         .unwrap_or_else(|| vec![b"http/1.1".to_vec()]),
                 )
             } else {
+                // vless/vmess ws (аддонов нет) — ["http/1.1"];
+                // trojan ws + активный аддон (A7-3): хардкод ["http/1.1"],
+                // нодный alpn ПЕРЕКРЫВАЕТСЯ (паритет trojan.go:111-120:
+                // ветка аддонов TLSConfig.NextProtos).
                 Some(vec![b"http/1.1".to_vec()])
             }
         }
@@ -1773,6 +1820,20 @@ pub(crate) struct TransportUpgrade<'a> {
 /// адресом) и вернуть стрим сессии: TCP+TLS, TCP+TLS+WS/HTTPUpgrade-апгрейд
 /// или TCP+TLS+plain HTTP. Протокольный отказ на доступном адресе
 /// авторитетен (без ретрая по другим семьям) — прецедент `connect_node`.
+///
+/// `shadow_tls` (A7-3): `Some(Spec)` с `Version::V2` — камуфляжный
+/// хендшейк через [`aeris_shadowtls_core::HashTee`] (HMAC-SHA1 по всем
+/// прочитанным байтам) и app-data фрейминг [`aeris_shadowtls_core::V2Stream`]
+/// поверх сырого стрима (паритет аддон-ветки оркл `StreamTLSConn(ShadowTLS)`;
+/// сети — только tcp/ws/grpc, защитный гард ниже). `Version::V1` здесь
+/// ИНЕРТЕН: TLS 1.2-пин применён вызывающей стороной
+/// (`trojan_client_tls` → `system_client_config_tls12`), хендшейк —
+/// обычный passthrough. `None` — исторический путь.
+// 8 аргументов: транспортная тройка (сервер/порт/сеть) + TLS-пара
+// (SNI/конфиг) + апгрейды + shadow-tls — структурная свёртка в
+// параметры диал-фазы отложена за пределами A7-3; прецедент
+// `#[allow]` — aeris-tun/tcp_session, aeris-tuic/wire.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dial_transport(
     transport: &Transport,
     server: &str,
@@ -1781,6 +1842,7 @@ pub(crate) async fn dial_transport(
     tls_sni: ServerName<'static>,
     tls: &Arc<ClientConfig>,
     upgrade: TransportUpgrade<'_>,
+    shadow_tls: Option<&aeris_shadowtls_core::Spec>,
 ) -> Result<TransportStream, ConnectError> {
     // mKCP — единственный UDP-транспорт поверхности: свой диал-путь
     // (UDP → KCP → TLS сверх; оркл `vmess.go dialContext`), отдельный от
@@ -1792,6 +1854,18 @@ pub(crate) async fn dial_transport(
             .ok_or(ConnectError::Unsupported("mkcp params (network=mkcp)"))?;
         return dial_mkcp(transport, server, port, cfg, tls_sni, tls).await;
     }
+    // A7-3 гард: shadow-tls v2 фрейминг определён для TCP-семейства
+    // (tcp/ws/grpc — оркл-ветки аддонов trojan.go); прочие сети у
+    // trojan-носителя отсекаются на разборе (`from_proxy_json`), но
+    // `dial_transport` — общий: fail-fast ДО диска адресов.
+    if shadow_tls.is_some_and(|s| s.version == aeris_shadowtls_core::Version::V2)
+        && !matches!(
+            network,
+            NodeNetwork::Tcp | NodeNetwork::Ws | NodeNetwork::Grpc
+        )
+    {
+        return Err(ConnectError::Unsupported("shadow-tls network"));
+    }
     let addrs = resolve_server(server, port).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
@@ -1802,6 +1876,55 @@ pub(crate) async fn dial_transport(
                 continue;
             }
         };
+        // A7-3: shadow-tls v2 — камуфляжный хендшейк через tee-хеш,
+        // затем V2Stream app-data фрейминг принимает роль TLS-стрима
+        // (паритет `DialContextConn` case 2: `newHashReadConn` →
+        // хендшейк → `newClientConn(hashConn)`; TLS-сессия после
+        // рукопожатия НЕ используется — данные идут псевдо-TLS
+        // записями).
+        if shadow_tls.is_some_and(|s| s.version == aeris_shadowtls_core::Version::V2) {
+            let spec = shadow_tls.expect("проверено гардом выше");
+            let tee = aeris_shadowtls_core::HashTee::new(stream, spec.password());
+            let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
+            let tls_stream = connector
+                .connect(tls_sni.clone(), tee)
+                .await
+                .map_err(ConnectError::Tls)?;
+            // Post-handshake: разбор tee (префикс = первые 8 байт
+            // HMAC-суммы всего прочитанного за рукопожатие — паритет
+            // `Sum()[:8]`) и отбрасывание TLS-сессии (её данные после
+            // рукопожатия не используются — паритет оркл).
+            let (tee, _session) = tls_stream.into_inner();
+            let (raw, prefix) = tee.into_parts();
+            let framed = aeris_shadowtls_core::V2Stream::new(raw, prefix);
+            return match network {
+                NodeNetwork::Tcp => Ok(TransportStream::ShadowTlsV2(framed)),
+                NodeNetwork::Ws => {
+                    let opts = upgrade
+                        .ws
+                        .ok_or(ConnectError::Unsupported("ws upgrade options (network=ws)"))?;
+                    // WS-апгрейд ПОВЕРХ фреймированного стрима (паритет
+                    // аддон-ветки trojan.go: `StreamWebsocketConn` над
+                    // shadow-tls конном — второго TLS нет).
+                    let upgraded = aeris_websocket::upgrade(framed, opts)
+                        .await
+                        .map_err(ConnectError::Websocket)?;
+                    Ok(TransportStream::ShadowTlsV2Ws(upgraded))
+                }
+                NodeNetwork::Grpc => {
+                    let config = upgrade
+                        .gun
+                        .as_ref()
+                        .ok_or(ConnectError::Unsupported("gun params (network=grpc)"))?;
+                    let gun = aeris_gun::gun_connect(framed, config)
+                        .await
+                        .map_err(ConnectError::Gun)?;
+                    Ok(TransportStream::ShadowTlsV2Gun(Box::new(gun)))
+                }
+                // Недостижимо: гард выше (fail-fast до цикла).
+                _ => Err(ConnectError::Unsupported("shadow-tls network")),
+            };
+        }
         let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
         let tls_stream = connector
             .connect(tls_sni.clone(), stream)
@@ -1989,9 +2112,10 @@ async fn dial_node_stream(
     };
     // ALPN-матрица: ws → хардкод http/1.1 (нодный alpn игнорируется);
     // http → нодный alpn; tcp → без изменений (профиль вызывающей стороны).
+    // Аддон-флаг: у vless-носителя transport-аддонов нет (A7-3).
     let tls_cfg = tls_with_alpn(
         tls,
-        transport_alpn(spec.network, false, spec.alpn.as_deref()),
+        transport_alpn(spec.network, false, false, spec.alpn.as_deref()),
     );
     // WS-опции апгрейда (Host = хост узла; кастомный Host переопределяет в
     // хендшейке — семантика aeris-websocket).
@@ -2040,6 +2164,9 @@ async fn dial_node_stream(
             // разборе (`from_proxy_json`); блок инертен.
             mkcp: None,
         },
+        // A7-3: у vless-носителя shadow-tls-аддона нет (mihomo
+        // vless-адаптер: только ECH/Reality).
+        None,
     )
     .await
 }
@@ -3351,12 +3478,39 @@ mod tests {
     #[test]
     fn gun_alpn_and_host_semantics() {
         // ALPN-матрица: grpc → ["h2"] хардкод для всех носителей (нодный
-        // alpn игнорируется — оркл NextProtos хардкод).
+        // alpn игнорируется — оркл NextProtos хардкод; аддон-флаг не влияет).
         let node_alpn = vec!["http/1.1".to_owned()];
         for trojan in [false, true] {
-            let alpn = super::transport_alpn(NodeNetwork::Grpc, trojan, Some(&node_alpn));
+            let alpn = super::transport_alpn(NodeNetwork::Grpc, trojan, false, Some(&node_alpn));
             assert_eq!(alpn, Some(vec![b"h2".to_vec()]), "trojan={trojan}");
         }
+        // A7-3 ALPN-дифференциал аддон-флага (ws-ветка):
+        // trojan+аддон → ["http/1.1"] хардкод (нодный alpn ПЕРЕКРЫВАЕТСЯ —
+        // паритет trojan.go:111-120); trojan без аддона → нодный alpn ??
+        // ["http/1.1"]; vless/vmess (аддонов нет) → ["http/1.1"].
+        let other_alpn = vec!["h2".to_owned()];
+        let alpn = super::transport_alpn(NodeNetwork::Ws, true, true, Some(&node_alpn));
+        assert_eq!(alpn, Some(vec![b"http/1.1".to_vec()]), "аддон → h1");
+        let alpn = super::transport_alpn(NodeNetwork::Ws, true, true, Some(&other_alpn));
+        assert_eq!(
+            alpn,
+            Some(vec![b"http/1.1".to_vec()]),
+            "аддон перекрывает нодный alpn"
+        );
+        let alpn = super::transport_alpn(NodeNetwork::Ws, true, false, Some(&other_alpn));
+        assert_eq!(alpn, Some(vec![b"h2".to_vec()]), "без аддона — нодный alpn");
+        let alpn = super::transport_alpn(NodeNetwork::Ws, true, false, None);
+        assert_eq!(
+            alpn,
+            Some(vec![b"http/1.1".to_vec()]),
+            "без аддона и без нодного — дефолт"
+        );
+        let alpn = super::transport_alpn(NodeNetwork::Ws, false, false, Some(&other_alpn));
+        assert_eq!(
+            alpn,
+            Some(vec![b"http/1.1".to_vec()]),
+            "vless/vmess ws → h1 хардкод"
+        );
         // gun Host vless/vmess: servername ?? host:port (оркл vless.go).
         let cfg = super::gun_config_vless_vmess("node.example", 8443, Some("sni.example"), None);
         assert_eq!(cfg.host, "sni.example");

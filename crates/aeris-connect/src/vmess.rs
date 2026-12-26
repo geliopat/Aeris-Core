@@ -454,9 +454,10 @@ async fn dial_stream(
     };
     // ALPN-матрица: vmess ws → хардкод http/1.1 (нодный alpn игнорируется);
     // http → нодный alpn; tcp → профиль вызывающей стороны без изменений.
+    // Аддон-флаг: у vmess-носителя transport-аддонов нет (A7-3).
     let tls_cfg = crate::tls_with_alpn(
         tls,
-        crate::transport_alpn(spec.network, false, spec.alpn.as_deref()),
+        crate::transport_alpn(spec.network, false, false, spec.alpn.as_deref()),
     );
     // WS-опции апгрейда (дефолт Host = хост узла; кастомный Host из
     // ws-opts.headers переопределяет в хендшейке — семантика
@@ -520,6 +521,9 @@ async fn dial_stream(
             h2,
             mkcp,
         },
+        // A7-3: у vmess-носителя shadow-tls-аддона нет (mihomo
+        // vmess-адаптер: только ECH/Reality).
+        None,
     )
     .await
 }
