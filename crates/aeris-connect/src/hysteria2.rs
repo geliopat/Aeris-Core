@@ -48,17 +48,22 @@
 //!   `time.Duration` переполнился бы отрицательным значением).
 //!   `realm-opts` активен + порты → взаимоисключение (sing-quic
 //!   `client.go:116-118`) → [`ConnectError::InvalidField`] на `ports`.
-//! * `realm-opts` / `ech-opts` — Mihomo `enable`-keyed gate (`af0c8cd6`:
+//! * `realm-opts` — срез A4.3: Mihomo `enable`-keyed gate (`af0c8cd6`:
 //!   active ONLY when `enable: true`; `enable: false`/absent = inert);
-//!   срезы A4.3/A4.4 (в работе) → [`ConnectError::Unsupported`] when
-//!   active.
+//!   активный блок парсится в [`RealmSpec`] и проводится через
+//!   [`connect_hysteria2`] → [`aeris_hysteria2::connect_realm`] (NAT-
+//!   traversal; см. «Realm-режим (A4.3)» ниже).
+//! * `ech-opts` — срез A4.4 (в работе) → [`ConnectError::Unsupported`]
+//!   when active.
 //! * `tls: false` — QUIC TLS is inherent to the protocol →
 //!   [`ConnectError::Unsupported`] (Trojan precedent).
-//! * TLS trust/profile fields (`skip-cert-verify`, `fingerprint`,
+//! * TLS trust/profile fields УЗЛА (`skip-cert-verify`, `fingerprint`,
 //!   `certificate`, `private-key`, `name-cert-verify`, `alpn`) — not
-//!   consumed: the TLS configuration comes from the caller
+//!   consumed: the QUIC TLS configuration comes from the caller
 //!   (`Arc<ClientConfig>`, Trojan/VMess precedent; the crate forces the
 //!   protocol-mandated `h3` ALPN); aeris-config shape-checks them.
+//!   ВЛОЖЕННЫЕ поля `realm-opts.*` (sni/skip-cert-verify/alpn/...) —
+//!   консумируются: контроль-канал realm (см. «Realm-режим (A4.3)»).
 //!
 //! # Mihomo field mapping (Hysteria2Option, af0c8cd6)
 //!
@@ -99,6 +104,51 @@
 //!   quinn — одно значение на окно (нет initial/max-авто тюнинга quic-go);
 //!   маппинг: max первым, затем initial (задокументированное приближение).
 //!
+//! # Realm-режим (A4.3): `realm-opts` → NAT-traversal
+//!
+//! Активный `realm-opts` (`enable: true`) парсится в [`RealmSpec`]
+//! (mihomo `Hysteria2RealmOption` @ `af0c8cd6`) и проводиться через
+//! [`connect_hysteria2`] → [`aeris_hysteria2::connect_realm`]:
+//!
+//! * **Парсинг** ([`parse_realm`], D-A4.3-3): `server-url` — валидация
+//!   паритетом Go `net/url.Parse` (оракул-векторы; схема строго
+//!   http/https — задокументированное ужесточение: Go падает позже, на
+//!   dial); `realm-id` — обязательный непустой; `token` — любая строка
+//!   (пуст допустим — паритет: сервер ответит 401); `stun-servers` —
+//!   []string, разбор записей паритетом [`aeris_hysteria2::parse_stun_server`]
+//!   (дефолт 3478); `sni`/`skip-cert-verify`/`alpn` — контроль-TLS;
+//!   `fingerprint`/`name-cert-verify`/`certificate`/`private-key` —
+//!   шейп-гейты + D-A4.3-2 (ниже). `IPVersion` mihomo не экспонирует → 0.
+//! * **D-A4.3-2 (TLS контроль-канала)**: `http` — без TLS (полная
+//!   поддержка; официальный realm-сервер без сертификата = plain HTTP);
+//!   `https` — системный траст-стек (`rustls-native-certs`, fail-closed
+//!   при пустом), `sni` (пусто → хост URL) как ServerName, `alpn`
+//!   (не задан → `["http/1.1"]`; согласованный ≠ http/1.1 → крейтовый
+//!   fail-closed гейт). `skip-cert-verify` — верификатор: цепь/имя не
+//!   проверяются, хендшейк-подписи — делегированы алгоритмам провайдера
+//!   (паритет Go `InsecureSkipVerify`: подписи Go проверяет всегда).
+//!   `fingerprint` (шейп: не браузерный ключ, hex после срезания ':' →
+//!   ровно 32 байта — паритет `NewFingerprintVerifier`, ошибка на
+//!   загрузке конфига при ЛЮБОЙ схеме), `name-cert-verify`,
+//!   `certificate`, `private-key`: при `https` и непустом значении →
+//!   [`ConnectError::Unsupported`] с путём поля (ВИДИМЫЙ задокументированный
+//!   разрыв: leaf-pinning/имя/PEM-механизм mihomo — скваозный, в workspace
+//!   не существует; rustls-pemfile НЕ в локе — D-35). При `http` —
+//!   инертны (паритет: mihomo TLS-конфиг для http-схемы не применяется;
+//!   отклонение: PEM-шейп `certificate`/`private-key` mihomo валидирует
+//!   и при http — физический блокер, см. выше).
+//! * **Подключение** ([`connect_hysteria2_realm`]): адрес узла НЕ
+//!   диалится (паритет `offerNewRealm`: QUIC — на peer-адрес из punch);
+//!   резолв control-хоста + STUN-серверов (порядок записей сохранён;
+//!   семейственный фильтр — внутри крейта) → [`aeris_hysteria2::RealmConfig`]
+//!   → крейт. Ошибки крейта → [`ConnectError::Hysteria2`] (единая
+//!   попытка: итерация control-адресов — внутри крейтового транспорта).
+//! * **Взаимоисключение** с портами (sing-quic `client.go:116-118`):
+//!   активный realm + порты → [`ConnectError::InvalidField`] (`ports`)
+//!   — проверяется ДО парсинга realm.
+//! * **Секреты**: `token` — не логируется и не входит в диагностику
+//!   (Debug [`RealmSpec`] скрывает токен).
+//!
 //! # Async caveat
 //!
 //! The crate `connect` takes `&mut dyn Rng` (auth padding); the
@@ -113,12 +163,16 @@
 //! diagnostics (AGENTS §2, SPECIFICATION §7; only field paths appear in
 //! errors; the spec `Debug` is redacted).
 
-use std::net::Ipv6Addr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aeris_hysteria2::{ConnectOptions, ErrorKind, HopConfig, Hysteria2Connection, ObfsConfig};
+use aeris_hysteria2::{
+    ConnectOptions, ErrorKind, HopConfig, Hysteria2Connection, ObfsConfig, RealmConfig,
+    RealmControlConfig, RealmOptions,
+};
 use rustls::ClientConfig;
+use rustls::pki_types::ServerName;
 
 use crate::{ConnectError, TargetSpec};
 
@@ -174,6 +228,11 @@ pub struct Hysteria2NodeSpec {
     /// материализованный юнион портов + клэмп-нормализованные интервалы.
     /// `None` = без хопа (поля отсутствуют/пусты — семантика референса).
     pub hop: Option<HopConfig>,
+    /// Realm (Mihomo `realm-opts`; срез A4.3): NAT-traversal подключение
+    /// через realm-сервер. `None` = выключен (блок отсутствует /
+    /// `enable: false` — семантика референса). Взаимоисключается с
+    /// [`Self::hop`] (гейт парсинга, sing-quic `client.go:116-118`).
+    pub realm: Option<RealmSpec>,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -197,6 +256,7 @@ impl std::fmt::Debug for Hysteria2NodeSpec {
             .field("stream_receive_window", &self.stream_receive_window)
             .field("connection_receive_window", &self.connection_receive_window)
             .field("hop", &self.hop)
+            .field("realm", &self.realm)
             .field("target", &self.target)
             .finish()
     }
@@ -209,12 +269,13 @@ impl Hysteria2NodeSpec {
     /// separate concern from node identity.
     ///
     /// Fail-closed on this slice's scope (see the module docs): a missing/
-    /// empty `password`, an `obfs` type without its password, active
-    /// `realm-opts`/`ech-opts` (срезы A4.3/A4.4), или `tls: false` are
-    /// rejected rather than silently downgraded. Bandwidth (`up`/`down`),
-    /// BBR tuning (`cwnd`, `bbr-profile`), `udp-mtu`, QUIC-окна и port
-    /// hopping (`ports`/`hop-interval` — срез A4.2, mihomo-паритет) —
-    /// парсятся.
+    /// empty `password`, an `obfs` type without its password, активный
+    /// `ech-opts` (срез A4.4), или `tls: false` are rejected rather than
+    /// silently downgraded. Активный `realm-opts` (срез A4.3) —
+    /// парсится в [`RealmSpec`] (гейты полей — [`parse_realm`]).
+    /// Bandwidth (`up`/`down`), BBR tuning (`cwnd`, `bbr-profile`), `udp-mtu`,
+    /// QUIC-окна и port hopping (`ports`/`hop-interval` — срез A4.2,
+    /// mihomo-паритет) — парсятся.
     pub fn from_proxy_json(
         value: &serde_json::Value,
         target: TargetSpec,
@@ -310,11 +371,14 @@ impl Hysteria2NodeSpec {
         }
         // sing-quic client.go:116-118: realm и port hopping
         // взаимоисключаются — ошибка парсинга (проверяется ДО
-        // reject_unsupported: активный realm-opts без портов даёт
-        // Unsupported A4.3, а не это сообщение).
+        // parse_realm: активный realm + порты → это сообщение, а не
+        // ошибки полей realm).
         if hop.is_some() && crate::enable_gated(obj, "realm-opts", "realm-opts")? {
             return Err(ConnectError::InvalidField("proxies[].ports"));
         }
+
+        // --- A4.3: realm-opts (enable-гейт; инерт без `enable: true`) ---
+        let realm = parse_realm(obj)?;
 
         // Feature requests the crate cannot honour (fail-closed, module docs).
         reject_unsupported(obj)?;
@@ -345,6 +409,7 @@ impl Hysteria2NodeSpec {
             stream_receive_window,
             connection_receive_window,
             hop,
+            realm,
             target,
         })
     }
@@ -655,20 +720,19 @@ fn parse_obfs(
 }
 
 /// Reject feature requests the crate cannot honour (fail-closed, module
-/// docs): активные addon-блоки (A4.3/A4.4). Inert values (absent/null/
+/// docs): `ech-opts` (срез A4.4 — в работе). Inert values (absent/null/
 /// disabled addon blocks) pass. Port hopping (`ports`/`hop-interval`) —
 /// парсится с mihomo-паритетом выше ([`parse_hop`]), здесь не
-/// отклоняется; взаимоисключение realm+порты проверено в
+/// отклоняется; `realm-opts` (срез A4.3) — парсится в [`parse_realm`];
+/// взаимоисключение realm+порты проверено в
 /// [`Hysteria2NodeSpec::from_proxy_json`].
 fn reject_unsupported(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), ConnectError> {
-    // Addon blocks (Mihomo `enable`-keyed gate @ af0c8cd6: `ECHOptions` /
-    // `Hysteria2RealmOption` are active only when `enable: true`).
-    for (key, path) in [("realm-opts", "realm-opts"), ("ech-opts", "ech-opts")] {
-        if crate::enable_gated(obj, key, path)? {
-            return Err(ConnectError::Unsupported(path));
-        }
+    // Mihomo `enable`-keyed gate @ af0c8cd6: `ECHOptions` активен
+    // только при `enable: true`.
+    if crate::enable_gated(obj, "ech-opts", "ech-opts")? {
+        return Err(ConnectError::Unsupported("ech-opts"));
     }
     Ok(())
 }
@@ -866,6 +930,642 @@ fn parse_hop_interval(s: &str) -> Result<(Duration, Duration), ConnectError> {
 }
 
 // ---------------------------------------------------------------------------
+// Realm (срез A4.3): realm-opts парсинг + контроль-канал
+// (mihomo `Hysteria2RealmOption` @ af0c8cd6; решения D-A4.3-1…7)
+// ---------------------------------------------------------------------------
+
+/// Таймаут TCP+TLS dial control-канала на адрес (mihomo
+/// `TLSHandshakeTimeout` 10s — realm-ветка hysteria2.go @ af0c8cd6).
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Результат разбора server-url (D-A4.3-3; оракул-векторы — тесты).
+#[derive(Clone, Debug)]
+struct ParsedServerUrl {
+    /// Схема `https` (TLS контроль-канала; `http` = plain).
+    https: bool,
+    /// Хост для DNS/SNI (декодированный, без скобок, без порта).
+    host: String,
+    /// Явный порт (`None` → дефолт схемы 80/443).
+    port: Option<u16>,
+    /// Заголовок `Host` (паритет Go `URL.Host`): декодированный хост
+    /// (+ скобки для v6) + явный `:port` КАК НАПИСАН.
+    host_header: String,
+}
+
+/// Realm-спецификация (mihomo `Hysteria2RealmOption` @ af0c8cd6).
+/// Токен — СЕКРЕТ: не логируется, Debug редACTED (AGENTS §2).
+#[derive(Clone)]
+pub struct RealmSpec {
+    /// URL контроль-сервера (КАК НАПИСАН; валидирован — D-A4.3-3).
+    server_url: String,
+    /// Разбор URL (хост/порт/host_header/схема).
+    url: ParsedServerUrl,
+    /// Bearer-токен контроль-канала (СЕКРЕТ — не логируется).
+    token: String,
+    /// ID realm (непустой; `PathEscape` на wire).
+    realm_id: String,
+    /// STUN-серверы: (хост, порт) — разобраны при парсинге,
+    /// разрешены при подключении (порядок записей сохранён).
+    stun_servers: Vec<(String, u16)>,
+    /// TLS SNI контроль-канала (пусто → хост URL).
+    sni: Option<String>,
+    /// `skip-cert-verify` (паритет Go `InsecureSkipVerify`).
+    skip_cert_verify: bool,
+    /// ALPN контроль-канала (не задан → `["http/1.1"]`).
+    alpn: Option<Vec<String>>,
+}
+
+impl std::fmt::Debug for RealmSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Токен — СЕКРЕТ (AGENTS §2): не печатается.
+        f.debug_struct("RealmSpec")
+            .field("server_url", &self.server_url)
+            .field("token", &"<redacted>")
+            .field("realm_id", &self.realm_id)
+            .field("stun_servers", &self.stun_servers)
+            .field("sni", &self.sni)
+            .field("skip_cert_verify", &self.skip_cert_verify)
+            .field("alpn", &self.alpn)
+            .finish()
+    }
+}
+
+/// Разбор блока `realm-opts` (mihomo `Hysteria2RealmOption`): активен
+/// ТОЛЬКО при `enable: true` (гейт референса — [`crate::enable_gated`]);
+/// иначе инертен (`None` — поля игнорируются, семантика референса).
+///
+/// # Errors
+/// [`ConnectError::MissingField`] — нет `server-url`/`realm-id`;
+/// [`ConnectError::InvalidField`] — шейп/тип поля или валидация
+/// (D-A4.3-3, шейп fingerprint); [`ConnectError::Unsupported`] —
+/// D-A4.3-2 гейт (https + непустое TLS-опционное поле).
+fn parse_realm(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<RealmSpec>, ConnectError> {
+    if !crate::enable_gated(obj, "realm-opts", "realm-opts")? {
+        return Ok(None);
+    }
+    // `enable: true` ⇒ блок — objeto (иначе enable_gated уже вернул
+    // InvalidField).
+    let block = obj
+        .get("realm-opts")
+        .and_then(serde_json::Value::as_object)
+        .expect("enable_gated(true) ⇒ объект");
+
+    // server-url (обязателен; валидация D-A4.3-3 — оракул-паритет).
+    let server_url = match block.get("server-url") {
+        None | Some(serde_json::Value::Null) => {
+            return Err(ConnectError::MissingField("realm-opts.server-url"));
+        }
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return Err(ConnectError::InvalidField("realm-opts.server-url")),
+    };
+    if server_url.is_empty() {
+        return Err(ConnectError::InvalidField("realm-opts.server-url"));
+    }
+    let url = parse_server_url(server_url)?;
+
+    // token (любая строка; пуст допустим — паритет: сервер ответит
+    // 401 — видимый сигнал; ужесточение не применяем).
+    let token = match block.get("token") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => return Err(ConnectError::InvalidField("realm-opts.token")),
+    };
+
+    // realm-id (обязателен непустой — прецедент пустого password).
+    let realm_id = match block.get("realm-id") {
+        None | Some(serde_json::Value::Null) => {
+            return Err(ConnectError::MissingField("realm-opts.realm-id"));
+        }
+        Some(serde_json::Value::String(s)) if s.is_empty() => {
+            return Err(ConnectError::InvalidField("realm-opts.realm-id"));
+        }
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => return Err(ConnectError::InvalidField("realm-opts.realm-id")),
+    };
+
+    // stun-servers ([]string; разбор записей — паритет
+    // `aeris_hysteria2::parse_stun_server`; DNS-резолв — при
+    // подключении, D-A4.3-1).
+    let stun_servers = match block.get("stun-servers") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let entry = item
+                    .as_str()
+                    .ok_or(ConnectError::InvalidField("realm-opts.stun-servers"))?;
+                let (host, port) = aeris_hysteria2::parse_stun_server(entry)
+                    .map_err(|_| ConnectError::InvalidField("realm-opts.stun-servers"))?;
+                out.push((host, port));
+            }
+            out
+        }
+        Some(_) => return Err(ConnectError::InvalidField("realm-opts.stun-servers")),
+    };
+
+    // TLS-поля контроль-канала (D-A4.3-2).
+    let sni = crate::optional_nonempty_str(block, "sni", "realm-opts.sni")?;
+    let skip_cert_verify = match block.get("skip-cert-verify") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(ConnectError::InvalidField("realm-opts.skip-cert-verify"));
+        }
+    };
+    let alpn = crate::optional_str_array(block, "alpn", "realm-opts.alpn")?;
+
+    // TLS-опционные поля (D-A4.3-2): шейп-гейты + https-гейт.
+    // fingerprint — шейп-паритет `NewFingerprintVerifier` (ошибка
+    // конфига при ЛЮБОЙ схеме — mihomo валидирует до применения).
+    let fingerprint = crate::optional_nonempty_str(block, "fingerprint", "realm-opts.fingerprint")?;
+    if let Some(fp) = &fingerprint
+        && !fingerprint_shape_ok(fp)
+    {
+        return Err(ConnectError::InvalidField("realm-opts.fingerprint"));
+    }
+    let name_cert_verify =
+        crate::optional_nonempty_str(block, "name-cert-verify", "realm-opts.name-cert-verify")?;
+    let certificate = crate::optional_nonempty_str(block, "certificate", "realm-opts.certificate")?;
+    let private_key = crate::optional_nonempty_str(block, "private-key", "realm-opts.private-key")?;
+
+    // D-A4.3-2 гейт: https + непустое TLS-опционное поле →
+    // Unsupported (видимый задокументированный разрыв: механизм
+    // mihomo-TLS-опций — скваозный, в workspace не существует;
+    // rustls-pemfile НЕ в локе — D-35). При http — инертны.
+    if url.https {
+        if fingerprint.is_some() {
+            return Err(ConnectError::Unsupported("realm-opts.fingerprint"));
+        }
+        if name_cert_verify.is_some() {
+            return Err(ConnectError::Unsupported("realm-opts.name-cert-verify"));
+        }
+        if certificate.is_some() {
+            return Err(ConnectError::Unsupported("realm-opts.certificate"));
+        }
+        if private_key.is_some() {
+            return Err(ConnectError::Unsupported("realm-opts.private-key"));
+        }
+    }
+
+    Ok(Some(RealmSpec {
+        server_url: server_url.to_owned(),
+        url,
+        token,
+        realm_id,
+        stun_servers,
+        sni,
+        skip_cert_verify,
+        alpn,
+    }))
+}
+
+/// Hex-цифра → значение (0..=15).
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Шейп `fingerprint` — паритет mihomo `NewFingerprintVerifier`
+/// (ошибка на загрузке конфига при ЛЮБОЙ схеме): браузерные ключи
+/// отклоняются; порядок операций паритета — `TrimSpace(Replace(s,
+/// ":", ""))` (сначала срезание ':', потом трим); далее hex-декод
+/// (смешанный регистр, чётная длина) → ровно 32 байта (SHA-256).
+fn fingerprint_shape_ok(fp: &str) -> bool {
+    // Браузерные ключи (паритет: референс отклоняет — сообщение
+    // сбивчивое, но отклонение — поведение).
+    if matches!(
+        fp,
+        "chrome"
+            | "firefox"
+            | "safari"
+            | "ios"
+            | "android"
+            | "edge"
+            | "360"
+            | "qq"
+            | "random"
+            | "randomized"
+    ) {
+        return false;
+    }
+    // Порядок паритета: Replace(':') → TrimSpace.
+    let without_colons: String = fp.chars().filter(|&c| c != ':').collect();
+    let cleaned = without_colons.trim();
+    let bytes = cleaned.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return false; // нечётная длина → ошибка декода.
+    }
+    if !bytes
+        .chunks(2)
+        .all(|c| c[0].is_ascii_hexdigit() && c[1].is_ascii_hexdigit())
+    {
+        return false;
+    }
+    bytes.len() / 2 == 32
+}
+
+/// userinfo-валидация — паритет `validUserinfo` (набор символов) +
+/// процент-формат (`unescape` encodeUserPassword: `%XX` — две
+/// hex-цифры; ASCII-ограничения, как у хоста, НЕТ).
+fn valid_userinfo(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || hex_val(bytes[i + 1]).is_none()
+                || hex_val(bytes[i + 2]).is_none()
+            {
+                return false;
+            }
+            i += 3;
+        } else {
+            let b = bytes[i];
+            if !(b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'.'
+                        | b'_'
+                        | b':'
+                        | b'~'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                        | b'@'
+                ))
+            {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    true
+}
+
+/// `validOptionalPort` паритет: `""` или `:` + ТОЛЬКО ASCII-цифры;
+/// возвращает подстроку порта без ':' (`""` = порта нет). Диапазон
+/// ≤ 65535 — задокументированное ужесточение вызывающей стороны
+/// (Go диапазон не проверяет — падает на dial).
+fn optional_port(colon_port: &str) -> Option<&str> {
+    if colon_port.is_empty() {
+        return Some("");
+    }
+    let digits = colon_port.strip_prefix(':')?;
+    if digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+/// `unescape(host, encodeHost)` паритет: процент-декод с хост-правилами:
+/// * `%XX` — две hex-цифры; ASCII-эскейпы (%00-%7F) отклоняются,
+///   КРОМЕ `%25` (паритет правила RFC 3986/6874);
+/// * сырые ASCII-байты — разрешённое множество (алфавитно-цифровые +
+///   sub-delims `!'()*+,;=` + `:` `[]<>`"` + `-_.~`); прочие →
+///   ошибка (паритет `shouldEscape(encodeHost)` / InvalidHostError);
+/// * сырые байты ≥ 0x80 — разрешены (паритет: проверка только < 0x80).
+///
+/// Отклонение (задокументировано): результат — валидный UTF-8 (Go
+/// держит произвольные байты; ужесточение fail-closed — реалистичные
+/// IDN-домены UTF-8/punycode).
+fn decode_host(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || hex_val(bytes[i + 1]).is_none()
+                || hex_val(bytes[i + 2]).is_none()
+            {
+                return None; // паритет EscapeError.
+            }
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            let value = hi << 4 | lo;
+            // ASCII-эскейп отклоняется, кроме %25 (паритет правила).
+            if value < 0x80 && &s[i..i + 3] != "%25" {
+                return None;
+            }
+            out.push(value);
+            i += 3;
+        } else if bytes[i] < 0x80 {
+            let b = bytes[i];
+            if b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                        | b':'
+                        | b'['
+                        | b']'
+                        | b'<'
+                        | b'>'
+                        | b'"'
+                        | b'-'
+                        | b'_'
+                        | b'.'
+                        | b'~'
+                )
+            {
+                out.push(b);
+            } else {
+                return None; // паритет InvalidHostError.
+            }
+            i += 1;
+        } else {
+            // Байты ≥ 0x80: посимвольно; валидность UTF-8 проверит
+            // from_utf8 (см. модуль-док — отклонение).
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Валидация server-url (D-A4.3-3): паритет Go `net/url.Parse`
+/// (оракул-векторы — `Temp\opencode\oracle-a43\url_oracle`, тесты).
+///
+/// Задокументированные отклонения (ужесточения fail-closed — Go
+/// падает ПОЗЖЕ, на dial): схема строго http/https; `//` после схемы
+/// обязательна; порт ≤ 65535; хост непустой; зоны v6 (`%25`) в
+/// скобках не поддерживаются (недостижимы в realm-контексте — доки
+/// крейта); хост-байты после декода — UTF-8.
+fn parse_server_url(raw: &str) -> Result<ParsedServerUrl, ConnectError> {
+    let invalid = || ConnectError::InvalidField("realm-opts.server-url");
+    // 1. CTL-байты по всей строке (паритет `stringContainsCTLByte`).
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(invalid());
+    }
+    // 2. Схема: `[a-zA-Z][a-zA-Z0-9+-.]*` до ПЕРВОГО ':' (который
+    //    должен предшествовать первым '/', '?', '#'); lower
+    //    (паритет `getScheme`).
+    let colon = raw.find(':').ok_or_else(invalid)?;
+    if let Some(delim) = raw.find(['/', '?', '#'])
+        && delim < colon
+    {
+        // Схема отсутствует (`//host`, `host:9000` — opaque-форма).
+        return Err(invalid());
+    }
+    let scheme = &raw[..colon];
+    let mut scheme_bytes = scheme.bytes();
+    match scheme_bytes.next() {
+        Some(b) if b.is_ascii_alphabetic() => {}
+        _ => return Err(invalid()),
+    }
+    if !scheme_bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        return Err(invalid());
+    }
+    let https = match scheme.to_ascii_lowercase().as_str() {
+        "http" => false,
+        "https" => true,
+        _ => return Err(invalid()),
+    };
+    // 3. `//` + authority (до первого '/', '?', '#').
+    let rest = &raw[colon + 1..];
+    let after_slashes = rest.strip_prefix("//").ok_or_else(invalid)?;
+    let authority = match after_slashes.find(['/', '?', '#']) {
+        Some(i) => &after_slashes[..i],
+        None => after_slashes,
+    };
+    // 4. userinfo: сплит по ПОСЛЕДНЕМУ '@' (паритет `parseAuthority`);
+    //    набор символов + процент-формат — валидация (значимости нет:
+    //    контроль-канал Go-клиентом не используется — userinfo
+    //    отбрасывается).
+    let hostport = match authority.rfind('@') {
+        Some(i) => {
+            if !valid_userinfo(&authority[..i]) {
+                return Err(invalid());
+            }
+            &authority[i + 1..]
+        }
+        None => authority,
+    };
+    // 5. host[:port] (паритет `parseHost`).
+    if hostport.is_empty() {
+        return Err(invalid());
+    }
+    let (host_decoded, port_digits, host_header) = if hostport.starts_with('[') {
+        // IP-literal в скобках: ']' — ПОСЛЕДНИЙ индекс (паритет
+        // LastIndex); после ']' — только пустое или `:`+цифры.
+        let close = hostport.rfind(']').ok_or_else(invalid)?;
+        let colon_port = &hostport[close + 1..];
+        let digits = optional_port(colon_port).ok_or_else(invalid)?;
+        // Внутренность: процент-декод + Ipv6Addr-валидация (паритет
+        // `netip.ParseAddr`; v4-в-скобках и зоны — см. док).
+        let decoded = decode_host(&hostport[1..close]).ok_or_else(invalid)?;
+        if decoded.parse::<Ipv6Addr>().is_err() {
+            return Err(invalid());
+        }
+        (
+            decoded.clone(),
+            digits.to_owned(),
+            format!("[{decoded}]{colon_port}"),
+        )
+    } else {
+        // '[' не в начале → паритет «invalid IP-literal».
+        if hostport.contains('[') {
+            return Err(invalid());
+        }
+        // Правило двоеточия (http/https — строгое): НЕ БОЛЕЕ ОДНОГО
+        // ':' (паритет: второй ':' ломает validOptionalPort).
+        let (host_raw, colon_port) = match hostport.find(':') {
+            Some(i) => {
+                let tail = &hostport[i + 1..];
+                if tail.contains(':') {
+                    return Err(invalid());
+                }
+                (&hostport[..i], format!(":{tail}"))
+            }
+            None => (hostport, String::new()),
+        };
+        let digits = optional_port(&colon_port).ok_or_else(invalid)?;
+        let decoded = decode_host(host_raw).ok_or_else(invalid)?;
+        (
+            decoded.clone(),
+            digits.to_owned(),
+            format!("{decoded}{colon_port}"),
+        )
+    };
+    // Хост непустой (D-A4.3-3, ужесточение: Go принимает `http://:9000`
+    // с пустым hostname — падает позже, на диале).
+    if host_decoded.is_empty() {
+        return Err(invalid());
+    }
+    // Порт: диапазон ≤ 65535 (ужесточение; ведущие нули допустимы —
+    // паритет ParseUint-семантики Go-диала).
+    let port = match port_digits.as_str() {
+        "" => None,
+        d => Some(d.parse::<u16>().map_err(|_| invalid())?),
+    };
+    Ok(ParsedServerUrl {
+        https,
+        host: host_decoded,
+        port,
+        host_header,
+    })
+}
+
+/// Верификатор `skip-cert-verify` (паритет Go `InsecureSkipVerify`):
+/// цепь/имя НЕ проверяются; хендшейк-подписи — делегированы
+/// алгоритмам провайдера (Go при InsecureSkipVerify подписи всё равно
+/// проверяет публичным ключом — паритет поведения, не послабление).
+#[derive(Debug)]
+struct SkipVerifyDelegatedSignatures {
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for SkipVerifyDelegatedSignatures {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        // Цепь/имя не проверяются (паритет InsecureSkipVerify).
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// Системный траст-стек (fail-closed: пустой стек → ошибка —
+/// дисциплина aeris-tls; контроль-плоскость — Go/mihomo-семантика:
+/// системный траст, браузерная эмуляция не применяется).
+fn system_root_store() -> Result<rustls::RootCertStore, ConnectError> {
+    let mut roots = rustls::RootCertStore::empty();
+    let loaded = rustls_native_certs::load_native_certs();
+    if loaded.certs.is_empty() {
+        return Err(ConnectError::Tls(std::io::Error::other(
+            "platform trust store yielded no usable root certificates",
+        )));
+    }
+    let mut added = 0usize;
+    for cert in loaded.certs {
+        if roots.add(cert).is_ok() {
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return Err(ConnectError::Tls(std::io::Error::other(
+            "no platform root certificate could be added to the verifier store",
+        )));
+    }
+    Ok(roots)
+}
+
+/// Конструкция TLS контроль-канала (D-A4.3-2): `http` → без TLS;
+/// `https` → системный траст-стек (или `skip-cert-verify` верификатор),
+/// ServerName (`sni` ?? хост URL), ALPN (не задан → `["http/1.1"]`;
+/// согласованный ≠ http/1.1 → fail-closed гейт крейтового транспорта).
+fn build_control_tls(
+    realm: &RealmSpec,
+) -> Result<(Option<Arc<ClientConfig>>, Option<ServerName<'static>>), ConnectError> {
+    if !realm.url.https {
+        return Ok((None, None));
+    }
+    // ServerName: sni ?? хост URL (IP-literal → IpAddress — паритет
+    // Go: ServerName-IP ⇒ IP-SAN верификация, SNI не отправляется).
+    let name = realm.sni.as_deref().unwrap_or(&realm.url.host);
+    let server_name =
+        ServerName::try_from(name.to_owned()).map_err(|_| ConnectError::InvalidTarget)?;
+    // D-30: провайдер выбирается явно (aws-lc-rs).
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs provider supports safe default protocol versions");
+    let mut config = if realm.skip_cert_verify {
+        // Паттерн форка: `.dangerous().with_custom_certificate_verifier`.
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SkipVerifyDelegatedSignatures {
+                algorithms: provider.signature_verification_algorithms,
+            }))
+            .with_no_client_auth()
+    } else {
+        builder
+            .with_root_certificates(system_root_store()?)
+            .with_no_client_auth()
+    };
+    // ALPN (D-A4.3-2): точный pass-through `realm-opts.alpn`; не задан
+    // → ["http/1.1"] (решение дизайна A4.3 — h2-транспорт вне скоупа).
+    config.alpn_protocols = match &realm.alpn {
+        Some(list) => list.iter().map(|p| p.as_bytes().to_vec()).collect(),
+        None => vec![b"http/1.1".to_vec()],
+    };
+    Ok((Some(Arc::new(config)), Some(server_name)))
+}
+
+/// Резолв realm-эндпоинтов (D-A4.3-1: DNS — забота диспетчера):
+/// control-хост + STUN-серверы. Порядок STUN-записей сохранён
+/// (паритет `ResolveSTUNServers` — результаты в порядке входа);
+/// семейственный фильтр — внутри крейта (IPVersion 0 → нужны обе
+/// семьи). Пустой список STUN → пустой результат → крейтовый поток
+/// падает на дискавери («realm STUN discovery»; Go падает раньше —
+/// «no STUN servers resolved»; исход идентичен).
+async fn resolve_realm_endpoints(
+    realm: &RealmSpec,
+) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), ConnectError> {
+    // Control-хост (порт: явный или дефолт схемы 80/443).
+    let control_port = realm
+        .url
+        .port
+        .unwrap_or(if realm.url.https { 443 } else { 80 });
+    let addresses = crate::resolve_server(&realm.url.host, control_port).await?;
+    // STUN-серверы (порядок записей; каждый — resolve_server).
+    let mut stun_servers = Vec::new();
+    for (host, port) in &realm.stun_servers {
+        stun_servers.extend(crate::resolve_server(host, *port).await?);
+    }
+    Ok((addresses, stun_servers))
+}
+
+// ---------------------------------------------------------------------------
 // Connect paths (the crate owns the transport; dispatch owns config+DNS)
 // ---------------------------------------------------------------------------
 
@@ -885,6 +1585,11 @@ pub async fn connect_hysteria2(
     spec: &Hysteria2NodeSpec,
     tls: Arc<ClientConfig>,
 ) -> Result<Hysteria2Connection, ConnectError> {
+    // A4.3: активный realm-режим — адрес узла НЕ диалится (паритет
+    // `offerNewRealm`: QUIC — на peer-адрес из punch-гонки).
+    if let Some(realm) = &spec.realm {
+        return connect_hysteria2_realm(spec, realm, tls).await;
+    }
     let opts = spec.connect_options();
     let addrs = crate::resolve_server(&spec.server, spec.port).await?;
     let mut last_err: Option<ConnectError> = None;
@@ -905,6 +1610,56 @@ pub async fn connect_hysteria2(
         }
     }
     Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+}
+
+/// Realm-подключение (срез A4.3): NAT-traversal через realm-сервер
+/// ([`aeris_hysteria2::connect_realm`]; паритет `offerNewRealm`).
+///
+/// Поток (модуль-док «Realm-режим (A4.3)»): адрес узла НЕ диалится;
+/// резолв control-хоста + STUN-серверов (DNS — забота диспетчера,
+/// D-A4.3-1) → TLS-конфиг контроль-канала (D-A4.3-2: системный траст
+/// или `skip-cert-verify` верификатор; `http` — без TLS) → крейт
+/// (STUN-дискавери + punch-гонка + QUIC+TLS+auth на победившем
+/// сокете). `IPVersion` mihomo не экспонирует → 0 (обе семьи).
+///
+/// Ошибки крейта → [`ConnectError::Hysteria2`] ЕДИНОЙ попыткой
+/// (итерация control-адресов — внутри крейтового транспорта;
+/// диалет-цикл по адресам узла здесь неприменим — узел не диалится).
+///
+/// The future is `!Send` (крейтовый `connect_realm` принимает
+/// `&mut dyn Rng`) — тот же caveat, что у [`connect_hysteria2`].
+pub async fn connect_hysteria2_realm(
+    spec: &Hysteria2NodeSpec,
+    realm: &RealmSpec,
+    tls: Arc<ClientConfig>,
+) -> Result<Hysteria2Connection, ConnectError> {
+    // hop гарантированно `None` (гейт взаимоисключения — при парсинге;
+    // крейтовый гейт — защита в глубину).
+    let opts = spec.connect_options();
+    let (control_addresses, stun_addresses) = resolve_realm_endpoints(realm).await?;
+    let (control_tls, server_name) = build_control_tls(realm)?;
+    let config = RealmConfig {
+        control: RealmControlConfig {
+            addresses: control_addresses,
+            tls: control_tls,
+            server_name,
+            host_header: realm.url.host_header.clone(),
+            connect_timeout: CONTROL_CONNECT_TIMEOUT,
+        },
+        realm: RealmOptions {
+            server_url: realm.server_url.clone(),
+            token: realm.token.clone(),
+            realm_id: realm.realm_id.clone(),
+            stun_servers: stun_addresses,
+            // mihomo `Hysteria2RealmOption` IPVersion не экспонирует —
+            // паритет: 0 (обе семьи).
+            ip_version: 0,
+        },
+    };
+    let mut rng = aeris_hysteria2::OsRng;
+    aeris_hysteria2::connect_realm(config, tls, &opts, &mut rng)
+        .await
+        .map_err(ConnectError::Hysteria2)
 }
 
 /// A Hysteria2 TCP tunnel: connection + session. The connection owns the
@@ -1168,12 +1923,18 @@ mod tests {
         // A4.1 поля (up/down/cwnd/bbr-profile/udp-mtu/quic-окна) БОЛЬШЕ
         // не отклоняются — парсятся (см. a41_* тесты).
         // Addon blocks (Mihomo `enable`-keyed gate).
+        // A4.3: активный realm-opts БОЛЬШЕ не отклоняется — парсится в
+        // `RealmSpec`; без обязательных полей — MissingField (не
+        // Unsupported).
         let err = Hysteria2NodeSpec::from_proxy_json(
             &hy2_json(json!({ "realm-opts": { "enable": true } })),
             target(),
         )
         .unwrap_err();
-        assert!(matches!(err, ConnectError::Unsupported(_)));
+        assert!(matches!(
+            err,
+            ConnectError::MissingField("realm-opts.server-url")
+        ));
         let err = Hysteria2NodeSpec::from_proxy_json(
             &hy2_json(json!({ "ech-opts": { "enable": true, "config": "abc" } })),
             target(),
@@ -1411,13 +2172,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ConnectError::InvalidField("proxies[].ports")));
-        // realm-opts активен БЕЗ портов → Unsupported (A4.3 не реализован).
+        // realm-opts активен БЕЗ портов → парсится (A4.3 реализован);
+        // без обязательных полей — MissingField (не Unsupported).
         let err = Hysteria2NodeSpec::from_proxy_json(
             &hy2_json(json!({ "realm-opts": { "enable": true } })),
             target(),
         )
         .unwrap_err();
-        assert!(matches!(err, ConnectError::Unsupported("realm-opts")));
+        assert!(matches!(
+            err,
+            ConnectError::MissingField("realm-opts.server-url")
+        ));
         // realm-opts инертен (enable: false) + порты — хоп работает.
         let spec = Hysteria2NodeSpec::from_proxy_json(
             &hy2_json(json!({
@@ -1722,5 +2487,789 @@ mod tests {
             hysteria2_target_addr(&empty),
             Err(ConnectError::InvalidTarget)
         ));
+    }
+
+    // --- A4.3: realm-opts — парсинг, гейты, оракульные векторы (D-54) ---
+
+    /// Полный прокси-объект ([`hy2_json`] база) с `realm-opts` блоком:
+    /// базовый набор полей realm (полный — все поля → [`RealmSpec`];
+    /// паритет mihomo `Hysteria2RealmOption` @ af0c8cd6) +
+    /// `extra`-переопределения/дополнения.
+    fn realm_json(extra: serde_json::Value) -> serde_json::Value {
+        let base = json!({
+            "enable": true,
+            "server-url": "https://realm.example.com:8443/ctrl",
+            "token": "secret-realm-token",
+            "realm-id": "my-realm",
+            "stun-servers": ["stun.example.com", "1.2.3.4:3479", "[::1]:5343"],
+            "sni": "ctrl.example.com",
+            "skip-cert-verify": true,
+            "alpn": ["h2", "http/1.1"],
+        });
+        let mut map = match base {
+            serde_json::Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        if let serde_json::Value::Object(extra_map) = extra {
+            for (k, v) in extra_map {
+                map.insert(k, v);
+            }
+        }
+        hy2_json(json!({ "realm-opts": serde_json::Value::Object(map) }))
+    }
+
+    #[test]
+    fn a43_realm_full_parse() {
+        let spec = Hysteria2NodeSpec::from_proxy_json(&hy2_json(realm_json(json!({}))), target())
+            .expect("полный realm-блок");
+        let realm = spec.realm.expect("активный realm");
+        assert_eq!(realm.server_url, "https://realm.example.com:8443/ctrl");
+        assert!(realm.url.https);
+        assert_eq!(realm.url.host, "realm.example.com");
+        assert_eq!(realm.url.port, Some(8443));
+        assert_eq!(realm.url.host_header, "realm.example.com:8443");
+        assert_eq!(realm.token, "secret-realm-token");
+        assert_eq!(realm.realm_id, "my-realm");
+        // STUN-записи: разбор паритетом `parse_stun_server` (дефолт
+        // 3478; v6-скобки; порядок сохранён).
+        assert_eq!(
+            realm.stun_servers,
+            vec![
+                ("stun.example.com".to_string(), 3478),
+                ("1.2.3.4".to_string(), 3479),
+                ("::1".to_string(), 5343),
+            ]
+        );
+        assert_eq!(realm.sni.as_deref(), Some("ctrl.example.com"));
+        assert!(realm.skip_cert_verify);
+        assert_eq!(
+            realm.alpn,
+            Some(vec!["h2".to_string(), "http/1.1".to_string()])
+        );
+    }
+
+    #[test]
+    fn a43_realm_defaults() {
+        // Минимальный активный блок: токен пуст (паритет: сервер
+        // ответит 401), STUN пуст, TLS-поля — дефолты.
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({
+                "realm-opts": {
+                    "enable": true,
+                    "server-url": "http://h:9000",
+                    "realm-id": "r",
+                }
+            })),
+            target(),
+        )
+        .expect("минимальный realm");
+        let realm = spec.realm.expect("активный realm");
+        assert!(!realm.url.https);
+        assert_eq!(realm.url.host, "h");
+        assert_eq!(realm.url.port, Some(9000));
+        assert_eq!(realm.url.host_header, "h:9000");
+        assert!(realm.token.is_empty());
+        assert!(realm.stun_servers.is_empty());
+        assert!(realm.sni.is_none());
+        assert!(!realm.skip_cert_verify);
+        assert!(realm.alpn.is_none());
+        // Порт отсутствует → `None` (дефолт схемы — на этапе резолва).
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({
+                "realm-opts": {
+                    "enable": true,
+                    "server-url": "https://h",
+                    "realm-id": "r",
+                }
+            })),
+            target(),
+        )
+        .expect("без порта");
+        let realm = spec.realm.expect("активный realm");
+        assert_eq!(realm.url.port, None);
+        assert_eq!(realm.url.host_header, "h");
+    }
+
+    #[test]
+    fn a43_realm_enable_gate_inert() {
+        // `enable: false` / отсутствует / null / пустой блок — инертны
+        // (поля ИГНОРИРУЮТСЯ, включая невалидные — паритет михOMO).
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(
+                json!({ "realm-opts": { "enable": false, "server-url": "!!!", "realm-id": "" } }),
+            ),
+            target(),
+        )
+        .expect("inert realm");
+        assert!(spec.realm.is_none());
+        // Блок без `enable` — инертен.
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "server-url": "!!!" } })),
+            target(),
+        )
+        .expect("без enable");
+        assert!(spec.realm.is_none());
+        // Блок — не объект: fail-closed (типо-гейт `enable_gated`).
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": "realm-opts" })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField("realm-opts")));
+    }
+
+    #[test]
+    fn a43_realm_field_errors() {
+        // server-url: отсутствует / null / не-строка / пустая.
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true, "realm-id": "r" } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::MissingField("realm-opts.server-url")
+        ));
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(
+                json!({ "realm-opts": { "enable": true, "server-url": null, "realm-id": "r" } }),
+            ),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::MissingField("realm-opts.server-url")
+        ));
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(
+                json!({ "realm-opts": { "enable": true, "server-url": 443, "realm-id": "r" } }),
+            ),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("realm-opts.server-url")
+        ));
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(
+                json!({ "realm-opts": { "enable": true, "server-url": "", "realm-id": "r" } }),
+            ),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("realm-opts.server-url")
+        ));
+        // realm-id: отсутствует / пустой / не-строка.
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true, "server-url": "http://h" } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::MissingField("realm-opts.realm-id")
+        ));
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true, "server-url": "http://h", "realm-id": "" } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("realm-opts.realm-id")
+        ));
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true, "server-url": "http://h", "realm-id": 7 } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("realm-opts.realm-id")
+        ));
+        // token: не-строка (пустой/отсутствующий — допустимы).
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true, "server-url": "http://h", "realm-id": "r", "token": true } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("realm-opts.token")
+        ));
+        // stun-servers: не-массив / не-строковый элемент / битый порт.
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true, "server-url": "http://h", "realm-id": "r", "stun-servers": "stun.example.com" } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("realm-opts.stun-servers")
+        ));
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true, "server-url": "http://h", "realm-id": "r", "stun-servers": [42] } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("realm-opts.stun-servers")
+        ));
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true, "server-url": "http://h", "realm-id": "r", "stun-servers": ["host:abc"] } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("realm-opts.stun-servers")
+        ));
+        // skip-cert-verify: не-bool.
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true, "server-url": "http://h", "realm-id": "r", "skip-cert-verify": "true" } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("realm-opts.skip-cert-verify")
+        ));
+        // sni: не-строка (пустая = отсутствует — optional_nonempty_str).
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true, "server-url": "http://h", "realm-id": "r", "sni": 1 } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField("realm-opts.sni")));
+        // alpn: не-массив / не-строковый элемент.
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true, "server-url": "http://h", "realm-id": "r", "alpn": "h2" } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField("realm-opts.alpn")));
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "realm-opts": { "enable": true, "server-url": "http://h", "realm-id": "r", "alpn": [1] } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField("realm-opts.alpn")));
+    }
+
+    #[test]
+    fn a43_realm_ports_mutual_exclusion() {
+        // Активный realm + порты → InvalidField("proxies[].ports")
+        // (sing-quic client.go:116-118); гейт — ДО парсинга realm:
+        // сообщение о портах побеждает ошибки полей realm.
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({
+                "ports": "443",
+                "realm-opts": { "enable": true } // без server-url — не важно
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField("proxies[].ports")));
+        // `enable: false` — взаимоисключения нет: хоп парсится, realm инертен.
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({
+                "ports": "443",
+                "realm-opts": { "enable": false, "server-url": "!!!" }
+            })),
+            target(),
+        )
+        .expect("инертный realm + порты");
+        assert!(spec.hop.is_some());
+        assert!(spec.realm.is_none());
+    }
+
+    #[test]
+    fn a43_fingerprint_shape() {
+        // Шейп-паритет `NewFingerprintVerifier`: валидный hex (32 байта,
+        // с/без «:», смешанный регистр) — ОК при ЛЮБОЙ схеме; браузерный
+        // ключ / не-hex / нечётная длина / иной размер — ошибка конфига
+        // при ЛЮБОЙ схеме ( шейп-гейт ДО https-гейта).
+        let ok_hex = "A1B2c3d4E5f6A7b8c9d0e1f2a3b4c5d6e7f80910a1b2c3d4e5f6a7b8c9d0e1f2";
+        assert!(ok_hex.len() == 64 && fingerprint_shape_ok(ok_hex));
+        // Колон-формат (порядок паритета: срезание ':' → трим → hex).
+        let coloned: String = ok_hex
+            .as_bytes()
+            .chunks(2)
+            .map(|c| format!("{}:", String::from_utf8_lossy(c)))
+            .collect::<String>()
+            .trim_end_matches(':')
+            .to_string();
+        assert!(fingerprint_shape_ok(&coloned));
+        // Браузерные ключи отклоняются.
+        for key in [
+            "chrome",
+            "firefox",
+            "safari",
+            "ios",
+            "android",
+            "edge",
+            "360",
+            "qq",
+            "random",
+            "randomized",
+        ] {
+            assert!(!fingerprint_shape_ok(key), "браузерный ключ {key}");
+        }
+        // Нечётная длина / не-hex / иной размер.
+        assert!(!fingerprint_shape_ok(&ok_hex[..63]));
+        assert!(!fingerprint_shape_ok(&format!("{ok_hex}ab")));
+        assert!(!fingerprint_shape_ok(
+            "z1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f80910a1b2c3d4e5f6a7b8c9d0e1f2"
+        ));
+        // Через диспетчер: http + валидный — инертен (OK); http +
+        // браузерный ключ — InvalidField (шейп при ЛЮБОЙ схеме).
+        Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(realm_json(
+                json!({ "server-url": "http://h:9000", "fingerprint": ok_hex }),
+            )),
+            target(),
+        )
+        .expect("валидный fingerprint при http — инертен");
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(realm_json(
+                json!({ "server-url": "http://h:9000", "fingerprint": "chrome" }),
+            )),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("realm-opts.fingerprint")
+        ));
+    }
+
+    #[test]
+    fn a43_da432_https_gates() {
+        // https + непустое TLS-опционное поле → Unsupported с путём
+        // (видимый задокументированный разрыв D-A4.3-2).
+        for field in [
+            "fingerprint",
+            "name-cert-verify",
+            "certificate",
+            "private-key",
+        ] {
+            let value = if field == "fingerprint" {
+                json!("a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f80910a1b2c3d4e5f6a7b8c9d0e1f2")
+            } else {
+                json!("some-value")
+            };
+            // Динамический ключ: собираем extra-объект вручную.
+            let mut extra = serde_json::Map::new();
+            extra.insert(field.to_string(), value);
+            let err = Hysteria2NodeSpec::from_proxy_json(
+                &hy2_json(realm_json(serde_json::Value::Object(extra))),
+                target(),
+            )
+            .unwrap_err();
+            let path = format!("realm-opts.{field}");
+            assert!(
+                matches!(err, ConnectError::Unsupported(p) if p == path),
+                "{field}: {err:?}"
+            );
+        }
+        // http + те же поля — ИНЕРТНЫ (паритет: mihomo TLS-конфиг для
+        // http-схемы не применяется).
+        let fp = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f80910a1b2c3d4e5f6a7b8c9d0e1f2";
+        Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(realm_json(json!({
+                "server-url": "http://h:9000",
+                "fingerprint": fp,
+                "name-cert-verify": "n",
+                "certificate": "c",
+                "private-key": "k",
+            }))),
+            target(),
+        )
+        .expect("http + TLS-опции — инертны");
+        // Шейп-гейт приоритетнее https-гейта: https + браузерный ключ →
+        // InvalidField (ошибка шейпа при ЛЮБОЙ схеме).
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(realm_json(json!({ "fingerprint": "chrome" }))),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectError::InvalidField("realm-opts.fingerprint")
+        ));
+    }
+
+    #[test]
+    fn a43_debug_redacts_token() {
+        let spec = Hysteria2NodeSpec::from_proxy_json(&hy2_json(realm_json(json!({}))), target())
+            .expect("realm");
+        let dbg = format!("{spec:?}");
+        assert!(
+            !dbg.contains("secret-realm-token"),
+            "спецификация должна скрывать токен: {dbg}"
+        );
+        assert!(dbg.contains("redacted"), "редация помечена: {dbg}");
+        // сам RealmSpec тоже редACTED.
+        let realm = spec.realm.expect("realm");
+        let dbg = format!("{realm:?}");
+        assert!(!dbg.contains("secret-realm-token"));
+    }
+
+    #[test]
+    fn a43_server_url_oracle_vectors() {
+        // Оракульные векторы Go `net/url` (D-47): handoff
+        // `url_vectors.txt` + `url_vectors2.txt` (оракул
+        // `oracle-a43/url_oracle`). Ожидаемые — ПОСЛЕ задокументированных
+        // ужесточений D-A4.3-3: схема строго http/https; хост непустой;
+        // порт ≤ 65535; зоны v6 не поддерживаются.
+        // (вектор, https, хост, порт, Host-заголовок).
+        const OK: &[(&str, bool, &str, Option<u16>, &str)] = &[
+            // url_vectors.txt
+            (
+                "http://127.0.0.1:9000",
+                false,
+                "127.0.0.1",
+                Some(9000),
+                "127.0.0.1:9000",
+            ),
+            (
+                "http://127.0.0.1:9000/",
+                false,
+                "127.0.0.1",
+                Some(9000),
+                "127.0.0.1:9000",
+            ),
+            (
+                "http://127.0.0.1:9000/base",
+                false,
+                "127.0.0.1",
+                Some(9000),
+                "127.0.0.1:9000",
+            ),
+            (
+                "https://realm.example.com",
+                true,
+                "realm.example.com",
+                None,
+                "realm.example.com",
+            ),
+            (
+                "https://realm.example.com:8443/path",
+                true,
+                "realm.example.com",
+                Some(8443),
+                "realm.example.com:8443",
+            ),
+            (
+                "HTTP://Example.COM:8080/Path",
+                false,
+                "Example.COM",
+                Some(8080),
+                "Example.COM:8080",
+            ),
+            ("http://[::1]:9000", false, "::1", Some(9000), "[::1]:9000"),
+            ("http://[::1]", false, "::1", None, "[::1]"),
+            ("http://host", false, "host", None, "host"),
+            ("http://host:", false, "host", None, "host:"),
+            ("http://host:0", false, "host", Some(0), "host:0"),
+            (
+                "http://user:pass@host:9000/p",
+                false,
+                "host",
+                Some(9000),
+                "host:9000",
+            ),
+            ("http://host/p?a=b#c", false, "host", None, "host"),
+            ("http://host/a/b", false, "host", None, "host"),
+            (
+                "http://host:65535",
+                false,
+                "host",
+                Some(65535),
+                "host:65535",
+            ),
+            ("http://]host:80", false, "]host", Some(80), "]host:80"),
+            ("http://1.2.3.4.5", false, "1.2.3.4.5", None, "1.2.3.4.5"),
+            (
+                "http://256.256.256.256",
+                false,
+                "256.256.256.256",
+                None,
+                "256.256.256.256",
+            ),
+            ("http://host:09000", false, "host", Some(9000), "host:09000"),
+            // url_vectors2.txt
+            ("http://\"host\"", false, "\"host\"", None, "\"host\""),
+            (
+                "http://h%C3%B6st",
+                false,
+                "h\u{00F6}st",
+                None,
+                "h\u{00F6}st",
+            ),
+            (
+                "http://h\u{043E}st",
+                false,
+                "h\u{043E}st",
+                None,
+                "h\u{043E}st",
+            ),
+            ("http://user@host", false, "host", None, "host"),
+            ("http://user:@host", false, "host", None, "host"),
+            ("http://@host", false, "host", None, "host"),
+            ("http://a@b@c:80", false, "c", Some(80), "c:80"),
+            (
+                "https://[2001:db8::1]:443",
+                true,
+                "2001:db8::1",
+                Some(443),
+                "[2001:db8::1]:443",
+            ),
+            (
+                "http://HOST.EXAMPLE.COM",
+                false,
+                "HOST.EXAMPLE.COM",
+                None,
+                "HOST.EXAMPLE.COM",
+            ),
+            ("http://host:80/", false, "host", Some(80), "host:80"),
+            ("http://host:0/", false, "host", Some(0), "host:0"),
+            ("http://host:00", false, "host", Some(0), "host:00"),
+            ("http://.", false, ".", None, "."),
+            ("http://..", false, "..", None, ".."),
+            ("http://host./p", false, "host.", None, "host."),
+        ];
+        for (raw, https, host, port, host_header) in OK {
+            let parsed = parse_server_url(raw)
+                .unwrap_or_else(|e| panic!("вектор {raw:?} должен парситься: {e:?}"));
+            assert_eq!(parsed.https, *https, "схема {raw:?}");
+            assert_eq!(parsed.host, *host, "хост {raw:?}");
+            assert_eq!(parsed.port, *port, "порт {raw:?}");
+            assert_eq!(parsed.host_header, *host_header, "Host {raw:?}");
+        }
+        // Ошибки: паритет Go + задокументированные ужесточения.
+        const ERR: &[(&str, &str)] = &[
+            // Битые схемы/форма (ужесточение: строго http/https, `//` обязательно).
+            ("ftp://host", "схема не http/https"),
+            ("ws://host", "схема не http/https"),
+            ("//host", "нет схемы"),
+            ("host:9000", "схема 'host' не http/https"),
+            ("", "пустая строка"),
+            // CTL-байты (паритет `stringContainsCTLByte`).
+            ("http://ho\tst", "CTL \\t"),
+            ("http://ho\nst", "CTL \\n"),
+            ("http://ho\rst", "CTL \\r"),
+            ("http://ho\u{0}st", "CTL NUL"),
+            ("http://ho\u{7F}st", "CTL DEL"),
+            // Недопустимые символы хоста (паритет InvalidHostError).
+            ("http://ho\\st", "символ '\\'"),
+            ("http://ho|st", "символ '|'"),
+            ("http://ho^st", "символ '^'"),
+            ("http://host name", "пробел в хосте"),
+            // Порт (паритет validOptionalPort + ужесточение ≤ 65535).
+            ("http://host:abc", "буквы в порту"),
+            ("http://host:-1", "минус в порту"),
+            ("http://host:+9000", "'+' в порту"),
+            ("http://host:9000:1", "два ':' в host:port"),
+            ("http://host:99999", "порт > 65535 (ужесточение)"),
+            ("http://host:65536", "порт > 65535 (ужесточение)"),
+            ("http://host:%39", "процент в порту"),
+            ("http://host:9_0", "подчёркивание в порту"),
+            // Пустой хост (ужесточение D-A4.3-3).
+            ("http://:9000", "пустой хост"),
+            ("http://", "пустой хост"),
+            ("https://", "пустой хост"),
+            ("http://host@", "пустой хост после userinfo"),
+            // IP-literals / зоны (ужесточение: зоны не поддерживаются).
+            ("http://[fe80::1%25eth0]:80", "зона v6 (ужесточение)"),
+            ("http://[::1", "незакрытая скобка"),
+            ("http://host[", "'[' не в начале"),
+            ("http://[]:80", "пустой IP-literal"),
+            ("http://[]", "пустой IP-literal"),
+            ("http://[::1]x:80", "мусор после ']'"),
+        ];
+        for (raw, why) in ERR {
+            let err =
+                parse_server_url(raw).expect_err(&format!("вектор {raw:?} ({why}) должен падать"));
+            assert!(
+                matches!(err, ConnectError::InvalidField("realm-opts.server-url")),
+                "{raw:?} ({why}): {err:?}"
+            );
+        }
+        // userinfo-шейп (вне оракула: набор символов + %-формат).
+        for bad in [
+            "http://us er@host",
+            "http://u%zz@host",
+            "http://us%41@host\x01@h",
+        ] {
+            assert!(
+                parse_server_url(bad).is_err(),
+                "битый userinfo {bad:?} должен падать"
+            );
+        }
+        // Валидный %-формат userinfo — ОК (значение отбрасывается).
+        assert!(parse_server_url("http://u%41ser:p%40ss@host").is_ok());
+    }
+
+    #[test]
+    fn a43_build_control_tls_http_and_verifier() {
+        // http → без TLS (полная поддержка plain HTTP).
+        let realm = parse_realm(
+            &hy2_json(realm_json(json!({ "server-url": "http://h:9000" })))
+                .as_object()
+                .cloned()
+                .unwrap(),
+        )
+        .expect("realm")
+        .expect("активный");
+        let (tls, name) = build_control_tls(&realm).expect("http — без TLS");
+        assert!(tls.is_none());
+        assert!(name.is_none());
+        // https + skip-cert-verify → кастомный верификатор (руты НЕ
+        // загружаются); ServerName = sni; ALPN по умолчанию http/1.1.
+        let realm = parse_realm(
+            &hy2_json(realm_json(json!({})))
+                .as_object()
+                .cloned()
+                .unwrap(),
+        )
+        .expect("realm")
+        .expect("активный");
+        let (tls, name) = build_control_tls(&realm).expect("skip-cert-verify");
+        assert!(tls.is_some());
+        assert_eq!(
+            tls.as_ref().unwrap().alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "ALPN — точный pass-through"
+        );
+        let name = name.expect("ServerName");
+        assert_eq!(
+            name,
+            rustls::pki_types::ServerName::try_from("ctrl.example.com".to_owned()).expect("DNS")
+        );
+        // ALPN не задан → ["http/1.1"] (решение дизайна A4.3).
+        let realm = parse_realm(
+            &hy2_json(realm_json(json!({ "alpn": null })))
+                .as_object()
+                .cloned()
+                .unwrap(),
+        )
+        .expect("realm")
+        .expect("активный");
+        let (tls, _) = build_control_tls(&realm).expect("skip-cert-verify");
+        assert_eq!(
+            tls.as_ref().unwrap().alpn_protocols,
+            vec![b"http/1.1".to_vec()]
+        );
+        // Невалидный SNI → InvalidTarget (до загрузки рут).
+        let realm = parse_realm(
+            &hy2_json(realm_json(json!({ "sni": "bad sni" })))
+                .as_object()
+                .cloned()
+                .unwrap(),
+        )
+        .expect("realm")
+        .expect("активный");
+        assert!(matches!(
+            build_control_tls(&realm),
+            Err(ConnectError::InvalidTarget)
+        ));
+    }
+
+    #[test]
+    fn a43_build_control_tls_system_roots() {
+        // https БЕЗ skip-cert-verify → системный траст-стек
+        // (rustls-native-certs; fail-closed при пустом). На платформе с
+        // пустым системным трастом — Tls-ошибка (документированное
+        // поведение, не паника).
+        let realm = parse_realm(
+            &hy2_json(realm_json(
+                json!({ "skip-cert-verify": false, "sni": null, "alpn": null }),
+            ))
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .expect("realm")
+        .expect("активный");
+        match build_control_tls(&realm) {
+            Ok((tls, name)) => {
+                assert!(tls.is_some());
+                // sni пуст → хост URL.
+                let name = name.expect("ServerName");
+                assert_eq!(
+                    name,
+                    rustls::pki_types::ServerName::try_from("realm.example.com".to_owned())
+                        .expect("DNS")
+                );
+                assert_eq!(
+                    tls.as_ref().unwrap().alpn_protocols,
+                    vec![b"http/1.1".to_vec()]
+                );
+            }
+            Err(ConnectError::Tls(_)) => { /* пустой системный траст-стек */
+            }
+            Err(e) => panic!("ожидался Ok или Tls (пустой траст), получен {e:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a43_resolve_realm_endpoints_literals() {
+        // Резолв на IP-литералах (без DNS): порт control — явный или
+        // дефолт схемы (80/443); STUN — порядок записей сохранён,
+        // дефолт 3478.
+        let realm = parse_realm(
+            &hy2_json(json!({
+                "realm-opts": {
+                    "enable": true,
+                    "server-url": "http://127.0.0.1",
+                    "realm-id": "r",
+                    "stun-servers": ["127.0.0.2:3478", "127.0.0.3"],
+                }
+            }))
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .expect("realm")
+        .expect("активный");
+        let (control, stun) = resolve_realm_endpoints(&realm).await.expect("литералы");
+        assert_eq!(
+            control,
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], 80))]
+        );
+        assert_eq!(
+            stun,
+            vec![
+                std::net::SocketAddr::from(([127, 0, 0, 2], 3478)),
+                std::net::SocketAddr::from(([127, 0, 0, 3], 3478)),
+            ]
+        );
+        // https-дефолт 443.
+        let realm = parse_realm(
+            &hy2_json(json!({
+                "realm-opts": {
+                    "enable": true,
+                    "server-url": "https://127.0.0.1",
+                    "realm-id": "r",
+                }
+            }))
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .expect("realm")
+        .expect("активный");
+        let (control, stun) = resolve_realm_endpoints(&realm).await.expect("литералы");
+        assert_eq!(
+            control,
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], 443))]
+        );
+        assert!(stun.is_empty());
     }
 }

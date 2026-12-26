@@ -313,21 +313,14 @@ impl Drop for Hysteria2Connection {
     }
 }
 
-/// Establish and authenticate a Hysteria2 connection.
-///
-/// * `server_addr` — pre-resolved server address (DNS is the caller's
-///   concern — aeris-connect/bootstrap layer, owner decision precedent).
-/// * `tls` — caller-built TLS config (trust store, cipher/browser profile);
-///   ALPN is overridden to `h3` internally.
-/// * `opts` — SNI, password, timeouts.
-/// * `rng` — randomness for the auth padding.
-pub async fn connect(
-    server_addr: SocketAddr,
-    tls: Arc<rustls::ClientConfig>,
+/// QUIC-конфигурация клиента из [`ConnectOptions`] + TLS-профиля
+/// вызывающей стороны (TLS: ALPN принудительно `h3`; всё остальное —
+/// решение вызывающей). Возвращает клиентский конфиг quinn + общий
+/// хэндл CC (сменяемый контроллер — см. [`crate::cc`]).
+fn build_quic_config(
+    tls: &rustls::ClientConfig,
     opts: &ConnectOptions,
-    rng: &mut dyn Rng,
-) -> Result<Hysteria2Connection> {
-    // --- TLS: force ALPN h3; everything else is the caller's decision ---
+) -> Result<(ClientConfig, Arc<SharedCc>)> {
     let mut tls = (*tls).clone();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
@@ -367,6 +360,81 @@ pub async fn connect(
     }));
     let mut client_config = ClientConfig::new(Arc::new(quic_crypto));
     client_config.transport_config(Arc::new(transport));
+    Ok((client_config, cc_shared))
+}
+
+/// QUIC handshake + auth + пост-auth стадии (выбор CC, UDP-менеджер,
+/// цикл хопа) — общий хвост [`connect`] и realm-входа
+/// [`establish_realm`].
+async fn finish_connection(
+    endpoint: quinn::Endpoint,
+    server_addr: SocketAddr,
+    opts: &ConnectOptions,
+    rng: &mut dyn Rng,
+    cc_shared: Arc<SharedCc>,
+    hop_socket: Option<Arc<HopSocket>>,
+) -> Result<Hysteria2Connection> {
+    // --- QUIC handshake ---
+    let connecting = endpoint
+        .connect(server_addr, opts.server_name.as_str())
+        .map_err(|e| Error::with_context(ErrorKind::Io, "quic connect setup", e.to_string()))?;
+    let conn = tokio::time::timeout(opts.handshake_timeout, connecting)
+        .await
+        .map_err(|_| Error::new(ErrorKind::Io, "quic handshake timed out"))?
+        .map_err(map_conn_error)?;
+
+    // --- HTTP/3 auth ---
+    let (info, h3_driver, h3_sender) = auth(&conn, opts, rng).await?;
+
+    // --- Выбор CC после auth (референс `client.go`: RxAuto → configured;
+    // иначе actualTx = min(serverRx, maxTx) → brutal).
+    let negotiated_tx = match select_cc(&info, &opts.cc) {
+        CcSelection::KeepConfigured => 0,
+        CcSelection::Brutal { bps } => {
+            cc_shared.switch_to_brutal(bps, opts.cc.disable_loss_compensation);
+            bps
+        }
+    };
+
+    // --- UDP session manager only when enabled (reference clientImpl) ---
+    let udp = if info.udp_enabled {
+        Some(UdpSessionManager::spawn(conn.clone(), opts.udp_mtu))
+    } else {
+        None
+    };
+
+    // --- Port hopping loop (A4.2; официальный `hopLoop` — после auth) ---
+    let hop_task = hop_socket.as_ref().map(|h| h.clone().start_hop_loop());
+
+    Ok(Hysteria2Connection {
+        endpoint,
+        conn,
+        info,
+        udp,
+        h3_driver,
+        h3_sender,
+        dial_timeout: opts.dial_timeout,
+        negotiated_tx,
+        hop: hop_socket,
+        hop_task,
+    })
+}
+
+/// Establish and authenticate a Hysteria2 connection.
+///
+/// * `server_addr` — pre-resolved server address (DNS is the caller's
+///   concern — aeris-connect/bootstrap layer, owner decision precedent).
+/// * `tls` — caller-built TLS config (trust store, cipher/browser profile);
+///   ALPN is overridden to `h3` internally.
+/// * `opts` — SNI, password, timeouts.
+/// * `rng` — randomness for the auth padding.
+pub async fn connect(
+    server_addr: SocketAddr,
+    tls: Arc<rustls::ClientConfig>,
+    opts: &ConnectOptions,
+    rng: &mut dyn Rng,
+) -> Result<Hysteria2Connection> {
+    let (client_config, cc_shared) = build_quic_config(&tls, opts)?;
 
     // --- Endpoint bound per server address family (doh_h3.rs pattern) ---
     let bind: SocketAddr = match server_addr.ip() {
@@ -434,50 +502,56 @@ pub async fn connect(
     };
     endpoint.set_default_client_config(client_config);
 
-    // --- QUIC handshake ---
-    let connecting = endpoint
-        .connect(server_addr, opts.server_name.as_str())
-        .map_err(|e| Error::with_context(ErrorKind::Io, "quic connect setup", e.to_string()))?;
-    let conn = tokio::time::timeout(opts.handshake_timeout, connecting)
-        .await
-        .map_err(|_| Error::new(ErrorKind::Io, "quic handshake timed out"))?
-        .map_err(map_conn_error)?;
+    finish_connection(endpoint, server_addr, opts, rng, cc_shared, hop_socket).await
+}
 
-    // --- HTTP/3 auth ---
-    let (info, h3_driver, h3_sender) = auth(&conn, opts, rng).await?;
-
-    // --- Выбор CC после auth (референс `client.go`: RxAuto → configured;
-    // иначе actualTx = min(serverRx, maxTx) → brutal).
-    let negotiated_tx = match select_cc(&info, &opts.cc) {
-        CcSelection::KeepConfigured => 0,
-        CcSelection::Brutal { bps } => {
-            cc_shared.switch_to_brutal(bps, opts.cc.disable_loss_compensation);
-            bps
+/// Realm-вход QUIC-хвоста (фаза A4.3): победивший punch-сокет становится
+/// сокетом QUIC-эндпоинта (контракт R2 без хопа: realm × port hopping
+/// взаимоисключаются — гейт в [`crate::realm::connect_realm`]; здесь —
+/// защитная проверка).
+///
+/// * `socket` — UDP-сокет, пробивший NAT (семейство совпадает с
+///   `peer_addr` — гарантировано гонкой [`crate::realm::families`]).
+/// * `peer_addr` — адрес пира (для QUIC-коннекта; SNI — из `opts`).
+///
+/// Обфускация (если задана) оборачивает сокет ПОВЕРХ (порядок R2:
+/// quinn → обфускация → net); хоп невозможен (гейт выше).
+///
+/// # Errors
+/// [`ErrorKind::InvalidConfig`] — хоп задан (защитная проверка);
+/// ошибки QUIC/TLS/auth — как в [`connect`].
+pub(crate) async fn establish_realm(
+    socket: Arc<NetSocket>,
+    peer_addr: SocketAddr,
+    tls: Arc<rustls::ClientConfig>,
+    opts: &ConnectOptions,
+    rng: &mut dyn Rng,
+) -> Result<Hysteria2Connection> {
+    // Defense-in-depth: гейт взаимоисключения — в realm::connect_realm.
+    if opts.hop.is_some() {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            "realm and port hopping are mutually exclusive",
+        ));
+    }
+    let (client_config, cc_shared) = build_quic_config(&tls, opts)?;
+    // Стек (контракт R2, без хопа): quinn → [ObfsSocket] → победивший сокет.
+    let abstract_socket: Arc<dyn AsyncUdpSocket> = match &opts.obfs {
+        ObfsConfig::None => socket,
+        obfs => {
+            let net: Arc<dyn WireSocket> = socket;
+            Arc::new(ObfsSocket::new(net, obfs)?)
         }
     };
-
-    // --- UDP session manager only when enabled (reference clientImpl) ---
-    let udp = if info.udp_enabled {
-        Some(UdpSessionManager::spawn(conn.clone(), opts.udp_mtu))
-    } else {
-        None
-    };
-
-    // --- Port hopping loop (A4.2; официальный `hopLoop` — после auth) ---
-    let hop_task = hop_socket.as_ref().map(|h| h.clone().start_hop_loop());
-
-    Ok(Hysteria2Connection {
-        endpoint,
-        conn,
-        info,
-        udp,
-        h3_driver,
-        h3_sender,
-        dial_timeout: opts.dial_timeout,
-        negotiated_tx,
-        hop: hop_socket,
-        hop_task,
-    })
+    let mut endpoint = Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        abstract_socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|e| Error::with_context(ErrorKind::Io, "quic endpoint (realm)", e.to_string()))?;
+    endpoint.set_default_client_config(client_config);
+    finish_connection(endpoint, peer_addr, opts, rng, cc_shared, None).await
 }
 
 /// Auth exchange over HTTP/3 (reference `connect()` auth section). Returns

@@ -370,7 +370,10 @@ impl WireSocket for HopSocket {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         let state = Self::lock_state(&self.state);
-        state.current.local_addr()
+        // Дизамбигуация: NetSocket реализует И WireSocket, И
+        // AsyncUdpSocket (оба `local_addr`) — явный путь трейта +
+        // явный дереф Arc (UFCS не коэрцитирует через Arc).
+        WireSocket::local_addr(&*state.current)
     }
 }
 
@@ -733,12 +736,7 @@ mod tests {
         // Prev-поколение сохраняет приём: пакет на его локальный адрес.
         let prev_local = {
             let state = HopSocket::lock_state(&hop.state);
-            state
-                .prev
-                .as_ref()
-                .expect("prev установлен")
-                .local_addr()
-                .unwrap()
+            WireSocket::local_addr(&**state.prev.as_ref().expect("prev установлен")).unwrap()
         };
         let sender = ephemeral_udp();
         // Сокект биндится на 0.0.0.0:0 — `local_addr()` отдаёт
@@ -902,12 +900,7 @@ mod tests {
         assert_eq!(hop.logical_addr, server_addr());
         let prev_local = {
             let state = HopSocket::lock_state(&hop.state);
-            state
-                .prev
-                .as_ref()
-                .expect("prev установлен")
-                .local_addr()
-                .unwrap()
+            WireSocket::local_addr(&**state.prev.as_ref().expect("prev установлен")).unwrap()
         };
         let sender = ephemeral_udp();
         sender

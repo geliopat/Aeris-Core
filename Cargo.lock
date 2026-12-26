@@ -66,6 +66,7 @@ dependencies = [
  "http",
  "rcgen",
  "rustls",
+ "rustls-native-certs",
  "serde_json",
  "tokio",
  "tokio-rustls",
@@ -145,13 +146,19 @@ dependencies = [
  "digest 0.10.7",
  "h3",
  "h3-quinn",
+ "hex",
+ "http-body",
+ "http-body-util",
  "hyper",
+ "hyper-util",
  "quinn",
  "quinn-proto",
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

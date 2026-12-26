@@ -28,8 +28,35 @@ tokio = { version = "=1.54.1", features = ["rt", "time", "io-util", "net", "sync
 # Bytes — тип датаграмм quinn::send_datagram (тот же пин, что в локе через
 # h3-quinn/hyper — новых узлов не добавляет).
 bytes = "=1.12.2"
-# hyper::Request — тип запроса для h3::client (как в doh_h3.rs / aeris-xhttp-transport).
-hyper = { version = "=1.13.1", features = ["client"] }
+# hyper::Request — тип запроса для h3::client (как в doh_h3.rs / aeris-xhttp-transport);
+# "http1" — клиентский HTTP/1.1 control-канала realm (A4.3):
+# `hyper::client::conn::http1::handshake` поверх пред-резолвнутого TCP/TLS.
+hyper = { version = "=1.13.1", features = ["client", "http1"] }
+# TokioIo — адаптер IO для hyper http1::handshake (тот же пин, что в локе
+# через aeris-dns/aeris-xhttp-transport — новых узлов не добавляет).
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
+# http_body::Body для потокового чтения тела (SSE) и сбора JSON-ответов.
+http-body-util = "=0.1.3"
+# Трейт `http_body::Body` (метод `.frame()` для потокового чтения SSE
+# control-канала realm, A4.3). Узел УЖЕ в графе/локе через hyper
+# (http-body 1.1.0) — точный пин, лок не меняется (прецедент
+# quinn-proto, DEPENDENCY-POLICY).
+http-body = "=1.1.0"
+# Прямой TLS control-канала realm (A4.3): полный контроль ServerName/ALPN/
+# верификатора (паритет realm-opts.sni/alpn/skip-cert-verify — hyper-rustls
+# форсирует ALPN из включённых схем и паникует на пред-заданном списке).
+# Тот же пин, что в локе (зависимость hyper-rustls и других крейтов).
+tokio-rustls = "=0.26.6"
+# SHA-256 кейстрим обфускации punch-пакетов (A4.3): тот же пин, что в локе
+# через aeris-trojan/aeris-reload — новых узлов не добавляет.
+sha2 = "=0.10.9"
+# Hex-кодирование nonce/obfs на wire control-канала (A4.3): пин из лока
+# (узел уже в графе) — новых узлов не добавляет.
+hex = "=0.4.3"
+# JSON wire control-канала (A4.3): те же залоченные пины, что в
+# aeris-config/aeris-store (узлы в графе — новых узлов не добавляет).
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 # OS CSPRNG для паддингов/сессионных идентификаторов (тот же пин и бэкенд,
 # что и aeris-shadowsocks2022/aeris-vmess — D-30: только aws-lc-rs; узел уже
 # в графе лока через форк rustls). Случайность инжектируется через Rng-трейт,
@@ -49,7 +76,3 @@ base64 = "=0.23.1"
 # dev-deps aeris-shadowsocks2022 — прецедент среза C; в прод-зависимости
 # фичи не добавляются).
 tokio = { version = "=1.54.1", features = ["macros"] }
-# Оркл-фикстуры (тесты реплея кодеров): те же залоченные пины, что и
-# aeris-shadowsocks2022 / aeris-trojan (уже в workspace-локе, новых узлов нет).
-serde = { version = "=1.0.230", features = ["derive"] }
-serde_json = "=1.0.157"

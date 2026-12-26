@@ -2756,3 +2756,147 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   realm-сервер на стенде — сигнал владельца 26.12), затем A4.4 (ECH
   через rustls-форк).
 
+## 26.12.2026 (Парити-программа A4.3: Hysteria2 — realm-opts: Realms / NAT-traversal (P2P punch), `ControlClient`, STUN-дискавери, punch-движок)
+
+- **Состав (контракт A4, под-срез A4.3; файлы `aeris-hysteria2` +
+  `aeris-connect`):**
+  - `aeris-hysteria2::realm` (новый, 8 файлов — чистая комната D-26 по
+    sing-quic `hysteria2/realm/` + mihomo `Hysteria2RealmOption`):
+    - `punch.rs` — wire-кодек: salt(8) ‖ `HYRLMv1\0`(8) ‖ type
+      (Hello=01/Ack=02) ‖ nonce(16) ‖ padding (длина = BE16(salt[8..10])
+      % 1025, 0..1024); границы 33..1057; обфускация — кейстрим
+      SHA-256(obfKey‖salt), `body[i] ^= key[i % 32]` (salt НЕ
+      обфусцируется); decode: границы/магия/type/nonce-mismatch → ошибка;
+    - `stun.rs` — STUN-кодек: Binding Request 20 B (type 0x0001, cookie
+      0x2112A442, txnID(12)); decode: обход атрибутов, 4-байтные
+      заголовки, паддинг (len+3)&!3, усечение → ошибка;
+      XOR-MAPPED-ADDRESS (0x0020): порт ^= BE16(cookie>>16), IP ^=
+      (cookie‖txnID), family 1=v4/2=v6 (иное → ошибка), строгая длина
+      значения 4+ipLen;
+    - `discover.rs` — ретрай-расписание 500ms/2s/4s (на каждом шаге —
+      отправка ТОЛЬКО pending-запросов, приём до дедлайна, совпадение
+      txnID, дедуп результатов; таймаут приёма → частичный результат ок;
+      пустой итог → ошибка);
+    - `engine.rs` — кандидаты (валидный AddrPort, порт ≠ 0, дедуп с
+      сохранением порядка) + symmetric-NAT-экспансия (ТОЛЬКО IPv4:
+      ≥2 порта и макс. разрыв ≤ 4 → диапазон [min, max+4], кап 65535,
+      ≤ 32 новых на IP) + Punch-цикл (таймаут 10s, интервал 100ms,
+      немедленная первая отправка Hello всем кандидатам, приём с
+      дедлайном = nextSend, Hello → ответ Ack пиру, ПЕРВЫЙ валидный
+      пакет побеждает, буфер приёма 1057);
+    - `control.rs` — `ControlClient` (клиентский-only ветвь, A4.3
+      РЕВИЗИЯ: серверная ветвь/SSE удалены как мёртвые): конструктор +
+      `connect` + общий JSON-транспорт; URL-конструкция — наивная
+      конкатенация после TrimRight("/") + `/v1/` + PathEscape(realmID)
+      + под-путь (mihomo/sing-quic-семантика, НЕ joinURLPath
+      официального клиента); Bearer realm-token на connect;
+      StatusError (тело ≤ 64KB, код/сообщение; токен НИКОГДА в
+      сообщениях — D-A4.3-6);
+    - `transport.rs` — HTTP-транспорт control-канала (http/https; один
+      запрос = одно новое TCP-соединение — паритет Go `http.Client` с
+      KeepAlives=false; URI с IP-literal + FixedServerNameResolver +
+      HOST-заголовок — паттерн doh_h2.rs);
+    - `families.rs` — открытие семейств (IPVersion 0→v4+v6/4/6; сбой
+      bind одного семейства не фатален; 0 семейств → фатально) +
+      дискавери по семействам (фильтр STUN-серверов по семейству адреса)
+      + гонка семейств (Punch по пирам ТОГО ЖЕ семейства; первый успех →
+      победитель, остальные сокеты закрыты; все ошибки → фатально);
+    - `mod.rs` — `RealmOptions`/`IpVersion`, оркестрация потока
+      `connect_realm` (families → дискавери → метаданные
+      nonce(16)+obfKey(32) CSPRNG → connect → гонка → QUIC на
+      победившем сокете), модуль-док (контракт + отклонения).
+  - API крейта (D-A4.3-4): `connect_realm(&RealmOptions, tls,
+    &ConnectOptions, rng)`; общий «хвост» установления (endpoint-
+    конструкция, хендшейк, auth h3, CC, UDP) — общий Helper с
+    `connect()`; `NetSocket` получает `AsyncUdpSocket` (паттерн
+    HopSocket: create_io_poller/try_send/poll_recv/local_addr);
+    победивший сокет отдаётся эндпоинту напрямую; хоп и realm
+    взаимоисключены (R4 — уже в A4.2).
+  - Диспетчер `aeris-connect::hysteria2`: `parse_realm` — enable-гейт;
+    server-url (D-A4.3-3: схема http/https — нормализация в lower, хост
+    непустой, порт опционален дефолт 80/443; токен пуст допустим —
+    паритет: сервер ответит 401, видимый сигнал; realm-id непустой);
+    stun-servers («host[:port]» дефолт 3478, ParseUint(10,16), резолв
+    family-осведомлённый); sni/skip-cert-verify/alpn;
+    fingerprint/name-cert-verify/certificate/private-key — парсятся +
+    шейп-валидируются, гейт D-A4.3-2: при https и непустом значении →
+    `Unsupported` с путём поля (видимый задокументированный разрыв:
+    скваозный mihomo-TLS-механизм — отдельный work-item; при http —
+    инертны, паритет с mihomo); ветка realm `connect_hysteria2` —
+    ПРОПУСК `resolve_server(server)` (паритет: в realm-режиме адрес
+    узла не диалится) → резолв control-хоста + STUN-серверов → TLS-
+    конфиг control-канала (http — без TLS; https — системный траст
+    fail-closed ЛИБО skip-cert-верификатор через форк
+    `.dangerous().with_custom_certificate_verifier`; SNI = sni ?? хост
+    URL; ALPN по умолчанию ["http/1.1"], согласованный ≠ http/1.1 →
+    Unsupported) → `connect_realm`; Debug-редакция: токен не печатается.
+- **Верификация (D-47/D-54):** Go-оркл `oracle-a43` (вне репозитория,
+  handoff): PathEscape (30 векторов) + SplitHostPort (20 векторов) +
+  валидация URL — эталонные векторы захардкожены в юнит-тесты после
+  вербатим-сверки с Go 1.27 (`escape.go`/`isvalid.go`/`url_oracle`);
+  punch/STUN-кодеки, ретрай-расписание, punch-цикл, гонка, families —
+  вербатим-сверка с эталоном при реализации + юнит-тесты D-54 (буквально
+  каждая строка среза; 46 тестов realm-модуля).
+- **Проверено (гейты, exit 0):** `cargo test -p aeris-hysteria2 --locked`
+  — 146 lib (+46 realm) + 8 зондовых + 14 оркл-векторов;
+  `cargo test -p aeris-connect --locked` — 135 lib (вкл. 12 `a43_*`)
+  + интеграционные — PASS; `cargo fmt --all` — чисто; `cargo clippy
+  -p aeris-hysteria2 -p aeris-connect --all-targets --locked --
+  -D warnings` — 0 (предупреждения форка boringtun — пред-состояние);
+  `cargo check --workspace --all-targets --locked` — чисто;
+  `cargo deny check` — ok.
+- **Стенд-раунд** (80.87.199.150, сигнал владельца на realm-сервер;
+  UFW НЕ тронут — привязка к уже разрешённым свободным портам ряда
+  `aeris-interop-stand`, без DNAT): топология — rendezvous: официальный
+  `HyNetworks/hysteria-realm-server` (plain HTTP :61100, тест-токен);
+  STUN: минимальный Go-сервер (:61101/udp, отражение наблюдаемого
+  источника, RFC 5389 XOR-MAPPED-ADDRESS); hysteria v2.14.1 `9e09913`
+  в realm-режиме (ВТОРОЙ инстанс, постоянный стенд :61104 не тронут):
+  listen `realm+http://<token>@127.0.0.1:61100/a43-stand-realm?
+  lport=61102`, секция `realm:` (stunServers + ipMode v4), auth/tls
+  переиспользованы с hy2-стенда; эхо-цель — 127.0.0.1:61105/tcp.
+  Зонд (untracked, D-37) — полный путь ЧЕРЕЗ ДИСПЕТЧЕР (proxy JSON
+  `realm-opts` → `from_proxy_json` → `connect_hysteria2_tcp`):
+  2/2 PASS — TCP-эхо 64/1024/4096 B (AUTH OK: AuthInfo сервера) +
+  семантика DialFailed (серверное сообщение «dial tcp4 127.0.0.1:1:
+  connect: connection refused»); серверный лог подтвердил полный цикл:
+  STUN-дискавери (80.87.199.150:61102 — публичный адрес; source-
+  выборка 0.0.0.0-сокета экспериментально подтверждена) → регистрация
+  (ttl 60) → `realm registered` → events stream → punch-события ×2 →
+  `punch completed` (33/27 мс, пакет hello) → `client connected` → TCP-
+  запросы; rendezvous: `connect notified` / `connect-response
+  delivered` / `connect fresh addresses` ×2; STUN-лог: источники обеих
+  сторон (сервер 61102 ×2; клиент — публичный NAT 88.206.60.51:53681/
+  53684 ×2). Windows inbound-punch — stateful-разрешение (временных
+  правил фаервола не потребовалось).
+  - Подводный камень раунда (ТЕСТ-ИНФРА, не код среза): временный
+    STUN-сервер писал в заголовке ответа `length=8` вместо `12` (поле
+    длины = длина области атрибутов после 20-байтного заголовка: TLV-
+    заголовок 4 + значение 8) → ошибка `Decode` pion/stun → дискавери
+    на стороне сервера молча отбрасывала (`continue`) и таймаутила,
+    хотя tcpdump подтверждал доставку ответа ядру; после фикса —
+    полный путь PASS.
+  - Аномалия зафиксирована (безвредна): три идентичных 1357 B пакета
+    от realm-сокета на STUN-сервер при старте hysteria (payload
+    `c1 00 00 00` + высокоэнтропийный хвост; в дереве исходников не
+    найдены) — STUN-сервер игнорирует не-STUN пакеты, на дискавери/
+    регистрацию/punch не влияют.
+  - Стенд снесён: все временные сервисы (realm-hysteria, rendezvous,
+    STUN) остановлены; бинари, конфиг (с токеном), логи (с токеном в
+    listen-URL), pid-файлы, скрипты удалены (сервер + Temp); порты
+    61100–61102 свободны; постоянный стенд :61104 (pid 1357839) жив;
+    UFW/iptables не менялись (временных правил нет ни на одной стороне).
+- **Не проверено и почему / ограничения (D-36):** реальный
+  симметричный NAT между двумя приватными пирами — не воспроизводим на
+  стенде (сервер публичный — топология владельца); серверная
+  realm-сторона (регистрация/punch-ответ) — НЕ реализуется в Aeris
+  (Aeris — клиент; стенд-сервер = официальный hysteria-realm-server);
+  punch под потерями/высокой латентностью — не измерялся (стенд-раунд
+  функциональный); https control-канал — структурно (юнит-тесты),
+  стенд-rendezvous = plain HTTP (паритет официального realm-server без
+  сертификата); fingerprint/name-cert-verify/certificate/private-key
+  при https — гейт `Unsupported` (D-A4.3-2, видимый документированный
+  разрыв до скваозного TLS-механизма).
+- **Следующий шаг:** A4.4 (ECH через rustls-форк), затем A5 (TUIC) —
+  очередь парити-программы.
+

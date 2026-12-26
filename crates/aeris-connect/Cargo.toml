@@ -31,6 +31,11 @@ rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-r
 # `client-fingerprint` names against the reference registry and the connect
 # layer resolves profiles through it. No new crypto — aeris-tls is audited.
 aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
+# System trust store for the realm control channel (срез A4.3, D-A4.3-2):
+# тот же пин, что у aeris-tls (уже в lock graph — ноль новых узлов
+# DEPENDENCY-POLICY). Control-плоскость следует Go/mihomo-семантике
+# (системный траст-стек; браузерная эмуляция — только data-плоскость).
+rustls-native-certs = "=0.8.5"
 # Body buffer for the XHTTP-over-REALITY exchange (same pin as the workspace
 # lock via aeris-xhttp-transport; no new dependency surface).
 bytes = "=1.12.2"
