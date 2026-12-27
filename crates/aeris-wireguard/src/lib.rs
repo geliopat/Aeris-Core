@@ -146,17 +146,42 @@ impl std::fmt::Display for UintRange {
     }
 }
 
+/// Upper bound for the numeric AmneziaWG obfuscation fields (`Jc`,
+/// `Jmin`, `Jmax`, `S1`-`S4`) — the official references bound exactly
+/// these fields to u16 (WG-DOS-1):
+/// - amneziawg-tools `src/config.c` @ `ee0f0a9a`: `parse_uint16` for
+///   `Jc`/`Jmin`/`Jmax`/`S1`-`S4` (both the wg-quick-line and the CLI
+///   paths) rejects anything above `UINT16_MAX`;
+/// - amneziawg-linux-kernel-module `src/netlink.c` @ `63ed35de`: the
+///   netlink policy for `WGDEVICE_A_JC/JMIN/JMAX/S1-S4` is `NLA_U16`,
+///   and the device stores/returns them as u16 (`nla_get_u16` /
+///   `nla_put_u16`).
+///
+/// (`amneziawg-go` `device/uapi.go` @ `1015ffbe` parses `jc`/`jmin`/
+/// `jmax` as u32 — the looser form; the stricter config/kernel bound
+/// governs, and `s1`-`s4` are u16 there as well.)
+///
+/// An unbounded `Jc` turns a config into a memory/CPU DoS vector:
+/// [`Obfuscator::junk_packets`] pre-allocates `jc` buffers, so a remote
+/// (subscription) config with a huge Jc could OOM the process at load.
+/// Both config ingress points ([`parse_amneziawg_params`] and the
+/// connect-layer resolver) fail closed above this bound.
+pub const MAX_OBF_FIELD: u32 = u16::MAX as u32;
+
 /// Classic AmneziaWG obfuscation parameters (v1 wire format + AWG 2.0
 /// extensions).
 ///
 /// Clean-room semantics from the pinned reference `amneziawg-go`
 /// `1015ffbe5c7c17b1911521bdd9c8f63b8bfc5c11` (MIT). Validation is
-/// fail-closed: unknown fields, inverted ranges, bad on/off values and
-/// HPK-with-short-padding are rejected explicitly; nothing is silently
-/// stripped. The wire layer applying these params lives in [`obf`].
+/// fail-closed: unknown fields, inverted ranges, bad on/off values,
+/// out-of-bound numeric fields and HPK-with-short-padding are rejected
+/// explicitly; nothing is silently stripped. The wire layer applying
+/// these params lives in [`obf`].
 #[derive(Debug, Clone)]
 pub struct AmneziaWGParams {
     /// Jc: number of junk packets injected before the handshake.
+    /// Bounded by [`MAX_OBF_FIELD`] (the official u16 limit) at every
+    /// config ingress — WG-DOS-1.
     pub jc: u32,
     /// Jmin/Jmax: junk packet size range in bytes (Jmin <= Jmax).
     pub jmin: u32,
@@ -273,6 +298,11 @@ pub enum WireGuardConfigError {
     /// A negative numeric obfuscation parameter was supplied.
     #[error("amneziawg field `{field}`: negative value rejected")]
     NegativeObfField { field: String },
+    /// A numeric obfuscation field exceeds the official u16 bound
+    /// ([`MAX_OBF_FIELD`]: reference tools `parse_uint16` / kernel
+    /// `NLA_U16`) — WG-DOS-1 fail-closed.
+    #[error("amneziawg field `{field}`: value {value} exceeds maximum {max}")]
+    ObfFieldTooLarge { field: String, value: u32, max: u32 },
     /// An unknown [Interface] field appeared in an AmneziaWG config.
     #[error("amneziawg: unknown interface field '{field}'")]
     UnknownInterfaceField { field: String },
@@ -467,6 +497,17 @@ pub fn parse_amneziawg_params(lines: &[String]) -> Result<AmneziaWGParams, WireG
                         .map_err(|_| WireGuardConfigError::NegativeObfField {
                             field: key.to_owned(),
                         })?;
+                // WG-DOS-1: the official parsers/kernel bound these
+                // fields to u16 (see [`MAX_OBF_FIELD`]); above the bound
+                // refuse fail-closed instead of pre-allocating junk
+                // buffers for an unbounded count.
+                if num > MAX_OBF_FIELD {
+                    return Err(WireGuardConfigError::ObfFieldTooLarge {
+                        field: key.to_owned(),
+                        value: num,
+                        max: MAX_OBF_FIELD,
+                    });
+                }
                 match key {
                     "Jc" => params.jc = num,
                     "Jmin" => params.jmin = num,
@@ -1073,6 +1114,43 @@ mod tests {
         let lines = conf_lines(&[("Jc", "-3")]);
         let err = parse_amneziawg_params(&lines).expect_err("negative must fail");
         assert!(matches!(err, WireGuardConfigError::NegativeObfField { .. }));
+    }
+
+    /// WG-DOS-1 regression: the numeric obfuscation fields are bounded
+    /// by the official u16 limit (tools `parse_uint16` / kernel
+    /// `NLA_U16`); above it — typed refusal, the boundary itself passes.
+    #[test]
+    fn amneziawg_obf_numeric_fields_u16_bounded() {
+        // Boundary: the official tools accept UINT16_MAX.
+        let p = parse_amneziawg_params(&conf_lines(&[
+            ("Jc", "65535"),
+            ("Jmin", "10"),
+            ("Jmax", "65535"),
+            ("S1", "65535"),
+            ("S2", "65535"),
+            ("S3", "65535"),
+            ("S4", "65535"),
+        ]))
+        .expect("boundary values must parse");
+        assert_eq!(p.jc, 65535);
+        assert_eq!(p.s4, 65535);
+        // One above the bound: per-field typed refusal (fail closed).
+        for field in ["Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4"] {
+            let err = parse_amneziawg_params(&conf_lines(&[(field, "65536")]))
+                .expect_err("above the official u16 bound must refuse");
+            match err {
+                WireGuardConfigError::ObfFieldTooLarge {
+                    field: f,
+                    value,
+                    max,
+                } => {
+                    assert_eq!(f, field);
+                    assert_eq!(value, 65536);
+                    assert_eq!(max, 65535);
+                }
+                other => panic!("field {field}: unexpected error {other:?}"),
+            }
+        }
     }
 
     #[test]

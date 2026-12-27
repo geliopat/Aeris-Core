@@ -217,6 +217,10 @@ impl Obfuscator {
     /// send.go:632-645). Size semantics mirror the reference exactly:
     /// `jmin + fastrandn(jmax - jmin)` — `[jmin, jmax-1]` when
     /// `jmax > jmin`, exactly `jmin` otherwise (`fastrandn(0) == 0`).
+    /// `jc` is bounded by `MAX_OBF_FIELD` (the official u16 limit) at
+    /// every config ingress (`parse_amneziawg_params` / the connect
+    /// resolver — WG-DOS-1), so the eager pre-allocation stays within
+    /// the official bound.
     pub fn junk_packets(&self) -> Vec<Vec<u8>> {
         let p = &self.params;
         if p.jc == 0 {

@@ -104,6 +104,21 @@ fn chain_field(key: &str) -> &'static str {
     }
 }
 
+/// Map a numeric AWG key to its diagnostic field path (the WG-DOS-1
+/// bound refusal names the offending field; the nested block and the
+/// flat keys share the path form).
+fn awg_num_field_path(key: &str) -> &'static str {
+    match key {
+        "jc" => "proxies[].amnezia-wg-option.jc",
+        "jmin" => "proxies[].amnezia-wg-option.jmin",
+        "jmax" => "proxies[].amnezia-wg-option.jmax",
+        "s1" => "proxies[].amnezia-wg-option.s1",
+        "s2" => "proxies[].amnezia-wg-option.s2",
+        "s3" => "proxies[].amnezia-wg-option.s3",
+        _ => "proxies[].amnezia-wg-option.s4",
+    }
+}
+
 /// Parse a `"lo-hi"` timing range (conf shape). `None` on any defect or
 /// inverted bounds (fail-closed, mirrors the conf parser).
 fn parse_lo_hi(s: &str) -> Option<(u32, u32)> {
@@ -513,6 +528,16 @@ impl WireGuardNodeSpec {
             if let Some(v) = awg_src.get(key) {
                 let n =
                     json_u32(v).ok_or(WireGuardConnectError::InvalidField("proxies[].amnezia"))?;
+                // WG-DOS-1: the official references bound exactly these
+                // fields to u16 (amneziawg-tools config.c `parse_uint16`
+                // @ ee0f0a9a; kernel netlink.c `NLA_U16` @ 63ed35de —
+                // see `aeris_wireguard::MAX_OBF_FIELD`). Fail closed
+                // above the bound: an unbounded Jc from a (potentially
+                // remote) subscription config is a memory/CPU DoS
+                // vector.
+                if n > aeris_wireguard::MAX_OBF_FIELD {
+                    return Err(WireGuardConnectError::InvalidField(awg_num_field_path(key)));
+                }
                 match key {
                     "jc" => amnezia.jc = n,
                     "jmin" => amnezia.jmin = n,
@@ -966,6 +991,40 @@ mod tests {
         // (canonical H) — plain WireGuard nodes roundtrip unchanged.
         assert_eq!(spec.amnezia.h1, UintRange::new(1));
         assert_eq!(spec.amnezia.h4, UintRange::new(4));
+    }
+
+    /// WG-DOS-1 regression: the numeric obfuscation fields are bounded
+    /// by the official u16 limit (tools `parse_uint16` / kernel
+    /// `NLA_U16`); above it — refusal with the field-path diagnostic,
+    /// the boundary itself passes.
+    #[test]
+    fn awg_numeric_fields_u16_bound() {
+        // Boundary: accepted (the official tools accept UINT16_MAX).
+        let obj = wg_json(serde_json::json!({
+            "amnezia-wg-option": {
+                "jc": 65535, "jmin": 10, "jmax": 65535,
+                "s1": 65535, "s2": 65535, "s3": 65535, "s4": 65535
+            }
+        }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("boundary values must parse");
+        assert_eq!(spec.amnezia.jc, 65535);
+        assert_eq!(spec.amnezia.s4, 65535);
+        // One above the bound: per-field refusal (fail closed).
+        for key in ["jc", "jmin", "jmax", "s1", "s2", "s3", "s4"] {
+            let mut obj = wg_json(serde_json::json!({ "amnezia-wg-option": {} }));
+            obj["amnezia-wg-option"]
+                .as_object_mut()
+                .expect("block")
+                .insert(key.to_owned(), serde_json::json!(65536));
+            let err = WireGuardNodeSpec::from_proxy_json(&obj)
+                .expect_err("above the official u16 bound must refuse");
+            match err {
+                WireGuardConnectError::InvalidField(path) => {
+                    assert!(path.contains(key), "key {key}: path {path}");
+                }
+                other => panic!("key {key}: unexpected error {other:?}"),
+            }
+        }
     }
 
     /// A8.1 defect-4 regression: mihomo passes H as a number (v1.x) or
