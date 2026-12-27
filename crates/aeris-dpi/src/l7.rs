@@ -9,9 +9,13 @@
 use crate::error::DpiError;
 
 /// L7 protocol (`--filter-l7=`), parity `t_l7proto` / `l7proto_name[]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// `Default` = `All` (0): the reference memsets `t_ctrack`, so a fresh
+/// track carries `l7proto = 0 = L7_ALL` (protocol.h:9-10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum L7Proto {
+    #[default]
     All = 0,
     Unknown = 1,
     Known = 2,

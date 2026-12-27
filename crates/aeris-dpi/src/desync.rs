@@ -39,8 +39,8 @@
 //!    out, matching the reference Windows build (lib.rs divergence
 //!    note 1 drops the Linux-only option surface).
 
-use crate::conntrack::{Position, Track};
-use crate::dissect::{Dissect, IpAddrView};
+use crate::conntrack::{ConntrackPool, Position, Positions, Track};
+use crate::dissect::{Dissect, Family, IpAddrView};
 use crate::ipcache::IpCache;
 use crate::l7::{L7PMask, L7Payload, L7Proto};
 use crate::profile::{AppStatus, DesyncProfile};
@@ -584,10 +584,332 @@ pub fn dp_find<'a>(
     entries: &'a [ProfileEntry<'a>],
     m: &DpMatchData<'_>,
 ) -> Option<&'a DesyncProfile> {
+    dp_find_with_index(entries, m).map(|(_, dp)| dp)
+}
+
+/// [`dp_find`] returning the LIST INDEX alongside the profile — the
+/// track's profile cache stores an index (`Track::dp_index`, a safe
+/// equivalent of the reference's `desync_profile *dp` pointer).
+pub fn dp_find_with_index<'a>(
+    entries: &'a [ProfileEntry<'a>],
+    m: &DpMatchData<'_>,
+) -> Option<(usize, &'a DesyncProfile)> {
     entries
         .iter()
-        .find(|e| dp_match(e.profile, m, &e.lists))
-        .map(|e| e.profile)
+        .enumerate()
+        .find(|(_, e)| dp_match(e.profile, m, &e.lists))
+        .map(|(i, e)| (i, e.profile))
+}
+
+// ---------------------------------------------------------------------------
+// Play prolog — parity `play_state`/`play_prolog` (desync.c:1261-1396)
+// and the `pass:` verdict shield (:1715-1719, :681-714). 10e-единца
+// 4b-ii-b.
+// ---------------------------------------------------------------------------
+
+/// Engine parameters the prolog reads (parity the `params` globals:
+/// `server`, `ctrack_disable`, `cache_hostname` + the injected boot
+/// clock; `debug` logging is the runtime unit's concern).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrologParams {
+    /// Engine server mode (parity `params.server`).
+    pub server: bool,
+    /// Conntrack disabled (parity `params.ctrack_disable`).
+    pub ctrack_disable: bool,
+    /// Hostname caching enabled (parity `params.cache_hostname`).
+    pub cache_hostname: bool,
+    /// Boot clock for the pool purge/feed and the cache touches.
+    pub now_boot: u64,
+}
+
+/// Play state — parity `struct play_state` (desync.c:1261-1278),
+/// Windows build surface.
+///
+/// Divergences (structural, D-36):
+/// - `src`/`dst` (the `sockaddr_storage` pair filled by
+///   `setup_direction`) are NOT stored: the endpoints are readable
+///   from the [`Dissect`] at any time (`src_addr`/`dst_addr`).
+/// - `ssid` is absent (`HAS_FILTER_SSID` is Linux-only, nfqws.h:5-6).
+/// - `ctrack`/`ctrack_replay` collapse into ONE [`Track`] slot: real
+///   mode feeds ctrack (= ctrack_replay), replay mode holds the
+///   double-searched ctrack_replay with ctrack NULL — the pipeline
+///   distinguishes the modes by its own replay input.
+pub struct PlayState<'a> {
+    /// Current verdict (parity `verdict`; PASS until the desync
+    /// machine decides — the prolog never changes it).
+    pub verdict: u8,
+    /// Track direction flag (parity `bReverse`).
+    pub b_reverse: bool,
+    /// Fixed direction flag (parity `bReverseFixed`).
+    pub b_reverse_fixed: bool,
+    /// Target (server-side) address (parity `sdip4`/`sdip6`).
+    pub sdip: Option<IpAddrView>,
+    /// Target port (parity `sdport`).
+    pub sdport: u16,
+    /// Extracted hostname (parity `host[256]`; empty until the
+    /// extraction stages fill it — 10e-единца 4c; the prolog fills it
+    /// only from the IP-cache path, parity :1362).
+    pub host: String,
+    /// L7 protocol (parity `l7proto`).
+    pub l7proto: L7Proto,
+    /// L7 payload type (parity `l7payload`).
+    pub l7payload: L7Payload,
+    /// Firewall mark (parity `fwmark`; unchecked — Linux-only).
+    pub fwmark: u32,
+    /// Resolved desync profile (parity `dp`; ALWAYS present after a
+    /// successful prolog — every failure path returns `None`, parity
+    /// :1326/:1375 «should never happen»).
+    pub dp: &'a DesyncProfile,
+    /// Position block for the desync machine (parity `tpos`).
+    pub tpos: Option<Positions>,
+    /// The tracked connection (parity `ctrack`/`ctrack_replay`;
+    /// `None` = untracked packet or conntrack disabled).
+    pub track: Option<&'a mut Track>,
+}
+
+/// Parity `ct_new_postnat_fix` (desync.c:681-714) — Windows build
+/// surface.
+///
+/// The reference's Linux branch (NOT transcribed, D-36): dropping the
+/// FIRST packet of a conntracked connection in the postnat chain
+/// tears the conntrack entry down, so the workaround rewrites the
+/// packet into `MODIFY | NOCSUM` (invalid L3 protocol 255 +
+/// TTL/hop-limit 1) instead of dropping. The condition: the tracked
+/// first packet (`pcounter == 1`, server-side in server mode) or an
+/// untracked SYN/SYN-ACK, and the packet fits the modified buffer.
+///
+/// The Windows build compiles the branch out: the function always
+/// returns `VERDICT_DROP`. Aeris targets Windows (lib.rs divergence
+/// note 1) — kept explicit so the pipeline shape stays parity-visible.
+pub fn ct_new_postnat_fix() -> u8 {
+    VERDICT_DROP
+}
+
+/// Parity `pass:` shield (desync.c:1715-1719): a FORWARD
+/// (non-reverse-fixed) DROP verdict is routed through
+/// [`ct_new_postnat_fix`]; on the Windows surface that degenerates to
+/// the identity (see the function docs).
+pub fn pass_verdict(b_reverse_fixed: bool, verdict: u8) -> u8 {
+    if !b_reverse_fixed && (verdict & VERDICT_MASK) == VERDICT_DROP {
+        ct_new_postnat_fix()
+    } else {
+        verdict
+    }
+}
+
+/// Parity `play_prolog` (desync.c:1279-1396), Windows build surface.
+///
+/// Resolves direction, target endpoints, the tracked connection and
+/// the desync profile for ONE packet. `None` = the prolog failed and
+/// the packet passes with `VERDICT_PASS` (the :1540-1541 shield — the
+/// verdict is initialised to PASS at :1287 before every failure
+/// path).
+///
+/// Parity notes:
+///
+/// 1. The :1290 safety check (`!!dis->ip == !!dis->ip6`) is the
+///    family validity gate: the typed view makes the both-set case
+///    impossible, `Family::None` = both pointers NULL (parse
+///    failure).
+/// 2. `dp_find`'s `bNoSubdom` parameter receives `hostname_is_ip` at
+///    ALL THREE reference call sites (:1325, :1371, :1455) — the
+///    reference's own semantics (an IP-literal hostname is checked
+///    without subdomain matching); transcribed as-is.
+/// 3. The `HostFailPoolPurgeRateLimited` call (:1377) is DEFERRED:
+///    the auto-hostlist fail-counter pool belongs to the
+///    reverse-direction orchestration unit (the profile carries only
+///    the threshold/time options so far).
+/// 4. [`ipcache_update_ttl`]/[`ipcache_get_ttl`] run only with a
+///    track present: the reference guards `ctrack &&` INSIDE the
+///    helpers (:840, :871), so a NULL track is a no-op either way.
+/// 5. Hostname caching: the reference keeps `char *` pointers into
+///    the track; Aeris stores owned [`String`]s (divergence — no
+///    OOM surface, one clone per cached hostname per packet).
+#[allow(clippy::too_many_arguments)]
+pub fn play_prolog<'a>(
+    pool: &'a mut ConntrackPool,
+    entries: &'a [ProfileEntry<'a>],
+    ipcache: &'a mut IpCache,
+    params: &PrologParams,
+    dis: &Dissect<'_>,
+    tpos: Option<Positions>,
+    b_replay: bool,
+    ifin: Option<&str>,
+    ifout: Option<&str>,
+    fwmark: u32,
+) -> Option<PlayState<'a>> {
+    // parity :1290: exactly one family present.
+    if !matches!(dis.family(), Family::V4 | Family::V6) {
+        return None;
+    }
+
+    // parity :1296-1301: initial state.
+    let mut host = String::new();
+    let mut l7proto = L7Proto::Unknown;
+    let l7payload = if dis.payload().is_empty() {
+        L7Payload::Empty
+    } else {
+        L7Payload::Unknown
+    };
+    let mut b_reverse = false;
+    let b_reverse_fixed: bool;
+    let mut track: Option<&mut Track> = None;
+    let mut dp: Option<&DesyncProfile> = None;
+
+    // -- direction resolution (parity :1305-1344) -------------------
+    if b_replay {
+        // parity :1305-1312: replay mode — the queued FORWARD packet
+        // is found by double search; a reverse hit never replays.
+        let (tr, reverse) = pool.double_search_mut(dis)?;
+        if reverse {
+            return None;
+        }
+        b_reverse = reverse;
+        b_reverse_fixed = b_reverse ^ params.server;
+        track = Some(tr);
+    } else {
+        // parity :1332-1340: purge + feed (unless conntrack is
+        // disabled).
+        if !params.ctrack_disable {
+            pool.purge(params.now_boot);
+            if let Some((tr, reverse)) = pool.feed(dis, params.now_boot) {
+                b_reverse = reverse;
+                track = Some(tr);
+            }
+        }
+        // parity :1342: with no track, guess the direction by the
+        // interface names (won't work on BSD — noted upstream).
+        b_reverse_fixed = if track.is_some() {
+            b_reverse ^ params.server
+        } else {
+            b_reverse = ifin.is_some_and(|s| !s.is_empty()) && ifout.is_none_or(|s| s.is_empty());
+            b_reverse
+        };
+    }
+
+    // parity :1313/:1343: target endpoints.
+    let (sdip, sdport) = setup_direction(dis, b_reverse_fixed, params.server);
+
+    // -- profile resolution (parity :1319-1327 replay /
+    // :1337+:1349-1390 real) ----------------------------------------
+    if b_replay {
+        // `track` is always set in replay mode (the double search
+        // above bailed otherwise) — the if-let is the reborrow.
+        if let Some(tr) = track.as_deref_mut() {
+            l7proto = tr.l7proto; // parity :1319
+            dp = tr.dp_index.and_then(|i| entries.get(i).map(|e| e.profile)); // :1320
+            if dp.is_none() {
+                // parity :1325-1326: dp_find fallback + write-back
+                // («should never happen» upstream).
+                let m = DpMatchData {
+                    l3proto: dis.proto(),
+                    ip: sdip,
+                    ipr: None,
+                    hostname: tr.hostname.as_deref(),
+                    b_no_subdom: tr.hostname_is_ip, // parity quirk (note 2)
+                    l7proto,
+                    fwmark,
+                    port: sdport,
+                    icmp_type: 0xFF,
+                    icmp_code: 0xFF,
+                    process_name: tr.process_name.as_deref(),
+                };
+                let (idx, found) = dp_find_with_index(entries, &m)?;
+                dp = Some(found);
+                tr.dp_index = Some(idx); // parity :1325 write-back
+            }
+        }
+    } else {
+        // parity :1337/:1349: cached profile + l7proto from the track.
+        if let Some(tr) = track.as_ref() {
+            l7proto = tr.l7proto;
+            dp = tr.dp_index.and_then(|i| entries.get(i).map(|e| e.profile));
+        }
+        // parity :1352-1375: cache miss — hostname sourcing + search.
+        if dp.is_none() {
+            let mut hostname: Option<String> = None;
+            let mut hostname_is_ip = false;
+            if let Some(tr) = track.as_deref_mut() {
+                hostname = tr.hostname.clone();
+                hostname_is_ip = tr.hostname_is_ip;
+                // parity :1360-1369: forward direction only — pull
+                // the hostname from the IP cache. A NULL target (the
+                // reference's both-NULL ipcacheFind) skips the pull:
+                // the cache never matches.
+                if hostname.is_none()
+                    && !b_reverse
+                    && let Some((h, is_ip)) = sdip
+                        .and_then(|sdip| ipcache_get_hostname(ipcache, sdip, params.cache_hostname))
+                {
+                    host = h.to_owned();
+                    hostname = Some(host.clone());
+                    hostname_is_ip = is_ip;
+                    tr.hostname = Some(host.clone());
+                    tr.hostname_is_ip = is_ip;
+                }
+            }
+            let process_name = track.as_ref().and_then(|tr| tr.process_name.as_deref());
+            let m = DpMatchData {
+                l3proto: dis.proto(),
+                ip: sdip,
+                ipr: None,
+                hostname: hostname.as_deref(),
+                b_no_subdom: hostname_is_ip, // parity quirk (note 2)
+                l7proto,
+                fwmark,
+                port: sdport,
+                icmp_type: 0xFF,
+                icmp_code: 0xFF,
+                process_name,
+            };
+            let (idx, found) = dp_find_with_index(entries, &m)?; // parity :1371/:1375
+            dp = Some(found);
+            if let Some(tr) = track.as_deref_mut() {
+                tr.dp_index = Some(idx); // parity :1372-1373
+            }
+        }
+
+        // parity :1377: HostFailPoolPurgeRateLimited — DEFERRED
+        // (note 3).
+
+        // parity :1380-1390: TTL flow (server mode no-ops inside the
+        // helpers; a NULL track skips them — note 4).
+        if let Some(sdip) = sdip {
+            if b_reverse_fixed {
+                if let Some(tr) = track.as_deref_mut() {
+                    if tr.incoming_ttl == 0 {
+                        tr.incoming_ttl = ttl46(dis); // parity :1384
+                    }
+                    ipcache_update_ttl(ipcache, tr, sdip, ifin, params.server, params.now_boot);
+                }
+            } else if let Some(tr) = track.as_deref_mut() {
+                ipcache_get_ttl(ipcache, tr, sdip, ifout, params.server);
+            }
+        }
+    }
+
+    // parity :1393: fall back to the track's positions.
+    let mut tpos = tpos;
+    tpos = tpos.or_else(|| track.as_ref().map(|tr| tr.positions));
+
+    // parity :1326/:1375: a successful prolog always resolves the
+    // profile (every failure path above returns None).
+    let dp = dp?;
+
+    Some(PlayState {
+        verdict: VERDICT_PASS, // parity :1287
+        b_reverse,
+        b_reverse_fixed,
+        sdip,
+        sdport,
+        host,
+        l7proto,
+        l7payload,
+        fwmark,
+        dp,
+        tpos,
+        track,
+    })
 }
 
 #[cfg(test)]
@@ -1164,5 +1486,433 @@ mod tests {
         let mut track5 = Track::fresh();
         ipcache_get_ttl(&cache, &mut track5, addr, None, false);
         assert_eq!(track5.incoming_ttl, 55);
+    }
+
+    // -- play prolog (10e-единца 4b-ii-b) ------------------------------
+
+    /// IPv4/TCP packet with explicit flags and payload.
+    fn v4_tcp_pkt2(
+        sport: u16,
+        dport: u16,
+        src: [u8; 4],
+        dst: [u8; 4],
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut p = vec![0u8; 40 + payload.len()];
+        p[0] = 0x45; // version 4, ihl 5
+        let total = (40 + payload.len()) as u16;
+        p[2..4].copy_from_slice(&total.to_be_bytes());
+        p[8] = 64; // ttl
+        p[9] = 6; // IPPROTO_TCP
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[32] = 5 << 4; // data offset
+        p[33] = flags;
+        p[40..].copy_from_slice(payload);
+        p
+    }
+
+    const TH_SYN: u8 = 0x02;
+    const TH_ACK: u8 = 0x10;
+    const TH_PSH: u8 = 0x08;
+
+    /// Client/server endpoints shared by the prolog tests.
+    const C_SRC: [u8; 4] = [10, 0, 0, 1];
+    const C_DST: [u8; 4] = [10, 0, 0, 2];
+
+    fn prolog_params() -> PrologParams {
+        PrologParams {
+            cache_hostname: true,
+            now_boot: 100,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn play_prolog_invalid_family_bails() {
+        // parity :1290: no family (parse failure) → the prolog fails.
+        let mut pool = ConntrackPool::new();
+        let mut cache = IpCache::new();
+        let entries = [ProfileEntry {
+            profile: &DesyncProfile::default(),
+            lists: ProfileLists::default(),
+        }];
+        let pkt = vec![0xFFu8; 40];
+        let dis = Dissect::parse(&pkt, false);
+        assert!(
+            play_prolog(
+                &mut pool,
+                &entries,
+                &mut cache,
+                &prolog_params(),
+                &dis,
+                None,
+                false,
+                None,
+                None,
+                0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn play_prolog_real_mode_syn() {
+        // Forward SYN: feed creates the track, direction forward,
+        // default profile resolves, verdict PASS, dp cache written.
+        let dp0 = DesyncProfile {
+            n: 7,
+            ..Default::default()
+        };
+        let entries = [ProfileEntry {
+            profile: &dp0,
+            lists: ProfileLists::default(),
+        }];
+        let mut pool = ConntrackPool::new();
+        let mut cache = IpCache::new();
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_SYN, &[]);
+        let dis = Dissect::parse(&pkt, false);
+        let ps = play_prolog(
+            &mut pool,
+            &entries,
+            &mut cache,
+            &prolog_params(),
+            &dis,
+            None,
+            false,
+            Some("eth0"),
+            Some("eth1"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(ps.verdict, VERDICT_PASS); // parity :1287
+        assert!(!ps.b_reverse);
+        assert!(!ps.b_reverse_fixed);
+        assert_eq!(ps.sdip, Some(v4(C_DST)));
+        assert_eq!(ps.sdport, 443);
+        assert_eq!(ps.l7payload, L7Payload::Empty); // SYN: no payload
+        assert_eq!(ps.l7proto, L7Proto::All); // fresh track default
+        assert_eq!(ps.dp.n, 7);
+        assert!(ps.tpos.is_some()); // parity :1393 fallback
+        assert_eq!(ps.tpos.unwrap().t_last, 100);
+        assert!(ps.host.is_empty());
+        // track state written through the slot.
+        {
+            let tr = ps.track.as_ref().unwrap();
+            assert_eq!(tr.dp_index, Some(0)); // parity :1372-1373
+            assert_eq!(tr.incoming_ttl, 0); // forward → get_ttl, cache empty
+        }
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn play_prolog_reverse_data_ttl_flow() {
+        // SYN (forward) then a reverse data packet: feed hits the
+        // swapped key → bReverse → bReverseFixed → incoming_ttl from
+        // ttl46 + update_ttl into the cache keyed by ifin.
+        let entries = [ProfileEntry {
+            profile: &DesyncProfile::default(),
+            lists: ProfileLists::default(),
+        }];
+        let mut pool = ConntrackPool::new();
+        let mut cache = IpCache::new();
+        let syn = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_SYN, &[]);
+        let dis_syn = Dissect::parse(&syn, false);
+        play_prolog(
+            &mut pool,
+            &entries,
+            &mut cache,
+            &prolog_params(),
+            &dis_syn,
+            None,
+            false,
+            Some("eth0"),
+            Some("eth1"),
+            0,
+        )
+        .unwrap();
+        // reverse data packet (server→client).
+        let data = v4_tcp_pkt2(443, 1111, C_DST, C_SRC, TH_ACK | TH_PSH, b"reply");
+        let dis = Dissect::parse(&data, false);
+        let ps = play_prolog(
+            &mut pool,
+            &entries,
+            &mut cache,
+            &prolog_params(),
+            &dis,
+            None,
+            false,
+            Some("eth0"),
+            Some("eth1"),
+            0,
+        )
+        .unwrap();
+        assert!(ps.b_reverse);
+        assert!(ps.b_reverse_fixed); // true ^ false (server)
+        assert_eq!(ps.sdip, Some(v4(C_DST))); // reverse target = packet src (server)
+        assert_eq!(ps.sdport, 443); // sport of the reverse packet
+        assert_eq!(ps.l7payload, L7Payload::Unknown); // payload present
+        {
+            let tr = ps.track.as_ref().unwrap();
+            assert_eq!(tr.incoming_ttl, 64); // parity :1384
+        }
+        // update_ttl pushed the TTL under the ifin key.
+        assert_eq!(cache.find(v4(C_DST), Some("eth0")).unwrap().ttl, 64);
+    }
+
+    #[test]
+    fn play_prolog_replay_forward_uses_track_cache() {
+        // Real-mode forward data first (fills the dp cache), then the
+        // SAME packet in replay mode: double search hits forward, the
+        // cached profile/l7proto are reused, host stays empty.
+        let dp0 = DesyncProfile {
+            n: 7,
+            ..Default::default()
+        };
+        let entries = [ProfileEntry {
+            profile: &dp0,
+            lists: ProfileLists::default(),
+        }];
+        let mut pool = ConntrackPool::new();
+        let mut cache = IpCache::new();
+        let syn = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_SYN, &[]);
+        let dis_syn = Dissect::parse(&syn, false);
+        play_prolog(
+            &mut pool,
+            &entries,
+            &mut cache,
+            &prolog_params(),
+            &dis_syn,
+            None,
+            false,
+            Some("eth0"),
+            Some("eth1"),
+            0,
+        )
+        .unwrap();
+        let data = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, b"req");
+        let dis = Dissect::parse(&data, false);
+        let ps = play_prolog(
+            &mut pool,
+            &entries,
+            &mut cache,
+            &prolog_params(),
+            &dis,
+            None,
+            true, // replay
+            Some("eth0"),
+            Some("eth1"),
+            0,
+        )
+        .unwrap();
+        assert!(!ps.b_reverse);
+        assert!(!ps.b_reverse_fixed);
+        assert_eq!(ps.dp.n, 7); // cache hit (parity :1320-1322)
+        assert_eq!(ps.l7proto, L7Proto::All); // parity :1319
+        assert!(ps.host.is_empty());
+    }
+
+    #[test]
+    fn play_prolog_replay_reverse_bails() {
+        // parity :1310-1311: a reverse hit never replays.
+        let entries = [ProfileEntry {
+            profile: &DesyncProfile::default(),
+            lists: ProfileLists::default(),
+        }];
+        let mut pool = ConntrackPool::new();
+        let mut cache = IpCache::new();
+        // anchor a track via a forward SYN.
+        let syn = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_SYN, &[]);
+        let dis_syn = Dissect::parse(&syn, false);
+        play_prolog(
+            &mut pool,
+            &entries,
+            &mut cache,
+            &prolog_params(),
+            &dis_syn,
+            None,
+            false,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        // replay a REVERSE packet → double search hits the swapped key.
+        let data = v4_tcp_pkt2(443, 1111, C_DST, C_SRC, TH_ACK, b"x");
+        let dis = Dissect::parse(&data, false);
+        assert!(
+            play_prolog(
+                &mut pool,
+                &entries,
+                &mut cache,
+                &prolog_params(),
+                &dis,
+                None,
+                true,
+                None,
+                None,
+                0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn play_prolog_ctrack_disable_direction_guess() {
+        // parity :1342: no track → direction guessed by interface
+        // names (ifin set, ifout empty → reverse).
+        let entries = [ProfileEntry {
+            profile: &DesyncProfile::default(),
+            lists: ProfileLists::default(),
+        }];
+        let mut pool = ConntrackPool::new();
+        let mut cache = IpCache::new();
+        let params = PrologParams {
+            ctrack_disable: true,
+            ..prolog_params()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_SYN, &[]);
+        let dis = Dissect::parse(&pkt, false);
+        let ps = play_prolog(
+            &mut pool,
+            &entries,
+            &mut cache,
+            &params,
+            &dis,
+            None,
+            false,
+            Some("eth0"),
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(ps.b_reverse);
+        assert!(ps.b_reverse_fixed);
+        assert!(ps.track.is_none());
+        assert!(ps.tpos.is_none()); // no track, no caller tpos
+        assert_eq!(pool.len(), 0); // feed never ran
+        // no interfaces at all → forward.
+        let pkt2 = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_SYN, &[]);
+        let dis2 = Dissect::parse(&pkt2, false);
+        let ps2 = play_prolog(
+            &mut pool, &entries, &mut cache, &params, &dis2, None, false, None, None, 0,
+        )
+        .unwrap();
+        assert!(!ps2.b_reverse);
+        assert!(!ps2.b_reverse_fixed);
+    }
+
+    #[test]
+    fn play_prolog_server_mode_ttl() {
+        // server=true: bReverseFixed flips for forward packets; the
+        // ttl46 capture still runs, but update_ttl no-ops in server
+        // mode (parity :839-840).
+        let entries = [ProfileEntry {
+            profile: &DesyncProfile::default(),
+            lists: ProfileLists::default(),
+        }];
+        let mut pool = ConntrackPool::new();
+        let mut cache = IpCache::new();
+        let params = PrologParams {
+            server: true,
+            ..prolog_params()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_SYN, &[]);
+        let dis = Dissect::parse(&pkt, false);
+        let ps = play_prolog(
+            &mut pool,
+            &entries,
+            &mut cache,
+            &params,
+            &dis,
+            None,
+            false,
+            Some("eth0"),
+            Some("eth1"),
+            0,
+        )
+        .unwrap();
+        assert!(!ps.b_reverse);
+        assert!(ps.b_reverse_fixed); // false ^ true
+        {
+            let tr = ps.track.as_ref().unwrap();
+            assert_eq!(tr.incoming_ttl, 64); // parity :1384 (not server-gated)
+        }
+        assert_eq!(cache.len(), 0); // update_ttl no-op in server mode
+    }
+
+    #[test]
+    fn play_prolog_ipcache_hostname_pull() {
+        // parity :1360-1369: forward direction, track without a
+        // hostname → pull from the IP cache (target = dst) into both
+        // the play state and the track. The SYN prolog does the pull;
+        // the follow-up data packet must NOT re-pull (the track
+        // already carries the hostname).
+        let entries = [ProfileEntry {
+            profile: &DesyncProfile::default(),
+            lists: ProfileLists::default(),
+        }];
+        let mut pool = ConntrackPool::new();
+        let mut cache = IpCache::new();
+        ipcache_put_hostname(&mut cache, v4(C_DST), "cached.example", false, true, 50);
+        // SYN prolog: forward, no track hostname → pull.
+        let syn = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_SYN, &[]);
+        let dis_syn = Dissect::parse(&syn, false);
+        let ps_syn = play_prolog(
+            &mut pool,
+            &entries,
+            &mut cache,
+            &prolog_params(),
+            &dis_syn,
+            None,
+            false,
+            Some("eth0"),
+            Some("eth1"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(ps_syn.host, "cached.example");
+        {
+            let tr = ps_syn.track.as_ref().unwrap();
+            assert_eq!(tr.hostname.as_deref(), Some("cached.example"));
+            assert!(!tr.hostname_is_ip);
+        }
+        // data prolog: the track has the hostname → no re-pull, host
+        // stays empty (parity: the buffer is filled only on pull).
+        let data = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, b"req");
+        let dis = Dissect::parse(&data, false);
+        let ps = play_prolog(
+            &mut pool,
+            &entries,
+            &mut cache,
+            &prolog_params(),
+            &dis,
+            None,
+            false,
+            Some("eth0"),
+            Some("eth1"),
+            0,
+        )
+        .unwrap();
+        assert!(ps.host.is_empty());
+        assert_eq!(
+            ps.track.as_ref().unwrap().hostname.as_deref(),
+            Some("cached.example")
+        );
+    }
+
+    #[test]
+    fn pass_verdict_shield_windows_surface() {
+        // Windows build: ct_new_postnat_fix always DROPs → the shield
+        // is the identity (the Linux workaround is not transcribed).
+        assert_eq!(ct_new_postnat_fix(), VERDICT_DROP);
+        assert_eq!(pass_verdict(false, VERDICT_DROP), VERDICT_DROP);
+        assert_eq!(pass_verdict(true, VERDICT_DROP), VERDICT_DROP);
+        assert_eq!(pass_verdict(false, VERDICT_MODIFY), VERDICT_MODIFY);
+        assert_eq!(pass_verdict(false, VERDICT_PASS), VERDICT_PASS);
+        assert_eq!(pass_verdict(true, VERDICT_MASK), VERDICT_MASK);
     }
 }

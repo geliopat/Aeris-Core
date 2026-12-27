@@ -45,6 +45,7 @@
 use std::collections::HashMap;
 
 use crate::dissect::{Dissect, Family, IpAddrView};
+use crate::l7::L7Proto;
 
 /// Default SYN-stage inactivity timeout, seconds (parity:
 /// conntrack_base.h:6).
@@ -231,11 +232,12 @@ pub struct Track {
     pub b_cutoff: bool,
 
     // -- engine cache group (10e-единца 4b-ii; parity `t_ctrack`
-    // cache fields, conntrack.h:70/77-79). The remaining deferred
-    // fields (dp profile cache, process_name, l7proto, the hostlist
-    // check cache `bCheck*`, the Lua cutoff flags, the retransmission
-    // / failure-detect counters, the reasm session and the delayed
-    // queue) land with the play_prolog orchestration / runtime units.
+    // cache fields, conntrack.h:64-79). The remaining deferred fields
+    // (the hostlist check cache `bCheck*`, `hostname_ah_check`,
+    // `failure_detect_finalized`, the Lua cutoff flags, the
+    // retransmission counters, `l7proto_discovered`, the reasm
+    // session and the delayed queue) land with the reverse/forward
+    // orchestration and runtime units.
     /// Incoming TTL cache (parity `incoming_ttl`; 0 = unknown).
     pub incoming_ttl: u8,
     /// Cached hostname (parity `hostname`; NULL = none).
@@ -243,6 +245,19 @@ pub struct Track {
     /// Whether the cached hostname is a literal IP (parity
     /// `hostname_is_ip`).
     pub hostname_is_ip: bool,
+    /// Desync profile cache (parity `dp` — a `struct desync_profile *`
+    /// pointer). Divergence (D-36): Aeris stores the INDEX into the
+    /// caller-owned profile list — the reference never frees or
+    /// reloads profiles after parsing, so an index into a stable list
+    /// is the safe equivalent; the engine unit resolves it.
+    pub dp_index: Option<usize>,
+    /// L7 protocol detected for the connection (parity `l7proto`;
+    /// fresh track = 0 = L7_ALL, the reference memsets). Writers: the
+    /// protocol-probe stages (10e-единца 4c).
+    pub l7proto: L7Proto,
+    /// Process name (parity `process_name`; NULL = unknown). Writer:
+    /// the applist lookup at packet intake (10e-единца 6 runtime).
+    pub process_name: Option<String>,
 }
 
 impl Track {
@@ -373,6 +388,23 @@ impl ConntrackPool {
             return Some((tr, false));
         }
         self.map.get(&conn.swap()).map(|tr| (tr, true))
+    }
+
+    /// Mutable variant of [`ConntrackPool::double_search`] — same
+    /// lookup semantics, but the returned track is writable. Needed by
+    /// the replay-mode play prolog, which writes the cached profile
+    /// back through the found track (desync.c:1325
+    /// `ps->dp = ps->ctrack_replay->dp = dp_find(...)`).
+    pub fn double_search_mut(&mut self, dis: &Dissect<'_>) -> Option<(&mut Track, bool)> {
+        let conn = ConnKey::extract(dis)?;
+        // Direct key first (parity `ConntrackPoolDoubleSearch` order),
+        // then the swapped one. `contains_key` + a single `get_mut`
+        // keeps the borrow checker happy without unsafe (the two
+        // sequential lookups cost one extra hash probe worst-case —
+        // the reference does the same two-step search).
+        let direct = self.map.contains_key(&conn);
+        let key = if direct { conn } else { conn.swap() };
+        self.map.get_mut(&key).map(|tr| (tr, !direct))
     }
 
     /// Remove the entry matching the packet (direct, then swapped) —

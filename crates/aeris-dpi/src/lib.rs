@@ -123,7 +123,10 @@
 //!   desync.c:206-386) with the inline `filter_defaults`
 //!   equivalence transform; play-prolog primitives
 //!   (`setup_direction`, `ttl46`, the ipcache hostname/TTL flow,
-//!   desync.c:780-880 / 1206-1240, darkmagic.c:662-665);
+//!   desync.c:780-880 / 1206-1240, darkmagic.c:662-665); the play
+//!   prolog itself (`play_state`/`play_prolog`, desync.c:1261-1396)
+//!   and the `pass:` verdict shield (:1715-1719, :681-714 — the
+//!   Linux postnat workaround is NOT transcribed, Windows surface);
 //! - [`ipcache`]: address-keyed cache — parity `ipcacheFind`/
 //!   `ipcacheTouch`/`ipcachePurgeRateLimited` (pools.c:973-1209):
 //!   find-or-touch with boot-second timestamps, rate-limited
