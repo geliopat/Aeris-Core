@@ -61,6 +61,14 @@ pub enum RouteOutcome {
     /// REJECT built-in: the TCP session closes (the engine emits the
     /// owed FIN/reset); UDP datagrams drop.
     Reject,
+    /// ZAPRET built-in (CONFIGURATION §6, D-31/D-55): the full
+    /// ZAPRET-outbound. The PACKET leg rides the `zapret_outbound`
+    /// bridge (10g); the PAYLOAD leg drops with a counter until the
+    /// direct-dial slice lands (the contract decision 6 pattern — no
+    /// silent drops). The DPI-with/without distinction (the
+    /// DIRECT-NO-ZAPRET counterpart) is the packet-plane policy —
+    /// 10g-3.
+    Zapret,
     /// The named proxy carries the flow (a group member name after
     /// expansion, or a plain proxy name).
     Proxy(String),
@@ -133,6 +141,15 @@ pub fn route_target(
     match decision.target {
         "DIRECT" => RouteOutcome::Direct,
         "REJECT" | "REJECT-DROP" => RouteOutcome::Reject,
+        // The Aeris reserved spellings (CONFIGURATION §6, D-31):
+        // ZAPRET is a full outbound; DIRECT-NO-ZAPRET is DIRECT
+        // WITHOUT DPI (the packet-plane distinction — 10g-3). BOTH
+        // arms precede the proxy-name fallback: no spelling falls
+        // through to the proxy arm anymore (the ROUTE-02 fail-closed
+        // fix — a proxy literally named "ZAPRET" is no longer
+        // dialable; the spellings are reserved).
+        "ZAPRET" => RouteOutcome::Zapret,
+        "DIRECT-NO-ZAPRET" => RouteOutcome::Direct,
         target => {
             if groups.get(target).is_none() {
                 // Not a group: a plain proxy name.
@@ -195,6 +212,10 @@ pub struct PipelineStats {
     pub tcp_direct_drops: u64,
     /// TCP sessions closed by a REJECT decision.
     pub tcp_reject_closes: u64,
+    /// TCP payloads routed to the ZAPRET outbound (the packet leg
+    /// rides the bridge — 10g; the payload leg drops with this
+    /// counter until the direct-dial slice lands).
+    pub tcp_zapret_drops: u64,
     /// TCP proxy sessions dialled and cached.
     pub tcp_sessions_opened: u64,
     /// TCP proxy sessions evicted (EOF/error).
@@ -216,6 +237,10 @@ pub struct PipelineStats {
     pub udp_direct_drops: u64,
     /// UDP datagrams dropped as REJECT.
     pub udp_reject_drops: u64,
+    /// UDP datagrams routed to the ZAPRET outbound (the packet leg
+    /// rides the bridge — 10g; the payload leg drops with this
+    /// counter until the direct-dial slice lands).
+    pub udp_zapret_drops: u64,
     /// UDP proxy paths dialled and cached.
     pub udp_sessions_opened: u64,
     /// UDP proxy paths evicted (EOF/error).
@@ -374,6 +399,12 @@ impl<D: ProxyDialer> Pipeline<D> {
                         .registry_mut()
                         .close_session(&key, now_ns, replies);
                     self.tcp_sessions.remove(&key);
+                }
+                RouteOutcome::Zapret => {
+                    // the packet leg rides the bridge (10g-3); the
+                    // payload leg drops with a counter until the
+                    // direct-dial slice lands (contract decision 6).
+                    self.stats.tcp_zapret_drops += 1;
                 }
                 RouteOutcome::Proxy(name) => {
                     self.forward_tcp(&key, &payload, name, terminator, now_ns, replies);
@@ -573,6 +604,12 @@ impl<D: ProxyDialer> Pipeline<D> {
             }
             RouteOutcome::Reject => {
                 self.stats.udp_reject_drops += 1;
+            }
+            RouteOutcome::Zapret => {
+                // the packet leg rides the bridge (10g-3); the
+                // payload leg drops with a counter until the
+                // direct-dial slice lands (contract decision 6).
+                self.stats.udp_zapret_drops += 1;
             }
             RouteOutcome::Proxy(name) => {
                 self.forward_udp_proxy(&flow_key, &dg, name, replies);
@@ -1271,6 +1308,39 @@ mod tests {
     }
 
     #[test]
+    fn route_target_maps_the_zapret_spellings() {
+        // CONFIGURATION §6 (D-31): the Aeris reserved spellings.
+        // ZAPRET is the full outbound; DIRECT-NO-ZAPRET is DIRECT
+        // without DPI. Neither falls through to the proxy arm (the
+        // ROUTE-02 fail-closed fix — a proxy literally named
+        // "ZAPRET" is no longer dialable).
+        let health = MemberHealthTable::new();
+        let cases = [
+            ("ZAPRET", RouteOutcome::Zapret),
+            ("DIRECT-NO-ZAPRET", RouteOutcome::Direct),
+        ];
+        for (target, expected) in cases {
+            let mut groups = groups_with_select();
+            let chain = chain_with(target);
+            let mut md = tcp_frame_meta(&test_key(4000));
+            let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
+            assert_eq!(outcome, expected, "{target}");
+        }
+        // The reserved spelling wins EVEN over a group named the same
+        // (the match arms precede the group expansion).
+        let mut groups = GroupSet::compile(&[GroupSpec::new(
+            "ZAPRET",
+            GroupKind::Select,
+            vec!["member-a".to_owned()],
+        )])
+        .expect("groups compile");
+        let chain = chain_with("ZAPRET");
+        let mut md = tcp_frame_meta(&test_key(4000));
+        let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
+        assert_eq!(outcome, RouteOutcome::Zapret);
+    }
+
+    #[test]
     fn route_target_plain_proxy_name_passes_through() {
         let mut groups = groups_with_select();
         let health = MemberHealthTable::new();
@@ -1350,6 +1420,29 @@ mod tests {
         let stats = *pipeline.stats();
         assert_eq!(stats.tcp_payloads_routed, 1);
         assert_eq!(stats.tcp_direct_drops, 1);
+        assert_eq!(stats.tcp_sessions_opened, 0);
+        assert!(harness.state.borrow().tcp_dials.is_empty());
+        assert_eq!(pipeline.tcp_session_count(), 0);
+    }
+
+    #[test]
+    fn pump_tcp_zapret_drops_with_counter() {
+        // The ZAPRET leg (CONFIGURATION §6, D-31): the payload leg
+        // drops with the dedicated counter until the direct-dial
+        // slice lands; the packet leg rides the bridge (10g-3).
+        let mut harness = Harness::new("ZAPRET");
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_payloads_routed, 1);
+        assert_eq!(stats.tcp_zapret_drops, 1);
+        assert_eq!(stats.tcp_direct_drops, 0);
         assert_eq!(stats.tcp_sessions_opened, 0);
         assert!(harness.state.borrow().tcp_dials.is_empty());
         assert_eq!(pipeline.tcp_session_count(), 0);
@@ -1791,6 +1884,22 @@ mod tests {
             let mut replies = Vec::new();
             pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
             assert_eq!(pipeline.stats().udp_reject_drops, 1);
+            assert!(harness.state.borrow().udp_dials.is_empty());
+        }
+        {
+            // The ZAPRET leg (CONFIGURATION §6, D-31): the dedicated
+            // counter until the direct-dial slice lands.
+            let mut harness = Harness::new("ZAPRET");
+            harness.registry.enqueue(test_datagram(4000, b"q"), 0);
+            let mut pipeline = Pipeline::new(
+                harness.chain,
+                harness.groups,
+                FakeDialer::new(Rc::clone(&harness.state)),
+            );
+            let mut replies = Vec::new();
+            pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+            assert_eq!(pipeline.stats().udp_zapret_drops, 1);
+            assert_eq!(pipeline.stats().udp_direct_drops, 0);
             assert!(harness.state.borrow().udp_dials.is_empty());
         }
     }

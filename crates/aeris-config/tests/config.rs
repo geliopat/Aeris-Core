@@ -1284,3 +1284,30 @@ ipv6: 'yes'\n",
     let doc = parse("mode: rule\n\ntun: null\n");
     assert!(doc.tun_section().is_none());
 }
+
+#[test]
+fn zapret_section_accessor_reads_verbatim() {
+    // The D-55 accessor contract: the decoded `zapret` mapping verbatim
+    // (no validation, no defaults — the semantic layer owns both); an
+    // absent or null section reads as not set (the kill-switch precedent).
+    let doc = parse(include_str!("fixtures/basic.yaml"));
+    assert_eq!(doc.zapret_section(), None);
+
+    let doc = parse("mode: rule\n\nzapret: null\n");
+    assert_eq!(doc.zapret_section(), None);
+
+    let doc = parse("mode: rule\n\nzapret: []\n");
+    assert_eq!(doc.zapret_section(), None);
+
+    let source = "mode: rule\n\nzapret:\n  mode: list-based\n  standalone: true\n";
+    let doc = parse(source);
+    let section = doc.zapret_section().expect("zapret section present");
+    assert_eq!(
+        section.get("mode").and_then(|v| v.as_str()),
+        Some("list-based")
+    );
+    assert_eq!(
+        section.get("standalone").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+}

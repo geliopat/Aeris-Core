@@ -92,6 +92,7 @@ dependencies = [
  "aeris-config",
  "aeris-connect",
  "aeris-dns",
+ "aeris-dpi",
  "aeris-iphlpapi",
  "aeris-routing",
  "aeris-tls",

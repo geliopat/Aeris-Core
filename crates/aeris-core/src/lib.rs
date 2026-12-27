@@ -23,6 +23,11 @@
 //!   the redaction hook, the backend attach point, and the Wintun
 //!   bridge guard (the single `set_logger` call in the tun
 //!   composition).
+//! - [`zapret_outbound`]: the ZAPRET-outbound bridge (10g-2, D-g1) —
+//!   the core→dpi edge: the engine assembly from the D-55 `zapret:`
+//!   schema, the RawSink implementation (verdict → injection), the
+//!   engine loop over the injected transport seam and the
+//!   DlogSink→log binding (D2).
 //!
 //! The split keeps the binary a thin CLI over the library: the
 //! pipeline and the runtime are public components of the crate
@@ -38,3 +43,4 @@ pub mod tun_runtime;
 pub mod tun_session;
 pub mod tun_wg;
 pub mod tun_wg_command;
+pub mod zapret_outbound;

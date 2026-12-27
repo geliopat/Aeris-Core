@@ -1,0 +1,1884 @@
+//! ZAPRET-outbound bridge (10g-2, decision D-g1): the core→dpi edge —
+//! the engine assembly from the D-55 `zapret:` schema, the RawSink
+//! implementation (verdict → injection), the engine loop and the
+//! DlogSink→log binding (D2).
+//!
+//! Architecture (ARCHITECTURE:53; D-31; D-g2/D-g3):
+//! - ZAPRET is a FULL core outbound — the «dialer + packet processing»
+//!   pipeline. The bridge owns the PACKET plane (the engine loop over
+//!   an injected transport); the dialer leg rides the payload pipeline
+//!   (`tun_pipeline` — the `RouteOutcome::Zapret` branch, direct-dial
+//!   is a separate slice).
+//! - DIRECT-only by default (D-g3/D-06): the bridge never modifies the
+//!   proxy transport; the ZAPRET target dials directly, the DPI
+//!   desynchronizes the connection's packets.
+//! - The concrete WinDivert adapter (the FFI edge, the loop
+//!   protection, the VPN-transport/service-traffic exclusions, the
+//!   WFP/TUN coordination) lands in 10g-3; THIS module stays FFI-free
+//!   over an injected [`PacketTransport`] seam (D-g2a) — the tests
+//!   drive mocks (D-54 determinism).
+//!
+//! Design decisions (subunit-local numbering; the journal «10g-2»
+//! CLOSED entry records them):
+//!
+//! D-g2a — TRANSPORT SEAM: [`PacketTransport`] (recv/send) +
+//! [`PacketMeta`] (the length + the ifin/ifout interface spelling).
+//! The bridge owns the transport handle behind
+//! `Rc<RefCell<dyn PacketTransport>>` (the single-threaded Rc
+//! discipline, the `TimerClock` precedent); the injection sink clones
+//! the handle (the `LuaRuntime` raw-sink holder pattern). The loop
+//! holds NO transport borrow across processing (the sink re-borrows
+//! at send time).
+//!
+//! D-g2b — TOKEN COMPOSITION: the `strategies[].args` token lists are
+//! CONCATENATED in declaration order into ONE stream parsed by a
+//! single [`StrategySet::from_tokens`] pass (the 10a grammar): getopt
+//! parity (last-wins per option), ONE `no_action` default profile,
+//! natural profile numbering. The error path bisects per strategy for
+//! attribution (the grammar is context-free per token). Parity note:
+//! the `@file`/`$file` FIRST-token mode belongs to the whole stream
+//! (parity the argv[1] check) — a first-position config-file reference
+//! REPLACES the concatenated stream (the remaining tokens are ignored
+//! by the grammar, parity `argv[1]`). The schema
+//! `engine.ctrack-timeouts` is the OPERATOR surface and WINS over
+//! strategy tokens (applied after the parse — a documented divergence
+//! from pure last-wins: explicit operator config outranks imported
+//! strategy content).
+//!
+//! D-g2c — LIST RESOLUTION: the schema `lists` references are FILE
+//! paths (the D-55 example shape; inline content flows through the
+//! strategy tokens — the profile collections). Registration rides the
+//! 10b [`ListRegistry`]: include/exclude → hostlists
+//! (`Origin::User`), auto → hostlists with the autolist flag
+//! (`Origin::Auto` — parity `HostlistCheck_` EXCEMPT-as-exclusion);
+//! per-profile collections resolve the same way (hostlist kind for
+//! the hl collections, ipset kind for the ips collections). The
+//! per-profile [`ProfileLists`] COMBINE the profile's own resolved
+//! lists with the schema lists (the profile's own first —
+//! registration order); the within-collection duplicate rejection
+//! rides [`add_to_collection`] (parity: one file cannot appear twice
+//! within ONE collection). An inline ipset's bad tokens skip with
+//! collected diagnostics (parity `DLOG_ERR` + continue).
+//!
+//! D-g2d — ENGINE LOOP STEP: [`ZapretEngine::engine_step`] mirrors the
+//! nfqws.c:549-615 packet loop ORDER: `maybe_gc` (parity lua_do_gc
+//! :579) → the list reload (parity ReloadCheck :580 — a failed reload
+//! logs + continues, the parity `bres` accumulation; the lists stay
+//! as loaded) → `TimerPoolRun` (:599-606 — the product `next_due_ms`
+//! drives the recv-slicing discipline, which is the transport
+//! adapter's, 10g-3) → the bQuit shield check (:551/:565/:576) → ONE
+//! packet (recv → process → verdict). The runtime composition drives
+//! the step grid (the tick discipline, D-g5); the engine reads its
+//! OWN injected clock (`TimerClock` — ms boot epoch) for the gc/timer
+//! points (one clock source, no parameter drift).
+//!
+//! D-g2e — VERDICT PATH: `VERDICT_MASK` action dispatch — PASS
+//! (without NOCSUM) → the csum-fix wrapper fixes the L4 checksum IN
+//! the original buffer (pipeline note 5 / darkmagic.c:2424-2480: the
+//! OS can hand a wrong checksum to the queue) → send the original;
+//! PASS+NOCSUM → send the original (the driver offload flags are the
+//! adapter's, 10g-3; NOCSUM is unreachable on the Windows surface —
+//! pipeline note 5); MODIFY → send the reconstruction as-is (it
+//! produces correct checksums — note 5); DROP → drop. A csum-fix
+//! failure is HONEST (logged via the DlogSink, counted; the packet
+//! still sends — parity: the reference never fails here).
+//! `fwmark`/`ifout` are NOT transcribed on the send: the Windows
+//! surface carries the parity constants (fwmark =
+//! `DPI_DESYNC_FWMARK_DEFAULT` = 0; the reference `#else` branch).
+//! An undissectable packet (the pipeline family gate passes it
+//! through) carries NO destination address — the seam cannot
+//! address-inject it: honest counter + diagnostic (AGENTS §2 no
+//! silent drops; the capture filter makes the case an anomaly — a
+//! NULL-addr interface-mode send is the 10g-3 adapter's option).
+//!
+//! D-g2f — DLOG SINK BINDING (D2): [`CoreLogSink`] maps
+//! `DlogLevel::Error` → `log::Level::Error`, `DlogLevel::Debug` →
+//! `log::Level::Debug`; the channel's level filter governs delivery
+//! (the `DLOG_CONDUP` intent is covered by the Debug mapping —
+//! `condup` itself is NOT transcribed, a documented divergence). The
+//! trailing newline is stripped (the channel stores line-oriented
+//! records; the DlogSink contract delivers pre-formatted parity
+//! strings).
+//!
+//! D-g2g — CLOCKS INJECTED AT BUILD (the D-54 discipline): the timer
+//! clock (ms boot — `timer_set`/gc/`timer::run`), the conntrack clock
+//! (SECONDS — the pool-time unit, NOT the ms timer clock), the wall
+//! clock (`SystemTime` — the fail-pool expiry model). The production
+//! composition supplies the real sources (the boottime equivalent);
+//! this module invents NO FFI clock.
+//!
+//! Deferred to the runtime family (10g-3/11, recorded): the
+//! `--version`/`--dry-run`/`--nlm-list` request flags stay inert in
+//! the engine build (the reference exits/acts during parsing — the
+//! composition layer owns them); the blob CONTENT loading
+//! ([`ZapretError::BlobContentDeferred`] fails the build closed).
+//!
+//! Performance note: the per-packet context assembly builds the
+//! profile-entry vectors + the applist reference layers (small N —
+//! the profile count); the measurement axis is the stage-10 MIPS
+//! option (TBD №5, owner's call).
+
+use std::cell::RefCell;
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use aeris_config::ConfigDocument;
+use aeris_dpi::applist::ApplistRegistry;
+use aeris_dpi::args::{EngineArgs, StrategySet};
+use aeris_dpi::auto::HostFailPool;
+use aeris_dpi::blobs::BlobCollection;
+use aeris_dpi::capture::CaptureParams;
+use aeris_dpi::checksum::{
+    icmp_fix_checksum, tcp4_fix_checksum, tcp6_fix_checksum, udp4_fix_checksum, udp6_fix_checksum,
+};
+use aeris_dpi::conntrack::ConntrackClock;
+use aeris_dpi::desync::{
+    L3PROTO_ICMP, L3PROTO_ICMPV6, L3PROTO_TCP, L3PROTO_UDP, PlayParams, ProfileEntry, ProfileLists,
+    PrologParams, VERDICT_DROP, VERDICT_MASK, VERDICT_MODIFY, VERDICT_NOCSUM, VERDICT_PASS,
+};
+use aeris_dpi::desync_lua::LuaDesyncBackend;
+use aeris_dpi::dissect::{Dissect, Family, IpAddrView};
+use aeris_dpi::error::DpiError;
+use aeris_dpi::ipcache::IpCache;
+use aeris_dpi::lists::ListSource;
+use aeris_dpi::lua_runtime::{DlogLevel, DlogSink, LuaRuntime, LuaRuntimeConfig};
+use aeris_dpi::packet_queue::RawSink;
+use aeris_dpi::pipeline::{PipelineCtx, dpi_desync_packet};
+use aeris_dpi::profile::DesyncProfile;
+use aeris_dpi::sources::{ListKind, ListRegistry, Origin, RegisteredList, add_to_collection};
+use aeris_dpi::timer::{self, TimerClock};
+use serde_json::{Map, Value};
+
+/// The receive buffer bound (the WinDivert MTU_MAX class — 40 +
+/// 0xFFFF, the largest capturable packet; the bridge stays FFI-free,
+/// the bound mirrors the transport's max frame).
+const RECV_BUF: usize = 40 + 0xFFFF;
+/// The modify buffer bound (parity RECONSTRUCT_MAX_SIZE, params.h:49
+/// — 65536; the reconstruction contract: `modlen <= mod_buf.len()`).
+const MOD_BUF: usize = 65_536;
+
+// ---------------------------------------------------------------------------
+// errors
+// ---------------------------------------------------------------------------
+
+/// The bridge error surface (fail-closed; diagnostics carry field
+/// paths / strategy ids / token text only — token text is
+/// operator-declared config, never a runtime secret).
+#[derive(Debug)]
+pub enum ZapretError {
+    /// A `zapret:` section value failed the semantic mapping (the
+    /// structural gate validates the shape; the mapping is fail-closed
+    /// ON ITS OWN — the tun_command precedent — and carries the field
+    /// path only, never the value).
+    Config {
+        /// The YAML field path (e.g. `zapret.strategies[0].id`).
+        path: String,
+    },
+    /// A strategy token failed the 10a grammar (attribution: the
+    /// strategy id + the source error; `#stream` when no single
+    /// strategy owns the failure standalone).
+    StrategyTokens {
+        /// The strategy id (or `#stream`).
+        strategy: String,
+        /// The source grammar error.
+        source: DpiError,
+    },
+    /// A strategy declared `--blob` specs: the blob CONTENT loading is
+    /// not wired (the EngineArgs deferral — follow-up 10g-6); the
+    /// build fails closed instead of degrading silently.
+    BlobContentDeferred {
+        /// The number of declared blob specs.
+        count: usize,
+    },
+    /// A list source failed to load (the typed source error — path
+    /// diagnostics only).
+    List(DpiError),
+    /// An applist spec failed to load (the typed error).
+    Applist(DpiError),
+    /// The Lua init failed (the typed error; the runtime is discarded
+    /// — parity `lua_shutdown`).
+    Lua(DpiError),
+    /// The Lua runtime failed to CONSTRUCT (mlua-level — OOM-only per
+    /// the runtime contract; the text rides for diagnostics).
+    Runtime(String),
+}
+
+impl fmt::Display for ZapretError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config { path } => write!(f, "zapret config: invalid value at {path}"),
+            Self::StrategyTokens { strategy, source } => {
+                write!(f, "strategy '{strategy}': {source}")
+            }
+            Self::BlobContentDeferred { count } => {
+                write!(
+                    f,
+                    "blob content loading is not wired ({count} spec(s) declared)"
+                )
+            }
+            Self::List(err) => write!(f, "list source: {err}"),
+            Self::Applist(err) => write!(f, "applist: {err}"),
+            Self::Lua(err) => write!(f, "lua init: {err}"),
+            Self::Runtime(text) => write!(f, "lua runtime: {text}"),
+        }
+    }
+}
+
+impl std::error::Error for ZapretError {}
+
+// ---------------------------------------------------------------------------
+// the DlogSink binding (D2 — D-g2f)
+// ---------------------------------------------------------------------------
+
+/// Map a DPI log level onto the core channel level (pure — the
+/// testable core of the binding).
+fn map_dlog_level(level: DlogLevel) -> crate::log::Level {
+    match level {
+        DlogLevel::Debug => crate::log::Level::Debug,
+        DlogLevel::Error => crate::log::Level::Error,
+    }
+}
+
+/// The DlogSink binding (D2): the engine's log lines ride the core
+/// log channel. The level mapping lives in [`map_dlog_level`]; the
+/// trailing newline is stripped (the channel stores line-oriented
+/// records). The channel global governs delivery — the sink stays
+/// stateless (`Send + Sync + 'static` trivially).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CoreLogSink;
+
+impl CoreLogSink {
+    /// A new sink (stateless).
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl DlogSink for CoreLogSink {
+    fn log(&self, level: DlogLevel, _condup: bool, msg: &str) {
+        crate::log::log(map_dlog_level(level), msg.trim_end_matches(['\n', '\r']));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the semantic settings layer (D-55)
+// ---------------------------------------------------------------------------
+
+/// The ZAPRET-outbound processing scope (D-55 `mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZapretMode {
+    /// Process DIRECT-marked flows by default (the D-06 default).
+    #[default]
+    DirectOnly,
+    /// Process the list-matching traffic.
+    ListBased,
+}
+
+/// The strategy application mode (D-55 `strategy-mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StrategyMode {
+    /// Apply compatible strategies to the list-matching traffic only.
+    #[default]
+    StrictSplit,
+    /// Apply a strategy on its hijacked ports WITHOUT cancelling the
+    /// VPN-transport boundary (DIRECT-NO-ZAPRET, REJECT, Kill Switch).
+    FullBypass,
+}
+
+/// One declared strategy (the D-55 `strategies[]` record).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZapretStrategy {
+    /// The strategy id (the namespace; provenance metadata).
+    pub id: String,
+    /// The provenance source (DPI-02 — imported checked strategies).
+    pub source: Option<String>,
+    /// The declarative winws2-grammar tokens (D-31 — NEVER executed;
+    /// the 10a grammar validates them at the engine build).
+    pub args: Vec<String>,
+}
+
+/// The engine-level list references (the D-55 `lists`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZapretLists {
+    /// The include list references (file paths — D-g2c).
+    pub include: Vec<String>,
+    /// The exclude list references (the separate key area — DPI-03).
+    pub exclude: Vec<String>,
+    /// The auto list references (the autolist semantics — D-g2c).
+    pub auto: Vec<String>,
+}
+
+/// The resolved ZAPRET-outbound settings — the D-55 semantic layer:
+/// the defaults resolve HERE (the structural layer stays values-
+/// neutral; the journal D-55 «дефолты подставляет семантический
+/// слой»). The mapping is fail-closed on its own (it never assumes
+/// `check` ran — the tun_command precedent); unknown keys are ignored
+/// (the house section semantics — tun/dns/kill-switch).
+// All fields implement Default (the enums carry #[default] — the
+// D-55 parity values; the doc on each field states the parity).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZapretSettings {
+    /// The processing scope (`mode`).
+    pub mode: ZapretMode,
+    /// The strategy application mode (`strategy-mode`).
+    pub strategy_mode: StrategyMode,
+    /// The standalone deployment flag (no VPN capture —
+    /// ARCHITECTURE:53).
+    pub standalone: bool,
+    /// The declared strategies (declaration order).
+    pub strategies: Vec<ZapretStrategy>,
+    /// The engine-level list references.
+    pub lists: ZapretLists,
+    /// The connection-tracking timeouts (the parity defaults 60/300/
+    /// 60/60 — the schema surface overrides them).
+    pub ctrack_timeouts: aeris_dpi::args::CtrackTimeouts,
+}
+
+/// The case-insensitive enum read (the structural layer accepted CI
+/// spellings — `enum_field_ci`; the semantic layer mirrors them).
+fn enum_ci(value: &str, allowed: &[&str]) -> Option<usize> {
+    allowed
+        .iter()
+        .position(|candidate| value.eq_ignore_ascii_case(candidate))
+}
+
+fn config_error(path: &str) -> ZapretError {
+    ZapretError::Config {
+        path: path.to_owned(),
+    }
+}
+
+/// Read one optional string-list field (every member non-empty after
+/// trim — the structural `nonempty` parity; the values stay verbatim).
+/// An absent or explicit null member reads as empty (the FlClashX
+/// emission parity of `string_list`).
+fn string_members(
+    map: &Map<String, Value>,
+    field: &str,
+    path: &str,
+) -> Result<Vec<String>, ZapretError> {
+    let Some(value) = map.get(field).filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(array) = value.as_array() else {
+        return Err(config_error(path));
+    };
+    let mut items = Vec::with_capacity(array.len());
+    for item in array {
+        let Some(text) = item.as_str().filter(|s| !s.trim().is_empty()) else {
+            return Err(config_error(path));
+        };
+        items.push(text.to_owned());
+    }
+    Ok(items)
+}
+
+impl ZapretSettings {
+    /// The semantic mapping of a parsed `zapret:` section (the D-55
+    /// defaults resolve here). Fail-closed on its own: a wrong-typed
+    /// value refuses with the field path (never the value). An absent
+    /// section is the caller's `None` (the section is not set — the
+    /// kill-switch precedent); this function maps a PRESENT section.
+    pub fn from_section(section: &Map<String, Value>) -> Result<Self, ZapretError> {
+        // mode: the structural enum_field_ci refuses null outright —
+        // the semantic layer mirrors the refusal (fail-closed parity).
+        let mode = match section.get("mode") {
+            None => ZapretMode::default(),
+            Some(Value::Null) => return Err(config_error("zapret.mode")),
+            Some(Value::String(text)) => match enum_ci(text, &["direct-only", "list-based"]) {
+                Some(0) => ZapretMode::DirectOnly,
+                Some(_) => ZapretMode::ListBased,
+                None => return Err(config_error("zapret.mode")),
+            },
+            Some(_) => return Err(config_error("zapret.mode")),
+        };
+        let strategy_mode = match section.get("strategy-mode") {
+            None => StrategyMode::default(),
+            Some(Value::Null) => return Err(config_error("zapret.strategy-mode")),
+            Some(Value::String(text)) => match enum_ci(text, &["strict-split", "full-bypass"]) {
+                Some(0) => StrategyMode::StrictSplit,
+                Some(_) => StrategyMode::FullBypass,
+                None => return Err(config_error("zapret.strategy-mode")),
+            },
+            Some(_) => return Err(config_error("zapret.strategy-mode")),
+        };
+        // standalone: the optional_bool_field parity — null/absent is
+        // not set (the default false).
+        let standalone = match section.get("standalone") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(config_error("zapret.standalone")),
+        };
+        let mut strategies = Vec::new();
+        if let Some(value) = section.get("strategies").filter(|v| !v.is_null()) {
+            let Some(array) = value.as_array() else {
+                return Err(config_error("zapret.strategies"));
+            };
+            for (index, item) in array.iter().enumerate() {
+                let Some(record) = item.as_object() else {
+                    return Err(config_error("zapret.strategies"));
+                };
+                let id = match record.get("id") {
+                    Some(Value::String(text)) if !text.is_empty() => text,
+                    _ => {
+                        return Err(config_error(&format!("zapret.strategies[{index}].id")));
+                    }
+                };
+                let source = match record.get("source") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => Some(text.clone()),
+                    Some(_) => {
+                        return Err(config_error(&format!("zapret.strategies[{index}].source")));
+                    }
+                };
+                let args =
+                    string_members(record, "args", &format!("zapret.strategies[{index}].args"))?;
+                strategies.push(ZapretStrategy {
+                    id: id.clone(),
+                    source,
+                    args,
+                });
+            }
+        }
+        let lists = match section.get("lists").filter(|v| !v.is_null()) {
+            None => ZapretLists::default(),
+            Some(value) => {
+                let Some(map) = value.as_object() else {
+                    return Err(config_error("zapret.lists"));
+                };
+                ZapretLists {
+                    include: string_members(map, "include", "zapret.lists.include")?,
+                    exclude: string_members(map, "exclude", "zapret.lists.exclude")?,
+                    auto: string_members(map, "auto", "zapret.lists.auto")?,
+                }
+            }
+        };
+        let ctrack_timeouts = match section
+            .get("engine")
+            .filter(|v| !v.is_null())
+            .and_then(|engine| engine.as_object())
+            .and_then(|engine| engine.get("ctrack-timeouts"))
+            .filter(|v| !v.is_null())
+        {
+            None => aeris_dpi::args::CtrackTimeouts::default(),
+            Some(value) => {
+                let Some(map) = value.as_object() else {
+                    return Err(config_error("zapret.engine.ctrack-timeouts"));
+                };
+                // An absent member keeps the parity default; a present
+                // non-u32 member (null included — the structural layer
+                // refuses it) fails closed. An explicit zero stays
+                // zero (the timeout semantics own zero).
+                let read = |field: &str, default: u32| -> Result<u32, ZapretError> {
+                    match map.get(field) {
+                        None => Ok(default),
+                        Some(number) => number
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| {
+                                config_error(&format!("zapret.engine.ctrack-timeouts.{field}"))
+                            }),
+                    }
+                };
+                let defaults = aeris_dpi::args::CtrackTimeouts::default();
+                aeris_dpi::args::CtrackTimeouts {
+                    syn: read("syn", defaults.syn)?,
+                    est: read("est", defaults.est)?,
+                    fin: read("fin", defaults.fin)?,
+                    udp: read("udp", defaults.udp)?,
+                }
+            }
+        };
+        Ok(Self {
+            mode,
+            strategy_mode,
+            standalone,
+            strategies,
+            lists,
+            ctrack_timeouts,
+        })
+    }
+
+    /// The settings from a config document: `Ok(None)` when the
+    /// section is absent or null (the section is not set — the
+    /// semantic defaults never resolve for an unset section; the
+    /// composition decides). The structural gate must have run (the
+    /// mapping is fail-closed on its own regardless).
+    pub fn from_document(document: &ConfigDocument) -> Result<Option<Self>, ZapretError> {
+        match document.zapret_section() {
+            None => Ok(None),
+            Some(section) => Ok(Some(Self::from_section(section)?)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the transport seam (D-g2a)
+// ---------------------------------------------------------------------------
+
+/// One received packet: its length + interface metadata (the loop
+/// feeds ifin/ifout to `dpi_desync_packet` — parity the reference
+/// interface spelling; the WinDivert adapter fills them from the
+/// capture address in 10g-3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PacketMeta {
+    /// The received packet length in bytes.
+    pub len: usize,
+    /// The input interface spelling (or `None`).
+    pub if_in: Option<String>,
+    /// The output interface spelling (or `None`).
+    pub if_out: Option<String>,
+}
+
+/// The packet transport seam (D-g2a): the bridge stays FFI-free — the
+/// concrete WinDivert adapter lands in 10g-3 (the FFI edge + the loop
+/// protection); the tests drive mocks (D-54).
+///
+/// Borrow discipline: the engine holds the handle behind
+/// `Rc<RefCell<..>>` (the single-threaded Rc discipline — the
+/// `TimerClock` precedent); the loop holds NO borrow across the
+/// processing phase (the injection sink re-borrows at send time).
+pub trait PacketTransport {
+    /// Receive one packet into `buf`. `Ok(None)` = quiesced/closed
+    /// (the step ends without processing); `Err` = a transport
+    /// failure (the loop counts it — the parity error mapping lives
+    /// in the adapter, darkmagic.c:1658-1749).
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<Option<PacketMeta>>;
+    /// Inject one packet (the rawsend product — parity darkmagic.c
+    /// :2066-2085): `dst` the destination address view, `data` the
+    /// packet bytes. The Windows adapter assembles the WinDivert
+    /// address natively (parity rawsend :1762 — Outbound=1, the
+    /// checksum-offload flags; 10g-3).
+    fn send(&mut self, dst: IpAddrView, data: &[u8]) -> io::Result<()>;
+}
+
+/// The RawSink implementation (verdict → injection — D-g2e): the
+/// engine's injection surface over the shared transport handle.
+/// `fwmark`/`ifout` are NOT transcribed: the Windows surface carries
+/// the parity constants (fwmark = 0; the reference `#else` branch —
+/// the `LuaRuntimeConfig` doc).
+pub struct DivertSink {
+    transport: Rc<RefCell<dyn PacketTransport>>,
+}
+
+impl DivertSink {
+    /// A new sink over the shared transport handle.
+    pub fn new(transport: Rc<RefCell<dyn PacketTransport>>) -> Self {
+        Self { transport }
+    }
+}
+
+impl RawSink for DivertSink {
+    fn rawsend(
+        &mut self,
+        dst: IpAddrView,
+        _fwmark: u32,
+        _ifout: Option<&str>,
+        data: &[u8],
+    ) -> bool {
+        match self.transport.borrow_mut().send(dst, data) {
+            Ok(()) => true,
+            // parity: rawsend returns false on a sendto failure.
+            Err(_) => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the engine stats + step outcome
+// ---------------------------------------------------------------------------
+
+/// The cumulative engine diagnostics (every drop/error rides a
+/// counter — AGENTS §2 no silent drops).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineStats {
+    /// Packets received from the transport.
+    pub packets_received: u64,
+    /// Packets sent as PASS (the original, csum-fixed).
+    pub packets_passed: u64,
+    /// Packets sent as MODIFY (the reconstruction).
+    pub packets_modified: u64,
+    /// Packets dropped by a DROP verdict.
+    pub packets_dropped: u64,
+    /// Packets passed through without a destination address — the
+    /// seam cannot inject them (honest counter + diagnostic, D-g2e).
+    pub packets_undeliverable: u64,
+    /// Invalid verdict actions (fail-closed drop — should never
+    /// occur; the desync driver aggregates within the valid mask).
+    pub invalid_verdicts: u64,
+    /// Injection send failures.
+    pub send_errors: u64,
+    /// Transport receive failures.
+    pub recv_errors: u64,
+    /// csum-fix wrapper failures (the packet still sends — parity).
+    pub csum_fix_errors: u64,
+    /// Lua GC runs fired by `maybe_gc`.
+    pub gc_runs: u64,
+    /// List reload failures (logged + continued — parity accumulation).
+    pub reload_errors: u64,
+}
+
+/// One engine loop step's outcome (the runtime drives the step grid —
+/// D-g2d).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineStepOutcome {
+    /// A packet was received and processed (the verdict applied).
+    pub packet_processed: bool,
+    /// The bQuit shield fired (the runtime ends the loop — parity
+    /// the nfqws.c bQuit discipline).
+    pub quit_requested: bool,
+    /// The transport reported closure/quiescence (recv `Ok(None)`).
+    pub transport_closed: bool,
+    /// The next timer deadline in ms (the `TimerPoolRun` product —
+    /// the recv-slicing discipline is the transport adapter's,
+    /// 10g-3).
+    pub next_due_ms: u64,
+}
+
+// ---------------------------------------------------------------------------
+// the engine
+// ---------------------------------------------------------------------------
+
+/// The per-profile combined list collections (D-g2c): the profile's
+/// own resolved lists first, then the schema tail.
+struct CombinedLists {
+    hl_include: Vec<RegisteredList>,
+    hl_exclude: Vec<RegisteredList>,
+    ips_include: Vec<RegisteredList>,
+    ips_exclude: Vec<RegisteredList>,
+}
+
+/// The assembled ZAPRET engine (the 10g-2 bridge product): the D-55
+/// settings + the parsed strategy set + the resolved lists + the Lua
+/// runtime (clocks + sink injected) + the transport handle. The
+/// runtime composition drives [`ZapretEngine::engine_step`] on its
+/// tick grid; the production WinDivert adapter lands in 10g-3.
+pub struct ZapretEngine {
+    settings: ZapretSettings,
+    args: EngineArgs,
+    profiles: Vec<DesyncProfile>,
+    combined: Vec<CombinedLists>,
+    /// Per-profile resolved applist contents: `[profile][applist
+    /// name][process]` (the `dp.filter_applist` NAME order; a missing
+    /// name resolves to an empty list — parity `strpool_search` on an
+    /// absent pool).
+    applist_contents: Vec<Vec<Vec<String>>>,
+    registry: ListRegistry,
+    lua: LuaRuntime,
+    ipcache: IpCache,
+    fail_pools: Vec<HostFailPool>,
+    last_purge: Vec<u64>,
+    transport: Rc<RefCell<dyn PacketTransport>>,
+    sink: DivertSink,
+    timer_clock: TimerClock,
+    dlog: Arc<dyn DlogSink>,
+    now: SystemTime,
+    recv_buf: Vec<u8>,
+    mod_buf: Vec<u8>,
+    stats: EngineStats,
+}
+impl ZapretEngine {
+    /// Assemble the engine (the build procedure — D-g2b/c/g):
+    ///
+    /// 1. the strategy token lists concatenate into ONE stream (the
+    ///    declaration order);
+    /// 2. the 10a grammar validates the stream (the error path bisects
+    ///    per strategy);
+    /// 3. the schema `engine.ctrack-timeouts` overrides the parsed
+    ///    engine args (the operator surface wins — D-g2b);
+    /// 4. the blob gate fails closed (the content loading is deferred);
+    /// 5. the Lua runtime constructs (the clocks + the sink injected),
+    ///    the conntrack binding flags ride the engine args, the init
+    ///    runs (blobs → constants → functions → scripts → the
+    ///    desync-call existence check);
+    /// 6. the lists resolve (the schema + the per-profile collections —
+    ///    D-g2c); the applist specs resolve;
+    /// 7. the per-profile fail pools + the purge state size to the
+    ///    profile count.
+    pub fn build(
+        settings: &ZapretSettings,
+        dlog: Arc<dyn DlogSink>,
+        timer_clock: TimerClock,
+        conntrack_clock: ConntrackClock,
+        now: SystemTime,
+        transport: Rc<RefCell<dyn PacketTransport>>,
+    ) -> Result<Self, ZapretError> {
+        // 1. the token stream (D-g2b).
+        let mut stream: Vec<String> = Vec::new();
+        for strategy in &settings.strategies {
+            stream.extend(strategy.args.iter().cloned());
+        }
+        // 2. the grammar validation (one pass; the error path bisects).
+        let set = match StrategySet::from_tokens(&stream) {
+            Ok(set) => set,
+            Err(err) => return Err(enumerate_failure(&settings.strategies, err)),
+        };
+        let mut args = set.engine;
+        // 3. the operator surface wins (D-g2b).
+        args.ctrack_timeouts = settings.ctrack_timeouts;
+        // 4. the blob gate (fail-closed — no silent degradation).
+        if !args.blobs.is_empty() {
+            return Err(ZapretError::BlobContentDeferred {
+                count: args.blobs.len(),
+            });
+        }
+        // 5. the Lua runtime (the clocks + the sink injected — D-g2g).
+        let writable_dir = if args.writable_enable {
+            args.writable_dir.as_deref().map(PathBuf::from)
+        } else {
+            None
+        };
+        let config = LuaRuntimeConfig {
+            writable_dir,
+            gc_interval_ms: args.lua_gc,
+            b_debug: args.debug,
+            b_daemon: args.daemon,
+            b_server: args.server,
+            b_ipcache_hostname: args.cache_hostname,
+            b_ctrack_disable: args.ctrack_disable,
+            // Windows parity: DPI_DESYNC_FWMARK_DEFAULT = 0 (the
+            // reference #else branch — the LuaRuntimeConfig doc).
+            desync_fwmark: 0,
+            // std has no tz database (the config doc divergence).
+            utc_offset_secs: 0,
+            dlog_sink: dlog.clone(),
+        };
+        let lua = LuaRuntime::new(config).map_err(|err| ZapretError::Runtime(err.to_string()))?;
+        lua.set_timer_clock(timer_clock.clone());
+        lua.set_conntrack_clock(conntrack_clock);
+        lua.set_conntrack_flags(args.ctrack_disable, args.server);
+        let sink = DivertSink {
+            transport: transport.clone(),
+        };
+        lua.set_raw_sink(Box::new(sink));
+        // The init: blobs (empty — the gate above) → constants →
+        // functions → scripts → the desync-call existence check (the
+        // calls collect from every profile).
+        let desync_calls: Vec<_> = set
+            .profiles
+            .iter()
+            .flat_map(|profile| profile.lua_desync.iter().cloned())
+            .collect();
+        lua.init(
+            &BlobCollection::new(),
+            &args.lua_init_scripts,
+            &desync_calls,
+        )
+        .map_err(ZapretError::Lua)?;
+        // 6. the list resolution (D-g2c) + the applists.
+        let mut registry = ListRegistry::new();
+        let mut schema_include: Vec<RegisteredList> = Vec::new();
+        let mut schema_exclude: Vec<RegisteredList> = Vec::new();
+        let mut schema_auto: Vec<RegisteredList> = Vec::new();
+        for reference in &settings.lists.include {
+            schema_include.push(
+                registry
+                    .register(ListKind::Hostlist, reference, Origin::User, false)
+                    .map_err(ZapretError::List)?,
+            );
+        }
+        for reference in &settings.lists.exclude {
+            schema_exclude.push(
+                registry
+                    .register(ListKind::Hostlist, reference, Origin::User, false)
+                    .map_err(ZapretError::List)?,
+            );
+        }
+        for reference in &settings.lists.auto {
+            schema_auto.push(
+                registry
+                    .register(ListKind::Hostlist, reference, Origin::Auto, true)
+                    .map_err(ZapretError::List)?,
+            );
+        }
+        let profiles = set.profiles;
+        let mut combined: Vec<CombinedLists> = Vec::with_capacity(profiles.len());
+        for profile in &profiles {
+            combined.push(CombinedLists {
+                hl_include: resolve_collection(
+                    &mut registry,
+                    &*dlog,
+                    ListKind::Hostlist,
+                    &profile.hl_collection,
+                    &schema_include,
+                )?,
+                hl_exclude: resolve_collection(
+                    &mut registry,
+                    &*dlog,
+                    ListKind::Hostlist,
+                    &profile.hl_collection_exclude,
+                    &schema_exclude,
+                )?,
+                ips_include: resolve_collection(
+                    &mut registry,
+                    &*dlog,
+                    ListKind::Ipset,
+                    &profile.ips_collection,
+                    &[],
+                )?,
+                ips_exclude: resolve_collection(
+                    &mut registry,
+                    &*dlog,
+                    ListKind::Ipset,
+                    &profile.ips_collection_exclude,
+                    &[],
+                )?,
+            });
+        }
+        let mut applist_registry = ApplistRegistry::new();
+        for spec in &args.applists {
+            applist_registry
+                .add_spec(spec)
+                .map_err(ZapretError::Applist)?;
+        }
+        let applist_contents: Vec<Vec<Vec<String>>> = profiles
+            .iter()
+            .map(|profile| {
+                profile
+                    .filter_applist
+                    .iter()
+                    .map(|name| {
+                        applist_registry
+                            .search(name)
+                            .map(|applist| applist.processes().to_vec())
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .collect();
+        // 7. the per-profile parallel state.
+        let fail_pools = vec![HostFailPool::new(); profiles.len()];
+        let last_purge = vec![0u64; profiles.len()];
+        Ok(Self {
+            settings: settings.clone(),
+            args,
+            profiles,
+            combined,
+            applist_contents,
+            registry,
+            lua,
+            ipcache: IpCache::new(),
+            fail_pools,
+            last_purge,
+            sink: DivertSink {
+                transport: transport.clone(),
+            },
+            transport,
+            timer_clock,
+            dlog,
+            now,
+            recv_buf: vec![0; RECV_BUF],
+            mod_buf: vec![0; MOD_BUF],
+            stats: EngineStats::default(),
+        })
+    }
+
+    /// The resolved settings (the policy axes — the 10g-3 filter
+    /// construction consumes them).
+    #[must_use]
+    pub fn settings(&self) -> &ZapretSettings {
+        &self.settings
+    }
+
+    /// The parsed engine args (the schema overrides applied).
+    #[must_use]
+    pub fn args(&self) -> &EngineArgs {
+        &self.args
+    }
+
+    /// The parsed profiles (declaration order + the `no_action`
+    /// default — diagnostics).
+    #[must_use]
+    pub fn profiles(&self) -> &[DesyncProfile] {
+        &self.profiles
+    }
+
+    /// The capture parameters (the transport adapter builds the
+    /// WinDivert filter string from them — 10g-3).
+    #[must_use]
+    pub fn capture_params(&self) -> &CaptureParams {
+        &self.args.capture
+    }
+
+    /// The cumulative diagnostics.
+    #[must_use]
+    pub fn stats(&self) -> &EngineStats {
+        &self.stats
+    }
+
+    /// One engine loop step (D-g2d — the nfqws.c:549-615 order):
+    /// `maybe_gc` → the list reload → `TimerPoolRun` → the bQuit
+    /// shield → ONE packet (recv → process → verdict).
+    pub fn engine_step(&mut self) -> EngineStepOutcome {
+        let mut outcome = EngineStepOutcome::default();
+        // 1. the gc point (parity lua_do_gc, nfqws.c:579 — the engine
+        // reads its OWN injected clock — one source, no drift).
+        let now_ms = (self.timer_clock)();
+        if self.lua.maybe_gc(now_ms) {
+            self.stats.gc_runs += 1;
+        }
+        // 2. the list reload (parity ReloadCheck, nfqws.c:580 — a
+        // failed reload logs + continues, the parity bres
+        // accumulation — the lists stay as loaded).
+        if let Err(err) = self.registry.reload_all() {
+            self.stats.reload_errors += 1;
+            self.dlog.log(
+                DlogLevel::Error,
+                false,
+                &format!("list reload failed: {err}\n"),
+            );
+        }
+        // 3. the timer pool run (parity TimerPoolRun, nfqws.c:599-
+        // 606 — the product drives the recv-slicing discipline, which
+        // is the transport adapter's, 10g-3).
+        outcome.next_due_ms = timer::run(self.lua.lua(), &self.lua.timer_pool(), now_ms);
+        // 4. the bQuit shield (parity nfqws.c:551/:565/:576).
+        if self.lua.quit_requested() {
+            outcome.quit_requested = true;
+            return outcome;
+        }
+        // 5. ONE packet (the runtime drives the step grid; the
+        // adapter owns the recv wait + the slicing discipline). The
+        // borrow dies here: the processing phase holds none (the
+        // injection sink re-borrows at send time).
+        let meta = match self.transport.borrow_mut().recv(&mut self.recv_buf) {
+            Ok(Some(meta)) => {
+                outcome.packet_processed = true;
+                self.stats.packets_received += 1;
+                meta
+            }
+            Ok(None) => {
+                outcome.transport_closed = true;
+                return outcome;
+            }
+            Err(_) => {
+                self.stats.recv_errors += 1;
+                return outcome;
+            }
+        };
+        // 6. process + verdict.
+        self.process_packet(&meta);
+        outcome
+    }
+
+    /// The processing phase of one received packet: the context
+    /// assembly + [`dpi_desync_packet`] + the verdict dispatch
+    /// (D-g2e).
+    fn process_packet(&mut self, meta: &PacketMeta) {
+        // One clock source for the step (the prolog + the play share
+        // it — no parameter drift within one packet).
+        let now_boot = (self.timer_clock)();
+        // The per-profile applist reference layers (NAME order —
+        // parity; the slices borrow `applist_contents`).
+        let applist_refs: Vec<Vec<&[String]>> = self
+            .applist_contents
+            .iter()
+            .map(|v| v.iter().map(Vec::as_slice).collect())
+            .collect();
+        let entries: Vec<ProfileEntry<'_>> = self
+            .profiles
+            .iter()
+            .zip(self.combined.iter())
+            .zip(applist_refs.iter())
+            .map(|((profile, lists), applists)| ProfileEntry {
+                profile,
+                lists: ProfileLists {
+                    hl_include: &lists.hl_include,
+                    hl_exclude: &lists.hl_exclude,
+                    ips_include: &lists.ips_include,
+                    ips_exclude: &lists.ips_exclude,
+                    applists: applists.as_slice(),
+                },
+            })
+            .collect();
+        // One backend per desync() run (the runtime contract).
+        let mut backend: LuaDesyncBackend = self.lua.desync_backend();
+        let mut ctx = PipelineCtx {
+            // The shared conntrack pool (the Lua host family + the
+            // pipeline share it through the binding — pipeline header
+            // note 11).
+            binding: self.lua.conntrack_binding(),
+            ipcache: &mut self.ipcache,
+            entries: &entries,
+            fail_pools: &mut self.fail_pools,
+            last_purge: &mut self.last_purge,
+            backend: &mut backend,
+            prolog: PrologParams {
+                server: self.args.server,
+                ctrack_disable: self.args.ctrack_disable,
+                cache_hostname: self.args.cache_hostname,
+                now_boot,
+            },
+            play_params: PlayParams {
+                server: self.args.server,
+                // Windows parity: DPI_DESYNC_FWMARK_DEFAULT = 0.
+                desync_fwmark: 0,
+                payload_disable: self.args.payload_disable,
+                reasm_payload_disable: self.args.reasm_payload_disable,
+                now_boot,
+            },
+            ipcache_lifetime: u64::from(self.args.ipcache_lifetime),
+            now: self.now,
+        };
+        let (verdict, modlen) = dpi_desync_packet(
+            &mut ctx,
+            &mut self.sink,
+            // Windows parity: fwmark = 0 (the reference #else branch).
+            0,
+            meta.if_in.as_deref(),
+            meta.if_out.as_deref(),
+            &self.recv_buf[..meta.len],
+            &mut self.mod_buf,
+        );
+        self.apply_verdict(verdict, modlen, meta.len);
+    }
+
+    /// The verdict dispatch (D-g2e): PASS → the csum-fix wrapper in
+    /// the ORIGINAL buffer → send; MODIFY → send the reconstruction;
+    /// DROP → drop; an invalid action fails closed.
+    fn apply_verdict(&mut self, verdict: u8, modlen: usize, recv_len: usize) {
+        let action = verdict & VERDICT_MASK;
+        // Dissect the original ONCE for the verdict path (the dst +
+        // the csum-fix inputs); the scalars are Copy — the dissect
+        // borrow dies here.
+        let dis = Dissect::parse(&self.recv_buf[..recv_len], false);
+        let dst = dis.dst_addr();
+        let inputs = (dis.family(), dis.proto(), dis.l3_len(), dis.transport_len());
+        match action {
+            VERDICT_PASS => {
+                if verdict & VERDICT_NOCSUM == 0 {
+                    // parity darkmagic.c:2424-2480: a PASS without
+                    // NOCSUM gets its L4 checksum fixed IN the
+                    // original buffer (the OS can hand a wrong
+                    // checksum to the queue — pipeline note 5).
+                    self.fix_l4_checksum(inputs, recv_len);
+                }
+                match dst {
+                    Some(dst) => {
+                        let data = &self.recv_buf[..recv_len];
+                        inject_packet(&self.transport, &mut self.stats, &self.dlog, dst, data);
+                        self.stats.packets_passed += 1;
+                    }
+                    None => self.undeliverable(),
+                }
+            }
+            VERDICT_MODIFY => {
+                // the reconstruction produces correct checksums
+                // (pipeline note 5) — send as-is. The reconstruction
+                // copies the L3/L4 headers: the destination matches
+                // the original packet's.
+                match dst {
+                    Some(dst) => {
+                        // the modlen contract: `modlen <=
+                        // mod_buf.len()` — the pipeline enforces it.
+                        let data = &self.mod_buf[..modlen];
+                        inject_packet(&self.transport, &mut self.stats, &self.dlog, dst, data);
+                        self.stats.packets_modified += 1;
+                    }
+                    None => self.undeliverable(),
+                }
+            }
+            VERDICT_DROP => {
+                self.stats.packets_dropped += 1;
+            }
+            _ => {
+                // invalid action — fail-closed drop (should never
+                // occur: the desync driver aggregates within the
+                // valid mask).
+                self.stats.invalid_verdicts += 1;
+            }
+        }
+    }
+
+    /// The csum-fix wrapper over the original buffer (D-g2e): a
+    /// failure is honest (counted + logged; the packet still sends —
+    /// parity: the reference never fails here).
+    fn fix_l4_checksum(&mut self, inputs: (Family, u8, usize, usize), recv_len: usize) {
+        let buf = &mut self.recv_buf[..recv_len];
+        match fix_l4_checksum(buf, inputs.0, inputs.1, inputs.2, inputs.3) {
+            Ok(()) => {}
+            Err(err) => {
+                self.stats.csum_fix_errors += 1;
+                self.dlog.log(
+                    DlogLevel::Error,
+                    false,
+                    &format!("csum fix failed: {err}\n"),
+                );
+            }
+        }
+    }
+
+    /// The undissectable-packet path (D-g2e): the pipeline family
+    /// gate passes the packet through, but the seam cannot
+    /// address-inject without a destination — honest counter +
+    /// diagnostic (AGENTS §2 no silent drops).
+    fn undeliverable(&mut self) {
+        self.stats.packets_undeliverable += 1;
+        self.dlog.log(
+            DlogLevel::Error,
+            false,
+            "packet passed through without a destination address — not injected\n",
+        );
+    }
+}
+
+/// Inject one verdict packet through the transport (a send failure
+/// is honest — counted + logged; the loop continues). A free function
+/// over disjoint field borrows (the buffer slice borrows the engine's
+/// receive/modify buffer while the stats/diagnostic surfaces mutate —
+/// the method form cannot express the split).
+fn inject_packet(
+    transport: &Rc<RefCell<dyn PacketTransport>>,
+    stats: &mut EngineStats,
+    dlog: &Arc<dyn DlogSink>,
+    dst: IpAddrView,
+    data: &[u8],
+) {
+    if let Err(err) = transport.borrow_mut().send(dst, data) {
+        stats.send_errors += 1;
+        dlog.log(
+            DlogLevel::Error,
+            false,
+            &format!("verdict send failed: {err}\n"),
+        );
+    }
+}
+
+/// The L4 csum-fix wrapper (D-g2e / pipeline note 5): the parity
+/// `verdict_*_csum_fix` dispatch over the [`crate::checksum`]
+/// primitives. Fragments carry no full L4 header (the dissect skips
+/// the L4 parse) — nothing to fix; an L4 protocol without a
+/// checksum field (GRE/SCTP/...) — nothing to fix.
+fn fix_l4_checksum(
+    buf: &mut [u8],
+    family: Family,
+    proto: u8,
+    l3_len: usize,
+    transport_len: usize,
+) -> Result<(), DpiError> {
+    if transport_len == 0 || l3_len + transport_len > buf.len() {
+        return Ok(());
+    }
+    let l = l3_len + transport_len;
+    if matches!(family, Family::V4) {
+        // The address snapshot (the desync_lua borrow pattern): the
+        // checksum functions take the addresses by value while the
+        // L4 slice borrows the buffer mutably. The v4 header spans
+        // bytes 0..l3_len (l3_len >= 20 by the dissect contract).
+        let mut src = [0u8; 4];
+        let mut dst = [0u8; 4];
+        src.copy_from_slice(&buf[12..16]);
+        dst.copy_from_slice(&buf[16..20]);
+        match proto {
+            L3PROTO_TCP => tcp4_fix_checksum(&mut buf[l3_len..l], &src, &dst),
+            L3PROTO_UDP => udp4_fix_checksum(&mut buf[l3_len..l], &src, &dst),
+            L3PROTO_ICMP | L3PROTO_ICMPV6 => {
+                icmp_fix_checksum(&mut buf[l3_len..l], transport_len, None)
+            }
+            _ => Ok(()),
+        }
+    } else if matches!(family, Family::V6) {
+        let mut src = [0u8; 16];
+        let mut dst = [0u8; 16];
+        src.copy_from_slice(&buf[8..24]);
+        dst.copy_from_slice(&buf[24..40]);
+        match proto {
+            L3PROTO_TCP => tcp6_fix_checksum(&mut buf[l3_len..l], &src, &dst),
+            L3PROTO_UDP => udp6_fix_checksum(&mut buf[l3_len..l], &src, &dst),
+            L3PROTO_ICMP | L3PROTO_ICMPV6 => {
+                // parity desync_lua: the v6 header copies out (the
+                // pseudo-header source — the slice borrows).
+                let mut ip6hdr = [0u8; 40];
+                ip6hdr.copy_from_slice(&buf[..40]);
+                icmp_fix_checksum(&mut buf[l3_len..l], transport_len, Some(&ip6hdr))
+            }
+            _ => Ok(()),
+        }
+    } else {
+        // Family::None — the pipeline family gate passed the packet
+        // through; nothing to fix.
+        Ok(())
+    }
+}
+
+/// Resolve one list collection (the profile's own sources first, then
+/// the schema tail — D-g2c registration order; the within-collection
+/// duplicate rejection rides [`add_to_collection`], parity: one file
+/// cannot appear twice within ONE collection).
+fn resolve_collection(
+    registry: &mut ListRegistry,
+    dlog: &dyn DlogSink,
+    kind: ListKind,
+    sources: &[ListSource],
+    schema_tail: &[RegisteredList],
+) -> Result<Vec<RegisteredList>, ZapretError> {
+    let mut resolved: Vec<RegisteredList> = Vec::with_capacity(sources.len() + schema_tail.len());
+    for source in sources {
+        match source {
+            ListSource::File(path) => {
+                let list = registry
+                    .register(kind, path, Origin::User, false)
+                    .map_err(ZapretError::List)?;
+                add_to_collection(&mut resolved, list).map_err(ZapretError::List)?;
+            }
+            ListSource::Inline(items) => match kind {
+                ListKind::Hostlist => {
+                    let list = registry.register_inline_hostlist(items);
+                    add_to_collection(&mut resolved, list).map_err(ZapretError::List)?;
+                }
+                ListKind::Ipset => {
+                    let (list, bad_tokens) = registry.register_inline_ipset(items);
+                    for token in bad_tokens {
+                        // parity DLOG_ERR + continue (the sources.rs
+                        // contract — the bad token rides the
+                        // diagnostics).
+                        dlog.log(
+                            DlogLevel::Error,
+                            false,
+                            &format!("inline ipset: skipped bad token '{token}'\n"),
+                        );
+                    }
+                    add_to_collection(&mut resolved, list).map_err(ZapretError::List)?;
+                }
+            },
+        }
+    }
+    for list in schema_tail {
+        add_to_collection(&mut resolved, list.clone()).map_err(ZapretError::List)?;
+    }
+    Ok(resolved)
+}
+
+/// The error-path attribution bisect (D-g2b): the strategy whose own
+/// tokens fail standalone gets the blame; when no single strategy
+/// owns the failure (the context-dependent shapes), the stream takes
+/// it (`#stream`).
+fn enumerate_failure(strategies: &[ZapretStrategy], err: DpiError) -> ZapretError {
+    for strategy in strategies {
+        if StrategySet::from_tokens(&strategy.args).is_err() {
+            return ZapretError::StrategyTokens {
+                strategy: strategy.id.clone(),
+                source: err,
+            };
+        }
+    }
+    ZapretError::StrategyTokens {
+        strategy: "#stream".to_owned(),
+        source: err,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests (D-54: the mocks drive the loop; the real runtime stays real)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aeris_config::ConfigDocument;
+    use aeris_dpi::lua_runtime::RecordingDlogSink;
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    /// The mock transport (D-54): a queued receive side + the
+    /// recorded send side. `recv_error`/`send_error` flip the honest
+    /// failure paths.
+    #[derive(Default)]
+    struct MockTransport {
+        queue: VecDeque<(Vec<u8>, PacketMeta)>,
+        sent: Vec<(IpAddrView, Vec<u8>)>,
+        recv_error: bool,
+        send_error: bool,
+    }
+
+    impl MockTransport {
+        fn push(&mut self, data: Vec<u8>, meta: PacketMeta) {
+            self.queue.push_back((data, meta));
+        }
+    }
+
+    impl PacketTransport for MockTransport {
+        fn recv(&mut self, buf: &mut [u8]) -> io::Result<Option<PacketMeta>> {
+            if self.recv_error {
+                return Err(io::Error::other("mock recv failure"));
+            }
+            match self.queue.pop_front() {
+                None => Ok(None),
+                Some((data, meta)) => {
+                    let len = data.len().min(buf.len());
+                    buf[..len].copy_from_slice(&data[..len]);
+                    Ok(Some(PacketMeta {
+                        len,
+                        if_in: meta.if_in,
+                        if_out: meta.if_out,
+                    }))
+                }
+            }
+        }
+
+        fn send(&mut self, dst: IpAddrView, data: &[u8]) -> io::Result<()> {
+            if self.send_error {
+                return Err(io::Error::other("mock send failure"));
+            }
+            self.sent.push((dst, data.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn mock_transport() -> Rc<RefCell<MockTransport>> {
+        Rc::new(RefCell::new(MockTransport::default()))
+    }
+
+    fn fake_clock(ms: u64) -> TimerClock {
+        Rc::new(move || ms)
+    }
+
+    fn fake_ctrack_clock() -> ConntrackClock {
+        Rc::new(|| 50)
+    }
+
+    fn fake_now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1000)
+    }
+
+    fn build(
+        settings: &ZapretSettings,
+        transport: Rc<RefCell<MockTransport>>,
+    ) -> Result<ZapretEngine, ZapretError> {
+        let widened: Rc<RefCell<dyn PacketTransport>> = transport;
+        ZapretEngine::build(
+            settings,
+            Arc::new(RecordingDlogSink::new()),
+            fake_clock(1000),
+            fake_ctrack_clock(),
+            fake_now(),
+            widened,
+        )
+    }
+
+    fn settings_with_args(args: &[&str]) -> ZapretSettings {
+        ZapretSettings {
+            strategies: vec![ZapretStrategy {
+                id: "s".to_owned(),
+                source: None,
+                args: args.iter().map(|s| (*s).to_owned()).collect(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A minimal valid IPv4/TCP packet (40 bytes: the 20-byte header
+    /// plus the 20-byte SYN header; the checksums stay zero — the
+    /// PASS verdict's csum wrapper repairs them).
+    fn v4_tcp_packet() -> Vec<u8> {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45; // version 4, IHL 5
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes()); // total length
+        pkt[8] = 64; // TTL
+        pkt[9] = 6; // TCP
+        pkt[12..16].copy_from_slice(&[192, 0, 2, 1]); // src
+        pkt[16..20].copy_from_slice(&[198, 51, 100, 2]); // dst
+        pkt[20..22].copy_from_slice(&1111u16.to_be_bytes()); // sport
+        pkt[22..24].copy_from_slice(&443u16.to_be_bytes()); // dport
+        pkt[24..28].copy_from_slice(&1000u32.to_be_bytes()); // seq
+        pkt[32] = 0x50; // data offset 5 << 4
+        pkt[33] = 0x02; // SYN
+        pkt
+    }
+
+    fn v4_tcp_meta() -> PacketMeta {
+        PacketMeta {
+            len: 40,
+            if_in: Some("\\Device\\NPF_{mock}".to_owned()),
+            if_out: None,
+        }
+    }
+
+    // ===== the semantic settings layer =====
+
+    #[test]
+    fn settings_absent_section_is_not_set() {
+        let doc = ConfigDocument::parse("mode: rule\n".to_owned()).expect("parse");
+        assert_eq!(ZapretSettings::from_document(&doc).expect("ok"), None);
+        let doc = ConfigDocument::parse("mode: rule\n\nzapret: null\n".to_owned()).expect("parse");
+        assert_eq!(ZapretSettings::from_document(&doc).expect("ok"), None);
+    }
+
+    #[test]
+    fn settings_defaults_resolve_in_the_semantic_layer() {
+        // The D-55 defaults: the semantic layer owns them.
+        let doc = ConfigDocument::parse("mode: rule\n\nzapret: {}\n".to_owned()).expect("parse");
+        let settings = ZapretSettings::from_document(&doc)
+            .expect("ok")
+            .expect("present");
+        assert_eq!(settings.mode, ZapretMode::DirectOnly);
+        assert_eq!(settings.strategy_mode, StrategyMode::StrictSplit);
+        assert!(!settings.standalone);
+        assert!(settings.strategies.is_empty());
+        assert_eq!(settings.lists, ZapretLists::default());
+        assert_eq!(
+            settings.ctrack_timeouts,
+            aeris_dpi::args::CtrackTimeouts::default()
+        );
+    }
+
+    #[test]
+    fn settings_map_the_full_section() {
+        // The YAML indentation rides explicit escapes (a `\` line
+        // continuation would STRIP the structural indent).
+        let source = concat!(
+            "mode: rule\n",
+            "\n",
+            "zapret:\n",
+            "  mode: LIST-BASED\n",
+            "  strategy-mode: Full-Bypass\n",
+            "  standalone: true\n",
+            "  strategies:\n",
+            "    - id: youtube\n",
+            "      source: flowseal@25e5ea9\n",
+            "      args: [\"--filter-tcp=443\"]\n",
+            "  lists:\n",
+            "    include: [\"split.txt\"]\n",
+            "    exclude: null\n",
+            "    auto: [\"auto.txt\"]\n",
+            "  engine:\n",
+            "    ctrack-timeouts: { syn: 30, est: 120, fin: 15, udp: 20 }\n",
+        );
+        let doc = ConfigDocument::parse(source.to_owned()).expect("parse");
+        let settings = ZapretSettings::from_document(&doc)
+            .expect("ok")
+            .expect("present");
+        assert_eq!(settings.mode, ZapretMode::ListBased);
+        assert_eq!(settings.strategy_mode, StrategyMode::FullBypass);
+        assert!(settings.standalone);
+        assert_eq!(settings.strategies.len(), 1);
+        assert_eq!(settings.strategies[0].id, "youtube");
+        assert_eq!(
+            settings.strategies[0].source.as_deref(),
+            Some("flowseal@25e5ea9")
+        );
+        assert_eq!(settings.strategies[0].args, vec!["--filter-tcp=443"]);
+        assert_eq!(settings.lists.include, vec!["split.txt"]);
+        assert!(settings.lists.exclude.is_empty());
+        assert_eq!(settings.lists.auto, vec!["auto.txt"]);
+        assert_eq!(settings.ctrack_timeouts.syn, 30);
+        assert_eq!(settings.ctrack_timeouts.est, 120);
+        assert_eq!(settings.ctrack_timeouts.fin, 15);
+        assert_eq!(settings.ctrack_timeouts.udp, 20);
+    }
+
+    #[test]
+    fn settings_refuse_wrong_shapes_fail_closed() {
+        // The mapping is fail-closed ON ITS OWN (the tun_command
+        // precedent): wrong-typed values refuse with the field path.
+        let cases = [
+            ("mode: rule\n\nzapret:\n  mode: 42\n", "zapret.mode"),
+            ("mode: rule\n\nzapret:\n  mode: null\n", "zapret.mode"),
+            (
+                "mode: rule\n\nzapret:\n  strategy-mode: [x]\n",
+                "zapret.strategy-mode",
+            ),
+            (
+                "mode: rule\n\nzapret:\n  standalone: \"yes\"\n",
+                "zapret.standalone",
+            ),
+            (
+                "mode: rule\n\nzapret:\n  strategies:\n    - source: x\n",
+                "zapret.strategies[0].id",
+            ),
+            (
+                "mode: rule\n\nzapret:\n  strategies:\n    - id: x\n      args: [\"\"]\n",
+                "zapret.strategies[0].args",
+            ),
+            (
+                "mode: rule\n\nzapret:\n  lists:\n    include: 5\n",
+                "zapret.lists.include",
+            ),
+            (
+                "mode: rule\n\nzapret:\n  engine:\n    ctrack-timeouts:\n      syn: \"x\"\n",
+                "zapret.engine.ctrack-timeouts.syn",
+            ),
+            (
+                "mode: rule\n\nzapret:\n  engine:\n    ctrack-timeouts:\n      syn: null\n",
+                "zapret.engine.ctrack-timeouts.syn",
+            ),
+        ];
+        for (source, path) in cases {
+            let doc = ConfigDocument::parse(source.to_owned()).expect("parse");
+            match ZapretSettings::from_document(&doc) {
+                Err(ZapretError::Config { path: got }) => assert_eq!(got, path, "{source}"),
+                other => panic!("expected Config({path}), got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn settings_timeout_absent_member_keeps_the_parity_default() {
+        let source = "mode: rule\n\nzapret:\n  engine:\n    ctrack-timeouts:\n      est: 99\n";
+        let doc = ConfigDocument::parse(source.to_owned()).expect("parse");
+        let settings = ZapretSettings::from_document(&doc)
+            .expect("ok")
+            .expect("present");
+        assert_eq!(settings.ctrack_timeouts.syn, 60);
+        assert_eq!(settings.ctrack_timeouts.est, 99);
+        assert_eq!(settings.ctrack_timeouts.fin, 60);
+        assert_eq!(settings.ctrack_timeouts.udp, 60);
+    }
+
+    // ===== the engine build =====
+
+    #[test]
+    fn engine_build_composes_profiles_and_applies_the_override() {
+        let transport = mock_transport();
+        let settings = settings_with_args(&["--filter-tcp=443"]);
+        let engine = build(&settings, transport).expect("build");
+        // The grammar adds the `no_action` default profile after the
+        // declared one.
+        assert_eq!(engine.profiles().len(), 2);
+        assert_eq!(engine.profiles()[0].n, 1);
+        assert_eq!(engine.profiles()[1].n, 0);
+        // The schema surface wins over the parse (D-g2b): the default
+        // settings carry the parity timeouts.
+        assert_eq!(engine.args().ctrack_timeouts.syn, 60);
+        assert!(engine.capture_params().ipv4);
+    }
+
+    #[test]
+    fn engine_build_ctrack_override_applies() {
+        let transport = mock_transport();
+        let settings = ZapretSettings {
+            ctrack_timeouts: aeris_dpi::args::CtrackTimeouts {
+                syn: 11,
+                est: 22,
+                fin: 33,
+                udp: 44,
+            },
+            ..Default::default()
+        };
+        let engine = build(&settings, transport).expect("build");
+        assert_eq!(engine.args().ctrack_timeouts.syn, 11);
+        assert_eq!(engine.args().ctrack_timeouts.est, 22);
+        assert_eq!(engine.args().ctrack_timeouts.fin, 33);
+        assert_eq!(engine.args().ctrack_timeouts.udp, 44);
+    }
+
+    #[test]
+    fn engine_build_attributes_strategy_errors() {
+        let transport = mock_transport();
+        let settings = ZapretSettings {
+            strategies: vec![
+                ZapretStrategy {
+                    id: "good".to_owned(),
+                    source: None,
+                    args: vec!["--filter-tcp=443".to_owned()],
+                },
+                ZapretStrategy {
+                    id: "bad".to_owned(),
+                    source: None,
+                    args: vec!["--definitely-not-an-option".to_owned()],
+                },
+            ],
+            ..Default::default()
+        };
+        match build(&settings, transport) {
+            Err(ZapretError::StrategyTokens { strategy, .. }) => {
+                assert_eq!(strategy, "bad");
+            }
+            Ok(_) => panic!("expected StrategyTokens(bad), got Ok"),
+            Err(other) => panic!("expected StrategyTokens(bad), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn engine_build_blob_gate_fails_closed() {
+        let transport = mock_transport();
+        let settings = settings_with_args(&["--blob=x:0x00"]);
+        match build(&settings, transport) {
+            Err(ZapretError::BlobContentDeferred { count }) => assert_eq!(count, 1),
+            Ok(_) => panic!("expected BlobContentDeferred, got Ok"),
+            Err(other) => panic!("expected BlobContentDeferred, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn engine_build_missing_lua_function_fails() {
+        let transport = mock_transport();
+        // The desync-call existence check (parity init ordering): a
+        // strategy declaring a function no script defines fails the
+        // build (the runtime is discarded — parity lua_shutdown).
+        let settings = settings_with_args(&["--lua-desync=no_such_function"]);
+        match build(&settings, transport) {
+            Err(ZapretError::Lua(_)) => {}
+            Ok(_) => panic!("expected a Lua error, got Ok"),
+            Err(other) => panic!("expected a Lua error, got {other:?}"),
+        }
+    }
+
+    // ===== the engine loop =====
+
+    #[test]
+    fn engine_step_processes_one_packet_to_pass() {
+        let transport = mock_transport();
+        transport.borrow_mut().push(v4_tcp_packet(), v4_tcp_meta());
+        let mut engine = build(&ZapretSettings::default(), Rc::clone(&transport)).expect("build");
+        let outcome = engine.engine_step();
+        assert!(outcome.packet_processed);
+        assert!(!outcome.quit_requested);
+        assert!(!outcome.transport_closed);
+        assert_eq!(outcome.next_due_ms, 0, "the empty timer pool");
+        let stats = engine.stats();
+        assert_eq!(stats.packets_received, 1);
+        assert_eq!(stats.packets_passed, 1);
+        assert_eq!(stats.packets_dropped, 0);
+        assert_eq!(stats.send_errors, 0);
+        // The send rode the transport: the dst + the original bytes
+        // (the csum wrapper repaired the L4 checksum in place).
+        let sent = &transport.borrow().sent;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].0,
+            IpAddrView::V4([198, 51, 100, 2]),
+            "the destination address"
+        );
+        assert_eq!(sent[0].1.len(), 40);
+        assert_eq!(
+            sent[0].1[..20],
+            v4_tcp_packet()[..20],
+            "the L3 header unchanged"
+        );
+        // The TCP checksum field (segment bytes 16..18) was repaired
+        // from zero — the wrapper ran.
+        assert_ne!(&sent[0].1[36..38], &[0u8, 0]);
+    }
+
+    #[test]
+    fn engine_step_gc_and_reload_counters() {
+        let transport = mock_transport();
+        let widened: Rc<RefCell<dyn PacketTransport>> = transport;
+        // The clock past the gc interval (60000 ms default): the
+        // maybe_gc point fires (parity lua_do_gc).
+        let mut engine = ZapretEngine::build(
+            &ZapretSettings::default(),
+            Arc::new(RecordingDlogSink::new()),
+            fake_clock(70_000),
+            fake_ctrack_clock(),
+            fake_now(),
+            widened,
+        )
+        .expect("build");
+        let outcome = engine.engine_step();
+        // The empty queue: the step ends transport-closed AFTER the
+        // gc/reload/timer points ran.
+        assert!(outcome.transport_closed);
+        assert!(!outcome.packet_processed);
+        assert_eq!(engine.stats().gc_runs, 1);
+        assert_eq!(engine.stats().reload_errors, 0);
+    }
+
+    #[test]
+    fn engine_step_quit_shield() {
+        let transport = mock_transport();
+        transport.borrow_mut().push(v4_tcp_packet(), v4_tcp_meta());
+        let mut engine = build(&ZapretSettings::default(), Rc::clone(&transport)).expect("build");
+        engine.lua.lua_req_quit();
+        let outcome = engine.engine_step();
+        assert!(outcome.quit_requested);
+        assert!(!outcome.packet_processed);
+        assert_eq!(engine.stats().packets_received, 0);
+        assert!(transport.borrow().sent.is_empty());
+    }
+
+    #[test]
+    fn engine_step_transport_failures_are_honest() {
+        // recv error: counted, no processing.
+        let transport = mock_transport();
+        transport.borrow_mut().recv_error = true;
+        let mut engine = build(&ZapretSettings::default(), Rc::clone(&transport)).expect("build");
+        let outcome = engine.engine_step();
+        assert!(!outcome.packet_processed);
+        assert!(!outcome.transport_closed);
+        assert_eq!(engine.stats().recv_errors, 1);
+        // send error: the PASS verdict still counts the send failure.
+        let transport = mock_transport();
+        transport.borrow_mut().push(v4_tcp_packet(), v4_tcp_meta());
+        transport.borrow_mut().send_error = true;
+        let mut engine = build(&ZapretSettings::default(), Rc::clone(&transport)).expect("build");
+        engine.engine_step();
+        assert_eq!(engine.stats().packets_passed, 1);
+        assert_eq!(engine.stats().send_errors, 1);
+    }
+
+    #[test]
+    fn apply_verdict_paths() {
+        let transport = mock_transport();
+        let mut engine = build(&ZapretSettings::default(), Rc::clone(&transport)).expect("build");
+        // The verdict dispatch over synthetic verdicts (the packet
+        // sits in the receive buffer).
+        let pkt = v4_tcp_packet();
+        engine.recv_buf[..pkt.len()].copy_from_slice(&pkt);
+        // DROP: counted, nothing sends.
+        engine.apply_verdict(VERDICT_DROP, 0, pkt.len());
+        assert_eq!(engine.stats().packets_dropped, 1);
+        // MODIFY: the reconstruction sends from the mod buffer.
+        let mut modded = pkt.clone();
+        modded[33] = 0x12; // a distinct marker byte
+        engine.mod_buf[..modded.len()].copy_from_slice(&modded);
+        engine.apply_verdict(VERDICT_MODIFY, modded.len(), pkt.len());
+        assert_eq!(engine.stats().packets_modified, 1);
+        // An invalid action fails closed.
+        engine.apply_verdict(0x0B, 0, pkt.len()); // action bits = 3
+        assert_eq!(engine.stats().invalid_verdicts, 1);
+        let sent = transport.borrow().sent.clone();
+        assert_eq!(sent.len(), 1, "only the MODIFY sends");
+        assert_eq!(sent[0].1[33], 0x12);
+    }
+
+    #[test]
+    fn apply_verdict_nocsum_skips_the_fix() {
+        let transport = mock_transport();
+        let mut engine = build(&ZapretSettings::default(), Rc::clone(&transport)).expect("build");
+        let pkt = v4_tcp_packet();
+        engine.recv_buf[..pkt.len()].copy_from_slice(&pkt);
+        // PASS | NOCSUM: the original sends WITHOUT the csum repair
+        // (the checksum field stays zero — the wrapper skipped).
+        engine.apply_verdict(VERDICT_PASS | VERDICT_NOCSUM, 0, pkt.len());
+        assert_eq!(engine.stats().packets_passed, 1);
+        let sent = transport.borrow().sent.clone();
+        assert_eq!(sent[0].1[36..38], [0u8, 0]);
+    }
+
+    #[test]
+    fn apply_verdict_undissectable_is_honest() {
+        let transport = mock_transport();
+        let mut engine = build(&ZapretSettings::default(), Rc::clone(&transport)).expect("build");
+        // Garbage: no valid family — the dst is absent.
+        let garbage = [0xFFu8; 40];
+        engine.recv_buf[..garbage.len()].copy_from_slice(&garbage);
+        engine.apply_verdict(VERDICT_PASS, 0, garbage.len());
+        assert_eq!(engine.stats().packets_passed, 0);
+        assert_eq!(engine.stats().packets_undeliverable, 1);
+        assert!(transport.borrow().sent.is_empty());
+    }
+
+    // ===== the csum wrapper =====
+
+    /// The independent oracle: the straightforward one's-complement
+    /// sum (the checksum.rs test discipline).
+    fn oracle(data: &[u8]) -> u16 {
+        let mut acc: u32 = 0;
+        for pair in data.chunks(2) {
+            let word = match pair {
+                [a, b] => u16::from_be_bytes([*a, *b]),
+                [a] => u16::from_be_bytes([*a, 0]),
+                _ => unreachable!("chunks(2) yields 1..=2 bytes"),
+            };
+            acc = acc.wrapping_add(word as u32);
+        }
+        while acc >> 16 != 0 {
+            acc = (acc & 0xFFFF) + (acc >> 16);
+        }
+        !acc as u16
+    }
+
+    #[test]
+    fn fix_l4_checksum_repairs_udp_v4() {
+        // A minimal v4/UDP packet: 20-byte header + 8-byte UDP header
+        // + 4-byte payload; the UDP checksum deliberately wrong.
+        let mut pkt = vec![0u8; 32];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&32u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17; // UDP
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        pkt[20..22].copy_from_slice(&1111u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&53u16.to_be_bytes());
+        pkt[24..26].copy_from_slice(&12u16.to_be_bytes()); // udp length
+        pkt[28..32].copy_from_slice(b"data");
+        pkt[26..28].copy_from_slice(&0xDEADu16.to_be_bytes()); // wrong csum
+        fix_l4_checksum(&mut pkt, Family::V4, L3PROTO_UDP, 20, 12).expect("fix");
+        // The repaired checksum matches the independent oracle over
+        // the pseudo-header + the segment (the checksum field ZEROED
+        // — the primitive recomputes it from the zeroed field).
+        let mut expected_input = Vec::new();
+        expected_input.extend_from_slice(&pkt[12..16]);
+        expected_input.extend_from_slice(&pkt[16..20]);
+        expected_input.extend_from_slice(&[0u8, 17]); // proto + zero
+        expected_input.extend_from_slice(&12u16.to_be_bytes());
+        let mut segment = pkt[20..32].to_vec();
+        segment[6..8].copy_from_slice(&[0, 0]);
+        expected_input.extend_from_slice(&segment);
+        let expected = oracle(&expected_input);
+        let got = u16::from_be_bytes([pkt[26], pkt[27]]);
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn fix_l4_checksum_fragments_and_garbage_skip() {
+        let mut pkt = vec![0u8; 40];
+        // A fragment: transport_len 0 — nothing to fix.
+        fix_l4_checksum(&mut pkt, Family::V4, L3PROTO_TCP, 20, 0).expect("ok");
+        // Family::None — the pipeline family gate passed it through.
+        fix_l4_checksum(&mut pkt, Family::None, 0, 0, 0).expect("ok");
+        // A protocol without an L4 checksum field — nothing to fix.
+        pkt[0] = 0x45;
+        fix_l4_checksum(&mut pkt, Family::V4, 47, 20, 20).expect("ok"); // GRE
+    }
+
+    // ===== the DlogSink binding (D2) =====
+
+    #[test]
+    fn core_log_sink_maps_the_levels() {
+        assert_eq!(map_dlog_level(DlogLevel::Error), crate::log::Level::Error);
+        assert_eq!(map_dlog_level(DlogLevel::Debug), crate::log::Level::Debug);
+    }
+
+    #[test]
+    fn core_log_sink_rides_the_channel() {
+        // The channel global is shared by every test thread: the
+        // log.rs serialization discipline.
+        use std::sync::Mutex as StdMutex;
+        static TEST_LOCK: StdMutex<()> = StdMutex::new(());
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::log::set_level(crate::log::Level::Debug);
+        let _ = crate::log::drain();
+        let sink = CoreLogSink::new();
+        sink.log(DlogLevel::Error, false, "engine failure\n");
+        sink.log(DlogLevel::Debug, true, "debug line\r\n");
+        let records = crate::log::drain();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].level, crate::log::Level::Error);
+        assert_eq!(records[0].message, "engine failure", "the newline strips");
+        assert_eq!(records[1].level, crate::log::Level::Debug);
+        assert_eq!(records[1].message, "debug line");
+        crate::log::set_level(crate::log::Level::default());
+        let _ = crate::log::drain();
+    }
+
+    // ===== the DivertSink =====
+
+    #[test]
+    fn divert_sink_reports_the_honest_result() {
+        let transport = mock_transport();
+        // The clone stays concrete; the unsize coercion rides the
+        // annotated binding (`Rc::clone` infers from its argument
+        // instead — the coercion never reaches the generic call).
+        let cloned = Rc::clone(&transport);
+        let widened: Rc<RefCell<dyn PacketTransport>> = cloned;
+        let mut sink = DivertSink::new(widened);
+        let dst = IpAddrView::V4([198, 51, 100, 2]);
+        assert!(sink.rawsend(dst, 0, None, b"packet"));
+        assert_eq!(transport.borrow().sent.len(), 1);
+        transport.borrow_mut().send_error = true;
+        // parity: rawsend returns false on a sendto failure.
+        assert!(!sink.rawsend(dst, 0, None, b"packet"));
+        assert_eq!(transport.borrow().sent.len(), 1);
+    }
+}

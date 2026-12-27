@@ -460,6 +460,21 @@ impl ConfigDocument {
             .and_then(Value::as_str)
     }
 
+    /// The raw `zapret` mapping as parsed, or `None` when the section is
+    /// absent, not a map, or explicitly null (D-55; the tun/kill-switch
+    /// precedent). The ZAPRET-outbound semantic layer (aeris-core
+    /// `zapret_outbound`, the 10g bridge) consumes it; it performs no
+    /// validation and applies no defaults — the D-55 defaults resolve
+    /// there (the semantic layer owns them, not this structural layer).
+    /// [`ConfigDocument::check`] must run first (it validates the
+    /// section shape: enums, strategy records, list members, timeouts).
+    pub fn zapret_section(&self) -> Option<&Map<String, Value>> {
+        self.parsed
+            .get("zapret")
+            .filter(|value| !value.is_null())
+            .and_then(Value::as_object)
+    }
+
     // -- Lazy reload/geo accessors (stage 8 п.4) ---------------------------
     //
     // These expose already-decoded raw values for the reload/geo integration

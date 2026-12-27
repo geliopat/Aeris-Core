@@ -22,6 +22,13 @@ aeris-routing = { version = "=0.1.0", path = "../aeris-routing" }
 # occupied-names composition). Workspace path pin — acyclic, NO new
 # graph node (the boundary crate follows the C.2a precedent).
 aeris-iphlpapi = { version = "=0.1.0", path = "../aeris-iphlpapi" }
+# 10g (D-g1): the ZAPRET-outbound bridge — the core→dpi edge (engine
+# assembly from the D-55 schema, the RawSink implementation, the engine
+# loop, the DlogSink→log binding). Workspace path pin — the aeris-dpi
+# node already lives in the graph (workspace member, stage-10 slices);
+# acyclic, NO new graph node (the edge rides the lock as one dependency
+# line; DEPENDENCY-POLICY accounts for it).
+aeris-dpi = { version = "=0.1.0", path = "../aeris-dpi" }
 # DNS slice for the `aeris resolve` diagnostic command (stage 7).
 aeris-dns = { version = "=0.1.0", path = "../aeris-dns" }
 aeris-tls = { version = "=0.1.0", path = "../aeris-tls" }
