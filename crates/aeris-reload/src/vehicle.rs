@@ -188,13 +188,25 @@ impl Vehicle for FileVehicle {
 }
 
 /// Parity `resource.safeWrite`: create the parent directory when missing,
-/// then write the file. `create_dir_all` is idempotent, collapsing the
-/// reference's `os.Stat` pre-check to the same outcome. Shared by the file
-/// and HTTP vehicles (parity: both call `safeWrite`).
+/// then write the file ATOMICALLY (AGENTS §4 «atomic replace»; owner
+/// decision 27.12 — RELOAD-ATOMIC-1): [`aeris_store::write_file_atomic`]
+/// writes a uniquely named temporary sibling, flushes it (`sync_all`) and
+/// moves it over the target (`MoveFileExW` + `MOVEFILE_REPLACE_EXISTING`),
+/// so readers see either the old or the new file, never a partial write;
+/// any failure removes the temporary file and leaves the target intact.
+/// `create_dir_all` is idempotent, collapsing the reference's `os.Stat`
+/// pre-check to the same outcome. Shared by the file and HTTP vehicles
+/// (parity: both call `safeWrite`).
+///
+/// Parity note: the Go reference `safeWrite` is NOT atomic (direct
+/// create/truncate/write — a crash mid-write leaves a truncated file).
+/// This is a deliberate, owner-approved deviation: AGENTS §4 outranks the
+/// parity position here; the reload path gains crash safety with no
+/// wire-format or content impact (same bytes, same path semantics).
 pub(crate) fn safe_write(path: &str, buf: &[u8]) -> Result<(), VehicleError> {
     let parent = paths::dir(path);
     std::fs::create_dir_all(&parent)?;
-    std::fs::write(path, buf)?;
+    aeris_store::write_file_atomic(std::path::Path::new(path), buf)?;
     Ok(())
 }
 
@@ -276,5 +288,59 @@ mod tests {
     fn default_timeout_is_twenty_seconds() {
         // Parity pin: DefaultHttpTimeout = 20s.
         assert_eq!(DEFAULT_HTTP_TIMEOUT, Duration::from_secs(20));
+    }
+
+    /// Temporary siblings left by `write_file_atomic`
+    /// (`<name>.tmp-<pid>-<counter>`); a successful or failed atomic
+    /// write must leave none behind.
+    fn temp_leftovers(path: &std::path::Path) -> Vec<String> {
+        let stem = path
+            .file_name()
+            .map(|n| format!("{}.tmp-", n.to_string_lossy()))
+            .unwrap_or_default();
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&stem))
+            .collect()
+    }
+
+    #[test]
+    fn safe_write_is_atomic_and_leaves_no_temp_files() {
+        // AGENTS §4 «atomic replace» (owner decision 27.12 —
+        // RELOAD-ATOMIC-1): replace is whole-file (temp + move), success
+        // leaves no temporary siblings, content is exact.
+        let path = temp_path("atomic");
+        let _ = std::fs::remove_file(&path);
+        safe_write(path.to_str().unwrap(), b"first").unwrap();
+        safe_write(path.to_str().unwrap(), b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        assert!(
+            temp_leftovers(&path).is_empty(),
+            "temp leftovers: {:?}",
+            temp_leftovers(&path)
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn safe_write_cleans_temp_when_replace_fails() {
+        // Move over a DIRECTORY fails (MoveFileEx refuses): the temp file
+        // is removed, the error is typed, nothing leaks. (The crash-
+        // atomicity itself — readers never see a partial file — is the
+        // documented property of write_file_atomic; here we test the
+        // failure-path cleanup that keeps the temp directory clean.)
+        let path = temp_path("atomic-fail");
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(&path).unwrap(); // target = directory
+        let err = safe_write(path.to_str().unwrap(), b"data").unwrap_err();
+        assert!(matches!(err, VehicleError::Io(_)));
+        assert!(
+            temp_leftovers(&path).is_empty(),
+            "temp leftovers: {:?}",
+            temp_leftovers(&path)
+        );
+        std::fs::remove_dir_all(&path).unwrap();
     }
 }
