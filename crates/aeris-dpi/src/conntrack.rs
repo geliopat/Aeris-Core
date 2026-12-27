@@ -18,8 +18,10 @@
 //! and the reasm/delayed group (`reasm_client*`/`delayed`) landed in
 //! 10e-единца 4c(i). Deliberately still NOT modelled here (later
 //! units): the hostlist check cache (`bCheck*` — 4d), process name
-//! (applist — ед.6) and the Lua registry refs
-//! (`lua_state`/`lua_instance_cutoff` — ед.6).
+//! (applist — ед.6) and the Lua registry refs (`lua_state`/
+//! `lua_instance_cutoff` — ед.6; `lua_instance_cutoff` landed as
+//! plain storage in 6а, `lua_state` is write-only in the reference —
+//! not transcribed).
 //!
 //! Parity notes:
 //!
@@ -232,6 +234,55 @@ pub struct Positions {
     pub ipproto: u8,
 }
 
+/// Per-connection Lua technique cutoff state (parity
+/// `lua_instance_cutoff`, conntrack.h:71 — ед.6). The reference keeps
+/// it as a Lua registry table `{[instance] = {[profile_n] =
+/// {[0]=out, [1]=in}}}` (lua.c:927-944); Aeris keeps a plain Rust
+/// list — DIVERGENCE: scripts never access it directly (the reference
+/// table is C-internal as well and the sandbox blocks `debug`), the
+/// `instance_cutoff` host function (ед.6) is the only writer and the
+/// driver check (lua.c:953-980) a pure data read. Flags transition
+/// false→true ONLY (parity lua.c:942-943 pushes `true`; absence =
+/// false). Linear scan: the table holds at most one entry per
+/// technique per direction (a handful), reads stay allocation-free.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct InstanceCutoffTable {
+    /// `(instance, profile_n, is_in)` — a present tuple means the
+    /// flag is true.
+    flags: Vec<(String, u32, bool)>,
+}
+
+impl InstanceCutoffTable {
+    /// Parity lua.c:942-943: raise the OUT/IN flags (false→true only;
+    /// an already-set flag stays set).
+    pub fn set(&mut self, instance: &str, profile_n: u32, b_out: bool, b_in: bool) {
+        if b_out
+            && !self
+                .flags
+                .iter()
+                .any(|(i, p, d)| i == instance && *p == profile_n && !*d)
+        {
+            self.flags.push((instance.to_owned(), profile_n, false));
+        }
+        if b_in
+            && !self
+                .flags
+                .iter()
+                .any(|(i, p, d)| i == instance && *p == profile_n && *d)
+        {
+            self.flags.push((instance.to_owned(), profile_n, true));
+        }
+    }
+
+    /// Parity lua.c:953-980 (`lua_instance_cutoff_check` body): read
+    /// the direction flag; a missing entry is false.
+    pub fn get(&self, instance: &str, profile_n: u32, b_in: bool) -> bool {
+        self.flags
+            .iter()
+            .any(|(i, p, d)| i == instance && *p == profile_n && *d == b_in)
+    }
+}
+
 /// Tracked connection record — parity `t_ctrack` (minus the deferred
 /// fields documented in the module header).
 #[derive(Debug, Clone)]
@@ -305,12 +356,17 @@ pub struct Track {
     /// Writer: `dp_rediscovery` (desync.c:1489 — 4d).
     pub b_check_excluded: bool,
 
-    // -- Lua cutoff group (10e-единца 4d; parity `t_ctrack`
+    // -- Lua cutoff group (10e-единца 4d поля; паритет `t_ctrack`
     // conntrack.h:73-74). The fast-path writers (desync.c:1028-1030)
-    // land with the runtime unit (ед.6 — the Lua driver); the clearer
+    // landed with ед.6 (the `lua_desync_run` driver); the clearer
     // ([`dp_changed`](crate::desync::dp_changed), desync.c:1246-1255)
-    // is 4d. The Lua registry refs (`lua_state`/`lua_instance_cutoff`,
-    // conntrack.h:70-71) remain ед.6 (decision 9).
+    // is 4d. The Lua registry refs (conntrack.h:70-71):
+    // `lua_instance_cutoff` landed as PLAIN storage (6а —
+    // [`InstanceCutoffTable`], divergence documented on the type);
+    // `lua_state` is NOT transcribed — the reference writes it at
+    // track init (conntrack.c:120) and unrefs it at free (:41) but
+    // NEVER reads it (verified across the pinned sources: reserved
+    // per-connection Lua object).
     /// All Lua desync functions reached cutoff for the INCOMING
     /// direction (parity `b_lua_in_cutoff`; desync.c:964-967 fast
     /// path — a cutoff track skips the Lua machinery entirely).
@@ -318,6 +374,12 @@ pub struct Track {
     /// All Lua desync functions reached cutoff for the OUTGOING
     /// direction (parity `b_lua_out_cutoff`; desync.c:969-973).
     pub b_lua_out_cutoff: bool,
+    /// Per-connection Lua technique cutoff state (parity
+    /// `lua_instance_cutoff`; conntrack.h:71 — ед.6). Writer: the
+    /// `instance_cutoff` host function (6б); reader: the
+    /// [`lua_desync_run`](crate::desync::lua_desync_run) cutoff
+    /// check (lua.c:953-980).
+    pub lua_instance_cutoff: InstanceCutoffTable,
 
     // -- reasm/delayed group (10e-единца 4c(i); parity `t_ctrack`
     // conntrack.h:84-86).
@@ -339,8 +401,10 @@ impl Default for Track {
     /// «fresh = L7_ALL» reading missed it and would dead-code the
     /// probe write-back gate, desync.c:40), `reasm_client_payload =
     /// L7P_UNKNOWN`, the position scales cleared and the delayed queue
-    /// initialised with its limit. The Lua registry refs and the
-    /// applist lookup are the runtime unit's (eds 6).
+    /// initialised with its limit. The Lua cutoff table starts empty
+    /// (parity: `ConntrackInitTrack` creates a fresh Lua table,
+    /// conntrack.c:121-122); the applist lookup is the runtime unit's
+    /// (ед.6).
     fn default() -> Self {
         Self {
             positions: Positions::default(),
@@ -361,6 +425,7 @@ impl Default for Track {
             b_check_excluded: false,
             b_lua_in_cutoff: false,
             b_lua_out_cutoff: false,
+            lua_instance_cutoff: InstanceCutoffTable::default(),
             reasm_client_payload: L7Payload::Unknown,
             reasm_client: Reassemble::default(),
             delayed: RawPacketQueue::new(RAW_PACKET_QUEUE_DELAYED_MAX),
@@ -1089,5 +1154,36 @@ mod tests {
         assert_eq!(cfg.timeout_fin, 60);
         assert_eq!(cfg.timeout_udp, 60);
         assert_eq!(cfg.purge_interval, 10);
+    }
+
+    // -- 10e-единца 6а: InstanceCutoffTable ------------------------------
+
+    #[test]
+    fn instance_cutoff_table_direction_and_profile_isolation() {
+        let mut t = InstanceCutoffTable::default();
+        // Пустая таблица: любой запрос = false (паритет: отсутствие
+        // записи в Lua-таблице → nil → false).
+        assert!(!t.get("a_1_1", 1, true));
+        assert!(!t.get("a_1_1", 1, false));
+        // OUT+IN установка (паритет lua.c:942-943: индексы 0/1).
+        t.set("a_1_1", 1, true, true);
+        assert!(t.get("a_1_1", 1, true));
+        assert!(t.get("a_1_1", 1, false));
+        // Идемпотентность: повторная установка не дублирует записи.
+        t.set("a_1_1", 1, true, true);
+        assert_eq!(t.flags.len(), 2); // (out) + (in)
+        // Изоляция направления: только IN.
+        let mut t2 = InstanceCutoffTable::default();
+        t2.set("b_1_2", 1, false, true);
+        assert!(t2.get("b_1_2", 1, true));
+        assert!(!t2.get("b_1_2", 1, false));
+        // Изоляция профиля и инстанса.
+        assert!(!t2.get("b_1_2", 2, true));
+        assert!(!t2.get("b_1_3", 1, true));
+        // Переход только false→true: установка false ничего не пишет.
+        let t3 = InstanceCutoffTable::default();
+        let mut t4 = t3.clone();
+        t4.set("c_1_1", 1, false, false);
+        assert!(t4.flags.is_empty());
     }
 }

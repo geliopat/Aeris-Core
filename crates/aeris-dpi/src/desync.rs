@@ -47,8 +47,10 @@ use crate::conntrack::{
     ConnState, ConntrackPool, Position, Positions, RETRANS_COUNTER_STOP, Track,
 };
 use crate::dissect::{Dissect, Family, IpAddrView};
+use crate::error::DpiError;
 use crate::ipcache::IpCache;
 use crate::l7::{L7PMask, L7Payload, L7Proto, PAYLOAD_DISABLE_DEFAULT};
+use crate::lua::LuaDesyncCall;
 use crate::packet_queue::{RawPacket, RawPacketQueue, RawSink, rawsend_rp, send_delayed};
 use crate::profile::{AppStatus, DesyncProfile};
 use crate::protocol::{
@@ -2433,6 +2435,318 @@ where
             pass_verdict(ps.b_reverse_fixed, ps.verdict)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 10e-единца 6а: the `desync()` driver — parity desync.c:935-1202.
+//
+// The driver mechanics are transcribed; the Lua surface is INJECTED
+// ([`DesyncBackend`]) — the 6б/6в/6д units bind the real mlua
+// implementations (argument tables, the technique call, the
+// reconstruction), tests bind mocks. The DLOG family is dropped
+// (4c decision 4 — runtime logging).
+// ---------------------------------------------------------------------------
+
+/// The injected Lua surface of [`lua_desync_run`].
+pub trait DesyncBackend {
+    /// Parity argument-table build (desync.c:1036-1074): called ONCE
+    /// per run, only when the techniques pass the cutoff/payload
+    /// gates. The backend keeps the table for [`Self::call_technique`]
+    /// (parity: the registry ref `ref_arg` persists across the calls
+    /// of one run, :1035). Infallible by parity: the reference build
+    /// has no failure path (the blob substitution failures are
+    /// PER-CALL — :1108-1113 — and live in [`Self::call_technique`];
+    /// D-36 drops the alloc-failure surface).
+    fn prepare_args(&mut self, args: &DesyncArgs<'_, '_>);
+
+    /// Parity the per-technique call block (desync.c:1099-1129):
+    /// global function lookup + the per-call fields (`arg` sub-table
+    /// with the blob substitution + `func`/`func_n`/`func_instance`
+    /// merged into the prepared table — lua.c:1791-1846) + the call
+    /// (the scripts' convention is `function NAME(ctx, desync)`) +
+    /// the result gate ([`is_valid_lua_verdict`], parity
+    /// :905-909/:1128). Err → the driver passes the packet
+    /// unmodified (parity the err path :1197-1201).
+    fn call_technique(
+        &mut self,
+        call: &LuaDesyncCall,
+        instance: &str,
+        func_n: u32,
+    ) -> Result<u8, DpiError>;
+
+    /// Parity `ctx->cancel` observation (desync.c:1156): the
+    /// `execution_plan_cancel` host function (lua.c:1085-1095, 6б)
+    /// sets it; the driver breaks the technique loop.
+    fn cancel_requested(&self) -> bool;
+
+    /// Parity `lua_reconstruct_dissect` (desync.c:1177): rebuild the
+    /// modified packet into `mod_buf` (capacity bound — «packet size
+    /// cannot grow», :1163-1164). `Some(new_len)` → the driver OR-s
+    /// `VERDICT_NOCSUM` (:1187); `None` → the driver resets the
+    /// verdict to PASS (:1179-1184; the reference's «dissect data is
+    /// bad» guard :1169-1174 lands here too — both paths PASS).
+    fn reconstruct_modifying(&mut self, mod_buf: &mut [u8], preserve_next: bool) -> Option<usize>;
+}
+
+/// The argument-table source data (desync.c:1036-1074) — the read-only
+/// view [`DesyncBackend::prepare_args`] receives. `decrypt_data` is
+/// NOT a field: the TCP surface always passes `NULL`/`0` (:1713).
+pub struct DesyncArgs<'a, 'd> {
+    /// The resolved profile (parity `dp` — `n`/`name`/`cookie`).
+    pub dp: &'a DesyncProfile,
+    /// The dissect (parity `dis` — `lua_pushf_dissect`).
+    pub dis: &'d Dissect<'d>,
+    /// Parity `bIncoming` (:1713 passes `ps.bReverseFixed`).
+    pub b_incoming: bool,
+    /// Parity `ifin`/`ifout` (NULL → `None`; the reference pushes
+    /// NULL for an empty string too — :1043-1044).
+    pub ifin: Option<&'a str>,
+    pub ifout: Option<&'a str>,
+    /// Parity `fwmark` (the RAW mark — :1713 passes `fwmark`, NOT
+    /// `desync_fwmark`).
+    pub fwmark: u32,
+    /// Target address (parity `sdip4`/`sdip6` → the `target` table).
+    pub sdip: Option<IpAddrView>,
+    /// Target port (parity `sdport` → `target.port`; 0 skips).
+    pub sdport: u16,
+    /// Parity `l7payload` (the `l7payload` string field).
+    pub l7payload: L7Payload,
+    /// Parity `l7proto` (the `l7proto` string field).
+    pub l7proto: L7Proto,
+    /// Direction-selected positions (parity :976-977 `pos`/`rpos` —
+    /// the ctrack table and the `tcp_mss` minimum read them).
+    pub pos: Option<&'a Position>,
+    pub rpos: Option<&'a Position>,
+    /// The track (parity `ctrack` — the ctrack table and the cutoff
+    /// state need it; `None` = untracked).
+    pub track: Option<&'a Track>,
+    /// Parity `replay_piece` (0-based).
+    pub replay_piece: usize,
+    /// Parity `replay_piece_count` (0 = no replay; the `replay` field
+    /// and the piece fields follow :1052-1058).
+    pub replay_piece_count: usize,
+    /// Parity `reasm_offset`.
+    pub reasm_offset: usize,
+    /// The rdata bytes (parity `rdata_payload`/`rlen_payload` →
+    /// `reasm_data`).
+    pub rdata: &'d [u8],
+}
+
+/// The pipeline-scope handles of the `desync()` call site (desync.c:
+/// :1713) that 4d prothesized — 6д captures them from the pipeline
+/// scope. `mod_buf`/`mod_len` are the parity `mod_pkt`/`len_mod_pkt`
+/// pair; the initial `mod_len` is the caller's contract (the packet
+/// loop seeds it — 6д).
+pub struct DesyncHandles<'a> {
+    /// Engine server mode (parity `params.server` — the :976-977
+    /// direction selection).
+    pub server: bool,
+    /// Parity `ifin`.
+    pub ifin: Option<&'a str>,
+    /// Parity `ifout`.
+    pub ifout: Option<&'a str>,
+    /// Parity `replay_piece` (0-based; `replay_piece_count == 0` =
+    /// no replay).
+    pub replay_piece: usize,
+    /// Parity `replay_piece_count`.
+    pub replay_piece_count: usize,
+    /// Parity `reasm_offset`.
+    pub reasm_offset: usize,
+    /// Parity `mod_pkt` (the reconstruct target buffer).
+    pub mod_buf: &'a mut [u8],
+    /// Parity `len_mod_pkt` (updated by a successful reconstruct).
+    pub mod_len: usize,
+}
+
+/// Parity `lua_instance_cutoff_check` (lua.c:953-980): read the
+/// technique's voluntary-cutoff flag from the track's table; no
+/// track → false (parity the `ctx->ctrack` guard). The reference
+/// reads a Lua registry table; Aeris reads the plain
+/// [`InstanceCutoffTable`](crate::conntrack::InstanceCutoffTable)
+/// (6а divergence — documented on the type).
+fn instance_cutoff_check(
+    track: Option<&Track>,
+    instance: &str,
+    profile_n: u32,
+    b_in: bool,
+) -> bool {
+    track.is_some_and(|tr| tr.lua_instance_cutoff.get(instance, profile_n, b_in))
+}
+
+/// Parity `desync()` (desync.c:935-1202) — the driver mechanics with
+/// the Lua surface injected ([`DesyncBackend`]). Returns the verdict;
+/// `handles.mod_len` carries the parity `len_mod_pkt` (updated by a
+/// successful VERDICT_MODIFY reconstruction).
+///
+/// Divergences (structural, D-36):
+///
+/// 1. The :1133-1142 ctrack-rebind branch is NOT transcribed: in
+///    Aeris the track slot is FIXED at play entry (the collapsed
+///    `ctrack`/`ctrack_replay` slot — 4c decision 3); a technique
+///    cannot attach a new track mid-run (`conntrack_feed` mutates the
+///    existing track in place — the position reads see the updates
+///    through the same slot). The reference's own comment marks the
+///    branch unreachable in replay mode.
+/// 2. The DLOG family is dropped (4c decision 4).
+/// 3. The :974 `tpos` fallback is already baked into the prolog
+///    (Aeris prolog :933-934 — `tpos.or(track.positions)`), so the
+///    driver reads `ps.tpos` as the resolved block.
+pub fn lua_desync_run<B>(
+    backend: &mut B,
+    ps: &mut PlayState<'_>,
+    dis: &Dissect<'_>,
+    b_incoming: bool,
+    handles: &mut DesyncHandles<'_>,
+    rdata: &[u8],
+) -> u8
+where
+    B: DesyncBackend + ?Sized,
+{
+    // parity :961-975: the cutoff fast path.
+    if let Some(tr) = ps.track.as_deref()
+        && ((b_incoming && tr.b_lua_in_cutoff) || (!b_incoming && tr.b_lua_out_cutoff))
+    {
+        return VERDICT_PASS;
+    }
+    // parity :976-977: the direction selection (divergence 3: the
+    // tpos fallback is resolved).
+    let (pos, rpos) = match ps.tpos.as_ref() {
+        Some(t) if b_incoming ^ handles.server => (Some(&t.server), Some(&t.client)),
+        Some(t) => (Some(&t.client), Some(&t.server)),
+        None => (None, None),
+    };
+
+    let dp = ps.dp;
+    // parity :981/:1191-1192: no Lua functions → PASS.
+    if dp.lua_desync.is_empty() {
+        return VERDICT_PASS;
+    }
+
+    let mut verdict = VERDICT_PASS; // :951
+
+    // -- pass 1 (:991-1024): the cutoff/payload pre-pass --------------
+    let mut b_cutoff_all = true; // :991
+    let mut b_unwanted_payload = true; // :991
+    for (idx, call) in dp.lua_desync.iter().enumerate() {
+        let func_n = (idx + 1) as u32; // :992 (ctx->func_n starts at 1)
+        let instance = desync_instance(&call.func, dp.n, func_n); // :996-997
+        // parity :1000-1001.
+        if b_unwanted_payload {
+            b_unwanted_payload &= !l7_payload_match(ps.l7payload, call.payload_type);
+        }
+        // parity :1003-1022: the cutoff chain stops at the first
+        // function that is neither voluntarily nor positionally cut.
+        if b_cutoff_all {
+            let range = if b_incoming {
+                &call.range_in
+            } else {
+                &call.range_out
+            }; // :998
+            if instance_cutoff_check(ps.track.as_deref(), &instance, dp.n, b_incoming) {
+                // :1005-1006: voluntary cutoff — stays cut.
+            } else if check_pos_cutoff(pos, range) {
+                // :1007-1018: position cutoff — stays cut.
+            } else {
+                b_cutoff_all = false; // :1020-1021
+            }
+        }
+        // :1023: ctx->func_n++ (the enumerate index carries it).
+    }
+
+    // parity :1025-1033.
+    if b_cutoff_all {
+        // :1028-1030: record the cutoff on the track.
+        if let Some(tr) = ps.track.as_deref_mut() {
+            if b_incoming {
+                tr.b_lua_in_cutoff = true;
+            } else {
+                tr.b_lua_out_cutoff = true;
+            }
+        }
+        return verdict; // PASS
+    }
+    if b_unwanted_payload {
+        // :1031-1032: DLOG only — the verdict stays PASS.
+        return verdict;
+    }
+
+    // parity :1036-1074: the argument table (built once per run).
+    let args = DesyncArgs {
+        dp,
+        dis,
+        b_incoming,
+        ifin: handles.ifin,
+        ifout: handles.ifout,
+        fwmark: ps.fwmark,
+        sdip: ps.sdip,
+        sdport: ps.sdport,
+        l7payload: ps.l7payload,
+        l7proto: ps.l7proto,
+        pos,
+        rpos,
+        track: ps.track.as_deref(),
+        replay_piece: handles.replay_piece,
+        replay_piece_count: handles.replay_piece_count,
+        reasm_offset: handles.reasm_offset,
+        rdata,
+    };
+    backend.prepare_args(&args);
+
+    // -- pass 2 (:1076-1158): the technique calls ---------------------
+    for (idx, call) in dp.lua_desync.iter().enumerate() {
+        let func_n = (idx + 1) as u32; // :1076 (func_n resets to 1)
+        let instance = desync_instance(&call.func, dp.n, func_n); // :1080-1081
+        // parity :1083: a voluntary cutoff set by an EARLIER technique
+        // skips the rest.
+        if !instance_cutoff_check(ps.track.as_deref(), &instance, dp.n, b_incoming) {
+            let range = if b_incoming {
+                &call.range_in
+            } else {
+                &call.range_out
+            }; // :1085
+            if check_pos_range(pos, range) {
+                // :1086
+                if l7_payload_match(ps.l7payload, call.payload_type) {
+                    // :1095
+                    // parity :1099-1129: the call block.
+                    match backend.call_technique(call, &instance, func_n) {
+                        Ok(verdict_func) => {
+                            verdict = verdict_aggregate(verdict, verdict_func); // :1131
+                        }
+                        // parity :1197-1201: err → pass unmodified.
+                        Err(_) => return VERDICT_PASS,
+                    }
+                    // divergence 1: the :1133-1142 ctrack rebind is
+                    // structurally unreachable in Aeris.
+                }
+                // :1097/:1144-1145: DLOG — dropped.
+            }
+            // :1147-1154: DLOG — dropped.
+        }
+        // parity :1156: the cancel break.
+        if backend.cancel_requested() {
+            break;
+        }
+        // :1157: ctx->func_n++ (the enumerate index carries it).
+    }
+
+    // parity :1161-1189: the VERDICT_MODIFY reconstruction.
+    if (verdict & VERDICT_MASK) == VERDICT_MODIFY {
+        match backend.reconstruct_modifying(
+            handles.mod_buf,
+            (verdict & VERDICT_PRESERVE_NEXT) != 0, // :1177
+        ) {
+            Some(new_len) => {
+                handles.mod_len = new_len;
+                // :1185-1187: no checksum recalc after reconstruct.
+                verdict |= VERDICT_NOCSUM;
+            }
+            // :1179-1184: reconstruction failed — pass unmodified.
+            None => verdict = VERDICT_PASS,
+        }
+    }
+
+    verdict // :1196 (the `ex:` unref is backend-internal)
 }
 
 #[cfg(test)]
@@ -5869,5 +6183,518 @@ mod tests {
         assert!(!track.reasm_client.is_empty()); // сессия выжила
         assert_eq!(track.delayed.count(), 1); // без сброса
         assert!(sink.sent.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // 10e-единца 6а: драйвер desync() — тесты.
+    // -----------------------------------------------------------------------
+
+    use crate::ranges::RANGE_ALWAYS;
+
+    /// Запись [`DesyncArgs`] (структура не переживает вызов — алайфтаймы).
+    #[derive(Debug, PartialEq, Eq)]
+    struct ArgsRecord {
+        profile_n: u32,
+        b_incoming: bool,
+        fwmark: u32,
+        sdport: u16,
+        replay_piece_count: usize,
+        pos_pcounter: Option<u64>,
+        rpos_pcounter: Option<u64>,
+        rdata_len: usize,
+        has_track: bool,
+    }
+
+    /// Мок-бэкенд: очередь вердиктов + инъекция ошибки/отмены/реконструкции.
+    #[derive(Default)]
+    struct MockDesync {
+        prepared: Option<ArgsRecord>,
+        calls: Vec<(String, u32)>,
+        verdicts: Vec<u8>,
+        err_at: Option<usize>,
+        cancel_after: Option<usize>,
+        reconstruct_len: Option<usize>,
+        preserve_next_seen: Option<bool>,
+    }
+
+    impl DesyncBackend for MockDesync {
+        fn prepare_args(&mut self, args: &DesyncArgs<'_, '_>) {
+            self.prepared = Some(ArgsRecord {
+                profile_n: args.dp.n,
+                b_incoming: args.b_incoming,
+                fwmark: args.fwmark,
+                sdport: args.sdport,
+                replay_piece_count: args.replay_piece_count,
+                pos_pcounter: args.pos.map(|p| p.pcounter),
+                rpos_pcounter: args.rpos.map(|p| p.pcounter),
+                rdata_len: args.rdata.len(),
+                has_track: args.track.is_some(),
+            });
+        }
+
+        fn call_technique(
+            &mut self,
+            call: &LuaDesyncCall,
+            _instance: &str,
+            func_n: u32,
+        ) -> Result<u8, DpiError> {
+            self.calls.push((call.func.clone(), func_n));
+            let idx = self.calls.len() - 1;
+            if self.err_at == Some(idx) {
+                return Err(DpiError::InvalidValue {
+                    option: "--lua-desync",
+                    value: call.func.clone(),
+                    reason: "mock call error",
+                });
+            }
+            Ok(self.verdicts.get(idx).copied().unwrap_or(VERDICT_PASS))
+        }
+
+        fn cancel_requested(&self) -> bool {
+            self.cancel_after.is_some_and(|n| self.calls.len() >= n)
+        }
+
+        fn reconstruct_modifying(
+            &mut self,
+            mod_buf: &mut [u8],
+            preserve_next: bool,
+        ) -> Option<usize> {
+            self.preserve_next_seen = Some(preserve_next);
+            let _ = mod_buf;
+            self.reconstruct_len
+        }
+    }
+
+    /// Техника с явными диапазонами (без аргументов, payload=ALL).
+    fn technique(func: &str, range_in: PacketRange, range_out: PacketRange) -> LuaDesyncCall {
+        LuaDesyncCall {
+            func: func.to_owned(),
+            args: Vec::new(),
+            payload_type: L7PMask::ALL,
+            range_in,
+            range_out,
+        }
+    }
+
+    fn positions_with_pc(client_pc: u64, server_pc: u64) -> Positions {
+        Positions {
+            client: Position {
+                pcounter: client_pc,
+                ..Default::default()
+            },
+            server: Position {
+                pcounter: server_pc,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Пустые пайплайн-хендлы (сервер-режим выключен, без replay).
+    fn mk_handles<'a>(buf: &'a mut [u8]) -> DesyncHandles<'a> {
+        DesyncHandles {
+            server: false,
+            ifin: None,
+            ifout: None,
+            replay_piece: 0,
+            replay_piece_count: 0,
+            reasm_offset: 0,
+            mod_buf: buf,
+            mod_len: 0,
+        }
+    }
+
+    #[test]
+    fn lua_desync_run_cutoff_fast_path() {
+        // :961-975: флаг направления → PASS без касания бэкенда.
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: vec![technique("a", RANGE_ALWAYS, RANGE_ALWAYS)],
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut track = Track::fresh();
+        track.b_lua_in_cutoff = true;
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        ps.tpos = Some(positions_with_pc(10, 20));
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync::default();
+        // IN-направление + IN-флаг → PASS.
+        assert_eq!(
+            lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b""),
+            VERDICT_PASS
+        );
+        // OUT-направление + IN-флаг → НЕ быстрый путь (OUT-флаг не ставлен)
+        // → техники вызываются (диапазоны ALWAYS).
+        let v = lua_desync_run(&mut mock, &mut ps, &dis, false, &mut handles, b"");
+        assert_eq!(v, VERDICT_PASS);
+        assert_eq!(mock.calls.len(), 1);
+        assert!(mock.prepared.is_some());
+    }
+
+    #[test]
+    fn lua_desync_run_empty_profile_passes() {
+        // :981/:1191-1192: нет Lua-функций → PASS, бэкенд не тронут.
+        let dp = DesyncProfile {
+            n: 1,
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ps = mk_ps(false, &dp, None, L7Payload::Unknown);
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync::default();
+        assert_eq!(
+            lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b""),
+            VERDICT_PASS
+        );
+        assert!(mock.prepared.is_none());
+        assert!(mock.calls.is_empty());
+    }
+
+    #[test]
+    fn lua_desync_run_all_voluntary_cutoff_writes_flag() {
+        // :1005-1006 + :1025-1030: все техники добровольно отключены →
+        // запись флага направления, PASS, без вызовов.
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: vec![
+                technique("a", RANGE_ALWAYS, RANGE_ALWAYS),
+                technique("b", RANGE_ALWAYS, RANGE_ALWAYS),
+            ],
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut track = Track::fresh();
+        // Имена инстансов: desync_instance(func, dp_n, func_n) = "{func}_{n}_{k}".
+        track.lua_instance_cutoff.set("a_1_1", 1, true, true);
+        track.lua_instance_cutoff.set("b_1_2", 1, true, true);
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        ps.tpos = Some(positions_with_pc(10, 20));
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync::default();
+        assert_eq!(
+            lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b""),
+            VERDICT_PASS
+        );
+        assert!(track.b_lua_in_cutoff); // :1029
+        assert!(!track.b_lua_out_cutoff);
+        assert!(mock.calls.is_empty());
+        assert!(mock.prepared.is_none()); // таблица аргументов не строилась
+    }
+
+    #[test]
+    fn lua_desync_run_position_cutoff_and_mixed_chain() {
+        // :1007-1021: позиционный cutoff (позиция ВЫШЕ верхней границы) +
+        // смешанная цепочка: первая техника cutoff, вторая — нет →
+        // cutoff_all=false → вызовы состоялись (в pass 2 первая
+        // техника пропускается по диапазону :1086).
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: vec![
+                // Выше текущей позиции (pcounter=10) → cutoff.
+                technique(
+                    "a",
+                    range(p(PosMode::N, 100), p(PosMode::N, 200), true),
+                    RANGE_ALWAYS,
+                ),
+                technique("b", RANGE_ALWAYS, RANGE_ALWAYS),
+            ],
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ps = mk_ps(false, &dp, None, L7Payload::Unknown);
+        ps.tpos = Some(positions_with_pc(10, 20));
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync::default();
+        let v = lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b"");
+        assert_eq!(v, VERDICT_PASS); // обе вернули PASS
+        // b_incoming=true → range_in: техника "a" вне диапазона (пропуск
+        // в pass 2), техника "b" ALWAYS → вызов.
+        assert_eq!(mock.calls, vec![("b".to_owned(), 2u32)]);
+    }
+
+    #[test]
+    fn lua_desync_run_unwanted_payload_skips_calls() {
+        // :1000-1001 + :1031-1032: ни одна техника не хочет payload
+        // пакета → без вызовов, PASS, флаги НЕ пишутся.
+        let mut tech = technique("a", RANGE_ALWAYS, RANGE_ALWAYS);
+        tech.payload_type = L7PMask(1 << L7Payload::TlsClientHello as u8);
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: vec![tech],
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut track = Track::fresh();
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        ps.tpos = Some(positions_with_pc(10, 20));
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync::default();
+        assert_eq!(
+            lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b""),
+            VERDICT_PASS
+        );
+        assert!(mock.calls.is_empty());
+        assert!(!track.b_lua_in_cutoff);
+    }
+
+    #[test]
+    fn lua_desync_run_verdict_aggregation_and_instance_names() {
+        // :1131: агрегация PASS→MODIFY→DROP = DROP; имена инстансов и
+        // func_n — паритет :996/:1080.
+        let dp = DesyncProfile {
+            n: 7,
+            lua_desync: vec![
+                technique("a", RANGE_ALWAYS, RANGE_ALWAYS),
+                technique("b", RANGE_ALWAYS, RANGE_ALWAYS),
+            ],
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ps = mk_ps(false, &dp, None, L7Payload::Unknown);
+        ps.tpos = Some(positions_with_pc(10, 20));
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync {
+            verdicts: vec![VERDICT_MODIFY, VERDICT_DROP],
+            ..Default::default()
+        };
+        let v = lua_desync_run(&mut mock, &mut ps, &dis, false, &mut handles, b"");
+        assert_eq!(v, VERDICT_DROP); // DROP сильнее MODIFY
+        // func_n: 1-based, по порядку обхода.
+        assert_eq!(
+            mock.calls,
+            vec![("a".to_owned(), 1u32), ("b".to_owned(), 2u32)]
+        );
+        // Reconструкция НЕ запускалась (вердикт не MODIFY).
+        assert!(mock.preserve_next_seen.is_none());
+    }
+
+    #[test]
+    fn lua_desync_run_cancel_breaks_loop() {
+        // :1156: execution_plan_cancel после первого вызова → обрыв.
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: vec![
+                technique("a", RANGE_ALWAYS, RANGE_ALWAYS),
+                technique("b", RANGE_ALWAYS, RANGE_ALWAYS),
+                technique("c", RANGE_ALWAYS, RANGE_ALWAYS),
+            ],
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ps = mk_ps(false, &dp, None, L7Payload::Unknown);
+        ps.tpos = Some(positions_with_pc(10, 20));
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync {
+            cancel_after: Some(1),
+            ..Default::default()
+        };
+        let v = lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b"");
+        assert_eq!(v, VERDICT_PASS);
+        assert_eq!(mock.calls.len(), 1); // "b"/"c" пропущены
+    }
+
+    #[test]
+    fn lua_desync_run_call_error_passes_unmodified() {
+        // :1197-1201: ошибка вызова → PASS (даже если вердикт в очереди DROP).
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: vec![technique("a", RANGE_ALWAYS, RANGE_ALWAYS)],
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ps = mk_ps(false, &dp, None, L7Payload::Unknown);
+        ps.tpos = Some(positions_with_pc(10, 20));
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync {
+            verdicts: vec![VERDICT_DROP],
+            err_at: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b""),
+            VERDICT_PASS
+        );
+    }
+
+    #[test]
+    fn lua_desync_run_modify_reconstruct_branches() {
+        // :1161-1189: MODIFY → реконструкция; успех → NOCSUM + mod_len;
+        // провал → PASS. PRESERVE_NEXT уходит в бэкенд (:1177).
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: vec![technique("a", RANGE_ALWAYS, RANGE_ALWAYS)],
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+
+        // Успех.
+        let mut ps = mk_ps(false, &dp, None, L7Payload::Unknown);
+        ps.tpos = Some(positions_with_pc(10, 20));
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync {
+            verdicts: vec![VERDICT_MODIFY | VERDICT_PRESERVE_NEXT],
+            reconstruct_len: Some(5),
+            ..Default::default()
+        };
+        let v = lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b"");
+        // Агрегация сохраняет PRESERVE_NEXT (:1131/:196), реконструкция
+        // добавляет NOCSUM (:1187): 1|4|8.
+        assert_eq!(v, VERDICT_MODIFY | VERDICT_PRESERVE_NEXT | VERDICT_NOCSUM);
+        assert_eq!(handles.mod_len, 5);
+        assert_eq!(mock.preserve_next_seen, Some(true)); // :1177
+
+        // Провал реконструкции → PASS (:1179-1184).
+        let mut ps2 = mk_ps(false, &dp, None, L7Payload::Unknown);
+        ps2.tpos = Some(positions_with_pc(10, 20));
+        let mut buf2 = [0u8; 8];
+        let mut handles2 = mk_handles(&mut buf2);
+        let mut mock2 = MockDesync {
+            verdicts: vec![VERDICT_MODIFY],
+            ..Default::default() // reconstruct_len = None (провал)
+        };
+        assert_eq!(
+            lua_desync_run(&mut mock2, &mut ps2, &dis, true, &mut handles2, b""),
+            VERDICT_PASS
+        );
+        assert_eq!(handles2.mod_len, 0); // не обновлён
+    }
+
+    #[test]
+    fn lua_desync_run_direction_selection_and_args_record() {
+        // :976-977: (bIncoming ^ server) выбирает pos/rpos; запись
+        // аргументов — паритет полей таблицы (:1036-1074).
+        let dp = DesyncProfile {
+            n: 3,
+            lua_desync: vec![technique("a", RANGE_ALWAYS, RANGE_ALWAYS)],
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+
+        // (b_incoming=false, server=false) → pos=client, rpos=server.
+        let mut track_a = Track::fresh();
+        let mut ps = mk_ps(false, &dp, Some(&mut track_a), L7Payload::TlsClientHello);
+        ps.tpos = Some(positions_with_pc(10, 20));
+        ps.fwmark = 0xABCD;
+        ps.sdport = 443;
+        let mut buf = [0u8; 8];
+        let mut handles = DesyncHandles {
+            server: false,
+            ifin: None,
+            ifout: None,
+            replay_piece: 1,
+            replay_piece_count: 2,
+            reasm_offset: 99,
+            mod_buf: &mut buf,
+            mod_len: 0,
+        };
+        let mut mock = MockDesync::default();
+        lua_desync_run(&mut mock, &mut ps, &dis, false, &mut handles, b"12345");
+        assert_eq!(
+            mock.prepared,
+            Some(ArgsRecord {
+                profile_n: 3,
+                b_incoming: false,
+                fwmark: 0xABCD,
+                sdport: 443,
+                replay_piece_count: 2,
+                pos_pcounter: Some(10),  // client
+                rpos_pcounter: Some(20), // server
+                rdata_len: 5,
+                has_track: true,
+            })
+        );
+
+        // (b_incoming=true, server=true) → то же выборка: 1^1=0 →
+        // pos=client.
+        let mut track2 = Track::fresh();
+        let mut ps2 = mk_ps(false, &dp, Some(&mut track2), L7Payload::Unknown);
+        ps2.tpos = Some(positions_with_pc(10, 20));
+        let mut handles2 = DesyncHandles {
+            server: true,
+            ifin: None,
+            ifout: None,
+            replay_piece: 0,
+            replay_piece_count: 0,
+            reasm_offset: 0,
+            mod_buf: &mut buf,
+            mod_len: 0,
+        };
+        let mut mock2 = MockDesync::default();
+        lua_desync_run(&mut mock2, &mut ps2, &dis, true, &mut handles2, b"");
+        assert_eq!(mock2.prepared.as_ref().unwrap().pos_pcounter, Some(10));
+        assert_eq!(mock2.prepared.as_ref().unwrap().rpos_pcounter, Some(20));
+    }
+
+    #[test]
+    fn lua_desync_run_pass2_voluntary_cutoff_skips_later_technique() {
+        // :1083: добровольный cutoff, установленный для ПОСЛЕДНЕЙ техники
+        // (эмуляция вызова instance_cutoff предыдущей), пропускает её
+        // в pass 2; pass 1 при этом не затрагивает cutoff_all
+        // (первая техника не cutoff → цепочка уже закрыта :1020-1021).
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: vec![
+                technique("a", RANGE_ALWAYS, RANGE_ALWAYS),
+                technique("b", RANGE_ALWAYS, RANGE_ALWAYS),
+            ],
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut track = Track::fresh();
+        track.lua_instance_cutoff.set("b_1_2", 1, false, true); // только IN
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        ps.tpos = Some(positions_with_pc(10, 20));
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync::default();
+        lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b"");
+        // Вызвана только "a": "b" добровольно отключена (IN-направление).
+        assert_eq!(mock.calls, vec![("a".to_owned(), 1u32)]);
+        // Флаг направления НЕ записан (cutoff_all=false — цепочка открыта).
+        assert!(!track.b_lua_in_cutoff);
+    }
+
+    #[test]
+    fn lua_desync_run_trackless_runs_without_cutoff_writes() {
+        // Нет трека: instance_cutoff_check=false (гейт ctx->ctrack),
+        // запись флага пропускаается (:1028), вызовы состоялись.
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: vec![technique("a", RANGE_ALWAYS, RANGE_ALWAYS)],
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ps = mk_ps(false, &dp, None, L7Payload::Unknown);
+        ps.tpos = None; // нет ни tpos, ни трека → pos=NULL (:976)
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync::default();
+        let v = lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b"");
+        assert_eq!(v, VERDICT_PASS);
+        assert_eq!(mock.calls.len(), 1);
+        assert!(!mock.prepared.as_ref().unwrap().has_track);
+        assert_eq!(mock.prepared.as_ref().unwrap().pos_pcounter, None);
     }
 }
