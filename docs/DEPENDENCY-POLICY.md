@@ -288,6 +288,44 @@ dependencies пакета `aeris-dns`; записей пакетов не доб
   MSRV 1.89 проекта; подтверждено `cargo +1.89.0 check -p aeris-dns`.
 - `cargo deny check` (advisories/bans/licenses/sources) — чисто на
   изменённом графе.
+
+## Учёт новых узлов графа — `aeris-dpi` (DPI, этап 10, подсрез 10b)
+
+Срез 10b (списки, DPI-03) вводит gzip-поддержку списков по решению
+владельца от 27.12 (TBD №6, вариант (b)): `flate2` с ПИНом `=` и
+дефолтными (чистый Rust) фичами. C-бэкенды (`libz-sys`, `zlib-ng`,
+`cloudflare`) НЕ включены.
+
+| Пин (прямой) | Upstream | Лицензия | MSRV узла | Роль в runtime-дереве |
+| --- | --- | --- | --- | --- |
+| `flate2 =1.1.11` | [rust-lang/flate2-rs](https://github.com/rust-lang/flate2-rs) | MIT OR Apache-2.0 | 1.67 | Декомпрессия gzip-списков (`MultiGzDecoder`) |
+| `miniz_oxide 0.9.1` (транзитивный) | fromfigured/miniz_oxide | MIT OR Zlib OR Apache-2.0 | — | Чистый-Rust DEFLATE-бэкенд flate2 |
+| `crc32fast 1.5.6` (транзитивный) | liftiris/crc32fast-rs | MIT OR Apache-2.0 | 1.63 | CRC32 для потоков flate2 |
+| `adler2 2.0.1` (транзитивный) | owillo/ADLER32 | 0BSD OR MIT OR Apache-2.0 | — | Адлеров чексумм (miniz_oxide) |
+| `simd-adler32 0.3.10` (транзитивный) | meadowsgarb/simd-adler32 | MIT | — | SIMD-адлер (miniz_oxide) |
+
+Присутствие в графе до среза: НЕТ — все пять узлов новые
+(сверено `git diff -- Cargo.lock`: +5 записей пакетов; `cfg-if` уже
+был в графе). Плюс `zlib-rs 0.6.10` (лицензия Zlib) — ПОТЕНЦИАЛЬНЫЙ
+(optional) зависимый узел `flate2`, в lock-граф попал как возможная
+зависимость, но НЕ включён фичами и НЕ компилируется (дефолтный
+бэкенд — `miniz_oxide`); в runtime-дерево бинарников не входит.
+
+Примечания:
+
+- **Разрешение минимальное**: лок-граф обновлялся `cargo check`
+  (минимальное разрешение), НЕ `cargo generate-lockfile` (тот
+  поднял бы соседние пины) — в диффе только новые записи,
+  существующие пины не тронуты.
+- **Unsafe-дисциплина**: `aeris-dpi` сохраняет
+  `#![forbid(unsafe_code)]`; `flate2`/`miniz_oxide` — внешняя
+  безопасная API, под ограничение крейта не попадают.
+- **MSRV**: максимум среди новых узлов — 1.75 (`zlib-rs`, но он не
+  компилируется); включённые узлы ≤1.67 — совместимы с MSRV 1.89.
+- `cargo deny check` (advisories/bans/licenses/sources) — exit 0 на
+  изменённом графе (27.12); лицензии всех новых узлов покрыты
+  allowlist `deny.toml` (MIT/Apache-2.0/Zlib; `adler2`
+  резолвится в MIT).
 ## Учёт dev-инструментария измерения покрытия — `cargo-llvm-cov` (D-54)
 
 Инструмент измерения базиса покрытия (D-54: «каждая строчка, каждый файл») —

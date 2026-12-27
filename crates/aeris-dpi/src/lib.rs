@@ -45,6 +45,26 @@
 //!   parser (parity `nfqws.c` `exithelp` option surface + getopt
 //!   dispatch, Windows/CYGWIN variant of the option catalog).
 //!
+//! ## Scope of 10b (lists, DPI-03)
+//!
+//! - [`hostlist`]: hostlist pool — line grammar (comments `# ; /
+//!   CR LF`, `^`/`!` flags, ASCII lowercasing, first-wins
+//!   duplicates), suffix matching with strict/excempt semantics
+//!   (parity `addpool`/`SearchHostList`);
+//! - [`ipset`]: CIDR parsing (parity `parse_cidr4/6` with the
+//!   tightened plen grammar) and membership as sorted merged
+//!   ranges (KAVL-absorption equivalence);
+//! - [`sources`]: file loading with gzip auto-detection (flate2,
+//!   owner decision 27.12), mod-signature reload (parity
+//!   `LoadHostList`), registry with global realpath dedup and
+//!   collection-level duplicate rejection, inline registrations,
+//!   provenance tags (`Origin`), exclusions-first check functions
+//!   (parity `HostlistCheck_`/`IpsetCheck_`), auto-list append
+//!   (parity `append_to_list_file`);
+//! - [`auto`]: auto-hostlist fail-counter model (parity
+//!   `HostFailPool`/`auto_hostlist_failed`/purge/reset) with pure
+//!   threshold decisions — packet-path wiring is slice 10e.
+//!
 //! ## Deliberate divergences (documented, D-36 discipline)
 //!
 //! 1. **Option surface = Windows (CYGWIN) build**: Linux/BSD-only
@@ -116,20 +136,53 @@
 //!     token list parses to the minimal set instead of erroring —
 //!     the reference's `argc < 2` help-exit belongs to the runtime
 //!     layer (10g), not to the grammar library.
+//! 11. **List lines are read whole, never chunked** (slice 10b):
+//!     the reference reads through 4096/4095-byte buffers and
+//!     splits overlong lines into chunks (each chunk becoming a
+//!     "line" for `addpool`); Aeris splits on `\n` and keeps whole
+//!     lines — a tightening. File bytes are decoded UTF-8-lossy
+//!     (the reference keeps raw bytes; valid domain/CIDR lists are
+//!     ASCII).
+//! 12. **Ipset membership uses sorted merged ranges** (slice 10b):
+//!     the reference stores prefixes in a KAVL bit tree with
+//!     absorption (`kavl_bit_add`); membership semantics (the union
+//!     of stored CIDR ranges for a /32//128 query) are identical —
+//!     a structural divergence only.
+//! 13. **Reload swaps content atomically via `Arc`** (slice 10b):
+//!     the reference destroys the pool BEFORE rereading (low-RAM
+//!     concern on embedded devices) and a failed reread leaves the
+//!     pool destroyed with the check failing closed; Aeris keeps
+//!     the last good content on reload failure (typed error
+//!     surfaced) and stat/open failures keep the copy exactly like
+//!     the reference `unchanged:` path.
+//! 14. **Gzip lists via `flate2`** (slice 10b, owner decision
+//!     27.12): magic probe `1F 8B` parity (`is_gzip`), but the
+//!     decoder is `MultiGzDecoder` — a documented superset of the
+//!     reference single-member `z_readfile` (zlib window 47);
+//!     concatenated gzip members are accepted.
+//! 15. **Auto-hostlist runtime is modelled, not wired** (slice
+//!     10b): [`auto`] provides the fail-counter pool, expiry and
+//!     pure threshold decisions with injected clocks; the ctrack
+//!     retrans window, RST emission and UDP pcounter plumbing land
+//!     with the packet path (slice 10e) per the CONTRACT.
 //!
 //! [bol-van/zapret2]: https://github.com/bol-van/zapret2
 
 #![forbid(unsafe_code)]
 
 pub mod args;
+pub mod auto;
 pub mod capture;
 pub mod error;
 pub mod filters;
+pub mod hostlist;
+pub mod ipset;
 pub mod l7;
 pub mod lists;
 pub mod lua;
 pub mod profile;
 pub mod ranges;
+pub mod sources;
 pub mod tokenizer;
 
 pub use args::{EngineArgs, StrategySet};

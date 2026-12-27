@@ -79,13 +79,35 @@ pub enum DpiError {
     /// the runtime — lib.rs divergence note 6).
     #[error("chdir: directory unknown")]
     ChdirUnknown,
+
+    /// Slice 10b: a list file failed the registration
+    /// accessibility/realpath checks (parity `RegisterHostlist`:
+    /// `file_size` failure or `realpath` failure — "cannot access
+    /// hostlist/ipset file").
+    #[error("cannot access list file '{0}'")]
+    ListFileInaccessible(String),
+
+    /// Slice 10b: the same list file registered twice within one
+    /// collection (parity `hostlist_collection_search`/
+    /// `ipset_collection_search` duplicate rejection).
+    #[error("list file '{path}' is already registered in this collection")]
+    ListFileDuplicate { path: String },
+
+    /// Slice 10b: reading or decompressing a list file failed
+    /// (parity `AppendHostList`/`AppendIpset` I/O and zlib errors;
+    /// gzip via flate2 — owner decision 27.12).
+    #[error("cannot read list file '{path}': {source}")]
+    ListFileRead {
+        path: String,
+        source: std::io::Error,
+    },
 }
 
 /// Manual `PartialEq`: every variant compares by its payload except
-/// [`DpiError::ConfigFileRead`], whose `std::io::Error` source does
-/// not implement `PartialEq` — config-file reads compare by path
-/// only (the source stays available via `Error::source()` for
-/// diagnostics).
+/// [`DpiError::ConfigFileRead`] and [`DpiError::ListFileRead`],
+/// whose `std::io::Error` sources do not implement `PartialEq` —
+/// these compare by path only (the source stays available via
+/// `Error::source()` for diagnostics).
 impl PartialEq for DpiError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -115,6 +137,11 @@ impl PartialEq for DpiError {
             (Self::UnexpectedToken(a), Self::UnexpectedToken(b)) => a == b,
             (Self::DuplicateBlob(a), Self::DuplicateBlob(b)) => a == b,
             (Self::ChdirUnknown, Self::ChdirUnknown) => true,
+            (Self::ListFileInaccessible(a), Self::ListFileInaccessible(b)) => a == b,
+            (Self::ListFileDuplicate { path: p1 }, Self::ListFileDuplicate { path: p2 }) => {
+                p1 == p2
+            }
+            (Self::ListFileRead { path: p1, .. }, Self::ListFileRead { path: p2, .. }) => p1 == p2,
             _ => false,
         }
     }

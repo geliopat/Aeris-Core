@@ -8,8 +8,14 @@ license = "MIT OR Apache-2.0"
 # Typed errors without secret leakage (workspace convention).
 thiserror = "=2.0.18"
 
+# Slice 10b (stage 10 CONTRACT): gzip list support (owner decision
+# 27.12, TBD 6 variant (b)). PURE RUST default backend (miniz_oxide,
+# no C): `flate2` pulls a small accounted graph addition — see
+# docs/DEPENDENCY-POLICY.md «Учёт новых узлов графа». C backends
+# (libz-sys/zlib-ng/cloudflare) are NOT enabled.
+flate2 = "=1.1.11"
+
 # Slice 10a (stage 10 CONTRACT): parameter/profile model + winws2
-# strategy grammar only. PURE RUST, zero new graph nodes: the only
-# dependency (thiserror =2.0.18) is already pinned in the workspace
-# lock graph. Capture (WinDivert FFI) and the Lua runtime land in
-# later slices (10d/10c) with their own dependency accounting.
+# strategy grammar only. Capture (WinDivert FFI) and the Lua runtime
+# land in later slices (10d/10c) with their own dependency
+# accounting.
