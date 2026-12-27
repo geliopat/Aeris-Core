@@ -453,6 +453,48 @@ AES-256 ECB-шифрования счётчика `ctr_add(iv, 3)` с побай
   изменённом графе (27.12); лицензии покрыты allowlist `deny.toml`
   (MIT/Apache-2.0).
 
+## Учёт новых рёбер графа — `aeris-dpi` (DPI, этап 10, QUIC-ядро)
+
+Подъединица UDP-1(a) единицы 10e вводит в `aeris-dpi` ядро
+расшифровки QUIC Initial (`protocol.c:979-1365`: варинты, драфт-
+версии, HKDF-SHA256, initial secret, длинный заголовок/DCID,
+`QUICDecryptInitial` (AES-128-GCM + HP-маска), `IsQUICCryptoHello`,
+`QUICDefragCrypto`). Крипто-примитивы референса (`hkdfExtract`/
+`hkdfExpand`/`aes_gcm_crypt`/`aes_setkey`/`aes_cipher`) живут в
+каталоге `crypto/`, ОТСУТСТВУЮЩЕМ в чекауте референса; семантика
+установлена по апстрим-источнику (`crypto/aes-gcm.c`: обёртка
+`gcm_crypt_and_tag`) и по стандартам (RFC 5869, NIST SP 800-38D).
+Использованы крейты:
+
+| Пин (прямой) | Upstream | Лицензия | MSRV узла | Роль в runtime-дереве |
+| --- | --- | --- | --- | --- |
+| `hmac =0.12.1` | [RustCrypto/mac](https://github.com/RustCrypto/mac) | MIT OR Apache-2.0 | — | HKDF-Extract/Expand (HMAC-SHA-256) |
+| `sha2 =0.10.9` | [RustCrypto/hashes](https://github.com/RustCrypto/hashes) | MIT OR Apache-2.0 | — | SHA-256 (хэш HKDF) |
+| `aes-gcm =0.10.3` | [RustCrypto/AEADs](https://github.com/RustCrypto/AEADs) | Apache-2.0 OR MIT | — | AEAD-расшифровка + верификация тега (`decrypt_in_place`) |
+
+Присутствие в графе до подъединицы: ДА — `aes-gcm`/`sha2` (секция
+`aeris-vmess`, этап 6) и `hmac` (уже присутствовавший узел на момент
+этапа 6 — список переиспользованных пинов той же секции; пины в
+манифестах `aeris-kcp`/`aeris-shadowsocks-core`/
+`aeris-shadowsocks2022`/`aeris-vmess`). **НОЛЬ новых узлов графа**:
+сверено `git diff -- Cargo.lock` — ровно +3 строки: рёбра
+`aeris-dpi → hmac`, `aeris-dpi → sha2`, `aeris-dpi → aes-gcm`; версии
+узлов не изменились. HP-маска использует уже запиненные `aes`/`cipher`
+(прецедент 4c(ii)) — один AES-128 ECB-блок, новых пинов нет.
+
+Примечания:
+
+- **Разрешение минимальное**: лок-граф обновлялся обычным
+  `cargo check` (минимальное разрешение), НЕ `cargo generate-lockfile`
+  — существующие пины не тронуты.
+- **Unsafe-дисциплина**: `aeris-dpi` сохраняет
+  `#![forbid(unsafe_code)]`; hmac/sha2/aes-gcm — внешняя безопасная API.
+- **MSRV**: узлы в графе с этапа 6 при том же MSRV 1.89 —
+  совместимость подтверждена сборкой гейтов UDP-1(a).
+- `cargo deny check` (advisories/bans/licenses/sources) — exit 0 на
+  изменённом графе (28.12); лицензии покрыты allowlist `deny.toml`
+  (MIT/Apache-2.0).
+
 ## Учёт dev-инструментария измерения покрытия — `cargo-llvm-cov` (D-54)
 
 Инструмент измерения базиса покрытия (D-54: «каждая строчка, каждый файл») —

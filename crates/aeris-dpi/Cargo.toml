@@ -40,6 +40,19 @@ mlua = { version = "=0.12.3", features = ["lua54", "vendored"] }
 aes = "=0.8.4"
 cipher = "=0.4.4"
 
+# Slice 10e (stage 10 CONTRACT, UDP unit): QUIC Initial decryption
+# (protocol.c:1067-1252) — HKDF-SHA256 (RFC 5869, manual primitive
+# over hmac/sha2 — the reference wraps an external crypto layer whose
+# semantics are the standard ones), AES-128-GCM (NIST SP 800-38D) and
+# the HP-mask AES-ECB block. DIRECT pins of nodes ALREADY in the graph
+# (aeris-vmess chain: hmac/sha2; aes-gcm + aead/ghash/universal-hash):
+# ZERO new graph nodes, new EDGES aeris-dpi -> hmac / sha2 / aes-gcm;
+# versions unchanged — see docs/DEPENDENCY-POLICY.md «Учёт новых рёбер
+# графа — aeris-dpi (DPI, этап 10, QUIC-ядро)».
+hmac = "=0.12.1"
+sha2 = "=0.10.9"
+aes-gcm = "=0.10.3"
+
 # Slice 10a (stage 10 CONTRACT): parameter/profile model + winws2
 # strategy grammar only. Capture (WinDivert FFI) and the Lua runtime
 # land in later slices (10d/10c) with their own dependency

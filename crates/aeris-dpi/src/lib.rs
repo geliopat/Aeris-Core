@@ -164,6 +164,15 @@
 //!   `aes` crate — node already in the graph, zero new nodes);
 //!   the UDP probe surface (QUIC/DNS/DTLS/WireGuard/...) is a
 //!   later unit;
+//! - [`quic`]: QUIC Initial decryption core — parity `protocol.c`
+//!   (10e-единица UDP, подъединица UDP-1(a)): QUIC varints,
+//!   draft-version tables, HKDF-SHA256 (RFC 5869, manual primitive
+//!   over `hmac`/`sha2`), initial-secret derivation with the
+//!   draft/GQUIC/v1/v2 salt tables, long-header/DCID extraction,
+//!   Initial decryption (AES-128-GCM + HP mask, parity
+//!   `QUICDecryptInitial`), Crypto defrag (parity `QUICDefragCrypto`);
+//!   dependencies: DIRECT pins of nodes ALREADY in the graph
+//!   (hmac/sha2/aes-gcm) — zero new graph nodes, new edges only;
 //! - [`ipcache`]: address-keyed cache — parity `ipcacheFind`/
 //!   `ipcacheTouch`/`ipcachePurgeRateLimited` (pools.c:973-1209):
 //!   find-or-touch with boot-second timestamps, rate-limited
@@ -343,6 +352,7 @@ pub mod packet_queue;
 pub mod pipeline;
 pub mod profile;
 pub mod protocol;
+pub mod quic;
 pub mod ranges;
 pub mod reasm;
 pub mod sources;

@@ -136,10 +136,13 @@ name = "aeris-dpi"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "aes-gcm",
  "cipher",
  "crc32fast",
  "flate2",
+ "hmac",
  "mlua",
+ "sha2",
  "thiserror",
 ]
 
