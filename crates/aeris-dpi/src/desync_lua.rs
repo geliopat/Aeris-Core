@@ -63,6 +63,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use mlua::{
     Error as LuaError, Function, Lua, MultiValue, Result as LuaResult, Table, UserData, Value,
@@ -86,7 +87,12 @@ use crate::dissect::{
 use crate::error::DpiError;
 use crate::l7::{L7PAYLOAD_NAMES, L7Payload};
 use crate::lua::{LuaCallParam, LuaDesyncCall};
-use crate::protocol::{posmarker_list_parse, posmarker_parse, resolve_multi_pos, resolve_pos};
+use crate::lua_runtime::Rng;
+use crate::packet_queue::{RawSink, rawsend_rep};
+use crate::protocol::{
+    is_tls_client_hello, is_tls_client_hello_partial, posmarker_list_parse, posmarker_parse,
+    resolve_multi_pos, resolve_pos, tls_find_ext_len, tls_find_ext_with_offset, tls_sni_location,
+};
 use crate::ranges::{PacketRange, PosMode};
 
 // ---------------------------------------------------------------------------
@@ -2268,6 +2274,557 @@ pub fn register_resolve_functions(lua: &Lua) -> LuaResult<()> {
     );
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 6г(ii-a): the send / info / tls host family (parity lua.c:2969-3484)
+// ---------------------------------------------------------------------------
+//
+// Design decisions: journal «6г(ii): ДИЗАЙН-РЕШЕНИЯ» пп.1-8 — the
+// sink holder injection (absent sink → the honest `false`), the
+// std::net route lookup for `get_source_ip` (no FFI), the shared
+// runtime RNG for `tls_mod`, the local xorshift badsum state for
+// `rawsend_dissect` (divergence 7 class).
+
+/// Parity `lua_rawsend_extract_options` (lua.c:2969-3001): the
+/// optional options table `{repeats, fwmark, ifout}`. Absent/nil →
+/// the defaults (1 / the fwmark base / NULL).
+struct RawSendOpts {
+    repeats: i32,
+    fwmark: u32,
+    /// Divergence (minor): the reference keeps a C string; Aeris owns
+    /// the lossy-UTF8 form (Windows interface names are ASCII — the
+    /// reference passes them through verbatim).
+    ifout: Option<Vec<u8>>,
+}
+
+fn extract_rawsend_opts(
+    args: &Variadic<Value>,
+    idx: usize,
+    fwmark_base: u32,
+) -> LuaResult<RawSendOpts> {
+    let table = match args.get(idx) {
+        None | Some(Value::Nil) => {
+            return Ok(RawSendOpts {
+                repeats: 1,
+                fwmark: fwmark_base,
+                ifout: None,
+            });
+        }
+        Some(Value::Table(t)) => t.clone(),
+        Some(other) => {
+            // parity :2979: luaL_checktype(LUA_TTABLE)
+            return Err(LuaError::RuntimeError(format!(
+                "table expected, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    // parity :2982-2986: (int)lua_tointeger; <0 → error; 0 → 1
+    let repeats = lua_tointeger_compat(&field(&table, "repeats")) as i32;
+    if repeats < 0 {
+        return Err(LuaError::RuntimeError(
+            "rawsend: negative repeats".to_string(),
+        ));
+    }
+    let repeats = if repeats == 0 { 1 } else { repeats };
+    // parity :2991: (uint32_t)lua_tolint | params.desync_fwmark
+    let fwmark = lua_tointeger_compat(&field(&table, "fwmark")) as u32 | fwmark_base;
+    // parity :2997: the string or NULL (anything else → NULL)
+    let ifout = match field(&table, "ifout") {
+        Value::String(s) => Some(s.as_bytes().to_vec()),
+        _ => None,
+    };
+    Ok(RawSendOpts {
+        repeats,
+        fwmark,
+        ifout,
+    })
+}
+
+/// Parity `extract_dst` (darkmagic.c:113-134): the destination
+/// address from the raw IP header (v4: bytes 16..20, v6: 24..40 —
+/// the same offsets as [`Dissect::dst_addr`]). The family gates
+/// guarantee the minimum lengths (20/40).
+fn extract_dst_view(data: &[u8]) -> Option<IpAddrView> {
+    if Dissect::check_ipv4(data) {
+        Some(IpAddrView::V4(data[16..20].try_into().unwrap()))
+    } else if Dissect::check_ipv6(data) {
+        Some(IpAddrView::V6(data[24..40].try_into().unwrap()))
+    } else {
+        None
+    }
+}
+
+/// Register the 6г(ii-a) send/info/tls family (replacing the four
+/// 10c stubs): `rawsend`/`rawsend_dissect` (the raw injection over
+/// the [`RawSink`] holder), `get_source_ip` (the route lookup) and
+/// `tls_mod` (the fake TLS mutation).
+///
+/// `pub(crate)`: the only caller is [`crate::lua_runtime`], and the
+/// `rng` parameter is the crate-private [`Rng`] (a `pub` signature
+/// would leak it — the `private_interfaces` lint).
+pub(crate) fn register_send_functions(
+    lua: &Lua,
+    sink: Rc<RefCell<Option<Box<dyn RawSink>>>>,
+    rng: Arc<Mutex<Rng>>,
+    fwmark_base: u32,
+) -> LuaResult<()> {
+    let globals = lua.globals();
+    let reg = |name: &str, f: Function| {
+        globals
+            .set(name, f)
+            .unwrap_or_else(|e| panic!("register lua function {name}: {e}"));
+    };
+    // divergence 7 class: the local xorshift badsum state for the
+    // rawsend_dissect reconstruct (the same pattern as
+    // register_packet_functions — the reference draws from the
+    // process-global random()).
+    let badsum_state = Rc::new(Cell::new(0x9E37_79B9_7F4A_7C15));
+
+    // -- rawsend (parity lua.c:3003-3029) --------------------------------
+    {
+        let sink = sink.clone();
+        reg(
+            "rawsend",
+            lua.create_function(move |_lua, args: Variadic<Value>| {
+                crate::lua_runtime::check_argc_range("rawsend", args.len(), 1, 2)?;
+                let data = require_string_arg(&args, 0)?;
+                let opts = extract_rawsend_opts(&args, 1, fwmark_base)?;
+                // parity :3021-3022: the dst extraction BEFORE the send
+                let dst = extract_dst_view(&data)
+                    .ok_or_else(|| LuaError::RuntimeError("bad ip4/ip6 header".to_string()))?;
+                // design decision 1: absent sink → the honest false
+                let ifout = opts
+                    .ifout
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned());
+                let ok = match sink.borrow_mut().as_mut() {
+                    Some(sink) => rawsend_rep(
+                        sink.as_mut(),
+                        dst,
+                        opts.fwmark,
+                        ifout.as_deref(),
+                        &data,
+                        opts.repeats,
+                    ),
+                    None => false,
+                };
+                Ok(Value::Boolean(ok))
+            })?,
+        );
+    }
+
+    // -- rawsend_dissect (parity lua.c:3031-3062) ------------------------
+    {
+        let sink = sink.clone();
+        let badsum_state = badsum_state.clone();
+        reg(
+            "rawsend_dissect",
+            lua.create_function(move |_lua, args: Variadic<Value>| {
+                crate::lua_runtime::check_argc_range("rawsend_dissect", args.len(), 1, 3)?;
+                let table = require_table_arg(&args, 0)?;
+                let opts = extract_rawsend_opts(&args, 1, fwmark_base)?;
+                let ropts = extract_reconstruct_opts(args.get(2))?;
+                // divergence 9: the heap buffer (the reference uses a
+                // 64 KiB stack one — RECONSTRUCT_MAX_SIZE)
+                let mut buf = vec![0u8; 65536];
+                let state = badsum_state.clone();
+                let mut next_r = move || -> u16 {
+                    let mut st = state.get();
+                    let v = badsum_rand(&mut st);
+                    state.set(st);
+                    v
+                };
+                // parity :3051-3053
+                let len = match reconstruct_dissect_into(
+                    &table,
+                    &mut buf,
+                    ropts.keepsum,
+                    ropts.badsum,
+                    ropts.ip6_last_proto,
+                    ropts.ip6_preserve_next,
+                    &mut next_r,
+                ) {
+                    Some(len) => len,
+                    None => return Err(LuaError::RuntimeError("invalid dissect data".to_string())),
+                };
+                // parity :3055-3056
+                let dst = extract_dst_view(&buf[..len])
+                    .ok_or_else(|| LuaError::RuntimeError("bad ip4/ip6 header".to_string()))?;
+                let ifout = opts
+                    .ifout
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned());
+                let ok = match sink.borrow_mut().as_mut() {
+                    Some(sink) => rawsend_rep(
+                        sink.as_mut(),
+                        dst,
+                        opts.fwmark,
+                        ifout.as_deref(),
+                        &buf[..len],
+                        opts.repeats,
+                    ),
+                    None => false,
+                };
+                Ok(Value::Boolean(ok))
+            })?,
+        );
+    }
+
+    // -- get_source_ip (parity lua.c:3127-3161 + darkmagic.c:668-722) ----
+    reg(
+        "get_source_ip",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("get_source_ip", args.len(), 1)?;
+            let data = require_string_arg(&args, 0)?;
+            // parity :3142-3157: exactly 4 / 16 bytes
+            let target: std::net::IpAddr = match data.len() {
+                4 => {
+                    let a: [u8; 4] = data[..4].try_into().unwrap();
+                    std::net::IpAddr::V4(a.into())
+                }
+                16 => {
+                    let a: [u8; 16] = data[..16].try_into().unwrap();
+                    std::net::IpAddr::V6(a.into())
+                }
+                n => return Err(LuaError::RuntimeError(format!("invalid IP length {n}"))),
+            };
+            // design decision 4: std::net is exactly the reference
+            // socket/connect/getsockname sequence — connect triggers
+            // the kernel route lookup, local_addr reads the source.
+            // Divergence: the reference never binds explicitly (the
+            // implicit bind happens at connect); Aeris binds
+            // family-matched UNSPECIFIED:0 — observationally the
+            // same.
+            let sock = match target {
+                std::net::IpAddr::V4(_) => std::net::UdpSocket::bind("0.0.0.0:0"),
+                std::net::IpAddr::V6(_) => std::net::UdpSocket::bind("[::]:0"),
+            };
+            let Ok(sock) = sock else {
+                return Ok(Value::Nil); // parity: socket() < 0 → false
+            };
+            // parity: the target port 0xFFFF is irrelevant for the
+            // route lookup — kept for literal parity
+            if sock
+                .connect(std::net::SocketAddr::new(target, 0xFFFF))
+                .is_err()
+            {
+                return Ok(Value::Nil); // parity: connect failure → false
+            }
+            match sock.local_addr() {
+                Ok(local) => {
+                    let bytes: Vec<u8> = match local.ip() {
+                        std::net::IpAddr::V4(a) => a.octets().to_vec(),
+                        std::net::IpAddr::V6(a) => a.octets().to_vec(),
+                    };
+                    Ok(Value::String(lua.create_string(&bytes)?))
+                }
+                Err(_) => Ok(Value::Nil), // parity: getsockname failure
+            }
+        })?,
+    );
+
+    // -- tls_mod (parity lua.c:3441-3484) --------------------------------
+    {
+        let rng = rng.clone();
+        reg(
+            "tls_mod",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                crate::lua_runtime::check_argc_range("tls_mod", args.len(), 2, 3)?;
+                let fake_tls = require_string_arg(&args, 0)?;
+                let modlist = require_string_arg(&args, 1)?;
+                // parity :3454-3457: the optional payload (nil → absent)
+                let payload: Option<Vec<u8>> =
+                    if args.len() >= 3 && !matches!(args.get(2), Some(Value::Nil)) {
+                        Some(require_string_arg(&args, 2)?)
+                    } else {
+                        None
+                    };
+                // parity :3460-3461
+                let m = tls_mod_parse_list(&modlist).ok_or_else(|| {
+                    LuaError::RuntimeError(format!(
+                        "invalid tls mod list : '{}'",
+                        String::from_utf8_lossy(&modlist)
+                    ))
+                })?;
+                // parity :3463/:3477-3481: no flags → the input unchanged
+                if m.flags == 0 {
+                    return Ok(Value::String(lua.create_string(&fake_tls)?));
+                }
+                // design decision 6: the shared runtime RNG (the
+                // reference fills from the process-global random()).
+                // Poison cannot occur (single-threaded runtime); the
+                // guard recovers anyway.
+                let mut rng = rng.lock().unwrap_or_else(|e| e.into_inner());
+                // the parity buffer (lua.c:3465-3469): maxlen =
+                // len + sizeof(mod.sni) + 4
+                let mut buf = fake_tls.clone();
+                let maxlen = fake_tls.len() + 256 + 4;
+                match tls_mod_apply(&m, payload.as_deref(), &mut buf, maxlen, &mut rng) {
+                    Some(new_size) => Ok(Value::String(lua.create_string(&buf[..new_size])?)),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        );
+    }
+
+    Ok(())
+}
+
+/// Parity `fake_tls_mod` flags (protocol.h:140-144).
+const FAKE_TLS_MOD_RND: u32 = 0x01;
+const FAKE_TLS_MOD_RND_SNI: u32 = 0x02;
+const FAKE_TLS_MOD_SNI: u32 = 0x04;
+const FAKE_TLS_MOD_DUP_SID: u32 = 0x08;
+const FAKE_TLS_MOD_PADENCAP: u32 = 0x10;
+
+/// Parity `tld` (params.c:90): the rndsni TLD pool.
+const TLS_MOD_TLD: [&[u8]; 6] = [b"com", b"org", b"net", b"edu", b"gov", b"biz"];
+
+/// Parity `struct fake_tls_mod` (protocol.h:135-139): the flag set +
+/// the SNI bytes. Divergence (minor): the reference keeps `char
+/// sni[256]` (a C string — NUL terminates); mlua strings are byte
+/// strings, so an embedded NUL does not truncate a token. No
+/// reference test covers that case.
+struct FakeTlsMod {
+    flags: u32,
+    sni: Vec<u8>,
+}
+
+/// Parity `TLSMod_parse_list` (protocol.c:745-788): the comma-
+/// separated option list; `None` = the parse failure (the caller
+/// raises «invalid tls mod list : '%s'»).
+fn tls_mod_parse_list(modlist: &[u8]) -> Option<FakeTlsMod> {
+    let mut m = FakeTlsMod {
+        flags: 0,
+        sni: Vec::new(),
+    };
+    let mut p = 0usize;
+    while p < modlist.len() {
+        // parity :755-757: the token up to ',' or the end
+        let e = modlist[p..]
+            .iter()
+            .position(|&c| c == b',')
+            .map_or(modlist.len(), |i| p + i);
+        // parity :759: the opt[140] truncation
+        let mut token = &modlist[p..e];
+        if token.len() >= 140 {
+            token = &token[..139];
+        }
+        // parity :763-764: the '=' split (name / value)
+        let (name, val) = match token.iter().position(|&c| c == b'=') {
+            Some(i) => (&token[..i], Some(&token[i + 1..])),
+            None => (token, None),
+        };
+        match name {
+            b"rnd" => m.flags |= FAKE_TLS_MOD_RND,
+            b"rndsni" => m.flags |= FAKE_TLS_MOD_RND_SNI,
+            b"dupsid" => m.flags |= FAKE_TLS_MOD_DUP_SID,
+            b"padencap" => m.flags |= FAKE_TLS_MOD_PADENCAP,
+            b"sni" => {
+                m.flags |= FAKE_TLS_MOD_SNI;
+                // parity :777: the missing/empty value → false
+                let v = val.filter(|v| !v.is_empty())?;
+                // parity :778-779: strncpy sni[256] - 1
+                m.sni = v[..v.len().min(255)].to_vec();
+            }
+            b"none" => {}
+            _ => return None, // parity :781-782
+        }
+        // parity :784: p = e + !!*e (skip the comma)
+        p = e + usize::from(e < modlist.len());
+    }
+    Some(m)
+}
+
+/// The wrapping u16 add at an offset (parity `(uint16_t)(pntoh16 +
+/// delta)` — protocol.c:843-848/947-948: the C int arithmetic
+/// truncated to u16 == mod 2^16).
+fn add_u16(buf: &mut [u8], off: usize, delta: isize) {
+    let v = be16(buf, off);
+    buf[off..off + 2].copy_from_slice(&v.wrapping_add(delta as u16).to_be_bytes());
+}
+
+/// The wrapping 24-bit add at an offset (parity phton24 over
+/// `(uint32_t)(pntoh24 + delta)` — protocol.c:844/949: the low 3
+/// bytes == mod 2^24).
+fn add_u24(buf: &mut [u8], off: usize, delta: isize) {
+    let v = ((buf[off] as u32) << 16) | ((buf[off + 1] as u32) << 8) | buf[off + 2] as u32;
+    let v = v.wrapping_add(delta as u32);
+    buf[off..off + 3].copy_from_slice(&v.to_be_bytes()[1..]);
+}
+
+/// The 24-bit big-endian read at an offset (parity `pntoh24`).
+fn be24(data: &[u8], off: usize) -> u32 {
+    ((data[off] as u32) << 16) | ((data[off + 1] as u32) << 8) | data[off + 2] as u32
+}
+
+/// Parity `TLSMod` (protocol.c:793-972): apply the flag set to the
+/// fake TLS record IN PLACE (the caller pre-copied it — parity the
+/// userdata buffer, lua.c:3467-3469). `Some(new_size)` = applied
+/// (the caller pushes the bytes), `None` = the FATAL failure (the
+/// caller pushes nil). The non-fatal payload branches (dupsid
+/// mismatches, padencap length overflow) skip silently — parity the
+/// DLOG warnings.
+fn tls_mod_apply(
+    m: &FakeTlsMod,
+    payload: Option<&[u8]>,
+    buf: &mut Vec<u8>,
+    maxlen: usize,
+    rng: &mut Rng,
+) -> Option<usize> {
+    // `buf` stays exactly the logical length throughout: every parse
+    // gate below (`is_tls_client_hello`, `tls_find_ext_*`) reads
+    // `buf.len()` as the record size (parity the reference passing
+    // `*fake_tls_size`, not the buffer capacity). The SNI rebuild and
+    // the padding-ext append resize it to the new logical length.
+    let mut size = buf.len();
+    // parity :798: the structural gate (CH + >= 44 + the sid fits)
+    if !is_tls_client_hello(buf, false) || size < 44 || size < 44 + buf[43] as usize {
+        return None;
+    }
+    // parity :803-811: the extensions-length offset for the
+    // SNI/padencap flags
+    let mut extlen_offset = 0usize;
+    if m.flags & (FAKE_TLS_MOD_RND_SNI | FAKE_TLS_MOD_SNI | FAKE_TLS_MOD_PADENCAP) != 0 {
+        extlen_offset = tls_find_ext_len(buf)?;
+    }
+    // parity :812-893: the SNI family
+    if m.flags & (FAKE_TLS_MOD_RND_SNI | FAKE_TLS_MOD_SNI) != 0 {
+        // parity :814/:820: the SNI ext + the host gates
+        let (ext_off, host_off, slen0) = tls_sni_location(buf)?;
+        let mut slen = slen0 as usize;
+        if m.flags & FAKE_TLS_MOD_SNI != 0 {
+            // parity :826-855: the SNI replacement
+            let slen_new = m.sni.len();
+            let delta = slen_new as isize - slen as isize;
+            if delta != 0 {
+                // parity :836-841: the buffer space gate
+                if size as isize + delta > maxlen as isize {
+                    return None;
+                }
+                // parity :842: the memmove of the tail — the rebuild
+                // form (every length field lives BEFORE host_off, so
+                // the shifts below cannot be clobbered)
+                let mut rebuilt = Vec::with_capacity(size + usize::try_from(delta).unwrap_or(0));
+                rebuilt.extend_from_slice(&buf[..host_off]);
+                rebuilt.extend_from_slice(&m.sni);
+                rebuilt.extend_from_slice(&buf[host_off + slen..size]);
+                *buf = rebuilt;
+                // parity :843-848: the length recalculation
+                add_u16(buf, 3, delta); // the record length
+                add_u24(buf, 6, delta); // the handshake length
+                add_u16(buf, extlen_offset, delta);
+                add_u16(buf, ext_off - 2, delta); // the ext length
+                add_u16(buf, ext_off, delta); // the list length
+                add_u16(buf, host_off - 2, delta); // the name length
+                // parity :849: `*fake_tls_size += slen_delta` — the
+                // signed delta (C size_t wrap == the gated non-negative
+                // result; the :836 gate proved size+delta <= maxlen and
+                // size+delta >= host_off >= 0)
+                size = (size as isize + delta) as usize;
+            }
+            // parity :854: the name bytes
+            buf[host_off..host_off + slen_new].copy_from_slice(&m.sni);
+            slen = slen_new;
+        }
+        if m.flags & FAKE_TLS_MOD_RND_SNI != 0 {
+            // parity :856-892
+            if slen == 0 {
+                return None; // :858-861: the zero-sized SNI
+            }
+            // :872: fill_random_az(sni, 1)
+            buf[host_off..host_off + 1].copy_from_slice(&rng.fill_az(1));
+            if slen >= 7 {
+                // :873-878: the xxx.tld randomization (the domain
+                // name must keep >= 3 chars)
+                let mid = rng.fill_az09(slen - 5);
+                buf[host_off + 1..host_off + slen - 4].copy_from_slice(&mid);
+                buf[host_off + slen - 4] = b'.';
+                let tld = TLS_MOD_TLD[(rng.next_u64() % 6) as usize];
+                buf[host_off + slen - 3..host_off + slen].copy_from_slice(tld);
+            } else {
+                // :880
+                let mid = rng.fill_az09(slen - 1);
+                buf[host_off + 1..host_off + slen].copy_from_slice(&mid);
+            }
+        }
+    }
+    // parity :894-899: the random fields (the sid length byte at 43
+    // is NOT touched; the :798 gate guarantees 44+sid <= size)
+    if m.flags & FAKE_TLS_MOD_RND != 0 {
+        buf[11..43].copy_from_slice(&rng.fill_bytes(32));
+        let sid_len = buf[43] as usize;
+        buf[44..44 + sid_len].copy_from_slice(&rng.fill_bytes(sid_len));
+    }
+    // parity :900-969: the payload-dependent options (dupsid /
+    // padencap) — the payload absence skips BOTH (the reference
+    // `if (payload)` gate wraps them)
+    if let Some(payload) = payload {
+        let payload_len = payload.len();
+        if m.flags & FAKE_TLS_MOD_DUP_SID != 0 {
+            // parity :904-921: the non-fatal chain — every mismatch
+            // skips the copy silently
+            if is_tls_client_hello_partial(payload) {
+                let sid_len = buf[43] as usize;
+                if payload_len >= 44
+                    && sid_len == payload[43] as usize
+                    && payload_len >= 44 + sid_len
+                {
+                    buf[44..44 + sid_len].copy_from_slice(&payload[44..44 + sid_len]);
+                }
+            }
+        }
+        if m.flags & FAKE_TLS_MOD_PADENCAP != 0 {
+            // parity :923-968
+            let padlen_offset = match tls_find_ext_with_offset(buf, 21, false) {
+                // parity :925-934: present — it MUST sit at the end
+                // (fatal otherwise)
+                Some((off21, ext21)) => {
+                    if off21 + ext21.len() != size {
+                        return None;
+                    }
+                    off21 - 2
+                }
+                // parity :935-951: absent — append (4 bytes: type 21
+                // + zero length) and recalc the length chain
+                None => {
+                    if size + 4 > maxlen {
+                        return None;
+                    }
+                    // grow the logical buffer by 4 (parity: the
+                    // reference writes inside the pre-allocated
+                    // userdata; `buf` tracks the logical length)
+                    buf.resize(size + 4, 0);
+                    buf[size..size + 2].copy_from_slice(&21u16.to_be_bytes());
+                    size += 2;
+                    let pad_off = size;
+                    buf[size..size + 2].copy_from_slice(&0u16.to_be_bytes());
+                    size += 2;
+                    add_u16(buf, extlen_offset, 4);
+                    add_u16(buf, 3, 4);
+                    add_u24(buf, 6, 4);
+                    pad_off
+                }
+            };
+            // parity :952-967: the length increase by payload_len —
+            // the overflow check is non-fatal (skip the writes)
+            let sz_rec = be16(buf, 3) as usize + payload_len;
+            let sz_hs = be24(buf, 6) as usize + payload_len;
+            let sz_ext = be16(buf, extlen_offset) as usize + payload_len;
+            let sz_pad = be16(buf, padlen_offset) as usize + payload_len;
+            if sz_rec <= 0xFFFF && sz_hs <= 0xFFFFFF && sz_ext <= 0xFFFF && sz_pad <= 0xFFFF {
+                buf[3..5].copy_from_slice(&(sz_rec as u16).to_be_bytes());
+                buf[6..9].copy_from_slice(&(sz_hs as u32).to_be_bytes()[1..]);
+                buf[extlen_offset..extlen_offset + 2]
+                    .copy_from_slice(&(sz_ext as u16).to_be_bytes());
+                buf[padlen_offset..padlen_offset + 2]
+                    .copy_from_slice(&(sz_pad as u16).to_be_bytes());
+            }
+        }
+    }
+    Some(size)
 }
 
 // ---------------------------------------------------------------------------
@@ -4680,5 +5237,334 @@ mod tests {
             .eval::<Value>()
             .unwrap_err();
         assert!(e.to_string().contains("raw_packet expect exactly 1"));
+    }
+
+    // -- 6г(ii-a): send / info / tls host family ------------------------
+
+    /// One recorded injection: (dst, fwmark, ifout, data).
+    type SendRecord = (IpAddrView, u32, Option<String>, Vec<u8>);
+
+    /// The sink holder handle — matches the `register_send_functions`
+    /// parameter (a type alias keeps the clippy `type_complexity`
+    /// score sane for the test helpers).
+    type SinkHolder = Rc<RefCell<Option<Box<dyn RawSink>>>>;
+
+    /// Shared record of every injection a [`TestSink`] delivers — the
+    /// test keeps a clone so it can inspect the sends after the call.
+    #[derive(Clone, Default)]
+    struct SentLog(Rc<RefCell<Vec<SendRecord>>>);
+
+    /// Mock [`RawSink`]: records each send; optionally fails on the
+    /// N-th (1-based) call (the `rawsend_rep` short-circuit parity).
+    struct TestSink {
+        log: SentLog,
+        fail_at_nth: Option<usize>,
+    }
+
+    impl RawSink for TestSink {
+        fn rawsend(
+            &mut self,
+            dst: IpAddrView,
+            fwmark: u32,
+            ifout: Option<&str>,
+            data: &[u8],
+        ) -> bool {
+            self.log
+                .0
+                .borrow_mut()
+                .push((dst, fwmark, ifout.map(str::to_owned), data.to_vec()));
+            !matches!(self.fail_at_nth, Some(n) if self.log.0.borrow().len() == n)
+        }
+    }
+
+    /// A Lua state with ONLY the send family registered (no sink
+    /// injected) + the sink holder handle for the test to fill.
+    fn send_fixture() -> (Lua, SinkHolder) {
+        let lua = Lua::new();
+        let sink: SinkHolder = Rc::new(RefCell::new(None));
+        let rng = Arc::new(Mutex::new(Rng::new()));
+        register_send_functions(&lua, sink.clone(), rng, 0).expect("register send");
+        (lua, sink)
+    }
+
+    /// Reads a `tls_mod` result as raw bytes: `Some` = the string,
+    /// `None` = nil (the fatal-failure push).
+    fn eval_tls(lua: &Lua, script: &str) -> Option<Vec<u8>> {
+        match lua.load(script).eval::<Value>().unwrap() {
+            Value::String(s) => Some(s.as_bytes().to_vec()),
+            Value::Nil => None,
+            other => panic!("expected string or nil, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rawsend_host_no_sink_returns_false() {
+        // design decision 1: absent sink → the honest false
+        let (lua, _sink) = send_fixture();
+        set_bin(&lua, "pkt", &tcp_pkt(1000, b"hello"));
+        let v: bool = lua.load("return rawsend(pkt)").eval().unwrap();
+        assert!(!v);
+    }
+
+    #[test]
+    fn rawsend_host_delivers_and_options() {
+        let (lua, sink) = send_fixture();
+        let log = SentLog::default();
+        *sink.borrow_mut() = Some(Box::new(TestSink {
+            log: log.clone(),
+            fail_at_nth: None,
+        }));
+        let pkt = tcp_pkt(1000, b"hello");
+        set_bin(&lua, "pkt", &pkt);
+        // default opts: repeats=1, fwmark=0|0, ifout=None
+        let v: bool = lua.load("return rawsend(pkt)").eval().unwrap();
+        assert!(v);
+        {
+            let sent = log.0.borrow();
+            assert_eq!(sent.len(), 1);
+            // parity extract_dst: the dst from the packet header (10.0.0.2)
+            assert_eq!(sent[0].0, IpAddrView::V4([10, 0, 0, 2]));
+            assert_eq!(sent[0].1, 0);
+            assert_eq!(sent[0].3, pkt);
+        }
+        // repeats=3 → three copies (short-circuit loop)
+        let v: bool = lua.load("return rawsend(pkt, {repeats=3})").eval().unwrap();
+        assert!(v);
+        assert_eq!(log.0.borrow().len(), 4);
+        // fwmark OR-ed with the base + ifout passthrough
+        let v: bool = lua
+            .load("return rawsend(pkt, {fwmark=0xFF, ifout='eth0'})")
+            .eval()
+            .unwrap();
+        assert!(v);
+        {
+            let sent = log.0.borrow();
+            assert_eq!(sent[4].1, 0xFF);
+            assert_eq!(sent[4].2.as_deref(), Some("eth0"));
+        }
+    }
+
+    #[test]
+    fn rawsend_host_short_circuit() {
+        // parity rawsend_rep: the first failure stops the burst
+        let (lua, sink) = send_fixture();
+        let log = SentLog::default();
+        *sink.borrow_mut() = Some(Box::new(TestSink {
+            log: log.clone(),
+            fail_at_nth: Some(2),
+        }));
+        set_bin(&lua, "pkt", &tcp_pkt(1000, b"hello"));
+        let v: bool = lua.load("return rawsend(pkt, {repeats=5})").eval().unwrap();
+        assert!(!v);
+        // only 2 of the 5 copies were attempted
+        assert_eq!(log.0.borrow().len(), 2);
+    }
+
+    #[test]
+    fn rawsend_host_errors() {
+        let (lua, _sink) = send_fixture();
+        set_bin(&lua, "pkt", &tcp_pkt(1000, b"hello"));
+        // negative repeats
+        let e = lua
+            .load("return rawsend(pkt, {repeats=-1})")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("rawsend: negative repeats"));
+        // bad ip header (too short for v4/v6)
+        set_bin(&lua, "bad", &[0u8; 4]);
+        let e = lua.load("return rawsend(bad)").eval::<Value>().unwrap_err();
+        assert!(e.to_string().contains("bad ip4/ip6 header"));
+        // argc range
+        let e = lua.load("return rawsend()").eval::<Value>().unwrap_err();
+        assert!(e.to_string().contains("rawsend expect from 1 to 2"));
+        // opts must be a table
+        let e = lua
+            .load("return rawsend(pkt, 42)")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("table expected, got integer"));
+    }
+
+    #[test]
+    fn rawsend_dissect_host_roundtrip_and_error() {
+        // a fixture with the packet functions registered (for dissect)
+        let lua = Lua::new();
+        register_packet_functions(&lua).expect("packet");
+        let sink = Rc::new(RefCell::new(None));
+        let log = SentLog::default();
+        let rng = Arc::new(Mutex::new(Rng::new()));
+        register_send_functions(&lua, sink.clone(), rng, 0).expect("send");
+        *sink.borrow_mut() = Some(Box::new(TestSink {
+            log: log.clone(),
+            fail_at_nth: None,
+        }));
+        set_bin(&lua, "pkt", &tcp_pkt(1000, b"hello"));
+        // round-trip: dissect → rawsend_dissect delivers the rebuilt packet
+        let v: bool = lua
+            .load("return rawsend_dissect(dissect(pkt))")
+            .eval()
+            .unwrap();
+        assert!(v);
+        assert_eq!(log.0.borrow().len(), 1);
+        // invalid dissect data (empty table → no ip/ip6)
+        let e = lua
+            .load("return rawsend_dissect({})")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid dissect data"));
+    }
+
+    #[test]
+    fn get_source_ip_host() {
+        let (lua, _sink) = send_fixture();
+        // invalid length
+        let e = lua
+            .load("return get_source_ip('abc')")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid IP length 3"));
+        // non-string
+        let e = lua
+            .load("return get_source_ip(42)")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("string expected, got integer"));
+        // argc
+        let e = lua
+            .load("return get_source_ip()")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("get_source_ip expect exactly 1"));
+        // valid 4-byte loopback target: the route lookup resolves (or
+        // honestly nil if the environment has no loopback route — the
+        // deterministic coverage is the error paths above)
+        set_bin(&lua, "t4", &[127, 0, 0, 1]);
+        let v: Value = lua.load("return get_source_ip(t4)").eval().unwrap();
+        match &v {
+            Value::String(s) => assert_eq!(s.as_bytes().len(), 4),
+            Value::Nil => {}
+            other => panic!("expected string or nil, got {other:?}"),
+        }
+        // valid 16-byte target
+        set_bin(&lua, "t16", &[0u8; 16]);
+        let v: Value = lua.load("return get_source_ip(t16)").eval().unwrap();
+        match &v {
+            Value::String(s) => assert_eq!(s.as_bytes().len(), 16),
+            Value::Nil => {}
+            other => panic!("expected string or nil, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tls_mod_host_noop_and_errors() {
+        let (lua, _sink) = send_fixture();
+        let fake = crate::blobs::default_tls_clienthello();
+        set_bin(&lua, "tls", &fake);
+        // "none" / "" → no flags → the input unchanged
+        assert_eq!(
+            eval_tls(&lua, "return tls_mod(tls, 'none')"),
+            Some(fake.clone())
+        );
+        assert_eq!(
+            eval_tls(&lua, "return tls_mod(tls, '')"),
+            Some(fake.clone())
+        );
+        // invalid option → the parse error
+        let e = lua
+            .load("return tls_mod(tls, 'bogus')")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid tls mod list : 'bogus'"));
+        // sni with an empty value → the parse error
+        let e = lua
+            .load("return tls_mod(tls, 'sni=')")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid tls mod list"));
+        // malformed fake TLS + a mod → the structural gate → nil
+        set_bin(&lua, "badtls", b"not a tls record");
+        assert!(eval_tls(&lua, "return tls_mod(badtls, 'rnd')").is_none());
+        // argc range
+        let e = lua.load("return tls_mod(tls)").eval::<Value>().unwrap_err();
+        assert!(e.to_string().contains("tls_mod expect from 2 to 3"));
+    }
+
+    #[test]
+    fn tls_mod_host_sni_replacement() {
+        let (lua, _sink) = send_fixture();
+        let fake = crate::blobs::default_tls_clienthello();
+        set_bin(&lua, "tls", &fake);
+        // replace the 17-byte SNI with a 16-byte one → the lengths
+        // recalc, the structure stays valid
+        let out = eval_tls(&lua, "return tls_mod(tls, 'sni=new.host.example')").unwrap();
+        assert!(crate::protocol::is_tls_client_hello(&out, false));
+        assert_eq!(
+            crate::protocol::tls_hello_extract_host(&out, false),
+            Some(b"new.host.example".to_vec())
+        );
+        // a longer SNI (delta > 0) also stays valid
+        let out = eval_tls(
+            &lua,
+            "return tls_mod(tls, 'sni=a.much.longer.hostname.example')",
+        )
+        .unwrap();
+        assert!(crate::protocol::is_tls_client_hello(&out, false));
+        assert_eq!(
+            crate::protocol::tls_hello_extract_host(&out, false),
+            Some(b"a.much.longer.hostname.example".to_vec())
+        );
+    }
+
+    #[test]
+    fn tls_mod_host_rnd_and_rndsni() {
+        let (lua, _sink) = send_fixture();
+        let fake = crate::blobs::default_tls_clienthello();
+        set_bin(&lua, "tls", &fake);
+        // rnd: the random field changes, the structure + SNI stay
+        let out = eval_tls(&lua, "return tls_mod(tls, 'rnd')").unwrap();
+        assert!(crate::protocol::is_tls_client_hello(&out, false));
+        assert_eq!(
+            crate::protocol::tls_hello_extract_host(&out, false),
+            Some(b"www.microsoft.com".to_vec())
+        );
+        // rndsni: the SNI becomes random [0-9a-z] with a '.' + TLD,
+        // the same length (no recalc), the structure stays valid
+        let out = eval_tls(&lua, "return tls_mod(tls, 'rndsni')").unwrap();
+        assert!(crate::protocol::is_tls_client_hello(&out, false));
+        let host = crate::protocol::tls_hello_extract_host(&out, false).unwrap();
+        assert_eq!(host.len(), 17); // www.microsoft.com length
+        assert_eq!(host[13], b'.'); // the fixed dot position (slen-4)
+        let tld = &host[14..17];
+        let tlds: [&[u8]; 6] = [b"com", b"org", b"net", b"edu", b"gov", b"biz"];
+        assert!(
+            tlds.contains(&tld),
+            "unexpected tld {:?}",
+            std::str::from_utf8(tld)
+        );
+    }
+
+    #[test]
+    fn tls_mod_apply_dupsid_and_padencap() {
+        // direct unit coverage of the payload branches (the Lua path
+        // needs a crafted payload; the apply function is the parity core)
+        let fake = crate::blobs::default_tls_clienthello();
+        let maxlen = fake.len() + 256 + 4;
+        let mut rng = Rng::new();
+        // dupsid with NO payload → the `if (payload)` gate skips it →
+        // the buffer unchanged
+        let m = tls_mod_parse_list(b"dupsid").unwrap();
+        let mut buf = fake.clone();
+        let out = tls_mod_apply(&m, None, &mut buf, maxlen, &mut rng).unwrap();
+        assert_eq!(out, fake.len());
+        assert_eq!(buf[..out], fake[..]);
+        // padencap with a payload → the absent ext 21 is appended (4
+        // bytes) and the length chain recalcs
+        let m = tls_mod_parse_list(b"padencap").unwrap();
+        let mut buf = fake.clone();
+        let payload = vec![0xAA; 10];
+        let out = tls_mod_apply(&m, Some(&payload), &mut buf, maxlen, &mut rng).unwrap();
+        assert_eq!(out, fake.len() + 4);
+        // the trailing ext is type 21 (server → padding)
+        assert_eq!(&buf[out - 4..out - 2], &21u16.to_be_bytes());
     }
 }

@@ -279,7 +279,10 @@ fn default_quic_pad() -> Vec<u8> {
 /// from the upstream byte array). The ClientHello fields follow
 /// RFC 8446 §4: legacy_version, random, empty session_id, two cipher
 /// suites, null compression, one extension (server_name).
-fn default_tls_clienthello() -> Vec<u8> {
+///
+/// `pub(crate)` (6г(ii-a)): the `tls_mod` tests reuse this exact
+/// fixture as the fake TLS base.
+pub(crate) fn default_tls_clienthello() -> Vec<u8> {
     // synthetic ClientHello body (without the record/handshake headers)
     let mut body: Vec<u8> = Vec::new();
     // legacy_version: TLS 1.2 (the record wrapper below says 1.0 like

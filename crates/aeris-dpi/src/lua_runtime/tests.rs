@@ -2170,11 +2170,14 @@ fn stub_registry_surface() {
     // the registry count is pinned (journal «10c — ПЛАН» п.8;
     // 10e-единца 6б: the five packet-control names left the list;
     // 10e-единца 6в: the sixteen packet-conversion names left it too;
-    // 10e-единца 6г(i): the three position-marker names left it too)
-    assert_eq!(STUB_FUNCTIONS.len(), 16);
-    // the 6б/6в/6г(i) families are registered as REAL functions:
-    // calling them outside a run raises their own errors, NOT the
-    // stub error
+    // 10e-единца 6г(i): the three position-marker names left it too;
+    // 10e-единца 6г(ii-a): the four send/info/tls names left it —
+    // `conntrack_feed` follows with 6г(ii-b), `get_ifaddrs` is
+    // deferred to 10g)
+    assert_eq!(STUB_FUNCTIONS.len(), 12);
+    // the 6б/6в/6г(i)/6г(ii-a) families are registered as REAL
+    // functions: calling them outside a run raises their own errors,
+    // NOT the stub error
     for name in [
         "instance_cutoff",
         "lua_cutoff",
@@ -2200,6 +2203,10 @@ fn stub_registry_surface() {
         "resolve_pos",
         "resolve_multi_pos",
         "resolve_range",
+        "rawsend",
+        "rawsend_dissect",
+        "get_source_ip",
+        "tls_mod",
     ] {
         assert!(
             matches!(global(&rt, name), Value::Function(_)),

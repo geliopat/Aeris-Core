@@ -655,6 +655,18 @@ fn tls_advance_to_host_in_sni(ext: &[u8]) -> Option<(&[u8], u16)> {
     Some((&ext[5..], slen))
 }
 
+/// 6г(ii-a): SNI-позиция для `tls_mod` — `(ext_value_offset,
+/// host_offset, slen)`. Композиция паритетных гейтов `TLSFindExt`
+/// (protocol.c:648-659, `partial_ok=false` как в TLSMod :814) +
+/// `TLSAdvanceToHostInSNI` (:660-671): имя хоста всегда смещено на
+/// `ext+5` (parity :669-670), поэтому смещение хоста —
+/// `ext_offset+5` без показательной арифметики по срезам.
+pub(crate) fn tls_sni_location(data: &[u8]) -> Option<(usize, usize, u16)> {
+    let (ext_off, ext) = tls_find_ext_with_offset(data, 0, false)?;
+    let (_, slen) = tls_advance_to_host_in_sni(ext)?;
+    Some((ext_off, ext_off + 5, slen))
+}
+
 /// Parity `TLSExtractHostFromExt` (protocol.c:672-687): имя хоста из
 /// SNI-расширения (приведённое к нижнему регистру).
 ///
@@ -983,7 +995,9 @@ pub fn http_pos(marker: TMarker, pos: i16, data: &[u8], sz: usize) -> Option<usi
 /// Offset-aware parity `TLSFindExt` (protocol.c:648-659): `(offset in
 /// `data`, ext slice)` — the posmarker surface needs the position,
 /// which the slice-returning [`tls_find_ext`] cannot provide.
-fn tls_find_ext_with_offset(
+/// `pub(crate)`: the 6г(ii-a) `tls_mod` padencap branch needs the
+/// padding-extension position too (protocol.c:925-933).
+pub(crate) fn tls_find_ext_with_offset(
     data: &[u8],
     ext_type: u16,
     partial_ok: bool,

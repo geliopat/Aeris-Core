@@ -153,6 +153,28 @@ pub fn rawsend_rp<S: RawSink + ?Sized>(sink: &mut S, rp: &RawPacket) -> bool {
     sink.rawsend(rp.dst, rp.fwmark, rp.ifout.as_deref(), &rp.packet)
 }
 
+/// Parity `rawsend_rep` (darkmagic.c:2066-2072): send `repeats`
+/// copies, SHORT-CIRCUIT on the first failure (NOT the `&=`
+/// aggregation of [`rawsend_queue`] — the reference loop returns
+/// false immediately). `repeats == 0` sends nothing → true (parity:
+/// the loop body never runs); the rawsend host functions normalise
+/// 0→1 before calling (lua.c:2985).
+pub fn rawsend_rep<S: RawSink + ?Sized>(
+    sink: &mut S,
+    dst: IpAddrView,
+    fwmark: u32,
+    ifout: Option<&str>,
+    data: &[u8],
+    repeats: i32,
+) -> bool {
+    for _ in 0..repeats {
+        if !sink.rawsend(dst, fwmark, ifout, data) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Parity `rawsend_queue` (darkmagic.c:2078-2085): drain the queue,
 /// send every packet, aggregate the results with `&=` (NO
 /// short-circuit — parity `b &= rawsend_rp(rp)` evaluates every
@@ -185,6 +207,10 @@ mod tests {
     struct MockSink {
         sent: Vec<(IpAddrView, u32, Option<String>, Vec<u8>)>,
         fail: bool,
+        /// 6г(ii-a): fail on the N-th (1-based) call only — the
+        /// short-circuit parity of `rawsend_rep` needs a partial
+        /// failure.
+        fail_at_nth: Option<usize>,
     }
 
     impl RawSink for MockSink {
@@ -197,7 +223,10 @@ mod tests {
         ) -> bool {
             self.sent
                 .push((dst, fwmark, ifout.map(str::to_owned), data.to_vec()));
-            !self.fail
+            if self.fail {
+                return false;
+            }
+            !matches!(self.fail_at_nth, Some(n) if self.sent.len() == n)
         }
     }
 
@@ -307,5 +336,54 @@ mod tests {
         assert_eq!(sink.sent.len(), 1);
         assert_eq!(sink.sent[0].3[0], 9);
         assert!(track_q.is_empty());
+    }
+
+    #[test]
+    fn rawsend_rep_repeats_and_short_circuits() {
+        // parity darkmagic.c:2066-2072: every copy goes through with
+        // the same dst/fwmark/ifout/data
+        let mut sink = MockSink::default();
+        assert!(rawsend_rep(
+            &mut sink,
+            IpAddrView::V4([9, 9, 9, 9]),
+            0x11,
+            Some("eth0"),
+            &[1u8, 2, 3],
+            3
+        ));
+        assert_eq!(sink.sent.len(), 3);
+        assert_eq!(sink.sent[0].0, IpAddrView::V4([9, 9, 9, 9]));
+        assert_eq!(sink.sent[0].1, 0x11);
+        assert_eq!(sink.sent[0].2.as_deref(), Some("eth0"));
+        assert_eq!(sink.sent[2].3, vec![1u8, 2, 3]);
+
+        // parity: repeats == 0 — the loop body never runs → true
+        let mut sink0 = MockSink::default();
+        assert!(rawsend_rep(
+            &mut sink0,
+            IpAddrView::V4([1, 1, 1, 1]),
+            0,
+            None,
+            &[7],
+            0
+        ));
+        assert!(sink0.sent.is_empty());
+
+        // parity: SHORT-CIRCUIT on the first failure (NOT the `&=`
+        // aggregation of rawsend_queue) — copies 3-4 of a 4-repeat
+        // burst are NOT sent after the 2nd fails
+        let mut sinkf = MockSink {
+            fail_at_nth: Some(2),
+            ..Default::default()
+        };
+        assert!(!rawsend_rep(
+            &mut sinkf,
+            IpAddrView::V4([2, 2, 2, 2]),
+            0,
+            None,
+            &[7],
+            4
+        ));
+        assert_eq!(sinkf.sent.len(), 2);
     }
 }

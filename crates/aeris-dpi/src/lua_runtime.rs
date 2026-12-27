@@ -134,6 +134,7 @@ use mlua::{
 use crate::blobs::BlobCollection;
 use crate::error::DpiError;
 use crate::lua::{LuaDesyncCall, LuaInitSource};
+use crate::packet_queue::RawSink;
 use crate::zstream::{DeflateEngine, InflateEngine};
 
 // ---------------------------------------------------------------------------
@@ -284,12 +285,18 @@ impl std::fmt::Debug for LuaRuntimeConfig {
 /// xoshiro256** seeded via splitmix64 from SystemTime + pid + a stack
 /// address. Non-crypto by design (divergence note): the upstream
 /// `brandom*` family uses `random()`/`srandom(time(NULL))`.
-struct Rng {
+///
+/// `pub(crate)` (6г(ii-a)): the `tls_mod` host functions share this
+/// instance — the reference fills them from the same process-global
+/// `random()` (protocol.c:872-897 via helpers.c:468-494).
+pub(crate) struct Rng {
     s: [u64; 4],
 }
 
 impl Rng {
-    fn new() -> Self {
+    /// `pub(crate)` (6г(ii-a)): the test fixtures build their own
+    /// instance for the `tls_mod` family.
+    pub(crate) fn new() -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -310,7 +317,7 @@ impl Rng {
         Self { s }
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         // xoshiro256**
         let result = (self.s[1].wrapping_mul(5).rotate_left(7)).wrapping_mul(9);
         let t = self.s[1] << 17;
@@ -323,7 +330,7 @@ impl Rng {
     }
 
     /// Parity `fill_random_bytes`: len bytes from the stream.
-    fn fill_bytes(&mut self, len: usize) -> Vec<u8> {
+    pub(crate) fn fill_bytes(&mut self, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         while out.len() < len {
             out.extend_from_slice(&self.next_u64().to_le_bytes());
@@ -333,7 +340,7 @@ impl Rng {
     }
 
     /// Parity `fill_random_az`: 'a' + random() % 26.
-    fn fill_az(&mut self, len: usize) -> Vec<u8> {
+    pub(crate) fn fill_az(&mut self, len: usize) -> Vec<u8> {
         (0..len)
             .map(|_| b'a' + (self.next_u64() % 26) as u8)
             .collect()
@@ -341,7 +348,7 @@ impl Rng {
 
     /// Parity `fill_random_az09`: rnd = random() % 36;
     /// rnd < 10 → '0' + rnd, else 'a' + rnd - 10.
-    fn fill_az09(&mut self, len: usize) -> Vec<u8> {
+    pub(crate) fn fill_az09(&mut self, len: usize) -> Vec<u8> {
         (0..len)
             .map(|_| {
                 let rnd = self.next_u64() % 36;
@@ -1052,14 +1059,16 @@ const STUB_FUNCTIONS: &[&str] = &[
     // (`resolve_pos`/`resolve_multi_pos`/`resolve_range` — 3 names)
     // LEFT this list — the real implementations landed in
     // `desync_lua::register_resolve_functions`.
-    // send / conntrack / info
-    "rawsend",
-    "rawsend_dissect",
+    // NOTE (10e-единца 6г(ii-a)): the send/info/tls family
+    // (`rawsend`/`rawsend_dissect`/`get_source_ip`/`tls_mod` —
+    // 4 names) LEFT this list — the real implementations landed in
+    // `desync_lua::register_send_functions`. `conntrack_feed`
+    // follows with 6г(ii-b); `get_ifaddrs` is DEFERRED to 10g
+    // (Win32 GetAdaptersAddresses FFI — journal «6г(ii): ДИЗАЙН-
+    // РЕШЕНИЯ»).
+    // conntrack / info
     "conntrack_feed",
-    "get_source_ip",
     "get_ifaddrs",
-    // tls
-    "tls_mod",
     // timers
     "timer_set",
     "timer_del",
@@ -1088,6 +1097,15 @@ pub struct LuaRuntime {
     /// 10e-единца 6б: the per-track `lua_state` table registry
     /// (divergence 2 on `desync_lua`).
     lua_states: Rc<RefCell<desync_lua::LuaStateRegistry>>,
+    /// 10e-единца 6г(ii-a): the raw packet sink holder (design
+    /// decision 1, journal «6г(ii): ДИЗАЙН-РЕШЕНИЯ»). The registered
+    /// `rawsend`/`rawsend_dissect` closures hold a clone of this
+    /// holder, so [`LuaRuntime::set_raw_sink`] (the WinDivert unit
+    /// lands the concrete sink) takes effect regardless of the
+    /// registration order. `None` → the send functions return the
+    /// honest `false` (parity: `rawsend` returns false on a sendto
+    /// failure; without a driver delivery is impossible).
+    raw_sink: Rc<RefCell<Option<Box<dyn RawSink>>>>,
 }
 
 impl LuaRuntime {
@@ -1108,6 +1126,7 @@ impl LuaRuntime {
             last_gc: 0,
             desync_session: Rc::new(RefCell::new(desync_lua::DesyncSession::new())),
             lua_states: Rc::new(RefCell::new(desync_lua::LuaStateRegistry::default())),
+            raw_sink: Rc::new(RefCell::new(None)),
         };
         rt.harden()?;
         // parity lua_setwarnf → lua_warn → DLOG_CONDUP("LUA WARNING: %s\n")
@@ -1149,6 +1168,19 @@ impl LuaRuntime {
     /// tests — 6б).
     pub fn lua_state_registry(&self) -> Rc<RefCell<desync_lua::LuaStateRegistry>> {
         self.lua_states.clone()
+    }
+
+    /// 10e-единца 6г(ii-a): inject the raw packet sink (the
+    /// WinDivert unit lands the concrete [`RawSink`]; tests use a
+    /// mock). Takes effect for every `rawsend`/`rawsend_dissect`
+    /// call — the closures read the holder at call time.
+    pub fn set_raw_sink(&self, sink: Box<dyn RawSink>) {
+        *self.raw_sink.borrow_mut() = Some(sink);
+    }
+
+    /// The raw sink holder handle (tests/wiring — 6г(ii-a)).
+    pub fn raw_sink(&self) -> Rc<RefCell<Option<Box<dyn RawSink>>>> {
+        self.raw_sink.clone()
     }
 
     fn dlog(&self, level: DlogLevel, condup: bool, msg: &str) {
@@ -1274,6 +1306,17 @@ impl LuaRuntime {
         desync_lua::register_packet_functions(&self.lua).expect("packet functions");
         // 10e-единца 6г(i): the position-marker family (resolve_*)
         desync_lua::register_resolve_functions(&self.lua).expect("resolve functions");
+        // 10e-единца 6г(ii-a): the send/info/tls family (rawsend/
+        // rawsend_dissect/get_source_ip/tls_mod) — the sink holder +
+        // the shared RNG + the fwmark base (parity params.
+        // desync_fwmark, the rawsend options OR it in — lua.c:2991).
+        desync_lua::register_send_functions(
+            &self.lua,
+            self.raw_sink.clone(),
+            self.rng.clone(),
+            self.config.desync_fwmark as u32,
+        )
+        .expect("send host functions");
         // parity lua_init_static_modules: NEVER (no interpreter mode,
         // divergence 17). Metatables: mlua userdata __gc is automatic.
 
