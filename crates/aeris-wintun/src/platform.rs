@@ -33,6 +33,8 @@ use std::path::Path;
 use std::ptr;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use windows_sys::Win32::Foundation::{
     ERROR_BUFFER_OVERFLOW, ERROR_HANDLE_EOF, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, FARPROC,
     GetLastError, HANDLE, HMODULE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -115,6 +117,20 @@ pub enum WintunError {
     /// The read-wait call failed (Win32 error code).
     #[error("wintun read-wait failed (Win32 error {0})")]
     WaitFailed(u32),
+    /// TOFU pin mismatch (WINTUN-SEC-1, owner decision 27.12): the DLL
+    /// file hash differs from the hash pinned on first trusted use —
+    /// possible library substitution; the load is refused.
+    #[error("wintun.dll TOFU pin mismatch: expected {expected}, found {actual}")]
+    PinMismatch {
+        /// Pinned hash (lowercase hex, recorded on first trusted use).
+        expected: String,
+        /// Hash of the file seen now (lowercase hex).
+        actual: String,
+    },
+    /// The TOFU pin store (file) is unreadable or carries a malformed
+    /// hash. Fail-closed: a corrupt pin must never degrade to "first use".
+    #[error("wintun.dll TOFU pin store error: {0}")]
+    PinStore(String),
 }
 
 /// Errors of [`Guid::parse`].
@@ -496,6 +512,104 @@ fn wait_on_event(event: HANDLE, timeout: Option<Duration>) -> Result<WaitOutcome
     }
 }
 
+// ---------------------------------------------------------------------------
+// TOFU hash pin (WINTUN-SEC-1; owner decision 27.12)
+// ---------------------------------------------------------------------------
+
+/// SHA-256 of `path` as lowercase hex. Reads the whole file (wintun.dll is
+/// a few hundred KiB; the one-time cost on the load path is acceptable).
+/// File-read failures are typed [`WintunError::PinStore`] (fail-closed: a
+/// DLL that cannot be hashed cannot be pinned/verified).
+fn sha256_hex_of(path: &Path) -> Result<String, WintunError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| WintunError::PinStore(format!("cannot read {}: {e}", path.display())))?;
+    let digest = Sha256::digest(bytes);
+    // `char::from_digit(_, 16)` yields lowercase nibbles — the pinned
+    // normalization compared case-insensitively in `verify_tofu_pin`.
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        hex.push(char::from_digit((byte >> 4) as u32, 16).expect("nibble"));
+        hex.push(char::from_digit((byte & 0xF) as u32, 16).expect("nibble"));
+    }
+    Ok(hex)
+}
+
+/// TOFU pin verification (owner decision 27.12, WINTUN-SEC-1): the
+/// SHA-256 of `dll_path` is RECORDED in `pin_file` on first trusted use
+/// and COMPARED on every subsequent load. A mismatch refuses the load
+/// (the file changed since it was first trusted — possible substitution).
+///
+/// Threat model note: TOFU protects against substitution between loads
+/// (a stale or malicious file swapped in after the trusted first use). An
+/// attacker with write access to BOTH the DLL and the pin store defeats
+/// any purely local pin; the pin store location follows the per-user
+/// trust boundary (caller policy: `%LOCALAPPDATA%\Aeris`, D-28 precedent).
+///
+/// A malformed (non-hex / wrong-length) pin file is NOT "first use" —
+/// fail-closed [`WintunError::PinStore`].
+fn verify_tofu_pin(dll_path: &Path, pin_file: &Path) -> Result<(), WintunError> {
+    let actual = sha256_hex_of(dll_path)?;
+    if pin_file.exists() {
+        let pinned_raw = std::fs::read_to_string(pin_file).map_err(|e| {
+            WintunError::PinStore(format!("cannot read pin {}: {e}", pin_file.display()))
+        })?;
+        let pinned = pinned_raw.trim();
+        if pinned.len() != 64 || !pinned.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(WintunError::PinStore(format!(
+                "malformed pin in {}",
+                pin_file.display()
+            )));
+        }
+        if !pinned.eq_ignore_ascii_case(&actual) {
+            return Err(WintunError::PinMismatch {
+                expected: pinned.to_ascii_lowercase(),
+                actual,
+            });
+        }
+        Ok(())
+    } else {
+        // First trusted use: record the pin. Parent creation and the
+        // write itself fail typed — no silent degradation to unpinned.
+        if let Some(parent) = pin_file.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| WintunError::PinStore(format!("cannot create pin dir: {e}")))?;
+        }
+        std::fs::write(pin_file, format!("{actual}\n")).map_err(|e| {
+            WintunError::PinStore(format!("cannot write pin {}: {e}", pin_file.display()))
+        })
+    }
+}
+
+/// Candidate file paths replicating the restricted loader search order of
+/// [`WintunLibrary::load_default`] (`LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+/// LOAD_LIBRARY_SEARCH_SYSTEM32`): the executable directory first, then
+/// `%SystemRoot%\System32`. Used to hash the exact file the loader will
+/// pick BEFORE `LoadLibraryExW` maps it (verification precedes mapping —
+/// a mapped DLL runs its loader code at load time).
+///
+/// Known approximation (documented): `%SystemRoot%` stands in for
+/// `GetSystemWindowsDirectoryW` (identical in every normal Windows
+/// installation); a TOCTOU swap between verification and load is outside
+/// the TOFU threat model (see [`verify_tofu_pin`]).
+fn default_candidate_paths() -> Vec<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("wintun.dll"));
+    }
+    if let Ok(system_root) = std::env::var("SystemRoot")
+        && !system_root.is_empty()
+    {
+        candidates.push(
+            std::path::PathBuf::from(system_root)
+                .join("System32")
+                .join("wintun.dll"),
+        );
+    }
+    candidates
+}
+
 impl WintunLibrary {
     /// Load from the restricted default search: application directory +
     /// system32 only (never cwd/PATH — anti DLL-hijack, see crate docs).
@@ -547,6 +661,40 @@ impl WintunLibrary {
             )));
         }
         Self::from_module(module)
+    }
+
+    /// Load with a TOFU hash pin (WINTUN-SEC-1, owner decision 27.12):
+    /// verifies/records the SHA-256 of the exact file at `dll_path`
+    /// BEFORE loading it, then loads via the same restricted search as
+    /// [`WintunLibrary::load_from`]. `pin_file` is the trusted pin store
+    /// (created on first trusted use — see [`verify_tofu_pin`]).
+    /// Production callers MUST prefer this over the unpinned [`WintunLibrary::load_from`]
+    /// (kept unpinned for tests and diagnostic overrides only).
+    pub fn load_pinned(dll_path: &Path, pin_file: &Path) -> Result<Self, WintunError> {
+        verify_tofu_pin(dll_path, pin_file)?;
+        Self::load_from(dll_path)
+    }
+
+    /// Default search with a TOFU hash pin (WINTUN-SEC-1, owner decision
+    /// 27.12): resolves the same candidate order as
+    /// [`WintunLibrary::load_default`] (executable directory, then
+    /// `%SystemRoot%\System32` — see [`default_candidate_paths`]),
+    /// verifies/records the hash of the first existing candidate BEFORE
+    /// `LoadLibraryExW` maps it, then loads. No candidate exists — the
+    /// same explicit refusal as `load_default` when the loader finds
+    /// nothing. Production callers MUST prefer this over the unpinned
+    /// [`WintunLibrary::load_default`].
+    pub fn load_default_pinned(pin_file: &Path) -> Result<Self, WintunError> {
+        for candidate in default_candidate_paths() {
+            if candidate.is_file() {
+                verify_tofu_pin(&candidate, pin_file)?;
+                return Self::load_default();
+            }
+        }
+        Err(WintunError::LibraryUnavailable(
+            "LoadLibraryExW(\"wintun.dll\") failed (no candidate in the restricted search path)"
+                .to_owned(),
+        ))
     }
 
     fn from_module(module: HMODULE) -> Result<Self, WintunError> {
@@ -1098,6 +1246,77 @@ mod tests {
             matches!(err, WintunError::LibraryUnavailable(ref msg) if msg.contains("NUL")),
             "{err:?}"
         );
+    }
+
+    /// Unique temp directory for the TOFU tests (never collides).
+    fn tofu_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aeris-wintun-tofu-{tag}-{}-{:x}",
+            std::process::id(),
+            rand_seed()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn tofu_pin_first_use_records_then_compares() {
+        // WINTUN-SEC-1 (owner decision 27.12): first trusted use RECORDS
+        // the hash; subsequent loads COMPARE it; substitution refuses.
+        let dir = tofu_temp_dir("record");
+        let dll = dir.join("wintun.dll");
+        let pin = dir.join("store").join("wintun.dll.sha256");
+        std::fs::write(&dll, b"official wintun content").unwrap();
+
+        // First use: pin recorded (parent dir created), verification ok.
+        verify_tofu_pin(&dll, &pin).unwrap();
+        assert!(pin.is_file(), "pin file created on first use");
+        let recorded = std::fs::read_to_string(&pin).unwrap();
+        assert_eq!(recorded.trim().len(), 64, "hex sha256 recorded");
+
+        // Second use, same content: match.
+        verify_tofu_pin(&dll, &pin).unwrap();
+
+        // Uppercase pin: still a match (case-insensitive hex compare).
+        std::fs::write(&pin, format!("{}\n", recorded.trim().to_uppercase())).unwrap();
+        verify_tofu_pin(&dll, &pin).unwrap();
+
+        // Substitution: content changed since first trusted use → refuse.
+        std::fs::write(&dll, b"substituted wintun content").unwrap();
+        let err = verify_tofu_pin(&dll, &pin).expect_err("substitution refused");
+        assert!(matches!(err, WintunError::PinMismatch { .. }), "{err:?}");
+
+        // Malformed pin is NOT "first use" — fail-closed.
+        std::fs::write(&pin, b"not-a-hash\n").unwrap();
+        let err = verify_tofu_pin(&dll, &pin).expect_err("malformed pin refused");
+        assert!(matches!(err, WintunError::PinStore(_)), "{err:?}");
+
+        // Unreadable DLL → typed PinStore (cannot hash → cannot verify).
+        std::fs::remove_file(&dll).unwrap();
+        let err = verify_tofu_pin(&dll, &pin).expect_err("missing dll refused");
+        assert!(matches!(err, WintunError::PinStore(_)), "{err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_candidates_follow_loader_order() {
+        // The candidate list replicates the restricted loader search:
+        // executable directory first, then %SystemRoot%\System32.
+        let candidates = default_candidate_paths();
+        assert!(!candidates.is_empty(), "at least one candidate");
+        for candidate in &candidates {
+            assert_eq!(candidate.file_name().unwrap(), "wintun.dll");
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            assert_eq!(
+                candidates[0],
+                dir.join("wintun.dll"),
+                "first candidate = executable directory"
+            );
+        }
     }
 
     #[test]

@@ -176,9 +176,35 @@ enum WintunSource {
     SystemDefault,
 }
 
+/// TOFU pin store root (WINTUN-SEC-1, owner decision 27.12):
+/// `%LOCALAPPDATA%\Aeris\wintun` (D-28 per-user precedent). One pin per
+/// load source — the beside-exe and system-default DLLs may legitimately
+/// differ (versions), and each source pins what it sees. `None` when
+/// LOCALAPPDATA is missing: the pinned load paths then refuse (fail-closed,
+/// no silent degradation to an unpinned load).
+fn wintun_pin_file(source: &str) -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    if base.is_empty() {
+        return None;
+    }
+    Some(
+        std::path::PathBuf::from(base)
+            .join("Aeris")
+            .join("wintun")
+            .join(format!("{source}.sha256")),
+    )
+}
+
 /// Resolve the wintun library: env override → beside-exe → loader
 /// default (the first hit wins; every miss falls through — a missing
 /// beside-exe DLL is not an error, the deployment simply is not there).
+///
+/// File-based paths are TOFU-pinned (WINTUN-SEC-1, owner decision 27.12):
+/// the SHA-256 of the DLL file is recorded on first trusted use and
+/// compared on every subsequent load; a mismatch or an unavailable pin
+/// store refuses (fail-closed). The `AERIS_WINTUN_DLL` env override stays
+/// unpinned by design — it is the documented diagnostics/live-gate
+/// precedent (the operator explicitly names the file).
 fn resolve_wintun_library() -> Result<(WintunLibrary, WintunSource), String> {
     if let Some(path) = std::env::var_os("AERIS_WINTUN_DLL") {
         let library = WintunLibrary::load_from(std::path::Path::new(&path))
@@ -189,14 +215,22 @@ fn resolve_wintun_library() -> Result<(WintunLibrary, WintunSource), String> {
         && let Some(dir) = exe.parent()
     {
         let candidate = dir.join("wintun.dll");
-        if candidate.exists()
-            && let Ok(library) = WintunLibrary::load_from(&candidate)
-        {
+        if candidate.exists() {
+            // The file IS there: it must pass the TOFU pin (or record it
+            // on first trusted use). A refusal does NOT fall through to
+            // the system path — masking a broken/substituted beside-exe
+            // DLL with a different version would be surprising.
+            let pin = wintun_pin_file("beside-exe")
+                .ok_or("wintun.dll TOFU pin store unavailable (LOCALAPPDATA missing)")?;
+            let library = WintunLibrary::load_pinned(&candidate, &pin)
+                .map_err(|err| format!("wintun.dll (executable directory): {err}"))?;
             return Ok((library, WintunSource::BesideExe));
         }
     }
-    let library =
-        WintunLibrary::load_default().map_err(|err| format!("wintun.dll unavailable: {err}"))?;
+    let pin = wintun_pin_file("system-default")
+        .ok_or("wintun.dll TOFU pin store unavailable (LOCALAPPDATA missing)")?;
+    let library = WintunLibrary::load_default_pinned(&pin)
+        .map_err(|err| format!("wintun.dll unavailable: {err}"))?;
     Ok((library, WintunSource::SystemDefault))
 }
 
