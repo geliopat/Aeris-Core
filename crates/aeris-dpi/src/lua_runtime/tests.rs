@@ -2172,10 +2172,10 @@ fn stub_registry_surface() {
     // 10e-единца 6в: the sixteen packet-conversion names left it too;
     // 10e-единца 6г(i): the three position-marker names left it too;
     // 10e-единца 6г(ii-a): the four send/info/tls names left it;
-    // 10e-единца 6д(i): the four timer names left it — remaining:
-    // the six crypto stubs (UDP-единица/10f), `conntrack_feed`
-    // (6д(iii)), `get_ifaddrs` (10g))
-    assert_eq!(STUB_FUNCTIONS.len(), 8);
+    // 10e-единца 6д(i): the four timer names left it;
+    // 10e-единца 6д(iii-b): `conntrack_feed` left it — remaining:
+    // the six crypto stubs (UDP-единица/10f), `get_ifaddrs` (10g))
+    assert_eq!(STUB_FUNCTIONS.len(), 7);
     // the 6б/6в/6г(i)/6г(ii-a)/6д(i) families are registered as REAL
     // functions: calling them outside a run raises their own errors,
     // NOT the stub error
@@ -2208,6 +2208,10 @@ fn stub_registry_surface() {
         "rawsend_dissect",
         "get_source_ip",
         "tls_mod",
+        // 6д(iii-b): the conntrack host family is registered as a
+        // REAL function — the zero-arg call raises its own argc
+        // error, NOT the stub error
+        "conntrack_feed",
     ] {
         assert!(
             matches!(global(&rt, name), Value::Function(_)),
@@ -2271,6 +2275,54 @@ fn timer_family_runtime_wiring() {
     cell.set(2000);
     crate::timer::run(rt.lua(), &timers, 2100);
     assert_eq!(eval_i64(&rt, "return fires"), 2);
+}
+
+#[test]
+fn conntrack_feed_runtime_wiring() {
+    // 6д(iii-b): the runtime registers the REAL conntrack host
+    // family; the boot clock stays unbound until injected (the
+    // timer clock discipline)
+    let rt = inited_runtime();
+    assert!(
+        eval_err_text(&rt, "return conntrack_feed('x')").contains("conntrack clock is not bound")
+    );
+    // inject the fake boot clock (seconds — the pool unit, NOT the
+    // millisecond timer clock)
+    let cell = std::rc::Rc::new(std::cell::Cell::new(1000u64));
+    let handle_cell = cell.clone();
+    rt.set_conntrack_clock(std::rc::Rc::new(move || handle_cell.get()));
+    // the disable flag → (nil, nil) WITHOUT raise (parity :3071-3072)
+    rt.set_conntrack_flags(true, false);
+    assert!(eval_bool(
+        &rt,
+        "local a, b = conntrack_feed('x') return a == nil and b == nil"
+    ));
+    // re-enable → the honest feed path works: a SYN packet creates
+    // the track and returns (table, outgoing=true) — parity :3104-3105
+    rt.set_conntrack_flags(false, false);
+    // minimal IPv4/TCP SYN (10.0.0.1:1111 → 10.0.0.2:443)
+    let mut syn = vec![0u8; 40];
+    syn[0] = 0x45;
+    syn[2..4].copy_from_slice(&40u16.to_be_bytes());
+    syn[9] = 6; // IPPROTO_TCP
+    syn[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    syn[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    syn[20..22].copy_from_slice(&1111u16.to_be_bytes());
+    syn[22..24].copy_from_slice(&443u16.to_be_bytes());
+    syn[32] = 5 << 4;
+    syn[33] = 0x02; // SYN
+    rt.lua()
+        .globals()
+        .set("syn", rt.lua().create_string(&syn).unwrap())
+        .unwrap();
+    assert!(eval_bool(
+        &rt,
+        "local track, outgoing = conntrack_feed(syn) \
+         return track ~= nil and outgoing == true"
+    ));
+    // the pool holds the record (the prolog feed discipline: the
+    // host feed CREATES the entry — parity ConntrackPoolFeed)
+    assert_eq!(rt.conntrack_binding().borrow().pool.len(), 1);
 }
 
 #[test]

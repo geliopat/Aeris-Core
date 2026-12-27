@@ -74,9 +74,10 @@ use crate::checksum::{
     icmp_fix_checksum, icmp6_fix_checksum, ip4_fix_checksum, tcp4_fix_checksum, tcp6_fix_checksum,
     udp4_fix_checksum, udp6_fix_checksum,
 };
-use crate::conntrack::{Position, Positions, Track};
+use crate::conntrack::{ConnKey, ConntrackHandle, Position, Positions, Track};
 use crate::desync::{
-    CutoffRequest, DesyncArgs, DesyncBackend, VERDICT_MASK_VALID_LUA, VERDICT_PASS, desync_instance,
+    AdoptedTrack, CutoffRequest, DesyncArgs, DesyncBackend, VERDICT_MASK_VALID_LUA, VERDICT_PASS,
+    desync_instance,
 };
 use crate::dissect::{
     Dissect, Family, IP_MF, IP_OFFMASK, IP6F_MORE_FRAG, IP6F_OFF_MASK, IPPROTO_AH, IPPROTO_DSTOPTS,
@@ -140,6 +141,23 @@ pub struct DesyncSession {
     packet: Vec<u8>,
     // -- cutoff requests queued by the host functions (divergence 1) --
     cutoff_requests: Vec<CutoffRequest>,
+    // -- 6д(iii-b): the adoption channel (parity `ctx->ctrack`,
+    // desync.c:986 + lua.c:3107-3113) --
+    /// Parity `ctx->ctrack == NULL` at the run entry (:986): the run
+    /// is trackless — the host `conntrack_feed` may adopt a track
+    /// for it. Set by [`LuaDesyncBackend::prepare_args`] (the arming
+    /// point).
+    ctx_trackless: bool,
+    /// The purge-protection list (6д(iii) parity note 3a): the run
+    /// track's `lua_state_id` (set at the arming) + every adopted
+    /// track (appended by the host AT ADOPTION TIME — a purge cannot
+    /// happen between the adoption and the driver drain: purges live
+    /// inside `conntrack_feed` calls, which end before the drain).
+    protect: Vec<u64>,
+    /// The adoption slot (parity `ctx->ctrack` written by the host
+    /// mid-call, lua.c:3107-3113; drained by the driver after each
+    /// successful call, desync.c:1133-1142).
+    adopt: Option<AdoptedTrack>,
 }
 
 impl DesyncSession {
@@ -207,6 +225,12 @@ impl LuaStateRegistry {
     /// Number of live entries (test/observability helper).
     pub fn len(&self) -> usize {
         self.tables.len()
+    }
+
+    /// Whether the entry for `id` exists (test/observability helper
+    /// — 6д(iii-b): the purge-forget tests).
+    pub fn contains(&self, id: u64) -> bool {
+        self.tables.contains_key(&id)
     }
 
     /// Whether the registry is empty (test/observability helper).
@@ -2828,6 +2852,176 @@ fn tls_mod_apply(
 }
 
 // ---------------------------------------------------------------------------
+// 6д(iii-b): the conntrack host family — parity lua.c:3064-3125
+// ---------------------------------------------------------------------------
+
+/// Register the conntrack host family (replacing the 6д(iii) stub):
+/// `conntrack_feed(dissect/raw_packet[, reconstruct_opts])` — the
+/// PRIMARY deobfuscation scenario (manual.md:2537-2551: the receiving
+/// end gets the packet WITHOUT a track; the script feeds the
+/// deobfuscated packet and the returned track table rides the run —
+/// the table push is synchronous). Parity lua.c:3064-3125.
+///
+/// The closures share the run session (the adoption gate reads
+/// `valid`/`ctx_trackless`/`adopt`), the conntrack binding holder
+/// (the pool + the disable/server flags + the clock) and the
+/// `lua_state` registry (the purge report drops the stale tables —
+/// 6д(iii) п.7).
+pub fn register_conntrack_functions(
+    lua: &Lua,
+    session: Rc<RefCell<DesyncSession>>,
+    binding: ConntrackHandle,
+    lua_states: Rc<RefCell<LuaStateRegistry>>,
+) -> LuaResult<()> {
+    let globals = lua.globals();
+    // divergence 7: one in-state xorshift serves the reconstruct
+    // step (parity the process-global libc `random()`) — the same
+    // discipline as `register_packet_functions`.
+    let rng = Rc::new(Cell::new(0x9E37_79B9_7F4A_7C15));
+    let session_c = session.clone();
+    let binding_c = binding.clone();
+    let lua_states_c = lua_states.clone();
+    globals
+        .set(
+            "conntrack_feed",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                // parity lua_check_argc_range(L,"conntrack_feed",1,2)
+                crate::lua_runtime::check_argc_range("conntrack_feed", args.len(), 1, 2)?;
+                // parity :3071-3072: disabled → (nil, nil) WITHOUT raise
+                if binding_c.borrow().disable {
+                    return Ok(MultiValue::from_vec(vec![Value::Nil, Value::Nil]));
+                }
+                // parity :3083-3097: the packet source — dissect table
+                // (reconstruct) or raw string
+                let buf: Vec<u8> = match args.first() {
+                    Some(Value::Table(t)) => {
+                        // parity :3086-3088: the options table + the
+                        // reconstruct (divergence 9: the heap buffer —
+                        // the parity RECONSTRUCT_MAX_SIZE 64 KiB stack
+                        // one)
+                        let opts = extract_reconstruct_opts(args.get(1))?;
+                        let mut buf = vec![0u8; 65536];
+                        let rng_cell = rng.clone();
+                        let mut next_r = move || -> u16 {
+                            let mut st = rng_cell.get();
+                            let v = badsum_rand(&mut st);
+                            rng_cell.set(st);
+                            v
+                        };
+                        match reconstruct_dissect_into(
+                            t,
+                            &mut buf,
+                            opts.keepsum,
+                            opts.badsum,
+                            opts.ip6_last_proto,
+                            opts.ip6_preserve_next,
+                            &mut next_r,
+                        ) {
+                            Some(len) => buf[..len].to_vec(),
+                            // parity :3089: luaL_error
+                            None => {
+                                return Err(LuaError::RuntimeError(
+                                    "invalid dissect data".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    // parity :3092-3093: lua_tolstring
+                    Some(Value::String(s)) => s.as_bytes().to_vec(),
+                    // parity :3095-3096: luaL_error
+                    Some(other) => {
+                        return Err(LuaError::RuntimeError(format!(
+                            "invalid packet data type, got {}",
+                            other.type_name()
+                        )));
+                    }
+                    // unreachable: the argc gate guarantees arg1
+                    None => {
+                        return Err(LuaError::RuntimeError(
+                            "invalid packet data type".to_string(),
+                        ));
+                    }
+                };
+                // parity :3099: proto_dissect_l3l4(pbuf, len, &dis, false)
+                let dis = Dissect::parse(&buf, false);
+                // parity :3101-3102: the PROTECTED purge (6д(iii)
+                // note 3a — the run tracks survive their own run)
+                // THEN the feed.
+                let now = {
+                    let b = binding_c.borrow();
+                    match &b.clock {
+                        // the honest error (the timer_clock precedent)
+                        None => {
+                            return Err(LuaError::RuntimeError(
+                                "conntrack clock is not bound".to_string(),
+                            ));
+                        }
+                        Some(clock) => clock(),
+                    }
+                };
+                let protect = session_c.borrow().protect.clone();
+                let mut b = binding_c.borrow_mut();
+                let removed = b.pool.purge_protected(now, &protect);
+                // 6д(iii) п.7: the purge report drops the stale
+                // `lua_state` registry tables.
+                {
+                    let mut states = lua_states_c.borrow_mut();
+                    for id in &removed {
+                        states.forget(*id);
+                    }
+                }
+                let server = b.server;
+                match b.pool.feed(&dis, now) {
+                    Some((tr, reverse)) => {
+                        // 6д(iii) п.3: the adoption key — direct
+                        // hit/SYN/UDP creation → the direct key;
+                        // reverse hit/SYN-ACK → the swapped one
+                        // (the feed resolved the same rule;
+                        // `reverse` carries it). feed Some → the
+                        // extract succeeded.
+                        let conn =
+                            ConnKey::extract(&dis).expect("feed success implies key extract");
+                        let key = if reverse { conn.swap() } else { conn };
+                        // parity :3104-3105: the track table + the
+                        // outgoing flag (the table's incoming sense
+                        // is the feed's reverse flag — :3104 passes
+                        // bReverse as bIncoming).
+                        let table =
+                            push_ctrack_table(lua, tr, None, server, reverse, &lua_states_c)?;
+                        // 6д(iii) п.5: the adoption gate (parity :3108
+                        // `!ctx->ctrack` — the run slot is empty AND
+                        // the run is trackless AND nothing adopted
+                        // yet). The protect append lands AT ADOPTION
+                        // TIME: a purge cannot happen between here
+                        // and the driver drain (purges live inside
+                        // feed calls — which end before the drain).
+                        {
+                            let mut s = session_c.borrow_mut();
+                            if s.valid && s.ctx_trackless && s.adopt.is_none() {
+                                s.protect.push(tr.lua_state_id);
+                                s.adopt = Some(AdoptedTrack {
+                                    key,
+                                    incoming: reverse,
+                                });
+                            }
+                        }
+                        Ok(MultiValue::from_vec(vec![
+                            Value::Table(table),
+                            Value::Boolean(!reverse),
+                        ]))
+                    }
+                    // parity :3115-3116 + manual:2543-2545: the feed
+                    // declined (not TCP/UDP, no creation rule) →
+                    // (nil, nil)
+                    None => Ok(MultiValue::from_vec(vec![Value::Nil, Value::Nil])),
+                }
+            })?,
+        )
+        .unwrap_or_else(|e| panic!("register lua function conntrack_feed: {e}"));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // the backend — parity desync.c argument build + call block
 // ---------------------------------------------------------------------------
 
@@ -3008,6 +3202,17 @@ impl DesyncBackend for LuaDesyncBackend {
         s.functions = args.dp.lua_desync.clone();
         s.packet = args.dis.packet().to_vec();
         s.cutoff_requests.clear();
+        // 6д(iii-b): parity :986 — the run slot OVERWRITES at the run
+        // entry: the trackless flag, the purge-protection list and
+        // the adoption slot reset (a stale adoption from a previous
+        // run or an init-script feed never leaks into this one).
+        // DIVERGENCE note: the reference sets the ctx fields BEFORE
+        // pass 1 (:985-992); the host adoption gate also requires
+        // `valid` (set per call — lua.c:1119-1121), so arming here
+        // (after the cutoff/payload gates) is observationally equal.
+        s.ctx_trackless = args.track.is_none();
+        s.protect = args.track.map(|t| t.lua_state_id).into_iter().collect();
+        s.adopt = None;
     }
 
     fn call_technique(
@@ -3081,6 +3286,13 @@ impl DesyncBackend for LuaDesyncBackend {
 
     fn take_cutoff_requests(&mut self) -> Vec<CutoffRequest> {
         std::mem::take(&mut self.session.borrow_mut().cutoff_requests)
+    }
+
+    fn take_adopted(&mut self) -> Option<AdoptedTrack> {
+        // 6д(iii-b): parity desync.c:1133 — the drain reads the
+        // adoption slot the host `conntrack_feed` wrote mid-call
+        // (lua.c:3107-3113).
+        self.session.borrow_mut().adopt.take()
     }
 
     fn reconstruct_modifying(&mut self, mod_buf: &mut [u8], preserve_next: bool) -> Option<usize> {
@@ -5806,5 +6018,633 @@ mod tests {
         assert_eq!(out, fake.len() + 4);
         // the trailing ext is type 21 (server → padding)
         assert_eq!(&buf[out - 4..out - 2], &21u16.to_be_bytes());
+    }
+
+    // -- 6д(iii-b): the conntrack host family + the adoption channel --
+
+    const ADDR_A: [u8; 4] = [10, 0, 0, 1];
+    const ADDR_B: [u8; 4] = [10, 0, 0, 2];
+
+    /// Generic TCP segment builder (parity the desync.rs builders —
+    /// minimal IPv4/TCP; the addresses/ports/seq/ack/flags
+    /// parametrised — the reverse-direction feeds need the addresses
+    /// swapped, the ports alone do NOT produce a swapped key).
+    /// `addrs` = (src, dst).
+    fn tcp_seg(
+        addrs: ([u8; 4], [u8; 4]),
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let (src, dst) = addrs;
+        let hdr_len = 20usize + 20;
+        let total = 20 + hdr_len + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[8] = 64; // ttl
+        p[9] = IPPROTO_TCP;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        let t = 20;
+        p[t..t + 2].copy_from_slice(&sport.to_be_bytes());
+        p[t + 2..t + 4].copy_from_slice(&dport.to_be_bytes());
+        p[t + 4..t + 8].copy_from_slice(&seq.to_be_bytes());
+        p[t + 8..t + 12].copy_from_slice(&ack.to_be_bytes());
+        p[t + 12] = 5 << 4; // data offset
+        p[t + 13] = flags;
+        p[t + hdr_len..].copy_from_slice(payload);
+        p
+    }
+
+    const TH_SYN: u8 = 0x02;
+    const TH_ACK: u8 = 0x10;
+
+    fn syn_pkt(sport: u16, dport: u16) -> Vec<u8> {
+        tcp_seg((ADDR_A, ADDR_B), sport, dport, 1000, 0, TH_SYN, b"")
+    }
+
+    /// Minimal UDP/IPv4 with parametrised addresses (the existing
+    /// `udp_pkt` fixture keeps the fixed pair — the reverse feeds
+    /// need the swapped direction).
+    fn udp_pkt_dir(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+        let total = 20 + 8 + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = 17; // IPPROTO_UDP
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        p[28..].copy_from_slice(payload);
+        p
+    }
+
+    fn icmp_pkt() -> Vec<u8> {
+        // minimal IPv4/ICMP echo request (no creation rule — parity
+        // :293-301: only TCP SYN/SYN-ACK and UDP create)
+        let mut p = vec![0u8; 20 + 8];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&28u16.to_be_bytes());
+        p[8] = 64;
+        p[9] = 1; // IPPROTO_ICMP
+        p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        p[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        p[20] = 8; // echo request
+        p
+    }
+
+    struct HostFixture {
+        lua: Lua,
+        binding: ConntrackHandle,
+        session: Rc<RefCell<DesyncSession>>,
+        lua_states: Rc<RefCell<LuaStateRegistry>>,
+        clock: Rc<Cell<u64>>,
+    }
+
+    /// The host fixture: the desync + packet + conntrack families
+    /// registered over a binding with the injectable boot clock
+    /// (seconds — the pool unit). `clock: None` leaves the clock
+    /// UNBOUND (the honest-error path).
+    fn host_fixture(clock: Option<u64>) -> HostFixture {
+        let lua = Lua::new();
+        let session = Rc::new(RefCell::new(DesyncSession::new()));
+        let lua_states = Rc::new(RefCell::new(LuaStateRegistry::default()));
+        let binding: ConntrackHandle = std::default::Default::default();
+        register_desync_functions(&lua, session.clone()).expect("register");
+        register_packet_functions(&lua).expect("register packet");
+        register_conntrack_functions(&lua, session.clone(), binding.clone(), lua_states.clone())
+            .expect("register conntrack");
+        let clock_cell = Rc::new(Cell::new(clock.unwrap_or(0)));
+        if clock.is_some() {
+            let c = clock_cell.clone();
+            binding.borrow_mut().clock = Some(Rc::new(move || c.get()));
+        }
+        HostFixture {
+            lua,
+            binding,
+            session,
+            lua_states,
+            clock: clock_cell,
+        }
+    }
+
+    #[test]
+    fn conntrack_feed_arity_and_type_gates() {
+        let fx = host_fixture(Some(1000));
+        // parity lua_check_argc_range(L,"conntrack_feed",1,2)
+        let e = fx.lua.load("return conntrack_feed()").exec().unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("conntrack_feed expect from 1 to 2 arguments, got 0")
+        );
+        let e = fx
+            .lua
+            .load("return conntrack_feed('x', 1, 2)")
+            .exec()
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("conntrack_feed expect from 1 to 2 arguments, got 3")
+        );
+        // parity :3095-3096: the wrong type RAISES (mlua 0.12 names
+        // the integer type "integer")
+        let e = fx
+            .lua
+            .load("return conntrack_feed(123)")
+            .exec()
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("invalid packet data type, got integer")
+        );
+        let e = fx
+            .lua
+            .load("return conntrack_feed(true)")
+            .exec()
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("invalid packet data type, got boolean")
+        );
+    }
+
+    #[test]
+    fn conntrack_feed_disabled_returns_nil_pair() {
+        // parity :3071-3072: disabled → (nil, nil) WITHOUT raise
+        let fx = host_fixture(Some(1000));
+        fx.binding.borrow_mut().disable = true;
+        set_bin(&fx.lua, "pkt", &syn_pkt(1111, 443));
+        let ok: bool = fx
+            .lua
+            .load("local a, b = conntrack_feed(pkt) return a == nil and b == nil")
+            .eval()
+            .unwrap();
+        assert!(ok);
+        // the pool stays untouched (parity: goto err)
+        assert!(fx.binding.borrow().pool.is_empty());
+    }
+
+    #[test]
+    fn conntrack_feed_syn_string_creates_track() {
+        let fx = host_fixture(Some(1000));
+        set_bin(&fx.lua, "syn", &syn_pkt(1111, 443));
+        // the forward SYN creates on the direct key → outgoing=true
+        // (parity :3104-3105 + manual:2543-2545)
+        let ok: bool = fx
+            .lua
+            .load(
+                "local track, outgoing = conntrack_feed(syn) \
+                 return track ~= nil and outgoing == true",
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+        assert_eq!(fx.binding.borrow().pool.len(), 1);
+        // the table shape (parity lua_push_ctrack — the fields the
+        // fresh track fills; divergence 5: t_start as float seconds)
+        let shape: bool = fx
+            .lua
+            .load(
+                "local track, _ = conntrack_feed(syn) \
+                 return track.lua_state ~= nil and track.pos ~= nil \
+                        and track.l7proto ~= nil and track.lua_in_cutoff == false \
+                        and track.t_start == 1000.0",
+            )
+            .eval()
+            .unwrap();
+        assert!(shape);
+        // the reverse SYN/ACK (server → client — the addresses swap
+        // TOO: the ports alone do NOT produce a swapped key) hits the
+        // swapped key → outgoing=false; the SAME record feeds
+        // (pool stays 1)
+        set_bin(
+            &fx.lua,
+            "synack",
+            &tcp_seg(
+                (ADDR_B, ADDR_A),
+                443,
+                1111,
+                5000,
+                1001,
+                TH_SYN | TH_ACK,
+                b"",
+            ),
+        );
+        let ok: bool = fx
+            .lua
+            .load(
+                "local track, outgoing = conntrack_feed(synack) \
+                 return track ~= nil and outgoing == false",
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+        assert_eq!(fx.binding.borrow().pool.len(), 1);
+    }
+
+    #[test]
+    fn conntrack_feed_udp_creates_track() {
+        let fx = host_fixture(Some(1000));
+        set_bin(
+            &fx.lua,
+            "udp",
+            &udp_pkt_dir(ADDR_A, ADDR_B, 5353, 443, b"q"),
+        );
+        // the UDP creation rule (parity :293-301 — UDP creates on the
+        // forward key)
+        let ok: bool = fx
+            .lua
+            .load(
+                "local track, outgoing = conntrack_feed(udp) \
+                 return track ~= nil and outgoing == true",
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+        assert_eq!(fx.binding.borrow().pool.len(), 1);
+        // the reverse pair (addresses swapped) hits the swapped key
+        // → outgoing=false
+        set_bin(
+            &fx.lua,
+            "udp_rev",
+            &udp_pkt_dir(ADDR_B, ADDR_A, 443, 5353, b"r"),
+        );
+        let ok: bool = fx
+            .lua
+            .load(
+                "local track, outgoing = conntrack_feed(udp_rev) \
+                 return track ~= nil and outgoing == false",
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+        assert_eq!(fx.binding.borrow().pool.len(), 1);
+    }
+
+    #[test]
+    fn conntrack_feed_table_reconstruct() {
+        let fx = host_fixture(Some(1000));
+        set_bin(&fx.lua, "syn", &syn_pkt(1111, 443));
+        // the dissect table round-trips through the reconstruct
+        // (parity :3086-3090)
+        let ok: bool = fx
+            .lua
+            .load(
+                "local d = dissect(syn) \
+                 local track, outgoing = conntrack_feed(d) \
+                 return track ~= nil and outgoing == true",
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+        // an empty table fails the reconstruct → RAISE (parity :3089)
+        let e = fx.lua.load("return conntrack_feed({})").exec().unwrap_err();
+        assert!(e.to_string().contains("invalid dissect data"));
+    }
+
+    #[test]
+    fn conntrack_feed_non_l4_returns_nil_pair() {
+        let fx = host_fixture(Some(1000));
+        set_bin(&fx.lua, "icmp", &icmp_pkt());
+        // ICMP — no creation rule, no existing entry → (nil, nil)
+        // (parity :3115-3116)
+        let ok: bool = fx
+            .lua
+            .load("local a, b = conntrack_feed(icmp) return a == nil and b == nil")
+            .eval()
+            .unwrap();
+        assert!(ok);
+        assert!(fx.binding.borrow().pool.is_empty());
+    }
+
+    #[test]
+    fn conntrack_feed_clock_unbound_raises() {
+        // the honest error (the timer_clock precedent)
+        let fx = host_fixture(None);
+        set_bin(&fx.lua, "syn", &syn_pkt(1111, 443));
+        let e = fx
+            .lua
+            .load("return conntrack_feed(syn)")
+            .exec()
+            .unwrap_err();
+        assert!(e.to_string().contains("conntrack clock is not bound"));
+    }
+
+    #[test]
+    fn conntrack_feed_purge_forgets_registry_tables() {
+        // parity :3101 — the host purge runs BEFORE the feed; the
+        // report drops the stale `lua_state` registry tables
+        // (6д(iii) п.7).
+        let fx = host_fixture(Some(0));
+        set_bin(&fx.lua, "syn_a", &syn_pkt(1111, 443));
+        set_bin(&fx.lua, "syn_b", &syn_pkt(2222, 443));
+        // t=0: connection A feeds → the registry table is created
+        // (push_ctrack_table resolves lua_state through it)
+        let ok: bool = fx
+            .lua
+            .load("local track, _ = conntrack_feed(syn_a) return track ~= nil")
+            .eval()
+            .unwrap();
+        assert!(ok);
+        let key_a = ConnKey::extract(&Dissect::parse(&syn_pkt(1111, 443), false)).unwrap();
+        let id_a = fx.binding.borrow().pool.track(&key_a).unwrap().lua_state_id;
+        assert!(fx.lua_states.borrow().contains(id_a));
+        // t=100: past the purge interval (10s) AND the SYN timeout
+        // (60s) — A dies on the feed B's purge pass
+        fx.clock.set(100);
+        let ok: bool = fx
+            .lua
+            .load("local track, _ = conntrack_feed(syn_b) return track ~= nil")
+            .eval()
+            .unwrap();
+        assert!(ok);
+        // only B survives; A's stale table is forgotten
+        assert_eq!(fx.binding.borrow().pool.len(), 1);
+        assert!(!fx.lua_states.borrow().contains(id_a));
+        let key_b = ConnKey::extract(&Dissect::parse(&syn_pkt(2222, 443), false)).unwrap();
+        let id_b = fx.binding.borrow().pool.track(&key_b).unwrap().lua_state_id;
+        assert!(fx.lua_states.borrow().contains(id_b));
+        assert_eq!(fx.lua_states.borrow().len(), 1);
+    }
+
+    #[test]
+    fn conntrack_feed_outside_runtime_does_not_adopt() {
+        // the unarmed session (no run): the pool mutates, the slot
+        // stays empty (the design п.5 gate — `valid`)
+        let fx = host_fixture(Some(1000));
+        set_bin(&fx.lua, "syn", &syn_pkt(1111, 443));
+        let ok: bool = fx
+            .lua
+            .load("local track, _ = conntrack_feed(syn) return track ~= nil")
+            .eval()
+            .unwrap();
+        assert!(ok);
+        assert_eq!(fx.binding.borrow().pool.len(), 1);
+        assert!(fx.session.borrow().adopt.is_none());
+        assert!(fx.session.borrow().protect.is_empty());
+    }
+
+    /// 6д(iii-b): the driver harness with the conntrack family
+    /// registered — the run packet is the standard fixture TCP packet
+    /// (10.0.0.1:1111 → 10.0.0.2:443); `track: Some(..)` makes the run
+    /// keyed (the track inserted under the fixture key), `None` —
+    /// trackless. The feed packets ride the globals `FEED0..`.
+    fn run_with_conntrack(
+        script: &str,
+        calls: Vec<LuaDesyncCall>,
+        track: Option<Track>,
+        feed_pkts: &[Vec<u8>],
+    ) -> (u8, ConntrackHandle, Rc<RefCell<DesyncSession>>, Lua) {
+        let binding = driver_binding(None, None);
+        let clock: crate::conntrack::ConntrackClock = Rc::new(|| 1000);
+        binding.borrow_mut().clock = Some(clock);
+        let lua = Lua::new();
+        let session = Rc::new(RefCell::new(DesyncSession::new()));
+        let lua_states = Rc::new(RefCell::new(LuaStateRegistry::default()));
+        register_desync_functions(&lua, session.clone()).expect("register");
+        register_conntrack_functions(&lua, session.clone(), binding.clone(), lua_states.clone())
+            .expect("register conntrack");
+        lua.load(script).exec().expect("script");
+        for (i, pkt) in feed_pkts.iter().enumerate() {
+            set_bin(&lua, &format!("FEED{i}"), pkt);
+        }
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: calls,
+            ..Default::default()
+        };
+        let pkt = tcp_pkt(1000, b"hello");
+        let dis = Dissect::parse(&pkt, false);
+        let key = ConnKey::extract(&dis).expect("TCP fixture");
+        let has_track = track.is_some();
+        if let Some(tr) = track {
+            binding.borrow_mut().pool.insert_track_for_test(key, tr);
+        }
+        let mut ps = mk_ps(&dp, None);
+        ps.track_key = has_track.then_some(key);
+        let mut buf = [0u8; 64];
+        let mut handles = DesyncHandles {
+            server: false,
+            ifin: None,
+            ifout: None,
+            replay_piece: 0,
+            replay_piece_count: 0,
+            reasm_offset: 0,
+            mod_buf: &mut buf,
+            mod_len: 0,
+        };
+        let mut backend = LuaDesyncBackend::new(&lua, session.clone(), lua_states);
+        let v = lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"hello",
+            &binding,
+        );
+        (v, binding, session, lua)
+    }
+
+    /// A SECOND run over the SAME runtime handles (the slot-reset
+    /// test — parity :986 overwrite). Trackless, the fixture packet.
+    fn rerun_with_conntrack(
+        lua: &Lua,
+        binding: &ConntrackHandle,
+        session: &Rc<RefCell<DesyncSession>>,
+        script: &str,
+        calls: Vec<LuaDesyncCall>,
+    ) -> u8 {
+        lua.load(script).exec().expect("script");
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: calls,
+            ..Default::default()
+        };
+        let pkt = tcp_pkt(1000, b"hello");
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(&dp, None); // trackless
+        let mut buf = [0u8; 64];
+        let mut handles = DesyncHandles {
+            server: false,
+            ifin: None,
+            ifout: None,
+            replay_piece: 0,
+            replay_piece_count: 0,
+            reasm_offset: 0,
+            mod_buf: &mut buf,
+            mod_len: 0,
+        };
+        let lua_states = Rc::new(RefCell::new(LuaStateRegistry::default()));
+        let mut backend = LuaDesyncBackend::new(lua, session.clone(), lua_states);
+        lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"hello",
+            binding,
+        )
+    }
+
+    #[test]
+    fn adoption_trackless_run_rebinds_run_track() {
+        // the PRIMARY deobfuscation scenario (manual.md:2537-2551):
+        // the run is trackless; the technique feeds the packet and
+        // queues a cutoff — the drain rebinds the run slot BEFORE the
+        // cutoff application (design п.5), so the writes land on the
+        // adopted track (parity desync.c:1133-1142).
+        let feed = syn_pkt(2222, 8443);
+        let feed_key = ConnKey::extract(&Dissect::parse(&feed, false)).unwrap();
+        let (v, binding, session, _lua) = run_with_conntrack(
+            r#"
+            function a(ctx, desync)
+                local track, outgoing = conntrack_feed(FEED0)
+                if not track then error("feed failed") end
+                lua_cutoff(ctx)
+                return 0
+            end
+            "#,
+            vec![technique("a", &[])],
+            None,
+            &[feed],
+        );
+        assert_eq!(v, VERDICT_PASS);
+        // the adopted track exists with the cutoff writes landed on
+        // it (lua_cutoff default — BOTH directions)
+        let guard = binding.borrow();
+        let tr = guard.pool.track(&feed_key).expect("adopted track");
+        assert!(tr.b_lua_in_cutoff);
+        assert!(tr.b_lua_out_cutoff);
+        // the fixture key was never created (the run stayed trackless
+        // until the adoption)
+        assert!(guard.pool.track(&fixture_key()).is_none());
+        assert_eq!(guard.pool.len(), 1);
+        drop(guard);
+        // the slot drained (parity :1133 — the read consumes it)
+        assert!(session.borrow().adopt.is_none());
+    }
+
+    #[test]
+    fn adoption_with_track_does_not_adopt() {
+        // parity :3108 gate `!ctx->ctrack` — the run HAS a track: the
+        // host feed mutates the pool but does NOT adopt; the cutoff
+        // writes stay on the run track.
+        let feed = syn_pkt(2222, 8443);
+        let feed_key = ConnKey::extract(&Dissect::parse(&feed, false)).unwrap();
+        let (v, binding, session, _lua) = run_with_conntrack(
+            r#"
+            function a(ctx, desync)
+                local track, outgoing = conntrack_feed(FEED0)
+                if not track then error("feed failed") end
+                lua_cutoff(ctx)
+                return 0
+            end
+            "#,
+            vec![technique("a", &[])],
+            Some(track_tcp()),
+            &[feed],
+        );
+        assert_eq!(v, VERDICT_PASS);
+        let guard = binding.borrow();
+        // the cutoff landed on the RUN track (the fixture key)
+        let tr = guard.pool.track(&fixture_key()).expect("run track");
+        assert!(tr.b_lua_in_cutoff);
+        assert!(tr.b_lua_out_cutoff);
+        // the fed track exists (the pool mutated) but was NOT adopted
+        // — no cutoff writes on it
+        let fed = guard.pool.track(&feed_key).expect("fed track");
+        assert!(!fed.b_lua_in_cutoff);
+        assert!(!fed.b_lua_out_cutoff);
+        drop(guard);
+        assert!(session.borrow().adopt.is_none());
+    }
+
+    #[test]
+    fn adoption_second_feed_does_not_replace() {
+        // parity :3108 — the FIRST adoption sticks: the second feed
+        // mutates the pool but the slot stays; the drain takes the
+        // first track.
+        let feed0 = syn_pkt(2222, 8443);
+        let feed1 = syn_pkt(3333, 9443);
+        let key0 = ConnKey::extract(&Dissect::parse(&feed0, false)).unwrap();
+        let key1 = ConnKey::extract(&Dissect::parse(&feed1, false)).unwrap();
+        let (v, binding, session, _lua) = run_with_conntrack(
+            r#"
+            function a(ctx, desync)
+                local t0 = conntrack_feed(FEED0)
+                local t1 = conntrack_feed(FEED1)
+                if not t0 or not t1 then error("feed failed") end
+                lua_cutoff(ctx)
+                return 0
+            end
+            "#,
+            vec![technique("a", &[])],
+            None,
+            &[feed0, feed1],
+        );
+        assert_eq!(v, VERDICT_PASS);
+        let guard = binding.borrow();
+        // both feeds created their records
+        assert_eq!(guard.pool.len(), 2);
+        // the cutoff landed on the FIRST (adopted) track only
+        let tr0 = guard.pool.track(&key0).unwrap();
+        assert!(tr0.b_lua_in_cutoff);
+        let tr1 = guard.pool.track(&key1).unwrap();
+        assert!(!tr1.b_lua_in_cutoff);
+        drop(guard);
+        assert!(session.borrow().adopt.is_none());
+    }
+
+    #[test]
+    fn adoption_slot_resets_at_next_run() {
+        // parity :986 — the run entry OVERWRITES the slot: a stale
+        // adoption (previous-run residue) never leaks into the next
+        // one; the protect list resets with it.
+        let feed = syn_pkt(2222, 8443);
+        let (v, binding, session, lua) = run_with_conntrack(
+            r#"
+            function a(ctx, desync)
+                local track, _ = conntrack_feed(FEED0)
+                if not track then error("feed failed") end
+                return 0
+            end
+            "#,
+            vec![technique("a", &[])],
+            None,
+            &[feed],
+        );
+        assert_eq!(v, VERDICT_PASS);
+        assert_eq!(binding.borrow().pool.len(), 1);
+        // inject a STALE adoption + protect residue
+        session.borrow_mut().adopt = Some(AdoptedTrack {
+            key: fixture_key(),
+            incoming: true,
+        });
+        session.borrow_mut().protect = vec![999_999];
+        // the second run (trackless, the technique feeds NOTHING):
+        // the arming (prepare_args) resets the slot + the protect
+        let v2 = rerun_with_conntrack(
+            &lua,
+            &binding,
+            &session,
+            r#"
+            function a(ctx, desync)
+                return 0
+            end
+            "#,
+            vec![technique("a", &[])],
+        );
+        assert_eq!(v2, VERDICT_PASS);
+        assert!(session.borrow().adopt.is_none());
+        assert!(session.borrow().protect.is_empty());
     }
 }

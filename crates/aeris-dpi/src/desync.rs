@@ -2626,6 +2626,23 @@ pub enum CutoffRequest {
     Lua { b_in: bool, b_out: bool },
 }
 
+/// 6д(iii-b): the adoption slot payload — parity the `ctx->ctrack`/
+/// `ctx->incoming` pair the host `conntrack_feed` writes when the
+/// run is trackless (lua.c:3107-3113: `ctx->ctrack = ctrack;
+/// ctx->incoming = bReverse`), drained by the driver after each
+/// successful technique call (desync.c:1133-1142).
+#[derive(Debug, Clone, Copy)]
+pub struct AdoptedTrack {
+    /// The adopted track's pool key (6д(iii) design п.3: the host
+    /// derives it from the dissect — direct hit/SYN/UDP creation →
+    /// the direct key, reverse hit/SYN-ACK → the swapped one).
+    pub key: ConnKey,
+    /// Parity `ctx->incoming` (lua.c:3111 — the feed's reverse flag:
+    /// the adopted connection's direction sense; the driver rebinds
+    /// `b_incoming` with it — desync.c:1138).
+    pub incoming: bool,
+}
+
 /// The injected Lua surface of [`lua_desync_run`].
 pub trait DesyncBackend {
     /// Parity argument-table build (desync.c:1036-1074): called ONCE
@@ -2666,6 +2683,16 @@ pub trait DesyncBackend {
     /// — the writes persist). Default: no requests (mock backends).
     fn take_cutoff_requests(&mut self) -> Vec<CutoffRequest> {
         Vec::new()
+    }
+
+    /// 6д(iii-b): drain the adoption slot (parity desync.c:1133-1142
+    /// — the reference reads `ctx->ctrack` after every successful
+    /// call; the host `conntrack_feed` wrote it mid-call, lua.c:3107-
+    /// 3113). The driver rebinds the run slot (track key + incoming
+    /// direction + positions) with the payload. Default: `None`
+    /// (mock backends — no Lua surface, nothing can adopt).
+    fn take_adopted(&mut self) -> Option<AdoptedTrack> {
+        None
     }
 
     /// Parity `lua_reconstruct_dissect` (desync.c:1177): rebuild the
@@ -2887,6 +2914,23 @@ fn run_track<R>(
     }
 }
 
+/// Parity desync.c:976-977 (and the :1140-1141 rebind): the
+/// direction-selected positions — `(b_incoming ^ server)` picks the
+/// server end as `pos`. 6д(iii-b): OWNED copies (the adoption drain
+/// rebinds them; a pool reference cannot outlive its borrow
+/// section).
+fn select_dir_positions(
+    tpos: Option<&Positions>,
+    b_incoming: bool,
+    server: bool,
+) -> (Option<Position>, Option<Position>) {
+    match tpos {
+        Some(t) if b_incoming ^ server => (Some(t.server), Some(t.client)),
+        Some(t) => (Some(t.client), Some(t.server)),
+        None => (None, None),
+    }
+}
+
 /// Parity `desync()` (desync.c:935-1202) — the driver mechanics with
 /// the Lua surface injected ([`DesyncBackend`]). Returns the verdict;
 /// `handles.mod_len` carries the parity `len_mod_pkt` (updated by a
@@ -2904,13 +2948,13 @@ fn run_track<R>(
 ///
 /// Divergences (structural, D-36):
 ///
-/// 1. The :1133-1142 ctrack-rebind branch is NOT transcribed YET
-///    (6д(iii-b) lands the adoption channel): in (a) the run slot is
-///    the KEY resolved at the run entry — a technique cannot attach a
-///    new track mid-run (no `conntrack_feed` host exists yet; the
-///    prolog feed mutates the existing track in place — the position
-///    reads see the updates through the pool). The reference's own
-///    comment marks the branch unreachable in replay mode.
+/// 1. 6д(iii-b): the :1133-1142 ctrack-rebind branch IS transcribed
+///    — the adoption channel ([`DesyncBackend::take_adopted`], the
+///    host `conntrack_feed` writes the slot mid-call). The run slot
+///    is the KEY (never a pool reference); the drain copies the
+///    adopted positions into a local (a pool reference cannot
+///    outlive its borrow section). The reference's own comment marks
+///    the branch unreachable in replay mode (replay keeps a track).
 /// 2. The DLOG family is dropped (4c decision 4).
 /// 3. The :974 `tpos` fallback is already baked into the prolog
 ///    (Aeris prolog :933-934 — `tpos.or(track.positions)`), so the
@@ -2929,7 +2973,9 @@ where
 {
     // 6д(iii-a): the run-slot identity (captured at the call site —
     // parity `ctx->ctrack` set at the run entry, desync.c:986).
-    let track_key = run.track_key;
+    // 6д(iii-b): MUTABLE — the adoption drain rebinds it
+    // (parity :1133-1142).
+    let mut track_key = run.track_key;
     // parity :961-975: the cutoff fast path.
     let cutoff_hit = run_track(binding, track_key, |tr| {
         tr.is_some_and(|tr| {
@@ -2940,12 +2986,13 @@ where
         return VERDICT_PASS;
     }
     // parity :976-977: the direction selection (divergence 3: the
-    // tpos fallback is resolved).
-    let (pos, rpos) = match run.tpos.as_ref() {
-        Some(t) if b_incoming ^ handles.server => (Some(&t.server), Some(&t.client)),
-        Some(t) => (Some(&t.client), Some(&t.server)),
-        None => (None, None),
-    };
+    // tpos fallback is resolved). 6д(iii-b): OWNED position copies —
+    // the adoption drain rebinds them from the adopted track's
+    // positions (parity :1139-1141); a pool reference cannot outlive
+    // its borrow section. `b_incoming` mutates with the drain too
+    // (parity :1138 — the adopted connection's direction sense).
+    let mut b_incoming = b_incoming;
+    let (mut pos, rpos) = select_dir_positions(run.tpos.as_ref(), b_incoming, handles.server);
 
     let dp = run.dp;
     // parity :981/:1191-1192: no Lua functions → PASS.
@@ -2978,7 +3025,7 @@ where
             });
             if voluntary {
                 // :1005-1006: voluntary cutoff — stays cut.
-            } else if check_pos_cutoff(pos, range) {
+            } else if check_pos_cutoff(pos.as_ref(), range) {
                 // :1007-1018: position cutoff — stays cut.
             } else {
                 b_cutoff_all = false; // :1020-1021
@@ -3023,8 +3070,8 @@ where
             sdport: run.sdport,
             l7payload: run.l7payload,
             l7proto: run.l7proto,
-            pos,
-            rpos,
+            pos: pos.as_ref(),
+            rpos: rpos.as_ref(),
             tpos: run.tpos.as_ref(),
             track: tr.as_deref(),
             replay_piece: handles.replay_piece,
@@ -3050,12 +3097,49 @@ where
             } else {
                 &call.range_out
             }; // :1085
-            if check_pos_range(pos, range) {
+            if check_pos_range(pos.as_ref(), range) {
                 // :1086
                 if l7_payload_match(run.l7payload, call.payload_type) {
                     // :1095
                     // parity :1099-1129: the call block.
                     let call_result = backend.call_technique(call, &instance, func_n);
+                    // 6д(iii-b): the adoption drain FIRST — parity
+                    // :1133-1142 (the SUCCESS path; the reference err
+                    // path skips the rebind). Ordering vs the cutoff
+                    // application below: manual.md:2549 — the script
+                    // feeds conntrack_feed THEN queues the cutoff
+                    // writes; they must land on the adopted track.
+                    if call_result.is_ok()
+                        && track_key.is_none()
+                        && let Some(adopted) = backend.take_adopted()
+                    {
+                        // parity :1136: replay mode keeps a run
+                        // track — adoption unreachable there.
+                        // The adopted positions are COPIED into a
+                        // temporary (a pool reference cannot
+                        // outlive its borrow section).
+                        let positions =
+                            run_track(binding, Some(adopted.key), |tr| tr.map(|t| t.positions));
+                        if let Some(tp) = positions {
+                            track_key = Some(adopted.key);
+                            b_incoming = adopted.incoming; // parity :1138
+                            let (p, _r) =
+                                select_dir_positions(Some(&tp), b_incoming, handles.server);
+                            // parity :1139-1141: `pos` rebinds.
+                            // `rpos` — the reference recomputes it
+                            // too (:1141), but NO post-drain reader
+                            // exists in the transcription: the
+                            // argument table is built ONCE before
+                            // pass 2 (:1036-1074) — storing it
+                            // would be a dead store.
+                            pos = p;
+                        }
+                        // defensive: the adopted track vanished
+                        // from the pool between the adoption and
+                        // the drain (impossible under the protect
+                        // list — a purge cannot remove it) → the
+                        // run slot stays trackless.
+                    }
                     // 6б divergence ([`CutoffRequest`]): apply the
                     // cutoff writes queued during the call —
                     // INCLUDING a FAILED one (parity: the reference
@@ -3064,7 +3148,8 @@ where
                     // the next loop pass reads the cutoff state,
                     // :1083). 6д(iii-a): the track rides the keyed
                     // borrow section (the reference writes through
-                    // `ctx->ctrack` directly).
+                    // `ctx->ctrack` directly). 6д(iii-b): the key may
+                    // be the ADOPTED one (the drain above).
                     run_track(binding, track_key, |tr| {
                         apply_cutoff_requests(backend.take_cutoff_requests(), tr, dp.n);
                     });
@@ -3075,10 +3160,6 @@ where
                         // parity :1197-1201: err → pass unmodified.
                         Err(_) => return VERDICT_PASS,
                     }
-                    // divergence 1 (6д(iii-a)): the :1133-1142 ctrack
-                    // rebind is NOT transcribed yet — the run slot is
-                    // the KEY; the adoption channel (host feed) lands
-                    // with 6д(iii-b).
                 }
                 // :1097/:1144-1145: DLOG — dropped.
             }

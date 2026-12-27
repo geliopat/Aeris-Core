@@ -1070,9 +1070,11 @@ const STUB_FUNCTIONS: &[&str] = &[
     // `timer_del`/`timer_info`/`timer_enum` — 4 names) LEFT this
     // list — the real implementations landed in
     // `timer::register_timer_functions`.
-    // conntrack / info
-    "conntrack_feed", // 6д(iii): lands with the conntrack binding
-    "get_ifaddrs",    // 10g: Win32 GetAdaptersAddresses FFI
+    // NOTE (10e-единца 6д(iii-b)): `conntrack_feed` LEFT this list —
+    // the real implementation landed in
+    // `desync_lua::register_conntrack_functions`.
+    // info
+    "get_ifaddrs", // 10g: Win32 GetAdaptersAddresses FFI
 ];
 
 /// The sandboxed Lua runtime. Single-threaded ownership (the slice
@@ -1427,6 +1429,20 @@ impl LuaRuntime {
         // (unbound until the engine wiring injects it — divergence 1)
         timer::register_timer_functions(&self.lua, self.timers.clone(), self.timer_clock.clone())
             .expect("timer host functions");
+        // 10e-единца 6д(iii-b): the conntrack host family
+        // (conntrack_feed — parity lua.c:3064-3125): the run session
+        // (the adoption gate) + the binding holder (the pool + the
+        // disable/server flags + the clock) + the `lua_state`
+        // registry (the purge report drops the stale tables). The
+        // clock stays unbound until the engine wiring (10g) injects
+        // it — the honest-error discipline (the timer clock).
+        desync_lua::register_conntrack_functions(
+            &self.lua,
+            self.desync_session.clone(),
+            self.conntrack.clone(),
+            self.lua_states.clone(),
+        )
+        .expect("conntrack host functions");
         // parity lua_init_static_modules: NEVER (no interpreter mode,
         // divergence 17). Metatables: mlua userdata __gc is automatic.
 
