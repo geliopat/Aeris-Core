@@ -1,0 +1,15 @@
+[package]
+name = "aeris-dpi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# Typed errors without secret leakage (workspace convention).
+thiserror = "=2.0.18"
+
+# Slice 10a (stage 10 CONTRACT): parameter/profile model + winws2
+# strategy grammar only. PURE RUST, zero new graph nodes: the only
+# dependency (thiserror =2.0.18) is already pinned in the workspace
+# lock graph. Capture (WinDivert FFI) and the Lua runtime land in
+# later slices (10d/10c) with their own dependency accounting.
