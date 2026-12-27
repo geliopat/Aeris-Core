@@ -106,6 +106,18 @@
 //!   single-segment allowance is derived from bytes (`div_ceil` MSS),
 //!   and a FIN-only outstanding flight gets no probe (the mipstack tail
 //!   record carries `dataSize` zero there).
+//! - The pacing gate (C.7e e-1b) binds at drain-point granularity: the
+//!   schedule is a token bucket refilled at the pacing rate (the
+//!   controller's own rate when it owns one, else the Linux window
+//!   formula `max(cwnd, flight) x ratio / srtt`; the optional
+//!   [`EngineConfig::with_max_pacing_rate`] ceiling caps every
+//!   controller), and each flush may release whole segments up to the
+//!   accrued credit - the remainder leaves on the tick-grid retry.
+//!   The reference schedules per-segment deadline wakes with bounded
+//!   catch-up debt (mipstack `pacingNext`/`pacingScheduleBase`); this
+//!   engine keeps the same rate grammar and debt cap (initial burst
+//!   worth) but no per-segment deadline. Retransmissions and probes
+//!   ride their own paths, never the paced drain.
 //! - A close before the handshake completed aborts with a reset
 //!   instead of the reference's unconditional FIN (the dial-only
 //!   machine has no transition for the FIN of a connection that never
@@ -121,6 +133,12 @@ use crate::state::{self, ConnSnapshot, SegmentView, TCP_TIME_WAIT_NS, TcpState};
 use crate::tcp::{DEFAULT_MSS, Flags, MAX_SACK_BLOCKS, SackBlock, SynOptions};
 use crate::timer::{RetransmitTimer, TCP_LINGER_NS, TickOutcome, WaitState};
 use crate::xmit::{AckInput, SndQueue, TlpInput, TxControl, tail_loss_probe_delay};
+
+/// Data segments that ride free before the pacing gate binds
+/// (mipstack `tcpPacingInitialBurst`, congestion.go:22). A short
+/// flight is never paced; after the burst the token-bucket budget
+/// governs the drain point.
+const PACING_INITIAL_BURST_SEGMENTS: u64 = 10;
 
 /// Why a connection stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +197,15 @@ pub struct EngineConfig {
     /// [`crate::tcp::MAX_WND_SCALE`] (the wire field is 4 bits).
     /// Private: an internal detail of the wiring.
     ws: Option<u8>,
+    /// The socket pacing ceiling in bytes/second (mipstack
+    /// `MaximumPacingRate`, congestion_api.go:370): a profile-level cap
+    /// on EVERY controller's pacing rate (mipstack
+    /// `TestMaximumPacingRateLimitsEveryController`). `None` (default)
+    /// = no ceiling; the gate also ignores non-positive/NaN values
+    /// (mipstack: zero = unlimited). Set with
+    /// [`EngineConfig::with_max_pacing_rate`]. Private: an internal
+    /// detail of the wiring.
+    max_pacing_rate: Option<f64>,
 }
 
 impl EngineConfig {
@@ -222,6 +249,7 @@ impl EngineConfig {
             congestion: CongestionAlgorithm::default(),
             cc_config,
             ws: None,
+            max_pacing_rate: None,
         })
     }
 
@@ -246,6 +274,17 @@ impl EngineConfig {
     #[must_use]
     pub fn with_window_scale(mut self, shift: u8) -> Self {
         self.ws = Some(shift.min(crate::tcp::MAX_WND_SCALE));
+        self
+    }
+
+    /// Cap the pacing rate at `rate_bps` bytes/second (C.7e e-1b;
+    /// mipstack `MaximumPacingRate` parity). The cap bounds EVERY
+    /// controller's pacing rate; non-positive/NaN values disable it
+    /// (mipstack: zero = unlimited). The default (unset) carries no
+    /// ceiling.
+    #[must_use]
+    pub fn with_max_pacing_rate(mut self, rate_bps: f64) -> Self {
+        self.max_pacing_rate = Some(rate_bps);
         self
     }
 }
@@ -353,6 +392,18 @@ pub struct Engine {
     /// 3063). Stamped at every data transmission and retransmission;
     /// cleared when the flight drains (SND.UNA catches SND.NXT).
     last_sent_ns: Option<u64>,
+    // --- pacing gate state (C.7e e-1b) ---
+    /// Data segments sent so far: the initial-burst exemption counts
+    /// them (mipstack `pacingSegments`).
+    pacing_segments: u64,
+    /// The token-bucket credit in bytes (refilled at the pacing rate,
+    /// capped at the initial-burst debt).
+    pacing_credit: f64,
+    /// When the credit last refilled (the drain-point anchor).
+    pacing_last_ns: Option<u64>,
+    /// The last flush was truncated by the pacing budget with data
+    /// still queued: the tick grid retries the drain.
+    pacing_limited: bool,
     // --- deadlines ---
     delayed_ack_due_ns: Option<u64>,
     time_wait_due_ns: Option<u64>,
@@ -461,6 +512,10 @@ impl Engine {
             last_ack_activity_ns: None,
             last_data_ns: None,
             last_sent_ns: None,
+            pacing_segments: 0,
+            pacing_credit: 0.0,
+            pacing_last_ns: None,
+            pacing_limited: false,
             delayed_ack_due_ns: None,
             time_wait_due_ns: None,
             linger_due_ns: None,
@@ -806,6 +861,10 @@ impl Engine {
     }
 
     fn flush(&mut self, now_ns: u64) {
+        // The pacing budget for this drain point (C.7e e-1b): the
+        // bytes the schedule allows now (infinite while the gate is
+        // inactive - burst exemption, no sample, no rate).
+        let mut budget = self.pacing_budget(now_ns);
         loop {
             if self.snd.queued_bytes() == 0 {
                 self.blocked = false;
@@ -829,7 +888,33 @@ impl Engine {
                 return;
             }
             let room = space.min(self.send_mss);
-            let avail = unsent.min(room);
+            let mut avail = unsent.min(room);
+            // The pacing bound (documented drain-point granularity,
+            // C.7e e-1b): the schedule allows `budget` bytes at this
+            // drain point; a truncated flush leaves the remainder for
+            // the tick-grid retry. The cut releases WHOLE segments
+            // only (mipstack groups whole quanta): a partial cut
+            // below one MSS stays queued.
+            if budget.is_finite() {
+                let allowed = budget.floor();
+                if allowed < 1.0 {
+                    // Pacing-limited: the peer window is NOT closed,
+                    // the schedule simply has no credit yet.
+                    self.blocked = false;
+                    self.pacing_limited = true;
+                    return;
+                }
+                let capped = avail.min(allowed as u32);
+                if capped < avail {
+                    let whole = (capped / self.send_mss) * self.send_mss;
+                    if whole == 0 {
+                        self.blocked = false;
+                        self.pacing_limited = true;
+                        return;
+                    }
+                    avail = whole;
+                }
+            }
             let start = self.snd_nxt;
             let end = start.add(Size::from_raw(avail));
             // The range stays within the queued span: SND.NXT never
@@ -866,6 +951,13 @@ impl Engine {
             // TLP base (C.7e e-1a): this segment is the newest
             // outstanding send - the probe deadline measures from it.
             self.last_sent_ns = Some(now_ns);
+            // Pacing accounting (C.7e e-1b): one segment consumed the
+            // schedule; the credit pays for its bytes.
+            self.pacing_segments = self.pacing_segments.saturating_add(1);
+            if budget.is_finite() {
+                budget -= avail as f64;
+                self.pacing_credit = (self.pacing_credit - avail as f64).max(0.0);
+            }
             self.snd_nxt = end;
             self.blocked = false;
         }
@@ -1004,6 +1096,89 @@ impl Engine {
         // Keepalive (synchronized, not closing).
         if self.cfg.keepalive.is_some() && self.is_synchronized() && !self.closed {
             self.check_keepalive(now_ns);
+        }
+        // Pacing drain retry (C.7e e-1b): a budget-truncated flush
+        // leaves the remainder queued; the tick grid re-attempts the
+        // drain as credit accrues (the drain-point granularity is the
+        // documented divergence from mipstack's deadline schedule).
+        if self.pacing_limited
+            && self.is_synchronized()
+            && !self.closed
+            && self.snd.queued_bytes() > 0
+        {
+            self.flush(now_ns);
+        }
+    }
+
+    // ==================== pacing gate (C.7e e-1b) ====================
+
+    /// The pacing budget for one drain point: the token-bucket credit
+    /// in bytes after the elapsed-time refill (C.7e e-1b). Infinite
+    /// while the gate is inactive (burst exemption, no RTT sample, or
+    /// no computable rate).
+    fn pacing_budget(&mut self, now_ns: u64) -> f64 {
+        self.pacing_limited = false;
+        if !self.pacing_gate_active() {
+            // The exemption phase carries no accounting (mipstack: the
+            // first burst segments ride free; the schedule starts zero
+            // at the first paced send).
+            self.pacing_last_ns = None;
+            return f64::INFINITY;
+        }
+        let rate = self.pacing_rate_bps();
+        if !rate.is_finite() || rate <= 0.0 {
+            self.pacing_last_ns = None;
+            return f64::INFINITY;
+        }
+        if let Some(last_ns) = self.pacing_last_ns {
+            let elapsed_ns = now_ns.saturating_sub(last_ns) as f64;
+            self.pacing_credit += rate * elapsed_ns / 1_000_000_000.0;
+        }
+        // The debt cap (mipstack `maximumDebt` scales with the initial
+        // burst): idle time never buys more than the burst worth.
+        let cap = PACING_INITIAL_BURST_SEGMENTS as f64 * f64::from(self.send_mss.max(1));
+        self.pacing_credit = self.pacing_credit.min(cap);
+        self.pacing_last_ns = Some(now_ns);
+        self.pacing_credit
+    }
+
+    /// Whether the pacing gate binds this connection: established,
+    /// past the initial burst, with an RTT sample (the rate formula
+    /// needs it).
+    fn pacing_gate_active(&self) -> bool {
+        self.established
+            && self.pacing_segments >= PACING_INITIAL_BURST_SEGMENTS
+            && self.timer.rtt().has_sample()
+    }
+
+    /// The pacing rate in bytes/second (mipstack grammar, C.7e e-1b):
+    /// the controller's own rate when it owns one (`pacing_rate()` > 0,
+    /// the BBR family), else the Linux window formula
+    /// `max(cwnd, flight) × ratio / srtt` (ratio 2.0 in early slow
+    /// start, 1.2 otherwise - `windowPacingRate` parity). The profile
+    /// ceiling caps every controller (`limitPacingRate`).
+    fn pacing_rate_bps(&self) -> f64 {
+        let own = self.tx.pacing_rate();
+        let model = if own.is_finite() && own > 0.0 {
+            own
+        } else {
+            let srtt_ns = self.timer.rtt().srtt_ns();
+            if srtt_ns == 0 {
+                return 0.0;
+            }
+            let window = self.tx.cwnd();
+            let flight = self.tx.flight(self.snd_una, self.snd_nxt);
+            let rate_window = window.max(flight);
+            let ratio = if window < self.tx.ssthresh() / 2 {
+                2.0
+            } else {
+                1.2
+            };
+            f64::from(rate_window) * ratio / (srtt_ns as f64 / 1_000_000_000.0)
+        };
+        match self.cfg.max_pacing_rate {
+            Some(cap) if cap.is_finite() && cap > 0.0 => model.min(cap),
+            _ => model,
         }
     }
 
@@ -2189,6 +2364,103 @@ mod tests {
         eng.ingest(&peer_ack(ISS + 2101, 4096), 550_000_000);
         eng.tick(601_000_000);
         assert!(eng.take_outbox().is_empty());
+    }
+
+    // ==================== pacing gate (C.7e e-1b) ====================
+
+    /// A connected engine with the handshake RTT sample and a socket
+    /// pacing ceiling, advertising a wide receive window so the
+    /// congestion window - not the peer - bounds the flight.
+    fn connected_capped(mss: u32, handshake_ns: u64, cap_bps: f64) -> Engine {
+        let cfg = config(mss, true, None).with_max_pacing_rate(cap_bps);
+        let mut eng = Engine::dial(cfg, 0);
+        eng.take_outbox();
+        let syn_ack = InSegment {
+            seq: v(PEER_SEQ),
+            ack: v(ISS + 1),
+            flags: Flags::SYN | Flags::ACK,
+            window: 65_535,
+            payload: &[],
+            sack_blocks: &[],
+            syn: Some(syn_opts(mss, true)),
+        };
+        eng.ingest(&syn_ack, handshake_ns);
+        eng.take_outbox();
+        eng
+    }
+
+    #[test]
+    fn pacing_ceiling_bounds_the_paced_flight() {
+        // A 10 KB/s ceiling: the initial burst (10 segments) rides
+        // free, then the schedule releases exactly one whole MSS per
+        // 100 ms of accrued credit - the tick grid carries the
+        // remainder (drain-point granularity, documented divergence).
+        let mut eng = connected_capped(1000, 100_000_000, 10_000.0);
+        let first: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
+        eng.write(&first, 1_000_000);
+        // The burst exemption: all ten segments go out at once (the
+        // initial cwnd is exactly ten MSS).
+        assert_eq!(eng.take_outbox().len(), 10, "the initial burst");
+        // The flight resolves; the schedule keeps running.
+        eng.ingest(&peer_ack(ISS + 10_001, 65_535), 50_000_000);
+        eng.take_outbox();
+        // A second write at t=60ms: only 10 ms of credit accrued
+        // (100 bytes) - below one MSS, so nothing goes out and the
+        // flush marks itself pacing-limited.
+        let more: Vec<u8> = (10_000..12_000u32).map(|i| i as u8).collect();
+        eng.write(&more, 60_000_000);
+        assert!(eng.take_outbox().is_empty(), "the schedule has no credit");
+        // The 160ms tick: 100 ms more accrued (1000 bytes) - exactly
+        // one whole segment releases.
+        eng.tick(160_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1, "one paced segment");
+        assert_eq!(out[0].seq, v(ISS + 10_001));
+        assert_eq!(out[0].payload, more[..1000]);
+        // The remainder stays queued until the next credit.
+        eng.tick(260_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1, "the next paced segment");
+        assert_eq!(out[0].seq, v(ISS + 11_001));
+        assert_eq!(out[0].payload, more[1000..]);
+    }
+
+    #[test]
+    fn pacing_budget_is_exempt_during_the_initial_burst() {
+        // The gate binds only past the burst with a live sample:
+        // before that the budget is unbounded and carries no
+        // accounting (mipstack: the first segments ride free).
+        let mut eng = connected_with_rtt(1000, true, 100_000_000);
+        assert!(
+            eng.pacing_budget(1_000_000).is_infinite(),
+            "the burst phase"
+        );
+        // Past the burst the budget is finite (no credit yet).
+        eng.pacing_segments = PACING_INITIAL_BURST_SEGMENTS;
+        assert!(eng.pacing_budget(2_000_000).is_finite());
+        // Idle time never buys more than the burst worth: ten seconds
+        // of idle at any rate above the cap saturate at 10 MSS.
+        eng.pacing_last_ns = Some(0);
+        let budget = eng.pacing_budget(10_000_000_000);
+        assert_eq!(budget, 10_000.0, "the debt cap holds");
+    }
+
+    #[test]
+    fn pacing_rate_applies_the_ceiling_to_the_window_formula() {
+        // The window-formula rate (cwnd owns no pacing rate under
+        // CUBIC) far exceeds the ceiling; the ceiling caps it.
+        let plain = connected_with_rtt(1000, true, 100_000_000);
+        let uncapped = plain.pacing_rate_bps();
+        assert!(
+            uncapped > 50_000.0,
+            "the raw window formula, got {uncapped}"
+        );
+        let capped = connected_capped(1000, 100_000_000, 50_000.0);
+        assert_eq!(capped.pacing_rate_bps(), 50_000.0);
+        // A non-positive ceiling disables the cap (mipstack: zero is
+        // unlimited), leaving the raw formula.
+        let off = connected_capped(1000, 100_000_000, 0.0);
+        assert_eq!(off.pacing_rate_bps(), uncapped);
     }
 
     // ==================== PMTUD (C.7d2) ====================

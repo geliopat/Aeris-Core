@@ -488,6 +488,14 @@ impl TxControl {
         self.controller.cwnd()
     }
 
+    /// The controller's own pacing rate in bytes/second; `0.0` means
+    /// window-controlled (the caller falls back to the Linux window
+    /// formula, C.7e e-1b).
+    #[must_use]
+    pub fn pacing_rate(&self) -> f64 {
+        self.controller.pacing_rate()
+    }
+
     /// The current slow-start threshold in bytes (owned by the selected
     /// controller, C.7a).
     #[must_use]
