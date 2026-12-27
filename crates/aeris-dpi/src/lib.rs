@@ -133,12 +133,21 @@
 //!   desync.c:395-557 with the RST builder desync.c:442-484,
 //!   `replay_queue` desync.c:2330-2375 — injection via the
 //!   [`RawSink`] trait, wired in unit 6);
+//! - [`pipeline`]: the packet pipeline — parity `dpi_desync_icmp_packet`
+//!   / `dpi_desync_ip_packet` / `dpi_desync_packet_play` /
+//!   `dpi_desync_packet` (desync.c:2063-2326, 10e-единца 6д(ii)):
+//!   the ICMP/IP lanes, the L4 dispatch (the UDP branch is the
+//!   documented placeholder of the UDP unit) and the single packet
+//!   entry (rate-limited ipcache purge); the TCP branch composes
+//!   the prolog/play/tail units; the reasm-complete drain runs at
+//!   the pipeline level (divergence 2 — safe-Rust ownership forbids
+//!   the reference's inline reentrant form);
 //! - [`timer`]: the named timer pool + the `timer_*` host family —
 //!   parity `timer.c` + `lua.c:3888-4015` (10e-единца 6д(i)):
 //!   millisecond periods, one-shot timers, the fire scheduling with
 //!   the bulk-activation protection and the dirty-pass restart, the
 //!   injected clock (divergence 1 — the engine wiring lands the real
-//!   source in 6д(ii));
+//!   source, 10g);
 //! - [`checksum`]: internet checksums — parity `checksum.c`
 //!   (RFC 1071 transcription of the Linux `do_csum` optimisation,
 //!   the `csum_*_magic` pseudo-header family, the `*_fix_checksum`
@@ -331,6 +340,7 @@ pub mod lists;
 pub mod lua;
 pub mod lua_runtime;
 pub mod packet_queue;
+pub mod pipeline;
 pub mod profile;
 pub mod protocol;
 pub mod ranges;

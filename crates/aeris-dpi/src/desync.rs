@@ -767,7 +767,14 @@ pub fn pass_verdict(b_reverse_fixed: bool, verdict: u8) -> u8 {
 pub fn play_prolog<'a>(
     pool: &'a mut ConntrackPool,
     entries: &'a [ProfileEntry<'a>],
-    ipcache: &'a mut IpCache,
+    // 6д(ii): INDEPENDENT lifetime — the cache is read/written inside
+    // the prolog only (the hostname is cloned into the owned `host`,
+    // :886; nothing borrows the cache out). Tying it to `'a` forced
+    // the caller's `ctx.ipcache` reborrow to live as long as the
+    // returned `PlayState<'a>`, clashing with the pipeline's second
+    // reborrow for `tcp_packet_tail` (same packet). Relaxing it is
+    // strictly more permissive — existing callers are unaffected.
+    ipcache: &mut IpCache,
     params: &PrologParams,
     dis: &Dissect<'_>,
     tpos: Option<Positions>,
@@ -1433,15 +1440,20 @@ pub fn process_retrans_fail<S: RawSink + ?Sized>(
 /// receives the replay offset accounting and writes the modified
 /// packet into `mod_buf`, returning `(verdict, modlen)`. The pipeline
 /// itself (the recursive `dpi_desync_packet_play` re-injection) is
-/// the runtime unit's concern (10e-единца 6) — 4c models the
-/// queue/verdict/offset control flow.
+/// 6д(ii) — [`crate::pipeline::dpi_desync_packet_play`] IS the real
+/// callback; 4c models the queue/verdict/offset control flow.
 ///
 /// Divergences: the reference stacks a fixed `RECONSTRUCT_MAX_SIZE`
 /// buffer (params.h:49 — 65536); Aeris takes the scratch slice from
 /// the caller (same budget discipline — the callback contract:
 /// `modlen <= mod_buf.len()`). The `send_delayed`-style aggregation
 /// keeps the reference `b &=` shape: EVERY packet is attempted even
-/// after a failure (no short-circuit).
+/// after a failure (no short-circuit). 6д(ii): the callback carries
+/// the injection [`RawSink`] as its LAST argument — the reference's
+/// `dpi_desync_packet_play` reaches the sink globally (nfqws
+/// `rawsend`); the injected-sink pipeline cannot capture it in the
+/// closure (this function holds the borrow across the callback), so
+/// the sink travels per call (same divergence family as 4c).
 pub fn replay_queue<S, F>(
     sink: &mut S,
     q: &mut RawPacketQueue,
@@ -1460,6 +1472,7 @@ where
         Option<&Positions>, // parity tpos snapshot
         &[u8],              // parity packet
         &mut [u8],          // parity mod buffer
+        &mut S,             // injection sink (6д(ii))
     ) -> (u8, usize), // parity (verdict, modlen)
 {
     let count = q.count();
@@ -1494,6 +1507,7 @@ where
             rp.tpos.as_ref(),
             &rp.packet,
             mod_buf,
+            sink,
         );
         // parity :2356-2369: the verdict switch (other values — no
         // action, parity has no default arm).
@@ -1634,6 +1648,13 @@ pub struct TcpPlayResult<'a, 'd> {
     /// ONE per packet: the reverse and forward branches are mutually
     /// exclusive and each fires the fail counter at most once.
     pub auto_hostlist: Option<AutoHostlistOutcome>,
+    /// 6д(ii): the reasm session COMPLETED on this packet (parity
+    /// :1690 `ReasmIsFull`) — the pipeline must drain the track's
+    /// delayed queue through the real play callback and finish the
+    /// session (parity :1692-1693). Always `false` except the
+    /// `TcpContinuation::Drop` reasm-complete path (design decision 2
+    /// — the inline re-injection moved to the pipeline level).
+    pub reasm_replay: bool,
 }
 
 /// Parity `HostFailPoolPurgeRateLimited` (pools.c:110-119): purge the
@@ -1683,10 +1704,13 @@ pub fn host_fail_pool_purge_rate_limited(
 ///    surface; non-UTF-8 bytes go through `from_utf8_lossy`). BOTH
 ///    extraction sites clear the buffer FIRST (parity protocol.c:693 /
 ///    :342) — a failed extraction leaves an EMPTY host.
-/// 6. The replay re-injection ([`replay_queue`] play closure + mod
-///    buffer) is threaded from the pipeline (4c decision 1: the
-///    recursion `dpi_desync_packet_play` is the runtime unit's
-///    concern).
+/// 6. The replay re-injection (parity :1692 `replay_queue`) MOVED to
+///    the pipeline level (6д(ii) design decision 2): the reasm-
+///    complete path reports [`TcpPlayResult::reasm_replay`] and
+///    returns the RAW DROP; the pipeline drains the track's delayed
+///    queue through the real play callback where the pool borrow is
+///    dead (safe-Rust ownership forbids the reentrant closure form —
+///    the reference reaches the conntrack pool globally).
 /// 7. `TLSRecordLen(dis->data_payload)` at :1674 reads the record
 ///    length unconditionally (UB on a short payload — unreachable: CH
 ///    detection requires len >= 6); the total mapping treats a missing
@@ -1695,8 +1719,11 @@ pub fn host_fail_pool_purge_rate_limited(
 /// Caller contract: `fail_pools`/`last_purge` run parallel to
 /// `entries` (4c decision 2 — the profile-index pattern); `dp_index`
 /// is resolved by a successful prolog.
+// parity note: the argument count mirrors the reference's parameter
+// bundle (params globals folded into explicit arguments — 4c decision
+// 4); grouping them would obscure the parity mapping.
 #[allow(clippy::too_many_arguments)]
-pub fn tcp_packet_play<'a, 'd, S, F>(
+pub fn tcp_packet_play<'a, 'd, S>(
     mut ps: PlayState<'a>,
     replay_piece_count: usize,
     fwmark: u32,
@@ -1709,22 +1736,9 @@ pub fn tcp_packet_play<'a, 'd, S, F>(
     last_purge: &mut [u64],
     now: SystemTime,
     sink: &mut S,
-    mod_buf: &mut [u8],
-    play: F,
 ) -> TcpPlayResult<'a, 'd>
 where
     S: RawSink + ?Sized,
-    F: FnMut(
-        usize,              // parity replay piece index
-        usize,              // parity piece count
-        usize,              // parity reasm offset
-        u32,                // parity fwmark_orig
-        Option<&str>,       // parity ifin
-        Option<&str>,       // parity ifout
-        Option<&Positions>, // parity tpos snapshot
-        &[u8],              // parity packet
-        &mut [u8],          // parity mod buffer
-    ) -> (u8, usize), // parity (verdict, modlen)
 {
     let b_replay = replay_piece_count != 0;
     // parity :1543.
@@ -2050,6 +2064,7 @@ where
                         return TcpPlayResult {
                             continuation: TcpContinuation::Rediscover { ps, rdata },
                             auto_hostlist,
+                            reasm_replay: false,
                         };
                     }
                 }
@@ -2082,20 +2097,20 @@ where
                         return TcpPlayResult {
                             continuation: TcpContinuation::Rediscover { ps, rdata },
                             auto_hostlist,
+                            reasm_replay: false,
                         };
                     }
                     // parity :1690-1694: the session completed —
-                    // replay the delayed queue through the
-                    // pipeline, then finish.
-                    if tr.reasm_client.is_full() {
-                        let _ = replay_queue(sink, &mut tr.delayed, play, mod_buf);
-                        reasm_client_fin(tr, sink);
-                    }
+                    // 6д(ii) design decision 2: the delayed-queue
+                    // drain + `reasm_client_fin` run at the PIPELINE
+                    // level (divergence 6); report the trigger.
+                    let reasm_replay = tr.reasm_client.is_full();
                     // parity :1695: the RAW DROP — the `pass:`
                     // shield is bypassed.
                     return TcpPlayResult {
                         continuation: TcpContinuation::Drop,
                         auto_hostlist,
+                        reasm_replay,
                     };
                 }
             }
@@ -2122,6 +2137,7 @@ where
     TcpPlayResult {
         continuation: TcpContinuation::Rediscover { ps, rdata },
         auto_hostlist,
+        reasm_replay: false,
     }
 }
 
@@ -2413,7 +2429,11 @@ pub fn tcp_packet_tail<'a, 'd, S, F>(
 ) -> u8
 where
     S: RawSink + ?Sized,
-    F: FnMut(&PlayState<'_>, &[u8]) -> u8,
+    // 6д(ii): the executor takes `&mut PlayState` — the real
+    // `desync()` driver ([`lua_desync_run`]) mutates the track state
+    // (cutoff flags, rediscovery writes); the reference passes the
+    // `conntrack *` through (`desync(ctrack, ...)`, desync.c:1713).
+    F: FnMut(&mut PlayState<'_>, &[u8]) -> u8,
 {
     match continuation {
         // parity :1695: the RAW DROP — the shield is bypassed.
@@ -2430,7 +2450,10 @@ where
                 return pass_verdict(ps.b_reverse_fixed, ps.verdict);
             }
             // parity :1713: the desync() call site (prothesized).
-            ps.verdict = desync_call(&ps, rdata.as_bytes());
+            // The executor mutates the play state (track cutoff/
+            // rediscovery writes) and returns the raw verdict.
+            let desync_verdict = desync_call(&mut ps, rdata.as_bytes());
+            ps.verdict = desync_verdict;
             // parity :1715-1716: the pass shield.
             pass_verdict(ps.b_reverse_fixed, ps.verdict)
         }
@@ -4605,7 +4628,7 @@ mod tests {
         let b = replay_queue(
             &mut sink,
             &mut q,
-            |i, _count, offset, _fwmark_orig, _ifin, _ifout, _tpos, _packet, mb| {
+            |i, _count, offset, _fwmark_orig, _ifin, _ifout, _tpos, _packet, mb, _sk| {
                 seen_offsets.push((i, offset));
                 let v = verdicts[vi];
                 vi += 1;
@@ -4663,7 +4686,7 @@ mod tests {
         let b = replay_queue(
             &mut sink,
             &mut q,
-            |_i, _count, offset, _fo, _fi, _fo2, _tpos, _packet, _mb| {
+            |_i, _count, offset, _fo, _fi, _fo2, _tpos, _packet, _mb, _sk| {
                 seen_offsets.push(offset);
                 // first packet DROPs, second PASSes
                 if seen_offsets.len() == 1 {
@@ -4718,7 +4741,7 @@ mod tests {
         let b = replay_queue(
             &mut sink,
             &mut q,
-            |_i, _count, _offset, _fo, _fi, _fo2, _tpos, _packet, _mb| {
+            |_i, _count, _offset, _fo, _fi, _fo2, _tpos, _packet, _mb, _sk| {
                 attempts += 1;
                 (VERDICT_PASS, 0)
             },
@@ -4852,7 +4875,7 @@ mod tests {
     /// Стандартная обвязка оркестрации: одна запись профиля, интерфейсы
     /// и часы фиксированы.
     #[allow(clippy::too_many_arguments)]
-    fn run_play<'a, 'd, S, F>(
+    fn run_play<'a, 'd, S>(
         ps: PlayState<'a>,
         replay_piece_count: usize,
         fwmark: u32,
@@ -4862,22 +4885,9 @@ mod tests {
         pools: &mut [HostFailPool],
         purge: &mut [u64],
         sink: &mut S,
-        mod_buf: &mut [u8],
-        play: F,
     ) -> TcpPlayResult<'a, 'd>
     where
         S: RawSink + ?Sized,
-        F: FnMut(
-            usize,
-            usize,
-            usize,
-            u32,
-            Option<&str>,
-            Option<&str>,
-            Option<&Positions>,
-            &[u8],
-            &mut [u8],
-        ) -> (u8, usize),
     {
         let entries = [ProfileEntry {
             profile: dp,
@@ -4896,8 +4906,6 @@ mod tests {
             purge,
             now_t(),
             sink,
-            mod_buf,
-            play,
         )
     }
 
@@ -4905,6 +4913,9 @@ mod tests {
     /// `TcpPlayResult` — заём track завершён, трек можно inspected).
     struct PlayView {
         is_drop: bool,
+        /// 6д(ii): триггер диссча отложенной очереди на уровне
+        /// пайплайна (решение 2 дизайна).
+        reasm_replay: bool,
         l7payload: L7Payload,
         l7proto: L7Proto,
         host: String,
@@ -4914,9 +4925,11 @@ mod tests {
 
     fn view(res: TcpPlayResult<'_, '_>) -> PlayView {
         let auto = res.auto_hostlist;
+        let reasm_replay = res.reasm_replay;
         match res.continuation {
             TcpContinuation::Drop => PlayView {
                 is_drop: true,
+                reasm_replay,
                 l7payload: L7Payload::Unknown,
                 l7proto: L7Proto::Unknown,
                 host: String::new(),
@@ -4925,6 +4938,7 @@ mod tests {
             },
             TcpContinuation::Rediscover { ps, rdata } => PlayView {
                 is_drop: false,
+                reasm_replay,
                 l7payload: ps.l7payload,
                 l7proto: ps.l7proto,
                 host: ps.host,
@@ -4933,22 +4947,6 @@ mod tests {
             },
         }
     }
-
-    // Тип колбэка play unavoidably широкий (9 параметров паритета
-    // replay_queue) — отдельного публичного типа-псевдонима для теста
-    // не вводим (тестовая обвязка, не API).
-    #[allow(clippy::type_complexity)]
-    const PASS_CB: fn(
-        usize,
-        usize,
-        usize,
-        u32,
-        Option<&str>,
-        Option<&str>,
-        Option<&Positions>,
-        &[u8],
-        &mut [u8],
-    ) -> (u8, usize) = |_i, _c, _o, _fm, _fi, _fo, _tp, _pk, _mb| (VERDICT_PASS, 0);
 
     #[test]
     fn tcp_play_reverse_probe_detects_server_hello() {
@@ -4963,7 +4961,6 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let v = view(run_play(
             ps,
             0,
@@ -4974,8 +4971,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(!v.is_drop);
         assert_eq!(v.l7payload, L7Payload::TlsServerHello);
@@ -5005,7 +5000,6 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let v = view(run_play(
             ps,
             0,
@@ -5016,8 +5010,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(!v.is_drop);
         // счётчик увеличен (порог 3 по умолчанию → Counted).
@@ -5031,7 +5023,6 @@ mod tests {
         let dp = DesyncProfile::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let mk = |seq_last: u32| {
             let mut track = Track::fresh();
             track.hostname_ah_check = true;
@@ -5058,8 +5049,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(!v.is_drop);
         assert_eq!(pools[0].counter_of("bad.example"), Some(1));
@@ -5081,8 +5070,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink2,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(!v2.is_drop);
         assert_eq!(pools[0].counter_of("bad.example"), Some(1)); // без изменений
@@ -5108,7 +5095,6 @@ mod tests {
         // предыстория: счётчик уже есть — сброс должен его удалить.
         pools[0].note_fail("bad.example", now_t(), 60, 10);
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let v = view(run_play(
             ps,
             0,
@@ -5119,8 +5105,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(!v.is_drop);
         assert_eq!(pools[0].counter_of("bad.example"), None);
@@ -5143,23 +5127,12 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let params = PlayParams {
             server: true,
             ..Default::default()
         };
         let v = view(run_play(
-            ps,
-            0,
-            0,
-            &dis,
-            &dp,
-            &params,
-            &mut pools,
-            &mut purge,
-            &mut sink,
-            &mut mod_buf,
-            PASS_CB,
+            ps, 0, 0, &dis, &dp, &params, &mut pools, &mut purge, &mut sink,
         ));
         assert!(!v.is_drop);
         assert_eq!(pools[0].counter_of("bad.example"), None);
@@ -5177,7 +5150,6 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let v = view(run_play(
             ps,
             0,
@@ -5188,8 +5160,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(!v.is_drop);
         assert_eq!(v.l7payload, L7Payload::TlsClientHello);
@@ -5213,23 +5183,12 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let params = PlayParams {
             desync_fwmark: 0x22,
             ..Default::default()
         };
         let v = view(run_play(
-            ps,
-            0,
-            0x11,
-            &dis,
-            &dp,
-            &params,
-            &mut pools,
-            &mut purge,
-            &mut sink,
-            &mut mod_buf,
-            PASS_CB,
+            ps, 0, 0x11, &dis, &dp, &params, &mut pools, &mut purge, &mut sink,
         ));
         assert!(v.is_drop); // parity :1695 — RAW DROP
         // сессия запущена: ожидаемый размер = полная запись, принято 20.
@@ -5254,7 +5213,7 @@ mod tests {
     }
 
     #[test]
-    fn tcp_play_forward_ch_reasm_completes_replays_and_fins() {
+    fn tcp_play_forward_ch_reasm_completes_reports_replay_and_drops() {
         let dp = DesyncProfile::default();
         let mut track = fwd_track(1000);
         let ch = tls_ch_with_sni(b"example.com");
@@ -5263,7 +5222,6 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         // вызов 1: partial → сессия + очередь + DROP.
         let pkt1 = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, chunk1);
         let dis1 = Dissect::parse(&pkt1, false);
@@ -5278,16 +5236,16 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(v1.is_drop);
+        assert!(!v1.reasm_replay);
         // позиции продвинуты пайплайном (здесь — вручную): seq +20.
         track.positions.client.seq_last = 1020;
         track.positions.client.pos = 1020;
         track.positions.client.uppos_prev = 1019;
-        // вызов 2: хвост → сессия полная → replay + fin + DROP.
-        let replay_log = std::cell::RefCell::new(Vec::<(usize, usize, usize)>::new());
+        // вызов 2: хвост → сессия полная → RAW DROP + триггер диссча
+        // (6д(ii) решение 2: инлайн-replay/фин перенесены на уровень
+        // пайплайна — диссч покрывается тестами pipeline.rs).
         let pkt2 = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, chunk2);
         let dis2 = Dissect::parse(&pkt2, false);
         let ps2 = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
@@ -5301,21 +5259,14 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            |i, c, o, _fm, _fi, _fo, _tp, _pk, _mb| {
-                replay_log.borrow_mut().push((i, c, o));
-                (VERDICT_PASS, 0)
-            },
         ));
         assert!(v2.is_drop);
-        // replay: оба пакета очереди, offset по seq (1000 → 1020).
-        assert_eq!(*replay_log.borrow(), vec![(0, 2, 0), (1, 2, 20)]);
-        // fin: сессия сброшена, очередь drained.
-        assert!(track.reasm_client.is_empty());
-        assert_eq!(track.reasm_client_payload, L7Payload::Unknown);
-        assert_eq!(track.delayed.count(), 0);
-        // play-колбэк вернул PASS для обоих → rawsend_rp через sink.
-        assert_eq!(sink.sent.len(), 2);
+        assert!(v2.reasm_replay);
+        // сессия полная, очередь НЕ дренирована, fin НЕ вызван,
+        // в sink ничего не отправлено (диссч — забота пайплайна).
+        assert!(track.reasm_client.is_full());
+        assert_eq!(track.delayed.count(), 2);
+        assert!(sink.sent.is_empty());
     }
 
     #[test]
@@ -5333,23 +5284,12 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let params = PlayParams {
             reasm_payload_disable: L7PMask(1u64 << L7Payload::TlsClientHello as u64),
             ..Default::default()
         };
         let v = view(run_play(
-            ps,
-            0,
-            0,
-            &dis,
-            &dp,
-            &params,
-            &mut pools,
-            &mut purge,
-            &mut sink,
-            &mut mod_buf,
-            PASS_CB,
+            ps, 0, 0, &dis, &dp, &params, &mut pools, &mut purge, &mut sink,
         ));
         assert!(!v.is_drop);
         assert_eq!(v.l7payload, L7Payload::TlsClientHello);
@@ -5370,7 +5310,6 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let v = view(run_play(
             ps,
             0,
@@ -5381,8 +5320,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(!v.is_drop);
         assert_eq!(v.l7payload, L7Payload::HttpReq);
@@ -5417,7 +5354,6 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let v = view(run_play(
             ps,
             0,
@@ -5428,8 +5364,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         // parity :1684-1688: reasm_cancel_rediscover.
         assert!(!v.is_drop);
@@ -5456,7 +5390,6 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let v = view(run_play(
             ps,
             0,
@@ -5467,8 +5400,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         // parity :1675: goto rediscover — l7payload остаётся CH,
         // хост НЕ извлечён, сессия пуста.
@@ -5497,7 +5428,6 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let v = view(run_play(
             ps,
             1, // replay_piece_count != 0 → replay-режим
@@ -5508,8 +5438,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(!v.is_drop);
         assert_eq!(v.l7payload, L7Payload::TlsClientHello);
@@ -5528,7 +5456,6 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         // SYN с CH-пейлоадом — ветки пропускаются.
         let mut track = fwd_track(1000);
         let ch = tls_ch_with_sni(b"example.com");
@@ -5545,8 +5472,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(!v.is_drop);
         assert_eq!(v.l7payload, L7Payload::Empty);
@@ -5565,8 +5490,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(!v2.is_drop);
         assert_eq!(v2.l7payload, L7Payload::Empty);
@@ -5579,7 +5502,6 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         // дельта == 1 → MTProto-проба выполняется.
         let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, &fixture);
         let dis = Dissect::parse(&pkt, false);
@@ -5606,8 +5528,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(!v.is_drop);
         assert_eq!(v.l7payload, L7Payload::MtprotoInitial);
@@ -5637,8 +5557,6 @@ mod tests {
             &mut pools,
             &mut purge,
             &mut sink2,
-            &mut mod_buf,
-            PASS_CB,
         ));
         assert!(!v2.is_drop);
         assert_eq!(v2.l7payload, L7Payload::Unknown);
@@ -5678,7 +5596,6 @@ mod tests {
         let mut sink = MockSink::default();
         let mut pools = [HostFailPool::new()];
         let mut purge = [0u64];
-        let mut mod_buf = [0u8; 64];
         let params = PlayParams {
             now_boot: 100,
             ..Default::default()
@@ -5687,17 +5604,7 @@ mod tests {
         pools[0].note_fail("x.com", old, 60, 10);
         let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Empty);
         let v = view(run_play(
-            ps,
-            0,
-            0,
-            &dis,
-            &dp,
-            &params,
-            &mut pools,
-            &mut purge,
-            &mut sink,
-            &mut mod_buf,
-            PASS_CB,
+            ps, 0, 0, &dis, &dp, &params, &mut pools, &mut purge, &mut sink,
         ));
         assert!(!v.is_drop);
         assert!(pools[0].is_empty()); // purge выполнен
@@ -5706,17 +5613,7 @@ mod tests {
         pools[0].note_fail("y.com", old, 60, 10);
         let ps2 = mk_ps(false, &dp, Some(&mut track), L7Payload::Empty);
         let v2 = view(run_play(
-            ps2,
-            0,
-            0,
-            &dis,
-            &dp,
-            &params,
-            &mut pools,
-            &mut purge,
-            &mut sink,
-            &mut mod_buf,
-            PASS_CB,
+            ps2, 0, 0, &dis, &dp, &params, &mut pools, &mut purge, &mut sink,
         ));
         assert!(!v2.is_drop);
         assert_eq!(pools[0].len(), 1);

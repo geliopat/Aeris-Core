@@ -533,6 +533,29 @@ impl<'a> Dissect<'a> {
         })
     }
 
+    // -- ICMP field accessors (only when the L4 header was parsed) -----
+    // 6д(ii): the ICMP lane reads the type/code for the attached-
+    // packet gate (desync.c:2086-2100) and the `dp_find` match data.
+
+    /// ICMP type (parity `icmp46.icmp_type`). `None` = no L4 parsed —
+    /// divergence (structural): the reference dereferences through a
+    /// possibly-missing pointer (UB); the lane maps that case to the
+    /// 0xFF «no ICMP filter» sentinel (IP-lane semantics).
+    #[inline]
+    pub fn icmp_type(&self) -> Option<u8> {
+        let l4 = self.l4();
+        ((self.proto == IPPROTO_ICMP || self.proto == IPPROTO_ICMPV6) && !l4.is_empty())
+            .then(|| l4[0])
+    }
+
+    /// ICMP code (parity `icmp46.icmp_code`); `None` — как [`Self::icmp_type`].
+    #[inline]
+    pub fn icmp_code(&self) -> Option<u8> {
+        let l4 = self.l4();
+        ((self.proto == IPPROTO_ICMP || self.proto == IPPROTO_ICMPV6) && l4.len() >= 2)
+            .then(|| l4[1])
+    }
+
     /// UDP source/destination ports and length (parity `extract_ports`
     /// via `uh_sport`/`uh_dport`; the length is `uh_len`).
     #[inline]

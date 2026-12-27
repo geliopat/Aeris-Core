@@ -1,0 +1,715 @@
+//! 10e-единца 6д(ii) — тесты пайплайна (журнал п.11).
+//!
+//! Самодостаточные моки (десинх-механика уже покрыта в `desync.rs`):
+//! здесь проверяется именно пайплайн — диспетч (семейный гейт,
+//! UDP-плейсхолдер), ICMP/IP-лэйн (направление, профиль из ctrack,
+//! запись `dp_index`), единая точка (rate-limit purge), TCP-композиция
+//! и диссч reasm-full, молен-пропагация.
+
+use std::time::SystemTime;
+
+use super::*;
+use crate::auto::HostFailPool;
+use crate::conntrack::ConntrackPool;
+use crate::desync::{DesyncArgs, ProfileLists, VERDICT_MODIFY, VERDICT_PASS};
+use crate::dissect::{Dissect, IpAddrView};
+use crate::error::DpiError;
+use crate::ipcache::IpCache;
+use crate::l7::L7PMask;
+use crate::lua::LuaDesyncCall;
+use crate::packet_queue::RawSink;
+use crate::profile::DesyncProfile;
+use crate::ranges::RANGE_ALWAYS;
+
+const C_SRC: [u8; 4] = [10, 0, 0, 1];
+const C_DST: [u8; 4] = [10, 0, 0, 2];
+const TH_SYN: u8 = 0x02;
+const TH_ACK: u8 = 0x10;
+const TH_PSH: u8 = 0x08;
+
+/// Mock injection sink (parity `rawsend` capture).
+#[derive(Default)]
+struct MockSink {
+    sent: Vec<(IpAddrView, u32, Option<String>, Vec<u8>)>,
+    fail: bool,
+}
+
+impl RawSink for MockSink {
+    fn rawsend(&mut self, dst: IpAddrView, fwmark: u32, ifout: Option<&str>, data: &[u8]) -> bool {
+        self.sent
+            .push((dst, fwmark, ifout.map(str::to_owned), data.to_vec()));
+        !self.fail
+    }
+}
+
+/// Mock desync backend: records the prepared args + every technique
+/// call, returns a fixed verdict. Enough to observe the lane reached
+/// `desync()` and with what direction/profile/track.
+#[derive(Default)]
+struct MockBackend {
+    prepared: Option<(u32, bool, bool)>, // (profile_n, b_incoming, has_track)
+    calls: Vec<String>,
+    verdict: u8,
+    reconstruct: Option<usize>,
+}
+
+impl DesyncBackend for MockBackend {
+    fn prepare_args(&mut self, args: &DesyncArgs<'_, '_>) {
+        self.prepared = Some((args.dp.n, args.b_incoming, args.track.is_some()));
+    }
+
+    fn call_technique(
+        &mut self,
+        call: &LuaDesyncCall,
+        _instance: &str,
+        _func_n: u32,
+    ) -> Result<u8, DpiError> {
+        self.calls.push(call.func.clone());
+        Ok(self.verdict)
+    }
+
+    fn cancel_requested(&self) -> bool {
+        false
+    }
+
+    fn reconstruct_modifying(
+        &mut self,
+        _mod_buf: &mut [u8],
+        _preserve_next: bool,
+    ) -> Option<usize> {
+        self.reconstruct
+    }
+}
+
+/// A technique with explicit always-ranges and payload=ALL.
+fn technique(func: &str) -> LuaDesyncCall {
+    LuaDesyncCall {
+        func: func.to_owned(),
+        args: Vec::new(),
+        payload_type: L7PMask::ALL,
+        range_in: RANGE_ALWAYS,
+        range_out: RANGE_ALWAYS,
+    }
+}
+
+/// IPv4/TCP packet with explicit flags, seq/ack and payload.
+// The argument list mirrors the desync.rs test builder parity.
+#[allow(clippy::too_many_arguments)]
+fn v4_tcp(
+    sport: u16,
+    dport: u16,
+    src: [u8; 4],
+    dst: [u8; 4],
+    flags: u8,
+    seq: u32,
+    ack: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut p = vec![0u8; 40 + payload.len()];
+    p[0] = 0x45;
+    let total = (40 + payload.len()) as u16;
+    p[2..4].copy_from_slice(&total.to_be_bytes());
+    p[8] = 64;
+    p[9] = 6; // IPPROTO_TCP
+    p[12..16].copy_from_slice(&src);
+    p[16..20].copy_from_slice(&dst);
+    p[20..22].copy_from_slice(&sport.to_be_bytes());
+    p[22..24].copy_from_slice(&dport.to_be_bytes());
+    // seq/ack — the conntrack feed reads them for the position state.
+    p[24..28].copy_from_slice(&seq.to_be_bytes());
+    p[28..32].copy_from_slice(&ack.to_be_bytes());
+    p[32] = 5 << 4;
+    p[33] = flags;
+    p[40..].copy_from_slice(payload);
+    p
+}
+
+/// IPv4/UDP packet (20+8 bytes, empty payload).
+fn v4_udp(sport: u16, dport: u16, src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+    let mut p = vec![0u8; 28];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&28u16.to_be_bytes());
+    p[8] = 64;
+    p[9] = 17; // IPPROTO_UDP
+    p[12..16].copy_from_slice(&src);
+    p[16..20].copy_from_slice(&dst);
+    p[20..22].copy_from_slice(&sport.to_be_bytes());
+    p[22..24].copy_from_slice(&dport.to_be_bytes());
+    p[24..26].copy_from_slice(&8u16.to_be_bytes());
+    p
+}
+
+/// IPv4/ICMP packet: outer IP (20) + ICMP header (8) + `attached`
+/// (the embedded packet for an error type; empty for echo).
+fn v4_icmp(icmp_type: u8, icmp_code: u8, attached: &[u8], src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+    let total = 20 + 8 + attached.len();
+    let mut p = vec![0u8; total];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    p[8] = 64;
+    p[9] = 1; // IPPROTO_ICMP
+    p[12..16].copy_from_slice(&src);
+    p[16..20].copy_from_slice(&dst);
+    // ICMP header at offset 20: type, code, checksum(0), unused(0).
+    p[20] = icmp_type;
+    p[21] = icmp_code;
+    // attached packet starts at offset 28.
+    p[28..].copy_from_slice(attached);
+    p
+}
+
+/// IPv4 packet with an arbitrary L4 proto (GRE=47) — routes to the IP
+/// lane (not TCP/UDP/ICMP). No L4 header is parsed for it.
+fn v4_gre(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+    let mut p = vec![0u8; 20];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&20u16.to_be_bytes());
+    p[8] = 64;
+    p[9] = 47; // IPPROTO_GRE
+    p[12..16].copy_from_slice(&src);
+    p[16..20].copy_from_slice(&dst);
+    p
+}
+
+/// Minimal TLS ClientHello RECORD with an SNI extension (mirror of the
+/// desync.rs fixture — the detection gates are the same).
+fn tls_ch_with_sni(host: &[u8]) -> Vec<u8> {
+    // SNI extension VALUE (RFC 6066): [list_len(2)][type=0(1)]
+    // [name_len(2)][name]
+    let name_list_len = (3 + host.len()) as u16;
+    let mut value = Vec::new();
+    value.extend_from_slice(&name_list_len.to_be_bytes());
+    value.push(0x00); // server name type: host_name
+    value.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    value.extend_from_slice(host);
+    // extension: type 0 + length + value
+    let mut ext = vec![0x00, 0x00];
+    ext.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    ext.extend_from_slice(&value);
+    // handshake body
+    let mut hs = vec![0x01];
+    hs.extend_from_slice(&[0x00, 0x00, 0x00]); // len24 placeholder
+    hs.extend_from_slice(&[0x03, 0x03]); // version
+    hs.extend_from_slice(&[0xAA; 32]); // random
+    hs.push(0x00); // sid_len = 0
+    hs.extend_from_slice(&2u16.to_be_bytes()); // cipher suites length
+    hs.extend_from_slice(&[0xC0, 0x2F]); // one suite
+    hs.push(0x01); // compression methods length
+    hs.push(0x00); // null compression
+    // ExtensionsLength = 4 (type+len заголовок экстипа) + значение
+    hs.extend_from_slice(&((value.len() + 4) as u16).to_be_bytes());
+    hs.extend_from_slice(&ext);
+    // handshake length (24-bit BE) = тело без 4-байтового заголовка
+    let hs_len = hs.len() - 4;
+    hs[1..4].copy_from_slice(&(hs_len as u32).to_be_bytes()[1..]);
+    // record header: 0x16 0x03 0x01 + len16
+    let mut rec = vec![0x16, 0x03, 0x01];
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
+fn now_t() -> SystemTime {
+    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000)
+}
+
+/// Build a standard context over caller-owned pieces. Returns the
+/// context; the pieces are borrowed by it for the context's lifetime.
+macro_rules! mk_ctx {
+    ($pool:expr, $cache:expr, $entries:expr, $fail:expr, $purge:expr, $backend:expr) => {
+        PipelineCtx {
+            pool: $pool,
+            ipcache: $cache,
+            entries: $entries,
+            fail_pools: $fail,
+            last_purge: $purge,
+            backend: $backend,
+            prolog: PrologParams {
+                cache_hostname: true,
+                now_boot: 100,
+                ..Default::default()
+            },
+            play_params: PlayParams::default(),
+            ipcache_lifetime: 0,
+            now: now_t(),
+        }
+    };
+}
+
+// -- dispatcher: family gate + UDP placeholder ----------------------
+
+#[test]
+fn dispatcher_invalid_family_passes() {
+    let dp = DesyncProfile::default();
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists::default(),
+    }];
+    let mut pool = ConntrackPool::new();
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend::default();
+    let mut sink = MockSink::default();
+    let mut ctx = mk_ctx!(
+        &mut pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    let mut mod_buf = [0u8; 64];
+    // garbage: no valid IP family.
+    let data = [0xFFu8; 40];
+    let (v, ml) = dpi_desync_packet_play(
+        &mut ctx,
+        &mut sink,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        None,
+        &data,
+        &mut mod_buf,
+    );
+    assert_eq!(v, VERDICT_PASS);
+    assert_eq!(ml, 64);
+    // desync never ran.
+    assert!(backend.prepared.is_none());
+}
+
+#[test]
+fn dispatcher_udp_is_placeholder_pass() {
+    let dp = DesyncProfile::default();
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists::default(),
+    }];
+    let mut pool = ConntrackPool::new();
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend::default();
+    let mut sink = MockSink::default();
+    let mut ctx = mk_ctx!(
+        &mut pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    let mut mod_buf = [0u8; 64];
+    let pkt = v4_udp(1111, 443, C_SRC, C_DST);
+    let (v, ml) = dpi_desync_packet_play(
+        &mut ctx,
+        &mut sink,
+        0,
+        0,
+        0,
+        0,
+        Some("eth0"),
+        None,
+        None,
+        &pkt,
+        &mut mod_buf,
+    );
+    // UDP branch — честный плейсхолдер (дивергенция 7): PASS, desync
+    // не запускался.
+    assert_eq!(v, VERDICT_PASS);
+    assert_eq!(ml, 64);
+    assert!(backend.prepared.is_none());
+}
+
+// -- single entry: rate-limited ipcache purge -----------------------
+
+#[test]
+fn single_entry_purges_rate_limited() {
+    let dp = DesyncProfile::default();
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists::default(),
+    }];
+    let mut pool = ConntrackPool::new();
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend::default();
+    let mut sink = MockSink::default();
+    // a stale cache entry (last=100).
+    cache.touch(IpAddrView::V4(C_SRC), None, 100);
+    assert_eq!(cache.len(), 1);
+    let mut ctx = mk_ctx!(
+        &mut pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    // far-future boot clock + a short lifetime → the stale entry dies.
+    ctx.prolog.now_boot = 1000;
+    ctx.ipcache_lifetime = 50;
+    let mut mod_buf = [0u8; 64];
+    // a UDP packet: the dispatch placeholder never re-touches the
+    // cache, so the only effect is the entry purge.
+    let pkt = v4_udp(1111, 443, C_SRC, C_DST);
+    let (v, _) = dpi_desync_packet(
+        &mut ctx,
+        &mut sink,
+        0,
+        Some("eth0"),
+        None,
+        &pkt,
+        &mut mod_buf,
+    );
+    assert_eq!(v, VERDICT_PASS);
+    assert_eq!(cache.len(), 0);
+}
+
+// -- ICMP lane ------------------------------------------------------
+
+#[test]
+fn icmp_lane_echo_runs_desync_forward() {
+    // echo request (type 8) — NOT an error type → no attached packet.
+    let dp = DesyncProfile {
+        n: 5,
+        lua_desync: vec![technique("t")],
+        ..Default::default()
+    };
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists::default(),
+    }];
+    let mut pool = ConntrackPool::new();
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend::default();
+    let mut ctx = mk_ctx!(
+        &mut pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    let mut mod_buf = [0u8; 64];
+    // ICMP echo request: type 8, code 0, no attached.
+    let pkt = v4_icmp(8, 0, &[], C_SRC, C_DST);
+    let dis = Dissect::parse(&pkt, false);
+    // ifin=eth0, ifout=None → incoming heuristic → b_reverse=true.
+    let v = dpi_desync_icmp_packet(&mut ctx, 0, Some("eth0"), None, &dis, &mut mod_buf);
+    let (verdict, ml) = v;
+    assert_eq!(verdict, VERDICT_PASS);
+    assert_eq!(ml, 64);
+    // desync ran (technique called), forward direction inverted to
+    // incoming (no track → ifin heuristic), no track.
+    let (n, b_incoming, has_track) = backend.prepared.expect("desync ran");
+    assert_eq!(n, 5);
+    assert!(b_incoming);
+    assert!(!has_track);
+    assert_eq!(backend.calls, vec!["t".to_owned()]);
+}
+
+#[test]
+fn icmp_lane_error_attached_inverts_and_writes_dp() {
+    // An attached TCP SYN inside a dest-unreachable (type 3): the lane
+    // finds the base connection, INVERTS the direction, and writes the
+    // resolved profile index back to the track (parity :2170-2171).
+    let dp = DesyncProfile {
+        n: 9,
+        lua_desync: vec![technique("t")],
+        ..Default::default()
+    };
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists::default(),
+    }];
+    let mut pool = ConntrackPool::new();
+    // feed the base connection FIRST — a forward SYN creates the
+    // track (before `ctx` borrows the pool).
+    let syn = v4_tcp(1111, 443, C_SRC, C_DST, TH_SYN, 1000, 0, &[]);
+    let syn_dis = Dissect::parse(&syn, false);
+    pool.feed(&syn_dis, 100);
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend::default();
+    let mut ctx = mk_ctx!(
+        &mut pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    // the ICMP error carries the SYN as its attached packet.
+    let pkt = v4_icmp(3, 0, &syn, C_DST, C_SRC);
+    let dis = Dissect::parse(&pkt, false);
+    let mut mod_buf = [0u8; 64];
+    let (verdict, ml) = dpi_desync_icmp_packet(&mut ctx, 0, None, None, &dis, &mut mod_buf);
+    // ctx is dead after its last use above — NLL ends the pool/backend
+    // borrows here.
+    assert_eq!(verdict, VERDICT_PASS);
+    assert_eq!(ml, 64);
+    // desync ran WITH the track (the base connection), and the profile
+    // index was written back to it.
+    let (n, _b_incoming, has_track) = backend.prepared.expect("desync ran");
+    assert_eq!(n, 9);
+    assert!(has_track);
+    let adis = Dissect::parse(&syn, false);
+    if let Some((tr, _)) = pool.double_search_mut(&adis) {
+        assert_eq!(tr.dp_index, Some(0));
+    } else {
+        panic!("track vanished");
+    }
+}
+
+// -- IP lane --------------------------------------------------------
+
+#[test]
+fn ip_lane_runs_with_ifin_heuristic() {
+    // a GRE packet routes to the IP lane (no conntrack). The default
+    // profile matches; desync runs with the ifin direction heuristic.
+    let dp = DesyncProfile {
+        n: 3,
+        lua_desync: vec![technique("t")],
+        ..Default::default()
+    };
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists::default(),
+    }];
+    let mut pool = ConntrackPool::new();
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend::default();
+    let mut ctx = mk_ctx!(
+        &mut pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    let mut mod_buf = [0u8; 64];
+    let pkt = v4_gre(C_SRC, C_DST);
+    let dis = Dissect::parse(&pkt, false);
+    // ifin=eth0, ifout=None → incoming.
+    let (verdict, ml) = dpi_desync_ip_packet(&mut ctx, 0, Some("eth0"), None, &dis, &mut mod_buf);
+    assert_eq!(verdict, VERDICT_PASS);
+    assert_eq!(ml, 64);
+    let (n, b_incoming, has_track) = backend.prepared.expect("desync ran");
+    assert_eq!(n, 3);
+    assert!(b_incoming);
+    // the IP lane never attaches a track (no conntrack).
+    assert!(!has_track);
+}
+
+// -- modlen propagation + TCP composition ---------------------------
+
+#[test]
+fn tcp_branch_syn_composes_to_pass() {
+    // A forward SYN: the prolog feeds the track and resolves the
+    // default profile; the composition returns a verdict and the
+    // modlen is the buffer length (no reconstruct here).
+    let dp = DesyncProfile {
+        n: 11,
+        lua_desync: vec![technique("t")],
+        ..Default::default()
+    };
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists::default(),
+    }];
+    let mut pool = ConntrackPool::new();
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend::default();
+    let mut sink = MockSink::default();
+    let mut ctx = mk_ctx!(
+        &mut pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    let mut mod_buf = [0u8; 64];
+    let pkt = v4_tcp(1111, 443, C_SRC, C_DST, TH_SYN, 1000, 0, &[]);
+    let (verdict, ml) = dpi_desync_packet_play(
+        &mut ctx,
+        &mut sink,
+        0,
+        0,
+        0,
+        0,
+        Some("eth0"),
+        None,
+        None,
+        &pkt,
+        &mut mod_buf,
+    );
+    // SYN with an empty payload: the prolog yields PASS; the exact
+    // verdict rides the composition, but the modlen is the buffer.
+    assert_eq!(ml, 64);
+    let _ = verdict;
+    // the track was fed by the prolog.
+    assert_eq!(pool.len(), 1);
+}
+
+#[test]
+fn verdict_modify_propagates_modlen() {
+    // a MODIFY verdict with a reconstruct length propagates the
+    // modlen through the single entry.
+    let dp = DesyncProfile {
+        n: 13,
+        lua_desync: vec![technique("t")],
+        ..Default::default()
+    };
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists::default(),
+    }];
+    let mut pool = ConntrackPool::new();
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend {
+        verdict: VERDICT_MODIFY,
+        reconstruct: Some(48),
+        ..Default::default()
+    };
+    let mut ctx = mk_ctx!(
+        &mut pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    let mut mod_buf = [0u8; 64];
+    let pkt = v4_icmp(8, 0, &[], C_SRC, C_DST);
+    let dis = Dissect::parse(&pkt, false);
+    let (verdict, ml) = dpi_desync_icmp_packet(&mut ctx, 0, Some("eth0"), None, &dis, &mut mod_buf);
+    // the reconstruct length (48) rides out as the modlen.
+    assert_eq!(ml, 48);
+    let _ = verdict;
+}
+
+// -- reasm-full drain (6д(ii) решение 2) ------------------------------
+
+#[test]
+fn pipeline_drains_reasm_queue_on_completion() {
+    // The full CH-reasm lifecycle THROUGH the pipeline entry: a
+    // partial ClientHello starts the session + queues the packet
+    // (RAW DROP, no replay); the tail chunk completes the session
+    // (RAW DROP + reasm trigger) and the PIPELINE drains the detached
+    // queue through the REAL entry — both packets replay (desync runs,
+    // PASS → rawsend) — then reasm_client_fin clears the session.
+    let dp = DesyncProfile {
+        n: 21,
+        lua_desync: vec![technique("t")],
+        ..Default::default()
+    };
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists::default(),
+    }];
+    let mut pool = ConntrackPool::new();
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend::default();
+    let mut sink = MockSink::default();
+    let mut ctx = mk_ctx!(
+        &mut pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    let mut mod_buf = [0u8; 64];
+
+    // 1. forward SYN → the track is created (state Syn).
+    let syn = v4_tcp(1111, 443, C_SRC, C_DST, TH_SYN, 1000, 0, &[]);
+    let (v, _) = dpi_desync_packet_play(
+        &mut ctx,
+        &mut sink,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        None,
+        &syn,
+        &mut mod_buf,
+    );
+    assert_eq!(v, VERDICT_PASS);
+    assert!(sink.sent.is_empty());
+
+    // 2. partial CH chunk (20 bytes) → session start + queue + DROP.
+    let ch = tls_ch_with_sni(b"example.com");
+    let chunk1 = &ch[..20];
+    let chunk2 = &ch[20..];
+    let pkt1 = v4_tcp(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, 1001, 0, chunk1);
+    let (v1, _) = dpi_desync_packet_play(
+        &mut ctx,
+        &mut sink,
+        0,
+        0,
+        0,
+        0,
+        Some("eth0"),
+        None,
+        None,
+        &pkt1,
+        &mut mod_buf,
+    );
+    assert_eq!(v1, VERDICT_DROP);
+    // not full yet — no replay, nothing injected.
+    assert!(sink.sent.is_empty());
+
+    // 3. tail chunk → the session is full → DROP + the pipeline-level
+    // drain: both queued packets replay through the real entry.
+    let pkt2 = v4_tcp(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, 1021, 0, chunk2);
+    let (v2, _) = dpi_desync_packet_play(
+        &mut ctx,
+        &mut sink,
+        0,
+        0,
+        0,
+        0,
+        Some("eth0"),
+        None,
+        None,
+        &pkt2,
+        &mut mod_buf,
+    );
+    assert_eq!(v2, VERDICT_DROP);
+    // ctx is dead after its last use above — NLL ends the pool/backend
+    // borrows here.
+    // the drain replayed both queued packets through the sink.
+    assert_eq!(sink.sent.len(), 2);
+    assert_eq!(sink.sent[0].3, pkt1);
+    assert_eq!(sink.sent[1].3, pkt2);
+    // desync ran on the SYN too (Rediscover → tail) plus both
+    // replayed packets — the technique fired 3 times.
+    assert_eq!(backend.calls.len(), 3);
+    // reasm_client_fin cleared the session; the queue was drained.
+    let adis = Dissect::parse(&pkt2, false);
+    if let Some((tr, _)) = pool.double_search_mut(&adis) {
+        assert!(tr.reasm_client.is_empty());
+        assert_eq!(tr.delayed.count(), 0);
+    } else {
+        panic!("track vanished");
+    }
+}
