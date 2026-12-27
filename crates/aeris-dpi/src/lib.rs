@@ -86,6 +86,18 @@
 //! - [`sources`]: hostlist-auto registration checks (append-open
 //!   probe, gzip rejection — parity `nfqws.c` auto-list guard).
 //!
+//! ## Scope of 10d (WinDivert boundary + filter construction)
+//!
+//! - [`windivert_filter`]: WinDivert filter-string construction
+//!   (parity `wf_make_pf`/`wf_make_icf`/`wf_make_ipf`/`wf_make_filter`,
+//!   the intercept call site and the Jenks duplicate-instance hash);
+//! - the FFI boundary itself lives in the dedicated crate
+//!   `aeris-windivert` (wintun precedent; decision R10-D2: own FFI,
+//!   LGPL v3 branch, restricted load + TOFU pin, RAII handle);
+//! - the duplicate-filter mutex and the concurrent-open serialization
+//!   are slice 10g (core-service singleton concern); `--wf-save`
+//!   output is slice 10e/10g runtime.
+//!
 //! ## Deliberate divergences (documented, D-36 discipline)
 //!
 //! 1. **Option surface = Windows (CYGWIN) build**: Linux/BSD-only
@@ -226,6 +238,12 @@
 //!     `CallbackError { traceback, cause }`; script-error sink
 //!     lines strip the `\nstack traceback:` mlua appends (the
 //!     reference logs the raw error object — `lua_pcall(..., 0)`).
+//! 22. **WinDivert filter overflow is explicit** (slice 10d): beyond
+//!     `WINDIVERT_MAX` (16384) / `WINDIVERT_PORTFILTER_MAX` (4096)
+//!     the reference truncates silently via `snprintf`; Aeris raises
+//!     [`DpiError::FilterTooLarge`]. Further slice-10d divergences
+//!     (lazy `@file` resolution, UTF-8 raw files, canonical dedup key)
+//!     are documented in [`windivert_filter`]'s module header.
 //!
 //! [bol-van/zapret2]: https://github.com/bol-van/zapret2
 
@@ -248,6 +266,7 @@ pub mod profile;
 pub mod ranges;
 pub mod sources;
 pub mod tokenizer;
+pub mod windivert_filter;
 pub mod zstream;
 
 pub use args::{EngineArgs, StrategySet};

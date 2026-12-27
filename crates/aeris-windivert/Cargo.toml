@@ -1,0 +1,29 @@
+[package]
+name = "aeris-windivert"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# WinDivert FFI boundary (stage 10, slice 10d; owner decision R10-D2):
+# the official signed WinDivert.dll is loaded at runtime through the
+# documented API (LGPL v3 branch of the dual LGPLv3/GPLv2 license — see
+# docs/UPSTREAM-LICENSES.md: separately dynamically loaded binaries,
+# notices kept, unmodified binaries only; delivery of DLL/SYS is stage
+# 12, R10-D3 — this crate only LOADS). Source pin 479a87f in UPSTREAM.md
+# (include/windivert.h + dll/windivert.def, SHA256 registered in
+# UPSTREAM-LICENSES). Declarations verified against the pinned revision.
+# windows-sys supplies only the loader primitives — WinDivert itself is
+# not a Win32 API surface, so its symbols are resolved manually (the
+# aeris-wintun precedent, TUN-02).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.101.0", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }
+# TOFU hash pin of WinDivert.dll (R10-D2, wintun precedent WINTUN-SEC-1):
+# sha2 =0.10.9 is ALREADY in the lock graph (aeris-vmess/aeris-anytls;
+# DEPENDENCY-POLICY ledger entry PROTO-02 срез A) — reused pin, no new
+# graph nodes, no new upstream.
+sha2 = "=0.10.9"
+thiserror = "2"

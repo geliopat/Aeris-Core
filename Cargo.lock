@@ -448,6 +448,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeris-windivert"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "thiserror",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "aeris-wintun"
 version = "0.1.0"
 dependencies = [

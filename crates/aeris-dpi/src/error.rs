@@ -191,6 +191,28 @@ pub enum DpiError {
     /// not supported").
     #[error("gzipped auto hostlists are not supported: '{0}'")]
     AutoHostlistGzip(String),
+
+    // -- slice 10d (WinDivert filter construction) --
+    /// Slice 10d: no port/icmp/ipp/raw-part filter was specified
+    /// (parity `nfqws.c` intercept path: "windivert filter : must
+    /// specify port or/and partial raw filter").
+    #[error("windivert filter : must specify port or/and partial raw filter")]
+    FilterEmpty,
+
+    /// Slice 10d: the constructed filter (or a raw file source beyond
+    /// the `WINDIVERT_MAX` budget) exceeds the limit (lib.rs divergence
+    /// note 22: the reference truncates silently via `snprintf`, Aeris
+    /// fails explicitly).
+    #[error("windivert filter exceeds {max} bytes (got {len})")]
+    FilterTooLarge { len: usize, max: usize },
+
+    /// Slice 10d: a raw filter file source (`@path`) could not be read
+    /// (parity `load_file_or_exit`: "could not read '%s'").
+    #[error("could not read '{path}'")]
+    WindivertFilterFile {
+        path: String,
+        source: std::io::Error,
+    },
 }
 
 /// Manual `PartialEq`: every variant compares by its payload except
@@ -273,6 +295,15 @@ impl PartialEq for DpiError {
             ) => l1 == l2 && n1 == n2,
             (Self::AutoHostlistCannotCreate(a), Self::AutoHostlistCannotCreate(b)) => a == b,
             (Self::AutoHostlistGzip(a), Self::AutoHostlistGzip(b)) => a == b,
+            (Self::FilterEmpty, Self::FilterEmpty) => true,
+            (
+                Self::FilterTooLarge { len: l1, max: m1 },
+                Self::FilterTooLarge { len: l2, max: m2 },
+            ) => l1 == l2 && m1 == m2,
+            (
+                Self::WindivertFilterFile { path: p1, .. },
+                Self::WindivertFilterFile { path: p2, .. },
+            ) => p1 == p2,
             _ => false,
         }
     }

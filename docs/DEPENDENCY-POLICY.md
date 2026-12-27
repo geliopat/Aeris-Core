@@ -375,6 +375,49 @@ which, bstr, maybe-dangling); `cc`, `cfg-if`, `libc`, `pkg-config`,
   в гейтах 10c на изменённом графе; лицензии покрыты allowlist
   `deny.toml` (MIT/Apache-2.0/Zlib).
 
+## Учёт новых узлов графа — `aeris-windivert` (DPI, этап 10, подсрез 10d)
+
+Срез 10d вводит крейт `aeris-windivert` — FFI-границу загрузки пакетов
+(решение владельца R10-D2: собственная FFI-реализация по закреплённому
+`windivert.h`, ветка LGPL v3; прецедент `aeris-wintun` TUN-02 —
+доменно-агностичен, unsafe изолирован в модуле `platform`).
+
+| Пин (прямой) | Upstream | Лицензия | MSRV узла | Роль в runtime-дереве |
+| --- | --- | --- | --- | --- |
+| `windows-sys =0.101.0` (фичи: `Win32_Foundation`, `Win32_System_LibraryLoader`) | [microsoft/windows-rs](https://github.com/microsoft/windows-rs) | MIT OR Apache-2.0 | 1.85 | Примитивы Win32-загрузчика (restricted `LoadLibraryExW`, `GetLastError`) — тот же пин, что `aeris-ipc`/`aeris-store`/`aeris-dns` |
+| `sha2 =0.10.9` | [RustCrypto/hashes](https://github.com/RustCrypto/hashes) | MIT OR Apache-2.0 | — | TOFU-пин SHA-256 `WinDivert.dll` (прецедент WINTUN-SEC-1) |
+| `thiserror = "2"` | [dtolnay/thiserror](https://github.com/dtolnay/thiserror) | MIT OR Apache-2.0 | — | Типизированные ошибки FFI-границы |
+
+Присутствие в графе до среза: крейт НОВЫЙ (workspace-член), но
+**НОЛЬ новых узлов графа зависимостей** — сверено `git diff --
+Cargo.lock`: единственная запись `+9` строк — пакет `aeris-windivert`;
+все три пина уже были в графе (`windows-sys =0.101.0` — `aeris-ipc`/
+`aeris-store`/`aeris-dns`; `sha2 =0.10.9` — PROTO-02 срез A;
+`thiserror` — рабочий стол workspace). Набор фич `windows-sys
+0.101.0` — объединение требований (ребро фич, не узел); версии
+не изменились.
+
+Примечания:
+
+- **Разрешение минимальное**: лок-граф обновлялся обычным
+  `cargo check` (минимальное разрешение), НЕ `cargo generate-lockfile`
+  — существующие пины не тронуты.
+- **Unsafe-дисциплина**: `aeris-windivert` — целевая FFI-граница: в
+  отличие от `aeris-dpi` (`#![forbid(unsafe_code)]`) здесь unsafe
+  разрешён, но изолирован в модуле `platform` с SAFETY-документацией
+  на каждый вызов (прецедент `aeris-wintun`, TUN-02); фасад `lib.rs`
+  — без unsafe.
+- **MSRV**: максимум среди пинов — 1.85 (`windows-sys 0.101.0`) —
+  совместим с MSRV 1.89 проекта.
+- **Provenance**: API-поверхность WinDivert — ревизия
+  `479a87fda91b815cc978d70f8f4b1acf5b999148` (UPSTREAM.md), SHA256
+  зарегистрированы в [UPSTREAM-LICENSES](UPSTREAM-LICENSES.md);
+  код апстрима не копируется (чистая комната, D-26/D-40);
+  бинарники DLL/SYS в репозиторий не кладутся (доставка — стадия 12,
+  R10-D3); новые лицензии не появились — все три пина учтены ранее.
+- `cargo deny check` (advisories/bans/licenses/sources) — exit 0 на
+  изменённом графе (27.12).
+
 ## Учёт dev-инструментария измерения покрытия — `cargo-llvm-cov` (D-54)
 
 Инструмент измерения базиса покрытия (D-54: «каждая строчка, каждый файл») —
