@@ -16,6 +16,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use boringtun::noise::Tunn;
 use boringtun::x25519;
+use std::fmt;
 use thiserror::Error;
 
 pub mod obf;
@@ -26,7 +27,12 @@ pub use obf::Obfuscator;
 /// All key material is base64 (32 bytes for X25519 keys, 3 bytes for the
 /// reserved field). Validation is fail-closed: any malformed field aborts
 /// proxy construction with a typed error; no silent fallbacks.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is hand-implemented with key redaction (audit WG-SEC-1 /
+/// TD-7): the derived form would print `private_key`/`preshared_key`
+/// verbatim, making every `{:?}`/panic dump a secret leak. The public
+/// peer key stays visible (public material, diagnostic value).
+#[derive(Clone)]
 pub struct WireGuardProxyConfig {
     /// Client static private key (X25519, 32 bytes).
     pub private_key: [u8; 32],
@@ -44,6 +50,30 @@ pub struct WireGuardProxyConfig {
     pub persistent_keepalive: Option<u16>,
     /// Mihomo `reserved` field (3 bytes, base64 or "a,b,c" form).
     pub reserved: Option<[u8; 3]>,
+}
+
+impl fmt::Debug for WireGuardProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireGuardProxyConfig")
+            .field("private_key", &"[REDACTED]")
+            .field(
+                "peer_public_key",
+                &self
+                    .peer_public_key
+                    .iter()
+                    .fold(String::new(), |acc, b| format!("{acc}{b:02x}")),
+            )
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .field("reserved", &self.reserved)
+            .finish()
+    }
 }
 
 /// One inclusive `[lo, hi]` range of u32 header values — clean-room
@@ -779,6 +809,38 @@ mod tests {
         assert_eq!(cfg.port, 2916);
         // build_tunn must not panic with well-formed keys.
         let _tunn = cfg.build_tunn(0);
+    }
+
+    #[test]
+    fn debug_redacts_private_and_preshared_keys() {
+        // Audit WG-SEC-1 / TD-7: the derived Debug would print key
+        // material verbatim; the hand-implemented form must redact the
+        // private and preshared keys while keeping diagnostics usable.
+        let mut cfg = valid();
+        cfg.preshared_key = Some([0xCD; 32]);
+        let private_bytes = B64.decode(KEY_A).expect("key a decodes");
+        let debug = format!("{cfg:?}");
+        // The derived-style decimal dump of the private key must not appear.
+        let derived_private = format!(
+            "[{}]",
+            private_bytes
+                .iter()
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert!(
+            !debug.contains(&derived_private),
+            "private key bytes must never appear in Debug output"
+        );
+        // Preshared key must be redacted too.
+        assert!(
+            !debug.contains("205, 205"),
+            "preshared key bytes must not appear in Debug output"
+        );
+        assert!(debug.contains("[REDACTED]"), "keys must show as redacted");
+        // Public material stays visible for diagnostics.
+        assert!(debug.contains("162.159.192.1"), "server should be visible");
     }
 
     #[test]
