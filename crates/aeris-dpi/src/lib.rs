@@ -110,6 +110,11 @@
 //!   (SYN/ESTABLISHED/FIN state machine, per-direction position
 //!   bookkeeping with retransmission wrap guard, counters, inactivity
 //!   purge with injected boot clock, drop/double-search);
+//! - [`reasm`]: incremental reassembly session — parity
+//!   `ReasmInit`/`ReasmFeed`/`ReasmHasSpace`/`ReasmClear`:
+//!   continuous-stream buffering without out-of-order support,
+//!   gap/overlap gates (`REASM_MAX_NEG`), unix-style overlap
+//!   replacement, wrapping seq arithmetic;
 //!
 //! ## Deliberate divergences (documented, D-36 discipline)
 //!
@@ -279,6 +284,7 @@ pub mod lua;
 pub mod lua_runtime;
 pub mod profile;
 pub mod ranges;
+pub mod reasm;
 pub mod sources;
 pub mod tokenizer;
 pub mod windivert_filter;
