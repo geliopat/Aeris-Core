@@ -119,6 +119,10 @@
 //!   pure C-side: position predicates (from/to bounds, cutoff
 //!   asymmetry, overflow modes, u32 seq wrapping), verdict bits
 //!   and aggregation, Lua-result validation, instance naming;
+//! - [`ipcache`]: address-keyed cache — parity `ipcacheFind`/
+//!   `ipcacheTouch`/`ipcachePurgeRateLimited` (pools.c:973-1209):
+//!   find-or-touch with boot-second timestamps, rate-limited
+//!   inactivity purge (lifetime 0 = never expire, once per `now`);
 //!
 //! ## Deliberate divergences (documented, D-36 discipline)
 //!
@@ -282,6 +286,7 @@ pub mod dissect;
 pub mod error;
 pub mod filters;
 pub mod hostlist;
+pub mod ipcache;
 pub mod ipset;
 pub mod l7;
 pub mod lists;
