@@ -1,0 +1,938 @@
+//! Conntrack pool — parity `conntrack.c` / `conntrack_base.h`
+//! (zapret2 @ `b2be05b5b98`).
+//!
+//! Clean room (D-26/D-40): an independent transcription of the
+//! connection-tracking semantics the desync engine consumes —
+//! connection keys, the TCP SYN/ESTABLISHED/FIN state machine,
+//! per-direction sequence-position bookkeeping (retransmission
+//! detection), byte/packet counters, inactivity purge and entry
+//! drop. The reference header itself says: «this conntrack is not
+//! bullet-proof — it's designed to satisfy dpi desync needs only».
+//!
+//! Scope of this unit (10e-единца 2): the pool, the state machine,
+//! positions, counters, purge/drop/double-search. Deliberately NOT
+//! modelled here (they belong to later 10e units / their own slices):
+//! hostname checks (`hostname*`), process name (applist), the Lua
+//! registry refs (`lua_state`/`lua_instance_cutoff`), reassembly
+//! (`reasm_client*` — unit 3), the delayed raw-packet queue (unit 4)
+//! and the desync profile cache (`dp`).
+//!
+//! Parity notes:
+//!
+//! 1. **Clock injection.** The reference reads `boottime()` (seconds)
+//!    directly; Aeris takes `now_boot: u64` (boot seconds) as a
+//!    parameter on `feed`/`purge` — determinism for tests, same unit.
+//!    The reference's `boottime()==0` guard (purge no-op) has no
+//!    analogue: the injected clock is the caller's contract.
+//! 2. **`t_last`/`t_start` are whole seconds** (the reference keeps a
+//!    `timespec` but every comparison uses `tv_sec` only).
+//! 3. **uthash → `HashMap`.** The reference hashes `t_conn` (BER hash);
+//!    direction lookup is: direct key, then the key with src/dst and
+//!    ports swapped (`bReverse`). Aeris uses a `HashMap<ConnKey,
+//!    Track>` and the identical two-step lookup — structural
+//!    divergence only, semantics equal.
+//! 4. **TCP flags byte.** The reference uses the `struct tcphdr`
+//!    bitfields (`th_flags` packed byte: bit0 FIN, bit1 SYN, bit2
+//!    RST, bit3 PSH, bit4 ACK, bit5 URG) and strict masks: SYN-only
+//!    and SYN|ACK-only segments (`tcp_syn_segment`/`tcp_synack_segment`,
+//!    darkmagic.c:94-103). [`Dissect::tcp_flags`] exposes the byte.
+//! 5. **Ports host-ordered, addresses network-ordered** (parity
+//!    `extract_ports`/`ConntrackExtractConn`): ports go through
+//!    `ntohs` into the key; addresses stay raw bytes.
+
+use std::collections::HashMap;
+
+use crate::dissect::{Dissect, Family, IpAddrView};
+
+/// Default SYN-stage inactivity timeout, seconds (parity:
+/// conntrack_base.h:6).
+pub const TIMEOUT_SYN_DEFAULT: u32 = 60;
+/// Default ESTABLISHED inactivity timeout, seconds (parity:
+/// conntrack_base.h:8).
+pub const TIMEOUT_ESTABLISHED_DEFAULT: u32 = 300;
+/// Default FIN inactivity timeout, seconds (parity:
+/// conntrack_base.h:7).
+pub const TIMEOUT_FIN_DEFAULT: u32 = 60;
+/// Default UDP inactivity timeout, seconds (parity:
+/// conntrack_base.h:9).
+pub const TIMEOUT_UDP_DEFAULT: u32 = 60;
+/// Default purge interval, seconds (parity: nfqws.c:3608 hardcode 10).
+pub const PURGE_INTERVAL_DEFAULT: u64 = 10;
+
+/// IPPROTO values used by the conntrack key (IANA).
+const IPPROTO_TCP: u8 = 6;
+const IPPROTO_UDP: u8 = 17;
+
+// TCP flag bits inside the packed flags byte.
+const TH_FIN: u8 = 0x01;
+const TH_SYN: u8 = 0x02;
+const TH_RST: u8 = 0x04;
+const TH_ACK: u8 = 0x10;
+/// Bits the reference masks before the strict SYN/SYNACK compares.
+const TH_MASK: u8 = TH_FIN | TH_SYN | TH_RST | 0x08 /* PSH */ | TH_ACK | 0x20 /* URG */;
+
+/// RFC 7323 hard limit (parity: `scale<14 ? scale : 14`).
+const SCALE_MAX: u8 = 14;
+
+/// L4 transport of a tracked connection (parity: only TCP/UDP are
+/// tracked; anything else fails [`ConnKey::extract`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum L4 {
+    /// TCP.
+    Tcp,
+    /// UDP.
+    Udp,
+}
+
+/// Connection key — parity `t_conn` (hashes as the whole struct).
+///
+/// Ports are HOST-ordered (parity `extract_ports`), addresses keep
+/// network byte order. The reference stores `l3proto`/`l4proto` as
+/// IPPROTO numbers; Aeris uses typed enums with the same information.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConnKey {
+    family: Family,
+    l4: L4,
+    src: IpAddrView,
+    dst: IpAddrView,
+    sport: u16,
+    dport: u16,
+}
+
+impl ConnKey {
+    /// Extract from a dissected packet — parity
+    /// `ConntrackExtractConn(&conn, false, dis)`: fails when the L3
+    /// family is unknown or L4 is neither TCP nor UDP.
+    pub fn extract(dis: &Dissect<'_>) -> Option<Self> {
+        let (family, src, dst) = match dis.family() {
+            Family::V4 | Family::V6 => (dis.family(), dis.src_addr()?, dis.dst_addr()?),
+            Family::None => return None,
+        };
+        let l4 = match dis.proto() {
+            IPPROTO_TCP => L4::Tcp,
+            IPPROTO_UDP => L4::Udp,
+            _ => return None,
+        };
+        let (sport, dport) = match l4 {
+            L4::Tcp => dis.tcp_ports()?,
+            L4::Udp => dis.udp_ports()?,
+        };
+        Some(Self {
+            family,
+            l4,
+            src,
+            dst,
+            sport,
+            dport,
+        })
+    }
+
+    /// The swapped key (parity `connswap`: src↔dst, sport↔dport;
+    /// l3/l4 protocols unchanged).
+    pub fn swap(&self) -> Self {
+        Self {
+            family: self.family,
+            l4: self.l4,
+            src: self.dst,
+            dst: self.src,
+            sport: self.dport,
+            dport: self.sport,
+        }
+    }
+
+    /// The L4 protocol number stored into `pos.ipproto` (parity).
+    pub fn ipproto(&self) -> u8 {
+        match self.l4 {
+            L4::Tcp => IPPROTO_TCP,
+            L4::Udp => IPPROTO_UDP,
+        }
+    }
+}
+
+/// Connection state — parity `t_connstate` (SYN=0 is the default;
+/// SYN covers «SYN or SYN/ACK received», FIN covers «FIN or RST»).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnState {
+    /// SYN stage (default).
+    #[default]
+    Syn,
+    /// Any packet except SYN / SYN-ACK after the handshake.
+    Established,
+    /// FIN or RST received.
+    Fin,
+}
+
+/// Per-direction position bookkeeping — parity `t_ctrack_position`.
+///
+/// TCP-only fields are unused for UDP (parity comment). All seq-space
+/// values are HOST-ordered u32 with wrapping arithmetic (parity C).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Position {
+    /// Packet counter (parity `pcounter`).
+    pub pcounter: u64,
+    /// Data-packet counter (parity `pdcounter`).
+    pub pdcounter: u64,
+    /// Transferred byte counter, includes retransmissions (parity
+    /// `pbcounter` — NOT the same as relative seq).
+    pub pbcounter: u64,
+    /// IPv6 flow label word (parity `ip6flow`).
+    pub ip6flow: u32,
+    /// seq_last + payload, ack_last + payload (parity `pos`).
+    pub pos: u32,
+    /// Max seen position — retransmission detection (parity `uppos`).
+    pub uppos: u32,
+    /// Previous max seen position (parity `uppos_prev`).
+    pub uppos_prev: u32,
+    /// Last seen seq / ack (parity `seq_last`).
+    pub seq_last: u32,
+    /// Starting seq / ack (parity `seq0`).
+    pub seq0: u32,
+    /// Last seen window size (parity `winsize`).
+    pub winsize: u16,
+    /// MSS option value (parity `mss`).
+    pub mss: u16,
+    /// Window size scaled by the negotiated scale (parity
+    /// `winsize_calc`).
+    pub winsize_calc: u32,
+    /// Last seen window-scale factor (parity `scale`).
+    pub scale: u8,
+    /// Seq wrapped past 2G since seq0 (parity C field `rseq_over_2G`;
+    /// Rust snake_case).
+    pub rseq_over_2g: bool,
+}
+
+/// Whole-connection position state — parity `t_ctrack_positions`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Positions {
+    /// Last feed time, boot seconds (parity `t_last`).
+    pub t_last: u64,
+    /// Current state (parity `state`).
+    pub state: ConnState,
+    /// Client direction.
+    pub client: Position,
+    /// Server direction.
+    pub server: Position,
+    /// IPPROTO number of the tracked L4 (parity `ipproto`).
+    pub ipproto: u8,
+}
+
+/// Tracked connection record — parity `t_ctrack` (minus the deferred
+/// fields documented in the module header).
+#[derive(Debug, Clone, Default)]
+pub struct Track {
+    /// Position state block.
+    pub positions: Positions,
+    /// First feed time, boot seconds (parity `t_start`; set on the
+    /// first feed so it equals the first `t_last` exactly).
+    pub t_start: u64,
+    /// Deletion mark honoured by purge (parity `b_cutoff`).
+    pub b_cutoff: bool,
+}
+
+impl Track {
+    /// A fresh track (parity `ConntrackInitTrack`'s memset: everything
+    /// zero — state defaults to SYN, counters/positions cleared).
+    pub fn fresh() -> Self {
+        Self::default()
+    }
+}
+
+/// Pool configuration — parity the timeout fields of `t_conntrack`.
+#[derive(Debug, Clone, Copy)]
+pub struct ConntrackConfig {
+    /// SYN-stage inactivity timeout, seconds.
+    pub timeout_syn: u32,
+    /// ESTABLISHED inactivity timeout, seconds.
+    pub timeout_established: u32,
+    /// FIN inactivity timeout, seconds.
+    pub timeout_fin: u32,
+    /// UDP inactivity timeout, seconds.
+    pub timeout_udp: u32,
+    /// Purge interval, seconds.
+    pub purge_interval: u64,
+}
+
+impl Default for ConntrackConfig {
+    fn default() -> Self {
+        Self {
+            timeout_syn: TIMEOUT_SYN_DEFAULT,
+            timeout_established: TIMEOUT_ESTABLISHED_DEFAULT,
+            timeout_fin: TIMEOUT_FIN_DEFAULT,
+            timeout_udp: TIMEOUT_UDP_DEFAULT,
+            purge_interval: PURGE_INTERVAL_DEFAULT,
+        }
+    }
+}
+
+/// Result of a successful feed: the track and the reverse-direction
+/// flag (parity the out-params `ctrack`/`bReverse`).
+pub type Feed<'a> = (&'a mut Track, bool);
+
+/// The conntrack pool — parity `t_conntrack` + pool of
+/// `t_conntrack_pool` entries.
+#[derive(Debug)]
+pub struct ConntrackPool {
+    map: HashMap<ConnKey, Track>,
+    cfg: ConntrackConfig,
+    last_purge: u64,
+}
+
+impl Default for ConntrackPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConntrackPool {
+    /// A pool with the reference defaults (60/300/60/60, purge 10s).
+    pub fn new() -> Self {
+        Self::with_config(ConntrackConfig::default())
+    }
+    /// A pool with explicit configuration.
+    pub fn with_config(cfg: ConntrackConfig) -> Self {
+        Self {
+            map: HashMap::new(),
+            cfg,
+            last_purge: 0,
+        }
+    }
+
+    /// Number of tracked connections (test/observability helper).
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Whether the pool is empty (test/observability helper).
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Feed a packet — parity `ConntrackPoolFeed` (+
+    /// `ConntrackFeedPacket`/`ConntrackApplyPos`).
+    ///
+    /// Lookup: direct key (`reverse=false`), then the swapped key
+    /// (`reverse=true`). Creation ONLY for: TCP SYN (forward key),
+    /// TCP SYN/ACK (swapped key — the entry anchors on the client
+    /// side) and UDP (forward key); any other unmatched packet is not
+    /// tracked (parity :293-301). Returns the track and the reverse
+    /// flag.
+    pub fn feed(&mut self, dis: &Dissect<'_>, now_boot: u64) -> Option<Feed<'_>> {
+        let conn = ConnKey::extract(dis)?;
+        let swp = conn.swap();
+
+        // Creation rules (parity :293-301).
+        let synack = dis.proto() == IPPROTO_TCP && Self::is_synack(dis);
+        let syn = dis.proto() == IPPROTO_TCP && Self::is_syn(dis);
+        let udp = dis.proto() == IPPROTO_UDP;
+
+        // Resolve direction/key FIRST, then a single mutable borrow —
+        // keeps the borrow checker happy without unsafe.
+        let direct = self.map.contains_key(&conn);
+        let reverse_hit = !direct && self.map.contains_key(&swp);
+        if !direct && !reverse_hit && !syn && !synack && !udp {
+            return None;
+        }
+        let key = if direct || reverse_hit {
+            if reverse_hit { swp } else { conn }
+        } else if synack {
+            swp
+        } else {
+            conn
+        };
+        let reverse = reverse_hit || synack;
+        let tr = self.map.entry(key).or_default();
+        // or_default: a fresh Track (parity ConntrackNew → InitTrack;
+        // the entry can only be created here because both lookups
+        // above missed, so the slot is always vacant).
+        Self::feed_track(tr, dis, conn, reverse, now_boot);
+        Some((tr, reverse))
+    }
+
+    /// Find without feeding or creating — parity
+    /// `ConntrackPoolDoubleSearch`. Returns the track and the reverse
+    /// flag; no state is touched.
+    pub fn double_search(&self, dis: &Dissect<'_>) -> Option<(&Track, bool)> {
+        let conn = ConnKey::extract(dis)?;
+        if let Some(tr) = self.map.get(&conn) {
+            return Some((tr, false));
+        }
+        self.map.get(&conn.swap()).map(|tr| (tr, true))
+    }
+
+    /// Remove the entry matching the packet (direct, then swapped) —
+    /// parity `ConntrackPoolDrop`. No creation, no feed.
+    pub fn drop_conn(&mut self, dis: &Dissect<'_>) -> bool {
+        let Some(conn) = ConnKey::extract(dis) else {
+            return false;
+        };
+        if self.map.remove(&conn).is_some() {
+            return true;
+        }
+        self.map.remove(&conn.swap()).is_some()
+    }
+
+    /// Inactivity purge — parity `ConntrackPoolPurge`. No-op until
+    /// `now_boot - last_purge >= purge_interval`. An entry dies on:
+    /// `b_cutoff`, or (TCP) the per-state timeout, or (UDP) the UDP
+    /// timeout — `t_idle = now_boot - t_last`.
+    pub fn purge(&mut self, now_boot: u64) {
+        if now_boot.wrapping_sub(self.last_purge) < self.cfg.purge_interval {
+            return;
+        }
+        self.last_purge = now_boot;
+        let cfg = &self.cfg;
+        self.map.retain(|_key, tr| {
+            let idle = now_boot.wrapping_sub(tr.positions.t_last);
+            if tr.b_cutoff {
+                return false;
+            }
+            match tr.positions.ipproto {
+                IPPROTO_TCP => match tr.positions.state {
+                    ConnState::Syn => idle < u64::from(cfg.timeout_syn),
+                    ConnState::Established => idle < u64::from(cfg.timeout_established),
+                    ConnState::Fin => idle < u64::from(cfg.timeout_fin),
+                },
+                IPPROTO_UDP => idle < u64::from(cfg.timeout_udp),
+                _ => true,
+            }
+        });
+    }
+
+    // -- internals -----------------------------------------------------
+
+    /// Strict SYN-only segment (parity `tcp_syn_segment`: the masked
+    /// flag byte equals TH_SYN exactly).
+    fn is_syn(dis: &Dissect<'_>) -> bool {
+        dis.tcp_flags().is_some_and(|b| (b & TH_MASK) == TH_SYN)
+    }
+
+    /// Strict SYN|ACK segment (parity `tcp_synack_segment`).
+    fn is_synack(dis: &Dissect<'_>) -> bool {
+        dis.tcp_flags()
+            .is_some_and(|b| (b & TH_MASK) == (TH_SYN | TH_ACK))
+    }
+
+    /// Feed an existing (or freshly created) track — parity
+    /// `ConntrackFeedPacket` (state machine → apply positions →
+    /// counters → timestamps).
+    fn feed_track(tr: &mut Track, dis: &Dissect<'_>, conn: ConnKey, reverse: bool, now_boot: u64) {
+        if dis.proto() == IPPROTO_TCP {
+            let flags = dis.tcp_flags().unwrap_or(0);
+            let seq = dis.tcp_seq().unwrap_or(0);
+            let ack = dis.tcp_ack().unwrap_or(0);
+            if (flags & TH_MASK) == TH_SYN {
+                // Pure SYN: SYN or SYN/ACK stage keeps the entry;
+                // anything else means a NEW connection attempt on the
+                // same 5-tuple — erase it (parity :194-198).
+                if tr.positions.state != ConnState::Syn {
+                    *tr = Track::fresh();
+                }
+                tr.positions.client.seq0 = seq;
+            } else if (flags & TH_MASK) == (TH_SYN | TH_ACK) {
+                // SYN/ACK: ignore SA dups (parity :199-207).
+                let seq0_cand = ack.wrapping_sub(1);
+                if tr.positions.state != ConnState::Syn && tr.positions.client.seq0 != seq0_cand {
+                    *tr = Track::fresh();
+                }
+                if tr.positions.client.seq0 == 0 {
+                    tr.positions.client.seq0 = seq0_cand;
+                }
+                tr.positions.server.seq0 = seq;
+            } else if flags & (TH_FIN | TH_RST) != 0 {
+                tr.positions.state = ConnState::Fin;
+            } else if tr.positions.state == ConnState::Syn {
+                tr.positions.state = ConnState::Established;
+                if !reverse && tr.positions.server.seq0 == 0 {
+                    tr.positions.server.seq0 = ack.wrapping_sub(1);
+                }
+            }
+            Self::apply_pos(tr, dis, reverse);
+        }
+
+        // Counters (parity :224-235) — both L4 families.
+        let payload_len = dis.payload().len() as u64;
+        let dir = if reverse {
+            &mut tr.positions.server
+        } else {
+            &mut tr.positions.client
+        };
+        dir.pcounter += 1;
+        dir.pdcounter += u64::from(payload_len != 0);
+        dir.pbcounter += payload_len;
+
+        // Timestamps (parity :237-239).
+        tr.positions.t_last = now_boot;
+        if tr.t_start == 0 {
+            tr.t_start = now_boot;
+        }
+        tr.positions.ipproto = conn.ipproto();
+    }
+
+    /// Position bookkeeping — parity `ConntrackApplyPos`
+    /// (conntrack.c:149-188).
+    fn apply_pos(tr: &mut Track, dis: &Dissect<'_>, reverse: bool) {
+        // direct/reverse split (parity :155-156): disjoint field
+        // borrows in one expression.
+        let (direct, rev) = if reverse {
+            (&mut tr.positions.server, &mut tr.positions.client)
+        } else {
+            (&mut tr.positions.client, &mut tr.positions.server)
+        };
+
+        if dis.family() == Family::V6 {
+            direct.ip6flow = dis.ip6_flow().unwrap_or(0);
+        }
+
+        let win = dis.tcp_window().unwrap_or(0);
+        direct.winsize = win;
+        direct.winsize_calc = u32::from(win);
+        if tr.positions.state == ConnState::Syn {
+            // scale and mss only valid in SYN packets (parity :161-167)
+            if let Some(Some(scale)) = dis.tcp_scale() {
+                direct.scale = if scale < SCALE_MAX { scale } else { SCALE_MAX };
+            }
+            direct.mss = dis.tcp_mss().unwrap_or(0);
+        } else {
+            // apply scale only outside of the SYN stage (:168-170)
+            direct.winsize_calc <<= direct.scale;
+        }
+
+        // direct side takes seq; reverse side takes ack (parity :172-174).
+        let seq_last = dis.tcp_seq().unwrap_or(0);
+        direct.seq_last = seq_last;
+        direct.pos = seq_last.wrapping_add(dis.payload().len() as u32);
+        let ack_last = dis.tcp_ack().unwrap_or(0);
+        rev.seq_last = ack_last;
+        rev.pos = ack_last;
+
+        if tr.positions.state == ConnState::Syn {
+            direct.uppos_prev = direct.pos;
+            direct.uppos = direct.pos;
+        } else if !dis.payload().is_empty() {
+            direct.uppos_prev = direct.uppos;
+            // Wrapping guard: only advance when the delta stays in the
+            // low half of the seq space (parity :177-182).
+            if (direct.pos.wrapping_sub(direct.uppos) & 0x8000_0000) == 0 {
+                direct.uppos = direct.pos;
+            }
+        }
+
+        // rseq_over_2g flags for both sides (parity :184-187).
+        if !direct.rseq_over_2g && (direct.seq_last.wrapping_sub(direct.seq0) & 0x8000_0000) != 0 {
+            direct.rseq_over_2g = true;
+        }
+        if !rev.rseq_over_2g && (rev.seq_last.wrapping_sub(rev.seq0) & 0x8000_0000) != 0 {
+            rev.rseq_over_2g = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TH_PSH: u8 = 0x08;
+    const TCP: u8 = 6;
+
+    #[derive(Clone, Copy)]
+    enum Dir {
+        C2S,
+        S2C,
+    }
+
+    /// v4/TCP packet builder: client 10.0.0.1:1234 <-> server
+    /// 10.0.0.2:80. Options are padded to a 4-byte boundary (the
+    /// data-offset must cover them).
+    fn tcp_pkt(
+        dir: Dir,
+        flags: u8,
+        seq: u32,
+        ack: u32,
+        win: u16,
+        payload: &[u8],
+        opts: &[u8],
+    ) -> Vec<u8> {
+        let opt_len = if opts.is_empty() {
+            0
+        } else {
+            opts.len().div_ceil(4) * 4
+        };
+        let hdr_len = 20 + opt_len;
+        let total = 20 + hdr_len + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = TCP;
+        let (src, dst, sport, dport) = match dir {
+            Dir::C2S => ([10u8, 0, 0, 1], [10u8, 0, 0, 2], 1234u16, 80u16),
+            Dir::S2C => ([10u8, 0, 0, 2], [10u8, 0, 0, 1], 80u16, 1234u16),
+        };
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        let t = 20;
+        p[t..t + 2].copy_from_slice(&sport.to_be_bytes());
+        p[t + 2..t + 4].copy_from_slice(&dport.to_be_bytes());
+        p[t + 4..t + 8].copy_from_slice(&seq.to_be_bytes());
+        p[t + 8..t + 12].copy_from_slice(&ack.to_be_bytes());
+        p[t + 12] = ((hdr_len / 4) as u8) << 4;
+        p[t + 13] = flags;
+        p[t + 14..t + 16].copy_from_slice(&win.to_be_bytes());
+        p[t + 20..t + 20 + opts.len()].copy_from_slice(opts);
+        p[t + hdr_len..].copy_from_slice(payload);
+        p
+    }
+
+    fn udp_pkt(dir: Dir, payload: &[u8]) -> Vec<u8> {
+        let total = 20 + 8 + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = 17;
+        let (src, dst, sport, dport) = match dir {
+            Dir::C2S => ([10u8, 0, 0, 1], [10u8, 0, 0, 2], 5353u16, 53u16),
+            Dir::S2C => ([10u8, 0, 0, 2], [10u8, 0, 0, 1], 53u16, 5353u16),
+        };
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        let ulen = (8 + payload.len()) as u16;
+        p[24..26].copy_from_slice(&ulen.to_be_bytes());
+        p[28..].copy_from_slice(payload);
+        p
+    }
+
+    fn d(p: &[u8]) -> Dissect<'_> {
+        Dissect::parse(p, false)
+    }
+
+    /// Full handshake helper: SYN, SYN/ACK, one data packet each way.
+    fn handshake(pool: &mut ConntrackPool, now: u64) {
+        let syn = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 64240, b"", b"");
+        pool.feed(&d(&syn), now);
+        let sa = tcp_pkt(Dir::S2C, TH_SYN | TH_ACK, 5000, 1001, 65535, b"", b"");
+        pool.feed(&d(&sa), now);
+        let cdata = tcp_pkt(Dir::C2S, TH_PSH | TH_ACK, 1001, 5001, 64240, b"abc", b"");
+        pool.feed(&d(&cdata), now);
+    }
+
+    #[test]
+    fn syn_creates_entry_forward_keyed() {
+        let mut pool = ConntrackPool::new();
+        let p = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 64240, b"", b"");
+        let (tr, rev) = pool.feed(&d(&p), 100).expect("syn creates");
+        assert!(!rev);
+        assert_eq!(tr.positions.state, ConnState::Syn);
+        assert_eq!(tr.positions.client.seq0, 1000);
+        assert_eq!(tr.positions.client.pcounter, 1);
+        assert_eq!(tr.positions.t_last, 100);
+        assert_eq!(tr.t_start, 100);
+        assert_eq!(tr.positions.ipproto, TCP);
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn synack_anchors_on_client_side() {
+        let mut pool = ConntrackPool::new();
+        // SYN/ACK arrives FIRST (unknown conn): entry keys on the
+        // swapped conn, feed reports reverse=true.
+        let sa = tcp_pkt(Dir::S2C, TH_SYN | TH_ACK, 5000, 1001, 65535, b"", b"");
+        let (tr, rev) = pool.feed(&d(&sa), 10).expect("synack creates");
+        assert!(rev);
+        assert_eq!(tr.positions.server.seq0, 5000);
+        assert_eq!(tr.positions.client.seq0, 1000); // ack-1
+        // Now the client side matches the stored key DIRECTLY.
+        let c = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 64240, b"", b"");
+        let (tr2, rev2) = pool.feed(&d(&c), 11).expect("direct hit");
+        assert!(!rev2);
+        assert_eq!(tr2.positions.state, ConnState::Syn);
+        assert_eq!(pool.len(), 1); // same entry, no duplicate
+    }
+
+    #[test]
+    fn established_and_server_seq0_fallback() {
+        let mut pool = ConntrackPool::new();
+        let syn = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 64240, b"", b"");
+        pool.feed(&d(&syn), 0);
+        // Data packet straight from the client without a SYN/ACK:
+        // state Syn -> Established, server.seq0 = ack-1 fallback.
+        let cdata = tcp_pkt(Dir::C2S, TH_PSH | TH_ACK, 1001, 7000, 64240, b"xy", b"");
+        let (tr, _) = pool.feed(&d(&cdata), 1).expect("feed");
+        assert_eq!(tr.positions.state, ConnState::Established);
+        assert_eq!(tr.positions.server.seq0, 6999);
+        assert_eq!(tr.positions.client.pos, 1003); // seq + payload
+    }
+
+    #[test]
+    fn fin_or_rst_enters_fin_state() {
+        let mut pool = ConntrackPool::new();
+        handshake(&mut pool, 0);
+        let fin = tcp_pkt(Dir::S2C, TH_FIN | TH_ACK, 5001, 1004, 65535, b"", b"");
+        let (tr, _) = pool.feed(&d(&fin), 2).expect("feed");
+        assert_eq!(tr.positions.state, ConnState::Fin);
+        let rst = tcp_pkt(Dir::C2S, TH_RST | TH_ACK, 1004, 5001, 64240, b"", b"");
+        let (tr2, _) = pool.feed(&d(&rst), 3).expect("feed");
+        assert_eq!(tr2.positions.state, ConnState::Fin);
+    }
+
+    #[test]
+    fn new_syn_reinits_established_entry() {
+        let mut pool = ConntrackPool::new();
+        handshake(&mut pool, 0);
+        // A fresh SYN on the same 5-tuple erases the entry (parity
+        // :194-198) and restarts the bookkeeping.
+        let syn2 = tcp_pkt(Dir::C2S, TH_SYN, 2000, 0, 64240, b"", b"");
+        let (tr, _) = pool.feed(&d(&syn2), 50).expect("feed");
+        assert_eq!(tr.positions.state, ConnState::Syn);
+        assert_eq!(tr.positions.client.seq0, 2000);
+        assert_eq!(tr.positions.client.pcounter, 1); // reset
+        assert_eq!(tr.t_start, 50); // t_start re-anchored
+    }
+
+    #[test]
+    fn synack_dup_does_not_reinit() {
+        let mut pool = ConntrackPool::new();
+        handshake(&mut pool, 0);
+        // Same SYN/ACK again (ack-1 == client.seq0): no reinit.
+        let sa = tcp_pkt(Dir::S2C, TH_SYN | TH_ACK, 5000, 1001, 65535, b"", b"");
+        let (tr, rev) = pool.feed(&d(&sa), 5).expect("feed");
+        assert!(rev);
+        assert_eq!(tr.positions.state, ConnState::Established);
+        // Handshake left client at 2 (SYN + data); the dup adds only
+        // to the server side.
+        assert_eq!(tr.positions.client.pcounter, 2);
+        assert_eq!(tr.positions.server.pcounter, 2); // SA + this dup
+    }
+
+    #[test]
+    fn retrans_wrap_guard_blocks_uppos_advance() {
+        let mut pool = ConntrackPool::new();
+        handshake(&mut pool, 0);
+        // The handshake data packet (seq 1001 + 3 payload) put the
+        // client uppos at 1004.
+        let (tr0, _) = {
+            let c = tcp_pkt(Dir::C2S, TH_PSH | TH_ACK, 1001, 5001, 64240, b"abc", b"");
+            pool.feed(&d(&c), 1).expect("feed")
+        };
+        let uppos_before = tr0.positions.client.uppos;
+        assert_eq!(uppos_before, 1004);
+        // Huge forward jump: delta crosses the 0x80000000 boundary ->
+        // uppos must NOT advance (parity :177-182).
+        let far = tcp_pkt(
+            Dir::C2S,
+            TH_PSH | TH_ACK,
+            3_000_000_000,
+            5001,
+            64240,
+            b"z",
+            b"",
+        );
+        let (tr, _) = pool.feed(&d(&far), 2).expect("feed");
+        assert_eq!(tr.positions.client.uppos, uppos_before);
+        assert_eq!(tr.positions.client.uppos_prev, uppos_before);
+        // A small forward step DOES advance: seq 1007 + 1 payload.
+        let step = tcp_pkt(Dir::C2S, TH_PSH | TH_ACK, 1007, 5001, 64240, b"q", b"");
+        let (tr2, _) = pool.feed(&d(&step), 3).expect("feed");
+        assert_eq!(tr2.positions.client.uppos, 1008);
+    }
+
+    #[test]
+    fn scale_mss_from_syn_options_and_shift_outside_syn() {
+        let mut pool = ConntrackPool::new();
+        // MSS=1460 (kind 2, len 4), SCALE=7 (kind 3, len 3).
+        let opts = [2u8, 4, 0x05, 0xB4, 3, 3, 7];
+        let syn = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 64240, b"", &opts);
+        let (tr, _) = pool.feed(&d(&syn), 0).expect("feed");
+        assert_eq!(tr.positions.client.mss, 1460);
+        assert_eq!(tr.positions.client.scale, 7);
+        assert_eq!(tr.positions.client.winsize_calc, 64240); // no shift in SYN
+        // Outside SYN the window scales by the stored factor.
+        let sa = tcp_pkt(Dir::S2C, TH_SYN | TH_ACK, 5000, 1001, 300, b"", b"");
+        pool.feed(&d(&sa), 1);
+        let cdata = tcp_pkt(Dir::C2S, TH_PSH | TH_ACK, 1001, 5001, 100, b"", b"");
+        let (tr2, _) = pool.feed(&d(&cdata), 2).expect("feed");
+        assert_eq!(tr2.positions.client.winsize_calc, 100u32 << 7);
+    }
+
+    #[test]
+    fn scale_capped_at_rfc7323_limit() {
+        let mut pool = ConntrackPool::new();
+        let opts = [3u8, 3, 20]; // SCALE=20 -> clamp 14
+        let syn = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 100, b"", &opts);
+        let (tr, _) = pool.feed(&d(&syn), 0).expect("feed");
+        assert_eq!(tr.positions.client.scale, 14);
+    }
+
+    #[test]
+    fn rseq_over_2g_flag() {
+        let mut pool = ConntrackPool::new();
+        let syn = tcp_pkt(Dir::C2S, TH_SYN, 10, 0, 100, b"", b"");
+        pool.feed(&d(&syn), 0);
+        // seq_last far above seq0 with the high bit set in the delta.
+        let big = tcp_pkt(Dir::C2S, TH_PSH | TH_ACK, 0x9000_0000, 5, 100, b"", b"");
+        let (tr, _) = pool.feed(&d(&big), 1).expect("feed");
+        assert!(tr.positions.client.rseq_over_2g);
+    }
+
+    #[test]
+    fn counters_both_directions() {
+        let mut pool = ConntrackPool::new();
+        let syn = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 100, b"", b"");
+        pool.feed(&d(&syn), 0);
+        let c1 = tcp_pkt(Dir::C2S, TH_PSH | TH_ACK, 1001, 0, 100, b"abcd", b"");
+        pool.feed(&d(&c1), 1);
+        let s1 = tcp_pkt(Dir::S2C, TH_ACK, 0, 1005, 100, b"ef", b"");
+        let (tr, rev) = pool.feed(&d(&s1), 2).expect("feed");
+        assert!(rev);
+        assert_eq!(tr.positions.client.pcounter, 2);
+        assert_eq!(tr.positions.client.pdcounter, 1);
+        assert_eq!(tr.positions.client.pbcounter, 4);
+        assert_eq!(tr.positions.server.pcounter, 1);
+        assert_eq!(tr.positions.server.pdcounter, 1);
+        assert_eq!(tr.positions.server.pbcounter, 2);
+    }
+
+    #[test]
+    fn udp_entries_tracked() {
+        let mut pool = ConntrackPool::new();
+        let q = udp_pkt(Dir::C2S, b"query!");
+        let (tr, rev) = pool.feed(&d(&q), 0).expect("udp creates");
+        assert!(!rev);
+        assert_eq!(tr.positions.ipproto, 17);
+        assert_eq!(tr.positions.client.pdcounter, 1);
+        assert_eq!(tr.positions.client.pbcounter, 6);
+        // UDP has no state machine: state stays Syn default.
+        assert_eq!(tr.positions.state, ConnState::Syn);
+        let r = udp_pkt(Dir::S2C, b"resp");
+        let (_, rev2) = pool.feed(&d(&r), 1).expect("udp reverse");
+        assert!(rev2);
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn non_tcp_udp_packets_not_tracked() {
+        let mut pool = ConntrackPool::new();
+        // ICMP packet: proto=1, valid v4 header.
+        let mut p = vec![0u8; 28];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&28u16.to_be_bytes());
+        p[9] = 1; // ICMP
+        assert!(pool.feed(&d(&p), 0).is_none());
+        assert!(pool.is_empty());
+        // Garbage.
+        assert!(pool.feed(&d(&[0xFF; 40]), 0).is_none());
+    }
+
+    #[test]
+    fn purge_timeouts_and_interval_gate() {
+        let mut pool = ConntrackPool::new();
+        let syn = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 100, b"", b"");
+        pool.feed(&d(&syn), 100);
+        // Interval gate: first purge before 10s does nothing.
+        pool.purge(105);
+        assert_eq!(pool.len(), 1);
+        // At the interval boundary the sweep runs; SYN idle 5 < 60:
+        // kept.
+        pool.purge(110);
+        assert_eq!(pool.len(), 1);
+        // Idle 60 >= timeout_syn: dropped.
+        pool.purge(170);
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn purge_cutoff_wins_over_state() {
+        let mut pool = ConntrackPool::new();
+        handshake(&mut pool, 0);
+        {
+            // Mark cutoff through the public API shape used by later
+            // units (b_cutoff is a plain field).
+            let key =
+                ConnKey::extract(&d(&tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 100, b"", b""))).unwrap();
+            pool.map.get_mut(&key).unwrap().b_cutoff = true;
+        }
+        pool.purge(11);
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn purge_per_state_timeouts() {
+        let mut pool = ConntrackPool::new();
+        handshake(&mut pool, 0); // Established, t_last=0
+        let fin = tcp_pkt(Dir::S2C, TH_FIN | TH_ACK, 5001, 1004, 100, b"", b"");
+        pool.feed(&d(&fin), 0); // state Fin, t_last=0
+        // EST timeout (300) must NOT apply to the Fin entry; FIN
+        // timeout is 60.
+        pool.purge(61);
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn drop_conn_direct_and_swapped() {
+        let mut pool = ConntrackPool::new();
+        let sa = tcp_pkt(Dir::S2C, TH_SYN | TH_ACK, 5000, 1001, 100, b"", b"");
+        pool.feed(&d(&sa), 0);
+        assert_eq!(pool.len(), 1);
+        // The stored key is the client-side conn; a client packet
+        // matches directly.
+        let c = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 100, b"", b"");
+        assert!(pool.drop_conn(&d(&c)));
+        assert!(pool.is_empty());
+        // Swapped path: recreate, drop via the server-side packet.
+        pool.feed(&d(&sa), 1);
+        assert!(pool.drop_conn(&d(&sa)));
+        assert!(pool.is_empty());
+        // Unknown conn / non-tcp-udp: no drop.
+        assert!(!pool.drop_conn(&d(&c)));
+    }
+
+    #[test]
+    fn double_search_finds_without_side_effects() {
+        let mut pool = ConntrackPool::new();
+        let c = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 100, b"", b"");
+        assert!(pool.double_search(&d(&c)).is_none()); // no create
+        assert!(pool.is_empty());
+        let sa = tcp_pkt(Dir::S2C, TH_SYN | TH_ACK, 5000, 1001, 100, b"", b"");
+        pool.feed(&d(&sa), 0);
+        let (tr, rev) = pool.double_search(&d(&c)).expect("direct");
+        assert!(!rev);
+        assert_eq!(tr.positions.server.pcounter, 1); // untouched
+        let (tr2, rev2) = pool.double_search(&d(&sa)).expect("swapped");
+        assert!(rev2);
+        assert_eq!(tr2.positions.server.pcounter, 1);
+    }
+
+    #[test]
+    fn conn_key_swap_and_extract() {
+        let p = tcp_pkt(Dir::C2S, TH_SYN, 1, 0, 100, b"", b"");
+        let dis = d(&p);
+        let k = ConnKey::extract(&dis).unwrap();
+        assert_eq!(k.family, Family::V4);
+        assert_eq!(k.l4, L4::Tcp);
+        assert_eq!(k.sport, 1234); // host order (parity extract_ports)
+        assert_eq!(k.dport, 80);
+        let sw = k.swap();
+        assert_eq!(sw.src, k.dst);
+        assert_eq!(sw.dst, k.src);
+        assert_eq!(sw.sport, k.dport);
+        assert_eq!(sw.dport, k.sport);
+        // ICMP key extraction fails.
+        let mut icmp = vec![0u8; 28];
+        icmp[0] = 0x45;
+        icmp[2..4].copy_from_slice(&28u16.to_be_bytes());
+        icmp[9] = 1;
+        assert!(ConnKey::extract(&d(&icmp)).is_none());
+    }
+
+    #[test]
+    fn defaults_match_reference() {
+        let cfg = ConntrackConfig::default();
+        assert_eq!(cfg.timeout_syn, 60);
+        assert_eq!(cfg.timeout_established, 300);
+        assert_eq!(cfg.timeout_fin, 60);
+        assert_eq!(cfg.timeout_udp, 60);
+        assert_eq!(cfg.purge_interval, 10);
+    }
+}

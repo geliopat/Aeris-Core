@@ -106,6 +106,10 @@
 //!   separate pipeline concern), IPv4/IPv6 lanes with declared-length
 //!   clamping, IPv6 extension-header walk, fragment state, payload
 //!   gating;
+//! - [`conntrack`]: connection-tracking pool — parity `conntrack.c`
+//!   (SYN/ESTABLISHED/FIN state machine, per-direction position
+//!   bookkeeping with retransmission wrap guard, counters, inactivity
+//!   purge with injected boot clock, drop/double-search);
 //!
 //! ## Deliberate divergences (documented, D-36 discipline)
 //!
@@ -263,6 +267,7 @@ pub mod args;
 pub mod auto;
 pub mod blobs;
 pub mod capture;
+pub mod conntrack;
 pub mod dissect;
 pub mod error;
 pub mod filters;

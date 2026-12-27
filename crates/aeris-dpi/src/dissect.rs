@@ -59,8 +59,14 @@ const IP_MF: u16 = 0x2000;
 const IP6F_OFF_MASK: u16 = 0xFFF8;
 const IP6F_MORE_FRAG: u16 = 0x0001;
 
+// TCP option kinds (RFC 9293 §3).
+const TCP_KIND_END: u8 = 0;
+const TCP_KIND_NOOP: u8 = 1;
+const TCP_KIND_MSS: u8 = 2;
+const TCP_KIND_SCALE: u8 = 3;
+
 /// Address family of a dissected packet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Family {
     /// Not IPv4 / not IPv6 (garbage, or an invalid header chain).
     #[default]
@@ -69,6 +75,17 @@ pub enum Family {
     V4,
     /// IPv6.
     V6,
+}
+
+/// Family-typed address view (parity `t_addr` union of `t_conn`).
+/// Addresses stay in NETWORK byte order (the reference never converts
+/// them — only ports and seq/ack are host-ordered).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IpAddrView {
+    /// IPv4 address.
+    V4([u8; 4]),
+    /// IPv6 address.
+    V6([u8; 16]),
 }
 
 /// Parsed packet view — parity `struct dissect` (darkmagic.h:191).
@@ -413,6 +430,182 @@ impl<'a> Dissect<'a> {
             _ => None,
         }
     }
+
+    /// Source / destination address as a family-typed view (parity
+    /// `t_addr` of `t_conn`; addresses stay in network byte order).
+    #[inline]
+    pub fn src_addr(&self) -> Option<IpAddrView> {
+        match self.family {
+            Family::V4 if self.data.len() >= 16 => Some(IpAddrView::V4([
+                self.data[12],
+                self.data[13],
+                self.data[14],
+                self.data[15],
+            ])),
+            Family::V6 if self.data.len() >= 24 => {
+                Some(IpAddrView::V6(self.data[8..24].try_into().unwrap()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Destination address (parity `ip_dst` / `ip6_dst`).
+    #[inline]
+    pub fn dst_addr(&self) -> Option<IpAddrView> {
+        match self.family {
+            Family::V4 if self.data.len() >= 20 => Some(IpAddrView::V4([
+                self.data[16],
+                self.data[17],
+                self.data[18],
+                self.data[19],
+            ])),
+            Family::V6 if self.data.len() >= 40 => {
+                Some(IpAddrView::V6(self.data[24..40].try_into().unwrap()))
+            }
+            _ => None,
+        }
+    }
+
+    /// IPv6 traffic class + flow label as the raw 32-bit first word
+    /// (parity `ntohl(ip6_un1_flow)` — the reference converts the WHOLE
+    /// word including the version/TC nibbles; transcribed literally).
+    #[inline]
+    pub fn ip6_flow(&self) -> Option<u32> {
+        if self.family == Family::V6 && self.data.len() >= 4 {
+            Some(u32::from_be_bytes([
+                self.data[0],
+                self.data[1],
+                self.data[2],
+                self.data[3],
+            ]))
+        } else {
+            None
+        }
+    }
+
+    // -- TCP field accessors (only when the L4 header was parsed) -----
+
+    /// TCP flags byte (parity `th_flags` as the packed bit byte:
+    /// bit0 FIN, bit1 SYN, bit2 RST, bit3 PSH, bit4 ACK, bit5 URG).
+    #[inline]
+    pub fn tcp_flags(&self) -> Option<u8> {
+        let l4 = self.l4();
+        (self.proto == IPPROTO_TCP && l4.len() >= 14).then(|| l4[13])
+    }
+
+    /// TCP sequence number, host order (parity `ntohl(th_seq)`).
+    #[inline]
+    pub fn tcp_seq(&self) -> Option<u32> {
+        let l4 = self.l4();
+        (self.proto == IPPROTO_TCP && l4.len() >= 8)
+            .then(|| u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]))
+    }
+
+    /// TCP acknowledgement number, host order (parity `ntohl(th_ack)`).
+    #[inline]
+    pub fn tcp_ack(&self) -> Option<u32> {
+        let l4 = self.l4();
+        (self.proto == IPPROTO_TCP && l4.len() >= 12)
+            .then(|| u32::from_be_bytes([l4[8], l4[9], l4[10], l4[11]]))
+    }
+
+    /// TCP window size, host order (parity `ntohs(th_win)`).
+    #[inline]
+    pub fn tcp_window(&self) -> Option<u16> {
+        let l4 = self.l4();
+        (self.proto == IPPROTO_TCP && l4.len() >= 16).then(|| u16::from_be_bytes([l4[14], l4[15]]))
+    }
+
+    /// TCP source/destination ports, host order (parity `extract_ports`
+    /// via `th_sport`/`th_dport`). `None` when no L4 parsed.
+    #[inline]
+    pub fn tcp_ports(&self) -> Option<(u16, u16)> {
+        let l4 = self.l4();
+        (self.proto == IPPROTO_TCP && l4.len() >= 4).then(|| {
+            (
+                u16::from_be_bytes([l4[0], l4[1]]),
+                u16::from_be_bytes([l4[2], l4[3]]),
+            )
+        })
+    }
+
+    /// UDP source/destination ports and length (parity `extract_ports`
+    /// via `uh_sport`/`uh_dport`; the length is `uh_len`).
+    #[inline]
+    pub fn udp_ports(&self) -> Option<(u16, u16)> {
+        let l4 = self.l4();
+        (self.proto == IPPROTO_UDP && l4.len() >= 4).then(|| {
+            (
+                u16::from_be_bytes([l4[0], l4[1]]),
+                u16::from_be_bytes([l4[2], l4[3]]),
+            )
+        })
+    }
+
+    /// UDP length field, host order (parity `uh_len`, network order in
+    /// the header — used by the payload-length gate).
+    #[inline]
+    pub fn udp_len(&self) -> Option<u16> {
+        let l4 = self.l4();
+        (self.proto == IPPROTO_UDP && l4.len() >= 6).then(|| u16::from_be_bytes([l4[4], l4[5]]))
+    }
+
+    /// TCP window-scale option value (parity `tcp_find_scale_factor` /
+    /// `SCALE_NONE`: the walker stops at TCP_KIND_END, skips NOOP, and
+    /// bounds-checks `kind,len,data`; SCALE is returned only when its
+    /// length byte is exactly 3). `None` when no TCP header parsed.
+    pub fn tcp_scale(&self) -> Option<Option<u8>> {
+        // outer None = no TCP; inner None = SCALE_NONE (parity).
+        let l4 = self.l4();
+        if self.proto != IPPROTO_TCP || l4.len() < TCP_HDR_LEN {
+            return None;
+        }
+        Some(Self::tcp_option_value(l4, TCP_KIND_SCALE, 3).map(|v| v[0]))
+    }
+
+    /// TCP MSS option value, host order (parity `tcp_find_mss`: MSS is
+    /// returned only when its length byte is exactly 4; 0 otherwise).
+    pub fn tcp_mss(&self) -> Option<u16> {
+        let l4 = self.l4();
+        if self.proto != IPPROTO_TCP || l4.len() < TCP_HDR_LEN {
+            return None;
+        }
+        let v = Self::tcp_option_value(l4, TCP_KIND_MSS, 4)?;
+        Some(u16::from_be_bytes([v[0], v[1]]))
+    }
+
+    /// TCP option walker (parity `tcp_find_option`, darkmagic.c:52-82):
+    /// options live in `l4[20..th_off<<2]`; EOL stops the walk, NOOP
+    /// advances one byte, anything else is `kind,len,data` with the
+    /// bounds gates `len >= 2` and `data within the header`. Returns
+    /// the option VALUE bytes when `kind` matches AND the length byte
+    /// equals `want_len` (parity callers check the length themselves —
+    /// folded here for both callers).
+    fn tcp_option_value(l4: &'a [u8], kind: u8, want_len: u8) -> Option<&'a [u8]> {
+        let end = l4.len().min(l4[12] as usize * 4); // th_off << 2
+        let mut t = TCP_HDR_LEN;
+        while t < end {
+            match l4[t] {
+                TCP_KIND_END => return None,
+                TCP_KIND_NOOP => t += 1,
+                _ => {
+                    if t + 1 >= end || l4[t + 1] < 2 || t + (l4[t + 1] as usize) > end {
+                        return None;
+                    }
+                    if l4[t] == kind {
+                        if l4[t + 1] == want_len {
+                            // The length byte counts kind+len+value, so
+                            // the value spans t+2 .. t+len.
+                            return Some(&l4[t + 2..t + want_len as usize]);
+                        }
+                        return None;
+                    }
+                    t += l4[t + 1] as usize;
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Intermediate result of the IPv6 extension-header walk.
@@ -701,5 +894,122 @@ mod tests {
         p6[IPV6_HDR_LEN + 2..IPV6_HDR_LEN + 4].copy_from_slice(&offlg.to_be_bytes());
         let d6 = Dissect::parse(&p6, false);
         assert_eq!(d6.frag_off(), 16);
+    }
+}
+
+#[cfg(test)]
+mod accessor_tests {
+    use super::*;
+
+    /// v4/TCP packet with explicit seq/ack/flags/win and options.
+    fn pkt(flags: u8, seq: u32, ack: u32, win: u16, payload: &[u8], opts: &[u8]) -> Vec<u8> {
+        let opt_len = if opts.is_empty() {
+            0
+        } else {
+            opts.len().div_ceil(4) * 4
+        };
+        let hdr_len = TCP_HDR_LEN + opt_len;
+        let total = IPV4_HDR_LEN + hdr_len + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = IPPROTO_TCP;
+        p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        p[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        let t = IPV4_HDR_LEN;
+        p[t..t + 2].copy_from_slice(&1234u16.to_be_bytes());
+        p[t + 2..t + 4].copy_from_slice(&80u16.to_be_bytes());
+        p[t + 4..t + 8].copy_from_slice(&seq.to_be_bytes());
+        p[t + 8..t + 12].copy_from_slice(&ack.to_be_bytes());
+        p[t + 12] = ((hdr_len / 4) as u8) << 4;
+        p[t + 13] = flags;
+        p[t + 14..t + 16].copy_from_slice(&win.to_be_bytes());
+        p[t + 20..t + 20 + opts.len()].copy_from_slice(opts);
+        p[t + hdr_len..].copy_from_slice(payload);
+        p
+    }
+
+    #[test]
+    fn addresses_and_ports_and_seq() {
+        let p = pkt(0x02, 0xDEAD_BEEF, 0x1234, 0xABCD, b"", b"");
+        let d = Dissect::parse(&p, false);
+        assert_eq!(d.src_addr(), Some(IpAddrView::V4([10, 0, 0, 1])));
+        assert_eq!(d.dst_addr(), Some(IpAddrView::V4([10, 0, 0, 2])));
+        assert_eq!(d.tcp_ports(), Some((1234, 80)));
+        assert_eq!(d.tcp_seq(), Some(0xDEAD_BEEF));
+        assert_eq!(d.tcp_ack(), Some(0x1234));
+        assert_eq!(d.tcp_window(), Some(0xABCD));
+        assert_eq!(d.tcp_flags(), Some(0x02));
+    }
+
+    #[test]
+    fn ipv6_addresses_and_flow() {
+        let mut p = vec![0u8; IPV6_HDR_LEN + TCP_HDR_LEN];
+        p[0] = 0x60;
+        p[1] = 0x0A; // vcfl high byte -> flow word 0x600A_0000
+        let plen = TCP_HDR_LEN as u16;
+        p[4..6].copy_from_slice(&plen.to_be_bytes());
+        p[6] = IPPROTO_TCP;
+        p[IPV6_HDR_LEN + 12] = 5 << 4;
+        let d = Dissect::parse(&p, false);
+        assert_eq!(d.src_addr(), Some(IpAddrView::V6([0u8; 16])));
+        assert_eq!(d.ip6_flow(), Some(0x600A_0000));
+    }
+
+    #[test]
+    fn udp_ports_and_len() {
+        let total = IPV4_HDR_LEN + UDP_HDR_LEN + 4;
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[9] = IPPROTO_UDP;
+        let t = IPV4_HDR_LEN;
+        p[t..t + 2].copy_from_slice(&5353u16.to_be_bytes());
+        p[t + 2..t + 4].copy_from_slice(&53u16.to_be_bytes());
+        let ulen = (UDP_HDR_LEN + 4) as u16;
+        p[t + 4..t + 6].copy_from_slice(&ulen.to_be_bytes());
+        let d = Dissect::parse(&p, false);
+        assert_eq!(d.udp_ports(), Some((5353, 53)));
+        assert_eq!(d.udp_len(), Some(ulen));
+    }
+
+    #[test]
+    fn scale_mss_option_walker() {
+        // MSS(kind 2, len 4)=1460, NOOP(kind 1), SCALE(kind 3, len 3)=7
+        let opts = [2u8, 4, 0x05, 0xB4, 1, 3, 3, 7];
+        let p = pkt(0x02, 1, 0, 100, b"", &opts);
+        let d = Dissect::parse(&p, false);
+        assert_eq!(d.tcp_scale(), Some(Some(7)));
+        assert_eq!(d.tcp_mss(), Some(1460));
+    }
+
+    #[test]
+    fn option_walker_eol_and_bounds() {
+        // EOL (kind 0) terminates the walk: nothing after is found.
+        let opts = [0u8, 3, 3, 9]; // EOL then a trailing SCALE-like triple
+        let p = pkt(0x02, 1, 0, 100, b"", &opts);
+        let d = Dissect::parse(&p, false);
+        assert_eq!(d.tcp_scale(), Some(None));
+        // Option length byte claims beyond the header: stop, not found.
+        let opts2 = [3u8, 8, 7];
+        let p2 = pkt(0x02, 1, 0, 100, b"", &opts2);
+        let d2 = Dissect::parse(&p2, false);
+        assert_eq!(d2.tcp_scale(), Some(None));
+        // Wrong length byte for SCALE (needs exactly 3): SCALE_NONE.
+        let opts3 = [3u8, 4, 7, 0];
+        let p3 = pkt(0x02, 1, 0, 100, b"", &opts3);
+        let d3 = Dissect::parse(&p3, false);
+        assert_eq!(d3.tcp_scale(), Some(None));
+    }
+
+    #[test]
+    fn no_tcp_accessors_on_fragments() {
+        let mut p = pkt(0x02, 1, 0, 100, b"", b"");
+        p[6..8].copy_from_slice(&IP_MF.to_be_bytes());
+        let d = Dissect::parse(&p, false);
+        assert!(d.is_frag());
+        assert_eq!(d.tcp_flags(), None);
+        assert_eq!(d.tcp_ports(), None);
     }
 }
