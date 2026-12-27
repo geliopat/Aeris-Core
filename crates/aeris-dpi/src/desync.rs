@@ -39,8 +39,9 @@
 //!    out, matching the reference Windows build (lib.rs divergence
 //!    note 1 drops the Linux-only option surface).
 
-use crate::conntrack::Position;
-use crate::dissect::IpAddrView;
+use crate::conntrack::{Position, Track};
+use crate::dissect::{Dissect, IpAddrView};
+use crate::ipcache::IpCache;
 use crate::l7::{L7PMask, L7Payload, L7Proto};
 use crate::profile::{AppStatus, DesyncProfile};
 use crate::ranges::{PacketRange, PosMode};
@@ -174,6 +175,145 @@ pub fn verdict_aggregate(v1: u8, v2: u8) -> u8 {
 /// Aeris builds a `String`, no truncation surface).
 pub fn desync_instance(func: &str, dp_n: u32, func_n: u32) -> String {
     format!("{func}_{dp_n}_{func_n}")
+}
+
+// ---------------------------------------------------------------------------
+// Play-prolog primitives — parity `setup_direction` (desync.c:1206-1240),
+// `ttl46` (darkmagic.c:662-665) and the IP-cache hostname/TTL helpers
+// (desync.c:780-880). 10e-единца 4b-ii.
+// ---------------------------------------------------------------------------
+
+/// Parity `setup_direction` (desync.c:1206-1240): select the target
+/// (server-side) address and port used for the profile / ipcache
+/// search. `b_reverse_fixed` is the fixed reverse-direction flag,
+/// `server` the engine server mode (parity `params.server`).
+///
+/// Returns `(target_ip, target_port)`. The reference routes through
+/// `extract_endpoints` + `saport` over a `sockaddr_storage` pair; Aeris
+/// reads the [`Dissect`] accessors directly — structural divergence,
+/// semantics equal:
+/// - target IP: reverse → source address, forward → destination;
+/// - target port: the endpoint selected by `b_reverse_fixed ^ server`
+///   (its source port, else the destination endpoint's port); L4-less
+///   packets (ICMP/raw) yield port 0 (parity `extract_endpoints`).
+pub fn setup_direction(
+    dis: &Dissect<'_>,
+    b_reverse_fixed: bool,
+    server: bool,
+) -> (Option<IpAddrView>, u16) {
+    let target_ip = if b_reverse_fixed {
+        dis.src_addr()
+    } else {
+        dis.dst_addr()
+    };
+    let (sport, dport) = dis
+        .tcp_ports()
+        .or_else(|| dis.udp_ports())
+        .unwrap_or((0, 0));
+    let target_port = if b_reverse_fixed ^ server {
+        sport
+    } else {
+        dport
+    };
+    (target_ip, target_port)
+}
+
+/// Parity `ttl46` (darkmagic.c:662-665): IPv4 TTL or IPv6 hop limit
+/// (0 when neither — unreachable through a parsed [`Dissect`]).
+#[inline]
+pub fn ttl46(dis: &Dissect<'_>) -> u8 {
+    dis.ttl().unwrap_or(0)
+}
+
+/// Parity `ipcache_put_hostname` (desync.c:780-802): cache the
+/// hostname for an address. `cache_hostname` is `params.cache_hostname`
+/// (disabled → no-op, parity `return true`). iface is always NULL
+/// (parity). Divergence: the reference strdup-s into a fixed item
+/// field; Aeris stores an owned `String` (no OOM path).
+pub fn ipcache_put_hostname(
+    cache: &mut IpCache,
+    addr: IpAddrView,
+    hostname: &str,
+    hostname_is_ip: bool,
+    cache_hostname: bool,
+    now: u64,
+) {
+    if !cache_hostname {
+        return;
+    }
+    let item = cache.touch(addr, None, now);
+    // parity: update when NULL or differing (`!ipc->hostname ||
+    // strcmp(...)`).
+    if item.hostname.as_deref() != Some(hostname) {
+        item.hostname = Some(hostname.to_owned());
+        item.hostname_is_ip = hostname_is_ip;
+    }
+}
+
+/// Parity `ipcache_get_hostname` (desync.c:803-836): look up a cached
+/// hostname. Returns `Some((hostname, hostname_is_ip))` or `None`
+/// (parity: disabled cache, or no/empty cached hostname → the
+/// reference returns `*hostname == 0` false). iface is always NULL
+/// (parity). Divergence: the reference copies into a caller buffer
+/// (truncating at `hostname_buf_len - 1`); Aeris borrows the cached
+/// `String` (no fixed-buffer truncation surface).
+pub fn ipcache_get_hostname(
+    cache: &IpCache,
+    addr: IpAddrView,
+    cache_hostname: bool,
+) -> Option<(&str, bool)> {
+    if !cache_hostname {
+        return None;
+    }
+    cache.find(addr, None).and_then(|item| {
+        item.hostname
+            .as_deref()
+            // parity: the reference returns `*hostname` — an
+            // empty cached hostname reads as false (not found).
+            .filter(|h| !h.is_empty())
+            .map(|h| (h, item.hostname_is_ip))
+    })
+}
+
+/// Parity `ipcache_update_ttl` (desync.c:837-867): push the track's
+/// incoming TTL into the cache, or pull a cached TTL back when the
+/// track has none. No-op in server mode (parity: the first packet is
+/// incoming there). `now` is the boot clock for the cache touch.
+pub fn ipcache_update_ttl(
+    cache: &mut IpCache,
+    track: &mut Track,
+    addr: IpAddrView,
+    iface: Option<&str>,
+    server: bool,
+    now: u64,
+) {
+    if server {
+        return;
+    }
+    if track.incoming_ttl != 0 {
+        let item = cache.touch(addr, iface, now);
+        item.ttl = track.incoming_ttl;
+    } else if let Some(item) = cache.find(addr, iface).filter(|item| item.ttl != 0) {
+        track.incoming_ttl = item.ttl;
+    }
+}
+
+/// Parity `ipcache_get_ttl` (desync.c:868-880): pull a cached TTL into
+/// the track when it has none. No-op in server mode or when the track
+/// already carries an incoming TTL.
+pub fn ipcache_get_ttl(
+    cache: &IpCache,
+    track: &mut Track,
+    addr: IpAddrView,
+    iface: Option<&str>,
+    server: bool,
+) {
+    if track.incoming_ttl != 0 || server {
+        return;
+    }
+    if let Some(item) = cache.find(addr, iface).filter(|item| item.ttl != 0) {
+        track.incoming_ttl = item.ttl;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -919,5 +1059,110 @@ mod tests {
         let mut m80 = md(L3PROTO_TCP);
         m80.port = 80;
         assert_eq!(dp_find(&entries, &m80).unwrap().n, 1);
+    }
+
+    // -- play-prolog primitives (10e-единца 4b-ii) -------------------------
+
+    /// Minimal valid IPv4/TCP packet (20+20 bytes, no payload) with the
+    /// given endpoints/ports.
+    fn v4_tcp_pkt(sport: u16, dport: u16, src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45; // version 4, ihl 5
+        p[2..4].copy_from_slice(&40u16.to_be_bytes()); // total length
+        p[8] = 64; // ttl
+        p[9] = 6; // IPPROTO_TCP
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[32] = 5 << 4; // data offset
+        p
+    }
+
+    #[test]
+    fn setup_direction_target_selection() {
+        let pkt = v4_tcp_pkt(1111, 443, [10, 0, 0, 1], [10, 0, 0, 2]);
+        let dis = Dissect::parse(&pkt, false);
+        // forward (client→server), client mode: target = dst:443.
+        assert_eq!(
+            setup_direction(&dis, false, false),
+            (Some(v4([10, 0, 0, 2])), 443)
+        );
+        // reverse (server→client), client mode: target = src:1111.
+        assert_eq!(
+            setup_direction(&dis, true, false),
+            (Some(v4([10, 0, 0, 1])), 1111)
+        );
+        // server mode flips ONLY the port selection (`^ server`):
+        // forward → dst ip but src port.
+        assert_eq!(
+            setup_direction(&dis, false, true),
+            (Some(v4([10, 0, 0, 2])), 1111)
+        );
+        // reverse + server → src ip, dst port.
+        assert_eq!(
+            setup_direction(&dis, true, true),
+            (Some(v4([10, 0, 0, 1])), 443)
+        );
+    }
+
+    #[test]
+    fn ttl46_reads_ttl() {
+        let pkt = v4_tcp_pkt(1, 2, [10, 0, 0, 1], [10, 0, 0, 2]);
+        let dis = Dissect::parse(&pkt, false);
+        assert_eq!(ttl46(&dis), 64);
+    }
+
+    #[test]
+    fn ipcache_hostname_roundtrip() {
+        let mut cache = IpCache::new();
+        let addr = v4([10, 0, 0, 1]);
+        // disabled cache → get returns None, put is a complete no-op
+        // (parity: the reference returns before touching the cache).
+        assert_eq!(ipcache_get_hostname(&cache, addr, false), None);
+        ipcache_put_hostname(&mut cache, addr, "example.com", false, false, 100);
+        assert!(cache.find(addr, None).is_none());
+        // enabled: put then get.
+        ipcache_put_hostname(&mut cache, addr, "example.com", false, true, 100);
+        assert_eq!(
+            ipcache_get_hostname(&cache, addr, true),
+            Some(("example.com", false))
+        );
+        // differing hostname overwrites; identical is a no-op (last
+        // touch still refreshes).
+        ipcache_put_hostname(&mut cache, addr, "other.org", true, true, 200);
+        assert_eq!(
+            ipcache_get_hostname(&cache, addr, true),
+            Some(("other.org", true))
+        );
+        let item = cache.find(addr, None).unwrap();
+        assert_eq!(item.last, 200);
+    }
+
+    #[test]
+    fn ipcache_ttl_push_pull() {
+        let mut cache = IpCache::new();
+        let addr = v4([10, 0, 0, 1]);
+        let mut track = Track::fresh();
+        // push: track has incoming_ttl → cache item ttl updated.
+        track.incoming_ttl = 55;
+        ipcache_update_ttl(&mut cache, &mut track, addr, None, false, 100);
+        assert_eq!(cache.find(addr, None).unwrap().ttl, 55);
+        // pull: a fresh track with no ttl pulls the cached value.
+        let mut track2 = Track::fresh();
+        ipcache_update_ttl(&mut cache, &mut track2, addr, None, false, 100);
+        assert_eq!(track2.incoming_ttl, 55);
+        // server mode → no-op both ways.
+        let mut track3 = Track::fresh();
+        ipcache_update_ttl(&mut cache, &mut track3, addr, None, true, 100);
+        assert_eq!(track3.incoming_ttl, 0);
+        // get_ttl: only when the track has none.
+        let mut track4 = Track::fresh();
+        track4.incoming_ttl = 7; // already set → get_ttl is a no-op
+        ipcache_get_ttl(&cache, &mut track4, addr, None, false);
+        assert_eq!(track4.incoming_ttl, 7);
+        let mut track5 = Track::fresh();
+        ipcache_get_ttl(&cache, &mut track5, addr, None, false);
+        assert_eq!(track5.incoming_ttl, 55);
     }
 }

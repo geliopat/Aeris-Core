@@ -119,6 +119,11 @@
 //!   pure C-side: position predicates (from/to bounds, cutoff
 //!   asymmetry, overflow modes, u32 seq wrapping), verdict bits
 //!   and aggregation, Lua-result validation, instance naming;
+//!   profile matching (`dp_match_data`/`dp_match`/`dp_find`,
+//!   desync.c:206-386) with the inline `filter_defaults`
+//!   equivalence transform; play-prolog primitives
+//!   (`setup_direction`, `ttl46`, the ipcache hostname/TTL flow,
+//!   desync.c:780-880 / 1206-1240, darkmagic.c:662-665);
 //! - [`ipcache`]: address-keyed cache — parity `ipcacheFind`/
 //!   `ipcacheTouch`/`ipcachePurgeRateLimited` (pools.c:973-1209):
 //!   find-or-touch with boot-second timestamps, rate-limited

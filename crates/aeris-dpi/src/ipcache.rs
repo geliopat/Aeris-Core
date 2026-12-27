@@ -14,13 +14,12 @@
 //!    (`IpAddrView` already carries the family) + the interface
 //!    name. Structural divergence only.
 //! 2. **iface key**: the reference zero-pads the name into a fixed
-//!    buffer truncated to `sizeof(iface)-1` bytes (`strnlen`); the
-//!    struct definition is NOT present in the pinned snapshot
-//!    (10e FACT: `ip4if`/`ip_cache_item` types live outside the
-//!    captured headers), so the exact truncation width is unknown.
-//!    Aeris stores the interface name as-is (`Option<String>`);
-//!    Windows iface names (`IfIdx.SubIfIdx`) are far below any
-//!    plausible buffer size — behaviourally identical for the
+//!    `char iface[IFNAMSIZ]` key buffer truncated to `IFNAMSIZ - 1`
+//!    bytes (`strnlen`, pools.c:1000-1008; the type definitions were
+//!    verified against `pools.h` @ b2be05b5b98 — the file is absent
+//!    from the captured snapshot). Aeris stores the interface name
+//!    as-is (`Option<String>`); Windows iface names (`IfIdx.SubIfIdx`)
+//!    are far below IFNAMSIZ — behaviourally identical for the
 //!    reference's own traffic.
 //! 3. **Clock injection**: `last` is boot seconds supplied by the
 //!    caller (`touch`/`purge` take `now`), same discipline as
@@ -31,9 +30,10 @@
 //!    evicts; `lifetime == 0` means NEVER expire (parity :1193);
 //!    rate limiting is «at most once per boot second» (parity
 //!    :1199-1209 — a static `prev != now` guard, not an interval).
-//! 6. **`ttl` field kept** (parity: the item carries a u32 `ttl`
-//!    initialised to 0; the snapshot shows no writer inside
-//!    pools.c — the field is exposed for the desync engine).
+//! 6. **`ttl` field kept** as `u8` (parity `uint8_t ttl`, pools.h @
+//!    b2be05b5b98; init 0). The snapshot shows no writer inside
+//!    pools.c — the field is exposed for the desync engine
+//!    (10e-единца 4b-ii reads/writes it via the TTL helpers).
 
 use std::collections::HashMap;
 
@@ -60,8 +60,8 @@ pub struct Item {
     /// Whether the hostname is a literal IP (parity
     /// `hostname_is_ip`).
     pub hostname_is_ip: bool,
-    /// Engine-visible TTL field (parity `ttl`; init 0, note 6).
-    pub ttl: u32,
+    /// Engine-visible TTL field (parity `uint8_t ttl`; init 0, note 6).
+    pub ttl: u8,
 }
 
 /// The IP cache — parity `ip_cache` (+ the v4/v6 pools).

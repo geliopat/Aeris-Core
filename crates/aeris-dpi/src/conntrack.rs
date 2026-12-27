@@ -12,10 +12,12 @@
 //! Scope of this unit (10e-единца 2): the pool, the state machine,
 //! positions, counters, purge/drop/double-search. Deliberately NOT
 //! modelled here (they belong to later 10e units / their own slices):
-//! hostname checks (`hostname*`), process name (applist), the Lua
-//! registry refs (`lua_state`/`lua_instance_cutoff`), reassembly
-//! (`reasm_client*` — unit 3), the delayed raw-packet queue (unit 4)
-//! and the desync profile cache (`dp`).
+//! hostname checks (`hostname*` check cache), process name (applist),
+//! the Lua registry refs (`lua_state`/`lua_instance_cutoff`),
+//! reassembly (`reasm_client*` — unit 3), the delayed raw-packet queue
+//! (unit 4) and the desync profile cache (`dp`). The engine CACHE
+//! group (`incoming_ttl`/`hostname`/`hostname_is_ip`) was added in
+//! 10e-единца 4b-ii for the play_prolog IP-cache flow.
 //!
 //! Parity notes:
 //!
@@ -227,6 +229,20 @@ pub struct Track {
     pub t_start: u64,
     /// Deletion mark honoured by purge (parity `b_cutoff`).
     pub b_cutoff: bool,
+
+    // -- engine cache group (10e-единца 4b-ii; parity `t_ctrack`
+    // cache fields, conntrack.h:70/77-79). The remaining deferred
+    // fields (dp profile cache, process_name, l7proto, the hostlist
+    // check cache `bCheck*`, the Lua cutoff flags, the retransmission
+    // / failure-detect counters, the reasm session and the delayed
+    // queue) land with the play_prolog orchestration / runtime units.
+    /// Incoming TTL cache (parity `incoming_ttl`; 0 = unknown).
+    pub incoming_ttl: u8,
+    /// Cached hostname (parity `hostname`; NULL = none).
+    pub hostname: Option<String>,
+    /// Whether the cached hostname is a literal IP (parity
+    /// `hostname_is_ip`).
+    pub hostname_is_ip: bool,
 }
 
 impl Track {
