@@ -1,5 +1,6 @@
 //! L7 protocol detection testers — parity `protocol.c` @ `b2be05b5b98`;
-//! также probe-механизм (`desync.c:22-46`) и байтовые хелперы
+//! также probe-механизм (`desync.c:22-46`), UDP-массив проб
+//! (`desync.c:1736-1755`) и байтовые хелперы
 //! (`helpers.c`: `strncasestr` :83-104, `strip_host_to_ip` :200-247).
 //!
 //! 10e-единца 4c(ii). Scope (журнал, развёртка 4c):
@@ -8,12 +9,14 @@
 //!   эвристика авто-хостлиста);
 //! - TLS record/handshake-длины + hello-детекция + поиск расширений/SNI;
 //! - XMPP stream/STARTTLS-тестеры;
-//! - [`is_bt_handshake`]; [`is_mtproto`] (AES-256 один блок, крейт `aes`).
+//! - [`is_bt_handshake`]; [`is_mtproto`] (AES-256 один блок, крейт `aes`);
+//! - UDP-тестеры (QUIC-initial/Discord/STUN/DNS×2/DHT/DTLS×2/UTP-BT/
+//!   WireGuard×5) + [`udp_standard_protocol_probe`] — 10e-единца UDP-1(b).
 //!
 //! NOT transcribed (scope/runtime-забота):
 //! - `TLSDebug`/`TLSDebugHandshake`/`TLSVersionStr` — рантайм-логирование;
 //! - `IsUTP_BTHandshake`/QUIC/Discord/STUN/DNS/DHT/DTLS/WireGuard-
-//!   тестеры — UDP-поверхность пробы (отдельная единица после 4d);
+//!   тестеры — UDP-поверхность пробы LANDED с 10e-единцей UDP-1(b);
 //! - `HttpPos`/`TLSPos`/`AnyProtoPos` — posmarker-поверхность LANDED
 //!   с 10e-единцей 6г(i) (позиционные маркеры resolve_*-семейства);
 //! - таблицы имён/маски — уже в [`crate::l7`] (10a).
@@ -30,6 +33,7 @@ use cipher::{BlockEncrypt, KeyInit};
 
 use crate::conntrack::Track;
 use crate::l7::{L7PMask, L7Payload, L7Proto};
+use crate::quic;
 
 // ---------------------------------------------------------------------------
 // Probe mechanism — parity desync.c:22-46.
@@ -1190,6 +1194,321 @@ pub fn is_mtproto(data: &[u8]) -> bool {
     (0..4).all(|i| block[8 + i] ^ data[56 + i] == 0xEF)
 }
 
+// ---------------------------------------------------------------------------
+// UDP-пробы — parity protocol.c:1367-1404 (`IsQUICInitial`), :1426-1482
+// (DNS/WireGuard/DHT/Discord/STUN), :1510-1538 (DTLS/UTP) + UDP-массив
+// проб desync.c:1736-1755. 10e-единца UDP-1(b).
+// ---------------------------------------------------------------------------
+
+/// Parity `IsQUICInitial` (protocol.c:1367-1404): QUIC Initial —
+/// длинный заголовок, фикс-нибл по версии (v1: `0xC0`, v2: `0xD0`),
+/// вменяемая структура DCID/SCID/token/payload-length.
+///
+/// Дивергенции:
+/// - строгость гейтов — паритет как есть: `>=` на :1384/:1391/:1394,
+///   `>` на :1391/:1398/:1401;
+/// - `offset` — u64 (паритет); индексы через `as usize`: каждый
+///   читающий гейт гарантирует `offset < len` (x64: сужение
+///   отсутств); арифметика без переполнения — слагаемые ограничены
+///   гейтами до сложения;
+/// - `tvb_get_varint` — тотальный (дивергенция 2 [`crate::quic`]):
+///   `None` — страховка, недостижима при пройденных гейтах
+///   (`offset + tvb_get_size(...) <= len` ⇒ достаточность среза).
+pub fn is_quic_initial(data: &[u8]) -> bool {
+    // parity :1369-1371: слишком короткие пакеты — правдоподобно не initials
+    if data.len() < 128 {
+        return false;
+    }
+
+    // parity :1373-1374: драфт-версия >= 11
+    let ver = quic::quic_extract_version(data);
+    if quic::quic_draft_version(ver) < 11 {
+        return false;
+    }
+
+    // parity :1376: фикс-нибл — v2: 0xD0, иначе: 0xC0
+    let fixed = if quic::is_quic_v2(ver) { 0xD0u8 } else { 0xC0 };
+    if data[0] & 0xF0 != fixed {
+        return false;
+    }
+
+    // parity :1378: смещение (u64 — паритет)
+    let mut offset: u64 = 5;
+    let len = data.len() as u64;
+
+    // parity :1380-1384: DCID
+    if usize::from(data[offset as usize]) > quic::QUIC_MAX_CID_LEN {
+        return false;
+    }
+    offset += 1 + u64::from(data[offset as usize]);
+    if offset >= len {
+        return false;
+    }
+
+    // parity :1386-1388: SCID
+    if usize::from(data[offset as usize]) > quic::QUIC_MAX_CID_LEN {
+        return false;
+    }
+    offset += 1 + u64::from(data[offset as usize]);
+
+    // parity :1390-1394: длина токена
+    if offset >= len || offset + quic::tvb_get_size(data[offset as usize]) as u64 > len {
+        return false;
+    }
+    let Some((sz, adv)) = quic::tvb_get_varint(&data[offset as usize..]) else {
+        return false; // страховка (дивергенция 2): недостижимо при гейте
+    };
+    offset += adv as u64 + sz;
+    if offset >= len {
+        return false;
+    }
+
+    // parity :1396-1401: длина payload
+    let sz2 = quic::tvb_get_size(data[offset as usize]) as u64;
+    if offset + sz2 > len {
+        return false;
+    }
+    let Some((sz, _)) = quic::tvb_get_varint(&data[offset as usize..]) else {
+        return false; // страховка: недостижимо при гейте
+    };
+    offset += sz2 + sz;
+    // parity :1401: строгость `>` (НЕ `>=`, как на :1394) — как есть
+    offset <= len
+}
+
+/// Parity `IsDNSQuery` (protocol.c:1426-1431): сообщение — запрос,
+/// тип стандартный, вопросов 1, ответов 0, авторитетных 0,
+/// дополнительных <= 3 (OPT и подобное).
+///
+/// Примечание: лимит RFC 1035 в 512 байт может игнорироваться
+/// клиентами или серверами (:1429) — гейта длины нет.
+pub fn is_dns_query(data: &[u8]) -> bool {
+    data.len() >= 12
+        && data[2] & 0xFE == 0
+        && data[4..10] == [0x00, 0x01, 0x00, 0x00, 0x00, 0x00]
+        && u16::from_be_bytes([data[10], data[11]]) <= 3
+}
+
+/// Parity `IsDNSResponse` (protocol.c:1432-1437): сообщение — ответ,
+/// тип стандартный, вопросов 1, ответов <= 100, авторитетных <= 100,
+/// дополнительных <= 100.
+pub fn is_dns_response(data: &[u8]) -> bool {
+    data.len() >= 12
+        && data[2] & 0xF8 == 0x80
+        && u16::from_be_bytes([data[4], data[5]]) == 1
+        && u16::from_be_bytes([data[6], data[7]]) <= 100
+        && u16::from_be_bytes([data[8], data[9]]) <= 100
+        && u16::from_be_bytes([data[10], data[11]]) <= 100
+}
+
+/// Parity `IsWireguardHandshakeInitiation` (protocol.c:1438-1441):
+/// тип 1, ровно 148 байт.
+pub fn is_wireguard_handshake_initiation(data: &[u8]) -> bool {
+    data.len() == 148 && u32::from_be_bytes([data[0], data[1], data[2], data[3]]) == 0x0100_0000
+}
+
+/// Parity `IsWireguardHandshakeResponse` (protocol.c:1442-1445):
+/// тип 2, ровно 92 байта.
+pub fn is_wireguard_handshake_response(data: &[u8]) -> bool {
+    data.len() == 92 && u32::from_be_bytes([data[0], data[1], data[2], data[3]]) == 0x0200_0000
+}
+
+/// Parity `IsWireguardHandshakeCookie` (protocol.c:1446-1449):
+/// тип 3, ровно 64 байта.
+pub fn is_wireguard_handshake_cookie(data: &[u8]) -> bool {
+    data.len() == 64 && u32::from_be_bytes([data[0], data[1], data[2], data[3]]) == 0x0300_0000
+}
+
+/// Parity `IsWireguardData` (protocol.c:1450-1454): тип 4, >= 52 байт
+/// (16 заголовок WG + минимум 20 зашифрованного IPv4-заголовка +
+/// 16-байтовый auth-тег).
+pub fn is_wireguard_data(data: &[u8]) -> bool {
+    data.len() >= 52 && u32::from_be_bytes([data[0], data[1], data[2], data[3]]) == 0x0400_0000
+}
+
+/// Parity `IsWireguardKeepalive` (protocol.c:1455-1458): тип 4,
+/// ровно 32 байта.
+pub fn is_wireguard_keepalive(data: &[u8]) -> bool {
+    data.len() == 32 && u32::from_be_bytes([data[0], data[1], data[2], data[3]]) == 0x0400_0000
+}
+
+/// Parity `IsDht` (protocol.c:1459-1466): bencode-запрос DHT —
+/// `d...e` с парами `1ad`/`1rd`/`2ip`/`1el` на офсетах 1/3/4.
+pub fn is_dht(data: &[u8]) -> bool {
+    data.len() >= 5
+        && data[0] == b'd'
+        && data[2] == b':'
+        && data[data.len() - 1] == b'e'
+        && ((data[1] == b'1' && data[3] == b'a' && data[4] == b'd')
+            || (data[1] == b'1' && data[3] == b'r' && data[4] == b'd')
+            || (data[1] == b'2' && data[3] == b'i' && data[4] == b'p')
+            || (data[1] == b'1' && data[3] == b'e' && data[4] == b'l'))
+}
+
+/// Parity `IsDiscordIpDiscoveryRequest` (protocol.c:1467-1474):
+/// запрос Discord IP Discovery — 74 байта, заголовок `[0,1,0,70]`,
+/// 64 нулевых байта по офсету 8 (адрес в запросе НЕ установлен).
+pub fn is_discord_ip_discovery_request(data: &[u8]) -> bool {
+    data.len() == 74
+        && data[0] == 0
+        && data[1] == 1
+        && data[2] == 0
+        && data[3] == 70
+        && data[8..72].iter().all(|&b| b == 0)
+}
+
+/// Parity `IsStunMessage` (protocol.c:1475-1482): STUN —
+/// старшие 2 бита нулевые, поле длины кратно 4, magic cookie
+/// `0x2112A442` по офсету 4, поле длины <= остатка после 20-байтового
+/// заголовка.
+pub fn is_stun_message(data: &[u8]) -> bool {
+    data.len() >= 20
+        && data[0] & 0xC0 == 0
+        && data[3] & 3 == 0
+        && u32::from_be_bytes([data[4], data[5], data[6], data[7]]) == 0x2112_A442
+        && usize::from(u16::from_be_bytes([data[2], data[3]])) <= data.len() - 20
+}
+
+/// Parity `IsDTLS` (protocol.c:1510-1519): контент-тип 0x14..0x17
+/// (Handshake/ChangeCipherSpec/ApplicationData/Alert), версия из
+/// таблицы (FEFF/FDFD/FDFC/0100), заявленная длина + 13 <= длины
+/// пакета. Приватный хелпер: в массиве проб участвуют только
+/// Client/Server-варианты.
+fn is_dtls(data: &[u8]) -> bool {
+    data.len() > 13
+        && (0x14..=0x17).contains(&data[0])
+        && ((data[1] == 0xFE && matches!(data[2], 0xFF | 0xFD | 0xFC))
+            || (data[1] == 0x01 && data[2] == 0x00))
+        && usize::from(u16::from_be_bytes([data[11], data[12]])) + 13 <= data.len()
+}
+
+/// Parity `IsDTLSClientHello` (protocol.c:1520-1523): DTLS + тип 0x16
+/// +Handshake-тип 1 по офсету 13.
+pub fn is_dtls_client_hello(data: &[u8]) -> bool {
+    is_dtls(data) && data[0] == 0x16 && data[13] == 1
+}
+
+/// Parity `IsDTLSServerHello` (protocol.c:1524-1527): DTLS + тип 0x16
+/// +Handshake-тип 2 по офсету 13.
+pub fn is_dtls_server_hello(data: &[u8]) -> bool {
+    is_dtls(data) && data[0] == 0x16 && data[13] == 2
+}
+
+/// Parity `IsUTP_BTHandshake` (protocol.c:1534-1538): uTP-хендшейк
+/// BitTorrent — 20 байт uTP-заголовка + имя протокола
+/// (`\x13BitTorrent protocol`) по офсету 20; минимум 88 байт
+/// (20+1+19+8+20+20).
+pub fn is_utp_bt_handshake(data: &[u8]) -> bool {
+    data.len() >= 88 && data[0] == 0x01 && data[20..40] == b"\x13BitTorrent protocol"[..]
+}
+
+/// Parity `udp_standard_protocol_probe` (desync.c:1736-1755): UDP-массив
+/// проб — первое попадание побеждает (паритет [`protocol_probe`] :30-46).
+///
+/// Дивергенция (структурная): эталон — статик-хелпер, собирающий массив
+/// на стеке вызова; здесь — публичная функция семейства [`ProtocolProbe`]
+/// (размещена рядом с тестерами — решение 1 ПЛАНА единицы).
+/// `payload_disable` — явный параметр (дисциплина [`protocol_probe`]:
+/// эталон читает глобальные params).
+pub fn udp_standard_protocol_probe(
+    payload_disable: L7PMask,
+    data: &[u8],
+    ctrack: Option<&mut Track>,
+    l7proto: &mut L7Proto,
+    l7payload: &mut L7Payload,
+) {
+    // parity :1738-1752: 14 записей; единственная `l7match=true` —
+    // WireguardData (:1752).
+    const TESTERS: [ProtocolProbe; 14] = [
+        ProtocolProbe {
+            l7p: L7Payload::QuicInitial,
+            l7: L7Proto::Quic,
+            check: is_quic_initial,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::DiscordIpDiscovery,
+            l7: L7Proto::Discord,
+            check: is_discord_ip_discovery_request,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::Stun,
+            l7: L7Proto::Stun,
+            check: is_stun_message,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::DnsQuery,
+            l7: L7Proto::Dns,
+            check: is_dns_query,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::DnsResponse,
+            l7: L7Proto::Dns,
+            check: is_dns_response,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::Dht,
+            l7: L7Proto::Dht,
+            check: is_dht,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::DtlsClientHello,
+            l7: L7Proto::Dtls,
+            check: is_dtls_client_hello,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::DtlsServerHello,
+            l7: L7Proto::Dtls,
+            check: is_dtls_server_hello,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::UtpBtHandshake,
+            l7: L7Proto::UtpBt,
+            check: is_utp_bt_handshake,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::WireguardInitiation,
+            l7: L7Proto::Wireguard,
+            check: is_wireguard_handshake_initiation,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::WireguardResponse,
+            l7: L7Proto::Wireguard,
+            check: is_wireguard_handshake_response,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::WireguardCookie,
+            l7: L7Proto::Wireguard,
+            check: is_wireguard_handshake_cookie,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::WireguardKeepalive,
+            l7: L7Proto::Wireguard,
+            check: is_wireguard_keepalive,
+            l7match: false,
+        },
+        ProtocolProbe {
+            l7p: L7Payload::WireguardData,
+            l7: L7Proto::Wireguard,
+            check: is_wireguard_data,
+            l7match: true,
+        },
+    ];
+
+    protocol_probe(&TESTERS, payload_disable, data, ctrack, l7proto, l7payload);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1828,6 +2147,445 @@ mod tests {
             &mut l7payload3,
         );
         assert_eq!(l7payload3, L7Payload::Unknown);
+    }
+
+    // -- UDP-пробы (UDP-1(b)) ------------------------------------------------
+
+    /// Билдер длинного заголовка QUIC Initial для тестов
+    /// [`is_quic_initial`]: `[form(1)][version(4)][dcid_len(1)][dcid]
+    /// [scid_len(1)][scid][token_len варинт(1)][token][payload_len
+    /// варинт(1)]` + паддинг до `min_total`. Длины < 64 — однобайтовые
+    /// варинты (паритет-энкодер).
+    fn quic_initial_raw(
+        version: [u8; 4],
+        form: u8,
+        dcid_len: u8,
+        scid_len: u8,
+        token_len: u8,
+        payload_len: u8,
+        min_total: usize,
+    ) -> Vec<u8> {
+        let mut p = vec![form];
+        p.extend_from_slice(&version);
+        p.push(dcid_len);
+        p.extend(std::iter::repeat_n(0xAA, dcid_len as usize));
+        p.push(scid_len);
+        p.extend(std::iter::repeat_n(0x55, scid_len as usize));
+        p.push(token_len);
+        p.extend(std::iter::repeat_n(0x77, token_len as usize));
+        p.push(payload_len);
+        p.resize(min_total.max(p.len()), 0x33);
+        p
+    }
+
+    #[test]
+    fn is_quic_initial_parity() {
+        // валидный v1 initial: драфт 34 >= 11, фикс-нибл 0xC0
+        let p = quic_initial_raw([0x00, 0x00, 0x00, 0x01], 0xC3, 4, 4, 5, 20, 128);
+        assert!(is_quic_initial(&p));
+
+        // гейт :1371 — короткий пакет
+        let mut short = p.clone();
+        short.truncate(127);
+        assert!(!is_quic_initial(&short));
+
+        // драфт < 11 (0xff0000xx → драфт 5) — отказ (:1374)
+        let d5 = quic_initial_raw([0xFF, 0x00, 0x00, 0x05], 0xC3, 0, 0, 0, 0, 128);
+        assert!(!is_quic_initial(&d5));
+
+        // неизвестная версия → драфт 0 < 11
+        let unk = quic_initial_raw([0xDE, 0xAD, 0xBE, 0xEF], 0xC3, 0, 0, 0, 0, 128);
+        assert!(!is_quic_initial(&unk));
+
+        // фикс-нибл: v1 требует 0xC0 — 0xB0 и 0xD0 отказ (:1376)
+        let nibble_b = quic_initial_raw([0x00, 0x00, 0x00, 0x01], 0xB3, 0, 0, 0, 0, 128);
+        assert!(!is_quic_initial(&nibble_b));
+        let nibble_d = quic_initial_raw([0x00, 0x00, 0x00, 0x01], 0xD3, 0, 0, 0, 0, 128);
+        assert!(!is_quic_initial(&nibble_d));
+
+        // DCID/SCID > QUIC_MAX_CID_LENGTH — отказ (:1381/:1387)
+        let big_dcid = quic_initial_raw([0x00, 0x00, 0x00, 0x01], 0xC3, 21, 0, 0, 0, 128);
+        assert!(!is_quic_initial(&big_dcid));
+        let big_scid = quic_initial_raw([0x00, 0x00, 0x00, 0x01], 0xC3, 0, 21, 0, 0, 128);
+        assert!(!is_quic_initial(&big_scid));
+
+        // v2: фикс-нибл 0xD0, драфт 100 >= 11 — успех
+        let v2 = quic_initial_raw([0x70, 0x9A, 0x50, 0xC4], 0xD3, 4, 4, 5, 20, 128);
+        assert!(is_quic_initial(&v2));
+        // v2 с ниблом 0xC0 — отказ (:1376)
+        let v2_wrong = quic_initial_raw([0x70, 0x9A, 0x50, 0xC4], 0xC3, 4, 4, 5, 20, 128);
+        assert!(!is_quic_initial(&v2_wrong));
+        // вторая версия v2 (0x6B3343CF)
+        let v2b = quic_initial_raw([0x6B, 0x33, 0x43, 0xCF], 0xDF, 0, 0, 0, 0, 128);
+        assert!(is_quic_initial(&v2b));
+    }
+
+    #[test]
+    fn is_quic_initial_gates() {
+        // гейт :1394 — токен заявляет огромный размер: offset >= len
+        let mut d = vec![0xC3, 0x00, 0x00, 0x00, 0x01];
+        d.push(0); // DCID 0
+        d.push(0); // SCID 0 → offset 7
+        d.push(0x7F);
+        d.push(0xFF); // токен-варинт 2 байта: значение 0x3FFF = 16383
+        d.resize(128, 0x33);
+        assert!(!is_quic_initial(&d));
+
+        // гейт :1398 — 8-байтовый префикс длины payload у края:
+        // offset + sz2 > len
+        let mut e = vec![0xC3, 0x00, 0x00, 0x00, 0x01];
+        e.push(20);
+        e.extend(std::iter::repeat_n(0xAA, 20)); // offset 26
+        e.push(20);
+        e.extend(std::iter::repeat_n(0x55, 20)); // offset 47
+        e.push(0x40);
+        e.push(75); // токен-варинт 2 байта: 75 → offset 47+2+75 = 124
+        e.resize(128, 0x33);
+        e[124] = 0xC0; // sz2 = 8; 124 + 8 = 132 > 128 → отказ
+        assert!(!is_quic_initial(&e));
+
+        // гейт :1401 (`>`) — заявленная длина payload выводит за край
+        let mut c = vec![0xC3, 0x00, 0x00, 0x00, 0x01];
+        c.push(4);
+        c.extend(std::iter::repeat_n(0xAA, 4)); // offset 10
+        c.push(4);
+        c.extend(std::iter::repeat_n(0x55, 4)); // offset 15
+        c.push(0x40);
+        c.push(109); // токен-варинт 2 байта: 109 → offset 15+2+109 = 126
+        c.resize(128, 0x33);
+        // payload-варинт на офсете 126: паддинг-байт 0x33 → значение 51;
+        // offset = 126 + 1 + 51 = 178 > 128 → отказ
+        assert!(!is_quic_initial(&c));
+
+        // граница :1401 (`>`): offset == len — УСПЕХ
+        let mut b = vec![0xC3, 0x00, 0x00, 0x00, 0x01];
+        b.push(20);
+        b.extend(std::iter::repeat_n(0xAA, 20)); // offset 26
+        b.push(20);
+        b.extend(std::iter::repeat_n(0x55, 20)); // offset 47
+        b.push(0x40);
+        b.push(78); // токен-варинт 2 байта: 78 → offset 47+2+78 = 127
+        b.resize(127, 0x33);
+        b.push(0x00); // payload-варинт 0 на офсете 127
+        // offset = 127 + 1 + 0 = 128 == len → гейт `>` НЕ срабатывает
+        assert_eq!(b.len(), 128);
+        assert!(is_quic_initial(&b));
+    }
+
+    #[test]
+    fn udp_testers_dns_parity() {
+        // DNS-запрос: стандартный, qd=1, an=0, ns=0, ar=0
+        let mut q = vec![0x12, 0x34, 0x01, 0x00]; // ID, флаги (QR=0)
+        q.extend_from_slice(&[
+            0x00, 0x01, // QDCOUNT = 1
+            0x00, 0x00, // ANCOUNT = 0
+            0x00, 0x00, // NSCOUNT = 0
+            0x00, 0x00, // ARCOUNT = 0
+        ]);
+        q.extend_from_slice(&[0x04, b'w', b'w', b'w', 0x00]); // вопрос (не проверяется)
+        assert!(is_dns_query(&q));
+
+        // ARCOUNT = 4 > 3 — отказ (:1430)
+        let mut q4 = q.clone();
+        q4[10] = 0x00;
+        q4[11] = 0x04;
+        assert!(!is_dns_query(&q4));
+
+        // QR=1 → data[2] & 0xFE != 0 — отказ
+        let mut qr = q.clone();
+        qr[2] = 0x81;
+        assert!(!is_dns_query(&qr));
+
+        // короткий — отказ (гейт :1430 `len>=12`)
+        assert!(!is_dns_query(&q[..11]));
+
+        // DNS-ответ: QR=1, стандартный opcode, qd=1, an=1
+        let mut r = vec![0x12, 0x34, 0x81, 0x80];
+        r.extend_from_slice(&[
+            0x00, 0x01, // QDCOUNT = 1
+            0x00, 0x01, // ANCOUNT = 1
+            0x00, 0x00, // NSCOUNT = 0
+            0x00, 0x00, // ARCOUNT = 0
+        ]);
+        assert!(is_dns_response(&r));
+
+        // ANCOUNT = 101 > 100 — отказ (:1436)
+        let mut r_big = r.clone();
+        r_big[7] = 0x65;
+        assert!(!is_dns_response(&r_big));
+
+        // QDCOUNT = 2 != 1 — отказ
+        let mut r_qd2 = r.clone();
+        r_qd2[5] = 0x02;
+        assert!(!is_dns_response(&r_qd2));
+
+        // QR=0 — не ответ: data[2] & 0xF8 != 0x80 — отказ
+        let mut r_noqr = r.clone();
+        r_noqr[2] = 0x01;
+        assert!(!is_dns_response(&r_noqr));
+
+        // короткий — отказ
+        assert!(!is_dns_response(&r[..11]));
+    }
+
+    #[test]
+    fn udp_testers_wireguard_parity() {
+        // тип 1 (initiation): ровно 148
+        let mut init = vec![0x01, 0x00, 0x00, 0x00];
+        init.resize(148, 0);
+        assert!(is_wireguard_handshake_initiation(&init));
+        assert!(!is_wireguard_handshake_initiation(&init[..147]));
+
+        // тип 2 (response): ровно 92
+        let mut resp = vec![0x02, 0x00, 0x00, 0x00];
+        resp.resize(92, 0);
+        assert!(is_wireguard_handshake_response(&resp));
+        assert!(!is_wireguard_handshake_response(&resp[..91]));
+
+        // тип 3 (cookie): ровно 64
+        let mut cookie = vec![0x03, 0x00, 0x00, 0x00];
+        cookie.resize(64, 0);
+        assert!(is_wireguard_handshake_cookie(&cookie));
+
+        // тип 4: data >= 52, keepalive == 32
+        let mut data = vec![0x04, 0x00, 0x00, 0x00];
+        data.resize(52, 0);
+        assert!(is_wireguard_data(&data));
+        assert!(!is_wireguard_data(&data[..51]));
+        let mut ka = vec![0x04, 0x00, 0x00, 0x00];
+        ka.resize(32, 0);
+        assert!(is_wireguard_keepalive(&ka));
+        // 52 != 32 — не keepalive
+        assert!(!is_wireguard_keepalive(&data));
+
+        // длина 40 при типе 4: ни data, ни keepalive
+        let mut mid = vec![0x04, 0x00, 0x00, 0x00];
+        mid.resize(40, 0);
+        assert!(!is_wireguard_data(&mid));
+        assert!(!is_wireguard_keepalive(&mid));
+
+        // перекрёстная проверка типа/длины: 148 байт при типе 2 —
+        // не initiation
+        let mut wrong = vec![0x02, 0x00, 0x00, 0x00];
+        wrong.resize(148, 0);
+        assert!(!is_wireguard_handshake_initiation(&wrong));
+    }
+
+    #[test]
+    fn udp_testers_dht_discord_stun_parity() {
+        // DHT: все четыре шаблона (паритет :1461-1465)
+        assert!(is_dht(b"d1:ad1:e"));
+        assert!(is_dht(b"d1:rd1:e"));
+        assert!(is_dht(b"d2:ip1:e"));
+        assert!(is_dht(b"d1:el1:e"));
+        // отказ: шаблон не совпадает / последний байт не 'e' / data[2] != ':'
+        assert!(!is_dht(b"d1:xx1:e"));
+        assert!(!is_dht(b"d1:ad1:x"));
+        assert!(!is_dht(b"d1xad1:e"));
+        // отказ: короткий (< 5)
+        assert!(!is_dht(b"d1:ad"));
+
+        // Discord IP Discovery: [0,1,0,70] + 64 нуля по офсету 8
+        let mut dc = vec![0u8; 74];
+        dc[1] = 1;
+        dc[3] = 70;
+        assert!(is_discord_ip_discovery_request(&dc));
+        // длина 73 — отказ
+        assert!(!is_discord_ip_discovery_request(&dc[..73]));
+        // ненулевой байт в нулевом поле — отказ
+        let mut nz = dc.clone();
+        nz[71] = 1;
+        assert!(!is_discord_ip_discovery_request(&nz));
+        // поля заголовка
+        let mut bad1 = dc.clone();
+        bad1[1] = 2;
+        assert!(!is_discord_ip_discovery_request(&bad1));
+        let mut bad3 = dc.clone();
+        bad3[3] = 69;
+        assert!(!is_discord_ip_discovery_request(&bad3));
+        // байты 4..8 НЕ проверяются (паритет :1469-1472)
+        let mut mid = dc.clone();
+        mid[5] = 0xFF;
+        assert!(is_discord_ip_discovery_request(&mid));
+
+        // STUN: 20 байт, поле длины 0, magic cookie
+        let mut s = vec![0u8; 20];
+        s[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        assert!(is_stun_message(&s));
+        // поле длины <= len-20: длина 4 при len 24 — успех
+        let mut s24 = vec![0u8; 24];
+        s24[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        s24[2] = 0x00;
+        s24[3] = 0x04;
+        assert!(is_stun_message(&s24));
+        // длина 8 > 4 — отказ (гейт длины)
+        s24[3] = 0x08;
+        assert!(!is_stun_message(&s24));
+        // длина 1: не кратна 4 — отказ (гейт :1479)
+        s24[3] = 0x01;
+        assert!(!is_stun_message(&s24));
+        // старшие 2 бит nonzero — отказ (:1478)
+        let mut msb = s.clone();
+        msb[0] = 0x40;
+        assert!(!is_stun_message(&msb));
+        // cookie не совпадает — отказ
+        let mut bc = s.clone();
+        bc[4] = 0x00;
+        assert!(!is_stun_message(&bc));
+        // короткий — отказ
+        assert!(!is_stun_message(&s[..19]));
+    }
+
+    #[test]
+    fn udp_testers_dtls_utp_parity() {
+        // DTLS ClientHello: тип 0x16, версия FEFD, длина 1, [13] = 1
+        let ch = vec![0x16, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+        assert!(is_dtls_client_hello(&ch));
+        assert!(!is_dtls_server_hello(&ch));
+
+        // ServerHello: [13] = 2
+        let mut sh = ch.clone();
+        sh[13] = 2;
+        assert!(is_dtls_server_hello(&sh));
+        // [13] = 3 — ни клиентский, ни серверный
+        let mut third = ch.clone();
+        third[13] = 3;
+        assert!(!is_dtls_client_hello(&third));
+        assert!(!is_dtls_server_hello(&third));
+
+        // версия 0x0100 допустима (:1517)
+        let mut v1 = ch.clone();
+        v1[1] = 0x01;
+        v1[2] = 0x00;
+        assert!(is_dtls_client_hello(&v1));
+        // версия вне таблицы — отказ
+        let mut badv = ch.clone();
+        badv[1] = 0x01;
+        badv[2] = 0x01;
+        assert!(!is_dtls_client_hello(&badv));
+        // остальные версии таблицы: FEFF/FDFC
+        for ver in [0xFFu8, 0xFC] {
+            let mut v = ch.clone();
+            v[2] = ver;
+            assert!(is_dtls_client_hello(&v));
+        }
+
+        // тип вне 0x14..0x17 — отказ (:1513)
+        let mut badt = ch.clone();
+        badt[0] = 0x18;
+        assert!(!is_dtls_client_hello(&badt));
+        let mut badt2 = ch.clone();
+        badt2[0] = 0x13;
+        assert!(!is_dtls_client_hello(&badt2));
+        // 0x14..0x17 допустимы как DTLS-запись (но не CH/SH: тип != 0x16)
+        for t in [0x14u8, 0x15, 0x17] {
+            let mut v = ch.clone();
+            v[0] = t;
+            assert!(!is_dtls_client_hello(&v));
+        }
+
+        // заявленная длина выводит за пакет — отказ (:1518)
+        let mut toolong = ch.clone();
+        toolong[12] = 0x02; // 2 + 13 = 15 > 14
+        assert!(!is_dtls_client_hello(&toolong));
+
+        // короткий — отказ (гейт `len > 13`)
+        assert!(!is_dtls_client_hello(&ch[..13]));
+
+        // UTP BT-хендшейк: 88 байт, [0] = 0x01, имя по офсету 20
+        let mut u = vec![0u8; 88];
+        u[0] = 0x01;
+        u[20..40].copy_from_slice(b"\x13BitTorrent protocol");
+        assert!(is_utp_bt_handshake(&u));
+        // короткий — отказ (минимум 88)
+        assert!(!is_utp_bt_handshake(&u[..87]));
+        // [0] != 0x01 — отказ
+        let mut bad0 = u.clone();
+        bad0[0] = 0x02;
+        assert!(!is_utp_bt_handshake(&bad0));
+        // имя по офсету 0 (TCP-раскладка) — отказ
+        let mut wrongoff = vec![0u8; 88];
+        wrongoff[0] = 0x01;
+        wrongoff[1..21].copy_from_slice(b"\x13BitTorrent protocol");
+        assert!(!is_utp_bt_handshake(&wrongoff));
+    }
+
+    #[test]
+    fn udp_standard_protocol_probe_order_l7match_disable() {
+        // ДВОЙНОЙ пакет: WG-тип 4 + STUN-голова — попадает и в пробу #3
+        // (STUN), и в #14 (WireguardData): побеждает ПЕРВАЯ (паритет
+        // массива desync.c:1738-1752).
+        let mut dual = vec![0x04, 0x00, 0x00, 0x00];
+        dual.resize(52, 0);
+        dual[2] = 0x00;
+        dual[3] = 0x00; // поле длины 0 <= len-20; [3] & 3 == 0
+        dual[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]); // magic cookie
+
+        // порядок массива: STUN (#3) побеждает WireguardData (#14)
+        let mut l7proto = L7Proto::Unknown;
+        let mut l7payload = L7Payload::Unknown;
+        let mut ct = Track::fresh();
+        udp_standard_protocol_probe(
+            L7PMask(PAYLOAD_DISABLE_DEFAULT),
+            &dual,
+            Some(&mut ct),
+            &mut l7proto,
+            &mut l7payload,
+        );
+        assert_eq!(l7payload, L7Payload::Stun);
+        assert_eq!(l7proto, L7Proto::Stun);
+        // паритет protocol_probe :40 — свежий трек получает запись
+        assert_eq!(ct.l7proto, L7Proto::Stun);
+
+        // QUIC-initial пакет — проба #1 (через ядро UDP-1(a))
+        let qi = quic_initial_raw([0x00, 0x00, 0x00, 0x01], 0xC3, 4, 4, 5, 20, 128);
+        let mut l7proto_q = L7Proto::Unknown;
+        let mut l7payload_q = L7Payload::Unknown;
+        udp_standard_protocol_probe(
+            L7PMask(PAYLOAD_DISABLE_DEFAULT),
+            &qi,
+            None,
+            &mut l7proto_q,
+            &mut l7payload_q,
+        );
+        assert_eq!(l7payload_q, L7Payload::QuicInitial);
+        assert_eq!(l7proto_q, L7Proto::Quic);
+
+        // l7match=true (единственная запись — WireguardData, :1752):
+        // чистый WG-пакет (cookie нулевой → STUN-гейт не проходит)
+        let mut pure = vec![0x04, 0x00, 0x00, 0x00];
+        pure.resize(52, 0);
+        // при l7proto=Unknown — пропуск (l7match-гейт :34)
+        let mut l7proto_u = L7Proto::Unknown;
+        let mut l7payload_u = L7Payload::Unknown;
+        udp_standard_protocol_probe(
+            L7PMask(PAYLOAD_DISABLE_DEFAULT),
+            &pure,
+            None,
+            &mut l7proto_u,
+            &mut l7payload_u,
+        );
+        assert_eq!(l7payload_u, L7Payload::Unknown);
+        // при устоявшемся Wireguard — попадание
+        let mut l7proto_w = L7Proto::Wireguard;
+        let mut l7payload_w = L7Payload::Unknown;
+        udp_standard_protocol_probe(
+            L7PMask(PAYLOAD_DISABLE_DEFAULT),
+            &pure,
+            None,
+            &mut l7proto_w,
+            &mut l7payload_w,
+        );
+        assert_eq!(l7payload_w, L7Payload::WireguardData);
+        assert_eq!(l7proto_w, L7Proto::Wireguard); // не перезаписан (известен)
+
+        // payload_disable: отключённый STUN — двойной пакет падает в
+        // WireguardData (l7proto=Wireguard)
+        let disabled_stun = L7PMask(1 << (L7Payload::Stun as u8));
+        let mut l7proto_d = L7Proto::Wireguard;
+        let mut l7payload_d = L7Payload::Unknown;
+        udp_standard_protocol_probe(disabled_stun, &dual, None, &mut l7proto_d, &mut l7payload_d);
+        assert_eq!(l7payload_d, L7Payload::WireguardData);
     }
 
     // -- 6г(i): position markers ----------------------------------------

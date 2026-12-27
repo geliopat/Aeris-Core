@@ -127,8 +127,9 @@ pub fn tvb_get_varint(tvb: &[u8]) -> Option<(u64, usize)> {
 // Draft-версии — parity protocol.c:1021-1065.
 // ---------------------------------------------------------------------------
 
-/// Parity `is_quic_v2` (protocol.c:1021-1024).
-fn is_quic_v2(version: u32) -> bool {
+/// Parity `is_quic_v2` (protocol.c:1021-1024). Pub — паритет
+/// `IsQUICInitial` (protocol.c:1376) в [`crate::protocol`] (UDP-1(b)).
+pub fn is_quic_v2(version: u32) -> bool {
     version == 0x709A_50C4 || version == 0x6B33_43CF
 }
 
