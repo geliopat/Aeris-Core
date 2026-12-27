@@ -1,6 +1,11 @@
 $ErrorActionPreference = 'Stop'
 $timings = [ordered]@{}
 $overall = [Diagnostics.Stopwatch]::StartNew()
+# Test log for the honest live-gate summary (CI-INTEROP-1, owner decision
+# 27.12): the Tests step tees its output here; the finally block renders
+# the skip summary into the step summary.
+$testLogRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { (Get-Location).Path }
+$testLog = Join-Path $testLogRoot 'core-test.log'
 
 function Invoke-Timed([string] $Name, [scriptblock] $Command) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -39,7 +44,17 @@ try {
     }
     Invoke-Timed 'Formatting' { cargo fmt --all -- --check }
     Invoke-Timed 'Clippy' { cargo clippy --workspace --all-targets --locked -- -D warnings }
-    Invoke-Timed 'Tests' { cargo test --workspace --locked }
+    Invoke-Timed 'Tests' {
+        # --show-output surfaces gated tests' self-skip markers (the
+        # harness captures them by default); the teed log feeds the honest
+        # live-gate summary below (CI-INTEROP-1, owner decision 27.12).
+        # EAP=Continue precedent: tools/run-xray-interop.ps1 (native stderr
+        # must not throw under the script-wide Stop policy).
+        $ErrorActionPreference = 'Continue'
+        cargo test --workspace --locked -- --show-output 2>&1 |
+            Tee-Object -FilePath $testLog |
+            Out-Host
+    }
     Invoke-Timed 'Release build' { cargo build --workspace --release --locked --target x86_64-pc-windows-msvc }
     Invoke-Timed 'CLI smoke' {
         $root = Join-Path $env:RUNNER_TEMP 'aeris-smoke'
@@ -85,6 +100,37 @@ try {
     }
     "| Validation/build total | $([Math]::Round($overall.Elapsed.TotalSeconds, 1)) |" |
         Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+    if (Test-Path $testLog) {
+        # Honest live-gate summary (CI-INTEROP-1): hosted runners have no
+        # AERIS_* stands, so gated tests self-skip; the summary must state
+        # what was NOT executed (a skipped gate is not a PASS, AGENTS §3.4).
+        $testOutput = @(Get-Content $testLog)
+        $ignored = 0
+        foreach ($line in $testOutput) {
+            if ($line -match 'test result:.*?(\d+) ignored') { $ignored += [int]$Matches[1] }
+        }
+        $skipLines = @($testOutput |
+            Where-Object { $_ -match '(?i)\bskip:' } |
+            ForEach-Object { $_.Trim() } |
+            Sort-Object -Unique)
+        '' | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+        '### Live gates (honest skips, CI-INTEROP-1)' | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+        '' | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+        '- Tests run with --show-output; gated tests self-skip without their AERIS_* environment.' |
+            Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+        "- Ignored tests (#[ignore]): $ignored" | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+        if ($skipLines.Count -gt 0) {
+            "- Self-skipped live/stand gates: $($skipLines.Count) distinct reasons:" |
+                Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+            foreach ($line in $skipLines) {
+                "    - $line" | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+            }
+        } else {
+            '- Self-skipped live/stand gates: none detected.' | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+        }
+        '- Hosted CI provides no AERIS_* stands: the gates listed above were NOT executed. Green CI does not certify interop/driver coverage.' |
+            Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+    }
     if ($env:BUILD_MODE -eq 'FAST') {
         '### sccache statistics' | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
         if (Get-Command sccache -ErrorAction SilentlyContinue) {
