@@ -84,11 +84,12 @@ use std::time::SystemTime;
 use crate::auto::HostFailPool;
 use crate::conntrack::{ConnKey, ConntrackHandle, Positions, Track};
 use crate::desync::{
-    DesyncBackend, DesyncHandles, DesyncRun, DpMatchData, L3PROTO_ICMP, L3PROTO_ICMPV6,
-    L3PROTO_TCP, L3PROTO_UDP, PlayParams, PlayState, ProfileEntry, PrologParams, Rdata,
-    TailOutcome, TailRun, TcpContinuation, VERDICT_DROP, VERDICT_PASS, dp_find_with_index,
-    ipcache_get_hostname, lua_desync_run, play_prolog, reasm_client_fin, replay_queue,
-    tcp_packet_play, tcp_packet_tail_post, tcp_packet_tail_pre,
+    AutoHostlistOutcome, DesyncBackend, DesyncHandles, DesyncRun, DpMatchData, L3PROTO_ICMP,
+    L3PROTO_ICMPV6, L3PROTO_TCP, L3PROTO_UDP, PlayParams, PlayState, ProfileEntry, PrologParams,
+    Rdata, TailOutcome, TailRun, TcpContinuation, UDP_MAX_REASM, UdpContinuation, UdpFailContext,
+    VERDICT_DROP, VERDICT_PASS, dp_find_with_index, dp_rediscovery, ipcache_get_hostname,
+    lua_desync_run, pass_verdict, play_prolog, reasm_client_cancel, reasm_client_fin, replay_queue,
+    tcp_packet_play, tcp_packet_tail_post, tcp_packet_tail_pre, udp_packet_play,
 };
 use crate::dissect::{Dissect, Family};
 use crate::ipcache::IpCache;
@@ -216,9 +217,21 @@ where
         L3PROTO_ICMP | L3PROTO_ICMPV6 => {
             dpi_desync_icmp_packet(ctx, fwmark, ifin, ifout, &dis, mod_buf)
         }
-        // parity :2303-2307: the UDP lane — PLACEHOLDER (divergence
-        // 7: the QUIC core + UDP lane land with the UDP unit).
-        L3PROTO_UDP => (VERDICT_PASS, mod_buf.len()),
+        // parity :2303-2307: the UDP lane (10e-единица UDP-1(d) —
+        // divergence 7 → LANDED).
+        L3PROTO_UDP => udp_branch(
+            ctx,
+            sink,
+            replay_piece,
+            replay_piece_count,
+            reasm_offset,
+            fwmark,
+            ifin,
+            ifout,
+            tpos,
+            &dis,
+            mod_buf,
+        ),
         // parity :2313-2314: any other L4 — the IP lane.
         _ => dpi_desync_ip_packet(ctx, fwmark, ifin, ifout, &dis, mod_buf),
     }
@@ -257,7 +270,9 @@ where
     // sits on the hot-path stack). The allocation lands on the
     // rediscover path only.
     struct PhaseRun<'a, 'd> {
-        run: DesyncRun<'a>,
+        // TCP surface: decrypt_data = None (parity :1713) — the 'd
+        // region is shared with the Rdata payload (covariant slice).
+        run: DesyncRun<'a, 'd>,
         b_incoming: bool,
         rdata: Rdata<'d>,
     }
@@ -380,6 +395,201 @@ where
                 &ctx.binding,
             );
             // parity :1715-1716: the pass shield.
+            (tcp_packet_tail_post(b_incoming, verdict), handles.mod_len)
+        }
+    }
+}
+
+/// The UDP branch — parity :2298-2307 dispatch + the composition
+/// prolog → [`udp_packet_play`] → the `rediscover_cancel:` tail
+/// (desync.c:2050-2058): label cancel → [`dp_rediscovery`] (failure →
+/// `goto pass` with the prolog verdict through the shield) → the
+/// `desync()` run with rdata NULL/0 and the `decrypt_data` slice
+/// (:2056) → the pass shield (:2058).
+///
+/// Divergences: the TCP branch notes 1-5 apply (pool borrow discipline,
+/// the boxed run payload, the drain placement); additionally:
+///
+/// 1. The `defrag` scratch is the LANE frame's stack (parity :1912) —
+///    the hello slice inside it must outlive the desync call
+///    (decision 6), so the buffer is declared OUTSIDE the phase block
+///    and the slice rides [`DesyncRun::decrypt_data`].
+/// 2. The reasm-complete drain (decision 5 — the TCP divergence 6
+///    model): the bReqFull path reports [`UdpPlayResult::reasm_replay`]
+///    and returns the RAW DROP; the drain runs in the Drop arm.
+/// 3. The RAW DROP verdict maps `ct_new_postnat_fix` (:1995/:2026) —
+///    the Linux-only postnat workaround is dropped (module-header
+///    note 1; the TCP :1695 precedent), the base verdict is
+///    [`VERDICT_DROP`].
+#[allow(clippy::too_many_arguments)]
+fn udp_branch<B, S>(
+    ctx: &mut PipelineCtx<'_, B>,
+    sink: &mut S,
+    replay_piece: usize,
+    replay_piece_count: usize,
+    reasm_offset: usize,
+    fwmark: u32,
+    ifin: Option<&str>,
+    ifout: Option<&str>,
+    tpos: Option<Positions>,
+    dis: &Dissect<'_>,
+    mod_buf: &mut [u8],
+) -> (u8, usize)
+where
+    B: DesyncBackend,
+    S: RawSink,
+{
+    let b_replay = replay_piece_count != 0;
+    // parity :1912: `uint8_t defrag[UDP_MAX_REASM]` — the lane frame
+    // stack (decision 6: the hello slice lives until the desync call).
+    let mut defrag = [0u8; UDP_MAX_REASM];
+
+    // The phase-block shape mirrors [`tcp_branch`] (6д(iii-a)): the run
+    // data is captured inside as an owned bundle and travels out; the
+    // borrow releases at scope end (header note 11). The UDP run has
+    // NO rdata (parity :2056 NULL/0) — the bundle carries the
+    // `decrypt_data` slice instead.
+    struct PhaseRun<'a, 'd> {
+        run: DesyncRun<'a, 'd>,
+        b_incoming: bool,
+    }
+    enum Phase<'a, 'd> {
+        Drop { reasm: bool },
+        Verdict(u8),
+        Run(Box<PhaseRun<'a, 'd>>),
+    }
+
+    let phase = {
+        let mut binding_b = ctx.binding.borrow_mut();
+        let Some(ps) = play_prolog(
+            &mut binding_b.pool,
+            ctx.entries,
+            ctx.ipcache,
+            &ctx.prolog,
+            dis,
+            tpos,
+            b_replay,
+            ifin,
+            ifout,
+            fwmark,
+        ) else {
+            // parity :1908-1909: a failed prolog returns ps.verdict
+            // (PASS — the prolog never changes it).
+            return (VERDICT_PASS, mod_buf.len());
+        };
+        let res = udp_packet_play(
+            ps,
+            replay_piece_count,
+            fwmark,
+            ifin,
+            ifout,
+            dis,
+            &ctx.play_params,
+            ctx.ipcache,
+            ctx.prolog.cache_hostname,
+            ctx.prolog.now_boot,
+            &mut defrag,
+            sink,
+        );
+        match res.continuation {
+            UdpContinuation::Drop => Phase::Drop {
+                reasm: res.reasm_replay,
+            },
+            UdpContinuation::Rediscover { mut ps, decrypt } => {
+                // parity :2051: `reasm_client_cancel(ps.ctrack)` —
+                // divergence 1/3 of the lane: the collapsed slot holds
+                // the track in both modes; the reference `ctrack` is
+                // NULL in replay → the explicit `!b_replay` gate.
+                if !b_replay && let Some(tr) = ps.track.as_deref_mut() {
+                    reasm_client_cancel(tr, sink);
+                }
+                // parity :2053-2054: rediscovery; failure → `goto pass`
+                // with the prolog verdict through the shield. The
+                // `process_udp_fail` context (parity :1508-1509 — 4c
+                // decision 9; the TCP surface never reaches the gate).
+                let mut udp_outcome: Option<AutoHostlistOutcome> = None;
+                let ok = dp_rediscovery(
+                    &mut ps,
+                    dis,
+                    ctx.entries,
+                    ctx.ipcache,
+                    ctx.prolog.cache_hostname,
+                    ctx.prolog.now_boot,
+                    Some(UdpFailContext {
+                        server: ctx.play_params.server,
+                        fail_pools: ctx.fail_pools,
+                        now: ctx.now,
+                        outcome: &mut udp_outcome,
+                    }),
+                );
+                // The outcome channel — the pipeline-level registry
+                // integration is a later stage (decision 3 pattern).
+                drop(udp_outcome);
+                if !ok {
+                    // parity :2054 + :2058: the prolog verdict through
+                    // the pass shield (ps.verdict = PASS — parity
+                    // :1287; nothing mutates it on this path).
+                    Phase::Verdict(pass_verdict(ps.b_reverse_fixed, ps.verdict))
+                } else {
+                    // parity :2056: the desync() call site — rdata
+                    // NULL/0, `decrypt_data` rides the bundle. Capture
+                    // the bundle and KILL the play state (the
+                    // longitudinal track reference dies with it —
+                    // header note 11).
+                    let mut run_bundle = DesyncRun::from_ps(&ps);
+                    run_bundle.decrypt_data = decrypt;
+                    let b_incoming = ps.b_reverse_fixed;
+                    drop(ps);
+                    Phase::Run(Box::new(PhaseRun {
+                        run: run_bundle,
+                        b_incoming,
+                    }))
+                }
+            }
+        }
+        // binding_b releases HERE — the host may borrow during the run.
+    };
+    match phase {
+        Phase::Drop { reasm } => {
+            // parity :1990-1994 (decision 5): the reasm-complete drain
+            // runs HERE — the pool borrow is dead in this arm (the
+            // drain re-borrows; the `PlayState` was consumed by the
+            // play). The partial path (reasm = false) keeps the session
+            // — parity :2026.
+            if reasm {
+                drain_reasm_complete(ctx, sink, dis, mod_buf);
+            }
+            // parity :1995/:2026: the RAW DROP — the `pass:` shield is
+            // bypassed (divergence 3 — the postnat workaround dropped).
+            (VERDICT_DROP, mod_buf.len())
+        }
+        Phase::Verdict(v) => (v, mod_buf.len()),
+        Phase::Run(phase_run) => {
+            let PhaseRun { run, b_incoming } = *phase_run;
+            // parity :2056: the `desync()` call site — handles from the
+            // pipeline scope; rdata = NULL/0 (parity `NULL, 0`).
+            // parity: `mod_len` captured BEFORE the buffer moves in.
+            let mod_len = mod_buf.len();
+            let mut handles = DesyncHandles {
+                server: ctx.play_params.server,
+                ifin,
+                ifout,
+                replay_piece,
+                replay_piece_count,
+                reasm_offset,
+                mod_buf,
+                mod_len,
+            };
+            let verdict = lua_desync_run(
+                ctx.backend,
+                run,
+                dis,
+                b_incoming,
+                &mut handles,
+                &[],
+                &ctx.binding,
+            );
+            // parity :2058: the pass shield.
             (tcp_packet_tail_post(b_incoming, verdict), handles.mod_len)
         }
     }

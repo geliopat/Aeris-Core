@@ -666,8 +666,11 @@ pub fn quic_defrag_crypto(defrag: &mut [u8], clean: &[u8]) -> Option<(usize, boo
 // Тесты
 // ---------------------------------------------------------------------------
 
+// UDP-1(d): `pub(crate)` — тесты UDP-лэйн-оркестрации (desync.rs)
+// используют билдер `build_initial` (тестовая инверсия
+// `quic_decrypt_initial`).
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use aes_gcm::aead::{Aead, Payload};
 
@@ -685,8 +688,9 @@ mod tests {
     }
 
     /// Varint-энкодер для билдера (тестовая инверсия `tvb_get_varint`:
-    /// минимальная форма по старшим битам).
-    fn varint_encode(v: u64) -> Vec<u8> {
+    /// минимальная форма по старшим битам). UDP-1(d): `pub(crate)` —
+    /// CRYPTO-фрейм-билдеры тестов desync.rs.
+    pub(crate) fn varint_encode(v: u64) -> Vec<u8> {
         if v < 0x40 {
             vec![v as u8]
         } else if v < 0x4000 {
@@ -709,8 +713,9 @@ mod tests {
     /// `quic_decrypt_initial`). Маскировка байта 0 и pn-поля — ПОСЛЕ
     /// вычисления маски. Пакеты `payload_len < 20` не моделируются:
     /// гейт :1216 отвергает их ДО чтения sample (см.
-    /// `quic_decrypt_initial_rejects`).
-    fn build_initial(
+    /// `quic_decrypt_initial_rejects`). UDP-1(d): `pub(crate)` —
+    /// тесты UDP-лэйн-оркестрации (desync.rs).
+    pub(crate) fn build_initial(
         version: u32,
         dcid: &[u8],
         scid: &[u8],

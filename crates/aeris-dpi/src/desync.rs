@@ -56,10 +56,12 @@ use crate::packet_queue::{RawPacket, RawPacketQueue, RawSink, rawsend_rp, send_d
 use crate::profile::{AppStatus, DesyncProfile};
 use crate::protocol::{
     ProtocolProbe, http_extract_host, http_reply_looks_like_dpi_redirect, is_bt_handshake, is_http,
-    is_http_reply, is_mtproto, is_tls_client_hello_partial, is_tls_record_full,
-    is_tls_server_hello_partial, is_xmpp_features, is_xmpp_proceed_tls, is_xmpp_starttls,
-    is_xmpp_stream, protocol_probe, strip_host_to_ip, tls_hello_extract_host, tls_record_len,
+    is_http_reply, is_mtproto, is_tls_client_hello_partial, is_tls_handshake_full,
+    is_tls_record_full, is_tls_server_hello_partial, is_xmpp_features, is_xmpp_proceed_tls,
+    is_xmpp_starttls, is_xmpp_stream, protocol_probe, strip_host_to_ip, tls_hello_extract_host,
+    tls_hello_extract_host_from_handshake, tls_record_len, udp_standard_protocol_probe,
 };
+use crate::quic::{is_quic_crypto_hello, quic_decrypt_initial, quic_defrag_crypto};
 use crate::ranges::{PacketRange, PosMode};
 use crate::reasm::Reassemble;
 use crate::sources::hostlist_check;
@@ -1713,6 +1715,88 @@ pub fn process_retrans_fail<S: RawSink + ?Sized>(
     }
 }
 
+/// UDP-1(d): parity `process_udp_fail` (desync.c:558-589) — the UDP
+/// auto-hostlist failure detection. The reference performs the
+/// auto-list mutation itself; Aeris surfaces the structured
+/// [`AutoHostlistOutcome`] (decision 3 pattern — [`process_retrans_fail`]).
+///
+/// Divergences: the reference `client_ip_port` buffer feeds logging
+/// only (`fill_client_ip_port` + DLOG/HOSTLIST_DEBUGLOG) — dropped;
+/// the reference reads `params.server` globally — explicit parameter
+/// (4c decision 4 discipline).
+pub fn process_udp_fail(
+    server_mode: bool,
+    ctrack: &mut Track,
+    dp: &DesyncProfile,
+    tpos: Option<&Positions>,
+    fail_pool: &mut HostFailPool,
+    lists: &ProfileLists<'_>,
+    now: SystemTime,
+) -> Option<AutoHostlistOutcome> {
+    // parity :560-561: no autohostlists in server mode.
+    if server_mode {
+        return None;
+    }
+    // parity :561-562: `ctrack->hostname && hostname_ah_check &&
+    // !failure_detect_finalized && hostlist_auto_udp_out` — the
+    // hostname gate is total here (the owned-String discipline).
+    if !ctrack.hostname_ah_check || ctrack.failure_detect_finalized {
+        return None;
+    }
+    let hostname = ctrack.hostname.as_deref()?;
+    // parity :562: the `hostlist_auto_udp_out` gate — a C `int` is
+    // non-zero; the effective value carries the profile default
+    // (params.c:382-383 — the `_or_default` discipline).
+    let udp_out = dp.hostlist_auto_udp_out_or_default();
+    let udp_in = dp.hostlist_auto_udp_in_or_default();
+    if udp_out == 0 {
+        return None;
+    }
+    // parity :566: the tpos fallback — the Aeris prolog bakes the
+    // fallback in (lua_desync_run divergence 3); the track fallback
+    // keeps the parity shape defensively.
+    let tpos = tpos.unwrap_or(&ctrack.positions);
+    // parity :568/:576: `uint64_t` vs `int` — the C usual arithmetic
+    // conversions sign-extend the int to u64.
+    if tpos.server.pcounter > (udp_in as i64) as u64 {
+        // parity :570-574: success — the site works, drop the counter.
+        ctrack.failure_detect_finalized = true;
+        auto_hostlist_reset_fail_counter(fail_pool, Some(hostname));
+        None
+    } else if tpos.client.pcounter >= (udp_out as i64) as u64 {
+        // parity :576-586: failure — count it.
+        ctrack.failure_detect_finalized = true;
+        Some(auto_hostlist_failed(
+            fail_pool,
+            dp,
+            hostname,
+            ctrack.hostname_is_ip,
+            lists,
+            now,
+        ))
+    } else {
+        // parity :568/:576: neither threshold reached — the detection
+        // stays open.
+        None
+    }
+}
+
+/// UDP-1(d): parity desync.c:1508-1509 — the UDP fail-processing
+/// context of [`dp_rediscovery`] (4c decision 9: `process_udp_fail`
+/// lands with the UDP path). The TCP surface never reaches the gate
+/// (`dis.proto() == IPPROTO_UDP`) — `None` there.
+pub struct UdpFailContext<'a> {
+    /// Engine server mode (parity `params.server` — the :561 gate).
+    pub server: bool,
+    /// Auto-hostlist fail pools, parallel to `entries` (4c decision 2).
+    pub fail_pools: &'a mut [HostFailPool],
+    /// Injected wall clock (the [`auto_hostlist_failed`] discipline).
+    pub now: SystemTime,
+    /// The structured outcome out-param (decision 3 channel — the
+    /// pipeline-level registry integration is a later stage).
+    pub outcome: &'a mut Option<AutoHostlistOutcome>,
+}
+
 /// Parity `replay_queue` (desync.c:2330-2375): drain a delayed queue,
 /// re-injecting every packet through the play pipeline.
 ///
@@ -2423,6 +2507,404 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// UDP play orchestration — parity `dpi_desync_udp_packet_play`
+// (desync.c:1898-2059): the body BETWEEN the play prolog and the
+// `rediscover_cancel:` label. 10e-единица UDP-1(d).
+// ---------------------------------------------------------------------------
+
+/// The continuation at the `rediscover_cancel:` boundary
+/// (desync.c:2050) — the tail (cancel + `dp_rediscovery` + the
+/// `desync()` run + the pass shield) is composed at the pipeline
+/// level (UDP-1(d); the TCP model — [`TcpContinuation`]).
+///
+/// Allow justification (`large_enum_variant`): identical to the TCP
+/// model — the boundary value is moved exactly once per packet and
+/// then destructured; boxing `PlayState` would trade a ~250 byte
+/// stack move for a heap allocation on every packet reaching the
+/// rediscovery boundary.
+#[allow(clippy::large_enum_variant)]
+pub enum UdpContinuation<'a, 'p, 'd> {
+    /// desync.c:1995/:2026: RAW DROP while the reasm session is in
+    /// progress — the packet sits in the delayed queue. The reference
+    /// returns the RAW `ct_new_postnat_fix` (the `pass:` shield is
+    /// bypassed).
+    Drop,
+    /// desync.c:2050: hand off to the tail with the updated play
+    /// state and the decrypted QUIC hello slice.
+    Rediscover {
+        /// The play state (host/l7 updates applied).
+        ps: PlayState<'a, 'p>,
+        /// The decrypted QUIC hello (parity `data_decrypt` — NULL =
+        /// no extraction; the slice lives in the lane frame's
+        /// `defrag` scratch until the desync call ends — decision 6).
+        /// Divergence (structural): the reference carries
+        /// `data_decrypt`/`len_decrypt` as a pair — the slice length
+        /// IS `len_decrypt` (the hello slice is always contiguous).
+        decrypt: Option<&'d [u8]>,
+    },
+}
+
+/// The structured result of [`udp_packet_play`].
+pub struct UdpPlayResult<'a, 'p, 'd> {
+    /// The continuation at the `rediscover_cancel:` boundary.
+    pub continuation: UdpContinuation<'a, 'p, 'd>,
+    /// Decision 5 (divergence 2 — the TCP `reasm_replay` model): the
+    /// reasm session COMPLETED with a full TLS ClientHello on this
+    /// packet (parity :1990 `bReqFull`) — the pipeline must drain the
+    /// track's delayed queue through the real play callback and finish
+    /// the session (parity :1992-1993). Always `false` except the
+    /// `UdpContinuation::Drop` bReqFull path.
+    pub reasm_replay: bool,
+}
+
+/// Parity `dpi_desync_udp_packet_play` (desync.c:1898-2059) — the body
+/// BETWEEN the play prolog and the `rediscover_cancel:` label. The
+/// prolog ([`play_prolog`], 4b-ii-b) and the tail (cancel +
+/// [`dp_rediscovery`] + the `desync()` run + the pass shield,
+/// desync.c:2050-2058) are composed by the pipeline: prolog → this
+/// function → tail, carrying the boundary state in [`UdpPlayResult`].
+///
+/// Divergences (structural, D-36):
+///
+/// 1. `ps.ctrack` vs `ps.ctrack_replay`: the collapsed [`Track`] slot
+///    (PlayState docs) — the reference's `ctrack`-only gates (NULL in
+///    replay mode) become explicit `!b_replay` gates; the
+///    `ctrack_replay` reads (non-NULL in both modes) use the slot.
+/// 2. The reasm-complete re-injection (parity :1992-1993
+///    `replay_queue`/`reasm_client_fin`) MOVED to the pipeline level
+///    (decision 5 — the TCP divergence 6 model): the bReqFull path
+///    reports [`UdpPlayResult::reasm_replay`] and returns the RAW
+///    DROP; the pipeline drains the track's delayed queue through
+///    the real play callback.
+/// 3. The `clean`/`defrag` pointers into the track's reasm buffer
+///    (parity :1929-1930/:1945-1946) are materialized as SNAPSHOTS in
+///    the stack buffers (the [`Rdata`]::Reasm precedent): the
+///    intervening track mutations never touch the selected bytes
+///    before the defrag read (the control-flow analysis — the feed
+///    leaves the session NON-EMPTY, which closes the
+///    `reasm_client_start` gate at :1973).
+/// 4. The probe write-back rides the collapsed slot in BOTH modes
+///    (parity :1918 passes `ps.ctrack` — NULL in replay): the TCP
+///    forward-probe precedent (the write-back is idempotent — the
+///    replayed payload re-probes to the same result).
+/// 5. `fill_client_ip_port`/DLOG family — logging only, dropped
+///    (4c decision 4). `TLSDebug` — runtime logging (4c(ii)).
+/// 6. Host buffers `char[256]` → owned [`String`] (the TCP divergence
+///    5 discipline — a failed extraction leaves an EMPTY host).
+/// 7. `quic_reasm_cancel` (desync.c:1730-1734) = [`reasm_client_cancel`]
+///    (the DLOG dropped); the label cancel runs again on the fall-through
+///    — idempotent (parity :2050-2051).
+///
+/// Caller contract: `defrag` — the lane frame's scratch buffer
+/// (decisions 6/7 — the hello slice lives until the desync call);
+/// `ipcache`/`cache_hostname`/`now_boot` — the DNS feed injections
+/// (decision 3/5: the reference reads the globals).
+// parity note: the argument count mirrors the reference's parameter
+// bundle (params globals folded into explicit arguments — 4c decision
+// 4); grouping them would obscure the parity mapping.
+#[allow(clippy::too_many_arguments)]
+pub fn udp_packet_play<'a, 'p, 'x, S>(
+    mut ps: PlayState<'a, 'p>,
+    replay_piece_count: usize,
+    fwmark: u32,
+    ifin: Option<&str>,
+    ifout: Option<&str>,
+    dis: &Dissect<'_>,
+    params: &PlayParams,
+    ipcache: &mut IpCache,
+    cache_hostname: bool,
+    now_boot: u64,
+    defrag: &'x mut [u8],
+    sink: &mut S,
+) -> UdpPlayResult<'a, 'p, 'x>
+where
+    S: RawSink + ?Sized,
+{
+    let b_replay = replay_piece_count != 0;
+    // parity :1911.
+    let desync_fwmark = fwmark | params.desync_fwmark;
+    // parity :1913-1914: the decrypted hello slice (NULL until the
+    // QUIC extraction; `len_decrypt` = the slice length — divergence
+    // doc on UdpContinuation::Rediscover).
+    let mut decrypt: Option<&[u8]> = None;
+
+    // parity :1916: `if (dis->len_payload)`.
+    if !dis.payload().is_empty() {
+        // parity :1918: the UDP probe array (UDP-1(b); divergence 4 —
+        // the write-back rides the slot in both modes).
+        udp_standard_protocol_probe(
+            params.payload_disable,
+            dis.payload(),
+            ps.track.as_deref_mut(),
+            &mut ps.l7proto,
+            &mut ps.l7payload,
+        );
+
+        // parity :1920-2043: QUIC orchestration — FORWARD only.
+        if !ps.b_reverse && ps.l7payload == L7Payload::QuicInitial {
+            // parity :1924: `uint8_t clean[UDP_MAX_REASM]`
+            // (decision 7 — stack; the zero-fill is unobservable —
+            // the reads are bounded by clean_len).
+            let mut clean = [0u8; UDP_MAX_REASM];
+            let clean_len: usize;
+            // parity :1935/:1937: `pclean` — the decrypt-result gate.
+            let pclean_ok;
+            if b_replay {
+                // parity :1927-1931: the replay source is the track's
+                // reasm buffer — divergence 3 (the snapshot).
+                let tr = ps
+                    .track
+                    .as_ref()
+                    .expect("udp_packet_play: the replay prolog resolves a track");
+                // parity :1929: clean_len = size_present; the session
+                // size_max = UDP_MAX_REASM (reasm_client_start parity
+                // :1976/:2014) — the snapshot always fits (the min()
+                // guards the unreachable case).
+                let bytes = tr.reasm_client.bytes();
+                clean_len = bytes.len().min(clean.len());
+                clean[..clean_len].copy_from_slice(&bytes[..clean_len]);
+                pclean_ok = true;
+            } else {
+                // parity :1934-1935: decrypt into the stack buffer —
+                // the reference clean_len is IN/OUT (the plaintext
+                // length in).
+                match quic_decrypt_initial(dis.payload(), &mut clean) {
+                    Some(len) => {
+                        clean_len = len;
+                        pclean_ok = true;
+                    }
+                    None => {
+                        clean_len = 0;
+                        pclean_ok = false;
+                    }
+                }
+            }
+
+            // parity :1937: `if (pclean)` — decrypt failed → cancel +
+            // fall through to the label.
+            if pclean_ok {
+                let mut pclean_len = clean_len;
+                // parity :1939.
+                let reasm_disable = l7_payload_match(ps.l7payload, params.reasm_payload_disable);
+                // parity :1940-1953: feed the existing session
+                // (`ps.ctrack` only — divergence 1).
+                if !b_replay
+                    && !reasm_disable
+                    && let Some(tr) = ps.track.as_deref_mut()
+                    && !tr.reasm_client.is_empty()
+                {
+                    // parity :1942: ReasmHasSpace gate.
+                    if tr.reasm_client.has_space(pclean_len) {
+                        // parity :1944: feed — the result is IGNORED
+                        // (parity: the reference does not check it; a
+                        // failed feed clears the session + flushes the
+                        // delayed queue, and the snapshot below reads
+                        // size_present = 0 → the defrag fails → the
+                        // cancel path runs).
+                        let _ = reasm_client_feed(tr, L3PROTO_UDP, &clean[..pclean_len], sink);
+                        // parity :1945-1946: the selection switches to
+                        // the reasm buffer — divergence 3 (the
+                        // snapshot; `clean` is free — the decrypt
+                        // payload was copied into the session).
+                        let bytes = tr.reasm_client.bytes();
+                        pclean_len = bytes.len().min(clean.len());
+                        clean[..pclean_len].copy_from_slice(&bytes[..pclean_len]);
+                    } else {
+                        // parity :1950-1951: DLOG + goto
+                        // rediscover_cancel.
+                        return UdpPlayResult {
+                            continuation: UdpContinuation::Rediscover { ps, decrypt: None },
+                            reasm_replay: false,
+                        };
+                    }
+                }
+                // parity :1954-1956: QUICDefragCrypto.
+                match quic_defrag_crypto(defrag, &clean[..pclean_len]) {
+                    // parity :1958-2005: FULL fragment coverage.
+                    Some((defrag_len, true)) => {
+                        // parity :1962-1963: the hello detection +
+                        // the full-CH request.
+                        let hello = is_quic_crypto_hello(&defrag[..defrag_len]);
+                        let b_req_full = hello.is_some_and(|(off, len)| {
+                            is_tls_handshake_full(&defrag[off..off + len])
+                        });
+                        // parity :1969-1997: `ps.ctrack &&
+                        // !reasm_disable` (divergence 1).
+                        if !b_replay
+                            && !reasm_disable
+                            && let Some(tr) = ps.track.as_deref_mut()
+                        {
+                            // parity :1971: no hello → cancel.
+                            if hello.is_none() {
+                                return UdpPlayResult {
+                                    continuation: UdpContinuation::Rediscover { ps, decrypt: None },
+                                    reasm_replay: false,
+                                };
+                            }
+                            // parity :1973-1978: preallocate the max
+                            // buffer (the partial hello — no reasm of
+                            // retransmissions: the UDP session has no
+                            // seq window gate).
+                            if !b_req_full
+                                && tr.reasm_client.is_empty()
+                                && !reasm_client_start(
+                                    tr,
+                                    L3PROTO_UDP,
+                                    L7Payload::QuicInitial,
+                                    UDP_MAX_REASM,
+                                    UDP_MAX_REASM,
+                                    &clean[..pclean_len],
+                                )
+                            {
+                                return UdpPlayResult {
+                                    continuation: UdpContinuation::Rediscover { ps, decrypt: None },
+                                    reasm_replay: false,
+                                };
+                            }
+                            // parity :1979-1996: the session in
+                            // progress — queue the packet for the
+                            // delayed replay.
+                            if !tr.reasm_client.is_empty() {
+                                let dst = dis.dst_addr().expect(
+                                    "udp_packet_play: a parsed family has the destination address",
+                                );
+                                let queued = tr.delayed.push(RawPacket::new(
+                                    dst,
+                                    fwmark,
+                                    desync_fwmark,
+                                    ifin,
+                                    ifout,
+                                    dis.packet(),
+                                    dis.payload().len(),
+                                    Some(tr.positions),
+                                    false,
+                                ));
+                                if !queued {
+                                    // parity :1985-1988: goto
+                                    // rediscover_cancel.
+                                    return UdpPlayResult {
+                                        continuation: UdpContinuation::Rediscover {
+                                            ps,
+                                            decrypt: None,
+                                        },
+                                        reasm_replay: false,
+                                    };
+                                }
+                                // parity :1990-1995 + decision 5: the
+                                // drain trigger rides the result — the
+                                // pipeline drains + finishes (bReqFull)
+                                // or keeps the session (partial).
+                                return UdpPlayResult {
+                                    continuation: UdpContinuation::Drop,
+                                    reasm_replay: b_req_full,
+                                };
+                            }
+                        }
+                        // parity :1998-2004: reasm is not possible
+                        // here — the hello slice feeds the desync call.
+                        if let Some((hello_offset, hello_len)) = hello {
+                            // parity :2001-2003 (divergence 6 — the
+                            // owned host; a failed extraction leaves
+                            // an EMPTY host).
+                            decrypt = Some(&defrag[hello_offset..hello_offset + hello_len]);
+                            ps.host = tls_hello_extract_host_from_handshake(
+                                &defrag[hello_offset..hello_offset + hello_len],
+                                true,
+                            )
+                            .map(|h| String::from_utf8_lossy(&h).into_owned())
+                            .unwrap_or_default();
+                        }
+                    }
+                    // parity :2006-2029: PARTIAL fragment coverage.
+                    Some((_, false)) => {
+                        // divergence 1: the `ps.ctrack &&
+                        // !reasm_disable` gate.
+                        if !b_replay
+                            && !reasm_disable
+                            && let Some(tr) = ps.track.as_deref_mut()
+                        {
+                            // parity :2011-2016: preallocate.
+                            if tr.reasm_client.is_empty()
+                                && !reasm_client_start(
+                                    tr,
+                                    L3PROTO_UDP,
+                                    L7Payload::QuicInitial,
+                                    UDP_MAX_REASM,
+                                    UDP_MAX_REASM,
+                                    &clean[..pclean_len],
+                                )
+                            {
+                                return UdpPlayResult {
+                                    continuation: UdpContinuation::Rediscover { ps, decrypt: None },
+                                    reasm_replay: false,
+                                };
+                            }
+                            // parity :2017-2025: queue + RAW DROP.
+                            let dst = dis.dst_addr().expect(
+                                "udp_packet_play: a parsed family has the destination address",
+                            );
+                            let queued = tr.delayed.push(RawPacket::new(
+                                dst,
+                                fwmark,
+                                desync_fwmark,
+                                ifin,
+                                ifout,
+                                dis.packet(),
+                                dis.payload().len(),
+                                Some(tr.positions),
+                                false,
+                            ));
+                            if !queued {
+                                return UdpPlayResult {
+                                    continuation: UdpContinuation::Rediscover { ps, decrypt: None },
+                                    reasm_replay: false,
+                                };
+                            }
+                            // parity :2026: RAW DROP (the session
+                            // continues — no fin).
+                            return UdpPlayResult {
+                                continuation: UdpContinuation::Drop,
+                                reasm_replay: false,
+                            };
+                        }
+                        // parity :2028: reasm is not possible — fall
+                        // through.
+                    }
+                    // parity :2031-2035: defrag failed —
+                    // quic_reasm_cancel (divergence 7; the label
+                    // cancel runs again — idempotent).
+                    None => {
+                        if !b_replay && let Some(tr) = ps.track.as_deref_mut() {
+                            reasm_client_cancel(tr, sink);
+                        }
+                    }
+                }
+            } else {
+                // parity :2037-2041: decrypt failed —
+                // quic_reasm_cancel (divergence 7).
+                if !b_replay && let Some(tr) = ps.track.as_deref_mut() {
+                    reasm_client_cancel(tr, sink);
+                }
+            }
+        }
+
+        // parity :2045-2046: the DNS feed — BOTH directions, the FULL
+        // packet payload (UDP has no rdata selection here).
+        if ps.l7payload == L7Payload::DnsResponse {
+            feed_dns_response(ipcache, cache_hostname, now_boot, dis.payload());
+        }
+    }
+
+    // parity :2050 `rediscover_cancel:` — the handoff (the tail is the
+    // pipeline level: cancel + dp_rediscovery + the desync run + the
+    // pass shield).
+    UdpPlayResult {
+        continuation: UdpContinuation::Rediscover { ps, decrypt },
+        reasm_replay: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The TCP tail — parity the `rediscover:`/`pass:`/`pass_reasm_cancel:`
 // labels (desync.c:1708-1726), `dp_rediscovery` (:1397-1527) and
 // `dp_changed` (:1242-1258). 10e-единца 4d. The range primitives
@@ -2470,12 +2952,16 @@ pub fn dp_changed(track: Option<&mut Track>) {
 ///    paths DROP (no allocation surface; D-36 alloc-failure discipline).
 /// 3. The lists lookup uses [`PlayState::dp_index`] — the reference
 ///    profile owns its collections (see the field docs).
-/// 4. The :1508-1509 UDP fail processing is DEFERRED to the UDP unit
-///    (4c decision 9: `process_udp_fail` lands with the UDP path);
-///    the TCP surface never reaches the gate.
+/// 4. The :1508-1509 UDP fail processing ([`process_udp_fail`]) LANDED
+///    with the UDP unit (UDP-1(d), 4c decision 9); the `udp_fail`
+///    context carries it — the TCP surface passes `None` (the proto
+///    gate never fires there).
 /// 5. The reload check inside `HostlistCheck_` (`bSkipReloadCheck=
 ///    false`) is the CALLER's job — the registry refreshes the lists
 ///    before the pipeline runs (ProfileLists docs).
+/// 6. UDP-1(d): the `udp_fail` context carries the parity :1508-1509
+///    UDP fail processing ([`process_udp_fail`], 4c decision 9); the
+///    TCP surface passes `None` — the proto gate never fires there.
 #[allow(clippy::too_many_arguments)]
 pub fn dp_rediscovery<'a, 'p>(
     ps: &mut PlayState<'a, 'p>,
@@ -2484,6 +2970,7 @@ pub fn dp_rediscovery<'a, 'p>(
     ipcache: &mut IpCache,
     cache_hostname: bool,
     now_boot: u64,
+    mut udp_fail: Option<UdpFailContext<'_>>,
 ) -> bool {
     // parity :1402-1421: resolve (host, bHostIsIp).
     let mut host: Option<String> = None;
@@ -2657,8 +3144,34 @@ pub fn dp_rediscovery<'a, 'p>(
         }
     }
 
-    // parity :1508-1509: the UDP fail processing — DEFERRED to the
-    // UDP unit (divergence 4).
+    // parity :1508-1509: `ps->ctrack_replay && dis->proto==UDP` →
+    // process_udp_fail — BEFORE the negative-check veto (:1511-1515).
+    // UDP-1(d): the collapsed slot holds the track in both modes
+    // (the reference ctrack_replay is non-NULL whenever the packet
+    // is tracked); the TCP surface passes `None` (proto gate).
+    if dis.proto() == L3PROTO_UDP
+        && let Some(udp_fail) = &mut udp_fail
+        && let Some(tr) = ps.track.as_deref_mut()
+    {
+        // parity :561: `ctrack->dp` — dp_index None = the reference
+        // NULL dp (the gate closes).
+        if let Some(idx) = tr.dp_index
+            && let Some(entry) = entries.get(idx)
+        {
+            let outcome = process_udp_fail(
+                udp_fail.server,
+                tr,
+                entry.profile,
+                ps.tpos.as_ref(),
+                &mut udp_fail.fail_pools[idx],
+                &entry.lists,
+                udp_fail.now,
+            );
+            if outcome.is_some() {
+                *udp_fail.outcome = outcome;
+            }
+        }
+    }
 
     // parity :1511-1515: a previous NEGATIVE hostlist check vetoes
     // tampering («not applying tampering because of previous negative
@@ -2739,7 +3252,17 @@ where
         TcpContinuation::Drop => TailOutcome::Verdict(VERDICT_DROP),
         TcpContinuation::Rediscover { mut ps, rdata } => {
             // parity :1710-1711: rediscovery; failure → pass_reasm_cancel.
-            if !dp_rediscovery(&mut ps, dis, entries, ipcache, cache_hostname, now_boot) {
+            // UDP-1(d): the TCP surface — `None` UDP fail context (the
+            // proto gate at parity :1508 never fires).
+            if !dp_rediscovery(
+                &mut ps,
+                dis,
+                entries,
+                ipcache,
+                cache_hostname,
+                now_boot,
+                None,
+            ) {
                 // parity :1717-1719.
                 if !b_replay && let Some(tr) = ps.track.as_deref_mut() {
                     reasm_client_cancel(tr, sink);
@@ -2944,8 +3467,11 @@ pub trait DesyncBackend {
 }
 
 /// The argument-table source data (desync.c:1036-1074) — the read-only
-/// view [`DesyncBackend::prepare_args`] receives. `decrypt_data` is
-/// NOT a field: the TCP surface always passes `NULL`/`0` (:1713).
+/// view [`DesyncBackend::prepare_args`] receives. UDP-1(d):
+/// `decrypt_data` rides the bundle (parity :1063 + lua.c:1196-1208 —
+/// NULL → nil, otherwise a raw string); the TCP surface keeps `None`
+/// (parity :1713 NULL/0), the UDP lane carries the decrypted QUIC
+/// hello (parity :2056).
 pub struct DesyncArgs<'a, 'd> {
     /// The resolved profile (parity `dp` — `n`/`name`/`cookie`).
     pub dp: &'a DesyncProfile,
@@ -2994,6 +3520,11 @@ pub struct DesyncArgs<'a, 'd> {
     /// The rdata bytes (parity `rdata_payload`/`rlen_payload` →
     /// `reasm_data`).
     pub rdata: &'d [u8],
+    /// The decrypted QUIC hello payload (parity `data_decrypt` —
+    /// desync.c:2056 → :1063 → lua.c:1196-1208; `None` → nil).
+    /// UDP-1(d): the UDP lane carries the hello slice; the TCP
+    /// surface keeps `None` (parity :1713 NULL/0).
+    pub decrypt_data: Option<&'d [u8]>,
 }
 
 /// The pipeline-scope handles of the `desync()` call site (desync.c:
@@ -3038,8 +3569,15 @@ pub struct DesyncHandles<'a> {
 /// `b_incoming` is NOT a field: it rides the driver's argument
 /// (parity desync.c:940 — `desync(ctrack, bIncoming, ...)`; the
 /// pipeline passes `ps.b_reverse_fixed`, captured before the kill).
+///
+/// UDP-1(d): the second lifetime `'d` is the `decrypt_data` slice
+/// region — the QUIC-hello slice lives in the LANE frame's stack
+/// (`defrag` scratch) until the desync call ends (UDP-1(d) decision
+/// 6 — parity: the reference `defrag` buffer is the same-frame
+/// stack, desync.c:1912/:2056). The TCP surface keeps `None`
+/// (parity :1713 NULL/0).
 #[derive(Clone, Copy, Debug)]
-pub struct DesyncRun<'a> {
+pub struct DesyncRun<'a, 'd> {
     /// The resolved profile (parity `dp`).
     pub dp: &'a DesyncProfile,
     /// Parity `fwmark` (the run-entry value).
@@ -3058,12 +3596,21 @@ pub struct DesyncRun<'a> {
     /// The run-track key (parity `ctx->ctrack` — desync.c:986;
     /// `None` = trackless run).
     pub track_key: Option<ConnKey>,
+    /// The decrypted QUIC hello payload (parity `data_decrypt` —
+    /// desync.c:2056 → :1063 → lua.c:1196-1208: NULL → nil,
+    /// otherwise a raw string). `None` = the TCP surface (parity
+    /// :1713 NULL/0) and the UDP paths without a hello extraction.
+    pub decrypt_data: Option<&'d [u8]>,
 }
 
-impl<'a> DesyncRun<'a> {
+// 'd не связан аргументами — вывод на месте вызова (from_ps
+// кладёт None; UDP-лэйн выставляет срез хеллоу).
+impl<'a, 'd> DesyncRun<'a, 'd> {
     /// Capture the bundle from the play state — CALL THIS BEFORE the
     /// run entry kills `ps.track` (the capture reads only the
-    /// bundle fields, none of them the track reference).
+    /// bundle fields, none of them the track reference). UDP-1(d):
+    /// `decrypt_data` starts as `None` — the UDP lane sets it from
+    /// the QUIC-hello extraction (decision 6).
     pub fn from_ps(ps: &PlayState<'a, '_>) -> Self {
         Self {
             dp: ps.dp,
@@ -3074,6 +3621,7 @@ impl<'a> DesyncRun<'a> {
             l7proto: ps.l7proto,
             tpos: ps.tpos,
             track_key: ps.track_key,
+            decrypt_data: None,
         }
     }
 }
@@ -3200,7 +3748,7 @@ fn select_dir_positions(
 ///    driver reads the bundle's `tpos` as the resolved block.
 pub fn lua_desync_run<B>(
     backend: &mut B,
-    run: DesyncRun<'_>,
+    run: DesyncRun<'_, '_>,
     dis: &Dissect<'_>,
     b_incoming: bool,
     handles: &mut DesyncHandles<'_>,
@@ -3317,6 +3865,9 @@ where
             replay_piece_count: handles.replay_piece_count,
             reasm_offset: handles.reasm_offset,
             rdata,
+            // UDP-1(d): parity :1063 — the bundle's decrypt slice
+            // (the TCP surface: None → nil).
+            decrypt_data: run.decrypt_data,
         };
         backend.prepare_args(&args);
     });
@@ -4306,6 +4857,616 @@ mod tests {
         assert_eq!(
             ipcache_get_hostname(&cache8, IpAddrView::V6([0xAA; 16]), true),
             Some(("www.google.com", false))
+        );
+    }
+
+    // -- UDP-1(d): process_udp_fail + UDP-лэйн оркестрация -------------
+
+    use crate::quic::tests::{build_initial, varint_encode};
+
+    /// QUIC-фикстуры билдера: версия 1 (драфт 34), dcid/scid по 8
+    /// байт, токен 50 байт — ПADDING до гейта `is_quic_initial`
+    /// (protocol.rs:1219: пакет >= 128 байт): заголовок 80 байт,
+    /// минимум открытого текста 48 байт.
+    const QUIC_VER: u32 = 1;
+    const QUIC_DCID: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    const QUIC_SCID: [u8; 8] = [9, 10, 11, 12, 13, 14, 15, 16];
+    const QUIC_TOKEN: [u8; 50] = [0x55; 50];
+
+    /// Зашифрованный QUIC Initial (алгоритм эталона — `build_initial`;
+    /// pkn=0, pkn_len=4).
+    fn quic_initial(plaintext: &[u8]) -> Vec<u8> {
+        build_initial(
+            QUIC_VER,
+            &QUIC_DCID,
+            &QUIC_SCID,
+            &QUIC_TOKEN,
+            plaintext,
+            0,
+            4,
+        )
+    }
+
+    /// IPv4/UDP-пакет с произвольным пейлоадом (20+8+n).
+    fn v4_udp_payload(
+        sport: u16,
+        dport: u16,
+        src: [u8; 4],
+        dst: [u8; 4],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let total = 28 + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[8] = 64; // ttl
+        p[9] = 17; // IPPROTO_UDP
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        p[28..].copy_from_slice(payload);
+        p
+    }
+
+    /// TLS ClientHello BODY (БЕЗ TLS-заголовка записи — CRYPTO-фрейм
+    /// несёт handshake-сообщение) с SNI-расширением (зеркало
+    /// protocol.rs tests::tls_ch_with_sni минус record header).
+    fn tls_ch_body_sni(host: &[u8]) -> Vec<u8> {
+        let name_list_len = (3 + host.len()) as u16;
+        let mut value = Vec::new();
+        value.extend_from_slice(&name_list_len.to_be_bytes());
+        value.push(0x00); // server name type: host_name
+        value.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        value.extend_from_slice(host);
+        let mut ext = vec![0x00, 0x00]; // extension type: SNI
+        ext.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&value);
+        let mut hs = vec![0x01]; // handshake type: ClientHello
+        hs.extend_from_slice(&[0x00, 0x00, 0x00]); // len24 placeholder
+        hs.extend_from_slice(&[0x03, 0x03]); // version
+        hs.extend_from_slice(&[0xAA; 32]); // random
+        hs.push(0x00); // sid_len = 0
+        hs.extend_from_slice(&2u16.to_be_bytes()); // cipher suites length
+        hs.extend_from_slice(&[0xC0, 0x2F]); // one suite
+        hs.push(0x01); // compression methods length
+        hs.push(0x00); // null compression
+        hs.extend_from_slice(&((value.len() + 4) as u16).to_be_bytes());
+        hs.extend_from_slice(&ext);
+        let hs_len = hs.len() - 4;
+        hs[1..4].copy_from_slice(&(hs_len as u32).to_be_bytes()[1..]);
+        hs
+    }
+
+    /// CRYPTO-фрейм: `[6][offset varint][len varint][данные]`.
+    fn crypto_frame(offset: u64, data: &[u8]) -> Vec<u8> {
+        let mut f = vec![6];
+        f.extend_from_slice(&varint_encode(offset));
+        f.extend_from_slice(&varint_encode(data.len() as u64));
+        f.extend_from_slice(data);
+        f
+    }
+
+    /// Трек под гейты `process_udp_fail` (hostname + ah_check) с
+    /// заданными счётчиками позиций.
+    fn udp_fail_track(pcounter_client: u64, pcounter_server: u64) -> Track {
+        let mut tr = Track::fresh();
+        tr.hostname = Some("udp.example".to_owned());
+        tr.hostname_ah_check = true;
+        tr.positions.client.pcounter = pcounter_client;
+        tr.positions.server.pcounter = pcounter_server;
+        tr
+    }
+
+    /// Обвязка лэйн-вызова: стандартные параметры + дефраг-скретч
+    /// (профиль разрешён вручную в `mk_ps` — пролог-фикстуры).
+    fn run_udp_play<'a, 'p, 'x, S>(
+        ps: PlayState<'a, 'p>,
+        replay_piece_count: usize,
+        dis: &Dissect<'_>,
+        ipcache: &mut IpCache,
+        cache_hostname: bool,
+        defrag: &'x mut [u8],
+        sink: &mut S,
+    ) -> UdpPlayResult<'a, 'p, 'x>
+    where
+        S: RawSink + ?Sized,
+    {
+        udp_packet_play(
+            ps,
+            replay_piece_count,
+            0,
+            None,
+            None,
+            dis,
+            &PlayParams::default(),
+            ipcache,
+            cache_hostname,
+            100,
+            defrag,
+            sink,
+        )
+    }
+
+    #[test]
+    fn process_udp_fail_gates() {
+        // parity :560-562: серверный режим / нет имени / ah_check
+        // выключен / детект финализован / udp_out == 0 — все гейты
+        // закрывают обработку.
+        let dp = DesyncProfile::default(); // udp_out = 4 (дефолт)
+        let lists = ProfileLists::default();
+        let mut pool = HostFailPool::new();
+
+        let mut tr = udp_fail_track(100, 100);
+        assert!(process_udp_fail(true, &mut tr, &dp, None, &mut pool, &lists, now_t()).is_none());
+        assert!(!tr.failure_detect_finalized);
+
+        let mut tr = udp_fail_track(100, 100);
+        tr.hostname = None;
+        assert!(process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t()).is_none());
+
+        let mut tr = udp_fail_track(100, 100);
+        tr.hostname_ah_check = false;
+        assert!(process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t()).is_none());
+
+        let mut tr = udp_fail_track(100, 100);
+        tr.failure_detect_finalized = true;
+        assert!(process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t()).is_none());
+
+        // udp_out = 0 → гейт закрыт даже при достигнутых порогах.
+        let dp0 = DesyncProfile {
+            hostlist_auto_udp_out: Some(0),
+            ..Default::default()
+        };
+        let mut tr = udp_fail_track(100, 100);
+        assert!(process_udp_fail(false, &mut tr, &dp0, None, &mut pool, &lists, now_t()).is_none());
+        assert!(!tr.failure_detect_finalized);
+    }
+
+    #[test]
+    fn process_udp_fail_success_branch() {
+        // parity :568-574: server pcounter > udp_in → успех:
+        // детект финализируется, счётчик сбрасывается.
+        let dp = DesyncProfile::default(); // udp_in = 1, udp_out = 4
+        let lists = ProfileLists::default();
+        let mut pool = HostFailPool::new();
+        // пре-сид: счётчик существует — сброс должен его убрать.
+        pool.note_fail("udp.example", now_t(), 60, 3);
+        assert!(pool.counter_of("udp.example").is_some());
+
+        // tpos = None → fallback на трек-позиции (:566); server 2 > 1.
+        let mut tr = udp_fail_track(0, 2);
+        let out = process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t());
+        assert!(out.is_none());
+        assert!(tr.failure_detect_finalized);
+        assert_eq!(pool.counter_of("udp.example"), None); // сброс (:574)
+    }
+
+    #[test]
+    fn process_udp_fail_failure_branch() {
+        // parity :576-586: client pcounter >= udp_out → провал:
+        // детект финализируется, счётчик растёт.
+        use crate::sources::ListRegistry;
+        let dp = DesyncProfile::default(); // udp_out = 4
+        // ПУСТОЙ include-список — «старая совместимость» (matched,
+        // sources.rs:526) → Duplicate; для Add нужен список без хоста.
+        let reg = ListRegistry::new();
+        let include = reg.register_inline_hostlist(&["other.org".to_owned()]);
+        let lists = ProfileLists {
+            hl_include: std::slice::from_ref(&include),
+            ..Default::default()
+        };
+        let mut pool = HostFailPool::new();
+
+        // первый провал: порог 3 (дефолт) не достигнут → Counted.
+        let mut tr = udp_fail_track(4, 0);
+        let out = process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t());
+        assert!(matches!(out, Some(AutoHostlistOutcome::Counted)));
+        assert!(tr.failure_detect_finalized);
+
+        // пред-сид до порога → третий провал даёт Add (хост не в
+        // списке).
+        let mut pool2 = HostFailPool::new();
+        pool2.note_fail("udp.example", now_t(), 60, 3);
+        pool2.note_fail("udp.example", now_t(), 60, 3);
+        let mut tr2 = udp_fail_track(4, 0);
+        let out2 = process_udp_fail(false, &mut tr2, &dp, None, &mut pool2, &lists, now_t());
+        assert!(matches!(out2, Some(AutoHostlistOutcome::Add { .. })));
+        // счётчик удалён на пороге (parity :511).
+        assert_eq!(pool2.counter_of("udp.example"), None);
+    }
+
+    #[test]
+    fn process_udp_fail_neither_branch() {
+        // parity :568/:576: ни один порог не достигнут → детект
+        // остаётся открытым.
+        let dp = DesyncProfile::default();
+        let lists = ProfileLists::default();
+        let mut pool = HostFailPool::new();
+        let mut tr = udp_fail_track(3, 1); // 1 > 1 нет; 3 >= 4 нет
+        let out = process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t());
+        assert!(out.is_none());
+        assert!(!tr.failure_detect_finalized);
+        assert_eq!(pool.counter_of("udp.example"), None);
+    }
+
+    #[test]
+    fn process_udp_fail_tpos_explicit() {
+        // parity :566: явный tpos приоритетнее трек-позиций.
+        let dp = DesyncProfile::default();
+        let lists = ProfileLists::default();
+        let mut pool = HostFailPool::new();
+        // трек: счётчики нулевые; явный tpos: client 5 >= 4 → провал.
+        let tpos = Positions {
+            client: Position {
+                pcounter: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut tr = udp_fail_track(0, 0);
+        let out = process_udp_fail(false, &mut tr, &dp, Some(&tpos), &mut pool, &lists, now_t());
+        assert!(matches!(out, Some(AutoHostlistOutcome::Counted)));
+        assert!(tr.failure_detect_finalized);
+    }
+
+    #[test]
+    fn process_udp_fail_signed_compare() {
+        // parity :568/:576: C-приведение `uint64_t > int` — знаковое
+        // расширение: udp_in = -1 → u64::MAX → ветка успеха
+        // недостижима; ветка провала (>=) работает.
+        let dp = DesyncProfile {
+            hostlist_auto_udp_in: Some(-1),
+            ..Default::default()
+        };
+        let lists = ProfileLists::default();
+        let mut pool = HostFailPool::new();
+        let mut tr = udp_fail_track(0, u64::MAX / 2);
+        // успех недостижим (server > u64::MAX — лоно); провал:
+        // client 0 >= 4 — нет → обе ветки закрыты.
+        let out = process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t());
+        assert!(out.is_none());
+        assert!(!tr.failure_detect_finalized);
+        // client 4 >= 4 → провал срабатывает.
+        let mut tr2 = udp_fail_track(4, u64::MAX / 2);
+        let out2 = process_udp_fail(false, &mut tr2, &dp, None, &mut pool, &lists, now_t());
+        assert!(matches!(out2, Some(AutoHostlistOutcome::Counted)));
+    }
+
+    #[test]
+    fn udp_play_empty_payload_skips_block() {
+        // parity :1916: пустой пейлоад → весь блок QUIC/DNS пропускается.
+        let dp = DesyncProfile::default();
+        let pkt = v4_udp_pkt(1111, 443, C_SRC, C_DST);
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut defrag = [0u8; UDP_MAX_REASM];
+        let mut sink = MockSink::default();
+        let ps = mk_ps(false, &dp, None, L7Payload::Unknown);
+        let res = run_udp_play(ps, 0, &dis, &mut ipcache, false, &mut defrag, &mut sink);
+        assert!(!res.reasm_replay);
+        match res.continuation {
+            UdpContinuation::Rediscover { ps, decrypt } => {
+                assert!(decrypt.is_none());
+                assert_eq!(ps.l7payload, L7Payload::Unknown);
+            }
+            UdpContinuation::Drop => panic!("empty payload must not drop"),
+        }
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn udp_play_quic_no_track_extracts_hello() {
+        // parity :1998-2004: трека нет → reasm-гейты закрыты →
+        // извлечение хеллоу: срез дефрага + хост из SNI.
+        let dp = DesyncProfile::default();
+        let ch = tls_ch_body_sni(b"www.example.com");
+        let plaintext = crypto_frame(0, &ch);
+        let pkt = v4_udp_payload(1111, 443, C_SRC, C_DST, &quic_initial(&plaintext));
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut defrag = [0u8; UDP_MAX_REASM];
+        let mut sink = MockSink::default();
+        let ps = mk_ps(false, &dp, None, L7Payload::Unknown);
+        let res = run_udp_play(ps, 0, &dis, &mut ipcache, false, &mut defrag, &mut sink);
+        assert!(!res.reasm_replay);
+        match res.continuation {
+            UdpContinuation::Rediscover { ps, decrypt } => {
+                // срез = тело хеллоу (паритет :2001-2002).
+                assert_eq!(decrypt, Some(ch.as_slice()));
+                assert_eq!(ps.host, "www.example.com");
+                assert_eq!(ps.l7payload, L7Payload::QuicInitial);
+                assert_eq!(ps.l7proto, L7Proto::Quic);
+            }
+            UdpContinuation::Drop => panic!("trackless QUIC must not drop"),
+        }
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn udp_play_quic_track_partial_ch_delays() {
+        // parity :2006-2026: частичное покрытие фрагментов + трек →
+        // сессия реасма + очередь + RAW DROP (без триггера).
+        let dp = DesyncProfile::default();
+        let ch = tls_ch_body_sni(b"www.example.com");
+        // фрагмент со смещением 8 → покрытие НЕ с нуля → bFull=false.
+        let plaintext = crypto_frame(8, &ch[8..]);
+        let pkt = v4_udp_payload(1111, 443, C_SRC, C_DST, &quic_initial(&plaintext));
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut defrag = [0u8; UDP_MAX_REASM];
+        let mut sink = MockSink::default();
+        let mut track = Track::fresh();
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let res = run_udp_play(ps, 0, &dis, &mut ipcache, false, &mut defrag, &mut sink);
+        assert!(!res.reasm_replay);
+        assert!(matches!(res.continuation, UdpContinuation::Drop));
+        // сессия запущена (:2011-2016) + пакет в очереди (:2017).
+        assert!(!track.reasm_client.is_empty());
+        assert_eq!(track.delayed.count(), 1);
+        // RAW DROP — ничего не инжектировано (дренаж — уровень
+        // пайплайна, решение 5).
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn udp_play_quic_track_full_ch_two_packets_drains() {
+        // parity :1958-1995 + решение 5: два пакета — первый (частичный
+        // CH) запускает сессию, второй (полное покрытие, bReqFull)
+        // ставит очередь и триггерит дренаж (reasm_replay = true).
+        let dp = DesyncProfile::default();
+        let ch = tls_ch_body_sni(b"www.example.com");
+        let split = 40;
+        let mut ipcache = IpCache::new();
+        let mut defrag = [0u8; UDP_MAX_REASM];
+        let mut sink = MockSink::default();
+        let mut track = Track::fresh();
+
+        // пакет 1: CRYPTO-фрагмент [0..split) — partial CH.
+        let pkt1 = v4_udp_payload(
+            1111,
+            443,
+            C_SRC,
+            C_DST,
+            &quic_initial(&crypto_frame(0, &ch[..split])),
+        );
+        let dis1 = Dissect::parse(&pkt1, false);
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let res1 = run_udp_play(ps, 0, &dis1, &mut ipcache, false, &mut defrag, &mut sink);
+        assert!(matches!(res1.continuation, UdpContinuation::Drop));
+        assert!(!res1.reasm_replay); // partial — сессия продолжается
+        assert_eq!(track.delayed.count(), 1);
+        let present_after_1 = track.reasm_client.size_present();
+
+        // пакет 2: CRYPTO-фрагмент [split..len) — полное покрытие.
+        let pkt2 = v4_udp_payload(
+            1111,
+            443,
+            C_SRC,
+            C_DST,
+            &quic_initial(&crypto_frame(split as u64, &ch[split..])),
+        );
+        let dis2 = Dissect::parse(&pkt2, false);
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let res2 = run_udp_play(ps, 0, &dis2, &mut ipcache, false, &mut defrag, &mut sink);
+        assert!(matches!(res2.continuation, UdpContinuation::Drop));
+        assert!(res2.reasm_replay); // bReqFull → триггер дренажа
+        assert_eq!(track.delayed.count(), 2);
+        // фид (:1944) расширил сессию вторым фрагментом.
+        assert!(track.reasm_client.size_present() > present_after_1);
+        // RAW DROP — дренаж (replay_queue + fin) делает пайплайн.
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn udp_play_quic_replay_extracts_from_session() {
+        // дивергенция 1 (replay): `ps.ctrack` в эталоне NULL →
+        // reasm-гейты (:1969) и фид (:1940) закрыты; clean — из
+        // сессии (:1927-1931); извлечение хеллоу (:1998-2004)
+        // достижимо.
+        let dp = DesyncProfile::default();
+        let ch = tls_ch_body_sni(b"www.example.com");
+        let mut ipcache = IpCache::new();
+        let mut defrag = [0u8; UDP_MAX_REASM];
+        let mut sink = MockSink::default();
+        let mut track = Track::fresh();
+        // сессия с полным хеллоу (предыдущая реальная сборка).
+        assert!(reasm_client_start(
+            &mut track,
+            L3PROTO_UDP,
+            L7Payload::QuicInitial,
+            UDP_MAX_REASM,
+            UDP_MAX_REASM,
+            &crypto_frame(0, &ch),
+        ));
+
+        let pkt = v4_udp_payload(
+            1111,
+            443,
+            C_SRC,
+            C_DST,
+            &quic_initial(&crypto_frame(0, &ch)),
+        );
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let res = run_udp_play(ps, 1, &dis, &mut ipcache, false, &mut defrag, &mut sink);
+        assert!(!res.reasm_replay);
+        match res.continuation {
+            UdpContinuation::Rediscover { ps, decrypt } => {
+                assert_eq!(decrypt, Some(ch.as_slice()));
+                assert_eq!(ps.host, "www.example.com");
+            }
+            UdpContinuation::Drop => panic!("replay must not drop"),
+        }
+        // сессия НЕ тронута (реплей не фидит).
+        assert_eq!(track.delayed.count(), 0);
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn udp_play_quic_decrypt_failure_cancels() {
+        // parity :2037-2041: дешифровка провалилась →
+        // quic_reasm_cancel (сессия чиста, очередь слита).
+        let dp = DesyncProfile::default();
+        let ch = tls_ch_body_sni(b"www.example.com");
+        let mut pkt = v4_udp_payload(
+            1111,
+            443,
+            C_SRC,
+            C_DST,
+            &quic_initial(&crypto_frame(0, &ch)),
+        );
+        // порча шифротекста: заголовок 80 + pn 4 = офсет 84.
+        pkt[84] ^= 0xFF;
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut defrag = [0u8; UDP_MAX_REASM];
+        let mut sink = MockSink::default();
+        let mut track = Track::fresh();
+        // предыдущее состояние: сессия + отложенный пакет.
+        assert!(reasm_client_start(
+            &mut track,
+            L3PROTO_UDP,
+            L7Payload::QuicInitial,
+            UDP_MAX_REASM,
+            UDP_MAX_REASM,
+            &crypto_frame(0, &ch),
+        ));
+        assert!(track.delayed.push(RawPacket::new(
+            v4(C_DST),
+            0,
+            0,
+            None,
+            None,
+            &pkt,
+            0,
+            None,
+            false,
+        )));
+
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let res = run_udp_play(ps, 0, &dis, &mut ipcache, false, &mut defrag, &mut sink);
+        assert!(!res.reasm_replay);
+        assert!(matches!(
+            res.continuation,
+            UdpContinuation::Rediscover { .. }
+        ));
+        // cancel: сессия чиста, очередь слита в sink.
+        assert!(track.reasm_client.is_empty());
+        assert!(track.delayed.is_empty());
+        assert_eq!(sink.sent.len(), 1);
+    }
+
+    #[test]
+    fn udp_play_quic_has_space_gate() {
+        // parity :1942/:1950: сессия почти заполнена → ReasmHasSpace
+        // проваливается → ранний выход на метку (без фида).
+        let dp = DesyncProfile::default();
+        let ch = tls_ch_body_sni(b"www.example.com");
+        let mut ipcache = IpCache::new();
+        let mut defrag = [0u8; UDP_MAX_REASM];
+        let mut sink = MockSink::default();
+        let mut track = Track::fresh();
+        // сессия: занят 16384 - 10 байт.
+        let big = vec![0xAAu8; UDP_MAX_REASM - 10];
+        assert!(reasm_client_start(
+            &mut track,
+            L3PROTO_UDP,
+            L7Payload::QuicInitial,
+            UDP_MAX_REASM,
+            UDP_MAX_REASM,
+            &big,
+        ));
+        assert_eq!(track.reasm_client.size_present(), UDP_MAX_REASM - 10);
+
+        let pkt = v4_udp_payload(
+            1111,
+            443,
+            C_SRC,
+            C_DST,
+            &quic_initial(&crypto_frame(0, &ch)),
+        );
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let res = run_udp_play(ps, 0, &dis, &mut ipcache, false, &mut defrag, &mut sink);
+        assert!(!res.reasm_replay);
+        assert!(matches!(
+            res.continuation,
+            UdpContinuation::Rediscover { .. }
+        ));
+        // сессия НЕ тронута (ранний выход до дефрага).
+        assert_eq!(track.reasm_client.size_present(), UDP_MAX_REASM - 10);
+        assert!(track.delayed.is_empty());
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn udp_play_reverse_skips_quic_block() {
+        // parity :1920:QUIC-блок — только FORWARD; обратное
+        // направление: проба срабатывает, оркестрация пропускается.
+        let dp = DesyncProfile::default();
+        let ch = tls_ch_body_sni(b"www.example.com");
+        let pkt = v4_udp_payload(
+            443,
+            1111,
+            C_DST,
+            C_SRC,
+            &quic_initial(&crypto_frame(0, &ch)),
+        );
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut defrag = [0u8; UDP_MAX_REASM];
+        let mut sink = MockSink::default();
+        let mut track = Track::fresh();
+        let ps = mk_ps(true, &dp, Some(&mut track), L7Payload::Unknown);
+        let res = run_udp_play(ps, 0, &dis, &mut ipcache, false, &mut defrag, &mut sink);
+        assert!(!res.reasm_replay);
+        match res.continuation {
+            UdpContinuation::Rediscover { ps, decrypt } => {
+                assert!(decrypt.is_none());
+                // проба (:1918) срабатывает независимо от направления.
+                assert_eq!(ps.l7payload, L7Payload::QuicInitial);
+            }
+            UdpContinuation::Drop => panic!("reverse must not drop"),
+        }
+        // сессия не создавалась, очередь пуста.
+        assert!(track.reasm_client.is_empty());
+        assert!(track.delayed.is_empty());
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn udp_play_dns_feed() {
+        // parity :2045-2046: DNS-ответ → фид в ipcache (БЕЗ гейта
+        // направления; полный пейлоад пакета).
+        let dp = DesyncProfile::default();
+        let q = dns_question(&["www", "example", "com"], 1);
+        let a_rec = dns_answer_ptr(1, &[93, 184, 216, 34]);
+        let msg = dns_msg(1, 1, &q, &a_rec);
+        let pkt = v4_udp_payload(1111, 443, C_SRC, C_DST, &msg);
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut defrag = [0u8; UDP_MAX_REASM];
+        let mut sink = MockSink::default();
+        let ps = mk_ps(false, &dp, None, L7Payload::Unknown);
+        let res = run_udp_play(ps, 0, &dis, &mut ipcache, true, &mut defrag, &mut sink);
+        assert!(matches!(
+            res.continuation,
+            UdpContinuation::Rediscover { .. }
+        ));
+        // проба классифицировала ответ...
+        match res.continuation {
+            UdpContinuation::Rediscover { ps, .. } => {
+                assert_eq!(ps.l7payload, L7Payload::DnsResponse);
+                assert_eq!(ps.l7proto, L7Proto::Dns);
+            }
+            UdpContinuation::Drop => panic!("DNS must not drop"),
+        }
+        // ...и фид наполнил кэш (A-запись → имя по RDATA-адресу).
+        assert_eq!(
+            ipcache_get_hostname(&ipcache, IpAddrView::V4([93, 184, 216, 34]), true),
+            Some(("www.example.com", false))
         );
     }
 
@@ -6549,7 +7710,8 @@ mod tests {
             &entries,
             &mut ipcache,
             false,
-            100
+            100,
+            None,
         ));
         assert_eq!(ps.dp.n, 2); // переключено на B
         assert_eq!(ps.dp_index, Some(0));
@@ -6586,7 +7748,8 @@ mod tests {
             &entries,
             &mut ipcache,
             false,
-            100
+            100,
+            None,
         ));
         drop(ps);
         assert_eq!(track.dp_index, None); // parity :1459 (NULL write-back)
@@ -6615,7 +7778,8 @@ mod tests {
             &entries,
             &mut ipcache,
             true,
-            100
+            100,
+            None,
         ));
         drop(ps);
         assert_eq!(track.hostname.as_deref(), Some("example.com"));
@@ -6636,7 +7800,8 @@ mod tests {
             &entries,
             &mut ipcache,
             true,
-            200
+            200,
+            None,
         ));
         drop(ps);
         assert_eq!(track.hostname.as_deref(), Some("new.example"));
@@ -6654,7 +7819,8 @@ mod tests {
             &entries,
             &mut ipcache,
             false,
-            300
+            300,
+            None,
         ));
         drop(ps);
         assert_eq!(track.hostname.as_deref(), Some("1.2.3.4"));
@@ -6687,7 +7853,8 @@ mod tests {
             &entries,
             &mut ipcache,
             false,
-            100
+            100,
+            None,
         ));
     }
 
@@ -6720,7 +7887,8 @@ mod tests {
             &entries,
             &mut ipcache,
             false,
-            100
+            100,
+            None,
         ));
         drop(ps);
         assert!(track.b_check_done);
@@ -6759,7 +7927,8 @@ mod tests {
             &entries,
             &mut ipcache,
             false,
-            100
+            100,
+            None,
         )); // veto
         drop(ps);
         assert!(track.b_check_done);
@@ -6806,7 +7975,8 @@ mod tests {
             &entries,
             &mut ipcache,
             false,
-            100
+            100,
+            None,
         )); // veto
         drop(ps);
         std::fs::remove_file(&path).ok();

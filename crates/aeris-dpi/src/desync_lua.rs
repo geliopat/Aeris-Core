@@ -3156,9 +3156,19 @@ impl DesyncBackend for LuaDesyncBackend {
             lua.create_string(args.rdata).expect("reasm_data"),
         )
         .expect("raw_set reasm_data");
-        // parity :1063: decrypt_data — the TCP surface passes
-        // NULL/0 (:1713) → nil (lua.c:1198-1201)
-        d.raw_set("decrypt_data", Value::Nil).expect("decrypt_data");
+        // parity :1063 + lua.c:1196-1208: decrypt_data — NULL → nil;
+        // otherwise a raw string. UDP-1(d): the TCP surface passes
+        // None (parity :1713 NULL/0); the UDP lane carries the
+        // decrypted QUIC hello (parity :2056).
+        match args.decrypt_data {
+            Some(b) => {
+                let s = lua.create_string(b).expect("decrypt_data");
+                d.raw_set("decrypt_data", s).expect("decrypt_data");
+            }
+            None => {
+                d.raw_set("decrypt_data", Value::Nil).expect("decrypt_data");
+            }
+        }
 
         // parity :1065-1074: tcp_mss — the `dis->tcp` gate: the exact
         // section presence (6в): non-fragment, TCP protocol, parsed
@@ -3810,6 +3820,92 @@ mod tests {
         // parity lua_pushlstring: the bytes arrive as a Lua string
         let got: mlua::LuaString = fx.lua.globals().get("got").unwrap();
         assert_eq!(got.as_bytes(), pkt.as_slice());
+    }
+
+    #[test]
+    fn decrypt_data_argument_parity() {
+        // parity desync.c:1063 (lua_pushf_raw в таблицу `desync`):
+        // decrypt_data — NULL → ключ отсутствует (nil), иначе
+        // raw-строка. UDP-1(d): :2056 — UDP-лэйн несёт
+        // расшифрованный QUIC-хеллоу; TCP-поверхность — None
+        // (parity :1713 NULL/0; см. также arg_table_fields_parity).
+        let fx = fixture();
+        fx.lua
+            .load(
+                r#"
+            seen = {}
+            function a(ctx, desync)
+                table.insert(seen, "type=" .. type(desync.decrypt_data))
+                table.insert(seen, "val=" .. tostring(desync.decrypt_data))
+                if desync.decrypt_data then
+                    table.insert(seen, "len=" .. #desync.decrypt_data)
+                end
+            end
+            "#,
+            )
+            .exec()
+            .expect("script");
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: vec![technique("a", &[])],
+            ..Default::default()
+        };
+        let pkt = tcp_pkt(1000, b"");
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(&dp, None);
+        let binding: ConntrackHandle = Default::default();
+
+        // 1) TCP-поверхность: None → nil.
+        let mut buf = [0u8; 32];
+        let mut handles = DesyncHandles {
+            server: false,
+            ifin: None,
+            ifout: None,
+            replay_piece: 0,
+            replay_piece_count: 0,
+            reasm_offset: 0,
+            mod_buf: &mut buf,
+            mod_len: 0,
+        };
+        let mut backend = mk_backend(&fx);
+        lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
+
+        // 2) UDP-лэйн: Some(slice) → raw-строка.
+        let mut run = DesyncRun::from_ps(&ps);
+        run.decrypt_data = Some(b"hello-bytes");
+        let mut buf2 = [0u8; 32];
+        let mut handles2 = DesyncHandles {
+            server: false,
+            ifin: None,
+            ifout: None,
+            replay_piece: 0,
+            replay_piece_count: 0,
+            reasm_offset: 0,
+            mod_buf: &mut buf2,
+            mod_len: 0,
+        };
+        let mut backend2 = mk_backend(&fx);
+        lua_desync_run(&mut backend2, run, &dis, true, &mut handles2, b"", &binding);
+
+        let seen: Vec<String> = fx.lua.globals().get("seen").unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "type=nil".to_owned(),
+                "val=nil".to_owned(),
+                "type=string".to_owned(),
+                "val=hello-bytes".to_owned(),
+                "len=11".to_owned(),
+            ]
+        );
     }
 
     #[test]

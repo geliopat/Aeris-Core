@@ -1,17 +1,18 @@
 //! 10e-единца 6д(ii) — тесты пайплайна (журнал п.11).
 //!
 //! Самодостаточные моки (десинх-механика уже покрыта в `desync.rs`):
-//! здесь проверяется именно пайплайн — диспетч (семейный гейт,
-//! UDP-плейсхолдер), ICMP/IP-лэйн (направление, профиль из ctrack,
-//! запись `dp_index`), единая точка (rate-limit purge), TCP-композиция
-//! и диссч reasm-full, молен-пропагация.
+//! здесь проверяется именно пайплайн — диспетч (семейный гейт, UDP-
+//! лэйн: RAW DROP при реасме, desync с `decrypt_data`), ICMP/IP-лэйн
+//! (направление, профиль из ctrack, запись `dp_index`), единая точка
+//! (rate-limit purge), TCP-композиция и диссч reasm-full,
+//! молен-пропагация.
 
 use std::time::SystemTime;
 
 use super::*;
 use crate::auto::HostFailPool;
 use crate::conntrack::{ConntrackBinding, ConntrackPool};
-use crate::desync::{DesyncArgs, ProfileLists, VERDICT_MODIFY, VERDICT_PASS};
+use crate::desync::{DesyncArgs, ProfileLists, VERDICT_DROP, VERDICT_MODIFY, VERDICT_PASS};
 use crate::dissect::{Dissect, IpAddrView};
 use crate::error::DpiError;
 use crate::ipcache::IpCache;
@@ -44,18 +45,25 @@ impl RawSink for MockSink {
 
 /// Mock desync backend: records the prepared args + every technique
 /// call, returns a fixed verdict. Enough to observe the lane reached
-/// `desync()` and with what direction/profile/track.
+/// `desync()` and with what direction/profile/track. UDP-1(d): the
+/// rdata length + the `decrypt_data` slice ride the recording (the
+/// UDP lane carries the decrypted QUIC hello; the TCP surface —
+/// `None`/empty).
 #[derive(Default)]
 struct MockBackend {
     prepared: Option<(u32, bool, bool)>, // (profile_n, b_incoming, has_track)
     calls: Vec<String>,
     verdict: u8,
     reconstruct: Option<usize>,
+    rdata_len: usize,
+    decrypt: Option<Vec<u8>>,
 }
 
 impl DesyncBackend for MockBackend {
     fn prepare_args(&mut self, args: &DesyncArgs<'_, '_>) {
         self.prepared = Some((args.dp.n, args.b_incoming, args.track.is_some()));
+        self.rdata_len = args.rdata.len();
+        self.decrypt = args.decrypt_data.map(<[u8]>::to_vec);
     }
 
     fn call_technique(
@@ -243,7 +251,7 @@ macro_rules! mk_ctx {
     };
 }
 
-// -- dispatcher: family gate + UDP placeholder ----------------------
+// -- dispatcher: family gate + UDP lane ------------------------------
 
 #[test]
 fn dispatcher_invalid_family_passes() {
@@ -289,8 +297,15 @@ fn dispatcher_invalid_family_passes() {
 }
 
 #[test]
-fn dispatcher_udp_is_placeholder_pass() {
-    let dp = DesyncProfile::default();
+fn dispatcher_udp_lane_empty_payload_runs_desync() {
+    // UDP-1(d): плейсхолдер LANDED — пустой пейлоад no-op для плея
+    // (гейт :1916), но хвост (:2050-2058) исполняет desync() с
+    // rdata NULL/0 и decrypt_data nil.
+    let dp = DesyncProfile {
+        n: 4,
+        lua_desync: vec![technique("t")],
+        ..Default::default()
+    };
     let entries = [ProfileEntry {
         profile: &dp,
         lists: ProfileLists::default(),
@@ -324,11 +339,235 @@ fn dispatcher_udp_is_placeholder_pass() {
         &pkt,
         &mut mod_buf,
     );
-    // UDP branch — честный плейсхолдер (дивергенция 7): PASS, desync
-    // не запускался.
     assert_eq!(v, VERDICT_PASS);
     assert_eq!(ml, 64);
+    // desync исполнился (техника есть → prepare_args вызван).
+    let (n, b_incoming, has_track) = backend.prepared.expect("desync ran");
+    assert_eq!(n, 4);
+    // трек создан фидом пролога (UDP-создание, :1092-1104) —
+    // направление из фида (forward), НЕ ifin-эвристика.
+    assert!(has_track);
+    assert!(!b_incoming);
+    // parity :2056: rdata NULL/0 + decrypt_data nil (UDP без
+    // извлечения хеллоу).
+    assert_eq!(backend.rdata_len, 0);
+    assert!(backend.decrypt.is_none());
+}
+
+// -- UDP lane: QUIC-оркестрация (UDP-1(d)) ---------------------------
+
+use crate::quic::tests::{build_initial, varint_encode};
+
+/// QUIC-фикстуры (зеркало desync.rs tests): версия 1, dcid/scid по 8
+/// байт, токен 50 байт (padding до гейта `is_quic_initial` — пакет
+/// >= 128 байт).
+const QUIC_VER: u32 = 1;
+const QUIC_DCID: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+const QUIC_SCID: [u8; 8] = [9, 10, 11, 12, 13, 14, 15, 16];
+const QUIC_TOKEN: [u8; 50] = [0x55; 50];
+
+/// Зашифрованный QUIC Initial (алгоритм эталона — `build_initial`).
+fn quic_initial(plaintext: &[u8]) -> Vec<u8> {
+    build_initial(
+        QUIC_VER,
+        &QUIC_DCID,
+        &QUIC_SCID,
+        &QUIC_TOKEN,
+        plaintext,
+        0,
+        4,
+    )
+}
+
+/// IPv4/UDP-пакет с произвольным пейлоадом (20+8+n).
+fn v4_udp_payload(sport: u16, dport: u16, src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let total = 28 + payload.len();
+    let mut p = vec![0u8; total];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    p[8] = 64;
+    p[9] = 17; // IPPROTO_UDP
+    p[12..16].copy_from_slice(&src);
+    p[16..20].copy_from_slice(&dst);
+    p[20..22].copy_from_slice(&sport.to_be_bytes());
+    p[22..24].copy_from_slice(&dport.to_be_bytes());
+    p[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    p[28..].copy_from_slice(payload);
+    p
+}
+
+/// TLS ClientHello BODY (БЕЗ TLS-заголовка записи) с SNI (зеркало
+/// `tls_ch_with_sni` минус record header).
+fn tls_ch_body_sni(host: &[u8]) -> Vec<u8> {
+    let name_list_len = (3 + host.len()) as u16;
+    let mut value = Vec::new();
+    value.extend_from_slice(&name_list_len.to_be_bytes());
+    value.push(0x00);
+    value.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    value.extend_from_slice(host);
+    let mut ext = vec![0x00, 0x00];
+    ext.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    ext.extend_from_slice(&value);
+    let mut hs = vec![0x01];
+    hs.extend_from_slice(&[0x00, 0x00, 0x00]);
+    hs.extend_from_slice(&[0x03, 0x03]);
+    hs.extend_from_slice(&[0xAA; 32]);
+    hs.push(0x00);
+    hs.extend_from_slice(&2u16.to_be_bytes());
+    hs.extend_from_slice(&[0xC0, 0x2F]);
+    hs.push(0x01);
+    hs.push(0x00);
+    hs.extend_from_slice(&((value.len() + 4) as u16).to_be_bytes());
+    hs.extend_from_slice(&ext);
+    let hs_len = hs.len() - 4;
+    hs[1..4].copy_from_slice(&(hs_len as u32).to_be_bytes()[1..]);
+    hs
+}
+
+/// CRYPTO-фрейм: `[6][offset varint][len varint][данные]`.
+fn crypto_frame(offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut f = vec![6];
+    f.extend_from_slice(&varint_encode(offset));
+    f.extend_from_slice(&varint_encode(data.len() as u64));
+    f.extend_from_slice(data);
+    f
+}
+
+#[test]
+fn udp_lane_quic_partial_ch_with_track_drops() {
+    // parity :2006-2026: частичное покрытие фрагментов + трек →
+    // RAW DROP + очередь delayed (дренаж — уровень пайплайна,
+    // решение 5; триггера нет).
+    let dp = DesyncProfile::default();
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists::default(),
+    }];
+    // трек SEED'ом до перемещения пула в binding (6д(iii-a)).
+    let mut pool = ConntrackPool::new();
+    let seed = v4_udp(1111, 443, C_SRC, C_DST);
+    let seed_dis = Dissect::parse(&seed, false);
+    pool.feed(&seed_dis, 100);
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend::default();
+    let mut sink = MockSink::default();
+    let mut ctx = mk_ctx!(
+        pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    let mut mod_buf = [0u8; 64];
+    // фрагмент со смещением 8 → покрытие НЕ с нуля → bFull=false.
+    let ch = tls_ch_body_sni(b"www.example.com");
+    let pkt = v4_udp_payload(
+        1111,
+        443,
+        C_SRC,
+        C_DST,
+        &quic_initial(&crypto_frame(8, &ch[8..])),
+    );
+    // ifin=None → FORWARD (гейт :1920 открыт).
+    let (v, ml) = dpi_desync_packet_play(
+        &mut ctx,
+        &mut sink,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        None,
+        &pkt,
+        &mut mod_buf,
+    );
+    // parity :2026: RAW DROP — щит `pass:` обойдён.
+    assert_eq!(v, VERDICT_DROP);
+    assert_eq!(ml, 64);
+    // сессия реасма запущена (:2011-2016) + пакет в очереди (:2017).
+    let dis = Dissect::parse(&pkt, false);
+    if let Some((_key, tr, _)) = ctx.binding.borrow_mut().pool.double_search_mut(&dis) {
+        assert!(!tr.reasm_client.is_empty());
+        assert_eq!(tr.delayed.count(), 1);
+    } else {
+        panic!("track vanished");
+    }
+    // ctx мёртв после последнего использования — заём backend снят
+    // (прецедент icmp_lane_error_attached_inverts_and_writes_dp).
+    drop(ctx);
+    // desync НЕ запускался (дренаж — отдельный уровень).
     assert!(backend.prepared.is_none());
+}
+
+#[test]
+fn udp_lane_quic_full_ch_no_track_runs_desync_with_decrypt() {
+    // parity :1998-2004 + :2056: трека нет → извлечение хеллоу;
+    // desync() получает срез decrypt_data + rdata NULL/0.
+    let dp = DesyncProfile {
+        n: 7,
+        lua_desync: vec![technique("t")],
+        ..Default::default()
+    };
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists::default(),
+    }];
+    let pool = ConntrackPool::new();
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend::default();
+    let mut sink = MockSink::default();
+    let mut ctx = mk_ctx!(
+        pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    let mut mod_buf = [0u8; 64];
+    // полный CH одним фрагментом с нуля → bFull + bIsHello + bReqFull;
+    // реасм-гейты закрыты (трека нет) → извлечение.
+    let ch = tls_ch_body_sni(b"www.example.com");
+    let pkt = v4_udp_payload(
+        1111,
+        443,
+        C_SRC,
+        C_DST,
+        &quic_initial(&crypto_frame(0, &ch)),
+    );
+    let (v, ml) = dpi_desync_packet_play(
+        &mut ctx,
+        &mut sink,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        None,
+        &pkt,
+        &mut mod_buf,
+    );
+    // моки-вердикт = PASS; щит :2058 пропускает.
+    assert_eq!(v, VERDICT_PASS);
+    assert_eq!(ml, 64);
+    let (n, b_incoming, has_track) = backend.prepared.expect("desync ran");
+    assert_eq!(n, 7);
+    assert!(!b_incoming); // forward
+    // трек создан фидом пролога (UDP-создание) — но полный CH при
+    // ПУСТОЙ сессии не стартует реасм (:1973: гейт `!bReqFull`) →
+    // извлечение хеллоу достижимо и при треке.
+    assert!(has_track);
+    // parity :2056: rdata NULL/0; decrypt_data — срез хеллоу.
+    assert_eq!(backend.rdata_len, 0);
+    assert_eq!(backend.decrypt.as_deref(), Some(ch.as_slice()));
+    assert_eq!(backend.calls, vec!["t".to_owned()]);
 }
 
 // -- single entry: rate-limited ipcache purge -----------------------
