@@ -2167,8 +2167,26 @@ fn stub_registry_surface() {
             format!("{name}: not bound in this slice")
         );
     }
-    // the registry count is pinned (journal «10c — ПЛАН» п.8)
-    assert_eq!(STUB_FUNCTIONS.len(), 40);
+    // the registry count is pinned (journal «10c — ПЛАН» п.8;
+    // 10e-единца 6б: the five packet-control names left the list —
+    // the real desync_lua implementations took over)
+    assert_eq!(STUB_FUNCTIONS.len(), 35);
+    // the 6б family is registered as REAL functions: calling them
+    // outside a run raises the ctx gate, NOT the stub error
+    for name in [
+        "instance_cutoff",
+        "lua_cutoff",
+        "execution_plan",
+        "execution_plan_cancel",
+        "raw_packet",
+    ] {
+        assert!(
+            matches!(global(&rt, name), Value::Function(_)),
+            "{name} must be registered"
+        );
+        let err = eval_err_text(&rt, &format!("return {name}()"));
+        assert_ne!(err, format!("{name}: not bound in this slice"));
+    }
 }
 
 // ---------------------------------------------------------------------------

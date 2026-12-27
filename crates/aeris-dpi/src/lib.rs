@@ -313,6 +313,7 @@ pub mod capture;
 pub mod checksum;
 pub mod conntrack;
 pub mod desync;
+pub mod desync_lua;
 pub mod dissect;
 pub mod error;
 pub mod filters;

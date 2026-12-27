@@ -380,6 +380,18 @@ pub struct Track {
     /// [`lua_desync_run`](crate::desync::lua_desync_run) cutoff
     /// check (lua.c:953-980).
     pub lua_instance_cutoff: InstanceCutoffTable,
+    /// Per-connection Lua state identity (parity `lua_state`;
+    /// conntrack.h:70 — ед.6). DIVERGENCE: the reference stores a
+    /// Lua registry ref inside the struct (created at
+    /// `ConntrackInitTrack`, conntrack.c:119-120; scripts read/write
+    /// it through the pushed `track.lua_state` table — wssize-retry
+    /// keeps cross-packet retry state there); Aeris keeps conntrack
+    /// Lua-free and stores a unique ID instead — the runtime owns
+    /// the `HashMap<id, Table>` registry (`lua_state_id == 0` =
+    /// unassigned: literal-constructed tracks in tests). Assigned
+    /// by a process-wide monotonic counter at creation (no reuse —
+    /// a recycled address could alias a stale script table).
+    pub lua_state_id: u64,
 
     // -- reasm/delayed group (10e-единца 4c(i); parity `t_ctrack`
     // conntrack.h:84-86).
@@ -394,6 +406,11 @@ pub struct Track {
     pub delayed: RawPacketQueue,
 }
 
+/// Process-wide monotonic track identity counter (6б — the
+/// [`Track::lua_state_id`] divergence). Starts at 1: 0 stays the
+/// «unassigned» sentinel for literal-constructed tracks (tests).
+static NEXT_TRACK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl Default for Track {
     /// Parity `ConntrackInitTrack` (conntrack.c:112-130): memset zero,
     /// then `l7proto = L7_UNKNOWN` (conntrack.c:115 — the explicit set
@@ -404,9 +421,12 @@ impl Default for Track {
     /// initialised with its limit. The Lua cutoff table starts empty
     /// (parity: `ConntrackInitTrack` creates a fresh Lua table,
     /// conntrack.c:121-122); the applist lookup is the runtime unit's
-    /// (ед.6).
+    /// (ед.6). The `lua_state_id` divergence: the reference creates
+    /// the Lua state table HERE (conntrack.c:119-120); Aeris assigns
+    /// the identity and the runtime creates the table lazily (6б).
     fn default() -> Self {
         Self {
+            lua_state_id: NEXT_TRACK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             positions: Positions::default(),
             t_start: 0,
             b_cutoff: false,

@@ -140,6 +140,15 @@ pub enum DpiError {
     #[error("desync function '{0}' does not exist")]
     LuaFunctionMissing(String),
 
+    /// 10e-единца 6б: a desync technique call failed at RUNTIME
+    /// (parity desync.c:1104 missing function / :1112 unresolvable
+    /// blob / :1126 pcall error / :1128 bad result — the driver
+    /// passes the packet unmodified, :1197-1201; the error carries
+    /// diagnostics only). `reason` renders the mlua error or the
+    /// result-protocol violation.
+    #[error("desync function '{func}' failed: {reason}")]
+    LuaDesyncCallFailed { func: String, reason: String },
+
     /// Slice 10c: sandbox confinement — a path resolved outside the
     /// writable dir (lib.rs divergence note 16: the reference io
     /// library is unrestricted; Aeris confines FS access to the

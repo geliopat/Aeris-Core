@@ -117,10 +117,14 @@
 //!
 //! [bol-van/zapret2]: https://github.com/bol-van/zapret2
 
+use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::desync_lua;
 
 use mlua::{
     AnyUserData, Error as LuaError, FromLua, Function, Lua, LuaOptions, LuaString, MultiValue,
@@ -598,8 +602,9 @@ fn as_strict_bytes(v: &Value) -> LuaResult<Vec<u8>> {
 }
 
 /// Parity `lua_check_argc` (lua.c:55-62): the reference grammar says
-/// "arguments" even for 1 — kept verbatim.
-fn check_argc(name: &str, argc: usize, expect: usize) -> LuaResult<()> {
+/// "arguments" even for 1 — kept verbatim. `pub(crate)`: the 6б
+/// desync host functions (desync_lua.rs) share the grammar errors.
+pub(crate) fn check_argc(name: &str, argc: usize, expect: usize) -> LuaResult<()> {
     if argc != expect {
         Err(LuaError::RuntimeError(format!(
             "{name} expect exactly {expect} arguments, got {argc}"
@@ -609,8 +614,9 @@ fn check_argc(name: &str, argc: usize, expect: usize) -> LuaResult<()> {
     }
 }
 
-/// Parity `lua_check_argc_range` (lua.c:63-68).
-fn check_argc_range(name: &str, argc: usize, min: usize, max: usize) -> LuaResult<()> {
+/// Parity `lua_check_argc_range` (lua.c:63-68). `pub(crate)`: the 6б
+/// desync host functions (desync_lua.rs) share the grammar errors.
+pub(crate) fn check_argc_range(name: &str, argc: usize, min: usize, max: usize) -> LuaResult<()> {
     if argc < min || argc > max {
         Err(LuaError::RuntimeError(format!(
             "{name} expect from {min} to {max} arguments, got {argc}"
@@ -1033,12 +1039,10 @@ const STUB_FUNCTIONS: &[&str] = &[
     "aes_gcm",
     "aes_ctr",
     "hkdf",
-    // packet control
-    "instance_cutoff",
-    "lua_cutoff",
-    "execution_plan",
-    "execution_plan_cancel",
-    "raw_packet",
+    // NOTE (10e-единца 6б): the packet-control family (`instance_cutoff`/
+    // `lua_cutoff`/`execution_plan`/`execution_plan_cancel`/`raw_packet`)
+    // LEFT this list — the real implementations landed in
+    // `desync_lua::register_desync_functions`.
     // dissect / reconstruct / checksums
     "reconstruct_tcphdr",
     "reconstruct_udphdr",
@@ -1088,6 +1092,14 @@ pub struct LuaRuntime {
     rng: Arc<Mutex<Rng>>,
     /// parity `gc_time` (starts at 0: the first due call collects)
     last_gc: u64,
+    /// 10e-единца 6б: the per-run desync session shared with the
+    /// registered host closures (`Rc<RefCell<..>>` — the runtime is
+    /// single-threaded; the mlua `send` feature is NOT enabled, so
+    /// the closures need `'static` only).
+    desync_session: Rc<RefCell<desync_lua::DesyncSession>>,
+    /// 10e-единца 6б: the per-track `lua_state` table registry
+    /// (divergence 2 on `desync_lua`).
+    lua_states: Rc<RefCell<desync_lua::LuaStateRegistry>>,
 }
 
 impl LuaRuntime {
@@ -1106,6 +1118,8 @@ impl LuaRuntime {
             config,
             rng: Arc::new(Mutex::new(Rng::new())),
             last_gc: 0,
+            desync_session: Rc::new(RefCell::new(desync_lua::DesyncSession::new())),
+            lua_states: Rc::new(RefCell::new(desync_lua::LuaStateRegistry::default())),
         };
         rt.harden()?;
         // parity lua_setwarnf → lua_warn → DLOG_CONDUP("LUA WARNING: %s\n")
@@ -1124,6 +1138,29 @@ impl LuaRuntime {
 
     pub fn config(&self) -> &LuaRuntimeConfig {
         &self.config
+    }
+
+    /// A per-run desync backend ([`DesyncBackend`](crate::desync::DesyncBackend)
+    /// impl over this runtime's mlua state — 10e-единца 6б). One
+    /// instance per `desync()` run; the engine wiring (6д) creates it
+    /// at the pipeline call site, tests create it directly.
+    pub fn desync_backend(&self) -> desync_lua::LuaDesyncBackend {
+        desync_lua::LuaDesyncBackend::new(
+            &self.lua,
+            self.desync_session.clone(),
+            self.lua_states.clone(),
+        )
+    }
+
+    /// The shared desync session handle (tests/wiring — 6б).
+    pub fn desync_session(&self) -> Rc<RefCell<desync_lua::DesyncSession>> {
+        self.desync_session.clone()
+    }
+
+    /// The per-track `lua_state` registry (engine purge cleanup — 6д;
+    /// tests — 6б).
+    pub fn lua_state_registry(&self) -> Rc<RefCell<desync_lua::LuaStateRegistry>> {
+        self.lua_states.clone()
     }
 
     fn dlog(&self, level: DlogLevel, condup: bool, msg: &str) {
@@ -1238,6 +1275,13 @@ impl LuaRuntime {
         self.register_blobs(blobs);
         self.register_constants();
         self.register_functions();
+        // 10e-единца 6б: the REAL desync host-function family
+        // (`instance_cutoff`/`lua_cutoff`/`execution_plan`/
+        // `execution_plan_cancel`/`raw_packet`) — the five names left
+        // the stub list; registration failures are OOM-only (the same
+        // contract as register_functions).
+        desync_lua::register_desync_functions(&self.lua, self.desync_session.clone())
+            .expect("desync host functions");
         // parity lua_init_static_modules: NEVER (no interpreter mode,
         // divergence 17). Metatables: mlua userdata __gc is automatic.
 

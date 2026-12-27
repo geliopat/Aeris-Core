@@ -2447,6 +2447,39 @@ where
 // (4c decision 4 — runtime logging).
 // ---------------------------------------------------------------------------
 
+/// A cutoff state change requested by a Lua technique during a run
+/// (6б). Parity sources: `instance_cutoff` (lua.c:898-951 — raises
+/// the per-technique OUT/IN flags under the current instance name)
+/// and `lua_cutoff` (lua.c:982-1012 — raises the whole-connection
+/// direction flags, one-way transition).
+///
+/// DIVERGENCE (6б): the reference host functions write the track
+/// state DIRECTLY (`ctx->ctrack`); Aeris QUEUES the request because
+/// the track borrow lives in the driver ([`lua_desync_run`] reads
+/// [`DesyncBackend::call_technique`]'s caller state). Parity timing
+/// is preserved: the driver drains and applies the queue after each
+/// call returns and before the next iteration reads the cutoff state
+/// (the reference reads it in the next loop pass — desync.c:1083).
+/// Requests queued without a track are dropped by the driver —
+/// parity the reference's `ctx->ctrack` guard (lua.c:924/:1001).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CutoffRequest {
+    /// `instance_cutoff(ctx[, b_out])`: raise the per-technique flags
+    /// (profile number = the run's profile; direction protocol —
+    /// lua.c:916-923: an absent/nil second argument raises BOTH).
+    Instance {
+        /// The instance name at call time (`ctx->instance`).
+        instance: String,
+        /// Parity `bOut` (index 0 of the reference table).
+        b_out: bool,
+        /// Parity `bIn` (index 1).
+        b_in: bool,
+    },
+    /// `lua_cutoff(ctx[, b_out])`: raise the whole-connection
+    /// direction flags (parity lua.c:1005-1006).
+    Lua { b_in: bool, b_out: bool },
+}
+
 /// The injected Lua surface of [`lua_desync_run`].
 pub trait DesyncBackend {
     /// Parity argument-table build (desync.c:1036-1074): called ONCE
@@ -2479,6 +2512,16 @@ pub trait DesyncBackend {
     /// sets it; the driver breaks the technique loop.
     fn cancel_requested(&self) -> bool;
 
+    /// Drain the cutoff requests queued by the Lua surface during the
+    /// calls so far (6б divergence — see [`CutoffRequest`]). The
+    /// driver applies them to the track after EVERY call returns —
+    /// including a FAILED one (parity: the reference mutates the
+    /// track state before a potential pcall error, desync.c:1120-1127
+    /// — the writes persist). Default: no requests (mock backends).
+    fn take_cutoff_requests(&mut self) -> Vec<CutoffRequest> {
+        Vec::new()
+    }
+
     /// Parity `lua_reconstruct_dissect` (desync.c:1177): rebuild the
     /// modified packet into `mod_buf` (capacity bound — «packet size
     /// cannot grow», :1163-1164). `Some(new_len)` → the driver OR-s
@@ -2498,6 +2541,10 @@ pub struct DesyncArgs<'a, 'd> {
     pub dis: &'d Dissect<'d>,
     /// Parity `bIncoming` (:1713 passes `ps.bReverseFixed`).
     pub b_incoming: bool,
+    /// Parity `params.server` (engine server mode — the ctrack table's
+    /// `direct`/`reverse` selection reads `server ^ bIncoming`,
+    /// lua.c:1765/:1769; 6б).
+    pub server: bool,
     /// Parity `ifin`/`ifout` (NULL → `None`; the reference pushes
     /// NULL for an empty string too — :1043-1044).
     pub ifin: Option<&'a str>,
@@ -2517,6 +2564,11 @@ pub struct DesyncArgs<'a, 'd> {
     /// the ctrack table and the `tcp_mss` minimum read them).
     pub pos: Option<&'a Position>,
     pub rpos: Option<&'a Position>,
+    /// The full positions block (parity `tpos` — the :1713 argument;
+    /// the ctrack table reads BOTH directions + `t_last` for `dt`,
+    /// lua.c:1742-1761; `None` → the builder falls back to the
+    /// track's own positions, parity lua.c:1728).
+    pub tpos: Option<&'a Positions>,
     /// The track (parity `ctrack` — the ctrack table and the cutoff
     /// state need it; `None` = untracked).
     pub track: Option<&'a Track>,
@@ -2571,6 +2623,44 @@ fn instance_cutoff_check(
     b_in: bool,
 ) -> bool {
     track.is_some_and(|tr| tr.lua_instance_cutoff.get(instance, profile_n, b_in))
+}
+
+/// Apply the cutoff requests queued by the Lua surface during a run
+/// (6б divergence — see [`CutoffRequest`]). No track → the requests
+/// are dropped (parity the reference's `ctx->ctrack` guard,
+/// lua.c:924/:1001 — a cutoff request without conntrack is a no-op).
+fn apply_cutoff_requests(
+    requests: Vec<CutoffRequest>,
+    mut track: Option<&mut Track>,
+    profile_n: u32,
+) {
+    for req in requests {
+        // reborrow per iteration: the `Option<&mut Track>` stays owned
+        // by the caller's play state across the requests.
+        let Some(tr) = track.as_deref_mut() else {
+            continue;
+        };
+        match req {
+            CutoffRequest::Instance {
+                instance,
+                b_out,
+                b_in,
+            } => {
+                // parity lua.c:942-943: raise OUT/IN (false→true only).
+                tr.lua_instance_cutoff
+                    .set(&instance, profile_n, b_out, b_in);
+            }
+            CutoffRequest::Lua { b_in, b_out } => {
+                // parity lua.c:1005-1006: one-way direction flags.
+                if b_in {
+                    tr.b_lua_in_cutoff = true;
+                }
+                if b_out {
+                    tr.b_lua_out_cutoff = true;
+                }
+            }
+        }
+    }
 }
 
 /// Parity `desync()` (desync.c:935-1202) — the driver mechanics with
@@ -2675,6 +2765,7 @@ where
         dp,
         dis,
         b_incoming,
+        server: handles.server,
         ifin: handles.ifin,
         ifout: handles.ifout,
         fwmark: ps.fwmark,
@@ -2684,6 +2775,7 @@ where
         l7proto: ps.l7proto,
         pos,
         rpos,
+        tpos: ps.tpos.as_ref(),
         track: ps.track.as_deref(),
         replay_piece: handles.replay_piece,
         replay_piece_count: handles.replay_piece_count,
@@ -2709,7 +2801,20 @@ where
                 if l7_payload_match(ps.l7payload, call.payload_type) {
                     // :1095
                     // parity :1099-1129: the call block.
-                    match backend.call_technique(call, &instance, func_n) {
+                    let call_result = backend.call_technique(call, &instance, func_n);
+                    // 6б divergence ([`CutoffRequest`]): apply the
+                    // cutoff writes queued during the call —
+                    // INCLUDING a FAILED one (parity: the reference
+                    // mutates the track state before a potential
+                    // pcall error, :1120-1127 — the writes persist;
+                    // the next loop pass reads the cutoff state,
+                    // :1083).
+                    apply_cutoff_requests(
+                        backend.take_cutoff_requests(),
+                        ps.track.as_deref_mut(),
+                        dp.n,
+                    );
+                    match call_result {
                         Ok(verdict_func) => {
                             verdict = verdict_aggregate(verdict, verdict_func); // :1131
                         }
