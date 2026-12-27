@@ -190,6 +190,14 @@
 //!   the bounded per-host history (decision D9) with the
 //!   `standard_hostkey`/`dissect_nld` key parity, and the
 //!   Proposal/manual-apply types (D4 — manual apply by default);
+//! - [`autoselect`]: the autoselect engine (10f-2а) — the DPI-04
+//!   modes (quick/standard/extended/custom — decision D3) as probe-
+//!   depth presets, the declarative candidate model (D-31), the
+//!   `CandidateTransport` seam, the two-phase cycle (YouTube-only
+//!   screen → ranked finalists cap 8 → full probes; gui parity), the
+//!   score/subscore mapping (voice excluded from escalation — D8
+//!   parity), the fast-mode perfect stop and the Proposal output
+//!   (D4 — applying stays explicit);
 //!
 //! ## Deliberate divergences (documented, D-36 discipline)
 //!
@@ -345,6 +353,7 @@
 pub mod applist;
 pub mod args;
 pub mod auto;
+pub mod autoselect;
 pub mod blobs;
 pub mod capture;
 pub mod checksum;

@@ -322,7 +322,13 @@ pub struct ProbeRequest {
 /// ядра — D-38/ARCHITECTURE:81) lands in slice 10g. This crate
 /// stays free of HTTP/TLS dependencies; the core side bridges the
 /// sync seam (divergence note 1).
-pub trait ProbeTransport: Send + Sync + 'static {
+///
+/// Bound note (10f-2а refinement): NO `'static` supertrait — the
+/// autoselect engine reuses the seam through a BORROWED candidate
+/// context (`CandidateShim<'a>`); the trait object only needs to
+/// outlive the call reference. `Send + Sync` stays (the core bridge
+/// shares the implementation across threads — 10g).
+pub trait ProbeTransport: Send + Sync {
     /// Run one probe attempt. Implementations return honest
     /// observations — [`ProbeOutcome::Failure`] detail text carries
     /// no secrets (AGENTS §2).
