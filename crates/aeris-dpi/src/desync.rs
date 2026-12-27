@@ -48,9 +48,15 @@ use crate::conntrack::{
 };
 use crate::dissect::{Dissect, Family, IpAddrView};
 use crate::ipcache::IpCache;
-use crate::l7::{L7PMask, L7Payload, L7Proto};
-use crate::packet_queue::{RawPacketQueue, RawSink, rawsend_rp, send_delayed};
+use crate::l7::{L7PMask, L7Payload, L7Proto, PAYLOAD_DISABLE_DEFAULT};
+use crate::packet_queue::{RawPacket, RawPacketQueue, RawSink, rawsend_rp, send_delayed};
 use crate::profile::{AppStatus, DesyncProfile};
+use crate::protocol::{
+    ProtocolProbe, http_extract_host, http_reply_looks_like_dpi_redirect, is_bt_handshake, is_http,
+    is_http_reply, is_mtproto, is_tls_client_hello_partial, is_tls_record_full,
+    is_tls_server_hello_partial, is_xmpp_features, is_xmpp_proceed_tls, is_xmpp_starttls,
+    is_xmpp_stream, protocol_probe, tls_hello_extract_host, tls_record_len,
+};
 use crate::ranges::{PacketRange, PosMode};
 use crate::reasm::Reassemble;
 use crate::sources::hostlist_check;
@@ -63,6 +69,8 @@ pub const UDP_MAX_REASM: usize = 16384;
 /// TCP RST flag bit inside the packed flags byte (parity `TH_RST`,
 /// conntrack.h family / netinet tcp.h).
 const TH_RST: u8 = 0x04;
+/// TCP SYN flag bit inside the packed flags byte (parity `TH_SYN`).
+const TH_SYN: u8 = 0x02;
 
 /// VERDICT_PASS (darkmagic.h:101).
 pub const VERDICT_PASS: u8 = 0;
@@ -1488,6 +1496,613 @@ where
         }
     }
     b
+}
+
+// ---------------------------------------------------------------------------
+// TCP play orchestration — parity `dpi_desync_tcp_packet_play`
+// (desync.c:1530-1727): the body BETWEEN the play prolog and the
+// `rediscover:` label. 10e-единца 4c(iii).
+// ---------------------------------------------------------------------------
+
+/// Engine parameters the TCP play orchestration reads (parity the
+/// `params` globals inside `dpi_desync_tcp_packet_play`: `server`
+/// (:1569), `desync_fwmark` (:1543), `payload_disable` (:1560/:1644/
+/// :1654) and the SEPARATE `reasm_payload_disable` mask (:1667).
+/// `now_boot` drives the deferred `HostFailPoolPurgeRateLimited`
+/// binding (pools.c:110 — the prolog note 3 deferral).
+#[derive(Debug, Clone, Copy)]
+pub struct PlayParams {
+    /// Engine server mode (parity `params.server`).
+    pub server: bool,
+    /// Firewall-mark OR-mask for the delayed-packet injection
+    /// (parity `params.desync_fwmark`).
+    pub desync_fwmark: u32,
+    /// Payload types excluded from detection (parity
+    /// `params.payload_disable`).
+    pub payload_disable: L7PMask,
+    /// Payload types excluded from reasm — a SEPARATE mask (parity
+    /// `params.reasm_payload_disable`).
+    pub reasm_payload_disable: L7PMask,
+    /// Boot clock for the rate-limited fail-pool purge.
+    pub now_boot: u64,
+}
+
+impl Default for PlayParams {
+    fn default() -> Self {
+        Self {
+            server: false,
+            desync_fwmark: 0,
+            // parity params.c:649 (init_params): BOTH disable masks
+            // default to the single L7P_NONE bit — NOT to zero. Zero
+            // is L7P_ALL («every type matches», l7.rs), which would
+            // disable EVERY probe; the L7P_NONE bit matches exactly
+            // one (impossible) payload type, so all real detections
+            // run.
+            payload_disable: L7PMask(PAYLOAD_DISABLE_DEFAULT),
+            reasm_payload_disable: L7PMask(PAYLOAD_DISABLE_DEFAULT),
+            now_boot: 0,
+        }
+    }
+}
+
+/// The payload selection for the detection/extraction stages — parity
+/// the `rdata_payload`/`rlen_payload` pair (desync.c:1544-1545,
+/// :1621-1630, reset :1723-1724).
+pub enum Rdata<'d> {
+    /// The packet transport payload (`dis->data_payload`) — including
+    /// the `reasm_cancel_rediscover` reset (desync.c:1723-1724).
+    Packet(&'d [u8]),
+    /// A SNAPSHOT of a reasm session buffer (real mode after a
+    /// successful feed, replay mode unconditionally — desync.c:1623-1629).
+    ///
+    /// Divergence (structural): the reference keeps a pointer INTO the
+    /// track's reasm buffer while mutating the whole track afterwards
+    /// (`process_retrans_fail` and friends). The intervening mutations
+    /// never touch the reasm buffer — established by the control-flow
+    /// analysis: a successful feed leaves the session NON-EMPTY, which
+    /// closes the `reasm_client_start` gate (:1670); the cancel runs
+    /// only in the mutually exclusive else-branch (:1700-1705, and a
+    /// successful feed implies the :1658 condition holds). So a
+    /// snapshot at selection time is observationally identical — and
+    /// it frees the borrow checker from the aliasing dance. The copy
+    /// is bounded by `TCP_MAX_REASM`.
+    Reasm(Vec<u8>),
+}
+
+impl Rdata<'_> {
+    /// The payload bytes (parity `rdata_payload`/`rlen_payload`).
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Packet(b) => b,
+            Self::Reasm(v) => v,
+        }
+    }
+}
+
+/// The continuation at the `rediscover:` boundary (desync.c:1709) —
+/// everything past the label (`dp_rediscovery` + `desync()` + the pass
+/// machine) is 10e-единца 4d.
+///
+/// Allow justification (`large_enum_variant`): the boundary value is
+/// moved exactly once per packet across the function boundary and then
+/// destructured by the 4d tail. Boxing `PlayState` would trade a ~250
+/// byte stack move for a heap allocation on EVERY packet that reaches
+/// rediscovery — strictly worse on the data path.
+#[allow(clippy::large_enum_variant)]
+pub enum TcpContinuation<'a, 'd> {
+    /// desync.c:1695: DROP while the reasm session is in progress —
+    /// the packet sits in the delayed queue. The reference returns the
+    /// RAW verdict (the `pass:` shield is bypassed).
+    Drop,
+    /// desync.c:1709: hand off to the rediscovery stage with the
+    /// updated play state and the payload selection.
+    Rediscover {
+        /// The play state (host/l7 updates applied).
+        ps: PlayState<'a>,
+        /// The payload selection at the boundary.
+        rdata: Rdata<'d>,
+    },
+}
+
+/// The structured result of [`tcp_packet_play`].
+pub struct TcpPlayResult<'a, 'd> {
+    /// The continuation at the `rediscover:` boundary.
+    pub continuation: TcpContinuation<'a, 'd>,
+    /// The registry-side auto-hostlist event (4c decision 3 — the
+    /// reference performs the auto-list mutation itself; Aeris profiles
+    /// are immutable, the event goes to the registry owner). AT MOST
+    /// ONE per packet: the reverse and forward branches are mutually
+    /// exclusive and each fires the fail counter at most once.
+    pub auto_hostlist: Option<AutoHostlistOutcome>,
+}
+
+/// Parity `HostFailPoolPurgeRateLimited` (pools.c:110-119): purge the
+/// fail pool at most once per boot second (`purge_prev != now` gate —
+/// the reference comment «do not purge too often to save resources»).
+///
+/// Divergence (two clocks): the reference runs the whole pool group on
+/// `boottime()`; [`HostFailPool`] models the expiry moments as
+/// [`SystemTime`] (the injectable-clock discipline — auto.rs header),
+/// while the rate-limit state stays the prolog boot clock
+/// ([`PrologParams::now_boot`]). Each clock is internally consistent;
+/// the reference's single clock is the degenerate case.
+pub fn host_fail_pool_purge_rate_limited(
+    pool: &mut HostFailPool,
+    last_purge: &mut u64,
+    now_boot: u64,
+    now: SystemTime,
+) {
+    if *last_purge != now_boot {
+        pool.purge_expired(now);
+        *last_purge = now_boot;
+    }
+}
+
+/// Parity `dpi_desync_tcp_packet_play` (desync.c:1530-1727) — the body
+/// BETWEEN the play prolog and the `rediscover:` label (10e-единца
+/// 4c(iii)). The prolog ([`play_prolog`], 4b-ii-b) and the rediscovery
+/// tail (`dp_rediscovery` + `desync()` + the pass machine,
+/// desync.c:1709-1726 — 4d) are separate units; the pipeline composes
+/// them: prolog → this function → 4d tail, carrying the boundary state
+/// in [`TcpPlayResult`].
+///
+/// Divergences (structural, D-36):
+///
+/// 1. `dis->tcp->th_flags` dereferences: a malformed TCP packet keeps
+///    proto==TCP with an unparsed L4 — the reference reads through a
+///    missing pointer here (UB). [`Dissect::tcp_flags`] maps that case
+///    to `None` → flags 0 (every flag gate closed, the RST gate shut).
+/// 2. `rdata_payload`: the reasm variant is a SNAPSHOT (see [`Rdata`]).
+/// 3. `ps.ctrack` vs `ps.ctrack_replay`: the collapsed [`Track`] slot
+///    (PlayState docs) — the reference's `ctrack`-only gates (NULL in
+///    replay mode) become explicit `!b_replay` gates; the
+///    `ctrack_replay` reads (non-NULL in both modes) use the slot.
+/// 4. `fill_client_ip_port`/DLOG/HOSTLIST_DEBUGLOG — logging only,
+///    dropped (4c decision 4). `TLSDebug` — runtime logging (4c(ii)).
+/// 5. Host buffers `char[256]` → owned [`String`] (no truncation
+///    surface; non-UTF-8 bytes go through `from_utf8_lossy`). BOTH
+///    extraction sites clear the buffer FIRST (parity protocol.c:693 /
+///    :342) — a failed extraction leaves an EMPTY host.
+/// 6. The replay re-injection ([`replay_queue`] play closure + mod
+///    buffer) is threaded from the pipeline (4c decision 1: the
+///    recursion `dpi_desync_packet_play` is the runtime unit's
+///    concern).
+/// 7. `TLSRecordLen(dis->data_payload)` at :1674 reads the record
+///    length unconditionally (UB on a short payload — unreachable: CH
+///    detection requires len >= 6); the total mapping treats a missing
+///    length as 0.
+///
+/// Caller contract: `fail_pools`/`last_purge` run parallel to
+/// `entries` (4c decision 2 — the profile-index pattern); `dp_index`
+/// is resolved by a successful prolog.
+#[allow(clippy::too_many_arguments)]
+pub fn tcp_packet_play<'a, 'd, S, F>(
+    mut ps: PlayState<'a>,
+    replay_piece_count: usize,
+    fwmark: u32,
+    ifin: Option<&str>,
+    ifout: Option<&str>,
+    dis: &Dissect<'d>,
+    params: &PlayParams,
+    entries: &[ProfileEntry<'_>],
+    fail_pools: &mut [HostFailPool],
+    last_purge: &mut [u64],
+    now: SystemTime,
+    sink: &mut S,
+    mod_buf: &mut [u8],
+    play: F,
+) -> TcpPlayResult<'a, 'd>
+where
+    S: RawSink + ?Sized,
+    F: FnMut(
+        usize,              // parity replay piece index
+        usize,              // parity piece count
+        usize,              // parity reasm offset
+        u32,                // parity fwmark_orig
+        Option<&str>,       // parity ifin
+        Option<&str>,       // parity ifout
+        Option<&Positions>, // parity tpos snapshot
+        &[u8],              // parity packet
+        &mut [u8],          // parity mod buffer
+    ) -> (u8, usize), // parity (verdict, modlen)
+{
+    let b_replay = replay_piece_count != 0;
+    // parity :1543.
+    let desync_fwmark = fwmark | params.desync_fwmark;
+    // parity :1544-1545: the selection starts as the packet payload.
+    let mut rdata = Rdata::Packet(dis.payload());
+    // divergence 1: the flag gates read 0 without a parsed TCP header.
+    let tcp_flags = dis.tcp_flags().unwrap_or(0);
+    // divergence doc: at most one registry event per packet.
+    let mut auto_hostlist: Option<AutoHostlistOutcome> = None;
+
+    // parity :1377 (the prolog note 3 deferral): the rate-limited
+    // fail-pool purge — REAL mode only, after the profile resolution.
+    // The pool binding needs the track's profile index; a trackless
+    // packet skips the purge (divergence: the reference purges the
+    // resolved profile's pool regardless of the track — counters are
+    // only added under a track, so the skipped purge is a no-op in
+    // practice).
+    if !b_replay && let Some(idx) = ps.track.as_ref().and_then(|tr| tr.dp_index) {
+        host_fail_pool_purge_rate_limited(
+            &mut fail_pools[idx],
+            &mut last_purge[idx],
+            params.now_boot,
+            now,
+        );
+    }
+
+    if ps.b_reverse {
+        // -- parity :1547-1613: REVERSE direction ----------------------
+        // protocol detection.
+        if tcp_flags & TH_SYN == 0 && !dis.payload().is_empty() {
+            const TESTERS: [ProtocolProbe; 6] = [
+                ProtocolProbe {
+                    l7p: L7Payload::TlsServerHello,
+                    l7: L7Proto::Tls,
+                    check: is_tls_server_hello_partial,
+                    l7match: false,
+                },
+                ProtocolProbe {
+                    l7p: L7Payload::HttpReply,
+                    l7: L7Proto::Http,
+                    check: is_http_reply,
+                    l7match: false,
+                },
+                ProtocolProbe {
+                    l7p: L7Payload::XmppStream,
+                    l7: L7Proto::Xmpp,
+                    check: is_xmpp_stream,
+                    l7match: false,
+                },
+                ProtocolProbe {
+                    l7p: L7Payload::XmppProceed,
+                    l7: L7Proto::Xmpp,
+                    check: is_xmpp_proceed_tls,
+                    l7match: false,
+                },
+                ProtocolProbe {
+                    l7p: L7Payload::XmppFeatures,
+                    l7: L7Proto::Xmpp,
+                    check: is_xmpp_features,
+                    l7match: false,
+                },
+                ProtocolProbe {
+                    l7p: L7Payload::BtHandshake,
+                    l7: L7Proto::Bt,
+                    check: is_bt_handshake,
+                    l7match: false,
+                },
+            ];
+            // parity :1560: the probe runs on the PACKET payload (the
+            // reverse branch never selects the reasm buffer);
+            // `ps.ctrack` may be absent (divergence 3).
+            protocol_probe(
+                &TESTERS,
+                params.payload_disable,
+                dis.payload(),
+                ps.track.as_deref_mut(),
+                &mut ps.l7proto,
+                &mut ps.l7payload,
+            );
+            // parity :1562-1563: TLSDebug — runtime logging (dropped).
+        }
+
+        // parity :1566-1612: auto hostlist processing of the incoming
+        // replies — RSTs or DPI-redirect HTTP replies decide whether
+        // the original request was blocked. Client mode only; first
+        // sequence window only (no reaction to subsequent redirects).
+        if !params.server
+            && let Some(tr) = ps.track.as_deref_mut()
+            && tr.hostname_ah_check
+            && !tr.failure_detect_finalized
+        {
+            let incoming_maxseq = ps.dp.hostlist_auto_incoming_maxseq_or_default();
+            if incoming_maxseq != 0 {
+                // parity :1571: the server-side relative seq.
+                let rseq = tr
+                    .positions
+                    .server
+                    .seq_last
+                    .wrapping_sub(tr.positions.server.seq0);
+                if rseq != 0 {
+                    // parity :1574-1575: fill_client_ip_port —
+                    // logging only (dropped).
+                    let in_window = seq_within(
+                        tr.positions.server.seq_last,
+                        tr.positions.server.seq0.wrapping_add(1),
+                        tr.positions.server.seq0.wrapping_add(incoming_maxseq),
+                    );
+                    if in_window {
+                        let mut b_fail = false;
+                        if tcp_flags & TH_RST != 0 {
+                            // parity :1580-1584: incoming RST.
+                            b_fail = true;
+                        } else if !dis.payload().is_empty() && ps.l7payload == L7Payload::HttpReply
+                        {
+                            // parity :1586-1597: the redirect
+                            // heuristic. The reference passes
+                            // `ps.ctrack->hostname` under the
+                            // implicit «`hostname_ah_check` ⇒
+                            // hostname» contract
+                            // (dp_rediscovery sets the flag
+                            // together with the hostname) — a
+                            // missing hostname skips the check
+                            // (Aeris: total).
+                            b_fail = tr.hostname.as_deref().is_some_and(|h| {
+                                http_reply_looks_like_dpi_redirect(
+                                    dis.payload(),
+                                    h,
+                                    tr.hostname_is_ip,
+                                )
+                            });
+                        }
+                        if b_fail {
+                            // parity :1598-1602: count the
+                            // failure + finalize.
+                            let idx = tr
+                                .dp_index
+                                .expect("tcp_packet_play: the prolog resolves dp_index");
+                            if let Some(hostname) = tr.hostname.as_deref() {
+                                auto_hostlist = Some(auto_hostlist_failed(
+                                    &mut fail_pools[idx],
+                                    ps.dp,
+                                    hostname,
+                                    tr.hostname_is_ip,
+                                    &entries[idx].lists,
+                                    now,
+                                ));
+                            }
+                            tr.failure_detect_finalized = true;
+                        }
+                    } else {
+                        // parity :1604-1610: the window
+                        // exceeded — treat the connection as
+                        // successful.
+                        let idx = tr
+                            .dp_index
+                            .expect("tcp_packet_play: the prolog resolves dp_index");
+                        auto_hostlist_reset_fail_counter(
+                            &mut fail_pools[idx],
+                            tr.hostname.as_deref(),
+                        );
+                        tr.failure_detect_finalized = true;
+                    }
+                }
+            }
+        }
+    } else if tcp_flags & TH_SYN == 0 && !dis.payload().is_empty() {
+        // -- parity :1614-1706: FORWARD direction ----------------------
+        // the payload selection for the detection stages (:1621-1630).
+        if b_replay {
+            // replay mode: the replay track's reasm buffer,
+            // unconditionally (the track is always present in replay
+            // mode — prolog :1310).
+            if let Some(tr) = ps.track.as_ref() {
+                rdata = Rdata::Reasm(tr.reasm_client.bytes().to_vec());
+            }
+        } else if let Some(tr) = ps.track.as_deref_mut() {
+            // parity :1626-1630: real mode — feed the session; the
+            // buffer is selected iff the feed succeeded (a non-empty
+            // session absorbed the payload). A trackless packet keeps
+            // the packet payload (parity: `reasm_client_feed(NULL)` =
+            // false).
+            if reasm_client_feed(tr, L3PROTO_TCP, dis.payload(), sink) {
+                rdata = Rdata::Reasm(tr.reasm_client.bytes().to_vec());
+            }
+        }
+
+        // parity :1632: the retrans failure processing — `ps.ctrack`
+        // only (divergence 3: the reference gates the NULL inside
+        // `process_retrans_fail`; the Rust signature takes `&mut
+        // Track`, so the gate lives here).
+        if !b_replay && let Some(tr) = ps.track.as_deref_mut() {
+            let idx = tr
+                .dp_index
+                .expect("tcp_packet_play: the prolog resolves dp_index");
+            // divergence 1 class: the family gate guarantees the
+            // address fields.
+            let client = dis
+                .src_addr()
+                .expect("tcp_packet_play: a parsed family has the source address");
+            auto_hostlist = process_retrans_fail(
+                params.server,
+                tr,
+                Some(ps.dp),
+                &mut fail_pools[idx],
+                &entries[idx].lists,
+                dis,
+                client,
+                ifin,
+                sink,
+                now,
+            );
+        }
+
+        // parity :1634-1657: detect the payload UNLESS a reasm session
+        // is in progress (`ctrack_replay` = the slot in both modes).
+        if ps
+            .track
+            .as_ref()
+            .is_none_or(|tr| tr.reasm_client.is_empty())
+        {
+            const TESTERS: [ProtocolProbe; 5] = [
+                ProtocolProbe {
+                    l7p: L7Payload::TlsClientHello,
+                    l7: L7Proto::Tls,
+                    check: is_tls_client_hello_partial,
+                    l7match: false,
+                },
+                ProtocolProbe {
+                    l7p: L7Payload::HttpReq,
+                    l7: L7Proto::Http,
+                    check: is_http,
+                    l7match: false,
+                },
+                ProtocolProbe {
+                    l7p: L7Payload::XmppStream,
+                    l7: L7Proto::Xmpp,
+                    check: is_xmpp_stream,
+                    l7match: false,
+                },
+                ProtocolProbe {
+                    l7p: L7Payload::XmppStarttls,
+                    l7: L7Proto::Xmpp,
+                    check: is_xmpp_starttls,
+                    l7match: false,
+                },
+                ProtocolProbe {
+                    l7p: L7Payload::BtHandshake,
+                    l7: L7Proto::Bt,
+                    check: is_bt_handshake,
+                    l7match: false,
+                },
+            ];
+            protocol_probe(
+                &TESTERS,
+                params.payload_disable,
+                rdata.as_bytes(),
+                ps.track.as_deref_mut(),
+                &mut ps.l7proto,
+                &mut ps.l7payload,
+            );
+
+            // parity :1646-1656: MTProto — detection requires AES and
+            // can succeed only for the FIRST data packet.
+            if ps.l7payload == L7Payload::Unknown
+                && ps
+                    .tpos
+                    .is_some_and(|t| t.client.seq_last.wrapping_sub(t.client.seq0) == 1)
+            {
+                const MT_TESTERS: [ProtocolProbe; 1] = [ProtocolProbe {
+                    l7p: L7Payload::MtprotoInitial,
+                    l7: L7Proto::Mtproto,
+                    check: is_mtproto,
+                    l7match: false,
+                }];
+                protocol_probe(
+                    &MT_TESTERS,
+                    params.payload_disable,
+                    rdata.as_bytes(),
+                    ps.track.as_deref_mut(),
+                    &mut ps.l7proto,
+                    &mut ps.l7payload,
+                );
+            }
+        }
+
+        // parity :1658: the TLS ClientHello orchestration — detected
+        // NOW or a CH reasm session in progress.
+        let ch_session = ps.track.as_ref().is_some_and(|tr| {
+            tr.reasm_client_payload == L7Payload::TlsClientHello && !tr.reasm_client.is_empty()
+        });
+        if ps.l7payload == L7Payload::TlsClientHello || ch_session {
+            ps.l7payload = L7Payload::TlsClientHello;
+            // parity :1662: the record fullness of the selection.
+            let b_req_full = is_tls_record_full(rdata.as_bytes());
+            // parity :1663-1665: DLOG + TLSDebug — logging (dropped).
+
+            // parity :1667-1697: the reasm orchestration —
+            // `ps.ctrack` only (divergence 3).
+            if !b_replay
+                && !params.reasm_payload_disable.matches_payload(ps.l7payload)
+                && let Some(tr) = ps.track.as_deref_mut()
+            {
+                // parity :1669-1676: start the session for a
+                // PARTIAL first packet — no reasm of
+                // retransmissions, the server window must fit the
+                // expected size.
+                if !b_req_full
+                    && tr.reasm_client.is_empty()
+                    && !is_retransmission(&tr.positions.client)
+                {
+                    // divergence 7: the total record length.
+                    let sz = tls_record_len(dis.payload()).unwrap_or(0);
+                    if !reasm_client_start(
+                        tr,
+                        L3PROTO_TCP,
+                        L7Payload::TlsClientHello,
+                        sz,
+                        TCP_MAX_REASM,
+                        dis.payload(),
+                    ) {
+                        // parity :1675: goto rediscover.
+                        return TcpPlayResult {
+                            continuation: TcpContinuation::Rediscover { ps, rdata },
+                            auto_hostlist,
+                        };
+                    }
+                }
+                // parity :1678-1696: the session in progress.
+                if !tr.reasm_client.is_empty() {
+                    // parity :1680: queue the packet for the
+                    // delayed replay.
+                    let dst = dis
+                        .dst_addr()
+                        .expect("tcp_packet_play: a parsed family has the destination address");
+                    let queued = tr.delayed.push(RawPacket::new(
+                        dst,
+                        fwmark,
+                        desync_fwmark,
+                        ifin,
+                        ifout,
+                        dis.packet(),
+                        dis.payload().len(),
+                        Some(tr.positions),
+                        false,
+                    ));
+                    if !queued {
+                        // parity :1684-1688: goto
+                        // reasm_cancel_rediscover — cancel, reset
+                        // the selection to the packet payload, the
+                        // payload type to UNKNOWN (a middle packet).
+                        reasm_client_cancel(tr, sink);
+                        rdata = Rdata::Packet(dis.payload());
+                        ps.l7payload = L7Payload::Unknown;
+                        return TcpPlayResult {
+                            continuation: TcpContinuation::Rediscover { ps, rdata },
+                            auto_hostlist,
+                        };
+                    }
+                    // parity :1690-1694: the session completed —
+                    // replay the delayed queue through the
+                    // pipeline, then finish.
+                    if tr.reasm_client.is_full() {
+                        let _ = replay_queue(sink, &mut tr.delayed, play, mod_buf);
+                        reasm_client_fin(tr, sink);
+                    }
+                    // parity :1695: the RAW DROP — the `pass:`
+                    // shield is bypassed.
+                    return TcpPlayResult {
+                        continuation: TcpContinuation::Drop,
+                        auto_hostlist,
+                    };
+                }
+            }
+            // parity :1698: the SNI extraction (clears the host first
+            // — divergence 5).
+            ps.host = tls_hello_extract_host(rdata.as_bytes(), true)
+                .map(|h| String::from_utf8_lossy(&h).into_owned())
+                .unwrap_or_default();
+        } else {
+            // parity :1700-1705: not a CH — cancel any session
+            // (`ps.ctrack` only) and extract the HTTP host.
+            if !b_replay && let Some(tr) = ps.track.as_deref_mut() {
+                reasm_client_cancel(tr, sink);
+            }
+            if ps.l7payload == L7Payload::HttpReq {
+                ps.host = http_extract_host(rdata.as_bytes())
+                    .map(|h| String::from_utf8_lossy(&h).into_owned())
+                    .unwrap_or_default();
+            }
+        }
+    }
+
+    // parity :1709 `rediscover:` — the handoff (the tail is 4d).
+    TcpPlayResult {
+        continuation: TcpContinuation::Rediscover { ps, rdata },
+        auto_hostlist,
+    }
 }
 
 #[cfg(test)]
@@ -3361,5 +3976,994 @@ mod tests {
         assert_eq!(attempts, 2); // both attempted
         assert_eq!(sink.sent.len(), 2);
         assert!(q.is_empty());
+    }
+
+    // -- TCP play orchestration (10e-единца 4c(iii)) ------------------------
+
+    use crate::conntrack::RAW_PACKET_QUEUE_DELAYED_MAX;
+
+    /// Minimal TLS ClientHello record (full, с SNI-расширением) —
+    /// зеркало фикстуры protocol.rs tests::tls_ch_with_sni (та
+    /// тест-приватна). Wire-раскладка handshake-тела: type(1) +
+    /// len24(3) + version(2) + random(32) + sid_len(1)=0 + cs_len(2)=2
+    /// + suites(2) + cm_len(1)=1 + method(1) + ext_len(2) + SNI-ext.
+    fn tls_ch_with_sni(host: &[u8]) -> Vec<u8> {
+        // SNI extension VALUE (RFC 6066): [list_len(2)][type=0(1)]
+        // [name_len(2)][name]
+        let name_list_len = (3 + host.len()) as u16;
+        let mut value = Vec::new();
+        value.extend_from_slice(&name_list_len.to_be_bytes());
+        value.push(0x00); // server name type: host_name
+        value.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        value.extend_from_slice(host);
+        // extension: type 0 + length + value
+        let mut ext = vec![0x00, 0x00];
+        ext.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&value);
+        // handshake body
+        let mut hs = vec![0x01];
+        hs.extend_from_slice(&[0x00, 0x00, 0x00]); // len24 placeholder
+        hs.extend_from_slice(&[0x03, 0x03]); // version
+        hs.extend_from_slice(&[0xAA; 32]); // random
+        hs.push(0x00); // sid_len = 0
+        hs.extend_from_slice(&2u16.to_be_bytes()); // cipher suites length
+        hs.extend_from_slice(&[0xC0, 0x2F]); // one suite
+        hs.push(0x01); // compression methods length
+        hs.push(0x00); // null compression
+        // ExtensionsLength = 4 (type+len заголовок экстипа) + значение
+        hs.extend_from_slice(&((value.len() + 4) as u16).to_be_bytes());
+        hs.extend_from_slice(&ext);
+        // handshake length (24-bit BE) = тело без 4-байтового заголовка
+        let hs_len = hs.len() - 4;
+        hs[1..4].copy_from_slice(&(hs_len as u32).to_be_bytes()[1..]);
+        // record header: 0x16 0x03 0x01 + len16
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    /// Minimal TLS ServerHello RECORD — только заголовочные гейты
+    /// partial-режима (референс-гейты protocol.c:500-535).
+    fn tls_sh_record() -> Vec<u8> {
+        let mut sh = vec![0x16, 0x03, 0x01, 0x00, 0x10]; // record header
+        sh.push(0x02); // handshake type: ServerHello
+        sh.extend_from_slice(&[0x00, 0x00, 0x0C]); // len24
+        sh.extend_from_slice(&[0x03, 0x03]); // version
+        sh
+    }
+
+    /// Валидный MTProto-initial фикстур (зеркалит protocol.rs
+    /// tests::is_mtproto_parity): ключ data[8..40], счётчик/IV
+    /// data[40..56] (iv+3), проверяемые байты data[56..60].
+    fn mtproto_fixture() -> Vec<u8> {
+        use aes::Aes256;
+        use cipher::{BlockEncrypt, KeyInit};
+        let key = [0x42u8; 32];
+        let mut ctr = [0x07u8; 16];
+        ctr[15] = 0x0A; // parity: ctr_add(iv, 3)
+        let enc = <Aes256 as KeyInit>::new_from_slice(&key).unwrap();
+        let mut block: cipher::Block<Aes256> = ctr.into();
+        enc.encrypt_block(&mut block);
+        let mut data = vec![0u8; 64];
+        data[8..40].copy_from_slice(&key);
+        data[40..56].copy_from_slice(&[0x07u8; 16]);
+        for i in 0..4 {
+            data[56 + i] = block[8 + i] ^ 0xEF;
+        }
+        data
+    }
+
+    /// Forward-направленный трек: established, клиентская позиция
+    /// ВНЕ ретрансмиссии (`uppos_prev = pos - 1` → бит31 установлен),
+    /// `ipproto = TCP` для offset-счётчика replay. `dp_index` —
+    /// инвариант пролога (track ⇒ профиль найден), тесты обходят
+    /// пролог вручную, поэтому инвариант восстанавливается здесь.
+    fn fwd_track(seq_last: u32) -> Track {
+        let mut tr = Track::fresh();
+        tr.positions.ipproto = L3PROTO_TCP;
+        tr.positions.state = ConnState::Established;
+        tr.positions.client.seq0 = seq_last.wrapping_sub(1);
+        tr.positions.client.seq_last = seq_last;
+        tr.positions.client.pos = seq_last;
+        tr.positions.client.uppos_prev = seq_last.wrapping_sub(1);
+        tr.dp_index = Some(0);
+        tr
+    }
+
+    /// Ручной play state (пролог — отдельная единица, 4b-ii-b).
+    fn mk_ps<'a>(
+        b_reverse: bool,
+        dp: &'a DesyncProfile,
+        track: Option<&'a mut Track>,
+        l7payload: L7Payload,
+    ) -> PlayState<'a> {
+        PlayState {
+            verdict: VERDICT_PASS,
+            b_reverse,
+            b_reverse_fixed: b_reverse,
+            sdip: None,
+            sdport: 0,
+            host: String::new(),
+            l7proto: L7Proto::Unknown,
+            l7payload,
+            fwmark: 0,
+            dp,
+            tpos: None,
+            track,
+        }
+    }
+
+    /// Стандартная обвязка оркестрации: одна запись профиля, интерфейсы
+    /// и часы фиксированы.
+    #[allow(clippy::too_many_arguments)]
+    fn run_play<'a, 'd, S, F>(
+        ps: PlayState<'a>,
+        replay_piece_count: usize,
+        fwmark: u32,
+        dis: &Dissect<'d>,
+        dp: &'a DesyncProfile,
+        params: &PlayParams,
+        pools: &mut [HostFailPool],
+        purge: &mut [u64],
+        sink: &mut S,
+        mod_buf: &mut [u8],
+        play: F,
+    ) -> TcpPlayResult<'a, 'd>
+    where
+        S: RawSink + ?Sized,
+        F: FnMut(
+            usize,
+            usize,
+            usize,
+            u32,
+            Option<&str>,
+            Option<&str>,
+            Option<&Positions>,
+            &[u8],
+            &mut [u8],
+        ) -> (u8, usize),
+    {
+        let entries = [ProfileEntry {
+            profile: dp,
+            lists: ProfileLists::default(),
+        }];
+        tcp_packet_play(
+            ps,
+            replay_piece_count,
+            fwmark,
+            Some("eth0"),
+            None,
+            dis,
+            params,
+            &entries,
+            pools,
+            purge,
+            now_t(),
+            sink,
+            mod_buf,
+            play,
+        )
+    }
+
+    /// Состояние границы, извлечённое из результата (потребляет
+    /// `TcpPlayResult` — заём track завершён, трек можно inspected).
+    struct PlayView {
+        is_drop: bool,
+        l7payload: L7Payload,
+        l7proto: L7Proto,
+        host: String,
+        rdata: Vec<u8>,
+        auto_hostlist: Option<AutoHostlistOutcome>,
+    }
+
+    fn view(res: TcpPlayResult<'_, '_>) -> PlayView {
+        let auto = res.auto_hostlist;
+        match res.continuation {
+            TcpContinuation::Drop => PlayView {
+                is_drop: true,
+                l7payload: L7Payload::Unknown,
+                l7proto: L7Proto::Unknown,
+                host: String::new(),
+                rdata: Vec::new(),
+                auto_hostlist: auto,
+            },
+            TcpContinuation::Rediscover { ps, rdata } => PlayView {
+                is_drop: false,
+                l7payload: ps.l7payload,
+                l7proto: ps.l7proto,
+                host: ps.host,
+                rdata: rdata.as_bytes().to_vec(),
+                auto_hostlist: auto,
+            },
+        }
+    }
+
+    // Тип колбэка play unavoidably широкий (9 параметров паритета
+    // replay_queue) — отдельного публичного типа-псевдонима для теста
+    // не вводим (тестовая обвязка, не API).
+    #[allow(clippy::type_complexity)]
+    const PASS_CB: fn(
+        usize,
+        usize,
+        usize,
+        u32,
+        Option<&str>,
+        Option<&str>,
+        Option<&Positions>,
+        &[u8],
+        &mut [u8],
+    ) -> (u8, usize) = |_i, _c, _o, _fm, _fi, _fo, _tp, _pk, _mb| (VERDICT_PASS, 0);
+
+    #[test]
+    fn tcp_play_reverse_probe_detects_server_hello() {
+        let dp = DesyncProfile::default();
+        let mut track = Track::fresh();
+        track.l7proto = L7Proto::Unknown; // гейт обратной записи
+        // reverse: server → client.
+        let pkt = v4_tcp_pkt2(443, 1111, C_DST, C_SRC, TH_ACK, &tls_sh_record());
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(true, &dp, Some(&mut track), L7Payload::Unknown);
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v.is_drop);
+        assert_eq!(v.l7payload, L7Payload::TlsServerHello);
+        assert_eq!(v.l7proto, L7Proto::Tls);
+        assert!(v.host.is_empty());
+        // reverse-ветка зондирует ПАКЕТНЫЙ пейлоад.
+        assert_eq!(v.rdata, dis.payload());
+        // обратная запись в трек (parity desync.c:41-43).
+        assert_eq!(track.l7proto, L7Proto::Tls);
+        assert!(sink.sent.is_empty());
+        assert!(v.auto_hostlist.is_none());
+    }
+
+    #[test]
+    fn tcp_play_reverse_auto_hostlist_rst_fails() {
+        let dp = DesyncProfile::default(); // incoming_maxseq → 4096
+        let mut track = Track::fresh();
+        track.hostname_ah_check = true;
+        track.hostname = Some("bad.example".to_owned());
+        track.dp_index = Some(0);
+        track.positions.server.seq0 = 1000;
+        track.positions.server.seq_last = 1001; // rseq = 1, в окне
+        // RST, пустой пейлоад (HTTP-гейт требует непустой).
+        let pkt = v4_tcp_pkt2(443, 1111, C_DST, C_SRC, TH_RST, &[]);
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(true, &dp, Some(&mut track), L7Payload::Unknown);
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v.is_drop);
+        // счётчик увеличен (порог 3 по умолчанию → Counted).
+        assert_eq!(pools[0].counter_of("bad.example"), Some(1));
+        assert!(track.failure_detect_finalized);
+        assert_eq!(v.auto_hostlist, Some(AutoHostlistOutcome::Counted));
+    }
+
+    #[test]
+    fn tcp_play_reverse_auto_hostlist_redirect_heuristic() {
+        let dp = DesyncProfile::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let mk = |seq_last: u32| {
+            let mut track = Track::fresh();
+            track.hostname_ah_check = true;
+            track.hostname = Some("bad.example".to_owned());
+            track.dp_index = Some(0);
+            track.positions.server.seq0 = 1000;
+            track.positions.server.seq_last = seq_last;
+            track
+        };
+        // 302 на ДРУГОЙ домен → DPI-редирект → fail.
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://other.example/\r\n\r\n";
+        let pkt = v4_tcp_pkt2(443, 1111, C_DST, C_SRC, TH_ACK, redirect);
+        let dis = Dissect::parse(&pkt, false);
+        let mut track = mk(1001);
+        let ps = mk_ps(true, &dp, Some(&mut track), L7Payload::Unknown);
+        let mut sink = MockSink::default();
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v.is_drop);
+        assert_eq!(pools[0].counter_of("bad.example"), Some(1));
+        assert!(track.failure_detect_finalized);
+        // 302 на ТОТ ЖЕ домен → не редирект → счётчика нет, окно открыто.
+        let same = b"HTTP/1.1 302 Found\r\nLocation: http://bad.example/x\r\n\r\n";
+        let pkt2 = v4_tcp_pkt2(443, 1111, C_DST, C_SRC, TH_ACK, same);
+        let dis2 = Dissect::parse(&pkt2, false);
+        let mut track2 = mk(1001);
+        let ps2 = mk_ps(true, &dp, Some(&mut track2), L7Payload::Unknown);
+        let mut sink2 = MockSink::default();
+        let v2 = view(run_play(
+            ps2,
+            0,
+            0,
+            &dis2,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink2,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v2.is_drop);
+        assert_eq!(pools[0].counter_of("bad.example"), Some(1)); // без изменений
+        assert!(!track2.failure_detect_finalized);
+        assert!(v2.auto_hostlist.is_none());
+    }
+
+    #[test]
+    fn tcp_play_reverse_auto_hostlist_window_exceeded_resets() {
+        let dp = DesyncProfile::default();
+        let mut track = Track::fresh();
+        track.hostname_ah_check = true;
+        track.hostname = Some("bad.example".to_owned());
+        track.dp_index = Some(0);
+        track.positions.server.seq0 = 1000;
+        // вне окна: 5000 > 4096.
+        track.positions.server.seq_last = 6000;
+        let pkt = v4_tcp_pkt2(443, 1111, C_DST, C_SRC, TH_RST, &[]);
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(true, &dp, Some(&mut track), L7Payload::Unknown);
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        // предыстория: счётчик уже есть — сброс должен его удалить.
+        pools[0].note_fail("bad.example", now_t(), 60, 10);
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v.is_drop);
+        assert_eq!(pools[0].counter_of("bad.example"), None);
+        assert!(track.failure_detect_finalized);
+        assert!(v.auto_hostlist.is_none());
+    }
+
+    #[test]
+    fn tcp_play_reverse_auto_hostlist_server_mode_skips() {
+        let dp = DesyncProfile::default();
+        let mut track = Track::fresh();
+        track.hostname_ah_check = true;
+        track.hostname = Some("bad.example".to_owned());
+        track.dp_index = Some(0);
+        track.positions.server.seq0 = 1000;
+        track.positions.server.seq_last = 1001;
+        let pkt = v4_tcp_pkt2(443, 1111, C_DST, C_SRC, TH_RST, &[]);
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(true, &dp, Some(&mut track), L7Payload::Unknown);
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let params = PlayParams {
+            server: true,
+            ..Default::default()
+        };
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &params,
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v.is_drop);
+        assert_eq!(pools[0].counter_of("bad.example"), None);
+        assert!(!track.failure_detect_finalized);
+    }
+
+    #[test]
+    fn tcp_play_forward_full_tls_ch_extracts_host() {
+        let dp = DesyncProfile::default();
+        let mut track = fwd_track(1000);
+        let ch = tls_ch_with_sni(b"example.com");
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, &ch);
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v.is_drop);
+        assert_eq!(v.l7payload, L7Payload::TlsClientHello);
+        // FULL-запись → сессия НЕ стартует, хост извлечён из SNI.
+        assert_eq!(v.host, "example.com");
+        assert!(track.reasm_client.is_empty());
+        assert_eq!(track.delayed.count(), 0);
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn tcp_play_forward_partial_ch_starts_reasm_and_drops() {
+        let dp = DesyncProfile::default();
+        let mut track = fwd_track(1000);
+        let ch = tls_ch_with_sni(b"example.com");
+        // первый кусок: заголовки целы, тело урезано.
+        let chunk1 = &ch[..20];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, chunk1);
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let params = PlayParams {
+            desync_fwmark: 0x22,
+            ..Default::default()
+        };
+        let v = view(run_play(
+            ps,
+            0,
+            0x11,
+            &dis,
+            &dp,
+            &params,
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(v.is_drop); // parity :1695 — RAW DROP
+        // сессия запущена: ожидаемый размер = полная запись, принято 20.
+        assert!(!track.reasm_client.is_empty());
+        assert_eq!(track.reasm_client.size(), ch.len());
+        assert_eq!(track.reasm_client.size_present(), 20);
+        assert_eq!(track.reasm_client_payload, L7Payload::TlsClientHello);
+        // пакет в отложенной очереди — поля паритета :1680.
+        assert_eq!(track.delayed.count(), 1);
+        let rp = track.delayed.dequeue().unwrap();
+        assert_eq!(rp.dst, v4(C_DST));
+        assert_eq!(rp.fwmark_orig, 0x11);
+        assert_eq!(rp.fwmark, 0x11 | 0x22);
+        assert_eq!(rp.ifin.as_deref(), Some("eth0"));
+        assert_eq!(rp.ifout, None);
+        assert_eq!(rp.len_payload, 20);
+        assert_eq!(rp.packet, pkt);
+        assert_eq!(rp.tpos.as_ref().map(|t| t.ipproto), Some(L3PROTO_TCP));
+        assert_eq!(rp.tpos.as_ref().map(|t| t.client.seq_last), Some(1000));
+        assert!(!rp.server_side);
+        assert!(sink.sent.is_empty()); // не полная — replay нет
+    }
+
+    #[test]
+    fn tcp_play_forward_ch_reasm_completes_replays_and_fins() {
+        let dp = DesyncProfile::default();
+        let mut track = fwd_track(1000);
+        let ch = tls_ch_with_sni(b"example.com");
+        let chunk1 = &ch[..20];
+        let chunk2 = &ch[20..];
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        // вызов 1: partial → сессия + очередь + DROP.
+        let pkt1 = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, chunk1);
+        let dis1 = Dissect::parse(&pkt1, false);
+        let ps1 = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let v1 = view(run_play(
+            ps1,
+            0,
+            0,
+            &dis1,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(v1.is_drop);
+        // позиции продвинуты пайплайном (здесь — вручную): seq +20.
+        track.positions.client.seq_last = 1020;
+        track.positions.client.pos = 1020;
+        track.positions.client.uppos_prev = 1019;
+        // вызов 2: хвост → сессия полная → replay + fin + DROP.
+        let replay_log = std::cell::RefCell::new(Vec::<(usize, usize, usize)>::new());
+        let pkt2 = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, chunk2);
+        let dis2 = Dissect::parse(&pkt2, false);
+        let ps2 = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let v2 = view(run_play(
+            ps2,
+            0,
+            0,
+            &dis2,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            |i, c, o, _fm, _fi, _fo, _tp, _pk, _mb| {
+                replay_log.borrow_mut().push((i, c, o));
+                (VERDICT_PASS, 0)
+            },
+        ));
+        assert!(v2.is_drop);
+        // replay: оба пакета очереди, offset по seq (1000 → 1020).
+        assert_eq!(*replay_log.borrow(), vec![(0, 2, 0), (1, 2, 20)]);
+        // fin: сессия сброшена, очередь drained.
+        assert!(track.reasm_client.is_empty());
+        assert_eq!(track.reasm_client_payload, L7Payload::Unknown);
+        assert_eq!(track.delayed.count(), 0);
+        // play-колбэк вернул PASS для обоих → rawsend_rp через sink.
+        assert_eq!(sink.sent.len(), 2);
+    }
+
+    #[test]
+    fn tcp_play_forward_reasm_payload_disable_skips_reasm() {
+        let dp = DesyncProfile::default();
+        let mut track = fwd_track(1000);
+        // «врущая» длину записи: референс-гейт полноты вернёт false,
+        // но SNI в байтах присутствует.
+        let mut ch = tls_ch_with_sni(b"example.com");
+        let claimed = (ch.len() + 30) as u16;
+        ch[3..5].copy_from_slice(&claimed.to_be_bytes());
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, &ch);
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let params = PlayParams {
+            reasm_payload_disable: L7PMask(1u64 << L7Payload::TlsClientHello as u64),
+            ..Default::default()
+        };
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &params,
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v.is_drop);
+        assert_eq!(v.l7payload, L7Payload::TlsClientHello);
+        // гейт :1667 закрыт → ни сессии, ни очереди; хост извлечён.
+        assert!(track.reasm_client.is_empty());
+        assert_eq!(track.delayed.count(), 0);
+        assert_eq!(v.host, "example.com");
+    }
+
+    #[test]
+    fn tcp_play_forward_http_req_extracts_host() {
+        let dp = DesyncProfile::default();
+        let req = b"GET / HTTP/1.1\r\nHost: Example.COM\r\n\r\n";
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, req);
+        let dis = Dissect::parse(&pkt, false);
+        // трек отсутствует (untracked) — проба с ctrack=None.
+        let ps = mk_ps(false, &dp, None, L7Payload::Unknown);
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v.is_drop);
+        assert_eq!(v.l7payload, L7Payload::HttpReq);
+        assert_eq!(v.l7proto, L7Proto::Http);
+        // извлечение lowercased (parity protocol.c:356).
+        assert_eq!(v.host, "example.com");
+    }
+
+    #[test]
+    fn tcp_play_forward_queue_full_cancels_and_rediscovers() {
+        let dp = DesyncProfile::default();
+        let mut track = fwd_track(1000);
+        // очередь заполнена до лимита.
+        for _ in 0..RAW_PACKET_QUEUE_DELAYED_MAX {
+            track.delayed.push(RawPacket::new(
+                v4(C_DST),
+                0,
+                0,
+                None,
+                None,
+                b"filler",
+                5,
+                None,
+                false,
+            ));
+        }
+        let ch = tls_ch_with_sni(b"example.com");
+        let chunk1 = &ch[..20];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, chunk1);
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        // parity :1684-1688: reasm_cancel_rediscover.
+        assert!(!v.is_drop);
+        assert_eq!(v.l7payload, L7Payload::Unknown);
+        assert_eq!(v.rdata, chunk1); // выбор сброшен на пакетный пейлоад
+        // отмена: сессия очищена, тип сброшен, очередь слита через sink.
+        assert!(track.reasm_client.is_empty());
+        assert_eq!(track.reasm_client_payload, L7Payload::Unknown);
+        assert_eq!(sink.sent.len(), RAW_PACKET_QUEUE_DELAYED_MAX);
+    }
+
+    #[test]
+    fn tcp_play_forward_server_window_gate_skips_start() {
+        let dp = DesyncProfile::default();
+        let mut track = fwd_track(1000);
+        // окно сервера меньше ожидаемого размера reasm.
+        track.positions.server.pcounter = 1;
+        track.positions.server.winsize_calc = 10;
+        let ch = tls_ch_with_sni(b"example.com");
+        let chunk1 = &ch[..20];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, chunk1);
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        // parity :1675: goto rediscover — l7payload остаётся CH,
+        // хост НЕ извлечён, сессия пуста.
+        assert!(!v.is_drop);
+        assert_eq!(v.l7payload, L7Payload::TlsClientHello);
+        assert!(v.host.is_empty());
+        assert!(track.reasm_client.is_empty());
+        assert_eq!(track.reasm_client_payload, L7Payload::Unknown);
+        assert_eq!(track.delayed.count(), 0);
+    }
+
+    #[test]
+    fn tcp_play_forward_replay_mode_uses_reasm_buffer() {
+        let dp = DesyncProfile::default();
+        let mut track = fwd_track(1000);
+        // заполненная CH-сессия в треке replay.
+        let ch = tls_ch_with_sni(b"replay.example");
+        let mut reasm = Reassemble::new(ch.len(), 1000);
+        assert!(reasm.feed(1000, &ch));
+        track.reasm_client = reasm;
+        track.reasm_client_payload = L7Payload::TlsClientHello;
+        // произвольный middle-кусок (пробой НЕ проходит — сессия непуста).
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"middle");
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let v = view(run_play(
+            ps,
+            1, // replay_piece_count != 0 → replay-режим
+            0,
+            &dis,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v.is_drop);
+        assert_eq!(v.l7payload, L7Payload::TlsClientHello);
+        // хост из SNAPSHOT-буфера сессии (не из пакетного пейлоада).
+        assert_eq!(v.host, "replay.example");
+        assert_eq!(v.rdata, ch);
+        // ctrack-гейты пропущены: сессия не тронута, очереди нет.
+        assert_eq!(track.reasm_client.size_present(), ch.len());
+        assert_eq!(track.delayed.count(), 0);
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn tcp_play_syn_and_empty_payload_gates() {
+        let dp = DesyncProfile::default();
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        // SYN с CH-пейлоадом — ветки пропускаются.
+        let mut track = fwd_track(1000);
+        let ch = tls_ch_with_sni(b"example.com");
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_SYN, &ch);
+        let dis = Dissect::parse(&pkt, false);
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Empty);
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v.is_drop);
+        assert_eq!(v.l7payload, L7Payload::Empty);
+        assert!(v.host.is_empty());
+        // пустой пейлоад (ACK) — тоже пропуск.
+        let pkt2 = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, &[]);
+        let dis2 = Dissect::parse(&pkt2, false);
+        let ps2 = mk_ps(false, &dp, None, L7Payload::Empty);
+        let v2 = view(run_play(
+            ps2,
+            0,
+            0,
+            &dis2,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v2.is_drop);
+        assert_eq!(v2.l7payload, L7Payload::Empty);
+    }
+
+    #[test]
+    fn tcp_play_forward_mtproto_first_data_packet_gate() {
+        let dp = DesyncProfile::default();
+        let fixture = mtproto_fixture();
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        // дельта == 1 → MTProto-проба выполняется.
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, &fixture);
+        let dis = Dissect::parse(&pkt, false);
+        let mut track = Track::fresh();
+        track.dp_index = Some(0); // инвариант пролога
+        let tpos = Positions {
+            ipproto: L3PROTO_TCP,
+            client: Position {
+                seq0: 1000,
+                seq_last: 1001,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        ps.tpos = Some(tpos);
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v.is_drop);
+        assert_eq!(v.l7payload, L7Payload::MtprotoInitial);
+        assert_eq!(v.l7proto, L7Proto::Mtproto);
+        // дельта == 2 → проба НЕ выполняется (статический гейт :1649).
+        let tpos2 = Positions {
+            ipproto: L3PROTO_TCP,
+            client: Position {
+                seq0: 1000,
+                seq_last: 1002,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut track2 = Track::fresh();
+        track2.dp_index = Some(0); // инвариант пролога
+        let mut ps2 = mk_ps(false, &dp, Some(&mut track2), L7Payload::Unknown);
+        ps2.tpos = Some(tpos2);
+        let mut sink2 = MockSink::default();
+        let v2 = view(run_play(
+            ps2,
+            0,
+            0,
+            &dis,
+            &dp,
+            &PlayParams::default(),
+            &mut pools,
+            &mut purge,
+            &mut sink2,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v2.is_drop);
+        assert_eq!(v2.l7payload, L7Payload::Unknown);
+    }
+
+    #[test]
+    fn host_fail_pool_purge_rate_limited_parity() {
+        let mut pool = HostFailPool::new();
+        let mut last = [0u64];
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(900);
+        // expire = 960 < now (1000) → просроченная запись.
+        pool.note_fail("x.com", old, 60, 10);
+        host_fail_pool_purge_rate_limited(&mut pool, &mut last[0], 100, now_t());
+        assert!(pool.is_empty());
+        assert_eq!(last[0], 100);
+        // тот же boot-секунд → БЕЗ purge.
+        pool.note_fail("y.com", old, 60, 10);
+        host_fail_pool_purge_rate_limited(&mut pool, &mut last[0], 100, now_t());
+        assert_eq!(pool.len(), 1);
+        assert_eq!(last[0], 100);
+        // следующая boot-секунда → purge.
+        host_fail_pool_purge_rate_limited(&mut pool, &mut last[0], 101, now_t());
+        assert!(pool.is_empty());
+        assert_eq!(last[0], 101);
+    }
+
+    #[test]
+    fn tcp_play_purge_binding_real_mode() {
+        // parity :1377 (отсрочка 4b-ii-b): real-режим + трек с
+        // dp_index → rate-limited purge привязан к boot-часам.
+        let dp = DesyncProfile::default();
+        let mut track = Track::fresh();
+        track.dp_index = Some(0);
+        // пустой пейлоад — ветки пропускаются, виден только purge.
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, &[]);
+        let dis = Dissect::parse(&pkt, false);
+        let mut sink = MockSink::default();
+        let mut pools = [HostFailPool::new()];
+        let mut purge = [0u64];
+        let mut mod_buf = [0u8; 64];
+        let params = PlayParams {
+            now_boot: 100,
+            ..Default::default()
+        };
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(900);
+        pools[0].note_fail("x.com", old, 60, 10);
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Empty);
+        let v = view(run_play(
+            ps,
+            0,
+            0,
+            &dis,
+            &dp,
+            &params,
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v.is_drop);
+        assert!(pools[0].is_empty()); // purge выполнен
+        assert_eq!(purge[0], 100);
+        // повторная запись + тот же boot-секунд → БЕЗ purge.
+        pools[0].note_fail("y.com", old, 60, 10);
+        let ps2 = mk_ps(false, &dp, Some(&mut track), L7Payload::Empty);
+        let v2 = view(run_play(
+            ps2,
+            0,
+            0,
+            &dis,
+            &dp,
+            &params,
+            &mut pools,
+            &mut purge,
+            &mut sink,
+            &mut mod_buf,
+            PASS_CB,
+        ));
+        assert!(!v2.is_drop);
+        assert_eq!(pools[0].len(), 1);
+        assert_eq!(purge[0], 100);
     }
 }
