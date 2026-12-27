@@ -8,6 +8,8 @@
 //! | zapret-lib.lua | e5a0e83ca363f8df8ff8e7460fa1dc5e3b4a930932be1048593a9465fffbd944 | 96738 | bol-van/zapret2@b2be05b == Flowseal@25e5ea9 |
 //! | zapret-antidpi.lua | 89f7185d50f9313fd0678ee71edfee96b1d5a88925226067824ee0396f2d9bee | 55907 | both upstreams |
 //! | zapret-auto.lua | 9c38c9544ceb8d0914bbf4ef2d47ffee693c45f6d44017a2e533a972143425d6 | 23093 | bol-van/zapret2@b2be05b (absent in Flowseal@25e5ea9) |
+//! | blobs.lua | 86365d0896c20c97e04bcef9e229b84162a5aa0206116b534d57ff2d6c952a0f | 3368 | Flowseal@25e5ea9 ONLY (404 in zapret2@b2be05b) |
+//! | wssize-retry.lua | e7741078ea28d4100c0ccf1c2e308a740ceb2c35494001a810179f8a27926200 | 3132 | Flowseal@25e5ea9 (strategy companion script) |
 //!
 //! Per-artifact review (DEPENDENCY-POLICY rule 7): MIT on both
 //! upstreams, hashes pinned, surface scanned — compatibility test
@@ -22,11 +24,16 @@
 //!   (the `gettid` counter shim, lib.rs divergence 21); everything
 //!   else in the file is function definitions, so loading must
 //!   SUCCEED;
-//! - the synthetic blob stand-in covers `blobs.lua` (upstream file
-//!   is 404 in both revisions — distribution content, seed for
-//!   stage 12);
-//! - the desync-call binding matches real function names defined by
-//!   the scripts;
+//! - the desync-call binding covers ALL `--lua-desync` names used by
+//!   the pinned Flowseal strategies (fixture (б)): `fake`,
+//!   `multisplit`, `multidisorder`, `wssize_fixer` (zapret-antidpi)
+//!   and `wssize_first_retry` (wssize-retry);
+//! - `blobs.lua` is the real distribution blob LOADER: its top level
+//!   `io.open`s one external `.bin` file per blob name and errors
+//!   when any is missing — it is exercised against synthetic `.bin`
+//!   content in a dedicated test (negative + positive); the
+//!   `--blob`-parameter mechanism itself is covered by the synthetic
+//!   stand-in in the load test and by the `blobs` unit suite;
 //! - sandbox escape surface (removed globals, pruned `os`/`io`,
 //!   path confinement) is verified separately.
 
@@ -93,14 +100,19 @@ fn eval_bool(rt: &LuaRuntime, src: &str) -> bool {
         .unwrap_or_else(|e| panic!("eval {src:?}: {}", err_text(&e)))
 }
 
-/// All three reference scripts load into the sandbox and the real
+/// All reference scripts load into the sandbox and the real
 /// functions they define are bound for the desync-call check.
+/// Covers fixture (б): EVERY `--lua-desync` name used by the pinned
+/// Flowseal strategies (tests/flowseal_fixtures.rs) must exist after
+/// the script set loads.
 #[test]
 fn reference_scripts_load_and_bind() {
     let rt = runtime();
     let mut blobs = BlobCollection::with_defaults();
-    // synthetic blobs.lua stand-in (upstream 404 — distribution
-    // content; the name space is ours, not the upstream's)
+    // synthetic stand-in for the `--blob` PARAMETER mechanism (the
+    // real distribution loader blobs.lua is exercised in
+    // `blobs_lua_distribution_loader` below; the name space here is
+    // ours, not the upstream's)
     blobs
         .add_const("fixture_blob", vec![0xAA, 0xBB, 0xCC, 0xDD])
         .expect("add_const");
@@ -109,14 +121,21 @@ fn reference_scripts_load_and_bind() {
         file_source("zapret-lib.lua"),
         file_source("zapret-antidpi.lua"),
         file_source("zapret-auto.lua"),
+        file_source("wssize-retry.lua"),
     ];
     // functions defined by the scripts (scan of the pinned files)
-    let calls = [
+    let mut calls = vec![
         desync_call("luaexec"),          // zapret-lib.lua
         desync_call("orchestrate"),      // zapret-lib.lua
         desync_call("seq_ge"),           // zapret-lib.lua
         desync_call("standard_hostkey"), // zapret-auto.lua
     ];
+    // fixture (б): the Flowseal strategy desync names
+    calls.push(desync_call("fake")); // zapret-antidpi.lua
+    calls.push(desync_call("multisplit")); // zapret-antidpi.lua
+    calls.push(desync_call("multidisorder")); // zapret-antidpi.lua
+    calls.push(desync_call("wssize_fixer")); // zapret-antidpi.lua
+    calls.push(desync_call("wssize_first_retry")); // wssize-retry.lua
     rt.init(&blobs, &sources, &calls)
         .expect("reference scripts must load");
 
@@ -133,7 +152,17 @@ fn reference_scripts_load_and_bind() {
         "return fixture_blob == string.char(170, 187, 204, 221)"
     ));
     // real functions are bound
-    for name in ["luaexec", "orchestrate", "seq_ge", "standard_hostkey"] {
+    for name in [
+        "luaexec",
+        "orchestrate",
+        "seq_ge",
+        "standard_hostkey",
+        "fake",
+        "multisplit",
+        "multidisorder",
+        "wssize_fixer",
+        "wssize_first_retry",
+    ] {
         assert!(
             eval_bool(&rt, &format!("return type({name}) == 'function'")),
             "{name} must be a function"
@@ -253,6 +282,94 @@ fn gzip_reference_script_loads() {
         &rt,
         "return type(standard_hostkey) == 'function'"
     ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The real distribution blob loader (`blobs.lua`, Flowseal@25e5ea9
+/// ONLY — 404 in zapret2@b2be05b): its top level `io.open`s one
+/// external `.bin` per blob name and aggregates failures into its
+/// own `error(...)`. The fixture proves the guarded `io.open`
+/// interop with real distribution code: a missing file INSIDE the
+/// writable dir returns nil+err (the script collects and reports
+/// it — divergence 16 raises only for confinement violations), and
+/// with synthetic content present every blob global is set.
+///
+/// Assumes `EXEDIR` is unset (a distribution variable set by the
+/// Flowseal BAT layer, not a system one; the script appends it to
+/// its folder search list).
+#[test]
+fn blobs_lua_distribution_loader() {
+    // file names copied byte-exact from the fixture's `blobs` table;
+    // the CONTENT is synthetic (distribution .bin bytes are
+    // per-distribution resources — stage 12 seed, NOT upstream
+    // artifacts of this repo)
+    let bins = [
+        "ACTIVE_DISCORD_UDP.bin",
+        "ACTIVE_GAME_UDP.bin",
+        "quic_initial_4pda_to.bin",
+        "quic_initial_5ka_ru.bin",
+        "quic_initial_lemana_pro.bin",
+        "quic_initial_rutube_ru.bin",
+        "quic_initial_steam_chat_com.bin",
+        "quic_initial_steamcommunity_com.bin",
+        "quic_initial_steamstatic_com.bin",
+        "quic_initial_tencent_com.bin",
+        "quic_initial_www_google_com.bin",
+        "quic_initial_www_google_com_2.bin",
+        "quic_initial_www_google_com_3.bin",
+        "stun.bin",
+        "stun2.bin",
+        "tls_clienthello_4pda_to.bin",
+        "tls_clienthello_5ka_ru.bin",
+        "tls_clienthello_awswaf_com.bin",
+        "tls_clienthello_max_ru.bin",
+        "tls_clienthello_sochi_park.bin",
+        "tls_clienthello_steam_chat_com.bin",
+        "tls_clienthello_steamstatic_com.bin",
+        "tls_clienthello_teamspeak_com.bin",
+        "tls_clienthello_www_google_com.bin",
+        "tls_clienthello_www_google_com_2.bin",
+        "tls_clienthello_www_google_com_3.bin",
+        "tls_clienthello_www_sferum_ru.bin",
+    ];
+    let dir = std::env::temp_dir().join("aeris-lua-fixture-blobs");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // negative: empty writable dir -> every load fails -> the
+    // script's own aggregated error (nil+err interop, no raise)
+    let rt = LuaRuntime::new(LuaRuntimeConfig {
+        writable_dir: Some(dir.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let err = rt
+        .init(&BlobCollection::new(), &[file_source("blobs.lua")], &[])
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("blobs.lua: 27 of 27 blobs failed"),
+        "negative path must surface the script error: {err}"
+    );
+
+    // positive: synthetic content for every blob file
+    for name in bins {
+        std::fs::write(dir.join(name), format!("synthetic {name}")).unwrap();
+    }
+    let rt2 = LuaRuntime::new(LuaRuntimeConfig {
+        writable_dir: Some(dir.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    rt2.init(&BlobCollection::new(), &[file_source("blobs.lua")], &[])
+        .expect("blobs.lua must load with content present");
+    for name in ["tls_google", "quic_google", "ACTIVE_DISCORD", "stun"] {
+        assert!(
+            eval_bool(
+                &rt2,
+                &format!("return type({name}) == 'string' and #{name} > 0")
+            ),
+            "{name} must be a non-empty string global"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
