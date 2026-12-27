@@ -31,7 +31,8 @@
 use crate::congestion::rate::{DeliveryRate, RateSample};
 use crate::congestion::{
     AckInfo, CongestionConfig, CongestionControl, CycleRandom, EcnInfo, LossInfo, MAX_WINDOW,
-    SendInfo, TimeoutInfo, congestion_window_limited, grow_congestion_window, send_quantum,
+    SendInfo, TimeoutInfo, TlpRecoveredInfo, congestion_window_limited, grow_congestion_window,
+    send_quantum,
 };
 
 /// Fixed-point denominator of the Linux BBRv3 defaults.
@@ -1288,6 +1289,28 @@ impl CongestionControl for Bbr3 {
         self.window
     }
 
+    /// Linux `CA_EVENT_TLP_RECOVERY` (mipstack `bbr3 onTailLossProbeRecovered`
+    /// parity, C.7e e-1a): the acknowledged tail probe proves the original
+    /// tail was lost. The delivery state is already synced - the resolving
+    /// ACK rode `on_ack` before the probe cleared - so what remains is the
+    /// loss-round evidence and the excessive-loss test on the probe bytes.
+    fn on_tail_loss_probe_recovered(&mut self, info: &TlpRecoveredInfo) -> u32 {
+        self.last_event_ns = info.now_ns;
+        // Loss-round evidence for the v3 loss-exit rule (mipstack
+        // `noteLossRound`).
+        self.note_loss_round();
+        if !self.probe_samples || info.probe_bytes == 0 {
+            return self.window;
+        }
+        // Excessive-loss test on the probe volume (mipstack
+        // `inflightTooHigh(event.PacketBytes, latestInflight + bytes)`).
+        let inflight = self.latest_inflight.saturating_add(info.probe_bytes);
+        if self.inflight_too_high(info.probe_bytes, inflight) {
+            self.handle_inflight_too_high(inflight, info.app_limited, self.window);
+        }
+        self.window
+    }
+
     fn save_recovery(&mut self) {
         self.checkpoint_bounds();
         self.save_window(self.window);
@@ -1421,6 +1444,66 @@ mod tests {
             bytes: MSS,
             flight_bytes: flight,
         }
+    }
+
+    // ── Tail-loss-probe recovery (C.7e e-1a) ──────────────────────
+
+    #[test]
+    fn tlp_recovery_feeds_the_loss_round_and_the_inflight_test() {
+        // mipstack `bbr3 onTailLossProbeRecovered` parity: the
+        // acknowledged tail probe is loss-round evidence; with probe
+        // samples on, the probe volume runs the excessive-loss test
+        // against the latest inflight.
+        let mut b = bbr3();
+        let window = b.window;
+        b.probe_samples = true;
+        b.latest_inflight = 100;
+        let out = b.on_tail_loss_probe_recovered(&TlpRecoveredInfo {
+            now_ns: 1_000_000,
+            probe_bytes: 1000,
+            flight_bytes: 100,
+            app_limited: false,
+        });
+        // 1000 lost of 1100 inflight: far above the 5/256 threshold -
+        // the bounds lower, the window itself stays (recovery evidence
+        // is not a window event).
+        assert_eq!(out, window);
+        assert!(b.previous_probe_too_high);
+        assert!(!b.probe_samples);
+    }
+
+    #[test]
+    fn tlp_recovery_without_probe_samples_only_notes_the_round() {
+        // Fresh controller (probe_samples false): the inflight test is
+        // skipped, the window stands (mipstack 8863-8865 guard).
+        let mut b = bbr3();
+        let window = b.window;
+        let out = b.on_tail_loss_probe_recovered(&TlpRecoveredInfo {
+            now_ns: 1_000_000,
+            probe_bytes: 1000,
+            flight_bytes: 100,
+            app_limited: false,
+        });
+        assert_eq!(out, window);
+        assert!(!b.previous_probe_too_high);
+    }
+
+    #[test]
+    fn tlp_recovery_with_zero_bytes_is_inert() {
+        // A zero-volume probe carries nothing to test (mipstack guard
+        // `event.PacketBytes <= 0`).
+        let mut b = bbr3();
+        let window = b.window;
+        b.probe_samples = true;
+        b.latest_inflight = 10;
+        let out = b.on_tail_loss_probe_recovered(&TlpRecoveredInfo {
+            now_ns: 1_000_000,
+            probe_bytes: 0,
+            flight_bytes: 10,
+            app_limited: false,
+        });
+        assert_eq!(out, window);
+        assert!(!b.previous_probe_too_high);
     }
 
     // Full-flight ACK (congestion-limited), optional RTT sample.

@@ -92,7 +92,7 @@
 
 use crate::congestion::{
     self, AckInfo, CongestionAlgorithm, CongestionConfig, CongestionControl, LossInfo, SendInfo,
-    TimeoutInfo,
+    TimeoutInfo, TlpRecoveredInfo,
 };
 use crate::rto::{RttEstimator, TCP_TICK_NS};
 use crate::sack::SackScoreboard;
@@ -390,6 +390,13 @@ pub struct TxControl {
     tlp_active: bool,
     /// The sequence end the armed probe targets.
     tlp_end: Value,
+    /// The armed probe went out (a retransmission of the tail segment):
+    /// only a FIRED probe proves loss when it resolves (mipstack
+    /// `tailProbeRetransmit`, C.7e e-1a).
+    tlp_fired: bool,
+    /// Size of the fired probe segment in bytes (the loss evidence the
+    /// controller consumes on resolution).
+    tlp_probe_bytes: u32,
     /// Bytes re-sent since the last cumulative ACK advance (interval
     /// delivery attribution; see the type docs).
     retrans_since_ack: u32,
@@ -445,6 +452,8 @@ impl TxControl {
             head_at_ns: None,
             tlp_active: false,
             tlp_end: Value::from_raw(0),
+            tlp_fired: false,
+            tlp_probe_bytes: 0,
             retrans_since_ack: 0,
         }
     }
@@ -565,6 +574,33 @@ impl TxControl {
         self.tlp_active
     }
 
+    /// True while the armed probe has gone out but not resolved (C.7e
+    /// e-1a): only a fired probe carries loss evidence.
+    #[must_use]
+    pub fn tlp_fired(&self) -> bool {
+        self.tlp_fired
+    }
+
+    /// Notes that the armed tail-loss probe went out at the current send
+    /// edge (C.7e e-1a; mipstack emission 8838-8841): the probe target
+    /// becomes the CURRENT `snd.nxt` (the tail may have moved since the
+    /// plan armed), and the probe volume becomes the loss evidence the
+    /// controller consumes when the probe resolves.
+    pub fn note_tail_probe_fired(&mut self, snd_nxt: Value, probe_bytes: u32) {
+        self.tlp_end = snd_nxt;
+        self.tlp_fired = true;
+        self.tlp_probe_bytes = probe_bytes;
+    }
+
+    /// Test-only controller injection (C.7e e-1a): lets the unit tests
+    /// swap in a spy controller and observe the hooks [`TxControl`]
+    /// calls. The item exists only in this crate's test builds - it is
+    /// not part of the public API.
+    #[cfg(test)]
+    fn set_controller_for_test(&mut self, controller: Box<dyn CongestionControl + Send>) {
+        self.controller = controller;
+    }
+
     /// Starts the very first measurement anchor at connection birth
     /// (reference `newTCPConn` line 224 arms `timedAt` at construction;
     /// the first sample then spans from there).
@@ -622,6 +658,8 @@ impl TxControl {
         self.head_at_ns = Some(now_ns);
         self.timed_at_ns = None;
         self.tlp_active = false;
+        self.tlp_fired = false;
+        self.tlp_probe_bytes = 0;
     }
 
     /// Bytes still outstanding on the wire (reference `flight` parity
@@ -740,6 +778,23 @@ impl TxControl {
             if self.tlp_active && !input.ack.less_than(self.tlp_end) {
                 self.tlp_active = false;
                 out.tlp_cleared = true;
+                // Linux `CA_EVENT_TLP_RECOVERY` (mipstack resolution
+                // 7880-8062): a FIRED probe acknowledged past its target
+                // proves the original tail was lost and the
+                // retransmission repaired it - feed the evidence to the
+                // controller. An armed-but-never-fired probe resolved by
+                // an ACK carries no loss evidence.
+                if self.tlp_fired {
+                    self.controller
+                        .on_tail_loss_probe_recovered(&TlpRecoveredInfo {
+                            now_ns: input.now_ns,
+                            probe_bytes: self.tlp_probe_bytes,
+                            flight_bytes: self.flight(input.ack, input.snd_nxt),
+                            app_limited: input.app_limited,
+                        });
+                }
+                self.tlp_fired = false;
+                self.tlp_probe_bytes = 0;
             }
         } else if !sent.is_zero()
             && input.peer_window == self.snd_wnd
@@ -903,6 +958,8 @@ impl TxControl {
         self.timed_at_ns = None;
         self.head_at_ns = None;
         self.tlp_active = false;
+        self.tlp_fired = false;
+        self.tlp_probe_bytes = 0;
     }
 
     /// The resend loop (reference 722-744): re-send the holes from the
@@ -2172,6 +2229,205 @@ mod tests {
         tx.on_ack(&inp);
         // The fast retransmit ran: congestion cleared the probe.
         assert!(!tx.tlp_active());
+    }
+
+    // ── Tail-loss-probe recovery evidence (C.7e e-1a) ─────────────
+
+    /// A controller spy: delegates everything to [`crate::congestion::Cubic`]
+    /// and records the tail-loss-probe recovery hooks with their full
+    /// payloads (the recorded log is shared through an `Arc` so the test
+    /// reads it while the control owns the spy).
+    struct TlpSpy {
+        inner: crate::congestion::Cubic,
+        recoveries: std::sync::Arc<std::sync::Mutex<Vec<TlpRecoveredInfo>>>,
+    }
+
+    impl TlpSpy {
+        fn new(
+            mss: u32,
+            recoveries: std::sync::Arc<std::sync::Mutex<Vec<TlpRecoveredInfo>>>,
+        ) -> Self {
+            Self {
+                inner: crate::congestion::Cubic::new(
+                    &CongestionConfig::new(mss).expect("test mss is in the config domain"),
+                ),
+                recoveries,
+            }
+        }
+    }
+
+    impl CongestionControl for TlpSpy {
+        fn on_send(&mut self, info: &SendInfo) {
+            self.inner.on_send(info);
+        }
+        fn on_ack(&mut self, info: &AckInfo) -> u32 {
+            self.inner.on_ack(info)
+        }
+        fn on_loss(&mut self, info: &LossInfo) -> u32 {
+            self.inner.on_loss(info)
+        }
+        fn on_ecn(&mut self, info: &crate::congestion::EcnInfo) -> u32 {
+            self.inner.on_ecn(info)
+        }
+        fn on_timeout(&mut self, info: &TimeoutInfo) -> u32 {
+            self.inner.on_timeout(info)
+        }
+        fn on_tail_loss_probe_recovered(&mut self, info: &TlpRecoveredInfo) -> u32 {
+            self.recoveries
+                .lock()
+                .expect("spy log uncontended")
+                .push(*info);
+            self.inner.cwnd()
+        }
+        fn save_recovery(&mut self) {
+            self.inner.save_recovery();
+        }
+        fn restore_recovery(&mut self) {
+            self.inner.restore_recovery();
+        }
+        fn cwnd(&self) -> u32 {
+            self.inner.cwnd()
+        }
+        fn ssthresh(&self) -> u32 {
+            self.inner.ssthresh()
+        }
+        fn pacing_rate(&self) -> f64 {
+            self.inner.pacing_rate()
+        }
+        fn app_limited_hint(&self) -> bool {
+            self.inner.app_limited_hint()
+        }
+        fn name(&self) -> &'static str {
+            "tlp-spy"
+        }
+        fn state_name(&self) -> &'static str {
+            self.inner.state_name()
+        }
+    }
+
+    /// A [`TxControl`] wired to the spy, SACK-capable and synchronized.
+    fn spy_tx(recoveries: std::sync::Arc<std::sync::Mutex<Vec<TlpRecoveredInfo>>>) -> TxControl {
+        let mut tx = established(500, 65_536);
+        tx.set_peer_sacks(true);
+        tx.set_controller_for_test(Box::new(TlpSpy::new(500, recoveries)));
+        tx
+    }
+
+    #[test]
+    fn tlp_fired_probe_feeds_the_controller_on_resolution() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut tx = spy_tx(std::sync::Arc::clone(&log));
+        let r = rtt_sampled(100_000_000);
+        // Arm at t=1ms: the 200ms delay lands at 201ms, under the RTO.
+        assert!(
+            tx.plan_tail_loss_probe(&tlp_input(
+                1_000_000,
+                2_000_000_000,
+                Value::from_raw(5000),
+                2,
+                5000,
+                &r
+            ))
+            .is_some()
+        );
+        // The probe went out: target = the current edge, volume 1448.
+        tx.note_tail_probe_fired(Value::from_raw(5000), 1448);
+        assert!(tx.tlp_fired());
+        // An ack short of the target resolves nothing.
+        tx.on_ack(&ack_input(
+            100,
+            Value::from_raw(4000),
+            Value::from_raw(1000),
+            Value::from_raw(5000),
+            500,
+            &r,
+        ));
+        assert!(tx.tlp_active());
+        assert!(log.lock().expect("spy log").is_empty());
+        // The resolving ack: cleared, and EXACTLY one recovery event
+        // carrying the probe's volume and the resolving timestamp.
+        let out = tx.on_ack(&ack_input(
+            200,
+            Value::from_raw(5000),
+            Value::from_raw(4000),
+            Value::from_raw(5000),
+            500,
+            &r,
+        ));
+        assert!(out.tlp_cleared);
+        assert!(!tx.tlp_active());
+        assert!(!tx.tlp_fired());
+        let seen = log.lock().expect("spy log");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].now_ns, 200);
+        assert_eq!(seen[0].probe_bytes, 1448);
+        assert!(!seen[0].app_limited);
+    }
+
+    #[test]
+    fn tlp_unfired_probe_carries_no_loss_evidence() {
+        // An armed-but-never-fired probe resolved by an ack proves
+        // nothing: the controller hears no recovery event (mipstack:
+        // the evidence rides the RETRANSMITTED probe, tailProbeRetransmit).
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut tx = spy_tx(std::sync::Arc::clone(&log));
+        let r = rtt_sampled(100_000_000);
+        assert!(
+            tx.plan_tail_loss_probe(&tlp_input(
+                0,
+                2_000_000_000,
+                Value::from_raw(5000),
+                2,
+                5000,
+                &r
+            ))
+            .is_some()
+        );
+        assert!(!tx.tlp_fired());
+        let out = tx.on_ack(&ack_input(
+            300,
+            Value::from_raw(5000),
+            Value::from_raw(1000),
+            Value::from_raw(5000),
+            500,
+            &r,
+        ));
+        assert!(out.tlp_cleared);
+        assert!(log.lock().expect("spy log").is_empty());
+    }
+
+    #[test]
+    fn tlp_fired_state_dies_with_the_probe_on_every_clear_path() {
+        // Loss recovery (begin_recovery via fast retransmit) and the
+        // PMTUD shrink clear the fired state together with the armed
+        // flag: a later probe starts with a clean evidence slate.
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut tx = spy_tx(std::sync::Arc::clone(&log));
+        let r = RttEstimator::new();
+        let una = Value::from_raw(1000);
+        let nxt = Value::from_raw(5344);
+        // Fast-retransmit path: arm + fire, then a SACK block lands.
+        tx.tlp_active = true;
+        tx.note_tail_probe_fired(nxt, 1448);
+        let blocks = [SackBlock {
+            start: Value::from_raw(1500),
+            end: Value::from_raw(2000),
+        }];
+        let mut inp = ack_input(300, una, una, nxt, 1448, &r);
+        inp.sack_blocks = &blocks;
+        tx.on_ack(&inp);
+        assert!(!tx.tlp_active());
+        assert!(!tx.tlp_fired());
+        assert_eq!(tx.tlp_probe_bytes, 0);
+        // PMTUD shrink path: the flight-loss mark clears too.
+        tx.tlp_active = true;
+        tx.note_tail_probe_fired(nxt, 1448);
+        tx.mark_flight_lost(nxt, Value::from_raw(2000), 400);
+        assert!(!tx.tlp_active());
+        assert!(!tx.tlp_fired());
+        assert_eq!(tx.tlp_probe_bytes, 0);
+        // Neither path fed the controller an event.
+        assert!(log.lock().expect("spy log").is_empty());
     }
 
     // ── Resend cursor clamping ────────────────────────────────────

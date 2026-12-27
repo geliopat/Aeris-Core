@@ -225,6 +225,25 @@ pub struct TimeoutInfo {
     pub now_ns: u64,
 }
 
+/// Tail-loss-probe recovery notification (Linux `CA_EVENT_TLP_RECOVERY`,
+/// mipstack `onTailLossProbeRecovered`): a retransmitted tail probe was
+/// acknowledged, which PROVES the original tail segment was lost and the
+/// retransmission repaired it - loss evidence for the algorithm without a
+/// full loss event (C.7e e-1a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlpRecoveredInfo {
+    /// Monotonic timestamp of the resolving acknowledgement (ns).
+    pub now_ns: u64,
+    /// Size of the probe segment in bytes (the retransmitted tail).
+    pub probe_bytes: u32,
+    /// Bytes in the network at the resolving acknowledgement.
+    pub flight_bytes: u32,
+    /// The sender was application-limited during the acknowledgement
+    /// interval (the inflight-high test skews application-limited
+    /// flights, mipstack parity).
+    pub app_limited: bool,
+}
+
 /// One congestion-control algorithm instance bound to one TCP connection.
 ///
 /// See the [module documentation](self) for the ownership model and the
@@ -245,6 +264,16 @@ pub trait CongestionControl {
 
     /// RTO timeout notification; returns the updated congestion window.
     fn on_timeout(&mut self, info: &TimeoutInfo) -> u32;
+
+    /// The retransmitted tail-loss probe was acknowledged: the original
+    /// tail was lost and the retransmission repaired it (Linux
+    /// `CA_EVENT_TLP_RECOVERY`; mipstack `onTailLossProbeRecovered`).
+    /// Returns the updated congestion window. The default is a no-op:
+    /// algorithms without a loss-round / inflight-high model (CUBIC) keep
+    /// their window; BBRv3 consumes the evidence (C.7e e-1a).
+    fn on_tail_loss_probe_recovered(&mut self, _info: &TlpRecoveredInfo) -> u32 {
+        self.cwnd()
+    }
 
     /// Snapshot the algorithm-private state before a possibly spurious
     /// recovery episode (Eifel/F-RTO/DSACK undo; driven by C.4c).

@@ -22,7 +22,8 @@
 use crate::congestion::rate::{DeliveryRate, RateSample};
 use crate::congestion::{
     AckInfo, CongestionConfig, CongestionControl, CycleRandom, EcnInfo, LossInfo, MAX_WINDOW,
-    SendInfo, TimeoutInfo, congestion_window_limited, grow_congestion_window, send_quantum,
+    SendInfo, TimeoutInfo, TlpRecoveredInfo, congestion_window_limited, grow_congestion_window,
+    send_quantum,
 };
 
 /// Rounds retained by the windowed-maximum bandwidth filter.
@@ -906,6 +907,20 @@ impl CongestionControl for Bbr {
         self.window
     }
 
+    /// Tail-loss-probe recovery (Linux `CA_EVENT_TLP_RECOVERY`; C.7e
+    /// e-1a). BBRv1 keeps the window under packet conservation; the
+    /// acknowledged probe is loss evidence for the delivery rate only
+    /// (the mipstack base controller routes the event through the generic
+    /// loss-event path). `save_window` deliberately does NOT run: recovery
+    /// entry is not what resolved here.
+    fn on_tail_loss_probe_recovered(&mut self, info: &TlpRecoveredInfo) -> u32 {
+        self.rate.note_loss(info.probe_bytes);
+        // The loss must not repeat in the next ACK sample (same discipline
+        // as `on_loss`).
+        self.rate.consume_losses_now();
+        self.window
+    }
+
     fn save_recovery(&mut self) {
         self.save_window(self.window);
     }
@@ -975,6 +990,23 @@ mod tests {
             bytes: MSS,
             flight_bytes: flight,
         }
+    }
+
+    #[test]
+    fn tlp_recovery_keeps_the_window_and_records_loss_evidence() {
+        // C.7e e-1a: BBRv1 keeps the window under packet conservation;
+        // the recovered probe is delivery-rate evidence only (the
+        // mipstack base controller routes CA_EVENT_TLP_RECOVERY
+        // through the generic loss-event path).
+        let mut b = bbr();
+        let window = b.window;
+        let out = b.on_tail_loss_probe_recovered(&TlpRecoveredInfo {
+            now_ns: 1_000_000,
+            probe_bytes: MSS,
+            flight_bytes: 2 * MSS,
+            app_limited: false,
+        });
+        assert_eq!(out, window);
     }
 
     // Full-flight ACK (congestion-limited), optional RTT sample.

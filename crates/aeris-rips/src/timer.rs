@@ -255,12 +255,14 @@ impl RetransmitTimer {
         }
     }
 
-    /// The `sndUna != sndNxt` branch: wait, then retransmit with
-    /// doubling, backoff, and give-up rules (reference lines
-    /// 983-1016).
-    fn tick_in_flight(&mut self, established: bool) -> TickOutcome {
-        self.stalled += 1;
-        let mut due = self.stalled >= self.retransmit_ticks;
+    /// The effective grid-tick threshold at which the in-flight
+    /// retransmission fires: the doubling threshold, or the
+    /// open-connection backoff threshold when it is the smaller (the
+    /// reference ORs the two `>=` tests, which is a `min` of
+    /// thresholds). Pure - [`RetransmitTimer::ticks_until_retransmit`]
+    /// and `tick_in_flight` share this single computation.
+    fn retransmit_threshold(&self, established: bool) -> u32 {
+        let mut threshold = self.retransmit_ticks;
         if established && self.retransmits > 0 {
             // Open-connection backoff: at most every 2 s (or as often
             // as an answer takes), doubling every minute since the
@@ -272,9 +274,30 @@ impl RetransmitTimer {
                 .max(self.rtt.answer_ticks())
                 .checked_shl(minutes)
                 .unwrap_or(u32::MAX);
-            due = due || self.stalled >= backoff;
+            threshold = threshold.min(backoff);
         }
-        if !due {
+        threshold
+    }
+
+    /// Grid ticks until the in-flight retransmission fires in this
+    /// connection state (`0` = it fires on the next grid tick). A
+    /// side-effect-free mirror of the due computation in
+    /// `tick_in_flight`: the engine's tail-loss-probe evaluation
+    /// (C.7e e-1a) needs the RTO deadline to keep the mipstack
+    /// precedence - a probe fires only when its deadline STRICTLY beats
+    /// the RTO deadline (`selectRetransmission` 3060-3069).
+    #[must_use]
+    pub fn ticks_until_retransmit(&self, established: bool) -> u32 {
+        self.retransmit_threshold(established)
+            .saturating_sub(self.stalled + 1)
+    }
+
+    /// The `sndUna != sndNxt` branch: wait, then retransmit with
+    /// doubling, backoff, and give-up rules (reference lines
+    /// 983-1016).
+    fn tick_in_flight(&mut self, established: bool) -> TickOutcome {
+        self.stalled += 1;
+        if self.stalled < self.retransmit_threshold(established) {
             return TickOutcome::Nothing;
         }
         self.retransmits += 1;
@@ -345,6 +368,46 @@ mod tests {
         let d = RetransmitTimer::default();
         assert_eq!(d.retransmit_ticks(), TCP_RETRANSMIT_TICKS);
         assert!(!d.lingered());
+    }
+
+    #[test]
+    fn ticks_until_retransmit_mirrors_the_due_grid() {
+        // C.7e e-1a: the engine's probe evaluation reads the RTO
+        // deadline through this mirror; it must agree with the grid
+        // tick for tick (srtt 50ms -> rto 150ms -> answer 3 ticks).
+        let mut t = RetransmitTimer::new();
+        t.clocked(50_000_000);
+        let mut remaining = t.ticks_until_retransmit(true);
+        assert_eq!(remaining, 2); // threshold 3, the next tick makes stalled 1
+        loop {
+            match t.on_tick(WaitState::InFlight, true) {
+                TickOutcome::Nothing => {
+                    assert!(remaining > 0);
+                    remaining -= 1;
+                    assert_eq!(remaining, t.ticks_until_retransmit(true));
+                }
+                TickOutcome::RetransmitData => {
+                    assert_eq!(remaining, 0);
+                    break;
+                }
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+        // After the fire: the doubled interval (6), stall reset.
+        assert_eq!(t.ticks_until_retransmit(true), 5);
+    }
+
+    #[test]
+    fn ticks_until_retransmit_applies_the_open_backoff() {
+        // The mirror shares the threshold computation with the grid:
+        // once the doubling interval passes the 2 s open floor, the
+        // backoff governs - established only.
+        let mut t = RetransmitTimer::new();
+        t.retransmit_ticks = 100;
+        t.retransmits = 1;
+        t.stalled = 0;
+        assert_eq!(t.ticks_until_retransmit(true), 19); // min(100, 20) - 1
+        assert_eq!(t.ticks_until_retransmit(false), 99); // no backoff pre-handshake
     }
 
     #[test]

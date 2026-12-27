@@ -92,11 +92,20 @@
 //!   moment both FINs are in (input 526-529), this engine keeps the
 //!   RFC 9293 TIME-WAIT (2 * MSL) and closes on its expiry.
 //! - The tail-loss probe ([`crate::xmit::TxControl::plan_tail_loss_probe`],
-//!   a mipstack feature the reference does not carry) is NOT armed by
-//!   the engine in this slice: its deadline rides the send scheduler's
-//!   device queue (C.7), which owns the last-send stamp the probe
-//!   compares against. The control exposes the plan; the engine joins
-//!   it at the device integration.
+//!   a mipstack feature the reference does not carry) is wired here
+//!   (C.7e e-1a): the engine stamps the last outstanding transmission
+//!   and evaluates the probe on the tick grid. The probe fires ONCE per
+//!   arm when `last send + tail_loss_probe_delay` passes and strictly
+//!   beats the RTO deadline (mipstack `selectRetransmission` precedence);
+//!   firing retransmits the tail segment, and the resolving ACK clears
+//!   the probe through the control's existing grammar (ACK >= probe end)
+//!   plus the controller's `on_tail_loss_probe_recovered` hook.
+//!   Documented divergences: the deadline RE-COMPUTES from the newest
+//!   send while armed (the probe base always tracks the last outstanding
+//!   segment, mipstack 3063), the outstanding-segment count for the
+//!   single-segment allowance is derived from bytes (`div_ceil` MSS),
+//!   and a FIN-only outstanding flight gets no probe (the mipstack tail
+//!   record carries `dataSize` zero there).
 //! - A close before the handshake completed aborts with a reset
 //!   instead of the reference's unconditional FIN (the dial-only
 //!   machine has no transition for the FIN of a connection that never
@@ -111,7 +120,7 @@ use crate::seqnum::{Size, Value};
 use crate::state::{self, ConnSnapshot, SegmentView, TCP_TIME_WAIT_NS, TcpState};
 use crate::tcp::{DEFAULT_MSS, Flags, MAX_SACK_BLOCKS, SackBlock, SynOptions};
 use crate::timer::{RetransmitTimer, TCP_LINGER_NS, TickOutcome, WaitState};
-use crate::xmit::{AckInput, SndQueue, TxControl};
+use crate::xmit::{AckInput, SndQueue, TlpInput, TxControl, tail_loss_probe_delay};
 
 /// Why a connection stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +348,11 @@ pub struct Engine {
     // --- activity clocks (keepalive input) ---
     last_ack_activity_ns: Option<u64>,
     last_data_ns: Option<u64>,
+    /// When the LAST outstanding segment went out (the tail-loss-probe
+    /// base, mipstack `transmittedAt` of the last outstanding record,
+    /// 3063). Stamped at every data transmission and retransmission;
+    /// cleared when the flight drains (SND.UNA catches SND.NXT).
+    last_sent_ns: Option<u64>,
     // --- deadlines ---
     delayed_ack_due_ns: Option<u64>,
     time_wait_due_ns: Option<u64>,
@@ -446,6 +460,7 @@ impl Engine {
             keepalive: KeepAlive::new(),
             last_ack_activity_ns: None,
             last_data_ns: None,
+            last_sent_ns: None,
             delayed_ack_due_ns: None,
             time_wait_due_ns: None,
             linger_due_ns: None,
@@ -602,6 +617,11 @@ impl Engine {
         if actions.apply_ack {
             self.snd_una = seg.ack;
             self.snd.release_acked(self.snd_una);
+            if self.snd_una == self.snd_nxt {
+                // The flight drained: no outstanding segment remains,
+                // so the tail-loss-probe base clears (C.7e e-1a).
+                self.last_sent_ns = None;
+            }
             self.timer.on_ack();
             if self.is_synchronized() {
                 self.keepalive.on_current_ack();
@@ -843,6 +863,9 @@ impl Engine {
             self.tx.on_data_sent(avail, flight_before, now_ns);
             self.emit(start, flags, &part, &[], None, now_ns);
             self.tx.note_sent(end, now_ns);
+            // TLP base (C.7e e-1a): this segment is the newest
+            // outstanding send - the probe deadline measures from it.
+            self.last_sent_ns = Some(now_ns);
             self.snd_nxt = end;
             self.blocked = false;
         }
@@ -875,6 +898,9 @@ impl Engine {
             // A retransmission is a plain ACK segment (reference 897);
             // it does NOT re-anchor the Karn clock.
             self.emit(seq, Flags::ACK, &part, &[], None, now_ns);
+            // The retransmission moves the TLP base too (mipstack 8786:
+            // a retransmit refreshes the record's transmittedAt).
+            self.last_sent_ns = Some(now_ns);
             seq = seq.add(Size::from_raw(part.len() as u32));
         }
         if send_fin
@@ -925,6 +951,15 @@ impl Engine {
             && let Some(wait) = self.wait_state()
         {
             let established = self.is_synchronized();
+            // Tail-loss-probe evaluation (RFC 8985; C.7e e-1a) runs
+            // BEFORE the RTO grid: a probe may fire only on a tick
+            // where the RTO is not yet due (the mipstack
+            // `selectRetransmission` precedence - the probe deadline
+            // must strictly beat the RTO deadline). The RTO clock
+            // keeps advancing regardless: a probe does not reset it.
+            if wait == WaitState::InFlight && established {
+                self.tlp_tick(now_ns);
+            }
             match self.timer.on_tick(wait, established) {
                 TickOutcome::Nothing => {}
                 TickOutcome::RetransmitData => {
@@ -970,6 +1005,131 @@ impl Engine {
         if self.cfg.keepalive.is_some() && self.is_synchronized() && !self.closed {
             self.check_keepalive(now_ns);
         }
+    }
+
+    // ==================== tail-loss probe (C.7e e-1a) ====================
+
+    /// One tail-loss-probe evaluation step on the tick grid (RFC 8985;
+    /// mipstack `selectRetransmission` 3060-3069 + emission 8838-8870 +
+    /// resolution 7880-8062, the resolution grammar delegated to
+    /// [`TxControl`]). Two phases: ARM (every condition and the
+    /// beats-the-RTO precedence live in
+    /// [`TxControl::plan_tail_loss_probe`]) and FIRE (once per arm, when
+    /// `last send + delay` has passed).
+    fn tlp_tick(&mut self, now_ns: u64) {
+        if !self.tx.tlp_active() {
+            self.arm_tail_loss_probe(now_ns);
+        }
+        if self.tx.tlp_active() && !self.tx.tlp_fired() {
+            self.fire_tail_loss_probe(now_ns);
+        }
+    }
+
+    /// The arm consideration: the control decides (peer SACK, nonzero
+    /// window, empty scoreboard, RTT sample, not recovering, not already
+    /// armed, deadline strictly before the RTO deadline); the engine
+    /// supplies the probe base and the outstanding accounting.
+    fn arm_tail_loss_probe(&mut self, now_ns: u64) {
+        // A probe base exists only while data is outstanding.
+        let Some(last_sent_ns) = self.last_sent_ns else {
+            return;
+        };
+        let Some((_data_end, outstanding)) = self.unacked_data() else {
+            // No unacknowledged data: a FIN-only flight gets no probe
+            // (documented divergence - the mipstack tail record carries
+            // zero `dataSize` there).
+            return;
+        };
+        // The RTO deadline on the tick grid: the tick at which the
+        // in-flight timer fires (the mirror is side-effect free).
+        let ticks_until_rto = self.timer.ticks_until_retransmit(true);
+        let rto_deadline_ns =
+            now_ns.saturating_add(u64::from(ticks_until_rto).saturating_mul(TCP_TICK_NS));
+        let rtt = self.timer.rtt();
+        let input = TlpInput {
+            last_sent_ns,
+            rto_deadline_ns,
+            snd_nxt: self.snd_nxt,
+            outstanding: self.outstanding_segments(outstanding),
+            peer_window: self.tx.snd_wnd(),
+            rtt,
+        };
+        // The plan arms the control's probe state when it wins; the
+        // fire phase recomputes the deadline from the newest base
+        // (documented divergence from a fixed armed timer).
+        let _plan = self.tx.plan_tail_loss_probe(&input);
+    }
+
+    /// The fire phase: retransmit the tail segment once, when the
+    /// deadline computed from the NEWEST base passed. The control notes
+    /// the emission (target = the current SND.NXT, volume = the probe
+    /// size), so the resolving ACK carries the loss evidence to the
+    /// controller (`on_tail_loss_probe_recovered`).
+    fn fire_tail_loss_probe(&mut self, now_ns: u64) {
+        // The base may have moved (a newer send or retransmission
+        // restamped it): the deadline follows the newest outstanding
+        // segment (the probe base is the last outstanding
+        // `transmittedAt`, mipstack 3063).
+        let Some(base_ns) = self.last_sent_ns else {
+            return;
+        };
+        let Some((data_end, outstanding)) = self.unacked_data() else {
+            return;
+        };
+        if self.tx.snd_wnd() == 0 {
+            // The peer window closed: the persist probe / RTO own the
+            // flight now, not the tail probe.
+            return;
+        }
+        let rtt = self.timer.rtt();
+        let single = self.outstanding_segments(outstanding) <= 1;
+        let delay = tail_loss_probe_delay(rtt.srtt_ns(), rtt.rto_ns(), single);
+        if now_ns < base_ns.saturating_add(delay) {
+            return;
+        }
+        // The tail segment: the last `room` unacknowledged DATA bytes
+        // ending at the unacked-data edge (a sent FIN rides past the
+        // queued end and is never part of the data probe - mipstack
+        // 8839: the probe retransmits the tail record's data).
+        let room = self.send_mss.min(outstanding);
+        let start = data_end.add(Size::from_raw(room.wrapping_neg()));
+        self.tx.note_tail_probe_fired(self.snd_nxt, room);
+        self.retransmit(start, data_end, now_ns);
+    }
+
+    /// The unacknowledged DATA span: its end (the earlier of the queued
+    /// end and SND.NXT - a sent FIN sits past the queued end) and its
+    /// byte count from SND.UNA. `None` when no data is outstanding.
+    fn unacked_data(&self) -> Option<(Value, u32)> {
+        let queued = self.snd.queued_bytes();
+        if queued == 0 {
+            return None;
+        }
+        let queued_end = self.snd.base().add(Size::from_raw(queued as u32));
+        let end = if queued_end.less_than(self.snd_nxt) {
+            queued_end
+        } else {
+            self.snd_nxt
+        };
+        // The signed-distance idiom (the `unsent_bytes` precedent):
+        // the wrapped raw word reads negative once SND.UNA passes the
+        // edge, and no such span is outstanding data.
+        let dist = self.snd_una.size(end).raw() as i32;
+        if dist <= 0 {
+            return None;
+        }
+        Some((end, dist as u32))
+    }
+
+    /// The approximate outstanding-segment count for the single-segment
+    /// allowance (mipstack counts outstanding RECORDS; the engine
+    /// derives the count from bytes - documented divergence, module
+    /// docs).
+    fn outstanding_segments(&self, bytes: u32) -> usize {
+        if bytes == 0 || self.send_mss == 0 {
+            return 0;
+        }
+        usize::try_from(bytes.div_ceil(self.send_mss)).unwrap_or(usize::MAX)
     }
 
     fn wait_state(&self) -> Option<WaitState> {
@@ -1857,6 +2017,178 @@ mod tests {
         assert_eq!(out[0].flags, Flags::ACK);
         assert_eq!(out[0].seq, v(ISS));
         assert!(out[0].payload.is_empty());
+    }
+
+    // ==================== tail-loss probe (C.7e e-1a) ====================
+
+    /// A connected engine with a known handshake RTT sample: dial at
+    /// t=0, the SYN-ACK arrives at `handshake_ns` (the dial side
+    /// establishes on its arrival, so no third ACK is scripted). The
+    /// sample seeds the estimator (first-sample rule: SRTT = R,
+    /// RTTVAR = R/2), which the probe delay derives from.
+    fn connected_with_rtt(mss: u32, sack: bool, handshake_ns: u64) -> Engine {
+        let mut eng = Engine::dial(config(mss, sack, None), 0);
+        eng.take_outbox();
+        let syn_ack = InSegment {
+            seq: v(PEER_SEQ),
+            ack: v(ISS + 1),
+            flags: Flags::SYN | Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[],
+            syn: Some(syn_opts(1460, sack)),
+        };
+        eng.ingest(&syn_ack, handshake_ns);
+        eng.take_outbox();
+        eng
+    }
+
+    #[test]
+    fn tlp_fires_on_its_deadline_and_retransmits_the_tail() {
+        // Handshake sample 100ms: SRTT 100ms, RTO 300ms (answer 5
+        // ticks). Two segments (1460 + 540) go out at t=1ms; the probe
+        // deadline is last send + 2*SRTT = 201ms - strictly under the
+        // RTO tick at 501ms, so the probe wins the grid.
+        let mut eng = connected_with_rtt(1460, true, 100_000_000);
+        let data: Vec<u8> = (0..2000u32).map(|i| i as u8).collect();
+        eng.write(&data, 1_000_000);
+        assert_eq!(eng.take_outbox().len(), 2, "the flight segments");
+        // A tick before the deadline: nothing goes out.
+        eng.tick(101_000_000);
+        assert!(eng.take_outbox().is_empty());
+        // The deadline tick: the tail probe retransmits the last MSS
+        // bytes of the flight ([ISS+541, ISS+2001)).
+        eng.tick(201_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1, "the tail probe");
+        assert_eq!(out[0].seq, v(ISS + 541));
+        assert_eq!(out[0].flags, Flags::ACK);
+        assert_eq!(out[0].payload, data[540..2000]);
+        // The resolving ack clears the probe; the base clears with the
+        // drained flight, so later ticks stay quiet.
+        eng.ingest(&peer_ack(ISS + 2001, 4096), 250_000_000);
+        assert!(eng.take_outbox().is_empty());
+        eng.tick(301_000_000);
+        assert!(eng.take_outbox().is_empty());
+    }
+
+    #[test]
+    fn tlp_never_fires_without_peer_sack() {
+        // The mipstack selection requires the peer's SACK capability
+        // (3060): without it the plan never wins, the grid runs
+        // untouched, and the RTO retransmits from the head instead.
+        let mut eng = connected_with_rtt(1460, false, 100_000_000);
+        let data: Vec<u8> = (0..2000u32).map(|i| i as u8).collect();
+        eng.write(&data, 1_000_000);
+        eng.take_outbox();
+        for t in [101u64, 201, 301, 401] {
+            eng.tick(t * 1_000_000);
+            assert!(eng.take_outbox().is_empty(), "no probe at {t}ms");
+        }
+        // The RTO grid fires at the fifth tick (answer 5): the HEAD
+        // retransmission goes out, not a tail probe.
+        eng.tick(501_000_000);
+        let out = eng.take_outbox();
+        assert!(!out.is_empty());
+        assert_eq!(out[0].seq, v(ISS + 1));
+        assert_eq!(out[0].payload, data[0..1460]);
+    }
+
+    #[test]
+    fn tlp_is_cancelled_by_loss_recovery() {
+        // Arm at the first tick, then a SACK block lands: the fast
+        // retransmit begins recovery, which clears the armed probe
+        // (mipstack loss-event parity). The deadline passing later
+        // must NOT fire a probe anymore.
+        let mut eng = connected_with_rtt(1460, true, 100_000_000);
+        let data: Vec<u8> = (0..2000u32).map(|i| i as u8).collect();
+        eng.write(&data, 1_000_000);
+        eng.take_outbox();
+        eng.tick(101_000_000); // arms the probe
+        assert!(eng.take_outbox().is_empty());
+        // The peer acks nothing new and SACKs the second segment:
+        // the first is lost.
+        let dup = InSegment {
+            seq: v(PEER_NXT),
+            ack: v(ISS + 1),
+            flags: Flags::ACK,
+            window: 4096,
+            payload: &[],
+            sack_blocks: &[SackBlock {
+                start: v(ISS + 1461),
+                end: v(ISS + 2001),
+            }],
+            syn: None,
+        };
+        eng.ingest(&dup, 150_000_000);
+        let out = eng.take_outbox();
+        // The fast retransmit went out for the head hole, not a probe.
+        assert!(!out.is_empty());
+        assert_eq!(out[0].seq, v(ISS + 1));
+        assert_eq!(out[0].payload, data[0..1460]);
+        // Past the (now cancelled) probe deadline: still no probe.
+        eng.tick(201_000_000);
+        eng.tick(301_000_000);
+        eng.tick(401_000_000);
+        assert!(eng.take_outbox().is_empty());
+    }
+
+    #[test]
+    fn tlp_deadline_follows_the_newest_send() {
+        // Documented divergence: the probe base is the LAST outstanding
+        // transmission, so a newer send moves the deadline. The flight
+        // sends at t=1ms; a third segment joins at t=150ms. With the
+        // stale base the probe would fire at 201ms; with the newest it
+        // waits until 350ms - the 201ms/301ms ticks stay quiet.
+        let mut eng = connected_with_rtt(1460, true, 100_000_000);
+        let data: Vec<u8> = (0..2000u32).map(|i| i as u8).collect();
+        eng.write(&data, 1_000_000);
+        eng.take_outbox();
+        eng.tick(101_000_000); // arms against the t=1ms base
+        let more: Vec<u8> = (2000..2500u32).map(|i| i as u8).collect();
+        eng.write(&more, 150_000_000);
+        assert_eq!(eng.take_outbox().len(), 1, "the appended segment");
+        // 201ms: the STALE deadline passed, the newest one has not.
+        eng.tick(201_000_000);
+        assert!(eng.take_outbox().is_empty());
+        eng.tick(301_000_000);
+        assert!(eng.take_outbox().is_empty());
+        // 401ms: 150ms + 200ms = 350ms passed - the probe fires on the
+        // newest tail ([ISS+1041, ISS+2501)).
+        eng.tick(401_000_000);
+        let out = eng.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].seq, v(ISS + 1041));
+        let mut expected = data[1040..2000].to_vec();
+        expected.extend_from_slice(&more);
+        assert_eq!(out[0].payload, expected);
+    }
+
+    #[test]
+    fn tlp_fires_once_per_arm_until_resolution() {
+        // mipstack selects a probe only while none is armed
+        // (!tailProbeActive): after the fire, newer sends do NOT
+        // trigger a second probe; the resolving ack ends the episode.
+        let mut eng = connected_with_rtt(1460, true, 100_000_000);
+        let data: Vec<u8> = (0..2000u32).map(|i| i as u8).collect();
+        eng.write(&data, 1_000_000);
+        eng.take_outbox();
+        eng.tick(201_000_000); // the probe fires (deadline 201ms)
+        assert_eq!(eng.take_outbox().len(), 1);
+        // A newer send at 210ms must not re-arm a probe.
+        let more: Vec<u8> = (2000..2100u32).map(|i| i as u8).collect();
+        eng.write(&more, 210_000_000);
+        assert_eq!(eng.take_outbox().len(), 1, "the appended segment only");
+        // Past every deadline the newer base could produce: quiet.
+        eng.tick(301_000_000);
+        eng.tick(401_000_000);
+        eng.tick(501_000_000);
+        assert!(eng.take_outbox().is_empty());
+        // The resolving ack (everything) ends the episode; the base
+        // clears with the drained flight.
+        eng.ingest(&peer_ack(ISS + 2101, 4096), 550_000_000);
+        eng.tick(601_000_000);
+        assert!(eng.take_outbox().is_empty());
     }
 
     // ==================== PMTUD (C.7d2) ====================
