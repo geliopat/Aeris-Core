@@ -98,6 +98,15 @@
 //!   are slice 10g (core-service singleton concern); `--wf-save`
 //!   output is slice 10e/10g runtime.
 //!
+//! ## Scope of 10e (packet pipeline)
+//!
+//! - [`dissect`]: packet dissection — parity `proto_dissect_l3l4` /
+//!   `proto_check_*` / `proto_skip_*` (`darkmagic.c`): zero-copy
+//!   borrowed view (offsets + scalars; the mutation layer is a
+//!   separate pipeline concern), IPv4/IPv6 lanes with declared-length
+//!   clamping, IPv6 extension-header walk, fragment state, payload
+//!   gating;
+//!
 //! ## Deliberate divergences (documented, D-36 discipline)
 //!
 //! 1. **Option surface = Windows (CYGWIN) build**: Linux/BSD-only
@@ -254,6 +263,7 @@ pub mod args;
 pub mod auto;
 pub mod blobs;
 pub mod capture;
+pub mod dissect;
 pub mod error;
 pub mod filters;
 pub mod hostlist;

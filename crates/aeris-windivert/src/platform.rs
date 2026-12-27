@@ -34,8 +34,10 @@
 //!
 //! # Deferred surface
 //!
-//! - The Helper API (`WinDivertHelper*`) lands in slice 10e (the packet
-//!   pipeline is its consumer);
+//! - The Helper API (`WinDivertHelper*`) stays UNBOUND by requirement:
+//!   the reference pipeline never calls it (10e FACT recon — see
+//!   lib.rs deferred-surface note); it binds only on a future
+//!   consumer demand;
 //! - the duplicate-filter mutex (`Global\winws2_arg_*` parity,
 //!   nfqws.c:3541-3553) is a core-service singleton concern — slice
 //!   10g; the reference additionally serializes concurrent

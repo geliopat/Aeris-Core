@@ -42,8 +42,12 @@
 //!
 //! - The Helper API (`WinDivertHelperParsePacket`, `CalcChecksums`,
 //!   `HashPacket`, filter compile/eval/format, address parse/format,
-//!   byte-order helpers) lands in slice 10e — the packet pipeline is
-//!   its consumer (plan_stage10_dpi, 10d PLAN).
+//!   byte-order helpers) stays UNBOUND by requirement: the reference
+//!   packet pipeline never calls `WinDivertHelper*` anywhere (10e
+//!   FACT recon, plan_stage10_dpi — dissection, checksums and
+//!   filters are all native), so the pipeline is not its consumer.
+//!   It binds only if a future consumer demands it (e.g. 10f
+//!   diagnostics).
 //! - Overlapped `RecvEx`/`SendEx` wrappers: the raw Ex entry points are
 //!   bound (function table), but the ergonomic overlapped I/O types
 //!   (event pairing, completion waiting) land with the 10e pipeline.
