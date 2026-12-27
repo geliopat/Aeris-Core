@@ -10,14 +10,16 @@
 //! bullet-proof — it's designed to satisfy dpi desync needs only».
 //!
 //! Scope of this unit (10e-единца 2): the pool, the state machine,
-//! positions, counters, purge/drop/double-search. Deliberately NOT
-//! modelled here (they belong to later 10e units / their own slices):
-//! hostname checks (`hostname*` check cache), process name (applist),
-//! the Lua registry refs (`lua_state`/`lua_instance_cutoff`),
-//! reassembly (`reasm_client*` — unit 3), the delayed raw-packet queue
-//! (unit 4) and the desync profile cache (`dp`). The engine CACHE
-//! group (`incoming_ttl`/`hostname`/`hostname_is_ip`) was added in
-//! 10e-единца 4b-ii for the play_prolog IP-cache flow.
+//! positions, counters, purge/drop/double-search. The engine CACHE
+//! group (`incoming_ttl`/`hostname`/`hostname_is_ip`/`dp` cache) was
+//! added in 10e-единца 4b-ii for the play_prolog IP-cache flow; the
+//! auto-hostlist group (`req_retrans_counter`/
+//! `failure_detect_finalized`/`hostname_ah_check`/`l7proto_discovered`)
+//! and the reasm/delayed group (`reasm_client*`/`delayed`) landed in
+//! 10e-единца 4c(i). Deliberately still NOT modelled here (later
+//! units): the hostlist check cache (`bCheck*` — 4d), process name
+//! (applist — ед.6) and the Lua registry refs
+//! (`lua_state`/`lua_instance_cutoff` — ед.6).
 //!
 //! Parity notes:
 //!
@@ -45,7 +47,9 @@
 use std::collections::HashMap;
 
 use crate::dissect::{Dissect, Family, IpAddrView};
-use crate::l7::L7Proto;
+use crate::l7::{L7Payload, L7Proto};
+use crate::packet_queue::RawPacketQueue;
+use crate::reasm::Reassemble;
 
 /// Default SYN-stage inactivity timeout, seconds (parity:
 /// conntrack_base.h:6).
@@ -76,6 +80,15 @@ const TH_MASK: u8 = TH_FIN | TH_SYN | TH_RST | 0x08 /* PSH */ | TH_ACK | 0x20 /*
 
 /// RFC 7323 hard limit (parity: `scale<14 ? scale : 14`).
 const SCALE_MAX: u8 = 14;
+
+/// Retransmission counter stop value (parity `RETRANS_COUNTER_STOP`,
+/// conntrack.h:30 — `(uint8_t)-1`).
+pub const RETRANS_COUNTER_STOP: u8 = 255;
+
+/// Delayed raw-packet queue limit of a track (parity
+/// `RAW_PACKET_QUEUE_DELAYED_MAX`, conntrack.h:32; initialised by
+/// `ConntrackInitTrack`, conntrack.c:118).
+pub const RAW_PACKET_QUEUE_DELAYED_MAX: usize = 64;
 
 /// L4 transport of a tracked connection (parity: only TCP/UDP are
 /// tracked; anything else fails [`ConnKey::extract`]).
@@ -221,7 +234,7 @@ pub struct Positions {
 
 /// Tracked connection record — parity `t_ctrack` (minus the deferred
 /// fields documented in the module header).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Track {
     /// Position state block.
     pub positions: Positions,
@@ -232,12 +245,7 @@ pub struct Track {
     pub b_cutoff: bool,
 
     // -- engine cache group (10e-единца 4b-ii; parity `t_ctrack`
-    // cache fields, conntrack.h:64-79). The remaining deferred fields
-    // (the hostlist check cache `bCheck*`, `hostname_ah_check`,
-    // `failure_detect_finalized`, the Lua cutoff flags, the
-    // retransmission counters, `l7proto_discovered`, the reasm
-    // session and the delayed queue) land with the reverse/forward
-    // orchestration and runtime units.
+    // cache fields, conntrack.h:64-79).
     /// Incoming TTL cache (parity `incoming_ttl`; 0 = unknown).
     pub incoming_ttl: u8,
     /// Cached hostname (parity `hostname`; NULL = none).
@@ -258,11 +266,71 @@ pub struct Track {
     /// Process name (parity `process_name`; NULL = unknown). Writer:
     /// the applist lookup at packet intake (10e-единца 6 runtime).
     pub process_name: Option<String>,
+
+    // -- auto-hostlist group (10e-единца 4c(i); parity `t_ctrack`
+    // conntrack.h:67-68, 76, 79). The hostlist check cache `bCheck*`
+    // and the Lua cutoff flags remain deferred (writers: 4d/ед.6).
+    /// Request retransmission counter (parity `req_retrans_counter`;
+    /// fresh = 0, the reference memsets; the STOP sentinel
+    /// [`RETRANS_COUNTER_STOP`] halts the tracking — desync.c:389-393).
+    pub req_retrans_counter: u8,
+    /// Failure detection finalized (parity `failure_detect_finalized`;
+    /// conntrack.h:68 — set when the retrans window is left or the
+    /// threshold fires, desync.c:427/:441).
+    pub failure_detect_finalized: bool,
+    /// Perform autohostlist checks (parity `hostname_ah_check`;
+    /// conntrack.h:79). Writers: `dp_rediscovery` (desync.c:1501 —
+    /// 10e-единца 4d); readers: the retrans/UDP fail groups.
+    pub hostname_ah_check: bool,
+    /// L7 protocol discovered for the connection (parity
+    /// `l7proto_discovered`; conntrack.h:76 — set by
+    /// `dp_rediscovery`, desync.c:1426-1427 — 4d).
+    pub l7proto_discovered: bool,
+
+    // -- reasm/delayed group (10e-единца 4c(i); parity `t_ctrack`
+    // conntrack.h:84-86).
+    /// Payload type being reassembled (parity
+    /// `reasm_client_payload`; fresh = L7P_UNKNOWN —
+    /// `ConntrackInitTrack`, conntrack.c:116).
+    pub reasm_client_payload: L7Payload,
+    /// Client-direction reassembly session (parity `reasm_client`).
+    pub reasm_client: Reassemble,
+    /// Delayed raw-packet queue (parity `delayed`; initialised with
+    /// [`RAW_PACKET_QUEUE_DELAYED_MAX`] — conntrack.c:118).
+    pub delayed: RawPacketQueue,
+}
+
+impl Default for Track {
+    /// Parity `ConntrackInitTrack` (conntrack.c:112-130): memset zero,
+    /// then `l7proto = L7_UNKNOWN` (Aeris: the settled zero default
+    /// — see the [`Track::l7proto`] docs), `reasm_client_payload =
+    /// L7P_UNKNOWN`, the position scales cleared and the delayed queue
+    /// initialised with its limit. The Lua registry refs and the
+    /// applist lookup are the runtime unit's (eds 6).
+    fn default() -> Self {
+        Self {
+            positions: Positions::default(),
+            t_start: 0,
+            b_cutoff: false,
+            incoming_ttl: 0,
+            hostname: None,
+            hostname_is_ip: false,
+            dp_index: None,
+            l7proto: L7Proto::default(),
+            process_name: None,
+            req_retrans_counter: 0,
+            failure_detect_finalized: false,
+            hostname_ah_check: false,
+            l7proto_discovered: false,
+            reasm_client_payload: L7Payload::Unknown,
+            reasm_client: Reassemble::default(),
+            delayed: RawPacketQueue::new(RAW_PACKET_QUEUE_DELAYED_MAX),
+        }
+    }
 }
 
 impl Track {
-    /// A fresh track (parity `ConntrackInitTrack`'s memset: everything
-    /// zero — state defaults to SYN, counters/positions cleared).
+    /// A fresh track (parity `ConntrackInitTrack` — see [`Default`]).
     pub fn fresh() -> Self {
         Self::default()
     }

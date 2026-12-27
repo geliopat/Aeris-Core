@@ -39,12 +39,30 @@
 //!    out, matching the reference Windows build (lib.rs divergence
 //!    note 1 drops the Linux-only option surface).
 
-use crate::conntrack::{ConntrackPool, Position, Positions, Track};
+use std::time::SystemTime;
+
+use crate::auto::{FailNote, HostFailPool};
+use crate::checksum::{ip4_fix_checksum, tcp4_fix_checksum, tcp6_fix_checksum};
+use crate::conntrack::{
+    ConnState, ConntrackPool, Position, Positions, RETRANS_COUNTER_STOP, Track,
+};
 use crate::dissect::{Dissect, Family, IpAddrView};
 use crate::ipcache::IpCache;
 use crate::l7::{L7PMask, L7Payload, L7Proto};
+use crate::packet_queue::{RawPacketQueue, RawSink, rawsend_rp, send_delayed};
 use crate::profile::{AppStatus, DesyncProfile};
 use crate::ranges::{PacketRange, PosMode};
+use crate::reasm::Reassemble;
+use crate::sources::hostlist_check;
+
+/// TCP reassembly budget (parity `TCP_MAX_REASM`, desync.c:19).
+pub const TCP_MAX_REASM: usize = 16384;
+/// UDP reassembly budget (parity `UDP_MAX_REASM`, desync.c:20).
+pub const UDP_MAX_REASM: usize = 16384;
+
+/// TCP RST flag bit inside the packed flags byte (parity `TH_RST`,
+/// conntrack.h family / netinet tcp.h).
+const TH_RST: u8 = 0x04;
 
 /// VERDICT_PASS (darkmagic.h:101).
 pub const VERDICT_PASS: u8 = 0;
@@ -910,6 +928,566 @@ pub fn play_prolog<'a>(
         tpos,
         track,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Reasm/delayed orchestration primitives — parity desync.c:389-678 and
+// the `rawsend` family (darkmagic.c:2066-2085), the auto-hostlist
+// retrans group (desync.c:395-557) and `replay_queue` (desync.c:
+// 2330-2375). 10e-единца 4c(i).
+//
+// Injection surface (`rawsend`/RST emission/replay re-injection) is
+// the runtime unit's concern (10e-единца 6): 4c models the control
+// flow against the injectable [`RawSink`] (journal 4c decision 1).
+// DLOG/HOSTLIST_DEBUGLOG_APPEND lines are runtime logging — dropped
+// (decision 4). The fail pools are caller-owned per profile (decision
+// 2: Aeris profiles are immutable — the pools live beside the
+// profile list, indexed like `dp_index`).
+// ---------------------------------------------------------------------------
+
+/// Parity `ctrack_stop_retrans_counter` (desync.c:389-393): halt the
+/// retransmission tracking — but ONLY while the autohostlist check is
+/// active (the reference gate `ctrack->hostname_ah_check`).
+pub fn ctrack_stop_retrans_counter(ctrack: &mut Track) {
+    if ctrack.hostname_ah_check {
+        ctrack.req_retrans_counter = RETRANS_COUNTER_STOP;
+    }
+}
+
+/// Parity `auto_hostlist_reset_fail_counter` (desync.c:395-409): the
+/// site is working — drop the host's fail counter. `None` hostname =
+/// no-op (parity `if (hostname)`). Returns whether a counter existed
+/// (the reference only logs then).
+pub fn auto_hostlist_reset_fail_counter(
+    fail_pool: &mut HostFailPool,
+    hostname: Option<&str>,
+) -> bool {
+    match hostname {
+        Some(h) => fail_pool.reset(h),
+        None => false,
+    }
+}
+
+/// Parity `seq_within` (helpers.c:307-310): wrap-aware inclusive
+/// range — transcribed literally (plain u32 compares, the two interval
+/// shapes).
+pub fn seq_within(s: u32, s1: u32, s2: u32) -> bool {
+    (s2 >= s1 && s >= s1 && s <= s2) || (s2 < s1 && (s <= s2 || s >= s1))
+}
+
+/// Parity `is_retransmission` (desync.c:411-414): true when
+/// `uppos_prev - pos` has bit 31 CLEAR (u32 wrapping subtract — the
+/// reference tests `!((uppos_prev - pos) & 0x80000000)`).
+pub fn is_retransmission(pos: &Position) -> bool {
+    (pos.uppos_prev.wrapping_sub(pos.pos) & 0x8000_0000) == 0
+}
+
+/// Parity `reasm_start` (desync.c:601-618).
+///
+/// The reference `proto` parameter is unused in the body — dropped.
+/// `ReasmInit` fails only on OOM (parity :606-613; Aeris `new` cannot
+/// fail — reasm.rs divergence); the `ReasmFeed` result is IGNORED
+/// (parity :608). A too-large `sz` returns false WITHOUT touching the
+/// session (parity: ReasmClear ran first, then the size gate fails —
+/// the session stays empty).
+pub fn reasm_start(
+    reasm: &mut Reassemble,
+    seq: u32,
+    sz: usize,
+    sz_max: usize,
+    payload: &[u8],
+) -> bool {
+    reasm.clear();
+    if sz <= sz_max {
+        *reasm = Reassemble::new(sz, seq);
+        let _ = reasm.feed(seq, payload); // parity :608: result ignored
+        true
+    } else {
+        false
+    }
+}
+
+/// Parity `reasm_client_start` (desync.c:619-634): the server-window
+/// gate (:621-631 — `pcounter != 0` means the server window is known;
+/// a window smaller than the expected reasm size cancels the session
+/// BEFORE the payload type is recorded), then the payload-type
+/// recording (:632) and the TCP seq choice (:633 — UDP feeds with
+/// `size_present`, handled by [`reasm_client_feed`]).
+pub fn reasm_client_start(
+    ctrack: &mut Track,
+    proto: u8,
+    pl: L7Payload,
+    sz: usize,
+    sz_max: usize,
+    payload: &[u8],
+) -> bool {
+    // parity :623: `winsize_calc < sz` — the reference compares a
+    // uint32 against a size_t (widening); same on 64-bit.
+    if proto == L3PROTO_TCP
+        && ctrack.positions.server.pcounter != 0
+        && (ctrack.positions.server.winsize_calc as usize) < sz
+    {
+        return false;
+    }
+    ctrack.reasm_client_payload = pl;
+    let seq = if proto == L3PROTO_TCP {
+        ctrack.positions.client.seq_last
+    } else {
+        0
+    };
+    reasm_start(&mut ctrack.reasm_client, seq, sz, sz_max, payload)
+}
+
+/// Parity `reasm_feed` (desync.c:635-652).
+///
+/// Divergence (structural): the reference takes `ctrack` (for
+/// `send_delayed`) plus a separate `reasm` pointer; Aeris takes the
+/// two DISJOINT borrows explicitly so callers can pass
+/// `&mut ctrack.reasm_client` and `&mut ctrack.delayed` at once. The
+/// reference `proto` parameter is unused — dropped. A failed feed
+/// clears the session and flushes the delayed queue (parity :646-648);
+/// the `send_delayed` result is ignored (parity).
+pub fn reasm_feed<S: RawSink + ?Sized>(
+    reasm: &mut Reassemble,
+    delayed: &mut RawPacketQueue,
+    seq: u32,
+    payload: &[u8],
+    sink: &mut S,
+) -> bool {
+    if !reasm.is_empty() {
+        if reasm.feed(seq, payload) {
+            true
+        } else {
+            reasm.clear();
+            let _ = send_delayed(sink, delayed); // parity :648
+            false
+        }
+    } else {
+        false
+    }
+}
+
+/// Parity `reasm_client_feed` (desync.c:653-657): TCP feeds with
+/// `seq_last`, UDP with the session's `size_present` (parity cast).
+pub fn reasm_client_feed<S: RawSink + ?Sized>(
+    ctrack: &mut Track,
+    proto: u8,
+    payload: &[u8],
+    sink: &mut S,
+) -> bool {
+    let seq = if proto == L3PROTO_TCP {
+        ctrack.positions.client.seq_last
+    } else {
+        ctrack.reasm_client.size_present() as u32
+    };
+    // parity: ctrack->reasm_client + ctrack->delayed are disjoint
+    let (reasm, delayed) = (&mut ctrack.reasm_client, &mut ctrack.delayed);
+    reasm_feed(reasm, delayed, seq, payload, sink)
+}
+
+/// Parity `reasm_client_stop` (desync.c:658-670): a non-empty session
+/// is cleared with the payload type reset to L7P_UNKNOWN; the delayed
+/// queue flushes ALWAYS (parity :668 — outside the emptiness check).
+/// The reference `dlog_msg` parameter is logging — dropped (decision
+/// 4); [`reasm_client_cancel`] / [`reasm_client_fin`] differ in the
+/// message only (parity :671-678).
+pub fn reasm_client_stop<S: RawSink + ?Sized>(ctrack: &mut Track, sink: &mut S) {
+    if !ctrack.reasm_client.is_empty() {
+        ctrack.reasm_client.clear();
+        ctrack.reasm_client_payload = L7Payload::Unknown;
+    }
+    let _ = send_delayed(sink, &mut ctrack.delayed);
+}
+
+/// Parity `reasm_client_cancel` (desync.c:671-674).
+pub fn reasm_client_cancel<S: RawSink + ?Sized>(ctrack: &mut Track, sink: &mut S) {
+    reasm_client_stop(ctrack, sink);
+}
+
+/// Parity `reasm_client_fin` (desync.c:675-678).
+pub fn reasm_client_fin<S: RawSink + ?Sized>(ctrack: &mut Track, sink: &mut S) {
+    reasm_client_stop(ctrack, sink);
+}
+
+/// Parity `reverse_ip` (darkmagic.c:634-649): swap the L3
+/// source/destination; the IPv4 lane also fixes the header checksum
+/// (parity :641 — `ip4_fix_checksum` inside). Operates on the FIXED
+/// header bytes (20 = IPv4 / 40 = IPv6); any other length is a caller
+/// bug (the RST builder passes dissect-guaranteed sizes).
+pub fn reverse_ip(l3: &mut [u8]) {
+    match l3.len() {
+        20 => {
+            let (head, tail) = l3.split_at_mut(16);
+            let mut src: [u8; 4] = head[12..16].try_into().unwrap();
+            let mut dst: [u8; 4] = tail[0..4].try_into().unwrap();
+            std::mem::swap(&mut src, &mut dst);
+            head[12..16].copy_from_slice(&src);
+            tail[0..4].copy_from_slice(&dst);
+            // parity :641: the v4 lane fixes the checksum
+            ip4_fix_checksum(l3).expect("reverse_ip: 20-byte header covers the checksum field");
+        }
+        40 => {
+            let (head, tail) = l3.split_at_mut(24);
+            let mut src: [u8; 16] = head[8..24].try_into().unwrap();
+            let mut dst: [u8; 16] = tail[0..16].try_into().unwrap();
+            std::mem::swap(&mut src, &mut dst);
+            head[8..24].copy_from_slice(&src);
+            tail[0..16].copy_from_slice(&dst);
+        }
+        n => unreachable!("reverse_ip: fixed header must be 20 or 40 bytes, got {n}"),
+    }
+}
+
+/// Parity `reverse_tcp` (darkmagic.c:650-659): swap the ports and the
+/// seq/ack pair in a 20-byte TCP header.
+pub fn reverse_tcp(tcp: &mut [u8]) {
+    // ports
+    let sport = [tcp[0], tcp[1]];
+    let dport = [tcp[2], tcp[3]];
+    tcp[0..2].copy_from_slice(&dport);
+    tcp[2..4].copy_from_slice(&sport);
+    // seq <-> ack
+    let mut seq = [0u8; 4];
+    let mut ack = [0u8; 4];
+    seq.copy_from_slice(&tcp[4..8]);
+    ack.copy_from_slice(&tcp[8..12]);
+    tcp[4..8].copy_from_slice(&ack);
+    tcp[8..12].copy_from_slice(&seq);
+}
+
+/// RST packet assembly for the retrans reset (parity desync.c:442-484,
+/// decision 8): the fixed headers copied from the dissected packet
+/// (options/extension headers dropped), reversed, RST-flagged with
+/// the tracked server window, checksummed.
+///
+/// Buffer invariants (no bounds surface): the family gate guarantees
+/// `packet().len() >= 20/40` (dissect lanes) and the TCP gate
+/// `l4().len() >= 20` (`check_tcp` — `th_off << 2 >= 20`).
+fn build_rst_packet(ctrack: &Track, dis: &Dissect<'_>) -> Vec<u8> {
+    // parity :459/:470: *tcp = *dis->tcp (fixed 20 bytes)
+    let mut tcp = dis.l4()[..20].to_vec();
+    let mut l3: Vec<u8> = match dis.family() {
+        Family::V4 => {
+            // parity :450-459: *ip = *dis->ip; ip_hl=5; ip_len=40; ip_id=0
+            let mut ip = dis.packet()[..20].to_vec();
+            ip[0] = (ip[0] & 0xF0) | 5;
+            ip[2..4].copy_from_slice(&40u16.to_be_bytes()); // htons(20+20)
+            ip[4..6].copy_from_slice(&0u16.to_be_bytes()); // ip_id = 0
+            ip
+        }
+        Family::V6 => {
+            // parity :461-470: *ip6 = *dis->ip6; plen=20; nxt=TCP;
+            // flow = server pos ip6flow or 0x60000000 (htonl)
+            let mut ip6 = dis.packet()[..40].to_vec();
+            ip6[4..6].copy_from_slice(&20u16.to_be_bytes());
+            ip6[6] = L3PROTO_TCP;
+            let flow = ctrack.positions.server.ip6flow;
+            ip6[0..4].copy_from_slice(&(if flow != 0 { flow } else { 0x6000_0000 }).to_be_bytes());
+            ip6
+        }
+        // parity :472-473 `else return true` (should never happen) —
+        // the caller gates on family validity; unreachable here.
+        Family::None => unreachable!("build_rst_packet: caller gates on family"),
+    };
+
+    // parity :475-480: reverse + RST fields + checksum
+    reverse_ip(&mut l3);
+    reverse_tcp(&mut tcp);
+    tcp[12] = (tcp[12] & 0xF0) | 5; // th_off = 5 (options removed)
+    tcp[13] = TH_RST; // th_flags = RST
+    tcp[14..16].copy_from_slice(&ctrack.positions.server.winsize.to_be_bytes());
+    match dis.family() {
+        Family::V4 => {
+            let src: &[u8; 4] = l3[12..16].try_into().unwrap();
+            let dst: &[u8; 4] = l3[16..20].try_into().unwrap();
+            tcp4_fix_checksum(&mut tcp, src, dst).expect("build_rst_packet: 20-byte TCP header");
+        }
+        Family::V6 => {
+            let src: &[u8; 16] = l3[8..24].try_into().unwrap();
+            let dst: &[u8; 16] = l3[24..40].try_into().unwrap();
+            tcp6_fix_checksum(&mut tcp, src, dst).expect("build_rst_packet: 20-byte TCP header");
+        }
+        Family::None => unreachable!("build_rst_packet: caller gates on family"),
+    }
+
+    let mut pkt = l3;
+    pkt.extend_from_slice(&tcp);
+    pkt
+}
+
+/// Parity `auto_hostlist_retrans` (desync.c:417-490) — returns true
+/// when the retrans trigger fires.
+///
+/// The reference `client_ip_port`/`l7proto` parameters feed
+/// DLOG/HOSTLIST_DEBUGLOG only — dropped (decision 4). The
+/// `ctrack->dp` presence gate is the caller's contract (the profile
+/// is resolved from `dp_index` before the call); the fail pool is
+/// caller-owned per profile (decision 2). The RST injection sends
+/// through the sink with `fwmark = 0` (parity :483 — the result is
+/// NOT aggregated there).
+#[allow(clippy::too_many_arguments)]
+pub fn auto_hostlist_retrans<S: RawSink + ?Sized>(
+    ctrack: &mut Track,
+    dp: &DesyncProfile,
+    dis: &Dissect<'_>,
+    threshold: i32,
+    client: IpAddrView,
+    ifclient: Option<&str>,
+    fail_pool: &mut HostFailPool,
+    sink: &mut S,
+) -> bool {
+    // parity :421: the active-check gate
+    if !ctrack.hostname_ah_check
+        || ctrack.failure_detect_finalized
+        || ctrack.req_retrans_counter == RETRANS_COUNTER_STOP
+    {
+        return false;
+    }
+    // parity :423-435: the TCP retransmission window
+    if dis.proto() == L3PROTO_TCP && ctrack.positions.state != ConnState::Syn {
+        let maxseq = dp.hostlist_auto_retrans_maxseq_or_default();
+        if !seq_within(
+            ctrack.positions.client.seq_last,
+            ctrack.positions.client.seq0,
+            ctrack.positions.client.seq0.wrapping_add(maxseq),
+        ) {
+            // parity :427-431: outside the window — stop tracking and
+            // reset the fail counter (the site works).
+            ctrack.failure_detect_finalized = true;
+            ctrack_stop_retrans_counter(ctrack);
+            auto_hostlist_reset_fail_counter(fail_pool, ctrack.hostname.as_deref());
+            return false;
+        }
+        if !is_retransmission(&ctrack.positions.client) {
+            return false;
+        }
+    }
+    // parity :436-437: u8 counter increment (the STOP gate above
+    // keeps the wrap unreachable in practice — transcribed literally)
+    ctrack.req_retrans_counter = ctrack.req_retrans_counter.wrapping_add(1);
+    if (ctrack.req_retrans_counter as i32) >= threshold {
+        // parity :439-441
+        ctrack_stop_retrans_counter(ctrack);
+        ctrack.failure_detect_finalized = true;
+        // parity :442-484: RST injection at the threshold. The
+        // `dis.l4().len() >= 20` term parity `dis->tcp` (the L4
+        // header pointer is set only when the TCP header parsed — a
+        // malformed TCP packet keeps proto==TCP with an empty l4()).
+        if dis.proto() == L3PROTO_TCP
+            && dis.l4().len() >= 20
+            && dp.hostlist_auto_retrans_reset_or_default()
+            && matches!(dis.family(), Family::V4 | Family::V6)
+        {
+            let pkt = build_rst_packet(ctrack, dis);
+            // parity :483: rawsend result ignored here
+            let _ = sink.rawsend(client, 0, ifclient, &pkt);
+        }
+        return true;
+    }
+    false
+}
+
+/// Structured outcome of parity `auto_hostlist_failed`
+/// (desync.c:491-538) — decision 3: the registry-side effects (auto
+/// list append + mod-signature refresh) are REPORTED to the caller
+/// instead of performed (Aeris profiles are immutable; the registry
+/// owns list mutation — the «reload = вызывающая сторона» pattern).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoHostlistOutcome {
+    /// Counter incremented below the threshold — nothing to do.
+    Counted,
+    /// Threshold reached but the host already matches / is excluded —
+    /// NOT added (parity anti-duplicate recheck :515).
+    Duplicate,
+    /// Threshold reached and the host is unmatched — the caller must
+    /// append it to the auto hostlist (parity `HostlistPoolAddStr` +
+    /// `append_to_list_file` + `file_mod_signature`, :519-530).
+    Add { host: String },
+}
+
+/// Parity `auto_hostlist_failed` (desync.c:491-538) — the pure half:
+/// the counter via [`HostFailPool::note_fail`] (find-or-add with
+/// `fail_time` expiry, increment, threshold removal) and the
+/// anti-duplicate recheck.
+///
+/// The recheck parity is `HostlistCheck(dp, ...)` = the profile's
+/// INCLUDE collection (which REGISTERS the auto list itself —
+/// nfqws.c:2732 `RegisterHostlist(dp, false, filename, true)`) plus
+/// the exclude collection; the caller composes [`ProfileLists`]
+/// accordingly. `now` is the injected clock (parity `HostFailPoolAdd`
+/// boottime arithmetic — auto.rs divergence discipline).
+pub fn auto_hostlist_failed(
+    fail_pool: &mut HostFailPool,
+    dp: &DesyncProfile,
+    hostname: &str,
+    no_match_subdomains: bool,
+    lists: &ProfileLists<'_>,
+    now: SystemTime,
+) -> AutoHostlistOutcome {
+    let note = fail_pool.note_fail(
+        hostname,
+        now,
+        dp.hostlist_auto_fail_time_or_default() as i64,
+        dp.hostlist_auto_fail_threshold_or_default(),
+    );
+    if note == FailNote::Counted {
+        return AutoHostlistOutcome::Counted;
+    }
+    // parity :515: `!HostlistCheck(...) && !bExcluded` — a matched or
+    // excluded host is NOT added again.
+    let res = hostlist_check(
+        lists.hl_include,
+        lists.hl_exclude,
+        hostname,
+        no_match_subdomains,
+    );
+    if res.matched || res.excluded {
+        AutoHostlistOutcome::Duplicate
+    } else {
+        AutoHostlistOutcome::Add {
+            host: hostname.to_owned(),
+        }
+    }
+}
+
+/// Parity `process_retrans_fail` (desync.c:546-557).
+///
+/// Divergences: the reference `client_ip_port` buffer feeds logging
+/// only — dropped; the reference returns void because it performs the
+/// auto-list append itself — Aeris surfaces the structured
+/// [`AutoHostlistOutcome`] (decision 3). `hostname` is cloned before
+/// the mutable retrans call (the reference keeps a `char *` into the
+/// track — divergence class documented with the prolog hostnames).
+#[allow(clippy::too_many_arguments)]
+pub fn process_retrans_fail<S: RawSink + ?Sized>(
+    server_mode: bool,
+    ctrack: &mut Track,
+    dp: Option<&DesyncProfile>,
+    fail_pool: &mut HostFailPool,
+    lists: &ProfileLists<'_>,
+    dis: &Dissect<'_>,
+    client: IpAddrView,
+    ifclient: Option<&str>,
+    sink: &mut S,
+    now: SystemTime,
+) -> Option<AutoHostlistOutcome> {
+    if server_mode {
+        return None; // parity :548: no autohostlists in server mode
+    }
+    // parity :552: `ctrack && ctrack->dp && ctrack->hostname`
+    let dp = dp?;
+    let hostname = ctrack.hostname.clone()?;
+    let threshold = dp.hostlist_auto_retrans_threshold_or_default();
+    if auto_hostlist_retrans(
+        ctrack, dp, dis, threshold, client, ifclient, fail_pool, sink,
+    ) {
+        // parity :554-555: the trigger fired — count the failure
+        // (`bNoSubdom` receives `hostname_is_ip` — the reference
+        // quirk, desync.c:555).
+        Some(auto_hostlist_failed(
+            fail_pool,
+            dp,
+            &hostname,
+            ctrack.hostname_is_ip,
+            lists,
+            now,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Parity `replay_queue` (desync.c:2330-2375): drain a delayed queue,
+/// re-injecting every packet through the play pipeline.
+///
+/// `play` parity `dpi_desync_packet_play(i, count, offset,
+/// fwmark_orig, ifin, ifout, tpos, packet, len, mod_buf, &modlen)`:
+/// receives the replay offset accounting and writes the modified
+/// packet into `mod_buf`, returning `(verdict, modlen)`. The pipeline
+/// itself (the recursive `dpi_desync_packet_play` re-injection) is
+/// the runtime unit's concern (10e-единца 6) — 4c models the
+/// queue/verdict/offset control flow.
+///
+/// Divergences: the reference stacks a fixed `RECONSTRUCT_MAX_SIZE`
+/// buffer (params.h:49 — 65536); Aeris takes the scratch slice from
+/// the caller (same budget discipline — the callback contract:
+/// `modlen <= mod_buf.len()`). The `send_delayed`-style aggregation
+/// keeps the reference `b &=` shape: EVERY packet is attempted even
+/// after a failure (no short-circuit).
+pub fn replay_queue<S, F>(
+    sink: &mut S,
+    q: &mut RawPacketQueue,
+    mut play: F,
+    mod_buf: &mut [u8],
+) -> bool
+where
+    S: RawSink + ?Sized,
+    F: FnMut(
+        usize,              // parity index i
+        usize,              // parity count
+        usize,              // parity offset
+        u32,                // parity fwmark_orig
+        Option<&str>,       // parity ifin
+        Option<&str>,       // parity ifout
+        Option<&Positions>, // parity tpos snapshot
+        &[u8],              // parity packet
+        &mut [u8],          // parity mod buffer
+    ) -> (u8, usize), // parity (verdict, modlen)
+{
+    let count = q.count();
+    let mut offset = 0usize;
+    let mut seq0 = 0u32;
+    let mut b = true;
+    for i in 0..count {
+        let Some(rp) = q.dequeue() else { break };
+        // parity :2344-2351: TCP offset tracking from the queue's
+        // tpos snapshots (the first packet seeds seq0, later ones
+        // measure `seq_last - seq0`).
+        let bseq = rp.tpos.as_ref().is_some_and(|t| t.ipproto == L3PROTO_TCP);
+        if bseq && let Some(tpos) = rp.tpos.as_ref() {
+            let pos = if rp.server_side {
+                &tpos.server
+            } else {
+                &tpos.client
+            };
+            if i != 0 {
+                offset = pos.seq_last.wrapping_sub(seq0) as usize;
+            } else {
+                seq0 = pos.seq_last;
+            }
+        }
+        let (verdict, modlen) = play(
+            i,
+            count,
+            offset,
+            rp.fwmark_orig,
+            rp.ifin.as_deref(),
+            rp.ifout.as_deref(),
+            rp.tpos.as_ref(),
+            &rp.packet,
+            mod_buf,
+        );
+        // parity :2356-2369: the verdict switch (other values — no
+        // action, parity has no default arm).
+        match verdict & VERDICT_MASK {
+            VERDICT_MODIFY => {
+                let ok = sink.rawsend(rp.dst, rp.fwmark, rp.ifout.as_deref(), &mod_buf[..modlen]);
+                b = b && ok;
+            }
+            VERDICT_PASS => {
+                let ok = rawsend_rp(sink, &rp);
+                b = b && ok;
+            }
+            VERDICT_DROP => {}
+            _ => {}
+        }
+        // parity :2371-2372: non-seq packets advance the offset by
+        // the payload length.
+        if !bseq {
+            offset = offset.wrapping_add(rp.len_payload);
+        }
+    }
+    b
 }
 
 #[cfg(test)]
@@ -1914,5 +2492,874 @@ mod tests {
         assert_eq!(pass_verdict(false, VERDICT_MODIFY), VERDICT_MODIFY);
         assert_eq!(pass_verdict(false, VERDICT_PASS), VERDICT_PASS);
         assert_eq!(pass_verdict(true, VERDICT_MASK), VERDICT_MASK);
+    }
+
+    // -- reasm/delayed orchestration primitives (10e-единца 4c(i)) --------
+
+    use crate::checksum::{csum_partial, from64to16};
+    use crate::packet_queue::RawPacket;
+
+    /// Mock injection sink (parity `rawsend` capture).
+    #[derive(Default)]
+    struct MockSink {
+        sent: Vec<(IpAddrView, u32, Option<String>, Vec<u8>)>,
+        fail: bool,
+    }
+
+    impl RawSink for MockSink {
+        fn rawsend(
+            &mut self,
+            dst: IpAddrView,
+            fwmark: u32,
+            ifout: Option<&str>,
+            data: &[u8],
+        ) -> bool {
+            self.sent
+                .push((dst, fwmark, ifout.map(str::to_owned), data.to_vec()));
+            !self.fail
+        }
+    }
+
+    fn now_t() -> SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000)
+    }
+
+    /// Minimal valid IPv4/UDP packet (20+8 bytes).
+    fn v4_udp_pkt(sport: u16, dport: u16, src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+        let mut p = vec![0u8; 28];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&28u16.to_be_bytes());
+        p[8] = 64;
+        p[9] = 17;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[24..26].copy_from_slice(&8u16.to_be_bytes()); // udp len
+        p
+    }
+
+    /// A track inside the retransmission tracking (parity the
+    /// `hostname_ah_check` gate + an in-window established client
+    /// position; `is_retransmission` true: `uppos_prev - pos == 0`).
+    fn retrans_track() -> Track {
+        Track {
+            hostname_ah_check: true,
+            hostname: Some("bad.example".to_owned()),
+            positions: Positions {
+                state: ConnState::Established,
+                client: Position {
+                    seq0: 1000,
+                    seq_last: 1000,
+                    uppos_prev: 1000,
+                    pos: 1000,
+                    ..Default::default()
+                },
+                server: Position {
+                    winsize: 8192,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Verification identity for the injected RST: pseudo-header
+    /// (reversed addresses) + segment fold to all-ones.
+    fn tcp_rst_validates(pkt: &[u8]) -> bool {
+        let src: [u8; 4] = pkt[12..16].try_into().unwrap();
+        let dst: [u8; 4] = pkt[16..20].try_into().unwrap();
+        let mut acc: u64 = 0;
+        for w in src.chunks(2) {
+            acc += u16::from_be_bytes([w[0], w[1]]) as u64;
+        }
+        for w in dst.chunks(2) {
+            acc += u16::from_be_bytes([w[0], w[1]]) as u64;
+        }
+        acc += 6 + 20;
+        acc += csum_partial(&pkt[20..40]) as u64;
+        from64to16(acc) == 0xFFFF
+    }
+
+    #[test]
+    fn seq_within_parity_ranges() {
+        // plain interval (helpers.c:309 first shape)
+        assert!(seq_within(1050, 1000, 1100));
+        assert!(seq_within(1000, 1000, 1100));
+        assert!(seq_within(1100, 1000, 1100));
+        assert!(!seq_within(1101, 1000, 1100));
+        assert!(!seq_within(999, 1000, 1100));
+        // wrapping interval (second shape: s2 < s1)
+        assert!(seq_within(0xFFFF_FFF5, 0xFFFF_FFF0, 0x0000_0010));
+        assert!(seq_within(0x0000_0005, 0xFFFF_FFF0, 0x0000_0010));
+        assert!(!seq_within(0x8000_0000, 0xFFFF_FFF0, 0x0000_0010));
+        // degenerate s1 == s2
+        assert!(seq_within(5, 5, 5));
+        assert!(!seq_within(6, 5, 5));
+    }
+
+    #[test]
+    fn is_retransmission_bit31_parity() {
+        let mk = |uppos_prev: u32| Position {
+            pos: 1000,
+            uppos_prev,
+            ..Default::default()
+        };
+        // diff 0 -> bit31 clear -> retransmission
+        assert!(is_retransmission(&mk(1000)));
+        // diff < 2^31 -> clear
+        assert!(is_retransmission(&mk(1000u32.wrapping_add(0x7FFF_FFFF))));
+        // diff == 2^31 -> bit set -> NOT a retransmission
+        assert!(!is_retransmission(&mk(1000u32.wrapping_add(0x8000_0000))));
+        // backward seq -> wrapping diff has bit31 set
+        assert!(!is_retransmission(&mk(999)));
+    }
+
+    #[test]
+    fn ctrack_stop_retrans_counter_gate() {
+        // parity desync.c:389-393: the STOP write happens ONLY while
+        // the autohostlist check is active.
+        let mut ctrack = Track::fresh();
+        ctrack.req_retrans_counter = 5;
+        ctrack_stop_retrans_counter(&mut ctrack);
+        assert_eq!(ctrack.req_retrans_counter, 5); // gate closed
+        ctrack.hostname_ah_check = true;
+        ctrack_stop_retrans_counter(&mut ctrack);
+        assert_eq!(ctrack.req_retrans_counter, RETRANS_COUNTER_STOP);
+    }
+
+    #[test]
+    fn reverse_ip_tcp_swap_parity() {
+        // v4: swap + checksum fix (parity darkmagic.c:634-649)
+        let mut l3 = vec![0u8; 20];
+        l3[0] = 0x45;
+        l3[12..16].copy_from_slice(&[1, 2, 3, 4]);
+        l3[16..20].copy_from_slice(&[5, 6, 7, 8]);
+        reverse_ip(&mut l3);
+        assert_eq!(&l3[12..16], &[5, 6, 7, 8]);
+        assert_eq!(&l3[16..20], &[1, 2, 3, 4]);
+        assert_eq!(csum_partial(&l3), 0xFFFF); // fixed checksum validates
+        // v6: swap only (parity :643-648)
+        let mut l3_6 = vec![0u8; 40];
+        l3_6[8..24].copy_from_slice(&[9u8; 16]);
+        l3_6[24..40].copy_from_slice(&[8u8; 16]);
+        reverse_ip(&mut l3_6);
+        assert_eq!(&l3_6[8..24], &[8u8; 16]);
+        assert_eq!(&l3_6[24..40], &[9u8; 16]);
+        // tcp: ports + seq/ack swap (parity :650-659)
+        let mut tcp = vec![0u8; 20];
+        tcp[0..2].copy_from_slice(&1111u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp[4..8].copy_from_slice(&0x1111_2222u32.to_be_bytes());
+        tcp[8..12].copy_from_slice(&0x3333_4444u32.to_be_bytes());
+        reverse_tcp(&mut tcp);
+        assert_eq!(u16::from_be_bytes([tcp[0], tcp[1]]), 443);
+        assert_eq!(u16::from_be_bytes([tcp[2], tcp[3]]), 1111);
+        assert_eq!(
+            u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+            0x3333_4444
+        );
+        assert_eq!(
+            u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
+            0x1111_2222
+        );
+    }
+
+    #[test]
+    fn reasm_start_size_gate() {
+        let mut reasm = Reassemble::default();
+        // parity :604: sz > szMax -> false, the session stays cleared
+        assert!(!reasm_start(
+            &mut reasm,
+            100,
+            100_000,
+            TCP_MAX_REASM,
+            b"data"
+        ));
+        assert!(reasm.is_empty());
+        // fits -> true, the payload fed (parity :606-610)
+        assert!(reasm_start(
+            &mut reasm,
+            100,
+            10,
+            TCP_MAX_REASM,
+            b"0123456789"
+        ));
+        assert_eq!(reasm.size(), 10);
+        assert_eq!(reasm.size_present(), 10);
+        assert!(reasm.is_full());
+        // a fresh start clears the previous session (parity :603);
+        // the fed payload advances the session seq (reasm.rs parity)
+        assert!(reasm_start(&mut reasm, 200, 4, TCP_MAX_REASM, b"abcd"));
+        assert_eq!(reasm.seq(), 204);
+        assert_eq!(reasm.bytes(), b"abcd");
+    }
+
+    #[test]
+    fn reasm_client_start_window_gate() {
+        let mut ctrack = Track::fresh();
+        // parity :623: known server window (pcounter != 0) smaller
+        // than the expected reasm size -> cancel BEFORE recording.
+        ctrack.positions.server.pcounter = 1;
+        ctrack.positions.server.winsize_calc = 100;
+        assert!(!reasm_client_start(
+            &mut ctrack,
+            L3PROTO_TCP,
+            L7Payload::TlsClientHello,
+            200,
+            TCP_MAX_REASM,
+            b"x"
+        ));
+        assert_eq!(ctrack.reasm_client_payload, L7Payload::Unknown);
+        // pcounter == 0 (window unknown) -> the gate is skipped.
+        ctrack.positions.server.pcounter = 0;
+        ctrack.positions.client.seq_last = 500;
+        assert!(reasm_client_start(
+            &mut ctrack,
+            L3PROTO_TCP,
+            L7Payload::TlsClientHello,
+            200,
+            TCP_MAX_REASM,
+            b"x"
+        ));
+        assert_eq!(ctrack.reasm_client_payload, L7Payload::TlsClientHello);
+        // parity :633 TCP seq choice — the fed byte advanced seq to
+        // 501 (reasm.rs parity).
+        assert_eq!(ctrack.reasm_client.seq(), 501);
+    }
+
+    #[test]
+    fn reasm_client_feed_gap_clears_and_flushes() {
+        let mut sink = MockSink::default();
+        let mut ctrack = Track::fresh();
+        ctrack.positions.client.seq_last = 100;
+        // session: sz=100 @ seq=100, 50 bytes fed by the start — the
+        // session advances to seq=150 / present=50.
+        assert!(reasm_client_start(
+            &mut ctrack,
+            L3PROTO_TCP,
+            L7Payload::HttpReq,
+            100,
+            TCP_MAX_REASM,
+            &[0u8; 50]
+        ));
+        // something delayed — the failed feed must flush it (parity :648)
+        assert!(ctrack.delayed.push(RawPacket::new(
+            v4(C_DST),
+            0,
+            0,
+            None,
+            Some("eth1"),
+            &[7u8; 4],
+            0,
+            None,
+            false
+        )));
+        // parity :635-652: a forward jump opens a gap -> the session
+        // FAILS -> clear + send_delayed.
+        ctrack.positions.client.seq_last = 200; // dseq = 50 < REASM_MAX_NEG
+        assert!(!reasm_client_feed(
+            &mut ctrack,
+            L3PROTO_TCP,
+            b"data",
+            &mut sink
+        ));
+        assert!(ctrack.reasm_client.is_empty());
+        assert!(ctrack.delayed.is_empty());
+        assert_eq!(sink.sent.len(), 1);
+        // an EMPTY session feeds nothing (parity :637 emptiness gate)
+        ctrack.positions.client.seq_last = 300;
+        assert!(!reasm_client_feed(
+            &mut ctrack,
+            L3PROTO_TCP,
+            b"data",
+            &mut sink
+        ));
+        assert_eq!(sink.sent.len(), 1); // nothing new flushed
+    }
+
+    #[test]
+    fn reasm_client_feed_in_order_advances() {
+        let mut sink = MockSink::default();
+        let mut ctrack = Track::fresh();
+        ctrack.positions.client.seq_last = 100;
+        assert!(reasm_client_start(
+            &mut ctrack,
+            L3PROTO_TCP,
+            L7Payload::HttpReq,
+            100,
+            TCP_MAX_REASM,
+            &[0u8; 50]
+        ));
+        // in-order continuation at the advanced session seq.
+        ctrack.positions.client.seq_last = 150;
+        assert!(reasm_client_feed(
+            &mut ctrack,
+            L3PROTO_TCP,
+            &[1u8; 50],
+            &mut sink
+        ));
+        assert_eq!(ctrack.reasm_client.size_present(), 100);
+        assert!(ctrack.reasm_client.is_full());
+        assert!(sink.sent.is_empty()); // no flush on success
+    }
+
+    #[test]
+    fn reasm_client_stop_resets_and_flushes() {
+        let mut sink = MockSink::default();
+        let mut ctrack = Track::fresh();
+        ctrack.positions.client.seq_last = 100;
+        assert!(reasm_client_start(
+            &mut ctrack,
+            L3PROTO_TCP,
+            L7Payload::TlsClientHello,
+            10,
+            TCP_MAX_REASM,
+            b"0123456789"
+        ));
+        ctrack.delayed.push(RawPacket::new(
+            v4(C_DST),
+            0,
+            0,
+            None,
+            None,
+            &[3u8; 2],
+            0,
+            None,
+            false,
+        ));
+        // parity :658-670: clear + payload reset + ALWAYS flush
+        reasm_client_fin(&mut ctrack, &mut sink);
+        assert!(ctrack.reasm_client.is_empty());
+        assert_eq!(ctrack.reasm_client_payload, L7Payload::Unknown);
+        assert!(ctrack.delayed.is_empty());
+        assert_eq!(sink.sent.len(), 1);
+        // an empty session still flushes (parity :668 placement)
+        reasm_client_cancel(&mut ctrack, &mut sink);
+        assert_eq!(sink.sent.len(), 1);
+    }
+
+    #[test]
+    fn auto_hostlist_retrans_gates() {
+        let dp = DesyncProfile::default();
+        let pkt = v4_udp_pkt(1111, 443, C_SRC, C_DST); // proto != TCP
+        let dis = Dissect::parse(&pkt, false);
+        let mut pool = HostFailPool::new();
+        let mut sink = MockSink::default();
+        // parity :421: the check inactive -> no tracking
+        let mut ctrack = retrans_track();
+        ctrack.hostname_ah_check = false;
+        assert!(!auto_hostlist_retrans(
+            &mut ctrack,
+            &dp,
+            &dis,
+            3,
+            v4(C_DST),
+            None,
+            &mut pool,
+            &mut sink
+        ));
+        // finalized -> no tracking
+        let mut ctrack = retrans_track();
+        ctrack.failure_detect_finalized = true;
+        assert!(!auto_hostlist_retrans(
+            &mut ctrack,
+            &dp,
+            &dis,
+            3,
+            v4(C_DST),
+            None,
+            &mut pool,
+            &mut sink
+        ));
+        // STOP sentinel -> no tracking
+        let mut ctrack = retrans_track();
+        ctrack.req_retrans_counter = RETRANS_COUNTER_STOP;
+        assert!(!auto_hostlist_retrans(
+            &mut ctrack,
+            &dp,
+            &dis,
+            3,
+            v4(C_DST),
+            None,
+            &mut pool,
+            &mut sink
+        ));
+        // an armed track counts (UDP: no window branch, parity :423)
+        let mut ctrack = retrans_track();
+        assert!(!auto_hostlist_retrans(
+            &mut ctrack,
+            &dp,
+            &dis,
+            3,
+            v4(C_DST),
+            None,
+            &mut pool,
+            &mut sink
+        ));
+        assert_eq!(ctrack.req_retrans_counter, 1);
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn auto_hostlist_retrans_window_exit() {
+        // parity :425-431: a TCP seq outside the retrans window stops
+        // the tracking and RESETS the fail counter.
+        let dp = DesyncProfile::default(); // maxseq default 32768
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ctrack = retrans_track();
+        ctrack.positions.client.seq0 = 0xFFFF_FFF0;
+        ctrack.positions.client.seq_last = 0x8000_0000; // outside
+        let mut pool = HostFailPool::new();
+        pool.note_fail("bad.example", now_t(), 60, 5);
+        let mut sink = MockSink::default();
+        assert!(!auto_hostlist_retrans(
+            &mut ctrack,
+            &dp,
+            &dis,
+            3,
+            v4(C_DST),
+            None,
+            &mut pool,
+            &mut sink
+        ));
+        assert!(ctrack.failure_detect_finalized);
+        assert_eq!(ctrack.req_retrans_counter, RETRANS_COUNTER_STOP);
+        assert_eq!(pool.counter_of("bad.example"), None); // reset
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn auto_hostlist_retrans_not_retransmission() {
+        // parity :433-434: in-window but NOT a retransmission -> the
+        // counter stays untouched.
+        let dp = DesyncProfile::default();
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ctrack = retrans_track();
+        // bit31 of (uppos_prev - pos) set -> not a retransmission
+        ctrack.positions.client.uppos_prev = 1000u32.wrapping_add(0x8000_0000);
+        let mut pool = HostFailPool::new();
+        let mut sink = MockSink::default();
+        assert!(!auto_hostlist_retrans(
+            &mut ctrack,
+            &dp,
+            &dis,
+            3,
+            v4(C_DST),
+            None,
+            &mut pool,
+            &mut sink
+        ));
+        assert_eq!(ctrack.req_retrans_counter, 0);
+        assert!(!ctrack.failure_detect_finalized);
+    }
+
+    #[test]
+    fn auto_hostlist_retrans_threshold_rst_v4() {
+        // parity :436-485: the threshold fires — stop + finalize +
+        // the RST injection (retrans_reset default true).
+        let dp = DesyncProfile::default();
+        let mut pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK | TH_PSH, b"hello");
+        // observable seq/ack for the swap check
+        pkt[24..28].copy_from_slice(&0x1111_2222u32.to_be_bytes());
+        pkt[28..32].copy_from_slice(&0x3333_4444u32.to_be_bytes());
+        let dis = Dissect::parse(&pkt, false);
+        let mut ctrack = retrans_track();
+        ctrack.req_retrans_counter = 1; // threshold 2 -> fires now
+        let mut pool = HostFailPool::new();
+        let mut sink = MockSink::default();
+        assert!(auto_hostlist_retrans(
+            &mut ctrack,
+            &dp,
+            &dis,
+            2,
+            v4(C_DST),
+            Some("eth1"),
+            &mut pool,
+            &mut sink
+        ));
+        assert!(ctrack.failure_detect_finalized);
+        assert_eq!(ctrack.req_retrans_counter, RETRANS_COUNTER_STOP);
+        // the RST went out (parity :483: fwmark 0, result ignored)
+        assert_eq!(sink.sent.len(), 1);
+        let (dst, fwmark, ifout, rp) = &sink.sent[0];
+        assert_eq!(*dst, v4(C_DST));
+        assert_eq!(*fwmark, 0);
+        assert_eq!(ifout.as_deref(), Some("eth1"));
+        assert_eq!(rp.len(), 40); // 20 ip + 20 tcp
+        // IP: hl=5, len=40, id=0, addresses reversed
+        assert_eq!(rp[0] & 0x0F, 5);
+        assert_eq!(u16::from_be_bytes([rp[2], rp[3]]), 40);
+        assert_eq!(u16::from_be_bytes([rp[4], rp[5]]), 0);
+        assert_eq!(&rp[12..16], &C_DST);
+        assert_eq!(&rp[16..20], &C_SRC);
+        assert_eq!(csum_partial(&rp[..20]), 0xFFFF); // checksum fixed
+        // TCP: ports/seq/ack swapped, off=5, RST, win=8192
+        assert_eq!(u16::from_be_bytes([rp[20], rp[21]]), 443);
+        assert_eq!(u16::from_be_bytes([rp[22], rp[23]]), 1111);
+        assert_eq!(
+            u32::from_be_bytes([rp[24], rp[25], rp[26], rp[27]]),
+            0x3333_4444
+        );
+        assert_eq!(
+            u32::from_be_bytes([rp[28], rp[29], rp[30], rp[31]]),
+            0x1111_2222
+        );
+        assert_eq!(rp[32] & 0x0F, 5);
+        assert_eq!(rp[33], 0x04); // TH_RST
+        assert_eq!(u16::from_be_bytes([rp[34], rp[35]]), 8192);
+        assert!(tcp_rst_validates(rp));
+    }
+
+    #[test]
+    fn auto_hostlist_retrans_no_rst_when_reset_disabled() {
+        // parity :442: hostlist_auto_retrans_reset=false -> the
+        // threshold fires WITHOUT the RST.
+        let dp = DesyncProfile {
+            hostlist_auto_retrans_reset: Some(false),
+            ..Default::default()
+        };
+        let pkt = v4_udp_pkt(1111, 443, C_SRC, C_DST); // non-TCP: no RST anyway
+        let dis = Dissect::parse(&pkt, false);
+        let mut ctrack = retrans_track();
+        ctrack.req_retrans_counter = 2;
+        let mut pool = HostFailPool::new();
+        let mut sink = MockSink::default();
+        assert!(auto_hostlist_retrans(
+            &mut ctrack,
+            &dp,
+            &dis,
+            3,
+            v4(C_DST),
+            None,
+            &mut pool,
+            &mut sink
+        ));
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn auto_hostlist_failed_outcomes() {
+        use crate::sources::ListRegistry;
+        let reg = ListRegistry::new();
+        let include = reg.register_inline_hostlist(&["other.org".to_owned()]);
+        let exclude = reg.register_inline_hostlist(&["excluded.org".to_owned()]);
+        let dp = DesyncProfile::default(); // fail_threshold default 3
+        let lists_add = ProfileLists {
+            hl_include: std::slice::from_ref(&include),
+            ..Default::default()
+        };
+        // below the threshold -> Counted
+        let mut pool = HostFailPool::new();
+        assert_eq!(
+            auto_hostlist_failed(&mut pool, &dp, "bad.example", false, &lists_add, now_t()),
+            AutoHostlistOutcome::Counted
+        );
+        assert_eq!(pool.counter_of("bad.example"), Some(1));
+        // threshold reached, host unmatched -> Add
+        auto_hostlist_failed(&mut pool, &dp, "bad.example", false, &lists_add, now_t());
+        assert_eq!(
+            auto_hostlist_failed(&mut pool, &dp, "bad.example", false, &lists_add, now_t()),
+            AutoHostlistOutcome::Add {
+                host: "bad.example".to_owned()
+            }
+        );
+        // the counter was REMOVED at the threshold (parity :511)
+        assert_eq!(pool.counter_of("bad.example"), None);
+        // threshold reached, host already matched -> Duplicate
+        let include2 = reg.register_inline_hostlist(&["bad.example".to_owned()]);
+        let lists_dup = ProfileLists {
+            hl_include: &[include2],
+            ..Default::default()
+        };
+        let mut pool2 = HostFailPool::new();
+        for _ in 0..2 {
+            assert_eq!(
+                auto_hostlist_failed(&mut pool2, &dp, "bad.example", false, &lists_dup, now_t()),
+                AutoHostlistOutcome::Counted
+            );
+        }
+        assert_eq!(
+            auto_hostlist_failed(&mut pool2, &dp, "bad.example", false, &lists_dup, now_t()),
+            AutoHostlistOutcome::Duplicate
+        );
+        // threshold reached, host excluded -> Duplicate
+        let lists_exc = ProfileLists {
+            hl_exclude: &[exclude],
+            ..Default::default()
+        };
+        let mut pool3 = HostFailPool::new();
+        for _ in 0..2 {
+            auto_hostlist_failed(&mut pool3, &dp, "excluded.org", false, &lists_exc, now_t());
+        }
+        assert_eq!(
+            auto_hostlist_failed(&mut pool3, &dp, "excluded.org", false, &lists_exc, now_t()),
+            AutoHostlistOutcome::Duplicate
+        );
+    }
+
+    #[test]
+    fn process_retrans_fail_gates_and_chain() {
+        use crate::sources::ListRegistry;
+        let reg = ListRegistry::new();
+        let include = reg.register_inline_hostlist(&["other.org".to_owned()]);
+        let lists = ProfileLists {
+            hl_include: &[include],
+            ..Default::default()
+        };
+        let dp = DesyncProfile::default();
+        let pkt = v4_udp_pkt(1111, 443, C_SRC, C_DST);
+        let dis = Dissect::parse(&pkt, false);
+        let mut pool = HostFailPool::new();
+        let mut sink = MockSink::default();
+        // parity :548: server mode -> no autohostlists
+        let mut ctrack = retrans_track();
+        assert!(
+            process_retrans_fail(
+                true,
+                &mut ctrack,
+                Some(&dp),
+                &mut pool,
+                &lists,
+                &dis,
+                v4(C_DST),
+                None,
+                &mut sink,
+                now_t()
+            )
+            .is_none()
+        );
+        // parity :552: no dp -> no-op
+        assert!(
+            process_retrans_fail(
+                false,
+                &mut ctrack,
+                None,
+                &mut pool,
+                &lists,
+                &dis,
+                v4(C_DST),
+                None,
+                &mut sink,
+                now_t()
+            )
+            .is_none()
+        );
+        // parity :552: no hostname -> no-op
+        let mut ctrack2 = retrans_track();
+        ctrack2.hostname = None;
+        assert!(
+            process_retrans_fail(
+                false,
+                &mut ctrack2,
+                Some(&dp),
+                &mut pool,
+                &lists,
+                &dis,
+                v4(C_DST),
+                None,
+                &mut sink,
+                now_t()
+            )
+            .is_none()
+        );
+        // full chain: threshold fires -> the fail pool counts (the
+        // first failure is below the fail threshold -> Counted)
+        let mut ctrack3 = retrans_track();
+        ctrack3.req_retrans_counter = 2; // retrans threshold default 3
+        assert_eq!(
+            process_retrans_fail(
+                false,
+                &mut ctrack3,
+                Some(&dp),
+                &mut pool,
+                &lists,
+                &dis,
+                v4(C_DST),
+                None,
+                &mut sink,
+                now_t()
+            ),
+            Some(AutoHostlistOutcome::Counted)
+        );
+        assert_eq!(pool.counter_of("bad.example"), Some(1));
+    }
+
+    #[test]
+    fn replay_queue_offsets_and_verdicts() {
+        let mut sink = MockSink::default();
+        let mut q = RawPacketQueue::new(64);
+        // two TCP packets with tpos snapshots: seq_last 1000, 1500
+        let tpos1 = Positions {
+            ipproto: L3PROTO_TCP,
+            client: Position {
+                seq_last: 1000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tpos2 = Positions {
+            ipproto: L3PROTO_TCP,
+            client: Position {
+                seq_last: 1500,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(q.push(RawPacket::new(
+            v4(C_DST),
+            7,
+            8,
+            Some("eth0"),
+            Some("eth1"),
+            &[1u8; 10],
+            4,
+            Some(tpos1),
+            false
+        )));
+        assert!(q.push(RawPacket::new(
+            v4(C_DST),
+            7,
+            8,
+            Some("eth0"),
+            Some("eth1"),
+            &[2u8; 10],
+            4,
+            Some(tpos2),
+            false
+        )));
+        let mut mod_buf = [0u8; 64];
+        let mut seen_offsets = Vec::new();
+        let mut vi = 0usize;
+        let verdicts = [VERDICT_MODIFY, VERDICT_PASS];
+        let b = replay_queue(
+            &mut sink,
+            &mut q,
+            |i, _count, offset, _fwmark_orig, _ifin, _ifout, _tpos, _packet, mb| {
+                seen_offsets.push((i, offset));
+                let v = verdicts[vi];
+                vi += 1;
+                if v == VERDICT_MODIFY {
+                    mb[..5].copy_from_slice(b"MOD55");
+                    (v, 5)
+                } else {
+                    (v, 0)
+                }
+            },
+            &mut mod_buf,
+        );
+        assert!(b);
+        // parity :2344-2351: i=0 seeds seq0 (offset stays 0);
+        // i=1 measures `seq_last - seq0` = 500.
+        assert_eq!(seen_offsets, vec![(0, 0), (1, 500)]);
+        // MODIFY sends the mod bytes with rp.fwmark (parity :2360);
+        // PASS replays the original (parity :2364).
+        assert_eq!(sink.sent.len(), 2);
+        assert_eq!(&sink.sent[0].3[..5], b"MOD55");
+        assert_eq!(sink.sent[0].1, 8); // fwmark, NOT fwmark_orig
+        assert_eq!(sink.sent[1].3, vec![2u8; 10]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn replay_queue_non_seq_offsets_and_drop() {
+        let mut sink = MockSink::default();
+        let mut q = RawPacketQueue::new(64);
+        // no tpos -> the offset accumulates len_payload (parity :2371)
+        assert!(q.push(RawPacket::new(
+            v4(C_DST),
+            0,
+            0,
+            None,
+            None,
+            &[1u8; 6],
+            4,
+            None,
+            false
+        )));
+        assert!(q.push(RawPacket::new(
+            v4(C_DST),
+            0,
+            0,
+            None,
+            None,
+            &[2u8; 8],
+            6,
+            None,
+            false
+        )));
+        let mut mod_buf = [0u8; 64];
+        let mut seen_offsets = Vec::new();
+        let b = replay_queue(
+            &mut sink,
+            &mut q,
+            |_i, _count, offset, _fo, _fi, _fo2, _tpos, _packet, _mb| {
+                seen_offsets.push(offset);
+                // first packet DROPs, second PASSes
+                if seen_offsets.len() == 1 {
+                    (VERDICT_DROP, 0)
+                } else {
+                    (VERDICT_PASS, 0)
+                }
+            },
+            &mut mod_buf,
+        );
+        assert!(b);
+        // i=0: offset 0 (then += 4); i=1: offset 4
+        assert_eq!(seen_offsets, vec![0, 4]);
+        // DROP sends nothing; PASS replays the original
+        assert_eq!(sink.sent.len(), 1);
+        assert_eq!(sink.sent[0].3, vec![2u8; 8]);
+    }
+
+    #[test]
+    fn replay_queue_aggregates_failures_without_short_circuit() {
+        // parity :2341 `b &= rawsend_rp(rp)` — every packet is
+        // attempted even after a failure.
+        let mut sink = MockSink {
+            fail: true,
+            ..Default::default()
+        };
+        let mut q = RawPacketQueue::new(64);
+        assert!(q.push(RawPacket::new(
+            v4(C_DST),
+            0,
+            0,
+            None,
+            None,
+            &[1u8; 4],
+            0,
+            None,
+            false
+        )));
+        assert!(q.push(RawPacket::new(
+            v4(C_DST),
+            0,
+            0,
+            None,
+            None,
+            &[2u8; 4],
+            0,
+            None,
+            false
+        )));
+        let mut mod_buf = [0u8; 64];
+        let mut attempts = 0usize;
+        let b = replay_queue(
+            &mut sink,
+            &mut q,
+            |_i, _count, _offset, _fo, _fi, _fo2, _tpos, _packet, _mb| {
+                attempts += 1;
+                (VERDICT_PASS, 0)
+            },
+            &mut mod_buf,
+        );
+        assert!(!b);
+        assert_eq!(attempts, 2); // both attempted
+        assert_eq!(sink.sent.len(), 2);
+        assert!(q.is_empty());
     }
 }

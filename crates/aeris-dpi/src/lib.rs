@@ -127,6 +127,19 @@
 //!   prolog itself (`play_state`/`play_prolog`, desync.c:1261-1396)
 //!   and the `pass:` verdict shield (:1715-1719, :681-714 — the
 //!   Linux postnat workaround is NOT transcribed, Windows surface);
+//!   the reasm/delayed orchestration primitives (10e-единца 4c(i):
+//!   `seq_within`/`is_retransmission`, the reasm wrapper family
+//!   desync.c:601-678, the auto-hostlist retrans group
+//!   desync.c:395-557 with the RST builder desync.c:442-484,
+//!   `replay_queue` desync.c:2330-2375 — injection via the
+//!   [`RawSink`] trait, wired in unit 6);
+//! - [`checksum`]: internet checksums — parity `checksum.c`
+//!   (RFC 1071 transcription of the Linux `do_csum` optimisation,
+//!   the `csum_*_magic` pseudo-header family, the `*_fix_checksum`
+//!   mutation helpers with typed short-buffer errors);
+//! - [`packet_queue`]: delayed raw-packet queue — parity
+//!   `packet_queue.c/h` + the `rawsend` family (darkmagic.c:2066-
+//!   2085) behind the injectable [`RawSink`] surface;
 //! - [`ipcache`]: address-keyed cache — parity `ipcacheFind`/
 //!   `ipcacheTouch`/`ipcachePurgeRateLimited` (pools.c:973-1209):
 //!   find-or-touch with boot-second timestamps, rate-limited
@@ -288,6 +301,7 @@ pub mod args;
 pub mod auto;
 pub mod blobs;
 pub mod capture;
+pub mod checksum;
 pub mod conntrack;
 pub mod desync;
 pub mod dissect;
@@ -300,6 +314,7 @@ pub mod l7;
 pub mod lists;
 pub mod lua;
 pub mod lua_runtime;
+pub mod packet_queue;
 pub mod profile;
 pub mod ranges;
 pub mod reasm;

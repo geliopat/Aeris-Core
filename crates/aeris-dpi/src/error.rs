@@ -213,6 +213,12 @@ pub enum DpiError {
         path: String,
         source: std::io::Error,
     },
+
+    /// Slice 10e-4c: a checksum-fix helper received a buffer too short
+    /// for the header it must rewrite (parity has no bounds checks —
+    /// C struct fields; Aeris fails explicitly, D-36 discipline).
+    #[error("checksum buffer too short: need {need} bytes, got {len}")]
+    ChecksumBufferTooShort { need: usize, len: usize },
 }
 
 /// Manual `PartialEq`: every variant compares by its payload except
@@ -304,6 +310,10 @@ impl PartialEq for DpiError {
                 Self::WindivertFilterFile { path: p1, .. },
                 Self::WindivertFilterFile { path: p2, .. },
             ) => p1 == p2,
+            (
+                Self::ChecksumBufferTooShort { need: n1, len: l1 },
+                Self::ChecksumBufferTooShort { need: n2, len: l2 },
+            ) => n1 == n2 && l1 == l2,
             _ => false,
         }
     }
