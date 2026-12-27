@@ -45,8 +45,6 @@ zeroize = { version = "=1.8.2", features = ["derive"] }
 ml-kem = { version = "=0.3.8", default-features = false }
 
 [dev-dependencies]
-# Deterministic test vectors.
-proptest = "=1.11.0"
 # Async runtime for interop tests.
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 # base64 for Xray REALITY key encoding in interop configs (same version as lockfile).

@@ -19,4 +19,9 @@ windows-sys = { version = "=0.101.0", default-features = false, features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
 ] }
+# TOFU hash pin of wintun.dll (WINTUN-SEC-1, owner decision 27.12):
+# sha2 =0.10.9 is ALREADY in the lock graph (aeris-vmess/aeris-anytls;
+# DEPENDENCY-POLICY ledger entry PROTO-02 срез A) — reused pin, no new
+# graph nodes, no new upstream.
+sha2 = "=0.10.9"
 thiserror = "2"
