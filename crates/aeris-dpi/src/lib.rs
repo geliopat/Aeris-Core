@@ -178,6 +178,19 @@
 //!   find-or-touch with boot-second timestamps, rate-limited
 //!   inactivity purge (lifetime 0 = never expire, once per `now`);
 //!
+//! ## Scope of 10f (автоподбор + диагностика, DPI-04)
+//!
+//! - [`probe`]: probe model + history (10f-1) — the D-16 four HTTPS
+//!   targets (YouTube/GoogleVideo/Discord Gateway/Discord Voice API)
+//!   with the separate QUIC/UDP kinds (the D-16 anti-pattern guard:
+//!   kinds never merge), the gui-parity status quartet + deep-body
+//!   verdict shape, the pure classification mapping, the synchronous
+//!   `ProbeTransport` seam (decision D1 — the concrete HTTPS-over-
+//!   core-DIRECT transport lands in 10g), the configurable test set,
+//!   the bounded per-host history (decision D9) with the
+//!   `standard_hostkey`/`dissect_nld` key parity, and the
+//!   Proposal/manual-apply types (D4 — manual apply by default);
+//!
 //! ## Deliberate divergences (documented, D-36 discipline)
 //!
 //! 1. **Option surface = Windows (CYGWIN) build**: Linux/BSD-only
@@ -350,6 +363,7 @@ pub mod lua;
 pub mod lua_runtime;
 pub mod packet_queue;
 pub mod pipeline;
+pub mod probe;
 pub mod profile;
 pub mod protocol;
 pub mod quic;
