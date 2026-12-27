@@ -346,6 +346,245 @@ pub fn ipcache_get_ttl(
 }
 
 // ---------------------------------------------------------------------------
+// DNS-фид — parity `dns_extract_name`/`dns_skip_name`/`feed_dns_response`
+// (desync.c:1757-1896). 10e-единца UDP-1(c).
+// ---------------------------------------------------------------------------
+
+/// Паритет-ёмкость имени: `char name[256]` вызывающего (desync.c:1831).
+const DNS_NAME_MAX: usize = 256;
+
+/// Parity `dns_extract_name` (desync.c:1757-1794): извлечение имени
+/// из DNS-сообщения — реальные метки или указатель компрессии
+/// (`0xC0`-префикс, смещение ОТ НАЧАЛА СООБЩЕНИЯ); метки склеиваются
+/// через `.` в нижнем регистре. Возврат — смещение ПОСЛЕ имени
+/// (паритет `bptr ? a+2 : p+1`).
+///
+/// Дивергенции (структурные):
+/// - `data` — всё сообщение (паритет `b..e`), `pos` — смещение `a`;
+///   типизированный `Option<usize>` вместо NULL-возврата;
+/// - `name` — байтовый `Vec<u8>` (паритет `char name[256]`: сырые
+///   байты + `to_ascii_lowercase` по байту; гейты ёмкости сохранены —
+///   `DNS_NAME_MAX`); вызывающий обнуляет буфер ПЕРЕД каждым вызовом
+///   (паритет :1844 `*name = 0`) — здесь `clear()` внутри (эквивалент:
+///   при провале вызывающий сразу выходит); строковая конверсия —
+///   на стороне потребителя (прецедент TCP-лэйна `from_utf8_lossy`);
+/// - `tolower` — C-локаль ASCII-only → `to_ascii_lowercase`
+///   (прецедент `strncasestr`).
+fn dns_extract_name(data: &[u8], pos: usize, name: &mut Vec<u8>) -> Option<usize> {
+    // parity :1764: `if (!name_size) return NULL` — ёмкость фикс-
+    // константа (`DNS_NAME_MAX`), ноль недостижим.
+    name.clear();
+
+    // Граница: эталон при `a == e` читает байт ЗА границей, но ОБА
+    // пути дают NULL (:1769 `a+1>=e` / :1778 `p>=e`) — результат
+    // эквивалентен; Aeris за границу не читает (без UB-поверхности).
+    if pos >= data.len() {
+        return None;
+    }
+
+    // parity :1766-1776: указатель или реальное имя
+    let bptr = data[pos] & 0xC0 == 0xC0;
+    let mut p = if bptr {
+        // parity :1769: a+1 >= e → NULL
+        if pos + 1 >= data.len() {
+            return None;
+        }
+        // parity :1771: off = (*a & 0x3F)<<8 | a[1]
+        (usize::from(data[pos] & 0x3F) << 8) | usize::from(data[pos + 1])
+    } else {
+        // parity :1776: реальное имя
+        pos
+    };
+
+    // parity :1778: p >= e → NULL
+    if p >= data.len() {
+        return None;
+    }
+
+    // parity :1779-1790: обход меток
+    while data[p] != 0 {
+        if !name.is_empty() {
+            // parity :1781-1784: разделитель + гейт ёмкости
+            if name.len() >= DNS_NAME_MAX {
+                return None;
+            }
+            name.push(b'.');
+        }
+        // parity :1786-1787: mixed ptr+real не поддерживается
+        let y = data[p];
+        if y & 0xC0 != 0
+            || p + usize::from(y) + 1 >= data.len()
+            || usize::from(y) + 1 >= DNS_NAME_MAX - name.len()
+        {
+            return None;
+        }
+        // parity :1788: копия метки в нижнем регистре
+        p += 1;
+        for x in 0..usize::from(y) {
+            name.push(data[p + x].to_ascii_lowercase());
+        }
+        p += usize::from(y);
+    }
+
+    // parity :1791-1792: финальный гейт ёмкости + терминальный нуль
+    // (у `Vec<u8>` терминирования нет)
+    if name.len() >= DNS_NAME_MAX {
+        return None;
+    }
+    // parity :1793: bptr ? a+2 : p+1
+    Some(if bptr { pos + 2 } else { p + 1 })
+}
+
+/// Parity `dns_skip_name` (desync.c:1795-1819): ленивый пропуск имени
+/// — поддерживаются смешанные компрессированные/несжатые имена
+/// (:1797-1798). Дивергенция (структурная): курсор в лоб (`&mut &[u8]`)
+/// вместо пары `(*a, *len)` наружу.
+fn dns_skip_name(cur: &mut &[u8]) -> bool {
+    loop {
+        // parity :1801: *len < 2 → false
+        if cur.len() < 2 {
+            return false;
+        }
+        if cur[0] & 0xC0 == 0xC0 {
+            // parity :1802-1806: указатель — конец имени
+            *cur = &cur[2..];
+            break;
+        }
+        if cur[0] == 0 {
+            // parity :1808-1812: нулевая длина — конец имени
+            *cur = &cur[1..];
+            break;
+        }
+        // parity :1814-1816: метка
+        let y = usize::from(cur[0]);
+        if cur.len() < y + 1 {
+            return false;
+        }
+        *cur = &cur[y + 1..];
+    }
+    true
+}
+
+/// Parity `feed_dns_response` (desync.c:1821-1896): DNS-ответ →
+/// ipcache — вопросы типа A/AAAA (класс IN), ответы IN-класса с
+/// RDATA 4/16 байт. `now` — часы загрузки (инъекция `now_boot`,
+/// дисциплина [`PrologParams`]); DLOG-вызовы опущены
+/// (runtime-логирование — прецедент TLSDebug).
+///
+/// Дивергенция (структурная): `cache_hostname`/`ipcache`/`now` —
+/// явные параметры (эталон читает глобальные `params`/статик-кэш).
+///
+/// Стадия: публичная поверхность — подключение к UDP-лэйну
+/// (`udp_packet_play`) в 10e-единце UDP-1(d); прецедент —
+/// `udp_standard_protocol_probe` (UDP-1(b)).
+pub fn feed_dns_response(
+    ipcache: &mut IpCache,
+    cache_hostname: bool,
+    now: u64,
+    data: &[u8],
+) -> bool {
+    // parity :1823: кэш отключён — no-op с успехом
+    if !cache_hostname {
+        return true;
+    }
+
+    // parity :1833: минимум заголовка + флаг ответа
+    if data.len() < 12 || data[2] & 0x80 == 0 {
+        return false;
+    }
+    // parity :1834-1836: счётчики вопросов/ответов
+    let qcount = u16::from_be_bytes([data[4], data[5]]);
+    if qcount == 0 {
+        return false;
+    }
+    let acount = u16::from_be_bytes([data[6], data[7]]);
+    // parity :1838-1842: ответ без записей — false
+    if acount == 0 {
+        return false;
+    }
+
+    // parity :1843: a += 12; len -= 12
+    // parity :1844-1864: обход вопросов
+    let mut name = Vec::new();
+    let mut pos = 12usize;
+    for _ in 0..qcount {
+        // parity :1846: несколько запросов с именами не поддерживаются
+        // (паритет `if (*name)` — ПЕРВЫЙ байт имени)
+        if name.first().is_some_and(|&b| b != 0) {
+            return false;
+        }
+        // parity :1848: запоминаем исходное имя запроса
+        let Some(end) = dns_extract_name(data, pos, &mut name) else {
+            return false;
+        };
+        // parity :1849-1850: len -= p-a; QCLASS обязан быть IN (1)
+        if data.len() - end < 4 || data[end + 2] != 0 || data[end + 3] != 1 {
+            return false;
+        }
+        // parity :1851-1857: запрос обязан быть A или AAAA
+        let typ = u16::from_be_bytes([data[end], data[end + 1]]);
+        if typ != 1 && typ != 28 {
+            return false; // (DLOG опущен)
+        }
+        // parity :1863: a = p+4; len -= 4
+        pos = end + 4;
+    }
+    // parity :1865: имя так и не извлечено — false (паритет `!*name`)
+    if name.first().is_none_or(|&b| b == 0) {
+        return false;
+    }
+    // Дивергенция: байты → строка для кэша (прецедент TCP-лэйна —
+    // `String::from_utf8_lossy`, desync.rs ps.host); паритет кладёт в
+    // кэш сырые байты.
+    let name_str = String::from_utf8_lossy(&name);
+
+    // parity :1866-1894: обход ответов
+    let mut cur = &data[pos..];
+    for _ in 0..acount {
+        // parity :1868: пропуск имени записи
+        if !dns_skip_name(&mut cur) {
+            return false;
+        }
+        // parity :1869-1871: фикс-заголовок записи + RDATA-длина
+        if cur.len() < 10 {
+            return false;
+        }
+        let dlen = u16::from_be_bytes([cur[8], cur[9]]) as usize;
+        if cur.len() < dlen + 10 {
+            return false;
+        }
+        // parity :1872-1892: IN-класс + A/AAAA
+        if cur[2] == 0 && cur[3] == 1 {
+            let typ = u16::from_be_bytes([cur[0], cur[1]]);
+            match typ {
+                // parity :1877-1882: A — RDATA ровно 4 байта; при
+                // ином dlen — пропуск (паритет :1878)
+                1 if dlen == 4 => {
+                    // срез точно 4 байт (гейт выше) — unwrap
+                    // безопасен; порядок байт — network (паритет
+                    // `(struct in_addr *)(a+10)` без конверсий)
+                    let addr = IpAddrView::V4(cur[10..14].try_into().unwrap());
+                    ipcache_put_hostname(ipcache, addr, &name_str, false, cache_hostname, now);
+                }
+                // parity :1883-1888: AAAA — RDATA ровно 16 байт; при
+                // ином dlen — пропуск (паритет :1884)
+                28 if dlen == 16 => {
+                    let addr = IpAddrView::V6(cur[10..26].try_into().unwrap());
+                    ipcache_put_hostname(ipcache, addr, &name_str, false, cache_hostname, now);
+                }
+                // parity :1889-1890: прочие типы/размеры — пропуск
+                // (DLOG опущен)
+                _ => {}
+            }
+        }
+        // parity :1893: len -= 10+dlen; a += 10+dlen
+        cur = &cur[10 + dlen..];
+    }
+    // parity :1895
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Profile matching — parity `dp_match_data`/`dp_match`/`dp_find`
 // (desync.c:206-386). 10e-единца 4b(i).
 // ---------------------------------------------------------------------------
@@ -3765,6 +4004,309 @@ mod tests {
         let mut track5 = Track::fresh();
         ipcache_get_ttl(&cache, &mut track5, addr, None, false);
         assert_eq!(track5.incoming_ttl, 55);
+    }
+
+    // -- UDP-1(c): DNS-фид -------------------------------------------------
+
+    /// Конструктор DNS-сообщения: заголовок (QR=1) + счётчики +
+    /// секции вопросов/ответов.
+    fn dns_msg(qd: u16, an: u16, questions: &[u8], answers: &[u8]) -> Vec<u8> {
+        let mut m = vec![0x12, 0x34, 0x81, 0x80];
+        m.extend_from_slice(&qd.to_be_bytes());
+        m.extend_from_slice(&an.to_be_bytes());
+        m.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+        m.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+        m.extend_from_slice(questions);
+        m.extend_from_slice(answers);
+        m
+    }
+
+    /// Вопрос: метки + корневая метка + QTYPE + QCLASS IN.
+    fn dns_question(labels: &[&str], typ: u16) -> Vec<u8> {
+        let mut q = Vec::new();
+        for l in labels {
+            q.push(l.len() as u8);
+            q.extend_from_slice(l.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&typ.to_be_bytes());
+        q.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+        q
+    }
+
+    /// Запись ответа: указатель 0xC00C (на вопрос по офсету 12) +
+    /// TYPE + CLASS IN + TTL + RDLENGTH + RDATA.
+    fn dns_answer_ptr(typ: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut a = vec![0xC0, 0x0C];
+        a.extend_from_slice(&typ.to_be_bytes());
+        a.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+        a.extend_from_slice(&300u32.to_be_bytes()); // TTL
+        a.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        a.extend_from_slice(rdata);
+        a
+    }
+
+    #[test]
+    fn dns_extract_name_parity() {
+        // реальное имя: 3www6google3com0
+        let msg = dns_question(&["www", "google", "com"], 1);
+        let mut name = Vec::new();
+        let end = dns_extract_name(&msg, 0, &mut name).unwrap();
+        assert_eq!(std::str::from_utf8(&name).unwrap(), "www.google.com");
+        assert_eq!(end, 16); // 4+7+4+1 (паритет p+1)
+
+        // верхний регистр → нижний (tolower ASCII)
+        let mut upper = vec![3];
+        upper.extend_from_slice(b"WWW");
+        upper.push(0);
+        let mut name2 = Vec::new();
+        assert!(dns_extract_name(&upper, 0, &mut name2).is_some());
+        assert_eq!(name2, b"www");
+
+        // указатель: 0xC000 → цель офсет 0; возврат a+2 (:1793)
+        let mut ptr_msg = msg.clone();
+        ptr_msg.push(0xC0);
+        ptr_msg.push(0x00);
+        let mut name3 = Vec::new();
+        let end3 = dns_extract_name(&ptr_msg, msg.len(), &mut name3).unwrap();
+        assert_eq!(std::str::from_utf8(&name3).unwrap(), "www.google.com");
+        assert_eq!(end3, msg.len() + 2);
+
+        // указатель вне сообщения → None (:1778)
+        let far = [0xC0, 0xFF];
+        let mut name4 = Vec::new();
+        assert!(dns_extract_name(&far, 0, &mut name4).is_none());
+
+        // одинокий 0xC0 (a+1 >= e) → None (:1769)
+        let lone = [0xC0];
+        let mut name5 = Vec::new();
+        assert!(dns_extract_name(&lone, 0, &mut name5).is_none());
+
+        // pos == len → None (граница: паритет-эквивалент NULL)
+        let mut name6 = Vec::new();
+        assert!(dns_extract_name(&msg, msg.len(), &mut name6).is_none());
+
+        // смешанный ptr+real: метка с 0xC0-битом после реальной → None
+        // (:1787)
+        let mixed = [3, b'w', b'w', b'w', 0xC2, b'a', b'b'];
+        let mut name7 = Vec::new();
+        assert!(dns_extract_name(&mixed, 0, &mut name7).is_none());
+
+        // метка заявляет больше, чем осталось в сообщении → None (:1787)
+        let short_label = [63];
+        let mut name8 = Vec::new();
+        assert!(dns_extract_name(&short_label, 0, &mut name8).is_none());
+
+        // пустое имя (корневая метка) → успех, пустой вектор, end = 1
+        let root = [0x00, 0xAB];
+        let mut name9 = Vec::new();
+        let end9 = dns_extract_name(&root, 0, &mut name9).unwrap();
+        assert!(name9.is_empty());
+        assert_eq!(end9, 1);
+
+        // ёмкость (гейт :1787 консервативен: `>=`): 3 метки по 63 —
+        // влезает (191 = 3*63 + 2 точки); 4-я метка → None
+        let mk = |n: usize| {
+            let mut v = Vec::new();
+            for _ in 0..n {
+                v.push(63);
+                v.extend(std::iter::repeat_n(b'a', 63));
+            }
+            v.push(0);
+            v
+        };
+        let mut name10 = Vec::new();
+        assert!(dns_extract_name(&mk(4), 0, &mut name10).is_none());
+        let big3 = mk(3);
+        let mut name11 = Vec::new();
+        let end11 = dns_extract_name(&big3, 0, &mut name11).unwrap();
+        assert_eq!(name11.len(), 191);
+        assert_eq!(end11, big3.len()); // корень на big3.len()-1; p+1
+    }
+
+    #[test]
+    fn dns_skip_name_parity() {
+        // корневая метка — конец (:1808-1812); паритет пропускает
+        // ровно 1 байт (нулевую метку), остаток — за именем
+        let mut cur: &[u8] = &[0, 0xAB];
+        assert!(dns_skip_name(&mut cur));
+        assert_eq!(cur, &[0xAB]);
+        // указатель — конец (:1802-1806)
+        let mut cur2: &[u8] = &[0xC0, 0x0C, 0xAB];
+        assert!(dns_skip_name(&mut cur2));
+        assert_eq!(cur2, &[0xAB]);
+        // метка + корень
+        let mut cur3: &[u8] = b"\x03www\x00rest";
+        assert!(dns_skip_name(&mut cur3));
+        assert_eq!(cur3, b"rest");
+        // смешанное: метка, затем указатель (:1797-1798)
+        let mut cur4: &[u8] = b"\x03www\xc0\x0c";
+        assert!(dns_skip_name(&mut cur4));
+        assert!(cur4.is_empty());
+        // len < 2 → false (:1801)
+        let mut cur5: &[u8] = &[0xC0];
+        assert!(!dns_skip_name(&mut cur5));
+        // метка переполняет len → false (:1814)
+        let mut cur6: &[u8] = &[0x3F, b'a'];
+        assert!(!dns_skip_name(&mut cur6));
+    }
+
+    #[test]
+    fn feed_dns_response_parity() {
+        let q = dns_question(&["www", "google", "com"], 1);
+        let a_rec = dns_answer_ptr(1, &[1, 2, 3, 4]);
+        let msg = dns_msg(1, 1, &q, &a_rec);
+
+        // A-запись → кэш; паритет :1881 (hostname_is_ip = false) +
+        // инъекция часов (now = 100)
+        let mut cache = IpCache::new();
+        assert!(feed_dns_response(&mut cache, true, 100, &msg));
+        assert_eq!(
+            ipcache_get_hostname(&cache, IpAddrView::V4([1, 2, 3, 4]), true),
+            Some(("www.google.com", false))
+        );
+        let item = cache.find(IpAddrView::V4([1, 2, 3, 4]), None).unwrap();
+        assert!(!item.hostname_is_ip);
+        assert_eq!(item.last, 100);
+
+        // AAAA-запись → кэш (:1883-1888)
+        let aaaa = dns_answer_ptr(28, &[0xAA; 16]);
+        let msg6 = dns_msg(1, 1, &q, &aaaa);
+        let mut cache6 = IpCache::new();
+        assert!(feed_dns_response(&mut cache6, true, 100, &msg6));
+        assert_eq!(
+            ipcache_get_hostname(&cache6, IpAddrView::V6([0xAA; 16]), true),
+            Some(("www.google.com", false))
+        );
+
+        // cache_hostname=false → no-op с успехом (:1823)
+        let mut cache_off = IpCache::new();
+        assert!(feed_dns_response(&mut cache_off, false, 100, &msg));
+        assert!(cache_off.is_empty());
+
+        // QR=0 → false (:1833)
+        let mut noqr = msg.clone();
+        noqr[2] = 0x01;
+        assert!(!feed_dns_response(&mut cache, true, 100, &noqr));
+
+        // len < 12 → false (:1833)
+        assert!(!feed_dns_response(&mut cache, true, 100, &msg[..11]));
+
+        // qcount=0 → false (:1835)
+        let mut q0 = msg.clone();
+        q0[4] = 0;
+        q0[5] = 0;
+        assert!(!feed_dns_response(&mut cache, true, 100, &q0));
+
+        // acount=0 → false (:1838-1842)
+        let mut a0 = msg.clone();
+        a0[6] = 0;
+        a0[7] = 0;
+        assert!(!feed_dns_response(&mut cache, true, 100, &a0));
+
+        // тип запроса MX (15) — не A/AAAA → false (:1853-1857)
+        let q_mx = dns_question(&["www", "google", "com"], 15);
+        let msg_mx = dns_msg(1, 1, &q_mx, &a_rec);
+        assert!(!feed_dns_response(&mut cache, true, 100, &msg_mx));
+
+        // QCLASS != IN → false (:1850)
+        let mut q_cls = q.clone();
+        let qlen = q.len();
+        q_cls[qlen - 1] = 0x03; // низший байт класса
+        let msg_cls = dns_msg(1, 1, &q_cls, &a_rec);
+        assert!(!feed_dns_response(&mut cache, true, 100, &msg_cls));
+
+        // мульти-запрос с именами → false (:1846)
+        let q2 = dns_question(&["example", "com"], 1);
+        let mut qs = q.clone();
+        qs.extend_from_slice(&q2);
+        let msg_mq = dns_msg(2, 1, &qs, &a_rec);
+        assert!(!feed_dns_response(&mut cache, true, 100, &msg_mq));
+
+        // корневой вопрос (пустое имя) → после цикла :1865 false
+        let q_root = [0x00, 0x00, 0x01, 0x00, 0x01]; // корень + тип 1 + класс 1
+        let msg_root = dns_msg(1, 1, &q_root, &a_rec);
+        assert!(!feed_dns_response(&mut cache, true, 100, &msg_root));
+
+        // имя вопроса через указатель вне сообщения → false (:1778 через
+        // :1848)
+        let q_far = [0xC0, 0xFF, 0x00, 0x01, 0x00, 0x01];
+        let msg_far = dns_msg(1, 1, &q_far, &a_rec);
+        assert!(!feed_dns_response(&mut cache, true, 100, &msg_far));
+
+        // ответ: класс != IN → запись пропущена, true (:1872)
+        let mut a_cls2 = dns_answer_ptr(1, &[9, 9, 9, 9]);
+        a_cls2[5] = 0x02; // CLASS != IN
+        let msg_ans_cls = dns_msg(1, 1, &q, &a_cls2);
+        let mut cache2 = IpCache::new();
+        assert!(feed_dns_response(&mut cache2, true, 100, &msg_ans_cls));
+        assert!(cache2.is_empty());
+
+        // ответ: тип TXT (16), IN → пропуск по умолчанию, true
+        // (:1889-1890)
+        let a_txt = dns_answer_ptr(16, &[1, 2, 3, 4]);
+        let msg_txt = dns_msg(1, 1, &q, &a_txt);
+        let mut cache3 = IpCache::new();
+        assert!(feed_dns_response(&mut cache3, true, 100, &msg_txt));
+        assert!(cache3.is_empty());
+
+        // A с dlen != 4 → пропуск (:1878)
+        let a_bad_dlen = dns_answer_ptr(1, &[1, 2, 3]);
+        let msg_bad = dns_msg(1, 1, &q, &a_bad_dlen);
+        let mut cache4 = IpCache::new();
+        assert!(feed_dns_response(&mut cache4, true, 100, &msg_bad));
+        assert!(cache4.is_empty());
+
+        // AAAA с dlen != 16 → пропуск (:1884)
+        let a_bad6 = dns_answer_ptr(28, &[0xAA; 4]);
+        let msg_bad6 = dns_msg(1, 1, &q, &a_bad6);
+        let mut cache5 = IpCache::new();
+        assert!(feed_dns_response(&mut cache5, true, 100, &msg_bad6));
+        assert!(cache5.is_empty());
+
+        // усечённый фикс-заголовок ответа → false (:1869)
+        let msg_trunc = dns_msg(1, 1, &q, &[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        assert!(!feed_dns_response(&mut cache, true, 100, &msg_trunc));
+
+        // dlen превышает остаток → false (:1871)
+        let mut a_big = dns_answer_ptr(1, &[1, 2, 3, 4]);
+        a_big[11] = 0x40; // RDLENGTH = 64 > остаток
+        let msg_big = dns_msg(1, 1, &q, &a_big);
+        assert!(!feed_dns_response(&mut cache, true, 100, &msg_big));
+
+        // имя ответа РЕАЛЬНЫМИ метками (не указатель)
+        let mut ans_real = Vec::new();
+        for label in ["www", "google", "com"] {
+            ans_real.push(label.len() as u8);
+            ans_real.extend_from_slice(label.as_bytes());
+        }
+        ans_real.push(0); // корень
+        ans_real.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
+        ans_real.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+        ans_real.extend_from_slice(&300u32.to_be_bytes()); // TTL
+        ans_real.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH
+        ans_real.extend_from_slice(&[5, 6, 7, 8]);
+        let msg_real = dns_msg(1, 1, &q, &ans_real);
+        let mut cache7 = IpCache::new();
+        assert!(feed_dns_response(&mut cache7, true, 100, &msg_real));
+        assert_eq!(
+            ipcache_get_hostname(&cache7, IpAddrView::V4([5, 6, 7, 8]), true),
+            Some(("www.google.com", false))
+        );
+
+        // два ответа (A + AAAA) — учёт смещений :1893
+        let two = [a_rec.as_slice(), aaaa.as_slice()].concat();
+        let msg_two = dns_msg(1, 2, &q, &two);
+        let mut cache8 = IpCache::new();
+        assert!(feed_dns_response(&mut cache8, true, 100, &msg_two));
+        assert_eq!(
+            ipcache_get_hostname(&cache8, IpAddrView::V4([1, 2, 3, 4]), true),
+            Some(("www.google.com", false))
+        );
+        assert_eq!(
+            ipcache_get_hostname(&cache8, IpAddrView::V6([0xAA; 16]), true),
+            Some(("www.google.com", false))
+        );
     }
 
     // -- play prolog (10e-единца 4b-ii-b) ------------------------------
