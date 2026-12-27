@@ -627,6 +627,71 @@ impl ConfigDocument {
                 &["off", "proxy-only", "strict", "persistent"],
             )?;
         }
+        // zapret: the Aeris-specific ZAPRET-outbound section
+        // (CONFIGURATION §7; the D-31 outbound form; D-55 closes
+        // TBD №3). The kill-switch precedent: an absent or null
+        // section is not set — the semantic-layer defaults land in
+        // the core bridge (10g-2), NOT here (this is structural
+        // validation only). Enums match case-insensitively (the
+        // house grammar shape); unknown spellings fail closed
+        // (D-35). Diagnostics carry field paths only.
+        if let Some(value) = root.get("zapret").filter(|v| !v.is_null()) {
+            let zapret = mapping(value, "zapret")?;
+            enum_field_ci(zapret, "mode", &["direct-only", "list-based"])?;
+            enum_field_ci(zapret, "strategy-mode", &["strict-split", "full-bypass"])?;
+            optional_bool_field(zapret, "standalone")?;
+            // strategies: a list of records {id*, source?, args?} —
+            // the declarative token surface of D-31 (BAT-стратегии
+            // как декларативные наборы). Token grammar validation
+            // lands with the engine build (runtime 10g-2); the
+            // structural layer checks shapes only (the rules
+            // precedent).
+            if let Some(strategies) = zapret.get("strategies").filter(|v| !v.is_null()) {
+                for item in sequence(strategies, "zapret.strategies")? {
+                    let strategy = mapping(item, "zapret.strategies")?;
+                    required(strategy, "id", "zapret.strategies.id")?;
+                    optional_string_field(strategy, "source")?;
+                    if let Some(args) = strategy.get("args").filter(|v| !v.is_null()) {
+                        for arg in sequence(args, "zapret.strategies.args")? {
+                            nonempty(arg, "zapret.strategies.args")?;
+                        }
+                    }
+                }
+            }
+            // lists: include/exclude/auto — string references to
+            // sources (the 10b sources model: file/inline, Origin
+            // provenance — runtime layer); the exclusions-first
+            // ordering (DPI-03) is runtime.
+            if let Some(lists) = zapret.get("lists").filter(|v| !v.is_null()) {
+                let lists = mapping(lists, "zapret.lists")?;
+                for field in ["include", "exclude", "auto"] {
+                    string_list(lists, field)?;
+                }
+            }
+            // engine: the §7 timeout surface. ctrack-timeouts parity
+            // with the engine `--ctrack-timeouts` defaults
+            // (60/300/60/60 — semantic layer); non-negative u32
+            // integers (the proxy-groups interval/timeout and
+            // tolerance precedents).
+            if let Some(engine) = zapret.get("engine").filter(|v| !v.is_null()) {
+                let engine = mapping(engine, "zapret.engine")?;
+                if let Some(timeouts) = engine.get("ctrack-timeouts").filter(|v| !v.is_null()) {
+                    let timeouts = mapping(timeouts, "zapret.engine.ctrack-timeouts")?;
+                    for (field, path) in [
+                        ("syn", "zapret.engine.ctrack-timeouts.syn"),
+                        ("est", "zapret.engine.ctrack-timeouts.est"),
+                        ("fin", "zapret.engine.ctrack-timeouts.fin"),
+                        ("udp", "zapret.engine.ctrack-timeouts.udp"),
+                    ] {
+                        if timeouts.get(field).is_some_and(|value| {
+                            value.as_u64().is_none_or(|n| u32::try_from(n).is_err())
+                        }) {
+                            return Err(shape(path));
+                        }
+                    }
+                }
+            }
+        }
         if let Some(value) = root.get("dns") {
             let dns = mapping(value, "dns")?;
             // DNSMode unmarshals case-insensitively; the pinned reference
@@ -796,6 +861,7 @@ impl ConfigDocument {
             "profile",
             "tun",
             "kill-switch",
+            "zapret",
             "dns",
             "hosts",
             "proxies",

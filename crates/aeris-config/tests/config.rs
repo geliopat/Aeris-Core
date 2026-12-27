@@ -148,6 +148,137 @@ fn accepts_kill_switch_modes_per_c5b_contract() {
 }
 
 #[test]
+fn accepts_zapret_section_schema_per_d55() {
+    // The ZAPRET-outbound section (CONFIGURATION §7; D-55 closes
+    // TBD №3): the full schema shape validates, and `zapret` counts
+    // as a CHECKED top-level field.
+    let source = format!(
+        "zapret:\n  mode: direct-only\n  strategy-mode: strict-split\n  standalone: false\n  strategies:\n    - id: youtube-discord-standard\n      source: flowseal@25e5ea9\n    - id: custom-1\n      args: [\"--filter-tcp=443\", \"--lua-desync=fake\"]\n  lists:\n    include: [\"split-list.txt\"]\n    exclude: [\"exclude-list.txt\"]\n    auto: [\"auto-list.txt\"]\n  engine:\n    ctrack-timeouts: {{ syn: 60, est: 300, fin: 60, udp: 60 }}\n{}",
+        include_str!("fixtures/basic.yaml")
+    );
+    let document = parse(&source);
+    let report = document
+        .check()
+        .expect("the full D-55 schema must validate");
+    assert_eq!(report.unchecked_top_level_fields, 0);
+
+    // Every field individually optional (absent = not set; the
+    // semantic-layer defaults land in the core bridge 10g-2).
+    for partial in [
+        "zapret:\n  mode: list-based\n",
+        "zapret:\n  strategy-mode: full-bypass\n",
+        "zapret:\n  standalone: true\n",
+        "zapret:\n  strategies: []\n",
+        "zapret:\n  lists: {}\n",
+        "zapret:\n  engine: {}\n",
+        "zapret:\n  engine:\n    ctrack-timeouts: { syn: 1, est: 2, fin: 3, udp: 4 }\n",
+    ] {
+        let source = format!("{partial}{}", include_str!("fixtures/basic.yaml"));
+        let document = parse(&source);
+        document
+            .check()
+            .unwrap_or_else(|err| panic!("{partial:?} must validate: {err}"));
+    }
+}
+
+#[test]
+fn zapret_enums_match_case_insensitively() {
+    // The house enum grammar shape (kill-switch/tun precedent).
+    for variant in [
+        "zapret:\n  mode: DIRECT-ONLY\n",
+        "zapret:\n  mode: List-Based\n",
+        "zapret:\n  strategy-mode: STRICT-SPLIT\n",
+        "zapret:\n  strategy-mode: Full-Bypass\n",
+    ] {
+        let source = format!("{variant}{}", include_str!("fixtures/basic.yaml"));
+        let document = parse(&source);
+        document
+            .check()
+            .unwrap_or_else(|err| panic!("{variant:?} must be accepted: {err}"));
+    }
+    // Unknown spellings fail closed (D-35) — they never silently
+    // select a different scope or strategy application.
+    for bad in [
+        "zapret:\n  mode: permissive\n",
+        "zapret:\n  mode: direct\n",
+        "zapret:\n  strategy-mode: split\n",
+        "zapret:\n  strategy-mode: bypass\n",
+    ] {
+        let source = format!("{bad}{}", include_str!("fixtures/basic.yaml"));
+        assert!(parse(&source).check().is_err(), "{bad:?} must fail closed");
+    }
+    // A non-string enum value fails closed.
+    let source = format!(
+        "zapret:\n  mode: 42\n{}",
+        include_str!("fixtures/basic.yaml")
+    );
+    assert!(parse(&source).check().is_err());
+}
+
+#[test]
+fn zapret_section_absent_or_null_is_unset() {
+    // The kill-switch precedent: an absent or null section is not
+    // set (the semantic-layer defaults resolve downstream).
+    let document = parse(include_str!("fixtures/basic.yaml"));
+    document
+        .check()
+        .expect("basic fixture carries no zapret section");
+    let source = format!("zapret:\n{}", include_str!("fixtures/basic.yaml"));
+    let document = parse(&source);
+    document
+        .check()
+        .expect("null zapret section treated as unset");
+    // A non-mapping section fails closed.
+    let source = format!("zapret: strict\n{}", include_str!("fixtures/basic.yaml"));
+    assert!(parse(&source).check().is_err());
+}
+
+#[test]
+fn zapret_bad_shapes_fail_closed() {
+    // Diagnostics carry field paths only (the house discipline).
+    let cases = [
+        // strategies: not a list
+        "zapret:\n  strategies: bogus\n",
+        // strategy record: missing id / empty id / non-mapping
+        "zapret:\n  strategies:\n    - source: x\n",
+        "zapret:\n  strategies:\n    - id: \"\"\n",
+        "zapret:\n  strategies:\n    - 42\n",
+        // strategy args: empty item / non-string item / non-list
+        "zapret:\n  strategies:\n    - id: a\n      args: [\"\"]\n",
+        "zapret:\n  strategies:\n    - id: a\n      args: [42]\n",
+        "zapret:\n  strategies:\n    - id: a\n      args: bogus\n",
+        // lists: non-mapping / non-list member / empty member
+        "zapret:\n  lists: bogus\n",
+        "zapret:\n  lists:\n    include: bogus\n",
+        "zapret:\n  lists:\n    include: [\"\"]\n",
+        "zapret:\n  lists:\n    exclude: [42]\n",
+        // standalone: non-bool
+        "zapret:\n  standalone: yes\n",
+        // engine: non-mapping / timeouts non-mapping / bad values
+        "zapret:\n  engine: bogus\n",
+        "zapret:\n  engine:\n    ctrack-timeouts: bogus\n",
+        "zapret:\n  engine:\n    ctrack-timeouts: { syn: -1 }\n",
+        "zapret:\n  engine:\n    ctrack-timeouts: { syn: 60.5 }\n",
+        "zapret:\n  engine:\n    ctrack-timeouts: { syn: 4294967296 }\n",
+        "zapret:\n  engine:\n    ctrack-timeouts: { syn: bogus }\n",
+    ];
+    for case in cases {
+        let source = format!("{case}{}", include_str!("fixtures/basic.yaml"));
+        assert!(parse(&source).check().is_err(), "{case:?} must fail closed");
+    }
+    // Null nested fields are treated as not set (the house
+    // null-equals-unset discipline).
+    let source = format!(
+        "zapret:\n  mode: direct-only\n  strategies:\n  lists:\n  engine:\n{}",
+        include_str!("fixtures/basic.yaml")
+    );
+    let document = parse(&source);
+    document
+        .check()
+        .expect("null nested zapret fields treated as unset");
+}
+
+#[test]
 fn accepts_explicit_null_list_fields_from_flclashx_reference() {
     // FlClashX emits explicit `null` for unused list fields
     // (`direct-nameserver: null`, `nameserver-policy: null`, ...); the
