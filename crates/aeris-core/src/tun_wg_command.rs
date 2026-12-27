@@ -299,6 +299,11 @@ pub fn run_tun_wg(args: &[OsString]) -> ExitCode {
         }
     };
     println!("wintun.dll: {}", source.label());
+    // The Wintun log bridge (C.7e e-2; the single set_logger call in
+    // the tun composition — C.5d wiring point): driver logs flow into
+    // the kernel log channel; the guard detaches the callback on
+    // every exit path (the completion discipline).
+    let _wintun_log_bridge = crate::log::install_wintun_bridge(&library);
     let occupied = match occupied_adapter_names() {
         Ok(names) => names,
         Err(error) => {

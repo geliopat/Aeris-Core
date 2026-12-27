@@ -18,6 +18,11 @@
 //!   (parity A8.4, owner decision 26.12) — the diagnostic foreground
 //!   run of the tunnel profile over [`tun_wg`] with the graceful stop
 //!   discipline (duration watchdog + console handler).
+//! - [`log`]: the kernel log channel (C.7e e-2, the minimal OBS-01
+//!   subset): typed levels, the bounded buffer with the drop counter,
+//!   the redaction hook, the backend attach point, and the Wintun
+//!   bridge guard (the single `set_logger` call in the tun
+//!   composition).
 //!
 //! The split keeps the binary a thin CLI over the library: the
 //! pipeline and the runtime are public components of the crate
@@ -25,6 +30,7 @@
 //! tests), not dead code awaiting a caller.
 
 mod console_ctrl;
+pub mod log;
 pub mod tun_bridge;
 pub mod tun_command;
 pub mod tun_pipeline;
