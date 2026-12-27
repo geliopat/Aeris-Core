@@ -223,7 +223,7 @@ mod tests {
 
     /// Дренаж команд `open_stream` (SYN + SetBuffering) до первой DATA.
     async fn drain_until_data(
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::session::WriteCmd>,
+        rx: &mut tokio::sync::mpsc::Receiver<crate::session::WriteCmd>,
     ) -> Vec<u8> {
         use crate::session::WriteCmd;
         loop {
@@ -238,7 +238,7 @@ mod tests {
     /// Тестовый стрим + канал команд writer'у (байтовые ассерты `send`).
     fn make_test_stream_with_rx() -> (
         AnytlsStream,
-        tokio::sync::mpsc::UnboundedReceiver<crate::session::WriteCmd>,
+        tokio::sync::mpsc::Receiver<crate::session::WriteCmd>,
     ) {
         // AnytlsStream неконструируем извне крейта (приватные поля) —
         // тесты конструктора живут внутри сессии; здесь — обход через
@@ -246,8 +246,9 @@ mod tests {
         use crate::padding::PaddingScheme;
         use crate::session::SessionInner;
         use tokio::sync::mpsc;
-        let (write_tx, write_rx) = mpsc::unbounded_channel();
-        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        // Bounded-каналы с прод-потолками (AGENTS §4).
+        let (write_tx, write_rx) = mpsc::channel(crate::session::WRITE_QUEUE_CAPACITY);
+        let (events_tx, _events_rx) = mpsc::channel(crate::session::EVENT_QUEUE_CAPACITY);
         let scheme = std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(
             PaddingScheme::default_scheme().unwrap(),
         )));

@@ -57,7 +57,9 @@ pub async fn connect(
         PaddingScheme::default_scheme()?,
     )));
 
-    let (events_tx, events_rx) = mpsc::unbounded_channel();
+    // Bounded-очередь событий (AGENTS §4; переполнение — дроп
+    // уведомления, решение владельца 27.12 по ANYTLS-BUF-1).
+    let (events_tx, events_rx) = mpsc::channel(session::EVENT_QUEUE_CAPACITY);
     let inner = Arc::new(ClientInner {
         server_addr,
         tls: (*tls).clone(),
@@ -153,7 +155,9 @@ pub(crate) async fn start_session(
     seq: u64,
 ) -> Result<Arc<Session>> {
     let (read_half, write_half) = tokio::io::split(tls_stream);
-    let (write_tx, write_rx) = mpsc::unbounded_channel();
+    // Bounded-очередь команд writer'а (AGENTS §4; переполнение —
+    // типизированный QueueFull, решение владельца 27.12).
+    let (write_tx, write_rx) = mpsc::channel(session::WRITE_QUEUE_CAPACITY);
     let sess_inner = Arc::new(SessionInner::new(
         seq,
         write_tx,

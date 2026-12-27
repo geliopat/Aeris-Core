@@ -41,6 +41,12 @@ pub enum ErrorKind {
     /// practically unreachable (4 billion streams per session); fail-closed
     /// instead of silent reuse of the reserved control sid.
     Exhausted,
+    /// Internal queue overflow (AGENTS §4 bounded queues; owner decision
+    /// 27.12 — ANYTLS-BUF-1): the consumer is too slow or the peer floods
+    /// the session; a typed error instead of unbounded buffering. Data
+    /// paths fail closed; the event-queue policy is drop (documented at
+    /// the send sites).
+    QueueFull,
     /// Operation timed out (SYN-watcher, handshake, control-frame write).
     Timeout,
     /// Underlying transport / stream error.
@@ -66,6 +72,7 @@ impl ErrorKind {
             Self::RemoteStreamError => "remote_stream_error",
             Self::Closed => "closed",
             Self::Exhausted => "exhausted",
+            Self::QueueFull => "queue_full",
             Self::Timeout => "timeout",
             Self::Io => "io",
             Self::Tls => "tls",

@@ -75,7 +75,7 @@ pub(crate) struct ClientInner {
     /// `atomic.Pointer[PaddingFactory]`; snapshot на каждый `writeConn`).
     pub(crate) scheme: Arc<tokio::sync::RwLock<Arc<PaddingScheme>>>,
     pub(crate) seq_counter: AtomicU64,
-    pub(crate) events_tx: mpsc::UnboundedSender<ClientEvent>,
+    pub(crate) events_tx: mpsc::Sender<ClientEvent>,
     pub(crate) state: Mutex<ClientState>,
     pub(crate) die: AtomicBool,
 }
@@ -304,10 +304,7 @@ impl std::fmt::Debug for AnytlsClient {
 
 /// Таск-супервайзер пула: `SessionDied` → удалить из реестров;
 /// `StreamClosed` → пул (или закрытие сессии при `disable_reuse`).
-pub(crate) async fn supervisor_task(
-    inner: Arc<ClientInner>,
-    mut rx: mpsc::UnboundedReceiver<ClientEvent>,
-) {
+pub(crate) async fn supervisor_task(inner: Arc<ClientInner>, mut rx: mpsc::Receiver<ClientEvent>) {
     while let Some(ev) = rx.recv().await {
         match ev {
             ClientEvent::SessionDied(seq) => inner.forget_session(seq),

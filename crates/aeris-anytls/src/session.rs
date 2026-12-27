@@ -63,6 +63,24 @@ pub const SYN_WATCHER_TIMEOUT: Duration = Duration::from_secs(3);
 /// TLS-стрим поверх TCP (тип транспорта сессии).
 pub type TlsTcpStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
 
+/// Потолки очередей (AGENTS §4 «bounded queues»; решение владельца
+/// 27.12 по ANYTLS-BUF-1 — щедрые потолки + документированная политика
+/// переполнения по месту). Счёт — СООБЩЕНИЯ: размер одного сообщения
+/// ограничен API вызывающей стороны (`write`/PSH-кадры ≤ `MAX_FRAME_DATA_LEN`
+/// на кадр), накопление неограниченным быть не может.
+///
+/// Политика переполнения:
+/// * пути ДАННЫХ (`WRITE_QUEUE_CAPACITY`, `STREAM_QUEUE_CAPACITY`) —
+///   fail-closed: типизированная ошибка [`ErrorKind::QueueFull`]
+///   (переполнение стрима убивает стрим, не сессию);
+/// * очередь СОБЫТИЙ (`EVENT_QUEUE_CAPACITY`) — уведомления пула дропаются
+///   (состояние сходится путями `SessionDied`/`forget_session`).
+pub(crate) const WRITE_QUEUE_CAPACITY: usize = 512;
+/// Потолки очередей (см. [`WRITE_QUEUE_CAPACITY`]): per-stream данные.
+pub(crate) const STREAM_QUEUE_CAPACITY: usize = 256;
+/// Потолки очередей (см. [`WRITE_QUEUE_CAPACITY`]): события клиента.
+pub(crate) const EVENT_QUEUE_CAPACITY: usize = 256;
+
 // ---------------------------------------------------------------------------
 // Команды writer-таску
 // ---------------------------------------------------------------------------
@@ -132,15 +150,21 @@ impl StreamDeath {
 
 /// Запись реестра стримов: канал данных + смерть.
 pub(crate) struct StreamState {
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Bounded (AGENTS §4; [`STREAM_QUEUE_CAPACITY`]): переполнение —
+    /// смерть стрима ([`ErrorKind::QueueFull`]), см. `push_to_stream`.
+    tx: mpsc::Sender<Vec<u8>>,
     death: Arc<StreamDeath>,
 }
 
 /// Разделяемое состояние сессии (владеют: сессия, стримы, таски).
 pub(crate) struct SessionInner {
     seq: u64,
-    write_tx: mpsc::UnboundedSender<WriteCmd>,
-    events_tx: mpsc::UnboundedSender<ClientEvent>,
+    /// Bounded (AGENTS §4; [`WRITE_QUEUE_CAPACITY`]): переполнение —
+    /// типизированная ошибка ([`ErrorKind::QueueFull`]).
+    write_tx: mpsc::Sender<WriteCmd>,
+    /// Bounded (AGENTS §4; [`EVENT_QUEUE_CAPACITY`]): переполнение —
+    /// дроп уведомления (пул сходится `SessionDied`-путями).
+    events_tx: mpsc::Sender<ClientEvent>,
     streams: Mutex<HashMap<u32, Arc<StreamState>>>,
     /// Следующий sid (старт 1; 0 — зарезервирован под контрольные кадры).
     next_sid: AtomicU32,
@@ -169,8 +193,8 @@ pub(crate) struct SessionInner {
 impl SessionInner {
     pub(crate) fn new(
         seq: u64,
-        write_tx: mpsc::UnboundedSender<WriteCmd>,
-        events_tx: mpsc::UnboundedSender<ClientEvent>,
+        write_tx: mpsc::Sender<WriteCmd>,
+        events_tx: mpsc::Sender<ClientEvent>,
         scheme_store: Arc<tokio::sync::RwLock<Arc<PaddingScheme>>>,
         control_write_timeout: Duration,
     ) -> Self {
@@ -231,10 +255,12 @@ impl SessionInner {
 
     /// Контрольный кадр в writer (ошибка канала = writer мёртв = сессия
     /// при смерти; mihomo `writeControlFrame` ошибка → `Close`).
+    /// Переполнение bounded-очереди — типизированный [`ErrorKind::QueueFull`]
+    /// (решение владельца 27.12: fail-closed, не неограниченный буфер).
     pub(crate) fn write_control(&self, cmd: Command, sid: u32, data: Vec<u8>) -> Result<()> {
         self.write_tx
-            .send(WriteCmd::Control { cmd, sid, data })
-            .map_err(|_| Error::new(ErrorKind::Closed, "session writer died"))
+            .try_send(WriteCmd::Control { cmd, sid, data })
+            .map_err(|err| map_write_queue_error(err, "session writer queue overflow"))
     }
 
     /// Пустой контроль-кадр (SYN/FIN/HeartResponse).
@@ -244,14 +270,14 @@ impl SessionInner {
 
     pub(crate) fn set_buffering(&self, enabled: bool) -> Result<()> {
         self.write_tx
-            .send(WriteCmd::SetBuffering(enabled))
-            .map_err(|_| Error::new(ErrorKind::Closed, "session writer died"))
+            .try_send(WriteCmd::SetBuffering(enabled))
+            .map_err(|err| map_write_queue_error(err, "session writer queue overflow"))
     }
 
     pub(crate) fn write_data(&self, sid: u32, data: Vec<u8>) -> Result<()> {
         self.write_tx
-            .send(WriteCmd::Data { sid, data })
-            .map_err(|_| Error::new(ErrorKind::Closed, "session writer died"))
+            .try_send(WriteCmd::Data { sid, data })
+            .map_err(|err| map_write_queue_error(err, "session writer queue overflow"))
     }
 
     /// SYNACK received: снять текущий watcher (любой SYNACK — mihomo).
@@ -262,10 +288,12 @@ impl SessionInner {
     }
 
     /// Событие «стрим закрыт» (пул; только если сессия жива — mihomo
-    /// `dieHook`: `if !session.IsClosed()`).
+    /// `dieHook`: `if !session.IsClosed()`). Очередь событий bounded:
+    /// переполнение — дроп уведомления (решение владельца 27.12; пул
+    /// сходится путями `SessionDied`/`forget_session`).
     fn emit_stream_closed(&self) {
         if !self.is_closed() {
-            let _ = self.events_tx.send(ClientEvent::StreamClosed(self.seq));
+            let _ = self.events_tx.try_send(ClientEvent::StreamClosed(self.seq));
         }
     }
 
@@ -298,8 +326,44 @@ impl SessionInner {
         }
         self.writer_wake.notify_one();
         self.recv_wake.notify_one();
-        // 3. Клиенту — очистка реестров.
-        let _ = self.events_tx.send(ClientEvent::SessionDied(self.seq));
+        // 3. Клиенту — очистка реестров (очередь событий bounded:
+        //    переполнение — дроп, см. [`Self::emit_stream_closed`]).
+        let _ = self.events_tx.try_send(ClientEvent::SessionDied(self.seq));
+    }
+}
+
+/// Маппинг результата `try_send` в bounded-очереди writer'а в ошибку
+/// крейта: `Full` — типизированное переполнение (fail-closed, решение
+/// владельца 27.12 по ANYTLS-BUF-1), `Closed` — writer мёртв (семантика
+/// прежняя: «сессия при смерти»).
+fn map_write_queue_error<T>(err: mpsc::error::TrySendError<T>, full_detail: &'static str) -> Error {
+    match err {
+        mpsc::error::TrySendError::Full(_) => Error::new(ErrorKind::QueueFull, full_detail),
+        mpsc::error::TrySendError::Closed(_) => {
+            Error::new(ErrorKind::Closed, "session writer died")
+        }
+    }
+}
+
+/// Доставка PSH-полезной нагрузки стриму (диспетч recv-таска):
+/// неизвестный sid — отбросить (mihomo: read + discard); receiver умер —
+/// пропуск; переполнение bounded-очереди стрима — fail-closed смерть
+/// СТРИМА (типизированная [`ErrorKind::QueueFull`] читателю + чистка
+/// реестра + пул-событие; сессия жива — остальные стримы не затронуты;
+/// решение владельца 27.12: данные не буферизуются неограниченно).
+pub(crate) fn push_to_stream(inner: &SessionInner, sid: u32, payload: Vec<u8>) {
+    let Some(st) = inner.get_stream(sid) else {
+        return;
+    };
+    match st.tx.try_send(payload) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            inner.remove_stream(sid);
+            st.death
+                .mark_dead(Error::new(ErrorKind::QueueFull, "stream queue overflow"));
+            inner.emit_stream_closed();
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
     }
 }
 
@@ -375,9 +439,10 @@ impl Session {
         // buffering=false — СРАЗУ после SYN (порядок каналов; mihomo
         // OpenStream: `s.buffering = false` после writeControlFrame).
         inner.set_buffering(false)?;
-        // Регистрация стрима.
+        // Регистрация стрима (bounded-очередь: AGENTS §4; переполнение —
+        // смерть стрима, см. `push_to_stream`).
         let death = Arc::new(StreamDeath::default());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(STREAM_QUEUE_CAPACITY);
         inner.streams.lock().expect("streams lock").insert(
             sid,
             Arc::new(StreamState {
@@ -417,7 +482,9 @@ pub struct AnytlsStream {
     sid: u32,
     inner: Arc<SessionInner>,
     death: Arc<StreamDeath>,
-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    /// Bounded (AGENTS §4; [`STREAM_QUEUE_CAPACITY`]): заполняется
+    /// recv-таском ([`push_to_stream`]), читается [`AnytlsStream::read`].
+    rx: mpsc::Receiver<Vec<u8>>,
     /// Неполный хвост прочитанного PSH (read с buf меньше чанка).
     pending: Vec<u8>,
     closed_locally: bool,
@@ -580,7 +647,7 @@ async fn write_chunks<R: Rng>(
 /// `writeControlFrame`: ошибка → `s.Close()`).
 pub(crate) async fn writer_task<R: Rng + Send + 'static>(
     mut half: tokio::io::WriteHalf<TlsTcpStream>,
-    mut rx: mpsc::UnboundedReceiver<WriteCmd>,
+    mut rx: mpsc::Receiver<WriteCmd>,
     inner: Arc<SessionInner>,
     mut rng: R,
 ) {
@@ -699,11 +766,10 @@ async fn run_recv(
                 if header.len > 0 {
                     half.read_exact(&mut payload).await.map_err(map_io_error)?;
                 }
-                // Неизвестный sid → отбросить (mihomo: read + discard).
-                if let Some(st) = inner.get_stream(header.sid) {
-                    // Receiver умер (стрим закрыт) — пропуск.
-                    let _ = st.tx.send(payload);
-                }
+                // Диспетч в стрим (неизвестный sid — отбросить;
+                // переполнение очереди стрима — его смерть; mihomo-
+                // семантика + bounded-политика 27.12).
+                push_to_stream(inner, header.sid, payload);
             }
             Command::Syn => {
                 // Аномалия: сервер НЕ инициирует стримы (отклонение от
@@ -822,11 +888,13 @@ mod tests {
         seq: u64,
     ) -> (
         Arc<SessionInner>,
-        mpsc::UnboundedReceiver<WriteCmd>,
-        mpsc::UnboundedReceiver<ClientEvent>,
+        mpsc::Receiver<WriteCmd>,
+        mpsc::Receiver<ClientEvent>,
     ) {
-        let (write_tx, write_rx) = mpsc::unbounded_channel();
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        // Bounded-каналы с прод-потолками (AGENTS §4; тесты переполнения
+        // строят свои каналы с малой ёмкостью явно).
+        let (write_tx, write_rx) = mpsc::channel(WRITE_QUEUE_CAPACITY);
+        let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
         let scheme = Arc::new(tokio::sync::RwLock::new(Arc::new(
             PaddingScheme::default_scheme().unwrap(),
         )));
@@ -916,7 +984,7 @@ mod tests {
         // Симуляция доставки: стрим-состояние в реестре держит tx;
         // шлём чанк напрямую через реестр.
         let st = inner.get_stream(1).unwrap();
-        st.tx.send(b"hello".to_vec()).unwrap();
+        st.tx.try_send(b"hello".to_vec()).unwrap();
         // ВАЖНО: тест не должен держать ссылку на StreamState — иначе tx
         // жив и rx.recv() никогда не завершится (дедлок).
         drop(st);
@@ -940,5 +1008,107 @@ mod tests {
         assert!(ws.buffering());
         ws.set_buffering(false);
         assert!(!ws.buffering());
+    }
+
+    // -------------------------------------------------------------------------
+    // Bounded-очереди (ANYTLS-BUF-1; решение владельца 27.12)
+    // -------------------------------------------------------------------------
+
+    /// Малая сессия для тестов переполнения writer-очереди.
+    fn inner_with_write_capacity(capacity: usize) -> (Arc<SessionInner>, mpsc::Receiver<WriteCmd>) {
+        let (write_tx, write_rx) = mpsc::channel(capacity);
+        let (events_tx, _events_rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let scheme = Arc::new(tokio::sync::RwLock::new(Arc::new(
+            PaddingScheme::default_scheme().unwrap(),
+        )));
+        let inner = Arc::new(SessionInner::new(
+            1,
+            write_tx,
+            events_tx,
+            scheme,
+            Duration::from_secs(5),
+        ));
+        (inner, write_rx)
+    }
+
+    #[test]
+    fn write_queue_overflow_is_typed_error() {
+        // Переполнение очереди writer'а — типизированный QueueFull
+        // (fail-closed), а не неограниченный буфер.
+        let (inner, _wrx) = inner_with_write_capacity(2);
+        assert!(inner.write_control_empty(Command::Syn, 1).is_ok());
+        assert!(inner.write_control_empty(Command::Syn, 2).is_ok());
+        let err = inner.write_control_empty(Command::Syn, 3).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::QueueFull);
+        // Данные при полной очереди — тот же типизированный отказ.
+        let err = inner.write_data(1, b"x".to_vec()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::QueueFull);
+        // SetBuffering — тоже.
+        let err = inner.set_buffering(false).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::QueueFull);
+    }
+
+    #[test]
+    fn write_queue_closed_maps_to_closed() {
+        // Writer мёртв (receiver дропнут) — прежняя семантика Closed.
+        let (inner, write_rx) = inner_with_write_capacity(2);
+        drop(write_rx);
+        let err = inner.write_control_empty(Command::Syn, 1).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.detail(), "session writer died");
+    }
+
+    #[tokio::test]
+    async fn stream_queue_overflow_kills_stream_not_session() {
+        // Переполнение per-stream очереди: смерть СТРИМА (типизированная
+        // ошибка читателю) + чистка реестра + пул-событие; сессия жива.
+        let (inner, _wrx, mut erx) = test_inner(5);
+        let session = Session::new(Arc::clone(&inner));
+        let stream = session.open_stream().unwrap();
+        let sid = stream.id();
+        // Честно заполняем очередь до потолка.
+        {
+            let st = inner.get_stream(sid).unwrap();
+            for _ in 0..STREAM_QUEUE_CAPACITY {
+                st.tx.try_send(vec![0u8; 4]).unwrap();
+            }
+        }
+        // Следующая доставка — переполнение.
+        push_to_stream(&inner, sid, vec![1u8; 4]);
+        // Реестр очищен, стрим мёртв с типизированной причиной.
+        assert!(inner.get_stream(sid).is_none());
+        let death_err = stream.death.peek_err().expect("stream marked dead");
+        assert_eq!(death_err.kind(), ErrorKind::QueueFull);
+        // Пул-событие (dieHook-семантика).
+        assert!(matches!(
+            erx.try_recv(),
+            Ok(ClientEvent::StreamClosed(seq)) if seq == 5
+        ));
+        // Сессия ЖИВА (другие стримы не затронуты).
+        assert!(!inner.is_closed());
+        let _second = session.open_stream().unwrap();
+    }
+
+    #[test]
+    fn event_queue_overflow_drops_without_panic() {
+        // Очередь событий (уведомления): переполнение — дроп без паники
+        // (решение владельца 27.12); состояние сессии при этом корректно.
+        let (write_tx, _write_rx) = mpsc::channel(WRITE_QUEUE_CAPACITY);
+        let (events_tx, mut events_rx) = mpsc::channel(1);
+        let scheme = Arc::new(tokio::sync::RwLock::new(Arc::new(
+            PaddingScheme::default_scheme().unwrap(),
+        )));
+        let inner = Arc::new(SessionInner::new(
+            3,
+            write_tx,
+            events_tx,
+            scheme,
+            Duration::from_secs(5),
+        ));
+        inner.emit_stream_closed(); // 1-е — встанет в очередь.
+        inner.emit_stream_closed(); // 2-е — Full → дроп (без паники).
+        inner.shutdown(); // SessionDied → тоже дроп (очередь полна).
+        assert!(inner.is_closed());
+        let _ = events_rx.try_recv();
     }
 }
