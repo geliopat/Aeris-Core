@@ -2,3 +2,9 @@
 # (documented SHA-256 hashes; crates/aeris-routing/data/README.md):
 # no line-ending conversion on checkout/commit.
 crates/aeris-routing/data/** -text
+
+# Lua compatibility fixtures (stage 10, slice 10c): pinned reference
+# scripts with documented SHA-256 provenance
+# (docs/UPSTREAM-LICENSES.md, tests/lua_fixtures.rs header) — the
+# fixtures must stay byte-exact across checkouts.
+crates/aeris-dpi/tests/fixtures/** -text

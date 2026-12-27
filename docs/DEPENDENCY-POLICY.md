@@ -326,6 +326,55 @@ dependencies пакета `aeris-dns`; записей пакетов не доб
   изменённом графе (27.12); лицензии всех новых узлов покрыты
   allowlist `deny.toml` (MIT/Apache-2.0/Zlib; `adler2`
   резолвится в MIT).
+
+## Учёт новых узлов графа — `aeris-dpi` (DPI, этап 10, подсрез 10c)
+
+Срез 10c (Lua-рантайм) вводит движок `mlua` по решению владельца
+от 27.12 (R10-D1): `mlua = { version = "=0.12.3", features =
+["lua54", "vendored"] }` — ПИН `=`, C-ядро PUC Lua 5.4.9 вендорится
+из реестрового crate `lua-src` (лицензия MIT — та же, что у самого
+Lua). Системный Lua и обёртки (`lua54-sys` и подобное) НЕ
+используются.
+
+| Пин (прямой) | Upstream | Лицензия | MSRV узла | Роль в runtime-дереве |
+| --- | --- | --- | --- | --- |
+| `mlua =0.12.3` | [mlua-rs/mlua](https://github.com/mlua-rs/mlua) | MIT | 1.88 | Safe-обёртка Lua-состояния (песочница, реестр функций) |
+| `mlua-sys 0.14.0` (транзитивный) | mlua-rs/mlua | MIT | 1.88 | FFI-привязки C-ядра (единственная unsafe-граница — ВНЕ нашего крейта) |
+| `lua-src 551.1.1` (транзитивный, build) | [PUC-Rio Lua](https://www.lua.org/) (реестровый вендор `lua-src`) | MIT | — | Исходники PUC Lua 5.4.9 (`vendored`) |
+| `luajit-src 210.7.5+63c8f1a` (транзитивный, build) | [LuaJIT](https://github.com/LuaJIT/LuaJIT) (реестровый вендор) | MIT | — | Build-зависимость `vendored`-фичи `mlua-sys`; при фиче `lua54` LuaJIT-ядро НЕ линкуется (собирается только PUC-источник) |
+| `which 8.0.7` (транзитивный, build) | [build-tools/which-rs](https://github.com/build-tools/which-rs) | MIT | 1.70 | Build-зависимость `luajit-src` |
+| `bstr 1.14.0` (транзитивный) | [BurntSushi/bstr](https://github.com/BurntSushi/bstr) | MIT OR Apache-2.0 | 1.65 | Байтовые строки mlua |
+| `maybe-dangling 0.1.2` (транзитивный) | [mlua-rs/mlua](https://github.com/mlua-rs/mlua) | Zlib OR MIT OR Apache-2.0 | 1.65 | Указательная обвязка mlua |
+
+Присутствие в графе до среза: НЕТ — сверено `git diff e2e8819 --
+Cargo.lock`: +7 записей пакетов (mlua, mlua-sys, lua-src, luajit-src,
+which, bstr, maybe-dangling); `cc`, `cfg-if`, `libc`, `pkg-config`,
+`either`, `num-traits`, `parking_lot`, `rustc-hash`, `memchr`,
+`serde_core` уже были в графе. Цепочка `flate2` (10b) не изменилась.
+
+Дополнительно 10c: `crc32fast` ПОВЫШЕН до прямой зависимости
+(`=1.5.6`) — верификация gzip-трейлера (CRC32, паритет `wrap&4`) в
+`zstream`. Узел уже был в графе транзитивным (цепочка `flate2`,
+таблица 10b); версия не изменилась — НОЛЬ новых узлов графа.
+
+Примечания:
+
+- **Разрешение минимальное**: лок-граф обновлялся обычным
+  `cargo check` (минимальное разрешение), НЕ `cargo generate-lockfile`
+  — существующие пины не тронуты.
+- **GPL-поверхности нет**: все семь новых узлов — MIT /
+  MIT-OR-Apache-2.0 / Zlib-OR-MIT-OR-Apache-2.0; GPL-узлов в цепочке
+  не появилось (сверено по `Cargo.toml` реестрового кэша).
+- **Unsafe-дисциплина**: `aeris-dpi` сохраняет
+  `#![forbid(unsafe_code)]`; FFI-граница (`mlua-sys`) — внешний
+  безопасный API для нашего крейта, C-ядро компилируется `cc` на
+  build-этапе.
+- **MSRV**: максимум среди новых узлов — 1.88 (`mlua`, `mlua-sys`) —
+  совместим с MSRV 1.89 проекта.
+- `cargo deny check` (advisories/bans/licenses/sources) — запускается
+  в гейтах 10c на изменённом графе; лицензии покрыты allowlist
+  `deny.toml` (MIT/Apache-2.0/Zlib).
+
 ## Учёт dev-инструментария измерения покрытия — `cargo-llvm-cov` (D-54)
 
 Инструмент измерения базиса покрытия (D-54: «каждая строчка, каждый файл») —

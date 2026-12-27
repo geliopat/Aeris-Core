@@ -604,6 +604,63 @@ pub fn append_auto_host(path: &Path, host: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Parity `IDX_HOSTLIST_AUTO` startup probes (nfqws.c:2710-2737),
+/// BEFORE `RegisterHostlist`:
+///
+/// 1. `fopen(optarg, "a+b")` — create the file if missing, open for
+///    append+read; failure -> "cannot create"
+///    ([`DpiError::AutoHostlistCannotCreate`]).
+/// 2. `is_gzip(F)` on the opened handle (gzip.c:102): seek to the
+///    start, read 2 bytes, magic check. A seek/read failure or a
+///    short read degrades to FALSE (parity: the `!fseek(...) &&
+///    fread(...) == 2 && ...` short-circuit) — a freshly created
+///    empty file is therefore NOT gzip. A gzip file ->
+///    [`DpiError::AutoHostlistGzip`].
+///
+/// "Only one auto hostlist per profile" (nfqws.c:2712-2716) is
+/// enforced by the slice 10a option grammar (a second
+/// `--hostlist-auto` never reaches the runtime); this function
+/// covers the two file-level probes.
+pub fn probe_auto_hostlist(path: &Path) -> Result<(), DpiError> {
+    use std::io::{Read, Seek, SeekFrom};
+    // parity fopen "a+b": create-if-missing + append + read. On
+    // Windows `append` forces writes to the end while reads stay
+    // positionable — the observable parity (create/read/probe)
+    // holds.
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path)
+        .map_err(|_| DpiError::AutoHostlistCannotCreate(path.display().to_string()))?;
+    // parity is_gzip: failures degrade to "not gzip"
+    let magic = if file.seek(SeekFrom::Start(0)).is_ok() {
+        let mut buf = [0u8; 2];
+        match file.read(&mut buf) {
+            Ok(2) => Some(buf),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if magic.is_some_and(|m| m == [0x1F, 0x8B]) {
+        return Err(DpiError::AutoHostlistGzip(path.display().to_string()));
+    }
+    Ok(())
+}
+
+/// Parity startup sequence for `--hostlist-auto`: probes first
+/// ([`probe_auto_hostlist`]), then `RegisterHostlist(dp, false,
+/// optarg, true)` — the auto slot carries `bIsAuto=true` (excempt
+/// counts as exclusion, see [`RegisteredList::is_autolist`]).
+pub fn register_auto_hostlist(
+    registry: &mut ListRegistry,
+    path: &str,
+) -> Result<RegisteredList, DpiError> {
+    probe_auto_hostlist(Path::new(path))?;
+    registry.register(ListKind::Hostlist, path, Origin::Auto, true)
+}
+
 /// Expiry helper parity: `HostFailPool` entries expire at
 /// `boottime + fail_time` (desync.c `HostFailPoolAdd`); negative
 /// fail_time degrades to "now" (the reference multiplies by
@@ -928,5 +985,62 @@ mod tests {
             false,
         );
         assert!(matches!(err, Err(DpiError::ListFileInaccessible(_))));
+    }
+
+    #[test]
+    fn auto_hostlist_probe_creates_missing_file() {
+        // parity fopen "a+b": a missing file is CREATED (empty) and
+        // the probe passes
+        let dir = temp_dir("auto-probe");
+        let path = dir.join("auto-new.txt");
+        assert!(!path.exists());
+        probe_auto_hostlist(&path).unwrap();
+        assert!(path.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn auto_hostlist_probe_rejects_gzip() {
+        let dir = temp_dir("auto-probe-gz");
+        let path = dir.join("auto.txt");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"example.com\n").unwrap();
+        fs::write(&path, encoder.finish().unwrap()).unwrap();
+        let err = probe_auto_hostlist(&path).unwrap_err();
+        assert!(matches!(err, DpiError::AutoHostlistGzip(_)));
+        // a plain file passes
+        let plain = dir.join("plain.txt");
+        write_list(&plain, "example.com\n");
+        probe_auto_hostlist(&plain).unwrap();
+        // an unwritable location -> cannot create
+        let err = probe_auto_hostlist(&dir.join("no-such-dir-10c/auto.txt")).unwrap_err();
+        assert!(matches!(err, DpiError::AutoHostlistCannotCreate(_)));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn register_auto_hostlist_tags_and_registers() {
+        let dir = temp_dir("auto-register");
+        let path = dir.join("auto.txt");
+        write_list(&path, "!secret.com\npublic.com\n");
+        let mut reg = ListRegistry::new();
+        let list = register_auto_hostlist(&mut reg, path.to_str().unwrap()).unwrap();
+        assert_eq!(list.origin, Origin::Auto);
+        assert!(list.is_autolist, "parity bIsAuto=true");
+        let mut include = vec![];
+        add_to_collection(&mut include, list).unwrap();
+        // excempt in an auto list = exclude (10b semantics, wired
+        // through the auto registration path)
+        let res = hostlist_check(&include, &[], "secret.com", false);
+        assert!(!res.matched);
+        assert!(res.excluded);
+        // a missing file is CREATED by the probe, then registers as
+        // an empty auto list
+        let fresh = dir.join("fresh-auto.txt");
+        let list2 = register_auto_hostlist(&mut reg, fresh.to_str().unwrap()).unwrap();
+        assert!(list2.is_autolist);
+        assert!(fresh.exists());
+        fs::remove_dir_all(&dir).ok();
     }
 }

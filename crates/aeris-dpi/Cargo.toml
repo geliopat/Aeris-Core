@@ -15,6 +15,21 @@ thiserror = "=2.0.18"
 # (libz-sys/zlib-ng/cloudflare) are NOT enabled.
 flate2 = "=1.1.11"
 
+# Slice 10c (stage 10 CONTRACT): zstream gzip trailer verification
+# (CRC32 parity with zlib `wrap&4`). DIRECT pin of a node ALREADY in
+# the graph as a flate2 dependency (10b) — zero new graph nodes; see
+# docs/DEPENDENCY-POLICY.md «Учёт новых узлов графа — mlua».
+crc32fast = "=1.5.6"
+
+# Slice 10c (stage 10 CONTRACT): Lua runtime (owner decision R10-D1,
+# 27.12). `vendored` compiles the official PUC-Rio Lua 5.4 sources
+# (lua-src, MIT) with `cc` — required on Windows where no system
+# Lua exists. The unofficial `lua54-sys` crate (GPL-3.0-only) is
+# NOT part of this chain (verified against crates.io + mlua-sys
+# sources). Graph accounting: docs/DEPENDENCY-POLICY.md «Учёт новых
+# узлов графа — mlua».
+mlua = { version = "=0.12.3", features = ["lua54", "vendored"] }
+
 # Slice 10a (stage 10 CONTRACT): parameter/profile model + winws2
 # strategy grammar only. Capture (WinDivert FFI) and the Lua runtime
 # land in later slices (10d/10c) with their own dependency

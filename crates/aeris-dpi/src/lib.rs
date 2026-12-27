@@ -65,6 +65,27 @@
 //!   `HostFailPool`/`auto_hostlist_failed`/purge/reset) with pure
 //!   threshold decisions — packet-path wiring is slice 10e.
 //!
+//! ## Scope of 10c (Lua runtime, blobs, applist)
+//!
+//! - [`blobs`]: blob content model — loading (`name:0xHEX`,
+//!   `name:[+ofs]@file`, bare file), `MAX_BLOB_SIZE` limit,
+//!   synthetic clean-room defaults (`fake_default_tls/http/quic`),
+//!   duplicate-name rejection, registration as Lua globals;
+//! - [`lua_runtime`]: sandboxed Lua runtime (mlua + vendored PUC
+//!   Lua 5.4, owner decision R10-D1) — whitelist sandbox, host-
+//!   function registry (real functions + typed stubs), constants,
+//!   init scripts (`@file`/`.gz`/inline with exact chunk names),
+//!   `--lua-desync` existence check, injectable DLOG sink,
+//!   `maybe_gc`; packet-path binding is slices 10e/10g;
+//! - [`zstream`]: incremental gzip/gunzip userdata (flate2
+//!   engines, role/validity/window parity `uzs`);
+//! - [`applist`]: process-name registry — spec grammar with
+//!   duplicate merging, file loading (`APP_PATH_MAX`, BOM strip),
+//!   Windows name normalization + dedup; live process matching is
+//!   a later slice (10g integration);
+//! - [`sources`]: hostlist-auto registration checks (append-open
+//!   probe, gzip rejection — parity `nfqws.c` auto-list guard).
+//!
 //! ## Deliberate divergences (documented, D-36 discipline)
 //!
 //! 1. **Option surface = Windows (CYGWIN) build**: Linux/BSD-only
@@ -165,13 +186,55 @@
 //!     pure threshold decisions with injected clocks; the ctrack
 //!     retrans window, RST emission and UDP pcounter plumbing land
 //!     with the packet path (slice 10e) per the CONTRACT.
+//! 16. **Sandbox = whitelist, stricter than upstream** (slice
+//!     10c): the reference blacklists `os.execute`/`io.popen`/
+//!     `debug`/`package.loaded.debug`; Aeris never loads `debug`/
+//!     `ffi` (`StdLib::ALL_SAFE & !PACKAGE`), prunes `os` to
+//!     `{getenv, time}` and `io` to `{stderr}` + a guarded `open`
+//!     (modes `"rb"`/`"wb"` only; relative paths join onto the
+//!     explicit writable dir, absolute paths must stay inside it —
+//!     lexical, component-wise, case-insensitive on Windows), and
+//!     removes `dofile`/`loadfile`. Violations raise the typed
+//!     [`DpiError::SandboxPathOutside`] text. Symlinks are not
+//!     resolved (no portable std API under `forbid(unsafe_code)`).
+//! 17. **No interpreter mode** (slice 10c): `--interpreter`/
+//!     `no_sandbox`, luaposix and linenoise are NOT implemented;
+//!     `--lua-mods` parses (10a) and is ignored at runtime (there
+//!     are no modules to load). The reference's
+//!     `lua_init_static_modules` parity is `NEVER`.
+//! 18. **`uname` compat shim** (slice 10c): `sysname` carries the
+//!     "CYGWIN" prefix the reference Windows build reports
+//!     (scripts gate absolute-path handling on
+//!     `sub(sysname,1,6)=="CYGWIN"`); `nodename` = COMPUTERNAME;
+//!     `release`/`version`/`machine` are honest Aeris values.
+//! 19. **Default blobs are synthetic (clean room, D-26/D-40)**
+//!     (slice 10c): `fake_default_tls` is an own valid TLS
+//!     ClientHello with SNI `www.microsoft.com` (structure
+//!     test-verified; byte-level identity with the upstream
+//!     array is NOT required), `fake_default_http` carries the
+//!     factual header text, `fake_default_quic` is 620 bytes with
+//!     the first byte `0x40`.
+//! 20. **HEX blob overflow is an explicit error** (slice 10c):
+//!     beyond `MAX_BLOB_SIZE` (16384) the reference truncates
+//!     silently; Aeris raises [`DpiError::BlobHexInvalid`].
+//! 21. **mlua runtime artifacts** (slice 10c): `gettid` is a
+//!     stable per-thread counter shim (no portable Windows TID
+//!     API under `forbid(unsafe_code)`); type-error texts are
+//!     unpositioned mlua-style equivalents with mlua type names
+//!     ("integer expected, got string" — `integer`, not PUC's
+//!     `number`); host errors arrive wrapped in
+//!     `CallbackError { traceback, cause }`; script-error sink
+//!     lines strip the `\nstack traceback:` mlua appends (the
+//!     reference logs the raw error object — `lua_pcall(..., 0)`).
 //!
 //! [bol-van/zapret2]: https://github.com/bol-van/zapret2
 
 #![forbid(unsafe_code)]
 
+pub mod applist;
 pub mod args;
 pub mod auto;
+pub mod blobs;
 pub mod capture;
 pub mod error;
 pub mod filters;
@@ -180,10 +243,12 @@ pub mod ipset;
 pub mod l7;
 pub mod lists;
 pub mod lua;
+pub mod lua_runtime;
 pub mod profile;
 pub mod ranges;
 pub mod sources;
 pub mod tokenizer;
+pub mod zstream;
 
 pub use args::{EngineArgs, StrategySet};
 pub use error::DpiError;
