@@ -236,14 +236,25 @@ impl HttpVehicle {
             }
         }
 
-        // Parity: userinfo → basic auth (decoded once; the URL is stable).
+        // Parity: userinfo → basic auth (decoded once). Audit RELOAD-SEC-1:
+        // credentials ride only while the redirect target keeps the original
+        // authority — Go's client strips Authorization on cross-domain
+        // redirects, so Aeris does too (an authority change must never leak
+        // the provider credentials to the redirect target). Fail-closed
+        // direction: a port-only difference also drops the credentials.
         let auth = basic_auth_from_url(&self.config.url)?;
+        let original_host = host_of(&self.config.url);
 
         // Redirect loop (parity Go default CheckRedirect policy).
         let mut current_url = self.config.url.clone();
         let mut redirects = 0usize;
         let response = loop {
-            let req = self.build_request(&current_url, &headers, auth.as_ref())?;
+            let req_auth = if host_of(&current_url) == original_host {
+                auth.as_ref()
+            } else {
+                None
+            };
+            let req = self.build_request(&current_url, &headers, req_auth)?;
             let resp = match self.client.request(req).await {
                 Ok(resp) => resp,
                 Err(e) => return Err(std::io::Error::other(e).into()),
@@ -376,7 +387,7 @@ impl HttpVehicle {
         }
         builder
             .body(Full::new(Bytes::new()))
-            .map_err(|e| VehicleError::InvalidUrl(format!("{url}: {e}")))
+            .map_err(|e| VehicleError::InvalidUrl(format!("{}: {e}", redact_url_userinfo(url))))
     }
 }
 
@@ -416,7 +427,9 @@ impl Vehicle for HttpVehicle {
 /// the decoded basic-auth credentials (parity `url.User` + `SetBasicAuth`).
 /// Restricted to the http/https schemes (provider URLs).
 fn split_url_for_request(url: &str) -> Result<(String, Option<(String, String)>), VehicleError> {
-    let invalid = |reason: String| VehicleError::InvalidUrl(format!("{url}: {reason}"));
+    let invalid = |reason: String| {
+        VehicleError::InvalidUrl(format!("{}: {reason}", redact_url_userinfo(url)))
+    };
     // Parity: the fragment never reaches the request target.
     let without_fragment = match url.find('#') {
         Some(i) => &url[..i],
@@ -461,6 +474,40 @@ fn split_url_for_request(url: &str) -> Result<(String, Option<(String, String)>)
         )
     });
     Ok((clean, auth))
+}
+
+/// Redact `user[:pass]@` from a URL's authority for safe display in error
+/// text (audit RELOAD-SEC-1: provider credentials must never reach
+/// logs/diagnostics). The scheme and host stay visible.
+fn redact_url_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let tail = &rest[auth_end..];
+    match authority.rfind('@') {
+        Some(at) => format!("{scheme}://***@{}{tail}", &authority[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
+/// Host portion of a URL's authority (userinfo and path/query excluded) —
+/// the comparison key of the redirect credential policy (audit
+/// RELOAD-SEC-1). `None` when the URL carries no authority.
+fn host_of(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let hostport = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    if hostport.is_empty() {
+        None
+    } else {
+        Some(hostport.to_string())
+    }
 }
 
 /// Percent-decode `%XX` sequences; invalid escapes pass through literally
@@ -518,13 +565,15 @@ fn resolve_reference(base: &str, reference: &str) -> Result<String, VehicleError
             None => reference.to_string(),
         });
     }
-    let base_uri = base
-        .parse::<Uri>()
-        .map_err(|e| VehicleError::InvalidUrl(format!("base {base}: {e}")))?;
-    let scheme = base_uri
-        .scheme()
-        .map(|s| s.as_str())
-        .ok_or_else(|| VehicleError::InvalidUrl(format!("base {base}: missing scheme")))?;
+    let base_uri = base.parse::<Uri>().map_err(|e| {
+        VehicleError::InvalidUrl(format!("base {}: {e}", redact_url_userinfo(base)))
+    })?;
+    let scheme = base_uri.scheme().map(|s| s.as_str()).ok_or_else(|| {
+        VehicleError::InvalidUrl(format!(
+            "base {}: missing scheme",
+            redact_url_userinfo(base)
+        ))
+    })?;
     let authority = base_uri.authority().map(|a| a.as_str()).unwrap_or_default();
     let resolved = if reference.starts_with("//") {
         // Authority-relative: inherit the base scheme.
@@ -889,6 +938,122 @@ mod tests {
         // The request target carries no userinfo.
         assert!(!rec[0].target.contains('@'));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn same_authority_redirect_keeps_basic_auth() {
+        // Audit RELOAD-SEC-1: credentials ride while the redirect target
+        // keeps the original authority (a root-relative Location stays on
+        // the same authority).
+        let (base, recorded, server) = spawn_server(vec![
+            Scripted::status(302).header("Location", "/final"),
+            Scripted::ok(b"x"),
+        ])
+        .await;
+        let url = base.replace("http://", "http://user:sup3rs3cr3t@");
+        let vehicle = test_vehicle(url, None);
+        vehicle.read(ContentHash::ZERO).await.unwrap();
+        let rec = recorded.lock().unwrap();
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("user:sup3rs3cr3t")
+        );
+        assert_eq!(
+            header_of(&rec[0], "authorization").as_deref(),
+            Some(expected.as_str()),
+            "first hop carries the credentials"
+        );
+        assert_eq!(
+            header_of(&rec[1], "authorization").as_deref(),
+            Some(expected.as_str()),
+            "same-authority redirect keeps the credentials"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn redact_url_userinfo_strips_credentials() {
+        // Audit RELOAD-SEC-1: error text must never carry userinfo.
+        assert_eq!(
+            redact_url_userinfo("https://user:secret@provider.example/a/b?x=1"),
+            "https://***@provider.example/a/b?x=1"
+        );
+        assert_eq!(
+            redact_url_userinfo("http://user-only@host:8080/p"),
+            "http://***@host:8080/p"
+        );
+        // No userinfo → unchanged; no scheme → unchanged.
+        assert_eq!(
+            redact_url_userinfo("https://provider.example/a"),
+            "https://provider.example/a"
+        );
+        assert_eq!(redact_url_userinfo("not a url"), "not a url");
+    }
+
+    #[test]
+    fn invalid_url_errors_never_carry_userinfo() {
+        // The error text of a bad URL with credentials must show the
+        // redacted form only.
+        let err = split_url_for_request("ftp://user:sup3rs3cr3t@example.com/x")
+            .expect_err("unsupported scheme");
+        let text = err.to_string();
+        assert!(
+            !text.contains("sup3rs3cr3t"),
+            "credentials leaked into the error text: {text}"
+        );
+        assert!(
+            text.contains("***@example.com"),
+            "redacted authority expected in: {text}"
+        );
+        // Missing-host shape with userinfo: same guarantee.
+        let err = split_url_for_request("http://user:sup3rs3cr3t@/path").expect_err("missing host");
+        let text = err.to_string();
+        assert!(
+            !text.contains("sup3rs3cr3t"),
+            "credentials leaked into the error text: {text}"
+        );
+    }
+
+    #[test]
+    fn host_of_extracts_authority_host() {
+        // Comparison key of the redirect credential policy.
+        assert_eq!(
+            host_of("https://provider.example/a/b").as_deref(),
+            Some("provider.example")
+        );
+        assert_eq!(
+            host_of("https://user:pass@provider.example:8443/x?y=1").as_deref(),
+            Some("provider.example:8443")
+        );
+        assert_eq!(
+            host_of("http://127.0.0.1:8080/r").as_deref(),
+            Some("127.0.0.1:8080")
+        );
+        // No scheme → no authority.
+        assert_eq!(host_of("not a url"), None);
+    }
+
+    #[test]
+    fn redirect_credential_policy_comparison() {
+        // The loop decision: credentials ride iff the host portion of the
+        // current URL equals the original host (userinfo in either URL is
+        // irrelevant for the comparison; a cross-authority hop drops them).
+        let original = "https://user:sup3rs3cr3t@provider.example/resource";
+        let original_host = host_of(original);
+        // Same authority (userinfo-less target, path change).
+        assert_eq!(host_of("https://provider.example/final"), original_host);
+        // Same host, different port → fail-closed drop (documented).
+        assert_ne!(
+            host_of("https://provider.example:9443/final"),
+            original_host
+        );
+        // Cross authority → drop.
+        assert_ne!(host_of("https://attacker.example/final"), original_host);
+        // A userinfo-bearing redirect target compares on the host only.
+        assert_eq!(
+            host_of("https://other:pw@provider.example/final"),
+            original_host
+        );
     }
 
     #[tokio::test]
