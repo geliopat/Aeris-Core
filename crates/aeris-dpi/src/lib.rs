@@ -207,7 +207,18 @@
 //!   probe-cycle lock, the watchdog winner + strict-win escalation
 //!   decision with the fresh-current baseline (a recovered present
 //!   cannot lose to an equal candidate) and the pre-apply
-//!   revalidation gate (D4 — applying stays explicit).
+//!   revalidation gate (D4 — applying stays explicit);
+//! - [`diagnostics`]: the diagnostics model (10f-4) — the six
+//!   ARCHITECTURE:81 check areas (driver, conflicts — anti-cheat
+//!   observation WITHOUT interference, CPU/RAM, DNS, logs) framed
+//!   by the engine lifecycle; the gui-parity observation shapes
+//!   (SupervisorState/WindivertDriverStatus/ConflictItem/DnsStatus/
+//!   LogEntry subsets), the on-demand snapshot (manual-refresh
+//!   parity), the `DiagnosticsCollector` seam (decision D1 — the
+//!   live collectors land in the core bridge with the L-gate env
+//!   pattern, 10d parity; live run — 10g) and the findings mapping
+//!   emitted through the DLOG seam (decision D2 — the
+//!   `aeris-core::log` binding is 10g).
 //!
 //! ## Deliberate divergences (documented, D-36 discipline)
 //!
@@ -370,6 +381,7 @@ pub mod checksum;
 pub mod conntrack;
 pub mod desync;
 pub mod desync_lua;
+pub mod diagnostics;
 pub mod dissect;
 pub mod error;
 pub mod escalation;
