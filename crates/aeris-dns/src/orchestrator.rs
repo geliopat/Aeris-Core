@@ -23,9 +23,17 @@ use crate::transports::{
 };
 use crate::wire::{self, DnsResponse, Qtype};
 
-/// Fixed transaction id for orchestrated queries (single in-flight
-/// query per transport call; connect-per-query architecture).
-const QUERY_ID: u16 = 0x5566;
+/// Transaction id for locally synthesized answers (rcode short-circuit):
+/// the bytes never cross the wire, so no randomness is needed there.
+/// Every NETWORK query gets a fresh CSPRNG id instead (audit DNS-SEC-1,
+/// RFC 5452 §11) — see [`query_id`] and [`parse_verified`].
+const LOCAL_SYNTH_ID: u16 = 0x5566;
+
+/// Randomized transaction id for one network query (audit DNS-SEC-1):
+/// the crate-wide CSPRNG generator (fail-closed on entropy error).
+fn query_id() -> Result<u16, String> {
+    crate::client::rand_id().map_err(|e| e.to_string())
+}
 
 /// TLS config provider for encrypted endpoints (system roots in prod).
 pub type TlsConfigProvider =
@@ -208,6 +216,23 @@ impl OrchestratedResolver {
                 "hosts plan already handled".into(),
             ));
         };
+        // Cache-first (audit DNS-CACHE-2 / DNS-04): serve a fresh cached
+        // answer before touching the network. Semantics decision (this
+        // synchronous layer serves fresh entries only — stale-window and
+        // prefetch hints stay available to an async consumer, stage 11):
+        // - plans carrying an `rcode://` endpoint SKIP the cache: a
+        //   blocking policy must never be shadowed by a cached real
+        //   answer from an earlier plan for the same name;
+        // - entries are only ever written by verified network answers
+        //   (see `accept_response`), so cache hits inherit the
+        //   DNS-SEC-1 guarantees of their write.
+        let policy_shortcircuit = endpoints
+            .iter()
+            .chain(fallback)
+            .any(|ep| matches!(ep.kind, EndpointKind::Rcode(_)));
+        if !policy_shortcircuit && let Some(hit) = self.cache.get(name, qtype) {
+            return Ok(hit);
+        }
         let mut errors = Vec::new();
 
         // Primary chain.
@@ -247,7 +272,8 @@ impl OrchestratedResolver {
             match &ep.kind {
                 EndpointKind::Rcode(code) => {
                     // Synthesize from the query wire; short-circuit.
-                    let wire = match wire::encode_query_plain(QUERY_ID, name, qtype) {
+                    // LOCAL_SYNTH_ID: this answer never crosses the wire.
+                    let wire = match wire::encode_query_plain(LOCAL_SYNTH_ID, name, qtype) {
                         Ok(w) => w,
                         Err(e) => {
                             errors.push(format!("rcode: encode: {e}"));
@@ -385,10 +411,18 @@ impl OrchestratedResolver {
             let addr = std::net::SocketAddr::new(ip, ep.port.unwrap_or(53));
             // DNSSEC on: request RRSIGs in-band (DO bit); otherwise keep
             // the reference plain encoding (EDNS0 4096, no DO).
+            // DNS-SEC-1: fresh CSPRNG id per query, verified on arrival.
+            let qid = match query_id() {
+                Ok(id) => id,
+                Err(e) => {
+                    errors.push(format!("{}: {e}", ep.host));
+                    return None;
+                }
+            };
             let wire = match if self.dnssec {
-                wire::encode_query_do(QUERY_ID, name, qtype)
+                wire::encode_query_do(qid, name, qtype)
             } else {
-                wire::encode_query_plain(QUERY_ID, name, qtype)
+                wire::encode_query_plain(qid, name, qtype)
             } {
                 Ok(w) => w,
                 Err(e) => {
@@ -400,9 +434,7 @@ impl OrchestratedResolver {
                 .query(&wire)
                 .map_err(|e| e.to_string())
                 .and_then(|raw| {
-                    wire::parse_response(&raw)
-                        .map(|resp| (resp, raw))
-                        .map_err(|e| e.to_string())
+                    Self::parse_verified(&raw, &wire, name, qtype).map(|resp| (resp, raw))
                 });
             return match result {
                 Ok((resp, raw)) => {
@@ -428,10 +460,18 @@ impl OrchestratedResolver {
         };
         // DNSSEC on: request RRSIGs in-band (DO bit); otherwise the
         // reference no-EDNS encoding (mihomo encrypted queries).
+        // DNS-SEC-1: fresh CSPRNG id per query, verified on arrival.
+        let qid = match query_id() {
+            Ok(id) => id,
+            Err(e) => {
+                errors.push(format!("{}: {e}", ep.host));
+                return None;
+            }
+        };
         let wire = match if self.dnssec {
-            wire::encode_query_do(QUERY_ID, name, qtype)
+            wire::encode_query_do(qid, name, qtype)
         } else {
-            wire::encode_query(QUERY_ID, name, qtype)
+            wire::encode_query(qid, name, qtype)
         } {
             Ok(w) => w,
             Err(e) => {
@@ -440,9 +480,7 @@ impl OrchestratedResolver {
             }
         };
         let result = match transport.query(&wire) {
-            Ok(raw) => wire::parse_response(&raw)
-                .map(|resp| (resp, raw))
-                .map_err(|e| e.to_string()),
+            Ok(raw) => Self::parse_verified(&raw, &wire, name, qtype).map(|resp| (resp, raw)),
             Err(e) => Err(e.to_string()),
         };
         match result {
@@ -472,22 +510,59 @@ impl OrchestratedResolver {
         name: &str,
         qtype: Qtype,
     ) -> Result<(DnsResponse, Vec<u8>), String> {
+        // DNS-SEC-1: fresh CSPRNG id per query; the TC=1 → TCP retry
+        // reuses the same wire (and therefore the same id), so both
+        // legs are verified against it.
+        let qid = query_id()?;
         let wire = if self.dnssec {
-            wire::encode_query_do(QUERY_ID, name, qtype)
+            wire::encode_query_do(qid, name, qtype)
         } else {
-            wire::encode_query_plain(QUERY_ID, name, qtype)
+            wire::encode_query_plain(qid, name, qtype)
         }
         .map_err(|e| e.to_string())?;
         let udp = UdpTransport { addr };
         let raw = udp.query(&wire).map_err(|e| e.to_string())?;
-        let mut resp = wire::parse_response(&raw).map_err(|e| e.to_string())?;
+        let mut resp = Self::parse_verified(&raw, &wire, name, qtype)?;
         let mut final_raw = raw;
         if resp.truncated {
             let tcp = TcpTransport { addr };
             final_raw = tcp.query(&wire).map_err(|e| e.to_string())?;
-            resp = wire::parse_response(&final_raw).map_err(|e| e.to_string())?;
+            resp = Self::parse_verified(&final_raw, &wire, name, qtype)?;
         }
         Ok((resp, final_raw))
+    }
+
+    /// Parse one network response and verify it against the query that
+    /// was sent (audit DNS-SEC-1, RFC 5452 §11 defense in depth):
+    /// - the transaction id must echo the query id;
+    /// - the question section must echo the queried name/qtype.
+    ///
+    /// A mismatch is a spoofing indicator: reject (fail-closed) so the
+    /// plan fails over to the next endpoint. The kernel-level source
+    /// filter in [`crate::transports::UdpTransport`] is the first line;
+    /// these checks cover every transport kind (including source-
+    /// spoofed packets that pass the filter).
+    fn parse_verified(
+        raw: &[u8],
+        wire: &[u8],
+        name: &str,
+        qtype: Qtype,
+    ) -> Result<DnsResponse, String> {
+        let resp = wire::parse_response(raw).map_err(|e| e.to_string())?;
+        // `wire` is always a query we encoded (≥ 12 bytes by contract
+        // of `encode_query*`), so the id slice is in bounds.
+        let expected_id = u16::from_be_bytes([wire[0], wire[1]]);
+        if resp.id != expected_id {
+            return Err(format!(
+                "transaction id mismatch (got {:04x}, want {expected_id:04x})",
+                resp.id
+            ));
+        }
+        match wire::question_matches(raw, name, qtype) {
+            Ok(true) => Ok(resp),
+            Ok(false) => Err("question section does not echo the query".to_owned()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// Accept-or-reject one real-resolution answer: rebinding guard,
@@ -728,9 +803,24 @@ impl DnssecFetcher for EndpointFetcher {
         // encodable; anything else fails closed.
         let qtype = Qtype::from_u16(rtype)
             .ok_or_else(|| DnssecFetchError(format!("unsupported rtype {rtype}")))?;
-        let wire = wire::encode_query_do(QUERY_ID, name, qtype)
-            .map_err(|e| DnssecFetchError(e.to_string()))?;
+        // DNS-SEC-1: fresh CSPRNG id per off-path fetch; the response
+        // must echo it (fetch answers parse through `parse_sections`,
+        // which does not surface the id — verify on the raw bytes).
+        let qid = query_id().map_err(DnssecFetchError)?;
+        let wire =
+            wire::encode_query_do(qid, name, qtype).map_err(|e| DnssecFetchError(e.to_string()))?;
         let raw = self.query_roundtrip(&wire)?;
+        if raw.len() < 2 || raw[..2] != wire[..2] {
+            let got = if raw.len() >= 2 {
+                format!("{:04x}", u16::from_be_bytes([raw[0], raw[1]]))
+            } else {
+                "short".to_owned()
+            };
+            return Err(DnssecFetchError(format!(
+                "transaction id mismatch (got {got}, want {:04x})",
+                u16::from_be_bytes([wire[0], wire[1]])
+            )));
+        }
         // NXDOMAIN/NODATA parse to empty sections — the validator reads
         // that as "record absent" (insecure delegation / no DNSKEY), and
         // structural defects fail closed as fetch errors.
@@ -742,6 +832,7 @@ impl DnssecFetcher for EndpointFetcher {
 mod tests {
     use super::*;
     use crate::policy::{DnsPolicy, RawDnsConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn dead_tls() -> TlsConfigProvider {
         Arc::new(|| Err("no tls in unit test".into()))
@@ -1239,5 +1330,211 @@ mod tests {
         assert!(out.is_none(), "broken RRSIG must reject");
         assert!(errors.iter().any(|e| e.contains("dnssec")), "{errors:?}");
         assert!(res.cache.get("www.example", Qtype::A).is_none());
+    }
+
+    // --- DNS-SEC-1 / DNS-CACHE-2 (audit triage, owner-approved) -------
+
+    /// Local UDP DNS mock: answers up to `queries` datagrams with
+    /// `respond(query)` and counts the queries it served. Returns
+    /// `(port, hits, handle)`.
+    fn spawn_udp_mock(
+        queries: usize,
+        respond: impl Fn(&[u8]) -> Vec<u8> + Send + 'static,
+    ) -> (u16, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+        let port = sock.local_addr().expect("mock addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_t = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            // Bounded wait: when a test sends FEWER queries than the
+            // mock's capacity (the cache-first path serves the second
+            // resolve without a query), `join` must not block forever.
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+            for _ in 0..queries {
+                let Ok((n, peer)) = sock.recv_from(&mut buf) else {
+                    break;
+                };
+                hits_t.fetch_add(1, Ordering::SeqCst);
+                let resp = respond(&buf[..n]);
+                let _ = sock.send_to(&resp, peer);
+            }
+        });
+        (port, hits, handle)
+    }
+
+    /// Build a DNS response with one A record. The question section is
+    /// copied verbatim from `query` unless `question` overrides it; the
+    /// echoed transaction id is the query's unless `id` overrides it
+    /// (the spoofing fixtures).
+    fn mock_a_response(
+        query: &[u8],
+        id: Option<u16>,
+        question: Option<&[u8]>,
+        ip: std::net::Ipv4Addr,
+    ) -> Vec<u8> {
+        // Question section of the query: labels + 0x00 + qtype + qclass.
+        let mut pos = 12usize;
+        while pos < query.len() && query[pos] != 0 {
+            pos += 1 + query[pos] as usize;
+        }
+        pos = (pos + 5).min(query.len()); // 0x00 + qtype(2) + qclass(2)
+        let echoed: &[u8] = question.unwrap_or(&query[12..pos]);
+
+        let mut out = Vec::new();
+        let rid = id.unwrap_or(u16::from_be_bytes([query[0], query[1]]));
+        out.extend_from_slice(&rid.to_be_bytes());
+        out.extend_from_slice(&[
+            0x81, 0x80, // QR | RD, rcode 0 (TC clear: no TCP retry)
+            0x00, 0x01, // QDCOUNT 1
+            0x00, 0x01, // ANCOUNT 1
+            0x00, 0x00, 0x00, 0x00, // NSCOUNT/ARCOUNT
+        ]);
+        out.extend_from_slice(echoed);
+        // Answer: pointer to the question name, type A, class IN, ttl 60.
+        out.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        out.extend_from_slice(&60u32.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&ip.octets());
+        out
+    }
+
+    fn plain_endpoint(port: u16) -> ResolverEndpoint {
+        ResolverEndpoint {
+            kind: EndpointKind::Plain,
+            host: "127.0.0.1".to_owned(),
+            port: Some(port),
+            group: None,
+        }
+    }
+
+    /// Audit DNS-SEC-1 regression: a response echoing a WRONG
+    /// transaction id must be rejected fail-closed (previously the
+    /// orchestrator accepted the first datagram that parsed).
+    #[test]
+    fn spoofed_transaction_id_rejected() {
+        let (port, _hits, handle) = spawn_udp_mock(1, |q| {
+            let wrong = u16::from_be_bytes([q[0], q[1]]) ^ 0xFFFF;
+            mock_a_response(
+                q,
+                Some(wrong),
+                None,
+                std::net::Ipv4Addr::new(142, 250, 10, 1),
+            )
+        });
+        let mut res = dead_resolver();
+        let err = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false),
+                "www.example",
+                Qtype::A,
+            )
+            .expect_err("spoofed id must fail closed");
+        assert!(
+            err.to_string().contains("transaction id mismatch"),
+            "got: {err}"
+        );
+        // The spoofed answer must never reach the cache.
+        assert!(res.cache.get("www.example", Qtype::A).is_none());
+        handle.join().unwrap();
+    }
+
+    /// Audit DNS-SEC-1 regression: a response with the right id but a
+    /// foreign question name (RFC 5452 §11 defense in depth) must be
+    /// rejected.
+    #[test]
+    fn spoofed_question_rejected() {
+        let (port, _hits, handle) = spawn_udp_mock(1, |q| {
+            let evil = [
+                0x04, b'e', b'v', b'i', b'l', 0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x00,
+                0x00, 0x01, 0x00, 0x01, // "evil.example", A, IN
+            ];
+            mock_a_response(
+                q,
+                None,
+                Some(&evil),
+                std::net::Ipv4Addr::new(142, 250, 10, 1),
+            )
+        });
+        let mut res = dead_resolver();
+        let err = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false),
+                "www.example",
+                Qtype::A,
+            )
+            .expect_err("foreign question must fail closed");
+        assert!(
+            err.to_string().contains("question section does not echo"),
+            "got: {err}"
+        );
+        handle.join().unwrap();
+    }
+
+    /// Happy path through the connected UDP socket plus verification,
+    /// then cache-first: the second resolve of the same name must NOT
+    /// touch the network (audit DNS-CACHE-2 regression).
+    #[test]
+    fn genuine_response_accepted_then_cached() {
+        let (port, hits, handle) = spawn_udp_mock(2, |q| {
+            mock_a_response(q, None, None, std::net::Ipv4Addr::new(142, 250, 10, 1))
+        });
+        let mut res = dead_resolver();
+        let plan = ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false);
+        let resp = res
+            .resolve(&plan, "www.example", Qtype::A)
+            .expect("genuine answer must be accepted");
+        assert_eq!(resp.rcode, 0);
+        match &resp.answers[0].data {
+            wire::RecordData::A(ip) => {
+                assert_eq!(*ip, std::net::Ipv4Addr::new(142, 250, 10, 1));
+            }
+            other => panic!("expected A, got {other:?}"),
+        }
+        // Second resolve: served from the cache, zero network queries.
+        let resp2 = res
+            .resolve(&plan, "www.example", Qtype::A)
+            .expect("cache hit");
+        assert_eq!(resp2.answers[0].data, resp.answers[0].data);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the second resolve must not hit the network (DNS-CACHE-2)"
+        );
+        handle.join().unwrap();
+    }
+
+    /// DNS-CACHE-2 guard: a cached genuine answer must NOT shadow an
+    /// `rcode://` blocking policy for the same name (policy
+    /// short-circuit semantics win over the cache).
+    #[test]
+    fn rcode_plan_not_shadowed_by_cache() {
+        let (port, _hits, handle) = spawn_udp_mock(1, |q| {
+            mock_a_response(q, None, None, std::net::Ipv4Addr::new(142, 250, 10, 1))
+        });
+        let mut res = dead_resolver();
+        // Warm the cache with a genuine answer for the name.
+        let plan = ResolutionPlan::Chain(vec![plain_endpoint(port)], vec![], false);
+        res.resolve(&plan, "blocked.example", Qtype::A)
+            .expect("genuine answer");
+        // Same name behind an rcode:// blocking policy: the policy wins.
+        let rcode_ep = ResolverEndpoint {
+            kind: EndpointKind::Rcode(3),
+            host: String::new(),
+            port: None,
+            group: None,
+        };
+        let resp = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![rcode_ep], vec![], false),
+                "blocked.example",
+                Qtype::A,
+            )
+            .expect("rcode synth");
+        assert_eq!(
+            resp.rcode, 3,
+            "rcode policy must not be shadowed by a cached answer"
+        );
+        handle.join().unwrap();
     }
 }

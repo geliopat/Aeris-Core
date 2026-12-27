@@ -470,6 +470,30 @@ pub fn parse_response(msg: &[u8]) -> Result<DnsResponse, DnsWireError> {
     })
 }
 
+/// Does the question section of `msg` echo `(name, qtype)`?
+///
+/// Audit DNS-SEC-1 verification helper (RFC 5452 §11 defense in depth):
+/// a response whose question does not match the query we sent is a
+/// spoofing indicator and MUST NOT be accepted. Name comparison is
+/// case-insensitive (DNS labels, RFC 1035 §2.3.3); both sides are
+/// label-form without a trailing root dot (what [`encode_query`] and
+/// [`read_name`] produce). `QDCOUNT == 0` never matches.
+pub(crate) fn question_matches(msg: &[u8], name: &str, qtype: Qtype) -> Result<bool, DnsWireError> {
+    if msg.len() < 12 {
+        return Err(DnsWireError::ShortHeader(msg.len()));
+    }
+    let qdcount = u16::from_be_bytes([msg[4], msg[5]]);
+    if qdcount == 0 {
+        return Ok(false);
+    }
+    let (qname, next) = read_name(msg, 12)?;
+    if next + 4 > msg.len() {
+        return Err(DnsWireError::TruncatedQuestion);
+    }
+    let qtype_wire = u16::from_be_bytes([msg[next], msg[next + 1]]);
+    Ok(qname.eq_ignore_ascii_case(name) && qtype_wire == qtype as u16)
+}
+
 /// Convenience: first A record as an IPv4 address.
 pub fn first_a(resp: &DnsResponse) -> Option<Ipv4Addr> {
     resp.answers.iter().find_map(|r| match &r.data {
@@ -643,6 +667,31 @@ mod tests {
         let parsed = parse_response(&resp).expect("parse question echo");
         assert_eq!(parsed.id, 0x4242);
         assert!(parsed.answers.is_empty());
+    }
+
+    #[test]
+    fn question_matches_verifies_echo() {
+        // Audit DNS-SEC-1 helper: the echoed question must match the
+        // queried name/qtype; anything else is a spoofing indicator.
+        let q = encode_query(0x1234, "www.example", Qtype::A).expect("encode");
+        // Echoed question matches (the query wire itself carries the
+        // question section at the same offset as any response).
+        assert!(question_matches(&q, "www.example", Qtype::A).expect("match"));
+        // DNS labels are case-insensitive.
+        assert!(question_matches(&q, "WWW.Example", Qtype::A).expect("case"));
+        // A different qtype or name does not match.
+        assert!(!question_matches(&q, "www.example", Qtype::Aaaa).expect("qtype"));
+        assert!(!question_matches(&q, "evil.example", Qtype::A).expect("name"));
+        // QDCOUNT = 0 never matches.
+        let mut no_q = q.clone();
+        no_q[4] = 0;
+        no_q[5] = 0;
+        assert!(!question_matches(&no_q, "www.example", Qtype::A).expect("qdcount"));
+        // Short message: typed wire defect, never a guess.
+        assert!(matches!(
+            question_matches(&[0u8; 4], "www.example", Qtype::A),
+            Err(DnsWireError::ShortHeader(_))
+        ));
     }
 
     #[test]

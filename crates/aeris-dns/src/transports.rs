@@ -55,7 +55,19 @@ impl DnsTransport for UdpTransport {
     fn query(&self, wire: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
         let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(io_err)?;
         sock.set_read_timeout(Some(IO_TIMEOUT)).map_err(io_err)?;
-        sock.send_to(wire, self.addr).map_err(io_err)?;
+        // Audit DNS-SEC-1: connect the socket to the resolver so the
+        // kernel drops datagrams from any other source before `recv`
+        // (Win32/POSIX connected-UDP semantics) — an off-path or
+        // on-path attacker injecting from a different address can no
+        // longer reach the read side. The id/question checks at the
+        // orchestrator layer remain the second line of defense (a
+        // source-spoofed packet from the resolver's own address still
+        // passes this filter). Note: on Windows an ICMP port-unreachable
+        // after `connect` may surface on `recv` as a connection error
+        // instead of a timeout — both fail closed into the plan's
+        // failover.
+        sock.connect(self.addr).map_err(io_err)?;
+        sock.send(wire).map_err(io_err)?;
         let mut buf = [0u8; 4096];
         let n = sock.recv(&mut buf).map_err(io_err)?;
         Ok(buf[..n].to_vec())

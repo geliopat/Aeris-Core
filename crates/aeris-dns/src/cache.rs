@@ -19,10 +19,17 @@ struct Entry {
 }
 
 /// Bounded in-memory DNS cache with TTL expiry and negative caching.
+///
+/// Clock model (audit DNS-CACHE-1 fix): `anchor` is captured once at
+/// construction; [`DnsCache::now`] reports `anchor + anchor.elapsed()`
+/// (the real monotonic reading in production) plus `offset`, which only
+/// the [`DnsCache::advance`] test hook moves. The previous design froze
+/// `now` at construction, so entries never expired outside tests.
 #[derive(Debug)]
 pub struct DnsCache {
     map: HashMap<(String, Qtype), Entry>,
-    now: Instant,
+    anchor: Instant,
+    offset: Duration,
 }
 
 impl Default for DnsCache {
@@ -36,15 +43,23 @@ impl DnsCache {
     pub fn new() -> Self {
         Self {
             map: HashMap::new(),
-            now: Instant::now(),
+            anchor: Instant::now(),
+            offset: Duration::ZERO,
         }
+    }
+
+    /// Current cache time: real monotonic reading plus the test-hook
+    /// offset. Every expiry comparison goes through this method — never
+    /// through a value frozen at construction.
+    fn now(&self) -> Instant {
+        self.anchor + self.anchor.elapsed() + self.offset
     }
 
     /// Look up a cached response; expired entries are dropped on access.
     pub fn get(&mut self, name: &str, qtype: Qtype) -> Option<DnsResponse> {
         let key = (name.to_ascii_lowercase(), qtype);
         let entry = self.map.get(&key)?;
-        if self.now >= entry.expires_at {
+        if self.now() >= entry.expires_at {
             self.map.remove(&key);
             return None;
         }
@@ -71,7 +86,7 @@ impl DnsCache {
             key,
             Entry {
                 resp,
-                expires_at: self.now + Duration::from_secs(ttl as u64),
+                expires_at: self.now() + Duration::from_secs(ttl as u64),
             },
         );
     }
@@ -86,9 +101,11 @@ impl DnsCache {
         self.map.is_empty()
     }
 
-    /// Advance the cache clock (test hook for expiry without sleeping).
+    /// Advance the cache clock (test hook for expiry without sleeping):
+    /// shifts [`DnsCache::now`] by `d` on top of the real monotonic
+    /// reading. Production code never calls this.
     pub fn advance(&mut self, d: Duration) {
-        self.now += d;
+        self.offset += d;
     }
 
     /// DNS-04 stale-while-revalidate: returns `(fresh, stale)`. When the
@@ -107,10 +124,11 @@ impl DnsCache {
             Some(e) => e,
             None => return (None, None),
         };
-        if self.now < entry.expires_at {
+        let now = self.now();
+        if now < entry.expires_at {
             return (Some(entry.resp.clone()), None);
         }
-        let fresh_enough = self.now.duration_since(entry.expires_at) <= stale_window;
+        let fresh_enough = now.duration_since(entry.expires_at) <= stale_window;
         (None, fresh_enough.then(|| entry.resp.clone()))
     }
 
@@ -119,8 +137,9 @@ impl DnsCache {
     /// proactively before expiry.
     pub fn needs_prefetch(&self, name: &str, qtype: Qtype, window: Duration) -> bool {
         let key = (name.to_ascii_lowercase(), qtype);
+        let now = self.now();
         match self.map.get(&key) {
-            Some(e) if self.now < e.expires_at => e.expires_at.duration_since(self.now) <= window,
+            Some(e) if now < e.expires_at => e.expires_at.duration_since(now) <= window,
             _ => false,
         }
     }
@@ -128,7 +147,8 @@ impl DnsCache {
     /// DNS-04 cleanup: drop expired entries; returns purged count.
     pub fn purge_expired(&mut self) -> usize {
         let before = self.map.len();
-        self.map.retain(|_, e| self.now < e.expires_at);
+        let now = self.now();
+        self.map.retain(|_, e| now < e.expires_at);
         before - self.map.len()
     }
 }
@@ -233,5 +253,24 @@ mod tests {
         c.advance(Duration::from_secs(11));
         assert_eq!(c.purge_expired(), 1);
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn production_clock_expires_entries() {
+        // Audit DNS-CACHE-1 regression: in production (no `advance`
+        // hook) the cache clock must track the real monotonic reading —
+        // previously `now` was frozen at construction and entries never
+        // expired. A 1s-TTL entry must expire after ~1s of real time.
+        let mut c = DnsCache::new();
+        c.put("live.example", Qtype::A, resp(0, vec![1]));
+        assert!(
+            c.get("live.example", Qtype::A).is_some(),
+            "fresh entry must be served"
+        );
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(
+            c.get("live.example", Qtype::A).is_none(),
+            "entry must expire with the real clock (DNS-CACHE-1)"
+        );
     }
 }

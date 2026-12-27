@@ -107,7 +107,12 @@ fn resolve_over_addrs(host: &str, addrs: &[SocketAddr]) -> Result<Vec<u8>, EchRe
 /// UDP wire defects and id mismatches fail closed without a TCP retry
 /// (documented strictness: the design contracts TC→TCP only).
 fn query_server(addr: SocketAddr, host: &str) -> ServerOutcome {
-    let wire = match wire::encode_query_plain(rand_id(), host, Qtype::Https) {
+    // DNS-SEC-1: per-query CSPRNG id (fail-closed on entropy error).
+    let qid = match rand_id() {
+        Ok(id) => id,
+        Err(e) => return ServerOutcome::Failed(format!("entropy: {e}")),
+    };
+    let wire = match wire::encode_query_plain(qid, host, Qtype::Https) {
         Ok(w) => w,
         Err(e) => return ServerOutcome::Failed(format!("encode: {e}")),
     };

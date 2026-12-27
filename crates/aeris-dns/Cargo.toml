@@ -28,6 +28,11 @@ h3 = "=0.0.9"
 h3-quinn = "=0.0.12"
 
 aws-lc-rs = "=1.20.0"
+# OS CSPRNG for DNS transaction ids (audit DNS-SEC-1: randomized TXID
+# per query, RFC 5452 §11 unpredictability). Same pinned version as
+# aeris-tun/aeris-xhttp — the 0.4.4 node is already in the workspace
+# lock; this adds an edge only, no new graph node (DEPENDENCY-POLICY).
+getrandom = "=0.4.4"
 
 # System resolver (stage 7 remainder, P3-A): GetAdaptersAddresses via
 # iphlpapi. The 0.101.0 node is already locked in the graph (pinned by

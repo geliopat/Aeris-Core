@@ -110,6 +110,7 @@ dependencies = [
  "aeris-tls",
  "aws-lc-rs",
  "bytes",
+ "getrandom 0.4.4",
  "h3",
  "h3-quinn",
  "http-body-util",

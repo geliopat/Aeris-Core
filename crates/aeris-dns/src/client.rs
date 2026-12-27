@@ -23,6 +23,10 @@ pub enum DnsResolveError {
     /// Transaction id mismatch (anti-spoofing).
     #[error("dns: response id mismatch")]
     IdMismatch,
+    /// System CSPRNG unavailable (fail-closed: never fall back to a
+    /// predictable id — audit DNS-SEC-1; precedent: aeris-xhttp rng).
+    #[error("dns: system entropy unavailable")]
+    Entropy,
 }
 
 /// Ordered transport chain + cache. Resolve walks the chain in order; the
@@ -50,7 +54,7 @@ impl DnsClient {
         if let Some(hit) = self.cache.get(name, qtype) {
             return Ok(hit);
         }
-        let wire = wire::encode_query(rand_id(), name, qtype).expect("valid query encode");
+        let wire = wire::encode_query(rand_id()?, name, qtype).expect("valid query encode");
         let mut errors = Vec::new();
         for transport in &self.transports {
             match transport.query(&wire) {
@@ -89,7 +93,7 @@ impl DnsClient {
                 "empty transport chain".into(),
             ));
         }
-        let wire = wire::encode_query(rand_id(), name, qtype).expect("valid query encode");
+        let wire = wire::encode_query(rand_id()?, name, qtype).expect("valid query encode");
         let expect_id = wire_id(&wire);
         let (tx, rx) = std::sync::mpsc::channel();
         let mut winner: Option<DnsResponse> = None;
@@ -125,17 +129,16 @@ impl DnsClient {
     }
 }
 
-/// Cheap non-crypto transaction id (time + pointer entropy mix).
-/// `pub(crate)` so sibling modules (ech.rs, A4.4) reuse the exact same
-/// generator instead of duplicating it.
-pub(crate) fn rand_id() -> u16 {
-    // Cheap non-crypto id: time + pointer entropy mix. Anti-spoofing here
-    // is best-effort (stage 7); DNSSEC arrives with DNS-01 full slice.
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    (t ^ (t >> 17)) as u16 ^ 0x5A5A
+/// Transaction id from the OS CSPRNG (audit DNS-SEC-1): unpredictable
+/// per RFC 5452 §11 (the previous time-mixed generator was guessable by
+/// an attacker who knew the query window). `pub(crate)` so sibling
+/// modules (ech.rs, A4.4, the orchestrator) reuse the exact same
+/// generator instead of duplicating it. Fail-closed on entropy error —
+/// never fall back to a predictable id (precedent: aeris-xhttp rng.rs).
+pub(crate) fn rand_id() -> Result<u16, DnsResolveError> {
+    let mut buf = [0u8; 2];
+    getrandom::fill(&mut buf).map_err(|_| DnsResolveError::Entropy)?;
+    Ok(u16::from_be_bytes(buf))
 }
 
 fn wire_id(wire: &[u8]) -> u16 {
