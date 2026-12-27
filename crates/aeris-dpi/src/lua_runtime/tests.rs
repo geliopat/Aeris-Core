@@ -2171,11 +2171,12 @@ fn stub_registry_surface() {
     // 10e-единца 6б: the five packet-control names left the list;
     // 10e-единца 6в: the sixteen packet-conversion names left it too;
     // 10e-единца 6г(i): the three position-marker names left it too;
-    // 10e-единца 6г(ii-a): the four send/info/tls names left it —
-    // `conntrack_feed` follows with 6г(ii-b), `get_ifaddrs` is
-    // deferred to 10g)
-    assert_eq!(STUB_FUNCTIONS.len(), 12);
-    // the 6б/6в/6г(i)/6г(ii-a) families are registered as REAL
+    // 10e-единца 6г(ii-a): the four send/info/tls names left it;
+    // 10e-единца 6д(i): the four timer names left it — remaining:
+    // the six crypto stubs (UDP-единица/10f), `conntrack_feed`
+    // (6д(iii)), `get_ifaddrs` (10g))
+    assert_eq!(STUB_FUNCTIONS.len(), 8);
+    // the 6б/6в/6г(i)/6г(ii-a)/6д(i) families are registered as REAL
     // functions: calling them outside a run raises their own errors,
     // NOT the stub error
     for name in [
@@ -2214,6 +2215,108 @@ fn stub_registry_surface() {
         );
         let err = eval_err_text(&rt, &format!("return {name}()"));
         assert_ne!(err, format!("{name}: not bound in this slice"));
+    }
+    // the 6д(i) timer family is registered as REAL functions: the
+    // three one-arg functions raise their own argc errors, while
+    // `timer_enum()` legitimately takes zero args and succeeds on
+    // the empty pool (empty table)
+    for name in ["timer_set", "timer_del", "timer_info"] {
+        assert!(
+            matches!(global(&rt, name), Value::Function(_)),
+            "{name} must be registered"
+        );
+        let err = eval_err_text(&rt, &format!("return {name}()"));
+        assert_ne!(err, format!("{name}: not bound in this slice"));
+    }
+    assert!(eval_bool(&rt, "return type(timer_enum()) == 'table'"));
+}
+
+// ---------------------------------------------------------------------------
+// timer family wiring (10e-единца 6д(i))
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timer_family_runtime_wiring() {
+    // the runtime registers the REAL timer family; the clock holder
+    // stays unbound until injected (divergence 1 — the same
+    // discipline as the raw_sink holder)
+    let rt = inited_runtime();
+    assert!(
+        eval_err_text(&rt, "return timer_set('t', function() end, 100)")
+            .contains("timer clock is not bound")
+    );
+    // inject the fake clock at 1000 ms → the family works
+    let cell = std::rc::Rc::new(std::cell::Cell::new(1000u64));
+    let handle_cell = cell.clone();
+    rt.set_timer_clock(std::rc::Rc::new(move || handle_cell.get()));
+    eval_i64(
+        &rt,
+        "fires = 0 \nfunction cb() fires = fires + 1 end \n\
+         timer_set('t', 'cb', 100) \nreturn 0",
+    );
+    assert_eq!(
+        eval_i64(
+            &rt,
+            "local c = 0; for _, v in ipairs(timer_enum()) do c = c + 1 end return c"
+        ),
+        1
+    );
+    // the engine pass over the pool handle fires the due timer
+    // (bt_next = 1000 + 100 = 1100) and reschedules from the current
+    // bt (parity timer.c:136)
+    let timers = rt.timer_pool();
+    crate::timer::run(rt.lua(), &timers, 1100);
+    assert_eq!(eval_i64(&rt, "return fires"), 1);
+    // the clock advanced → the rescheduled deadline (2100) is due
+    cell.set(2000);
+    crate::timer::run(rt.lua(), &timers, 2100);
+    assert_eq!(eval_i64(&rt, "return fires"), 2);
+}
+
+#[test]
+fn lua_req_quit_interrupts_and_is_one_shot() {
+    let rt = inited_runtime();
+    assert!(!rt.quit_requested());
+    rt.lua_req_quit();
+    assert!(rt.quit_requested());
+    // the shield makes repeat calls no-ops (parity nfqws.c:118)
+    rt.lua_req_quit();
+    // the armed hook unwinds the running chunk with "INTERRUPT"
+    // (parity the interrupt hook lua.c:4767-4772; the hook fires at
+    // the very next VM instruction — count=1)
+    let e = rt
+        .lua()
+        .load("while true do local x = 1 end")
+        .exec()
+        .unwrap_err();
+    assert!(err_text(&e).contains("INTERRUPT"));
+    // the hook removed itself on firing (parity lua_sethook(NULL)) →
+    // subsequent chunks run normally
+    assert_eq!(eval_i64(&rt, "return 42"), 42);
+    // the shield prevents re-arming → still normal
+    rt.lua_req_quit();
+    assert_eq!(eval_i64(&rt, "return 1 + 1"), 2);
+}
+
+#[test]
+fn lua_req_quit_aborts_init_scripts() {
+    // parity lua.c:4225: a quit request during startup aborts the
+    // remaining init scripts (LuaScript shape, INTERRUPT source)
+    let (rt, _sink) = sink_runtime(LuaRuntimeConfig::default());
+    rt.lua_req_quit();
+    let err = rt
+        .init(
+            &BlobCollection::new(),
+            &[LuaInitSource::parse("return 1")],
+            &[],
+        )
+        .unwrap_err();
+    match err {
+        DpiError::LuaScript { path, source } => {
+            assert_eq!(path, "return 1");
+            assert!(source.to_string().contains("INTERRUPT"));
+        }
+        other => panic!("unexpected error: {other:?}"),
     }
 }
 

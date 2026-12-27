@@ -133,6 +133,12 @@
 //!   desync.c:395-557 with the RST builder desync.c:442-484,
 //!   `replay_queue` desync.c:2330-2375 — injection via the
 //!   [`RawSink`] trait, wired in unit 6);
+//! - [`timer`]: the named timer pool + the `timer_*` host family —
+//!   parity `timer.c` + `lua.c:3888-4015` (10e-единца 6д(i)):
+//!   millisecond periods, one-shot timers, the fire scheduling with
+//!   the bulk-activation protection and the dirty-pass restart, the
+//!   injected clock (divergence 1 — the engine wiring lands the real
+//!   source in 6д(ii));
 //! - [`checksum`]: internet checksums — parity `checksum.c`
 //!   (RFC 1071 transcription of the Linux `do_csum` optimisation,
 //!   the `csum_*_magic` pseudo-header family, the `*_fix_checksum`
@@ -330,6 +336,7 @@ pub mod protocol;
 pub mod ranges;
 pub mod reasm;
 pub mod sources;
+pub mod timer;
 pub mod tokenizer;
 pub mod windivert_filter;
 pub mod zstream;

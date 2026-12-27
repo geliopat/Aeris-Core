@@ -117,7 +117,7 @@
 //!
 //! [bol-van/zapret2]: https://github.com/bol-van/zapret2
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -125,10 +125,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::desync_lua;
+use crate::timer;
 
 use mlua::{
-    AnyUserData, Error as LuaError, FromLua, Function, Lua, LuaOptions, LuaString, MultiValue,
-    Result as LuaResult, StdLib, Table, UserData, Value, Variadic,
+    AnyUserData, Error as LuaError, FromLua, Function, HookTriggers, Lua, LuaOptions, LuaString,
+    MultiValue, Result as LuaResult, StdLib, Table, UserData, Value, Variadic,
 };
 
 use crate::blobs::BlobCollection;
@@ -582,8 +583,9 @@ fn number_to_lua_string(n: f64) -> String {
 }
 
 /// Parity `luaL_checkstring`/`lua_tolstring`: strings pass, numbers
-/// coerce, everything else raises.
-fn as_coerced_bytes(v: &Value) -> LuaResult<Vec<u8>> {
+/// coerce, everything else raises. `pub(crate)`: the 6д(i) timer
+/// host functions (timer.rs) share the coercion grammar.
+pub(crate) fn as_coerced_bytes(v: &Value) -> LuaResult<Vec<u8>> {
     match v {
         Value::String(s) => Ok(s.as_bytes().to_vec()),
         Value::Integer(i) => Ok(i.to_string().into_bytes()),
@@ -1062,18 +1064,14 @@ const STUB_FUNCTIONS: &[&str] = &[
     // NOTE (10e-единца 6г(ii-a)): the send/info/tls family
     // (`rawsend`/`rawsend_dissect`/`get_source_ip`/`tls_mod` —
     // 4 names) LEFT this list — the real implementations landed in
-    // `desync_lua::register_send_functions`. `conntrack_feed`
-    // follows with 6г(ii-b); `get_ifaddrs` is DEFERRED to 10g
-    // (Win32 GetAdaptersAddresses FFI — journal «6г(ii): ДИЗАЙН-
-    // РЕШЕНИЯ»).
+    // `desync_lua::register_send_functions`.
+    // NOTE (10e-единца 6д(i)): the timer family (`timer_set`/
+    // `timer_del`/`timer_info`/`timer_enum` — 4 names) LEFT this
+    // list — the real implementations landed in
+    // `timer::register_timer_functions`.
     // conntrack / info
-    "conntrack_feed",
-    "get_ifaddrs",
-    // timers
-    "timer_set",
-    "timer_del",
-    "timer_info",
-    "timer_enum",
+    "conntrack_feed", // 6д(iii): lands with the conntrack binding
+    "get_ifaddrs",    // 10g: Win32 GetAdaptersAddresses FFI
 ];
 
 /// The sandboxed Lua runtime. Single-threaded ownership (the slice
@@ -1106,6 +1104,21 @@ pub struct LuaRuntime {
     /// honest `false` (parity: `rawsend` returns false on a sendto
     /// failure; without a driver delivery is impossible).
     raw_sink: Rc<RefCell<Option<Box<dyn RawSink>>>>,
+    /// 10e-единца 6д(i): the timer pool + its boot-clock holder
+    /// (parity `params.timers` + `boottime_ms()`). The registered
+    /// `timer_*` closures hold clones of both holders; the engine
+    /// wiring (6д(ii)) injects the real clock via
+    /// [`LuaRuntime::set_timer_clock`] — `None` → `timer_set` raises
+    /// the honest "timer clock is not bound" error (the `raw_sink`
+    /// holder discipline).
+    timers: timer::TimerHolder,
+    timer_clock: timer::ClockHolder,
+    /// 10e-единца 6д(i): the `bQuit` shield (parity nfqws.c:58 —
+    /// `volatile sig_atomic_t`; the signal handler sets it before
+    /// [`LuaRuntime::lua_req_quit`], nfqws.c:118-131). The driver
+    /// loop checks [`LuaRuntime::quit_requested`] at its wait points
+    /// (6д(ii)/10g).
+    quit_requested: Cell<bool>,
 }
 
 impl LuaRuntime {
@@ -1127,6 +1140,9 @@ impl LuaRuntime {
             desync_session: Rc::new(RefCell::new(desync_lua::DesyncSession::new())),
             lua_states: Rc::new(RefCell::new(desync_lua::LuaStateRegistry::default())),
             raw_sink: Rc::new(RefCell::new(None)),
+            timers: Rc::new(RefCell::new(timer::TimerPool::new())),
+            timer_clock: Rc::new(RefCell::new(None)),
+            quit_requested: Cell::new(false),
         };
         rt.harden()?;
         // parity lua_setwarnf → lua_warn → DLOG_CONDUP("LUA WARNING: %s\n")
@@ -1181,6 +1197,61 @@ impl LuaRuntime {
     /// The raw sink holder handle (tests/wiring — 6г(ii-a)).
     pub fn raw_sink(&self) -> Rc<RefCell<Option<Box<dyn RawSink>>>> {
         self.raw_sink.clone()
+    }
+
+    /// 10e-единца 6д(i): the shared timer pool handle (the engine
+    /// loop drives [`timer::run`] over it — 6д(ii); tests — direct).
+    pub fn timer_pool(&self) -> timer::TimerHolder {
+        self.timers.clone()
+    }
+
+    /// 10e-единца 6д(i): inject the boot-time clock source (the
+    /// engine wiring lands the real `boottime_ms()` equivalent;
+    /// tests use a fake — divergence 1). Takes effect for every
+    /// `timer_set` call — the closures read the holder at call time
+    /// (the `set_raw_sink` pattern).
+    pub fn set_timer_clock(&self, clock: timer::TimerClock) {
+        *self.timer_clock.borrow_mut() = Some(clock);
+    }
+
+    /// Parity `lua_req_quit` (lua.c:4773-4776) + the interrupt hook
+    /// (:4767-4772): arm the one-shot VM interrupt — the next hook
+    /// point raises "INTERRUPT", unwinding whatever Lua code is
+    /// running (the driver's stop path; parity the signal handler
+    /// nfqws.c:118-131). The `bQuit` shield makes repeat calls
+    /// no-ops (parity nfqws.c:118 `if (bQuit) return`); the hook
+    /// removes itself on firing (parity `lua_sethook(L, NULL)` —
+    /// the error below runs Lua error handling, which would
+    /// re-trigger the hook otherwise, lua.c:4769-4770).
+    pub fn lua_req_quit(&self) {
+        if self.quit_requested.get() {
+            return;
+        }
+        self.quit_requested.set(true);
+        // parity lua.c:4775: MASKCALL|MASKRET|MASKCOUNT|MASKLINE,
+        // count=1 — the hook fires at the very next VM instruction
+        self.lua
+            .set_hook(
+                HookTriggers {
+                    on_calls: true,
+                    on_returns: true,
+                    every_line: true,
+                    every_nth_instruction: Some(1),
+                },
+                |lua, _debug| {
+                    // parity lua_interrupt_hook (lua.c:4767-4772):
+                    // remove the hook FIRST, then raise
+                    lua.remove_hook();
+                    Err(LuaError::RuntimeError("INTERRUPT".to_string()))
+                },
+            )
+            .expect("set interrupt hook");
+    }
+
+    /// The `bQuit` flag (parity nfqws.c:58) — the driver loop checks
+    /// it at its wait points (nfqws.c:551/:565/:576; 6д(ii)/10g).
+    pub fn quit_requested(&self) -> bool {
+        self.quit_requested.get()
     }
 
     fn dlog(&self, level: DlogLevel, condup: bool, msg: &str) {
@@ -1317,10 +1388,28 @@ impl LuaRuntime {
             self.config.desync_fwmark as u32,
         )
         .expect("send host functions");
+        // 10e-единца 6д(i): the timer family (timer_set/timer_del/
+        // timer_info/timer_enum) — the pool holder + the clock holder
+        // (unbound until the engine wiring injects it — divergence 1)
+        timer::register_timer_functions(&self.lua, self.timers.clone(), self.timer_clock.clone())
+            .expect("timer host functions");
         // parity lua_init_static_modules: NEVER (no interpreter mode,
         // divergence 17). Metatables: mlua userdata __gc is automatic.
 
         for src in scripts {
+            // parity lua.c:4225: a quit request (signal) aborts the
+            // remaining init scripts — the same LuaScript shape as a
+            // chunk error, INTERRUPT source
+            if self.quit_requested.get() {
+                let path = if src.is_file_ref() {
+                    &src.raw[1..]
+                } else {
+                    &src.raw
+                };
+                return Err(
+                    self.script_error(path, LuaError::RuntimeError("INTERRUPT".to_string()))
+                );
+            }
             if src.is_file_ref() {
                 self.run_script_file(&src.raw[1..])?;
             } else {
