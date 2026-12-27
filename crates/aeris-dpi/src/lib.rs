@@ -115,6 +115,10 @@
 //!   continuous-stream buffering without out-of-order support,
 //!   gap/overlap gates (`REASM_MAX_NEG`), unix-style overlap
 //!   replacement, wrapping seq arithmetic;
+//! - [`desync`]: desync decision mechanics — parity `desync.c`
+//!   pure C-side: position predicates (from/to bounds, cutoff
+//!   asymmetry, overflow modes, u32 seq wrapping), verdict bits
+//!   and aggregation, Lua-result validation, instance naming;
 //!
 //! ## Deliberate divergences (documented, D-36 discipline)
 //!
@@ -273,6 +277,7 @@ pub mod auto;
 pub mod blobs;
 pub mod capture;
 pub mod conntrack;
+pub mod desync;
 pub mod dissect;
 pub mod error;
 pub mod filters;
