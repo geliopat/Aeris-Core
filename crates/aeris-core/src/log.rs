@@ -268,21 +268,26 @@ pub fn install_wintun_bridge(library: &WintunLibrary) -> WintunLogBridge<'_> {
     WintunLogBridge { library }
 }
 
+/// Test-only serialization guard for the shared channel global:
+/// EVERY test that touches the channel (level, emit, drain — in this
+/// module OR in consumer modules like `zapret_outbound`) takes this
+/// guard, so concurrent tests cannot interleave their records. The
+/// lock is shared on purpose: one channel global, one discipline.
+#[cfg(test)]
+pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    match TEST_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex as StdMutex;
-
-    /// The channel global is shared by every test thread: serialize
-    /// the channel tests through this mutex and reset the state
-    /// between them.
-    static TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
     fn guard() -> std::sync::MutexGuard<'static, ()> {
-        match TEST_LOCK.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+        super::test_guard()
     }
 
     fn reset() {

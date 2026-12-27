@@ -1841,12 +1841,9 @@ mod tests {
     #[test]
     fn core_log_sink_rides_the_channel() {
         // The channel global is shared by every test thread: the
-        // log.rs serialization discipline.
-        use std::sync::Mutex as StdMutex;
-        static TEST_LOCK: StdMutex<()> = StdMutex::new(());
-        let _guard = TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // log.rs serialization discipline (the shared guard — one
+        // channel global, one lock across log.rs AND this module).
+        let _guard = crate::log::test_guard();
         crate::log::set_level(crate::log::Level::Debug);
         let _ = crate::log::drain();
         let sink = CoreLogSink::new();
