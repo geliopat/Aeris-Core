@@ -133,6 +133,7 @@ use mlua::{
 };
 
 use crate::blobs::BlobCollection;
+use crate::conntrack;
 use crate::error::DpiError;
 use crate::lua::{LuaDesyncCall, LuaInitSource};
 use crate::packet_queue::RawSink;
@@ -1113,6 +1114,14 @@ pub struct LuaRuntime {
     /// holder discipline).
     timers: timer::TimerHolder,
     timer_clock: timer::ClockHolder,
+    /// 10e-единца 6д(iii): the conntrack binding holder (parity the
+    /// global `params.conntrack`/`params.ctrack_disable`/
+    /// `params.server`/`boottime()`). The registered `conntrack_*`
+    /// closures (6д(iii-b)) hold a clone; the engine wiring (10g)
+    /// injects the clock/flags and the pipeline shares the pool
+    /// through [`LuaRuntime::conntrack_binding`] — the soundness
+    /// invariant lives in the `pipeline` module header.
+    conntrack: conntrack::ConntrackHandle,
     /// 10e-единца 6д(i): the `bQuit` shield (parity nfqws.c:58 —
     /// `volatile sig_atomic_t`; the signal handler sets it before
     /// [`LuaRuntime::lua_req_quit`], nfqws.c:118-131). The driver
@@ -1142,6 +1151,7 @@ impl LuaRuntime {
             raw_sink: Rc::new(RefCell::new(None)),
             timers: Rc::new(RefCell::new(timer::TimerPool::new())),
             timer_clock: Rc::new(RefCell::new(None)),
+            conntrack: Rc::new(RefCell::new(conntrack::ConntrackBinding::default())),
             quit_requested: Cell::new(false),
         };
         rt.harden()?;
@@ -1212,6 +1222,30 @@ impl LuaRuntime {
     /// (the `set_raw_sink` pattern).
     pub fn set_timer_clock(&self, clock: timer::TimerClock) {
         *self.timer_clock.borrow_mut() = Some(clock);
+    }
+
+    /// 10e-единца 6д(iii): the shared conntrack binding handle — the
+    /// engine wiring (10g) injects the clock/flags; the pipeline
+    /// shares the pool through it (the soundness invariant lives in
+    /// the `pipeline` module header).
+    pub fn conntrack_binding(&self) -> conntrack::ConntrackHandle {
+        self.conntrack.clone()
+    }
+
+    /// 10e-единца 6д(iii): inject the boot clock (seconds — the
+    /// pool-time unit, NOT the millisecond timer clock). `None` →
+    /// `conntrack_feed` raises the honest "conntrack clock is not
+    /// bound" error (the `set_timer_clock` discipline).
+    pub fn set_conntrack_clock(&self, clock: conntrack::ConntrackClock) {
+        self.conntrack.borrow_mut().clock = Some(clock);
+    }
+
+    /// 10e-единца 6д(iii): inject the engine flags (parity
+    /// `params.ctrack_disable` / `params.server`).
+    pub fn set_conntrack_flags(&self, disable: bool, server: bool) {
+        let mut b = self.conntrack.borrow_mut();
+        b.disable = disable;
+        b.server = server;
     }
 
     /// Parity `lua_req_quit` (lua.c:4773-4776) + the interrupt hook

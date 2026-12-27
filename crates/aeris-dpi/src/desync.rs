@@ -44,7 +44,8 @@ use std::time::SystemTime;
 use crate::auto::{FailNote, HostFailPool};
 use crate::checksum::{ip4_fix_checksum, tcp4_fix_checksum, tcp6_fix_checksum};
 use crate::conntrack::{
-    ConnState, ConntrackPool, Position, Positions, RETRANS_COUNTER_STOP, Track,
+    ConnKey, ConnState, ConntrackHandle, ConntrackPool, Position, Positions, RETRANS_COUNTER_STOP,
+    Track,
 };
 use crate::dissect::{Dissect, Family, IpAddrView};
 use crate::error::DpiError;
@@ -662,7 +663,14 @@ pub struct PrologParams {
 ///   mode feeds ctrack (= ctrack_replay), replay mode holds the
 ///   double-searched ctrack_replay with ctrack NULL — the pipeline
 ///   distinguishes the modes by its own replay input.
-pub struct PlayState<'a> {
+/// - TWO lifetimes (6д(iii-a)): `'a` = the caller-owned data (the
+///   profile list, the resolved `dp`) — long-lived; `'p` = the
+///   longitudinal track reference derived from the pool borrow —
+///   SHORT-lived (it dies at the run entry: the pipeline kills it
+///   before the `desync()` run so the host can reach the pool —
+///   pipeline header note 11). Unifying them forced the pool borrow
+///   to span the whole run (E0597) — the split is the sound shape.
+pub struct PlayState<'a, 'p> {
     /// Current verdict (parity `verdict`; PASS until the desync
     /// machine decides — the prolog never changes it).
     pub verdict: u8,
@@ -702,7 +710,22 @@ pub struct PlayState<'a> {
     pub tpos: Option<Positions>,
     /// The tracked connection (parity `ctrack`/`ctrack_replay`;
     /// `None` = untracked packet or conntrack disabled).
-    pub track: Option<&'a mut Track>,
+    ///
+    /// 6д(iii-a) borrow discipline: the longitudinal reference lives
+    /// ONLY through the prolog/play/tail-pre phases (no host calls
+    /// there). The run entry KILLS it (`ps.track = None` — the
+    /// pipeline call sites) and the driver re-derives the track by
+    /// [`PlayState::track_key`] through the binding in short borrows
+    /// (the host `conntrack_feed` needs the pool during the run —
+    /// pipeline header note 11).
+    pub track: Option<&'p mut Track>,
+    /// 6д(iii-a): the key [`PlayState::track`] lives under (parity
+    /// the `ctx->ctrack` identity the reference carries into
+    /// `desync()` — desync.c:986). Set by the prolog at the track
+    /// resolution sites; the run-slot identity the driver uses once
+    /// the longitudinal reference is killed. `None` = trackless run
+    /// (parity `ctx->ctrack == NULL` — the adoption gate of 6д(iii-b)).
+    pub track_key: Option<ConnKey>,
 }
 
 /// Parity `ct_new_postnat_fix` (desync.c:681-714) — Windows build
@@ -764,8 +787,10 @@ pub fn pass_verdict(b_reverse_fixed: bool, verdict: u8) -> u8 {
 ///    the track; Aeris stores owned [`String`]s (divergence — no
 ///    OOM surface, one clone per cached hostname per packet).
 #[allow(clippy::too_many_arguments)]
-pub fn play_prolog<'a>(
-    pool: &'a mut ConntrackPool,
+pub fn play_prolog<'a, 'p>(
+    // 6д(iii-a): the pool borrow rides `'p` — the SHORT track slot
+    // lifetime (the struct docs); `'a` stays the caller-owned data.
+    pool: &'p mut ConntrackPool,
     entries: &'a [ProfileEntry<'a>],
     // 6д(ii): INDEPENDENT lifetime — the cache is read/written inside
     // the prolog only (the hostname is cloned into the owned `host`,
@@ -782,7 +807,7 @@ pub fn play_prolog<'a>(
     ifin: Option<&str>,
     ifout: Option<&str>,
     fwmark: u32,
-) -> Option<PlayState<'a>> {
+) -> Option<PlayState<'a, 'p>> {
     // parity :1290: exactly one family present.
     if !matches!(dis.family(), Family::V4 | Family::V6) {
         return None;
@@ -799,6 +824,9 @@ pub fn play_prolog<'a>(
     let mut b_reverse = false;
     let b_reverse_fixed: bool;
     let mut track: Option<&mut Track> = None;
+    // 6д(iii-a): the run-slot identity (parity `ctx->ctrack` —
+    // desync.c:986). Set at both track resolution sites below.
+    let mut track_key: Option<ConnKey> = None;
     let mut dp: Option<&DesyncProfile> = None;
     let mut dp_index: Option<usize> = None;
 
@@ -806,13 +834,14 @@ pub fn play_prolog<'a>(
     if b_replay {
         // parity :1305-1312: replay mode — the queued FORWARD packet
         // is found by double search; a reverse hit never replays.
-        let (tr, reverse) = pool.double_search_mut(dis)?;
+        let (key, tr, reverse) = pool.double_search_mut(dis)?;
         if reverse {
             return None;
         }
         b_reverse = reverse;
         b_reverse_fixed = b_reverse ^ params.server;
         track = Some(tr);
+        track_key = Some(key);
     } else {
         // parity :1332-1340: purge + feed (unless conntrack is
         // disabled).
@@ -821,6 +850,15 @@ pub fn play_prolog<'a>(
             if let Some((tr, reverse)) = pool.feed(dis, params.now_boot) {
                 b_reverse = reverse;
                 track = Some(tr);
+                // 6д(iii-a): the feed key rule (parity :293-301 —
+                // `feed` anchors on the direct key for a forward hit/
+                // SYN/UDP creation and on the SWAPPED key for a
+                // reverse hit/SYN-ACK; `reverse` carries exactly that
+                // distinction): `key = reverse ? conn.swap() : conn`.
+                // The extraction cannot fail here — `feed` succeeded,
+                // so the packet yielded a key.
+                track_key =
+                    ConnKey::extract(dis).map(|conn| if reverse { conn.swap() } else { conn });
             }
         }
         // parity :1342: with no track, guess the direction by the
@@ -962,6 +1000,10 @@ pub fn play_prolog<'a>(
         dp_index,
         tpos,
         track,
+        // 6д(iii-a): выставляется на обоих сайтах разрешения трека
+        // (replay: ключ из double_search_mut; real: правило вывода
+        // из reverse — см. там же).
+        track_key,
     })
 }
 
@@ -1623,7 +1665,7 @@ impl Rdata<'_> {
 /// byte stack move for a heap allocation on EVERY packet that reaches
 /// rediscovery — strictly worse on the data path.
 #[allow(clippy::large_enum_variant)]
-pub enum TcpContinuation<'a, 'd> {
+pub enum TcpContinuation<'a, 'p, 'd> {
     /// desync.c:1695: DROP while the reasm session is in progress —
     /// the packet sits in the delayed queue. The reference returns the
     /// RAW verdict (the `pass:` shield is bypassed).
@@ -1632,16 +1674,16 @@ pub enum TcpContinuation<'a, 'd> {
     /// updated play state and the payload selection.
     Rediscover {
         /// The play state (host/l7 updates applied).
-        ps: PlayState<'a>,
+        ps: PlayState<'a, 'p>,
         /// The payload selection at the boundary.
         rdata: Rdata<'d>,
     },
 }
 
 /// The structured result of [`tcp_packet_play`].
-pub struct TcpPlayResult<'a, 'd> {
+pub struct TcpPlayResult<'a, 'p, 'd> {
     /// The continuation at the `rediscover:` boundary.
-    pub continuation: TcpContinuation<'a, 'd>,
+    pub continuation: TcpContinuation<'a, 'p, 'd>,
     /// The registry-side auto-hostlist event (4c decision 3 — the
     /// reference performs the auto-list mutation itself; Aeris profiles
     /// are immutable, the event goes to the registry owner). AT MOST
@@ -1723,8 +1765,8 @@ pub fn host_fail_pool_purge_rate_limited(
 // bundle (params globals folded into explicit arguments — 4c decision
 // 4); grouping them would obscure the parity mapping.
 #[allow(clippy::too_many_arguments)]
-pub fn tcp_packet_play<'a, 'd, S>(
-    mut ps: PlayState<'a>,
+pub fn tcp_packet_play<'a, 'p, 'd, S>(
+    mut ps: PlayState<'a, 'p>,
     replay_piece_count: usize,
     fwmark: u32,
     ifin: Option<&str>,
@@ -1736,7 +1778,7 @@ pub fn tcp_packet_play<'a, 'd, S>(
     last_purge: &mut [u64],
     now: SystemTime,
     sink: &mut S,
-) -> TcpPlayResult<'a, 'd>
+) -> TcpPlayResult<'a, 'p, 'd>
 where
     S: RawSink + ?Sized,
 {
@@ -2196,8 +2238,8 @@ pub fn dp_changed(track: Option<&mut Track>) {
 ///    false`) is the CALLER's job — the registry refreshes the lists
 ///    before the pipeline runs (ProfileLists docs).
 #[allow(clippy::too_many_arguments)]
-pub fn dp_rediscovery<'a>(
-    ps: &mut PlayState<'a>,
+pub fn dp_rediscovery<'a, 'p>(
+    ps: &mut PlayState<'a, 'p>,
     dis: &Dissect<'_>,
     entries: &'a [ProfileEntry<'a>],
     ipcache: &mut IpCache,
@@ -2390,10 +2432,45 @@ pub fn dp_rediscovery<'a>(
     true
 }
 
-/// Parity the tail labels (desync.c:1708-1726): the `rediscover:`
-/// handoff from the orchestration (4c(iii)), the `desync()` call site
-/// (:1713 — prothesized, ед.6) and the `pass:`/`pass_reasm_cancel:`
-/// verdict flow.
+/// The outcome of [`tcp_packet_tail_pre`] — the split point of the
+/// tail around the `desync()` call site (6д(iii-a)).
+///
+/// The pipeline call site kills the longitudinal track reference and
+/// releases the pool borrow BEFORE the run (the host `conntrack_feed`
+/// needs the pool during the run — pipeline header note 11), so the
+/// tail cannot stay a single closure-taking function there: the
+/// pre-phase runs with the borrow LIVE (rediscovery touches the
+/// track), the run happens after the release, the post-phase needs
+/// no track at all. [`tcp_packet_tail`] keeps the composed form for
+/// executor-based callers (tests/mocks — no pool involved).
+///
+/// 6д(iii-a): the `Run` payload is BOXED ([`TailRun`]) — `PlayState`
+/// is bulky (host `String` + `Option<Positions>`), and the enum sits
+/// on the hot-path caller's stack (`clippy::large_enum_variant`).
+/// The allocation lands on the rediscover path only, where the Lua
+/// technique calls dominate anyway.
+pub enum TailOutcome<'a, 'p, 'd> {
+    /// The final verdict (the Drop arm — parity :1695; or the
+    /// `pass_reasm_cancel` path — parity :1717-1719).
+    Verdict(u8),
+    /// The `desync()` stage must run with this state (parity :1713).
+    Run(Box<TailRun<'a, 'p, 'd>>),
+}
+
+/// The [`TailOutcome::Run`] payload — the play state + the payload
+/// selection at the boundary (parity :1713 arguments).
+pub struct TailRun<'a, 'p, 'd> {
+    /// The play state (rediscovery applied; the longitudinal
+    /// track reference is STILL LIVE here — the caller kills it
+    /// before the run).
+    pub ps: PlayState<'a, 'p>,
+    /// The payload selection at the boundary.
+    pub rdata: Rdata<'d>,
+}
+
+/// Parity the tail BEFORE the `desync()` call site (desync.c:1708-1711):
+/// the `rediscover:` handoff from the orchestration (4c(iii)) —
+/// `dp_rediscovery` + the `pass_reasm_cancel:` path (:1717-1719).
 ///
 /// [`TcpContinuation::Drop`] returns the RAW `VERDICT_DROP` — the
 /// `pass:` shield is bypassed (parity :1695, 4c(iii)).
@@ -2404,10 +2481,59 @@ pub fn dp_rediscovery<'a>(
 /// cancels `ps.ctrack` — NULL in replay mode (the wrapper no-ops);
 /// the collapsed Aeris slot holds the replay track, so the cancel is
 /// gated on `!b_replay` (divergence 3 of [`tcp_packet_play`]).
+#[allow(clippy::too_many_arguments)]
+pub fn tcp_packet_tail_pre<'a, 'p, 'd, S>(
+    continuation: TcpContinuation<'a, 'p, 'd>,
+    b_replay: bool,
+    dis: &Dissect<'_>,
+    entries: &'a [ProfileEntry<'a>],
+    ipcache: &mut IpCache,
+    cache_hostname: bool,
+    now_boot: u64,
+    sink: &mut S,
+) -> TailOutcome<'a, 'p, 'd>
+where
+    S: RawSink + ?Sized,
+{
+    match continuation {
+        // parity :1695: the RAW DROP — the shield is bypassed.
+        TcpContinuation::Drop => TailOutcome::Verdict(VERDICT_DROP),
+        TcpContinuation::Rediscover { mut ps, rdata } => {
+            // parity :1710-1711: rediscovery; failure → pass_reasm_cancel.
+            if !dp_rediscovery(&mut ps, dis, entries, ipcache, cache_hostname, now_boot) {
+                // parity :1717-1719.
+                if !b_replay && let Some(tr) = ps.track.as_deref_mut() {
+                    reasm_client_cancel(tr, sink);
+                }
+                // parity :1715-1716: the verdict is still the prolog's
+                // PASS — desync() never ran.
+                return TailOutcome::Verdict(pass_verdict(ps.b_reverse_fixed, ps.verdict));
+            }
+            TailOutcome::Run(Box::new(TailRun { ps, rdata }))
+        }
+    }
+}
+
+/// Parity the tail AFTER the `desync()` call site (desync.c:1715-1716):
+/// the `pass:` shield ([`pass_verdict`]) over the driver verdict — a
+/// FORWARD DROP routes through `ct_new_postnat_fix`, the Windows
+/// surface degenerates to the identity (D-36; 4b-ii-b).
 ///
-/// The `pass:` shield ([`pass_verdict`], :1715-1716): a FORWARD DROP
-/// routes through `ct_new_postnat_fix` — the Windows surface
-/// degenerates to the identity (D-36; 4b-ii-b).
+/// 6д(iii-a): OWNED arguments — the production pipeline captures
+/// `b_reverse_fixed` at the run entry (the play state is untouchable
+/// after the pool borrow is released: E0505 region unification).
+pub fn tcp_packet_tail_post(b_reverse_fixed: bool, desync_verdict: u8) -> u8 {
+    pass_verdict(b_reverse_fixed, desync_verdict)
+}
+
+/// The composed tail — parity the tail labels (desync.c:1708-1726):
+/// [`tcp_packet_tail_pre`] → the executor → [`tcp_packet_tail_post`].
+///
+/// The composed form serves the executor-based callers (the tests /
+/// mock surfaces — no conntrack pool involved, so the borrow-split of
+/// 6д(iii-a) does not apply). The PRODUCTION pipeline composes
+/// pre/run/post directly around the pool-aware driver
+/// ([`lua_desync_run`]).
 ///
 /// The `desync()` argument surface (desync.c:935-949 + :1713): the
 /// executor closure receives the play state and the rdata selection;
@@ -2416,8 +2542,8 @@ pub fn dp_rediscovery<'a>(
 /// mod_pkt/len_mod_pkt, `data_decrypt=NULL`/`len_decrypt=0` on the
 /// TCP surface).
 #[allow(clippy::too_many_arguments)]
-pub fn tcp_packet_tail<'a, 'd, S, F>(
-    continuation: TcpContinuation<'a, 'd>,
+pub fn tcp_packet_tail<'a, 'p, 'd, S, F>(
+    continuation: TcpContinuation<'a, 'p, 'd>,
     b_replay: bool,
     dis: &Dissect<'_>,
     entries: &'a [ProfileEntry<'a>],
@@ -2433,29 +2559,26 @@ where
     // `desync()` driver ([`lua_desync_run`]) mutates the track state
     // (cutoff flags, rediscovery writes); the reference passes the
     // `conntrack *` through (`desync(ctrack, ...)`, desync.c:1713).
-    F: FnMut(&mut PlayState<'_>, &[u8]) -> u8,
+    F: FnMut(&mut PlayState<'_, '_>, &[u8]) -> u8,
 {
-    match continuation {
-        // parity :1695: the RAW DROP — the shield is bypassed.
-        TcpContinuation::Drop => VERDICT_DROP,
-        TcpContinuation::Rediscover { mut ps, rdata } => {
-            // parity :1710-1711: rediscovery; failure → pass_reasm_cancel.
-            if !dp_rediscovery(&mut ps, dis, entries, ipcache, cache_hostname, now_boot) {
-                // parity :1717-1719.
-                if !b_replay && let Some(tr) = ps.track.as_deref_mut() {
-                    reasm_client_cancel(tr, sink);
-                }
-                // parity :1715-1716: the verdict is still the prolog's
-                // PASS — desync() never ran.
-                return pass_verdict(ps.b_reverse_fixed, ps.verdict);
-            }
+    match tcp_packet_tail_pre(
+        continuation,
+        b_replay,
+        dis,
+        entries,
+        ipcache,
+        cache_hostname,
+        now_boot,
+        sink,
+    ) {
+        TailOutcome::Verdict(v) => v,
+        TailOutcome::Run(run) => {
             // parity :1713: the desync() call site (prothesized).
             // The executor mutates the play state (track cutoff/
             // rediscovery writes) and returns the raw verdict.
+            let TailRun { mut ps, rdata } = *run;
             let desync_verdict = desync_call(&mut ps, rdata.as_bytes());
-            ps.verdict = desync_verdict;
-            // parity :1715-1716: the pass shield.
-            pass_verdict(ps.b_reverse_fixed, ps.verdict)
+            tcp_packet_tail_post(ps.b_reverse_fixed, desync_verdict)
         }
     }
 }
@@ -2633,6 +2756,62 @@ pub struct DesyncHandles<'a> {
     pub mod_len: usize,
 }
 
+/// The run-slot bundle (6д(iii-a)) — the owned slice of the play state
+/// the `desync()` driver reads, captured AT THE RUN ENTRY.
+///
+/// Parity: the reference driver reads the play state through raw
+/// pointers (`desync(ctrack, ...)` — desync.c:935-949/:1713; the
+/// `ctx->ctrack`/`dp`/`tpos` captures at :961-992). Aeris captures an
+/// OWNED bundle instead: the longitudinal track reference dies at the
+/// run entry (the host needs the pool during the technique calls —
+/// pipeline header note 11), and the region unification of
+/// `PlayState<'a, 'p>` forbids touching the play state after the pool
+/// borrow is released (E0505 — verified). The bundle is all-Copy:
+/// one stack move per packet, no heap.
+///
+/// `b_incoming` is NOT a field: it rides the driver's argument
+/// (parity desync.c:940 — `desync(ctrack, bIncoming, ...)`; the
+/// pipeline passes `ps.b_reverse_fixed`, captured before the kill).
+#[derive(Clone, Copy, Debug)]
+pub struct DesyncRun<'a> {
+    /// The resolved profile (parity `dp`).
+    pub dp: &'a DesyncProfile,
+    /// Parity `fwmark` (the run-entry value).
+    pub fwmark: u32,
+    /// Target address (parity `sdip4`/`sdip6`).
+    pub sdip: Option<IpAddrView>,
+    /// Target port (parity `sdport`).
+    pub sdport: u16,
+    /// L7 payload type (parity `l7payload`).
+    pub l7payload: L7Payload,
+    /// L7 protocol (parity `l7proto`).
+    pub l7proto: L7Proto,
+    /// The resolved positions block (parity `tpos` — the prolog
+    /// fallback is baked in).
+    pub tpos: Option<Positions>,
+    /// The run-track key (parity `ctx->ctrack` — desync.c:986;
+    /// `None` = trackless run).
+    pub track_key: Option<ConnKey>,
+}
+
+impl<'a> DesyncRun<'a> {
+    /// Capture the bundle from the play state — CALL THIS BEFORE the
+    /// run entry kills `ps.track` (the capture reads only the
+    /// bundle fields, none of them the track reference).
+    pub fn from_ps(ps: &PlayState<'a, '_>) -> Self {
+        Self {
+            dp: ps.dp,
+            fwmark: ps.fwmark,
+            sdip: ps.sdip,
+            sdport: ps.sdport,
+            l7payload: ps.l7payload,
+            l7proto: ps.l7proto,
+            tpos: ps.tpos,
+            track_key: ps.track_key,
+        }
+    }
+}
+
 /// Parity `lua_instance_cutoff_check` (lua.c:953-980): read the
 /// technique's voluntary-cutoff flag from the track's table; no
 /// track → false (parity the `ctx->ctrack` guard). The reference
@@ -2686,50 +2865,89 @@ fn apply_cutoff_requests(
     }
 }
 
+/// 6д(iii-a): the keyed run-track access — a SHORT borrow through the
+/// binding. The run-slot identity is `ps.track_key` (the longitudinal
+/// `ps.track` reference is KILLED at the call site — the host
+/// `conntrack_feed` needs the pool during the run; pipeline header
+/// note 11). `None` key → `f(None)` WITHOUT touching the binding
+/// (parity the `ctx->ctrack == NULL` guards). The borrow section
+/// lives exactly as long as the closure call — the driver never
+/// carries a track reference across sections.
+fn run_track<R>(
+    binding: &ConntrackHandle,
+    key: Option<ConnKey>,
+    f: impl FnOnce(Option<&mut Track>) -> R,
+) -> R {
+    match key {
+        Some(k) => {
+            let mut b = binding.borrow_mut();
+            f(b.pool.track_mut(&k))
+        }
+        None => f(None),
+    }
+}
+
 /// Parity `desync()` (desync.c:935-1202) — the driver mechanics with
 /// the Lua surface injected ([`DesyncBackend`]). Returns the verdict;
 /// `handles.mod_len` carries the parity `len_mod_pkt` (updated by a
 /// successful VERDICT_MODIFY reconstruction).
 ///
+/// 6д(iii-a) run-slot discipline: the track identity is
+/// [`DesyncRun::track_key`] + [`ConntrackHandle`] — every track
+/// access is a short borrow through [`run_track`]. The call site
+/// captures the bundle ([`DesyncRun::from_ps`]), kills the
+/// longitudinal `ps.track` reference and releases the pool borrow
+/// BEFORE the run (the host `conntrack_feed` needs the pool during
+/// the technique calls — pipeline header note 11). Parity the
+/// reference's `ctx->ctrack` (desync.c:986 — set at the run entry,
+/// used through raw pointers).
+///
 /// Divergences (structural, D-36):
 ///
-/// 1. The :1133-1142 ctrack-rebind branch is NOT transcribed: in
-///    Aeris the track slot is FIXED at play entry (the collapsed
-///    `ctrack`/`ctrack_replay` slot — 4c decision 3); a technique
-///    cannot attach a new track mid-run (`conntrack_feed` mutates the
-///    existing track in place — the position reads see the updates
-///    through the same slot). The reference's own comment marks the
-///    branch unreachable in replay mode.
+/// 1. The :1133-1142 ctrack-rebind branch is NOT transcribed YET
+///    (6д(iii-b) lands the adoption channel): in (a) the run slot is
+///    the KEY resolved at the run entry — a technique cannot attach a
+///    new track mid-run (no `conntrack_feed` host exists yet; the
+///    prolog feed mutates the existing track in place — the position
+///    reads see the updates through the pool). The reference's own
+///    comment marks the branch unreachable in replay mode.
 /// 2. The DLOG family is dropped (4c decision 4).
 /// 3. The :974 `tpos` fallback is already baked into the prolog
 ///    (Aeris prolog :933-934 — `tpos.or(track.positions)`), so the
-///    driver reads `ps.tpos` as the resolved block.
+///    driver reads the bundle's `tpos` as the resolved block.
 pub fn lua_desync_run<B>(
     backend: &mut B,
-    ps: &mut PlayState<'_>,
+    run: DesyncRun<'_>,
     dis: &Dissect<'_>,
     b_incoming: bool,
     handles: &mut DesyncHandles<'_>,
     rdata: &[u8],
+    binding: &ConntrackHandle,
 ) -> u8
 where
     B: DesyncBackend + ?Sized,
 {
+    // 6д(iii-a): the run-slot identity (captured at the call site —
+    // parity `ctx->ctrack` set at the run entry, desync.c:986).
+    let track_key = run.track_key;
     // parity :961-975: the cutoff fast path.
-    if let Some(tr) = ps.track.as_deref()
-        && ((b_incoming && tr.b_lua_in_cutoff) || (!b_incoming && tr.b_lua_out_cutoff))
-    {
+    let cutoff_hit = run_track(binding, track_key, |tr| {
+        tr.is_some_and(|tr| {
+            (b_incoming && tr.b_lua_in_cutoff) || (!b_incoming && tr.b_lua_out_cutoff)
+        })
+    });
+    if cutoff_hit {
         return VERDICT_PASS;
     }
     // parity :976-977: the direction selection (divergence 3: the
     // tpos fallback is resolved).
-    let (pos, rpos) = match ps.tpos.as_ref() {
+    let (pos, rpos) = match run.tpos.as_ref() {
         Some(t) if b_incoming ^ handles.server => (Some(&t.server), Some(&t.client)),
         Some(t) => (Some(&t.client), Some(&t.server)),
         None => (None, None),
     };
 
-    let dp = ps.dp;
+    let dp = run.dp;
     // parity :981/:1191-1192: no Lua functions → PASS.
     if dp.lua_desync.is_empty() {
         return VERDICT_PASS;
@@ -2745,7 +2963,7 @@ where
         let instance = desync_instance(&call.func, dp.n, func_n); // :996-997
         // parity :1000-1001.
         if b_unwanted_payload {
-            b_unwanted_payload &= !l7_payload_match(ps.l7payload, call.payload_type);
+            b_unwanted_payload &= !l7_payload_match(run.l7payload, call.payload_type);
         }
         // parity :1003-1022: the cutoff chain stops at the first
         // function that is neither voluntarily nor positionally cut.
@@ -2755,7 +2973,10 @@ where
             } else {
                 &call.range_out
             }; // :998
-            if instance_cutoff_check(ps.track.as_deref(), &instance, dp.n, b_incoming) {
+            let voluntary = run_track(binding, track_key, |tr| {
+                instance_cutoff_check(tr.as_deref(), &instance, dp.n, b_incoming)
+            });
+            if voluntary {
                 // :1005-1006: voluntary cutoff — stays cut.
             } else if check_pos_cutoff(pos, range) {
                 // :1007-1018: position cutoff — stays cut.
@@ -2769,13 +2990,15 @@ where
     // parity :1025-1033.
     if b_cutoff_all {
         // :1028-1030: record the cutoff on the track.
-        if let Some(tr) = ps.track.as_deref_mut() {
-            if b_incoming {
-                tr.b_lua_in_cutoff = true;
-            } else {
-                tr.b_lua_out_cutoff = true;
+        run_track(binding, track_key, |tr| {
+            if let Some(tr) = tr {
+                if b_incoming {
+                    tr.b_lua_in_cutoff = true;
+                } else {
+                    tr.b_lua_out_cutoff = true;
+                }
             }
-        }
+        });
         return verdict; // PASS
     }
     if b_unwanted_payload {
@@ -2784,28 +3007,33 @@ where
     }
 
     // parity :1036-1074: the argument table (built once per run).
-    let args = DesyncArgs {
-        dp,
-        dis,
-        b_incoming,
-        server: handles.server,
-        ifin: handles.ifin,
-        ifout: handles.ifout,
-        fwmark: ps.fwmark,
-        sdip: ps.sdip,
-        sdport: ps.sdport,
-        l7payload: ps.l7payload,
-        l7proto: ps.l7proto,
-        pos,
-        rpos,
-        tpos: ps.tpos.as_ref(),
-        track: ps.track.as_deref(),
-        replay_piece: handles.replay_piece,
-        replay_piece_count: handles.replay_piece_count,
-        reasm_offset: handles.reasm_offset,
-        rdata,
-    };
-    backend.prepare_args(&args);
+    // 6д(iii-a): the track reference lives ONLY inside the borrow
+    // section — the table build reads it through the short binding
+    // borrow; nothing carries a track reference out of the section.
+    run_track(binding, track_key, |tr| {
+        let args = DesyncArgs {
+            dp,
+            dis,
+            b_incoming,
+            server: handles.server,
+            ifin: handles.ifin,
+            ifout: handles.ifout,
+            fwmark: run.fwmark,
+            sdip: run.sdip,
+            sdport: run.sdport,
+            l7payload: run.l7payload,
+            l7proto: run.l7proto,
+            pos,
+            rpos,
+            tpos: run.tpos.as_ref(),
+            track: tr.as_deref(),
+            replay_piece: handles.replay_piece,
+            replay_piece_count: handles.replay_piece_count,
+            reasm_offset: handles.reasm_offset,
+            rdata,
+        };
+        backend.prepare_args(&args);
+    });
 
     // -- pass 2 (:1076-1158): the technique calls ---------------------
     for (idx, call) in dp.lua_desync.iter().enumerate() {
@@ -2813,7 +3041,10 @@ where
         let instance = desync_instance(&call.func, dp.n, func_n); // :1080-1081
         // parity :1083: a voluntary cutoff set by an EARLIER technique
         // skips the rest.
-        if !instance_cutoff_check(ps.track.as_deref(), &instance, dp.n, b_incoming) {
+        let voluntary = run_track(binding, track_key, |tr| {
+            instance_cutoff_check(tr.as_deref(), &instance, dp.n, b_incoming)
+        });
+        if !voluntary {
             let range = if b_incoming {
                 &call.range_in
             } else {
@@ -2821,7 +3052,7 @@ where
             }; // :1085
             if check_pos_range(pos, range) {
                 // :1086
-                if l7_payload_match(ps.l7payload, call.payload_type) {
+                if l7_payload_match(run.l7payload, call.payload_type) {
                     // :1095
                     // parity :1099-1129: the call block.
                     let call_result = backend.call_technique(call, &instance, func_n);
@@ -2831,12 +3062,12 @@ where
                     // mutates the track state before a potential
                     // pcall error, :1120-1127 — the writes persist;
                     // the next loop pass reads the cutoff state,
-                    // :1083).
-                    apply_cutoff_requests(
-                        backend.take_cutoff_requests(),
-                        ps.track.as_deref_mut(),
-                        dp.n,
-                    );
+                    // :1083). 6д(iii-a): the track rides the keyed
+                    // borrow section (the reference writes through
+                    // `ctx->ctrack` directly).
+                    run_track(binding, track_key, |tr| {
+                        apply_cutoff_requests(backend.take_cutoff_requests(), tr, dp.n);
+                    });
                     match call_result {
                         Ok(verdict_func) => {
                             verdict = verdict_aggregate(verdict, verdict_func); // :1131
@@ -2844,8 +3075,10 @@ where
                         // parity :1197-1201: err → pass unmodified.
                         Err(_) => return VERDICT_PASS,
                     }
-                    // divergence 1: the :1133-1142 ctrack rebind is
-                    // structurally unreachable in Aeris.
+                    // divergence 1 (6д(iii-a)): the :1133-1142 ctrack
+                    // rebind is NOT transcribed yet — the run slot is
+                    // the KEY; the adoption channel (host feed) lands
+                    // with 6д(iii-b).
                 }
                 // :1097/:1144-1145: DLOG — dropped.
             }
@@ -4847,12 +5080,14 @@ mod tests {
     }
 
     /// Ручной play state (пролог — отдельная единица, 4b-ii-b).
-    fn mk_ps<'a>(
+    /// 6д(iii-a): два времени жизни — `'a` (профиль) и `'p` (продольная
+    /// ссылка трека); фикстуры инстанцируют их разными параметрами.
+    fn mk_ps<'a, 'p>(
         b_reverse: bool,
         dp: &'a DesyncProfile,
-        track: Option<&'a mut Track>,
+        track: Option<&'p mut Track>,
         l7payload: L7Payload,
-    ) -> PlayState<'a> {
+    ) -> PlayState<'a, 'p> {
         PlayState {
             verdict: VERDICT_PASS,
             b_reverse,
@@ -4869,14 +5104,17 @@ mod tests {
             dp_index: Some(0),
             tpos: None,
             track,
+            // плей-фикстуры: ключ не разрешается (пролог — отдельная
+            // единица); драйвер-фикстуры выставляют его явно.
+            track_key: None,
         }
     }
 
     /// Стандартная обвязка оркестрации: одна запись профиля, интерфейсы
     /// и часы фиксированы.
     #[allow(clippy::too_many_arguments)]
-    fn run_play<'a, 'd, S>(
-        ps: PlayState<'a>,
+    fn run_play<'a, 'p, 'd, S>(
+        ps: PlayState<'a, 'p>,
         replay_piece_count: usize,
         fwmark: u32,
         dis: &Dissect<'d>,
@@ -4885,7 +5123,7 @@ mod tests {
         pools: &mut [HostFailPool],
         purge: &mut [u64],
         sink: &mut S,
-    ) -> TcpPlayResult<'a, 'd>
+    ) -> TcpPlayResult<'a, 'p, 'd>
     where
         S: RawSink + ?Sized,
     {
@@ -4923,7 +5161,7 @@ mod tests {
         auto_hostlist: Option<AutoHostlistOutcome>,
     }
 
-    fn view(res: TcpPlayResult<'_, '_>) -> PlayView {
+    fn view(res: TcpPlayResult<'_, '_, '_>) -> PlayView {
         let auto = res.auto_hostlist;
         let reasm_replay = res.reasm_replay;
         match res.continuation {
@@ -6292,6 +6530,17 @@ mod tests {
         }
     }
 
+    /// 6д(iii-a) фикстура драйвера: держатель с подготовленным треком
+    /// под ключом (`insert_track_for_test`). Трекless-случай —
+    /// пустой держатель (драйвер ходит с `track_key = None`).
+    fn driver_binding(key: Option<ConnKey>, tr: Option<Track>) -> ConntrackHandle {
+        let h: ConntrackHandle = std::default::Default::default();
+        if let (Some(key), Some(tr)) = (key, tr) {
+            h.borrow_mut().pool.insert_track_for_test(key, tr);
+        }
+        h
+    }
+
     /// Пустые пайплайн-хендлы (сервер-режим выключен, без replay).
     fn mk_handles<'a>(buf: &'a mut [u8]) -> DesyncHandles<'a> {
         DesyncHandles {
@@ -6316,21 +6565,42 @@ mod tests {
         };
         let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
         let dis = Dissect::parse(&pkt, false);
+        // 6д(iii-a): трек живёт в пуле под ключом, play state — без
+        // продольной ссылки (ключ выставляется явно).
         let mut track = Track::fresh();
         track.b_lua_in_cutoff = true;
-        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let key = ConnKey::extract(&dis).unwrap();
+        let binding = driver_binding(Some(key), Some(track));
+        let mut ps = mk_ps(false, &dp, None, L7Payload::Unknown);
         ps.tpos = Some(positions_with_pc(10, 20));
+        ps.track_key = Some(key);
         let mut buf = [0u8; 8];
         let mut handles = mk_handles(&mut buf);
         let mut mock = MockDesync::default();
         // IN-направление + IN-флаг → PASS.
         assert_eq!(
-            lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b""),
+            lua_desync_run(
+                &mut mock,
+                DesyncRun::from_ps(&ps),
+                &dis,
+                true,
+                &mut handles,
+                b"",
+                &binding
+            ),
             VERDICT_PASS
         );
         // OUT-направление + IN-флаг → НЕ быстрый путь (OUT-флаг не ставлен)
         // → техники вызываются (диапазоны ALWAYS).
-        let v = lua_desync_run(&mut mock, &mut ps, &dis, false, &mut handles, b"");
+        let v = lua_desync_run(
+            &mut mock,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            false,
+            &mut handles,
+            b"",
+            &binding,
+        );
         assert_eq!(v, VERDICT_PASS);
         assert_eq!(mock.calls.len(), 1);
         assert!(mock.prepared.is_some());
@@ -6345,12 +6615,21 @@ mod tests {
         };
         let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(false, &dp, None, L7Payload::Unknown);
+        let ps = mk_ps(false, &dp, None, L7Payload::Unknown);
         let mut buf = [0u8; 8];
         let mut handles = mk_handles(&mut buf);
         let mut mock = MockDesync::default();
+        let binding = driver_binding(None, None);
         assert_eq!(
-            lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b""),
+            lua_desync_run(
+                &mut mock,
+                DesyncRun::from_ps(&ps),
+                &dis,
+                true,
+                &mut handles,
+                b"",
+                &binding
+            ),
             VERDICT_PASS
         );
         assert!(mock.prepared.is_none());
@@ -6375,17 +6654,30 @@ mod tests {
         // Имена инстансов: desync_instance(func, dp_n, func_n) = "{func}_{n}_{k}".
         track.lua_instance_cutoff.set("a_1_1", 1, true, true);
         track.lua_instance_cutoff.set("b_1_2", 1, true, true);
-        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let key = ConnKey::extract(&dis).unwrap();
+        let binding = driver_binding(Some(key), Some(track));
+        let mut ps = mk_ps(false, &dp, None, L7Payload::Unknown);
         ps.tpos = Some(positions_with_pc(10, 20));
+        ps.track_key = Some(key);
         let mut buf = [0u8; 8];
         let mut handles = mk_handles(&mut buf);
         let mut mock = MockDesync::default();
         assert_eq!(
-            lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b""),
+            lua_desync_run(
+                &mut mock,
+                DesyncRun::from_ps(&ps),
+                &dis,
+                true,
+                &mut handles,
+                b"",
+                &binding
+            ),
             VERDICT_PASS
         );
-        assert!(track.b_lua_in_cutoff); // :1029
-        assert!(!track.b_lua_out_cutoff);
+        let guard = binding.borrow();
+        let tr = guard.pool.track(&key).unwrap();
+        assert!(tr.b_lua_in_cutoff); // :1029
+        assert!(!tr.b_lua_out_cutoff);
         assert!(mock.calls.is_empty());
         assert!(mock.prepared.is_none()); // таблица аргументов не строилась
     }
@@ -6416,7 +6708,16 @@ mod tests {
         let mut buf = [0u8; 8];
         let mut handles = mk_handles(&mut buf);
         let mut mock = MockDesync::default();
-        let v = lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b"");
+        let binding = driver_binding(None, None);
+        let v = lua_desync_run(
+            &mut mock,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         assert_eq!(v, VERDICT_PASS); // обе вернули PASS
         // b_incoming=true → range_in: техника "a" вне диапазона (пропуск
         // в pass 2), техника "b" ALWAYS → вызов.
@@ -6436,18 +6737,29 @@ mod tests {
         };
         let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
         let dis = Dissect::parse(&pkt, false);
-        let mut track = Track::fresh();
-        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let track = Track::fresh();
+        let key = ConnKey::extract(&dis).unwrap();
+        let binding = driver_binding(Some(key), Some(track));
+        let mut ps = mk_ps(false, &dp, None, L7Payload::Unknown);
         ps.tpos = Some(positions_with_pc(10, 20));
+        ps.track_key = Some(key);
         let mut buf = [0u8; 8];
         let mut handles = mk_handles(&mut buf);
         let mut mock = MockDesync::default();
         assert_eq!(
-            lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b""),
+            lua_desync_run(
+                &mut mock,
+                DesyncRun::from_ps(&ps),
+                &dis,
+                true,
+                &mut handles,
+                b"",
+                &binding
+            ),
             VERDICT_PASS
         );
         assert!(mock.calls.is_empty());
-        assert!(!track.b_lua_in_cutoff);
+        assert!(!binding.borrow().pool.track(&key).unwrap().b_lua_in_cutoff);
     }
 
     #[test]
@@ -6472,7 +6784,16 @@ mod tests {
             verdicts: vec![VERDICT_MODIFY, VERDICT_DROP],
             ..Default::default()
         };
-        let v = lua_desync_run(&mut mock, &mut ps, &dis, false, &mut handles, b"");
+        let binding = driver_binding(None, None);
+        let v = lua_desync_run(
+            &mut mock,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            false,
+            &mut handles,
+            b"",
+            &binding,
+        );
         assert_eq!(v, VERDICT_DROP); // DROP сильнее MODIFY
         // func_n: 1-based, по порядку обхода.
         assert_eq!(
@@ -6505,7 +6826,16 @@ mod tests {
             cancel_after: Some(1),
             ..Default::default()
         };
-        let v = lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b"");
+        let binding = driver_binding(None, None);
+        let v = lua_desync_run(
+            &mut mock,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         assert_eq!(v, VERDICT_PASS);
         assert_eq!(mock.calls.len(), 1); // "b"/"c" пропущены
     }
@@ -6529,8 +6859,17 @@ mod tests {
             err_at: Some(0),
             ..Default::default()
         };
+        let binding = driver_binding(None, None);
         assert_eq!(
-            lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b""),
+            lua_desync_run(
+                &mut mock,
+                DesyncRun::from_ps(&ps),
+                &dis,
+                true,
+                &mut handles,
+                b"",
+                &binding
+            ),
             VERDICT_PASS
         );
     }
@@ -6557,7 +6896,16 @@ mod tests {
             reconstruct_len: Some(5),
             ..Default::default()
         };
-        let v = lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b"");
+        let binding = driver_binding(None, None);
+        let v = lua_desync_run(
+            &mut mock,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         // Агрегация сохраняет PRESERVE_NEXT (:1131/:196), реконструкция
         // добавляет NOCSUM (:1187): 1|4|8.
         assert_eq!(v, VERDICT_MODIFY | VERDICT_PRESERVE_NEXT | VERDICT_NOCSUM);
@@ -6573,8 +6921,17 @@ mod tests {
             verdicts: vec![VERDICT_MODIFY],
             ..Default::default() // reconstruct_len = None (провал)
         };
+        let binding2 = driver_binding(None, None);
         assert_eq!(
-            lua_desync_run(&mut mock2, &mut ps2, &dis, true, &mut handles2, b""),
+            lua_desync_run(
+                &mut mock2,
+                DesyncRun::from_ps(&ps2),
+                &dis,
+                true,
+                &mut handles2,
+                b"",
+                &binding2
+            ),
             VERDICT_PASS
         );
         assert_eq!(handles2.mod_len, 0); // не обновлён
@@ -6593,11 +6950,14 @@ mod tests {
         let dis = Dissect::parse(&pkt, false);
 
         // (b_incoming=false, server=false) → pos=client, rpos=server.
-        let mut track_a = Track::fresh();
-        let mut ps = mk_ps(false, &dp, Some(&mut track_a), L7Payload::TlsClientHello);
+        let track_a = Track::fresh();
+        let key_a = ConnKey::extract(&dis).unwrap();
+        let binding_a = driver_binding(Some(key_a), Some(track_a));
+        let mut ps = mk_ps(false, &dp, None, L7Payload::TlsClientHello);
         ps.tpos = Some(positions_with_pc(10, 20));
         ps.fwmark = 0xABCD;
         ps.sdport = 443;
+        ps.track_key = Some(key_a);
         let mut buf = [0u8; 8];
         let mut handles = DesyncHandles {
             server: false,
@@ -6610,7 +6970,15 @@ mod tests {
             mod_len: 0,
         };
         let mut mock = MockDesync::default();
-        lua_desync_run(&mut mock, &mut ps, &dis, false, &mut handles, b"12345");
+        lua_desync_run(
+            &mut mock,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            false,
+            &mut handles,
+            b"12345",
+            &binding_a,
+        );
         assert_eq!(
             mock.prepared,
             Some(ArgsRecord {
@@ -6628,9 +6996,12 @@ mod tests {
 
         // (b_incoming=true, server=true) → то же выборка: 1^1=0 →
         // pos=client.
-        let mut track2 = Track::fresh();
-        let mut ps2 = mk_ps(false, &dp, Some(&mut track2), L7Payload::Unknown);
+        let track2 = Track::fresh();
+        let key2 = ConnKey::extract(&dis).unwrap();
+        let binding2 = driver_binding(Some(key2), Some(track2));
+        let mut ps2 = mk_ps(false, &dp, None, L7Payload::Unknown);
         ps2.tpos = Some(positions_with_pc(10, 20));
+        ps2.track_key = Some(key2);
         let mut handles2 = DesyncHandles {
             server: true,
             ifin: None,
@@ -6642,7 +7013,15 @@ mod tests {
             mod_len: 0,
         };
         let mut mock2 = MockDesync::default();
-        lua_desync_run(&mut mock2, &mut ps2, &dis, true, &mut handles2, b"");
+        lua_desync_run(
+            &mut mock2,
+            DesyncRun::from_ps(&ps2),
+            &dis,
+            true,
+            &mut handles2,
+            b"",
+            &binding2,
+        );
         assert_eq!(mock2.prepared.as_ref().unwrap().pos_pcounter, Some(10));
         assert_eq!(mock2.prepared.as_ref().unwrap().rpos_pcounter, Some(20));
     }
@@ -6665,16 +7044,27 @@ mod tests {
         let dis = Dissect::parse(&pkt, false);
         let mut track = Track::fresh();
         track.lua_instance_cutoff.set("b_1_2", 1, false, true); // только IN
-        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let key = ConnKey::extract(&dis).unwrap();
+        let binding = driver_binding(Some(key), Some(track));
+        let mut ps = mk_ps(false, &dp, None, L7Payload::Unknown);
         ps.tpos = Some(positions_with_pc(10, 20));
+        ps.track_key = Some(key);
         let mut buf = [0u8; 8];
         let mut handles = mk_handles(&mut buf);
         let mut mock = MockDesync::default();
-        lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b"");
+        lua_desync_run(
+            &mut mock,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         // Вызвана только "a": "b" добровольно отключена (IN-направление).
         assert_eq!(mock.calls, vec![("a".to_owned(), 1u32)]);
         // Флаг направления НЕ записан (cutoff_all=false — цепочка открыта).
-        assert!(!track.b_lua_in_cutoff);
+        assert!(!binding.borrow().pool.track(&key).unwrap().b_lua_in_cutoff);
     }
 
     #[test]
@@ -6693,7 +7083,16 @@ mod tests {
         let mut buf = [0u8; 8];
         let mut handles = mk_handles(&mut buf);
         let mut mock = MockDesync::default();
-        let v = lua_desync_run(&mut mock, &mut ps, &dis, true, &mut handles, b"");
+        let binding = driver_binding(None, None);
+        let v = lua_desync_run(
+            &mut mock,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         assert_eq!(v, VERDICT_PASS);
         assert_eq!(mock.calls.len(), 1);
         assert!(!mock.prepared.as_ref().unwrap().has_track);

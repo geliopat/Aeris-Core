@@ -3113,8 +3113,10 @@ impl DesyncBackend for LuaDesyncBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conntrack::{ConnKey, ConntrackHandle};
     use crate::desync::{
-        DesyncHandles, PlayState, VERDICT_DROP, VERDICT_MODIFY, VERDICT_NOCSUM, lua_desync_run,
+        DesyncHandles, DesyncRun, PlayState, VERDICT_DROP, VERDICT_MODIFY, VERDICT_NOCSUM,
+        lua_desync_run,
     };
     use crate::l7::{L7PMask, L7Payload, L7Proto, PAYLOAD_DISABLE_DEFAULT};
     use crate::profile::DesyncProfile;
@@ -3203,7 +3205,26 @@ mod tests {
         tr
     }
 
-    fn mk_ps<'a>(dp: &'a DesyncProfile, track: Option<&'a mut Track>) -> PlayState<'a> {
+    /// 6д(iii-a) фикстура драйвера: держатель с подготовленным треком
+    /// под ключом (`insert_track_for_test`). Трекless-случай —
+    /// пустой держатель (драйвер ходит с `track_key = None`).
+    fn driver_binding(key: Option<ConnKey>, tr: Option<Track>) -> ConntrackHandle {
+        let h: ConntrackHandle = std::default::Default::default();
+        if let (Some(key), Some(tr)) = (key, tr) {
+            h.borrow_mut().pool.insert_track_for_test(key, tr);
+        }
+        h
+    }
+
+    /// Ключ фикстурного пакета `tcp_pkt(1000, b"hello")` — ключ пула
+    /// внутри [`run_with_script`] (тот же пакет → тот же ключ).
+    fn fixture_key() -> ConnKey {
+        ConnKey::extract(&Dissect::parse(&tcp_pkt(1000, b"hello"), false)).unwrap()
+    }
+
+    /// 6д(iii-a): два времени жизни — `'a` (профиль) и `'p` (продольная
+    /// ссылка трека); фикстуры инстанцируют их разными параметрами.
+    fn mk_ps<'a, 'p>(dp: &'a DesyncProfile, track: Option<&'p mut Track>) -> PlayState<'a, 'p> {
         PlayState {
             verdict: VERDICT_PASS,
             b_reverse: false,
@@ -3218,15 +3239,19 @@ mod tests {
             dp_index: Some(0),
             tpos: None,
             track,
+            // плей-фикстуры: ключ не разрешается; драйвер-фикстуры
+            // выставляют его явно (6д(iii-a)).
+            track_key: None,
         }
     }
 
     fn run_with_script(
         script: &str,
         calls: Vec<LuaDesyncCall>,
-        track: Option<&mut Track>,
+        track: Option<Track>,
     ) -> (
         u8,
+        ConntrackHandle,
         Lua,
         Rc<RefCell<DesyncSession>>,
         Rc<RefCell<LuaStateRegistry>>,
@@ -3240,7 +3265,13 @@ mod tests {
         };
         let pkt = tcp_pkt(1000, b"hello");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, track);
+        // 6д(iii-a): трек живёт в пуле под ключом пакета; play state —
+        // без продольной ссылки (ключ выставляется явно).
+        let key = ConnKey::extract(&dis).expect("TCP fixture");
+        let has_track = track.is_some();
+        let binding = driver_binding(Some(key), track);
+        let mut ps = mk_ps(&dp, None);
+        ps.track_key = has_track.then_some(key);
         let mut buf = [0u8; 64];
         let mut handles = DesyncHandles {
             server: false,
@@ -3253,8 +3284,16 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"hello");
-        (v, fx.lua, fx.session, fx.lua_states)
+        let v = lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"hello",
+            &binding,
+        );
+        (v, binding, fx.lua, fx.session, fx.lua_states)
     }
 
     // -- tests ---------------------------------------------------------
@@ -3286,8 +3325,7 @@ mod tests {
         // a technique calls instance_cutoff(ctx) → the per-technique
         // flags land on the track (parity lua.c:942-943 via the
         // driver's deferred application — divergence 1).
-        let mut track = track_tcp();
-        let (v, _lua, _s, _r) = run_with_script(
+        let (v, binding, _lua, _s, _r) = run_with_script(
             r#"
             function a(ctx, desync)
                 instance_cutoff(ctx)
@@ -3295,29 +3333,32 @@ mod tests {
             end
             "#,
             vec![technique("a", &[])],
-            Some(&mut track),
+            Some(track_tcp()),
         );
         assert_eq!(v, VERDICT_PASS);
         // instance name: desync_instance("a", dp_n=1, func_n=1)
-        assert!(track.lua_instance_cutoff.get("a_1_1", 1, true)); // in
-        assert!(track.lua_instance_cutoff.get("a_1_1", 1, false)); // out
+        let guard = binding.borrow();
+        let tr = guard.pool.track(&fixture_key()).unwrap();
+        assert!(tr.lua_instance_cutoff.get("a_1_1", 1, true)); // in
+        assert!(tr.lua_instance_cutoff.get("a_1_1", 1, false)); // out
     }
 
     #[test]
     fn instance_cutoff_direction_argument() {
         // parity lua.c:916-923: b_out=false argument → IN only.
-        let mut track = track_tcp();
-        run_with_script(
+        let (_v, binding, _lua, _s, _r) = run_with_script(
             r#"
             function a(ctx, desync)
                 instance_cutoff(ctx, false)
             end
             "#,
             vec![technique("a", &[])],
-            Some(&mut track),
+            Some(track_tcp()),
         );
-        assert!(track.lua_instance_cutoff.get("a_1_1", 1, true)); // in
-        assert!(!track.lua_instance_cutoff.get("a_1_1", 1, false)); // out NOT set
+        let guard = binding.borrow();
+        let tr = guard.pool.track(&fixture_key()).unwrap();
+        assert!(tr.lua_instance_cutoff.get("a_1_1", 1, true)); // in
+        assert!(!tr.lua_instance_cutoff.get("a_1_1", 1, false)); // out NOT set
     }
 
     #[test]
@@ -3325,8 +3366,7 @@ mod tests {
         // parity desync.c:1083: the cutoff flag keys on the INSTANCE
         // name — technique 1 cutting ITS instance does not skip
         // technique 2 (a different instance still runs).
-        let mut track = track_tcp();
-        let (v, lua, _s, _r) = run_with_script(
+        let (v, binding, lua, _s, _r) = run_with_script(
             r#"
             calls = {}
             function a(ctx, desync)
@@ -3338,39 +3378,42 @@ mod tests {
             end
             "#,
             vec![technique("a", &[]), technique("b", &[])],
-            Some(&mut track),
+            Some(track_tcp()),
         );
         assert_eq!(v, VERDICT_PASS);
         let calls: Vec<String> = lua.globals().get("calls").unwrap();
         assert_eq!(calls, vec!["a".to_string(), "b".to_string()]);
         // a_1_1 cut in both directions; b_1_2 untouched
-        assert!(track.lua_instance_cutoff.get("a_1_1", 1, true));
-        assert!(track.lua_instance_cutoff.get("a_1_1", 1, false));
-        assert!(!track.lua_instance_cutoff.get("b_1_2", 1, true));
+        let guard = binding.borrow();
+        let tr = guard.pool.track(&fixture_key()).unwrap();
+        assert!(tr.lua_instance_cutoff.get("a_1_1", 1, true));
+        assert!(tr.lua_instance_cutoff.get("a_1_1", 1, false));
+        assert!(!tr.lua_instance_cutoff.get("b_1_2", 1, true));
     }
 
     #[test]
     fn lua_cutoff_sets_direction_flags() {
         // parity lua.c:1005-1006: one-way direction flags.
-        let mut track = track_tcp();
-        run_with_script(
+        let (_v, binding, _lua, _s, _r) = run_with_script(
             r#"
             function a(ctx, desync)
                 lua_cutoff(ctx, false)
             end
             "#,
             vec![technique("a", &[])],
-            Some(&mut track),
+            Some(track_tcp()),
         );
         // b_out=false argument → b_in=true only
-        assert!(track.b_lua_in_cutoff);
-        assert!(!track.b_lua_out_cutoff);
+        let guard = binding.borrow();
+        let tr = guard.pool.track(&fixture_key()).unwrap();
+        assert!(tr.b_lua_in_cutoff);
+        assert!(!tr.b_lua_out_cutoff);
     }
 
     #[test]
     fn lua_cutoff_without_track_is_dropped() {
         // parity lua.c:1001/:1008-1009: no conntrack → no-op.
-        let (v, _lua, _s, _r) = run_with_script(
+        let (v, _binding, _lua, _s, _r) = run_with_script(
             r#"
             function a(ctx, desync)
                 lua_cutoff(ctx)
@@ -3423,7 +3466,7 @@ mod tests {
         };
         let pkt = tcp_pkt(1000, b"hi");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, None);
+        let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             server: false,
@@ -3436,7 +3479,16 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"hi");
+        let binding: ConntrackHandle = Default::default();
+        let v = lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"hi",
+            &binding,
+        );
         assert_eq!(v, VERDICT_PASS);
         let dump: String = fx.lua.globals().get("plan_dump").unwrap();
         // called at func_n=1 → the plan holds functions 2 and 3
@@ -3470,7 +3522,7 @@ mod tests {
         };
         let pkt = tcp_pkt(1000, b"");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, None);
+        let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             server: false,
@@ -3483,7 +3535,16 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        let binding: ConntrackHandle = Default::default();
+        let v = lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         assert_eq!(v, VERDICT_PASS);
         let seen: Vec<String> = fx.lua.globals().get("seen").unwrap();
         assert_eq!(seen, vec!["a".to_string()]); // "b" skipped
@@ -3511,7 +3572,7 @@ mod tests {
         };
         let pkt = tcp_pkt(1000, b"payload-bytes");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, None);
+        let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             server: false,
@@ -3524,13 +3585,15 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
+        let binding: ConntrackHandle = Default::default();
         lua_desync_run(
             &mut backend,
-            &mut ps,
+            DesyncRun::from_ps(&ps),
             &dis,
             true,
             &mut handles,
             b"payload-bytes",
+            &binding,
         );
         // parity lua_pushlstring: the bytes arrive as a Lua string
         let got: mlua::LuaString = fx.lua.globals().get("got").unwrap();
@@ -3562,7 +3625,7 @@ mod tests {
             };
             let pkt = tcp_pkt(1000, b"");
             let dis = Dissect::parse(&pkt, false);
-            let mut ps = mk_ps(&dp, None);
+            let ps = mk_ps(&dp, None);
             let mut buf = [0u8; 32];
             let mut handles = DesyncHandles {
                 server: false,
@@ -3575,7 +3638,16 @@ mod tests {
                 mod_len: 0,
             };
             let mut backend = mk_backend(&fx);
-            let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+            let binding: ConntrackHandle = Default::default();
+            let v = lua_desync_run(
+                &mut backend,
+                DesyncRun::from_ps(&ps),
+                &dis,
+                true,
+                &mut handles,
+                b"",
+                &binding,
+            );
             if expect == VERDICT_MODIFY || expect == 5 {
                 // MODIFY → reconstruct stub returns None → PASS
                 assert_eq!(v, VERDICT_PASS, "body: {body}");
@@ -3605,7 +3677,7 @@ mod tests {
             };
             let pkt = tcp_pkt(1000, b"");
             let dis = Dissect::parse(&pkt, false);
-            let mut ps = mk_ps(&dp, None);
+            let ps = mk_ps(&dp, None);
             let mut buf = [0u8; 32];
             let mut handles = DesyncHandles {
                 server: false,
@@ -3618,7 +3690,16 @@ mod tests {
                 mod_len: 0,
             };
             let mut backend = mk_backend(&fx);
-            let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+            let binding: ConntrackHandle = Default::default();
+            let v = lua_desync_run(
+                &mut backend,
+                DesyncRun::from_ps(&ps),
+                &dis,
+                true,
+                &mut handles,
+                b"",
+                &binding,
+            );
             assert_eq!(v, VERDICT_PASS, "body: {body}");
         }
     }
@@ -3635,7 +3716,7 @@ mod tests {
         };
         let pkt = tcp_pkt(1000, b"");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, None);
+        let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             server: false,
@@ -3648,7 +3729,16 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        let binding: ConntrackHandle = Default::default();
+        let v = lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         assert_eq!(v, VERDICT_PASS);
     }
 
@@ -3710,7 +3800,16 @@ mod tests {
         };
         let mut backend = mk_backend(&fx);
         // rdata = "12345" → reasm_data resolves to it (5 bytes)
-        lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"12345");
+        let binding: ConntrackHandle = Default::default();
+        lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"12345",
+            &binding,
+        );
         let seen: Table = fx.lua.globals().get("seen").unwrap();
         let get = |k: &str| seen.get::<Option<String>>(k).unwrap();
         assert_eq!(get("raw").as_deref(), Some("plain"));
@@ -3746,7 +3845,7 @@ mod tests {
         };
         let pkt = tcp_pkt(1000, b"");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, None);
+        let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             server: false,
@@ -3759,7 +3858,16 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        let binding: ConntrackHandle = Default::default();
+        lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         let got: String = fx.lua.globals().get("got").unwrap();
         assert_eq!(got, "");
     }
@@ -3768,15 +3876,14 @@ mod tests {
     fn blob_unavailable_fails_the_call() {
         // parity :1108-1113: an unresolvable %blob → the call errors
         // → the driver PASSes (the packet unmodified).
-        let mut track = track_tcp();
-        let (v, _lua, _s, _r) = run_with_script(
+        let (v, _binding, _lua, _s, _r) = run_with_script(
             r#"
             function a(ctx, desync)
                 return 2
             end
             "#,
             vec![technique("a", &[("x", Some("%nosuchblob"))])],
-            Some(&mut track),
+            Some(track_tcp()),
         );
         // the DROP verdict never lands (the call failed at substitution)
         assert_eq!(v, VERDICT_PASS);
@@ -3806,7 +3913,7 @@ mod tests {
         };
         let pkt = tcp_pkt(1000, b"");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, None);
+        let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             server: false,
@@ -3819,7 +3926,16 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        let binding: ConntrackHandle = Default::default();
+        lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         let got: String = fx.lua.globals().get("got").unwrap();
         assert_eq!(got, "global-blob");
     }
@@ -3870,8 +3986,12 @@ mod tests {
         let tpos = track.positions;
         let pkt = tcp_pkt(1000, b"");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, Some(&mut track));
+        // 6д(iii-a): трек в пуле под ключом, play state — без ссылки.
+        let key = ConnKey::extract(&dis).expect("TCP fixture");
+        let binding = driver_binding(Some(key), Some(track));
+        let mut ps = mk_ps(&dp, None);
         ps.tpos = Some(tpos);
+        ps.track_key = Some(key);
         ps.fwmark = 0xFF;
         ps.sdport = 443;
         ps.sdip = Some(IpAddrView::V4([9, 9, 9, 9]));
@@ -3889,7 +4009,15 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        lua_desync_run(&mut backend, &mut ps, &dis, false, &mut handles, b"RD");
+        lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            false,
+            &mut handles,
+            b"RD",
+            &binding,
+        );
         let dump: Table = fx.lua.globals().get("dump").unwrap();
         assert_eq!(dump.get::<i64>("profile_n").unwrap(), 3);
         assert!(dump.get::<bool>("outgoing").unwrap()); // b_incoming=false
@@ -3951,8 +4079,11 @@ mod tests {
         let tpos = track.positions; // the prolog-resolved tpos (divergence 3)
         let pkt = tcp_pkt(1000, b"");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, Some(&mut track));
+        let key = ConnKey::extract(&dis).expect("TCP fixture");
+        let binding = driver_binding(Some(key), Some(track));
+        let mut ps = mk_ps(&dp, None);
         ps.tpos = Some(tpos);
+        ps.track_key = Some(key);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             server: false,
@@ -3965,7 +4096,15 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         let got: i64 = fx.lua.globals().get("got").unwrap();
         assert_eq!(got, 1220);
     }
@@ -4015,7 +4154,10 @@ mod tests {
         track.positions.client.seq_last = 1500;
         let pkt = tcp_pkt(1000, b"");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, Some(&mut track));
+        let key = ConnKey::extract(&dis).expect("TCP fixture");
+        let binding = driver_binding(Some(key), Some(track));
+        let mut ps = mk_ps(&dp, None);
+        ps.track_key = Some(key);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             server: false,
@@ -4029,7 +4171,15 @@ mod tests {
         };
         let mut backend = mk_backend(&fx);
         // b_incoming=false, server=false → 0^0=0 → direct=client
-        lua_desync_run(&mut backend, &mut ps, &dis, false, &mut handles, b"");
+        lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            false,
+            &mut handles,
+            b"",
+            &binding,
+        );
         let dump: Table = fx.lua.globals().get("dump").unwrap();
         assert_eq!(
             dump.get::<Option<String>>("hostname").unwrap().as_deref(),
@@ -4079,10 +4229,13 @@ mod tests {
             lua_desync: vec![technique("a", &[])],
             ..Default::default()
         };
-        let mut track = track_tcp();
+        let track = track_tcp();
         let pkt = tcp_pkt(1000, b"");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, Some(&mut track));
+        let key = ConnKey::extract(&dis).expect("TCP fixture");
+        let binding = driver_binding(Some(key), Some(track));
+        let mut ps = mk_ps(&dp, None);
+        ps.track_key = Some(key);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             // server=true, b_incoming=false (the run below) →
@@ -4097,7 +4250,15 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        lua_desync_run(&mut backend, &mut ps, &dis, false, &mut handles, b"");
+        lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            false,
+            &mut handles,
+            b"",
+            &binding,
+        );
         let got: bool = fx.lua.globals().get("direct_is_server").unwrap();
         assert!(got);
     }
@@ -4106,7 +4267,7 @@ mod tests {
     fn lua_state_persists_across_runs_same_track() {
         // divergence 2: the registry keeps the per-track table — the
         // wssize-retry pattern (cross-packet state).
-        let mut track = track_tcp();
+        let track = track_tcp();
         let script = r#"
             function a(ctx, desync)
                 local st = desync.track.lua_state
@@ -4124,7 +4285,13 @@ mod tests {
         };
         let pkt = tcp_pkt(1000, b"");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, Some(&mut track));
+        // 6д(iii-a): ОДИН держатель на все прогоны — пул ключуется
+        // соединением; прогоны последовательны, поэтому прогон 3
+        // подменяет запись пула другим треком (другой lua_state_id).
+        let key = ConnKey::extract(&dis).expect("TCP fixture");
+        let binding = driver_binding(Some(key), Some(track));
+        let mut ps = mk_ps(&dp, None);
+        ps.track_key = Some(key);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             server: false,
@@ -4137,22 +4304,50 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         let c1: i64 = fx.lua.globals().get("last_count").unwrap();
         assert_eq!(c1, 1);
         // run 2 — SAME track (same lua_state_id), NEW runtime: the
         // registry is per-runtime, so simulate persistence within one
         // runtime: re-run with a fresh backend on the same state.
-        let mut ps2 = mk_ps(&dp, Some(&mut track));
+        let mut ps2 = mk_ps(&dp, None);
+        ps2.track_key = Some(key);
         let mut backend2 = mk_backend(&fx);
-        lua_desync_run(&mut backend2, &mut ps2, &dis, true, &mut handles, b"");
+        lua_desync_run(
+            &mut backend2,
+            DesyncRun::from_ps(&ps2),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         let c2: i64 = fx.lua.globals().get("last_count").unwrap();
         assert_eq!(c2, 2); // the table persisted
-        // a DIFFERENT track gets a different table
-        let mut track2 = track_tcp();
-        let mut ps3 = mk_ps(&dp, Some(&mut track2));
+        // a DIFFERENT track gets a different table (Track::fresh()
+        // выдаёт уникальный lua_state_id — реестр разделит таблицы).
+        let track2 = track_tcp();
+        binding.borrow_mut().pool.insert_track_for_test(key, track2);
+        let mut ps3 = mk_ps(&dp, None);
+        ps3.track_key = Some(key);
         let mut backend3 = mk_backend(&fx);
-        lua_desync_run(&mut backend3, &mut ps3, &dis, true, &mut handles, b"");
+        lua_desync_run(
+            &mut backend3,
+            DesyncRun::from_ps(&ps3),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         let c3: i64 = fx.lua.globals().get("last_count").unwrap();
         assert_eq!(c3, 1); // fresh table for the fresh track
         assert_eq!(fx.lua_states.borrow().len(), 2);
@@ -4211,7 +4406,7 @@ mod tests {
         };
         let pkt = tcp_pkt(1000, b"");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, None);
+        let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             server: false,
@@ -4224,7 +4419,16 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        let binding: ConntrackHandle = Default::default();
+        let v = lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         assert_eq!(v, VERDICT_PASS);
         let track_nil: bool = fx.lua.globals().get("track_nil").unwrap();
         assert!(track_nil);
@@ -4292,7 +4496,7 @@ mod tests {
         };
         let pkt = tcp_pkt(1000, b"");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, None);
+        let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             server: false,
@@ -4305,7 +4509,16 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        let binding: ConntrackHandle = Default::default();
+        lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         let seen: Vec<String> = fx.lua.globals().get("seen").unwrap();
         assert_eq!(seen, vec!["a_2_1".to_string(), "b_2_2".to_string()]);
     }
@@ -4328,7 +4541,7 @@ mod tests {
             ..Default::default()
         };
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, None);
+        let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 64];
         let mut handles = DesyncHandles {
             server: false,
@@ -4341,7 +4554,16 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        let binding: ConntrackHandle = Default::default();
+        let v = lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         // parity :1185-1187: MODIFY | NOCSUM, the length updated
         assert_eq!(v, VERDICT_MODIFY | VERDICT_NOCSUM);
         assert_eq!(handles.mod_len, 60);
@@ -4369,7 +4591,7 @@ mod tests {
         let fx = fixture();
         fx.lua.load(script).exec().unwrap();
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, None);
+        let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
             server: false,
@@ -4382,7 +4604,16 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        let binding: ConntrackHandle = Default::default();
+        let v = lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         assert_eq!(v, VERDICT_PASS);
     }
 
@@ -4405,7 +4636,7 @@ mod tests {
         };
         let pkt = tcp_pkt(1000, b"");
         let dis = Dissect::parse(&pkt, false);
-        let mut ps = mk_ps(&dp, None);
+        let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 64];
         let mut handles = DesyncHandles {
             server: false,
@@ -4418,7 +4649,16 @@ mod tests {
             mod_len: 0,
         };
         let mut backend = mk_backend(&fx);
-        let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        let binding: ConntrackHandle = Default::default();
+        let v = lua_desync_run(
+            &mut backend,
+            DesyncRun::from_ps(&ps),
+            &dis,
+            true,
+            &mut handles,
+            b"",
+            &binding,
+        );
         assert_eq!(v, VERDICT_MODIFY | VERDICT_NOCSUM);
         assert_eq!(
             u32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]),

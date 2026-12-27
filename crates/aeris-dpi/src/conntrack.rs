@@ -35,8 +35,29 @@
 //! 3. **uthash → `HashMap`.** The reference hashes `t_conn` (BER hash);
 //!    direction lookup is: direct key, then the key with src/dst and
 //!    ports swapped (`bReverse`). Aeris uses a `HashMap<ConnKey,
-//!    Track>` and the identical two-step lookup — structural
-//!    divergence only, semantics equal.
+//!    Box<Track>>` and the identical two-step lookup — structural
+//!    divergence only, semantics equal. The `Box` layer (6д(iii)):
+//!    the std `HashMap` MOVES its entries on a rehash-grow, while
+//!    uthash entries keep stable addresses (bucket array → heap
+//!    nodes) — the reference hands out raw `t_ctrack *` pointers that
+//!    survive inserts. The boxed value restores that stability for
+//!    the references the pipeline holds across a desync run (the
+//!    host `conntrack_feed` may insert mid-run). Removal stays the
+//!    only dangling risk — covered by the purge protection invariant
+//!    below (6д(iii) soundness discipline).
+//!    3a. **Purge protection + report (6д(iii)).** [`ConntrackPool::
+//!    purge_protected`] keeps the listed `lua_state_id`s alive and
+//!    [`ConntrackPool::purge`] reports the removed ids (the runtime
+//!    drops the stale `lua_state` registry tables — the reference
+//!    unrefs them at track free, conntrack.c:41). The reference's
+//!    mid-run purge can free the track the running technique still
+//!    points at (`ctx->ctrack` — latent UB there); the protected
+//!    purge is the sound transcription: a run's track (and any track
+//!    a technique adopts via `conntrack_feed`) survives the run's
+//!    own purges and dies at the next unprotected one. The in-place
+//!    reset on a NEW connection attempt over a tracked 5-tuple
+//!    (parity :194-207) keeps the box — a live reference sees the
+//!    fresh state instead of dangling (safer-direction divergence).
 //! 4. **TCP flags byte.** The reference uses the `struct tcphdr`
 //!    bitfields (`th_flags` packed byte: bit0 FIN, bit1 SYN, bit2
 //!    RST, bit3 PSH, bit4 ACK, bit5 URG) and strict masks: SYN-only
@@ -46,7 +67,9 @@
 //!    `extract_ports`/`ConntrackExtractConn`): ports go through
 //!    `ntohs` into the key; addresses stay raw bytes.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::dissect::{Dissect, Family, IpAddrView};
 use crate::l7::{L7Payload, L7Proto};
@@ -495,7 +518,9 @@ pub type Feed<'a> = (&'a mut Track, bool);
 /// `t_conntrack_pool` entries.
 #[derive(Debug)]
 pub struct ConntrackPool {
-    map: HashMap<ConnKey, Track>,
+    /// Boxed values — reference-address stability across inserts
+    /// (parity note 3, 6д(iii)).
+    map: HashMap<ConnKey, Box<Track>>,
     cfg: ConntrackConfig,
     last_purge: u64,
 }
@@ -563,10 +588,15 @@ impl ConntrackPool {
             conn
         };
         let reverse = reverse_hit || synack;
-        let tr = self.map.entry(key).or_default();
-        // or_default: a fresh Track (parity ConntrackNew → InitTrack;
-        // the entry can only be created here because both lookups
-        // above missed, so the slot is always vacant).
+        let tr = self
+            .map
+            .entry(key)
+            .or_insert_with(|| Box::new(Track::default()));
+        // or_insert_with: a fresh Track (parity ConntrackNew →
+        // InitTrack; the entry can only be created here because both
+        // lookups above missed, so the slot is always vacant). The
+        // box layer keeps existing references stable across a
+        // rehash-grow (parity note 3).
         Self::feed_track(tr, dis, conn, reverse, now_boot);
         Some((tr, reverse))
     }
@@ -579,7 +609,7 @@ impl ConntrackPool {
         if let Some(tr) = self.map.get(&conn) {
             return Some((tr, false));
         }
-        self.map.get(&conn.swap()).map(|tr| (tr, true))
+        self.map.get(&conn.swap()).map(|tr| (&**tr, true))
     }
 
     /// Mutable variant of [`ConntrackPool::double_search`] — same
@@ -587,7 +617,12 @@ impl ConntrackPool {
     /// the replay-mode play prolog, which writes the cached profile
     /// back through the found track (desync.c:1325
     /// `ps->dp = ps->ctrack_replay->dp = dp_find(...)`).
-    pub fn double_search_mut(&mut self, dis: &Dissect<'_>) -> Option<(&mut Track, bool)> {
+    ///
+    /// 6д(iii-a): also returns the KEY the track lives under — the
+    /// desync driver re-derives its run track by key through the
+    /// binding (the longitudinal reference is killed at the run
+    /// entry; the host needs the pool during the run).
+    pub fn double_search_mut(&mut self, dis: &Dissect<'_>) -> Option<(ConnKey, &mut Track, bool)> {
         let conn = ConnKey::extract(dis)?;
         // Direct key first (parity `ConntrackPoolDoubleSearch` order),
         // then the swapped one. `contains_key` + a single `get_mut`
@@ -596,7 +631,25 @@ impl ConntrackPool {
         // the reference does the same two-step search).
         let direct = self.map.contains_key(&conn);
         let key = if direct { conn } else { conn.swap() };
-        self.map.get_mut(&key).map(|tr| (tr, !direct))
+        self.map.get_mut(&key).map(|tr| (key, &mut **tr, !direct))
+    }
+
+    /// O(1) read by key (6д(iii-a): the driver's run-track access).
+    pub fn track(&self, key: &ConnKey) -> Option<&Track> {
+        self.map.get(key).map(|tr| &**tr)
+    }
+
+    /// O(1) mutable access by key (6д(iii-a)).
+    pub fn track_mut(&mut self, key: &ConnKey) -> Option<&mut Track> {
+        self.map.get_mut(key).map(|tr| &mut **tr)
+    }
+
+    /// Test-only (6д(iii-a) driver fixtures): insert a prepared track
+    /// under a key. The pool creates tracks through [`ConntrackPool::
+    /// feed`] only; the driver fixtures need an arbitrary state.
+    #[cfg(test)]
+    pub(crate) fn insert_track_for_test(&mut self, key: ConnKey, tr: Track) {
+        self.map.insert(key, Box::new(tr));
     }
 
     /// Remove the entry matching the packet (direct, then swapped) —
@@ -614,28 +667,55 @@ impl ConntrackPool {
     /// Inactivity purge — parity `ConntrackPoolPurge`. No-op until
     /// `now_boot - last_purge >= purge_interval`. An entry dies on:
     /// `b_cutoff`, or (TCP) the per-state timeout, or (UDP) the UDP
-    /// timeout — `t_idle = now_boot - t_last`.
-    pub fn purge(&mut self, now_boot: u64) {
+    /// timeout — `t_idle = now_boot - t_last`. Returns the removed
+    /// entries' `lua_state_id`s (6д(iii): the runtime drops the
+    /// stale `lua_state` registry tables — parity note 3a). No
+    /// protection: [`ConntrackPool::purge_protected`] is the run-safe
+    /// variant.
+    pub fn purge(&mut self, now_boot: u64) -> Vec<u64> {
+        self.purge_protected(now_boot, &[])
+    }
+
+    /// Purge with the run-protection list (6д(iii) parity note 3a):
+    /// entries whose `lua_state_id` is in `protect` survive the pass
+    /// (not removed, not reported) — a running technique's track (and
+    /// any track it adopted mid-run via `conntrack_feed`) must not
+    /// dangle under the live references. The reference has no
+    /// analogue: its mid-run purge frees the track `ctx->ctrack`
+    /// still points at (latent UB); the protected pass is the sound
+    /// transcription (divergence in the safe direction — the entry
+    /// dies at the next unprotected purge).
+    pub fn purge_protected(&mut self, now_boot: u64, protect: &[u64]) -> Vec<u64> {
         if now_boot.wrapping_sub(self.last_purge) < self.cfg.purge_interval {
-            return;
+            return Vec::new();
         }
         self.last_purge = now_boot;
         let cfg = &self.cfg;
+        let mut removed = Vec::new();
         self.map.retain(|_key, tr| {
+            if protect.contains(&tr.lua_state_id) {
+                return true;
+            }
             let idle = now_boot.wrapping_sub(tr.positions.t_last);
-            if tr.b_cutoff {
-                return false;
+            let keep = if tr.b_cutoff {
+                false
+            } else {
+                match tr.positions.ipproto {
+                    IPPROTO_TCP => match tr.positions.state {
+                        ConnState::Syn => idle < u64::from(cfg.timeout_syn),
+                        ConnState::Established => idle < u64::from(cfg.timeout_established),
+                        ConnState::Fin => idle < u64::from(cfg.timeout_fin),
+                    },
+                    IPPROTO_UDP => idle < u64::from(cfg.timeout_udp),
+                    _ => true,
+                }
+            };
+            if !keep {
+                removed.push(tr.lua_state_id);
             }
-            match tr.positions.ipproto {
-                IPPROTO_TCP => match tr.positions.state {
-                    ConnState::Syn => idle < u64::from(cfg.timeout_syn),
-                    ConnState::Established => idle < u64::from(cfg.timeout_established),
-                    ConnState::Fin => idle < u64::from(cfg.timeout_fin),
-                },
-                IPPROTO_UDP => idle < u64::from(cfg.timeout_udp),
-                _ => true,
-            }
+            keep
         });
+        removed
     }
 
     // -- internals -----------------------------------------------------
@@ -766,6 +846,56 @@ impl ConntrackPool {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// the runtime binding holder (6д(iii))
+// ---------------------------------------------------------------------------
+
+/// The boot clock for the pool timestamps — PARITY `boottime()`
+/// (seconds; the unit contract of `feed`/`purge` — parity note 1).
+/// NOT the millisecond timer clock (6д(i)) — the units differ by
+/// design; the engine wiring injects both.
+pub type ConntrackClock = Rc<dyn Fn() -> u64>;
+
+/// The conntrack binding — the engine-owned objects the `conntrack_*`
+/// host functions read (parity the global `params.conntrack` +
+/// `params.ctrack_disable` + `params.server` + `boottime()`). The
+/// runtime and the pipeline share ONE handle (the `raw_sink`/
+/// `timer_*` holder pattern): the pipeline borrows the pool for the
+/// short prolog/play/drain phases, the host closures borrow it
+/// inside the desync calls — the soundness invariant lives in the
+/// `pipeline` module header (no host calls while a pipeline phase
+/// holds a derived track reference).
+#[derive(Default)]
+pub struct ConntrackBinding {
+    /// The pool (parity `params.conntrack`).
+    pub pool: ConntrackPool,
+    /// Conntrack disabled (parity `params.ctrack_disable` — the
+    /// `conntrack_feed` host returns `(nil, nil)` without raising).
+    pub disable: bool,
+    /// Engine server mode (parity `params.server` — the ctrack
+    /// table's `direct`/`reverse` selection, lua.c:1765/:1769).
+    pub server: bool,
+    /// The injected boot clock (parity `boottime()`); `None` → the
+    /// host raises the honest "conntrack clock is not bound" error
+    /// (the `timer_clock` holder discipline — divergence 1 of 6д(i)).
+    pub clock: Option<ConntrackClock>,
+}
+
+impl std::fmt::Debug for ConntrackBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConntrackBinding")
+            .field("pool", &self.pool)
+            .field("disable", &self.disable)
+            .field("server", &self.server)
+            .field("clock", &self.clock.as_ref().map(|_| ".."))
+            .finish()
+    }
+}
+
+/// The shared binding handle — single-threaded discipline (the
+/// runtime is not `Sync`; mlua closures need `'static` only).
+pub type ConntrackHandle = Rc<RefCell<ConntrackBinding>>;
 
 #[cfg(test)]
 mod tests {

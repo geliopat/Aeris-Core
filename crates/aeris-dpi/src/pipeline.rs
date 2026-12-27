@@ -65,16 +65,30 @@
 //!    (UB) to `None`; the lane maps that case to the 0xFF
 //!    «no ICMP filter» sentinel (IP-lane semantics).
 //! 10. DLOG family dropped (4c decision 4).
+//! 11. **Pool borrow discipline (6д(iii)).** The pool lives behind
+//!     the shared [`ConntrackHandle`] holder (the `raw_sink`/
+//!     `timer_*` pattern). Phases take SHORT borrows; the longitudinal
+//!     `PlayState.track` reference is derived from a temporary
+//!     prolog-phase borrow and stays alive through play/desync — that
+//!     pattern is SOUND only under this invariant: **host calls happen
+//!     exclusively inside desync() technique calls, and a technique
+//!     call never runs while a pipeline phase holds a live derived
+//!     reference other than the run's own track slot**. The run-phase
+//!     host mutations (`conntrack_feed`, 6д(iii-b)) stay reference-safe
+//!     via the pool's boxed entries (insert-stable, conntrack parity
+//!     note 3) + the protected purge (the run track and adopted tracks
+//!     survive the run's own purges, conntrack parity note 3a).
 
 use std::time::SystemTime;
 
 use crate::auto::HostFailPool;
-use crate::conntrack::{ConntrackPool, Positions, Track};
+use crate::conntrack::{ConnKey, ConntrackHandle, Positions, Track};
 use crate::desync::{
-    DesyncBackend, DesyncHandles, DpMatchData, L3PROTO_ICMP, L3PROTO_ICMPV6, L3PROTO_TCP,
-    L3PROTO_UDP, PlayParams, PlayState, ProfileEntry, PrologParams, TcpContinuation, VERDICT_DROP,
-    VERDICT_PASS, dp_find_with_index, ipcache_get_hostname, lua_desync_run, play_prolog,
-    reasm_client_fin, replay_queue, tcp_packet_play, tcp_packet_tail,
+    DesyncBackend, DesyncHandles, DesyncRun, DpMatchData, L3PROTO_ICMP, L3PROTO_ICMPV6,
+    L3PROTO_TCP, L3PROTO_UDP, PlayParams, PlayState, ProfileEntry, PrologParams, Rdata,
+    TailOutcome, TailRun, TcpContinuation, VERDICT_DROP, VERDICT_PASS, dp_find_with_index,
+    ipcache_get_hostname, lua_desync_run, play_prolog, reasm_client_fin, replay_queue,
+    tcp_packet_play, tcp_packet_tail_post, tcp_packet_tail_pre,
 };
 use crate::dissect::{Dissect, Family};
 use crate::ipcache::IpCache;
@@ -96,8 +110,11 @@ const ICMP_ERROR_TYPES_WITH_ATTACHED: [u8; 7] = [3, 11, 12, 5, 1, 2, 4];
 /// the clocks are the injectable ones (the engine loop supplies the
 /// real sources — divergence 4).
 pub struct PipelineCtx<'a, B> {
-    /// The conntrack pool (parity `params.conntrack`).
-    pub pool: &'a mut ConntrackPool,
+    /// The conntrack binding holder (parity `params.conntrack` —
+    /// 6д(iii): the shared handle instead of a plain `&mut` borrow;
+    /// the pool is reached through short per-phase borrows, the
+    /// soundness invariant is the module-header note 11).
+    pub binding: ConntrackHandle,
     /// The hostname/TTL cache (parity `params.ipcache`).
     pub ipcache: &'a mut IpCache,
     /// The resolved profiles (parity `params.desync_profiles`).
@@ -231,50 +248,116 @@ where
     let b_replay = replay_piece_count != 0;
     // parity :1540-1541: a failed prolog returns the initial verdict
     // (PASS — the prolog never changes it).
-    let Some(ps) = play_prolog(
-        ctx.pool,
-        ctx.entries,
-        ctx.ipcache,
-        &ctx.prolog,
-        dis,
-        tpos,
-        b_replay,
-        ifin,
-        ifout,
-        fwmark,
-    ) else {
-        return (VERDICT_PASS, mod_buf.len());
+    // 6д(iii-a): the phase block — ONE pool borrow across
+    // prolog/play/tail-pre; the run data is captured INSIDE as an
+    // owned bundle and travels out; the borrow releases at scope end
+    // (header note 11): the host needs the pool during the run.
+    // 6д(iii-a): the `Run` payload is BOXED (`clippy::
+    // large_enum_variant` — DesyncRun + Rdata are bulky; the enum
+    // sits on the hot-path stack). The allocation lands on the
+    // rediscover path only.
+    struct PhaseRun<'a, 'd> {
+        run: DesyncRun<'a>,
+        b_incoming: bool,
+        rdata: Rdata<'d>,
+    }
+    enum Phase<'a, 'd> {
+        Drop { reasm: bool },
+        Verdict(u8),
+        Run(Box<PhaseRun<'a, 'd>>),
+    }
+
+    let phase = {
+        let mut binding_b = ctx.binding.borrow_mut();
+        let Some(ps) = play_prolog(
+            &mut binding_b.pool,
+            ctx.entries,
+            ctx.ipcache,
+            &ctx.prolog,
+            dis,
+            tpos,
+            b_replay,
+            ifin,
+            ifout,
+            fwmark,
+        ) else {
+            return (VERDICT_PASS, mod_buf.len());
+        };
+        let res = tcp_packet_play(
+            ps,
+            replay_piece_count,
+            fwmark,
+            ifin,
+            ifout,
+            dis,
+            &ctx.play_params,
+            ctx.entries,
+            ctx.fail_pools,
+            ctx.last_purge,
+            ctx.now,
+            sink,
+        );
+        match res.continuation {
+            TcpContinuation::Drop => Phase::Drop {
+                reasm: res.reasm_replay,
+            },
+            TcpContinuation::Rediscover { ps, rdata } => {
+                // tail-pre — the borrow is STILL LIVE (rediscovery
+                // touches the track through `ps.track`).
+                match tcp_packet_tail_pre(
+                    TcpContinuation::Rediscover { ps, rdata },
+                    b_replay,
+                    dis,
+                    ctx.entries,
+                    ctx.ipcache,
+                    ctx.prolog.cache_hostname,
+                    ctx.prolog.now_boot,
+                    sink,
+                ) {
+                    TailOutcome::Verdict(v) => Phase::Verdict(v),
+                    TailOutcome::Run(run) => {
+                        let TailRun { ps, rdata } = *run;
+                        // 6д(iii-a) run entry: capture the owned
+                        // bundle, KILL the play state (the
+                        // longitudinal track reference dies with it —
+                        // NLL ends the pool borrow at `drop`).
+                        let run_bundle = DesyncRun::from_ps(&ps);
+                        let b_incoming = ps.b_reverse_fixed;
+                        drop(ps);
+                        Phase::Run(Box::new(PhaseRun {
+                            run: run_bundle,
+                            b_incoming,
+                            rdata,
+                        }))
+                    }
+                }
+            }
+        }
+        // binding_b releases HERE — the host may borrow during the run.
     };
-    let res = tcp_packet_play(
-        ps,
-        replay_piece_count,
-        fwmark,
-        ifin,
-        ifout,
-        dis,
-        &ctx.play_params,
-        ctx.entries,
-        ctx.fail_pools,
-        ctx.last_purge,
-        ctx.now,
-        sink,
-    );
-    match res.continuation {
-        TcpContinuation::Drop => {
+    match phase {
+        Phase::Drop { reasm } => {
             // parity :1692-1693 + divergence 2: the reasm-complete
             // drain runs HERE — the pool borrow is dead in this arm
-            // (the `PlayState` was consumed by the play).
-            if res.reasm_replay {
+            // (the drain re-borrows; the `PlayState` was consumed by
+            // the play).
+            if reasm {
                 drain_reasm_complete(ctx, sink, dis, mod_buf);
             }
             // parity :1695: the RAW DROP — the `pass:` shield is
             // bypassed.
             (VERDICT_DROP, mod_buf.len())
         }
-        TcpContinuation::Rediscover { ps, rdata } => {
-            // parity :1713: the `desync()` call site — the handles
-            // from the pipeline scope, `b_incoming` = the fixed
-            // direction (the driver reads it per run).
+        Phase::Verdict(v) => (v, mod_buf.len()),
+        Phase::Run(phase_run) => {
+            let PhaseRun {
+                run,
+                b_incoming,
+                rdata,
+            } = *phase_run;
+            // parity :1713: the `desync()` call site — handles from
+            // the pipeline scope, the pool-aware driver with the
+            // binding (6д(iii-a)).
             // parity: `mod_len` captured BEFORE the buffer moves in.
             let mod_len = mod_buf.len();
             let mut handles = DesyncHandles {
@@ -287,34 +370,17 @@ where
                 mod_buf,
                 mod_len,
             };
-            // Pull the backend into a local reborrow so the desync
-            // executor captures a LOCAL rather than the context:
-            // `tcp_packet_tail` reborrows `ctx.ipcache` for the same
-            // call, and a closure capturing through `ctx` clashes
-            // with that field reborrow. The executor needs `&mut B`
-            // per call — the local reborrows it each invocation.
-            let backend = &mut *ctx.backend;
-            let verdict = tcp_packet_tail(
-                TcpContinuation::Rediscover { ps, rdata },
-                b_replay,
+            let verdict = lua_desync_run(
+                ctx.backend,
+                run,
                 dis,
-                ctx.entries,
-                ctx.ipcache,
-                ctx.prolog.cache_hostname,
-                ctx.prolog.now_boot,
-                sink,
-                |ps_ref, rdata_bytes| -> u8 {
-                    lua_desync_run(
-                        backend,
-                        ps_ref,
-                        dis,
-                        ps_ref.b_reverse_fixed,
-                        &mut handles,
-                        rdata_bytes,
-                    )
-                },
+                b_incoming,
+                &mut handles,
+                rdata.as_bytes(),
+                &ctx.binding,
             );
-            (verdict, handles.mod_len)
+            // parity :1715-1716: the pass shield.
+            (tcp_packet_tail_post(b_incoming, verdict), handles.mod_len)
         }
     }
 }
@@ -333,8 +399,8 @@ fn drain_reasm_complete<B, S>(
 {
     // Detach FIRST — the track borrow (and with it the pool borrow)
     // ends before the callback captures the context (divergence 2).
-    let mut q = match ctx.pool.double_search_mut(dis) {
-        Some((tr, _)) => std::mem::take(&mut tr.delayed),
+    let mut q = match ctx.binding.borrow_mut().pool.double_search_mut(dis) {
+        Some((_key, tr, _)) => std::mem::take(&mut tr.delayed),
         // the track vanished between the play and the drain — parity
         // holds `ps.ctrack` (always set on this path); unreachable in
         // practice, the empty queue is the safe shape.
@@ -371,7 +437,7 @@ fn drain_reasm_complete<B, S>(
     // parity :1693: finish the session (the queue flush inside is a
     // no-op — the drain emptied the detached copy; nested pushes
     // landed in `tr.delayed` — divergence 2).
-    if let Some((tr, _)) = ctx.pool.double_search_mut(dis) {
+    if let Some((_key, tr, _)) = ctx.binding.borrow_mut().pool.double_search_mut(dis) {
         reasm_client_fin(tr, sink);
     }
 }
@@ -404,6 +470,11 @@ where
     let mut l7payload = L7Payload::Icmp;
     let mut b_reverse = false;
     let mut track: Option<&mut Track> = None;
+    // 6д(iii-a): ONE pool borrow across the search + the gates + the
+    // ps build — the track reference dies at the run entry (below;
+    // header note 11). The run-slot key travels with it.
+    let mut binding_b = ctx.binding.borrow_mut();
+    let mut track_key: Option<ConnKey> = None;
     let mut dp: Option<&DesyncProfile> = None;
     let mut dp_index: Option<usize> = None;
 
@@ -425,8 +496,10 @@ where
             };
             // parity :2113-2123: conntrack hit — INVERT the direction
             // (they are answering to this packet); RELATED icmp runs
-            // within the base connection profile.
-            if let Some((tr, reverse)) = ctx.pool.double_search_mut(&adis) {
+            // within the base connection profile. The search rides
+            // the held borrow (header note 11) — the track reference
+            // lives until the run entry.
+            if let Some((key, tr, reverse)) = binding_b.pool.double_search_mut(&adis) {
                 b_reverse = !reverse;
                 // parity :2118-2122: `ctrack->dp` — the profile cache
                 // (the index form, Track docs). Read BEFORE `tr` is
@@ -434,6 +507,7 @@ where
                 dp_index = tr.dp_index;
                 dp = dp_index.and_then(|i| ctx.entries.get(i).map(|e| e.profile));
                 track = Some(tr);
+                track_key = Some(key);
             }
         }
         // parity :2107 DLOG("attached packet is invalid") — dropped.
@@ -550,7 +624,7 @@ where
     // parity :2194-2196: `desync()` — the hand-built play state (the
     // lane does NOT run the prolog), tpos=NULL, rdata=NULL/0.
     let l7proto = track.as_ref().map_or(L7Proto::Unknown, |tr| tr.l7proto);
-    let mut ps = PlayState {
+    let ps = PlayState {
         verdict: VERDICT_PASS,
         b_reverse,
         b_reverse_fixed,
@@ -564,7 +638,17 @@ where
         dp_index,
         tpos: None,
         track,
+        // 6д(iii-a): выставляется на сайте поиска (:2113-2123).
+        track_key,
     };
+    // parity :2194-2196: the run entry — 6д(iii-a): capture the owned
+    // bundle, KILL the play state (the longitudinal track reference
+    // dies with it — NLL ends the pool borrow), RELEASE the RefCell
+    // (the host may borrow during the run), then run the driver.
+    let run = DesyncRun::from_ps(&ps);
+    let b_incoming = ps.b_reverse_fixed;
+    drop(ps);
+    drop(binding_b);
     // parity: `mod_len` is the buffer length captured BEFORE the
     // buffer reference moves into the handles (Rust move semantics;
     // the reference reads `len` off the same buffer).
@@ -581,11 +665,12 @@ where
     };
     let verdict = lua_desync_run(
         ctx.backend,
-        &mut ps,
+        run,
         dis,
-        b_reverse_fixed,
+        b_incoming,
         &mut handles,
         &[],
+        &ctx.binding,
     );
     (verdict, handles.mod_len)
 }
@@ -667,7 +752,7 @@ where
     };
 
     // parity :2271-2273: `desync()` — no conntrack, L7P_UNKNOWN.
-    let mut ps = PlayState {
+    let ps = PlayState {
         verdict: VERDICT_PASS,
         b_reverse,
         // the IP lane has no fixed variant — `bReverse` IS the
@@ -683,6 +768,9 @@ where
         dp_index: Some(idx),
         tpos: None,
         track: None,
+        // 6д(iii-a): лэйн без conntrack — ключа нет (паритет
+        // `ctx->ctrack == NULL`).
+        track_key: None,
     };
     // parity: `mod_len` captured BEFORE the buffer moves into handles.
     let mod_len = mod_buf.len();
@@ -696,7 +784,18 @@ where
         mod_buf,
         mod_len,
     };
-    let verdict = lua_desync_run(ctx.backend, &mut ps, dis, b_reverse, &mut handles, &[]);
+    // 6д(iii-a): рантайм-бандл (лэйн без conntrack — пул не
+    // заимствуется, убийство не требуется).
+    let run = DesyncRun::from_ps(&ps);
+    let verdict = lua_desync_run(
+        ctx.backend,
+        run,
+        dis,
+        b_reverse,
+        &mut handles,
+        &[],
+        &ctx.binding,
+    );
     (verdict, handles.mod_len)
 }
 

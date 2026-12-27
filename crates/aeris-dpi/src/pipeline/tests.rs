@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use super::*;
 use crate::auto::HostFailPool;
-use crate::conntrack::ConntrackPool;
+use crate::conntrack::{ConntrackBinding, ConntrackPool};
 use crate::desync::{DesyncArgs, ProfileLists, VERDICT_MODIFY, VERDICT_PASS};
 use crate::dissect::{Dissect, IpAddrView};
 use crate::error::DpiError;
@@ -215,10 +215,17 @@ fn now_t() -> SystemTime {
 
 /// Build a standard context over caller-owned pieces. Returns the
 /// context; the pieces are borrowed by it for the context's lifetime.
+/// 6д(iii-a): пул MOVES into the binding (owned `ConntrackHandle` —
+/// продольных борроу пула у контекста больше нет); тесты, которым
+/// нужен пул после построения контекста, ходят через `ctx.binding`.
 macro_rules! mk_ctx {
     ($pool:expr, $cache:expr, $entries:expr, $fail:expr, $purge:expr, $backend:expr) => {
         PipelineCtx {
-            pool: $pool,
+            binding: {
+                let mut b = ConntrackBinding::default();
+                b.pool = $pool;
+                std::rc::Rc::new(std::cell::RefCell::new(b))
+            },
             ipcache: $cache,
             entries: $entries,
             fail_pools: $fail,
@@ -245,14 +252,14 @@ fn dispatcher_invalid_family_passes() {
         profile: &dp,
         lists: ProfileLists::default(),
     }];
-    let mut pool = ConntrackPool::new();
+    let pool = ConntrackPool::new();
     let mut cache = IpCache::new();
     let mut fail = [HostFailPool::new()];
     let mut purge = [0u64];
     let mut backend = MockBackend::default();
     let mut sink = MockSink::default();
     let mut ctx = mk_ctx!(
-        &mut pool,
+        pool,
         &mut cache,
         &entries,
         &mut fail,
@@ -288,14 +295,14 @@ fn dispatcher_udp_is_placeholder_pass() {
         profile: &dp,
         lists: ProfileLists::default(),
     }];
-    let mut pool = ConntrackPool::new();
+    let pool = ConntrackPool::new();
     let mut cache = IpCache::new();
     let mut fail = [HostFailPool::new()];
     let mut purge = [0u64];
     let mut backend = MockBackend::default();
     let mut sink = MockSink::default();
     let mut ctx = mk_ctx!(
-        &mut pool,
+        pool,
         &mut cache,
         &entries,
         &mut fail,
@@ -333,7 +340,7 @@ fn single_entry_purges_rate_limited() {
         profile: &dp,
         lists: ProfileLists::default(),
     }];
-    let mut pool = ConntrackPool::new();
+    let pool = ConntrackPool::new();
     let mut cache = IpCache::new();
     let mut fail = [HostFailPool::new()];
     let mut purge = [0u64];
@@ -343,7 +350,7 @@ fn single_entry_purges_rate_limited() {
     cache.touch(IpAddrView::V4(C_SRC), None, 100);
     assert_eq!(cache.len(), 1);
     let mut ctx = mk_ctx!(
-        &mut pool,
+        pool,
         &mut cache,
         &entries,
         &mut fail,
@@ -384,13 +391,13 @@ fn icmp_lane_echo_runs_desync_forward() {
         profile: &dp,
         lists: ProfileLists::default(),
     }];
-    let mut pool = ConntrackPool::new();
+    let pool = ConntrackPool::new();
     let mut cache = IpCache::new();
     let mut fail = [HostFailPool::new()];
     let mut purge = [0u64];
     let mut backend = MockBackend::default();
     let mut ctx = mk_ctx!(
-        &mut pool,
+        pool,
         &mut cache,
         &entries,
         &mut fail,
@@ -429,9 +436,9 @@ fn icmp_lane_error_attached_inverts_and_writes_dp() {
         profile: &dp,
         lists: ProfileLists::default(),
     }];
-    let mut pool = ConntrackPool::new();
     // feed the base connection FIRST — a forward SYN creates the
-    // track (before `ctx` borrows the pool).
+    // track (before `ctx` MOVES the pool into the binding; 6д(iii-a)).
+    let mut pool = ConntrackPool::new();
     let syn = v4_tcp(1111, 443, C_SRC, C_DST, TH_SYN, 1000, 0, &[]);
     let syn_dis = Dissect::parse(&syn, false);
     pool.feed(&syn_dis, 100);
@@ -440,7 +447,7 @@ fn icmp_lane_error_attached_inverts_and_writes_dp() {
     let mut purge = [0u64];
     let mut backend = MockBackend::default();
     let mut ctx = mk_ctx!(
-        &mut pool,
+        pool,
         &mut cache,
         &entries,
         &mut fail,
@@ -452,21 +459,23 @@ fn icmp_lane_error_attached_inverts_and_writes_dp() {
     let dis = Dissect::parse(&pkt, false);
     let mut mod_buf = [0u8; 64];
     let (verdict, ml) = dpi_desync_icmp_packet(&mut ctx, 0, None, None, &dis, &mut mod_buf);
-    // ctx is dead after its last use above — NLL ends the pool/backend
-    // borrows here.
     assert_eq!(verdict, VERDICT_PASS);
     assert_eq!(ml, 64);
+    let adis = Dissect::parse(&syn, false);
+    if let Some((_key, tr, _)) = ctx.binding.borrow_mut().pool.double_search_mut(&adis) {
+        assert_eq!(tr.dp_index, Some(0));
+    } else {
+        panic!("track vanished");
+    }
+    // ctx is dead after its last use above — the drop ENDS the
+    // pool/backend borrows (6д(iii-a): the binding handle lives IN
+    // ctx now; NLL keeps field borrows live while ctx is reachable).
+    drop(ctx);
     // desync ran WITH the track (the base connection), and the profile
     // index was written back to it.
     let (n, _b_incoming, has_track) = backend.prepared.expect("desync ran");
     assert_eq!(n, 9);
     assert!(has_track);
-    let adis = Dissect::parse(&syn, false);
-    if let Some((tr, _)) = pool.double_search_mut(&adis) {
-        assert_eq!(tr.dp_index, Some(0));
-    } else {
-        panic!("track vanished");
-    }
 }
 
 // -- IP lane --------------------------------------------------------
@@ -484,13 +493,13 @@ fn ip_lane_runs_with_ifin_heuristic() {
         profile: &dp,
         lists: ProfileLists::default(),
     }];
-    let mut pool = ConntrackPool::new();
+    let pool = ConntrackPool::new();
     let mut cache = IpCache::new();
     let mut fail = [HostFailPool::new()];
     let mut purge = [0u64];
     let mut backend = MockBackend::default();
     let mut ctx = mk_ctx!(
-        &mut pool,
+        pool,
         &mut cache,
         &entries,
         &mut fail,
@@ -527,14 +536,14 @@ fn tcp_branch_syn_composes_to_pass() {
         profile: &dp,
         lists: ProfileLists::default(),
     }];
-    let mut pool = ConntrackPool::new();
+    let pool = ConntrackPool::new();
     let mut cache = IpCache::new();
     let mut fail = [HostFailPool::new()];
     let mut purge = [0u64];
     let mut backend = MockBackend::default();
     let mut sink = MockSink::default();
     let mut ctx = mk_ctx!(
-        &mut pool,
+        pool,
         &mut cache,
         &entries,
         &mut fail,
@@ -561,7 +570,7 @@ fn tcp_branch_syn_composes_to_pass() {
     assert_eq!(ml, 64);
     let _ = verdict;
     // the track was fed by the prolog.
-    assert_eq!(pool.len(), 1);
+    assert_eq!(ctx.binding.borrow().pool.len(), 1);
 }
 
 #[test]
@@ -577,7 +586,7 @@ fn verdict_modify_propagates_modlen() {
         profile: &dp,
         lists: ProfileLists::default(),
     }];
-    let mut pool = ConntrackPool::new();
+    let pool = ConntrackPool::new();
     let mut cache = IpCache::new();
     let mut fail = [HostFailPool::new()];
     let mut purge = [0u64];
@@ -587,7 +596,7 @@ fn verdict_modify_propagates_modlen() {
         ..Default::default()
     };
     let mut ctx = mk_ctx!(
-        &mut pool,
+        pool,
         &mut cache,
         &entries,
         &mut fail,
@@ -622,14 +631,14 @@ fn pipeline_drains_reasm_queue_on_completion() {
         profile: &dp,
         lists: ProfileLists::default(),
     }];
-    let mut pool = ConntrackPool::new();
+    let pool = ConntrackPool::new();
     let mut cache = IpCache::new();
     let mut fail = [HostFailPool::new()];
     let mut purge = [0u64];
     let mut backend = MockBackend::default();
     let mut sink = MockSink::default();
     let mut ctx = mk_ctx!(
-        &mut pool,
+        pool,
         &mut cache,
         &entries,
         &mut fail,
@@ -695,21 +704,22 @@ fn pipeline_drains_reasm_queue_on_completion() {
         &mut mod_buf,
     );
     assert_eq!(v2, VERDICT_DROP);
-    // ctx is dead after its last use above — NLL ends the pool/backend
-    // borrows here.
     // the drain replayed both queued packets through the sink.
     assert_eq!(sink.sent.len(), 2);
     assert_eq!(sink.sent[0].3, pkt1);
     assert_eq!(sink.sent[1].3, pkt2);
-    // desync ran on the SYN too (Rediscover → tail) plus both
-    // replayed packets — the technique fired 3 times.
-    assert_eq!(backend.calls.len(), 3);
     // reasm_client_fin cleared the session; the queue was drained.
     let adis = Dissect::parse(&pkt2, false);
-    if let Some((tr, _)) = pool.double_search_mut(&adis) {
+    if let Some((_key, tr, _)) = ctx.binding.borrow_mut().pool.double_search_mut(&adis) {
         assert!(tr.reasm_client.is_empty());
         assert_eq!(tr.delayed.count(), 0);
     } else {
         panic!("track vanished");
     }
+    // ctx is dead after its last use above — the drop ENDS the
+    // pool/backend borrows (6д(iii-a)).
+    drop(ctx);
+    // desync ran on the SYN too (Rediscover → tail) plus both
+    // replayed packets — the technique fired 3 times.
+    assert_eq!(backend.calls.len(), 3);
 }
