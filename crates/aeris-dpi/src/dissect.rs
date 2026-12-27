@@ -38,30 +38,32 @@ const UDP_HDR_LEN: usize = 8;
 const ICMP_HDR_LEN: usize = 8;
 
 // IPPROTO_* (IANA). Only the values the dissection branches need.
-const IPPROTO_HOPOPTS: u8 = 0;
-const IPPROTO_ICMP: u8 = 1;
-const IPPROTO_TCP: u8 = 6;
-const IPPROTO_UDP: u8 = 17;
-const IPPROTO_ROUTING: u8 = 43;
-const IPPROTO_FRAGMENT: u8 = 44;
-const IPPROTO_AH: u8 = 51;
-const IPPROTO_ICMPV6: u8 = 58;
-const IPPROTO_NONE: u8 = 59;
-const IPPROTO_DSTOPTS: u8 = 60;
-const IPPROTO_MH: u8 = 135;
-const IPPROTO_HIP: u8 = 140;
-const IPPROTO_SHIM6: u8 = 141;
+// `pub(crate)`: the 6в desync_lua section builders / reconstruct
+// family share the same protocol numbers (single source of truth).
+pub(crate) const IPPROTO_HOPOPTS: u8 = 0;
+pub(crate) const IPPROTO_ICMP: u8 = 1;
+pub(crate) const IPPROTO_TCP: u8 = 6;
+pub(crate) const IPPROTO_UDP: u8 = 17;
+pub(crate) const IPPROTO_ROUTING: u8 = 43;
+pub(crate) const IPPROTO_FRAGMENT: u8 = 44;
+pub(crate) const IPPROTO_AH: u8 = 51;
+pub(crate) const IPPROTO_ICMPV6: u8 = 58;
+pub(crate) const IPPROTO_NONE: u8 = 59;
+pub(crate) const IPPROTO_DSTOPTS: u8 = 60;
+pub(crate) const IPPROTO_MH: u8 = 135;
+pub(crate) const IPPROTO_HIP: u8 = 140;
+pub(crate) const IPPROTO_SHIM6: u8 = 141;
 
 /// IPv4 fragment-offset mask (13 bits) and More-Fragments flag.
-const IP_OFFMASK: u16 = 0x1FFF;
-const IP_MF: u16 = 0x2000;
+pub(crate) const IP_OFFMASK: u16 = 0x1FFF;
+pub(crate) const IP_MF: u16 = 0x2000;
 /// IPv6 fragment-offset mask (13 bits << 3) and More-Fragments flag.
-const IP6F_OFF_MASK: u16 = 0xFFF8;
-const IP6F_MORE_FRAG: u16 = 0x0001;
+pub(crate) const IP6F_OFF_MASK: u16 = 0xFFF8;
+pub(crate) const IP6F_MORE_FRAG: u16 = 0x0001;
 
 // TCP option kinds (RFC 9293 §3).
-const TCP_KIND_END: u8 = 0;
-const TCP_KIND_NOOP: u8 = 1;
+pub(crate) const TCP_KIND_END: u8 = 0;
+pub(crate) const TCP_KIND_NOOP: u8 = 1;
 const TCP_KIND_MSS: u8 = 2;
 const TCP_KIND_SCALE: u8 = 3;
 
@@ -200,8 +202,10 @@ impl<'a> Dissect<'a> {
     }
 
     // -- validation helpers (parity proto_check_*) --------------------
+    // `pub(crate)`: the 6в csum/reconstruct host functions validate
+    // raw script-provided bytes with the same predicates.
 
-    fn check_ipv4(data: &[u8]) -> bool {
+    pub(crate) fn check_ipv4(data: &[u8]) -> bool {
         if data.len() < IPV4_HDR_LEN {
             return false;
         }
@@ -217,7 +221,7 @@ impl<'a> Dissect<'a> {
         data.len() >= u16::from_be_bytes([data[2], data[3]]) as usize
     }
 
-    fn check_ipv6(data: &[u8]) -> bool {
+    pub(crate) fn check_ipv6(data: &[u8]) -> bool {
         data.len() >= IPV6_HDR_LEN && (data[0] & 0xF0) == 0x60
     }
 
@@ -226,7 +230,7 @@ impl<'a> Dissect<'a> {
         data.len() >= plen + IPV6_HDR_LEN
     }
 
-    fn check_tcp(l4: &[u8]) -> bool {
+    pub(crate) fn check_tcp(l4: &[u8]) -> bool {
         if l4.len() < TCP_HDR_LEN {
             return false;
         }
@@ -234,7 +238,7 @@ impl<'a> Dissect<'a> {
         off >= TCP_HDR_LEN && l4.len() >= off
     }
 
-    fn check_udp(l4: &[u8]) -> bool {
+    pub(crate) fn check_udp(l4: &[u8]) -> bool {
         l4.len() >= UDP_HDR_LEN
     }
 
@@ -243,7 +247,7 @@ impl<'a> Dissect<'a> {
         l >= UDP_HDR_LEN && l4.len() >= l
     }
 
-    fn check_icmp(l4: &[u8]) -> bool {
+    pub(crate) fn check_icmp(l4: &[u8]) -> bool {
         l4.len() >= ICMP_HDR_LEN
     }
 

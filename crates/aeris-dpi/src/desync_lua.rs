@@ -26,20 +26,41 @@
 //!    table semantics (wssize-retry keeps cross-packet state there).
 //!    Stale-entry cleanup on track purge is the engine wiring's
 //!    (6д) responsibility — [`LuaStateRegistry::forget`].
-//! 3. **The `dis` table carries the scalar fields only** (6б): the
-//!    ip/ip6/tcp/udp/icmp header sections land with 6в (the dissect
-//!    family). Absent keys read as nil — the same observable value the
-//!    reference pushes for a NULL section.
-//! 4. **`reconstruct_modifying` is an interim stub** (returns `None` →
-//!    the driver PASSes): `lua_reconstruct_dissect` lands with 6в.
+//! 3. ~~The `dis` table carries the scalar fields only~~ — RESOLVED
+//!    with 6в: the ip/ip6/tcp/udp/icmp header sections (incl. the
+//!    ip6 `exthdr` chain and the tcp `options` walk) landed with the
+//!    dissect family. Absent keys still read as nil — the same
+//!    observable value the reference pushes for a NULL section.
+//! 4. ~~`reconstruct_modifying` is an interim stub~~ — RESOLVED with
+//!    6в: the real `lua_reconstruct_dissect` transcription (the
+//!    MODIFY branch rebuilds from the script-mutated `dis` table).
+//!    Remaining 6в divergences are documented at the item level:
+//!    the badsum PRNG (divergence 7), the numeric `payload` coercion
+//!    (divergence 8) and the reconstruct buffer allocation (9).
 //! 5. **`t_start`/`dt` precision**: the reference keeps timespec
 //!    nanoseconds; the Aeris track model carries boot seconds (u64) —
 //!    the float seconds pushed to Lua have integer precision.
 //! 6. **The DLOG family is dropped** (4c decision 4) — errors are
 //!    typed [`DpiError`]s instead; the driver maps any call error to
 //!    PASS (desync.c:1197-1201).
+//! 7. **The badsum PRNG** (6в): the reference corrupts checksums with
+//!    libc `random() % 0xFFFF`; Aeris uses an in-state xorshift64*
+//!    seeded with a fixed constant (the registry shares one state —
+//!    parity the process-global `random()`). The badsum values are
+//!    deliberately invalid — no strategy depends on their exact
+//!    value; the driver path never requests badsum (desync.c:1177
+//!    passes `false`).
+//! 8. **The `payload` key coercion** (6в): the reference reads it via
+//!    `lua_tolstring` (numbers coerce to their string form); Aeris
+//!    accepts strings only — a non-string payload reads as absent
+//!    (no reference strategy passes a numeric payload — the dis table
+//!    pushes the raw packet bytes).
+//! 9. **The reconstruct buffer** (6в): the reference host function
+//!    uses a 64 KiB stack buffer (`RECONSTRUCT_MAX_SIZE`); Aeris
+//!    heap-allocates the per-call buffer (the reconstruct host call
+//!    is rare — script-driven MODIFY rebuilds).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -48,19 +69,24 @@ use mlua::{
     Variadic,
 };
 
+use crate::checksum::{
+    icmp_fix_checksum, icmp6_fix_checksum, ip4_fix_checksum, tcp4_fix_checksum, tcp6_fix_checksum,
+    udp4_fix_checksum, udp6_fix_checksum,
+};
 use crate::conntrack::{Position, Positions, Track};
 use crate::desync::{
     CutoffRequest, DesyncArgs, DesyncBackend, VERDICT_MASK_VALID_LUA, VERDICT_PASS, desync_instance,
 };
-use crate::dissect::{Dissect, IpAddrView};
+use crate::dissect::{
+    Dissect, Family, IP_MF, IP_OFFMASK, IP6F_MORE_FRAG, IP6F_OFF_MASK, IPPROTO_AH, IPPROTO_DSTOPTS,
+    IPPROTO_FRAGMENT, IPPROTO_HIP, IPPROTO_HOPOPTS, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_MH,
+    IPPROTO_NONE, IPPROTO_ROUTING, IPPROTO_SHIM6, IPPROTO_TCP, IPPROTO_UDP, IpAddrView,
+    TCP_KIND_END, TCP_KIND_NOOP,
+};
 use crate::error::DpiError;
 use crate::l7::L7PAYLOAD_NAMES;
 use crate::lua::{LuaCallParam, LuaDesyncCall};
 use crate::ranges::{PacketRange, PosMode};
-
-/// IPPROTO_TCP (parity nfqws constant; the conntrack module keeps its
-/// own private copy — the value is the IANA protocol number).
-const IPPROTO_TCP: u8 = 6;
 
 // ---------------------------------------------------------------------------
 // session — parity t_lua_desync_context (lua.h:120-129)
@@ -332,20 +358,391 @@ fn pushf_args_table(
 // table builders — parity lua_push_dissect / lua_push_ctrack family
 // ---------------------------------------------------------------------------
 
-/// Parity `lua_push_dissect` (lua.c:1662-1685) — the SCALAR fields
-/// only (divergence 3: the header sections land with 6в). A NULL
-/// dissect pushes nil in the reference; the call site always passes a
-/// dissect (:1713).
+// ---------------------------------------------------------------------------
+// 6в: byte-order + Lua coercion helpers
+// ---------------------------------------------------------------------------
+
+/// Big-endian u16 read (parity `ntohs` over the wire bytes).
+#[inline]
+fn be16(data: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([data[off], data[off + 1]])
+}
+
+/// Big-endian u32 read (parity `ntohl`).
+#[inline]
+fn be32(data: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+}
+
+/// Parity `lua_tointeger` coercion (C `lua_tonumber` + cast to
+/// `lua_Integer`): numbers → integer part (truncation); booleans →
+/// 0/1; strings → the leading numeric prefix (`luaO_str2num`
+/// approximation); everything else (nil/table/userdata) → 0.
+fn lua_tointeger_compat(v: &Value) -> i64 {
+    match v {
+        Value::Integer(i) => *i,
+        Value::Number(n) => *n as i64,
+        Value::Boolean(b) => i64::from(*b),
+        Value::String(s) => parse_numeric_prefix(&s.as_bytes()),
+        _ => 0,
+    }
+}
+
+/// The numeric-prefix parse behind [`lua_tointeger_compat`] — leading
+/// whitespace, optional sign, digits, optional fraction/exponent
+/// (the `luaO_str2num` grammar approximation; unparseable → 0).
+fn parse_numeric_prefix(bytes: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    let mut end = i;
+    if end < bytes.len() && matches!(bytes[end], b'+' | b'-') {
+        end += 1;
+    }
+    let mut digits = false;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+        digits = true;
+    }
+    if end < bytes.len() && bytes[end] == b'.' {
+        end += 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+            digits = true;
+        }
+    }
+    if !digits {
+        return 0;
+    }
+    // optional exponent (only consumed when it carries digits)
+    if end < bytes.len() && matches!(bytes[end], b'e' | b'E') {
+        let mut j = end + 1;
+        if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+            j += 1;
+        }
+        let mut k = j;
+        let mut edigits = false;
+        while k < bytes.len() && bytes[k].is_ascii_digit() {
+            k += 1;
+            edigits = true;
+        }
+        if edigits {
+            end = k;
+        }
+    }
+    // slice WITHOUT the skipped leading whitespace — the Rust float
+    // parser rejects it
+    match std::str::from_utf8(&bytes[i..end]) {
+        Ok(txt) => txt.parse::<f64>().map(|f| f as i64).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// The `LUA_TNUMBER`-checked field read: numbers only (integer part,
+/// truncation); anything else → None (the reference `goto err`s).
+fn lua_tonumber_checked(v: &Value) -> Option<i64> {
+    match v {
+        Value::Integer(i) => Some(*i),
+        Value::Number(n) => Some(*n as i64),
+        _ => None,
+    }
+}
+
+/// Raw field read (parity `lua_getfield` on a plain table — a missing
+/// key yields nil). `raw_get` cannot fail on a plain table; the error
+/// fallback keeps the infallible shape.
+fn field(table: &Table, key: &str) -> Value {
+    table.raw_get::<Value>(key).unwrap_or(Value::Nil)
+}
+
+/// Numeric field read with the parity TNUMBER gate.
+fn field_number(table: &Table, key: &str) -> Option<i64> {
+    lua_tonumber_checked(&field(table, key))
+}
+
+/// Parity `lua_reconstruct_extract_options` boolean semantics
+/// (lua.c:1894-1910): present-and-not-nil AND (not boolean OR
+/// truthy) — so 0 and "" are TRUE for the C flags.
+fn extract_flag(v: &Value) -> bool {
+    match v {
+        Value::Nil => false,
+        Value::Boolean(b) => *b,
+        _ => true,
+    }
+}
+
+/// Parity `lua_reqlstring` (lua.c:98-102): the required-string
+/// argument reader (`luaL_checktype(LUA_TSTRING)`).
+fn require_string_arg(args: &Variadic<Value>, idx: usize) -> LuaResult<Vec<u8>> {
+    match args.get(idx) {
+        Some(Value::String(s)) => Ok(s.as_bytes().to_vec()),
+        Some(other) => Err(LuaError::RuntimeError(format!(
+            "string expected, got {}",
+            other.type_name()
+        ))),
+        None => Err(LuaError::RuntimeError(
+            "string expected, got nothing".to_string(),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6в: dissect section builders (parity lua_push_*hdr family)
+// ---------------------------------------------------------------------------
+
+/// Parity `lua_push_iphdr` (lua.c:1498-1523): the IPv4 section. The
+/// caller gates `data.len() >= 20` (the reference `len>=sizeof(struct
+/// ip)` check).
+fn push_iphdr_table(lua: &Lua, data: &[u8]) -> LuaResult<Table> {
+    let hl = ((data[0] & 0x0F) as usize) * 4;
+    // parity :1504: options only when the header carries them
+    let has_opt = hl > 20 && hl <= data.len();
+    let t = lua.create_table()?;
+    t.raw_set("ip_v", data[0] >> 4)?;
+    t.raw_set("ip_hl", data[0] & 0x0F)?;
+    t.raw_set("ip_tos", data[1])?;
+    t.raw_set("ip_len", be16(data, 2))?;
+    t.raw_set("ip_id", be16(data, 4))?;
+    t.raw_set("ip_off", be16(data, 6))?;
+    t.raw_set("ip_ttl", data[8])?;
+    t.raw_set("ip_p", data[9])?;
+    t.raw_set("ip_sum", be16(data, 10))?;
+    t.raw_set("ip_src", lua.create_string(&data[12..16])?)?;
+    t.raw_set("ip_dst", lua.create_string(&data[16..20])?)?;
+    if has_opt {
+        t.raw_set("options", lua.create_string(&data[20..hl])?)?;
+    }
+    Ok(t)
+}
+
+/// Parity `lua_pushf_ip6exthdr` (lua.c:1547-1616): the extension
+/// header chain walk. `data` spans the whole L3 section (base header
+/// + chain); the walk clamps by the declared `ip6_plen`.
+fn push_ip6exthdr_table(lua: &Lua, data: &[u8]) -> LuaResult<Table> {
+    let t = lua.create_table()?;
+    if data.len() >= 40 {
+        let mut header_type = data[6]; // ip6_nxt
+        let mut off = 40usize;
+        let mut len = data.len() - 40;
+        // parity :1560-1561: the plen clamp
+        let plen = be16(data, 4) as usize;
+        if plen < len {
+            len = plen;
+        }
+        let mut idx = 1i64;
+        let mut fr = false;
+        let mut fr_off = 0u16;
+        // parity :1562: stop after a fragment header when not the
+        // first fragment (need at least one byte for NextHeader).
+        while len != 0 && !(fr && fr_off != 0) {
+            let hdrlen;
+            match header_type {
+                IPPROTO_HOPOPTS | IPPROTO_ROUTING | IPPROTO_DSTOPTS | IPPROTO_MH | IPPROTO_HIP
+                | IPPROTO_SHIM6 => {
+                    if len < 2 {
+                        break; // parity :1566-1567: error → end
+                    }
+                    hdrlen = 8 + ((data[off + 1] as usize) << 3);
+                }
+                IPPROTO_FRAGMENT => {
+                    // parity :1569-1574: fixed 8 bytes
+                    hdrlen = 8;
+                    if len < hdrlen {
+                        break;
+                    }
+                    let oflg = be16(data, off + 2);
+                    fr_off = oflg & IP6F_OFF_MASK;
+                    fr = (oflg & (IP6F_OFF_MASK | IP6F_MORE_FRAG)) != 0;
+                }
+                IPPROTO_AH => {
+                    // parity :1576-1579: the length field is 32-bit
+                    // words minus 2
+                    if len < 2 {
+                        break;
+                    }
+                    hdrlen = 8 + ((data[off + 1] as usize) << 2);
+                }
+                // parity :1581-1584: NONE / meaningful payload → end
+                _ => break,
+            }
+            if len < hdrlen {
+                break; // parity :1586: error → end
+            }
+            let entry = lua.create_table()?;
+            entry.raw_set("type", header_type)?;
+            // parity :1594-1596: the first byte of the current header
+            // holds the next header type
+            let next = data[off];
+            entry.raw_set("next", next)?;
+            entry.raw_set("data", lua.create_string(&data[off + 2..off + hdrlen])?)?;
+            t.raw_set(idx, entry)?;
+            idx += 1;
+            len -= hdrlen;
+            header_type = next;
+            off += hdrlen;
+        }
+    }
+    Ok(t)
+}
+
+/// Parity `lua_push_ip6hdr` (lua.c:1618-1637): the IPv6 section
+/// (caller gates `data.len() >= 40`), incl. the `exthdr` chain.
+fn push_ip6hdr_table(lua: &Lua, data: &[u8]) -> LuaResult<Table> {
+    let t = lua.create_table()?;
+    t.raw_set("ip6_flow", be32(data, 0) as i64)?;
+    t.raw_set("ip6_plen", be16(data, 4))?;
+    t.raw_set("ip6_nxt", data[6])?;
+    t.raw_set("ip6_hlim", data[7])?;
+    t.raw_set("ip6_src", lua.create_string(&data[8..24])?)?;
+    t.raw_set("ip6_dst", lua.create_string(&data[24..40])?)?;
+    t.raw_set("exthdr", push_ip6exthdr_table(lua, data)?)?;
+    Ok(t)
+}
+
+/// Parity `lua_pushf_tcphdr_options` (lua.c:1302-1366): the options
+/// walk — trailing END padding stripped, malformed entries stop the
+/// dissection.
+fn push_tcphdr_options_table(lua: &Lua, data: &[u8]) -> LuaResult<Table> {
+    let t = lua.create_table()?;
+    let total = data.len();
+    // parity :1310-1312: the options span, clamped by the length
+    let mut end = ((data[12] >> 4) as usize) * 4; // th_off << 2
+    if end > total {
+        end = total;
+    }
+    // parity :1314-1336: strip ending 0x00 options (padding) — the
+    // end marker moves to the first END after the last non-END byte
+    let mut ee = end;
+    let mut p = 20usize;
+    while p < end {
+        let opt = data[p];
+        if opt == TCP_KIND_END {
+            if ee == end {
+                ee = p; // set the end marker only once
+            }
+        } else {
+            ee = end; // clear it — ENDs inside other options are dissected
+        }
+        if opt == TCP_KIND_NOOP || opt == TCP_KIND_END {
+            p += 1;
+        } else {
+            if p + 1 >= end || data[p + 1] < 2 || p + data[p + 1] as usize > end {
+                break;
+            }
+            p += data[p + 1] as usize;
+        }
+    }
+    end = ee;
+    // parity :1339-1364: the dissection loop
+    let mut idx = 1i64;
+    let mut p = 20usize;
+    while p < end {
+        let opt = data[p];
+        let entry = lua.create_table()?;
+        if opt == TCP_KIND_NOOP || opt == TCP_KIND_END {
+            entry.raw_set("kind", opt)?;
+            p += 1;
+        } else {
+            if p + 1 >= end || data[p + 1] < 2 || p + data[p + 1] as usize > end {
+                break;
+            }
+            let l = data[p + 1] as usize;
+            entry.raw_set("kind", opt)?;
+            entry.raw_set("data", lua.create_string(&data[p + 2..p + l])?)?;
+            p += l;
+        }
+        t.raw_set(idx, entry)?;
+        idx += 1;
+    }
+    Ok(t)
+}
+
+/// Parity `lua_push_tcphdr` (lua.c:1368-1391): the TCP section (the
+/// caller gates `data.len() >= 20`), incl. the options table.
+///
+/// Bitfield note: the reference `struct tcphdr` keeps `th_off`/`th_x2`
+/// as nibble bitfields of byte 12 (BE layout: offset = the high
+/// nibble) — the wire semantics fixed by `th_off<<2` usage.
+fn push_tcphdr_table(lua: &Lua, data: &[u8]) -> LuaResult<Table> {
+    let t = lua.create_table()?;
+    t.raw_set("th_sport", be16(data, 0))?;
+    t.raw_set("th_dport", be16(data, 2))?;
+    t.raw_set("th_seq", be32(data, 4) as i64)?;
+    t.raw_set("th_ack", be32(data, 8) as i64)?;
+    t.raw_set("th_x2", data[12] & 0x0F)?;
+    t.raw_set("th_off", data[12] >> 4)?;
+    t.raw_set("th_flags", data[13])?;
+    t.raw_set("th_win", be16(data, 14))?;
+    t.raw_set("th_sum", be16(data, 16))?;
+    t.raw_set("th_urp", be16(data, 18))?;
+    t.raw_set("options", push_tcphdr_options_table(lua, data)?)?;
+    Ok(t)
+}
+
+/// Parity `lua_push_udphdr` (lua.c:1416-1432): the UDP section (the
+/// caller gates `data.len() >= 8`).
+fn push_udphdr_table(lua: &Lua, data: &[u8]) -> LuaResult<Table> {
+    let t = lua.create_table()?;
+    t.raw_set("uh_sport", be16(data, 0))?;
+    t.raw_set("uh_dport", be16(data, 2))?;
+    t.raw_set("uh_ulen", be16(data, 4))?;
+    t.raw_set("uh_sum", be16(data, 6))?;
+    Ok(t)
+}
+
+/// Parity `lua_push_icmphdr` (lua.c:1457-1472): the ICMP section (the
+/// caller gates `data.len() >= 8`).
+fn push_icmphdr_table(lua: &Lua, data: &[u8]) -> LuaResult<Table> {
+    let t = lua.create_table()?;
+    t.raw_set("icmp_type", data[0])?;
+    t.raw_set("icmp_code", data[1])?;
+    t.raw_set("icmp_cksum", be16(data, 2))?;
+    t.raw_set("icmp_data", be32(data, 4) as i64)?;
+    Ok(t)
+}
+
+/// Parity `lua_push_dissect` (lua.c:1662-1685): the full dis table —
+/// scalars + the header sections. A section the parse did not produce
+/// stays ABSENT (reads as nil — the same observable value the
+/// reference pushes for a NULL section pointer).
 fn push_dis_table(lua: &Lua, dis: &Dissect<'_>) -> LuaResult<Table> {
     let t = lua.create_table()?;
     t.raw_set("l4proto", dis.proto())?;
     t.raw_set("transport_len", dis.transport_len())?;
     t.raw_set("l3_len", dis.l3_len())?;
     t.raw_set("l4_len", dis.l4_len())?;
-    t.raw_set("payload", lua.create_string(dis.payload())?)?;
+    // parity :1673 + lua_push_raw (:1204-1211): the NULL data_payload
+    // (the parse produced nothing — divergence 8 note) pushes nil;
+    // an empty-but-valid payload is "".
+    if dis.family() != Family::None {
+        t.raw_set("payload", lua.create_string(dis.payload())?)?;
+    }
     if dis.is_frag() {
         // parity :1674: frag_off only for fragments
         t.raw_set("frag_off", dis.frag_off())?;
+    }
+    // parity :1675-1676: the L3 sections (family-gated)
+    let pkt = dis.packet();
+    match dis.family() {
+        Family::V4 if dis.l3_len() >= 20 => {
+            t.raw_set("ip", push_iphdr_table(lua, &pkt[..dis.l3_len()])?)?;
+        }
+        Family::V6 if dis.l3_len() >= 40 => {
+            t.raw_set("ip6", push_ip6hdr_table(lua, &pkt[..dis.l3_len()])?)?;
+        }
+        _ => {}
+    }
+    // parity :1677-1679: the L4 sections (non-fragment only — the
+    // reference leaves dis->tcp/udp/icmp NULL for fragments)
+    if !dis.is_frag() && dis.l4_len() > 0 {
+        let l4 = dis.l4();
+        match dis.proto() {
+            IPPROTO_TCP => t.raw_set("tcp", push_tcphdr_table(lua, l4)?)?,
+            IPPROTO_UDP => t.raw_set("udp", push_udphdr_table(lua, l4)?)?,
+            IPPROTO_ICMP | IPPROTO_ICMPV6 => t.raw_set("icmp", push_icmphdr_table(lua, l4)?)?,
+            _ => {}
+        }
     }
     Ok(t)
 }
@@ -492,6 +889,717 @@ fn pushf_payload(lua: &Lua, mask: crate::l7::L7PMask) -> LuaResult<(Table, Optio
         Some(filter)
     };
     Ok((t, filter_str))
+}
+
+// ---------------------------------------------------------------------------
+// 6в: reconstruct builders (parity lua_reconstruct_* family)
+// ---------------------------------------------------------------------------
+
+/// Parity `lua_reconstruct_extract_options` (lua.c:1882-1918): the
+/// optional reconstruct options table (`keepsum`/`badsum`/
+/// `ip6_preserve_next`/`ip6_last_proto`). Absent/nil → defaults.
+struct ReconstructOpts {
+    keepsum: bool,
+    badsum: bool,
+    ip6_preserve_next: bool,
+    ip6_last_proto: u8,
+}
+
+fn extract_reconstruct_opts(v: Option<&Value>) -> LuaResult<ReconstructOpts> {
+    // parity :1884-1890: none/nil → the defaults
+    let table = match v {
+        None | Some(Value::Nil) => {
+            return Ok(ReconstructOpts {
+                keepsum: false,
+                badsum: false,
+                ip6_preserve_next: false,
+                ip6_last_proto: IPPROTO_NONE,
+            });
+        }
+        Some(Value::Table(t)) => t.clone(),
+        Some(other) => {
+            // parity luaL_checktype(LUA_TTABLE)
+            return Err(LuaError::RuntimeError(format!(
+                "table expected, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    Ok(ReconstructOpts {
+        keepsum: extract_flag(&field(&table, "keepsum")),
+        badsum: extract_flag(&field(&table, "badsum")),
+        ip6_preserve_next: extract_flag(&field(&table, "ip6_preserve_next")),
+        // parity :1912-1916: nil → IPPROTO_NONE, else the bare coercion
+        ip6_last_proto: match field(&table, "ip6_last_proto") {
+            Value::Nil => IPPROTO_NONE,
+            other => lua_tointeger_compat(&other) as u8,
+        },
+    })
+}
+
+/// Parity `lua_reconstruct_iphdr` (lua.c:2082-2157): build an IPv4
+/// header from the table into `buf` (capacity = the parity `*len`).
+/// Returns the header length (20 + the padded options).
+fn reconstruct_iphdr(table: &Table, buf: &mut [u8]) -> Option<usize> {
+    if buf.len() < 20 {
+        return None;
+    }
+    // parity :2090: ip_v = IPVERSION (the hl nibble lands last)
+    buf[0] = 0x40;
+    // parity :2092-2105: the bare-coerced fields
+    buf[1] = lua_tointeger_compat(&field(table, "ip_tos")) as u8;
+    buf[2..4]
+        .copy_from_slice(&(lua_tointeger_compat(&field(table, "ip_len")) as u16).to_be_bytes());
+    buf[4..6].copy_from_slice(&(lua_tointeger_compat(&field(table, "ip_id")) as u16).to_be_bytes());
+    buf[6..8]
+        .copy_from_slice(&(lua_tointeger_compat(&field(table, "ip_off")) as u16).to_be_bytes());
+    // parity :2107-2117: the TNUMBER-checked fields
+    buf[8] = field_number(table, "ip_ttl")? as u8;
+    buf[9] = field_number(table, "ip_p")? as u8;
+    // parity :2119-2133: the addresses — strings of exactly 4 bytes
+    let src = field(table, "ip_src");
+    match &src {
+        Value::String(s) if s.as_bytes().len() == 4 => buf[12..16].copy_from_slice(&s.as_bytes()),
+        _ => return None,
+    }
+    let dst = field(table, "ip_dst");
+    match &dst {
+        Value::String(s) if s.as_bytes().len() == 4 => buf[16..20].copy_from_slice(&s.as_bytes()),
+        _ => return None,
+    }
+    // parity :2135-2146: the optional options string (4-byte aligned,
+    // zero-padded)
+    let mut lopt = 0usize;
+    if let Value::String(s) = field(table, "options") {
+        let bytes = s.as_bytes();
+        if !bytes.is_empty() {
+            if bytes.len() > 40 || 20 + ((bytes.len() + 3) & !3) > buf.len() {
+                return None;
+            }
+            buf[20..20 + bytes.len()].copy_from_slice(&bytes);
+            let pad = (4 - (bytes.len() & 3)) & 3;
+            for b in &mut buf[20 + bytes.len()..20 + bytes.len() + pad] {
+                *b = 0;
+            }
+            lopt = (bytes.len() + 3) & !3;
+        }
+    }
+    let len_out = 20 + lopt;
+    // parity :2148-2149: ip_hl = len >> 2
+    buf[0] = 0x40 | (((len_out >> 2) as u8) & 0x0F);
+    // parity :2151: ip4_fix_checksum
+    ip4_fix_checksum(&mut buf[..len_out]).ok()?;
+    Some(len_out)
+}
+
+/// Parity `lua_reconstruct_ip6exthdr` (lua.c:1922-1998): write the
+/// extension-header chain from the `exthdr` array into `buf[40..]`.
+/// Returns the total length (base + chain).
+fn reconstruct_ip6exthdr(
+    table: &Table,
+    buf: &mut [u8],
+    proto: u8,
+    preserve_next: bool,
+) -> Option<usize> {
+    // parity :1928: `last_proto` tracks the byte holding the next
+    // header type — the base header's nxt field first
+    let mut last_proto_off = 6usize;
+    let mut filled = 40usize;
+    let mut left = buf.len() - 40;
+    if let Value::Table(exthdr) = field(table, "exthdr") {
+        let mut idx = 0i64;
+        let mut data_off = 40usize;
+        loop {
+            idx += 1;
+            let entry = match exthdr.raw_get::<Value>(idx) {
+                Ok(Value::Nil) => break,
+                Ok(v) => match v {
+                    Value::Table(t) => t,
+                    _ => return None,
+                },
+                Err(_) => return None,
+            };
+            // parity :1951-1954: type — TNUMBER required
+            let hdr_type = field_number(&entry, "type")? as u8;
+            // parity :1956-1958: next — bare coercion, IPPROTO_NONE default
+            let next = lua_tointeger_compat(&field(&entry, "next")) as u8;
+            // parity :1960-1962: data — string required
+            let data_v = field(&entry, "data");
+            let bb = match &data_v {
+                Value::String(s) => s.as_bytes(),
+                _ => return None,
+            };
+            let data_bytes: &[u8] = &bb;
+            let l = data_bytes.len();
+            // parity :1964: the minimum exthdr size + the fit check
+            if l < 6 || l + 2 > left {
+                return None;
+            }
+            let total = l + 2;
+            // parity :1966-1979: the AH length field counts 32-bit
+            // words minus 2; the others — 64-bit words minus 1
+            if hdr_type == IPPROTO_AH {
+                if l >= 1024 || (total & 3) != 0 {
+                    return None;
+                }
+                buf[data_off + 1] = ((total >> 2) - 2) as u8;
+            } else {
+                if l >= 2048 || (total & 7) != 0 {
+                    return None;
+                }
+                buf[data_off + 1] = ((total >> 3) - 1) as u8;
+            }
+            buf[data_off + 2..data_off + total].copy_from_slice(data_bytes);
+            // parity :1981-1983: the next-header chaining — the first
+            // byte may be overwritten by the following header's type
+            buf[data_off] = next;
+            if !preserve_next {
+                buf[last_proto_off] = hdr_type;
+            }
+            last_proto_off = data_off;
+            left -= total;
+            filled += total;
+            data_off += total;
+        }
+    }
+    // parity :1991-1992: the last header's proto
+    if !preserve_next {
+        buf[last_proto_off] = proto;
+    }
+    Some(filled)
+}
+
+/// Parity `lua_reconstruct_ip6hdr` (lua.c:2000-2060): build an IPv6
+/// header + extension chain from the table. Returns the total length.
+fn reconstruct_ip6hdr(
+    table: &Table,
+    buf: &mut [u8],
+    last_proto: u8,
+    preserve_next: bool,
+) -> Option<usize> {
+    if buf.len() < 40 {
+        return None;
+    }
+    // parity :2008-2010: ip6_flow — number or the 0x60000000 default
+    let flow_v = field(table, "ip6_flow");
+    let flow = lua_tonumber_checked(&flow_v)
+        .map(|i| i as u32)
+        .unwrap_or(0x6000_0000);
+    buf[0..4].copy_from_slice(&flow.to_be_bytes());
+    // parity :2012-2019: nxt/hlim — the bare coercion
+    buf[6] = lua_tointeger_compat(&field(table, "ip6_nxt")) as u8;
+    buf[7] = lua_tointeger_compat(&field(table, "ip6_hlim")) as u8;
+    // parity :2021-2035: the addresses — strings of exactly 16 bytes
+    let src = field(table, "ip6_src");
+    match &src {
+        Value::String(s) if s.as_bytes().len() == 16 => buf[8..24].copy_from_slice(&s.as_bytes()),
+        _ => return None,
+    }
+    let dst = field(table, "ip6_dst");
+    match &dst {
+        Value::String(s) if s.as_bytes().len() == 16 => buf[24..40].copy_from_slice(&s.as_bytes()),
+        _ => return None,
+    }
+    // parity :2037-2049: ip6_plen — nil skips, a number sets, else err
+    let mut have_plen = false;
+    match field(table, "ip6_plen") {
+        Value::Nil => {}
+        v => {
+            let p = lua_tonumber_checked(&v)?; // parity default: goto err
+            buf[4..6].copy_from_slice(&(p as u16).to_be_bytes());
+            have_plen = true;
+        }
+    }
+    // parity :2051-2057: the exthdr chain + the plen fallback
+    let filled = reconstruct_ip6exthdr(table, buf, last_proto, preserve_next)?;
+    if !have_plen {
+        buf[4..6].copy_from_slice(&((filled - 40) as u16).to_be_bytes());
+    }
+    Some(filled)
+}
+
+/// Parity `lua_reconstruct_tcphdr` (lua.c:2252-2310) + the options
+/// walk (`lua_reconstruct_tcphdr_options`, :2174-2250). Returns the
+/// header length (20 + the padded options).
+fn reconstruct_tcphdr(table: &Table, buf: &mut [u8]) -> Option<usize> {
+    if buf.len() < 20 {
+        return None;
+    }
+    // parity :2258-2280: the TNUMBER-checked fields
+    let sport = field_number(table, "th_sport")? as u16;
+    let dport = field_number(table, "th_dport")? as u16;
+    let seq = field_number(table, "th_seq")? as u32;
+    let ack = field_number(table, "th_ack")? as u32;
+    let flags = field_number(table, "th_flags")? as u8;
+    let win = field_number(table, "th_win")? as u16;
+    // parity :2282-2299: the bare-coerced fields (th_x2 truncates to
+    // the nibble — the LE bitfield layout)
+    let x2 = (lua_tointeger_compat(&field(table, "th_x2")) & 0x0F) as u8;
+    let sum = lua_tointeger_compat(&field(table, "th_sum")) as u16;
+    let urp = lua_tointeger_compat(&field(table, "th_urp")) as u16;
+
+    buf[0..2].copy_from_slice(&sport.to_be_bytes());
+    buf[2..4].copy_from_slice(&dport.to_be_bytes());
+    buf[4..8].copy_from_slice(&seq.to_be_bytes());
+    buf[8..12].copy_from_slice(&ack.to_be_bytes());
+    buf[13] = flags;
+    buf[14..16].copy_from_slice(&win.to_be_bytes());
+    buf[16..18].copy_from_slice(&sum.to_be_bytes());
+    buf[18..20].copy_from_slice(&urp.to_be_bytes());
+
+    // parity :2180-2247: the options array + the 4-byte padding
+    let mut filled = 20usize;
+    if let Value::Table(options) = field(table, "options") {
+        let mut left = buf.len() - 20;
+        if left > 40 {
+            left = 40; // parity :2191: the maximum options size
+        }
+        let mut data_off = 20usize;
+        let mut idx = 0i64;
+        loop {
+            idx += 1;
+            let entry = match options.raw_get::<Value>(idx) {
+                Ok(Value::Nil) => break,
+                Ok(v) => match v {
+                    Value::Table(t) => t,
+                    _ => return None,
+                },
+                Err(_) => return None,
+            };
+            // parity :2205: no room left → err
+            if left == 0 {
+                return None;
+            }
+            // parity :2207-2210: kind — TNUMBER required
+            let kind = field_number(&entry, "kind")? as u8;
+            if kind == TCP_KIND_END || kind == TCP_KIND_NOOP {
+                // parity :2215-2218: single-byte kinds
+                buf[data_off] = kind;
+                data_off += 1;
+                left -= 1;
+                filled += 1;
+            } else {
+                // parity :2220-2235: kind + length + data
+                let data_bytes: Vec<u8> = match field(&entry, "data") {
+                    Value::String(s) => s.as_bytes().to_vec(),
+                    _ => Vec::new(), // parity :2222: non-string → l=0
+                };
+                let total = 2 + data_bytes.len();
+                if total > left {
+                    return None;
+                }
+                buf[data_off] = kind;
+                buf[data_off + 1] = total as u8;
+                buf[data_off + 2..data_off + total].copy_from_slice(&data_bytes);
+                data_off += total;
+                left -= total;
+                filled += total;
+            }
+        }
+        // parity :2238-2242: pad to the 4-byte boundary
+        let pad = (4 - (filled & 3)) & 3;
+        if pad > left {
+            return None;
+        }
+        for b in &mut buf[data_off..data_off + pad] {
+            *b = 0;
+        }
+        filled += pad;
+    }
+    // parity :2244-2245: th_off = filled >> 2 (the x2 nibble keeps
+    // the bare-coerced value)
+    buf[12] = (((filled >> 2) << 4) as u8) | x2;
+    Some(filled)
+}
+
+/// Parity `lua_reconstruct_udphdr` (lua.c:2327-2356): the 8-byte UDP
+/// header (no checksum fix — the caller's concern).
+fn reconstruct_udphdr(table: &Table, buf: &mut [u8]) -> Option<()> {
+    let sport = field_number(table, "uh_sport")? as u16;
+    let dport = field_number(table, "uh_dport")? as u16;
+    // parity :2343-2350: the bare-coerced fields
+    let ulen = lua_tointeger_compat(&field(table, "uh_ulen")) as u16;
+    let sum = lua_tointeger_compat(&field(table, "uh_sum")) as u16;
+    buf[0..2].copy_from_slice(&sport.to_be_bytes());
+    buf[2..4].copy_from_slice(&dport.to_be_bytes());
+    buf[4..6].copy_from_slice(&ulen.to_be_bytes());
+    buf[6..8].copy_from_slice(&sum.to_be_bytes());
+    Some(())
+}
+
+/// Parity `lua_reconstruct_icmphdr` (lua.c:2371-2401): the 8-byte
+/// ICMP header.
+fn reconstruct_icmphdr(table: &Table, buf: &mut [u8]) -> Option<()> {
+    let itype = field_number(table, "icmp_type")? as u8;
+    let icode = field_number(table, "icmp_code")? as u8;
+    let idata = field_number(table, "icmp_data")? as u32;
+    // parity :2389-2391: the bare-coerced checksum
+    let icheck = lua_tointeger_compat(&field(table, "icmp_cksum")) as u16;
+    buf[0] = itype;
+    buf[1] = icode;
+    buf[2..4].copy_from_slice(&icheck.to_be_bytes());
+    buf[4..8].copy_from_slice(&idata.to_be_bytes());
+    Some(())
+}
+
+/// Parity `lua_ip6_l4proto_from_dissect` (lua.c:2405-2447): the L4
+/// protocol guess from the dis-table sections (for the v6 chain's
+/// final next-header field).
+fn lua_ip6_l4proto_from_dissect(idx: &Table) -> u8 {
+    if matches!(field(idx, "tcp"), Value::Table(_)) {
+        return IPPROTO_TCP;
+    }
+    if matches!(field(idx, "udp"), Value::Table(_)) {
+        return IPPROTO_UDP;
+    }
+    if matches!(field(idx, "icmp"), Value::Table(_)) {
+        if matches!(field(idx, "ip"), Value::Table(_)) {
+            return IPPROTO_ICMP;
+        }
+        if matches!(field(idx, "ip6"), Value::Table(_)) {
+            return IPPROTO_ICMPV6;
+        }
+    }
+    IPPROTO_NONE
+}
+
+/// Parity `proto_find_ip6_exthdr` (darkmagic.c:504-553): the
+/// extension-chain walk looking for `proto`. Returns the header's
+/// offset within `buf` (parity: the pointer past the base header).
+///
+/// Divergence (dissect module note 1 precedent): the fragment offset
+/// reads as the semantic byte offset (`be16 & IP6F_OFF_MASK`) — the
+/// reference's v6 reconstruct quirk masks before swapping, polluting
+/// the offset with the reserved/MF bits.
+fn find_ip6_exthdr(buf: &[u8], len: usize, proto: u8) -> Option<usize> {
+    if len < 40 {
+        return None;
+    }
+    let plen = be16(buf, 4) as usize;
+    let mut last_proto = buf[6];
+    let mut off = 40usize;
+    let mut len = len - 40;
+    if plen < len {
+        len = plen;
+    }
+    let mut fr = false;
+    let mut fr_off = 0u16;
+    // parity :518: stop after a fragment header when not the first
+    // fragment
+    while len != 0 && !(fr && fr_off != 0) {
+        if last_proto == proto {
+            return Some(off);
+        }
+        let hdrlen;
+        match last_proto {
+            IPPROTO_HOPOPTS | IPPROTO_ROUTING | IPPROTO_DSTOPTS | IPPROTO_MH | IPPROTO_HIP
+            | IPPROTO_SHIM6 => {
+                if len < 2 {
+                    return None;
+                }
+                hdrlen = 8 + ((buf[off + 1] as usize) << 3);
+            }
+            IPPROTO_FRAGMENT => {
+                hdrlen = 8;
+                if len < hdrlen {
+                    return None;
+                }
+                let oflg = be16(buf, off + 2);
+                fr_off = oflg & IP6F_OFF_MASK;
+                fr = (oflg & (IP6F_OFF_MASK | IP6F_MORE_FRAG)) != 0;
+            }
+            IPPROTO_AH => {
+                if len < 2 {
+                    return None;
+                }
+                hdrlen = 8 + ((buf[off + 1] as usize) << 2);
+            }
+            _ => return None, // parity :546-550: meaningful payload
+        }
+        if len < hdrlen {
+            return None;
+        }
+        last_proto = buf[off];
+        len -= hdrlen;
+        off += hdrlen;
+    }
+    None
+}
+
+/// The payload copy (parity :2517-2530 / :2589-2607): the `payload`
+/// key string, bounds-checked, appended at `data_off`. Returns the
+/// payload length (divergence 8: non-strings read as absent).
+fn copy_payload(
+    idx: &Table,
+    buf: &mut [u8],
+    data_off: &mut usize,
+    left: &mut usize,
+) -> Option<usize> {
+    match field(idx, "payload") {
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            if bytes.len() > 0xFFFF {
+                return None; // parity :2520-2524: «payload too large»
+            }
+            if bytes.len() > *left {
+                return None; // parity :2525-2528: «does not fit»
+            }
+            buf[*data_off..*data_off + bytes.len()].copy_from_slice(&bytes);
+            *data_off += bytes.len();
+            *left -= bytes.len();
+            Some(bytes.len())
+        }
+        _ => Some(0), // parity :2529/:2606: no payload → 0
+    }
+}
+
+/// The badsum corruption step (parity `field ^= 1 + (random() % 0xFFFF)`):
+/// C XORs the raw field in HOST order — the LE byte-level
+/// transcription (divergence 7: the values are deliberately invalid).
+fn xor_sum_field(field_bytes: &mut [u8], r: u16) {
+    let v = u16::from_le_bytes([field_bytes[0], field_bytes[1]]) ^ (1 + r);
+    field_bytes.copy_from_slice(&v.to_le_bytes());
+}
+
+/// The badsum PRNG step — parity `random() % 0xFFFF` (divergence 7:
+/// xorshift64* in place of libc `random()`).
+fn badsum_rand(state: &mut u64) -> u16 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u16) % 0xFFFF
+}
+
+/// Parity `lua_reconstruct_dissect` (lua.c:2450-2726): rebuild the
+/// packet from the (possibly script-modified) dis table into `buf`
+/// (capacity bound — «packet size cannot grow», desync.c:1163-1164).
+/// `last_proto == IPPROTO_NONE` → auto-detect from the sections.
+/// Returns the new length, or None on any parity `goto err` path.
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_dissect_into(
+    idx: &Table,
+    buf: &mut [u8],
+    keepsum: bool,
+    badsum: bool,
+    last_proto: u8,
+    ip6_preserve_next: bool,
+    rng: &mut dyn FnMut() -> u16,
+) -> Option<usize> {
+    // parity :2467-2469: frag = the frag_off key is a number
+    let frag = matches!(field(idx, "frag_off"), Value::Integer(_) | Value::Number(_));
+
+    // parity :2471-2489: the ip6_preserve_next forcing
+    let mut ip6_preserve_next = ip6_preserve_next;
+    if !ip6_preserve_next {
+        if frag {
+            // :2475-2476: no other source of next — raw ip payload
+            ip6_preserve_next = true;
+        } else if last_proto == IPPROTO_NONE {
+            let known = matches!(field(idx, "tcp"), Value::Table(_))
+                || matches!(field(idx, "udp"), Value::Table(_))
+                || matches!(field(idx, "icmp"), Value::Table(_));
+            // :2488: force when no known L4 headers exist
+            ip6_preserve_next = !known;
+        }
+    }
+
+    // parity :2491-2513: the L3 reconstruct
+    let l3;
+    let mut is_ip4 = false;
+    let mut is_ip6 = false;
+    if let Value::Table(t) = field(idx, "ip") {
+        l3 = reconstruct_iphdr(&t, buf)?;
+        // parity :2501: ip4_fix_checksum
+        ip4_fix_checksum(&mut buf[..l3]).ok()?;
+        is_ip4 = true;
+    } else if let Value::Table(t) = field(idx, "ip6") {
+        // parity :2508: the v6 chain's last proto — auto-detect
+        let lp = if last_proto == IPPROTO_NONE {
+            lua_ip6_l4proto_from_dissect(idx)
+        } else {
+            last_proto
+        };
+        l3 = reconstruct_ip6hdr(&t, buf, lp, ip6_preserve_next)?;
+        is_ip6 = true;
+    } else {
+        // parity :2507: «bad ip6» — neither table present
+        return None;
+    }
+    let mut data_off = l3; // parity `data` pointer
+    let mut left = buf.len() - l3; // parity *len
+
+    // parity :2515-2543: the fragment path — payload only, the length
+    // fields follow, no L4, no checksum block
+    if frag {
+        let lpayload = copy_payload(idx, buf, &mut data_off, &mut left)?;
+        let l = data_off;
+        if is_ip4 {
+            // parity :2537-2540
+            buf[2..4].copy_from_slice(&(l as u16).to_be_bytes());
+            ip4_fix_checksum(&mut buf[..l]).ok()?;
+        } else if is_ip6 {
+            // parity :2541
+            buf[4..6].copy_from_slice(&((l - 40) as u16).to_be_bytes());
+        }
+        let _ = lpayload;
+        return Some(l);
+    }
+
+    // parity :2544-2587: the L4 reconstruct (tcp → udp → icmp)
+    let mut transport_len = 0usize;
+    let mut has_tcp = false;
+    let mut has_udp = false;
+    let mut has_icmp = false;
+    if let Value::Table(t) = field(idx, "tcp") {
+        // parity :2548-2556: l = left (the options clamp inside)
+        transport_len = reconstruct_tcphdr(&t, &mut buf[l3..])?;
+        has_tcp = true;
+    } else if let Value::Table(t) = field(idx, "udp") {
+        // parity :2559-2570
+        if left < 8 {
+            return None; // «no space for udp header»
+        }
+        reconstruct_udphdr(&t, &mut buf[l3..l3 + 8])?;
+        transport_len = 8;
+        has_udp = true;
+    } else if let Value::Table(t) = field(idx, "icmp") {
+        // parity :2573-2584
+        if left < 8 {
+            return None; // «no space for icmp header»
+        }
+        reconstruct_icmphdr(&t, &mut buf[l3..l3 + 8])?;
+        transport_len = 8;
+        has_icmp = true;
+    }
+    data_off += transport_len;
+    left -= transport_len;
+
+    // parity :2589-2607: the payload
+    let lpayload = copy_payload(idx, buf, &mut data_off, &mut left)?;
+    let l = data_off;
+
+    // parity :2631-2662: the checksum block (keepsum gate)
+    if !keepsum {
+        // the pseudo-header addresses snapshot out of the L3 header
+        // (borrow checker: the checksum functions mutate the
+        // transport slice in place)
+        let mut v4_src = [0u8; 4];
+        let mut v4_dst = [0u8; 4];
+        let mut v6_src = [0u8; 16];
+        let mut v6_dst = [0u8; 16];
+        if is_ip4 {
+            v4_src.copy_from_slice(&buf[12..16]);
+            v4_dst.copy_from_slice(&buf[16..20]);
+        } else if is_ip6 {
+            v6_src.copy_from_slice(&buf[8..24]);
+            v6_dst.copy_from_slice(&buf[24..40]);
+        }
+        if has_tcp {
+            // parity :2633-2637: tcp_fix_checksum(tcp, l-l3, ip, ip6)
+            if is_ip4 {
+                tcp4_fix_checksum(&mut buf[l3..l], &v4_src, &v4_dst).ok()?;
+            } else {
+                tcp6_fix_checksum(&mut buf[l3..l], &v6_src, &v6_dst).ok()?;
+            }
+            if badsum {
+                xor_sum_field(&mut buf[l3 + 16..l3 + 18], rng());
+            }
+        } else if has_udp {
+            // parity :2638-2656: uh_ulen follows the payload length
+            let sz = lpayload + 8;
+            if sz > 0xFFFF {
+                return None; // «invalid payload length»
+            }
+            buf[l3 + 4..l3 + 6].copy_from_slice(&(sz as u16).to_be_bytes());
+            if is_ip4 {
+                udp4_fix_checksum(&mut buf[l3..l], &v4_src, &v4_dst).ok()?;
+            } else {
+                udp6_fix_checksum(&mut buf[l3..l], &v6_src, &v6_dst).ok()?;
+            }
+            if badsum {
+                // parity :2650-2655: the do-while != old_sum — the
+                // native-order store quirk (LE transcription)
+                let old = u16::from_le_bytes([buf[l3 + 6], buf[l3 + 7]]);
+                loop {
+                    let v = 1 + rng();
+                    if v != old {
+                        buf[l3 + 6..l3 + 8].copy_from_slice(&v.to_le_bytes());
+                        break;
+                    }
+                }
+            }
+        } else if has_icmp {
+            // parity :2657-2661: icmp_fix_checksum(icmp, l-l3, ip6)
+            if is_ip6 {
+                let mut ip6_copy = [0u8; 40];
+                ip6_copy.copy_from_slice(&buf[..40]);
+                icmp6_fix_checksum(&mut buf[l3..l], &ip6_copy).ok()?;
+            } else {
+                icmp_fix_checksum(&mut buf[l3..l], l - l3, None).ok()?;
+            }
+            if badsum {
+                xor_sum_field(&mut buf[l3 + 2..l3 + 4], rng());
+            }
+        }
+    }
+
+    // parity :2664-2716: the final L3 fixup
+    if is_ip4 {
+        let ip_off = be16(buf, 6);
+        if ip_off & (IP_OFFMASK | IP_MF) != 0 {
+            // fragmentation shrink (parity :2666-2683)
+            let iplen = be16(buf, 2) as usize;
+            let off = ((ip_off & IP_OFFMASK) as usize) * 8; // parity <<3
+            let frag_start = l3 + off;
+            if iplen < l3 || iplen > l {
+                return None; // «invalid ip_len»
+            }
+            let frag_len = iplen - l3;
+            if frag_start + frag_len > l {
+                return None; // «fragment end is outside»
+            }
+            if off != 0 {
+                buf.copy_within(frag_start..frag_start + frag_len, l3);
+            }
+            // l = iplen (the packet shrinks to the declared length)
+            ip4_fix_checksum(&mut buf[..iplen]).ok()?;
+            return Some(iplen);
+        }
+        buf[2..4].copy_from_slice(&(l as u16).to_be_bytes());
+        ip4_fix_checksum(&mut buf[..l]).ok()?;
+    } else if is_ip6 {
+        // parity :2688-2714: the fragment exthdr shrink
+        let frag_hdr = find_ip6_exthdr(buf, l, IPPROTO_FRAGMENT);
+        let oflg = frag_hdr.and_then(|off| {
+            let o = be16(buf, off + 2);
+            (o & (IP6F_OFF_MASK | IP6F_MORE_FRAG) != 0).then_some(o)
+        });
+        match (frag_hdr, oflg) {
+            (Some(frag_off_abs), Some(oflg)) => {
+                let plen = be16(buf, 4) as usize;
+                let off = (oflg & IP6F_OFF_MASK) as usize;
+                let endfrag = frag_off_abs + 8;
+                let size_unfragmentable = endfrag - 40;
+                if size_unfragmentable > plen {
+                    return None; // «invalid ip6_plen»
+                }
+                let size_fragmentable = plen - size_unfragmentable;
+                if endfrag + off + size_fragmentable > l {
+                    return None; // «fragmentable part is outside»
+                }
+                if off != 0 {
+                    buf.copy_within(endfrag + off..endfrag + off + size_fragmentable, endfrag);
+                }
+                return Some(40 + plen);
+            }
+            _ => {
+                buf[4..6].copy_from_slice(&((l - 40) as u16).to_be_bytes());
+            }
+        }
+    }
+    Some(l)
 }
 
 // ---------------------------------------------------------------------------
@@ -672,6 +1780,378 @@ pub fn register_desync_functions(lua: &Lua, session: Rc<RefCell<DesyncSession>>)
     Ok(())
 }
 
+/// Parity `luaL_checktype(LUA_TTABLE)` for the reconstruct family.
+fn require_table_arg(args: &Variadic<Value>, idx: usize) -> LuaResult<Table> {
+    match args.get(idx) {
+        Some(Value::Table(t)) => Ok(t.clone()),
+        Some(other) => Err(LuaError::RuntimeError(format!(
+            "table expected, got {}",
+            other.type_name()
+        ))),
+        None => Err(LuaError::RuntimeError(
+            "table expected, got nothing".to_string(),
+        )),
+    }
+}
+
+/// Register the 6в packet-conversion family (replacing the 10c
+/// stubs): the dissect section parsers + the full `dissect`, the
+/// reconstruct builders + `reconstruct_dissect`, and the csum family
+/// (lua.c registry section «convert table representation to blob or
+/// vise versa»). Standalone converters — no session, no `valid` gate
+/// (parity: the reference host functions take no ctx).
+pub fn register_packet_functions(lua: &Lua) -> LuaResult<()> {
+    let globals = lua.globals();
+    let reg = |name: &str, f: Function| {
+        globals
+            .set(name, f)
+            .unwrap_or_else(|e| panic!("register lua function {name}: {e}"));
+    };
+    // divergence 7: one in-state xorshift serves the whole registry
+    // (parity the process-global libc `random()`)
+    let rng = Rc::new(Cell::new(0x9E37_79B9_7F4A_7C15));
+
+    // -- dissect_iphdr (parity lua.c:1533-1546) -------------------------
+    reg(
+        "dissect_iphdr",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("dissect_iphdr", args.len(), 1)?;
+            let data = require_string_arg(&args, 0)?;
+            // parity lua_push_iphdr: the len gate → nil
+            if data.len() < 20 {
+                return Ok(Value::Nil);
+            }
+            Ok(Value::Table(push_iphdr_table(lua, &data)?))
+        })?,
+    );
+
+    // -- dissect_ip6hdr (parity lua.c:1648-1661) ------------------------
+    reg(
+        "dissect_ip6hdr",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("dissect_ip6hdr", args.len(), 1)?;
+            let data = require_string_arg(&args, 0)?;
+            if data.len() < 40 {
+                return Ok(Value::Nil);
+            }
+            Ok(Value::Table(push_ip6hdr_table(lua, &data)?))
+        })?,
+    );
+
+    // -- dissect_tcphdr (parity lua.c:1402-1415) ------------------------
+    reg(
+        "dissect_tcphdr",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("dissect_tcphdr", args.len(), 1)?;
+            let data = require_string_arg(&args, 0)?;
+            if data.len() < 20 {
+                return Ok(Value::Nil);
+            }
+            Ok(Value::Table(push_tcphdr_table(lua, &data)?))
+        })?,
+    );
+
+    // -- dissect_udphdr (parity lua.c:1443-1455) ------------------------
+    reg(
+        "dissect_udphdr",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("dissect_udphdr", args.len(), 1)?;
+            let data = require_string_arg(&args, 0)?;
+            if data.len() < 8 {
+                return Ok(Value::Nil);
+            }
+            Ok(Value::Table(push_udphdr_table(lua, &data)?))
+        })?,
+    );
+
+    // -- dissect_icmphdr (parity lua.c:1484-1497) -----------------------
+    reg(
+        "dissect_icmphdr",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("dissect_icmphdr", args.len(), 1)?;
+            let data = require_string_arg(&args, 0)?;
+            if data.len() < 8 {
+                return Ok(Value::Nil);
+            }
+            Ok(Value::Table(push_icmphdr_table(lua, &data)?))
+        })?,
+    );
+
+    // -- dissect (parity lua.c:2745-2762 + proto_dissect_l3l4) ----------
+    reg(
+        "dissect",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc_range("dissect", args.len(), 1, 2)?;
+            let data = require_string_arg(&args, 0)?;
+            // parity :2755: no_payload_check = arg 2 truthy
+            let no_payload_check = args.get(1).map(extract_flag).unwrap_or(false);
+            let dis = Dissect::parse(&data, no_payload_check);
+            // parity lua_push_dissect: the struct pointer is never
+            // NULL (stack struct) → always a table
+            Ok(Value::Table(push_dis_table(lua, &dis)?))
+        })?,
+    );
+
+    // -- reconstruct_iphdr (parity lua.c:2159-2172) ---------------------
+    reg(
+        "reconstruct_iphdr",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("reconstruct_iphdr", args.len(), 1)?;
+            let table = require_table_arg(&args, 0)?;
+            // parity :2165: the 60-byte buffer
+            let mut buf = [0u8; 60];
+            match reconstruct_iphdr(&table, &mut buf) {
+                Some(len) => Ok(Value::String(lua.create_string(&buf[..len])?)),
+                None => Err(LuaError::RuntimeError("invalid data for iphdr".to_string())),
+            }
+        })?,
+    );
+
+    // -- reconstruct_ip6hdr (parity lua.c:2062-2080) --------------------
+    reg(
+        "reconstruct_ip6hdr",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc_range("reconstruct_ip6hdr", args.len(), 1, 2)?;
+            let table = require_table_arg(&args, 0)?;
+            // parity :2073: keepsum/badsum are NULL here
+            let opts = extract_reconstruct_opts(args.get(1))?;
+            // parity :2067: the 512-byte buffer
+            let mut buf = [0u8; 512];
+            match reconstruct_ip6hdr(
+                &table,
+                &mut buf,
+                opts.ip6_last_proto,
+                opts.ip6_preserve_next,
+            ) {
+                Some(len) => Ok(Value::String(lua.create_string(&buf[..len])?)),
+                None => Err(LuaError::RuntimeError(
+                    "invalid data for ip6hdr".to_string(),
+                )),
+            }
+        })?,
+    );
+
+    // -- reconstruct_tcphdr (parity lua.c:2312-2325) --------------------
+    reg(
+        "reconstruct_tcphdr",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("reconstruct_tcphdr", args.len(), 1)?;
+            let table = require_table_arg(&args, 0)?;
+            // parity :2317: the 60-byte buffer
+            let mut buf = [0u8; 60];
+            match reconstruct_tcphdr(&table, &mut buf) {
+                Some(len) => Ok(Value::String(lua.create_string(&buf[..len])?)),
+                None => Err(LuaError::RuntimeError(
+                    "invalid data for tcphdr".to_string(),
+                )),
+            }
+        })?,
+    );
+
+    // -- reconstruct_udphdr (parity lua.c:2358-2369) --------------------
+    reg(
+        "reconstruct_udphdr",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("reconstruct_udphdr", args.len(), 1)?;
+            let table = require_table_arg(&args, 0)?;
+            let mut buf = [0u8; 8];
+            match reconstruct_udphdr(&table, &mut buf) {
+                Some(()) => Ok(Value::String(lua.create_string(buf)?)),
+                None => Err(LuaError::RuntimeError(
+                    "invalid data for udphdr".to_string(),
+                )),
+            }
+        })?,
+    );
+
+    // -- reconstruct_icmphdr (parity lua.c:2403-2414) -------------------
+    reg(
+        "reconstruct_icmphdr",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("reconstruct_icmphdr", args.len(), 1)?;
+            let table = require_table_arg(&args, 0)?;
+            let mut buf = [0u8; 8];
+            match reconstruct_icmphdr(&table, &mut buf) {
+                Some(()) => Ok(Value::String(lua.create_string(buf)?)),
+                None => Err(LuaError::RuntimeError(
+                    "invalid data for icmphdr".to_string(),
+                )),
+            }
+        })?,
+    );
+
+    // -- reconstruct_dissect (parity lua.c:2727-2748) -------------------
+    {
+        let rng = rng.clone();
+        reg(
+            "reconstruct_dissect",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                crate::lua_runtime::check_argc_range("reconstruct_dissect", args.len(), 1, 2)?;
+                let table = require_table_arg(&args, 0)?;
+                let opts = extract_reconstruct_opts(args.get(1))?;
+                // divergence 9: the heap buffer (the reference uses a
+                // 64 KiB stack one — RECONSTRUCT_MAX_SIZE)
+                let mut buf = vec![0u8; 65536];
+                let rng_cell = rng.clone();
+                let mut next_r = move || -> u16 {
+                    let mut st = rng_cell.get();
+                    let v = badsum_rand(&mut st);
+                    rng_cell.set(st);
+                    v
+                };
+                match reconstruct_dissect_into(
+                    &table,
+                    &mut buf,
+                    opts.keepsum,
+                    opts.badsum,
+                    opts.ip6_last_proto,
+                    opts.ip6_preserve_next,
+                    &mut next_r,
+                ) {
+                    Some(len) => Ok(Value::String(lua.create_string(&buf[..len])?)),
+                    None => Err(LuaError::RuntimeError("invalid dissect data".to_string())),
+                }
+            })?,
+        );
+    }
+
+    // -- csum_ip4_fix (parity lua.c:2770-2789) --------------------------
+    reg(
+        "csum_ip4_fix",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("csum_ip4_fix", args.len(), 1)?;
+            let data = require_string_arg(&args, 0)?;
+            // parity :2779-2780
+            if data.len() > 60 || !Dissect::check_ipv4(&data) {
+                return Err(LuaError::RuntimeError("invalid ip header".to_string()));
+            }
+            // parity :2782-2784: the fixed copy
+            let mut fixed = data;
+            ip4_fix_checksum(&mut fixed).map_err(|e| LuaError::RuntimeError(e.to_string()))?;
+            Ok(Value::String(lua.create_string(fixed)?))
+        })?,
+    );
+
+    // -- csum_tcp_fix (parity lua.c:2790-2829) --------------------------
+    reg(
+        "csum_tcp_fix",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("csum_tcp_fix", args.len(), 3)?;
+            let b_ip = require_string_arg(&args, 0)?;
+            let b_tcp = require_string_arg(&args, 1)?;
+            let b_pl = require_string_arg(&args, 2)?;
+            // parity :2802-2807: the ip family gate
+            let is4 = Dissect::check_ipv4(&b_ip);
+            let is6 = Dissect::check_ipv6(&b_ip);
+            if !is4 && !is6 {
+                return Err(LuaError::RuntimeError("invalid ip header".to_string()));
+            }
+            // parity :2809-2812
+            if !Dissect::check_tcp(&b_tcp) {
+                return Err(LuaError::RuntimeError("invalid tcp header".to_string()));
+            }
+            // parity :2814-2816
+            if b_pl.len() > 0xFFFF {
+                return Err(LuaError::RuntimeError("invalid payload length".to_string()));
+            }
+            // parity :2818-2825: tcp+payload buffer, fix, return the
+            // header part only
+            let l_tcp = b_tcp.len();
+            let mut tpl = b_tcp;
+            tpl.extend_from_slice(&b_pl);
+            if is4 {
+                let src: [u8; 4] = b_ip[12..16].try_into().unwrap();
+                let dst: [u8; 4] = b_ip[16..20].try_into().unwrap();
+                tcp4_fix_checksum(&mut tpl, &src, &dst)
+                    .map_err(|e| LuaError::RuntimeError(e.to_string()))?;
+            } else {
+                let src: [u8; 16] = b_ip[8..24].try_into().unwrap();
+                let dst: [u8; 16] = b_ip[24..40].try_into().unwrap();
+                tcp6_fix_checksum(&mut tpl, &src, &dst)
+                    .map_err(|e| LuaError::RuntimeError(e.to_string()))?;
+            }
+            Ok(Value::String(lua.create_string(&tpl[..l_tcp])?))
+        })?,
+    );
+
+    // -- csum_udp_fix (parity lua.c:2830-2869) --------------------------
+    reg(
+        "csum_udp_fix",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("csum_udp_fix", args.len(), 3)?;
+            let b_ip = require_string_arg(&args, 0)?;
+            let b_udp = require_string_arg(&args, 1)?;
+            let b_pl = require_string_arg(&args, 2)?;
+            let is4 = Dissect::check_ipv4(&b_ip);
+            let is6 = Dissect::check_ipv6(&b_ip);
+            if !is4 && !is6 {
+                return Err(LuaError::RuntimeError("invalid ip header".to_string()));
+            }
+            // parity :2855-2858
+            if !Dissect::check_udp(&b_udp) {
+                return Err(LuaError::RuntimeError("invalid udp header".to_string()));
+            }
+            if b_pl.len() > 0xFFFF {
+                return Err(LuaError::RuntimeError("invalid payload length".to_string()));
+            }
+            let l_udp = b_udp.len();
+            let mut tpl = b_udp;
+            tpl.extend_from_slice(&b_pl);
+            if is4 {
+                let src: [u8; 4] = b_ip[12..16].try_into().unwrap();
+                let dst: [u8; 4] = b_ip[16..20].try_into().unwrap();
+                udp4_fix_checksum(&mut tpl, &src, &dst)
+                    .map_err(|e| LuaError::RuntimeError(e.to_string()))?;
+            } else {
+                let src: [u8; 16] = b_ip[8..24].try_into().unwrap();
+                let dst: [u8; 16] = b_ip[24..40].try_into().unwrap();
+                udp6_fix_checksum(&mut tpl, &src, &dst)
+                    .map_err(|e| LuaError::RuntimeError(e.to_string()))?;
+            }
+            Ok(Value::String(lua.create_string(&tpl[..l_udp])?))
+        })?,
+    );
+
+    // -- csum_icmp_fix (parity lua.c:2870-2909) -------------------------
+    reg(
+        "csum_icmp_fix",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc("csum_icmp_fix", args.len(), 3)?;
+            let b_ip = require_string_arg(&args, 0)?;
+            let b_icmp = require_string_arg(&args, 1)?;
+            let b_pl = require_string_arg(&args, 2)?;
+            let is4 = Dissect::check_ipv4(&b_ip);
+            let is6 = Dissect::check_ipv6(&b_ip);
+            if !is4 && !is6 {
+                return Err(LuaError::RuntimeError("invalid ip header".to_string()));
+            }
+            // parity :2895-2898
+            if !Dissect::check_icmp(&b_icmp) {
+                return Err(LuaError::RuntimeError("invalid icmp header".to_string()));
+            }
+            if b_pl.len() > 0xFFFF {
+                return Err(LuaError::RuntimeError("invalid payload length".to_string()));
+            }
+            let l_icmp = b_icmp.len();
+            let mut tpl = b_icmp;
+            tpl.extend_from_slice(&b_pl);
+            // parity :2905: icmp_fix_checksum(icmp, l_tpl, ip6) —
+            // the v4 header is unused (the reference passes NULL)
+            let l_tpl = tpl.len();
+            if is6 {
+                icmp_fix_checksum(&mut tpl, l_tpl, Some(&b_ip))
+                    .map_err(|e| LuaError::RuntimeError(e.to_string()))?;
+            } else {
+                icmp_fix_checksum(&mut tpl, l_tpl, None)
+                    .map_err(|e| LuaError::RuntimeError(e.to_string()))?;
+            }
+            Ok(Value::String(lua.create_string(&tpl[..l_icmp])?))
+        })?,
+    );
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // the backend — parity desync.c argument build + call block
 // ---------------------------------------------------------------------------
@@ -811,10 +2291,10 @@ impl DesyncBackend for LuaDesyncBackend {
         // NULL/0 (:1713) → nil (lua.c:1198-1201)
         d.raw_set("decrypt_data", Value::Nil).expect("decrypt_data");
 
-        // parity :1065-1074: tcp_mss (the dis->tcp gate — Aeris: the
-        // L4 protocol number; the exact section presence lands with
-        // 6в)
-        if args.dis.proto() == IPPROTO_TCP {
+        // parity :1065-1074: tcp_mss — the `dis->tcp` gate: the exact
+        // section presence (6в): non-fragment, TCP protocol, parsed
+        // L4 header (the reference leaves dis->tcp NULL otherwise)
+        if !args.dis.is_frag() && args.dis.proto() == IPPROTO_TCP && args.dis.l4_len() > 0 {
             let mss = match (args.pos, args.rpos) {
                 (Some(p), Some(r)) if p.mss != 0 && r.mss != 0 => {
                     // parity :1070: the minimum of the two ends
@@ -929,18 +2409,38 @@ impl DesyncBackend for LuaDesyncBackend {
     }
 
     fn reconstruct_modifying(&mut self, mod_buf: &mut [u8], preserve_next: bool) -> Option<usize> {
-        // Divergence 4 (interim): lua_reconstruct_dissect lands with
-        // 6в — until then a VERDICT_MODIFY run passes the packet
-        // unmodified (the driver maps None → PASS, desync.c:1179-1184).
-        let _ = (mod_buf, preserve_next);
-        None
+        // parity desync.c:1167-1177: the `dis` sub-table of the
+        // PERSISTENT argument table — the script may have mutated it
+        // during the calls (the reference reads ref_arg → "dis").
+        let d = self.args_table.as_ref()?;
+        let dis = match d.raw_get::<Value>("dis") {
+            Ok(Value::Table(t)) => t,
+            // parity :1169-1174: «dissect data is bad» → the driver
+            // PASSes (the trait doc folds both paths into None).
+            _ => return None,
+        };
+        // parity :1177: keepsum=false, badsum=false, last_proto=NONE
+        // (auto-detect), ip6_preserve_next = the VERDICT_PRESERVE_NEXT
+        // bit. badsum=false → the rng never fires (divergence 7).
+        let mut never = || 0u16;
+        reconstruct_dissect_into(
+            &dis,
+            mod_buf,
+            false,
+            false,
+            IPPROTO_NONE,
+            preserve_next,
+            &mut never,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desync::{DesyncHandles, PlayState, VERDICT_DROP, VERDICT_MODIFY, lua_desync_run};
+    use crate::desync::{
+        DesyncHandles, PlayState, VERDICT_DROP, VERDICT_MODIFY, VERDICT_NOCSUM, lua_desync_run,
+    };
     use crate::l7::{L7PMask, L7Payload, L7Proto, PAYLOAD_DISABLE_DEFAULT};
     use crate::profile::DesyncProfile;
     use crate::ranges::RANGE_ALWAYS;
@@ -966,6 +2466,15 @@ mod tests {
         p[t + 13] = 0x18; // PSH+ACK
         p[t + hdr_len..].copy_from_slice(payload);
         p
+    }
+
+    /// Embeds binary bytes into a Lua script through a global —
+    /// `String::from_utf8_lossy` would corrupt non-UTF8 packets, while
+    /// the reference host functions receive raw bytes.
+    fn set_bin(lua: &Lua, name: &str, bytes: &[u8]) {
+        lua.globals()
+            .set(name, lua.create_string(bytes).unwrap())
+            .unwrap();
     }
 
     fn technique(func: &str, args: &[(&str, Option<&str>)]) -> LuaDesyncCall {
@@ -995,6 +2504,7 @@ mod tests {
         let session = Rc::new(RefCell::new(DesyncSession::new()));
         let lua_states = Rc::new(RefCell::new(LuaStateRegistry::default()));
         register_desync_functions(&lua, session.clone()).expect("register");
+        register_packet_functions(&lua).expect("register packet");
         Fixture {
             lua,
             session,
@@ -2125,20 +3635,63 @@ mod tests {
     }
 
     #[test]
-    fn reconstruct_stub_passes_modify() {
-        // divergence 4 (interim): MODIFY + the stub reconstruct → the
-        // driver PASSes until 6в.
+    fn reconstruct_modify_success_and_failure() {
+        // 6в: the real reconstruct — MODIFY + a fitting buffer →
+        // the packet rebuilds from the dis table (NOCSUM OR-ed);
+        // a too-small buffer → the driver PASSes (desync.c:1179-1184).
+        let script = "function a(ctx, desync) return 1 end";
+        let pkt = tcp_pkt(1000, b"");
+
+        // -- success: 64-byte buffer fits the 60-byte packet (the
+        // fixture carries 20 bytes of zero payload) --
         let fx = fixture();
-        fx.lua
-            .load("function a(ctx, desync) return 1 end")
-            .exec()
-            .unwrap();
+        fx.lua.load(script).exec().unwrap();
         let dp = DesyncProfile {
             n: 1,
             lua_desync: vec![technique("a", &[])],
             ..Default::default()
         };
-        let pkt = tcp_pkt(1000, b"");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ps = mk_ps(&dp, None);
+        let mut buf = [0u8; 64];
+        let mut handles = DesyncHandles {
+            server: false,
+            ifin: None,
+            ifout: None,
+            replay_piece: 0,
+            replay_piece_count: 0,
+            reasm_offset: 0,
+            mod_buf: &mut buf,
+            mod_len: 0,
+        };
+        let mut backend = mk_backend(&fx);
+        let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        // parity :1185-1187: MODIFY | NOCSUM, the length updated
+        assert_eq!(v, VERDICT_MODIFY | VERDICT_NOCSUM);
+        assert_eq!(handles.mod_len, 60);
+        // the rebuilt header: v4 + the TCP fields survive the roundtrip
+        assert_eq!(buf[0] >> 4, 4);
+        assert_eq!((buf[0] & 0x0F) as usize, 5);
+        assert_eq!(u16::from_be_bytes([buf[2], buf[3]]), 60); // ip_len
+        assert_eq!(buf[9], IPPROTO_TCP);
+        assert_eq!(
+            u16::from_be_bytes([buf[20], buf[21]]),
+            1111 // th_sport
+        );
+        assert_eq!(
+            u32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]),
+            1000 // th_seq
+        );
+        // the checksums recomputed (the fixture packet carries zeros)
+        assert_ne!(buf[10..12], [0, 0]);
+        assert_ne!(buf[36..38], [0, 0]);
+        // the IPv4 checksum validates: the full-header partial sum is
+        // all-ones (the complement invariant)
+        assert_eq!(crate::checksum::csum_partial(&buf[..20]), 0xFFFF);
+
+        // -- failure: a 32-byte buffer cannot hold 60 bytes --
+        let fx = fixture();
+        fx.lua.load(script).exec().unwrap();
         let dis = Dissect::parse(&pkt, false);
         let mut ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
@@ -2155,6 +3708,649 @@ mod tests {
         let mut backend = mk_backend(&fx);
         let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
         assert_eq!(v, VERDICT_PASS);
+    }
+
+    #[test]
+    fn reconstruct_modify_uses_script_mutations() {
+        // parity desync.c:1167-1177: the MODIFY branch rebuilds from
+        // the PERSISTENT argument table — the script's mutations of
+        // the dis table are observed.
+        let script = r#"
+            function a(ctx, desync)
+                desync.dis.tcp.th_seq = 777
+                return 1
+            end"#;
+        let fx = fixture();
+        fx.lua.load(script).exec().unwrap();
+        let dp = DesyncProfile {
+            n: 1,
+            lua_desync: vec![technique("a", &[])],
+            ..Default::default()
+        };
+        let pkt = tcp_pkt(1000, b"");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ps = mk_ps(&dp, None);
+        let mut buf = [0u8; 64];
+        let mut handles = DesyncHandles {
+            server: false,
+            ifin: None,
+            ifout: None,
+            replay_piece: 0,
+            replay_piece_count: 0,
+            reasm_offset: 0,
+            mod_buf: &mut buf,
+            mod_len: 0,
+        };
+        let mut backend = mk_backend(&fx);
+        let v = lua_desync_run(&mut backend, &mut ps, &dis, true, &mut handles, b"");
+        assert_eq!(v, VERDICT_MODIFY | VERDICT_NOCSUM);
+        assert_eq!(
+            u32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]),
+            777 // the mutated th_seq landed in the rebuilt packet
+        );
+    }
+
+    // -- 6в: dissect section hosts ------------------------------------
+
+    /// A minimal UDP/IPv4 packet (payload included in uh_ulen).
+    fn udp_pkt(sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+        let total = 20 + 8 + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = 17; // IPPROTO_UDP
+        p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        p[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        p[28..].copy_from_slice(payload);
+        p
+    }
+
+    /// A minimal IPv6 packet: base header + one HOPOPTS exthdr + the
+    /// payload (ICMPv6-shaped bytes).
+    fn v6_pkt_with_exthdr(payload: &[u8]) -> Vec<u8> {
+        // exthdr: 8 bytes — next=58 (ICMPV6), hdrlen units=0, 6 data bytes
+        let mut p = vec![0u8; 40 + 8 + payload.len()];
+        p[0] = 0x60;
+        p[0..4].copy_from_slice(&0x6000_0000u32.to_be_bytes()); // flow
+        p[4..6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes()); // plen
+        p[6] = 0; // nxt = HOPOPTS
+        p[7] = 64; // hlim
+        p[8..24].fill(0x20); // src
+        p[24..40].fill(0x30); // dst
+        p[40] = 58; // exthdr next = ICMPV6
+        p[41] = 0; // hdrlen units
+        p[42..48].copy_from_slice(b"exthdr"); // 6 data bytes
+        p[48..].copy_from_slice(payload);
+        p
+    }
+
+    #[test]
+    fn dissect_section_hosts_and_nil_gates() {
+        let fx = fixture();
+        // dissect_iphdr on a valid header (binary via a global — the
+        // lossy string route would corrupt the bytes)
+        let pkt = tcp_pkt(1000, b"");
+        set_bin(&fx.lua, "iphdr", &pkt[..20]);
+        let ok: bool = fx
+            .lua
+            .load("return dissect_iphdr(iphdr) ~= nil")
+            .eval()
+            .unwrap();
+        assert!(ok);
+        // the len gate: < 20 bytes → nil
+        let nil: Value = fx.lua.load("return dissect_iphdr('short')").eval().unwrap();
+        assert!(nil.is_nil());
+        // dissect_udphdr / dissect_icmphdr fields
+        let up = udp_pkt(53, 5353, b"q");
+        set_bin(&fx.lua, "udphdr", &up[20..28]);
+        let t = fx
+            .lua
+            .load("return dissect_udphdr(udphdr)")
+            .eval::<Table>()
+            .unwrap();
+        assert_eq!(t.raw_get::<u16>("uh_sport").unwrap(), 53);
+        assert_eq!(t.raw_get::<u16>("uh_dport").unwrap(), 5353);
+        assert_eq!(t.raw_get::<u16>("uh_ulen").unwrap(), 9); // 8 + 1
+        // the UDP len gate
+        let nil: Value = fx.lua.load("return dissect_udphdr('x')").eval().unwrap();
+        assert!(nil.is_nil());
+        // dissect_icmphdr
+        let icmp = [8u8, 0, 0, 0, 0, 0, 0, 0]; // echo request
+        set_bin(&fx.lua, "icmphdr", &icmp);
+        let t = fx
+            .lua
+            .load("return dissect_icmphdr(icmphdr)")
+            .eval::<Table>()
+            .unwrap();
+        assert_eq!(t.raw_get::<u8>("icmp_type").unwrap(), 8);
+        assert_eq!(t.raw_get::<u8>("icmp_code").unwrap(), 0);
+    }
+
+    #[test]
+    fn dissect_tcp_options_walk_and_padding_strip() {
+        // a TCP header with MSS + NOP + trailing END padding
+        let mut tcp = vec![0u8; 28];
+        tcp[0..2].copy_from_slice(&1111u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp[12] = 7 << 4; // th_off = 7 → 28 bytes
+        tcp[13] = 0x10; // ACK
+        // options: MSS(2,4,05,B0) NOP(1) END(0) END(0)
+        tcp[20] = 2;
+        tcp[21] = 4;
+        tcp[22..24].copy_from_slice(&[0x05, 0xB0]);
+        tcp[24] = 1; // NOP
+        tcp[25] = 0; // END (padding — stripped)
+        tcp[26] = 0;
+        let fx = fixture();
+        set_bin(&fx.lua, "tcphdr", &tcp);
+        let t = fx
+            .lua
+            .load("return dissect_tcphdr(tcphdr)")
+            .eval::<Table>()
+            .unwrap();
+        assert_eq!(t.raw_get::<u8>("th_off").unwrap(), 7);
+        assert_eq!(t.raw_get::<u8>("th_flags").unwrap(), 0x10);
+        let opts: Table = t.raw_get("options").unwrap();
+        // parity lua_pushf_tcphdr_options: the trailing ENDs stripped,
+        // the NOP inside kept
+        let e1: Table = opts.raw_get(1).unwrap();
+        assert_eq!(e1.raw_get::<u8>("kind").unwrap(), 2);
+        match e1.raw_get::<Value>("data").unwrap() {
+            Value::String(s) => assert_eq!(s.as_bytes(), &[0x05, 0xB0]),
+            other => panic!("mss data: {other:?}"),
+        }
+        let e2: Table = opts.raw_get(2).unwrap();
+        assert_eq!(e2.raw_get::<u8>("kind").unwrap(), 1); // NOP
+        // no third entry (the END padding was stripped)
+        assert!(opts.raw_get::<Value>(3).unwrap().is_nil());
+    }
+
+    #[test]
+    fn dissect_ip6hdr_exthdr_chain() {
+        // payload ≥ 8 bytes — the ICMP section needs a full L4 header
+        let pkt = v6_pkt_with_exthdr(b"icmpv6!!");
+        let fx = fixture();
+        set_bin(&fx.lua, "v6pkt", &pkt);
+        let t = fx
+            .lua
+            .load("return dissect_ip6hdr(v6pkt)")
+            .eval::<Table>()
+            .unwrap();
+        assert_eq!(t.raw_get::<u8>("ip6_nxt").unwrap(), 0); // HOPOPTS
+        assert_eq!(t.raw_get::<u16>("ip6_plen").unwrap(), 16); // 8 + 8
+        let ex: Table = t.raw_get("exthdr").unwrap();
+        let e1: Table = ex.raw_get(1).unwrap();
+        assert_eq!(e1.raw_get::<u8>("type").unwrap(), 0); // HOPOPTS
+        assert_eq!(e1.raw_get::<u8>("next").unwrap(), 58); // ICMPV6
+        let data: Value = e1.raw_get("data").unwrap();
+        match data {
+            Value::String(s) => assert_eq!(s.as_bytes(), b"exthdr"),
+            other => panic!("exthdr data: {other:?}"),
+        }
+        // the full dissect: the v6 walk lands on ICMPV6 + the section set
+        let d = fx
+            .lua
+            .load("return dissect(v6pkt)")
+            .eval::<Table>()
+            .unwrap();
+        assert_eq!(d.raw_get::<u8>("l4proto").unwrap(), 58);
+        assert!(d.raw_get::<Value>("ip6").unwrap().is_table());
+        assert!(d.raw_get::<Value>("icmp").unwrap().is_table());
+        assert!(d.raw_get::<Value>("ip").unwrap().is_nil());
+    }
+
+    #[test]
+    fn dissect_full_table_sections_and_garbage() {
+        let fx = fixture();
+        // a full TCP packet → all sections present
+        let pkt = tcp_pkt(1000, b"hello");
+        set_bin(&fx.lua, "fullpkt", &pkt);
+        let d = fx
+            .lua
+            .load("return dissect(fullpkt)")
+            .eval::<Table>()
+            .unwrap();
+        assert_eq!(d.raw_get::<u8>("l4proto").unwrap(), IPPROTO_TCP);
+        assert_eq!(d.raw_get::<usize>("l3_len").unwrap(), 20);
+        assert_eq!(d.raw_get::<usize>("l4_len").unwrap(), 20);
+        // transport_len = всё после L3: 20 padding фикстуры + payload
+        assert_eq!(d.raw_get::<usize>("transport_len").unwrap(), 45);
+        assert!(d.raw_get::<Value>("ip").unwrap().is_table());
+        assert!(d.raw_get::<Value>("tcp").unwrap().is_table());
+        assert!(d.raw_get::<Value>("udp").unwrap().is_nil());
+        let payload: Value = d.raw_get("payload").unwrap();
+        match payload {
+            Value::String(s) => {
+                assert!(s.as_bytes()[..20].iter().all(|&b| b == 0));
+                assert_eq!(&s.as_bytes()[20..], b"hello");
+            }
+            other => panic!("payload: {other:?}"),
+        }
+        // garbage → the parse produced nothing: payload ABSENT (the
+        // reference pushes nil for the NULL data_payload), scalars 0
+        let d = fx
+            .lua
+            .load("return dissect('garbage data here!!')")
+            .eval::<Table>()
+            .unwrap();
+        assert!(d.raw_get::<Value>("payload").unwrap().is_nil());
+        assert_eq!(d.raw_get::<u8>("l4proto").unwrap(), 0);
+        assert_eq!(d.raw_get::<usize>("l3_len").unwrap(), 0);
+        assert!(d.raw_get::<Value>("ip").unwrap().is_nil());
+        assert!(d.raw_get::<Value>("tcp").unwrap().is_nil());
+    }
+
+    // -- 6в: reconstruct builders --------------------------------------
+
+    #[test]
+    fn reconstruct_iphdr_roundtrip_and_errors() {
+        let fx = fixture();
+        // roundtrip: table → bytes → dissect again
+        let out = fx
+            .lua
+            .load(
+                "local t = { ip_len = 40, ip_id = 7, ip_off = 0, ip_ttl = 64, \
+                 ip_p = 6, ip_src = string.char(10,0,0,1), ip_dst = string.char(10,0,0,2) }\n\
+                 return reconstruct_iphdr(t)",
+            )
+            .eval::<Value>()
+            .unwrap();
+        let s = match out {
+            Value::String(s) => s.as_bytes().to_vec(),
+            other => panic!("reconstruct_iphdr: {other:?}"),
+        };
+        assert_eq!(s.len(), 20);
+        assert_eq!(s[0], 0x45); // v4 + hl 5
+        assert_eq!(u16::from_be_bytes([s[2], s[3]]), 40);
+        assert_eq!(s[8], 64);
+        assert_eq!(s[9], 6);
+        assert_eq!(&s[12..16], &[10, 0, 0, 1]);
+        // the checksum validates
+        assert_eq!(crate::checksum::csum_partial(&s), 0xFFFF);
+        // errors: a non-number ttl / a short src
+        let e = fx
+            .lua
+            .load(
+                "return reconstruct_iphdr({ ip_ttl = 'x', ip_p = 6, \
+                 ip_src = string.char(1,2,3,4), ip_dst = string.char(1,2,3,4) })",
+            )
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid data for iphdr"));
+        let e = fx
+            .lua
+            .load(
+                "return reconstruct_iphdr({ ip_ttl = 64, ip_p = 6, \
+                 ip_src = 'short', ip_dst = string.char(1,2,3,4) })",
+            )
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid data for iphdr"));
+        // bare coercion: a missing ip_tos/ip_len reads as 0
+        let out = fx
+            .lua
+            .load(
+                "return reconstruct_iphdr({ ip_ttl = 64, ip_p = 6, \
+                 ip_src = string.char(1,2,3,4), ip_dst = string.char(1,2,3,4) })",
+            )
+            .eval::<Value>()
+            .unwrap();
+        let s = match out {
+            Value::String(s) => s.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(u16::from_be_bytes([s[2], s[3]]), 0); // ip_len absent → 0
+    }
+
+    #[test]
+    fn reconstruct_tcphdr_options_alignment() {
+        let fx = fixture();
+        // MSS(4) + NOP(1) + END(1) = 6 → pad 2 → filled 28, th_off 7
+        let out = fx
+            .lua
+            .load(
+                "return reconstruct_tcphdr({ th_sport = 80, th_dport = 8080, \
+                 th_seq = 1, th_ack = 2, th_flags = 16, th_win = 65535, \
+                 options = { { kind = 2, data = string.char(5,176) }, \
+                 { kind = 1 }, { kind = 0 } } })",
+            )
+            .eval::<Value>()
+            .unwrap();
+        let s = match out {
+            Value::String(s) => s.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(s.len(), 28);
+        assert_eq!(s[12] >> 4, 7); // th_off = filled >> 2
+        assert_eq!(s[20], 2); // MSS kind
+        assert_eq!(s[21], 4); // MSS len
+        assert_eq!(&s[22..24], &[5, 176]);
+        assert_eq!(s[24], 1); // NOP
+        assert_eq!(s[25], 0); // END
+        assert_eq!(&s[26..28], &[0, 0]); // padding
+        // the dissect walk reads it back (binary via a global)
+        set_bin(&fx.lua, "tcp_out", &s);
+        let t = fx
+            .lua
+            .load("return dissect_tcphdr(tcp_out)")
+            .eval::<Table>()
+            .unwrap();
+        assert_eq!(t.raw_get::<u8>("th_off").unwrap(), 7);
+        let opts: Table = t.raw_get("options").unwrap();
+        let e1: Table = opts.raw_get(1).unwrap();
+        assert_eq!(e1.raw_get::<u8>("kind").unwrap(), 2);
+        // errors: a non-number sport
+        let e = fx
+            .lua
+            .load("return reconstruct_tcphdr({ th_sport = 'x' })")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid data for tcphdr"));
+    }
+
+    #[test]
+    fn reconstruct_udp_icmp_roundtrips() {
+        let fx = fixture();
+        let out = fx
+            .lua
+            .load(
+                "return reconstruct_udphdr({ uh_sport = 53, uh_dport = 5353, \
+                 uh_ulen = 9, uh_sum = 0 })",
+            )
+            .eval::<Value>()
+            .unwrap();
+        let s = match out {
+            Value::String(s) => s.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(s.len(), 8);
+        assert_eq!(u16::from_be_bytes([s[0], s[1]]), 53);
+        assert_eq!(u16::from_be_bytes([s[2], s[3]]), 5353);
+        assert_eq!(u16::from_be_bytes([s[4], s[5]]), 9);
+        // the dissect roundtrip (binary via a global — see set_bin)
+        set_bin(&fx.lua, "udphdr_out", &s);
+        let t = fx
+            .lua
+            .load("return dissect_udphdr(udphdr_out)")
+            .eval::<Table>()
+            .unwrap();
+        assert_eq!(t.raw_get::<u16>("uh_ulen").unwrap(), 9);
+
+        let out = fx
+            .lua
+            .load(
+                "return reconstruct_icmphdr({ icmp_type = 8, icmp_code = 0, \
+                 icmp_data = 0, icmp_cksum = 0 })",
+            )
+            .eval::<Value>()
+            .unwrap();
+        let s = match out {
+            Value::String(s) => s.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(s.len(), 8);
+        assert_eq!(s[0], 8);
+        // errors
+        let e = fx
+            .lua
+            .load("return reconstruct_udphdr({ uh_sport = 1 })")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid data for udphdr"));
+        let e = fx
+            .lua
+            .load("return reconstruct_icmphdr({ icmp_type = 'x' })")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid data for icmphdr"));
+    }
+
+    #[test]
+    fn reconstruct_ip6hdr_roundtrip() {
+        let fx = fixture();
+        // no exthdr, no plen → the plen fallback = filled - 40 = 0
+        let out = fx
+            .lua
+            .load(
+                "return reconstruct_ip6hdr({ ip6_nxt = 58, ip6_hlim = 64, \
+                 ip6_src = string.rep('\\32', 16), ip6_dst = string.rep('\\48', 16) })",
+            )
+            .eval::<Value>()
+            .unwrap();
+        let s = match out {
+            Value::String(s) => s.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(s.len(), 40);
+        assert_eq!(s[0] & 0xF0, 0x60);
+        // parity quirk (lua.c:1990): the default ip6_last_proto is
+        // IPPROTO_NONE — the post-chain write lands on the base header's
+        // nxt byte when no exthdr chain exists
+        assert_eq!(s[6], 59);
+        assert_eq!(s[7], 64);
+        assert_eq!(u16::from_be_bytes([s[4], s[5]]), 0); // plen fallback
+        // the default flow when the field is absent: 0x60000000
+        assert_eq!(&s[0..4], &0x6000_0000u32.to_be_bytes());
+        // with an exthdr chain + explicit plen + explicit last_proto:
+        // each header's first byte gets the PREVIOUS type; the final
+        // next points at ip6_last_proto
+        let out = fx
+            .lua
+            .load(
+                "return reconstruct_ip6hdr({ ip6_nxt = 0, ip6_hlim = 64, ip6_plen = 8, \
+                 ip6_src = string.rep('\\32', 16), ip6_dst = string.rep('\\48', 16), \
+                 exthdr = { { type = 0, next = 58, data = 'exthdr' } } }, \
+                 { ip6_last_proto = 58 })",
+            )
+            .eval::<Value>()
+            .unwrap();
+        let s = match out {
+            Value::String(s) => s.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(s.len(), 48); // 40 + 8
+        assert_eq!(s[6], 0); // base nxt rewritten to the first header type
+        assert_eq!(s[40], 58); // the final next = ip6_last_proto
+        assert_eq!(&s[42..48], b"exthdr");
+        // errors: a short address / a non-table exthdr entry
+        let e = fx
+            .lua
+            .load(
+                "return reconstruct_ip6hdr({ ip6_nxt = 6, ip6_hlim = 64, \
+                 ip6_src = 'short', ip6_dst = string.rep('\\48', 16) })",
+            )
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid data for ip6hdr"));
+    }
+
+    #[test]
+    fn reconstruct_dissect_host_udp_packet() {
+        // the full host path: dissect → reconstruct_dissect → the bytes
+        // rebuild (the UDP lane exercises uh_ulen + the checksum block)
+        let fx = fixture();
+        let pkt = udp_pkt(53, 5353, b"q");
+        set_bin(&fx.lua, "udppkt", &pkt);
+        let out = fx
+            .lua
+            .load(
+                "local dis = dissect(udppkt)\n\
+                 dis.tcp = nil\n\
+                 return reconstruct_dissect(dis)",
+            )
+            .eval::<Value>()
+            .unwrap();
+        let s = match out {
+            Value::String(s) => s.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(s.len(), 20 + 8 + 1);
+        assert_eq!(s[9], 17); // ip_p survives
+        // uh_ulen = payload + 8 (parity :2640-2646)
+        assert_eq!(u16::from_be_bytes([s[24], s[25]]), 9);
+        // the UDP checksum computed (the fixture carries zeros)
+        assert_ne!(s[26..28], [0, 0]);
+        // errors: a table without ip/ip6
+        let e = fx
+            .lua
+            .load("return reconstruct_dissect({})")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid dissect data"));
+    }
+
+    // -- 6в: csum family ------------------------------------------------
+
+    #[test]
+    fn csum_ip4_fix_host() {
+        let fx = fixture();
+        let pkt = tcp_pkt(1000, b"");
+        set_bin(&fx.lua, "iphdr", &pkt[..20]);
+        let out = fx
+            .lua
+            .load("return csum_ip4_fix(iphdr)")
+            .eval::<Value>()
+            .unwrap();
+        let s = match out {
+            Value::String(s) => s.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(s.len(), 20);
+        assert_eq!(s[..10], pkt[..10]); // the fields survive
+        // the complement invariant: the full-header partial sum is all-ones
+        assert_eq!(crate::checksum::csum_partial(&s), 0xFFFF);
+        // errors: > 60 bytes / a non-v4 header
+        let e = fx
+            .lua
+            .load("return csum_ip4_fix(string.rep('x', 61))")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid ip header"));
+        let e = fx
+            .lua
+            .load("return csum_ip4_fix(string.rep('\\0', 20))")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid ip header"));
+    }
+
+    #[test]
+    fn csum_tcp_udp_icmp_fix_hosts() {
+        let fx = fixture();
+        let pkt = tcp_pkt(1000, b"pay");
+        // binary parts via globals (set_bin — the lossy route corrupts)
+        set_bin(&fx.lua, "ip4", &pkt[..20]);
+        set_bin(&fx.lua, "tcp4", &pkt[20..40]);
+        set_bin(&fx.lua, "pl4", &pkt[40..]);
+        // csum_tcp_fix returns the HEADER only (the payload stays out)
+        let out = fx
+            .lua
+            .load("return csum_tcp_fix(ip4, tcp4, pl4)")
+            .eval::<Value>()
+            .unwrap();
+        let s = match out {
+            Value::String(s) => s.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(s.len(), 20);
+        assert_ne!(s[16..18], [0, 0]); // the checksum computed
+        // the wiring oracle: the same addresses/len the reference passes
+        let expect = {
+            let mut seg = pkt[20..].to_vec();
+            seg[16] = 0;
+            seg[17] = 0;
+            let sum = crate::checksum::csum_partial(&seg);
+            let src: [u8; 4] = pkt[12..16].try_into().unwrap();
+            let dst: [u8; 4] = pkt[16..20].try_into().unwrap();
+            crate::checksum::csum_tcpudp_magic(&src, &dst, seg.len() as u32, 6, sum)
+        };
+        assert_eq!(u16::from_be_bytes([s[16], s[17]]), expect);
+        // csum_udp_fix
+        let up = udp_pkt(53, 5353, b"q");
+        set_bin(&fx.lua, "ip4u", &up[..20]);
+        set_bin(&fx.lua, "udp4h", &up[20..28]);
+        set_bin(&fx.lua, "pl4u", &up[28..]);
+        let out = fx
+            .lua
+            .load("return csum_udp_fix(ip4u, udp4h, pl4u)")
+            .eval::<Value>()
+            .unwrap();
+        let s = match out {
+            Value::String(s) => s.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(s.len(), 8);
+        assert_ne!(s[6..8], [0, 0]);
+        // csum_icmp_fix (v4 lane — the pseudo-header unused)
+        let icmp = [8u8, 0, 0, 0, 0, 0, 0, 0];
+        set_bin(&fx.lua, "icmp4h", &icmp);
+        let out = fx
+            .lua
+            .load("return csum_icmp_fix(ip4u, icmp4h, '')")
+            .eval::<Value>()
+            .unwrap();
+        let s = match out {
+            Value::String(s) => s.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(s.len(), 8);
+        // the v4 ICMP checksum validates (the complement invariant)
+        assert_eq!(crate::checksum::csum_partial(&s), 0xFFFF);
+        // errors: a bad ip / a bad transport header / a huge payload
+        let e = fx
+            .lua
+            .load("return csum_tcp_fix('x', string.rep('\\0', 20), '')")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid ip header"));
+        let e = fx
+            .lua
+            .load("return csum_tcp_fix(ip4, 'short', '')")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid tcp header"));
+        let e = fx
+            .lua
+            .load("return csum_udp_fix(ip4, string.rep('\\0', 8), string.rep('x', 65536))")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid payload length"));
+    }
+
+    #[test]
+    fn tointeger_compat_coercion() {
+        // parity lua_tointeger: nil/tables → 0, booleans → 0/1,
+        // strings → the numeric prefix
+        assert_eq!(lua_tointeger_compat(&Value::Nil), 0);
+        assert_eq!(lua_tointeger_compat(&Value::Boolean(true)), 1);
+        assert_eq!(lua_tointeger_compat(&Value::Boolean(false)), 0);
+        assert_eq!(lua_tointeger_compat(&Value::Integer(-5)), -5);
+        assert_eq!(lua_tointeger_compat(&Value::Number(3.7)), 3); // truncation
+        let fx = fixture();
+        for (src, expect) in [
+            ("'42'", 42),
+            ("'  -7abc'", -7),
+            ("'3.9'", 3),
+            ("'nope'", 0),
+            ("'1e3'", 1000),
+        ] {
+            let v = fx
+                .lua
+                .load(format!("return {src}"))
+                .eval::<Value>()
+                .unwrap();
+            assert_eq!(lua_tointeger_compat(&v), expect, "src={src}");
+        }
+        // the extract_flag semantics (keepsum/badsum gates): only
+        // nil/false are false — 0 and "" are TRUE (parity :1894-1910)
+        assert!(!extract_flag(&Value::Nil));
+        assert!(!extract_flag(&Value::Boolean(false)));
+        assert!(extract_flag(&Value::Boolean(true)));
+        assert!(extract_flag(&Value::Integer(0)));
     }
 
     #[test]

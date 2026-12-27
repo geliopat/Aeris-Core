@@ -1043,23 +1043,11 @@ const STUB_FUNCTIONS: &[&str] = &[
     // `lua_cutoff`/`execution_plan`/`execution_plan_cancel`/`raw_packet`)
     // LEFT this list — the real implementations landed in
     // `desync_lua::register_desync_functions`.
-    // dissect / reconstruct / checksums
-    "reconstruct_tcphdr",
-    "reconstruct_udphdr",
-    "reconstruct_icmphdr",
-    "reconstruct_ip6hdr",
-    "reconstruct_iphdr",
-    "reconstruct_dissect",
-    "dissect_tcphdr",
-    "dissect_udphdr",
-    "dissect_icmphdr",
-    "dissect_ip6hdr",
-    "dissect_iphdr",
-    "dissect",
-    "csum_ip4_fix",
-    "csum_tcp_fix",
-    "csum_udp_fix",
-    "csum_icmp_fix",
+    // NOTE (10e-единца 6в): the packet-conversion family (the
+    // `dissect_*` parsers + `dissect`, the `reconstruct_*` builders +
+    // `reconstruct_dissect`, the `csum_*` family — 16 names) LEFT
+    // this list — the real implementations landed in
+    // `desync_lua::register_packet_functions`.
     // send / conntrack / info
     "rawsend",
     "rawsend_dissect",
@@ -1282,6 +1270,8 @@ impl LuaRuntime {
         // contract as register_functions).
         desync_lua::register_desync_functions(&self.lua, self.desync_session.clone())
             .expect("desync host functions");
+        // 10e-единца 6в: the packet-conversion family (dissect/reconstruct/csum)
+        desync_lua::register_packet_functions(&self.lua).expect("packet functions");
         // parity lua_init_static_modules: NEVER (no interpreter mode,
         // divergence 17). Metatables: mlua userdata __gc is automatic.
 

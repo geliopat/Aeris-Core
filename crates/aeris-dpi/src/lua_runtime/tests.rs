@@ -2168,17 +2168,33 @@ fn stub_registry_surface() {
         );
     }
     // the registry count is pinned (journal «10c — ПЛАН» п.8;
-    // 10e-единца 6б: the five packet-control names left the list —
-    // the real desync_lua implementations took over)
-    assert_eq!(STUB_FUNCTIONS.len(), 35);
-    // the 6б family is registered as REAL functions: calling them
-    // outside a run raises the ctx gate, NOT the stub error
+    // 10e-единца 6б: the five packet-control names left the list;
+    // 10e-единца 6в: the sixteen packet-conversion names left it too)
+    assert_eq!(STUB_FUNCTIONS.len(), 19);
+    // the 6б/6в families are registered as REAL functions: calling
+    // them outside a run raises their own errors, NOT the stub error
     for name in [
         "instance_cutoff",
         "lua_cutoff",
         "execution_plan",
         "execution_plan_cancel",
         "raw_packet",
+        "dissect",
+        "dissect_iphdr",
+        "dissect_ip6hdr",
+        "dissect_tcphdr",
+        "dissect_udphdr",
+        "dissect_icmphdr",
+        "reconstruct_iphdr",
+        "reconstruct_ip6hdr",
+        "reconstruct_tcphdr",
+        "reconstruct_udphdr",
+        "reconstruct_icmphdr",
+        "reconstruct_dissect",
+        "csum_ip4_fix",
+        "csum_tcp_fix",
+        "csum_udp_fix",
+        "csum_icmp_fix",
     ] {
         assert!(
             matches!(global(&rt, name), Value::Function(_)),
