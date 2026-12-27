@@ -198,6 +198,16 @@
 //!   score/subscore mapping (voice excluded from escalation — D8
 //!   parity), the fast-mode perfect stop and the Proposal output
 //!   (D4 — applying stays explicit);
+//! - [`escalation`]: the escalation model (10f-2b, decision D8) —
+//!   the watchdog tick cadence (clamp 5..=120 min, default 15),
+//!   the consecutive-degradation streak (threshold 2, reset on
+//!   strategy change/re-arm, skips neither grow nor reset), the
+//!   light-check verdict (voice excluded — D8; QUIC never counts —
+//!   D7; «checking» proves nothing), the mutually-exclusive
+//!   probe-cycle lock, the watchdog winner + strict-win escalation
+//!   decision with the fresh-current baseline (a recovered present
+//!   cannot lose to an equal candidate) and the pre-apply
+//!   revalidation gate (D4 — applying stays explicit).
 //!
 //! ## Deliberate divergences (documented, D-36 discipline)
 //!
@@ -362,6 +372,7 @@ pub mod desync;
 pub mod desync_lua;
 pub mod dissect;
 pub mod error;
+pub mod escalation;
 pub mod filters;
 pub mod hostlist;
 pub mod ipcache;
