@@ -55,7 +55,7 @@ use crate::protocol::{
     ProtocolProbe, http_extract_host, http_reply_looks_like_dpi_redirect, is_bt_handshake, is_http,
     is_http_reply, is_mtproto, is_tls_client_hello_partial, is_tls_record_full,
     is_tls_server_hello_partial, is_xmpp_features, is_xmpp_proceed_tls, is_xmpp_starttls,
-    is_xmpp_stream, protocol_probe, tls_hello_extract_host, tls_record_len,
+    is_xmpp_stream, protocol_probe, strip_host_to_ip, tls_hello_extract_host, tls_record_len,
 };
 use crate::ranges::{PacketRange, PosMode};
 use crate::reasm::Reassemble;
@@ -686,6 +686,16 @@ pub struct PlayState<'a> {
     /// successful prolog — every failure path returns `None`, parity
     /// :1326/:1375 «should never happen»).
     pub dp: &'a DesyncProfile,
+    /// Index of [`PlayState::dp`] into the caller-owned profile list.
+    /// Divergence (structural): the reference profile OWNS the
+    /// resolved list collections (`dp->hl_collection`), so
+    /// `HostlistCheck` never needs an index; Aeris lists run parallel
+    /// to `entries` (4c decision 2), so the index travels with the
+    /// play state — `dp_rediscovery` (4d) reads it for the hostlist
+    /// check EVEN WITHOUT a track. Set by the prolog at every
+    /// resolution site (the :826/:843-845/:852/:891-894 parity
+    /// write-backs). ALWAYS present after a successful prolog.
+    pub dp_index: Option<usize>,
     /// Position block for the desync machine (parity `tpos`).
     pub tpos: Option<Positions>,
     /// The tracked connection (parity `ctrack`/`ctrack_replay`;
@@ -781,6 +791,7 @@ pub fn play_prolog<'a>(
     let b_reverse_fixed: bool;
     let mut track: Option<&mut Track> = None;
     let mut dp: Option<&DesyncProfile> = None;
+    let mut dp_index: Option<usize> = None;
 
     // -- direction resolution (parity :1305-1344) -------------------
     if b_replay {
@@ -824,6 +835,7 @@ pub fn play_prolog<'a>(
         if let Some(tr) = track.as_deref_mut() {
             l7proto = tr.l7proto; // parity :1319
             dp = tr.dp_index.and_then(|i| entries.get(i).map(|e| e.profile)); // :1320
+            dp_index = tr.dp_index;
             if dp.is_none() {
                 // parity :1325-1326: dp_find fallback + write-back
                 // («should never happen» upstream).
@@ -843,6 +855,7 @@ pub fn play_prolog<'a>(
                 let (idx, found) = dp_find_with_index(entries, &m)?;
                 dp = Some(found);
                 tr.dp_index = Some(idx); // parity :1325 write-back
+                dp_index = Some(idx);
             }
         }
     } else {
@@ -850,6 +863,7 @@ pub fn play_prolog<'a>(
         if let Some(tr) = track.as_ref() {
             l7proto = tr.l7proto;
             dp = tr.dp_index.and_then(|i| entries.get(i).map(|e| e.profile));
+            dp_index = tr.dp_index;
         }
         // parity :1352-1375: cache miss — hostname sourcing + search.
         if dp.is_none() {
@@ -890,6 +904,7 @@ pub fn play_prolog<'a>(
             };
             let (idx, found) = dp_find_with_index(entries, &m)?; // parity :1371/:1375
             dp = Some(found);
+            dp_index = Some(idx);
             if let Some(tr) = track.as_deref_mut() {
                 tr.dp_index = Some(idx); // parity :1372-1373
             }
@@ -933,6 +948,9 @@ pub fn play_prolog<'a>(
         l7payload,
         fwmark,
         dp,
+        // инвариант пролога: dp найден ⇒ индекс разрешён (каждый
+        // путь выше, где dp=Some, выставляет dp_index=Some).
+        dp_index,
         tpos,
         track,
     })
@@ -2105,6 +2123,318 @@ where
     }
 }
 
+// ---------------------------------------------------------------------------
+// The TCP tail — parity the `rediscover:`/`pass:`/`pass_reasm_cancel:`
+// labels (desync.c:1708-1726), `dp_rediscovery` (:1397-1527) and
+// `dp_changed` (:1242-1258). 10e-единца 4d. The range primitives
+// (:716-775) and `verdict_aggregate` (:921-934) landed earlier — see
+// the module head (4b preparation), they are not redefined here.
+//
+// The `desync()` Lua driver BODY (:935-1202) lands with the runtime
+// unit (ед.6): its execution layer (the dissect/ctrack argument
+// tables, the instance-cutoff callbacks, the pcall loop and the
+// VERDICT_MODIFY reconstruction) is a typed stub in the host-function
+// registry until the packet path lands (lua_runtime.rs header —
+// «implementation lands with the packet path, slices 10e/10f»;
+// dissect.rs header — reconstruction is ед.6). 4d threads the CALL
+// SITE with a prothesized executor (4c decision 1 pattern).
+// ---------------------------------------------------------------------------
+
+/// Parity `dp_changed` (desync.c:1242-1258): a profile change clears
+/// the Lua cutoff flags AND the check caches — `bCheckDone` and
+/// `hostname_ah_check` (parity :1256 chained assignment; the cached
+/// `bCheckResult`/`bCheckExcluded` are NOT cleared — parity).
+/// `None` track = no-op (parity the `ctrack &&` guard).
+pub fn dp_changed(track: Option<&mut Track>) {
+    if let Some(tr) = track {
+        // parity :1246-1255: the DLOG lines — runtime logging (dropped).
+        tr.b_lua_in_cutoff = false;
+        tr.b_lua_out_cutoff = false;
+        tr.b_check_done = false;
+        tr.hostname_ah_check = false;
+    }
+}
+
+/// Parity `dp_rediscovery` (desync.c:1397-1527), Windows/TCP surface.
+///
+/// Revealed L7 protocol / hostname re-run the profile search; the
+/// auto-hostlist check caches its verdict on the track; a previous
+/// NEGATIVE check vetoes tampering. `false` = the caller skips the
+/// `desync()` stage (parity :1710-1711 → `pass_reasm_cancel`).
+///
+/// Divergences (structural, D-36):
+///
+/// 1. `host` resolves to an OWNED clone — the reference keeps `char *`
+///    pointers into `ps->host` / the track buffer (the owned-String
+///    discipline, prolog note 5: one clone per packet).
+/// 2. The :1442-1446 strdup-OOM and :1447-1448 ipcache-OOM failure
+///    paths DROP (no allocation surface; D-36 alloc-failure discipline).
+/// 3. The lists lookup uses [`PlayState::dp_index`] — the reference
+///    profile owns its collections (see the field docs).
+/// 4. The :1508-1509 UDP fail processing is DEFERRED to the UDP unit
+///    (4c decision 9: `process_udp_fail` lands with the UDP path);
+///    the TCP surface never reaches the gate.
+/// 5. The reload check inside `HostlistCheck_` (`bSkipReloadCheck=
+///    false`) is the CALLER's job — the registry refreshes the lists
+///    before the pipeline runs (ProfileLists docs).
+#[allow(clippy::too_many_arguments)]
+pub fn dp_rediscovery<'a>(
+    ps: &mut PlayState<'a>,
+    dis: &Dissect<'_>,
+    entries: &'a [ProfileEntry<'a>],
+    ipcache: &mut IpCache,
+    cache_hostname: bool,
+    now_boot: u64,
+) -> bool {
+    // parity :1402-1421: resolve (host, bHostIsIp).
+    let mut host: Option<String> = None;
+    let mut b_host_is_ip = false;
+    if !ps.host.is_empty() {
+        // parity :1404: strip_host_to_ip normalises the buffer IN
+        // PLACE (Aeris: the normalised bytes replace ps.host — the
+        // reference's mutation-on-failure semantics live in the
+        // returned value, protocol.rs docs).
+        let (norm, is_ip) = strip_host_to_ip(ps.host.as_bytes());
+        ps.host = String::from_utf8_lossy(&norm).into_owned();
+        b_host_is_ip = is_ip;
+        // parity :1406-1414: hostname CHANGED — force rediscover.
+        // No implicit «hostname_ah_check ⇒ hostname» contract here:
+        // the reference compares the raw buffers.
+        if let Some(tr) = ps.track.as_deref_mut()
+            && let Some(prev) = tr.hostname.as_deref()
+            && (b_host_is_ip != tr.hostname_is_ip || ps.host != prev)
+        {
+            tr.hostname = None;
+            tr.b_check_done = false;
+            tr.hostname_ah_check = false;
+        }
+        host = Some(ps.host.clone());
+    } else if let Some(tr) = ps.track.as_ref() {
+        // parity :1417-1421.
+        host = tr.hostname.clone();
+        b_host_is_ip = tr.hostname_is_ip;
+    }
+
+    // parity :1423-1431: L7 discovery — the track records the fact
+    // (`l7proto_discovered`); a trackless packet discovers statelessly.
+    // The gate reads the TRACK's l7proto (parity :1426 — the probe
+    // write-back at :40-41 keeps it in step with `ps.l7proto`, but the
+    // reference expression is the track's).
+    let b_discovered_l7 = if let Some(tr) = ps.track.as_deref_mut() {
+        let hit = !tr.l7proto_discovered && tr.l7proto != L7Proto::Unknown;
+        if hit {
+            tr.l7proto_discovered = true;
+        }
+        hit
+    } else {
+        ps.l7proto != L7Proto::Unknown
+    };
+
+    // parity :1433: hostname discovery — the change detection above
+    // may have CLEARED the track hostname (then this fires again).
+    let b_discovered_hostname =
+        !ps.host.is_empty() && !ps.track.as_ref().is_some_and(|tr| tr.hostname.is_some());
+
+    // parity :1434-1450: cache the discovered hostname.
+    if b_discovered_hostname && let Some(tr) = ps.track.as_deref_mut() {
+        tr.hostname = Some(ps.host.clone());
+        tr.hostname_is_ip = b_host_is_ip;
+        // parity :1447-1448: a NULL target skips the put (the
+        // reference's both-NULL ipcacheTouch never matches; a valid
+        // family always resolves sdip in the prolog).
+        if let Some(sdip) = ps.sdip {
+            ipcache_put_hostname(
+                ipcache,
+                sdip,
+                &ps.host,
+                b_host_is_ip,
+                cache_hostname,
+                now_boot,
+            );
+        }
+    }
+
+    // parity :1451-1466: re-search the profile when L7 or the
+    // hostname was revealed.
+    if b_discovered_l7 || b_discovered_hostname {
+        let dp_prev = ps.dp;
+        let process_name = ps.track.as_ref().and_then(|tr| tr.process_name.as_deref());
+        let m = DpMatchData {
+            l3proto: dis.proto(),
+            ip: ps.sdip,
+            ipr: None,
+            hostname: host.as_deref(),
+            // parity quirk (prolog note 2): the 11th dp_find argument
+            // (bNoSubdom) receives hostname_is_ip at ALL call sites —
+            // :1455 included.
+            b_no_subdom: b_host_is_ip,
+            l7proto: ps.l7proto,
+            fwmark: ps.fwmark,
+            port: ps.sdport,
+            icmp_type: 0xFF,
+            icmp_code: 0xFF,
+            process_name,
+        };
+        match dp_find_with_index(entries, &m) {
+            None => {
+                // parity :1458-1460: the write-back runs BEFORE the
+                // failure check — a failed search NULLs the track's
+                // profile cache («should never happen» is reachable:
+                // the revealed l7/hostname can narrow the match away).
+                // Divergence (structural): `ps.dp` is a reference in
+                // Aeris (the stale value stays) — unobservable, the
+                // caller passes the packet after `false` without
+                // reading `ps.dp`; the NEXT packet's prolog re-searches
+                // from the NULLed `dp_index` (parity :1325/:1371).
+                if let Some(tr) = ps.track.as_deref_mut() {
+                    tr.dp_index = None;
+                }
+                return false;
+            }
+            Some((idx, found)) => {
+                // parity :1458-1459: write-back.
+                if let Some(tr) = ps.track.as_deref_mut() {
+                    tr.dp_index = Some(idx);
+                }
+                ps.dp = found;
+                ps.dp_index = Some(idx);
+                // parity :1461-1465: pointer inequality → the profile
+                // changed — clear the cutoff/check caches.
+                if !std::ptr::eq(found, dp_prev) {
+                    dp_changed(ps.track.as_deref_mut());
+                }
+            }
+        }
+    }
+
+    // parity :1468-1476: the check cache lives on the track.
+    let mut b_check_done = false;
+    let mut b_check_result = false;
+    let mut b_check_excluded = false;
+    if let Some(tr) = ps.track.as_ref() {
+        b_check_done = tr.b_check_done;
+        b_check_result = tr.b_check_result;
+        b_check_excluded = tr.b_check_excluded;
+    }
+
+    // parity :1478-1506: the auto-hostlist check.
+    if host.is_some() && ps.dp.hostlist_auto.is_some() {
+        if !b_check_done {
+            // parity :1483: HostlistCheck(dp, host, bHostIsIp, &excluded,
+            // false) — the bNoSubdom quirk pattern (bHostIsIp →
+            // no_match_subdomains).
+            let idx = ps
+                .dp_index
+                .expect("dp_rediscovery: the prolog resolves dp_index");
+            let lists = &entries[idx].lists;
+            let res = hostlist_check(
+                lists.hl_include,
+                lists.hl_exclude,
+                host.as_deref().expect("host checked above"),
+                b_host_is_ip,
+            );
+            b_check_result = res.matched;
+            b_check_excluded = res.excluded;
+            b_check_done = true;
+            // parity :1485-1490: write-back.
+            if let Some(tr) = ps.track.as_deref_mut() {
+                tr.b_check_done = true;
+                tr.b_check_result = b_check_result;
+                tr.b_check_excluded = b_check_excluded;
+            }
+        }
+        // parity :1492-1505.
+        if let Some(tr) = ps.track.as_deref_mut() {
+            if b_check_result {
+                if dis.proto() == L3PROTO_TCP {
+                    ctrack_stop_retrans_counter(tr);
+                }
+            } else {
+                tr.hostname_ah_check = !b_check_excluded;
+                if dis.proto() == L3PROTO_TCP && !tr.hostname_ah_check {
+                    ctrack_stop_retrans_counter(tr);
+                }
+            }
+        }
+    }
+
+    // parity :1508-1509: the UDP fail processing — DEFERRED to the
+    // UDP unit (divergence 4).
+
+    // parity :1511-1515: a previous NEGATIVE hostlist check vetoes
+    // tampering («not applying tampering because of previous negative
+    // hostlist check»).
+    if b_check_done && !b_check_result {
+        return false;
+    }
+
+    // parity :1517-1524: debug DLOG — runtime logging (dropped).
+    true
+}
+
+/// Parity the tail labels (desync.c:1708-1726): the `rediscover:`
+/// handoff from the orchestration (4c(iii)), the `desync()` call site
+/// (:1713 — prothesized, ед.6) and the `pass:`/`pass_reasm_cancel:`
+/// verdict flow.
+///
+/// [`TcpContinuation::Drop`] returns the RAW `VERDICT_DROP` — the
+/// `pass:` shield is bypassed (parity :1695, 4c(iii)).
+///
+/// `pass_reasm_cancel` (:1717-1719): a failed rediscovery cancels the
+/// reasm session and passes with the CURRENT verdict (PASS — the
+/// prolog initialises it, :1287; `desync()` never ran). The reference
+/// cancels `ps.ctrack` — NULL in replay mode (the wrapper no-ops);
+/// the collapsed Aeris slot holds the replay track, so the cancel is
+/// gated on `!b_replay` (divergence 3 of [`tcp_packet_play`]).
+///
+/// The `pass:` shield ([`pass_verdict`], :1715-1716): a FORWARD DROP
+/// routes through `ct_new_postnat_fix` — the Windows surface
+/// degenerates to the identity (D-36; 4b-ii-b).
+///
+/// The `desync()` argument surface (desync.c:935-949 + :1713): the
+/// executor closure receives the play state and the rdata selection;
+/// ед.6 captures the remaining handles from the pipeline scope
+/// (fwmark/ifin/ifout, replay_piece/replay_piece_count/reasm_offset,
+/// mod_pkt/len_mod_pkt, `data_decrypt=NULL`/`len_decrypt=0` on the
+/// TCP surface).
+#[allow(clippy::too_many_arguments)]
+pub fn tcp_packet_tail<'a, 'd, S, F>(
+    continuation: TcpContinuation<'a, 'd>,
+    b_replay: bool,
+    dis: &Dissect<'_>,
+    entries: &'a [ProfileEntry<'a>],
+    ipcache: &mut IpCache,
+    cache_hostname: bool,
+    now_boot: u64,
+    sink: &mut S,
+    mut desync_call: F,
+) -> u8
+where
+    S: RawSink + ?Sized,
+    F: FnMut(&PlayState<'_>, &[u8]) -> u8,
+{
+    match continuation {
+        // parity :1695: the RAW DROP — the shield is bypassed.
+        TcpContinuation::Drop => VERDICT_DROP,
+        TcpContinuation::Rediscover { mut ps, rdata } => {
+            // parity :1710-1711: rediscovery; failure → pass_reasm_cancel.
+            if !dp_rediscovery(&mut ps, dis, entries, ipcache, cache_hostname, now_boot) {
+                // parity :1717-1719.
+                if !b_replay && let Some(tr) = ps.track.as_deref_mut() {
+                    reasm_client_cancel(tr, sink);
+                }
+                // parity :1715-1716: the verdict is still the prolog's
+                // PASS — desync() never ran.
+                return pass_verdict(ps.b_reverse_fixed, ps.verdict);
+            }
+            // parity :1713: the desync() call site (prothesized).
+            ps.verdict = desync_call(&ps, rdata.as_bytes());
+            // parity :1715-1716: the pass shield.
+            pass_verdict(ps.b_reverse_fixed, ps.verdict)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2787,7 +3117,8 @@ mod tests {
         assert_eq!(ps.sdip, Some(v4(C_DST)));
         assert_eq!(ps.sdport, 443);
         assert_eq!(ps.l7payload, L7Payload::Empty); // SYN: no payload
-        assert_eq!(ps.l7proto, L7Proto::All); // fresh track default
+        // parity :1349 + conntrack.c:115: свежий трек = L7_UNKNOWN.
+        assert_eq!(ps.l7proto, L7Proto::Unknown);
         assert_eq!(ps.dp.n, 7);
         assert!(ps.tpos.is_some()); // parity :1393 fallback
         assert_eq!(ps.tpos.unwrap().t_last, 100);
@@ -2904,7 +3235,9 @@ mod tests {
         assert!(!ps.b_reverse);
         assert!(!ps.b_reverse_fixed);
         assert_eq!(ps.dp.n, 7); // cache hit (parity :1320-1322)
-        assert_eq!(ps.l7proto, L7Proto::All); // parity :1319
+        // parity :1319 + conntrack.c:115: трек создан feed-ем (свежий
+        // = L7_UNKNOWN), зондов не было → значение трека скопировано.
+        assert_eq!(ps.l7proto, L7Proto::Unknown);
         assert!(ps.host.is_empty());
     }
 
@@ -4089,6 +4422,9 @@ mod tests {
             l7payload,
             fwmark: 0,
             dp,
+            // ручной пролог в обход реального: индекс профиля = 0
+            // (инвариант «dp найден ⇒ индекс разрешён»).
+            dp_index: Some(0),
             tpos: None,
             track,
         }
@@ -4198,8 +4534,9 @@ mod tests {
     #[test]
     fn tcp_play_reverse_probe_detects_server_hello() {
         let dp = DesyncProfile::default();
+        // свежий трек = L7_UNKNOWN (parity conntrack.c:115) — гейт
+        // обратной записи desync.c:40 открыт без ручных подменов.
         let mut track = Track::fresh();
-        track.l7proto = L7Proto::Unknown; // гейт обратной записи
         // reverse: server → client.
         let pkt = v4_tcp_pkt2(443, 1111, C_DST, C_SRC, TH_ACK, &tls_sh_record());
         let dis = Dissect::parse(&pkt, false);
@@ -4965,5 +5302,572 @@ mod tests {
         assert!(!v2.is_drop);
         assert_eq!(pools[0].len(), 1);
         assert_eq!(purge[0], 100);
+    }
+
+    // -----------------------------------------------------------------------
+    // 10e-единца 4d: dp_changed / dp_rediscovery / tcp_packet_tail.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn dp_changed_clears_cutoff_and_check_caches() {
+        let mut tr = Track::fresh();
+        tr.b_lua_in_cutoff = true;
+        tr.b_lua_out_cutoff = true;
+        tr.b_check_done = true;
+        tr.hostname_ah_check = true;
+        // Кэши результата проверки НЕ очищаются (parity :1256 —
+        // цепочное присваивание покрывает только bCheckDone/
+        // hostname_ah_check).
+        tr.b_check_result = true;
+        tr.b_check_excluded = true;
+        dp_changed(Some(&mut tr));
+        assert!(!tr.b_lua_in_cutoff);
+        assert!(!tr.b_lua_out_cutoff);
+        assert!(!tr.b_check_done);
+        assert!(!tr.hostname_ah_check);
+        assert!(tr.b_check_result);
+        assert!(tr.b_check_excluded);
+        // None-трек — no-op (parity-щит `ctrack &&`).
+        dp_changed(None);
+    }
+
+    #[test]
+    fn dp_rediscovery_l7_discovery_reruns_profile_search() {
+        // B (TLS-фильтр) — первый в списке, A (дефолт) — второй. До
+        // обнаружения (l7proto=Unknown) выигрывает только A; после
+        // записи Tls зондом (parity :40-41) повторный поиск
+        // переключается на B → указатели различаются → dp_changed
+        // очищает кэши.
+        let dp_b = DesyncProfile {
+            n: 2,
+            filter_l7: L7Mask(1 << L7Proto::Tls as u8),
+            ..Default::default()
+        };
+        let dp_a = DesyncProfile {
+            n: 1,
+            ..Default::default()
+        };
+        let entries = [
+            ProfileEntry {
+                profile: &dp_b,
+                lists: ProfileLists::default(),
+            },
+            ProfileEntry {
+                profile: &dp_a,
+                lists: ProfileLists::default(),
+            },
+        ];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut track = Track::fresh();
+        track.l7proto = L7Proto::Tls; // запись зонда (parity :40-41)
+        track.b_check_done = true; // dp_changed должен очистить
+        let mut ps = mk_ps(false, &dp_a, Some(&mut track), L7Payload::Unknown);
+        ps.l7proto = L7Proto::Tls; // пролог скопировал из трека
+        ps.dp_index = Some(1); // пролог разрешил A (индекс 1)
+        assert!(dp_rediscovery(
+            &mut ps,
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            100
+        ));
+        assert_eq!(ps.dp.n, 2); // переключено на B
+        assert_eq!(ps.dp_index, Some(0));
+        drop(ps); // заём на track освобождён
+        assert!(track.l7proto_discovered);
+        assert_eq!(track.dp_index, Some(0)); // write-back (parity :1458-1459)
+        assert!(!track.b_check_done); // dp_changed очистил (:1461-1465)
+    }
+
+    #[test]
+    fn dp_rediscovery_failed_research_nulls_track_cache() {
+        // Единственный профиль — Http-фильтр; обнаруженный l7=Tls
+        // сужает совпадение → dp_find проваливается. Parity
+        // :1458-1460: кэш трека обнуляется ДО раннего возврата.
+        let dp = DesyncProfile {
+            n: 3,
+            filter_l7: L7Mask(1 << L7Proto::Http as u8),
+            ..Default::default()
+        };
+        let entries = [ProfileEntry {
+            profile: &dp,
+            lists: ProfileLists::default(),
+        }];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut track = Track::fresh();
+        track.l7proto = L7Proto::Tls;
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        ps.l7proto = L7Proto::Tls;
+        assert!(!dp_rediscovery(
+            &mut ps,
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            100
+        ));
+        drop(ps);
+        assert_eq!(track.dp_index, None); // parity :1459 (NULL write-back)
+        assert!(track.l7proto_discovered);
+    }
+
+    #[test]
+    fn dp_rediscovery_hostname_discovery_and_change() {
+        let dp = DesyncProfile::default();
+        let entries = [ProfileEntry {
+            profile: &dp,
+            lists: ProfileLists::default(),
+        }];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+
+        // A: обнаружение — на треке хоста нет, ps.host задан.
+        let mut track = Track::fresh();
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        ps.sdip = Some(v4(C_DST));
+        ps.host = "example.com".to_owned();
+        assert!(dp_rediscovery(
+            &mut ps,
+            &dis,
+            &entries,
+            &mut ipcache,
+            true,
+            100
+        ));
+        drop(ps);
+        assert_eq!(track.hostname.as_deref(), Some("example.com"));
+        assert!(!track.hostname_is_ip);
+
+        // B: смена — старый хост на треке, новый в ps.host: детект
+        // смены очищает кэши, затем обнаружение кэширует новый.
+        let mut track = Track::fresh();
+        track.hostname = Some("old.example".to_owned());
+        track.b_check_done = true;
+        track.hostname_ah_check = true;
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        ps.sdip = Some(v4(C_DST));
+        ps.host = "new.example".to_owned();
+        assert!(dp_rediscovery(
+            &mut ps,
+            &dis,
+            &entries,
+            &mut ipcache,
+            true,
+            200
+        ));
+        drop(ps);
+        assert_eq!(track.hostname.as_deref(), Some("new.example"));
+        // b_check_done очищен детектом смены; повторной проверки нет
+        // (hostlist_auto у профиля отсутствует).
+        assert!(!track.b_check_done);
+
+        // C: хост-литерал IP → hostname_is_ip (strip_host_to_ip).
+        let mut track = Track::fresh();
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        ps.host = "1.2.3.4".to_owned();
+        assert!(dp_rediscovery(
+            &mut ps,
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            300
+        ));
+        drop(ps);
+        assert_eq!(track.hostname.as_deref(), Some("1.2.3.4"));
+        assert!(track.hostname_is_ip);
+    }
+
+    #[test]
+    fn dp_rediscovery_negative_check_cache_vetoes() {
+        // Негативный кэш (:1511-1515): проверка НЕ выполняется
+        // (bCheckDone=true), veto → false.
+        let dp = DesyncProfile {
+            hostlist_auto: Some(ListSource::File("auto.txt".to_owned())),
+            ..Default::default()
+        };
+        let entries = [ProfileEntry {
+            profile: &dp,
+            lists: ProfileLists::default(),
+        }];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut track = Track::fresh();
+        track.hostname = Some("bad.example".to_owned());
+        track.b_check_done = true;
+        track.b_check_result = false;
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        assert!(!dp_rediscovery(
+            &mut ps,
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            100
+        ));
+    }
+
+    #[test]
+    fn dp_rediscovery_hostlist_positive_stops_retrans() {
+        let dp = DesyncProfile {
+            n: 5,
+            hostlist_auto: Some(ListSource::File("auto.txt".to_owned())),
+            ..Default::default()
+        };
+        let reg = ListRegistry::new();
+        let include = reg.register_inline_hostlist(&["example.com".to_owned()]);
+        let entries = [ProfileEntry {
+            profile: &dp,
+            lists: ProfileLists {
+                hl_include: &[include],
+                ..Default::default()
+            },
+        }];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false); // proto = TCP
+        let mut ipcache = IpCache::new();
+        let mut track = Track::fresh();
+        track.hostname = Some("example.com".to_owned());
+        track.hostname_ah_check = true; // armed → STOP при позитиве
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        assert!(dp_rediscovery(
+            &mut ps,
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            100
+        ));
+        drop(ps);
+        assert!(track.b_check_done);
+        assert!(track.b_check_result);
+        assert!(!track.b_check_excluded);
+        // Позитив (:1494-1497): TCP → ctrack_stop_retrans_counter —
+        // внутренний гейт hostname_ah_check открыт → STOP.
+        assert_eq!(track.req_retrans_counter, RETRANS_COUNTER_STOP);
+    }
+
+    #[test]
+    fn dp_rediscovery_hostlist_negative_sets_ah_check_and_vetoes() {
+        let dp = DesyncProfile {
+            hostlist_auto: Some(ListSource::File("auto.txt".to_owned())),
+            ..Default::default()
+        };
+        let reg = ListRegistry::new();
+        let include = reg.register_inline_hostlist(&["example.com".to_owned()]);
+        let entries = [ProfileEntry {
+            profile: &dp,
+            lists: ProfileLists {
+                hl_include: &[include],
+                ..Default::default()
+            },
+        }];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut track = Track::fresh();
+        track.hostname = Some("other.org".to_owned()); // вне списка
+        track.hostname_ah_check = false;
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        assert!(!dp_rediscovery(
+            &mut ps,
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            100
+        )); // veto
+        drop(ps);
+        assert!(track.b_check_done);
+        assert!(!track.b_check_result);
+        assert!(!track.b_check_excluded);
+        // Негатив (:1501): hostname_ah_check = !excluded = true →
+        // счётчик ретрансмиссий НЕ останавливается.
+        assert!(track.hostname_ah_check);
+        assert_eq!(track.req_retrans_counter, 0);
+    }
+
+    #[test]
+    fn dp_rediscovery_excempt_counts_as_exclude() {
+        use crate::sources::register_auto_hostlist;
+        // AUTO-список с excempt-записью: "!secret.com" → excluded.
+        let path = std::env::temp_dir().join(format!(
+            "aeris-dpi-10e-4d-excempt-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"!secret.com\npublic.com\n").expect("fixture write");
+        let mut reg = ListRegistry::new();
+        let auto = register_auto_hostlist(&mut reg, path.to_str().unwrap()).expect("register");
+        let dp = DesyncProfile {
+            hostlist_auto: Some(ListSource::File("auto.txt".to_owned())),
+            ..Default::default()
+        };
+        let entries = [ProfileEntry {
+            profile: &dp,
+            lists: ProfileLists {
+                hl_include: &[auto],
+                ..Default::default()
+            },
+        }];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut track = Track::fresh();
+        track.hostname = Some("secret.com".to_owned());
+        track.hostname_ah_check = true;
+        let mut ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        assert!(!dp_rediscovery(
+            &mut ps,
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            100
+        )); // veto
+        drop(ps);
+        std::fs::remove_file(&path).ok();
+        assert!(track.b_check_done);
+        assert!(!track.b_check_result);
+        assert!(track.b_check_excluded); // excempt в AUTO = exclude
+        // (:1501-1503): ah_check = !excluded = false; STOP-вызов
+        // проходит, но внутренний гейт hostname_ah_check закрыт →
+        // счётчик не тронут (трекинг уже неактивен).
+        assert!(!track.hostname_ah_check);
+        assert_eq!(track.req_retrans_counter, 0);
+    }
+
+    #[test]
+    fn tcp_packet_tail_drop_is_raw_verdict() {
+        let dp = DesyncProfile::default();
+        let entries = [ProfileEntry {
+            profile: &dp,
+            lists: ProfileLists::default(),
+        }];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut sink = MockSink::default();
+        let v = tcp_packet_tail(
+            TcpContinuation::Drop,
+            false,
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            100,
+            &mut sink,
+            |_ps, _data| panic!("desync() не должен выполняться для Drop"),
+        );
+        // parity :1695: RAW DROP — щит обходится.
+        assert_eq!(v, VERDICT_DROP);
+        assert!(sink.sent.is_empty());
+    }
+
+    #[test]
+    fn tcp_packet_tail_rediscover_runs_desync_and_shields() {
+        let dp = DesyncProfile::default();
+        let entries = [ProfileEntry {
+            profile: &dp,
+            lists: ProfileLists::default(),
+        }];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut sink = MockSink::default();
+        let data = [7u8; 3];
+        let mut track = Track::fresh();
+        // PASS проходит: desync() оставил пакет нетронутым; rdata
+        // доставлен исполнителю.
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let mut seen = 0u8;
+        let v = tcp_packet_tail(
+            TcpContinuation::Rediscover {
+                ps,
+                rdata: Rdata::Packet(&data),
+            },
+            false,
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            100,
+            &mut sink,
+            |_ps, received| {
+                seen = received.first().copied().unwrap_or(0);
+                VERDICT_PASS
+            },
+        );
+        assert_eq!(v, VERDICT_PASS); // pass_verdict(false, PASS) = PASS
+        assert_eq!(seen, 7);
+        // FORWARD DROP → щит маршрутизирует через ct_new_postnat_fix
+        // → Windows-тождество (D-36) → DROP. REVERSE DROP → щит
+        // обходится (!b_reverse_fixed ложно) → DROP; на Windows-
+        // поверхности пути сходятся (тождество щита).
+        let mut track2 = Track::fresh();
+        let ps2 = mk_ps(false, &dp, Some(&mut track2), L7Payload::Unknown);
+        let v2 = tcp_packet_tail(
+            TcpContinuation::Rediscover {
+                ps: ps2,
+                rdata: Rdata::Reasm(vec![]),
+            },
+            false,
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            100,
+            &mut sink,
+            |_ps, _data| VERDICT_DROP,
+        );
+        assert_eq!(v2, VERDICT_DROP);
+        let mut track3 = Track::fresh();
+        let ps3 = mk_ps(true, &dp, Some(&mut track3), L7Payload::Unknown);
+        let v3 = tcp_packet_tail(
+            TcpContinuation::Rediscover {
+                ps: ps3,
+                rdata: Rdata::Reasm(vec![]),
+            },
+            false,
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            100,
+            &mut sink,
+            |_ps, _data| VERDICT_DROP,
+        );
+        assert_eq!(v3, VERDICT_DROP);
+    }
+
+    #[test]
+    fn tcp_packet_tail_failed_rediscovery_cancels_reasm_and_passes() {
+        // Негативный кэш → veto в dp_rediscovery → хвост :1717-1719:
+        // отмена reasm-сессии + сброс отложенной очереди в sink +
+        // вердикт пролога (PASS).
+        let dp = DesyncProfile {
+            hostlist_auto: Some(ListSource::File("auto.txt".to_owned())),
+            ..Default::default()
+        };
+        let entries = [ProfileEntry {
+            profile: &dp,
+            lists: ProfileLists::default(),
+        }];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut sink = MockSink::default();
+        let mut track = Track::fresh();
+        track.hostname = Some("bad.example".to_owned());
+        track.b_check_done = true;
+        track.b_check_result = false;
+        assert!(reasm_client_start(
+            &mut track,
+            L3PROTO_TCP,
+            L7Payload::TlsClientHello,
+            10,
+            TCP_MAX_REASM,
+            b"0123456789"
+        ));
+        track.delayed.push(RawPacket::new(
+            v4(C_DST),
+            0,
+            0,
+            None,
+            None,
+            &[3u8; 2],
+            0,
+            None,
+            false,
+        ));
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let data = [9u8; 2];
+        let v = tcp_packet_tail(
+            TcpContinuation::Rediscover {
+                ps,
+                rdata: Rdata::Packet(&data),
+            },
+            false, // real-режим → отмена выполняется
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            100,
+            &mut sink,
+            |_ps, _data| panic!("desync() не должен выполняться после провала"),
+        );
+        assert_eq!(v, VERDICT_PASS); // вердикт пролога (:1287)
+        assert!(track.reasm_client.is_empty());
+        assert_eq!(track.reasm_client_payload, L7Payload::Unknown);
+        assert!(track.delayed.is_empty());
+        assert_eq!(sink.sent.len(), 1); // отложенный пакет сброшен
+    }
+
+    #[test]
+    fn tcp_packet_tail_replay_failure_skips_reasm_cancel() {
+        // Тот же veto, но b_replay=true: слот хранит replay-трек —
+        // референс отменяет ps.ctrack (NULL в replay), поэтому
+        // сессия ВЫЖИВАЕТ (гейт !b_replay, дивергенция 3).
+        let dp = DesyncProfile {
+            hostlist_auto: Some(ListSource::File("auto.txt".to_owned())),
+            ..Default::default()
+        };
+        let entries = [ProfileEntry {
+            profile: &dp,
+            lists: ProfileLists::default(),
+        }];
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let mut ipcache = IpCache::new();
+        let mut sink = MockSink::default();
+        let mut track = Track::fresh();
+        track.hostname = Some("bad.example".to_owned());
+        track.b_check_done = true;
+        track.b_check_result = false;
+        assert!(reasm_client_start(
+            &mut track,
+            L3PROTO_TCP,
+            L7Payload::TlsClientHello,
+            10,
+            TCP_MAX_REASM,
+            b"0123456789"
+        ));
+        track.delayed.push(RawPacket::new(
+            v4(C_DST),
+            0,
+            0,
+            None,
+            None,
+            &[3u8; 2],
+            0,
+            None,
+            false,
+        ));
+        let ps = mk_ps(false, &dp, Some(&mut track), L7Payload::Unknown);
+        let data = [9u8; 2];
+        let v = tcp_packet_tail(
+            TcpContinuation::Rediscover {
+                ps,
+                rdata: Rdata::Packet(&data),
+            },
+            true, // replay
+            &dis,
+            &entries,
+            &mut ipcache,
+            false,
+            100,
+            &mut sink,
+            |_ps, _data| panic!("desync() не должен выполняться после провала"),
+        );
+        assert_eq!(v, VERDICT_PASS);
+        assert!(!track.reasm_client.is_empty()); // сессия выжила
+        assert_eq!(track.delayed.count(), 1); // без сброса
+        assert!(sink.sent.is_empty());
     }
 }

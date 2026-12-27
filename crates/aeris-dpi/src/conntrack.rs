@@ -260,16 +260,21 @@ pub struct Track {
     /// is the safe equivalent; the engine unit resolves it.
     pub dp_index: Option<usize>,
     /// L7 protocol detected for the connection (parity `l7proto`;
-    /// fresh track = 0 = L7_ALL, the reference memsets). Writers: the
-    /// protocol-probe stages (10e-единца 4c).
+    /// fresh track = L7_UNKNOWN — `ConntrackInitTrack` memsets and
+    /// THEN explicitly sets `L7_UNKNOWN`, conntrack.c:114-115; the
+    /// 4d parity audit corrected an earlier wrong «fresh = L7_ALL»
+    /// reading that ignored the explicit set). Writers: the
+    /// protocol-probe stages (10e-единца 4c) and `dp_rediscovery`
+    /// consumers (4d).
     pub l7proto: L7Proto,
     /// Process name (parity `process_name`; NULL = unknown). Writer:
     /// the applist lookup at packet intake (10e-единца 6 runtime).
     pub process_name: Option<String>,
 
     // -- auto-hostlist group (10e-единца 4c(i); parity `t_ctrack`
-    // conntrack.h:67-68, 76, 79). The hostlist check cache `bCheck*`
-    // and the Lua cutoff flags remain deferred (writers: 4d/ед.6).
+    // conntrack.h:67-68, 76, 79). The `bCheck*` cache lands with
+    // 10e-единца 4d (writer: `dp_rediscovery`, desync.c:1468-1490);
+    // the Lua cutoff flags land with 4d/ед.6 (decision 9).
     /// Request retransmission counter (parity `req_retrans_counter`;
     /// fresh = 0, the reference memsets; the STOP sentinel
     /// [`RETRANS_COUNTER_STOP`] halts the tracking — desync.c:389-393).
@@ -286,6 +291,33 @@ pub struct Track {
     /// `l7proto_discovered`; conntrack.h:76 — set by
     /// `dp_rediscovery`, desync.c:1426-1427 — 4d).
     pub l7proto_discovered: bool,
+    /// Auto-hostlist check ran for the connection's hostname (parity
+    /// `bCheckDone`; conntrack.h:77). Writer: `dp_rediscovery`
+    /// (desync.c:1484-1487 — 10e-единца 4d); cleared by
+    /// [`dp_changed`](crate::desync::dp_changed) on a profile change.
+    pub b_check_done: bool,
+    /// Cached auto-hostlist check result (parity `bCheckResult`;
+    /// conntrack.h:78 — `true` = apply fooling). Writer:
+    /// `dp_rediscovery` (desync.c:1488 — 4d).
+    pub b_check_result: bool,
+    /// Cached auto-hostlist EXEMPT match (parity `bCheckExcluded`;
+    /// conntrack.h:78 — an EXCEMPT match in an AUTO include list).
+    /// Writer: `dp_rediscovery` (desync.c:1489 — 4d).
+    pub b_check_excluded: bool,
+
+    // -- Lua cutoff group (10e-единца 4d; parity `t_ctrack`
+    // conntrack.h:73-74). The fast-path writers (desync.c:1028-1030)
+    // land with the runtime unit (ед.6 — the Lua driver); the clearer
+    // ([`dp_changed`](crate::desync::dp_changed), desync.c:1246-1255)
+    // is 4d. The Lua registry refs (`lua_state`/`lua_instance_cutoff`,
+    // conntrack.h:70-71) remain ед.6 (decision 9).
+    /// All Lua desync functions reached cutoff for the INCOMING
+    /// direction (parity `b_lua_in_cutoff`; desync.c:964-967 fast
+    /// path — a cutoff track skips the Lua machinery entirely).
+    pub b_lua_in_cutoff: bool,
+    /// All Lua desync functions reached cutoff for the OUTGOING
+    /// direction (parity `b_lua_out_cutoff`; desync.c:969-973).
+    pub b_lua_out_cutoff: bool,
 
     // -- reasm/delayed group (10e-единца 4c(i); parity `t_ctrack`
     // conntrack.h:84-86).
@@ -302,8 +334,10 @@ pub struct Track {
 
 impl Default for Track {
     /// Parity `ConntrackInitTrack` (conntrack.c:112-130): memset zero,
-    /// then `l7proto = L7_UNKNOWN` (Aeris: the settled zero default
-    /// — see the [`Track::l7proto`] docs), `reasm_client_payload =
+    /// then `l7proto = L7_UNKNOWN` (conntrack.c:115 — the explicit set
+    /// AFTER the memset carries the parity; the earlier 4b-ii-b
+    /// «fresh = L7_ALL» reading missed it and would dead-code the
+    /// probe write-back gate, desync.c:40), `reasm_client_payload =
     /// L7P_UNKNOWN`, the position scales cleared and the delayed queue
     /// initialised with its limit. The Lua registry refs and the
     /// applist lookup are the runtime unit's (eds 6).
@@ -316,12 +350,17 @@ impl Default for Track {
             hostname: None,
             hostname_is_ip: false,
             dp_index: None,
-            l7proto: L7Proto::default(),
+            l7proto: L7Proto::Unknown,
             process_name: None,
             req_retrans_counter: 0,
             failure_detect_finalized: false,
             hostname_ah_check: false,
             l7proto_discovered: false,
+            b_check_done: false,
+            b_check_result: false,
+            b_check_excluded: false,
+            b_lua_in_cutoff: false,
+            b_lua_out_cutoff: false,
             reasm_client_payload: L7Payload::Unknown,
             reasm_client: Reassemble::default(),
             delayed: RawPacketQueue::new(RAW_PACKET_QUEUE_DELAYED_MAX),

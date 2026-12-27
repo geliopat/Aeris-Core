@@ -1364,7 +1364,7 @@ mod tests {
         );
         assert_eq!(l7payload, L7Payload::HttpReply);
         // паритет :40: ctrack пишется только при l7proto == UNKNOWN;
-        // свежий трек (All=0, паритет memset) НЕ получает запись
+        // свежий трек = L7_UNKNOWN (conntrack.c:115) → ПОЛУЧАЕТ запись
         let mut ct = Track::fresh();
         let mut l7proto2 = L7Proto::Unknown;
         let mut l7payload2 = L7Payload::Unknown;
@@ -1376,7 +1376,22 @@ mod tests {
             &mut l7proto2,
             &mut l7payload2,
         );
-        assert_eq!(ct.l7proto, L7Proto::All); // гейт :40 закрыт
+        assert_eq!(ct.l7proto, L7Proto::Http); // гейт :40 открыт
+        // гейт закрыт: трек с устоявшимся протоколом НЕ перезаписывается
+        let mut ct2 = Track::fresh();
+        ct2.l7proto = L7Proto::Tls;
+        let mut l7proto2b = L7Proto::Unknown;
+        let mut l7payload2b = L7Payload::Unknown;
+        protocol_probe(
+            &[p1],
+            L7PMask(PAYLOAD_DISABLE_DEFAULT),
+            reply,
+            Some(&mut ct2),
+            &mut l7proto2b,
+            &mut l7payload2b,
+        );
+        assert_eq!(l7proto2b, L7Proto::Http); // ps-сторона обнаружила
+        assert_eq!(ct2.l7proto, L7Proto::Tls); // трек не перезаписан
         // пустая коллекция проб — без изменений
         let mut l7proto3 = L7Proto::Unknown;
         let mut l7payload3 = L7Payload::Unknown;
