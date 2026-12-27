@@ -84,8 +84,9 @@ use crate::dissect::{
     TCP_KIND_END, TCP_KIND_NOOP,
 };
 use crate::error::DpiError;
-use crate::l7::L7PAYLOAD_NAMES;
+use crate::l7::{L7PAYLOAD_NAMES, L7Payload};
 use crate::lua::{LuaCallParam, LuaDesyncCall};
+use crate::protocol::{posmarker_list_parse, posmarker_parse, resolve_multi_pos, resolve_pos};
 use crate::ranges::{PacketRange, PosMode};
 
 // ---------------------------------------------------------------------------
@@ -2152,6 +2153,123 @@ pub fn register_packet_functions(lua: &Lua) -> LuaResult<()> {
     Ok(())
 }
 
+/// Parity `l7payload_from_name` (lua.c:3346-3348): the payload-name
+/// reader with the reference error text.
+///
+/// Divergence (safety): the reference passes the raw C string to
+/// strcmp; Aeris lossily decodes (script names are ASCII in practice —
+/// a non-UTF8 name simply fails the lookup either way).
+fn l7_payload_or_err(name: &[u8]) -> LuaResult<L7Payload> {
+    let name = String::from_utf8_lossy(name);
+    L7Payload::from_name(&name)
+        .ok_or_else(|| LuaError::RuntimeError(format!("bad payload type : '{name}'")))
+}
+
+/// Register the 6г(i) position-marker family (replacing the 10c
+/// stubs): the DSL marker resolvers over any supported payload
+/// (lua.c registry «resolve position markers in any supported
+/// payload»). Standalone converters — no session, no `valid` gate
+/// (parity: the reference host functions take no ctx).
+pub fn register_resolve_functions(lua: &Lua) -> LuaResult<()> {
+    let globals = lua.globals();
+    let reg = |name: &str, f: Function| {
+        globals
+            .set(name, f)
+            .unwrap_or_else(|e| panic!("register lua function {name}: {e}"));
+    };
+
+    // -- resolve_pos (parity lua.c:3332-3361) ---------------------------
+    reg(
+        "resolve_pos",
+        lua.create_function(|_lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc_range("resolve_pos", args.len(), 3, 4)?;
+            let data = require_string_arg(&args, 0)?;
+            let l7name = require_string_arg(&args, 1)?;
+            let smarker = require_string_arg(&args, 2)?;
+            // parity :3344: `argc>=4 && lua_toboolean(L,4)`
+            let zero_based = args.get(3).map(extract_flag).unwrap_or(false);
+            let l7 = l7_payload_or_err(&l7name)?;
+            let marker = posmarker_parse(&smarker).ok_or_else(|| {
+                LuaError::RuntimeError(format!(
+                    "bad marker : '{}'",
+                    String::from_utf8_lossy(&smarker)
+                ))
+            })?;
+            match resolve_pos(&data, l7, &marker) {
+                // parity :3358: `pos + !bZeroBased`
+                Some(p) => Ok(Value::Integer(p as i64 + i64::from(!zero_based))),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    );
+
+    // -- resolve_multi_pos (parity lua.c:3362-3391) ---------------------
+    reg(
+        "resolve_multi_pos",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc_range("resolve_multi_pos", args.len(), 3, 4)?;
+            let data = require_string_arg(&args, 0)?;
+            let l7name = require_string_arg(&args, 1)?;
+            let smarkers = require_string_arg(&args, 2)?;
+            let zero_based = args.get(3).map(extract_flag).unwrap_or(false);
+            let l7 = l7_payload_or_err(&l7name)?;
+            // parity :3380-3384: the 128-marker cap + the list error
+            let markers = posmarker_list_parse(&smarkers, 128)
+                .ok_or_else(|| LuaError::RuntimeError("bad marker list".to_string()))?;
+            let pos = resolve_multi_pos(&data, l7, &markers);
+            // parity :3387-3388: the 1-based sorted+unique table
+            let t = lua.create_table()?;
+            for (i, p) in pos.iter().enumerate() {
+                t.raw_set(i + 1, *p as i64 + i64::from(!zero_based))?;
+            }
+            Ok(Value::Table(t))
+        })?,
+    );
+
+    // -- resolve_range (parity lua.c:3392-3439) -------------------------
+    reg(
+        "resolve_range",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            crate::lua_runtime::check_argc_range("resolve_range", args.len(), 3, 5)?;
+            let data = require_string_arg(&args, 0)?;
+            let l7name = require_string_arg(&args, 1)?;
+            let smarkers = require_string_arg(&args, 2)?;
+            // parity :3405-3406: strict / zero_based truthiness
+            let strict = args.get(3).map(extract_flag).unwrap_or(false);
+            let zero_based = args.get(4).map(extract_flag).unwrap_or(false);
+            let l7 = l7_payload_or_err(&l7name)?;
+            // parity :3412-3418: exactly 2 markers
+            let markers = posmarker_list_parse(&smarkers, 2)
+                .ok_or_else(|| LuaError::RuntimeError("bad marker list".to_string()))?;
+            if markers.len() != 2 {
+                return Err(LuaError::RuntimeError(
+                    "resolve_range require 2 markers".to_string(),
+                ));
+            }
+            let pos0 = resolve_pos(&data, l7, &markers[0]);
+            let pos1 = resolve_pos(&data, l7, &markers[1]);
+            // parity :3421: both miss → nil; strict + any miss → nil
+            if pos0.is_none() && pos1.is_none() || strict && (pos0.is_none() || pos1.is_none()) {
+                return Ok(Value::Nil);
+            }
+            // parity :3426-3427: pos[0]=0; pos[1]=len-1 — the size_t
+            // wrap of an empty buffer lands as -1 in ssize_t (the
+            // p0>p1 gate below then yields nil)
+            let p0 = pos0.unwrap_or(0) as isize;
+            let p1 = pos1.unwrap_or(data.len().wrapping_sub(1)) as isize;
+            if p0 > p1 {
+                return Ok(Value::Nil);
+            }
+            let t = lua.create_table()?;
+            t.raw_set(1, p0 as i64 + i64::from(!zero_based))?;
+            t.raw_set(2, p1 as i64 + i64::from(!zero_based))?;
+            Ok(Value::Table(t))
+        })?,
+    );
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // the backend — parity desync.c argument build + call block
 // ---------------------------------------------------------------------------
@@ -2505,6 +2623,7 @@ mod tests {
         let lua_states = Rc::new(RefCell::new(LuaStateRegistry::default()));
         register_desync_functions(&lua, session.clone()).expect("register");
         register_packet_functions(&lua).expect("register packet");
+        register_resolve_functions(&lua).expect("register resolve");
         Fixture {
             lua,
             session,
@@ -4351,6 +4470,189 @@ mod tests {
         assert!(!extract_flag(&Value::Boolean(false)));
         assert!(extract_flag(&Value::Boolean(true)));
         assert!(extract_flag(&Value::Integer(0)));
+    }
+
+    // -- 6г(i): resolve family (position markers) ----------------------
+
+    #[test]
+    fn resolve_pos_host() {
+        let fx = fixture();
+        set_bin(
+            &fx.lua,
+            "httpblob",
+            b"GET / HTTP/1.1\r\nHost: censor.net\r\n\r\n",
+        );
+        // паритет-смещения: значение хоста — 22 (0-based); хост-функция
+        // по умолчанию прибавляет 1 (не zero_based)
+        let v: i64 = fx
+            .lua
+            .load("return resolve_pos(httpblob, 'http_req', 'host')")
+            .eval()
+            .unwrap();
+        assert_eq!(v, 23);
+        // zero_based=true → 0-based
+        let v: i64 = fx
+            .lua
+            .load("return resolve_pos(httpblob, 'http_req', 'host', true)")
+            .eval()
+            .unwrap();
+        assert_eq!(v, 22);
+        // сдвиг маркера
+        let v: i64 = fx
+            .lua
+            .load("return resolve_pos(httpblob, 'http_req', 'host+2')")
+            .eval()
+            .unwrap();
+        assert_eq!(v, 25);
+        // не найден → nil
+        let v: Value = fx
+            .lua
+            .load("return resolve_pos(httpblob, 'http_req', '500')")
+            .eval()
+            .unwrap();
+        assert!(v.is_nil());
+        // generic-payload ветка: только абсолютный маркер
+        let v: i64 = fx
+            .lua
+            .load("return resolve_pos(httpblob, 'all', '5')")
+            .eval()
+            .unwrap();
+        assert_eq!(v, 6);
+        // ошибки: плохой тип payload / плохой маркер / не-строка
+        let e = fx
+            .lua
+            .load("return resolve_pos(httpblob, 'no_such_payload', 'host')")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("bad payload type : 'no_such_payload'")
+        );
+        let e = fx
+            .lua
+            .load("return resolve_pos(httpblob, 'http_req', 'zzz')")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("bad marker : 'zzz'"));
+        let e = fx
+            .lua
+            .load("return resolve_pos(42, 'http_req', 'host')")
+            .eval::<Value>()
+            .unwrap_err();
+        // паритет-текст: mlua печатает целые как «integer»
+        assert!(e.to_string().contains("string expected, got integer"));
+        // argc
+        let e = fx
+            .lua
+            .load("return resolve_pos(httpblob, 'http_req')")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("resolve_pos expect from 3 to 4"));
+    }
+
+    #[test]
+    fn resolve_multi_pos_host() {
+        let fx = fixture();
+        set_bin(
+            &fx.lua,
+            "httpblob",
+            b"GET / HTTP/1.1\r\nHost: censor.net\r\n\r\n",
+        );
+        // 5, 5 (дубль), host (22), -1 (sz-1=35) → сортировка+уникальность,
+        // +1 к каждому (не zero_based)
+        let t: Table = fx
+            .lua
+            .load("return resolve_multi_pos(httpblob, 'http_req', '5,5,host,-1')")
+            .eval()
+            .unwrap();
+        assert_eq!(t.len().unwrap(), 3);
+        assert_eq!(t.raw_get::<i64>(1).unwrap(), 6);
+        assert_eq!(t.raw_get::<i64>(2).unwrap(), 23);
+        assert_eq!(t.raw_get::<i64>(3).unwrap(), 36);
+        // zero_based
+        let t: Table = fx
+            .lua
+            .load("return resolve_multi_pos(httpblob, 'http_req', 'host', true)")
+            .eval()
+            .unwrap();
+        assert_eq!(t.len().unwrap(), 1);
+        assert_eq!(t.raw_get::<i64>(1).unwrap(), 22);
+        // все мимо → пустая таблица
+        let t: Table = fx
+            .lua
+            .load("return resolve_multi_pos(httpblob, 'http_req', '500,600')")
+            .eval()
+            .unwrap();
+        assert_eq!(t.len().unwrap(), 0);
+        // плохой список
+        let e = fx
+            .lua
+            .load("return resolve_multi_pos(httpblob, 'http_req', 'host,zzz')")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("bad marker list"));
+    }
+
+    #[test]
+    fn resolve_range_host() {
+        let fx = fixture();
+        set_bin(
+            &fx.lua,
+            "httpblob",
+            b"GET / HTTP/1.1\r\nHost: censor.net\r\n\r\n",
+        );
+        // оба маркера найдены: host=22 (+1), endhost=32 (+1)
+        let t: Table = fx
+            .lua
+            .load("return resolve_range(httpblob, 'http_req', 'host,endhost')")
+            .eval()
+            .unwrap();
+        assert_eq!(t.raw_get::<i64>(1).unwrap(), 23);
+        assert_eq!(t.raw_get::<i64>(2).unwrap(), 33);
+        // расширение к границам при пропуске одного маркера (не strict)
+        let t: Table = fx
+            .lua
+            .load("return resolve_range(httpblob, 'http_req', 'host,500')")
+            .eval()
+            .unwrap();
+        assert_eq!(t.raw_get::<i64>(1).unwrap(), 23);
+        assert_eq!(t.raw_get::<i64>(2).unwrap(), 36); // len-1+1 = len
+        // strict + пропуск → nil
+        let v: Value = fx
+            .lua
+            .load("return resolve_range(httpblob, 'http_req', 'host,500', true)")
+            .eval()
+            .unwrap();
+        assert!(v.is_nil());
+        // оба мимо → nil
+        let v: Value = fx
+            .lua
+            .load("return resolve_range(httpblob, 'http_req', '500,600')")
+            .eval()
+            .unwrap();
+        assert!(v.is_nil());
+        // перевернутый диапазон → nil
+        let v: Value = fx
+            .lua
+            .load("return resolve_range(httpblob, 'http_req', 'endhost,host')")
+            .eval()
+            .unwrap();
+        assert!(v.is_nil());
+        // не 2 маркера → ошибка
+        let e = fx
+            .lua
+            .load("return resolve_range(httpblob, 'http_req', 'host')")
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(e.to_string().contains("resolve_range require 2 markers"));
+        // zero_based
+        let t: Table = fx
+            .lua
+            .load("return resolve_range(httpblob, 'http_req', 'host,endhost', false, true)")
+            .eval()
+            .unwrap();
+        assert_eq!(t.raw_get::<i64>(1).unwrap(), 22);
+        assert_eq!(t.raw_get::<i64>(2).unwrap(), 32);
     }
 
     #[test]

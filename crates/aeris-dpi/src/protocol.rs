@@ -14,8 +14,8 @@
 //! - `TLSDebug`/`TLSDebugHandshake`/`TLSVersionStr` — рантайм-логирование;
 //! - `IsUTP_BTHandshake`/QUIC/Discord/STUN/DNS/DHT/DTLS/WireGuard-
 //!   тестеры — UDP-поверхность пробы (отдельная единица после 4d);
-//! - `HttpPos`/`TLSPos`/`AnyProtoPos` — posmarker-поверхность (позиции
-//!   фильтров), вне scope 10e;
+//! - `HttpPos`/`TLSPos`/`AnyProtoPos` — posmarker-поверхность LANDED
+//!   с 10e-единцей 6г(i) (позиционные маркеры resolve_*-семейства);
 //! - таблицы имён/маски — уже в [`crate::l7`] (10a).
 //!
 //! Структурная дивергенция: probe-механизм в референсе живёт в
@@ -134,6 +134,13 @@ pub fn strncasestr(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// Divergence (safety): the reference does pointer arithmetic on
 /// `dom+dlen` — an empty `dom` is UB there; Aeris returns `None`.
 pub fn find_nld(dom: &[u8], level: usize) -> Option<&[u8]> {
+    find_nld_idx(dom, level).map(|(_, s)| s)
+}
+
+/// Offset-aware [`find_nld`]: `(start_index, label)` within `dom`
+/// (6г(i): the posmarker surface needs the label position, not just
+/// the slice).
+fn find_nld_idx(dom: &[u8], level: usize) -> Option<(usize, &[u8])> {
     if level < 1 || dom.is_empty() {
         return None;
     }
@@ -160,7 +167,7 @@ pub fn find_nld(dom: &[u8], level: usize) -> Option<&[u8]> {
         p1 += 1;
     }
     // parity :30-31
-    Some(&dom[p1..p2])
+    Some((p1, &dom[p1..p2]))
 }
 
 fn parse_ipv6(bytes: &[u8]) -> bool {
@@ -675,6 +682,409 @@ pub fn tls_hello_extract_host(data: &[u8], partial_ok: bool) -> Option<Vec<u8>> 
 pub fn tls_hello_extract_host_from_handshake(data: &[u8], partial_ok: bool) -> Option<Vec<u8>> {
     let ext = tls_find_ext_in_handshake(data, 0, partial_ok)?;
     tls_extract_host_from_ext(ext)
+}
+
+// ---------------------------------------------------------------------------
+// Position markers — parity protocol.c:112-248, :418-458, :707-741 +
+// protocol.h:70-98 (10e-единца 6г(i)).
+// ---------------------------------------------------------------------------
+
+/// Parity `t_marker` (protocol.h:70-81).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TMarker {
+    Abs,
+    Host,
+    HostEnd,
+    HostSld,
+    HostMidSld,
+    HostEndSld,
+    HttpMethod,
+    ExtLen,
+    SniExt,
+}
+
+/// Parity `posmarker_names` (protocol.c:112) — the enum order IS the
+/// index order (parity `posmarker_from_name` via `str_index`).
+const POS_MARKER_NAMES: [&str; 9] = [
+    "abs", "host", "endhost", "sld", "midsld", "endsld", "method", "extlen", "sniext",
+];
+
+const POS_MARKER_VARIANTS: [TMarker; 9] = [
+    TMarker::Abs,
+    TMarker::Host,
+    TMarker::HostEnd,
+    TMarker::HostSld,
+    TMarker::HostMidSld,
+    TMarker::HostEndSld,
+    TMarker::HttpMethod,
+    TMarker::ExtLen,
+    TMarker::SniExt,
+];
+
+/// Parity `struct proto_pos` (protocol.h:82-86).
+#[derive(Clone, Copy)]
+pub struct ProtoPos {
+    pub pos: i16,
+    pub marker: TMarker,
+}
+
+/// Parity `POS_NOT_FOUND` (protocol.h:93).
+pub const POS_NOT_FOUND: isize = -1;
+
+/// Parity `parse_int16` (helpers.c:750-759): the `atoi`-prefix parse
+/// (optional sign + digits, stopping at the first non-digit) with the
+/// int16 overflow gate (`*v == i`).
+///
+/// Divergence (safety): `atoi` overflow is UB in the reference; Aeris
+/// saturates deterministically at the i32 range before the i16 gate.
+fn parse_int16_compat(s: &[u8]) -> Option<i16> {
+    // parity :752: the first-char guard
+    let first = *s.first()?;
+    if first != b'+' && first != b'-' && !first.is_ascii_digit() {
+        return None;
+    }
+    let mut i = 0usize;
+    let sign = if first == b'-' { -1i64 } else { 1i64 };
+    if first == b'+' || first == b'-' {
+        i = 1;
+    }
+    let mut acc: i64 = 0;
+    while i < s.len() && s[i].is_ascii_digit() {
+        acc = acc * 10 + (s[i] - b'0') as i64;
+        i += 1;
+    }
+    let v = sign * acc;
+    // parity :754-756: `int i = atoi(p); *v = (int16_t)i; return *v==i;`
+    let v32 = v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let v16 = v32 as i16;
+    if v16 as i32 == v32 {
+        Some(v16)
+    } else {
+        None // parity: the overflow check fails
+    }
+}
+
+/// Parity `posmarker_parse` (protocol.c:123-148): a bare integer →
+/// [`TMarker::Abs`]; otherwise `name[+/-pos]` (the name stops at the
+/// first sign byte; a missing suffix means pos=0).
+pub fn posmarker_parse(s: &[u8]) -> Option<ProtoPos> {
+    if let Some(pos) = parse_int16_compat(s) {
+        return Some(ProtoPos {
+            pos,
+            marker: TMarker::Abs,
+        });
+    }
+    // parity :136: the name = prefix up to the first '+'/'-'
+    let end = s
+        .iter()
+        .position(|&c| c == b'+' || c == b'-')
+        .unwrap_or(s.len());
+    if end >= 32 {
+        return None; // parity :137: `sm[32]` overflow guard
+    }
+    let name = std::str::from_utf8(&s[..end]).ok()?;
+    let idx = POS_MARKER_NAMES.iter().position(|n| *n == name)?;
+    let pos = if end < s.len() {
+        parse_int16_compat(&s[end..])?
+    } else {
+        0
+    };
+    Some(ProtoPos {
+        pos,
+        marker: POS_MARKER_VARIANTS[idx],
+    })
+}
+
+/// Parity `posmarker_list_parse` (protocol.c:149-180): the
+/// comma-separated marker list (each element < 32 bytes); an empty
+/// string → an empty list; more than `max` elements → None.
+pub fn posmarker_list_parse(s: &[u8], max: usize) -> Option<Vec<ProtoPos>> {
+    if s.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    loop {
+        let comma = s[start..]
+            .iter()
+            .position(|&c| c == b',')
+            .map(|i| start + i);
+        // parity :164-170: the element slice (comma-terminated or to end)
+        let sm = match comma {
+            Some(e) => &s[start..e],
+            None => &s[start..],
+        };
+        if sm.len() >= 32 {
+            return None; // parity :165-166: `sm[32]` overflow guard
+        }
+        out.push(posmarker_parse(sm)?);
+        match comma {
+            Some(e) => {
+                if out.len() >= max {
+                    return None; // parity: the loop bound reached, string remains
+                }
+                start = e + 1;
+            }
+            None => return Some(out),
+        }
+    }
+}
+
+/// Parity `CheckPos` (protocol.c:182-185).
+fn check_pos(sz: usize, offset: isize) -> Option<usize> {
+    if offset >= 0 && (offset as usize) < sz {
+        Some(offset as usize)
+    } else {
+        None
+    }
+}
+
+/// Parity `AnyProtoPos` (protocol.c:186-197): only the absolute
+/// marker resolves (negative offsets count from the end).
+fn any_proto_pos(marker: TMarker, pos: i16, _data: &[u8], sz: usize) -> Option<usize> {
+    match marker {
+        TMarker::Abs => {
+            let offset = if pos < 0 {
+                sz as isize + pos as isize
+            } else {
+                pos as isize
+            };
+            check_pos(sz, offset)
+        }
+        _ => None,
+    }
+}
+
+/// Parity `HostPos` (protocol.c:198-224): the host-relative markers
+/// over the `(offset_host, len_host)` span.
+fn host_pos(
+    marker: TMarker,
+    pos: i16,
+    data: &[u8],
+    sz: usize,
+    offset_host: usize,
+    len_host: usize,
+) -> Option<usize> {
+    let offset = match marker {
+        // parity :206-211: the pos lands in the final CheckPos below
+        TMarker::Host => offset_host as isize,
+        TMarker::HostEnd => offset_host as isize + len_host as isize,
+        TMarker::HostSld | TMarker::HostMidSld | TMarker::HostEndSld => {
+            // parity :215: the span fits + the label resolves
+            if offset_host + len_host > sz {
+                return None;
+            }
+            let (lstart, label) = find_nld_idx(&data[offset_host..offset_host + len_host], 2)?;
+            let start = (offset_host + lstart) as isize;
+            let slen = label.len() as isize;
+            // parity :217: SLD → the label start; ENDSLD → past it;
+            // MIDSLD → the middle (a single-char label skips itself)
+            match marker {
+                TMarker::HostSld => start,
+                TMarker::HostEndSld => start + slen,
+                _ => {
+                    if slen == 1 {
+                        start + 1
+                    } else {
+                        start + slen / 2
+                    }
+                }
+            }
+        }
+        _ => return None,
+    };
+    check_pos(sz, offset + pos as isize)
+}
+
+/// Parity `FindHostIn` + `HttpFindHost` (protocol.c:283-324): the
+/// offset of the `Host:` header value start (the parity `++` in
+/// `HttpFindHost` skips the `\n` the scanner matched on).
+fn http_find_host(data: &[u8]) -> Option<usize> {
+    if data.len() < 6 {
+        return None;
+    }
+    // parity :297-298: `bs -= 6; for(pos=0; pos<=bs; pos++)`
+    let budget = data.len() - 6;
+    for pos in 0..=budget {
+        let p = &data[pos..];
+        // parity IsHostAt (:283-292): case-insensitive "Host:"
+        if p[0] == b'\n'
+            && p[1].eq_ignore_ascii_case(&b'H')
+            && p[2].eq_ignore_ascii_case(&b'o')
+            && p[3].eq_ignore_ascii_case(&b's')
+            && p[4].eq_ignore_ascii_case(&b't')
+            && p[5] == b':'
+        {
+            return Some(pos + 1);
+        }
+    }
+    None
+}
+
+/// Parity `HttpPos` (protocol.c:418-458).
+pub fn http_pos(marker: TMarker, pos: i16, data: &[u8], sz: usize) -> Option<usize> {
+    match marker {
+        TMarker::HttpMethod => {
+            // parity :429-436: recognize some tpws pre-applied hacks
+            if sz < 12 {
+                return None; // parity :430: `if (sz<12) break;`
+            }
+            let mut m = 0usize;
+            if data[0] == b'\n' || data[0] == b'\r' {
+                m += 1;
+            }
+            if data[m] == b'\n' || data[m] == b'\r' {
+                m += 1;
+            }
+            // parity :433-434: max method length is PROPPATCH
+            let mut i = 0;
+            while i < 9 && data[m + i].is_ascii_uppercase() {
+                i += 1;
+            }
+            if i < 3 || data[m + i] != b' ' {
+                return None;
+            }
+            check_pos(sz, m as isize + pos as isize)
+        }
+        TMarker::Host
+        | TMarker::HostEnd
+        | TMarker::HostSld
+        | TMarker::HostMidSld
+        | TMarker::HostEndSld => {
+            let h = http_find_host(data)?;
+            if h + 7 >= sz {
+                return None; // parity :442: `(host-data+7) < sz`
+            }
+            // parity :444-445: `host+=5` (the value start), skip one space/tab
+            let mut v = h + 5;
+            if data[v] == b' ' || data[v] == b'\t' {
+                v += 1;
+            }
+            let offset_host = v;
+            // parity :447-450: the host span ends at CRLF (PM_HOST: zero)
+            let len_host = if marker != TMarker::Host {
+                let mut l = 0usize;
+                while offset_host + l < sz
+                    && data[offset_host + l] != b'\r'
+                    && data[offset_host + l] != b'\n'
+                {
+                    l += 1;
+                }
+                l
+            } else {
+                0
+            };
+            host_pos(marker, pos, data, sz, offset_host, len_host)
+        }
+        _ => any_proto_pos(marker, pos, data, sz),
+    }
+}
+
+/// Offset-aware parity `TLSFindExt` (protocol.c:648-659): `(offset in
+/// `data`, ext slice)` — the posmarker surface needs the position,
+/// which the slice-returning [`tls_find_ext`] cannot provide.
+fn tls_find_ext_with_offset(
+    data: &[u8],
+    ext_type: u16,
+    partial_ok: bool,
+) -> Option<(usize, &[u8])> {
+    // parity :655
+    if !is_tls_hello(data, None, partial_ok) {
+        return None;
+    }
+    // parity :656-657: `if (reclen<len) len=reclen;`
+    let Some(reclen) = tls_record_len(data) else {
+        return None; // недостижимо: гейт :655 гарантирует len >= 6
+    };
+    let len = data.len().min(reclen);
+    // parity :658: the handshake body starts at +5
+    let hs = &data[5..len];
+    let off = tls_find_ext_len_offset_in_handshake(hs)?;
+    let rest0 = &hs[off..];
+    // гейт :576 гарантирует len >= off+2
+    let blob_len = u16::from_be_bytes([rest0[0], rest0[1]]) as usize;
+    let mut rest = &rest0[2..];
+    // parity :620-627: the budget clamp
+    let mut l = if partial_ok {
+        blob_len.min(rest.len())
+    } else {
+        if rest.len() < blob_len {
+            return None;
+        }
+        blob_len
+    };
+    // parity :628-644: the extension walk (offset = 5 + off + 2 +
+    // the bytes consumed before this extension's value)
+    let mut consumed = 0usize;
+    while l >= 4 {
+        let etype = u16::from_be_bytes([rest[0], rest[1]]);
+        let elen = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+        rest = &rest[4..];
+        l -= 4;
+        consumed += 4;
+        if l < elen {
+            break;
+        }
+        if etype == ext_type {
+            let (ext, _) = rest.split_at(elen);
+            return Some((5 + off + 2 + consumed, ext));
+        }
+        rest = &rest[elen..];
+        l -= elen;
+        consumed += elen;
+    }
+    None
+}
+
+/// Parity `TLSPos` (protocol.c:707-741).
+pub fn tls_pos(marker: TMarker, pos: i16, data: &[u8], sz: usize) -> Option<usize> {
+    match marker {
+        TMarker::Host
+        | TMarker::HostEnd
+        | TMarker::HostSld
+        | TMarker::HostMidSld
+        | TMarker::HostEndSld
+        | TMarker::SniExt => {
+            // parity :721: TLSFindExt(..., partial_ok=true)
+            let (ext_off, ext) = tls_find_ext_with_offset(data, 0, true)?;
+            if marker == TMarker::SniExt {
+                return check_pos(sz, ext_off as isize + pos as isize);
+            }
+            // parity :729-732: advance to the host name; the offset is
+            // the ADVANCED ext position (name start)
+            let (_name, slen) = tls_advance_to_host_in_sni(ext)?;
+            host_pos(marker, pos, data, sz, ext_off + 5, slen as usize)
+        }
+        TMarker::ExtLen => {
+            // parity :736-737: TLSFindExtLen → CheckPos(offset+pos)
+            let off = tls_find_ext_len(data)?;
+            check_pos(sz, off as isize + pos as isize)
+        }
+        _ => any_proto_pos(marker, pos, data, sz),
+    }
+}
+
+/// Parity `ResolvePos` (protocol.c:225-236): the marker dispatch over
+/// the payload type.
+pub fn resolve_pos(data: &[u8], l7payload: L7Payload, sp: &ProtoPos) -> Option<usize> {
+    match l7payload {
+        L7Payload::HttpReq => http_pos(sp.marker, sp.pos, data, data.len()),
+        L7Payload::TlsClientHello => tls_pos(sp.marker, sp.pos, data, data.len()),
+        _ => any_proto_pos(sp.marker, sp.pos, data, data.len()),
+    }
+}
+
+/// Parity `ResolveMultiPos` (protocol.c:237-248): resolve every
+/// marker, drop the misses, sort + dedup (parity `qsort_ssize_t` +
+/// `unique_ssize_t`, helpers.c:20-55).
+pub fn resolve_multi_pos(data: &[u8], l7payload: L7Payload, markers: &[ProtoPos]) -> Vec<usize> {
+    let mut pos: Vec<usize> = markers
+        .iter()
+        .filter_map(|m| resolve_pos(data, l7payload, m))
+        .collect();
+    pos.sort_unstable();
+    pos.dedup();
+    pos
 }
 
 // ---------------------------------------------------------------------------
@@ -1404,5 +1814,221 @@ mod tests {
             &mut l7payload3,
         );
         assert_eq!(l7payload3, L7Payload::Unknown);
+    }
+
+    // -- 6г(i): position markers ----------------------------------------
+
+    #[test]
+    fn posmarker_parse_parity() {
+        // bare integers → Abs
+        let m = posmarker_parse(b"12").unwrap();
+        assert_eq!(m.marker, TMarker::Abs);
+        assert_eq!(m.pos, 12);
+        let m = posmarker_parse(b"-3").unwrap();
+        assert_eq!(m.marker, TMarker::Abs);
+        assert_eq!(m.pos, -3);
+        // the atoi-prefix quirk: trailing garbage is ignored
+        assert_eq!(posmarker_parse(b"12abc").unwrap().pos, 12);
+        // names → the marker variants (pos=0 without a suffix)
+        for (name, expect) in [
+            ("host", TMarker::Host),
+            ("endhost", TMarker::HostEnd),
+            ("sld", TMarker::HostSld),
+            ("midsld", TMarker::HostMidSld),
+            ("endsld", TMarker::HostEndSld),
+            ("method", TMarker::HttpMethod),
+            ("extlen", TMarker::ExtLen),
+            ("sniext", TMarker::SniExt),
+            ("abs", TMarker::Abs),
+        ] {
+            let m = posmarker_parse(name.as_bytes()).unwrap();
+            assert_eq!(m.marker, expect, "{name}");
+            assert_eq!(m.pos, 0, "{name}");
+        }
+        // name + signed suffix (the name stops at the first sign)
+        let m = posmarker_parse(b"host+3").unwrap();
+        assert_eq!(m.marker, TMarker::Host);
+        assert_eq!(m.pos, 3);
+        let m = posmarker_parse(b"sld-2").unwrap();
+        assert_eq!(m.marker, TMarker::HostSld);
+        assert_eq!(m.pos, -2);
+        // rejections: unknown names / i16 overflow / 32-byte names
+        assert!(posmarker_parse(b"foo").is_none());
+        assert!(posmarker_parse(b"").is_none());
+        assert!(posmarker_parse(b"99999").is_none()); // i16 overflow
+        assert!(posmarker_parse(b"32767").is_some()); // the boundary
+        assert!(posmarker_parse(&[b'h'; 32]).is_none()); // sm[32] guard
+    }
+
+    #[test]
+    fn posmarker_list_parse_parity() {
+        // empty string → an empty list
+        assert_eq!(posmarker_list_parse(b"", 128).unwrap().len(), 0);
+        // comma-separated
+        let l = posmarker_list_parse(b"host,sld,5", 128).unwrap();
+        assert_eq!(l.len(), 3);
+        // more elements than the cap → None (parity the loop bound)
+        assert!(posmarker_list_parse(b"host,sld,5", 2).is_none());
+        // an oversized element → None
+        assert!(posmarker_list_parse(&[b'h'; 32], 128).is_none());
+        // a trailing comma / an empty element → None
+        assert!(posmarker_list_parse(b"host,", 128).is_none());
+        assert!(posmarker_list_parse(b"host,,sld", 128).is_none());
+        // a bad element → None
+        assert!(posmarker_list_parse(b"host,foo", 128).is_none());
+    }
+
+    /// The HTTP fixture for the pos tests (offsets traced):
+    /// "GET / HTTP/1.1\r\nHost: censor.net\r\n\r\n" —
+    /// the value "censor.net" starts at 22, ends at 32.
+    fn http_fixture() -> Vec<u8> {
+        b"GET / HTTP/1.1\r\nHost: censor.net\r\n\r\n".to_vec()
+    }
+
+    #[test]
+    fn any_proto_pos_abs_offsets() {
+        let data = vec![0u8; 10];
+        // non-HTTP/TLS payloads resolve ONLY the absolute marker
+        assert_eq!(
+            resolve_pos(&data, L7Payload::All, &posmarker_parse(b"5").unwrap()),
+            Some(5)
+        );
+        // negative offsets count from the end
+        assert_eq!(
+            resolve_pos(&data, L7Payload::All, &posmarker_parse(b"-1").unwrap()),
+            Some(9)
+        );
+        // out-of-bounds → NOT_FOUND
+        assert!(resolve_pos(&data, L7Payload::All, &posmarker_parse(b"10").unwrap()).is_none());
+        // named markers never resolve on the generic payload
+        assert!(resolve_pos(&data, L7Payload::All, &posmarker_parse(b"host").unwrap()).is_none());
+    }
+
+    #[test]
+    fn http_pos_markers() {
+        let data = http_fixture();
+        let sz = data.len();
+        // смещения фикстуры (трейс): "GET / HTTP/1.1\r\n" = 0..16;
+        // "Host:" = 16..21; пробел = 21; "censor.net" = 22..32
+        // method+0 → the request start; the tpws hack skips \r\n
+        assert_eq!(http_pos(TMarker::HttpMethod, 0, &data, sz), Some(0));
+        let hacked = b"\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n".to_vec();
+        assert_eq!(
+            http_pos(TMarker::HttpMethod, 0, &hacked, hacked.len()),
+            Some(2)
+        );
+        // host+0 → the value start (22)
+        assert_eq!(http_pos(TMarker::Host, 0, &data, sz), Some(22));
+        // endhost+0 → past the value (32)
+        assert_eq!(http_pos(TMarker::HostEnd, 0, &data, sz), Some(32));
+        // sld+0 → the label under the last dot ("censor") = the start
+        assert_eq!(http_pos(TMarker::HostSld, 0, &data, sz), Some(22));
+        // endsld+0 → past the SLD (22 + 6)
+        assert_eq!(http_pos(TMarker::HostEndSld, 0, &data, sz), Some(28));
+        // midsld: slen=6 → start + 3
+        assert_eq!(http_pos(TMarker::HostMidSld, 0, &data, sz), Some(25));
+        // shifted markers
+        assert_eq!(http_pos(TMarker::Host, 2, &data, sz), Some(24));
+        // a single-char label: midsld skips it (parity :217) —
+        // "a.b" → the label "a" resolves with slen=1
+        let short = b"GET / HTTP/1.1\r\nHost: a.b\r\n\r\n".to_vec();
+        assert_eq!(
+            http_pos(TMarker::HostMidSld, 0, &short, short.len()),
+            Some(23)
+        );
+        // no Host header → None (parity :457)
+        let nohost = b"GET / HTTP/1.1\r\n\r\n".to_vec();
+        assert!(http_pos(TMarker::Host, 0, &nohost, nohost.len()).is_none());
+        // a short buffer: the method gate (sz<12)
+        assert!(http_pos(TMarker::HttpMethod, 0, b"GET /", 5).is_none());
+    }
+
+    #[test]
+    fn tls_pos_markers() {
+        let data = tls_ch_with_sni(b"censor.net");
+        let _sz = data.len();
+        // the relationships traced from the fixture layout:
+        // sniext+0 = the SNI value start; host+0 = value start + 5
+        // (name-list len + type + name len); endhost+0 = host+0 + 10
+        let sniext = resolve_pos(
+            &data,
+            L7Payload::TlsClientHello,
+            &posmarker_parse(b"sniext").unwrap(),
+        );
+        let host = resolve_pos(
+            &data,
+            L7Payload::TlsClientHello,
+            &posmarker_parse(b"host").unwrap(),
+        );
+        let endhost = resolve_pos(
+            &data,
+            L7Payload::TlsClientHello,
+            &posmarker_parse(b"endhost").unwrap(),
+        );
+        let sld = resolve_pos(
+            &data,
+            L7Payload::TlsClientHello,
+            &posmarker_parse(b"sld").unwrap(),
+        );
+        let extlen = resolve_pos(
+            &data,
+            L7Payload::TlsClientHello,
+            &posmarker_parse(b"extlen").unwrap(),
+        );
+        let host = host.unwrap();
+        assert_eq!(sniext, Some(host - 5));
+        // паритет-граница: фикстура заканчивается ровно на конце имени
+        // → endhost+0 == sz → CheckPos строгий → None (и в референсе);
+        // сдвиг -1 разрешается
+        assert!(endhost.is_none());
+        assert_eq!(
+            resolve_pos(
+                &data,
+                L7Payload::TlsClientHello,
+                &posmarker_parse(b"endhost-1").unwrap()
+            ),
+            Some(host + 9)
+        );
+        // "censor.net": the SLD starts at the host start
+        assert_eq!(sld, Some(host));
+        // extlen resolves inside the record
+        assert!(extlen.is_some());
+        // the host name really sits at the traced offset
+        assert_eq!(&data[host..host + 10], b"censor.net");
+        // a non-TLS blob → the TLS branch never resolves
+        let garbage = b"not a tls record at all, just bytes".to_vec();
+        assert!(
+            resolve_pos(
+                &garbage,
+                L7Payload::TlsClientHello,
+                &posmarker_parse(b"host").unwrap()
+            )
+            .is_none()
+        );
+        // the HTTP payload type does NOT use the TLS branch
+        assert!(
+            resolve_pos(
+                &data,
+                L7Payload::HttpReq,
+                &posmarker_parse(b"host").unwrap()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn resolve_multi_pos_sorts_and_dedups() {
+        let data = http_fixture();
+        // 5, 5 (dup), host (22), -1 (sz-1) → sorted unique
+        let markers = posmarker_list_parse(b"5,5,host,-1", 128).unwrap();
+        let pos = resolve_multi_pos(&data, L7Payload::HttpReq, &markers);
+        assert_eq!(pos.len(), 3);
+        assert!(pos.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(pos[0], 5);
+        assert_eq!(pos[1], 22);
+        assert_eq!(pos[2], data.len() - 1);
+        // all misses → an empty list
+        let markers = posmarker_list_parse(b"100,200", 128).unwrap();
+        assert!(resolve_multi_pos(&data, L7Payload::HttpReq, &markers).is_empty());
     }
 }

@@ -1048,16 +1048,16 @@ const STUB_FUNCTIONS: &[&str] = &[
     // `reconstruct_dissect`, the `csum_*` family — 16 names) LEFT
     // this list — the real implementations landed in
     // `desync_lua::register_packet_functions`.
+    // NOTE (10e-единца 6г(i)): the position-marker family
+    // (`resolve_pos`/`resolve_multi_pos`/`resolve_range` — 3 names)
+    // LEFT this list — the real implementations landed in
+    // `desync_lua::register_resolve_functions`.
     // send / conntrack / info
     "rawsend",
     "rawsend_dissect",
     "conntrack_feed",
     "get_source_ip",
     "get_ifaddrs",
-    // position markers
-    "resolve_pos",
-    "resolve_multi_pos",
-    "resolve_range",
     // tls
     "tls_mod",
     // timers
@@ -1272,6 +1272,8 @@ impl LuaRuntime {
             .expect("desync host functions");
         // 10e-единца 6в: the packet-conversion family (dissect/reconstruct/csum)
         desync_lua::register_packet_functions(&self.lua).expect("packet functions");
+        // 10e-единца 6г(i): the position-marker family (resolve_*)
+        desync_lua::register_resolve_functions(&self.lua).expect("resolve functions");
         // parity lua_init_static_modules: NEVER (no interpreter mode,
         // divergence 17). Metatables: mlua userdata __gc is automatic.
 

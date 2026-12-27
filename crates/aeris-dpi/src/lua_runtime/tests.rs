@@ -2169,10 +2169,12 @@ fn stub_registry_surface() {
     }
     // the registry count is pinned (journal «10c — ПЛАН» п.8;
     // 10e-единца 6б: the five packet-control names left the list;
-    // 10e-единца 6в: the sixteen packet-conversion names left it too)
-    assert_eq!(STUB_FUNCTIONS.len(), 19);
-    // the 6б/6в families are registered as REAL functions: calling
-    // them outside a run raises their own errors, NOT the stub error
+    // 10e-единца 6в: the sixteen packet-conversion names left it too;
+    // 10e-единца 6г(i): the three position-marker names left it too)
+    assert_eq!(STUB_FUNCTIONS.len(), 16);
+    // the 6б/6в/6г(i) families are registered as REAL functions:
+    // calling them outside a run raises their own errors, NOT the
+    // stub error
     for name in [
         "instance_cutoff",
         "lua_cutoff",
@@ -2195,6 +2197,9 @@ fn stub_registry_surface() {
         "csum_tcp_fix",
         "csum_udp_fix",
         "csum_icmp_fix",
+        "resolve_pos",
+        "resolve_multi_pos",
+        "resolve_range",
     ] {
         assert!(
             matches!(global(&rt, name), Value::Function(_)),
