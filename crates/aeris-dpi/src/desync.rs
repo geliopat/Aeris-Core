@@ -1,7 +1,8 @@
 //! Desync decision mechanics — parity `desync.c` (zapret2 @
 //! `b2be05b5b98`): position predicates (:716-775), verdict
-//! aggregation (:921-934), Lua result validation (:884-919) and the
-//! instance naming (`lua.c:52-55`).
+//! aggregation (:921-934), Lua result validation (:884-919), the
+//! instance naming (`lua.c:52-55`) and the profile matching
+//! (`dp_match_data`/`dp_match`/`dp_find`, :206-386).
 //!
 //! Clean room (D-26/D-40): an independent transcription of the pure
 //! C-side mechanics that the `desync()` machine (:935) drives AROUND
@@ -31,9 +32,17 @@
 //!    :905-909); aggregation (:921-934) keeps v1's flag bits, takes
 //!    the stronger action (DROP > MODIFY > PASS), and OR-s in
 //!    v2's PRESERVE_NEXT.
+//! 5. **Profile matching is the Windows build**: `HAS_APPLIST`=1
+//!    (nfqws.h:9-10) so the applist checks ARE transcribed;
+//!    `HAS_FILTER_SSID` is Linux-only (nfqws.h:5-6) and the fwmark
+//!    check is `#ifdef __linux__` (desync.c:232-235) — both compiled
+//!    out, matching the reference Windows build (lib.rs divergence
+//!    note 1 drops the Linux-only option surface).
 
 use crate::conntrack::Position;
-use crate::l7::{L7PMask, L7Payload};
+use crate::dissect::IpAddrView;
+use crate::l7::{L7PMask, L7Payload, L7Proto};
+use crate::profile::{AppStatus, DesyncProfile};
 use crate::ranges::{PacketRange, PosMode};
 
 /// VERDICT_PASS (darkmagic.h:101).
@@ -165,6 +174,280 @@ pub fn verdict_aggregate(v1: u8, v2: u8) -> u8 {
 /// Aeris builds a `String`, no truncation surface).
 pub fn desync_instance(func: &str, dp_n: u32, func_n: u32) -> String {
     format!("{func}_{dp_n}_{func_n}")
+}
+
+// ---------------------------------------------------------------------------
+// Profile matching — parity `dp_match_data`/`dp_match`/`dp_find`
+// (desync.c:206-386). 10e-единца 4b(i).
+// ---------------------------------------------------------------------------
+
+/// L3 protocol numbers used by the match dispatch (parity `IPPROTO_*`;
+/// the dissect module keeps its own private copies).
+/// TCP protocol number (parity `IPPROTO_TCP`).
+pub const L3PROTO_TCP: u8 = 6;
+/// UDP protocol number (parity `IPPROTO_UDP`).
+pub const L3PROTO_UDP: u8 = 17;
+/// ICMP protocol number (parity `IPPROTO_ICMP`).
+pub const L3PROTO_ICMP: u8 = 1;
+/// ICMPv6 protocol number (parity `IPPROTO_ICMPV6`).
+pub const L3PROTO_ICMPV6: u8 = 58;
+
+/// Match input — parity `struct dp_match_data` (desync.c:206-222).
+///
+/// Divergences (structural, D-36):
+/// - the reference keeps `ip`/`ip6` (and `ipr`/`ipr6`) as separate
+///   pointers; [`IpAddrView`] is family-typed, so ONE slot carries
+///   either family. The reference never has both families at once
+///   (`setup_direction` NULLs the other), so the semantics are equal.
+/// - `ssid` is NOT a field: `HAS_FILTER_SSID` is Linux-only
+///   (nfqws.h:5-6) — the Windows build compiles the check out, and
+///   lib.rs divergence note 1 already drops the Linux-only
+///   `--filter-ssid*` options.
+/// - `fwmark` is kept for struct parity but the check itself is
+///   `#ifdef __linux__` (desync.c:232-235) — compiled out here like
+///   in the reference Windows build.
+#[derive(Clone, Copy, Debug)]
+pub struct DpMatchData<'a> {
+    /// L3 protocol number (parity `l3proto`).
+    pub l3proto: u8,
+    /// Target (server-side) address (parity `ip`/`ip6`).
+    pub ip: Option<IpAddrView>,
+    /// Reversed (client-side) address (parity `ipr`/`ipr6`).
+    pub ipr: Option<IpAddrView>,
+    /// Hostname (parity `hostname`; NULL = unknown).
+    pub hostname: Option<&'a str>,
+    /// `--filter-hostlist-nosubdom` semantics (parity `bNoSubdom`).
+    pub b_no_subdom: bool,
+    /// L7 protocol of the packet (parity `l7proto`).
+    pub l7proto: L7Proto,
+    /// Firewall mark (parity `fwmark`; unchecked — Linux-only).
+    pub fwmark: u32,
+    /// L4 port (parity `port`).
+    pub port: u16,
+    /// ICMP type (parity `icmp_type`).
+    pub icmp_type: u8,
+    /// ICMP code (parity `icmp_code`).
+    pub icmp_code: u8,
+    /// Process name (parity `process_name`; NULL = unknown).
+    pub process_name: Option<&'a str>,
+}
+
+/// Resolved list collections of ONE profile — parity the registered
+/// `hl_collection`/`hl_collection_exclude`/`ips_collection`/
+/// `ips_collection_exclude` items (hostlist.c:313-336,
+/// ipset.c:287-309 register each source as one item).
+///
+/// The reference walks the collections WITH a reload check first
+/// (`HostlistsReloadCheckForProfile`, desync.c:299; `IpsetCheck_`
+/// reloads too, ipset.c:241). Reload is a registry concern in Aeris
+/// ([`crate::sources::ListRegistry::reload_all`]) — the CALLER must
+/// have refreshed the lists before matching (parity: a failed reload
+/// makes the check return false; wire in the engine unit).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProfileLists<'a> {
+    /// Resolved include hostlists.
+    pub hl_include: &'a [crate::sources::RegisteredList],
+    /// Resolved exclude hostlists.
+    pub hl_exclude: &'a [crate::sources::RegisteredList],
+    /// Resolved include ipsets.
+    pub ips_include: &'a [crate::sources::RegisteredList],
+    /// Resolved exclude ipsets.
+    pub ips_exclude: &'a [crate::sources::RegisteredList],
+    /// Resolved applist contents, in `dp.filter_applist` NAME order
+    /// (parity: the reference profile holds resolved applist POINTERS
+    /// — nfqws.c:2949 «resolve names once»). A missing name resolves
+    /// to an empty list (the reference `strpool_search` on an absent
+    /// pool never matches).
+    pub applists: &'a [&'a [String]],
+}
+
+/// Parity `dp_match` (desync.c:224-326), Windows build (`HAS_APPLIST`
+/// = 1 — nfqws.h:9-10; `HAS_FILTER_SSID`/fwmark compiled out).
+///
+/// Check order is the reference's: L3 family → applist fast path →
+/// L7 → L4 dispatch → applist full → hostlist/ipset gates →
+/// autohostlist win → hostlist check.
+///
+/// **`filter_defaults` normalization is applied inline** (parity
+/// nfqws.c:1575-1589, run once per profile at startup in the
+/// reference): the reference materialises the normalized state
+/// (`!b_filter_l3` → both families allowed; any non-empty L4 list →
+/// empty sibling categories get a never-matching deny filter). Aeris
+/// keeps profiles immutable, so the SAME decisions are computed here
+/// without mutation — an equivalence transformation, behaviourally
+/// identical (the deny filters never match, so an empty category with
+/// a configured sibling rejects; with NO L4 filter at all an empty
+/// category matches everything — pools.c:771/829/887).
+pub fn dp_match(dp: &DesyncProfile, m: &DpMatchData<'_>, lists: &ProfileLists<'_>) -> bool {
+    // L3 filter (parity :237-239 + filter_defaults :1578): an address
+    // of a family the profile does not accept kills the match. With
+    // no `--filter-l3` both families are allowed.
+    let v4_ok = !dp.b_filter_l3 || dp.filter_ipv4;
+    let v6_ok = !dp.b_filter_l3 || dp.filter_ipv6;
+    match m.ip {
+        Some(IpAddrView::V4(_)) if !v4_ok => return false,
+        Some(IpAddrView::V6(_)) if !v6_ok => return false,
+        _ => {}
+    }
+
+    // applist fast-path pre-check (parity :243-247).
+    let has_applist_filter =
+        dp.filter_app_status == AppStatus::Known || !dp.filter_applist.is_empty();
+    if (has_applist_filter && m.process_name.is_none())
+        || (dp.filter_app_status == AppStatus::Unknown && m.process_name.is_some())
+    {
+        return false;
+    }
+
+    // L7 filter (parity :251-253).
+    if !dp.filter_l7.matches_proto(m.l7proto) {
+        return false;
+    }
+
+    // L4 dispatch (parity :255-269) with the filter_defaults
+    // deny-if-empty normalization inline: an EMPTY category matches
+    // everything ONLY when no L4 filter is configured at all; with a
+    // configured sibling the reference's deny filter rejects.
+    let any_l4 =
+        !dp.pf_tcp.is_empty() || !dp.pf_udp.is_empty() || !dp.icf.is_empty() || !dp.ipf.is_empty();
+    let l4_ok = match m.l3proto {
+        L3PROTO_TCP => !any_l4 || dp.pf_tcp.iter().any(|f| f.matches(m.port)),
+        L3PROTO_UDP => !any_l4 || dp.pf_udp.iter().any(|f| f.matches(m.port)),
+        L3PROTO_ICMP | L3PROTO_ICMPV6 => {
+            !any_l4 || dp.icf.iter().any(|f| f.matches(m.icmp_type, m.icmp_code))
+        }
+        _ => !any_l4 || dp.ipf.iter().any(|f| f.matches(m.l3proto)),
+    };
+    if !l4_ok {
+        return false;
+    }
+
+    // applist full check (parity :276-297): walk the profile's applist
+    // NAMES (LIST_FOREACH over `filter_applist`); each name carries its
+    // resolved contents in `lists.applists` (same order — a missing
+    // resolution is an empty pool, never matches). First hit wins,
+    // then `in_list == neg` rejects.
+    if !dp.filter_applist.is_empty() {
+        let proc = m.process_name.unwrap_or("");
+        let mut in_list = false;
+        for (idx, _name) in dp.filter_applist.iter().enumerate() {
+            let items = lists.applists.get(idx).copied().unwrap_or(&[] as &[String]);
+            if items.iter().any(|p| p == proc) {
+                in_list = true;
+                break;
+            }
+        }
+        let neg = dp.filter_applist_neg.unwrap_or(false);
+        if in_list == neg {
+            return false;
+        }
+    }
+
+    // hostlists (parity :299-324).
+    //
+    // `hostlists_empty` mirrors `PROFILE_HOSTLISTS_EMPTY` (params.h:
+    // 124: hl_collection + hl_collection_exclude both empty). The
+    // reference registers the auto hostlist INTO hl_collection
+    // (RegisterHostlist bExclude=false, nfqws.c:2732), so an auto
+    // hostlist makes the collection non-empty; Aeris stores it in the
+    // separate `hostlist_auto` field, so it is counted here explicitly
+    // (independent of how the caller resolves the slices).
+    let hostlists_empty =
+        lists.hl_include.is_empty() && lists.hl_exclude.is_empty() && dp.hostlist_auto.is_none();
+    if dp.hostlist_auto.is_none() && m.hostname.is_none() && !hostlists_empty {
+        // avoid cpu-consuming ipset check: profile cannot win without
+        // a hostname while regular hostlists are present.
+        return false;
+    }
+    // IpsetCheck (parity :305-307; ipset.c:276-284): absent
+    // collections pass; otherwise excludes first (original AND
+    // reversed), then old-compat empty-include pass, then includes.
+    if !ipset_profile_check(dp, lists, m) {
+        return false;
+    }
+
+    // autohostlist profiles always win with a known hostname
+    // (parity :309-314).
+    if dp.hostlist_auto.is_some() && m.hostname.is_some() {
+        return true;
+    }
+    if hostlists_empty {
+        // profile without hostlist filter wins (parity :316-318).
+        return true;
+    }
+    // hostlists present: match only with a hostname satisfying them
+    // (parity :319-324; `HostlistCheck(..., bSkipReloadCheck=true)`).
+    if let Some(host) = m.hostname {
+        return crate::sources::hostlist_check(
+            lists.hl_include,
+            lists.hl_exclude,
+            host,
+            m.b_no_subdom,
+        )
+        .matched;
+    }
+    false
+}
+
+/// Parity `IpsetCheck` (ipset.c:276-284) + `IpsetCheck_`
+/// (:233-274): both the original and the reversed address are
+/// checked inside every collection walk.
+fn ipset_profile_check(dp: &DesyncProfile, lists: &ProfileLists<'_>, m: &DpMatchData<'_>) -> bool {
+    // PROFILE_IPSETS_ABSENT (params.h:122): both collections empty
+    // → pass. The resolved slices mirror the sources 1:1.
+    if dp.ips_collection.is_empty() && dp.ips_collection_exclude.is_empty() {
+        return true;
+    }
+    let addr = match m.ip {
+        Some(a) => match view_to_ipaddr(a) {
+            Some(a) => a,
+            None => return false,
+        },
+        // No L3 address: the reference `SearchIpset` with both NULLs
+        // never matches (ipset.c:212-215), so excludes never fire and
+        // a non-empty include collection rejects. `dp_find` callers
+        // (play_prolog `setup_direction`) always supply an address, so
+        // this is a defensive branch; conservative reject.
+        None => return false,
+    };
+    match m.ipr.and_then(view_to_ipaddr) {
+        Some(rev) => {
+            crate::sources::ipset_check_dual(lists.ips_include, lists.ips_exclude, addr, rev)
+        }
+        None => crate::sources::ipset_check(lists.ips_include, lists.ips_exclude, addr),
+    }
+}
+
+/// [`IpAddrView`] (network byte order) → [`std::net::IpAddr`] for the
+/// ipset membership surface.
+fn view_to_ipaddr(a: IpAddrView) -> Option<std::net::IpAddr> {
+    match a {
+        IpAddrView::V4(b) => Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(b))),
+        IpAddrView::V6(b) => Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(b))),
+    }
+}
+
+/// One profile together with its resolved lists — the unit `dp_find`
+/// walks (parity `LIST_FOREACH` over `desync_profiles`).
+#[derive(Clone, Copy, Debug)]
+pub struct ProfileEntry<'a> {
+    /// The profile.
+    pub profile: &'a DesyncProfile,
+    /// Its resolved list collections.
+    pub lists: ProfileLists<'a>,
+}
+
+/// Parity `dp_find` (desync.c:327-386): first matching profile in
+/// list order wins; `None` = no profile matches (the reference logs
+/// «desync profile not found» — DLOG is the runtime's concern).
+pub fn dp_find<'a>(
+    entries: &'a [ProfileEntry<'a>],
+    m: &DpMatchData<'_>,
+) -> Option<&'a DesyncProfile> {
+    entries
+        .iter()
+        .find(|e| dp_match(e.profile, m, &e.lists))
+        .map(|e| e.profile)
 }
 
 #[cfg(test)]
@@ -381,5 +664,260 @@ mod tests {
             L7Payload::Unknown,
             L7PMask(1 << (L7Payload::TlsClientHello as u8))
         ));
+    }
+
+    // -- profile matching (10e-единца 4b(i)) -------------------------------
+
+    use crate::dissect::IpAddrView;
+    use crate::filters::PortFilter;
+    use crate::l7::{L7Mask, L7Proto};
+    use crate::lists::ListSource;
+    use crate::sources::ListRegistry;
+
+    fn v4(octets: [u8; 4]) -> IpAddrView {
+        IpAddrView::V4(octets)
+    }
+
+    fn md(l3proto: u8) -> DpMatchData<'static> {
+        DpMatchData {
+            l3proto,
+            ip: Some(v4([10, 0, 0, 1])),
+            ipr: None,
+            hostname: None,
+            b_no_subdom: false,
+            l7proto: L7Proto::Unknown,
+            fwmark: 0,
+            port: 443,
+            icmp_type: 0,
+            icmp_code: 0,
+            process_name: None,
+        }
+    }
+
+    #[test]
+    fn dp_match_default_profile_matches() {
+        // No filters at all: L3 both families (filter_defaults), L4 no
+        // filter → match, no hostlists/ipsets → win.
+        let dp = DesyncProfile::default();
+        let m = md(L3PROTO_TCP);
+        assert!(dp_match(&dp, &m, &ProfileLists::default()));
+    }
+
+    #[test]
+    fn dp_match_l3_family_filter() {
+        let dp = DesyncProfile {
+            b_filter_l3: true,
+            filter_ipv4: true,
+            filter_ipv6: false,
+            ..Default::default()
+        };
+        let lists = ProfileLists::default();
+        let mut m4 = md(L3PROTO_TCP);
+        m4.ip = Some(v4([10, 0, 0, 1]));
+        assert!(dp_match(&dp, &m4, &lists));
+        let mut m6 = md(L3PROTO_TCP);
+        m6.ip = Some(IpAddrView::V6([0u8; 16]));
+        assert!(!dp_match(&dp, &m6, &lists));
+    }
+
+    #[test]
+    fn dp_match_l4_deny_if_empty_parity() {
+        // filter_defaults: a configured TCP filter makes the empty UDP
+        // category deny (and a non-matching TCP port rejects).
+        let dp = DesyncProfile {
+            pf_tcp: vec![PortFilter::parse("443").unwrap()],
+            ..Default::default()
+        };
+        let lists = ProfileLists::default();
+        let mut t443 = md(L3PROTO_TCP);
+        t443.port = 443;
+        assert!(dp_match(&dp, &t443, &lists));
+        let mut t80 = md(L3PROTO_TCP);
+        t80.port = 80;
+        assert!(!dp_match(&dp, &t80, &lists));
+        let mut u53 = md(L3PROTO_UDP);
+        u53.port = 53;
+        assert!(!dp_match(&dp, &u53, &lists));
+    }
+
+    #[test]
+    fn dp_match_l4_no_filter_matches_all_categories() {
+        // No L4 filter at all → every empty category matches.
+        let dp = DesyncProfile::default();
+        let lists = ProfileLists::default();
+        let mut u = md(L3PROTO_UDP);
+        u.port = 5353;
+        assert!(dp_match(&dp, &u, &lists));
+        let mut i = md(L3PROTO_ICMP);
+        i.icmp_type = 8;
+        assert!(dp_match(&dp, &i, &lists));
+        let mut g = md(47); // GRE → ipp category
+        g.l3proto = 47;
+        assert!(dp_match(&dp, &g, &lists));
+    }
+
+    #[test]
+    fn dp_match_l7_filter() {
+        let dp = DesyncProfile {
+            filter_l7: L7Mask::parse_list("--filter-l7", "tls").unwrap(),
+            b_filter_l7: true,
+            ..Default::default()
+        };
+        let lists = ProfileLists::default();
+        let mut tls = md(L3PROTO_TCP);
+        tls.l7proto = L7Proto::Tls;
+        assert!(dp_match(&dp, &tls, &lists));
+        let mut http = md(L3PROTO_TCP);
+        http.l7proto = L7Proto::Http;
+        assert!(!dp_match(&dp, &http, &lists));
+    }
+
+    #[test]
+    fn dp_match_applist_filter() {
+        let chrome = vec!["chrome.exe".to_owned(), "firefox.exe".to_owned()];
+        // fast path: filter_applist non-empty + no process_name → reject.
+        let lists = ProfileLists {
+            applists: &[chrome.as_slice()],
+            ..Default::default()
+        };
+        let dp = DesyncProfile {
+            filter_applist: vec!["browsers".to_owned()],
+            ..Default::default()
+        };
+        assert!(!dp_match(&dp, &md(L3PROTO_TCP), &lists));
+        // process in list, neg=false → match.
+        let mut m = md(L3PROTO_TCP);
+        m.process_name = Some("chrome.exe");
+        assert!(dp_match(&dp, &m, &lists));
+        // process not in list, neg=false → reject.
+        let mut m2 = md(L3PROTO_TCP);
+        m2.process_name = Some("calc.exe");
+        assert!(!dp_match(&dp, &m2, &lists));
+        // neg=true flips: in list → reject, not in list → match.
+        let dp_neg = DesyncProfile {
+            filter_applist: vec!["browsers".to_owned()],
+            filter_applist_neg: Some(true),
+            ..Default::default()
+        };
+        assert!(!dp_match(&dp_neg, &m, &lists));
+        assert!(dp_match(&dp_neg, &m2, &lists));
+    }
+
+    #[test]
+    fn dp_match_app_status_filter() {
+        // filter_app_status=known requires a process name.
+        let dp = DesyncProfile {
+            filter_app_status: crate::profile::AppStatus::Known,
+            ..Default::default()
+        };
+        let lists = ProfileLists::default();
+        assert!(!dp_match(&dp, &md(L3PROTO_TCP), &lists)); // no process
+        let mut m = md(L3PROTO_TCP);
+        m.process_name = Some("chrome.exe");
+        assert!(dp_match(&dp, &m, &lists));
+        // filter_app_status=unknown rejects a known process.
+        let dp2 = DesyncProfile {
+            filter_app_status: crate::profile::AppStatus::Unknown,
+            ..Default::default()
+        };
+        assert!(!dp_match(&dp2, &m, &lists));
+        assert!(dp_match(&dp2, &md(L3PROTO_TCP), &lists)); // no process ok
+    }
+
+    #[test]
+    fn dp_match_hostlist_auto_win_and_gate() {
+        let dp = DesyncProfile {
+            hostlist_auto: Some(ListSource::File("auto.txt".to_owned())),
+            ..Default::default()
+        };
+        let lists = ProfileLists::default();
+        // auto + known hostname → wins (gate 2).
+        let mut m = md(L3PROTO_TCP);
+        m.hostname = Some("example.com");
+        assert!(dp_match(&dp, &m, &lists));
+        // auto + no hostname → the auto hostlist counts as a filter
+        // (hostlists_empty=false) and the hostname gate fails → reject.
+        let mut m2 = md(L3PROTO_TCP);
+        m2.hostname = None;
+        assert!(!dp_match(&dp, &m2, &lists));
+    }
+
+    #[test]
+    fn dp_match_hostlist_check() {
+        let reg = ListRegistry::new();
+        let include = reg.register_inline_hostlist(&["example.com".to_owned()]);
+        let dp = DesyncProfile {
+            hl_collection: vec![ListSource::File("hl.txt".to_owned())],
+            ..Default::default()
+        };
+        let lists = ProfileLists {
+            hl_include: &[include],
+            ..Default::default()
+        };
+        // suffix match against the include list.
+        let mut m = md(L3PROTO_TCP);
+        m.hostname = Some("www.example.com");
+        assert!(dp_match(&dp, &m, &lists));
+        // not in the list → reject.
+        let mut m2 = md(L3PROTO_TCP);
+        m2.hostname = Some("other.org");
+        assert!(!dp_match(&dp, &m2, &lists));
+        // no hostname + hostlists present → reject (gate 1).
+        let mut m3 = md(L3PROTO_TCP);
+        m3.hostname = None;
+        assert!(!dp_match(&dp, &m3, &lists));
+    }
+
+    #[test]
+    fn dp_match_ipset_check() {
+        let reg = ListRegistry::new();
+        let (set, bad) = reg.register_inline_ipset(&["10.0.0.0/24".to_owned()]);
+        assert!(bad.is_empty());
+        let dp = DesyncProfile {
+            ips_collection: vec![ListSource::File("ips.txt".to_owned())],
+            ..Default::default()
+        };
+        let lists = ProfileLists {
+            ips_include: &[set],
+            ..Default::default()
+        };
+        let mut m = md(L3PROTO_TCP);
+        m.ip = Some(v4([10, 0, 0, 5]));
+        assert!(dp_match(&dp, &m, &lists));
+        let mut m2 = md(L3PROTO_TCP);
+        m2.ip = Some(v4([192, 168, 1, 1]));
+        assert!(!dp_match(&dp, &m2, &lists));
+    }
+
+    #[test]
+    fn dp_find_first_match_wins() {
+        let dp0 = DesyncProfile {
+            n: 0,
+            pf_tcp: vec![PortFilter::parse("443").unwrap()],
+            ..Default::default()
+        };
+        let dp1 = DesyncProfile {
+            n: 1,
+            ..Default::default()
+        };
+        let lists = ProfileLists::default();
+        let entries = [
+            ProfileEntry {
+                profile: &dp0,
+                lists,
+            },
+            ProfileEntry {
+                profile: &dp1,
+                lists,
+            },
+        ];
+        // TCP 443 → profile 0 (first match in list order).
+        let mut m = md(L3PROTO_TCP);
+        m.port = 443;
+        assert_eq!(dp_find(&entries, &m).unwrap().n, 0);
+        // TCP 80 → profile 0 rejects (pf_tcp), profile 1 matches.
+        let mut m80 = md(L3PROTO_TCP);
+        m80.port = 80;
+        assert_eq!(dp_find(&entries, &m80).unwrap().n, 1);
     }
 }
