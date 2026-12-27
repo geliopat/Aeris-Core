@@ -30,6 +30,16 @@ crc32fast = "=1.5.6"
 # узлов графа — mlua».
 mlua = { version = "=0.12.3", features = ["lua54", "vendored"] }
 
+# Slice 10e (stage 10 CONTRACT): MTProto initial-packet probe
+# (protocol.c:1486-1508 IsMTProto) — ONE AES-256 block encryption.
+# DIRECT pins of nodes ALREADY in the graph (aeris-vmess /
+# aeris-shadowsocks-core chain): ZERO new graph nodes, new EDGES
+# aeris-dpi -> aes / aeris-dpi -> cipher; versions unchanged — see
+# docs/DEPENDENCY-POLICY.md <Учёт новых узлов графа - aeris-dpi
+# (DPI, этап 10, подсрез 10e)>.
+aes = "=0.8.4"
+cipher = "=0.4.4"
+
 # Slice 10a (stage 10 CONTRACT): parameter/profile model + winws2
 # strategy grammar only. Capture (WinDivert FFI) and the Lua runtime
 # land in later slices (10d/10c) with their own dependency

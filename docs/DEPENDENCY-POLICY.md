@@ -418,6 +418,41 @@ Cargo.lock`: единственная запись `+9` строк — паке�
 - `cargo deny check` (advisories/bans/licenses/sources) — exit 0 на
   изменённом графе (27.12).
 
+## Учёт новых рёбер графа — `aeris-dpi` (DPI, этап 10, подсрез 10e)
+
+Подсрез 10e (единца 4c(ii)) вводит в `aeris-dpi` MTProto-пробу
+первого data-пакета (`protocol.c:1486-1508` `IsMTProto`): ОДИН блок
+AES-256 ECB-шифрования счётчика `ctr_add(iv, 3)` с побайтовым
+сравнением `EF EF EF EF`. Использованы крейты RustCrypto:
+
+| Пин (прямой) | Upstream | Лицензия | MSRV узла | Роль в runtime-дереве |
+| --- | --- | --- | --- | --- |
+| `aes =0.8.4` | [RustCrypto/block-ciphers](https://github.com/RustCrypto/block-ciphers) | MIT OR Apache-2.0 | — | AES-256-шифрование одного блока (`Aes256::new_from_slice` + `encrypt_block`) |
+| `cipher =0.4.4` | [RustCrypto/traits](https://github.com/RustCrypto/traits) | MIT OR Apache-2.0 | — | Трейты `KeyInit`/`BlockEncrypt` + тип `Block<T>` |
+
+Присутствие в графе до среза: ДА — оба узла в графе с этапа 6
+(прецеденты объявлений: `aeris-vmess` — секция выше, строка `aes =0.8.4`;
+`aeris-shadowsocks2022` — `aes`/`cipher` как переиспользованные пины).
+**НОЛЬ новых узлов графа**: сверено `git diff -- Cargo.lock` —
+единственная запись `+2` строки: рёбра `aeris-dpi → aes` и
+`aeris-dpi → cipher` в списке зависимостей пакета `aeris-dpi`; версии
+узлов не изменились. API-форма вызова — прецедент
+`aeris-vmess/src/kdf.rs` (`new_from_slice` ровно 32 байта → `Err`
+недостижим, смаплен в `false`).
+
+Примечания:
+
+- **Разрешение минимальное**: лок-граф обновлялся обычным
+  `cargo check` (минимальное разрешение), НЕ `cargo generate-lockfile`
+  — существующие пины не тронуты.
+- **Unsafe-дисциплина**: `aeris-dpi` сохраняет
+  `#![forbid(unsafe_code)]`; `aes`/`cipher` — внешняя безопасная API.
+- **MSRV**: узлы учтены в графе с этапа 6 при том же MSRV 1.89 —
+  совместимость подтверждена сборкой гейтов 10e.
+- `cargo deny check` (advisories/bans/licenses/sources) — exit 0 на
+  изменённом графе (27.12); лицензии покрыты allowlist `deny.toml`
+  (MIT/Apache-2.0).
+
 ## Учёт dev-инструментария измерения покрытия — `cargo-llvm-cov` (D-54)
 
 Инструмент измерения базиса покрытия (D-54: «каждая строчка, каждый файл») —

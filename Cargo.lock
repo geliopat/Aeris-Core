@@ -135,6 +135,8 @@ dependencies = [
 name = "aeris-dpi"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "cipher",
  "crc32fast",
  "flate2",
  "mlua",

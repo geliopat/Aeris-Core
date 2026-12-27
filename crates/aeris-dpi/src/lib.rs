@@ -140,6 +140,15 @@
 //! - [`packet_queue`]: delayed raw-packet queue — parity
 //!   `packet_queue.c/h` + the `rawsend` family (darkmagic.c:2066-
 //!   2085) behind the injectable [`RawSink`] surface;
+//! - [`protocol`]: L7 detection testers — parity `protocol.c`
+//!   (10e-единца 4c(ii)): the probe mechanism (desync.c:22-46),
+//!   HTTP request/reply testers + host extraction + the DPI-
+//!   redirect heuristic, TLS record/handshake lengths + hello
+//!   detection + extension/SNI search, XMPP stream testers,
+//!   `is_bt_handshake`, `is_mtproto` (single AES-256 block, the
+//!   `aes` crate — node already in the graph, zero new nodes);
+//!   the UDP probe surface (QUIC/DNS/DTLS/WireGuard/...) is a
+//!   later unit;
 //! - [`ipcache`]: address-keyed cache — parity `ipcacheFind`/
 //!   `ipcacheTouch`/`ipcachePurgeRateLimited` (pools.c:973-1209):
 //!   find-or-touch with boot-second timestamps, rate-limited
@@ -316,6 +325,7 @@ pub mod lua;
 pub mod lua_runtime;
 pub mod packet_queue;
 pub mod profile;
+pub mod protocol;
 pub mod ranges;
 pub mod reasm;
 pub mod sources;
