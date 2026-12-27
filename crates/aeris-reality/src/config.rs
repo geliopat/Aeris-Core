@@ -70,11 +70,16 @@ impl RealityConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidShortId`] if the string is not valid hex
-    /// or longer than 16 characters.
+    /// Returns [`Error::InvalidShortId`] if the string is not valid hex,
+    /// longer than 16 characters, or has an odd number of characters
+    /// (parity Xray: a short id is a whole number of bytes; an odd hex
+    /// length is a configuration defect, never silently truncated).
     pub fn parse_short_id(raw: &str) -> Result<[u8; 8], Error> {
         let t = raw.trim();
         if t.len() > 16 {
+            return Err(Error::InvalidShortId);
+        }
+        if !t.len().is_multiple_of(2) {
             return Err(Error::InvalidShortId);
         }
         if !t.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -171,6 +176,20 @@ mod tests {
     #[test]
     fn parse_short_id_too_long_fails() {
         assert!(RealityConfig::parse_short_id("0123456789abcdef0").is_err());
+    }
+
+    #[test]
+    fn parse_short_id_odd_length_fails() {
+        // Parity Xray: a short id is a whole number of bytes; an odd
+        // hex length is rejected, never silently truncated (audit
+        // REALITY-PAR-1).
+        assert!(RealityConfig::parse_short_id("abc").is_err());
+        assert!(RealityConfig::parse_short_id("a").is_err());
+        assert!(RealityConfig::parse_short_id("0123456789abcde").is_err());
+        // The even-length neighbours of each rejected case still parse.
+        assert!(RealityConfig::parse_short_id("ab").is_ok());
+        assert!(RealityConfig::parse_short_id("02").is_ok());
+        assert!(RealityConfig::parse_short_id("0123456789abcdef").is_ok());
     }
 
     #[test]
