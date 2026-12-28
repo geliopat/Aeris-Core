@@ -2173,9 +2173,10 @@ fn stub_registry_surface() {
     // 10e-единца 6г(i): the three position-marker names left it too;
     // 10e-единца 6г(ii-a): the four send/info/tls names left it;
     // 10e-единца 6д(i): the four timer names left it;
-    // 10e-единца 6д(iii-b): `conntrack_feed` left it — remaining:
-    // the six crypto stubs (UDP-единица/10f), `get_ifaddrs` (10g))
-    assert_eq!(STUB_FUNCTIONS.len(), 7);
+    // 10e-единца 6д(iii-b): `conntrack_feed` left it;
+    // 10g-5а: the six crypto names left it — remaining:
+    // `get_ifaddrs` (10g-5б))
+    assert_eq!(STUB_FUNCTIONS.len(), 1);
     // the 6б/6в/6г(i)/6г(ii-a)/6д(i) families are registered as REAL
     // functions: calling them outside a run raises their own errors,
     // NOT the stub error
@@ -2212,6 +2213,15 @@ fn stub_registry_surface() {
         // REAL function — the zero-arg call raises its own argc
         // error, NOT the stub error
         "conntrack_feed",
+        // 10g-5а: the crypto host family is registered as REAL
+        // functions — the zero/one-arg calls raise their own argc
+        // errors, NOT the stub error
+        "bcryptorandom",
+        "hash",
+        "aes",
+        "aes_gcm",
+        "aes_ctr",
+        "hkdf",
     ] {
         assert!(
             matches!(global(&rt, name), Value::Function(_)),

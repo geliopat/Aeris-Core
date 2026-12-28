@@ -370,16 +370,6 @@ fn require_integer_arg(args: &Variadic<Value>, idx: usize) -> LuaResult<i64> {
     }
 }
 
-/// Parity `lua_toboolean` (lua.c:3901): nil/false → false, everything
-/// else → true (the same semantics as the desync_lua flag reader).
-fn lua_toboolean(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Nil) => false,
-        Some(Value::Boolean(b)) => *b,
-        Some(_) => true,
-    }
-}
-
 /// Register the 6д(i) timer family (replacing the four 10c stubs):
 /// `timer_set`/`timer_del`/`timer_info`/`timer_enum` over the pool
 /// holder + the clock holder (parity `params.timers` +
@@ -420,8 +410,9 @@ pub fn register_timer_functions(
                         "invalid timer period. must be >=10 ms".to_string(),
                     ));
                 }
-                // parity :3901: argc>=4 && lua_toboolean
-                let oneshot = args.len() >= 4 && lua_toboolean(args.get(3));
+                // parity :3901: argc>=4 && lua_toboolean (the shared
+                // coercion grammar — lua_runtime)
+                let oneshot = args.len() >= 4 && crate::lua_runtime::lua_toboolean(args.get(3));
                 // parity :3903-3920: the function resolution — a
                 // string names a global, a function passes through
                 let func = match &args[1] {

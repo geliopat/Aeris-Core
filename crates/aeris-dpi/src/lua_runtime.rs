@@ -59,10 +59,11 @@
 //! an injected UTC offset, default 0 — std has no tz database and
 //! unsafe/Win32 FFI are forbidden).
 //!
-//! The packet/crypto/timer family is registered as typed stubs: the
+//! The residual stub surface is `get_ifaddrs` alone (10g-5б): the
 //! registry surface and the existence check are parity-complete, but
-//! calling a stub raises an honest "not bound in this slice" error
-//! (implementation lands with the packet path, slices 10e/10f).
+//! calling a stub raises an honest "not bound in this slice" error.
+//! The packet/timer families landed in 10e (6б-6д); the crypto family
+//! landed in 10g-5а (D-g6, `lua_crypto`).
 //!
 //! ## Documented divergences (beyond lib.rs notes 16–21)
 //!
@@ -85,7 +86,10 @@
 //!   seeded `srandom(time(NULL))`; Aeris uses xoshiro256** seeded
 //!   from `SystemTime` + pid + stack address. Same class (time-
 //!   seeded, non-crypto), byte-level parity impossible by design.
-//!   `bcryptorandom` (crypto) is a stub until 10e/10f.
+//!   `bcryptorandom` (crypto) is REAL since 10g-5а — the aws-lc-rs
+//!   CSPRNG (the Windows OS class: BCryptGenRandom — parity the
+//!   reference Cygwin getrandom source; helpers.c fill_crypto_
+//!   random_bytes).
 //! - **ntop IPv6 formatting**: RFC 5952 compression (longest zero
 //!   run ≥ 2, leftmost on ties, lowercase, no leading zeros) plus
 //!   the `::ffff:a.b.c.d` v4-mapped form; the reference uses the
@@ -125,6 +129,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::desync_lua;
+use crate::lua_crypto;
 use crate::timer;
 
 use mlua::{
@@ -549,7 +554,9 @@ const BIT_MASK_48: i64 = 0xFFFF_FFFF_FFFF;
 /// integer value convert; everything else raises. Non-integral,
 /// non-finite, or out-of-range numbers raise the PUC `interror`
 /// text (divergence note: wrong-TYPE wording is mlua's — lib.rs 21).
-fn as_integer(v: &Value) -> LuaResult<i64> {
+/// `pub(crate)`: the 10g-5а crypto host functions (lua_crypto.rs)
+/// share the coercion grammar.
+pub(crate) fn as_integer(v: &Value) -> LuaResult<i64> {
     match v {
         Value::Integer(i) => Ok(*i),
         Value::Number(n) => {
@@ -601,13 +608,27 @@ pub(crate) fn as_coerced_bytes(v: &Value) -> LuaResult<Vec<u8>> {
 /// Parity `lua_reqlstring`/`lua_reqstring`: strict LUA_TSTRING.
 /// The bytes are copied out: LuaString borrows from the Lua state,
 /// and a borrowed view would dangle across state operations.
-fn as_strict_bytes(v: &Value) -> LuaResult<Vec<u8>> {
+/// `pub(crate)`: the 10g-5а crypto host functions (lua_crypto.rs)
+/// share the strict grammar.
+pub(crate) fn as_strict_bytes(v: &Value) -> LuaResult<Vec<u8>> {
     match v {
         Value::String(s) => Ok(s.as_bytes().to_vec()),
         other => Err(LuaError::RuntimeError(format!(
             "string expected, got {}",
             other.type_name()
         ))),
+    }
+}
+
+/// Parity `lua_toboolean` (lua.c:3901 timer family, lua.c:654/682
+/// crypto family): nil/false → false; everything else (including 0
+/// and "") → true. `pub(crate)`: the 6д(i) timer family (timer.rs)
+/// and the 10g-5а crypto family share the coercion grammar.
+pub(crate) fn lua_toboolean(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Nil) => false,
+        Some(Value::Boolean(b)) => *b,
+        Some(_) => true,
     }
 }
 
@@ -1042,13 +1063,10 @@ fn bare_script_error_text(e: &LuaError) -> String {
 /// (owner decision, journal «10c — ПЛАН» п.8; implementation lands
 /// with the packet path, slices 10e/10f).
 const STUB_FUNCTIONS: &[&str] = &[
-    // crypto
-    "bcryptorandom",
-    "hash",
-    "aes",
-    "aes_gcm",
-    "aes_ctr",
-    "hkdf",
+    // NOTE (10g-5а, D-g6): the crypto family (`bcryptorandom`/`hash`/
+    // `aes`/`aes_gcm`/`aes_ctr`/`hkdf` — 6 names) LEFT this list —
+    // the real implementations landed in `lua_crypto::register_
+    // crypto_functions`.
     // NOTE (10e-единца 6б): the packet-control family (`instance_cutoff`/
     // `lua_cutoff`/`execution_plan`/`execution_plan_cancel`/`raw_packet`)
     // LEFT this list — the real implementations landed in
@@ -1443,6 +1461,11 @@ impl LuaRuntime {
             self.lua_states.clone(),
         )
         .expect("conntrack host functions");
+        // 10g-5а (D-g6): the residual crypto family (`bcryptorandom`/
+        // `hash`/`aes`/`aes_gcm`/`aes_ctr`/`hkdf` — parity lua.c:
+        // 558-775) — the six names left the stub list; the stateless
+        // family needs no holders.
+        lua_crypto::register_crypto_functions(&self.lua).expect("crypto host functions");
         // parity lua_init_static_modules: NEVER (no interpreter mode,
         // divergence 17). Metatables: mlua userdata __gc is automatic.
 

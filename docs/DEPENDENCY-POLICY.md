@@ -573,3 +573,41 @@ path = "../aeris-dpi" }`), прецеденты записей 10b/10c/10e.
   изменённом графе (28.12); внешних лицензий не появилось (ребро
   внутреннее; WinDivert.dll — отдельная загрузка, R10-D2/R10-D3).
 
+## Учёт новых рёбер графа — `aeris-dpi` (DPI, этап 10, подъединица 10g-5а)
+
+Подъединица 10g-5а (крипто-семья, решение D-g6) вводит в `aeris-dpi`
+шесть Lua-хост-функций паритета `lua.c:558-775` (`bcryptorandom`/
+`hash`/`aes`/`aes_gcm`/`aes_ctr`/`hkdf`) с ручными крипто-конструкциями:
+GCM — собственная транскрипция NIST SP 800-38D поверх `ghash` +
+`aes`/`cipher` (референс `gcm.c` валидирует ЛЮБУЮ ненулевую длину IV,
+тогда как `aes-gcm` 0.10.3 пинит nonce на этапе компиляции); CTR —
+полный 128-бит BE-инкремент `Ctr128BE`; HKDF — RFC 5869 с выбором
+дайджеста SHA-224/SHA-256; CSPRNG — `aws-lc-rs::rand::fill` (класс
+BCryptGenRandom на Windows — тот же класс, что у референса).
+Использованы крейты:
+
+| Пин (прямой) | Upstream | Лицензия | Присутствие в графе до подъединицы |
+| --- | --- | --- | --- |
+| `ctr =0.9.2` | [RustCrypto/block-modes](https://github.com/RustCrypto/block-modes) | MIT OR Apache-2.0 | ДА — цепочка `aes-gcm 0.10.3 → ctr` и ребро `aeris-shadowsocks-core → ctr` (этап 6) |
+| `ghash =0.5.1` | [RustCrypto/universal-hashes](https://github.com/RustCrypto/universal-hashes) | Apache-2.0 OR MIT | ДА — ребро `aes-gcm 0.10.3 → ghash` (этап 6) |
+| `aws-lc-rs =1.20.0` | [aws/aws-lc-rs](https://github.com/aws/aws-lc-rs) | ISC AND (Apache-2.0 OR ISC) | ДА — прецедент D-30 (`aeris-dns` DHCP CSPRNG и ~16 других узлов графа) |
+
+**НОЛЬ новых узлов графа**: сверено `git diff -- Cargo.lock` — ровно
++3 строки: рёбра `aeris-dpi → ctr`, `aeris-dpi → ghash`,
+`aeris-dpi → aws-lc-rs` в списке зависимостей пакета `aeris-dpi`;
+версии узлов не изменились. `aes`/`cipher`/`hmac`/`sha2` переиспользуют
+пины секций «aeris-vmess»/«QUIC-ядро» — новых прямых рёбер под них нет.
+
+Примечания:
+
+- **Разрешение минимальное**: лок-граф обновлялся обычным
+  `cargo check` (минимальное разрешение), НЕ `cargo generate-lockfile`.
+- **Unsafe-дисциплина**: `aeris-dpi` сохраняет
+  `#![forbid(unsafe_code)]`; ctr/ghash/aws-lc-rs — внешняя безопасная
+  API (ручная GCM-транскрипция — безопасный Rust поверх trait-методов).
+- **Лицензии**: все три узла уже в графе и покрыты allowlist
+  `deny.toml` (проверено `cargo deny check` на изменённом графе).
+- **MSRV**: узлы в графе с этапа 6 (`ctr`/`ghash`) и с более раннего
+  среза (`aws-lc-rs`, D-30) при том же MSRV 1.89 — совместимость
+  подтверждена сборкой гейтов 10g-5а.
+

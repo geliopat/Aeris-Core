@@ -392,6 +392,13 @@ pub mod ipset;
 pub mod l7;
 pub mod lists;
 pub mod lua;
+// 10g-5а (D-g6): the residual crypto host family (hash/aes/aes_gcm/
+// aes_ctr/hkdf/bcryptorandom — parity lua.c:558-775); the six names
+// left the stub list. Pure-Rust crypto over the in-graph nodes
+// (aes/cipher/hmac/sha2/aes-gcm/ctr/ghash/aws-lc-rs — zero new graph
+// nodes; decision D-g6-разрешение: HKDF — RFC 5869 transcription,
+// GCM — manual NIST SP 800-38D construction over ghash+aes).
+pub mod lua_crypto;
 pub mod lua_runtime;
 pub mod packet_queue;
 pub mod pipeline;
