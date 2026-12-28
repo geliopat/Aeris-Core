@@ -404,6 +404,7 @@ pub mod reasm;
 pub mod sources;
 pub mod timer;
 pub mod tokenizer;
+pub mod watchdog;
 pub mod windivert_filter;
 pub mod zstream;
 
