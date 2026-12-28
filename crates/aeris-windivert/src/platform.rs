@@ -1104,7 +1104,14 @@ impl WinDivertHandle {
         }
         let mut recv_len: u32 = 0;
         let mut address = Address::zeroed();
-        let mut addr_len: u32 = 0;
+        // pAddrLen is `[in,out]` (pinned windivert.h §5.6): INITIALLY
+        // the length of the pAddr buffer in bytes (the driver rejects a
+        // zero-length buffer — ERROR_INVALID_PARAMETER), updated on
+        // completion to the bytes actually written. The 10g-7б live
+        // run exposed the zero-initialisation bug (a busy loop of
+        // immediate recv failures — received=0, recv_err flooding);
+        // the fix rides the send_ex discipline (`Address::RAW_LEN`).
+        let mut addr_len: u32 = Address::RAW_LEN as u32;
         // SAFETY: live handle owned exclusively by this value; `buffer`,
         // `recv_len`, `address` and `addr_len` outlive the call; the
         // overlapped pointer (when Some) follows the documented caller
@@ -1192,7 +1199,13 @@ impl WinDivertHandle {
         };
         let mut recv_len: u32 = 0;
         let mut address = Address::zeroed();
-        let mut addr_len: u32 = 0;
+        // pAddrLen is `[in,out]` (pinned windivert.h §5.6): INITIALLY
+        // the length of the pAddr buffer in bytes (a zero-length buffer
+        // is rejected — ERROR_INVALID_PARAMETER), updated on completion
+        // to the bytes actually written. The 10g-7б live run exposed
+        // the zero-initialisation bug (the recv_ex discipline:
+        // `Address::RAW_LEN`).
+        let mut addr_len: u32 = Address::RAW_LEN as u32;
         // SAFETY: live handle owned exclusively by this value; `buffer`,
         // the out-params and `overlapped` (with `event`) are live values
         // for the duration of the call; the driver writes at most
@@ -1747,5 +1760,163 @@ mod tests {
         // content).
         let err = WinDivertError::HandleClosed;
         assert_eq!(err.to_string(), "WinDivert handle is closed");
+    }
+
+    // -- pAddrLen input contract regression (10g-7б live ELEVATED run) ------
+
+    /// Regression (10g-7б): `pAddrLen` is `[in,out]` (pinned
+    /// windivert.h §5.6) — the caller MUST initialise it to the address
+    /// buffer length; the driver updates it to the bytes written. A zero
+    /// input is rejected by the driver (ERROR_INVALID_PARAMETER) — the
+    /// 10g-7б live run exposed exactly that busy loop: every receive
+    /// fails immediately (received=0, recv_err flooding ~50k/s). The
+    /// fake table below captures the INPUT value each Ex call declares.
+    #[test]
+    fn ex_calls_declare_the_address_buffer_length() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static ADDR_LEN_DECLARED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+        unsafe extern "system" fn fake_recv_ex(
+            _handle: Handle,
+            _packet: *mut c_void,
+            _packet_len: u32,
+            recv_len: *mut u32,
+            _flags: u64,
+            _addr: *mut Address,
+            addr_len: *mut u32,
+            _overlapped: *mut c_void,
+        ) -> i32 {
+            // SAFETY: the handle methods own the out-pointers for the
+            // duration of the call.
+            unsafe {
+                ADDR_LEN_DECLARED.store(u64::from(*addr_len), Ordering::SeqCst);
+                *recv_len = 4;
+            }
+            1
+        }
+
+        unsafe extern "system" fn fake_send_ex(
+            _handle: Handle,
+            _packet: *const c_void,
+            _packet_len: u32,
+            send_len: *mut u32,
+            _flags: u64,
+            _addr: *const Address,
+            addr_len: u32,
+            _overlapped: *mut c_void,
+        ) -> i32 {
+            ADDR_LEN_DECLARED.store(u64::from(addr_len), Ordering::SeqCst);
+            // SAFETY: the handle method owns the out-pointer for the
+            // duration of the call.
+            unsafe { *send_len = 4 };
+            1
+        }
+
+        // The remaining table entries are inert (this test never
+        // reaches them).
+        unsafe extern "system" fn inert_open(_: *const i8, _: i32, _: i16, _: u64) -> Handle {
+            0x1234 as Handle
+        }
+        unsafe extern "system" fn inert_recv(
+            _: Handle,
+            _: *mut c_void,
+            _: u32,
+            _: *mut u32,
+            _: *mut Address,
+        ) -> i32 {
+            1
+        }
+        unsafe extern "system" fn inert_send(
+            _: Handle,
+            _: *const c_void,
+            _: u32,
+            _: *mut u32,
+            _: *const Address,
+        ) -> i32 {
+            1
+        }
+        unsafe extern "system" fn inert_shutdown(_: Handle, _: u32) -> i32 {
+            1
+        }
+        unsafe extern "system" fn inert_close(_: Handle) -> i32 {
+            1
+        }
+        unsafe extern "system" fn inert_set_param(_: Handle, _: u32, _: u64) -> i32 {
+            1
+        }
+        unsafe extern "system" fn inert_get_param(_: Handle, _: u32, _: *mut u64) -> i32 {
+            1
+        }
+
+        let library = WinDivertLibrary {
+            module: ptr::null_mut(),
+            fns: WinDivertFns {
+                open: inert_open,
+                recv: inert_recv,
+                recv_ex: fake_recv_ex,
+                send: inert_send,
+                send_ex: fake_send_ex,
+                shutdown: inert_shutdown,
+                close: inert_close,
+                set_param: inert_set_param,
+                get_param: inert_get_param,
+            },
+        };
+        let handle = WinDivertHandle {
+            library,
+            handle: Some(0x1234 as Handle),
+        };
+
+        // recv_ex (the flag-augmented receive path).
+        let mut buf = [0u8; 64];
+        ADDR_LEN_DECLARED.store(u64::MAX, Ordering::SeqCst);
+        let outcome = handle
+            .recv_ex(&mut buf, HandleFlags::empty(), None)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ExOutcome::Completed {
+                len: 4,
+                address: Address::zeroed()
+            }
+        );
+        assert_eq!(
+            ADDR_LEN_DECLARED.load(Ordering::SeqCst),
+            Address::RAW_LEN as u64,
+            "recv_ex must declare pAddrLen = Address::RAW_LEN on input"
+        );
+
+        // recv_sliced (the runtime overlapped receive path — the live
+        // 10g-7б failure mode).
+        ADDR_LEN_DECLARED.store(u64::MAX, Ordering::SeqCst);
+        let outcome = handle
+            .recv_sliced(&mut buf, std::time::Duration::from_millis(50))
+            .unwrap();
+        assert!(matches!(outcome, SliceOutcome::Packet { len: 4, .. }));
+        assert_eq!(
+            ADDR_LEN_DECLARED.load(Ordering::SeqCst),
+            Address::RAW_LEN as u64,
+            "recv_sliced must declare pAddrLen = Address::RAW_LEN on input"
+        );
+
+        // send_ex (the injection discipline — the reference pattern the
+        // receive paths now ride).
+        ADDR_LEN_DECLARED.store(u64::MAX, Ordering::SeqCst);
+        let outcome = handle
+            .send_ex(&buf, &Address::zeroed(), HandleFlags::empty(), None)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ExOutcome::Completed {
+                len: 4,
+                address: Address::zeroed()
+            }
+        );
+        assert_eq!(
+            ADDR_LEN_DECLARED.load(Ordering::SeqCst),
+            Address::RAW_LEN as u64,
+            "send_ex must declare addrLen = Address::RAW_LEN"
+        );
     }
 }
