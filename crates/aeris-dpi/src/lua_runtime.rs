@@ -552,11 +552,12 @@ fn resolve_guarded(raw: &str, writable_dir: Option<&Path>) -> Result<PathBuf, Dp
 const BIT_MASK_48: i64 = 0xFFFF_FFFF_FFFF;
 
 /// Parity `luaL_checkinteger`: integers pass; floats with an exact
-/// integer value convert; everything else raises. Non-integral,
-/// non-finite, or out-of-range numbers raise the PUC `interror`
-/// text (divergence note: wrong-TYPE wording is mlua's — lib.rs 21).
-/// `pub(crate)`: the 10g-5а crypto host functions (lua_crypto.rs)
-/// share the coercion grammar.
+/// integer value convert; NUMERIC STRINGS coerce (10g-16ж parity
+/// fix — see [`str2int_coerce`]); everything else raises.
+/// Non-integral, non-finite, or out-of-range numbers raise the PUC
+/// `interror` text (divergence note: wrong-TYPE wording is mlua's —
+/// lib.rs 21). `pub(crate)`: the 10g-5а crypto host functions
+/// (lua_crypto.rs) share the coercion grammar.
 pub(crate) fn as_integer(v: &Value) -> LuaResult<i64> {
     match v {
         Value::Integer(i) => Ok(*i),
@@ -573,11 +574,167 @@ pub(crate) fn as_integer(v: &Value) -> LuaResult<i64> {
                 Ok(*n as i64)
             }
         }
+        // 10g-16ж: PUC `luaL_checkinteger` → `lua_tointegerx` →
+        // `tointeger` → `luaV_tointeger` → `l_strton` converts
+        // NUMERIC STRINGS (luaO_str2num). The reference proved it
+        // live: the `--lua-desync` arg values are strings
+        // (lua.c:1814-1840), so `tcp_ts=-600000` rides into
+        // `u32add` as a string — the strict extraction rejected it
+        // and the silent Err→PASS (desync.rs:4013) broke the whole
+        // fake→multisplit chain (the ALT15 youtube parity gap).
+        Value::String(s) => str2int_coerce(&s.as_bytes()[..]).ok_or_else(|| {
+            LuaError::RuntimeError(format!("integer expected, got {}", v.type_name()))
+        }),
         other => Err(LuaError::RuntimeError(format!(
             "integer expected, got {}",
             other.type_name()
         ))),
     }
+}
+
+/// The PUC string-coercion grammar behind [`as_integer`] (10g-16ж):
+/// `luaO_str2num` (lobject.c) = `l_str2int` first, the float path
+/// (`l_str2d`) on overflow/failure, then `luaV_flttointeger` floor
+/// (`LUA_FLOORN2I`) with the `lua_numbertointeger` range check.
+///
+/// Documented approximations (the arg-table values are plain decimal
+/// tokens in practice — lua.c:1814-1840 pushes the raw token text):
+/// - `l_str2int`: leading spaces, sign, decimal (u64 overflow → the
+///   float path, parity `MAXBY10`/`MAXLASTD`) or `0x`/`0X` hex
+///   (the C unsigned accumulation wraps silently — parity); trailing
+///   spaces skipped; full consumption required.
+/// - `l_str2d`: a string carrying 'n'/'N' anywhere is rejected
+///   (parity — kills inf/nan); the decimal float (sign/digits/
+///   fraction/exponent) parses; hex floats and the locale decimal
+///   comma are NOT reproduced (divergence — unreachable from the
+///   arg tokens); trailing characters reject (the parity quirk:
+///   strtod's endptr does not skip trailing spaces on the float
+///   path, unlike `l_str2int`).
+/// - the float result floors toward -inf and must fit `i64`
+///   (`lua_numbertointeger` range check).
+fn str2int_coerce(bytes: &[u8]) -> Option<i64> {
+    // parity lisspace: ' ', \t, \n, \v (0x0B), \f (0x0C), \r
+    let is_space = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | b'\x0B' | b'\x0C' | b'\r');
+    let mut i = 0;
+    while i < bytes.len() && is_space(bytes[i]) {
+        i += 1;
+    }
+    // parity: l_str2d receives the string WITH the sign (strtod parses
+    // it) — the float token must keep it
+    let body_start = i;
+    let mut neg = false;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        neg = bytes[i] == b'-';
+        i += 1;
+    }
+    // -- l_str2int ------------------------------------------------------
+    if i + 1 < bytes.len() && bytes[i] == b'0' && matches!(bytes[i + 1], b'x' | b'X') {
+        i += 2;
+        let start = i;
+        let mut acc: u64 = 0;
+        while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+            // parity: the C unsigned accumulation wraps silently
+            acc = acc
+                .wrapping_mul(16)
+                .wrapping_add(u64::from(if bytes[i].is_ascii_digit() {
+                    bytes[i] - b'0'
+                } else {
+                    (bytes[i] | 0x20) - b'a' + 10
+                }));
+            i += 1;
+        }
+        if i != start {
+            while i < bytes.len() && is_space(bytes[i]) {
+                i += 1;
+            }
+            if i == bytes.len() {
+                let mag = if neg { acc.wrapping_neg() } else { acc };
+                return Some(mag as i64);
+            }
+        }
+    } else {
+        // decimal
+        const MAXBY10: u64 = 922_337_203_685_477_580; // i64::MAX / 10
+        const MAXLASTD: u64 = 7; // i64::MAX % 10
+        let start = i;
+        let mut acc: u64 = 0;
+        let mut overflow = false;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            let d = u64::from(bytes[i] - b'0');
+            // parity: the overflow gate (MAXBY10/MAXLASTD + neg bound)
+            if acc >= MAXBY10 && (acc > MAXBY10 || d > MAXLASTD + u64::from(neg)) {
+                overflow = true;
+            }
+            acc = acc.wrapping_mul(10).wrapping_add(d);
+            i += 1;
+        }
+        if i != start && !overflow {
+            while i < bytes.len() && is_space(bytes[i]) {
+                i += 1;
+            }
+            if i == bytes.len() {
+                let mag = if neg { acc.wrapping_neg() } else { acc };
+                return Some(mag as i64);
+            }
+        }
+    }
+    // -- l_str2d (float path) + floor ------------------------------------
+    // parity: 'n'/'N' anywhere rejects (inf/nan)
+    if bytes.iter().any(|c| *c == b'n' || *c == b'N') {
+        return None;
+    }
+    let start = body_start;
+    // grammar gate: sign, digits, optional fraction, optional exponent
+    let mut j = start;
+    if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+        j += 1;
+    }
+    let mut digits = false;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+        digits = true;
+    }
+    if j < bytes.len() && bytes[j] == b'.' {
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+            digits = true;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    if j < bytes.len() && matches!(bytes[j], b'e' | b'E') {
+        let mut k = j + 1;
+        if k < bytes.len() && matches!(bytes[k], b'+' | b'-') {
+            k += 1;
+        }
+        let mut edigits = false;
+        while k < bytes.len() && bytes[k].is_ascii_digit() {
+            k += 1;
+            edigits = true;
+        }
+        if edigits {
+            j = k;
+        }
+    }
+    // parity quirk: the float path requires FULL consumption (the
+    // strtod endptr does not skip trailing spaces)
+    if j != bytes.len() {
+        return None;
+    }
+    let token = std::str::from_utf8(&bytes[start..j]).ok()?;
+    let n: f64 = token.parse().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    // luaV_flttointeger: LUA_FLOORN2I floors toward -inf
+    let f = n.floor();
+    // lua_numbertointeger: [-2^63, 2^63)
+    if f < i64::MIN as f64 || f >= (i64::MAX as f64) + 1.0 {
+        return None;
+    }
+    Some(f as i64)
 }
 
 /// Number rendering for coerced strings (parity `lua_tolstring` on

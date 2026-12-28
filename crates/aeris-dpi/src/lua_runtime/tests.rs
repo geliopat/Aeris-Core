@@ -1305,6 +1305,78 @@ fn u_add_family_parity() {
     );
 }
 
+/// 10g-16ж паритет: PUC `luaL_checkinteger` конвертирует ЧИСЛОВЫЕ
+/// СТРОКИ (lua_tointegerx → luaV_tointeger → l_strton → luaO_str2num).
+/// Значения `--lua-desync` аргументов — строки (lua.c:1814-1840),
+/// поэтому `tcp_ts=-600000` приходит в `u32add` строкой; строгая
+/// экстракция отвергала её и тихий Err→PASS (desync.rs:4013) рвал
+/// живую цепочку fake→multisplit (ALT15 youtube паритет-гэп).
+#[test]
+fn as_integer_numeric_string_coercion_parity() {
+    let rt = inited_runtime();
+    // десятичная строка — точный живой кейс (tcp_ts=-600000):
+    // u32add(1, -600000) = (-599999) & 0xFFFFFFFF
+    assert_eq!(eval_i64(&rt, "return u32add(1, '-600000')"), 4294367297);
+    // пробелы (грамматика l_str2int: leading + trailing)
+    assert_eq!(eval_i64(&rt, "return u8add(1, ' 2 ')"), 3);
+    // hex-строка (0x-грамматика)
+    assert_eq!(eval_i64(&rt, "return bitand('0xF', '0x3')"), 3);
+    // float-строка → floor (LUA_FLOORN2I)
+    assert_eq!(eval_i64(&rt, "return u8add(1, '2.9')"), 3);
+    // floor(-2.5) = -3 → u8-маска
+    assert_eq!(eval_i64(&rt, "return u8add(0, '-2.5')"), 253);
+    // границы i64 через строку: i64::MAX проходит конверсию (гейт
+    // ширины срабатывает позже), переполнение → float-путь → вне
+    // диапазона → ошибка
+    assert_eq!(
+        eval_err_text(&rt, "return u48add('9223372036854775807')"),
+        "out of range"
+    );
+    assert_eq!(
+        eval_err_text(&rt, "return u48add('-9223372036854775808')"),
+        "out of range"
+    );
+    assert_eq!(
+        eval_err_text(&rt, "return u8add('9223372036854775808')"),
+        "integer expected, got string"
+    );
+    assert_eq!(
+        eval_err_text(&rt, "return u8add('99999999999999999999')"),
+        "integer expected, got string"
+    );
+    // нечисловые строки — по-прежнему ошибка (существующие пины
+    // 'x'-тестов остаются зелёными)
+    assert_eq!(
+        eval_err_text(&rt, "return u8add('x')"),
+        "integer expected, got string"
+    );
+    // inf/nan отвергаются ('n'/'N' где угодно — паритет l_str2d)
+    assert_eq!(
+        eval_err_text(&rt, "return u8add('inf')"),
+        "integer expected, got string"
+    );
+    assert_eq!(
+        eval_err_text(&rt, "return u8add('nan')"),
+        "integer expected, got string"
+    );
+    // хвостовой мусор — ошибка
+    assert_eq!(
+        eval_err_text(&rt, "return u8add('2abc')"),
+        "integer expected, got string"
+    );
+    // паритетный каприз: хвостовой пробел ПОСЛЕ float отвергается
+    // (strtod endptr не пропускает пробелы на float-пути)
+    assert_eq!(
+        eval_err_text(&rt, "return u8add('2.5 ')"),
+        "integer expected, got string"
+    );
+    // пустая строка — ошибка
+    assert_eq!(
+        eval_err_text(&rt, "return u8add('')"),
+        "integer expected, got string"
+    );
+}
+
 #[test]
 fn bu_write_family_parity() {
     let rt = inited_runtime();

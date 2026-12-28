@@ -1360,7 +1360,7 @@ fn tls_ch_record_sni_padded(host: &[u8], pad_len: usize) -> Vec<u8> {
     // байты (содержимое не важно, важна длина).
     let mut pad_ext = vec![0x1E, 0x5E]; // тип 7758 (произвольный)
     pad_ext.extend_from_slice(&(pad_len as u16).to_be_bytes());
-    pad_ext.extend(std::iter::repeat(0xA5).take(pad_len));
+    pad_ext.extend(std::iter::repeat_n(0xA5, pad_len));
     // handshake body
     let mut hs = vec![0x01];
     hs.extend_from_slice(&[0x00, 0x00, 0x00]); // len24 placeholder
@@ -1446,11 +1446,7 @@ fn run_tcp_host_drop_with_tape(
         engine.engine_step();
     }
     let stats = engine.stats();
-    let tape: Vec<String> = sink
-        .lines()
-        .into_iter()
-        .map(|(_lvl, _c, m)| m)
-        .collect();
+    let tape: Vec<String> = sink.lines().into_iter().map(|(_lvl, _c, m)| m).collect();
     (stats.packets_dropped, transport.borrow().sent.len(), tape)
 }
 
@@ -1491,15 +1487,203 @@ fn alt15_youtube_segmented_ch_multisplit_must_fire() {
     for line in &tape {
         eprintln!("DIAG TAPE | {line}");
     }
-    let tape_tail: Vec<&str> = tape
-        .iter()
-        .map(|s| s.as_str())
-        .collect::<Vec<&str>>()[tape.len().saturating_sub(30)..]
+    let tape_tail: Vec<&str> = tape.iter().map(|s| s.as_str()).collect::<Vec<&str>>()
+        [tape.len().saturating_sub(30)..]
         .to_vec();
     assert!(
         dropped >= 1,
         "ALT15 segmented CH: multisplit must drop the original \
          (dropped={dropped}, sent={sent}); split/not-acting lines: {split_lines:?}; \
          tape tail: {tape_tail:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10g-16ж: ALT15 youtube — TCP-опции в сегментах (live-эквивалент).
+//
+// LIVE-лента (окно C, NO_INBOUND): fake на TCP-пакетах давал DLOG-дампы,
+// но НИКОГДА не логировал rawsend_result — ошибка внутри
+// rawsend_payload_segmented глушилась драйвером тихим PASS
+// (desync.rs:4013) и обрывала цепочку (multisplit не вызывался).
+// UDP-профили (fake_1/fake_6) — rawsend_result=true.
+//
+// Отличие репро от живого: сегменты ЖИВЫХ пакетов несут TCP timestamp
+// опцию (Windows ставит TS на каждый сегмент); репро-пакеты — голый
+// 40-байтовый заголовок. Гипотеза: путь сегментации/reconstruct
+// падает на dissect с tcp.options.
+// ---------------------------------------------------------------------------
+
+/// IPv4/TCP сегмент с TCP timestamp-опцией (NOP NOP TS) — как в живом
+/// трафике Windows. Data offset = 8 (32-байтовый TCP-заголовок:
+/// 20 база + 12 опций).
+#[allow(clippy::too_many_arguments)]
+fn v4_tcp_ts(
+    sport: u16,
+    dport: u16,
+    src: [u8; 4],
+    dst: [u8; 4],
+    flags: u8,
+    seq: u32,
+    ack: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut p = vec![0u8; 52 + payload.len()];
+    p[0] = 0x45;
+    let total = (52 + payload.len()) as u16;
+    p[2..4].copy_from_slice(&total.to_be_bytes());
+    p[8] = 64;
+    p[9] = 6; // IPPROTO_TCP
+    p[12..16].copy_from_slice(&src);
+    p[16..20].copy_from_slice(&dst);
+    p[20..22].copy_from_slice(&sport.to_be_bytes());
+    p[22..24].copy_from_slice(&dport.to_be_bytes());
+    p[24..28].copy_from_slice(&seq.to_be_bytes());
+    p[28..32].copy_from_slice(&ack.to_be_bytes());
+    p[32] = 8 << 4; // data offset = 32 байта
+    p[33] = flags;
+    p[34] = 0xFF; // window (произвольное)
+    p[35] = 0xFF;
+    // опции: NOP NOP TS(kind=8, len=10, tsecr + tsecr_echo)
+    p[40] = 1; // NOP
+    p[41] = 1; // NOP
+    p[42] = 8; // TCP_KIND_TS
+    p[43] = 10;
+    p[44..48].copy_from_slice(&12345u32.to_be_bytes()); // tsecr
+    p[48..52].copy_from_slice(&0u32.to_be_bytes()); // tsecr_echo
+    p[52..].copy_from_slice(payload);
+    p
+}
+
+/// Прогон ALT15 youtube-цепочки на сегментах С TCP timestamp-опцией
+/// (live-эквивалент). Возвращает (dropped, sent, DLOG-лента).
+fn run_tcp_ts_with_tape(
+    ch: &[u8],
+    split_at: usize,
+    tokens: Vec<String>,
+) -> (u64, usize, Vec<String>) {
+    let sink = RecordingDlogSink::new();
+    let transport = mock_transport();
+    // SYN — без опций (MSS не отслеживается → tcp_mss = DEFAULT_MSS).
+    transport.borrow_mut().push_outbound(v4_tcp(
+        49152,
+        443,
+        [192, 0, 2, 1],
+        [192, 0, 2, 74],
+        TH_SYN,
+        1000,
+        0,
+        &[],
+    ));
+    // сегмент 1: начало CH + TS-опция
+    transport.borrow_mut().push_outbound(v4_tcp_ts(
+        49152,
+        443,
+        [192, 0, 2, 1],
+        [192, 0, 2, 74],
+        TH_PSH | TH_ACK,
+        1001,
+        1,
+        &ch[..split_at],
+    ));
+    // сегмент 2: хвост CH + TS-опция (рекорд полный)
+    transport.borrow_mut().push_outbound(v4_tcp_ts(
+        49152,
+        443,
+        [192, 0, 2, 1],
+        [192, 0, 2, 74],
+        TH_PSH | TH_ACK,
+        1001 + split_at as u32,
+        1,
+        &ch[split_at..],
+    ));
+    let settings = ZapretSettings {
+        strategies: vec![ZapretStrategy {
+            id: "flowseal-mechanisms".to_owned(),
+            source: Some("flowseal@25e5ea9".to_owned()),
+            args: tokens,
+        }],
+        ..Default::default()
+    };
+    let widened: Rc<RefCell<dyn PacketTransport>> = transport.clone();
+    let mut engine = ZapretEngine::build(
+        &settings,
+        Arc::new(sink.clone()),
+        Rc::new(|| 1000u64) as TimerClock,
+        Rc::new(|| 50u64) as ConntrackClock,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1000),
+        widened,
+    )
+    .expect("engine build");
+    for _ in 0..6 {
+        engine.engine_step();
+    }
+    let stats = engine.stats();
+    let tape: Vec<String> = sink.lines().into_iter().map(|(_lvl, _c, m)| m).collect();
+    (stats.packets_dropped, transport.borrow().sent.len(), tape)
+}
+
+/// РЕПРО 10g-16ж: точная ALT15 youtube-цепочка на TCP-сегментах С
+/// timestamp-опцией. Ожидание паритета: fake завершается
+/// (rawsend_result=true), multisplit стреляет — оригинал ДРОПИТСЯ.
+/// LIVE-факт: fake умирал внутри rawsend (дампы без результата),
+/// цепочка обрывалась тихим PASS.
+#[test]
+fn alt15_youtube_tcp_ts_options_rawsend_must_complete() {
+    let (lists, writable) = fixture_dirs("alt15-youtube-tcp-ts");
+    let _ = &lists;
+    let lua = lua_dir();
+    let mut tokens = tcp_profile_tokens(
+        &writable,
+        &lua,
+        &[
+            "--name=youtube",
+            "--filter-tcp=443",
+            "--hostlist-domains=www.youtube.com",
+            "--payload=tls_client_hello",
+            "--lua-desync=fake:blob=tls_google:repeats=8:tcp_ts=-600000:ip_id=zero",
+            "--lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:ip_id=zero",
+            "--new",
+        ],
+    );
+    tokens.push("--debug=1".to_owned());
+    // CH ~1960 байт (паритет живого rlen=2017): сегменты 1448 + 512.
+    let ch = tls_ch_record_sni_padded(b"www.youtube.com", 1900);
+    let (dropped, sent, tape) = run_tcp_ts_with_tape(&ch, 1448, tokens);
+    let rawsend_lines: Vec<&str> = tape
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|l| l.contains("rawsend_result") || l.contains("rawsend ERROR"))
+        .collect();
+    let split_lines: Vec<&str> = tape
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|l| l.contains("split pos") || l.contains("not acting"))
+        .collect();
+    eprintln!(
+        "DIAG: dropped={dropped} sent={sent} tape_len={} rawsend={rawsend_lines:?} split={split_lines:?}",
+        tape.len()
+    );
+    for line in &tape {
+        eprintln!("DIAG TAPE | {line}");
+    }
+    let error_lines: Vec<&&str> = rawsend_lines
+        .iter()
+        .filter(|l| l.contains("rawsend ERROR"))
+        .collect();
+    let ok_lines: Vec<&&str> = rawsend_lines
+        .iter()
+        .filter(|l| l.contains("rawsend_result=true"))
+        .collect();
+    assert!(
+        error_lines.is_empty() && !ok_lines.is_empty(),
+        "ALT15 TCP-TS: fake rawsend must complete (result=true, no ERROR); \
+         errors: {error_lines:?}; ok: {ok_lines:?}; split lines: {split_lines:?}; \
+         dropped={dropped} sent={sent}"
+    );
+    assert!(
+        dropped >= 1,
+        "ALT15 TCP-TS: multisplit must drop the original \
+         (dropped={dropped}, sent={sent}); rawsend lines: {rawsend_lines:?}; \
+         split lines: {split_lines:?}"
     );
 }
