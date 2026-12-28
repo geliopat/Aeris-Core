@@ -38,13 +38,16 @@
 //! `Param::Time` is the QUEUE time, windivert.h:206/:320-322); the
 //! stop responsiveness rides [`Shutdown::Recv`] (a pending/future
 //! receive unblocks — the RAII teardown discipline of the runtime).
-//! The error mapping parity darkmagic.c:1697-1739: `ERROR_NO_DATA`
-//! (the shutdown class — parity `ESHUTDOWN`) → `Ok(None)`
-//! (quiesced); `HandleClosed` → `Ok(None)`; the rest → honest `Err`
-//! (the engine counts `recv_errors` — parity the `ENOBUFS`/`EIO`
-//! classes). The overlapped+event slicing (the reference `tmax`
-//! discipline — the timers during the blocking wait) is the runtime
-//! cadence concern — 10g-3б (the tick-grid wiring decides it).
+//! The error mapping parity darkmagic.c:1697-1739 + nfqws.c:976-994:
+//! `ERROR_NO_DATA` (the shutdown class — parity `ESHUTDOWN`) →
+//! `Ok(None)` (quiesced); `HandleClosed` → `Ok(None)`;
+//! `ERROR_INSUFFICIENT_BUFFER` (the `ENOBUFS` class — parity
+//! nfqws.c:976-980 «ignoring too large packet») → skip + continue
+//! the receive loop (a counted anomaly class, AGENTS §2); the rest →
+//! honest `Err` (the engine counts `recv_errors` — the `EIO` class).
+//! The overlapped+event slicing (the reference `tmax` discipline —
+//! the timers during the blocking wait) is the runtime cadence
+//! concern — 10g-3б (the tick-grid wiring decides it).
 //!
 //! D-g12 — SEND parity (the rawsend address build, darkmagic.c:
 //! 1762-1794): a FRESH zeroed address — `Outbound=1`, the three
@@ -59,21 +62,34 @@
 //! повторного перехвата/зацикливания»): (1) the FILTER level — the
 //! `!impostor` prologue (aeris-dpi `DIVERT_PROLOG`, parity
 //! nfqws.c:1731) keeps WinDivert-injected packets OUT of the capture;
-//! (2) the RUNTIME level — defense-in-depth: a received impostor
-//! packet is SKIPPED + counted (honest — AGENTS §2 no silent drops);
-//! a consecutive-skip cap bounds the anomaly (the driver should never
-//! deliver one through the `!impostor` filter).
+//! (2) the RUNTIME level — defense-in-depth (D-g18 parity fix): a
+//! received impostor packet is RE-INJECTED with its capture address
+//! (parity nfqws.c:1022-1026 — the reference hands it `VERDICT_PASS`
+//! and re-injects at :1037; the earlier «skip» reading dropped the
+//! packet); a consecutive-pass cap bounds the anomaly (a re-injected
+//! impostor keeps the flag — the prologue filter keeps it out of the
+//! re-capture, so no loop; the cap is the honest anomaly surface).
 //!
-//! Interface spelling: [`PacketMeta`]`::if_in` resolves the capture
-//! `IfIdx` through the injected name lookup (the composition default
-//! [`system_if_name_lookup`] — the aeris-iphlpapi enumeration,
-//! cached); `if_out` stays `None` (the Network-layer address carries
-//! a SINGLE interface index — a documented divergence from the Linux
-//! ifin/ifout pair).
+//! D-g17 — VERDICT re-injection (the bridge seam extension): the
+//! adapter stores the capture address at recv time and
+//! [`PacketTransport::reinject`] round-trips it byte-exact (parity
+//! nfqws.c:1037/:1042 — `windivert_send(packet, len, wa+n)`); the
+//! fresh-address build (D-g12) stays the Lua `rawsend()` path
+//! ([`PacketTransport::send`]).
+//!
+//! Interface spelling (D-g18 parity fix): the reference spells the
+//! capture interface NUMERICALLY — `"%u.%u"` (IfIdx.SubIfIdx,
+//! nfqws.c:1019-1020) — and maps it by direction (:1031):
+//! `ifin = Outbound ? "" : ifname`, `ifout = Outbound ? ifname : ""`.
+//! The earlier FriendlyName resolution (aeris-iphlpapi) diverged
+//! from the parity and is REMOVED (the engine consumes the spelling
+//! — the ipcache keys / the reverse-direction gate, desync.rs:1110);
+//! the single-index Windows address carries the pair through the
+//! direction mapping (a documented divergence from the Linux ifin/
+//! ifout semantics stays — the pair is direction-derived, not
+//! interface-derived).
 
-use std::cell::RefCell;
 use std::io;
-use std::rc::Rc;
 
 use aeris_dpi::dissect::IpAddrView;
 use aeris_windivert::{
@@ -91,10 +107,10 @@ const ERROR_NO_DATA: u32 = windows_sys::Win32::Foundation::ERROR_NO_DATA;
 /// 1781 — «1 - typically loopback»; the seam carries no ifout).
 const DEFAULT_INJECT_IF_IDX: u32 = 1;
 
-/// The consecutive impostor skip cap (D-g13 defense-in-depth — the
-/// anomaly bound; the `!impostor` filter prologue must prevent the
+/// The consecutive impostor re-injection cap (D-g13 defense-in-depth —
+/// the anomaly bound; the `!impostor` filter prologue must prevent the
 /// delivery itself).
-const IMPOSTOR_SKIP_CAP: usize = 16;
+const IMPOSTOR_PASS_CAP: usize = 16;
 
 // ---------------------------------------------------------------------------
 // the port abstraction (D-g9)
@@ -191,37 +207,40 @@ impl DivertPort for WinDivertPort {
 // the adapter
 // ---------------------------------------------------------------------------
 
-/// The adapter diagnostics (D-g13 — honest counters, AGENTS §2 no
-/// silent drops).
+/// The adapter diagnostics (D-g13/D-g18 — honest counters, AGENTS §2
+/// no silent drops).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DivertAdapterStats {
-    /// Impostor packets skipped (the defense-in-depth guard — the
+    /// Impostor packets re-injected with their capture address (the
+    /// parity verdict path — nfqws.c:1022-1026/:1037; the
     /// `!impostor` filter prologue must prevent the delivery itself).
-    pub impostor_skipped: u64,
-    /// Consecutive impostor skips exceeded the cap (the anomaly — the
-    /// driver should never deliver an impostor through the prologue
-    /// filter).
+    pub impostor_passed: u64,
+    /// Consecutive impostor re-injections exceeded the cap (the
+    /// anomaly — the driver should never deliver an impostor through
+    /// the prologue filter).
     pub impostor_anomalies: u64,
+    /// Oversized packets skipped on the `ENOBUFS` class (parity
+    /// nfqws.c:976-980 — «ignoring too large packet»; the counted
+    /// anomaly class).
+    pub oversized_skipped: u64,
 }
-
-/// The interface name lookup: `IfIdx` → the interface spelling (the
-/// composition injects it — the tests a static map, production
-/// [`system_if_name_lookup`]).
-pub type IfNameLookup = Rc<dyn Fn(u32) -> Option<String>>;
 
 /// The WinDivert transport adapter (D-g8): the concrete
 /// [`PacketTransport`] over the capture port — the engine seam the
 /// 10g-2 bridge consumes via `Rc<RefCell<dyn PacketTransport>>`.
 pub struct DivertAdapter<P: DivertPort> {
     port: P,
-    if_names: IfNameLookup,
+    /// The capture address stored at recv time (D-g17 — the verdict
+    /// re-injection round-trips it byte-exact; the step discipline
+    /// ties `reinject` to the last `recv`).
+    last_addr: Option<Address>,
     stats: DivertAdapterStats,
 }
 
 impl DivertAdapter<WinDivertPort> {
     /// The production composition: the adapter over the WinDivert
-    /// boundary with the system interface-name lookup. The open runs
-    /// here (D-g10 parity) — a failed open leaves nothing behind.
+    /// boundary. The open runs here (D-g10 parity) — a failed open
+    /// leaves nothing behind.
     pub fn open_system(
         library: WinDivertLibrary,
         filter: &str,
@@ -231,19 +250,19 @@ impl DivertAdapter<WinDivertPort> {
         port.open(filter, priority)?;
         Ok(Self {
             port,
-            if_names: system_if_name_lookup(),
+            last_addr: None,
             stats: DivertAdapterStats::default(),
         })
     }
 }
 
 impl<P: DivertPort> DivertAdapter<P> {
-    /// The generic composition (the tests inject the fake port + the
-    /// static name map; the production path is [`DivertAdapter::open_system`]).
-    pub fn new(port: P, if_names: IfNameLookup) -> Self {
+    /// The generic composition (the tests inject the fake port; the
+    /// production path is [`DivertAdapter::open_system`]).
+    pub fn new(port: P) -> Self {
         Self {
             port,
-            if_names,
+            last_addr: None,
             stats: DivertAdapterStats::default(),
         }
     }
@@ -271,47 +290,68 @@ impl<P: DivertPort> DivertAdapter<P> {
         &self.stats
     }
 
-    /// The `PacketMeta.if_in` spelling: the Network-layer `IfIdx`
-    /// through the injected lookup (a documented divergence: the
-    /// Windows address carries a SINGLE interface index — the Linux
-    /// ifin/ifout pair has no Windows counterpart; `if_out` stays
-    /// `None`).
-    fn interface_spelling(&self, addr: &Address) -> Option<String> {
-        if addr.layer() != Some(Layer::Network) {
-            return None;
+    /// The `PacketMeta` interface spellings (D-g18 parity —
+    /// nfqws.c:1019-1020/:1031): the NUMERIC `"{IfIdx}.{SubIfIdx}"`
+    /// capture spelling, mapped by direction —
+    /// `ifin = Outbound ? "" : ifname`, `ifout = Outbound ? ifname :
+    /// ""`. The engine consumes the spelling (the ipcache keys / the
+    /// reverse-direction gate — desync.rs:1110); the single-index
+    /// Windows address carries the ifin/ifout PAIR through the
+    /// direction mapping (a documented divergence from the Linux
+    /// semantics: the pair is direction-derived, not
+    /// interface-derived).
+    fn interface_spellings(&self, addr: &Address) -> (Option<String>, Option<String>) {
+        let numeric = format!("{}.{}", addr.network_if_idx(), addr.network_sub_if_idx());
+        if addr.outbound() {
+            (Some(String::new()), Some(numeric))
+        } else {
+            (Some(numeric), Some(String::new()))
         }
-        (self.if_names)(addr.network_if_idx())
     }
 }
 
 impl<P: DivertPort> PacketTransport for DivertAdapter<P> {
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<Option<PacketMeta>> {
-        // D-g13 defense-in-depth: the impostor guard + the honest
-        // error mapping (D-g11 — parity darkmagic.c:1697-1739).
-        let mut skipped = 0usize;
+        // D-g13/D-g18: the impostor re-injection guard + the honest
+        // error mapping (D-g11 — parity darkmagic.c:1697-1739 /
+        // nfqws.c:976-994).
+        let mut consecutive_impostors = 0usize;
         loop {
             match self.port.recv(buf) {
                 Ok(Some((len, addr))) => {
                     if addr.impostor() {
-                        self.stats.impostor_skipped += 1;
-                        skipped += 1;
-                        if skipped > IMPOSTOR_SKIP_CAP {
+                        // parity nfqws.c:1022-1026/:1037: the
+                        // impostor rides VERDICT_PASS — re-inject
+                        // with the CAPTURE address (the earlier
+                        // «skip» reading dropped the packet). The
+                        // cap fires BEFORE the re-injection (a
+                        // potential loop must not be fed); a
+                        // re-injection failure stays honest (the
+                        // engine counts recv_errors; the reference
+                        // DLOG_ERRs and continues — the honest
+                        // surface wins, AGENTS §2).
+                        consecutive_impostors += 1;
+                        if consecutive_impostors > IMPOSTOR_PASS_CAP {
                             self.stats.impostor_anomalies += 1;
                             return Err(io::Error::other(format!(
-                                "windivert recv anomaly: {skipped} consecutive impostor \
-                                 packets (cap {IMPOSTOR_SKIP_CAP})"
+                                "windivert recv anomaly: {consecutive_impostors} consecutive \
+                                 impostor packets (cap {IMPOSTOR_PASS_CAP})"
                             )));
                         }
+                        self.port
+                            .send(&buf[..len], &addr)
+                            .map_err(io::Error::other)?;
+                        self.stats.impostor_passed += 1;
                         // The anomaly stays honest but bounded: the
                         // next receive rides the same call (a real
                         // packet may sit behind — the driver queue).
                         continue;
                     }
-                    return Ok(Some(PacketMeta {
-                        len,
-                        if_in: self.interface_spelling(&addr),
-                        if_out: None,
-                    }));
+                    // D-g17: store the capture address — the verdict
+                    // re-injection round-trips it byte-exact.
+                    self.last_addr = Some(addr);
+                    let (if_in, if_out) = self.interface_spellings(&addr);
+                    return Ok(Some(PacketMeta { len, if_in, if_out }));
                 }
                 Ok(None) => return Ok(None),
                 Err(WinDivertError::HandleClosed) => return Ok(None),
@@ -321,10 +361,16 @@ impl<P: DivertPort> PacketTransport for DivertAdapter<P> {
                     // future receive after Shutdown::Recv.
                     return Ok(None);
                 }
+                Err(WinDivertError::RecvBufferTooSmall { .. }) => {
+                    // parity nfqws.c:976-980 (the ENOBUFS class):
+                    // «ignoring too large packet» — skip + continue
+                    // (the counted anomaly class, AGENTS §2).
+                    self.stats.oversized_skipped += 1;
+                    continue;
+                }
                 Err(err) => {
                     // Honest failure (the engine counts recv_errors —
-                    // parity the ENOBUFS/EIO classes, darkmagic.c:
-                    // 1731-1738).
+                    // parity the EIO class, darkmagic.c:1737-1738).
                     return Err(io::Error::other(err));
                 }
             }
@@ -346,27 +392,21 @@ impl<P: DivertPort> PacketTransport for DivertAdapter<P> {
             Err(err) => Err(io::Error::other(err)),
         }
     }
-}
 
-/// The production interface-name lookup: the aeris-iphlpapi
-/// enumeration (`GetAdaptersAddresses` — readable without admin),
-/// cached on first use (the adapter-lifetime discipline — a rebuild
-/// is the composition's decision; a stale spelling stays honest:
-/// `None` on a lookup miss). An enumeration failure degrades to empty
-/// spellings (the names are metadata — the capture itself rides the
-/// indices).
-pub fn system_if_name_lookup() -> IfNameLookup {
-    let cache: Rc<RefCell<Vec<aeris_iphlpapi::AdapterInfo>>> = Rc::new(RefCell::new(Vec::new()));
-    Rc::new(move |if_idx: u32| {
-        let mut cache = cache.borrow_mut();
-        if cache.is_empty() {
-            *cache = aeris_iphlpapi::adapters().unwrap_or_default();
+    fn reinject(&mut self, data: &[u8]) -> io::Result<()> {
+        // D-g17 — the verdict-path re-injection (parity nfqws.c:
+        // 1037/:1042: `windivert_send(packet, len, wa+n)` — the
+        // RECEIVED address round-trips byte-exact). The step
+        // discipline ties the call to the last `recv` (recv →
+        // process → verdict; no recv between).
+        let addr = self.last_addr.ok_or_else(|| {
+            io::Error::other("reinject without a preceding recv (step discipline)")
+        })?;
+        match self.port.send(data, &addr) {
+            Ok(_) => Ok(()),
+            Err(err) => Err(io::Error::other(err)),
         }
-        cache
-            .iter()
-            .find(|adapter| adapter.if_index == if_idx)
-            .map(|adapter| adapter.name.clone())
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -406,6 +446,14 @@ mod tests {
             self.rx.push_back(Ok((len, addr)));
         }
 
+        fn push_outbound_packet(&mut self, len: usize, if_idx: u32, sub_if_idx: u32) {
+            let mut addr = Address::zeroed();
+            addr.set_network_if_idx(if_idx);
+            addr.set_network_sub_if_idx(sub_if_idx);
+            addr.set_outbound(true);
+            self.rx.push_back(Ok((len, addr)));
+        }
+
         fn push_impostor(&mut self, len: usize) {
             let mut addr = Address::zeroed();
             addr.set_impostor(true);
@@ -424,11 +472,19 @@ mod tests {
         }
 
         fn recv(&mut self, buf: &mut [u8]) -> Result<Option<(usize, Address)>, WinDivertError> {
-            // The fake honours the buffer contract (a packet fits the
-            // scripted length — the buffer stays empty otherwise).
+            // The fake honours the buffer contract: the scripted
+            // length fits the buffer; the bytes ride a fixed pattern
+            // (the re-injection paths read `&buf[..len]` — the
+            // recorded sends must carry the payload, D-g17/D-g18).
             assert!(!buf.is_empty());
             match self.rx.pop_front() {
-                Some(Ok(packet)) => Ok(Some(packet)),
+                Some(Ok((len, addr))) => {
+                    let len = len.min(buf.len());
+                    for slot in &mut buf[..len] {
+                        *slot = 0xAA;
+                    }
+                    Ok(Some((len, addr)))
+                }
                 Some(Err(err)) => Err(err),
                 None => Ok(None),
             }
@@ -450,16 +506,8 @@ mod tests {
         }
     }
 
-    /// The static name map (the tests inject it — D-54).
-    fn static_lookup() -> IfNameLookup {
-        Rc::new(|idx| match idx {
-            7 => Some("Ethernet".to_owned()),
-            _ => None,
-        })
-    }
-
     fn adapter() -> DivertAdapter<FakePort> {
-        DivertAdapter::new(FakePort::new(), static_lookup())
+        DivertAdapter::new(FakePort::new())
     }
 
     #[test]
@@ -471,7 +519,10 @@ mod tests {
     }
 
     #[test]
-    fn recv_maps_a_plain_packet_with_the_interface_spelling() {
+    fn recv_maps_a_plain_packet_with_the_numeric_spelling() {
+        // D-g18 parity (nfqws.c:1019-1020/:1031): the NUMERIC
+        // "{IfIdx}.{SubIfIdx}" spelling, direction-mapped — an
+        // INBOUND packet: ifin = ifname, ifout = "".
         let mut a = adapter();
         a.port.push_packet(60, 7);
         let mut buf = vec![0u8; 128];
@@ -480,47 +531,59 @@ mod tests {
             .expect("recv")
             .expect("a packet is scripted");
         assert_eq!(meta.len, 60);
-        assert_eq!(meta.if_in.as_deref(), Some("Ethernet"));
-        // The documented divergence: the single-index address carries
-        // no ifout counterpart.
-        assert_eq!(meta.if_out, None);
+        assert_eq!(meta.if_in.as_deref(), Some("7.0"));
+        assert_eq!(meta.if_out.as_deref(), Some(""));
     }
 
     #[test]
-    fn recv_unknown_interface_spelling_stays_none() {
+    fn recv_outbound_direction_swaps_the_spelling() {
+        // parity nfqws.c:1031: an OUTBOUND packet rides
+        // ifin = "", ifout = ifname (the sub-index rides too).
         let mut a = adapter();
-        a.port.push_packet(60, 99);
+        a.port.push_outbound_packet(60, 7, 3);
         let mut buf = vec![0u8; 128];
-        let meta = a.recv(&mut buf).expect("recv").expect("packet");
-        assert_eq!(meta.if_in, None);
+        let meta = a
+            .recv(&mut buf)
+            .expect("recv")
+            .expect("a packet is scripted");
+        assert_eq!(meta.if_in.as_deref(), Some(""));
+        assert_eq!(meta.if_out.as_deref(), Some("7.3"));
     }
 
     #[test]
-    fn recv_skips_impostor_defense_in_depth() {
-        // D-g13: the impostor packet never reaches the engine — it
-        // skips + counts (honest); the real packet behind it rides.
+    fn recv_reinjects_impostor_parity() {
+        // D-g13/D-g18 parity (nfqws.c:1022-1026/:1037): the impostor
+        // rides VERDICT_PASS — re-injected with the CAPTURE address;
+        // the engine never sees it; the real packet behind rides.
         let mut a = adapter();
         a.port.push_impostor(60);
         a.port.push_packet(60, 7);
         let mut buf = vec![0u8; 128];
         let meta = a.recv(&mut buf).expect("recv").expect("packet");
         assert_eq!(meta.len, 60);
-        assert_eq!(a.stats().impostor_skipped, 1);
+        assert_eq!(a.stats().impostor_passed, 1);
         assert_eq!(a.stats().impostor_anomalies, 0);
+        // The re-injection rode the capture address (the impostor
+        // flag round-trips — the prologue filter keeps it out of the
+        // re-capture).
+        let (data, addr) = a.port.sends.first().expect("a re-injection").clone();
+        assert_eq!(data.len(), 60);
+        assert!(addr.impostor());
     }
 
     #[test]
     fn recv_impostor_cap_is_an_honest_anomaly() {
-        // The cap bounds the consecutive skips (IMPOSTOR_SKIP_CAP);
-        // the anomaly counts + the error stays honest.
+        // The cap bounds the consecutive re-injections
+        // (IMPOSTOR_PASS_CAP); the anomaly counts + the error stays
+        // honest.
         let mut a = adapter();
-        for _ in 0..=IMPOSTOR_SKIP_CAP {
+        for _ in 0..=IMPOSTOR_PASS_CAP {
             a.port.push_impostor(60);
         }
         let mut buf = vec![0u8; 128];
         let err = a.recv(&mut buf).expect_err("the cap fires");
         assert!(err.to_string().contains("impostor"));
-        assert_eq!(a.stats().impostor_skipped, IMPOSTOR_SKIP_CAP as u64 + 1);
+        assert_eq!(a.stats().impostor_passed, IMPOSTOR_PASS_CAP as u64);
         assert_eq!(a.stats().impostor_anomalies, 1);
     }
 
@@ -542,17 +605,28 @@ mod tests {
 
     #[test]
     fn recv_other_errors_stay_honest() {
-        // The ENOBUFS/EIO parity classes ride as errors (the engine
-        // counts recv_errors — no silent drops).
+        // The EIO parity class rides as an error (the engine counts
+        // recv_errors — no silent drops, darkmagic.c:1737-1738).
         let mut a = adapter();
         a.port.push_err(WinDivertError::RecvFailed { code: 123 });
         let mut buf = vec![0u8; 128];
         assert!(a.recv(&mut buf).is_err());
+    }
 
-        let mut b = adapter();
-        b.port
-            .push_err(WinDivertError::RecvBufferTooSmall { code: 122 });
-        assert!(b.recv(&mut buf).is_err());
+    #[test]
+    fn recv_oversized_packet_skips_and_continues() {
+        // parity nfqws.c:976-980 (the ENOBUFS class): «ignoring too
+        // large packet» — skip + continue (the counted anomaly
+        // class); the real packet behind rides the same call.
+        let mut a = adapter();
+        a.port.push_err(WinDivertError::RecvBufferTooSmall {
+            code: windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER,
+        });
+        a.port.push_packet(60, 7);
+        let mut buf = vec![0u8; 128];
+        let meta = a.recv(&mut buf).expect("recv").expect("packet");
+        assert_eq!(meta.len, 60);
+        assert_eq!(a.stats().oversized_skipped, 1);
     }
 
     #[test]
@@ -597,13 +671,49 @@ mod tests {
     }
 
     #[test]
+    fn reinject_round_trips_the_capture_address() {
+        // D-g17 parity (nfqws.c:1037/:1042): the verdict re-injection
+        // round-trips the RECEIVED address byte-exact (the IfIdx and
+        // the direction flag survive; the bytes ride the verdict
+        // buffer — here the re-injection payload).
+        let mut a = adapter();
+        a.port.push_outbound_packet(60, 7, 3);
+        let mut buf = vec![0u8; 128];
+        let meta = a.recv(&mut buf).expect("recv").expect("packet");
+        assert_eq!(meta.len, 60);
+        a.reinject(b"modified").expect("reinject");
+        let (data, addr) = a.port.sends.last().expect("a re-injection").clone();
+        assert_eq!(data, b"modified");
+        assert_eq!(addr.network_if_idx(), 7);
+        assert_eq!(addr.network_sub_if_idx(), 3);
+        assert!(addr.outbound());
+        // The rawsend path (send) stays the FRESH-address build —
+        // the two injection paths never cross (D-g12 vs D-g17).
+        a.send(IpAddrView::V4([198, 51, 100, 2]), b"fresh")
+            .expect("send");
+        let (_, addr2) = a.port.sends.last().expect("a send").clone();
+        assert_eq!(addr2.network_if_idx(), DEFAULT_INJECT_IF_IDX);
+        assert!(!addr2.impostor());
+    }
+
+    #[test]
+    fn reinject_without_recv_is_honest() {
+        // The step discipline ties reinject to the last recv — a
+        // re-injection without one fails honestly.
+        let mut a = adapter();
+        let err = a.reinject(b"packet").expect_err("no capture address");
+        assert!(err.to_string().contains("preceding recv"));
+    }
+
+    #[test]
     fn stats_start_zero() {
         let a = adapter();
         assert_eq!(
             a.stats(),
             &DivertAdapterStats {
-                impostor_skipped: 0,
+                impostor_passed: 0,
                 impostor_anomalies: 0,
+                oversized_skipped: 0,
             }
         );
     }

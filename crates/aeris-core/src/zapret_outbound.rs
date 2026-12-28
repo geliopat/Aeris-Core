@@ -72,24 +72,26 @@
 //! OWN injected clock (`TimerClock` — ms boot epoch) for the gc/timer
 //! points (one clock source, no parameter drift).
 //!
-//! D-g2e — VERDICT PATH: `VERDICT_MASK` action dispatch — PASS
-//! (without NOCSUM) → the csum-fix wrapper fixes the L4 checksum IN
-//! the original buffer (pipeline note 5 / darkmagic.c:2424-2480: the
-//! OS can hand a wrong checksum to the queue) → send the original;
-//! PASS+NOCSUM → send the original (the driver offload flags are the
-//! adapter's, 10g-3; NOCSUM is unreachable on the Windows surface —
-//! pipeline note 5); MODIFY → send the reconstruction as-is (it
-//! produces correct checksums — note 5); DROP → drop. A csum-fix
-//! failure is HONEST (logged via the DlogSink, counted; the packet
-//! still sends — parity: the reference never fails here).
+//! D-g2e — VERDICT PATH (10g-3а amendment — D-g17): `VERDICT_MASK`
+//! action dispatch — PASS (without NOCSUM) → the csum-fix wrapper
+//! fixes the L4 checksum IN the original buffer (pipeline note 5 /
+//! darkmagic.c:2424-2480: the OS can hand a wrong checksum to the
+//! queue) → RE-INJECT; PASS+NOCSUM → re-inject the original
+//! (unreachable on the Windows surface — pipeline note 5); MODIFY →
+//! re-inject the reconstruction as-is (it produces correct
+//! checksums — note 5); DROP → drop. The re-injection round-trips
+//! the RECEIVED capture address byte-exact (parity nfqws.c:1037/
+//! :1042 — `windivert_send(packet, len, wa+n)`; the seam method
+//! [`PacketTransport::reinject`] ties to the last recv). An
+//! undissectable packet (the pipeline family gate passes it through)
+//! re-injects by the capture address too — the reference re-injects
+//! regardless of dissectability (the 10g-2 «undeliverable» anomaly
+//! path is RESOLVED by D-g17: the address comes from the capture,
+//! never from the dissect). A re-injection failure is HONEST (logged
+//! via the DlogSink, counted; the loop continues).
 //! `fwmark`/`ifout` are NOT transcribed on the send: the Windows
 //! surface carries the parity constants (fwmark =
 //! `DPI_DESYNC_FWMARK_DEFAULT` = 0; the reference `#else` branch).
-//! An undissectable packet (the pipeline family gate passes it
-//! through) carries NO destination address — the seam cannot
-//! address-inject it: honest counter + diagnostic (AGENTS §2 no
-//! silent drops; the capture filter makes the case an anomaly — a
-//! NULL-addr interface-mode send is the 10g-3 adapter's option).
 //!
 //! D-g2f — DLOG SINK BINDING (D2): [`CoreLogSink`] maps
 //! `DlogLevel::Error` → `log::Level::Error`, `DlogLevel::Debug` →
@@ -535,7 +537,8 @@ pub struct PacketMeta {
     pub if_out: Option<String>,
 }
 
-/// The packet transport seam (D-g2a): the bridge stays FFI-free — the
+/// The packet transport seam (D-g2a; the verdict-path re-injection
+/// extended in 10g-3а — D-g17): the bridge stays FFI-free — the
 /// concrete WinDivert adapter lands in 10g-3 (the FFI edge + the loop
 /// protection); the tests drive mocks (D-54).
 ///
@@ -549,12 +552,22 @@ pub trait PacketTransport {
     /// failure (the loop counts it — the parity error mapping lives
     /// in the adapter, darkmagic.c:1658-1749).
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<Option<PacketMeta>>;
-    /// Inject one packet (the rawsend product — parity darkmagic.c
-    /// :2066-2085): `dst` the destination address view, `data` the
-    /// packet bytes. The Windows adapter assembles the WinDivert
-    /// address natively (parity rawsend :1762 — Outbound=1, the
-    /// checksum-offload flags; 10g-3).
+    /// Inject one NEW packet (the rawsend product — parity
+    /// darkmagic.c:2066-2085 / rawsend :1762-1794): `dst` the
+    /// destination address view, `data` the packet bytes. The Windows
+    /// adapter assembles the WinDivert address natively (parity
+    /// rawsend :1762 — Outbound=1, the checksum-offload flags;
+    /// 10g-3а D-g12).
     fn send(&mut self, dst: IpAddrView, data: &[u8]) -> io::Result<()>;
+    /// Re-inject the LAST received packet with its capture address
+    /// (D-g17 — the verdict-path parity, nfqws.c:1037/:1042: PASS/
+    /// MODIFY re-injection round-trips the RECEIVED address byte-
+    /// exact; the fresh-address rawsend build is the Lua `rawsend()`
+    /// path — [`Self::send`]). The step discipline ties the call to
+    /// the last `recv` (the single-threaded loop: recv → process →
+    /// verdict; no recv between — the adapter stores the capture
+    /// address at recv time).
+    fn reinject(&mut self, data: &[u8]) -> io::Result<()>;
 }
 
 /// The RawSink implementation (verdict → injection — D-g2e): the
@@ -599,19 +612,17 @@ impl RawSink for DivertSink {
 pub struct EngineStats {
     /// Packets received from the transport.
     pub packets_received: u64,
-    /// Packets sent as PASS (the original, csum-fixed).
+    /// Packets re-injected as PASS (the original, csum-fixed —
+    /// re-injection round-trips the capture address, D-g17).
     pub packets_passed: u64,
-    /// Packets sent as MODIFY (the reconstruction).
+    /// Packets re-injected as MODIFY (the reconstruction).
     pub packets_modified: u64,
     /// Packets dropped by a DROP verdict.
     pub packets_dropped: u64,
-    /// Packets passed through without a destination address — the
-    /// seam cannot inject them (honest counter + diagnostic, D-g2e).
-    pub packets_undeliverable: u64,
     /// Invalid verdict actions (fail-closed drop — should never
     /// occur; the desync driver aggregates within the valid mask).
     pub invalid_verdicts: u64,
-    /// Injection send failures.
+    /// Injection failures (re-injection of verdicts + rawsend).
     pub send_errors: u64,
     /// Transport receive failures.
     pub recv_errors: u64,
@@ -1038,16 +1049,19 @@ impl ZapretEngine {
         self.apply_verdict(verdict, modlen, meta.len);
     }
 
-    /// The verdict dispatch (D-g2e): PASS → the csum-fix wrapper in
-    /// the ORIGINAL buffer → send; MODIFY → send the reconstruction;
-    /// DROP → drop; an invalid action fails closed.
+    /// The verdict dispatch (D-g2e; D-g17 amendment — re-injection
+    /// by the capture address): PASS → the csum-fix wrapper in the
+    /// ORIGINAL buffer → re-inject; MODIFY → re-inject the
+    /// reconstruction; DROP → drop; an invalid action fails closed.
+    /// The re-injection needs NO dissected dst — the adapter
+    /// round-trips the capture address stored at recv time
+    /// (nfqws.c:1037/:1042); the dissect only feeds the csum-fix
+    /// inputs.
     fn apply_verdict(&mut self, verdict: u8, modlen: usize, recv_len: usize) {
         let action = verdict & VERDICT_MASK;
-        // Dissect the original ONCE for the verdict path (the dst +
-        // the csum-fix inputs); the scalars are Copy — the dissect
-        // borrow dies here.
+        // Dissect the original ONCE for the csum-fix inputs; the
+        // scalars are Copy — the dissect borrow dies here.
         let dis = Dissect::parse(&self.recv_buf[..recv_len], false);
-        let dst = dis.dst_addr();
         let inputs = (dis.family(), dis.proto(), dis.l3_len(), dis.transport_len());
         match action {
             VERDICT_PASS => {
@@ -1058,30 +1072,30 @@ impl ZapretEngine {
                     // checksum to the queue — pipeline note 5).
                     self.fix_l4_checksum(inputs, recv_len);
                 }
-                match dst {
-                    Some(dst) => {
-                        let data = &self.recv_buf[..recv_len];
-                        inject_packet(&self.transport, &mut self.stats, &self.dlog, dst, data);
-                        self.stats.packets_passed += 1;
-                    }
-                    None => self.undeliverable(),
-                }
+                // parity nfqws.c:1037: re-inject the ORIGINAL with
+                // the capture address (undissectable packets too —
+                // the reference never gates re-injection on the
+                // dissect, D-g17).
+                re_inject(
+                    &self.transport,
+                    &mut self.stats,
+                    &self.dlog,
+                    &self.recv_buf[..recv_len],
+                );
+                self.stats.packets_passed += 1;
             }
             VERDICT_MODIFY => {
                 // the reconstruction produces correct checksums
-                // (pipeline note 5) — send as-is. The reconstruction
-                // copies the L3/L4 headers: the destination matches
-                // the original packet's.
-                match dst {
-                    Some(dst) => {
-                        // the modlen contract: `modlen <=
-                        // mod_buf.len()` — the pipeline enforces it.
-                        let data = &self.mod_buf[..modlen];
-                        inject_packet(&self.transport, &mut self.stats, &self.dlog, dst, data);
-                        self.stats.packets_modified += 1;
-                    }
-                    None => self.undeliverable(),
-                }
+                // (pipeline note 5) — re-inject as-is. The modlen
+                // contract: `modlen <= mod_buf.len()` — the
+                // pipeline enforces it.
+                re_inject(
+                    &self.transport,
+                    &mut self.stats,
+                    &self.dlog,
+                    &self.mod_buf[..modlen],
+                );
+                self.stats.packets_modified += 1;
             }
             VERDICT_DROP => {
                 self.stats.packets_dropped += 1;
@@ -1112,39 +1126,28 @@ impl ZapretEngine {
             }
         }
     }
-
-    /// The undissectable-packet path (D-g2e): the pipeline family
-    /// gate passes the packet through, but the seam cannot
-    /// address-inject without a destination — honest counter +
-    /// diagnostic (AGENTS §2 no silent drops).
-    fn undeliverable(&mut self) {
-        self.stats.packets_undeliverable += 1;
-        self.dlog.log(
-            DlogLevel::Error,
-            false,
-            "packet passed through without a destination address — not injected\n",
-        );
-    }
 }
 
-/// Inject one verdict packet through the transport (a send failure
-/// is honest — counted + logged; the loop continues). A free function
-/// over disjoint field borrows (the buffer slice borrows the engine's
-/// receive/modify buffer while the stats/diagnostic surfaces mutate —
-/// the method form cannot express the split).
-fn inject_packet(
+/// Re-inject one verdict packet through the transport by the capture
+/// address (D-g17 — parity nfqws.c:1037/:1042: `windivert_send(
+/// packet, len, wa+n)` round-trips the RECEIVED address; the adapter
+/// stores it at recv time). A failure is honest — counted + logged;
+/// the loop continues. A free function over disjoint field borrows
+/// (the buffer slice borrows the engine's receive/modify buffer while
+/// the stats/diagnostic surfaces mutate — the method form cannot
+/// express the split).
+fn re_inject(
     transport: &Rc<RefCell<dyn PacketTransport>>,
     stats: &mut EngineStats,
     dlog: &Arc<dyn DlogSink>,
-    dst: IpAddrView,
     data: &[u8],
 ) {
-    if let Err(err) = transport.borrow_mut().send(dst, data) {
+    if let Err(err) = transport.borrow_mut().reinject(data) {
         stats.send_errors += 1;
         dlog.log(
             DlogLevel::Error,
             false,
-            &format!("verdict send failed: {err}\n"),
+            &format!("verdict re-injection failed: {err}\n"),
         );
     }
 }
@@ -1292,8 +1295,13 @@ mod tests {
     struct MockTransport {
         queue: VecDeque<(Vec<u8>, PacketMeta)>,
         sent: Vec<(IpAddrView, Vec<u8>)>,
+        /// The re-injection side (D-g17): the verdict path rides
+        /// `reinject` — the captured address lives in the adapter,
+        /// the mock records the bytes only.
+        reinjects: Vec<Vec<u8>>,
         recv_error: bool,
         send_error: bool,
+        reinject_error: bool,
     }
 
     impl MockTransport {
@@ -1326,6 +1334,14 @@ mod tests {
                 return Err(io::Error::other("mock send failure"));
             }
             self.sent.push((dst, data.to_vec()));
+            Ok(())
+        }
+
+        fn reinject(&mut self, data: &[u8]) -> io::Result<()> {
+            if self.reinject_error {
+                return Err(io::Error::other("mock reinject failure"));
+            }
+            self.reinjects.push(data.to_vec());
             Ok(())
         }
     }
@@ -1636,24 +1652,21 @@ mod tests {
         assert_eq!(stats.packets_passed, 1);
         assert_eq!(stats.packets_dropped, 0);
         assert_eq!(stats.send_errors, 0);
-        // The send rode the transport: the dst + the original bytes
-        // (the csum wrapper repaired the L4 checksum in place).
-        let sent = &transport.borrow().sent;
-        assert_eq!(sent.len(), 1);
+        // The PASS rode the re-injection seam (D-g17 — the capture
+        // address lives in the adapter, the mock records bytes): the
+        // original bytes with the csum wrapper repaired in place.
+        assert!(transport.borrow().sent.is_empty(), "no fresh-address send");
+        let reinjects_seen = &transport.borrow().reinjects;
+        assert_eq!(reinjects_seen.len(), 1);
+        assert_eq!(reinjects_seen[0].len(), 40);
         assert_eq!(
-            sent[0].0,
-            IpAddrView::V4([198, 51, 100, 2]),
-            "the destination address"
-        );
-        assert_eq!(sent[0].1.len(), 40);
-        assert_eq!(
-            sent[0].1[..20],
+            reinjects_seen[0][..20],
             v4_tcp_packet()[..20],
             "the L3 header unchanged"
         );
         // The TCP checksum field (segment bytes 16..18) was repaired
         // from zero — the wrapper ran.
-        assert_ne!(&sent[0].1[36..38], &[0u8, 0]);
+        assert_ne!(&reinjects_seen[0][36..38], &[0u8, 0]);
     }
 
     #[test]
@@ -1703,10 +1716,11 @@ mod tests {
         assert!(!outcome.packet_processed);
         assert!(!outcome.transport_closed);
         assert_eq!(engine.stats().recv_errors, 1);
-        // send error: the PASS verdict still counts the send failure.
+        // re-injection error: the PASS verdict still counts the
+        // failure (D-g17 — the verdict path rides `reinject`).
         let transport = mock_transport();
         transport.borrow_mut().push(v4_tcp_packet(), v4_tcp_meta());
-        transport.borrow_mut().send_error = true;
+        transport.borrow_mut().reinject_error = true;
         let mut engine = build(&ZapretSettings::default(), Rc::clone(&transport)).expect("build");
         engine.engine_step();
         assert_eq!(engine.stats().packets_passed, 1);
@@ -1721,10 +1735,10 @@ mod tests {
         // sits in the receive buffer).
         let pkt = v4_tcp_packet();
         engine.recv_buf[..pkt.len()].copy_from_slice(&pkt);
-        // DROP: counted, nothing sends.
+        // DROP: counted, nothing re-injects.
         engine.apply_verdict(VERDICT_DROP, 0, pkt.len());
         assert_eq!(engine.stats().packets_dropped, 1);
-        // MODIFY: the reconstruction sends from the mod buffer.
+        // MODIFY: the reconstruction re-injects from the mod buffer.
         let mut modded = pkt.clone();
         modded[33] = 0x12; // a distinct marker byte
         engine.mod_buf[..modded.len()].copy_from_slice(&modded);
@@ -1733,9 +1747,9 @@ mod tests {
         // An invalid action fails closed.
         engine.apply_verdict(0x0B, 0, pkt.len()); // action bits = 3
         assert_eq!(engine.stats().invalid_verdicts, 1);
-        let sent = transport.borrow().sent.clone();
-        assert_eq!(sent.len(), 1, "only the MODIFY sends");
-        assert_eq!(sent[0].1[33], 0x12);
+        let seen = transport.borrow().reinjects.clone();
+        assert_eq!(seen.len(), 1, "only the MODIFY re-injects");
+        assert_eq!(seen[0][33], 0x12);
     }
 
     #[test]
@@ -1744,25 +1758,31 @@ mod tests {
         let mut engine = build(&ZapretSettings::default(), Rc::clone(&transport)).expect("build");
         let pkt = v4_tcp_packet();
         engine.recv_buf[..pkt.len()].copy_from_slice(&pkt);
-        // PASS | NOCSUM: the original sends WITHOUT the csum repair
-        // (the checksum field stays zero — the wrapper skipped).
+        // PASS | NOCSUM: the original re-injects WITHOUT the csum
+        // repair (the checksum field stays zero — the wrapper
+        // skipped).
         engine.apply_verdict(VERDICT_PASS | VERDICT_NOCSUM, 0, pkt.len());
         assert_eq!(engine.stats().packets_passed, 1);
-        let sent = transport.borrow().sent.clone();
-        assert_eq!(sent[0].1[36..38], [0u8, 0]);
+        let seen = transport.borrow().reinjects.clone();
+        assert_eq!(seen[0][36..38], [0u8, 0]);
     }
 
     #[test]
-    fn apply_verdict_undissectable_is_honest() {
+    fn apply_verdict_undissectable_reinjects_by_capture() {
+        // D-g17: the re-injection does NOT depend on the dissect —
+        // garbage re-injects by the capture address (parity
+        // nfqws.c:1037: the reference re-injects regardless of
+        // dissectability; the 10g-2 «undeliverable» anomaly path is
+        // resolved).
         let transport = mock_transport();
         let mut engine = build(&ZapretSettings::default(), Rc::clone(&transport)).expect("build");
-        // Garbage: no valid family — the dst is absent.
         let garbage = [0xFFu8; 40];
         engine.recv_buf[..garbage.len()].copy_from_slice(&garbage);
         engine.apply_verdict(VERDICT_PASS, 0, garbage.len());
-        assert_eq!(engine.stats().packets_passed, 0);
-        assert_eq!(engine.stats().packets_undeliverable, 1);
-        assert!(transport.borrow().sent.is_empty());
+        assert_eq!(engine.stats().packets_passed, 1);
+        let seen = transport.borrow().reinjects.clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0], garbage.to_vec());
     }
 
     // ===== the csum wrapper =====

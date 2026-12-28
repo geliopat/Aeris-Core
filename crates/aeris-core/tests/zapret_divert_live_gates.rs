@@ -55,8 +55,10 @@ fn adapter_open_close_lifecycle_is_explicit_with_or_without_driver() {
             // close must succeed; the stats stay zero (no packets —
             // the inert filter).
             adapter.close().expect("close of a live adapter");
-            assert_eq!(adapter.stats().impostor_skipped, 0);
-            assert_eq!(adapter.stats().impostor_anomalies, 0);
+            assert_eq!(
+                adapter.stats(),
+                &aeris_core::zapret_divert::DivertAdapterStats::default()
+            );
             println!("adapter open/close lifecycle verified");
         }
         Err(WinDivertError::OpenFailed { code } | WinDivertError::DriverImageHash { code }) => {
