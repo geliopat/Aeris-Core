@@ -1,0 +1,530 @@
+#![cfg(windows)]
+//! 10g-15: ПОСТРАТЕГИЧЕСКАЯ живая матрица — каждая BAT-стратегия
+//! закреплённого корпуса прогоняется ИЗОЛИРОВАННО (методика
+//! zapret2-gui auto-tune, ревизия `351bff4b…`: `probe_strategy` /
+//! `probe_strategy_screen`, commands.rs:717/:818 — старт движка на
+//! ОДНОЙ стратегии, пауза-устойчивость, пробы, изоляция ошибок:
+//! «one broken strategy cannot hide the others»).
+//!
+//! ## Корпус
+//!
+//! 50 BAT-стратегий (фикстура
+//! `aeris-dpi/tests/fixtures/strategy-corpus.json` — провенанс в
+//! `_provenance` фикстуры: Flowseal `25e5ea9` 24 BAT + z2gui
+//! `351bff4` kinlay0 26 BAT; D-47/DEPENDENCY-POLICY rule 7 —
+//! инфраструктура совместимости, НЕ продуктовый граф). 14 Lua-
+//! стратегий z2gui — вне живой матрицы: их вызывная поверхность
+//! (аргумент-шаблоны оркестраторов) живёт в супервайзере z2gui;
+//! грамматика/загрузка доказана Уровнем 1 (`lua_strategies_z2gui`).
+//!
+//! ## Метод (на каждый прогон)
+//!
+//! 1. рерайт токенов стратегии: `lists\X` → каталог списков окружения,
+//!    `--lua-init=@lua\X` → каталог Lua-фикстур, `*-user.txt`-токены
+//!    ДРОПАЮТСЯ (прецедент основного харнесса — в закреплённом репо
+//!    их нет), `--writable` добавляется;
+//! 2. HARNESS-КОНФИГУРАЦИЯ (отклонение задокументировано): к потоку
+//!    добавляются `--wf-udp-in=53` + `--ipcache-hostname=1` +
+//!    профиль `DnsFeed` (хостнейм-фид — без него hostlist-стратегии
+//!    не матчатся: dp_find требует хостнейм; тот же разворот, что у
+//!    основного харнесса 10g-10); DnsFeed десинхр-действий не несёт
+//!    (пакет проходит неизменным) и стоит ПОСЛЕ профилей стратегии
+//!    (порядок матчинга не меняется);
+//! 3. старт рантайма (свой WinDivert-захват — у каждой стратегии
+//!    свои wf-параметры) → пауза 1 с (дисциплина z2gui: фильтр и
+//!    conntrack должны устояться, иначе ложный результат) → пробы
+//!    (YouTube + Discord Gateway + Discord Voice — тот же набор,
+//!    что у финалов z2gui) → счётчики атрибуции движка → стоп;
+//! 4. изоляция: ошибка старта/построения — строка матрицы с причиной,
+//!    цикл продолжается.
+//!
+//! ## Критерий (требование владельца)
+//!
+//! «каждый профиль в запрете должен работать, даже если на моем ISP
+//! не работает» — два столбца:
+//! - МЕХАНИЗМ (ISP-независимый): `fires > 0` — техника применилась
+//!   (атрибуция 10g-14б); `fires = 0` — ДОКАЗАТЕЛЬСТВА НЕТ (стратегия
+//!   не сматчилась ИЛИ трафик проб не дошёл до техники — честно
+//!   фиксируется, не трактуется);
+//! - ISP-результат: статусы проб (честный факт провайдера, не провал
+//!   теста).
+//!
+//! ## Env-гейты (дисциплина 10d — skip, НИКОГДА паника)
+//!
+//! - `AERIS_ZAPRET_STRATEGY_MATRIX` — мастер-гейт;
+//! - `AERIS_WINDIVERT_DLL` — путь к официальному WinDivert.dll;
+//! - `AERIS_ZAPRET_UNBLOCK_LISTS` — каталог Flowseal `lists\`
+//!   (та же переменная, что у основного харнесса);
+//! - `AERIS_ZAPRET_MATRIX_ONLY` — подстрока фильтра (идент/файл) —
+//!   частичные перезапуски;
+//! - `AERIS_ZAPRET_PROBE_DNS` — DNS проб (деф. `8.8.8.8:53`).
+//!
+//! ## Run (ELEVATED; ~10-25 мин на полный корпус)
+//!
+//!   $env:AERIS_ZAPRET_STRATEGY_MATRIX = "1"
+//!   $env:AERIS_WINDIVERT_DLL = "C:\path\to\WinDivert.dll"
+//!   $env:AERIS_ZAPRET_UNBLOCK_LISTS = "C:\path\to\flowseal-dir"
+//!   cargo test -p aeris-core --test strategy_matrix_live_gates -- --nocapture
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use aeris_core::zapret_outbound::{ZapretSettings, ZapretStrategy};
+use aeris_core::zapret_probe::DirectProbeTransport;
+use aeris_core::zapret_runtime::{ZapretRuntime, ZapretRuntimeError, ZapretStart};
+use aeris_dpi::args::StrategySet;
+use aeris_dpi::lua_runtime::RecordingDlogSink;
+use aeris_dpi::probe::{
+    ProbeKind, ProbeOutcome, ProbeRequest, ProbeTarget, ProbeTransport, classify, defaults,
+};
+use aeris_windivert::{WinDivertError, WinDivertLibrary};
+
+// ---------------------------------------------------------------------------
+// the corpus (the same fixtures the Level-1 parse gate pins)
+// ---------------------------------------------------------------------------
+
+/// One corpus strategy (manual `serde_json::Value` walk — serde is NOT
+/// a direct aeris-core dependency; the corpus shape stays pinned by
+/// the Level-1 gate's own consts).
+struct CorpusStrategy {
+    file: String,
+    ident: String,
+    tokens: Vec<String>,
+}
+
+fn corpus_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("aeris-dpi")
+        .join("tests")
+        .join("fixtures")
+        .join("strategy-corpus.json")
+}
+
+fn load_corpus(path: &Path) -> Vec<CorpusStrategy> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        panic!(
+            "the strategy corpus fixture must exist: {}: {e}",
+            path.display()
+        )
+    });
+    let root: serde_json::Value =
+        serde_json::from_str(&text).expect("the corpus fixture must parse");
+    let strategies = root["strategies"].as_array().expect("strategies array");
+    strategies
+        .iter()
+        .map(|entry| CorpusStrategy {
+            file: entry["file"].as_str().expect("file").to_owned(),
+            ident: entry["ident"].as_str().expect("ident").to_owned(),
+            tokens: entry["tokens"]
+                .as_array()
+                .expect("tokens array")
+                .iter()
+                .map(|t| t.as_str().expect("token string").to_owned())
+                .collect(),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// the environment gates (the house pattern — skip, never panic)
+// ---------------------------------------------------------------------------
+
+fn library() -> Option<WinDivertLibrary> {
+    let path = std::env::var_os("AERIS_WINDIVERT_DLL")?;
+    let path = PathBuf::from(path);
+    if !path.exists() {
+        eprintln!(
+            "skip: AERIS_WINDIVERT_DLL points at a missing file: {}",
+            path.display()
+        );
+        return None;
+    }
+    match WinDivertLibrary::load_from(&path) {
+        Ok(library) => Some(library),
+        Err(err) => {
+            eprintln!("skip: WinDivert.dll load failed: {err}");
+            None
+        }
+    }
+}
+
+fn lists_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("AERIS_ZAPRET_UNBLOCK_LISTS")?;
+    let dir = PathBuf::from(dir);
+    if !dir.join("lists").join("list-google.txt").exists() {
+        eprintln!(
+            "skip: AERIS_ZAPRET_UNBLOCK_LISTS lacks lists\\list-google.txt: {}",
+            dir.display()
+        );
+        return None;
+    }
+    if !dir.join("lists").join("ipset-all.txt").exists() {
+        eprintln!(
+            "skip: AERIS_ZAPRET_UNBLOCK_LISTS lacks lists\\ipset-all.txt: {}",
+            dir.display()
+        );
+        return None;
+    }
+    Some(dir)
+}
+
+fn lua_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("aeris-dpi")
+        .join("tests")
+        .join("fixtures")
+        .join("zapret-lua")
+}
+
+/// The blob names (the main-harness precedent — the real content
+/// where the env dir carries it, synthetic fallback otherwise).
+const BLOB_NAMES: [&str; 27] = [
+    "ACTIVE_DISCORD_UDP.bin",
+    "ACTIVE_GAME_UDP.bin",
+    "quic_initial_4pda_to.bin",
+    "quic_initial_5ka_ru.bin",
+    "quic_initial_lemana_pro.bin",
+    "quic_initial_rutube_ru.bin",
+    "quic_initial_steam_chat_com.bin",
+    "quic_initial_steamcommunity_com.bin",
+    "quic_initial_steamstatic_com.bin",
+    "quic_initial_tencent_com.bin",
+    "quic_initial_www_google_com.bin",
+    "quic_initial_www_google_com_2.bin",
+    "quic_initial_www_google_com_3.bin",
+    "stun.bin",
+    "stun2.bin",
+    "tls_clienthello_4pda_to.bin",
+    "tls_clienthello_5ka_ru.bin",
+    "tls_clienthello_awswaf_com.bin",
+    "tls_clienthello_max_ru.bin",
+    "tls_clienthello_sochi_park.bin",
+    "tls_clienthello_steam_chat_com.bin",
+    "tls_clienthello_steamstatic_com.bin",
+    "tls_clienthello_teamspeak_com.bin",
+    "tls_clienthello_www_google_com.bin",
+    "tls_clienthello_www_google_com_2.bin",
+    "tls_clienthello_www_google_com_3.bin",
+    "tls_clienthello_www_sferum_ru.bin",
+];
+
+fn prepare_writable(lists: &Path) -> PathBuf {
+    let writable = lists.join("writable-matrix");
+    std::fs::create_dir_all(&writable).expect("create the writable dir");
+    let bins = lists.join("bin");
+    for name in BLOB_NAMES {
+        let real = bins.join(name);
+        if real.exists() {
+            std::fs::copy(&real, writable.join(name)).expect("copy the real blob");
+        } else {
+            std::fs::write(writable.join(name), format!("synthetic {name}"))
+                .expect("write the synthetic blob");
+        }
+    }
+    writable
+}
+
+// ---------------------------------------------------------------------------
+// the token rewrite (the harness configuration surface)
+// ---------------------------------------------------------------------------
+
+fn rewrite_tokens(tokens: &[String], lists: &Path, lua: &Path, writable: &Path) -> Vec<String> {
+    let mut out = vec![
+        // the DNS-feed capture (the harness configuration — the header
+        // doc; the hostlist strategies need a hostname source).
+        "--wf-udp-in=53".to_owned(),
+        "--ipcache-hostname=1".to_owned(),
+        format!("--writable={}", writable.display()),
+    ];
+    for token in tokens {
+        // the user-list tokens: dropped (the pinned repo lacks them —
+        // the main-harness precedent).
+        if token.contains("-user.txt") {
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix("--lua-init=@lua\\") {
+            out.push(format!("--lua-init=@{}", lua.join(rest).display()));
+        } else if let Some((key, val)) = token.split_once('=') {
+            // the list-path tokens: `--hostlist=lists\X` и т.п. — префикс
+            // `lists\` заменяется на каталог списков окружения (индекс
+            // ищется ВНУТРИ значения после `=`, не всего токена).
+            if let Some(file) = val.strip_prefix("lists\\") {
+                out.push(format!(
+                    "{key}={}",
+                    lists.join("lists").join(file).display()
+                ));
+            } else {
+                out.push(token.clone());
+            }
+        } else {
+            out.push(token.clone());
+        }
+    }
+    // the DnsFeed aux profile LAST (the strategy profiles keep the
+    // first-match order; DnsFeed carries NO desync actions — parity
+    // desync.c:981, the packet rides through unchanged).
+    out.extend([
+        "--name=DnsFeed".to_owned(),
+        "--filter-udp=53".to_owned(),
+        "--new".to_owned(),
+    ]);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// the probes (the z2gui finals set: YouTube + Discord gateway/CDN-вход)
+// ---------------------------------------------------------------------------
+
+fn probe_one(bridge: &DirectProbeTransport, target: ProbeTarget) -> ProbeOutcome {
+    let request = ProbeRequest {
+        target,
+        kind: ProbeKind::Https,
+        deep_body: false,
+        timeout: Duration::from_millis(defaults::TIMEOUT_MS),
+    };
+    bridge.probe(&request)
+}
+
+/// The short matrix status (the honest verdict surface — the
+/// `classify` mapping of probe.rs: Operational / Degraded / Blocked).
+fn status_short(outcome: &ProbeOutcome) -> String {
+    match classify(outcome, defaults::RTT_DEGRADED_MS) {
+        aeris_dpi::probe::ProbeStatus::Operational => "OK".to_owned(),
+        aeris_dpi::probe::ProbeStatus::Degraded => "DEGRADED".to_owned(),
+        aeris_dpi::probe::ProbeStatus::Blocked => match outcome {
+            ProbeOutcome::Timeout { phase } => format!("BLOCKED(timeout {phase:?})"),
+            ProbeOutcome::Failure { phase, .. } => format!("BLOCKED(fail {phase:?})"),
+            ProbeOutcome::Success { .. } => "BLOCKED".to_owned(),
+        },
+        // Checking — the classification never returns it for a
+        // finished outcome (the exhaustive arm keeps the contract).
+        aeris_dpi::probe::ProbeStatus::Checking => "CHECKING".to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the matrix row
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct MatrixRow {
+    ident: String,
+    fires: u64,
+    drops: u64,
+    youtube: String,
+    discord: String,
+    voice: String,
+    note: String,
+}
+
+// ---------------------------------------------------------------------------
+// the test
+// ---------------------------------------------------------------------------
+
+#[test]
+fn strategy_matrix_live() {
+    if std::env::var("AERIS_ZAPRET_STRATEGY_MATRIX").is_err() {
+        eprintln!("skip: no AERIS_ZAPRET_STRATEGY_MATRIX");
+        return;
+    }
+    let Some(library) = library() else { return };
+    let Some(lists) = lists_dir() else { return };
+    let only = std::env::var("AERIS_ZAPRET_MATRIX_ONLY").ok();
+    let writable = prepare_writable(&lists);
+    let lua = lua_dir();
+
+    let corpus = load_corpus(&corpus_path());
+
+    let dns = std::env::var("AERIS_ZAPRET_PROBE_DNS").unwrap_or_else(|_| "8.8.8.8:53".to_owned());
+    let servers: Vec<SocketAddr> = dns
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    assert!(
+        !servers.is_empty(),
+        "AERIS_ZAPRET_PROBE_DNS produced no valid servers"
+    );
+    let bridge = DirectProbeTransport::with_system_trust(servers).expect("the trust store");
+
+    let selected: Vec<&CorpusStrategy> = corpus
+        .iter()
+        .filter(|s| {
+            only.as_ref().is_none_or(|needle| {
+                s.ident.to_lowercase().contains(&needle.to_lowercase())
+                    || s.file.to_lowercase().contains(&needle.to_lowercase())
+            })
+        })
+        .collect();
+    eprintln!(
+        "matrix: {} of {} strategies selected (only={only:?})",
+        selected.len(),
+        corpus.len()
+    );
+
+    let mut rows: Vec<MatrixRow> = Vec::new();
+    for (i, entry) in selected.iter().enumerate() {
+        eprintln!(
+            "=== [{}/{}] {} ({})",
+            i + 1,
+            selected.len(),
+            entry.ident,
+            entry.file
+        );
+        let args = rewrite_tokens(&entry.tokens, &lists, &lua, &writable);
+        let settings = ZapretSettings {
+            strategies: vec![ZapretStrategy {
+                id: entry.ident.clone(),
+                source: Some("strategy-corpus@10g-15".to_owned()),
+                args,
+            }],
+            ..Default::default()
+        };
+        let dlog = std::sync::Arc::new(RecordingDlogSink::new());
+        // WinDivertLibrary is Clone (the shared module handle —
+        // platform.rs:827): ONE load, a clone per run.
+        let started = match ZapretRuntime::start(library.clone(), settings, dlog.clone()) {
+            Ok(ZapretStart::Running(runtime)) => runtime,
+            Ok(ZapretStart::FilterSaved { path }) => {
+                rows.push(MatrixRow {
+                    ident: entry.ident.clone(),
+                    fires: 0,
+                    drops: 0,
+                    youtube: "-".into(),
+                    discord: "-".into(),
+                    voice: "-".into(),
+                    note: format!("wf-save mode: {path}"),
+                });
+                continue;
+            }
+            Err(err) => {
+                let note = match &err {
+                    ZapretRuntimeError::Capture(WinDivertError::OpenFailed { code }) => {
+                        format!("capture open failed (Win32 {code})")
+                    }
+                    other => format!("start failed: {other}"),
+                };
+                eprintln!("    {note}");
+                rows.push(MatrixRow {
+                    ident: entry.ident.clone(),
+                    fires: 0,
+                    drops: 0,
+                    youtube: "-".into(),
+                    discord: "-".into(),
+                    voice: "-".into(),
+                    note,
+                });
+                continue;
+            }
+        };
+
+        // the settle pause (the z2gui discipline: the filter +
+        // conntrack must settle before measuring).
+        std::thread::sleep(Duration::from_secs(1));
+
+        let yt = probe_one(&bridge, ProbeTarget::YouTube);
+        let dg = probe_one(&bridge, ProbeTarget::DiscordGateway);
+        let dv = probe_one(&bridge, ProbeTarget::DiscordVoice);
+
+        let stats = started.stats();
+        let fires: u64 = stats.profiles.iter().map(|p| p.desync_fires).sum();
+        let drops: u64 = stats.profiles.iter().map(|p| p.desync_drops).sum();
+        for row in &stats.profiles {
+            if row.desync_fires > 0 || row.desync_drops > 0 {
+                eprintln!(
+                    "    attribution: n={} «{}» fires={} drops={}",
+                    row.n, row.name, row.desync_fires, row.desync_drops
+                );
+            }
+        }
+        eprintln!(
+            "    probes: youtube={} discord-gateway={} discord-voice={} | packets rx={} pass={} mod={} drop={} frags={}",
+            status_short(&yt),
+            status_short(&dg),
+            status_short(&dv),
+            stats.engine.packets_received,
+            stats.engine.packets_passed,
+            stats.engine.packets_modified,
+            stats.engine.packets_dropped,
+            stats.adapter.fragments_sent,
+        );
+
+        rows.push(MatrixRow {
+            ident: entry.ident.clone(),
+            fires,
+            drops,
+            youtube: status_short(&yt),
+            discord: status_short(&dg),
+            voice: status_short(&dv),
+            note: String::new(),
+        });
+
+        started.stop();
+        started.join();
+    }
+
+    // the final matrix (the honest verdict surface — the journal copy).
+    eprintln!();
+    eprintln!("========================= MATRIX =========================");
+    eprintln!(
+        "{:<42} {:>6} {:>6} {:<14} {:<14} {:<14} note",
+        "strategy", "fires", "drops", "youtube", "discord-gw", "discord-voice"
+    );
+    for row in &rows {
+        eprintln!(
+            "{:<42} {:>6} {:>6} {:<14} {:<14} {:<14} {}",
+            row.ident, row.fires, row.drops, row.youtube, row.discord, row.voice, row.note
+        );
+    }
+    let fired = rows.iter().filter(|r| r.fires > 0).count();
+    eprintln!(
+        " totals: {} strategies, fires>0: {}, drops>0: {}",
+        rows.len(),
+        fired,
+        rows.iter().filter(|r| r.drops > 0).count()
+    );
+    eprintln!("=========================================================");
+}
+
+/// Детерминированный dry-гейт рерайта (крутится в CI — БЕЗ env-гейта,
+/// сети, элевации и захвата): каждый поток корпуса проходит через
+/// ТОТ ЖЕ рерайт, что и живой прогон (плейсхолдер-пути вместо
+/// окружения), и результат парсится грамматикой 10a. Ловит регрессию
+/// рерайта/грамматики ДО дорогого живого прогона (испорченный поток
+/// упал бы на старте рантайма и потратил окно прогона).
+#[test]
+fn strategy_matrix_rewrite_dry_grammar() {
+    let corpus = load_corpus(&corpus_path());
+    assert_eq!(
+        corpus.len(),
+        50,
+        "the pinned corpus carries 50 BAT strategies"
+    );
+
+    // Плейсхолдер-пути (рерайт просто подставляет префиксы — значения
+    // путей на грамматику не влияют, грамматика от значений не зависит
+    // — конвенция экстракции 10g-14).
+    let lists = Path::new("C:/dry/lists");
+    let lua = Path::new("C:/dry/lua");
+    let writable = Path::new("C:/dry/writable");
+
+    let mut failures = Vec::new();
+    for entry in &corpus {
+        let args = rewrite_tokens(&entry.tokens, lists, lua, writable);
+        if let Err(err) = StrategySet::from_tokens(&args) {
+            failures.push(format!("{}: {err}", entry.ident));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "the rewritten corpus streams must all parse ({} failure(s)):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    eprintln!(
+        "dry grammar gate: {}/50 rewritten streams parse",
+        corpus.len()
+    );
+}
