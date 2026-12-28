@@ -1601,6 +1601,8 @@ impl LuaRuntime {
             self.raw_sink.clone(),
             self.rng.clone(),
             self.config.desync_fwmark as u32,
+            self.config.dlog_sink.clone(),
+            self.config.b_debug,
         )
         .expect("send host functions");
         // 10e-единца 6д(i): the timer family (timer_set/timer_del/

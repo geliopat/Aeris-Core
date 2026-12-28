@@ -2393,6 +2393,8 @@ pub(crate) fn register_send_functions(
     sink: Rc<RefCell<Option<Box<dyn RawSink>>>>,
     rng: Arc<Mutex<Rng>>,
     fwmark_base: u32,
+    dlog: Arc<dyn crate::lua_runtime::DlogSink>,
+    b_debug: bool,
 ) -> LuaResult<()> {
     let globals = lua.globals();
     let reg = |name: &str, f: Function| {
@@ -2409,6 +2411,7 @@ pub(crate) fn register_send_functions(
     // -- rawsend (parity lua.c:3003-3029) --------------------------------
     {
         let sink = sink.clone();
+        let dlog = dlog.clone();
         reg(
             "rawsend",
             lua.create_function(move |_lua, args: Variadic<Value>| {
@@ -2423,6 +2426,25 @@ pub(crate) fn register_send_functions(
                     .ifout
                     .as_ref()
                     .map(|b| String::from_utf8_lossy(b).into_owned());
+                // parity lua.c:3023: DLOG("rawsend repeats=%d size=%zu
+                // ifout=%s fwmark=%08X\n") BEFORE the send (the DLOG
+                // macro gates on params.debug — b_debug here). WHY
+                // (10g-16н YouTube-диагностика): это C-уровневая
+                // wire-картина инъекций — по ней сверяют сегментацию
+                // MSS multisplit-частей против реф-ленты.
+                if b_debug {
+                    dlog.log(
+                        crate::lua_runtime::DlogLevel::Debug,
+                        false,
+                        &format!(
+                            "rawsend repeats={} size={} ifout={} fwmark={:08X}\n",
+                            opts.repeats,
+                            data.len(),
+                            ifout.as_deref().unwrap_or(""),
+                            opts.fwmark
+                        ),
+                    );
+                }
                 let ok = match sink.borrow_mut().as_mut() {
                     Some(sink) => rawsend_rep(
                         sink.as_mut(),
@@ -2442,6 +2464,7 @@ pub(crate) fn register_send_functions(
     // -- rawsend_dissect (parity lua.c:3031-3062) ------------------------
     {
         let sink = sink.clone();
+        let dlog = dlog.clone();
         let badsum_state = badsum_state.clone();
         reg(
             "rawsend_dissect",
@@ -2480,6 +2503,23 @@ pub(crate) fn register_send_functions(
                     .ifout
                     .as_ref()
                     .map(|b| String::from_utf8_lossy(b).into_owned());
+                // parity lua.c:3057: DLOG("rawsend_dissect repeats=%d
+                // size=%zu badsum=%u ifout=%s fwmark=%08X\n") BEFORE
+                // the send (b_debug-gated — see the rawsend probe).
+                if b_debug {
+                    dlog.log(
+                        crate::lua_runtime::DlogLevel::Debug,
+                        false,
+                        &format!(
+                            "rawsend_dissect repeats={} size={} badsum={} ifout={} fwmark={:08X}\n",
+                            opts.repeats,
+                            len,
+                            u8::from(ropts.badsum),
+                            ifout.as_deref().unwrap_or(""),
+                            opts.fwmark
+                        ),
+                    );
+                }
                 let ok = match sink.borrow_mut().as_mut() {
                     Some(sink) => rawsend_rep(
                         sink.as_mut(),
@@ -5853,7 +5893,15 @@ mod tests {
         let lua = Lua::new();
         let sink: SinkHolder = Rc::new(RefCell::new(None));
         let rng = Arc::new(Mutex::new(Rng::new()));
-        register_send_functions(&lua, sink.clone(), rng, 0).expect("register send");
+        register_send_functions(
+            &lua,
+            sink.clone(),
+            rng,
+            0,
+            Arc::new(crate::lua_runtime::NoopDlogSink),
+            false,
+        )
+        .expect("register send");
         (lua, sink)
     }
 
@@ -5963,7 +6011,15 @@ mod tests {
         let sink = Rc::new(RefCell::new(None));
         let log = SentLog::default();
         let rng = Arc::new(Mutex::new(Rng::new()));
-        register_send_functions(&lua, sink.clone(), rng, 0).expect("send");
+        register_send_functions(
+            &lua,
+            sink.clone(),
+            rng,
+            0,
+            Arc::new(crate::lua_runtime::NoopDlogSink),
+            false,
+        )
+        .expect("send");
         *sink.borrow_mut() = Some(Box::new(TestSink {
             log: log.clone(),
             fail_at_nth: None,
@@ -5982,6 +6038,59 @@ mod tests {
             .eval::<Value>()
             .unwrap_err();
         assert!(e.to_string().contains("invalid dissect data"));
+    }
+
+    #[test]
+    fn rawsend_host_parity_dlog_wire_image() {
+        // 10g-16н (YouTube-диагностика): паритет lua.c:3023/:3057 —
+        // C-уровневый лог инъекций (`rawsend`/`rawsend_dissect`),
+        // b_debug-гейтнутый. WHY: это wire-картина сегментации
+        // multisplit-частей — по ней сверяют MSS-раскладку с
+        // реф-лентой (`size=1448` + `size=691`).
+        let build = |b_debug: bool| {
+            let lua = Lua::new();
+            register_packet_functions(&lua).expect("packet");
+            let sink = Rc::new(RefCell::new(None));
+            let log = SentLog::default();
+            let rng = Arc::new(Mutex::new(Rng::new()));
+            let dlog = Arc::new(crate::lua_runtime::RecordingDlogSink::new());
+            register_send_functions(
+                &lua,
+                sink.clone(),
+                rng,
+                0,
+                dlog.clone() as Arc<dyn crate::lua_runtime::DlogSink>,
+                b_debug,
+            )
+            .expect("send");
+            *sink.borrow_mut() = Some(Box::new(TestSink {
+                log: log.clone(),
+                fail_at_nth: None,
+            }));
+            set_bin(&lua, "pkt", &tcp_pkt(1000, b"hello"));
+            let _: bool = lua.load("return rawsend(pkt)").eval().unwrap();
+            let _: bool = lua
+                .load("return rawsend_dissect(dissect(pkt))")
+                .eval()
+                .unwrap();
+            (dlog, log)
+        };
+        // b_debug=true → обе паритетные строки (формат lua.c)
+        let (dlog, log) = build(true);
+        let lines = dlog.lines();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].2.starts_with("rawsend repeats=1 size="));
+        assert!(lines[0].2.contains(" ifout= fwmark=00000000\n"));
+        assert!(lines[1].2.starts_with("rawsend_dissect repeats=1 size="));
+        assert!(
+            lines[1].2.contains(" badsum=0  ifout= fwmark=00000000\n")
+                || lines[1].2.contains(" badsum=0 ifout= fwmark=00000000\n")
+        );
+        // обе инъекции доставлены (лог — поверх сырого send)
+        assert_eq!(log.0.borrow().len(), 2);
+        // b_debug=false → молчание (паритет DLOG-макроса)
+        let (dlog2, _) = build(false);
+        assert!(dlog2.lines().is_empty());
     }
 
     #[test]
