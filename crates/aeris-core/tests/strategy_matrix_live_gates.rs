@@ -74,6 +74,13 @@
 //! - `AERIS_ZAPRET_MATRIX_ONLY` — подстрока фильтра (идент/файл) —
 //!   частичные перезапуски;
 //! - `AERIS_ZAPRET_PROBE_DNS` — DNS проб (деф. `8.8.8.8:53`).
+//! - `AERIS_ZAPRET_MATRIX_DEBUG` — 10g-16д (диагностика паритета):
+//!   значение уходит в токен `--debug=` как есть (`@путь`/`syslog`/`0`/`1`);
+//!   голый путь нормализуется в `@путь`. WHY: пер-пакетная DLOG-лента
+//!   (детект payload, позиции сплита, результат rawsend, дропы без
+//!   атрибуции) — доказательства эффекта техник, которого счётчики
+//!   fires/mod не несут (разбор 10g-16д: mod=0 НОРМАЛЕН для
+//!   drop-стратегий, честный сигнал — fragments_sent + DLOG).
 //!
 //! ## Run (ELEVATED; ~10-25 мин на полный корпус)
 //!
@@ -247,7 +254,13 @@ fn prepare_writable(lists: &Path) -> PathBuf {
 // the token rewrite (the harness configuration surface)
 // ---------------------------------------------------------------------------
 
-fn rewrite_tokens(tokens: &[String], lists: &Path, lua: &Path, writable: &Path) -> Vec<String> {
+fn rewrite_tokens(
+    tokens: &[String],
+    lists: &Path,
+    lua: &Path,
+    writable: &Path,
+    debug: Option<&str>,
+) -> Vec<String> {
     // 10g-16в (диагностика паритета): AERIS_ZAPRET_MATRIX_NO_DNSFEED=1 —
     // РЕФЕРЕНСНО-ПОДОБНЫЙ конфиг: убирает отклонение харнесса
     // (--wf-udp-in=53 + --ipcache-hostname=1 + профиль DnsFeed). WHY:
@@ -267,6 +280,20 @@ fn rewrite_tokens(tokens: &[String], lists: &Path, lua: &Path, writable: &Path) 
         out.push("--ipcache-hostname=1".to_owned());
     }
     out.push(format!("--writable={}", writable.display()));
+    // 10g-16д: пер-пакетная DLOG-лента (диагностика паритета). WHY:
+    // счётчики fires/mod не доказывают ЭФФЕКТ техники (mod=0 нормален
+    // для drop-стратегий — честный сигнал fragments_sent + DLOG);
+    // --debug=@файл даёт посимвольную ленту: детект payload, позиции
+    // сплита, результат rawsend, дропы без атрибуции.
+    if let Some(v) = debug.map(str::trim).filter(|v| !v.is_empty()) {
+        // нормализация: @путь/syslog/0/1 — как есть; голый путь → @путь.
+        let tok = if v.starts_with('@') || v == "syslog" || v == "0" || v == "1" {
+            v.to_owned()
+        } else {
+            format!("@{v}")
+        };
+        out.push(format!("--debug={tok}"));
+    }
     // blobs.lua (the main-harness precedent): the blob globals the
     // Lua strategies reference; io.open confinement = the writable
     // dir (prepare_writable carries the real bytes). Harmless for
@@ -508,7 +535,9 @@ fn strategy_matrix_live() {
             entry.ident,
             entry.file
         );
-        let args = rewrite_tokens(&entry.tokens, &lists, &lua, &writable);
+        // 10g-16д: env-гейт пер-пакетной DLOG-ленты (см. header).
+        let debug = std::env::var("AERIS_ZAPRET_MATRIX_DEBUG").ok();
+        let args = rewrite_tokens(&entry.tokens, &lists, &lua, &writable, debug.as_deref());
         let settings = ZapretSettings {
             strategies: vec![ZapretStrategy {
                 id: entry.ident.clone(),
@@ -671,7 +700,7 @@ fn strategy_matrix_rewrite_dry_grammar() {
 
     let mut failures = Vec::new();
     for entry in &corpus {
-        let args = rewrite_tokens(&entry.tokens, lists, lua, writable);
+        let args = rewrite_tokens(&entry.tokens, lists, lua, writable, None);
         if let Err(err) = StrategySet::from_tokens(&args) {
             failures.push(format!("{}: {err}", entry.ident));
         }
@@ -686,4 +715,26 @@ fn strategy_matrix_rewrite_dry_grammar() {
         "dry grammar gate: {}/45 rewritten streams parse",
         corpus.len()
     );
+
+    // 10g-16д: вариант рерайта с --debug ТОЖЕ парсится (нормализация
+    // голые пути → @путь; служебные значения проходят как есть).
+    let probe = &corpus[0];
+    for (raw, expect) in [
+        ("C:/dry/debug.log", "--debug=@C:/dry/debug.log"),
+        ("@syslog", "--debug=@syslog"),
+        ("syslog", "--debug=syslog"),
+        ("1", "--debug=1"),
+    ] {
+        let args = rewrite_tokens(&probe.tokens, lists, lua, writable, Some(raw));
+        assert!(
+            args.iter().any(|t| t == expect),
+            "debug variant {raw:?} must produce {expect}, got: {args:?}"
+        );
+        if let Err(err) = StrategySet::from_tokens(&args) {
+            panic!("debug variant {raw:?} must parse: {err}");
+        }
+    }
+    // пустое/пробельное значение — токен НЕ добавляется (skip-дисциплина).
+    let args = rewrite_tokens(&probe.tokens, lists, lua, writable, Some("  "));
+    assert!(!args.iter().any(|t| t.starts_with("--debug")));
 }
