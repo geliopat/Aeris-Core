@@ -320,9 +320,7 @@ fn rewrite_tokens(
     for token in tokens {
         // 10g-16е: NO_INBOUND — дроп входящих фильтров (GUI-рендер их
         // не содержит: перехват только исходящий).
-        if no_inbound
-            && (token.starts_with("--wf-tcp-in=") || token.starts_with("--wf-udp-in="))
-        {
+        if no_inbound && (token.starts_with("--wf-tcp-in=") || token.starts_with("--wf-udp-in=")) {
             continue;
         }
         // the user-list tokens: dropped (the pinned repo lacks them —

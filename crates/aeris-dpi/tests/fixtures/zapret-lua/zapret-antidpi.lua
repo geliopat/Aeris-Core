@@ -563,9 +563,20 @@ function fake(ctx, desync)
 			end
 			-- check debug to save CPU
 			if b_debug then DLOG("fake: "..hexdump_dlog(fake_payload)) end
-			-- 10g-16е DIAGNOSTIC PROBE: результат сегментации/rawsend
-			local rok = rawsend_payload_segmented(desync,fake_payload)
-			if b_debug then DLOG("fake: rawsend_result="..tostring(rok)) end
+			-- 10g-16е DIAGNOSTIC PROBE: результат сегментации/rawsend.
+			-- pcall: живой TCP-прогон показывал DAMP без результата —
+			-- ошибка внутри rawsend глушилась драйвером (тихий PASS,
+			-- desync.rs:4013). Ловим ТЕКСТ ошибки; после лога —
+			-- re-throw (сохраняем паритетное поведение драйвера).
+			local okcall, res = pcall(rawsend_payload_segmented, desync, fake_payload)
+			if b_debug then
+				if okcall then
+					DLOG("fake: rawsend_result="..tostring(res))
+				else
+					DLOG("fake: rawsend ERROR: "..tostring(res))
+				end
+			end
+			if not okcall then error(res) end
 		else
 			DLOG("fake: not acting on further replay pieces")
 		end
@@ -624,7 +635,18 @@ function multisplit(ctx, desync)
 						part = pattern(pat,1,seqovl)..part
 					end
 					if b_debug then DLOG("multisplit: sending part "..(i+1).." "..(pos_start-1).."-"..(pos_end-1).." len="..#part.." seqovl="..seqovl.." : "..hexdump_dlog(part)) end
-					if not rawsend_payload_segmented(desync,part,pos_start-1-seqovl) then
+					-- 10g-16е DIAGNOSTIC PROBE: pcall вокруг отправки части
+					-- (ошибка глушилась драйвером тихим PASS).
+					local okcall, rok = pcall(rawsend_payload_segmented, desync, part, pos_start-1-seqovl)
+					if b_debug then
+						if okcall then
+							DLOG("multisplit: part "..(i+1).." rawsend_result="..tostring(rok))
+						else
+							DLOG("multisplit: part "..(i+1).." rawsend ERROR: "..tostring(rok))
+						end
+					end
+					if not okcall then error(rok) end
+					if not rok then
 						return VERDICT_PASS
 					end
 				end
