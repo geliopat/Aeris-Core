@@ -113,7 +113,7 @@ fn lua_dir() -> PathBuf {
 /// The blob names — byte-exact from the registered fixture's `blobs`
 /// table (the harness precedent); the CONTENT is synthetic (the
 /// distribution .bin bytes are stage-12 resources).
-const BLOB_NAMES: [&str; 27] = [
+const BLOB_NAMES: [&str; 28] = [
     "ACTIVE_DISCORD_UDP.bin",
     "ACTIVE_GAME_UDP.bin",
     "quic_initial_4pda_to.bin",
@@ -133,6 +133,7 @@ const BLOB_NAMES: [&str; 27] = [
     "tls_clienthello_5ka_ru.bin",
     "tls_clienthello_awswaf_com.bin",
     "tls_clienthello_max_ru.bin",
+    "tls_clienthello_retext_ai.bin",
     "tls_clienthello_sochi_park.bin",
     "tls_clienthello_steam_chat_com.bin",
     "tls_clienthello_steamstatic_com.bin",

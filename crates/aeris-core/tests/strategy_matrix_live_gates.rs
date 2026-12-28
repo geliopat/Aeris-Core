@@ -214,7 +214,7 @@ fn lua_dir() -> PathBuf {
 
 /// The blob names (the main-harness precedent — the real content
 /// where the env dir carries it, synthetic fallback otherwise).
-const BLOB_NAMES: [&str; 27] = [
+const BLOB_NAMES: [&str; 28] = [
     "ACTIVE_DISCORD_UDP.bin",
     "ACTIVE_GAME_UDP.bin",
     "quic_initial_4pda_to.bin",
@@ -234,6 +234,7 @@ const BLOB_NAMES: [&str; 27] = [
     "tls_clienthello_5ka_ru.bin",
     "tls_clienthello_awswaf_com.bin",
     "tls_clienthello_max_ru.bin",
+    "tls_clienthello_retext_ai.bin",
     "tls_clienthello_sochi_park.bin",
     "tls_clienthello_steam_chat_com.bin",
     "tls_clienthello_steamstatic_com.bin",
@@ -285,6 +286,12 @@ fn adapt_blob_names(token: &str) -> String {
         .replace("blob=active_discord", "blob=ACTIVE_DISCORD")
         .replace("blob=active_game", "blob=ACTIVE_GAME")
         .replace("blob=tls_steamchat", "blob=tls_steam_chat")
+        // 10g-16к.1: тот же класс для fallback-аргумента clone-техники
+        // (EXP5 ×2, CIRCULAR ×1, CIRCULAR1 ×2): без маппинга путь
+        // fallback кидал `blob 'tls_steamchat' unavailable` и обрывал
+        // цепочку на НЕ-CH пакетах. CIRCULAR/1 верифицированы ДО этого
+        // маппинга — он влияет только на fallback-путь (см. журнал).
+        .replace("fallback=tls_steamchat", "fallback=tls_steam_chat")
 }
 
 /// Все значения `blob=NAME` из токена (NAME — ASCII-буквы/цифры/`_` до `:`
@@ -836,13 +843,18 @@ fn strategy_matrix_rewrite_dry_grammar() {
 /// корпуса ПОСЛЕ adapt_blob_names должно резолвиться в известное имя —
 /// глобалы шаблона blobs.lua ∪ встроенные константы движка (fake_default_*)
 /// ∪ пер-стратегийный инлайн-оверлей (--blob=NAME:0x..., 10g-16в).
-/// Known-gap (нет байтов в фикстурах/bin — TODO журнала): ch_clone/tls_mail/
-/// tls_retext; задевают EXP2/EXP3/EXP5 и ch_clone-слои CIRCULAR/CIRCULAR1
-/// (последние верифицированы живьём: Discord/YouTube несли другие цепочки).
+/// Known-gap (статический гейт не видит рантайм-резолв):
+/// - ch_clone — НЕ файловый блоб: выходной слот tls_client_hello_clone
+///   («stored in desync, not global», antidpi:455); fake читает его из
+///   desync[name] в рантайме, байты не нужны (ложное срабатывание);
+/// - tls_mail — байтов нет ни в фикстурах, ни в реф-файлах; реф-бэкенд
+///   (zapret2.exe/zapret2-svc.exe) держит встроенный реестр имён (строка
+///   «tls_mail» внутри). Извлечение байтов — TODO; задевает ip-tls-слой
+///   EXP2/EXP5 (вердикты несут domain-tls-цепочки — как выживший CIRCULAR).
 #[test]
 fn corpus_blob_names_resolve_after_adaptation() {
     let builtins = ["fake_default_tls", "fake_default_http", "fake_default_quic"];
-    let known_gap = ["ch_clone", "tls_mail", "tls_retext"];
+    let known_gap = ["ch_clone", "tls_mail"];
 
     // глобалы blobs.lua: записи шаблона `local blobs = { NAME = "file.bin" }`.
     let blobs_src =

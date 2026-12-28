@@ -23,6 +23,7 @@ local blobs = {
 	tls_onetrust     = "tls_clienthello_max_ru.bin",
 	tls_sochi_park   = "tls_clienthello_sochi_park.bin",
 	tls_steam_chat   = "tls_clienthello_steam_chat_com.bin",
+	tls_retext      = "tls_clienthello_retext_ai.bin",
 	tls_steamstatic  = "tls_clienthello_steamstatic_com.bin",
 	tls_teamspeak    = "tls_clienthello_teamspeak_com.bin",
 	tls_google       = "tls_clienthello_www_google_com.bin",

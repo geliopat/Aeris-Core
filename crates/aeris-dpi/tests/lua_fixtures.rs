@@ -323,6 +323,7 @@ fn blobs_lua_distribution_loader() {
         "tls_clienthello_5ka_ru.bin",
         "tls_clienthello_awswaf_com.bin",
         "tls_clienthello_max_ru.bin",
+        "tls_clienthello_retext_ai.bin",
         "tls_clienthello_sochi_park.bin",
         "tls_clienthello_steam_chat_com.bin",
         "tls_clienthello_steamstatic_com.bin",
@@ -346,7 +347,7 @@ fn blobs_lua_distribution_loader() {
         .init(&BlobCollection::new(), &[file_source("blobs.lua")], &[])
         .unwrap_err();
     assert!(
-        err.to_string().contains("blobs.lua: 27 of 27 blobs failed"),
+        err.to_string().contains("blobs.lua: 28 of 28 blobs failed"),
         "negative path must surface the script error: {err}"
     );
 
