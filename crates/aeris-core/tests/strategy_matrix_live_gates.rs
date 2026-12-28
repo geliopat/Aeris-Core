@@ -194,6 +194,16 @@ fn lists_dir() -> Option<PathBuf> {
 }
 
 fn lua_dir() -> PathBuf {
+    // 10g-16е (диагностика паритета): AERIS_ZAPRET_MATRIX_LUA_DIR — оверрайд
+    // каталога Lua (референс-гипотеза «старая lua GUI работает, новая
+    // фикстура — нет»). Каталог должен нести весь набор --lua-init корпуса
+    // (zapret-lib/antidpi/auto/blobs); несуществующий путь → тихий фолбэк.
+    if let Ok(dir) = std::env::var("AERIS_ZAPRET_MATRIX_LUA_DIR") {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return p;
+        }
+    }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("aeris-dpi")
@@ -270,12 +280,20 @@ fn rewrite_tokens(
     // атрибуции профилей показывает, переставляет ли DNS-фид матчинг
     // (другая техника на том же трафике = кандидат parity gap).
     let no_dnsfeed = std::env::var("AERIS_ZAPRET_MATRIX_NO_DNSFEED").is_ok();
+    // 10g-16е (диагностика паритета): AERIS_ZAPRET_MATRIX_NO_INBOUND=1 —
+    // GUI-референсный конфиг: zapret2-gui рендерит ТОЛЬКО исходящие
+    // фильтры (в аргументах его winws2 нет --wf-tcp-in/--wf-udp-in).
+    // Гипотеза: перехват входящего ломает youtube-путь (cutoff/reasm
+    // взаимодействие). WHY: A/B-сравнение на одном трафике.
+    let no_inbound = std::env::var("AERIS_ZAPRET_MATRIX_NO_INBOUND").is_ok();
     // 10g-16в: инлайн HEX-блобы из дропнутых `--blob=NAME:0x...` спеков.
     let mut inline_blobs: Vec<(String, String)> = Vec::new();
     let mut out: Vec<String> = Vec::new();
-    if !no_dnsfeed {
+    if !no_dnsfeed && !no_inbound {
         // the DNS-feed capture (the harness configuration — the header
         // doc; the hostlist strategies need a hostname source).
+        // NO_INBOUND также убирает DNS-фид (GUI не перехватывает входящий
+        // вообще — хостнейм только из SNI/QUIC-извлечения).
         out.push("--wf-udp-in=53".to_owned());
         out.push("--ipcache-hostname=1".to_owned());
     }
@@ -300,6 +318,13 @@ fn rewrite_tokens(
     // the BAT rows (their streams reference no such globals).
     out.push(format!("--lua-init=@{}", lua.join("blobs.lua").display()));
     for token in tokens {
+        // 10g-16е: NO_INBOUND — дроп входящих фильтров (GUI-рендер их
+        // не содержит: перехват только исходящий).
+        if no_inbound
+            && (token.starts_with("--wf-tcp-in=") || token.starts_with("--wf-udp-in="))
+        {
+            continue;
+        }
         // the user-list tokens: dropped (the pinned repo lacks them —
         // the main-harness precedent).
         if token.contains("-user.txt") {
@@ -332,10 +357,18 @@ fn rewrite_tokens(
             // game_udp → ACTIVE_GAME (ACTIVE_GAME_UDP.bin) — the blobs.lua
             // names for the SAME bytes; quic_google and fake_default_*
             // need no mapping (the global / the built-in const exists).
+            // 10g-16е: НИЖНИЙ регистр `active_discord`/`active_game`
+            // (ALT15 BAT) — GUI рендерит их как `--blob=active_discord:...`
+            // аргумент (глоб с нижним регистром существует), а наш рендер
+            // через blobs.lua знает только ВЕРХНИЙ → без маппинга техника
+            // ошибалась (`blob 'active_discord' unavailable`) и умирала
+            // тихим PASS. Маппинг на те же байты.
             out.push(
                 token
                     .replace("blob=discord_udp", "blob=ACTIVE_DISCORD")
-                    .replace("blob=game_udp", "blob=ACTIVE_GAME"),
+                    .replace("blob=game_udp", "blob=ACTIVE_GAME")
+                    .replace("blob=active_discord", "blob=ACTIVE_DISCORD")
+                    .replace("blob=active_game", "blob=ACTIVE_GAME"),
             );
             continue;
         }
