@@ -4421,6 +4421,73 @@ mod tests {
     }
 
     #[test]
+    fn dp_match_hostlist_exclude_beats_include() {
+        // D-g14 верификация: приоритет Исключений в выборе профиля
+        // (паритет hostlist.c:278-286 — исключения проверяются
+        // ПЕРВЫМИ: совпадение проигрывает профиль независимо от
+        // включения).
+        let reg = ListRegistry::new();
+        let include = reg.register_inline_hostlist(&["example.com".to_owned()]);
+        let exclude = reg.register_inline_hostlist(&["secure.example.com".to_owned()]);
+        let dp = DesyncProfile {
+            hl_collection: vec![ListSource::File("hl.txt".to_owned())],
+            ..Default::default()
+        };
+        let lists = ProfileLists {
+            hl_include: &[include],
+            hl_exclude: &[exclude],
+            ..Default::default()
+        };
+        // только включение → побеждает.
+        let mut m = md(L3PROTO_TCP);
+        m.hostname = Some("www.example.com");
+        assert!(dp_match(&dp, &m, &lists));
+        // ОБА списка совпадают → исключение побеждает (паритет:
+        // список исключений никогда не уступает совпадению
+        // включения).
+        let mut m2 = md(L3PROTO_TCP);
+        m2.hostname = Some("secure.example.com");
+        assert!(!dp_match(&dp, &m2, &lists));
+    }
+
+    #[test]
+    fn dp_match_ipset_exclude_beats_include_original_and_reversed() {
+        // D-g14 верификация: приоритет исключений ipset — исключение
+        // срабатывает на ОРИГИНАЛЬНОМ и на ОБРАТНОМ адресе (паритет
+        // ipset.c:244-255: цикл исключений внутри каждого обхода
+        // коллекции проверяет ipv4/ipv6 и ipv4r/ipv6r).
+        let reg = ListRegistry::new();
+        let (include, bad) = reg.register_inline_ipset(&["10.0.0.0/24".to_owned()]);
+        assert!(bad.is_empty());
+        let (exclude, bad) = reg.register_inline_ipset(&["172.16.0.0/16".to_owned()]);
+        assert!(bad.is_empty());
+        let dp = DesyncProfile {
+            ips_collection: vec![ListSource::File("ips.txt".to_owned())],
+            ..Default::default()
+        };
+        let lists = ProfileLists {
+            ips_include: &[include],
+            ips_exclude: &[exclude],
+            ..Default::default()
+        };
+        // только включение (оригинал) → побеждает.
+        let mut m = md(L3PROTO_TCP);
+        m.ip = Some(v4([10, 0, 0, 5]));
+        assert!(dp_match(&dp, &m, &lists));
+        // исключение на ОРИГИНАЛЕ (включение на обратном) →
+        // проигрыш (исключения ПЕРВЫЕ).
+        let mut m2 = md(L3PROTO_TCP);
+        m2.ip = Some(v4([172, 16, 0, 9]));
+        m2.ipr = Some(v4([10, 0, 0, 5]));
+        assert!(!dp_match(&dp, &m2, &lists));
+        // исключение только на ОБРАТНОМ → проигрыш (двойной обход).
+        let mut m3 = md(L3PROTO_TCP);
+        m3.ip = Some(v4([10, 0, 0, 5]));
+        m3.ipr = Some(v4([172, 16, 0, 9]));
+        assert!(!dp_match(&dp, &m3, &lists));
+    }
+
+    #[test]
     fn dp_find_first_match_wins() {
         let dp0 = DesyncProfile {
             n: 0,

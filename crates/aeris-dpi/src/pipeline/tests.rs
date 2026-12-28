@@ -17,10 +17,12 @@ use crate::dissect::{Dissect, IpAddrView};
 use crate::error::DpiError;
 use crate::ipcache::IpCache;
 use crate::l7::L7PMask;
+use crate::lists::ListSource;
 use crate::lua::LuaDesyncCall;
 use crate::packet_queue::RawSink;
 use crate::profile::DesyncProfile;
 use crate::ranges::RANGE_ALWAYS;
+use crate::sources::ListRegistry;
 
 const C_SRC: [u8; 4] = [10, 0, 0, 1];
 const C_DST: [u8; 4] = [10, 0, 0, 2];
@@ -715,6 +717,121 @@ fn icmp_lane_error_attached_inverts_and_writes_dp() {
     let (n, _b_incoming, has_track) = backend.prepared.expect("desync ran");
     assert_eq!(n, 9);
     assert!(has_track);
+}
+
+#[test]
+fn icmp_lane_auto_hostlist_negative_gate_skips_desync() {
+    // D-g14 верификация: авто-хостлист-гейт ICMP-лэйна (паритет
+    // :2173-2187) — хостнейм трека не удовлетворяет include-списку →
+    // пакет проходит (десинх не запускается вовсе).
+    let dp = DesyncProfile {
+        n: 7,
+        hostlist_auto: Some(ListSource::File("auto.txt".to_owned())),
+        lua_desync: vec![technique("t")],
+        ..Default::default()
+    };
+    let reg = ListRegistry::new();
+    let include = reg.register_inline_hostlist(&["good.com".to_owned()]);
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists {
+            hl_include: &[include],
+            ..Default::default()
+        },
+    }];
+    // Базовое соединение — трек несёт хостнейм.
+    let mut pool = ConntrackPool::new();
+    let syn = v4_tcp(1111, 443, C_SRC, C_DST, TH_SYN, 1000, 0, &[]);
+    let syn_dis = Dissect::parse(&syn, false);
+    pool.feed(&syn_dis, 100);
+    {
+        let adis = Dissect::parse(&syn, false);
+        if let Some((_key, tr, _)) = pool.double_search_mut(&adis) {
+            tr.hostname = Some("badhost".to_owned());
+        }
+    }
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend::default();
+    let mut ctx = mk_ctx!(
+        pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    // ICMP-ошибка с SYN как вложением — лэйн находит базовое
+    // соединение и его хостнейм.
+    let pkt = v4_icmp(3, 0, &syn, C_DST, C_SRC);
+    let dis = Dissect::parse(&pkt, false);
+    let mut mod_buf = [0u8; 64];
+    let (verdict, ml) = dpi_desync_icmp_packet(&mut ctx, 0, None, None, &dis, &mut mod_buf);
+    assert_eq!(verdict, VERDICT_PASS);
+    assert_eq!(ml, 64);
+    // Гейт отклонил: десинх не запускался (паритет :2184-2185
+    // negcheck).
+    assert!(backend.prepared.is_none());
+    assert!(backend.calls.is_empty());
+}
+
+#[test]
+fn icmp_lane_cached_negative_check_is_read_only() {
+    // D-g14 верификация: гейт ЧИТАЕТ кэш bCheckDone только для
+    // чтения (паритет :2175-2186 — без записи обратно, в отличие от
+    // TCP-лэйна): кэшированный негатив отклоняет, даже если СВЕЖАЯ
+    // проверка по спискам совпала бы.
+    let dp = DesyncProfile {
+        n: 8,
+        hostlist_auto: Some(ListSource::File("auto.txt".to_owned())),
+        lua_desync: vec![technique("t")],
+        ..Default::default()
+    };
+    let reg = ListRegistry::new();
+    // Fresh-проверка СОВПАЛА бы (хост в include) — но кэш негативен.
+    let include = reg.register_inline_hostlist(&["badhost".to_owned()]);
+    let entries = [ProfileEntry {
+        profile: &dp,
+        lists: ProfileLists {
+            hl_include: &[include],
+            ..Default::default()
+        },
+    }];
+    let mut pool = ConntrackPool::new();
+    let syn = v4_tcp(1111, 443, C_SRC, C_DST, TH_SYN, 1000, 0, &[]);
+    let syn_dis = Dissect::parse(&syn, false);
+    pool.feed(&syn_dis, 100);
+    {
+        let adis = Dissect::parse(&syn, false);
+        if let Some((_key, tr, _)) = pool.double_search_mut(&adis) {
+            tr.hostname = Some("badhost".to_owned());
+            tr.b_check_done = true;
+            tr.b_check_result = false;
+        }
+    }
+    let mut cache = IpCache::new();
+    let mut fail = [HostFailPool::new()];
+    let mut purge = [0u64];
+    let mut backend = MockBackend::default();
+    let mut ctx = mk_ctx!(
+        pool,
+        &mut cache,
+        &entries,
+        &mut fail,
+        &mut purge,
+        &mut backend
+    );
+    let pkt = v4_icmp(3, 0, &syn, C_DST, C_SRC);
+    let dis = Dissect::parse(&pkt, false);
+    let mut mod_buf = [0u8; 64];
+    let (verdict, ml) = dpi_desync_icmp_packet(&mut ctx, 0, None, None, &dis, &mut mod_buf);
+    assert_eq!(verdict, VERDICT_PASS);
+    assert_eq!(ml, 64);
+    // Кэш отклонил БЕЗ перепроверки: десинх не запускался (свежая
+    // проверка совпала бы → кэш обязан победить).
+    assert!(backend.prepared.is_none());
+    assert!(backend.calls.is_empty());
 }
 
 // -- IP lane --------------------------------------------------------
