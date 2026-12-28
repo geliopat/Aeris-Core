@@ -540,3 +540,36 @@ path = "../aeris-dpi" }`), прецеденты записей 10b/10c/10e.
 - `cargo deny check` (advisories/bans/licenses/sources) — exit 0 на
   изменённом графе (28.12); внешних лицензий не появилось (ребро
   внутреннее).
+
+## Учёт ребра `aeris-core → aeris-windivert` (DPI, этап 10, подъединица 10g-3а)
+
+Подъединица 10g-3а (WinDivert-адаптер, решения D-g8..D-g13) вводит
+ребро `aeris-core → aeris-windivert`: модуль `zapret_divert` —
+конкретный `PacketTransport` поверх FFI-границы загрузки пакетов
+(open/recv/send/shutdown/close-паритет с эталоном darkmagic.c,
+импостор-гард петель, порт-абстракция для детерминированных тестов).
+Пин — workspace path-зависимость под `[target.'cfg(windows)']`
+(`aeris-windivert = { version = "=0.1.0", path = "../aeris-windivert" }`),
+прецеденты записей 10b/10c/10e/10g-2; узел `aeris-windivert` уже
+живёт в графе (workspace member, срез 10d).
+
+**НОЛЬ новых узлов графа**: сверено `git diff -- Cargo.lock` —
+единственная запись `+1` строка: ребро `aeris-core → aeris-windivert`
+в списке зависимостей пакета `aeris-core` (windows-целевая
+зависимость); версии узлов не изменились (ациклично:
+`aeris-windivert` не зависит от `aeris-core`).
+
+Примечания:
+
+- **Разрешение минимальное**: лок-граф обновлялся обычным
+  `cargo check` (минимальное разрешение), НЕ `cargo generate-lockfile`.
+- **Unsafe-дисциплина**: `aeris-windivert` — целевая FFI-граница
+  (запись 10d); мост `zapret_outbound` остаётся FFI-свободным;
+  `zapret_divert` — единственная точка контакта ядра с границей
+  (unsafe изолирован в крейте по прецеденту).
+- **MSRV**: оба узла в графе с этапа 10 при том же MSRV 1.89 —
+  совместимость подтверждена сборкой гейтов 10g-3а.
+- `cargo deny check` (advisories/bans/licenses/sources) — exit 0 на
+  изменённом графе (28.12); внешних лицензий не появилось (ребро
+  внутреннее; WinDivert.dll — отдельная загрузка, R10-D2/R10-D3).
+

@@ -99,6 +99,7 @@ dependencies = [
  "aeris-transport",
  "aeris-tun",
  "aeris-vless",
+ "aeris-windivert",
  "aeris-wintun",
  "aeris-wireguard",
  "aeris-xhttp",

@@ -28,6 +28,11 @@
 //!   schema, the RawSink implementation (verdict → injection), the
 //!   engine loop over the injected transport seam and the
 //!   DlogSink→log binding (D2).
+//! - [`zapret_divert`]: the WinDivert transport adapter (10g-3а,
+//!   D-g8..D-g13) — the concrete `PacketTransport` over the WinDivert
+//!   boundary (the FFI edge the bridge deferred here): the open/recv/
+//!   send parity (darkmagic.c), the impostor loop guard and the
+//!   port abstraction for the deterministic tests.
 //!
 //! The split keeps the binary a thin CLI over the library: the
 //! pipeline and the runtime are public components of the crate
@@ -44,3 +49,8 @@ pub mod tun_session;
 pub mod tun_wg;
 pub mod tun_wg_command;
 pub mod zapret_outbound;
+// 10g-3а (D-g8): the WinDivert transport adapter — the FFI edge rides
+// the windows-only boundary crate (the aeris-wintun consumption
+// precedent); the bridge module stays platform-neutral.
+#[cfg(windows)]
+pub mod zapret_divert;

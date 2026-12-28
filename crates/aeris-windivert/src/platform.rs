@@ -483,6 +483,63 @@ impl Address {
     pub fn set_union_bytes(&mut self, bytes: [u8; 64]) {
         self.union_bytes = bytes;
     }
+
+    // -- field setters (10g-3а, D-g12: the send-parity address build —
+    // parity rawsend, darkmagic.c:1762-1794 — sets the flag bits and
+    // the Network union from scratch; the accessors above are the
+    // round-trip readers). Each setter touches ONLY its own bit/bytes
+    // (the reserved fields stay untouched — byte-exact fidelity).
+
+    /// Sets the `Outbound` flag bit.
+    pub fn set_outbound(&mut self, value: bool) {
+        self.set_flag_bit(17, value);
+    }
+
+    /// Sets the `Impostor` flag bit.
+    pub fn set_impostor(&mut self, value: bool) {
+        self.set_flag_bit(19, value);
+    }
+
+    /// Sets the `IPv6` flag bit.
+    pub fn set_ipv6(&mut self, value: bool) {
+        self.set_flag_bit(20, value);
+    }
+
+    /// Sets the `IPChecksum` validity bit.
+    pub fn set_ip_checksum_valid(&mut self, value: bool) {
+        self.set_flag_bit(21, value);
+    }
+
+    /// Sets the `TCPChecksum` validity bit.
+    pub fn set_tcp_checksum_valid(&mut self, value: bool) {
+        self.set_flag_bit(22, value);
+    }
+
+    /// Sets the `UDPChecksum` validity bit.
+    pub fn set_udp_checksum_valid(&mut self, value: bool) {
+        self.set_flag_bit(23, value);
+    }
+
+    /// One flag bit of the bitfield word (MSVC LSB-first layout —
+    /// the manual parse mirrors the accessors).
+    fn set_flag_bit(&mut self, bit: u32, value: bool) {
+        let mask = 1u32 << bit;
+        self.flags1 = if value {
+            self.flags1 | mask
+        } else {
+            self.flags1 & !mask
+        };
+    }
+
+    /// Sets the `NETWORK`-layer union member `IfIdx`.
+    pub fn set_network_if_idx(&mut self, value: u32) {
+        self.union_bytes[0..4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Sets the `NETWORK`-layer union member `SubIfIdx`.
+    pub fn set_network_sub_if_idx(&mut self, value: u32) {
+        self.union_bytes[4..8].copy_from_slice(&value.to_le_bytes());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1274,6 +1331,44 @@ mod tests {
         addr2.set_timestamp(123456789);
         assert_eq!(addr2.timestamp(), 123456789);
         assert_eq!(addr2.union_bytes(), addr.union_bytes());
+    }
+
+    /// 10g-3а (D-g12): the field setters round-trip through the
+    /// accessors and touch ONLY their own bit/bytes (the reserved
+    /// fields + the untouched flag bits stay zero — the send-parity
+    /// address build relies on it).
+    #[test]
+    fn address_field_setters_round_trip() {
+        let mut addr = Address::zeroed();
+        addr.set_outbound(true);
+        addr.set_impostor(true);
+        addr.set_ipv6(true);
+        addr.set_ip_checksum_valid(true);
+        addr.set_tcp_checksum_valid(true);
+        addr.set_udp_checksum_valid(true);
+        addr.set_network_if_idx(7);
+        addr.set_network_sub_if_idx(3);
+        assert!(addr.outbound());
+        assert!(addr.impostor());
+        assert!(addr.ipv6());
+        assert!(addr.ip_checksum_valid());
+        assert!(addr.tcp_checksum_valid());
+        assert!(addr.udp_checksum_valid());
+        assert_eq!(addr.network_if_idx(), 7);
+        assert_eq!(addr.network_sub_if_idx(), 3);
+        // the untouched bits stay clear (layer/event/sniffed/loopback
+        // + Reserved1/2 + timestamp).
+        assert_eq!(addr.layer(), Some(Layer::Network));
+        assert_eq!(addr.event(), Some(Event::NetworkPacket));
+        assert!(!addr.sniffed());
+        assert!(!addr.loopback());
+        assert_eq!(addr.reserved1(), 0);
+        assert_eq!(addr.reserved2(), 0);
+        assert_eq!(addr.timestamp(), 0);
+        // clearing works symmetrically.
+        addr.set_outbound(false);
+        assert!(!addr.outbound());
+        assert!(addr.impostor());
     }
 
     #[test]
