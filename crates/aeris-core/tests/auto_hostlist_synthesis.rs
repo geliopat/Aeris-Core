@@ -89,7 +89,7 @@ impl PacketTransport for MockTransport {
         }
     }
 
-    fn send(&mut self, dst: IpAddrView, data: &[u8]) -> io::Result<()> {
+    fn send(&mut self, dst: IpAddrView, _ifout: Option<&str>, data: &[u8]) -> io::Result<()> {
         self.sent.push((dst, data.to_vec()));
         Ok(())
     }

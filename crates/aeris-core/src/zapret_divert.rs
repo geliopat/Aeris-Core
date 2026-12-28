@@ -109,8 +109,11 @@ use crate::zapret_outbound::{PacketMeta, PacketTransport, RecvOutcome};
 /// darkmagic.c:1734-1736).
 const ERROR_NO_DATA: u32 = windows_sys::Win32::Foundation::ERROR_NO_DATA;
 
-/// The default injection interface index (parity darkmagic.c:1776-
-/// 1781 — «1 - typically loopback»; the seam carries no ifout).
+/// The loopback injection interface index — the reference EMPTY-ifout
+/// branch (parity darkmagic.c:1776-1781 — «1 - typically loopback»;
+/// the seam carried no ifout until D3). D3: a present ifout spelling
+/// rides the dynamic branch (:1768-1775 — `sscanf "%u.%u"` →
+/// IfIdx.SubIfIdx); this constant stays the fallback.
 const DEFAULT_INJECT_IF_IDX: u32 = 1;
 
 /// The consecutive impostor re-injection cap (D-g13 defense-in-depth —
@@ -424,11 +427,43 @@ impl<P: DivertPort> PacketTransport for DivertAdapter<P> {
         }
     }
 
-    fn send(&mut self, dst: IpAddrView, data: &[u8]) -> io::Result<()> {
-        // D-g12 — the rawsend address build (parity darkmagic.c:
+    fn send(&mut self, dst: IpAddrView, ifout: Option<&str>, data: &[u8]) -> io::Result<()> {
+        // D-g12 + D3 — the rawsend address build (parity darkmagic.c:
         // 1762-1794): a fresh zeroed address + the parity constants.
+        // The injection interface rides the reference ifout spelling
+        // (:1768-1781): the dynamic branch for a present spelling,
+        // the loopback branch (IfIdx=1) for the empty/absent one.
+        // Divergence (documented, fail-closed): the reference sscanf
+        // tolerates leading space, a sign and trailing garbage; here
+        // BOTH parts must parse as plain u32 ("15.0" yes;
+        // "eth0"/"15"/"15.0x" no → the EINVAL class, parity
+        // :1770-1774 → rawsend false).
         let mut addr = Address::zeroed();
-        addr.set_network_if_idx(DEFAULT_INJECT_IF_IDX);
+        match ifout {
+            Some(spelling) if !spelling.is_empty() => {
+                let parsed = spelling.split_once('.').and_then(|(head, tail)| {
+                    Some((head.parse::<u32>().ok()?, tail.parse::<u32>().ok()?))
+                });
+                match parsed {
+                    Some((if_idx, sub_if_idx)) => {
+                        addr.set_network_if_idx(if_idx);
+                        addr.set_network_sub_if_idx(sub_if_idx);
+                    }
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "rawsend ifout: malformed spelling (parity EINVAL, \
+                             darkmagic.c:1770-1774)",
+                        ));
+                    }
+                }
+            }
+            // parity :1776-1781: «1 - typically loopback».
+            _ => {
+                addr.set_network_if_idx(DEFAULT_INJECT_IF_IDX);
+                addr.set_network_sub_if_idx(0);
+            }
+        }
         addr.set_outbound(true);
         addr.set_ip_checksum_valid(true);
         addr.set_tcp_checksum_valid(true);
@@ -758,7 +793,7 @@ mod tests {
         // address + the parity constants.
         let mut a = adapter();
         let dst4 = IpAddrView::V4([198, 51, 100, 2]);
-        a.send(dst4, b"packet").expect("send v4");
+        a.send(dst4, None, b"packet").expect("send v4");
         let (data, addr) = a.port.sends.last().expect("a send").clone();
         assert_eq!(data, b"packet");
         assert!(addr.outbound());
@@ -771,7 +806,7 @@ mod tests {
         assert_eq!(addr.timestamp(), 0);
         // The family flag rides the address view.
         let dst6 = IpAddrView::V6([0u8; 16]);
-        a.send(dst6, b"v6").expect("send v6");
+        a.send(dst6, None, b"v6").expect("send v6");
         let (_, addr6) = a.port.sends.last().expect("a send").clone();
         assert!(addr6.ipv6());
     }
@@ -781,7 +816,7 @@ mod tests {
         let mut a = adapter();
         a.port.send_result = Err(WinDivertError::SendFailed { code: 6 });
         let dst = IpAddrView::V4([198, 51, 100, 2]);
-        assert!(a.send(dst, b"packet").is_err());
+        assert!(a.send(dst, None, b"packet").is_err());
         // A failed fresh-address injection is NOT counted (the
         // counter is the honest SUCCESS signal).
         assert_eq!(a.stats().fragments_sent, 0);
@@ -795,8 +830,8 @@ mod tests {
         // counter is the honest signal that a desync fired.
         let mut a = adapter();
         let dst = IpAddrView::V4([198, 51, 100, 2]);
-        a.send(dst, b"part1").expect("send 1");
-        a.send(dst, b"part2").expect("send 2");
+        a.send(dst, None, b"part1").expect("send 1");
+        a.send(dst, None, b"part2").expect("send 2");
         assert_eq!(a.stats().fragments_sent, 2);
         // The verdict-path re-injection (the capture address) does NOT
         // ride the fragment counter.
@@ -835,11 +870,45 @@ mod tests {
         assert!(addr.outbound());
         // The rawsend path (send) stays the FRESH-address build —
         // the two injection paths never cross (D-g12 vs D-g17).
-        a.send(IpAddrView::V4([198, 51, 100, 2]), b"fresh")
+        a.send(IpAddrView::V4([198, 51, 100, 2]), None, b"fresh")
             .expect("send");
         let (_, addr2) = a.port.sends.last().expect("a send").clone();
         assert_eq!(addr2.network_if_idx(), DEFAULT_INJECT_IF_IDX);
         assert!(!addr2.impostor());
+    }
+
+    #[test]
+    fn send_ifout_spelling_drives_the_injection_interface() {
+        // D3 parity (darkmagic.c:1768-1781): the reference ifout
+        // spelling decides the injection interface — the dynamic
+        // branch for a present spelling, the loopback branch for the
+        // empty/absent one; a malformed spelling is the EINVAL class
+        // (the honest error → rawsend false at the sink level).
+        let mut a = adapter();
+        let dst = IpAddrView::V4([198, 51, 100, 2]);
+        // the dynamic branch: "IfIdx.SubIfIdx"
+        a.send(dst, Some("15.0"), b"dyn").expect("send 15.0");
+        let (_, addr) = a.port.sends.last().expect("a send").clone();
+        assert_eq!(addr.network_if_idx(), 15);
+        assert_eq!(addr.network_sub_if_idx(), 0);
+        a.send(dst, Some("7.3"), b"dyn2").expect("send 7.3");
+        let (_, addr) = a.port.sends.last().expect("a send").clone();
+        assert_eq!(addr.network_if_idx(), 7);
+        assert_eq!(addr.network_sub_if_idx(), 3);
+        // the loopback branch: empty + absent
+        a.send(dst, Some(""), b"empty").expect("send empty");
+        let (_, addr) = a.port.sends.last().expect("a send").clone();
+        assert_eq!(addr.network_if_idx(), DEFAULT_INJECT_IF_IDX);
+        assert_eq!(addr.network_sub_if_idx(), 0);
+        // the malformed class: no dot / non-numeric (parity EINVAL;
+        // the documented fail-closed divergence: trailing garbage is
+        // rejected too, the reference sscanf would tolerate it)
+        assert!(a.send(dst, Some("eth0"), b"bad").is_err());
+        assert!(a.send(dst, Some("15"), b"bad").is_err());
+        assert!(a.send(dst, Some("a.b"), b"bad").is_err());
+        assert!(a.send(dst, Some("15.0x"), b"bad").is_err());
+        // the failures are NOT counted (the honest SUCCESS signal)
+        assert_eq!(a.stats().fragments_sent, 3);
     }
 
     #[test]

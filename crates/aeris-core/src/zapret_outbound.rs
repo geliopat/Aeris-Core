@@ -583,8 +583,12 @@ pub trait PacketTransport {
     /// destination address view, `data` the packet bytes. The Windows
     /// adapter assembles the WinDivert address natively (parity
     /// rawsend :1762 — Outbound=1, the checksum-offload flags;
-    /// 10g-3а D-g12).
-    fn send(&mut self, dst: IpAddrView, data: &[u8]) -> io::Result<()>;
+    /// 10g-3а D-g12). D3: `ifout` is the reference interface spelling
+    /// (`"IfIdx.SubIfIdx"` — parity :1768-1775, the dynamic branch);
+    /// empty/absent rides the loopback branch (:1776-1781); a
+    /// malformed spelling is an honest error (parity the EINVAL
+    /// :1770-1774 → rawsend false).
+    fn send(&mut self, dst: IpAddrView, ifout: Option<&str>, data: &[u8]) -> io::Result<()>;
     /// Re-inject the LAST received packet with its capture address
     /// (D-g17 — the verdict-path parity, nfqws.c:1037/:1042: PASS/
     /// MODIFY re-injection round-trips the RECEIVED address byte-
@@ -598,9 +602,12 @@ pub trait PacketTransport {
 
 /// The RawSink implementation (verdict → injection — D-g2e): the
 /// engine's injection surface over the shared transport handle.
-/// `fwmark`/`ifout` are NOT transcribed: the Windows surface carries
-/// the parity constants (fwmark = 0; the reference `#else` branch —
-/// the `LuaRuntimeConfig` doc).
+/// `fwmark` is NOT transcribed (the Windows surface carries the
+/// parity constant fwmark = 0; the reference `#else` branch — the
+/// `LuaRuntimeConfig` doc). D3: `ifout` IS transcribed — the
+/// reference spelling decides the injection interface
+/// (darkmagic.c:1768-1781: the dynamic branch for a present
+/// spelling, the loopback branch for the empty/absent one).
 pub struct DivertSink {
     transport: Rc<RefCell<dyn PacketTransport>>,
 }
@@ -613,16 +620,12 @@ impl DivertSink {
 }
 
 impl RawSink for DivertSink {
-    fn rawsend(
-        &mut self,
-        dst: IpAddrView,
-        _fwmark: u32,
-        _ifout: Option<&str>,
-        data: &[u8],
-    ) -> bool {
-        match self.transport.borrow_mut().send(dst, data) {
+    fn rawsend(&mut self, dst: IpAddrView, _fwmark: u32, ifout: Option<&str>, data: &[u8]) -> bool {
+        match self.transport.borrow_mut().send(dst, ifout, data) {
             Ok(()) => true,
-            // parity: rawsend returns false on a sendto failure.
+            // parity: rawsend returns false on a sendto failure (and
+            // on the EINVAL class — the malformed ifout spelling,
+            // darkmagic.c:1770-1774).
             Err(_) => false,
         }
     }
@@ -1608,6 +1611,9 @@ mod tests {
     struct MockTransport {
         queue: VecDeque<(Vec<u8>, PacketMeta)>,
         sent: Vec<(IpAddrView, Vec<u8>)>,
+        /// D3: the ifout spelling each fresh-address send carried
+        /// (the transport-seam transcription check).
+        sent_ifouts: Vec<Option<String>>,
         /// The re-injection side (D-g17): the verdict path rides
         /// `reinject` — the captured address lives in the adapter,
         /// the mock records the bytes only.
@@ -1649,11 +1655,12 @@ mod tests {
             }
         }
 
-        fn send(&mut self, dst: IpAddrView, data: &[u8]) -> io::Result<()> {
+        fn send(&mut self, dst: IpAddrView, ifout: Option<&str>, data: &[u8]) -> io::Result<()> {
             if self.send_error {
                 return Err(io::Error::other("mock send failure"));
             }
             self.sent.push((dst, data.to_vec()));
+            self.sent_ifouts.push(ifout.map(str::to_owned));
             Ok(())
         }
 
@@ -2265,6 +2272,28 @@ mod tests {
         // parity: rawsend returns false on a sendto failure.
         assert!(!sink.rawsend(dst, 0, None, b"packet"));
         assert_eq!(transport.borrow().sent.len(), 1);
+    }
+
+    #[test]
+    fn divert_sink_transcribes_ifout() {
+        // D3: the engine's ifout spelling reaches the transport seam
+        // verbatim (the reference rawsend consumes it —
+        // darkmagic.c:1762-1781: the dynamic branch for a present
+        // spelling, the loopback one for the empty/absent).
+        let transport = mock_transport();
+        let cloned = Rc::clone(&transport);
+        let widened: Rc<RefCell<dyn PacketTransport>> = cloned;
+        let mut sink = DivertSink::new(widened);
+        let dst = IpAddrView::V4([198, 51, 100, 2]);
+        assert!(sink.rawsend(dst, 0, Some("15.0"), b"dyn"));
+        assert!(sink.rawsend(dst, 0, None, b"loopback"));
+        let t = transport.borrow();
+        assert_eq!(t.sent.len(), 2);
+        assert_eq!(
+            t.sent_ifouts,
+            vec![Some("15.0".to_owned()), None],
+            "the ifout spelling must ride the seam verbatim"
+        );
     }
 
     // ===== 10g-13: the auto-hostlist learning wiring =====
