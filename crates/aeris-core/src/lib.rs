@@ -64,6 +64,12 @@ pub mod zapret_outbound;
 // plane («тихое пересечение запрещено»). Platform-neutral: every
 // input is neutral data (the tun_pipeline/zapret_outbound precedent).
 pub mod zapret_alignment;
+// 10g-4а (D-g23): the concrete probe transport — HTTPS-over-DIRECT
+// through the core DNS (the ProbeTransport seam of aeris-dpi, decision
+// D1). Platform-neutral: the sync diagnostic class (std sockets +
+// rustls + aeris-dns wire; no FFI, no runtime ownership — the
+// tun_pipeline/zapret_alignment precedent).
+pub mod zapret_probe;
 // 10g-3а (D-g8): the WinDivert transport adapter — the FFI edge rides
 // the windows-only boundary crate (the aeris-wintun consumption
 // precedent); the bridge module stays platform-neutral.

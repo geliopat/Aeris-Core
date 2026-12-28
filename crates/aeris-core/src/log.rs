@@ -273,6 +273,13 @@ pub fn install_wintun_bridge(library: &WintunLibrary) -> WintunLogBridge<'_> {
 /// module OR in consumer modules like `zapret_outbound`) takes this
 /// guard, so concurrent tests cannot interleave their records. The
 /// lock is shared on purpose: one channel global, one discipline.
+///
+/// The guard serializes CONCURRENCY only — it does NOT restore state
+/// between tests. EVERY test that mutates the channel (level, sink,
+/// redactor, capacity) MUST restore the default before returning, or
+/// the next SEQUENTIAL consumer inherits the mutation (a leaked
+/// re-logging sink would add records to the consumer's count — the
+/// 10g-4а gate caught exactly that class).
 #[cfg(test)]
 pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -315,6 +322,9 @@ mod tests {
         set_level(Level::Off);
         log(Level::Error, "silenced");
         assert!(drain().is_empty());
+        // Restore: an Off level must NOT leak into the next consumer
+        // (it would silently drop that consumer's records).
+        set_level(Level::default());
     }
 
     #[test]
@@ -328,6 +338,8 @@ mod tests {
         log(Level::Trace, "x");
         let records = drain();
         assert_eq!(records.len(), 4, "trace stays below debug");
+        // Restore: the widened level must NOT leak into the next test.
+        set_level(Level::default());
     }
 
     #[test]
@@ -359,6 +371,8 @@ mod tests {
         log(Level::Error, "connection failed: secret-token leaked");
         let records = drain();
         assert_eq!(records[0].message, "connection failed: [REDACTED] leaked");
+        // Restore: the hook must NOT leak into the next consumer.
+        set_redactor(None);
     }
 
     #[test]
@@ -378,6 +392,12 @@ mod tests {
         let records = drain();
         assert_eq!(records.len(), 2, "the trigger + the sink-side record");
         assert_eq!(records[1].message, "sink-side note");
+        // Restore: a RE-LOGGING sink must NOT leak into the next
+        // consumer — it would add records to that consumer's count
+        // (the 10g-4а gate failure: the zapret_outbound channel test
+        // saw 3 records instead of its own 2).
+        set_sink(None);
+        set_level(Level::default());
     }
 
     #[test]
@@ -396,5 +416,7 @@ mod tests {
         assert_eq!(records[0].message, "driver: adapter opened");
         assert_eq!(records[1].level, Level::Error);
         assert_eq!(records[1].message, "");
+        // Restore: the widened level must NOT leak into the next test.
+        set_level(Level::default());
     }
 }
