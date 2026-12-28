@@ -413,12 +413,23 @@ fn strategy_matrix_live() {
     );
     let bridge = DirectProbeTransport::with_system_trust(servers).expect("the trust store");
 
+    // 10g-16а: AERIS_ZAPRET_MATRIX_EXACT=1 — ТОЧНОЕ совпадение id/file
+    // вместо подстрочного. WHY: постратегическая верификация с
+    // внешним арбитром (загрузка видео) гоняет ОДНУ стратегию за
+    // прогон; подстрочный фильтр затягивал соседей (Z2GUI_GENERAL_EXP
+    // → EXP1-5 + EXPERIMENTAL_TS; FLOWSEAL_GENERAL_ALT → ALT10-14),
+    // ломая по-стратегийную атрибуцию окна.
+    let exact = std::env::var("AERIS_ZAPRET_MATRIX_EXACT").is_ok();
     let selected: Vec<&CorpusStrategy> = corpus
         .iter()
         .filter(|s| {
             only.as_ref().is_none_or(|needle| {
-                s.ident.to_lowercase().contains(&needle.to_lowercase())
-                    || s.file.to_lowercase().contains(&needle.to_lowercase())
+                if exact {
+                    s.ident.eq_ignore_ascii_case(needle) || s.file.eq_ignore_ascii_case(needle)
+                } else {
+                    s.ident.to_lowercase().contains(&needle.to_lowercase())
+                        || s.file.to_lowercase().contains(&needle.to_lowercase())
+                }
             })
         })
         .collect();
@@ -488,9 +499,27 @@ fn strategy_matrix_live() {
         // conntrack must settle before measuring).
         std::thread::sleep(Duration::from_secs(1));
 
-        let yt = probe_warm(&bridge, ProbeTarget::YouTube);
-        let dg = probe_warm(&bridge, ProbeTarget::DiscordGateway);
-        let dv = probe_warm(&bridge, ProbeTarget::DiscordVoice);
+        // 10g-16а: РУЧНОЙ режим удержания — AERIS_ZAPRET_MATRIX_HOLD_SECS=N
+        // держит движок N секунд БЕЗ проб: арбитр — браузер/приложение
+        // владельца. WHY: пробы доказанно НЕ арбитр (10g-16: таймаутили
+        // ДАЖЕ в PASS-эру 10g-12а, где браузер владельца работал);
+        // директорива владельца «каждую стратегию вручную проверяем».
+        let hold_secs = std::env::var("AERIS_ZAPRET_MATRIX_HOLD_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok());
+        let probed = if let Some(secs) = hold_secs {
+            eprintln!(
+                "    DPI running — MANUAL CHECK: {} — YouTube/Discord в течение {} с",
+                entry.ident, secs
+            );
+            std::thread::sleep(Duration::from_secs(secs));
+            None
+        } else {
+            let yt = probe_warm(&bridge, ProbeTarget::YouTube);
+            let dg = probe_warm(&bridge, ProbeTarget::DiscordGateway);
+            let dv = probe_warm(&bridge, ProbeTarget::DiscordVoice);
+            Some((yt, dg, dv))
+        };
 
         let stats = started.stats();
         let fires: u64 = stats.profiles.iter().map(|p| p.desync_fires).sum();
@@ -503,11 +532,16 @@ fn strategy_matrix_live() {
                 );
             }
         }
+        let (ys, ds, vs) = match &probed {
+            Some((yt, dg, dv)) => (status_short(yt), status_short(dg), status_short(dv)),
+            // ручной режим: арбитр — владелец, столбцы проб «-».
+            None => ("-".to_owned(), "-".to_owned(), "-".to_owned()),
+        };
         eprintln!(
             "    probes: youtube={} discord-gateway={} discord-voice={} | packets rx={} pass={} mod={} drop={} frags={}",
-            status_short(&yt),
-            status_short(&dg),
-            status_short(&dv),
+            ys,
+            ds,
+            vs,
             stats.engine.packets_received,
             stats.engine.packets_passed,
             stats.engine.packets_modified,
@@ -519,9 +553,9 @@ fn strategy_matrix_live() {
             ident: entry.ident.clone(),
             fires,
             drops,
-            youtube: status_short(&yt),
-            discord: status_short(&dg),
-            voice: status_short(&dv),
+            youtube: ys,
+            discord: ds,
+            voice: vs,
             note: String::new(),
         });
 
