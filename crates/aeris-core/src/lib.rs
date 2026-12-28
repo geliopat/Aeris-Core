@@ -80,3 +80,10 @@ pub mod zapret_divert;
 // thread) and drives the step grid on the slice cadence (D-g19).
 #[cfg(windows)]
 pub mod zapret_runtime;
+// 10g-4в (D-g25): the lifecycle bridge — the concrete CandidateTransport
+// over ZapretRuntime (per-candidate engine restart) + the headless
+// escalation-cycle API (the core bridge owns the cycle execution —
+// escalation.rs:67-72). Windows-gated: the bridge restarts the
+// WinDivert-backed engine per candidate.
+#[cfg(windows)]
+pub mod zapret_lifecycle;
