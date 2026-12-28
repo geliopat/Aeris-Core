@@ -543,6 +543,8 @@ end
 -- arg : optional - skip if blob is absent
 -- arg : tls_mod=<list> - comma separated list of tls mods : rnd,rndsni,sni=<str>,dupsid,padencap . sni=%var is supported
 function fake(ctx, desync)
+	-- 10g-16е DIAGNOSTIC PROBE (b_debug-gated; паритета-гэп ALT15 youtube)
+	if b_debug then DLOG("fake: ENTER inst="..tostring(desync.func_instance).." out="..tostring(desync.outgoing).." replay="..tostring(desync.replay).." piece="..tostring(desync.replay_piece).." plen="..tostring(desync.dis.payload and #desync.dis.payload or -1).." rlen="..tostring(desync.reasm_data and #desync.reasm_data or -1)) end
 	direction_cutoff_opposite(ctx, desync)
 	-- by default process only outgoing known payloads. works only for tcp and udp
 	if (desync.dis.tcp or desync.dis.udp) and direction_check(desync) and payload_check(desync) then
@@ -561,7 +563,9 @@ function fake(ctx, desync)
 			end
 			-- check debug to save CPU
 			if b_debug then DLOG("fake: "..hexdump_dlog(fake_payload)) end
-			rawsend_payload_segmented(desync,fake_payload)
+			-- 10g-16е DIAGNOSTIC PROBE: результат сегментации/rawsend
+			local rok = rawsend_payload_segmented(desync,fake_payload)
+			if b_debug then DLOG("fake: rawsend_result="..tostring(rok)) end
 		else
 			DLOG("fake: not acting on further replay pieces")
 		end
@@ -577,6 +581,8 @@ end
 -- arg : optional - skip if blob is absent. use zero pattern if seqovl_pattern blob is absent
 -- arg : nodrop - do not drop current dissect
 function multisplit(ctx, desync)
+	-- 10g-16е DIAGNOSTIC PROBE (b_debug-gated; паритета-гэп ALT15 youtube)
+	if b_debug then DLOG("multisplit: ENTER inst="..tostring(desync.func_instance).." out="..tostring(desync.outgoing).." replay="..tostring(desync.replay).." piece="..tostring(desync.replay_piece).." plen="..tostring(desync.dis.payload and #desync.dis.payload or -1).." rlen="..tostring(desync.reasm_data and #desync.reasm_data or -1)) end
 	if not desync.dis.tcp then
 		-- do not cutoff on related icmp
 		if not desync.dis.icmp then instance_cutoff_shim(ctx, desync) end
@@ -588,6 +594,9 @@ function multisplit(ctx, desync)
 		return
 	end
 	local data = blob_or_def(desync, desync.arg.blob) or desync.reasm_data or desync.dis.payload
+	-- 10g-16е DIAGNOSTIC PROBE: результаты гейтов (payload_check вызывается
+	-- повторно — допустимо для диагностики)
+	if b_debug then DLOG("multisplit: gates dlen="..#data.." dir="..tostring(direction_check(desync)).." pay="..tostring(payload_check(desync))) end
 	if #data>0 and direction_check(desync) and payload_check(desync) then
 		if replay_first(desync) then
 			local spos = desync.arg.pos or "2"

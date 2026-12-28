@@ -1207,3 +1207,299 @@ fn youtube_sni_outside_hostlist_does_not_fire() {
 // gate, not the profile match), the SNI mechanism pinned by the
 // positive + negative controls, the profile dump superseded by the
 // aeris-dpi fixture tests.
+
+// ---------------------------------------------------------------------------
+// 10g-16д: ALT15 youtube chain reproduction — паритета-гэп диагностика.
+//
+// LIVE-аномалия (окно Z2GUI_GENERAL_ALT15, DLOG-лента 526 строк):
+// - youtube-профиль (fake + multisplit в одной цепочке): fake срабатывает
+//   219 раз, multisplit — НИ РАЗУ (ни «split pos», ни «not acting»);
+// - sferum-цепочки (domain/ip tls): 6 сплитов из ~27 fires;
+// - эталон (zapret2-gui ALT15): 100% работает.
+//
+// Изоляция триггера: точная ALT15-цепочка против трёх вариантов (без
+// ip_id, без fake, pos=1). Ожидание паритета: multisplit ДРОПИТ
+// оригинал (VERDICT_DROP) — dropped >= 1.
+// ---------------------------------------------------------------------------
+
+/// ALT15 точная youtube-цепочка: `fake` + `multisplit` (pos=2,
+/// seqovl=681, ip_id=zero — токены из `general (ALT15).bat`).
+#[test]
+fn alt15_youtube_exact_chain_multisplit_must_fire() {
+    let (lists, writable) = fixture_dirs("alt15-youtube-exact");
+    let _ = &lists;
+    let lua = lua_dir();
+    let tokens = tcp_profile_tokens(
+        &writable,
+        &lua,
+        &[
+            "--name=youtube",
+            "--filter-tcp=443",
+            "--hostlist-domains=www.youtube.com",
+            "--payload=tls_client_hello",
+            "--lua-desync=fake:blob=tls_google:repeats=8:tcp_ts=-600000:ip_id=zero",
+            "--lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:ip_id=zero",
+            "--new",
+        ],
+    );
+    let (dropped, sent) = run_tcp_host_drop(b"www.youtube.com", 443, tokens);
+    assert!(
+        dropped >= 1,
+        "ALT15 youtube: multisplit must drop the original CH \
+         (dropped={dropped}, sent={sent})"
+    );
+}
+
+/// Вариант изоляции: та же цепочка БЕЗ `ip_id=zero` (сравнение с
+/// sferum-цепочками, где multisplit срабатывает).
+#[test]
+fn alt15_youtube_chain_without_ipid() {
+    let (lists, writable) = fixture_dirs("alt15-youtube-noipid");
+    let _ = &lists;
+    let lua = lua_dir();
+    let tokens = tcp_profile_tokens(
+        &writable,
+        &lua,
+        &[
+            "--name=youtube",
+            "--filter-tcp=443",
+            "--hostlist-domains=www.youtube.com",
+            "--payload=tls_client_hello",
+            "--lua-desync=fake:blob=tls_google:repeats=8:tcp_ts=-600000",
+            "--lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google",
+            "--new",
+        ],
+    );
+    let (dropped, sent) = run_tcp_host_drop(b"www.youtube.com", 443, tokens);
+    assert!(
+        dropped >= 1,
+        "ALT15 youtube (no ip_id): multisplit must drop (dropped={dropped}, sent={sent})"
+    );
+}
+
+/// Вариант изоляции: multisplit ПОСЛЕ fake — но pos=1 (форма
+/// существующего зелёного теста + fake-предшественник).
+#[test]
+fn alt15_youtube_chain_fake_then_multisplit_pos1() {
+    let (lists, writable) = fixture_dirs("alt15-youtube-pos1");
+    let _ = &lists;
+    let lua = lua_dir();
+    let tokens = tcp_profile_tokens(
+        &writable,
+        &lua,
+        &[
+            "--name=youtube",
+            "--filter-tcp=443",
+            "--hostlist-domains=www.youtube.com",
+            "--payload=tls_client_hello",
+            "--lua-desync=fake:blob=tls_google:repeats=8:tcp_ts=-600000:ip_id=zero",
+            "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero",
+            "--new",
+        ],
+    );
+    let (dropped, sent) = run_tcp_host_drop(b"www.youtube.com", 443, tokens);
+    assert!(
+        dropped >= 1,
+        "ALT15 youtube (pos=1 after fake): multisplit must drop \
+         (dropped={dropped}, sent={sent})"
+    );
+}
+
+/// Контроль: только fake (без multisplit) — оригинал PASS, инъекции есть.
+#[test]
+fn alt15_youtube_fake_only_passes_original() {
+    let (lists, writable) = fixture_dirs("alt15-youtube-fakeonly");
+    let _ = &lists;
+    let lua = lua_dir();
+    let tokens = tcp_profile_tokens(
+        &writable,
+        &lua,
+        &[
+            "--name=youtube",
+            "--filter-tcp=443",
+            "--hostlist-domains=www.youtube.com",
+            "--payload=tls_client_hello",
+            "--lua-desync=fake:blob=tls_google:repeats=8:tcp_ts=-600000:ip_id=zero",
+            "--new",
+        ],
+    );
+    let (dropped, sent) = run_tcp_host_drop(b"www.youtube.com", 443, tokens);
+    assert_eq!(
+        dropped, 0,
+        "fake never drops the original (nil verdict → PASS)"
+    );
+    assert!(sent >= 1, "the fake pieces ride the rawsend (sent={sent})");
+}
+
+// ---------------------------------------------------------------------------
+// 10g-16е: ALT15 youtube — сегментация/reasm/replay репро.
+//
+// Гипотеза паритета-гэпа: живой YouTube CH (post-quantum key share,
+// > MSS) приходит РАЗЛОЖЕННЫМ по TCP-сегментам → движок стартует
+// reasm → по завершении replay-прогон. LIVE-лента: fake стреляет на
+// replay-частях, multisplit молчит НИ РАЗУ (ни «split pos», ни
+// «not acting» в первом куске). Sferum-цепочки (малый CH, без
+// сегментации) — сплиты есть. Репро: та же ALT15-цепочка, но CH
+// с padding-расширением > MSS, розложенный на 2 сегмента.
+// ---------------------------------------------------------------------------
+
+/// CH с SNI + большим неизвестным расширением (парсер экстешнов идёт
+/// по длине — любой неизвестный тип валиден). Итоговый рекорд > MSS.
+fn tls_ch_record_sni_padded(host: &[u8], pad_len: usize) -> Vec<u8> {
+    // SNI-экстеншн (тот же формат, что в tls_ch_record_sni).
+    let name_list_len = (3 + host.len()) as u16;
+    let mut sni_value = Vec::new();
+    sni_value.extend_from_slice(&name_list_len.to_be_bytes());
+    sni_value.push(0x00);
+    sni_value.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    sni_value.extend_from_slice(host);
+    let mut sni_ext = vec![0x00, 0x00];
+    sni_ext.extend_from_slice(&(sni_value.len() as u16).to_be_bytes());
+    sni_ext.extend_from_slice(&sni_value);
+    // padding-экстеншн: неизвестный тип, значение = детерминированные
+    // байты (содержимое не важно, важна длина).
+    let mut pad_ext = vec![0x1E, 0x5E]; // тип 7758 (произвольный)
+    pad_ext.extend_from_slice(&(pad_len as u16).to_be_bytes());
+    pad_ext.extend(std::iter::repeat(0xA5).take(pad_len));
+    // handshake body
+    let mut hs = vec![0x01];
+    hs.extend_from_slice(&[0x00, 0x00, 0x00]); // len24 placeholder
+    hs.extend_from_slice(&[0x03, 0x03]);
+    hs.extend_from_slice(&[0xAA; 32]);
+    hs.push(0x00); // sid
+    hs.extend_from_slice(&2u16.to_be_bytes());
+    hs.extend_from_slice(&[0xC0, 0x2F]);
+    hs.push(0x01);
+    hs.push(0x00);
+    let ext_len = (sni_ext.len() + pad_ext.len()) as u16;
+    hs.extend_from_slice(&ext_len.to_be_bytes());
+    hs.extend_from_slice(&sni_ext);
+    hs.extend_from_slice(&pad_ext);
+    let hs_len = hs.len() - 4;
+    hs[1..4].copy_from_slice(&(hs_len as u32).to_be_bytes()[1..]);
+    let mut rec = vec![0x16, 0x03, 0x01];
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
+/// Прогон ALT15-цепочки на СегМЕНТИРОВАННОМ CH: возвращает
+/// (dropped, sent, DLOG-лента).
+fn run_tcp_host_drop_with_tape(
+    ch: &[u8],
+    split_at: usize,
+    tokens: Vec<String>,
+) -> (u64, usize, Vec<String>) {
+    let sink = RecordingDlogSink::new();
+    let transport = mock_transport();
+    transport.borrow_mut().push_outbound(v4_tcp(
+        49152,
+        443,
+        [192, 0, 2, 1],
+        [192, 0, 2, 74],
+        TH_SYN,
+        1000,
+        0,
+        &[],
+    ));
+    // сегмент 1: начало CH (неполный рекорд)
+    transport.borrow_mut().push_outbound(v4_tcp(
+        49152,
+        443,
+        [192, 0, 2, 1],
+        [192, 0, 2, 74],
+        TH_PSH | TH_ACK,
+        1001,
+        1,
+        &ch[..split_at],
+    ));
+    // сегмент 2: хвост CH (рекорд полный)
+    transport.borrow_mut().push_outbound(v4_tcp(
+        49152,
+        443,
+        [192, 0, 2, 1],
+        [192, 0, 2, 74],
+        TH_PSH | TH_ACK,
+        1001 + split_at as u32,
+        1,
+        &ch[split_at..],
+    ));
+    let settings = ZapretSettings {
+        strategies: vec![ZapretStrategy {
+            id: "flowseal-mechanisms".to_owned(),
+            source: Some("flowseal@25e5ea9".to_owned()),
+            args: tokens,
+        }],
+        ..Default::default()
+    };
+    let widened: Rc<RefCell<dyn PacketTransport>> = transport.clone();
+    let mut engine = ZapretEngine::build(
+        &settings,
+        Arc::new(sink.clone()),
+        Rc::new(|| 1000u64) as TimerClock,
+        Rc::new(|| 50u64) as ConntrackClock,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1000),
+        widened,
+    )
+    .expect("engine build");
+    for _ in 0..6 {
+        engine.engine_step();
+    }
+    let stats = engine.stats();
+    let tape: Vec<String> = sink
+        .lines()
+        .into_iter()
+        .map(|(_lvl, _c, m)| m)
+        .collect();
+    (stats.packets_dropped, transport.borrow().sent.len(), tape)
+}
+
+/// РЕПРО №1: точная ALT15-цепочка (fake + multisplit) на CH > MSS,
+/// розложенном на 2 сегмента. Ожидание паритета: multisplit стреляет
+//  на replay-прогоне — оригинал ДРОПИТСЯ.
+#[test]
+fn alt15_youtube_segmented_ch_multisplit_must_fire() {
+    let (lists, writable) = fixture_dirs("alt15-youtube-seg");
+    let _ = &lists;
+    let lua = lua_dir();
+    let mut tokens = tcp_profile_tokens(
+        &writable,
+        &lua,
+        &[
+            "--name=youtube",
+            "--filter-tcp=443",
+            "--hostlist-domains=www.youtube.com",
+            "--payload=tls_client_hello",
+            "--lua-desync=fake:blob=tls_google:repeats=8:tcp_ts=-600000:ip_id=zero",
+            "--lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:ip_id=zero",
+            "--new",
+        ],
+    );
+    tokens.push("--debug=1".to_owned());
+    // CH ~1600 байт: рекорд гарантированно шире сегмента (1200).
+    let ch = tls_ch_record_sni_padded(b"www.youtube.com", 1500);
+    let (dropped, sent, tape) = run_tcp_host_drop_with_tape(&ch, 1200, tokens);
+    let split_lines: Vec<&str> = tape
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|l| l.contains("split pos") || l.contains("not acting"))
+        .collect();
+    eprintln!(
+        "DIAG: dropped={dropped} sent={sent} tape_len={} split_lines={split_lines:?}",
+        tape.len()
+    );
+    for line in &tape {
+        eprintln!("DIAG TAPE | {line}");
+    }
+    let tape_tail: Vec<&str> = tape
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<&str>>()[tape.len().saturating_sub(30)..]
+        .to_vec();
+    assert!(
+        dropped >= 1,
+        "ALT15 segmented CH: multisplit must drop the original \
+         (dropped={dropped}, sent={sent}); split/not-acting lines: {split_lines:?}; \
+         tape tail: {tape_tail:?}"
+    );
+}
