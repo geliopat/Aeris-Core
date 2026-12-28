@@ -577,6 +577,32 @@ fn unblock_live_proof() {
         final_stats.adapter.fragments_sent,
     );
 
+    // 10g-14б/14б.1: the per-profile attribution report (the «какая
+    // стратегия сработала» answer — D-56). The harness's OWN probe
+    // traffic rides the same capture, so the fires/drops mix ALL
+    // captured flows; the owner browser/app traffic dominates the
+    // window. Only the NON-ZERO rows print (11 profiles — the noise
+    // discipline), plus the totals.
+    eprintln!("attribution (profile → desync fires / drops under the profile):");
+    let mut total_fires = 0u64;
+    let mut total_drops = 0u64;
+    for row in &final_stats.profiles {
+        total_fires += row.desync_fires;
+        total_drops += row.desync_drops;
+        if row.desync_fires > 0 || row.desync_drops > 0 {
+            eprintln!(
+                "  n={} «{}»: fires={} drops={}",
+                row.n, row.name, row.desync_fires, row.desync_drops
+            );
+        }
+    }
+    eprintln!(
+        "  totals: fires={} drops={} (zero rows omitted; profiles={})",
+        total_fires,
+        total_drops,
+        final_stats.profiles.len(),
+    );
+
     // The honest diagnostic surface (10g-8б): the dlog carries the
     // typed boundary errors (the Win32 codes — D-35); the per-packet
     // failure flood deduplicates; the ERROR level rides FIRST (the

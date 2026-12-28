@@ -55,7 +55,8 @@ use crate::zapret_divert::{DivertAdapter, DivertAdapterStats, DivertPort, WinDiv
 // 10g-6а (D-g28..D-g32): the singleton-guard primitives the
 // composition rides around the capture open.
 use crate::zapret_outbound::{
-    EngineStats, EngineStepOutcome, PacketTransport, ZapretEngine, ZapretSettings,
+    EngineStats, EngineStepOutcome, PacketTransport, ProfileAttribution, ZapretEngine,
+    ZapretSettings,
 };
 use crate::zapret_singleton::{self, DedupError, DedupGuard};
 
@@ -174,22 +175,34 @@ enum ZapretStartup {
 // ---------------------------------------------------------------------------
 
 /// The runtime diagnostics snapshot (the thread publishes each step;
-/// the readers lock — Copy POD, poison-safe via `into_inner`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// the readers lock — poison-safe via `into_inner`). 10g-14б.1:
+/// Copy → Clone — the attribution surface rides a `Vec` (the names);
+/// the counters themselves stay Copy POD.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuntimeStats {
     /// The engine counters (the bridge surface).
     pub engine: EngineStats,
     /// The adapter counters (the transport surface).
     pub adapter: DivertAdapterStats,
+    /// 10g-14б/14б.1: the per-profile attribution counters (the
+    /// engine's `profile_attribution()` surface — «какая стратегия
+    /// сработала» for the live runs; the live harness reads this).
+    pub profiles: Vec<ProfileAttribution>,
 }
 
-/// Publish one snapshot (poison-safe: Copy POD — a poisoned lock
-/// still carries consistent values; the snapshot never blocks the
-/// loop on a foreign panic).
-fn publish(stats: &Mutex<RuntimeStats>, engine: &EngineStats, adapter: &DivertAdapterStats) {
+/// Publish one snapshot (poison-safe: a poisoned lock still carries
+/// consistent values; the snapshot never blocks the loop on a foreign
+/// panic). 10g-14б.1: the attribution rides the same publication.
+fn publish(
+    stats: &Mutex<RuntimeStats>,
+    engine: &EngineStats,
+    adapter: &DivertAdapterStats,
+    profiles: &[ProfileAttribution],
+) {
     let snapshot = RuntimeStats {
         engine: *engine,
         adapter: *adapter,
+        profiles: profiles.to_vec(),
     };
     match stats.lock() {
         Ok(mut guard) => *guard = snapshot,
@@ -200,8 +213,8 @@ fn publish(stats: &Mutex<RuntimeStats>, engine: &EngineStats, adapter: &DivertAd
 /// Read the snapshot (the same poison discipline as [`publish`]).
 fn read(stats: &Mutex<RuntimeStats>) -> RuntimeStats {
     match stats.lock() {
-        Ok(guard) => *guard,
-        Err(poisoned) => *poisoned.into_inner(),
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
     }
 }
 
@@ -488,7 +501,12 @@ fn step_loop<P: DivertPort>(
             break;
         }
         let outcome: EngineStepOutcome = engine.engine_step();
-        publish(stats, engine.stats(), adapter.borrow().stats());
+        publish(
+            stats,
+            engine.stats(),
+            adapter.borrow().stats(),
+            &engine.profile_attribution(),
+        );
         if outcome.quit_requested || outcome.transport_closed {
             break;
         }
