@@ -275,44 +275,164 @@ fn default_quic_pad() -> Vec<u8> {
 }
 
 /// A structurally valid TLS 1.0-record-wrapped ClientHello carrying
-/// SNI `www.microsoft.com` (divergence 19: assembled here, not copied
-/// from the upstream byte array). The ClientHello fields follow
-/// RFC 8446 §4: legacy_version, random, empty session_id, two cipher
-/// suites, null compression, one extension (server_name).
+/// SNI `www.microsoft.com` (divergence 19: assembled here from the
+/// public RFC 8446/8447/7627 structures and browser-typical field
+/// values, NOT copied from the upstream byte array).
+///
+/// Browser-realistic shape (10g-16н D1: the previous 80-byte minimal
+/// CH diverged from the reference 680-byte captured browser CH — the
+/// last standing YouTube-divergence candidate): 32-byte session_id,
+/// 12 cipher suites, the standard modern extension set (server_name,
+/// extended_master_secret, supported_groups, ec_point_formats,
+/// session_ticket, signature_algorithms, ALPN, supported_versions,
+/// psk_key_exchange_modes, key_share x25519 + secp256r1) and a
+/// trailing padding extension (type 21, the size is computed so the
+/// TOTAL lands at exactly 680 bytes — the reference `blobs summary`
+/// size, params.c:30). All multi-byte field values are deterministic
+/// patterns: the fake blob for desync splitting carries no
+/// cryptographic meaning, and `tls_mod rnd` overwrites the
+/// random/session_id fields at runtime anyway.
 ///
 /// `pub(crate)` (6г(ii-a)): the `tls_mod` tests reuse this exact
 /// fixture as the fake TLS base.
 pub(crate) fn default_tls_clienthello() -> Vec<u8> {
-    // synthetic ClientHello body (without the record/handshake headers)
+    // deterministic non-zero byte pattern (no cryptographic meaning)
+    let pattern = |start: u8, mul: u8, add: u8, n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|i| {
+                start
+                    .wrapping_add(i as u8)
+                    .wrapping_mul(mul)
+                    .wrapping_add(add)
+            })
+            .collect()
+    };
+
+    // -- extensions (browser-typical order) ---------------------------------
+    let mut exts: Vec<u8> = Vec::new();
+    macro_rules! ext {
+        ($ty:expr, $data:expr) => {{
+            let data: &[u8] = $data;
+            exts.extend_from_slice(&($ty as u16).to_be_bytes());
+            exts.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            exts.extend_from_slice(data);
+        }};
+    }
+    // server_name (0): one host_name entry
+    let sni = b"www.microsoft.com";
+    let mut name_list: Vec<u8> = vec![0x00]; // NameType: host_name
+    name_list.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+    name_list.extend_from_slice(sni);
+    let mut sni_data = (name_list.len() as u16).to_be_bytes().to_vec();
+    sni_data.extend_from_slice(&name_list);
+    ext!(0x0000, &sni_data);
+    // extended_master_secret (4): empty (RFC 7627)
+    ext!(0x0004, &[] as &[u8]);
+    // supported_groups (10): x25519, secp256r1, secp384r1
+    let mut groups: Vec<u8> = vec![0x00, 0x06];
+    for g in [0x001du16, 0x0017, 0x0018] {
+        groups.extend_from_slice(&g.to_be_bytes());
+    }
+    ext!(0x000a, &groups);
+    // ec_point_formats (11): uncompressed only
+    ext!(0x000b, &[0x01, 0x00]);
+    // session_ticket (35): empty
+    ext!(0x0023, &[] as &[u8]);
+    // signature_algorithms (13): the standard modern set
+    let mut sigs: Vec<u8> = vec![0x00, 0x18];
+    for s in [
+        0x0403u16, // ecdsa_secp256r1_sha256
+        0x0503,    // ecdsa_secp384r1_sha384
+        0x0603,    // ecdsa_secp521r1_sha512
+        0x0804,    // rsa_pss_rsae_sha256
+        0x0805,    // rsa_pss_rsae_sha384
+        0x0806,    // rsa_pss_rsae_sha512
+        0x0807,    // ed25519
+        0x0808,    // ed448
+        0x0401,    // rsa_pkcs1_sha256
+        0x0501,    // rsa_pkcs1_sha384
+        0x0601,    // rsa_pkcs1_sha512
+        0x0201,    // rsa_pkcs1_sha1
+    ] {
+        sigs.extend_from_slice(&s.to_be_bytes());
+    }
+    ext!(0x000d, &sigs);
+    // application_settings / ALPN (16): h2, http/1.1
+    let mut alpn: Vec<u8> = vec![0x00, 0x0a];
+    alpn.extend_from_slice(&[0x00, 0x02]);
+    alpn.extend_from_slice(b"h2");
+    alpn.extend_from_slice(&[0x00, 0x08]);
+    alpn.extend_from_slice(b"http/1.1");
+    ext!(0x0010, &alpn);
+    // supported_versions (43): TLS 1.3 + TLS 1.2
+    ext!(0x002b, &[0x04, 0x03, 0x04, 0x03, 0x03]);
+    // psk_key_exchange_modes (45): psk_dhe_ke only
+    ext!(0x002d, &[0x01, 0x01]);
+    // key_share (51): x25519 + secp256r1 (deterministic fake key
+    // material — no cryptographic meaning)
+    let x25519_key = pattern(3, 41, 9, 32);
+    let mut p256_key = vec![0x04]; // uncompressed point
+    p256_key.extend_from_slice(&pattern(5, 29, 13, 64));
+    let mut ks: Vec<u8> = Vec::new();
+    ks.extend_from_slice(&0x001du16.to_be_bytes());
+    ks.extend_from_slice(&(x25519_key.len() as u16).to_be_bytes());
+    ks.extend_from_slice(&x25519_key);
+    ks.extend_from_slice(&0x0017u16.to_be_bytes());
+    ks.extend_from_slice(&(p256_key.len() as u16).to_be_bytes());
+    ks.extend_from_slice(&p256_key);
+    let mut ks_data = (ks.len() as u16).to_be_bytes().to_vec();
+    ks_data.extend_from_slice(&ks);
+    ext!(0x0033, &ks_data);
+
+    // -- ClientHello body ----------------------------------------------------
     let mut body: Vec<u8> = Vec::new();
     // legacy_version: TLS 1.2 (the record wrapper below says 1.0 like
     // the reference; servers key off the SNI extension, not the version)
     body.extend_from_slice(&[0x03, 0x03]);
-    // random: 32 synthetic bytes (deterministic pattern — a fake blob
-    // for desync splitting carries no cryptographic meaning)
-    body.extend((0u8..32).map(|i| i.wrapping_mul(37).wrapping_add(11)));
-    // session_id: empty
-    body.push(0x00);
-    // cipher_suites: 2 suites
-    body.extend_from_slice(&[0x00, 0x04]);
-    body.extend_from_slice(&[0xC0, 0x2F]); // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-    body.extend_from_slice(&[0x00, 0x9C]); // TLS_RSA_WITH_AES_128_GCM_SHA256
+    // random: 32 deterministic bytes
+    body.extend_from_slice(&pattern(0, 37, 11, 32));
+    // session_id: 32 bytes (browsers send a full-size session_id)
+    body.push(32);
+    body.extend_from_slice(&pattern(7, 23, 5, 32));
+    // cipher_suites: 12 suites (TLS 1.3 + ECDHE/RSA + ChaCha20)
+    body.extend_from_slice(&[0x00, 0x18]);
+    for cs in [
+        0x1301u16, // TLS_AES_128_GCM_SHA256
+        0x1303,    // TLS_CHACHA20_POLY1305_SHA256
+        0x1302,    // TLS_AES_256_GCM_SHA384
+        0xc02b,    // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        0xc02c,    // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        0xc02f,    // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        0xc030,    // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+        0xcca8,    // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+        0xcca9,    // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+        0x009c,    // TLS_RSA_WITH_AES_128_GCM_SHA256
+        0x009d,    // TLS_RSA_WITH_AES_256_GCM_SHA384
+        0xc013,    // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+    ] {
+        body.extend_from_slice(&cs.to_be_bytes());
+    }
     // compression_methods: null
     body.extend_from_slice(&[0x01, 0x00]);
-    // extensions: server_name only
-    let sni = b"www.microsoft.com";
-    let mut ext: Vec<u8> = Vec::new();
-    // server_name_list: one host_name entry
-    let mut name_list: Vec<u8> = Vec::new();
-    name_list.push(0x00); // NameType: host_name
-    name_list.extend_from_slice(&(sni.len() as u16).to_be_bytes());
-    name_list.extend_from_slice(sni);
-    ext.extend_from_slice(&0x0000u16.to_be_bytes()); // extension type: server_name
-    ext.extend_from_slice(&((name_list.len() + 2) as u16).to_be_bytes());
-    ext.extend_from_slice(&(name_list.len() as u16).to_be_bytes());
-    ext.extend_from_slice(&name_list);
-    body.extend_from_slice(&((ext.len()) as u16).to_be_bytes());
-    body.extend_from_slice(&ext);
+    // extensions: everything except the padding payload first, with a
+    // 2-byte length placeholder patched below once the padding size is
+    // known (body length does not depend on the padding VALUE)
+    let ext_len_off = body.len();
+    body.extend_from_slice(&[0x00, 0x00]); // placeholder
+    body.extend_from_slice(&exts);
+
+    // -- padding extension (type 21, trailing) sized to hit 680 total -------
+    // total = 5 (record hdr) + 4 (handshake hdr) + body.len() + 4 (ext hdr) + pad
+    const TARGET: usize = 680;
+    let pad = TARGET
+        .checked_sub(9 + body.len() + 4)
+        .expect("680-byte target must exceed the assembled CH");
+    // patch the extensions length: exts + the padding ext (4 + pad)
+    let ext_total = (exts.len() + 4 + pad) as u16;
+    body[ext_len_off..ext_len_off + 2].copy_from_slice(&ext_total.to_be_bytes());
+    body.extend_from_slice(&0x0015u16.to_be_bytes()); // padding (21)
+    body.extend_from_slice(&(pad as u16).to_be_bytes());
+    body.resize(body.len() + pad, 0);
 
     // handshake header: type client_hello (1) + 24-bit length
     let mut handshake: Vec<u8> = vec![0x01];
@@ -323,6 +443,7 @@ pub(crate) fn default_tls_clienthello() -> Vec<u8> {
     let mut record: Vec<u8> = vec![0x16, 0x03, 0x01];
     record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
     record.extend_from_slice(&handshake);
+    debug_assert_eq!(record.len(), TARGET);
     record
 }
 
@@ -361,6 +482,8 @@ mod tests {
     #[test]
     fn tls_clienthello_structure() {
         let ch = default_tls_clienthello();
+        // 10g-16н D1: the total matches the reference default size
+        assert_eq!(ch.len(), 680);
         // TLSPlaintext record
         assert_eq!(ch[0], 0x16); // handshake content type
         assert_eq!(&ch[1..3], &[0x03, 0x01]); // record version 1.0
@@ -375,35 +498,61 @@ mod tests {
         assert_eq!(&b[0..2], &[0x03, 0x03]); // legacy_version
         // random: 32 synthetic bytes, non-zero by construction
         assert_ne!(&b[2..34], &[0u8; 32]);
-        assert_eq!(b[34], 0x00); // empty session_id
-        let cs_len = u16::from_be_bytes([b[35], b[36]]) as usize;
-        assert_eq!(cs_len, 4);
-        // cipher suites occupy b[37..41]
-        assert_eq!(b[41], 0x01); // one compression method (null)
-        assert_eq!(b[42], 0x00);
-        // extensions walk: find server_name (0x0000). The
-        // extensions-length field sits at b[43..45]; the extension
-        // data starts at b[45].
-        let mut pos = 43;
+        assert_eq!(b[34], 32); // session_id length (browsers send full-size)
+        let cs_off = 35 + 32; // after the session_id bytes
+        let cs_len = u16::from_be_bytes([b[cs_off], b[cs_off + 1]]) as usize;
+        assert_eq!(cs_len, 24); // 12 cipher suites
+        // compression_methods: null, right after the suites
+        assert_eq!(b[cs_off + 2 + cs_len], 0x01);
+        assert_eq!(b[cs_off + 3 + cs_len], 0x00);
+        // extensions walk
+        let mut pos = cs_off + 2 + cs_len + 2;
         let ext_total = u16::from_be_bytes([b[pos], b[pos + 1]]) as usize;
         pos += 2;
         let ext_end = pos + ext_total;
         let mut sni_found: Option<&[u8]> = None;
+        let mut sv_found = false;
+        let mut last_ext: Option<u16> = None;
+        let mut pad_off = 0usize;
+        let mut pad_len = 0usize;
         while pos < ext_end {
             let etype = u16::from_be_bytes([b[pos], b[pos + 1]]);
             let elen = u16::from_be_bytes([b[pos + 2], b[pos + 3]]) as usize;
-            if etype == 0x0000 {
-                // server_name_list length, then the entry
-                let list_len = u16::from_be_bytes([b[pos + 4], b[pos + 5]]) as usize;
-                assert_eq!(b[pos + 6], 0x00); // host_name
-                let nlen = u16::from_be_bytes([b[pos + 7], b[pos + 8]]) as usize;
-                sni_found = Some(&b[pos + 9..pos + 9 + nlen]);
-                assert_eq!(list_len + 2, elen);
+            if etype == 21 {
+                pad_off = pos + 4; // the padding data follows the length field
+                pad_len = elen;
             }
+            match etype {
+                0x0000 => {
+                    // server_name_list length, then the entry
+                    let list_len = u16::from_be_bytes([b[pos + 4], b[pos + 5]]) as usize;
+                    assert_eq!(b[pos + 6], 0x00); // host_name
+                    let nlen = u16::from_be_bytes([b[pos + 7], b[pos + 8]]) as usize;
+                    sni_found = Some(&b[pos + 9..pos + 9 + nlen]);
+                    assert_eq!(list_len + 2, elen);
+                }
+                0x002b => {
+                    // supported_versions: list byte + TLS 1.3 + TLS 1.2
+                    assert_eq!(b[pos + 4], 0x04);
+                    assert_eq!(&b[pos + 5..pos + 7], &[0x03, 0x04]);
+                    assert_eq!(&b[pos + 7..pos + 9], &[0x03, 0x03]);
+                    sv_found = true;
+                }
+                _ => {}
+            }
+            last_ext = Some(etype);
             pos += 4 + elen;
         }
         assert_eq!(pos, ext_end);
         assert_eq!(sni_found, Some(&b"www.microsoft.com"[..]));
+        assert!(sv_found);
+        // the padding extension (21) MUST be the trailing one (the
+        // padencap parity gate requires it; desync_lua.rs)
+        assert_eq!(last_ext, Some(21));
+        // and its content is zeros, sized so the total hits 680
+        assert!(pad_len > 0);
+        assert_eq!(pad_off + pad_len, ext_end);
+        assert!(b[pad_off..pad_off + pad_len].iter().all(|&z| z == 0));
     }
 
     #[test]

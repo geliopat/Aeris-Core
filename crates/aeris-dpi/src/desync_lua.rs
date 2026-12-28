@@ -6127,13 +6127,56 @@ mod tests {
         let out = tls_mod_apply(&m, None, &mut buf, maxlen, &mut rng).unwrap();
         assert_eq!(out, fake.len());
         assert_eq!(buf[..out], fake[..]);
-        // padencap with a payload → the absent ext 21 is appended (4
-        // bytes) and the length chain recalcs
+        // padencap with a payload → the 10g-16н D1 default blob CARRIES
+        // the trailing ext 21 → the present-branch (parity protocol.c:
+        // 925-934 + 952-967): NO physical growth — only the length
+        // fields (padding/record/handshake/extensions) grow by
+        // payload_len; the padding region has pre-allocated slack
         let m = tls_mod_parse_list(b"padencap").unwrap();
         let mut buf = fake.clone();
         let payload = vec![0xAA; 10];
         let out = tls_mod_apply(&m, Some(&payload), &mut buf, maxlen, &mut rng).unwrap();
-        assert_eq!(out, fake.len() + 4);
+        assert_eq!(out, fake.len());
+        // the trailing ext is still type 21 and its length grew.
+        // NB: `tls_find_ext_with_offset` returns the offset of the ext
+        // DATA (past the type+len header), parity protocol.c:648-659.
+        let (pad_data_off, _) = tls_find_ext_with_offset(&fake, 21, false).unwrap();
+        let pad_type_off = pad_data_off - 4;
+        assert_eq!(&buf[pad_type_off..pad_type_off + 2], &21u16.to_be_bytes());
+        let pad_len_before = u16::from_be_bytes([fake[pad_type_off + 2], fake[pad_type_off + 3]]);
+        let pad_len_after = u16::from_be_bytes([buf[pad_type_off + 2], buf[pad_type_off + 3]]);
+        assert_eq!(pad_len_after as usize, pad_len_before as usize + 10);
+        // the record/handshake lengths grew by 10
+        let rec = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+        assert_eq!(rec, u16::from_be_bytes([fake[3], fake[4]]) as usize + 10);
+        let hs = ((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | buf[8] as usize;
+        let hs0 = ((fake[6] as usize) << 16) | ((fake[7] as usize) << 8) | fake[8] as usize;
+        assert_eq!(hs, hs0 + 10);
+        // padencap on a CH WITHOUT ext 21 → the absent-branch appends
+        // the 4-byte ext and recalcs (strip the whole padding ext —
+        // type + length field + data — from the default blob, then
+        // recalc the length chain so the structure stays consistent)
+        let pad_len = tls_find_ext_with_offset(&fake, 21, false).unwrap().1.len();
+        let cut = 4 + pad_len;
+        let mut stripped = fake[..pad_type_off].to_vec();
+        // record length (bytes 3..5)
+        let v = u16::from_be_bytes([stripped[3], stripped[4]]) - cut as u16;
+        stripped[3..5].copy_from_slice(&v.to_be_bytes());
+        // handshake length (bytes 6..9)
+        let hv =
+            (((stripped[6] as usize) << 16) | ((stripped[7] as usize) << 8) | stripped[8] as usize)
+                - cut;
+        stripped[6..9].copy_from_slice(&(hv as u32).to_be_bytes()[1..]);
+        // extensions length: fixed layout of the default blob —
+        // 9 (hdrs) + 2 (legacy) + 32 (random) + 1+32 (sid) + 2+24 (cs)
+        // + 2 (compression) = 104
+        let ext_len_off = 9 + 2 + 32 + 1 + 32 + 2 + 24 + 2;
+        let ev =
+            u16::from_be_bytes([stripped[ext_len_off], stripped[ext_len_off + 1]]) - cut as u16;
+        stripped[ext_len_off..ext_len_off + 2].copy_from_slice(&ev.to_be_bytes());
+        let mut buf = stripped.clone();
+        let out = tls_mod_apply(&m, Some(&payload), &mut buf, maxlen, &mut rng).unwrap();
+        assert_eq!(out, stripped.len() + 4);
         // the trailing ext is type 21 (server → padding)
         assert_eq!(&buf[out - 4..out - 2], &21u16.to_be_bytes());
     }
