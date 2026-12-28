@@ -33,21 +33,25 @@
 //! level concern — slice 10g-6 (the plan's «сериализация
 //! конкурентных открытий»); this adapter stays single-opener.
 //!
-//! D-g11 — RECV discipline: the synchronous `recv` of the pinned
-//! boundary (the WinDivert surface carries NO receive-timeout param —
-//! `Param::Time` is the QUEUE time, windivert.h:206/:320-322); the
-//! stop responsiveness rides [`Shutdown::Recv`] (a pending/future
-//! receive unblocks — the RAII teardown discipline of the runtime).
+//! D-g11 — RECV discipline: the SYNCHRONOUS boundary surface carries
+//! NO receive-timeout param (`Param::Time` is the QUEUE time,
+//! windivert.h:206/:320-322) — the cadence rides the OVERLAPPED
+//! slicing (10g-3б-1, D-g19): the boundary `recv_sliced` waits the
+//! slice on the per-call event (the winpipe precedent), on expiry
+//! cancels + reaps (no operation outlives the call; the driver queue
+//! keeps the packet). The ADAPTER computes the effective slice from
+//! the engine's timer budget (0 → the fixed 50 ms cap, parity
+//! darkmagic.c:1709-1710; >0 → min(budget, 50), parity :1706) — the
+//! slice granularity IS the runtime stop cadence (D-g21).
+//! [`Shutdown::Recv`] stays the teardown companion (a pending/future
+//! receive unblocks — the RAII discipline of the runtime).
 //! The error mapping parity darkmagic.c:1697-1739 + nfqws.c:976-994:
 //! `ERROR_NO_DATA` (the shutdown class — parity `ESHUTDOWN`) →
-//! `Ok(None)` (quiesced); `HandleClosed` → `Ok(None)`;
+//! [`RecvOutcome::Quiesced`]; `HandleClosed` → `Quiesced`;
 //! `ERROR_INSUFFICIENT_BUFFER` (the `ENOBUFS` class — parity
 //! nfqws.c:976-980 «ignoring too large packet») → skip + continue
 //! the receive loop (a counted anomaly class, AGENTS §2); the rest →
 //! honest `Err` (the engine counts `recv_errors` — the `EIO` class).
-//! The overlapped+event slicing (the reference `tmax` discipline —
-//! the timers during the blocking wait) is the runtime cadence
-//! concern — 10g-3б (the tick-grid wiring decides it).
 //!
 //! D-g12 — SEND parity (the rawsend address build, darkmagic.c:
 //! 1762-1794): a FRESH zeroed address — `Outbound=1`, the three
@@ -90,13 +94,15 @@
 //! interface-derived).
 
 use std::io;
+use std::time::Duration;
 
 use aeris_dpi::dissect::IpAddrView;
 use aeris_windivert::{
-    Address, HandleFlags, Layer, Shutdown, WinDivertError, WinDivertHandle, WinDivertLibrary,
+    Address, HandleFlags, Layer, Shutdown, SliceOutcome, WinDivertError, WinDivertHandle,
+    WinDivertLibrary,
 };
 
-use crate::zapret_outbound::{PacketMeta, PacketTransport};
+use crate::zapret_outbound::{PacketMeta, PacketTransport, RecvOutcome};
 
 /// The Win32 code the shutdown discipline reports on a pending/future
 /// receive after `Shutdown::Recv` (parity the `ESHUTDOWN` class —
@@ -112,6 +118,12 @@ const DEFAULT_INJECT_IF_IDX: u32 = 1;
 /// delivery itself).
 const IMPOSTOR_PASS_CAP: usize = 16;
 
+/// The recv slice cap (10g-3б-1 — D-g19 parity darkmagic.c:1706/:1710:
+/// `twait = tmax>50 ? 50 : tmax` with the timers, the FIXED `twait =
+/// 50` without them — the wait never exceeds 50 ms, so the runtime
+/// stop cadence rides the slice granularity).
+const SLICE_CAP_MS: u64 = 50;
+
 // ---------------------------------------------------------------------------
 // the port abstraction (D-g9)
 // ---------------------------------------------------------------------------
@@ -125,9 +137,13 @@ pub trait DivertPort {
     /// Open the capture with the filter string + the priority (D-g10
     /// — the layer/flags parity lives in the production impl).
     fn open(&mut self, filter: &str, priority: i16) -> Result<(), WinDivertError>;
-    /// Receive one packet (the boundary's blocking contract;
-    /// `Ok(None)` = the port reports quiescence).
-    fn recv(&mut self, buf: &mut [u8]) -> Result<Option<(usize, Address)>, WinDivertError>;
+    /// Receive one packet within the slice budget (10g-3б-1 — D-g19:
+    /// the sliced overlapped discipline; the adapter computes the
+    /// effective slice from the engine's timer budget — the port
+    /// mirrors the boundary call). `Ok(SliceOutcome::Expired)` = the
+    /// slice elapsed with no packet (the pending receive was
+    /// cancelled + reaped — the driver queue keeps it).
+    fn recv(&mut self, buf: &mut [u8], slice: Duration) -> Result<SliceOutcome, WinDivertError>;
     /// Inject one packet with the assembled address (D-g12).
     fn send(&mut self, packet: &[u8], addr: &Address) -> Result<usize, WinDivertError>;
     /// Graceful receive shutdown (the stop discipline — D-g11).
@@ -171,9 +187,11 @@ impl DivertPort for WinDivertPort {
         Ok(())
     }
 
-    fn recv(&mut self, buf: &mut [u8]) -> Result<Option<(usize, Address)>, WinDivertError> {
+    fn recv(&mut self, buf: &mut [u8], slice: Duration) -> Result<SliceOutcome, WinDivertError> {
         match self.handle.as_ref() {
-            Some(handle) => handle.recv(buf).map(Some),
+            // 10g-3б-1 (D-g19): the sliced overlapped receive — the
+            // boundary owns the event/OVERLAPPED discipline per call.
+            Some(handle) => handle.recv_sliced(buf, slice),
             None => Err(WinDivertError::HandleClosed),
         }
     }
@@ -311,14 +329,28 @@ impl<P: DivertPort> DivertAdapter<P> {
 }
 
 impl<P: DivertPort> PacketTransport for DivertAdapter<P> {
-    fn recv(&mut self, buf: &mut [u8]) -> io::Result<Option<PacketMeta>> {
+    fn recv(&mut self, buf: &mut [u8], slice_budget_ms: u64) -> io::Result<RecvOutcome> {
+        // 10g-3б-1 (D-g19): the slice rule — budget 0 (no timer
+        // deadline; parity the FIXED `twait = 50`, darkmagic.c:1710)
+        // → the fixed cap; budget > 0 → min(budget, 50) (parity
+        // `twait = tmax>50 ? 50 : tmax`, :1706). The slice granularity
+        // IS the runtime stop cadence (D-g21): the wait never exceeds
+        // 50 ms, so the stop flag rides every expiry.
+        let slice_ms = if slice_budget_ms == 0 {
+            SLICE_CAP_MS
+        } else {
+            slice_budget_ms.min(SLICE_CAP_MS)
+        };
+        let slice = Duration::from_millis(slice_ms);
         // D-g13/D-g18: the impostor re-injection guard + the honest
         // error mapping (D-g11 — parity darkmagic.c:1697-1739 /
-        // nfqws.c:976-994).
+        // nfqws.c:976-994). Each loop iteration rides a FRESH slice
+        // (the impostor re-injection and the ENOBUFS skip consume
+        // their own wait; the cap bounds the flood).
         let mut consecutive_impostors = 0usize;
         loop {
-            match self.port.recv(buf) {
-                Ok(Some((len, addr))) => {
+            match self.port.recv(buf, slice) {
+                Ok(SliceOutcome::Packet { len, address: addr }) => {
                     if addr.impostor() {
                         // parity nfqws.c:1022-1026/:1037: the
                         // impostor rides VERDICT_PASS — re-inject
@@ -351,15 +383,21 @@ impl<P: DivertPort> PacketTransport for DivertAdapter<P> {
                     // re-injection round-trips it byte-exact.
                     self.last_addr = Some(addr);
                     let (if_in, if_out) = self.interface_spellings(&addr);
-                    return Ok(Some(PacketMeta { len, if_in, if_out }));
+                    return Ok(RecvOutcome::Packet(PacketMeta { len, if_in, if_out }));
                 }
-                Ok(None) => return Ok(None),
-                Err(WinDivertError::HandleClosed) => return Ok(None),
+                Ok(SliceOutcome::Expired) => {
+                    // The slice expired with no packet: the runtime
+                    // re-steps (the timer points re-run ≈ parity the
+                    // reference TimerPoolRun at the slice expiry,
+                    // darkmagic.c:1715-1720).
+                    return Ok(RecvOutcome::SliceExpired);
+                }
+                Err(WinDivertError::HandleClosed) => return Ok(RecvOutcome::Quiesced),
                 Err(WinDivertError::RecvFailed { code }) if code == ERROR_NO_DATA => {
                     // The shutdown discipline (parity the ESHUTDOWN
                     // class — darkmagic.c:1734-1736): a pending/
                     // future receive after Shutdown::Recv.
-                    return Ok(None);
+                    return Ok(RecvOutcome::Quiesced);
                 }
                 Err(WinDivertError::RecvBufferTooSmall { .. }) => {
                     // parity nfqws.c:976-980 (the ENOBUFS class):
@@ -421,7 +459,9 @@ mod tests {
     /// The fake port: scripted outcomes + captured sends (D-54).
     struct FakePort {
         opens: Vec<(String, i16)>,
-        rx: VecDeque<Result<(usize, Address), WinDivertError>>,
+        rx: VecDeque<Result<SliceOutcome, WinDivertError>>,
+        /// The slices the adapter passed (D-g19 cap-rule assertions).
+        slices: Vec<Duration>,
         sends: Vec<(Vec<u8>, Address)>,
         send_result: Result<usize, WinDivertError>,
         shutdown_recv_calls: u32,
@@ -433,6 +473,7 @@ mod tests {
             Self {
                 opens: Vec::new(),
                 rx: VecDeque::new(),
+                slices: Vec::new(),
                 sends: Vec::new(),
                 send_result: Ok(0),
                 shutdown_recv_calls: 0,
@@ -443,7 +484,8 @@ mod tests {
         fn push_packet(&mut self, len: usize, if_idx: u32) {
             let mut addr = Address::zeroed();
             addr.set_network_if_idx(if_idx);
-            self.rx.push_back(Ok((len, addr)));
+            self.rx
+                .push_back(Ok(SliceOutcome::Packet { len, address: addr }));
         }
 
         fn push_outbound_packet(&mut self, len: usize, if_idx: u32, sub_if_idx: u32) {
@@ -451,13 +493,19 @@ mod tests {
             addr.set_network_if_idx(if_idx);
             addr.set_network_sub_if_idx(sub_if_idx);
             addr.set_outbound(true);
-            self.rx.push_back(Ok((len, addr)));
+            self.rx
+                .push_back(Ok(SliceOutcome::Packet { len, address: addr }));
         }
 
         fn push_impostor(&mut self, len: usize) {
             let mut addr = Address::zeroed();
             addr.set_impostor(true);
-            self.rx.push_back(Ok((len, addr)));
+            self.rx
+                .push_back(Ok(SliceOutcome::Packet { len, address: addr }));
+        }
+
+        fn push_expired(&mut self) {
+            self.rx.push_back(Ok(SliceOutcome::Expired));
         }
 
         fn push_err(&mut self, err: WinDivertError) {
@@ -471,22 +519,32 @@ mod tests {
             Ok(())
         }
 
-        fn recv(&mut self, buf: &mut [u8]) -> Result<Option<(usize, Address)>, WinDivertError> {
+        fn recv(
+            &mut self,
+            buf: &mut [u8],
+            slice: Duration,
+        ) -> Result<SliceOutcome, WinDivertError> {
             // The fake honours the buffer contract: the scripted
             // length fits the buffer; the bytes ride a fixed pattern
             // (the re-injection paths read `&buf[..len]` — the
             // recorded sends must carry the payload, D-g17/D-g18).
             assert!(!buf.is_empty());
+            self.slices.push(slice);
             match self.rx.pop_front() {
-                Some(Ok((len, addr))) => {
-                    let len = len.min(buf.len());
-                    for slot in &mut buf[..len] {
-                        *slot = 0xAA;
+                Some(Ok(outcome)) => {
+                    if let SliceOutcome::Packet { len, .. } = outcome {
+                        let len = len.min(buf.len());
+                        for slot in &mut buf[..len] {
+                            *slot = 0xAA;
+                        }
                     }
-                    Ok(Some((len, addr)))
+                    Ok(outcome)
                 }
                 Some(Err(err)) => Err(err),
-                None => Ok(None),
+                // An empty queue = the port keeps WAITING (the honest
+                // fake: quiescence is an explicit event — shutdown/
+                // close — never an empty queue).
+                None => Ok(SliceOutcome::Expired),
             }
         }
 
@@ -526,10 +584,9 @@ mod tests {
         let mut a = adapter();
         a.port.push_packet(60, 7);
         let mut buf = vec![0u8; 128];
-        let meta = a
-            .recv(&mut buf)
-            .expect("recv")
-            .expect("a packet is scripted");
+        let RecvOutcome::Packet(meta) = a.recv(&mut buf, 0).expect("recv") else {
+            panic!("a packet is scripted");
+        };
         assert_eq!(meta.len, 60);
         assert_eq!(meta.if_in.as_deref(), Some("7.0"));
         assert_eq!(meta.if_out.as_deref(), Some(""));
@@ -542,10 +599,9 @@ mod tests {
         let mut a = adapter();
         a.port.push_outbound_packet(60, 7, 3);
         let mut buf = vec![0u8; 128];
-        let meta = a
-            .recv(&mut buf)
-            .expect("recv")
-            .expect("a packet is scripted");
+        let RecvOutcome::Packet(meta) = a.recv(&mut buf, 0).expect("recv") else {
+            panic!("a packet is scripted");
+        };
         assert_eq!(meta.if_in.as_deref(), Some(""));
         assert_eq!(meta.if_out.as_deref(), Some("7.3"));
     }
@@ -559,7 +615,9 @@ mod tests {
         a.port.push_impostor(60);
         a.port.push_packet(60, 7);
         let mut buf = vec![0u8; 128];
-        let meta = a.recv(&mut buf).expect("recv").expect("packet");
+        let RecvOutcome::Packet(meta) = a.recv(&mut buf, 0).expect("recv") else {
+            panic!("packet");
+        };
         assert_eq!(meta.len, 60);
         assert_eq!(a.stats().impostor_passed, 1);
         assert_eq!(a.stats().impostor_anomalies, 0);
@@ -581,7 +639,7 @@ mod tests {
             a.port.push_impostor(60);
         }
         let mut buf = vec![0u8; 128];
-        let err = a.recv(&mut buf).expect_err("the cap fires");
+        let err = a.recv(&mut buf, 0).expect_err("the cap fires");
         assert!(err.to_string().contains("impostor"));
         assert_eq!(a.stats().impostor_passed, IMPOSTOR_PASS_CAP as u64);
         assert_eq!(a.stats().impostor_anomalies, 1);
@@ -594,13 +652,13 @@ mod tests {
         let mut a = adapter();
         a.port.push_err(WinDivertError::HandleClosed);
         let mut buf = vec![0u8; 128];
-        assert!(a.recv(&mut buf).expect("quiesce").is_none());
+        assert_eq!(a.recv(&mut buf, 0).expect("quiesce"), RecvOutcome::Quiesced);
 
         let mut b = adapter();
         b.port.push_err(WinDivertError::RecvFailed {
             code: ERROR_NO_DATA,
         });
-        assert!(b.recv(&mut buf).expect("quiesce").is_none());
+        assert_eq!(b.recv(&mut buf, 0).expect("quiesce"), RecvOutcome::Quiesced);
     }
 
     #[test]
@@ -610,7 +668,7 @@ mod tests {
         let mut a = adapter();
         a.port.push_err(WinDivertError::RecvFailed { code: 123 });
         let mut buf = vec![0u8; 128];
-        assert!(a.recv(&mut buf).is_err());
+        assert!(a.recv(&mut buf, 0).is_err());
     }
 
     #[test]
@@ -624,9 +682,59 @@ mod tests {
         });
         a.port.push_packet(60, 7);
         let mut buf = vec![0u8; 128];
-        let meta = a.recv(&mut buf).expect("recv").expect("packet");
+        let RecvOutcome::Packet(meta) = a.recv(&mut buf, 0).expect("recv") else {
+            panic!("packet");
+        };
         assert_eq!(meta.len, 60);
         assert_eq!(a.stats().oversized_skipped, 1);
+    }
+
+    #[test]
+    fn recv_slice_budget_cap_rules() {
+        // 10g-3б-1 (D-g19 parity darkmagic.c:1706/:1710): budget 0
+        // (no timer deadline) → the FIXED 50 ms cap; budget > cap →
+        // 50 ms; budget < cap → the budget itself.
+        let mut a = adapter();
+        a.port.push_expired();
+        a.port.push_expired();
+        a.port.push_expired();
+        let mut buf = vec![0u8; 128];
+        assert_eq!(
+            a.recv(&mut buf, 0).expect("recv"),
+            RecvOutcome::SliceExpired
+        );
+        assert_eq!(
+            a.recv(&mut buf, 10).expect("recv"),
+            RecvOutcome::SliceExpired
+        );
+        assert_eq!(
+            a.recv(&mut buf, 100).expect("recv"),
+            RecvOutcome::SliceExpired
+        );
+        assert_eq!(
+            a.port.slices,
+            vec![
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+                Duration::from_millis(50),
+            ]
+        );
+    }
+
+    #[test]
+    fn recv_expired_maps_to_slice_expired() {
+        // The slice expiry rides the re-step discipline (the runtime
+        // re-steps — the timer points re-run ≈ parity the reference
+        // TimerPoolRun at the expiry, darkmagic.c:1715-1720).
+        let mut a = adapter();
+        a.port.push_expired();
+        let mut buf = vec![0u8; 128];
+        assert_eq!(
+            a.recv(&mut buf, 50).expect("recv"),
+            RecvOutcome::SliceExpired
+        );
+        // The expiry does NOT touch the impostor/oversized counters.
+        assert_eq!(a.stats(), &DivertAdapterStats::default());
     }
 
     #[test]
@@ -679,7 +787,9 @@ mod tests {
         let mut a = adapter();
         a.port.push_outbound_packet(60, 7, 3);
         let mut buf = vec![0u8; 128];
-        let meta = a.recv(&mut buf).expect("recv").expect("packet");
+        let RecvOutcome::Packet(meta) = a.recv(&mut buf, 0).expect("recv") else {
+            panic!("packet");
+        };
         assert_eq!(meta.len, 60);
         a.reinject(b"modified").expect("reinject");
         let (data, addr) = a.port.sends.last().expect("a re-injection").clone();

@@ -1,0 +1,80 @@
+#![cfg(windows)]
+//! Env-gated live gate for the DPI runtime composition (10g-3б-1,
+//! D-g21 — the `AERIS_WINDIVERT_DLL` pattern, the zapret_divert live
+//! gate precedent).
+//!
+//! The deterministic loop discipline rides the fake port in
+//! `src/zapret_runtime.rs` (D-54); the live gate covers ONLY the
+//! composition the fake cannot: the real library load → engine build
+//! → filter construction → capture open → start/stop/join lifecycle.
+//! Without admin rights or without the driver installed, the open
+//! MUST fail with an explicit typed error (never panic/hang).
+//!
+//! Run manually on a machine with the official binary:
+//! `$env:AERIS_WINDIVERT_DLL = "C:\path\to\WinDivert.dll"; cargo test -p aeris-core --test zapret_runtime_live_gates -- --nocapture`
+
+use std::sync::Arc;
+
+use aeris_core::zapret_outbound::{ZapretSettings, ZapretStrategy};
+use aeris_core::zapret_runtime::{ZapretRuntime, ZapretRuntimeError};
+use aeris_dpi::lua_runtime::RecordingDlogSink;
+use aeris_windivert::{WinDivertError, WinDivertLibrary};
+
+/// Load the library when the env gate is present; `None` skips the
+/// test.
+fn library() -> Option<WinDivertLibrary> {
+    let path = std::env::var_os("AERIS_WINDIVERT_DLL")?;
+    let path = std::path::PathBuf::from(path);
+    if !path.exists() {
+        eprintln!(
+            "skip: AERIS_WINDIVERT_DLL points at a missing file: {}",
+            path.display()
+        );
+        return None;
+    }
+    match WinDivertLibrary::load_from(&path) {
+        Ok(library) => Some(library),
+        Err(err) => {
+            eprintln!("skip: WinDivert.dll load failed: {err}");
+            None
+        }
+    }
+}
+
+#[test]
+fn runtime_start_stop_join_lifecycle_is_explicit_with_or_without_driver() {
+    let Some(library) = library() else {
+        eprintln!("skip: no AERIS_WINDIVERT_DLL");
+        return;
+    };
+    // A port token so the filter builds (the engine's capture params
+    // + the default intercept=true — the composition rides them; the
+    // narrow capture keeps the live traffic minimal).
+    let settings = ZapretSettings {
+        strategies: vec![ZapretStrategy {
+            id: "live".to_owned(),
+            source: None,
+            args: vec!["--wf-tcp-in=443".to_owned()],
+        }],
+        ..Default::default()
+    };
+    match ZapretRuntime::start(library, settings, Arc::new(RecordingDlogSink::new())) {
+        Ok(runtime) => {
+            // The loop runs on its own thread; the stop rides the
+            // slice cadence (D-g19 — ≤50 ms per wait); the join
+            // reaps the owning thread (the RAII teardown — D-g21).
+            runtime.stop();
+            runtime.join();
+            println!("runtime start/stop/join lifecycle verified");
+        }
+        Err(
+            ZapretRuntimeError::Capture(WinDivertError::OpenFailed { code })
+            | ZapretRuntimeError::Capture(WinDivertError::DriverImageHash { code }),
+        ) => {
+            // No driver or no admin rights: the failure MUST be
+            // explicit (never panic/hang).
+            println!("open failed (Win32 {code}) — explicit failure verified");
+        }
+        Err(other) => panic!("unexpected startup error: {other}"),
+    }
+}

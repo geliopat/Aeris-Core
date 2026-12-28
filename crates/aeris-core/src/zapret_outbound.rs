@@ -537,6 +537,23 @@ pub struct PacketMeta {
     pub if_out: Option<String>,
 }
 
+/// The receive outcome of one seam call (10g-3б-1 — D-g19): the
+/// packet arrived, the slice budget expired (the runtime re-steps —
+/// the timer points re-run ≈ parity the reference `TimerPoolRun` at
+/// the slice expiry, darkmagic.c:1715-1720), or the transport
+/// quiesced/closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecvOutcome {
+    /// A packet arrived (the step processes it).
+    Packet(PacketMeta),
+    /// The slice budget expired with no packet (the runtime re-steps;
+    /// the stop-flag cadence rides the slice granularity).
+    SliceExpired,
+    /// The transport quiesced/closed (the step ends — parity the
+    /// `ESHUTDOWN` class).
+    Quiesced,
+}
+
 /// The packet transport seam (D-g2a; the verdict-path re-injection
 /// extended in 10g-3а — D-g17): the bridge stays FFI-free — the
 /// concrete WinDivert adapter lands in 10g-3 (the FFI edge + the loop
@@ -547,11 +564,16 @@ pub struct PacketMeta {
 /// `TimerClock` precedent); the loop holds NO borrow across the
 /// processing phase (the injection sink re-borrows at send time).
 pub trait PacketTransport {
-    /// Receive one packet into `buf`. `Ok(None)` = quiesced/closed
-    /// (the step ends without processing); `Err` = a transport
+    /// Receive one packet into `buf` within the slice budget
+    /// (10g-3б-1 — D-g19): `slice_budget_ms` the timer budget the
+    /// engine computed from its timer pool (0 = none — the adapter
+    /// rides its own cap, parity the reference fixed `twait`).
+    /// [`RecvOutcome::Quiesced`] = quiesced/closed (the step ends
+    /// without processing); [`RecvOutcome::SliceExpired`] = the
+    /// budget expired (the runtime re-steps); `Err` = a transport
     /// failure (the loop counts it — the parity error mapping lives
     /// in the adapter, darkmagic.c:1658-1749).
-    fn recv(&mut self, buf: &mut [u8]) -> io::Result<Option<PacketMeta>>;
+    fn recv(&mut self, buf: &mut [u8], slice_budget_ms: u64) -> io::Result<RecvOutcome>;
     /// Inject one NEW packet (the rawsend product — parity
     /// darkmagic.c:2066-2085 / rawsend :1762-1794): `dst` the
     /// destination address view, `data` the packet bytes. The Windows
@@ -954,26 +976,34 @@ impl ZapretEngine {
             return outcome;
         }
         // 5. ONE packet (the runtime drives the step grid; the
-        // adapter owns the recv wait + the slicing discipline). The
-        // borrow dies here: the processing phase holds none (the
+        // adapter owns the recv wait + the slicing discipline —
+        // D-g19: the timer budget from THIS step's TimerPoolRun
+        // product caps the wait; the adapter rides its own cap,
+        // parity the reference fixed `twait`). The borrow dies
+        // with the call: the processing phase holds none (the
         // injection sink re-borrows at send time).
-        let meta = match self.transport.borrow_mut().recv(&mut self.recv_buf) {
-            Ok(Some(meta)) => {
+        let budget = outcome.next_due_ms.saturating_sub(now_ms);
+        let recv_result = self.transport.borrow_mut().recv(&mut self.recv_buf, budget);
+        match recv_result {
+            Ok(RecvOutcome::Packet(meta)) => {
                 outcome.packet_processed = true;
                 self.stats.packets_received += 1;
-                meta
+                // 6. process + verdict.
+                self.process_packet(&meta);
             }
-            Ok(None) => {
+            Ok(RecvOutcome::SliceExpired) => {
+                // The budget expired: the runtime re-steps (the
+                // timer points re-run ≈ parity the reference
+                // TimerPoolRun at the slice expiry,
+                // darkmagic.c:1715-1720).
+            }
+            Ok(RecvOutcome::Quiesced) => {
                 outcome.transport_closed = true;
-                return outcome;
             }
             Err(_) => {
                 self.stats.recv_errors += 1;
-                return outcome;
             }
-        };
-        // 6. process + verdict.
-        self.process_packet(&meta);
+        }
         outcome
     }
 
@@ -1299,6 +1329,9 @@ mod tests {
         /// `reinject` — the captured address lives in the adapter,
         /// the mock records the bytes only.
         reinjects: Vec<Vec<u8>>,
+        /// Scripted slice expiry (D-g19): when set, the NEXT recv
+        /// returns `SliceExpired` once (the re-step discipline).
+        expire_next: bool,
         recv_error: bool,
         send_error: bool,
         reinject_error: bool,
@@ -1311,16 +1344,20 @@ mod tests {
     }
 
     impl PacketTransport for MockTransport {
-        fn recv(&mut self, buf: &mut [u8]) -> io::Result<Option<PacketMeta>> {
+        fn recv(&mut self, buf: &mut [u8], _slice_budget_ms: u64) -> io::Result<RecvOutcome> {
             if self.recv_error {
                 return Err(io::Error::other("mock recv failure"));
             }
+            if self.expire_next {
+                self.expire_next = false;
+                return Ok(RecvOutcome::SliceExpired);
+            }
             match self.queue.pop_front() {
-                None => Ok(None),
+                None => Ok(RecvOutcome::Quiesced),
                 Some((data, meta)) => {
                     let len = data.len().min(buf.len());
                     buf[..len].copy_from_slice(&data[..len]);
-                    Ok(Some(PacketMeta {
+                    Ok(RecvOutcome::Packet(PacketMeta {
                         len,
                         if_in: meta.if_in,
                         if_out: meta.if_out,

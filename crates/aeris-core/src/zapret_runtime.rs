@@ -1,0 +1,578 @@
+//! DPI runtime composition (10g-3б-1, D-g21): [`ZapretRuntime`] — the
+//! thread that OWNS the engine and drives the step grid.
+//!
+//! Architecture (ARCHITECTURE:53; D-g8; D-g21):
+//! - ZAPRET-outbound runs on its OWN thread: the engine carries the
+//!   `Rc`-bound clocks/transport (the bridge discipline — !Send), so
+//!   the thread is BORN owning them (the composition body constructs
+//!   every !Send object inside the thread — nothing !Send crosses the
+//!   spawn boundary);
+//! - the loop drives [`ZapretEngine::engine_step`] until the engine
+//!   quits (the bQuit shield), the transport quiesces, or the stop
+//!   flag flips — the stop check rides the loop top, and the slice
+//!   cadence (D-g19: the wait never exceeds 50 ms) bounds the stop
+//!   latency;
+//! - the teardown is RAII ON THE OWNING THREAD (shutdown_recv + close
+//!   after the loop — no cross-thread handle, D-g21);
+//! - the diagnostics publish per step into a poison-safe snapshot
+//!   (Copy POD — `into_inner` rides a poisoned lock);
+//! - the clocks ride the `boot_clock` module (D-g20 — ONE source: the
+//!   TimerClock ms + the ConntrackClock s derived from the same tick);
+//! - the filter composition rides the domain builder
+//!   (`aeris_dpi::windivert_filter::build_filter` — the engine's
+//!   capture params + the server/intercept args), the capture opens
+//!   over [`DivertAdapter::open_system`] machinery (the port boundary
+//!   D-g10).
+//!
+//! Standalone (D-g15): [`ZapretRuntime::start`] does NOT depend on
+//! the TUN stack — the composition point (CLI/service) is stage
+//! 11/12 (DECISIONS:115); this module is the API the composition
+//! consumes.
+//!
+//! The startup phase is SYNCHRONOUS: the thread reports the build/
+//! open outcome through the startup channel before the loop runs —
+//! [`ZapretRuntime::start`] surfaces those failures directly (the
+//! loop-phase failures ride the diagnostics — AGENTS §2 no silent
+//! drops).
+
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::Rc;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::SystemTime;
+
+use aeris_dpi::conntrack::ConntrackClock;
+use aeris_dpi::lua_runtime::{DlogLevel, DlogSink};
+use aeris_dpi::timer::TimerClock;
+use aeris_dpi::windivert_filter::build_filter;
+use aeris_windivert::{WinDivertError, WinDivertLibrary};
+
+use crate::boot_clock;
+use crate::tun_runtime::StopHandle;
+use crate::zapret_divert::{DivertAdapter, DivertAdapterStats, DivertPort, WinDivertPort};
+use crate::zapret_outbound::{
+    EngineStats, EngineStepOutcome, PacketTransport, ZapretEngine, ZapretSettings,
+};
+
+// ---------------------------------------------------------------------------
+// the error surface
+// ---------------------------------------------------------------------------
+
+/// The composition error surface (the runtime-local classes — the
+/// bridge enum [`crate::zapret_outbound::ZapretError`] stays
+/// platform-neutral, so the Windows-only types ride HERE): the engine
+/// build passes through, the filter/open/spawn/startup failures are
+/// the runtime's own.
+#[derive(Debug)]
+pub enum ZapretRuntimeError {
+    /// The engine build failed (the bridge surface — the diagnostic
+    /// TEXT rides: the typed `ZapretError` carries thread-bound mlua
+    /// state (`DpiError::LuaScript`), !Send — the startup channel
+    /// carries the rendered text only; the typed surface stays on
+    /// the build caller's thread. The text is safe diagnostics —
+    /// field paths / strategy ids / token text, never a secret).
+    Engine(String),
+    /// The filter construction failed (the domain builder — the same
+    /// thread-bound discipline as [`ZapretRuntimeError::Engine`]: the
+    /// rendered text rides).
+    Filter(String),
+    /// The capture open failed (the boundary's typed WinDivert
+    /// error — Send-safe plain data; the driver/admin/library
+    /// failures ride explicit, never panic/hang).
+    Capture(WinDivertError),
+    /// The runtime thread could not spawn (the OS refused).
+    Thread(std::io::Error),
+    /// The startup phase ended without reporting (the thread died —
+    /// a panic class; the honest surface).
+    Startup(String),
+}
+
+impl fmt::Display for ZapretRuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Engine(text) => write!(f, "zapret engine build: {text}"),
+            Self::Filter(text) => write!(f, "zapret filter construction: {text}"),
+            Self::Capture(err) => write!(f, "zapret capture open: {err}"),
+            Self::Thread(err) => write!(f, "zapret runtime thread spawn: {err}"),
+            Self::Startup(text) => write!(f, "zapret runtime startup: {text}"),
+        }
+    }
+}
+
+impl std::error::Error for ZapretRuntimeError {}
+
+// ---------------------------------------------------------------------------
+// the diagnostics snapshot
+// ---------------------------------------------------------------------------
+
+/// The runtime diagnostics snapshot (the thread publishes each step;
+/// the readers lock — Copy POD, poison-safe via `into_inner`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeStats {
+    /// The engine counters (the bridge surface).
+    pub engine: EngineStats,
+    /// The adapter counters (the transport surface).
+    pub adapter: DivertAdapterStats,
+}
+
+/// Publish one snapshot (poison-safe: Copy POD — a poisoned lock
+/// still carries consistent values; the snapshot never blocks the
+/// loop on a foreign panic).
+fn publish(stats: &Mutex<RuntimeStats>, engine: &EngineStats, adapter: &DivertAdapterStats) {
+    let snapshot = RuntimeStats {
+        engine: *engine,
+        adapter: *adapter,
+    };
+    match stats.lock() {
+        Ok(mut guard) => *guard = snapshot,
+        Err(poisoned) => *poisoned.into_inner() = snapshot,
+    }
+}
+
+/// Read the snapshot (the same poison discipline as [`publish`]).
+fn read(stats: &Mutex<RuntimeStats>) -> RuntimeStats {
+    match stats.lock() {
+        Ok(guard) => *guard,
+        Err(poisoned) => *poisoned.into_inner(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the runtime
+// ---------------------------------------------------------------------------
+
+/// The DPI runtime (D-g21): the thread that owns the engine and
+/// drives the step grid on the slice cadence (D-g19). The stop is a
+/// [`StopHandle`] (the tun_runtime precedent); the diagnostics ride
+/// the per-step snapshot.
+pub struct ZapretRuntime {
+    stop: StopHandle,
+    handle: Option<JoinHandle<()>>,
+    stats: Arc<Mutex<RuntimeStats>>,
+}
+
+impl ZapretRuntime {
+    /// Start the runtime (the composition chain — D-g21: настройки →
+    /// движок + `build_filter` + capture open; the `zapret:`
+    /// DOCUMENT mapping is the caller's [`ZapretSettings::from_section`]).
+    ///
+    /// The startup phase is SYNCHRONOUS: the spawned thread builds
+    /// the clocks/adapter/engine, constructs the filter and opens the
+    /// capture, then reports through the startup channel — those
+    /// failures surface HERE. On success the thread keeps driving the
+    /// step loop (the caller stops via [`ZapretRuntime::stop`] and
+    /// reaps via [`ZapretRuntime::join`]).
+    ///
+    /// The `library` is the loaded WinDivert boundary (the path
+    /// resolution is the stage-11/12 composition concern — R10-D3).
+    pub fn start(
+        library: WinDivertLibrary,
+        settings: ZapretSettings,
+        dlog: Arc<dyn DlogSink>,
+    ) -> Result<Self, ZapretRuntimeError> {
+        let stop = StopHandle::new();
+        let stats = Arc::new(Mutex::new(RuntimeStats::default()));
+        let (tx, rx) = channel();
+        // The thread owns its clones (StopHandle / the Arc snapshot);
+        // the runtime keeps its own handles (stop / stats readers).
+        let stop_thread = stop.clone();
+        let stats_thread = Arc::clone(&stats);
+        let handle = std::thread::Builder::new()
+            .name("aeris-dpi".to_owned())
+            .spawn(move || composition(library, settings, dlog, stop_thread, stats_thread, tx))
+            .map_err(ZapretRuntimeError::Thread)?;
+        // The startup phase reports synchronously (build/open failures
+        // surface here; the thread keeps the loop after an Ok).
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(ZapretRuntimeError::Startup(
+                    "the startup phase ended without reporting (thread death class)".to_owned(),
+                ));
+            }
+        }
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+            stats,
+        })
+    }
+
+    /// Request the stop (idempotent — the loop checks the flag at
+    /// every step top; the slice cadence (D-g19) bounds the latency:
+    /// ≤50 ms per wait + the packet processing).
+    pub fn stop(&self) {
+        self.stop.stop();
+    }
+
+    /// Wait for the loop thread (the graceful teardown: the thread
+    /// closes the capture on its OWN thread after the loop — RAII,
+    /// D-g21). Consumes the runtime (the join is the terminal act).
+    pub fn join(mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// The diagnostics snapshot (poison-safe — Copy POD).
+    #[must_use]
+    pub fn stats(&self) -> RuntimeStats {
+        read(&self.stats)
+    }
+}
+
+impl Drop for ZapretRuntime {
+    fn drop(&mut self) {
+        // A dropped runtime must NOT capture forever: request the
+        // stop (the thread exits within the slice cadence + the
+        // teardown). `join` stays explicit — the caller decides when
+        // to wait (the Drop must not block).
+        self.stop.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the composition body (runs ENTIRELY on the runtime thread)
+// ---------------------------------------------------------------------------
+
+/// The composition body (D-g21): clocks → adapter → engine build →
+/// filter → open → startup report → step loop → owning-thread
+/// teardown. EVERY !Send object (the Rc clocks, the adapter, the
+/// engine) is born on THIS thread — nothing !Send crosses the spawn
+/// boundary.
+fn composition(
+    library: WinDivertLibrary,
+    settings: ZapretSettings,
+    dlog: Arc<dyn DlogSink>,
+    stop: StopHandle,
+    stats: Arc<Mutex<RuntimeStats>>,
+    report: Sender<Result<(), ZapretRuntimeError>>,
+) {
+    // The teardown diagnostics need the sink after the build moves
+    // it (AGENTS §2 — the teardown failures stay honest).
+    let teardown_dlog = dlog.clone();
+    // 1. the clocks (Rc — born on THIS thread; D-g20: ONE source —
+    // the TimerClock ms + the ConntrackClock s from the same tick).
+    let timer_clock: TimerClock = Rc::new(boot_clock::boot_ms);
+    let conntrack_clock: ConntrackClock = Rc::new(boot_clock::boot_secs);
+    // 2. the adapter (not opened yet — the filter needs the parsed
+    // capture params, which the engine build produces). The unsize
+    // coercion to the trait-object Rc rides the let binding (the
+    // bridge test-helper precedent — `Rc::clone` propagates the
+    // expected type into inference and misses the coercion site).
+    let adapter = Rc::new(RefCell::new(DivertAdapter::new(WinDivertPort::new(
+        library,
+    ))));
+    let transport: Rc<RefCell<dyn PacketTransport>> = {
+        let widened: Rc<RefCell<DivertAdapter<WinDivertPort>>> = Rc::clone(&adapter);
+        widened
+    };
+    // 3. the engine build (the bridge surface passes through).
+    let mut engine = match ZapretEngine::build(
+        &settings,
+        dlog,
+        timer_clock,
+        conntrack_clock,
+        SystemTime::now(),
+        transport,
+    ) {
+        Ok(engine) => engine,
+        Err(err) => {
+            let _ = report.send(Err(ZapretRuntimeError::Engine(err.to_string())));
+            return;
+        }
+    };
+    // 4. the filter + the open (the composition point — D-g21: the
+    // domain builder consumes the engine's capture params; the
+    // server/intercept args ride the parsed engine args).
+    let capture = engine.capture_params();
+    let filter = match build_filter(capture, engine.args().server, engine.args().intercept) {
+        Ok(filter) => filter,
+        Err(err) => {
+            let _ = report.send(Err(ZapretRuntimeError::Filter(err.to_string())));
+            return;
+        }
+    };
+    if let Err(err) = adapter.borrow_mut().open(&filter, capture.priority) {
+        let _ = report.send(Err(ZapretRuntimeError::Capture(err)));
+        return;
+    }
+    // The startup phase succeeded — report, then drive the loop.
+    let _ = report.send(Ok(()));
+    // 5. the step loop + the owning-thread teardown (RAII — the
+    // handle closes HERE, no cross-thread handle, D-g21).
+    step_loop(&mut engine, &adapter, &stop, &stats);
+    let mut guard = adapter.borrow_mut();
+    if let Err(err) = guard.shutdown_recv() {
+        teardown_dlog.log(
+            DlogLevel::Error,
+            false,
+            &format!("zapret runtime teardown: shutdown_recv failed: {err}\n"),
+        );
+    }
+    if let Err(err) = guard.close() {
+        teardown_dlog.log(
+            DlogLevel::Error,
+            false,
+            &format!("zapret runtime teardown: close failed: {err}\n"),
+        );
+    }
+}
+
+/// The step-loop discipline (D-g21): drive [`ZapretEngine::engine_step`]
+/// until the engine quits (the bQuit shield), the transport quiesces,
+/// or the stop flag flips. The stop check rides the loop top (parity
+/// the tick-grid discipline — tun_runtime run()); the slice cadence
+/// (D-g19) bounds the stop latency. The diagnostics publish per step
+/// (short borrows — `engine_step` returned; no overlap with the
+/// engine's internal transport borrows).
+fn step_loop<P: DivertPort>(
+    engine: &mut ZapretEngine,
+    adapter: &Rc<RefCell<DivertAdapter<P>>>,
+    stop: &StopHandle,
+    stats: &Mutex<RuntimeStats>,
+) {
+    loop {
+        if stop.is_stopped() {
+            break;
+        }
+        let outcome: EngineStepOutcome = engine.engine_step();
+        publish(stats, engine.stats(), adapter.borrow().stats());
+        if outcome.quit_requested || outcome.transport_closed {
+            break;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests (D-54: the fake port drives the loop discipline; the live
+// composition rides the env gate — tests/zapret_runtime_live_gates.rs)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zapret_outbound::ZapretStrategy;
+    use aeris_dpi::lua_runtime::RecordingDlogSink;
+    use aeris_windivert::{Address, SliceOutcome};
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    /// The port's observable log (shared with the tests via Rc — the
+    /// single-threaded discipline; the adapter stays encapsulated).
+    #[derive(Default)]
+    struct PortLog {
+        recv_calls: u32,
+        sends: Vec<(Vec<u8>, Address)>,
+        opens: Vec<(String, i16)>,
+    }
+
+    /// The test port: scripted slice outcomes (D-54 — the
+    /// zapret_divert fake-port discipline, module-local copy: the
+    /// modules stay independent).
+    struct TestPort {
+        log: Rc<RefCell<PortLog>>,
+        rx: VecDeque<Result<SliceOutcome, WinDivertError>>,
+        /// The packet bytes the scripted receives fill the buffer
+        /// with (the dissection needs valid content).
+        packet: Vec<u8>,
+        /// The stop handle the port flips after `stop_after` receives
+        /// (the stop-cadence discipline test).
+        stop: Option<StopHandle>,
+        stop_after: u32,
+    }
+
+    /// A fresh port over a fresh log (the tests hold the log clone).
+    fn test_port() -> (Rc<RefCell<PortLog>>, TestPort) {
+        let log = Rc::new(RefCell::new(PortLog::default()));
+        let port = TestPort {
+            log: Rc::clone(&log),
+            rx: VecDeque::new(),
+            packet: Vec::new(),
+            stop: None,
+            stop_after: 0,
+        };
+        (log, port)
+    }
+
+    impl TestPort {
+        fn with_stop(mut self, stop: &StopHandle, after: u32) -> Self {
+            self.stop = Some(stop.clone());
+            self.stop_after = after;
+            self
+        }
+
+        fn push_packet(&mut self, data: Vec<u8>, if_idx: u32) {
+            let mut addr = Address::zeroed();
+            addr.set_network_if_idx(if_idx);
+            self.packet = data.clone();
+            self.rx.push_back(Ok(SliceOutcome::Packet {
+                len: data.len(),
+                address: addr,
+            }));
+        }
+    }
+
+    impl DivertPort for TestPort {
+        fn open(&mut self, filter: &str, priority: i16) -> Result<(), WinDivertError> {
+            self.log
+                .borrow_mut()
+                .opens
+                .push((filter.to_owned(), priority));
+            Ok(())
+        }
+
+        fn recv(
+            &mut self,
+            buf: &mut [u8],
+            _slice: Duration,
+        ) -> Result<SliceOutcome, WinDivertError> {
+            self.log.borrow_mut().recv_calls += 1;
+            if let Some(stop) = &self.stop
+                && self.log.borrow().recv_calls >= self.stop_after
+            {
+                stop.stop();
+            }
+            match self.rx.pop_front() {
+                Some(Ok(outcome)) => {
+                    if let SliceOutcome::Packet { len, .. } = outcome {
+                        let len = len.min(buf.len()).min(self.packet.len());
+                        buf[..len].copy_from_slice(&self.packet[..len]);
+                    }
+                    Ok(outcome)
+                }
+                Some(Err(err)) => Err(err),
+                // An empty queue = the slice keeps expiring (the idle
+                // cadence class — quiescence stays an explicit event).
+                None => Ok(SliceOutcome::Expired),
+            }
+        }
+
+        fn send(&mut self, packet: &[u8], addr: &Address) -> Result<usize, WinDivertError> {
+            self.log.borrow_mut().sends.push((packet.to_vec(), *addr));
+            Ok(packet.len())
+        }
+
+        fn shutdown_recv(&mut self) -> Result<(), WinDivertError> {
+            Ok(())
+        }
+
+        fn close(&mut self) -> Result<(), WinDivertError> {
+            Ok(())
+        }
+    }
+
+    /// A minimal valid IPv4/TCP packet (the zapret_outbound test
+    /// discipline — the default-settings verdict rides PASS).
+    fn v4_tcp_packet() -> Vec<u8> {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        pkt[16..20].copy_from_slice(&[198, 51, 100, 2]);
+        pkt[20..22].copy_from_slice(&1111u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+        pkt[24..28].copy_from_slice(&1000u32.to_be_bytes());
+        pkt[32] = 0x50;
+        pkt[33] = 0x02;
+        pkt
+    }
+
+    /// The engine over the test port (the fixed clocks — the bridge
+    /// discipline; the settings parameterised).
+    fn test_engine(
+        port: TestPort,
+        settings: &ZapretSettings,
+    ) -> (Rc<RefCell<DivertAdapter<TestPort>>>, ZapretEngine) {
+        let adapter = Rc::new(RefCell::new(DivertAdapter::new(port)));
+        let transport: Rc<RefCell<dyn PacketTransport>> = {
+            let widened: Rc<RefCell<DivertAdapter<TestPort>>> = Rc::clone(&adapter);
+            widened
+        };
+        let engine = ZapretEngine::build(
+            settings,
+            Arc::new(RecordingDlogSink::new()),
+            Rc::new(|| 1000u64),
+            Rc::new(|| 50u64),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1000),
+            transport,
+        )
+        .expect("build");
+        (adapter, engine)
+    }
+
+    #[test]
+    fn step_loop_exits_on_quiescence_and_publishes_stats() {
+        let stop = StopHandle::new();
+        let stats = Arc::new(Mutex::new(RuntimeStats::default()));
+        let (log, mut port) = test_port();
+        // One valid packet, then the shutdown class (quiescence —
+        // the HandleClosed parity mapping).
+        port.push_packet(v4_tcp_packet(), 7);
+        port.rx.push_back(Err(WinDivertError::HandleClosed));
+        let (adapter, mut engine) = test_engine(port, &ZapretSettings::default());
+        step_loop(&mut engine, &adapter, &stop, &stats);
+        // The loop exited on quiescence; the snapshot published the
+        // processed packet (PASS → the re-injection rode the port).
+        let snapshot = read(&stats);
+        assert_eq!(snapshot.engine.packets_received, 1);
+        assert_eq!(snapshot.engine.packets_passed, 1);
+        assert_eq!(log.borrow().sends.len(), 1, "the PASS re-injection");
+    }
+
+    #[test]
+    fn step_loop_stop_rides_the_slice_cadence() {
+        let stop = StopHandle::new();
+        let stats = Arc::new(Mutex::new(RuntimeStats::default()));
+        // The port flips the stop AFTER the third receive (the slice
+        // expiry class — the idle cadence): the loop top catches it
+        // at the fourth iteration (the wait never exceeds the slice).
+        let (log, port) = test_port();
+        let port = port.with_stop(&stop, 3);
+        let (adapter, mut engine) = test_engine(port, &ZapretSettings::default());
+        step_loop(&mut engine, &adapter, &stop, &stats);
+        // Three steps ran (each: the expired slice → re-step); the
+        // fourth never ran — the stop check caught the flag.
+        assert_eq!(log.borrow().recv_calls, 3);
+        // The snapshot published (the idle steps — zero packets).
+        let snapshot = read(&stats);
+        assert_eq!(snapshot.engine.packets_received, 0);
+    }
+
+    #[test]
+    fn composition_inputs_build_a_live_filter() {
+        // The live-gate settings ride a port token: the filter builds
+        // over the engine's capture params (the composition inputs
+        // stay valid WITHOUT the DLL/driver — the deterministic
+        // half of the composition check).
+        let settings = ZapretSettings {
+            strategies: vec![ZapretStrategy {
+                id: "test".to_owned(),
+                source: None,
+                args: vec!["--wf-tcp-in=443".to_owned()],
+            }],
+            ..Default::default()
+        };
+        let (log, port) = test_port();
+        let (adapter, engine) = test_engine(port, &settings);
+        let capture = engine.capture_params();
+        assert!(!capture.tcp_in.is_empty(), "the token parsed");
+        let filter = build_filter(capture, engine.args().server, engine.args().intercept)
+            .expect("the filter builds");
+        assert!(
+            filter.contains("443"),
+            "the port rides the filter: {filter}"
+        );
+        // The adapter opens over the filter + the capture priority.
+        adapter
+            .borrow_mut()
+            .open(&filter, capture.priority)
+            .expect("open");
+        assert_eq!(log.borrow().opens, vec![(filter, 0i16)]);
+    }
+}

@@ -33,6 +33,11 @@
 //!   boundary (the FFI edge the bridge deferred here): the open/recv/
 //!   send parity (darkmagic.c), the impostor loop guard and the
 //!   port abstraction for the deterministic tests.
+//! - [`zapret_runtime`]: the DPI runtime composition (10g-3б-1,
+//!   D-g21) — the thread that owns the engine (the Rc-clock
+//!   discipline — !Send) and drives the step grid on the slice
+//!   cadence (D-g19), with the boot-time clocks (D-g20) and the
+//!   per-step diagnostics snapshot.
 //!
 //! The split keeps the binary a thin CLI over the library: the
 //! pipeline and the runtime are public components of the crate
@@ -40,6 +45,11 @@
 //! tests), not dead code awaiting a caller.
 
 mod console_ctrl;
+// 10g-3б-1 (D-g20): the boot-time clock source — consumed solely by
+// the capture runtime (Windows-only); NO non-Windows stub (the
+// console_ctrl precedent keeps the crate cross-compilable).
+#[cfg(windows)]
+mod boot_clock;
 pub mod log;
 pub mod tun_bridge;
 pub mod tun_command;
@@ -54,3 +64,8 @@ pub mod zapret_outbound;
 // precedent); the bridge module stays platform-neutral.
 #[cfg(windows)]
 pub mod zapret_divert;
+// 10g-3б-1 (D-g21): the DPI runtime composition — the thread that
+// owns the engine (the Rc-clock discipline — !Send; born on the
+// thread) and drives the step grid on the slice cadence (D-g19).
+#[cfg(windows)]
+pub mod zapret_runtime;

@@ -62,6 +62,10 @@ serde_json = "=1.0.157"
 windows-sys = { version = "=0.101.0", default-features = false, features = [
     "Win32_Foundation",
     "Win32_System_Console",
+    # 10g-3б-1 (D-g20): the boot-time clock source (GetTickCount64 —
+    # the parity boottime_ms, helpers.c:767-774); rides the EXISTING
+    # pinned node (zero new graph nodes — the console_ctrl precedent).
+    "Win32_System_SystemInformation",
 ] }
 # A8.4: the `aeris tun wg` command resolves the wintun library itself
 # (env override → beside-exe → loader default) and starts the device

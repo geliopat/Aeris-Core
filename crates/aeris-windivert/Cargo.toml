@@ -20,6 +20,15 @@ publish.workspace = true
 windows-sys = { version = "=0.101.0", default-features = false, features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
+    # 10g-3б-1 (D-g19): the sliced overlapped receive discipline —
+    # the overlapped I/O surface (CancelIoEx/GetOverlappedResult/
+    # OVERLAPPED) + the event/wait primitives (CreateEventW/
+    # WaitForSingleObject; CreateEventW rides the Foundation+Security
+    # gate — the aeris-ipc winpipe precedent). Features ride the
+    # EXISTING pinned node — zero new graph nodes.
+    "Win32_Security",
+    "Win32_System_IO",
+    "Win32_System_Threading",
 ] }
 # TOFU hash pin of WinDivert.dll (R10-D2, wintun precedent WINTUN-SEC-1):
 # sha2 =0.10.9 is ALREADY in the lock graph (aeris-vmess/aeris-anytls;

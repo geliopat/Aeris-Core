@@ -28,9 +28,12 @@
 //! # Overlapped entry points
 //!
 //! `recv_ex`/`send_ex` accept an optional caller-owned `OVERLAPPED`
-//! pointer (raw, documented contract — the overlapped I/O ergonomics
-//! land with the 10e pipeline). `ERROR_IO_PENDING` maps to the `Pending`
-//! outcome, never to an error.
+//! pointer (raw, documented contract — the low-level surface). The
+//! ergonomic sliced receive ([`WinDivertHandle::recv_sliced`],
+//! 10g-3б-1 — D-g19) owns the event/OVERLAPPED discipline per call
+//! (the `aeris-ipc` winpipe precedent — no operation outlives the
+//! call). `ERROR_IO_PENDING` maps to the `Pending` outcome, never to
+//! an error.
 //!
 //! # Deferred surface
 //!
@@ -52,13 +55,15 @@ use std::ptr;
 use sha2::{Digest, Sha256};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_IMAGE_HASH, ERROR_IO_PENDING, FARPROC, GetLastError,
-    HANDLE, HMODULE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_IMAGE_HASH, ERROR_IO_PENDING, FARPROC,
+    GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
     LoadLibraryExW,
 };
+use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 // ---------------------------------------------------------------------------
 // constants (pinned windivert.h @479a87f)
@@ -157,6 +162,12 @@ pub enum WinDivertError {
     /// `WinDivertGetParam` failed.
     #[error("WinDivertGetParam failed (Win32 error {code})")]
     GetParamFailed { code: u32 },
+
+    /// The sliced-receive event could not be created (10g-3б-1 —
+    /// `CreateEventW` failure; a local resource exhaustion — the
+    /// receive cannot run without its completion event).
+    #[error("CreateEventW failed (Win32 error {code})")]
+    EventCreate { code: u32 },
 
     /// An operation was attempted on a closed handle.
     #[error("WinDivert handle is closed")]
@@ -608,6 +619,27 @@ pub enum ExOutcome {
     /// The operation is pending on the caller-owned overlapped event
     /// (`ERROR_IO_PENDING`); completion is observed through that event.
     Pending,
+}
+
+/// Outcome of one sliced receive ([`WinDivertHandle::recv_sliced`],
+/// 10g-3б-1 — D-g19): the packet arrived within the slice, or the
+/// slice expired with the receive still pending (the pending
+/// operation is cancelled + reaped before the return — no operation
+/// outlives the call; the driver queue keeps the packet for the next
+/// call).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceOutcome {
+    /// A packet arrived within the slice.
+    Packet {
+        /// Bytes received.
+        len: usize,
+        /// The capture address.
+        address: Address,
+    },
+    /// The slice expired with the receive pending (the runtime
+    /// cadence re-steps — parity the reference wait slicing,
+    /// darkmagic.c:1700-1722).
+    Expired,
 }
 
 // ---------------------------------------------------------------------------
@@ -1104,6 +1136,150 @@ impl WinDivertHandle {
             len: recv_len as usize,
             address,
         })
+    }
+
+    /// Sliced overlapped receive (10g-3б-1 — D-g19): one receive
+    /// waited at most `slice`; the outcome is the packet or the slice
+    /// expiry. Parity the reference wait discipline
+    /// (darkmagic.c:1700-1722 + cancel :1740-1744): the receive is
+    /// issued overlapped on a per-call auto-reset event (the
+    /// `aeris-ipc` winpipe precedent — no operation outlives the
+    /// call); on expiry the pending operation is cancelled + reaped
+    /// (`CancelIoEx` + `GetOverlappedResult(bWait=TRUE)`), so the
+    /// stack `OVERLAPPED` never outlives this frame — the driver
+    /// queue keeps the packet for the next call.
+    ///
+    /// The slice cap (the reference `twait ≤ 50 ms` discipline —
+    /// darkmagic.c:1706/:1709-1710) and the stop-flag cadence are
+    /// the CALLER's (the runtime owns the timer budget — D-g19).
+    ///
+    /// # Errors
+    ///
+    /// The immediate-issue failures map as [`WinDivertHandle::recv_ex`]
+    /// (`ERROR_INSUFFICIENT_BUFFER` → [`WinDivertError::RecvBufferTooSmall`],
+    /// else [`WinDivertError::RecvFailed`]); a completion-retrieval
+    /// failure maps to [`WinDivertError::RecvFailed`] (the adapter
+    /// owns the quiescence-class mapping — `ERROR_NO_DATA` rides as
+    /// `RecvFailed` here, parity the reference's deferred errno
+    /// mapping); the event creation failure is
+    /// [`WinDivertError::EventCreate`].
+    // J (stage 10, 10g-3б-1): requires an open handle (driver + admin) —
+    // the live path rides the ELEVATED run (10g-7, R10-D3); the
+    // deterministic validation paths ride the unit tests below.
+    pub fn recv_sliced(
+        &self,
+        buffer: &mut [u8],
+        slice: std::time::Duration,
+    ) -> Result<SliceOutcome, WinDivertError> {
+        let handle = self.handle.ok_or(WinDivertError::HandleClosed)?;
+        if buffer.is_empty() {
+            return Err(WinDivertError::InvalidInput {
+                field: "buffer",
+                reason: "must not be empty".to_owned(),
+            });
+        }
+        // Per-call auto-reset event (the winpipe precedent): unnamed,
+        // default security, closed on EVERY exit path below.
+        // SAFETY: unnamed auto-reset event, default security; owned here
+        // and closed on every exit path.
+        let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        if event.is_null() {
+            return Err(WinDivertError::EventCreate { code: last_error() });
+        }
+        let mut overlapped = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let mut recv_len: u32 = 0;
+        let mut address = Address::zeroed();
+        let mut addr_len: u32 = 0;
+        // SAFETY: live handle owned exclusively by this value; `buffer`,
+        // the out-params and `overlapped` (with `event`) are live values
+        // for the duration of the call; the driver writes at most
+        // `buffer.len()` bytes; the overlapped pointer follows the
+        // Win32 contract (the same raw-FFI discipline as recv_ex).
+        let ok = unsafe {
+            (self.library.fns.recv_ex)(
+                handle,
+                buffer.as_mut_ptr() as *mut c_void,
+                buffer.len() as u32,
+                &mut recv_len,
+                0, // flags — parity darkmagic.c:1690 (the zero flags).
+                &mut address,
+                &mut addr_len,
+                &mut overlapped as *mut OVERLAPPED as *mut c_void,
+            )
+        };
+        if ok == 0 {
+            let code = last_error();
+            if code != ERROR_IO_PENDING {
+                // Immediate failure — no pending operation to reap.
+                // SAFETY: `event` is owned here and unused afterwards.
+                unsafe { CloseHandle(event) };
+                return Err(if code == ERROR_INSUFFICIENT_BUFFER {
+                    WinDivertError::RecvBufferTooSmall { code }
+                } else {
+                    WinDivertError::RecvFailed { code }
+                });
+            }
+            // Pending: wait the slice (parity darkmagic.c:1700-1722).
+            // SAFETY: `event` is a live handle; the wait ends when the
+            // receive completes, the handle shuts down (the event
+            // signals) or the slice expires.
+            let wait = unsafe {
+                WaitForSingleObject(event, u32::try_from(slice.as_millis()).unwrap_or(u32::MAX))
+            };
+            if wait == WAIT_OBJECT_0 {
+                let mut completed: u32 = 0;
+                // SAFETY: `overlapped` is the same live value passed
+                // above; the event has signalled, so bWait=0 just
+                // retrieves the result.
+                let done = unsafe { GetOverlappedResult(handle, &overlapped, &mut completed, 0) };
+                // SAFETY: `event` is owned here and unused afterwards.
+                unsafe { CloseHandle(event) };
+                if done == 0 {
+                    return Err(WinDivertError::RecvFailed { code: last_error() });
+                }
+                Ok(SliceOutcome::Packet {
+                    len: recv_len as usize,
+                    address,
+                })
+            } else if wait == WAIT_TIMEOUT {
+                // Slice expired with the receive pending: cancel +
+                // reap (parity darkmagic.c:1740-1744 — no operation
+                // outlives the stack `overlapped`).
+                // SAFETY: `handle` is live; `overlapped` is the same
+                // live value passed above.
+                unsafe { CancelIoEx(handle, &overlapped as *const OVERLAPPED) };
+                let mut cancelled: u32 = 0;
+                // SAFETY: bounded reap of the cancellation; the kernel
+                // completes the aborted operation (the reference
+                // drains with bWait=TRUE — darkmagic.c:1743).
+                let _ = unsafe { GetOverlappedResult(handle, &overlapped, &mut cancelled, 1) };
+                // SAFETY: `event` is owned here and unused afterwards.
+                unsafe { CloseHandle(event) };
+                Ok(SliceOutcome::Expired)
+            } else {
+                // WAIT_FAILED or an unexpected wait result: honest
+                // failure; cancel so no operation outlives the stack
+                // `overlapped`.
+                // SAFETY: same invariants as the timeout arm.
+                unsafe { CancelIoEx(handle, &overlapped as *const OVERLAPPED) };
+                let mut cancelled: u32 = 0;
+                let _ = unsafe { GetOverlappedResult(handle, &overlapped, &mut cancelled, 1) };
+                // SAFETY: `event` is owned here and unused afterwards.
+                unsafe { CloseHandle(event) };
+                Err(WinDivertError::RecvFailed { code: last_error() })
+            }
+        } else {
+            // Synchronous completion.
+            // SAFETY: `event` is owned here and unused afterwards.
+            unsafe { CloseHandle(event) };
+            Ok(SliceOutcome::Packet {
+                len: recv_len as usize,
+                address,
+            })
+        }
     }
 
     /// Inject one packet with the given address (`WinDivertSend`, pinned
