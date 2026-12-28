@@ -2519,3 +2519,80 @@ fn maybe_gc_disabled() {
             .all(|(_, _, m)| !m.contains("GARBAGE COLLECT"))
     );
 }
+
+// ---------------------------------------------------------------------------
+// Rng: D5 регрессии (xoshiro256** state-update ОБЯЗАН включать
+// `s[0] ^= s[3]`; без него отображение вырождено — орбиты схлопываются
+// в цикл длины 128 при ЛЮБЫХ сидах, клавиатура конечна. Локализация:
+// журнал 10g-19; якоря — канонические векторы Blackman/Vigna
+// (семейство xoshiro256+/**, сверено с тест-векторами криейта rand).
+// ---------------------------------------------------------------------------
+
+/// Канонический переход состояния от референсного сида [1,2,3,4]:
+/// t = 2<<17; s2 ^= 1; s3 ^= 2; s1 ^= s2; s0 ^= s3; s2 ^= t;
+/// s3 = rotl(s3, 45) → [0x7, 0x0, 0x40002, 0xC00000000000].
+/// Первый ** draw: rotl(s1*5, 7)*9 при s1 == 2 → 11520.
+#[test]
+fn rng_state_update_parity_canonical_anchor() {
+    let mut rng = Rng::from_state([1, 2, 3, 4]);
+    assert_eq!(rng.next_u64(), 11520);
+    assert_eq!(rng.state_peek(), [0x7, 0x0, 0x40002, 0xC00000000000]);
+}
+
+/// Орбиты НЕ вырождены: до D5-фикса КАЖДАЯ орбита схлопывалась в цикл
+/// длины 128 при любых сидах (замер 10g-19: 8/8 случайных сидов).
+/// Требование: ни одного возврата состояния за 4096 шагов от четырёх
+/// независимых стартов (литералы — splitmix64 от фикс. сидов).
+#[test]
+fn rng_orbit_not_degenerate() {
+    let starts: [[u64; 4]; 4] = [
+        [
+            0xC1EAF5AD129AD6D6,
+            0xB7E96D10CEBDF4C7,
+            0xFBE2984530C6DF57,
+            0xB660E8BC4FD4880A,
+        ],
+        [
+            0x92BC5C61D2A2443A,
+            0xB0B9C4EDFE3DA37A,
+            0xB33099AF3283FCFC,
+            0x0A95F892B4D1F488,
+        ],
+        [
+            0x3E97901F6AB22EFB,
+            0x2CCFB2C7437597D2,
+            0x309302266AF96DC7,
+            0x173F8CB0B159B668,
+        ],
+        [
+            0xD2B27EEBB11F95AD,
+            0x295690BCE3A338B8,
+            0xC2FB94B8B83FD2D5,
+            0x0AED5335448D27748,
+        ],
+    ];
+    for (i, start) in starts.iter().enumerate() {
+        let mut rng = Rng::from_state(*start);
+        let mut seen = std::collections::HashSet::new();
+        assert!(seen.insert(rng.state_peek()), "start #{i} revisit");
+        for step in 0..4096 {
+            rng.next_u64();
+            assert!(
+                seen.insert(rng.state_peek()),
+                "start #{i}: orbit revisit at step {step} (дегенеративный маппинг — регрессия D5)"
+            );
+        }
+    }
+}
+
+/// Живой симптом 10g-18/19: клавиатура была конечной (орбита стейта
+/// 128 → out11 чередовал 2 значения). 2000 draw свежего Rng обязаны
+/// быть попарно различны.
+#[test]
+fn rng_keystream_unique_over_long_draws() {
+    let mut rng = Rng::new();
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..2000 {
+        assert!(seen.insert(rng.next_u64()), "keystream repeat at draw {i}");
+    }
+}

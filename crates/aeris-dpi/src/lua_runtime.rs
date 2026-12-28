@@ -331,13 +331,26 @@ impl Rng {
         self.s
     }
 
+    /// Test-only (D5 регрессии): детерминированный старт — вектора и
+    /// проверки орбит требуют ИЗВЕСТНОГО начального состояния, тогда
+    /// как [`Rng::new`] сеется от времени/pid/стека.
+    #[cfg(test)]
+    pub(crate) fn from_state(s: [u64; 4]) -> Self {
+        Self { s }
+    }
+
     pub(crate) fn next_u64(&mut self) -> u64 {
-        // xoshiro256**
+        // xoshiro256** (D5 fix: канонический шаг семейства xoshiro256+/**
+        // включает `s[0] ^= s[3]` между `s[1] ^= s[2]` и `s[2] ^= t`;
+        // без него отображение вырождено — орбиты схлопываются в цикл
+        // длины 128 при любых сидах, клавиатура конечна. Сверено с
+        // тест-векторами Blackman/Vigna (крийт rand, xoshiro256++).
         let result = (self.s[1].wrapping_mul(5).rotate_left(7)).wrapping_mul(9);
         let t = self.s[1] << 17;
         self.s[2] ^= self.s[0];
         self.s[3] ^= self.s[1];
         self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
         self.s[2] ^= t;
         self.s[3] = self.s[3].rotate_left(45);
         result
