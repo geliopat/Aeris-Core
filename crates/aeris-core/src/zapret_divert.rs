@@ -241,6 +241,15 @@ pub struct DivertAdapterStats {
     /// nfqws.c:976-980 — «ignoring too large packet»; the counted
     /// anomaly class).
     pub oversized_skipped: u64,
+    /// Fresh-address injections that succeeded (the rawsend product —
+    /// parity darkmagic.c:2066-2085 / rawsend :1762-1794). The
+    /// drop-based desync strategies (multisplit/multidisorder/fake)
+    /// DROP the original and carry the tampered bytes in THESE fresh
+    /// packets — the engine's `packets_modified` stays 0 for them, so
+    /// this counter is the honest signal that a desync actually fired
+    /// (the live-gates verdict surface). The verdict-path re-injection
+    /// (the capture address) rides `reinject`, NOT this counter.
+    pub fragments_sent: u64,
 }
 
 /// The WinDivert transport adapter (D-g8): the concrete
@@ -426,7 +435,13 @@ impl<P: DivertPort> PacketTransport for DivertAdapter<P> {
         addr.set_udp_checksum_valid(true);
         addr.set_ipv6(matches!(dst, IpAddrView::V6(_)));
         match self.port.send(data, &addr) {
-            Ok(_) => Ok(()),
+            // The honest rawsend signal (the drop-based desync
+            // strategies carry the tampered bytes here — the engine's
+            // `packets_modified` stays 0 for them).
+            Ok(_) => {
+                self.stats.fragments_sent += 1;
+                Ok(())
+            }
             Err(err) => Err(io::Error::other(err)),
         }
     }
@@ -767,6 +782,27 @@ mod tests {
         a.port.send_result = Err(WinDivertError::SendFailed { code: 6 });
         let dst = IpAddrView::V4([198, 51, 100, 2]);
         assert!(a.send(dst, b"packet").is_err());
+        // A failed fresh-address injection is NOT counted (the
+        // counter is the honest SUCCESS signal).
+        assert_eq!(a.stats().fragments_sent, 0);
+    }
+
+    #[test]
+    fn fresh_address_injections_count_as_fragments() {
+        // The drop-based desync strategies (multisplit/multidisorder/
+        // fake) carry the tampered bytes in the fresh-address rawsend
+        // packets while the engine's `packets_modified` stays 0 — this
+        // counter is the honest signal that a desync fired.
+        let mut a = adapter();
+        let dst = IpAddrView::V4([198, 51, 100, 2]);
+        a.send(dst, b"part1").expect("send 1");
+        a.send(dst, b"part2").expect("send 2");
+        assert_eq!(a.stats().fragments_sent, 2);
+        // The verdict-path re-injection (the capture address) does NOT
+        // ride the fragment counter.
+        a.last_addr = Some(Address::zeroed());
+        a.reinject(b"verdict").expect("reinject");
+        assert_eq!(a.stats().fragments_sent, 2, "reinject stays out");
     }
 
     #[test]
@@ -824,6 +860,7 @@ mod tests {
                 impostor_passed: 0,
                 impostor_anomalies: 0,
                 oversized_skipped: 0,
+                fragments_sent: 0,
             }
         );
     }
