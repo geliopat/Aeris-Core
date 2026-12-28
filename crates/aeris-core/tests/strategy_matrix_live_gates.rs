@@ -8,21 +8,31 @@
 //!
 //! ## Корпус
 //!
-//! 50 BAT-стратегий (фикстура
+//! 64 стратегии (фикстура
 //! `aeris-dpi/tests/fixtures/strategy-corpus.json` — провенанс в
 //! `_provenance` фикстуры: Flowseal `25e5ea9` 24 BAT + z2gui
-//! `351bff4` kinlay0 26 BAT; D-47/DEPENDENCY-POLICY rule 7 —
-//! инфраструктура совместимости, НЕ продуктовый граф). 14 Lua-
-//! стратегий z2gui — вне живой матрицы: их вызывная поверхность
-//! (аргумент-шаблоны оркестраторов) живёт в супервайзере z2gui;
-//! грамматика/загрузка доказана Уровнем 1 (`lua_strategies_z2gui`).
+//! `351bff4` kinlay0 26 BAT + z2gui `351bff4` Lua 14 (транскрипция
+//! `Supervisor::build_lua_preset_args` FULL-режим,
+//! supervisor.rs:3135-3575 + обвязка --lua-init :2950-2995;
+//! D-47/DEPENDENCY-POLICY rule 7 — инфраструктура совместимости,
+//! НЕ продуктовый граф). Lua-строки: 13 обнаруживаемых скриптов
+//! `discover_strategies` (INTERNAL_LUA_SCRIPTS исключены:
+//! auto/lib/obfs/pcap/tests) + синтез `prism-ws` (кандидат авто-тюна,
+//! AutoTuneModal.tsx:59); `zapret2-ru-ultimate` исключён (тот же
+//! скрипт antidpi, иная ветка resolve_args).
 //!
 //! ## Метод (на каждый прогон)
 //!
 //! 1. рерайт токенов стратегии: `lists\X` → каталог списков окружения,
 //!    `--lua-init=@lua\X` → каталог Lua-фикстур, `*-user.txt`-токены
 //!    ДРОПАЮТСЯ (прецедент основного харнесса — в закреплённом репо
-//!    их нет), `--writable` добавляется;
+//!    их нет), `--writable` добавляется; `--blob=`-CLI-спеки ДРОПАЮТСЯ
+//!    (загрузка blob-контента — отложенная поверхность EngineArgs,
+//!    `BlobContentDeferred` 10g-6: сборка fail-closed), вместо них
+//!    подключается `blobs.lua` (глобалы из writable; тот же разворот у
+//!    основного харнесса), а ссылки десинхры маппятся на глобалы
+//!    `blobs.lua` (discord_udp→ACTIVE_DISCORD, game_udp→ACTIVE_GAME —
+//!    ТЕ ЖЕ байты, другие имена);
 //! 2. HARNESS-КОНФИГУРАЦИЯ (отклонение задокументировано): к потоку
 //!    добавляются `--wf-udp-in=53` + `--ipcache-hostname=1` +
 //!    профиль `DnsFeed` (хостнейм-фид — без него hostlist-стратегии
@@ -238,11 +248,37 @@ fn rewrite_tokens(tokens: &[String], lists: &Path, lua: &Path, writable: &Path) 
         "--wf-udp-in=53".to_owned(),
         "--ipcache-hostname=1".to_owned(),
         format!("--writable={}", writable.display()),
+        // blobs.lua (the main-harness precedent): the blob globals the
+        // Lua strategies reference; io.open confinement = the writable
+        // dir (prepare_writable carries the real bytes). Harmless for
+        // the BAT rows (their streams reference no such globals).
+        format!("--lua-init=@{}", lua.join("blobs.lua").display()),
     ];
     for token in tokens {
         // the user-list tokens: dropped (the pinned repo lacks them —
         // the main-harness precedent).
         if token.contains("-user.txt") {
+            continue;
+        }
+        // the `--blob=` CLI specs: DROPPED — blob CONTENT loading is
+        // the deferred EngineArgs surface (BlobContentDeferred, 10g-6:
+        // the build fails closed instead of degrading silently). The
+        // blobs.lua global-var mechanism replaces them (the same
+        // deviation the main harness takes), so the desync references
+        // below are renamed onto the blobs.lua globals.
+        if token.starts_with("--blob=") {
+            continue;
+        }
+        if token.starts_with("--lua-desync=") {
+            // discord_udp → ACTIVE_DISCORD (ACTIVE_DISCORD_UDP.bin),
+            // game_udp → ACTIVE_GAME (ACTIVE_GAME_UDP.bin) — the blobs.lua
+            // names for the SAME bytes; quic_google and fake_default_*
+            // need no mapping (the global / the built-in const exists).
+            out.push(
+                token
+                    .replace("blob=discord_udp", "blob=ACTIVE_DISCORD")
+                    .replace("blob=game_udp", "blob=ACTIVE_GAME"),
+            );
             continue;
         }
         if let Some(rest) = token.strip_prefix("--lua-init=@lua\\") {
@@ -499,8 +535,8 @@ fn strategy_matrix_rewrite_dry_grammar() {
     let corpus = load_corpus(&corpus_path());
     assert_eq!(
         corpus.len(),
-        50,
-        "the pinned corpus carries 50 BAT strategies"
+        64,
+        "the pinned corpus carries 50 BAT + 14 Lua strategies"
     );
 
     // Плейсхолдер-пути (рерайт просто подставляет префиксы — значения
@@ -524,7 +560,7 @@ fn strategy_matrix_rewrite_dry_grammar() {
         failures.join("\n")
     );
     eprintln!(
-        "dry grammar gate: {}/50 rewritten streams parse",
+        "dry grammar gate: {}/64 rewritten streams parse",
         corpus.len()
     );
 }
