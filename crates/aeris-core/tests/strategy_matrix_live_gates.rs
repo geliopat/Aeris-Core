@@ -42,7 +42,10 @@
 //!    (порядок матчинга не меняется);
 //! 3. старт рантайма (свой WinDivert-захват — у каждой стратегии
 //!    свои wf-параметры) → пауза 1 с (дисциплина z2gui: фильтр и
-//!    conntrack должны устояться, иначе ложный результат) → пробы
+//!    conntrack должны устояться, иначе ложный результат) → ТЁПЛЫЕ
+//!    пробы (10g-15в: до 3 попыток на цель, интервал 1.5 с — первая
+//!    сеет DNS-фид/ipcache, техники «первое соединение» чинят
+//!    повторное; досрочный выход при неблокирующем статусе)
 //!    (YouTube + Discord Gateway + Discord Voice — тот же набор,
 //!    что у финалов z2gui) → счётчики атрибуции движка → стоп;
 //! 4. изоляция: ошибка старта/построения — строка матрицы с причиной,
@@ -314,14 +317,39 @@ fn rewrite_tokens(tokens: &[String], lists: &Path, lua: &Path, writable: &Path) 
 // the probes (the z2gui finals set: YouTube + Discord gateway/CDN-вход)
 // ---------------------------------------------------------------------------
 
-fn probe_one(bridge: &DirectProbeTransport, target: ProbeTarget) -> ProbeOutcome {
+fn probe_one(bridge: &DirectProbeTransport, target: &ProbeTarget) -> ProbeOutcome {
     let request = ProbeRequest {
-        target,
+        target: target.clone(),
         kind: ProbeKind::Https,
         deep_body: false,
         timeout: Duration::from_millis(defaults::TIMEOUT_MS),
     };
     bridge.probe(&request)
+}
+
+/// ТЁПЛЫЕ пробы (10g-15в, по запросу владельца «что мешает сделать
+/// автотест тёплым»): до 3 попыток на цель с интервалом 1.5 с.
+/// WHY: (1) первая попытка сеет DNS-фид — хостнейм попадает в ipcache
+/// только после того, как DnsFeed перехватит ответ резолвинга, а TLS
+/// одиночной пробы уходит СРАЗУ после резолва (холодный матч не
+/// срабатывает); вторая попытка матчится уже с хостнеймом в кэше;
+/// (2) техники «первое соединение» (wssize_first_retry) НАМЕРЕННО
+/// рвут первое соединение и чинят повторное — одиночная проба без
+/// ретрая обречена на BLOCKED; (3) тёплые условия воспроизводят ручную
+/// верификацию 10g-12а (браузер владельца открылся через 1-2 мин
+/// после прогрева ipcache — и YouTube/Discord/войс ЗАРАБОТАЛИ на
+/// заблокированном ISP). Досрочный выход при неблокирующем статусе.
+fn probe_warm(bridge: &DirectProbeTransport, target: ProbeTarget) -> ProbeOutcome {
+    const ATTEMPTS: u32 = 3;
+    let mut last = probe_one(bridge, &target);
+    for _ in 1..ATTEMPTS {
+        if classify(&last, defaults::RTT_DEGRADED_MS) != aeris_dpi::probe::ProbeStatus::Blocked {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        last = probe_one(bridge, &target);
+    }
+    last
 }
 
 /// The short matrix status (the honest verdict surface — the
@@ -460,9 +488,9 @@ fn strategy_matrix_live() {
         // conntrack must settle before measuring).
         std::thread::sleep(Duration::from_secs(1));
 
-        let yt = probe_one(&bridge, ProbeTarget::YouTube);
-        let dg = probe_one(&bridge, ProbeTarget::DiscordGateway);
-        let dv = probe_one(&bridge, ProbeTarget::DiscordVoice);
+        let yt = probe_warm(&bridge, ProbeTarget::YouTube);
+        let dg = probe_warm(&bridge, ProbeTarget::DiscordGateway);
+        let dv = probe_warm(&bridge, ProbeTarget::DiscordVoice);
 
         let stats = started.stats();
         let fires: u64 = stats.profiles.iter().map(|p| p.desync_fires).sum();
