@@ -34,7 +34,7 @@ Read at the recorded revisions, not inferred from GitHub license metadata:
 
 Preliminary project-license candidate: GPL-3.0 for Aeris and Aeris-Core if compatible with all adapted source and chosen driver distribution terms. The client and core are separate works with a documented IPC boundary; no license assignment is made in this change. Resource repository requires per-artifact licenses (lists and geodata may differ). This is not a completed legal audit; review the exact source files and actual distributable binaries before publishing. No upstream code or drivers have been copied.
 
-При достижении этапов 6 и 10 проверить лицензии конкретных ревизий официальных AmneziaWG и трёх эталонов DPI из [UPSTREAM.md](UPSTREAM.md). Для заимствований и распространяемых стратегий, Lua, списков и драйверных компонентов отдельно зафиксировать точное происхождение, разрешение на использование и распространение, обязательные уведомления и подтверждённую совместимость. Приведённые выше лицензии относятся к указанным ревизиям.
+При достижении этапов 6 и 10 проверить лицензии конкретных ревизий официальных AmneziaWG и трёх эталонов DPI из [UPSTREAM.md](UPSTREAM.md) (этап 10 — ВЫПОЛНЕНО 28.12, см. раздел «Ревизии этапа 10» ниже). Для заимствований и распространяемых стратегий, Lua, списков и драйверных компонентов отдельно зафиксировать точное происхождение, разрешение на использование и распространение, обязательные уведомления и подтверждённую совместимость. Приведённые выше лицензии относятся к указанным ревизиям.
 
 ## Регистрация кандидатов D-26
 
@@ -143,3 +143,34 @@ Source / ревизия: [basil00/WinDivert](https://github.com/basil00/WinDiver
 - Obligations при распространении (corresponding source, уведомления)
   — предмет ревью перед релизом (стадия 12). Повторная пере-пинизация
   артефактов — отдельное решение с повторной скачкой/сверкой хэшей.
+
+## Ревизии этапа 10 (DPI), сверка 2026-12-28
+
+Фоллоу-ап строки выше («при достижении этапов 6 и 10 проверить
+лицензии конкретных ревизий») — для этапа 10 ВЫПОЛНЕН. Три эталона
+DPI по закреплённым пинам [UPSTREAM](UPSTREAM.md) /
+`sources.json`; лицензионные тексты ПРОЧИТАНЫ на точных ревизиях
+(28.12, GitHub API), не вывод из метаданных GitHub:
+
+| Эталон | Ревизия | Текст лицензии на ревизии | Finding |
+|---|---|---|---|
+| [bol-van/zapret2](https://github.com/bol-van/zapret2) | `b2be05b5b98474181af719c6b1bffb2fabe987ae` | `docs/LICENSE.txt` — **MIT** (Copyright 2016-2026 bol-van) | метаданные GitHub «unverified» сняты прочтением текста на ревизии |
+| [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) | `25e5ea9d7ac0938bbfbce8e13537cb15f14d227e` | `LICENSE.txt` — **MIT** (Copyright 2016-2026 bol-van + 2024-2026 Flowseal); текст явно различает лицензии бинарников bol-van и WinDivert (базовое ревью выше) | бандловые исполняемые файлы НЕ импортируются (запрет базового ревью соблюдён) |
+| [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui) | `78bc61e720d391601c4fa01f44a4c62ed3126e63` | `LICENSE` — **MIT** (Copyright 2026 zapret2-gui Contributors) | совпадает с метаданными GitHub |
+
+Использование в этапе 10 — **чистая комната** (D-26/D-40): код
+апстрима в репозиторий НЕ копировался; семантика эталонов
+(`params.c`/`desync.c`/`conntrack.c`/`applist.c`/`nfqws.c` zapret2,
+тиры стратегий Flowseal, `probes.rs`/watchdog-семантика
+zapret2-gui) воспроизведена собственными реализациями по
+наблюдению поведения (журнал этапа 10 — FACT-разведки по каждой
+подъединице). Lua-фикстуры совместимости (артефакты НЕ продукта,
+хэши закреплены) — раздел «Lua-фикстуры совместимости» выше;
+FFI-граница WinDivert — раздел «WinDivert API-поверхность» выше
+(LGPL v3, R10-D2).
+
+Обязательства при распространении (сохранение уведомлений MIT,
+условия WinDivert/LGPL v3 при доставке драйверов) — предмет
+ревью перед релизом (стадия 12); бинарники драйверов этим
+репозиторием не распространяются (R10-D3). Update-пинизация
+ревизий — отдельное решение с повторной сверкой.

@@ -118,9 +118,26 @@ D-34-мониторинг (оценка по D-26 при появлении в �
 
 | Фича | Эталон | Aeris | Этап |
 |---|---|---|---|
-| DPI-механизм (Zapret2-семантика как полноценный outbound) | Zapret2/Flowseal | ❌ (D-31 закреплён; `dpi: unavailable` честно) | этап 10 |
-| WinDivert | ✅ | ❌ | этап 10 |
+| DPI-механизм (Zapret2-семантика как полноценный outbound) | Zapret2/Flowseal | 🟡 влит (этап 10 закрыт 28.12): нативный Rust по семантике Zapret2 (D-31, чистая комната) — крейт `aeris-dpi` (модель параметров/профилей winws2-грамматики, десинх-движок fake/multisplit/..., conntrack + реассембл, Lua-рантайм mlua + фикстуры совместимости zapret-lib/zapret-antidpi/zapret-auto, списки DPI-03, автоподбор + диагностика DPI-04, live applist PID→имя), мост `aeris-core::zapret_outbound` (маршрут ZAPRET, `RouteOutcome::Zapret`, `ZapretRuntime`, сингл-гард сервиса, watchdog-циклы), FFI-граница `aeris-windivert`; схема `zapret:` — CONFIGURATION §7 (D-55); ELEVATED-прогон 28.12 — см. STATUS; рантайм-сервис/CLI/инсталлятор — стадия 11/12 (D-31; `aeris-ipc` пока честно `dpi: unavailable`) | этап 10 |
+| WinDivert | ✅ | ✅ FFI-граница `aeris-windivert` (чистая комната по публичной API-поверхности 30 экспортов — 9 core + 21 helper; LGPL v3 по решению владельца R10-D2; restricted search + TOFU SHA-256, прецедент WINTUN-SEC-1); официальные подписанные бинарники репозиторием НЕ распространяются — доставка стадия 12 (R10-D3); живые гейты — env-гейт `AERIS_WINDIVERT_DLL` (без драйвера — явная типизированная ошибка, никогда не тихий fallback) | этап 10 |
 | Kill Switch / независимые циклы VPN/DNS/DPI | — | 🟡 влит (C.5b+C.5c+C.5d, 25.12): грамматика режимов {off, proxy-only, strict, persistent} + WFP-план как чистые данные (`aeris-tun::killswitch`), YAML-контракт `kill-switch.mode` зафиксирован до кода (CONFIGURATION §6, ARCHITECTURE §5); рантайм-применение через `fwpuclnt` — крейт `aeris-wfp` (FFI-граница) + мост `aeris-tun::wfp_bridge` (C.5c), живой гейт `AERIS_WFP_LIVE` (админ, F4 §9.3); интеграционный гейт плана через мост+движок — `aeris-tun/tests/wfp_plan_gates.rs` (C.5d); интеграция в оркестратор — закрыта (C.7d4c: композиция сессии `compose_session` + живые ELEVATED-гейты 26.12 — полный lifecycle на реальном адаптере) | независимые циклы VPN/DNS/DPI — этап 11; грамматика утечек Xray-стиля (DNS-05) — отложенная возможность (D-e2, 27.12: TUN-02 закрыт без грамматики — режимы + strict-DNS + ELEVATED-гейты; расширение = отдельный срез по парити-программе/эскалации владельца) |
+
+**Заметка маппинга режимов автоподбора (10f D3 / D-g26, 28.12):**
+словарь REQUIREMENTS DPI-04 АВТОРИТЕТЕН; семантика выведена из
+уровней blockcheck2 + gui-watchdog; пресеты — `AutoSelectMode::
+apply_to` (`aeris-dpi::autoselect`): **quick** ↔ blockcheck2
+`quick` (минимальный набор — 4 HTTPS-пробы D-16, одна попытка,
+стоп на первой неудаче); **standard** (дефолт) ↔ blockcheck2
+`standard` (полный набор проб, 3 попытки, тестирование НЕ
+прекращается при неудаче); **extended** ↔ расширенный (глубокая
+deep-body-проба gui-паритет + полный пул кандидатов Flowseal
+auto-BAT); **custom** ↔ настраиваемые цели/тесты (DPI-04
+«configurable tests»). **veryquick/force** из blockcheck2 НЕ
+заявляются (никогда не входили в DPI-04 — честная граница, не
+«забыли»). Число попыток (3) — решение Aeris (эталон blockcheck2
+оставляет счётчик попыток диалогу пользователя; задокументировано
+в крейте). Manual-apply по умолчанию (D4): автоподбор выдаёт
+`Proposal`, применение — явная операция API.
 
 ## 8. Сводка разрывов по приоритету
 

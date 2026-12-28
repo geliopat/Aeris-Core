@@ -1,0 +1,412 @@
+#![cfg(windows)]
+//! Live proof harness: YouTube через DPI (этап 10 — владелец, 28.12:
+//! «через запрет должен открываться ютуб», «но не все стратегии
+//! работают»).
+//!
+//! The harness composes the REAL runtime over the official WinDivert
+//! boundary with the Flowseal `general.bat` YouTube-path strategy
+//! (pre-expanded tokens, the 10a grammar) and reports the probe
+//! verdict BEFORE/AFTER the capture runs. The owner verifies the
+//! browser during the hold window.
+//!
+//! Strategy surface (deviations documented in the journal):
+//! - the Flowseal YouTube path: wf-capture params + youtube_ws
+//!   options + the lua-init trio + templates i/h + `GooglevideoWS`
+//!   (ws-disorder) + `Youtube` (TLS multisplit);
+//! - the `*-user.txt` exclude tokens are DROPPED (absent in the
+//!   pinned repo — user-created files);
+//! - the QUIC/Discord/games profiles are DROPPED (their `fake`
+//!   desync needs blob content the fixtures do not carry — the
+//!   synthetic fixture discipline of UPSTREAM-LICENSES);
+//! - `--writable=<dir>` is ADDED (a Flowseal BAT never passes it —
+//!   the reference relies on the distribution layout): our sandbox
+//!   confines every script `io.open` to an explicit writable dir
+//!   (lib.rs divergence note 16), and `blobs.lua` io.opens one .bin
+//!   per blob name; the harness creates the dir with the synthetic
+//!   content of all 27 names (the fixture-test precedent — the
+//!   distribution .bin bytes are stage-12 resources, NOT upstream
+//!   artifacts). The YouTube-path profiles consume NO blob.
+//!
+//! Env gates (the 10d skip discipline — every gate skips itself with
+//! eprintln, NEVER a panic/hang):
+//! - `AERIS_ZAPRET_UNBLOCK_LIVE` — the master gate;
+//! - `AERIS_WINDIVERT_DLL` — the official WinDivert.dll path (the
+//!   driver installs on demand at WinDivertOpen with admin rights —
+//!   the official 2.2.2 documentation);
+//! - `AERIS_ZAPRET_UNBLOCK_LISTS` — the directory carrying the
+//!   Flowseal `lists\` (pinned revision 25e5ea9; hashes recorded in
+//!   the journal);
+//! - optional `AERIS_ZAPRET_UNBLOCK_HOLD_SECS` (default 120) — the
+//!   browser-verification window;
+//! - optional `AERIS_ZAPRET_PROBE_DNS` (the probe-gates default
+//!   `8.8.8.8:53`).
+//!
+//! Run (ELEVATED — admin; the owner browses during the hold):
+//!   $env:AERIS_ZAPRET_UNBLOCK_LIVE = "1"
+//!   $env:AERIS_WINDIVERT_DLL = "C:\path\to\WinDivert.dll"
+//!   $env:AERIS_ZAPRET_UNBLOCK_LISTS = "C:\path\to\flowseal-dir"
+//!   cargo test -p aeris-core --test zapret_unblock_live_gates -- --nocapture
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use aeris_core::zapret_outbound::{ZapretSettings, ZapretStrategy};
+use aeris_core::zapret_probe::DirectProbeTransport;
+use aeris_core::zapret_runtime::{ZapretRuntime, ZapretRuntimeError, ZapretStart};
+use aeris_dpi::lua_runtime::{DlogLevel, RecordingDlogSink};
+use aeris_dpi::probe::{
+    ProbeKind, ProbeOutcome, ProbeRequest, ProbeTarget, ProbeTransport, classify, defaults,
+};
+use aeris_windivert::{WinDivertError, WinDivertLibrary};
+
+/// The env-gated library loader (the live-gates house pattern).
+fn library() -> Option<WinDivertLibrary> {
+    let path = std::env::var_os("AERIS_WINDIVERT_DLL")?;
+    let path = PathBuf::from(path);
+    if !path.exists() {
+        eprintln!(
+            "skip: AERIS_WINDIVERT_DLL points at a missing file: {}",
+            path.display()
+        );
+        return None;
+    }
+    match WinDivertLibrary::load_from(&path) {
+        Ok(library) => Some(library),
+        Err(err) => {
+            eprintln!("skip: WinDivert.dll load failed: {err}");
+            None
+        }
+    }
+}
+
+/// The lists directory (the Flowseal pinned-revision `lists\`).
+fn lists_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("AERIS_ZAPRET_UNBLOCK_LISTS")?;
+    let dir = PathBuf::from(dir);
+    if !dir.join("lists").join("list-google.txt").exists() {
+        eprintln!(
+            "skip: AERIS_ZAPRET_UNBLOCK_LISTS lacks lists\\list-google.txt: {}",
+            dir.display()
+        );
+        return None;
+    }
+    Some(dir)
+}
+
+/// The registered Lua fixtures (the UPSTREAM-LICENSES hashes; the
+/// compatibility artifacts of slice 10c — NOT product resources).
+fn lua_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("aeris-dpi")
+        .join("tests")
+        .join("fixtures")
+        .join("zapret-lua")
+}
+
+/// The blob names — byte-exact from the registered fixture's `blobs`
+/// table (the lua_fixtures `blobs_lua_distribution_loader` precedent);
+/// the CONTENT is synthetic (the distribution .bin bytes are
+/// per-distribution resources — stage-12 seed).
+const BLOB_NAMES: [&str; 27] = [
+    "ACTIVE_DISCORD_UDP.bin",
+    "ACTIVE_GAME_UDP.bin",
+    "quic_initial_4pda_to.bin",
+    "quic_initial_5ka_ru.bin",
+    "quic_initial_lemana_pro.bin",
+    "quic_initial_rutube_ru.bin",
+    "quic_initial_steam_chat_com.bin",
+    "quic_initial_steamcommunity_com.bin",
+    "quic_initial_steamstatic_com.bin",
+    "quic_initial_tencent_com.bin",
+    "quic_initial_www_google_com.bin",
+    "quic_initial_www_google_com_2.bin",
+    "quic_initial_www_google_com_3.bin",
+    "stun.bin",
+    "stun2.bin",
+    "tls_clienthello_4pda_to.bin",
+    "tls_clienthello_5ka_ru.bin",
+    "tls_clienthello_awswaf_com.bin",
+    "tls_clienthello_max_ru.bin",
+    "tls_clienthello_sochi_park.bin",
+    "tls_clienthello_steam_chat_com.bin",
+    "tls_clienthello_steamstatic_com.bin",
+    "tls_clienthello_teamspeak_com.bin",
+    "tls_clienthello_www_google_com.bin",
+    "tls_clienthello_www_google_com_2.bin",
+    "tls_clienthello_www_google_com_3.bin",
+    "tls_clienthello_www_sferum_ru.bin",
+];
+
+/// The writable dir for the script io.open confinement (the sandbox
+/// boundary — divergence note 16); the synthetic blob content rides
+/// it (the fixture-test precedent).
+fn writable_dir(lists: &Path) -> PathBuf {
+    lists.join("writable")
+}
+
+/// The Flowseal YouTube-path token stream (the fixtures'
+/// pre-expansion discipline; the deviations — the header doc).
+fn youtube_tokens(lists: &Path, lua: &Path, writable: &Path) -> Vec<String> {
+    let lists = |name: &str| lists.join("lists").join(name).display().to_string();
+    let lua = |name: &str| lua.join(name).display().to_string();
+    let mut raw: Vec<String> = Vec::new();
+    // wf capture parameters (general.bat line 18; game_filter off —
+    // the dummy port 12).
+    raw.push("--wf-tcp-out=80,443,2053,2083,2087,2096,8443,12".to_owned());
+    raw.push("--wf-udp-out=443,19294-19344,50000-50100,12".to_owned());
+    // the sandbox writable dir (the harness deviation — the header
+    // doc; blobs.lua needs it for its io.open confinement).
+    raw.push(format!("--writable={}", writable.display()));
+    // %YoutubeWSOptions% (ws-disorder default).
+    raw.push("--wf-tcp-empty=1".to_owned());
+    raw.push("--ipcache-hostname=1".to_owned());
+    raw.push(format!("--lua-init=@{}", lua("wssize-retry.lua")));
+    // lua-init trio (general.bat lines 20-22).
+    raw.push(format!("--lua-init=@{}", lua("blobs.lua")));
+    raw.push(format!("--lua-init=@{}", lua("zapret-lib.lua")));
+    raw.push(format!("--lua-init=@{}", lua("zapret-antidpi.lua")));
+    // template i (lines 24-26; the user-exclude token dropped).
+    raw.push("--template=i".to_owned());
+    raw.push(format!("--ipset-exclude={}", lists("ipset-exclude.txt")));
+    raw.push("--new".to_owned());
+    // template h (lines 28-31; the user-exclude token dropped).
+    raw.push("--template=h".to_owned());
+    raw.push(format!("--hostlist-exclude={}", lists("list-exclude.txt")));
+    raw.push("--import=i".to_owned());
+    raw.push("--new".to_owned());
+    // %YoutubeWSProfile% (ws-disorder default, actions expanded).
+    raw.extend([
+        "--name=GooglevideoWS".to_owned(),
+        "--filter-tcp=443".to_owned(),
+        "--hostlist-domains=googlevideo.com".to_owned(),
+        "--payload=all".to_owned(),
+        "--lua-desync=wssize_first_retry".to_owned(),
+        "--lua-desync=wssize_fixer:wsize=1:scale=1".to_owned(),
+        "--payload=tls_client_hello".to_owned(),
+        "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero".to_owned(),
+        "--new".to_owned(),
+    ]);
+    // Youtube (lines 56-61).
+    raw.extend([
+        "--name=Youtube".to_owned(),
+        "--filter-tcp=443".to_owned(),
+        format!("--hostlist={}", lists("list-google.txt")),
+        "--payload=tls_client_hello".to_owned(),
+        "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero".to_owned(),
+        "--new".to_owned(),
+    ]);
+    raw
+}
+
+/// One honest probe report (the probe-gates shape discipline).
+fn report_probe(bridge: &DirectProbeTransport, label: &str) -> ProbeOutcome {
+    let request = ProbeRequest {
+        target: ProbeTarget::YouTube,
+        kind: ProbeKind::Https,
+        deep_body: false,
+        timeout: Duration::from_millis(defaults::TIMEOUT_MS),
+    };
+    let outcome = bridge.probe(&request);
+    match &outcome {
+        ProbeOutcome::Success { metrics } => eprintln!(
+            "{label}: youtube status={:?} rtt={}ms dns={}ms http={}",
+            classify(&outcome, defaults::RTT_DEGRADED_MS),
+            metrics.latency_ms.unwrap_or(0),
+            metrics.dns_ms.unwrap_or(0),
+            metrics.http_status.unwrap_or(0),
+        ),
+        ProbeOutcome::Failure { phase, detail } => {
+            eprintln!("{label}: youtube failure {phase:?}: {detail}");
+        }
+        ProbeOutcome::Timeout { phase } => {
+            eprintln!("{label}: youtube timeout {phase:?}");
+        }
+    }
+    outcome
+}
+
+/// The verdict surface (the honest report — the gate asserts the
+/// shape discipline, the verdict rides the output + the journal).
+fn is_ok(outcome: &ProbeOutcome) -> bool {
+    matches!(outcome, ProbeOutcome::Success { .. })
+}
+
+/// The live unblock proof (the owner instruction 28.12). The test
+/// drives the REAL composition; the verdict is reported, never
+/// asserted (the network conditions vary — the probe-gates
+/// precedent).
+#[test]
+fn youtube_unblock_live_proof() {
+    if std::env::var("AERIS_ZAPRET_UNBLOCK_LIVE").is_err() {
+        eprintln!("skip: no AERIS_ZAPRET_UNBLOCK_LIVE");
+        return;
+    }
+    let Some(library) = library() else {
+        return;
+    };
+    let Some(lists) = lists_dir() else {
+        return;
+    };
+    let lua = lua_dir();
+    for script in [
+        "wssize-retry.lua",
+        "blobs.lua",
+        "zapret-lib.lua",
+        "zapret-antidpi.lua",
+    ] {
+        if !lua.join(script).exists() {
+            eprintln!(
+                "skip: the registered Lua fixture is missing: {}",
+                lua.join(script).display()
+            );
+            return;
+        }
+    }
+    // the writable dir + the synthetic blob content (the fixture
+    // precedent — the sandbox confinement, divergence note 16).
+    let writable = writable_dir(&lists);
+    std::fs::create_dir_all(&writable).expect("create the writable dir");
+    for name in BLOB_NAMES {
+        std::fs::write(writable.join(name), format!("synthetic {name}"))
+            .expect("write the synthetic blob");
+    }
+    let dns = std::env::var("AERIS_ZAPRET_PROBE_DNS").unwrap_or_else(|_| "8.8.8.8:53".to_owned());
+    let servers: Vec<SocketAddr> = dns
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    if servers.is_empty() {
+        eprintln!("skip: AERIS_ZAPRET_PROBE_DNS produced no valid servers");
+        return;
+    }
+    let Ok(bridge) = DirectProbeTransport::with_system_trust(servers) else {
+        eprintln!("skip: the trust store failed");
+        return;
+    };
+
+    // 1. the baseline (the capture is NOT running — the honest
+    //    blocked/timeout expectation on a filtered network).
+    let baseline = report_probe(&bridge, "baseline");
+
+    // 2. the real composition (the runtime gate pattern).
+    let settings = ZapretSettings {
+        strategies: vec![ZapretStrategy {
+            id: "flowseal-youtube".to_owned(),
+            source: Some("flowseal@25e5ea9".to_owned()),
+            args: youtube_tokens(&lists, &lua, &writable),
+        }],
+        ..Default::default()
+    };
+    // The sink stays owned here — the honest diagnostic dump at the
+    // verdict reads it (the dlog carries the typed boundary errors:
+    // the Win32 codes, D-35).
+    let dlog = std::sync::Arc::new(RecordingDlogSink::new());
+    let started = match ZapretRuntime::start(library, settings, dlog.clone()) {
+        Ok(ZapretStart::Running(runtime)) => runtime,
+        Ok(ZapretStart::FilterSaved { path }) => {
+            panic!("unexpected wf-save mode: {path}")
+        }
+        Err(
+            ZapretRuntimeError::Capture(WinDivertError::OpenFailed { code })
+            | ZapretRuntimeError::Capture(WinDivertError::DriverImageHash { code }),
+        ) => {
+            // The explicit-failure contract (no driver/admin).
+            eprintln!("open failed (Win32 {code}) — explicit failure verified");
+            return;
+        }
+        Err(other) => panic!("runtime start failed: {other}"),
+    };
+    eprintln!(
+        "DPI running — open YouTube in the browser within {} s",
+        std::env::var("AERIS_ZAPRET_UNBLOCK_HOLD_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120)
+    );
+
+    // 3. the hold window (the owner verifies; the stats tick).
+    let hold = std::env::var("AERIS_ZAPRET_UNBLOCK_HOLD_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120);
+    let start = Instant::now();
+    let mut tick = 0u32;
+    while start.elapsed().as_secs() < hold {
+        std::thread::sleep(Duration::from_secs(5));
+        tick += 1;
+        let stats = started.stats();
+        eprintln!(
+            "t={:>3}s received={} passed={} modified={} dropped={} send_err={} recv_err={} impostor={} anomalies={}",
+            start.elapsed().as_secs(),
+            stats.engine.packets_received,
+            stats.engine.packets_passed,
+            stats.engine.packets_modified,
+            stats.engine.packets_dropped,
+            stats.engine.send_errors,
+            stats.engine.recv_errors,
+            stats.adapter.impostor_passed,
+            stats.adapter.impostor_anomalies,
+        );
+        if tick == 1 {
+            // the early in-window probe verdict (the harness's own
+            // traffic rides the same capture).
+            report_probe(&bridge, "in-window");
+        }
+    }
+
+    // 4. the post-DPI verdict.
+    let after = report_probe(&bridge, "after-dpi");
+    let final_stats = started.stats();
+    eprintln!(
+        "verdict: baseline_ok={} after_ok={} (the owner browser check is the final confirmation)",
+        is_ok(&baseline),
+        is_ok(&after),
+    );
+    eprintln!(
+        "final stats: received={} passed={} modified={} dropped={} send_err={} recv_err={} csum_err={} gc={} impostor={} anomalies={}",
+        final_stats.engine.packets_received,
+        final_stats.engine.packets_passed,
+        final_stats.engine.packets_modified,
+        final_stats.engine.packets_dropped,
+        final_stats.engine.send_errors,
+        final_stats.engine.recv_errors,
+        final_stats.engine.csum_fix_errors,
+        final_stats.engine.gc_runs,
+        final_stats.adapter.impostor_passed,
+        final_stats.adapter.impostor_anomalies,
+    );
+
+    // The honest diagnostic surface (10g-8б): the dlog carries the
+    // typed boundary errors (the Win32 codes — D-35); the per-packet
+    // failure flood deduplicates; the ERROR level rides FIRST (the
+    // init noise must not crowd out the verdict-relevant lines).
+    let mut errors: Vec<(String, u64)> = Vec::new();
+    let mut debugs: Vec<(String, u64)> = Vec::new();
+    for (level, _front, msg) in dlog.lines() {
+        let msg = msg.trim().to_owned();
+        let bucket = if level == DlogLevel::Error {
+            &mut errors
+        } else {
+            &mut debugs
+        };
+        match bucket.iter_mut().find(|(m, _)| *m == msg) {
+            Some((_, count)) => *count += 1,
+            None => bucket.push((msg, 1)),
+        }
+    }
+    eprintln!(
+        "dlog ({} unique: {} error + {} debug):",
+        errors.len() + debugs.len(),
+        errors.len(),
+        debugs.len()
+    );
+    for (msg, count) in errors.iter().chain(debugs.iter()).take(20) {
+        eprintln!("  x{count}: {msg}");
+    }
+
+    // 5. the teardown (the RAII discipline — D-g21).
+    started.stop();
+    started.join();
+}
