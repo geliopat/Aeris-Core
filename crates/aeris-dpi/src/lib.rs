@@ -372,6 +372,7 @@
 #![forbid(unsafe_code)]
 
 pub mod applist;
+pub mod applist_live;
 pub mod args;
 pub mod auto;
 pub mod autoselect;

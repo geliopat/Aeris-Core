@@ -754,6 +754,13 @@ impl ZapretEngine {
         let mut args = set.engine;
         // 3. the operator surface wins (D-g2b).
         args.ctrack_timeouts = settings.ctrack_timeouts;
+        // 3a. 10g-6б: the no-intercept applist reset (parity
+        // nfqws.c:3439 — «no applists in no intercept mode»; the
+        // gate derivation itself is the declaration-driven superset
+        // — the divergence is documented in the journal, D-g36).
+        if !args.intercept {
+            args.applist_present = false;
+        }
         // 4. the blob gate (fail-closed — no silent degradation).
         if !args.blobs.is_empty() {
             return Err(ZapretError::BlobContentDeferred {
@@ -803,6 +810,13 @@ impl ZapretEngine {
             &desync_calls,
         )
         .map_err(ZapretError::Lua)?;
+        // 5a. 10g-6б: the live-applist resolver wiring (D-g36) — the
+        // gate rides args.applist_present (post-reset); the resolver
+        // presence IS the injection gate (parity conntrack.c:123-129
+        // «do not waste cpu if not», D-g35).
+        if args.applist_present {
+            lua.conntrack_binding().borrow_mut().enable_applist();
+        }
         // 6. the list resolution (D-g2c) + the applists.
         let mut registry = ListRegistry::new();
         let mut schema_include: Vec<RegisteredList> = Vec::new();
@@ -1670,6 +1684,54 @@ mod tests {
             Ok(_) => panic!("expected a Lua error, got Ok"),
             Err(other) => panic!("expected a Lua error, got {other:?}"),
         }
+    }
+
+    // ===== 10g-6б: the live-applist wiring (D-g36) =====
+
+    #[test]
+    fn engine_build_applist_declaration_enables_the_resolver() {
+        // parity nfqws.c:3405-3413/:3439 (the declaration gate, the
+        // superset derivation — D-g36 divergence (a)): an `--applist`
+        // declaration attaches the live resolver to the pool; the
+        // resolver presence IS the injection gate (D-g35).
+        let transport = mock_transport();
+        let settings = settings_with_args(&["--applist=games:game.exe", "--filter-tcp=443"]);
+        let engine = build(&settings, transport).expect("build");
+        assert!(engine.args().applist_present);
+        assert!(
+            engine.lua.conntrack_binding().borrow().pool.has_applist(),
+            "the declaration wires the resolver"
+        );
+    }
+
+    #[test]
+    fn engine_build_applist_no_intercept_resets_the_gate() {
+        // parity nfqws.c:3439 — «no applists in no intercept mode»:
+        // the gate resets BEFORE the wiring, so the resolver stays
+        // detached even with the declaration present.
+        let transport = mock_transport();
+        let settings = settings_with_args(&[
+            "--applist=games:game.exe",
+            "--intercept=0",
+            "--filter-tcp=443",
+        ]);
+        let engine = build(&settings, transport).expect("build");
+        assert!(!engine.args().applist_present, "the reset lands");
+        assert!(
+            !engine.lua.conntrack_binding().borrow().pool.has_applist(),
+            "the no-intercept mode keeps the gate closed"
+        );
+    }
+
+    #[test]
+    fn engine_build_without_applist_declaration_keeps_the_gate_closed() {
+        // parity «do not waste cpu if not» (conntrack.c:124): no
+        // declaration — no resolver, no injection lookups.
+        let transport = mock_transport();
+        let settings = settings_with_args(&["--filter-tcp=443"]);
+        let engine = build(&settings, transport).expect("build");
+        assert!(!engine.args().applist_present);
+        assert!(!engine.lua.conntrack_binding().borrow().pool.has_applist());
     }
 
     // ===== the engine loop =====

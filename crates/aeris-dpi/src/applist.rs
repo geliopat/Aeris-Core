@@ -101,7 +101,11 @@ impl Applist {
 /// down to the basename after the last `\` or `/`, then Unicode
 /// lowercase. `None` where the reference returns NULL (empty input
 /// or a basename that is empty — the input ends with a separator).
-fn normalize_process_name(input: &str) -> Option<String> {
+///
+/// `pub(crate)` (10g-6б): the live-applist module reuses the SAME
+/// grammar for the wide image paths (`process_name_from_wide` —
+/// applist.c:163-195 shares the basename/lowercase lines).
+pub(crate) fn normalize_process_name(input: &str) -> Option<String> {
     if input.is_empty() {
         return None; // parity: !*input
     }

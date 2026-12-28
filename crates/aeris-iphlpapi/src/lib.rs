@@ -50,18 +50,20 @@ mod platform;
 
 #[cfg(windows)]
 pub use platform::{
-    AdapterFullInfo, AdapterInfo, IphlpapiError, UnicastAddrInfo, adapters, adapters_full,
-    add_route, delete_route, delete_unicast_address, set_interface_dns, set_interface_nlmtu,
-    set_unicast_address,
+    AdapterFullInfo, AdapterInfo, IphlpapiError, TcpRowV4, TcpRowV6, UdpRowV4, UdpRowV6,
+    UnicastAddrInfo, adapters, adapters_full, add_route, delete_route, delete_unicast_address,
+    process_image_path, set_interface_dns, set_interface_nlmtu, set_unicast_address, tcp_table_v4,
+    tcp_table_v6, udp_table_v4, udp_table_v6,
 };
 
 /// Non-Windows targets: the fail-closed stub surface (Aeris ships
 /// Windows 10 22H2 / Windows 11 x64 only).
 #[cfg(not(windows))]
 pub use platform_stub::{
-    AdapterFullInfo, AdapterInfo, IphlpapiError, UnicastAddrInfo, adapters, adapters_full,
-    add_route, delete_route, delete_unicast_address, set_interface_dns, set_interface_nlmtu,
-    set_unicast_address,
+    AdapterFullInfo, AdapterInfo, IphlpapiError, TcpRowV4, TcpRowV6, UdpRowV4, UdpRowV6,
+    UnicastAddrInfo, adapters, adapters_full, add_route, delete_route, delete_unicast_address,
+    process_image_path, set_interface_dns, set_interface_nlmtu, set_unicast_address, tcp_table_v4,
+    tcp_table_v6, udp_table_v4, udp_table_v6,
 };
 
 #[cfg(not(windows))]
@@ -240,6 +242,102 @@ mod platform_stub {
 
     /// Set the interface NLMTU. Non-Windows: always refuses fail-closed.
     pub fn set_interface_nlmtu(_if_index: u32, _nlmtu: u32) -> Result<(), IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// One TCP connection row, v4 (same shape as the Windows surface;
+    /// the stub never produces values — 10g-6б applist live parity).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct TcpRowV4 {
+        /// `dwState` (`MIB_TCP_STATE_*`).
+        pub state: u32,
+        /// `dwLocalAddr` (network order).
+        pub local_addr: u32,
+        /// `dwLocalPort` (network order).
+        pub local_port: u32,
+        /// `dwRemoteAddr` (network order).
+        pub remote_addr: u32,
+        /// `dwRemotePort` (network order).
+        pub remote_port: u32,
+        /// `dwOwningPid`.
+        pub pid: u32,
+    }
+
+    /// One TCP connection row, v6 (same shape as the Windows surface;
+    /// the stub never produces values — 10g-6б applist live parity).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct TcpRowV6 {
+        /// `dwState` (`MIB_TCP_STATE_*`).
+        pub state: u32,
+        /// `ucLocalAddr` (16 network-order bytes).
+        pub local_addr: [u8; 16],
+        /// `dwLocalScopeId`.
+        pub local_scope: u32,
+        /// `dwLocalPort` (network order).
+        pub local_port: u32,
+        /// `ucRemoteAddr` (16 network-order bytes).
+        pub remote_addr: [u8; 16],
+        /// `dwRemoteScopeId`.
+        pub remote_scope: u32,
+        /// `dwRemotePort` (network order).
+        pub remote_port: u32,
+        /// `dwOwningPid`.
+        pub pid: u32,
+    }
+
+    /// One UDP endpoint row, v4 (same shape as the Windows surface;
+    /// the stub never produces values — 10g-6б applist live parity).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct UdpRowV4 {
+        /// `dwLocalAddr` (network order).
+        pub local_addr: u32,
+        /// `dwLocalPort` (network order).
+        pub local_port: u32,
+        /// `dwOwningPid`.
+        pub pid: u32,
+    }
+
+    /// One UDP endpoint row, v6 (same shape as the Windows surface;
+    /// the stub never produces values — 10g-6б applist live parity).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct UdpRowV6 {
+        /// `ucLocalAddr` (16 network-order bytes).
+        pub local_addr: [u8; 16],
+        /// `dwLocalScopeId`.
+        pub local_scope: u32,
+        /// `dwLocalPort` (network order).
+        pub local_port: u32,
+        /// `dwOwningPid`.
+        pub pid: u32,
+    }
+
+    /// Snapshot the TCP connection table, v4. Non-Windows: always
+    /// refuses fail-closed (the domain maps the error to «unknown»).
+    pub fn tcp_table_v4() -> Result<Vec<TcpRowV4>, IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// Snapshot the TCP connection table, v6. Non-Windows: always
+    /// refuses fail-closed.
+    pub fn tcp_table_v6() -> Result<Vec<TcpRowV6>, IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// Snapshot the UDP endpoint table, v4. Non-Windows: always
+    /// refuses fail-closed.
+    pub fn udp_table_v4() -> Result<Vec<UdpRowV4>, IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// Snapshot the UDP endpoint table, v6. Non-Windows: always
+    /// refuses fail-closed.
+    pub fn udp_table_v6() -> Result<Vec<UdpRowV6>, IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// PID → the RAW image path. Non-Windows: always refuses
+    /// fail-closed (the domain maps the error to «unknown»).
+    pub fn process_image_path(_pid: u32) -> Result<Option<Vec<u16>>, IphlpapiError> {
         Err(IphlpapiError::Unsupported)
     }
 }

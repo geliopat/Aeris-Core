@@ -774,6 +774,431 @@ pub fn set_interface_nlmtu(if_index: u32, nlmtu: u32) -> Result<(), IphlpapiErro
     }
 }
 
+// ===== Connection-table snapshots + PID→image name (10g-6б
+// applist live parity surface) =====
+//
+// The reference live-applist path (applist.c @ `b2be05b5b98`,
+// clean-room research): TCP/UDP connection tables with owning PIDs
+// (the reference `GetTcpTable2`/`GetTcp6Table2`/`GetExtendedUdpTable`
+// calls — iphlpapi's `GetExtendedTcpTable`/`GetExtendedUdpTable`
+// carry the identical grammar) + the PID→image-name query
+// (`NtQuerySystemInformation(SystemProcessIdInformation)` — ntdll;
+// the Win32 bindings of windows-sys do NOT carry native API calls,
+// so the declaration below is a manual extern whose shape is the
+// factual API shape — winternl/nthacks).
+//
+// The rows are RAW facts (the D-g7 pattern of 10g-5б): addresses and
+// ports keep the MIB byte order (network order) exactly as the API
+// reports them; the matching grammar (state passes, local-side
+// checks, wildcard fallbacks) is the domain side's decision — the
+// boundary stays domain-agnostic.
+
+/// One TCP connection row, v4 (RAW facts: the MIB byte order — the
+/// addresses/ports are network order; `state` is `MIB_TCP_STATE_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpRowV4 {
+    /// `dwState` (`MIB_TCP_STATE_*`).
+    pub state: u32,
+    /// `dwLocalAddr` (network order).
+    pub local_addr: u32,
+    /// `dwLocalPort` (network order).
+    pub local_port: u32,
+    /// `dwRemoteAddr` (network order).
+    pub remote_addr: u32,
+    /// `dwRemotePort` (network order).
+    pub remote_port: u32,
+    /// `dwOwningPid`.
+    pub pid: u32,
+}
+
+/// One TCP connection row, v6 (RAW facts: the MIB byte order —
+/// `ucLocalAddr`/`ucRemoteAddr` are network-order bytes; the scope
+/// ids ride through).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpRowV6 {
+    /// `dwState` (`MIB_TCP_STATE_*`).
+    pub state: u32,
+    /// `ucLocalAddr` (16 network-order bytes).
+    pub local_addr: [u8; 16],
+    /// `dwLocalScopeId`.
+    pub local_scope: u32,
+    /// `dwLocalPort` (network order).
+    pub local_port: u32,
+    /// `ucRemoteAddr` (16 network-order bytes).
+    pub remote_addr: [u8; 16],
+    /// `dwRemoteScopeId`.
+    pub remote_scope: u32,
+    /// `dwRemotePort` (network order).
+    pub remote_port: u32,
+    /// `dwOwningPid`.
+    pub pid: u32,
+}
+
+/// One UDP endpoint row, v4 (RAW facts: network-order address/port).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UdpRowV4 {
+    /// `dwLocalAddr` (network order).
+    pub local_addr: u32,
+    /// `dwLocalPort` (network order).
+    pub local_port: u32,
+    /// `dwOwningPid`.
+    pub pid: u32,
+}
+
+/// One UDP endpoint row, v6 (RAW facts: network-order address bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UdpRowV6 {
+    /// `ucLocalAddr` (16 network-order bytes).
+    pub local_addr: [u8; 16],
+    /// `dwLocalScopeId`.
+    pub local_scope: u32,
+    /// `dwLocalPort` (network order).
+    pub local_port: u32,
+    /// `dwOwningPid`.
+    pub pid: u32,
+}
+
+/// Win32 `ERROR_INSUFFICIENT_BUFFER` — the extended-table sizing
+/// signal (the reference loops on it; these APIs report INSUFFICIENT,
+/// not OVERFLOW, on the sizing call).
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+/// Protective cap on the sizing rounds (divergence — documented: the
+/// reference `while` loop is unbounded; a misbehaving API cannot spin
+/// here forever — the crate safety model, the MAX_WALK precedent).
+const MAX_SIZING_ROUNDS: usize = 16;
+
+/// Snapshot an extended connection table into the raw buffer + the
+/// parsed row count (the shared sizing grammar of the four table
+/// calls below).
+///
+/// Call grammar (parity the reference `while` loop, clean-room):
+/// call with the current buffer (NULL on the first round) →
+/// `ERROR_INSUFFICIENT_BUFFER` grows the buffer to the reported size
+/// and retries; `ERROR_SUCCESS` parses the header; anything else is
+/// the typed API failure. Divergences (documented): the round cap
+/// [`MAX_SIZING_ROUNDS`] + the zero-size refusal (the crate safety
+/// model); the row count clamps to the buffer capacity (a corrupted
+/// `dwNumEntries` cannot walk past the buffer).
+fn snapshot_extended_table(
+    family: u16,
+    table_class: i32,
+    udp: bool,
+    row_size: usize,
+) -> Result<(Vec<u8>, usize), IphlpapiError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut buf_len: u32 = 0;
+    let mut rounds = 0usize;
+    loop {
+        rounds += 1;
+        if rounds > MAX_SIZING_ROUNDS {
+            return Err(IphlpapiError::Sizing);
+        }
+        // SAFETY: the first round passes NULL with a zero length (the
+        // sizing call writes nothing, reports the required size —
+        // Win32 contract); later rounds pass the caller-owned buffer
+        // of exactly `buf_len` bytes (the API writes at most that
+        // many — Win32 contract). `family`/`table_class` are the
+        // factual constants of the call sites.
+        let ret = unsafe {
+            if udp {
+                windows_sys::Win32::NetworkManagement::IpHelper::GetExtendedUdpTable(
+                    buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                    &mut buf_len,
+                    0, // FALSE — the reference order flag
+                    family as u32,
+                    table_class,
+                    0,
+                )
+            } else {
+                windows_sys::Win32::NetworkManagement::IpHelper::GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                    &mut buf_len,
+                    0, // FALSE — the reference order flag
+                    family as u32,
+                    table_class,
+                    0,
+                )
+            }
+        };
+        match ret {
+            ERROR_SUCCESS => {
+                // The header: `dwNumEntries` (u32 LE) at the buffer
+                // base; the row array follows. The clamp keeps a
+                // corrupted count inside the buffer capacity.
+                if buf.len() < 4 {
+                    return Err(IphlpapiError::Sizing);
+                }
+                let num = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                let capacity = (buf.len() - 4) / row_size;
+                return Ok((buf, num.min(capacity)));
+            }
+            ERROR_INSUFFICIENT_BUFFER => {
+                if buf_len == 0 {
+                    return Err(IphlpapiError::Sizing);
+                }
+                buf = vec![0u8; buf_len as usize];
+            }
+            other => return Err(IphlpapiError::Api(other as i32)),
+        }
+    }
+}
+
+/// SAFETY: `buf` holds the well-formed table the API produced (the
+/// API contract); `index` is clamped to the buffer capacity by the
+/// caller, so the row read stays inside the buffer.
+unsafe fn read_table_row<T: Copy>(buf: &[u8], index: usize) -> T {
+    // SAFETY: see above — the offset stays inside `buf` (the caller
+    // clamps `index` to `(buf.len() - 4) / size_of::<T>()`).
+    unsafe {
+        *(buf[4..]
+            .as_ptr()
+            .cast::<u8>()
+            .add(index * std::mem::size_of::<T>()) as *const T)
+    }
+}
+
+/// Snapshot the TCP connection table, v4 (parity the reference
+/// `GetTcpTable2` call — `TCP_TABLE_OWNER_PID_ALL`): RAW rows, the
+/// matching grammar is the domain side's decision.
+pub fn tcp_table_v4() -> Result<Vec<TcpRowV4>, IphlpapiError> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    };
+    let (buf, rows) = snapshot_extended_table(
+        AF_INET,
+        TCP_TABLE_OWNER_PID_ALL,
+        false,
+        std::mem::size_of::<MIB_TCPROW_OWNER_PID>(),
+    )?;
+    let mut out: Vec<TcpRowV4> = Vec::with_capacity(rows);
+    for i in 0..rows {
+        // SAFETY: the row index is clamped to the buffer capacity.
+        let row: MIB_TCPROW_OWNER_PID = unsafe { read_table_row(&buf, i) };
+        out.push(TcpRowV4 {
+            state: row.dwState,
+            local_addr: row.dwLocalAddr,
+            local_port: row.dwLocalPort,
+            remote_addr: row.dwRemoteAddr,
+            remote_port: row.dwRemotePort,
+            pid: row.dwOwningPid,
+        });
+    }
+    Ok(out)
+}
+
+/// Snapshot the TCP connection table, v6 (parity the reference
+/// `GetTcp6Table2` call — `TCP_TABLE_OWNER_PID_ALL`).
+pub fn tcp_table_v6() -> Result<Vec<TcpRowV6>, IphlpapiError> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_TCP6ROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    };
+    let (buf, rows) = snapshot_extended_table(
+        AF_INET6,
+        TCP_TABLE_OWNER_PID_ALL,
+        false,
+        std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>(),
+    )?;
+    let mut out: Vec<TcpRowV6> = Vec::with_capacity(rows);
+    for i in 0..rows {
+        // SAFETY: the row index is clamped to the buffer capacity.
+        let row: MIB_TCP6ROW_OWNER_PID = unsafe { read_table_row(&buf, i) };
+        out.push(TcpRowV6 {
+            state: row.dwState,
+            local_addr: row.ucLocalAddr,
+            local_scope: row.dwLocalScopeId,
+            local_port: row.dwLocalPort,
+            remote_addr: row.ucRemoteAddr,
+            remote_scope: row.dwRemoteScopeId,
+            remote_port: row.dwRemotePort,
+            pid: row.dwOwningPid,
+        });
+    }
+    Ok(out)
+}
+
+/// Snapshot the UDP endpoint table, v4 (parity the reference
+/// `GetExtendedUdpTable(AF_INET)` call — `UDP_TABLE_OWNER_PID`).
+pub fn udp_table_v4() -> Result<Vec<UdpRowV4>, IphlpapiError> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_UDPROW_OWNER_PID, UDP_TABLE_OWNER_PID,
+    };
+    let (buf, rows) = snapshot_extended_table(
+        AF_INET,
+        UDP_TABLE_OWNER_PID,
+        true,
+        std::mem::size_of::<MIB_UDPROW_OWNER_PID>(),
+    )?;
+    let mut out: Vec<UdpRowV4> = Vec::with_capacity(rows);
+    for i in 0..rows {
+        // SAFETY: the row index is clamped to the buffer capacity.
+        let row: MIB_UDPROW_OWNER_PID = unsafe { read_table_row(&buf, i) };
+        out.push(UdpRowV4 {
+            local_addr: row.dwLocalAddr,
+            local_port: row.dwLocalPort,
+            pid: row.dwOwningPid,
+        });
+    }
+    Ok(out)
+}
+
+/// Snapshot the UDP endpoint table, v6 (parity the reference
+/// `GetExtendedUdpTable(AF_INET6)` call — `UDP_TABLE_OWNER_PID`).
+pub fn udp_table_v6() -> Result<Vec<UdpRowV6>, IphlpapiError> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_UDP6ROW_OWNER_PID, UDP_TABLE_OWNER_PID,
+    };
+    let (buf, rows) = snapshot_extended_table(
+        AF_INET6,
+        UDP_TABLE_OWNER_PID,
+        true,
+        std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>(),
+    )?;
+    let mut out: Vec<UdpRowV6> = Vec::with_capacity(rows);
+    for i in 0..rows {
+        // SAFETY: the row index is clamped to the buffer capacity.
+        let row: MIB_UDP6ROW_OWNER_PID = unsafe { read_table_row(&buf, i) };
+        out.push(UdpRowV6 {
+            local_addr: row.ucLocalAddr,
+            local_scope: row.dwLocalScopeId,
+            local_port: row.dwLocalPort,
+            pid: row.dwOwningPid,
+        });
+    }
+    Ok(out)
+}
+
+// ----- PID → image name (ntdll native API — 10g-6б) -----
+
+/// `SystemProcessIdInformation` (the factual API constant —
+/// nthacks.h @ zapret2 `b2be05b5b98`; NOT in the windows-sys Win32
+/// bindings: native API calls ride the manual extern below).
+const SYSTEM_PROCESS_ID_INFORMATION_CLASS: u32 = 0x58;
+
+/// NTSTATUS `STATUS_INFO_LENGTH_MISMATCH` (nthacks.h — the sizing
+/// signal of the native query).
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+
+/// NT `UNICODE_STRING` (winternl shape: the Length/MaximumLength ride
+/// BYTES — the parity transcription keeps the byte grammar).
+#[repr(C)]
+struct NtUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+/// `SYSTEM_PROCESS_ID_INFORMATION` (nthacks.h shape: the process
+/// handle + the image-name string).
+#[repr(C)]
+struct NtSystemProcessIdInformation {
+    process_id: usize,
+    image_name: NtUnicodeString,
+}
+
+// The ntdll native query (manual extern — the windows-sys Win32
+// bindings do NOT carry ntdll calls; the declaration shape is the
+// factual API shape, winternl.h).
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(
+        system_information_class: u32,
+        system_information: *mut core::ffi::c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+/// PID → the RAW image path (parity `process_name_for_pid`,
+/// applist.c:624-663, clean-room): the stack buffer of 512 wchar →
+/// `STATUS_INFO_LENGTH_MISMATCH` → the dynamic retry at the reported
+/// size. The result rides as RAW wide bytes (NO NUL, NO normalization
+/// — the D-g7 pattern: the domain side shapes the name).
+///
+/// The failure classes map onto `Ok(None)` (parity: the reference
+/// returns NULL — «name unknown» is the semantics of a failed/
+/// protected query, never a platform error): pid 0 refuses up front
+/// (parity :633-634); any non-success NTSTATUS or a failed validation
+/// reports `None`.
+pub fn process_image_path(pid: u32) -> Result<Option<Vec<u16>>, IphlpapiError> {
+    if pid == 0 {
+        return Ok(None);
+    }
+    // Parity :636-640: the stack buffer (512 wchar) with the
+    // MaximumLength leaving room for the NUL the reference writes at
+    // `Length` (1022 bytes = 511 wchar of payload).
+    let mut stack_buf = [0u16; 512];
+    let mut info = NtSystemProcessIdInformation {
+        process_id: pid as usize,
+        image_name: NtUnicodeString {
+            length: 0,
+            maximum_length: 1022,
+            buffer: stack_buf.as_mut_ptr(),
+        },
+    };
+    // SAFETY: `info` is fully initialized (the repr(C) layout matches
+    // the native shape); the query writes at most `maximum_length`
+    // bytes into `stack_buf` (the native contract — the mismatch
+    // path reports the required size instead).
+    let mut status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PROCESS_ID_INFORMATION_CLASS,
+            &mut info as *mut NtSystemProcessIdInformation as *mut core::ffi::c_void,
+            std::mem::size_of::<NtSystemProcessIdInformation>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    // Parity :643-653: the mismatch reports the required MaximumLength
+    // (BYTES); allocate it + the NUL room, reset Length, retry with
+    // the dynamic buffer.
+    let mut dyn_buf: Vec<u16> = Vec::new();
+    if status == STATUS_INFO_LENGTH_MISMATCH && info.image_name.maximum_length > 0 {
+        let alloc_units = info.image_name.maximum_length as usize / 2 + 1;
+        dyn_buf = vec![0u16; alloc_units];
+        info.image_name.length = 0;
+        // SAFETY: `dyn_buf` holds at least the reported capacity
+        // (+1 unit for the NUL room); the native query writes at most
+        // `maximum_length` bytes into it.
+        info.image_name.buffer = dyn_buf.as_mut_ptr();
+        status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_ID_INFORMATION_CLASS,
+                &mut info as *mut NtSystemProcessIdInformation as *mut core::ffi::c_void,
+                std::mem::size_of::<NtSystemProcessIdInformation>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+    }
+    // NT_SUCCESS semantics (parity :654): the success classes carry
+    // the clear sign bit; everything else (including the mismatch
+    // that stayed mismatched) reports None — the reference shape.
+    let success = (status as u32 & 0x8000_0000) == 0;
+    // The validation parity (:654-656): the buffer identity (the API
+    // kept OUR buffer — a foreign pointer refuses), the length inside
+    // (0, maximum_length] and wchar-aligned. The reference NUL-
+    // terminates at `Length` for its C scanner; the Rust transcription
+    // copies the exact slice — no terminator needed.
+    let expected_buf: *const u16 = if dyn_buf.is_empty() {
+        stack_buf.as_ptr()
+    } else {
+        dyn_buf.as_ptr()
+    };
+    if !success
+        || !std::ptr::eq(info.image_name.buffer as *const u16, expected_buf)
+        || info.image_name.length == 0
+        || info.image_name.length > info.image_name.maximum_length
+        || !info.image_name.length.is_multiple_of(2)
+    {
+        return Ok(None);
+    }
+    // SAFETY: the validation above bounds the length inside the buffer
+    // capacity (the identity check ties it to OUR allocation) and the
+    // length is wchar-aligned; the slice copy is exact.
+    let units = (info.image_name.length / 2) as usize;
+    let wide = unsafe { std::slice::from_raw_parts(info.image_name.buffer, units).to_vec() };
+    Ok(Some(wide))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -960,5 +1385,81 @@ mod tests {
             IphlpapiError::InvalidPrefix.to_string(),
             "platform: prefix length out of range for the address family"
         );
+    }
+
+    // ===== Connection-table + PID→name tests (10g-6б) =====
+    //
+    // Live structural gates on the dev machine (the reads need NO
+    // admin rights — the C.7d4a precedent): the exact table content
+    // is environment-defined, so the invariants stay structural.
+
+    #[test]
+    fn tcp_tables_live_structural() {
+        // Both families snapshot without panicking; the rows stay
+        // inside the buffer bounds by construction (the capacity
+        // clamp). A host with zero TCP entries is possible — the
+        // success of the call is the invariant, not the content.
+        let v4 = tcp_table_v4().expect("the v4 TCP table snapshots");
+        let v6 = tcp_table_v6().expect("the v6 TCP table snapshots");
+        // Structural sanity: the state values ride the MIB grammar
+        // (1..=13 covers the documented MIB_TCP_STATE range; the API
+        // never reports outside it for these tables).
+        for row in &v4 {
+            assert!((1..=13).contains(&row.state), "TCP v4 state: {row:?}");
+        }
+        for row in &v6 {
+            assert!((1..=13).contains(&row.state), "TCP v6 state: {row:?}");
+        }
+    }
+
+    #[test]
+    fn udp_tables_live_structural() {
+        let v4 = udp_table_v4().expect("the v4 UDP table snapshots");
+        let v6 = udp_table_v6().expect("the v6 UDP table snapshots");
+        // The rows are RAW facts — the content is environment-defined
+        // (endpoints come and go); the call success above IS the
+        // structural invariant (the capacity clamp bounds every row
+        // read by construction).
+        drop((v4, v6));
+    }
+
+    #[test]
+    fn table_row_read_is_bounds_safe() {
+        // Synthetic table buffer: the header (num=2) + two u32 rows —
+        // the pure read grammar (no FFI): the index addresses the
+        // row array AFTER the 4-byte header.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&0xAAu32.to_le_bytes());
+        buf.extend_from_slice(&0xBBu32.to_le_bytes());
+        assert_eq!(unsafe { read_table_row::<u32>(&buf, 0) }, 0xAA);
+        assert_eq!(unsafe { read_table_row::<u32>(&buf, 1) }, 0xBB);
+    }
+
+    #[test]
+    fn process_image_path_own_process_is_raw_wide() {
+        // Querying OUR OWN process needs no elevation: the result is
+        // Some with non-empty wide bytes (the raw image path — the
+        // basename/lowercase shaping is the domain side's decision).
+        let pid = std::process::id();
+        let path = process_image_path(pid)
+            .expect("the query itself must not fail")
+            .expect("our own process reports its image path");
+        assert!(!path.is_empty(), "the image path is empty");
+        // The bytes decode as UTF-16 (the native string is wide).
+        assert!(
+            String::from_utf16(&path).is_ok(),
+            "the raw path is not valid UTF-16"
+        );
+    }
+
+    #[test]
+    fn process_image_path_refusals_are_none() {
+        // Parity applist.c:633-634: pid 0 refuses up front.
+        assert_eq!(process_image_path(0), Ok(None));
+        // A foreign/garbage PID fails the native query — the
+        // reference shape maps ANY failure onto NULL («name unknown»
+        // is the semantics, never a platform error).
+        assert_eq!(process_image_path(u32::MAX), Ok(None));
     }
 }

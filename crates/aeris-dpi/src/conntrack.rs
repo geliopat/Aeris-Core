@@ -17,11 +17,12 @@
 //! `failure_detect_finalized`/`hostname_ah_check`/`l7proto_discovered`)
 //! and the reasm/delayed group (`reasm_client*`/`delayed`) landed in
 //! 10e-единца 4c(i). Deliberately still NOT modelled here (later
-//! units): the hostlist check cache (`bCheck*` — 4d), process name
-//! (applist — ед.6) and the Lua registry refs (`lua_state`/
-//! `lua_instance_cutoff` — ед.6; `lua_instance_cutoff` landed as
-//! plain storage in 6а, `lua_state` is write-only in the reference —
-//! not transcribed).
+//! units): the hostlist check cache (`bCheck*` — 4d) and the Lua
+//! registry refs (`lua_state`/`lua_instance_cutoff` — ед.6;
+//! `lua_instance_cutoff` landed as plain storage in 6а, `lua_state`
+//! is write-only in the reference — not transcribed). The process
+//! name field landed as storage; its WRITER (the live applist
+//! resolver seam — [`ApplistResolver`]) is 10g-6б.
 //!
 //! Parity notes:
 //!
@@ -188,6 +189,53 @@ impl ConnKey {
             L4::Udp => IPPROTO_UDP,
         }
     }
+
+    // -- 10g-6б accessors (the applist lookup input — the fields
+    // stay private; the seam reads through these) --------------
+
+    /// The address family.
+    pub fn family(&self) -> Family {
+        self.family
+    }
+
+    /// The L4 protocol.
+    pub fn l4(&self) -> L4 {
+        self.l4
+    }
+
+    /// The source address view (NETWORK order — parity note 5).
+    pub fn src(&self) -> IpAddrView {
+        self.src
+    }
+
+    /// The destination address view (NETWORK order — parity note 5).
+    pub fn dst(&self) -> IpAddrView {
+        self.dst
+    }
+
+    /// The source port (HOST order — parity `extract_ports`).
+    pub fn sport(&self) -> u16 {
+        self.sport
+    }
+
+    /// The destination port (HOST order — parity `extract_ports`).
+    pub fn dport(&self) -> u16 {
+        self.dport
+    }
+}
+
+/// The live-applist resolver seam (10g-6б — D-g33): the pool calls
+/// it at track CREATION and at the re-init reset branches (parity
+/// `ConntrackInitTrack` conntrack.c:123-129 — the resolver's
+/// PRESENCE in the pool IS the `applist_present` gate, «do not
+/// waste cpu if not»; the engine wires it from the args — D-g36).
+/// The production implementation lives in `applist_live`
+/// ([`crate::applist_live::ApplistLive`]); the tests use a fake.
+pub trait ApplistResolver {
+    /// The normalized process name for the connection (parity
+    /// `app_process_for_conn` — `None` = unknown; the ports ride
+    /// HOST order, the resolver converts at the table boundary).
+    fn process_for_conn(&mut self, key: &ConnKey, now_boot: u64) -> Option<String>;
 }
 
 /// Connection state — parity `t_connstate` (SYN=0 is the default;
@@ -342,7 +390,10 @@ pub struct Track {
     /// consumers (4d).
     pub l7proto: L7Proto,
     /// Process name (parity `process_name`; NULL = unknown). Writer:
-    /// the applist lookup at packet intake (10e-единца 6 runtime).
+    /// the live-applist resolver at track creation / re-init
+    /// (10g-6б — [`ApplistResolver`]; parity ConntrackInitTrack
+    /// conntrack.c:123-129). Readers: the desync `dp_match` applist
+    /// filters (desync.rs:703-710/:740-754).
     pub process_name: Option<String>,
 
     // -- auto-hostlist group (10e-единца 4c(i); parity `t_ctrack`
@@ -516,13 +567,29 @@ pub type Feed<'a> = (&'a mut Track, bool);
 
 /// The conntrack pool — parity `t_conntrack` + pool of
 /// `t_conntrack_pool` entries.
-#[derive(Debug)]
 pub struct ConntrackPool {
     /// Boxed values — reference-address stability across inserts
     /// (parity note 3, 6д(iii)).
     map: HashMap<ConnKey, Box<Track>>,
     cfg: ConntrackConfig,
     last_purge: u64,
+    /// The live-applist resolver (10g-6б — the engine gate wiring,
+    /// D-g36): `None` = the `applist_present` gate is closed (parity
+    /// «do not waste cpu if not», conntrack.c:124). Manual `Debug`
+    /// below — the dyn field is not `Debug` (the ConntrackBinding
+    /// precedent for the clock field).
+    applist: Option<Box<dyn ApplistResolver>>,
+}
+
+impl std::fmt::Debug for ConntrackPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConntrackPool")
+            .field("entries", &self.map.len())
+            .field("cfg", &self.cfg)
+            .field("last_purge", &self.last_purge)
+            .field("applist", &self.applist.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 impl Default for ConntrackPool {
@@ -542,7 +609,22 @@ impl ConntrackPool {
             map: HashMap::new(),
             cfg,
             last_purge: 0,
+            applist: None,
         }
+    }
+
+    /// Attach the live-applist resolver (10g-6б — the engine gate
+    /// wiring; parity nfqws.c:3405-3413/:3439 — the engine decides
+    /// from the args, D-g36). Builder: consumes the pool.
+    pub fn with_applist(mut self, resolver: impl ApplistResolver + 'static) -> Self {
+        self.applist = Some(Box::new(resolver));
+        self
+    }
+
+    /// Whether the live-applist resolver is attached (test /
+    /// observability helper — the engine wiring gates).
+    pub fn has_applist(&self) -> bool {
+        self.applist.is_some()
     }
 
     /// Number of tracked connections (test/observability helper).
@@ -588,6 +670,19 @@ impl ConntrackPool {
             conn
         };
         let reverse = reverse_hit || synack;
+        // 10g-6б: creation-time injection (parity ConntrackInitTrack
+        // conntrack.c:123-129 — the resolver's presence IS the
+        // gate). The reference stores the key FIRST and InitTrack
+        // reads `ctr->conn` (ConntrackNew(pp, b_rev ? &connswp :
+        // &conn)) — the STORED (possibly swapped) key rides here;
+        // computed BEFORE the insert borrow (disjoint fields).
+        let injected = if !self.map.contains_key(&key) {
+            self.applist
+                .as_mut()
+                .map(|resolver| resolver.process_for_conn(&key, now_boot))
+        } else {
+            None
+        };
         let tr = self
             .map
             .entry(key)
@@ -597,7 +692,16 @@ impl ConntrackPool {
         // lookups above missed, so the slot is always vacant). The
         // box layer keeps existing references stable across a
         // rehash-grow (parity note 3).
-        Self::feed_track(tr, dis, conn, reverse, now_boot);
+        if let Some(name) = injected {
+            tr.process_name = name;
+        }
+        // parity ReInitTrack (conntrack.c:196/:204 — FeedPacket
+        // receives `&ctr->conn`): the reset branches re-init — the
+        // name re-injects with the STORED key (D-g35).
+        let reset = Self::feed_track(tr, dis, conn, reverse, now_boot);
+        if reset && let Some(resolver) = &mut self.applist {
+            tr.process_name = resolver.process_for_conn(&key, now_boot);
+        }
         Some((tr, reverse))
     }
 
@@ -734,8 +838,18 @@ impl ConntrackPool {
 
     /// Feed an existing (or freshly created) track — parity
     /// `ConntrackFeedPacket` (state machine → apply positions →
-    /// counters → timestamps).
-    fn feed_track(tr: &mut Track, dis: &Dissect<'_>, conn: ConnKey, reverse: bool, now_boot: u64) {
+    /// counters → timestamps). Returns whether a RE-INIT reset fired
+    /// (the `Track::fresh()` branches — parity `ConntrackReInitTrack`
+    /// conntrack.c:196/:204): the caller re-injects the process name
+    /// with the STORED key (10g-6б, D-g35).
+    fn feed_track(
+        tr: &mut Track,
+        dis: &Dissect<'_>,
+        conn: ConnKey,
+        reverse: bool,
+        now_boot: u64,
+    ) -> bool {
+        let mut reset = false;
         if dis.proto() == IPPROTO_TCP {
             let flags = dis.tcp_flags().unwrap_or(0);
             let seq = dis.tcp_seq().unwrap_or(0);
@@ -743,16 +857,20 @@ impl ConntrackPool {
             if (flags & TH_MASK) == TH_SYN {
                 // Pure SYN: SYN or SYN/ACK stage keeps the entry;
                 // anything else means a NEW connection attempt on the
-                // same 5-tuple — erase it (parity :194-198).
+                // same 5-tuple — erase it (parity :194-198; the erase
+                // is ReInitTrack — the name re-injects, 10g-6б).
                 if tr.positions.state != ConnState::Syn {
                     *tr = Track::fresh();
+                    reset = true;
                 }
                 tr.positions.client.seq0 = seq;
             } else if (flags & TH_MASK) == (TH_SYN | TH_ACK) {
-                // SYN/ACK: ignore SA dups (parity :199-207).
+                // SYN/ACK: ignore SA dups (parity :199-207 — the dup
+                // branch erases via ReInitTrack, 10g-6б).
                 let seq0_cand = ack.wrapping_sub(1);
                 if tr.positions.state != ConnState::Syn && tr.positions.client.seq0 != seq0_cand {
                     *tr = Track::fresh();
+                    reset = true;
                 }
                 if tr.positions.client.seq0 == 0 {
                     tr.positions.client.seq0 = seq0_cand;
@@ -786,6 +904,7 @@ impl ConntrackPool {
             tr.t_start = now_boot;
         }
         tr.positions.ipproto = conn.ipproto();
+        reset
     }
 
     /// Position bookkeeping — parity `ConntrackApplyPos`
@@ -890,6 +1009,16 @@ impl std::fmt::Debug for ConntrackBinding {
             .field("server", &self.server)
             .field("clock", &self.clock.as_ref().map(|_| ".."))
             .finish()
+    }
+}
+
+impl ConntrackBinding {
+    /// 10g-6б: attach the live-applist resolver (the engine gate —
+    /// parity nfqws.c:3405-3413/:3439; the resolver presence IS the
+    /// `applist_present` gate of the injection seams, D-g35/D-g36).
+    pub fn enable_applist(&mut self) {
+        // Same-module field access (the binding owns the pool).
+        self.pool.applist = Some(Box::new(crate::applist_live::ApplistLive::new()));
     }
 }
 
@@ -1335,5 +1464,117 @@ mod tests {
         let mut t4 = t3.clone();
         t4.set("c_1_1", 1, false, false);
         assert!(t4.flags.is_empty());
+    }
+
+    // ===== 10g-6б: live-applist injection seams (D-g35) =====
+
+    /// A fake resolver (D-g33): records the keys it saw + the call
+    /// count; returns the fixed name. Cloneable through the shared
+    /// cells so the test inspects the seam AFTER the feeds.
+    #[derive(Clone)]
+    struct FakeApplist {
+        name: Option<String>,
+        calls: Rc<RefCell<usize>>,
+        seen: Rc<RefCell<Vec<ConnKey>>>,
+    }
+
+    impl FakeApplist {
+        fn new(name: Option<&str>) -> Self {
+            Self {
+                name: name.map(str::to_owned),
+                calls: Rc::new(RefCell::new(0)),
+                seen: Rc::new(RefCell::new(Vec::new())),
+            }
+        }
+    }
+
+    impl ApplistResolver for FakeApplist {
+        fn process_for_conn(&mut self, key: &ConnKey, _now_boot: u64) -> Option<String> {
+            *self.calls.borrow_mut() += 1;
+            self.seen.borrow_mut().push(*key);
+            self.name.clone()
+        }
+    }
+
+    #[test]
+    fn feed_injects_process_name_on_creation() {
+        // parity ConntrackInitTrack (conntrack.c:123-129): the name
+        // lands at track CREATION when the resolver is attached.
+        let fake = FakeApplist::new(Some("game.exe"));
+        let mut pool = ConntrackPool::new().with_applist(fake.clone());
+        let syn = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 64240, b"", b"");
+        let (tr, _) = pool.feed(&d(&syn), 100).expect("the SYN creates");
+        assert_eq!(tr.process_name.as_deref(), Some("game.exe"));
+        assert_eq!(*fake.calls.borrow(), 1);
+    }
+
+    #[test]
+    fn feed_without_resolver_injects_nothing() {
+        // parity «do not waste cpu if not» (conntrack.c:124): the
+        // gate closed — no lookup, no name.
+        let mut pool = ConntrackPool::new();
+        let syn = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 64240, b"", b"");
+        let (tr, _) = pool.feed(&d(&syn), 100).expect("the SYN creates");
+        assert_eq!(tr.process_name, None);
+        assert!(!pool.has_applist());
+    }
+
+    #[test]
+    fn feed_reset_reinjects_process_name() {
+        // parity ReInitTrack (conntrack.c:196/:204 via FeedPacket):
+        // the reset branches re-init — the name re-injects with the
+        // STORED key (D-g35).
+        let fake = FakeApplist::new(Some("game.exe"));
+        let mut pool = ConntrackPool::new().with_applist(fake.clone());
+        // hand 1: SYN creates the track (call 1).
+        let syn = tcp_pkt(Dir::C2S, TH_SYN, 1000, 0, 64240, b"", b"");
+        let (tr, _) = pool.feed(&d(&syn), 100).expect("the SYN creates");
+        assert_eq!(tr.process_name.as_deref(), Some("game.exe"));
+        // hand 2: data moves the state to ESTABLISHED — NO reset.
+        let data = tcp_pkt(Dir::C2S, TH_PSH | TH_ACK, 1001, 5001, 64240, b"abc", b"");
+        let (tr, _) = pool.feed(&d(&data), 101).expect("the data feeds");
+        assert_eq!(tr.process_name.as_deref(), Some("game.exe"));
+        assert_eq!(*fake.calls.borrow(), 1, "the data feed does not reset");
+        // hand 3: a NEW pure SYN over the tracked 5-tuple — the
+        // reset branch (parity :194-198) erases + re-injects
+        // (call 2).
+        let syn2 = tcp_pkt(Dir::C2S, TH_SYN, 2000, 0, 64240, b"", b"");
+        let (tr, _) = pool.feed(&d(&syn2), 102).expect("the SYN feeds");
+        assert_eq!(tr.process_name.as_deref(), Some("game.exe"));
+        assert_eq!(*fake.calls.borrow(), 2, "the reset re-injects");
+    }
+
+    #[test]
+    fn feed_synack_creation_uses_the_stored_swapped_key() {
+        // parity ConntrackNew(pp, b_rev ? &connswp : &conn) →
+        // InitTrack(&ctr->conn): a SYN/ACK-first creation stores the
+        // SWAPPED key — the resolver sees the client side as src.
+        let fake = FakeApplist::new(Some("game.exe"));
+        let mut pool = ConntrackPool::new().with_applist(fake.clone());
+        // The S2C packet: src=10.0.0.2:80 → dst=10.0.0.1:1234.
+        let sa = tcp_pkt(Dir::S2C, TH_SYN | TH_ACK, 5000, 1001, 65535, b"", b"");
+        let (tr, reverse) = pool.feed(&d(&sa), 100).expect("the SYN/ACK creates");
+        assert!(reverse);
+        assert_eq!(tr.process_name.as_deref(), Some("game.exe"));
+        let seen = fake.seen.borrow();
+        assert_eq!(seen.len(), 1);
+        // The STORED key is swapped: the client side anchors src.
+        assert_eq!(seen[0].src(), IpAddrView::V4([10, 0, 0, 1]));
+        assert_eq!(seen[0].sport(), 1234);
+    }
+
+    #[test]
+    fn udp_creation_injects_with_the_forward_key() {
+        // UDP creation anchors the FORWARD key (parity :294-297 —
+        // no synack swap for UDP).
+        let fake = FakeApplist::new(Some("game.exe"));
+        let mut pool = ConntrackPool::new().with_applist(fake.clone());
+        let pkt = udp_pkt(Dir::C2S, b"query");
+        let (tr, reverse) = pool.feed(&d(&pkt), 100).expect("the UDP feeds");
+        assert!(!reverse);
+        assert_eq!(tr.process_name.as_deref(), Some("game.exe"));
+        let seen = fake.seen.borrow();
+        assert_eq!(seen[0].src(), IpAddrView::V4([10, 0, 0, 1]));
+        assert_eq!(seen[0].sport(), 5353);
     }
 }
