@@ -650,6 +650,29 @@ fn strategy_matrix_live() {
 
         started.stop();
         started.join();
+
+        // 10g-16д: DUMP записанной DLOG-ленты в файл. WHY: aeris-core НЕ
+        // потребляет debug_logfile/DebugTarget (файл-таргет движка не
+        // подключён) — лента rides RecordingDlogSink харнесса; токен
+        // --debug=@файл лишь ВКЛЮЧАЕТ b_debug (многословные DLOG).
+        // Служебные значения (0/1/syslog) — пропускаем; всё остальное —
+        // путь (с нормализацией @-префикса).
+        if let Some(v) = debug.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            let raw = v.strip_prefix('@').unwrap_or(v);
+            if raw != "syslog" && raw != "0" && raw != "1" {
+                let mut buf = String::with_capacity(1 << 16);
+                for (level, _condup, msg) in dlog.lines() {
+                    buf.push_str(&format!("[{level:?}] {msg}"));
+                    if !msg.ends_with('\n') {
+                        buf.push('\n');
+                    }
+                }
+                match std::fs::write(raw, &buf) {
+                    Ok(()) => eprintln!("    dlog dump: {} строк(а) -> {raw}", dlog.lines().len()),
+                    Err(err) => eprintln!("    dlog dump FAILED ({raw}): {err}"),
+                }
+            }
+        }
     }
 
     // the final matrix (the honest verdict surface — the journal copy).
