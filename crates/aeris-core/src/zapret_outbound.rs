@@ -833,16 +833,29 @@ impl ZapretEngine {
             transport: transport.clone(),
         };
         lua.set_raw_sink(Box::new(sink));
-        // The init: blobs (empty — the gate above) → constants →
-        // functions → scripts → the desync-call existence check (the
-        // calls collect from every profile).
+        // The init: blobs → constants → functions → scripts → the
+        // desync-call existence check (the calls collect from every
+        // profile).
+        // 10g-16н (LUA_ANTIDPI parity fix): the collection carries the
+        // three built-in defaults (ApplyDefaultBlobs parity,
+        // nfqws.c:2015 — fake_default_tls/http/quic, registered as lua
+        // globals BEFORE the init scripts; the fail-closed user-blob
+        // gate above is untouched — the defaults are engine built-ins,
+        // not user content). WHY: the reference engine always resolves
+        // blob=fake_default_* (its «blobs summary» lists them); our
+        // live path passed an EMPTY collection → the lua blob() threw
+        // «blob 'fake_default_tls' unavailable» → the parity err→PASS
+        // (desync.rs:4013) cut the chain tail silently (ZERO dlog
+        // lines) → the Discord update-check CH passed unmodified and
+        // hung (the ref engine + the EXACT same tokens works). The
+        // blobs.lua fixture globals do not collide (distinct names).
         let desync_calls: Vec<_> = set
             .profiles
             .iter()
             .flat_map(|profile| profile.lua_desync.iter().cloned())
             .collect();
         lua.init(
-            &BlobCollection::new(),
+            &BlobCollection::with_defaults(),
             &args.lua_init_scripts,
             &desync_calls,
         )
