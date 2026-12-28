@@ -231,12 +231,15 @@ fn now_t() -> SystemTime {
 /// продольных борроу пула у контекста больше нет); тесты, которым
 /// нужен пул после построения контекста, ходят через `ctx.binding`.
 macro_rules! mk_ctx {
-    ($pool:expr, $cache:expr, $entries:expr, $fail:expr, $purge:expr, $backend:expr, $auto:expr) => {
+    ($pool:expr, $cache:expr, $entries:expr, $fail:expr, $purge:expr, $backend:expr, $auto:expr, $attr:expr) => {
         // 10g-13: `$auto` — the caller-declared
         // `&mut Option<AutoHostlistOutcome>` out-slot (the borrow must
         // outlive the context — hence a parameter, not a fixture local).
+        // 10g-14б: `$attr` — the same discipline for the attribution
+        // out-slot.
         PipelineCtx {
             auto_hostlist_out: $auto,
+            desync_attribution_out: $attr,
             binding: {
                 let mut b = ConntrackBinding::default();
                 b.pool = $pool;
@@ -275,6 +278,7 @@ fn dispatcher_invalid_family_passes() {
     let mut backend = MockBackend::default();
     let mut sink = MockSink::default();
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -282,7 +286,8 @@ fn dispatcher_invalid_family_passes() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     let mut mod_buf = [0u8; 64];
     // garbage: no valid IP family.
@@ -327,6 +332,7 @@ fn dispatcher_udp_lane_empty_payload_runs_desync() {
     let mut backend = MockBackend::default();
     let mut sink = MockSink::default();
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -334,7 +340,8 @@ fn dispatcher_udp_lane_empty_payload_runs_desync() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     let mut mod_buf = [0u8; 64];
     let pkt = v4_udp(1111, 443, C_SRC, C_DST);
@@ -466,6 +473,7 @@ fn udp_lane_quic_partial_ch_with_track_drops() {
     let mut backend = MockBackend::default();
     let mut sink = MockSink::default();
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -473,7 +481,8 @@ fn udp_lane_quic_partial_ch_with_track_drops() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     let mut mod_buf = [0u8; 64];
     // фрагмент со смещением 8 → покрытие НЕ с нуля → bFull=false.
@@ -537,6 +546,7 @@ fn udp_lane_quic_full_ch_no_track_runs_desync_with_decrypt() {
     let mut backend = MockBackend::default();
     let mut sink = MockSink::default();
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -544,7 +554,8 @@ fn udp_lane_quic_full_ch_no_track_runs_desync_with_decrypt() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     let mut mod_buf = [0u8; 64];
     // полный CH одним фрагментом с нуля → bFull + bIsHello + bReqFull;
@@ -605,6 +616,7 @@ fn single_entry_purges_rate_limited() {
     cache.touch(IpAddrView::V4(C_SRC), None, 100);
     assert_eq!(cache.len(), 1);
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -612,7 +624,8 @@ fn single_entry_purges_rate_limited() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     // far-future boot clock + a short lifetime → the stale entry dies.
     ctx.prolog.now_boot = 1000;
@@ -654,6 +667,7 @@ fn icmp_lane_echo_runs_desync_forward() {
     let mut purge = [0u64];
     let mut backend = MockBackend::default();
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -661,7 +675,8 @@ fn icmp_lane_echo_runs_desync_forward() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     let mut mod_buf = [0u8; 64];
     // ICMP echo request: type 8, code 0, no attached.
@@ -706,6 +721,7 @@ fn icmp_lane_error_attached_inverts_and_writes_dp() {
     let mut purge = [0u64];
     let mut backend = MockBackend::default();
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -713,7 +729,8 @@ fn icmp_lane_error_attached_inverts_and_writes_dp() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     // the ICMP error carries the SYN as its attached packet.
     let pkt = v4_icmp(3, 0, &syn, C_DST, C_SRC);
@@ -775,6 +792,7 @@ fn icmp_lane_auto_hostlist_negative_gate_skips_desync() {
     let mut purge = [0u64];
     let mut backend = MockBackend::default();
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -782,7 +800,8 @@ fn icmp_lane_auto_hostlist_negative_gate_skips_desync() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     // ICMP-ошибка с SYN как вложением — лэйн находит базовое
     // соединение и его хостнейм.
@@ -837,6 +856,7 @@ fn icmp_lane_cached_negative_check_is_read_only() {
     let mut purge = [0u64];
     let mut backend = MockBackend::default();
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -844,7 +864,8 @@ fn icmp_lane_cached_negative_check_is_read_only() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     let pkt = v4_icmp(3, 0, &syn, C_DST, C_SRC);
     let dis = Dissect::parse(&pkt, false);
@@ -879,6 +900,7 @@ fn ip_lane_runs_with_ifin_heuristic() {
     let mut purge = [0u64];
     let mut backend = MockBackend::default();
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -886,7 +908,8 @@ fn ip_lane_runs_with_ifin_heuristic() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     let mut mod_buf = [0u8; 64];
     let pkt = v4_gre(C_SRC, C_DST);
@@ -925,6 +948,7 @@ fn tcp_branch_syn_composes_to_pass() {
     let mut backend = MockBackend::default();
     let mut sink = MockSink::default();
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -932,7 +956,8 @@ fn tcp_branch_syn_composes_to_pass() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     let mut mod_buf = [0u8; 64];
     let pkt = v4_tcp(1111, 443, C_SRC, C_DST, TH_SYN, 1000, 0, &[]);
@@ -980,6 +1005,7 @@ fn verdict_modify_propagates_modlen() {
         ..Default::default()
     };
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -987,7 +1013,8 @@ fn verdict_modify_propagates_modlen() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     let mut mod_buf = [0u8; 64];
     let pkt = v4_icmp(8, 0, &[], C_SRC, C_DST);
@@ -1024,6 +1051,7 @@ fn pipeline_drains_reasm_queue_on_completion() {
     let mut backend = MockBackend::default();
     let mut sink = MockSink::default();
     let mut auto_out = Option::<AutoHostlistOutcome>::None;
+    let mut attr_out = None;
     let mut ctx = mk_ctx!(
         pool,
         &mut cache,
@@ -1031,7 +1059,8 @@ fn pipeline_drains_reasm_queue_on_completion() {
         &mut fail,
         &mut purge,
         &mut backend,
-        &mut auto_out
+        &mut auto_out,
+        &mut attr_out
     );
     let mut mod_buf = [0u8; 64];
 

@@ -143,6 +143,15 @@ pub struct PipelineCtx<'a, B> {
     /// reference performs them inside `auto_hostlist_failed`,
     /// desync.c:506-535).
     pub auto_hostlist_out: &'a mut Option<AutoHostlistOutcome>,
+    /// The desync attribution out-slot (10g-14б — the «какая
+    /// стратегия сработала» answer surface): the entries index of the
+    /// profile whose technique chain actually APPLIED during this
+    /// packet's desync run ([`DesyncHandles::applied`]). AT MOST ONE
+    /// per packet — the same last-write-wins discipline as
+    /// [`PipelineCtx::auto_hostlist_out`] (replay pieces and the
+    /// reasm-complete drain re-entry may overwrite; the engine counts
+    /// one attribution per packet).
+    pub desync_attribution_out: &'a mut Option<usize>,
 }
 
 /// Parity `dpi_desync_packet` (desync.c:2320-2326) — the SINGLE
@@ -283,6 +292,10 @@ where
         run: DesyncRun<'a, 'd>,
         b_incoming: bool,
         rdata: Rdata<'d>,
+        /// 10g-14б: the resolved profile index (captured at the run
+        /// entry — `ps.dp_index`, ALWAYS present after a successful
+        /// prolog; the Option rides defensively).
+        profile: Option<usize>,
     }
     enum Phase<'a, 'd> {
         Drop { reasm: bool },
@@ -353,11 +366,16 @@ where
                         // NLL ends the pool borrow at `drop`).
                         let run_bundle = DesyncRun::from_ps(&ps);
                         let b_incoming = ps.b_reverse_fixed;
+                        // 10g-14б: the profile index rides the bundle
+                        // (the track reference dies with the play
+                        // state — the index is a Copy scalar).
+                        let profile = ps.dp_index;
                         drop(ps);
                         Phase::Run(Box::new(PhaseRun {
                             run: run_bundle,
                             b_incoming,
                             rdata,
+                            profile,
                         }))
                     }
                 }
@@ -384,6 +402,7 @@ where
                 run,
                 b_incoming,
                 rdata,
+                profile,
             } = *phase_run;
             // parity :1713: the `desync()` call site — handles from
             // the pipeline scope, the pool-aware driver with the
@@ -399,6 +418,8 @@ where
                 reasm_offset,
                 mod_buf,
                 mod_len,
+                // 10g-14б: the attribution output starts clean.
+                applied: false,
             };
             let verdict = lua_desync_run(
                 ctx.backend,
@@ -409,6 +430,13 @@ where
                 rdata.as_bytes(),
                 &ctx.binding,
             );
+            // 10g-14б: attribute the packet to the profile whose
+            // technique chain APPLIED (the engine counts).
+            if handles.applied
+                && let Some(p) = profile
+            {
+                *ctx.desync_attribution_out = Some(p);
+            }
             // parity :1715-1716: the pass shield.
             (tcp_packet_tail_post(b_incoming, verdict), handles.mod_len)
         }
@@ -467,6 +495,9 @@ where
     struct PhaseRun<'a, 'd> {
         run: DesyncRun<'a, 'd>,
         b_incoming: bool,
+        /// 10g-14б: the resolved profile index (the run-entry
+        /// capture — `ps.dp_index`).
+        profile: Option<usize>,
     }
     enum Phase<'a, 'd> {
         Drop { reasm: bool },
@@ -557,10 +588,13 @@ where
                     let mut run_bundle = DesyncRun::from_ps(&ps);
                     run_bundle.decrypt_data = decrypt;
                     let b_incoming = ps.b_reverse_fixed;
+                    // 10g-14б: the profile index rides the bundle.
+                    let profile = ps.dp_index;
                     drop(ps);
                     Phase::Run(Box::new(PhaseRun {
                         run: run_bundle,
                         b_incoming,
+                        profile,
                     }))
                 }
             }
@@ -583,7 +617,11 @@ where
         }
         Phase::Verdict(v) => (v, mod_buf.len()),
         Phase::Run(phase_run) => {
-            let PhaseRun { run, b_incoming } = *phase_run;
+            let PhaseRun {
+                run,
+                b_incoming,
+                profile,
+            } = *phase_run;
             // parity :2056: the `desync()` call site — handles from the
             // pipeline scope; rdata = NULL/0 (parity `NULL, 0`).
             // parity: `mod_len` captured BEFORE the buffer moves in.
@@ -597,6 +635,8 @@ where
                 reasm_offset,
                 mod_buf,
                 mod_len,
+                // 10g-14б: the attribution output starts clean.
+                applied: false,
             };
             let verdict = lua_desync_run(
                 ctx.backend,
@@ -607,6 +647,13 @@ where
                 &[],
                 &ctx.binding,
             );
+            // 10g-14б: attribute the packet to the profile whose
+            // technique chain APPLIED (the engine counts).
+            if handles.applied
+                && let Some(p) = profile
+            {
+                *ctx.desync_attribution_out = Some(p);
+            }
             // parity :2058: the pass shield.
             (tcp_packet_tail_post(b_incoming, verdict), handles.mod_len)
         }
@@ -890,6 +937,8 @@ where
         reasm_offset: 0,
         mod_buf,
         mod_len,
+        // 10g-14б: the attribution output starts clean.
+        applied: false,
     };
     let verdict = lua_desync_run(
         ctx.backend,
@@ -900,6 +949,13 @@ where
         &[],
         &ctx.binding,
     );
+    // 10g-14б: attribute the packet to the resolved profile whose
+    // technique chain APPLIED (the engine counts).
+    if handles.applied
+        && let Some(p) = dp_index
+    {
+        *ctx.desync_attribution_out = Some(p);
+    }
     (verdict, handles.mod_len)
 }
 
@@ -1011,6 +1067,8 @@ where
         reasm_offset: 0,
         mod_buf,
         mod_len,
+        // 10g-14б: the attribution output starts clean.
+        applied: false,
     };
     // 6д(iii-a): рантайм-бандл (лэйн без conntrack — пул не
     // заимствуется, убийство не требуется).
@@ -1024,6 +1082,11 @@ where
         &[],
         &ctx.binding,
     );
+    // 10g-14б: attribute the packet to the resolved profile whose
+    // technique chain APPLIED (the engine counts).
+    if handles.applied {
+        *ctx.desync_attribution_out = Some(idx);
+    }
     (verdict, handles.mod_len)
 }
 

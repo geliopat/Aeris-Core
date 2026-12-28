@@ -465,6 +465,18 @@ fn auto_hostlist_learning_cycle_full_engine() {
         stats.packets_dropped, 0,
         "connection 1 must NOT be tampered (the negative check vetoes)"
     );
+    // 10g-14б: атрибуция — соединение 1 не дало НИ ОДНОГО применения
+    // техники (veto на CH/ретранс, ранний выход на SYN/DNS).
+    // 4 профиля: DnsFeed (n=1), Auto Learn (n=2), хвостовой пустой
+    // (n=3, «noname») и импликант `no_action` (n=0 — паритетный
+    // финальный блок парсера, args.rs:1232).
+    let attr = engine.profile_attribution();
+    assert_eq!(attr.len(), 4);
+    assert!(
+        attr.iter()
+            .all(|a| a.desync_fires == 0 && a.desync_drops == 0),
+        "connection 1: the veto must leave the attribution clean (got {attr:?})"
+    );
     // RST-инъекция при пороге (RETRANS_RESET деф. true) — в записях.
     assert!(
         !transport.borrow().sent.is_empty(),
@@ -484,6 +496,28 @@ fn auto_hostlist_learning_cycle_full_engine() {
     assert!(
         transport.borrow().sent.len() > sent_before,
         "the desync pieces ride the rawsend injections"
+    );
+    // 10g-14б: атрибуция «какая стратегия сработала» — профиль
+    // обучения (n=2, «Auto Learn») применил технику ровно один раз
+    // (CH соединения 2) и получил DROP; остальные профили (DnsFeed
+    // без вызовов, хвостовой пустой, `no_action` без десинхр-цепочки)
+    // — ноль.
+    let attr = engine.profile_attribution();
+    assert_eq!(attr[0].n, 1);
+    assert_eq!(attr[0].name, "DnsFeed");
+    assert_eq!(attr[0].desync_fires, 0, "DnsFeed carries no calls");
+    assert_eq!(attr[1].n, 2);
+    assert_eq!(attr[1].name, "Auto Learn");
+    assert_eq!(
+        attr[1].desync_fires, 1,
+        "the learned profile fired exactly once (connection 2 CH)"
+    );
+    assert_eq!(attr[1].desync_drops, 1, "the fired packet dropped");
+    assert!(
+        attr[2..]
+            .iter()
+            .all(|a| a.desync_fires == 0 && a.desync_drops == 0),
+        "the trailing/implant profiles stay clean (got {attr:?})"
     );
 }
 
@@ -582,6 +616,14 @@ fn auto_hostlist_no_retransmissions_no_learning() {
     assert_eq!(
         stats.packets_dropped, 0,
         "without the threshold the host stays untampered"
+    );
+    // 10g-14б: атрибуция чиста — техника не применялась НИ РАЗУ
+    // (хост не обучен, veto держит оба соединения).
+    let attr = engine.profile_attribution();
+    assert!(
+        attr.iter()
+            .all(|a| a.desync_fires == 0 && a.desync_drops == 0),
+        "below the threshold the attribution stays clean (got {attr:?})"
     );
     // файл авто-листа пуст (создан пробой, но append не было).
     let content = fs::read_to_string(&auto_file).expect("the auto file exists (probe)");

@@ -3600,6 +3600,15 @@ pub struct DesyncHandles<'a> {
     pub mod_buf: &'a mut [u8],
     /// Parity `len_mod_pkt` (updated by a successful reconstruct).
     pub mod_len: usize,
+    /// 10g-14б instrumentation (divergence class — the parity struct
+    /// gains ONE output field): TRUE once the driver INVOKED a
+    /// technique (`call_technique` — parity :1099-1129) during this
+    /// run. The pipeline lanes read it to attribute the packet to the
+    /// resolved profile (the engine's per-profile counters answer
+    /// «какая стратегия сработала» — the live-run attribution surface).
+    /// Pre-pass early exits (cutoff / empty funclist / payload
+    /// mismatch) leave it FALSE — the driver ran, nothing applied.
+    pub applied: bool,
 }
 
 /// The run-slot bundle (6д(iii-a)) — the owned slice of the play state
@@ -3941,6 +3950,10 @@ where
                 if l7_payload_match(run.l7payload, call.payload_type) {
                     // :1095
                     // parity :1099-1129: the call block.
+                    // 10g-14б: the technique INVOCATION is the
+                    // attribution signal (the engine's per-profile
+                    // counters — «какая стратегия сработала»).
+                    handles.applied = true;
                     let call_result = backend.call_technique(call, &instance, func_n);
                     // 6д(iii-b): the adoption drain FIRST — parity
                     // :1133-1142 (the SUCCESS path; the reference err
@@ -8530,6 +8543,7 @@ mod tests {
     /// Пустые пайплайн-хендлы (сервер-режим выключен, без replay).
     fn mk_handles<'a>(buf: &'a mut [u8]) -> DesyncHandles<'a> {
         DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -8576,8 +8590,11 @@ mod tests {
             ),
             VERDICT_PASS
         );
+        // 10g-14б: ранний выход НЕ атрибутируется (техника не вызвана).
+        assert!(!handles.applied, "cutoff early exit must not apply");
         // OUT-направление + IN-флаг → НЕ быстрый путь (OUT-флаг не ставлен)
         // → техники вызываются (диапазоны ALWAYS).
+        handles.applied = false;
         let v = lua_desync_run(
             &mut mock,
             DesyncRun::from_ps(&ps),
@@ -8590,6 +8607,8 @@ mod tests {
         assert_eq!(v, VERDICT_PASS);
         assert_eq!(mock.calls.len(), 1);
         assert!(mock.prepared.is_some());
+        // 10g-14б: факт вызова техники — сигнал атрибуции.
+        assert!(handles.applied, "technique invocation sets applied");
     }
 
     #[test]
@@ -8620,6 +8639,8 @@ mod tests {
         );
         assert!(mock.prepared.is_none());
         assert!(mock.calls.is_empty());
+        // 10g-14б: пустой funclist → ни одного применения (атрибуция чиста).
+        assert!(!handles.applied);
     }
 
     #[test]
@@ -8946,6 +8967,7 @@ mod tests {
         ps.track_key = Some(key_a);
         let mut buf = [0u8; 8];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -8989,6 +9011,7 @@ mod tests {
         ps2.tpos = Some(positions_with_pc(10, 20));
         ps2.track_key = Some(key2);
         let mut handles2 = DesyncHandles {
+            applied: false,
             server: true,
             ifin: None,
             ifout: None,

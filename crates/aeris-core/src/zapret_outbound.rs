@@ -660,6 +660,25 @@ pub struct EngineStats {
     pub reload_errors: u64,
 }
 
+/// 10g-14б: one profile's attribution counters (the parallel slice of
+/// [`ZapretEngine::profile_attribution`]). `n`/`name` carry the
+/// profile identity (parity `dp->n`/PROFILE_NAME — the 1-based
+/// number, nfqws.c:2364).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileAttribution {
+    /// The profile number (1-based; parity `dp->n`).
+    pub n: u32,
+    /// The profile name (`--name`, `noname` when absent — the
+    /// engine-log discipline).
+    pub name: String,
+    /// Technique-chain invocations attributed to the profile (the
+    /// pipeline out-slot fires when a technique APPLIED — the
+    /// pre-pass early exits do not count).
+    pub desync_fires: u64,
+    /// DROP verdicts on the packets attributed to the profile.
+    pub desync_drops: u64,
+}
+
 /// One engine loop step's outcome (the runtime drives the step grid —
 /// D-g2d).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -718,6 +737,12 @@ pub struct ZapretEngine {
     ipcache: IpCache,
     fail_pools: Vec<HostFailPool>,
     last_purge: Vec<u64>,
+    /// 10g-14б: per-profile attribution counters (parallel to
+    /// `profiles`) — the «какая стратегия сработала» answer surface:
+    /// technique-chain invocations attributed via the pipeline
+    /// out-slot + the DROP verdicts on the attributed packets.
+    profile_desync_fires: Vec<u64>,
+    profile_desync_drops: Vec<u64>,
     transport: Rc<RefCell<dyn PacketTransport>>,
     sink: DivertSink,
     timer_clock: TimerClock,
@@ -951,6 +976,9 @@ impl ZapretEngine {
         // 7. the per-profile parallel state.
         let fail_pools = vec![HostFailPool::new(); profiles.len()];
         let last_purge = vec![0u64; profiles.len()];
+        // 10g-14б: the per-profile attribution counters.
+        let profile_desync_fires = vec![0u64; profiles.len()];
+        let profile_desync_drops = vec![0u64; profiles.len()];
         Ok(Self {
             settings: settings.clone(),
             args,
@@ -963,6 +991,8 @@ impl ZapretEngine {
             ipcache: IpCache::new(),
             fail_pools,
             last_purge,
+            profile_desync_fires,
+            profile_desync_drops,
             sink: DivertSink {
                 transport: transport.clone(),
             },
@@ -1007,6 +1037,27 @@ impl ZapretEngine {
     #[must_use]
     pub fn stats(&self) -> &EngineStats {
         &self.stats
+    }
+
+    /// 10g-14б: the per-profile attribution counters (parallel to the
+    /// engine profile list) — the «какая стратегия сработала» answer
+    /// surface for the live runs. The counters read the pipeline
+    /// attribution out-slot: a technique chain APPLIED under the
+    /// profile ([`desync_fires`]) + the DROP verdicts on the
+    /// attributed packets ([`desync_drops`]).
+    #[must_use]
+    pub fn profile_attribution(&self) -> Vec<ProfileAttribution> {
+        self.profiles
+            .iter()
+            .zip(self.profile_desync_fires.iter())
+            .zip(self.profile_desync_drops.iter())
+            .map(|((profile, fires), drops)| ProfileAttribution {
+                n: profile.n,
+                name: profile.name.clone().unwrap_or_else(|| "noname".to_owned()),
+                desync_fires: *fires,
+                desync_drops: *drops,
+            })
+            .collect()
     }
 
     /// One engine loop step (D-g2d — the nfqws.c:549-615 order):
@@ -1107,6 +1158,9 @@ impl ZapretEngine {
         // 10g-13: the auto-hostlist event out-slot (AT MOST ONE per
         // packet — the pipeline contract).
         let mut auto_out = Option::<AutoHostlistOutcome>::None;
+        // 10g-14б: the desync attribution out-slot (AT MOST ONE per
+        // packet — the same discipline).
+        let mut desync_attr = None;
         let mut ctx = PipelineCtx {
             // The shared conntrack pool (the Lua host family + the
             // pipeline share it through the binding — pipeline header
@@ -1134,6 +1188,7 @@ impl ZapretEngine {
             ipcache_lifetime: u64::from(self.args.ipcache_lifetime),
             now: self.now,
             auto_hostlist_out: &mut auto_out,
+            desync_attribution_out: &mut desync_attr,
         };
         let (verdict, modlen) = dpi_desync_packet(
             &mut ctx,
@@ -1150,6 +1205,19 @@ impl ZapretEngine {
         // the engine-side registry integration lands here, after the
         // play; the verdict is unaffected either way).
         self.consume_auto_hostlist(auto_out);
+        // 10g-14б: consume the attribution event — the technique
+        // chain applied under the reported profile; the DROP verdict
+        // on the attributed packet counts towards the profile too.
+        if let Some(idx) = desync_attr {
+            if let Some(slot) = self.profile_desync_fires.get_mut(idx) {
+                *slot += 1;
+            }
+            if (verdict & VERDICT_MASK) == VERDICT_DROP
+                && let Some(slot) = self.profile_desync_drops.get_mut(idx)
+            {
+                *slot += 1;
+            }
+        }
         self.apply_verdict(verdict, modlen, meta.len);
     }
 

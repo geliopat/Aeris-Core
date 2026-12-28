@@ -3496,6 +3496,7 @@ mod tests {
         ps.track_key = has_track.then_some(key);
         let mut buf = [0u8; 64];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -3691,6 +3692,7 @@ mod tests {
         let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -3747,6 +3749,7 @@ mod tests {
         let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -3797,6 +3800,7 @@ mod tests {
         let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -3858,6 +3862,7 @@ mod tests {
         // 1) TCP-поверхность: None → nil.
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -3883,6 +3888,7 @@ mod tests {
         run.decrypt_data = Some(b"hello-bytes");
         let mut buf2 = [0u8; 32];
         let mut handles2 = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -3936,6 +3942,7 @@ mod tests {
             let ps = mk_ps(&dp, None);
             let mut buf = [0u8; 32];
             let mut handles = DesyncHandles {
+                applied: false,
                 server: false,
                 ifin: None,
                 ifout: None,
@@ -3988,6 +3995,7 @@ mod tests {
             let ps = mk_ps(&dp, None);
             let mut buf = [0u8; 32];
             let mut handles = DesyncHandles {
+                applied: false,
                 server: false,
                 ifin: None,
                 ifout: None,
@@ -4027,6 +4035,7 @@ mod tests {
         let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -4097,6 +4106,7 @@ mod tests {
         ps.l7payload = L7Payload::Unknown;
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -4156,6 +4166,7 @@ mod tests {
         let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -4224,6 +4235,7 @@ mod tests {
         let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -4307,6 +4319,7 @@ mod tests {
         ps.l7proto = L7Proto::Tls;
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: Some("eth0"),
             ifout: Some(""),
@@ -4394,6 +4407,7 @@ mod tests {
         ps.track_key = Some(key);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -4468,6 +4482,7 @@ mod tests {
         ps.track_key = Some(key);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -4546,6 +4561,7 @@ mod tests {
         ps.track_key = Some(key);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             // server=true, b_incoming=false (the run below) →
             // server ^ b_incoming = 1 → direct=server (parity :1765)
             server: true,
@@ -4602,6 +4618,7 @@ mod tests {
         ps.track_key = Some(key);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -4717,6 +4734,7 @@ mod tests {
         let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -4807,6 +4825,7 @@ mod tests {
         let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -4852,6 +4871,7 @@ mod tests {
         let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 64];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -4902,6 +4922,7 @@ mod tests {
         let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 32];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -4947,6 +4968,7 @@ mod tests {
         let ps = mk_ps(&dp, None);
         let mut buf = [0u8; 64];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -6527,6 +6549,7 @@ mod tests {
         ps.track_key = has_track.then_some(key);
         let mut buf = [0u8; 64];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
@@ -6569,6 +6592,7 @@ mod tests {
         let ps = mk_ps(&dp, None); // trackless
         let mut buf = [0u8; 64];
         let mut handles = DesyncHandles {
+            applied: false,
             server: false,
             ifin: None,
             ifout: None,
