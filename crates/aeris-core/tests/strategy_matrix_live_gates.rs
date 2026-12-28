@@ -264,6 +264,46 @@ fn prepare_writable(lists: &Path) -> PathBuf {
 // the token rewrite (the harness configuration surface)
 // ---------------------------------------------------------------------------
 
+/// 10g-16к (паритет-гэп EXP1, живой вердикт 29.12): маппинг имён блобов
+/// BAT/GUI на глобалы blobs.lua. WHY: z2gui-kinlay0 BAT ссылается на
+/// `tls_steamchat` (CH steam-chat.com), тогда как наша фикстура blobs.lua
+/// регистрирует `tls_steam_chat` (ТЕ ЖЕ байты: tls_clienthello_steam_chat_com.bin).
+/// Референс резолвит имя из встроенных блобов (строки в zapret2.exe/
+/// zapret2-svc.exe — blobs.lua у рефа НЕТ), а наш `blob()` кидает
+/// `blob 'tls_steamchat' unavailable`; ошибка в члене цепочки ОБРИВАЕТ
+/// её хвост (хост PASS-ит пакет): у EXP1 обе ловящие discord.com цепочки
+/// (domain tls + ip tls) умирали до multisplit → Discord-gateway не
+/// грузился (референс на том же BAT грузит). Маппинг на те же байты —
+/// тот же приём, что discord_udp/active_discord (10g-16е).
+/// Прочие имена корпуса без байтов в фикстурах (ch_clone/tls_mail/
+/// tls_retext) НЕ маппятся — задокументированы как known-gap в гейте
+/// corpus_blob_names_resolve_after_adaptation.
+fn adapt_blob_names(token: &str) -> String {
+    token
+        .replace("blob=discord_udp", "blob=ACTIVE_DISCORD")
+        .replace("blob=game_udp", "blob=ACTIVE_GAME")
+        .replace("blob=active_discord", "blob=ACTIVE_DISCORD")
+        .replace("blob=active_game", "blob=ACTIVE_GAME")
+        .replace("blob=tls_steamchat", "blob=tls_steam_chat")
+}
+
+/// Все значения `blob=NAME` из токена (NAME — ASCII-буквы/цифры/`_` до `:`
+/// или конца строки). HEX-значения (`0x...`) возвращаются как есть —
+/// фильтрует вызывающий; `@file`-спеки дают пустое значение (отсев).
+fn extract_blob_names(token: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for (idx, _) in token.match_indices("blob=") {
+        let name: String = token[idx + 5..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn rewrite_tokens(
     tokens: &[String],
     lists: &Path,
@@ -361,13 +401,9 @@ fn rewrite_tokens(
             // через blobs.lua знает только ВЕРХНИЙ → без маппинга техника
             // ошибалась (`blob 'active_discord' unavailable`) и умирала
             // тихим PASS. Маппинг на те же байты.
-            out.push(
-                token
-                    .replace("blob=discord_udp", "blob=ACTIVE_DISCORD")
-                    .replace("blob=game_udp", "blob=ACTIVE_GAME")
-                    .replace("blob=active_discord", "blob=ACTIVE_DISCORD")
-                    .replace("blob=active_game", "blob=ACTIVE_GAME"),
-            );
+            // 10g-16к: цепочка вынесена в adapt_blob_names (+
+            // tls_steamchat→tls_steam_chat — паритет-гэп EXP1).
+            out.push(adapt_blob_names(token));
             continue;
         }
         if let Some(rest) = token.strip_prefix("--lua-init=@lua\\") {
@@ -791,4 +827,89 @@ fn strategy_matrix_rewrite_dry_grammar() {
     // пустое/пробельное значение — токен НЕ добавляется (skip-дисциплина).
     let args = rewrite_tokens(&probe.tokens, lists, lua, writable, Some("  "));
     assert!(!args.iter().any(|t| t.starts_with("--debug")));
+}
+
+/// 10g-16к: системный гейт против рассинхрона имён блобов (класс EXP1).
+/// WHY: тихая ошибка `blob() unavailable` в члене цепочки ОБРИВАЕТ её хвост
+/// (хост PASS-ит пакет — без единой строки в DLOG-ленте), живой вердикт
+/// расходится с референсом невидимо для ленты. Гейт: каждое `blob=NAME` из
+/// корпуса ПОСЛЕ adapt_blob_names должно резолвиться в известное имя —
+/// глобалы шаблона blobs.lua ∪ встроенные константы движка (fake_default_*)
+/// ∪ пер-стратегийный инлайн-оверлей (--blob=NAME:0x..., 10g-16в).
+/// Known-gap (нет байтов в фикстурах/bin — TODO журнала): ch_clone/tls_mail/
+/// tls_retext; задевают EXP2/EXP3/EXP5 и ch_clone-слои CIRCULAR/CIRCULAR1
+/// (последние верифицированы живьём: Discord/YouTube несли другие цепочки).
+#[test]
+fn corpus_blob_names_resolve_after_adaptation() {
+    let builtins = ["fake_default_tls", "fake_default_http", "fake_default_quic"];
+    let known_gap = ["ch_clone", "tls_mail", "tls_retext"];
+
+    // глобалы blobs.lua: записи шаблона `local blobs = { NAME = "file.bin" }`.
+    let blobs_src =
+        std::fs::read_to_string(lua_dir().join("blobs.lua")).expect("the blobs.lua fixture");
+    let mut known: Vec<String> = builtins.iter().map(|s| (*s).to_owned()).collect();
+    let mut in_template = false;
+    for line in blobs_src.lines() {
+        let t = line.trim();
+        if t.starts_with("local blobs = {") {
+            in_template = true;
+            continue;
+        }
+        if !in_template {
+            continue;
+        }
+        if t.starts_with('}') {
+            break;
+        }
+        if let Some((name, _)) = t.split_once('=') {
+            let name = name.trim();
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                known.push(name.to_owned());
+            }
+        }
+    }
+
+    let corpus = load_corpus(&corpus_path());
+    let mut gaps: Vec<String> = Vec::new();
+    for entry in &corpus {
+        // инлайн-оверлей-имена стратегии (--blob=NAME:0x...): харнесс
+        // синтезирует их глобалом после blobs.lua (10g-16в).
+        let mut inline: Vec<String> = Vec::new();
+        for token in &entry.tokens {
+            if let Some((name, _val)) = token
+                .strip_prefix("--blob=")
+                .and_then(|s| s.split_once(':'))
+                .filter(|(_, v)| v.starts_with("0x"))
+            {
+                inline.push(name.to_owned());
+            }
+        }
+        for token in &entry.tokens {
+            if !token.starts_with("--lua-desync=") {
+                continue;
+            }
+            for name in extract_blob_names(&adapt_blob_names(token)) {
+                if name.starts_with("0x") {
+                    continue; // HEX-значение — не имя глобала
+                }
+                let ok = known.iter().any(|g| g == &name)
+                    || inline.iter().any(|g| g == &name)
+                    || known_gap.contains(&name.as_str());
+                if !ok {
+                    gaps.push(format!("{}: blob '{}'", entry.ident, name));
+                }
+            }
+        }
+    }
+    assert!(
+        gaps.is_empty(),
+        "нерезолвящиеся blob-имена корпуса (класс дивергенции EXP1):\n{}",
+        gaps.join("\n")
+    );
+    eprintln!(
+        "blob-name gate: {} стратегий, {} известных имён, gap {}",
+        corpus.len(),
+        known.len(),
+        known_gap.len()
+    );
 }

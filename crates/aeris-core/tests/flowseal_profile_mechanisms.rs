@@ -1450,6 +1450,53 @@ fn run_tcp_host_drop_with_tape(
     (stats.packets_dropped, transport.borrow().sent.len(), tape)
 }
 
+/// РЕПРО EXP1 (живой паритет-гэп 29.12, закрыт 10g-16к): точная
+/// domain-tls-цепочка корпуса Z2GUI_GENERAL_EXP1 (`fake:tls_steam_chat:
+/// tls_mod=rnd,dupsid,sni=steam-chat.com` + `multisplit:pos=2`).
+/// ROOT CAUSE живой дивергенции: BAT ссылается на `blob=tls_steamchat`,
+/// фикстура blobs.lua регистрирует `tls_steam_chat` → `blob()` кидает
+/// ошибку → хвост цепочки обрывается (хост PASS-ит пакет) → Discord-
+/// gateway не грузился (референс резолвит имя из встроенных блобов).
+/// Фикс: маппинг имён в харнессе (adapt_blob_names); репро использует
+/// АДПАТИРОВАННОЕ имя и докаывает ЭФФЕКТ техники (rawsend_result в
+/// ленте), а не только механику дроп/посылки реассемблирования.
+#[test]
+fn exp1_domain_tls_chain_fires_on_segmented_ch() {
+    let (_lists, writable) = fixture_dirs("domain-tls-exp1");
+    let lua = lua_dir();
+    let tokens = tcp_profile_tokens(
+        &writable,
+        &lua,
+        &[
+            "--debug",
+            "--name=domain tls",
+            "--filter-tcp=80,443",
+            "--hostlist-domains=discord.com",
+            "--payload=tls_client_hello",
+            "--lua-desync=fake:blob=tls_steam_chat:tls_mod=rnd,dupsid,sni=steam-chat.com:repeats=6:tcp_ts=-600000",
+            "--lua-desync=multisplit:pos=2",
+            "--new",
+        ],
+    );
+    let ch = tls_ch_record_sni(b"discord.com");
+    let (dropped, sent, tape) = run_tcp_host_drop_with_tape(&ch, ch.len() / 2, tokens);
+    for line in &tape {
+        eprintln!("DIAG TAPE | {line}");
+    }
+    assert!(
+        dropped >= 1,
+        "EXP1 domain tls: multisplit must drop the original CH (got dropped={dropped})"
+    );
+    assert!(
+        sent >= 1,
+        "EXP1 domain tls: the fake/multisplit pieces ride the rawsend (got sent={sent})"
+    );
+    assert!(
+        tape.iter().any(|l| l.contains("rawsend_result=true")),
+        "EXP1 domain tls: the fake technique must inject (no rawsend_result=true in the tape)"
+    );
+}
+
 /// РЕПРО №1: точная ALT15-цепочка (fake + multisplit) на CH > MSS,
 /// розложенном на 2 сегмента. Ожидание паритета: multisplit стреляет
 //  на replay-прогоне — оригинал ДРОПИТСЯ.
