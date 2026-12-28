@@ -8,9 +8,12 @@
 //!
 //! ## Корпус
 //!
-//! 64 стратегии (фикстура
+//! 45 стратегии (фикстура
 //! `aeris-dpi/tests/fixtures/strategy-corpus.json` — провенанс в
-//! `_provenance` фикстуры: Flowseal `25e5ea9` 24 BAT + z2gui
+//! `_provenance` фикстуры. 10g-16г (решение владельца): в корпусе
+//! ТОЛЬКО стратегии из zapret2-gui — Flowseal `25e5ea9` 5 встроенных
+//! BAT (ALT/ALT11/General/FAKE TLS AUTO/Simple Fake; остальные 19
+//! Flowseal-вариантов удалены — в gui отсутствуют) + z2gui
 //! `351bff4` kinlay0 26 BAT + z2gui `351bff4` Lua 14 (транскрипция
 //! `Supervisor::build_lua_preset_args` FULL-режим,
 //! supervisor.rs:3135-3575 + обвязка --lua-init :2950-2995;
@@ -245,31 +248,56 @@ fn prepare_writable(lists: &Path) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 fn rewrite_tokens(tokens: &[String], lists: &Path, lua: &Path, writable: &Path) -> Vec<String> {
-    let mut out = vec![
+    // 10g-16в (диагностика паритета): AERIS_ZAPRET_MATRIX_NO_DNSFEED=1 —
+    // РЕФЕРЕНСНО-ПОДОБНЫЙ конфиг: убирает отклонение харнесса
+    // (--wf-udp-in=53 + --ipcache-hostname=1 + профиль DnsFeed). WHY:
+    // оригинальный BAT (Flowseal 25e5ea9) НЕ захватывает DNS-входящий —
+    // хостнейм только из SNI/QUIC-извлечения; первый ClientHello
+    // матчится IP-профилем (ipset), а не hostlist-профилем. A/B-сравнение
+    // атрибуции профилей показывает, переставляет ли DNS-фид матчинг
+    // (другая техника на том же трафике = кандидат parity gap).
+    let no_dnsfeed = std::env::var("AERIS_ZAPRET_MATRIX_NO_DNSFEED").is_ok();
+    // 10g-16в: инлайн HEX-блобы из дропнутых `--blob=NAME:0x...` спеков.
+    let mut inline_blobs: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    if !no_dnsfeed {
         // the DNS-feed capture (the harness configuration — the header
         // doc; the hostlist strategies need a hostname source).
-        "--wf-udp-in=53".to_owned(),
-        "--ipcache-hostname=1".to_owned(),
-        format!("--writable={}", writable.display()),
-        // blobs.lua (the main-harness precedent): the blob globals the
-        // Lua strategies reference; io.open confinement = the writable
-        // dir (prepare_writable carries the real bytes). Harmless for
-        // the BAT rows (their streams reference no such globals).
-        format!("--lua-init=@{}", lua.join("blobs.lua").display()),
-    ];
+        out.push("--wf-udp-in=53".to_owned());
+        out.push("--ipcache-hostname=1".to_owned());
+    }
+    out.push(format!("--writable={}", writable.display()));
+    // blobs.lua (the main-harness precedent): the blob globals the
+    // Lua strategies reference; io.open confinement = the writable
+    // dir (prepare_writable carries the real bytes). Harmless for
+    // the BAT rows (their streams reference no such globals).
+    out.push(format!("--lua-init=@{}", lua.join("blobs.lua").display()));
     for token in tokens {
         // the user-list tokens: dropped (the pinned repo lacks them —
         // the main-harness precedent).
         if token.contains("-user.txt") {
             continue;
         }
-        // the `--blob=` CLI specs: DROPPED — blob CONTENT loading is
-        // the deferred EngineArgs surface (BlobContentDeferred, 10g-6:
-        // the build fails closed instead of degrading silently). The
-        // blobs.lua global-var mechanism replaces them (the same
-        // deviation the main harness takes), so the desync references
-        // below are renamed onto the blobs.lua globals.
-        if token.starts_with("--blob=") {
+        // the `--blob=` CLI specs: DROPPED from the engine args — blob
+        // CONTENT loading is the deferred EngineArgs surface
+        // (BlobContentDeferred, 10g-6: the build fails closed instead
+        // of degrading silently). The blobs.lua global-var mechanism
+        // replaces them (the same deviation the main harness takes),
+        // so the desync references below are renamed onto the blobs.lua
+        // globals.
+        // 10g-16в (диагностика паритета, паритет-гэп «zero4»): HEX-спеки
+        // (`--blob=NAME:0x...`) КАПТУРИРУЮТСЯ и синтезируются оверлей-глобалом
+        // (blobs.lua их НЕ содержит — они инлайн в оригинальном BAT; winws
+        // получает их как аргумент). WHY: дроп без замены убивал технику
+        // (`fake:blob=zero4` → глобал nil → ошибка вызова → PASS): 10 из
+        // 14 «рабочих» Flowseal-стратегий теряли YouTube-путь. @FILE-спеки
+        // не трогем — их покрывает rename-маппинг на глобалы blobs.lua.
+        if let Some(spec) = token.strip_prefix("--blob=") {
+            // HEX-спеки (`NAME:0x...`) — в оверлей; @FILE-спеки не трогаем.
+            let is_hex = |v: &&str| v.starts_with("0x") && v.len() > 2 && v.len().is_multiple_of(2);
+            if let Some((name, val)) = spec.split_once(':').filter(|(_, v)| is_hex(v)) {
+                inline_blobs.push((name.to_owned(), val.to_owned()));
+            }
             continue;
         }
         if token.starts_with("--lua-desync=") {
@@ -302,14 +330,46 @@ fn rewrite_tokens(tokens: &[String], lists: &Path, lua: &Path, writable: &Path) 
             out.push(token.clone());
         }
     }
+    // 10g-16в: оверлей инлайн-блобов (ПОСЛЕ blobs.lua — глобалы с тем же
+    // именем не конфликтуют: blobs.lua их не определяет). Файл живёт в
+    // writable (ta же io-конфайнмент, что у блобов).
+    if !inline_blobs.is_empty() {
+        let mut overlay = String::from(
+            "-- blobs-inline-overlay.lua (harness, 10g-16в): инлайн HEX-блобы\n-- из дропнутых `--blob=NAME:0x...` спеков оригинального BAT.\n",
+        );
+        for (name, val) in &inline_blobs {
+            let hex = &val[2..];
+            let bytes: Vec<String> = hex
+                .as_bytes()
+                .chunks(2)
+                .map(|p| {
+                    let s = std::str::from_utf8(p).expect("hex ascii");
+                    format!("string.char(0x{})", s)
+                })
+                .collect();
+            overlay.push_str(&format!("_G[{name:?}] = {}\n", bytes.join(", ")));
+        }
+        // dry-гейт крутится с плейсхолдер-путями (каталога нет): токен
+        // --lua-init уходит в грамматику, а ПИСЬМО — только когда
+        // writable реально существует (живой прогон: prepare_writable).
+        let overlay_path = writable.join("blobs-inline-overlay.lua");
+        if writable.is_dir() {
+            std::fs::write(&overlay_path, overlay).expect("write the inline-blob overlay");
+        }
+        out.push(format!("--lua-init=@{}", overlay_path.display()));
+    }
     // the DnsFeed aux profile LAST (the strategy profiles keep the
     // first-match order; DnsFeed carries NO desync actions — parity
     // desync.c:981, the packet rides through unchanged).
-    out.extend([
-        "--name=DnsFeed".to_owned(),
-        "--filter-udp=53".to_owned(),
-        "--new".to_owned(),
-    ]);
+    // NO_DNSFEED (10g-16в): the profile is SKIPPED — the reference-
+    // like config has no DNS capture at all (the original BAT).
+    if !no_dnsfeed {
+        out.extend([
+            "--name=DnsFeed".to_owned(),
+            "--filter-udp=53".to_owned(),
+            "--new".to_owned(),
+        ]);
+    }
     out
 }
 
@@ -597,8 +657,9 @@ fn strategy_matrix_rewrite_dry_grammar() {
     let corpus = load_corpus(&corpus_path());
     assert_eq!(
         corpus.len(),
-        64,
-        "the pinned corpus carries 50 BAT + 14 Lua strategies"
+        45,
+        "the pinned corpus carries 31 BAT + 14 Lua strategies (10g-16г: \
+         только стратегии из zapret2-gui)"
     );
 
     // Плейсхолдер-пути (рерайт просто подставляет префиксы — значения
@@ -622,7 +683,7 @@ fn strategy_matrix_rewrite_dry_grammar() {
         failures.join("\n")
     );
     eprintln!(
-        "dry grammar gate: {}/64 rewritten streams parse",
+        "dry grammar gate: {}/45 rewritten streams parse",
         corpus.len()
     );
 }
