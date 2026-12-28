@@ -66,6 +66,16 @@ ctr = "=0.9.2"
 ghash = "=0.5.1"
 aws-lc-rs = "=1.20.0"
 
+# Slice 10g-5б (stage 10 CONTRACT): get_ifaddrs host function (parity
+# lua.c:3163-3330) — the Windows IP Helper API enumeration boundary.
+# Workspace path edge aeris-dpi -> aeris-iphlpapi (the C.2a boundary
+# precedent shared with aeris-core): ZERO new graph nodes; the
+# boundary crate compiles to a fail-closed stub on non-Windows
+# targets, so the registration surface stays identical across
+# targets — see docs/DEPENDENCY-POLICY.md «Учёт новых рёбер графа —
+# aeris-dpi (DPI, этап 10, подъединица 10g-5б)».
+aeris-iphlpapi = { version = "=0.1.0", path = "../aeris-iphlpapi" }
+
 # Slice 10a (stage 10 CONTRACT): parameter/profile model + winws2
 # strategy grammar only. Capture (WinDivert FFI) and the Lua runtime
 # land in later slices (10d/10c) with their own dependency

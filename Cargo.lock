@@ -137,6 +137,7 @@ dependencies = [
 name = "aeris-dpi"
 version = "0.1.0"
 dependencies = [
+ "aeris-iphlpapi",
  "aes",
  "aes-gcm",
  "aws-lc-rs",

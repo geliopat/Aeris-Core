@@ -399,6 +399,13 @@ pub mod lua;
 // nodes; decision D-g6-разрешение: HKDF — RFC 5869 transcription,
 // GCM — manual NIST SP 800-38D construction over ghash+aes).
 pub mod lua_crypto;
+// 10g-5б (D-g7): the get_ifaddrs host function (parity lua.c:
+// 3163-3330 + helpers.c mask grammar) — the last 10c stub name left
+// the list; the registry surface is fully real. Raw enumeration rides
+// the aeris-iphlpapi boundary (additive adapters_full — zero new
+// graph nodes); ALL byte-shaping (netmask/broadcast grammar, field
+// presence, winws2 key form) lives here, testable synthetically.
+pub mod lua_ifaddrs;
 pub mod lua_runtime;
 pub mod packet_queue;
 pub mod pipeline;

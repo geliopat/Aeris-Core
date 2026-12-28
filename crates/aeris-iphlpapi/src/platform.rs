@@ -69,6 +69,67 @@ pub enum IphlpapiError {
     ConvertIdentifier(i32),
 }
 
+/// One unicast address record of the full enumeration surface
+/// (10g-5б get_ifaddrs parity): the RAW shape the boundary reports —
+/// family, address bytes and prefix length; the byte-shaping
+/// (netmask/broadcast grammar, field presence) is the Lua surface's
+/// decision, so the boundary stays domain-agnostic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnicastAddrInfo {
+    /// `sa_family` of the record's `lpSockaddr` (AF_INET=2 /
+    /// AF_INET6=23; other values pass through — a null
+    /// `lpSockaddr` reports 0 with empty [`Self::addr`], the
+    /// defensive shape: the reference would dereference null).
+    pub family: u16,
+    /// Raw address bytes exactly as the sockaddr memory lays them
+    /// out: 4 (v4, network order) / 16 (v6); empty for other
+    /// families or a null pointer.
+    pub addr: Vec<u8>,
+    /// `OnLinkPrefixLength` as reported by the API (u8 — values
+    /// above the family bound pass through; the consumer decides).
+    pub prefix_len: u8,
+}
+
+/// Full adapter record (the 10g-5б get_ifaddrs parity surface):
+/// every field the reference walk (`lua.c:3165-3243`) consumes plus
+/// the unicast address chain. Additive to [`AdapterInfo`] — the TUN
+/// lifecycle enumeration stays untouched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterFullInfo {
+    /// Adapter device name (Windows `AdapterName`, ANSI — the
+    /// reference `guid` field).
+    pub guid: String,
+    /// Physical address bytes (`PhysicalAddress[0..len]`; empty when
+    /// the length is 0 — the reference emits the field conditionally).
+    pub phys: Vec<u8>,
+    /// Interface index (`IfIndex`).
+    pub if_index: u32,
+    /// IPv6 interface index (`Ipv6IfIndex`).
+    pub ipv6_if_index: u32,
+    /// Adapter flags (`Flags`).
+    pub flags: u32,
+    /// Operational status == `IfOperStatusUp`.
+    pub oper_up: bool,
+    /// Interface MTU (`Mtu`).
+    pub mtu: u32,
+    /// Interface type (`IfType`).
+    pub if_type: u32,
+    /// Transmit link speed, bits per second (`TransmitLinkSpeed`).
+    pub speed_xmit: u64,
+    /// Receive link speed, bits per second (`ReceiveLinkSpeed`).
+    pub speed_recv: u64,
+    /// IPv4 metric (`Ipv4Metric`).
+    pub metric4: u32,
+    /// IPv6 metric (`Ipv6Metric`).
+    pub metric6: u32,
+    /// Connection type (`ConnectionType`, `NET_IF_CONNECTION_TYPE`).
+    pub connection_type: i32,
+    /// Tunnel type (`TunnelType`, `TUNNEL_TYPE`).
+    pub tunnel_type: i32,
+    /// The unicast address chain (`FirstUnicastAddress` walk).
+    pub unicast: Vec<UnicastAddrInfo>,
+}
+
 /// One enumerated network adapter (the enumeration subset the TUN
 /// lifecycle consumes; the boundary stays domain-agnostic — filtering
 /// is the domain side's decision).
@@ -176,6 +237,177 @@ pub fn adapters() -> Result<Vec<AdapterInfo>, IphlpapiError> {
     Ok(out)
 }
 
+/// Full adapter enumeration with the unicast address chain
+/// (10g-5б get_ifaddrs parity surface — additive to [`adapters`]).
+///
+/// Call grammar (parity the reference walk, clean-room): the sizing
+/// call with a NULL buffer MUST report `ERROR_BUFFER_OVERFLOW` — any
+/// other result refuses fail-closed (the reference pushes nil on
+/// every non-overflow outcome); then the buffer is allocated at the
+/// reported size and the walk runs. Divergences (documented, safety
+/// model): the chain walks are step-capped (the reference walk is
+/// unbounded — a corrupted `Next` cannot loop forever here), and the
+/// physical-address length clamps to the struct field size (the OS
+/// never reports more than `MAX_ADAPTER_ADDRESS_LENGTH` = 8).
+pub fn adapters_full() -> Result<Vec<AdapterFullInfo>, IphlpapiError> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    /// Hard cap on chain walk steps (corrupted-buffer guard — the
+    /// crate safety model).
+    const MAX_WALK: usize = 4096;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+
+    // parity lua.c:3164: GAA_FLAGS = SKIP_DNS_SERVER | SKIP_MULTICAST
+    // | SKIP_ANYCAST (the DNS/multicast/anycast chains stay unfilled).
+    let flags: u32 = GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_ANYCAST;
+
+    // Sizing call (parity lua.c:3169-3170): NULL buffer, required
+    // size out; the reference proceeds ONLY on ERROR_BUFFER_OVERFLOW.
+    let mut buf_len: u32 = 0;
+    // SAFETY: NULL buffer + zero length — the sizing call writes
+    // nothing and reports the required size (Win32 contract).
+    let ret = unsafe {
+        GetAdaptersAddresses(
+            0, // AF_UNSPEC
+            flags,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut buf_len,
+        )
+    };
+    if ret != ERROR_BUFFER_OVERFLOW {
+        return Err(IphlpapiError::Api(ret as i32));
+    }
+    if buf_len == 0 {
+        // Overflow with a zero requirement: anomalous — refuse.
+        return Err(IphlpapiError::Sizing);
+    }
+
+    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+    // SAFETY: `buf` outlives the call and is passed as the adapter
+    // list buffer; `GetAdaptersAddresses` writes at most `buf_len`
+    // bytes into it (Win32 contract — the buffer is exactly the
+    // reported size).
+    let ret = unsafe {
+        GetAdaptersAddresses(
+            0, // AF_UNSPEC
+            flags,
+            std::ptr::null(),
+            buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+            &mut buf_len,
+        )
+    };
+    if ret != ERROR_SUCCESS {
+        return Err(IphlpapiError::Api(ret as i32));
+    }
+
+    let mut out: Vec<AdapterFullInfo> = Vec::new();
+    // SAFETY: the buffer holds a well-formed adapter chain per the API
+    // contract; each hop is step-capped below, so a corrupted `Next`
+    // cannot loop forever.
+    let mut cursor = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    let mut steps = 0usize;
+    while !cursor.is_null() && steps < MAX_WALK {
+        steps += 1;
+        // SAFETY: `cursor` points inside `buf` (checked by construction:
+        // it starts at the buffer base and only advances through `Next`
+        // pointers the API produced within the same buffer); the struct
+        // is fully initialized by the API on success.
+        let aa = unsafe { &*cursor };
+        // The reference reads `PhysicalAddressLength` bytes; the field
+        // holds 8 (MAX_ADAPTER_ADDRESS_LENGTH) and the OS never
+        // reports more — clamp defensively (documented divergence).
+        let phys_len = (aa.PhysicalAddressLength as usize).min(aa.PhysicalAddress.len());
+        out.push(AdapterFullInfo {
+            guid: unsafe { read_pstr(aa.AdapterName) },
+            phys: aa.PhysicalAddress[..phys_len].to_vec(),
+            // SAFETY: `Anonymous1` is the C anonymous struct union
+            // holding `{ Length, IfIndex }` (windows-sys metadata
+            // shape); the API initialized the whole struct.
+            if_index: unsafe { aa.Anonymous1.Anonymous.IfIndex },
+            ipv6_if_index: aa.Ipv6IfIndex,
+            // SAFETY: `Anonymous2` is the C anonymous union holding
+            // `Flags` (windows-sys metadata shape); the API wrote it.
+            flags: unsafe { aa.Anonymous2.Flags },
+            oper_up: aa.OperStatus == IfOperStatusUp,
+            mtu: aa.Mtu,
+            if_type: aa.IfType,
+            speed_xmit: aa.TransmitLinkSpeed,
+            speed_recv: aa.ReceiveLinkSpeed,
+            metric4: aa.Ipv4Metric,
+            metric6: aa.Ipv6Metric,
+            connection_type: aa.ConnectionType,
+            tunnel_type: aa.TunnelType,
+            unicast: unsafe { read_unicast_chain(aa.FirstUnicastAddress) },
+        });
+        cursor = aa.Next;
+    }
+    Ok(out)
+}
+
+/// Bounded walk of the unicast address chain (10g-5б parity surface):
+/// reports the RAW family + address bytes + prefix per record (the
+/// byte-shaping grammar lives on the consumer side — the boundary
+/// stays domain-agnostic).
+///
+/// # SAFETY
+/// `first` points inside the caller-owned adapter buffer (containment
+/// argued at the call site: the API produced the chain within it);
+/// each hop is step-capped, so a corrupted `Next` cannot loop
+/// forever. The `lpSockaddr` dereferences below are layout-bound by
+/// the reported family (the API fills full sockaddr structs into the
+/// buffer — Win32 contract); a null pointer reports family 0 with
+/// empty bytes (the defensive shape — the reference would crash).
+unsafe fn read_unicast_chain(first: *mut IP_ADAPTER_UNICAST_ADDRESS_LH) -> Vec<UnicastAddrInfo> {
+    const MAX_WALK: usize = 4096;
+    let mut out: Vec<UnicastAddrInfo> = Vec::new();
+    let mut cursor = first;
+    let mut steps = 0usize;
+    while !cursor.is_null() && steps < MAX_WALK {
+        steps += 1;
+        // SAFETY: `cursor` points inside the caller-owned adapter
+        // buffer; the struct is fully initialized by the API.
+        let pa = unsafe { &*cursor };
+        let lp = pa.Address.lpSockaddr;
+        let (family, addr) = if lp.is_null() {
+            (0u16, Vec::new())
+        } else {
+            // SAFETY: `lp` points inside the caller-owned buffer; the
+            // family selects the sockaddr layout the API filled. The
+            // union members (`S_un`/`u`) are read through the layout
+            // the API wrote (edition 2024: explicit unsafe blocks).
+            let family = unsafe { (*lp).sa_family };
+            let addr = match family {
+                AF_INET => unsafe {
+                    // The raw memory bytes of `s_addr` (the reference
+                    // pushes `(char*)&sin_addr` — the network-order
+                    // layout the OS filled).
+                    (&*(lp as *const SOCKADDR_IN))
+                        .sin_addr
+                        .S_un
+                        .S_addr
+                        .to_ne_bytes()
+                        .to_vec()
+                },
+                AF_INET6 => unsafe { (&*(lp as *const SOCKADDR_IN6)).sin6_addr.u.Byte.to_vec() },
+                _ => Vec::new(),
+            };
+            (family, addr)
+        };
+        out.push(UnicastAddrInfo {
+            family,
+            addr,
+            prefix_len: pa.OnLinkPrefixLength,
+        });
+        cursor = pa.Next;
+    }
+    out
+}
+
 /// Bounded read of a NUL-terminated wide string from the adapter buffer.
 ///
 /// # SAFETY
@@ -233,9 +465,10 @@ use std::net::IpAddr;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
     CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS, DeleteIpForwardEntry2,
-    DeleteUnicastIpAddressEntry, GetIpInterfaceEntry, IP_ADDRESS_PREFIX, InitializeIpForwardEntry,
-    InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
-    MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings, SetIpInterfaceEntry,
+    DeleteUnicastIpAddressEntry, GetIpInterfaceEntry, IP_ADAPTER_UNICAST_ADDRESS_LH,
+    IP_ADDRESS_PREFIX, InitializeIpForwardEntry, InitializeUnicastIpAddressEntry,
+    MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings,
+    SetIpInterfaceEntry,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
@@ -575,6 +808,42 @@ mod tests {
             assert_eq!(a.if_index, b.if_index);
             assert_eq!(a.oper_up, b.oper_up);
         }
+    }
+
+    #[test]
+    fn adapters_full_live_structural() {
+        // Live full enumeration on the dev machine (no admin rights
+        // needed for reads — the C.7d4a precedent): must succeed;
+        // structural invariants only — the exact adapter set is
+        // environment-defined (10g-5б get_ifaddrs parity surface).
+        let list = adapters_full().expect("GetAdaptersAddresses must succeed");
+        for a in &list {
+            // phys clamps to the struct field size (MAX_ADAPTER_ADDRESS_LENGTH).
+            assert!(a.phys.len() <= 8, "phys overrun: {:?}", a.phys);
+            for u in &a.unicast {
+                // The family bound the raw bytes (the boundary fills
+                // addr only for the two IP families).
+                match u.family {
+                    AF_INET => assert_eq!(u.addr.len(), 4, "v4 record: {u:?}"),
+                    AF_INET6 => assert_eq!(u.addr.len(), 16, "v6 record: {u:?}"),
+                    _ => assert!(u.addr.is_empty(), "other family carries bytes: {u:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adapters_full_agrees_with_adapters() {
+        // The two live walks report the same adapter set (indices +
+        // operational status); the GAA skip flags affect the chain
+        // filling only, never the adapter list itself. A host adapter
+        // change mid-test would flake — the window is negligible (the
+        // `enumeration_is_repeatable` precedent).
+        let full = adapters_full().expect("full walk");
+        let basic = adapters().expect("basic walk");
+        let key_full: Vec<_> = full.iter().map(|a| (a.if_index, a.oper_up)).collect();
+        let key_basic: Vec<_> = basic.iter().map(|a| (a.if_index, a.oper_up)).collect();
+        assert_eq!(key_full, key_basic, "adapter sets diverge between walks");
     }
 
     #[test]

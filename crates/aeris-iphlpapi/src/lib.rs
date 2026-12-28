@@ -50,16 +50,18 @@ mod platform;
 
 #[cfg(windows)]
 pub use platform::{
-    AdapterInfo, IphlpapiError, adapters, add_route, delete_route, delete_unicast_address,
-    set_interface_dns, set_interface_nlmtu, set_unicast_address,
+    AdapterFullInfo, AdapterInfo, IphlpapiError, UnicastAddrInfo, adapters, adapters_full,
+    add_route, delete_route, delete_unicast_address, set_interface_dns, set_interface_nlmtu,
+    set_unicast_address,
 };
 
 /// Non-Windows targets: the fail-closed stub surface (Aeris ships
 /// Windows 10 22H2 / Windows 11 x64 only).
 #[cfg(not(windows))]
 pub use platform_stub::{
-    AdapterInfo, IphlpapiError, adapters, add_route, delete_route, delete_unicast_address,
-    set_interface_dns, set_interface_nlmtu, set_unicast_address,
+    AdapterFullInfo, AdapterInfo, IphlpapiError, UnicastAddrInfo, adapters, adapters_full,
+    add_route, delete_route, delete_unicast_address, set_interface_dns, set_interface_nlmtu,
+    set_unicast_address,
 };
 
 #[cfg(not(windows))]
@@ -81,6 +83,54 @@ mod platform_stub {
         pub if_index: u32,
         /// Operational status is up.
         pub oper_up: bool,
+    }
+
+    /// One unicast address record (same shape as the Windows surface;
+    /// the stub never produces values — 10g-5б get_ifaddrs parity).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct UnicastAddrInfo {
+        /// `sa_family` of the record's address.
+        pub family: u16,
+        /// Raw address bytes (4 v4 / 16 v6; empty otherwise).
+        pub addr: Vec<u8>,
+        /// `OnLinkPrefixLength` as reported by the API.
+        pub prefix_len: u8,
+    }
+
+    /// Full adapter record (same shape as the Windows surface; the
+    /// stub never produces values — 10g-5б get_ifaddrs parity).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct AdapterFullInfo {
+        /// Adapter device name (ANSI).
+        pub guid: String,
+        /// Physical address bytes (empty when absent).
+        pub phys: Vec<u8>,
+        /// Interface index.
+        pub if_index: u32,
+        /// IPv6 interface index.
+        pub ipv6_if_index: u32,
+        /// Adapter flags.
+        pub flags: u32,
+        /// Operational status is up.
+        pub oper_up: bool,
+        /// Interface MTU.
+        pub mtu: u32,
+        /// Interface type.
+        pub if_type: u32,
+        /// Transmit link speed (bps).
+        pub speed_xmit: u64,
+        /// Receive link speed (bps).
+        pub speed_recv: u64,
+        /// IPv4 metric.
+        pub metric4: u32,
+        /// IPv6 metric.
+        pub metric6: u32,
+        /// Connection type.
+        pub connection_type: i32,
+        /// Tunnel type.
+        pub tunnel_type: i32,
+        /// The unicast address chain.
+        pub unicast: Vec<UnicastAddrInfo>,
     }
 
     /// Platform-level failure (no address details leaked into messages).
@@ -130,6 +180,14 @@ mod platform_stub {
     /// Enumerate network adapters. Non-Windows: always refuses
     /// fail-closed.
     pub fn adapters() -> Result<Vec<AdapterInfo>, IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// Full adapter enumeration with the unicast chain (10g-5б
+    /// get_ifaddrs parity surface). Non-Windows: always refuses
+    /// fail-closed (the Lua surface maps the error to nil — parity
+    /// the reference's nil-on-failure shape).
+    pub fn adapters_full() -> Result<Vec<AdapterFullInfo>, IphlpapiError> {
         Err(IphlpapiError::Unsupported)
     }
 

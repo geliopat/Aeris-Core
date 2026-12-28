@@ -2174,9 +2174,9 @@ fn stub_registry_surface() {
     // 10e-единца 6г(ii-a): the four send/info/tls names left it;
     // 10e-единца 6д(i): the four timer names left it;
     // 10e-единца 6д(iii-b): `conntrack_feed` left it;
-    // 10g-5а: the six crypto names left it — remaining:
-    // `get_ifaddrs` (10g-5б))
-    assert_eq!(STUB_FUNCTIONS.len(), 1);
+    // 10g-5а: the six crypto names left it;
+    // 10g-5б: `get_ifaddrs` left it — the stub surface is EMPTY)
+    assert_eq!(STUB_FUNCTIONS.len(), 0);
     // the 6б/6в/6г(i)/6г(ii-a)/6д(i) families are registered as REAL
     // functions: calling them outside a run raises their own errors,
     // NOT the stub error
@@ -2243,6 +2243,26 @@ fn stub_registry_surface() {
         assert_ne!(err, format!("{name}: not bound in this slice"));
     }
     assert!(eval_bool(&rt, "return type(timer_enum()) == 'table'"));
+    // 10g-5б: `get_ifaddrs` is registered as a REAL function — the
+    // one-arg call raises its own argc error, NOT the stub error;
+    // the zero-arg call returns a table or nil (parity lua.c:3325-
+    // 3330; the live enumeration is structural-only — the exact
+    // adapter set is environment-defined, and the deep shape gates
+    // live in the lua_ifaddrs tests)
+    assert!(
+        matches!(global(&rt, "get_ifaddrs"), Value::Function(_)),
+        "get_ifaddrs must be registered"
+    );
+    let err = eval_err_text(&rt, "return get_ifaddrs(1)");
+    assert_ne!(err, "get_ifaddrs: not bound in this slice");
+    assert!(
+        err.contains("get_ifaddrs expect exactly 0 arguments, got 1"),
+        "{err}"
+    );
+    assert!(eval_bool(
+        &rt,
+        "local t = get_ifaddrs(); return t == nil or type(t) == 'table'"
+    ));
 }
 
 // ---------------------------------------------------------------------------

@@ -59,11 +59,11 @@
 //! an injected UTC offset, default 0 — std has no tz database and
 //! unsafe/Win32 FFI are forbidden).
 //!
-//! The residual stub surface is `get_ifaddrs` alone (10g-5б): the
-//! registry surface and the existence check are parity-complete, but
-//! calling a stub raises an honest "not bound in this slice" error.
-//! The packet/timer families landed in 10e (6б-6д); the crypto family
-//! landed in 10g-5а (D-g6, `lua_crypto`).
+//! The stub surface is EMPTY since 10g-5б — the registry surface is
+//! fully real and parity-complete. The packet/timer families landed
+//! in 10e (6б-6д); the crypto family in 10g-5а (D-g6, `lua_crypto`);
+//! `get_ifaddrs` in 10g-5б (D-g7, `lua_ifaddrs` — the raw enumeration
+//! rides the aeris-iphlpapi boundary).
 //!
 //! ## Documented divergences (beyond lib.rs notes 16–21)
 //!
@@ -130,6 +130,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::desync_lua;
 use crate::lua_crypto;
+use crate::lua_ifaddrs;
 use crate::timer;
 
 use mlua::{
@@ -1091,8 +1092,11 @@ const STUB_FUNCTIONS: &[&str] = &[
     // NOTE (10e-единца 6д(iii-b)): `conntrack_feed` LEFT this list —
     // the real implementation landed in
     // `desync_lua::register_conntrack_functions`.
-    // info
-    "get_ifaddrs", // 10g: Win32 GetAdaptersAddresses FFI
+    // NOTE (10g-5б, D-g7): `get_ifaddrs` LEFT this list — the real
+    // implementation landed in `lua_ifaddrs::register_ifaddrs_
+    // functions` (the aeris-iphlpapi boundary rides the raw walk).
+    // The registry surface is FULLY REAL since 10g-5б — this list is
+    // empty; new stub entries require a new owner decision.
 ];
 
 /// The sandboxed Lua runtime. Single-threaded ownership (the slice
@@ -1466,6 +1470,12 @@ impl LuaRuntime {
         // 558-775) — the six names left the stub list; the stateless
         // family needs no holders.
         lua_crypto::register_crypto_functions(&self.lua).expect("crypto host functions");
+        // 10g-5б (D-g7): `get_ifaddrs` (parity lua.c:3163-3330) — the
+        // LAST stub name left the list (the registry surface is fully
+        // real); the raw enumeration rides the aeris-iphlpapi
+        // boundary (additive `adapters_full`), the byte-shaping lives
+        // in `lua_ifaddrs`.
+        lua_ifaddrs::register_ifaddrs_functions(&self.lua).expect("ifaddrs host functions");
         // parity lua_init_static_modules: NEVER (no interpreter mode,
         // divergence 17). Metatables: mlua userdata __gc is automatic.
 
