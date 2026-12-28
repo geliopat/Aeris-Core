@@ -59,6 +59,11 @@ pub mod tun_session;
 pub mod tun_wg;
 pub mod tun_wg_command;
 pub mod zapret_outbound;
+// 10g-3б-3 (D-g16 AMENDED): the alignment diagnostic — the honest
+// overlap report between the kill-switch plane and the DPI capture
+// plane («тихое пересечение запрещено»). Platform-neutral: every
+// input is neutral data (the tun_pipeline/zapret_outbound precedent).
+pub mod zapret_alignment;
 // 10g-3а (D-g8): the WinDivert transport adapter — the FFI edge rides
 // the windows-only boundary crate (the aeris-wintun consumption
 // precedent); the bridge module stays platform-neutral.
