@@ -314,11 +314,17 @@ fn auto_hostlist_lifecycle() {
     let mut pool = HostFailPool::new();
     let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
     // parity defaults: threshold 3, fail_time 60
-    assert_eq!(pool.note_fail("bad.example", now, 60, 3), FailNote::Counted);
-    assert_eq!(pool.note_fail("bad.example", now, 60, 3), FailNote::Counted);
     assert_eq!(
         pool.note_fail("bad.example", now, 60, 3),
-        FailNote::ThresholdReached
+        FailNote::Counted { counter: 1 }
+    );
+    assert_eq!(
+        pool.note_fail("bad.example", now, 60, 3),
+        FailNote::Counted { counter: 2 }
+    );
+    assert_eq!(
+        pool.note_fail("bad.example", now, 60, 3),
+        FailNote::ThresholdReached { counter: 3 }
     );
     // after the trigger the caller re-checks the lists (anti-
     // duplicate) and appends if still unmatched — the append format

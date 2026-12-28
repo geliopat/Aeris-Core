@@ -139,8 +139,9 @@ use aeris_dpi::checksum::{
 };
 use aeris_dpi::conntrack::ConntrackClock;
 use aeris_dpi::desync::{
-    L3PROTO_ICMP, L3PROTO_ICMPV6, L3PROTO_TCP, L3PROTO_UDP, PlayParams, ProfileEntry, ProfileLists,
-    PrologParams, VERDICT_DROP, VERDICT_MASK, VERDICT_MODIFY, VERDICT_NOCSUM, VERDICT_PASS,
+    AutoHostlistOutcome, L3PROTO_ICMP, L3PROTO_ICMPV6, L3PROTO_TCP, L3PROTO_UDP, PlayParams,
+    ProfileEntry, ProfileLists, PrologParams, VERDICT_DROP, VERDICT_MASK, VERDICT_MODIFY,
+    VERDICT_NOCSUM, VERDICT_PASS,
 };
 use aeris_dpi::desync_lua::LuaDesyncBackend;
 use aeris_dpi::dissect::{Dissect, Family, IpAddrView};
@@ -151,7 +152,10 @@ use aeris_dpi::lua_runtime::{DlogLevel, DlogSink, LuaRuntime, LuaRuntimeConfig};
 use aeris_dpi::packet_queue::RawSink;
 use aeris_dpi::pipeline::{PipelineCtx, dpi_desync_packet};
 use aeris_dpi::profile::DesyncProfile;
-use aeris_dpi::sources::{ListKind, ListRegistry, Origin, RegisteredList, add_to_collection};
+use aeris_dpi::sources::{
+    ListKind, ListRegistry, Origin, RegisteredList, SharedListFile, add_to_collection,
+    register_auto_hostlist,
+};
 use aeris_dpi::timer::{self, TimerClock};
 use serde_json::{Map, Value};
 
@@ -696,6 +700,14 @@ pub struct ZapretEngine {
     args: EngineArgs,
     profiles: Vec<DesyncProfile>,
     combined: Vec<CombinedLists>,
+    /// Per-profile auto-hostlist shared file handles (10g-13 — the
+    /// runtime append surface, parallel to `profiles`; `None` when the
+    /// profile carries no `--hostlist-auto` or an inline one). The
+    /// matching path reads the SAME shared content live
+    /// (`RegisteredList::search_hostlist` → `SharedListFile::snapshot`),
+    /// so an append takes effect on the very next packet — parity the
+    /// reference in-place `HostlistPoolAddStr` (desync.c:519).
+    auto_files: Vec<Option<Arc<SharedListFile>>>,
     /// Per-profile resolved applist contents: `[profile][applist
     /// name][process]` (the `dp.filter_applist` NAME order; a missing
     /// name resolves to an empty list — parity `strpool_search` on an
@@ -845,15 +857,53 @@ impl ZapretEngine {
         }
         let profiles = set.profiles;
         let mut combined: Vec<CombinedLists> = Vec::with_capacity(profiles.len());
+        // 10g-13: per-profile auto-hostlist shared handles (parallel to
+        // `profiles` — the runtime append surface).
+        let mut auto_files: Vec<Option<Arc<SharedListFile>>> = Vec::with_capacity(profiles.len());
         for profile in &profiles {
+            // 10g-13 assembly order (documented divergence — the
+            // reference order is the argument order, hostlist.c:344-347;
+            // Aeris splits the sources into fields): the profile's own
+            // hostlist sources → the profile's own auto hostlist → the
+            // schema tails (include, then auto).
+            let mut hl_include = resolve_collection(
+                &mut registry,
+                &*dlog,
+                ListKind::Hostlist,
+                &profile.hl_collection,
+                &[],
+            )?;
+            // parity `RegisterHostlist(dp, false, optarg, true)`
+            // (hostlist.c:337-348): the auto file joins the INCLUDE
+            // collection flagged `b_autolist` (an excempt match counts
+            // as exclusion, `HostlistCheck_`); the startup probe
+            // (fopen "a+b" create + gzip rejection) rides
+            // `register_auto_hostlist` (nfqws.c:2710-2737).
+            let mut auto_shared: Option<Arc<SharedListFile>> = None;
+            if let Some(source) = &profile.hostlist_auto {
+                match source {
+                    ListSource::File(path) => {
+                        let list = register_auto_hostlist(&mut registry, path)
+                            .map_err(ZapretError::List)?;
+                        auto_shared = list.shared_file().cloned();
+                        add_to_collection(&mut hl_include, list).map_err(ZapretError::List)?;
+                    }
+                    ListSource::Inline(items) => {
+                        // the args grammar never produces an inline
+                        // auto list (args.rs «hostlist-auto»);
+                        // defensive — the schema surface could.
+                        let mut list = registry.register_inline_hostlist(items);
+                        list.is_autolist = true;
+                        add_to_collection(&mut hl_include, list).map_err(ZapretError::List)?;
+                    }
+                }
+            }
+            auto_files.push(auto_shared);
+            for list in schema_include.iter().chain(schema_auto.iter()) {
+                add_to_collection(&mut hl_include, list.clone()).map_err(ZapretError::List)?;
+            }
             combined.push(CombinedLists {
-                hl_include: resolve_collection(
-                    &mut registry,
-                    &*dlog,
-                    ListKind::Hostlist,
-                    &profile.hl_collection,
-                    &schema_include,
-                )?,
+                hl_include,
                 hl_exclude: resolve_collection(
                     &mut registry,
                     &*dlog,
@@ -906,6 +956,7 @@ impl ZapretEngine {
             args,
             profiles,
             combined,
+            auto_files,
             applist_contents,
             registry,
             lua,
@@ -1053,6 +1104,9 @@ impl ZapretEngine {
             .collect();
         // One backend per desync() run (the runtime contract).
         let mut backend: LuaDesyncBackend = self.lua.desync_backend();
+        // 10g-13: the auto-hostlist event out-slot (AT MOST ONE per
+        // packet — the pipeline contract).
+        let mut auto_out = Option::<AutoHostlistOutcome>::None;
         let mut ctx = PipelineCtx {
             // The shared conntrack pool (the Lua host family + the
             // pipeline share it through the binding — pipeline header
@@ -1079,6 +1133,7 @@ impl ZapretEngine {
             },
             ipcache_lifetime: u64::from(self.args.ipcache_lifetime),
             now: self.now,
+            auto_hostlist_out: &mut auto_out,
         };
         let (verdict, modlen) = dpi_desync_packet(
             &mut ctx,
@@ -1090,7 +1145,140 @@ impl ZapretEngine {
             &self.recv_buf[..meta.len],
             &mut self.mod_buf,
         );
+        // 10g-13: consume the learning event (the reference performs
+        // the append inside `auto_hostlist_failed`, desync.c:506-535 —
+        // the engine-side registry integration lands here, after the
+        // play; the verdict is unaffected either way).
+        self.consume_auto_hostlist(auto_out);
         self.apply_verdict(verdict, modlen, meta.len);
+    }
+
+    /// Consume one auto-hostlist learning event (10g-13 — parity the
+    /// observable effects of `auto_hostlist_failed`, desync.c:491-538):
+    ///
+    /// - the parity DLOG lines through the engine sink (:506 «fail
+    ///   counter %d/%d», :510 «fail threshold reached. about to add
+    ///   %s», :513 «rechecking %s to avoid duplicates», :517 «adding
+    ///   %s to %s», :526 PERROR «write to auto hostlist», :534 «NOT
+    ///   adding %s»); the profile identity is the entries index —
+    ///   logged as `profile.n` + name (parity `dp->n`/PROFILE_NAME,
+    ///   nfqws.c:2364);
+    /// - on [`AutoHostlistOutcome::Add`]: the in-memory pool add +
+    ///   the file append + the signature refresh through
+    ///   [`SharedListFile::append_auto_host`] (the reference order,
+    ///   desync.c:519-530). The in-memory add is visible on the very
+    ///   next packet — the matching path snapshots the shared content
+    ///   live.
+    ///
+    /// Divergences (documented):
+    ///
+    /// 1. the `hostlist_auto_debuglog` appends (HOSTLIST_DEBUGLOG_
+    ///    APPEND, :507/:518/:535) are DEFERRED: their parity format
+    ///    carries `client_ip_port` + `l7proto`, which the event channel
+    ///    does not carry (widening it would couple the outcome to the
+    ///    dissect — a separate unit).
+    /// 2. the «fail counter reset» log (:405-406) lives INSIDE the dpi
+    ///    crate's `auto_hostlist_reset_fail_counter` — it is not
+    ///    surfaced through the event channel (the reset has no
+    ///    registry-side effect).
+    fn consume_auto_hostlist(&mut self, outcome: Option<AutoHostlistOutcome>) {
+        // destructure FIRST: the fields ride the variants, and the
+        // entry lookup borrows `self.profiles` immutably while the log
+        // calls borrow `self.dlog` — the event fields are owned values.
+        let (kind, host, profile_idx, counter) = match outcome {
+            Some(AutoHostlistOutcome::Counted {
+                host,
+                profile,
+                counter,
+            }) => ('c', host, profile, counter),
+            Some(AutoHostlistOutcome::Duplicate {
+                host,
+                profile,
+                counter,
+            }) => ('d', host, profile, counter),
+            Some(AutoHostlistOutcome::Add {
+                host,
+                profile,
+                counter,
+            }) => ('a', host, profile, counter),
+            None => return,
+        };
+        let is_add = kind == 'a';
+        let is_duplicate = kind == 'd';
+        // structural identity: the entries index the event carries.
+        let entry = match self.profiles.get(profile_idx as usize) {
+            Some(entry) => entry,
+            None => return, // defensive: the index is engine-built
+        };
+        let name = entry.name.as_deref().unwrap_or("noname");
+        let n = entry.n;
+        let threshold = entry.hostlist_auto_fail_threshold_or_default();
+        let shared = self
+            .auto_files
+            .get(profile_idx as usize)
+            .and_then(|slot| slot.as_ref())
+            .cloned();
+        // parity :506 — every note logs the counter.
+        if !is_add && !is_duplicate {
+            self.dlog.log(
+                DlogLevel::Debug,
+                false,
+                &format!(
+                    "auto hostlist (profile {n} ({name})) : {host} : fail counter {counter}/{threshold}\n"
+                ),
+            );
+            return;
+        }
+        // parity :510 + :513 — the threshold branch preamble.
+        self.dlog.log(
+            DlogLevel::Debug,
+            false,
+            &format!(
+                "auto hostlist (profile {n} ({name})) : fail threshold reached. about to add {host} to auto hostlist\n"
+            ),
+        );
+        self.dlog.log(
+            DlogLevel::Debug,
+            false,
+            &format!(
+                "auto hostlist (profile {n} ({name})) : rechecking {host} to avoid duplicates\n"
+            ),
+        );
+        if is_duplicate {
+            // parity :534 (the reference omits the name here).
+            self.dlog.log(
+                DlogLevel::Debug,
+                false,
+                &format!("auto hostlist (profile {}) : NOT adding {host}\n", entry.n),
+            );
+            return;
+        }
+        // parity :517 (the reference omits the name here) — emitted
+        // BEFORE the write, mirroring the reference order (:517 → :524
+        // → :526 PERROR on failure).
+        let file_name = shared.as_ref().map(|s| s.given_path()).unwrap_or_default();
+        self.dlog.log(
+            DlogLevel::Debug,
+            false,
+            &format!(
+                "auto hostlist (profile {}) : adding {host} to {file_name}\n",
+                entry.n
+            ),
+        );
+        // the registry-side mutation (parity :519-530). A missing
+        // shared handle means the profile's auto list is inline (the
+        // args grammar never produces one — defensive).
+        if let Some(shared) = shared
+            && let Err(err) = shared.append_auto_host(&host)
+        {
+            // parity :526 DLOG_PERROR «write to auto hostlist»
+            // (the in-memory add already happened — retained).
+            self.dlog.log(
+                DlogLevel::Error,
+                false,
+                &format!("write to auto hostlist: {err}\n"),
+            );
+        }
     }
 
     /// The verdict dispatch (D-g2e; D-g17 amendment — re-injection
@@ -1996,5 +2184,194 @@ mod tests {
         // parity: rawsend returns false on a sendto failure.
         assert!(!sink.rawsend(dst, 0, None, b"packet"));
         assert_eq!(transport.borrow().sent.len(), 1);
+    }
+
+    // ===== 10g-13: the auto-hostlist learning wiring =====
+
+    /// Temp dir helper for the 10g-13 tests.
+    fn temp_dir_10g13(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("aeris-core-10g13-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// The profile's own `--hostlist-auto` weaves into the INCLUDE
+    /// collection flagged `b_autolist` (parity `RegisterHostlist(dp,
+    /// false, optarg, true)` — hostlist.c:337-348); the startup probe
+    /// CREATES a missing file (parity fopen "a+b", nfqws.c:2710-2737).
+    #[test]
+    fn engine_weaves_profile_auto_hostlist() {
+        let dir = temp_dir_10g13("weave");
+        let auto_path = dir.join("auto.txt");
+        let settings = settings_with_args(&[
+            "--filter-tcp=443",
+            &format!("--hostlist-auto={}", auto_path.display()),
+        ]);
+        let engine = build(&settings, mock_transport()).unwrap();
+        // the probe created the file
+        assert!(auto_path.exists());
+        // the auto list is woven into include, flagged as auto
+        let inc = &engine.combined[0].hl_include;
+        assert_eq!(inc.len(), 1);
+        assert!(inc[0].is_autolist, "parity b_autolist");
+        assert_eq!(inc[0].origin, Origin::Auto);
+        // the runtime append handle is captured
+        assert!(engine.auto_files[0].is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The schema `lists.auto` tail weaves into EVERY profile's
+    /// include (the Aeris schema extension over the reference global
+    /// semantics — documented divergence).
+    #[test]
+    fn engine_weaves_schema_auto_hostlist() {
+        let dir = temp_dir_10g13("weave-schema");
+        let auto_path = dir.join("schema-auto.txt");
+        std::fs::write(&auto_path, "baseline.example\n").unwrap();
+        let mut settings = settings_with_args(&["--filter-tcp=443"]);
+        settings.lists.auto = vec![auto_path.display().to_string()];
+        let engine = build(&settings, mock_transport()).unwrap();
+        let inc = &engine.combined[0].hl_include;
+        assert_eq!(inc.len(), 1);
+        assert!(inc[0].is_autolist);
+        assert_eq!(inc[0].origin, Origin::Auto);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Build with an OWN sink so the parity DLOG lines are
+    /// inspectable (the `build` helper hides its sink).
+    fn build_with_sink(settings: &ZapretSettings, sink: Arc<RecordingDlogSink>) -> ZapretEngine {
+        let widened: Rc<RefCell<dyn PacketTransport>> = mock_transport();
+        ZapretEngine::build(
+            settings,
+            sink,
+            fake_clock(1000),
+            fake_ctrack_clock(),
+            fake_now(),
+            widened,
+        )
+        .unwrap()
+    }
+
+    /// 10g-13: the `Add` event — parity logs (:510/:513/:517) + the
+    /// file append in parity format.
+    #[test]
+    fn engine_consume_auto_hostlist_add_parity() {
+        let dir = temp_dir_10g13("consume-add");
+        let auto_path = dir.join("auto.txt");
+        std::fs::write(&auto_path, "existing.com\n").unwrap();
+        let settings = settings_with_args(&[
+            "--filter-tcp=443",
+            &format!("--hostlist-auto={}", auto_path.display()),
+        ]);
+        let sink = Arc::new(RecordingDlogSink::new());
+        let mut engine = build_with_sink(&settings, sink.clone());
+        engine.consume_auto_hostlist(Some(AutoHostlistOutcome::Add {
+            host: "blocked.example".to_owned(),
+            profile: 0,
+            counter: 3,
+        }));
+        // the file append (parity :524 format)
+        assert_eq!(
+            std::fs::read_to_string(&auto_path).unwrap(),
+            "existing.com\nblocked.example\n"
+        );
+        // the parity DLOG lines (:510/:513/:517)
+        let lines = sink.lines();
+        let texts: Vec<&str> = lines.iter().map(|(_, _, m)| m.as_str()).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("fail threshold reached. about to add blocked.example")),
+            "parity :510 — got {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("rechecking blocked.example to avoid duplicates")),
+            "parity :513 — got {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("adding blocked.example to ")),
+            "parity :517 — got {texts:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 10g-13: the `Counted`/`Duplicate` events — parity logs (:506 /
+    /// :510+:513+:534); NO file append.
+    #[test]
+    fn engine_consume_auto_hostlist_counted_and_duplicate() {
+        let dir = temp_dir_10g13("consume-counted");
+        let auto_path = dir.join("auto.txt");
+        std::fs::write(&auto_path, "").unwrap();
+        let settings = settings_with_args(&[
+            "--filter-tcp=443",
+            &format!("--hostlist-auto={}", auto_path.display()),
+        ]);
+        let sink = Arc::new(RecordingDlogSink::new());
+        let mut engine = build_with_sink(&settings, sink.clone());
+        // Counted — parity :506 (threshold 3 = default).
+        engine.consume_auto_hostlist(Some(AutoHostlistOutcome::Counted {
+            host: "c.example".to_owned(),
+            profile: 0,
+            counter: 1,
+        }));
+        // Duplicate — parity :510 + :513 + :534.
+        engine.consume_auto_hostlist(Some(AutoHostlistOutcome::Duplicate {
+            host: "d.example".to_owned(),
+            profile: 0,
+            counter: 3,
+        }));
+        // no file mutation on either path
+        assert_eq!(std::fs::read_to_string(&auto_path).unwrap(), "");
+        let texts: Vec<String> = sink.lines().into_iter().map(|(_, _, m)| m).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("c.example : fail counter 1/3")),
+            "parity :506 — got {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("about to add d.example to auto hostlist")),
+            "parity :510 — got {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("rechecking d.example to avoid duplicates")),
+            "parity :513 — got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("NOT adding d.example")),
+            "parity :534 — got {texts:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 10g-13: a packet without any learning event leaves the out-slot
+    /// empty (the wiring must not fire spuriously).
+    #[test]
+    fn engine_plain_packet_no_auto_event() {
+        let dir = temp_dir_10g13("plain");
+        let auto_path = dir.join("auto.txt");
+        let settings = settings_with_args(&[
+            "--filter-tcp=443",
+            &format!("--hostlist-auto={}", auto_path.display()),
+        ]);
+        let transport = mock_transport();
+        transport.borrow_mut().push(v4_tcp_packet(), v4_tcp_meta());
+        let engine = build(&settings, transport.clone());
+        let mut engine = engine.unwrap();
+        engine.engine_step();
+        // the auto file stays untouched (no hostname tracking without
+        // the DPI detection conditions — a bare SYN learns nothing)
+        assert_eq!(std::fs::read_to_string(&auto_path).unwrap(), "");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

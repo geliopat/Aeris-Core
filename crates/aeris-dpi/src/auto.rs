@@ -37,17 +37,21 @@ pub struct FailCounter {
 }
 
 /// Decision of [`HostFailPool::note_fail`] — parity the observable
-/// effects of `auto_hostlist_failed` around the threshold.
+/// effects of `auto_hostlist_failed` around the threshold. Both
+/// variants carry the POST-INCREMENT counter value: the reference
+/// logs it on EVERY note (desync.c:506 «fail counter %d/%d» — the
+/// threshold-reaching note included), so the outcome channel to the
+/// engine must carry it too (10g-13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailNote {
     /// Counter incremented below the threshold: no action yet.
-    Counted,
+    Counted { counter: u32 },
     /// Threshold reached: the counter was REMOVED and the caller
     /// must re-check the hostlists before appending (parity:
     /// RECHECK `HostlistCheck` — already matched/excluded hosts are
     /// not added) and, if still unmatched, append the host to the
     /// auto list.
-    ThresholdReached,
+    ThresholdReached { counter: u32 },
 }
 
 /// Per-host fail counters with expiry (parity `HostFailPool`).
@@ -85,11 +89,12 @@ impl HostFailPool {
             .entry(host.to_owned())
             .or_insert(FailCounter { counter: 0, expire });
         entry.counter = entry.counter.saturating_add(1);
-        if fail_threshold > 0 && (entry.counter as i32) >= fail_threshold {
+        let counter = entry.counter;
+        if fail_threshold > 0 && (counter as i32) >= fail_threshold {
             self.entries.remove(host);
-            return FailNote::ThresholdReached;
+            return FailNote::ThresholdReached { counter };
         }
-        FailNote::Counted
+        FailNote::Counted { counter }
     }
 
     /// Parity `HostFailPoolPurge`: drop entries whose expire moment
@@ -137,12 +142,18 @@ mod tests {
     fn threshold_triggers_and_removes_counter() {
         let mut pool = HostFailPool::new();
         // parity default threshold = 3 (FAIL_THRESHOLD)
-        assert_eq!(pool.note_fail("bad.com", t(100), 60, 3), FailNote::Counted);
+        assert_eq!(
+            pool.note_fail("bad.com", t(100), 60, 3),
+            FailNote::Counted { counter: 1 }
+        );
         assert_eq!(pool.counter_of("bad.com"), Some(1));
-        assert_eq!(pool.note_fail("bad.com", t(101), 60, 3), FailNote::Counted);
+        assert_eq!(
+            pool.note_fail("bad.com", t(101), 60, 3),
+            FailNote::Counted { counter: 2 }
+        );
         assert_eq!(
             pool.note_fail("bad.com", t(102), 60, 3),
-            FailNote::ThresholdReached
+            FailNote::ThresholdReached { counter: 3 }
         );
         // counter REMOVED at the threshold (parity: the caller may
         // re-add after a fresh fail sequence)

@@ -135,6 +135,14 @@ pub struct PipelineCtx<'a, B> {
     /// The injected wall clock for the fail-pool expiry model
     /// (`HostFailPool` discipline — auto.rs header).
     pub now: SystemTime,
+    /// The auto-hostlist learning event out-slot (10g-13 — decision 3
+    /// completed): the lanes write AT MOST ONE event per packet here
+    /// (the reverse and forward branches are mutually exclusive) and
+    /// the engine consumes it after [`dpi_desync_packet`] returns
+    /// (the registry-side append + logging live in the engine — the
+    /// reference performs them inside `auto_hostlist_failed`,
+    /// desync.c:506-535).
+    pub auto_hostlist_out: &'a mut Option<AutoHostlistOutcome>,
 }
 
 /// Parity `dpi_desync_packet` (desync.c:2320-2326) — the SINGLE
@@ -312,6 +320,13 @@ where
             ctx.now,
             sink,
         );
+        // 10g-13: surface the registry-side event BEFORE the
+        // continuation match (every arm — including Drop — carries the
+        // event; the reference fires `auto_hostlist_failed` inside the
+        // play regardless of the verdict).
+        if let Some(ev) = res.auto_hostlist {
+            *ctx.auto_hostlist_out = Some(ev);
+        }
         match res.continuation {
             TcpContinuation::Drop => Phase::Drop {
                 reasm: res.reasm_replay,
@@ -522,9 +537,12 @@ where
                         outcome: &mut udp_outcome,
                     }),
                 );
-                // The outcome channel — the pipeline-level registry
-                // integration is a later stage (decision 3 pattern).
-                drop(udp_outcome);
+                // 10g-13: surface the outcome to the engine out-slot
+                // (decision 3 completed — the registry-side append +
+                // logging live in the engine).
+                if udp_outcome.is_some() {
+                    *ctx.auto_hostlist_out = udp_outcome;
+                }
                 if !ok {
                     // parity :2054 + :2058: the prolog verdict through
                     // the pass shield (ps.verdict = PASS — parity

@@ -247,6 +247,48 @@ impl ListFile {
         self.signature = fsig;
         Ok(ReloadOutcome::Changed)
     }
+
+    /// Parity desync.c:519-530 — the runtime auto-hostlist append, in
+    /// REFERENCE ORDER: the in-memory pool add (`HostlistPoolAddStr`
+    /// :519) FIRST, then the file append (`append_to_list_file` :524),
+    /// then the inline signature refresh (`file_mod_signature` :529).
+    ///
+    /// A file-append failure leaves the in-memory add IN PLACE (parity
+    /// :526-527: DLOG_PERROR + return — the pool mutation already
+    /// happened); the caller reports the error. An `add_line` refusal
+    /// (empty/comment line — unreachable for a tracked hostname, and
+    /// first-wins duplicates are pre-filtered by the anti-duplicate
+    /// recheck desync.c:515) skips the file append (parity :521-522
+    /// return shape).
+    pub fn append_auto_host(&mut self, host: &str) -> std::io::Result<()> {
+        // 1. in-memory (parity :519 HostlistPoolAddStr)
+        let next_content = match &*self.content {
+            ListContent::Hostlist(pool) => {
+                let mut pool = pool.clone();
+                if !pool.add_line(host) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("auto hostlist: refused line '{host}'"),
+                    ));
+                }
+                Arc::new(ListContent::Hostlist(pool))
+            }
+            ListContent::Ipset(_) => {
+                // unreachable through the registry API (auto lists are
+                // hostlists); defensive.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "auto hostlist append on a non-hostlist content",
+                ));
+            }
+        };
+        self.content = next_content;
+        // 2. file (parity :524 append_to_list_file)
+        append_auto_host(&self.canonical_path, host)?;
+        // 3. signature (parity :529 file_mod_signature inline refresh)
+        self.signature = file_signature(&self.canonical_path)?;
+        Ok(())
+    }
 }
 
 impl ListKind {
@@ -282,6 +324,15 @@ impl SharedListFile {
         guard.reload_if_changed()
     }
 
+    /// Parity desync.c:519-530 through the shared handle — the
+    /// registry-level mutation surface for the engine runtime
+    /// (10g-13 auto-hostlist learning). See [`ListFile::append_auto_host`]
+    /// for the ordering and failure semantics.
+    pub fn append_auto_host(&self, host: &str) -> std::io::Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.append_auto_host(host)
+    }
+
     pub fn given_path(&self) -> String {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.given_path.clone()
@@ -313,6 +364,16 @@ enum Source {
 }
 
 impl RegisteredList {
+    /// The shared file handle (None for inline sources) — the engine
+    /// runtime mutation surface (auto-hostlist append, parity
+    /// desync.c:519-530; 10g-13).
+    pub fn shared_file(&self) -> Option<&Arc<SharedListFile>> {
+        match &self.source {
+            Source::File(shared) => Some(shared),
+            Source::InlineHostlist(_) | Source::InlineIpset(_) => None,
+        }
+    }
+
     /// Parity `HostlistCheck_` include/exclude search over one item.
     fn search_hostlist(&self, host: &str, no_match_subdomains: bool) -> HostlistSearch {
         match &self.source {
@@ -972,6 +1033,62 @@ mod tests {
         append_auto_host(&path, "newly-failing.com").unwrap();
         let content = fs::read_to_string(&path).unwrap();
         assert_eq!(content, "existing.com\nnewly-failing.com\n");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 10g-13: the runtime append through the shared handle — parity
+    /// desync.c:519-530: in-memory pool add FIRST, file append, then
+    /// the signature refresh. The in-memory add must be LIVE on the
+    /// very next `hostlist_check` (the matching path snapshots the
+    /// shared content — `RegisteredList::search_hostlist`).
+    #[test]
+    fn shared_append_auto_host_runtime_parity() {
+        let dir = temp_dir("shared-append");
+        let path = dir.join("auto.txt");
+        write_list(&path, "existing.com\n");
+        let mut reg = ListRegistry::new();
+        let list = register_auto_hostlist(&mut reg, path.to_str().unwrap()).unwrap();
+        let shared = list.shared_file().unwrap().clone();
+        // before: the failing host does NOT match
+        assert!(
+            !hostlist_check(std::slice::from_ref(&list), &[], "newly-failing.com", false).matched
+        );
+        shared.append_auto_host("newly-failing.com").unwrap();
+        // in-memory: LIVE match on the next check (the registry-side
+        // learning effect — the profile now fools this host)
+        let res = hostlist_check(std::slice::from_ref(&list), &[], "newly-failing.com", false);
+        assert!(res.matched);
+        // file: appended in parity format
+        let content = fs::read_to_string(&path).unwrap();
+        assert_eq!(content, "existing.com\nnewly-failing.com\n");
+        // suffix semantics ride the same pool path: a deeper host of
+        // the learned entry matches too
+        let res = hostlist_check(
+            std::slice::from_ref(&list),
+            &[],
+            "x.newly-failing.com",
+            false,
+        );
+        assert!(res.matched);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 10g-13: an `add_line` refusal (empty/comment line) leaves the
+    /// content UNCHANGED and surfaces a typed error (the file append
+    /// never runs — parity the :521-522 return shape).
+    #[test]
+    fn shared_append_auto_host_refuses_bad_line() {
+        let dir = temp_dir("shared-append-bad");
+        let path = dir.join("auto.txt");
+        write_list(&path, "existing.com\n");
+        let mut reg = ListRegistry::new();
+        let list = register_auto_hostlist(&mut reg, path.to_str().unwrap()).unwrap();
+        let shared = list.shared_file().unwrap().clone();
+        let err = shared.append_auto_host("#comment");
+        assert!(err.is_err());
+        // content unchanged — in memory and on disk
+        assert!(!hostlist_check(&[list], &[], "#comment", false).matched);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "existing.com\n");
         fs::remove_dir_all(&dir).ok();
     }
 

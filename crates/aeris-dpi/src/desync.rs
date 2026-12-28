@@ -1017,10 +1017,11 @@ pub fn pass_verdict(b_reverse_fixed: bool, verdict: u8) -> u8 {
 ///    ALL THREE reference call sites (:1325, :1371, :1455) — the
 ///    reference's own semantics (an IP-literal hostname is checked
 ///    without subdomain matching); transcribed as-is.
-/// 3. The `HostFailPoolPurgeRateLimited` call (:1377) is DEFERRED:
-///    the auto-hostlist fail-counter pool belongs to the
-///    reverse-direction orchestration unit (the profile carries only
-///    the threshold/time options so far).
+/// 3. The `HostFailPoolPurgeRateLimited` call (:1377) does NOT run
+///    here: the fail-pool binding needs the track's profile index,
+///    so the rate-limited purge runs in [`tcp_packet_play`] right
+///    after the profile resolution (see the divergence note at its
+///    call site — REAL mode only).
 /// 4. [`ipcache_update_ttl`]/[`ipcache_get_ttl`] run only with a
 ///    track present: the reference guards `ctrack &&` INSIDE the
 ///    helpers (:840, :871), so a NULL track is a no-op either way.
@@ -1198,8 +1199,8 @@ pub fn play_prolog<'a, 'p>(
             }
         }
 
-        // parity :1377: HostFailPoolPurgeRateLimited — DEFERRED
-        // (note 3).
+        // parity :1377: HostFailPoolPurgeRateLimited — runs in
+        // tcp_packet_play after the profile resolution (note 3).
 
         // parity :1380-1390: TTL flow (server mode no-ops inside the
         // helpers; a NULL track skips them — note 4).
@@ -1610,17 +1611,39 @@ pub fn auto_hostlist_retrans<S: RawSink + ?Sized>(
 /// list append + mod-signature refresh) are REPORTED to the caller
 /// instead of performed (Aeris profiles are immutable; the registry
 /// owns list mutation — the «reload = вызывающая сторона» pattern).
+///
+/// 10g-13 (the «later stage» of decision 3 — now wired): every
+/// variant carries the firing profile's entries INDEX (`profile` —
+/// structural identity for the engine's parallel per-profile arrays;
+/// the engine logs `profile.n` + name, parity `dp->n`/PROFILE_NAME,
+/// nfqws.c:2364 `dp->n = ++desync_profile_count` — 1-based) and the
+/// POST-INCREMENT fail counter (parity desync.c:506 logs it on EVERY
+/// note). The pipeline surfaces AT MOST ONE event per packet through
+/// `PipelineCtx::auto_hostlist_out` (the reverse and forward branches
+/// are mutually exclusive); the engine consumes it after the call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AutoHostlistOutcome {
-    /// Counter incremented below the threshold — nothing to do.
-    Counted,
+    /// Counter incremented below the threshold (parity :506).
+    Counted {
+        host: String,
+        profile: u32,
+        counter: u32,
+    },
     /// Threshold reached but the host already matches / is excluded —
-    /// NOT added (parity anti-duplicate recheck :515).
-    Duplicate,
+    /// NOT added (parity anti-duplicate recheck :515, :534).
+    Duplicate {
+        host: String,
+        profile: u32,
+        counter: u32,
+    },
     /// Threshold reached and the host is unmatched — the caller must
     /// append it to the auto hostlist (parity `HostlistPoolAddStr` +
     /// `append_to_list_file` + `file_mod_signature`, :519-530).
-    Add { host: String },
+    Add {
+        host: String,
+        profile: u32,
+        counter: u32,
+    },
 }
 
 /// Parity `auto_hostlist_failed` (desync.c:491-538) — the pure half:
@@ -1641,6 +1664,7 @@ pub fn auto_hostlist_failed(
     no_match_subdomains: bool,
     lists: &ProfileLists<'_>,
     now: SystemTime,
+    profile: u32,
 ) -> AutoHostlistOutcome {
     let note = fail_pool.note_fail(
         hostname,
@@ -1648,8 +1672,17 @@ pub fn auto_hostlist_failed(
         dp.hostlist_auto_fail_time_or_default() as i64,
         dp.hostlist_auto_fail_threshold_or_default(),
     );
-    if note == FailNote::Counted {
-        return AutoHostlistOutcome::Counted;
+    // parity :506 logs the counter on EVERY note (the threshold
+    // branch included) — the outcome carries it to the engine.
+    let counter = match note {
+        FailNote::Counted { counter } | FailNote::ThresholdReached { counter } => counter,
+    };
+    if matches!(note, FailNote::Counted { .. }) {
+        return AutoHostlistOutcome::Counted {
+            host: hostname.to_owned(),
+            profile,
+            counter,
+        };
     }
     // parity :515: `!HostlistCheck(...) && !bExcluded` — a matched or
     // excluded host is NOT added again.
@@ -1660,10 +1693,16 @@ pub fn auto_hostlist_failed(
         no_match_subdomains,
     );
     if res.matched || res.excluded {
-        AutoHostlistOutcome::Duplicate
+        AutoHostlistOutcome::Duplicate {
+            host: hostname.to_owned(),
+            profile,
+            counter,
+        }
     } else {
         AutoHostlistOutcome::Add {
             host: hostname.to_owned(),
+            profile,
+            counter,
         }
     }
 }
@@ -1688,6 +1727,7 @@ pub fn process_retrans_fail<S: RawSink + ?Sized>(
     ifclient: Option<&str>,
     sink: &mut S,
     now: SystemTime,
+    profile: u32,
 ) -> Option<AutoHostlistOutcome> {
     if server_mode {
         return None; // parity :548: no autohostlists in server mode
@@ -1709,6 +1749,7 @@ pub fn process_retrans_fail<S: RawSink + ?Sized>(
             ctrack.hostname_is_ip,
             lists,
             now,
+            profile,
         ))
     } else {
         None
@@ -1724,6 +1765,7 @@ pub fn process_retrans_fail<S: RawSink + ?Sized>(
 /// only (`fill_client_ip_port` + DLOG/HOSTLIST_DEBUGLOG) — dropped;
 /// the reference reads `params.server` globally — explicit parameter
 /// (4c decision 4 discipline).
+#[allow(clippy::too_many_arguments)]
 pub fn process_udp_fail(
     server_mode: bool,
     ctrack: &mut Track,
@@ -1732,6 +1774,7 @@ pub fn process_udp_fail(
     fail_pool: &mut HostFailPool,
     lists: &ProfileLists<'_>,
     now: SystemTime,
+    profile: u32,
 ) -> Option<AutoHostlistOutcome> {
     // parity :560-561: no autohostlists in server mode.
     if server_mode {
@@ -1773,6 +1816,7 @@ pub fn process_udp_fail(
             ctrack.hostname_is_ip,
             lists,
             now,
+            profile,
         ))
     } else {
         // parity :568/:576: neither threshold reached — the detection
@@ -1792,8 +1836,9 @@ pub struct UdpFailContext<'a> {
     pub fail_pools: &'a mut [HostFailPool],
     /// Injected wall clock (the [`auto_hostlist_failed`] discipline).
     pub now: SystemTime,
-    /// The structured outcome out-param (decision 3 channel — the
-    /// pipeline-level registry integration is a later stage).
+    /// The structured outcome out-param (decision 3 channel — 10g-13:
+    /// the pipeline copies it into `PipelineCtx::auto_hostlist_out`
+    /// and the engine consumes it after the call).
     pub outcome: &'a mut Option<AutoHostlistOutcome>,
 }
 
@@ -2009,9 +2054,10 @@ pub struct TcpPlayResult<'a, 'p, 'd> {
     pub continuation: TcpContinuation<'a, 'p, 'd>,
     /// The registry-side auto-hostlist event (4c decision 3 — the
     /// reference performs the auto-list mutation itself; Aeris profiles
-    /// are immutable, the event goes to the registry owner). AT MOST
-    /// ONE per packet: the reverse and forward branches are mutually
-    /// exclusive and each fires the fail counter at most once.
+    /// are immutable, the event goes to the registry owner via
+    /// `PipelineCtx::auto_hostlist_out` — 10g-13). AT MOST ONE per
+    /// packet: the reverse and forward branches are mutually exclusive
+    /// and each fires the fail counter at most once.
     pub auto_hostlist: Option<AutoHostlistOutcome>,
     /// 6д(ii): the reasm session COMPLETED on this packet (parity
     /// :1690 `ReasmIsFull`) — the pipeline must drain the track's
@@ -2250,6 +2296,7 @@ where
                                     tr.hostname_is_ip,
                                     &entries[idx].lists,
                                     now,
+                                    idx as u32,
                                 ));
                             }
                             tr.failure_detect_finalized = true;
@@ -2315,6 +2362,7 @@ where
                 ifin,
                 sink,
                 now,
+                idx as u32,
             );
         }
 
@@ -3166,6 +3214,7 @@ pub fn dp_rediscovery<'a, 'p>(
                 &mut udp_fail.fail_pools[idx],
                 &entry.lists,
                 udp_fail.now,
+                idx as u32,
             );
             if outcome.is_some() {
                 *udp_fail.outcome = outcome;
@@ -5066,20 +5115,28 @@ mod tests {
         let mut pool = HostFailPool::new();
 
         let mut tr = udp_fail_track(100, 100);
-        assert!(process_udp_fail(true, &mut tr, &dp, None, &mut pool, &lists, now_t()).is_none());
+        assert!(
+            process_udp_fail(true, &mut tr, &dp, None, &mut pool, &lists, now_t(), 0).is_none()
+        );
         assert!(!tr.failure_detect_finalized);
 
         let mut tr = udp_fail_track(100, 100);
         tr.hostname = None;
-        assert!(process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t()).is_none());
+        assert!(
+            process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t(), 0).is_none()
+        );
 
         let mut tr = udp_fail_track(100, 100);
         tr.hostname_ah_check = false;
-        assert!(process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t()).is_none());
+        assert!(
+            process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t(), 0).is_none()
+        );
 
         let mut tr = udp_fail_track(100, 100);
         tr.failure_detect_finalized = true;
-        assert!(process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t()).is_none());
+        assert!(
+            process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t(), 0).is_none()
+        );
 
         // udp_out = 0 → гейт закрыт даже при достигнутых порогах.
         let dp0 = DesyncProfile {
@@ -5087,7 +5144,9 @@ mod tests {
             ..Default::default()
         };
         let mut tr = udp_fail_track(100, 100);
-        assert!(process_udp_fail(false, &mut tr, &dp0, None, &mut pool, &lists, now_t()).is_none());
+        assert!(
+            process_udp_fail(false, &mut tr, &dp0, None, &mut pool, &lists, now_t(), 0).is_none()
+        );
         assert!(!tr.failure_detect_finalized);
     }
 
@@ -5104,7 +5163,7 @@ mod tests {
 
         // tpos = None → fallback на трек-позиции (:566); server 2 > 1.
         let mut tr = udp_fail_track(0, 2);
-        let out = process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t());
+        let out = process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t(), 0);
         assert!(out.is_none());
         assert!(tr.failure_detect_finalized);
         assert_eq!(pool.counter_of("udp.example"), None); // сброс (:574)
@@ -5128,8 +5187,8 @@ mod tests {
 
         // первый провал: порог 3 (дефолт) не достигнут → Counted.
         let mut tr = udp_fail_track(4, 0);
-        let out = process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t());
-        assert!(matches!(out, Some(AutoHostlistOutcome::Counted)));
+        let out = process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t(), 0);
+        assert!(matches!(out, Some(AutoHostlistOutcome::Counted { .. })));
         assert!(tr.failure_detect_finalized);
 
         // пред-сид до порога → третий провал даёт Add (хост не в
@@ -5138,7 +5197,7 @@ mod tests {
         pool2.note_fail("udp.example", now_t(), 60, 3);
         pool2.note_fail("udp.example", now_t(), 60, 3);
         let mut tr2 = udp_fail_track(4, 0);
-        let out2 = process_udp_fail(false, &mut tr2, &dp, None, &mut pool2, &lists, now_t());
+        let out2 = process_udp_fail(false, &mut tr2, &dp, None, &mut pool2, &lists, now_t(), 0);
         assert!(matches!(out2, Some(AutoHostlistOutcome::Add { .. })));
         // счётчик удалён на пороге (parity :511).
         assert_eq!(pool2.counter_of("udp.example"), None);
@@ -5152,7 +5211,7 @@ mod tests {
         let lists = ProfileLists::default();
         let mut pool = HostFailPool::new();
         let mut tr = udp_fail_track(3, 1); // 1 > 1 нет; 3 >= 4 нет
-        let out = process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t());
+        let out = process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t(), 0);
         assert!(out.is_none());
         assert!(!tr.failure_detect_finalized);
         assert_eq!(pool.counter_of("udp.example"), None);
@@ -5173,8 +5232,17 @@ mod tests {
             ..Default::default()
         };
         let mut tr = udp_fail_track(0, 0);
-        let out = process_udp_fail(false, &mut tr, &dp, Some(&tpos), &mut pool, &lists, now_t());
-        assert!(matches!(out, Some(AutoHostlistOutcome::Counted)));
+        let out = process_udp_fail(
+            false,
+            &mut tr,
+            &dp,
+            Some(&tpos),
+            &mut pool,
+            &lists,
+            now_t(),
+            0,
+        );
+        assert!(matches!(out, Some(AutoHostlistOutcome::Counted { .. })));
         assert!(tr.failure_detect_finalized);
     }
 
@@ -5192,13 +5260,13 @@ mod tests {
         let mut tr = udp_fail_track(0, u64::MAX / 2);
         // успех недостижим (server > u64::MAX — лоно); провал:
         // client 0 >= 4 — нет → обе ветки закрыты.
-        let out = process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t());
+        let out = process_udp_fail(false, &mut tr, &dp, None, &mut pool, &lists, now_t(), 0);
         assert!(out.is_none());
         assert!(!tr.failure_detect_finalized);
         // client 4 >= 4 → провал срабатывает.
         let mut tr2 = udp_fail_track(4, u64::MAX / 2);
-        let out2 = process_udp_fail(false, &mut tr2, &dp, None, &mut pool, &lists, now_t());
-        assert!(matches!(out2, Some(AutoHostlistOutcome::Counted)));
+        let out2 = process_udp_fail(false, &mut tr2, &dp, None, &mut pool, &lists, now_t(), 0);
+        assert!(matches!(out2, Some(AutoHostlistOutcome::Counted { .. })));
     }
 
     #[test]
@@ -6526,19 +6594,26 @@ mod tests {
             hl_include: std::slice::from_ref(&include),
             ..Default::default()
         };
-        // below the threshold -> Counted
+        // below the threshold -> Counted (10g-13: host/profile/
+        // counter — паритет desync.c:506)
         let mut pool = HostFailPool::new();
         assert_eq!(
-            auto_hostlist_failed(&mut pool, &dp, "bad.example", false, &lists_add, now_t()),
-            AutoHostlistOutcome::Counted
+            auto_hostlist_failed(&mut pool, &dp, "bad.example", false, &lists_add, now_t(), 7),
+            AutoHostlistOutcome::Counted {
+                host: "bad.example".to_owned(),
+                profile: 7,
+                counter: 1,
+            }
         );
         assert_eq!(pool.counter_of("bad.example"), Some(1));
-        // threshold reached, host unmatched -> Add
-        auto_hostlist_failed(&mut pool, &dp, "bad.example", false, &lists_add, now_t());
+        // threshold reached, host unmatched -> Add (counter 3)
+        auto_hostlist_failed(&mut pool, &dp, "bad.example", false, &lists_add, now_t(), 7);
         assert_eq!(
-            auto_hostlist_failed(&mut pool, &dp, "bad.example", false, &lists_add, now_t()),
+            auto_hostlist_failed(&mut pool, &dp, "bad.example", false, &lists_add, now_t(), 7),
             AutoHostlistOutcome::Add {
-                host: "bad.example".to_owned()
+                host: "bad.example".to_owned(),
+                profile: 7,
+                counter: 3,
             }
         );
         // the counter was REMOVED at the threshold (parity :511)
@@ -6550,15 +6625,39 @@ mod tests {
             ..Default::default()
         };
         let mut pool2 = HostFailPool::new();
-        for _ in 0..2 {
+        for counter in 1..=2 {
             assert_eq!(
-                auto_hostlist_failed(&mut pool2, &dp, "bad.example", false, &lists_dup, now_t()),
-                AutoHostlistOutcome::Counted
+                auto_hostlist_failed(
+                    &mut pool2,
+                    &dp,
+                    "bad.example",
+                    false,
+                    &lists_dup,
+                    now_t(),
+                    7
+                ),
+                AutoHostlistOutcome::Counted {
+                    host: "bad.example".to_owned(),
+                    profile: 7,
+                    counter,
+                }
             );
         }
         assert_eq!(
-            auto_hostlist_failed(&mut pool2, &dp, "bad.example", false, &lists_dup, now_t()),
-            AutoHostlistOutcome::Duplicate
+            auto_hostlist_failed(
+                &mut pool2,
+                &dp,
+                "bad.example",
+                false,
+                &lists_dup,
+                now_t(),
+                7
+            ),
+            AutoHostlistOutcome::Duplicate {
+                host: "bad.example".to_owned(),
+                profile: 7,
+                counter: 3,
+            }
         );
         // threshold reached, host excluded -> Duplicate
         let lists_exc = ProfileLists {
@@ -6567,11 +6666,31 @@ mod tests {
         };
         let mut pool3 = HostFailPool::new();
         for _ in 0..2 {
-            auto_hostlist_failed(&mut pool3, &dp, "excluded.org", false, &lists_exc, now_t());
+            auto_hostlist_failed(
+                &mut pool3,
+                &dp,
+                "excluded.org",
+                false,
+                &lists_exc,
+                now_t(),
+                7,
+            );
         }
         assert_eq!(
-            auto_hostlist_failed(&mut pool3, &dp, "excluded.org", false, &lists_exc, now_t()),
-            AutoHostlistOutcome::Duplicate
+            auto_hostlist_failed(
+                &mut pool3,
+                &dp,
+                "excluded.org",
+                false,
+                &lists_exc,
+                now_t(),
+                7
+            ),
+            AutoHostlistOutcome::Duplicate {
+                host: "excluded.org".to_owned(),
+                profile: 7,
+                counter: 3,
+            }
         );
     }
 
@@ -6602,7 +6721,8 @@ mod tests {
                 v4(C_DST),
                 None,
                 &mut sink,
-                now_t()
+                now_t(),
+                0
             )
             .is_none()
         );
@@ -6618,7 +6738,8 @@ mod tests {
                 v4(C_DST),
                 None,
                 &mut sink,
-                now_t()
+                now_t(),
+                0
             )
             .is_none()
         );
@@ -6636,7 +6757,8 @@ mod tests {
                 v4(C_DST),
                 None,
                 &mut sink,
-                now_t()
+                now_t(),
+                0
             )
             .is_none()
         );
@@ -6644,7 +6766,7 @@ mod tests {
         // first failure is below the fail threshold -> Counted)
         let mut ctrack3 = retrans_track();
         ctrack3.req_retrans_counter = 2; // retrans threshold default 3
-        assert_eq!(
+        assert!(matches!(
             process_retrans_fail(
                 false,
                 &mut ctrack3,
@@ -6655,10 +6777,11 @@ mod tests {
                 v4(C_DST),
                 None,
                 &mut sink,
-                now_t()
+                now_t(),
+                0
             ),
-            Some(AutoHostlistOutcome::Counted)
-        );
+            Some(AutoHostlistOutcome::Counted { .. })
+        ));
         assert_eq!(pool.counter_of("bad.example"), Some(1));
     }
 
@@ -7104,7 +7227,10 @@ mod tests {
         // счётчик увеличен (порог 3 по умолчанию → Counted).
         assert_eq!(pools[0].counter_of("bad.example"), Some(1));
         assert!(track.failure_detect_finalized);
-        assert_eq!(v.auto_hostlist, Some(AutoHostlistOutcome::Counted));
+        assert!(matches!(
+            v.auto_hostlist,
+            Some(AutoHostlistOutcome::Counted { .. })
+        ));
     }
 
     #[test]
