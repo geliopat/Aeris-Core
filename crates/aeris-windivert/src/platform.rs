@@ -589,6 +589,15 @@ type WinDivertShutdownFn = unsafe extern "system" fn(Handle, u32) -> i32;
 type WinDivertCloseFn = unsafe extern "system" fn(Handle) -> i32;
 type WinDivertSetParamFn = unsafe extern "system" fn(Handle, u32, u64) -> i32;
 type WinDivertGetParamFn = unsafe extern "system" fn(Handle, u32, *mut u64) -> i32;
+/// kernel32 `GetOverlappedResult` — NOT a WinDivert DLL export (bound
+/// directly in [`WinDivertLibrary::from_module`], never via
+/// `resolve_symbol!`). An injection point: the overlapped-completion
+/// length regression (10g-8, the Win32 122 send-side black hole) drives
+/// the pending path of [`WinDivertHandle::recv_sliced`] without a live
+/// driver. Signature pinned to the windows-sys 0.101 `link!` decl
+/// (`HANDLE, *const OVERLAPPED, *mut u32, BOOL -> BOOL`; `BOOL = i32`).
+type GetOverlappedResultFn =
+    unsafe extern "system" fn(Handle, *const OVERLAPPED, *mut u32, i32) -> i32;
 
 /// The resolved core function table of one loaded `WinDivert.dll`.
 /// Function pointers are `Copy`, so the table clones trivially (shared
@@ -604,6 +613,10 @@ struct WinDivertFns {
     close: WinDivertCloseFn,
     set_param: WinDivertSetParamFn,
     get_param: WinDivertGetParamFn,
+    /// kernel32 `GetOverlappedResult` — the overlapped completion length
+    /// source on the pending path (the 10g-8 fix rides this; see
+    /// [`GetOverlappedResultFn`]).
+    get_overlapped_result: GetOverlappedResultFn,
 }
 
 /// Outcome of an overlapped or flag-augmented Ex entry point.
@@ -940,6 +953,9 @@ impl WinDivertLibrary {
             close: resolve_symbol!(module, "WinDivertClose", WinDivertCloseFn)?,
             set_param: resolve_symbol!(module, "WinDivertSetParam", WinDivertSetParamFn)?,
             get_param: resolve_symbol!(module, "WinDivertGetParam", WinDivertGetParamFn)?,
+            // kernel32 (NOT a WinDivert export) — bound directly; the
+            // injection point for the pending-path length regression.
+            get_overlapped_result: GetOverlappedResult,
         };
         Ok(Self { module, fns })
     }
@@ -1247,14 +1263,29 @@ impl WinDivertHandle {
                 // SAFETY: `overlapped` is the same live value passed
                 // above; the event has signalled, so bWait=0 just
                 // retrieves the result.
-                let done = unsafe { GetOverlappedResult(handle, &overlapped, &mut completed, 0) };
+                let done = unsafe {
+                    (self.library.fns.get_overlapped_result)(handle, &overlapped, &mut completed, 0)
+                };
                 // SAFETY: `event` is owned here and unused afterwards.
                 unsafe { CloseHandle(event) };
                 if done == 0 {
                     return Err(WinDivertError::RecvFailed { code: last_error() });
                 }
+                // The completion length comes from `GetOverlappedResult`
+                // (`completed`), NOT from `recv_len`. The DLL overlapped
+                // path (`WinDivertIoControlEx`, dll/windivert.c) writes
+                // `*readLen` only on SYNCHRONOUS completion; on
+                // ERROR_IO_PENDING it returns FALSE without touching the
+                // out-param, so `recv_len` is still 0 here. The reference
+                // rides the same source (darkmagic.c `windivert_recv_filter`:
+                // `GetOverlappedResult(hFilter,&ovl,&rd,FALSE); *len = rd`).
+                // Returning the stale `recv_len` handed the engine a
+                // zero-length packet on every async receive; the re-injection
+                // then sent 0 bytes and the driver answered
+                // STATUS_BUFFER_TOO_SMALL (Win32 122) per packet (10g-8
+                // live run — the send-side black hole).
                 Ok(SliceOutcome::Packet {
-                    len: recv_len as usize,
+                    len: completed as usize,
                     address,
                 })
             } else if wait == WAIT_TIMEOUT {
@@ -1268,7 +1299,9 @@ impl WinDivertHandle {
                 // SAFETY: bounded reap of the cancellation; the kernel
                 // completes the aborted operation (the reference
                 // drains with bWait=TRUE — darkmagic.c:1743).
-                let _ = unsafe { GetOverlappedResult(handle, &overlapped, &mut cancelled, 1) };
+                let _ = unsafe {
+                    (self.library.fns.get_overlapped_result)(handle, &overlapped, &mut cancelled, 1)
+                };
                 // SAFETY: `event` is owned here and unused afterwards.
                 unsafe { CloseHandle(event) };
                 Ok(SliceOutcome::Expired)
@@ -1279,7 +1312,9 @@ impl WinDivertHandle {
                 // SAFETY: same invariants as the timeout arm.
                 unsafe { CancelIoEx(handle, &overlapped as *const OVERLAPPED) };
                 let mut cancelled: u32 = 0;
-                let _ = unsafe { GetOverlappedResult(handle, &overlapped, &mut cancelled, 1) };
+                let _ = unsafe {
+                    (self.library.fns.get_overlapped_result)(handle, &overlapped, &mut cancelled, 1)
+                };
                 // SAFETY: `event` is owned here and unused afterwards.
                 unsafe { CloseHandle(event) };
                 Err(WinDivertError::RecvFailed { code: last_error() })
@@ -1450,6 +1485,70 @@ impl Drop for WinDivertHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- shared inert function-table entries (the FFI-contract tests) -------
+    //
+    // The regression tests below each build a full `WinDivertFns` but
+    // exercise only one or two entries; the rest are inert (never reached
+    // on the path under test). Hoisted to the module level so every such
+    // test rides ONE definition (AGENTS §3 — no duplicated fixtures).
+
+    unsafe extern "system" fn inert_open(_: *const i8, _: i32, _: i16, _: u64) -> Handle {
+        0x1234 as Handle
+    }
+    unsafe extern "system" fn inert_recv(
+        _: Handle,
+        _: *mut c_void,
+        _: u32,
+        _: *mut u32,
+        _: *mut Address,
+    ) -> i32 {
+        1
+    }
+    unsafe extern "system" fn inert_send(
+        _: Handle,
+        _: *const c_void,
+        _: u32,
+        _: *mut u32,
+        _: *const Address,
+    ) -> i32 {
+        1
+    }
+    unsafe extern "system" fn inert_send_ex(
+        _: Handle,
+        _: *const c_void,
+        _: u32,
+        _: *mut u32,
+        _: u64,
+        _: *const Address,
+        _: u32,
+        _: *mut c_void,
+    ) -> i32 {
+        1
+    }
+    unsafe extern "system" fn inert_shutdown(_: Handle, _: u32) -> i32 {
+        1
+    }
+    unsafe extern "system" fn inert_close(_: Handle) -> i32 {
+        1
+    }
+    unsafe extern "system" fn inert_set_param(_: Handle, _: u32, _: u64) -> i32 {
+        1
+    }
+    unsafe extern "system" fn inert_get_param(_: Handle, _: u32, _: *mut u64) -> i32 {
+        1
+    }
+    /// Inert `GetOverlappedResult` — the overlapped-completion source is
+    /// never reached by the synchronous-path tests; the pending-path
+    /// regression injects its own fake.
+    unsafe extern "system" fn inert_get_overlapped_result(
+        _: Handle,
+        _: *const OVERLAPPED,
+        _: *mut u32,
+        _: i32,
+    ) -> i32 {
+        1
+    }
 
     #[test]
     fn address_layout_matches_pinned_struct() {
@@ -1814,40 +1913,7 @@ mod tests {
         }
 
         // The remaining table entries are inert (this test never
-        // reaches them).
-        unsafe extern "system" fn inert_open(_: *const i8, _: i32, _: i16, _: u64) -> Handle {
-            0x1234 as Handle
-        }
-        unsafe extern "system" fn inert_recv(
-            _: Handle,
-            _: *mut c_void,
-            _: u32,
-            _: *mut u32,
-            _: *mut Address,
-        ) -> i32 {
-            1
-        }
-        unsafe extern "system" fn inert_send(
-            _: Handle,
-            _: *const c_void,
-            _: u32,
-            _: *mut u32,
-            _: *const Address,
-        ) -> i32 {
-            1
-        }
-        unsafe extern "system" fn inert_shutdown(_: Handle, _: u32) -> i32 {
-            1
-        }
-        unsafe extern "system" fn inert_close(_: Handle) -> i32 {
-            1
-        }
-        unsafe extern "system" fn inert_set_param(_: Handle, _: u32, _: u64) -> i32 {
-            1
-        }
-        unsafe extern "system" fn inert_get_param(_: Handle, _: u32, _: *mut u64) -> i32 {
-            1
-        }
+        // reaches them) — the shared module-level inert set above.
 
         let library = WinDivertLibrary {
             module: ptr::null_mut(),
@@ -1861,6 +1927,7 @@ mod tests {
                 close: inert_close,
                 set_param: inert_set_param,
                 get_param: inert_get_param,
+                get_overlapped_result: inert_get_overlapped_result,
             },
         };
         let handle = WinDivertHandle {
@@ -1917,6 +1984,106 @@ mod tests {
             ADDR_LEN_DECLARED.load(Ordering::SeqCst),
             Address::RAW_LEN as u64,
             "send_ex must declare addrLen = Address::RAW_LEN"
+        );
+    }
+
+    // -- overlapped-completion length regression (10g-8 live run) -----------
+
+    /// Regression (10g-8): on the ASYNC (`ERROR_IO_PENDING`) path the
+    /// completion length MUST come from `GetOverlappedResult`. The DLL
+    /// overlapped branch (`WinDivertIoControlEx`, dll/windivert.c) writes
+    /// `*iolen` only on SYNCHRONOUS completion — on `ERROR_IO_PENDING` it
+    /// returns FALSE without touching the out-param, so the `recv_ex`
+    /// `recv_len` is still 0 when the event signals. Returning that stale
+    /// zero handed the engine a zero-length packet; the re-injection then
+    /// sent 0 bytes and the driver answered STATUS_BUFFER_TOO_SMALL
+    /// (Win32 122) on every packet (the send-side black hole — the 10g-8
+    /// live run). This test drives the pending path with an injected fake:
+    /// `recv_ex` reports `ERROR_IO_PENDING` + signals the event, the fake
+    /// `GetOverlappedResult` reports a 42-byte completion — the outcome
+    /// MUST carry 42 (not the stale 0), retrieved with `bWait=0`.
+    #[test]
+    fn recv_sliced_pending_path_returns_the_overlapped_result_length() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        static BWAIT_SEEN: AtomicI32 = AtomicI32::new(-1);
+
+        // The pending receive: signal the caller-owned overlapped event,
+        // report `ERROR_IO_PENDING`, return FALSE (0).
+        unsafe extern "system" fn fake_recv_ex_pending(
+            _handle: Handle,
+            _packet: *mut c_void,
+            _packet_len: u32,
+            _recv_len: *mut u32,
+            _flags: u64,
+            _addr: *mut Address,
+            _addr_len: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32 {
+            // SAFETY: `overlapped` points at the live stack OVERLAPPED the
+            // handle method owns for the call; `hEvent` is the live
+            // auto-reset event it created just above.
+            unsafe {
+                let ovl = overlapped as *const OVERLAPPED;
+                if !ovl.is_null() {
+                    windows_sys::Win32::System::Threading::SetEvent((*ovl).hEvent);
+                }
+                // LAST — the handle method reads `last_error()` right after
+                // this returns; the SetLastError must be the final write.
+                windows_sys::Win32::Foundation::SetLastError(ERROR_IO_PENDING);
+            }
+            0
+        }
+
+        // The completion source: report a 42-byte transfer, record bWait.
+        unsafe extern "system" fn fake_get_overlapped_result(
+            _handle: Handle,
+            _overlapped: *const OVERLAPPED,
+            transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32 {
+            BWAIT_SEEN.store(b_wait, Ordering::SeqCst);
+            // SAFETY: the handle method owns the out-pointer for the call.
+            unsafe { *transferred = 42 };
+            1
+        }
+
+        let library = WinDivertLibrary {
+            module: ptr::null_mut(),
+            fns: WinDivertFns {
+                open: inert_open,
+                recv: inert_recv,
+                recv_ex: fake_recv_ex_pending,
+                send: inert_send,
+                send_ex: inert_send_ex,
+                shutdown: inert_shutdown,
+                close: inert_close,
+                set_param: inert_set_param,
+                get_param: inert_get_param,
+                get_overlapped_result: fake_get_overlapped_result,
+            },
+        };
+        let handle = WinDivertHandle {
+            library,
+            handle: Some(0x1234 as Handle),
+        };
+
+        let mut buf = [0u8; 64];
+        let outcome = handle
+            .recv_sliced(&mut buf, std::time::Duration::from_millis(50))
+            .unwrap();
+        // The completion length is the `GetOverlappedResult` value (42),
+        // NOT the stale `recv_ex` out-param (0) — the 10g-8 fix.
+        assert!(
+            matches!(outcome, SliceOutcome::Packet { len: 42, .. }),
+            "the pending path must return the overlapped completion length, got {outcome:?}"
+        );
+        // The `WAIT_OBJECT_0` arm retrieves with `bWait=0` (parity
+        // darkmagic.c `windivert_recv_filter`).
+        assert_eq!(
+            BWAIT_SEEN.load(Ordering::SeqCst),
+            0,
+            "the completion retrieval must use bWait=0"
         );
     }
 }
