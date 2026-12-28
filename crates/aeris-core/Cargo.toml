@@ -66,6 +66,11 @@ windows-sys = { version = "=0.101.0", default-features = false, features = [
     # the parity boottime_ms, helpers.c:767-774); rides the EXISTING
     # pinned node (zero new graph nodes — the console_ctrl precedent).
     "Win32_System_SystemInformation",
+    # 10g-6а (D-g28): the singleton-guard mutex primitives
+    # (CreateMutexW/WaitForSingleObject/ReleaseMutex — D-g30/D-g31);
+    # rides the EXISTING pinned node (zero new graph nodes — the
+    # console_ctrl precedent).
+    "Win32_System_Threading",
 ] }
 # A8.4: the `aeris tun wg` command resolves the wintun library itself
 # (env override → beside-exe → loader default) and starts the device

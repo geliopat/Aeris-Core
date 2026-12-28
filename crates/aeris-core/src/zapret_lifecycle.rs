@@ -58,7 +58,7 @@ use aeris_windivert::WinDivertLibrary;
 
 use crate::zapret_outbound::{ZapretSettings, ZapretStrategy};
 use crate::zapret_probe::DirectProbeTransport;
-use crate::zapret_runtime::ZapretRuntime;
+use crate::zapret_runtime::{ZapretRuntime, ZapretStart};
 
 // ---------------------------------------------------------------------------
 // the candidate settings mapping (the StrategyCandidate → ZapretStrategy map)
@@ -152,11 +152,19 @@ impl CandidateTransport for ZapretCandidateTransport {
         self.stop_current();
         let settings = candidate_settings(&self.base, candidate);
         match ZapretRuntime::start(self.library.clone(), settings, Arc::clone(&self.dlog)) {
-            Ok(runtime) => {
+            Ok(ZapretStart::Running(runtime)) => {
                 let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(runtime);
                 Ok(())
             }
+            // The wf-save diagnostic mode saved the filter instead
+            // of starting the capture (D-g32) — a candidate MUST run
+            // the capture to serve the probes: an honest refusal
+            // (the schema does not expose `--wf-save` to the
+            // candidates; the arm keeps the surface exhaustive).
+            Ok(ZapretStart::FilterSaved { path }) => Err(format!(
+                "wf-save mode: the candidate saved the filter to {path} instead of starting the capture"
+            )),
             // The honest reason (the rendered text — no secrets,
             // AGENTS §2): the engine cannot run for this candidate.
             Err(err) => Err(err.to_string()),

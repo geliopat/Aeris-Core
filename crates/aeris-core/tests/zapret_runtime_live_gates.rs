@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use aeris_core::zapret_outbound::{ZapretSettings, ZapretStrategy};
-use aeris_core::zapret_runtime::{ZapretRuntime, ZapretRuntimeError};
+use aeris_core::zapret_runtime::{ZapretRuntime, ZapretRuntimeError, ZapretStart};
 use aeris_dpi::lua_runtime::RecordingDlogSink;
 use aeris_windivert::{WinDivertError, WinDivertLibrary};
 
@@ -59,13 +59,18 @@ fn runtime_start_stop_join_lifecycle_is_explicit_with_or_without_driver() {
         ..Default::default()
     };
     match ZapretRuntime::start(library, settings, Arc::new(RecordingDlogSink::new())) {
-        Ok(runtime) => {
+        Ok(ZapretStart::Running(runtime)) => {
             // The loop runs on its own thread; the stop rides the
             // slice cadence (D-g19 — ≤50 ms per wait); the join
             // reaps the owning thread (the RAII teardown — D-g21).
             runtime.stop();
             runtime.join();
             println!("runtime start/stop/join lifecycle verified");
+        }
+        // The default settings never carry `--wf-save` (D-g32) —
+        // the arm keeps the surface exhaustive.
+        Ok(ZapretStart::FilterSaved { path }) => {
+            panic!("unexpected wf-save mode: {path}")
         }
         Err(
             ZapretRuntimeError::Capture(WinDivertError::OpenFailed { code })

@@ -46,15 +46,18 @@ use std::time::SystemTime;
 use aeris_dpi::conntrack::ConntrackClock;
 use aeris_dpi::lua_runtime::{DlogLevel, DlogSink};
 use aeris_dpi::timer::TimerClock;
-use aeris_dpi::windivert_filter::build_filter;
+use aeris_dpi::windivert_filter::{DedupKey, build_filter};
 use aeris_windivert::{WinDivertError, WinDivertLibrary};
 
 use crate::boot_clock;
 use crate::tun_runtime::StopHandle;
 use crate::zapret_divert::{DivertAdapter, DivertAdapterStats, DivertPort, WinDivertPort};
+// 10g-6а (D-g28..D-g32): the singleton-guard primitives the
+// composition rides around the capture open.
 use crate::zapret_outbound::{
     EngineStats, EngineStepOutcome, PacketTransport, ZapretEngine, ZapretSettings,
 };
+use crate::zapret_singleton::{self, DedupError, DedupGuard};
 
 // ---------------------------------------------------------------------------
 // the error surface
@@ -87,6 +90,19 @@ pub enum ZapretRuntimeError {
     /// The startup phase ended without reporting (the thread died —
     /// a panic class; the honest surface).
     Startup(String),
+    /// The duplicate-instance guard refused (10g-6а D-g30 — parity
+    /// the «a copy is already running with the same filter» class,
+    /// nfqws.c:3550; the key number rides for the diagnostics).
+    Duplicate(u32),
+    /// The `--wf-save` write failed (10g-6а D-g32 — parity the
+    /// `exit_clean(1)` class, nfqws.c:3536-3537; the io error is
+    /// the honest fopen/ferror/short-write surface).
+    FilterSave {
+        /// The target path (the diagnostics).
+        path: String,
+        /// The io failure.
+        err: std::io::Error,
+    },
 }
 
 impl fmt::Display for ZapretRuntimeError {
@@ -97,11 +113,61 @@ impl fmt::Display for ZapretRuntimeError {
             Self::Capture(err) => write!(f, "zapret capture open: {err}"),
             Self::Thread(err) => write!(f, "zapret runtime thread spawn: {err}"),
             Self::Startup(text) => write!(f, "zapret runtime startup: {text}"),
+            Self::Duplicate(key) => write!(
+                f,
+                "zapret singleton guard: a copy is already running with the same filter (key {key})"
+            ),
+            Self::FilterSave { path, err } => {
+                write!(f, "zapret --wf-save write to {path}: {err}")
+            }
         }
     }
 }
 
 impl std::error::Error for ZapretRuntimeError {}
+
+// ---------------------------------------------------------------------------
+// the start outcome (10g-6а D-g32)
+// ---------------------------------------------------------------------------
+
+/// The outcome of [`ZapretRuntime::start`] (D-g32): the runtime
+/// usually runs the capture loop; the `--wf-save` diagnostic mode
+/// saves the finished filter and exits WITHOUT opening (parity
+/// nfqws.c:3527-3539 — `exit_clean(0)`).
+pub enum ZapretStart {
+    /// The capture is open and the step loop runs on its thread.
+    Running(ZapretRuntime),
+    /// The finished filter was written to the path; nothing opened
+    /// (the parity early-exit class — the caller decides the process
+    /// outcome, stage 11/12 composition).
+    FilterSaved {
+        /// The written target path.
+        path: String,
+    },
+}
+
+// The manual Debug keeps the runtime internals out of the rendered
+// form (the runtime is not Debug by construction — the handles/stats
+// ride their own surfaces).
+impl std::fmt::Debug for ZapretStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Running(_) => f.write_str("Running(<the dpi runtime>)"),
+            Self::FilterSaved { path } => {
+                f.debug_struct("FilterSaved").field("path", path).finish()
+            }
+        }
+    }
+}
+
+/// The startup-phase outcome the composition thread reports (the
+/// channel payload — D-g32).
+enum ZapretStartup {
+    /// The capture opened; the thread keeps driving the loop.
+    Opened,
+    /// The filter was saved; the thread exits (no capture).
+    Saved(String),
+}
 
 // ---------------------------------------------------------------------------
 // the diagnostics snapshot
@@ -159,11 +225,13 @@ impl ZapretRuntime {
     /// DOCUMENT mapping is the caller's [`ZapretSettings::from_section`]).
     ///
     /// The startup phase is SYNCHRONOUS: the spawned thread builds
-    /// the clocks/adapter/engine, constructs the filter and opens the
-    /// capture, then reports through the startup channel — those
-    /// failures surface HERE. On success the thread keeps driving the
-    /// step loop (the caller stops via [`ZapretRuntime::stop`] and
-    /// reaps via [`ZapretRuntime::join`]).
+    /// the clocks/adapter/engine, constructs the filter, runs the
+    /// `--wf-save` early-exit phase (D-g32), takes the singleton
+    /// guard (D-g30) and opens the capture under the open
+    /// serialization (D-g31), then reports through the startup
+    /// channel — those failures surface HERE. On success the thread
+    /// keeps driving the step loop (the caller stops via
+    /// [`ZapretRuntime::stop`] and reaps via [`ZapretRuntime::join`]).
     ///
     /// The `library` is the loaded WinDivert boundary (the path
     /// resolution is the stage-11/12 composition concern — R10-D3).
@@ -171,7 +239,7 @@ impl ZapretRuntime {
         library: WinDivertLibrary,
         settings: ZapretSettings,
         dlog: Arc<dyn DlogSink>,
-    ) -> Result<Self, ZapretRuntimeError> {
+    ) -> Result<ZapretStart, ZapretRuntimeError> {
         let stop = StopHandle::new();
         let stats = Arc::new(Mutex::new(RuntimeStats::default()));
         let (tx, rx) = channel();
@@ -183,10 +251,17 @@ impl ZapretRuntime {
             .name("aeris-dpi".to_owned())
             .spawn(move || composition(library, settings, dlog, stop_thread, stats_thread, tx))
             .map_err(ZapretRuntimeError::Thread)?;
-        // The startup phase reports synchronously (build/open failures
-        // surface here; the thread keeps the loop after an Ok).
+        // The startup phase reports synchronously (build/save/guard/
+        // open failures surface here; the thread keeps the loop after
+        // an Opened report; the Saved report exits — D-g32).
         match rx.recv() {
-            Ok(Ok(())) => {}
+            Ok(Ok(ZapretStartup::Opened)) => {}
+            Ok(Ok(ZapretStartup::Saved(path))) => {
+                // The wf-save diagnostic mode: the filter is written,
+                // nothing opened, the thread already exited (the
+                // parity early-exit class — nfqws.c:3531-3532).
+                return Ok(ZapretStart::FilterSaved { path });
+            }
             Ok(Err(err)) => return Err(err),
             Err(_) => {
                 return Err(ZapretRuntimeError::Startup(
@@ -194,11 +269,11 @@ impl ZapretRuntime {
                 ));
             }
         }
-        Ok(Self {
+        Ok(ZapretStart::Running(Self {
             stop,
             handle: Some(handle),
             stats,
-        })
+        }))
     }
 
     /// Request the stop (idempotent — the loop checks the flag at
@@ -239,17 +314,18 @@ impl Drop for ZapretRuntime {
 // ---------------------------------------------------------------------------
 
 /// The composition body (D-g21): clocks → adapter → engine build →
-/// filter → open → startup report → step loop → owning-thread
-/// teardown. EVERY !Send object (the Rc clocks, the adapter, the
-/// engine) is born on THIS thread — nothing !Send crosses the spawn
-/// boundary.
+/// filter → the startup phases (D-g30..D-g32: wf-save early exit →
+/// singleton guard → serialized open) → startup report → step loop →
+/// owning-thread teardown. EVERY !Send object (the Rc clocks, the
+/// adapter, the engine) is born on THIS thread — nothing !Send
+/// crosses the spawn boundary.
 fn composition(
     library: WinDivertLibrary,
     settings: ZapretSettings,
     dlog: Arc<dyn DlogSink>,
     stop: StopHandle,
     stats: Arc<Mutex<RuntimeStats>>,
-    report: Sender<Result<(), ZapretRuntimeError>>,
+    report: Sender<Result<ZapretStartup, ZapretRuntimeError>>,
 ) {
     // The teardown diagnostics need the sink after the build moves
     // it (AGENTS §2 — the teardown failures stay honest).
@@ -285,9 +361,11 @@ fn composition(
             return;
         }
     };
-    // 4. the filter + the open (the composition point — D-g21: the
-    // domain builder consumes the engine's capture params; the
-    // server/intercept args ride the parsed engine args).
+    // 4. the filter + the startup phases (the composition point —
+    // D-g21: the domain builder consumes the engine's capture params;
+    // the server/intercept args ride the parsed engine args). The
+    // phase order is parity nfqws.c:3527-3553: save → dedup guard →
+    // serialized open (10g-6а, D-g30..D-g32).
     let capture = engine.capture_params();
     let filter = match build_filter(capture, engine.args().server, engine.args().intercept) {
         Ok(filter) => filter,
@@ -296,12 +374,82 @@ fn composition(
             return;
         }
     };
-    if let Err(err) = adapter.borrow_mut().open(&filter, capture.priority) {
-        let _ = report.send(Err(ZapretRuntimeError::Capture(err)));
-        return;
+    // 4a. the `--wf-save` phase (D-g32; parity nfqws.c:3527-3539):
+    // the finished filter rides to the path (EXACT bytes, no NUL) and
+    // the startup exits WITHOUT the open (the early-exit class — the
+    // parity exit_clean(0)/exit_clean(1) pair).
+    if let Some(path) = capture.save.as_deref() {
+        match zapret_singleton::save_filter(std::path::Path::new(path), &filter) {
+            Ok(()) => {
+                let _ = report.send(Ok(ZapretStartup::Saved(path.to_owned())));
+                return;
+            }
+            Err(err) => {
+                let _ = report.send(Err(ZapretRuntimeError::FilterSave {
+                    path: path.to_owned(),
+                    err,
+                }));
+                return;
+            }
+        }
+    }
+    // 4b. the singleton guard (D-g30; parity nfqws.c:3540-3553 —
+    // the condition `bDupCheck && params.intercept`, the key number
+    // rides [`DedupKey::final_hash`]). The guard HOLDS until the
+    // composition ends (parity: the reference holds the handle until
+    // process exit — the RAII drop is the transcription); the
+    // binding is intentionally unread.
+    let _dedup_guard: Option<DedupGuard> = if capture.dup_check && engine.args().intercept {
+        let key = match DedupKey::from_capture(capture) {
+            Ok(key) => key,
+            Err(err) => {
+                // The derivation rides the filter class (the same raw
+                // sources build_filter resolved moments ago — an
+                // honest failure surface, never silent).
+                let _ = report.send(Err(ZapretRuntimeError::Filter(format!(
+                    "dedup key derivation: {err}"
+                ))));
+                return;
+            }
+        };
+        match zapret_singleton::acquire_dedup(key.final_hash()) {
+            Ok(guard) => Some(guard),
+            Err(DedupError::Duplicate(dup_key)) => {
+                let _ = report.send(Err(ZapretRuntimeError::Duplicate(dup_key)));
+                return;
+            }
+            Err(DedupError::Create(code)) => {
+                let _ = report.send(Err(ZapretRuntimeError::Startup(format!(
+                    "dedup mutex creation failed (Win32 code {code})"
+                ))));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    // 4c. the open under the serialization (D-g31; parity
+    // darkmagic.c:1570-1588 — the driver-start race guard). The
+    // outer io error = the serialization failure (the singleton
+    // module divergence 3); the inner typed error rides the capture
+    // class (D-g10 parity).
+    match zapret_singleton::with_open_serialization(|| {
+        adapter.borrow_mut().open(&filter, capture.priority)
+    }) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let _ = report.send(Err(ZapretRuntimeError::Capture(err)));
+            return;
+        }
+        Err(err) => {
+            let _ = report.send(Err(ZapretRuntimeError::Startup(format!(
+                "open serialization: {err}"
+            ))));
+            return;
+        }
     }
     // The startup phase succeeded — report, then drive the loop.
-    let _ = report.send(Ok(()));
+    let _ = report.send(Ok(ZapretStartup::Opened));
     // 5. the step loop + the owning-thread teardown (RAII — the
     // handle closes HERE, no cross-thread handle, D-g21).
     step_loop(&mut engine, &adapter, &stop, &stats);

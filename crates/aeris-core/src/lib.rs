@@ -75,6 +75,12 @@ pub mod zapret_probe;
 // precedent); the bridge module stays platform-neutral.
 #[cfg(windows)]
 pub mod zapret_divert;
+// 10g-6а (D-g28..D-g32): the core-service singleton guard — the
+// dedup mutex + the open serialization + the `--wf-save` writer
+// (the module-level unsafe discipline — the boot_clock precedent;
+// the runtime composition consumes them around the capture open).
+#[cfg(windows)]
+pub mod zapret_singleton;
 // 10g-3б-1 (D-g21): the DPI runtime composition — the thread that
 // owns the engine (the Rc-clock discipline — !Send; born on the
 // thread) and drives the step grid on the slice cadence (D-g19).
