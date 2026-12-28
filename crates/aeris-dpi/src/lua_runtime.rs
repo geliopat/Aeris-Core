@@ -325,6 +325,12 @@ impl Rng {
         Self { s }
     }
 
+    /// 10g-16н D5 TEMP-PROBE: the state peek (ленточная диагностика
+    /// «зависшего» rng — снести после локализации).
+    pub(crate) fn state_peek(&self) -> [u64; 4] {
+        self.s
+    }
+
     pub(crate) fn next_u64(&mut self) -> u64 {
         // xoshiro256**
         let result = (self.s[1].wrapping_mul(5).rotate_left(7)).wrapping_mul(9);

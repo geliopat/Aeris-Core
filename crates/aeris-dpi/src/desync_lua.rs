@@ -2592,6 +2592,7 @@ pub(crate) fn register_send_functions(
     // -- tls_mod (parity lua.c:3441-3484) --------------------------------
     {
         let rng = rng.clone();
+        let dlog = dlog.clone();
         reg(
             "tls_mod",
             lua.create_function(move |lua, args: Variadic<Value>| {
@@ -2625,7 +2626,38 @@ pub(crate) fn register_send_functions(
                 // len + sizeof(mod.sni) + 4
                 let mut buf = fake_tls.clone();
                 let maxlen = fake_tls.len() + 256 + 4;
-                match tls_mod_apply(&m, payload.as_deref(), &mut buf, maxlen, &mut rng) {
+                // 10g-16н D5 TEMP-PROBE: live-лента показала, что
+                // соседные дампы fake делят байты random-поля —
+                // печатаем вход/выход/флаги + состояние Rng до/после
+                // для локализации «зависшего» генератора.
+                let probe_in: Vec<u8> = fake_tls.iter().take(19).copied().collect();
+                let st0 = rng.state_peek();
+                let result = tls_mod_apply(&m, payload.as_deref(), &mut buf, maxlen, &mut rng);
+                let st1 = rng.state_peek();
+                if b_debug {
+                    let probe_out: Vec<u8> = match &result {
+                        Some(n) => buf[..(*n).min(19)].to_vec(),
+                        None => b"<nil>".to_vec(),
+                    };
+                    dlog.log(
+                        crate::lua_runtime::DlogLevel::Debug,
+                        false,
+                        &format!(
+                            "tls_mod: flags={:04X} in_len={} out={} in11={:02X?} out11={:02X?} st0={:016X}-{:016X}-{:016X}-{:016X} st1={:016X}-{:016X}-{:016X}-{:016X}\n",
+                            m.flags,
+                            fake_tls.len(),
+                            match &result {
+                                Some(n) => n.to_string(),
+                                None => "NIL".into(),
+                            },
+                            probe_in.get(11..19).unwrap_or(&[]),
+                            probe_out.get(11..19).unwrap_or(&[]),
+                            st0[0], st0[1], st0[2], st0[3],
+                            st1[0], st1[1], st1[2], st1[3],
+                        ),
+                    );
+                }
+                match result {
                     Some(new_size) => Ok(Value::String(lua.create_string(&buf[..new_size])?)),
                     None => Ok(Value::Nil),
                 }
@@ -6219,6 +6251,29 @@ mod tests {
             tlds.contains(&tld),
             "unexpected tld {:?}",
             std::str::from_utf8(tld)
+        );
+    }
+
+    #[test]
+    fn tls_mod_rnd_randomizes_the_full_random_field() {
+        // 10g-16н D5: live-лента luaantidpi7 показала, что соседние
+        // дампы fake делят байты 2-6/10-14/18-20 random-поля (XOR-
+        // маска ненулевая только в позициях ~0,1,7 каждого u64).
+        // Паритет protocol.c:872-897: fill_random_bytes(buf+11, 32) —
+        // ПОЛНАЯ замена 32 байт; две последовательные вызова не
+        // должны делить ни одного байта (кроме редкого совпадения).
+        let (lua, _sink) = send_fixture();
+        let fake = crate::blobs::default_tls_clienthello();
+        set_bin(&lua, "tls", &fake);
+        set_bin(&lua, "pl", &fake);
+        let out1 = eval_tls(&lua, "return tls_mod(tls, 'rnd,rndsni,dupsid', pl)").unwrap();
+        let out2 = eval_tls(&lua, "return tls_mod(tls, 'rnd,rndsni,dupsid', pl)").unwrap();
+        assert_eq!(out1.len(), fake.len());
+        assert_eq!(out2.len(), fake.len());
+        let same = (0..32).filter(|&i| out1[11 + i] == out2[11 + i]).count();
+        assert!(
+            same <= 4,
+            "random field shared {same}/32 bytes between consecutive rnd calls"
         );
     }
 
