@@ -296,6 +296,39 @@ fn doctor_reports_a_reachable_test_endpoint() {
     assert!(rendered.contains("summary:"), "{rendered}");
 }
 
+// ---------------------------------------------------------------------------
+// Local diagnostics (D-60 decision 4, slice 12-2b)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn config_check_diagnostic_delegates_to_the_core_implementation() {
+    // The LOCAL structural check needs NO server: parse → dispatch
+    // shape → the aeris-core implementation (the ONE copy shared with
+    // the scaffold — AGENTS §3). The fixture must pass the check.
+    let path = std::env::temp_dir().join(format!("aeris-cli-e2e-{}.yaml", std::process::id()));
+    std::fs::write(&path, BASIC_YAML).expect("fixture written");
+    let invocation = aeris_cli::parse(&[
+        "config".to_owned(),
+        "check".to_owned(),
+        path.to_str().expect("utf-8 path").to_owned(),
+    ])
+    .expect("parse");
+    match invocation {
+        aeris_cli::Invocation::Diagnostic(aeris_cli::Diagnostic::ConfigCheck {
+            path: parsed,
+            user_rules,
+        }) => {
+            assert_eq!(parsed, path.to_str().expect("utf-8 path"));
+            assert_eq!(user_rules, None);
+            let code =
+                aeris_core::diagnostics::run_config_check(std::path::Path::new(&parsed), None);
+            assert_eq!(code, std::process::ExitCode::SUCCESS);
+        }
+        other => panic!("expected the config-check diagnostic, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn missing_endpoint_is_an_honest_diagnostic() {
     // No server listens on this name: the CLI surfaces the typed connect

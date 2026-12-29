@@ -37,6 +37,7 @@ name = "aeris-cli"
 version = "0.1.0"
 dependencies = [
  "aeris-config",
+ "aeris-core",
  "aeris-ipc",
  "aeris-windivert",
  "aeris-wintun",

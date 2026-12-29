@@ -19,9 +19,11 @@
 //!   standalone core not hosting) surfaces as the typed connect error —
 //!   no silent fallback, no elevation requests beyond the contract.
 //!
-//! The `aeris-core.exe` development scaffold (D-37 diagnostics) stays
-//! untouched until slice 12-2b (D-60 decision 4): this crate is the
-//! product CLI surface only.
+//! The local diagnostics (D-60 decision 4, slice 12-2b): `config
+//! check`, `connect`, `resolve`, `tun plan`, `tun wg` delegate to the
+//! aeris-core library implementations (the ONE copy shared with the
+//! development scaffold — AGENTS §3); the scaffold keeps its command
+//! surface until the service slice (12-3) redefines its role.
 
 pub mod doctor;
 pub mod render;
@@ -56,6 +58,7 @@ Usage: aeris help\n\
        aeris status\n\
        aeris shutdown\n\
        aeris config test FILE\n\
+       aeris config check FILE [--user-rules FILE]\n\
        aeris config snapshot [--generation N]\n\
        aeris config show [--generation N]   (alias of snapshot)\n\
        aeris profile list\n\
@@ -70,12 +73,19 @@ Usage: aeris help\n\
        aeris rules enable RULE_ID --generation N\n\
        aeris rules disable RULE_ID --generation N\n\
        aeris events [STREAM...] [--count N]\n\
+       aeris connect FILE PROXY --target HOST:PORT\n\
+       aeris resolve --doh URL --bootstrap IP[,IP] --name NAME [--qtype A|AAAA]\n\
+       aeris tun plan FILE [--user-rules FILE]\n\
+       aeris tun wg FILE PROXY [--duration SECS] [--device NAME]\n\
 (STREAM is one of: status, config, errors, traffic, aggregates; without\n\
 streams the CLI subscribes to all of them; without --count it runs until\n\
 the connection drops. Exit codes: 0 success, 1 IPC/internal error,\n\
-2 usage error. config test reads the YAML file locally and sends it as\n\
-the `yaml` param; shutdown requires an elevated client — the server\n\
-grants `admin` only after the impersonation check, contract §4)";
+2 usage error. config test validates a YAML file against the RUNNING\n\
+core via IPC; config check is the LOCAL structural check (no server,\n\
+D-60 decision 4). connect/resolve/tun are local diagnostics of the\n\
+core surface (the same implementations the development scaffold uses).\n\
+shutdown requires an elevated client — the server grants `admin` only\n\
+after the impersonation check, contract §4)";
 
 /// The CLI version (workspace version pin).
 #[must_use]
@@ -179,8 +189,56 @@ pub struct Events {
     pub count: Option<u64>,
 }
 
+/// The parsed LOCAL diagnostic commands (D-60 decision 4, slice 12-2b):
+/// they never touch the IPC endpoint — the implementations live in the
+/// aeris-core library (`diagnostics`, `tun_command`, `tun_wg_command`),
+/// the ONE copy shared with the development scaffold (AGENTS §3).
+///
+/// `Resolve` and `TunWg` carry the raw argument tails: their command
+/// layers own the usage diagnostics (the scaffold precedent: exit 2);
+/// the other variants are parsed strictly here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Diagnostic {
+    /// `aeris config check FILE [--user-rules FILE]` — the LOCAL
+    /// structural check (contrast `config test`: IPC validation against
+    /// the running core).
+    ConfigCheck {
+        /// The YAML file to check.
+        path: String,
+        /// Optional user-rules file.
+        user_rules: Option<String>,
+    },
+    /// `aeris connect FILE PROXY --target HOST:PORT` — VLESS connect
+    /// diagnostic (the target shape is validated by the command layer).
+    Connect {
+        /// The YAML config file.
+        path: String,
+        /// The proxy name inside the config.
+        proxy: String,
+        /// The `HOST:PORT` destination target.
+        target: String,
+    },
+    /// `aeris resolve ...` — raw tail (the command layer owns usage).
+    Resolve {
+        /// The raw arguments after `resolve`.
+        args: Vec<String>,
+    },
+    /// `aeris tun plan FILE [--user-rules FILE]` — TUN derivation.
+    TunPlan {
+        /// The YAML config file.
+        path: String,
+        /// Optional user-rules file.
+        user_rules: Option<String>,
+    },
+    /// `aeris tun wg ...` — raw tail (the command layer owns usage).
+    TunWg {
+        /// The raw arguments after `tun wg`.
+        args: Vec<String>,
+    },
+}
+
 /// A parsed invocation: help/version/doctor are local (no IPC), the rest
-/// are contract commands.
+/// are contract commands or local diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Invocation {
     /// `aeris help` — print [`HELP`].
@@ -193,6 +251,8 @@ pub enum Invocation {
     Invoke(Command),
     /// The `events` watcher.
     Watch(Events),
+    /// A local diagnostic command (D-60 decision 4).
+    Diagnostic(Diagnostic),
 }
 
 /// Parses argv (strict). The error text is a usage diagnostic: it names
@@ -231,6 +291,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         "profile" => parse_profile(rest),
         "rules" => parse_rules(rest),
         "events" => parse_events(rest),
+        "connect" => parse_connect(rest),
+        "resolve" => Ok(Invocation::Diagnostic(Diagnostic::Resolve {
+            // Raw tail: the command layer owns the usage diagnostics
+            // (the scaffold precedent: exit 2).
+            args: rest.to_vec(),
+        })),
+        "tun" => parse_tun(rest),
         other => Err(format!("unknown command '{other}' (try 'aeris help')")),
     }
 }
@@ -246,7 +313,7 @@ fn require_no_extras(rest: &[String], command: &str) -> Result<(), String> {
 
 fn parse_config(rest: &[String]) -> Result<Invocation, String> {
     let Some(sub) = rest.first().map(String::as_str) else {
-        return Err("config requires a subcommand (test|snapshot|show)".to_owned());
+        return Err("config requires a subcommand (test|check|snapshot|show)".to_owned());
     };
     match sub {
         "test" => {
@@ -260,6 +327,24 @@ fn parse_config(rest: &[String]) -> Result<Invocation, String> {
             require_no_extras(&rest[1..], "config test")?;
             Ok(Invocation::Invoke(Command::ConfigTest {
                 path: path.clone(),
+            }))
+        }
+        // The LOCAL structural check (D-60 decision 4): no IPC, the
+        // aeris-core diagnostics implementation. Strict FILE tail with
+        // the optional --user-rules FILE.
+        "check" => {
+            let rest = &rest[1..];
+            let Some(path) = rest.first() else {
+                return Err("config check requires the YAML FILE".to_owned());
+            };
+            if path.is_empty() {
+                return Err("config check requires a non-empty FILE".to_owned());
+            }
+            let (user_rules, rest) = parse_user_rules_tail(&rest[1..], "config check")?;
+            require_no_extras(rest, "config check")?;
+            Ok(Invocation::Diagnostic(Diagnostic::ConfigCheck {
+                path: path.clone(),
+                user_rules,
             }))
         }
         // `show` is the human-friendly alias of `snapshot` (D-60,
@@ -277,8 +362,84 @@ fn parse_config(rest: &[String]) -> Result<Invocation, String> {
             Ok(Invocation::Invoke(Command::ConfigSnapshot { generation }))
         }
         other => Err(format!(
-            "unknown config subcommand '{other}' (test|snapshot|show)"
+            "unknown config subcommand '{other}' (test|check|snapshot|show)"
         )),
+    }
+}
+
+/// The optional `--user-rules FILE` tail shared by the local file
+/// diagnostics (`config check`, `tun plan`).
+fn parse_user_rules_tail<'a>(
+    rest: &'a [String],
+    command: &str,
+) -> Result<(Option<String>, &'a [String]), String> {
+    match rest.first() {
+        None => Ok((None, rest)),
+        Some(flag) if flag == "--user-rules" => {
+            let value = rest
+                .get(1)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("'{flag}' requires a non-empty value"))?;
+            Ok((Some(value.clone()), &rest[2..]))
+        }
+        Some(other) => Err(format!(
+            "unknown flag '{other}' for 'aeris {command}' (try 'aeris help')"
+        )),
+    }
+}
+
+fn parse_connect(rest: &[String]) -> Result<Invocation, String> {
+    // Strict shape (the scaffold precedent): FILE PROXY --target HOST:PORT.
+    // The HOST:PORT shape itself is validated by the command layer
+    // (run_connect, exit 2) — the parse layer checks the flags only.
+    if rest.len() != 4 {
+        return Err("usage: aeris connect FILE PROXY --target HOST:PORT".to_owned());
+    }
+    if rest[0].is_empty() || rest[1].is_empty() {
+        return Err("connect requires non-empty FILE and PROXY".to_owned());
+    }
+    if rest[2] != "--target" {
+        return Err(format!(
+            "connect requires --target HOST:PORT (got '{}')",
+            rest[2]
+        ));
+    }
+    if rest[3].is_empty() {
+        return Err("--target requires a non-empty HOST:PORT".to_owned());
+    }
+    Ok(Invocation::Diagnostic(Diagnostic::Connect {
+        path: rest[0].clone(),
+        proxy: rest[1].clone(),
+        target: rest[3].clone(),
+    }))
+}
+
+fn parse_tun(rest: &[String]) -> Result<Invocation, String> {
+    let Some(sub) = rest.first().map(String::as_str) else {
+        return Err("tun requires a subcommand (plan|wg)".to_owned());
+    };
+    match sub {
+        "plan" => {
+            let rest = &rest[1..];
+            let Some(path) = rest.first() else {
+                return Err("tun plan requires the YAML FILE".to_owned());
+            };
+            if path.is_empty() {
+                return Err("tun plan requires a non-empty FILE".to_owned());
+            }
+            let (user_rules, rest) = parse_user_rules_tail(&rest[1..], "tun plan")?;
+            require_no_extras(rest, "tun plan")?;
+            Ok(Invocation::Diagnostic(Diagnostic::TunPlan {
+                path: path.clone(),
+                user_rules,
+            }))
+        }
+        "wg" => Ok(Invocation::Diagnostic(Diagnostic::TunWg {
+            // Raw tail: the command layer owns the usage diagnostics
+            // (the A8.4 scaffold precedent).
+            args: rest[1..].to_vec(),
+        })),
+        other => Err(format!("unknown tun subcommand '{other}' (plan|wg)")),
     }
 }
 
@@ -1231,5 +1392,150 @@ mod tests {
             );
         }
         assert_eq!(commands.len(), 14, "contract v1 has 14 methods (D-60)");
+    }
+
+    #[test]
+    fn diagnostics_parse_strictly() {
+        // D-60 decision 4 (slice 12-2b): the local diagnostic family.
+        // config check — the LOCAL structural check (contrast config
+        // test: IPC validation against the running core).
+        assert_eq!(
+            parse(&args(&["config", "check", "profile.yaml"])).unwrap(),
+            Invocation::Diagnostic(Diagnostic::ConfigCheck {
+                path: "profile.yaml".to_owned(),
+                user_rules: None,
+            })
+        );
+        assert_eq!(
+            parse(&args(&[
+                "config",
+                "check",
+                "profile.yaml",
+                "--user-rules",
+                "rules.yaml"
+            ]))
+            .unwrap(),
+            Invocation::Diagnostic(Diagnostic::ConfigCheck {
+                path: "profile.yaml".to_owned(),
+                user_rules: Some("rules.yaml".to_owned()),
+            })
+        );
+        assert!(parse(&args(&["config", "check"])).is_err());
+        assert!(parse(&args(&["config", "check", ""])).is_err());
+        assert!(parse(&args(&["config", "check", "f.yaml", "--bogus"])).is_err());
+        assert!(parse(&args(&["config", "check", "f.yaml", "--user-rules"])).is_err());
+        assert!(parse(&args(&["config", "check", "f.yaml", "--user-rules", ""])).is_err());
+        assert!(parse(&args(&["config", "check", "f.yaml", "extra"])).is_err());
+
+        // connect — strict shape; the HOST:PORT shape itself is the
+        // command layer's job (the scaffold precedent).
+        assert_eq!(
+            parse(&args(&[
+                "connect",
+                "config.yaml",
+                "my-proxy",
+                "--target",
+                "example.com:443"
+            ]))
+            .unwrap(),
+            Invocation::Diagnostic(Diagnostic::Connect {
+                path: "config.yaml".to_owned(),
+                proxy: "my-proxy".to_owned(),
+                target: "example.com:443".to_owned(),
+            })
+        );
+        assert!(parse(&args(&["connect"])).is_err());
+        assert!(parse(&args(&["connect", "a.yaml", "p"])).is_err());
+        assert!(parse(&args(&["connect", "", "p", "--target", "h:1"])).is_err());
+        assert!(parse(&args(&["connect", "a.yaml", "", "--target", "h:1"])).is_err());
+        assert!(parse(&args(&["connect", "a.yaml", "p", "--target"])).is_err());
+        assert!(parse(&args(&["connect", "a.yaml", "p", "--target", ""])).is_err());
+        assert!(parse(&args(&["connect", "a.yaml", "p", "--targets", "h:1"])).is_err());
+        assert!(
+            parse(&args(&[
+                "connect", "a.yaml", "p", "--target", "h:1", "extra"
+            ]))
+            .is_err()
+        );
+
+        // resolve — raw tail (the command layer owns usage diagnostics).
+        assert_eq!(
+            parse(&args(&["resolve"])).unwrap(),
+            Invocation::Diagnostic(Diagnostic::Resolve { args: vec![] })
+        );
+        assert_eq!(
+            parse(&args(&[
+                "resolve",
+                "--doh",
+                "https://doh.example/query",
+                "--bootstrap",
+                "1.1.1.1",
+                "--name",
+                "example.com"
+            ]))
+            .unwrap(),
+            Invocation::Diagnostic(Diagnostic::Resolve {
+                args: vec![
+                    "--doh".to_owned(),
+                    "https://doh.example/query".to_owned(),
+                    "--bootstrap".to_owned(),
+                    "1.1.1.1".to_owned(),
+                    "--name".to_owned(),
+                    "example.com".to_owned(),
+                ],
+            })
+        );
+
+        // tun plan — strict; tun wg — raw tail (A8.4 precedent).
+        assert_eq!(
+            parse(&args(&["tun", "plan", "config.yaml"])).unwrap(),
+            Invocation::Diagnostic(Diagnostic::TunPlan {
+                path: "config.yaml".to_owned(),
+                user_rules: None,
+            })
+        );
+        assert_eq!(
+            parse(&args(&[
+                "tun",
+                "plan",
+                "config.yaml",
+                "--user-rules",
+                "rules.yaml"
+            ]))
+            .unwrap(),
+            Invocation::Diagnostic(Diagnostic::TunPlan {
+                path: "config.yaml".to_owned(),
+                user_rules: Some("rules.yaml".to_owned()),
+            })
+        );
+        assert!(parse(&args(&["tun"])).is_err());
+        assert!(parse(&args(&["tun", "bogus"])).is_err());
+        assert!(parse(&args(&["tun", "plan"])).is_err());
+        assert!(parse(&args(&["tun", "plan", ""])).is_err());
+        assert!(parse(&args(&["tun", "plan", "f.yaml", "extra"])).is_err());
+        assert!(parse(&args(&["tun", "plan", "f.yaml", "--user-rules"])).is_err());
+        assert_eq!(
+            parse(&args(&[
+                "tun",
+                "wg",
+                "config.yaml",
+                "my-proxy",
+                "--duration",
+                "5"
+            ]))
+            .unwrap(),
+            Invocation::Diagnostic(Diagnostic::TunWg {
+                args: vec![
+                    "config.yaml".to_owned(),
+                    "my-proxy".to_owned(),
+                    "--duration".to_owned(),
+                    "5".to_owned(),
+                ],
+            })
+        );
+        assert_eq!(
+            parse(&args(&["tun", "wg"])).unwrap(),
+            Invocation::Diagnostic(Diagnostic::TunWg { args: vec![] })
+        );
     }
 }

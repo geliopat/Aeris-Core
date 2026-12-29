@@ -35,6 +35,7 @@ fn run(args: &[String]) -> ExitCode {
             println!("{}", report.render());
             ExitCode::SUCCESS
         }
+        Ok(Invocation::Diagnostic(diagnostic)) => run_diagnostic(&diagnostic),
         Ok(Invocation::Watch(events)) => {
             let pipe = aeris_cli::endpoint_from_env();
             let mut received = 0u64;
@@ -73,6 +74,48 @@ fn run(args: &[String]) -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+    }
+}
+
+/// Dispatches a local diagnostic command onto the aeris-core library
+/// implementations (D-60 decision 4: the ONE copy shared with the
+/// development scaffold — AGENTS §3). The command layers own their
+/// exit codes (0 success, 1 runtime refusal, 2 usage — the scaffold
+/// discipline).
+#[cfg(windows)]
+fn run_diagnostic(diagnostic: &aeris_cli::Diagnostic) -> ExitCode {
+    use aeris_cli::Diagnostic;
+    use std::ffi::{OsStr, OsString};
+    use std::path::Path;
+
+    match diagnostic {
+        Diagnostic::ConfigCheck { path, user_rules } => aeris_core::diagnostics::run_config_check(
+            Path::new(path),
+            user_rules.as_deref().map(Path::new),
+        ),
+        Diagnostic::Connect {
+            path,
+            proxy,
+            target,
+        } => aeris_core::diagnostics::run_connect(
+            Path::new(path),
+            OsStr::new(proxy),
+            OsStr::new(target),
+        ),
+        Diagnostic::Resolve { args } => {
+            // The parse layer already enforced valid UTF-8 (argv is
+            // String-typed); the command layer re-validates its flags.
+            let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
+            aeris_core::diagnostics::run_resolve(&owned)
+        }
+        Diagnostic::TunPlan { path, user_rules } => aeris_core::tun_command::run_tun_plan(
+            Path::new(path),
+            user_rules.as_deref().map(Path::new),
+        ),
+        Diagnostic::TunWg { args } => {
+            let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
+            aeris_core::tun_wg_command::run_tun_wg(&owned)
         }
     }
 }

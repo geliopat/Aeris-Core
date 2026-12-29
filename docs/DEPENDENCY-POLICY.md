@@ -695,15 +695,18 @@ workspace-крейт `aeris-cli` (бинарь `aeris`) — чистый кли�
 |---|---|---|
 | `aeris-cli → aeris-ipc` | `=0.1.0` (path) | типы контракта + клиентский API; узел в графе с IPC-скелета (PR #12) |
 | `aeris-cli → serde_json` | `=1.0.157` | тот же пин, что в `aeris-core`; узел в графе |
+| `aeris-cli → aeris-core` | `=0.1.0` (path) | **срез 12-2b**: локальные диагностики (`diagnostics`/`tun_command`/`tun_wg_command`) — ЕДИНАЯ копия с скаффолд-бинарём (AGENTS §3, D-60 решение 4); узел в графе с этапа 2; ациклично (`aeris-core` не зависит от CLI) |
 | `aeris-cli → aeris-wintun` | `=0.1.0` (path), `cfg(windows)` | `doctor`: переиспользование списка кандидатов загрузчика (AGENTS §3); узел в графе (прецеденты aeris-tun/aeris-core) |
 | `aeris-cli → aeris-windivert` | `=0.1.0` (path), `cfg(windows)` | то же |
 | `aeris-cli → aeris-config` | `=0.1.0` (path), **dev** | фикстура e2e-тестов; узел в графе с этапа 2 |
 
 **НОЛЬ новых узлов графа**: сверено `git diff -- Cargo.lock` —
-единственная запись `+11` строк: пакет `aeris-cli` со списком
-зависимостей (все — существующие узлы); версии узлов не изменились.
-Ациклично: `aeris-ipc`/`aeris-wintun`/`aeris-windivert`/`aeris-config`
-не зависят от `aeris-cli`.
+срез 12-2a: единственная запись `+11` строк: пакет `aeris-cli` со
+списком зависимостей (все — существующие узлы); срез 12-2b:
+`+1` строка (`aeris-core` в списке зависимостей `aeris-cli`) —
+тоже существующий узел; версии узлов не изменились.
+Ациклично: `aeris-ipc`/`aeris-core`/`aeris-wintun`/
+`aeris-windivert`/`aeris-config` не зависят от `aeris-cli`.
 
 Примечания:
 
@@ -712,8 +715,10 @@ workspace-крейт `aeris-cli` (бинарь `aeris`) — чистый кли�
 - **Windows-специфичные рёбра** (`aeris-wintun`/`aeris-windivert`) —
   в `[target.'cfg(windows)'.dependencies]`: крейты-границы компилируются
   в пустые на не-Windows, драйверная проверка `doctor` гейтнута.
-- **Слойность**: направление CLI → IPC/FFI-границы ациклично; CLI не
-  содержит домена (конфиг/туннели/DPI) — только контракт и рендер.
+- **Слойность**: направление CLI → IPC/FFI-границы/`aeris-core`
+  (диагностики) ациклично; CLI не содержит домена (конфиг/туннели/DPI)
+  — только контракт, рендер и делегирование диагностик в библиотеку
+  `aeris-core` (срез 12-2b).
 - **MSRV**: все узлы в графе при том же MSRV 1.89 — совместимость
   подтверждена сборкой гейтов 12-2a.
 - `cargo deny check` (advisories/bans/licenses/sources) — exit 0

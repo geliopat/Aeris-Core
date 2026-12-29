@@ -153,6 +153,13 @@ pub mod core_root;
 // состояния модулей через общий хэндл рута. Платформенно-нейтральный
 // рендеринг снимка (границы: transport/tun — стадия 3, service — 12-3).
 pub mod ipc_status;
+// Этап 12 (срез 12-2b, D-60 решение 4): локальные диагностики
+// (config check / connect / resolve) — перенесены из скаффолд-бинаря
+// БЕЗ изменения поведения; оба бинаря (скаффолд `aeris-core.exe` и
+// продукт-CLI `aeris`) делегируют В ОДНУ копию (AGENTS §3: без
+// дублирующего кода). Дисциплина командного слоя — прецедент
+// tun_command/tun_wg_command (usage-ошибки 2, отказы рантайма 1).
+pub mod diagnostics;
 // 11-3a: the DIRECT outbound leg — the injectable dialer seam
 // (DirectDialer, D-54) + the production synchronous std::net dialer
 // over the system stack (NEVER through the tunnel; the contract

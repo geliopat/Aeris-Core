@@ -4350,3 +4350,23 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Далее:** 12-2b (перенос диагностических команд aeris-core в CLI,
   D-60 решение 4); 12-4 (Fwpm-шов WFP-сирот) — параллельно.
 
+## 29.12.2026 — Срез 12-2b: перенос диагностик в CLI (решение D-60 п.4)
+
+- **Реализовано:** локальные диагностики (`config check`, `connect`,
+  `resolve`, `tun plan`, `tun wg`) перенесены из скаффолд-бинаря
+  `aeris-core.exe` в библиотеку `aeris-core` (новый модуль
+  `diagnostics`; `tun_command`/`tun_wg_command` — без изменения
+  поведения). Скаффолд-бинарь и продукт-CLI `aeris` делегируют В ОДНУ
+  копию (AGENTS §3). CLI: строгий парсинг (`config check`/`connect`/
+  `tun plan` — флаги; `resolve`/`tun wg` — сырой хвост, usage на
+  уровне команд — прецедент скаффолда); коды выхода 0/1/2 сохранены.
+- **Зависимости:** ребро `aeris-cli → aeris-core` (prod) — ноль
+  новых узлов графа (`Cargo.lock` +1 строка); учёт —
+  DEPENDENCY-POLICY.md (секция «Учёт крейта `aeris-cli`»).
+- **Гейты:** fmt=0; clippy --all-targets -D warnings=0; cargo test
+  --locked — 0 failed (CLI: 27 unit + 1 бинарь + 10 e2e, включая
+  делегирование `config check` без сервера); check_docs=0;
+  `cargo deny check` — ok (exit 0).
+- **Далее:** 12-3 (служба `AerisCore`); 12-4 (Fwpm-шов WFP-сирот) —
+  параллельно. TREK A (D-50) — ожидание владельца.
+

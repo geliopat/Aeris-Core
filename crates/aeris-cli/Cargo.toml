@@ -16,6 +16,14 @@ aeris-ipc = { version = "=0.1.0", path = "../aeris-ipc" }
 # as aeris-core: the node is already in the graph, the slice adds NO
 # new external nodes.
 serde_json = "=1.0.157"
+# Slice 12-2b (D-60 decision 4): the local diagnostics (config check /
+# connect / resolve / tun plan / tun wg) live in the aeris-core
+# library (`diagnostics`, `tun_command`, `tun_wg_command`) — ONE copy
+# shared with the scaffold binary (AGENTS §3: no duplicated code).
+# Workspace path pin — acyclic (aeris-core does not depend on the
+# CLI), the node is in the graph since stage 2: ZERO new nodes
+# (DEPENDENCY-POLICY accounts).
+aeris-core = { version = "=0.1.0", path = "../aeris-core" }
 
 [target.'cfg(windows)'.dependencies]
 # `aeris doctor` (D-60, level 1): driver DLL presence is reported
