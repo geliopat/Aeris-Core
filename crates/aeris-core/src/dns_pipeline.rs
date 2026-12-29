@@ -78,9 +78,16 @@
 //! - **`dns.enable` manifestation**: report/flag — [`assemble_dns`]
 //!   builds the resolver handle regardless and reports
 //!   [`DnsAssembly::enabled`]; the reference consumes the gate for
-//!   the listener installation only (executor.go:506-510), so the
-//!   installation decision rides the этап-12 runtime wiring (the
-//!   dns_config mapper carries the same note).
+//!   the Linux iptables DNS-redirect listener ONLY (executor.go:506-
+//!   510 — the single consumption site) — НЕ гейт TUN-реле: relay
+//!   ставится безусловно при включённом TUN-листенере + совпадении
+//!   назначения со списком `tun.dns-hijack` (референс-факт 12-10:
+//!   `sing_tun/dns.go:21-28` `ShouldHijackDns` — гейты трёх точек
+//!   входа; `dns.enable` на TUN-путь не читается). The installation
+//!   decision rides the этап-12 runtime wiring — the relay machine
+//!   ([`crate::dns_relay`](crate::dns_relay), срез 12-10-ii) + the
+//!   stage-4 live listener (the dns_config mapper carries the same
+//!   note).
 //! - **Cleaning scheduling**: ON-DEMAND — the synchronous resolver
 //!   layer owns no background timer; the runtime caller decides the
 //!   cadence and the two stores purge through separate calls.

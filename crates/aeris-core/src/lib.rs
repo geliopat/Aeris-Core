@@ -142,6 +142,14 @@ pub mod provider_cycle;
 // precedent — the `status.get` wire shape never changes); `user_rules`
 // stays `None` (явный остаток — IPC-форма).
 pub mod provider_wiring;
+// 12-10-i (стадия 3): the DPI owner machine — ZAPRET ReCreate
+// lifecycle over the DpiModule seam (решение оркестратора 12-10
+// PROJECT: рестарт движка на смену поколения — D-g25; пер-роутинг
+// выбор НЕ вводится — D-55/CONFIGURATION §6 + референс-факты;
+// DpiPlane-наблюдатель — событийный шов, потребитель стадии 4).
+// Platform-neutral (только швы ядра); живая проводка в воркер —
+// стадия 4 (прецедент отложения 12-8c).
+pub mod dpi_runtime;
 // 11-4b (D-45 п.3/п.6 рантайм-применение): the deferred group-field
 // application + the health-check execution composition — the dialer-proxy
 // chain plan over the compiled group set (cycle fail-closed), the chain
@@ -236,6 +244,13 @@ pub mod dns_config;
 // the CLI ride этап 12). Platform-neutral pure data surfaces (the
 // dns_config precedent; the D-54 injections).
 pub mod dns_pipeline;
+// 12-10-ii (стадия 3): the dns-hijack relay machine — байтовый
+// реле-конвейер (паритет mihomo relayDnsPacket/RelayDnsConn:
+// decode→резолв-шов→encode; ServerFailure-паритет; UDP-лимит 2048;
+// TCP длина-префикс). `dns.enable` — НЕ гейт TUN-реле
+// (референс-факт 3). Живая привязка к TUN-пути + prod-адаптер
+// резолвера + таймауты-на-сокете — стадия 4 (границы в модуле).
+pub mod dns_relay;
 // 11-2b: the resolver factory + the production DnsModule handle — the
 // RawDnsConfig → OrchestratedResolver wiring behind the D-54 runtime
 // injections (bootstrap/TLS/cache; the D-51 dnssec gate; the fake-ip

@@ -143,7 +143,8 @@ pub enum RouteOutcome {
 /// The form is a SNAPSHOT, never a monitoring service: the pipeline
 /// reads one bit at construction time (the composition maps the module
 /// state via [`crate::pipeline_composition::dpi_plane_from_states`];
-/// the runtime re-sync on a DPI start/stop rides этап 12). BOTH plane
+/// the transition source — [`crate::dpi_runtime`](crate::dpi_runtime)
+/// (срез 12-10-i, событийный шов), live-потребление — стадия 4). BOTH plane
 /// states ride the SAME payload leg (the DIRECT dial — the desync half
 /// lives on the packet plane either way — D-g15); the state picks the
 /// observable attribution only (the counters are the diagnostics).
@@ -619,9 +620,12 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// Install the DPI plane state snapshot (11-3b injection — D-54):
     /// the ZAPRET-leg attribution gate ([`DpiPlane`]). The snapshot
     /// form is the minimal honest shape (a flag/snapshot — NEVER a
-    /// monitoring service): the runtime re-sync on a DPI start/stop is
-    /// the этап-12 wiring boundary (the composition maps the module
-    /// state via [`crate::pipeline_composition::dpi_plane_from_states`]).
+    /// monitoring service): the transition source rides
+    /// [`crate::dpi_runtime`](crate::dpi_runtime) (срез 12-10-i —
+    /// событийный наблюдатель-шов `DpiPlaneObserver` на машине
+    /// DPI-владельца); live-потребление (ресинхронизация пайплайна) —
+    /// стадия 4 (привязка устройств). The composition maps the module
+    /// state via [`crate::pipeline_composition::dpi_plane_from_states`].
     pub fn with_dpi_plane(mut self, dpi_plane: DpiPlane) -> Self {
         self.dpi_plane = dpi_plane;
         self

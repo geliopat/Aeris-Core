@@ -121,6 +121,16 @@ pub enum DnsWireError {
     /// Unsupported query type requested at encode time.
     #[error("dns: unsupported qtype for encode")]
     UnsupportedQtype,
+    /// The message carries QR=1 — a response, never a query (этап 12,
+    /// срез 12-10-ii: the hijack relay parses the QUERY direction; a
+    /// response-shaped message at the query entry fails closed).
+    #[error("dns: message is not a query (QR set)")]
+    NotAQuery,
+    /// QDCOUNT=0 at the query entry — a question-less message (этап
+    /// 12, срез 12-10-ii: RFC 1035 §4.1.1 requires one question for a
+    /// query; fail closed).
+    #[error("dns: query carries no question")]
+    EmptyQuestion,
 }
 
 /// Encode a query requesting DNSSEC records: EDNS0 OPT with the DO bit
@@ -500,6 +510,175 @@ pub fn first_a(resp: &DnsResponse) -> Option<Ipv4Addr> {
         RecordData::A(ip) => Some(*ip),
         _ => None,
     })
+}
+
+// ---------------------------------------------------------------------------
+// the query direction + the relay response encoding (этап 12, срез
+// 12-10-ii — the dns-hijack relay surfaces; the `parse_response`
+// siblings)
+// ---------------------------------------------------------------------------
+
+/// The parsed DNS query (the hijack-relay entry — the
+/// [`parse_response`] sibling for the QUERY direction; этап 12, срез
+/// 12-10-ii). The wire format stays in this crate's territory (the
+/// module docs): the relay machine (aeris-core `dns_relay`) consumes
+/// this surface — NEVER re-implements the wire format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsQuery {
+    /// The transaction id (the response echoes it — RFC 1035 §4.1.1).
+    pub id: u16,
+    /// The queried name (label-form, compression pointers resolved —
+    /// the [`read_name`] form: no trailing root dot).
+    pub name: String,
+    /// The wire qtype number (the relay decides the subset — a typed
+    /// [`Qtype`] would silently drop the unmodeled types; the relay
+    /// refuses them honestly instead).
+    pub qtype: u16,
+    /// The wire qclass number (IN=1 in practice; carried verbatim —
+    /// the relay never guesses a class).
+    pub qclass: u16,
+}
+
+/// Parse a DNS query message (header + question; этап 12, срез
+/// 12-10-ii — the [`parse_response`] sibling). Fail-closed on any
+/// structural defect (the house discipline: never guess a broken
+/// message): a short header, a QR=1 message (a response, never a
+/// query), QDCOUNT=0, a truncated question or a bad name all refuse
+/// with the typed error — the diagnostics NEVER carry the message
+/// bytes (AGENTS §2).
+pub fn parse_query(msg: &[u8]) -> Result<DnsQuery, DnsWireError> {
+    if msg.len() < 12 {
+        return Err(DnsWireError::ShortHeader(msg.len()));
+    }
+    if msg[2] & 0x80 != 0 {
+        return Err(DnsWireError::NotAQuery);
+    }
+    let qdcount = u16::from_be_bytes([msg[4], msg[5]]);
+    if qdcount == 0 {
+        return Err(DnsWireError::EmptyQuestion);
+    }
+    let id = u16::from_be_bytes([msg[0], msg[1]]);
+    let (name, next) = read_name(msg, 12)?;
+    if next + 4 > msg.len() {
+        return Err(DnsWireError::TruncatedQuestion);
+    }
+    let qtype = u16::from_be_bytes([msg[next], msg[next + 1]]);
+    let qclass = u16::from_be_bytes([msg[next + 2], msg[next + 3]]);
+    Ok(DnsQuery {
+        id,
+        name,
+        qtype,
+        qclass,
+    })
+}
+
+/// Encode the relay response for a hijacked query (этап 12, срез
+/// 12-10-ii — mihomo `relayDnsPacket` parity: the internal resolver
+/// answer rides BACK into the captured connection/packet). The
+/// discipline:
+///
+/// - the transaction id ECHOES the query (NEVER [`DnsResponse::id`] —
+///   the synthetic layers answer with id 0; the hijack transaction
+///   identity is the client's);
+/// - the question section echoes the ORIGINAL query bytes verbatim
+///   (the transaction shape stays the client's);
+/// - the flags carry QR=1 + the echoed RD bit + the answer rcode/TC;
+/// - the answers encode label-wise (NO compression — an optimization,
+///   not an identity; clients accept uncompressed owner names);
+/// - fail-closed on any structural defect; diagnostics never carry
+///   the message bytes.
+pub fn encode_response(query: &[u8], resp: &DnsResponse) -> Result<Vec<u8>, DnsWireError> {
+    if query.len() < 12 {
+        return Err(DnsWireError::ShortHeader(query.len()));
+    }
+    if resp.rcode > 0x0F {
+        return Err(DnsWireError::MalformedRecord);
+    }
+    // Question section: validate + locate the raw echo span.
+    let qdcount = u16::from_be_bytes([query[4], query[5]]);
+    if qdcount == 0 {
+        return Err(DnsWireError::EmptyQuestion);
+    }
+    let (_, next) = read_name(query, 12)?;
+    if next + 4 > query.len() {
+        return Err(DnsWireError::TruncatedQuestion);
+    }
+    let question_end = next + 4;
+
+    let mut out = Vec::with_capacity(query.len() + 64);
+    out.extend_from_slice(&query[0..2]); // the transaction id echo
+    let rd = query[2] & 0x01;
+    out.push(
+        0x80 | rd | if resp.truncated { 0x02 } else { 0x00 }, // QR + RD + TC
+    );
+    out.push(resp.rcode);
+    out.extend_from_slice(&qdcount.to_be_bytes());
+    let ancount = u16::try_from(resp.answers.len()).map_err(|_| DnsWireError::MalformedRecord)?;
+    out.extend_from_slice(&ancount.to_be_bytes());
+    out.extend_from_slice(&[0u8; 4]); // NSCOUNT = ARCOUNT = 0
+    out.extend_from_slice(&query[12..question_end]);
+    for record in &resp.answers {
+        encode_record(&mut out, record)?;
+    }
+    Ok(out)
+}
+
+/// Encode one label-wise name (the root label class — the same form
+/// as [`encode_query_inner`]; empty/over-long labels refuse).
+fn encode_name(out: &mut Vec<u8>, name: &str) -> Result<(), DnsWireError> {
+    if name == "." {
+        out.push(0);
+        return Ok(());
+    }
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(DnsWireError::MalformedRecord);
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    Ok(())
+}
+
+/// Encode one answer record (name + type/class/ttl/rdlength + RDATA;
+/// the resolution subset — A/AAAA/CNAME/HTTPS; anything else refuses
+/// with [`DnsWireError::UnsupportedQtype`] — a dead arm is impossible
+/// by the [`Record`] shape, the guard stays honest).
+fn encode_record(out: &mut Vec<u8>, record: &Record) -> Result<(), DnsWireError> {
+    encode_name(out, &record.name)?;
+    let rtype = match record.qtype {
+        Qtype::A => 1u16,
+        Qtype::Cname => 5,
+        Qtype::Aaaa => 28,
+        Qtype::Https => 65,
+        Qtype::Ds | Qtype::Dnskey => return Err(DnsWireError::UnsupportedQtype),
+    };
+    out.extend_from_slice(&rtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // CLASS = IN
+    out.extend_from_slice(&record.ttl.to_be_bytes());
+    // The RDATA into a scratch (rdlength precedes the payload).
+    let mut rdata = Vec::new();
+    match &record.data {
+        RecordData::A(ip) => rdata.extend_from_slice(&ip.octets()),
+        RecordData::Aaaa(ip) => rdata.extend_from_slice(&ip.octets()),
+        RecordData::Cname(name) => encode_name(&mut rdata, name)?,
+        RecordData::Https(h) => {
+            rdata.extend_from_slice(&h.priority.to_be_bytes());
+            encode_name(&mut rdata, &h.target)?;
+            if let Some(ech) = &h.ech {
+                let ech_len =
+                    u16::try_from(ech.len()).map_err(|_| DnsWireError::MalformedRecord)?;
+                rdata.extend_from_slice(&5u16.to_be_bytes()); // SVCB key 5 (ech)
+                rdata.extend_from_slice(&ech_len.to_be_bytes());
+                rdata.extend_from_slice(ech);
+            }
+        }
+    }
+    let rdlen = u16::try_from(rdata.len()).map_err(|_| DnsWireError::MalformedRecord)?;
+    out.extend_from_slice(&rdlen.to_be_bytes());
+    out.extend_from_slice(&rdata);
+    Ok(())
 }
 
 /// Convenience: first AAAA record.
@@ -993,5 +1172,141 @@ mod tests {
         }
         // q[pos] == 0: root label terminator.
         assert_eq!(&q[pos + 1..pos + 5], &[0x00, 0x41, 0x00, 0x01]); // QTYPE=65, QCLASS=IN
+    }
+
+    // ===== этап 12, срез 12-10-ii: the query direction + the relay
+    // response encoding (dns-hijack relay surfaces) =====
+
+    #[test]
+    fn query_parse_roundtrips_the_encoded_query() {
+        // encode→parse круг (оракул формы): заголовок + вопрос.
+        let msg = encode_query(0x1234, "www.example.com", Qtype::A).expect("encode");
+        let q = parse_query(&msg).expect("parse");
+        assert_eq!(q.id, 0x1234);
+        assert_eq!(q.name, "www.example.com");
+        assert_eq!(q.qtype, 1);
+        assert_eq!(q.qclass, 1, "QCLASS = IN");
+        // The EDNS-carrying plain query parses the same (the OPT
+        // record rides AFTER the question — the parser never reads it).
+        let plain = encode_query_plain(0x4321, "example.com", Qtype::Aaaa).expect("encode");
+        let q = parse_query(&plain).expect("parse");
+        assert_eq!(q.id, 0x4321);
+        assert_eq!(q.name, "example.com");
+        assert_eq!(q.qtype, 28);
+    }
+
+    #[test]
+    fn query_parse_fail_closed_on_structural_defects() {
+        // Битые байты — типизированная ошибка БЕЗ значений сообщения.
+        assert!(matches!(
+            parse_query(&[0x00; 8]),
+            Err(DnsWireError::ShortHeader(8))
+        ));
+        // QR=1 — ответ, никогда не запрос.
+        let resp_shape = build_response();
+        let err = parse_query(&resp_shape).expect_err("QR set refuses");
+        assert!(matches!(err, DnsWireError::NotAQuery));
+        // QDCOUNT=0 — вопрос отсутствует.
+        let mut no_question = encode_query(0x0001, "example.com", Qtype::A).expect("encode");
+        no_question[4..6].copy_from_slice(&0u16.to_be_bytes());
+        assert!(matches!(
+            parse_query(&no_question),
+            Err(DnsWireError::EmptyQuestion)
+        ));
+        // Обрезанный вопрос.
+        let mut truncated = encode_query(0x0001, "www.example.com", Qtype::A).expect("encode");
+        truncated.truncate(truncated.len() - 2);
+        assert!(parse_query(&truncated).is_err());
+    }
+
+    #[test]
+    fn encode_response_roundtrips_through_parse_response() {
+        // Оракул формы: encode_response(query, resp) → parse_response
+        // восстанавливает id (ЭХО запроса), rcode и ответы.
+        let query = encode_query(0xABCD, "www.youtube.com", Qtype::A).expect("encode");
+        let resp = DnsResponse {
+            id: 0, // synthetic-слои отвечают id=0 — реле эхоит ID ЗАПРОСА
+            rcode: 0,
+            truncated: false,
+            answers: vec![Record {
+                name: "www.youtube.com".to_owned(),
+                qtype: Qtype::A,
+                ttl: 300,
+                data: RecordData::A(Ipv4Addr::new(93, 184, 216, 34)),
+            }],
+        };
+        let encoded = encode_response(&query, &resp).expect("encode");
+        let parsed = parse_response(&encoded).expect("parse");
+        assert_eq!(parsed.id, 0xABCD, "the transaction id echoes the QUERY");
+        assert_eq!(parsed.rcode, 0);
+        assert!(!parsed.truncated);
+        assert_eq!(parsed.answers, resp.answers);
+        // RD-бит эхоится (запрос несёт RD=1).
+        assert_eq!(encoded[2] & 0x81, 0x81, "QR + RD");
+    }
+
+    #[test]
+    fn encode_response_covers_the_record_subset() {
+        // AAAA/CNAME/HTTPS(r с ech) — весь подмножество RecordData.
+        let query = encode_query(0x0102, "svc.example", Qtype::Https).expect("encode");
+        let resp = DnsResponse {
+            id: 0,
+            rcode: 0,
+            truncated: true, // TC-бит живёт в заголовке
+            answers: vec![
+                Record {
+                    name: "svc.example".to_owned(),
+                    qtype: Qtype::Aaaa,
+                    ttl: 60,
+                    data: RecordData::Aaaa(Ipv6Addr::LOCALHOST),
+                },
+                Record {
+                    name: "svc.example".to_owned(),
+                    qtype: Qtype::Cname,
+                    ttl: 60,
+                    data: RecordData::Cname("cdn.example".to_owned()),
+                },
+                Record {
+                    name: "svc.example".to_owned(),
+                    qtype: Qtype::Https,
+                    ttl: 60,
+                    data: RecordData::Https(HttpsRecord {
+                        priority: 1,
+                        target: "svc.example".to_owned(),
+                        ech: Some(vec![0xBE, 0xEF]),
+                    }),
+                },
+            ],
+        };
+        let encoded = encode_response(&query, &resp).expect("encode");
+        let parsed = parse_response(&encoded).expect("parse");
+        assert!(parsed.truncated, "TC rides the flags");
+        assert_eq!(parsed.answers, resp.answers);
+    }
+
+    #[test]
+    fn encode_response_fail_closed_on_bad_names() {
+        // Пустая метка — отказ (диагностика БЕЗ значения).
+        let query = encode_query(0x0001, "example.com", Qtype::A).expect("encode");
+        let resp = DnsResponse {
+            id: 0,
+            rcode: 0,
+            truncated: false,
+            answers: vec![Record {
+                name: "bad..name".to_owned(),
+                qtype: Qtype::A,
+                ttl: 0,
+                data: RecordData::A(Ipv4Addr::LOCALHOST),
+            }],
+        };
+        assert!(matches!(
+            encode_response(&query, &resp),
+            Err(DnsWireError::MalformedRecord)
+        ));
+        // Короткий «запрос» — ShortHeader.
+        assert!(matches!(
+            encode_response(&[0x00; 8], &resp),
+            Err(DnsWireError::ShortHeader(8))
+        ));
     }
 }
