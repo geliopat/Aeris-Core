@@ -1,0 +1,593 @@
+//! 11-2b — `dns_runtime`: the resolver factory + the production
+//! `DnsModule` handle (этап 11, DNS-проводка; the 11-1b skeleton seam
+//! [`DnsModule`](crate::core_root::DnsModule) filled in — the skeleton
+//! stays for the tests that need an infallible module).
+//!
+//! # Shape
+//!
+//! [`build_resolver`] is the pure factory: [`RawDnsConfig`] mirror →
+//! [`OrchestratedResolver`] (the D-54 injection point — the bootstrap
+//! chain, the TLS provider and the cache ride
+//! [`ResolverInjections`]; the factory NEVER builds them itself). The
+//! wiring from the mirror:
+//!
+//! - [`DnsPolicy::from_config`] — the typed policy (endpoints, hosts,
+//!   policy rules, fallback-filter);
+//! - `with_fakeip` — the engine from `policy.fake_ip_engine()` (only
+//!   under enhanced-mode fake-ip; the range/filter ride the mirror);
+//! - `with_fake_ip_ttl` — the mirror TTL (the policy layer clamps to
+//!   the reference minimum);
+//! - `with_dnssec` — the D-51 wiring: the YAML `dnssec:` key → the
+//!   orchestrator gate (opt-in, default off — CONFIGURATION.md §5;
+//!   THIS factory is the «YAML → оркестратор» production path the
+//!   plan stage-11 contract tracks);
+//! - `with_system_hosts` — the OS hosts file layer, gated by
+//!   `policy.use_system_hosts` AND the injected layer (the caller
+//!   makes the `DISABLE_SYSTEM_HOSTS` env decision via
+//!   [`aeris_dns::system_hosts_enabled`] — the factory stays pure).
+//!
+//! [`OrchestratedDnsModule`] is the production lifecycle handle: it
+//! holds the ready resolver and switches the state machine.
+//!
+//! # Evidence: the resolver is a synchronous service (no background
+//! loop)
+//!
+//! `OrchestratedResolver` exposes NO spawn/thread/loop surface —
+//! `resolve`/`resolve_entry`/`fake_reverse` are synchronous calls (the
+//! crate API audit at 11-2b). The handle therefore carries NO thread
+//! and NO OS effect: `start`/`stop` only switch the lifecycle states
+//! (the [`SkeletonDnsModule`](crate::core_root::SkeletonDnsModule)
+//! precedent — transient states ride implementations with asynchronous
+//! boundaries; this one has none). The handle exists for the
+//! independent-cycles contract (SPEC §4:43 — DNS carries its own
+//! lifecycle) and as the attachment point for the 11-2c hijack
+//! listener; query resolution rides the synchronous service surface
+//! ([`OrchestratedDnsModule::resolver`]).
+//!
+//! # Boundaries (documented, not silently missing)
+//!
+//! - The pipeline integration is slice 11-2c: the dns-hijack listener
+//!   attachment, the Fake-IP table in the TUN metadata, the redir-host
+//!   connection-metadata mapping and the cache cleaning. The
+//!   hostname routing metadata is 11-3.
+//! - The LAN-address probe for the hosts `lan` marker rides the
+//!   composition slice (the mapper takes the injection —
+//!   [`map_dns_config`](crate::dns_config::map_dns_config)).
+//! - The `enable` gate decision (module installation) rides the
+//!   composition (the mapper reports
+//!   [`DnsMapping::enabled`](crate::dns_config::DnsMapping::enabled)).
+//!
+//! # Failure discipline
+//!
+//! - [`build_resolver`] errors are typed and value-free: the
+//!   aeris-dns policy error class carries endpoint text (its crate
+//!   owns that layer's diagnostics); the factory strips the values and
+//!   keeps the variant-class identity (the mapper validates shapes
+//!   upstream — reaching a policy rejection here is the defect class).
+//! - The handle operations refuse per the [`DnsModule`] state
+//!   contract (double start refuses; the stop on stopped is the
+//!   idempotent no-op class). The handle is infallible otherwise —
+//!   nothing OS-owned to fail (the honest surface).
+
+use aeris_dns::{
+    BootstrapResolver, DnsCache, DnsPolicy, HostsFile, OrchestratedResolver, PolicyError,
+    RawDnsConfig, TlsConfigProvider,
+};
+
+use crate::core_root::{DnsModule, ModuleState};
+
+// ---------------------------------------------------------------------------
+// the injections (D-54)
+// ---------------------------------------------------------------------------
+
+/// The resolver runtime injections (D-54 — the factory consumes them,
+/// never builds them): the bootstrap chain (plain DNS for the endpoint
+/// hostnames — the three-layer model forbids the bootstrap cycle), the
+/// TLS config provider (system roots in prod — the
+/// `aeris resolve` command precedent) and the answer cache.
+pub struct ResolverInjections {
+    /// The bootstrap resolver (the `default-nameserver` layer as
+    /// socket addresses — the composition parses the mirror list).
+    pub bootstrap: BootstrapResolver,
+    /// The TLS config provider for the encrypted endpoints.
+    pub tls: TlsConfigProvider,
+    /// The DNS answer cache.
+    pub cache: DnsCache,
+    /// The OS hosts file layer (`None` — the layer stays detached;
+    /// the caller makes the `use-system-hosts` + `DISABLE_SYSTEM_HOSTS`
+    /// gate decision via [`aeris_dns::system_hosts_enabled`]).
+    pub system_hosts: Option<HostsFile>,
+}
+
+// The manual Debug keeps the closure/provider surface out of the
+// rendered form (the VpnStartInputs precedent).
+impl std::fmt::Debug for ResolverInjections {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolverInjections")
+            .field("bootstrap", &"<the bootstrap chain>")
+            .field("tls", &"<the TLS provider>")
+            .field("cache", &self.cache.len())
+            .field("system_hosts", &self.system_hosts.is_some())
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the errors
+// ---------------------------------------------------------------------------
+
+/// Factory failure — typed and value-free (the DIAGNOSTICS discipline:
+/// the aeris-dns policy error class carries endpoint text; this
+/// surface keeps the variant-class identity only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolverBuildError {
+    /// The policy layer rejected the raw config (the variant-class
+    /// reason rides; the mapper validates shapes upstream — reaching
+    /// here is the defect class).
+    PolicyRejected {
+        /// The static reason vocabulary (the rejected variant class).
+        reason: &'static str,
+    },
+    /// The Fake-IP engine build failed (the range/filter defect —
+    /// same value-free discipline).
+    FakeIpRejected {
+        /// The static reason vocabulary.
+        reason: &'static str,
+    },
+}
+
+impl std::fmt::Display for ResolverBuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PolicyRejected { reason } => write!(
+                f,
+                "dns resolver build: the policy layer rejected the raw config: {reason}"
+            ),
+            Self::FakeIpRejected { reason } => {
+                write!(
+                    f,
+                    "dns resolver build: the fake-ip engine build failed: {reason}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ResolverBuildError {}
+
+/// The policy rejection → value-free reason mapping (the variant
+/// class identity only — the endpoint/pattern/mode text stays inside
+/// the aeris-dns layer that owns its diagnostics).
+fn policy_rejection(error: PolicyError) -> ResolverBuildError {
+    let reason = match error {
+        PolicyError::BadEndpoint(_) => "a resolver endpoint entry is malformed",
+        PolicyError::BadDomainPattern(_) => "a nameserver-policy pattern is malformed",
+        PolicyError::BadEnhancedMode(_) => "the enhanced-mode value is outside the reference set",
+        PolicyError::BadFakeIpRange(_) => "the fake-ip-range value is not a valid IPv4 prefix",
+    };
+    ResolverBuildError::PolicyRejected { reason }
+}
+
+/// The fake-ip engine rejection → value-free reason mapping (the
+/// engine build rejects the range class today; the exhaustive arm
+/// keeps the mapping honest if the class widens).
+fn fake_ip_rejection(error: PolicyError) -> ResolverBuildError {
+    match error {
+        PolicyError::BadFakeIpRange(_) => ResolverBuildError::FakeIpRejected {
+            reason: "the fake-ip range or a filter entry is malformed",
+        },
+        _ => ResolverBuildError::FakeIpRejected {
+            reason: "the fake-ip engine build failed",
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the factory
+// ---------------------------------------------------------------------------
+
+/// Builds the orchestrated resolver from the [`RawDnsConfig`] mirror
+/// over the injected runtime surfaces (D-54). Pure: no sockets, no OS
+/// effects (the transports ride the resolver lazily). See the module
+/// docs for the wiring list and the failure policy.
+pub fn build_resolver(
+    raw: &RawDnsConfig,
+    injections: ResolverInjections,
+) -> Result<OrchestratedResolver, ResolverBuildError> {
+    let policy = DnsPolicy::from_config(raw).map_err(policy_rejection)?;
+    let ResolverInjections {
+        bootstrap,
+        tls,
+        cache,
+        system_hosts,
+    } = injections;
+    let mut resolver = OrchestratedResolver::new(bootstrap, tls, cache)
+        // The mirror TTL (the policy layer clamped to the reference
+        // minimum; the orchestrator re-clamps — harmless).
+        .with_fake_ip_ttl(policy.fake_ip_ttl)
+        // The D-51 wiring: the YAML `dnssec:` key → the orchestrator
+        // gate (the «YAML → оркестратор» production path).
+        .with_dnssec(raw.dnssec);
+    // The Fake-IP front (only under enhanced-mode fake-ip — the
+    // policy layer decides).
+    if let Some(engine) = policy.fake_ip_engine().map_err(fake_ip_rejection)? {
+        resolver = resolver.with_fakeip(engine);
+    }
+    // The OS hosts file layer (the use-system-hosts gate AND the
+    // injected layer — the caller owns the env decision).
+    if policy.use_system_hosts
+        && let Some(hosts) = system_hosts
+    {
+        resolver = resolver.with_system_hosts(hosts);
+    }
+    Ok(resolver)
+}
+
+// ---------------------------------------------------------------------------
+// the production DnsModule handle
+// ---------------------------------------------------------------------------
+
+/// The production DNS lifecycle handle (11-2b): the ready
+/// [`OrchestratedResolver`] behind the [`DnsModule`] state machine.
+///
+/// The resolver is a SYNCHRONOUS request-response service (no owning
+/// thread, no background loop — the module docs carry the evidence);
+/// `start`/`stop` switch the states only. The handle is infallible
+/// beyond the state contract (nothing OS-owned to fail — the honest
+/// surface; the `Failed` state rides implementations with fallible
+/// operations, e.g. the 11-2c hijack listener).
+pub struct OrchestratedDnsModule {
+    resolver: OrchestratedResolver,
+    state: ModuleState,
+}
+
+impl OrchestratedDnsModule {
+    /// A fresh handle over the built resolver (Stopped — the start
+    /// operation switches the state).
+    #[must_use]
+    pub fn new(resolver: OrchestratedResolver) -> Self {
+        Self {
+            resolver,
+            state: ModuleState::Stopped,
+        }
+    }
+
+    /// The synchronous service surface (the 11-2c pipeline consumer —
+    /// the resolve calls ride it; the handle owns the lifecycle).
+    pub fn resolver(&mut self) -> &mut OrchestratedResolver {
+        &mut self.resolver
+    }
+}
+
+impl DnsModule for OrchestratedDnsModule {
+    fn start(&mut self) -> Result<(), String> {
+        match self.state {
+            ModuleState::Running | ModuleState::Starting | ModuleState::Stopping => {
+                return Err("the dns module is already running (no double start)".to_owned());
+            }
+            ModuleState::Stopped | ModuleState::Failed => {}
+        }
+        // No background effect to raise: the resolver is a synchronous
+        // service (the module docs carry the evidence). The state
+        // lands Running directly (the SkeletonDnsModule precedent).
+        self.state = ModuleState::Running;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        // The idempotent no-op class from Stopped; from any other
+        // state the state lands Stopped — there is NOTHING to drain:
+        // no owning thread, no OS objects (the cache/fake tables die
+        // with the handle).
+        self.state = ModuleState::Stopped;
+        Ok(())
+    }
+
+    fn state(&self) -> ModuleState {
+        self.state
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests (D-54: the fake injections drive the factory without the
+// OS/network; the lattice test mirrors the 11-1b fake pattern)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core_root::{CoreError, CoreRoot, ModuleKind, ModuleStates};
+    use aeris_dns::{Qtype, RawDnsConfig};
+    use std::sync::Arc;
+
+    /// The fake bootstrap: an empty chain (no server answers — the
+    /// factory never resolves through it; the tests avoid the network
+    /// entirely).
+    fn fake_bootstrap() -> BootstrapResolver {
+        BootstrapResolver::new(Vec::new())
+    }
+
+    /// The fake TLS provider: the factory stores it, never calls it
+    /// (the encrypted endpoints ride the network — outside the unit
+    /// tests).
+    fn fake_tls() -> TlsConfigProvider {
+        Arc::new(|| {
+            Err::<Arc<rustls::ClientConfig>, String>(
+                "the fake TLS provider is never used in the factory tests".to_owned(),
+            )
+        })
+    }
+
+    fn injections() -> ResolverInjections {
+        ResolverInjections {
+            bootstrap: fake_bootstrap(),
+            tls: fake_tls(),
+            cache: DnsCache::new(),
+            system_hosts: None,
+        }
+    }
+
+    // ===== (7) the build with the injections =====
+
+    #[test]
+    fn build_with_injections_defaults() {
+        let resolver = build_resolver(&RawDnsConfig::default(), injections())
+            .expect("the default mirror builds");
+        // The defaults: dnssec off (D-51), no fake-ip front.
+        assert!(!resolver.dnssec_enabled());
+        assert_eq!(
+            resolver.fake_reverse(std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 2))),
+            None
+        );
+    }
+
+    // ===== (8) the DNSSEC gate wiring (D-51) =====
+
+    #[test]
+    fn dnssec_gate_wiring() {
+        let on = build_resolver(
+            &RawDnsConfig {
+                dnssec: true,
+                ..Default::default()
+            },
+            injections(),
+        )
+        .expect("builds");
+        assert!(on.dnssec_enabled());
+        let off = build_resolver(
+            &RawDnsConfig {
+                dnssec: false,
+                ..Default::default()
+            },
+            injections(),
+        )
+        .expect("builds");
+        assert!(!off.dnssec_enabled());
+    }
+
+    // ===== (9) the fake-ip engine from the policy =====
+
+    #[test]
+    fn fake_ip_engine_from_policy() {
+        let raw = RawDnsConfig {
+            enhanced_mode: "fake-ip".to_owned(),
+            fake_ip_range: "198.18.0.1/16".to_owned(),
+            fake_ip_filter: vec!["filtered.example".to_owned()],
+            ..Default::default()
+        };
+        let mut resolver = build_resolver(&raw, injections()).expect("builds");
+        let policy = DnsPolicy::from_config(&raw).expect("policy");
+        // The unfiltered name gets the synthetic front answer (no
+        // network — the fake-ip layer short-circuits before the chain;
+        // the empty chains would fail without sockets anyway).
+        let plan = policy.chain_for("test.example");
+        let answer = resolver
+            .resolve_entry(&plan, "test.example", Qtype::A)
+            .expect("the synthetic fake-ip answer");
+        assert_eq!(answer.rcode, 0);
+        let record = &answer.answers[0];
+        let ip = match &record.data {
+            aeris_dns::RecordData::A(v4) => std::net::IpAddr::V4(*v4),
+            other => panic!("expected an A record: {other:?}"),
+        };
+        // The answer rides the configured range.
+        let v4 = match ip {
+            std::net::IpAddr::V4(v4) => v4,
+            other => panic!("expected an IPv4 fake address: {other}"),
+        };
+        assert_eq!(
+            (v4.octets()[0], v4.octets()[1]),
+            (198, 18),
+            "the fake address rides the range"
+        );
+        // The TTL stamps the mirror value.
+        assert_eq!(record.ttl, policy.fake_ip_ttl);
+        // The reverse lookup round-trips (the routing layer input).
+        assert_eq!(resolver.fake_reverse(ip).as_deref(), Some("test.example"));
+        // The filtered name skips the front: the empty chain fails
+        // closed WITHOUT a synthetic answer (the filter discipline).
+        let filtered_plan = policy.chain_for("filtered.example");
+        let err = resolver
+            .resolve_entry(&filtered_plan, "filtered.example", Qtype::A)
+            .expect_err("the filtered name resolves for real (empty chain fails)");
+        assert!(
+            !format!("{err}").contains("198.18"),
+            "no fake address rides: {err}"
+        );
+    }
+
+    #[test]
+    fn redir_host_mode_has_no_fake_front() {
+        // The reference default mode (redir-host): no engine — the
+        // reverse lookup stays empty (the runtime mapping is 11-2c).
+        let raw = RawDnsConfig {
+            nameserver: vec!["rcode://success".to_owned()],
+            ..Default::default()
+        };
+        let mut resolver = build_resolver(&raw, injections()).expect("builds");
+        let policy = DnsPolicy::from_config(&raw).expect("policy");
+        assert_eq!(policy.enhanced_mode, aeris_dns::DnsMode::RedirHost);
+        let plan = policy.chain_for("test.example");
+        assert_eq!(
+            resolver.fake_reverse(std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 2))),
+            None
+        );
+        // The rcode endpoint short-circuits synthetically (no network).
+        let answer = resolver
+            .resolve_entry(&plan, "test.example", Qtype::A)
+            .expect("the synthetic rcode answer");
+        assert_eq!(answer.rcode, 0);
+    }
+
+    // ===== the system hosts gate =====
+
+    #[test]
+    fn system_hosts_gate_builds_both_ways() {
+        // The gate decision rides the injection presence + the policy
+        // flag; both ways build (the attachment is observable only
+        // through the hosts layer hits — the file layer silent on a
+        // missing path, the hosts_file.rs discipline).
+        let with_layer = || ResolverInjections {
+            system_hosts: Some(HostsFile::with_path("aeris-test-missing-hosts-file")),
+            ..injections()
+        };
+        assert!(build_resolver(&RawDnsConfig::default(), with_layer()).is_ok());
+        let without_layer = injections();
+        assert!(build_resolver(&RawDnsConfig::default(), without_layer).is_ok());
+        // use-system-hosts off: the layer stays detached (build ok).
+        let raw_off = RawDnsConfig {
+            use_system_hosts: false,
+            ..Default::default()
+        };
+        assert!(build_resolver(&raw_off, with_layer()).is_ok());
+    }
+
+    // ===== the value-free error surfaces =====
+
+    #[test]
+    fn build_errors_carry_no_values() {
+        // The policy rejection: the enhanced-mode text stays inside
+        // the aeris-dns layer.
+        let raw = RawDnsConfig {
+            enhanced_mode: "secret-mode".to_owned(),
+            ..Default::default()
+        };
+        let err = build_resolver(&raw, injections())
+            .err()
+            .expect("the factory refuses");
+        assert!(matches!(err, ResolverBuildError::PolicyRejected { .. }));
+        assert!(!err.to_string().contains("secret-mode"), "{err}");
+        // The endpoint rejection surface (the defect class — the
+        // mapper validates upstream; the factory still refuses).
+        let raw = RawDnsConfig {
+            nameserver: vec!["ftp://secret-resolver.example".to_owned()],
+            ..Default::default()
+        };
+        let err = build_resolver(&raw, injections())
+            .err()
+            .expect("the factory refuses");
+        assert!(
+            !err.to_string().contains("secret-resolver.example"),
+            "{err}"
+        );
+    }
+
+    // ===== the mapper → factory chain (11-2a → 11-2b) =====
+
+    #[test]
+    fn mapped_fixture_feeds_the_factory() {
+        let doc = aeris_config::ConfigDocument::parse(
+            r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - rcode://success
+  dnssec: true
+  fake-ip-range: 198.18.0.0/16
+"#
+            .to_owned(),
+        )
+        .expect("the fixture parses");
+        let mapping = crate::dns_config::map_from_document(&doc, &[]).expect("maps");
+        let mut resolver = build_resolver(&mapping.raw, injections()).expect("builds");
+        // The D-51 key rode the chain.
+        assert!(resolver.dnssec_enabled());
+        // The fake-ip front rides the mapped range.
+        let policy = DnsPolicy::from_config(&mapping.raw).expect("policy");
+        let plan = policy.chain_for("chain.example");
+        let answer = resolver
+            .resolve_entry(&plan, "chain.example", Qtype::A)
+            .expect("the synthetic answer");
+        match &answer.answers[0].data {
+            aeris_dns::RecordData::A(v4) => {
+                assert_eq!((v4.octets()[0], v4.octets()[1]), (198, 18));
+            }
+            other => panic!("expected an A record: {other:?}"),
+        }
+    }
+
+    // ===== (10) the DnsModule state lattice + idempotent stop =====
+    // (the 11-1b pattern: the lattice directly + the root-level
+    // integration)
+
+    fn handle() -> OrchestratedDnsModule {
+        OrchestratedDnsModule::new(
+            build_resolver(&RawDnsConfig::default(), injections()).expect("builds"),
+        )
+    }
+
+    #[test]
+    fn module_state_lattice() {
+        let mut module = handle();
+        // The initial state: Stopped.
+        assert_eq!(module.state(), ModuleState::Stopped);
+        // Start from Stopped lands Running (synchronous — no
+        // asynchronous boundary to traverse).
+        module.start().expect("the start lands");
+        assert_eq!(module.state(), ModuleState::Running);
+        // The double start refuses.
+        assert!(module.start().is_err());
+        assert_eq!(module.state(), ModuleState::Running);
+        // Stop lands Stopped; the repeat is the idempotent no-op.
+        module.stop().expect("the stop lands");
+        assert_eq!(module.state(), ModuleState::Stopped);
+        module.stop().expect("the repeat stop is the no-op class");
+        assert_eq!(module.state(), ModuleState::Stopped);
+        // The restart after stop works (the independent cycles).
+        module.start().expect("the restart lands");
+        assert_eq!(module.state(), ModuleState::Running);
+        // The service surface stays reachable (the resolver handle).
+        assert!(!module.resolver().dnssec_enabled());
+    }
+
+    #[test]
+    fn module_rides_the_core_root_lifecycle() {
+        // The production handle installs into the root (the Send
+        // bound compiles — the resolver carries no !Send surface).
+        let mut root = CoreRoot::new(
+            None,
+            None,
+            Some(Box::new(handle()) as Box<dyn DnsModule + Send>),
+        );
+        assert_eq!(
+            root.states(),
+            ModuleStates {
+                vpn: None,
+                dpi: None,
+                dns: Some(ModuleState::Stopped),
+            }
+        );
+        root.dns_start().expect("the dns starts");
+        assert_eq!(root.states().dns, Some(ModuleState::Running));
+        // The double start refuses through the root (Busy).
+        assert_eq!(root.dns_start(), Err(CoreError::Busy(ModuleKind::Dns)));
+        // The stop lands Stopped; the repeat is the no-op class.
+        root.dns_stop().expect("the dns stops");
+        assert_eq!(root.states().dns, Some(ModuleState::Stopped));
+        root.dns_stop().expect("the repeat stop is the no-op class");
+        // The shutdown skips the stopped module (the report class).
+        let report = root.shutdown_all();
+        assert_eq!(report.dns, crate::core_root::ShutdownOutcome::Skipped);
+    }
+}

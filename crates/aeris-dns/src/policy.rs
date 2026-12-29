@@ -258,7 +258,7 @@ fn split_hostport(s: &str) -> (String, Option<u16>) {
 
 /// Fallback-filter (CONFIGURATION §5 subset): domain list + ipcidr list.
 /// geoip policy is stage 8 (GeoData); stored but unused until then.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FallbackFilter {
     /// Domains whose answers trigger fallback use (suffix match).
     pub domain: Vec<String>,
@@ -390,7 +390,7 @@ impl DnsMode {
 /// Defaults mirror the reference (`config.go` DNS defaults): use-hosts
 /// and use-system-hosts on, enhanced-mode redir-host, fake-ip-range
 /// 198.18.0.1/16, fake-ip-ttl 1s (minimum enforced at parse).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RawDnsConfig {
     /// `nameserver` entries.
     pub nameserver: Vec<String>,

@@ -447,6 +447,17 @@ impl ConfigDocument {
         self.parsed.get("dns").and_then(Value::as_object)
     }
 
+    /// The raw top-level `hosts` mapping as parsed, or `None` when
+    /// absent/not a map (11-2a: the DNS config mapper consumes it —
+    /// the `dns_section()` precedent; Mihomo keeps `hosts` top-level,
+    /// `RawConfig.Hosts`, config.go:461). Performs no validation and
+    /// applies no defaults; [`ConfigDocument::check`] must run first
+    /// (it validates the section shape: non-empty keys, string or
+    /// string-list values).
+    pub fn hosts_section(&self) -> Option<&Map<String, Value>> {
+        self.parsed.get("hosts").and_then(Value::as_object)
+    }
+
     /// The raw `kill-switch.mode` spelling, or `None` when the section,
     /// the key, or a non-string value is absent (C.7d3). The empty
     /// spelling is the semantic layer's absent-key convention (the

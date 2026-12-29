@@ -198,6 +198,14 @@ impl OrchestratedResolver {
         self.fakeip.as_ref()?.reverse(ip)
     }
 
+    /// The DNSSEC gate state (observability hook — the stage-11
+    /// factory wiring report surface; mirrors the DnsCache len/is_empty
+    /// test-hook precedent).
+    #[must_use]
+    pub fn dnssec_enabled(&self) -> bool {
+        self.dnssec
+    }
+
     /// Resolve one name through a policy plan (hosts shortcut included;
     /// [`OrchestratedResolver::resolve_entry`] is the full entry point
     /// adding the fake-ip front and OS hosts file layers).

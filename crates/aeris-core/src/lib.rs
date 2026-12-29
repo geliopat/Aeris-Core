@@ -12,6 +12,17 @@
 //!   the best-effort shutdown discipline; the module seams ride the
 //!   D-54 injections (the production implementations gate on Windows
 //!   inside the module).
+//! - [`dns_config`]: the YAML `dns:` → `RawDnsConfig` mapper (11-2a) —
+//!   the config-boundary mapping of the dns/hosts sections onto the
+//!   typed mirror (the `tun_command` precedent: fail-closed standalone,
+//!   field-path diagnostics without values, the deferral warnings for
+//!   the reference keys without a mirror slot).
+//! - [`dns_runtime`]: the resolver factory + the production DnsModule
+//!   handle (11-2b) — the `RawDnsConfig` → `OrchestratedResolver`
+//!   wiring behind the D-54 injections (the D-51 dnssec gate, the
+//!   fake-ip front, the OS hosts layer) and the lifecycle handle of
+//!   the synchronous resolver service (the pipeline integration rides
+//!   11-2c).
 //! - [`vpn_session_builder`]: the production VPN session assembly
 //!   (11-1c, P3-E) — the config → TUN derivation → RoutePlan →
 //!   interface/WFP plan surfaces behind the injected host probes, the
@@ -78,6 +89,21 @@ pub mod assembly;
 // injections); the production module implementations gate on Windows
 // inside the module (the zapret_runtime module-gate precedent).
 pub mod core_root;
+// 11-2a: the YAML dns: → RawDnsConfig mapper — the config-boundary
+// mapping (the tun_command map_raw_tun precedent: the structural gate
+// types the section, the mapper turns the decoded values into the
+// typed mirror, fail-closed standalone; the hosts section rides the
+// top-level accessor; the lan marker takes the injected address list).
+// Platform-neutral pure data mapping (the assembly precedent).
+pub mod dns_config;
+// 11-2b: the resolver factory + the production DnsModule handle — the
+// RawDnsConfig → OrchestratedResolver wiring behind the D-54 runtime
+// injections (bootstrap/TLS/cache; the D-51 dnssec gate; the fake-ip
+// front from the policy; the OS hosts layer gated by
+// use-system-hosts + the injection) and the lifecycle handle for the
+// synchronous resolver service (the core_root skeleton seam filled in;
+// the pipeline integration rides 11-2c).
+pub mod dns_runtime;
 pub mod log;
 pub mod tun_bridge;
 pub mod tun_command;
