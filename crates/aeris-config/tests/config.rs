@@ -1353,3 +1353,281 @@ fn zapret_section_accessor_reads_verbatim() {
         Some(true)
     );
 }
+
+// -- 11-6 (CFG-01): sniffer / sub-rules / ntp structural forms ----------
+
+#[test]
+fn sniffer_section_shape_checks_the_pinned_raw_sniffer_mirror() {
+    // The complete pinned RawSniffer form (0455d0d2 config/config.go)
+    // passes: bools, string lists and the sniff map (protocol keys are
+    // matched case-insensitively — the reference uppercases them).
+    let source = concat!(
+        "mode: rule\n",
+        "sniffer:\n",
+        "  enable: true\n",
+        "  override-destination: true\n",
+        "  sniffing: [TLS, HTTP, QUIC]\n",
+        "  force-domain: ['+.example.org']\n",
+        "  skip-src-address: ['192.0.2.0/24', 'geoip:RU']\n",
+        "  skip-dst-address: ['rule-set:lan']\n",
+        "  skip-domain: ['+.local']\n",
+        "  port-whitelist: ['80,443', '8000-9000']\n",
+        "  force-dns-mapping: true\n",
+        "  parse-pure-ip: false\n",
+        "  sniff:\n",
+        "    TLS: {ports: ['443'], override-destination: true}\n",
+        "    http: {ports: ['80']}\n",
+        "    Quic: {}\n",
+    );
+    let report = parse(source).check().expect("sniffer form passes");
+    // The section is checked now — nothing in the fixture is unchecked.
+    assert_eq!(report.unchecked_top_level_fields, 0);
+
+    // An absent or null section is not set (the profile precedent).
+    for source in ["mode: rule\n", "mode: rule\nsniffer: null\n"] {
+        parse(source).check().expect("absent/null sniffer");
+    }
+    // House section grammar (the tun/dns/zapret precedent): unknown
+    // keys inside the section are NOT rejected.
+    let unknown = "mode: rule\nsniffer:\n  enable: true\n  future-key: 7\n";
+    parse(unknown).check().expect("unknown key tolerated");
+
+    // Malformed pinned fields fail closed, path-only diagnostics. The
+    // shared helpers (`bool_field`/`string_list`/`optional_string_field`)
+    // report the BARE field name — the tun/dns precedent (the
+    // `route-exclude-action` pin); the section-shaped reads carry the
+    // qualified path (the check_fallback_filter precedent).
+    for (source, expected) in [
+        ("sniffer:\n  enable: 1\n", "enable"),
+        (
+            "sniffer:\n  override-destination: 'yes'\n",
+            "override-destination",
+        ),
+        ("sniffer:\n  force-dns-mapping: []\n", "force-dns-mapping"),
+        ("sniffer:\n  parse-pure-ip: 3.5\n", "parse-pure-ip"),
+        ("sniffer:\n  sniffing: [ok, '']\n", "sniffing"),
+        ("sniffer:\n  force-domain: 'x'\n", "force-domain"),
+        ("sniffer:\n  skip-domain: [1, 2]\n", "skip-domain"),
+        (
+            "sniffer:\n  port-whitelist: 'not-a-list'\n",
+            "port-whitelist",
+        ),
+        (
+            "sniffer:\n  skip-src-address: [[nested]]\n",
+            "skip-src-address",
+        ),
+        ("sniffer:\n  sniff: []\n", "sniffer.sniff"),
+        ("sniffer:\n  sniff:\n    tls: 7\n", "sniffer.sniff"),
+        ("sniffer:\n  sniff:\n    '': {}\n", "sniffer.sniff"),
+        (
+            "sniffer:\n  sniff:\n    tls:\n      ports: 'x'\n",
+            "sniffer.sniff.ports",
+        ),
+        (
+            "sniffer:\n  sniff:\n    tls:\n      ports: [443]\n",
+            "sniffer.sniff.ports",
+        ),
+        (
+            "sniffer:\n  sniff:\n    tls:\n      override-destination: 'always'\n",
+            "sniffer.sniff.override-destination",
+        ),
+    ] {
+        let source = format!("mode: rule\n{source}");
+        assert_eq!(
+            parse(&source).check(),
+            Err(Error::Shape(expected.to_owned())),
+            "{source}"
+        );
+    }
+    // An unknown protocol name fails closed (the reference parseSniffer
+    // rejects it: "not find the sniffer[..]"); the set is {TLS, HTTP,
+    // QUIC} case-insensitively.
+    let unknown_protocol = "mode: rule\nsniffer:\n  sniff:\n    dtls: {}\n";
+    assert_eq!(
+        parse(unknown_protocol).check(),
+        Err(Error::Shape("sniffer.sniff".to_owned()))
+    );
+    // Inside a sniff record the house grammar holds: unknown keys are
+    // not rejected; an explicit null override-destination reads as
+    // "inherit the global value" (the *bool reference semantics).
+    let tolerated = concat!(
+        "mode: rule\n",
+        "sniffer:\n  sniff:\n    tls:\n      ports: ['443']\n      override-destination: null\n      future-key: 1\n",
+    );
+    parse(tolerated).check().expect("record-level grammar");
+}
+
+#[test]
+fn sub_rules_section_shape_matches_the_adapter_contract() {
+    // The valid shape (the 11-1a adapter contract, build_sub_rules
+    // parity — same acceptance, same paths): non-blank set names,
+    // lists of non-blank strings, explicit nulls reading as empty sets.
+    let source = concat!(
+        "mode: rule\n",
+        "sub-rules:\n",
+        "  streaming:\n",
+        "    - DOMAIN-SUFFIX,video.example,VidDirect\n",
+        "    - MATCH,VidFinal\n",
+        "  empty: null\n",
+        "rules:\n",
+        "  - SUB-RULE,(DOMAIN-SUFFIX,example),streaming\n",
+        "  - MATCH,DIRECT\n",
+    );
+    let report = parse(source).check().expect("sub-rules form passes");
+    assert_eq!(report.unchecked_top_level_fields, 0);
+
+    // An absent or null section is not set.
+    for source in ["mode: rule\n", "mode: rule\nsub-rules: null\n"] {
+        parse(source).check().expect("absent/null sub-rules");
+    }
+    // Malformed shapes fail closed with the adapter's paths.
+    for (source, expected) in [
+        (
+            "sub-rules:\n  '  ':\n    - DOMAIN,a.org,X\n",
+            "sub-rules.key",
+        ),
+        ("sub-rules:\n  s: 7\n", "sub-rules[][]"),
+        ("sub-rules:\n  s: 'line'\n", "sub-rules[][]"),
+        ("sub-rules:\n  s:\n    - ''\n", "sub-rules[][]"),
+        ("sub-rules:\n  s:\n    - '   '\n", "sub-rules[][]"),
+        (
+            "sub-rules:\n  s:\n    - [DOMAIN,a.org,X]\n",
+            "sub-rules[][]",
+        ),
+        ("sub-rules: []\n", "sub-rules"),
+    ] {
+        let source = format!("mode: rule\n{source}");
+        assert_eq!(
+            parse(&source).check(),
+            Err(Error::Shape(expected.to_owned())),
+            "{source}"
+        );
+    }
+    // The rule GRAMMAR is not this gate's domain: an unchecked matcher
+    // inside a set stays a report counter, not a failure (the chain
+    // compilation owns SUB-RULE references and cycles — the adapter).
+    let report = parse("mode: rule\nsub-rules:\n  s:\n    - AND,(DOMAIN,a.org),(DOMAIN,b.org),X\n")
+        .check()
+        .expect("grammar is runtime");
+    assert_eq!(report.unchecked_top_level_fields, 0);
+}
+
+#[test]
+fn ntp_section_shape_checks_the_pinned_raw_ntp_mirror() {
+    // The complete pinned RawNTP form (0455d0d2 config/config.go).
+    let source = concat!(
+        "mode: rule\n",
+        "ntp:\n",
+        "  enable: true\n",
+        "  server: time.example\n",
+        "  port: 123\n",
+        "  interval: 30\n",
+        "  dialer-proxy: proxy1\n",
+        "  write-to-system: false\n",
+    );
+    let report = parse(source).check().expect("ntp form passes");
+    assert_eq!(report.unchecked_top_level_fields, 0);
+
+    // An absent or null section is not set (the profile precedent);
+    // null scalar values read as not set for the optional-typed fields
+    // (the reference defaults resolve in the semantic layer —
+    // aeris-core ntp_hub). The BOOL fields follow the tun/dns
+    // `bool_field` precedent instead: a present null FAILS closed
+    // (fail-closed beats a guessed default).
+    for source in [
+        "mode: rule\n",
+        "mode: rule\nntp: null\n",
+        "mode: rule\nntp:\n  server: null\n  port: null\n  interval: null\n  dialer-proxy: null\n",
+    ] {
+        parse(source).check().expect("absent/null ntp values");
+    }
+    // House section grammar: unknown keys inside the section are not
+    // rejected.
+    parse("mode: rule\nntp:\n  enable: true\n  future-key: 7\n")
+        .check()
+        .expect("unknown key tolerated");
+
+    // Malformed pinned fields fail closed, path-only diagnostics (the
+    // bare-field-name helper precedent for the shared helpers; the
+    // qualified path for the section-shaped reads).
+    for (source, expected) in [
+        ("ntp:\n  enable: 1\n", "enable"),
+        ("ntp:\n  enable: null\n", "enable"),
+        ("ntp:\n  write-to-system: 'no'\n", "write-to-system"),
+        ("ntp:\n  write-to-system: null\n", "write-to-system"),
+        ("ntp:\n  server: 5\n", "server"),
+        ("ntp:\n  dialer-proxy: [proxy1]\n", "dialer-proxy"),
+        ("ntp:\n  port: 0\n", "ntp.port"),
+        ("ntp:\n  port: 65536\n", "ntp.port"),
+        ("ntp:\n  port: -1\n", "ntp.port"),
+        ("ntp:\n  port: 'ntp'\n", "ntp.port"),
+        ("ntp:\n  interval: -1\n", "ntp.interval"),
+        ("ntp:\n  interval: 0.5\n", "ntp.interval"),
+        ("ntp:\n  interval: '30'\n", "ntp.interval"),
+        ("ntp: []\n", "ntp"),
+    ] {
+        let source = format!("mode: rule\n{source}");
+        assert_eq!(
+            parse(&source).check(),
+            Err(Error::Shape(expected.to_owned())),
+            "{source}"
+        );
+    }
+    // interval 0 is the disable spelling (the spawn guard) — accepted.
+    parse("mode: rule\nntp:\n  enable: true\n  interval: 0\n")
+        .check()
+        .expect("interval 0 disables");
+}
+
+#[test]
+fn ntp_section_accessor_reads_verbatim() {
+    // The 11-6 accessor contract: the decoded `ntp` mapping verbatim
+    // (no validation, no defaults — the semantic layer owns both); an
+    // absent or null section reads as not set (the zapret precedent).
+    let doc = parse("mode: rule\n");
+    assert_eq!(doc.ntp_section(), None);
+    let doc = parse("mode: rule\nntp: null\n");
+    assert_eq!(doc.ntp_section(), None);
+
+    let source = "mode: rule\nntp:\n  enable: true\n  server: time.example\n  interval: 30\n";
+    let doc = parse(source);
+    let section = doc.ntp_section().expect("ntp section present");
+    assert_eq!(section.get("enable").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        section.get("server").and_then(|v| v.as_str()),
+        Some("time.example")
+    );
+    assert_eq!(section.get("interval").and_then(|v| v.as_i64()), Some(30));
+}
+
+#[test]
+fn checked_report_counts_the_new_sections_honestly() {
+    // The three 11-6 sections are in CHECKED now: a document carrying
+    // only them reports nothing unchecked.
+    let source = concat!(
+        "mode: rule\n",
+        "sniffer: {enable: false}\n",
+        "sub-rules: {s: ['MATCH,DIRECT']}\n",
+        "ntp: {enable: false}\n",
+    );
+    let report = parse(source).check().expect("checked sections");
+    assert_eq!(report.unchecked_top_level_fields, 0);
+
+    // An unknown root key still counts (and the D-34-монитор trio stays
+    // outside CHECKED — its status is not this slice's to change).
+    let source = concat!(
+        "mode: rule\n",
+        "custom: true\n",
+        "tunnels: []\n",
+        "listeners: []\n",
+        "experimental: {}\n",
+    );
+    let report = parse(source).check().expect("unknown roots counted");
+    assert_eq!(report.unchecked_top_level_fields, 4);
+
+    // Determinism (D-54): the same document yields the same report.
+    let doc = parse(source);
+    let first = doc.check().expect("report");
+    let second = doc.check().expect("report");
+    assert_eq!(first, second);
+}

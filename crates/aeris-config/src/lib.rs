@@ -502,11 +502,29 @@ impl ConfigDocument {
     /// The raw `sub-rules` map (set name → rule lines), or `None` when
     /// absent, not a map, or explicitly null (11-1a: the routing adapter
     /// consumes it — the `rule_providers()` precedent, an explicit null
-    /// reads as no sets). Performs no validation: the section is
-    /// outside the checked set (CFG-01), so the consumer owns the entry
-    /// shape (fail-closed).
+    /// reads as no sets). Performs no validation and applies no
+    /// defaults; [`ConfigDocument::check`] must run first (11-6 moved
+    /// the section into the checked set: non-blank set names, lists of
+    /// non-blank strings or an explicit null). The adapter keeps its
+    /// own fail-closed mapping (the `tun_command` precedent — the two
+    /// layers accept the same shapes at the same field paths); the
+    /// rule GRAMMAR rides the chain compilation, not this accessor.
     pub fn sub_rules(&self) -> Option<&Map<String, Value>> {
         self.parsed.get("sub-rules").and_then(Value::as_object)
+    }
+
+    /// The raw `ntp` mapping as parsed, or `None` when the section is
+    /// absent or explicitly null (11-6: the NTP hub consumes it — the
+    /// `zapret_section` precedent). Performs no validation and applies
+    /// no defaults — the reference defaults resolve in the semantic
+    /// layer (aeris-core `ntp_hub`, the tun_command precedent), not
+    /// here. [`ConfigDocument::check`] must run first (it validates the
+    /// section shape: the pinned `RawNTP` key set).
+    pub fn ntp_section(&self) -> Option<&Map<String, Value>> {
+        self.parsed
+            .get("ntp")
+            .filter(|value| !value.is_null())
+            .and_then(Value::as_object)
     }
 
     // -- Lazy reload/geo accessors (stage 8 п.4) ---------------------------
@@ -751,6 +769,132 @@ impl ConfigDocument {
                 }
             }
         }
+        // sniffer: the pinned Mihomo `RawSniffer`/`RawSniffingConfig`
+        // mirror (CFG-01, 11-6; 0455d0d2 config/config.go). House
+        // section grammar (the tun/dns/zapret precedent): unknown keys
+        // inside the section are NOT rejected — only the pinned key
+        // set is type-checked. The runtime application is the stage-12
+        // sniffer boundary (D-38; PARITY §Sniffer), so no runtime hub
+        // rides here.
+        if let Some(value) = root.get("sniffer").filter(|v| !v.is_null()) {
+            let sniffer = mapping(value, "sniffer")?;
+            for field in [
+                "enable",
+                "override-destination",
+                "force-dns-mapping",
+                "parse-pure-ip",
+            ] {
+                bool_field(sniffer, field)?;
+            }
+            // String lists. The item grammars (sniffing protocol names,
+            // port ranges, domains, and the `geoip:`/`rule-set:` forms
+            // of the skip addresses — the reference parseDomain /
+            // parseIPCIDR / NewUnsignedRangesFromList) are RUNTIME
+            // semantics; the structural layer checks shapes only (the
+            // tun.dns-hijack precedent).
+            for field in [
+                "sniffing",
+                "force-domain",
+                "skip-domain",
+                "port-whitelist",
+                "skip-src-address",
+                "skip-dst-address",
+            ] {
+                string_list(sniffer, field)?;
+            }
+            // sniff: protocol name → per-protocol config
+            // (RawSniffingConfig). The reference rejects an unknown
+            // protocol name (parseSniffer: "not find the sniffer[..]");
+            // the pinned set is constant/sniffer `List` {TLS, HTTP,
+            // QUIC}, matched case-insensitively (the reference
+            // uppercases the key before matching). Inside a record the
+            // house grammar holds (unknown keys not rejected);
+            // `override-destination` is a `*bool` — an explicit null
+            // reads as "inherit the global value" (the reference
+            // falls back to the section-level value).
+            if let Some(sniff) = sniffer.get("sniff").filter(|v| !v.is_null()) {
+                let sniff = mapping(sniff, "sniffer.sniff")?;
+                for (protocol, config) in sniff {
+                    if !["tls", "http", "quic"]
+                        .iter()
+                        .any(|known| protocol.eq_ignore_ascii_case(known))
+                    {
+                        return Err(shape("sniffer.sniff"));
+                    }
+                    let config = mapping(config, "sniffer.sniff")?;
+                    // Explicit qualified paths (the check_fallback_filter
+                    // precedent — the `string_list` helper would key and
+                    // report on the same bare field name).
+                    if let Some(ports) = config.get("ports").filter(|v| !v.is_null()) {
+                        for item in sequence(ports, "sniffer.sniff.ports")? {
+                            nonempty(item, "sniffer.sniff.ports")?;
+                        }
+                    }
+                    match config.get("override-destination") {
+                        None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+                        Some(_) => {
+                            return Err(shape("sniffer.sniff.override-destination"));
+                        }
+                    }
+                }
+            }
+        }
+        // sub-rules: the set name → rule lines map (CFG-01, 11-6; the
+        // pinned `RawConfig.SubRules map[string][]string`). The
+        // structural layer checks the section SHAPE — the same
+        // contract the 11-1a adapter mapping already owned
+        // (`build_sub_rules` parity: same acceptance, same field
+        // paths): non-blank set names; values are lists of non-blank
+        // strings or an explicit null (reads as an empty set — the
+        // FlClashX emission parity). The rule GRAMMAR (SUB-RULE
+        // references, set cycles) rides the chain compilation
+        // (`RuleChain::compile_with_geo`), not this gate.
+        if let Some(value) = root.get("sub-rules").filter(|v| !v.is_null()) {
+            let section = mapping(value, "sub-rules")?;
+            for (name, lines) in section {
+                if name.trim().is_empty() {
+                    return Err(shape("sub-rules.key"));
+                }
+                if lines.is_null() {
+                    continue;
+                }
+                for line in sequence(lines, "sub-rules[][]")? {
+                    nonempty(line, "sub-rules[][]")?;
+                }
+            }
+        }
+        // ntp: the pinned Mihomo `RawNTP` mirror (CFG-01, 11-6;
+        // config/config.go). Reference defaults (DefaultRawConfig):
+        // enable false, server "time.apple.com", port 123, interval 30
+        // (minutes); an absent or null section is not set (the
+        // profile precedent) — the defaults resolve in the semantic
+        // layer (aeris-core `ntp_hub`), NOT here. Null-field policy
+        // follows the two house precedents: the BOOL flags take the
+        // tun/dns `bool_field` treatment (a present null fails closed
+        // — fail-closed beats a guessed default), while the optional
+        // string/port/interval values treat null as not set (the
+        // `optional_string_field` precedent). `dialer-proxy` and
+        // `write-to-system` are checked here and deferred at runtime
+        // (the aeris-ntp documented divergences; D-45 parse+store).
+        if let Some(value) = root.get("ntp").filter(|v| !v.is_null()) {
+            let ntp = mapping(value, "ntp")?;
+            for field in ["enable", "write-to-system"] {
+                bool_field(ntp, field)?;
+            }
+            optional_string_field(ntp, "server")?;
+            optional_string_field(ntp, "dialer-proxy")?;
+            if let Some(value) = ntp.get("port").filter(|v| !v.is_null()) {
+                port(value, "ntp.port", false)?;
+            }
+            // interval: minutes; a non-negative integer (the
+            // proxy-groups interval precedent); 0 disables the service
+            // (the spawn guard — parity `ReCreateNTPService`).
+            if let Some(value) = ntp.get("interval").filter(|v| !v.is_null())
+                && value.as_i64().is_none_or(|minutes| minutes < 0)
+            {
+                return Err(shape("ntp.interval"));
+            }
+        }
         if let Some(value) = root.get("dns") {
             let dns = mapping(value, "dns")?;
             // DNSMode unmarshals case-insensitively; the pinned reference
@@ -928,6 +1072,15 @@ impl ConfigDocument {
             "proxy-providers",
             "rule-providers",
             "rules",
+            // 11-6 (CFG-01): the structural forms landed — the report
+            // must not count them as unchecked anymore. `tunnels`,
+            // `listeners` and `experimental` stay OUT deliberately
+            // (D-34-монитор: their shapes were not verified against
+            // the pinned sources; they ride a later slice, the
+            // lan-controller fixture comment is the precedent).
+            "sniffer",
+            "sub-rules",
+            "ntp",
         ];
         report.unchecked_top_level_fields = root
             .keys()

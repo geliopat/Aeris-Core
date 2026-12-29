@@ -101,9 +101,11 @@ fn lan_controller_fixture_passes_and_preserves_source() {
         .expect("lan-controller passes the structural check");
     assert_eq!(doc.original(), LAN_CONTROLLER, "original bytes preserved");
     // The section 2 root keys now have structural checks (controller strings,
-    // secret, LAN CIDR lists, geodata/log enums, geox-url map). Only `sniffer`
-    // remains unchecked pending its verified nested-shape check.
-    assert_eq!(report.unchecked_top_level_fields, 1);
+    // secret, LAN CIDR lists, geodata/log enums, geox-url map), and 11-6
+    // (CFG-01) checked the `sniffer` section shape (the pinned RawSniffer
+    // mirror). Only `listeners` remains outside the checked set by decision
+    // (D-34-монитор) — and it is intentionally absent from this fixture.
+    assert_eq!(report.unchecked_top_level_fields, 0);
     assert_eq!(report.unchecked_rule_matchers, 0);
     assert_eq!(report.rules_after_match, 0);
 }

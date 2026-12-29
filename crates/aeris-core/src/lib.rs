@@ -19,6 +19,12 @@
 //!   chain dial seam (D-54) and the group health rounds over the
 //!   UrlProber seam; the age-secret-key/NTP boundaries are documented,
 //!   the runtime dial cycle + the health timer loop ride этап 12.
+//! - [`ntp_hub`]: the NTP runtime hub (11-6, CFG-01) — the document
+//!   `ntp:` section → typed settings (the reference defaults resolved)
+//!   → `NtpServiceConfig` → the `aeris_ntp::service::spawn`
+//!   composition seam behind the enable gate; the hostname resolution
+//!   and the handle ownership/recreation cycle ride этап 12 (the
+//!   service runtime).
 //! - [`core_root`]: the lifecycle composition root (11-1b, P3-E) —
 //!   the independent VPN/DNS/DPI cycles (SPEC §4:43), the serialized
 //!   operations (ARCHITECTURE §1), the per-module state machine and
@@ -128,6 +134,13 @@ pub mod provider_runtime;
 // precedent); the runtime dial cycle + the health timer loop ride этап 12
 // (the module Boundaries).
 pub mod deferred_apply;
+// 11-6 (CFG-01): the NTP runtime hub — the document `ntp:` factory +
+// the `NtpServiceConfig`/spawn composition seam (the reference defaults
+// resolved; the deferred dialer-proxy/write-to-system stored).
+// Platform-neutral pure composition (the assembly precedent); the
+// hostname resolution + the handle ownership/recreation cycle ride
+// этап 12 (the service runtime — план-риск #5).
+pub mod ntp_hub;
 // 11-1b (P3-E): the lifecycle composition root — the independent
 // VPN/DNS/DPI cycles (SPEC §4:43), the operation serialization
 // (ARCHITECTURE §1), the state machine + the best-effort shutdown
