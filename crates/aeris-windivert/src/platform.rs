@@ -799,7 +799,11 @@ fn verify_tofu_pin(dll_path: &Path, pin_file: &Path) -> Result<(), WinDivertErro
 /// `GetSystemWindowsDirectoryW` (identical in every normal Windows
 /// installation); a TOCTOU swap between verification and load is outside
 /// the TOFU threat model (see [`verify_tofu_pin`]).
-fn default_candidate_paths() -> Vec<std::path::PathBuf> {
+///
+/// Public since stage 12 (slice 12-2): `aeris doctor` reports the
+/// restricted-search candidates EXACTLY as the loader resolves them —
+/// reuse beats a duplicated (and drifting) path list (AGENTS §3).
+pub fn default_candidate_paths() -> Vec<std::path::PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()

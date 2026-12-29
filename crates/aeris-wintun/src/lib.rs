@@ -52,5 +52,5 @@ mod platform;
 pub use platform::{
     Adapter, Guid, GuidError, MAX_IP_PACKET_SIZE, MAX_RING_CAPACITY, MIN_RING_CAPACITY, SendPacket,
     Session, WaitOutcome, WintunError, WintunLibrary, WintunLoggerCallback, WintunLoggerLevel,
-    decode_logger_message,
+    decode_logger_message, default_candidate_paths,
 };

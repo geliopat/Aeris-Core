@@ -4320,3 +4320,33 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   `handoff-A43/TRANSFER_ANSWER_stage12_order.md`); журнал —
   `handoff-A43/plan_stage12.md`.
 
+## 29.12.2026 — Срез 12-2a: CLI `aeris` (крейт `aeris-cli`, решение D-60)
+
+- **Реализовано:** новый крейт `aeris-cli` (бинарь `aeris`) — чистый
+  IPC-клиент endpoint A (IPC-CONTRACT §1): все 14 методов контракта v1
+  (`ping`, `status`, `config test/snapshot/show`, `profile
+  list/select/refresh/rollback`, `rules list/add/update/move/remove/
+  enable/disable`, `shutdown`, `events [STREAM...] [--count N]`) +
+  локальные `help`/`version`/`doctor` (доступность endpoint, наличие
+  wintun.dll/WinDivert.dll — помощь треку A D-50). Скоуп — решения
+  владельца (интерактивный опрос, два раунда): [D-60](DECISIONS.md);
+  generation строго `--generation N`; вывод человекочитаемый; честная
+  диагностика неустановленной службы (без молчаливого fallback).
+- **Гейты:** fmt=0; clippy --all-targets -D warnings=0; cargo test
+  --locked — полный прогон 0 failed (включая 9 e2e-тестов CLI на
+  реальных пайпах); check_docs=0; `cargo deny check` — ok (exit 0).
+- **Зависимости:** `Cargo.lock` +11 строк (запись `aeris-cli`),
+  НОЛЬ новых узлов графа (все рёбра — существующие узлы:
+  aeris-ipc/aeris-config/aeris-wintun/aeris-windivert/serde_json);
+  учёт — DEPENDENCY-POLICY.md. `aeris-wintun`/`aeris-windivert`:
+  `default_candidate_paths` сделаны pub (переиспользование в `doctor`,
+  AGENTS §3 — без дублирующего кода).
+- **Открытый вопрос (не блокирует 12-2):** объём доставки событий
+  IPC-CONTRACT §8.3 — реализация доставляет config-события только
+  сессии-инициатору мутации (запинено тестом `config_events_follow_
+  mutations`), формулировка «сразу при изменении снимка» допускает
+  broadcast-толкование; вопрос владельцу — журнал
+  `handoff-A43/plan_stage12.md`.
+- **Далее:** 12-2b (перенос диагностических команд aeris-core в CLI,
+  D-60 решение 4); 12-4 (Fwpm-шов WFP-сирот) — параллельно.
+

@@ -1,0 +1,38 @@
+[package]
+name = "aeris-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Stage 12 (slice 12-2, D-60): the `aeris` product CLI — a pure client
+# of the contract endpoint A (IPC-CONTRACT §1: it never starts a second
+# core). Workspace path pin — acyclic (`aeris-ipc` does not depend on
+# the CLI); the `aeris-ipc` node has been in the graph since the IPC
+# skeleton (PR #12); DEPENDENCY-POLICY accounts for the crate and edge.
+aeris-ipc = { version = "=0.1.0", path = "../aeris-ipc" }
+# Result rendering (human-readable output, D-60 decision 3) — same pin
+# as aeris-core: the node is already in the graph, the slice adds NO
+# new external nodes.
+serde_json = "=1.0.157"
+
+[target.'cfg(windows)'.dependencies]
+# `aeris doctor` (D-60, level 1): driver DLL presence is reported
+# EXACTLY as the loader resolves it — reuse of the FFI boundaries'
+# candidate lists instead of a duplicated (and drifting) path list
+# (AGENTS §3). Workspace path pin — both nodes are already in the
+# graph (aeris-core / aeris-tun precedent); acyclic, ZERO new nodes.
+aeris-wintun = { version = "=0.1.0", path = "../aeris-wintun" }
+aeris-windivert = { version = "=0.1.0", path = "../aeris-windivert" }
+
+[dev-dependencies]
+# E2E tests spin up a REAL server on a test pipe (the harness precedent:
+# aeris-ipc/tests/contract.rs) with the aeris-config fixture. Workspace
+# path pin — the node has been in the graph since stage 2, ZERO new
+# nodes.
+aeris-config = { version = "=0.1.0", path = "../aeris-config" }
+
+[[bin]]
+name = "aeris"
+path = "src/main.rs"
