@@ -385,7 +385,7 @@ pub fn assemble_with_geo(
 /// `preview_rules` contract (enabled user rules chained ahead of the
 /// document lines — the same order `check` validates) instead of
 /// duplicating it; the provenance split is the enabled-user count.
-fn build_chain(
+pub(crate) fn build_chain(
     doc: &ConfigDocument,
     user_rules: Option<&UserRules>,
 ) -> Result<Vec<ChainRule>, AssemblyError> {
@@ -491,7 +491,9 @@ fn build_providers(
 /// (an explicit null reads as an empty set — the FlClashX emission
 /// parity). Cyclic references fail through the chain compilation
 /// (`CompileError::SubRuleCycle`, the verifySubRule parity).
-fn build_sub_rules(doc: &ConfigDocument) -> Result<BTreeMap<String, Vec<String>>, AssemblyError> {
+pub(crate) fn build_sub_rules(
+    doc: &ConfigDocument,
+) -> Result<BTreeMap<String, Vec<String>>, AssemblyError> {
     let mut sets = BTreeMap::new();
     let Some(section) = doc.sub_rules() else {
         return Ok(sets);
@@ -528,7 +530,7 @@ fn build_sub_rules(doc: &ConfigDocument) -> Result<BTreeMap<String, Vec<String>>
 /// reference drops unknown per-type options). The deferred fields
 /// (`dialer-proxy`/`age-secret-key`, D-45) are stored + reported; the
 /// compiled group ignores them until slice 11-4.
-fn build_groups(
+pub(crate) fn build_groups(
     doc: &ConfigDocument,
     warnings: &mut Vec<AssemblyWarning>,
 ) -> Result<(Vec<GroupSpec>, Vec<DeferredGroupField>), AssemblyError> {

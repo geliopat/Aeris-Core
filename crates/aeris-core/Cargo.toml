@@ -18,6 +18,12 @@ aeris-tun = { version = "=0.1.0", path = "../aeris-tun" }
 # chain, group set, metadata). Workspace path pin — acyclic, NO new
 # graph node.
 aeris-routing = { version = "=0.1.0", path = "../aeris-routing" }
+# 11-4a (D-45 п.4): the runtime provider surfaces — the п.4 vehicles/
+# fetcher/schema/geo decoders the runtime binding composes over. Workspace
+# path pin — the aeris-reload node already lives in the graph (workspace
+# member); acyclic (aeris-reload does NOT depend on aeris-core), NO new
+# graph node (the aeris-tun -> aeris-rips precedent).
+aeris-reload = { version = "=0.1.0", path = "../aeris-reload" }
 # C.7d4: the iphlpapi boundary (interface enumeration for the AVTO
 # occupied-names composition). Workspace path pin — acyclic, NO new
 # graph node (the boundary crate follows the C.2a precedent).

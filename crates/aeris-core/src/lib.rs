@@ -6,6 +6,12 @@
 //!   set) assembled with the ordering discipline (enabled user rules
 //!   first), the deferral reports (provider vehicles, group fields) and
 //!   the geodata injection point.
+//! - [`provider_runtime`]: the runtime provider binding (11-4a,
+//!   D-45 п.4 рантайм-применение) — vehicle dispatch by type over the
+//!   п.4 vehicles/fetcher (inline/file/http), the strategy-swap rebuild
+//!   over the loaded strategies, the geo-cache reload composition and
+//!   the BundleReader seam (the D-54 injection seams default to
+//!   production; the этап-12 boundary rides the update cycle).
 //! - [`core_root`]: the lifecycle composition root (11-1b, P3-E) —
 //!   the independent VPN/DNS/DPI cycles (SPEC §4:43), the serialized
 //!   operations (ARCHITECTURE §1), the per-module state machine and
@@ -99,6 +105,14 @@ mod boot_clock;
 // (platform-neutral: pure data mapping, no I/O — the tun_pipeline
 // precedent).
 pub mod assembly;
+// 11-4a (D-45 п.4 рантайм-применение): the runtime provider binding —
+// vehicle dispatch by type (inline/file/http over the п.4 vehicles +
+// fetcher lifecycle), the strategy-swap rebuild over the loaded
+// strategies, the geo-cache reload composition and the BundleReader
+// seam. Platform-neutral pure composition (the assembly precedent); the
+// D-54 injection seams (vehicle dispatch, geo validation, proxy parser)
+// default to production.
+pub mod provider_runtime;
 // 11-1b (P3-E): the lifecycle composition root — the independent
 // VPN/DNS/DPI cycles (SPEC §4:43), the operation serialization
 // (ARCHITECTURE §1), the state machine + the best-effort shutdown
