@@ -177,7 +177,16 @@ pub mod dns_pipeline;
 // synchronous resolver service (the core_root skeleton seam filled in;
 // the pipeline integration rides 11-2c).
 pub mod dns_runtime;
+// 11-5: the sleep/network-switch recovery — the event seam
+// (NetworkEventSource, D-54) + the pure recovery plan (ARCHITECTURE §8:
+// configured resolver/policy/pools с ограниченными повторами, без
+// скрытых fallback) + the retention-surface pins + the persistent
+// Kill Switch startup frame (STATUS:3746 перезапуск-переприменение).
+// Platform-neutral pure composition; the production subscription
+// skeleton gates on Windows inside the module (этап-12 граница:
+// служба/окно-владелец — план-риск #5).
 pub mod log;
+pub mod network_recovery;
 pub mod tun_bridge;
 pub mod tun_command;
 pub mod tun_pipeline;
