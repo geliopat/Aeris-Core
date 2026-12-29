@@ -1683,7 +1683,12 @@ fn get_result(results: &MultiValue) -> Result<u8, String> {
 /// `execution_plan_cancel`, `raw_packet` (lua.c:898-1109). The
 /// closures share the run session; the `valid` gate keeps them
 /// usable only inside a technique call (parity :1118-1121).
-pub fn register_desync_functions(lua: &Lua, session: Rc<RefCell<DesyncSession>>) -> LuaResult<()> {
+pub fn register_desync_functions(
+    lua: &Lua,
+    session: Rc<RefCell<DesyncSession>>,
+    dlog: Arc<dyn crate::lua_runtime::DlogSink>,
+    b_debug: bool,
+) -> LuaResult<()> {
     let globals = lua.globals();
     let reg = |name: &str, f: Function| {
         globals
@@ -1694,6 +1699,7 @@ pub fn register_desync_functions(lua: &Lua, session: Rc<RefCell<DesyncSession>>)
     // -- instance_cutoff (parity lua.c:898-951) ------------------------
     {
         let session = session.clone();
+        let dlog = dlog.clone();
         reg(
             "instance_cutoff",
             lua.create_function(move |_lua, args: Variadic<Value>| {
@@ -1706,6 +1712,26 @@ pub fn register_desync_functions(lua: &Lua, session: Rc<RefCell<DesyncSession>>)
                 // (divergence 1). The instance name is the run's
                 // current one (parity ctx->instance, :928).
                 let instance = session.borrow().instance.clone();
+                // parity lua.c:926: DLOG("instance cutoff for '%s'
+                // in=%u out=%u\n") — b_debug-gated (10g-34: the
+                // cutoff observability gap — the reference prints on
+                // every raise, Aeris was silent). CAVEAT (6б): the
+                // host QUEUES unconditionally, so the reference's
+                // track-presence split (:926 with-ctrack vs :947
+                // without) is not distinguishable here; the driver
+                // apply point stays silent per 4c-решение 4. The
+                // trace signals the REQUESTED cutoff — with a track
+                // (the live case) it is exactly the reference :926.
+                if b_debug {
+                    dlog.log(
+                        crate::lua_runtime::DlogLevel::Debug,
+                        false,
+                        &format!(
+                            "instance cutoff for '{instance}' in={} out={}\n",
+                            b_in as u8, b_out as u8
+                        ),
+                    );
+                }
                 session
                     .borrow_mut()
                     .cutoff_requests
@@ -1722,12 +1748,29 @@ pub fn register_desync_functions(lua: &Lua, session: Rc<RefCell<DesyncSession>>)
     // -- lua_cutoff (parity lua.c:982-1012) ----------------------------
     {
         let session = session.clone();
+        let dlog = dlog.clone();
         reg(
             "lua_cutoff",
             lua.create_function(move |_lua, args: Variadic<Value>| {
                 crate::lua_runtime::check_argc_range("lua_cutoff", args.len(), 1, 2)?;
                 ctx_check(&session, args.first().unwrap_or(&Value::Nil))?;
                 let (b_in, b_out) = direction_args(&args, 1)?;
+                // parity lua.c:1003: DLOG("lua cutoff from '%s'
+                // in=%u out=%u\n") — b_debug-gated (10g-34). Same
+                // 6б caveat as instance_cutoff: the reference splits
+                // :1003 (with-ctrack) vs :1009 (without); the trace
+                // signals the REQUEST.
+                let instance = session.borrow().instance.clone();
+                if b_debug {
+                    dlog.log(
+                        crate::lua_runtime::DlogLevel::Debug,
+                        false,
+                        &format!(
+                            "lua cutoff from '{instance}' in={} out={}\n",
+                            b_in as u8, b_out as u8
+                        ),
+                    );
+                }
                 // parity :1001-1006: one-way direction flags; no
                 // track → no-op (the driver drops the request).
                 session
@@ -3439,10 +3482,17 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_log(Arc::new(crate::lua_runtime::NoopDlogSink), false)
+    }
+
+    /// [`fixture`] with an injected DLOG sink + the b_debug gate
+    /// (10g-34: the cutoff parity traces lua.c:926/:1003 — the tests
+    /// record into a [`crate::lua_runtime::RecordingDlogSink`]).
+    fn fixture_with_log(dlog: Arc<dyn crate::lua_runtime::DlogSink>, b_debug: bool) -> Fixture {
         let lua = Lua::new();
         let session = Rc::new(RefCell::new(DesyncSession::new()));
         let lua_states = Rc::new(RefCell::new(LuaStateRegistry::default()));
-        register_desync_functions(&lua, session.clone()).expect("register");
+        register_desync_functions(&lua, session.clone(), dlog, b_debug).expect("register");
         register_packet_functions(&lua).expect("register packet");
         register_resolve_functions(&lua).expect("register resolve");
         Fixture {
@@ -3518,7 +3568,35 @@ mod tests {
         Rc<RefCell<DesyncSession>>,
         Rc<RefCell<LuaStateRegistry>>,
     ) {
-        let fx = fixture();
+        let (v, binding, lua, session, lua_states, _dlog) = run_with_script_log(
+            script,
+            calls,
+            track,
+            Arc::new(crate::lua_runtime::NoopDlogSink),
+            false,
+        );
+        (v, binding, lua, session, lua_states)
+    }
+
+    /// [`run_with_script`] с инжектом DLOG-канала + b_debug-гейта
+    /// (10g-34: паритет-трейсы cutoff — тест пишет в
+    /// [`crate::lua_runtime::RecordingDlogSink`]).
+    #[allow(clippy::type_complexity)]
+    fn run_with_script_log(
+        script: &str,
+        calls: Vec<LuaDesyncCall>,
+        track: Option<Track>,
+        dlog: Arc<dyn crate::lua_runtime::DlogSink>,
+        b_debug: bool,
+    ) -> (
+        u8,
+        ConntrackHandle,
+        Lua,
+        Rc<RefCell<DesyncSession>>,
+        Rc<RefCell<LuaStateRegistry>>,
+        Arc<dyn crate::lua_runtime::DlogSink>,
+    ) {
+        let fx = fixture_with_log(dlog.clone(), b_debug);
         fx.lua.load(script).exec().expect("script");
         let dp = DesyncProfile {
             n: 1,
@@ -3556,7 +3634,7 @@ mod tests {
             b"hello",
             &binding,
         );
-        (v, binding, fx.lua, fx.session, fx.lua_states)
+        (v, binding, fx.lua, fx.session, fx.lua_states, dlog)
     }
 
     // -- tests ---------------------------------------------------------
@@ -3686,6 +3764,45 @@ mod tests {
             None,
         );
         assert_eq!(v, VERDICT_PASS); // no panic, no track writes
+    }
+
+    #[test]
+    fn cutoff_host_functions_parity_dlog() {
+        // 10g-34: паритет-трейсы lua.c:926 ("instance cutoff for
+        // '<inst>' in=%u out=%u") / lua.c:1003 ("lua cutoff from
+        // '<inst>' in=%u out=%u") — b_debug-гейтнутые (та же
+        // дисциплина, что у rawsend-пробы 10g-16н). Имя инстанса —
+        // текущее для прогона (a_1_1: desync_instance("a", dp_n=1,
+        // func_n=1)); направления: instance_cutoff(ctx,false) →
+        // IN-only (b_out=false → bIn=true), lua_cutoff(ctx) без
+        // аргумента → оба направления (паритет lua.c:922-923).
+        let build = |b_debug: bool| {
+            let sink = Arc::new(crate::lua_runtime::RecordingDlogSink::new());
+            let (v, _binding, _lua, _s, _r, _dlog) = run_with_script_log(
+                r#"
+            function a(ctx, desync)
+                instance_cutoff(ctx, false)
+                lua_cutoff(ctx)
+            end
+            "#,
+                vec![technique("a", &[])],
+                Some(track_tcp()),
+                sink.clone(),
+                b_debug,
+            );
+            assert_eq!(v, VERDICT_PASS);
+            sink
+        };
+        // b_debug=true → обе паритетные строки (формат lua.c)
+        let dlog = build(true);
+        let lines = dlog.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].0, crate::lua_runtime::DlogLevel::Debug);
+        assert_eq!(lines[0].2, "instance cutoff for 'a_1_1' in=1 out=0\n");
+        assert_eq!(lines[1].2, "lua cutoff from 'a_1_1' in=1 out=1\n");
+        // b_debug=false → молчание (паритет DLOG-макроса)
+        let dlog2 = build(false);
+        assert!(dlog2.lines().is_empty());
     }
 
     #[test]
@@ -6410,7 +6527,13 @@ mod tests {
         let session = Rc::new(RefCell::new(DesyncSession::new()));
         let lua_states = Rc::new(RefCell::new(LuaStateRegistry::default()));
         let binding: ConntrackHandle = std::default::Default::default();
-        register_desync_functions(&lua, session.clone()).expect("register");
+        register_desync_functions(
+            &lua,
+            session.clone(),
+            Arc::new(crate::lua_runtime::NoopDlogSink),
+            false,
+        )
+        .expect("register");
         register_packet_functions(&lua).expect("register packet");
         register_conntrack_functions(&lua, session.clone(), binding.clone(), lua_states.clone())
             .expect("register conntrack");
@@ -6701,7 +6824,13 @@ mod tests {
         let lua = Lua::new();
         let session = Rc::new(RefCell::new(DesyncSession::new()));
         let lua_states = Rc::new(RefCell::new(LuaStateRegistry::default()));
-        register_desync_functions(&lua, session.clone()).expect("register");
+        register_desync_functions(
+            &lua,
+            session.clone(),
+            Arc::new(crate::lua_runtime::NoopDlogSink),
+            false,
+        )
+        .expect("register");
         register_conntrack_functions(&lua, session.clone(), binding.clone(), lua_states.clone())
             .expect("register conntrack");
         lua.load(script).exec().expect("script");

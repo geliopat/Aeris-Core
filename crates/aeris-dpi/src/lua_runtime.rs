@@ -1607,9 +1607,17 @@ impl LuaRuntime {
         // (`instance_cutoff`/`lua_cutoff`/`execution_plan`/
         // `execution_plan_cancel`/`raw_packet`) — the five names left
         // the stub list; registration failures are OOM-only (the same
-        // contract as register_functions).
-        desync_lua::register_desync_functions(&self.lua, self.desync_session.clone())
-            .expect("desync host functions");
+        // contract as register_functions). 10g-34: the cutoff pair
+        // gained the parity traces (lua.c:926/:1003) — the shared
+        // DLOG sink + b_debug gate ride along (same wiring as the
+        // 6г(ii-a) send family below).
+        desync_lua::register_desync_functions(
+            &self.lua,
+            self.desync_session.clone(),
+            self.config.dlog_sink.clone(),
+            self.config.b_debug,
+        )
+        .expect("desync host functions");
         // 10e-единца 6в: the packet-conversion family (dissect/reconstruct/csum)
         desync_lua::register_packet_functions(&self.lua).expect("packet functions");
         // 10e-единца 6г(i): the position-marker family (resolve_*)
