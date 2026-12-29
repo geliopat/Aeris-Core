@@ -112,8 +112,9 @@
 //! Deferred to the runtime family (10g-3/11, recorded): the
 //! `--version`/`--dry-run`/`--nlm-list` request flags stay inert in
 //! the engine build (the reference exits/acts during parsing — the
-//! composition layer owns them); the blob CONTENT loading
-//! ([`ZapretError::BlobContentDeferred`] fails the build closed).
+//! composition layer owns them). The blob CONTENT loading is wired
+//! (10g-6в: the user specs load into the defaults collection —
+//! [`ZapretError::Blob`] carries the typed source failure).
 //!
 //! Performance note: the per-packet context assembly builds the
 //! profile-entry vectors + the applist reference layers (small N —
@@ -193,13 +194,11 @@ pub enum ZapretError {
         /// The source grammar error.
         source: DpiError,
     },
-    /// A strategy declared `--blob` specs: the blob CONTENT loading is
-    /// not wired (the EngineArgs deferral — follow-up 10g-6); the
-    /// build fails closed instead of degrading silently.
-    BlobContentDeferred {
-        /// The number of declared blob specs.
-        count: usize,
-    },
+    /// A `--blob` spec failed to load (the typed source error — the
+    /// path diagnostics only; parity `load_blob_to_collection`
+    /// failures: unreadable file / offset bound / hex literal /
+    /// duplicate name against the defaults).
+    Blob(DpiError),
     /// A list source failed to load (the typed source error — path
     /// diagnostics only).
     List(DpiError),
@@ -220,12 +219,7 @@ impl fmt::Display for ZapretError {
             Self::StrategyTokens { strategy, source } => {
                 write!(f, "strategy '{strategy}': {source}")
             }
-            Self::BlobContentDeferred { count } => {
-                write!(
-                    f,
-                    "blob content loading is not wired ({count} spec(s) declared)"
-                )
-            }
+            Self::Blob(err) => write!(f, "blob: {err}"),
             Self::List(err) => write!(f, "list source: {err}"),
             Self::Applist(err) => write!(f, "applist: {err}"),
             Self::Lua(err) => write!(f, "lua init: {err}"),
@@ -764,7 +758,8 @@ impl ZapretEngine {
     ///    per strategy);
     /// 3. the schema `engine.ctrack-timeouts` overrides the parsed
     ///    engine args (the operator surface wins — D-g2b);
-    /// 4. the blob gate fails closed (the content loading is deferred);
+    /// 4. the blob content loads into the defaults collection (the
+    ///    user specs ride [`ZapretError::Blob`] fail-closed);
     /// 5. the Lua runtime constructs (the clocks + the sink injected),
     ///    the conntrack binding flags ride the engine args, the init
     ///    runs (blobs → constants → functions → scripts → the
@@ -801,11 +796,13 @@ impl ZapretEngine {
         if !args.intercept {
             args.applist_present = false;
         }
-        // 4. the blob gate (fail-closed — no silent degradation).
-        if !args.blobs.is_empty() {
-            return Err(ZapretError::BlobContentDeferred {
-                count: args.blobs.len(),
-            });
+        // 4. the blob content loading (parity ordering: ApplyDefaultBlobs
+        // runs BEFORE the option loop — nfqws.c:2351 — so the defaults
+        // register first and a user `--blob` colliding with a default
+        // name is a duplicate error; the collection feeds lua.init).
+        let mut blobs = BlobCollection::with_defaults();
+        for spec in &args.blobs {
+            blobs.load_user_spec(spec).map_err(ZapretError::Blob)?;
         }
         // 5. the Lua runtime (the clocks + the sink injected — D-g2g).
         let writable_dir = if args.writable_enable {
@@ -842,27 +839,24 @@ impl ZapretEngine {
         // 10g-16н (LUA_ANTIDPI parity fix): the collection carries the
         // three built-in defaults (ApplyDefaultBlobs parity,
         // nfqws.c:2015 — fake_default_tls/http/quic, registered as lua
-        // globals BEFORE the init scripts; the fail-closed user-blob
-        // gate above is untouched — the defaults are engine built-ins,
-        // not user content). WHY: the reference engine always resolves
-        // blob=fake_default_* (its «blobs summary» lists them); our
-        // live path passed an EMPTY collection → the lua blob() threw
-        // «blob 'fake_default_tls' unavailable» → the parity err→PASS
-        // (desync.rs:4013) cut the chain tail silently (ZERO dlog
-        // lines) → the Discord update-check CH passed unmodified and
-        // hung (the ref engine + the EXACT same tokens works). The
-        // blobs.lua fixture globals do not collide (distinct names).
+        // globals BEFORE the init scripts) PLUS the user `--blob`
+        // content loaded above (step 4 — the defaults are engine
+        // built-ins, the user specs are operator content). WHY: the
+        // reference engine always resolves blob=fake_default_* (its
+        // «blobs summary» lists them); our live path passed an EMPTY
+        // collection → the lua blob() threw «blob 'fake_default_tls'
+        // unavailable» → the parity err→PASS (desync.rs:4013) cut the
+        // chain tail silently (ZERO dlog lines) → the Discord
+        // update-check CH passed unmodified and hung (the ref engine +
+        // the EXACT same tokens works). The blobs.lua fixture globals
+        // do not collide (distinct names).
         let desync_calls: Vec<_> = set
             .profiles
             .iter()
             .flat_map(|profile| profile.lua_desync.iter().cloned())
             .collect();
-        lua.init(
-            &BlobCollection::with_defaults(),
-            &args.lua_init_scripts,
-            &desync_calls,
-        )
-        .map_err(ZapretError::Lua)?;
+        lua.init(&blobs, &args.lua_init_scripts, &desync_calls)
+            .map_err(ZapretError::Lua)?;
         // 5a. 10g-6б: the live-applist resolver wiring (D-g36) — the
         // gate rides args.applist_present (post-reset); the resolver
         // presence IS the injection gate (parity conntrack.c:123-129
@@ -1938,13 +1932,59 @@ mod tests {
     }
 
     #[test]
-    fn engine_build_blob_gate_fails_closed() {
+    fn engine_build_blob_hex_content_loads() {
+        // parity lua_init_blobs: each blob becomes a global string
+        // (the hex source branch — the Flowseal ALT11 inline form).
         let transport = mock_transport();
-        let settings = settings_with_args(&["--blob=x:0x00"]);
+        let settings = settings_with_args(&["--blob=x:0x0102"]);
+        let engine = build(&settings, transport).expect("build");
+        let globals = engine.lua.lua().globals();
+        let value: String = globals.get("x").expect("blob global");
+        assert_eq!(value.as_bytes(), &[0x01, 0x02]);
+    }
+
+    #[test]
+    fn engine_build_blob_file_content_loads() {
+        // parity load_blob_to_collection: the file source reads the
+        // content at build (the GUI card form: --blob=NAME:@FILE).
+        let file = std::env::temp_dir().join("aeris_blob_parity_test.bin");
+        std::fs::write(&file, b"hello blobs").expect("write blob file");
+        let transport = mock_transport();
+        let spec = format!("--blob=hello:@{}", file.display());
+        let settings = settings_with_args(&[spec.as_str()]);
+        let engine = build(&settings, transport).expect("build");
+        let globals = engine.lua.lua().globals();
+        let value: String = globals.get("hello").expect("blob global");
+        assert_eq!(value.as_bytes(), b"hello blobs");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn engine_build_blob_file_unreadable_fails() {
+        // fail-closed: an unreadable file source is a typed error
+        // (parity load_blob_to_collection: the fopen failure).
+        let transport = mock_transport();
+        let settings = settings_with_args(&["--blob=x:@Z:/no/such/blob.bin"]);
         match build(&settings, transport) {
-            Err(ZapretError::BlobContentDeferred { count }) => assert_eq!(count, 1),
-            Ok(_) => panic!("expected BlobContentDeferred, got Ok"),
-            Err(other) => panic!("expected BlobContentDeferred, got {other:?}"),
+            Err(ZapretError::Blob(DpiError::BlobFileUnreadable { .. })) => {}
+            Ok(_) => panic!("expected BlobFileUnreadable, got Ok"),
+            Err(other) => panic!("expected BlobFileUnreadable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn engine_build_blob_colliding_with_default_fails() {
+        // parity ordering: ApplyDefaultBlobs runs BEFORE the user
+        // specs (nfqws.c:2351) — a collision with a default name is
+        // a duplicate error (the blobs.rs module docs).
+        let transport = mock_transport();
+        let settings = settings_with_args(&["--blob=fake_default_tls:0x00"]);
+        match build(&settings, transport) {
+            Err(ZapretError::Blob(DpiError::DuplicateBlob(name))) => {
+                assert_eq!(name, "fake_default_tls");
+            }
+            Ok(_) => panic!("expected DuplicateBlob, got Ok"),
+            Err(other) => panic!("expected DuplicateBlob, got {other:?}"),
         }
     }
 

@@ -30,12 +30,12 @@
 //!    `--lua-init=@lua\X` → каталог Lua-фикстур, `*-user.txt`-токены
 //!    ДРОПАЮТСЯ (прецедент основного харнесса — в закреплённом репо
 //!    их нет), `--writable` добавляется; `--blob=`-CLI-спеки ДРОПАЮТСЯ
-//!    (загрузка blob-контента — отложенная поверхность EngineArgs,
-//!    `BlobContentDeferred` 10g-6: сборка fail-closed), вместо них
-//!    подключается `blobs.lua` (глобалы из writable; тот же разворот у
-//!    основного харнесса), а ссылки десинхры маппятся на глобалы
-//!    `blobs.lua` (discord_udp→ACTIVE_DISCORD, game_udp→ACTIVE_GAME —
-//!    ТЕ ЖЕ байты, другие имена);
+//!    (РАЗВОРОТ ХАРНЕССА, не движка: движок с 10g-6в грузит
+//!    blob-контент нативно; дроп сохраняется до решения по сырому
+//!    прогону), вместо них подключается `blobs.lua` (глобалы из
+//!    writable; тот же разворот у основного харнесса), а ссылки
+//!    десинхры маппятся на глобалы `blobs.lua` (discord_udp→
+//!    ACTIVE_DISCORD, game_udp→ACTIVE_GAME — ТЕ ЖЕ байты, другие имена);
 //! 2. HARNESS-КОНФИГУРАЦИЯ (отклонение задокументировано): к потоку
 //!    добавляются `--wf-udp-in=53` + `--ipcache-hostname=1` +
 //!    профиль `DnsFeed` (хостнейм-фид — без него hostlist-стратегии
@@ -375,13 +375,12 @@ fn rewrite_tokens(
         if token.contains("-user.txt") {
             continue;
         }
-        // the `--blob=` CLI specs: DROPPED from the engine args — blob
-        // CONTENT loading is the deferred EngineArgs surface
-        // (BlobContentDeferred, 10g-6: the build fails closed instead
-        // of degrading silently). The blobs.lua global-var mechanism
-        // replaces them (the same deviation the main harness takes),
-        // so the desync references below are renamed onto the blobs.lua
-        // globals.
+        // the `--blob=` CLI specs: DROPPED from the engine args — a
+        // HARNESS deviation (the engine surface loads blob content
+        // natively since 10g-6в; the drop stays until the raw-run
+        // decision). The blobs.lua global-var mechanism replaces them
+        // (the same deviation the main harness takes), so the desync
+        // references below are renamed onto the blobs.lua globals.
         // 10g-16в (диагностика паритета, паритет-гэп «zero4»): HEX-спеки
         // (`--blob=NAME:0x...`) КАПТУРИРУЮТСЯ и синтезируются оверлей-глобалом
         // (blobs.lua их НЕ содержит — они инлайн в оригинальном BAT; winws

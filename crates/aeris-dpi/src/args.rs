@@ -415,7 +415,8 @@ pub struct EngineArgs {
     /// `--writable[=dir]` path (parity `writable_dir`; empty when
     /// the option has no argument).
     pub writable_dir: Option<String>,
-    /// `--blob` specs (parity `blobs`; content loading deferred).
+    /// `--blob` specs (parity `blobs`; the content loading rides the
+    /// engine build — 10g-6в).
     pub blobs: Vec<BlobSpec>,
     /// `--lua-init` sources (parity `lua_init_scripts`).
     pub lua_init_scripts: Vec<LuaInitSource>,
