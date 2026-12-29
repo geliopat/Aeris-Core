@@ -4485,3 +4485,33 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Далее:** хвост CI на `aacdc1a` (подтверждение итога); затем 12-3
   (служба `AerisSvc`) — по решению владельца.
 
+## 29.12.2026 — 12-3a: SCM-каркас службы `AerisSvc` (крейт `aeris-service`)
+
+- **Что сделано:** новый крейт `aeris-service` (бинарь `aeris-svc`,
+  D-62: SCM-имя `AerisSvc`, display «Aeris Core», Separate-процесс от
+  ядра): `scm.rs` — ServiceMain/dispatcher/handler Ex (STOP/PRESHUTDOWN/
+  SHUTDOWN/INTERROGATE), статусы START_PENDING → RUNNING → STOPPED,
+  service-specific exit-код safe mode; `supervisor.rs` — одно поточный
+  луп над `CoreProcess::wait_timeout` (без unsafe, без гонки kill/wait),
+  запуск `aeris-core.exe` соседним файлом; `policy.rs` — чистая машина
+  перезапуска (backoff 1с×2^n, потолок 30с, лимит 5 последовательных
+  падений, сброс счётчика на аптайме ≥60с, safe mode с причиной —
+  ARCHITECTURE §8); `main.rs` — режимы `service`/`run` (foreground-
+  отладка)/`help`/`version`; установка — документированный `sc.exe
+  create` (живой ELEVATED-гейт — 12-3c). Честный скелет: без Event Log
+  (12-3c), без endpoint A/B (12-3b).
+- **Тесты:** aeris-service 12/12 юнит (8 машина + 4 луп на мок-
+  процессе); смоук бинаря: help/version exit 0, `service` вне SCM —
+  честный отказ (Win32 1063), неизвестная команда — exit 2.
+- **Доки:** DEPENDENCY-POLICY (ребро `aeris-service → windows-sys`,
+  НОЛЬ новых узлов: `git diff -- Cargo.lock` = +7 строк, пакет
+  `aeris-service`); журнал `handoff-A43/plan_stage12.md` (запись
+  12-3a).
+- **Гейты:** fmt=0; clippy --all-targets -D warnings=0; cargo test
+  --locked — 0 failed; check_docs=0; `cargo deny check` — ok (exit 0).
+  Примечание среды: `target/` разросся до 227 GB (устаревшие build-
+  артефакты + incremental) — выполнен `cargo clean`, `xray.exe`
+  интероп-стенда восстановлен в `target/interop/`.
+- **Далее:** 12-3b (endpoint B `aeris.core.v1`, DACL SYSTEM,
+  `core.register`, service-режим ядра).
+

@@ -758,3 +758,35 @@ Kill Switch (`aeris-core::killswitch_startup`, `WfpStartupDriver`)
 - `cargo deny check` (advisories/bans/licenses/sources) — exit 0
   (29.12); новых внешних лицензий не появилось (ребро внутреннее).
 
+## Учёт ребра `aeris-service → windows-sys` (этап 12, подсрез 12-3a)
+
+Подсрез 12-3a (каркас службы `AerisSvc`): новый крейт `aeris-service`
+(бинарь `aeris-svc`) — SCM-обвязка (ServiceMain/dispatcher/handler Ex),
+супервизор дочернего `aeris-core.exe`, чистая машина перезапуска
+(SYS-01, D-62). Unsafe изолирован в `scm.rs` (единственный модуль,
+конталяющий SCM API); `policy.rs`/`supervisor.rs` — без unsafe.
+
+| Ребро | Пин | Обоснование |
+|---|---|---|
+| `aeris-service → windows-sys` | `=0.101.0` (фичи: `Win32_Foundation`, `Win32_System_Services`, `Win32_System_Threading`), `cfg(windows)` | Примитивы SCM (`StartServiceCtrlDispatcherW`, `RegisterServiceCtrlHandlerExW`, `SetServiceStatus`); тот же пин, что `aeris-ipc`/`aeris-store`/`aeris-dns`/`aeris-windivert` |
+
+**НОЛЬ новых узлов графа**: сверено `git diff -- Cargo.lock` —
+единственная запись `+7` строк: пакет `aeris-service` с зависимостью
+`windows-sys 0.101.0` (существующий узел). Только включение фич
+(`Win32_System_Services`, `Win32_System_Threading`) — рёбра фич, не
+узлы; версии не изменились.
+
+Примечания:
+
+- **Разрешение минимальное**: лок-граф обновлялся обычным `cargo check`,
+  НЕ `cargo generate-lockfile`.
+- **`cfg(windows)`-ребро**: крейт-граница Windows; на не-Windows
+  `main.rs` честно отказывает («targets Windows SCM only»).
+- **Слойность**: `aeris-service` не зависит от доменных крейтов;
+  супервизор запускает `aeris-core.exe` как ОС-процесс (D-62:
+  Separate-процесс), ациклично.
+- **MSRV**: максимум среди пинов — 1.85 (`windows-sys 0.101.0`) —
+  совместим с MSRV 1.89 проекта.
+- `cargo deny check` (advisories/bans/licenses/sources) — exit 0
+  (29.12); новых внешних лицензий не появилось (пины учтены ранее).
+

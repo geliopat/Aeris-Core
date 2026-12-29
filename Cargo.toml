@@ -37,6 +37,7 @@ members = [
     "crates/aeris-ntp",
     "crates/aeris-dpi",
     "crates/aeris-windivert",
+    "crates/aeris-service",
 ]
 # Vendored forks consumed via [patch.crates-io] below; kept out of the
 # workspace so their own test suites can run independently.

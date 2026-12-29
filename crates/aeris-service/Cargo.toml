@@ -1,0 +1,21 @@
+[package]
+name = "aeris-service"
+description = "AerisSvc Windows service skeleton: SCM lifecycle, core child-process supervision (SYS-01, stage 12 slice 12-3a)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Already pinned in the workspace lock graph by aeris-ipc (=0.101.0):
+# slice 12-3a adds NO new graph nodes — only feature enablement
+# (DEPENDENCY-POLICY: no new upstream/license surface).
+windows-sys = { version = "=0.101.0", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
+
+[[bin]]
+name = "aeris-svc"
+path = "src/main.rs"
