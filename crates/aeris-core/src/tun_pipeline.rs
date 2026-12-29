@@ -40,6 +40,14 @@
 //! - The frame builders own the reply grammar: the UDP reply rides
 //!   [`aeris_tun::build_udp_reply_frame`] (aeris-tun d3); the TCP
 //!   replies ride the session engine's outbox.
+//! - 11-2c DNS integration (the `dns_pipeline` module owns the
+//!   surfaces): the injectable host feed ([`DnsHostLookup`] — a
+//!   fake-IP destination recovers its name into `Metadata.domain`
+//!   before the route) and the dns-hijack classification
+//!   ([`DnsHijackPlan`] — a hijacked destination never reaches the
+//!   dialer; the dedicated counters ride [`PipelineStats`]). Both
+//!   stay inert without the injection (the default pipeline behavior
+//!   is unchanged — the existing pins hold).
 
 use std::collections::HashMap;
 use std::io;
@@ -50,6 +58,8 @@ use aeris_tun::{
     DequeueOutcome, FrameDispatch, TcpAddr, TcpSessionKey, TcpTerminator, UdpAddr, UdpDatagram,
     UdpFlowKey, UdpFlowRegistry, build_udp_reply_frame,
 };
+
+use crate::dns_pipeline::{DnsHijackPlan, DnsHostLookup, NoHostLookup};
 
 /// The routing outcome of a flow (contract decision 6).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,6 +226,11 @@ pub struct PipelineStats {
     /// rides the bridge — 10g; the payload leg drops with this
     /// counter until the direct-dial slice lands).
     pub tcp_zapret_drops: u64,
+    /// TCP payloads classified as dns-hijack (11-2c): the flow never
+    /// reaches the dialer — the local session closes with this
+    /// counter (the relay listener is the runtime boundary — этап
+    /// 12; AGENTS §2 no silent drops).
+    pub tcp_dns_hijack_drops: u64,
     /// TCP proxy sessions dialled and cached.
     pub tcp_sessions_opened: u64,
     /// TCP proxy sessions evicted (EOF/error).
@@ -241,6 +256,11 @@ pub struct PipelineStats {
     /// rides the bridge — 10g; the payload leg drops with this
     /// counter until the direct-dial slice lands).
     pub udp_zapret_drops: u64,
+    /// UDP datagrams classified as dns-hijack (11-2c): the datagram
+    /// never reaches the dialer — it drops with this counter (the
+    /// relay listener is the runtime boundary — этап 12; AGENTS §2
+    /// no silent drops).
+    pub udp_dns_hijack_drops: u64,
     /// UDP proxy paths dialled and cached.
     pub udp_sessions_opened: u64,
     /// UDP proxy paths evicted (EOF/error).
@@ -296,7 +316,13 @@ struct UdpPath<S> {
 /// terminator/registry per phase (the sequential borrows resolve the
 /// Forwarder-registry ownership conflict; journal FACT D4-1). The
 /// session caches live here and survive across loop iterations.
-pub struct Pipeline<D: ProxyDialer> {
+///
+/// 11-2c: the second generic parameter `H` is the injectable DNS host
+/// feed ([`DnsHostLookup`] — the fake-IP destination recovers its
+/// name before the route); the default [`NoHostLookup`] answers
+/// `None`, so `Pipeline<D>` (the single-parameter spelling the runtime
+/// uses) keeps the pre-11-2c behavior exactly.
+pub struct Pipeline<D: ProxyDialer, H: DnsHostLookup = NoHostLookup> {
     chain: RuleChain,
     groups: GroupSet,
     health: MemberHealthTable,
@@ -309,11 +335,22 @@ pub struct Pipeline<D: ProxyDialer> {
     /// 4 — the poll phase replies without a datagram in hand).
     udp_sessions: HashMap<UdpFlowKey, UdpPath<D::Udp>>,
     stats: PipelineStats,
+    /// The DNS host feed (11-2c injection): recovers the original
+    /// name of a fake-IP destination; the default answers `None`
+    /// (the behavior without the injection is unchanged).
+    host_lookup: H,
+    /// The dns-hijack classification plan (11-2c): empty = inert (the
+    /// composition builds it from `tun.dns-hijack` via
+    /// [`crate::dns_pipeline::parse_dns_hijack`]).
+    hijack: DnsHijackPlan,
 }
 
-impl<D: ProxyDialer> Pipeline<D> {
+impl<D: ProxyDialer> Pipeline<D, NoHostLookup> {
     /// Build the pipeline over the owned chain, group set and dialer
-    /// (the session layer rides the pump calls as parameters).
+    /// (the session layer rides the pump calls as parameters). The
+    /// DNS surfaces stay inert: the default host feed answers `None`
+    /// and the hijack plan empty (11-2c — the injections ride the
+    /// builders on the generic impl below).
     pub fn new(chain: RuleChain, groups: GroupSet, dialer: D) -> Self {
         Self {
             chain,
@@ -323,7 +360,36 @@ impl<D: ProxyDialer> Pipeline<D> {
             tcp_sessions: HashMap::new(),
             udp_sessions: HashMap::new(),
             stats: PipelineStats::default(),
+            host_lookup: NoHostLookup,
+            hijack: DnsHijackPlan::default(),
         }
+    }
+}
+
+impl<D: ProxyDialer, H: DnsHostLookup> Pipeline<D, H> {
+    /// Replace the DNS host feed (11-2c injection — the production
+    /// adapter rides [`crate::dns_pipeline::ResolverHostLookup`] over
+    /// the resolver handle).
+    pub fn with_host_lookup<H2: DnsHostLookup>(self, host_lookup: H2) -> Pipeline<D, H2> {
+        Pipeline {
+            chain: self.chain,
+            groups: self.groups,
+            health: self.health,
+            dialer: self.dialer,
+            tcp_sessions: self.tcp_sessions,
+            udp_sessions: self.udp_sessions,
+            stats: self.stats,
+            host_lookup,
+            hijack: self.hijack,
+        }
+    }
+
+    /// Install the dns-hijack classification plan (11-2c — the
+    /// composition builds it via
+    /// [`crate::dns_pipeline::parse_dns_hijack`]).
+    pub fn with_dns_hijack(mut self, hijack: DnsHijackPlan) -> Self {
+        self.hijack = hijack;
+        self
     }
 
     /// Evict cached TCP proxy sessions whose session-layer entries the
@@ -387,7 +453,28 @@ impl<D: ProxyDialer> Pipeline<D> {
         FrameDispatch::drain_replies(terminator, replies);
         for (key, payload) in payloads {
             self.stats.tcp_payloads_routed += 1;
+            // 11-2c: the dns-hijack classification PRECEDES the
+            // routing — a hijacked destination never reaches the
+            // dialer (reference parity: sing_tun/dns.go gates
+            // NewConnection/NewPacket on ShouldHijackDns). This slice
+            // owns NO DNS listener (the runtime boundary — этап 12):
+            // the local session closes with the counter, no silent
+            // drop (AGENTS §2).
+            let dst_ip = tcp_addr_to_ip(&key.dst);
+            if self.hijack.covers(dst_ip, key.dst_port) {
+                self.stats.tcp_dns_hijack_drops += 1;
+                self.close_tcp_session(&key, terminator, now_ns, replies);
+                continue;
+            }
             let mut md = tcp_frame_meta(&key);
+            // 11-2c: the host feed — the injected lookup recovers the
+            // original name of a fake-IP destination (reference
+            // parity: tunnel.go preHandleMetadata FindHostByIP); the
+            // default lookup answers None (the behavior without the
+            // injection is unchanged).
+            if let Some(domain) = self.host_lookup.host_for(dst_ip) {
+                md = md.with_domain(domain);
+            }
             match self.route(now_ns, &mut md) {
                 RouteOutcome::Direct => {
                     // direct-dial — отдельный срез (contract decision 6).
@@ -595,7 +682,21 @@ impl<D: ProxyDialer> Pipeline<D> {
     fn forward_udp(&mut self, dg: UdpDatagram, now_ns: u64, replies: &mut Vec<Vec<u8>>) {
         self.stats.udp_datagrams_routed += 1;
         let flow_key = dg.flow_key();
+        // 11-2c: the dns-hijack classification (the TCP mirror — a
+        // hijacked destination never reaches the dialer; the datagram
+        // drops with the counter, no silent drop (AGENTS §2)).
+        let dst_ip = udp_addr_to_ip(&dg.dst);
+        if self.hijack.covers(dst_ip, dg.dst_port) {
+            self.stats.udp_dns_hijack_drops += 1;
+            return;
+        }
         let mut md = udp_frame_meta(&dg);
+        // 11-2c: the host feed (the TCP mirror — the default lookup
+        // answers None; the behavior without the injection is
+        // unchanged).
+        if let Some(domain) = self.host_lookup.host_for(dst_ip) {
+            md = md.with_domain(domain);
+        }
         // The outcome owns the routing decision; the proxy arm carries
         // the whole forward sequence (the name binding stays in scope).
         match self.route(now_ns, &mut md) {
@@ -2253,5 +2354,333 @@ mod tests {
         );
         assert_eq!(u16::from_be_bytes([frame[22], frame[23]]), 4000);
         assert_eq!(&frame[28..], b"answer");
+    }
+
+    // ===== 11-2c: the DNS host feed + the dns-hijack classification =====
+
+    /// The fake-IP destination fixture (the 198.18.0.0/16 range the
+    /// fake-ip engine allocates from).
+    const FAKE_DST: [u8; 4] = [198, 18, 0, 7];
+
+    /// A chain matching the DOMAIN suffix with the given target (the
+    /// host-feed tests observe the feed THROUGH the chain — a matched
+    /// DOMAIN rule proves the metadata domain reached the route).
+    fn chain_with_domain(target: &str) -> RuleChain {
+        RuleChain::compile(
+            &[ChainRule::new(
+                format!("DOMAIN-SUFFIX,example.org,{target}"),
+                RuleSource::Provider,
+            )],
+            &BTreeMap::new(),
+            &RuleProviderSet::new(),
+        )
+        .expect("chain compiles")
+    }
+
+    /// The v4 frame carrying the TCP segment toward `dst` (the
+    /// 11-2c tests address fake-IP destinations; the builders above
+    /// pin the test remote).
+    fn v4_tcp_frame_to(dst: [u8; 4], segment: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0x45, 0x00];
+        frame.extend_from_slice(&[0, 0]); // total_len placeholder
+        frame.extend_from_slice(&[0, 1]); // id
+        frame.extend_from_slice(&[0, 0]); // flags/fragment
+        frame.push(64); // TTL
+        frame.push(6); // TCP
+        frame.extend_from_slice(&[0, 0]); // checksum placeholder
+        frame.extend_from_slice(&LOCAL);
+        frame.extend_from_slice(&dst);
+        frame.extend_from_slice(segment);
+        let total = frame.len() as u16;
+        frame[2..4].copy_from_slice(&total.to_be_bytes());
+        let xsum = ipv4_checksum(&frame[..20]);
+        frame[10..12].copy_from_slice(&xsum.to_be_bytes());
+        frame
+    }
+
+    /// Feed the terminator the full handshake plus one data frame
+    /// addressed to `dst:dst_port` (the 11-2c feed/hijack tests; the
+    /// helper above pins port 80 toward the test remote).
+    fn feed_handshake_and_data_to(
+        terminator: &mut TcpTerminator,
+        dst: [u8; 4],
+        dst_port: u16,
+        payload: &[u8],
+    ) {
+        let mut opts = [0u8; 4];
+        opts[0] = 2; // MSS
+        opts[1] = 4;
+        opts[2..4].copy_from_slice(&1460u16.to_be_bytes());
+        FrameDispatch::on_tcp(
+            terminator,
+            &v4_tcp_frame_to(
+                dst,
+                &tcp_segment(4000, dst_port, PEER_SEQ, 0, 0x02, 64240, &opts, b""),
+            ),
+        );
+        FrameDispatch::on_tcp(
+            terminator,
+            &v4_tcp_frame_to(
+                dst,
+                &tcp_segment(4000, dst_port, PEER_SEQ + 1, ISS + 1, 0x10, 64240, &[], b""),
+            ),
+        );
+        FrameDispatch::on_tcp(
+            terminator,
+            &v4_tcp_frame_to(
+                dst,
+                &tcp_segment(
+                    4000,
+                    dst_port,
+                    PEER_SEQ + 1,
+                    ISS + 1,
+                    0x18,
+                    64240,
+                    &[],
+                    payload,
+                ),
+            ),
+        );
+    }
+
+    /// The test datagram toward `dst:dst_port` (the `test_datagram`
+    /// above pins the test remote).
+    fn test_datagram_to(dst: [u8; 4], dst_port: u16, payload: &[u8]) -> UdpDatagram {
+        UdpDatagram {
+            src: UdpAddr::V4(LOCAL),
+            src_port: 4000,
+            dst: UdpAddr::V4(dst),
+            dst_port,
+            payload: payload.to_vec(),
+        }
+    }
+
+    /// The injected host-feed double (D-54): maps ONE fixture address
+    /// to its name; every other address answers `None` (no invention).
+    struct FakeHostLookup {
+        ip: IpAddr,
+        host: String,
+    }
+
+    impl DnsHostLookup for FakeHostLookup {
+        fn host_for(&self, ip: IpAddr) -> Option<String> {
+            (ip == self.ip).then(|| self.host.clone())
+        }
+    }
+
+    #[test]
+    fn pump_tcp_fake_ip_feed_reaches_the_chain() {
+        // The fake-IP destination recovers its name through the
+        // injected lookup; the DOMAIN rule matches (the feed is
+        // observable through the chain) and the flow dials.
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        feed_handshake_and_data_to(&mut harness.terminator, FAKE_DST, 443, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_host_lookup(FakeHostLookup {
+            ip: IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+            host: "www.example.org".to_owned(),
+        });
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_sessions_opened, 1);
+        assert_eq!(stats.tcp_direct_drops, 0);
+        let dials = harness.state.borrow().tcp_dials.clone();
+        assert_eq!(
+            dials,
+            vec![(
+                "testproxy".to_owned(),
+                IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+                443
+            )]
+        );
+    }
+
+    #[test]
+    fn pump_tcp_default_lookup_keeps_the_domain_none() {
+        // The regression pin: WITHOUT the injection the pipeline
+        // behavior is unchanged — the DOMAIN rule never matches (the
+        // metadata domain stays None) and the flow drops DIRECT.
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        feed_handshake_and_data_to(&mut harness.terminator, FAKE_DST, 443, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_direct_drops, 1);
+        assert_eq!(stats.tcp_sessions_opened, 0);
+        assert!(harness.state.borrow().tcp_dials.is_empty());
+    }
+
+    #[test]
+    fn pump_tcp_feed_of_another_address_stays_nameless() {
+        // The lookup answers ONLY its fixture address: a flow to a
+        // different destination gets no domain (no invention — the
+        // redir-host parity holds across the injection).
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        feed_handshake_and_data_to(&mut harness.terminator, FAKE_DST, 443, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_host_lookup(FakeHostLookup {
+            ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)),
+            host: "www.example.org".to_owned(),
+        });
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_direct_drops, 1);
+        assert!(harness.state.borrow().tcp_dials.is_empty());
+    }
+
+    #[test]
+    fn pump_udp_fake_ip_feed_reaches_the_chain() {
+        // The UDP mirror of the feed: the fake-IP destination
+        // recovers its name, the DOMAIN rule matches, the path dials.
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        assert_eq!(
+            harness
+                .registry
+                .enqueue(test_datagram_to(FAKE_DST, 443, b"query"), 0),
+            EnqueueOutcome::Queued
+        );
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_host_lookup(FakeHostLookup {
+            ip: IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+            host: "www.example.org".to_owned(),
+        });
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_sessions_opened, 1);
+        assert_eq!(stats.udp_direct_drops, 0);
+        let dials = harness.state.borrow().udp_dials.clone();
+        assert_eq!(
+            dials,
+            vec![(
+                "testproxy".to_owned(),
+                IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+                443
+            )]
+        );
+    }
+
+    #[test]
+    fn pump_tcp_dns_hijack_never_dials() {
+        // The hijack classification PRECEDES the routing (the
+        // reference gate): a :53 destination never reaches the dialer
+        // even though the chain would PROXY it. This slice owns no
+        // DNS listener — the local session closes with the counter
+        // (no silent drop, AGENTS §2).
+        let plan =
+            crate::dns_pipeline::parse_dns_hijack(&["0.0.0.0:53".to_owned()]).expect("parse");
+        let mut harness = Harness::new("testproxy");
+        feed_handshake_and_data_to(&mut harness.terminator, REMOTE, 53, b"\x00\x01query");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dns_hijack(plan);
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_payloads_routed, 1);
+        assert_eq!(stats.tcp_dns_hijack_drops, 1);
+        assert_eq!(stats.tcp_sessions_opened, 0);
+        assert!(harness.state.borrow().tcp_dials.is_empty(), "never dialed");
+        // The local session closes (no leak): the engine emits the
+        // owed FIN/reset through the registry.
+        assert_eq!(stats.tcp_sessions_closed, 1);
+    }
+
+    #[test]
+    fn pump_udp_dns_hijack_never_dials() {
+        // The UDP mirror: the :53 datagram drops with the dedicated
+        // counter — never dialed (the reference NewPacket gate).
+        let plan =
+            crate::dns_pipeline::parse_dns_hijack(&["0.0.0.0:53".to_owned()]).expect("parse");
+        let mut harness = Harness::new("testproxy");
+        assert_eq!(
+            harness
+                .registry
+                .enqueue(test_datagram_to(REMOTE, 53, b"query"), 0),
+            EnqueueOutcome::Queued
+        );
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dns_hijack(plan);
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_datagrams_routed, 1);
+        assert_eq!(stats.udp_dns_hijack_drops, 1);
+        assert_eq!(stats.udp_sessions_opened, 0);
+        assert!(harness.state.borrow().udp_dials.is_empty(), "never dialed");
+    }
+
+    #[test]
+    fn dns_hijack_exact_arm_leaves_other_destinations_alone() {
+        // The exact (addr, port) arm hijacks ONLY the configured
+        // pair; the same address on another port routes normally (the
+        // dns.go:21-28 match semantics through the pipeline).
+        let plan =
+            crate::dns_pipeline::parse_dns_hijack(&["203.0.113.2:5353".to_owned()]).expect("parse");
+        let mut harness = Harness::new("testproxy");
+        // The :5353 datagram (the exact target) first, then the :53
+        // datagram (routes normally — the chain matches the remote).
+        assert_eq!(
+            harness
+                .registry
+                .enqueue(test_datagram_to(REMOTE, 5353, b"q1"), 0),
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            harness
+                .registry
+                .enqueue(test_datagram_to(REMOTE, 53, b"q2"), 0),
+            EnqueueOutcome::Queued
+        );
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dns_hijack(plan);
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_dns_hijack_drops, 1, "only the exact pair");
+        assert_eq!(stats.udp_sessions_opened, 1, "the other port routes");
+        let dials = harness.state.borrow().udp_dials.clone();
+        assert_eq!(
+            dials,
+            vec![(
+                "testproxy".to_owned(),
+                IpAddr::V4(Ipv4Addr::from(REMOTE)),
+                53
+            )]
+        );
     }
 }

@@ -198,6 +198,28 @@ impl OrchestratedResolver {
         self.fakeip.as_ref()?.reverse(ip)
     }
 
+    /// Purge expired answer-cache entries (11-2c separate cleaning):
+    /// the cache and the Fake-IP table are SEPARATE stores with
+    /// separate lifetimes (cache entries expire by their answer TTL;
+    /// fake-ip bindings by the engine TTL) and each purges through
+    /// its own surface — one purge never touches the other store.
+    /// Scheduling is ON-DEMAND: this synchronous layer owns no
+    /// background timer; the runtime caller decides the cadence (the
+    /// 11-2c documented decision).
+    pub fn purge_expired_cache(&mut self) -> usize {
+        self.cache.purge_expired()
+    }
+
+    /// Purge expired fake-ip bindings (11-2c separate cleaning — the
+    /// mirror of [`OrchestratedResolver::purge_expired_cache`]: a
+    /// resolver without a fake-ip engine purges zero and the answer
+    /// cache stays untouched).
+    pub fn purge_expired_fake_ips(&mut self) -> usize {
+        self.fakeip
+            .as_mut()
+            .map_or(0, |engine| engine.purge_expired())
+    }
+
     /// The DNSSEC gate state (observability hook — the stage-11
     /// factory wiring report surface; mirrors the DnsCache len/is_empty
     /// test-hook precedent).
@@ -1544,5 +1566,75 @@ mod tests {
             "rcode policy must not be shadowed by a cached answer"
         );
         handle.join().unwrap();
+    }
+
+    /// 11-2c separate cleaning: the two DNS state stores purge through
+    /// SEPARATE surfaces — a purge of one store never touches the
+    /// other. The fake-ip side runs end to end through the resolver
+    /// passthrough (short-TTL engine + sleep — the fakeip.rs
+    /// `expired_binding_replaced` precedent); the cache side is proven
+    /// at its own store level (the resolver cache is consumed at build
+    /// time and carries no seeding surface — the cache.rs
+    /// `purge_expired_cleans` test owns the entry-level purge).
+    #[test]
+    fn purge_surfaces_keep_the_stores_separate() {
+        // --- The fake-ip side through the resolver passthrough. ---
+        let engine = crate::fakeip::FakeIpEngine::new(
+            crate::fakeip::OWNER_FAKE_IP_RANGE,
+            &[],
+            Some(std::time::Duration::from_millis(1)),
+        )
+        .expect("owner range parses");
+        let mut res =
+            OrchestratedResolver::new(BootstrapResolver::new(vec![]), dead_tls(), DnsCache::new())
+                .with_fakeip(engine);
+        let resp = res
+            .resolve_entry(
+                &ResolutionPlan::Chain(vec![], vec![], false),
+                "sep.test",
+                Qtype::A,
+            )
+            .expect("synthetic fake-ip answer");
+        let wire::RecordData::A(ip) = resp.answers[0].data else {
+            panic!("expected an A record");
+        };
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // The CACHE purge leaves the (expired but still TABLED) binding
+        // alone: the surfaces are separate.
+        assert_eq!(res.purge_expired_cache(), 0, "the cache is empty");
+        assert_eq!(
+            res.fake_reverse(std::net::IpAddr::V4(ip)).as_deref(),
+            Some("sep.test"),
+            "the cache purge must not touch the fake-ip table"
+        );
+        // The fake-ip purge drops the expired binding — and nothing
+        // else.
+        assert_eq!(res.purge_expired_fake_ips(), 1);
+        assert_eq!(res.fake_reverse(std::net::IpAddr::V4(ip)), None);
+        // A second purge is idempotent (no double counting).
+        assert_eq!(res.purge_expired_fake_ips(), 0);
+
+        // --- The cache side at its own store level (the resolver
+        // cache has no seeding surface — build consumes it). ---
+        let mut cache = DnsCache::new();
+        cache.put(
+            "sep.test",
+            Qtype::A,
+            wire::DnsResponse {
+                id: 0,
+                rcode: 0,
+                truncated: false,
+                answers: vec![wire::Record {
+                    name: "sep.test".to_owned(),
+                    qtype: Qtype::A,
+                    ttl: 1,
+                    data: wire::RecordData::A(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+                }],
+            },
+        );
+        assert_eq!(cache.len(), 1);
+        cache.advance(std::time::Duration::from_secs(2));
+        assert_eq!(cache.purge_expired(), 1, "the expired entry purges");
+        assert!(cache.is_empty());
     }
 }

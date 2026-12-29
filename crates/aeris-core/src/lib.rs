@@ -96,6 +96,16 @@ pub mod core_root;
 // top-level accessor; the lan marker takes the injected address list).
 // Platform-neutral pure data mapping (the assembly precedent).
 pub mod dns_config;
+// 11-2c: the DNS ↔ TUN payload pipeline integration — the host feed
+// injection seam (the fake-IP destination recovers its name into
+// Metadata.domain), the dns-hijack classification plan (the reference
+// normalization + match; no dial, counters ride the pipeline), the
+// separate cleaning surfaces (cache vs fake-ip table) and the one
+// production composition binding (document → mapper → factory →
+// handle + report; the enable gate reports, the listener boundary and
+// the CLI ride этап 12). Platform-neutral pure data surfaces (the
+// dns_config precedent; the D-54 injections).
+pub mod dns_pipeline;
 // 11-2b: the resolver factory + the production DnsModule handle — the
 // RawDnsConfig → OrchestratedResolver wiring behind the D-54 runtime
 // injections (bootstrap/TLS/cache; the D-51 dnssec gate; the fake-ip
