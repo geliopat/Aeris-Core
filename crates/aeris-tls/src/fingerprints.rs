@@ -15,14 +15,16 @@
 //! source). Fabricated wire data without provenance is forbidden — the
 //! Chromium card is capture-based (2026-12-22/23, see UPSTREAM.md journal).
 //!
-//! # Interim policy (documented gap)
+//! # Capture status (2026-12-29)
 //!
-//! Only the Chromium wire profile exists today (byte-captured from a real
-//! Edge). Until per-browser captures land (phase B), ALL browser-family
-//! `client-fingerprint` names resolve to the Chromium profile — D-35
-//! mandates browser emulation for every connection, and one consistent
-//! profile is the sanctioned interim decision (STATUS 2026-12-23). `none`
-//! and empty disable emulation (reference semantics).
+//! Wire captures (ground truth per D-26) exist for three families:
+//! Chromium/Edge (2026-12-22/23 desktop, confirmed 2026-12-29 by an
+//! Android Chrome 159 mobile capture), Firefox (2026-12-23) and Safari
+//! (2026-12-29, real Safari 27.x on iPhone — the `safari_26_3` registry
+//! key kept for registry stability while the wire data is the Safari 27
+//! capture). Remaining cards (safari16/ios/android) stay Synthetic
+//! derivations from the uTLS matrix until their own captures land.
+//! `none` and empty disable emulation (reference semantics).
 
 use rustls::ExtensionType;
 
@@ -68,20 +70,31 @@ pub struct BrowserProfile {
     /// distribution chrome6/safari3/firefox1 (PARITY.md §3).
     pub pool_weight: u16,
     /// GREASE placeholders in the ClientHello extension list (phase C slice,
-    /// capture 23.12): Chromium carries leading empty + trailing 1-byte
-    /// payload GREASE extensions; the Firefox capture shows none, synthetic
-    /// uTLS shapes omit GREASE entries — all false except [`CHROMIUM`].
+    /// capture 23.12 + Safari capture 29.12): Chromium and Safari carry
+    /// leading empty + trailing 1-byte payload GREASE extensions (plus a
+    /// GREASE cipher first and a GREASE group first); the Firefox capture
+    /// shows none, synthetic uTLS shapes omit GREASE entries — true only
+    /// for [`CHROMIUM`] and [`SAFARI_26_3`].
     pub grease: bool,
 }
+
+/// Browser ALPN pair observed in every 23.12 capture (Edge/Chrome/Firefox)
+/// and in the uTLS browser presets: `h2` first, `http/1.1` second.
+pub const ALPN_H2_HTTP11: &[&[u8]] = &[b"h2", b"http/1.1"];
 
 /// The Chromium/Edge wire profile — byte-captured from a real Edge
 /// ClientHello (2026-12-22, confirmed 2026-12-23 by the window-return
 /// capture). GREASE and non-representable extensions are omitted (documented
 /// gap until a raw-bytes fork lands — STATUS 2026-12-23).
-/// Browser ALPN pair observed in every 23.12 capture (Edge/Chrome/Firefox)
-/// and in the uTLS browser presets: `h2` first, `http/1.1` second.
-pub const ALPN_H2_HTTP11: &[&[u8]] = &[b"h2", b"http/1.1"];
-
+///
+/// Confirmed 2026-12-29 by a second-source mobile capture (Android Chrome
+/// 159.0.8154.112, RedMagic 10 Pro Plus, LAN stand, consensus 20/20):
+/// cipher order byte-identical to [`crate::CHROMIUM_CIPHER_ORDER`],
+/// extension set identical modulo per-connection randomization (capture
+/// fact 1) and the non-representable `fe0d`/`ca34`/`44cd` gap (D-33).
+/// No separate `android_chrome` card exists on purpose — it would duplicate
+/// this card; the reference name `android` maps to the OkHttp shape
+/// ([`ANDROID`]), which is a different wire form.
 pub const CHROMIUM: BrowserProfile = BrowserProfile {
     id: "chromium",
     extension_order: Some(crate::CHROMIUM_EXTENSION_ORDER),
@@ -145,25 +158,35 @@ pub const FIREFOX_CIPHER_ORDER: &[u16] = &[
     0x002f, 0x0035, // RSA CBC
 ];
 
-/// Safari 26.3 wire profile — Synthetic: transcribed from uTLS
-/// `HelloSafari_26_3` (refraction-networking/utls @ 360383f, `u_parrots.go`).
-/// Not a wire capture: Safari has no Windows build and no Windows simulator
-/// exists (documented physical blocker, LAN-stand follow-up in PARITY.md).
-/// Interop proof required before claiming full support (D-26).
+/// Safari wire profile — Captured 2026-12-29: real Safari 27.x on iPhone
+/// 14 Pro Max (iOS 27.2.1), `chcapture` LAN stand, consensus 40/40
+/// byte-identical ClientHellos after GREASE normalization. The registry key
+/// `safari_26_3` is kept for registry/pool stability (documented decision);
+/// the wire data below is the Safari 27 capture, which supersedes the uTLS
+/// `HelloSafari_26_3` transcription (D-26: capture is ground truth). Capture
+/// facts over the synthetic preset: GREASE present (leading empty + trailing
+/// 1-byte extension, GREASE cipher first, GREASE group first — Chromium
+/// shape), `c02c/c030` instead of `c02d/c02e`, `c00a` before `c009`, and the
+/// tail `c008/c012/000a` added; key share carries MLKEM768 + x25519.
+/// Extension order and ALPN from the capture match the preset exactly.
 pub const SAFARI_26_3: BrowserProfile = BrowserProfile {
     id: "safari_26_3",
     extension_order: Some(SAFARI_EXTENSION_ORDER),
     cipher_order: Some(SAFARI_26_3_CIPHER_ORDER),
     alpn: ALPN_H2_HTTP11,
-    provenance: Provenance::Synthetic {
-        source: "uTLS@360383f u_parrots.go HelloSafari_26_3",
+    provenance: Provenance::Captured {
+        date: "2026-12-29",
+        browser: "Safari 27 (iPhone 14 Pro Max, iOS 27.2.1)",
     },
     pool_weight: 3,
-    grease: false, // synthetic uTLS shapes omit GREASE entries
+    grease: true, // capture 29.12: Safari carries GREASE (Chromium shape)
 };
 
-/// Safari 16.0 wire profile — Synthetic, uTLS `HelloSafari_16_0` @ 360383f.
-/// Differs from [`SAFARI_26_3`] only in the TLS 1.3 cipher order.
+/// Safari 16.0 wire profile — Synthetic, uTLS `HelloSafari_16_0` @ 360383f
+/// (legacy-version card; the 29.12 capture covers current Safari only).
+/// Differs from [`SAFARI_26_3`] in the TLS 1.3 cipher order and in carrying
+/// none of the 29.12 capture facts (GREASE, cipher drift) — it stays a
+/// synthetic derivation until its own capture lands.
 pub const SAFARI_16_0: BrowserProfile = BrowserProfile {
     id: "safari_16_0",
     extension_order: Some(SAFARI_EXTENSION_ORDER),
@@ -176,8 +199,10 @@ pub const SAFARI_16_0: BrowserProfile = BrowserProfile {
     grease: false,
 };
 
-/// Safari extension order (identical shape in the 16_0 and 26_3 presets;
-/// GREASE and non-representable types omitted).
+/// Safari ClientHello extension order — confirmed byte-stable by the
+/// 29.12 capture (consensus 40/40, order identical across all connections);
+/// shared shape with the 16_0 preset. GREASE and non-representable types
+/// omitted (GREASE is injected at runtime from the `grease` flag).
 pub const SAFARI_EXTENSION_ORDER: &[ExtensionType] = &[
     ExtensionType::ExtendedMasterSecret,  // 0x0017
     ExtensionType::RenegotiationInfo,     // 0xff01
@@ -193,15 +218,18 @@ pub const SAFARI_EXTENSION_ORDER: &[ExtensionType] = &[
     ExtensionType::CompressCertificate,   // 0x001b
 ];
 
-/// Safari 26.3 cipher order (Synthetic, uTLS source order; GREASE/fake/3DES
-/// entries omitted — not representable or deprecated).
+/// Safari cipher order — 29.12 wire capture consensus (GREASE omitted;
+/// 20 suites). Drift over the uTLS `HelloSafari_26_3` transcription:
+/// `c02c/c030` replace `c02d/c02e`, `c00a` precedes `c009`, tail
+/// `c008/c012/000a` added by the capture. Capture is ground truth (D-26).
 pub const SAFARI_26_3_CIPHER_ORDER: &[u16] = &[
-    0x1302, 0x1303, 0x1301, // TLS 1.3 (Safari 26.3 order)
-    0xc02d, 0xc02b, 0xcca9, // ECDHE ECDSA
-    0xc02e, 0xc02f, 0xcca8, // ECDHE RSA
-    0xc009, 0xc00a, 0xc014, 0xc013, // ECDHE CBC
+    0x1302, 0x1303, 0x1301, // TLS 1.3 (Safari order)
+    0xc02c, 0xc02b, 0xcca9, // ECDHE ECDSA
+    0xc030, 0xc02f, 0xcca8, // ECDHE RSA
+    0xc00a, 0xc009, 0xc014, 0xc013, // ECDHE CBC
     0x009d, 0x009c, // RSA GCM
     0x0035, 0x002f, // RSA CBC
+    0xc008, 0xc012, 0x000a, // capture tail (ECDHE-RSA AES_128/256_CBC + renego SCSV)
 ];
 
 /// Safari 16.0 cipher order (Synthetic; TLS 1.3 order 1301, 1302, 1303).
@@ -211,9 +239,10 @@ pub const SAFARI_16_0_CIPHER_ORDER: &[u16] = &[
 ];
 
 /// iOS 13+ wire profile — Synthetic, uTLS `HelloIOS_13` @ 360383f
-/// (modern iOS: TLS 1.3 key share, no MLKEM — iOS Safari lags Chromium on
-/// X25519MLKEM768; REALITY servers >=26.9.9 requiring MLKEM may reject,
-/// documented limitation).
+/// (legacy iOS-shape card). NOTE: the earlier claim that iOS Safari lags
+/// Chromium on X25519MLKEM768 is DISPROVED by the 29.12 capture — real
+/// Safari 27 carries an MLKEM768 + x25519 key share. This card keeps the
+/// synthetic uTLS shape (no iOS-version-specific capture exists yet).
 pub const IOS_13: BrowserProfile = BrowserProfile {
     id: "ios_13",
     extension_order: Some(IOS_EXTENSION_ORDER),
@@ -289,6 +318,14 @@ pub const IOS_LEGACY_CIPHER_ORDER: &[u16] = &[
 /// Android 11 wire profile — Synthetic, uTLS `HelloAndroid_11_OkHttp` @
 /// 360383f (no ALPN extension in the reference spec — kept empty on purpose:
 /// fabricating one would deviate from the reference shape).
+///
+/// The 29.12 Android capture (Chrome 159.0.8154.112, RedMagic 10 Pro Plus,
+/// consensus 20/20) confirms the CHROMIUM wire shape on mobile — it does NOT
+/// replace this card: the reference name `android` maps to the OkHttp wire
+/// form, which is a different shape (TLS 1.2-era ciphers, no TLS 1.3, no
+/// GREASE, empty ALPN). Chrome-on-Android resolves through the `chrome`
+/// family name to [`CHROMIUM`]; a separate `android_chrome` card would
+/// duplicate it.
 pub const ANDROID: BrowserProfile = BrowserProfile {
     id: "android",
     extension_order: Some(ANDROID_EXTENSION_ORDER),
@@ -340,8 +377,8 @@ pub fn profile_for_fingerprint(name: &str) -> Option<&'static BrowserProfile> {
         | "hellofirefox_56" | "hellofirefox_63" | "hellofirefox_65"
         | "hellofirefox_99" | "hellofirefox_102" | "hellofirefox_105"
         | "hellofirefox_120" | "hellofirefox_148" => Some(&FIREFOX),
-        // Safari family — Synthetic cards (no Windows Safari/simulator;
-        // LAN-stand follow-up in PARITY.md).
+        // Safari family — the base card is the 29.12 wire capture (Safari 27,
+        // registry key kept as `safari_26_3`); 16_0 stays Synthetic.
         "safari" | "hellosafari_auto" | "hellosafari_26_3" => Some(&SAFARI_26_3),
         "safari16" | "hellosafari_16_0" => Some(&SAFARI_16_0),
         // iOS family — Synthetic; legacy versions keep the TLS 1.2 shape.
@@ -517,18 +554,13 @@ mod tests {
 
     #[test]
     fn grease_flag_matches_capture_shape() {
-        // Capture 23.12: Chromium carries GREASE placeholders (leading empty
-        // + trailing 1-byte); Firefox carries none; synthetic uTLS shapes
-        // omit GREASE entries. Any drift fails here.
+        // Capture 23.12 + 29.12: Chromium carries GREASE placeholders
+        // (leading empty + trailing 1-byte) and so does real Safari 27
+        // (29.12 capture — same shape); Firefox carries none; synthetic
+        // uTLS shapes omit GREASE entries. Any drift fails here.
         const { assert!(CHROMIUM.grease) };
-        for card in [
-            &FIREFOX,
-            &SAFARI_26_3,
-            &SAFARI_16_0,
-            &IOS_13,
-            &IOS_11_1,
-            &ANDROID,
-        ] {
+        const { assert!(SAFARI_26_3.grease) };
+        for card in [&FIREFOX, &SAFARI_16_0, &IOS_13, &IOS_11_1, &ANDROID] {
             assert!(!card.grease, "{} must not carry GREASE", card.id);
         }
     }
@@ -672,17 +704,45 @@ mod tests {
     }
 
     #[test]
+    fn safari_card_carries_capture_provenance_and_byte_vector() {
+        match SAFARI_26_3.provenance {
+            Provenance::Captured { date, browser } => {
+                assert_eq!(date, "2026-12-29");
+                assert!(browser.contains("Safari 27"), "{browser}");
+            }
+            Provenance::Synthetic { .. } => panic!("safari must be capture-based"),
+        }
+        // Byte vector: 29.12 wire-capture consensus (40/40 byte-identical,
+        // GREASE normalized). Pins the card to the capture, not to the uTLS
+        // preset (drift: c02c/c030 vs c02d/c02e, c00a before c009, tail
+        // c008/c012/000a).
+        assert_eq!(
+            SAFARI_26_3_CIPHER_ORDER,
+            &[
+                0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a,
+                0xc009, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+            ]
+        );
+        // Extension order: capture consensus matched the preset exactly.
+        assert_eq!(
+            SAFARI_EXTENSION_ORDER
+                .iter()
+                .map(|e| u16::from(*e))
+                .collect::<Vec<u16>>(),
+            vec![
+                0x0017, 0xff01, 0x000a, 0x000b, 0x0010, 0x0005, 0x000d, 0x0012, 0x0033, 0x002d,
+                0x002b, 0x001b,
+            ]
+        );
+        assert_eq!(SAFARI_26_3.alpn, ALPN_H2_HTTP11);
+        const { assert!(SAFARI_26_3.grease, "capture shows Safari GREASE") };
+    }
+
+    #[test]
     fn synthetic_cards_byte_vectors_match_utls_transcription() {
         // Transcription check against uTLS@360383f u_parrots.go source order
         // (GREASE/fake/3DES entries omitted): any drift in the constants
         // fails here, keeping the Synthetic provenance honest (D-26).
-        assert_eq!(
-            SAFARI_26_3_CIPHER_ORDER,
-            &[
-                0x1302, 0x1303, 0x1301, 0xc02d, 0xc02b, 0xcca9, 0xc02e, 0xc02f, 0xcca8, 0xc009,
-                0xc00a, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f,
-            ]
-        );
         assert_eq!(
             SAFARI_16_0_CIPHER_ORDER,
             &[
@@ -715,7 +775,7 @@ mod tests {
 
     #[test]
     fn synthetic_cards_carry_source_provenance() {
-        for profile in [SAFARI_26_3, SAFARI_16_0, IOS_13, IOS_11_1, ANDROID] {
+        for profile in [SAFARI_16_0, IOS_13, IOS_11_1, ANDROID] {
             match profile.provenance {
                 Provenance::Synthetic { source } => {
                     assert!(source.contains("uTLS@360383f"), "{source}");

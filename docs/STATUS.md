@@ -4455,3 +4455,33 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   будем делать захват с айфона»); следующая активность — «захват с
   айфона» (по указанию владельца).
 
+## 29.12.2026 — LAN-захват TLS ClientHello (iPhone + Android) → Captured-карты
+
+- **Что сделано:** LAN-стенд `chcapture` (порт 47657, временное правило
+  Firewall — снято после захвата) + действие владельца: 20 Android-
+  захватов (Chrome 159.0.8154.112, RedMagic 10 Pro Plus) и 40 iPhone-
+  захватов (Safari 27.x, iPhone 14 Pro Max, iOS 27.2.1). Дампы забэкаплены
+  в `captures/2026-12-29-ch-lan/` (вне репозитория). Консенсус-парсинг:
+  40/40 iPhone байт-идентичны; 20/20 Android — форма Chromium.
+  `aeris-tls::fingerprints`: карта `SAFARI_26_3` переведена на
+  `Provenance::Captured` (wire-данные Safari 27; ключ реестра сохранён —
+  стабильность пула/тестов; GREASE=true — форма Chromium; новый порядок
+  шифров c02c/c030 + хвост c008/c012/000a; порядок расширений и ALPN
+  совпали с пресетом). `CHROMIUM` подтверждён вторым источником
+  (мобильный Chrome); карта `ANDROID` (OkHttp-форма) остаётся Synthetic —
+  `ANDROID_CHROME`-дубль не заводится; утверждение «iOS Safari не несёт
+  MLKEM» у `IOS_13` опровергнуто и исправлено.
+- **Опровержения Synthetic (D-26):** реальный Safari несёт MLKEM768 и
+  GREASE; дрейф порядка шифров относительно uTLS-пресета; `fe0d/ca34/44cd`
+  — вне репрезентабельного множества (разрыв D-33 задокументирован).
+- **Тесты:** aeris-tls 25/25 юнит + 5/5 interop; новый пин
+  `safari_card_carries_capture_provenance_and_byte_vector` (байт-вектор
+  консенсуса); интероп-матрица `reality_interop_fingerprint_matrix` PASS
+  против реального Xray `cb0b20e` (все семьи, включая safari/android/
+  randomized).
+- **Доки:** PARITY §3 (строка фингерпринтов) + §8 P0-3.
+- **Гейты:** fmt=0; clippy --all-targets -D warnings=0; cargo test
+  --locked — 0 failed; check_docs=0; `cargo deny check` — ok (exit 0).
+- **Далее:** хвост CI на `aacdc1a` (подтверждение итога); затем 12-3
+  (служба `AerisSvc`) — по решению владельца.
+
