@@ -5216,3 +5216,22 @@ MIB-деталей (потребитель ре-пробит — value-free).
   флаги — паритет «set during geodata init»); `updated_at` — явный
   остаток PARITY.
 - **Далее:** 12-10 (DPI).
+
+### 12-10 ЗАКРЫТ (DPI — машины, 29.12.2026)
+
+Коммит `351cce3` (ветка `audit-triage-a`): 12-10-i — `aeris-core::
+dpi_runtime` (машина DPI-владельца: ReCreate по `zapret:`-секции,
+NO-OP равного поколения, рестарт движка stop→join→start при смене
+— D-g25, стоу при исчезновении, честное состояние при провале —
+задокументированная ДИВЕРГЕНЦИЯ от атомарного ReCreate; DpiPlane-
+наблюдатель — событийный шов, пинг ТОЛЬКО при изменении);
+12-10-ii — `aeris-core::dns_relay` (реле-машина: паритет
+relayDnsPacket/RelayDnsConn — декод/резолв-шов D-54/код, рcode
+ServerFailure-паритет SetRcode, UDP-лимит 2048, TCP длина-префикс
++ стойкость потока; `dns.enable` — НЕ гейт TUN-реле);
+`aeris-dns::wire` — `parse_query`/`DnsQuery` + `encode_response`
+(эхо ID запроса; весь RecordData). Гейты 5/5; aeris-core 488/488
+(+17); живой прогон AERIS_SVC_LIVE — PASS 3.31 с. Живая проводка
+DPI/TUN/DNS в воркер + WinDivert-доставка + CoreRoot-интеграция
++ prod-адаптер резолвера + PTR reverse — стадия 4 (границы в
+модулях). Итог CI `351cce3` — вотчер (фиксация в журнале).
