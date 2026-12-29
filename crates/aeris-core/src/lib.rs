@@ -148,6 +148,11 @@ pub mod ntp_hub;
 // injections); the production module implementations gate on Windows
 // inside the module (the zapret_runtime module-gate precedent).
 pub mod core_root;
+// Этап 12 (срез 12-1b): маппинг CoreRoot → IPC-шов рантайм-состояний
+// (`aeris_ipc::runtime::RuntimeStatus`): status.get отдаёт реальные
+// состояния модулей через общий хэндл рута. Платформенно-нейтральный
+// рендеринг снимка (границы: transport/tun — стадия 3, service — 12-3).
+pub mod ipc_status;
 // 11-3a: the DIRECT outbound leg — the injectable dialer seam
 // (DirectDialer, D-54) + the production synchronous std::net dialer
 // over the system stack (NEVER through the tunnel; the contract

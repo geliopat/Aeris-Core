@@ -93,6 +93,7 @@ dependencies = [
  "aeris-connect",
  "aeris-dns",
  "aeris-dpi",
+ "aeris-ipc",
  "aeris-iphlpapi",
  "aeris-ntp",
  "aeris-reload",

@@ -7,6 +7,12 @@ publish.workspace = true
 
 [dependencies]
 aeris-config = { version = "=0.1.0", path = "../aeris-config" }
+# Этап 12 (срез 12-1b): шов рантайм-состояний для IPC `status.get` —
+# ядро маппит `CoreRoot::states()` на `aeris_ipc::runtime`-форму.
+# Workspace path pin - ациклично (`aeris-ipc` не зависит от `aeris-core`),
+# НОВЫХ узлов графа нет (узел `aeris-ipc` — workspace member с этапа
+# IPC-скелета); DEPENDENCY-POLICY учитывает ребро одной строкой.
+aeris-ipc = { version = "=0.1.0", path = "../aeris-ipc" }
 # Connection orchestration + TLS trust store for the `aeris connect` command.
 aeris-connect = { version = "=0.1.0", path = "../aeris-connect" }
 # C.7d3: the TUN wiring layer for the `aeris tun plan` command and the
