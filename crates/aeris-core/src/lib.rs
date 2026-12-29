@@ -6,6 +6,12 @@
 //!   set) assembled with the ordering discipline (enabled user rules
 //!   first), the deferral reports (provider vehicles, group fields) and
 //!   the geodata injection point.
+//! - [`core_root`]: the lifecycle composition root (11-1b, P3-E) —
+//!   the independent VPN/DNS/DPI cycles (SPEC §4:43), the serialized
+//!   operations (ARCHITECTURE §1), the per-module state machine and
+//!   the best-effort shutdown discipline; the module seams ride the
+//!   D-54 injections (the production implementations gate on Windows
+//!   inside the module).
 //! - [`tun_command`]: the `YAML → RawTunConfig → TunConfig → wiring →
 //!   политика` derivation behind the `aeris tun plan` diagnostic.
 //! - [`tun_pipeline`]: the synchronous payload pipeline bridging the
@@ -60,6 +66,13 @@ mod boot_clock;
 // (platform-neutral: pure data mapping, no I/O — the tun_pipeline
 // precedent).
 pub mod assembly;
+// 11-1b (P3-E): the lifecycle composition root — the independent
+// VPN/DNS/DPI cycles (SPEC §4:43), the operation serialization
+// (ARCHITECTURE §1), the state machine + the best-effort shutdown
+// discipline. Platform-neutral core (the seams ride the D-54
+// injections); the production module implementations gate on Windows
+// inside the module (the zapret_runtime module-gate precedent).
+pub mod core_root;
 pub mod log;
 pub mod tun_bridge;
 pub mod tun_command;
