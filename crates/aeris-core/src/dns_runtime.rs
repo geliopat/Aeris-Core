@@ -70,11 +70,12 @@
 //!   nothing OS-owned to fail (the honest surface).
 
 use aeris_dns::{
-    BootstrapResolver, DnsCache, DnsPolicy, HostsFile, OrchestratedResolver, PolicyError,
-    RawDnsConfig, TlsConfigProvider,
+    BootstrapResolver, DnsCache, DnsPolicy, DnsResponse, HostsFile, OrchestratedResolver,
+    PolicyError, Qtype, RawDnsConfig, TlsConfigProvider,
 };
 
 use crate::core_root::{DnsModule, ModuleState};
+use crate::dns_relay::RelayResolver;
 
 // ---------------------------------------------------------------------------
 // the injections (D-54)
@@ -194,6 +195,30 @@ pub fn build_resolver(
     raw: &RawDnsConfig,
     injections: ResolverInjections,
 ) -> Result<OrchestratedResolver, ResolverBuildError> {
+    build_parts(raw, injections).map(|(resolver, _)| resolver)
+}
+
+/// Builds the production relay adapter (стадия 4, срез 12-14-i —
+/// «территория dns_runtime-фабрики», задекларированная граница
+/// `dns_relay.rs:40-43`): тот же конвейер, что [`build_resolver`],
+/// но политика НЕ выбрасывается — [`PolicyRelayResolver`] держит
+/// [`DnsPolicy`] рядом с резолвером (план на каждый запрос —
+/// `chain_for`).
+pub fn build_relay_resolver(
+    raw: &RawDnsConfig,
+    injections: ResolverInjections,
+) -> Result<PolicyRelayResolver, ResolverBuildError> {
+    let (resolver, policy) = build_parts(raw, injections)?;
+    Ok(PolicyRelayResolver::new(resolver, policy))
+}
+
+/// The shared build (резолвер + политика — оба потребителя:
+/// [`build_resolver`] берёт резолвер, [`build_relay_resolver`] —
+/// пару; конвейер НЕ дублируется).
+fn build_parts(
+    raw: &RawDnsConfig,
+    injections: ResolverInjections,
+) -> Result<(OrchestratedResolver, DnsPolicy), ResolverBuildError> {
     let policy = DnsPolicy::from_config(raw).map_err(policy_rejection)?;
     let ResolverInjections {
         bootstrap,
@@ -220,7 +245,53 @@ pub fn build_resolver(
     {
         resolver = resolver.with_system_hosts(hosts);
     }
-    Ok(resolver)
+    Ok((resolver, policy))
+}
+
+// ---------------------------------------------------------------------------
+// the production relay adapter (стадия 4, срез 12-14-i)
+// ---------------------------------------------------------------------------
+
+/// The production [`RelayResolver`] adapter (граница
+/// `dns_relay.rs:40-43` — «прод-адаптер — территория
+/// dns_runtime-фабрики»): [`OrchestratedResolver`] + [`DnsPolicy`].
+/// Each query rides the full reference order: план из политики
+/// (`chain_for` — hosts → policy rules → nameserver → fallback) →
+/// полная входная точка резолвера (`resolve_entry` — hosts →
+/// fake-ip → реальная нога).
+pub struct PolicyRelayResolver {
+    resolver: OrchestratedResolver,
+    policy: DnsPolicy,
+}
+
+impl PolicyRelayResolver {
+    /// A fresh adapter over the built pair (фабрика
+    /// [`build_relay_resolver`] — конвейер тот же, что у
+    /// [`build_resolver`]).
+    #[must_use]
+    pub fn new(resolver: OrchestratedResolver, policy: DnsPolicy) -> Self {
+        Self { resolver, policy }
+    }
+
+    /// The resolver surface (диагностика/будущие потребители —
+    /// например, PTR-шов 12-14-iii читает `fake_reverse` отсюда).
+    #[must_use]
+    pub fn resolver(&mut self) -> &mut OrchestratedResolver {
+        &mut self.resolver
+    }
+}
+
+impl RelayResolver for PolicyRelayResolver {
+    fn resolve(&mut self, name: &str, qtype: Qtype) -> Result<DnsResponse, String> {
+        // План на имя — политика решает слой (hosts/policy/
+        // nameserver/fallback); резолвер исполняет полный порядок.
+        // Ошибка — отрисованный текст (контракт шва: НИКОГДА
+        // значения входного запроса beyond the name).
+        let plan = self.policy.chain_for(name);
+        self.resolver
+            .resolve_entry(&plan, name, qtype)
+            .map_err(|error| error.to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -589,5 +660,84 @@ dns:
         // The shutdown skips the stopped module (the report class).
         let report = root.shutdown_all();
         assert_eq!(report.dns, crate::core_root::ShutdownOutcome::Skipped);
+    }
+
+    // ===== The production relay adapter (стадия 4, срез 12-14-i —
+    // «территория dns_runtime-фабрики»; OFFLINE: hosts/fake-ip
+    // слои НЕ трогают сеть) =====
+
+    /// The hosts layer answers synthetically (полный порядок
+    /// `resolve_entry`: план политики → hosts-слой).
+    #[test]
+    fn the_relay_adapter_answers_hosts_synthetically() {
+        let mut hosts = std::collections::HashMap::new();
+        hosts.insert(
+            "example.test".to_owned(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+        );
+        let raw = RawDnsConfig {
+            hosts,
+            ..Default::default()
+        };
+        let mut adapter = build_relay_resolver(&raw, injections()).expect("builds");
+        let response = adapter
+            .resolve("example.test", Qtype::A)
+            .expect("the hosts layer answers");
+        assert_eq!(response.rcode, 0);
+        assert_eq!(response.answers.len(), 1);
+    }
+
+    /// The fake-ip front allocates under enhanced-mode (A-запросы —
+    /// синтетика из диапазона; сеть не трогается).
+    #[test]
+    fn the_relay_adapter_allocates_fake_ips() {
+        let raw = RawDnsConfig {
+            enhanced_mode: "fake-ip".to_owned(),
+            ..Default::default()
+        };
+        let mut adapter = build_relay_resolver(&raw, injections()).expect("builds");
+        let response = adapter
+            .resolve("video.test", Qtype::A)
+            .expect("the fake-ip front answers");
+        assert_eq!(response.rcode, 0);
+        // Диапазон эталона — 198.18.0.0/16 (policy-дефолт).
+        match &response.answers[0].data {
+            aeris_dns::RecordData::A(ip) => {
+                assert!(
+                    ip.octets()[0] == 198 && ip.octets()[1] == 18,
+                    "the allocation rides the reference range: {ip}"
+                );
+            }
+            other => panic!("the A record expected, got {other:?}"),
+        }
+    }
+
+    /// The failure shape rides the seam contract (отрисованный
+    /// текст; пустая политика — сеть не трогается: цепь пуста).
+    #[test]
+    fn the_relay_adapter_refuses_honestly_without_endpoints() {
+        let raw = RawDnsConfig::default();
+        let mut adapter = build_relay_resolver(&raw, injections()).expect("builds");
+        let error = adapter
+            .resolve("nowhere.test", Qtype::A)
+            .expect_err("the empty policy refuses");
+        assert!(!error.is_empty(), "the refusal carries rendered text");
+    }
+
+    /// The adapter mirrors the factory pipeline (тот же конвейер,
+    /// что `build_resolver`: политика досталась адаптеру).
+    #[test]
+    fn the_relay_adapter_resolver_surface_stays_reachable() {
+        let mut adapter =
+            build_relay_resolver(&RawDnsConfig::default(), injections()).expect("builds");
+        // Дефолты фабрики: dnssec off; fake_reverse без движка —
+        // None (тот же контракт, что у build_resolver-формы).
+        assert!(!adapter.resolver().dnssec_enabled());
+        assert_eq!(
+            adapter
+                .resolver()
+                .fake_reverse(std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 2))),
+            None
+        );
     }
 }

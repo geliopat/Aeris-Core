@@ -50,7 +50,7 @@
 //! No new external dependencies; no new graph edges (aeris-dns /
 //! aeris-tls предшествовали).
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use aeris_dns::{
@@ -186,6 +186,45 @@ pub fn compose_resolver_injections(
         cache,
         system_hosts,
     })
+}
+
+/// The production LAN-address probe (стадия 4, срез 12-14-i): the
+/// hosts `lan`-marker injection source (D-54 — the mapper takes the
+/// injection only, dns_config.rs:70-75). The probe enumerates the
+/// interface addresses (mihomo parity: `net.InterfaceAddrs` —
+/// config.go:1155-1165; the loopback/link-local filter rides the
+/// EXPANSION (`lan_ip`, dns_config.rs:719-725) — the probe injects
+/// EVERY enumerated unicast address, the expansion decides). The
+/// enumeration failure is an honest refusal (прецедент
+/// `occupied_adapter_names` в живой проводке); на не-Windows
+/// энумерация отказывает fail-closed (стаб крейта).
+pub fn probe_lan_addresses() -> Result<Vec<IpAddr>, String> {
+    let adapters = aeris_iphlpapi::adapters_full()
+        .map_err(|error| format!("the interface enumeration: {error}"))?;
+    let mut addresses = Vec::new();
+    for adapter in &adapters {
+        for record in &adapter.unicast {
+            // The winsock family grammar (aeris-iphlpapi раскладка:
+            // AF_INET=2 / AF_INET6=23; прочие семьи — мимо).
+            match record.family {
+                2 if record.addr.len() == 4 => {
+                    addresses.push(IpAddr::V4(Ipv4Addr::new(
+                        record.addr[0],
+                        record.addr[1],
+                        record.addr[2],
+                        record.addr[3],
+                    )));
+                }
+                23 if record.addr.len() == 16 => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&record.addr);
+                    addresses.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(addresses)
 }
 
 #[cfg(test)]
@@ -380,5 +419,60 @@ mod tests {
         let bundle = compose_resolver_injections(&mapping.raw, None).expect("compose");
         assert!(bundle.system_hosts.is_some());
         assert!(bundle.cache.is_empty());
+    }
+
+    // ===== LAN-проба (стадия 4, срез 12-14-i) =====
+
+    /// The probe enumerates the host interfaces without error (живой
+    /// хост; на не-Windows стаб отказывает fail-closed — честная
+    /// ветка вне этого гейта).
+    #[cfg(windows)]
+    #[test]
+    fn the_lan_probe_enumerates_the_host_interfaces() {
+        let addresses = probe_lan_addresses().expect("the enumeration resolves");
+        // Форма: на любом живом Windows-хосте адаптер с unicast-
+        // адресом есть (как минимум loopback — он ИНЖЕКТИРУЕТСЯ:
+        // фильтр не-loopback/не-link-local живёт в РАЗВЁРТКЕ
+        // `lan_ip`, паритет config.go:1161 — решение пробы НЕ
+        // фильтровать).
+        assert!(
+            !addresses.is_empty(),
+            "the host enumerates at least one unicast address"
+        );
+    }
+
+    /// The probe keeps the loopback (фильтр применения — не её
+    /// решение): проба ЗЕРКАЛИТ энумерацию — каждый unicast-адрес
+    /// адаптеров присутствует в выводе (фильтр не-loopback/не-
+    /// link-local живёт в РАЗВЁРТКЕ `lan_ip`, паритет
+    /// config.go:1161).
+    #[cfg(windows)]
+    #[test]
+    fn the_lan_probe_mirrors_the_enumeration_without_a_filter() {
+        let addresses = probe_lan_addresses().expect("the enumeration resolves");
+        let enumerated: Vec<IpAddr> = aeris_iphlpapi::adapters_full()
+            .expect("the enumeration resolves")
+            .iter()
+            .flat_map(|adapter| adapter.unicast.iter())
+            .filter_map(|record| match record.family {
+                2 if record.addr.len() == 4 => Some(IpAddr::V4(Ipv4Addr::new(
+                    record.addr[0],
+                    record.addr[1],
+                    record.addr[2],
+                    record.addr[3],
+                ))),
+                23 if record.addr.len() == 16 => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&record.addr);
+                    Some(IpAddr::V6(Ipv6Addr::from(octets)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            addresses.len(),
+            enumerated.len(),
+            "the probe mirrors the enumeration (НИКАКОГО фильтра)"
+        );
     }
 }

@@ -24,8 +24,8 @@
 //!    (TOFU-пины WINTUN-SEC-1 — общий `resolve_wintun_library`),
 //!    лог-мост, occupied-энумерация, `resolve_device_name`,
 //!    старт) → пробы хоста → `assemble_vpn_session` → DNS-бундл
-//!    (`dns_bundle` + `assemble_dns`; LAN-проба — граница 12-14:
-//!    пустой список честно отказывает `lan`-маркер) → прод-диалер
+//!    (`dns_bundle` + `assemble_dns`; LAN-проба — 12-14-i:
+//!    `probe_lan_addresses` инжектирует адреса интерфейсов) → прод-диалер
 //!    (`compose_nodes` + системный траст TLS + транспорт + свой
 //!    рантайм — владелец живёт дольше диалера) → `WorkerSession`
 //!    → `drive_live_session` (дисциплина слива — в драйвере:
@@ -52,8 +52,9 @@
 //! - шов наблюдателя провайдера (observer `None` → подключение к
 //!   сессии) — отдельный под-срез (жизненный цикл tx между
 //!   генерациями — вопрос владельца цикла, не сессии);
-//! - LAN-проба `assemble_dns` — 12-14 (документ с `lan`-маркером
-//!   отказывает честно до её появления);
+//! - LAN-проба — 12-14-i (реализовано: `probe_lan_addresses`
+//!   инжектирует адреса интерфейсов; фильтр не-loopback/не-link-
+//!   local — решение развёртки `lan_ip`);
 //! - доставка wintun.dll — этап 15 (до неё разрешение библиотеки
 //!   отказывает — честный скап); доставка WinDivert.dll + драйвера
 //!   `WinDivert64.sys` — R10-D3 (до неё резолвер отказывает — DPI
@@ -317,14 +318,19 @@ fn run_session(
     let wfp_plan = assembly.wfp_plan().cloned();
     let wiring = assembly.tun().wiring.clone();
 
-    // (3) The DNS assembly (прод-бундл; LAN-проба — граница 12-14:
-    // пустой список честно отказывает `lan`-маркер).
-    let mapping =
-        map_from_document(document, &[]).map_err(|error| format!("the dns mapping: {error}"))?;
+    // (3) The DNS assembly (прод-бундл; LAN-проба — 12-14-i: проба
+    // инжектирует адреса интерфейсов для hosts `lan`-маркера —
+    // паритет `net.InterfaceAddrs`; фильтр не-loopback/не-link-local
+    // живёт в РАЗВЁРТКЕ `lan_ip`; провал энумерации — честный
+    // отказ сборки (прецедент occupied-энумерации выше)).
+    let lan_addresses = crate::dns_bundle::probe_lan_addresses()
+        .map_err(|error| format!("the lan probe: {error}"))?;
+    let mapping = map_from_document(document, &lan_addresses)
+        .map_err(|error| format!("the dns mapping: {error}"))?;
     let hosts_env = std::env::var("DISABLE_SYSTEM_HOSTS").ok();
     let injections = compose_resolver_injections(&mapping.raw, hosts_env.as_deref())
         .map_err(|error| format!("the resolver bundle: {error}"))?;
-    let dns = assemble_dns(document, injections, &[])
+    let dns = assemble_dns(document, injections, &lan_addresses)
         .map_err(|error| format!("the dns assembly: {error}"))?;
 
     // (4) The production dialer (нода-шаблоны 12-12-iii + системный
