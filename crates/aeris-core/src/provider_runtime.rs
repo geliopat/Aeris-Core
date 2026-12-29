@@ -302,6 +302,15 @@ pub type VehicleDispatch = Arc<
     dyn Fn(&VehicleRequest) -> Result<Option<Arc<dyn Vehicle>>, VehicleDispatchError> + Send + Sync,
 >;
 
+/// The п.4 onUpdate change ping (этап 12, срез 12-9b — the D-54 seam
+/// pattern): invoked AFTER every strategy/mappings swap (the п.4
+/// `onUpdate` seam — swap happens-before ping; п.4 parity: the swap is
+/// unconditional, the ping rides the same funnel). The cycle owner
+/// consumes the change (republish); `None` = no consumer (the
+/// composition default — the machine tests and the one-shot
+/// `bind_and_load`).
+pub type ProviderUpdateSink = Arc<dyn Fn() + Send + Sync>;
+
 /// The production vehicle dispatch — п.4 dispatch parity mirror
 /// (`parse_rule_provider`/`parse_proxy_provider` vehicle arms): file →
 /// [`FileVehicle`] over the resolved safe path; http → [`HttpVehicle`]
@@ -391,6 +400,9 @@ pub struct RuntimeWiring {
     /// The injected proxy payload parser; `None` = the structural JSON
     /// decoder (connection-mapping replaces it — stage 11).
     pub proxy_parser: Option<ProxyPayloadParser>,
+    /// The п.4 onUpdate change ping (этап 12, срез 12-9b): `None` = no
+    /// consumer (the composition default — the D-54 seam discipline).
+    pub on_update: Option<ProviderUpdateSink>,
 }
 
 impl RuntimeWiring {
@@ -403,6 +415,7 @@ impl RuntimeWiring {
             vehicles: None,
             bundle: None,
             proxy_parser: None,
+            on_update: None,
         }
     }
 
@@ -850,11 +863,18 @@ fn bind_rule(
             // BundleReader (the 7z contents deferred — D-45 п.4).
             let bundle_requested = !schema.path_in_bundle.is_empty();
             let bundle = bundle_requested.then_some(wiring.bundle.clone()).flatten();
-            // п.4 parity onUpdate: the strategy swap is UNCONDITIONAL.
+            // п.4 parity onUpdate: the strategy swap is UNCONDITIONAL;
+            // the 12-9b change ping rides the SAME funnel (swap
+            // happens-before ping — the cycle owner consumes the
+            // change through `ProviderUpdateSink`).
             let strategy_store = Arc::clone(&strategy);
+            let ping = wiring.on_update.clone();
             let on_update: UpdateFn<CompiledProvider> =
                 Arc::new(move |provider: &CompiledProvider| {
                     *lock(&strategy_store) = provider.clone();
+                    if let Some(ping) = &ping {
+                        ping();
+                    }
                 });
             let vehicle_type = vehicle.vehicle_type();
             let fetcher = Fetcher::new(
@@ -934,12 +954,18 @@ fn bind_proxy(
             }
             // п.4 parity: negative intervals clamp to zero.
             let interval = Duration::from_secs(schema.interval.max(0) as u64);
-            // п.4 parity onUpdate (setProxies): store + bump version.
+            // п.4 parity onUpdate (setProxies): store + bump version;
+            // the 12-9b change ping rides the SAME funnel (swap
+            // happens-before ping).
             let store = Arc::clone(&mappings);
             let version_store = Arc::clone(&version);
+            let ping = wiring.on_update.clone();
             let on_update: UpdateFn<Vec<Value>> = Arc::new(move |list: &Vec<Value>| {
                 *lock(&store) = list.clone();
                 *lock(&version_store) += 1;
+                if let Some(ping) = &ping {
+                    ping();
+                }
             });
             let vehicle_type = vehicle.vehicle_type();
             // п.4 parity: proxy providers never bundle (NewFetcher(name,
@@ -1817,5 +1843,53 @@ mod tests {
         fn proxy(&self) -> &str {
             ""
         }
+    }
+
+    // -- (10) the onUpdate change ping (12-9b seam) -------------------------
+
+    #[tokio::test]
+    async fn on_update_sink_pings_after_every_swap() {
+        // The п.4 onUpdate funnel pings the 12-9b sink: the initial
+        // load swaps + pings; an unchanged refresh swaps NOTHING (п.4
+        // hash-equal skip — `fetcher.rs:313-321`) → no ping; a changed
+        // payload swaps + pings.
+        let root = temp_root("ping");
+        let doc = document(
+            "rule-providers:\n  remote:\n    type: http\n    behavior: domain\n    format: text\n    url: http://127.0.0.1:1/rules.yaml\n\
+             rules:\n  - RULE-SET,remote,Final\n",
+        );
+        let pings = Arc::new(AtomicUsize::new(0));
+        let pings_clone = Arc::clone(&pings);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_clone = Arc::clone(&reads);
+        let payload = Arc::new(Mutex::new(b"example.com\n".to_vec()));
+        let payload_clone = Arc::clone(&payload);
+        let mut wiring = wiring(&root);
+        wiring.vehicles = Some(Arc::new(move |request: &VehicleRequest| {
+            let reads = Arc::clone(&reads_clone);
+            let payload = Arc::clone(&payload_clone);
+            Ok(Some(Arc::new(SharedPayloadVehicle {
+                url: request.url.clone(),
+                reads,
+                payload,
+            })))
+        }));
+        wiring.on_update = Some(Arc::new(move || {
+            pings_clone.fetch_add(1, Ordering::Relaxed);
+        }));
+        let runtime = ProviderRuntime::bind(&doc, &wiring).expect("binds");
+        let outcomes = runtime.initial().await;
+        assert!(outcomes[0].loaded);
+        assert_eq!(pings.load(Ordering::Relaxed), 1); // the initial swap
+        // An unchanged refresh reads again but swaps nothing — no ping.
+        runtime.update().await;
+        assert_eq!(reads.load(Ordering::Relaxed), 2); // the update read
+        assert_eq!(pings.load(Ordering::Relaxed), 1); // hash equal → skip
+        // A changed payload swaps + pings.
+        *lock(&payload) = b"other.org\n".to_vec();
+        runtime.update().await;
+        assert_eq!(pings.load(Ordering::Relaxed), 2);
+        runtime.close().await;
+        cleanup(&root);
     }
 }

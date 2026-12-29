@@ -5173,3 +5173,46 @@ MIB-деталей (потребитель ре-пробит — value-free).
   остаток PARITY (вне скоупа — решение D-45).
 - **Далее:** 12-9b (живая проводка), затем 12-10 (DPI).
 
+## 29.12.2026 — 12-9b: провайдеры (живая проводка цикла обновления)
+
+- **Что сделано:** новый модуль `aeris-core::provider_wiring` — живая
+  проводка цикла провайдеров в воркер endpoint B (прецедент 12-6b
+  `spawn_owner_thread`): detached-поток владельца + current-thread
+  токио-рантайм; документы — через unbounded-канал после успешного
+  `core.config.sync` (диспетч не ждёт цикл); шов п.4 onUpdate
+  (D-54-паттерн — `RuntimeWiring.on_update`: `bind_rule`/`bind_proxy`
+  пингуют после каждого свопа, swap happens-before ping; hash-equal →
+  skip — пинга нет — паритет п.4 fetcher); владелец потребляет пинг
+  через `republish()` (rebuild БЕЗ п.4 `update()` — свежесть
+  принадлежит лупам п.4); канал пинга ёмкостью 1 (коалесинг);
+  фабрики `geo_settings_from_document`/`http_wiring_from_document`
+  (аксессоры `aeris-config` поверх п.4 дефолтов — прецедент
+  `NtpSettings::from_document`; enable-флаги — FALSE, явный остаток
+  geodata-init); `worker_home_dir` — решение владельца (а) 29.12
+  (HOME/USERPROFILE + `.config/mihomo`, `XDG_CONFIG_HOME` fallback;
+  пустая переменная = unset — Go-семантика; NOT derivable → честный
+  пропуск + структурная диагностика); `ProviderCycleOwner`:
+  `apply_document` — `Arc<ConfigDocument>`, `republish()`, сеттеры
+  `set_wiring`/`set_geo_updater`, `GeoAutoUpdate::take_scheduler`
+  (abort + дожидание при замене поколения — дисциплина 12-6b);
+  `service_mode`: закрытие сессии — дроп сентдера → п.4-лупы
+  закрываются с дожиданием → планировщик abort + join; форма IPC и
+  статусная поверхность НЕ менялись (решение 3 — eprintln).
+- **Тесты:** aeris-core 471/471 (+10: `on_update_sink_pings_after_every_swap`
+  — initial-своп → пинг, hash-equal → нет пинга, изменение → пинг;
+  home-вывод (XDG/UserHomeDir/пустые/None); гео+http фабрики;
+  владелец-поток — применение → снимок наблюдателю, пинг →
+  репаблиш (file-вехкл: initial-каскад пингует), закрытие канала →
+  честный выход; `forward_provider_document` — Arc-идентичность,
+  честный пропуск); гейты 5/5 (все 0). **Живой прогон**
+  `AERIS_SVC_LIVE=1` — PASS (2.92 с): SCM-цикл чист; воркер спавнит
+  поток провайдеров с реальным home.
+- **Не проверено:** реальный гео-апдейт по сети (MANUAL —
+  TESTING.md; в гейтах не генерировался); событийный hot-swap под
+  реальной нагрузкой (стадия 4 — живого потребителя нет).
+- **Открыто (граница):** потребление живым пайплайном (hot-swap —
+  стадия 4, привязка устройств); `user_rules` — явный остаток (форма
+  IPC — разрешение владельца); geodata-init-поверхность (enable-
+  флаги — паритет «set during geodata init»); `updated_at` — явный
+  остаток PARITY.
+- **Далее:** 12-10 (DPI).

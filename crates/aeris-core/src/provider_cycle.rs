@@ -42,8 +42,13 @@
 //!   worker skeleton owns no live pipeline). The snapshot is published
 //!   for the consumer: a documented bridge seam, NOT a dead branch.
 //! - The live wiring in `service_mode` (owner thread, config-sync
-//!   trigger, refresh driver) is 12-9b (the 12-6b `spawn_owner_thread`
-//!   precedent).
+//!   trigger, refresh driver) rides `provider_wiring` (12-9b — the
+//!   12-6b `spawn_owner_thread` precedent). The machine exposes the
+//!   consumption seams the wiring drives: [`ProviderCycleOwner::republish`]
+//!   (the п.4 onUpdate ping consumer — rebuild WITHOUT the п.4
+//!   `update()`; the pull loops own freshness) + the ReCreate input
+//!   setters ([`ProviderCycleOwner::set_wiring`] /
+//!   [`ProviderCycleOwner::set_geo_updater`]).
 //! - Reports are COUNTS/FLAGS only — the DIAGNOSTICS discipline
 //!   (`HealthApplyReport`/`HealthTickReport` precedent): provider names
 //!   and URLs never ride reports (they live in the snapshot data).
@@ -274,6 +279,14 @@ impl GeoAutoUpdate {
     pub fn scheduler(&self) -> Option<&JoinHandle<()>> {
         self.scheduler.as_ref()
     }
+
+    /// Takes the spawned scheduler task (этап 12, срез 12-9b — the
+    /// wiring layer ReCreates the scheduler per generation: the
+    /// previous handle is aborted + awaited BEFORE the next
+    /// composition). `None` — the gate is off (no task spawned).
+    pub fn take_scheduler(&mut self) -> Option<JoinHandle<()>> {
+        self.scheduler.take()
+    }
 }
 
 /// The geo scheduler composition (паритет `RegisterGeoUpdater`): the
@@ -317,13 +330,17 @@ pub fn spawn_geo_auto_update(
 /// background tasks of its own (the п.4 fetcher loops are owned by the
 /// bound runtime; `close` awaits their exit).
 pub struct ProviderCycleOwner {
-    /// The composition wiring (layout/http + the D-54 seams).
+    /// The composition wiring (layout/http + the D-54 seams); the
+    /// wiring layer ReCreates it per generation (12-9b).
     wiring: RuntimeWiring,
     /// The shared п.4 geo updater (`None` — no geo auto-update wired;
-    /// the honest empty state for the geo step).
+    /// the honest empty state for the geo step); the wiring layer
+    /// swaps it per generation (12-9b).
     geo_updater: Option<Arc<GeoUpdater>>,
-    /// The currently applied document (ReCreate state).
-    doc: Option<ConfigDocument>,
+    /// The currently applied document (ReCreate state); shared `Arc`
+    /// with the config host (immutable — the 12-9b wiring carries the
+    /// host snapshot over the channel).
+    doc: Option<Arc<ConfigDocument>>,
     /// The user rules over which the chain rebuilds (priority: the
     /// YAML подписка immutable, пользовательские правила отдельно).
     user_rules: Option<UserRules>,
@@ -360,6 +377,22 @@ impl ProviderCycleOwner {
         }
     }
 
+    /// The composition inputs ReCreate (этап 12, срез 12-9b — the
+    /// `provider_wiring` layer replaces the wiring per generation:
+    /// layout is session-fixed, http parameters are document-derived).
+    /// The published snapshot stays (the ReCreate discipline — only
+    /// the NEXT cycle replaces it).
+    pub fn set_wiring(&mut self, wiring: RuntimeWiring) {
+        self.wiring = wiring;
+    }
+
+    /// The geo updater ReCreate (этап 12, срез 12-9b — the wiring layer
+    /// swaps the shared п.4 updater per generation; `None` — the geo
+    /// step stays inert until the next composition).
+    pub fn set_geo_updater(&mut self, updater: Option<Arc<GeoUpdater>>) {
+        self.geo_updater = updater;
+    }
+
     /// The ReCreate document cycle: bind → initial cascade → rebuild →
     /// publish. The previous state (document, runtime, snapshot) stays
     /// UNTOUCHED on any failure — the doomed runtime's pull loops close
@@ -369,7 +402,7 @@ impl ProviderCycleOwner {
     /// snapshot is proven rebuildable.
     pub async fn apply_document(
         &mut self,
-        doc: ConfigDocument,
+        doc: Arc<ConfigDocument>,
         user_rules: Option<UserRules>,
     ) -> Result<ProviderCycleApplyReport, ProviderCycleError> {
         // The new runtime over the new document (fail-closed on
@@ -410,38 +443,27 @@ impl ProviderCycleOwner {
     /// applied yet); the previous snapshot stays untouched on a rebuild
     /// failure.
     pub async fn refresh(&mut self) -> Result<ProviderCycleRefreshReport, ProviderCycleError> {
-        let Some(doc) = self.doc.as_ref() else {
-            return Ok(ProviderCycleRefreshReport {
-                providers: 0,
-                loaded: 0,
-                warnings: 0,
-                published: false,
-            });
-        };
-        let Some(runtime) = self.runtime.as_ref() else {
-            // The invariant: doc/runtime/outcomes land together (the
-            // ReCreate cycle stores them as one unit).
-            return Ok(ProviderCycleRefreshReport {
-                providers: 0,
-                loaded: 0,
-                warnings: 0,
-                published: false,
-            });
-        };
-        runtime.update().await;
-        let bound = runtime.rebuild(doc, self.user_rules.as_ref(), &self.geo, &self.outcomes)?;
-        let report = ProviderCycleRefreshReport {
-            providers: self.outcomes.len(),
-            loaded: self
-                .outcomes
-                .iter()
-                .filter(|outcome| outcome.loaded)
-                .count(),
-            warnings: bound.warnings().len(),
-            published: true,
-        };
-        publish(&self.snapshot, Arc::new(bound));
-        Ok(report)
+        // The honest empty state before any п.4 work (the invariant:
+        // doc/runtime/outcomes land together — the ReCreate cycle
+        // stores them as one unit).
+        if self.doc.is_none() || self.runtime.is_none() {
+            return Ok(empty_refresh_report());
+        }
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime.update().await;
+        }
+        self.rebuild_and_publish().await
+    }
+
+    /// The event consumption (этап 12, срез 12-9b — the `provider_wiring`
+    /// ping consumer): rebuild over the CURRENT binding state + publish
+    /// — WITHOUT the п.4 `update()` (the п.4 pull loops own freshness;
+    /// the п.4 onUpdate ping fires AFTER the strategy swap, so the
+    /// rebuild reads the new state — parity: the reference consumes the
+    /// swapped strategy at the next dial, no forced re-read). The
+    /// previous snapshot stays untouched on a rebuild failure.
+    pub async fn republish(&mut self) -> Result<ProviderCycleRefreshReport, ProviderCycleError> {
+        self.rebuild_and_publish().await
     }
 
     /// The cycle's geo step: п.4 file refresh → geo bundle reload →
@@ -481,35 +503,37 @@ impl ProviderCycleOwner {
         // engine's documented no-geo behavior); corrupt files fail
         // closed (the previous geo/snapshot stay untouched).
         self.geo = load_geo_bundle(&self.wiring.layout)?;
-        self.rebuild_and_publish().await
+        let core = self.rebuild_and_publish().await?;
+        Ok(ProviderCycleGeoReport {
+            refreshed: true,
+            published: core.published(),
+            providers: core.providers(),
+            warnings: core.warnings(),
+        })
     }
 
-    /// The rebuild + publish tail shared by the geo step (the honest
-    /// empty state when no document is applied — the geo bundle still
-    /// lands for the next `apply_document`).
-    async fn rebuild_and_publish(&mut self) -> Result<ProviderCycleGeoReport, ProviderCycleError> {
-        let Some(doc) = self.doc.as_ref() else {
-            return Ok(ProviderCycleGeoReport {
-                refreshed: true,
-                published: false,
-                providers: 0,
-                warnings: 0,
-            });
+    /// The rebuild + publish core shared by `refresh`/`republish`/the
+    /// geo step (the honest empty state when no document is applied —
+    /// the geo bundle still lands for the next `apply_document`).
+    async fn rebuild_and_publish(
+        &mut self,
+    ) -> Result<ProviderCycleRefreshReport, ProviderCycleError> {
+        let Some(doc) = self.doc.as_deref() else {
+            return Ok(empty_refresh_report());
         };
         let Some(runtime) = self.runtime.as_ref() else {
-            return Ok(ProviderCycleGeoReport {
-                refreshed: true,
-                published: false,
-                providers: 0,
-                warnings: 0,
-            });
+            return Ok(empty_refresh_report());
         };
         let bound = runtime.rebuild(doc, self.user_rules.as_ref(), &self.geo, &self.outcomes)?;
-        let report = ProviderCycleGeoReport {
-            refreshed: true,
-            published: true,
+        let report = ProviderCycleRefreshReport {
             providers: self.outcomes.len(),
+            loaded: self
+                .outcomes
+                .iter()
+                .filter(|outcome| outcome.loaded)
+                .count(),
             warnings: bound.warnings().len(),
+            published: true,
         };
         publish(&self.snapshot, Arc::new(bound));
         Ok(report)
@@ -547,6 +571,17 @@ impl ProviderCycleOwner {
 /// poison-tolerant: the state machine is the truth).
 fn publish(snapshot: &Mutex<Option<Arc<BoundRouting>>>, bound: Arc<BoundRouting>) {
     *lock_snapshot(snapshot) = Some(bound);
+}
+
+/// The honest empty-state report (no document applied yet — the
+/// machine never fabricates counts).
+fn empty_refresh_report() -> ProviderCycleRefreshReport {
+    ProviderCycleRefreshReport {
+        providers: 0,
+        loaded: 0,
+        warnings: 0,
+        published: false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -649,7 +684,10 @@ mod tests {
         );
         let mut owner = ProviderCycleOwner::new(wiring(&root), None);
         assert!(!owner.published());
-        let report = owner.apply_document(doc, None).await.expect("applies");
+        let report = owner
+            .apply_document(Arc::new(doc), None)
+            .await
+            .expect("applies");
         assert_eq!(report.providers(), 1);
         assert_eq!(report.loaded(), 1); // inline — the strategy compiled at bind
         assert!(owner.published());
@@ -678,10 +716,16 @@ mod tests {
              rules:\n  - SUB-RULE,(DOMAIN,a.org),missing\n",
         );
         let mut owner = ProviderCycleOwner::new(wiring(&root), None);
-        owner.apply_document(good, None).await.expect("applies");
+        owner
+            .apply_document(Arc::new(good), None)
+            .await
+            .expect("applies");
         let first = owner.snapshot().expect("published");
         let first_chain_len = first.chain().len();
-        let error = owner.apply_document(bad, None).await.expect_err("fails");
+        let error = owner
+            .apply_document(Arc::new(bad), None)
+            .await
+            .expect_err("fails");
         assert!(matches!(error, ProviderCycleError::Runtime(_)));
         // The previous snapshot is UNTOUCHED (RuntimeHost discipline).
         let second = owner.snapshot().expect("still published");
@@ -718,7 +762,10 @@ mod tests {
             },
         ));
         let mut owner = ProviderCycleOwner::new(wiring, None);
-        owner.apply_document(doc, None).await.expect("applies");
+        owner
+            .apply_document(Arc::new(doc), None)
+            .await
+            .expect("applies");
         assert_eq!(reads.load(Ordering::Relaxed), 1); // the initial read
         // The payload changes; the refresh cycle republishes.
         *lock_payload(&payload) = b"other.org\n".to_vec();
@@ -817,7 +864,10 @@ mod tests {
              rules:\n  - RULE-SET,myset,FINAL\n",
         );
         let mut owner = ProviderCycleOwner::new(wiring(&root), None);
-        owner.apply_document(doc, None).await.expect("applies");
+        owner
+            .apply_document(Arc::new(doc), None)
+            .await
+            .expect("applies");
         // The consumer seam: the snapshot handle outlives any consumer
         // usage pattern (immutable data — ARCHITECTURE "атомарно
         // публикуемые неизменяемые снимки").

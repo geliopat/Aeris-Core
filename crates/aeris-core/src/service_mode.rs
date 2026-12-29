@@ -52,10 +52,16 @@
 //!   boundary rides 12-3c+); the config snapshot owner
 //!   ([`RuntimeHost`](crate::runtime_host), 12-6a) holds the pushed
 //!   document — the cycles that consume it land in 12-6b+;
+//! - The provider cycle direction (12-9b) IS wired: applied documents
+//!   feed the detached owner thread (the п.4 onUpdate ping consumption
+//!   and the geo composition ride it); the live pipeline consumption
+//!   rides стадия 4 (the observer seam stays `None` until the device
+//!   binding lands);
 //! - The worker issues no beats (`Ping`); the service's `Pong` answers
 //!   are ignored defensively.
 
 use crate::ntp_hub::NtpSettings;
+use crate::provider_wiring::ProviderApplySink;
 use crate::runtime_host::RuntimeHost;
 use aeris_ipc::client::{ClientOptions, IpcClient};
 use aeris_ipc::contract::{
@@ -115,23 +121,66 @@ fn run_on(pipe_name: &str) -> ExitCode {
     // own tokio runtime; the sync-push settings drift over the
     // channel (the dispatch never waits on the resolution).
     let (ntp_sink, ntp_owner) = crate::ntp_runtime::spawn_owner_thread();
-    let code = dispatch_loop(&mut client, &host, &ntp_sink);
-    // The worker exit closes the owner thread: the handle is stopped
-    // with the offset reset awaited (the parity deferred SetOffset(0)),
-    // then the thread is joined.
+    // The provider cycle direction (12-9b): the detached owner thread
+    // (12-6b precedent) consumes the applied documents after a
+    // SUCCESSFUL sync; the dispatch never waits on the cycle (the
+    // channel, not the work). The worker home derives from the
+    // environment (owner decision 29.12.2026 (a) — the reference
+    // `os.UserHomeDir()` + `.config/mihomo` derivation); NOT derivable
+    // → the honest skip (the worker continues — the NTP
+    // factory-failure precedent).
+    let provider_direction = spawn_provider_direction();
+    let code = dispatch_loop(
+        &mut client,
+        &host,
+        &ntp_sink,
+        provider_direction.as_ref().map(|(sink, _)| sink),
+    );
+    // The worker exit closes the owner threads: the NTP handle is
+    // stopped with the offset reset awaited (the parity deferred
+    // SetOffset(0)), then joined; the provider sink drops — the owner
+    // loop ends, the п.4 loops close with the await (п.4 `Close()`
+    // parity), the geo scheduler aborts, the thread joins.
     drop(ntp_sink);
     let _ = ntp_owner.join();
+    if let Some((provider_sink, provider_owner)) = provider_direction {
+        drop(provider_sink);
+        let _ = provider_owner.join();
+    }
     code
+}
+
+/// The provider cycle direction spawn (12-9b): the worker home from
+/// the environment (owner decision (a) — parity `constant/path.go`
+/// init: `HOME`/`USERPROFILE` + `.config/mihomo`, `XDG_CONFIG_HOME`
+/// fallback) → the detached owner thread. `None` — NOT derivable (the
+/// honest skip: the worker continues without the direction).
+fn spawn_provider_direction() -> Option<(ProviderApplySink, std::thread::JoinHandle<()>)> {
+    let Some(home) = crate::provider_wiring::worker_home_dir() else {
+        // Честная структурная диагностика: направление отсутствует —
+        // воркер продолжается без цикла провайдеров (прецедент
+        // провала фабрики NTP — направление дрейфует, сессия живёт).
+        eprintln!("aeris-core: provider cycle home not derivable; the cycle stays inert");
+        return None;
+    };
+    Some(crate::provider_wiring::spawn_provider_owner_thread(
+        home.to_string_lossy().to_string(),
+        // The stage-4 consumer seam: до привязки устройств наблюдателя
+        // нет честно (публикации остаются внутри владельца).
+        None,
+    ))
 }
 
 /// The dispatch loop (the session until endpoint B ends): the honest
 /// commands of the worker subset; after a SUCCESSFUL `core.config.sync`
-/// the NTP direction is fed (12-6b — the snapshot already landed in the
-/// host, the settings travel to the owner thread).
+/// the NTP direction (12-6b) и the provider cycle direction (12-9b) are
+/// fed — the snapshot уже лёг в хост, направления получают его по
+/// каналу (диспетч не ждёт ни резолв, ни цикл).
 fn dispatch_loop(
     client: &mut IpcClient,
     host: &RuntimeHost,
     ntp_sink: &std::sync::mpsc::Sender<NtpSettings>,
+    provider_sink: Option<&ProviderApplySink>,
 ) -> ExitCode {
     loop {
         match client.next_server_message() {
@@ -146,8 +195,11 @@ fn dispatch_loop(
                 // — извлечение настроек и отправка владельцу.
                 //KANAL-мгновенный: резолв НЕ блокирует диспетч
                 // (дедлайн `issue_command` 5 с на стороне службы).
+                // Провайдер-направление (12-9b): тот же триггер —
+                // применённый документ уходит владельцу цикла.
                 if method == CORE_CONFIG_SYNC_METHOD && result.is_ok() {
                     forward_ntp_settings(host, ntp_sink);
+                    forward_provider_document(host, provider_sink);
                 }
                 let answer = match result {
                     Ok(value) => ClientMessage::command_result_ok(correlation_id, value),
@@ -213,6 +265,25 @@ fn forward_ntp_settings_from(
             eprintln!("aeris-core: ntp settings extraction failed: {error}");
         }
     }
+}
+
+/// The provider cycle direction feed (12-9b): the applied document →
+/// the owner thread (ReCreate per generation). The direction absent
+/// (home NOT derivable — the honest skip) or no document applied yet →
+/// the feed stays silent. The send failure is the closed channel (the
+/// worker exit races the last answer) — never the answer's failure
+/// (the 12-6b precedent).
+fn forward_provider_document(host: &RuntimeHost, sink: Option<&ProviderApplySink>) {
+    let Some(sink) = sink else {
+        // Направление отсутствует (честный пропуск — воркер
+        // продолжается без цикла провайдеров).
+        return;
+    };
+    let Some(document) = host.document() else {
+        // До первого успешного пуша документа нет (честно).
+        return;
+    };
+    let _ = sink.send(document);
 }
 
 /// The worker's documented command subset (the contract §4/§8
@@ -487,6 +558,34 @@ mod tests {
                 .expect("parse");
         let (sender, receiver) = std::sync::mpsc::channel();
         forward_ntp_settings_from(&document, &sender);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn forward_provider_document_sends_the_applied_snapshot() {
+        // 12-9b: применённый документ уходит владельцу цикла провайдеров
+        // (тот же триггер, что и NTP — успешный синх-пуш).
+        let host = RuntimeHost::new();
+        host.apply_config(1, "mode: rule\n").expect("apply");
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        forward_provider_document(&host, Some(&sender));
+        let document = receiver
+            .try_recv()
+            .expect("the owner receives the document");
+        // Тот же неизменяемый снимок (Arc — без копирования).
+        let applied = host.document().expect("applied");
+        assert!(std::sync::Arc::ptr_eq(&document, &applied));
+    }
+
+    #[test]
+    fn forward_provider_direction_skips_honestly() {
+        // Направление отсутствует (home НЕ выводим — честный пропуск)
+        // ИЛИ документ ещё не применён → шов молчит (дисциплина
+        // forward_without_a_document_sends_nothing, 12-6b).
+        let host = RuntimeHost::new();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        forward_provider_document(&host, None);
+        forward_provider_document(&host, Some(&sender));
         assert!(receiver.try_recv().is_err());
     }
 

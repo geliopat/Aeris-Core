@@ -131,9 +131,17 @@ pub mod provider_runtime;
 // п.4 handles, publishing the immutable snapshot for the stage-4
 // consumer (the 11-4a этап-12 boundaries). Platform-neutral pure
 // composition (the provider_runtime/health_runtime precedents); the
-// live pipeline consumption + the service_mode wiring ride стадия 4 /
-// 12-9b (the module Boundaries — 12-9 PROJECT).
+// live pipeline consumption rides стадия 4, the service_mode wiring —
+// `provider_wiring` (12-9b; the module Boundaries — 12-9 PROJECT).
 pub mod provider_cycle;
+// 12-9b (стадия 3): the provider cycle live wiring — the detached
+// owner thread (12-6b `spawn_owner_thread` precedent) + the п.4
+// onUpdate change ping seam + the geo composition driver + the
+// документ→настройки фабрики + the worker home derivation (owner
+// decision 29.12.2026 (a)). The status surface stays eprintln (12-6
+// precedent — the `status.get` wire shape never changes); `user_rules`
+// stays `None` (явный остаток — IPC-форма).
+pub mod provider_wiring;
 // 11-4b (D-45 п.3/п.6 рантайм-применение): the deferred group-field
 // application + the health-check execution composition — the dialer-proxy
 // chain plan over the compiled group set (cycle fail-closed), the chain

@@ -1,0 +1,558 @@
+//! Этап 12 (срез 12-9b) — `provider_wiring`: the live wiring of the
+//! provider update cycle into the endpoint-B worker.
+//!
+//! # Shape
+//!
+//! The 12-6b `spawn_owner_thread` precedent applied to the
+//! [`ProviderCycleOwner`](crate::provider_cycle) machine:
+//!
+//! 1. **The detached owner thread** owns a tokio current-thread runtime
+//!    and the machine; the worker feeds applied snapshots over the
+//!    unbounded channel after a SUCCESSFUL `core.config.sync` (the
+//!    dispatch never waits on the cycle — the channel, not the work);
+//! 2. **The п.4 onUpdate ping** rides the [`RuntimeWiring::on_update`]
+//!    seam: every strategy/mappings swap pings the owner (bounded
+//!    capacity — coalescing: a pending ping's republish reads the
+//!    CURRENT binding state and covers the dropped changes; the swap
+//!    happens-before the ping, consumption after the drop reads
+//!    post-change state — eventually consistent); the owner consumes
+//!    through [`ProviderCycleOwner::republish`](crate::provider_cycle::ProviderCycleOwner::republish)
+//!    (rebuild WITHOUT the п.4 `update()` — the pull loops own
+//!    freshness; parity: the reference consumes the swapped strategy
+//!    at the next dial);
+//! 3. **The geo consumption driver:** when the document enables
+//!    `geo-auto-update`, the generation ReCreate spawns the п.4
+//!    scheduler ([`spawn_geo_auto_update`](crate::provider_cycle::spawn_geo_auto_update)
+//!    — the `auto_update` gate rides this integration layer) and arms
+//!    the tick at the configured interval; each tick runs
+//!    [`ProviderCycleOwner::refresh_geo`](crate::provider_cycle::ProviderCycleOwner::refresh_geo)
+//!    (the п.4 file refresh → bundle reload → rebuild → publish; the
+//!    `UpdateSkip` outcome tolerates the in-flight scheduler). The
+//!    FIRST tick lands one interval after the generation (the п.4
+//!    scheduler owns the immediate file phase; consumption follows).
+//! 4. **The fabrics** (the `NtpSettings::from_document` precedent):
+//!    [`geo_settings_from_document`] / [`http_wiring_from_document`]
+//!    read the document accessors; absent values keep the п.4
+//!    reference defaults.
+//! 5. **The home directory** (owner decision 29.12.2026, variant (a) —
+//!    parity `constant/path.go` init): [`worker_home_dir`] derives it
+//!    from the environment (`XDG_CONFIG_HOME` when set, else
+//!    `os.UserHomeDir()` parity — `HOME`, then `USERPROFILE` — plus
+//!    `.config`; + `mihomo` — the reference directory name). Under
+//!    LocalSystem the derivation reads the SYSTEM profile — ровно так
+//!    mihomo-служба находит свой каталог. NOT derivable → the honest
+//!    skip (the worker continues — the NTP factory-failure precedent).
+//!
+//! # Boundaries
+//!
+//! - The worker exit closes the direction: the sink drops → the owner
+//!   loop ends → the п.4 loops close with the await (п.4 `Close()`
+//!   parity) + the geo scheduler aborts (the 12-6b join discipline).
+//! - The status surface stays OUT of the IPC contract: structural
+//!   eprintln diagnostics of the outcomes (the 12-6 precedent — the
+//!   `status.get` wire shape never changes).
+//! - `user_rules` stays `None` (решение 2 PROJECT 12-9b): the contract
+//!   `core.config.sync` carries the ORIGINAL YAML only; pushing user
+//!   rules is an IPC-form change (owner approval — явный остаток).
+//! - The geo runtime enable flags stay FALSE (паритет «set during
+//!   geodata init»): the geodata-init surface does not exist yet —
+//!   до него гео-цикл честно инертен (`update_databases` не обновляет
+//!   ничего; шаг всё равно потребляет файлы на диске).
+//! - The stage-4 consumer (the live pipeline hot-swap) rides the
+//!   observer channel (the documented bridge seam of 12-9a —
+//!   `None` until the device binding lands).
+//! - No new external dependencies (tokio `sync`/`time`/`rt` — уже в
+//!   графе ядра).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aeris_config::ConfigDocument;
+use aeris_reload::{GeoSettings, HttpWiring, PathLayout};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::provider_cycle::{ProviderCycleOwner, spawn_geo_auto_update};
+use crate::provider_runtime::{BoundRouting, ProviderUpdateSink, RuntimeWiring};
+
+/// The worker→owner document channel (the apply direction; the worker
+/// exit drops the sender — the owner loop ends honestly).
+pub type ProviderApplySink = UnboundedSender<Arc<ConfigDocument>>;
+
+/// The п.4 onUpdate ping capacity — 1 (coalescing: see the module
+/// docs; the п.4 event-queue precedent keeps bounded queues, the
+/// rebuild consumes the CURRENT state — a dropped ping is covered by
+/// the pending one).
+const PING_CAPACITY: usize = 1;
+
+// ---------------------------------------------------------------------------
+// the home directory (owner decision 29.12.2026, variant (a))
+// ---------------------------------------------------------------------------
+
+/// The worker home directory from the environment (the production
+/// entry): `XDG_CONFIG_HOME` when set, else `os.UserHomeDir()` parity
+/// (`HOME`, then `USERPROFILE`) + `.config`; + `mihomo` (the reference
+/// directory name — D-26 path parity). `None` — NOT derivable (the
+/// honest skip — the caller decides).
+#[must_use]
+pub fn worker_home_dir() -> Option<PathBuf> {
+    let user_home = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok());
+    home_dir_from(user_home, std::env::var("XDG_CONFIG_HOME").ok())
+}
+
+/// The reference derivation (parity `constant/path.go` init — pure,
+/// the injectable values for the tests): empty environment values read
+/// as absent (Go: an empty env var is unset).
+#[must_use]
+pub fn home_dir_from(user_home: Option<String>, xdg_config: Option<String>) -> Option<PathBuf> {
+    let config_dir = match xdg_config.filter(|value| !value.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let home = user_home.filter(|value| !value.is_empty())?;
+            PathBuf::from(home).join(".config")
+        }
+    };
+    Some(config_dir.join("mihomo"))
+}
+
+// ---------------------------------------------------------------------------
+// the fabrics (документ → настройки; NtpSettings::from_document precedent)
+// ---------------------------------------------------------------------------
+
+/// The geo settings fabric: the document accessors over the п.4
+/// reference defaults (`GeoSettings::default`). The runtime enable
+/// flags stay FALSE (паритет «set during geodata init» — the init
+/// surface does not exist yet — явный остаток, see the module
+/// Boundaries).
+#[must_use]
+pub fn geo_settings_from_document(doc: &ConfigDocument) -> GeoSettings {
+    let mut settings = GeoSettings::default();
+    if let Some(urls) = doc.geox_url() {
+        if let Some(url) = urls.get("geoip").and_then(serde_json::Value::as_str) {
+            settings.geo_ip_url = url.to_owned();
+        }
+        if let Some(url) = urls.get("mmdb").and_then(serde_json::Value::as_str) {
+            settings.mmdb_url = url.to_owned();
+        }
+        if let Some(url) = urls.get("asn").and_then(serde_json::Value::as_str) {
+            settings.asn_url = url.to_owned();
+        }
+        if let Some(url) = urls.get("geosite").and_then(serde_json::Value::as_str) {
+            settings.geo_site_url = url.to_owned();
+        }
+    }
+    if let Some(auto) = doc.geo_auto_update() {
+        settings.auto_update = auto;
+    }
+    if let Some(interval) = doc.geo_update_interval() {
+        settings.update_interval_hours = interval;
+    }
+    if let Some(mode) = doc.geodata_mode() {
+        settings.geodata_mode = mode;
+    }
+    settings
+}
+
+/// The HTTP wiring fabric: the document accessors over the п.4
+/// reference defaults (ETag on; empty UA disables the header —
+/// [`HttpWiring::defaults`] semantics). The cache bucket stays `None`
+/// (ETag gating off — хранилище службы — территория D-27/D-28/стадия 4).
+#[must_use]
+pub fn http_wiring_from_document(doc: &ConfigDocument) -> HttpWiring {
+    HttpWiring {
+        etag_support: doc.etag_support().unwrap_or(true),
+        user_agent: doc.global_ua().unwrap_or_default().to_owned(),
+        etag_cache: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the owner thread (12-6b spawn_owner_thread precedent)
+// ---------------------------------------------------------------------------
+
+/// The detached owner thread: owns the tokio current-thread runtime
+/// and the [`ProviderCycleOwner`]. The applied snapshots arrive over
+/// the channel; the thread drains until the sender drops (the worker
+/// exit): the п.4 loops close with the await, the geo scheduler
+/// aborts, the runtime ends.
+///
+/// `observer` — the stage-4 consumer seam (the published snapshot
+/// handles; `None` — no consumer until the device binding lands).
+#[must_use = "the sink owns the provider direction; dropping it ends the thread"]
+pub fn spawn_provider_owner_thread(
+    home_dir: String,
+    observer: Option<std::sync::mpsc::Sender<Arc<BoundRouting>>>,
+) -> (ProviderApplySink, std::thread::JoinHandle<()>) {
+    let (apply_tx, apply_rx) = tokio::sync::mpsc::unbounded_channel::<Arc<ConfigDocument>>();
+    let worker = std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                eprintln!("aeris-core: provider owner runtime failed to build: {error}");
+                return;
+            }
+        };
+        runtime.block_on(owner_loop(home_dir, apply_rx, observer));
+    });
+    (apply_tx, worker)
+}
+
+/// The owner thread body (the spawn seam splits for the test
+/// injection — the machine itself is the production one).
+async fn owner_loop(
+    home_dir: String,
+    mut apply_rx: tokio::sync::mpsc::UnboundedReceiver<Arc<ConfigDocument>>,
+    observer: Option<std::sync::mpsc::Sender<Arc<BoundRouting>>>,
+) {
+    // The п.4 onUpdate ping channel (bounded — coalescing): every
+    // generation wiring carries a clone of the sink.
+    let (ping_tx, mut ping_rx) = tokio::sync::mpsc::channel::<()>(PING_CAPACITY);
+    let ping_sink: ProviderUpdateSink = Arc::new(move || {
+        // try_send: a full queue means a ping is pending — its
+        // republish reads the CURRENT binding state and covers the
+        // dropped change (swap happens-before ping; consumption after
+        // the drop reads post-change state — eventually consistent).
+        let _ = ping_tx.try_send(());
+    });
+    let mut owner = ProviderCycleOwner::new(
+        production_wiring(&home_dir, HttpWiring::defaults(), Arc::clone(&ping_sink)),
+        None,
+    );
+    let mut geo_scheduler: Option<tokio::task::JoinHandle<()>> = None;
+    let mut tick_at: Option<tokio::time::Instant> = None;
+    let mut tick_interval: Option<Duration> = None;
+    loop {
+        // The tick future rebuilds per iteration (the deadline copies —
+        // no borrow conflict with the handler re-arm).
+        let deadline = tick_at;
+        let tick = async move {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            apply = apply_rx.recv() => {
+                let Some(doc) = apply else {
+                    // The worker exit closed the channel — the honest
+                    // end (the 12-6b drain discipline).
+                    break;
+                };
+                // The composition inputs ReCreate (12-9b): the wiring
+                // (http — документные фабрики; layout — сессионно-фикс)
+                // + the geo composition (планировщик на поколение).
+                let http = http_wiring_from_document(&doc);
+                owner.set_wiring(production_wiring(
+                    &home_dir,
+                    http.clone(),
+                    Arc::clone(&ping_sink),
+                ));
+                // The geo scheduler generation ReCreate: abort the
+                // previous task + await its exit (the 12-6b join
+                // discipline — a half-stopped fetcher never outlives
+                // its generation), then the new composition spawns.
+                if let Some(handle) = geo_scheduler.take() {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+                owner.set_geo_updater(None);
+                tick_at = None;
+                tick_interval = None;
+                let settings = geo_settings_from_document(&doc);
+                let interval_hours = settings.update_interval_hours;
+                let layout = PathLayout::new(home_dir.clone());
+                match spawn_geo_auto_update(settings, &layout, &http) {
+                    Ok(mut composition) => {
+                        owner.set_geo_updater(Some(composition.updater()));
+                        if let Some(handle) = composition.take_scheduler() {
+                            geo_scheduler = Some(handle);
+                            // The first consumption tick — один интервал
+                            // после поколения (п.4 планировщик владеет
+                            // немедленной фазой файлов; потребление
+                            // следует за ней).
+                            let interval = Duration::from_secs(
+                                (interval_hours.max(1) as u64).saturating_mul(3600),
+                            );
+                            tick_interval = Some(interval);
+                            tick_at = Some(tokio::time::Instant::now() + interval);
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("aeris-core: provider cycle: geo composition rejected: {error}");
+                    }
+                }
+                // ReCreate-цикл документа (пользовательские правила —
+                // None: явный остаток PROJECT 12-9b решение 2).
+                match owner.apply_document(doc, None).await {
+                    Ok(report) => {
+                        // Структурная диагностика: исход БЕЗ значений
+                        // (отчёты — счётчики; DIAGNOSTICS-дисциплина).
+                        eprintln!("aeris-core: provider cycle: applied {report:?}");
+                        notify_observer(&observer, &owner);
+                    }
+                    Err(error) => {
+                        eprintln!("aeris-core: provider cycle: apply failed: {error}");
+                    }
+                }
+            }
+            ping = ping_rx.recv() => {
+                if ping.is_none() {
+                    // Defensive shutdown: каждый пинг-сентдер живёт
+                    // ВНУТРИ владельца по конструкции (wiring + привязки
+                    // рантайма) — закрытие здесь ломает инвариант;
+                    // fail-safe в честный выход.
+                    break;
+                }
+                // Событийное потребление: репаблиш БЕЗ принудительного
+                // п.4 update (свежесть — лупы п.4; строгия паритета —
+                // эталон потребляет свопнутую стратегию на диале).
+                match owner.republish().await {
+                    Ok(_) => notify_observer(&observer, &owner),
+                    Err(error) => {
+                        eprintln!("aeris-core: provider cycle: republish failed: {error}");
+                    }
+                }
+            }
+            _ = tick => {
+                // Гео-шаг цикла: п.4-фаилы → бундл → rebuild →
+                // публикация (UpdateSkip толеруется — планировщик
+                // владеящий инлайн-обновление).
+                match owner.refresh_geo().await {
+                    Ok(report) => {
+                        if report.published() {
+                            notify_observer(&observer, &owner);
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("aeris-core: provider cycle: geo step failed: {error}");
+                    }
+                }
+                // Re-arm (фаза-сохраняющий такт — паритет
+                // п.4 periodic_loop).
+                if let Some(interval) = tick_interval {
+                    tick_at = Some(tokio::time::Instant::now() + interval);
+                }
+            }
+        }
+    }
+    // Закрытие (выход воркера): п.4-лупы закрываются с дожиданием
+    // (п.4 Close-паритет), планировщик гео — abort + дожидание выхода
+    // (задача живёт внутри рантайма владельца).
+    owner.close().await;
+    if let Some(handle) = geo_scheduler {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
+/// The production wiring composition (D-54 seams — production
+/// defaults; the п.4 onUpdate ping rides the sink).
+fn production_wiring(home_dir: &str, http: HttpWiring, ping: ProviderUpdateSink) -> RuntimeWiring {
+    let mut wiring = RuntimeWiring::new(PathLayout::new(home_dir), http);
+    wiring.on_update = Some(ping);
+    wiring
+}
+
+/// The observer notification (the stage-4 consumer seam — the published
+/// snapshot handle; a disconnected observer never fails the cycle —
+/// до привязки устройств наблюдателя нет честно).
+fn notify_observer(
+    observer: &Option<std::sync::mpsc::Sender<Arc<BoundRouting>>>,
+    owner: &ProviderCycleOwner,
+) {
+    if let Some(observer) = observer
+        && let Some(snapshot) = owner.snapshot()
+    {
+        let _ = observer.send(snapshot);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aeris_config::ConfigDocument;
+    use aeris_routing::Metadata;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn document(yaml: &str) -> ConfigDocument {
+        ConfigDocument::parse(yaml.to_owned()).expect("fixture document parses")
+    }
+
+    /// Unique temp root (house pattern: pid + counter); removed on drop
+    /// of the test.
+    fn temp_root(tag: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "aeris-core-provider-wiring-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn cleanup(root: &Path) {
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // -- (1) the home derivation (owner decision (a)) ------------------------
+
+    #[test]
+    fn home_dir_from_follows_the_reference_derivation() {
+        // XDG set → XDG/mihomo (паритет XDG_CONFIG_HOME fallback).
+        let expected = PathBuf::from("/xdg").join("mihomo");
+        assert_eq!(
+            home_dir_from(None, Some("/xdg".to_string())),
+            Some(expected)
+        );
+        // XDG absent → home/.config/mihomo (os.UserHomeDir parity).
+        let expected = PathBuf::from(r"C:\home").join(".config").join("mihomo");
+        assert_eq!(
+            home_dir_from(Some(r"C:\home".to_string()), None),
+            Some(expected)
+        );
+        // No home → честный None.
+        assert_eq!(home_dir_from(None, None), None);
+        // Empty values read as absent (Go: пустая переменная = unset):
+        // пустой XDG → fallback на home; пустой home → None.
+        assert_eq!(
+            home_dir_from(Some(r"C:\home".to_string()), Some(String::new())),
+            Some(PathBuf::from(r"C:\home").join(".config").join("mihomo"))
+        );
+        assert_eq!(home_dir_from(None, Some(String::new())), None);
+    }
+
+    // -- (2) the fabrics ------------------------------------------------------
+
+    #[test]
+    fn geo_settings_fabric_reads_the_document() {
+        let doc = document(
+            "geox-url:\n  geoip: https://example.invalid/geoip.dat\n\
+             geo-auto-update: true\n\
+             geo-update-interval: 12\n\
+             geodata-mode: true\n",
+        );
+        let settings = geo_settings_from_document(&doc);
+        assert_eq!(settings.geo_ip_url, "https://example.invalid/geoip.dat");
+        // Absent keys keep the п.4 reference defaults.
+        assert!(settings.mmdb_url.contains("geoip.metadb"));
+        assert!(settings.auto_update);
+        assert_eq!(settings.update_interval_hours, 12);
+        assert!(settings.geodata_mode);
+        // The runtime enable flags stay false (явный остаток —
+        // geodata-init surface).
+        assert!(!settings.geo_ip_enable);
+        assert!(!settings.asn_enable);
+        assert!(!settings.geo_site_enable);
+    }
+
+    #[test]
+    fn geo_settings_fabric_defaults_without_the_section() {
+        let doc = document("mode: rule\n");
+        let settings = geo_settings_from_document(&doc);
+        // GeoSettings не несёт PartialEq (данные — п.4 паритет); сверяем
+        // поля с п.4 дефолтами (URL-база, интервал, флаги).
+        let defaults = GeoSettings::default();
+        assert_eq!(settings.geo_ip_url, defaults.geo_ip_url);
+        assert_eq!(settings.mmdb_url, defaults.mmdb_url);
+        assert_eq!(settings.asn_url, defaults.asn_url);
+        assert_eq!(settings.geo_site_url, defaults.geo_site_url);
+        assert_eq!(settings.auto_update, defaults.auto_update);
+        assert_eq!(
+            settings.update_interval_hours,
+            defaults.update_interval_hours
+        );
+        assert_eq!(settings.geodata_mode, defaults.geodata_mode);
+        assert!(!settings.geo_ip_enable);
+        assert!(!settings.asn_enable);
+        assert!(!settings.geo_site_enable);
+    }
+
+    #[test]
+    fn http_wiring_fabric_reads_the_document() {
+        let doc = document("etag-support: false\nglobal-ua: test-agent\n");
+        let wiring = http_wiring_from_document(&doc);
+        assert!(!wiring.etag_support);
+        assert_eq!(wiring.user_agent, "test-agent");
+        assert!(wiring.etag_cache.is_none());
+        // Absent values keep the п.4 reference defaults.
+        let doc = document("mode: rule\n");
+        let wiring = http_wiring_from_document(&doc);
+        assert!(wiring.etag_support);
+        assert!(wiring.user_agent.is_empty());
+    }
+
+    // -- (3) the owner thread transport --------------------------------------
+
+    #[tokio::test]
+    async fn owner_thread_applies_the_document_and_notifies() {
+        let root = temp_root("apply");
+        let doc = Arc::new(document(
+            "rule-providers:\n  myset:\n    type: inline\n    behavior: classical\n    payload:\n      - DOMAIN-SUFFIX,set.example,FINAL\n\
+             rules:\n  - RULE-SET,myset,FINAL\n",
+        ));
+        let (observer_tx, observer_rx) = std::sync::mpsc::channel();
+        let (sink, worker) =
+            spawn_provider_owner_thread(root.to_string_lossy().to_string(), Some(observer_tx));
+        sink.send(Arc::clone(&doc)).expect("send");
+        let snapshot = observer_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the observer receives the snapshot");
+        let mut md = Metadata::new().with_domain("sub.set.example");
+        assert!(snapshot.chain().first_match(&mut md, None).is_some());
+        drop(sink);
+        worker.join().expect("join");
+        cleanup(&root);
+    }
+
+    #[tokio::test]
+    async fn owner_thread_republishes_on_the_initial_ping() {
+        // File-vehicle документ: initial-каскад грузит файл → своп +
+        // ПИНГ → владелец репаблишит после применения — наблюдатель
+        // видит ДВА снимка (применение + событийный репаблиш).
+        let root = temp_root("ping");
+        std::fs::write(root.join("rules.yaml"), b"example.com\n").unwrap();
+        let doc = Arc::new(document(
+            "rule-providers:\n  local:\n    type: file\n    behavior: domain\n    format: text\n    path: rules.yaml\n\
+             rules:\n  - RULE-SET,local,FINAL\n",
+        ));
+        let (observer_tx, observer_rx) = std::sync::mpsc::channel();
+        let (sink, worker) =
+            spawn_provider_owner_thread(root.to_string_lossy().to_string(), Some(observer_tx));
+        sink.send(Arc::clone(&doc)).expect("send");
+        let first = observer_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("apply snapshot");
+        let mut md = Metadata::new().with_domain("example.com");
+        assert!(first.chain().first_match(&mut md, None).is_some());
+        let second = observer_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("republish snapshot");
+        let mut md = Metadata::new().with_domain("example.com");
+        assert!(second.chain().first_match(&mut md, None).is_some());
+        drop(sink);
+        worker.join().expect("join");
+        cleanup(&root);
+    }
+
+    #[tokio::test]
+    async fn owner_thread_exits_on_channel_close_without_apply() {
+        let root = temp_root("close");
+        let (sink, worker) = spawn_provider_owner_thread(root.to_string_lossy().to_string(), None);
+        drop(sink);
+        worker.join().expect("join");
+        cleanup(&root);
+    }
+}
