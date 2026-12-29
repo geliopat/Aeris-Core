@@ -81,6 +81,28 @@
 //!   атрибуции) — доказательства эффекта техник, которого счётчики
 //!   fires/mod не несут (разбор 10g-16д: mod=0 НОРМАЛЕН для
 //!   drop-стратегий, честный сигнал — fragments_sent + DLOG).
+//! - `AERIS_ZAPRET_MATRIX_RAW` — 10g-6в RAW-режим (сырая мерка
+//!   владельца): токены стратегии уходят в движок КАК ЕСТЬ — без
+//!   рерайта (ни DNS-фид, ни дроп `--blob=`/`*-user.txt`, ни маппинг
+//!   имён блобов, ни подмена путей `lists\`/`lua\`); харнесс-окружение
+//!   (фикстуры lists/lua/writable) НЕ подключается. WHY: критерий
+//!   владельца — «стратегии работают КАК ЕСТЬ» (продуктовая форма),
+//!   автоарбитр (пробы) не отражает действительность; вердикт — лишь
+//!   ручная браузер-мерка (комбинация с HOLD_SECS). Относительные
+//!   пути токенов резолвит движок от RAW_CWD (пути движка
+//!   cwd-относительны: lua-скрипты/fs, блобы/Path::new, списки/
+//!   canonicalize).
+//! - `AERIS_ZAPRET_MATRIX_RAW_CWD` — каталог, который становится cwd
+//!   процесса в RAW-режиме (ОБЯЗАТЕЛЕН). В RAW к потоку добавляется
+//!   `--writable=<RAW_CWD>` — НЕ рерайт токенов: наш движок
+//!   изолирует Lua io в writable-каталоге (дивергенция 16 — у рефа
+//!   изоляции нет), без этого io.open в blobs.lua/техниках падает
+//!   100%; токены стратегии при этом не трогаются.
+//! - `AERIS_ZAPRET_MATRIX_RAW_TOKENS` — файл токенов (один токен на
+//!   строку; пустые строки пропускааются) ЗАМЕСТО токенов корпусной
+//!   стратегии — источник: GUI-рендер/сырой BAT; идент = ONLY-значение
+//!   (или имя файла). Без файла RAW берёт токены выбранной корпусной
+//!   стратегии как есть.
 //!
 //! ## Run (ELEVATED; ~10-25 мин на полный корпус)
 //!
@@ -148,6 +170,21 @@ fn load_corpus(path: &Path) -> Vec<CorpusStrategy> {
                 .collect(),
         })
         .collect()
+}
+
+/// 10g-6в (RAW-режим): файл токенов — ОДИН токен на строку; хвостовые
+/// пробелы/`\r` срезаются, пустые строки пропускаются. WHY: источник
+/// вне корпуса (GUI-рендер, сырой BAT) — токены идут в движок КАК ЕСТЬ,
+/// харнесс их не переписывает.
+fn load_raw_tokens(path: &Path) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("не читается ({}): {e}", path.display()))?;
+    Ok(text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -555,12 +592,77 @@ fn strategy_matrix_live() {
         return;
     }
     let Some(library) = library() else { return };
-    let Some(lists) = lists_dir() else { return };
     let only = std::env::var("AERIS_ZAPRET_MATRIX_ONLY").ok();
-    let writable = prepare_writable(&lists);
-    let lua = lua_dir();
+    // 10g-6в: RAW-режим — токены КАК ЕСТЬ + cwd окружения (см. header).
+    let raw = std::env::var("AERIS_ZAPRET_MATRIX_RAW").is_ok();
+    let raw_cwd = if raw {
+        let cwd = match std::env::var("AERIS_ZAPRET_MATRIX_RAW_CWD") {
+            Ok(v) => PathBuf::from(v),
+            Err(_) => {
+                eprintln!("skip: RAW-режим требует AERIS_ZAPRET_MATRIX_RAW_CWD");
+                return;
+            }
+        };
+        if !cwd.is_dir() {
+            eprintln!(
+                "skip: AERIS_ZAPRET_MATRIX_RAW_CWD не каталог: {}",
+                cwd.display()
+            );
+            return;
+        }
+        if let Err(err) = std::env::set_current_dir(&cwd) {
+            eprintln!("skip: set_current_dir({}) не удалась: {err}", cwd.display());
+            return;
+        }
+        eprintln!("raw: cwd процесса = {}", cwd.display());
+        Some(cwd)
+    } else {
+        None
+    };
+    // RAW: харнесс-окружение (lists/lua/writable-фикстуры) НЕ
+    // подключается — относительные пути токенов резолвит движок от
+    // RAW_CWD (а --writable=<RAW_CWD> добавляется в потоке ниже —
+    // изоляция io нашего движка, дивергенция 16).
+    let mut lists = PathBuf::new();
+    let mut writable = PathBuf::new();
+    let mut lua = PathBuf::new();
+    if !raw {
+        let Some(dirs) = lists_dir() else { return };
+        lists = dirs;
+        writable = prepare_writable(&lists);
+        lua = lua_dir();
+    }
 
     let corpus = load_corpus(&corpus_path());
+
+    // 10g-6в: RAW_TOKENS — синтетическая стратегия из файла токенов
+    // (GUI-рендер/сырой BAT): идент = ONLY (или имя файла).
+    let raw_entry: Option<CorpusStrategy> =
+        match std::env::var_os("AERIS_ZAPRET_MATRIX_RAW_TOKENS").filter(|_| raw) {
+            None => None,
+            Some(path) => {
+                let path = PathBuf::from(path);
+                match load_raw_tokens(&path) {
+                    Err(err) => {
+                        eprintln!("skip: RAW_TOKENS {err}");
+                        return;
+                    }
+                    Ok(tokens) if tokens.is_empty() => {
+                        eprintln!("skip: RAW_TOKENS пуст: {}", path.display());
+                        return;
+                    }
+                    Ok(tokens) => Some(CorpusStrategy {
+                        ident: only.clone().unwrap_or_else(|| {
+                            path.file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "raw".to_owned())
+                        }),
+                        file: path.display().to_string(),
+                        tokens,
+                    }),
+                }
+            }
+        };
 
     let dns = std::env::var("AERIS_ZAPRET_PROBE_DNS").unwrap_or_else(|_| "8.8.8.8:53".to_owned());
     let servers: Vec<SocketAddr> = dns
@@ -580,19 +682,24 @@ fn strategy_matrix_live() {
     // → EXP1-5 + EXPERIMENTAL_TS; FLOWSEAL_GENERAL_ALT → ALT10-14),
     // ломая по-стратегийную атрибуцию окна.
     let exact = std::env::var("AERIS_ZAPRET_MATRIX_EXACT").is_ok();
-    let selected: Vec<&CorpusStrategy> = corpus
-        .iter()
-        .filter(|s| {
-            only.as_ref().is_none_or(|needle| {
-                if exact {
-                    s.ident.eq_ignore_ascii_case(needle) || s.file.eq_ignore_ascii_case(needle)
-                } else {
-                    s.ident.to_lowercase().contains(&needle.to_lowercase())
-                        || s.file.to_lowercase().contains(&needle.to_lowercase())
-                }
+    // 10g-6в: RAW_TOKENS заменяет корпусную селекцию (один прогон —
+    // один файл токенов); иначе — обычный ONLY/EXACT-фильтр корпуса.
+    let selected: Vec<&CorpusStrategy> = match &raw_entry {
+        Some(entry) => vec![entry],
+        None => corpus
+            .iter()
+            .filter(|s| {
+                only.as_ref().is_none_or(|needle| {
+                    if exact {
+                        s.ident.eq_ignore_ascii_case(needle) || s.file.eq_ignore_ascii_case(needle)
+                    } else {
+                        s.ident.to_lowercase().contains(&needle.to_lowercase())
+                            || s.file.to_lowercase().contains(&needle.to_lowercase())
+                    }
+                })
             })
-        })
-        .collect();
+            .collect(),
+    };
     eprintln!(
         "matrix: {} of {} strategies selected (only={only:?})",
         selected.len(),
@@ -610,7 +717,19 @@ fn strategy_matrix_live() {
         );
         // 10g-16д: env-гейт пер-пакетной DLOG-ленты (см. header).
         let debug = std::env::var("AERIS_ZAPRET_MATRIX_DEBUG").ok();
-        let args = rewrite_tokens(&entry.tokens, &lists, &lua, &writable, debug.as_deref());
+        // 10g-6в: RAW — токены КАК ЕСТЬ (ни рерайта, ни адаптаций);
+        // единственное добавление — --writable=<RAW_CWD>: изоляция io
+        // нашего движка (дивергенция 16 — у рефа её нет), без него
+        // io.open в blobs.lua/техниках падает 100%. Токены стратегии
+        // при этом не трогаются.
+        let mut args = if raw {
+            entry.tokens.clone()
+        } else {
+            rewrite_tokens(&entry.tokens, &lists, &lua, &writable, debug.as_deref())
+        };
+        if let Some(cwd) = raw_cwd.as_ref() {
+            args.insert(0, format!("--writable={}", cwd.display()));
+        }
         let settings = ZapretSettings {
             strategies: vec![ZapretStrategy {
                 id: entry.ident.clone(),
@@ -833,6 +952,32 @@ fn strategy_matrix_rewrite_dry_grammar() {
     // пустое/пробельное значение — токен НЕ добавляется (skip-дисциплина).
     let args = rewrite_tokens(&probe.tokens, lists, lua, writable, Some("  "));
     assert!(!args.iter().any(|t| t.starts_with("--debug")));
+}
+
+/// 10g-6в: RAW-загрузчик токенов (детерминированный — без env/сети/
+/// элевации): хвостовые пробелы/`\r` срезаются, пустые строки
+/// пропускаются, отсутствующий файл — понятная ошибка (skip-дисциплина
+/// живого гейта печатает её и выходит).
+#[test]
+fn raw_tokens_loader_trims_and_skips_blank() {
+    let dir = std::env::temp_dir().join("aeris-raw-tokens-loader-test");
+    std::fs::create_dir_all(&dir).expect("create tmp dir");
+    let path = dir.join("tokens.txt");
+    std::fs::write(
+        &path,
+        "--wf-tcp-out=443 \r\n\r\n--lua-desync=fake:blob=stun:repeats=6\r\n",
+    )
+    .expect("write tokens");
+    let tokens = load_raw_tokens(&path).expect("load tokens");
+    assert_eq!(
+        tokens,
+        vec!["--wf-tcp-out=443", "--lua-desync=fake:blob=stun:repeats=6"],
+        "хвостовые пробелы/\\r срезаются, пустые строки пропускаются"
+    );
+    let err = load_raw_tokens(&dir.join("missing.txt")).unwrap_err();
+    assert!(err.contains("не читается"), "ошибка пути: {err}");
+    std::fs::remove_file(&path).ok();
+    std::fs::remove_dir(&dir).ok();
 }
 
 /// 10g-16к: системный гейт против рассинхрона имён блобов (класс EXP1).
