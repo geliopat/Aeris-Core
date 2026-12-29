@@ -1,0 +1,479 @@
+#![cfg(windows)]
+//! Live ELEVATED gate for the `AerisSvc` service (stage 12, slice
+//! 12-3c-iii; SYS-01). Runs ONLY with `AERIS_SVC_LIVE=1`
+//! (TESTING.md §1.1 — без env тест самоскипается с маркером `skip:`).
+//!
+//! Manual elevated procedure (the installation documented in
+//! `aeris-svc --help`): create → start → RUNNING → endpoint-A
+//! verification (the elevated harness client is granted Admin — the
+//! handshake invariant; lifecycle calls forward to the real skeleton
+//! core through endpoint B; the config surface stays local) → stop →
+//! STOPPED → Event Log read-back (1000/1002/1001 under the `AerisSvc`
+//! source) → delete → gone. CleanupGuard (28.12 инцидентная
+//! дисциплина) removes the service even on panic; сетевых изменений
+//! нет.
+//!
+//! Refusal discipline: a foreign `AerisSvc` installation is NEVER
+//! touched (honest skip); a missing prerequisite (`aeris-core.exe`
+//! beside the service binary) is an honest skip with the build
+//! instruction; a non-elevated harness is an honest skip.
+//!
+//! Implementation note (журнал 12-3c-iii): the lifecycle runs through
+//! the typed SCM API (advapi32), NOT shelled-out `sc.exe` — the nested
+//! quoting of `binPath= "<exe>" service` through CreateProcess argument
+//! escaping is fragile; the API calls are deterministic and typed. The
+//! documented human procedure stays `sc.exe` (`aeris-svc --help`).
+//!
+//! Run manually from an ELEVATED shell:
+//! `$env:AERIS_SVC_LIVE = "1"; cargo build -p aeris-service -p aeris-core;`
+//! `cargo test -p aeris-service --test service_live_gates -- --nocapture`
+
+use aeris_ipc::client::{ClientOptions, IpcClient};
+use aeris_ipc::contract::{Capability, ClientKind, methods};
+use serde_json::json;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, FALSE, GetLastError,
+};
+use windows_sys::Win32::Security::TOKEN_QUERY;
+use windows_sys::Win32::System::Services::{
+    CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
+    OpenServiceW, QueryServiceStatus, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
+    SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
+    SERVICE_WIN32_OWN_PROCESS, StartServiceW,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+const SERVICE_NAME: &str = "AerisSvc";
+const SERVICE_DISPLAY: &str = "Aeris Core";
+const LIVE_ENV: &str = "AERIS_SVC_LIVE";
+/// The contract's endpoint-A pipe name (ServerOptions::default).
+const API_PIPE: &str = r"\\.\pipe\aeris.api.v1";
+
+/// Win32 `DELETE` access right (0x00010000). The windows-sys home of
+/// this constant (`Win32_Storage_FileSystem`) is NOT enabled for
+/// `aeris-service`; the value is pinned here with its documented value
+/// (the `eventlog.rs` EVENTLOG_* precedent).
+const DELETE_ACCESS: u32 = 0x0001_0000;
+
+/// The harness service-handle access mask: status polling, start, stop,
+/// delete (CleanupGuard).
+const SERVICE_ACCESS: u32 = SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | DELETE_ACCESS;
+
+fn live_enabled() -> bool {
+    std::env::var(LIVE_ENV).is_ok_and(|v| v == "1")
+}
+
+/// ELEVATED probe: Administrators group + high integrity — the SAME
+/// invariant the handshake Admin grant uses (`verify_admin_token`; the
+/// pipe-side path `verify_admin_client` impersonates a pipe client, the
+/// harness checks its OWN process token).
+fn elevated() -> bool {
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the
+    // call; `OpenProcessToken` allocates a query handle closed below on
+    // every path; `verify_admin_token` reads the token fail-closed.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == FALSE {
+            return false;
+        }
+        let result = aeris_ipc::winpipe::verify_admin_token(token);
+        CloseHandle(token);
+        result
+    }
+}
+
+/// `(dwCurrentState, dwWin32ExitCode)`; state 0 marks a query failure
+/// (the callers treat it as "unknown/gone").
+///
+/// # Safety
+/// `handle` must be a live service handle owned by the caller.
+unsafe fn state_of(handle: SC_HANDLE) -> (u32, u32) {
+    // SAFETY: `handle` is a live service handle owned by the caller;
+    // `status` is stack storage outliving the call.
+    unsafe {
+        let mut status = std::mem::zeroed::<SERVICE_STATUS>();
+        if QueryServiceStatus(handle, &mut status) == FALSE {
+            return (0, GetLastError());
+        }
+        (status.dwCurrentState, status.dwWin32ExitCode)
+    }
+}
+
+fn wait_for_state(handle: SC_HANDLE, want: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: `handle` stays live for the whole wait (the caller
+        // closes it after).
+        let (state, _) = unsafe { state_of(handle) };
+        if state == want {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// True when `AerisSvc` already exists. ANY error other than 1060 is
+/// treated as "exists" — refuse rather than risk clobbering a foreign
+/// installation.
+///
+/// # Safety
+/// `manager` must be a live SCM handle owned by the caller.
+unsafe fn service_exists(manager: SC_HANDLE, name_w: &[u16]) -> bool {
+    // SAFETY: `manager` is a live SCM handle owned by the caller; the
+    // wide buffer outlives the call; a returned handle is closed here.
+    unsafe {
+        let handle = OpenServiceW(manager, name_w.as_ptr(), SERVICE_QUERY_STATUS);
+        if handle.is_null() {
+            GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST
+        } else {
+            CloseServiceHandle(handle);
+            true
+        }
+    }
+}
+
+/// The 28.12 инцидентная дисциплина: the service must not survive the
+/// gate even on panic/early exit. Best-effort removal on drop; the
+/// explicit delete path stands the guard down (idempotent).
+#[derive(Default)]
+struct CleanupGuard {
+    armed: bool,
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        eprintln!("CleanupGuard: removing {SERVICE_NAME} (early-exit path)");
+        // SAFETY: the guard owns the removal; every handle is closed on
+        // every path; diagnostics never panic inside Drop.
+        unsafe {
+            let name_w = aeris_ipc::winpipe::to_wide(SERVICE_NAME);
+            let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+            if manager.is_null() {
+                eprintln!(
+                    "CleanupGuard: OpenSCManagerW failed (Win32 {})",
+                    GetLastError()
+                );
+                return;
+            }
+            let handle = OpenServiceW(
+                manager,
+                name_w.as_ptr(),
+                SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE_ACCESS,
+            );
+            if handle.is_null() {
+                let err = GetLastError();
+                if err != ERROR_SERVICE_DOES_NOT_EXIST {
+                    eprintln!("CleanupGuard: OpenServiceW failed (Win32 {err})");
+                }
+                CloseServiceHandle(manager);
+                return;
+            }
+            // Stop when running, then delete (bounded wait — the guard
+            // must not hang the harness).
+            let (state, _) = state_of(handle);
+            if state != SERVICE_STOPPED {
+                let mut status = std::mem::zeroed::<SERVICE_STATUS>();
+                if ControlService(handle, SERVICE_CONTROL_STOP, &mut status) == FALSE {
+                    eprintln!(
+                        "CleanupGuard: ControlService(STOP) failed (Win32 {})",
+                        GetLastError()
+                    );
+                }
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    let (s, _) = state_of(handle);
+                    if s == SERVICE_STOPPED || s == 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+            if DeleteService(handle) == FALSE {
+                eprintln!(
+                    "CleanupGuard: DeleteService failed (Win32 {})",
+                    GetLastError()
+                );
+            }
+            CloseServiceHandle(handle);
+            CloseServiceHandle(manager);
+        }
+    }
+}
+
+/// The live endpoint-A surface: the elevated harness client is granted
+/// Admin (contract §8 — elevated client + verified Administrators
+/// token), lifecycle calls forward to the REAL skeleton core through
+/// endpoint B, and the config surface stays LOCAL (the 12-3b split).
+fn verify_endpoint_a() {
+    let mut client = None;
+    for _ in 0..100 {
+        match IpcClient::connect(
+            API_PIPE,
+            &ClientOptions {
+                kind: ClientKind::Gui,
+                version: "0.1.0-test".to_owned(),
+                name: Some("live-gate".to_owned()),
+                capabilities: vec![Capability::Read, Capability::Operator, Capability::Admin],
+                ..ClientOptions::default()
+            },
+        ) {
+            Ok(connected) => {
+                client = Some(connected);
+                break;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let mut client =
+        client.expect("endpoint A must accept the harness client within 5 s of RUNNING");
+    // Admin grant invariant (contract §8).
+    assert!(
+        client.granted_capabilities().contains(&Capability::Admin),
+        "the elevated harness must be granted Admin: {:?}",
+        client.granted_capabilities()
+    );
+    // Lifecycle forwarded through B — the real skeleton core answers
+    // honestly (`time_utc` is a real timestamp; no exact value pinned).
+    let ping = client
+        .invoke(methods::CORE_PING, json!({}))
+        .expect("core.ping forwards through B");
+    assert!(ping.get("time_utc").is_some(), "core.ping payload: {ping}");
+    let status = client
+        .invoke(methods::STATUS_GET, json!({}))
+        .expect("status.get forwards");
+    assert_eq!(
+        status["service"]["hosted"],
+        json!(true),
+        "status.get: {status}"
+    );
+    // Config stays LOCAL (the service hosts the ProfileStore).
+    let tested = client
+        .invoke(
+            methods::CONFIG_TEST,
+            json!({ "yaml": "mode: rule\nmixed-port: 7890\n" }),
+        )
+        .expect("config.test serves locally");
+    assert_eq!(tested["ok"], json!(true), "config.test: {tested}");
+}
+
+/// Event Log read-back (the slice's observability claim, live): the
+/// clean lifecycle must have written 1000 (started), 1002 (core
+/// launched) and 1001 (stopped) under the `AerisSvc` source. The query
+/// runs through `Get-WinEvent -FilterXPath` (PowerShell): wevtutil's
+/// XPath queries are rejected with ERROR_INVALID_PARAMETER on the
+/// reference machine while Get-WinEvent accepts the SAME expression
+/// (verified empirically 29.12); read-only query, no log mutations.
+fn verify_event_log() {
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-WinEvent -LogName Application -FilterXPath \"*[System[Provider[@Name='AerisSvc']]]\" -MaxEvents 50 -ErrorAction Stop | ForEach-Object { $_.Id }",
+        ])
+        .output()
+        .expect("powershell.exe runs");
+    assert!(
+        out.status.success(),
+        "Get-WinEvent query failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let ids: Vec<u32> = text
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect();
+    for id in [1000u32, 1002, 1001] {
+        assert!(
+            ids.contains(&id),
+            "Event Log missing id {id} (AerisSvc source): stdout={text}"
+        );
+    }
+}
+
+#[test]
+fn service_live_elevated_cycle() {
+    if !live_enabled() {
+        eprintln!("skip: no AERIS_SVC_LIVE=1");
+        return;
+    }
+    if !elevated() {
+        eprintln!(
+            "skip: AERIS_SVC_LIVE set but the harness is NOT ELEVATED (Administrators + \
+             high integrity) — re-run from an elevated shell"
+        );
+        return;
+    }
+    let svc_exe = PathBuf::from(env!("CARGO_BIN_EXE_aeris-svc"));
+    assert!(
+        svc_exe.exists(),
+        "the service binary must exist (cargo test builds it)"
+    );
+    let core_exe = svc_exe
+        .parent()
+        .expect("the binary has a parent dir")
+        .join("aeris-core.exe");
+    if !core_exe.exists() {
+        eprintln!(
+            "skip: {} missing — prerequisite: cargo build -p aeris-core",
+            core_exe.display()
+        );
+        return;
+    }
+
+    let name_w = aeris_ipc::winpipe::to_wide(SERVICE_NAME);
+    let display_w = aeris_ipc::winpipe::to_wide(SERVICE_DISPLAY);
+    // The SCM binPath convention: the image path (quoted) + the service
+    // mode argument documented in `aeris-svc --help`.
+    let path_w = aeris_ipc::winpipe::to_wide(&format!("\"{}\" service", svc_exe.display()));
+
+    let mut guard = CleanupGuard::default();
+    // SAFETY: every wide buffer outlives its call; handles are closed on
+    // every path (the guard covers the panic path).
+    unsafe {
+        // SC_MANAGER_CREATE_SERVICE — the create right (CONNECT alone
+        // yields ERROR_ACCESS_DENIED on CreateServiceW).
+        let manager = OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE,
+        );
+        assert!(
+            !manager.is_null(),
+            "OpenSCManagerW failed (Win32 {})",
+            GetLastError()
+        );
+
+        // Refuse a foreign installation — never clobber.
+        if service_exists(manager, &name_w) {
+            CloseServiceHandle(manager);
+            eprintln!(
+                "skip: {SERVICE_NAME} already exists — the gate never touches a foreign \
+                 installation"
+            );
+            return;
+        }
+
+        let handle = CreateServiceW(
+            manager,
+            name_w.as_ptr(),
+            display_w.as_ptr(),
+            SERVICE_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_DEMAND_START,
+            SERVICE_ERROR_NORMAL,
+            path_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            // lpServiceStartName = null → LocalSystem (the service model,
+            // SYS-01); no password needed.
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        if handle.is_null() {
+            let err = GetLastError();
+            CloseServiceHandle(manager);
+            panic!(
+                "CreateServiceW failed (Win32 {err}) — the elevated harness must create \
+                 the service"
+            );
+        }
+        guard.armed = true;
+
+        // Start + wait RUNNING: the bootstrap hosts endpoints A and B,
+        // then the first StartCore flips SCM to RUNNING (ScmHooks).
+        if StartServiceW(handle, 0, std::ptr::null()) == FALSE {
+            let err = GetLastError();
+            // Failure path: delete before the guard arms further — the
+            // service must not survive a failed start either.
+            DeleteService(handle);
+            CloseServiceHandle(handle);
+            CloseServiceHandle(manager);
+            panic!("StartServiceW failed (Win32 {err})");
+        }
+        assert!(
+            wait_for_state(handle, SERVICE_RUNNING, Duration::from_secs(30)),
+            "the service must reach RUNNING within 30 s of start"
+        );
+
+        // The live endpoint-A surface.
+        verify_endpoint_a();
+
+        // Stop + wait STOPPED (clean SCM lifecycle).
+        let mut status = std::mem::zeroed::<SERVICE_STATUS>();
+        assert_ne!(
+            ControlService(handle, SERVICE_CONTROL_STOP, &mut status),
+            FALSE,
+            "ControlService(STOP) failed (Win32 {})",
+            GetLastError()
+        );
+        let stopped = {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let last = state_of(handle);
+                if last.0 == SERVICE_STOPPED || Instant::now() >= deadline {
+                    break last;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        };
+        assert_eq!(
+            stopped.0, SERVICE_STOPPED,
+            "the service must reach STOPPED within 30 s (state/exit {:?})",
+            stopped
+        );
+        // A clean stop carries no Win32 failure (the 1083 class and
+        // 31 safe mode are startup failures, not stop outcomes).
+        assert_eq!(stopped.1, 0, "clean stop exit code: {:?}", stopped);
+
+        // Event Log read-back (1001 is reported BEFORE the STOPPED
+        // transition — no race at this point).
+        verify_event_log();
+
+        // Delete + stand the guard down; the deletion completes when the
+        // last handle closes.
+        assert_ne!(
+            DeleteService(handle),
+            FALSE,
+            "DeleteService failed (Win32 {})",
+            GetLastError()
+        );
+        CloseServiceHandle(handle);
+        guard.armed = false;
+        CloseServiceHandle(manager);
+    }
+
+    // Gone verification (fresh probe — bounded retry: the deletion
+    // completes as handles close).
+    // SAFETY: fresh manager handle, closed below on every path.
+    let gone = unsafe {
+        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        assert!(
+            !manager.is_null(),
+            "OpenSCManagerW failed for the gone check"
+        );
+        let mut gone = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !service_exists(manager, &name_w) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        CloseServiceHandle(manager);
+        gone
+    };
+    assert!(gone, "{SERVICE_NAME} must be gone after delete");
+}

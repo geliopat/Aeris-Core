@@ -4728,3 +4728,48 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Далее:** 12-3c-iii (живой ELEVATED-гейт: sc.exe-цикл,
   CleanupGuard, живая проверка Event Log).
 
+## 29.12.2026 — 12-3c-iii: живой ELEVATED-гейт `AerisSvc` + фикс применения DACL (барьер покоя)
+
+- **Что сделано:** (1) живой ELEVATED-гейт `crates/aeris-service/tests/
+  service_live_gates.rs` (env `AERIS_SVC_LIVE`, TESTING.md §1.1):
+  полный цикл через типизированный SCM API (advapi32, НЕ `sc.exe` —
+  вложенное цитирование `binPath=` хрупко): create (demand start) →
+  RUNNING ≤30 с → endpoint A (Admin-грант elevated-харнесса, новый
+  `winpipe::verify_admin_token` — инвариантность к своему токену
+  процесса; `verify_admin_client` — имперсонация pipe-клиента) →
+  `core.ping`/`status.get` через B, `config.test` локально → STOPPED
+  (exit 0) → Event Log 1000/1002/1001 (источник `AerisSvc`,
+  read-back `Get-WinEvent -FilterXPath` — XPath-запросы `wevtutil` на
+  этой машине отклоняются с кодом 87) → delete → gone (1060);
+  CleanupGuard отработал на пути паники предыдущего провала.
+  (2) ПРОДУКТОВЫЙ ФИКС `rederive_dacl` (дефект дизайна 12-3c-ii,
+  вскрытый гейтом и экспериментами B/C/D/E/G): у именованного канала
+  ОДИН SD на имя — root-объект, рождённый SDDL первого инстанса;
+  создание инстанса при живом старом корне молча наследует СТАРЫЙ
+  DACL, создание под ограничивающим корнем → ACCESS_DENIED.
+  `DaclState` расширен барьером покоя: `generation` (счётчик смены
+  SDDL), `root_gen` (поколение живого корня), `live_instances`
+  (открытые хендлы инстансов) + `Condvar`; accept-поток создаёт
+  инстанс только если корень принадлежит текущему поколению (или
+  хендлов нет), иначе паркуется; резерв берётся атомарно с чтением
+  SDDL; регистрация + проверка поколения — один критический раздел
+  (закрытие гонки «редерива между резервом и регистрацией»);
+  `drop(pipe)` СТРОГО перед освобождением резерва (счётчик ведёт открытые хендлы);
+  `rederive_dacl` асинхронна (не блокирует
+  вызывающий поток — доставка `session.reset` не деградирует).
+- **Тесты:** `dacl_rederive` 3/3 — 5 прогонов подряд (~2.3 с),
+  ранее детерминированный провал устранён; aeris-ipc полный набор —
+  0 failed; живой гейт `AERIS_SVC_LIVE=1` — PASS после фикса (2.21 с,
+  реальный прогон, не самоскип).
+- **Доки:** IPC-CONTRACT §4 (механизм root SD + барьер покоя + окно
+  применения нового DACL, клиентский reconnect §6 покрывает) +
+  EN-резюме; TESTING.md §1.1 (`AERIS_SVC_LIVE`); журнал
+  `handoff-A43/plan_stage12.md` (корневая причина + фикс).
+- **Гейты:** fmt=0; clippy --all-targets -D warnings=0; cargo test
+  --locked — 0 failed; check_docs=0; `cargo deny check` —
+  advisories/bans/licenses/sources ok.
+- **CI `947430c` (12-3c-ii):** dep-policy 52550193526 — SUCCESS;
+  Core CI 52550193665 — SUCCESS (подтверждено 29.12).
+- **Далее:** закрытие среза 12-3 (коммит + пуш + итог CI); затем
+  12-4 (Fwpm-шов WFP-сирот).
+

@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -111,8 +111,13 @@ struct ServerShared {
     /// Endpoint-A DACL state (slice 12-3c-ii): the live SDDL plus the IDLE
     /// listening instances by accept-thread slot, so
     /// [`IpcServer::rederive_dacl`] can force instance recreation on a
-    /// console-session change (contract §2).
+    /// console-session change (contract §2). The quiescence-gate fields
+    /// (slice 12-3c-iii) make the recreation actually APPLY the new SDDL —
+    /// see [`DaclState`].
     dacl: Mutex<DaclState>,
+    /// Wakes accept threads parked on the recreation quiescence gate
+    /// (slice 12-3c-iii — see [`DaclState`]).
+    dacl_cv: Condvar,
 }
 
 /// Endpoint-A DACL state (slice 12-3c-ii). A slot holds `Some` ONLY while
@@ -120,9 +125,34 @@ struct ServerShared {
 /// instances serve sessions and are closed through their session queues
 /// (`close_sessions_with_event`), so they are deliberately NOT registered
 /// here — forcing their close would drop the `session.reset` delivery race.
+///
+/// Quiescence gate (slice 12-3c-iii, empirical finding): a Windows named
+/// pipe carries ONE security descriptor per pipe NAME — established when
+/// the first instance creates the root object and kept until the LAST
+/// instance handle closes. Recreating instances while any handle is alive
+/// silently keeps the OLD DACL (verified: a locked-SDDL instance created
+/// over a live test-SDDL root does NOT deny the denied identity), and
+/// creating under a restrictive root fails with ACCESS_DENIED. The root
+/// is destroyed only when the last handle closes — the next creation then
+/// rebuilds it with the SDDL passed.
+///
+/// `generation` counts SDDL changes; `root_gen` is the generation the live
+/// root was born under; `live_instances` counts open instance handles
+/// (every registration +1, paired with exactly one decrement when the
+/// accept thread drops its instance reference). An accept thread may
+/// create an instance ONLY while the live root (if any) belongs to the
+/// CURRENT generation — otherwise it parks on [`ServerShared::dacl_cv`]
+/// until `live_instances == 0`, so the recreation applies the new SDDL.
 struct DaclState {
     sddl: String,
     pipes: Vec<Option<Arc<ServerPipe>>>,
+    /// SDDL change counter (bumped by [`IpcServer::rederive_dacl`]).
+    generation: u64,
+    /// Generation the live root object was born under (meaningless while
+    /// `live_instances == 0` — the root is destroyed then).
+    root_gen: u64,
+    /// Open instance handles (idle slots + busy sessions).
+    live_instances: usize,
 }
 
 /// One session's broadcast handles (D-61): the event queue, its live
@@ -187,7 +217,11 @@ impl IpcServer {
             dacl: Mutex::new(DaclState {
                 sddl,
                 pipes: (0..options.instance_count.max(1)).map(|_| None).collect(),
+                generation: 0,
+                root_gen: 0,
+                live_instances: 0,
             }),
+            dacl_cv: Condvar::new(),
         });
 
         let mut handles = Vec::with_capacity(options.instance_count);
@@ -259,28 +293,48 @@ impl IpcServer {
     /// change; slice 12-3c-ii). No-op when the SDDL is unchanged.
     ///
     /// On change (in order):
-    /// 1. every IDLE listening instance is asked to close — its accept
-    ///    wait polls `is_closed` (bounded wake-up) and the accept thread
-    ///    recreates it with the new SDDL;
+    /// 1. the SDDL generation is bumped and every IDLE listening instance
+    ///    is asked to close — its accept wait polls `is_closed` (bounded
+    ///    wake-up) and the accept thread then parks on the quiescence
+    ///    gate (see [`DaclState`]) until the OLD root object is destroyed;
     /// 2. every client session is closed with the session-level
     ///    `session.reset` event (§2: «открытые сессии клиентов
     ///    закрываются с событием `session.reset`» — clients reconnect
-    ///    against the re-derived DACL).
+    ///    against the re-derived DACL);
+    /// 3. parked accept threads are woken to observe the new generation.
+    ///
+    /// TIMING: a named pipe keeps ONE security descriptor per pipe name —
+    /// the root born under the first instance's SDDL — until the LAST
+    /// instance handle closes (empirical finding, slice 12-3c-iii). The
+    /// new DACL therefore becomes effective only after every old handle
+    /// has closed: idle instances close promptly, busy sessions end
+    /// through the queue close above (bounded by STUCK_WRITE /
+    /// CLIENT_DISCONNECT_WAIT). Clients reconnecting during that window
+    /// may briefly reach the old endpoint or fail — the client-side
+    /// reconnect loop (contract §6 — exponential backoff) covers the gap.
     ///
     /// BUSY instances need no forcing: their sessions end through the
     /// queue close above, and the accept thread recreates the instance
-    /// when the session finishes (their slots are unregistered while
-    /// busy — see [`DaclState`]).
+    /// once the quiescence gate opens (their slots are unregistered
+    /// while busy — see [`DaclState`]).
     pub fn rederive_dacl(&self, new_sddl: &str) {
-        {
+        let changed = {
             let mut dacl = self.shared.dacl.lock().expect("dacl");
             if dacl.sddl == new_sddl {
-                return;
+                false
+            } else {
+                dacl.generation += 1;
+                dacl.sddl = new_sddl.to_owned();
+                true
             }
-            dacl.sddl = new_sddl.to_owned();
+        };
+        if !changed {
+            return;
         }
-        // Force the idle instances to recreate (they are the only ones
+        // Force the idle instances to close (they are the only ones
         // blocked in the accept wait; busy slots are not registered).
+        // Their accept threads release their reservations and park on
+        // the gate until every old handle has closed.
         let idle: Vec<Arc<ServerPipe>> = {
             let dacl = self.shared.dacl.lock().expect("dacl");
             dacl.pipes.iter().filter_map(|cell| cell.clone()).collect()
@@ -292,6 +346,9 @@ impl IpcServer {
             streams::SESSION_RESET,
             &json!({ "reason": "console session changed" }),
         );
+        // Wake parked accept threads so they observe the new generation
+        // (they park again until the old handles drain).
+        self.shared.dacl_cv.notify_all();
     }
 }
 
@@ -299,6 +356,21 @@ impl Drop for IpcServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
     }
+}
+
+/// Releases one instance reservation taken by an accept thread (see
+/// [`accept_loop`]) once the instance handle is GONE, and wakes threads
+/// parked on the quiescence gate. The caller MUST have dropped every
+/// `Arc<ServerPipe>` reference first — the counter tracks open handles,
+/// and releasing early would let another thread create against a root
+/// this handle still keeps alive.
+fn release_instance_reservation(shared: &Arc<ServerShared>) {
+    let mut dacl = shared.dacl.lock().expect("dacl");
+    dacl.live_instances = dacl.live_instances.saturating_sub(1);
+    drop(dacl);
+    // A parked thread wakes when the last old handle closes; notifying
+    // unconditionally is cheaper than reasoning about who might wait.
+    shared.dacl_cv.notify_all();
 }
 
 fn accept_loop(
@@ -309,29 +381,85 @@ fn accept_loop(
     shutdown: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
-        // The DACL is re-read EVERY iteration (slice 12-3c-ii): a
-        // re-derivation forces the idle instances to recreate, so the
-        // fresh SDDL always applies to the next instance creation.
-        let sddl = {
-            let dacl = shared.dacl.lock().expect("dacl");
-            dacl.sddl.clone()
+        // Quiescence gate (slice 12-3c-iii): a named pipe carries ONE
+        // security descriptor per pipe NAME — the root object born under
+        // the SDDL of its first creation, kept until the LAST instance
+        // handle closes. An instance created while an old-root handle is
+        // alive silently keeps the OLD DACL, and creation under a
+        // restrictive root fails with ACCESS_DENIED. An instance may
+        // therefore only be created when the live root (if any) belongs
+        // to the CURRENT SDDL generation; otherwise this thread parks on
+        // `dacl_cv` until every old handle has closed (`live_instances`
+        // reaching 0 destroys the root, so the next creation rebuilds it
+        // with the fresh SDDL). The reservation (SDDL read + generation
+        // stamp) is taken atomically under one lock hold, so it always
+        // matches the SDDL the instance is created with.
+        let reserved = {
+            let mut dacl = shared.dacl.lock().expect("dacl");
+            loop {
+                if dacl.live_instances == 0 || dacl.root_gen == dacl.generation {
+                    dacl.live_instances += 1;
+                    dacl.root_gen = dacl.generation;
+                    break Some((dacl.sddl.clone(), dacl.generation));
+                }
+                if shutdown.load(Ordering::Relaxed) {
+                    break None;
+                }
+                // Bounded wait: the shutdown flag lives outside this
+                // mutex, so a parked thread must re-check it periodically.
+                // `wait_timeout` consumes the guard and hands back a fresh
+                // one of the same lifetime.
+                dacl = shared
+                    .dacl_cv
+                    .wait_timeout(dacl, RETRY_DELAY)
+                    .expect("dacl")
+                    .0;
+            }
+        };
+        // Shutdown observed while parked: stop taking new connections.
+        let Some((sddl, reserved_gen)) = reserved else {
+            break;
         };
         let pipe = match create_server_pipe(&name, &sddl, max_instances) {
             Ok(pipe) => Arc::new(pipe),
             Err(_) => {
+                // Creation failed: no handle exists, release the
+                // reservation and retry.
+                release_instance_reservation(&shared);
                 std::thread::sleep(RETRY_DELAY);
                 continue;
             }
         };
         // Register the IDLE instance so `rederive_dacl` can force a
         // recreation (the accept wait polls `is_closed` every
-        // ACCEPT_POLL_MS). Unregistered while busy: busy instances are
-        // closed through their session queues instead.
-        {
+        // ACCEPT_POLL_MS), and check the reservation's generation IN THE
+        // SAME LOCK HOLD. A re-derivation that landed between the
+        // reservation and the creation bumps the generation AND snapshots
+        // the registered slots under the same mutex, so exactly one of
+        // the two holds:
+        // - the snapshot saw this instance → it was force-closed below;
+        // - the snapshot missed it → the generation check catches it.
+        // Without the check an instance born under the previous SDDL
+        // would serve connections against the OLD DACL until its session
+        // happened to end.
+        let stale = {
             let mut dacl = shared.dacl.lock().expect("dacl");
             if let Some(cell) = dacl.pipes.get_mut(slot) {
                 *cell = Some(Arc::clone(&pipe));
             }
+            let stale = dacl.generation != reserved_gen;
+            if stale && let Some(cell) = dacl.pipes.get_mut(slot) {
+                *cell = None;
+            }
+            stale
+        };
+        if stale {
+            // Born under the previous generation: drop the handle, release
+            // the reservation — the gate recreates under the current SDDL
+            // (the old root dies with the last handle).
+            drop(pipe);
+            release_instance_reservation(&shared);
+            continue;
         }
         let accepted = accept_connection(&pipe, &shutdown);
         {
@@ -341,6 +469,11 @@ fn accept_loop(
             }
         }
         if accepted.is_err() {
+            // Idle instance closed (forced by a re-derivation) or the
+            // accept wait failed: drop the handle BEFORE releasing the
+            // reservation (the counter tracks open handles).
+            drop(pipe);
+            release_instance_reservation(&shared);
             std::thread::sleep(RETRY_DELAY);
             continue;
         }
@@ -354,11 +487,18 @@ fn accept_loop(
             });
         // If the session thread cannot start, the endpoint is broken.
         if handle.is_err() {
+            drop(pipe);
+            release_instance_reservation(&shared);
             continue;
         }
         // Wait for the session to fully finish before recreating the instance,
         // so the same handle is never used by two sessions.
         let _ = done_rx.recv();
+        // The session drops its pipe reference BEFORE signalling (see
+        // `Session::run`); this reference is the last one — dropping it
+        // closes the handle, THEN the reservation is released.
+        drop(pipe);
+        release_instance_reservation(&shared);
     }
 }
 

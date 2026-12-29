@@ -947,10 +947,23 @@ fn verify_admin_thread() -> bool {
         if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, FALSE, &mut token) == FALSE {
             return false;
         }
-        let result = has_administrators_group(token) && has_high_integrity(token);
+        let result = verify_admin_token(token);
         CloseHandle(token);
         result
     }
+}
+
+/// Checks a TOKEN handle for the admin invariant (contract §1:
+/// Administrators group + high integrity, fail-closed). Exposed for the
+/// live service gate's harness probe (`aeris-service` tests — the
+/// harness checks ITS OWN process token, not a pipe client's);
+/// [`verify_admin_client`] remains the pipe-side path (impersonation).
+///
+/// # Safety
+/// `token` must be a valid token handle with `TOKEN_QUERY` access owned
+/// by the caller.
+pub unsafe fn verify_admin_token(token: HANDLE) -> bool {
+    has_administrators_group(token) && has_high_integrity(token)
 }
 
 fn has_administrators_group(token: HANDLE) -> bool {
