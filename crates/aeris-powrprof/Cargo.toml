@@ -1,0 +1,30 @@
+[package]
+name = "aeris-powrprof"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# powrprof FFI boundary (этап 12, срез 12-8b — сеть/восстановление,
+# класс «питание»): suspend/resume-нотификации через
+# PowerRegisterSuspendResumeNotification/PowerUnregisterSuspendResume-
+# Notification. powrprof.dll — системный компонент Windows (без
+# редистрибуции); объявления — из запиненных windows-sys 0.101.0
+# (тот же пин, что aeris-ipc/aeris-store/aeris-dns/aeris-iphlpapi —
+# НОЛЬ новых внешних узлов графа; фичи Win32_System_Power/
+# Win32_UI_WindowsAndMessaging/Win32_Foundation — объединение фич
+# существующего узла, прецедент P3-A). Грамматика вызова — паритет
+# референса mihomo component\power\event_windows.go:53-67
+# (чистая комната, код не переносится — UPSTREAM-LICENSES).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.101.0", default-features = false, features = [
+    "Win32_Foundation",
+    # PowerRegisterSuspendResumeNotification / PowerUnregisterSuspend-
+    # ResumeNotification / DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS /
+    # PDEVICE_NOTIFY_CALLBACK_ROUTINE (powrprof.dll).
+    "Win32_System_Power",
+    # DEVICE_NOTIFY_CALLBACK (флаг регистрации) + PBT_APMSUSPEND/
+    # PBT_APMRESUMESUSPEND/PBT_APMRESUMEAUTOMATIC (классы колбэка).
+    "Win32_UI_WindowsAndMessaging",
+] }
+thiserror = "2"

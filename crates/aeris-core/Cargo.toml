@@ -42,6 +42,15 @@ aeris-reload = { version = "=0.1.0", path = "../aeris-reload" }
 # occupied-names composition). Workspace path pin — acyclic, NO new
 # graph node (the boundary crate follows the C.2a precedent).
 aeris-iphlpapi = { version = "=0.1.0", path = "../aeris-iphlpapi" }
+# 12-8b (сеть/восстановление, класс «питание»): the powrprof boundary
+# (suspend/resume notifications) composed onto the NetworkEventSource
+# seam (`PowerEventSource`). Workspace path pin — НОВЫЙ узел графа
+# (workspace member, срез 12-8b), НОЛЬ новых ВНЕШНИХ зависимостей
+# (windows-sys =0.101.0 — тот же пин; фичи — объединение существующего
+# узла, прецедент P3-A); ациклично (прецедент aeris-wfp 12-4: крейт
+# компилируется в стаб на не-Windows, модули гейтятся Windows);
+# DEPENDENCY-POLICY учитывает узел+ребро.
+aeris-powrprof = { version = "=0.1.0", path = "../aeris-powrprof" }
 # 11-6 (CFG-01): the NTP runtime hub composes the document `ntp:`
 # section onto the SNTP sync service (`service::spawn`). Workspace path
 # pin — the aeris-ntp node already lives in the graph (aeris-connect /

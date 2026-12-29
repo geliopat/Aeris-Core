@@ -108,6 +108,7 @@ dependencies = [
  "aeris-ipc",
  "aeris-iphlpapi",
  "aeris-ntp",
+ "aeris-powrprof",
  "aeris-reload",
  "aeris-routing",
  "aeris-tls",
@@ -262,6 +263,14 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "aeris-powrprof"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

@@ -875,3 +875,42 @@ SCM-путь службы).
 Обоснование выбора — журнал `handoff-A43/plan_stage12.md` (секция
 12-3c-ii). `cargo deny check` — см. гейты подсреза.
 
+## Учёт новых узлов графа — `aeris-powrprof` (этап 12, срез 12-8b)
+
+Срез 12-8b (сеть/восстановление, класс «питание») вводит крейт `aeris-powrprof` — FFI-границу powrprof.dll (`PowerRegisterSuspendResume`-
+Notification` / `PowerUnregisterSuspendResumeNotification`): регистрация suspend/resume-нотификаций
++ RAII-отписка + мост «колбэк → ограниченная очередь» (прецедент 12-8a). Решение о размещении — журнал
+`handoff-A43/plan_stage12.md` (секция 12-8b PROJECT): домашний паттерн «один
+граничный крейт на семейство Windows API» (`aeris-iphlpapi`/`aeris-wfp`/`aeris-wintun`/
+`aeris-windivert`); расширять `aeris-iphlpapi` — нарушение хартии крейта.
+
+| Пин (прямой) | Upstream | Лицензия | Присутствие в графе до среза |
+| --- | --- | --- | --- |
+| `windows-sys =0.101.0` (фичи: `Win32_Foundation`, `Win32_System_Power`,
+  `Win32_UI_WindowsAndMessaging`) | [microsoft/windows-rs](https://github.com/microsoft/windows-rs) | MIT OR Apache-2.0 | ДА — тот же пин (`aeris-ipc`/`aeris-store`/`aeris-dns`/`aeris-iphlpapi`) |
+| `thiserror =2` | [dtolnay/thiserror](https://github.com/dtolnay/thiserror) | MIT OR Apache-2.0 | ДА — рабочий стол workspace |
+
+**НОЛЬ новых ВНЕШНих узлов**: сверено `git diff -- Cargo.lock` — +9 строк: +1 строка
+ребра `aeris-core → aeris-powrprof` + +8 строк записи пакета
+`aeris-powrprof` (workspace member — НОВЫй узел графа, но зависимостей нет);
+внешние пины крейта уже были в графе. Набор фич `windows-sys 0.101.0` — объединение
+требований (прецедент P3-A: фичи — рёбро фич, не узел); `Win32_System_Power`/
+`Win32_UI_WindowsAndMessaging` ранее в графе не включены (заметка 12-3c-ii: те не потребовались
+для WTS-поллинга) — сейчас включены для powrprof-границы (объём кода узла
+растёт только за счёт новых `#[link]`-обёрток).
+
+Примечания:
+
+- **Разрешение минимальное**: лок-граф обновлялся обычным `cargo test`
+  (минимальное разрешение), не `cargo generate-lockfile` — существующие
+  пины не тронуты.
+- **Unsafe-дисциплина**: `aeris-powrprof` — целевая FFI-граница (преценд 10d
+  `aeris-windivert`): unsafe изолирован в модуле `platform` с SAFETY-документацией
+  на каждый вызов; фасад `lib.rs` — без unsafe; не-Windows стаб — fail-closed.
+- **Provenance**: грамматика вызова — паритет референса mihomo `component\power\event_windows.go:53-67`
+  (чистая комната, код не переносится — UPSTREAM-LICENSES); `powrprof.dll` — системный
+  компонент Windows (без редистрибуции).
+- **MSRV**: максимум среди пинов — 1.85 (`windows-sys 0.101.0`) — совместим с MSRV 1.89
+  проекта.
+- `cargo deny check` (advisories/bans/licenses/sources) — см. гейты среза 12-8b.
+

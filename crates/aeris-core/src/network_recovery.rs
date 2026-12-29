@@ -79,7 +79,8 @@
 //!   SystemInformation/Threading); тяжелее iphlpapi-колбэка при том же
 //!   сигнале. D-26: нет доказанной применимости против более дешёвого
 //!   закреплённого канала.
-//! - **Класс «питание»** — 12-8b: поправка разведки 12-8 (журнал):
+//! - **Класс «питание»** — РЕАЛИЗОВАН в срезе 12-8b
+//!   ([`PowerEventSource`]): поправка разведки 12-8 (журнал) —
 //!   референс mihomo использует `PowerRegisterSuspendResumeNotification`
 //!   (`powrprof.dll`, `component\power\event_windows.go:53-67`) —
 //!   колбэк-регистрация БЕЗ HWND-окна и БЕЗ message-лупа
@@ -87,7 +88,8 @@
 //!   совпадений). прежняя посылка «требует MESSAGE-окна» верна для
 //!   `WM_POWERBROADCAST`/`RegisterPowerSettingNotification`, но
 //!   референсный механизм окна не требует; [`POWER_EVENT_MECHANISM`]
-//!   обновляется в 12-8b.
+//!   обновлён на `powrprof PowerRegisterSuspendResumeNotification`;
+//!   граница — крейт `aeris-powrprof` (DEPENDENCY-POLICY-учёт 12-8b).
 //!
 //! Рантайм-проводка (владелец источника + луп поллинга + исполнение
 //! [`RecoveryPlan`] над продакшн-поверхностями) — 12-8c (территория
@@ -210,10 +212,13 @@
 use std::fmt;
 use std::time::Duration;
 
+use aeris_powrprof::PowerEvent;
 use aeris_tun::KillSwitchMode;
 
 #[cfg(windows)]
 use aeris_iphlpapi::InterfaceChangeNotifier;
+#[cfg(windows)]
+use aeris_powrprof::SuspendResumeNotifier;
 
 use crate::tun_session::PhaseOutcome;
 
@@ -729,11 +734,13 @@ where
 pub const INTERFACE_EVENT_MECHANISM: &str = "iphlpapi NotifyIpInterfaceChange";
 
 /// The static mechanism identifier of the power class (12-8b —
-/// поправка разведки 12-8: референсный механизм —
-/// `PowerRegisterSuspendResumeNotification` (powrprof.dll), БЕЗ
-/// HWND-окна; [`NetworkEventSource`] словарь готов — `Resumed`).
+/// РЕАЛИЗОВАН: `powrprof PowerRegisterSuspendResumeNotification` —
+/// колбэк-регистрация БЕЗ HWND-окна, паритет референса mihomo
+/// `component\power\event_windows.go:53-67`; прежняя посылка
+/// «WM_POWERBROADCAST / message-окно» ОПРОВЕРГНУТА разведкой 12-8 —
+/// SERVICE-BOUNDARY-решение 12-8).
 #[cfg(windows)]
-pub const POWER_EVENT_MECHANISM: &str = "WM_POWERBROADCAST / RegisterPowerSettingNotification";
+pub const POWER_EVENT_MECHANISM: &str = "powrprof PowerRegisterSuspendResumeNotification";
 
 /// The bounded bridge capacity of the interface-change source (12-8a —
 /// the house bounded-queue rule: the events are cheap class markers,
@@ -796,6 +803,75 @@ impl NetworkEventSource for NotifyIpInterfaceChangeSource {
         // sink form keeps it allocation-free — the trait discipline).
         while self.notifier.try_recv().is_ok() {
             sink(NetworkEvent::InterfaceChange);
+        }
+    }
+}
+
+/// The vocabulary mapping of the power classes (12-8b — ЧИСТАЯ,
+/// тестируется без ОС): `ResumeSuspend`/`ResumeAutomatic` →
+/// [`NetworkEvent::Resumed`]; `Suspending` → БЕЗ события (словарь
+/// `NetworkEvent`: suspension не требует действия — процесс
+/// заморожен; это ЗАДОКУМЕНТИРОВАННОЕ решение словаря, а НЕ скрытый
+/// сброс — граница честно докладирует класс, [`SuspendResumeNotifier`]
+/// ведёт счётчик переполнений).
+fn power_event_to_network(event: PowerEvent) -> Option<NetworkEvent> {
+    match event {
+        PowerEvent::ResumeSuspend | PowerEvent::ResumeAutomatic => Some(NetworkEvent::Resumed),
+        PowerEvent::Suspending => None,
+    }
+}
+
+/// The production power source (12-8b — SERVICE-BOUNDARY-решение 12-8:
+/// колбэк-регистрация БЕЗ HWND-окна; граница `aeris-powrprof`).
+///
+/// Форма: [`SuspendResumeNotifier`] (граница — регистрация
+/// `PowerRegisterSuspendResumeNotification` + RAII-отписка + мост
+/// «колбэк → ограниченная очередь» со счётчиком переполнений) +
+/// [`NetworkEventSource`] — pull-based дрен в sink (дисциплина
+/// 12-8a); маппинг классов в словарь — [`power_event_to_network`].
+///
+/// Рантайм-проводка (кто поллит источник + исполнение [`RecoveryPlan`]
+/// над продакшн-поверхностями) — 12-8c (территория привязки
+/// пайплайна в воркере).
+#[cfg(windows)]
+pub struct PowerEventSource {
+    notifier: SuspendResumeNotifier,
+}
+
+#[cfg(windows)]
+impl PowerEventSource {
+    /// Subscribe to the power suspend/resume notifications: the
+    /// boundary registration ([`RECOVERY_EVENT_QUEUE_CAPACITY`]
+    /// bounded bridge).
+    ///
+    /// An OS refusal maps onto [`RecoveryError::EventSourceUnavailable`]
+    /// (the static mechanism identifier — value-free diagnostics).
+    pub fn subscribe() -> Result<Self, RecoveryError> {
+        SuspendResumeNotifier::new(RECOVERY_EVENT_QUEUE_CAPACITY)
+            .map_err(|_| RecoveryError::EventSourceUnavailable {
+                mechanism: POWER_EVENT_MECHANISM,
+            })
+            .map(|notifier| Self { notifier })
+    }
+
+    /// The honest overflow counter (events dropped on a full bridge
+    /// queue — diagnostics; never silent).
+    #[must_use]
+    pub fn overflowed_events(&self) -> usize {
+        self.notifier.overflowed_events()
+    }
+}
+
+#[cfg(windows)]
+impl NetworkEventSource for PowerEventSource {
+    fn poll_events(&mut self, sink: &mut dyn FnMut(NetworkEvent)) {
+        // Pull-based drain until the bridge queue reports empty; the
+        // vocabulary mapping decides what rides the sink (suspension —
+        // без события, словарь).
+        while let Ok(event) = self.notifier.try_recv() {
+            if let Some(network_event) = power_event_to_network(event) {
+                sink(network_event);
+            }
         }
     }
 }
@@ -1357,5 +1433,48 @@ mod windows_source_tests {
         let mut count = 0usize;
         source.poll_events(&mut |_| count += 1);
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn the_power_source_registers_and_drains() {
+        // Live structural registration on the dev host (12-8b — the
+        // notification class requires NO admin rights): the source
+        // composes over the powrprof boundary notifier; the drain
+        // starts honest-empty; `Drop` cancels the registration.
+        let mut source = PowerEventSource::subscribe().expect("the registration succeeds");
+        assert_eq!(source.overflowed_events(), 0);
+        let mut events = Vec::new();
+        source.poll_events(&mut |event| events.push(event));
+        assert!(events.is_empty(), "the queue starts empty");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12-8b: the vocabulary mapping (ЧИСТАЯ — тестируется на ЛЮБОМ таргете)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod power_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn resume_classes_map_to_the_resumed_event() {
+        // Паритет словаря: оба класса возобновления → `Resumed`.
+        assert_eq!(
+            power_event_to_network(PowerEvent::ResumeSuspend),
+            Some(NetworkEvent::Resumed)
+        );
+        assert_eq!(
+            power_event_to_network(PowerEvent::ResumeAutomatic),
+            Some(NetworkEvent::Resumed)
+        );
+    }
+
+    #[test]
+    fn suspension_maps_to_no_event_per_the_vocabulary() {
+        // Словарь `NetworkEvent`: suspension НЕ требует действия —
+        // процесс заморожен (задокументированное решение словаря,
+        // НЕ скрытый сброс: граница честно докладирует класс).
+        assert_eq!(power_event_to_network(PowerEvent::Suspending), None);
     }
 }

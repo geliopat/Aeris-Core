@@ -987,9 +987,10 @@ RawConfig переписан под факт 11-6), §7 (DPI — 🟡→✅, к�
   connection-mapping; `updated_at`;
 - NTP: резолвинг хостнейма + владение хэндлом (цикл ReCreate);
   привязка `dialer-proxy`; `write-to-system` NTP;
-- сеть: «питание» (12-8b — поправка разведки: референсный
-  механизм `PowerRegisterSuspendResumeNotification` (powrprof.dll)
-  — БЕЗ HWND-окна); мост колбэк→очередь `subscribe()` —
+- сеть: «питание» — ЗАКРЫТО 12-8b (механизм
+  референса `PowerRegisterSuspendResumeNotification` (powrprof.dll) —
+  БЕЗ HWND-окна; граница — крейт `aeris-powrprof`, прод-источник
+  `PowerEventSource`); мост колбэк→очередь `subscribe()` —
   ЗАКРЫТ 12-8a (класс «смена интерфейсов»: регистрация в ядре,
   SERVICE-BOUNDARY-решение 12-8; HWND не нужен); воскрешение
   активных удалённых ног; рантайм-проводка восстановления —

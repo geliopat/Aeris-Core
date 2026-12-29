@@ -5084,3 +5084,49 @@ MIB-деталей (потребитель ре-пробит — value-free).
   пайплайна в воркере); PARITY-остаток «мост колбэк→очередь
 `subscribe()`» ЗАКРЫТ.
 - **Далее:** 12-8b (граница powrprof + `Resumed`).
+## 29.12.2026 — 12-8b: сеть/восстановление (граница powrprof + `Resumed`)
+(SERVICE-BOUNDARY-решение 12-8: колбэк-регистрация БЕЗ HWND-окна)
+
+- **Что сделано:** НОВЫЙ крейт `aeris-powrprof` (FFI-граница
+  powrprof.dll — домашний паттерн «один граничный крейт на
+  семейство API»: прецеденты `aeris-iphlpapi`/`aeris-wfp`/
+`aeris-wintun`/`aeris-windivert`): `SuspendResumeNotifier` —
+  регистрация `PowerRegisterSuspendResumeNotification`
+  (`DEVICE_NOTIFY_CALLBACK`, параметры-recipient БЕЗ HWND —
+  паритет референса mihomo `event_windows.go:53-67`) + RAII-
+  отписка (`PowerUnregisterSuspendResumeNotification` ПЕРВЫМ,
+  затем возврат сырой ссылки контекста — дисциплина 12-8a) +
+  мост «колбэк -> ограниченная очередь» со счётчиком
+  переполнений (неизвестный класс ОС падает честно на счётчик);
+  типизированные классы `PowerEvent { Suspending, ResumeSuspend,
+  ResumeAutomatic }` — граница докладирует класс ОС (доменно-
+  агностично), маппинг в словарь — дело домена;
+  unsafe изолирован в `platform` (ручной Send/Sync для моста —
+  SAFETY-док: happens-before дисциплина регистрации), фасад
+  без unsafe, не-Windows стаб fail-closed; ребро `aeris-core ->
+  aeris-powrprof` (НОВЫЙ узел графа, НОЛЬ новых внешних —
+  фичи windows-sys объединены на существующем узле, прецедент
+  P3-A; DEPENDENCY-POLICY-учёт записан);
+  `aeris-core::network_recovery`: `PowerEventSource` —
+  композиция нотификатора + `NetworkEventSource` (форма 12-8a);
+  чистый маппинг `power_event_to_network`: оба класса
+  возобновления -> `Resumed`; suspension -> БЕЗ события
+  (словарь: процесс заморожен — задокументированное решение,
+  НЕ скрытый сброс); `POWER_EVENT_MECHANISM` -> `powrprof
+  PowerRegisterSuspendResumeNotification` (обещание 12-8
+  PROJECT выполнено); модуль-док «Subscription mechanism»
+  обновлён (класс «питание» РЕАЛИЗОВАН);
+- **Документы:** PARITY — остаток «питание» ЗАКРЫТ; STATUS —
+  запись среза; DEPENDENCY-POLICY — секция учёта узла+ребра;
+  журнал 12-8b PROJECT + ЗАКРЫТ.
+- **Тесты:** aeris-powrprof 2/2 (живая структурная регистрация/
+  отмена + отказ нулевой ёмкости — без админ-прав);
+  aeris-core 453/453 (+3: живая регистрация источника + дрен
+  через трейт-шов; 2 чистых теста маппинга — на ЛЮБОМ таргете);
+  гейты 5/5 (все 0). **Живой прогон** `AERIS_SVC_LIVE=1` —
+  PASS (3.32 с): SCM-цикл чист.
+- **Открыто (граница):** рантайм-проводка (владелец источника +
+  луп поллинга + исполнение плана) — 12-8c (территория
+  привязки пайплайна в воркере); реальные события сна/явки —
+  MANUAL-протокол (TESTING.md:44), в гейтах не генерировались.
+- **Далее:** 12-8c (после привязки пайплайна — честная граница).
