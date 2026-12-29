@@ -8770,6 +8770,90 @@ mod tests {
     }
 
     #[test]
+    fn lua_desync_run_http_req_payload_gate_matches_reference_scenario() {
+        // 10g-36 (триаж (б)): контрольное воспроизведение сценария
+        // WSSIZE-главной секции — профиль из трёх техник: TLS-fake
+        // (payload=tls_client_hello), HTTP-fake (payload=http_req) и
+        // multisplit (payload=tls_client_hello,http_req). WHY: живая
+        // реф-лента показывала ровно эту картину гейтинга — на TLS-
+        // пакетах fake_2_2 (http_req) ОТВЕРГАЕТСЯ фильтром (×332
+        // «does not satisfy filter», desync.c:1145), а fake_2_1 и
+        // multisplit_2_3 вызываются (×332 каждый). Движок обязан
+        // повторять гейт на ЛЮБОМ payload (D-57): обе ветки ниже.
+        let mut tls_tech = technique("fake_tls", RANGE_ALWAYS, RANGE_ALWAYS);
+        tls_tech.payload_type = L7PMask(1 << L7Payload::TlsClientHello as u8);
+        let mut http_tech = technique("fake_http", RANGE_ALWAYS, RANGE_ALWAYS);
+        http_tech.payload_type = L7PMask(1 << L7Payload::HttpReq as u8);
+        let mut both_tech = technique("multisplit", RANGE_ALWAYS, RANGE_ALWAYS);
+        both_tech.payload_type =
+            L7PMask((1 << L7Payload::TlsClientHello as u8) | (1 << L7Payload::HttpReq as u8));
+        let dp = DesyncProfile {
+            n: 2,
+            lua_desync: vec![tls_tech, http_tech, both_tech],
+            ..Default::default()
+        };
+        let pkt = v4_tcp_pkt2(1111, 443, C_SRC, C_DST, TH_ACK, b"x");
+        let dis = Dissect::parse(&pkt, false);
+        let binding = driver_binding(None, None);
+
+        // Ветва 1: HTTP-запрос → TLS-техника ОТВЕРГНУТА, HTTP-fake и
+        // multisplit ВЫЗВАНЫ (func_n — паритет :1080, 1-based).
+        let mut ps = mk_ps(false, &dp, None, L7Payload::HttpReq);
+        ps.tpos = Some(positions_with_pc(10, 20));
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync::default();
+        assert_eq!(
+            lua_desync_run(
+                &mut mock,
+                DesyncRun::from_ps(&ps),
+                &dis,
+                true,
+                &mut handles,
+                b"",
+                &binding
+            ),
+            VERDICT_PASS
+        );
+        assert_eq!(
+            mock.calls,
+            vec![
+                ("fake_http".to_owned(), 2u32),
+                ("multisplit".to_owned(), 3u32)
+            ],
+            "HTTP payload: TLS-fake должен быть отсеян фильтром"
+        );
+
+        // Ветва 2: TLS-пакет → зеркальная картина (паритет реф-ленты:
+        // fake_2_1 + multisplit вызваны, fake_2_2 отвергнут).
+        let mut ps = mk_ps(false, &dp, None, L7Payload::TlsClientHello);
+        ps.tpos = Some(positions_with_pc(10, 20));
+        let mut buf = [0u8; 8];
+        let mut handles = mk_handles(&mut buf);
+        let mut mock = MockDesync::default();
+        assert_eq!(
+            lua_desync_run(
+                &mut mock,
+                DesyncRun::from_ps(&ps),
+                &dis,
+                true,
+                &mut handles,
+                b"",
+                &binding
+            ),
+            VERDICT_PASS
+        );
+        assert_eq!(
+            mock.calls,
+            vec![
+                ("fake_tls".to_owned(), 1u32),
+                ("multisplit".to_owned(), 3u32)
+            ],
+            "TLS payload: HTTP-fake должен быть отсеян фильтром"
+        );
+    }
+
+    #[test]
     fn lua_desync_run_verdict_aggregation_and_instance_names() {
         // :1131: агрегация PASS→MODIFY→DROP = DROP; имена инстансов и
         // func_n — паритет :996/:1080.
