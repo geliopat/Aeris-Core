@@ -102,6 +102,8 @@ use aeris_tun::{
 
 use crate::direct_leg::{DirectDialer, DirectTcpSession, DirectUdpSession};
 use crate::dns_pipeline::{DnsHijackPlan, DnsHostLookup, NoHostLookup};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
 /// The routing outcome of a flow (contract decision 6).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -461,6 +463,33 @@ pub struct PipelineStats {
     /// UDP response reads stopped by the per-step cap (the post-send
     /// drain AND the poll phase — C.7d4b decision 4).
     pub udp_response_cap_hits: u64,
+    /// LIVE-снимки провайдера, применённые в живой сессии (12-12-i —
+    /// аддитивное поле, d4a-контракт цел: коалесцирующий свап
+    /// маршрутизации на tick-гриде; накопительно).
+    pub seam_swaps: u64,
+    /// DpiPlane-переходы, применённые в живой сессии (12-12-i —
+    /// аддитивное поле: событийный ресинк плоскости; накопительно).
+    pub seam_plane_swaps: u64,
+}
+
+/// The live-seams consumption report (12-12-i — честная атрибуция:
+/// знамёна про ЭТОТ проход, счётчики накопительные; скрытых применений
+/// нет, AGENTS §2). Потребитель — [`Pipeline::consume_runtime_seams`]
+/// (tick-грид `tun_runtime`); оркестрация —
+/// [`crate::worker_session`](crate::worker_session) (прежнее имя
+/// формы `WorkerSessionReport` — 12-11).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeSeamReport {
+    /// Снимок применён в этом проходе (свап цепь/группы).
+    pub snapshot_swapped: bool,
+    /// Плоскость применена в этом проходе (изменение DpiPlane).
+    pub plane_swapped: bool,
+    /// Сколько снимков drained в этом проходе (коалесинг: N → 1 свап).
+    pub snapshots_drained: usize,
+    /// Накопительные свапы снимков.
+    pub total_swaps: u64,
+    /// Накопительные свапы плоскости.
+    pub total_plane_swaps: u64,
 }
 
 /// The destination half of the addressing record of one cached UDP
@@ -557,6 +586,19 @@ pub struct Pipeline<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup = NoHostLo
     /// nothing and the pipeline behavior is unchanged; the
     /// composition installs the plan ONLY for the `direct` action.
     excluded_direct: ExcludedDirectPlan,
+    /// The provider-snapshot consumer seam (12-12-i — срез стадии 4):
+    /// приёмник канала снимков провайдер-потока (шов 12-9a). `None` —
+    /// источник отсутствует честно (публикации остаются внутри
+    /// владельца). Потребление — [`Pipeline::consume_runtime_seams`]
+    /// на tick-гриде живого лупа (`tun_runtime`): коалесцирующий
+    /// свап [`Pipeline::swap_routing`].
+    runtime_rx: Option<std::sync::mpsc::Receiver<Arc<crate::provider_runtime::BoundRouting>>>,
+    /// The DpiPlane consumer cell (12-12-i): разделяемая ячейка
+    /// коалесинга — наблюдатель [`DpiPlaneObserver`]
+    /// (`dpi_runtime`, шов 12-10-i) пишет ПОСЛЕДНЕЕ значение,
+    /// [`Pipeline::consume_runtime_seams`] забирает и применяет при
+    /// ИЗМЕНЕНИИ (`set_dpi_plane`). `None` — шов не подключён.
+    plane_cell: Option<Arc<Mutex<Option<DpiPlane>>>>,
 }
 
 impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
@@ -583,6 +625,8 @@ impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
             hijack: DnsHijackPlan::default(),
             dpi_plane: DpiPlane::default(),
             excluded_direct: ExcludedDirectPlan::default(),
+            runtime_rx: None,
+            plane_cell: None,
         }
     }
 }
@@ -608,6 +652,8 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             hijack: self.hijack,
             dpi_plane: self.dpi_plane,
             excluded_direct: self.excluded_direct,
+            runtime_rx: self.runtime_rx,
+            plane_cell: self.plane_cell,
         }
     }
 
@@ -644,6 +690,72 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     pub fn with_excluded_direct(mut self, plan: ExcludedDirectPlan) -> Self {
         self.excluded_direct = plan;
         self
+    }
+
+    /// Install the live consumption seams (12-12-i — срез стадии 4):
+    /// приёмник снимков провайдера (шов 12-9a) + ячейка DpiPlane
+    /// (шов 12-10-i). Both `None` — честное отсутствие швов (сборка
+    /// 12-11 без живого драйвера). Потребление —
+    /// [`Pipeline::consume_runtime_seams`] (tick-грид `tun_runtime`).
+    #[must_use]
+    pub fn with_runtime_seams(
+        self,
+        runtime_rx: Option<Receiver<Arc<crate::provider_runtime::BoundRouting>>>,
+        plane_cell: Option<Arc<Mutex<Option<DpiPlane>>>>,
+    ) -> Self {
+        Self {
+            runtime_rx,
+            plane_cell,
+            ..self
+        }
+    }
+
+    /// One consumption pass of the live seams (12-12-i): drain
+    /// снимков (коалесинг — последний победитель; прецедент пинга
+    /// 12-9b) → [`Pipeline::swap_routing`] (сессии/счётчики НЕ
+    /// трогаются — SPECIFICATION:55 «горячее применение без разрыва»);
+    /// забрать ячейку плоскости → [`Pipeline::set_dpi_plane`] при
+    /// ИЗМЕНЕНИИ (наблюдатель сам пингует только при изменении —
+    /// двойная защита честна). Вызывается с tick-грида живого лупа
+    /// ([`crate::tun_runtime`](crate::tun_runtime) — аддитивный
+    /// вызов, d4a-контракт цел); накопители —
+    /// [`PipelineStats::seam_swaps`]/[`PipelineStats::seam_plane_swaps`].
+    pub fn consume_runtime_seams(&mut self) -> RuntimeSeamReport {
+        // 1. Снимки: дренируем весь канал, последний — победитель.
+        let mut drained = 0usize;
+        let mut latest: Option<Arc<crate::provider_runtime::BoundRouting>> = None;
+        if let Some(rx) = self.runtime_rx.as_ref() {
+            while let Ok(snapshot) = rx.try_recv() {
+                latest = Some(snapshot);
+                drained += 1;
+            }
+        }
+        let mut snapshot_swapped = false;
+        if let Some(snapshot) = latest {
+            self.swap_routing(snapshot.chain().clone(), snapshot.groups().clone());
+            snapshot_swapped = true;
+            self.stats.seam_swaps += 1;
+        }
+        // 2. Плоскость: ячейка → применить при ИЗМЕНЕНИИ.
+        let pending = self
+            .plane_cell
+            .as_ref()
+            .and_then(|cell| cell.lock().expect("plane cell lock").take());
+        let mut plane_swapped = false;
+        if let Some(plane) = pending
+            && plane != self.dpi_plane
+        {
+            self.set_dpi_plane(plane);
+            plane_swapped = true;
+            self.stats.seam_plane_swaps += 1;
+        }
+        RuntimeSeamReport {
+            snapshot_swapped,
+            plane_swapped,
+            snapshots_drained: drained,
+            total_swaps: self.stats.seam_swaps,
+            total_plane_swaps: self.stats.seam_plane_swaps,
+        }
     }
 
     /// Evict cached TCP sessions whose session-layer entries the

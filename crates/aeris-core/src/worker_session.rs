@@ -1,5 +1,6 @@
-//! Этап 12 (стадия 4, срез 12-11) — `worker_session`: оркестрационный
-//! каркас ЖИВОЙ сессии воркера (потребление снимков + ресинк плоскости).
+//! Этап 12 (стадия 4, срез 12-11; 12-12-i — потребление швов в
+//! пайплайне) — `worker_session`: оркестрационный каркас ЖИВОЙ
+//! сессии воркера (потребление снимков + ресинк плоскости).
 //!
 //! # Shape (PROJECT стадии 4 — разбивка журнала)
 //!
@@ -11,21 +12,24 @@
 //! 1. **потребление снимка провайдера** — канал-шов
 //!    [`spawn_provider_owner_thread`](crate::provider_wiring)
 //!    (`Option<Sender<Arc<BoundRouting>>>` — воркер передавал `None`
-//!    до этого среза): `apply_pending` дренирует канал с КОАЛЕСИНГОМ
-//!    (последний снимок — победитель; прецедент пинга 12-9b:
-//!    ожидающий потребитель читает ТЕКУЩЕЕ состояние) →
-//!    [`Pipeline::swap_routing`](crate::tun_pipeline::Pipeline::
-//!    swap_routing) — сессии/счётчики пайплайна НЕ трогаются
-//!    (SPECIFICATION:55 «горячее применение без разрыва»);
+//!    до этого среза): 12-12-i — канал ИНЪЕЦИРУЕТСЯ в пайплайн
+//!    (`with_runtime_seams`); ЖИВОЙ луп потребляет на tick-гриде
+//!    ([`Pipeline::consume_runtime_seams`](crate::tun_pipeline::
+//!    Pipeline::consume_runtime_seams) — &-мутабельный доступ у
+//!    `tun_runtime::run`, сессия-оркестратор параллельно его не
+//!    зовёт): КОАЛЕСИНГ (последний снимок — победитель; прецедент
+//!    пинга 12-9b) → [`Pipeline::swap_routing`] — сессии пайплайна
+//!    НЕ трогаются (SPECIFICATION:55 «горячее применение без
+//!    разрыва»);
 //! 2. **ресинк DpiPlane** — наблюдатель-шов
 //!    [`DpiPlaneObserver`](crate::dpi_runtime::DpiPlaneObserver):
 //!    `dpi_observer()` отдаёт колбэк (записывает ПОСЛЕДНЕЕ значение
 //!    в разделяемую ячейку — коалесинг; наблюдатель
 //!    [`DpiOwner`](crate::dpi_runtime) пингует ТОЛЬКО при изменении —
 //!    событийная поверхность, НЕ поллинг/таймер — решение 2 PROJECT
-//!    12-9b) → `apply_pending` применяет через
+//!    12-9b) → тот же `consume_runtime_seams` применяет через
 //!    [`Pipeline::set_dpi_plane`](crate::tun_pipeline::
-//!    Pipeline::set_dpi_plane);
+//!    Pipeline::set_dpi_plane) при ИЗМЕНЕНИИ;
 //! 3. **диспетч драйвера** — `pipeline()` даёт мутабельный доступ к
 //!    живому пайплайну (pump-грид 12-12 — здесь ОС-эффектов НЕТ).
 //!
@@ -66,44 +70,33 @@ use crate::tun_pipeline::{DpiPlane, Pipeline, ProxyDialer};
 // ---------------------------------------------------------------------------
 
 /// The apply report (честная атрибуция: что сделал один проход
-/// `apply_pending` — счётчики накопительные, знамёна — про этот
-/// проход; скрытых применений нет, AGENTS §2).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WorkerSessionReport {
-    /// Снимок применён в этом проходе (свап цепь/группы).
-    pub snapshot_swapped: bool,
-    /// Плоскость применена в этом проходе (изменение DpiPlane).
-    pub plane_swapped: bool,
-    /// Сколько снимков drained в этом проходе (коалесинг: N → 1 свап).
-    pub snapshots_drained: usize,
-    /// Накопительные свапы снимков.
-    pub total_swaps: u64,
-    /// Накопительные свапы плоскости.
-    pub total_plane_swaps: u64,
-}
+/// потребления — счётчики накопительные, знамёна — про этот проход;
+/// скрытых применений нет, AGENTS §2). 12-12-i: форма переехала в
+/// [`crate::tun_pipeline::RuntimeSeamReport`] (потребление живёт
+/// внутри пайплайна — tick-грид `tun_runtime` имеет &-мутабельный
+/// доступ; оркестрационный отчёт 12-11 — тот же контракт).
+pub type WorkerSessionReport = crate::tun_pipeline::RuntimeSeamReport;
 
 // ---------------------------------------------------------------------------
 // the session owner
 // ---------------------------------------------------------------------------
 
-/// The live-session orchestration owner (срез 12-11): composition
-/// scope (пайплайн над BORROWED DNS-ассембли) + потребительские
-/// швы (снимок провайдера, DpiPlane) + мутабельный доступ драйвера.
+/// The live-session orchestration owner (срез 12-11; 12-12-i —
+/// потребление швов переехало в пайплайн): composition scope
+/// (пайплайн над BORROWED DNS-ассембли, швы инъецированы через
+/// `with_runtime_seams`) + наблюдатель DpiPlane + мутабельный доступ
+/// драйвера (живой луп `tun_runtime` потребляет швы сам — на
+/// tick-гриде; [`WorkerSession::apply_pending`] — офлайн-шов теста/
+/// драйвера, делегат того же потребления).
 pub struct WorkerSession<'a, D: ProxyDialer, X: DirectDialer> {
     /// The live payload pipeline (хост-фид BORROWED из ассембли —
-    /// вызывающая сторона владеет `DnsAssembly`).
+    /// вызывающая сторона владеет `DnsAssembly`; живые швы — внутри
+    /// пайплайна: `runtime_rx`/`plane_cell`, 12-12-i).
     pipeline: Pipeline<D, X, crate::dns_pipeline::ResolverHostLookup<'a>>,
-    /// The provider-observer канал (12-9a шов — `None` до проводки
-    /// провайдер-потока; честный пустой источник).
-    snap_rx: Option<Receiver<Arc<BoundRouting>>>,
-    /// The DPI-plane ячейка (коалесинг: наблюдатель перезаписывает
-    /// ПОСЛЕДНЕЕ значение; `apply_pending` забирает).
+    /// The DPI-plane ячейка (общая с пайплайном; наблюдатель
+    /// [`WorkerSession::dpi_observer`] пишет ПОСЛЕДНЕЕ значение —
+    /// коалесинг; потребляет `consume_runtime_seams`).
     plane_cell: Arc<Mutex<Option<DpiPlane>>>,
-    /// The plane, применённый в пайплайн (изменение-гейт).
-    plane: DpiPlane,
-    /// Накопительные счётчики (честная атрибуция).
-    swaps: u64,
-    plane_swaps: u64,
 }
 
 impl<'a, D: ProxyDialer, X: DirectDialer> WorkerSession<'a, D, X> {
@@ -112,7 +105,10 @@ impl<'a, D: ProxyDialer, X: DirectDialer> WorkerSession<'a, D, X> {
     /// [`bind_host_feed`](crate::pipeline_composition::bind_host_feed)
     /// — хост-фид + план перехвата; вызывающая сторона владеет
     /// `dns` и держит живым). `snapshot_rx` — приёмник канала
-    /// провайдер-наблюдателя (`None` — источник отсутствует честно).
+    /// провайдер-наблюдателя (`None` — источник отсутствует честно);
+    /// 12-12-i: канал и ячейка плоскости ИНЪЕЦИРУЮТСЯ в пайплайн
+    /// (`with_runtime_seams`) — живой луп потребляет швы на
+    /// tick-гриде (`tun_runtime`), сессия остаётся оркестрацией.
     #[must_use]
     pub fn compose(
         dns: &'a DnsAssembly,
@@ -122,23 +118,21 @@ impl<'a, D: ProxyDialer, X: DirectDialer> WorkerSession<'a, D, X> {
         direct: X,
         snapshot_rx: Option<Receiver<Arc<BoundRouting>>>,
     ) -> Self {
-        let pipeline = bind_host_feed(dns, chain, groups, dialer, direct);
+        let plane_cell = Arc::new(Mutex::new(None));
+        let pipeline = bind_host_feed(dns, chain, groups, dialer, direct)
+            .with_runtime_seams(snapshot_rx, Some(Arc::clone(&plane_cell)));
         Self {
             pipeline,
-            snap_rx: snapshot_rx,
-            plane_cell: Arc::new(Mutex::new(None)),
-            plane: DpiPlane::default(),
-            swaps: 0,
-            plane_swaps: 0,
+            plane_cell,
         }
     }
 
     /// The DpiPlane-наблюдатель для регистрации в
     /// [`DpiOwner::set_observer`](crate::dpi_runtime::DpiOwner::
     /// set_observer): колбэк пишет ПОСЛЕДНЕЕ значение в ячейку
-    /// (коалесинг — ожидающий `apply_pending` прочитает его;
-    /// наблюдатель [`DpiOwner`](crate::dpi_runtime) сам пингует
-    /// только при изменении).
+    /// (коалесинг — ожидающий потребитель прочитает его; наблюдатель
+    /// [`DpiOwner`](crate::dpi_runtime) сам пингует только при
+    /// изменении; потребляет `consume_runtime_seams` — 12-12-i).
     #[must_use]
     pub fn dpi_observer(&self) -> DpiPlaneObserver {
         let cell = Arc::clone(&self.plane_cell);
@@ -147,50 +141,13 @@ impl<'a, D: ProxyDialer, X: DirectDialer> WorkerSession<'a, D, X> {
         })
     }
 
-    /// One consumption pass (диспетч драйвера — 12-12 зовёт из
-    /// своего шага; БЕЗ таймера/поллинга: швы событийные):
-    /// drain снимков (коалесинг — последний победитель) → свап
-    /// маршрутизации; забрать ячейку плоскости → применить при
-    /// изменении. Сессии/счётчики пайплайна НЕ трогаются.
+    /// One consumption pass (делегат [`Pipeline::consume_runtime_seams`],
+    /// 12-12-i): в ЖИВОЙ сессии потребление происходит НА TICK-ГРИДЕ
+    /// лупа `tun_runtime` (швы живут внутри пайплайна — &-мутабельный
+    /// доступ у лупа); этот шов — офлайн-вызов теста/драйвера (тот же
+    /// контракт, те же счётчики — [`WorkerSessionReport`]).
     pub fn apply_pending(&mut self) -> WorkerSessionReport {
-        // 1. Снимки: дренируем весь канал, последний — победитель
-        // (коалесинг 12-9b: дропнутые покрыты ожидающими; чтение
-        // после дропа читает ПОСЛЕДНЕЕ состояние).
-        let mut drained = 0usize;
-        let mut latest: Option<Arc<BoundRouting>> = None;
-        if let Some(rx) = self.snap_rx.as_ref() {
-            while let Ok(snapshot) = rx.try_recv() {
-                latest = Some(snapshot);
-                drained += 1;
-            }
-        }
-        let mut snapshot_swapped = false;
-        if let Some(snapshot) = latest {
-            self.pipeline
-                .swap_routing(snapshot.chain().clone(), snapshot.groups().clone());
-            snapshot_swapped = true;
-            self.swaps += 1;
-        }
-        // 2. Плоскость: ячейка → применить при ИЗМЕНЕНИИ (гейт —
-        // равное значение не свапается; наблюдатель сам пингует
-        // только при изменении — двойная защита честна).
-        let pending = self.plane_cell.lock().expect("plane cell lock").take();
-        let mut plane_swapped = false;
-        if let Some(plane) = pending
-            && plane != self.plane
-        {
-            self.pipeline.set_dpi_plane(plane);
-            self.plane = plane;
-            plane_swapped = true;
-            self.plane_swaps += 1;
-        }
-        WorkerSessionReport {
-            snapshot_swapped,
-            plane_swapped,
-            snapshots_drained: drained,
-            total_swaps: self.swaps,
-            total_plane_swaps: self.plane_swaps,
-        }
+        self.pipeline.consume_runtime_seams()
     }
 
     /// The live pipeline (мутабельный доступ драйвера — pump-грид
@@ -201,10 +158,11 @@ impl<'a, D: ProxyDialer, X: DirectDialer> WorkerSession<'a, D, X> {
         &mut self.pipeline
     }
 
-    /// The plane, применённый в пайплайн (диагностика драйвера).
+    /// The plane, применённый в пайплайн (диагностика драйвера —
+    /// состояние живёт в пайплайне, 12-12-i).
     #[must_use]
     pub fn dpi_plane(&self) -> DpiPlane {
-        self.plane
+        self.pipeline.dpi_plane()
     }
 }
 
@@ -472,18 +430,33 @@ mod tests {
     #[test]
     fn swap_keeps_the_session_state() {
         // SPECIFICATION:55 «горячее применение без разрыва»: свап
-        // НЕ трогает счётчики/кэш-сессии пайплайна.
+        // НЕ трогает счётчики/кэш-сессии пайплайна. 12-12-i:
+        // накопители швов (`seam_swaps`) двигаются ЛЕГИТИМНО (это
+        // и есть факт свапа) — сравнение с срезом «всё, КРОМЕ
+        // накопителей швов» (явный список полей, не весь struct).
         let dns = dns_assembly();
         let (tx, rx) = mpsc::channel();
         let mut session = session(&dns, Some(rx));
-        let stats_before = *session.pipeline().stats();
         tx.send(Arc::new(BoundRouting::from_compiled(
             chain_of(&["IP-CIDR,203.0.113.0/24,DIRECT"]),
             GroupSet::default(),
         )))
         .expect("send");
+        let before = *session.pipeline().stats();
         session.apply_pending();
-        assert_eq!(*session.pipeline().stats(), stats_before);
+        let after = *session.pipeline().stats();
+        assert_eq!(
+            after.seam_swaps, 1,
+            "факт свапа записан (12-12-i: накопители швов)"
+        );
+        // Всё остальное — без движения (сравнение полей, кроме швов).
+        let mut before = before;
+        let mut after = after;
+        before.seam_swaps = 0;
+        before.seam_plane_swaps = 0;
+        after.seam_swaps = 0;
+        after.seam_plane_swaps = 0;
+        assert_eq!(before, after, "состояние сессий — без разрыва");
         assert_eq!(session.pipeline().tcp_session_count(), 0);
     }
 

@@ -333,6 +333,13 @@ where
             // empty across phases — a cheap no-op when empty).
             FrameDispatch::drain_replies(terminator, &mut replies);
             forwarder.write_back_replies(&mut replies);
+            // The live seams consumption (12-12-i — аддитивный вызов,
+            // d4a-контракт цел): коалесцирующий drain снимков
+            // провайдера + DpiPlane-ресинк (швы 12-9a/12-10-i). Без
+            // установленных швов — инертный NO-OP (две дешёвые
+            // None-проверки на тик; накопители — статистика
+            // пайплайна).
+            pipeline.consume_runtime_seams();
             // The health phase (C.7d4c.3b: additive, default OFF —
             // the d4a contract stays intact): the cumulative error
             // counters ride the tick grid; reaching the threshold
@@ -1380,6 +1387,103 @@ mod tests {
         // The stop grammar stays idempotent (a second request clean).
         stop.stop();
         assert!(stop.is_stopped());
+    }
+
+    // ===== The live seams consumption (12-12-i) =====
+
+    /// 12-12-i: живой луп потребляет швы НА TICK-ГРИДЕ — снимок
+    /// провайдера (коалесцирующий свап) + DpiPlane-ресинк. Тик-период
+    /// 0 (легальная вырожденная форма) делает тик каждого прохода
+    /// детерминированным; остановка — через pause-gate (пустое кольцо).
+    #[test]
+    fn run_tick_grid_consumes_the_live_seams() {
+        use crate::provider_runtime::BoundRouting;
+        use crate::tun_pipeline::{DpiPlane, route_target};
+        use aeris_routing::{MemberHealthTable, Metadata, Network};
+        use std::sync::Arc;
+
+        let mut fixture = RtFixture::new(1_000_000, false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cell = Arc::new(Mutex::new(Some(DpiPlane::Active)));
+        // Снимок отправлен ДО лупа: первый (и каждый) тик дренирует.
+        tx.send(Arc::new(BoundRouting::from_compiled(
+            proxy_chain("REJECT"),
+            GroupSet::default(),
+        )))
+        .expect("the snapshot sends");
+        let mut pipeline = pipeline_with(empty_chain(), ScriptDialer::default())
+            .with_runtime_seams(Some(rx), Some(Arc::clone(&cell)));
+        let config = RuntimeConfig {
+            tick_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let stop = StopHandle::new();
+        let mut pause = PauseGate {
+            limit: 1,
+            pauses: 0,
+            stop: stop.clone(),
+        };
+        let stats = run(
+            &mut fixture.forwarder,
+            &mut fixture.terminator,
+            &mut pipeline,
+            &mut pause,
+            &config,
+            &stop,
+        );
+        assert!(stats.graceful);
+        // Снимок применён (накопитель 12-12-i) — маршрутизация
+        // переключена: REMOTE (203.0.113.0/24) теперь REJECT.
+        assert_eq!(pipeline.stats().seam_swaps, 1);
+        let chain = pipeline.chain().clone();
+        let mut md = Metadata::new()
+            .with_network(Network::Udp)
+            .with_dst_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::from(REMOTE)))
+            .with_dst_port(53);
+        assert_eq!(
+            route_target(
+                &chain,
+                pipeline.groups_mut(),
+                &MemberHealthTable::new(),
+                0,
+                &mut md,
+            ),
+            crate::tun_pipeline::RouteOutcome::Reject
+        );
+        // Плоскость применена (ресинк — событие коалесинг-ячейки).
+        assert_eq!(pipeline.stats().seam_plane_swaps, 1);
+        assert_eq!(pipeline.dpi_plane(), DpiPlane::Active);
+        // Ячейка опорознена потребителем (жест коалесинга).
+        assert_eq!(*cell.lock().expect("the cell"), None);
+    }
+
+    /// 12-12-i: БЕЗ установленных швов тик-грид — инертный NO-OP
+    /// (счётчики швов нулевые; поведение d4a не изменилось).
+    #[test]
+    fn run_tick_grid_without_seams_is_inert() {
+        let mut fixture = RtFixture::new(1_000_000, false);
+        let mut pipeline = pipeline_with(empty_chain(), ScriptDialer::default());
+        let config = RuntimeConfig {
+            tick_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let stop = StopHandle::new();
+        let mut pause = PauseGate {
+            limit: 1,
+            pauses: 0,
+            stop: stop.clone(),
+        };
+        let stats = run(
+            &mut fixture.forwarder,
+            &mut fixture.terminator,
+            &mut pipeline,
+            &mut pause,
+            &config,
+            &stop,
+        );
+        assert!(stats.graceful);
+        assert_eq!(pipeline.stats().seam_swaps, 0);
+        assert_eq!(pipeline.stats().seam_plane_swaps, 0);
     }
 
     // ===== The composition surfaces =====
