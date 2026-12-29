@@ -374,8 +374,12 @@ fn dispatch_command(
 /// the worker ACTUALLY owns — never fabricated states. The LIVE TUN
 /// session direction (12-12-iv) flips `vpn`/`transport`/`dns`/`tun`
 /// to `running` WHILE the session loop executes (the components are
-/// really alive inside it); `dpi` stays `unavailable` (12-13 —
-/// честно). No direction (тестовая форма) / no session — every module
+/// really alive inside it); the DPI plane (12-13) reports its OWN
+/// honest state (independent component — AGENTS §2): `running`
+/// while the ZAPRET engine executes, `failed` when the plane
+/// refused (delivery/engine), `unavailable` when no module was
+/// installed (no `zapret:` section — kill-switch precedent). No
+/// direction (тестовая форма) / no session — every module
 /// `unavailable`. `service.hosted` is `true` (the worker runs under
 /// the hosted service). The config block stays absent: the pushed
 /// snapshot lives in the `RuntimeHost` (12-6a) and the status wire
@@ -383,16 +387,31 @@ fn dispatch_command(
 /// contract change).
 fn worker_status(tun: Option<&TunDirectionHandle>) -> serde_json::Value {
     let session_alive = tun.is_some_and(TunDirectionHandle::session_running);
-    worker_status_with_session(session_alive)
+    let dpi_running = tun.is_some_and(TunDirectionHandle::dpi_running);
+    let dpi_failed = tun.is_some_and(TunDirectionHandle::dpi_failed);
+    worker_status_with_session(session_alive, dpi_running, dpi_failed)
 }
 
 /// The pure status mapping (тестируемая серцевина): сессия живёт →
-/// `vpn`/`transport`/`dns`/`tun` — `running`, `dpi` — `unavailable`
-/// (12-13 — честно); иначе — все `unavailable`.
-fn worker_status_with_session(session_alive: bool) -> serde_json::Value {
+/// `vpn`/`transport`/`dns`/`tun` — `running`; DPI — НЕЗАВИСИМЫЙ
+/// признак (12-13): `running` (движок исполняется) / `failed`
+/// (plane отказал) / `unavailable` (модуль не ставился); иначе —
+/// все `unavailable`.
+fn worker_status_with_session(
+    session_alive: bool,
+    dpi_running: bool,
+    dpi_failed: bool,
+) -> serde_json::Value {
     let unavailable = RuntimeModuleState::Unavailable.as_str();
     let session_state = if session_alive {
         RuntimeModuleState::Running.as_str()
+    } else {
+        unavailable
+    };
+    let dpi_state = if dpi_running {
+        RuntimeModuleState::Running.as_str()
+    } else if dpi_failed {
+        RuntimeModuleState::Failed.as_str()
     } else {
         unavailable
     };
@@ -407,7 +426,7 @@ fn worker_status_with_session(session_alive: bool) -> serde_json::Value {
             "vpn": session_state,
             "transport": session_state,
             "dns": session_state,
-            "dpi": unavailable,
+            "dpi": dpi_state,
             "tun": session_state,
         },
         "service": { "hosted": true },
@@ -477,7 +496,7 @@ mod tests {
     fn status_reports_honest_unavailable_modules_and_hosting() {
         // Без живой сессии (тестовая форма: направления нет) — все
         // модули честно `unavailable`.
-        let value = worker_status_with_session(false);
+        let value = worker_status_with_session(false, false, false);
         assert_eq!(value["mode"], serde_json::json!("service"));
         for module in ["vpn", "transport", "dns", "dpi", "tun"] {
             assert_eq!(
@@ -501,10 +520,11 @@ mod tests {
     }
 
     /// Сессия живёт (признак направления) → `vpn`/`transport`/`dns`/
-    /// `tun` — `running`; `dpi` — честно `unavailable` (12-13).
+    /// `tun` — `running`; DPI — НЕЗАВИСИМЫЙ признак (12-13): без
+    /// модуля честно `unavailable`.
     #[test]
     fn status_reports_running_while_the_session_lives() {
-        let value = worker_status_with_session(true);
+        let value = worker_status_with_session(true, false, false);
         for module in ["vpn", "transport", "dns", "tun"] {
             assert_eq!(
                 value["modules"][module],
@@ -515,6 +535,24 @@ mod tests {
         assert_eq!(value["modules"]["dpi"], serde_json::json!("unavailable"));
         // Форма wire НЕ меняется (PROJECT решение 4).
         assert_eq!(value["mode"], serde_json::json!("service"));
+        assert!(value.get("config").is_none());
+    }
+
+    /// DPI-признак НЕЗАВИСИМ (срез 12-13, AGENTS §2): движок
+    /// исполняется → `dpi` — `running` НЕЗАВИСИМО от сессии;
+    /// отказ plane → `failed`; сессия при этом живёт.
+    #[test]
+    fn status_reports_the_dpi_plane_independently() {
+        // Движок исполняется.
+        let value = worker_status_with_session(true, true, false);
+        assert_eq!(value["modules"]["dpi"], serde_json::json!("running"));
+        assert_eq!(value["modules"]["vpn"], serde_json::json!("running"));
+        // Plane отказал (доставка/движок) — честно `failed`,
+        // сессия продолжается.
+        let value = worker_status_with_session(true, false, true);
+        assert_eq!(value["modules"]["dpi"], serde_json::json!("failed"));
+        assert_eq!(value["modules"]["vpn"], serde_json::json!("running"));
+        // Форма wire НЕ меняется (PROJECT решение 4).
         assert!(value.get("config").is_none());
     }
 

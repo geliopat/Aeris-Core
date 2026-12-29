@@ -1073,6 +1073,102 @@ impl DpiModule for WindowsDpiModule {
 }
 
 // ---------------------------------------------------------------------------
+// the WinDivert delivery resolution (стадия 4, срез 12-13)
+// ---------------------------------------------------------------------------
+
+/// The WinDivert.dll resolution source (diagnostics label only —
+/// never the full path in the summary posture; the boundary errors
+/// carry it when they refuse — the wintun precedent
+/// [`WintunSource`](crate::tun_wg_command::WintunSource)).
+#[cfg(windows)]
+pub(crate) enum WindDivertSource {
+    /// The `AERIS_WINDIVERT_DLL` diagnostic override (the live-gate
+    /// precedent).
+    Env,
+    /// The deployment shape: `WinDivert.dll` beside the executable
+    /// (the R10-D3 distribution form).
+    BesideExe,
+    /// The loader default (restricted search: application directory,
+    /// system32 — anti DLL-hijack).
+    SystemDefault,
+}
+
+#[cfg(windows)]
+impl WindDivertSource {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Env => "AERIS_WINDIVERT_DLL",
+            Self::BesideExe => "executable directory",
+            Self::SystemDefault => "system search path",
+        }
+    }
+}
+
+/// TOFU pin store root (R10-D2, wintun precedent WINTUN-SEC-1):
+/// `%LOCALAPPDATA%\Aeris\windivert`. One pin per load source — the
+/// beside-exe and system-default DLLs may legitimately differ
+/// (versions), and each source pins what it sees. `None` when
+/// LOCALAPPDATA is missing: the pinned load paths then refuse
+/// (fail-closed, no silent degradation to an unpinned load).
+#[cfg(windows)]
+fn windivert_pin_file(source: &str) -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    if base.is_empty() {
+        return None;
+    }
+    Some(
+        std::path::PathBuf::from(base)
+            .join("Aeris")
+            .join("windivert")
+            .join(format!("{source}.sha256")),
+    )
+}
+
+/// Resolve the WinDivert library: env override → beside-exe → loader
+/// default (the first hit wins; every miss falls through — a missing
+/// beside-exe DLL is not an error, the deployment simply is not
+/// there). The chain mirrors [`resolve_wintun_library`] (the wintun
+/// precedent, WINTUN-SEC-1 / R10-D2).
+///
+/// File-based paths are TOFU-pinned: the SHA-256 of the DLL file is
+/// recorded on first trusted use and compared on every subsequent
+/// load; a mismatch or an unavailable pin store refuses
+/// (fail-closed). The `AERIS_WINDIVERT_DLL` env override stays
+/// unpinned by design — it is the documented diagnostics/live-gate
+/// precedent (the operator explicitly names the file).
+#[cfg(windows)]
+pub(crate) fn resolve_windivert_library()
+-> Result<(aeris_windivert::WinDivertLibrary, WindDivertSource), String> {
+    if let Some(path) = std::env::var_os("AERIS_WINDIVERT_DLL") {
+        let library = aeris_windivert::WinDivertLibrary::load_from(std::path::Path::new(&path))
+            .map_err(|err| format!("AERIS_WINDIVERT_DLL: {err}"))?;
+        return Ok((library, WindDivertSource::Env));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join("WinDivert.dll");
+        if candidate.exists() {
+            // The file IS there: it must pass the TOFU pin (or record
+            // it on first trusted use). A refusal does NOT fall
+            // through to the system path — masking a
+            // broken/substituted beside-exe DLL with a different
+            // version would be surprising (the wintun precedent).
+            let pin = windivert_pin_file("beside-exe")
+                .ok_or("WinDivert.dll TOFU pin store unavailable (LOCALAPPDATA missing)")?;
+            let library = aeris_windivert::WinDivertLibrary::load_pinned(&candidate, &pin)
+                .map_err(|err| format!("WinDivert.dll (executable directory): {err}"))?;
+            return Ok((library, WindDivertSource::BesideExe));
+        }
+    }
+    let pin = windivert_pin_file("system-default")
+        .ok_or("WinDivert.dll TOFU pin store unavailable (LOCALAPPDATA missing)")?;
+    let library = aeris_windivert::WinDivertLibrary::load_default_with_tofu(&pin)
+        .map_err(|err| format!("WinDivert.dll unavailable: {err}"))?;
+    Ok((library, WindDivertSource::SystemDefault))
+}
+
+// ---------------------------------------------------------------------------
 // tests (D-54: the recording fakes drive the lifecycle without the
 // OS; the production shapes ride the Windows gate below)
 // ---------------------------------------------------------------------------
@@ -2233,5 +2329,52 @@ mod tests {
             VpnStartupOutcome::PhaseFailed(_) => {}
             other => panic!("the phase failure expected, got {other:?}"),
         }
+    }
+
+    // ===== The WinDivert delivery resolution (стадия 4, срез 12-13:
+    // labels/pin-store shape — без OS-эффектов; сам загрузчик жив
+    // за live-гейтом AERIS_WINDIVERT_DLL) =====
+
+    /// The diagnostics labels stay stable (the summary posture —
+    /// never the full path).
+    #[cfg(windows)]
+    #[test]
+    fn the_windivert_source_labels_are_stable() {
+        assert_eq!(WindDivertSource::Env.label(), "AERIS_WINDIVERT_DLL");
+        assert_eq!(WindDivertSource::BesideExe.label(), "executable directory");
+        assert_eq!(
+            WindDivertSource::SystemDefault.label(),
+            "system search path"
+        );
+    }
+
+    /// The pin-store shape rides the wintun precedent (D-28
+    /// per-user): `%LOCALAPPDATA%\Aeris\windivert\<source>.sha256`.
+    #[cfg(windows)]
+    #[test]
+    fn the_windivert_pin_file_rides_the_per_user_store() {
+        if std::env::var_os("LOCALAPPDATA").is_none() {
+            eprintln!("skip: LOCALAPPDATA missing (the pin store refuses — fail-closed)");
+            return;
+        }
+        let pin = windivert_pin_file("beside-exe").expect("the store resolves");
+        assert!(
+            pin.ends_with(r"Aeris\windivert\beside-exe.sha256"),
+            "{}",
+            pin.display()
+        );
+    }
+
+    /// A missing DLL path refuses (the loader grammar — the same
+    /// call the env leg of the resolver makes; no env mutation, no
+    /// OS effects beyond the failed load).
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_windivert_path_refuses() {
+        let missing = std::env::temp_dir().join("aeris-core-test-absent-WinDivert.dll");
+        assert!(
+            aeris_windivert::WinDivertLibrary::load_from(&missing).is_err(),
+            "the absent DLL refuses"
+        );
     }
 }

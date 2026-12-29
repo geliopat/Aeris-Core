@@ -34,7 +34,18 @@
 //!    ставит `RUNNING` ПРЕД запуском лупа, `IDLE` — на выходе;
 //!    грубая честная форма без переходных кодов — опрос службы
 //!    грубый); `service_mode::worker_status` читает его (форма
-//!    wire НЕ меняется — PROJECT-решение 4).
+//!    wire НЕ меняется — PROJECT-решение 4);
+//! 4. **DPI-планирование (срез 12-13)**: `DpiOwner` живёт ВНУТРИ
+//!    потока-сессии (поколение = сессия): наблюдатель —
+//!    `WorkerSession::dpi_observer()` (ячейка `plane_cell`,
+//!    потребление — tick-грид лупа, 12-12-i); WinDivert-библиотека
+//!    — `resolve_windivert_library` (территория композиции
+//!    `core_root`); статус DPI — НЕЗАВИСИМЫЙ (`dpi_running` /
+//!    `dpi_failed` в ручке; AGENTS §2 «VPN/DPI независимы»):
+//!    отказ резолвера/движка — DPI честно `failed`, сессия
+//!    продолжается; невалидная форма `zapret:` — честный отказ
+//!    сессии (конфиг-ошибка видима); нет секции — модуль НЕ
+//!    ставится (kill-switch прецедент), DPI честно `unavailable`.
 //!
 //! # Boundaries (задокументированы, НЕ выдуманы)
 //!
@@ -44,7 +55,9 @@
 //! - LAN-проба `assemble_dns` — 12-14 (документ с `lan`-маркером
 //!   отказывает честно до её появления);
 //! - доставка wintun.dll — этап 15 (до неё разрешение библиотеки
-//!   отказывает — честный скап);
+//!   отказывает — честный скап); доставка WinDivert.dll + драйвера
+//!   `WinDivert64.sys` — R10-D3 (до неё резолвер отказывает — DPI
+//!   честно `failed`, сессия продолжается);
 //! - живой прогон с трафиком — ТОЛЬКО после согласования
 //!   владельца (FlClashZ): офлайн-тесты этого модуля не создают
 //!   адаптеров (конфиг-гейты — до OS-эффектов; спавнер — шов).
@@ -58,14 +71,17 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use aeris_config::ConfigDocument;
+use aeris_dpi::lua_runtime::DlogSink;
 use aeris_tun::{
     DEFAULT_TUN_MTU, DeviceStartRequest, IphlpapiInterfaceOps, RandomIss, TcpTerminationProfile,
     TcpTerminator, WfpRuntimeSession, WintunTunDevice, resolve_device_name,
 };
 
+use crate::core_root::{ModuleState, WindowsDpiModule, resolve_windivert_library};
 use crate::dns_bundle::compose_resolver_injections;
 use crate::dns_config::map_from_document;
 use crate::dns_pipeline::assemble_dns;
+use crate::dpi_runtime::DpiOwner;
 use crate::node_composition::compose_nodes;
 use crate::tun_bridge::VlessTunDialer;
 use crate::tun_command::map_raw_tun;
@@ -76,12 +92,20 @@ use crate::tun_wg_command::resolve_wintun_library;
 use crate::vpn_session_builder::{assemble_vpn_session, resolve_vpn_host_probes};
 use crate::worker_runtime::drive_live_session;
 use crate::worker_session::WorkerSession;
+use crate::zapret_outbound::{CoreLogSink, ZapretSettings};
 
 /// The coarse honest state codes (переходные коды не вводятся —
 /// опрос службы грубый; [`RuntimeModuleState`](aeris_ipc::runtime::
 /// RuntimeModuleState)-маппинг читает только этот признак).
 const STATE_IDLE: u8 = 0;
 const STATE_RUNNING: u8 = 1;
+
+/// The coarse honest DPI state codes (срез 12-13 — НЕЗАВИСИМЫЙ
+/// признак: DPI-движок — равный компонент сессии, AGENTS §2;
+/// маппинг `service_mode::worker_status` читает этот признак).
+const DPI_STATE_ABSENT: u8 = 0;
+const DPI_STATE_RUNNING: u8 = 1;
+const DPI_STATE_FAILED: u8 = 2;
 
 // ---------------------------------------------------------------------------
 // the direction handle
@@ -92,6 +116,7 @@ const STATE_RUNNING: u8 = 1;
 pub struct TunDirectionHandle {
     sink: Sender<Arc<ConfigDocument>>,
     state: Arc<AtomicU8>,
+    dpi: Arc<AtomicU8>,
 }
 
 impl TunDirectionHandle {
@@ -108,6 +133,19 @@ impl TunDirectionHandle {
     pub fn session_running(&self) -> bool {
         self.state.load(Ordering::Acquire) == STATE_RUNNING
     }
+
+    /// The coarse honest DPI state (срез 12-13 — НЕЗАВИСИМЫЙ
+    /// признак): ZAPRET-движок исполняется ПРЯМО СЕЙЧАС.
+    pub fn dpi_running(&self) -> bool {
+        self.dpi.load(Ordering::Acquire) == DPI_STATE_RUNNING
+    }
+
+    /// The honest DPI failure: секция `zapret:` присутствует, но
+    /// plane отказал (доставка/движок) — сессия продолжается
+    /// (AGENTS §2 независимость; маппинг статуса — `failed`).
+    pub fn dpi_failed(&self) -> bool {
+        self.dpi.load(Ordering::Acquire) == DPI_STATE_FAILED
+    }
 }
 
 /// Spawn the direction: (ручка, поток-директор). The owner thread
@@ -116,12 +154,21 @@ impl TunDirectionHandle {
 pub fn spawn_tun_direction() -> (TunDirectionHandle, JoinHandle<()>) {
     let (tx, rx) = channel::<Arc<ConfigDocument>>();
     let state = Arc::new(AtomicU8::new(STATE_IDLE));
+    let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
     let thread_state = Arc::clone(&state);
+    let thread_dpi = Arc::clone(&dpi_state);
     let owner = std::thread::Builder::new()
         .name("aeris-tun-direction".to_owned())
-        .spawn(move || director_loop(rx, thread_state, production_spawner))
+        .spawn(move || director_loop(rx, thread_state, thread_dpi, production_spawner))
         .expect("the direction thread spawns (fail-visible — the tun_runtime::start precedent)");
-    (TunDirectionHandle { sink: tx, state }, owner)
+    (
+        TunDirectionHandle {
+            sink: tx,
+            state,
+            dpi: dpi_state,
+        },
+        owner,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -135,9 +182,13 @@ pub fn spawn_tun_direction() -> (TunDirectionHandle, JoinHandle<()>) {
 /// `spawn_session` — ДЖЕНЕРИК-ШОВ (D-54): прод спавнит
 /// поток-владельца ([`production_spawner`]); тесты инъецируют
 /// фейковую сессию (порядок детерминирован без OS-эффектов).
-fn director_loop<F>(rx: Receiver<Arc<ConfigDocument>>, state: Arc<AtomicU8>, mut spawn_session: F)
-where
-    F: FnMut(Arc<ConfigDocument>, StopHandle, Arc<AtomicU8>) -> JoinHandle<()>,
+fn director_loop<F>(
+    rx: Receiver<Arc<ConfigDocument>>,
+    state: Arc<AtomicU8>,
+    dpi_state: Arc<AtomicU8>,
+    mut spawn_session: F,
+) where
+    F: FnMut(Arc<ConfigDocument>, StopHandle, Arc<AtomicU8>, Arc<AtomicU8>) -> JoinHandle<()>,
 {
     let mut current: Option<(StopHandle, JoinHandle<()>)> = None;
     while let Ok(document) = rx.recv() {
@@ -146,7 +197,12 @@ where
             let _ = join.join();
         }
         let stop = StopHandle::new();
-        let join = spawn_session(document, stop.clone(), Arc::clone(&state));
+        let join = spawn_session(
+            document,
+            stop.clone(),
+            Arc::clone(&state),
+            Arc::clone(&dpi_state),
+        );
         current = Some((stop, join));
     }
     // The channel closed (воркер-экзит): стоп последней сессии.
@@ -164,23 +220,30 @@ fn production_spawner(
     document: Arc<ConfigDocument>,
     stop: StopHandle,
     state: Arc<AtomicU8>,
+    dpi_state: Arc<AtomicU8>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("aeris-tun-session".to_owned())
-        .spawn(move || session_thread(document, stop, state))
+        .spawn(move || session_thread(document, stop, state, dpi_state))
         .expect("the session thread spawns (fail-visible — the tun_runtime::start precedent)")
 }
 
 /// The session thread body: результат сессии — структурная
 /// диагностика (причины НЕ содержат значений профиля); состояние
-/// чествует `IDLE` на выходе (нормальный путь; директор дублирует
-/// `IDLE` как страховку).
-fn session_thread(document: Arc<ConfigDocument>, stop: StopHandle, state: Arc<AtomicU8>) {
-    match run_session(&document, &stop, &state) {
+/// чествует `IDLE`/DPI `ABSENT` на выходе (нормальный путь;
+/// директор дублирует `IDLE` как страховку).
+fn session_thread(
+    document: Arc<ConfigDocument>,
+    stop: StopHandle,
+    state: Arc<AtomicU8>,
+    dpi_state: Arc<AtomicU8>,
+) {
+    match run_session(&document, &stop, &state, &dpi_state) {
         Ok(()) => {}
         Err(reason) => eprintln!("aeris-core: the TUN session refused: {reason}"),
     }
     state.store(STATE_IDLE, Ordering::Release);
+    dpi_state.store(DPI_STATE_ABSENT, Ordering::Release);
 }
 
 // ---------------------------------------------------------------------------
@@ -198,6 +261,7 @@ fn run_session(
     document: &ConfigDocument,
     stop: &StopHandle,
     state: &AtomicU8,
+    dpi_state: &AtomicU8,
 ) -> Result<(), String> {
     // (0) The config gates (дешёвые — ДО OS-эффектов).
     let Some(section) = document.tun_section() else {
@@ -306,6 +370,58 @@ fn run_session(
         // The observer seam — отдельный под-срез (граница модуля).
         None,
     );
+
+    // (5b) The DPI plane (срез 12-13 — НЕЗАВИСИМЫЙ компонент
+    // сессии, AGENTS §2): владелец `DpiOwner` над прод-модулем;
+    // наблюдатель — ячейка плоскости сессии (потребление —
+    // tick-грид лупа, 12-12-i). Честные ветви (PROJECT-решение 3):
+    // нет секции — модуль НЕ ставится (kill-switch прецедент);
+    // отказ доставки/движка — DPI `failed`, сессия продолжается;
+    // невалидная форма — честный отказ сессии (конфиг-ошибка
+    // видима, fail-closed).
+    let dpi_owner = match ZapretSettings::from_document(document) {
+        Err(error) => return Err(format!("the zapret section: {error}")),
+        Ok(None) => None,
+        Ok(Some(_)) => {
+            match resolve_windivert_library() {
+                Err(message) => {
+                    eprintln!(
+                        "aeris-core: WinDivert.dll refused: {message}; the DPI plane stays down"
+                    );
+                    dpi_state.store(DPI_STATE_FAILED, Ordering::Release);
+                    None
+                }
+                Ok((library, source)) => {
+                    eprintln!("aeris-core: WinDivert.dll: {}", source.label());
+                    let module = WindowsDpiModule::new(
+                        library,
+                        Arc::new(CoreLogSink::new()) as Arc<dyn DlogSink>,
+                    );
+                    let mut owner = DpiOwner::new(Box::new(module));
+                    owner.set_observer(Some(session.dpi_observer()));
+                    match owner.apply_document(document) {
+                        Ok(_) if owner.state() == ModuleState::Running => {
+                            dpi_state.store(DPI_STATE_RUNNING, Ordering::Release);
+                            eprintln!("aeris-core: the DPI plane is up");
+                        }
+                        Ok(_) => {
+                            // Теоретическая ветка (свежий владелец +
+                            // присутствующая секция = `Started`);
+                            // честный статус читает состояние модуля.
+                            dpi_state.store(DPI_STATE_ABSENT, Ordering::Release);
+                        }
+                        Err(error) => {
+                            dpi_state.store(DPI_STATE_FAILED, Ordering::Release);
+                            eprintln!(
+                                "aeris-core: the DPI engine refused: {error}; the session continues without the DPI plane"
+                            );
+                        }
+                    }
+                    Some(owner)
+                }
+            }
+        }
+    };
     let mut terminator = TcpTerminator::new(
         RandomIss,
         TcpTerminationProfile::default(),
@@ -346,6 +462,16 @@ fn run_session(
             outcome.report.iface_apply, outcome.report.firewall_apply, outcome.report.loop_ran
         );
     }
+
+    // The DPI stow (после лупа — PROJECT-решение 1: WinDivert-
+    // фильтры НЕЗАВИСИМЫ от адаптера; «адаптер ПОСЛЕДНЕЕ» —
+    // дисциплина ресурсов `drive_live_session`). Провал стоу —
+    // честная диагностика (движок мог пережить сессию — видно).
+    if let Some(mut owner) = dpi_owner
+        && let Err(error) = owner.close()
+    {
+        eprintln!("aeris-core: the DPI stow failed: {error}");
+    }
     Ok(())
 }
 
@@ -374,11 +500,13 @@ mod tests {
             _document: Arc<ConfigDocument>,
             stop: StopHandle,
             _state: Arc<AtomicU8>,
+            dpi_state: Arc<AtomicU8>,
         ) -> JoinHandle<()> {
             let log = Arc::clone(&self.log);
             let notify = self.notify.clone();
             let index = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
             std::thread::spawn(move || {
+                dpi_state.store(DPI_STATE_RUNNING, Ordering::Release);
                 let _ = notify.send(format!("start:{index}"));
                 while !stop.is_stopped() {
                     std::thread::sleep(Duration::from_millis(5));
@@ -386,6 +514,7 @@ mod tests {
                 log.lock()
                     .expect("the log lock")
                     .push(format!("stop:{index}"));
+                dpi_state.store(DPI_STATE_ABSENT, Ordering::Release);
             })
         }
     }
@@ -410,18 +539,28 @@ mod tests {
         // обёртка над телом.
         let state = Arc::new(AtomicU8::new(STATE_IDLE));
         let thread_state = Arc::clone(&state);
+        let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
+        let thread_dpi = Arc::clone(&dpi_state);
         let (tx, rx) = channel::<Arc<ConfigDocument>>();
         let owner = {
             let spawner = spawner;
             std::thread::spawn(move || {
-                director_loop(rx, thread_state, |document, stop, state| {
-                    spawner.body(document, stop, state)
-                })
+                director_loop(
+                    rx,
+                    thread_state,
+                    thread_dpi,
+                    |document, stop, state, dpi| spawner.body(document, stop, state, dpi),
+                )
             })
         };
 
         tx.send(document("mode: rule\n")).expect("send");
         assert_eq!(notify_rx.recv().expect("notify"), "start:1");
+        assert_eq!(
+            dpi_state.load(Ordering::Acquire),
+            DPI_STATE_RUNNING,
+            "the DPI-атомик проходит сквозь генерации"
+        );
         // К моменту `start:2` директор уже JOIN'нул первую сессию
         // (её `stop:1` гарантированно в логе — дедерминизм через
         // join, не через сон).
@@ -440,6 +579,11 @@ mod tests {
             vec!["stop:1".to_owned(), "stop:2".to_owned()]
         );
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
+        assert_eq!(
+            dpi_state.load(Ordering::Acquire),
+            DPI_STATE_ABSENT,
+            "после стопа последней сессии DPI честно ABSENT"
+        );
     }
 
     /// Директор без документов: закрытие канала — выход; состояние
@@ -448,12 +592,15 @@ mod tests {
     fn dropping_the_sink_ends_the_director() {
         let state = Arc::new(AtomicU8::new(STATE_IDLE));
         let thread_state = Arc::clone(&state);
+        let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
+        let thread_dpi = Arc::clone(&dpi_state);
         let (tx, rx) = channel::<Arc<ConfigDocument>>();
         let owner = std::thread::spawn(move || {
             director_loop(
                 rx,
                 thread_state,
-                |_document, _stop, _state| -> JoinHandle<()> {
+                thread_dpi,
+                |_document, _stop, _state, _dpi| -> JoinHandle<()> {
                     panic!("no documents — the spawner stays idle")
                 },
             )
@@ -470,8 +617,14 @@ mod tests {
         let doc = document("mode: rule\n");
         let stop = StopHandle::new();
         let state = AtomicU8::new(STATE_IDLE);
-        run_session(&doc, &stop, &state).expect("skip is ok");
+        let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
+        run_session(&doc, &stop, &state, &dpi_state).expect("skip is ok");
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
+        assert_eq!(
+            dpi_state.load(Ordering::Acquire),
+            DPI_STATE_ABSENT,
+            "DPI-модуль не ставится вне сессии"
+        );
     }
 
     /// Конфиг-гейт: `tun.enable: false` — честный скап.
@@ -480,7 +633,28 @@ mod tests {
         let doc = document("mode: rule\ntun:\n  enable: false\n");
         let stop = StopHandle::new();
         let state = AtomicU8::new(STATE_IDLE);
-        run_session(&doc, &stop, &state).expect("skip is ok");
+        let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
+        run_session(&doc, &stop, &state, &dpi_state).expect("skip is ok");
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
+    }
+
+    /// DPI-порядок гейтов (срез 12-13): документ С `zapret:`-секцией
+    /// но БЕЗ tun-секции / при выключенном tun — DPI-движок НЕ
+    /// ставится (DPI — компонент СЕССИИ; сессии нет — планирования
+    /// нет), статус честно ABSENT. Детерминированно: конфиг-гейты
+    /// СРАБАТЫВАЮТ до резолвера WinDivert (ДО OS-эффектов).
+    #[test]
+    fn a_zapret_section_without_a_session_installs_no_engine() {
+        let doc = document("mode: rule\n\nzapret: {}\n");
+        let stop = StopHandle::new();
+        let state = AtomicU8::new(STATE_IDLE);
+        let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
+        run_session(&doc, &stop, &state, &dpi_state).expect("skip is ok");
+        assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
+        assert_eq!(
+            dpi_state.load(Ordering::Acquire),
+            DPI_STATE_ABSENT,
+            "вне сессии DPI-планирования нет (даже с zapret-секцией)"
+        );
     }
 }
