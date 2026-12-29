@@ -970,7 +970,7 @@ RawConfig переписан под факт 11-6), §7 (DPI — 🟡→✅, к�
 
 **Сводный перечень хвостов этапа 12** (границы срезов этапа 11 —
 журналы 11-1c..11-6; ROADMAP:18 «12 | API/IPC/служба/CLI»):
-- CLI-команды ядра / служба `AerisCore` / IPC-диспетчеризация
+- CLI-команды ядра / служба `AerisSvc` / IPC-диспетчеризация
   (`aeris-ipc` — все модули честно `unavailable`, dispatch.rs:196;
   `CoreRoot::states()` — снимок для будущего `status.get`);
 - `write-to-system` (элевация — STATUS; NTP и вообще);

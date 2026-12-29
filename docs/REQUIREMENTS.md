@@ -36,7 +36,7 @@
 | DPI-05 | Separate network profile, diagnostics, driver/anticheat compatibility without interference, resource updates | ARCHITECTURE §6; real Windows |
 | IPC-01 | Clash REST/WS + versioned native API/Named Pipes MessagePack, JSON external, capabilities/events | ARCHITECTURE §7; contracts |
 | IPC-02 | Local default, remote off, token/ACL/read/operator/admin/custom, separate privileged auth | ARCHITECTURE §7; security |
-| SYS-01 | Rust service AerisCore, headless/portable, watchdog/backoff/safe mode, minimal privilege | ARCHITECTURE §1,8; recovery |
+| SYS-01 | Rust service AerisSvc, headless/portable, watchdog/backoff/safe mode, minimal privilege | ARCHITECTURE §1,8; recovery |
 | SYS-02 | aeris from pwsh PATH, no collision with GUI, CLI commands/JSON/help/completion/errors, concurrent GUI/CLI | ARCHITECTURE §1; installed/portable |
 | SYS-03 | LocalAppData/portable/ProgramData boundaries, DPAPI, atomic settings/history; no total backup | ARCHITECTURE §7; persistence |
 | OBS-01 | Separate logs/metrics, limits/defaults/redaction, nonblocking buffers, history opt-in, scrubbed export | ARCHITECTURE §7, DEFAULTS |

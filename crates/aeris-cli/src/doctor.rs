@@ -203,7 +203,7 @@ fn endpoint_check(pipe: Option<&str>) -> Check {
             format!("endpoint '{pipe_name}': not reachable"),
             vec![
                 format!("diagnostic: {} [{}]", error.message, error.code_name()),
-                "hint: install/start the AerisCore service (slice 12-3) or run the core in \
+                "hint: install/start the AerisSvc service (slice 12-3) or run the core in \
                  standalone mode hosting endpoint A"
                     .to_owned(),
             ],

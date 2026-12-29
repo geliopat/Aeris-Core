@@ -15,7 +15,7 @@ Aeris — самостоятельный клиент Windows для VPN, мар
 | Клиент | Aeris, `Aeris.exe` |
 | Ядро | Aeris Core, `aeris-core.exe` |
 | CLI | `aeris` из любой директории PowerShell; отдельная команда-обёртка, без alias `clash` |
-| Служба | `AerisCore` |
+| Служба | `AerisSvc` (D-62; ранее `AerisCore`) |
 | Репозитории | `Aeris-Core`, `Aeris`, `Aeris-Resources` |
 | URI | `aeris://` |
 | Данные установленного клиента | `%LOCALAPPDATA%\Aeris` |

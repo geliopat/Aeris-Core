@@ -46,7 +46,7 @@ pub enum ClientKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RunMode {
-    /// `AerisCore` service hosts the client endpoint and supervises the core.
+    /// `AerisSvc` service hosts the client endpoint and supervises the core.
     Service,
     /// The core hosts the endpoint itself; privileged features are unavailable.
     Standalone,

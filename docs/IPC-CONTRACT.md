@@ -11,11 +11,11 @@
 | GUI | `Aeris.exe` (WinUI 3, `asInvoker`) | пользователь | отображение и команды через IPC; сетевое управление напрямую не выполняет |
 | CLI | `aeris` (обёртка из PATH) | пользователь | команды и диагностика через IPC; не запускает второе ядро |
 | Ядро | `aeris-core.exe` (Rust) | см. режимы | все сетевые модули: config/transport/TLS/protocol/DNS/routing/TUN/DPI |
-| Служба | `AerisCore` (Windows service) | LocalSystem | жизненный цикл ядра, привилегированные операции (драйверы, WFP/Kill Switch, маршруты), клиентский вход |
+| Служба | `AerisSvc` (Windows service; D-62 — имя переименовано с `AerisCore`, чтобы не путать с бинарём ядра `aeris-core.exe`) | LocalSystem | жизненный цикл ядра, привилегированные операции (драйверы, WFP/Kill Switch, маршруты), клиентский вход |
 
 Режимы запуска ядра:
 
-- **service** — служба `AerisCore` создаёт клиентский endpoint и endpoint управления ядром, запускает `aeris-core.exe` дочерним процессом и контролирует его (watchdog, backoff, safe mode — SYS-01). GUI и CLI подключаются к службе. Служба — единственная точка входа: единый экземпляр ядра, сериализация операций, ACL в одном месте.
+- **service** — служба `AerisSvc` создаёт клиентский endpoint и endpoint управления ядром, запускает `aeris-core.exe` дочерним процессом и контролирует его (watchdog, backoff, safe mode — SYS-01). GUI и CLI подключаются к службе. Служба — единственная точка входа: единый экземпляр ядра, сериализация операций, ACL в одном месте.
 - **standalone** — служба не установлена/не запущена (portable, отладка). `aeris-core.exe` сам размещает клиентский endpoint с DACL текущего пользователя. Привилегированные функции (драйверы, WFP, kill switch) явно сообщаются как недоступные, без скрытого elevation и без молчаливой подмены поведения.
 - **headless** — служба без консольной сессии: клиентский endpoint доступен только SYSTEM/Administrators; GUI в такой сессии не подключается (корректно: нет пользователя).
 
@@ -218,12 +218,12 @@ Error {
 ## 10. Что остаётся за пределами v1 skeleton
 
 - Endpoint C (Clash REST/WS, external JSON, token) — этап 12 (IPC-01/IPC-02 полностью).
-- Служба `AerisCore` как Windows service, endpoint B, recovery/safe mode — этап 12 (SYS-01). В skeleton реализуются: контракты, сервер/клиент pipes с DACL, вертикальный срез на in-memory ProfileStore, mock-клиент, тесты (loopback, ACL-отказ, обрыв, отмена, конкурентность, handshake версий, backpressure).
+- Служба `AerisSvc` как Windows service, endpoint B, recovery/safe mode — этап 12 (SYS-01). В skeleton реализуются: контракты, сервер/клиент pipes с DACL, вертикальный срез на in-memory ProfileStore, mock-клиент, тесты (loopback, ACL-отказ, обрыв, отмена, конкурентность, handshake версий, backpressure).
 - Реальные модули VPN/DNS/DPI/TUN — этапы 4–11; их методы в контракте возвращают честный `ModuleUnavailable` до реализации.
 
 ## English summary
 
-- Trust boundaries: untrusted GUI/CLI (console user), privileged service `AerisCore` (LocalSystem) as the single trusted front door in service mode; core `aeris-core.exe` reachable only via SYSTEM-only pipe B; standalone core hosts the same client contract with explicit "privileged features unavailable" reporting.
+- Trust boundaries: untrusted GUI/CLI (console user), privileged service `AerisSvc` (LocalSystem) as the single trusted front door in service mode; core `aeris-core.exe` reachable only via SYSTEM-only pipe B; standalone core hosts the same client contract with explicit "privileged features unavailable" reporting.
 - Transport: message-mode Named Pipes, versioned names (`aeris.api.v1`, `aeris.core.v1`), 4 MiB frame cap, bounded accept queue. ACL enforced by the OS DACL: SYSTEM + Administrators + console-session user SID; re-derived on session change.
 - Wire format: MessagePack envelopes (Hello/Invoke/Cancel/Subscribe/Ping vs HelloOk/HelloReject/Result/Event/Pong) with correlation ids, typed errors without secrets (redaction rules), strict enum/method allowlist, additive-only field evolution within v1.
 - Reliability: client deadlines (15 s default), server execution deadlines, cancellation via correlation id, heartbeat, two event lanes (control immediate, bulk drop-oldest with dropped-counter), exponential-backoff reconnect without session resume in v1, graceful GUI degradation. Deadlines, heartbeat and automatic reconnect are contract design not enforced in the skeleton (see the skeleton status note in §6); cancellation and the two-lane backpressure are enforced.

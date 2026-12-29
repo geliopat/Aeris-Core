@@ -9,7 +9,7 @@ Aeris.exe (WinUI 3, непривилегированный GUI)     aeris (CLI �
                   |                                  |
                   +--------- Named Pipes ------------+
                                   |
-                        AerisCore (служба Windows)
+                        AerisSvc  (служба Windows)
                                   |
                          aeris-core.exe (Rust)
            +----------+----------+----------+----------+

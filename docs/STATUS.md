@@ -4367,7 +4367,7 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   --locked — 0 failed (CLI: 27 unit + 1 бинарь + 10 e2e, включая
   делегирование `config check` без сервера); check_docs=0;
   `cargo deny check` — ok (exit 0).
-- **Далее:** 12-3 (служба `AerisCore`); 12-4 (Fwpm-шов WFP-сирот) —
+- **Далее:** 12-3 (служба `AerisSvc`); 12-4 (Fwpm-шов WFP-сирот) —
   параллельно. TREK A (D-50) — ожидание владельца.
 
 ## 29.12.2026 — Срез 12-2c: broadcast `config`-событий (решение D-61)
@@ -4388,6 +4388,22 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   мутатору) остаётся валидным; CLI e2e `events` не затронут.
 - **Гейты:** fmt=0; clippy --all-targets -D warnings=0; cargo test
   --locked — 0 failed; check_docs=0; `cargo deny check` — ok.
-- **Далее:** 12-3 (служба `AerisCore`); 12-4 (Fwpm-шов WFP-сирот) —
+- **Далее:** 12-3 (служба `AerisSvc`); 12-4 (Fwpm-шов WFP-сирот) —
   параллельно. TREK A (D-50) — ожидание владельца.
+
+## 29.12.2026 — Решение D-62: имя службы `AerisCore` → `AerisSvc`
+
+- **Решение владельца** (подготовка среза 12-3): имя службы Windows
+  переименовано `AerisCore` → **`AerisSvc`** (display name —
+  «Aeris Core»), чтобы не путалось с бинарём ядра `aeris-core.exe`.
+  Служба и ядро остаются разными процессами (ARCHITECTURE §1).
+- Переименованы все актуальные упоминания: AGENTS §2,
+  SPECIFICATION §2, IPC-CONTRACT §1/§10 (+English summary),
+  REQUIREMENTS SYS-01, ARCHITECTURE §1 (схема), PARITY §12.2,
+  комментарии кода (`aeris-ipc/contract.rs`, подсказка
+  `aeris-cli/doctor.rs`). Исторические записи (секция D-27, журналы
+  этапов 10/11) сохранены без правок.
+- DECISIONS: D-62 (реестр + секция). Гейты: fmt=0;
+  clippy -D warnings=0; test --locked — 0 failed; check_docs=0;
+  deny=0.
 
