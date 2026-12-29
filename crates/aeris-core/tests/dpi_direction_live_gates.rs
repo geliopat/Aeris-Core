@@ -82,13 +82,16 @@ fn windivert_prerequisite() -> bool {
 }
 
 /// The gated document: pid-scoped device name (коллизий нет), IPv6
-/// OFF, documentation-range маршруты, kill-switch ЯВНО выключен,
-/// `zapret: {}` — минимальные D-55 дефолты (движок ставится).
+/// OFF, documentation-range маршруты, kill-switch ЯВНО выключен;
+/// `zapret:` — МИНИМАЛЬНАЯ валидная форма (одна стратегия с
+/// портовым токеном — прецедент `zapret_runtime_live_gates`: без
+/// портового/сыревого токена фильтр-конструкция честно отказывает;
+/// узкий захват 443 keeps живой трафик минимальным).
 fn gated_doc(device_name: &str) -> ConfigDocument {
     ConfigDocument::parse(format!(
         "mode: rule\n\n\
          ipv6: false\n\n\
-         zapret: {{}}\n\n\
+         zapret:\n  strategies:\n    - {{id: gate, args: [\"--wf-tcp-in=443\"]}}\n\n\
          proxies:\n  - {{name: node-a, type: socks5, server: 192.0.2.10, port: 1080}}\n\
          proxy-groups:\n  - {{name: Final, type: select, proxies: [node-a]}}\n\n\
          rules:\n  - DOMAIN-SUFFIX,example.com,Final\n\n\
