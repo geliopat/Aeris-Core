@@ -11,8 +11,10 @@ aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
 
 # Async UDP exchange + the sync service loop (runtime I/O only, no crypto).
 # Same pinned version as the rest of the workspace; `net` (UdpSocket),
-# `time` (timeout/sleep), `rt` (spawn), `sync` (Notify).
-tokio = { version = "=1.54.1", default-features = false, features = ["net", "time", "rt", "sync"] }
+# `time` (timeout/sleep), `rt` (spawn), `sync` (Notify), `macros`
+# (`select!` in the service loop — the lib target declares it itself;
+# before 12-6c it rode the workspace feature unification only).
+tokio = { version = "=1.54.1", default-features = false, features = ["net", "time", "rt", "sync", "macros"] }
 
 # Typed errors without secret leakage (workspace convention).
 thiserror = "=2.0.18"

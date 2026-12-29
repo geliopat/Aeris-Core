@@ -12,6 +12,7 @@
 //! - response parsed with the local send time overwriting the echoed
 //!   `OriginTime` (the reference's OriginTime-overwrite quirk).
 
+use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use tokio::time::timeout;
 
 use crate::error::NtpError;
 use crate::offset;
+use crate::path::NtpPath;
 use crate::sntp::{self, Response};
 
 /// Exchange deadline (parity: reference `defaultTimeout = 5 * time.Second`).
@@ -28,7 +30,10 @@ pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Perform one SNTP exchange against `server` over the bound `socket`.
 ///
 /// `socket` must be bound (the reference dials a UDP connection; callers
-/// own the socket — test-friendly and reusable across updates).
+/// own the socket — test-friendly and reusable across updates). The
+/// public socket API is unchanged (the pre-12-6c shape); the exchange
+/// core rides the [`NtpPath`] seam underneath (12-6c — one mechanics
+/// source for the plain and the injected paths).
 ///
 /// # Errors
 ///
@@ -36,12 +41,47 @@ pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// when the exchange exceeds the 5-second deadline, [`NtpError::ShortResponse`]
 /// when the server answers with fewer than 48 bytes.
 pub async fn exchange(socket: &UdpSocket, server: SocketAddr) -> Result<Response, NtpError> {
-    timeout(EXCHANGE_TIMEOUT, exchange_inner(socket, server))
+    exchange_with(&mut SocketPath(socket), server).await
+}
+
+/// One SNTP exchange over an injected path (the 12-6c seam core): the
+/// deadline/quirk/parse semantics identical to [`exchange`] (the
+/// timeout wraps the whole exchange — the reference's one absolute
+/// socket deadline).
+///
+/// # Errors
+///
+/// The same as [`exchange`] (`Io` / `Timeout` / `ShortResponse`).
+pub async fn exchange_with<P: NtpPath>(
+    path: &mut P,
+    server: SocketAddr,
+) -> Result<Response, NtpError> {
+    timeout(EXCHANGE_TIMEOUT, exchange_with_inner(path, server))
         .await
         .map_err(|_| NtpError::Timeout)?
 }
 
-async fn exchange_inner(socket: &UdpSocket, server: SocketAddr) -> Result<Response, NtpError> {
+/// The borrowing adapter: the public [`exchange`] keeps its socket API
+/// over the path core (one mechanics source).
+struct SocketPath<'a>(&'a UdpSocket);
+
+impl NtpPath for SocketPath<'_> {
+    async fn send_request(&mut self, server: SocketAddr, request: &[u8]) -> io::Result<()> {
+        // The send count is not part of the seam contract (see
+        // `UdpPath` — the trait Output is `()`).
+        self.0.send_to(request, server).await?;
+        Ok(())
+    }
+
+    async fn recv_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.recv(buf).await
+    }
+}
+
+async fn exchange_with_inner<P: NtpPath>(
+    path: &mut P,
+    server: SocketAddr,
+) -> Result<Response, NtpError> {
     // 8 random bytes for the TransmitTime quirk field; on CSPRNG failure
     // fall back to the real send time encoded as Q32.32 (reference parity).
     let mut rnd = [0u8; 8];
@@ -67,13 +107,12 @@ async fn exchange_inner(socket: &UdpSocket, server: SocketAddr) -> Result<Respon
         sntp::build_request(&fallback)
     };
 
-    socket
-        .send_to(&request, server)
+    path.send_request(server, &request)
         .await
         .map_err(NtpError::io)?;
 
     let mut buf = [0u8; sntp::MSG_LEN];
-    let n = socket.recv(&mut buf).await.map_err(NtpError::io)?;
+    let n = path.recv_response(&mut buf).await.map_err(NtpError::io)?;
     let elapsed = send_instant.elapsed();
 
     if n < sntp::MSG_LEN {

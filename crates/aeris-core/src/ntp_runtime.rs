@@ -7,8 +7,11 @@
 //!
 //! - [`NtpOwner`] — the pure handle owner: `apply(settings, resolve,
 //!   spawn)` runs the ReCreate cycle (no change → [`NtpOutcome::Noop`];
-//!   disabled → the handle drops, the service stops; enabled + changed
-//!   → resolve, drop the previous handle BEFORE spawning the new one);
+//!   disabled → the handle drops, the service stops; a non-empty
+//!   `dialer-proxy` → [`NtpOutcome::DialerProxyDeferred`] — the honest
+//!   refusal while the chained dial stack composition (P3-E) has not
+//!   landed, 12-6c; enabled + changed → resolve, drop the previous
+//!   handle BEFORE spawning the new one);
 //! - [`resolve_system`] — the SYSTEM resolution (getaddrinfo — the OS
 //!   name path, NOT DoH: the chicken-and-egg discipline — NTP must
 //!   work BEFORE the DNS runtime lands; 12-6 PROJECT decision 2);
@@ -71,6 +74,16 @@ pub enum NtpOutcome {
     /// spawn guard returned `None` (the interval guard — the parity
     /// `ReCreateNTPService`).
     SpawnSkipped,
+    /// The settings carry a `dialer-proxy` name — the chained dial
+    /// stack (the «document → node templates + TLS» composition,
+    /// P3-E territory) has not landed: HONEST REFUSAL (the service
+    /// does NOT spawn instead of a silent direct fallback — the leak
+    /// discipline; the offset stays 0 = the system clock). The
+    /// previous handle stays (the fail-safe precedent), the settings
+    /// are recorded (no retry until the next change). The chained
+    /// binding completes with the composition (the documented
+    /// injection point — the `path` module docs).
+    DialerProxyDeferred,
 }
 
 /// The handle owner (D-54 seam: generic over `H` — the tests inject
@@ -121,6 +134,15 @@ impl<H> NtpOwner<H> {
         if !settings.enable {
             self.handle = None;
             return NtpOutcome::Stopped;
+        }
+        // (3.5) dialer-proxy: ЧЕСТНЫЙ ОТКАЗ до резолва (дайлить не
+        //      через что — композиция цепочного стека дайлера (P3-E)
+        //      не пришла; тихий прямой фолбэк НЕ делается —
+        //      дисциплина утечек). PREДЫДУЩИЙ хендл сохраняется
+        //      (fail-safe — дисциплина ResolveFailed), настройки
+        //      записаны (без ретрая до следующего изменения).
+        if !settings.dialer_proxy.is_empty() {
+            return NtpOutcome::DialerProxyDeferred;
         }
         // (4) включено + изменилось → резолв; провал → ПРЕДЫДУЩИЙ
         //     хендл сохраняется (fail-safe — дисциплина RuntimeHost).
@@ -258,6 +280,20 @@ mod tests {
             interval_minutes,
             dialer_proxy: String::new(),
             write_to_system: false,
+        }
+    }
+
+    /// The settings variant WITH a `dialer-proxy` name (12-6c — the
+    /// refusal branch input).
+    fn settings_with_proxy(
+        enable: bool,
+        server: &str,
+        interval_minutes: u64,
+        proxy: &str,
+    ) -> NtpSettings {
+        NtpSettings {
+            dialer_proxy: proxy.to_owned(),
+            ..settings(enable, server, interval_minutes)
         }
     }
 
@@ -455,6 +491,86 @@ mod tests {
         // Герметично (hosts-файл): localhost резолвится всегда —
         // системный путь доверяется, DoH НЕ используется (решение 2).
         assert!(resolve_system("localhost", 123).is_some());
+    }
+
+    #[test]
+    fn dialer_proxy_refuses_honestly_without_a_direct_fallback() {
+        // 12-6c: непустой dialer-proxy → DialerProxyDeferred (честный
+        // отказ): служба НЕ спавнит (тихий прямой фолбэк — дисциплина
+        // утечек); ПРЕДЫДУЩИЙ хендл сохраняется (fail-safe); настройки
+        // записаны (повторный тот же → Noop, без ретрая).
+        let journal = journal();
+        let mut owner = NtpOwner::<FakeHandle>::new();
+        // Сначала: прямые настройки (без прокси) → спавн.
+        assert_eq!(
+            owner.apply(
+                settings(true, "time.example", 30),
+                resolver(&journal, true),
+                spawner(&journal, 0)
+            ),
+            NtpOutcome::Spawned
+        );
+        // Изменение: появился dialer-proxy → честный отказ (хендл
+        // сохранён).
+        assert_eq!(
+            owner.apply(
+                settings_with_proxy(true, "time.example", 30, "proxy1"),
+                resolver(&journal, true),
+                spawner(&journal, 0)
+            ),
+            NtpOutcome::DialerProxyDeferred
+        );
+        assert!(owner.running(), "the previous handle stays (fail-safe)");
+        // Резолв после отказа НЕ вызывался (журнал — только первый
+        // цикл).
+        assert_eq!(journal_of(&journal), vec!["resolve:time.example", "spawn"]);
+        // Повторный тот же → Noop (настройки записаны, без ретрая).
+        assert_eq!(
+            owner.apply(
+                settings_with_proxy(true, "time.example", 30, "proxy1"),
+                resolver(&journal, true),
+                spawner(&journal, 0)
+            ),
+            NtpOutcome::Noop
+        );
+    }
+
+    #[test]
+    fn dialer_proxy_refusal_precedes_resolution() {
+        // Отказ происходит ДО резолва (дайлить не через что): свежий
+        // владелец + прокси-настройки → DialerProxyDeferred, журнал
+        // пуст (резолвер не вызывался).
+        let journal = journal();
+        let mut owner = NtpOwner::<FakeHandle>::new();
+        assert_eq!(
+            owner.apply(
+                settings_with_proxy(true, "time.example", 30, "proxy1"),
+                resolver(&journal, true),
+                spawner(&journal, 0)
+            ),
+            NtpOutcome::DialerProxyDeferred
+        );
+        assert!(!owner.running());
+        assert!(
+            journal_of(&journal).is_empty(),
+            "the resolver was never called"
+        );
+    }
+
+    #[test]
+    fn disabled_with_dialer_proxy_stops_without_refusal() {
+        // disabled + dialer-proxy → Stopped (ветка disabled
+        // приоритетна: служба выключена — прокси не при чём).
+        let journal = journal();
+        let mut owner = NtpOwner::<FakeHandle>::new();
+        assert_eq!(
+            owner.apply(
+                settings_with_proxy(false, "time.example", 30, "proxy1"),
+                resolver(&journal, true),
+                spawner(&journal, 0)
+            ),
+            NtpOutcome::Stopped
+        );
     }
 
     #[test]

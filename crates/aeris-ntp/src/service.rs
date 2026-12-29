@@ -19,13 +19,13 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::error::NtpError;
-use crate::exchange::exchange;
+use crate::exchange::exchange_with;
 use crate::offset;
+use crate::path::{NtpPath, UdpPath};
 
 /// Attempts per update cycle (parity: reference loop `0..3`).
 const UPDATE_ATTEMPTS: usize = 3;
@@ -88,6 +88,11 @@ impl Drop for NtpHandle {
 /// Returns `None` when `interval_minutes == 0` (service disabled — the
 /// reference stops any previous service in that case; callers manage
 /// recreation by dropping the previous handle).
+///
+/// The plain path (12-6c): the service binds its own UDP socket inside
+/// the task (the pre-12-6c semantics — bind failure exits cleanly
+/// without touching the offset). The injected path rides
+/// [`spawn_with_path`].
 #[must_use = "the handle owns the service lifetime; dropping it stops the service"]
 pub fn spawn(config: NtpServiceConfig) -> Option<NtpHandle> {
     if config.interval_minutes == 0 {
@@ -97,16 +102,11 @@ pub fn spawn(config: NtpServiceConfig) -> Option<NtpHandle> {
     let task = tokio::spawn(async move {
         // Bind failure: the reference would fail dialing per attempt; exit
         // cleanly (no offset was ever set).
-        let Ok(socket) = UdpSocket::bind("0.0.0.0:0").await else {
+        let Ok(path) = UdpPath::bind().await else {
             offset::set_offset(0);
             return;
         };
-        let service = Service {
-            config,
-            socket,
-            stop_rx: &mut stop_rx,
-        };
-        service.run().await;
+        run_service(config, path, &mut stop_rx).await;
     });
     Some(NtpHandle {
         stop_tx: Some(stop_tx),
@@ -114,13 +114,52 @@ pub fn spawn(config: NtpServiceConfig) -> Option<NtpHandle> {
     })
 }
 
-struct Service<'a> {
+/// Spawn the sync service over an INJECTED exchange path (the 12-6c
+/// seam: «принять чужой UDP-сокет/дайлер вместо собственного bind»).
+///
+/// The plain path rides [`UdpPath`] (via [`spawn`]); the chained
+/// path (`dialer-proxy`) rides the future composition injection point
+/// (the P3-E boundary — the `path` module docs). The interval guard
+/// and the stop semantics are identical to [`spawn`].
+#[must_use = "the handle owns the service lifetime; dropping it stops the service"]
+pub fn spawn_with_path<P: NtpPath + 'static>(
     config: NtpServiceConfig,
-    socket: UdpSocket,
+    path: P,
+) -> Option<NtpHandle> {
+    if config.interval_minutes == 0 {
+        return None;
+    }
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        run_service(config, path, &mut stop_rx).await;
+    });
+    Some(NtpHandle {
+        stop_tx: Some(stop_tx),
+        task: Some(task),
+    })
+}
+
+/// The shared service body (one mechanics source for both spawn forms).
+async fn run_service<P: NtpPath>(
+    config: NtpServiceConfig,
+    path: P,
+    stop_rx: &mut watch::Receiver<bool>,
+) {
+    let service = Service {
+        config,
+        path,
+        stop_rx,
+    };
+    service.run().await;
+}
+
+struct Service<'a, P: NtpPath> {
+    config: NtpServiceConfig,
+    path: P,
     stop_rx: &'a mut watch::Receiver<bool>,
 }
 
-impl Service<'_> {
+impl<P: NtpPath> Service<'_, P> {
     /// Loop body (parity `loopUpdate`): immediate update, then interval
     /// ticks; stop → offset reset.
     async fn run(mut self) {
@@ -166,7 +205,7 @@ impl Service<'_> {
             if *self.stop_rx.borrow() {
                 return Err(NtpError::Stopped);
             }
-            match exchange(&self.socket, self.config.server).await {
+            match exchange_with(&mut self.path, self.config.server).await {
                 Ok(resp) => {
                     offset::set_offset(resp.clock_offset_nanos);
                     return Ok(UpdateInfo {

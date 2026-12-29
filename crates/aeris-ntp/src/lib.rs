@@ -32,8 +32,15 @@
 //! - `WriteToSystem` (mihomo `syncSystemTime`) is OUT OF SCOPE of this
 //!   slice: elevation + system state mutation belongs to the service
 //!   runtime stage.
-//! - `DialerProxy` (routing the NTP query through a proxy) requires the
-//!   stage-11 routing infrastructure — deferred.
+//! - `DialerProxy` (routing the NTP query through a proxy): the
+//!   exchange-path seam landed with 12-6c ([`path::NtpPath`] +
+//!   [`path::UdpPath`] + [`service::spawn_with_path`]) — the CHAINED
+//!   implementation rides the «document → node templates + TLS»
+//!   composition (P3-E territory, stages 4-5); the documented
+//!   injection point is `spawn_with_path`. The machine-side refusal
+//!   while the composition has not landed rides the core owner
+//!   (`aeris-core::ntp_runtime` — honest refusal beats a silent
+//!   direct fallback).
 //! - The reference dials a fresh UDP connection per exchange; Aeris owns
 //!   the socket for the service lifetime (observable behaviour identical:
 //!   SNTP is stateless; the deadline semantics differ imperceptibly —
@@ -44,11 +51,13 @@
 pub mod error;
 pub mod exchange;
 pub mod offset;
+pub mod path;
 pub mod service;
 pub mod sntp;
 
 pub use error::NtpError;
-pub use exchange::{EXCHANGE_TIMEOUT, exchange};
+pub use exchange::{EXCHANGE_TIMEOUT, exchange, exchange_with};
 pub use offset::{get_offset_nanos, now_unix, set_offset};
-pub use service::{NtpHandle, NtpServiceConfig, UpdateInfo, spawn};
+pub use path::{NtpPath, UdpPath};
+pub use service::{NtpHandle, NtpServiceConfig, UpdateInfo, spawn, spawn_with_path};
 pub use sntp::{MSG_LEN, Response, build_request, from_ntp_time, parse_response, to_ntp_time};
