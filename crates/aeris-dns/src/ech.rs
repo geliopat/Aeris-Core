@@ -319,15 +319,31 @@ mod tests {
     /// Bind a UDP socket and a TCP listener to the SAME port number
     /// (UDP and TCP are separate port spaces on Windows) so
     /// `query_server`'s single-address UDP→TCP pair can be driven.
+    ///
+    /// Windows reserves dynamic port ranges (Hyper-V/WSL `netsh
+    /// int ipv4 show excludedportrange`): a bind inside a reserved
+    /// range fails with WSAEACCES (10013) EVEN THOUGH the UDP bind
+    /// on the same number succeeded. The retry loop walks fresh
+    /// ephemeral ports until the TCP half binds — the reserved
+    /// ranges are sparse, so the first free pair lands within a
+    /// handful of attempts (CI flake fix, 73fc797 Core CI).
     fn bind_dual() -> (SocketAddr, UdpSocket, TcpListener) {
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("udp bind");
-        let port = udp.local_addr().expect("udp addr").port();
-        let tcp = TcpListener::bind(("127.0.0.1", port)).expect("tcp bind same port");
-        (
-            SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port),
-            udp,
-            tcp,
-        )
+        for _ in 0..64 {
+            let udp = UdpSocket::bind("127.0.0.1:0").expect("udp bind");
+            let port = udp.local_addr().expect("udp addr").port();
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(tcp) => {
+                    return (
+                        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port),
+                        udp,
+                        tcp,
+                    );
+                }
+                // Reserved-range port: drop both halves, try again.
+                Err(_) => drop(udp),
+            }
+        }
+        panic!("no free dual-bind port in 64 attempts");
     }
 
     /// Closed ephemeral port: TCP connect refused, UDP gets ICMP

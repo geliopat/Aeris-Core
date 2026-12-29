@@ -1072,9 +1072,25 @@ mod tests {
         // the SAME port answers with a full A record. Both sockets bind
         // 127.0.0.1:<port> (different protocols — Windows allows the
         // double bind). The orchestrator must return the TCP answer.
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp bind");
-        let port = udp.local_addr().expect("addr").port();
-        let tcp = std::net::TcpListener::bind(("127.0.0.1", port)).expect("tcp bind");
+        //
+        // The retry loop walks fresh ephemeral ports: Windows reserves
+        // dynamic ranges (Hyper-V/WSL excludedportrange) where a bind
+        // fails with WSAEACCES (10013) even though the other protocol's
+        // bind on the same number succeeded (CI flake fix, 73fc797).
+        let (udp, tcp, port) = {
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                assert!(attempts <= 64, "no free dual-bind port in 64 attempts");
+                let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp bind");
+                let port = udp.local_addr().expect("addr").port();
+                match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(tcp) => break (udp, tcp, port),
+                    // Reserved-range port: drop both halves, try again.
+                    Err(_) => drop(udp),
+                }
+            }
+        };
 
         let udp_handle = std::thread::spawn(move || {
             let mut buf = [0u8; 1024];
