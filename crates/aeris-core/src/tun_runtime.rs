@@ -688,6 +688,7 @@ mod tests {
             route_addresses_v6: Vec::new(),
             route_exclude_addresses_v4: Vec::new(),
             route_exclude_addresses_v6: Vec::new(),
+            route_exclude_action: aeris_tun::RouteExcludeAction::Drop,
             inet4_route_addresses: Vec::new(),
             inet4_route_exclude_addresses: Vec::new(),
             inet6_route_addresses: Vec::new(),

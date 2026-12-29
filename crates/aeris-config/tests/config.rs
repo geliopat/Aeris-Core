@@ -96,6 +96,48 @@ fn accepts_tun_congestion_controller_values_per_reference_validation() {
 }
 
 #[test]
+fn accepts_tun_route_exclude_action_values() {
+    // `tun.route-exclude-action` — the Aeris exclusion-action
+    // extension (11-3c — D-58): the set {drop, direct, pipeline},
+    // matched case-insensitively (the house stack/congestion grammar
+    // shape). An absent key resolves to the DEFAULTS default `drop`
+    // in the semantic layer; the unknown spelling fails closed HERE
+    // AND in the semantic layer (the kill-switch precedent — the two
+    // layers never disagree).
+    for variant in [
+        "route-exclude-action: drop",
+        "route-exclude-action: direct",
+        "route-exclude-action: pipeline",
+        "route-exclude-action: DROP",
+        "route-exclude-action: Direct",
+        "route-exclude-action: PIPELINE",
+    ] {
+        let source = include_str!("fixtures/basic.yaml")
+            .replace("stack: rips", &format!("stack: rips\n  {variant}"));
+        let document = parse(&source);
+        document
+            .check()
+            .unwrap_or_else(|err| panic!("{variant} must be accepted: {err}"));
+    }
+    // An unknown spelling fails closed — the rendered error carries
+    // the field name, NEVER the value (D-35; the structural layer
+    // reports the bare key — the house `enum_field_ci` shape; the
+    // full YAML path rides the semantic-layer refusal, aeris-tun).
+    let bad = include_str!("fixtures/basic.yaml")
+        .replace("stack: rips", "stack: rips\n  route-exclude-action: bogus");
+    let error = parse(&bad).check().expect_err("unknown action refused");
+    assert_eq!(error, Error::Shape("route-exclude-action".to_owned()));
+    assert!(
+        !error.to_string().contains("bogus"),
+        "the value never renders"
+    );
+    // A non-string value fails closed.
+    let bad = include_str!("fixtures/basic.yaml")
+        .replace("stack: rips", "stack: rips\n  route-exclude-action: 42");
+    assert!(parse(&bad).check().is_err());
+}
+
+#[test]
 fn accepts_kill_switch_modes_per_c5b_contract() {
     // Top-level `kill-switch.mode` with the value set
     // {off, proxy-only, strict, persistent} (C.5b contract, pinned

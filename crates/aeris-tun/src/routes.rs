@@ -38,7 +38,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::config::{Ipv4Cidr, Ipv6Cidr, TunWiring};
+use crate::config::{Ipv4Cidr, Ipv6Cidr, TunWiring, cidr_contains_v4, cidr_contains_v6};
 
 /// The resolved OS route plan for the TUN device (C.5a).
 ///
@@ -182,14 +182,16 @@ pub fn derive_gateway_v6(prefix: Ipv6Cidr) -> Ipv6Addr {
     }
 }
 
-/// Whether `ip` lies inside the (possibly unmasked) prefix network.
+/// Whether `ip` lies inside the (possibly unmasked) prefix network —
+/// the shared house grammar ([`cidr_contains_v4`]).
 fn contains_v4(prefix: Ipv4Cidr, ip: Ipv4Addr) -> bool {
-    mask_v4(prefix.addr, prefix.bits) == mask_v4(ip, prefix.bits)
+    cidr_contains_v4(prefix, ip)
 }
 
-/// Whether `ip` lies inside the (possibly unmasked) prefix network.
+/// Whether `ip` lies inside the (possibly unmasked) prefix network —
+/// the shared house grammar ([`cidr_contains_v6`]).
 fn contains_v6(prefix: Ipv6Cidr, ip: Ipv6Addr) -> bool {
-    mask_v6(prefix.addr, prefix.bits) == mask_v6(ip, prefix.bits)
+    cidr_contains_v6(prefix, ip)
 }
 
 /// Mask an IPv4 address down to `bits` network bits.
@@ -305,6 +307,7 @@ fn canonicalize_v6(list: &mut Vec<Ipv6Cidr>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::RouteExcludeAction;
 
     fn v4(value: &str) -> Ipv4Cidr {
         let (addr, bits) = value.split_once('/').expect("fixture has /");
@@ -333,6 +336,7 @@ mod tests {
             route_addresses_v6: Vec::new(),
             route_exclude_addresses_v4: Vec::new(),
             route_exclude_addresses_v6: Vec::new(),
+            route_exclude_action: RouteExcludeAction::Drop,
             inet4_route_addresses: Vec::new(),
             inet4_route_exclude_addresses: Vec::new(),
             inet6_route_addresses: Vec::new(),

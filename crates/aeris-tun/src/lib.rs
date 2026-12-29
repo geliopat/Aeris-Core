@@ -123,7 +123,8 @@ mod wfp_runtime;
 mod wfp_session;
 
 pub use config::{
-    IpCidr, Ipv4Cidr, Ipv6Cidr, RawTunConfig, TunBuildOptions, TunConfig, TunWiring, UnsignedRange,
+    IpCidr, Ipv4Cidr, Ipv6Cidr, RawTunConfig, RouteExcludeAction, TunBuildOptions, TunConfig,
+    TunWiring, UnsignedRange, cidr_contains_v4, cidr_contains_v6,
 };
 pub use congestion::{CongestionAlgorithm, CongestionParseNote};
 pub use device::{

@@ -336,7 +336,7 @@ impl InterfaceOps for IphlpapiInterfaceOps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Ipv4Cidr, Ipv6Cidr};
+    use crate::config::{Ipv4Cidr, Ipv6Cidr, RouteExcludeAction};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     /// The fake operations recorder (D-54 injection): every call is
@@ -433,6 +433,7 @@ mod tests {
             route_addresses_v6: vec![],
             route_exclude_addresses_v4: vec![],
             route_exclude_addresses_v6: vec![],
+            route_exclude_action: RouteExcludeAction::Drop,
             inet4_route_addresses: vec![],
             inet4_route_exclude_addresses: vec![],
             inet6_route_addresses: vec![],

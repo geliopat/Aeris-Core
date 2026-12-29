@@ -77,6 +77,17 @@
 //!   leg (the tests pin it), and the direct carry rides the system
 //!   stack only (the WFP filters apply — the `direct_leg` module
 //!   docs).
+//! - 11-3c route-exclude-action integration (D-58): the injected
+//!   [`ExcludedDirectPlan`] ([`Pipeline::with_excluded_direct`] — the
+//!   composition installs it ONLY for `tun.route-exclude-action:
+//!   direct`): an excluded destination rides the closed DIRECT leg
+//!   BEFORE the rules (the check rides after the hijack
+//!   classification — the Kill-Switch priority holds by construction;
+//!   the dedicated counters attribute the exclusion cause). `drop`
+//!   (the default) never passes an excluded frame this far (the
+//!   forwarder drops it — the no-leak posture); `pipeline` rides the
+//!   ordinary rule evaluation (the exact reference parity — the rules
+//!   decide).
 
 use std::collections::HashMap;
 use std::io;
@@ -84,8 +95,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use aeris_routing::{GroupSet, MemberHealthTable, Metadata, Network, RuleChain, SelectionContext};
 use aeris_tun::{
-    DequeueOutcome, FrameDispatch, TcpAddr, TcpSessionKey, TcpTerminator, UdpAddr, UdpDatagram,
-    UdpFlowKey, UdpFlowRegistry, build_udp_reply_frame,
+    DequeueOutcome, FrameDispatch, Ipv4Cidr, Ipv6Cidr, TcpAddr, TcpSessionKey, TcpTerminator,
+    UdpAddr, UdpDatagram, UdpFlowKey, UdpFlowRegistry, build_udp_reply_frame, cidr_contains_v4,
+    cidr_contains_v6,
 };
 
 use crate::direct_leg::{DirectDialer, DirectTcpSession, DirectUdpSession};
@@ -154,6 +166,55 @@ pub enum DpiPlane {
     /// conservatism is diagnostic-only — no functional leak shape).
     #[default]
     Inactive,
+}
+
+/// The excluded-direct routing plan (11-3c injection — D-58): the
+/// `tun.route-exclude-address` CIDR lists the pipeline checks BEFORE
+/// the rules when the resolved `tun.route-exclude-action` is `direct`.
+///
+/// # Shape
+///
+/// The plan is the minimal honest form (the [`DpiPlane`] snapshot
+/// precedent): the composition installs it ONLY for the `direct`
+/// action (from the wiring snapshot — [`Pipeline::with_excluded_direct`]);
+/// the `drop` action never passes an excluded frame this far (the
+/// forwarder drops it) and the `pipeline` action rides the ordinary
+/// rule evaluation (the exact reference parity — the rules decide).
+///
+/// # Kill-Switch priority (ARCHITECTURE §5)
+///
+/// The check rides AFTER the dns-hijack classification and BEFORE the
+/// rules (the 11-2c ordering holds by construction): a hijacked
+/// destination never reaches the DIRECT leg this plan unlocks. The
+/// leg itself rides the closed 11-3a machinery — the system-stack
+/// sockets (the WFP strict/persistent filters apply; the leg never
+/// resolves names — D-36/D-38).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExcludedDirectPlan {
+    /// The `tun.route-exclude-address` IPv4 entries (the wiring
+    /// family split already applied).
+    v4: Vec<Ipv4Cidr>,
+    /// The `tun.route-exclude-address` IPv6 entries.
+    v6: Vec<Ipv6Cidr>,
+}
+
+impl ExcludedDirectPlan {
+    /// Build the plan from the exclusion CIDR lists (the wiring
+    /// snapshot carries the family-split lists — the `wiring()` cut).
+    #[must_use]
+    pub fn new(v4: Vec<Ipv4Cidr>, v6: Vec<Ipv6Cidr>) -> Self {
+        Self { v4, v6 }
+    }
+
+    /// Whether `dst_ip` lies inside one of the exclusion prefixes (the
+    /// shared house containment grammar — `aeris_tun::cidr_contains_*`).
+    #[must_use]
+    pub fn covers(&self, dst_ip: IpAddr) -> bool {
+        match dst_ip {
+            IpAddr::V4(addr) => self.v4.iter().any(|cidr| cidr_contains_v4(*cidr, addr)),
+            IpAddr::V6(addr) => self.v6.iter().any(|cidr| cidr_contains_v6(*cidr, addr)),
+        }
+    }
 }
 
 /// The read buffer of one TCP pump step (the pump-grid discipline).
@@ -317,6 +378,12 @@ pub struct PipelineStats {
     /// because the DPI plane is INACTIVE (11-3b — CONFIGURATION:81:
     /// «ZAPRET при выключенном DPI → DIRECT»).
     pub tcp_zapret_dpi_off_direct: u64,
+    /// TCP payloads on an EXCLUDED destination that rode the DIRECT
+    /// leg (11-3c — `tun.route-exclude-action: direct`, D-58: the
+    /// exclusion check precedes the rules, so the flow attributes to
+    /// the exclusion cause; the leg volumes ride the relay counters
+    /// above — the zapret-counter precedent).
+    pub tcp_excluded_direct_relayed: u64,
     /// TCP payloads classified as dns-hijack (11-2c): the flow never
     /// reaches ANY dialer — the local session closes with this counter
     /// (the relay listener is the runtime boundary — этап 12; AGENTS
@@ -363,6 +430,10 @@ pub struct PipelineStats {
     /// leg because the DPI plane is INACTIVE (11-3b — CONFIGURATION:81
     /// mirror of [`PipelineStats::tcp_zapret_dpi_off_direct`]).
     pub udp_zapret_dpi_off_direct: u64,
+    /// UDP datagrams on an EXCLUDED destination that rode the DIRECT
+    /// leg (11-3c — mirror of
+    /// [`PipelineStats::tcp_excluded_direct_relayed`]).
+    pub udp_excluded_direct_relayed: u64,
     /// UDP datagrams classified as dns-hijack (11-2c): the datagram
     /// never reaches ANY dialer — it drops with this counter (the
     /// relay listener is the runtime boundary — этап 12; AGENTS §2 no
@@ -478,6 +549,11 @@ pub struct Pipeline<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup = NoHostLo
     /// composition maps the module state via
     /// [`crate::pipeline_composition::dpi_plane_from_states`].
     dpi_plane: DpiPlane,
+    /// The excluded-direct plan (11-3c injection — D-58): empty (the
+    /// default) = inert — the `drop`/`pipeline` actions install
+    /// nothing and the pipeline behavior is unchanged; the
+    /// composition installs the plan ONLY for the `direct` action.
+    excluded_direct: ExcludedDirectPlan,
 }
 
 impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
@@ -503,6 +579,7 @@ impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
             host_lookup: NoHostLookup,
             hijack: DnsHijackPlan::default(),
             dpi_plane: DpiPlane::default(),
+            excluded_direct: ExcludedDirectPlan::default(),
         }
     }
 }
@@ -527,6 +604,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             host_lookup,
             hijack: self.hijack,
             dpi_plane: self.dpi_plane,
+            excluded_direct: self.excluded_direct,
         }
     }
 
@@ -546,6 +624,19 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// state via [`crate::pipeline_composition::dpi_plane_from_states`]).
     pub fn with_dpi_plane(mut self, dpi_plane: DpiPlane) -> Self {
         self.dpi_plane = dpi_plane;
+        self
+    }
+
+    /// Install the excluded-direct plan (11-3c injection — D-58): the
+    /// composition builds it from the wiring snapshot ONLY when the
+    /// resolved `tun.route-exclude-action` is `direct`
+    /// ([`crate::pipeline_composition::bind_excluded_direct`]). The
+    /// check rides after the hijack classification and before the
+    /// rules: an excluded destination rides the closed DIRECT leg
+    /// (the `drop`/`pipeline` actions install nothing — the inert
+    /// default keeps the behavior unchanged).
+    pub fn with_excluded_direct(mut self, plan: ExcludedDirectPlan) -> Self {
+        self.excluded_direct = plan;
         self
     }
 
@@ -638,6 +729,17 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             if self.hijack.covers(dst_ip, key.dst_port) {
                 self.stats.tcp_dns_hijack_drops += 1;
                 self.close_tcp_session(&key, terminator, now_ns, replies);
+                continue;
+            }
+            // 11-3c: the excluded-direct plan (D-58 —
+            // `tun.route-exclude-action: direct`): an excluded
+            // destination rides the closed DIRECT leg BEFORE the
+            // rules. The hijack classification still precedes (a :53
+            // destination never reaches the leg — the Kill-Switch
+            // payload-plane priority holds by construction, 11-2c).
+            if self.excluded_direct.covers(dst_ip) {
+                self.stats.tcp_excluded_direct_relayed += 1;
+                self.forward_tcp_direct(&key, &payload, terminator, now_ns, replies);
                 continue;
             }
             let mut md = tcp_frame_meta(&key);
@@ -1040,6 +1142,14 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         let dst_ip = udp_addr_to_ip(&dg.dst);
         if self.hijack.covers(dst_ip, dg.dst_port) {
             self.stats.udp_dns_hijack_drops += 1;
+            return;
+        }
+        // 11-3c: the excluded-direct plan (D-58 — the TCP mirror: an
+        // excluded destination rides the closed DIRECT leg BEFORE the
+        // rules; the hijack classification still precedes).
+        if self.excluded_direct.covers(dst_ip) {
+            self.stats.udp_excluded_direct_relayed += 1;
+            self.forward_udp_direct(&flow_key, &dg, replies);
             return;
         }
         let mut md = udp_frame_meta(&dg);
@@ -3941,5 +4051,249 @@ mod tests {
         // diagnostics discipline).
         assert_eq!(format!("{:?}", DpiPlane::Active), "Active");
         assert_eq!(format!("{:?}", DpiPlane::Inactive), "Inactive");
+    }
+
+    // ===== 11-3c: the excluded-direct plan (D-58) =====
+
+    /// The plan fixture: the test remote's /24 exclusion (the wiring
+    /// family split already applied — the v4 side only).
+    fn excluded_plan_203() -> ExcludedDirectPlan {
+        ExcludedDirectPlan::new(
+            vec![Ipv4Cidr {
+                addr: Ipv4Addr::new(203, 0, 113, 0),
+                bits: 24,
+            }],
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn excluded_direct_plan_covers_the_configured_prefixes() {
+        // The plan shape: the configured prefixes cover; everything
+        // else rides the ordinary evaluation; the DEFAULT plan is
+        // inert (the Drop/Pipeline actions install nothing).
+        let plan = excluded_plan_203();
+        assert!(plan.covers(IpAddr::V4(Ipv4Addr::from(REMOTE))));
+        assert!(plan.covers(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 255))));
+        assert!(!plan.covers(IpAddr::V4(Ipv4Addr::new(203, 0, 112, 1))));
+        assert!(!plan.covers(IpAddr::V6(Ipv6Addr::new(0x2001, 0, 0, 1, 0, 0, 0, 1))));
+        // The v6 side rides the same grammar.
+        let v6_plan = ExcludedDirectPlan::new(
+            Vec::new(),
+            vec![Ipv6Cidr {
+                addr: Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0),
+                bits: 64,
+            }],
+        );
+        assert!(v6_plan.covers(IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 5))));
+        assert!(!v6_plan.covers(IpAddr::V4(Ipv4Addr::from(REMOTE))));
+        // The inert default.
+        assert!(!ExcludedDirectPlan::default().covers(IpAddr::V4(Ipv4Addr::from(REMOTE))));
+    }
+
+    #[test]
+    fn pump_tcp_excluded_destination_rides_the_direct_leg_before_the_rules() {
+        // 11-3c (D-58 — `route-exclude-action: direct`): the excluded
+        // destination rides the closed DIRECT leg BEFORE the rules —
+        // the chain would PROXY the same flow (the check precedes the
+        // route; the dedicated counter attributes the cause).
+        let mut harness = Harness::new("testproxy");
+        harness
+            .state
+            .borrow_mut()
+            .direct_scripts
+            .push_back(DirectScript {
+                responses: vec![b"world".to_vec()],
+                ..Default::default()
+            });
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_excluded_direct(excluded_plan_203());
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_payloads_routed, 1);
+        assert_eq!(stats.tcp_excluded_direct_relayed, 1);
+        assert_eq!(stats.tcp_direct_relayed, 1, "the leg carried the flow");
+        assert_eq!(
+            stats.tcp_sessions_opened, 0,
+            "the rules never decided — the proxy leg stays untouched"
+        );
+        // The connect carried the RAW flow destination (the leg never
+        // resolves names — D-36/D-38).
+        assert_eq!(
+            harness.state.borrow().direct_tcp_connects.clone(),
+            vec![(IpAddr::V4(Ipv4Addr::from(REMOTE)), 80)]
+        );
+        assert!(harness.state.borrow().tcp_dials.is_empty());
+        assert_eq!(
+            harness.state.borrow().direct_tcp_writes,
+            vec![b"hello".to_vec()]
+        );
+        assert_eq!(pipeline.direct_tcp_session_count(), 1);
+    }
+
+    #[test]
+    fn pump_tcp_without_the_plan_the_rules_decide() {
+        // The inert default (the Drop/Pipeline actions install
+        // nothing): the SAME flow the plan above reroutes rides the
+        // ordinary rule evaluation — the proxy leg (the pipeline
+        // behavior without the injection is unchanged).
+        let mut harness = Harness::new("testproxy");
+        harness.state.borrow_mut().tcp_scripts.push_back(TcpScript {
+            responses: vec![b"world".to_vec()],
+            ..Default::default()
+        });
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_excluded_direct_relayed, 0, "the plan stays inert");
+        assert_eq!(stats.tcp_sessions_opened, 1);
+        assert_eq!(
+            harness.state.borrow().tcp_dials.clone(),
+            vec![(
+                "testproxy".to_owned(),
+                IpAddr::V4(Ipv4Addr::from(REMOTE)),
+                80
+            )]
+        );
+        assert!(harness.state.borrow().direct_tcp_connects.is_empty());
+    }
+
+    #[test]
+    fn pump_udp_excluded_destination_rides_the_direct_leg() {
+        // The UDP mirror (D-58): the excluded datagram rides the
+        // stateless relay BEFORE the rules (the chain would PROXY it).
+        let mut harness = Harness::new("testproxy");
+        harness
+            .state
+            .borrow_mut()
+            .direct_scripts
+            .push_back(DirectScript {
+                responses: vec![b"reply".to_vec()],
+                ..Default::default()
+            });
+        assert_eq!(
+            harness
+                .registry
+                .enqueue(test_datagram_to(REMOTE, 443, b"query"), 0),
+            EnqueueOutcome::Queued
+        );
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_excluded_direct(excluded_plan_203());
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_datagrams_routed, 1);
+        assert_eq!(stats.udp_excluded_direct_relayed, 1);
+        assert_eq!(stats.udp_direct_relayed, 1, "the leg carried it");
+        assert_eq!(
+            stats.udp_sessions_opened, 0,
+            "the rules never decided — the proxy leg stays untouched"
+        );
+        assert_eq!(
+            harness.state.borrow().direct_udp_connects.clone(),
+            vec![(IpAddr::V4(Ipv4Addr::from(REMOTE)), 443)]
+        );
+        assert!(harness.state.borrow().udp_dials.is_empty());
+    }
+
+    #[test]
+    fn the_hijack_classification_still_outweighs_the_excluded_direct_plan() {
+        // The Kill-Switch payload-plane priority through the 11-3c
+        // plan (ARCHITECTURE §5): the hijack classification PRECEDES
+        // the exclusion check — a :53 destination inside the exclusion
+        // list never reaches the DIRECT leg (the WFP blocks stay the
+        // primary mechanism; this is the payload-plane half).
+        let plan =
+            crate::dns_pipeline::parse_dns_hijack(&["203.0.113.2:53".to_owned()]).expect("parse");
+        let mut harness = Harness::new("testproxy");
+        feed_handshake_and_data_to(&mut harness.terminator, REMOTE, 53, b"\x00\x01query");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dns_hijack(plan)
+        .with_excluded_direct(excluded_plan_203());
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_dns_hijack_drops, 1, "the hijack won");
+        assert_eq!(stats.tcp_excluded_direct_relayed, 0, "the leg never saw it");
+        assert!(harness.state.borrow().direct_tcp_connects.is_empty());
+    }
+
+    #[test]
+    fn the_udp_hijack_still_outweighs_the_excluded_direct_plan() {
+        // The UDP mirror of the priority pin.
+        let plan =
+            crate::dns_pipeline::parse_dns_hijack(&["203.0.113.2:53".to_owned()]).expect("parse");
+        let mut harness = Harness::new("testproxy");
+        harness
+            .registry
+            .enqueue(test_datagram_to(REMOTE, 53, b"query"), 0);
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dns_hijack(plan)
+        .with_excluded_direct(excluded_plan_203());
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_dns_hijack_drops, 1, "the hijack won");
+        assert_eq!(stats.udp_excluded_direct_relayed, 0, "the leg never saw it");
+        assert!(harness.state.borrow().direct_udp_connects.is_empty());
+    }
+
+    #[test]
+    fn the_excluded_direct_injection_is_deterministic() {
+        // D-54: two independently composed pipelines over identical
+        // inputs ride IDENTICAL behavior — the plan holds no
+        // clock/randomness; the counters are the value-free
+        // observability surface.
+        let observe = || {
+            let mut harness = Harness::new("testproxy");
+            feed_handshake_and_data(&mut harness.terminator, b"hello");
+            let mut pipeline = Pipeline::new(
+                harness.chain,
+                harness.groups,
+                FakeDialer::new(Rc::clone(&harness.state)),
+                FakeDirectDialer::new(Rc::clone(&harness.state)),
+            )
+            .with_excluded_direct(excluded_plan_203());
+            let mut replies = Vec::new();
+            pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+            (
+                *pipeline.stats(),
+                harness.state.borrow().direct_tcp_connects.clone(),
+            )
+        };
+        let first = observe();
+        let second = observe();
+        assert_eq!(first.0, second.0, "the stats ride identical values");
+        assert_eq!(first.1, second.1, "the leg connects ride identical entries");
+        assert_eq!(first.0.tcp_excluded_direct_relayed, 1);
     }
 }

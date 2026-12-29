@@ -32,13 +32,19 @@
 //!   rips iterator (fail-closed); an atomic fragment skips the table
 //!   (direct dispatch via reconstruction — documented divergence
 //!   from the reference instant completion).
-//! - Exception lists (route-exclude): a matching destination DROPS —
-//!   excluded traffic never leaks through the tunnel (no-leak
-//!   posture, AGENTS §2); routing-level prevention lands with C.7d.
+//! - Exception lists (route-exclude): the resolved
+//!   `tun.route-exclude-action` decides (11-3c — D-58). `drop` (the
+//!   default): a matching destination DROPS — excluded traffic never
+//!   leaks through the tunnel (no-leak posture, AGENTS §2); `direct`/
+//!   `pipeline`: the excluded flow rides the session layer (the
+//!   pipeline decides the leg; the `excluded_passed` counter
+//!   attributes the exclusion cause).
 //! - 4in6 frames: classified `V4InV6`; the destination filter applies
 //!   the v4 rule set to the extracted v4 address (documented policy);
 //!   loopback reflection reverses the OUTER v6 addresses and reflects
 //!   the embedded v4 through the existing v4 logic (C.7d2).
+
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use aeris_rips::checksum;
 use aeris_rips::fragment::{
@@ -51,7 +57,9 @@ use aeris_rips::ipv6_ext::{
 };
 use aeris_rips::udp::{self as udp_grammar, UdpHeader};
 
-use crate::config::{Ipv4Cidr, Ipv6Cidr, TunWiring};
+use crate::config::{
+    Ipv4Cidr, Ipv6Cidr, RouteExcludeAction, TunWiring, cidr_contains_v4, cidr_contains_v6,
+};
 use crate::device::TunDevice;
 use crate::error::TunError;
 use crate::frag_write::{FragmentFamily, fragment_frames};
@@ -192,44 +200,16 @@ pub fn is_forwardable_v6(dst: [u8; 16]) -> bool {
 }
 
 /// Prefix containment for the exception diagnostics (route-exclude
-/// lists; routing-level enforcement lands with C.7d).
+/// lists; the byte-array call shape wraps the shared house grammar —
+/// [`cidr_contains_v4`], the one implementation the forwarder and the
+/// pipeline exclusion plan share).
 fn contains_v4(cidr: &Ipv4Cidr, addr: [u8; 4]) -> bool {
-    let cidr_octets = cidr.addr.octets();
-    let mut remaining = cidr.bits;
-    for index in 0..4 {
-        let mask = if remaining >= 8 {
-            0xff
-        } else if remaining == 0 {
-            0x00
-        } else {
-            0xff << (8 - remaining)
-        };
-        if (addr[index] & mask) != (cidr_octets[index] & mask) {
-            return false;
-        }
-        remaining = remaining.saturating_sub(8);
-    }
-    true
+    cidr_contains_v4(*cidr, Ipv4Addr::from(addr))
 }
 
 /// IPv6 prefix containment (same grammar as [`contains_v4`]).
 fn contains_v6(cidr: &Ipv6Cidr, addr: [u8; 16]) -> bool {
-    let cidr_octets = cidr.addr.octets();
-    let mut remaining = cidr.bits;
-    for index in 0..16 {
-        let mask = if remaining >= 8 {
-            0xff
-        } else if remaining == 0 {
-            0x00
-        } else {
-            0xff << (8 - remaining)
-        };
-        if (addr[index] & mask) != (cidr_octets[index] & mask) {
-            return false;
-        }
-        remaining = remaining.saturating_sub(8);
-    }
-    true
+    cidr_contains_v6(*cidr, Ipv6Addr::from(addr))
 }
 
 /// Reflection family: the caller classifies loopback frames BEFORE
@@ -410,6 +390,13 @@ pub struct ForwardStats {
     pub dropped_filtered: u64,
     /// Drops: exception lists matched (route-exclude diagnostics).
     pub dropped_excluded: u64,
+    /// Frames whose destination matched an exclusion list but rode the
+    /// pipeline anyway (11-3c — `tun.route-exclude-action` ≠ `drop`,
+    /// D-58: the `direct`/`pipeline` actions pass the excluded flow
+    /// to the session layer; the forwarder cannot know WHICH leg the
+    /// pipeline picks — the per-leg attribution rides the pipeline
+    /// counters, the exclusion-specific count rides this one).
+    pub excluded_passed: u64,
     /// Drops: fragmented frame — malformed grammar, overlap/conflict,
     /// boundary guard or stale expiry (C.7d2; the expiry extension is
     /// documented: the reference resets stale entries silently).
@@ -761,16 +748,28 @@ impl<D: TunDevice> Forwarder<D> {
             self.stats.dropped_filtered += 1;
             return StepOutcome::DroppedFiltered;
         }
-        // Exception diagnostics: excluded traffic never leaks through
-        // the tunnel (no-leak posture; routing prevention — C.7d).
+        // Exception handling (11-3c — D-58): the resolved action
+        // decides. `drop` keeps the fail-closed posture (the no-leak
+        // divergence: an excluded destination never leaks through the
+        // tunnel — routing prevention, C.7d); `direct`/`pipeline`
+        // pass the excluded flow to the session layer (the pipeline
+        // decides the leg — the dedicated counter attributes the
+        // exclusion cause).
         if self
             .wiring
             .route_exclude_addresses_v4
             .iter()
             .any(|cidr| contains_v4(cidr, dst))
         {
-            self.stats.dropped_excluded += 1;
-            return StepOutcome::DroppedExcluded;
+            match self.wiring.route_exclude_action {
+                RouteExcludeAction::Drop => {
+                    self.stats.dropped_excluded += 1;
+                    return StepOutcome::DroppedExcluded;
+                }
+                RouteExcludeAction::Direct | RouteExcludeAction::Pipeline => {
+                    self.stats.excluded_passed += 1;
+                }
+            }
         }
         // Fragmentation (C.7d2): the reassembler table (reference
         // `add()` parity: boundary guards BEFORE the table, stale
@@ -937,14 +936,23 @@ impl<D: TunDevice> Forwarder<D> {
             self.stats.dropped_filtered += 1;
             return StepOutcome::DroppedFiltered;
         }
+        // Exception handling (11-3c — D-58: the v4 mirror — the
+        // resolved action decides drop vs. pass-through).
         if self
             .wiring
             .route_exclude_addresses_v6
             .iter()
             .any(|cidr| contains_v6(cidr, dst))
         {
-            self.stats.dropped_excluded += 1;
-            return StepOutcome::DroppedExcluded;
+            match self.wiring.route_exclude_action {
+                RouteExcludeAction::Drop => {
+                    self.stats.dropped_excluded += 1;
+                    return StepOutcome::DroppedExcluded;
+                }
+                RouteExcludeAction::Direct | RouteExcludeAction::Pipeline => {
+                    self.stats.excluded_passed += 1;
+                }
+            }
         }
 
         // C.7d2: the extension-header chain walk (the rips iterator,
@@ -1349,6 +1357,7 @@ mod tests {
                 })
                 .collect(),
             route_exclude_addresses_v6: Vec::new(),
+            route_exclude_action: RouteExcludeAction::Drop,
             inet4_route_addresses: Vec::new(),
             inet4_route_exclude_addresses: Vec::new(),
             inet6_route_addresses: Vec::new(),
@@ -1760,6 +1769,68 @@ mod tests {
     }
 
     #[test]
+    fn excluded_pass_through_follows_the_resolved_action() {
+        // 11-3c (D-58): the resolved action decides — `drop` keeps
+        // the fail-closed pin (the test above: DroppedExcluded +
+        // dropped_excluded); `direct`/`pipeline` pass the excluded
+        // frame to the session layer (the pipeline decides WHICH leg
+        // carries it — the forwarder counts the exclusion cause only).
+        for action in [RouteExcludeAction::Direct, RouteExcludeAction::Pipeline] {
+            let mut wiring = test_wiring(vec![[192, 168, 0, 0]]);
+            wiring.route_exclude_action = action;
+            let mut device = FakeTunDevice::new("aeris0", 1500);
+            device.start_session().unwrap();
+            device.push_rx_frame(v4_frame(
+                PROTO_TCP,
+                [198, 51, 100, 1],
+                [192, 168, 5, 5],
+                b"e",
+            ));
+            let mut forwarder = Forwarder::new(device, ForwardPolicy::default(), wiring);
+            let mut dispatch = RecordingDispatch::default();
+            // The excluded TCP frame dispatches like any other frame.
+            assert_eq!(
+                forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+                StepOutcome::TcpDispatched,
+                "{action}"
+            );
+            let stats = forwarder.stats();
+            assert_eq!(stats.excluded_passed, 1, "{action}");
+            assert_eq!(stats.dropped_excluded, 0, "{action}");
+            assert_eq!(stats.tcp_dispatched, 1, "{action}");
+            assert_eq!(dispatch.tcp.len(), 1, "{action}");
+        }
+    }
+
+    #[test]
+    fn excluded_v6_pass_through_follows_the_resolved_action() {
+        // The v6 mirror (D-58): the fd00::/64 exception list passes
+        // under `pipeline`; the drop pin stays in the matrix test
+        // below (DroppedExcluded).
+        let mut wiring =
+            test_wiring_v6_excluded(vec![[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
+        wiring.route_exclude_action = RouteExcludeAction::Pipeline;
+        let mut device = FakeTunDevice::new("aeris0", 1500);
+        device.start_session().unwrap();
+        device.push_rx_frame(v6_frame(
+            PROTO_TCP,
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5],
+            b"e",
+        ));
+        let mut forwarder = Forwarder::new(device, ForwardPolicy::default(), wiring);
+        let mut dispatch = RecordingDispatch::default();
+        assert_eq!(
+            forwarder.pump_step(&mut dispatch, 0).unwrap().unwrap(),
+            StepOutcome::TcpDispatched
+        );
+        let stats = forwarder.stats();
+        assert_eq!(stats.excluded_passed, 1);
+        assert_eq!(stats.dropped_excluded, 0);
+        assert_eq!(dispatch.tcp.len(), 1);
+    }
+
+    #[test]
     fn pump_short_and_invalid_frames() {
         let mut device = FakeTunDevice::new("aeris0", 1500);
         device.start_session().unwrap();
@@ -1898,6 +1969,7 @@ mod tests {
                     bits: 64,
                 })
                 .collect(),
+            route_exclude_action: RouteExcludeAction::Drop,
             inet4_route_addresses: Vec::new(),
             inet4_route_exclude_addresses: Vec::new(),
             inet6_route_addresses: Vec::new(),

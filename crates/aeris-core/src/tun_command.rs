@@ -142,7 +142,8 @@ fn want_optional_u32(
 
 /// Map the decoded `tun` section onto the typed reference mirror
 /// (contract decision 2). The mapped field set: the `check`-validated
-/// keys plus `device`/`mtu`/`route-address` (the wiring consumers);
+/// keys plus `device`/`mtu`/`route-address` (the wiring consumers) and
+/// `route-exclude-action` (the Aeris extension key, D-58);
 /// every other [`RawTunConfig`] field keeps its reference default
 /// (the parity field set stays documented in the model).
 pub fn map_raw_tun(section: &Map<String, Value>) -> Result<RawTunConfig, TunError> {
@@ -180,6 +181,15 @@ pub fn map_raw_tun(section: &Map<String, Value>) -> Result<RawTunConfig, TunErro
         &raw.route_exclude_address,
     )?;
     raw.route_exclude_address = route_exclude;
+    // 11-3c (D-58): the exclusion action — the raw spelling rides
+    // through (the semantic layer resolves it case-insensitively; the
+    // absent key keeps the reference-default empty string → Drop).
+    raw.route_exclude_action = want_string(
+        section,
+        "route-exclude-action",
+        "tun.route-exclude-action",
+        raw.route_exclude_action.as_str(),
+    )?;
     raw.congestion_controller = want_string(
         section,
         "congestion-controller",
@@ -293,6 +303,10 @@ pub fn format_plan(plan: &TunPlan) -> String {
         "  congestion-controller: {:?} ({:?})\n",
         config.congestion_algorithm, config.congestion_parse_note
     ));
+    out.push_str(&format!(
+        "  route-exclude-action: {:?}\n",
+        config.route_exclude_action
+    ));
     out.push_str(&format!("  effective mtu: {}\n", config.effective_mtu()));
     out.push_str(&format!(
         "  addressing: ipv4 {}/{} (derived); ipv6 prefixes: {}\n",
@@ -389,7 +403,7 @@ mod tests {
              \x20 dns-hijack: [any:53]\n  auto-route: false\n\
              \x20 auto-detect-interface: false\n  mtu: 9000\n  strict-route: true\n\
              \x20 route-address: [10.0.0.0/8]\n  route-exclude-address: [192.168.1.0/24]\n\
-             \x20 congestion-controller: BBR3\n",
+             \x20 route-exclude-action: PIPELINE\n  congestion-controller: BBR3\n",
         );
         let raw = map_raw_tun(&section).expect("map");
         assert!(raw.enable);
@@ -402,9 +416,87 @@ mod tests {
         assert!(raw.strict_route);
         assert_eq!(raw.route_address, vec!["10.0.0.0/8".to_owned()]);
         assert_eq!(raw.route_exclude_address, vec!["192.168.1.0/24".to_owned()]);
+        // The raw spelling rides verbatim (the semantic layer resolves
+        // it case-insensitively — D-58).
+        assert_eq!(raw.route_exclude_action, "PIPELINE");
         assert_eq!(raw.congestion_controller, "BBR3");
         // Unmapped fields keep the reference defaults.
         assert_eq!(raw.inet6_address, RawTunConfig::default().inet6_address);
+    }
+
+    #[test]
+    fn route_exclude_action_maps_absent_present_and_wrong_types() {
+        // Absent: the reference-default empty string (the semantic
+        // layer resolves it to Drop — the absent-key convention).
+        let section = section_of("mode: rule\n\ntun: {}\n");
+        let raw = map_raw_tun(&section).expect("map");
+        assert!(raw.route_exclude_action.is_empty());
+
+        // Present spelling: verbatim (case-insensitive resolution is
+        // the semantic layer's job).
+        let section = section_of("mode: rule\n\ntun:\n  route-exclude-action: Direct\n");
+        assert_eq!(
+            map_raw_tun(&section).expect("map").route_exclude_action,
+            "Direct"
+        );
+
+        // A wrong-typed value refuses standalone with the key path —
+        // and the rendered form carries the path, NEVER the value
+        // (D-35; the scalar-null parity of the other string fields).
+        let section = section_of("mode: rule\n\ntun:\n  route-exclude-action: 42\n");
+        let error = map_raw_tun(&section).expect_err("42 must refuse");
+        assert!(
+            error.to_string().contains("tun.route-exclude-action"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("42"), "the value never renders");
+
+        let section = section_of("mode: rule\n\ntun:\n  route-exclude-action: null\n");
+        assert!(map_raw_tun(&section).is_err(), "null must refuse");
+    }
+
+    #[test]
+    fn plan_tun_resolves_the_route_exclude_action() {
+        // The full chain carries the action through (D-58): the
+        // explicit spelling resolves; the absent key resolves to the
+        // fail-closed default Drop.
+        let document = document_of(
+            "mode: rule\n\ntun:\n  enable: true\n  stack: rips\n\
+             \x20 route-exclude-action: DIRECT\n",
+        );
+        let section = document.tun_section().expect("section").clone();
+        let plan = plan_tun(&document, &section).expect("plan");
+        assert_eq!(
+            plan.config.route_exclude_action,
+            aeris_tun::RouteExcludeAction::Direct
+        );
+        assert_eq!(
+            plan.wiring.route_exclude_action,
+            aeris_tun::RouteExcludeAction::Direct
+        );
+
+        let document = document_of("mode: rule\n\ntun:\n  enable: true\n  stack: rips\n");
+        let section = document.tun_section().expect("section").clone();
+        let plan = plan_tun(&document, &section).expect("plan");
+        assert_eq!(
+            plan.config.route_exclude_action,
+            aeris_tun::RouteExcludeAction::Drop
+        );
+    }
+
+    #[test]
+    fn plan_tun_refuses_an_unknown_route_exclude_action() {
+        // Fail-closed (D-35): the unknown spelling refuses with the
+        // key path — the value never renders.
+        let document = document_of(
+            "mode: rule\n\ntun:\n  enable: true\n  stack: rips\n\
+             \x20 route-exclude-action: bogus\n",
+        );
+        let section = document.tun_section().expect("section").clone();
+        let error = plan_tun(&document, &section).expect_err("refuses");
+        let rendered = error.to_string();
+        assert!(rendered.contains("tun.route-exclude-action"), "{rendered}");
+        assert!(!rendered.contains("bogus"), "the value never renders");
     }
 
     #[test]
@@ -534,6 +626,12 @@ mod tests {
         assert!(report.contains("  enable: true\n"), "{report}");
         assert!(report.contains("effective mtu: 1400"), "{report}");
         assert!(report.contains("ipv4 198.18.0.1/30 (derived)"), "{report}");
+        // The resolved exclusion action rides the report (D-58 — the
+        // absent key resolves to the fail-closed default).
+        assert!(
+            report.contains("  route-exclude-action: Drop\n"),
+            "{report}"
+        );
         // ipv6: false gates the v6 prefixes away.
         assert!(report.contains("ipv6 prefixes: 0"), "{report}");
         assert_eq!(format_plan(&plan), report);

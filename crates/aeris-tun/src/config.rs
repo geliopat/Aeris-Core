@@ -27,6 +27,11 @@
 //!   (68..=65535, C.7b) — the reference passes the raw `uint32`
 //!   through unchecked; absent selects the documented stack default
 //!   ([`TunConfig::effective_mtu`]).
+//! - `tun.route-exclude-action` is an Aeris EXTENSION key (D-58): the
+//!   reference carries NO packet-path exclusion filter at all (the
+//!   exclusion lists are routing-level only); the default `drop`
+//!   keeps the forwarder's fail-closed no-leak posture, `direct` /
+//!   `pipeline` are the owner opt-ins.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -359,6 +364,10 @@ pub struct RawTunConfig {
     pub route_address_set: Vec<String>,
     /// `tun.route-exclude-address` CIDR list.
     pub route_exclude_address: Vec<String>,
+    /// `tun.route-exclude-action` raw spelling (Aeris extension, D-58:
+    /// `drop`/`direct`/`pipeline`, case-insensitive; empty = absent →
+    /// [`RouteExcludeAction::Drop`]).
+    pub route_exclude_action: String,
     /// `tun.route-exclude-address-set` rule-set references.
     pub route_exclude_address_set: Vec<String>,
     /// `tun.include-interface` names.
@@ -452,6 +461,7 @@ impl Default for RawTunConfig {
             route_address: Vec::new(),
             route_address_set: Vec::new(),
             route_exclude_address: Vec::new(),
+            route_exclude_action: String::new(),
             route_exclude_address_set: Vec::new(),
             include_interface: Vec::new(),
             exclude_interface: Vec::new(),
@@ -572,6 +582,9 @@ pub struct TunConfig {
     pub route_address_set: Vec<String>,
     /// `tun.route-exclude-address` (mixed-family list).
     pub route_exclude_address: Vec<IpCidr>,
+    /// `tun.route-exclude-action` (typed; D-58 — the action for an
+    /// excluded destination that reached the device).
+    pub route_exclude_action: RouteExcludeAction,
     /// `tun.route-exclude-address-set`.
     pub route_exclude_address_set: Vec<String>,
     /// `tun.include-interface`.
@@ -634,6 +647,127 @@ pub struct TunConfig {
     pub processors_per_channel: Option<i32>,
 }
 
+/// The action for an excluded destination that reached the TUN device
+/// (11-3c — `tun.route-exclude-action`; D-58).
+///
+/// Reference parity facts (mihomo pinned rev `af0c8cd6`): the
+/// exclusion lists are ROUTING-level only (`tun_rules.go`
+/// `BuildAutoRouteRanges` subtracts them from the route covers —
+/// `server.go`, `redirect_nftables_rules.go`); the packet path carries
+/// NO exclusion filter (`tun_windows.go` `ReadPacket`/`ReadFunc`
+/// accepts every packet and the normal rules decide). The Aeris
+/// forwarder diverges deliberately at the packet path (the C.7d
+/// no-leak posture); this key lets the owner choose how far the
+/// exclusion reaches (D-58).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouteExcludeAction {
+    /// Drop the frame at the forwarder with the `dropped_excluded`
+    /// counter — the current fail-closed behavior (the no-leak
+    /// divergence from the reference; the default).
+    #[default]
+    Drop,
+    /// Pass the excluded flow to the session layer; the pipeline
+    /// routes it through the closed 11-3a DIRECT leg BEFORE the rules
+    /// (the owner opt-in — narrower than the reference: the leg is the
+    /// system-stack carry, the Kill-Switch priority holds by
+    /// construction — the `direct_leg` module docs).
+    Direct,
+    /// Pass the excluded flow through the normal pipeline — the rules
+    /// decide (the exact reference parity: the arrived packet rides
+    /// the ordinary rule evaluation, DIRECT or proxy alike).
+    Pipeline,
+}
+
+impl RouteExcludeAction {
+    /// Parse the approved value set, case-insensitively (the house
+    /// enum precedent — `TunStack::parse`/`KillSwitchMode::parse`);
+    /// fail-closed on anything else.
+    ///
+    /// The empty string is the builder convention for an absent key
+    /// and resolves to [`RouteExcludeAction::Drop`] (the current
+    /// fail-closed behavior — the DEFAULTS posture; the structural
+    /// gate rejects an explicit `""` earlier).
+    ///
+    /// Diagnostics (D-35): the failure carries the YAML key path and
+    /// NEVER the input value.
+    pub fn parse(value: &str) -> Result<Self, TunError> {
+        match value.to_ascii_lowercase().as_str() {
+            "drop" => Ok(Self::Drop),
+            "direct" => Ok(Self::Direct),
+            "pipeline" => Ok(Self::Pipeline),
+            "" => Ok(Self::Drop),
+            _ => Err(invalid(
+                "tun.route-exclude-action",
+                "expected one of: drop, direct, pipeline".to_owned(),
+            )),
+        }
+    }
+
+    /// Canonical YAML spelling (round-trip of [`RouteExcludeAction::parse`]).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Drop => "drop",
+            Self::Direct => "direct",
+            Self::Pipeline => "pipeline",
+        }
+    }
+}
+
+impl std::fmt::Display for RouteExcludeAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Whether `addr` lies inside the (possibly unmasked) prefix network —
+/// the house containment grammar (the forwarder exception lists and
+/// the pipeline exclusion plan share it; the receiver address is kept
+/// verbatim, no masking — the `netip` semantics the prefix types
+/// carry; a /0 prefix matches everything).
+#[must_use]
+pub fn cidr_contains_v4(cidr: Ipv4Cidr, addr: Ipv4Addr) -> bool {
+    let cidr_octets = cidr.addr.octets();
+    let addr_octets = addr.octets();
+    let mut remaining = cidr.bits;
+    for index in 0..4 {
+        let mask = if remaining >= 8 {
+            0xff
+        } else if remaining == 0 {
+            0x00
+        } else {
+            0xff << (8 - remaining)
+        };
+        if (addr_octets[index] & mask) != (cidr_octets[index] & mask) {
+            return false;
+        }
+        remaining = remaining.saturating_sub(8);
+    }
+    true
+}
+
+/// IPv6 prefix containment (same grammar as [`cidr_contains_v4`]).
+#[must_use]
+pub fn cidr_contains_v6(cidr: Ipv6Cidr, addr: Ipv6Addr) -> bool {
+    let cidr_octets = cidr.addr.octets();
+    let addr_octets = addr.octets();
+    let mut remaining = cidr.bits;
+    for index in 0..16 {
+        let mask = if remaining >= 8 {
+            0xff
+        } else if remaining == 0 {
+            0x00
+        } else {
+            0xff << (8 - remaining)
+        };
+        if (addr_octets[index] & mask) != (cidr_octets[index] & mask) {
+            return false;
+        }
+        remaining = remaining.saturating_sub(8);
+    }
+    true
+}
+
 /// Derived addressing view consumed by the device layer (C.2) and the
 /// routing integration (P3-E): the single derived IPv4 /30 prefix, the
 /// gated IPv6 prefixes, loopback addresses and the route tables.
@@ -654,6 +788,10 @@ pub struct TunWiring {
     pub route_exclude_addresses_v4: Vec<Ipv4Cidr>,
     /// `tun.route-exclude-address` IPv6 entries.
     pub route_exclude_addresses_v6: Vec<Ipv6Cidr>,
+    /// `tun.route-exclude-action` (typed; D-58 — the forwarder reads
+    /// the action from the SAME snapshot it reads the exclusion lists
+    /// from; the pipeline exclusion plan installs from it).
+    pub route_exclude_action: RouteExcludeAction,
     /// `tun.inet4-route-address`.
     pub inet4_route_addresses: Vec<Ipv4Cidr>,
     /// `tun.inet4-route-exclude-address`.
@@ -676,6 +814,10 @@ impl TunConfig {
         let (stack, stack_parse_note) = TunStack::parse(&raw.stack)?;
         let (congestion_algorithm, congestion_parse_note) =
             CongestionAlgorithm::parse(&raw.congestion_controller)?;
+        // 11-3c (D-58): the exclusion action — the Aeris scalar enum
+        // rides the scalar parses ahead of the derived lists (the
+        // C.7b ordering above).
+        let route_exclude_action = RouteExcludeAction::parse(&raw.route_exclude_action)?;
         // C.7b: type-level scalar checked before derived lists (the
         // reference unmarshals scalar fields before list parsing); the
         // device domain bound is the single source of truth.
@@ -799,6 +941,7 @@ impl TunConfig {
             route_address,
             route_address_set: raw.route_address_set.clone(),
             route_exclude_address,
+            route_exclude_action,
             route_exclude_address_set: raw.route_exclude_address_set.clone(),
             include_interface: raw.include_interface.clone(),
             exclude_interface: raw.exclude_interface.clone(),
@@ -848,7 +991,9 @@ impl TunConfig {
     /// The mixed-family `route-address`/`route-exclude-address` lists
     /// are split by family here — the reference cut point (mihomo
     /// `listener/sing_tun/server.go` `Filter(Is4)`/`Filter(Is6)`),
-    /// order preserved within each family.
+    /// order preserved within each family. The resolved
+    /// `route_exclude_action` (D-58) rides the same snapshot — the
+    /// forwarder consumes the action and the lists from one wiring.
     pub fn wiring(&self) -> TunWiring {
         let inet4_address = self
             .inet4_address
@@ -879,6 +1024,7 @@ impl TunConfig {
             route_addresses_v6,
             route_exclude_addresses_v4,
             route_exclude_addresses_v6,
+            route_exclude_action: self.route_exclude_action,
             inet4_route_addresses: self.inet4_route_address.clone(),
             inet4_route_exclude_addresses: self.inet4_route_exclude_address.clone(),
             inet6_route_addresses: self.inet6_route_address.clone(),
@@ -1287,6 +1433,160 @@ mod tests {
         let err = TunConfig::from_raw(&raw_with("gvisor"), &TunBuildOptions::default())
             .expect_err("gvisor rejected (D-04 replacement)");
         assert!(matches!(err, TunError::UnknownStack(v) if v == "gvisor"));
+    }
+
+    // ===== 11-3c: route-exclude-action (D-58) =====
+
+    #[test]
+    fn route_exclude_action_parses_case_insensitively() {
+        // The house enum precedent (TunStack/KillSwitchMode grammar
+        // shape): the approved set matches without regard to case.
+        for (value, expected) in [
+            ("drop", RouteExcludeAction::Drop),
+            ("direct", RouteExcludeAction::Direct),
+            ("pipeline", RouteExcludeAction::Pipeline),
+            ("DROP", RouteExcludeAction::Drop),
+            ("Direct", RouteExcludeAction::Direct),
+            ("PIPELINE", RouteExcludeAction::Pipeline),
+            ("DiReCt", RouteExcludeAction::Direct),
+        ] {
+            assert_eq!(
+                RouteExcludeAction::parse(value).expect("parses"),
+                expected,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn route_exclude_action_absent_resolves_to_drop() {
+        // The builder convention: the empty string is an absent key →
+        // the current fail-closed behavior (D-58; the structural gate
+        // rejects an explicit "" earlier).
+        assert_eq!(
+            RouteExcludeAction::parse("").expect("absent parses"),
+            RouteExcludeAction::Drop
+        );
+        let config = TunConfig::from_raw(&RawTunConfig::default(), &TunBuildOptions::default())
+            .expect("builds");
+        assert_eq!(config.route_exclude_action, RouteExcludeAction::Drop);
+    }
+
+    #[test]
+    fn route_exclude_action_unknown_fails_closed_without_the_value() {
+        // D-35: the rejection carries the YAML key path — NEVER the
+        // input value (the reason never renders it either).
+        for value in ["bogus", "directly", "0", "drop pipeline", "dropx"] {
+            let err = RouteExcludeAction::parse(value).expect_err("unknown rejected");
+            assert!(
+                matches!(err, TunError::InvalidField { field, ref reason }
+                    if field == "tun.route-exclude-action" && !reason.contains(value)),
+                "{value}: {err:?}"
+            );
+        }
+        // Whitespace-padded valid spellings refuse too (the house
+        // no-trim grammar — the structural `nonempty` precedent); the
+        // reason legitimately LISTS the valid values, so the
+        // value-free substring check would false-positive on " drop"
+        // — only the field path rides here.
+        for value in [" drop", "drop ", "\tdirect"] {
+            let err = RouteExcludeAction::parse(value).expect_err("padded refuses");
+            assert!(
+                matches!(err, TunError::InvalidField { field, .. }
+                    if field == "tun.route-exclude-action"),
+                "{value:?}: {err:?}"
+            );
+        }
+        // The same refusal rides the model boundary.
+        let raw = RawTunConfig {
+            route_exclude_action: "bogus".to_owned(),
+            ..RawTunConfig::default()
+        };
+        let err = TunConfig::from_raw(&raw, &TunBuildOptions::default()).expect_err("refuses");
+        assert!(
+            matches!(err, TunError::InvalidField { field, .. }
+                if field == "tun.route-exclude-action"),
+            "{err:?}"
+        );
+        assert!(
+            !err.to_string().contains("bogus"),
+            "the value never renders: {err}"
+        );
+    }
+
+    #[test]
+    fn route_exclude_action_rides_the_wiring() {
+        // The forwarder reads the action and the exclusion lists from
+        // ONE wiring snapshot (the composition installs the pipeline
+        // exclusion plan from the same view).
+        let raw = RawTunConfig {
+            route_exclude_action: "PIPELINE".to_owned(),
+            route_exclude_address: vec!["192.168.0.0/16".to_owned()],
+            ..RawTunConfig::default()
+        };
+        let config = TunConfig::from_raw(&raw, &TunBuildOptions::default()).expect("builds");
+        assert_eq!(config.route_exclude_action, RouteExcludeAction::Pipeline);
+        let wiring = config.wiring();
+        assert_eq!(wiring.route_exclude_action, RouteExcludeAction::Pipeline);
+        assert_eq!(wiring.route_exclude_addresses_v4.len(), 1);
+    }
+
+    #[test]
+    fn route_exclude_action_display_round_trips_through_parse() {
+        for action in [
+            RouteExcludeAction::Drop,
+            RouteExcludeAction::Direct,
+            RouteExcludeAction::Pipeline,
+        ] {
+            let text = action.to_string();
+            assert_eq!(text, action.as_str());
+            assert_eq!(
+                RouteExcludeAction::parse(&text).expect("canonical parses"),
+                action,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn cidr_containment_matches_the_house_grammar() {
+        // The shared predicate (the forwarder exception lists delegate
+        // to it; the pipeline exclusion plan consumes it): odd widths,
+        // /0 and the v6 mirror ride the one grammar.
+        let cidr = Ipv4Cidr {
+            addr: Ipv4Addr::new(192, 168, 5, 0),
+            bits: 16,
+        };
+        assert!(cidr_contains_v4(cidr, Ipv4Addr::new(192, 168, 5, 7)));
+        // /16 covers the WHOLE 192.168.0.0/16 — the negative case
+        // differs in the second octet.
+        assert!(!cidr_contains_v4(cidr, Ipv4Addr::new(192, 169, 5, 7)));
+        assert!(cidr_contains_v4(
+            Ipv4Cidr {
+                addr: Ipv4Addr::UNSPECIFIED,
+                bits: 0
+            },
+            Ipv4Addr::new(203, 0, 113, 2)
+        ));
+        let odd = Ipv4Cidr {
+            addr: Ipv4Addr::new(198, 51, 100, 0),
+            bits: 10,
+        };
+        assert!(cidr_contains_v4(odd, Ipv4Addr::new(198, 51, 100, 1)));
+        let v6 = Ipv6Cidr {
+            addr: Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0),
+            bits: 64,
+        };
+        assert!(cidr_contains_v6(
+            v6,
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)
+        ));
+        // /64 covers the first four groups — the negative case
+        // differs inside them.
+        assert!(!cidr_contains_v6(
+            v6,
+            Ipv6Addr::new(0xfd00, 0, 0, 1, 0, 0, 0, 1)
+        ));
     }
 
     #[test]

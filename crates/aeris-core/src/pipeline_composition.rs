@@ -40,6 +40,13 @@
 //!   attribution gate: ONLY a RUNNING DPI module counts as an active
 //!   plane; CONFIGURATION:81 — «ZAPRET при выключенном DPI → DIRECT»).
 //!
+//! 11-3c adds the exclusion binding surface ([`bind_excluded_direct`] —
+//! the D-58 action gate: the excluded-direct plan installs ONLY for
+//! `tun.route-exclude-action: direct`; the `drop`/`pipeline` actions
+//! keep the pipeline untouched — `drop` never passes an excluded frame
+//! this far (the forwarder drops it), `pipeline` rides the ordinary
+//! rule evaluation — the exact reference parity).
+//!
 //! The FULL strategy binding (per-route strategy selection, runtime
 //! hot-swap) stays the рантайм-граница (этап 10g/12 — задокументировано,
 //! НЕ выдумано): the ZAPRET rule spelling carries NO strategy identity
@@ -105,11 +112,12 @@
 
 use aeris_config::ConfigDocument;
 use aeris_routing::{GroupSet, RuleChain};
+use aeris_tun::{RouteExcludeAction, TunWiring};
 
 use crate::core_root::{DpiStartInputs, ModuleState, ModuleStates};
 use crate::direct_leg::DirectDialer;
 use crate::dns_pipeline::{DnsAssembly, ResolverHostLookup};
-use crate::tun_pipeline::{DpiPlane, Pipeline, ProxyDialer};
+use crate::tun_pipeline::{DpiPlane, ExcludedDirectPlan, Pipeline, ProxyDialer};
 use crate::zapret_outbound::{ZapretError, ZapretSettings};
 
 /// The production binding of the hostname feed (11-3a): builds the
@@ -135,6 +143,40 @@ where
     Pipeline::new(chain, groups, dialer, direct)
         .with_host_lookup(ResolverHostLookup::new(&dns.resolver))
         .with_dns_hijack(dns.hijack.clone())
+}
+
+/// The exclusion-plan binding (11-3c — D-58): installs the
+/// excluded-direct plan onto the pipeline ONLY when the resolved
+/// `tun.route-exclude-action` is `direct` (the wiring snapshot carries
+/// the resolved action + the family-split exclusion lists — the same
+/// snapshot the forwarder consumes).
+///
+/// The action gate rides the binding BY CONSTRUCTION (the caller
+/// cannot install the plan for the wrong action): `drop` never passes
+/// an excluded frame this far (the forwarder drops it — the no-leak
+/// posture), `pipeline` rides the ordinary rule evaluation (the exact
+/// reference parity — the rules decide). The Kill-Switch priority
+/// holds structurally: the plan unlocks the closed 11-3a leg (the
+/// system-stack sockets — the WFP filters apply; the leg never
+/// resolves names — D-36/D-38), and the pipeline's hijack
+/// classification precedes the exclusion check (11-2c ordering — the
+/// pipeline pins it).
+pub fn bind_excluded_direct<D, X, H>(
+    pipeline: Pipeline<D, X, H>,
+    wiring: &TunWiring,
+) -> Pipeline<D, X, H>
+where
+    D: ProxyDialer,
+    X: DirectDialer,
+    H: crate::dns_pipeline::DnsHostLookup,
+{
+    match wiring.route_exclude_action {
+        RouteExcludeAction::Direct => pipeline.with_excluded_direct(ExcludedDirectPlan::new(
+            wiring.route_exclude_addresses_v4.clone(),
+            wiring.route_exclude_addresses_v6.clone(),
+        )),
+        RouteExcludeAction::Drop | RouteExcludeAction::Pipeline => pipeline,
+    }
 }
 
 /// The document→DPI-start binding (11-3b): the `zapret:` section
@@ -652,5 +694,114 @@ mod tests {
         let rendered = err.to_string();
         assert!(rendered.contains("zapret.mode"), "{rendered}");
         assert!(!rendered.contains("42"), "the value never renders");
+    }
+
+    // ===== 11-3c: the exclusion binding surface (D-58) =====
+
+    /// An IP-CIDR chain matching the test remote with the given target
+    /// (the tun_pipeline fixture precedent: the matched rule observes
+    /// the plan THROUGH the route — without the plan the chain wins).
+    fn ip_chain(target: &str) -> RuleChain {
+        RuleChain::compile(
+            &[ChainRule::new(
+                format!("IP-CIDR,203.0.113.0/24,{target}"),
+                RuleSource::Provider,
+            )],
+            &BTreeMap::new(),
+            &RuleProviderSet::new(),
+        )
+        .expect("chain compiles")
+    }
+
+    /// The wiring fixture: the test remote's /24 exclusion + the given
+    /// resolved action (the family split already applied — the
+    /// `wiring()` cut).
+    fn wiring_with_exclusions(action: RouteExcludeAction) -> TunWiring {
+        TunWiring {
+            inet4_address: aeris_tun::Ipv4Cidr {
+                addr: std::net::Ipv4Addr::new(198, 18, 0, 1),
+                bits: 30,
+            },
+            inet6_addresses: Vec::new(),
+            loopback_addresses: Vec::new(),
+            route_addresses_v4: Vec::new(),
+            route_addresses_v6: Vec::new(),
+            route_exclude_addresses_v4: vec![aeris_tun::Ipv4Cidr {
+                addr: std::net::Ipv4Addr::new(203, 0, 113, 0),
+                bits: 24,
+            }],
+            route_exclude_addresses_v6: Vec::new(),
+            route_exclude_action: action,
+            inet4_route_addresses: Vec::new(),
+            inet4_route_exclude_addresses: Vec::new(),
+            inet6_route_addresses: Vec::new(),
+            inet6_route_exclude_addresses: Vec::new(),
+        }
+    }
+
+    /// The composed pipeline over the IP chain + the recording doubles.
+    fn composed_pipeline(log: &Log) -> Pipeline<RecordingProxyDialer, RecordingDirectDialer> {
+        Pipeline::new(
+            ip_chain("testproxy"),
+            unused_groups(),
+            RecordingProxyDialer {
+                log: Rc::clone(log),
+            },
+            RecordingDirectDialer {
+                log: Rc::clone(log),
+            },
+        )
+    }
+
+    #[test]
+    fn the_binding_installs_the_plan_only_for_the_direct_action() {
+        // (a) `direct`: the excluded destination rides the DIRECT leg
+        // BEFORE the rules (the chain would PROXY the same flow — the
+        // dedicated counter attributes the exclusion cause).
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let mut pipeline = bind_excluded_direct(
+            composed_pipeline(&log),
+            &wiring_with_exclusions(RouteExcludeAction::Direct),
+        );
+        let mut registry = UdpFlowRegistry::new();
+        registry.enqueue(datagram_to([203, 0, 113, 2], 443, b"query"), 0);
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut registry, 10, &mut replies);
+        assert_eq!(*log.borrow(), vec!["direct:203.0.113.2:443".to_owned()]);
+        assert_eq!(pipeline.stats().udp_excluded_direct_relayed, 1);
+
+        // (b) `pipeline` (the exact reference parity): the plan stays
+        // INERT — the ordinary rule evaluation decides (the chain
+        // proxies the flow; the rules see it like any other).
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let mut pipeline = bind_excluded_direct(
+            composed_pipeline(&log),
+            &wiring_with_exclusions(RouteExcludeAction::Pipeline),
+        );
+        let mut registry = UdpFlowRegistry::new();
+        registry.enqueue(datagram_to([203, 0, 113, 2], 443, b"query"), 0);
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut registry, 10, &mut replies);
+        assert_eq!(
+            *log.borrow(),
+            vec!["proxy:testproxy:203.0.113.2:443".to_owned()],
+            "the rules decided"
+        );
+        assert_eq!(pipeline.stats().udp_excluded_direct_relayed, 0);
+
+        // (c) `drop`: the binding stays TOTAL (the same pipeline
+        // shape) — the excluded frame never rides this far (the
+        // forwarder drops it upstream — the no-leak posture); the
+        // inert plan keeps the behavior unchanged.
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let pipeline = bind_excluded_direct(
+            composed_pipeline(&log),
+            &wiring_with_exclusions(RouteExcludeAction::Drop),
+        );
+        assert_eq!(
+            pipeline.stats().udp_excluded_direct_relayed,
+            0,
+            "nothing installed, nothing counted"
+        );
     }
 }

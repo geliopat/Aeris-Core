@@ -657,6 +657,16 @@ impl ConfigDocument {
             for field in ["dns-hijack", "route-exclude-address"] {
                 string_list(tun, field)?;
             }
+            // tun.route-exclude-action: the Aeris exclusion-action
+            // extension (11-3c — D-58), the set {drop, direct,
+            // pipeline}, matched case-insensitively (the house
+            // stack/congestion grammar shape). An absent key resolves
+            // to the DEFAULTS default `drop` in the semantic layer
+            // (aeris-tun `RouteExcludeAction::parse`); the unknown
+            // spelling fails closed here AND in the semantic layer
+            // (the kill-switch precedent — the two layers never
+            // disagree; the value never renders — D-35).
+            enum_field_ci(tun, "route-exclude-action", &["drop", "direct", "pipeline"])?;
         }
         // kill-switch: Aeris-specific policy section (ARCHITECTURE §5;
         // the C.5b contract fixed 25.12 — the exact value set is

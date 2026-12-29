@@ -595,6 +595,55 @@ mod tests {
     }
 
     #[test]
+    fn the_route_exclude_action_never_touches_the_wfp_plan() {
+        // The Kill-Switch priority is STRUCTURAL (ARCHITECTURE §5;
+        // 11-3c — D-58): the WFP plan rides the mode alone — the
+        // exclusion action (`drop`/`direct`/`pipeline`) and the
+        // exclusion lists never weaken or extend the filter set. The
+        // `direct` leg rides ORDINARY system sockets (the strict/
+        // persistent 53/853 DNS blocks apply to it by construction;
+        // the hijack classification precedes routing in the payload
+        // plane — the pipeline pins it).
+        // The strict baseline (no exclusion keys at all).
+        let base_yaml =
+            "mode: rule\n\nkill-switch:\n  mode: strict\n\ntun:\n  enable: true\n  stack: rips\n";
+        let base = assemble_vpn_session(&doc(base_yaml), None, &probes()).expect("assembles");
+        let reference = base.wfp_plan().expect("the strict plan rides").clone();
+
+        // Every action spelling resolves identically — the plan is
+        // mode-determined data, never action-determined.
+        for action in ["drop", "direct", "PIPELINE"] {
+            let yaml = format!(
+                "{base_yaml}  route-exclude-address: [203.0.113.0/24]\n  route-exclude-action: {action}\n"
+            );
+            let assembly =
+                assemble_vpn_session(&doc(&yaml), None, &probes()).expect("the action resolves");
+            assert_eq!(
+                assembly.wfp_plan().expect("the strict plan rides"),
+                &reference,
+                "the action must never touch the plan: {action}"
+            );
+            // The structural form stays honest: the strict plan
+            // carries the 53/853 DNS blocks (v4+v6) regardless of the
+            // exclusion action.
+            let plan = assembly.wfp_plan().expect("the strict plan rides");
+            for name in [
+                "Aeris: block dns leak 53 v4",
+                "Aeris: block dns leak 53 v6",
+                "Aeris: block dns leak 853 v4",
+                "Aeris: block dns leak 853 v6",
+            ] {
+                assert!(
+                    plan.filters
+                        .iter()
+                        .any(|filter| filter.display_name == name),
+                    "the DNS block must never weaken: {name} / {action}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_iface_plan_carries_the_honest_defaults() {
         let assembly = assemble_vpn_session(&doc(MIN_TUN), None, &probes()).expect("assembles");
         let plan = assembly.iface_plan();
