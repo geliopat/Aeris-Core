@@ -434,6 +434,13 @@ pub mod streams {
     pub const AGGREGATES: &str = "aggregates";
     /// Control notification of dropped bulk events.
     pub const EVENTS_DROPPED: &str = "events.dropped";
+    /// Session-level event: the core became unavailable (contract §6,
+    /// slice 12-3c-i). Delivered to every HANDSHAKED session, then the
+    /// sessions close — clients reconnect and see the core status
+    /// separately from their own connection errors. Like
+    /// `events.dropped` it sits OUTSIDE the subscription allowlist:
+    /// the delivery is unconditional (session-level, not component).
+    pub const CORE_UNAVAILABLE: &str = "core.unavailable";
 
     /// Streams a client may subscribe to in contract v1.
     pub const ALL: &[&str] = &[STATUS, ERRORS, CONFIG, TRAFFIC, AGGREGATES];

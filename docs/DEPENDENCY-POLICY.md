@@ -832,3 +832,35 @@ SCM-путь службы).
 - `cargo deny check` (advisories/bans/licenses/sources) — см. гейты
   подсреза 12-3b (жинал `handoff-A43/plan_stage12.md`).
 
+## Учёт рёбер/фич `aeris-service` (этап 12, подсрез 12-3c-i)
+
+Подсрез 12-3c-i (наблюдаемость и восстановление службы): Event Log
+канал (`RegisterEventSourceW`/`ReportEventW`/`DeregisterEventSource`,
+источник `AerisSvc`) и JSON-payload сесси-уровневого события
+`core.unavailable` (`IpcServer::close_sessions_with_event`).
+
+| Ребро/фича | Пин | Обоснование |
+|---|---|---|
+| `aeris-service → windows-sys` (фичи `Win32_System_EventLog`, `Win32_Security`) | `=0.101.0` (тот же пин) | Примитивы Event Log (`RegisterEventSourceW`, `ReportEventW`, `DeregisterEventSource`); `Win32_Security` — тип `PSID` в сигнатуре `ReportEventW` (граф фич `Win32_System_EventLog` его НЕ тянет). Только включение фич — рёбра фич, не узлы (прецедент 12-3a) |
+| `aeris-service → serde_json` | `=1` | Payload события `core.unavailable` — JSON-значение; узел уже жив в графе (транзитивно через `aeris-ipc`/`aeris-config`); версий/лицензий не добавляет |
+
+**НОЛЬ новых узлов графа**: `git diff -- Cargo.lock` подсреза —
+ровно одна добавленная строка: `"serde_json"` в записи пакета
+`aeris-service` (узел в графе — версии не изменились, новых внешних
+лицензий нет).
+
+Примечания:
+
+- **Слойность**: `eventlog.rs` — инфраструктурный модуль службы
+  (рендер событий — чистые данные, юнит-тесты без Win32); unsafe
+  остаётся в `scm.rs`/`eventlog::report` (единственная точка
+  Event Log-вызовов), `policy.rs`/`supervisor.rs` — по-прежнему без
+  unsafe (fatal-проводка — через хуки, без Win32).
+- **Переиспользование без дублей**: wide-конвертация строк —
+  `aeris_ipc::winpipe::to_wide` (существующая публичная функция),
+  не новая копия.
+- **MSRV**: пины те же (workspace 1.89; `windows-sys 0.101.0` —
+  1.85), новых пинов нет.
+- `cargo deny check` (advisories/bans/licenses/sources) — см. гейты
+  подсреза 12-3c-i (журнал `handoff-A43/plan_stage12.md`).
+

@@ -12,24 +12,30 @@
 //!   counter, healthy-uptime counter reset, safe mode with a reason;
 //! - [`supervisor`] — the run loop around a child process, with an
 //!   injectable launcher/process surface so the loop is unit-testable
-//!   without spawning real processes;
+//!   without spawning real processes; slice 12-3c-i adds the exit
+//!   observation and the fatal-signal hooks (the §7 version
+//!   incompatibility halts the safe cycle without spending the budget);
+//! - [`eventlog`] (Windows only) — the service Event Log channel
+//!   (slice 12-3c-i): pure event rendering + honest stderr fallback;
 //! - [`scm`] (Windows only) — ServiceMain/dispatcher/control-handler FFI
 //!   over `windows-sys` (already pinned in the graph; no new nodes) +
-//!   endpoint-B hosting and the core worker launch (slice 12-3b).
+//!   endpoint-B/A hosting, the core watch (`core.unavailable` session
+//!   close — IPC-CONTRACT §6) and the core worker launch.
 //!
-//! Honest skeleton status: endpoint-B hosting landed with slice 12-3b
-//! (the service hosts `\\.\pipe\aeris.core.v1`, launches
-//! `aeris-core.exe service`, logs registrations to stderr) and
-//! endpoint-A hosting landed with slice 12-3b-ii (the service-mode
-//! split: lifecycle methods route to the core through B;
-//! config/profile/rules stay local — the service hosts the
-//! `ProfileStore`); still open: the Event Log writer, DACL
-//! re-derivation and the safe-mode wiring for version incompatibility
-//! (12-3c) — IPC-CONTRACT §1 service mode.
+//! Honest skeleton status: endpoint-B hosting landed with slice 12-3b,
+//! endpoint-A hosting with slice 12-3b-ii (the service-mode split:
+//! lifecycle methods route to the core through B; config/profile/rules
+//! stay local — the service hosts the `ProfileStore`), and the service
+//! observability/recovery cluster with slice 12-3c-i (Event Log,
+//! `core.unavailable`, §7 safe-cycle wiring). Still open (12-3c-ii /
+//! 12-3c-iii): DACL re-derivation (WTS) and the live ELEVATED gate —
+//! IPC-CONTRACT §1 service mode.
 
 pub mod policy;
 pub mod supervisor;
 
+#[cfg(windows)]
+pub mod eventlog;
 #[cfg(windows)]
 pub mod scm;
 

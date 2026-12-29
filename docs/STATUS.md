@@ -4623,3 +4623,56 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   ELEVATED-гейт, Event Log, проводка несовместимости версий в
   safe-цикл супервизора).
 
+## 29.12.2026 — 12-3c-i: наблюдаемость и восстановление службы — Event Log, `core.unavailable`, проводка §7 в safe-цикл
+
+- **Что сделано:** кластер наблюдаемости/восстановления службы
+  (дизайн 12-3c в журнале `handoff-A43/plan_stage12.md`).
+  `aeris-ipc`: сесси-уровневый поток `core.unavailable` (вне
+  allowlist подписки — прецедент `events.dropped`; control-полоса);
+  `SubscriberEntry.helloed` (§5.1-дисциплина: пре-хендшейл сессии не
+  получают кадров); `IpcServer::close_sessions_with_event(stream,
+  payload)` — безусловная доставка всем handshaked-сессиям
+  (пер-сессияный seq), затем закрытие очередей: сессии дренажат
+  событие и завершаются, клиенты переподключаются (IPC-CONTRACT §6 —
+  служба детектит отказ ядра по endpoint B). `aeris-service`: модуль
+  `eventlog` — чистый рендер `ServiceEvent` (ID 1000-1007: старт/стоп
+  службы, запуск/выход ядра, backoff-перезапуск, SAFE MODE, ядро
+  недоступно, несовместимость версий) + `report()` через
+  `RegisterEventSourceW`/`ReportEventW` (источник `AerisSvc`) с
+  честным stderr-fallback; `SupervisorHooks` расширены
+  `on_core_exited`/`fatal_reason` (дефолты — old-поведение),
+  fatal-проверка в трёх точках ран-лупа (начало итерации, поллинг
+  `wait_child`, поллинг backoff-окна): детерминированная
+  несовместимость §7 останавливает safe-цикл, НЕ жжа бюджет
+  перезапусков; `spawn_registration_monitor` → `spawn_core_watch` —
+  чистая машина `CoreWatch` (потеря регистрации Some→None →
+  `close_sessions_with_event(core.unavailable)` + Event Log);
+  `ScmHooks::fatal_reason` = `version_mismatch_reason()` канала
+  (успешная регистрация её clearит — семантика зафиксирована в B);
+  порядок bootstrap: B → стор → A → ServiceStarted + watch → ядро →
+  супервизор; дубль stderr-лога safe mode убран (причина уже
+  записана хуком). Ребро `aeris-service → serde_json` (payload
+  события) + фичи `Win32_System_EventLog`/`Win32_Security`: НОЛЬ
+  новых узлов графа (лок +1 строка; DEPENDENCY-POLICY учёл).
+- **Тесты:** aeris-ipc +3 интеграционных (`tests/session_events.rs`:
+  событие + закрытие handshaked-сессии; пер-сессияный seq у всех
+  сессий; пре-хендшейл closes без кадров) + классификация полосы;
+  aeris-service 23 (+10: eventlog рендер ×3, supervisor fatal ×3 —
+  при живом ребёнке / в backoff (путь НЕ бюджетный) / наблюдение
+  всех крашей, CoreWatch ×4); полный `cargo test --locked` — 0
+  failed. NOTE: живой write в Event Log из юнит-тестов не
+  делается — env-гейт `AERIS_EVENTLOG_SMOKE` (дисциплина TESTING.md;
+  живая проверка — 12-3c-iii).
+- **Доки:** IPC-CONTRACT §8.3 (строка `core.unavailable` + абзац
+  сесси-уровневых событий) + EN-резюме; DEPENDENCY-POLICY (секция
+  12-3c-i: фичи + serde_json); журнал `handoff-A43/plan_stage12.md`
+  (дизайн + запись 12-3c-i).
+- **Гейты:** fmt=0; clippy --all-targets -D warnings=0; cargo test
+  --locked — 0 failed; check_docs=0; `cargo deny check` —
+  advisories/bans/licenses/sources ok.
+- **CI `860e8fe` (12-3b-ii):** см. журнал (dep-policy 52544824161
+  SUCCESS; Core CI 52544824011 — SUCCESS (подтверждено
+  29.12 — хвост CI 12-3b-ii закрыт).
+- **Далее:** 12-3c-ii (DACL-пересчёт WTS + `session.reset` +
+  проверка сериализации) → 12-3c-iii (живой ELEVATED-гейт).
+

@@ -119,11 +119,25 @@ pub enum SupervisorOutcome {
     SafeMode { reason: String },
 }
 
-/// Observability hooks (diagnostics only; the skeleton logs to stderr in
-/// foreground mode; the SCM/Event Log channel lands in 12-3c).
+/// Observability + fatal-signal hooks. The skeleton logs to stderr in
+/// foreground mode; the SCM path wires the Event Log channel (slice
+/// 12-3c-i) and the endpoint-B version-incompatibility signal.
 pub trait SupervisorHooks {
     fn on_action(&mut self, action: &SupervisorAction);
     fn on_safe_mode(&mut self, reason: &str);
+    /// One child-process exit was observed (the measured uptime; zero
+    /// for wait errors and launcher failures — the state machine pins
+    /// those as zero-uptime crashes). Default: no-op.
+    fn on_core_exited(&mut self, _uptime: Duration) {}
+    /// A fatal condition the restart loop CANNOT fix (slice 12-3c-i,
+    /// IPC-CONTRACT §7: endpoint-B version incompatibility is
+    /// deterministic — relaunching cannot heal it, so the safe cycle
+    /// halts immediately instead of spending the restart budget).
+    /// When `Some`, the loop enters safe mode with the carried reason.
+    /// Default: no fatal condition.
+    fn fatal_reason(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// No-op hooks for tests.
@@ -152,13 +166,20 @@ pub fn run<L: CoreLauncher>(
             hooks.on_action(&policy::on_stop_requested());
             return SupervisorOutcome::Stopped;
         }
+        // Fatal check between child lifetimes (slice 12-3c-i): no child
+        // is live here, so a fatal condition halts WITHOUT a kill.
+        if let Some(reason) = hooks.fatal_reason() {
+            hooks.on_safe_mode(&reason);
+            return SupervisorOutcome::SafeMode { reason };
+        }
         match launcher.launch() {
             Ok(mut child) => {
                 hooks.on_action(&SupervisorAction::StartCore);
                 let start = Instant::now();
-                let outcome = wait_child(child.as_mut(), stop, start);
+                let outcome = wait_child(child.as_mut(), stop, start, hooks);
                 match outcome {
                     ChildOutcome::Exited(uptime) => {
+                        hooks.on_core_exited(uptime);
                         match follow_exit(&mut state, policy, uptime, stop, hooks) {
                             Follow::Continue => {}
                             Follow::SafeMode(reason) => {
@@ -173,6 +194,7 @@ pub fn run<L: CoreLauncher>(
                     ChildOutcome::WaitError => {
                         // A failed wait is treated as an unexpected exit
                         // with zero uptime (the state machine pins this).
+                        hooks.on_core_exited(Duration::ZERO);
                         match follow_exit(&mut state, policy, Duration::ZERO, stop, hooks) {
                             Follow::Continue => {}
                             Follow::SafeMode(reason) => {
@@ -189,11 +211,20 @@ pub fn run<L: CoreLauncher>(
                         hooks.on_action(&policy::on_stop_requested());
                         return SupervisorOutcome::Stopped;
                     }
+                    ChildOutcome::Fatal(reason) => {
+                        // Fatal while the child was live: the kill is
+                        // defensive (the mismatched worker exits by
+                        // itself — §7 rejection ends its session).
+                        let _ = child.kill();
+                        hooks.on_safe_mode(&reason);
+                        return SupervisorOutcome::SafeMode { reason };
+                    }
                 }
             }
             Err(_) => {
                 // Launcher failure counts like a zero-uptime crash.
                 hooks.on_action(&SupervisorAction::None);
+                hooks.on_core_exited(Duration::ZERO);
                 match follow_exit(&mut state, policy, Duration::ZERO, stop, hooks) {
                     Follow::Continue => {}
                     Follow::SafeMode(reason) => {
@@ -213,16 +244,27 @@ enum ChildOutcome {
     Exited(Duration),
     WaitError,
     StopRequested,
+    /// [`SupervisorHooks::fatal_reason`] reported a condition during
+    /// the child's lifetime (slice 12-3c-i).
+    Fatal(String),
 }
 
-/// Waits for the child exit while polling `stop`; measures the uptime.
-fn wait_child(child: &mut dyn CoreProcess, stop: &AtomicBool, start: Instant) -> ChildOutcome {
+/// Waits for the child exit while polling `stop` and the fatal signal.
+fn wait_child(
+    child: &mut dyn CoreProcess,
+    stop: &AtomicBool,
+    start: Instant,
+    hooks: &mut dyn SupervisorHooks,
+) -> ChildOutcome {
     loop {
         match child.wait_timeout(STOP_POLL) {
             Ok(true) => return ChildOutcome::Exited(start.elapsed()),
             Ok(false) => {
                 if stop.load(Ordering::Relaxed) {
                     return ChildOutcome::StopRequested;
+                }
+                if let Some(reason) = hooks.fatal_reason() {
+                    return ChildOutcome::Fatal(reason);
                 }
             }
             Err(_) => return ChildOutcome::WaitError,
@@ -255,10 +297,13 @@ fn follow_exit(
             Follow::SafeMode(reason)
         }
         SupervisorAction::WaitBackoff { delay, .. } => {
-            if sleep_interruptible(delay, stop) {
-                Follow::Stopped
-            } else {
-                Follow::Continue
+            match sleep_interruptible(delay, stop, hooks) {
+                BackoffOutcome::Elapsed => Follow::Continue,
+                BackoffOutcome::Stopped => Follow::Stopped,
+                BackoffOutcome::Fatal(reason) => {
+                    hooks.on_safe_mode(&reason);
+                    Follow::SafeMode(reason)
+                }
             }
         }
         // Safe mode is terminal in the state machine; reaching here means
@@ -267,19 +312,42 @@ fn follow_exit(
     }
 }
 
-/// Sleeps in [`STOP_POLL`] slices until `delay` elapsed or `stop` set.
-/// Returns `true` when stopped early.
-fn sleep_interruptible(delay: Duration, stop: &AtomicBool) -> bool {
+/// How an interruptible backoff window ended.
+enum BackoffOutcome {
+    /// The full delay elapsed — relaunch the core.
+    Elapsed,
+    /// `stop` was set during the window — the loop ends gracefully.
+    Stopped,
+    /// A fatal condition landed during the window (slice 12-3c-i) —
+    /// the safe cycle halts WITHOUT relaunching (a deterministic
+    /// incompatibility cannot be healed by a restart).
+    Fatal(String),
+}
+
+/// Sleeps in [`STOP_POLL`] slices until `delay` elapsed or `stop`/the
+/// fatal signal set.
+fn sleep_interruptible(
+    delay: Duration,
+    stop: &AtomicBool,
+    hooks: &mut dyn SupervisorHooks,
+) -> BackoffOutcome {
     let mut remaining = delay;
     while !remaining.is_zero() {
         if stop.load(Ordering::Relaxed) {
-            return true;
+            return BackoffOutcome::Stopped;
+        }
+        if let Some(reason) = hooks.fatal_reason() {
+            return BackoffOutcome::Fatal(reason);
         }
         let slice = STOP_POLL.min(remaining);
         std::thread::sleep(slice);
         remaining = remaining.saturating_sub(slice);
     }
-    stop.load(Ordering::Relaxed)
+    if stop.load(Ordering::Relaxed) {
+        BackoffOutcome::Stopped
+    } else {
+        BackoffOutcome::Elapsed
+    }
 }
 
 #[cfg(test)]
@@ -399,5 +467,123 @@ mod tests {
         let outcome = run(&mut launcher, &fast_policy(), &stop, &mut NullHooks);
         assert_eq!(outcome, SupervisorOutcome::Stopped);
         assert_eq!(launcher.launches.load(Ordering::Relaxed), 0);
+    }
+
+    /// Hooks whose fatal check trips once `trips_after` polls happened
+    /// (deterministic — counter-based, no wall-clock races).
+    struct FatalHooks {
+        trips_after: u32,
+        calls: u32,
+        reason: String,
+    }
+
+    impl FatalHooks {
+        fn new(trips_after: u32) -> Self {
+            Self {
+                trips_after,
+                calls: 0,
+                reason: "mock fatal".to_owned(),
+            }
+        }
+    }
+
+    impl SupervisorHooks for FatalHooks {
+        fn on_action(&mut self, _action: &SupervisorAction) {}
+        fn on_safe_mode(&mut self, _reason: &str) {}
+        fn fatal_reason(&mut self) -> Option<String> {
+            self.calls += 1;
+            if self.calls >= self.trips_after {
+                Some(self.reason.clone())
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn fatal_while_child_alive_halts_with_the_carried_reason() {
+        // Slice 12-3c-i (§7 wiring): a deterministic incompatibility
+        // halts the safe cycle WITHOUT spending the restart budget —
+        // the reason is the hook's, not the budget text.
+        let mut launcher = MockLauncher {
+            exits_after: u32::MAX, // the child never exits on its own
+            launches: Arc::new(AtomicUsize::new(0)),
+            fail_first: false,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        // Call 1: the top-of-iteration check (before the launch);
+        // calls 2-3: the wait_child polls → trips inside the poll.
+        let mut hooks = FatalHooks::new(3);
+        let outcome = run(&mut launcher, &fast_policy(), &stop, &mut hooks);
+        match outcome {
+            SupervisorOutcome::SafeMode { reason } => {
+                assert_eq!(reason, "mock fatal", "{reason}");
+            }
+            other => panic!("expected the fatal safe mode, got {other:?}"),
+        }
+        // One launch only — the budget was NOT spent.
+        assert_eq!(launcher.launches.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn fatal_during_backoff_halts_without_relaunching() {
+        // The child exits immediately; the backoff window is long
+        // enough that a NON-fatal run would observably relaunch and
+        // burn the budget (a different reason text) — the fatal hook
+        // trips inside the backoff polls instead.
+        let mut launcher = MockLauncher {
+            exits_after: 1,
+            launches: Arc::new(AtomicUsize::new(0)),
+            fail_first: false,
+        };
+        let policy = RestartPolicy {
+            initial_delay: Duration::from_millis(400),
+            ..fast_policy()
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        // Call 1: top of the iteration; call 2: the first backoff poll.
+        let mut hooks = FatalHooks::new(2);
+        let outcome = run(&mut launcher, &policy, &stop, &mut hooks);
+        match outcome {
+            SupervisorOutcome::SafeMode { reason } => {
+                assert_eq!(reason, "mock fatal", "{reason}");
+                assert!(
+                    !reason.contains("consecutive"),
+                    "the budget path must NOT fire: {reason}"
+                );
+            }
+            other => panic!("expected the fatal safe mode, got {other:?}"),
+        }
+        assert_eq!(launcher.launches.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn on_core_exited_observes_every_crash_path() {
+        // Recording hooks see the exits: the immediate crash, and the
+        // launcher failure counted as a zero-uptime crash.
+        #[derive(Default)]
+        struct RecordingHooks {
+            exits: Vec<Duration>,
+        }
+        impl SupervisorHooks for RecordingHooks {
+            fn on_action(&mut self, _action: &SupervisorAction) {}
+            fn on_safe_mode(&mut self, _reason: &str) {}
+            fn on_core_exited(&mut self, uptime: Duration) {
+                self.exits.push(uptime);
+            }
+        }
+        let mut launcher = MockLauncher {
+            exits_after: 1,
+            launches: Arc::new(AtomicUsize::new(0)),
+            fail_first: true, // launch 0 fails, then crashes follow
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut hooks = RecordingHooks::default();
+        let _ = run(&mut launcher, &fast_policy(), &stop, &mut hooks);
+        // First entry: the launcher failure (zero uptime); then the
+        // child crashes (each < 10 ms of mock polling).
+        assert!(!hooks.exits.is_empty());
+        assert_eq!(hooks.exits[0], Duration::ZERO);
+        assert!(hooks.exits.len() >= 4, "{:?}", hooks.exits);
     }
 }

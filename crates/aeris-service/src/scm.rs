@@ -6,23 +6,28 @@
 //! STOPPED. The control handler only sets the stop flag; the supervisor
 //! loop owns child termination (single-threaded ownership, no races).
 //!
-//! Honest skeleton status (slice 12-3b-ii): endpoint-B hosting landed
+//! Honest skeleton status (slice 12-3c-i): endpoint-B hosting landed
 //! (the service hosts `\\.\pipe\aeris.core.v1` with a SYSTEM-only DACL,
-//! launches `aeris-core.exe service`, logs registrations to stderr) and
-//! endpoint-A hosting landed with the service-mode split: lifecycle
-//! methods (§8.1) route to the core through B; config/profile/rules are
-//! served locally (the service hosts the `ProfileStore`); still open:
-//! no Event Log channel (stderr diagnostics; the writer is a 12-3c
-//! item), no DACL re-derivation and no safe-mode wiring for the version
-//! mismatch (12-3c).
+//! launches `aeris-core.exe service`) and endpoint-A hosting landed
+//! with the service-mode split (lifecycle methods route to the core
+//! through B; config/profile/rules are served locally — the service
+//! hosts the `ProfileStore`). Slice 12-3c-i adds the service
+//! observability/recovery cluster: the Event Log channel
+//! ([`crate::eventlog`]), the `core.unavailable` session close on
+//! endpoint-B registration loss (IPC-CONTRACT §6) and the safe-cycle
+//! wiring for the §7 version incompatibility. Still open (12-3c-ii /
+//! 12-3c-iii): DACL re-derivation (WTS) and the live ELEVATED gate.
 
+use crate::eventlog::{ServiceEvent, report};
 use crate::policy::{RestartPolicy, SupervisorAction};
 use crate::supervisor::{RealLauncher, SupervisorHooks, SupervisorOutcome, run};
 use aeris_config::{ConfigDocument, ProfileStore, UserRules};
 use aeris_ipc::contract::RunMode;
-use aeris_ipc::core_channel::{CoreChannelOptions, CoreChannelServer};
+use aeris_ipc::contract::streams;
+use aeris_ipc::core_channel::{CoreChannelOptions, CoreChannelServer, CoreRegistration};
 use aeris_ipc::dispatch::CoreForward;
 use aeris_ipc::server::{IpcServer, ServerOptions};
+use serde_json::json;
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -129,11 +134,6 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                 return;
             }
         };
-        // Registration observability (skeleton diagnostics: stderr —
-        // the Event Log writer and the safe-mode wiring for version
-        // incompatibility land in 12-3c).
-        spawn_registration_monitor(Arc::clone(&core_channel));
-
         // Endpoint A (slice 12-3b-ii): host the client API in service
         // mode — the contract surface clients see (contract §2: the
         // service IS the trusted front door). The service-mode split:
@@ -161,7 +161,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                 ..Default::default()
             },
         ) {
-            Ok(server) => server,
+            Ok(server) => Arc::new(server),
             Err(err) => {
                 eprintln!("aeris-svc: cannot host endpoint A: {err}");
                 // 1083 = ERROR_SERVICE_NOT_ACTIVE: without the client
@@ -170,6 +170,13 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                 return;
             }
         };
+        // The bootstrap is complete: both endpoints are hosted (slice
+        // 12-3c-i — Event Log; the skeleton also keeps the stderr
+        // diagnostics). The core watch starts HERE — after both
+        // endpoints exist (it needs B and A) and before the first core
+        // launch (it must see the first registration).
+        report(&ServiceEvent::ServiceStarted);
+        spawn_core_watch(Arc::clone(&core_channel), Arc::clone(&api_server));
 
         let mut launcher = match RealLauncher::beside_self() {
             // Slice 12-3b: the core child runs in endpoint-B worker
@@ -185,6 +192,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
 
         let mut hooks = ScmHooks {
             reported_running: false,
+            channel: Arc::clone(&core_channel),
         };
         let outcome = run(
             &mut launcher,
@@ -204,12 +212,14 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         match outcome {
             SupervisorOutcome::Stopped => {
                 eprintln!("aeris-svc: stopped");
+                report(&ServiceEvent::ServiceStopped);
                 set_status(SERVICE_STOPPED, 0, 0, None);
             }
-            SupervisorOutcome::SafeMode { reason } => {
-                // ARCHITECTURE §8: the reason must be logged. Skeleton:
-                // stderr now, Event Log writer in 12-3c.
-                eprintln!("aeris-svc: SAFE MODE — {reason}");
+            SupervisorOutcome::SafeMode { .. } => {
+                // ARCHITECTURE §8: the reason must be logged — slice
+                // 12-3c-i lands the Event Log channel; the reason was
+                // already reported (Event Log + stderr) by the
+                // `on_safe_mode` hook before the outcome.
                 set_status(SERVICE_STOPPED, 0, EXIT_SAFE_MODE, None);
             }
         }
@@ -255,9 +265,13 @@ unsafe fn set_status(state: u32, win32_exit: u32, specific_exit: u32, wait_hint_
     }
 }
 
-/// Hooks: stderr diagnostics + SCM RUNNING transition on the first launch.
+/// Hooks (slice 12-3c-i): SCM RUNNING transition on the first launch,
+/// the Event Log channel for the lifecycle events and the §7 fatal
+/// signal (endpoint-B version incompatibility — a deterministic
+/// condition the restart loop cannot heal).
 struct ScmHooks {
     reported_running: bool,
+    channel: Arc<CoreChannelServer>,
 }
 
 impl SupervisorHooks for ScmHooks {
@@ -269,39 +283,151 @@ impl SupervisorHooks for ScmHooks {
             // the loop starts).
             unsafe { set_status(SERVICE_RUNNING, 0, 0, None) };
         }
+        match action {
+            SupervisorAction::StartCore => report(&ServiceEvent::CoreStarted),
+            SupervisorAction::WaitBackoff { attempt, delay } => {
+                report(&ServiceEvent::RestartScheduled {
+                    attempt: *attempt,
+                    delay_ms: delay.as_millis() as u64,
+                })
+            }
+            _ => {}
+        }
+    }
+    fn on_core_exited(&mut self, uptime: Duration) {
+        report(&ServiceEvent::CoreExited {
+            uptime_ms: uptime.as_millis() as u64,
+        });
     }
     fn on_safe_mode(&mut self, reason: &str) {
         eprintln!("aeris-svc: SAFE MODE — {reason}");
+        report(&ServiceEvent::SafeMode {
+            reason: reason.to_owned(),
+        });
+    }
+    fn fatal_reason(&mut self) -> Option<String> {
+        // §7: version incompatibility is deterministic — relaunching
+        // cannot heal it, so the safe cycle halts immediately instead
+        // of spending the restart budget (slice 12-3c-i). A successful
+        // registration CLEARS the recorded reason (the channel pins
+        // that), so the signal reflects the LATEST session outcome.
+        self.channel.version_mismatch_reason()
     }
 }
 
-/// Logs endpoint-B registration events until the process exits
-/// (slice 12-3b skeleton diagnostics: stderr — the Event Log writer
-/// lands in 12-3c together with the supervisor's safe-mode wiring for
-/// version incompatibility). The thread is detached by design: the
-/// service process owns its lifetime (it ends at process exit).
-fn spawn_registration_monitor(channel: Arc<CoreChannelServer>) {
-    std::thread::spawn(move || {
-        let mut last_registration: Option<String> = None;
-        let mut last_mismatch: Option<String> = None;
-        loop {
-            if let Some(registration) = channel.registration() {
+/// What one core-watch poll observed (pure transitions — unit-tested
+/// without threads/pipes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WatchEvent {
+    /// A new (or changed) worker registration landed on endpoint B.
+    Registered { key: String },
+    /// The registered worker is GONE (crash or graceful exit — §6
+    /// detects by endpoint B): client sessions close with the
+    /// `core.unavailable` event (slice 12-3c-i).
+    Lost,
+    /// Endpoint B recorded a version incompatibility (§7); the
+    /// supervisor's fatal wiring reads the recorded reason itself.
+    Mismatch(String),
+}
+
+/// Pure observation state of the core watch: the last registration
+/// key and the last mismatch reason (dedupe anchors).
+#[derive(Debug, Default)]
+struct CoreWatch {
+    last_registration: Option<String>,
+    last_mismatch: Option<String>,
+}
+
+impl CoreWatch {
+    /// Observes one poll; returns the state TRANSITIONS worth acting
+    /// on (dedupe: an unchanged registration/mismatch is quiet).
+    fn observe(
+        &mut self,
+        registration: Option<&CoreRegistration>,
+        mismatch: Option<&str>,
+    ) -> Vec<WatchEvent> {
+        let mut events = Vec::new();
+        match registration {
+            Some(registration) => {
                 let key = format!(
                     "worker={} contract=v{} core={}",
                     registration.worker_id,
                     registration.contract_version,
                     registration.core_version
                 );
-                if last_registration.as_deref() != Some(key.as_str()) {
-                    eprintln!("aeris-svc: core registered on endpoint B ({key})");
-                    last_registration = Some(key);
+                if self.last_registration.as_deref() != Some(key.as_str()) {
+                    self.last_registration = Some(key.clone());
+                    events.push(WatchEvent::Registered { key });
                 }
             }
-            if let Some(reason) = channel.version_mismatch_reason()
-                && last_mismatch.as_deref() != Some(reason.as_str())
-            {
-                eprintln!("aeris-svc: endpoint B rejected the core — {reason}");
-                last_mismatch = Some(reason);
+            None => {
+                // Some→None fires the loss ONCE. None→None stays quiet:
+                // the core was NEVER registered — sessions get honest
+                // channel errors on lifecycle calls, not a "was
+                // available, now gone" claim.
+                if self.last_registration.take().is_some() {
+                    events.push(WatchEvent::Lost);
+                }
+            }
+        }
+        match mismatch {
+            Some(reason) => {
+                if self.last_mismatch.as_deref() != Some(reason) {
+                    events.push(WatchEvent::Mismatch(reason.to_owned()));
+                    self.last_mismatch = Some(reason.to_owned());
+                }
+            }
+            None => {
+                // A successful registration clears the recorded reason
+                // (the channel pins that): reset the dedupe anchor so
+                // a later identical reason still fires.
+                self.last_mismatch = None;
+            }
+        }
+        events
+    }
+}
+
+/// Watches endpoint B and reacts (slice 12-3c-i): registration loss →
+/// close the client sessions with the `core.unavailable` event
+/// (IPC-CONTRACT §6 — the service detects by endpoint B) + Event Log;
+/// version mismatch → Event Log (the supervisor's fatal wiring reads
+/// the recorded reason through [`ScmHooks::fatal_reason`]). The
+/// registration-log stderr diagnostics keep their 12-3b shape. The
+/// thread is detached by design: the service process owns its
+/// lifetime (it ends at process exit — the 12-3b monitor precedent).
+fn spawn_core_watch(channel: Arc<CoreChannelServer>, api_server: Arc<IpcServer>) {
+    std::thread::spawn(move || {
+        let mut watch = CoreWatch::default();
+        loop {
+            let registration = channel.registration();
+            let events = watch.observe(
+                registration.as_ref(),
+                channel.version_mismatch_reason().as_deref(),
+            );
+            for event in events {
+                match event {
+                    WatchEvent::Registered { key } => {
+                        eprintln!("aeris-svc: core registered on endpoint B ({key})");
+                    }
+                    WatchEvent::Lost => {
+                        eprintln!(
+                            "aeris-svc: core worker is gone — closing client sessions with \
+                             core.unavailable"
+                        );
+                        report(&ServiceEvent::CoreUnavailable);
+                        api_server.close_sessions_with_event(
+                            streams::CORE_UNAVAILABLE,
+                            &json!({
+                                "reason": "the core worker disconnected from endpoint B"
+                            }),
+                        );
+                    }
+                    WatchEvent::Mismatch(reason) => {
+                        eprintln!("aeris-svc: endpoint B rejected the core — {reason}");
+                        report(&ServiceEvent::VersionMismatch { reason });
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -357,5 +483,87 @@ mod tests {
         // The skeleton document is rule-mode without user rules: the
         // surface stays honest (no fabricated profiles/rules).
         assert!(snapshot.user_rules().entries().is_empty());
+    }
+
+    fn registration(worker_id: &str) -> CoreRegistration {
+        CoreRegistration {
+            contract_version: 1,
+            core_version: "0.1.0-test".to_owned(),
+            worker_id: worker_id.to_owned(),
+            client_version: "0.1.0-test".to_owned(),
+        }
+    }
+
+    #[test]
+    fn watch_registration_lands_once_per_key() {
+        let mut watch = CoreWatch::default();
+        // Quiet before anyone registered.
+        assert!(watch.observe(None, None).is_empty());
+        // The first registration lands.
+        let events = watch.observe(Some(&registration("pid:1")), None);
+        assert_eq!(
+            events,
+            vec![WatchEvent::Registered {
+                key: "worker=pid:1 contract=v1 core=0.1.0-test".to_owned()
+            }]
+        );
+        // The SAME key again: quiet (no re-announce per poll).
+        assert!(watch.observe(Some(&registration("pid:1")), None).is_empty());
+        // A changed worker: lands again.
+        assert_eq!(
+            watch.observe(Some(&registration("pid:2")), None),
+            vec![WatchEvent::Registered {
+                key: "worker=pid:2 contract=v1 core=0.1.0-test".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn watch_loss_fires_only_after_a_registration() {
+        let mut watch = CoreWatch::default();
+        // None→None: quiet (never registered — no "was available"
+        // claim; the sessions get honest channel errors instead).
+        assert!(watch.observe(None, None).is_empty());
+        watch.observe(Some(&registration("pid:1")), None);
+        // Some→None: the loss fires ONCE.
+        assert_eq!(watch.observe(None, None), vec![WatchEvent::Lost]);
+        // None→None again: quiet.
+        assert!(watch.observe(None, None).is_empty());
+    }
+
+    #[test]
+    fn watch_mismatch_dedupe_and_clear() {
+        let mut watch = CoreWatch::default();
+        let reason = "contract version 9 vs 1".to_owned();
+        // The mismatch lands.
+        assert_eq!(
+            watch.observe(None, Some(&reason)),
+            vec![WatchEvent::Mismatch(reason.clone())]
+        );
+        // The same reason again: quiet (dedupe anchor).
+        assert!(watch.observe(None, Some(&reason)).is_empty());
+        // Cleared (a successful registration resets the anchor): the
+        // same reason later fires again.
+        assert!(watch.observe(None, None).is_empty());
+        assert_eq!(
+            watch.observe(None, Some(&reason)),
+            vec![WatchEvent::Mismatch(reason)]
+        );
+    }
+
+    #[test]
+    fn watch_mismatch_without_registration_is_not_a_loss() {
+        // The rejected worker NEVER registered: the mismatch fires,
+        // the loss does NOT (the sessions were never told "available"
+        // — §6 semantics: the event means "was and now is gone").
+        let mut watch = CoreWatch::default();
+        assert_eq!(
+            watch.observe(None, Some("rejected")),
+            vec![WatchEvent::Mismatch("rejected".to_owned())]
+        );
+        // The rejected session ends; the mismatch reason persists
+        // (the channel clears it only on a SUCCESSFUL registration):
+        // the dedupe keeps the surface quiet.
+        assert!(watch.observe(None, Some("rejected")).is_empty());
     }
 }

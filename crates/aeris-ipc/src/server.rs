@@ -115,16 +115,23 @@ struct ServerShared {
 /// its entry when it starts and deregisters as soon as it stops reading;
 /// delivery is gated by the subscription set, so pre-handshake sessions
 /// (which cannot subscribe) never receive events.
+///
+/// `helloed` tracks the handshake completion separately (§5.1): the
+/// session-level events (slice 12-3c-i — `core.unavailable`) bypass the
+/// subscription gate but STILL require a completed handshake, so a
+/// pre-handshake session never receives a frame before its `HelloOk`.
 struct SubscriberEntry {
     queue: Arc<EventQueue>,
     subscriptions: Arc<Mutex<HashSet<String>>>,
     seq: Arc<AtomicU64>,
+    helloed: Arc<AtomicBool>,
 }
 
 /// A running IPC server. Dropping it signals shutdown; accept threads stop
 /// taking new connections once their current blocking call returns.
 pub struct IpcServer {
     shutdown: Arc<AtomicBool>,
+    shared: Arc<ServerShared>,
     pipe_name: String,
     #[allow(dead_code)]
     handles: Vec<JoinHandle<()>>,
@@ -181,6 +188,7 @@ impl IpcServer {
         }
         Ok(Self {
             shutdown,
+            shared: Arc::clone(&shared),
             pipe_name: options.pipe_name,
             handles,
         })
@@ -193,6 +201,40 @@ impl IpcServer {
     /// Signals a graceful shutdown: no new sessions are accepted.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
+    }
+
+    /// Delivers a session-level event to every HANDSHAKED session and
+    /// closes all sessions (contract §6 core failure — slice 12-3c-i;
+    /// the service hosts this path when endpoint B shows the core gone).
+    ///
+    /// Semantics (documented in IPC-CONTRACT §8.3):
+    /// - the event is UNCONDITIONAL — session-level, outside the
+    ///   subscription allowlist (the `events.dropped` precedent), on
+    ///   the control lane with each session's own seq counter;
+    /// - pre-handshake sessions never receive a frame (§5.1): their
+    ///   queues close without one;
+    /// - after the push every queue closes: sessions drain the queued
+    ///   frames and end, clients reconnect (a saturated control lane
+    ///   is harmless here — the close follows either way).
+    pub fn close_sessions_with_event(&self, stream: &str, payload: &serde_json::Value) {
+        // Snapshot under the registry lock; push AFTER dropping it (the
+        // broadcast_config_event locking discipline — a slow consumer
+        // must never block registry mutations).
+        let targets: Vec<Arc<SubscriberEntry>> = {
+            let registry = self.shared.subscribers.lock().expect("subscribers");
+            registry.iter().cloned().collect()
+        };
+        for entry in targets {
+            if entry.helloed.load(Ordering::Relaxed) {
+                let event = ServerMessage::Event {
+                    stream: stream.to_owned(),
+                    seq: entry.seq.fetch_add(1, Ordering::Relaxed) + 1,
+                    payload: payload.clone(),
+                };
+                let _ = entry.queue.push(Lane::Control, event);
+            }
+            entry.queue.close();
+        }
     }
 }
 
@@ -245,6 +287,9 @@ struct Session {
     queue: Arc<EventQueue>,
     shared: Arc<ServerShared>,
     helloed: bool,
+    /// The handshake-completion flag shared with the broadcast registry
+    /// (`SubscriberEntry.helloed` — slice 12-3c-i session-level events).
+    helloed_flag: Arc<AtomicBool>,
     granted: Vec<Capability>,
     subscriptions: Arc<Mutex<HashSet<String>>>,
     inflight: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
@@ -260,6 +305,7 @@ impl Session {
             queue: Arc::new(EventQueue::new()),
             shared,
             helloed: false,
+            helloed_flag: Arc::new(AtomicBool::new(false)),
             granted: Vec::new(),
             subscriptions: Arc::new(Mutex::new(HashSet::new())),
             inflight: Arc::new(Mutex::new(HashMap::new())),
@@ -278,6 +324,7 @@ impl Session {
             queue: Arc::clone(&self.queue),
             subscriptions: Arc::clone(&self.subscriptions),
             seq: Arc::clone(&self.seq),
+            helloed: Arc::clone(&self.helloed_flag),
         });
         self.shared
             .subscribers
@@ -488,6 +535,9 @@ impl Session {
         }
         self.granted = granted.clone();
         self.helloed = true;
+        // Publish the handshake completion to the registry: session-level
+        // events (§6, slice 12-3c-i) reach this session from now on.
+        self.helloed_flag.store(true, Ordering::Relaxed);
         let kind = match self.shared.ctx.mode {
             RunMode::Service => ClientKind::Service,
             RunMode::Standalone => ClientKind::Core,

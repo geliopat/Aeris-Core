@@ -24,9 +24,15 @@ aeris-ipc = { version = "=0.1.0", path = "../aeris-ipc" }
 aeris-config = { version = "=0.1.0", path = "../aeris-config" }
 # Already pinned in the workspace lock graph by aeris-ipc (=0.101.0):
 # slice 12-3a adds NO new graph nodes — only feature enablement
-# (DEPENDENCY-POLICY: no new upstream/license surface).
+# (DEPENDENCY-POLICY: no new upstream/license surface). Slice 12-3c-i
+# adds `Win32_System_EventLog` (the service Event Log channel) plus
+# `Win32_Security` (the `PSID` type in the `ReportEventW` signature —
+# `Win32_System_EventLog` does NOT pull it in the feature graph).
+serde_json = "1"
 windows-sys = { version = "=0.101.0", default-features = false, features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_EventLog",
     "Win32_System_Services",
     "Win32_System_Threading",
 ] }

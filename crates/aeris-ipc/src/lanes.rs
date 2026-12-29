@@ -20,9 +20,11 @@ pub enum Lane {
 impl Lane {
     pub fn of(stream: &str) -> Self {
         match stream {
-            streams::STATUS | streams::ERRORS | streams::CONFIG | streams::EVENTS_DROPPED => {
-                Lane::Control
-            }
+            streams::STATUS
+            | streams::ERRORS
+            | streams::CONFIG
+            | streams::EVENTS_DROPPED
+            | streams::CORE_UNAVAILABLE => Lane::Control,
             _ => Lane::Bulk,
         }
     }
@@ -252,5 +254,7 @@ mod tests {
         assert_eq!(Lane::of(streams::CONFIG), Lane::Control);
         assert_eq!(Lane::of(streams::TRAFFIC), Lane::Bulk);
         assert_eq!(Lane::of(streams::AGGREGATES), Lane::Bulk);
+        // Session-level events ride the control lane (slice 12-3c-i).
+        assert_eq!(Lane::of(streams::CORE_UNAVAILABLE), Lane::Control);
     }
 }
