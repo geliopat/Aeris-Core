@@ -268,6 +268,15 @@ pub mod dns_runtime;
 // (живая TUN-сессия; согласование с владельцем перед первым живым
 // прогоном — PROJECT стадии 4).
 pub mod worker_session;
+// 12-12-ii (стадия 4): the live-session driver — композия фаз
+// (a)→(б)→(в)→(г) `tun_session` над ЖИВОЙ сессией (`WorkerSession`):
+// форвардер-владелец устройства рождается в драйвере (порядок слива
+// — прецедент `tun_session_live_gates`: удаление адаптера ПОСЛЕДНЕЕ),
+// луп — `tun_runtime::run` (швы потребляются на tick-гриде — 12-12-i).
+// OS-эффектов в тестах нет (D-54); поток-владелец/проводка в
+// `service_mode` — после прод-композиции диалера (12-12-iii) и
+// прод-бундла резолвера (границы в модуле).
+pub mod worker_runtime;
 // 11-5: the sleep/network-switch recovery — the event seam
 // (NetworkEventSource, D-54) + the pure recovery plan (ARCHITECTURE §8:
 // configured resolver/policy/pools с ограниченными повторами, без

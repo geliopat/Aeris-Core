@@ -273,10 +273,16 @@ pub struct RuntimeStats {
 /// The caller keeps every ownership handle (the forwarder/terminator/
 /// pipeline ride as mutable borrows): the device stays inspectable
 /// after the loop (the tests assert the write-back through it).
-pub fn run<D, X, DEV, PAUSE>(
+///
+/// 12-12-ii: аддитивная генерализация `H: DnsHostLookup` — пайплайн
+/// с хост-фидом (`ResolverHostLookup` живой сессии — шов 11-2c)
+/// теперь ALSO драйвится этим лупом (дефолт `NoHostLookup` — поведение
+/// всех существующих вызовов не изменилось; d4a-контракт цел — фазы/
+/// грид/дисциплина остановки те же).
+pub fn run<D, X, H, DEV, PAUSE>(
     forwarder: &mut Forwarder<DEV>,
     terminator: &mut TcpTerminator,
-    pipeline: &mut Pipeline<D, X>,
+    pipeline: &mut Pipeline<D, X, H>,
     pause: &mut PAUSE,
     config: &RuntimeConfig,
     stop: &StopHandle,
@@ -284,6 +290,7 @@ pub fn run<D, X, DEV, PAUSE>(
 where
     D: ProxyDialer,
     X: DirectDialer,
+    H: crate::dns_pipeline::DnsHostLookup,
     DEV: TunDevice,
     PAUSE: IdlePause,
 {
@@ -417,16 +424,19 @@ where
 ///
 /// Spawn failure (resource exhaustion) panics with a fixed message —
 /// the fail-visible discipline (no hidden error path on the startup).
-pub fn start<DEV, D, X>(
+pub fn start<DEV, D, X, H>(
     mut forwarder: Forwarder<DEV>,
     mut terminator: TcpTerminator,
-    mut pipeline: Pipeline<D, X>,
+    mut pipeline: Pipeline<D, X, H>,
     config: RuntimeConfig,
 ) -> (JoinHandle<RuntimeStats>, StopHandle)
 where
     DEV: TunDevice + Send + 'static,
     D: ProxyDialer + Send + 'static,
     X: DirectDialer + Send + 'static,
+    // 12-12-ii: хост-фид пересекает границы потока вместе с
+    // пайплайном (тот же рецепт, что продукты сессий диалеров).
+    H: crate::dns_pipeline::DnsHostLookup + Send + 'static,
     // The dialled session products cross the thread boundary with
     // the pipeline (the threaded-runtime amendment).
     D::Tcp: Send,
