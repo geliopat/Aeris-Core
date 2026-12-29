@@ -20,6 +20,14 @@ aeris-connect = { version = "=0.1.0", path = "../aeris-connect" }
 # Workspace path pin — the dependency is acyclic and adds NO new graph
 # node (the aeris-tun -> aeris-rips precedent).
 aeris-tun = { version = "=0.1.0", path = "../aeris-tun" }
+# 12-4 (Fwpm-шов WFP-сирот): the production Kill Switch startup driver
+# (`killswitch_startup`) composes the `aeris-wfp` enumeration surface
+# onto the `network_recovery::WfpStartupOps` seam. Workspace path pin —
+# the node already lives in the graph via `aeris-tun` (ZERO new graph
+# nodes); acyclic (`aeris-wfp` is domain-agnostic, depends on nothing);
+# the crate compiles to an empty one on non-Windows targets (the driver
+# module gates on Windows); DEPENDENCY-POLICY accounts for the edge.
+aeris-wfp = { version = "=0.1.0", path = "../aeris-wfp" }
 # C.7d3: the routing decision layer of the payload pipeline (rule
 # chain, group set, metadata). Workspace path pin — acyclic, NO new
 # graph node.

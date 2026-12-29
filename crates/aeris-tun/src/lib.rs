@@ -153,8 +153,9 @@ pub use iface_config::{
     apply_interface_config, build_interface_config_plan, teardown_interface_config,
 };
 pub use killswitch::{
-    Condition, ConditionField, ConditionValue, FilterDescriptor, KillSwitchMode,
-    KillSwitchParseNote, MatchType, SublayerDescriptor, WfpAction, WfpLayer, WfpPlan, WfpPlanInput,
+    Condition, ConditionField, ConditionValue, FILTER_DISPLAY_PREFIX, FilterDescriptor,
+    KillSwitchMode, KillSwitchParseNote, MatchType, SUBLAYER_DISPLAY_NAME, SublayerDescriptor,
+    WfpAction, WfpLayer, WfpPlan, WfpPlanInput, is_killswitch_display_name,
 };
 pub use resolve::{
     DiagnosticKind, StackAvailability, StackDiagnostic, StackResolution,

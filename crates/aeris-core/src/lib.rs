@@ -212,6 +212,14 @@ pub mod dns_runtime;
 // служба/окно-владелец — план-риск #5).
 pub mod log;
 pub mod network_recovery;
+// 12-4 (Fwpm-шов WFP-сирот): the production driver of the Kill Switch
+// startup sequence — the `network_recovery::WfpStartupOps` seam mapped
+// onto the `aeris-wfp` enumeration surface (срез 12-4) + the plan
+// application (the `aeris-tun::wfp_runtime` discipline). Windows-only
+// (WFP); the pure teardown-plan computation is unit-testable without
+// the host (D-54).
+#[cfg(windows)]
+pub mod killswitch_startup;
 pub mod tun_bridge;
 pub mod tun_command;
 pub mod tun_pipeline;

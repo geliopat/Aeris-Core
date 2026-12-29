@@ -129,6 +129,30 @@ impl KillSwitchMode {
 /// strict-route sublayer).
 pub const SUBLAYER_WEIGHT: u16 = u16::MAX;
 
+/// The plan sublayer display name (slice 12-4: the single source of
+/// truth for BOTH the builder and the orphan-cleanup scan — the
+/// startup cleanup matches sublayer objects by this exact name).
+pub const SUBLAYER_DISPLAY_NAME: &str = "Aeris Kill Switch";
+
+/// The display-name prefix carried by EVERY plan filter ("Aeris: …")
+/// (slice 12-4: the orphan-cleanup scan scope — the Kill Switch
+/// namespace the startup cleanup reaps; foreign WFP objects never
+/// carry the prefix, so the cleanup cannot touch them).
+pub const FILTER_DISPLAY_PREFIX: &str = "Aeris: ";
+
+/// Whether a WFP object display name belongs to the Kill Switch plan
+/// (the orphan-cleanup scan predicate, slice 12-4): the plan sublayer
+/// (exact match) or a plan filter (the namespace prefix — case-
+/// sensitive by construction, the builder spelling is canonical).
+/// The startup cleanup (aeris-core `killswitch_startup`) consumes
+/// this; the builder names stay inside the scan scope by
+/// construction (the builder uses these constants — drift pin:
+/// `display_names_stay_inside_the_orphan_scan_namespace`).
+#[must_use]
+pub fn is_killswitch_display_name(name: &str) -> bool {
+    name == SUBLAYER_DISPLAY_NAME || name.starts_with(FILTER_DISPLAY_PREFIX)
+}
+
 /// Weight ladder constants (contract, see the module docs).
 pub const WEIGHT_PERMIT_APP: u8 = 13;
 pub const WEIGHT_PERMIT_TUN: u8 = 12;
@@ -308,7 +332,7 @@ impl WfpPlan {
     /// on proxy availability, ARCHITECTURE §5).
     pub fn build(input: &WfpPlanInput) -> Self {
         let sublayer = SublayerDescriptor {
-            display_name: "Aeris Kill Switch".to_owned(),
+            display_name: SUBLAYER_DISPLAY_NAME.to_owned(),
             weight: SUBLAYER_WEIGHT,
         };
         let mut filters = Vec::new();
@@ -328,7 +352,7 @@ impl WfpPlan {
             (WfpLayer::AleAuthConnectV6, "v6"),
         ] {
             filters.push(FilterDescriptor {
-                display_name: format!("Aeris: protect transport {suffix}"),
+                display_name: format!("{FILTER_DISPLAY_PREFIX}protect transport {suffix}"),
                 layer,
                 action: WfpAction::Permit,
                 weight: WEIGHT_PERMIT_APP,
@@ -353,7 +377,9 @@ impl WfpPlan {
                 (WfpLayer::AleAuthConnectV6, "v6"),
             ] {
                 filters.push(FilterDescriptor {
-                    display_name: format!("Aeris: allow excluded app {index} {suffix}"),
+                    display_name: format!(
+                        "{FILTER_DISPLAY_PREFIX}allow excluded app {index} {suffix}"
+                    ),
                     layer,
                     action: WfpAction::Permit,
                     weight: WEIGHT_PERMIT_APP,
@@ -373,7 +399,7 @@ impl WfpPlan {
         // Tunnel-interface permits (v4 always — the derivation
         // guarantees the v4 prefix; v6 under the IPv6 gate).
         filters.push(FilterDescriptor {
-            display_name: "Aeris: allow tunnel interface v4".to_owned(),
+            display_name: format!("{FILTER_DISPLAY_PREFIX}allow tunnel interface v4"),
             layer: WfpLayer::AleAuthConnectV4,
             action: WfpAction::Permit,
             weight: WEIGHT_PERMIT_TUN,
@@ -386,7 +412,7 @@ impl WfpPlan {
         });
         if input.has_v6 {
             filters.push(FilterDescriptor {
-                display_name: "Aeris: allow tunnel interface v6".to_owned(),
+                display_name: format!("{FILTER_DISPLAY_PREFIX}allow tunnel interface v6"),
                 layer: WfpLayer::AleAuthConnectV6,
                 action: WfpAction::Permit,
                 weight: WEIGHT_PERMIT_TUN,
@@ -439,7 +465,7 @@ impl WfpPlan {
                         });
                     }
                     filters.push(FilterDescriptor {
-                        display_name: format!("Aeris: allow ipv6 {name}"),
+                        display_name: format!("{FILTER_DISPLAY_PREFIX}allow ipv6 {name}"),
                         layer: WfpLayer::AleAuthConnectV6,
                         action: WfpAction::Permit,
                         weight: WEIGHT_PERMIT_TUN,
@@ -457,7 +483,9 @@ impl WfpPlan {
                     (WfpLayer::AleAuthConnectV6, "v6"),
                 ] {
                     filters.push(FilterDescriptor {
-                        display_name: format!("Aeris: block dns leak {port} {suffix}"),
+                        display_name: format!(
+                            "{FILTER_DISPLAY_PREFIX}block dns leak {port} {suffix}"
+                        ),
                         layer,
                         action: WfpAction::Block,
                         weight: WEIGHT_BLOCK_DNS,
@@ -479,7 +507,7 @@ impl WfpPlan {
             (WfpLayer::AleAuthConnectV6, "v6"),
         ] {
             filters.push(FilterDescriptor {
-                display_name: format!("Aeris: block default outbound {suffix}"),
+                display_name: format!("{FILTER_DISPLAY_PREFIX}block default outbound {suffix}"),
                 layer,
                 action: WfpAction::Block,
                 weight: WEIGHT_BLOCK_DEFAULT,
@@ -800,5 +828,44 @@ mod tests {
         let a = WfpPlan::build(&input(KillSwitchMode::Strict, false, &excluded));
         let b = WfpPlan::build(&input(KillSwitchMode::Strict, false, &excluded));
         assert_eq!(a, b);
+    }
+
+    // ----- slice 12-4: the orphan-scan namespace pins -----
+
+    #[test]
+    fn display_names_stay_inside_the_orphan_scan_namespace() {
+        // The startup cleanup scans by SUBLAYER_DISPLAY_NAME /
+        // FILTER_DISPLAY_PREFIX — the builder's names must stay
+        // inside that scope (drift pin: a renamed filter without the
+        // prefix would become an unreapable orphan on the host).
+        for mode in [
+            KillSwitchMode::Off,
+            KillSwitchMode::ProxyOnly,
+            KillSwitchMode::Strict,
+            KillSwitchMode::Persistent,
+        ] {
+            let plan = WfpPlan::build(&input(mode, true, &[app(0x55)]));
+            assert_eq!(plan.sublayer.display_name, SUBLAYER_DISPLAY_NAME);
+            for filter in &plan.filters {
+                assert!(
+                    is_killswitch_display_name(&filter.display_name),
+                    "the `{}` filter (mode `{}`) must match the scan predicate",
+                    filter.display_name,
+                    mode.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_scan_predicate_rejects_foreign_names() {
+        // Foreign WFP objects (Windows Firewall per-app rules, third
+        // parties, other Aeris subsystem namespaces) never carry the
+        // Kill Switch namespace — the cleanup must not touch them.
+        assert!(!is_killswitch_display_name(""));
+        assert!(!is_killswitch_display_name("AerisProbe"));
+        assert!(!is_killswitch_display_name("Aeris Kill Switch: extra"));
+        assert!(!is_killswitch_display_name("aeris: lowercase variant"));
+        assert!(!is_killswitch_display_name("Windows Defender Firewall"));
     }
 }

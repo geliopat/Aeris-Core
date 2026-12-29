@@ -114,6 +114,7 @@ dependencies = [
  "aeris-transport",
  "aeris-tun",
  "aeris-vless",
+ "aeris-wfp",
  "aeris-windivert",
  "aeris-wintun",
  "aeris-wireguard",

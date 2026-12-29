@@ -131,20 +131,21 @@
 //! инвариант (AGENTS §2: никакого обхода Kill Switch), а накопление
 //! сирот — класс дефекта.
 //!
-//! ## Граница (честная, задокументирована)
+//! ## Граница (честная, задокументирована — срез 12-4 ЗАКРЫТ)
 //!
-//! Поверхности «перечислить/удалить сиротские объекты по display
-//! name» в `aeris-wfp` НЕТ (поверхность `Engine`: open/transaction/
-//! add_sublayer/delete_sublayer/add_filter/delete_filter/get_app_id —
-//! Fwpm-перечисления нет). [`WfpStartupOps::cleanup_orphan_filters`]
-//! — D-54 шов: прод-реализация (проводка этапа 12) до появления
-//! surface-среза `aeris-wfp` (FwpmSubLayerGetNextSubLayer /
-//! FwpmFilterEnumerate по display name) возвращает отказ →
-//! [`execute_killswitch_startup`] отказывает fail-closed
-//! ([`RecoveryError::OrphanCleanup`]) — НЕ применяет план поверх
-//! неочищенных сирот. Пока срез-перечисления не живьём, `persistent`
-//! на текущем хосте честно отказывает на старте (риск-осознанный
-//! opt-in не активируется молча).
+//! Поверхность «перечислить/удалить сиротские объекты по display
+//! name» в `aeris-wfp` существует срезе 12-4 (`Engine::
+//! enumerate_filters`/`enumerate_sublayers` — курсорный drain Fwpm,
+//! живой гейт `AERIS_WFP_LIVE` 6/6), и прод-драйвер шва живёт в
+//! `crate::killswitch_startup` (`WfpStartupDriver`: open → cleanup →
+//! apply; скоуп сканирования — display-name неймспейс
+//! `aeris_tun::killswitch`). Fail-closed дисциплина НЕ изменилась:
+//! отказ/исчерпание очистки → [`RecoveryError::OrphanCleanup`] — план
+//! НИКОГДА не применяется поверх неочищенных сирот (сиротские permits
+//! со старым AppId — класс ослабления инварианта, AGENTS §2).
+//! Честный отказ теперь случается только при РЕАЛЬНОМ сбое (open без
+//! админ-прав — `E_ACCESSDENIED`; перечисление/удаление — HRESULT),
+//! а не «до живьём-среза».
 //!
 //! # MANUAL-протокол (TESTING.md:44 — живые проверки БЕЗ автоматизации)
 //!
@@ -178,10 +179,12 @@
 //!    (блокирующие фильтры на месте); явная ошибка, не тихий
 //!    fallback.
 //! 4. **persistent-режим**: старт с `kill-switch: mode: persistent` —
-//!    до живьём-среза перечисления сирот в `aeris-wfp` стартовый
-//!    прогон честно отказывает ([`RecoveryError::OrphanCleanup`]);
-//!    после среза — очистка + применение (наблюдать счётчик удалённых
-//!    сирот в отчёте проводки этапа 12).
+//!    с живьём-среза 12-4 стартовый прогон выполняет очистку +
+//!    применение (`crate::killswitch_startup::WfpStartupDriver`;
+//!    скоуп сканирования — display-name неймспейс
+//!    `aeris_tun::killswitch`). Наблюдать счётчик удалённых сирот в
+//!    отчёте проводки; честный отказ ([`RecoveryError::OrphanCleanup`])
+//!    — только при реальном сбое (нет админ-прав, HRESULT).
 //!
 //! # Failure discipline
 //!
@@ -633,11 +636,12 @@ pub fn killswitch_startup_sequence(mode: KillSwitchMode) -> Vec<KillSwitchStartu
     steps
 }
 
-/// The startup operations seam (D-54): the production wiring (этап
-/// 12) maps `cleanup_orphan_filters` onto the `aeris-wfp` enumeration
-/// surface — ДО его появления поверхности сиротская очистка
-/// невозможна (модуль-док «Persistent … Граница»), и прод-реализация
-/// честно отказывает.
+/// The startup operations seam (D-54): прод-драйвер живёт в
+/// `crate::killswitch_startup` (срез 12-4) — `cleanup_orphan_filters`
+/// маппится на поверхность перечисления `aeris-wfp` (курсорный drain,
+/// живой гейт `AERIS_WFP_LIVE`); скоуп сканирования — display-name
+/// неймспейс `aeris_tun::killswitch` (модуль-док «Persistent …
+/// Граница»).
 pub trait WfpStartupOps {
     /// Open the WFP engine session with the model flag.
     fn open_wfp_session(&mut self, persistent: bool) -> Result<(), String>;

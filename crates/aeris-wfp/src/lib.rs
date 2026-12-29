@@ -35,8 +35,10 @@
 //!
 //! # Deferred surface (documented, not silently missing)
 //!
-//! - Enumeration (`Fwpm*Enum0`) and callout registration are out of
-//!   scope: teardown is by recorded key (`delete_sublayer`/
+//! - Callout registration is out of scope. Filter/sublayer
+//!   enumeration landed with slice 12-4 (the persistent Kill Switch
+//!   orphan cleanup: `enumerate_filters`/`enumerate_sublayers`);
+//!   teardown of recorded objects stays by key (`delete_sublayer`/
 //!   `delete_filter` receipts), persistence reaping is the
 //!   orchestrator's start-up concern (C.7).
 //! - The Xray-style leak grammar (`dns`/`all`/`allexceptlan`/...) is
@@ -51,6 +53,7 @@ mod platform;
 
 #[cfg(windows)]
 pub use platform::{
-    ConditionField, ConditionSpec, Engine, FilterReceipt, FilterSpec, Guid, MatchType,
-    SublayerSpec, Transaction, WfpAction, WfpError, WfpLayer, WfpValue, error_name,
+    ConditionField, ConditionSpec, Engine, FilterReceipt, FilterRecord, FilterSpec, Guid,
+    MatchType, SublayerRecord, SublayerSpec, Transaction, WfpAction, WfpError, WfpLayer, WfpValue,
+    error_name,
 };

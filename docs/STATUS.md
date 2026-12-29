@@ -4407,3 +4407,51 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   clippy -D warnings=0; test --locked — 0 failed; check_docs=0;
   deny=0.
 
+## 29.12.2026 — Срез 12-4: Fwpm-шов WFP-сирот (перечисление/очистка)
+
+- **Реализовано:** перечисление фильтров/сублейеров в `aeris-wfp`
+  (`FilterRecord`/`SublayerRecord`; курсорный drain `ENUM_BATCH`=1024 —
+  хэндл-курсор Fwpm продвигается, ЗАМЕРЕНО на elevated-хосте;
+  протокол освобождения — `FwpmFreeMemory0` только на указатель
+  ARRAY, отдельное освобождение записи → STATUS_HEAP_CORRUPTION,
+  замерено; `numEntriesRequested=0` → 0 записей — «взять всё» не
+  работает); неймспейс-константы `aeris_tun::killswitch`
+  (`SUBLAYER_DISPLAY_NAME`/`FILTER_DISPLAY_PREFIX` +
+  `is_killswitch_display_name`; билдер на константах + пин-тесты
+  дрейфа); прод-драйвер `aeris-core::killswitch_startup` (чистая
+  `orphan_teardown_plan` + `WfpStartupDriver` — реализация
+  `WfpStartupOps`: open → cleanup → apply, fail-closed, повтор
+  очистки идемпотентен через ре-перечисление).
+- **Зависимости:** ребро `aeris-core → aeris-wfp` — ноль новых
+  узлов графа (`Cargo.lock` +1 строка, сверено `git diff`); учёт —
+  DEPENDENCY-POLICY.md (секция «этап 12, срез 12-4»).
+- **Живые гейты:** `AERIS_WFP_LIVE` (elevated) — 6/6: roundtrip
+  перечисления (3 раунда — протокол освобождения прогнан) + сценарий
+  сирот persistent-сессии (survive → enumerate → reap).
+- **Инцидент и фикс (честная фиксация):** ранняя версия гейта сирот
+  создавала persistent `Block`-фильтр БЕЗ условий на
+  `ALE_AUTH_CONNECT_V4` — при падении теста до очистки он блокировал
+  ВСЕ новые исходящие TCP/UDP хоста (сеть ПК владельца легла; снято
+  перезагрузкой). Устранено: инертные условия всех Block-фильтров
+  гейтов (удалённый порт 0 — не появляется в живом трафике) + RAII
+  `CleanupGuard` (возврат записанных объектов даже при панике) +
+  пост-проверка хоста (наших объектов нет; «Aeris» в дампе WFP =
+  per-app правила MPSSVC — пути пробников, не наши фильтры).
+  Дисциплина: живой гейт системного состояния проектируется по
+  критерию «хост не пострадает, даже если упадёт в произвольной
+  точке».
+- **Тесты:** aeris-wfp 20/20 юнит; aeris-tun killswitch 15/15 (+2
+  пина неймспейса); aeris-core killswitch_startup 4/4 (чистый план
+  удаления + отказные пути драйвера без WFP-вызовов);
+  network_recovery 16/16.
+- **Доки:** `network_recovery.rs` «Граница» (срез закрыт — честный
+  отказ теперь только при реальном сбое), PARITY §7 (Fwpm-шов
+  закрыт), DEPENDENCY-POLICY (ребро), журнал
+  `handoff-A43/plan_stage12.md` (запись 12-4).
+- **Гейты:** fmt=0; clippy --all-targets -D warnings=0; cargo test
+  --locked — 0 failed; check_docs=0; `cargo deny check` — ok (exit 0).
+- **Далее:** 12-3 (служба `AerisSvc`) — но сначала условная пауза
+  владельца (запись `TRANSFER_PENDING.md`: «на след срезе пауза,
+  будем делать захват с айфона»); следующая активность — «захват с
+  айфона» (по указанию владельца).
+
