@@ -8,8 +8,9 @@
 //! verification (the elevated harness client is granted Admin — the
 //! handshake invariant; lifecycle calls forward to the real skeleton
 //! core through endpoint B; the config surface stays local) → stop →
-//! STOPPED → Event Log read-back (1000/1002/1001 under the `AerisSvc`
-//! source) → delete → gone. CleanupGuard (28.12 инцидентная
+//! STOPPED → Event Log read-back (1000/1002/1009/1001 under the
+//! `AerisSvc` source — 1009 proves the 12-6a config-sync path landed
+//! on the real worker) → delete → gone. CleanupGuard (28.12 инцидентная
 //! дисциплина) removes the service even on panic; сетевых изменений
 //! нет.
 //!
@@ -268,11 +269,19 @@ fn verify_endpoint_a() {
 
 /// Event Log read-back (the slice's observability claim, live): the
 /// clean lifecycle must have written 1000 (started), 1002 (core
-/// launched) and 1001 (stopped) under the `AerisSvc` source. The query
-/// runs through `Get-WinEvent -FilterXPath` (PowerShell): wevtutil's
-/// XPath queries are rejected with ERROR_INVALID_PARAMETER on the
-/// reference machine while Get-WinEvent accepts the SAME expression
-/// (verified empirically 29.12); read-only query, no log mutations.
+/// launched), 1009 (the config snapshot delivered to the core worker —
+/// the 12-6a/12-6a-1 push path over the REAL endpoint B) and 1001
+/// (stopped) under the `AerisSvc` source. The query runs through
+/// `Get-WinEvent -FilterXPath` (PowerShell): wevtutil's XPath queries
+/// are rejected with ERROR_INVALID_PARAMETER on the reference machine
+/// while Get-WinEvent accepts the SAME expression (verified empirically
+/// 29.12); read-only query, no log mutations.
+///
+/// Caveat (the established pattern): the query scans the LATEST events
+/// of the source without a time window — an event id from a PREVIOUS
+/// gate run satisfies the assertion. For 1009 the FIRST gated run is
+/// the genuine proof (the id did not exist before 12-6a-1); a time
+/// window is a possible future refinement.
 fn verify_event_log() {
     let out = Command::new("powershell.exe")
         .args([
@@ -293,7 +302,7 @@ fn verify_event_log() {
         .lines()
         .filter_map(|line| line.trim().parse().ok())
         .collect();
-    for id in [1000u32, 1002, 1001] {
+    for id in [1000u32, 1002, 1009, 1001] {
         assert!(
             ids.contains(&id),
             "Event Log missing id {id} (AerisSvc source): stdout={text}"

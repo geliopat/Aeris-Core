@@ -58,6 +58,17 @@ pub enum ServiceEvent {
     /// (contract §2, slice 12-3c-ii): client sessions were closed with
     /// the `session.reset` event.
     DaclRederived,
+    /// The config snapshot was delivered to the core worker over
+    /// endpoint B (`core.config.sync`, slice 12-6a-1): the worker
+    /// answered `applied_generation`. The generation is a lifecycle
+    /// fact (never a configuration value — the redaction discipline).
+    ConfigSynced { generation: u64 },
+    /// The config sync to the core worker failed (slice 12-6a-1): the
+    /// push did not land (channel error / timeout) or the snapshot was
+    /// unreadable. The reason is structural (the sanitized `IpcError`
+    /// message or the store error — never configuration values); the
+    /// worker keeps its last applied state.
+    ConfigSyncFailed { reason: String },
 }
 
 impl ServiceEvent {
@@ -123,6 +134,19 @@ impl ServiceEvent {
                      sessions closed with the session.reset event."
                         .to_owned(),
                 ],
+            ),
+            Self::ConfigSynced { generation } => (
+                EVENTLOG_INFORMATION_TYPE,
+                1009,
+                vec![format!(
+                    "config snapshot (generation {generation}) delivered to the core worker \
+                     over endpoint B."
+                )],
+            ),
+            Self::ConfigSyncFailed { reason } => (
+                EVENTLOG_WARNING_TYPE,
+                1010,
+                vec![format!("config sync to the core worker failed: {reason}")],
             ),
         }
     }
@@ -219,6 +243,18 @@ mod tests {
                 EVENTLOG_ERROR_TYPE,
             ),
             (ServiceEvent::DaclRederived, 1008, EVENTLOG_INFORMATION_TYPE),
+            (
+                ServiceEvent::ConfigSynced { generation: 3 },
+                1009,
+                EVENTLOG_INFORMATION_TYPE,
+            ),
+            (
+                ServiceEvent::ConfigSyncFailed {
+                    reason: "timeout".to_owned(),
+                },
+                1010,
+                EVENTLOG_WARNING_TYPE,
+            ),
         ];
         for (event, id, event_type) in cases {
             let (rendered_type, rendered_id, strings) = event.render();
@@ -247,6 +283,15 @@ mod tests {
             strings[0].contains("contract version 9 vs 1"),
             "{strings:?}"
         );
+        // 12-6a-1: the config-sync facts (generation + structural
+        // reason — never configuration values).
+        let (_, _, strings) = ServiceEvent::ConfigSynced { generation: 7 }.render();
+        assert!(strings[0].contains('7'), "{strings:?}");
+        let (_, _, strings) = ServiceEvent::ConfigSyncFailed {
+            reason: "a command is already in flight on endpoint B".to_owned(),
+        }
+        .render();
+        assert!(strings[0].contains("already in flight"), "{strings:?}");
     }
 
     #[test]

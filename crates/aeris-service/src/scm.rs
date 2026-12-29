@@ -17,7 +17,11 @@
 //! endpoint-B registration loss (IPC-CONTRACT §6) and the safe-cycle
 //! wiring for the §7 version incompatibility; slice 12-3c-ii adds the
 //! console-session DACL watcher ([`crate::dacl_watch`], `session.reset`
-//! — IPC-CONTRACT §2). Still open (12-3c-iii): the live ELEVATED gate.
+//! — IPC-CONTRACT §2); slice 12-3c-iii landed the live ELEVATED gate
+//! (`AERIS_SVC_LIVE`) and the DACL-application fix; slices 12-6a/12-6a-1
+//! land the config-snapshot flow to the worker over endpoint B
+//! (`core.config.sync` — IPC-CONTRACT §4) and its Event Log
+//! observability (1009/1010).
 
 use crate::dacl_watch::DaclWatcher;
 use crate::eventlog::{ServiceEvent, report};
@@ -522,6 +526,10 @@ impl ConfigSyncWatch {
 fn spawn_config_sync(channel: Arc<CoreChannelServer>, store: Arc<ProfileStore>) {
     std::thread::spawn(move || {
         let mut watch = ConfigSyncWatch::default();
+        // Store-fault dedupe anchor: the Event Log carries the fault
+        // ONCE per episode (the poll cadence would otherwise spam it);
+        // the stderr diagnostics keep their per-poll shape.
+        let mut store_error_reported = false;
         while !STOP_REQUESTED.load(Ordering::Relaxed) {
             std::thread::sleep(CONFIG_SYNC_POLL);
             if STOP_REQUESTED.load(Ordering::Relaxed) {
@@ -529,11 +537,20 @@ fn spawn_config_sync(channel: Arc<CoreChannelServer>, store: Arc<ProfileStore>) 
             }
             let key = channel.registration().as_ref().map(registration_key);
             let snapshot = match store.current() {
-                Ok(snapshot) => snapshot,
+                Ok(snapshot) => {
+                    store_error_reported = false;
+                    snapshot
+                }
                 Err(error) => {
                     eprintln!(
                         "aeris-svc: config snapshot unreadable for the endpoint-B sync: {error}"
                     );
+                    if !store_error_reported {
+                        store_error_reported = true;
+                        report(&ServiceEvent::ConfigSyncFailed {
+                            reason: format!("config snapshot unreadable: {error}"),
+                        });
+                    }
                     continue;
                 }
             };
@@ -542,12 +559,21 @@ fn spawn_config_sync(channel: Arc<CoreChannelServer>, store: Arc<ProfileStore>) 
                     "generation": generation,
                     "config": snapshot.original(),
                 });
-                if let Err(error) =
-                    channel.issue_command(CORE_CONFIG_SYNC_METHOD, params, CONFIG_SYNC_TIMEOUT)
-                {
-                    eprintln!(
-                        "aeris-svc: config sync to the core worker failed (generation {generation}): {error}"
-                    );
+                match channel.issue_command(CORE_CONFIG_SYNC_METHOD, params, CONFIG_SYNC_TIMEOUT) {
+                    // The Event Log is the service-mode observability
+                    // channel (the stderr diagnostics die with the SCM
+                    // process — decision 12-3c-i): the success fact
+                    // lands there too (slice 12-6a-1 — the live gate
+                    // reads it back).
+                    Ok(_) => report(&ServiceEvent::ConfigSynced { generation }),
+                    Err(error) => {
+                        eprintln!(
+                            "aeris-svc: config sync to the core worker failed (generation {generation}): {error}"
+                        );
+                        report(&ServiceEvent::ConfigSyncFailed {
+                            reason: error.to_string(),
+                        });
+                    }
                 }
             }
         }
