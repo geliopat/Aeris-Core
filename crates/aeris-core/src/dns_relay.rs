@@ -272,6 +272,14 @@ impl<R: RelayResolver> DnsRelay<R> {
         &mut self.resolver
     }
 
+    /// Replace the resolver seam KEEPING the counters (этап 12, срез
+    /// 12-15 — recovery-ребинд: честная атрибуция НЕПРЕРЫВНА —
+    /// счётчики не в retention-списке 11-5, но обнулять их на каждом
+    /// сетевом событии — операционная регрессия отчётности драйвера).
+    pub fn replace_resolver(&mut self, next: R) {
+        self.resolver = next;
+    }
+
     /// One UDP datagram through the relay (паритет `relayDnsPacket`:
     /// декод → `ServeMsg` → запись ответа обратно; при провале —
     /// `SetRcode(ServerFailure)`). `None` — честный дроп

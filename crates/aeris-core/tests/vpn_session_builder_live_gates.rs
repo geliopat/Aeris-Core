@@ -729,6 +729,7 @@ fn full_assembled_path_on_real_host() {
                 &mut pause,
                 &config,
                 &stop,
+                None,
             );
             // The honest traffic record (D-36): environment-dependent
             // — recorded, never asserted.

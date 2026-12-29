@@ -419,6 +419,31 @@ impl DnsRelaySlot {
             .resolver_mut()
             .set_fake_ip_engine(engine);
     }
+
+    /// The adapter replacement KEEPING the counters (этап 12, срез
+    /// 12-15 — recovery-ребинд: фабрика пересобирает пару над
+    /// CONFIGURED-зеркалом, слот подменяет носитель; счётчики
+    /// честной атрибуции непрерывны — делегат
+    /// [`DnsRelay::replace_resolver`]).
+    pub fn replace_adapter(&self, adapter: PolicyRelayResolver) {
+        self.inner
+            .lock()
+            .expect("the dns relay slot lock")
+            .replace_resolver(adapter);
+    }
+
+    /// The retention snapshot (этап 12, срез 12-15): клон живого
+    /// fake-IP движка + клон кэша ответов — поверхности 11-5
+    /// (пины :573-577: сетевое событие НЕ трогает ни таблицу
+    /// соответствий, ни кэш); recovery-ребинд переносит их через
+    /// пересборку фабрики (иначе таблица бы разошлась — докс слота
+    /// «Why shared» :325-331).
+    #[must_use]
+    pub fn retention_snapshot(&self) -> (Option<FakeIpEngine>, DnsCache) {
+        let mut guard = self.inner.lock().expect("the dns relay slot lock");
+        let resolver = guard.resolver_mut().resolver();
+        (resolver.fakeip_engine().cloned(), resolver.cache().clone())
+    }
 }
 
 // ---------------------------------------------------------------------------

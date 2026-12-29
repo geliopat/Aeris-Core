@@ -20,7 +20,10 @@
 //!    then `terminator.sweep` (the idle horizon — keepalive-disabled
 //!    profiles only), the pipeline cache eviction with the swept
 //!    keys, `registry.sweep_idle` (the UDP idle horizon) and the
-//!    owed reply flush;
+//!    owed reply flush; the live seams consumption (12-12-i) and
+//!    the recovery phase (12-15 — аддитивный `Option`-шов: поллинг
+//!    источников восстановления + исполнение плана; `None` —
+//!    инертная фаза, д4a-контракт цел);
 //! 6. empty ring → the injected pause (the device contract leaves
 //!    the wait to the caller) + the cancellation check.
 //!
@@ -279,6 +282,10 @@ pub struct RuntimeStats {
 /// теперь ALSO драйвится этим лупом (дефолт `NoHostLookup` — поведение
 /// всех существующих вызовов не изменилось; d4a-контракт цел — фазы/
 /// грид/дисциплина остановки те же).
+///
+/// 12-15: аддитивный `recovery`-шов — фаза тик-грида восстановления
+/// (`None` — инертный NO-OP; прецедент аддитивных фаз health/
+/// consume_runtime_seams: фазы/грид/дисциплина остановки д4a целы).
 pub fn run<D, X, H, DEV, PAUSE>(
     forwarder: &mut Forwarder<DEV>,
     terminator: &mut TcpTerminator,
@@ -286,6 +293,7 @@ pub fn run<D, X, H, DEV, PAUSE>(
     pause: &mut PAUSE,
     config: &RuntimeConfig,
     stop: &StopHandle,
+    mut recovery: Option<&mut crate::recovery_runtime::RecoveryRuntime<'_>>,
 ) -> RuntimeStats
 where
     D: ProxyDialer,
@@ -347,6 +355,15 @@ where
             // None-проверки на тик; накопители — статистика
             // пайплайна).
             pipeline.consume_runtime_seams();
+            // The recovery phase (стадия 4, срез 12-15 — аддитивный
+            // шов, `None` — инертный NO-OP): поллинг источников
+            // восстановления + коалесинг + исполнение плана 11-5
+            // (блокирующий планировщик — граница скоупа владельца;
+            // счётчики пайплайна фаза НЕ меняет — health ниже читает
+            // их целыми).
+            if let Some(recovery) = &mut recovery {
+                recovery.on_tick();
+            }
             // The health phase (C.7d4c.3b: additive, default OFF —
             // the d4a contract stays intact): the cumulative error
             // counters ride the tick grid; reaching the threshold
@@ -457,6 +474,11 @@ where
                 &mut pause,
                 &config,
                 &stop_for_loop,
+                // 12-15: рантайм-шов восстановления НЕ пересекает
+                // границу потока (раннер borrows-форма сессии);
+                // ЖИВОЙ TUN-направление-путь носит фазу через
+                // `drive_live_session` — здесь инертный `None`.
+                None,
             )
         })
         .expect("the runtime thread spawns (resource exhaustion)");
@@ -508,8 +530,10 @@ mod tests {
         FakeTunDevice, ForwardPolicy, IssError, IssSource, TcpTerminationProfile, TunWiring,
         UdpAddr, UdpDatagram,
     };
+    use std::cell::RefCell;
     use std::collections::{BTreeMap, VecDeque};
     use std::io;
+    use std::rc::Rc;
     use std::sync::Mutex;
 
     // ===== Test doubles (D-54 determinism) =====
@@ -985,6 +1009,7 @@ mod tests {
             &mut pause,
             &config,
             &stop,
+            None,
         );
         // Iteration 1 pumps the SYN; iterations 2-4 find the ring
         // empty (the third pause arms the stop; the top check exits).
@@ -1028,6 +1053,7 @@ mod tests {
             &mut pause,
             &RuntimeConfig::default(),
             &stop,
+            None,
         );
         // Three frames rode (SYN, final ACK, data); the empty-ring
         // pause armed the stop once, the top check exited.
@@ -1072,6 +1098,7 @@ mod tests {
             &mut pause,
             &RuntimeConfig::default(),
             &stop,
+            None,
         );
         // The stop fired before any iteration: the frame never rode.
         assert_eq!(stats.iterations, 0);
@@ -1116,6 +1143,7 @@ mod tests {
             &mut pause,
             &RuntimeConfig::default(),
             &stop,
+            None,
         );
         assert_eq!(stats.iterations, 1);
         assert!(!stats.graceful, "the error-driven exit");
@@ -1156,6 +1184,7 @@ mod tests {
             &mut pause,
             &RuntimeConfig::default(),
             &stop,
+            None,
         );
         // The shutdown drain routed the datagram and wrote the reply.
         assert_eq!(stats.udp_datagrams_routed, 1);
@@ -1203,6 +1232,7 @@ mod tests {
             &mut pause,
             &config,
             &stop,
+            None,
         );
         // The tick fired (the clock steps 1ms per call; the interval
         // is 1ms): the idle sweep reclaimed the session ONCE (the
@@ -1240,6 +1270,7 @@ mod tests {
             &mut pause,
             &config,
             &stop,
+            None,
         );
         assert_eq!(stats.udp_datagrams_routed, 1);
         assert_eq!(stats.idle_closed_udp, 1);
@@ -1267,6 +1298,7 @@ mod tests {
             &mut pause,
             &RuntimeConfig::default(),
             &stop,
+            None,
         );
         // Iterations 1-2 find the ring empty (pauses 1-2; the second
         // arms the stop); iteration 3 never runs.
@@ -1318,6 +1350,7 @@ mod tests {
             &mut pause,
             &config,
             &stop,
+            None,
         );
         // The handshake frames ride first, then the data frames dial
         // (every dial fails — the cache never fills). The second dial
@@ -1370,6 +1403,7 @@ mod tests {
             &mut pause,
             &RuntimeConfig::default(),
             &stop,
+            None,
         );
         // The errors accumulated (three data frames, three dial
         // failures) — yet the health diagnostic never fired: the
@@ -1440,6 +1474,7 @@ mod tests {
             &mut pause,
             &config,
             &stop,
+            None,
         );
         assert!(stats.graceful);
         // Снимок применён (накопитель 12-12-i) — маршрутизация
@@ -1490,10 +1525,133 @@ mod tests {
             &mut pause,
             &config,
             &stop,
+            None,
         );
         assert!(stats.graceful);
         assert_eq!(pipeline.stats().seam_swaps, 0);
         assert_eq!(pipeline.stats().seam_plane_swaps, 0);
+    }
+
+    // ===== 12-15: the recovery phase on the tick grid =====
+
+    /// The one-shot fake source (очередь событий — прецедент
+    /// recovery_runtime тестов; событие синтетическое — реальные
+    /// OS-события в тестах не генерируются, граница 12-8a/12-8b).
+    struct OneShotRecoverySource {
+        queue: std::collections::VecDeque<crate::network_recovery::NetworkEvent>,
+    }
+
+    impl crate::network_recovery::NetworkEventSource for OneShotRecoverySource {
+        fn poll_events(&mut self, sink: &mut dyn FnMut(crate::network_recovery::NetworkEvent)) {
+            while let Some(event) = self.queue.pop_front() {
+                sink(event);
+            }
+        }
+    }
+
+    /// The recorder runner (лог шагов через общий Rc — раннер уезжает
+    /// в бокс рантайма, лог остаётся наблюдаемым).
+    struct RecordingRecoveryRunner {
+        log: Rc<RefCell<Vec<crate::network_recovery::RecoveryStep>>>,
+    }
+
+    impl crate::recovery_runtime::RecoveryStepRunner for RecordingRecoveryRunner {
+        fn run_step(&mut self, step: crate::network_recovery::RecoveryStep) -> Result<(), String> {
+            self.log.borrow_mut().push(step);
+            Ok(())
+        }
+    }
+
+    /// 12-15: фаза восстановления на тик-гриде — событие
+    /// композит и исполняет план (аддитивный шов: d4a-контракт цел —
+    /// фазы/грид/дисциплина остановки те же).
+    #[test]
+    fn run_tick_grid_drives_the_recovery_phase() {
+        let log: Rc<RefCell<Vec<crate::network_recovery::RecoveryStep>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let mut recovery = crate::recovery_runtime::RecoveryRuntime::new(
+            vec![Box::new(OneShotRecoverySource {
+                queue: std::collections::VecDeque::from([
+                    crate::network_recovery::NetworkEvent::InterfaceChange,
+                ]),
+            })],
+            Box::new(RecordingRecoveryRunner {
+                log: Rc::clone(&log),
+            }),
+            "AerisRtGate".to_owned(),
+            aeris_tun::KillSwitchMode::Off,
+            Box::new(|_| {}),
+        );
+        let mut fixture = RtFixture::new(1_000_000, false);
+        let mut pipeline = pipeline_with(empty_chain(), ScriptDialer::default());
+        let config = RuntimeConfig {
+            tick_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let stop = StopHandle::new();
+        let mut pause = PauseGate {
+            limit: 1,
+            pauses: 0,
+            stop: stop.clone(),
+        };
+        let stats = run(
+            &mut fixture.forwarder,
+            &mut fixture.terminator,
+            &mut pipeline,
+            &mut pause,
+            &config,
+            &stop,
+            Some(&mut recovery),
+        );
+        assert!(stats.graceful);
+        // План исполнен на гриде (Off-форма — три шага, без KS-фазы).
+        assert_eq!(log.borrow().len(), 3);
+        assert_eq!(recovery.counters().plans_ok, 1);
+        assert_eq!(recovery.counters().kill_switch_deferred, 0);
+    }
+
+    /// 12-15: рантайм БЕЗ событий на гриде — инертен (планов НЕТ —
+    /// фаза не выдумывает работу; прецедент безшвового NO-OP).
+    #[test]
+    fn run_tick_grid_with_a_quiet_recovery_runtime_is_inert() {
+        let log: Rc<RefCell<Vec<crate::network_recovery::RecoveryStep>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let mut recovery = crate::recovery_runtime::RecoveryRuntime::new(
+            vec![],
+            Box::new(RecordingRecoveryRunner {
+                log: Rc::clone(&log),
+            }),
+            "AerisRtGate".to_owned(),
+            aeris_tun::KillSwitchMode::Off,
+            Box::new(|_| {}),
+        );
+        let mut fixture = RtFixture::new(1_000_000, false);
+        let mut pipeline = pipeline_with(empty_chain(), ScriptDialer::default());
+        let config = RuntimeConfig {
+            tick_interval_ms: 0,
+            ..RuntimeConfig::default()
+        };
+        let stop = StopHandle::new();
+        let mut pause = PauseGate {
+            limit: 1,
+            pauses: 0,
+            stop: stop.clone(),
+        };
+        let stats = run(
+            &mut fixture.forwarder,
+            &mut fixture.terminator,
+            &mut pipeline,
+            &mut pause,
+            &config,
+            &stop,
+            Some(&mut recovery),
+        );
+        assert!(stats.graceful);
+        assert!(log.borrow().is_empty());
+        assert_eq!(
+            recovery.counters(),
+            crate::recovery_runtime::RecoveryCounters::default()
+        );
     }
 
     // ===== The composition surfaces =====

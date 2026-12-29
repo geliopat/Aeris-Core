@@ -312,9 +312,17 @@ pub mod tun_direction;
 // subscription LANDED в срезе 12-8a (регистрация в ЯДРЕ —
 // SERVICE-BOUNDARY-решение 12-8: HWND не нужен, мост живёт в
 // `aeris-iphlpapi`); класс «питание» — 12-8b, рантайм-проводка —
-// 12-8c (территория привязки пайплайна).
+// 12-8c (срез 12-15 — модуль `recovery_runtime`).
 pub mod log;
 pub mod network_recovery;
+// 12-15 (стадия 4): рантайм-проводка восстановления 12-8c —
+// владелец источников (12-8a/12-8b) + луп поллинга на tick-гриде
+// + исполнение плана 11-5 над живыми поверхностями (ре-проба хоста,
+// ребинд резолвера с retention-транплантом 11-5, интерфейсный план
+// идемпотентным ensure). Граница ReapplyKillSwitch — видная отсрочка
+// (DrainGuard C.7d4c + стабильность TUN-индекса + P3-E, STATUS:3746;
+// одобрено владельцем 30.12).
+pub mod recovery_runtime;
 // 12-4 (Fwpm-шов WFP-сирот): the production driver of the Kill Switch
 // startup sequence — the `network_recovery::WfpStartupOps` seam mapped
 // onto the `aeris-wfp` enumeration surface (срез 12-4) + the plan

@@ -25,7 +25,12 @@ struct Entry {
 /// (the real monotonic reading in production) plus `offset`, which only
 /// the [`DnsCache::advance`] test hook moves. The previous design froze
 /// `now` at construction, so entries never expired outside tests.
-#[derive(Debug)]
+///
+/// `Clone` (этап 12, срез 12-15): the answer cache travels across a
+/// recovery rebind (the 11-5 retention pin — a network event does NOT
+/// clear the cache); the clone duplicates the entries at the clone
+/// moment (the original stays attached to its resolver).
+#[derive(Clone, Debug)]
 pub struct DnsCache {
     map: HashMap<(String, Qtype), Entry>,
     anchor: Instant,
@@ -200,6 +205,19 @@ mod tests {
         c.put("Example.COM", Qtype::A, resp(0, vec![10]));
         assert!(c.get("example.com", Qtype::A).is_some());
         assert!(c.get("EXAMPLE.COM", Qtype::A).is_some());
+    }
+
+    #[test]
+    fn clone_preserves_the_entries() {
+        // 12-15 retention-пин: клон переносит кэш через ребинд
+        // (мгновение клона; оригинал остаётся при своём резолвере).
+        let mut c = DnsCache::new();
+        c.put("example.com", Qtype::A, resp(0, vec![60]));
+        let mut clone = c.clone();
+        assert!(clone.get("example.com", Qtype::A).is_some());
+        // Расхождение после клона: запись в клон оригинал НЕ трогает.
+        clone.put("other.example", Qtype::A, resp(0, vec![60]));
+        assert!(c.get("other.example", Qtype::A).is_none());
     }
 
     #[test]

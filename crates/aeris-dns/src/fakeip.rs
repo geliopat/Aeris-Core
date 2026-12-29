@@ -44,7 +44,12 @@ struct Binding {
 }
 
 /// Fake-IP allocator over a CIDR range.
-#[derive(Debug)]
+///
+/// `Clone` (этап 12, срез 12-15): the live mappings travel across a
+/// recovery rebind (the 11-5 retention pin — a network event does NOT
+/// drop the Fake-IP mappings); the clone duplicates the binding table
+/// at the clone moment (the original stays attached to its resolver).
+#[derive(Clone, Debug)]
 pub struct FakeIpEngine {
     base_u32: u32,
     size: u32,
@@ -199,6 +204,23 @@ mod tests {
         assert_eq!(e.reverse(IpAddr::V4(a)).as_deref(), Some("www.youtube.com"));
         let c = e.allocate("dns.google").expect("alloc2");
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn clone_preserves_the_bindings() {
+        // 12-15 retention-пин: клон переносит таблицу соответствий
+        // через ребинд (мгновение клона; оригинал продолжает
+        // работать — расхождение после клона допустимо).
+        let mut e = engine(&[]);
+        let a = e.allocate("www.youtube.com").expect("alloc");
+        let clone = e.clone();
+        assert_eq!(
+            clone.reverse(IpAddr::V4(a)).as_deref(),
+            Some("www.youtube.com")
+        );
+        // Оригинал жив: следующая аллокация НЕ коллидирует с клоном.
+        let b = e.allocate("dns.google").expect("alloc2");
+        assert_ne!(a, b);
     }
 
     #[test]

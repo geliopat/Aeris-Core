@@ -708,6 +708,18 @@ pub fn delete_unicast_address(
 
 /// Add a route for `destination/prefix_len` via `next_hop` on the
 /// adapter interface (`CreateIpForwardEntry2`; requires admin rights).
+///
+/// Idempotent ensure (этап 12, срез 12-15 — та же документированная
+/// дисциплина, что у [`set_unicast_address`] :640-649): an
+/// already-present route of the same identifying fields is SUCCESS
+/// (the desired state holds — ERROR_ALREADY_EXISTS); this is what
+/// makes the recovery interface-plan reapply honest over a live
+/// configuration (the alternative — a guaranteed failure on the
+/// existing routes). The documented divergence class matches the
+/// address discipline: a route of the SAME prefix on the SAME
+/// interface with a different next-hop is accepted as the desired
+/// state (the reference flushes first — less destructive on a shared
+/// host).
 pub fn add_route(
     destination: IpAddr,
     prefix_len: u8,
@@ -733,10 +745,13 @@ pub fn add_route(
     // SAFETY: `row` is fully initialized (init call + explicit fields);
     // the API reads the row and writes nothing back.
     let status = unsafe { CreateIpForwardEntry2(&row) };
-    if status == ERROR_SUCCESS {
-        Ok(())
-    } else {
-        Err(IphlpapiError::AddRoute(status as i32))
+    match status {
+        ERROR_SUCCESS => Ok(()),
+        // The exact route already exists (adapter reuse / recovery
+        // reapply over a live configuration): the desired state holds
+        // — the idempotent-ensure discipline (function docs).
+        ERROR_ALREADY_EXISTS => Ok(()),
+        other => Err(IphlpapiError::AddRoute(other as i32)),
     }
 }
 

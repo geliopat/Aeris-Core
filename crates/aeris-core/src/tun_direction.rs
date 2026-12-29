@@ -316,6 +316,7 @@ fn run_session(
     // are consumed (the borrow-then-consume order — live-gate recipe).
     let iface_plan = assembly.iface_plan().clone();
     let wfp_plan = assembly.wfp_plan().cloned();
+    let kill_switch_mode = assembly.kill_switch_mode();
     let wiring = assembly.tun().wiring.clone();
 
     // (3) The DNS assembly (прод-бундл; LAN-проба — 12-14-i: проба
@@ -439,6 +440,31 @@ fn run_session(
     let mut wfp_session = WfpRuntimeSession::new(&format!("{device_name}-wfp"));
     // The wfp-вход парен (контрактное решение 4 `tun_session`).
     let wfp_ops: Option<&mut WfpRuntimeSession> = wfp_plan.as_ref().map(|_| &mut wfp_session);
+    // (5c) The recovery wiring (стадия 4, срез 12-15 — 12-8c):
+    // владелец источников (12-8a/12-8b) + луп поллинга на tick-гриде
+    // + раннер трёх живых шагов (ре-проба хоста, ребинд резолвера с
+    // retention-транплантом 11-5, интерфейсный план идемпотентным
+    // ensure). Отказ ЛЮБОГО источника — честный скап с диагностикой
+    // (прецедент отказа DPI-движка выше: сессия продолжается).
+    let mut recovery = match crate::recovery_runtime::build_recovery_runtime(
+        Box::new(crate::recovery_runtime::LiveRecoveryRunner::new(
+            document,
+            device_name.clone(),
+            dns.relay.clone(),
+            iface_plan.clone(),
+            hosts_env.clone(),
+        )),
+        device_name.clone(),
+        kill_switch_mode,
+    ) {
+        Ok(runtime) => Some(runtime),
+        Err(error) => {
+            eprintln!(
+                "aeris-core: the recovery source refused: {error}; the session continues without the recovery loop"
+            );
+            None
+        }
+    };
     // The coarse honest state: RUNNING rides the loop start.
     state.store(STATE_RUNNING, Ordering::Release);
     let outcome = drive_live_session(
@@ -454,6 +480,7 @@ fn run_session(
         &mut pause,
         &config,
         stop,
+        recovery.as_mut(),
     );
     // The honest report (структурный — классы фаз и снимок лупа;
     // НИКОГДА значения профиля).

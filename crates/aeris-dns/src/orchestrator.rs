@@ -117,6 +117,25 @@ impl OrchestratedResolver {
         self.fakeip = Some(engine);
     }
 
+    /// The attached Fake-IP engine (этап 12, срез 12-15 — retention
+    /// snapshot: the recovery rebind transplants the live mappings
+    /// across the factory rebuild — the 11-5 pin «a network event
+    /// does NOT drop the Fake-IP mappings»). `None` — the policy is
+    /// not in fake-ip mode (the engine absent by construction).
+    #[must_use]
+    pub fn fakeip_engine(&self) -> Option<&crate::fakeip::FakeIpEngine> {
+        self.fakeip.as_ref()
+    }
+
+    /// The answer cache (этап 12, срез 12-15 — retention snapshot:
+    /// the recovery rebind transplants the cache across the factory
+    /// rebuild — the 11-5 pin «a network event does NOT clear the
+    /// cache»; re-resolution stays the resolver's own TTL discipline).
+    #[must_use]
+    pub fn cache(&self) -> &DnsCache {
+        &self.cache
+    }
+
     /// Attach the OS hosts file layer (gate decision — config
     /// `use-system-hosts` + env `DISABLE_SYSTEM_HOSTS` — is made by the
     /// caller via [`crate::hosts_file::system_hosts_enabled`]).

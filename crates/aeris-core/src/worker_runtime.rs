@@ -69,6 +69,10 @@ pub struct LiveSessionOutcome {
 /// `tun_session_live_gates` :16-24), луп — [`run`] над пайплайном
 /// сессии (швы потребляются на tick-гриде — 12-12-i).
 ///
+/// 12-15: аддитивный `recovery`-шов — фаза тик-грида восстановления
+/// (делегат [`run`](crate::tun_runtime::run); `None` — инертная
+/// фаза, d4a-контракт фаз/грида/стопа цел).
+///
 /// Every driver injected (D-54): устройство/фазы/часы/пауза —
 /// параметры вызывающей стороны; прод-наполнение (устройство
 /// Wintun, иффейс-опы, WFP-сессия, диалеры) — территория
@@ -92,6 +96,7 @@ pub fn drive_live_session<D, X, DEV, PAUSE, O, W>(
     pause: &mut PAUSE,
     config: &RuntimeConfig,
     stop: &StopHandle,
+    recovery: Option<&mut crate::recovery_runtime::RecoveryRuntime<'_>>,
 ) -> LiveSessionOutcome
 where
     D: ProxyDialer,
@@ -117,6 +122,7 @@ where
             pause,
             config,
             stop,
+            recovery,
         );
     });
     LiveSessionOutcome {
@@ -445,6 +451,7 @@ mod tests {
             &mut pause,
             &config,
             &stop,
+            None,
         );
         assert!(outcome.report.succeeded(), "полный цикл: {outcome:?}");
         assert_eq!(
@@ -504,6 +511,7 @@ mod tests {
             &mut pause,
             &config,
             &stop,
+            None,
         );
         assert!(outcome.report.succeeded());
         // Свап снят ЖИВЫМ лупом (накопитель швов пайплайна).
@@ -548,6 +556,7 @@ mod tests {
             &mut pause,
             &config,
             &stop,
+            None,
         );
         assert!(!outcome.report.succeeded());
         assert_eq!(
