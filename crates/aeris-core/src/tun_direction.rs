@@ -1,0 +1,480 @@
+//! Этап 12 (стадия 4, срез 12-12-iv) — `tun_direction`: направление
+//! ЖИВОЙ TUN-сессии в воркере — третье направление-владелец по
+//! рецепту NTP (12-6b) / провайдера (12-9b): канал после
+//! УСПЕШНОГО `core.config.sync`, диспетч НЕ ждёт сессию.
+//!
+//! # Shape
+//!
+//! [`spawn_tun_direction`] — (десктоп-ручка, поток-директор):
+//!
+//! 1. **директор-поток**: на каждой полученной генерации —
+//!    ReCreate (стоп ПРЕДЫДУЩЕЙ сессии: `stop.stop()` + `join` —
+//!    прецедент `NtpOwner::apply` drop-ПЕРЕД-спавном); выход при
+//!    закрытии канала (воркер-экзит) → стоп последней сессии →
+//!    join. Спавнер сессии — ДЖЕНЕРИК-ШОВ (D-54): прод спавнит
+//!    поток-владельца, тесты инъецируют фейковую сессию
+//!    ([`director_loop`] — порядок последователен и детерминирован
+//!    без OS-эффектов);
+//! 2. **поток-сессии** (D-g21: устройство и луп делят ОДИН поток —
+//!    wintun-хендлы `!Send`): ([`run_session`]) — честные скапы
+//!    ДО OS-эффектов (нет tun-секции / `enable: false` — сессии
+//!    нет, воркер продолжается; wintun.dll отказала — доставка
+//!    инсталлятором, этап 15/GUI-репо — решение владельца 29.12)
+//!    → устройство (рецепт `tun wg` CLI: разрешение библиотеки
+//!    (TOFU-пины WINTUN-SEC-1 — общий `resolve_wintun_library`),
+//!    лог-мост, occupied-энумерация, `resolve_device_name`,
+//!    старт) → пробы хоста → `assemble_vpn_session` → DNS-бундл
+//!    (`dns_bundle` + `assemble_dns`; LAN-проба — граница 12-14:
+//!    пустой список честно отказывает `lan`-маркер) → прод-диалер
+//!    (`compose_nodes` + системный траст TLS + транспорт + свой
+//!    рантайм — владелец живёт дольше диалера) → `WorkerSession`
+//!    → `drive_live_session` (дисциплина слива — в драйвере:
+//!    адаптер ПОСЛЕДНЕЕ);
+//! 3. **честный статус**: `Arc<AtomicU8>`-состояние (сессия-поток
+//!    ставит `RUNNING` ПРЕД запуском лупа, `IDLE` — на выходе;
+//!    грубая честная форма без переходных кодов — опрос службы
+//!    грубый); `service_mode::worker_status` читает его (форма
+//!    wire НЕ меняется — PROJECT-решение 4).
+//!
+//! # Boundaries (задокументированы, НЕ выдуманы)
+//!
+//! - шов наблюдателя провайдера (observer `None` → подключение к
+//!   сессии) — отдельный под-срез (жизненный цикл tx между
+//!   генерациями — вопрос владельца цикла, не сессии);
+//! - LAN-проба `assemble_dns` — 12-14 (документ с `lan`-маркером
+//!   отказывает честно до её появления);
+//! - доставка wintun.dll — этап 15 (до неё разрешение библиотеки
+//!   отказывает — честный скап);
+//! - живой прогон с трафиком — ТОЛЬКО после согласования
+//!   владельца (FlClashZ): офлайн-тесты этого модуля не создают
+//!   адаптеров (конфиг-гейты — до OS-эффектов; спавнер — шов).
+//!
+//! No new external dependencies; no new graph edges.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use aeris_config::ConfigDocument;
+use aeris_tun::{
+    DEFAULT_TUN_MTU, DeviceStartRequest, IphlpapiInterfaceOps, RandomIss, TcpTerminationProfile,
+    TcpTerminator, WfpRuntimeSession, WintunTunDevice, resolve_device_name,
+};
+
+use crate::direct_leg::SystemDirectDialer;
+use crate::dns_bundle::compose_resolver_injections;
+use crate::dns_config::map_from_document;
+use crate::dns_pipeline::assemble_dns;
+use crate::node_composition::compose_nodes;
+use crate::tun_bridge::VlessTunDialer;
+use crate::tun_command::map_raw_tun;
+use crate::tun_runtime::{
+    RuntimeConfig, StopHandle, SystemClock, SystemPause, occupied_adapter_names,
+};
+use crate::tun_wg_command::resolve_wintun_library;
+use crate::vpn_session_builder::{assemble_vpn_session, resolve_vpn_host_probes};
+use crate::worker_runtime::drive_live_session;
+use crate::worker_session::WorkerSession;
+
+/// The coarse honest state codes (переходные коды не вводятся —
+/// опрос службы грубый; [`RuntimeModuleState`](aeris_ipc::runtime::
+/// RuntimeModuleState)-маппинг читает только этот признак).
+const STATE_IDLE: u8 = 0;
+const STATE_RUNNING: u8 = 1;
+
+// ---------------------------------------------------------------------------
+// the direction handle
+// ---------------------------------------------------------------------------
+
+/// The direction handle (десктоп-ручка): диспетч пушит применённые
+/// документы; состояние читает `status.get` (честная атрибуция).
+pub struct TunDirectionHandle {
+    sink: Sender<Arc<ConfigDocument>>,
+    state: Arc<AtomicU8>,
+}
+
+impl TunDirectionHandle {
+    /// Push the applied document (fire-and-forget — диспетч НЕ ждёт
+    /// сессию: канал, не работа; прецедент 12-6b/12-9b). The send
+    /// failure is the closed channel (воркер-экзит гонится с
+    /// последним пушем) — никогда не отказ диспетча.
+    pub fn push(&self, document: Arc<ConfigDocument>) {
+        let _ = self.sink.send(document);
+    }
+
+    /// The coarse honest state: луп сессии исполняется ПРЯМО СЕЙЧАС
+    /// (маппинг статуса читает признак).
+    pub fn session_running(&self) -> bool {
+        self.state.load(Ordering::Acquire) == STATE_RUNNING
+    }
+}
+
+/// Spawn the direction: (ручка, поток-директор). The owner thread
+/// joins при воркер-экзите (после `drop` ручки — директор стопит
+/// сессию и завершается; дисциплина `run_on` как у NTP/провайдера).
+pub fn spawn_tun_direction() -> (TunDirectionHandle, JoinHandle<()>) {
+    let (tx, rx) = channel::<Arc<ConfigDocument>>();
+    let state = Arc::new(AtomicU8::new(STATE_IDLE));
+    let thread_state = Arc::clone(&state);
+    let owner = std::thread::Builder::new()
+        .name("aeris-tun-direction".to_owned())
+        .spawn(move || director_loop(rx, thread_state, production_spawner))
+        .expect("the direction thread spawns (fail-visible — the tun_runtime::start precedent)");
+    (TunDirectionHandle { sink: tx, state }, owner)
+}
+
+// ---------------------------------------------------------------------------
+// the director (генерации + ReCreate + остановка)
+// ---------------------------------------------------------------------------
+
+/// The director loop: каждая генерация — ReCreate (стоп
+/// ПРЕДЫДУЩЕЙ сессии ПЕРЕД спавном новой — прецедент `NtpOwner`);
+/// закрытие канала (воркер-экзит) — стоп последней сессии → join.
+///
+/// `spawn_session` — ДЖЕНЕРИК-ШОВ (D-54): прод спавнит
+/// поток-владельца ([`production_spawner`]); тесты инъецируют
+/// фейковую сессию (порядок детерминирован без OS-эффектов).
+fn director_loop<F>(rx: Receiver<Arc<ConfigDocument>>, state: Arc<AtomicU8>, mut spawn_session: F)
+where
+    F: FnMut(Arc<ConfigDocument>, StopHandle, Arc<AtomicU8>) -> JoinHandle<()>,
+{
+    let mut current: Option<(StopHandle, JoinHandle<()>)> = None;
+    while let Ok(document) = rx.recv() {
+        if let Some((stop, join)) = current.take() {
+            stop.stop();
+            let _ = join.join();
+        }
+        let stop = StopHandle::new();
+        let join = spawn_session(document, stop.clone(), Arc::clone(&state));
+        current = Some((stop, join));
+    }
+    // The channel closed (воркер-экзит): стоп последней сессии.
+    if let Some((stop, join)) = current.take() {
+        stop.stop();
+        let _ = join.join();
+    }
+    state.store(STATE_IDLE, Ordering::Release);
+}
+
+/// The production session spawner: поток-владелец (D-g21 — устройство
+/// и луп делят ОДИН поток). Spawn failure panics with a fixed
+/// message — fail-visible (прецедент `tun_runtime::start`).
+fn production_spawner(
+    document: Arc<ConfigDocument>,
+    stop: StopHandle,
+    state: Arc<AtomicU8>,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("aeris-tun-session".to_owned())
+        .spawn(move || session_thread(document, stop, state))
+        .expect("the session thread spawns (fail-visible — the tun_runtime::start precedent)")
+}
+
+/// The session thread body: результат сессии — структурная
+/// диагностика (причины НЕ содержат значений профиля); состояние
+/// чествует `IDLE` на выходе (нормальный путь; директор дублирует
+/// `IDLE` как страховку).
+fn session_thread(document: Arc<ConfigDocument>, stop: StopHandle, state: Arc<AtomicU8>) {
+    match run_session(&document, &stop, &state) {
+        Ok(()) => {}
+        Err(reason) => eprintln!("aeris-core: the TUN session refused: {reason}"),
+    }
+    state.store(STATE_IDLE, Ordering::Release);
+}
+
+// ---------------------------------------------------------------------------
+// the session body (поток-владелец — D-g21)
+// ---------------------------------------------------------------------------
+
+/// The session composition (рецепт `full_assembled_path_on_real_host`
+/// плюс прод-композиции 12-12-iii/прод-бундла): сначала конфиг-гейты,
+/// затем устройство, пробы, сборка, DNS, диалер, сессия и луп.
+///
+/// The result: `Ok(())` — сессия отработала (штатный стоп) ИЛИ
+/// честно выключена (конфиг-гейт/отсутствие доставки); `Err(reason)`
+/// — структурный отказ (диагностика; воркер жив — прецедент NTP).
+fn run_session(
+    document: &ConfigDocument,
+    stop: &StopHandle,
+    state: &AtomicU8,
+) -> Result<(), String> {
+    // (0) The config gates (дешёвые — ДО OS-эффектов).
+    let Some(section) = document.tun_section() else {
+        eprintln!("aeris-core: the document carries no tun section; the session stays off");
+        return Ok(());
+    };
+    let raw = map_raw_tun(section).map_err(|error| format!("the tun section: {error}"))?;
+    if !raw.enable {
+        eprintln!("aeris-core: tun.enable is off; the session stays off");
+        return Ok(());
+    }
+
+    // (1) The device layer (прецедент `tun wg` CLI: разрешение
+    // библиотеки (TOFU-пины WINTUN-SEC-1 — общий
+    // `resolve_wintun_library`), лог-мост, occupied-энумерация,
+    // имя, старт).
+    let (library, source) = match resolve_wintun_library() {
+        Ok(resolved) => resolved,
+        Err(message) => {
+            // Честный скап: доставка отсутствует/отказана — воркер
+            // продолжается (прецедент провала фабрики NTP).
+            eprintln!("aeris-core: wintun.dll refused: {message}; the session stays off");
+            return Ok(());
+        }
+    };
+    eprintln!("aeris-core: wintun.dll: {}", source.label());
+    let _wintun_log_bridge = crate::log::install_wintun_bridge(&library);
+    let occupied =
+        occupied_adapter_names().map_err(|error| format!("the interface enumeration: {error}"))?;
+    let device_name = resolve_device_name(&raw.device, &occupied)
+        .map_err(|error| format!("the device name: {error}"))?;
+    let request = DeviceStartRequest {
+        device: device_name.clone(),
+        occupied_names: occupied,
+        ring_capacity: None,
+    };
+    let mtu = raw.mtu.unwrap_or(DEFAULT_TUN_MTU);
+    let device = WintunTunDevice::start(&library, &request, mtu).map_err(|error| {
+        format!("the device start: {error} (elevation and the driver are required)")
+    })?;
+    eprintln!("aeris-core: the TUN device started: {device_name} (MTU {mtu})");
+
+    // (2) The probes + the pure assembly (live-gate recipe).
+    let resolved = resolve_vpn_host_probes(&device_name)
+        .map_err(|error| format!("the host probes: {error}"))?;
+    let probes = resolved.as_probes();
+    let assembly = assemble_vpn_session(document, None, &probes)
+        .map_err(|error| format!("the session assembly: {error}"))?;
+
+    // The composition inputs clone OUT before the routing surfaces
+    // are consumed (the borrow-then-consume order — live-gate recipe).
+    let iface_plan = assembly.iface_plan().clone();
+    let wfp_plan = assembly.wfp_plan().cloned();
+    let wiring = assembly.tun().wiring.clone();
+
+    // (3) The DNS assembly (прод-бундл; LAN-проба — граница 12-14:
+    // пустой список честно отказывает `lan`-маркер).
+    let mapping =
+        map_from_document(document, &[]).map_err(|error| format!("the dns mapping: {error}"))?;
+    let hosts_env = std::env::var("DISABLE_SYSTEM_HOSTS").ok();
+    let injections = compose_resolver_injections(&mapping.raw, hosts_env.as_deref())
+        .map_err(|error| format!("the resolver bundle: {error}"))?;
+    let dns = assemble_dns(document, injections, &[])
+        .map_err(|error| format!("the dns assembly: {error}"))?;
+
+    // (4) The production dialer (нода-шаблоны 12-12-iii + системный
+    // траст TLS + транспорт + свой рантайм — владелец живёт дольше
+    // диалера; `block_on` легален из не-воркер-потока).
+    let composition =
+        compose_nodes(document).map_err(|error| format!("the node composition: {error}"))?;
+    for deferred in composition.deferred() {
+        eprintln!(
+            "aeris-core: the proxy entry deferred: name={:?} reason={:?}",
+            deferred.name, deferred.reason
+        );
+    }
+    let nodes = composition.nodes().clone();
+    let tls = aeris_tls::system_client_config()
+        .map(Arc::new)
+        .map_err(|error| format!("the system TLS config: {error}"))?;
+    let transport =
+        aeris_connect::default_transport().map_err(|error| format!("the transport: {error}"))?;
+    let runtime =
+        tokio::runtime::Runtime::new().map_err(|_| "the async runtime unavailable".to_owned())?;
+    let dialer = VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls);
+
+    // (5) The session + the drive (драйвер 12-12-ii — дисциплина
+    // слива в нём: адаптер ПОСЛЕДНЕЕ).
+    let routing = assembly.into_routing().into_parts();
+    for warning in &routing.warnings {
+        eprintln!("aeris-core: the assembly warning: {warning:?}");
+    }
+    let mut session = WorkerSession::compose(
+        &dns,
+        routing.chain,
+        routing.groups,
+        dialer,
+        SystemDirectDialer,
+        // The observer seam — отдельный под-срез (граница модуля).
+        None,
+    );
+    let mut terminator = TcpTerminator::new(
+        RandomIss,
+        TcpTerminationProfile::default(),
+        SystemClock::new(),
+        RandomIss,
+    );
+    let config = RuntimeConfig::default();
+    let mut pause = SystemPause::new(config.idle_sleep_ms);
+    let mut wfp_session = WfpRuntimeSession::new(&format!("{device_name}-wfp"));
+    // The wfp-вход парен (контрактное решение 4 `tun_session`).
+    let wfp_ops: Option<&mut WfpRuntimeSession> = wfp_plan.as_ref().map(|_| &mut wfp_session);
+    // The coarse honest state: RUNNING rides the loop start.
+    state.store(STATE_RUNNING, Ordering::Release);
+    let outcome = drive_live_session(
+        device,
+        wiring,
+        &mut IphlpapiInterfaceOps,
+        &iface_plan,
+        wfp_ops,
+        wfp_plan.as_ref(),
+        &mut |delay: Duration| std::thread::sleep(delay),
+        &mut terminator,
+        &mut session,
+        &mut pause,
+        &config,
+        stop,
+    );
+    // The honest report (структурный — классы фаз и снимок лупа;
+    // НИКОГДА значения профиля).
+    if outcome.report.succeeded() {
+        eprintln!(
+            "aeris-core: the TUN session ended: iterations={} frames_read={} replies_written={}",
+            outcome.stats.iterations, outcome.stats.frames_read, outcome.stats.replies_written
+        );
+    } else {
+        eprintln!(
+            "aeris-core: the TUN session phases: iface={:?} firewall={:?} loop_ran={}",
+            outcome.report.iface_apply, outcome.report.firewall_apply, outcome.report.loop_ran
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// tests (офлайн, D-54: спавнер — шов; конфиг-гейты — до OS-эффектов)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
+    /// The fake session spawner: каждая сессия — тред, который пишет
+    /// старт/стоп в лог (детерминированный порядок через join
+    /// директора) и уведомляет тест-канал.
+    struct FakeSpawner {
+        log: Arc<Mutex<Vec<String>>>,
+        notify: Sender<String>,
+        counter: Arc<AtomicU64>,
+    }
+
+    impl FakeSpawner {
+        fn body(
+            &self,
+            _document: Arc<ConfigDocument>,
+            stop: StopHandle,
+            _state: Arc<AtomicU8>,
+        ) -> JoinHandle<()> {
+            let log = Arc::clone(&self.log);
+            let notify = self.notify.clone();
+            let index = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+            std::thread::spawn(move || {
+                let _ = notify.send(format!("start:{index}"));
+                while !stop.is_stopped() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                log.lock()
+                    .expect("the log lock")
+                    .push(format!("stop:{index}"));
+            })
+        }
+    }
+
+    fn document(yaml: &str) -> Arc<ConfigDocument> {
+        Arc::new(ConfigDocument::parse(yaml.to_owned()).expect("parse"))
+    }
+
+    /// ReCreate-порядок: предыдущая сессия стопит и JOIN'ится ПЕРЕД
+    /// спавном новой (прецедент NtpOwner); завершение канала —
+    /// стоп последней.
+    #[test]
+    fn director_recreates_in_order() {
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (notify_tx, notify_rx) = channel::<String>();
+        let spawner = FakeSpawner {
+            log: Arc::clone(&log),
+            notify: notify_tx,
+            counter: Arc::new(AtomicU64::new(0)),
+        };
+        // Замыкание-перенос: FakeSpawner владеет полями; спавнер —
+        // обёртка над телом.
+        let state = Arc::new(AtomicU8::new(STATE_IDLE));
+        let thread_state = Arc::clone(&state);
+        let (tx, rx) = channel::<Arc<ConfigDocument>>();
+        let owner = {
+            let spawner = spawner;
+            std::thread::spawn(move || {
+                director_loop(rx, thread_state, |document, stop, state| {
+                    spawner.body(document, stop, state)
+                })
+            })
+        };
+
+        tx.send(document("mode: rule\n")).expect("send");
+        assert_eq!(notify_rx.recv().expect("notify"), "start:1");
+        // К моменту `start:2` директор уже JOIN'нул первую сессию
+        // (её `stop:1` гарантированно в логе — дедерминизм через
+        // join, не через сон).
+        tx.send(document("mode: rule\n")).expect("send");
+        assert_eq!(notify_rx.recv().expect("notify"), "start:2");
+        assert_eq!(
+            *log.lock().expect("the log lock"),
+            vec!["stop:1".to_owned()]
+        );
+
+        // Закрытие канала (воркер-экзит): стоп последней сессии.
+        drop(tx);
+        let _ = owner.join();
+        assert_eq!(
+            *log.lock().expect("the log lock"),
+            vec!["stop:1".to_owned(), "stop:2".to_owned()]
+        );
+        assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
+    }
+
+    /// Директор без документов: закрытие канала — выход; состояние
+    /// честно `IDLE`.
+    #[test]
+    fn dropping_the_sink_ends_the_director() {
+        let state = Arc::new(AtomicU8::new(STATE_IDLE));
+        let thread_state = Arc::clone(&state);
+        let (tx, rx) = channel::<Arc<ConfigDocument>>();
+        let owner = std::thread::spawn(move || {
+            director_loop(
+                rx,
+                thread_state,
+                |_document, _stop, _state| -> JoinHandle<()> {
+                    panic!("no documents — the spawner stays idle")
+                },
+            )
+        });
+        drop(tx);
+        let _ = owner.join();
+        assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
+    }
+
+    /// Конфиг-гейт: документ БЕЗ tun-секции — честный скап (ДО
+    /// OS-эффектов: библиотека/устройство не трогаются).
+    #[test]
+    fn a_document_without_tun_stays_off() {
+        let doc = document("mode: rule\n");
+        let stop = StopHandle::new();
+        let state = AtomicU8::new(STATE_IDLE);
+        run_session(&doc, &stop, &state).expect("skip is ok");
+        assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
+    }
+
+    /// Конфиг-гейт: `tun.enable: false` — честный скап.
+    #[test]
+    fn a_disabled_tun_stays_off() {
+        let doc = document("mode: rule\ntun:\n  enable: false\n");
+        let stop = StopHandle::new();
+        let state = AtomicU8::new(STATE_IDLE);
+        run_session(&doc, &stop, &state).expect("skip is ok");
+        assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
+    }
+}

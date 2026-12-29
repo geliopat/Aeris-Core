@@ -47,11 +47,14 @@
 //!   shape); request deadlines are the service's side (`issue_command`
 //!   timeout — a slow worker fails the service command, it never blocks
 //!   the service beyond its deadline);
-//! - The runtime loops (VPN/DNS/DPI cycles) are NOT wired in this mode
-//!   yet — `status.get` reports `unavailable` honestly (the SYS-01
-//!   boundary rides 12-3c+); the config snapshot owner
-//!   ([`RuntimeHost`](crate::runtime_host), 12-6a) holds the pushed
-//!   document — the cycles that consume it land in 12-6b+;
+//! - The runtime loops: the LIVE TUN session direction (12-12-iv) IS
+//!   wired — the applied documents feed the direction owner thread
+//!   (the device + the phases + the loop ride it; `status.get`
+//!   reports the session honestly); the DNS/DPI cycles are NOT wired
+//!   in this mode yet — `status.get` reports `unavailable` for them
+//!   honestly (the SYS-01 boundary rides 12-13+/12-14); the config
+//!   snapshot owner ([`RuntimeHost`](crate::runtime_host), 12-6a)
+//!   holds the pushed document — the directions consume it;
 //! - The provider cycle direction (12-9b) IS wired: applied documents
 //!   feed the detached owner thread (the п.4 onUpdate ping consumption
 //!   and the geo composition ride it); the live pipeline consumption
@@ -63,6 +66,7 @@
 use crate::ntp_hub::NtpSettings;
 use crate::provider_wiring::ProviderApplySink;
 use crate::runtime_host::RuntimeHost;
+use crate::tun_direction::TunDirectionHandle;
 use aeris_ipc::client::{ClientOptions, IpcClient};
 use aeris_ipc::contract::{
     CORE_CONFIG_SYNC_METHOD, CORE_REGISTER_METHOD, ClientKind, ClientMessage, ErrorCode, IpcError,
@@ -130,11 +134,17 @@ fn run_on(pipe_name: &str) -> ExitCode {
     // → the honest skip (the worker continues — the NTP
     // factory-failure precedent).
     let provider_direction = spawn_provider_direction();
+    // The TUN session direction (12-12-iv): the applied documents
+    // feed the direction owner (the device + the phases + the loop
+    // ride the session thread — D-g21); the dispatch never waits
+    // (the channel, not the work — the 12-6b precedent).
+    let tun_direction = crate::tun_direction::spawn_tun_direction();
     let code = dispatch_loop(
         &mut client,
         &host,
         &ntp_sink,
         provider_direction.as_ref().map(|(sink, _)| sink),
+        &tun_direction.0,
     );
     // The worker exit closes the owner threads: the NTP handle is
     // stopped with the offset reset awaited (the parity deferred
@@ -147,6 +157,11 @@ fn run_on(pipe_name: &str) -> ExitCode {
         drop(provider_sink);
         let _ = provider_owner.join();
     }
+    // The TUN direction: the sink drops — the director ends, having
+    // stopped the session (the drain discipline lives in the driver:
+    // the adapter removal LAST), then joins.
+    drop(tun_direction.0);
+    let _ = tun_direction.1.join();
     code
 }
 
@@ -181,6 +196,7 @@ fn dispatch_loop(
     host: &RuntimeHost,
     ntp_sink: &std::sync::mpsc::Sender<NtpSettings>,
     provider_sink: Option<&ProviderApplySink>,
+    tun_direction: &TunDirectionHandle,
 ) -> ExitCode {
     loop {
         match client.next_server_message() {
@@ -190,16 +206,20 @@ fn dispatch_loop(
                 params,
             }) => {
                 let graceful = method == methods::CORE_SHUTDOWN;
-                let result = dispatch_command(host, &method, &params);
+                let result = dispatch_command(host, &method, &params, Some(tun_direction));
                 // NTP-направление (12-6b): после УСПЕШНОГО синх-пуша
                 // — извлечение настроек и отправка владельцу.
                 //KANAL-мгновенный: резолв НЕ блокирует диспетч
                 // (дедлайн `issue_command` 5 с на стороне службы).
                 // Провайдер-направление (12-9b): тот же триггер —
                 // применённый документ уходит владельцу цикла.
+                // TUN-направление (12-12-iv): тот же триггер —
+                // применённый документ уходит владельцу сессии
+                // (конфиг-гейты решает направление — воркер жив).
                 if method == CORE_CONFIG_SYNC_METHOD && result.is_ok() {
                     forward_ntp_settings(host, ntp_sink);
                     forward_provider_document(host, provider_sink);
+                    forward_tun_document(host, tun_direction);
                 }
                 let answer = match result {
                     Ok(value) => ClientMessage::command_result_ok(correlation_id, value),
@@ -286,6 +306,21 @@ fn forward_provider_document(host: &RuntimeHost, sink: Option<&ProviderApplySink
     let _ = sink.send(document);
 }
 
+/// The TUN session direction feed (12-12-iv): the applied document →
+/// the direction owner thread (ReCreate per generation; the config
+/// gates — tun-секция/`enable` — решает САМО направление: документ без
+/// tun-секции не поднимает сессию, воркер жив). No document applied
+/// yet → the feed stays silent. The send failure is the closed channel
+/// (the worker exit races the last answer) — never the answer's
+/// failure (the 12-6b precedent).
+fn forward_tun_document(host: &RuntimeHost, direction: &TunDirectionHandle) {
+    let Some(document) = host.document() else {
+        // До первого успешного пуша документа нет (честно).
+        return;
+    };
+    direction.push(document);
+}
+
 /// The worker's documented command subset (the contract §4/§8
 /// discipline: nothing outside this list executes — `UnknownMethod`).
 /// `core.ping`/`status.get`/`core.shutdown` take no params;
@@ -294,12 +329,13 @@ fn dispatch_command(
     host: &RuntimeHost,
     method: &str,
     params: &serde_json::Value,
+    tun: Option<&TunDirectionHandle>,
 ) -> Result<serde_json::Value, IpcError> {
     match method {
         methods::CORE_PING => Ok(serde_json::json!({
             "time_utc": rfc3339_utc(unix_secs_now()),
         })),
-        methods::STATUS_GET => Ok(worker_status()),
+        methods::STATUS_GET => Ok(worker_status(tun)),
         CORE_CONFIG_SYNC_METHOD => {
             let generation = params
                 .get("generation")
@@ -334,15 +370,32 @@ fn dispatch_command(
     }
 }
 
-/// The worker's honest lifecycle identity: modules stay `unavailable`
-/// until the runtime loops land (the snapshot reports what the worker
-/// actually owns — never fabricated states), and `service.hosted` is
-/// `true` because the worker runs under the hosted service. The config
-/// block stays absent: the pushed snapshot lives in the `RuntimeHost`
-/// (12-6a) and the status wire shape is unchanged (PROJECT decision 4
-/// — observability without a contract change).
-fn worker_status() -> serde_json::Value {
+/// The worker's honest lifecycle identity: the modules report what
+/// the worker ACTUALLY owns — never fabricated states. The LIVE TUN
+/// session direction (12-12-iv) flips `vpn`/`transport`/`dns`/`tun`
+/// to `running` WHILE the session loop executes (the components are
+/// really alive inside it); `dpi` stays `unavailable` (12-13 —
+/// честно). No direction (тестовая форма) / no session — every module
+/// `unavailable`. `service.hosted` is `true` (the worker runs under
+/// the hosted service). The config block stays absent: the pushed
+/// snapshot lives in the `RuntimeHost` (12-6a) and the status wire
+/// shape is unchanged (PROJECT decision 4 — observability without a
+/// contract change).
+fn worker_status(tun: Option<&TunDirectionHandle>) -> serde_json::Value {
+    let session_alive = tun.is_some_and(TunDirectionHandle::session_running);
+    worker_status_with_session(session_alive)
+}
+
+/// The pure status mapping (тестируемая серцевина): сессия живёт →
+/// `vpn`/`transport`/`dns`/`tun` — `running`, `dpi` — `unavailable`
+/// (12-13 — честно); иначе — все `unavailable`.
+fn worker_status_with_session(session_alive: bool) -> serde_json::Value {
     let unavailable = RuntimeModuleState::Unavailable.as_str();
+    let session_state = if session_alive {
+        RuntimeModuleState::Running.as_str()
+    } else {
+        unavailable
+    };
     serde_json::json!({
         "mode": "service",
         "core": {
@@ -351,11 +404,11 @@ fn worker_status() -> serde_json::Value {
             "instance_id": instance_id(),
         },
         "modules": {
-            "vpn": unavailable,
-            "transport": unavailable,
-            "dns": unavailable,
+            "vpn": session_state,
+            "transport": session_state,
+            "dns": session_state,
             "dpi": unavailable,
-            "tun": unavailable,
+            "tun": session_state,
         },
         "service": { "hosted": true },
     })
@@ -405,6 +458,7 @@ mod tests {
             &RuntimeHost::new(),
             methods::CORE_PING,
             &serde_json::json!({}),
+            None,
         )
         .expect("ping");
         let time = value
@@ -421,7 +475,9 @@ mod tests {
 
     #[test]
     fn status_reports_honest_unavailable_modules_and_hosting() {
-        let value = worker_status();
+        // Без живой сессии (тестовая форма: направления нет) — все
+        // модули честно `unavailable`.
+        let value = worker_status_with_session(false);
         assert_eq!(value["mode"], serde_json::json!("service"));
         for module in ["vpn", "transport", "dns", "dpi", "tun"] {
             assert_eq!(
@@ -444,11 +500,29 @@ mod tests {
         );
     }
 
+    /// Сессия живёт (признак направления) → `vpn`/`transport`/`dns`/
+    /// `tun` — `running`; `dpi` — честно `unavailable` (12-13).
+    #[test]
+    fn status_reports_running_while_the_session_lives() {
+        let value = worker_status_with_session(true);
+        for module in ["vpn", "transport", "dns", "tun"] {
+            assert_eq!(
+                value["modules"][module],
+                serde_json::json!("running"),
+                "{module}"
+            );
+        }
+        assert_eq!(value["modules"]["dpi"], serde_json::json!("unavailable"));
+        // Форма wire НЕ меняется (PROJECT решение 4).
+        assert_eq!(value["mode"], serde_json::json!("service"));
+        assert!(value.get("config").is_none());
+    }
+
     #[test]
     fn shutdown_answers_empty_and_foreign_methods_reject() {
         let host = RuntimeHost::new();
         assert_eq!(
-            dispatch_command(&host, methods::CORE_SHUTDOWN, &serde_json::json!({}))
+            dispatch_command(&host, methods::CORE_SHUTDOWN, &serde_json::json!({}), None)
                 .expect("shutdown"),
             serde_json::json!({})
         );
@@ -456,8 +530,8 @@ mod tests {
         // (config owns the service's A-side surface, 12-3b-ii) and a
         // truly foreign method both reject identically.
         for method in ["config.test", "no.such.method"] {
-            let error =
-                dispatch_command(&host, method, &serde_json::json!({})).expect_err("must reject");
+            let error = dispatch_command(&host, method, &serde_json::json!({}), None)
+                .expect_err("must reject");
             assert_eq!(error.code, ErrorCode::UnknownMethod, "{method}");
         }
     }
@@ -474,6 +548,7 @@ mod tests {
                 "generation": 7,
                 "config": "mode: rule\nmixed-port: 7890\n",
             }),
+            None,
         )
         .expect("sync");
         assert_eq!(value, serde_json::json!({ "applied_generation": 7 }));
@@ -490,7 +565,7 @@ mod tests {
             serde_json::json!({ "generation": "1", "config": "mode: rule\n" }),
             serde_json::json!({ "generation": 1, "config": 5 }),
         ] {
-            let error = dispatch_command(&host, CORE_CONFIG_SYNC_METHOD, &params)
+            let error = dispatch_command(&host, CORE_CONFIG_SYNC_METHOD, &params, None)
                 .expect_err("bad shape rejects");
             assert_eq!(error.code, ErrorCode::InvalidParams, "{params}");
         }
@@ -501,6 +576,7 @@ mod tests {
             &host,
             CORE_CONFIG_SYNC_METHOD,
             &serde_json::json!({ "generation": 2, "config": "mode: rule\nproxies: [\n" }),
+            None,
         )
         .expect_err("broken document rejects");
         assert_eq!(error.code, ErrorCode::InvalidParams);
@@ -559,6 +635,24 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         forward_ntp_settings_from(&document, &sender);
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn forward_tun_document_pushes_without_stalling() {
+        // 12-12-iv: фид — канал, не работа (диспетч НЕ ждёт сессию).
+        // Документ БЕЗ tun-секции: сессия-поток честно скапится на
+        // конфиг-гейте (ДО OS-эффектов — офлайн-безопасно); фид
+        // пушит и не блокируется.
+        let host = RuntimeHost::new();
+        host.apply_config(1, "mode: rule\n").expect("apply");
+        let (handle, owner) = crate::tun_direction::spawn_tun_direction();
+        handle.push(std::sync::Arc::new(
+            aeris_config::ConfigDocument::parse("mode: rule\n".to_owned()).expect("parse"),
+        ));
+        // Направление живёт; состояние честно IDLE (сессии нет).
+        assert!(!handle.session_running());
+        drop(handle);
+        let _ = owner.join();
     }
 
     #[test]

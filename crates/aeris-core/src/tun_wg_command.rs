@@ -164,7 +164,7 @@ fn select_wireguard_proxy<'a>(
 /// The wintun.dll resolution source (diagnostics label only — never
 /// the full path in the summary posture; the boundary errors carry it
 /// when they refuse).
-enum WintunSource {
+pub(crate) enum WintunSource {
     /// The `AERIS_WINTUN_DLL` diagnostic override (the live-gate
     /// precedent).
     Env,
@@ -205,7 +205,7 @@ fn wintun_pin_file(source: &str) -> Option<std::path::PathBuf> {
 /// store refuses (fail-closed). The `AERIS_WINTUN_DLL` env override stays
 /// unpinned by design — it is the documented diagnostics/live-gate
 /// precedent (the operator explicitly names the file).
-fn resolve_wintun_library() -> Result<(WintunLibrary, WintunSource), String> {
+pub(crate) fn resolve_wintun_library() -> Result<(WintunLibrary, WintunSource), String> {
     if let Some(path) = std::env::var_os("AERIS_WINTUN_DLL") {
         let library = WintunLibrary::load_from(std::path::Path::new(&path))
             .map_err(|err| format!("AERIS_WINTUN_DLL: {err}"))?;
@@ -235,7 +235,7 @@ fn resolve_wintun_library() -> Result<(WintunLibrary, WintunSource), String> {
 }
 
 impl WintunSource {
-    fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Env => "AERIS_WINTUN_DLL",
             Self::BesideExe => "executable directory",

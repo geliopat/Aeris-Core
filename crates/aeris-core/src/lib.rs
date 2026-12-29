@@ -292,6 +292,17 @@ pub mod worker_runtime;
 // mihomo config.go:910-912). TLS/транспорт/рантайм — вызывающая
 // сторона (прод-рецепт diagnostics.rs:259-282).
 pub mod node_composition;
+// 12-12-iv (стадия 4): направление ЖИВОЙ TUN-сессии в воркере —
+// третье направление-владелец (рецепт NTP 12-6b / провайдер 12-9b):
+// директор-поток (ReCreate по генерациям, стоп по закрытию канала)
+// + поток-сессии (D-g21: устройство и луп на ОДНОМ потоке):
+// конфиг-гейты → устройство (TOFU-пины — общий resolve_wintun_library)
+// → пробы → assemble_vpn_session → DNS-бундл → прод-диалер →
+// WorkerSession → drive_live_session. Честный статус-признак для
+// `worker_status` (форма wire НЕ меняется). Windows-only (пробы хоста
+// / иффейс-опс / WFP-сессия — Windows-поверхности).
+#[cfg(windows)]
+pub mod tun_direction;
 // 11-5: the sleep/network-switch recovery — the event seam
 // (NetworkEventSource, D-54) + the pure recovery plan (ARCHITECTURE §8:
 // configured resolver/policy/pools с ограниченными повторами, без
