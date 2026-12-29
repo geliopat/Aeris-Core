@@ -22,8 +22,9 @@
 //!
 //! Event Log queries run through [`run_ps_script`] (slice 12-6a-3): a
 //! temporary `.ps1` + `-File` — the `-Command` quoting collapses on
-//! XPath expressions with spaces (diagnosed empirically); the repeat
-//! push assertion is RecordId-fresh (a stale event cannot fake it).
+//! XPath expressions with spaces (diagnosed empirically). BOTH Event
+//! Log assertions are RecordId-fresh (slice 12-6a-3/12-6a-4): a stale
+//! event from a previous run cannot fake either of them.
 //!
 //! Implementation note (журнал 12-3c-iii): the lifecycle runs through
 //! the typed SCM API (advapi32), NOT shelled-out `sc.exe` — the nested
@@ -306,6 +307,23 @@ fn run_ps_script(script: &str) -> (String, String, bool) {
     )
 }
 
+/// The current maximum `RecordId` among the `AerisSvc` events (slice
+/// 12-6a-4): the freshness baseline for the Event Log assertions —
+/// RecordId grows monotonically within the log, so an event with a
+/// RecordId ABOVE the baseline was written AFTER the baseline was
+/// taken. A fresh/empty log yields 0 (any RecordId is fresher); the
+/// log never wraps within a gate budget.
+fn eventlog_recordid_baseline() -> u64 {
+    let (text, stderr, success) = run_ps_script(
+        "Get-WinEvent -LogName Application -FilterXPath \"*[System[Provider[@Name='AerisSvc']]]\" -MaxEvents 100 -ErrorAction SilentlyContinue | ForEach-Object { $_.RecordId }",
+    );
+    assert!(success, "the baseline query failed: {stderr}");
+    text.lines()
+        .filter_map(|line| line.trim().parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+}
+
 /// The repeat-push leg (slice 12-6a-2): a LOCAL config mutation via
 /// endpoint A (`rules.user.add` — the skeleton store starts at
 /// generation 1) must re-trigger the sync push. This is the
@@ -314,9 +332,8 @@ fn run_ps_script(script: &str) -> (String, String, bool) {
 /// message carries "generation 2" AND whose `RecordId` is FRESHER
 /// than the baseline taken before the mutation — RecordId grows
 /// monotonically within the log, so a stale "generation 2" from a
-/// PREVIOUS run can no longer satisfy it (the established
-/// latest-events caveat is closed HERE; [`verify_event_log`] keeps
-/// its own documented caveat).
+/// PREVIOUS run can no longer satisfy it (slice 12-6a-4 extends the
+/// same technique to [`verify_event_log`]).
 ///
 /// Bounded wait: the sync poll cadence is 250 ms; the budget covers a
 /// loaded machine. The queries run through [`run_ps_script`] (the
@@ -326,18 +343,9 @@ fn run_ps_script(script: &str) -> (String, String, bool) {
 /// empirically 29.12).
 fn verify_repeat_push() {
     // The RecordId baseline: the current maximum among the AerisSvc
-    // events BEFORE the mutation (a fresh log yields 0 — any RecordId
-    // is fresher; the log never wraps within a gate budget).
-    let baseline = {
-        let (text, stderr, success) = run_ps_script(
-            "Get-WinEvent -LogName Application -FilterXPath \"*[System[Provider[@Name='AerisSvc']]]\" -MaxEvents 100 -ErrorAction SilentlyContinue | ForEach-Object { $_.RecordId }",
-        );
-        assert!(success, "the baseline query failed: {stderr}");
-        text.lines()
-            .filter_map(|line| line.trim().parse::<u64>().ok())
-            .max()
-            .unwrap_or(0)
-    };
+    // events BEFORE the mutation (slice 12-6a-4: extracted into the
+    // shared helper — [`verify_event_log`] rides it too).
+    let baseline = eventlog_recordid_baseline();
 
     let mut client = harness_client();
     let added = client
@@ -396,25 +404,31 @@ fn verify_repeat_push() {
 /// Get-WinEvent accepts the SAME expression (verified empirically
 /// 29.12); read-only query, no log mutations.
 ///
-/// Caveat (the established pattern, kept here deliberately): the
-/// query scans the LATEST events of the source without a freshness
-/// window — an event id from a PREVIOUS gate run satisfies the
-/// assertion. For 1009 the FIRST gated run is the genuine proof (the
-/// id did not exist before 12-6a-1); the RecordId baseline technique
-/// of [`verify_repeat_push`] is the possible future refinement.
-fn verify_event_log() {
+/// Freshness (slice 12-6a-4): the assertion counts ONLY events whose
+/// `RecordId` is fresher than `baseline` (taken before the service
+/// started) — the established latest-events caveat is CLOSED here:
+/// an id from a PREVIOUS gate run can no longer satisfy it.
+fn verify_event_log(baseline: u64) {
     let (text, stderr, success) = run_ps_script(
-        "Get-WinEvent -LogName Application -FilterXPath \"*[System[Provider[@Name='AerisSvc']]]\" -MaxEvents 50 -ErrorAction Stop | ForEach-Object { $_.Id }",
+        "Get-WinEvent -LogName Application -FilterXPath \"*[System[Provider[@Name='AerisSvc']]]\" -MaxEvents 50 -ErrorAction Stop | ForEach-Object { \"{0}|{1}\" -f $_.RecordId, $_.Id }",
     );
     assert!(success, "Get-WinEvent query failed: {stderr}");
     let ids: Vec<u32> = text
         .lines()
-        .filter_map(|line| line.trim().parse().ok())
+        .filter_map(|line| {
+            let (record_id, id) = line.split_once('|')?;
+            let fresh = record_id
+                .trim()
+                .parse::<u64>()
+                .is_ok_and(|rid| rid > baseline);
+            fresh.then(|| id.trim().parse::<u32>().ok()).flatten()
+        })
         .collect();
     for id in [1000u32, 1002, 1009, 1001] {
         assert!(
             ids.contains(&id),
-            "Event Log missing id {id} (AerisSvc source): stdout={text}"
+            "Event Log missing FRESH id {id} (AerisSvc source, \
+             RecordId > {baseline}): stdout={text}"
         );
     }
 }
@@ -509,6 +523,11 @@ fn service_live_elevated_cycle() {
         }
         guard.armed = true;
 
+        // The freshness baseline for the Event Log assertions (slice
+        // 12-6a-4): taken BEFORE the service starts — everything the
+        // run writes is fresher (RecordId grows monotonically).
+        let log_baseline = eventlog_recordid_baseline();
+
         // Start + wait RUNNING: the bootstrap hosts endpoints A and B,
         // then the first StartCore flips SCM to RUNNING (ScmHooks).
         if StartServiceW(handle, 0, std::ptr::null()) == FALSE {
@@ -560,8 +579,9 @@ fn service_live_elevated_cycle() {
         assert_eq!(stopped.1, 0, "clean stop exit code: {:?}", stopped);
 
         // Event Log read-back (1001 is reported BEFORE the STOPPED
-        // transition — no race at this point).
-        verify_event_log();
+        // transition — no race at this point). The assertion counts
+        // ONLY the events THIS run wrote (freshness baseline).
+        verify_event_log(log_baseline);
 
         // Delete + stand the guard down; the deletion completes when the
         // last handle closes.
