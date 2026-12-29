@@ -12,6 +12,13 @@
 //!   over the loaded strategies, the geo-cache reload composition and
 //!   the BundleReader seam (the D-54 injection seams default to
 //!   production; the этап-12 boundary rides the update cycle).
+//! - [`deferred_apply`]: the deferred group-field application + the
+//!   health-check execution composition (11-4b, D-45 п.3/п.6
+//!   рантайм-применение) — the dialer-proxy chain plan over the
+//!   compiled group set (cycle fail-closed, payload-free errors), the
+//!   chain dial seam (D-54) and the group health rounds over the
+//!   UrlProber seam; the age-secret-key/NTP boundaries are documented,
+//!   the runtime dial cycle + the health timer loop ride этап 12.
 //! - [`core_root`]: the lifecycle composition root (11-1b, P3-E) —
 //!   the independent VPN/DNS/DPI cycles (SPEC §4:43), the serialized
 //!   operations (ARCHITECTURE §1), the per-module state machine and
@@ -113,6 +120,14 @@ pub mod assembly;
 // D-54 injection seams (vehicle dispatch, geo validation, proxy parser)
 // default to production.
 pub mod provider_runtime;
+// 11-4b (D-45 п.3/п.6 рантайм-применение): the deferred group-field
+// application + the health-check execution composition — the dialer-proxy
+// chain plan over the compiled group set (cycle fail-closed), the chain
+// dial seam (D-54) and the group health rounds over the UrlProber seam.
+// Platform-neutral pure composition (the assembly/provider_runtime
+// precedent); the runtime dial cycle + the health timer loop ride этап 12
+// (the module Boundaries).
+pub mod deferred_apply;
 // 11-1b (P3-E): the lifecycle composition root — the independent
 // VPN/DNS/DPI cycles (SPEC §4:43), the operation serialization
 // (ARCHITECTURE §1), the state machine + the best-effort shutdown
