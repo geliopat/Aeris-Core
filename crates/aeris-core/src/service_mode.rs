@@ -1,0 +1,346 @@
+//! Stage 12 (slice 12-3b) — the core service mode: the worker side of
+//! endpoint B (IPC-CONTRACT §4, `\\.\pipe\aeris.core.v1`).
+//!
+//! [`run`] is the entry point behind `aeris-core.exe service` (launched
+//! by `AerisSvc`; D-62 — service and core are different processes). The
+//! worker:
+//!
+//! 1. connects to endpoint B presenting [`ClientKind::Core`] (the
+//!    channel rejects every other identity — contract §4; the OS DACL
+//!    already narrows the pipe to SYSTEM, contract §1 п.2);
+//! 2. registers with `core.register` carrying the contract version
+//!    negotiated on `Hello` (§7 cross-check — a contradiction ends the
+//!    session; the service records the reason for its safe-mode wiring,
+//!    slice 12-3c);
+//! 3. dispatches service-issued commands until the session ends:
+//!    - `core.ping` → `{ time_utc }` (the SAME wire shape as endpoint
+//!      A — one formatting source: `aeris_ipc::dispatch::rfc3339_utc`);
+//!    - `status.get` → the worker's honest lifecycle identity (all
+//!      modules `unavailable` until the runtime loops land;
+//!      `service.hosted: true` — the worker runs under the hosted
+//!      service). The config block is deliberately absent: config/
+//!      generation state is the service's A-side surface (12-3b-ii
+//!      composition), never the worker's;
+//!    - `core.shutdown` → `{}` answered first, then a graceful exit;
+//!    - anything else → [`ErrorCode::UnknownMethod`] (the worker
+//!      executes nothing outside its documented subset — the
+//!      contract §1/§9 discipline: no arbitrary commands).
+//!
+//! # Exit codes (the supervisor restart discipline, slice 12-3a)
+//!
+//! - `0` — graceful shutdown (`core.shutdown` answered and delivered);
+//! - `1` — endpoint B unreachable, registration rejected, or the
+//!   session ended unexpectedly (the service supervises the restart;
+//!   the safe-mode wiring for version incompatibility lands in 12-3c).
+//!
+//! # Skeleton boundaries (honest, not silently missing)
+//!
+//! - No capabilities are requested or used: the B channel grants none —
+//!   the service process IS the privilege boundary (contract §4);
+//! - The dispatch loop is single-threaded blocking (the `IpcClient`
+//!   shape); request deadlines are the service's side (`issue_command`
+//!   timeout — a slow worker fails the service command, it never blocks
+//!   the service beyond its deadline);
+//! - The runtime loops (VPN/DNS/DPI cycles) are NOT wired in this mode
+//!   yet — `status.get` reports `unavailable` honestly (the SYS-01
+//!   boundary rides 12-3c+);
+//! - The worker issues no beats (`Ping`); the service's `Pong` answers
+//!   are ignored defensively.
+
+use aeris_ipc::client::{ClientOptions, IpcClient};
+use aeris_ipc::contract::{
+    CORE_REGISTER_METHOD, ClientKind, ClientMessage, ErrorCode, IpcError,
+    SUPPORTED_CONTRACT_VERSIONS, ServerMessage, methods,
+};
+use aeris_ipc::core_channel::CORE_PIPE_NAME;
+use aeris_ipc::dispatch::rfc3339_utc;
+use aeris_ipc::runtime::RuntimeModuleState;
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Runs the endpoint-B worker until the session ends. The entry point
+/// behind `aeris-core.exe service` (Windows-only: the control channel
+/// is a named pipe).
+pub fn run() -> ExitCode {
+    run_on(CORE_PIPE_NAME)
+}
+
+/// The worker loop against `pipe_name` (the integration tests inject a
+/// loopback endpoint; production uses [`CORE_PIPE_NAME`]).
+fn run_on(pipe_name: &str) -> ExitCode {
+    let options = ClientOptions {
+        kind: ClientKind::Core,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        name: Some(format!("aeris-core-worker:{}", std::process::id())),
+        // The B channel grants no capabilities: the service process is
+        // the privilege boundary (contract §4).
+        capabilities: vec![],
+        contract_versions: SUPPORTED_CONTRACT_VERSIONS.to_vec(),
+    };
+    let mut client = match IpcClient::connect(pipe_name, &options) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("aeris-core: service mode cannot reach endpoint B: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // §7 cross-check: register with the version negotiated on Hello —
+    // a contradiction ends the session (the service records the reason
+    // for its safe-mode wiring, 12-3c).
+    let negotiated = client.hello().contract_version;
+    let register = serde_json::json!({
+        "contract_version": negotiated,
+        "core_version": env!("CARGO_PKG_VERSION"),
+        "worker_id": format!("pid:{}", std::process::id()),
+    });
+    if let Err(error) = client.invoke(CORE_REGISTER_METHOD, register) {
+        eprintln!("aeris-core: service mode registration rejected: {error}");
+        return ExitCode::FAILURE;
+    }
+    // Dispatch until the session ends (the service supervises restarts).
+    loop {
+        match client.next_server_message() {
+            Ok(ServerMessage::Command {
+                correlation_id,
+                method,
+                params,
+            }) => {
+                let graceful = method == methods::CORE_SHUTDOWN;
+                let answer = match dispatch_command(&method, &params) {
+                    Ok(value) => ClientMessage::command_result_ok(correlation_id, value),
+                    Err(error) => ClientMessage::command_result_err(correlation_id, error),
+                };
+                // The answer goes out BEFORE any exit: the service must
+                // observe the `core.shutdown` result, not a bare drop.
+                if client.send(&answer).is_err() {
+                    eprintln!("aeris-core: service mode lost endpoint B while answering {method}");
+                    return ExitCode::FAILURE;
+                }
+                if graceful {
+                    return ExitCode::SUCCESS;
+                }
+            }
+            // The worker issues no beats; a Pong means the service
+            // answered a frame it never received — ignore defensively.
+            Ok(ServerMessage::Pong { .. }) => {}
+            // Any other server frame (Result/Event/HelloOk/HelloReject)
+            // after registration is a protocol violation on this channel
+            // (contract §5.1 — the worker answers commands with
+            // CommandResult only); the session ends either way.
+            Ok(_) => {
+                eprintln!(
+                    "aeris-core: service mode protocol violation on endpoint B; the session ends"
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(error) => {
+                eprintln!("aeris-core: service mode endpoint B session ended: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+}
+
+/// The worker's documented command subset (the contract §4/§8
+/// discipline: nothing outside this list executes — `UnknownMethod`).
+/// Params stay ignored for the subset, mirroring the endpoint-A
+/// dispatcher (`core.ping`/`status.get`/`core.shutdown` take none).
+fn dispatch_command(
+    method: &str,
+    _params: &serde_json::Value,
+) -> Result<serde_json::Value, IpcError> {
+    match method {
+        methods::CORE_PING => Ok(serde_json::json!({
+            "time_utc": rfc3339_utc(unix_secs_now()),
+        })),
+        methods::STATUS_GET => Ok(worker_status()),
+        methods::CORE_SHUTDOWN => Ok(serde_json::json!({})),
+        _ => Err(IpcError::new(
+            ErrorCode::UnknownMethod,
+            format!("the service-mode worker does not execute {method}"),
+        )),
+    }
+}
+
+/// The worker's honest lifecycle identity: modules stay `unavailable`
+/// until the runtime loops land (the snapshot reports what the worker
+/// actually owns — never fabricated states), and `service.hosted` is
+/// `true` because the worker runs under the hosted service. The config
+/// block is deliberately absent (the service's A-side surface owns it).
+fn worker_status() -> serde_json::Value {
+    let unavailable = RuntimeModuleState::Unavailable.as_str();
+    serde_json::json!({
+        "mode": "service",
+        "core": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "core_version": env!("CARGO_PKG_VERSION"),
+            "instance_id": instance_id(),
+        },
+        "modules": {
+            "vpn": unavailable,
+            "transport": unavailable,
+            "dns": unavailable,
+            "dpi": unavailable,
+            "tun": unavailable,
+        },
+        "service": { "hosted": true },
+    })
+}
+
+/// A per-run worker instance id (the `core_channel` shape: pid-nanos —
+/// diagnostics only, never an identity boundary).
+fn instance_id() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    )
+}
+
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aeris_ipc::core_channel::{CoreChannelOptions, CoreChannelServer};
+    use aeris_ipc::winpipe::test_api_dacl_sddl;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    static PIPE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// Unique pipe name per test (parallel-safe loopback; the prefix
+    /// differs from the `core_channel` tests' — different binaries, but
+    /// the discipline keeps names distinct everywhere).
+    fn test_pipe_name() -> String {
+        let n = PIPE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!(r"\\.\pipe\aeris.core.test.w{n}")
+    }
+
+    #[test]
+    fn ping_answers_the_endpoint_a_wire_shape() {
+        let value = dispatch_command(methods::CORE_PING, &serde_json::json!({})).expect("ping");
+        let time = value
+            .get("time_utc")
+            .and_then(|value| value.as_str())
+            .expect("time_utc");
+        // RFC 3339 UTC shape (YYYY-MM-DDTHH:MM:SSZ) — the same source
+        // formats the endpoint-A answers (one wire shape, §4).
+        assert_eq!(time.len(), 20, "{time}");
+        assert!(time.ends_with('Z'), "{time}");
+        assert_eq!(&time[4..5], "-", "{time}");
+        assert_eq!(&time[10..11], "T", "{time}");
+    }
+
+    #[test]
+    fn status_reports_honest_unavailable_modules_and_hosting() {
+        let value = worker_status();
+        assert_eq!(value["mode"], serde_json::json!("service"));
+        for module in ["vpn", "transport", "dns", "dpi", "tun"] {
+            assert_eq!(
+                value["modules"][module],
+                serde_json::json!("unavailable"),
+                "{module}"
+            );
+        }
+        assert_eq!(value["service"]["hosted"], serde_json::json!(true));
+        // The config block stays the service's surface — the worker
+        // never fabricates generation/profile state.
+        assert!(value.get("config").is_none());
+        // The instance id carries the worker pid shape.
+        assert!(
+            value["core"]["instance_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(&format!("{}-", std::process::id()))),
+            "{:?}",
+            value["core"]["instance_id"]
+        );
+    }
+
+    #[test]
+    fn shutdown_answers_empty_and_foreign_methods_reject() {
+        assert_eq!(
+            dispatch_command(methods::CORE_SHUTDOWN, &serde_json::json!({})).expect("shutdown"),
+            serde_json::json!({})
+        );
+        // A lifecycle-allowlisted method outside the worker subset
+        // (config owns the service's A-side surface, 12-3b-ii) and a
+        // truly foreign method both reject identically.
+        for method in ["config.test", "no.such.method"] {
+            let error = dispatch_command(method, &serde_json::json!({})).expect_err("must reject");
+            assert_eq!(error.code, ErrorCode::UnknownMethod, "{method}");
+        }
+    }
+
+    #[test]
+    fn worker_round_trip_over_a_real_endpoint_b() {
+        let pipe_name = test_pipe_name();
+        let server = CoreChannelServer::start(
+            CoreChannelOptions::new()
+                .with_pipe_name(pipe_name.clone())
+                .with_sddl(test_api_dacl_sddl()),
+        )
+        .expect("start");
+        let worker_pipe = pipe_name.clone();
+        let worker = std::thread::spawn(move || run_on(&worker_pipe));
+
+        // Registration: the worker presents the negotiated version (§7).
+        assert!(server.wait_registration(Duration::from_secs(5)).is_some());
+        let registration = server.registration().expect("registered");
+        assert!(
+            registration.worker_id.starts_with("pid:"),
+            "{}",
+            registration.worker_id
+        );
+        assert_eq!(registration.contract_version, 1);
+
+        // The documented subset answers over the real channel.
+        let ping = server
+            .issue_command(
+                methods::CORE_PING,
+                serde_json::json!({}),
+                Duration::from_secs(5),
+            )
+            .expect("ping");
+        assert!(ping.get("time_utc").is_some(), "{ping}");
+        let status = server
+            .issue_command(
+                methods::STATUS_GET,
+                serde_json::json!({}),
+                Duration::from_secs(5),
+            )
+            .expect("status");
+        assert_eq!(status["service"]["hosted"], serde_json::json!(true));
+        assert_eq!(status["modules"]["vpn"], serde_json::json!("unavailable"));
+
+        // Foreign methods reject with the stable code.
+        let unknown = server
+            .issue_command(
+                "no.such.method",
+                serde_json::json!({}),
+                Duration::from_secs(5),
+            )
+            .expect_err("unknown method");
+        assert_eq!(unknown.code, ErrorCode::UnknownMethod);
+
+        // Shutdown: the answer is delivered, then the worker exits 0.
+        let shutdown = server
+            .issue_command(
+                methods::CORE_SHUTDOWN,
+                serde_json::json!({}),
+                Duration::from_secs(5),
+            )
+            .expect("shutdown");
+        assert_eq!(shutdown, serde_json::json!({}));
+        assert_eq!(worker.join().expect("worker join"), ExitCode::SUCCESS);
+        server.shutdown();
+    }
+}

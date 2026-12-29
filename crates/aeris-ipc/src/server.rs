@@ -434,6 +434,10 @@ impl Session {
                 self.handle_subscription(correlation_id, &requested, false);
                 true
             }
+            // Endpoint-B-only variant (the service never issues a Command
+            // on endpoint A): a CommandResult here is a protocol violation
+            // (contract §5.1 — the session ends).
+            ClientMessage::CommandResult { .. } => false,
         }
     }
 

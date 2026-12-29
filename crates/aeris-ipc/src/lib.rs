@@ -15,6 +15,8 @@ pub mod runtime;
 #[cfg(windows)]
 pub mod client;
 #[cfg(windows)]
+pub mod core_channel;
+#[cfg(windows)]
 pub mod server;
 #[cfg(windows)]
 pub mod winpipe;

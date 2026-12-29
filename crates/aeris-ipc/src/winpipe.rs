@@ -163,6 +163,21 @@ const DISCONNECT_WAIT_SLICE: Duration = Duration::from_millis(50);
 /// safety net rather than an expected wait.
 const DISCONNECT_REAP: Duration = Duration::from_secs(1);
 
+/// Slice length for the pending-read wait in `read_frame`. Keeps
+/// `request_close` an authoritative interrupt against the shutdown race: a
+/// `cancel_io` that lands between the entry `is_closed` check and the
+/// ReadFile issuance finds no pending operation, and an unbounded wait would
+/// then wedge the session forever (observed: the accept thread running the
+/// session inline never closed the handle, blocking the peer's reads).
+/// Each slice boundary re-checks `closed`, so shutdown latency stays
+/// bounded by one slice while idle sessions cost only a cheap wakeup.
+const READ_WAIT_SLICE_MS: u32 = 250;
+
+/// Safety-net reap of a self-cancelled read at shutdown; the kernel signals
+/// the aborted operation promptly, this only bounds the worst case (the
+/// `DISCONNECT_REAP` rationale).
+const READ_CANCEL_REAP_MS: u32 = 500;
+
 /// A connected or listening server pipe instance (one client connection).
 ///
 /// The handle is opened with `FILE_FLAG_OVERLAPPED`: a pending synchronous
@@ -256,9 +271,34 @@ impl ServerPipe {
                 unsafe { CloseHandle(event) };
                 return classify_pipe_error(immediate_error);
             }
-            // SAFETY: `event` is a live handle; the wait ends when the read
-            // completes or cancel_io aborts it (which signals the event).
-            unsafe { WaitForSingleObject(event, u32::MAX) };
+            // The wait is sliced (not `u32::MAX`) so `request_close` stays an
+            // authoritative interrupt against the shutdown race: a `cancel_io`
+            // that lands between the entry `is_closed` check and the ReadFile
+            // issuance finds no pending operation, and an unbounded wait would
+            // then wedge the session forever (the accept thread runs the
+            // session inline, so a wedged read also keeps the pipe handle
+            // open and blocks the peer's reads). Each slice boundary
+            // re-checks `closed`; when set, the pending operation is
+            // cancelled and reaped so no I/O outlives the OVERLAPPED storage
+            // on this stack frame.
+            loop {
+                // SAFETY: `event` is a live handle; every wait is bounded by
+                // one slice, so the loop cannot outlive a shutdown.
+                if self.is_closed() {
+                    // SAFETY: the handle belongs to this instance; cancel
+                    // first so the aborted operation signals the event.
+                    unsafe { CancelIoEx(self.handle, std::ptr::null_mut()) };
+                    let _ = unsafe { WaitForSingleObject(event, READ_CANCEL_REAP_MS) };
+                    unsafe { CloseHandle(event) };
+                    return ReadOutcome::Closed;
+                }
+                // SAFETY: `event` is a live handle; the wait ends when the
+                // read completes, cancel_io aborts it, or one slice expires.
+                let wait = unsafe { WaitForSingleObject(event, READ_WAIT_SLICE_MS) };
+                if wait != WAIT_TIMEOUT {
+                    break;
+                }
+            }
             let mut completed: u32 = 0;
             // SAFETY: `overlapped` is the same live value passed to ReadFile;
             // the event has signaled, so bWait=0 just retrieves the result.
@@ -828,6 +868,15 @@ pub fn default_api_dacl_sddl() -> String {
         sddl.push(')');
     }
     sddl
+}
+
+/// DACL for endpoint B (contract §4): SYSTEM only. The service↔core
+/// control channel must be unreachable for every other identity —
+/// compromise of a user process must not reach core control around the
+/// service (contract §1 п.2). No console-session grant, no test variant
+/// in the production path.
+pub fn core_dacl_sddl() -> String {
+    String::from("D:(A;;GA;;;SY)")
 }
 
 /// Builds a test DACL that additionally grants the current process user, so

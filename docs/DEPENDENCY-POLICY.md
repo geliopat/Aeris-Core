@@ -790,3 +790,32 @@ Kill Switch (`aeris-core::killswitch_startup`, `WfpStartupDriver`)
 - `cargo deny check` (advisories/bans/licenses/sources) — exit 0
   (29.12); новых внешних лицензий не появилось (пины учтены ранее).
 
+## Учёт ребра `aeris-service → aeris-ipc` (этап 12, подсрез 12-3b)
+
+Подсрез 12-3b-i (канал служба↔ядро, endpoint B): служба хостит
+`\\.\pipe\aeris.core.v1` (`aeris_ipc::core_channel::CoreChannelServer`,
+DACL SYSTEM-only, IPC-CONTRACT §4) и запускает воркер ядра с
+аргументом `service` (D-62: Separate-процесс). Ребро `cfg(windows)`:
+весь клиентский/серверный surface `aeris-ipc` (named pipes)
+платформенно гейтнут Windows.
+
+| Ребро | Пин | Обоснование |
+|---|---|---|
+| `aeris-service → aeris-ipc` | `=0.1.0` (path), `cfg(windows)` | хостинг endpoint B (`CoreChannelServer`) и диагностика регистрации воркера; тот же пин, что ребро `aeris-core → aeris-ipc` (срез 12-1b) |
+
+**НОЛЬ новых узлов графа**: `git diff -- Cargo.lock` — ровно одна
+добавленная строка: зависимость `aeris-ipc 0.1.0` в пакете
+`aeris-service` (узел живёт в графе с IPC-скелета, PR #12). Версии не
+изменились, новых внешних лицензий нет.
+
+Примечания:
+
+- **Ациклично**: `aeris-ipc` не зависит от `aeris-service` (направление
+  service → ipc; прецедент 12-1b `aeris-core → aeris-ipc`).
+- **Слойность**: `aeris-service` по-прежнему не зависит от доменных
+  крейтов; `aeris-ipc` — IPC/контрактный крейт, не доменный (прецедент:
+  `aeris-core` зависит от него с 12-1b).
+- **MSRV**: `aeris-ipc` — workspace-крейт (MSRV 1.89); новых пинов нет.
+- `cargo deny check` (advisories/bans/licenses/sources) — см. гейты
+  подсреза 12-3b (жинал `handoff-A43/plan_stage12.md`).
+

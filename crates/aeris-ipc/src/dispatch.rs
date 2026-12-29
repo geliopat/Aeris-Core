@@ -527,7 +527,11 @@ fn rules_user_remove(ctx: &DispatchContext, params: &Value) -> Result<Value, Ipc
 // ---------------------------------------------------------------------------
 
 /// Converts a Unix timestamp to an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
-fn rfc3339_utc(unix_secs: u64) -> String {
+///
+/// Public (slice 12-3b): the core's service-mode dispatcher answers
+/// `core.ping` over endpoint B with the SAME wire shape as endpoint A
+/// (`{ time_utc }`) — one formatting source for both channels.
+pub fn rfc3339_utc(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let secs_of_day = unix_secs % 86_400;
     let (year, month, day) = civil_from_days(days);

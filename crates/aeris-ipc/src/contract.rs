@@ -279,6 +279,17 @@ pub enum ClientMessage {
     Ping {
         correlation_id: u64,
     },
+    /// Answer to a [`ServerMessage::Command`] (endpoint B only: the core
+    /// answers a service-issued command; additive v1 variant, contract
+    /// §5.1/§4 — endpoint-A sessions never see it).
+    CommandResult {
+        correlation_id: u64,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<IpcError>,
+    },
 }
 
 /// Server-to-client envelope (contract §5.1).
@@ -303,6 +314,14 @@ pub enum ServerMessage {
     Pong {
         correlation_id: u64,
     },
+    /// A command issued to the worker (endpoint B only: the service asks
+    /// the core to execute an allowlisted method; additive v1 variant,
+    /// contract §5.1/§4 — answered with [`ClientMessage::CommandResult`]).
+    Command {
+        correlation_id: u64,
+        method: String,
+        params: serde_json::Value,
+    },
 }
 
 impl ServerMessage {
@@ -323,7 +342,45 @@ impl ServerMessage {
             error: Some(error),
         }
     }
+
+    /// A service→core command frame (endpoint B, contract §4).
+    pub fn command(correlation_id: u64, method: &str, params: serde_json::Value) -> Self {
+        Self::Command {
+            correlation_id,
+            method: method.to_owned(),
+            params,
+        }
+    }
 }
+
+impl ClientMessage {
+    /// A successful core→service command answer (endpoint B, contract §4).
+    pub fn command_result_ok(correlation_id: u64, result: serde_json::Value) -> Self {
+        Self::CommandResult {
+            correlation_id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    /// A failed core→service command answer (endpoint B, contract §4).
+    pub fn command_result_err(correlation_id: u64, error: IpcError) -> Self {
+        Self::CommandResult {
+            correlation_id,
+            ok: false,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// The endpoint-B registration method (contract §4: «первая команда
+/// канала — регистрация worker'а (`core.register`)»; §7: the core
+/// reports its contract version here). Deliberately OUTSIDE the
+/// `methods` allowlist: it exists only on the service↔core channel B
+/// and endpoint A rejects it as `unknown_method`.
+pub const CORE_REGISTER_METHOD: &str = "core.register";
 
 /// Method allowlist of contract v1 (contract §8). Methods outside this list
 /// are rejected with `unknown_method`; the server never executes arbitrary

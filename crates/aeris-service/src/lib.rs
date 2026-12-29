@@ -14,11 +14,15 @@
 //!   injectable launcher/process surface so the loop is unit-testable
 //!   without spawning real processes;
 //! - [`scm`] (Windows only) — ServiceMain/dispatcher/control-handler FFI
-//!   over `windows-sys` (already pinned in the graph; no new nodes).
+//!   over `windows-sys` (already pinned in the graph; no new nodes) +
+//!   endpoint-B hosting and the core worker launch (slice 12-3b).
 //!
-//! Honest skeleton status: endpoint A/B hosting and the core service mode
-//! land in slices 12-3b/12-3c (IPC-CONTRACT §1 service mode). This slice
-//! delivers the lifecycle skeleton only.
+//! Honest skeleton status: endpoint-B hosting landed with slice 12-3b
+//! (the service hosts `\\.\pipe\aeris.core.v1`, launches
+//! `aeris-core.exe service`, logs registrations to stderr); still open:
+//! endpoint-A hosting + lifecycle routing (12-3b-ii), the Event Log
+//! writer, DACL re-derivation and the safe-mode wiring for version
+//! incompatibility (12-3c) — IPC-CONTRACT §1 service mode.
 
 pub mod policy;
 pub mod supervisor;

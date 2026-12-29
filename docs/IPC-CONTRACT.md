@@ -70,7 +70,7 @@ Endpoint A (сервер размещает через `CreateNamedPipeW` с `SE
 - при смене консольной сессии (логон/логаут) служба перевычисляет DACL и пересоздаёт pipe; открытые сессии клиентов закрываются с событием `session.reset` (клиент переподключается);
 - если консольная сессия недоступна — DACL только SYSTEM/Administrators (headless-поведение, раздел 1).
 
-Endpoint B: DACL только `SYSTEM`. Ядро подключается до получения каких-либо команд; первая команда канала — регистрация worker'а (`core.register`).
+Endpoint B: DACL только `SYSTEM` (`D:(A;;GA;;;SY)` — ослабленных вариантов в продакшн-пути нет; тесты используют явный тест-DACL). Хостится ТОЛЬКО в SCM-режиме службы (foreground-режим B не хостит). Ядро подключается до получения каких-либо команд; handshake требует `kind=Core` (иная идентичность — отказ `policy`); первая команда канала — регистрация worker'а (`core.register`), несущая контрактную версию с перекрёстной сверкой против версии, согласованной на `Hello` (§7). Несовместимость → причина фиксируется каналом (`CoreChannelServer::version_mismatch_reason()`), сессия ядра завершается; служба не запускает ядро дальше safe-цикла (проводка в супервизор — 12-3c, ARCHITECTURE §8). Команды канала сериализуются (одна in-flight, ARCHITECTURE §1); команда без ответа по истечении дедлайна → `Timeout` без разрыва сессии (ограничение skeleton: `Cancel` по B пока не существует).
 
 Аутентификация на прикладном уровне:
 
@@ -94,6 +94,7 @@ Client → Server:
   Subscribe   { correlation_id: u64, streams: [string] }
   Unsubscribe { correlation_id: u64, streams: [string] }
   Ping    { correlation_id: u64 }
+  CommandResult { correlation_id: u64, ok: bool, result?: Value, error?: Error }  // только endpoint B
 
 Server → Client:
   HelloOk     { contract_version: u8, server: { kind, version, core_version, mode, instance_id }, granted_capabilities: [string], streams: [string] }
@@ -101,7 +102,10 @@ Server → Client:
   Result      { correlation_id: u64, ok: bool, result?: Value, error?: Error }
   Event       { stream: string, seq: u64, payload: Value }
   Pong        { correlation_id: u64 }
+  Command     { correlation_id: u64, method: string, params: Value }              // только endpoint B
 ```
+
+Аддитивные варианты v1 для endpoint B (срез 12-3b; additive-эволюция внутри v1 разрешена §7): `Command` (служба → ядро) и `CommandResult` (ядро → служба) — протокол управления каналом служба↔ядро. Сессии endpoint A эти варианты не получают и не принимают: A-сервер считает `CommandResult` протокольным нарушением (сессия завершается), A-клиент считает `Command` протокольной ошибкой в `await_result`. Метод `core.register` — ВНЕ allowlist `methods::ALL` (существует только на канале B; endpoint A отвергает его как `unknown_method`).
 
 Правила строгости (версионирование схемы):
 
@@ -170,6 +174,15 @@ Error {
 | `status.get` | — | `{ core: {...}, modules: { vpn, dns, dpi, tun: state }, service: {...} }` | read |
 | `core.shutdown` | `{ reason }` | ok | admin |
 
+Примечание service-режима (срез 12-3b): воркер ядра (`aeris-core.exe
+service`, endpoint B) отвечает на `status.get` честным снимком своего
+владения: все модули `unavailable` до подключения рантайм-лупов,
+`service.hosted: true`; блок `config` воркер НЕ отдаёт — состояние
+конфигурации/generation принадлежит A-поверхности службы
+(12-3b-ii: служба хостит `ProfileStore`, пересылает в ядро только
+lifecycle-методы). `core.ping`/`core.shutdown` — та же wire-форма, что
+на endpoint A (единый источник форматирования времени).
+
 ### 8.2 Конфигурация (связь с aeris-config)
 
 | Метод | Params | Result | Cap |
@@ -225,7 +238,7 @@ Error {
 
 - Trust boundaries: untrusted GUI/CLI (console user), privileged service `AerisSvc` (LocalSystem) as the single trusted front door in service mode; core `aeris-core.exe` reachable only via SYSTEM-only pipe B; standalone core hosts the same client contract with explicit "privileged features unavailable" reporting.
 - Transport: message-mode Named Pipes, versioned names (`aeris.api.v1`, `aeris.core.v1`), 4 MiB frame cap, bounded accept queue. ACL enforced by the OS DACL: SYSTEM + Administrators + console-session user SID; re-derived on session change.
-- Wire format: MessagePack envelopes (Hello/Invoke/Cancel/Subscribe/Ping vs HelloOk/HelloReject/Result/Event/Pong) with correlation ids, typed errors without secrets (redaction rules), strict enum/method allowlist, additive-only field evolution within v1.
+- Wire format: MessagePack envelopes (Hello/Invoke/Cancel/Subscribe/Ping vs HelloOk/HelloReject/Result/Event/Pong) with correlation ids, typed errors without secrets (redaction rules), strict enum/method allowlist, additive-only field evolution within v1. The service↔core control channel B adds the additive `Command`/`CommandResult` pair (slice 12-3b); endpoint-A sessions neither receive nor accept them.
 - Reliability: client deadlines (15 s default), server execution deadlines, cancellation via correlation id, heartbeat, two event lanes (control immediate, bulk drop-oldest with dropped-counter), exponential-backoff reconnect without session resume in v1, graceful GUI degradation. Deadlines, heartbeat and automatic reconnect are contract design not enforced in the skeleton (see the skeleton status note in §6); cancellation and the two-lane backpressure are enforced.
 - Versioning: independent contract versions, handshake negotiation, empty intersection → `version_mismatch` + offline degradation; GUI↔core↔service compatibility rules table; external Clash REST/WS JSON surface (loopback, token, remote off) is a separate stage-12 contract.
 - v1 vertical slice: lifecycle (`core.ping`, `status.get`, `core.shutdown`), configuration bound to `aeris-config` ProfileStore (generation-conflict semantics, user rules preserved, rollback), event streams (`status`, `errors`, `config`, `traffic`, `aggregates`), unified sanitized error codes.

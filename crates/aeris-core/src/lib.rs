@@ -153,6 +153,15 @@ pub mod core_root;
 // состояния модулей через общий хэндл рута. Платформенно-нейтральный
 // рендеринг снимка (границы: transport/tun — стадия 3, service — 12-3).
 pub mod ipc_status;
+// Этап 12 (срез 12-3b): worker-сторона канала B — service-режим ядра
+// (`aeris-core.exe service`, запускается AerisSvc): подключение к
+// endpoint B, `core.register` (§7 сверка версии с согласованной на
+// Hello), диспетчеризация команд до обрыва сессии (core.ping /
+// status.get / core.shutdown; неизвестный метод → UnknownMethod).
+// Windows-only: клиентская часть aeris-ipc (named pipes) платформенно
+// недоступна (модульный прецедент zapret_runtime).
+#[cfg(windows)]
+pub mod service_mode;
 // Этап 12 (срез 12-2b, D-60 решение 4): локальные диагностики
 // (config check / connect / resolve) — перенесены из скаффолд-бинаря
 // БЕЗ изменения поведения; оба бинаря (скаффолд `aeris-core.exe` и

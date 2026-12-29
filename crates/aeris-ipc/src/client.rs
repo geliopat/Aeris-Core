@@ -178,6 +178,15 @@ impl IpcClient {
                 // Results for other ids and stray Pongs cannot occur on a
                 // single-connection client; ignore defensively.
                 ServerMessage::Result { .. } | ServerMessage::Pong { .. } => continue,
+                // A Command frame is endpoint-B-only (the service issues it
+                // to the core worker); an endpoint-A client treats it as a
+                // protocol violation.
+                ServerMessage::Command { .. } => {
+                    return Err(IpcError::new(
+                        ErrorCode::Protocol,
+                        "unexpected command frame on the client channel",
+                    ));
+                }
                 ServerMessage::HelloOk(_) | ServerMessage::HelloReject(_) => {
                     return Err(IpcError::new(
                         ErrorCode::Protocol,
@@ -237,6 +246,21 @@ impl IpcClient {
     /// Returns and clears events buffered while reading.
     pub fn drain_events(&mut self) -> Vec<ServerMessage> {
         std::mem::take(&mut self.event_buffer).into_iter().collect()
+    }
+
+    /// Sends one client frame (endpoint-B worker helper: the core answers a
+    /// service-issued `Command` with [`ClientMessage::CommandResult`]).
+    pub fn send(&self, message: &ClientMessage) -> Result<(), IpcError> {
+        let frame = codec::encode_frame(message)?;
+        self.pipe.write_frame(&frame)
+    }
+
+    /// Reads exactly one server frame (endpoint-B worker helper: the
+    /// dispatch loop reacts to `Command`/`Pong`/`Result` frames). The frame
+    /// is returned as-is (no event buffering here — the worker loop decides
+    /// what to do with every variant).
+    pub fn next_server_message(&mut self) -> Result<ServerMessage, IpcError> {
+        read_server_message(&self.pipe)
     }
 
     fn ack_rpc(&mut self, message: ClientMessage) -> Result<(), IpcError> {

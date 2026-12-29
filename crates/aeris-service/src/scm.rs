@@ -6,14 +6,21 @@
 //! STOPPED. The control handler only sets the stop flag; the supervisor
 //! loop owns child termination (single-threaded ownership, no races).
 //!
-//! Honest skeleton status (slice 12-3a): no Event Log channel yet (stderr
-//! diagnostics; the Event Log writer is a 12-3c item), no endpoint A/B
-//! hosting (12-3b), no DACL re-derivation (12-3c).
+//! Honest skeleton status (slice 12-3b): endpoint-B hosting landed
+//! (the service hosts `\\.\pipe\aeris.core.v1` with a SYSTEM-only DACL,
+//! launches `aeris-core.exe service`, logs registrations to stderr);
+//! still open: no Event Log channel (stderr diagnostics; the writer is
+//! a 12-3c item), no endpoint-A hosting + lifecycle routing (12-3b-ii),
+//! no DACL re-derivation and no safe-mode wiring for the version
+//! mismatch (12-3c).
 
 use crate::policy::{RestartPolicy, SupervisorAction};
 use crate::supervisor::{RealLauncher, SupervisorHooks, SupervisorOutcome, run};
+use aeris_ipc::core_channel::{CoreChannelOptions, CoreChannelServer};
 use std::ffi::OsString;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::NO_ERROR;
 use windows_sys::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_STOP,
@@ -81,8 +88,32 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         SERVICE_STATUS_HANDLE_REF.store(handle, Ordering::Relaxed);
         set_status(SERVICE_START_PENDING, 0, 0, Some(10_000));
 
+        // Endpoint B (slice 12-3b): host the service↔core control
+        // channel BEFORE the first core launch — the worker connects as
+        // soon as it starts (`aeris-core.exe service`). The channel is
+        // SYSTEM-only by DACL (contract §4); the SCM service mode is
+        // its only host (the foreground mode supervises plain core
+        // runs — decision 12-3b).
+        let core_channel = match CoreChannelServer::start(CoreChannelOptions::default()) {
+            Ok(channel) => Arc::new(channel),
+            Err(err) => {
+                eprintln!("aeris-svc: cannot host endpoint B: {err}");
+                // 1083 = ERROR_SERVICE_NOT_ACTIVE: without the control
+                // channel the service cannot supervise (the same
+                // startup-failure class as a missing core launcher).
+                set_status(SERVICE_STOPPED, 1083, 0, None);
+                return;
+            }
+        };
+        // Registration observability (skeleton diagnostics: stderr —
+        // the Event Log writer and the safe-mode wiring for version
+        // incompatibility land in 12-3c).
+        spawn_registration_monitor(Arc::clone(&core_channel));
+
         let mut launcher = match RealLauncher::beside_self() {
-            Ok(l) => l,
+            // Slice 12-3b: the core child runs in endpoint-B worker
+            // mode; the control channel above hosts its registration.
+            Ok(l) => l.with_args(vec![OsString::from("service")]),
             Err(err) => {
                 eprintln!("aeris-svc: core launcher unavailable: {err}");
                 // 1083 = ERROR_SERVICE_NOT_ACTIVE (no valid core beside us).
@@ -174,9 +205,44 @@ impl SupervisorHooks for ScmHooks {
     }
 }
 
-/// Foreground (debug) run: the same supervision loop without the SCM.
-/// `core_args` are passed to the core child (development aid; the service
-/// mode argument lands in 12-3b).
+/// Logs endpoint-B registration events until the process exits
+/// (slice 12-3b skeleton diagnostics: stderr — the Event Log writer
+/// lands in 12-3c together with the supervisor's safe-mode wiring for
+/// version incompatibility). The thread is detached by design: the
+/// service process owns its lifetime (it ends at process exit).
+fn spawn_registration_monitor(channel: Arc<CoreChannelServer>) {
+    std::thread::spawn(move || {
+        let mut last_registration: Option<String> = None;
+        let mut last_mismatch: Option<String> = None;
+        loop {
+            if let Some(registration) = channel.registration() {
+                let key = format!(
+                    "worker={} contract=v{} core={}",
+                    registration.worker_id,
+                    registration.contract_version,
+                    registration.core_version
+                );
+                if last_registration.as_deref() != Some(key.as_str()) {
+                    eprintln!("aeris-svc: core registered on endpoint B ({key})");
+                    last_registration = Some(key);
+                }
+            }
+            if let Some(reason) = channel.version_mismatch_reason()
+                && last_mismatch.as_deref() != Some(reason.as_str())
+            {
+                eprintln!("aeris-svc: endpoint B rejected the core — {reason}");
+                last_mismatch = Some(reason);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+/// Foreground (debug) run: the same supervision loop without the SCM
+/// and WITHOUT endpoint-B hosting (decision 12-3b: the control channel
+/// lives in the SCM service mode only — the foreground mode supervises
+/// plain core runs; `core_args` are passed to the core child as a
+/// development aid).
 pub fn run_foreground(core_args: Vec<OsString>) -> std::process::ExitCode {
     let mut launcher = match RealLauncher::beside_self() {
         Ok(l) => l.with_args(core_args),

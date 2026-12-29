@@ -4515,3 +4515,59 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Далее:** 12-3b (endpoint B `aeris.core.v1`, DACL SYSTEM,
   `core.register`, service-режим ядра).
 
+## 29.12.2026 — 12-3b-i: канал служба↔ядро (endpoint B) — `CoreChannelServer`, `core.register`, service-режим ядра
+
+- **Что сделано:** канал B (`\\.\pipe\aeris.core.v1`, DACL SYSTEM-only)
+  реализован и интегрирован. `aeris-ipc`: additive-варианты envelope
+  (`Command` служба→ядро, `CommandResult` ядро→служба; §5.1
+  additive-изменения внутри v1 разрешены с документированием);
+  A-сессии варианты не получают и отвергают (A-сервер:
+  протокольное нарушение; A-клиент: Protocol-ошибка в `await_result`);
+  `CORE_REGISTER_METHOD` — вне A-allowlist. `CoreChannelServer`
+  (хостинг B, 1 инстанс, handshake `kind=Core`, `core.register` с
+  перекрёстной сверкой версии против согласованной на Hello (§7);
+  несовместимость → причина в `version_mismatch_reason()`, сессия
+  ядра завершается; сериализованные команды с correlation, таймаут →
+  `Timeout` без разрыва сессии). Фикс гонки чтения `ServerPipe::
+  read_frame` (слайсы 250 мс + повторная проверка `closed` на границе
+  каждого слайса — `request_close` авторитетно прерывает чтение).
+  Service-режим ядра: `aeris-core.exe service` (`service_mode.rs`,
+  `#[cfg(windows)]`) — воркер endpoint B: подключение
+  `ClientKind::Core`, register с версией из `client.hello()`,
+  диспетчеризация `core.ping` (та же wire-форма, что A)/`status.get`
+  (честные модули `unavailable` + `service.hosted: true`, без блока
+  `config` — конфиг принадлежит A-поверхности службы)/
+  `core.shutdown` ({} + выход 0); неизвестный метод →
+  `ErrorCode::UnknownMethod`; потеря сессии → exit 1 (супервизор
+  перезапустит). `aeris-service` (режим `service`, SCM): хостит B
+  (SYSTEM-DACL) до первого запуска ядра, запускает ядро с аргументом
+  `service`, мониторинг регистрации/несовместимости → stderr;
+  foreground-режим 12-3a остаётся без B (решение 12-3b). Ребро
+  `aeris-service → aeris-ipc`: НОЛЬ новых узлов графа (Cargo.lock
+  +1 строка).
+- **Тесты:** aeris-ipc 22 либ + 19 интеграционных (8 новых loopback
+  B-канала; гонка `read_frame` подтверждена исправленной —
+  3 последовательных полных прогона зелёные, регресса endpoint A
+  нет); aeris-core `service_mode` 4/4 (3 юнит + интеграционный:
+  воркер на потоке против реального `CoreChannelServer` с
+  тест-DACL); aeris-service 12/12; полный `cargo test --locked` —
+  0 failed. Смоук: `aeris-core help` — новая строка; `aeris-core
+  service` без хостинга B — честный отказ (exit 1); `aeris-svc
+  version` — ok.
+- **Доки:** IPC-CONTRACT §4 (протокол B: хостинг, регистрация,
+  сверка версии, таймаут), §5.1 (additive-варианты `Command`/
+  `CommandResult`), §8.1 (примечание service-режима: снимок
+  воркера, граница `config`), EN-резюме; DEPENDENCY-POLICY (учёт
+  ребра `aeris-service → aeris-ipc`); журнал `handoff-A43/
+  plan_stage12.md` (запись 12-3b-i).
+- **Гейты:** fmt=0; clippy --all-targets -D warnings=0 (после
+  фикса type-alias/collapsible-if/let-chain); cargo test --locked —
+  0 failed; check_docs=0; `cargo deny check` — advisories/bans/
+  licenses/sources ok.
+- **CI `53d99c0` (12-3a):** обе метрики SUCCESS (Core CI
+  52536408846 + dep-policy 52536408797) — хвост закрыт.
+- **Далее:** 12-3b-ii (служба хостит endpoint A, маршрутизация
+  lifecycle-методов §8.1 в ядро через B, config/profile/rules
+  локально) → 12-3c (DACL-пересчёт, Event Log, живой ELEVATED-гейт,
+  проводка несовместимости версий в safe-цикл супервизора).
+

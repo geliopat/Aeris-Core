@@ -324,6 +324,7 @@ dependencies = [
 name = "aeris-service"
 version = "0.1.0"
 dependencies = [
+ "aeris-ipc",
  "windows-sys 0.101.0",
 ]
 

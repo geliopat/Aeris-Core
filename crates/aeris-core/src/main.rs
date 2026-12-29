@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-const HELP: &str = "Aeris Core (development scaffold)\nUsage: aeris help\n       aeris version\n       aeris config <check|test> FILE [--user-rules FILE]\n       aeris connect FILE PROXY --target HOST:PORT\n       aeris resolve --doh URL --bootstrap IP[,IP] --name NAME [--qtype A|AAAA]\n       aeris tun plan FILE [--user-rules FILE]\n       aeris tun wg FILE PROXY [--duration SECS] [--device NAME]\n       (connect: VLESS-over-TCP or VLESS-over-REALITY to a node;\n        resolve: diagnostic DoH query through the plain-DNS bootstrap layer;\n        tun plan: diagnostic derivation of the TUN model from a config file;\n        tun wg: diagnostic foreground run of the WG tunnel profile —\n        real Wintun device (MTU 1420) + graceful stop (duration/Ctrl-C))";
+const HELP: &str = "Aeris Core (development scaffold)\nUsage: aeris help\n       aeris version\n       aeris service\n       aeris config <check|test> FILE [--user-rules FILE]\n       aeris connect FILE PROXY --target HOST:PORT\n       aeris resolve --doh URL --bootstrap IP[,IP] --name NAME [--qtype A|AAAA]\n       aeris tun plan FILE [--user-rules FILE]\n       aeris tun wg FILE PROXY [--duration SECS] [--device NAME]\n       (service: endpoint-B worker mode under AerisSvc — Windows-only\n        named pipes; connect: VLESS-over-TCP or VLESS-over-REALITY to a node;\n        resolve: diagnostic DoH query through the plain-DNS bootstrap layer;\n        tun plan: diagnostic derivation of the TUN model from a config file;\n        tun wg: diagnostic foreground run of the WG tunnel profile —\n        real Wintun device (MTU 1420) + graceful stop (duration/Ctrl-C))";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -26,6 +26,10 @@ fn main() -> ExitCode {
             println!("Aeris Core {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        // Stage 12 (slice 12-3b): the endpoint-B worker mode, launched
+        // by AerisSvc (the service hosts the control channel before the
+        // first launch; D-62 — service and core are different processes).
+        [arg] if arg == "service" => run_service_mode(),
         [config, check, path] if config == "config" && (check == "check" || check == "test") => {
             aeris_core::diagnostics::run_config_check(Path::new(path), None)
         }
@@ -67,4 +71,20 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The `service` argument (slice 12-3b): the endpoint-B worker mode.
+/// Windows-only — the control channel is a named pipe (the `aeris-ipc`
+/// client surface is platform-gated); other platforms refuse with a
+/// clear error (exit 1, the command-layer discipline: usage errors 2,
+/// runtime refusals 1).
+#[cfg(windows)]
+fn run_service_mode() -> ExitCode {
+    aeris_core::service_mode::run()
+}
+
+#[cfg(not(windows))]
+fn run_service_mode() -> ExitCode {
+    eprintln!("The service mode requires Windows (named-pipe endpoint B).");
+    ExitCode::FAILURE
 }
