@@ -145,6 +145,13 @@ pub mod ntp_hub;
 /// 12-6b — the NTP runtime wiring: the handle owner machine + the
 /// system resolution + the detached owner thread (12-6b PROJECT).
 pub mod ntp_runtime;
+// 12-7 (стадия 3, направление 2): the health-check decision machine —
+// the snapshot extraction over the assembly group surfaces + the ReCreate
+// owner over the approved gate composition (health_check_due → check_group
+// → finish_health_check; the AUTO gate parity). The production UrlProber +
+// the fan-out limit 10 + the live owner thread ride the P3-E composition
+// (the module Boundaries — the 12-7 PROJECT decision).
+pub mod health_runtime;
 // 11-1b (P3-E): the lifecycle composition root — the independent
 // VPN/DNS/DPI cycles (SPEC §4:43), the operation serialization
 // (ARCHITECTURE §1), the state machine + the best-effort shutdown
