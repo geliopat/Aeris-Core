@@ -233,9 +233,11 @@ pub mod dns_runtime;
 // configured resolver/policy/pools с ограниченными повторами, без
 // скрытых fallback) + the retention-surface pins + the persistent
 // Kill Switch startup frame (STATUS:3746 перезапуск-переприменение).
-// Platform-neutral pure composition; the production subscription
-// skeleton gates on Windows inside the module (этап-12 граница:
-// служба/окно-владелец — план-риск #5).
+// Platform-neutral pure composition; the production interface-change
+// subscription LANDED в срезе 12-8a (регистрация в ЯДРЕ —
+// SERVICE-BOUNDARY-решение 12-8: HWND не нужен, мост живёт в
+// `aeris-iphlpapi`); класс «питание» — 12-8b, рантайм-проводка —
+// 12-8c (территория привязки пайплайна).
 pub mod log;
 pub mod network_recovery;
 // 12-4 (Fwpm-шов WFP-сирот): the production driver of the Kill Switch

@@ -65,27 +65,35 @@
 //!   «смена интерфейсов»): `aeris-iphlpapi` — уже закреплённая
 //!   граничная crate в графе зависимостей (Cargo.toml aeris-core), API
 //!   — документированный механизм Windows именно для таблицы IP-
-//!   интерфейсов; НЕ требует COM-инфраструктуры. Колбэк приходит на
-//!   служебном потоке RPC — мост «колбэк → очередь рантайма» требует
-//!   владельца-хоста (служебное окно/поток) → **этап 12** (план-риск
-//!   #5: «Не смешивать с этапом 12: ни CLI-команд, ни службы…»).
+//!   интерфейсов; НЕ требует COM-инфраструктуры. **РЕАЛИЗОВАН в срезе
+//!   12-8a** ([`NotifyIpInterfaceChangeSource`]): регистрация +
+//!   RAII-отписка (`CancelMibChangeNotify2`) + мост «колбэк →
+//!   ограниченная очередь» живут ВНУТРИ граничной crate
+//!   ([`InterfaceChangeNotifier`](aeris_iphlpapi::InterfaceChangeNotifier))
+//!   — владельца-окно НЕ нужно (колбэк — сырой `PIPINTERFACE_CHANGE_
+//!   CALLBACK` на служебном потоке ОС; SERVICE-BOUNDARY-решение 12-8:
+//!   регистрация в ЯДРЕ, журнал 12-8 PROJECT).
 //! - **WMI (Win32_NetworkAdapterConfiguration / IPOT)** — ОТВЕРГНУТ:
 //!   требует COM-инициализации + event-инфраструктуры; в графе НЕТ
 //!   прецедента (windows-sys фичи минимальны — Foundation/Console/
 //!   SystemInformation/Threading); тяжелее iphlpapi-колбэка при том же
 //!   сигнале. D-26: нет доказанной применимости против более дешёвого
 //!   закреплённого канала.
-//! - **WM_POWERBROADCAST / RegisterPowerSettingNotification** (класс
-//!   «питание») — ОТЛОЖЕН ДО ЭТАПА 12: оба механизма требуют владельца
-//!   MESSAGE-окна (HWND) / регистрации, привязанной к окну; оконная
-//!   инфраструктура — служба/GUI (этап 12, план-риск #5). Код здесь —
-//!   только словарь событий и документированная граница.
+//! - **Класс «питание»** — 12-8b: поправка разведки 12-8 (журнал):
+//!   референс mihomo использует `PowerRegisterSuspendResumeNotification`
+//!   (`powrprof.dll`, `component\power\event_windows.go:53-67`) —
+//!   колбэк-регистрация БЕЗ HWND-окна и БЕЗ message-лупа
+//!   (`WM_POWERBROADCAST`/`CreateWindow` в mihomo-src — ноль
+//!   совпадений). прежняя посылка «требует MESSAGE-окна» верна для
+//!   `WM_POWERBROADCAST`/`RegisterPowerSettingNotification`, но
+//!   референсный механизм окна не требует; [`POWER_EVENT_MECHANISM`]
+//!   обновляется в 12-8b.
 //!
-//! Честная форма прод-подписки в этом срезе:
-//! [`NotifyIpInterfaceChangeSource::subscribe`] (Windows) ОТКАЗЫВАЕТ
-//! типизированной ошибкой ([`RecoveryError::EventSourceUnavailable`])
-//! — регистрация ждёт владельца-хоста этапа 12; каркас НЕ выдумывает
-//! рантайм-циклы (задача 11-5, явное условие).
+//! Рантайм-проводка (владелец источника + луп поллинга + исполнение
+//! [`RecoveryPlan`] над продакшн-поверхностями) — 12-8c (территория
+//! привязки пайплайна в воркере: шаги плана требуют ре-пробы хоста/
+//! ребинда резолвера/интерфейсного плана/Kill-Switch-поверхности —
+//! в воркере-скелете их НЕТ; честная граница, не мёртвая ветвь).
 //!
 //! # Retention (что безопасно сохранять — §8 анализ поверхностей)
 //!
@@ -203,6 +211,9 @@ use std::fmt;
 use std::time::Duration;
 
 use aeris_tun::KillSwitchMode;
+
+#[cfg(windows)]
+use aeris_iphlpapi::InterfaceChangeNotifier;
 
 use crate::tun_session::PhaseOutcome;
 
@@ -717,47 +728,75 @@ where
 #[cfg(windows)]
 pub const INTERFACE_EVENT_MECHANISM: &str = "iphlpapi NotifyIpInterfaceChange";
 
-/// The static mechanism identifier of the power class (отложен до
-/// этапа 12 — требует владельца message-окна; модуль-док).
+/// The static mechanism identifier of the power class (12-8b —
+/// поправка разведки 12-8: референсный механизм —
+/// `PowerRegisterSuspendResumeNotification` (powrprof.dll), БЕЗ
+/// HWND-окна; [`NetworkEventSource`] словарь готов — `Resumed`).
 #[cfg(windows)]
 pub const POWER_EVENT_MECHANISM: &str = "WM_POWERBROADCAST / RegisterPowerSettingNotification";
 
-/// The production interface-change source skeleton (D-26: `iphlpapi
+/// The bounded bridge capacity of the interface-change source (12-8a —
+/// the house bounded-queue rule: the events are cheap class markers,
+/// the runtime re-probes on EVERY drain — a full queue drops honestly
+/// + the counter reports it).
+#[cfg(windows)]
+pub const RECOVERY_EVENT_QUEUE_CAPACITY: usize = 64;
+
+/// The production interface-change source (12-8a — D-26: `iphlpapi
 /// NotifyIpInterfaceChange` — закреплённая граничная crate,
 /// документированный механизм, без COM-инфраструктуры).
 ///
-/// ЧЕСТНАЯ ГРАНИЦА: регистрация колбэка доставляет события на служебный
-/// поток RPC; мост «колбэк → очередь рантайма» требует владельца-хоста
-/// (служебное окно/поток) — это ЭТАП 12 (план-риск #5: ни службы, ни
-/// CLI в этом срезе). [`Self::subscribe`] поэтому ОТКАЗЫВАЕТ
-/// типизированной ошибкой — каркас не выдумывает рантайм-циклы. После
-/// проводки этапа 12 структура получит handle регистрации + мост и
-/// реализует [`NetworkEventSource`].
+/// Форма: [`InterfaceChangeNotifier`] (граница — регистрация +
+/// RAII-отписка + мост «колбэк → ограниченная очередь» со счётчиком
+/// переполнений) + [`NetworkEventSource`] — pull-based дрен в sink
+/// (дисциплина «источник НЕ владеет очередью»: мост-буфер живёт
+/// внутри реализации границы, дрен — за вызывающей стороной).
 ///
-/// Класс «питание» ([`POWER_EVENT_MECHANISM`]) — только словарь и
-/// документированная граница (HWND-владелец — этап 12); структуры-
-/// заглушки здесь НЕТ (честная форма: событие `Resumed` приходит из
-/// прод-источника этапа 12 в общий словарь [`NetworkEvent`]).
+/// Класс «питание» ([`POWER_EVENT_MECHANISM`]) — 12-8b (механизм
+/// референса — `PowerRegisterSuspendResumeNotification`, powrprof.dll;
+/// структуры-заглушки здесь НЕТ: событие `Resumed` придёт из
+/// прод-источника 12-8b в общий словарь [`NetworkEvent`]).
+///
+/// Рантайм-проводка (кто поллит источник + исполнение [`RecoveryPlan`]
+/// над продакшн-поверхностями) — 12-8c (территория привязки
+/// пайплайна в воркере; шаги плана требуют ре-пробы хоста/ребинда
+/// резолвера/интерфейсного плана/Kill-Switch-поверхности).
 #[cfg(windows)]
 pub struct NotifyIpInterfaceChangeSource {
-    // Documented placeholder: the registration handle + the
-    // callback→queue bridge ride этап 12 (the constructor refuses
-    // until then — the honest frame).
-    _unconstructible: (),
+    notifier: InterfaceChangeNotifier,
 }
 
 #[cfg(windows)]
 impl NotifyIpInterfaceChangeSource {
-    /// Subscribe to the interface-change notifications.
+    /// Subscribe to the interface-change notifications: the boundary
+    /// registration ([`RECOVERY_EVENT_QUEUE_CAPACITY`] bounded bridge).
     ///
-    /// Currently REFUSES with [`RecoveryError::EventSourceUnavailable`]
-    /// — the owning host (service window/thread) rides этап 12 (the
-    /// module docs «Subscription mechanism» carry the D-26 evidence
-    /// и границу).
+    /// An OS refusal maps onto [`RecoveryError::EventSourceUnavailable`]
+    /// (the static mechanism identifier — value-free diagnostics).
     pub fn subscribe() -> Result<Self, RecoveryError> {
-        Err(RecoveryError::EventSourceUnavailable {
-            mechanism: INTERFACE_EVENT_MECHANISM,
-        })
+        InterfaceChangeNotifier::new(RECOVERY_EVENT_QUEUE_CAPACITY)
+            .map_err(|_| RecoveryError::EventSourceUnavailable {
+                mechanism: INTERFACE_EVENT_MECHANISM,
+            })
+            .map(|notifier| Self { notifier })
+    }
+
+    /// The honest overflow counter (events dropped on a full bridge
+    /// queue — diagnostics; never silent).
+    #[must_use]
+    pub fn overflowed_events(&self) -> usize {
+        self.notifier.overflowed_events()
+    }
+}
+
+#[cfg(windows)]
+impl NetworkEventSource for NotifyIpInterfaceChangeSource {
+    fn poll_events(&mut self, sink: &mut dyn FnMut(NetworkEvent)) {
+        // Pull-based drain until the bridge queue reports empty (the
+        // sink form keeps it allocation-free — the trait discipline).
+        while self.notifier.try_recv().is_ok() {
+            sink(NetworkEvent::InterfaceChange);
+        }
     }
 }
 
@@ -1279,5 +1318,44 @@ mod tests {
             excluded_app_ids: &[],
         });
         assert!(wfp.persistent);
+    }
+}
+// ---------------------------------------------------------------------------
+// 12-8a: the production source tests (Windows-gated — живая структурная
+// регистрация; синтетика моста — юниты границы `aeris-iphlpapi`)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(test, windows))]
+mod windows_source_tests {
+    use super::*;
+
+    #[test]
+    fn subscribe_registers_the_production_source() {
+        // Live structural registration on the dev host (no admin
+        // rights needed — the read-only notification class): the
+        // source composes over the boundary notifier; the drain
+        // starts honest-empty; `Drop` cancels the registration.
+        let mut source = NotifyIpInterfaceChangeSource::subscribe()
+            .expect("the registration succeeds on the dev host");
+        assert_eq!(source.overflowed_events(), 0);
+        let mut events = Vec::new();
+        source.poll_events(&mut |event| events.push(event));
+        assert!(events.is_empty(), "the queue starts empty");
+    }
+
+    #[test]
+    fn the_production_source_drains_through_the_trait_seam() {
+        // The trait-seam grammar (D-54): `poll_events` drains the
+        // bridge queue into the sink (allocation-free sink form) —
+        // honest-empty on a fresh subscription; the refusal shape
+        // (`EventSourceUnavailable`) stays UNCHANGED from the
+        // skeleton (11-5): a real OS failure maps onto the same
+        // variant (the refusal path lives at the boundary tests —
+        // the dev-host registration succeeds).
+        let mut source =
+            NotifyIpInterfaceChangeSource::subscribe().expect("the dev-host registration succeeds");
+        let mut count = 0usize;
+        source.poll_events(&mut |_| count += 1);
+        assert_eq!(count, 0);
     }
 }

@@ -67,6 +67,14 @@ pub enum IphlpapiError {
     /// error code (C.7d4c interface configuration).
     #[error("platform: interface identifier conversion failed (Win32 code {0})")]
     ConvertIdentifier(i32),
+    /// `NotifyIpInterfaceChange` registration failed with a Win32 error
+    /// code (12-8a interface-change notifications).
+    #[error("platform: interface-change subscription failed (Win32 code {0})")]
+    SubscribeInterfaceChange(i32),
+    /// The notification bridge capacity is zero (fail-closed input
+    /// validation — the bounded-queue discipline needs a real bound).
+    #[error("platform: interface-change bridge capacity must be positive")]
+    InvalidCapacity,
 }
 
 /// One unicast address record of the full enumeration surface
@@ -461,19 +469,24 @@ unsafe fn read_pstr(s: *const u8) -> String {
 // only.
 
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
-    CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS, DeleteIpForwardEntry2,
-    DeleteUnicastIpAddressEntry, GetIpInterfaceEntry, IP_ADAPTER_UNICAST_ADDRESS_LH,
-    IP_ADDRESS_PREFIX, InitializeIpForwardEntry, InitializeUnicastIpAddressEntry,
-    MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings,
-    SetIpInterfaceEntry,
+    CancelMibChangeNotify2, ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid,
+    CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS,
+    DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry, GetIpInterfaceEntry,
+    IP_ADAPTER_UNICAST_ADDRESS_LH, IP_ADDRESS_PREFIX, InitializeIpForwardEntry,
+    InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+    MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW, NotifyIpInterfaceChange,
+    SetInterfaceDnsSettings, SetIpInterfaceEntry,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6,
-    SOCKADDR_IN6_0, SOCKADDR_INET,
+    AF_INET, AF_INET6, AF_UNSPEC, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN,
+    SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKADDR_INET,
 };
 
 /// Win32 `ERROR_SUCCESS` (every configuration call returns it on success).
@@ -1199,6 +1212,157 @@ pub fn process_image_path(pid: u32) -> Result<Option<Vec<u16>>, IphlpapiError> {
     Ok(Some(wide))
 }
 
+// ---------------------------------------------------------------------------
+// interface-change notifications (12-8a — сеть/восстановление)
+// ---------------------------------------------------------------------------
+
+/// The callback→queue bridge (12-8a): the registration hands the
+/// callback a HEAP-STABLE context (the `Arc` allocation survives
+/// moves of the notifier); the queue carries the Aeris CLASS only —
+/// the MIB row details never ride the boundary surface (the consumer
+/// re-probes; value-free discipline).
+struct InterfaceChangeBridge {
+    /// The bounded queue the callback pushes into (`try_send` — the
+    /// callback runs on the Windows service thread and NEVER blocks).
+    tx: SyncSender<()>,
+    /// The honest overflow counter (a full queue drops the event —
+    /// the consumer sees the count, the drop is never silent).
+    overflowed: AtomicUsize,
+}
+
+/// The RAII interface-change notifier (12-8a): `NotifyIpInterfaceChange`
+/// registration on construction, `CancelMibChangeNotify2` on `Drop`.
+///
+/// # Lifetime discipline (the context pointer)
+///
+/// The registration holds ONE strong reference to the bridge (the raw
+/// context pointer taken at construction); `Drop` cancels the
+/// registration FIRST (the callback cannot fire afterwards) and THEN
+/// reclaims the raw reference (the strong-count pair balances — no
+/// leak, no dangling). Moving the notifier is safe: the raw pointer
+/// addresses the HEAP allocation, not the struct field.
+///
+/// # Safety model
+///
+/// - The callback dereferences the context ONLY while the registration
+///   is live (cancel precedes the reclaim — the ordering above);
+/// - the callback body never blocks and never panics across the FFI
+///   edge (`try_send` + an atomic counter — no allocation, no locks
+///   beyond the channel's internal one);
+/// - the row pointer is IGNORED (the class-only vocabulary — the
+///   dereference never happens).
+pub struct InterfaceChangeNotifier {
+    bridge: Arc<InterfaceChangeBridge>,
+    /// The raw context handed to the registration (reclaimed on Drop —
+    /// the strong-count pair balances).
+    ctx: *const InterfaceChangeBridge,
+    rx: Receiver<()>,
+    handle: HANDLE,
+}
+
+/// The callback body (VOID per the `PIPINTERFACE_CHANGE_CALLBACK`
+/// grammar): push the class event, count honest drops.
+unsafe extern "system" fn interface_change_callback(
+    callercontext: *const core::ffi::c_void,
+    _row: *const MIB_IPINTERFACE_ROW,
+    _notification_type: MIB_NOTIFICATION_TYPE,
+) {
+    if callercontext.is_null() {
+        return;
+    }
+    // SAFETY: the registration holds the strong reference for the
+    // callback's whole lifetime (Drop cancels FIRST — the struct docs);
+    // the pointer addresses the heap bridge allocation.
+    let bridge = unsafe { &*(callercontext as *const InterfaceChangeBridge) };
+    // The callback NEVER blocks: a full queue drops the event + the
+    // honest counter (the bounded-queue discipline).
+    if bridge.tx.try_send(()).is_err() {
+        bridge.overflowed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl InterfaceChangeNotifier {
+    /// Registers the interface-change notification (`AF_UNSPEC`, no
+    /// initial notification — the current table rides a separate
+    /// probe; the class vocabulary does not need it).
+    ///
+    /// # Errors
+    ///
+    /// - [`IphlpapiError::InvalidCapacity`] when `capacity` is zero;
+    /// - [`IphlpapiError::SubscribeInterfaceChange`] when the OS
+    ///   refuses the registration (Win32 code — value-free).
+    pub fn new(capacity: usize) -> Result<Self, IphlpapiError> {
+        if capacity == 0 {
+            return Err(IphlpapiError::InvalidCapacity);
+        }
+        let (tx, rx) = sync_channel(capacity);
+        let bridge = Arc::new(InterfaceChangeBridge {
+            tx,
+            overflowed: AtomicUsize::new(0),
+        });
+        // SAFETY: the clone's raw pointer is heap-stable; the
+        // registration holds it until `Drop` cancels + reclaims (the
+        // struct docs carry the lifetime discipline).
+        let ctx: *const InterfaceChangeBridge = Arc::into_raw(Arc::clone(&bridge));
+        let mut handle = HANDLE::default();
+        // SAFETY: the registration call — the callback pointer is a
+        // static fn item; the context is the raw bridge pointer above;
+        // `initialnotification = 0` (FALSE); the handle receives the
+        // registration handle.
+        let status = unsafe {
+            NotifyIpInterfaceChange(
+                AF_UNSPEC,
+                Some(interface_change_callback),
+                ctx.cast::<core::ffi::c_void>(),
+                0,
+                &mut handle,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            // SAFETY: the registration failed — the callback never
+            // fired; the raw reference reclaims (the strong-count pair
+            // balances).
+            drop(unsafe { Arc::from_raw(ctx) });
+            return Err(IphlpapiError::SubscribeInterfaceChange(status as i32));
+        }
+        Ok(Self {
+            bridge,
+            ctx,
+            rx,
+            handle,
+        })
+    }
+
+    /// Tries to receive ONE pending change event (the pull-based drain
+    /// discipline — the seam side loops until [`TryRecvError::Empty`]).
+    pub fn try_recv(&self) -> Result<(), TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// The honest overflow counter (events dropped on a full queue —
+    /// diagnostics; never silent).
+    #[must_use]
+    pub fn overflowed_events(&self) -> usize {
+        self.bridge.overflowed.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for InterfaceChangeNotifier {
+    fn drop(&mut self) {
+        // Cancel FIRST: the callback must not fire after the reclaim.
+        // Best-effort — the process-exit path tears the registration
+        // down with the process anyway.
+        // SAFETY: the handle is the registration handle from
+        // `new` (the cancel grammar — the handle parameter identifies
+        // the registration).
+        let _ = unsafe { CancelMibChangeNotify2(self.handle) };
+        // SAFETY: reclaim the raw context reference taken at the
+        // registration (the cancel above guarantees no callback runs
+        // afterwards; the strong-count pair balances).
+        drop(unsafe { Arc::from_raw(self.ctx) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1461,5 +1625,37 @@ mod tests {
         // reference shape maps ANY failure onto NULL («name unknown»
         // is the semantics, never a platform error).
         assert_eq!(process_image_path(u32::MAX), Ok(None));
+    }
+
+    // -- 12-8a: interface-change notifications ------------------------------
+
+    #[test]
+    fn interface_change_notifier_registers_live() {
+        // Live structural registration on the dev host (no admin
+        // rights needed — the read-only notification class): the
+        // registration succeeds, the queue starts honest-empty, the
+        // overflow counter starts at zero; `Drop` cancels
+        // (CancelMibChangeNotify2) — the clean exit is the assertion.
+        let notifier = InterfaceChangeNotifier::new(8).expect("registration succeeds");
+        assert!(
+            matches!(notifier.try_recv(), Err(TryRecvError::Empty)),
+            "the queue must start empty"
+        );
+        assert_eq!(notifier.overflowed_events(), 0);
+        // The repeated registration + cancel cycle (the RAII grammar):
+        // a second notifier registers independently (the handles are
+        // per-registration).
+        let second = InterfaceChangeNotifier::new(4).expect("second registration");
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn interface_change_notifier_rejects_zero_capacity() {
+        // Fail-closed input validation (the bounded-queue discipline
+        // needs a real bound — no FFI call happens).
+        assert!(matches!(
+            InterfaceChangeNotifier::new(0),
+            Err(IphlpapiError::InvalidCapacity)
+        ));
     }
 }

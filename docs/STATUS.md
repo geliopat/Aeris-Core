@@ -5049,3 +5049,38 @@ Event Log (1009/1010) + живой прогон
 - **Далее:** 12-8 (Сеть/восстановление: шов
   `NetworkEventSource` + FFI `aeris-iphlpapi` + HWND-окно
   службы для `WM_POWERBROADCAST` — SERVICE-BOUNDARY-решение).
+## 29.12.2026 — 12-8a: сеть/восстановление (FFI-граница + прод-источник)
+(SERVICE-BOUNDARY-решение 12-8: регистрация в ЯДРЕ, HWND не нужен)
+
+- **Что сделано:** граница `aeris-iphlpapi::InterfaceChangeNotifier
+` — регистрация `NotifyIpInterfaceChange` (AF_UNSPEC, без
+начального уведомления) + RAII-отписка (`CancelMibChangeNotify2
+ПЕРВЫМ, затем возврат сырой ссылки контекста — баланс
+strong-count, без утечек) + мост «колбэк → ограниченная очередь
+`SyncSender` (колбэк на служебном потоке ОС НЕ блокируется:
+`try_send` + честный счётчик переполнений); класс-словарь без
+MIB-деталей (потребитель ре-пробит — value-free).
+  `aeris-core::network_recovery`: заглушка-отказ
+`NotifyIpInterfaceChangeSource` ЗАМЕНЕНА продакшн-реализацией
+  (композиция нотификатора + `NetworkEventSource` — pull-based
+дрен; ёмкость `RECOVERY_EVENT_QUEUE_CAPACITY = 64`); форма
+отказа `EventSourceUnavailable` НЕ изменена.
+- **SERVICE-BOUNDARY-решение (журнал 12-8 PROJECT):** посылка
+  разбивки «HWND-окно службы» ОПРОВЕРГНУТА референсом — mihomo
+  использует колбэк-регистрации БЕЗ окон (`PowerRegisterSuspend
+  ResumeNotification`, `WM_POWERBROADCAST`/`CreateWindow` в
+  mihomo-src — ноль совпадений); регистрация в ядре (ребро
+  `aeris-core → aeris-iphlpapi` уже есть, ациклично); служба
+  остаётся владельцем жизненного цикла.
+- **Тесты:** aeris-iphlpapi 16/16 (+2 — живая структурная
+  регистрация/отмена + отказ нулевой ёмкости); aeris-core
+  450/450 (+2 — живая регистрация источника + дрен через
+  трейт-шов); гейты 5/5 (все 0). **Живой прогон**
+  `AERIS_SVC_LIVE=1` — PASS (3.41 с): SCM-цикл чист.
+- **Открыто (граница):** класс «питание» — 12-8b (механизм
+  референса уточнён: `PowerRegisterSuspendResumeNotification` —
+  БЕЗ окна); рантайм-проводка (владелец источника + луп
+  поллинга + исполнение плана) — 12-8c (территория привязки
+  пайплайна в воркере); PARITY-остаток «мост колбэк→очередь
+`subscribe()`» ЗАКРЫТ.
+- **Далее:** 12-8b (граница powrprof + `Resumed`).

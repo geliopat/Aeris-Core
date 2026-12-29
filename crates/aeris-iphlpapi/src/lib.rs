@@ -41,6 +41,12 @@
 //!   rights — the live configuration gates are ELEVATED (d4c.2/
 //!   d4c.3); the dev-host slice (d4c.1) carries the
 //!   structural/validation tests.
+//! - Interface-change NOTIFICATIONS ([`InterfaceChangeNotifier`],
+//!   этап 12 срез 12-8a — сеть/восстановление): `NotifyIpInterfaceChange`
+//!   регистрация + RAII-отписка (`CancelMibChangeNotify2`) + мост
+//!   «колбэк → ограниченная очередь» со счётчиком переполнений;
+//!   класс-словарь без MIB-деталей (потребитель ре-пробит —
+//!   value-free дисциплина); регистрация не требует прав.
 //!
 //! The crate is Windows-only by design; on other targets it compiles
 //! to a fail-closed stub.
@@ -50,20 +56,20 @@ mod platform;
 
 #[cfg(windows)]
 pub use platform::{
-    AdapterFullInfo, AdapterInfo, IphlpapiError, TcpRowV4, TcpRowV6, UdpRowV4, UdpRowV6,
-    UnicastAddrInfo, adapters, adapters_full, add_route, delete_route, delete_unicast_address,
-    process_image_path, set_interface_dns, set_interface_nlmtu, set_unicast_address, tcp_table_v4,
-    tcp_table_v6, udp_table_v4, udp_table_v6,
+    AdapterFullInfo, AdapterInfo, InterfaceChangeNotifier, IphlpapiError, TcpRowV4, TcpRowV6,
+    UdpRowV4, UdpRowV6, UnicastAddrInfo, adapters, adapters_full, add_route, delete_route,
+    delete_unicast_address, process_image_path, set_interface_dns, set_interface_nlmtu,
+    set_unicast_address, tcp_table_v4, tcp_table_v6, udp_table_v4, udp_table_v6,
 };
 
 /// Non-Windows targets: the fail-closed stub surface (Aeris ships
 /// Windows 10 22H2 / Windows 11 x64 only).
 #[cfg(not(windows))]
 pub use platform_stub::{
-    AdapterFullInfo, AdapterInfo, IphlpapiError, TcpRowV4, TcpRowV6, UdpRowV4, UdpRowV6,
-    UnicastAddrInfo, adapters, adapters_full, add_route, delete_route, delete_unicast_address,
-    process_image_path, set_interface_dns, set_interface_nlmtu, set_unicast_address, tcp_table_v4,
-    tcp_table_v6, udp_table_v4, udp_table_v6,
+    AdapterFullInfo, AdapterInfo, InterfaceChangeNotifier, IphlpapiError, TcpRowV4, TcpRowV6,
+    UdpRowV4, UdpRowV6, UnicastAddrInfo, adapters, adapters_full, add_route, delete_route,
+    delete_unicast_address, process_image_path, set_interface_dns, set_interface_nlmtu,
+    set_unicast_address, tcp_table_v4, tcp_table_v6, udp_table_v4, udp_table_v6,
 };
 
 #[cfg(not(windows))]
@@ -177,6 +183,42 @@ mod platform_stub {
         /// An interface identifier conversion failed.
         #[error("platform: interface identifier conversion failed (Win32 code {0})")]
         ConvertIdentifier(i32),
+        /// The interface-change subscription failed (unreachable on the
+        /// stub — the variant keeps the cross-target grammar
+        /// exhaustive).
+        #[error("platform: interface-change subscription failed (Win32 code {0})")]
+        SubscribeInterfaceChange(i32),
+        /// The notification bridge capacity is zero.
+        #[error("platform: interface-change bridge capacity must be positive")]
+        InvalidCapacity,
+    }
+
+    /// The RAII interface-change notifier (12-8a). Non-Windows: the
+    /// constructor always refuses fail-closed; the drain methods keep
+    /// the cross-target grammar exhaustive.
+    pub struct InterfaceChangeNotifier {
+        _unconstructible: (),
+    }
+
+    impl InterfaceChangeNotifier {
+        /// Registers the notification. Non-Windows: always refuses
+        /// fail-closed.
+        pub fn new(_capacity: usize) -> Result<Self, IphlpapiError> {
+            Err(IphlpapiError::Unsupported)
+        }
+
+        /// Tries to receive one pending event (unreachable on the stub
+        /// — the grammar keeps the exhaustive shape).
+        pub fn try_recv(&self) -> Result<(), std::sync::mpsc::TryRecvError> {
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        }
+
+        /// The honest overflow counter (always zero on the stub — the
+        /// constructor never succeeds).
+        #[must_use]
+        pub fn overflowed_events(&self) -> usize {
+            0
+        }
     }
 
     /// Enumerate network adapters. Non-Windows: always refuses
