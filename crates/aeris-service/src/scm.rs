@@ -18,10 +18,11 @@
 //! wiring for the §7 version incompatibility; slice 12-3c-ii adds the
 //! console-session DACL watcher ([`crate::dacl_watch`], `session.reset`
 //! — IPC-CONTRACT §2); slice 12-3c-iii landed the live ELEVATED gate
-//! (`AERIS_SVC_LIVE`) and the DACL-application fix; slices 12-6a/12-6a-1
+//! (`AERIS_SVC_LIVE`) and the DACL-application fix; slices 12-6a/12-6a-1/12-6a-2
 //! land the config-snapshot flow to the worker over endpoint B
-//! (`core.config.sync` — IPC-CONTRACT §4) and its Event Log
-//! observability (1009/1010).
+//! (`core.config.sync` — IPC-CONTRACT §4), its Event Log
+//! observability (1009/1010) and the testable sync seam (`sync_once`,
+//! D-54).
 
 use crate::dacl_watch::DaclWatcher;
 use crate::eventlog::{ServiceEvent, report};
@@ -513,6 +514,60 @@ impl ConfigSyncWatch {
     }
 }
 
+/// One poll iteration of the config-sync thread (slice 12-6a-2: the
+/// seam keeps the thread body testable — the D-54 injection
+/// discipline; production passes the Event Log reporter and the
+/// pinned deadline, the unit test injects a capture reporter over a
+/// REAL loopback channel with a silent fake worker).
+fn sync_once(
+    watch: &mut ConfigSyncWatch,
+    store_error_reported: &mut bool,
+    channel: &CoreChannelServer,
+    store: &ProfileStore,
+    report: &dyn Fn(&ServiceEvent),
+    timeout: Duration,
+) {
+    let key = channel.registration().as_ref().map(registration_key);
+    let snapshot = match store.current() {
+        Ok(snapshot) => {
+            *store_error_reported = false;
+            snapshot
+        }
+        Err(error) => {
+            eprintln!("aeris-svc: config snapshot unreadable for the endpoint-B sync: {error}");
+            if !*store_error_reported {
+                *store_error_reported = true;
+                report(&ServiceEvent::ConfigSyncFailed {
+                    reason: format!("config snapshot unreadable: {error}"),
+                });
+            }
+            return;
+        }
+    };
+    if let Some(generation) = watch.observe(key.as_deref(), snapshot.generation()) {
+        let params = json!({
+            "generation": generation,
+            "config": snapshot.original(),
+        });
+        match channel.issue_command(CORE_CONFIG_SYNC_METHOD, params, timeout) {
+            // The Event Log is the service-mode observability
+            // channel (the stderr diagnostics die with the SCM
+            // process — decision 12-3c-i): the success fact
+            // lands there too (slice 12-6a-1 — the live gate
+            // reads it back).
+            Ok(_) => report(&ServiceEvent::ConfigSynced { generation }),
+            Err(error) => {
+                eprintln!(
+                    "aeris-svc: config sync to the core worker failed (generation {generation}): {error}"
+                );
+                report(&ServiceEvent::ConfigSyncFailed {
+                    reason: error.to_string(),
+                });
+            }
+        }
+    }
+}
+
 /// Pushes the current config snapshot to the registered core worker
 /// (slice 12-6a; owner decision (a)): on every registration and on
 /// every generation change (the pure [`ConfigSyncWatch`] decides; the
@@ -521,8 +576,9 @@ impl ConfigSyncWatch {
 /// serialization as the lifecycle commands (`issue_command` — one in
 /// flight). A failed attempt is honest diagnostics WITHOUT values (the
 /// YAML profile may carry subscription URLs/keys — the DIAGNOSTICS
-/// discipline). Detached like the core watch, honoring the stop flag
-/// like the dacl watch (a sync after the service stopped is noise).
+/// discipline) + the Event Log report (slice 12-6a-1). Detached like
+/// the core watch, honoring the stop flag like the dacl watch (a sync
+/// after the service stopped is noise).
 fn spawn_config_sync(channel: Arc<CoreChannelServer>, store: Arc<ProfileStore>) {
     std::thread::spawn(move || {
         let mut watch = ConfigSyncWatch::default();
@@ -535,47 +591,14 @@ fn spawn_config_sync(channel: Arc<CoreChannelServer>, store: Arc<ProfileStore>) 
             if STOP_REQUESTED.load(Ordering::Relaxed) {
                 break;
             }
-            let key = channel.registration().as_ref().map(registration_key);
-            let snapshot = match store.current() {
-                Ok(snapshot) => {
-                    store_error_reported = false;
-                    snapshot
-                }
-                Err(error) => {
-                    eprintln!(
-                        "aeris-svc: config snapshot unreadable for the endpoint-B sync: {error}"
-                    );
-                    if !store_error_reported {
-                        store_error_reported = true;
-                        report(&ServiceEvent::ConfigSyncFailed {
-                            reason: format!("config snapshot unreadable: {error}"),
-                        });
-                    }
-                    continue;
-                }
-            };
-            if let Some(generation) = watch.observe(key.as_deref(), snapshot.generation()) {
-                let params = json!({
-                    "generation": generation,
-                    "config": snapshot.original(),
-                });
-                match channel.issue_command(CORE_CONFIG_SYNC_METHOD, params, CONFIG_SYNC_TIMEOUT) {
-                    // The Event Log is the service-mode observability
-                    // channel (the stderr diagnostics die with the SCM
-                    // process — decision 12-3c-i): the success fact
-                    // lands there too (slice 12-6a-1 — the live gate
-                    // reads it back).
-                    Ok(_) => report(&ServiceEvent::ConfigSynced { generation }),
-                    Err(error) => {
-                        eprintln!(
-                            "aeris-svc: config sync to the core worker failed (generation {generation}): {error}"
-                        );
-                        report(&ServiceEvent::ConfigSyncFailed {
-                            reason: error.to_string(),
-                        });
-                    }
-                }
-            }
+            sync_once(
+                &mut watch,
+                &mut store_error_reported,
+                &channel,
+                &store,
+                &|event| report(event),
+                CONFIG_SYNC_TIMEOUT,
+            );
         }
     });
 }
@@ -801,5 +824,116 @@ mod tests {
         // share ONE key shape (the extract keeps them identical).
         let key = registration_key(&registration("pid:9"));
         assert_eq!(key, "worker=pid:9 contract=v1 core=0.1.0-test");
+    }
+
+    // --- 12-6a-2: the sync iteration seam (D-54: real channel, silent
+    // fake worker, injected reporter — no production fault hooks) ---
+
+    /// The FAILURE branch of [`sync_once`]: a registered worker that
+    /// never answers the config-sync command — the push times out and
+    /// the injected reporter receives `ConfigSyncFailed` (the reason
+    /// is the structural IpcError text). The live gate keeps its
+    /// success-only assertion; the fault branch lives HERE hermetically
+    /// over a REAL endpoint-B loopback (the `fake_core` precedent of
+    /// `core_channel.rs` — silent variant). The quiet path (no worker
+    /// registered) is asserted in the same test — deterministic
+    /// because the fake worker connects only after the first call.
+    #[test]
+    fn sync_once_reports_a_timed_out_push() {
+        use aeris_ipc::client::{ClientOptions, IpcClient};
+        use aeris_ipc::contract::{CORE_REGISTER_METHOD, ClientKind, SUPPORTED_CONTRACT_VERSIONS};
+        use aeris_ipc::winpipe::test_api_dacl_sddl;
+        use std::sync::Mutex;
+
+        static SYNC_PIPE_COUNTER: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let n = SYNC_PIPE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pipe_name = format!(r"\\.\pipe\aeris.svc.sync.test.{n}");
+        let options = CoreChannelOptions::new()
+            .with_pipe_name(pipe_name.clone())
+            .with_sddl(test_api_dacl_sddl());
+        let server = Arc::new(CoreChannelServer::start(options).expect("channel starts"));
+
+        let store = skeleton_store().expect("store builds");
+        let mut watch = ConfigSyncWatch::default();
+        let mut store_error_reported = false;
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let capture = |event: &ServiceEvent| {
+            if let ServiceEvent::ConfigSyncFailed { reason } = event {
+                seen.lock().expect("seen").push(reason.clone());
+            }
+        };
+
+        // Deterministic quiet path: NO worker exists yet — the sync
+        // stays silent (the machine never registered).
+        sync_once(
+            &mut watch,
+            &mut store_error_reported,
+            &server,
+            &store,
+            &capture,
+            Duration::from_millis(100),
+        );
+        assert!(
+            seen.lock().expect("seen").is_empty(),
+            "quiet without a registered worker"
+        );
+
+        // The fake worker: registers, then DRAINS without answering.
+        let worker_pipe = pipe_name.clone();
+        let worker = std::thread::spawn(move || {
+            let opts = ClientOptions {
+                kind: ClientKind::Core,
+                version: "0.1.0-test".to_owned(),
+                name: Some("fake-sync-core".to_owned()),
+                capabilities: vec![],
+                contract_versions: SUPPORTED_CONTRACT_VERSIONS.to_vec(),
+            };
+            let Ok(mut client) = IpcClient::connect(&worker_pipe, &opts) else {
+                return;
+            };
+            if client
+                .invoke(
+                    CORE_REGISTER_METHOD,
+                    json!({
+                        "contract_version": 1,
+                        "core_version": "0.1.0-test",
+                        "worker_id": format!("pid:{}", std::process::id()),
+                    }),
+                )
+                .is_err()
+            {
+                return;
+            }
+            // Drain the session without answering: the config-sync
+            // command times out (the skeleton limitation documented on
+            // `issue_command`: the session survives the timeout).
+            while client.next_server_message().is_ok() {}
+        });
+
+        server
+            .wait_registration(Duration::from_secs(5))
+            .expect("the fake worker must register");
+
+        // The push now fires (a fresh registration key) and times out:
+        // the reporter receives exactly one structural failure.
+        sync_once(
+            &mut watch,
+            &mut store_error_reported,
+            &server,
+            &store,
+            &capture,
+            Duration::from_millis(300),
+        );
+        let seen = seen.lock().expect("seen");
+        assert_eq!(seen.len(), 1, "exactly one failure report: {seen:?}");
+        assert!(
+            seen[0].contains("did not answer"),
+            "the timeout reason must be structural: {}",
+            seen[0]
+        );
+
+        server.shutdown();
+        let _ = worker.join();
     }
 }

@@ -7,12 +7,13 @@
 //! `aeris-svc --help`): create → start → RUNNING → endpoint-A
 //! verification (the elevated harness client is granted Admin — the
 //! handshake invariant; lifecycle calls forward to the real skeleton
-//! core through endpoint B; the config surface stays local) → stop →
-//! STOPPED → Event Log read-back (1000/1002/1009/1001 under the
-//! `AerisSvc` source — 1009 proves the 12-6a config-sync path landed
-//! on the real worker) → delete → gone. CleanupGuard (28.12 инцидентная
-//! дисциплина) removes the service even on panic; сетевых изменений
-//! нет.
+//! core through endpoint B; the config surface stays local) → repeat
+//! push (12-6a-2: a local `rules.user.add` mutation re-triggers the
+//! sync — a 1009 carrying "generation 2") → stop → STOPPED → Event Log
+//! read-back (1000/1002/1009/1001 under the `AerisSvc` source — 1009
+//! proves the 12-6a config-sync path landed on the real worker) →
+//! delete → gone. CleanupGuard (28.12 инцидентная дисциплина) removes
+//! the service even on panic; сетевых изменений нет.
 //!
 //! Refusal discipline: a foreign `AerisSvc` installation is NEVER
 //! touched (honest skip); a missing prerequisite (`aeris-core.exe`
@@ -216,28 +217,8 @@ impl Drop for CleanupGuard {
 /// token), lifecycle calls forward to the REAL skeleton core through
 /// endpoint B, and the config surface stays LOCAL (the 12-3b split).
 fn verify_endpoint_a() {
-    let mut client = None;
-    for _ in 0..100 {
-        match IpcClient::connect(
-            API_PIPE,
-            &ClientOptions {
-                kind: ClientKind::Gui,
-                version: "0.1.0-test".to_owned(),
-                name: Some("live-gate".to_owned()),
-                capabilities: vec![Capability::Read, Capability::Operator, Capability::Admin],
-                ..ClientOptions::default()
-            },
-        ) {
-            Ok(connected) => {
-                client = Some(connected);
-                break;
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-    let mut client =
-        client.expect("endpoint A must accept the harness client within 5 s of RUNNING");
     // Admin grant invariant (contract §8).
+    let mut client = harness_client();
     assert!(
         client.granted_capabilities().contains(&Capability::Admin),
         "the elevated harness must be granted Admin: {:?}",
@@ -265,6 +246,100 @@ fn verify_endpoint_a() {
         )
         .expect("config.test serves locally");
     assert_eq!(tested["ok"], json!(true), "config.test: {tested}");
+}
+
+/// Connects the elevated harness client to endpoint A with a bounded
+/// retry (the server-bootstrap race — the 5 s budget of RUNNING).
+fn harness_client() -> IpcClient {
+    for _ in 0..100 {
+        match IpcClient::connect(
+            API_PIPE,
+            &ClientOptions {
+                kind: ClientKind::Gui,
+                version: "0.1.0-test".to_owned(),
+                name: Some("live-gate".to_owned()),
+                capabilities: vec![Capability::Read, Capability::Operator, Capability::Admin],
+                ..ClientOptions::default()
+            },
+        ) {
+            Ok(connected) => return connected,
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    panic!("endpoint A must accept the harness client within 5 s of RUNNING");
+}
+
+/// The repeat-push leg (slice 12-6a-2): a LOCAL config mutation via
+/// endpoint A (`rules.user.add` — the skeleton store starts at
+/// generation 1) must re-trigger the sync push. This is the
+/// generation-change trigger that the 12-6b ReCreate cycle will ride
+/// on. The assertion is STRICT: a 1009 event whose message carries
+/// "generation 2" (the startup push recorded generation 1 — the
+/// phrase is unique to the repeat push).
+///
+/// Bounded wait: the sync poll cadence is 250 ms; the budget covers a
+/// loaded machine. Same established caveat as [`verify_event_log`]:
+/// the query scans the LATEST events without a time window — a stale
+/// "generation 2" from a PREVIOUS gate run could satisfy it; the
+/// mutation step above is the live proof that THIS run advanced the
+/// generation (a time window is a possible future refinement).
+fn verify_repeat_push() {
+    let mut client = harness_client();
+    let added = client
+        .invoke(
+            methods::RULES_USER_ADD,
+            json!({
+                "rule": "DOMAIN-SUFFIX,example.com,DIRECT",
+                "expected_generation": 1
+            }),
+        )
+        .expect("rules.user.add serves locally");
+    assert_eq!(
+        added["generation"],
+        json!(2),
+        "the skeleton store must advance to generation 2: {added}"
+    );
+
+    // Wait for the repeat push: a 1009 carrying "generation 2". The
+    // query reuses the PROVEN `-Command` pattern of [`verify_event_log`]
+    // (provider-only XPath — no spaces, no nested predicate): the
+    // spaced XPath broke through the `-Command` quoting on 29.12, and
+    // the spaceless `]and(` variant returned EMPTY with NO stderr
+    // through the same path (the quoting collapses silently —
+    // diagnosed empirically). The text lives in `Properties[0].Value`,
+    // NOT in `.Message` (the provider has no message resources —
+    // `.Message` is null, the insertion string is the raw property;
+    // diagnosed empirically). The Rust side filters the `Id|Text`
+    // lines: a match requires BOTH the 1009 id and the phrase.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut text = String::new();
+    while Instant::now() < deadline {
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-WinEvent -LogName Application -FilterXPath \"*[System[Provider[@Name='AerisSvc']]]\" -MaxEvents 30 -ErrorAction Stop | ForEach-Object { \"{0}|{1}\" -f $_.Id, $_.Properties[0].Value }",
+            ])
+            .output()
+            .expect("powershell.exe runs");
+        assert!(
+            out.status.success(),
+            "Get-WinEvent query failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let hit = text.lines().any(|line| {
+            line.split_once('|').is_some_and(|(id, message)| {
+                id.trim() == "1009" && message.contains("generation 2")
+            })
+        });
+        if hit {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    panic!("no 1009 with \"generation 2\" within 15 s of the mutation: stdout={text}");
 }
 
 /// Event Log read-back (the slice's observability claim, live): the
@@ -418,6 +493,10 @@ fn service_live_elevated_cycle() {
 
         // The live endpoint-A surface.
         verify_endpoint_a();
+
+        // The repeat-push leg (12-6a-2): the local mutation re-triggers
+        // the sync push (generation 1 → 2 — the 12-6b ReCreate trigger).
+        verify_repeat_push();
 
         // Stop + wait STOPPED (clean SCM lifecycle).
         let mut status = std::mem::zeroed::<SERVICE_STATUS>();
