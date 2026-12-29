@@ -630,7 +630,10 @@ impl ProviderRuntime {
     /// outcome attribution (the assembly warning ordering discipline:
     /// remaining vehicle deferrals, chain compile warnings, group field
     /// deferrals). See the module docs for the rebuild-form evidence.
-    fn rebuild(
+    /// Crate-visible (этап 12, срез 12-9a): the cycle owner machine
+    /// (`provider_cycle`) drives the rebuild; the public API stays the
+    /// 11-4a surface (the `build_groups` pub(crate) precedent — 12-7).
+    pub(crate) fn rebuild(
         &self,
         doc: &ConfigDocument,
         user_rules: Option<&UserRules>,

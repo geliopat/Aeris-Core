@@ -126,6 +126,14 @@ pub mod assembly;
 // D-54 injection seams (vehicle dispatch, geo validation, proxy parser)
 // default to production.
 pub mod provider_runtime;
+// 12-9a (стадия 3): the provider update-cycle owner machine — the
+// ReCreate document cycle + the refresh cycle + the geo step over the
+// п.4 handles, publishing the immutable snapshot for the stage-4
+// consumer (the 11-4a этап-12 boundaries). Platform-neutral pure
+// composition (the provider_runtime/health_runtime precedents); the
+// live pipeline consumption + the service_mode wiring ride стадия 4 /
+// 12-9b (the module Boundaries — 12-9 PROJECT).
+pub mod provider_cycle;
 // 11-4b (D-45 п.3/п.6 рантайм-применение): the deferred group-field
 // application + the health-check execution composition — the dialer-proxy
 // chain plan over the compiled group set (cycle fail-closed), the chain
