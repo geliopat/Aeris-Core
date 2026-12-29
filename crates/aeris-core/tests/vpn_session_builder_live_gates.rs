@@ -522,6 +522,44 @@ impl aeris_core::tun_pipeline::ProxyDialer for NeverDialer {
     }
 }
 
+/// The never-called DIRECT leg dialer (11-3a): the gate never routes
+/// payloads through ANY leg (the fresh adapter carries no flows).
+#[cfg(windows)]
+struct NeverDirectDialer;
+
+#[cfg(windows)]
+impl aeris_core::direct_leg::DirectTcpSession for NeverSession {
+    fn write_payload(&mut self, _buf: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("the gate never routes payloads"))
+    }
+    fn read_response(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("the gate never routes payloads"))
+    }
+}
+
+#[cfg(windows)]
+impl aeris_core::direct_leg::DirectUdpSession for NeverSession {
+    fn send_payload(&mut self, _buf: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("the gate never routes payloads"))
+    }
+    fn recv_response(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("the gate never routes payloads"))
+    }
+}
+
+#[cfg(windows)]
+impl aeris_core::direct_leg::DirectDialer for NeverDirectDialer {
+    type Tcp = NeverSession;
+    type Udp = NeverSession;
+
+    fn connect_tcp(&mut self, _dst_ip: std::net::IpAddr, _dst_port: u16) -> io::Result<Self::Tcp> {
+        Err(io::Error::other("the gate never routes payloads"))
+    }
+    fn connect_udp(&mut self, _dst_ip: std::net::IpAddr, _dst_port: u16) -> io::Result<Self::Udp> {
+        Err(io::Error::other("the gate never routes payloads"))
+    }
+}
+
 /// The bounded pause: the empty-ring iterations stop the loop after
 /// the bound (the PauseGate mirror — the gate owns the iteration
 /// budget).
@@ -655,8 +693,12 @@ fn full_assembled_path_on_real_host() {
     // 11-1c consumption surface) and the fake dialer, the bounded
     // pause.
     let parts = assembly.into_routing().into_parts();
-    let mut pipeline =
-        aeris_core::tun_pipeline::Pipeline::new(parts.chain, parts.groups, NeverDialer);
+    let mut pipeline = aeris_core::tun_pipeline::Pipeline::new(
+        parts.chain,
+        parts.groups,
+        NeverDialer,
+        NeverDirectDialer,
+    );
     let mut terminator = TcpTerminator::new(
         RandomIss,
         TcpTerminationProfile::default(),

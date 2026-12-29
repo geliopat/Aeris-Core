@@ -23,6 +23,15 @@
 //!   fake-ip front, the OS hosts layer) and the lifecycle handle of
 //!   the synchronous resolver service (the pipeline integration rides
 //!   11-2c).
+//! - [`direct_leg`]: the DIRECT outbound leg (11-3a) — the injectable
+//!   dialer seam (`DirectDialer`, D-54) + the production synchronous
+//!   std::net dialer over the system stack; the pipeline routes
+//!   `RouteOutcome::Direct` flows through it instead of dropping them
+//!   (the contract decision 6 closure).
+//! - [`pipeline_composition`]: the production binding of the hostname
+//!   feed (11-3a) — the DNS assembly report rides into the pipeline
+//!   construction (`with_host_lookup(ResolverHostLookup)` + the
+//!   hijack plan; the borrowing form is the safe-Rust shape).
 //! - [`vpn_session_builder`]: the production VPN session assembly
 //!   (11-1c, P3-E) — the config → TUN derivation → RoutePlan →
 //!   interface/WFP plan surfaces behind the injected host probes, the
@@ -89,6 +98,19 @@ pub mod assembly;
 // injections); the production module implementations gate on Windows
 // inside the module (the zapret_runtime module-gate precedent).
 pub mod core_root;
+// 11-3a: the DIRECT outbound leg — the injectable dialer seam
+// (DirectDialer, D-54) + the production synchronous std::net dialer
+// over the system stack (NEVER through the tunnel; the contract
+// decision 6 closes: the pipeline no longer drops DIRECT flows).
+// Platform-neutral (the sockets are ordinary process sockets — the
+// WFP filters apply; the zapret_probe sync-socket precedent).
+pub mod direct_leg;
+// 11-3a: the production binding of the hostname feed — the DNS
+// assembly report (resolver handle + hijack plan) rides INTO the
+// pipeline construction (with_host_lookup(ResolverHostLookup) +
+// with_dns_hijack); the borrowing form is the safe-Rust shape (the
+// caller owns the assembly scope). Platform-neutral pure wiring.
+pub mod pipeline_composition;
 // 11-2a: the YAML dns: → RawDnsConfig mapper — the config-boundary
 // mapping (the tun_command map_raw_tun precedent: the structural gate
 // types the section, the mapper turns the decoded values into the

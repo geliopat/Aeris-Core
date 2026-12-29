@@ -68,6 +68,7 @@ use aeris_tun::{
     UDP_FLOW_IDLE_HORIZON_NS,
 };
 
+use crate::direct_leg::DirectDialer;
 use crate::tun_pipeline::{Pipeline, ProxyDialer};
 
 /// The health phase configuration (C.7d4c.3b — minimal form: the
@@ -272,16 +273,17 @@ pub struct RuntimeStats {
 /// The caller keeps every ownership handle (the forwarder/terminator/
 /// pipeline ride as mutable borrows): the device stays inspectable
 /// after the loop (the tests assert the write-back through it).
-pub fn run<D, DEV, PAUSE>(
+pub fn run<D, X, DEV, PAUSE>(
     forwarder: &mut Forwarder<DEV>,
     terminator: &mut TcpTerminator,
-    pipeline: &mut Pipeline<D>,
+    pipeline: &mut Pipeline<D, X>,
     pause: &mut PAUSE,
     config: &RuntimeConfig,
     stop: &StopHandle,
 ) -> RuntimeStats
 where
     D: ProxyDialer,
+    X: DirectDialer,
     DEV: TunDevice,
     PAUSE: IdlePause,
 {
@@ -408,19 +410,22 @@ where
 ///
 /// Spawn failure (resource exhaustion) panics with a fixed message —
 /// the fail-visible discipline (no hidden error path on the startup).
-pub fn start<DEV, D>(
+pub fn start<DEV, D, X>(
     mut forwarder: Forwarder<DEV>,
     mut terminator: TcpTerminator,
-    mut pipeline: Pipeline<D>,
+    mut pipeline: Pipeline<D, X>,
     config: RuntimeConfig,
 ) -> (JoinHandle<RuntimeStats>, StopHandle)
 where
     DEV: TunDevice + Send + 'static,
     D: ProxyDialer + Send + 'static,
+    X: DirectDialer + Send + 'static,
     // The dialled session products cross the thread boundary with
     // the pipeline (the threaded-runtime amendment).
     D::Tcp: Send,
     D::Udp: Send,
+    X::Tcp: Send,
+    X::Udp: Send,
 {
     let stop = StopHandle::new();
     let stop_for_loop = stop.clone();
@@ -755,6 +760,70 @@ mod tests {
         }
     }
 
+    // ===== 11-3a: the DIRECT leg doubles (the runtime tests inject
+    // their own shape — the production one rides
+    // `direct_leg::SystemDirectDialer`) =====
+
+    impl crate::direct_leg::DirectTcpSession for ScriptSession {
+        fn write_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+            self.state
+                .lock()
+                .expect("the mutex is uncontended in the synchronous loop")
+                .sends
+                .push(buf.to_vec());
+            Ok(())
+        }
+        fn read_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.pop_response(buf)
+        }
+    }
+
+    impl crate::direct_leg::DirectUdpSession for ScriptSession {
+        fn send_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+            self.state
+                .lock()
+                .expect("the mutex is uncontended in the synchronous loop")
+                .sends
+                .push(buf.to_vec());
+            Ok(())
+        }
+        fn recv_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.pop_response(buf)
+        }
+    }
+
+    /// The scripted DIRECT leg dialer: the same shared script state
+    /// serves both legs (the products reuse [`ScriptSession`]).
+    #[derive(Default)]
+    struct ScriptDirectDialer {
+        state: Arc<Mutex<ScriptState>>,
+    }
+
+    impl DirectDialer for ScriptDirectDialer {
+        type Tcp = ScriptSession;
+        type Udp = ScriptSession;
+
+        fn connect_tcp(
+            &mut self,
+            _dst_ip: std::net::IpAddr,
+            _dst_port: u16,
+        ) -> io::Result<Self::Tcp> {
+            Ok(ScriptSession {
+                state: Arc::clone(&self.state),
+            })
+        }
+
+        fn connect_udp(
+            &mut self,
+            _dst_ip: std::net::IpAddr,
+            _dst_port: u16,
+        ) -> io::Result<Self::Udp> {
+            Ok(ScriptSession {
+                state: Arc::clone(&self.state),
+            })
+        }
+    }
+
     /// The scripted dialer (both products share the session type).
     #[derive(Default)]
     struct ScriptDialer {
@@ -863,7 +932,7 @@ mod tests {
     fn pipeline_with(
         chain: aeris_routing::RuleChain,
         dialer: ScriptDialer,
-    ) -> Pipeline<ScriptDialer> {
+    ) -> Pipeline<ScriptDialer, ScriptDirectDialer> {
         Pipeline::new(
             chain,
             GroupSet::compile(&[GroupSpec::new(
@@ -873,6 +942,7 @@ mod tests {
             )])
             .expect("groups compile"),
             dialer,
+            ScriptDirectDialer::default(),
         )
     }
 

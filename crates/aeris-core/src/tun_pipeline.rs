@@ -9,17 +9,21 @@
 //! proxy responses back through the session layer (`write_to_session`
 //! for TCP, [`aeris_tun::build_udp_reply_frame`] for UDP).
 //!
-//! Boundaries (C.7d3 contract, C.7d4b amendments):
+//! Boundaries (C.7d3 contract, C.7d4b amendments, 11-3a):
 //! - The chain and the group set are INJECTED structures — assembling
 //!   them from the config document is P3-E (the document exposes no
 //!   compiled chains yet).
 //! - The dialer is INJECTED: the trait is synchronous and the runtime
 //!   slice (d4) bridges it to the async VLESS sessions; the tests use
 //!   fakes (D-54 determinism).
-//! - [`RouteOutcome::Direct`] drops with a counter — direct-dial is a
-//!   separate slice (contract decision 6); [`RouteOutcome::Reject`]
-//!   closes the TCP session (the engine emits the owed FIN/reset) and
-//!   drops UDP datagrams.
+//! - [`RouteOutcome::Direct`] rides the DIRECT leg (11-3a closes the
+//!   contract decision 6): the flow leaves through the injected
+//!   [`DirectDialer`](crate::direct_leg::DirectDialer) — an own
+//!   outbound connection through the system stack (NEVER through the
+//!   tunnel; the pre-11-3a drop counter retires — the failures ride
+//!   the dedicated leg error counters, AGENTS §2 no silent drops).
+//!   [`RouteOutcome::Reject`] closes the TCP session (the engine emits
+//!   the owed FIN/reset) and drops UDP datagrams.
 //! - Sessions cache by flow key; a read ERROR (EOF or failure) closes
 //!   the local TCP session / evicts the UDP path and its cache entry
 //!   (contract decision 7). C.7d4b decision 3 aligned the TCP read
@@ -44,10 +48,20 @@
 //!   surfaces): the injectable host feed ([`DnsHostLookup`] — a
 //!   fake-IP destination recovers its name into `Metadata.domain`
 //!   before the route) and the dns-hijack classification
-//!   ([`DnsHijackPlan`] — a hijacked destination never reaches the
-//!   dialer; the dedicated counters ride [`PipelineStats`]). Both
-//!   stay inert without the injection (the default pipeline behavior
-//!   is unchanged — the existing pins hold).
+//!   ([`DnsHijackPlan`] — a hijacked destination never reaches ANY
+//!   dialer — the proxy leg OR the DIRECT leg; the dedicated counters
+//!   ride [`PipelineStats`]). Both stay inert without the injection
+//!   (the default pipeline behavior is unchanged — the existing pins
+//!   hold).
+//! - 11-3a DIRECT leg integration: the pipeline OWNS the leg caches
+//!   (the direct TCP sessions / the direct UDP paths — keyed like the
+//!   proxy caches) and the same pump-grid discipline (dial-on-miss,
+//!   one response read per forwarded payload, the bounded poll cycle,
+//!   the sweep/EOF eviction). The Kill Switch priority holds by
+//!   construction: the hijack classification precedes the routing
+//!   (a :53 destination never reaches the leg) and the leg dials
+//!   through the system stack only (the WFP filters apply — the
+//!   `direct_leg` module docs).
 
 use std::collections::HashMap;
 use std::io;
@@ -59,14 +73,19 @@ use aeris_tun::{
     UdpFlowKey, UdpFlowRegistry, build_udp_reply_frame,
 };
 
+use crate::direct_leg::{DirectDialer, DirectTcpSession, DirectUdpSession};
 use crate::dns_pipeline::{DnsHijackPlan, DnsHostLookup, NoHostLookup};
 
 /// The routing outcome of a flow (contract decision 6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteOutcome {
-    /// DIRECT built-in: the pipeline drops the flow with a counter
-    /// (direct-dial is a separate slice — the tunnel never dials the
-    /// raw internet side itself).
+    /// DIRECT built-in (11-3a — contract decision 6 CLOSED): the flow
+    /// rides the DIRECT leg — an own outbound connection through the
+    /// system stack via the injected
+    /// [`DirectDialer`](crate::direct_leg::DirectDialer) (NEVER through
+    /// the tunnel; the pre-11-3a drop counter retires — the failures
+    /// ride the dedicated leg error counters, AGENTS §2 no silent
+    /// drops).
     Direct,
     /// REJECT built-in: the TCP session closes (the engine emits the
     /// owed FIN/reset); UDP datagrams drop.
@@ -74,10 +93,10 @@ pub enum RouteOutcome {
     /// ZAPRET built-in (CONFIGURATION §6, D-31/D-55): the full
     /// ZAPRET-outbound. The PACKET leg rides the `zapret_outbound`
     /// bridge (10g); the PAYLOAD leg drops with a counter until the
-    /// direct-dial slice lands (the contract decision 6 pattern — no
-    /// silent drops). The DPI-with/without distinction (the
-    /// DIRECT-NO-ZAPRET counterpart) is the packet-plane policy —
-    /// 10g-3.
+    /// 11-3b slice lands (the direct-dial leg itself landed with
+    /// 11-3a — the ZAPRET payload conversion is the 11-3b scope). The
+    /// DPI-with/without distinction (the DIRECT-NO-ZAPRET counterpart)
+    /// is the packet-plane policy — 10g-3.
     Zapret,
     /// The named proxy carries the flow (a group member name after
     /// expansion, or a plain proxy name).
@@ -136,8 +155,9 @@ pub fn udp_frame_meta(dg: &UdpDatagram) -> Metadata {
 /// other target expands through the group set when the name is a
 /// group (the member selection rides the injected health table), else
 /// it is a plain proxy name. `None` from the chain (no rule matched)
-/// drops fail-closed as [`RouteOutcome::Direct`] — the document-level
-/// fallback (the MATCH default) lands with the P3-E assembly.
+/// falls through as [`RouteOutcome::Direct`] (the DIRECT leg rides it
+/// — 11-3a) — the document-level fallback (the MATCH default) lands
+/// with the P3-E assembly.
 pub fn route_target(
     chain: &RuleChain,
     groups: &mut GroupSet,
@@ -212,24 +232,36 @@ pub trait ProxyDialer {
     fn dial_udp(&mut self, proxy: &str, dst_ip: IpAddr, dst_port: u16) -> io::Result<Self::Udp>;
 }
 
-/// Cumulative pipeline diagnostics (drop counters per contract decision
-/// 6 — every drop rides a counter, AGENTS §2 no silent drops).
+/// Cumulative pipeline diagnostics (every drop rides a counter —
+/// contract decision 6 + AGENTS §2 no silent drops; the DIRECT leg
+/// counters landed with 11-3a — the pre-11-3a drop counters retired
+/// with the drop behaviour itself).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PipelineStats {
     /// TCP payloads routed through the bridge.
     pub tcp_payloads_routed: u64,
-    /// TCP flows dropped as DIRECT (direct-dial — separate slice).
-    pub tcp_direct_drops: u64,
+    /// TCP payloads relayed through the DIRECT leg (11-3a: the own
+    /// outbound connection carried the flow through the system stack;
+    /// the failures ride the dedicated leg error counters below).
+    pub tcp_direct_relayed: u64,
+    /// TCP direct-leg dial failures (the payload drops — AGENTS §2).
+    pub tcp_direct_dial_errors: u64,
+    /// TCP direct-leg write failures (the session closes).
+    pub tcp_direct_write_errors: u64,
+    /// TCP direct-leg read failures (the session closes).
+    pub tcp_direct_read_errors: u64,
+    /// TCP direct-leg sessions evicted (EOF/error/sweep).
+    pub tcp_direct_sessions_closed: u64,
     /// TCP sessions closed by a REJECT decision.
     pub tcp_reject_closes: u64,
     /// TCP payloads routed to the ZAPRET outbound (the packet leg
-    /// rides the bridge — 10g; the payload leg drops with this
-    /// counter until the direct-dial slice lands).
+    /// rides the bridge — 10g; the payload leg drops with this counter
+    /// until the 11-3b slice lands).
     pub tcp_zapret_drops: u64,
     /// TCP payloads classified as dns-hijack (11-2c): the flow never
-    /// reaches the dialer — the local session closes with this
-    /// counter (the relay listener is the runtime boundary — этап
-    /// 12; AGENTS §2 no silent drops).
+    /// reaches ANY dialer — the local session closes with this counter
+    /// (the relay listener is the runtime boundary — этап 12; AGENTS
+    /// §2 no silent drops).
     pub tcp_dns_hijack_drops: u64,
     /// TCP proxy sessions dialled and cached.
     pub tcp_sessions_opened: u64,
@@ -241,25 +273,37 @@ pub struct PipelineStats {
     pub tcp_write_errors: u64,
     /// TCP proxy read failures (the session closes).
     pub tcp_read_errors: u64,
-    /// TCP proxy responses written into the session layer.
+    /// TCP responses written into the session layer (the proxy leg OR
+    /// the DIRECT leg — the leg-agnostic write-back counter; the leg
+    /// volumes ride the relay counters above).
     pub tcp_responses_written: u64,
     /// TCP poll-phase reads stopped by the per-step cap (C.7d4b
     /// decision 4).
     pub tcp_poll_cap_hits: u64,
     /// UDP datagrams routed through the bridge.
     pub udp_datagrams_routed: u64,
-    /// UDP datagrams dropped as DIRECT.
-    pub udp_direct_drops: u64,
+    /// UDP datagrams relayed through the DIRECT leg (11-3a: the
+    /// stateless relay carried the datagram; the reply frames ride
+    /// the leg-agnostic build counter below).
+    pub udp_direct_relayed: u64,
+    /// UDP direct-leg dial failures (the datagram drops — AGENTS §2).
+    pub udp_direct_dial_errors: u64,
+    /// UDP direct-leg send failures (the path closes).
+    pub udp_direct_send_errors: u64,
+    /// UDP direct-leg response read failures (the path closes).
+    pub udp_direct_recv_errors: u64,
+    /// UDP direct-leg paths evicted (EOF/error).
+    pub udp_direct_sessions_closed: u64,
     /// UDP datagrams dropped as REJECT.
     pub udp_reject_drops: u64,
     /// UDP datagrams routed to the ZAPRET outbound (the packet leg
-    /// rides the bridge — 10g; the payload leg drops with this
-    /// counter until the direct-dial slice lands).
+    /// rides the bridge — 10g; the payload leg drops with this counter
+    /// until the 11-3b slice lands).
     pub udp_zapret_drops: u64,
     /// UDP datagrams classified as dns-hijack (11-2c): the datagram
-    /// never reaches the dialer — it drops with this counter (the
-    /// relay listener is the runtime boundary — этап 12; AGENTS §2
-    /// no silent drops).
+    /// never reaches ANY dialer — it drops with this counter (the
+    /// relay listener is the runtime boundary — этап 12; AGENTS §2 no
+    /// silent drops).
     pub udp_dns_hijack_drops: u64,
     /// UDP proxy paths dialled and cached.
     pub udp_sessions_opened: u64,
@@ -271,7 +315,9 @@ pub struct PipelineStats {
     pub udp_send_errors: u64,
     /// UDP response read failures (the path closes).
     pub udp_recv_errors: u64,
-    /// UDP response frames built for the write-back.
+    /// UDP response frames built for the write-back (the proxy leg OR
+    /// the DIRECT leg — the leg-agnostic build counter; the leg volume
+    /// rides the relay counter above).
     pub udp_responses_built: u64,
     /// UDP response frames the reply builder refused (u16 length
     /// overflow — the v4 total length refuses earlier than the UDP
@@ -317,23 +363,42 @@ struct UdpPath<S> {
 /// Forwarder-registry ownership conflict; journal FACT D4-1). The
 /// session caches live here and survive across loop iterations.
 ///
-/// 11-2c: the second generic parameter `H` is the injectable DNS host
+/// 11-2c: the third generic parameter `H` is the injectable DNS host
 /// feed ([`DnsHostLookup`] — the fake-IP destination recovers its
 /// name before the route); the default [`NoHostLookup`] answers
-/// `None`, so `Pipeline<D>` (the single-parameter spelling the runtime
-/// uses) keeps the pre-11-2c behavior exactly.
-pub struct Pipeline<D: ProxyDialer, H: DnsHostLookup = NoHostLookup> {
+/// `None`, so `Pipeline<D, X>` (the two-parameter spelling the
+/// runtime uses) keeps the pre-11-2c behavior exactly.
+///
+/// 11-3a: the second generic parameter `X` is the injectable DIRECT
+/// leg dialer ([`DirectDialer`](crate::direct_leg::DirectDialer)) —
+/// REQUIRED at construction (the contract decision 6 closes: every
+/// pipeline dials DIRECT flows through the system stack; there is no
+/// drop-fallback shape — the pre-11-3a default would hide the leg).
+/// The leg caches live here (keyed like the proxy caches) and ride
+/// the same pump-grid discipline.
+pub struct Pipeline<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup = NoHostLookup> {
     chain: RuleChain,
     groups: GroupSet,
     health: MemberHealthTable,
     dialer: D,
+    /// The DIRECT leg dialer (11-3a): the own outbound connections
+    /// through the system stack (NEVER through the tunnel).
+    direct: X,
     /// The TCP proxy session cache (contract decision 7): keyed by the
     /// directed flow key.
     tcp_sessions: HashMap<TcpSessionKey, D::Tcp>,
+    /// The DIRECT TCP session cache (11-3a): keyed by the directed
+    /// flow key — the own connections of the direct leg (the same
+    /// eviction discipline: the sweep keys feed BOTH caches).
+    direct_tcp_sessions: HashMap<TcpSessionKey, X::Tcp>,
     /// The UDP proxy path cache: keyed by the full-cone flow key; the
     /// entries carry the stored addressing record (C.7d4b decision
     /// 4 — the poll phase replies without a datagram in hand).
     udp_sessions: HashMap<UdpFlowKey, UdpPath<D::Udp>>,
+    /// The DIRECT UDP path cache (11-3a): keyed by the full-cone flow
+    /// key; the entries carry the stored addressing record (the poll
+    /// phase mirror of the proxy side).
+    direct_udp_sessions: HashMap<UdpFlowKey, UdpPath<X::Udp>>,
     stats: PipelineStats,
     /// The DNS host feed (11-2c injection): recovers the original
     /// name of a fake-IP destination; the default answers `None`
@@ -345,20 +410,23 @@ pub struct Pipeline<D: ProxyDialer, H: DnsHostLookup = NoHostLookup> {
     hijack: DnsHijackPlan,
 }
 
-impl<D: ProxyDialer> Pipeline<D, NoHostLookup> {
-    /// Build the pipeline over the owned chain, group set and dialer
-    /// (the session layer rides the pump calls as parameters). The
-    /// DNS surfaces stay inert: the default host feed answers `None`
-    /// and the hijack plan empty (11-2c — the injections ride the
-    /// builders on the generic impl below).
-    pub fn new(chain: RuleChain, groups: GroupSet, dialer: D) -> Self {
+impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
+    /// Build the pipeline over the owned chain, group set, proxy dialer
+    /// and DIRECT leg dialer (the session layer rides the pump calls as
+    /// parameters). The DNS surfaces stay inert: the default host feed
+    /// answers `None` and the hijack plan empty (11-2c — the injections
+    /// ride the builders on the generic impl below).
+    pub fn new(chain: RuleChain, groups: GroupSet, dialer: D, direct: X) -> Self {
         Self {
             chain,
             groups,
             health: MemberHealthTable::new(),
             dialer,
+            direct,
             tcp_sessions: HashMap::new(),
+            direct_tcp_sessions: HashMap::new(),
             udp_sessions: HashMap::new(),
+            direct_udp_sessions: HashMap::new(),
             stats: PipelineStats::default(),
             host_lookup: NoHostLookup,
             hijack: DnsHijackPlan::default(),
@@ -366,18 +434,22 @@ impl<D: ProxyDialer> Pipeline<D, NoHostLookup> {
     }
 }
 
-impl<D: ProxyDialer, H: DnsHostLookup> Pipeline<D, H> {
+impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// Replace the DNS host feed (11-2c injection — the production
     /// adapter rides [`crate::dns_pipeline::ResolverHostLookup`] over
-    /// the resolver handle).
-    pub fn with_host_lookup<H2: DnsHostLookup>(self, host_lookup: H2) -> Pipeline<D, H2> {
+    /// the resolver handle; the 11-3a composition binding rides
+    /// [`crate::pipeline_composition`]).
+    pub fn with_host_lookup<H2: DnsHostLookup>(self, host_lookup: H2) -> Pipeline<D, X, H2> {
         Pipeline {
             chain: self.chain,
             groups: self.groups,
             health: self.health,
             dialer: self.dialer,
+            direct: self.direct,
             tcp_sessions: self.tcp_sessions,
+            direct_tcp_sessions: self.direct_tcp_sessions,
             udp_sessions: self.udp_sessions,
+            direct_udp_sessions: self.direct_udp_sessions,
             stats: self.stats,
             host_lookup,
             hijack: self.hijack,
@@ -392,13 +464,18 @@ impl<D: ProxyDialer, H: DnsHostLookup> Pipeline<D, H> {
         self
     }
 
-    /// Evict cached TCP proxy sessions whose session-layer entries the
+    /// Evict cached TCP sessions whose session-layer entries the
     /// terminator sweep reclaimed (C.7d4: the runtime feeds the sweep
-    /// keys — a swept session never leaves a stale cache entry).
+    /// keys — a swept session never leaves a stale cache entry). The
+    /// sweep keys feed BOTH caches (11-3a): the proxy sessions AND the
+    /// DIRECT leg sessions share the flow-key space.
     pub fn evict_tcp_sessions(&mut self, keys: &[TcpSessionKey]) {
         for key in keys {
             if self.tcp_sessions.remove(key).is_some() {
                 self.stats.tcp_sessions_closed += 1;
+            }
+            if self.direct_tcp_sessions.remove(key).is_some() {
+                self.stats.tcp_direct_sessions_closed += 1;
             }
         }
     }
@@ -415,10 +492,22 @@ impl<D: ProxyDialer, H: DnsHostLookup> Pipeline<D, H> {
         self.tcp_sessions.len()
     }
 
+    /// The number of cached DIRECT TCP sessions (11-3a).
+    #[must_use]
+    pub fn direct_tcp_session_count(&self) -> usize {
+        self.direct_tcp_sessions.len()
+    }
+
     /// The number of cached UDP proxy paths.
     #[must_use]
     pub fn udp_session_count(&self) -> usize {
         self.udp_sessions.len()
+    }
+
+    /// The number of cached DIRECT UDP paths (11-3a).
+    #[must_use]
+    pub fn direct_udp_session_count(&self) -> usize {
+        self.direct_udp_sessions.len()
     }
 
     /// The routing resolution of one flow (the shared decision core
@@ -477,8 +566,11 @@ impl<D: ProxyDialer, H: DnsHostLookup> Pipeline<D, H> {
             }
             match self.route(now_ns, &mut md) {
                 RouteOutcome::Direct => {
-                    // direct-dial — отдельный срез (contract decision 6).
-                    self.stats.tcp_direct_drops += 1;
+                    // 11-3a: the DIRECT leg carries the flow (the
+                    // contract decision 6 closes — the pre-11-3a drop
+                    // retires; the own connection rides the system
+                    // stack, the failures count on the leg counters).
+                    self.forward_tcp_direct(&key, &payload, terminator, now_ns, replies);
                 }
                 RouteOutcome::Reject => {
                     self.stats.tcp_reject_closes += 1;
@@ -489,8 +581,9 @@ impl<D: ProxyDialer, H: DnsHostLookup> Pipeline<D, H> {
                 }
                 RouteOutcome::Zapret => {
                     // the packet leg rides the bridge (10g-3); the
-                    // payload leg drops with a counter until the
-                    // direct-dial slice lands (contract decision 6).
+                    // payload leg drops with a counter until the 11-3b
+                    // slice lands (the direct-dial leg itself landed
+                    // with 11-3a — the ZAPRET conversion is 11-3b).
                     self.stats.tcp_zapret_drops += 1;
                 }
                 RouteOutcome::Proxy(name) => {
@@ -502,10 +595,16 @@ impl<D: ProxyDialer, H: DnsHostLookup> Pipeline<D, H> {
         // while the flow is idle would otherwise wait for the NEXT
         // forward of this session. Every cached session gets ONE
         // bounded drain cycle per step (the same cap discipline as
-        // the UDP post-send drain).
+        // the UDP post-send drain). The DIRECT leg sessions ride the
+        // same cycle (11-3a — the caches drain in a deterministic
+        // order: proxy first, direct second).
         let cached: Vec<TcpSessionKey> = self.tcp_sessions.keys().cloned().collect();
         for key in cached {
             self.poll_tcp_session(&key, terminator, now_ns, replies);
+        }
+        let direct_cached: Vec<TcpSessionKey> = self.direct_tcp_sessions.keys().cloned().collect();
+        for key in direct_cached {
+            self.poll_tcp_direct_session(&key, terminator, now_ns, replies);
         }
     }
 
@@ -634,6 +733,140 @@ impl<D: ProxyDialer, H: DnsHostLookup> Pipeline<D, H> {
         }
     }
 
+    // ===== The DIRECT leg (11-3a — the TCP mirror of the proxy
+    // discipline above: dial-on-miss, one response read per forwarded
+    // payload, the bounded poll cycle, the close-on-error eviction) =====
+
+    /// Forward one TCP payload through the DIRECT leg (11-3a): the own
+    /// outbound connection rides the system stack (NEVER through the
+    /// tunnel — the contract decision 6 closure). Dial on miss, write,
+    /// then ONE response read per forwarded payload (the pump-grid
+    /// discipline — the same shape as [`Self::forward_tcp`]). A read
+    /// ERROR (EOF or failure — C.7d4b decision 3) closes the local
+    /// session and evicts the cache entry; `Ok(0)` means nothing
+    /// pending right now (the session stays cached — the poll phase
+    /// drives idle responses).
+    fn forward_tcp_direct(
+        &mut self,
+        key: &TcpSessionKey,
+        payload: &[u8],
+        terminator: &mut TcpTerminator,
+        now_ns: u64,
+        replies: &mut Vec<Vec<u8>>,
+    ) {
+        // Dial on cache miss. The direct leg carries NO proxy identity —
+        // only the raw flow destination.
+        if !self.direct_tcp_sessions.contains_key(key) {
+            let dst_ip = tcp_addr_to_ip(&key.dst);
+            match self.direct.connect_tcp(dst_ip, key.dst_port) {
+                Ok(session) => {
+                    self.direct_tcp_sessions.insert(*key, session);
+                }
+                Err(_) => {
+                    // Fail-closed: the payload drops with the dedicated
+                    // counter; the session engine keeps the read
+                    // obligation (the same discipline as the proxy dial
+                    // failure — a module failure never takes the
+                    // pipeline down, ARCHITECTURE §1).
+                    self.stats.tcp_direct_dial_errors += 1;
+                    return;
+                }
+            }
+        }
+        // Write the payload. The entry exists: the miss path above
+        // inserted it (a dial failure returned already).
+        let session = self
+            .direct_tcp_sessions
+            .get_mut(key)
+            .expect("the dial path inserted the entry");
+        if session.write_payload(payload).is_err() {
+            self.stats.tcp_direct_write_errors += 1;
+            self.close_tcp_direct_session(key, terminator, now_ns, replies);
+            return;
+        }
+        self.stats.tcp_direct_relayed += 1;
+        // One response read per pump step.
+        let mut buf = vec![0u8; TCP_READ_BUF];
+        let session = self
+            .direct_tcp_sessions
+            .get_mut(key)
+            .expect("the write above proved the entry exists");
+        match session.read_response(&mut buf) {
+            Ok(0) => {
+                // Nothing pending right now (C.7d4b decision 3 — the
+                // session stays cached).
+            }
+            Ok(n) => {
+                terminator
+                    .registry_mut()
+                    .write_to_session(key, &buf[..n], now_ns, replies);
+                self.stats.tcp_responses_written += 1;
+            }
+            Err(_) => {
+                self.stats.tcp_direct_read_errors += 1;
+                self.close_tcp_direct_session(key, terminator, now_ns, replies);
+            }
+        }
+    }
+
+    /// Close a DIRECT TCP session: evict the cache entry and let the
+    /// session engine emit the owed FIN/reset (the mirror of
+    /// [`Self::close_tcp_session`] — the leg counters stay separate).
+    fn close_tcp_direct_session(
+        &mut self,
+        key: &TcpSessionKey,
+        terminator: &mut TcpTerminator,
+        now_ns: u64,
+        replies: &mut Vec<Vec<u8>>,
+    ) {
+        self.direct_tcp_sessions.remove(key);
+        self.stats.tcp_direct_sessions_closed += 1;
+        terminator
+            .registry_mut()
+            .close_session(key, now_ns, replies);
+    }
+
+    /// The DIRECT leg TCP poll cycle (11-3a — the mirror of
+    /// [`Self::poll_tcp_session`]): ONE bounded drain of a cached direct
+    /// session per pump step. Responses ride `write_to_session`; a read
+    /// ERROR (EOF or failure) closes the local session and evicts the
+    /// entry; the cap keeps the step finite.
+    fn poll_tcp_direct_session(
+        &mut self,
+        key: &TcpSessionKey,
+        terminator: &mut TcpTerminator,
+        now_ns: u64,
+        replies: &mut Vec<Vec<u8>>,
+    ) {
+        let mut buf = vec![0u8; TCP_READ_BUF];
+        let mut reads = 0usize;
+        loop {
+            let session = self
+                .direct_tcp_sessions
+                .get_mut(key)
+                .expect("the key came from the cache enumeration");
+            match session.read_response(&mut buf) {
+                Ok(0) => break, // nothing pending right now
+                Ok(n) => {
+                    terminator
+                        .registry_mut()
+                        .write_to_session(key, &buf[..n], now_ns, replies);
+                    self.stats.tcp_responses_written += 1;
+                }
+                Err(_) => {
+                    self.stats.tcp_direct_read_errors += 1;
+                    self.close_tcp_direct_session(key, terminator, now_ns, replies);
+                    break;
+                }
+            }
+            reads += 1;
+            if reads >= TCP_POLL_CAP {
+                self.stats.tcp_poll_cap_hits += 1;
+                break;
+            }
+        }
+    }
+
     /// The UDP bridge step (contract decision 5): dequeue every flow's
     /// pending datagrams, route, forward through the UDP path cache
     /// and build the response frames for the write-back.
@@ -658,9 +891,14 @@ impl<D: ProxyDialer, H: DnsHostLookup> Pipeline<D, H> {
                     }
                     DequeueOutcome::Eof => {
                         // The handler side closed the flow: evict the
-                        // proxy path (journal closeAll discipline).
+                        // proxy path AND the direct leg path (journal
+                        // closeAll discipline — 11-3a: both caches
+                        // share the flow-key space).
                         if self.udp_sessions.remove(&key).is_some() {
                             self.stats.udp_sessions_closed += 1;
+                        }
+                        if self.direct_udp_sessions.remove(&key).is_some() {
+                            self.stats.udp_direct_sessions_closed += 1;
                         }
                         break;
                     }
@@ -670,10 +908,16 @@ impl<D: ProxyDialer, H: DnsHostLookup> Pipeline<D, H> {
         }
         // C.7d4b decision 4 — the poll phase (the TCP mirror): every
         // cached path gets ONE bounded drain cycle per step; the reply
-        // frames reverse the STORED addressing record of the path.
+        // frames reverse the STORED addressing record of the path. The
+        // DIRECT leg paths ride the same cycle (11-3a — the caches
+        // drain in a deterministic order: proxy first, direct second).
         let cached: Vec<UdpFlowKey> = self.udp_sessions.keys().cloned().collect();
         for key in cached {
             self.poll_udp_path(&key, replies);
+        }
+        let direct_cached: Vec<UdpFlowKey> = self.direct_udp_sessions.keys().cloned().collect();
+        for key in direct_cached {
+            self.poll_udp_direct_path(&key, replies);
         }
     }
 
@@ -701,15 +945,20 @@ impl<D: ProxyDialer, H: DnsHostLookup> Pipeline<D, H> {
         // the whole forward sequence (the name binding stays in scope).
         match self.route(now_ns, &mut md) {
             RouteOutcome::Direct => {
-                self.stats.udp_direct_drops += 1;
+                // 11-3a: the DIRECT leg carries the datagram (the
+                // contract decision 6 closes — the stateless relay
+                // shape: the reply frames reverse the datagram
+                // addressing through the shared grammar).
+                self.forward_udp_direct(&flow_key, &dg, replies);
             }
             RouteOutcome::Reject => {
                 self.stats.udp_reject_drops += 1;
             }
             RouteOutcome::Zapret => {
                 // the packet leg rides the bridge (10g-3); the
-                // payload leg drops with a counter until the
-                // direct-dial slice lands (contract decision 6).
+                // payload leg drops with a counter until the 11-3b
+                // slice lands (the direct-dial leg itself landed with
+                // 11-3a — the ZAPRET conversion is 11-3b).
                 self.stats.udp_zapret_drops += 1;
             }
             RouteOutcome::Proxy(name) => {
@@ -864,6 +1113,175 @@ impl<D: ProxyDialer, H: DnsHostLookup> Pipeline<D, H> {
                     self.udp_sessions.remove(flow_key);
                     self.stats.udp_sessions_closed += 1;
                     self.stats.udp_recv_errors += 1;
+                    break;
+                }
+            }
+            reads += 1;
+            if reads >= UDP_RESPONSE_CAP {
+                self.stats.udp_response_cap_hits += 1;
+                break;
+            }
+        }
+    }
+
+    // ===== The DIRECT leg (11-3a — the UDP mirror of the proxy
+    // discipline above; the stateless relay: every reply frame reverses
+    // the datagram addressing through the shared grammar) =====
+
+    /// Forward one UDP datagram through the DIRECT leg (11-3a): dial on
+    /// miss (the first-destination binding — the d3 discipline the
+    /// proxy side rides), send, then the bounded response reads. The
+    /// stored addressing record tracks every forwarded datagram (the
+    /// poll phase mirror). The relay is STATELESS at the frame level:
+    /// the reply grammar ([`build_udp_reply_frame`]) owns the framing —
+    /// no persistent path semantics beyond the socket facade.
+    fn forward_udp_direct(
+        &mut self,
+        flow_key: &UdpFlowKey,
+        dg: &UdpDatagram,
+        replies: &mut Vec<Vec<u8>>,
+    ) {
+        // Dial on cache miss (the direct leg carries NO proxy identity
+        // — only the raw flow destination).
+        if !self.direct_udp_sessions.contains_key(flow_key) {
+            let dst_ip = udp_addr_to_ip(&dg.dst);
+            match self.direct.connect_udp(dst_ip, dg.dst_port) {
+                Ok(session) => {
+                    self.direct_udp_sessions.insert(
+                        flow_key.clone(),
+                        UdpPath {
+                            session,
+                            // The record starts at the FIRST datagram
+                            // (the connect binds its destination — the
+                            // d3 first-destination binding mirror).
+                            last_dest: UdpDest {
+                                dst: dg.dst,
+                                dst_port: dg.dst_port,
+                            },
+                        },
+                    );
+                }
+                Err(_) => {
+                    // Fail-closed: the datagram drops with the
+                    // dedicated counter (AGENTS §2 — no silent drops;
+                    // a module failure never takes the pipeline down,
+                    // ARCHITECTURE §1).
+                    self.stats.udp_direct_dial_errors += 1;
+                    return;
+                }
+            }
+        }
+        // Send the datagram. The entry exists: the miss path above
+        // inserted it (a dial failure returned already).
+        let path = self
+            .direct_udp_sessions
+            .get_mut(flow_key)
+            .expect("the dial path inserted the entry");
+        if path.session.send_payload(&dg.payload).is_err() {
+            self.stats.udp_direct_send_errors += 1;
+            self.direct_udp_sessions.remove(flow_key);
+            self.stats.udp_direct_sessions_closed += 1;
+            return;
+        }
+        self.stats.udp_direct_relayed += 1;
+        // The record tracks the LAST forwarded datagram (UdpAddr is
+        // Copy): the poll phase reverses it into the reply frames.
+        self.direct_udp_sessions
+            .get_mut(flow_key)
+            .expect("the send above proved the entry exists")
+            .last_dest = UdpDest {
+            dst: dg.dst,
+            dst_port: dg.dst_port,
+        };
+        // The bounded response read (the per-step cap keeps the
+        // synchronous step finite; the bound itself is the detection —
+        // no hidden state). The reply frames reverse the datagram
+        // addressing (the shared grammar owns it — 11-3a stateless
+        // relay).
+        let mut buf = vec![0u8; TCP_READ_BUF];
+        let mut reads = 0usize;
+        loop {
+            let path = self
+                .direct_udp_sessions
+                .get_mut(flow_key)
+                .expect("the send above proved the entry exists");
+            match path.session.recv_response(&mut buf) {
+                Ok(0) => break, // nothing pending right now
+                Ok(n) => {
+                    match build_udp_reply_frame(dg.dst, dg.src, dg.dst_port, dg.src_port, &buf[..n])
+                    {
+                        Some(frame) => {
+                            replies.push(frame);
+                            self.stats.udp_responses_built += 1;
+                        }
+                        // Refused grammar (the u16 length overflow):
+                        // the response datagram is lost — counted, no
+                        // silent drop (AGENTS §2).
+                        None => self.stats.udp_responses_refused += 1,
+                    }
+                }
+                Err(_) => {
+                    // The path closed: evict the cache entry.
+                    self.direct_udp_sessions.remove(flow_key);
+                    self.stats.udp_direct_sessions_closed += 1;
+                    self.stats.udp_direct_recv_errors += 1;
+                    break;
+                }
+            }
+            reads += 1;
+            if reads >= UDP_RESPONSE_CAP {
+                self.stats.udp_response_cap_hits += 1;
+                break;
+            }
+        }
+    }
+
+    /// The DIRECT leg UDP poll cycle (11-3a — the mirror of
+    /// [`Self::poll_udp_path`]): ONE bounded drain of a cached direct
+    /// path per step. The reply frames reverse the STORED addressing
+    /// record (the poll phase has no datagram in hand); a read error
+    /// evicts the path; the cap keeps the step finite.
+    fn poll_udp_direct_path(&mut self, flow_key: &UdpFlowKey, replies: &mut Vec<Vec<u8>>) {
+        // The record is Copy; read it before the drain loop borrows
+        // the entry mutably.
+        let dest = self
+            .direct_udp_sessions
+            .get(flow_key)
+            .expect("the key came from the cache enumeration")
+            .last_dest;
+        let mut buf = vec![0u8; TCP_READ_BUF];
+        let mut reads = 0usize;
+        loop {
+            let path = self
+                .direct_udp_sessions
+                .get_mut(flow_key)
+                .expect("the key came from the cache enumeration");
+            match path.session.recv_response(&mut buf) {
+                Ok(0) => break, // nothing pending right now
+                Ok(n) => {
+                    // The reply frame reverses the STORED record: the
+                    // source half rides the full-cone flow key, the
+                    // destination half the record (the same grammar
+                    // the post-send drain owns).
+                    match build_udp_reply_frame(
+                        dest.dst,
+                        flow_key.src,
+                        dest.dst_port,
+                        flow_key.src_port,
+                        &buf[..n],
+                    ) {
+                        Some(frame) => {
+                            replies.push(frame);
+                            self.stats.udp_responses_built += 1;
+                        }
+                        None => self.stats.udp_responses_refused += 1,
+                    }
+                }
+                Err(_) => {
+                    // The path closed: evict the cache entry.
+                    self.direct_udp_sessions.remove(flow_key);
+                    self.stats.udp_direct_sessions_closed += 1;
+                    self.stats.udp_direct_recv_errors += 1;
                     break;
                 }
             }
@@ -1126,6 +1544,41 @@ mod tests {
         /// dial-time `UdpScript::fail_recv` fires during the first
         /// pump only).
         udp_recv_refused: bool,
+        // ===== 11-3a: the DIRECT leg doubles (the same recording
+        // discipline — the connects carry the RAW destination). =====
+        fail_direct_tcp_connect: bool,
+        fail_direct_udp_connect: bool,
+        /// The per-connect response scripts (moved into the shared
+        /// queues at connect time — the shared-queue discipline).
+        direct_scripts: VecDeque<DirectScript>,
+        direct_tcp_connects: Vec<(IpAddr, u16)>,
+        direct_udp_connects: Vec<(IpAddr, u16)>,
+        direct_tcp_writes: Vec<Vec<u8>>,
+        direct_udp_sends: Vec<Vec<u8>>,
+        direct_tcp_queues: Vec<VecDeque<Vec<u8>>>,
+        direct_udp_queues: Vec<VecDeque<Vec<u8>>>,
+        /// Runtime knob (the poll-phase eviction pickup mirror): refuse
+        /// a CACHED direct path's recv BETWEEN pumps.
+        direct_recv_refused: bool,
+    }
+
+    /// A scripted DIRECT leg profile (the TCP product rides
+    /// `fail_write`/`fail_read` as the write/recv knobs; the UDP
+    /// product rides them as the send/recv knobs — the shared script
+    /// serves both connects).
+    #[derive(Default)]
+    struct DirectScript {
+        fail_write: bool,
+        fail_read: bool,
+        /// C.7d4b decision 3 mirror: the direct-side EOF rides the read
+        /// ERROR (the exhausted queue alone means "nothing pending").
+        eof: bool,
+        /// Greedy mode: every read returns one byte forever (the cap
+        /// mirror).
+        greedy: bool,
+        /// The responses served per connect (moved into the shared
+        /// queue at connect time).
+        responses: Vec<Vec<u8>>,
     }
 
     struct FakeDialer {
@@ -1294,6 +1747,175 @@ mod tests {
         }
     }
 
+    // ===== 11-3a: the DIRECT leg doubles (D-54 recording fakes) =====
+
+    struct FakeDirectDialer {
+        state: Rc<RefCell<FakeState>>,
+    }
+
+    impl FakeDirectDialer {
+        fn new(state: Rc<RefCell<FakeState>>) -> Self {
+            Self { state }
+        }
+    }
+
+    impl DirectDialer for FakeDirectDialer {
+        type Tcp = FakeDirectTcpSession;
+        type Udp = FakeDirectUdpSession;
+
+        fn connect_tcp(
+            &mut self,
+            dst_ip: IpAddr,
+            dst_port: u16,
+        ) -> io::Result<FakeDirectTcpSession> {
+            let mut state = self.state.borrow_mut();
+            // The connect carries the RAW destination — NO proxy name
+            // (the direct leg carries no proxy identity).
+            state.direct_tcp_connects.push((dst_ip, dst_port));
+            if state.fail_direct_tcp_connect {
+                return Err(io::Error::other("direct connect refused"));
+            }
+            let script = state.direct_scripts.pop_front().unwrap_or_default();
+            // The shared-queue discipline (the proxy-side mirror).
+            let queue_index = state.direct_tcp_queues.len();
+            state
+                .direct_tcp_queues
+                .push(VecDeque::from(script.responses));
+            Ok(FakeDirectTcpSession {
+                state: Rc::clone(&self.state),
+                queue_index,
+                fail_write: script.fail_write,
+                fail_read: script.fail_read,
+                eof: script.eof,
+                greedy: script.greedy,
+            })
+        }
+
+        fn connect_udp(
+            &mut self,
+            dst_ip: IpAddr,
+            dst_port: u16,
+        ) -> io::Result<FakeDirectUdpSession> {
+            let mut state = self.state.borrow_mut();
+            state.direct_udp_connects.push((dst_ip, dst_port));
+            if state.fail_direct_udp_connect {
+                return Err(io::Error::other("direct connect refused"));
+            }
+            let script = state.direct_scripts.pop_front().unwrap_or_default();
+            let queue_index = state.direct_udp_queues.len();
+            state
+                .direct_udp_queues
+                .push(VecDeque::from(script.responses));
+            Ok(FakeDirectUdpSession {
+                state: Rc::clone(&self.state),
+                queue_index,
+                fail_write: script.fail_write,
+                fail_read: script.fail_read,
+                greedy: script.greedy,
+            })
+        }
+    }
+
+    struct FakeDirectTcpSession {
+        state: Rc<RefCell<FakeState>>,
+        /// The shared-queue index (the injection-between-pumps mirror).
+        queue_index: usize,
+        fail_write: bool,
+        fail_read: bool,
+        eof: bool,
+        greedy: bool,
+    }
+
+    impl crate::direct_leg::DirectTcpSession for FakeDirectTcpSession {
+        fn write_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+            if self.fail_write {
+                return Err(io::Error::other("direct write refused"));
+            }
+            self.state.borrow_mut().direct_tcp_writes.push(buf.to_vec());
+            Ok(())
+        }
+
+        fn read_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.fail_read {
+                return Err(io::Error::other("direct read refused"));
+            }
+            if self.greedy {
+                buf[0] = 0x5A;
+                return Ok(1);
+            }
+            let response = self
+                .state
+                .borrow_mut()
+                .direct_tcp_queues
+                .get_mut(self.queue_index)
+                .and_then(|queue| queue.pop_front());
+            match response {
+                Some(response) => {
+                    let n = response.len().min(buf.len());
+                    buf[..n].copy_from_slice(&response[..n]);
+                    Ok(n)
+                }
+                // The C.7d4b decision 3 mirror: the exhausted queue
+                // surfaces the direct-side EOF as an ERROR; the queue
+                // alone means "nothing pending right now".
+                None if self.eof => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "direct-side EOF",
+                )),
+                None => Ok(0),
+            }
+        }
+    }
+
+    struct FakeDirectUdpSession {
+        state: Rc<RefCell<FakeState>>,
+        /// The shared-queue index (the injection-between-pumps mirror).
+        queue_index: usize,
+        fail_write: bool,
+        fail_read: bool,
+        greedy: bool,
+    }
+
+    impl crate::direct_leg::DirectUdpSession for FakeDirectUdpSession {
+        fn send_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+            if self.fail_write {
+                return Err(io::Error::other("direct send refused"));
+            }
+            self.state.borrow_mut().direct_udp_sends.push(buf.to_vec());
+            Ok(())
+        }
+
+        fn recv_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            // The runtime knob fires for CACHED paths too (the
+            // poll-phase eviction pickup mirror).
+            if self.state.borrow().direct_recv_refused {
+                return Err(io::Error::other("direct recv refused"));
+            }
+            if self.fail_read {
+                return Err(io::Error::other("direct recv refused"));
+            }
+            if self.greedy {
+                buf[0] = 0x5A;
+                return Ok(1);
+            }
+            let response = self
+                .state
+                .borrow_mut()
+                .direct_udp_queues
+                .get_mut(self.queue_index)
+                .and_then(|queue| queue.pop_front());
+            match response {
+                Some(response) => {
+                    let n = response.len().min(buf.len());
+                    buf[..n].copy_from_slice(&response[..n]);
+                    Ok(n)
+                }
+                // Exhausted queue: nothing pending right now.
+                None => Ok(0),
+            }
+        }
+    }
+
     /// The fixture bundle: everything a pipeline test owns (C.7d4: the
     /// pipeline takes chain/groups BY VALUE and the session layer
     /// rides the pump calls as parameters — the harness keeps the
@@ -1384,7 +2006,10 @@ mod tests {
     // ===== route_target =====
 
     #[test]
-    fn route_target_no_match_drops_direct() {
+    fn route_target_no_match_maps_direct() {
+        // The fall-through mapping (the no-match fallback): the Direct
+        // OUTCOME rides the DIRECT leg since 11-3a (the mapping itself
+        // is unchanged — the drop behaviour retired with the leg).
         let mut groups = groups_with_select();
         let health = MemberHealthTable::new();
         let mut md = tcp_frame_meta(&test_key(4000));
@@ -1476,6 +2101,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
@@ -1484,7 +2110,7 @@ mod tests {
         assert_eq!(stats.tcp_payloads_routed, 1);
         assert_eq!(stats.tcp_sessions_opened, 1);
         assert_eq!(stats.tcp_responses_written, 1);
-        assert_eq!(stats.tcp_direct_drops, 0);
+        assert_eq!(stats.tcp_direct_relayed, 0, "the proxy leg flow");
         assert_eq!(pipeline.tcp_session_count(), 1);
         // The dial carried the routed target and the flow destination.
         let dials = harness.state.borrow().tcp_dials.clone();
@@ -1508,22 +2134,93 @@ mod tests {
     }
 
     #[test]
-    fn pump_tcp_direct_drops_with_counter() {
+    fn pump_tcp_direct_relays_through_the_direct_leg() {
+        // 11-3a: the DIRECT flow rides the DIRECT leg (the contract
+        // decision 6 closes — the pre-11-3a drop retires): the own
+        // connection through the system stack carries the payload and
+        // writes the response back through the session engine.
         let mut harness = Harness::new("DIRECT");
+        harness
+            .state
+            .borrow_mut()
+            .direct_scripts
+            .push_back(DirectScript {
+                responses: vec![b"world".to_vec()],
+                ..Default::default()
+            });
         feed_handshake_and_data(&mut harness.terminator, b"hello");
         let mut pipeline = Pipeline::new(
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
         let stats = *pipeline.stats();
         assert_eq!(stats.tcp_payloads_routed, 1);
-        assert_eq!(stats.tcp_direct_drops, 1);
-        assert_eq!(stats.tcp_sessions_opened, 0);
-        assert!(harness.state.borrow().tcp_dials.is_empty());
-        assert_eq!(pipeline.tcp_session_count(), 0);
+        assert_eq!(stats.tcp_direct_relayed, 1);
+        assert_eq!(
+            stats.tcp_sessions_opened, 0,
+            "the proxy leg stays untouched"
+        );
+        // The connect carried the RAW flow destination (no proxy name).
+        let connects = harness.state.borrow().direct_tcp_connects.clone();
+        assert_eq!(connects, vec![(IpAddr::V4(Ipv4Addr::from(REMOTE)), 80)]);
+        // The payload reached the direct session.
+        assert_eq!(
+            harness.state.borrow().direct_tcp_writes,
+            vec![b"hello".to_vec()]
+        );
+        // The wire owed the SYN-ACK plus the response segment behind
+        // the fixed headers (v4 20 + TCP 20).
+        assert!(replies.len() >= 2, "replies: {replies:?}");
+        let last = replies.last().expect("last reply");
+        assert!(last.len() > 40);
+        assert_eq!(&last[40..45], b"world");
+        assert_eq!(pipeline.direct_tcp_session_count(), 1, "the session caches");
+    }
+
+    #[test]
+    fn pump_tcp_direct_dial_failure_drops_with_counter_and_keeps_the_pipeline_alive() {
+        // 11-3a test item (3): the failing direct dialer surfaces a
+        // typed refusal — the payload drops with the dedicated counter
+        // and the pipeline stays alive (a module failure never takes
+        // the rest down, ARCHITECTURE §1): the proxy leg keeps
+        // forwarding afterwards.
+        let mut harness = Harness::new("DIRECT");
+        harness.state.borrow_mut().fail_direct_tcp_connect = true;
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_direct_dial_errors, 1);
+        assert_eq!(stats.tcp_direct_relayed, 0);
+        assert_eq!(pipeline.direct_tcp_session_count(), 0);
+        // The pipeline stays alive: the proxy leg still forwards (the
+        // forward layer drives it directly — the chain keyspace stays
+        // the test's point: the leg separation, not the routing).
+        harness.state.borrow_mut().tcp_scripts.push_back(TcpScript {
+            responses: vec![b"alive".to_vec()],
+            ..Default::default()
+        });
+        let key = test_key(4001);
+        pipeline.forward_tcp(
+            &key,
+            b"second",
+            "testproxy".to_owned(),
+            &mut harness.terminator,
+            20,
+            &mut replies,
+        );
+        assert_eq!(pipeline.stats().tcp_sessions_opened, 1);
+        assert_eq!(harness.state.borrow().tcp_writes, vec![b"second".to_vec()]);
     }
 
     #[test]
@@ -1537,13 +2234,14 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
         let stats = *pipeline.stats();
         assert_eq!(stats.tcp_payloads_routed, 1);
         assert_eq!(stats.tcp_zapret_drops, 1);
-        assert_eq!(stats.tcp_direct_drops, 0);
+        assert_eq!(stats.tcp_direct_relayed, 0);
         assert_eq!(stats.tcp_sessions_opened, 0);
         assert!(harness.state.borrow().tcp_dials.is_empty());
         assert_eq!(pipeline.tcp_session_count(), 0);
@@ -1557,6 +2255,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
@@ -1577,6 +2276,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
@@ -1600,6 +2300,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
@@ -1621,6 +2322,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
@@ -1644,6 +2346,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
@@ -1669,6 +2372,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
@@ -1709,6 +2413,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
@@ -1742,6 +2447,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let key = test_key(4000);
         let mut replies = Vec::new();
@@ -1801,6 +2507,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
@@ -1824,6 +2531,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
@@ -1864,6 +2572,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
@@ -1890,6 +2599,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
@@ -1927,6 +2637,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -1960,19 +2671,31 @@ mod tests {
     }
 
     #[test]
-    fn pump_udp_direct_and_reject_drop_with_counters() {
+    fn pump_udp_direct_relays_and_reject_drops_with_counters() {
         {
+            // 11-3a: the DIRECT datagram rides the DIRECT leg (the
+            // contract decision 6 closes — the pre-11-3a drop retires):
+            // the stateless relay connects the RAW destination and
+            // sends the payload through the system stack.
             let mut harness = Harness::new("DIRECT");
             harness.registry.enqueue(test_datagram(4000, b"q"), 0);
             let mut pipeline = Pipeline::new(
                 harness.chain,
                 harness.groups,
                 FakeDialer::new(Rc::clone(&harness.state)),
+                FakeDirectDialer::new(Rc::clone(&harness.state)),
             );
             let mut replies = Vec::new();
             pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
-            assert_eq!(pipeline.stats().udp_direct_drops, 1);
+            assert_eq!(pipeline.stats().udp_direct_relayed, 1);
             assert!(harness.state.borrow().udp_dials.is_empty());
+            // The connect carried the RAW flow destination (no proxy
+            // name); the payload reached the direct path.
+            assert_eq!(
+                harness.state.borrow().direct_udp_connects.clone(),
+                vec![(IpAddr::V4(Ipv4Addr::from(REMOTE)), 53)]
+            );
+            assert_eq!(harness.state.borrow().direct_udp_sends, vec![b"q".to_vec()]);
         }
         {
             let mut harness = Harness::new("REJECT");
@@ -1981,6 +2704,7 @@ mod tests {
                 harness.chain,
                 harness.groups,
                 FakeDialer::new(Rc::clone(&harness.state)),
+                FakeDirectDialer::new(Rc::clone(&harness.state)),
             );
             let mut replies = Vec::new();
             pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -1996,13 +2720,85 @@ mod tests {
                 harness.chain,
                 harness.groups,
                 FakeDialer::new(Rc::clone(&harness.state)),
+                FakeDirectDialer::new(Rc::clone(&harness.state)),
             );
             let mut replies = Vec::new();
             pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
             assert_eq!(pipeline.stats().udp_zapret_drops, 1);
-            assert_eq!(pipeline.stats().udp_direct_drops, 0);
+            assert_eq!(pipeline.stats().udp_direct_relayed, 0);
             assert!(harness.state.borrow().udp_dials.is_empty());
         }
+    }
+
+    #[test]
+    fn pump_udp_direct_reply_frame_reverses_the_addressing() {
+        // 11-3a test item (2): the stateless relay reply frame on the
+        // DIRECT leg — the response datagram rides the SHARED grammar
+        // (build_udp_reply_frame) with the RECEIVED datagram addressing
+        // reversed (the wire bytes pin the reversal — the proxy-side
+        // frame test mirror).
+        let mut harness = Harness::new("DIRECT");
+        harness
+            .state
+            .borrow_mut()
+            .direct_scripts
+            .push_back(DirectScript {
+                responses: vec![b"answer".to_vec()],
+                ..Default::default()
+            });
+        harness.registry.enqueue(test_datagram(4000, b"q"), 0);
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        assert_eq!(pipeline.stats().udp_direct_relayed, 1);
+        // The reply frame reverses the addressing (the builder owns
+        // the grammar; the test checks the wire bytes).
+        assert_eq!(replies.len(), 1);
+        let frame = &replies[0];
+        assert_eq!(frame[0] >> 4, 4);
+        assert_eq!(frame[9], 17, "UDP protocol");
+        assert_eq!(&frame[12..16], &REMOTE, "reply source");
+        assert_eq!(&frame[16..20], &LOCAL, "reply destination");
+        assert_eq!(u16::from_be_bytes([frame[20], frame[21]]), 53);
+        assert_eq!(u16::from_be_bytes([frame[22], frame[23]]), 4000);
+        assert_eq!(&frame[28..], b"answer");
+        assert_eq!(pipeline.stats().udp_responses_built, 1);
+    }
+
+    #[test]
+    fn pump_udp_direct_dial_failure_drops_datagram_with_counter() {
+        // The UDP mirror of the typed-refusal item (3): the failing
+        // direct dialer drops the datagram with the dedicated counter
+        // and the pipeline stays alive (the NEXT datagram rides the
+        // leg once the failure clears — ARCHITECTURE §1).
+        let mut harness = Harness::new("DIRECT");
+        harness.state.borrow_mut().fail_direct_udp_connect = true;
+        harness.registry.enqueue(test_datagram(4000, b"q"), 0);
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        assert_eq!(pipeline.stats().udp_direct_dial_errors, 1);
+        assert_eq!(pipeline.stats().udp_direct_relayed, 0);
+        assert_eq!(pipeline.direct_udp_session_count(), 0);
+        assert!(replies.is_empty());
+        // The pipeline stays alive: a SECOND datagram (fresh flow key —
+        // port 4001) rides the direct leg once the failure clears.
+        harness.state.borrow_mut().fail_direct_udp_connect = false;
+        harness.registry.enqueue(test_datagram(4001, b"q2"), 0);
+        let mut replies2 = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 20, &mut replies2);
+        assert_eq!(pipeline.stats().udp_direct_relayed, 1);
+        assert_eq!(pipeline.direct_udp_session_count(), 1);
     }
 
     #[test]
@@ -2014,6 +2810,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -2034,6 +2831,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -2055,6 +2853,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -2077,6 +2876,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -2103,6 +2903,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -2129,6 +2930,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -2165,6 +2967,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -2184,6 +2987,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -2198,9 +3002,12 @@ mod tests {
     #[test]
     fn pump_udp_eof_without_cached_path_is_inert() {
         // The false branch of the EOF eviction: a flow whose datagram
-        // all dropped (Direct) leaves NO cached path, so the EOF after
-        // the drain removes nothing and bumps no counter.
-        let mut harness = Harness::new("DIRECT");
+        // all dropped leaves NO cached path, so the EOF after the
+        // drain removes nothing and bumps no counter. 11-3a: the
+        // DIRECT leg now CACHES its path, so the drop-without-cache
+        // shape rides REJECT (the datagram drops without a cache
+        // entry on either leg).
+        let mut harness = Harness::new("REJECT");
         harness.registry.enqueue(test_datagram(4000, b"q"), 0);
         let key = UdpFlowKey {
             src: UdpAddr::V4(LOCAL),
@@ -2211,14 +3018,17 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
         let stats = *pipeline.stats();
-        // The datagram dropped (Direct); the EOF found no cached path.
-        assert_eq!(stats.udp_direct_drops, 1);
+        // The datagram dropped (REJECT); the EOF found no cached path.
+        assert_eq!(stats.udp_reject_drops, 1);
         assert_eq!(stats.udp_sessions_closed, 0);
+        assert_eq!(stats.udp_direct_sessions_closed, 0);
         assert_eq!(pipeline.udp_session_count(), 0);
+        assert_eq!(pipeline.direct_udp_session_count(), 0);
     }
 
     // ===== C.7d4b decision 4: the UDP poll phase =====
@@ -2237,6 +3047,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -2278,6 +3089,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -2327,6 +3139,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
@@ -2480,6 +3293,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         )
         .with_host_lookup(FakeHostLookup {
             ip: IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
@@ -2489,7 +3303,7 @@ mod tests {
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
         let stats = *pipeline.stats();
         assert_eq!(stats.tcp_sessions_opened, 1);
-        assert_eq!(stats.tcp_direct_drops, 0);
+        assert_eq!(stats.tcp_direct_relayed, 0, "the proxy leg flow");
         let dials = harness.state.borrow().tcp_dials.clone();
         assert_eq!(
             dials,
@@ -2505,7 +3319,9 @@ mod tests {
     fn pump_tcp_default_lookup_keeps_the_domain_none() {
         // The regression pin: WITHOUT the injection the pipeline
         // behavior is unchanged — the DOMAIN rule never matches (the
-        // metadata domain stays None) and the flow drops DIRECT.
+        // metadata domain stays None). 11-3a: the unmatched flow rides
+        // the DIRECT leg (the Direct outcome dials through the system
+        // stack instead of dropping) — the PROXY leg stays untouched.
         let mut harness = Harness::new("testproxy");
         harness.chain = chain_with_domain("testproxy");
         feed_handshake_and_data_to(&mut harness.terminator, FAKE_DST, 443, b"hello");
@@ -2513,11 +3329,12 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         );
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
         let stats = *pipeline.stats();
-        assert_eq!(stats.tcp_direct_drops, 1);
+        assert_eq!(stats.tcp_direct_relayed, 1);
         assert_eq!(stats.tcp_sessions_opened, 0);
         assert!(harness.state.borrow().tcp_dials.is_empty());
     }
@@ -2534,6 +3351,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         )
         .with_host_lookup(FakeHostLookup {
             ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)),
@@ -2542,7 +3360,10 @@ mod tests {
         let mut replies = Vec::new();
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
         let stats = *pipeline.stats();
-        assert_eq!(stats.tcp_direct_drops, 1);
+        // 11-3a: the nameless unmatched flow rides the DIRECT leg
+        // (the Direct outcome dials instead of dropping); the PROXY
+        // leg never sees the flow.
+        assert_eq!(stats.tcp_direct_relayed, 1);
         assert!(harness.state.borrow().tcp_dials.is_empty());
     }
 
@@ -2562,6 +3383,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         )
         .with_host_lookup(FakeHostLookup {
             ip: IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
@@ -2571,7 +3393,7 @@ mod tests {
         pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
         let stats = *pipeline.stats();
         assert_eq!(stats.udp_sessions_opened, 1);
-        assert_eq!(stats.udp_direct_drops, 0);
+        assert_eq!(stats.udp_direct_relayed, 0, "the proxy leg flow");
         let dials = harness.state.borrow().udp_dials.clone();
         assert_eq!(
             dials,
@@ -2598,6 +3420,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         )
         .with_dns_hijack(plan);
         let mut replies = Vec::new();
@@ -2629,6 +3452,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         )
         .with_dns_hijack(plan);
         let mut replies = Vec::new();
@@ -2666,6 +3490,7 @@ mod tests {
             harness.chain,
             harness.groups,
             FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
         )
         .with_dns_hijack(plan);
         let mut replies = Vec::new();

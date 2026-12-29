@@ -169,6 +169,41 @@ impl aeris_core::tun_pipeline::ProxyDialer for NeverDialer {
     }
 }
 
+/// The never-called DIRECT leg dialer (11-3a): the gate never routes
+/// payloads through ANY leg (the fresh adapter carries no flows; the
+/// NDP noise — if any — never reaches the bridge).
+struct NeverDirectDialer;
+
+impl aeris_core::direct_leg::DirectTcpSession for NeverSession {
+    fn write_payload(&mut self, _buf: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("the gate never routes payloads"))
+    }
+    fn read_response(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("the gate never routes payloads"))
+    }
+}
+
+impl aeris_core::direct_leg::DirectUdpSession for NeverSession {
+    fn send_payload(&mut self, _buf: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("the gate never routes payloads"))
+    }
+    fn recv_response(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("the gate never routes payloads"))
+    }
+}
+
+impl aeris_core::direct_leg::DirectDialer for NeverDirectDialer {
+    type Tcp = NeverSession;
+    type Udp = NeverSession;
+
+    fn connect_tcp(&mut self, _dst_ip: std::net::IpAddr, _dst_port: u16) -> io::Result<Self::Tcp> {
+        Err(io::Error::other("the gate never routes payloads"))
+    }
+    fn connect_udp(&mut self, _dst_ip: std::net::IpAddr, _dst_port: u16) -> io::Result<Self::Udp> {
+        Err(io::Error::other("the gate never routes payloads"))
+    }
+}
+
 /// The bounded pause: the empty-ring iterations stop the loop after
 /// the bound (the PauseGate mirror — the gate owns the iteration
 /// budget).
@@ -284,6 +319,7 @@ fn full_composition_on_real_host() {
         )])
         .expect("groups compile"),
         NeverDialer,
+        NeverDirectDialer,
     );
     let stop = StopHandle::new();
     let mut pause = BoundedPause {
