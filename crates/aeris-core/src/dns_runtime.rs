@@ -69,13 +69,16 @@
 //!   idempotent no-op class). The handle is infallible otherwise —
 //!   nothing OS-owned to fail (the honest surface).
 
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+
 use aeris_dns::{
-    BootstrapResolver, DnsCache, DnsPolicy, DnsResponse, HostsFile, OrchestratedResolver,
-    PolicyError, Qtype, RawDnsConfig, TlsConfigProvider,
+    BootstrapResolver, DnsCache, DnsPolicy, DnsResponse, FakeIpEngine, HostsFile,
+    OrchestratedResolver, PolicyError, Qtype, RawDnsConfig, TlsConfigProvider,
 };
 
 use crate::core_root::{DnsModule, ModuleState};
-use crate::dns_relay::RelayResolver;
+use crate::dns_relay::{DnsRelay, DnsRelayCounters, RelayResolver};
 
 // ---------------------------------------------------------------------------
 // the injections (D-54)
@@ -279,6 +282,22 @@ impl PolicyRelayResolver {
     pub fn resolver(&mut self) -> &mut OrchestratedResolver {
         &mut self.resolver
     }
+
+    /// The fake-IP reverse read (стадия 4, срез 12-14-ii — хост-фид
+    /// живого объёма читает таблицу ЕДИНСТВЕННОГО резолвера через
+    /// слот [`DnsRelaySlot`]; вне fake-ip-режима таблица отсутствует —
+    /// `None` (контракт [`OrchestratedResolver::fake_reverse`])).
+    #[must_use]
+    pub fn fake_reverse(&self, ip: IpAddr) -> Option<String> {
+        self.resolver.fake_reverse(ip)
+    }
+
+    /// The fake-ip engine attach (стадия 4, срез 12-14-ii —
+    /// поверхность слота: замена движка без консюма; тестовая/
+    /// диагностическая — короткая TTL-политика).
+    pub fn set_fake_ip_engine(&mut self, engine: FakeIpEngine) {
+        self.resolver.set_fakeip(engine);
+    }
 }
 
 impl RelayResolver for PolicyRelayResolver {
@@ -291,6 +310,114 @@ impl RelayResolver for PolicyRelayResolver {
         self.resolver
             .resolve_entry(&plan, name, qtype)
             .map_err(|error| error.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the relay slot (стадия 4, срез 12-14-ii — живой объём)
+// ---------------------------------------------------------------------------
+
+/// The shared relay handle (срез 12-14-ii): a CLONEABLE handle over
+/// the ONE resolver instance of the live volume — [`DnsRelay`]
+/// (реле-машина 12-10-ii) над [`PolicyRelayResolver`] (прод-адаптер
+/// фабрики), под замком.
+///
+/// # Why shared (решение оркестратора 12-14-ii)
+///
+/// Таблица fake-IP ДОЛЖНА быть единой: реле аллоцирует адрес
+/// (режим fake-ip), хост-фид пайплайна восстанавливает имя по нему —
+/// два экземпляра резолвера развели бы таблицы, и домен потерялся
+/// бы тихонько (скрытая регрессия — AGENTS §2). Слот — единственный
+/// владелец; хост-фид и реле читают ОДИН инстанс последовательно.
+///
+/// # Concurrency discipline
+///
+/// Замок — инструмент правил заимствования, НЕ гонка: живой объём
+/// однопоточен (pump-грид сессии), вложенных блокировок нет
+/// (каждый метод берёт и отпускает). [`DnsRelaySlot::clone`] —
+/// клон ОБЩЕГО владельца (Arc), не второй машины.
+#[derive(Clone)]
+pub struct DnsRelaySlot {
+    inner: Arc<Mutex<DnsRelay<PolicyRelayResolver>>>,
+}
+
+impl DnsRelaySlot {
+    /// A fresh slot over the built adapter (фабрика
+    /// [`build_relay_resolver`] — тот же конвейер, что
+    /// [`build_resolver`]).
+    #[must_use]
+    pub fn new(adapter: PolicyRelayResolver) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(DnsRelay::new(adapter))),
+        }
+    }
+
+    /// One UDP datagram through the relay (делегат
+    /// [`DnsRelay::accept_datagram`] — паритет `relayDnsPacket`;
+    /// `None` — честный дроп, счётчики машины атрибутируют).
+    pub fn accept_datagram(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .expect("the dns relay slot lock")
+            .accept_datagram(bytes)
+    }
+
+    /// The fake-IP reverse read (хост-фид живого объёма — ЕДИНСТВЕННАЯ
+    /// таблица; делегат [`PolicyRelayResolver::fake_reverse`]).
+    #[must_use]
+    pub fn fake_reverse(&self, ip: IpAddr) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("the dns relay slot lock")
+            .resolver_mut()
+            .fake_reverse(ip)
+    }
+
+    /// The counters snapshot (честная атрибуция — отчёт драйвера;
+    /// клон, машина не блокируется дольше снимка).
+    #[must_use]
+    pub fn counters(&self) -> DnsRelayCounters {
+        self.inner
+            .lock()
+            .expect("the dns relay slot lock")
+            .counters()
+            .clone()
+    }
+
+    /// Purge expired answer-cache entries (делегат
+    /// [`crate::dns_pipeline::purge_dns_cache`] — отдельная
+    /// очистка 11-2c; каденция — на вызывающей стороне).
+    pub fn purge_cache(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("the dns relay slot lock")
+            .resolver_mut()
+            .resolver()
+            .purge_expired_cache()
+    }
+
+    /// Purge expired fake-ip bindings (делегат
+    /// [`crate::dns_pipeline::purge_fake_ip_table`] — зеркало
+    /// [`Self::purge_cache`]: раздельные хранилища, раздельные
+    /// вызовы).
+    pub fn purge_fake_ips(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("the dns relay slot lock")
+            .resolver_mut()
+            .resolver()
+            .purge_expired_fake_ips()
+    }
+
+    /// The fake-ip engine attach (делегат
+    /// [`PolicyRelayResolver::set_fake_ip_engine`] — тестовая/
+    /// диагностическая поверхность: короткая TTL-политика).
+    pub fn set_fake_ip_engine(&self, engine: FakeIpEngine) {
+        self.inner
+            .lock()
+            .expect("the dns relay slot lock")
+            .resolver_mut()
+            .set_fake_ip_engine(engine);
     }
 }
 

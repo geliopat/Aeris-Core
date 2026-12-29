@@ -15,9 +15,11 @@
 //!    into the routing decision (reference parity: `tunnel.go`
 //!    `preHandleMetadata` — `FindHostByIP` fills `metadata.Host`
 //!    before the route). The production adapter [`ResolverHostLookup`]
-//!    rides `OrchestratedResolver::fake_reverse` (the fake-ip table
-//!    only); the default [`NoHostLookup`] answers `None` — the
-//!    pipeline behavior without the injection is UNCHANGED.
+//!    rides the SHARED relay slot ([`DnsRelaySlot`] — стадия 4, срез
+//!    12-14-ii: тот же инстанс резолвера, что обслуживает реле;
+//!    таблица fake-IP НЕ расходится); the default [`NoHostLookup`]
+//!    answers `None` — the pipeline behavior without the injection is
+//!    UNCHANGED.
 //! 2. **dns-hijack application** — [`parse_dns_hijack`] +
 //!    [`DnsHijackPlan::covers`] implement the reference normalization
 //!    and match (pins below); the pipeline classifies hijacked
@@ -62,11 +64,16 @@
 //!
 //! - **No socket listener**: the reference hijack RELAYS the flow to
 //!   the internal DNS server (dns.go:30-51 `RelayDnsConn` /
-//!   `relayDnsPacket`). This slice has NO listener — the honest form
-//!   is classification + routing decision + no dial + counters (the
-//!   pipeline drops the flow; AGENTS §2 no silent drops). The relay
-//!   listener is the runtime boundary (этап 12); the dns_runtime
-//!   module docs carry the matching note.
+//!   `relayDnsPacket`). стадия 4, срез 12-14-ii закрыл реле-половину
+//!   для UDP: реле-машина
+//!   ([`crate::dns_relay`](crate::dns_relay), срез 12-10-ii) едет
+//!   швом в пайплайн ([`crate::tun_pipeline`](crate::tun_pipeline) —
+//!   `with_dns_relay`): перехваченный :53-путь ОБСЛУЖИВАЕТСЯ
+//!   ин-процессным резолвером, ответ пишется обратно во фрейм.
+//!   Границы (задокументированы, НЕ выдуманы): сокет-слушатель/таймауты
+//!   10с/5с — под-срез 12-14-iii; TCP-фрейминг в pump-гриде —
+//!   под-срез 12-14-iii; форма БЕЗ реле-шва честно дропает со
+//!   счётчиками (AGENTS §2 no silent drops).
 //! - **Interface-derived hijack entries**: the reference appends
 //!   `ifaceAddr.Next():53` entries from the device addresses
 //!   (server.go:299-309) — a device-layer composition concern; the
@@ -110,11 +117,12 @@ use std::fmt;
 use std::net::IpAddr;
 
 use aeris_config::ConfigDocument;
-use aeris_dns::OrchestratedResolver;
 use aeris_tun::{RawTunConfig, TunError};
 
 use crate::dns_config::{DnsConfigError, DnsWarning, map_from_document};
-use crate::dns_runtime::{ResolverBuildError, ResolverInjections, build_resolver};
+use crate::dns_runtime::{
+    DnsRelaySlot, ResolverBuildError, ResolverInjections, build_relay_resolver,
+};
 use crate::tun_command::map_raw_tun;
 
 // ---------------------------------------------------------------------------
@@ -287,25 +295,29 @@ impl DnsHostLookup for NoHostLookup {
     }
 }
 
-/// The production feed adapter over the resolver handle's fake-ip
-/// table (read-only: `fake_reverse` borrows the resolver immutably —
-/// the runtime sequences the resolve calls and the pumps accordingly).
+/// The production feed adapter over the fake-ip table (стадия 4,
+/// срез 12-14-ii: адаптер едет через ОБЩИЙ реле-слот — ЕДИНСТВЕННЫЙ
+/// инстанс резолвера живого объёма; таблица fake-IP НЕ расходится:
+/// реле аллоцирует, фид читает обратно — [`DnsRelaySlot::fake_reverse`]).
 /// Outside fake-ip mode the table is absent and every answer is
 /// `None` — the domain is never invented (the redir-host pin).
-pub struct ResolverHostLookup<'a> {
-    resolver: &'a OrchestratedResolver,
+#[derive(Clone)]
+pub struct ResolverHostLookup {
+    slot: DnsRelaySlot,
 }
 
-impl<'a> ResolverHostLookup<'a> {
-    /// The adapter over the resolver handle.
-    pub fn new(resolver: &'a OrchestratedResolver) -> Self {
-        Self { resolver }
+impl ResolverHostLookup {
+    /// The adapter over the shared relay slot (клон слота —
+    /// [`DnsRelaySlot::clone`] клонирует ОБЩЕГО владельца).
+    #[must_use]
+    pub fn new(slot: DnsRelaySlot) -> Self {
+        Self { slot }
     }
 }
 
-impl DnsHostLookup for ResolverHostLookup<'_> {
+impl DnsHostLookup for ResolverHostLookup {
     fn host_for(&self, ip: IpAddr) -> Option<String> {
-        self.resolver.fake_reverse(ip)
+        self.slot.fake_reverse(ip)
     }
 }
 
@@ -314,21 +326,23 @@ impl DnsHostLookup for ResolverHostLookup<'_> {
 // ---------------------------------------------------------------------------
 
 /// Purge expired answer-cache entries (11-2c separate cleaning — the
-/// thin core surface over the resolver passthrough). The cache and the
-/// fake-ip table are SEPARATE stores with separate lifetimes (cache
-/// entries expire by their answer TTL; bindings by the engine TTL)
-/// and each purges through its own call — one purge never touches the
-/// other store. Scheduling is ON-DEMAND: the runtime caller decides
-/// the cadence (the synchronous layer owns no background timer).
-pub fn purge_dns_cache(resolver: &mut OrchestratedResolver) -> usize {
-    resolver.purge_expired_cache()
+/// thin core surface over the resolver passthrough;стадия 4, срез
+/// 12-14-ii: очистка едет через ОБЩИЙ реле-слот — тот же инстанс,
+/// что обслуживает реле и хост-фид). The cache and the fake-ip table
+/// are SEPARATE stores with separate lifetimes (cache entries expire
+/// by their answer TTL; bindings by the engine TTL) and each purges
+/// through its own call — one purge never touches the other store.
+/// Scheduling is ON-DEMAND: the runtime caller decides the cadence
+/// (the synchronous layer owns no background timer).
+pub fn purge_dns_cache(relay: &DnsRelaySlot) -> usize {
+    relay.purge_cache()
 }
 
 /// Purge expired fake-ip bindings (11-2c separate cleaning — the
 /// mirror of [`purge_dns_cache`]: a resolver without a fake-ip engine
 /// purges zero and the answer cache stays untouched).
-pub fn purge_fake_ip_table(resolver: &mut OrchestratedResolver) -> usize {
-    resolver.purge_expired_fake_ips()
+pub fn purge_fake_ip_table(relay: &DnsRelaySlot) -> usize {
+    relay.purge_fake_ips()
 }
 
 // ---------------------------------------------------------------------------
@@ -364,14 +378,18 @@ impl fmt::Display for DnsAssemblyError {
 impl std::error::Error for DnsAssemblyError {}
 
 /// The assembled DNS runtime bundle (the production assembly report):
-/// the built resolver handle, the `dns.enable` gate REPORT (the
+/// the relay slot (стадия 4, срез 12-14-ii — ЕДИНСТВЕННЫЙ владелец
+/// резолвера живого объёма), the `dns.enable` gate REPORT (the
 /// report/flag decision — the installation rides the этап-12 runtime
 /// wiring), the mapper deferral warnings (deterministic order) and
 /// the parsed hijack plan (ready for the pipeline injection).
 pub struct DnsAssembly {
-    /// The built resolver handle (11-2b factory product — the host
-    /// feed adapter and the cleaning surfaces ride it).
-    pub resolver: OrchestratedResolver,
+    /// The shared relay handle (12-14-ii): владеет ЕДИНСТВЕННЫМ
+    /// [`OrchestratedResolver`](aeris_dns::OrchestratedResolver) +
+    /// [`DnsPolicy`] парой (фабрика [`build_relay_resolver`]); хост-фид
+    /// и реле-шов пайплайна читают тот же инстанс через слот —
+    /// таблица fake-IP НЕ расходится (решение оркестратора 12-14-ii).
+    pub relay: DnsRelaySlot,
     /// The `dns.enable` gate as written (reference default false —
     /// the Go zero value). REPORTED, not applied: the reference
     /// consumes it for the iptables DNS-redirect listener only
@@ -387,11 +405,11 @@ pub struct DnsAssembly {
 
 // The manual Debug keeps the closure/provider surface out of the
 // rendered form (the ResolverInjections precedent — the resolver
-// carries the TLS provider closure).
+// carries the TLS provider closure; слот рендерится классом).
 impl std::fmt::Debug for DnsAssembly {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DnsAssembly")
-            .field("resolver", &"<the orchestrated resolver>")
+            .field("relay", &"<the dns relay slot>")
             .field("enabled", &self.enabled)
             .field("warnings", &self.warnings)
             .field("hijack", &self.hijack)
@@ -401,14 +419,15 @@ impl std::fmt::Debug for DnsAssembly {
 
 /// The production DNS assembly path (the minimal composition binding —
 /// NO CLI, этап 12): one document in, the runtime-ready bundle out.
-/// The chain: [`map_from_document`] (11-2a) → [`build_resolver`]
-/// (11-2b) → the handle + the report; the hijack plan rides
-/// `tun_command::map_raw_tun` for the list extraction (the absent
-/// section keeps the reference default — [`RawTunConfig::default`]).
-/// The structural gate ([`ConfigDocument::check`]) stays the caller's
-/// (the fail-closed-standalone mapper precedent); `lan_addresses`
-/// injects the hosts `lan` marker addresses (D-54 — the production
-/// probe rides the composition slice).
+/// The chain: [`map_from_document`] (11-2a) → [`build_relay_resolver`]
+/// (12-14-i фабрика: резолвер + политика) → реле-слот + отчёт; the
+/// hijack plan rides `tun_command::map_raw_tun` for the list extraction
+/// (the absent section keeps the reference default —
+/// [`RawTunConfig::default`]). The structural gate
+/// ([`ConfigDocument::check`]) stays the caller's (the
+/// fail-closed-standalone mapper precedent); `lan_addresses` injects
+/// the hosts `lan` marker addresses (D-54 — the production probe rides
+/// the composition slice).
 pub fn assemble_dns(
     doc: &ConfigDocument,
     injections: ResolverInjections,
@@ -416,9 +435,10 @@ pub fn assemble_dns(
 ) -> Result<DnsAssembly, DnsAssemblyError> {
     let mapping = map_from_document(doc, lan_addresses).map_err(DnsAssemblyError::Config)?;
     let hijack = hijack_plan_from_document(doc)?;
-    let resolver = build_resolver(&mapping.raw, injections).map_err(DnsAssemblyError::Build)?;
+    let adapter =
+        build_relay_resolver(&mapping.raw, injections).map_err(DnsAssemblyError::Build)?;
     Ok(DnsAssembly {
-        resolver,
+        relay: DnsRelaySlot::new(adapter),
         enabled: mapping.enabled,
         warnings: mapping.warnings,
         hijack,
@@ -439,9 +459,11 @@ fn hijack_plan_from_document(doc: &ConfigDocument) -> Result<DnsHijackPlan, DnsA
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns_relay::RelayResolver;
+    use crate::dns_runtime::build_resolver;
     use aeris_dns::{
         BootstrapResolver, DnsCache, DnsPolicy, FakeIpEngine, OrchestratorError, Qtype,
-        RawDnsConfig, RecordData, ResolutionPlan, TlsConfigProvider,
+        RawDnsConfig, RecordData, TlsConfigProvider,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -588,8 +610,8 @@ mod tests {
         // D-38: the sniffer rides 11-3): the Aeris adapter answers
         // None — the pipeline never invents a domain.
         let raw = RawDnsConfig::default(); // the reference redir-host default
-        let resolver = build_resolver(&raw, injections()).expect("build");
-        let lookup = ResolverHostLookup::new(&resolver);
+        let adapter = build_relay_resolver(&raw, injections()).expect("build");
+        let lookup = ResolverHostLookup::new(DnsRelaySlot::new(adapter));
         assert_eq!(
             lookup.host_for("198.18.0.2".parse().expect("ip")),
             None,
@@ -608,20 +630,19 @@ mod tests {
             fake_ip_range: "198.18.0.1/16".to_owned(),
             ..RawDnsConfig::default()
         };
-        let mut resolver = build_resolver(&raw, injections()).expect("build");
-        // Allocate through the synthetic path (the empty chain stays
-        // untouched — the fake-ip front answers first).
-        let resp = resolver
-            .resolve_entry(
-                &ResolutionPlan::Chain(vec![], vec![], false),
-                "www.example.org",
-                Qtype::A,
-            )
+        let mut adapter = build_relay_resolver(&raw, injections()).expect("build");
+        // Allocate through the adapter's FULL order (план политики →
+        // fake-ip front — пустая цепь остаётся нетронутой: синтетика
+        // отвечает первой).
+        let resp = adapter
+            .resolve("www.example.org", Qtype::A)
             .expect("synthetic answer");
         let RecordData::A(ip) = resp.answers[0].data else {
             panic!("expected an A record");
         };
-        let lookup = ResolverHostLookup::new(&resolver);
+        // The feed reads the SAME instance (слот — общий владелец;
+        // таблица не расходится — решение оркестратора 12-14-ii).
+        let lookup = ResolverHostLookup::new(DnsRelaySlot::new(adapter));
         assert_eq!(
             lookup.host_for(IpAddr::V4(ip)).as_deref(),
             Some("www.example.org")
@@ -716,10 +737,11 @@ mod tests {
         // builds (the reference consumes the gate for the listener
         // installation only — executor.go:506-510); the flag reports.
         let doc = ConfigDocument::parse("dns:\n  enable: false\n".to_owned()).expect("parse");
-        let mut assembly = assemble_dns(&doc, injections(), &[]).expect("assemble");
+        let assembly = assemble_dns(&doc, injections(), &[]).expect("assemble");
         assert!(!assembly.enabled);
-        // The handle is alive and usable (the cleaning surface answers).
-        assert_eq!(purge_dns_cache(&mut assembly.resolver), 0);
+        // The handle is alive and usable (the cleaning surface answers
+        // through the shared slot).
+        assert_eq!(purge_dns_cache(&assembly.relay), 0);
         // The absent section: the reference default (false — the Go
         // zero value) and no warnings.
         let doc = ConfigDocument::parse("mode: rule\n".to_owned()).expect("parse");
@@ -804,32 +826,33 @@ mod tests {
         // expired binding (the synthetic answers bypass the cache —
         // the cache count stays 0). The expiry needs the injected
         // short-TTL engine (the policy-built engine keeps the default
-        // TTL — the fakeip.rs expired_binding_replaced precedent).
-        let doc = ConfigDocument::parse(
-            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n"
-                .to_owned(),
-        )
-        .expect("parse");
-        let assembly = assemble_dns(&doc, injections(), &[]).expect("assemble");
+        // TTL — the fakeip.rs expired_binding_replaced precedent;
+        // стадия 4, срез 12-14-ii: движок attach'ится к адаптеру
+        // фабрики — мутабельная поверхность слота).
+        let raw = RawDnsConfig {
+            enhanced_mode: "fake-ip".to_owned(),
+            fake_ip_range: "198.18.0.1/16".to_owned(),
+            ..RawDnsConfig::default()
+        };
+        let mut adapter = build_relay_resolver(&raw, injections()).expect("build");
         let engine =
             FakeIpEngine::new("198.18.0.1/16", &[], Some(Duration::from_millis(1))).expect("range");
-        let mut resolver = assembly.resolver.with_fakeip(engine);
-        let resp = resolver
-            .resolve_entry(
-                &ResolutionPlan::Chain(vec![], vec![], false),
-                "sep.test",
-                Qtype::A,
-            )
+        adapter.set_fake_ip_engine(engine);
+        // Allocate through the adapter (полный порядок: план политики
+        // → fake-ip front).
+        let resp = adapter
+            .resolve("sep.test", Qtype::A)
             .expect("synthetic answer");
         let RecordData::A(ip) = resp.answers[0].data else {
             panic!("expected an A record");
         };
+        let slot = DnsRelaySlot::new(adapter);
         std::thread::sleep(Duration::from_millis(5));
         // The cache purge leaves the (expired but still tabled)
         // binding alone.
-        assert_eq!(purge_dns_cache(&mut resolver), 0);
+        assert_eq!(purge_dns_cache(&slot), 0);
         // The table purge drops the expired binding.
-        assert_eq!(purge_fake_ip_table(&mut resolver), 1);
-        assert_eq!(resolver.fake_reverse(IpAddr::V4(ip)), None);
+        assert_eq!(purge_fake_ip_table(&slot), 1);
+        assert_eq!(slot.fake_reverse(IpAddr::V4(ip)), None);
     }
 }

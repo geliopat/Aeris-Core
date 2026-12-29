@@ -53,6 +53,14 @@
 //!   ride [`PipelineStats`]). Both stay inert without the injection
 //!   (the default pipeline behavior is unchanged — the existing pins
 //!   hold).
+//! - стадия 4, срез 12-14-ii — RELAY seam ([`Pipeline::with_dns_relay`]):
+//!   перехваченный :53 UDP-путь ОБСЛУЖИВАЕТСЯ ин-процессным резолвером
+//!   (паритет `relayDnsPacket` — mihomo `sing_tun/dns.go`; объект-шов
+//!   [`DnsRelaySlot`] — НЕ дженерик-расширение `Pipeline<D,X,H>`):
+//!   ответ пишется обратно во фрейм обратной адресации; формы БЕЗ
+//!   шва не меняются (честный дроп со счётчиками). Границы
+//!   (задокументированы): TCP-фрейминг в pump-гриде, сокет-слушатель
+//!   и таймауты 10с/5с, PTR из fake-IP таблицы — под-срез 12-14-iii.
 //! - 11-3a DIRECT leg integration: the pipeline OWNS the leg caches
 //!   (the direct TCP sessions / the direct UDP paths — keyed like the
 //!   proxy caches) and the same pump-grid discipline (dial-on-miss,
@@ -102,6 +110,8 @@ use aeris_tun::{
 
 use crate::direct_leg::{DirectDialer, DirectTcpSession, DirectUdpSession};
 use crate::dns_pipeline::{DnsHijackPlan, DnsHostLookup, NoHostLookup};
+use crate::dns_relay::DnsRelayCounters;
+use crate::dns_runtime::DnsRelaySlot;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
@@ -389,8 +399,9 @@ pub struct PipelineStats {
     pub tcp_excluded_direct_relayed: u64,
     /// TCP payloads classified as dns-hijack (11-2c): the flow never
     /// reaches ANY dialer — the local session closes with this counter
-    /// (the relay listener is the runtime boundary — этап 12; AGENTS
-    /// §2 no silent drops).
+    /// (стадия 4, срез 12-14-ii: реле-шов ОБСЛУЖИВАЕТ UDP-путь;
+    /// TCP-фрейминг в pump-гриде — под-срез 12-14-iii; AGENTS §2 no
+    /// silent drops).
     pub tcp_dns_hijack_drops: u64,
     /// TCP proxy sessions dialled and cached.
     pub tcp_sessions_opened: u64,
@@ -437,11 +448,26 @@ pub struct PipelineStats {
     /// leg (11-3c — mirror of
     /// [`PipelineStats::tcp_excluded_direct_relayed`]).
     pub udp_excluded_direct_relayed: u64,
-    /// UDP datagrams classified as dns-hijack (11-2c): the datagram
-    /// never reaches ANY dialer — it drops with this counter (the
-    /// relay listener is the runtime boundary — этап 12; AGENTS §2 no
+    /// UDP datagrams classified as dns-hijack (11-2c) WITHOUT the
+    /// relay seam: the datagram never reaches ANY dialer — it drops
+    /// with this counter (стадия 4, срез 12-14-ii: WITH the seam the
+    /// hijacked :53 path is SERVED — the volumes ride
+    /// [`PipelineStats::udp_dns_relayed`] и friends; AGENTS §2 no
     /// silent drops).
     pub udp_dns_hijack_drops: u64,
+    /// UDP datagrams on a hijacked :53 destination SERVED by the
+    /// relay seam (стадия 4, срез 12-14-ii — паритет `relayDnsPacket`:
+    /// ин-процессный резолвер ответил, ответ записан во фрейм
+    /// обратной адресации; машинные счётчики реле —
+    /// [`Pipeline::dns_relay_counters`]).
+    pub udp_dns_relayed: u64,
+    /// UDP hijack :53 answers the frame grammar refused (u16 length
+    /// bounds — честно: даттограмма дропается, причина видна).
+    pub udp_dns_relay_frame_failures: u64,
+    /// UDP hijack :53 datagrams the relay machine dropped honestly
+    /// (unparseable/oversized — машинные счётчики атрибутируют;
+    /// даттограмма дропается — AGENTS §2).
+    pub udp_dns_relay_dropped: u64,
     /// UDP proxy paths dialled and cached.
     pub udp_sessions_opened: u64,
     /// UDP proxy paths evicted (EOF/error).
@@ -572,6 +598,14 @@ pub struct Pipeline<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup = NoHostLo
     /// composition builds it from `tun.dns-hijack` via
     /// [`crate::dns_pipeline::parse_dns_hijack`]).
     hijack: DnsHijackPlan,
+    /// The relay seam (стадия 4, срез 12-14-ii): перехваченный :53-путь
+    /// UDP ОБСЛУЖИВАЕТСЯ ин-процессным резолвером (паритет
+    /// `relayDnsPacket` — mihomo `sing_tun/dns.go`); `None` — шов не
+    /// инъецирован, форма честно дропает со счётчиками
+    /// ([`PipelineStats::udp_dns_hijack_drops`]). Слот — ОБЩИЙ
+    /// владелец резолвера ([`DnsRelaySlot`]): хост-фид и реле читают
+    /// одну таблицу fake-IP.
+    dns_relay: Option<DnsRelaySlot>,
     /// The DPI plane state snapshot (11-3b injection — D-54): the
     /// ZAPRET-leg attribution gate ([`DpiPlane`]). The default reads
     /// the plane as INACTIVE (CONFIGURATION:81 — without the injection
@@ -623,6 +657,7 @@ impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
             stats: PipelineStats::default(),
             host_lookup: NoHostLookup,
             hijack: DnsHijackPlan::default(),
+            dns_relay: None,
             dpi_plane: DpiPlane::default(),
             excluded_direct: ExcludedDirectPlan::default(),
             runtime_rx: None,
@@ -650,6 +685,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             stats: self.stats,
             host_lookup,
             hijack: self.hijack,
+            dns_relay: self.dns_relay,
             dpi_plane: self.dpi_plane,
             excluded_direct: self.excluded_direct,
             runtime_rx: self.runtime_rx,
@@ -663,6 +699,27 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     pub fn with_dns_hijack(mut self, hijack: DnsHijackPlan) -> Self {
         self.hijack = hijack;
         self
+    }
+
+    /// Install the relay seam (стадия 4, срез 12-14-ii — объект-шов,
+    /// НЕ дженерик-расширение `Pipeline<D,X,H>`: слот
+    /// [`DnsRelaySlot`] — клон ОБЩЕГО владельца резолвера; живая
+    /// привязка — [`crate::worker_session::WorkerSession::compose`],
+    /// офлайн-тесты — напрямую). `None`-форма (шов не инъецирован)
+    /// НЕ меняется: перехваченный :53-путь честно дропается со
+    /// счётчиками (AGENTS §2).
+    #[must_use]
+    pub fn with_dns_relay(mut self, relay: DnsRelaySlot) -> Self {
+        self.dns_relay = Some(relay);
+        self
+    }
+
+    /// The relay counters snapshot (стадия 4, срез 12-14-ii — честная
+    /// атрибуция: драйвер/диагностика читают машинные счётчики реле
+    /// после цикла; `None` — шов не инъецирован).
+    #[must_use]
+    pub fn dns_relay_counters(&self) -> Option<DnsRelayCounters> {
+        self.dns_relay.as_ref().map(DnsRelaySlot::counters)
     }
 
     /// Install the DPI plane state snapshot (11-3b injection — D-54):
@@ -884,10 +941,11 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             // 11-2c: the dns-hijack classification PRECEDES the
             // routing — a hijacked destination never reaches the
             // dialer (reference parity: sing_tun/dns.go gates
-            // NewConnection/NewPacket on ShouldHijackDns). This slice
-            // owns NO DNS listener (the runtime boundary — этап 12):
-            // the local session closes with the counter, no silent
-            // drop (AGENTS §2).
+            // NewConnection/NewPacket on ShouldHijackDns). стадия 4,
+            // срез 12-14-ii: реле-шов ОБСЛУЖИВАЕТ UDP-путь
+            // (`forward_udp`); TCP-фрейминг в pump-гриде — под-срез
+            // 12-14-iii: TCP-форма честно закрывает сессию со
+            // счётчиком (AGENTS §2 — no silent drop).
             let dst_ip = tcp_addr_to_ip(&key.dst);
             if self.hijack.covers(dst_ip, key.dst_port) {
                 self.stats.tcp_dns_hijack_drops += 1;
@@ -1300,11 +1358,46 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         self.stats.udp_datagrams_routed += 1;
         let flow_key = dg.flow_key();
         // 11-2c: the dns-hijack classification (the TCP mirror — a
-        // hijacked destination never reaches the dialer; the datagram
-        // drops with the counter, no silent drop (AGENTS §2)).
+        // hijacked destination never reaches the dialer). стадия 4,
+        // срез 12-14-ii: С реле-швом перехваченный :53-путь
+        // ОБСЛУЖИВАЕТСЯ ин-процессным резолвером (паритет
+        // `relayDnsPacket` — mihomo `sing_tun/dns.go`): ответ
+        // записывается во фрейм обратной адресации
+        // ([`build_udp_reply_frame`] — общая грамматика write-back).
+        // БЕЗ шва форма честно дропает со счётчиками (AGENTS §2 —
+        // замена дропа на реле НЕ тихая: объёмы атрибутированы).
         let dst_ip = udp_addr_to_ip(&dg.dst);
         if self.hijack.covers(dst_ip, dg.dst_port) {
-            self.stats.udp_dns_hijack_drops += 1;
+            match self.dns_relay.as_ref() {
+                Some(relay) => {
+                    if let Some(response) = relay.accept_datagram(&dg.payload) {
+                        match build_udp_reply_frame(
+                            dg.dst,
+                            dg.src,
+                            dg.dst_port,
+                            dg.src_port,
+                            &response,
+                        ) {
+                            Some(frame) => {
+                                self.stats.udp_dns_relayed += 1;
+                                replies.push(frame);
+                            }
+                            None => {
+                                // Грамматика фрейма отказала (u16-границы
+                                // длины) — честный дроп.
+                                self.stats.udp_dns_relay_frame_failures += 1;
+                            }
+                        }
+                    } else {
+                        // Машина дропнула честно (unparseable/
+                        // oversized — её счётчики атрибутируют).
+                        self.stats.udp_dns_relay_dropped += 1;
+                    }
+                }
+                None => {
+                    self.stats.udp_dns_hijack_drops += 1;
+                }
+            }
             return;
         }
         // 11-3c: the excluded-direct plan (D-58 — the TCP mirror: an
@@ -3958,6 +4051,172 @@ mod tests {
                 53
             )]
         );
+    }
+
+    // ===== стадия 4, срез 12-14-ii — реле-шов (UDP hijack :53) =====
+
+    /// The relay slot из фабрики (D-54 — БЕЗ сети): hosts-запись
+    /// «dns.test» → 10.0.0.1 (синтетический ответ; `hosts: false` —
+    /// пустая политика: честный провал резолва).
+    fn relay_slot(hosts: bool) -> DnsRelaySlot {
+        use crate::dns_runtime::{ResolverInjections, build_relay_resolver};
+        use aeris_dns::{BootstrapResolver, DnsCache, RawDnsConfig};
+        let injections = ResolverInjections {
+            bootstrap: BootstrapResolver::new(vec![]),
+            tls: std::sync::Arc::new(|| Err("no tls in unit test".to_owned())),
+            cache: DnsCache::new(),
+            system_hosts: None,
+        };
+        let raw = if hosts {
+            let mut hosts_table = std::collections::HashMap::new();
+            hosts_table.insert(
+                "dns.test".to_owned(),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            );
+            RawDnsConfig {
+                hosts: hosts_table,
+                ..RawDnsConfig::default()
+            }
+        } else {
+            RawDnsConfig::default()
+        };
+        DnsRelaySlot::new(build_relay_resolver(&raw, injections).expect("build"))
+    }
+
+    #[test]
+    fn pump_udp_dns_hijack_relays_when_the_seam_is_installed() {
+        // Паритет `relayDnsPacket` (mihomo sing_tun/dns.go):
+        // перехваченный :53-путь ОБСЛУЖИВАЕТСЯ ин-процессным
+        // резолвером — ответ пишется обратно во фрейм обратной
+        // адресации; диалер НЕ трогается (гейт NewPacket эталона
+        // сохраняется: :53-назначение никогда не достигает ноги).
+        let plan =
+            crate::dns_pipeline::parse_dns_hijack(&["0.0.0.0:53".to_owned()]).expect("parse");
+        let mut harness = Harness::new("testproxy");
+        let query =
+            aeris_dns::encode_query(0xABCD, "dns.test", aeris_dns::Qtype::A).expect("encode");
+        assert_eq!(
+            harness
+                .registry
+                .enqueue(test_datagram_to(REMOTE, 53, &query), 0),
+            EnqueueOutcome::Queued
+        );
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dns_hijack(plan)
+        .with_dns_relay(relay_slot(true));
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_dns_relayed, 1);
+        assert_eq!(stats.udp_dns_hijack_drops, 0, "the seam served it");
+        assert_eq!(stats.udp_sessions_opened, 0);
+        assert!(harness.state.borrow().udp_dials.is_empty(), "never dialed");
+        // Фрейм: обратная адресация + DNS-ответ с ЭХО transaction-id.
+        assert_eq!(replies.len(), 1);
+        let frame = &replies[0];
+        assert_eq!(&frame[12..16], &REMOTE, "reply source");
+        assert_eq!(&frame[16..20], &LOCAL, "reply destination");
+        assert_eq!(u16::from_be_bytes([frame[20], frame[21]]), 53);
+        assert_eq!(u16::from_be_bytes([frame[22], frame[23]]), 4000);
+        let parsed = aeris_dns::parse_response(&frame[28..]).expect("parse response");
+        assert_eq!(parsed.id, 0xABCD, "the transaction id echoes the query");
+        assert_eq!(parsed.rcode, 0);
+        assert_eq!(parsed.answers.len(), 1);
+        // Машинные счётчики — честная атрибуция (AGENTS §2).
+        let counters = pipeline.dns_relay_counters().expect("the seam installed");
+        assert_eq!(counters.relayed, 1);
+        assert_eq!(counters.failed, 0);
+    }
+
+    #[test]
+    fn pump_udp_dns_hijack_relay_failure_rides_server_failure() {
+        // Паритет `SetRcode(msg, ServerFailure)` (relay.go:96-98):
+        // провал резолва НЕ дроп тишина — клиент получает честный
+        // rcode 2 (пустая политика: цепь пуста).
+        let plan =
+            crate::dns_pipeline::parse_dns_hijack(&["0.0.0.0:53".to_owned()]).expect("parse");
+        let mut harness = Harness::new("testproxy");
+        let query =
+            aeris_dns::encode_query(0x0002, "nowhere.test", aeris_dns::Qtype::A).expect("encode");
+        assert_eq!(
+            harness
+                .registry
+                .enqueue(test_datagram_to(REMOTE, 53, &query), 0),
+            EnqueueOutcome::Queued
+        );
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dns_hijack(plan)
+        .with_dns_relay(relay_slot(false));
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_dns_relayed, 1, "the failure rides as a response");
+        assert!(harness.state.borrow().udp_dials.is_empty());
+        assert_eq!(replies.len(), 1);
+        let parsed = aeris_dns::parse_response(&replies[0][28..]).expect("parse response");
+        assert_eq!(parsed.rcode, 2, "ServerFailure");
+        assert_eq!(parsed.id, 0x0002);
+        let counters = pipeline.dns_relay_counters().expect("the seam installed");
+        assert_eq!(counters.failed, 1);
+    }
+
+    #[test]
+    fn pump_udp_dns_hijack_unparseable_drops_honestly() {
+        // Неразбираемое сообщение при установленном шве — ЧЕСТНЫЙ
+        // дроп: машинный счётчик атрибутирует, пайплайн-счётчик
+        // фиксирует объём (скрытые дропы недопустимы, AGENTS §2).
+        let plan =
+            crate::dns_pipeline::parse_dns_hijack(&["0.0.0.0:53".to_owned()]).expect("parse");
+        let mut harness = Harness::new("testproxy");
+        assert_eq!(
+            harness
+                .registry
+                .enqueue(test_datagram_to(REMOTE, 53, b"\x00\x01query"), 0),
+            EnqueueOutcome::Queued
+        );
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dns_hijack(plan)
+        .with_dns_relay(relay_slot(true));
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_dns_relay_dropped, 1);
+        assert_eq!(stats.udp_dns_relayed, 0);
+        assert!(replies.is_empty());
+        let counters = pipeline.dns_relay_counters().expect("the seam installed");
+        assert_eq!(counters.unparseable, 1);
+    }
+
+    #[test]
+    fn dns_relay_counters_are_absent_without_the_seam() {
+        // Честная граница: без шва счётчиков реле нет (`None`),
+        // форма дропает прежним счётчиком (регрессия инертности).
+        let plan =
+            crate::dns_pipeline::parse_dns_hijack(&["0.0.0.0:53".to_owned()]).expect("parse");
+        let harness = Harness::new("testproxy");
+        let pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dns_hijack(plan);
+        assert!(pipeline.dns_relay_counters().is_none());
     }
 
     // ===== 11-3b: the ZAPRET payload leg =====

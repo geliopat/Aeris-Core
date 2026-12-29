@@ -39,10 +39,14 @@
 //!   D-54); проводка в `service_mode` (живой TUN-сигнал, WFP, канал
 //!   от провайдер-потока) — срез 12-12 (живая TUN-сессия; там же
 //!   согласование с владельцем перед первым живым прогоном).
-//! - **Бorrowing-форма**: вызывающая сторона владеет
-//!   [`DnsAssembly`](crate::dns_pipeline::DnsAssembly) и держит его
-//!   живым на время жизни сессии (самоссылающийся OWNED-объём в
-//!   safe-Rust невозможен — прецедент `pipeline_composition` :58-68);
+//! - **Бorrowing-форма (ослаблена — стадия 4, срез 12-14-ii)**:
+//!   вызывающая сторона владеет
+//!   [`DnsAssembly`](crate::dns_pipeline::DnsAssembly) (форма compose
+//!   сохранена — отчёт/план/счётчики), но сессия БОЛЬШЕ НЕ заимствует
+//!   резолвер: хост-фид и реле-шов едут через слот-хендлы
+//!   ([`DnsRelaySlot`](crate::dns_runtime::DnsRelaySlot) — клон
+//!   ОБЩЕГО владельца, ARC), пайплайн самодостаточен; самоссылающийся
+//!   OWNED-объём (прецедент `pipeline_composition` :58-68) не нужен —
 //!   срез 12-12 (драйвер-поток) владеет объёмом естественно.
 //! - **CoreRoot-интеграция** — срез 12-12/12-13 (где модули станут
 //!   рантайм-частями воркера; до этого `status.get` честно
@@ -82,36 +86,37 @@ pub type WorkerSessionReport = crate::tun_pipeline::RuntimeSeamReport;
 // ---------------------------------------------------------------------------
 
 /// The live-session orchestration owner (срез 12-11; 12-12-i —
-/// потребление швов переехало в пайплайн): composition scope
-/// (пайплайн над BORROWED DNS-ассембли, швы инъецированы через
-/// `with_runtime_seams`) + наблюдатель DpiPlane + мутабельный доступ
-/// драйвера (живой луп `tun_runtime` потребляет швы сам — на
-/// tick-гриде; [`WorkerSession::apply_pending`] — офлайн-шов теста/
-/// драйвера, делегат того же потребления).
-pub struct WorkerSession<'a, D: ProxyDialer, X: DirectDialer> {
-    /// The live payload pipeline (хост-фид BORROWED из ассембли —
-    /// вызывающая сторона владеет `DnsAssembly`; живые швы — внутри
+/// потребление швов переехало в пайплайн; стадия 4, срез 12-14-ii —
+/// сессия самодостаточна: слот-хендлы вместо borrowing-резолвера):
+/// composition scope (пайплайн + реле-шов из [`DnsAssembly`], швы
+/// инъецированы через `with_runtime_seams`) + наблюдатель DpiPlane +
+/// мутабельный доступ драйвера (живой луп `tun_runtime` потребляет
+/// швы сам — на tick-гриде; [`WorkerSession::apply_pending`] —
+/// офлайн-шов теста/драйвера, делегат того же потребления).
+pub struct WorkerSession<D: ProxyDialer, X: DirectDialer> {
+    /// The live payload pipeline (хост-фид + реле-шов — слот-хендлы
+    /// ОБЩЕГО владельца резолвера ассембли; живые швы — внутри
     /// пайплайна: `runtime_rx`/`plane_cell`, 12-12-i).
-    pipeline: Pipeline<D, X, crate::dns_pipeline::ResolverHostLookup<'a>>,
+    pipeline: Pipeline<D, X, crate::dns_pipeline::ResolverHostLookup>,
     /// The DPI-plane ячейка (общая с пайплайном; наблюдатель
     /// [`WorkerSession::dpi_observer`] пишет ПОСЛЕДНЕЕ значение —
     /// коалесинг; потребляет `consume_runtime_seams`).
     plane_cell: Arc<Mutex<Option<DpiPlane>>>,
 }
 
-impl<'a, D: ProxyDialer, X: DirectDialer> WorkerSession<'a, D, X> {
-    /// Compose the session over the borrowed DNS assembly (срез
-    /// 12-11: тот же рецепт, что
-    /// [`bind_host_feed`](crate::pipeline_composition::bind_host_feed)
-    /// — хост-фид + план перехвата; вызывающая сторона владеет
-    /// `dns` и держит живым). `snapshot_rx` — приёмник канала
-    /// провайдер-наблюдателя (`None` — источник отсутствует честно);
-    /// 12-12-i: канал и ячейка плоскости ИНЪЕЦИРУЮТСЯ в пайплайн
-    /// (`with_runtime_seams`) — живой луп потребляет швы на
-    /// tick-гриде (`tun_runtime`), сессия остаётся оркестрацией.
+impl<D: ProxyDialer, X: DirectDialer> WorkerSession<D, X> {
+    /// Compose the session over the DNS assembly (срез 12-11 рецепт;
+    /// стадия 4, срез 12-14-ii: реле-шов ИНЪЕЦИРУЕТСЯ из слота
+    /// ассембли — перехваченный :53-путь UDP обслуживается
+    /// ин-процессным резолвером; хост-фид читает ТУ ЖЕ таблицу
+    /// fake-IP). `snapshot_rx` — приёмник канала провайдер-наблюдателя
+    /// (`None` — источник отсутствует честно); 12-12-i: канал и
+    /// ячейка плоскости ИНЪЕЦИРУЮТСЯ в пайплайн (`with_runtime_seams`)
+    /// — живой луп потребляет швы на tick-гриде (`tun_runtime`),
+    /// сессия остаётся оркестрацией.
     #[must_use]
     pub fn compose(
-        dns: &'a DnsAssembly,
+        dns: &DnsAssembly,
         chain: RuleChain,
         groups: GroupSet,
         dialer: D,
@@ -120,7 +125,8 @@ impl<'a, D: ProxyDialer, X: DirectDialer> WorkerSession<'a, D, X> {
     ) -> Self {
         let plane_cell = Arc::new(Mutex::new(None));
         let pipeline = bind_host_feed(dns, chain, groups, dialer, direct)
-            .with_runtime_seams(snapshot_rx, Some(Arc::clone(&plane_cell)));
+            .with_runtime_seams(snapshot_rx, Some(Arc::clone(&plane_cell)))
+            .with_dns_relay(dns.relay.clone());
         Self {
             pipeline,
             plane_cell,
@@ -151,10 +157,9 @@ impl<'a, D: ProxyDialer, X: DirectDialer> WorkerSession<'a, D, X> {
     }
 
     /// The live pipeline (мутабельный доступ драйвера — pump-грид
-    /// 12-12; хост-фид BORROWED — объём-владелец живёт у вызывающей
-    /// стороны).
+    /// 12-12; слот-хендлы самодостаточны — 12-14-ii).
     #[must_use]
-    pub fn pipeline(&mut self) -> &mut Pipeline<D, X, crate::dns_pipeline::ResolverHostLookup<'a>> {
+    pub fn pipeline(&mut self) -> &mut Pipeline<D, X, crate::dns_pipeline::ResolverHostLookup> {
         &mut self.pipeline
     }
 
@@ -301,7 +306,7 @@ mod tests {
     }
 
     fn route_of(
-        pipeline: &mut Pipeline<FakeProxy, FakeDirect, crate::dns_pipeline::ResolverHostLookup<'_>>,
+        pipeline: &mut Pipeline<FakeProxy, FakeDirect, crate::dns_pipeline::ResolverHostLookup>,
         dst: IpAddr,
     ) -> RouteOutcome {
         // chain() — BORROW через пайплайн; свап-поверхности не пересекаются
@@ -319,10 +324,10 @@ mod tests {
 
     const DST: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 5));
 
-    fn session<'a>(
-        dns: &'a DnsAssembly,
+    fn session(
+        dns: &DnsAssembly,
         rx: Option<Receiver<Arc<BoundRouting>>>,
-    ) -> WorkerSession<'a, FakeProxy, FakeDirect> {
+    ) -> WorkerSession<FakeProxy, FakeDirect> {
         WorkerSession::compose(
             dns,
             chain_of(&["IP-CIDR,203.0.113.0/24,ZAPRET"]),

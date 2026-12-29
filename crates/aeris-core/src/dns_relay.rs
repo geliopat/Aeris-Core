@@ -175,6 +175,15 @@ impl<R: RelayResolver> DnsRelay<R> {
         &self.counters
     }
 
+    /// The resolver seam (стадия 4, срез 12-14-ii — живой объём:
+    /// слот [`crate::dns_runtime::DnsRelaySlot`] читает резолвер для
+    /// purge-поверхностей и fake-IP reverse; машина сокетов по-прежнему
+    /// НЕ держит — слушатель/таймауты — граница под-среза iii).
+    #[must_use]
+    pub fn resolver_mut(&mut self) -> &mut R {
+        &mut self.resolver
+    }
+
     /// One UDP datagram through the relay (паритет `relayDnsPacket`:
     /// декод → `ServeMsg` → запись ответа обратно; при провале —
     /// `SetRcode(ServerFailure)`). `None` — честный дроп

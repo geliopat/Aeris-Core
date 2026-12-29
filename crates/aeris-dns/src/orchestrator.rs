@@ -109,6 +109,14 @@ impl OrchestratedResolver {
         self
     }
 
+    /// Mutable fake-ip engine attach (стадия 4, срез 12-14-ii —
+    /// поверхность реле-слота: замена движка БЕЗ консюма
+    /// (`with_fakeip` — builder-форма, консюмит; слот держит
+    /// резолвер под замком). Семантика идентична билдеру).
+    pub fn set_fakeip(&mut self, engine: crate::fakeip::FakeIpEngine) {
+        self.fakeip = Some(engine);
+    }
+
     /// Attach the OS hosts file layer (gate decision — config
     /// `use-system-hosts` + env `DISABLE_SYSTEM_HOSTS` — is made by the
     /// caller via [`crate::hosts_file::system_hosts_enabled`]).

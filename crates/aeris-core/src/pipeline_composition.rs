@@ -120,28 +120,32 @@ use crate::dns_pipeline::{DnsAssembly, ResolverHostLookup};
 use crate::tun_pipeline::{DpiPlane, ExcludedDirectPlan, Pipeline, ProxyDialer};
 use crate::zapret_outbound::{ZapretError, ZapretSettings};
 
-/// The production binding of the hostname feed (11-3a): builds the
-/// payload pipeline over the owned chain/group set and the two dialers,
-/// with the DNS assembly report bound in — the resolver handle rides
-/// [`ResolverHostLookup`] (the host feed) and the parsed plan rides
+/// The production binding of the hostname feed (11-3a; стадия 4,
+/// срез 12-14-ii — слот): builds the payload pipeline over the owned
+/// chain/group set and the two dialers, with the DNS assembly report
+/// bound in — the host feed rides [`ResolverHostLookup`] over the
+/// SHARED relay slot (тот же инстанс резолвера, что обслуживает
+/// реле-шов живого объёма) and the parsed plan rides
 /// [`Pipeline::with_dns_hijack`] (the pre-routing classification).
 ///
-/// The returned pipeline BORROWS the assembly report (the resolver
-/// lifetime): the caller keeps `dns` alive for the pipeline's
-/// lifetime (the module docs — the safe-Rust borrowing form).
-pub fn bind_host_feed<'a, D, X>(
-    dns: &'a DnsAssembly,
+/// The returned pipeline HOLDS CLONES of the assembly's slot handles
+/// (стадия 4: [`DnsRelaySlot::clone`] клонирует ОБЩЕГО владельца —
+/// второй машины не возникает): прежняя BORROWING-форма по резолверу
+/// жизни не требует (вызывающая сторона владеет `DnsAssembly` —
+/// слот-хендлы самодостаточны).
+pub fn bind_host_feed<D, X>(
+    dns: &DnsAssembly,
     chain: RuleChain,
     groups: GroupSet,
     dialer: D,
     direct: X,
-) -> Pipeline<D, X, ResolverHostLookup<'a>>
+) -> Pipeline<D, X, ResolverHostLookup>
 where
     D: ProxyDialer,
     X: DirectDialer,
 {
     Pipeline::new(chain, groups, dialer, direct)
-        .with_host_lookup(ResolverHostLookup::new(&dns.resolver))
+        .with_host_lookup(ResolverHostLookup::new(dns.relay.clone()))
         .with_dns_hijack(dns.hijack.clone())
 }
 
@@ -226,7 +230,7 @@ pub fn dpi_plane_from_states(states: ModuleStates) -> DpiPlane {
 mod tests {
     use super::*;
     use crate::zapret_outbound::ZapretMode;
-    use aeris_dns::{BootstrapResolver, DnsCache, Qtype, RawDnsConfig, RecordData, ResolutionPlan};
+    use aeris_dns::{BootstrapResolver, DnsCache, Qtype, RawDnsConfig, RecordData};
     use aeris_routing::{ChainRule, GroupKind, GroupSet, GroupSpec, RuleProviderSet, RuleSource};
     use aeris_tun::{EnqueueOutcome, UdpAddr, UdpDatagram, UdpFlowRegistry};
     use std::cell::RefCell;
@@ -237,8 +241,8 @@ mod tests {
     use std::sync::Arc;
 
     use crate::dns_pipeline::{DnsHijackPlan, parse_dns_hijack};
-    use crate::dns_runtime::ResolverInjections;
-    use crate::dns_runtime::build_resolver;
+    use crate::dns_relay::RelayResolver;
+    use crate::dns_runtime::{DnsRelaySlot, ResolverInjections, build_relay_resolver};
 
     const LOCAL: [u8; 4] = [198, 51, 100, 1];
 
@@ -384,20 +388,18 @@ mod tests {
             fake_ip_range: "198.18.0.1/16".to_owned(),
             ..RawDnsConfig::default()
         };
-        let mut resolver = build_resolver(&raw, injections()).expect("build");
-        let resp = resolver
-            .resolve_entry(
-                &ResolutionPlan::Chain(vec![], vec![], false),
-                "www.example.org",
-                Qtype::A,
-            )
+        let mut adapter = build_relay_resolver(&raw, injections()).expect("build");
+        // Allocate through the adapter's FULL order (план политики →
+        // fake-ip front — пустая цепь нетронута: синтетика первой).
+        let resp = adapter
+            .resolve("www.example.org", Qtype::A)
             .expect("synthetic answer");
         let RecordData::A(ip) = resp.answers[0].data else {
             panic!("expected an A record");
         };
         (
             DnsAssembly {
-                resolver,
+                relay: DnsRelaySlot::new(adapter),
                 enabled: true,
                 warnings: vec![],
                 hijack: reference_hijack(),
@@ -409,9 +411,9 @@ mod tests {
     /// The redir-host assembly (the reference default — NO fake-ip
     /// table: the feed answers `None` for every address).
     fn redir_host_assembly() -> DnsAssembly {
-        let resolver = build_resolver(&RawDnsConfig::default(), injections()).expect("build");
+        let adapter = build_relay_resolver(&RawDnsConfig::default(), injections()).expect("build");
         DnsAssembly {
-            resolver,
+            relay: DnsRelaySlot::new(adapter),
             enabled: false,
             warnings: vec![],
             hijack: reference_hijack(),
