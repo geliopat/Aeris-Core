@@ -5,10 +5,12 @@
 //!
 //! # Shape
 //!
-//! ONE total wiring function — [`bind_host_feed`]: the DNS assembly
-//! report ([`DnsAssembly`](crate::dns_pipeline::DnsAssembly) — the
-//! resolver handle + the hijack plan + the enable-gate report) rides
-//! INTO the pipeline construction:
+//! The module owns the production composition bindings of the payload
+//! plane. 11-3a landed the hostname-feed wiring — ONE total wiring
+//! function, [`bind_host_feed`]: the DNS assembly report
+//! ([`DnsAssembly`](crate::dns_pipeline::DnsAssembly) — the resolver
+//! handle + the hijack plan + the enable-gate report) rides INTO the
+//! pipeline construction:
 //!
 //! - the resolver handle feeds [`ResolverHostLookup`]
 //!   ([`DnsHostLookup`](crate::dns_pipeline::DnsHostLookup) injection —
@@ -23,6 +25,28 @@
 //! plan refuses destinations — splitting them across call sites would
 //! leave the Kill-Switch payload-plane priority to caller discipline
 //! instead of construction).
+//!
+//! 11-3b adds the DPI binding surfaces (the ZAPRET-leg composition —
+//! the two ends of the same snapshot discipline):
+//!
+//! - [`zapret_start_inputs`] binds the document `zapret:` section onto
+//!   the DPI start form ([`DpiStartInputs`](crate::core_root::
+//!   DpiStartInputs) — the D-55 semantic mapping rides
+//!   [`ZapretSettings::from_document`]; an absent/null section
+//!   installs NO module — the kill-switch precedent);
+//! - [`dpi_plane_from_states`] maps the composition root's module-state
+//!   snapshot onto the pipeline injection
+//!   ([`DpiPlane`](crate::tun_pipeline::DpiPlane) — the ZAPRET-leg
+//!   attribution gate: ONLY a RUNNING DPI module counts as an active
+//!   plane; CONFIGURATION:81 — «ZAPRET при выключенном DPI → DIRECT»).
+//!
+//! The FULL strategy binding (per-route strategy selection, runtime
+//! hot-swap) stays the рантайм-граница (этап 10g/12 — задокументировано,
+//! НЕ выдумано): the ZAPRET rule spelling carries NO strategy identity
+//! (CONFIGURATION §6 — a reserved target, not a parameter carrier); the
+//! engine applies the declared strategies per its OWN capture filter
+//! and lists on the packet plane (D-55 — the `zapret:` section owns the
+//! strategy surface, the rule chain does not).
 //!
 //! # The borrowing form (safe-Rust boundary)
 //!
@@ -79,11 +103,14 @@
 //!   observability rides the pipeline counters (value-free — the
 //!   DIAGNOSTICS discipline).
 
+use aeris_config::ConfigDocument;
 use aeris_routing::{GroupSet, RuleChain};
 
+use crate::core_root::{DpiStartInputs, ModuleState, ModuleStates};
 use crate::direct_leg::DirectDialer;
 use crate::dns_pipeline::{DnsAssembly, ResolverHostLookup};
-use crate::tun_pipeline::{Pipeline, ProxyDialer};
+use crate::tun_pipeline::{DpiPlane, Pipeline, ProxyDialer};
+use crate::zapret_outbound::{ZapretError, ZapretSettings};
 
 /// The production binding of the hostname feed (11-3a): builds the
 /// payload pipeline over the owned chain/group set and the two dialers,
@@ -110,9 +137,53 @@ where
         .with_dns_hijack(dns.hijack.clone())
 }
 
+/// The document→DPI-start binding (11-3b): the `zapret:` section
+/// resolves onto the DPI start form ([`DpiStartInputs`] — the D-55
+/// semantic mapping rides [`ZapretSettings::from_document`],
+/// fail-closed with the field-path diagnostics). An absent/null
+/// section installs NO module (`Ok(None)` — the kill-switch
+/// precedent): the caller keeps the DPI handle absent and the
+/// pipeline reads the plane Inactive ([`dpi_plane_from_states`]).
+///
+/// The FULL strategy binding is the рантайм-граница (этап 10g/12 —
+/// задокументировано в the module docs): this binding carries the
+/// settings surface only; the engine applies the strategies on the
+/// packet plane per its own capture filter and lists (D-55).
+pub fn zapret_start_inputs(
+    document: &ConfigDocument,
+) -> Result<Option<DpiStartInputs>, ZapretError> {
+    ZapretSettings::from_document(document)
+        .map(|settings| settings.map(|settings| DpiStartInputs { settings }))
+}
+
+/// The module-states→pipeline-injection mapping (11-3b): ONLY a
+/// RUNNING DPI module counts as an active plane (CONFIGURATION:81 —
+/// «ZAPRET при выключенном DPI → DIRECT»: the transient
+/// `Starting`/`Stopping`, the `Failed` and the absent states all read
+/// as off — the pipeline cannot confirm a running capture). The
+/// mapping is pure/deterministic (D-54); the snapshot form is the
+/// minimal honest shape (a monitoring service would re-read the state
+/// per route — the этап-12 wiring boundary owns the runtime re-sync).
+pub fn dpi_plane_from_states(states: ModuleStates) -> DpiPlane {
+    match states.dpi {
+        Some(ModuleState::Running) => DpiPlane::Active,
+        // The absent module (the `zapret:` section absent — the
+        // kill-switch precedent) and every non-running state read as
+        // off (CONFIGURATION:81).
+        Some(
+            ModuleState::Stopped
+            | ModuleState::Starting
+            | ModuleState::Stopping
+            | ModuleState::Failed,
+        )
+        | None => DpiPlane::Inactive,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zapret_outbound::ZapretMode;
     use aeris_dns::{BootstrapResolver, DnsCache, Qtype, RawDnsConfig, RecordData, ResolutionPlan};
     use aeris_routing::{ChainRule, GroupKind, GroupSet, GroupSpec, RuleProviderSet, RuleSource};
     use aeris_tun::{EnqueueOutcome, UdpAddr, UdpDatagram, UdpFlowRegistry};
@@ -491,5 +562,95 @@ mod tests {
         assert_eq!(first.1, second.1, "the leg logs ride identical entries");
         assert_eq!(first.0.udp_sessions_opened, 1);
         assert_eq!(first.1.len(), 1);
+    }
+
+    // ===== 11-3b: the DPI binding surfaces =====
+
+    #[test]
+    fn dpi_plane_from_states_maps_only_the_running_module_to_active() {
+        // 11-3b: ONLY a RUNNING DPI module counts as an active plane
+        // (CONFIGURATION:81 — «ZAPRET при выключенном DPI → DIRECT»);
+        // every other state reads as off.
+        assert_eq!(
+            dpi_plane_from_states(ModuleStates {
+                dpi: Some(ModuleState::Running),
+                ..ModuleStates::default()
+            }),
+            DpiPlane::Active
+        );
+        for state in [
+            ModuleState::Stopped,
+            ModuleState::Starting,
+            ModuleState::Stopping,
+            ModuleState::Failed,
+        ] {
+            assert_eq!(
+                dpi_plane_from_states(ModuleStates {
+                    dpi: Some(state),
+                    ..ModuleStates::default()
+                }),
+                DpiPlane::Inactive,
+                "{state:?}"
+            );
+        }
+        // The absent module (the `zapret:` section absent — the
+        // kill-switch precedent) reads as off.
+        assert_eq!(
+            dpi_plane_from_states(ModuleStates::default()),
+            DpiPlane::Inactive
+        );
+        // The VPN/DNS states never leak into the DPI mapping.
+        assert_eq!(
+            dpi_plane_from_states(ModuleStates {
+                vpn: Some(ModuleState::Running),
+                dns: Some(ModuleState::Running),
+                ..ModuleStates::default()
+            }),
+            DpiPlane::Inactive
+        );
+    }
+
+    #[test]
+    fn zapret_start_inputs_bind_the_document_section() {
+        // The absent section installs NO module (the kill-switch
+        // precedent); an explicit null section reads the same.
+        let doc = ConfigDocument::parse("mode: rule\n".to_owned()).expect("parse");
+        assert!(zapret_start_inputs(&doc).expect("ok").is_none());
+        let doc = ConfigDocument::parse("mode: rule\n\nzapret: null\n".to_owned()).expect("parse");
+        assert!(zapret_start_inputs(&doc).expect("ok").is_none());
+    }
+
+    #[test]
+    fn zapret_start_inputs_echo_the_resolved_settings() {
+        // The present section resolves onto the start form (the D-55
+        // semantic mapping rides through): the settings echo (the mode
+        // + the strategy count — the start-report surface).
+        let source = concat!(
+            "mode: rule\n",
+            "\n",
+            "zapret:\n",
+            "  mode: list-based\n",
+            "  strategies:\n",
+            "    - id: youtube\n",
+            "      args: [\"--filter-tcp=443\"]\n",
+            "    - id: custom-1\n",
+        );
+        let doc = ConfigDocument::parse(source.to_owned()).expect("parse");
+        let inputs = zapret_start_inputs(&doc).expect("ok").expect("present");
+        assert_eq!(inputs.settings.mode, ZapretMode::ListBased);
+        assert_eq!(inputs.settings.strategies.len(), 2);
+    }
+
+    #[test]
+    fn zapret_start_inputs_refuse_a_bad_section_without_values() {
+        // Fail-closed (D-55): the wrong-typed value refuses with the
+        // field path — the rendered form carries the path, NEVER the
+        // value (the house diagnostics discipline).
+        let doc =
+            ConfigDocument::parse("mode: rule\n\nzapret:\n  mode: 42\n".to_owned()).expect("parse");
+        let err = zapret_start_inputs(&doc).expect_err("the wrong type refuses");
+        let rendered = err.to_string();
+        assert!(rendered.contains("zapret.mode"), "{rendered}");
+        assert!(!rendered.contains("42"), "the value never renders");
     }
 }

@@ -62,6 +62,21 @@
 //!   (a :53 destination never reaches the leg) and the leg dials
 //!   through the system stack only (the WFP filters apply — the
 //!   `direct_leg` module docs).
+//! - 11-3b ZAPRET payload leg integration: `RouteOutcome::Zapret`
+//!   resolves to the DIRECT-leg carry with the DPI-state attribution
+//!   (the injected [`DpiPlane`] snapshot — `Active`: the ZAPRET-leg
+//!   counter; `Inactive`: the CONFIGURATION:81 DIRECT fallback
+//!   counter). The desync half of the ZAPRET-outbound rides the
+//!   INDEPENDENT DPI packet plane (D-g15 — the `zapret_outbound`
+//!   bridge owns the packet plane and the payload pipeline owns the
+//!   dialer half: «the ZAPRET target dials directly, the DPI
+//!   desynchronizes the connection's packets»; the payload plane
+//!   carries NO desync mechanism and invents NONE). The Kill
+//!   Switch/REJECT priority holds by construction: the REJECT arm
+//!   and the hijack classification never hand a flow to the ZAPRET
+//!   leg (the tests pin it), and the direct carry rides the system
+//!   stack only (the WFP filters apply — the `direct_leg` module
+//!   docs).
 
 use std::collections::HashMap;
 use std::io;
@@ -91,16 +106,54 @@ pub enum RouteOutcome {
     /// owed FIN/reset); UDP datagrams drop.
     Reject,
     /// ZAPRET built-in (CONFIGURATION §6, D-31/D-55): the full
-    /// ZAPRET-outbound. The PACKET leg rides the `zapret_outbound`
-    /// bridge (10g); the PAYLOAD leg drops with a counter until the
-    /// 11-3b slice lands (the direct-dial leg itself landed with
-    /// 11-3a — the ZAPRET payload conversion is the 11-3b scope). The
-    /// DPI-with/without distinction (the DIRECT-NO-ZAPRET counterpart)
-    /// is the packet-plane policy — 10g-3.
+    /// ZAPRET-outbound. The PACKET half rides the `zapret_outbound`
+    /// bridge on the independent DPI thread (D-g15 — the desync
+    /// machinery is packet-level; the payload plane carries the
+    /// dialer half and invents NO mechanism). The PAYLOAD half (11-3b)
+    /// rides the DIRECT leg (the dialer half: «the ZAPRET target dials
+    /// directly» — the `zapret_outbound` architecture). The injected
+    /// [`DpiPlane`] snapshot picks the observable attribution:
+    /// `Active` → the ZAPRET-leg counters; `Inactive` → the DIRECT
+    /// fallback (CONFIGURATION:81 — «ZAPRET при выключенном DPI →
+    /// DIRECT»). The DPI-with/without distinction (the
+    /// DIRECT-NO-ZAPRET counterpart) is the packet-plane policy —
+    /// 10g-3.
     Zapret,
     /// The named proxy carries the flow (a group member name after
     /// expansion, or a plain proxy name).
     Proxy(String),
+}
+
+/// The DPI plane state snapshot (11-3b injection — D-54): whether the
+/// DPI packet plane (the independent WinDivert thread, D-g15) is
+/// confirmed RUNNING when the pipeline routes a ZAPRET flow.
+///
+/// The form is a SNAPSHOT, never a monitoring service: the pipeline
+/// reads one bit at construction time (the composition maps the module
+/// state via [`crate::pipeline_composition::dpi_plane_from_states`];
+/// the runtime re-sync on a DPI start/stop rides этап 12). BOTH plane
+/// states ride the SAME payload leg (the DIRECT dial — the desync half
+/// lives on the packet plane either way — D-g15); the state picks the
+/// observable attribution only (the counters are the diagnostics).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DpiPlane {
+    /// The DPI module runs (`ModuleState::Running` — the capture is
+    /// open): the ZAPRET-route flows ride the DIRECT leg with the
+    /// ZAPRET-leg attribution; the packet plane desynchronizes the
+    /// connection's packets independently (the K3 intersection report
+    /// rides the composition — [`crate::zapret_alignment`]).
+    Active,
+    /// The DPI plane is not confirmed running (the module absent —
+    /// the `zapret:` section absent; `Stopped`/`Failed`; the
+    /// transient `Starting`/`Stopping`): the ZAPRET-route flows fall
+    /// back to the DIRECT leg (CONFIGURATION:81 — «ZAPRET при
+    /// выключенном DPI → DIRECT»). The DEFAULT reads the plane as off
+    /// without the injection: the policy-aligned conservative reading
+    /// (the absent section never installs the DPI module — the
+    /// kill-switch precedent; both arms ride the same leg, so the
+    /// conservatism is diagnostic-only — no functional leak shape).
+    #[default]
+    Inactive,
 }
 
 /// The read buffer of one TCP pump step (the pump-grid discipline).
@@ -254,10 +307,16 @@ pub struct PipelineStats {
     pub tcp_direct_sessions_closed: u64,
     /// TCP sessions closed by a REJECT decision.
     pub tcp_reject_closes: u64,
-    /// TCP payloads routed to the ZAPRET outbound (the packet leg
-    /// rides the bridge — 10g; the payload leg drops with this counter
-    /// until the 11-3b slice lands).
-    pub tcp_zapret_drops: u64,
+    /// TCP payloads on a ZAPRET route that rode the DIRECT leg with
+    /// the DPI plane ACTIVE (11-3b — the dialer half of the
+    /// ZAPRET-outbound; the desync half rides the independent packet
+    /// plane, D-g15 — the counters attribute the routing cause, the
+    /// leg volumes ride the relay counters above).
+    pub tcp_zapret_leg_relayed: u64,
+    /// TCP payloads on a ZAPRET route that fell back to the DIRECT leg
+    /// because the DPI plane is INACTIVE (11-3b — CONFIGURATION:81:
+    /// «ZAPRET при выключенном DPI → DIRECT»).
+    pub tcp_zapret_dpi_off_direct: u64,
     /// TCP payloads classified as dns-hijack (11-2c): the flow never
     /// reaches ANY dialer — the local session closes with this counter
     /// (the relay listener is the runtime boundary — этап 12; AGENTS
@@ -296,10 +355,14 @@ pub struct PipelineStats {
     pub udp_direct_sessions_closed: u64,
     /// UDP datagrams dropped as REJECT.
     pub udp_reject_drops: u64,
-    /// UDP datagrams routed to the ZAPRET outbound (the packet leg
-    /// rides the bridge — 10g; the payload leg drops with this counter
-    /// until the 11-3b slice lands).
-    pub udp_zapret_drops: u64,
+    /// UDP datagrams on a ZAPRET route that rode the DIRECT leg with
+    /// the DPI plane ACTIVE (11-3b — the UDP mirror of
+    /// [`PipelineStats::tcp_zapret_leg_relayed`]).
+    pub udp_zapret_leg_relayed: u64,
+    /// UDP datagrams on a ZAPRET route that fell back to the DIRECT
+    /// leg because the DPI plane is INACTIVE (11-3b — CONFIGURATION:81
+    /// mirror of [`PipelineStats::tcp_zapret_dpi_off_direct`]).
+    pub udp_zapret_dpi_off_direct: u64,
     /// UDP datagrams classified as dns-hijack (11-2c): the datagram
     /// never reaches ANY dialer — it drops with this counter (the
     /// relay listener is the runtime boundary — этап 12; AGENTS §2 no
@@ -408,6 +471,13 @@ pub struct Pipeline<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup = NoHostLo
     /// composition builds it from `tun.dns-hijack` via
     /// [`crate::dns_pipeline::parse_dns_hijack`]).
     hijack: DnsHijackPlan,
+    /// The DPI plane state snapshot (11-3b injection — D-54): the
+    /// ZAPRET-leg attribution gate ([`DpiPlane`]). The default reads
+    /// the plane as INACTIVE (CONFIGURATION:81 — without the injection
+    /// the pipeline cannot confirm a running DPI plane); the
+    /// composition maps the module state via
+    /// [`crate::pipeline_composition::dpi_plane_from_states`].
+    dpi_plane: DpiPlane,
 }
 
 impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
@@ -415,7 +485,9 @@ impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
     /// and DIRECT leg dialer (the session layer rides the pump calls as
     /// parameters). The DNS surfaces stay inert: the default host feed
     /// answers `None` and the hijack plan empty (11-2c — the injections
-    /// ride the builders on the generic impl below).
+    /// ride the builders on the generic impl below). The DPI plane
+    /// stays inert too (11-3b — the default snapshot reads INACTIVE,
+    /// the CONFIGURATION:81 policy; the injection rides the builder).
     pub fn new(chain: RuleChain, groups: GroupSet, dialer: D, direct: X) -> Self {
         Self {
             chain,
@@ -430,6 +502,7 @@ impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
             stats: PipelineStats::default(),
             host_lookup: NoHostLookup,
             hijack: DnsHijackPlan::default(),
+            dpi_plane: DpiPlane::default(),
         }
     }
 }
@@ -453,6 +526,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             stats: self.stats,
             host_lookup,
             hijack: self.hijack,
+            dpi_plane: self.dpi_plane,
         }
     }
 
@@ -461,6 +535,17 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// [`crate::dns_pipeline::parse_dns_hijack`]).
     pub fn with_dns_hijack(mut self, hijack: DnsHijackPlan) -> Self {
         self.hijack = hijack;
+        self
+    }
+
+    /// Install the DPI plane state snapshot (11-3b injection — D-54):
+    /// the ZAPRET-leg attribution gate ([`DpiPlane`]). The snapshot
+    /// form is the minimal honest shape (a flag/snapshot — NEVER a
+    /// monitoring service): the runtime re-sync on a DPI start/stop is
+    /// the этап-12 wiring boundary (the composition maps the module
+    /// state via [`crate::pipeline_composition::dpi_plane_from_states`]).
+    pub fn with_dpi_plane(mut self, dpi_plane: DpiPlane) -> Self {
+        self.dpi_plane = dpi_plane;
         self
     }
 
@@ -580,11 +665,34 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                     self.tcp_sessions.remove(&key);
                 }
                 RouteOutcome::Zapret => {
-                    // the packet leg rides the bridge (10g-3); the
-                    // payload leg drops with a counter until the 11-3b
-                    // slice lands (the direct-dial leg itself landed
-                    // with 11-3a — the ZAPRET conversion is 11-3b).
-                    self.stats.tcp_zapret_drops += 1;
+                    // 11-3b: the ZAPRET payload leg — the dialer half
+                    // of the ZAPRET-outbound rides the DIRECT leg (the
+                    // zapret_outbound architecture: the bridge OWNS
+                    // the packet plane on the independent DPI thread,
+                    // D-g15 — «the ZAPRET target dials directly, the
+                    // DPI desynchronizes the connection's packets»;
+                    // the payload plane carries NO desync mechanism
+                    // and invents NONE). The DPI-state snapshot picks
+                    // the attribution; BOTH arms ride the closed
+                    // 11-3a leg (the system-stack sockets — the WFP
+                    // filters apply, the Kill-Switch priority holds
+                    // structurally).
+                    match self.dpi_plane {
+                        DpiPlane::Active => {
+                            // The packet plane desynchronizes the
+                            // connection independently (the K3
+                            // intersection report rides the
+                            // composition — zapret_alignment).
+                            self.stats.tcp_zapret_leg_relayed += 1;
+                            self.forward_tcp_direct(&key, &payload, terminator, now_ns, replies);
+                        }
+                        DpiPlane::Inactive => {
+                            // CONFIGURATION:81: ZAPRET при выключенном
+                            // DPI → DIRECT (the policy fallback).
+                            self.stats.tcp_zapret_dpi_off_direct += 1;
+                            self.forward_tcp_direct(&key, &payload, terminator, now_ns, replies);
+                        }
+                    }
                 }
                 RouteOutcome::Proxy(name) => {
                     self.forward_tcp(&key, &payload, name, terminator, now_ns, replies);
@@ -955,11 +1063,23 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                 self.stats.udp_reject_drops += 1;
             }
             RouteOutcome::Zapret => {
-                // the packet leg rides the bridge (10g-3); the
-                // payload leg drops with a counter until the 11-3b
-                // slice lands (the direct-dial leg itself landed with
-                // 11-3a — the ZAPRET conversion is 11-3b).
-                self.stats.udp_zapret_drops += 1;
+                // 11-3b: the ZAPRET payload leg (the UDP mirror of the
+                // TCP arm): the dialer half rides the DIRECT leg (the
+                // stateless relay shape — the reply frames reverse the
+                // datagram addressing through the shared grammar); the
+                // desync half rides the independent packet plane
+                // (D-g15). The DPI-state snapshot picks the
+                // attribution (CONFIGURATION:81 for the Inactive arm).
+                match self.dpi_plane {
+                    DpiPlane::Active => {
+                        self.stats.udp_zapret_leg_relayed += 1;
+                        self.forward_udp_direct(&flow_key, &dg, replies);
+                    }
+                    DpiPlane::Inactive => {
+                        self.stats.udp_zapret_dpi_off_direct += 1;
+                        self.forward_udp_direct(&flow_key, &dg, replies);
+                    }
+                }
             }
             RouteOutcome::Proxy(name) => {
                 self.forward_udp_proxy(&flow_key, &dg, name, replies);
@@ -2224,10 +2344,51 @@ mod tests {
     }
 
     #[test]
-    fn pump_tcp_zapret_drops_with_counter() {
-        // The ZAPRET leg (CONFIGURATION §6, D-31): the payload leg
-        // drops with the dedicated counter until the direct-dial
-        // slice lands; the packet leg rides the bridge (10g-3).
+    fn pump_tcp_zapret_rides_the_direct_leg_with_dpi_active() {
+        // 11-3b: the ZAPRET payload leg — with the DPI plane ACTIVE the
+        // flow rides the DIRECT leg (the dialer half of the ZAPRET-
+        // outbound); the desync rides the independent packet plane
+        // (D-g15 — the payload plane invents NO mechanism). The
+        // pre-11-3b drop counter retired with the drop behaviour.
+        let mut harness = Harness::new("ZAPRET");
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dpi_plane(DpiPlane::Active);
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_payloads_routed, 1);
+        assert_eq!(stats.tcp_zapret_leg_relayed, 1);
+        assert_eq!(stats.tcp_zapret_dpi_off_direct, 0);
+        assert_eq!(stats.tcp_direct_relayed, 1, "the leg carried the flow");
+        assert_eq!(
+            stats.tcp_sessions_opened, 0,
+            "the proxy leg stays untouched"
+        );
+        // The connect carried the RAW flow destination (no proxy name).
+        assert_eq!(
+            harness.state.borrow().direct_tcp_connects.clone(),
+            vec![(IpAddr::V4(Ipv4Addr::from(REMOTE)), 80)]
+        );
+        assert_eq!(
+            harness.state.borrow().direct_tcp_writes,
+            vec![b"hello".to_vec()]
+        );
+        assert!(harness.state.borrow().tcp_dials.is_empty());
+        assert_eq!(pipeline.direct_tcp_session_count(), 1);
+    }
+
+    #[test]
+    fn pump_tcp_zapret_falls_back_to_direct_without_dpi() {
+        // CONFIGURATION:81: ZAPRET при выключенном DPI → DIRECT. The
+        // default snapshot reads the plane INACTIVE (the injection
+        // absent — the policy-aligned conservative reading; the
+        // pre-11-3b drop counter retired with the drop behaviour).
         let mut harness = Harness::new("ZAPRET");
         feed_handshake_and_data(&mut harness.terminator, b"hello");
         let mut pipeline = Pipeline::new(
@@ -2240,11 +2401,18 @@ mod tests {
         pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
         let stats = *pipeline.stats();
         assert_eq!(stats.tcp_payloads_routed, 1);
-        assert_eq!(stats.tcp_zapret_drops, 1);
-        assert_eq!(stats.tcp_direct_relayed, 0);
-        assert_eq!(stats.tcp_sessions_opened, 0);
+        assert_eq!(stats.tcp_zapret_dpi_off_direct, 1);
+        assert_eq!(stats.tcp_zapret_leg_relayed, 0);
+        assert_eq!(stats.tcp_direct_relayed, 1, "the leg carried the flow");
+        assert_eq!(
+            harness.state.borrow().direct_tcp_connects.clone(),
+            vec![(IpAddr::V4(Ipv4Addr::from(REMOTE)), 80)]
+        );
+        assert_eq!(
+            harness.state.borrow().direct_tcp_writes,
+            vec![b"hello".to_vec()]
+        );
         assert!(harness.state.borrow().tcp_dials.is_empty());
-        assert_eq!(pipeline.tcp_session_count(), 0);
     }
 
     #[test]
@@ -2712,8 +2880,10 @@ mod tests {
             assert!(harness.state.borrow().udp_dials.is_empty());
         }
         {
-            // The ZAPRET leg (CONFIGURATION §6, D-31): the dedicated
-            // counter until the direct-dial slice lands.
+            // 11-3b: ZAPRET при выключенном DPI (the default snapshot
+            // — CONFIGURATION:81) → the datagram rides the DIRECT leg
+            // with the fallback counter (the pre-11-3b drop counter
+            // retired with the drop behaviour).
             let mut harness = Harness::new("ZAPRET");
             harness.registry.enqueue(test_datagram(4000, b"q"), 0);
             let mut pipeline = Pipeline::new(
@@ -2724,9 +2894,17 @@ mod tests {
             );
             let mut replies = Vec::new();
             pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
-            assert_eq!(pipeline.stats().udp_zapret_drops, 1);
-            assert_eq!(pipeline.stats().udp_direct_relayed, 0);
+            assert_eq!(pipeline.stats().udp_zapret_dpi_off_direct, 1);
+            assert_eq!(pipeline.stats().udp_zapret_leg_relayed, 0);
+            assert_eq!(pipeline.stats().udp_direct_relayed, 1);
             assert!(harness.state.borrow().udp_dials.is_empty());
+            // The connect carried the RAW flow destination (no proxy
+            // identity); the payload reached the direct path.
+            assert_eq!(
+                harness.state.borrow().direct_udp_connects.clone(),
+                vec![(IpAddr::V4(Ipv4Addr::from(REMOTE)), 53)]
+            );
+            assert_eq!(harness.state.borrow().direct_udp_sends, vec![b"q".to_vec()]);
         }
     }
 
@@ -3507,5 +3685,261 @@ mod tests {
                 53
             )]
         );
+    }
+
+    // ===== 11-3b: the ZAPRET payload leg =====
+
+    /// A chain over the ORDERED rules (the first-match discipline — the
+    /// REJECT-priority test pins the order: the earlier REJECT rule
+    /// wins over the later ZAPRET rule on the same CIDR).
+    fn chain_with_rules(rules: &[(&str, &str)]) -> RuleChain {
+        RuleChain::compile(
+            &rules
+                .iter()
+                .map(|(payload, target)| {
+                    ChainRule::new(format!("{payload},{target}"), RuleSource::Provider)
+                })
+                .collect::<Vec<_>>(),
+            &BTreeMap::new(),
+            &RuleProviderSet::new(),
+        )
+        .expect("chain compiles")
+    }
+
+    #[test]
+    fn the_zapret_tcp_matrix_maps_dpi_state_x_spelling() {
+        // 11-3b test item: the матрица (DPI вкл/выкл) × (ZAPRET /
+        // DIRECT-NO-ZAPRET). The ZAPRET spelling attributes by the
+        // plane state; DIRECT-NO-ZAPRET is UNCONDITIONALLY DIRECT (the
+        // packet-plane distinction is the DPI plane's own policy —
+        // 10g-3), so its attribution counters stay zero in both
+        // states. EVERY cell rides the DIRECT leg (the payload plane
+        // is identical in both states — the desync half rides the
+        // packet plane, D-g15).
+        for (dpi_plane, target, leg, off) in [
+            (DpiPlane::Active, "ZAPRET", 1, 0),
+            (DpiPlane::Inactive, "ZAPRET", 0, 1),
+            (DpiPlane::Active, "DIRECT-NO-ZAPRET", 0, 0),
+            (DpiPlane::Inactive, "DIRECT-NO-ZAPRET", 0, 0),
+        ] {
+            let mut harness = Harness::new(target);
+            feed_handshake_and_data(&mut harness.terminator, b"hello");
+            let mut pipeline = Pipeline::new(
+                harness.chain,
+                harness.groups,
+                FakeDialer::new(Rc::clone(&harness.state)),
+                FakeDirectDialer::new(Rc::clone(&harness.state)),
+            )
+            .with_dpi_plane(dpi_plane);
+            let mut replies = Vec::new();
+            pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+            let stats = *pipeline.stats();
+            let label = format!("{dpi_plane:?}/{target}");
+            assert_eq!(stats.tcp_zapret_leg_relayed, leg, "{label}");
+            assert_eq!(stats.tcp_zapret_dpi_off_direct, off, "{label}");
+            assert_eq!(stats.tcp_direct_relayed, 1, "{label}");
+            assert_eq!(stats.tcp_sessions_opened, 0, "{label}");
+            assert_eq!(
+                harness.state.borrow().direct_tcp_connects.len(),
+                1,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_zapret_udp_matrix_maps_dpi_state_x_spelling() {
+        // The UDP mirror of the матрица (the stateless relay rides the
+        // same attribution discipline).
+        for (dpi_plane, target, leg, off) in [
+            (DpiPlane::Active, "ZAPRET", 1, 0),
+            (DpiPlane::Inactive, "ZAPRET", 0, 1),
+            (DpiPlane::Active, "DIRECT-NO-ZAPRET", 0, 0),
+            (DpiPlane::Inactive, "DIRECT-NO-ZAPRET", 0, 0),
+        ] {
+            let mut harness = Harness::new(target);
+            harness.registry.enqueue(test_datagram(4000, b"q"), 0);
+            let mut pipeline = Pipeline::new(
+                harness.chain,
+                harness.groups,
+                FakeDialer::new(Rc::clone(&harness.state)),
+                FakeDirectDialer::new(Rc::clone(&harness.state)),
+            )
+            .with_dpi_plane(dpi_plane);
+            let mut replies = Vec::new();
+            pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+            let stats = *pipeline.stats();
+            let label = format!("{dpi_plane:?}/{target}");
+            assert_eq!(stats.udp_zapret_leg_relayed, leg, "{label}");
+            assert_eq!(stats.udp_zapret_dpi_off_direct, off, "{label}");
+            assert_eq!(stats.udp_direct_relayed, 1, "{label}");
+            assert_eq!(stats.udp_sessions_opened, 0, "{label}");
+            assert_eq!(
+                harness.state.borrow().direct_udp_connects.len(),
+                1,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn pump_tcp_reject_outweighs_zapret_the_leg_never_sees_the_flow() {
+        // 11-3b test item: the Kill Switch/REJECT приоритет над ZAPRET —
+        // a REJECT route is NEVER processed by the ZAPRET leg. The
+        // ordered chain pins the first match: the REJECT rule wins and
+        // the ZAPRET arm never fires (the attribution counters stay
+        // zero; the leg never sees the flow).
+        let mut harness = Harness::new("ZAPRET");
+        harness.chain = chain_with_rules(&[
+            ("IP-CIDR,203.0.113.0/24", "REJECT"),
+            ("IP-CIDR,203.0.113.0/24", "ZAPRET"),
+        ]);
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dpi_plane(DpiPlane::Active);
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_reject_closes, 1);
+        assert_eq!(stats.tcp_zapret_leg_relayed, 0, "the leg never saw it");
+        assert_eq!(stats.tcp_zapret_dpi_off_direct, 0);
+        assert_eq!(stats.tcp_direct_relayed, 0);
+        assert!(harness.state.borrow().direct_tcp_connects.is_empty());
+        assert!(harness.state.borrow().tcp_dials.is_empty());
+        assert_eq!(pipeline.direct_tcp_session_count(), 0);
+    }
+
+    #[test]
+    fn pump_udp_reject_outweighs_zapret_the_leg_never_sees_the_flow() {
+        // The UDP mirror: the REJECT datagram drops with the REJECT
+        // counter — the ZAPRET leg never sees it.
+        let mut harness = Harness::new("ZAPRET");
+        harness.chain = chain_with_rules(&[
+            ("IP-CIDR,203.0.113.0/24", "REJECT"),
+            ("IP-CIDR,203.0.113.0/24", "ZAPRET"),
+        ]);
+        harness.registry.enqueue(test_datagram(4000, b"q"), 0);
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dpi_plane(DpiPlane::Active);
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_reject_drops, 1);
+        assert_eq!(stats.udp_zapret_leg_relayed, 0, "the leg never saw it");
+        assert_eq!(stats.udp_zapret_dpi_off_direct, 0);
+        assert!(harness.state.borrow().direct_udp_connects.is_empty());
+    }
+
+    #[test]
+    fn pump_tcp_dns_hijack_outweighs_zapret_the_leg_never_sees_the_flow() {
+        // The Kill-Switch payload-plane half of the priority
+        // (CONFIGURATION:81 — «кроме запретов Kill Switch/REJECT»): the
+        // hijack classification PRECEDES the routing, so a :53
+        // destination never reaches the ZAPRET leg even though the
+        // chain matches it (the 11-2c ordering through the 11-3b leg).
+        let plan =
+            crate::dns_pipeline::parse_dns_hijack(&["203.0.113.2:53".to_owned()]).expect("parse");
+        let mut harness = Harness::new("ZAPRET");
+        feed_handshake_and_data_to(&mut harness.terminator, REMOTE, 53, b"\x00\x01query");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dns_hijack(plan)
+        .with_dpi_plane(DpiPlane::Active);
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_dns_hijack_drops, 1);
+        assert_eq!(stats.tcp_zapret_leg_relayed, 0, "the leg never saw it");
+        assert_eq!(stats.tcp_zapret_dpi_off_direct, 0);
+        assert_eq!(stats.tcp_direct_relayed, 0);
+        assert!(harness.state.borrow().direct_tcp_connects.is_empty());
+        // The local session closes (no leak — the engine emits the owed
+        // FIN/reset through the registry).
+        assert_eq!(stats.tcp_sessions_closed, 1);
+    }
+
+    #[test]
+    fn pump_udp_dns_hijack_outweighs_zapret_the_leg_never_sees_the_flow() {
+        // The UDP mirror: the :53 datagram drops with the hijack
+        // counter — the ZAPRET leg never sees it.
+        let plan =
+            crate::dns_pipeline::parse_dns_hijack(&["203.0.113.2:53".to_owned()]).expect("parse");
+        let mut harness = Harness::new("ZAPRET");
+        harness
+            .registry
+            .enqueue(test_datagram_to(REMOTE, 53, b"query"), 0);
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_dns_hijack(plan)
+        .with_dpi_plane(DpiPlane::Active);
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_dns_hijack_drops, 1);
+        assert_eq!(stats.udp_zapret_leg_relayed, 0, "the leg never saw it");
+        assert_eq!(stats.udp_zapret_dpi_off_direct, 0);
+        assert!(harness.state.borrow().direct_udp_connects.is_empty());
+    }
+
+    #[test]
+    fn the_zapret_leg_is_deterministic() {
+        // D-54: two independently composed pipelines over identical
+        // inputs ride IDENTICAL behavior — the injection holds no
+        // clock/randomness; the counters are the value-free
+        // observability surface (диагностика без значений).
+        let observe = || {
+            let mut harness = Harness::new("ZAPRET");
+            feed_handshake_and_data(&mut harness.terminator, b"hello");
+            let mut pipeline = Pipeline::new(
+                harness.chain,
+                harness.groups,
+                FakeDialer::new(Rc::clone(&harness.state)),
+                FakeDirectDialer::new(Rc::clone(&harness.state)),
+            )
+            .with_dpi_plane(DpiPlane::Active);
+            let mut replies = Vec::new();
+            pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+            (
+                *pipeline.stats(),
+                harness.state.borrow().direct_tcp_connects.clone(),
+            )
+        };
+        let first = observe();
+        let second = observe();
+        assert_eq!(first.0, second.0, "the stats ride identical values");
+        assert_eq!(first.1, second.1, "the leg connects ride identical entries");
+        assert_eq!(first.0.tcp_zapret_leg_relayed, 1);
+    }
+
+    #[test]
+    fn the_dpi_plane_default_and_surface_are_value_free() {
+        // CONFIGURATION:81 default: WITHOUT the injection the pipeline
+        // reads the plane INACTIVE (the policy-aligned reading — the
+        // absent `zapret:` section never installs the DPI module, the
+        // kill-switch precedent).
+        assert_eq!(DpiPlane::default(), DpiPlane::Inactive);
+        // The diagnostic surface carries NO flow values (the unit
+        // variants render the type names only — the value-free
+        // diagnostics discipline).
+        assert_eq!(format!("{:?}", DpiPlane::Active), "Active");
+        assert_eq!(format!("{:?}", DpiPlane::Inactive), "Inactive");
     }
 }

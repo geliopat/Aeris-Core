@@ -28,10 +28,14 @@
 //!   std::net dialer over the system stack; the pipeline routes
 //!   `RouteOutcome::Direct` flows through it instead of dropping them
 //!   (the contract decision 6 closure).
-//! - [`pipeline_composition`]: the production binding of the hostname
-//!   feed (11-3a) — the DNS assembly report rides into the pipeline
-//!   construction (`with_host_lookup(ResolverHostLookup)` + the
-//!   hijack plan; the borrowing form is the safe-Rust shape).
+//! - [`pipeline_composition`]: the production composition bindings of
+//!   the payload plane (11-3a + 11-3b) — the DNS assembly report rides
+//!   into the pipeline construction (`with_host_lookup(
+//!   ResolverHostLookup)` + the hijack plan; the borrowing form is the
+//!   safe-Rust shape) and the DPI bindings join the document `zapret:`
+//!   section → the DPI start form (`zapret_start_inputs`) + the
+//!   module-state snapshot → the pipeline DPI-plane injection
+//!   (`dpi_plane_from_states`).
 //! - [`vpn_session_builder`]: the production VPN session assembly
 //!   (11-1c, P3-E) — the config → TUN derivation → RoutePlan →
 //!   interface/WFP plan surfaces behind the injected host probes, the
@@ -41,7 +45,11 @@
 //!   политика` derivation behind the `aeris tun plan` diagnostic.
 //! - [`tun_pipeline`]: the synchronous payload pipeline bridging the
 //!   TUN session layer and the proxy dialer (rule chain, group set and
-//!   dialer injected); its runtime wiring landed with C.7d4.
+//!   dialer injected); its runtime wiring landed with C.7d4. The ZAPRET
+//!   payload leg (11-3b) resolves to the DIRECT-leg carry with the
+//!   injected DPI-plane snapshot attribution ([`tun_pipeline::DpiPlane`]
+//!   — CONFIGURATION:81); the desync half rides the independent DPI
+//!   packet plane (D-g15).
 //! - [`tun_runtime`]: the event loop (tick grid, idle reclamation,
 //!   graceful shutdown) + the composition surfaces (the clock/pause
 //!   injection, the AVTO occupied-names scan).
@@ -105,11 +113,15 @@ pub mod core_root;
 // Platform-neutral (the sockets are ordinary process sockets — the
 // WFP filters apply; the zapret_probe sync-socket precedent).
 pub mod direct_leg;
-// 11-3a: the production binding of the hostname feed — the DNS
-// assembly report (resolver handle + hijack plan) rides INTO the
-// pipeline construction (with_host_lookup(ResolverHostLookup) +
-// with_dns_hijack); the borrowing form is the safe-Rust shape (the
-// caller owns the assembly scope). Platform-neutral pure wiring.
+// 11-3a + 11-3b: the production composition bindings of the payload
+// plane — the DNS assembly report (resolver handle + hijack plan)
+// rides INTO the pipeline construction (with_host_lookup(
+// ResolverHostLookup) + with_dns_hijack; the borrowing form is the
+// safe-Rust shape — the caller owns the assembly scope); the DPI
+// bindings join the document `zapret:` section → the DPI start form
+// (zapret_start_inputs) and the module-state snapshot → the pipeline
+// DPI-plane injection (dpi_plane_from_states → with_dpi_plane;
+// CONFIGURATION:81). Platform-neutral pure wiring.
 pub mod pipeline_composition;
 // 11-2a: the YAML dns: → RawDnsConfig mapper — the config-boundary
 // mapping (the tun_command map_raw_tun precedent: the structural gate

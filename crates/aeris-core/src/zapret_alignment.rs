@@ -50,10 +50,11 @@ pub enum AlignmentIntersection {
     /// NOT apply to the raw filter. An operator may believe the
     /// exclusions still hold — the silent-overlap trap. Report.
     RawFilterBypassesStructural,
-    /// K3 — the TUN pipeline packet leg carries ZAPRET routing (the
-    /// drop-with-counter placeholder until direct-dial — decision
-    /// 6 C.7d3, a separate cut) while the DPI capture plane is
-    /// active: both planes process the same flow. Documented
+    /// K3 — the TUN pipeline carries ZAPRET routing (11-3b: the
+    /// payload leg rides the DIRECT-leg dial — the dialer half of the
+    /// ZAPRET-outbound) while the DPI capture plane is active: both
+    /// planes process the same flow (the packet plane desynchronizes
+    /// the connection's packets independently — D-g15). Documented
     /// behaviour + report.
     TunPacketLegWithDpi,
 }
@@ -71,8 +72,8 @@ pub struct AlignmentInput<'a> {
     /// The DPI capture scope to check (None = the DPI plane carries
     /// no capture of its own).
     pub capture: Option<&'a CaptureParams>,
-    /// Whether the TUN pipeline carries ZAPRET routing (the packet
-    /// leg placeholder active).
+    /// Whether the TUN pipeline carries ZAPRET routing (the 11-3b
+    /// payload leg active — the DIRECT-leg dial attribution).
     pub tun_zapret_leg_active: bool,
 }
 

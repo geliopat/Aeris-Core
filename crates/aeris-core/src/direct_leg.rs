@@ -74,10 +74,15 @@
 //! - **No source binding**: the sockets bind ephemeral ports (the OS
 //!   routes and picks the source address); the device-address binding
 //!   is the device-layer concern (этап 12).
-//! - **The ZAPRET leg stays untouched** (11-3b): `RouteOutcome::Zapret`
-//!   keeps its payload-drop counter; the «ZAPRET при выключенном DPI →
-//!   DIRECT» conversion (CONFIGURATION:81) needs a DPI-state input the
-//!   pipeline does not carry yet.
+//! - **The ZAPRET leg rides this leg** (11-3b closed): `RouteOutcome::
+//!   Zapret` resolves to the DIRECT-leg carry with the DPI-state
+//!   attribution (the injected `DpiPlane` snapshot — `Active`: the
+//!   ZAPRET-leg counters; `Inactive`: the CONFIGURATION:81 fallback
+//!   counters). The desync half of the ZAPRET-outbound rides the
+//!   INDEPENDENT DPI packet plane (D-g15 — the `zapret_outbound`
+//!   bridge owns the packet plane); the payload plane carries the
+//!   dialer half («the ZAPRET target dials directly») and invents NO
+//!   desync mechanism.
 //!
 //! # Failure discipline
 //!
