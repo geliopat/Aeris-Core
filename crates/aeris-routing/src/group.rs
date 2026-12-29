@@ -494,7 +494,7 @@ struct StickyEntry {
 /// `updateAgeOnGet` stays false), a get moves an entry to the most-recent
 /// end, size eviction drops the least-recent entry on insert only, and
 /// expired entries are swept from the oldest end.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct StickyCache {
     entries: BTreeMap<u64, StickyEntry>,
     /// seq -> key, oldest seq first.
@@ -588,7 +588,11 @@ impl StickyCache {
 }
 
 /// A compiled proxy group with its runtime selection state.
-#[derive(Debug)]
+///
+/// `Clone` — срез 12-11: составная часть [`GroupSet`]-свапа
+/// (копия снимка в живой пайплайн; рантайм-выбор внутри снимка —
+/// Fresh-компиляция: прод-путь `rebuild` компилирует набор заново).
+#[derive(Debug, Clone)]
 pub struct Group {
     name: String,
     kind: GroupKind,
@@ -1035,7 +1039,11 @@ fn jump_index(value: i32) -> usize {
 }
 
 /// Compiled group set: the routing target namespace for group names.
-#[derive(Debug, Default)]
+///
+/// `Clone` — срез 12-11: хот-своп-потребитель снимков провайдера
+/// (копия скомпилированного набора входит в живой пайплайн через
+/// `Pipeline::swap_routing`).
+#[derive(Debug, Default, Clone)]
 pub struct GroupSet {
     groups: BTreeMap<String, Group>,
 }

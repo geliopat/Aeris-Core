@@ -259,6 +259,15 @@ pub mod dns_relay;
 // synchronous resolver service (the core_root skeleton seam filled in;
 // the pipeline integration rides 11-2c).
 pub mod dns_runtime;
+// 12-11 (стадия 4): the live-session orchestration owner — the
+// оркестрационный каркас ЖИВОЙ сессии воркера: композиционный объём
+// (пайплайн над BORROWED DNS-ассембли) + потребительские швы
+// (снимок провайдера — коалесцирующий drain, DpiPlane-наблюдатель) +
+// мутабельный доступ драйвера (pump-грид — 12-12). OS-эффектов нет
+// (фейковые диалеры — D-54); проводка в `service_mode` — 12-12
+// (живая TUN-сессия; согласование с владельцем перед первым живым
+// прогоном — PROJECT стадии 4).
+pub mod worker_session;
 // 11-5: the sleep/network-switch recovery — the event seam
 // (NetworkEventSource, D-54) + the pure recovery plan (ARCHITECTURE §8:
 // configured resolver/policy/pools с ограниченными повторами, без

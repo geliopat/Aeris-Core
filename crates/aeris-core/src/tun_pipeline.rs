@@ -548,7 +548,9 @@ pub struct Pipeline<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup = NoHostLo
     /// the plane as INACTIVE (CONFIGURATION:81 — without the injection
     /// the pipeline cannot confirm a running DPI plane); the
     /// composition maps the module state via
-    /// [`crate::pipeline_composition::dpi_plane_from_states`].
+    /// [`crate::pipeline_composition::dpi_plane_from_states`]; the
+    /// live transitions ride [`Pipeline::set_dpi_plane`] (12-11 —
+    /// событийный наблюдатель `dpi_runtime`).
     dpi_plane: DpiPlane,
     /// The excluded-direct plan (11-3c injection — D-58): empty (the
     /// default) = inert — the `drop`/`pipeline` actions install
@@ -688,6 +690,51 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     #[must_use]
     pub fn direct_udp_session_count(&self) -> usize {
         self.direct_udp_sessions.len()
+    }
+
+    /// Replace the routing chain + group set (срез 12-11 — the
+    /// provider-snapshot consumption): the hot-swap surface of the
+    /// live session. The session caches and the counters stay
+    /// UNTOUCHED (established sessions survive the swap —
+    /// SPECIFICATION:55 «горячее применение без разрыва»; паритет:
+    /// mihomo потребляет обновлённую цепь на следующем диле без
+    /// разрыва установленных соединений). The values ride owned
+    /// inputs (the `BoundRouting` snapshot clones — срез 12-11
+    /// `Clone`-производные `aeris-routing`).
+    pub fn swap_routing(&mut self, chain: RuleChain, groups: GroupSet) {
+        self.chain = chain;
+        self.groups = groups;
+    }
+
+    /// Update the DPI plane snapshot (срез 12-11 — the
+    /// `DpiPlaneObserver` consumer; the transition source rides
+    /// [`crate::dpi_runtime`](crate::dpi_runtime) — событийный шов,
+    /// НЕ поллинг). The builder form ([`Pipeline::with_dpi_plane`])
+    /// stays the construction-time injection; this setter is the
+    /// live transition path (11-3b «runtime re-sync rides этап 12»).
+    pub fn set_dpi_plane(&mut self, dpi_plane: DpiPlane) {
+        self.dpi_plane = dpi_plane;
+    }
+
+    /// The current DPI plane snapshot (12-11 diagnostics — the driver
+    /// и тесты читают состояние без поведения).
+    #[must_use]
+    pub fn dpi_plane(&self) -> DpiPlane {
+        self.dpi_plane
+    }
+
+    /// The compiled rule chain read (12-11 diagnostics/tests — the
+    /// routing decision rides the public [`route_target`] over these
+    /// surfaces).
+    #[must_use]
+    pub fn chain(&self) -> &RuleChain {
+        &self.chain
+    }
+
+    /// The compiled group set (mutable borrow — the [`route_target`]
+    /// parity: the group selection mutates the set's runtime state).
+    pub fn groups_mut(&mut self) -> &mut GroupSet {
+        &mut self.groups
     }
 
     /// The routing resolution of one flow (the shared decision core

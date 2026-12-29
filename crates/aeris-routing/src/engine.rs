@@ -211,7 +211,7 @@ pub trait HostResolver {
     fn resolve(&mut self, domain: &str) -> Option<IpAddr>;
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Entry {
     rule: Rule,
     text: String,
@@ -220,7 +220,12 @@ struct Entry {
 
 /// A compiled immutable rule chain with its sub-rule sets, provider set,
 /// geodata resources and warnings.
-#[derive(Debug)]
+///
+/// `Clone` — срез 12-11: хот-своп-потребитель снимков провайдера
+/// (копия скомпилированной цепи входит в живой пайплайн через
+/// `Pipeline::swap_routing`; состояние сессий пайплайна при свапе НЕ
+/// клонируется — «горячее применение без разрыва», SPECIFICATION:55).
+#[derive(Debug, Clone)]
 pub struct RuleChain {
     entries: Vec<Entry>,
     sub_rules: BTreeMap<String, Vec<Rule>>,

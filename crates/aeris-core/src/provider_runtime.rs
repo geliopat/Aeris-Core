@@ -759,6 +759,23 @@ pub struct BoundRouting {
 }
 
 impl BoundRouting {
+    /// The срез 12-11 конструктор (внутри крейта): тесты/композиция
+    /// владельца собирают снимок из скомпилированных поверхностей.
+    /// ПРОД-путь — только `rebuild` (честная атрибуция warnings/
+    /// outcomes rides каждый rebuild — п.4-дисциплина); этот
+    /// конструктор НЕ делает продовый (пустые атрибуции были бы
+    /// неправдой о загрузке).
+    #[cfg(test)]
+    pub(crate) fn from_compiled(chain: RuleChain, groups: GroupSet) -> Self {
+        Self {
+            chain,
+            groups,
+            warnings: Vec::new(),
+            deferred_group_fields: Vec::new(),
+            outcomes: Vec::new(),
+        }
+    }
+
     /// The rebuilt rule chain (the loaded strategies baked in).
     pub fn chain(&self) -> &RuleChain {
         &self.chain
