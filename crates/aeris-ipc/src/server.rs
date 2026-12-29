@@ -73,6 +73,10 @@ pub struct ServerOptions {
     pub instance_count: usize,
     /// Maximum in-flight invokes per session (contract §6).
     pub max_inflight: usize,
+    /// The runtime status source for `status.get` (stage 12, slice 12-1a);
+    /// `None` keeps the honest skeleton behaviour (every module reports
+    /// `unavailable`).
+    pub runtime: Option<Arc<dyn crate::runtime::RuntimeStatus>>,
 }
 
 impl Default for ServerOptions {
@@ -83,6 +87,7 @@ impl Default for ServerOptions {
             mode: RunMode::Standalone,
             instance_count: 8,
             max_inflight: crate::contract::MAX_PENDING_CLIENT_FRAMES,
+            runtime: None,
         }
     }
 }
@@ -129,6 +134,7 @@ impl IpcServer {
                 core_version: env!("CARGO_PKG_VERSION").to_owned(),
                 instance_id,
                 shutdown: Arc::clone(&shutdown),
+                runtime: options.runtime,
             },
             max_inflight: options.max_inflight,
         });

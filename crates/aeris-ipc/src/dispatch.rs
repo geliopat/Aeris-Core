@@ -14,6 +14,7 @@
 //! generation numbers, and counts.
 
 use crate::contract::{ErrorCode, IpcError, RunMode, methods};
+use crate::runtime::RuntimeStatus;
 use aeris_config::{ConfigDocument, ProfileStore, StoreError, UserRule, UserRules};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -34,6 +35,10 @@ pub struct DispatchContext {
     pub instance_id: String,
     /// Set by `core.shutdown`; the server stops accepting new sessions.
     pub shutdown: Arc<AtomicBool>,
+    /// The runtime status source (stage 12, slice 12-1a): `None` keeps
+    /// the honest skeleton behaviour — every module reports
+    /// `unavailable` in `status.get`.
+    pub runtime: Option<Arc<dyn RuntimeStatus>>,
 }
 
 /// Executes one allowlisted method. `cancel` is checked before any work and by
@@ -177,6 +182,35 @@ fn core_ping() -> Result<Value, IpcError> {
 
 fn status_get(ctx: &DispatchContext) -> Result<Value, IpcError> {
     let generation = current_generation(ctx);
+    // Stage 12 (12-1a): with a runtime source the module states are the
+    // real lifecycle snapshot; without one the honest skeleton answers
+    // `unavailable` (contract §8). The seam carries states only — never
+    // values (contract §5.2 redaction holds structurally).
+    let modules = match ctx.runtime.as_deref() {
+        Some(runtime) => {
+            let snapshot = runtime.modules();
+            json!({
+                "vpn": snapshot.vpn.as_str(),
+                "transport": snapshot.transport.as_str(),
+                "dns": snapshot.dns.as_str(),
+                "dpi": snapshot.dpi.as_str(),
+                "tun": snapshot.tun.as_str(),
+            })
+        }
+        None => {
+            json!({
+                "vpn": "unavailable",
+                "transport": "unavailable",
+                "dns": "unavailable",
+                "dpi": "unavailable",
+                "tun": "unavailable",
+            })
+        }
+    };
+    let service_hosted = ctx
+        .runtime
+        .as_deref()
+        .is_some_and(|runtime| runtime.service_hosted());
     Ok(json!({
         "mode": match ctx.mode {
             RunMode::Service => "service",
@@ -187,21 +221,13 @@ fn status_get(ctx: &DispatchContext) -> Result<Value, IpcError> {
             "core_version": ctx.core_version,
             "instance_id": ctx.instance_id,
         },
-        // Honest module states: the networking modules land in later roadmap
-        // stages and report unavailable rather than pretending.
-        "modules": {
-            "vpn": "unavailable",
-            "transport": "unavailable",
-            "dns": "unavailable",
-            "dpi": "unavailable",
-            "tun": "unavailable",
-        },
+        "modules": modules,
         "config": {
             "generation": generation,
             "profiles": 1,
         },
         "service": {
-            "hosted": false,
+            "hosted": service_hosted,
         },
     }))
 }

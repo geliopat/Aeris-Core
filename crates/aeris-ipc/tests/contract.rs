@@ -13,6 +13,7 @@ use aeris_ipc::codec;
 use aeris_ipc::contract::{
     CONTRACT_VERSION, Capability, ClientMessage, ErrorCode, ServerMessage, methods, streams,
 };
+use aeris_ipc::runtime::{RuntimeModuleState, RuntimeModules};
 use aeris_ipc::server::{IpcServer, ServerOptions};
 use aeris_ipc::winpipe::{ReadOutcome, connect_client, test_api_dacl_sddl};
 use serde_json::{Value, json};
@@ -545,4 +546,84 @@ fn config_events_follow_mutations() {
     assert_eq!(error.code, ErrorCode::NotFound);
 
     client.unsubscribe(&[streams::CONFIG]).expect("unsubscribe");
+}
+
+// ---------------------------------------------------------------------------
+// Stage 12 (slice 12-1a): runtime status seam for status.get
+// ---------------------------------------------------------------------------
+
+/// A test source of lifecycle states (the seam carries states only —
+/// nothing sensitive can leak through it).
+struct FakeRuntime {
+    modules: RuntimeModules,
+    hosted: bool,
+}
+
+impl aeris_ipc::runtime::RuntimeStatus for FakeRuntime {
+    fn modules(&self) -> RuntimeModules {
+        self.modules
+    }
+    fn service_hosted(&self) -> bool {
+        self.hosted
+    }
+}
+
+#[test]
+fn status_get_without_runtime_source_reports_unavailable() {
+    // The skeleton discipline stays: no source → honest `unavailable`.
+    let (_server, pipe) = start_test_server(ServerOptions::default());
+    let mut client = connect(&pipe);
+    let status = client
+        .invoke(methods::STATUS_GET, json!({}))
+        .expect("status");
+    assert_eq!(status["modules"]["vpn"], json!("unavailable"));
+    assert_eq!(status["modules"]["transport"], json!("unavailable"));
+    assert_eq!(status["modules"]["dns"], json!("unavailable"));
+    assert_eq!(status["modules"]["dpi"], json!("unavailable"));
+    assert_eq!(status["modules"]["tun"], json!("unavailable"));
+    assert_eq!(status["service"]["hosted"], json!(false));
+}
+
+#[test]
+fn status_get_reports_real_module_states_through_the_seam() {
+    let runtime = Arc::new(FakeRuntime {
+        modules: RuntimeModules {
+            vpn: RuntimeModuleState::Running,
+            transport: RuntimeModuleState::Unavailable,
+            dns: RuntimeModuleState::Stopped,
+            dpi: RuntimeModuleState::Failed,
+            tun: RuntimeModuleState::Starting,
+        },
+        hosted: true,
+    });
+    let (_server, pipe) = start_test_server(ServerOptions {
+        runtime: Some(runtime),
+        ..Default::default()
+    });
+    let mut client = connect(&pipe);
+    let status = client
+        .invoke(methods::STATUS_GET, json!({}))
+        .expect("status");
+    assert_eq!(status["modules"]["vpn"], json!("running"));
+    assert_eq!(status["modules"]["transport"], json!("unavailable"));
+    assert_eq!(status["modules"]["dns"], json!("stopped"));
+    assert_eq!(status["modules"]["dpi"], json!("failed"));
+    assert_eq!(status["modules"]["tun"], json!("starting"));
+    assert_eq!(status["service"]["hosted"], json!(true));
+}
+
+#[test]
+fn runtime_state_wire_names_are_stable() {
+    // The wire names are the contract surface (§8): a rename is a contract
+    // change, so the mapping is pinned here.
+    assert_eq!(RuntimeModuleState::Unavailable.as_str(), "unavailable");
+    assert_eq!(RuntimeModuleState::Starting.as_str(), "starting");
+    assert_eq!(RuntimeModuleState::Running.as_str(), "running");
+    assert_eq!(RuntimeModuleState::Stopping.as_str(), "stopping");
+    assert_eq!(RuntimeModuleState::Stopped.as_str(), "stopped");
+    assert_eq!(RuntimeModuleState::Failed.as_str(), "failed");
+    assert_eq!(
+        RuntimeModuleState::default(),
+        RuntimeModuleState::Unavailable
+    );
 }

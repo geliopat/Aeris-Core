@@ -10,6 +10,7 @@ pub mod codec;
 pub mod contract;
 pub mod dispatch;
 pub mod lanes;
+pub mod runtime;
 
 #[cfg(windows)]
 pub mod client;
