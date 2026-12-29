@@ -20,6 +20,11 @@
 //! beside the service binary) is an honest skip with the build
 //! instruction; a non-elevated harness is an honest skip.
 //!
+//! Event Log queries run through [`run_ps_script`] (slice 12-6a-3): a
+//! temporary `.ps1` + `-File` — the `-Command` quoting collapses on
+//! XPath expressions with spaces (diagnosed empirically); the repeat
+//! push assertion is RecordId-fresh (a stale event cannot fake it).
+//!
 //! Implementation note (журнал 12-3c-iii): the lifecycle runs through
 //! the typed SCM API (advapi32), NOT shelled-out `sc.exe` — the nested
 //! quoting of `binPath= "<exe>" service` through CreateProcess argument
@@ -269,21 +274,71 @@ fn harness_client() -> IpcClient {
     panic!("endpoint A must accept the harness client within 5 s of RUNNING");
 }
 
+/// Runs a PowerShell query through a TEMPORARY script file (slice
+/// 12-6a-3): the `-Command` quoting collapses on XPath expressions
+/// with spaces (diagnosed empirically 29.12 — the quotes get stripped
+/// and the expression splits into positional arguments; the spaceless
+/// `]and(` variant returns EMPTY with NO stderr), while the `-File`
+/// path carries the script verbatim (proven with the probe scripts of
+/// the same diagnosis — spaced XPath + `EventID` filter work through
+/// the file). The file is removed after the run; the PID-unique name
+/// makes a leftover from a killed run harmless (never a collision).
+/// Returns `(stdout, stderr, success)`.
+fn run_ps_script(script: &str) -> (String, String, bool) {
+    let path = std::env::temp_dir().join(format!("aeris-gate-{}.ps1", std::process::id()));
+    std::fs::write(&path, script).expect("the temporary query script writes");
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&path)
+        .output()
+        .expect("powershell.exe runs");
+    let _ = std::fs::remove_file(&path);
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.success(),
+    )
+}
+
 /// The repeat-push leg (slice 12-6a-2): a LOCAL config mutation via
 /// endpoint A (`rules.user.add` — the skeleton store starts at
 /// generation 1) must re-trigger the sync push. This is the
 /// generation-change trigger that the 12-6b ReCreate cycle will ride
-/// on. The assertion is STRICT: a 1009 event whose message carries
-/// "generation 2" (the startup push recorded generation 1 — the
-/// phrase is unique to the repeat push).
+/// on. The assertion is STRICT (slice 12-6a-3): a 1009 event whose
+/// message carries "generation 2" AND whose `RecordId` is FRESHER
+/// than the baseline taken before the mutation — RecordId grows
+/// monotonically within the log, so a stale "generation 2" from a
+/// PREVIOUS run can no longer satisfy it (the established
+/// latest-events caveat is closed HERE; [`verify_event_log`] keeps
+/// its own documented caveat).
 ///
 /// Bounded wait: the sync poll cadence is 250 ms; the budget covers a
-/// loaded machine. Same established caveat as [`verify_event_log`]:
-/// the query scans the LATEST events without a time window — a stale
-/// "generation 2" from a PREVIOUS gate run could satisfy it; the
-/// mutation step above is the live proof that THIS run advanced the
-/// generation (a time window is a possible future refinement).
+/// loaded machine. The queries run through [`run_ps_script`] (the
+/// `-File` path — proper XPath with the `EventID` filter); the text
+/// lives in `Properties[0].Value`, NOT in `.Message` (the provider
+/// has no message resources — `.Message` is null; diagnosed
+/// empirically 29.12).
 fn verify_repeat_push() {
+    // The RecordId baseline: the current maximum among the AerisSvc
+    // events BEFORE the mutation (a fresh log yields 0 — any RecordId
+    // is fresher; the log never wraps within a gate budget).
+    let baseline = {
+        let (text, stderr, success) = run_ps_script(
+            "Get-WinEvent -LogName Application -FilterXPath \"*[System[Provider[@Name='AerisSvc']]]\" -MaxEvents 100 -ErrorAction SilentlyContinue | ForEach-Object { $_.RecordId }",
+        );
+        assert!(success, "the baseline query failed: {stderr}");
+        text.lines()
+            .filter_map(|line| line.trim().parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+    };
+
     let mut client = harness_client();
     let added = client
         .invoke(
@@ -300,38 +355,23 @@ fn verify_repeat_push() {
         "the skeleton store must advance to generation 2: {added}"
     );
 
-    // Wait for the repeat push: a 1009 carrying "generation 2". The
-    // query reuses the PROVEN `-Command` pattern of [`verify_event_log`]
-    // (provider-only XPath — no spaces, no nested predicate): the
-    // spaced XPath broke through the `-Command` quoting on 29.12, and
-    // the spaceless `]and(` variant returned EMPTY with NO stderr
-    // through the same path (the quoting collapses silently —
-    // diagnosed empirically). The text lives in `Properties[0].Value`,
-    // NOT in `.Message` (the provider has no message resources —
-    // `.Message` is null, the insertion string is the raw property;
-    // diagnosed empirically). The Rust side filters the `Id|Text`
-    // lines: a match requires BOTH the 1009 id and the phrase.
+    // Wait for the repeat push: a FRESH 1009 carrying "generation 2".
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut text = String::new();
+    let mut stderr = String::new();
     while Instant::now() < deadline {
-        let out = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Get-WinEvent -LogName Application -FilterXPath \"*[System[Provider[@Name='AerisSvc']]]\" -MaxEvents 30 -ErrorAction Stop | ForEach-Object { \"{0}|{1}\" -f $_.Id, $_.Properties[0].Value }",
-            ])
-            .output()
-            .expect("powershell.exe runs");
-        assert!(
-            out.status.success(),
-            "Get-WinEvent query failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+        let (out_text, out_stderr, _success) = run_ps_script(
+            "Get-WinEvent -LogName Application -FilterXPath \"*[System[Provider[@Name='AerisSvc'] and EventID=1009]]\" -MaxEvents 20 -ErrorAction SilentlyContinue | ForEach-Object { \"{0}|{1}\" -f $_.RecordId, $_.Properties[0].Value }",
         );
-        text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text = out_text;
+        stderr = out_stderr;
         let hit = text.lines().any(|line| {
-            line.split_once('|').is_some_and(|(id, message)| {
-                id.trim() == "1009" && message.contains("generation 2")
+            line.split_once('|').is_some_and(|(record_id, message)| {
+                record_id
+                    .trim()
+                    .parse::<u64>()
+                    .is_ok_and(|rid| rid > baseline)
+                    && message.contains("generation 2")
             })
         });
         if hit {
@@ -339,7 +379,10 @@ fn verify_repeat_push() {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    panic!("no 1009 with \"generation 2\" within 15 s of the mutation: stdout={text}");
+    panic!(
+        "no fresh 1009 with \"generation 2\" (RecordId > {baseline}) within 15 s \
+         of the mutation: stdout={text} stderr={stderr}"
+    );
 }
 
 /// Event Log read-back (the slice's observability claim, live): the
@@ -347,32 +390,23 @@ fn verify_repeat_push() {
 /// launched), 1009 (the config snapshot delivered to the core worker —
 /// the 12-6a/12-6a-1 push path over the REAL endpoint B) and 1001
 /// (stopped) under the `AerisSvc` source. The query runs through
-/// `Get-WinEvent -FilterXPath` (PowerShell): wevtutil's XPath queries
-/// are rejected with ERROR_INVALID_PARAMETER on the reference machine
-/// while Get-WinEvent accepts the SAME expression (verified empirically
+/// `Get-WinEvent -FilterXPath` via [`run_ps_script`] (the `-File`
+/// path — slice 12-6a-3): wevtutil's XPath queries are rejected with
+/// ERROR_INVALID_PARAMETER on the reference machine while
+/// Get-WinEvent accepts the SAME expression (verified empirically
 /// 29.12); read-only query, no log mutations.
 ///
-/// Caveat (the established pattern): the query scans the LATEST events
-/// of the source without a time window — an event id from a PREVIOUS
-/// gate run satisfies the assertion. For 1009 the FIRST gated run is
-/// the genuine proof (the id did not exist before 12-6a-1); a time
-/// window is a possible future refinement.
+/// Caveat (the established pattern, kept here deliberately): the
+/// query scans the LATEST events of the source without a freshness
+/// window — an event id from a PREVIOUS gate run satisfies the
+/// assertion. For 1009 the FIRST gated run is the genuine proof (the
+/// id did not exist before 12-6a-1); the RecordId baseline technique
+/// of [`verify_repeat_push`] is the possible future refinement.
 fn verify_event_log() {
-    let out = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Get-WinEvent -LogName Application -FilterXPath \"*[System[Provider[@Name='AerisSvc']]]\" -MaxEvents 50 -ErrorAction Stop | ForEach-Object { $_.Id }",
-        ])
-        .output()
-        .expect("powershell.exe runs");
-    assert!(
-        out.status.success(),
-        "Get-WinEvent query failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let (text, stderr, success) = run_ps_script(
+        "Get-WinEvent -LogName Application -FilterXPath \"*[System[Provider[@Name='AerisSvc']]]\" -MaxEvents 50 -ErrorAction Stop | ForEach-Object { $_.Id }",
     );
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(success, "Get-WinEvent query failed: {stderr}");
     let ids: Vec<u32> = text
         .lines()
         .filter_map(|line| line.trim().parse().ok())

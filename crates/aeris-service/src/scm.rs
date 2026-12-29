@@ -28,7 +28,7 @@ use crate::dacl_watch::DaclWatcher;
 use crate::eventlog::{ServiceEvent, report};
 use crate::policy::{RestartPolicy, SupervisorAction};
 use crate::supervisor::{RealLauncher, SupervisorHooks, SupervisorOutcome, run};
-use aeris_config::{ConfigDocument, ProfileStore, UserRules};
+use aeris_config::{ConfigDocument, ConfigSnapshot, ProfileStore, StoreError, UserRules};
 use aeris_ipc::contract::RunMode;
 use aeris_ipc::contract::{CORE_CONFIG_SYNC_METHOD, streams};
 use aeris_ipc::core_channel::{CoreChannelOptions, CoreChannelServer, CoreRegistration};
@@ -518,17 +518,21 @@ impl ConfigSyncWatch {
 /// seam keeps the thread body testable — the D-54 injection
 /// discipline; production passes the Event Log reporter and the
 /// pinned deadline, the unit test injects a capture reporter over a
-/// REAL loopback channel with a silent fake worker).
+/// REAL loopback channel with a silent fake worker). Slice 12-6a-3
+/// widens the seam: the snapshot read is a closure — the store is a
+/// CONCRETE type whose `current()` only fails on a poisoned lock (no
+/// public injection point), so the fault branch of the read is tested
+/// with an always-`Err` closure (D-54, no production hooks).
 fn sync_once(
     watch: &mut ConfigSyncWatch,
     store_error_reported: &mut bool,
     channel: &CoreChannelServer,
-    store: &ProfileStore,
+    read: &dyn Fn() -> Result<Arc<ConfigSnapshot>, StoreError>,
     report: &dyn Fn(&ServiceEvent),
     timeout: Duration,
 ) {
     let key = channel.registration().as_ref().map(registration_key);
-    let snapshot = match store.current() {
+    let snapshot = match read() {
         Ok(snapshot) => {
             *store_error_reported = false;
             snapshot
@@ -595,7 +599,7 @@ fn spawn_config_sync(channel: Arc<CoreChannelServer>, store: Arc<ProfileStore>) 
                 &mut watch,
                 &mut store_error_reported,
                 &channel,
-                &store,
+                &|| store.current(),
                 &|event| report(event),
                 CONFIG_SYNC_TIMEOUT,
             );
@@ -870,7 +874,7 @@ mod tests {
             &mut watch,
             &mut store_error_reported,
             &server,
-            &store,
+            &|| store.current(),
             &capture,
             Duration::from_millis(100),
         );
@@ -921,7 +925,7 @@ mod tests {
             &mut watch,
             &mut store_error_reported,
             &server,
-            &store,
+            &|| store.current(),
             &capture,
             Duration::from_millis(300),
         );
@@ -935,5 +939,90 @@ mod tests {
 
         server.shutdown();
         let _ = worker.join();
+    }
+
+    /// The STORE-fault branch of [`sync_once`] (slice 12-6a-3): the
+    /// always-`Err` read closure exercises the fault path without any
+    /// production hook (the D-54 seam widening). The dedupe anchor is
+    /// asserted too: the fault reports ONCE per episode (the poll
+    /// cadence would otherwise spam the Event Log), a successful read
+    /// resets the anchor, and the NEXT fault reports again. The quiet
+    /// machine (no registered worker) keeps the capture to the fault
+    /// branch only — no push decisions interfere.
+    #[test]
+    fn sync_once_reports_and_dedupes_a_store_failure() {
+        use aeris_ipc::winpipe::test_api_dacl_sddl;
+        use std::sync::Mutex;
+
+        static STORE_PIPE_COUNTER: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let n = STORE_PIPE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let options = CoreChannelOptions::new()
+            .with_pipe_name(format!(r"\\.\pipe\aeris.svc.store.test.{n}"))
+            .with_sddl(test_api_dacl_sddl());
+        // No worker ever connects: the machine stays quiet — every
+        // captured event comes from the store-fault branch.
+        let server = CoreChannelServer::start(options).expect("channel starts");
+        let store = skeleton_store().expect("store builds");
+
+        let mut watch = ConfigSyncWatch::default();
+        let mut store_error_reported = false;
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let capture = |event: &ServiceEvent| {
+            if let ServiceEvent::ConfigSyncFailed { reason } = event {
+                seen.lock().expect("seen").push(reason.clone());
+            }
+        };
+        let fault = || Err::<Arc<ConfigSnapshot>, StoreError>(StoreError::Unavailable);
+        let healthy = || store.current();
+
+        // The FIRST fault reports (structural reason — never values).
+        sync_once(
+            &mut watch,
+            &mut store_error_reported,
+            &server,
+            &fault,
+            &capture,
+            Duration::from_millis(100),
+        );
+        // The dedupe: the SAME episode stays quiet (one report).
+        sync_once(
+            &mut watch,
+            &mut store_error_reported,
+            &server,
+            &fault,
+            &capture,
+            Duration::from_millis(100),
+        );
+        // A successful read resets the anchor (and stays quiet — no
+        // worker registered, so no push decision fires).
+        sync_once(
+            &mut watch,
+            &mut store_error_reported,
+            &server,
+            &healthy,
+            &capture,
+            Duration::from_millis(100),
+        );
+        // The NEXT fault reports again (the anchor was reset).
+        sync_once(
+            &mut watch,
+            &mut store_error_reported,
+            &server,
+            &fault,
+            &capture,
+            Duration::from_millis(100),
+        );
+
+        let seen = seen.lock().expect("seen");
+        assert_eq!(seen.len(), 2, "one report per episode: {seen:?}");
+        for reason in seen.iter() {
+            assert!(
+                reason.contains("unreadable") && reason.contains("profile store unavailable"),
+                "the store fault reason must be structural: {reason}"
+            );
+        }
+
+        server.shutdown();
     }
 }
