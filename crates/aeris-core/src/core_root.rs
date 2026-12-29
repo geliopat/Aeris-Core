@@ -54,9 +54,14 @@
 //! # Boundaries (documented, not silently missing)
 //!
 //! - The full production VPN path (config → RoutePlan → device →
-//!   WFP plan → runtime wiring) is slice 11-1c; the 11-1b wrapper
-//!   takes the assembled plan data + the loop driver (contract
-//!   decision 1 — testable without the OS).
+//!   WFP plan → runtime wiring) rides slice 11-1c: the assembly lives
+//!   in [`vpn_session_builder`](crate::vpn_session_builder) (the pure
+//!   config→surfaces mapping behind the injected host probes); the
+//!   wrapper below takes the assembled plan data + the loop driver
+//!   (contract decision 1 — testable without the OS) and confirms the
+//!   startup phases SYNCHRONOUSLY (11-1c — the ZapretRuntime
+//!   startup-channel pattern: a phase (a)/(б) failure surfaces from
+//!   `start`, not from the stop report).
 //! - The DNS resolver wiring is slice 11-2 (the skeleton tracks the
 //!   lifecycle states only — no OS effects).
 //! - The CLI/service/IPC dispatch is stage 12 (the root is the
@@ -202,9 +207,14 @@ pub struct ShutdownReport {
 // ---------------------------------------------------------------------------
 
 /// The phase (в) loop driver: the production composition wires the
-/// `tun_runtime` discipline over it (slice 11-1c assembles the
-/// device/terminator/pipeline from the config); the provider receives
-/// the stop handle so `vpn_stop` can request the loop exit (the
+/// `tun_runtime` discipline over it (the 11-1c assembly
+/// [`vpn_session_builder`](crate::vpn_session_builder) feeds the plan
+/// data; the device-carrying loop shares the device thread — the
+/// wintun handles are `!Send`, D-g21, so the device birth and the
+/// loop ride one thread: the module thread carries Send-compatible
+/// drivers, the foreground composition borrows the device — the
+/// `tun_session_live_gates` precedent); the provider receives the
+/// stop handle so `vpn_stop` can request the loop exit (the
 /// DrainGuard teardown discipline stays inside `compose_session` —
 /// the root never duplicates it).
 pub type RunLoopProvider = Box<dyn FnOnce(StopHandle) + Send>;
@@ -236,10 +246,12 @@ impl fmt::Debug for VpnStartInputs {
     }
 }
 
-/// The VPN start report (the simplified 11-1b shape: the start
-/// confirmation + the input-shape echo; the startup-phase diagnostics
-/// ride the session report surfaced by `vpn_stop` — the full startup
-/// surface is slice 11-1c).
+/// The VPN start report (the start confirmation + the input-shape
+/// echo). 11-1c: the startup confirmation is SYNCHRONOUS — the
+/// production module reports the phase (a)/(б) outcome through the
+/// startup channel BEFORE `start` returns (a startup-phase failure
+/// refuses HERE with the phase diagnostic; the session report of the
+/// run itself rides `vpn_stop` as before).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VpnStartReport {
     /// Whether the inputs carried the Kill Switch plan (the firewall
@@ -654,6 +666,77 @@ struct RunningSession {
     handle: std::thread::JoinHandle<SessionReport>,
 }
 
+/// The startup-phase outcome the session thread reports through the
+/// startup channel (11-1c — the ZapretRuntime startup-channel
+/// pattern): the confirmation rides the loop entry (phases (a)+(б)
+/// already applied — the composition contract); a startup-phase
+/// failure rides the rendered diagnostic instead.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VpnStartupOutcome {
+    /// Phases (a)+(б) applied; the thread enters the loop (в).
+    PhasesApplied,
+    /// A startup phase failed (the rendered diagnostic — the
+    /// SessionReport error-text precedent: safe text, never input
+    /// values).
+    PhaseFailed(String),
+}
+
+/// The startup-reporting composition wrapper (11-1c):
+/// [`compose_session`](crate::tun_session::compose_session) over the
+/// injected drivers with the synchronous startup confirmation — the
+/// loop wrapper sends [`VpnStartupOutcome::PhasesApplied`] when phase
+/// (в) is entered (phases (a)+(б) applied — the composition runs them
+/// before the loop); when the composition returns BEFORE the loop (a
+/// phase (a)/(б) failure — nothing applied, or the DrainGuard already
+/// rolled the interface back), the failure diagnostic rides the
+/// channel instead. The drivers are injected (D-54 — the unit tests
+/// gate the reporting discipline with the recording fakes; the
+/// production path rides the real drivers born on the session thread,
+/// D-g21). The composition discipline itself stays untouched (the
+/// d4c.3 decision: `compose_session` НЕ менять — the wrapper rides
+/// it, never modifies it).
+#[cfg(windows)]
+fn compose_with_startup_report<O, W, S>(
+    iface_ops: &mut O,
+    iface_plan: &InterfaceConfigPlan,
+    wfp_ops: Option<&mut W>,
+    wfp_plan: Option<&WfpPlan>,
+    scheduler: &mut S,
+    run_loop: impl FnOnce(),
+    startup_tx: &std::sync::mpsc::Sender<VpnStartupOutcome>,
+) -> SessionReport
+where
+    O: aeris_tun::InterfaceOps,
+    W: aeris_tun::WfpSessionOps + ?Sized,
+    S: FnMut(std::time::Duration),
+{
+    use crate::tun_session::{PhaseOutcome, compose_session};
+    let tx_for_loop = startup_tx.clone();
+    let run_loop = move || {
+        // The startup confirmation rides the loop entry: by the time
+        // the composition calls the loop, phases (a)+(б) applied.
+        let _ = tx_for_loop.send(VpnStartupOutcome::PhasesApplied);
+        run_loop();
+    };
+    let report = compose_session(
+        iface_ops, iface_plan, wfp_ops, wfp_plan, scheduler, run_loop,
+    );
+    // The startup failure report: the composition returned before the
+    // loop ran (the loop-entry confirmation covers the success path).
+    // iface first, then firewall (the pairing-mismatch class — the
+    // composition's own fail-closed validation).
+    if report.iface_apply == PhaseOutcome::Failed || report.firewall_apply == PhaseOutcome::Failed {
+        let diagnostic = report
+            .iface_apply_error
+            .as_deref()
+            .or(report.firewall_apply_error.as_deref())
+            .unwrap_or("the startup phase failed");
+        let _ = startup_tx.send(VpnStartupOutcome::PhaseFailed(diagnostic.to_owned()));
+    }
+    report
+}
+
 /// The production VPN module (Windows gate): the elevated session
 /// composition ([`compose_session`](crate::tun_session::compose_session))
 /// over the real drivers (`IphlpapiInterfaceOps` +
@@ -662,15 +745,22 @@ struct RunningSession {
 /// The drivers are BORN on that thread: the WFP engine handle is
 /// `!Send` (the D-g21 owning-thread discipline — nothing `!Send`
 /// crosses the spawn boundary; the zapret_runtime precedent). The
-/// loop driver rides the inputs (contract decision 1 — the full
-/// production wiring is slice 11-1c).
+/// loop driver rides the inputs (contract decision 1 — the 11-1c
+/// assembly [`vpn_session_builder`](crate::vpn_session_builder) feeds
+/// the plan data; the device-carrying loop shares the device thread
+/// — the wintun handles are `!Send`).
 ///
-/// # Simplified shape (11-1b, documented)
+/// # Startup reporting (11-1c — the ZapretRuntime pattern)
 ///
-/// - The start confirms the thread spawn only; the startup-phase
-///   failures (interface apply / WFP apply) ride the session report
-///   surfaced by `stop` (the join). The synchronous startup reporting
-///   is the 11-1c surface.
+/// - The startup phase is SYNCHRONOUS: the spawned thread reports the
+///   phase (a)/(б) outcome through the startup channel — the loop
+///   entry confirms [`VpnStartupOutcome::PhasesApplied`] (start lands
+///   `Running`), a phase failure rides the rendered diagnostic
+///   (start refuses, the module lands `Failed`; the composition's
+///   drain discipline already ran — a phase (a) failure applied
+///   nothing, a phase (б) failure rolled the interface back through
+///   the DrainGuard). The session report of the RUN itself rides
+///   `stop` (the join) as before.
 /// - The thread spawn failure refuses with a typed error (the root
 ///   discipline: errors, never panics — the zapret_runtime
 ///   `ZapretRuntimeError::Thread` precedent over the tun_runtime
@@ -729,6 +819,12 @@ impl VpnModule for WindowsVpnModule {
         let display_name = self.wfp_display_name.clone();
         let stop = StopHandle::new();
         let stop_for_thread = stop.clone();
+        // The startup channel (11-1c — the ZapretRuntime pattern):
+        // the thread reports the phase (a)/(б) outcome through it
+        // BEFORE the loop runs; start() confirms the phases applied
+        // synchronously (Running) or refuses with the phase
+        // diagnostic (Failed).
+        let (startup_tx, startup_rx) = std::sync::mpsc::channel();
         let handle = std::thread::Builder::new()
             .name("aeris-vpn-session".to_owned())
             .spawn(move || {
@@ -742,32 +838,66 @@ impl VpnModule for WindowsVpnModule {
                 let run_loop = move || (inputs.run_loop)(stop_for_thread);
                 // The firewall inputs pair up or neither rides (the
                 // compose_session validation — the pairing stays
-                // honest at the call site).
+                // honest at the call site); the startup reporting
+                // rides the wrapper (11-1c).
                 match &inputs.wfp_plan {
-                    Some(plan) => crate::tun_session::compose_session(
+                    Some(plan) => compose_with_startup_report(
                         &mut iface_ops,
                         &inputs.iface_plan,
                         Some(&mut wfp_session),
                         Some(plan),
                         &mut scheduler,
                         run_loop,
+                        &startup_tx,
                     ),
-                    None => crate::tun_session::compose_session(
+                    None => compose_with_startup_report(
                         &mut iface_ops,
                         &inputs.iface_plan,
                         None::<&mut aeris_tun::WfpRuntimeSession>,
                         None,
                         &mut scheduler,
                         run_loop,
+                        &startup_tx,
                     ),
                 }
             })
             .map_err(|err| format!("the vpn session thread spawn failed: {err}"));
         match handle {
             Ok(handle) => {
-                self.running = Some(RunningSession { stop, handle });
-                self.state = ModuleState::Running;
-                Ok(VpnStartReport { firewall_planned })
+                // The synchronous startup confirmation (11-1c): the
+                // thread reports through the startup channel — a
+                // phase (a)/(б) failure surfaces HERE (the module
+                // lands Failed; the composition drain discipline
+                // already ran inside the thread), the success lands
+                // Running (the thread keeps driving the loop; the
+                // stop/join discipline is unchanged).
+                match startup_rx.recv() {
+                    Ok(VpnStartupOutcome::PhasesApplied) => {
+                        self.running = Some(RunningSession { stop, handle });
+                        self.state = ModuleState::Running;
+                        Ok(VpnStartReport { firewall_planned })
+                    }
+                    Ok(VpnStartupOutcome::PhaseFailed(reason)) => {
+                        // The startup failed: nothing carries the
+                        // session (the thread ended with the report —
+                        // the diagnostic rides the error); the stop
+                        // stays the idempotent no-op class.
+                        self.state = ModuleState::Failed;
+                        Err(reason)
+                    }
+                    Err(_) => {
+                        // The thread death class (the ZapretRuntime
+                        // precedent): the startup phase ended without
+                        // reporting (a panic during (a)/(б) — the
+                        // seams promise no panics; the DrainGuard
+                        // rode any unwind — no killswitch leak).
+                        self.state = ModuleState::Failed;
+                        Err(
+                            "the startup phase ended without reporting (thread death class)"
+                                .to_owned(),
+                        )
+                    }
+                }
             }
             Err(reason) => {
                 self.state = ModuleState::Failed;
@@ -1820,5 +1950,288 @@ mod tests {
         // The restart after the clean stop.
         module.start(minimal()).expect("the restart succeeds");
         assert!(module.stop().expect("the restart stops").succeeded());
+    }
+
+    // ===== The startup reporting discipline (11-1c — the recording
+    // fakes gate the channel outcomes without the OS; the production
+    // path rides the real drivers on the session thread) =====
+
+    /// The recording interface fake (the tun_session fixture shape —
+    /// every call rides the shared log; the failure flag injects the
+    /// phase (a) exhaustion shape).
+    #[cfg(windows)]
+    struct StartupIface {
+        log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        fail: bool,
+    }
+
+    #[cfg(windows)]
+    impl aeris_tun::InterfaceOps for StartupIface {
+        fn set_address(
+            &mut self,
+            _if_index: u32,
+            _addr: std::net::IpAddr,
+            _prefix_len: u8,
+        ) -> Result<(), String> {
+            self.step("set_address")
+        }
+        fn delete_address(
+            &mut self,
+            _if_index: u32,
+            _addr: std::net::IpAddr,
+            _prefix_len: u8,
+        ) -> Result<(), String> {
+            self.step("delete_address")
+        }
+        fn add_route(
+            &mut self,
+            _if_index: u32,
+            _dest: std::net::IpAddr,
+            _prefix_len: u8,
+            _next_hop: std::net::IpAddr,
+            _metric: u32,
+        ) -> Result<(), String> {
+            self.step("add_route")
+        }
+        fn delete_route(
+            &mut self,
+            _if_index: u32,
+            _dest: std::net::IpAddr,
+            _prefix_len: u8,
+            _next_hop: std::net::IpAddr,
+        ) -> Result<(), String> {
+            self.step("delete_route")
+        }
+        fn set_dns(&mut self, _if_index: u32, _servers: &[std::net::IpAddr]) -> Result<(), String> {
+            self.step("set_dns")
+        }
+        fn set_nlmtu(&mut self, _if_index: u32, _nlmtu: u32) -> Result<(), String> {
+            self.step("set_nlmtu")
+        }
+    }
+
+    #[cfg(windows)]
+    impl StartupIface {
+        fn step(&self, name: &str) -> Result<(), String> {
+            self.log.borrow_mut().push(name.to_owned());
+            if self.fail {
+                Err(format!("the {name} operation failed (injected)"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// The recording firewall fake (apply/teardown ride the shared
+    /// log; the failure flags inject the (б)/(г) error shapes).
+    #[cfg(windows)]
+    struct StartupWfp {
+        log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        fail_apply: bool,
+    }
+
+    #[cfg(windows)]
+    impl aeris_tun::WfpSessionOps for StartupWfp {
+        fn apply_wfp(&mut self, _plan: &WfpPlan) -> Result<(), String> {
+            self.log.borrow_mut().push("wfp_apply".to_owned());
+            if self.fail_apply {
+                Err("the wfp apply failed (injected)".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+        fn teardown_wfp(&mut self) -> Result<(), String> {
+            self.log.borrow_mut().push("wfp_teardown".to_owned());
+            Ok(())
+        }
+    }
+
+    /// The one-address/one-route interface plan (the tun_session
+    /// fixture shape — the apply order exercises both phases).
+    #[cfg(windows)]
+    fn startup_iface_plan() -> InterfaceConfigPlan {
+        InterfaceConfigPlan {
+            if_index: 7,
+            addresses: vec![InterfaceAddress {
+                addr: IpAddr::V4(Ipv4Addr::new(10, 8, 0, 1)),
+                prefix_len: 24,
+            }],
+            routes: vec![InterfaceRoute {
+                dest: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+                prefix_len: 0,
+                next_hop: IpAddr::V4(Ipv4Addr::new(10, 8, 0, 2)),
+                metric: 25,
+            }],
+            dns: vec![],
+            nlmtu: None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn no_op_startup_scheduler(_: std::time::Duration) {}
+
+    /// The success path: the loop-entry confirmation rides the
+    /// channel — the loop body observes it ALREADY buffered (the
+    /// confirmation was sent BEFORE the loop entry: the order the
+    /// synchronous start relies on).
+    #[cfg(windows)]
+    #[test]
+    fn the_startup_confirmation_rides_the_loop_entry() {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut iface = StartupIface {
+            log: std::rc::Rc::clone(&log),
+            fail: false,
+        };
+        let plan = startup_iface_plan();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let loop_log = std::rc::Rc::clone(&log);
+        let report = compose_with_startup_report(
+            &mut iface,
+            &plan,
+            None::<&mut StartupWfp>,
+            None,
+            &mut no_op_startup_scheduler,
+            // The loop body consumes the confirmation from the channel
+            // — it must already be buffered when the loop runs.
+            move || {
+                let observed = rx.try_recv();
+                loop_log.borrow_mut().push(format!("loop_saw_{observed:?}"));
+            },
+            &tx,
+        );
+        assert!(report.succeeded(), "the minimal cycle succeeds: {report:?}");
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "set_address",
+                "add_route",
+                "loop_saw_Ok(PhasesApplied)",
+                // The success path still rides the phase (г) flush:
+                // the interface reversal (routes/addresses reverse).
+                "delete_route",
+                "delete_address",
+            ],
+            "the phases applied, then the confirmation preceded the loop body"
+        );
+    }
+
+    /// The phase (a) failure surfaces through the startup channel —
+    /// the loop never runs, nothing was applied (no teardown).
+    #[cfg(windows)]
+    #[test]
+    fn the_phase_a_failure_surfaces_through_the_startup_channel() {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut iface = StartupIface {
+            log: std::rc::Rc::clone(&log),
+            fail: true,
+        };
+        let plan = startup_iface_plan();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let report = compose_with_startup_report(
+            &mut iface,
+            &plan,
+            None::<&mut StartupWfp>,
+            None,
+            &mut no_op_startup_scheduler,
+            || panic!("the loop must never run after a phase (a) failure"),
+            &tx,
+        );
+        assert_eq!(report.iface_apply, crate::tun_session::PhaseOutcome::Failed);
+        match rx.recv().expect("the failure rides the channel") {
+            VpnStartupOutcome::PhaseFailed(reason) => {
+                assert!(
+                    reason.contains("set_address"),
+                    "the phase diagnostic rides: {reason}"
+                );
+            }
+            other => panic!("the phase failure expected, got {other:?}"),
+        }
+    }
+
+    /// The phase (б) failure surfaces through the startup channel —
+    /// the interface phase rolled back through the DrainGuard (the
+    /// composition discipline untouched), the loop never runs.
+    #[cfg(windows)]
+    #[test]
+    fn the_phase_b_failure_surfaces_and_the_rollback_rides() {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut iface = StartupIface {
+            log: std::rc::Rc::clone(&log),
+            fail: false,
+        };
+        let mut wfp = StartupWfp {
+            log: std::rc::Rc::clone(&log),
+            fail_apply: true,
+        };
+        let plan = startup_iface_plan();
+        let fw_plan = wfp_plan();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let report = compose_with_startup_report(
+            &mut iface,
+            &plan,
+            Some(&mut wfp),
+            Some(&fw_plan),
+            &mut no_op_startup_scheduler,
+            || panic!("the loop must never run after a phase (б) failure"),
+            &tx,
+        );
+        assert_eq!(
+            report.firewall_apply,
+            crate::tun_session::PhaseOutcome::Failed
+        );
+        match rx.recv().expect("the failure rides the channel") {
+            VpnStartupOutcome::PhaseFailed(reason) => {
+                assert!(
+                    reason.contains("wfp"),
+                    "the phase diagnostic rides: {reason}"
+                );
+            }
+            other => panic!("the phase failure expected, got {other:?}"),
+        }
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "set_address",
+                "add_route",
+                "wfp_apply",
+                "delete_route",
+                "delete_address",
+            ],
+            "the rollback reversed the interface phase; no loop"
+        );
+    }
+
+    /// The mismatched firewall pair (ops without plan) fails closed
+    /// BEFORE anything runs — the failure rides the startup channel
+    /// too (the composition's own validation class).
+    #[cfg(windows)]
+    #[test]
+    fn the_mismatched_firewall_inputs_surface_through_the_startup_channel() {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut iface = StartupIface {
+            log: std::rc::Rc::clone(&log),
+            fail: false,
+        };
+        let mut wfp = StartupWfp {
+            log: std::rc::Rc::clone(&log),
+            fail_apply: false,
+        };
+        let plan = startup_iface_plan();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let report = compose_with_startup_report(
+            &mut iface,
+            &plan,
+            Some(&mut wfp),
+            None,
+            &mut no_op_startup_scheduler,
+            || panic!("the loop must never run on a mismatched input"),
+            &tx,
+        );
+        assert!(!report.succeeded());
+        assert!(log.borrow().is_empty(), "nothing ran at all");
+        match rx.recv().expect("the failure rides the channel") {
+            VpnStartupOutcome::PhaseFailed(_) => {}
+            other => panic!("the phase failure expected, got {other:?}"),
+        }
     }
 }

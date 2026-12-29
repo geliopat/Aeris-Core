@@ -303,6 +303,38 @@ impl AssembledRouting {
     pub fn deferred_group_fields(&self) -> &[DeferredGroupField] {
         &self.deferred_group_fields
     }
+
+    /// Consume the assembled surfaces into their owned parts (11-1c
+    /// composition surface): the runtime composition builds the
+    /// pipeline over the owned chain + group set ([`Pipeline::new`]
+    /// owns both — `tun_pipeline`); the warnings/deferred reports ride
+    /// the session assembly report. Additive — the borrowing accessors
+    /// above stay the default surface.
+    #[must_use]
+    pub fn into_parts(self) -> AssembledRoutingParts {
+        AssembledRoutingParts {
+            chain: self.chain,
+            groups: self.groups,
+            warnings: self.warnings,
+            deferred_group_fields: self.deferred_group_fields,
+        }
+    }
+}
+
+/// The consumed assembled surfaces (11-1c): the owned chain + group
+/// set for the pipeline construction plus the reports the session
+/// assembly carries ([`AssembledRouting::into_parts`]).
+#[derive(Debug)]
+pub struct AssembledRoutingParts {
+    /// The compiled rule chain.
+    pub chain: RuleChain,
+    /// The compiled group set.
+    pub groups: GroupSet,
+    /// The compile warnings in deterministic order (the same list the
+    /// borrowing accessor reports).
+    pub warnings: Vec<AssemblyWarning>,
+    /// The deferred group fields in document order.
+    pub deferred_group_fields: Vec<DeferredGroupField>,
 }
 
 // ---------------------------------------------------------------------------

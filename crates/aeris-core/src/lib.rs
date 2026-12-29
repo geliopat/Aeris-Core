@@ -12,6 +12,11 @@
 //!   the best-effort shutdown discipline; the module seams ride the
 //!   D-54 injections (the production implementations gate on Windows
 //!   inside the module).
+//! - [`vpn_session_builder`]: the production VPN session assembly
+//!   (11-1c, P3-E) — the config → TUN derivation → RoutePlan →
+//!   interface/WFP plan surfaces behind the injected host probes, the
+//!   module-inputs feed (contract decision 1) and the Windows runtime
+//!   probe resolution.
 //! - [`tun_command`]: the `YAML → RawTunConfig → TunConfig → wiring →
 //!   политика` derivation behind the `aeris tun plan` diagnostic.
 //! - [`tun_pipeline`]: the synchronous payload pipeline bridging the
@@ -81,6 +86,12 @@ pub mod tun_runtime;
 pub mod tun_session;
 pub mod tun_wg;
 pub mod tun_wg_command;
+// 11-1c (P3-E): the production VPN session assembly — the config →
+// RoutePlan → interface/WFP plan surfaces behind the injected host
+// probes (the pure assembly stays platform-neutral, D-54; the
+// if_index/AppId/IPv6 probe resolution gates on Windows inside the
+// module — the core_root production-section precedent).
+pub mod vpn_session_builder;
 pub mod zapret_outbound;
 // 10g-3б-3 (D-g16 AMENDED): the alignment diagnostic — the honest
 // overlap report between the kill-switch plane and the DPI capture
