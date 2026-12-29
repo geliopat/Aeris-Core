@@ -259,6 +259,14 @@ pub mod dns_relay;
 // synchronous resolver service (the core_root skeleton seam filled in;
 // the pipeline integration rides 11-2c).
 pub mod dns_runtime;
+// Этап 12 (стадия 4 — прод-бундл резолвера, синхронно с 12-14):
+// композиция «отмапленный сырец + значение env-гейта →
+// ResolverInjections» для фабрики (фабрика инъекции НЕ строит —
+// dns_runtime.rs:11): bootstrap-карта (только plain-виды, честный
+// fail-closed отказ), системный траст TLS, кэш, слой системных
+// hosts под чистым гейтом. Env-чтение — проводка `service_mode`
+// (следующий срез); граница — в модуле.
+pub mod dns_bundle;
 // 12-11 (стадия 4): the live-session orchestration owner — the
 // оркестрационный каркас ЖИВОЙ сессии воркера: композиционный объём
 // (пайплайн над BORROWED DNS-ассембли) + потребительские швы
