@@ -96,6 +96,22 @@ impl Default for ServerOptions {
 struct ServerShared {
     ctx: DispatchContext,
     max_inflight: usize,
+    /// Broadcast registry (contract §8.3, owner decision D-61): every live
+    /// session publishes its event handles here, and config events are
+    /// delivered to ALL subscribers of the `config` stream — not only to
+    /// the mutator's session.
+    subscribers: Mutex<Vec<Arc<SubscriberEntry>>>,
+}
+
+/// One session's broadcast handles (D-61): the event queue, its live
+/// subscription set and its per-session seq counter. A session registers
+/// its entry when it starts and deregisters as soon as it stops reading;
+/// delivery is gated by the subscription set, so pre-handshake sessions
+/// (which cannot subscribe) never receive events.
+struct SubscriberEntry {
+    queue: Arc<EventQueue>,
+    subscriptions: Arc<Mutex<HashSet<String>>>,
+    seq: Arc<AtomicU64>,
 }
 
 /// A running IPC server. Dropping it signals shutdown; accept threads stop
@@ -137,6 +153,7 @@ impl IpcServer {
                 runtime: options.runtime,
             },
             max_inflight: options.max_inflight,
+            subscribers: Mutex::new(Vec::new()),
         });
 
         let mut handles = Vec::with_capacity(options.instance_count);
@@ -245,12 +262,34 @@ impl Session {
     }
 
     fn run(mut self) {
+        // Broadcast registry (contract §8.3, D-61): publish this session's
+        // event handles so config mutations reach EVERY subscribed session;
+        // delivery is gated by the subscription set (a pre-handshake
+        // session cannot subscribe and never receives events).
+        let entry = Arc::new(SubscriberEntry {
+            queue: Arc::clone(&self.queue),
+            subscriptions: Arc::clone(&self.subscriptions),
+            seq: Arc::clone(&self.seq),
+        });
+        self.shared
+            .subscribers
+            .lock()
+            .expect("subscribers")
+            .push(Arc::clone(&entry));
+
         // Tracks whether the writer delivered any frame: a session whose
         // writer delivered nothing (e.g. a pre-handshake protocol error) has
         // no buffered data to preserve and skips the disconnect wait below.
         let wrote_any = Arc::new(AtomicBool::new(false));
         let writer = self.spawn_writer(Arc::clone(&wrote_any));
         self.read_loop();
+        // Stop broadcast delivery before tearing the queue down: a session
+        // that stopped reading must not receive events anymore.
+        self.shared
+            .subscribers
+            .lock()
+            .expect("subscribers")
+            .retain(|registered| !Arc::ptr_eq(registered, &entry));
         self.queue.close();
         // Deterministic drain: with the queue closed the writer delivers every
         // message still queued (e.g. a handshake reject produced at the very
@@ -526,8 +565,6 @@ impl Session {
 
         let queue = Arc::clone(&self.queue);
         let inflight = Arc::clone(&self.inflight);
-        let subscriptions = Arc::clone(&self.subscriptions);
-        let seq = Arc::clone(&self.seq);
         let shared = Arc::clone(&self.shared);
         let method = method.to_owned();
         let params = params.clone();
@@ -545,23 +582,15 @@ impl Session {
             inflight.lock().expect("inflight").remove(&correlation_id);
             let message = match result {
                 Ok(value) => {
-                    // Config-mutating methods bump the generation; notify CONFIG
-                    // subscribers when they are listening. Conditions short-circuit
-                    // left to right, so the subscription lock is taken only when
-                    // needed.
+                    // Config-mutating methods bump the generation; the event
+                    // goes to EVERY session subscribed to the config stream
+                    // (broadcast, contract §8.3 / D-61) — the mutator
+                    // included. Delivered before this session's result, so
+                    // the event-before-result FIFO ordering is preserved.
                     if is_config_mutating(&method)
                         && let Some(generation) = value.get("generation").and_then(Value::as_u64)
-                        && subscriptions
-                            .lock()
-                            .expect("subscriptions")
-                            .contains(streams::CONFIG)
                     {
-                        let event = ServerMessage::Event {
-                            stream: streams::CONFIG.to_owned(),
-                            seq: seq.fetch_add(1, Ordering::Relaxed) + 1,
-                            payload: json!({ "generation": generation, "changed": [method] }),
-                        };
-                        let _ = queue.push(Lane::Control, event);
+                        broadcast_config_event(&shared, generation, &method);
                     }
                     ServerMessage::result_ok(correlation_id, value)
                 }
@@ -611,6 +640,51 @@ impl Session {
             // Control/Result saturation: the client is not consuming; close.
             self.overflowed = true;
             self.queue.close();
+        }
+    }
+}
+
+/// Delivers a config event to EVERY session subscribed to the `config`
+/// stream (broadcast semantics — contract §8.3, owner decision D-61):
+/// the mutator session learns of its own change, and every other
+/// subscriber (e.g. a future GUI session) learns immediately as well.
+///
+/// Each receiving session keeps its OWN seq numbering (the per-session
+/// counter orders the events that session receives — contract §3:
+/// "порядок событий внутри потока гарантируется seq").
+///
+/// Locking: the registry is snapshotted under the registry lock and the
+/// lock is dropped BEFORE any queue push, so a slow consumer can never
+/// block registry mutations (subscribe/unsubscribe/teardown). A
+/// subscriber that unsubscribed or deregistered between the snapshot and
+/// the push is handled gracefully: pushing to a closed queue simply
+/// refuses the event. A saturated control lane on a remote subscriber
+/// gets the same remedy as any control overflow (contract §6 — the
+/// client is not consuming): its queue is closed, the session's writer
+/// drains and the session ends.
+fn broadcast_config_event(shared: &ServerShared, generation: u64, method: &str) {
+    let targets: Vec<Arc<SubscriberEntry>> = {
+        let registry = shared.subscribers.lock().expect("subscribers");
+        registry
+            .iter()
+            .filter(|entry| {
+                entry
+                    .subscriptions
+                    .lock()
+                    .expect("subscriptions")
+                    .contains(streams::CONFIG)
+            })
+            .cloned()
+            .collect()
+    };
+    for entry in targets {
+        let event = ServerMessage::Event {
+            stream: streams::CONFIG.to_owned(),
+            seq: entry.seq.fetch_add(1, Ordering::Relaxed) + 1,
+            payload: json!({ "generation": generation, "changed": [method] }),
+        };
+        if entry.queue.push(Lane::Control, event) != PushOutcome::Accepted {
+            entry.queue.close();
         }
     }
 }

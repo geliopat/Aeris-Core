@@ -548,6 +548,97 @@ fn config_events_follow_mutations() {
     client.unsubscribe(&[streams::CONFIG]).expect("unsubscribe");
 }
 
+/// Broadcast semantics (contract §8.3, owner decision D-61): a config
+/// mutation reaches EVERY session subscribed to the `config` stream —
+/// not only the session that performed the mutation. This is the seam
+/// the future GUI integration rides on: the GUI session (a separate
+/// process/connection) learns about changes made elsewhere immediately.
+#[test]
+fn config_events_broadcast_to_all_subscribers() {
+    let (_server, pipe) = start_test_server(ServerOptions::default());
+    // Mutator session: subscribed, performs the change.
+    let mut mutator = connect(&pipe);
+    mutator.subscribe(&[streams::CONFIG]).expect("subscribe");
+    // Observer session: subscribed, never mutates.
+    let mut observer = connect(&pipe);
+    observer.subscribe(&[streams::CONFIG]).expect("subscribe");
+    // Silent session: NOT subscribed — must never receive the event.
+    let mut silent = connect(&pipe);
+
+    let added = mutator
+        .invoke(
+            methods::RULES_USER_ADD,
+            json!({
+                "rule": "DOMAIN-SUFFIX,example.com,DIRECT",
+                "expected_generation": 1
+            }),
+        )
+        .expect("add");
+    assert_eq!(added["generation"], json!(2));
+
+    // The mutator sees its own event (queued before its result — FIFO).
+    let events = mutator.drain_events();
+    assert_eq!(events.len(), 1, "mutator receives its own config event");
+    match &events[0] {
+        ServerMessage::Event {
+            stream, payload, ..
+        } => {
+            assert_eq!(stream, streams::CONFIG);
+            assert_eq!(payload["generation"], json!(2));
+        }
+        other => panic!("unexpected message {other:?}"),
+    }
+
+    // The observer receives the SAME event (broadcast). Deterministic by
+    // pipe FIFO: the event frame was queued on the observer session
+    // before the mutator's result, and the ping round trip forces the
+    // client to read every frame up to the Pong — events on the way are
+    // buffered by the client.
+    observer.ping().expect("ping");
+    let events = observer.drain_events();
+    assert_eq!(events.len(), 1, "observer receives the broadcast event");
+    match &events[0] {
+        ServerMessage::Event {
+            stream, payload, ..
+        } => {
+            assert_eq!(stream, streams::CONFIG);
+            assert_eq!(payload["generation"], json!(2));
+            assert_eq!(payload["changed"], json!([methods::RULES_USER_ADD]));
+        }
+        other => panic!("unexpected message {other:?}"),
+    }
+
+    // A non-subscribed session never receives events.
+    silent.ping().expect("ping");
+    assert!(
+        silent.drain_events().is_empty(),
+        "no event without a subscription"
+    );
+
+    // Unsubscribe stops delivery for that session only (the mutator
+    // keeps receiving its own events).
+    observer
+        .unsubscribe(&[streams::CONFIG])
+        .expect("unsubscribe");
+    let added = mutator
+        .invoke(
+            methods::RULES_USER_ADD,
+            json!({
+                "rule": "DOMAIN-SUFFIX,example.net,DIRECT",
+                "expected_generation": 2
+            }),
+        )
+        .expect("add 2");
+    assert_eq!(added["generation"], json!(3));
+    observer.ping().expect("ping");
+    assert!(
+        observer.drain_events().is_empty(),
+        "unsubscribed session stays silent"
+    );
+    let events = mutator.drain_events();
+    assert_eq!(events.len(), 1, "mutator still receives its own events");
+}
+
 // ---------------------------------------------------------------------------
 // Stage 12 (slice 12-1a): runtime status seam for status.get
 // ---------------------------------------------------------------------------
