@@ -277,6 +277,13 @@ pub mod worker_session;
 // `service_mode` — после прод-композиции диалера (12-12-iii) и
 // прод-бундла резолвера (границы в модуле).
 pub mod worker_runtime;
+// 12-12-iii (стадия 4 — P3-E приземление; решение владельца
+// 30.12): композиция «документ → шаблоны нод» для VlessTunDialer —
+// bulk-маппинг proxies() → HashMap<String, NodeSpec> + честная
+// атрибуция отложенных записей; дубликаты имён — ОТКАЗ (паритет
+// mihomo config.go:910-912). TLS/транспорт/рантайм — вызывающая
+// сторона (прод-рецепт diagnostics.rs:259-282).
+pub mod node_composition;
 // 11-5: the sleep/network-switch recovery — the event seam
 // (NetworkEventSource, D-54) + the pure recovery plan (ARCHITECTURE §8:
 // configured resolver/policy/pools с ограниченными повторами, без
