@@ -18,7 +18,11 @@
 //! 2. **TCP-поток** ([`DnsRelay::serve_tcp`]): длина-префикс
 //!    (2 байта BE — RFC 1035 §4.2.2) + цикл сообщений до EOF; одно
 //!    сообщение-провал НЕ рвёт соединение (счётчики — честная
-//!    атрибуция);
+//!    атрибуция). Грамматику фрайминга держит [`TcpFraming`] (срез
+//!    12-14-iii): ЕДИНСТВЕННЫЙ грамматический источник для сокет-
+//!    петли и pump-грида TUN-сессии (AGENTS §3 — без дублирования);
+//!    длина-префикс сверх [`SAFE_DNS_PACKET_SIZE`] — паритет `break`
+//!    (mihomo `RelayDnsConn:45-47` — [`DnsRelayError::OversizedFrame`]);
 //! 3. **Счётчики** ([`DnsRelayCounters`]): relayed / failed /
 //!    unsupported / unparseable / oversized (дисциплина «честная
 //!    атрибуция без скрытых дропов» — AGENTS §2; прецедент
@@ -41,11 +45,17 @@
 //!   (имя, qtype) → [`DnsResponse`]; продакшн-реализация
 //!   ([`OrchestratedResolver`](aeris_dns::OrchestratedResolver) +
 //!   план) — территория dns_runtime-фабрики с живым слушателем.
-//! - **Fake-IP reverse (PTR) — стадия 4**: таблица живёт в
-//!   пайплайне/host-feed (11-2c); автономная машина без пайплайна
-//!   PTR-запросы НЕ обслуживает — честный отказ
-//!   `ServerFailure` (задокументированная граница, НЕ скрытый
-//!   fallback).
+//! - **Fake-IP reverse (PTR) — граница подтверждена паритетом
+//!   (12-14-iii)**: эталон PTR-запросы из fake-IP таблицы НЕ
+//!   обслуживает — его reverse (`FindHostByIP`,
+//!   `dns/enhancer.go:92-112`) потребляется ТОЛЬКО
+//!   `preHandleMetadata` (`tunnel/tunnel.go:296-315`) = метаданные
+//!   соединения; этот аналог у Aeris уже живёт как хост-фид (11-2c,
+//!   `ResolverHostLookup`); DNS-сторона эталона (`service.go:16-22`)
+//!   PTR не специализирует. Машина ЧЕСТНО отказывает: qtype 12
+//!   разбирается (raw u16 — дизайн `wire.rs:533-535`: «a typed
+//!   Qtype would silently drop the unmodeled types»), отказ
+//!   `unsupported` + `ServerFailure`-эхо (распинен тестом).
 //! - **Подмножество типов**: A/AAAA/CNAME/HTTPS (покрытие
 //!   [`RecordData`](aeris_dns::RecordData)); DS/DNSKEY —
 //!   off-path DNSSEC-запросы (не прикладные), прочие типы —
@@ -65,13 +75,22 @@ use aeris_dns::{DnsResponse, Qtype};
 pub const SAFE_DNS_PACKET_SIZE: usize = 2048;
 
 /// The TCP read timeout (mihomo `DefaultDnsReadTimeout` = 10с —
-/// `relay.go:15`). The APPLICATION rides the socket listener
-/// (стадия 4 — живая привязка к TUN-пути); константа задекларирована
-/// здесь как паритетный факт.
+/// `relay.go:15`). Граница применения закреплена разведкой среза
+/// 12-14-iii: эталон кладёт дедлайн на сокет-слушателя; в машине
+/// сокетов НЕТ по построению, а транспортные дедлайны УЖЕ применены
+/// внутри aeris-dns (`transports.rs:38` — IO_TIMEOUT 8с; DoQ/DoH-3);
+/// в pump-гриде жизненный цикл TCP DNS-сессии (и висящего
+/// partial-фрейма) регулирует реестр терминатора (sweep
+/// idle-горизонт — референсная грамматика профиля 15s/15s/1024:
+/// «never idle-killed early (parity)»). Константа — паритетный факт.
 pub const DNS_READ_TIMEOUT_SECS: u64 = 10;
 
 /// The relay timeout (mihomo `DefaultDnsRelayTimeout` = 5с —
-/// `relay.go:16`; та же граница применения).
+/// `relay.go:16`; та же граница применения: контекст `ServeMsg`
+/// сокет-слушателя. Синхронный ин-процесс резолв из pump-грида
+/// блокирует луп на всё время резолва — верхняя граница: сумма
+/// IO_TIMEOUT по цепи транспортов; задокументированное допущение
+/// среза 12-14-iii).
 pub const DNS_RELAY_TIMEOUT_SECS: u64 = 5;
 
 /// The rcode of the internal-server failure (DNS rcode 2 —
@@ -105,6 +124,12 @@ pub enum DnsRelayError {
     /// The stream ended mid-message (a partial length-prefixed
     /// frame — RFC 1035 §4.2.2).
     TruncatedFrame,
+    /// The length prefix exceeds the packet bound
+    /// ([`SAFE_DNS_PACKET_SIZE`]): паритет `break` (mihomo
+    /// `RelayDnsConn:45-47`) — поток закрывается (срез 12-14-iii —
+    /// паритетная правка: раньше длина до 64KB читалась целиком,
+    /// а машинный дроп атрибутировался уже внутри машины).
+    OversizedFrame,
     /// The underlying transport failed (отрисованный текст).
     Transport(String),
 }
@@ -113,12 +138,75 @@ impl std::fmt::Display for DnsRelayError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TruncatedFrame => f.write_str("dns relay: the tcp stream ended mid-message"),
+            Self::OversizedFrame => {
+                f.write_str("dns relay: the tcp length prefix exceeds the packet bound")
+            }
             Self::Transport(reason) => write!(f, "dns relay: the transport failed: {reason}"),
         }
     }
 }
 
 impl std::error::Error for DnsRelayError {}
+
+// ---------------------------------------------------------------------------
+// the TCP framing grammar (стадия 4, срез 12-14-iii)
+// ---------------------------------------------------------------------------
+
+/// The framing failure (типизированный — AGENTS §4): единственный
+/// провал грамматики — длина-префикс сверх [`SAFE_DNS_PACKET_SIZE`]
+/// (диагностика БЕЗ байтов потока — AGENTS §2). Обрыв хвоста
+/// выражает [`TcpFraming::finish`] (логический вердикт), НЕ ошибка.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TcpFramingError {
+    /// Длина-префикс сверх [`SAFE_DNS_PACKET_SIZE`]: накопленный
+    /// хвост сброшен, поток закрывается (паритет `break` — mihomo
+    /// `RelayDnsConn:45-47`).
+    Oversized,
+}
+
+/// The per-connection framing state (стадия 4, срез 12-14-iii):
+/// накопление длина-префикса (2 байта BE — RFC 1035 §4.2.2) между
+/// сообщениями. ЕДИНСТВЕННЫЙ грамматический источник (AGENTS §3 —
+/// без дублирования) для ОБОИХ потребителей: сокет-петля
+/// [`DnsRelay::serve_tcp`] и pump-грид TUN-сессии (`tun_pipeline` —
+/// локальные TCP DNS-сессии поверх сессийного реестра).
+#[derive(Clone, Debug, Default)]
+pub struct TcpFraming {
+    buffer: Vec<u8>,
+}
+
+impl TcpFraming {
+    /// Кусок потока в состояние; ЗАВЕРШЕННЫЕ сообщения едут наружу
+    /// (в порядке следования). Partial-хвост остаётся в буфере
+    /// (ожидается продолжение). `Err(Oversized)` — длина-префикс
+    /// сверх [`SAFE_DNS_PACKET_SIZE`]: буфер сброшен, поток
+    /// закрывается (паритет `break`).
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Vec<u8>>, TcpFramingError> {
+        self.buffer.extend_from_slice(chunk);
+        let mut messages = Vec::new();
+        loop {
+            if self.buffer.len() < 2 {
+                return Ok(messages);
+            }
+            let len = u16::from_be_bytes([self.buffer[0], self.buffer[1]]) as usize;
+            if len > SAFE_DNS_PACKET_SIZE {
+                self.buffer.clear();
+                return Err(TcpFramingError::Oversized);
+            }
+            if self.buffer.len() < 2 + len {
+                return Ok(messages);
+            }
+            messages.push(self.buffer[2..2 + len].to_vec());
+            self.buffer.drain(..2 + len);
+        }
+    }
+
+    /// Закрытие потока: `true` — чистый EOF (буфер пуст), `false` —
+    /// обрыв фрейма (хвост короче заявленной длины).
+    pub fn finish(&self) -> bool {
+        self.buffer.is_empty()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // the counters
@@ -239,43 +327,48 @@ impl<R: RelayResolver> DnsRelay<R> {
 
     /// One TCP stream (паритет `RelayDnsConn`: длина-префикс
     /// (2 байта BE — RFC 1035 §4.2.2) + цикл сообщений до EOF;
-    /// таймауты чтения/реле — `DNS_READ_TIMEOUT_SECS`/
-    /// `DNS_RELAY_TIMEOUT_SECS`, применение — стадия 4). Одно
-    /// сообщение-провал НЕ рвёт соединение (честная атрибуция
-    /// счётчиками); обрыв фрейма/транспорта — типизированная ошибка.
+    /// грамматика — [`TcpFraming`], общая с pump-гридом (срез
+    /// 12-14-iii)). Одно сообщение-провал НЕ рвёт соединение
+    /// (честная атрибуция счётчиками); обрыв фрейма —
+    /// [`DnsRelayError::TruncatedFrame`], длина-префикс сверх
+    /// границы — [`DnsRelayError::OversizedFrame`] (паритет
+    /// `break`). Таймауты чтения/реле — граница применения:
+    /// [`DNS_READ_TIMEOUT_SECS`]/[`DNS_RELAY_TIMEOUT_SECS`].
     pub fn serve_tcp<Rd: Read, Wr: Write>(
         &mut self,
         reader: &mut Rd,
         writer: &mut Wr,
     ) -> Result<(), DnsRelayError> {
+        let mut framing = TcpFraming::default();
+        let mut chunk = [0u8; SAFE_DNS_PACKET_SIZE];
         loop {
-            let mut len = [0u8; 2];
-            match read_exact_or_eof(reader, &mut len)? {
-                ReadOutcome::Eof => return Ok(()),
-                ReadOutcome::Partial => return Err(DnsRelayError::TruncatedFrame),
-                ReadOutcome::Complete => {}
-            }
-            let len = u16::from_be_bytes(len) as usize;
-            let mut payload = vec![0u8; len];
-            if len > 0 {
-                match read_exact_or_eof(reader, &mut payload)? {
-                    ReadOutcome::Eof | ReadOutcome::Partial => {
-                        return Err(DnsRelayError::TruncatedFrame);
-                    }
-                    ReadOutcome::Complete => {}
+            let read = match reader.read(&mut chunk) {
+                Ok(0) => break, // EOF — вердикт выносит `finish`.
+                Ok(n) => n,
+                Err(error) => return Err(DnsRelayError::Transport(error.to_string())),
+            };
+            let messages = match framing.push(&chunk[..read]) {
+                Ok(messages) => messages,
+                Err(TcpFramingError::Oversized) => return Err(DnsRelayError::OversizedFrame),
+            };
+            for message in messages {
+                if let Some(response) = self.accept_datagram(&message) {
+                    let mut frame = Vec::with_capacity(2 + response.len());
+                    frame.extend_from_slice(&(response.len() as u16).to_be_bytes());
+                    frame.extend_from_slice(&response);
+                    writer
+                        .write_all(&frame)
+                        .map_err(|error| DnsRelayError::Transport(error.to_string()))?;
                 }
-            }
-            if let Some(response) = self.accept_datagram(&payload) {
-                let mut frame = Vec::with_capacity(2 + response.len());
-                frame.extend_from_slice(&(response.len() as u16).to_be_bytes());
-                frame.extend_from_slice(&response);
-                writer
-                    .write_all(&frame)
-                    .map_err(|error| DnsRelayError::Transport(error.to_string()))?;
             }
             writer
                 .flush()
                 .map_err(|error| DnsRelayError::Transport(error.to_string()))?;
+        }
+        if framing.finish() {
+            Ok(())
+        } else {
+            Err(DnsRelayError::TruncatedFrame)
         }
     }
 
@@ -286,36 +379,6 @@ impl<R: RelayResolver> DnsRelay<R> {
     fn server_failure(&self, query: &[u8]) -> Option<Vec<u8>> {
         aeris_dns::encode_rcode_response(query, RCODE_SERVER_FAILURE).ok()
     }
-}
-
-/// The read outcome (EOF vs частичный фрейм — честное различение).
-enum ReadOutcome {
-    Complete,
-    Eof,
-    Partial,
-}
-
-/// `read_exact` с честным различением чистого EOF (0 байт на старте
-/// сообщения) и обрыва посередине.
-fn read_exact_or_eof<Rd: Read>(
-    reader: &mut Rd,
-    buf: &mut [u8],
-) -> Result<ReadOutcome, DnsRelayError> {
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => {
-                return Ok(if filled == 0 {
-                    ReadOutcome::Eof
-                } else {
-                    ReadOutcome::Partial
-                });
-            }
-            Ok(n) => filled += n,
-            Err(error) => return Err(DnsRelayError::Transport(error.to_string())),
-        }
-    }
-    Ok(ReadOutcome::Complete)
 }
 
 // ---------------------------------------------------------------------------
@@ -397,8 +460,11 @@ mod tests {
 
     #[test]
     fn unsupported_qtype_refuses_with_server_failure() {
-        // Задокументированная граница: PTR (12) вне подмножества —
-        // ServerFailure + счётчик (fake-IP reverse — стадия 4).
+        // Граница подтверждена паритетом (12-14-iii): эталон PTR-
+        // запросы из fake-IP таблицы НЕ обслуживает (FindHostByIP —
+        // только метаданные соединения, tunnel.go:296-315; аналог
+        // Aeris — хост-фид 11-2c); машина ЧЕСТНО отказывает:
+        // ServerFailure + счётчик.
         let mut relay = machine();
         let ptr_query = aeris_dns::encode_query(0x0001, "example.com", Qtype::A).expect("encode");
         // qtype подменяем на 12 (PTR) в хвосте вопроса.
@@ -483,7 +549,12 @@ mod tests {
         // БЕЗ байтов потока).
         let mut relay = machine();
         let q = query("example.com", 1);
-        let mut input = vec![0x00, (q.len() as u16 >> 8) as u8];
+        // Префикс строится ЦЕЛИКОМ (2 байта BE): старая форма
+        // писала только старший байт — для длины <256 получался
+        // [0x00, 0x00] (длина 0), и тест проходил СЛУЧАЙНО (пустое
+        // сообщение + мусорный префикс из тела запроса). Дефект
+        // вскрыла паритетная правка Oversized-закрытия (12-14-iii).
+        let mut input = vec![(q.len() >> 8) as u8, (q.len() & 0xFF) as u8];
         input.extend_from_slice(&q[..q.len() - 1]); // хвост украден
         let mut reader = Cursor::new(input);
         let mut writer = Vec::new();
@@ -519,5 +590,54 @@ mod tests {
             .expect("the stream lives");
         assert_eq!(relay.counters().failed, 1);
         assert_eq!(relay.counters().relayed, 1);
+    }
+
+    #[test]
+    fn tcp_framing_grammar_accumulates_and_finishes() {
+        // Грамматика [`TcpFraming`] — единственный источник для
+        // обоих потребителей (срез 12-14-iii): накопление по
+        // частям, готовое сообщение, чистый EOF/обрыв, длина-
+        // префикс сверх границы — Oversized.
+        let q = query("example.com", 1);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&(q.len() as u16).to_be_bytes());
+        stream.extend_from_slice(&q);
+        let mut framing = TcpFraming::default();
+        // Первый кусок — сообщение ещё не собралось (хвост в
+        // буфере).
+        let half = stream.len() / 2;
+        assert!(framing.push(&stream[..half]).expect("ok").is_empty());
+        // Продолжение — сообщение собралось полностью.
+        let messages = framing.push(&stream[half..]).expect("ok");
+        assert_eq!(messages, vec![q]);
+        // Чистый EOF после полного сообщения.
+        assert!(framing.finish());
+        // Обрыв хвоста — нечистый вердикт закрытия.
+        let mut broken = TcpFraming::default();
+        broken.push(&stream[..3]).expect("ok");
+        assert!(!broken.finish(), "the tail is a broken frame");
+        // Длина-префикс сверх границы — Oversized (буфер сброшен;
+        // решение принимается по префиксу — payload не нужен).
+        let mut oversized = TcpFraming::default();
+        let bad_prefix = [0x10, 0x00]; // 4096 > SAFE_DNS_PACKET_SIZE
+        assert_eq!(oversized.push(&bad_prefix), Err(TcpFramingError::Oversized));
+    }
+
+    #[test]
+    fn tcp_oversized_prefix_closes_the_stream() {
+        // Паритет `break` (mihomo `RelayDnsConn:45-47`): длина-
+        // префикс сверх SAFE_DNS_PACKET_SIZE — поток закрывается
+        // типизированной ошибкой (паритетная правка 12-14-iii:
+        // ранее аллокация до 64KB + машинный дроп).
+        let mut relay = machine();
+        let mut input = vec![0x10, 0x00]; // 4096 > 2048
+        input.extend_from_slice(&[0u8; 64]);
+        let mut reader = Cursor::new(input);
+        let mut writer = Vec::new();
+        let err = relay
+            .serve_tcp(&mut reader, &mut writer)
+            .expect_err("oversized");
+        assert_eq!(err, DnsRelayError::OversizedFrame);
+        assert!(writer.is_empty(), "nothing was written back");
     }
 }

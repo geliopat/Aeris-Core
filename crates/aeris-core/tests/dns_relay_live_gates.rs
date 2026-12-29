@@ -1,7 +1,10 @@
-//! Стадия 4, срез 12-14-ii — живой гейт DNS-реле: сквозной путь
-//! хостовый UDP-сокет → маршрут через TUN-адаптер (фаза route) →
-//! сессия-реле (hijack :53 → ин-процессный резолвер → фрейм ответа
-//! обратной адресации) → хостовый сокет.
+//! Стадия 4, срезы 12-14-ii/12-14-iii — живые гейты DNS-реле:
+//! сквозной путь хостовый сокет → маршрут через TUN-адаптер (фаза
+//! route) → сессия-реле (hijack :53 → ин-процессный резолвер →
+//! ответный фрейм) → хостовый сокет. ДВА гейта: UDP-даттограмма
+//! (12-14-ii — паритет `relayDnsPacket`, mihomo `sing_tun/dns.go`)
+//! и TCP длина-префикс-поток (12-14-iii — паритет `RelayDnsConn`,
+//! mihomo `component/resolver/relay.go`).
 //!
 //! # Гейты (обе обязательны, иначе явный SKIP)
 //!
@@ -17,13 +20,15 @@
 //!
 //! DNS-запрос «dns.test» (hosts-запись гейт-документа → синтетическая
 //! A-запись 10.0.0.1) получает ОТВЕТ через живую сессию: ЭХО
-//! transaction-id + rcode 0 + одна A-запись. Ответ — паритет
-//! `relayDnsPacket` (mihomo `sing_tun/dns.go`): ин-процессный
-//! резолвер обслуживает перехваченный :53-путь; скрытых дропов нет
-//! (AGENTS §2 — счётчики пайплайна атрибутируют объёмы).
+//! transaction-id + rcode 0 + одна A-запись — в ОБОИХ формах (UDP-
+//! даттограмма обратной адресации; TCP длина-префикс-фрейм).
+//! Ин-процессный резолвер обслуживает перехваченный :53-путь;
+//! скрытых дропов нет (AGENTS §2 — счётчики пайплайна атрибутируют
+//! объёмы).
 
 #![cfg(windows)]
 
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -84,7 +89,9 @@ fn dns_relay_answers_a_query_through_the_live_session() {
         return;
     }
 
-    let device_name = format!("AerisDnsGate{}", std::process::id());
+    // Имя устройства УНИКАЛЬНО на тест (параллельные тесты одного
+    // бинарника — коллизия невозможна).
+    let device_name = format!("AerisDnsUdpGate{}", std::process::id());
     let document = gated_doc(&device_name);
 
     let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction();
@@ -130,6 +137,84 @@ fn dns_relay_answers_a_query_through_the_live_session() {
     };
     let parsed = aeris_dns::parse_response(&buf[..len]).expect("the response parses");
     assert_eq!(parsed.id, 0xBEEF, "the transaction id echoes the query");
+    assert_eq!(parsed.rcode, 0, "the hosts layer answers success");
+    assert_eq!(parsed.answers.len(), 1, "one A record");
+
+    // Закрытие канала (воркер-экзит): дисциплина стопа гейта
+    // направления (адаптер снимается ПОСЛЕДНЕЕ).
+    drop(handle);
+    let _ = owner.join();
+}
+
+#[test]
+fn dns_tcp_relay_answers_a_query_through_the_live_session() {
+    // Стадия 4, срез 12-14-iii: TCP-форма паритета `RelayDnsConn` —
+    // длина-префикс-поток через живую сессию (TCP-нагрузка в живых
+    // гейтах — НОВАЯ территория: механика «запрос через TUN-адаптер
+    // + recv с таймаутом» проверялась на UDP; здесь подтверждается
+    // сквозной путь сессийного движка (SYN-handshake → payload →
+    // ответный фрейм реестра)).
+    if std::env::var_os("AERIS_DNS_LIVE").is_none() {
+        eprintln!("skip: no AERIS_DNS_LIVE");
+        return;
+    }
+    if !wintun_prerequisite() {
+        return;
+    }
+
+    let device_name = format!("AerisDnsTcpGate{}", std::process::id());
+    let document = gated_doc(&device_name);
+
+    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction();
+    handle.push(Arc::new(document));
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && !handle.session_running() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        handle.session_running(),
+        "the session never reached running within the budget"
+    );
+
+    // Маршруты фазы успели лечь (оседание после `running`).
+    std::thread::sleep(Duration::from_millis(500));
+
+    // Хостовый TCP-поток: TCP-handshake + длина-префикс-запрос едут
+    // через TUN-адаптер (route-address фазы); цель ВНЕ
+    // exclude-подсети (203.0.113.128/25).
+    let target: std::net::SocketAddr = "203.0.113.10:53".parse().expect("the target parses");
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&target, Duration::from_secs(20)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(20)))
+        .expect("write timeout");
+    let query = aeris_dns::encode_query(0xCAFE, "dns.test", aeris_dns::Qtype::A).expect("encode");
+    let mut request = Vec::with_capacity(2 + query.len());
+    request.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    request.extend_from_slice(&query);
+    stream.write_all(&request).expect("write the request");
+
+    // Ответ — паритет `RelayDnsConn`: длина-префикс-фрейм. Стоп
+    // сессии в любом провале — честный отчёт (не тихий PASS).
+    let mut len_buf = [0u8; 2];
+    if stream.read_exact(&mut len_buf).is_err() {
+        drop(handle);
+        let _ = owner.join();
+        panic!("the live tcp relay never answered");
+    }
+    let len = u16::from_be_bytes(len_buf) as usize;
+    let mut buf = vec![0u8; len];
+    if stream.read_exact(&mut buf).is_err() {
+        drop(handle);
+        let _ = owner.join();
+        panic!("the live tcp relay answered a broken frame");
+    }
+    let parsed = aeris_dns::parse_response(&buf).expect("the response parses");
+    assert_eq!(parsed.id, 0xCAFE, "the transaction id echoes the query");
     assert_eq!(parsed.rcode, 0, "the hosts layer answers success");
     assert_eq!(parsed.answers.len(), 1, "one A record");
 
