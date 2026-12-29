@@ -790,7 +790,7 @@ Kill Switch (`aeris-core::killswitch_startup`, `WfpStartupDriver`)
 - `cargo deny check` (advisories/bans/licenses/sources) — exit 0
   (29.12); новых внешних лицензий не появилось (пины учтены ранее).
 
-## Учёт ребра `aeris-service → aeris-ipc` (этап 12, подсрез 12-3b)
+## Учёт рёбер `aeris-service → aeris-ipc` и `aeris-service → aeris-config` (этап 12, подсрез 12-3b)
 
 Подсрез 12-3b-i (канал служба↔ядро, endpoint B): служба хостит
 `\\.\pipe\aeris.core.v1` (`aeris_ipc::core_channel::CoreChannelServer`,
@@ -799,23 +799,36 @@ DACL SYSTEM-only, IPC-CONTRACT §4) и запускает воркер ядра 
 весь клиентский/серверный surface `aeris-ipc` (named pipes)
 платформенно гейтнут Windows.
 
+Подсрез 12-3b-ii (A→B маршрутизация): служба хостит endpoint A
+(`RunMode::Service`) — lifecycle-методы (§8.1) маршрутизируются в ядро
+через B (шов `CoreForward`), config/profile/rules обслуживаются
+ЛОКАЛЬНО: служба хостит `aeris_config::ProfileStore` (скелетный
+начальный снимок). Ребро `cfg(windows)` (тот же целевой гейт —
+SCM-путь службы).
+
 | Ребро | Пин | Обоснование |
 |---|---|---|
-| `aeris-service → aeris-ipc` | `=0.1.0` (path), `cfg(windows)` | хостинг endpoint B (`CoreChannelServer`) и диагностика регистрации воркера; тот же пин, что ребро `aeris-core → aeris-ipc` (срез 12-1b) |
+| `aeris-service → aeris-ipc` | `=0.1.0` (path), `cfg(windows)` | хостинг endpoint B (`CoreChannelServer`) и endpoint A (`IpcServer` + шов `CoreForward`); тот же пин, что ребро `aeris-core → aeris-ipc` (срез 12-1b) |
+| `aeris-service → aeris-config` | `=0.1.0` (path), `cfg(windows)` | A-поверхность конфигурации службы: `ProfileStore`/`ConfigDocument`/`UserRules` (дизайн 12-3b: config/profile/rules — локально); тот же пин, что ребро `aeris-core → aeris-config` |
 
-**НОЛЬ новых узлов графа**: `git diff -- Cargo.lock` — ровно одна
-добавленная строка: зависимость `aeris-ipc 0.1.0` в пакете
-`aeris-service` (узел живёт в графе с IPC-скелета, PR #12). Версии не
-изменились, новых внешних лицензий нет.
+**НОЛЬ новых узлов графа**: `git diff -- Cargo.lock` по обоим
+подсрезам — ровно две добавленные строки: зависимости `aeris-ipc`
+(12-3b-i) и `aeris-config` (12-3b-ii) в пакете `aeris-service` (оба
+узла живут в графе: `aeris-ipc` — с IPC-скелета, PR #12;
+`aeris-config` — с этапа конфигурации). Версии не изменились, новых
+внешних лицензий нет.
 
 Примечания:
 
-- **Ациклично**: `aeris-ipc` не зависит от `aeris-service` (направление
-  service → ipc; прецедент 12-1b `aeris-core → aeris-ipc`).
-- **Слойность**: `aeris-service` по-прежнему не зависит от доменных
-  крейтов; `aeris-ipc` — IPC/контрактный крейт, не доменный (прецедент:
-  `aeris-core` зависит от него с 12-1b).
-- **MSRV**: `aeris-ipc` — workspace-крейт (MSRV 1.89); новых пинов нет.
+- **Ациклично**: `aeris-ipc`/`aeris-config` не зависят от
+  `aeris-service` (направление service → …; прецеденты 12-1b
+  `aeris-core → aeris-ipc`, `aeris-core → aeris-config`).
+- **Слойность**: `aeris-service` подключает ОДИН доменный крейт —
+  `aeris-config` (A-поверхность конфигурации, дизайн 12-3b: служба
+  хостит `ProfileStore`); сетевых/доменных рантайм-зависимостей нет —
+  рантайм-модули живут в ядре (служба хостит каналы и супервизирует
+  `aeris-core.exe` как ОС-процесс, D-62).
+- **MSRV**: оба крейта — workspace (MSRV 1.89); новых пинов нет.
 - `cargo deny check` (advisories/bans/licenses/sources) — см. гейты
   подсреза 12-3b (жинал `handoff-A43/plan_stage12.md`).
 

@@ -14,6 +14,14 @@ publish.workspace = true
 # consumer since 12-1b): NO new graph nodes; the lock carries the new
 # edge as one dependency line (DEPENDENCY-POLICY accounts for it).
 aeris-ipc = { version = "=0.1.0", path = "../aeris-ipc" }
+# Stage 12 (slice 12-3b-ii): the service hosts the A-side config surface
+# (`aeris_config::ProfileStore`) — endpoint-A config/profile/rules
+# methods are served LOCALLY by the service (design 12-3b: lifecycle
+# routes to the core through endpoint B; config stays with the service).
+# Workspace path pin — acyclic (`aeris-config` does NOT depend on
+# `aeris-service`), the node already lives in the graph (aeris-core
+# consumer): NO new graph nodes; DEPENDENCY-POLICY accounts for the edge.
+aeris-config = { version = "=0.1.0", path = "../aeris-config" }
 # Already pinned in the workspace lock graph by aeris-ipc (=0.101.0):
 # slice 12-3a adds NO new graph nodes — only feature enablement
 # (DEPENDENCY-POLICY: no new upstream/license surface).

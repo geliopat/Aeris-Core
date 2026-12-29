@@ -77,6 +77,12 @@ pub struct ServerOptions {
     /// `None` keeps the honest skeleton behaviour (every module reports
     /// `unavailable`).
     pub runtime: Option<Arc<dyn crate::runtime::RuntimeStatus>>,
+    /// The lifecycle forwarder (slice 12-3b-ii): `Some` in service mode
+    /// with endpoint B registered — `core.ping`/`status.get`/
+    /// `core.shutdown` route to the core through B instead of executing
+    /// locally. The capability gates still run BEFORE dispatch, so the
+    /// forwarding path never bypasses them (contract §1 п.4).
+    pub core_forward: Option<Arc<dyn crate::dispatch::CoreForward>>,
 }
 
 impl Default for ServerOptions {
@@ -88,6 +94,7 @@ impl Default for ServerOptions {
             instance_count: 8,
             max_inflight: crate::contract::MAX_PENDING_CLIENT_FRAMES,
             runtime: None,
+            core_forward: None,
         }
     }
 }
@@ -151,6 +158,7 @@ impl IpcServer {
                 instance_id,
                 shutdown: Arc::clone(&shutdown),
                 runtime: options.runtime,
+                core_forward: options.core_forward,
             },
             max_inflight: options.max_inflight,
             subscribers: Mutex::new(Vec::new()),

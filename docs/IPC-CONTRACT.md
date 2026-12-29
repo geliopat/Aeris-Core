@@ -183,6 +183,24 @@ service`, endpoint B) отвечает на `status.get` честным сним
 lifecycle-методы). `core.ping`/`core.shutdown` — та же wire-форма, что
 на endpoint A (единый источник форматирования времени).
 
+Маршрутизация A→B (12-3b-ii, реализовано): служба хостит endpoint A
+(`RunMode::Service`, DACL по умолчанию §2) и маршрутизирует
+lifecycle-методы (§8.1) в ядро через endpoint B (шов `CoreForward`;
+команды сериализованы, дедлайн пересылки 10 с — меньше клиентского
+дедлайна §6; таймаут → `Timeout` без разрыва сессии — skeleton-
+ограничение: `Cancel` по B пока нет). config/profile/rules
+обслуживаются ЛОКАЛЬНО (служба хостит `ProfileStore` — скелетный
+начальный снимок; реальная загрузка конфигов из файлов — поздний
+этап, CONFIGURATION). Шлюзы capabilities проверяются ДО диспетча —
+путь пересылки их не обходит (§1 п.4: ядро не получает команды без
+нужной capabilities; admin — только elevated-идентичность §4).
+Недоступность ядра (нет регистрации/обрыв сессии) — честная ошибка
+канала (`Internal`/`Io`/`Timeout`), без ложного локального ответа.
+Семантика `core.shutdown` в service-режиме: воркер отвечает `{}` и
+завершается, супервизор перезапускает ядро согласно политике
+(служба держит ядро живым — SYS-01); остановка самой службы —
+SCM-цикл (STOP/PRESHUTDOWN), а не клиентский метод.
+
 ### 8.2 Конфигурация (связь с aeris-config)
 
 | Метод | Params | Result | Cap |
@@ -241,5 +259,5 @@ lifecycle-методы). `core.ping`/`core.shutdown` — та же wire-форм
 - Wire format: MessagePack envelopes (Hello/Invoke/Cancel/Subscribe/Ping vs HelloOk/HelloReject/Result/Event/Pong) with correlation ids, typed errors without secrets (redaction rules), strict enum/method allowlist, additive-only field evolution within v1. The service↔core control channel B adds the additive `Command`/`CommandResult` pair (slice 12-3b); endpoint-A sessions neither receive nor accept them.
 - Reliability: client deadlines (15 s default), server execution deadlines, cancellation via correlation id, heartbeat, two event lanes (control immediate, bulk drop-oldest with dropped-counter), exponential-backoff reconnect without session resume in v1, graceful GUI degradation. Deadlines, heartbeat and automatic reconnect are contract design not enforced in the skeleton (see the skeleton status note in §6); cancellation and the two-lane backpressure are enforced.
 - Versioning: independent contract versions, handshake negotiation, empty intersection → `version_mismatch` + offline degradation; GUI↔core↔service compatibility rules table; external Clash REST/WS JSON surface (loopback, token, remote off) is a separate stage-12 contract.
-- v1 vertical slice: lifecycle (`core.ping`, `status.get`, `core.shutdown`), configuration bound to `aeris-config` ProfileStore (generation-conflict semantics, user rules preserved, rollback), event streams (`status`, `errors`, `config`, `traffic`, `aggregates`), unified sanitized error codes.
+- v1 vertical slice: lifecycle (`core.ping`, `status.get`, `core.shutdown`), configuration bound to `aeris-config` ProfileStore (generation-conflict semantics, user rules preserved, rollback), event streams (`status`, `errors`, `config`, `traffic`, `aggregates`), unified sanitized error codes. In service mode (slice 12-3b) the service hosts endpoint A and routes the lifecycle methods to the core through endpoint B (serialized commands, bounded deadline, capability gates applied before forwarding — no bypass), while config/profile/rules are served locally by the service's ProfileStore; an unreachable core reports honest channel errors, never fabricated answers.
 - Delivery: `aeris-ipc` crate (server + client + mock), tests for loopback, ACL denial, disconnect, cancellation, concurrency, version handshake, backpressure. Real modules report honest `ModuleUnavailable` until their roadmap stages land.

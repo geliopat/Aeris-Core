@@ -6,17 +6,23 @@
 //! STOPPED. The control handler only sets the stop flag; the supervisor
 //! loop owns child termination (single-threaded ownership, no races).
 //!
-//! Honest skeleton status (slice 12-3b): endpoint-B hosting landed
+//! Honest skeleton status (slice 12-3b-ii): endpoint-B hosting landed
 //! (the service hosts `\\.\pipe\aeris.core.v1` with a SYSTEM-only DACL,
-//! launches `aeris-core.exe service`, logs registrations to stderr);
-//! still open: no Event Log channel (stderr diagnostics; the writer is
-//! a 12-3c item), no endpoint-A hosting + lifecycle routing (12-3b-ii),
-//! no DACL re-derivation and no safe-mode wiring for the version
+//! launches `aeris-core.exe service`, logs registrations to stderr) and
+//! endpoint-A hosting landed with the service-mode split: lifecycle
+//! methods (§8.1) route to the core through B; config/profile/rules are
+//! served locally (the service hosts the `ProfileStore`); still open:
+//! no Event Log channel (stderr diagnostics; the writer is a 12-3c
+//! item), no DACL re-derivation and no safe-mode wiring for the version
 //! mismatch (12-3c).
 
 use crate::policy::{RestartPolicy, SupervisorAction};
 use crate::supervisor::{RealLauncher, SupervisorHooks, SupervisorOutcome, run};
+use aeris_config::{ConfigDocument, ProfileStore, UserRules};
+use aeris_ipc::contract::RunMode;
 use aeris_ipc::core_channel::{CoreChannelOptions, CoreChannelServer};
+use aeris_ipc::dispatch::CoreForward;
+use aeris_ipc::server::{IpcServer, ServerOptions};
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -51,6 +57,24 @@ const SERVICE_NAME_W: [u16; 9] = {
 
 /// Skeleton service-specific exit codes (Event Log channel lands in 12-3c).
 const EXIT_SAFE_MODE: u32 = 31;
+
+/// Skeleton initial profile (slice 12-3b-ii): synthetic minimal document —
+/// the service must host a VALID initial snapshot for its A-side config
+/// surface (`config.snapshot.get`/`profile.*`/user rules) until real
+/// config-file loading lands (CONFIGURATION — a later stage). No real
+/// credentials or endpoints (the aeris-ipc demo-server precedent).
+const SKELETON_CONFIG: &str = "mode: rule\nmixed-port: 7890\n";
+
+/// Builds the service's local [`ProfileStore`] (slice 12-3b-ii): the
+/// skeleton initial profile. Errors are diagnostic strings (no secrets —
+/// the document is synthetic; the same redaction discipline as dispatch).
+fn skeleton_store() -> Result<Arc<ProfileStore>, String> {
+    let document = ConfigDocument::parse(SKELETON_CONFIG.to_owned())
+        .map_err(|error| format!("skeleton config: {error}"))?;
+    ProfileStore::new(document, UserRules::default())
+        .map(Arc::new)
+        .map_err(|error| format!("profile store: {error}"))
+}
 
 /// Runs the service dispatcher (blocks until the service stops). Returns
 /// the process exit code.
@@ -110,6 +134,43 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         // incompatibility land in 12-3c).
         spawn_registration_monitor(Arc::clone(&core_channel));
 
+        // Endpoint A (slice 12-3b-ii): host the client API in service
+        // mode — the contract surface clients see (contract §2: the
+        // service IS the trusted front door). The service-mode split:
+        // lifecycle methods (§8.1) route to the core through endpoint
+        // B; config/profile/rules are served locally (the service
+        // hosts the ProfileStore). The default DACL applies (SYSTEM +
+        // Administrators + console session — contract §2); capability
+        // gates run BEFORE dispatch, so forwarding never bypasses
+        // them (§1 п.4 — same gates, no bypass).
+        let store = match skeleton_store() {
+            Ok(store) => store,
+            Err(err) => {
+                eprintln!("aeris-svc: skeleton profile store unavailable: {err}");
+                // 1083 = ERROR_SERVICE_NOT_ACTIVE: the config surface
+                // cannot bootstrap (the same startup-failure class).
+                set_status(SERVICE_STOPPED, 1083, 0, None);
+                return;
+            }
+        };
+        let api_server = match IpcServer::start(
+            store,
+            ServerOptions {
+                mode: RunMode::Service,
+                core_forward: Some(Arc::clone(&core_channel) as Arc<dyn CoreForward>),
+                ..Default::default()
+            },
+        ) {
+            Ok(server) => server,
+            Err(err) => {
+                eprintln!("aeris-svc: cannot host endpoint A: {err}");
+                // 1083 = ERROR_SERVICE_NOT_ACTIVE: without the client
+                // endpoint the service cannot serve (same class).
+                set_status(SERVICE_STOPPED, 1083, 0, None);
+                return;
+            }
+        };
+
         let mut launcher = match RealLauncher::beside_self() {
             // Slice 12-3b: the core child runs in endpoint-B worker
             // mode; the control channel above hosts its registration.
@@ -131,6 +192,15 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
             &STOP_REQUESTED,
             &mut hooks,
         );
+        // The client surfaces end AFTER supervision (slice 12-3b-ii):
+        // endpoint A stops accepting sessions, then endpoint B's
+        // session ends (the worker observes the disconnect; the Drop
+        // impls are the backstop). Semantics of a forwarded
+        // core.shutdown: it EXITS THE WORKER, and the supervisor
+        // restarts the core per its policy — the service keeps the
+        // core alive (SYS-01); the service-level stop is the SCM
+        // lifecycle (STOP/PRESHUTDOWN above), never the client method.
+        api_server.shutdown();
         match outcome {
             SupervisorOutcome::Stopped => {
                 eprintln!("aeris-svc: stopped");
@@ -267,5 +337,25 @@ pub fn run_foreground(core_args: Vec<OsString>) -> std::process::ExitCode {
             eprintln!("aeris-svc: SAFE MODE — {reason}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The skeleton bootstrap must yield a valid store (slice 12-3b-ii):
+    /// the A-side config surface serves it; a broken skeleton config
+    /// would fail the whole service startup (the same failure class as
+    /// a missing core launcher — 1083).
+    #[test]
+    fn skeleton_store_bootstraps_a_valid_snapshot() {
+        let store = skeleton_store().expect("store builds");
+        let snapshot = store.current().expect("snapshot");
+        // ProfileStore::new seeds generation 1 (the aeris-config contract).
+        assert_eq!(snapshot.generation(), 1);
+        // The skeleton document is rule-mode without user rules: the
+        // surface stays honest (no fabricated profiles/rules).
+        assert!(snapshot.user_rules().entries().is_empty());
     }
 }

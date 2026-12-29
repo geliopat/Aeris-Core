@@ -4571,3 +4571,55 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   локально) → 12-3c (DACL-пересчёт, Event Log, живой ELEVATED-гейт,
   проводка несовместимости версий в safe-цикл супервизора).
 
+## 29.12.2026 — 12-3b-ii: служба хостит endpoint A — маршрутизация lifecycle-методов в ядро через B, config локально
+
+- **Что сделано:** служебная модель A→B замкнута. `aeris-ipc`: шов
+  `CoreForward` (платформенно-нейтральный трейт; `DispatchContext.
+  core_forward`) — `execute` маршрутизирует `core.ping`/`status.get`/
+  `core.shutdown` в ядро при зарегистрированном forwarder (дедлайн
+  пересылки 10 с < клиентского дедлайна §6; таймаут → `Timeout` без
+  разрыва сессии — skeleton-ограничение: `Cancel` по B нет); без
+  forwarder локальная семантика нетронутой (standalone: `core.
+  shutdown` останавливает сервер); недоступное ядро — честная ошибка
+  канала (`Internal`/`Io`/`Timeout`), без ложного локального ответа.
+  `ServerOptions.core_forward` (дефолт `None`); `impl CoreForward
+  for CoreChannelServer` (шов замыкается на `issue_command`).
+  `aeris-service`: `service_main` хостит endpoint A (`IpcServer`,
+  `RunMode::Service`, дефолтный DACL §2: SYSTEM + Administrators +
+  консольная сессия) с forwarder'ом на канал B — до первого запуска
+  ядра; скелетный `ProfileStore` (синтетический минимальный снимок —
+  честный начальный профиль A-поверхности до реальной загрузки
+  конфигов); отказ хостинга A — 1083 (тот же класс startup-failure);
+  после супервизора `api_server.shutdown()` (порядок A → B → статус).
+  Семантика `core.shutdown` в service-режиме: воркер отвечает `{}` и
+  завершается, супервизор перезапускает ядро (служба держит ядро
+  живым — SYS-01); остановка службы — SCM-цикл, не клиентский метод.
+  Ребро `aeris-service → aeris-config`: НОЛЬ новых узлов графа
+  (Cargo.lock +1 строка; DEPENDENCY-POLICY учёл оба ребра 12-3b;
+  слойность: один доменный крейт — `aeris-config`, рантайм-модули —
+  в ядре).
+- **Тесты:** aeris-ipc 24 либ (+2: маршрутизация на мок-forwarder +
+  локальная ветка) + 19 контракт + 4 НОВЫХ интеграционных A→B на
+  реальных pipe (маршрутизация lifecycle + локальность config —
+  воркер видит ровно два lifecycle-вызова; детерминированный гейт
+  capabilities — read-only клиент получает `CapabilityDenied` ДО
+  пересылки, §1 п.4: те же шлюзы без обхода; инвариант админ-пути —
+  команда crosses к воркеру только если гейт выдал admin; честная
+  ошибка при незарегистрированном ядре); aeris-service 13 (+1:
+  bootstrap скелетного стора, generation 1); полный `cargo test
+  --locked` — 0 failed.
+- **Доки:** IPC-CONTRACT §8.1 (маршрутизация A→B: шов, дедлайн,
+  шлюзы до диспетча, честные ошибки, семантика `core.shutdown`) +
+  EN-резюме; DEPENDENCY-POLICY (оба ребра 12-3b); журнал
+  `handoff-A43/plan_stage12.md` (запись 12-3b-ii).
+- **Гейты:** fmt=0; clippy --all-targets -D warnings=0 (по пути:
+  тип-фикстура `WorkerFixture` вместо сложного кортежа); cargo test
+  --locked — 0 failed; check_docs=0; `cargo deny check` —
+  advisories/bans/licenses/sources ok.
+- **CI `860ece5` (12-3b-i):** см. журнал (итог подтвердить при
+  следующей проверке —dep-policy 52542833022 SUCCESS, Core CI
+  52542833043 в работе на момент записи).
+- **Далее:** 12-3c (DACL-пересчёт, `core.unavailable`, живой
+  ELEVATED-гейт, Event Log, проводка несовместимости версий в
+  safe-цикл супервизора).
+

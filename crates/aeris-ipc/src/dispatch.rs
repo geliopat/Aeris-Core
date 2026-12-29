@@ -19,12 +19,35 @@ use aeris_config::{ConfigDocument, ProfileStore, StoreError, UserRule, UserRules
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Skeleton profile identifier. The v1 store holds a single candidate profile;
 /// multi-profile selection lands with the provider subsystem (roadmap stages).
 const SKELETON_PROFILE_ID: &str = "local";
 const SKELETON_PROFILE_NAME: &str = "Active configuration";
+
+/// Deadline for a forwarded lifecycle command (slice 12-3b-ii): bounded
+/// below the contract's 15 s client deadline (§6 — design, not enforced
+/// in the skeleton) so a slow core fails the A-side command first. The
+/// skeleton has no `Cancel` over B: a timed-out forward leaves the
+/// session intact (the `Timeout` error surfaces to the client).
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The lifecycle-forwarding seam (slice 12-3b-ii): in service mode the
+/// service routes the §8.1 lifecycle methods (`core.ping`, `status.get`,
+/// `core.shutdown`) to the core through endpoint B instead of executing
+/// them locally. The capability gates already ran BEFORE dispatch
+/// (contract §1 п.4): forwarding never bypasses them. The production
+/// implementation is [`crate::core_channel::CoreChannelServer`]; tests
+/// inject mocks (the trait is platform-neutral — dispatch stays
+/// testable off Windows).
+pub trait CoreForward: Send + Sync {
+    /// Forwards one lifecycle command and waits for the core's answer
+    /// (bounded by `timeout`). Errors surface honestly (channel `Io`/
+    /// `Timeout`, no registered core, or the core's own error
+    /// envelope) — no fabricated local fallback hides an outage.
+    fn forward(&self, method: &str, params: &Value, timeout: Duration) -> Result<Value, IpcError>;
+}
 
 /// Shared server-side context handed to every dispatch call.
 pub struct DispatchContext {
@@ -39,6 +62,11 @@ pub struct DispatchContext {
     /// the honest skeleton behaviour — every module reports
     /// `unavailable` in `status.get`.
     pub runtime: Option<Arc<dyn RuntimeStatus>>,
+    /// The lifecycle forwarder (slice 12-3b-ii): `Some` in service mode
+    /// with endpoint B registered — the §8.1 lifecycle methods route to
+    /// the core through B; `None` keeps the local (standalone)
+    /// semantics (`core.shutdown` stops the hosting server).
+    pub core_forward: Option<Arc<dyn CoreForward>>,
 }
 
 /// Executes one allowlisted method. `cancel` is checked before any work and by
@@ -54,9 +82,24 @@ pub fn execute(
         return Err(cancelled());
     }
     match method {
-        methods::CORE_PING => core_ping(),
-        methods::STATUS_GET => status_get(ctx),
-        methods::CORE_SHUTDOWN => core_shutdown(ctx),
+        // Lifecycle (§8.1). Service mode (slice 12-3b-ii): with the
+        // forwarder registered (endpoint B) the methods route to the
+        // core; the capability gates already ran BEFORE dispatch
+        // (contract §1 п.4 — the forwarding path never bypasses them).
+        // An unreachable core reports an honest channel error
+        // (Internal/Timeout/Io) — no fabricated local fallback hides
+        // the outage. Without a forwarder the local semantics stay
+        // (standalone core; `core.shutdown` stops the server).
+        methods::CORE_PING | methods::STATUS_GET | methods::CORE_SHUTDOWN => {
+            if let Some(forward) = ctx.core_forward.as_deref() {
+                return forward.forward(method, params, FORWARD_TIMEOUT);
+            }
+            match method {
+                methods::CORE_PING => core_ping(),
+                methods::STATUS_GET => status_get(ctx),
+                _ => core_shutdown(ctx),
+            }
+        }
         methods::CONFIG_TEST => config_test(ctx, params),
         methods::CONFIG_SNAPSHOT_GET => config_snapshot_get(ctx, params),
         methods::PROFILE_LIST => profile_list(ctx),
@@ -613,5 +656,82 @@ mod tests {
             return Err(cancelled());
         }
         Ok(json!({}))
+    }
+
+    // --- Slice 12-3b-ii: the lifecycle-forwarding seam (routing only;
+    // the real B channel is covered by the integration tests) ----------
+
+    /// Mock forwarder: records forwarded commands, answers a fixed shape.
+    struct MockForward {
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CoreForward for MockForward {
+        fn forward(
+            &self,
+            method: &str,
+            _params: &Value,
+            _timeout: Duration,
+        ) -> Result<Value, IpcError> {
+            self.seen.lock().expect("seen").push(method.to_owned());
+            Ok(json!({ "forwarded": method }))
+        }
+    }
+
+    fn routing_context(core_forward: Option<Arc<dyn CoreForward>>) -> DispatchContext {
+        let document = ConfigDocument::parse("mode: rule".to_owned()).expect("doc parses");
+        DispatchContext {
+            store: Arc::new(
+                ProfileStore::new(document, UserRules::default()).expect("store builds"),
+            ),
+            mode: RunMode::Service,
+            server_version: "0.1.0-test".to_owned(),
+            core_version: "0.1.0-test".to_owned(),
+            instance_id: "test-instance".to_owned(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            runtime: None,
+            core_forward,
+        }
+    }
+
+    #[test]
+    fn lifecycle_methods_route_to_the_forwarder_in_service_mode() {
+        let forward = Arc::new(MockForward {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = routing_context(Some(Arc::clone(&forward) as Arc<dyn CoreForward>));
+        let cancel = AtomicBool::new(false);
+        for method in [
+            methods::CORE_PING,
+            methods::STATUS_GET,
+            methods::CORE_SHUTDOWN,
+        ] {
+            let value = execute(&ctx, method, &json!({}), &cancel).expect("forwarded");
+            assert_eq!(value, json!({ "forwarded": method }), "{method}");
+        }
+        assert_eq!(
+            *forward.seen.lock().expect("seen"),
+            vec![
+                methods::CORE_PING.to_owned(),
+                methods::STATUS_GET.to_owned(),
+                methods::CORE_SHUTDOWN.to_owned()
+            ]
+        );
+        // The LOCAL shutdown semantics must NOT run when forwarded:
+        // the service process keeps hosting endpoint A (the SCM
+        // lifecycle owns the service stop — slice 12-3b-ii design).
+        assert!(!ctx.shutdown.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn lifecycle_methods_stay_local_without_a_forwarder() {
+        let ctx = routing_context(None);
+        let cancel = AtomicBool::new(false);
+        // core.ping answers locally (the standalone wire shape).
+        let value = execute(&ctx, methods::CORE_PING, &json!({}), &cancel).expect("ping");
+        assert!(value.get("time_utc").is_some(), "{value}");
+        // core.shutdown stops the local server (standalone semantics).
+        execute(&ctx, methods::CORE_SHUTDOWN, &json!({}), &cancel).expect("shutdown");
+        assert!(ctx.shutdown.load(Ordering::Relaxed));
     }
 }

@@ -19,10 +19,13 @@
 //!
 //! Honest skeleton status: endpoint-B hosting landed with slice 12-3b
 //! (the service hosts `\\.\pipe\aeris.core.v1`, launches
-//! `aeris-core.exe service`, logs registrations to stderr); still open:
-//! endpoint-A hosting + lifecycle routing (12-3b-ii), the Event Log
-//! writer, DACL re-derivation and the safe-mode wiring for version
-//! incompatibility (12-3c) — IPC-CONTRACT §1 service mode.
+//! `aeris-core.exe service`, logs registrations to stderr) and
+//! endpoint-A hosting landed with slice 12-3b-ii (the service-mode
+//! split: lifecycle methods route to the core through B;
+//! config/profile/rules stay local — the service hosts the
+//! `ProfileStore`); still open: the Event Log writer, DACL
+//! re-derivation and the safe-mode wiring for version incompatibility
+//! (12-3c) — IPC-CONTRACT §1 service mode.
 
 pub mod policy;
 pub mod supervisor;

@@ -315,6 +315,23 @@ impl Drop for CoreChannelServer {
     }
 }
 
+/// The lifecycle-forwarding seam (slice 12-3b-ii): endpoint B IS the
+/// forwarder in service mode — `IpcServer` routes the §8.1 lifecycle
+/// methods (`core.ping`/`status.get`/`core.shutdown`) through
+/// [`CoreChannelServer::issue_command`]. The capability gates ran
+/// BEFORE dispatch (contract §1 п.4 — no bypass on the forwarding
+/// path); the command deadline is bounded by the caller (`Timeout`).
+impl crate::dispatch::CoreForward for CoreChannelServer {
+    fn forward(
+        &self,
+        method: &str,
+        params: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, IpcError> {
+        self.issue_command(method, params.clone(), timeout)
+    }
+}
+
 /// Lock helper with poison recovery (the state machines are the truth,
 /// never the lock — the core_root/ipc_status precedent).
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
