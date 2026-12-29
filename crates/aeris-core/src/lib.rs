@@ -1,6 +1,11 @@
 //! C.7d3/C.7d4: the aeris-core library surface — the reusable
 //! components the CLI binary and the threaded runtime consume.
 //!
+//! - [`assembly`]: the config→routing adapter (11-1a, D-45) — the
+//!   document surfaces (chain, rule-provider set, sub-rule sets, group
+//!   set) assembled with the ordering discipline (enabled user rules
+//!   first), the deferral reports (provider vehicles, group fields) and
+//!   the geodata injection point.
 //! - [`tun_command`]: the `YAML → RawTunConfig → TunConfig → wiring →
 //!   политика` derivation behind the `aeris tun plan` diagnostic.
 //! - [`tun_pipeline`]: the synchronous payload pipeline bridging the
@@ -50,6 +55,11 @@ mod console_ctrl;
 // console_ctrl precedent keeps the crate cross-compilable).
 #[cfg(windows)]
 mod boot_clock;
+// 11-1a (D-45): the config→routing adapter — the document→chain/
+// provider/group assembly for the stage-11 runtime composition
+// (platform-neutral: pure data mapping, no I/O — the tun_pipeline
+// precedent).
+pub mod assembly;
 pub mod log;
 pub mod tun_bridge;
 pub mod tun_command;

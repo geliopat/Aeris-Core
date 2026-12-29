@@ -475,6 +475,29 @@ impl ConfigDocument {
             .and_then(Value::as_object)
     }
 
+    /// The raw `proxy-groups[]` array as parsed, or `None` when
+    /// absent/not an array (11-1a: the routing adapter consumes it —
+    /// the `proxies()` precedent). Performs no validation and applies
+    /// no defaults; [`ConfigDocument::check`] must run first in the
+    /// production composition (it validates each entry: name/type,
+    /// health fields, member references, the dependency graph).
+    pub fn proxy_groups(&self) -> Option<&[Value]> {
+        self.parsed
+            .get("proxy-groups")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+    }
+
+    /// The raw `sub-rules` map (set name → rule lines), or `None` when
+    /// absent, not a map, or explicitly null (11-1a: the routing adapter
+    /// consumes it — the `rule_providers()` precedent, an explicit null
+    /// reads as no sets). Performs no validation: the section is
+    /// outside the checked set (CFG-01), so the consumer owns the entry
+    /// shape (fail-closed).
+    pub fn sub_rules(&self) -> Option<&Map<String, Value>> {
+        self.parsed.get("sub-rules").and_then(Value::as_object)
+    }
+
     // -- Lazy reload/geo accessors (stage 8 п.4) ---------------------------
     //
     // These expose already-decoded raw values for the reload/geo integration
