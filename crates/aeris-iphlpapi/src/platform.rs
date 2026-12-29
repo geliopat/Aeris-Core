@@ -71,6 +71,10 @@ pub enum IphlpapiError {
     /// code (12-8a interface-change notifications).
     #[error("platform: interface-change subscription failed (Win32 code {0})")]
     SubscribeInterfaceChange(i32),
+    /// `GetBestInterfaceEx` failed with a Win32 error code
+    /// (12-12a-i source binding: the physical-interface probe).
+    #[error("platform: GetBestInterfaceEx failed (Win32 code {0})")]
+    BestInterface(i32),
     /// The notification bridge capacity is zero (fail-closed input
     /// validation — the bounded-queue discipline needs a real bound).
     #[error("platform: interface-change bridge capacity must be positive")]
@@ -243,6 +247,62 @@ pub fn adapters() -> Result<Vec<AdapterInfo>, IphlpapiError> {
         cursor = aa.Next;
     }
     Ok(out)
+}
+
+/// The best (route-table) interface index for a destination address
+/// (12-12a-i source binding: the physical-interface probe — the
+/// DIRECT-leg bind resolves the outgoing interface per destination;
+/// the exclusion/domain decisions stay on the domain side).
+///
+/// Windows: live `GetBestInterfaceEx` (readable without admin rights —
+/// the C.7d4a precedent). Other targets: the lib root swaps in the
+/// fail-closed stub, so this function never compiles elsewhere.
+pub fn best_interface(addr: std::net::IpAddr) -> Result<u32, IphlpapiError> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::GetBestInterfaceEx;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    const NO_ERROR: u32 = 0;
+
+    // The Winsock sockaddr grammar laid out by hand (the aeris-dns
+    // dhcp.rs:403-409 precedent — layout verified there): family
+    // u16 LE first, then the port/flowinfo fields, then the network-
+    // order address bytes, then the zeroed remainder. The v4 shape is
+    // 16 bytes (SOCKADDR_IN: family + port + 4 address + 8 zero — the
+    // address rides offset 4..8), the v6 shape 28 (SOCKADDR_IN6:
+    // family + port + flowinfo + 16 address + scope — the address
+    // rides offset 8..24).
+    let (family, address): (u16, Vec<u8>) = match addr {
+        std::net::IpAddr::V4(v4) => (AF_INET, {
+            let mut bytes = Vec::with_capacity(14);
+            bytes.extend_from_slice(&[0u8; 2]); // the port field (zero)
+            bytes.extend_from_slice(&v4.octets());
+            bytes.extend_from_slice(&[0u8; 8]); // the sin_zero pad
+            bytes
+        }),
+        std::net::IpAddr::V6(v6) => (AF_INET6, {
+            let mut bytes = Vec::with_capacity(26);
+            bytes.extend_from_slice(&[0u8; 2]); // the port field (zero)
+            bytes.extend_from_slice(&[0u8; 4]); // the flowinfo field (zero)
+            bytes.extend_from_slice(&v6.octets());
+            bytes.extend_from_slice(&[0u8; 4]); // the scope id (zero)
+            bytes
+        }),
+    };
+    let mut buffer = vec![0u8; 2 + address.len()];
+    buffer[..2].copy_from_slice(&family.to_ne_bytes());
+    buffer[2..].copy_from_slice(&address);
+
+    let mut if_index = 0u32;
+    // SAFETY: `buffer` outlives the call and lays out the Winsock
+    // SOCKADDR/SOCKADDR_IN6 contract (family first, network-order
+    // address, zeroed remainder); the API writes at most 4 bytes into
+    // `if_index` (Win32 contract).
+    let ret = unsafe { GetBestInterfaceEx(buffer.as_ptr().cast(), &mut if_index) };
+    if ret == NO_ERROR {
+        Ok(if_index)
+    } else {
+        Err(IphlpapiError::BestInterface(ret as i32))
+    }
 }
 
 /// Full adapter enumeration with the unicast address chain
@@ -1397,6 +1457,43 @@ mod tests {
             assert_eq!(a.if_index, b.if_index);
             assert_eq!(a.oper_up, b.oper_up);
         }
+    }
+
+    #[test]
+    fn best_interface_resolves_a_live_destination() {
+        // 12-12a-i: the route-table probe on the dev machine (no admin
+        // rights). The destination is a live unicast address of an
+        // enumerated adapter (every Windows host with networking has
+        // one — the loopback pseudo-route is NOT a reliable probe
+        // destination: GetBestInterfaceEx refuses it with 1231);
+        // structural invariants only — the exact index is
+        // environment-defined.
+        let destination = adapters_full()
+            .expect("full walk")
+            .iter()
+            .find_map(|adapter| {
+                adapter.unicast.iter().find_map(|record| {
+                    (record.family == 2 && record.addr.len() == 4).then(|| {
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::from([
+                            record.addr[0],
+                            record.addr[1],
+                            record.addr[2],
+                            record.addr[3],
+                        ]))
+                    })
+                })
+            })
+            .expect("a live unicast v4 address exists on the host");
+        let idx = best_interface(destination)
+            .unwrap_or_else(|error| panic!("the live destination {destination} resolves: {error}"));
+        assert_ne!(idx, 0, "a resolved index is never zero");
+        // The resolved index names a real enumerated adapter (the
+        // domain-side exclusion maps indices through adapters()).
+        let named = adapters()
+            .expect("adapter walk")
+            .iter()
+            .any(|a| a.if_index == idx);
+        assert!(named, "the best interface names an enumerated adapter");
     }
 
     #[test]

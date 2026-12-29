@@ -107,6 +107,11 @@ windows-sys = { version = "=0.101.0", default-features = false, features = [
     # rides the EXISTING pinned node (zero new graph nodes — the
     # console_ctrl precedent).
     "Win32_System_Threading",
+    # 12-12a-i (стадия 4): the contained raw winsock calls of the
+    # bound DIRECT dialer (socket/setsockopt IP_UNICAST_IF/
+    # ioctlsocket/WSAPoll — the aeris-dns dhcp.rs precedent); rides
+    # the EXISTING pinned node (zero new graph nodes).
+    "Win32_Networking_WinSock",
 ] }
 # A8.4: the `aeris tun wg` command resolves the wintun library itself
 # (env override → beside-exe → loader default) and starts the device

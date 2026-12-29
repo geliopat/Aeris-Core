@@ -33,6 +33,10 @@
 //!
 //! - Enumeration ([`adapters`]) is readable without admin rights
 //!   (the C.7d4a slice).
+//! - Route-table probe ([`best_interface`], 12-12a-i source binding):
+//!   the best interface index for a destination address
+//!   (`GetBestInterfaceEx` — readable without admin rights; the
+//!   exclusion/domain decisions stay on the domain side).
 //! - Interface CONFIGURATION (addresses/DNS/NLMTU/routes via
 //!   `iphlpapi`, the C.7d lifecycle slice's second half) joins with
 //!   C.7d4c: [`set_unicast_address`], [`delete_unicast_address`],
@@ -57,9 +61,10 @@ mod platform;
 #[cfg(windows)]
 pub use platform::{
     AdapterFullInfo, AdapterInfo, InterfaceChangeNotifier, IphlpapiError, TcpRowV4, TcpRowV6,
-    UdpRowV4, UdpRowV6, UnicastAddrInfo, adapters, adapters_full, add_route, delete_route,
-    delete_unicast_address, process_image_path, set_interface_dns, set_interface_nlmtu,
-    set_unicast_address, tcp_table_v4, tcp_table_v6, udp_table_v4, udp_table_v6,
+    UdpRowV4, UdpRowV6, UnicastAddrInfo, adapters, adapters_full, add_route, best_interface,
+    delete_route, delete_unicast_address, process_image_path, set_interface_dns,
+    set_interface_nlmtu, set_unicast_address, tcp_table_v4, tcp_table_v6, udp_table_v4,
+    udp_table_v6,
 };
 
 /// Non-Windows targets: the fail-closed stub surface (Aeris ships
@@ -67,9 +72,10 @@ pub use platform::{
 #[cfg(not(windows))]
 pub use platform_stub::{
     AdapterFullInfo, AdapterInfo, InterfaceChangeNotifier, IphlpapiError, TcpRowV4, TcpRowV6,
-    UdpRowV4, UdpRowV6, UnicastAddrInfo, adapters, adapters_full, add_route, delete_route,
-    delete_unicast_address, process_image_path, set_interface_dns, set_interface_nlmtu,
-    set_unicast_address, tcp_table_v4, tcp_table_v6, udp_table_v4, udp_table_v6,
+    UdpRowV4, UdpRowV6, UnicastAddrInfo, adapters, adapters_full, add_route, best_interface,
+    delete_route, delete_unicast_address, process_image_path, set_interface_dns,
+    set_interface_nlmtu, set_unicast_address, tcp_table_v4, tcp_table_v6, udp_table_v4,
+    udp_table_v6,
 };
 
 #[cfg(not(windows))]
@@ -183,11 +189,13 @@ mod platform_stub {
         /// An interface identifier conversion failed.
         #[error("platform: interface identifier conversion failed (Win32 code {0})")]
         ConvertIdentifier(i32),
-        /// The interface-change subscription failed (unreachable on the
-        /// stub — the variant keeps the cross-target grammar
-        /// exhaustive).
+        /// `NotifyIpInterfaceChange` registration failed.
         #[error("platform: interface-change subscription failed (Win32 code {0})")]
         SubscribeInterfaceChange(i32),
+        /// `GetBestInterfaceEx` failed (unreachable on the stub — the
+        /// variant keeps the cross-target grammar exhaustive).
+        #[error("platform: GetBestInterfaceEx failed (Win32 code {0})")]
+        BestInterface(i32),
         /// The notification bridge capacity is zero.
         #[error("platform: interface-change bridge capacity must be positive")]
         InvalidCapacity,
@@ -224,6 +232,13 @@ mod platform_stub {
     /// Enumerate network adapters. Non-Windows: always refuses
     /// fail-closed.
     pub fn adapters() -> Result<Vec<AdapterInfo>, IphlpapiError> {
+        Err(IphlpapiError::Unsupported)
+    }
+
+    /// The best (route-table) interface index for a destination
+    /// (12-12a-i source binding probe). Non-Windows: always refuses
+    /// fail-closed.
+    pub fn best_interface(_addr: IpAddr) -> Result<u32, IphlpapiError> {
         Err(IphlpapiError::Unsupported)
     }
 

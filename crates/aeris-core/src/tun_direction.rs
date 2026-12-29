@@ -63,7 +63,6 @@ use aeris_tun::{
     TcpTerminator, WfpRuntimeSession, WintunTunDevice, resolve_device_name,
 };
 
-use crate::direct_leg::SystemDirectDialer;
 use crate::dns_bundle::compose_resolver_injections;
 use crate::dns_config::map_from_document;
 use crate::dns_pipeline::assemble_dns;
@@ -284,6 +283,13 @@ fn run_session(
     let runtime =
         tokio::runtime::Runtime::new().map_err(|_| "the async runtime unavailable".to_owned())?;
     let dialer = VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls);
+    // The DIRECT leg rides the BOUND dialer (12-12a-i — mihomo
+    // parity: the physical-interface bind + the non-blocking
+    // connect); the lookback guard excludes the TUN device name.
+    let direct = crate::direct_leg::BoundDirectDialer::new(
+        crate::direct_leg::SystemSourceProbe,
+        device_name.clone(),
+    );
 
     // (5) The session + the drive (драйвер 12-12-ii — дисциплина
     // слива в нём: адаптер ПОСЛЕДНЕЕ).
@@ -296,7 +302,7 @@ fn run_session(
         routing.chain,
         routing.groups,
         dialer,
-        SystemDirectDialer,
+        direct,
         // The observer seam — отдельный под-срез (граница модуля).
         None,
     );
