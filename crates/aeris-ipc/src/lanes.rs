@@ -24,7 +24,8 @@ impl Lane {
             | streams::ERRORS
             | streams::CONFIG
             | streams::EVENTS_DROPPED
-            | streams::CORE_UNAVAILABLE => Lane::Control,
+            | streams::CORE_UNAVAILABLE
+            | streams::SESSION_RESET => Lane::Control,
             _ => Lane::Bulk,
         }
     }
@@ -254,7 +255,9 @@ mod tests {
         assert_eq!(Lane::of(streams::CONFIG), Lane::Control);
         assert_eq!(Lane::of(streams::TRAFFIC), Lane::Bulk);
         assert_eq!(Lane::of(streams::AGGREGATES), Lane::Bulk);
-        // Session-level events ride the control lane (slice 12-3c-i).
+        // Session-level events ride the control lane (slice 12-3c-i,
+        // 12-3c-ii).
         assert_eq!(Lane::of(streams::CORE_UNAVAILABLE), Lane::Control);
+        assert_eq!(Lane::of(streams::SESSION_RESET), Lane::Control);
     }
 }

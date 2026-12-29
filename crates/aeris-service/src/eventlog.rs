@@ -54,6 +54,10 @@ pub enum ServiceEvent {
     /// Endpoint B rejected a core worker for version incompatibility
     /// (IPC-CONTRACT §7 — the safe-cycle wiring reads the reason).
     VersionMismatch { reason: String },
+    /// The endpoint-A DACL was re-derived after a console-session change
+    /// (contract §2, slice 12-3c-ii): client sessions were closed with
+    /// the `session.reset` event.
+    DaclRederived,
 }
 
 impl ServiceEvent {
@@ -110,6 +114,15 @@ impl ServiceEvent {
                 EVENTLOG_ERROR_TYPE,
                 1007,
                 vec![format!("endpoint B rejected the core: {reason}")],
+            ),
+            Self::DaclRederived => (
+                EVENTLOG_INFORMATION_TYPE,
+                1008,
+                vec![
+                    "endpoint A DACL re-derived after a console-session change; client \
+                     sessions closed with the session.reset event."
+                        .to_owned(),
+                ],
             ),
         }
     }
@@ -205,6 +218,7 @@ mod tests {
                 1007,
                 EVENTLOG_ERROR_TYPE,
             ),
+            (ServiceEvent::DaclRederived, 1008, EVENTLOG_INFORMATION_TYPE),
         ];
         for (event, id, event_type) in cases {
             let (rendered_type, rendered_id, strings) = event.render();

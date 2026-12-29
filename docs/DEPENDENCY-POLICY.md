@@ -864,3 +864,14 @@ SCM-путь службы).
 - `cargo deny check` (advisories/bans/licenses/sources) — см. гейты
   подсреза 12-3c-i (журнал `handoff-A43/plan_stage12.md`).
 
+## Подсрез 12-3c-ii: НОЛЬ новых узлов/рёбер/фич
+
+Наблюдатель пересчёта DACL (консольная сессия → `session.reset`)
+построен на POLLING существующего источника
+(`aeris_ipc::winpipe::console_user_sid` — WTS-вызовы уже скомпилированы
+в `aeris-ipc`), а не на WTS message-window: новых фич windows-sys
+(`Win32_System_RemoteDesktop`/`Win32_UI_WindowsAndMessaging` из
+предварительного плана НЕ потребовались), новых зависимостей нет.
+Обоснование выбора — журнал `handoff-A43/plan_stage12.md` (секция
+12-3c-ii). `cargo deny check` — см. гейты подсреза.
+

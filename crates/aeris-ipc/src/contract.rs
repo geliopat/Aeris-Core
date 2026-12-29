@@ -441,6 +441,12 @@ pub mod streams {
     /// `events.dropped` it sits OUTSIDE the subscription allowlist:
     /// the delivery is unconditional (session-level, not component).
     pub const CORE_UNAVAILABLE: &str = "core.unavailable";
+    /// Session-level event: the service re-derived the endpoint-A DACL
+    /// after a console-session change (contract §2, slice 12-3c-ii).
+    /// Delivered to every HANDSHAKED session, then the sessions close —
+    /// clients reconnect against the re-derived DACL. Like
+    /// `core.unavailable` it sits OUTSIDE the subscription allowlist.
+    pub const SESSION_RESET: &str = "session.reset";
 
     /// Streams a client may subscribe to in contract v1.
     pub const ALL: &[&str] = &[STATUS, ERRORS, CONFIG, TRAFFIC, AGGREGATES];

@@ -108,6 +108,21 @@ struct ServerShared {
     /// delivered to ALL subscribers of the `config` stream — not only to
     /// the mutator's session.
     subscribers: Mutex<Vec<Arc<SubscriberEntry>>>,
+    /// Endpoint-A DACL state (slice 12-3c-ii): the live SDDL plus the IDLE
+    /// listening instances by accept-thread slot, so
+    /// [`IpcServer::rederive_dacl`] can force instance recreation on a
+    /// console-session change (contract §2).
+    dacl: Mutex<DaclState>,
+}
+
+/// Endpoint-A DACL state (slice 12-3c-ii). A slot holds `Some` ONLY while
+/// its accept thread waits for a connection (an idle instance); busy
+/// instances serve sessions and are closed through their session queues
+/// (`close_sessions_with_event`), so they are deliberately NOT registered
+/// here — forcing their close would drop the `session.reset` delivery race.
+struct DaclState {
+    sddl: String,
+    pipes: Vec<Option<Arc<ServerPipe>>>,
 }
 
 /// One session's broadcast handles (D-61): the event queue, its live
@@ -169,19 +184,22 @@ impl IpcServer {
             },
             max_inflight: options.max_inflight,
             subscribers: Mutex::new(Vec::new()),
+            dacl: Mutex::new(DaclState {
+                sddl,
+                pipes: (0..options.instance_count.max(1)).map(|_| None).collect(),
+            }),
         });
 
         let mut handles = Vec::with_capacity(options.instance_count);
-        for _ in 0..options.instance_count {
+        for slot in 0..options.instance_count.max(1) {
             let name = options.pipe_name.clone();
-            let sddl = sddl.clone();
             let shared = Arc::clone(&shared);
             let shutdown = Arc::clone(&shutdown);
             let max_instances = options.instance_count.max(1) as u32;
             let handle = std::thread::Builder::new()
                 .stack_size(256 * 1024)
                 .spawn(move || {
-                    accept_loop(name, sddl, max_instances, shared, shutdown);
+                    accept_loop(name, slot, max_instances, shared, shutdown);
                 })
                 .map_err(|_| IpcError::new(ErrorCode::Internal, "cannot start accept thread"))?;
             handles.push(handle);
@@ -236,6 +254,45 @@ impl IpcServer {
             entry.queue.close();
         }
     }
+
+    /// Re-derives the endpoint-A DACL (contract §2 — console-session
+    /// change; slice 12-3c-ii). No-op when the SDDL is unchanged.
+    ///
+    /// On change (in order):
+    /// 1. every IDLE listening instance is asked to close — its accept
+    ///    wait polls `is_closed` (bounded wake-up) and the accept thread
+    ///    recreates it with the new SDDL;
+    /// 2. every client session is closed with the session-level
+    ///    `session.reset` event (§2: «открытые сессии клиентов
+    ///    закрываются с событием `session.reset`» — clients reconnect
+    ///    against the re-derived DACL).
+    ///
+    /// BUSY instances need no forcing: their sessions end through the
+    /// queue close above, and the accept thread recreates the instance
+    /// when the session finishes (their slots are unregistered while
+    /// busy — see [`DaclState`]).
+    pub fn rederive_dacl(&self, new_sddl: &str) {
+        {
+            let mut dacl = self.shared.dacl.lock().expect("dacl");
+            if dacl.sddl == new_sddl {
+                return;
+            }
+            dacl.sddl = new_sddl.to_owned();
+        }
+        // Force the idle instances to recreate (they are the only ones
+        // blocked in the accept wait; busy slots are not registered).
+        let idle: Vec<Arc<ServerPipe>> = {
+            let dacl = self.shared.dacl.lock().expect("dacl");
+            dacl.pipes.iter().filter_map(|cell| cell.clone()).collect()
+        };
+        for pipe in idle {
+            pipe.request_close();
+        }
+        self.close_sessions_with_event(
+            streams::SESSION_RESET,
+            &json!({ "reason": "console session changed" }),
+        );
+    }
 }
 
 impl Drop for IpcServer {
@@ -246,25 +303,49 @@ impl Drop for IpcServer {
 
 fn accept_loop(
     name: String,
-    sddl: String,
+    slot: usize,
     max_instances: u32,
     shared: Arc<ServerShared>,
     shutdown: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
+        // The DACL is re-read EVERY iteration (slice 12-3c-ii): a
+        // re-derivation forces the idle instances to recreate, so the
+        // fresh SDDL always applies to the next instance creation.
+        let sddl = {
+            let dacl = shared.dacl.lock().expect("dacl");
+            dacl.sddl.clone()
+        };
         let pipe = match create_server_pipe(&name, &sddl, max_instances) {
-            Ok(pipe) => pipe,
+            Ok(pipe) => Arc::new(pipe),
             Err(_) => {
                 std::thread::sleep(RETRY_DELAY);
                 continue;
             }
         };
-        if accept_connection(&pipe, &shutdown).is_err() {
+        // Register the IDLE instance so `rederive_dacl` can force a
+        // recreation (the accept wait polls `is_closed` every
+        // ACCEPT_POLL_MS). Unregistered while busy: busy instances are
+        // closed through their session queues instead.
+        {
+            let mut dacl = shared.dacl.lock().expect("dacl");
+            if let Some(cell) = dacl.pipes.get_mut(slot) {
+                *cell = Some(Arc::clone(&pipe));
+            }
+        }
+        let accepted = accept_connection(&pipe, &shutdown);
+        {
+            let mut dacl = shared.dacl.lock().expect("dacl");
+            if let Some(cell) = dacl.pipes.get_mut(slot) {
+                *cell = None;
+            }
+        }
+        if accepted.is_err() {
             std::thread::sleep(RETRY_DELAY);
             continue;
         }
         let (done_tx, done_rx) = mpsc::channel::<()>();
-        let session_pipe = Arc::new(pipe);
+        let session_pipe = Arc::clone(&pipe);
         let session_shared = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .stack_size(512 * 1024)

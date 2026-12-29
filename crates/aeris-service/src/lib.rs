@@ -17,6 +17,10 @@
 //!   incompatibility halts the safe cycle without spending the budget);
 //! - [`eventlog`] (Windows only) — the service Event Log channel
 //!   (slice 12-3c-i): pure event rendering + honest stderr fallback;
+//! - [`dacl_watch`] — pure DACL re-derivation state machine
+//!   (slice 12-3c-ii): WHEN a console-session change is real enough to
+//!   re-derive the endpoint-A DACL (stability threshold against
+//!   transient flaps);
 //! - [`scm`] (Windows only) — ServiceMain/dispatcher/control-handler FFI
 //!   over `windows-sys` (already pinned in the graph; no new nodes) +
 //!   endpoint-B/A hosting, the core watch (`core.unavailable` session
@@ -25,12 +29,14 @@
 //! Honest skeleton status: endpoint-B hosting landed with slice 12-3b,
 //! endpoint-A hosting with slice 12-3b-ii (the service-mode split:
 //! lifecycle methods route to the core through B; config/profile/rules
-//! stay local — the service hosts the `ProfileStore`), and the service
+//! stay local — the service hosts the `ProfileStore`), the service
 //! observability/recovery cluster with slice 12-3c-i (Event Log,
-//! `core.unavailable`, §7 safe-cycle wiring). Still open (12-3c-ii /
-//! 12-3c-iii): DACL re-derivation (WTS) and the live ELEVATED gate —
+//! `core.unavailable`, §7 safe-cycle wiring) and the DACL
+//! re-derivation with slice 12-3c-ii (console-session watcher →
+//! `session.reset`). Still open (12-3c-iii): the live ELEVATED gate —
 //! IPC-CONTRACT §1 service mode.
 
+pub mod dacl_watch;
 pub mod policy;
 pub mod supervisor;
 

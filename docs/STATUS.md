@@ -4676,3 +4676,55 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
 - **Далее:** 12-3c-ii (DACL-пересчёт WTS + `session.reset` +
   проверка сериализации) → 12-3c-iii (живой ELEVATED-гейт).
 
+## 29.12.2026 — 12-3c-ii: DACL-пересчёт (консольная сессия) + `session.reset` + проверка сериализации
+
+- **Что сделано:** при смене консольной сессии служба перевычисляет
+  DACL endpoint A и пересоздаёт pipe; открытые клиентские сессии
+  закрываются сесси-уровневым событием `session.reset` (тот же
+  механизм, что `core.unavailable`: вне allowlist подписки,
+  control-полоса, пер-сессияный seq; пре-handshake закрываются без
+  кадра — решение A 12-3c-i). `aeris-ipc`: `streams::SESSION_RESET` +
+  полоса (+тест); `api_dacl_sddl_for(Option<&str>)` — конструктор
+  DACL для заданного SID (переиспользование без дублей);
+  `ServerShared.dacl` (SDDL + слоты IDLE-инстансов); `accept_loop`
+  перечитывает SDDL каждую итерацию; `IpcServer::rederive_dacl` —
+  no-op при неизменном SDDL, принудительное закрытие простоя
+  (accept-wait поллит `is_closed` ≤250 мс → пересоздание с новым
+  SDDL) + закрытие сессий событием; BUSY-инстансы в слотах не
+  зарегистрированы (конфликта принудительного закрытия и доставки
+  события нет). `aeris-service`: чистая `DaclWatcher` (порог
+  стабилизации `STABLE_OBSERVATIONS=2` — транзиентный флап
+  логон/логаут не жжёт сессии; A/B/A/B не срабатывает; 6 тестов) +
+  `spawn_dacl_watch` (полл 1 с, STOP_REQUESTED, Event Log 1008);
+  проводка после `spawn_core_watch`; ТОЛЬКО SCM-режим. **Дизайн:**
+  POLLING вместо WTS message-window — служба в сессии 0,
+  кросс-сессийная доставка `WM_WTSSESSION_CHANGE` документированно
+  не гарантирована; поллинг — тот же источник (`console_user_sid`),
+  что и начальный DACL; НОЛЬ новых фич/узлов/рёбер
+  (DEPENDENCY-POLICY). **Проверка сериализации** (подтверждена
+  кодом): B — одна сессия воркера + один in-flight (`RateLimited`) +
+  `write_lock`; A — bounded per-session in-flight + атомарные
+  мутации `ProfileStore` (generation-conflict); SCM — однопоточное
+  владение ребёнком; задокументировано в IPC-CONTRACT §6.
+- **Тесты:** aeris-ipc +3 интеграционных (`tests/dacl_rederive.rs`:
+  событие + закрытие handshaked-сессии; блокировка endpoint для
+  новых коннектов в окне пересоздания — терминален только
+  `PermissionDenied`, транзиентные `NotFound`/`RateLimited`/`Io` —
+  поллинг продолжается; no-op при неизменном SDDL); aeris-service
+  29 (+6 `DaclWatcher`); полный `cargo test --locked` — 0 failed.
+  NOTE: первый прогон lock-теста упал — транзиентный `NotFound`
+  (имя pipe временно отсутствует) ошибочно считался терминальным;
+  исправлено в тесте.
+- **Доки:** IPC-CONTRACT §4 (реализация `session.reset`), §6
+  (гарантии сериализации + статус skeleton), §8.3 (строка + абзац),
+  §10, EN-резюме; DEPENDENCY-POLICY (секция 12-3c-ii); журнал
+  `handoff-A43/plan_stage12.md` (дизайн + запись).
+- **Гейты:** fmt=0; clippy --all-targets -D warnings=0; cargo test
+  --locked — 0 failed; check_docs=0; `cargo deny check` —
+  advisories/bans/licenses/sources ok.
+- **CI `0f0ed82` (12-3c-i):** dep-policy 52547810944 — SUCCESS;
+  Core CI 52547811232 — in_progress (итог подтвердить при
+  следующей проверке).
+- **Далее:** 12-3c-iii (живой ELEVATED-гейт: sc.exe-цикл,
+  CleanupGuard, живая проверка Event Log).
+

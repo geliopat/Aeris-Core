@@ -861,10 +861,19 @@ pub fn current_user_sid() -> Option<String> {
 /// console-session user. Headless (no console session): SYSTEM +
 /// Administrators only.
 pub fn default_api_dacl_sddl() -> String {
+    api_dacl_sddl_for(console_user_sid().as_deref())
+}
+
+/// The endpoint-A DACL for a GIVEN console-session user SID (slice
+/// 12-3c-ii — the service's DACL watcher re-derives on console-session
+/// change; the SID comes from a fresh observation, so the construction
+/// is separated from [`console_user_sid`]). `None` = headless behaviour
+/// (contract §2 п.3): SYSTEM + Administrators only.
+pub fn api_dacl_sddl_for(console_sid: Option<&str>) -> String {
     let mut sddl = String::from("D:(A;;GA;;;SY)(A;;GA;;;BA)");
-    if let Some(sid) = console_user_sid() {
+    if let Some(sid) = console_sid {
         sddl.push_str("(A;;GA;;;");
-        sddl.push_str(&sid);
+        sddl.push_str(sid);
         sddl.push(')');
     }
     sddl

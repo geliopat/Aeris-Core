@@ -15,9 +15,11 @@
 //! observability/recovery cluster: the Event Log channel
 //! ([`crate::eventlog`]), the `core.unavailable` session close on
 //! endpoint-B registration loss (IPC-CONTRACT §6) and the safe-cycle
-//! wiring for the §7 version incompatibility. Still open (12-3c-ii /
-//! 12-3c-iii): DACL re-derivation (WTS) and the live ELEVATED gate.
+//! wiring for the §7 version incompatibility; slice 12-3c-ii adds the
+//! console-session DACL watcher ([`crate::dacl_watch`], `session.reset`
+//! — IPC-CONTRACT §2). Still open (12-3c-iii): the live ELEVATED gate.
 
+use crate::dacl_watch::DaclWatcher;
 use crate::eventlog::{ServiceEvent, report};
 use crate::policy::{RestartPolicy, SupervisorAction};
 use crate::supervisor::{RealLauncher, SupervisorHooks, SupervisorOutcome, run};
@@ -27,6 +29,7 @@ use aeris_ipc::contract::streams;
 use aeris_ipc::core_channel::{CoreChannelOptions, CoreChannelServer, CoreRegistration};
 use aeris_ipc::dispatch::CoreForward;
 use aeris_ipc::server::{IpcServer, ServerOptions};
+use aeris_ipc::winpipe::{api_dacl_sddl_for, console_user_sid};
 use serde_json::json;
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -69,6 +72,11 @@ const EXIT_SAFE_MODE: u32 = 31;
 /// config-file loading lands (CONFIGURATION — a later stage). No real
 /// credentials or endpoints (the aeris-ipc demo-server precedent).
 const SKELETON_CONFIG: &str = "mode: rule\nmixed-port: 7890\n";
+
+/// Console-session observation cadence for the DACL watcher (slice
+/// 12-3c-ii; the stability threshold in [`DaclWatcher`] decides when a
+/// change is real — ~2 s worst case, the contract pins no latency).
+const DACL_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Builds the service's local [`ProfileStore`] (slice 12-3b-ii): the
 /// skeleton initial profile. Errors are diagnostic strings (no secrets —
@@ -177,6 +185,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         // launch (it must see the first registration).
         report(&ServiceEvent::ServiceStarted);
         spawn_core_watch(Arc::clone(&core_channel), Arc::clone(&api_server));
+        // The DACL watcher starts with the bootstrap (slice 12-3c-ii):
+        // it observes the console-session source and re-derives endpoint
+        // A on a stabilized change (contract §2).
+        spawn_dacl_watch(Arc::clone(&api_server));
 
         let mut launcher = match RealLauncher::beside_self() {
             // Slice 12-3b: the core child runs in endpoint-B worker
@@ -430,6 +442,38 @@ fn spawn_core_watch(channel: Arc<CoreChannelServer>, api_server: Arc<IpcServer>)
                 }
             }
             std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+/// Watches the console-session DACL source and re-derives endpoint A
+/// (contract §2, slice 12-3c-ii): on a STABILIZED change of the
+/// console-session SDDL (the pure [`DaclWatcher`] machine) the server
+/// re-derives its DACL — idle instances recreate with the new SDDL,
+/// client sessions close with the `session.reset` event — and the
+/// change goes to the Event Log. Detached like the core watch (the
+/// service process owns its lifetime), but it honors the stop flag: a
+/// re-derivation after the service stopped would be noise.
+fn spawn_dacl_watch(api_server: Arc<IpcServer>) {
+    std::thread::spawn(move || {
+        let observe = || api_dacl_sddl_for(console_user_sid().as_deref());
+        // The machine starts from the CURRENT observation: if the console
+        // session changed between the server bootstrap and this thread
+        // start, the first stabilized observations re-derive correctly.
+        let mut watch = DaclWatcher::new(observe());
+        while !STOP_REQUESTED.load(Ordering::Relaxed) {
+            std::thread::sleep(DACL_WATCH_INTERVAL);
+            if STOP_REQUESTED.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(sddl) = watch.observe(&observe()) {
+                eprintln!(
+                    "aeris-svc: console session changed — endpoint A DACL re-derived, \
+                     client sessions closed with session.reset"
+                );
+                report(&ServiceEvent::DaclRederived);
+                api_server.rederive_dacl(&sddl);
+            }
         }
     });
 }
