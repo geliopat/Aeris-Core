@@ -141,6 +141,10 @@ pub mod deferred_apply;
 // hostname resolution + the handle ownership/recreation cycle ride
 // этап 12 (the service runtime — план-риск #5).
 pub mod ntp_hub;
+
+/// 12-6b — the NTP runtime wiring: the handle owner machine + the
+/// system resolution + the detached owner thread (12-6b PROJECT).
+pub mod ntp_runtime;
 // 11-1b (P3-E): the lifecycle composition root — the independent
 // VPN/DNS/DPI cycles (SPEC §4:43), the operation serialization
 // (ARCHITECTURE §1), the state machine + the best-effort shutdown

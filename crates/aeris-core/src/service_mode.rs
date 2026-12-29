@@ -55,6 +55,7 @@
 //! - The worker issues no beats (`Ping`); the service's `Pong` answers
 //!   are ignored defensively.
 
+use crate::ntp_hub::NtpSettings;
 use crate::runtime_host::RuntimeHost;
 use aeris_ipc::client::{ClientOptions, IpcClient};
 use aeris_ipc::contract::{
@@ -110,6 +111,28 @@ fn run_on(pipe_name: &str) -> ExitCode {
     // The runtime host (12-6a) owns the pushed config snapshot for the
     // whole session — the worker's side of the service↔core config flow.
     let host = RuntimeHost::new();
+    // The NTP direction (12-6b): the detached owner thread with its
+    // own tokio runtime; the sync-push settings drift over the
+    // channel (the dispatch never waits on the resolution).
+    let (ntp_sink, ntp_owner) = crate::ntp_runtime::spawn_owner_thread();
+    let code = dispatch_loop(&mut client, &host, &ntp_sink);
+    // The worker exit closes the owner thread: the handle is stopped
+    // with the offset reset awaited (the parity deferred SetOffset(0)),
+    // then the thread is joined.
+    drop(ntp_sink);
+    let _ = ntp_owner.join();
+    code
+}
+
+/// The dispatch loop (the session until endpoint B ends): the honest
+/// commands of the worker subset; after a SUCCESSFUL `core.config.sync`
+/// the NTP direction is fed (12-6b — the snapshot already landed in the
+/// host, the settings travel to the owner thread).
+fn dispatch_loop(
+    client: &mut IpcClient,
+    host: &RuntimeHost,
+    ntp_sink: &std::sync::mpsc::Sender<NtpSettings>,
+) -> ExitCode {
     loop {
         match client.next_server_message() {
             Ok(ServerMessage::Command {
@@ -118,7 +141,15 @@ fn run_on(pipe_name: &str) -> ExitCode {
                 params,
             }) => {
                 let graceful = method == methods::CORE_SHUTDOWN;
-                let answer = match dispatch_command(&host, &method, &params) {
+                let result = dispatch_command(host, &method, &params);
+                // NTP-направление (12-6b): после УСПЕШНОГО синх-пуша
+                // — извлечение настроек и отправка владельцу.
+                //KANAL-мгновенный: резолв НЕ блокирует диспетч
+                // (дедлайн `issue_command` 5 с на стороне службы).
+                if method == CORE_CONFIG_SYNC_METHOD && result.is_ok() {
+                    forward_ntp_settings(host, ntp_sink);
+                }
+                let answer = match result {
                     Ok(value) => ClientMessage::command_result_ok(correlation_id, value),
                     Err(error) => ClientMessage::command_result_err(correlation_id, error),
                 };
@@ -149,6 +180,37 @@ fn run_on(pipe_name: &str) -> ExitCode {
                 eprintln!("aeris-core: service mode endpoint B session ended: {error}");
                 return ExitCode::FAILURE;
             }
+        }
+    }
+}
+
+/// The NTP direction feed (12-6b): the applied document → the typed
+/// settings → the owner thread. A factory failure is STRUCTURAL
+/// diagnostics only (field paths, never values — the envelope
+/// discipline): the snapshot already landed, the NTP direction drifts
+/// until the next change. The send failure is the closed channel (the
+/// worker exit races the last answer) — never the answer's failure.
+fn forward_ntp_settings(host: &RuntimeHost, sink: &std::sync::mpsc::Sender<NtpSettings>) {
+    let Some(document) = host.document() else {
+        // До первого успешного пуша настроек нет (честно).
+        return;
+    };
+    forward_ntp_settings_from(&document, sink);
+}
+
+/// The document-side seam (the factory failure path is reachable in
+/// tests: the host never lets a gate-failing document through, but
+/// the seam tests the extraction contract directly).
+fn forward_ntp_settings_from(
+    document: &aeris_config::ConfigDocument,
+    sink: &std::sync::mpsc::Sender<NtpSettings>,
+) {
+    match NtpSettings::from_document(document) {
+        Ok(settings) => {
+            let _ = sink.send(settings);
+        }
+        Err(error) => {
+            eprintln!("aeris-core: ntp settings extraction failed: {error}");
         }
     }
 }
@@ -372,6 +434,60 @@ mod tests {
         .expect_err("broken document rejects");
         assert_eq!(error.code, ErrorCode::InvalidParams);
         assert_eq!(host.applied_generation(), None);
+    }
+
+    #[test]
+    fn forward_extracts_the_enabled_settings() {
+        // 12-6b: включённый документ → настройки приходят владельцу.
+        let host = RuntimeHost::new();
+        host.apply_config(
+            1,
+            "mode: rule\nntp:\n  enable: true\n  server: time.example\n  interval: 60\n",
+        )
+        .expect("apply");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        forward_ntp_settings(&host, &sender);
+        let settings = receiver.recv().expect("the owner receives the settings");
+        assert!(settings.enable);
+        assert_eq!(settings.server, "time.example");
+        assert_eq!(settings.interval_minutes, 60);
+    }
+
+    #[test]
+    fn forward_without_a_document_sends_nothing() {
+        // До первого успешного пуша шов молчит (честно: настроек нет).
+        let host = RuntimeHost::new();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        forward_ntp_settings(&host, &sender);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn forward_without_the_section_defaults_disabled() {
+        // Секция `ntp:` отсутствует → дефолты фабрики (выключено —
+        // владелец не спавнит службу; паритет отсутствующей секции).
+        let host = RuntimeHost::new();
+        host.apply_config(1, "mode: rule\n").expect("apply");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        forward_ntp_settings(&host, &sender);
+        let settings = receiver.recv().expect("the owner receives the defaults");
+        assert!(!settings.enable);
+    }
+
+    #[test]
+    fn forward_factory_failure_sends_nothing() {
+        // Провал фабрики → структурная диагностика, БЕЗ отправки
+        // (снимок уже лёг — направление дрейфует до следующего
+        // изменения). Через шов-приёмник: документ, НЕ пропустивший
+        // структурный гейт (в хосте такая форма невозможна — формы
+        // гейта и фабрики совпадают, дисциплина ntp_hub; шов
+        // тестирует контракт извлечения напрямую).
+        let document =
+            aeris_config::ConfigDocument::parse("mode: rule\nntp:\n  enable: 1\n".to_owned())
+                .expect("parse");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        forward_ntp_settings_from(&document, &sender);
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]
