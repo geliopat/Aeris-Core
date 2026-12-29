@@ -18,9 +18,15 @@
 //!    - `status.get` → the worker's honest lifecycle identity (all
 //!      modules `unavailable` until the runtime loops land;
 //!      `service.hosted: true` — the worker runs under the hosted
-//!      service). The config block is deliberately absent: config/
-//!      generation state is the service's A-side surface (12-3b-ii
-//!      composition), never the worker's;
+//!      service). The config block stays absent: the pushed snapshot
+//!      lives in the [`RuntimeHost`](crate::runtime_host) (12-6a), and
+//!      the status wire shape does not change (PROJECT decision 4 —
+//!      observability without a contract change);
+//!    - `core.config.sync` → the service pushes its current config
+//!      snapshot (`{ generation, config }`); the host parses + gates
+//!      it (fail-closed standalone) and answers `{ applied_generation }`
+//!      (12-6a — owner decision (a): the service IS the configuration
+//!      authority, the worker owns the applied snapshot);
 //!    - `core.shutdown` → `{}` answered first, then a graceful exit;
 //!    - anything else → [`ErrorCode::UnknownMethod`] (the worker
 //!      executes nothing outside its documented subset — the
@@ -43,13 +49,16 @@
 //!   the service beyond its deadline);
 //! - The runtime loops (VPN/DNS/DPI cycles) are NOT wired in this mode
 //!   yet — `status.get` reports `unavailable` honestly (the SYS-01
-//!   boundary rides 12-3c+);
+//!   boundary rides 12-3c+); the config snapshot owner
+//!   ([`RuntimeHost`](crate::runtime_host), 12-6a) holds the pushed
+//!   document — the cycles that consume it land in 12-6b+;
 //! - The worker issues no beats (`Ping`); the service's `Pong` answers
 //!   are ignored defensively.
 
+use crate::runtime_host::RuntimeHost;
 use aeris_ipc::client::{ClientOptions, IpcClient};
 use aeris_ipc::contract::{
-    CORE_REGISTER_METHOD, ClientKind, ClientMessage, ErrorCode, IpcError,
+    CORE_CONFIG_SYNC_METHOD, CORE_REGISTER_METHOD, ClientKind, ClientMessage, ErrorCode, IpcError,
     SUPPORTED_CONTRACT_VERSIONS, ServerMessage, methods,
 };
 use aeris_ipc::core_channel::CORE_PIPE_NAME;
@@ -98,6 +107,9 @@ fn run_on(pipe_name: &str) -> ExitCode {
         return ExitCode::FAILURE;
     }
     // Dispatch until the session ends (the service supervises restarts).
+    // The runtime host (12-6a) owns the pushed config snapshot for the
+    // whole session — the worker's side of the service↔core config flow.
+    let host = RuntimeHost::new();
     loop {
         match client.next_server_message() {
             Ok(ServerMessage::Command {
@@ -106,7 +118,7 @@ fn run_on(pipe_name: &str) -> ExitCode {
                 params,
             }) => {
                 let graceful = method == methods::CORE_SHUTDOWN;
-                let answer = match dispatch_command(&method, &params) {
+                let answer = match dispatch_command(&host, &method, &params) {
                     Ok(value) => ClientMessage::command_result_ok(correlation_id, value),
                     Err(error) => ClientMessage::command_result_err(correlation_id, error),
                 };
@@ -143,17 +155,44 @@ fn run_on(pipe_name: &str) -> ExitCode {
 
 /// The worker's documented command subset (the contract §4/§8
 /// discipline: nothing outside this list executes — `UnknownMethod`).
-/// Params stay ignored for the subset, mirroring the endpoint-A
-/// dispatcher (`core.ping`/`status.get`/`core.shutdown` take none).
+/// `core.ping`/`status.get`/`core.shutdown` take no params;
+/// `core.config.sync` carries `{ generation, config }` (12-6a).
 fn dispatch_command(
+    host: &RuntimeHost,
     method: &str,
-    _params: &serde_json::Value,
+    params: &serde_json::Value,
 ) -> Result<serde_json::Value, IpcError> {
     match method {
         methods::CORE_PING => Ok(serde_json::json!({
             "time_utc": rfc3339_utc(unix_secs_now()),
         })),
         methods::STATUS_GET => Ok(worker_status()),
+        CORE_CONFIG_SYNC_METHOD => {
+            let generation = params
+                .get("generation")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    IpcError::new(
+                        ErrorCode::InvalidParams,
+                        "core.config.sync: generation must be an integer",
+                    )
+                })?;
+            let config = params
+                .get("config")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    IpcError::new(
+                        ErrorCode::InvalidParams,
+                        "core.config.sync: config must be a string",
+                    )
+                })?;
+            // Fail-closed standalone (the `runtime_host` precedent): the
+            // parse + gate errors carry field paths only — never profile
+            // values (the DIAGNOSTICS discipline, safe for the envelope).
+            host.apply_config(generation, config)
+                .map_err(|error| IpcError::new(ErrorCode::InvalidParams, error.to_string()))?;
+            Ok(serde_json::json!({ "applied_generation": generation }))
+        }
         methods::CORE_SHUTDOWN => Ok(serde_json::json!({})),
         _ => Err(IpcError::new(
             ErrorCode::UnknownMethod,
@@ -166,7 +205,9 @@ fn dispatch_command(
 /// until the runtime loops land (the snapshot reports what the worker
 /// actually owns — never fabricated states), and `service.hosted` is
 /// `true` because the worker runs under the hosted service. The config
-/// block is deliberately absent (the service's A-side surface owns it).
+/// block stays absent: the pushed snapshot lives in the `RuntimeHost`
+/// (12-6a) and the status wire shape is unchanged (PROJECT decision 4
+/// — observability without a contract change).
 fn worker_status() -> serde_json::Value {
     let unavailable = RuntimeModuleState::Unavailable.as_str();
     serde_json::json!({
@@ -227,7 +268,12 @@ mod tests {
 
     #[test]
     fn ping_answers_the_endpoint_a_wire_shape() {
-        let value = dispatch_command(methods::CORE_PING, &serde_json::json!({})).expect("ping");
+        let value = dispatch_command(
+            &RuntimeHost::new(),
+            methods::CORE_PING,
+            &serde_json::json!({}),
+        )
+        .expect("ping");
         let time = value
             .get("time_utc")
             .and_then(|value| value.as_str())
@@ -267,17 +313,65 @@ mod tests {
 
     #[test]
     fn shutdown_answers_empty_and_foreign_methods_reject() {
+        let host = RuntimeHost::new();
         assert_eq!(
-            dispatch_command(methods::CORE_SHUTDOWN, &serde_json::json!({})).expect("shutdown"),
+            dispatch_command(&host, methods::CORE_SHUTDOWN, &serde_json::json!({}))
+                .expect("shutdown"),
             serde_json::json!({})
         );
         // A lifecycle-allowlisted method outside the worker subset
         // (config owns the service's A-side surface, 12-3b-ii) and a
         // truly foreign method both reject identically.
         for method in ["config.test", "no.such.method"] {
-            let error = dispatch_command(method, &serde_json::json!({})).expect_err("must reject");
+            let error =
+                dispatch_command(&host, method, &serde_json::json!({})).expect_err("must reject");
             assert_eq!(error.code, ErrorCode::UnknownMethod, "{method}");
         }
+    }
+
+    #[test]
+    fn config_sync_applies_the_snapshot_and_reports_the_generation() {
+        // 12-6a: the pushed snapshot lands in the host; the answer
+        // carries the applied generation (the wire shape).
+        let host = RuntimeHost::new();
+        let value = dispatch_command(
+            &host,
+            CORE_CONFIG_SYNC_METHOD,
+            &serde_json::json!({
+                "generation": 7,
+                "config": "mode: rule\nmixed-port: 7890\n",
+            }),
+        )
+        .expect("sync");
+        assert_eq!(value, serde_json::json!({ "applied_generation": 7 }));
+        assert_eq!(host.applied_generation(), Some(7));
+    }
+
+    #[test]
+    fn config_sync_rejects_bad_shapes_and_broken_documents() {
+        let host = RuntimeHost::new();
+        // Missing/wrong-typed fields → InvalidParams (stable code).
+        for params in [
+            serde_json::json!({ "config": "mode: rule\nmixed-port: 7890\n" }),
+            serde_json::json!({ "generation": 1 }),
+            serde_json::json!({ "generation": "1", "config": "mode: rule\n" }),
+            serde_json::json!({ "generation": 1, "config": 5 }),
+        ] {
+            let error = dispatch_command(&host, CORE_CONFIG_SYNC_METHOD, &params)
+                .expect_err("bad shape rejects");
+            assert_eq!(error.code, ErrorCode::InvalidParams, "{params}");
+        }
+        // A parseable-but-broken document fails the parse/gate — the
+        // diagnostics stay value-free (the envelope discipline) and the
+        // owner state stays empty.
+        let error = dispatch_command(
+            &host,
+            CORE_CONFIG_SYNC_METHOD,
+            &serde_json::json!({ "generation": 2, "config": "mode: rule\nproxies: [\n" }),
+        )
+        .expect_err("broken document rejects");
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        assert_eq!(host.applied_generation(), None);
     }
 
     #[test]
@@ -320,6 +414,20 @@ mod tests {
             .expect("status");
         assert_eq!(status["service"]["hosted"], serde_json::json!(true));
         assert_eq!(status["modules"]["vpn"], serde_json::json!("unavailable"));
+
+        // The config push (12-6a): the documented snapshot lands over
+        // the REAL endpoint B; the answer carries the generation.
+        let synced = server
+            .issue_command(
+                CORE_CONFIG_SYNC_METHOD,
+                serde_json::json!({
+                    "generation": 42,
+                    "config": "mode: rule\nmixed-port: 7891\n",
+                }),
+                Duration::from_secs(5),
+            )
+            .expect("config sync");
+        assert_eq!(synced, serde_json::json!({ "applied_generation": 42 }));
 
         // Foreign methods reject with the stable code.
         let unknown = server

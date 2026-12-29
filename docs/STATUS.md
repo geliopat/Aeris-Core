@@ -4772,11 +4772,65 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   Core CI 52550193665 — SUCCESS (подтверждено 29.12).
 - **Коммит 12-3c-iii:** `6ce4382` (пуш `947430c..6ce4382`); 6 файлов,
   +702/−25. CI `6ce4382`: dep-policy 52555507118 — SUCCESS;
-  Core CI 52555506896 — in_progress на момент записи (итог
-  подтвердить при следующей проверке).
+  Core CI 52555506896 — CANCELLED по concurrency (штатная замена
+  STATUS-фиксом `e5bcc7f`); раны `e5bcc7f`: Core CI 52555971900 и
+  dep-policy 52555971699 — обе SUCCESS (подтверждено 29.12).
 - **Далее:** закрытие среза 12-3 (итог CI `6ce4382`). Стадия 2
   (скелет) этапа 12 закрыта ПОЛНОСТЬЮ (12-1a/b, 12-2a/b/c,
   12-3a..12-3c-iii, 12-4 — Fwpm-шов был закрыт РАНЬШЕ 12-3,
   коммит `aacdc1a`); следующий шаг — стадия 3 (рантайм-проводка:
   планирование и разбивка).
 
+## 29.12.2026 — 12-6a: рантайм-хост ядра + поток конфига воркеру
+по каналу B (`core.config.sync`)
+
+- **Что сделано:** первый срез стадии 3 (рантайм-проводка) —
+  фундамент для всех пяти направлений (решение владельца (а),
+  29.12: служба пушит конфиг в ядро по каналу B). (1) Wire:
+  константа `CORE_CONFIG_SYNC_METHOD = "core.config.sync"` в
+  `aeris-ipc::contract` — ВНЕ allowlist `methods::ALL` (прецедент
+  `core.register`: только канал B; endpoint A отвергает как
+  `unknown_method`); params `{ generation, config }` (исходный
+  текст документа — `ConfigSnapshot::original()`), ответ
+  `{ applied_generation }`; ошибки — `InvalidParams`
+  (форма/парсинг/гейт). (2) Ядро: новый модуль
+  `aeris-core::runtime_host` — `RuntimeHost` (Mutex,
+  восстановление после отравления — прецедент `core_root`):
+  владелец применённого снимка `{ generation, ConfigDocument }`;
+  `apply_config` = парсинг + структурный гейт (fail-closed
+  standalone — прецедент `ntp_hub`); при ошибке предыдущий
+  снимок сохраняется. `service_mode.rs`: `run_on` владеет
+  `RuntimeHost`; `dispatch_command` — ветка `core.config.sync`;
+  `worker_status` БЕЗ изменений (решение 4 PROJECT:
+  наблюдаемость без изменения контракта); документация модуля —
+  фиксация уточнения границы композиции 12-3b-ii. (3) Служба:
+  чистая машина `ConfigSyncWatch` (пуш при НОВОМ ключе
+  регистрации — вкл. тот же generation после рестарта
+  супервизором — и при изменении generation; якоря сбрасываются
+  на потере — прецедент дедупа `CoreWatch`);
+  `spawn_config_sync` — detached-поток (поллинг 250 мс,
+  `STOP_REQUESTED` — прецедент dacl-watch), ОДИН снимок на
+  решение и пуш, `issue_command` таймаут 5 с; ошибки пуша —
+  честная диагностика БЕЗ значений (DIAGNOSTICS). Извлечён
+  общий `registration_key` (единая форма ключа у `CoreWatch`
+  и синх-машины). DEPENDENCY-POLICY: НОЛЬ новых рёбер графа
+  (Cargo.toml/lock без изменений). STATUS-хигиена: подтверждён
+  итог CI `6ce4382`/`e5bcc7f` (строка записи 12-3c-iii выше).
+- **Тесты:** `runtime_host` — 6/6 (применение/переприменение/
+  битый YAML/провал гейта/детерминизм/пустой хост);
+  `service_mode` — ветка config-sync (валидная форма + 4 неверных
+  формы + битый документ) + расширение
+  `worker_round_trip_over_a_real_endpoint_b` (пуш по реальному
+  каналу B); `scm.rs` — машина `ConfigSyncWatch` 4/4 +
+  `registration_key`; aeris-core 423/423; aeris-service 34/34;
+  aeris-ipc — 0 failed.
+- **Доки:** IPC-CONTRACT §4 (команда, инициируемая службой —
+  форма, вне ALL) + §5.1 + примечание §8.1 (уточнение границы
+  12-3b-ii) + EN-резюме; журнал `handoff-A43/plan_stage12.md`
+  (разбивка стадии 3 + PROJECT-дизайн 12-6a + запись среза).
+- **Гейты:** fmt=0; clippy --all-targets -D warnings=0;
+  cargo test --locked — 0 failed; check_docs=0;
+  `cargo deny check` — advisories/bans/licenses/sources ok.
+- **Далее:** 12-6b (NTP-проводка: системный резолв + `NtpOwner`
+  ReCreate-цикл поверх `RuntimeHost`; фабрика `ntp_hub` 11-6
+  готова).

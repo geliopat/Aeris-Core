@@ -25,7 +25,7 @@ use crate::policy::{RestartPolicy, SupervisorAction};
 use crate::supervisor::{RealLauncher, SupervisorHooks, SupervisorOutcome, run};
 use aeris_config::{ConfigDocument, ProfileStore, UserRules};
 use aeris_ipc::contract::RunMode;
-use aeris_ipc::contract::streams;
+use aeris_ipc::contract::{CORE_CONFIG_SYNC_METHOD, streams};
 use aeris_ipc::core_channel::{CoreChannelOptions, CoreChannelServer, CoreRegistration};
 use aeris_ipc::dispatch::CoreForward;
 use aeris_ipc::server::{IpcServer, ServerOptions};
@@ -77,6 +77,12 @@ const SKELETON_CONFIG: &str = "mode: rule\nmixed-port: 7890\n";
 /// 12-3c-ii; the stability threshold in [`DaclWatcher`] decides when a
 /// change is real — ~2 s worst case, the contract pins no latency).
 const DACL_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Config-sync observation cadence + push deadline (slice 12-6a): the
+/// same 250 ms cadence as the core watch; the deadline bounds a hung
+/// worker (the session survives — the `issue_command` Timeout contract).
+const CONFIG_SYNC_POLL: Duration = Duration::from_millis(250);
+const CONFIG_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Builds the service's local [`ProfileStore`] (slice 12-3b-ii): the
 /// skeleton initial profile. Errors are diagnostic strings (no secrets —
@@ -161,6 +167,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                 return;
             }
         };
+        // The config-sync thread (slice 12-6a) reads the SAME store the
+        // A-side surface serves (one authority — owner decision (a)).
+        let store_for_sync = Arc::clone(&store);
         let api_server = match IpcServer::start(
             store,
             ServerOptions {
@@ -185,6 +194,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         // launch (it must see the first registration).
         report(&ServiceEvent::ServiceStarted);
         spawn_core_watch(Arc::clone(&core_channel), Arc::clone(&api_server));
+        // The config-sync thread (slice 12-6a; owner decision (a)):
+        // pushes the service's current snapshot to the registered
+        // worker on registration and on every generation change.
+        spawn_config_sync(Arc::clone(&core_channel), Arc::clone(&store_for_sync));
         // The DACL watcher starts with the bootstrap (slice 12-3c-ii):
         // it observes the console-session source and re-derives endpoint
         // A on a stabilized change (contract §2).
@@ -350,6 +363,15 @@ struct CoreWatch {
     last_mismatch: Option<String>,
 }
 
+/// The dedupe/identity key of a registration: the `CoreWatch` announce
+/// dedupe and the 12-6a config-sync push decisions share ONE shape.
+fn registration_key(registration: &CoreRegistration) -> String {
+    format!(
+        "worker={} contract=v{} core={}",
+        registration.worker_id, registration.contract_version, registration.core_version
+    )
+}
+
 impl CoreWatch {
     /// Observes one poll; returns the state TRANSITIONS worth acting
     /// on (dedupe: an unchanged registration/mismatch is quiet).
@@ -361,12 +383,7 @@ impl CoreWatch {
         let mut events = Vec::new();
         match registration {
             Some(registration) => {
-                let key = format!(
-                    "worker={} contract=v{} core={}",
-                    registration.worker_id,
-                    registration.contract_version,
-                    registration.core_version
-                );
+                let key = registration_key(registration);
                 if self.last_registration.as_deref() != Some(key.as_str()) {
                     self.last_registration = Some(key.clone());
                     events.push(WatchEvent::Registered { key });
@@ -442,6 +459,97 @@ fn spawn_core_watch(channel: Arc<CoreChannelServer>, api_server: Arc<IpcServer>)
                 }
             }
             std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+/// Pure config-sync decision state (slice 12-6a; owner decision (a)):
+/// decides WHEN the service pushes its current snapshot to the
+/// registered core worker over endpoint B (`core.config.sync`).
+///
+/// Push decisions (the `CoreWatch` dedupe precedent — quiet while
+/// nothing changed):
+/// - a NEW registration key (the supervisor restarted the core): push,
+///   EVEN at the same generation — a fresh process owns no snapshot;
+/// - a changed generation while the worker lives: push (the parity
+///   `updateNTP` ReCreate trigger);
+/// - nothing registered: quiet, anchors cleared — a later registration
+///   pushes the current state again (the `CoreWatch` None→None quiet
+///   precedent).
+///
+/// The anchor lands at the DECISION (the push attempt follows right
+/// away): a failed attempt does NOT retry until the next change — the
+/// skeleton limitation, documented (the core keeps its last applied
+/// state; the next mutation/registration re-pushes).
+#[derive(Debug, Default)]
+struct ConfigSyncWatch {
+    last_key: Option<String>,
+    last_generation: Option<u64>,
+}
+
+impl ConfigSyncWatch {
+    /// Observes one poll; returns the generation to push (`None` —
+    /// nothing changed worth acting on).
+    fn observe(&mut self, registration_key: Option<&str>, generation: u64) -> Option<u64> {
+        let Some(key) = registration_key else {
+            // Not registered: clear the anchors (a later registration
+            // pushes again).
+            self.last_key = None;
+            self.last_generation = None;
+            return None;
+        };
+        let changed =
+            self.last_key.as_deref() != Some(key) || self.last_generation != Some(generation);
+        if !changed {
+            return None;
+        }
+        self.last_key = Some(key.to_owned());
+        self.last_generation = Some(generation);
+        Some(generation)
+    }
+}
+
+/// Pushes the current config snapshot to the registered core worker
+/// (slice 12-6a; owner decision (a)): on every registration and on
+/// every generation change (the pure [`ConfigSyncWatch`] decides; the
+/// ONE snapshot read feeds both the decision and the push — the
+/// generation and the text stay consistent). The push rides the SAME
+/// serialization as the lifecycle commands (`issue_command` — one in
+/// flight). A failed attempt is honest diagnostics WITHOUT values (the
+/// YAML profile may carry subscription URLs/keys — the DIAGNOSTICS
+/// discipline). Detached like the core watch, honoring the stop flag
+/// like the dacl watch (a sync after the service stopped is noise).
+fn spawn_config_sync(channel: Arc<CoreChannelServer>, store: Arc<ProfileStore>) {
+    std::thread::spawn(move || {
+        let mut watch = ConfigSyncWatch::default();
+        while !STOP_REQUESTED.load(Ordering::Relaxed) {
+            std::thread::sleep(CONFIG_SYNC_POLL);
+            if STOP_REQUESTED.load(Ordering::Relaxed) {
+                break;
+            }
+            let key = channel.registration().as_ref().map(registration_key);
+            let snapshot = match store.current() {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    eprintln!(
+                        "aeris-svc: config snapshot unreadable for the endpoint-B sync: {error}"
+                    );
+                    continue;
+                }
+            };
+            if let Some(generation) = watch.observe(key.as_deref(), snapshot.generation()) {
+                let params = json!({
+                    "generation": generation,
+                    "config": snapshot.original(),
+                });
+                if let Err(error) =
+                    channel.issue_command(CORE_CONFIG_SYNC_METHOD, params, CONFIG_SYNC_TIMEOUT)
+                {
+                    eprintln!(
+                        "aeris-svc: config sync to the core worker failed (generation {generation}): {error}"
+                    );
+                }
+            }
         }
     });
 }
@@ -609,5 +717,63 @@ mod tests {
         // (the channel clears it only on a SUCCESSFUL registration):
         // the dedupe keeps the surface quiet.
         assert!(watch.observe(None, Some("rejected")).is_empty());
+    }
+
+    // --- 12-6a: the config-sync push decisions (pure machine) ---
+
+    const SYNC_KEY: &str = "worker=pid:1 contract=v1 core=0.1.0-test";
+
+    #[test]
+    fn config_sync_pushes_on_registration_and_quiet_while_unchanged() {
+        let mut watch = ConfigSyncWatch::default();
+        // No worker: quiet.
+        assert_eq!(watch.observe(None, 1), None);
+        // The first registration: push (a fresh worker owns nothing).
+        assert_eq!(watch.observe(Some(SYNC_KEY), 1), Some(1));
+        // Same key + generation: quiet (no per-poll re-push).
+        assert_eq!(watch.observe(Some(SYNC_KEY), 1), None);
+    }
+
+    #[test]
+    fn config_sync_pushes_on_generation_change() {
+        let mut watch = ConfigSyncWatch::default();
+        watch.observe(Some(SYNC_KEY), 1);
+        // A mutation bumps the generation: the parity updateNTP trigger.
+        assert_eq!(watch.observe(Some(SYNC_KEY), 2), Some(2));
+        // Unchanged: quiet.
+        assert_eq!(watch.observe(Some(SYNC_KEY), 2), None);
+        // A rollback bumps again: push.
+        assert_eq!(watch.observe(Some(SYNC_KEY), 3), Some(3));
+    }
+
+    #[test]
+    fn config_sync_pushes_a_restarted_worker_at_the_same_generation() {
+        let mut watch = ConfigSyncWatch::default();
+        watch.observe(Some(SYNC_KEY), 5);
+        // The supervisor restarted the core: a NEW key at the SAME
+        // generation — the fresh process needs the snapshot.
+        assert_eq!(
+            watch.observe(Some("worker=pid:2 contract=v1 core=0.1.0-test"), 5),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn config_sync_clears_anchors_on_loss_and_re_pushes_after_reconnect() {
+        let mut watch = ConfigSyncWatch::default();
+        watch.observe(Some(SYNC_KEY), 1);
+        // Loss: quiet, anchors cleared.
+        assert_eq!(watch.observe(None, 1), None);
+        // The same worker reconnects at the same generation: push again
+        // (the anchors were cleared — the CoreWatch None→None precedent).
+        assert_eq!(watch.observe(Some(SYNC_KEY), 1), Some(1));
+    }
+
+    #[test]
+    fn registration_key_covers_the_shared_shape() {
+        // The CoreWatch announce dedupe and the config-sync decisions
+        // share ONE key shape (the extract keeps them identical).
+        let key = registration_key(&registration("pid:9"));
+        assert_eq!(key, "worker=pid:9 contract=v1 core=0.1.0-test");
     }
 }

@@ -382,6 +382,17 @@ impl ClientMessage {
 /// and endpoint A rejects it as `unknown_method`.
 pub const CORE_REGISTER_METHOD: &str = "core.register";
 
+/// The endpoint-B config-sync method (slice 12-6a): the service pushes
+/// its current config snapshot to the registered core worker
+/// (`params`: `{ generation: u64, config: <YAML string> }`; answer:
+/// `{ applied_generation: u64 }`). Like [`CORE_REGISTER_METHOD`] it is
+/// DELIBERATELY OUTSIDE the `methods` allowlist: it exists only on the
+/// service↔core channel B (the service initiates it through
+/// `CoreChannelServer::issue_command`), and endpoint A rejects it as
+/// `unknown_method` — a client can neither call nor route it.
+/// Additive v1 change (contract §7: documented here and in STATUS.md).
+pub const CORE_CONFIG_SYNC_METHOD: &str = "core.config.sync";
+
 /// Method allowlist of contract v1 (contract §8). Methods outside this list
 /// are rejected with `unknown_method`; the server never executes arbitrary
 /// commands (contract §1, §9).
