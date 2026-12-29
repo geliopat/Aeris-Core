@@ -7,7 +7,8 @@
 //! Layer order parity with the reference middleware chain
 //! (`dns/middleware.go` `newHandler`): hosts → fake-ip → mapping →
 //! resolver. The redir-host mapping itself is connection-metadata
-//! level (tunnel wiring, stage 11) and intentionally absent here.
+//! level (tunnel wiring — `aeris-core::dns_pipeline`, stage 11,
+//! closed) and intentionally absent here.
 
 use std::sync::Arc;
 
