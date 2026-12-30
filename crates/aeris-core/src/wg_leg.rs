@@ -81,7 +81,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -94,8 +94,8 @@ use aeris_rips::rto::TCP_TICK_NS;
 use aeris_rips::seqnum::Value;
 use aeris_rips::{ipv4 as ipv4_grammar, tcp as tcp_grammar, udp as udp_grammar};
 use aeris_tun::{
-    IssSource, RandomIss, ReplyTarget, TcpAddr, TcpTerminationProfile, TcpWireFamily, UdpAddr,
-    build_udp_reply_frame, encode_reply_frame, parse_tcp_frame,
+    IpCidr, Ipv4Cidr, Ipv6Cidr, IssSource, RandomIss, ReplyTarget, TcpAddr, TcpTerminationProfile,
+    TcpWireFamily, UdpAddr, build_udp_reply_frame, encode_reply_frame, parse_tcp_frame,
 };
 use tokio::sync::mpsc::{
     self, Receiver, Sender,
@@ -259,10 +259,10 @@ enum LegCmd {
         /// Идентификатор потока.
         id: u64,
     },
-    /// Снимок счётчиков.
-    Stats {
+    /// Снимок состояния (статус-поверхность `wg.status`).
+    Snapshot {
         /// Приёмник снимка — std-канал (см. [`LegCmd::TcpOpen`]).
-        ack: std_mpsc::Sender<WgLegStats>,
+        ack: std_mpsc::Sender<WgLegSnapshot>,
     },
     /// Останов драйвера (поток завершается, все потоки закрываются).
     Shutdown,
@@ -713,10 +713,14 @@ impl WgLegCore {
         self.udp_by_port.clear();
     }
 
-    /// Снимок счётчиков.
+    /// Снимок состояния для статус-поверхности (БЕЗ секретов).
     #[must_use]
-    fn stats(&self) -> WgLegStats {
-        self.stats
+    fn snapshot(&self) -> WgLegSnapshot {
+        WgLegSnapshot {
+            local_ipv4: self.opts.local_ipv4,
+            allowed_ips: self.opts.allowed_ips.clone(),
+            stats: self.stats,
+        }
     }
 }
 
@@ -727,6 +731,13 @@ impl WgLegCore {
 pub struct WgLegOptions {
     /// Локальный (виртуальный) IPv4-адрес ноги.
     pub local_ipv4: Ipv4Addr,
+    /// Объявление allowed-ips ноги (паритет mihomo: одиночный пир —
+    /// `0.0.0.0/0` + `::/0`; `peers[]`-allowed-ips на пир обязателен
+    /// — конфиг-проводка полей ноды 12-17-iv). Deklaration среза
+    /// 12-17-ii: объявление + статус-поверхность; форсирование
+    /// назначения по списку — рантайм-проводка (12-17-iv, паритет
+    /// L3-сигнала mihomo `IsL3Protocol`).
+    pub allowed_ips: Vec<IpCidr>,
     /// Профиль терминации TCP (MTU/MSS/окна/keepalive — дом-дефолты
     /// `TcpTerminationProfile`; MTU ноги = якорь WG-профиля 1420).
     pub profile: TcpTerminationProfile,
@@ -736,12 +747,38 @@ impl Default for WgLegOptions {
     fn default() -> Self {
         Self {
             local_ipv4: WG_LEG_DEFAULT_LOCAL_IPV4,
+            // Паритет mihomo: дефолт одиночного пира — весь IPv4+IPv6.
+            allowed_ips: vec![
+                IpCidr::V4(Ipv4Cidr {
+                    addr: Ipv4Addr::UNSPECIFIED,
+                    bits: 0,
+                }),
+                IpCidr::V6(Ipv6Cidr {
+                    addr: Ipv6Addr::UNSPECIFIED,
+                    bits: 0,
+                }),
+            ],
             profile: TcpTerminationProfile {
                 mtu: WG_TUNNEL_DEFAULT_MTU,
                 ..TcpTerminationProfile::default()
             },
         }
     }
+}
+
+// ===================== статус-снимок =====================
+
+/// Снимок состояния ноги для статус-поверхности (`wg.status` —
+/// 12-17-iii): БЕЗ секретов (ключей) — только адресация/объявление/
+/// счётчики (редация структурна, WG-SEC-1/TD-7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WgLegSnapshot {
+    /// Локальный (виртуальный) IPv4-адрес ноги.
+    pub local_ipv4: Ipv4Addr,
+    /// Объявление allowed-ips (см. [`WgLegOptions::allowed_ips`]).
+    pub allowed_ips: Vec<IpCidr>,
+    /// Счётчики ноги.
+    pub stats: WgLegStats,
 }
 
 // ===================== драйвер (поток) =====================
@@ -834,8 +871,8 @@ fn dispatch(core: &mut WgLegCore, cmd: LegCmd) -> bool {
             core.close_udp(id);
             false
         }
-        LegCmd::Stats { ack } => {
-            let _ = ack.send(core.stats());
+        LegCmd::Snapshot { ack } => {
+            let _ = ack.send(core.snapshot());
             false
         }
         LegCmd::Shutdown => true,
@@ -1058,11 +1095,11 @@ impl WgLeg {
         })
     }
 
-    /// Снимок счётчиков (для `wg.status` — 12-17-iii).
-    pub fn stats(&self) -> io::Result<WgLegStats> {
+    /// Снимок состояния (для `wg.status` — 12-17-iii; БЕЗ секретов).
+    pub fn snapshot(&self) -> io::Result<WgLegSnapshot> {
         let (ack_tx, ack_rx) = std_mpsc::channel();
         self.cmd_tx
-            .try_send(LegCmd::Stats { ack: ack_tx })
+            .try_send(LegCmd::Snapshot { ack: ack_tx })
             .map_err(|_| WgLegError::DriverDead.into_io())?;
         ack_rx.recv().map_err(|_| WgLegError::DriverDead.into_io())
     }
@@ -1192,8 +1229,8 @@ mod tests {
         let mut rx = core
             .open_tcp(1, 50000, [93, 184, 216, 34], 443)
             .expect("открытие TCP-потока");
-        assert_eq!(core.stats().tcp_opened, 1);
-        assert_eq!(core.stats().tx_frames, 1, "ровно один SYN-кадр");
+        assert_eq!(core.snapshot().stats.tcp_opened, 1);
+        assert_eq!(core.snapshot().stats.tx_frames, 1, "ровно один SYN-кадр");
         // Поток жив: данных нет (Empty — «сейчас пусто», контракт 3).
         assert!(matches!(
             rx.try_recv(),
@@ -1217,7 +1254,7 @@ mod tests {
         // Payload приложения: движок в ESTABLISHED — сегмент данных
         // (кадры: SYN + ACK на SYN-ACK + данные = 3 tx).
         core.write_tcp(1, b"hello wg leg").expect("запись");
-        let stats = core.stats();
+        let stats = core.snapshot().stats;
         assert_eq!(stats.tx_frames, 3, "SYN + ACK + данные");
         assert_eq!(stats.dropped_malformed, 0);
         drop(rx);
@@ -1271,11 +1308,11 @@ mod tests {
             }
             Err(err) => panic!("payload должен быть доставлен: {err:?}"),
         }
-        assert_eq!(core.stats().rx_tcp_payloads, 1);
+        assert_eq!(core.snapshot().stats.rx_tcp_payloads, 1);
         // Чужой порт — unmatched, без паники.
         let stray = build_data_frame(b"stray", 0x5566_7788, 1, 59999);
         core.handle_frame(&stray);
-        assert_eq!(core.stats().dropped_unmatched, 1);
+        assert_eq!(core.snapshot().stats.dropped_unmatched, 1);
     }
 
     /// Кадр данных от сервера (рукописный).
@@ -1311,7 +1348,7 @@ mod tests {
             .open_udp(7, 50100, [93, 184, 216, 34], 53)
             .expect("открытие UDP");
         core.write_udp(7, b"dns query").expect("запись UDP");
-        assert_eq!(core.stats().tx_frames, 1);
+        assert_eq!(core.snapshot().stats.tx_frames, 1);
         // Входящая датаграмма: рукописный IP/UDP-кадр на локальный
         // порт потока.
         let frame = build_udp_frame(
@@ -1331,7 +1368,7 @@ mod tests {
             }
             Err(err) => panic!("датаграмма должна быть доставлена: {err:?}"),
         }
-        assert_eq!(core.stats().rx_udp_datagrams, 1);
+        assert_eq!(core.snapshot().stats.rx_udp_datagrams, 1);
     }
 
     /// Рукописный IP/UDP-кадр (входящее направление).
@@ -1385,7 +1422,7 @@ mod tests {
             b"x",
         );
         core.handle_frame(&frame);
-        assert_eq!(core.stats().dropped_not_local, 1);
+        assert_eq!(core.snapshot().stats.dropped_not_local, 1);
     }
 
     /// Битый кадр — счётчик malformed.
@@ -1393,15 +1430,115 @@ mod tests {
     fn malformed_frame_counts() {
         let mut core = core_with_fixed_iss(0);
         core.handle_frame(&[0x00, 0x01, 0x02]);
-        assert_eq!(core.stats().dropped_malformed, 1);
+        assert_eq!(core.snapshot().stats.dropped_malformed, 1);
     }
 
-    /// Дефолты опций: локальный адрес + MTU-якорь.
+    /// Дефолты опций: локальный адрес + MTU-якорь + allowed-ips
+    /// (паритет mihomo: одиночный пир — `0.0.0.0/0` + `::/0`).
     #[test]
     fn options_defaults() {
         let opts = WgLegOptions::default();
         assert_eq!(opts.local_ipv4, WG_LEG_DEFAULT_LOCAL_IPV4);
         assert_eq!(opts.profile.mtu, WG_TUNNEL_DEFAULT_MTU);
+        assert_eq!(
+            opts.allowed_ips,
+            vec![
+                IpCidr::V4(Ipv4Cidr {
+                    addr: Ipv4Addr::UNSPECIFIED,
+                    bits: 0,
+                }),
+                IpCidr::V6(Ipv6Cidr {
+                    addr: Ipv6Addr::UNSPECIFIED,
+                    bits: 0,
+                }),
+            ],
+            "дефолт allowed-ips — паритет mihomo (весь v4+v6)"
+        );
+    }
+
+    /// Снимок ядра: адресация + объявление + счётчики (форма
+    /// статус-поверхности `wg.status`; БЕЗ секретов).
+    #[test]
+    fn snapshot_shape_carries_declaration_and_counters() {
+        let opts = WgLegOptions {
+            allowed_ips: vec![IpCidr::V4(Ipv4Cidr {
+                addr: Ipv4Addr::new(10, 9, 0, 0),
+                bits: 24,
+            })],
+            ..WgLegOptions::default()
+        };
+        let mut core = WgLegCore::new(loopback_session(), opts);
+        let _rx = core
+            .open_udp(1, 50200, [93, 184, 216, 34], 53)
+            .expect("открытие UDP");
+        let snap = core.snapshot();
+        assert_eq!(snap.local_ipv4, WG_LEG_DEFAULT_LOCAL_IPV4);
+        assert_eq!(snap.allowed_ips.len(), 1);
+        assert_eq!(snap.stats.udp_opened, 1);
+    }
+
+    /// Мультипуть (композиция 12-17-ii): N независимых ног в диалере
+    /// — каждая со своей сессией и счётчиками; демультиплекс по
+    /// имени прокси.
+    #[test]
+    fn multipath_dialer_routes_by_name_with_independent_counters() {
+        let mut legs = HashMap::new();
+        legs.insert(
+            "wg-a".to_owned(),
+            WgLeg::from_session(loopback_session(), WgLegOptions::default()).expect("нога A"),
+        );
+        let opts_b = WgLegOptions {
+            local_ipv4: Ipv4Addr::new(10, 8, 0, 3),
+            allowed_ips: vec![IpCidr::V4(Ipv4Cidr {
+                addr: Ipv4Addr::new(172, 16, 0, 0),
+                bits: 16,
+            })],
+            ..WgLegOptions::default()
+        };
+        legs.insert(
+            "wg-b".to_owned(),
+            WgLeg::from_session(loopback_session(), opts_b).expect("нога B"),
+        );
+        let mut dialer = WgProxyDialer::new(legs);
+
+        // Нога A: TCP-dial; счётчики независимы.
+        let mut tcp_a = dialer
+            .dial_tcp("wg-a", IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443)
+            .expect("dial A");
+        tcp_a.write_payload(b"ping").expect("write A");
+        // Нога B: UDP-dial; своё объявление allowed-ips.
+        let mut udp_b = dialer
+            .dial_udp("wg-b", IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)), 53)
+            .expect("dial B");
+        udp_b.send_payload(b"query").expect("send B");
+
+        let snap_a = dialer.legs["wg-a"].snapshot().expect("снимок A");
+        let snap_b = dialer.legs["wg-b"].snapshot().expect("снимок B");
+        assert_eq!(snap_a.stats.tcp_opened, 1);
+        assert_eq!(snap_a.stats.tx_frames, 1, "SYN ноги A");
+        assert_eq!(snap_a.stats.udp_opened, 0, "счётчики независимы");
+        assert_eq!(snap_b.stats.udp_opened, 1);
+        assert_eq!(snap_b.stats.tx_frames, 1, "UDP-кадр ноги B");
+        assert_eq!(snap_b.stats.tcp_opened, 0);
+        assert_eq!(snap_b.local_ipv4, Ipv4Addr::new(10, 8, 0, 3));
+        assert_eq!(
+            snap_b.allowed_ips,
+            vec![IpCidr::V4(Ipv4Cidr {
+                addr: Ipv4Addr::new(172, 16, 0, 0),
+                bits: 16,
+            })]
+        );
+
+        // Неизвестное имя — честный отказ (не тихий).
+        match dialer.dial_tcp("wg-z", IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 80) {
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::InvalidInput),
+            Ok(_) => panic!("неизвестное имя прокси должно отклоняться"),
+        }
+        // IPv6-назначение — типизированный отказ границы среза.
+        match dialer.dial_tcp("wg-a", IpAddr::V6(Ipv6Addr::LOCALHOST), 80) {
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::InvalidInput),
+            Ok(_) => panic!("IPv6-назначение должно отклоняться (граница 12-17-i)"),
+        }
     }
 
     /// Маппинг ошибок в io::Error (виды, без значений).
