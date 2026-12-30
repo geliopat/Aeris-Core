@@ -34,7 +34,9 @@
 //!    `include-all`/`include-all-proxies`/`include-all-providers`
 //!    family, the backtick-separated `filter`/`exclude-filter`
 //!    patterns (RE2-subset + leading `(?i)`; the reference regexp2 —
-//!    documented divergence) and the `empty-fallback`
+//!    documented divergence), `exclude-type` (срез 12-43d P9: `|`-список;
+//!    сравнение КАНОНИЧЕСКОГО типа `strings.EqualFold` — паритет
+//!    groupbase.go:58-62/211-224) и `empty-fallback`
 //!    validation/computation (default «COMPATIBLE», a node — never a
 //!    group); `dialer-proxy`/`age-secret-key` are
 //!    parsed and stored on the result ([`DeferredGroupField`], the D-45
@@ -591,6 +593,12 @@ pub(crate) fn build_groups(
     // names (the reference `AllProxies`, config.go:920+956 — slices.Sort;
     // UTF-8 byte order is Rust's `Ord`) + the provider count.
     let all_names = all_proxy_names(doc);
+    // Имя → КАНОНИЧЕСКИЙ тип адаптера (срез 12-43d P9 — паритет
+    // `exclude-type`: эталон сравнивает `p.Type().String()` @
+    // constant/adapters.go:179-258; строки YAML-токенов НЕ
+    // признаются — только канон, `strings.EqualFold` гейт
+    // groupbase.go:217).
+    let member_types = member_type_index(doc);
     for group in groups {
         let map = group.as_object().ok_or(GroupFailure::Body)?;
         let name = required_field(map, "name", "proxy-groups[].name")?;
@@ -716,6 +724,29 @@ pub(crate) fn build_groups(
         {
             let had_members = !members.is_empty();
             members.retain(|member| !exclude.matches(member));
+            if had_members && members.is_empty() && effective_use == 0 {
+                members.push(fallback.to_owned());
+            }
+        }
+        // `exclude-type` (срез 12-43d P9): эталон применяет ПОСЛЕ
+        // exclude-filter (groupbase.go:211-224 — канонический тип
+        // `p.Type().String()` + `strings.EqualFold`; сплит `|` —
+        // groupbase.go:58-62). Членство Aeris статично — тот же итог
+        // вычисляется на сборке (прецедент exclude-filter выше).
+        // Член с НЕразрешимым типом (ни proxies[], ни proxy-groups[]) —
+        // RETAIN: исключение только при ИЗВЕСТНОМ типе и совпадении
+        // (консервативное направление — тихое исключение недопустимо).
+        if let Some(text) = optional_str(map, "exclude-type", "proxy-groups[].exclude-type")?
+            && !text.is_empty()
+        {
+            let excluded: Vec<&str> = text.split('|').filter(|part| !part.is_empty()).collect();
+            let had_members = !members.is_empty();
+            members.retain(|member| match member_types.get(member.as_str()) {
+                None => true,
+                Some(canonical) => !excluded
+                    .iter()
+                    .any(|excluded| excluded.eq_ignore_ascii_case(canonical)),
+            });
             if had_members && members.is_empty() && effective_use == 0 {
                 members.push(fallback.to_owned());
             }
@@ -919,6 +950,87 @@ fn all_proxy_names(doc: &ConfigDocument) -> Vec<String> {
 /// of `include-all-providers` — parser.go:94-96).
 fn provider_count(doc: &ConfigDocument) -> usize {
     doc.proxy_providers().map_or(0, Map::len)
+}
+
+/// YAML-токен типа носителя/группы → КАНОНИЧЕСкое имя адаптера
+/// (срез 12-43d P9 — паритет `AdapterType.String()` @
+/// mihomo constant/adapters.go:179-258). `None` — токен вне
+/// эталонного реестра: тип не канонизуется, член никогда не
+/// совпадёт с `exclude-type`-токеном (эталон: `p.Type()` всегда
+/// из реестра — аналогично здесь неизвестный тип не исключается).
+fn canonical_adapter_type(token: &str) -> Option<&'static str> {
+    let canonical = match token.to_ascii_lowercase().as_str() {
+        // Носители (YAML-токены `proxies[].type` эталонного parser.go).
+        "ss" => "Shadowsocks",
+        "ssr" => "ShadowsocksR",
+        "snell" => "Snell",
+        "socks5" => "Socks5",
+        "http" => "Http",
+        "vmess" => "Vmess",
+        "vless" => "Vless",
+        "trojan" => "Trojan",
+        "hysteria" => "Hysteria",
+        "hysteria2" => "Hysteria2",
+        "wireguard" => "WireGuard",
+        "tuic" => "Tuic",
+        "ssh" => "Ssh",
+        "mieru" => "Mieru",
+        "anytls" => "AnyTLS",
+        "sudoku" => "Sudoku",
+        "masque" => "Masque",
+        "trust-tunnel" => "TrustTunnel",
+        "shadow-quic" => "ShadowQuic",
+        "openvpn" => "OpenVPN",
+        "tailscale" => "Tailscale",
+        "zerotier" => "ZeroTier",
+        "easytier" => "EasyTier",
+        "gost-relay" => "GostRelay",
+        // Встроенные цели (носителей не дилятся, но членство
+        // имя несут — эталон их тоже исключает по типу).
+        "direct" => "Direct",
+        "reject" => "Reject",
+        "reject-drop" => "RejectDrop",
+        "compatible" => "Compatible",
+        "pass" => "Pass",
+        "pass-rule" => "PassRule",
+        "rematch" => "Rematch",
+        "dns" => "Dns",
+        // Группы (YAML-токены `proxy-groups[].type` — [`GroupKind`]).
+        "select" => "Selector",
+        "url-test" => "URLTest",
+        "fallback" => "Fallback",
+        "load-balance" => "LoadBalance",
+        _ => return None,
+    };
+    Some(canonical)
+}
+
+/// Имя члена → канонический тип (срез 12-43d P9): `proxies[]`
+/// (носитель) + `proxy-groups[]` (группа — членство групп в группах
+/// допустимо эталоном). malformed-записи пропускаются защитно
+/// (прецедент [`all_proxy_names`]: структурный гейт — их домен).
+fn member_type_index(doc: &ConfigDocument) -> BTreeMap<String, &'static str> {
+    let mut index: BTreeMap<String, &'static str> = BTreeMap::new();
+    for source in [doc.proxies(), doc.proxy_groups()] {
+        for entry in source.into_iter().flatten() {
+            let Some(name) = entry
+                .get("name")
+                .and_then(|value| value.as_str())
+                .filter(|name| !name.trim().is_empty())
+            else {
+                continue;
+            };
+            let Some(canonical) = entry
+                .get("type")
+                .and_then(|value| value.as_str())
+                .and_then(canonical_adapter_type)
+            else {
+                continue;
+            };
+            index.insert(name.to_owned(), canonical);
+        }
+    }
+    index
 }
 
 // ---------------------------------------------------------------------------
@@ -1434,6 +1546,53 @@ mod tests {
         ));
         let routing = assemble(&doc, None).expect("assembles");
         assert_eq!(member_names(&routing, "Auto"), ["COMPATIBLE"]);
+    }
+
+    // -- exclude-type (срез 12-43d P9; groupbase.go:58-62/211-224) ----------
+
+    const EXCLUDE_TYPE_NODES: &str = "proxies:\n  - {name: s1, type: socks5, server: 192.0.2.11, port: 1080}\n  - {name: h1, type: http, server: 192.0.2.12, port: 8080}\n  - {name: w1, type: wireguard, server: 192.0.2.13, port: 51820}\n";
+
+    #[test]
+    fn exclude_type_removes_only_matching_canonical_types() {
+        // Паритет: сравнение КАНОНИЧЕСКОГО имени (`p.Type().String()`)
+        // с токеном через `strings.EqualFold` — YAML-токены «http»/
+        // «SOCKS5» совпадают с «Http»/«Socks5» БЕЗ регистра; «SS»
+        // (токен Shadowsocks) НЕ задевает «Socks5» (разные типы).
+        let doc = document(&format!(
+            "{EXCLUDE_TYPE_NODES}proxy-groups:\n  - {{name: Auto, type: select, proxies: [s1, h1, w1], exclude-type: 'http|SS'}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(member_names(&routing, "Auto"), ["s1", "w1"]);
+    }
+
+    #[test]
+    fn exclude_type_emptying_the_members_falls_back() {
+        // groupbase.go:226-228: пустой список после исключения →
+        // EmptyFallback (тот же итог, что у exclude-filter).
+        let doc = document(&format!(
+            "{EXCLUDE_TYPE_NODES}proxy-groups:\n  - {{name: Auto, type: select, proxies: [h1, w1], exclude-type: 'http'}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        // h1 исключён, w1 остаётся — фолбэк НЕ срабатывает.
+        assert_eq!(member_names(&routing, "Auto"), ["w1"]);
+        let doc = document(&format!(
+            "{EXCLUDE_TYPE_NODES}proxy-groups:\n  - {{name: Auto, type: select, proxies: [h1], exclude-type: 'http'}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(member_names(&routing, "Auto"), ["COMPATIBLE"]);
+    }
+
+    #[test]
+    fn exclude_type_absent_or_empty_never_changes_membership() {
+        // groupbase.go:59-62: пустой `exclude-type` — сплит НЕ
+        // выполняется (нулевая форма инертна).
+        for suffix in ["", ", exclude-type: ''"] {
+            let doc = document(&format!(
+                "{EXCLUDE_TYPE_NODES}proxy-groups:\n  - {{name: Auto, type: select, proxies: [s1, h1]{suffix}}}\n"
+            ));
+            let routing = assemble(&doc, None).expect("assembles");
+            assert_eq!(member_names(&routing, "Auto"), ["s1", "h1"]);
+        }
     }
 
     #[test]

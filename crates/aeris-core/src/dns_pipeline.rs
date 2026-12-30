@@ -295,6 +295,31 @@ impl DnsHostLookup for NoHostLookup {
     }
 }
 
+/// Шов резолва DIRECT-цели (срез 12-43d DNS-1 — паритет mihomo
+/// `resolver.DirectHostResolver` @ component/resolver/resolver.go:24-25,
+/// `hub/executor/executor.go:296-300`,
+/// `adapter/outbound/direct.go:70-71`): когда вердикт маршрутизации —
+/// DIRECT и metadata несёт домен, имя резолвится СПЕЦИАЛИЗИРОВАННЫМ
+/// резолвером ПЕРЕД ногой (паритет: выделенный
+/// `dns.direct-nameserver`; ПУСТОЙ — основной `nameserver` —
+/// executor.go:296-300, ловушка `Resolver.Invalid()` = «пригоден»).
+///
+/// Синхронная поверхность: пайплайн — синхронный памп (прецедент
+/// [`RelayResolver`](crate::dns_relay::RelayResolver)); нога пайплайна
+/// остаётся IP-ONLY (дизайн ноги НЕ меняется — решение владельца
+/// 31.12: резолвит DNS-слой/шов, не нога).
+///
+/// Граница (задокументированная асимметрия): `dns.direct-nameserver-
+/// follow-policy` в Aeris НЕ консумируется (REPORTED-ключ) —
+/// выделенный резолвер всегда ездит БЕЗ policy-слоя (эталон при
+/// `true` применяет nameserver-policy к direct-резолверу).
+pub trait DirectTargetResolver: Send + Sync {
+    /// Разрешить `host` в один адрес. Ошибка — fail-closed: вызывающая
+    /// сторона дропает со счётчиком ([`PipelineStats`]-домен —
+    /// тихого фолбэка на адрес датаграммы НЕТ при АКТИВНОМ шве).
+    fn resolve_direct(&self, host: &str) -> std::io::Result<IpAddr>;
+}
+
 /// The production feed adapter over the fake-ip table (стадия 4,
 /// срез 12-14-ii: адаптер едет через ОБЩИЙ реле-слот — ЕДИНСТВЕННЫЙ
 /// инстанс резолвера живого объёма; таблица fake-IP НЕ расходится:

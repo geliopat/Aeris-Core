@@ -69,13 +69,14 @@
 //!   idempotent no-op class). The handle is infallible otherwise —
 //!   nothing OS-owned to fail (the honest surface).
 
+use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use aeris_dns::{
     BootstrapResolver, DnsCache, DnsPolicy, DnsResponse, FakeIpEngine, HostsFile,
     OrchestratedResolver, PolicyError, Qtype, RawDnsConfig, Record, RecordData, ResolutionPlan,
-    TlsConfigProvider,
+    ResolverEndpoint, TlsConfigProvider,
 };
 
 use crate::core_root::{DnsModule, ModuleState};
@@ -378,6 +379,110 @@ impl RelayResolver for PolicyRelayResolver {
 }
 
 // ---------------------------------------------------------------------------
+// DIRECT-target resolver (срез 12-43d DNS-1 — паритет
+// `DirectHostResolver`)
+// ---------------------------------------------------------------------------
+
+/// Прод-адаптер шва резолва DIRECT-цели (срез 12-43d DNS-1 — паритет
+/// mihomo `hub/executor/executor.go:296-300` +
+/// `adapter/outbound/direct.go:70-71`): [`OrchestratedResolver`] над
+/// ВЫБРАННОЙ цепочкой эндпоинтов.
+///
+/// Выбор цепочки (ловушка паритета: `Resolver.Invalid()` = «пригоден»
+/// — `dns/resolver.go:386-391`): НЕпустой `direct_nameserver` —
+/// выделенная цепочка; ПУСТОЙ — основная `nameserver`
+/// (executor.go:296-300: невалидный (пустой) direct-резолвер →
+/// основной).
+///
+/// Задокументированная асимметрия: `dns.direct-nameserver-follow-policy`
+/// НЕ консумируется (REPORTED-ключ) — выделенная цепочка всегда ездит
+/// БЕЗ policy-слоя (эталон при `true` применяет nameserver-policy к
+/// direct-резолверу).
+pub struct PolicyDirectResolver {
+    /// Резолвер под замком (требование `Sync` шва; живой объём
+    /// однопоточен — замок инструмент заимствования, прецедент
+    /// [`DnsRelaySlot`]-дисциплины).
+    resolver: Mutex<OrchestratedResolver>,
+    /// Выбранная цепочка эндпоинтов (решение — на ФАБРИКЕ, на резолв
+    /// не пересчитывается).
+    endpoints: Vec<ResolverEndpoint>,
+}
+
+/// Выбор DIRECT-цепочки (чистая функция — паритет
+/// executor.go:296-300): непустой `direct_nameserver` → выделенная;
+/// пустой → основная `nameserver`.
+fn chosen_direct_endpoints(policy: &DnsPolicy) -> Vec<ResolverEndpoint> {
+    if policy.direct_nameserver.is_empty() {
+        policy.nameserver.clone()
+    } else {
+        policy.direct_nameserver.clone()
+    }
+}
+
+/// Фабрика прод-адаптера (территория фабрики — прецедент
+/// [`build_relay_resolver`]): конвейер тот же, что у [`build_resolver`];
+/// политика берётся ТОЛЬКО для выбора цепочки (дальше резолв ездит
+/// БЕЗ policy-слоя — граница [`PolicyDirectResolver`]).
+///
+/// # Errors
+/// [`ResolverBuildError`] — отказ политика/сборки (тот же класс, что у
+/// соседних фабрик; значения профиля в текст НЕ попадают).
+pub fn build_direct_resolver(
+    raw: &RawDnsConfig,
+    injections: ResolverInjections,
+) -> Result<PolicyDirectResolver, ResolverBuildError> {
+    let (resolver, policy) = build_parts(raw, injections)?;
+    Ok(PolicyDirectResolver {
+        resolver: Mutex::new(resolver),
+        endpoints: chosen_direct_endpoints(&policy),
+    })
+}
+
+impl PolicyDirectResolver {
+    /// Выбранная цепочка (диагностика/тесты — форма выбора, БЕЗ
+    /// сетевых эффектов).
+    #[must_use]
+    pub fn endpoints(&self) -> &[ResolverEndpoint] {
+        &self.endpoints
+    }
+}
+
+impl crate::dns_pipeline::DirectTargetResolver for PolicyDirectResolver {
+    fn resolve_direct(&self, host: &str) -> io::Result<IpAddr> {
+        let mut guard = self
+            .resolver
+            .lock()
+            .map_err(|_| io::Error::other("the direct resolver lock is poisoned"))?;
+        // IP-литерал — без сети (семантика ноги: адрес уже есть).
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(ip);
+        }
+        let plan = ResolutionPlan::Chain(self.endpoints.clone(), Vec::new(), false);
+        // A — прежде (предпочитаемое семейство датаграммы TUN); при
+        // NODATA — AAAA (документированная аппроксимация: эталон
+        // резолвит ПРЕДПОЧТЕННОЕ семейство соединения).
+        for qtype in [Qtype::A, Qtype::Aaaa] {
+            let Ok(response) = guard.resolve(&plan, host, qtype) else {
+                continue;
+            };
+            if let Some(ip) = response
+                .answers
+                .iter()
+                .filter_map(|record| match (&record.data, qtype) {
+                    (RecordData::A(v4), Qtype::A) => Some(IpAddr::V4(*v4)),
+                    (RecordData::Aaaa(v6), Qtype::Aaaa) => Some(IpAddr::V6(*v6)),
+                    _ => None,
+                })
+                .next()
+            {
+                return Ok(ip);
+            }
+        }
+        Err(io::Error::other("the direct resolver answered no address"))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // the relay slot (стадия 4, срез 12-14-ii — живой объём)
 // ---------------------------------------------------------------------------
 
@@ -613,6 +718,32 @@ mod tests {
             system_hosts: None,
             endpoint_router: None,
         }
+    }
+
+    // ===== (DNS-1, срез 12-43d) выбор DIRECT-цепочки =====
+
+    #[test]
+    fn dns1_empty_direct_chain_falls_back_to_the_main_nameserver() {
+        // Паритет executor.go:296-300 (ловушка `Resolver.Invalid()` =
+        // «пригоден»): пустой `direct-nameserver` → основная цепочка.
+        let main = vec![aeris_dns::parse_endpoint("223.5.5.5").expect("endpoint")];
+        let policy = DnsPolicy {
+            nameserver: main.clone(),
+            ..Default::default()
+        };
+        assert_eq!(chosen_direct_endpoints(&policy), main);
+    }
+
+    #[test]
+    fn dns1_dedicated_direct_chain_wins() {
+        // Непустой `direct-nameserver` → выделенная цепочка.
+        let dedicated = vec![aeris_dns::parse_endpoint("119.29.29.29").expect("endpoint")];
+        let policy = DnsPolicy {
+            nameserver: vec![aeris_dns::parse_endpoint("223.5.5.5").expect("endpoint")],
+            direct_nameserver: dedicated.clone(),
+            ..Default::default()
+        };
+        assert_eq!(chosen_direct_endpoints(&policy), dedicated);
     }
 
     // ===== (7) the build with the injections =====

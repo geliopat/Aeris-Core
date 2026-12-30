@@ -51,6 +51,14 @@
 //!   (непустой остаток), глубокая грамматика `parseDomain` — при
 //!   потребности (консервативный отказ недопустим: фикстура
 //!   FlClashX проходит);
+//! - DNS-2 (срез 12-43d): пэйлоады-правила `geosite:`/`rule-set:` в
+//!   `force-domain`/`skip-domain` — структурный CONFIG-ОТКАЗ
+//!   (регистронезависимо). Граница-док: эталон консумирует эти
+//!   формы через реестр правил (DNS-провайдеры/rule-set), а рантайм
+//!   провайдеров в Aeris ещё НЕ развёрнут — полный консум
+//!   запланирован после него; до тех пор тихий `Exact`-матчер
+//!   («геosite:apple» как литеральное имя) — скрытая деградация,
+//!   запрещена AGENTS §2;
 //! - парные порты `N-M` с N>M — МЕНЯЮТСЯ местами, НЕ отказ
 //!   (прецедент `aeris_tun::config::parse_unsigned_range` — паритет
 //!   `utils.NewRange`);
@@ -141,7 +149,22 @@ pub enum DomainPattern {
 impl DomainPattern {
     /// The pattern from one list item; `field` — путь поля-источника
     /// для отказа (голый префикс / пустой остаток — fail-closed).
+    ///
+    /// DNS-2 (срез 12-43d): формы-пэйлоады правила (`geosite:`,
+    /// `rule-set:`) ОТКАЗЫВАЮТСЯ структурно — эталон консумирует их
+    /// через реестр правил (DNS-провайдеры/наборы), а реестр
+    /// провайдеров в Aeris ещё НЕ развёрнут (полный консум — после
+    /// рантайма провайдеров). Граница: до тех пор запись с таким
+    /// пэйлоадом — CONFIG-отказ, НЕ тихий `Exact`-матчер (иначе
+    /// `geosite:apple` ехал бы как литеральное имя «geosite:apple» —
+    /// скрытая деградация, запрещена AGENTS §2).
     fn parse(item: &str, field: &'static str) -> Result<Self, SnifferError> {
+        // Семантика регистронезависимого префикса — дисциплина P9
+        // (strings.EqualFold-эквивалент в aeris-routing).
+        let lowered = item.to_ascii_lowercase();
+        if lowered.starts_with("geosite:") || lowered.starts_with("rule-set:") {
+            return Err(SnifferError::config(field));
+        }
         if let Some(rest) = item.strip_prefix('+') {
             let rest = rest.strip_prefix('.').unwrap_or(rest);
             if rest.is_empty() {
@@ -1289,6 +1312,28 @@ mod tests {
         assert_eq!(error.path(), "sniffer.force-domain");
         let error = parse_error("sniffer:\n  skip-domain: ['*']\n");
         assert_eq!(error.path(), "sniffer.skip-domain");
+    }
+
+    #[test]
+    fn dns2_rule_payload_forms_are_refused_structurally() {
+        // DNS-2 (срез 12-43d): `geosite:`/`rule-set:` — CONFIG-отказ
+        // (полный консум — после рантайма провайдеров); тихий
+        // `Exact`-матчер НЕ строится (скрытая деградация запрещена).
+        for item in [
+            "geosite:apple",
+            "GeoSite:apple",
+            "rule-set:geoip",
+            "RULE-SET:x",
+        ] {
+            assert!(
+                DomainPattern::parse(item, "sniffer.force-domain").is_err(),
+                "{item} — структурный отказ"
+            );
+        }
+        let error = parse_error("sniffer:\n  skip-domain: ['geosite:cn']\n");
+        assert_eq!(error.path(), "sniffer.skip-domain");
+        // Литерал С «гео»-подстрокой НЕ в префиксе — форма прежняя.
+        assert!(DomainPattern::parse("not-geosite.org", "sniffer.force-domain").is_ok());
     }
 
     #[test]

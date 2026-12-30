@@ -657,6 +657,14 @@ pub struct VlessTunDialer {
     /// гонки: `or_insert` сохраняет первый (проигравший пул дропается
     /// — `Client::drop` закрывает сессии).
     smux_pools: Mutex<HashMap<String, Arc<SmuxDialer>>>,
+    /// Пер-нода TLS-конфиги (срез 12-43d P3/P4): ЛЕНИВАЯ сборка при
+    /// АКТИВНЫХ TLS-переопределениях узла (trust/ech/shadow-tls —
+    /// [`NodeSpec::tls_overrides_active`]); НЕактивный набор =
+    /// общий [`VlessTunDialer::tls`] (нулевое изменение поведения).
+    /// Дисциплина гонки — как у [`SmuxDialer`]-реестра: лок НЕ
+    /// держится через точку ожидания (сборка асинхронна — ECH-резолв
+    /// может диалиться); `or_insert` сохраняет первый.
+    node_tls_cache: Mutex<HashMap<String, Arc<ClientConfig>>>,
 }
 
 impl VlessTunDialer {
@@ -677,6 +685,7 @@ impl VlessTunDialer {
             tls,
             queue_depth: DEFAULT_QUEUE_DEPTH,
             smux_pools: Mutex::new(HashMap::new()),
+            node_tls_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -705,6 +714,49 @@ impl VlessTunDialer {
         Ok(spec)
     }
 
+    /// TLS-конфиг ноды (срез 12-43d P3/P4): активный набор
+    /// TLS-переопределений узла (trust/ech/shadow-tls —
+    /// [`NodeSpec::tls_overrides_active`]) → пер-нода конфиг
+    /// [`aeris_connect::vless_client_tls`] (ЛЕНИВЫЙ кэш на имя прокси;
+    /// параметры сборки — те же дефолты вызывающей стороны: профиль
+    /// без shuffle; ECH-резолв выполняет свой `block_on` — НЕворкер-
+    /// поток пампа, дом-граница решения 7). НЕактивный набор →
+    /// общий [`Self::tls`] (нулевое изменение поведения).
+    ///
+    /// REALITY-композиция `ClientConfig` НЕ принимает (прецедент C6):
+    /// на REALITY-ветвях поля НЕ распространяются (граница — доки
+    /// полей спеки).
+    ///
+    /// # Errors
+    /// Отказ билдера ([`aeris_connect::ConnectError`]: траст-стоп,
+    /// ECH-резолв, сборка TLS); отравление кэша.
+    fn tls_for(&self, proxy: &str, spec: &NodeSpec) -> io::Result<Arc<ClientConfig>> {
+        if !spec.tls_overrides_active() {
+            return Ok(Arc::clone(&self.tls));
+        }
+        if let Some(cached) = self
+            .node_tls_cache
+            .lock()
+            .map_err(|_| io::Error::other("the node TLS cache is poisoned"))?
+            .get(proxy)
+        {
+            return Ok(Arc::clone(cached));
+        }
+        // Сборка ВНЕ лока (асинхронна — ECH-резолв может диалиться;
+        // дисциплина гонки — как у smux-реестра).
+        let built = self
+            .handle
+            .block_on(aeris_connect::vless_client_tls(spec, None, false))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let mut guard = self
+            .node_tls_cache
+            .lock()
+            .map_err(|_| io::Error::other("the node TLS cache is poisoned"))?;
+        // Дисциплина гонки: второй вставивший сохраняет ПЕРВЫЙ
+        // (проигравший конфиг дропается здесь).
+        Ok(Arc::clone(guard.entry(proxy.to_owned()).or_insert(built)))
+    }
+
     /// Нодный пул sing-mux (C8): ЛЕНИВАЯ сборка на имя ноды
     /// (underlying-фабрика привязана к шаблону ноды). Блок должен
     /// быть АКТИВЕН (дисциплина вызывающей стороны — прямые пути
@@ -722,6 +774,10 @@ impl VlessTunDialer {
                 io::Error::other(format!("proxy {proxy}: the smux block is not enabled"))
             })?
             .clone();
+        // TLS-конфиг ноды (срез 12-43d P3/P4) — ДО лока реестра
+        // (сборка может диалиться ECH-резолвом: лок НЕ держится через
+        // точки ожидания — дисциплина C8).
+        let tls = self.tls_for(proxy, spec)?;
         let mut guard = self
             .smux_pools
             .lock()
@@ -730,7 +786,7 @@ impl VlessTunDialer {
             return Ok(Arc::clone(existing));
         }
         let dialer = Arc::new(
-            SmuxDialer::new(spec, &self.transport, &self.tls, &options)
+            SmuxDialer::new(spec, &self.transport, &tls, &options)
                 .map_err(|err| io::Error::other(err.to_string()))?,
         );
         // Дисциплина гонки: второй вставивший сохраняет ПЕРВЫЙ;
@@ -793,13 +849,11 @@ impl VlessTunDialer {
             return self.bridge_udp_smux(proxy, &spec);
         }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
+        // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
+        let tls = self.tls_for(proxy, &spec)?;
         let session = self
             .handle
-            .block_on(connect_node_udp(
-                &spec,
-                &self.transport,
-                Arc::clone(&self.tls),
-            ))
+            .block_on(connect_node_udp(&spec, &self.transport, tls))
             .map_err(|err| io::Error::other(err.to_string()))?;
         let (reader, writer) = session.split();
         let (bridge, uplink_task, downlink_task) =
@@ -849,9 +903,11 @@ impl VlessTunDialer {
             )));
         }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
+        // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
+        let tls = self.tls_for(proxy, &spec)?;
         let session = self
             .handle
-            .block_on(connect_node(&spec, &self.transport, Arc::clone(&self.tls)))
+            .block_on(connect_node(&spec, &self.transport, tls))
             .map_err(|err| io::Error::other(err.to_string()))?;
         let (reader, writer) = session.split();
         let (carrier, uplink_task, downlink_task) =
@@ -905,9 +961,11 @@ impl VlessTunDialer {
             )));
         }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
+        // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
+        let tls = self.tls_for(proxy, &spec)?;
         let session = self
             .handle
-            .block_on(connect_node_carried(&spec, carrier, Arc::clone(&self.tls)))
+            .block_on(connect_node_carried(&spec, carrier, tls))
             .map_err(|err| io::Error::other(err.to_string()))?;
         let (reader, writer) = session.split();
         let (bridge, uplink_task, downlink_task) =
@@ -942,13 +1000,11 @@ impl VlessTunDialer {
             )));
         }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
+        // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
+        let tls = self.tls_for(proxy, &spec)?;
         let session = self
             .handle
-            .block_on(connect_node_udp_carried(
-                &spec,
-                carrier,
-                Arc::clone(&self.tls),
-            ))
+            .block_on(connect_node_udp_carried(&spec, carrier, tls))
             .map_err(|err| io::Error::other(err.to_string()))?;
         let (reader, writer) = session.split();
         let (bridge, uplink_task, downlink_task) =
@@ -986,9 +1042,11 @@ impl ProxyDialer for VlessTunDialer {
             return Ok(bridge);
         }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
+        // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
+        let tls = self.tls_for(proxy, &spec)?;
         let session = self
             .handle
-            .block_on(connect_node(&spec, &self.transport, Arc::clone(&self.tls)))
+            .block_on(connect_node(&spec, &self.transport, tls))
             .map_err(|err| io::Error::other(err.to_string()))?;
         let (reader, writer) = session.split();
         let (bridge, uplink_task, downlink_task) =
@@ -1017,13 +1075,11 @@ impl ProxyDialer for VlessTunDialer {
             return self.bridge_udp_smux(proxy, &spec);
         }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
+        // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
+        let tls = self.tls_for(proxy, &spec)?;
         let session = self
             .handle
-            .block_on(connect_node_udp(
-                &spec,
-                &self.transport,
-                Arc::clone(&self.tls),
-            ))
+            .block_on(connect_node_udp(&spec, &self.transport, tls))
             .map_err(|err| io::Error::other(err.to_string()))?;
         let (reader, writer) = session.split();
         let (bridge, uplink_task, downlink_task) =
@@ -1614,6 +1670,9 @@ mod tests {
             alpn: None,
             dial: Default::default(),
             smux: None,
+            ech: None,
+            shadow_tls: None,
+            trust: Default::default(),
             target: TargetSpec {
                 host: "127.0.0.1".to_owned(),
                 port: 80,

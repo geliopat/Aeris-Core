@@ -5,7 +5,10 @@
 //! `constant/path.go`).
 //!
 //! Пять YAML-ключей верхнего уровня карточки `proxies[]` (не
-//! вложенные блоки) — trojan/hysteria2/tuic/anytls:
+//! вложенные блоки) — trojan/hysteria2/tuic/anytls; срез 12-43d
+//! (дефект P3, решение владельца 31.12 — расширение C6-скоупа):
+//! также vless/vmess (паритет `vless.go:84-88` / `vmess.go:65-69`:
+//! те же пять полей у обоих адаптеров):
 //!
 //! * `skip-cert-verify` (строгий bool) — цепь/имя НЕ проверяются,
 //!   хендшейк-подписи делегированы алгоритмам провайдера (паритет Go
@@ -133,10 +136,10 @@ impl std::fmt::Display for TrustError {
 
 /// TLS-trust поля верхнего уровня спеки прокси (парсинг из одного
 /// декодированного `proxies[]` JSON; общий для
-/// trojan/hysteria2/tuic/anytls — паритет mihomo
-/// `TrojanOption`/`Hysteria2Option`/`TuicOption`/`AnyTLSOption`
-/// @ `af0c8cd6`: у всех четырёх адаптеров `ca.GetTLSConfig` получает
-/// одни и те же поля).
+/// trojan/hysteria2/tuic/anytls + vless/vmess (срез 12-43d, P3) —
+/// паритет mihomo `TrojanOption`/`Hysteria2Option`/`TuicOption`/
+/// `AnyTLSOption`/`VlessOption`/`VmessOption` @ `af0c8cd6`: у всех
+/// шести адаптеров `ca.GetTLSConfig` получает одни и те же поля).
 ///
 /// `Debug` печатает только наличие полей (СЕКРЕТ — §2: `private-key`
 /// и DER-ключ пары никогда).
@@ -236,6 +239,19 @@ impl TrustFields {
             name_cert_verify,
             client_pair,
         })
+    }
+
+    /// Активна ли хотя бы одна trust-поле (публичный гейт для
+    /// вызывающей стороны: НЕактивный набор = общий TLS-конфиг
+    /// вызывающей стороны — нулевое изменение поведения; срез
+    /// 12-43d P3: пер-нода конфиг в `VlessTunDialer` строится
+    /// ТОЛЬКО при активном наборе/аддонах).
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.skip_cert_verify
+            || self.fingerprint.is_some()
+            || self.name_cert_verify.is_some()
+            || self.client_pair.is_some()
     }
 
     /// Механизм верификации: `None` — исторический путь (системный

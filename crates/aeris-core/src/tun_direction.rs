@@ -420,6 +420,31 @@ fn run_session(
     let router_clone: Arc<crate::dns_endpoint_router::DnsEndpointRouter> = Arc::clone(&dns_router);
     let router_seam: Arc<dyn aeris_dns::EndpointRouter> = router_clone;
     injections.endpoint_router = Some(router_seam);
+    // (3a2) DIRECT-target резолвер (срез 12-43d DNS-1 — паритет
+    // `DirectHostResolver` @ executor.go:296-300): выделенный
+    // `direct-nameserver`, ПУСТОЙ — `nameserver`. Гейт паритета:
+    // `dns.enable: false` → эталон обнуляет DirectHostResolver
+    // (executor.go:240-246) → шов НЕ ставится (форма прежняя).
+    // Ресурсы — КЛОНЫ инъекций (bootstrap Clone; tls Arc; СВОЙ кэш —
+    // отдельный резолвер; hosts-слой НЕ attaches: эталонный
+    // direct-резолвер — сырой DNS-резолвер без hosts-слоя).
+    let direct_resolver = if mapping.enabled {
+        Some(
+            crate::dns_runtime::build_direct_resolver(
+                &mapping.raw,
+                crate::dns_runtime::ResolverInjections {
+                    bootstrap: injections.bootstrap.clone(),
+                    tls: Arc::clone(&injections.tls),
+                    cache: aeris_dns::DnsCache::new(),
+                    system_hosts: None,
+                    endpoint_router: injections.endpoint_router.clone(),
+                },
+            )
+            .map_err(|error| format!("the direct resolver: {error}"))?,
+        )
+    } else {
+        None
+    };
     let dns = assemble_dns(document, injections, &lan_addresses)
         .map_err(|error| format!("the dns assembly: {error}"))?;
 
@@ -526,6 +551,14 @@ fn run_session(
     // офлайн-биндингом; `drop`/`pipeline` — план НЕ ставится, пайплайн
     // инертен).
     session.bind_excluded_direct(&wiring);
+
+    // (5a0c) DIRECT-target резолвер (срез 12-43d DNS-1): шов ставится
+    // ПОСЛЕ композиции, до запуска драйвера (прецедент швов (5a));
+    // `dns.enable: false` → шва НЕТ (гейт паритета — (3a2), паритет
+    // executor.go:240-246).
+    if let Some(resolver) = direct_resolver {
+        session.install_direct_resolver(Arc::new(resolver));
+    }
 
     // (5a) The sniffer seam (стадия 4, срез 12-16-iii): секция
     // `sniffer:` документа — честные ветви (прецедент DPI-блока

@@ -762,6 +762,36 @@ pub struct NodeSpec {
     /// `aeris-config::check_smux_option` отклоняет мусор раньше);
     /// матрица консумпции — док модуля [`smux`].
     pub smux: Option<smux::SmuxOptions>,
+    /// `ech-opts` (срез 12-43d P4): общий [`crate::ech`] парсер
+    /// (паритет A4.4/A5/A6/A7-1 — mihomo `vless.go:73` ECHOpts);
+    /// ECH входит в TLS-конструкцию ([`vless_client_tls`], НА
+    /// БИЛД-ТАЙМЕ). Инертен при отсутствии/`enable: false`.
+    pub ech: Option<crate::ech::EchSpec>,
+    /// `shadow-tls-opts` (срез 12-43d P4):
+    /// [`aeris_shadowtls_core::Spec`] (паритет A7-3 — mihomo
+    /// `vless.go:74` ShadowTLSOpts; пароль СЕКРЕТЕН — `Spec`'s Debug
+    /// редуцирует). v1 — TLS-конфиг с TLS 1.2-пином
+    /// ([`vless_client_tls`]); v2 — tee-хеш + фрейминг в
+    /// [`dial_transport`] (сети — только tcp/ws/grpc, гард в
+    /// диал-пути; http/h2/mkcp — fail-closed, документированная
+    /// граница). Инертен при отсутствии блока; гейта `enabled` НЕТ
+    /// (паритет оркл `ShadowTLSOptions.Parse`: инертность = нулевая
+    /// пара password/version).
+    pub shadow_tls: Option<aeris_shadowtls_core::Spec>,
+    /// TLS-trust поля верхнего уровня (срез 12-43d P3 — расширение
+    /// C6-скоупа: `skip-cert-verify`/`fingerprint`/`name-cert-verify`
+    /// /`certificate`/`private-key`; паритет mihomo `vless.go:84-88`
+    /// и `vmess.go:65-69`). Применяются в [`vless_client_tls`]
+    /// (единый TLSConfig — паритет: mihomo строит один `GetTLSConfig`
+    /// для опции узла); REALITY-композиция (`connect_reality` /
+    /// `connect_xhttp_reality`) `ClientConfig` НЕ принимает (рекорд-
+    /// слой torajs-tls в aeris-reality) — поля на ней НЕ
+    /// распространяются (прецедент C6). `Debug` редуцирует mTLS-пару.
+    ///
+    ///_NE_ путаница с [`Self::fingerprint`]: тот — `client-
+    /// fingerprint` (uTLS-профиль REALITY-хендшейка), этот — SHA-256
+    /// пин сертификата (mihomo-паритет `fingerprint`).
+    pub trust: crate::tls_trust::TrustFields,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -993,6 +1023,47 @@ impl NodeSpec {
         // поведение идентично).
         let fingerprint = parse_client_fingerprint(obj)?;
 
+        // Срез 12-43d P4: `ech-opts` — общий парсер ([`crate::ech`],
+        // паритет A4.4/A5/A6/A7-1 — mihomo `vless.go:73`);
+        // `shadow-tls-opts` — единый парсер с trojan (паритет A7-3 —
+        // mihomo `vless.go:74`). `restls-opts`/`jls-opts` —
+        // UNSUPPORTED на разборе (контент-гейт: нулевые строки =
+        // инертен — паритет `RestlsOptions.Parse`/`JLSOptions.Parse`;
+        // restls — физический блокер D-36 ~500KB форк crypto/tls,
+        // jls — форк-ворк-айтем; прецедент anytls `reject_unsupported`).
+        // `tlsmirror-opts` — ТОЛЬКО vmess (`vmess.go:76`; у vless-
+        // адаптера ключа нет — `vless.go:58-91`).
+        let ech = crate::ech::parse_ech(obj)?;
+        let shadow_tls = crate::trojan::parse_shadow_tls_opts(obj)?;
+        if crate::content_gated(obj, "restls-opts", "proxies[].restls-opts")? {
+            return Err(ConnectError::Unsupported("restls-opts"));
+        }
+        if crate::content_gated(obj, "jls-opts", "proxies[].jls-opts")? {
+            return Err(ConnectError::Unsupported("jls-opts"));
+        }
+        // Взаимоисключения securityModes (паритет mihomo
+        // vless.go:538-553: ShadowTLS/REALITY >1 → ошибка; restls/
+        // jls уже fail-closed выше). ECH+REALITY:
+        // [`aeris_reality::RealityConfig`] ECH-поверхности не имеет —
+        // Aeris отклоняет (СТРОЖЕ mihomo — честная фиксация D-36;
+        // прецедент trojan A1).
+        if reality.is_some() && shadow_tls.is_some() {
+            return Err(ConnectError::Unsupported(
+                "reality-opts with shadow-tls-opts (vless)",
+            ));
+        }
+        if reality.is_some() && ech.is_some() {
+            return Err(ConnectError::Unsupported(
+                "reality-opts with ech-opts (vless)",
+            ));
+        }
+        // Срез 12-43d P3: TLS-trust поля верхнего уровня (паритет
+        // `GetTLSConfig`; шейп/загрузка пары — на разборе, как у
+        // референса). `fingerprint` (пин) НЕ конфликтует с
+        // `client-fingerprint` ([`Self::fingerprint`] — uTLS-профиль
+        // REALITY): разные YAML-ключи.
+        let trust = crate::tls_trust::TrustFields::parse(obj)?;
+
         // Transport option blocks (P2 срез H + I + J + K): разбираются
         // fail-closed независимо от `network` — при несоответствующем
         // транспорте блок инертен (семантика mihomo: поле структуры
@@ -1028,8 +1099,22 @@ impl NodeSpec {
             alpn,
             dial,
             smux,
+            ech,
+            shadow_tls,
+            trust,
             target,
         })
+    }
+
+    /// Активны ли TLS-переопределения узла (срез 12-43d P3/P4 —
+    /// публичный гейт для вызывающей стороны: НЕактивный набор =
+    /// общий TLS-конфиг вызывающей стороны — нулевое изменение
+    /// поведения; активный — пер-нода конфиг [`vless_client_tls`]).
+    /// REALITY-композиция `ClientConfig` НЕ принимает — на ней поля
+    /// НЕ распространяются (прецедент C6; граница — доки полей).
+    #[must_use]
+    pub fn tls_overrides_active(&self) -> bool {
+        self.ech.is_some() || self.shadow_tls.is_some() || self.trust.is_active()
     }
 }
 
@@ -1937,6 +2022,117 @@ pub(crate) fn tls_with_alpn(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Единый TLS-билдер нодных TLS-аддонов (срез 12-43d, P3/P4)
+// ---------------------------------------------------------------------------
+
+/// Единая TLS-конструкция спеки ноды с транспортными аддонами (срез
+/// 12-43d, дефекты P3/P4 — паритет mihomo `vmess.StreamTLSConn` @
+/// `af0c8cd6` + `ca.GetTLSConfig`): ОДНА композиция на всех трёх
+/// носителей (trojan/vless/vmess):
+///
+/// * активный `shadow-tls-opts` ПРИОРИТЕТЕН над ECH (ECH игнорируется
+///   БЕЗ ошибки — паритет приоритета `StreamTLSConn`: ShadowTLS идёт
+///   первым; камуфляжный хендшейк принадлежит shadowtls-транспорту);
+/// * версия 1 — TLS 1.2-пин ([`aeris_tls::system_client_config_tls12_with_trust`]
+///   — паритет `NewShadowTLS` Min/MaxVersion; пароль клиентом не
+///   используется); версия 2/инерт — обычный конфиг (v2-хендшейк —
+///   обычная TLS-сессия; tee-хеш и фрейминг — забота диал-пути
+///   [`dial_transport`]);
+/// * TLS-trust поля верхнего уровня спеки (P3 — C6-скоуп):
+///   применяются К ВСЕМ веткам билдера (паритет: mihomo строит один
+///   `GetTLSConfig` для опции узла — в т.ч. камуфляжный хендшейк
+///   shadow-tls v1 несёт те же поля);
+/// * `fallback` — имя сверки пина и DNS-вопроса ECH (`sni`/
+///   `servername` ?? хост узла — паритет оркл-дефолта `option.SNI =
+///   sni ?: server`; для vless/vmess ws — полный SNI-путь
+///   [`ws_tls_sni`], паритет `streamTLSConn`-ветки ws).
+///
+/// Профиль `client-fingerprint` → профиль — забота вызывающей
+/// стороны (параметр `profile`); ECH-режим резолвится ЗДЕСЬ (НА
+/// БИЛД-ТАЙМЕ — форк `with_ech`, пост-фактум-инъекция невозможна).
+///
+/// # Errors
+/// Ошибки [`crate::ech::resolve_ech_mode`] (см. там) +
+/// [`aeris_tls::Error`] (траст-стоп/сборка) + [`crate::tls_trust`]
+/// (траст-механизм) → [`ConnectError::Tls`] (сообщение несёт
+/// категорию ошибки сборки, без секретов).
+pub(crate) async fn addon_client_tls(
+    ech: Option<&crate::ech::EchSpec>,
+    shadow_tls: Option<&aeris_shadowtls_core::Spec>,
+    trust: &crate::tls_trust::TrustFields,
+    fallback: &str,
+    profile: Option<&aeris_tls::BrowserProfile>,
+    shuffle: bool,
+) -> Result<Arc<ClientConfig>, ConnectError> {
+    // Активный shadow-tls → ECH игнорируется (приоритет ShadowTLS,
+    // без ошибки). Иначе — общий ECH-путь (A7-1/D-A7-3).
+    let ech_mode = if shadow_tls.is_some() {
+        None
+    } else {
+        crate::ech::resolve_ech_mode(ech, fallback).await?
+    };
+    // Trust-поля верхнего уровня (независимый шов от ECH/версии —
+    // паритет `GetTLSConfig`).
+    let trust = crate::tls_trust::build_trust(trust, fallback)?;
+    let tls = match shadow_tls {
+        // v1: passthrough-хендшейк с TLS 1.2-пином (паритет
+        // `DialContextConn` case 1: пароль клиентом НЕ используется).
+        Some(s) if s.version == aeris_shadowtls_core::Version::V1 => {
+            aeris_tls::system_client_config_tls12_with_trust(profile, shuffle, trust)
+        }
+        // v2 / инертный путь: обычный конфиг (без ECH — см. выше).
+        _ => aeris_tls::system_client_config_with_trust(profile, shuffle, ech_mode, trust),
+    };
+    let tls = tls.map_err(|e| ConnectError::Tls(std::io::Error::other(e.to_string())))?;
+    Ok(Arc::new(tls))
+}
+
+/// Собрать TLS-конфиг дата-плоскости VLESS (прод-путь вызывающей
+/// стороны; срез 12-43d P3/P4 — паритет mihomo `vless.go
+/// streamTLSConn` + `vmess.StreamTLSConn`): браузерный профиль
+/// (порядки шифров/расширений) + ECH/shadow-tls/trust-поля — общая
+/// композиция [`addon_client_tls`].
+///
+/// Имя сверки/DAQ-имя ECH (`fallback`): ws → полный SNI-путь
+/// [`ws_tls_sni`] (servername → кастомный Host → хост узла —
+/// паритет ветки ws `streamTLSConn`); прочие сети — `servername` ??
+/// хост узла (паритет `option.SNI = servername ?: server`).
+///
+/// Граница (прецедент C6): REALITY-композиция ([`connect_reality`] /
+/// `connect_xhttp_reality`) `ClientConfig` НЕ принимает (рекорд-слой
+/// torajs-tls в aeris-reality) — trust/ech/shadow-tls поля на ней НЕ
+/// распространяются (задокументировано).
+///
+/// # Errors
+/// Ошибки [`addon_client_tls`].
+pub async fn vless_client_tls(
+    spec: &NodeSpec,
+    profile: Option<&aeris_tls::BrowserProfile>,
+    shuffle: bool,
+) -> Result<Arc<ClientConfig>, ConnectError> {
+    let fallback = match spec.network {
+        NodeNetwork::Ws => ws_tls_sni(
+            &spec.server,
+            spec.server_name.as_deref(),
+            spec.ws_opts.as_ref(),
+        ),
+        _ => spec
+            .server_name
+            .clone()
+            .unwrap_or_else(|| spec.server.clone()),
+    };
+    addon_client_tls(
+        spec.ech.as_ref(),
+        spec.shadow_tls.as_ref(),
+        &spec.trust,
+        &fallback,
+        profile,
+        shuffle,
+    )
+    .await
+}
+
 /// Собрать WS-опции апгрейда из [`WsOpts`] (дефолт `Host` передаёт
 /// вызывающий: хост узла для vless/vmess, SNI ?? хост узла для trojan).
 pub(crate) fn upgrade_options(
@@ -2348,10 +2544,19 @@ fn vless_dial_plan(
     };
     // ALPN-матрица: ws → хардкод http/1.1 (нодный alpn игнорируется);
     // http → нодный alpn; tcp → без изменений (профиль вызывающей стороны).
-    // Аддон-флаг: у vless-носителя transport-аддонов нет (A7-3).
+    // Аддон-флаг (срез 12-43d P4): активный `shadow-tls-opts` — для
+    // vless-носителя исход ws-ветки НЕ меняется (ветка `trojan=false`
+    // матрицы хардкодит ["http/1.1"] с/без аддона — паритет
+    // `vless.go:187-210`: обе ws-ветки `NextProtos: ["http/1.1"]`),
+    // флаг передаётся для документальной точности вызова.
     let tls_cfg = tls_with_alpn(
         tls,
-        transport_alpn(spec.network, false, false, spec.alpn.as_deref()),
+        transport_alpn(
+            spec.network,
+            false,
+            spec.shadow_tls.is_some(),
+            spec.alpn.as_deref(),
+        ),
     );
     // WS-опции апгрейда (Host = хост узла; кастомный Host переопределяет в
     // хендшейке — семантика aeris-websocket).
@@ -2427,9 +2632,12 @@ async fn dial_node_stream(
             h2,
             mkcp: None,
         },
-        // A7-3: у vless-носителя shadow-tls-аддона нет (mihomo
-        // vless-адаптер: только ECH/Reality).
-        None,
+        // Срез 12-43d P4: `shadow-tls-opts` vless-носителя ОБСЛУЖИВАЕТСЯ
+        // (паритет mihomo `vless.go:74` + `StreamTLSConn`-ветка
+        // аддонов): v1 — конфиг уже запинен `vless_client_tls`, здесь
+        // инертна; v2 — tee-хеш + фрейминг в диал-пути (сети — только
+        // tcp/ws/grpc, гард в [`dial_transport`]).
+        spec.shadow_tls.as_ref(),
     )
     .await
 }
@@ -3489,6 +3697,9 @@ mod tests {
             alpn: None,
             dial: basic_dial::DialOptions::default(),
             smux: None,
+            ech: None,
+            shadow_tls: None,
+            trust: Default::default(),
             target: TargetSpec {
                 host: "127.0.0.1".to_owned(),
                 port: 80,
@@ -4014,5 +4225,157 @@ mod tests {
         assert_eq!(cfg.user_agent, "U");
         assert_eq!(cfg.ping_interval_secs, 30);
         assert_eq!(cfg.host, "n.example:443");
+    }
+
+    // -- Срез 12-43d P3/P4: TLS-переопределения vless-носителя -------------
+
+    /// Ключ верхнего уровня в базовую карточку (тестовый мутатор —
+    /// конвенция этого модуля: `minimal_vless` + вставка).
+    fn with_key(base: serde_json::Value, key: &str, value: serde_json::Value) -> serde_json::Value {
+        let mut v = base;
+        v.as_object_mut()
+            .expect("object")
+            .insert(key.to_owned(), value);
+        v
+    }
+
+    /// P3: trust-поля верхнего уровня парсятся (расширение C6-скоупа:
+    /// паритет mihomo `vless.go:84-88` — те же пять ключей).
+    #[test]
+    fn vless_tls_trust_fields_parse_and_activate() {
+        let card = with_key(
+            with_key(minimal_vless(), "skip-cert-verify", serde_json::json!(true)),
+            "fingerprint",
+            serde_json::json!("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        );
+        let spec = NodeSpec::from_proxy_json(&card, target()).expect("trust parse");
+        assert!(spec.trust.skip_cert_verify);
+        assert!(spec.trust.fingerprint.is_some());
+        assert!(spec.tls_overrides_active());
+        // Пин (mihomo-паритет `fingerprint`) НЕ путается с
+        // `client-fingerprint` (uTLS-профиль): разные ключи.
+        assert!(spec.fingerprint.is_none());
+    }
+
+    /// P4: ECH/shadow-tls парсятся общим парсером; НЕактивный набор —
+    /// гейт молчит (нулевое изменение поведения).
+    #[test]
+    fn vless_ech_and_shadow_tls_parse_and_gate() {
+        let inert = NodeSpec::from_proxy_json(&minimal_vless(), target()).expect("ok");
+        assert!(!inert.tls_overrides_active());
+        assert!(inert.ech.is_none());
+        assert!(inert.shadow_tls.is_none());
+
+        let card = with_key(
+            with_key(
+                minimal_vless(),
+                "ech-opts",
+                serde_json::json!({ "enable": true }),
+            ),
+            "shadow-tls-opts",
+            serde_json::json!({ "password": "pw", "version": 2 }),
+        );
+        let spec = NodeSpec::from_proxy_json(&card, target()).expect("addons parse");
+        assert!(spec.tls_overrides_active());
+        assert!(
+            spec.shadow_tls
+                .as_ref()
+                .is_some_and(|s| s.version == aeris_shadowtls_core::Version::V2)
+        );
+    }
+
+    /// P4: `restls-opts`/`jls-opts` — UNSUPPORTED при АКТИВНОМ
+    /// содержимом; инертная форма (нулевые строки) проходит
+    /// (паритет `RestlsOptions.Parse`/`JLSOptions.Parse`).
+    #[test]
+    fn vless_restls_and_jls_content_gated() {
+        for key in ["restls-opts", "jls-opts"] {
+            let active = NodeSpec::from_proxy_json(
+                &with_key(minimal_vless(), key, serde_json::json!({ "password": "x" })),
+                target(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(active, ConnectError::Unsupported(k) if k == key),
+                "{key} активный → {active:?}"
+            );
+            let inert = NodeSpec::from_proxy_json(
+                &with_key(minimal_vless(), key, serde_json::json!({ "password": "" })),
+                target(),
+            )
+            .expect("инертная форма проходит");
+            assert!(!inert.tls_overrides_active());
+        }
+    }
+
+    /// P4: гарды securityModes — `reality-opts` + `shadow-tls-opts` /
+    /// `ech-opts` → UNSUPPORTED (паритет `vless.go:538-553`;
+    /// ECH+REALITY — СТРОЖЕ mihomo, прецедент trojan A1).
+    #[test]
+    fn vless_security_mode_guards() {
+        let reality_key = serde_json::json!({
+            "public-key": "0000000000000000000000000000000000000000000000000000000000000000",
+            "short-id": "0123456789abcdef"
+        });
+        let with_shadow = NodeSpec::from_proxy_json(
+            &with_key(
+                with_key(minimal_vless(), "reality-opts", reality_key.clone()),
+                "shadow-tls-opts",
+                serde_json::json!({ "password": "pw", "version": 2 }),
+            ),
+            target(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                with_shadow,
+                ConnectError::Unsupported("reality-opts with shadow-tls-opts (vless)")
+            ),
+            "{with_shadow:?}"
+        );
+        let with_ech = NodeSpec::from_proxy_json(
+            &with_key(
+                with_key(minimal_vless(), "reality-opts", reality_key),
+                "ech-opts",
+                serde_json::json!({ "enable": true }),
+            ),
+            target(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                with_ech,
+                ConnectError::Unsupported("reality-opts with ech-opts (vless)")
+            ),
+            "{with_ech:?}"
+        );
+    }
+
+    /// P3/P4: единый TLS-билдер — shadow-tls v1 пинит TLS 1.2;
+    /// trust-поля (skip-cert-verify) не мешают сборке.
+    #[tokio::test]
+    async fn vless_client_tls_v1_pins_tls12_and_trust_applies() {
+        let card = with_key(
+            minimal_vless(),
+            "shadow-tls-opts",
+            serde_json::json!({ "password": "pw", "version": 1 }),
+        );
+        let mut spec = NodeSpec::from_proxy_json(&card, target()).expect("spec");
+        spec.trust.skip_cert_verify = true;
+        let tls = super::vless_client_tls(&spec, None, false)
+            .await
+            .expect("v1 builder");
+        // v1: TLS 1.2-пин (паритет `NewShadowTLS` Min/MaxVersion).
+        // Публичного аксессора списка версий у форка rustls НЕТ —
+        // доказательство пина через `check_quic`: QUIC-гейт требует
+        // TLS 1.3, значит его отказ ⇒ 1.3 выключена ⇒ единственная
+        // оставшаяся версия (ALL_VERSIONS) — TLS 1.2.
+        match tls.check_quic() {
+            Ok(_) => panic!("QUIC-гейт должен быть отклонён: v1-пин выключает TLS 1.3"),
+            Err(err) => assert!(
+                err.to_string().contains("TLS 1.3"),
+                "ожидался отказ QUIC-гейта из-за выключенного TLS 1.3: {err}"
+            ),
+        }
     }
 }

@@ -184,6 +184,35 @@ pub struct VmessNodeSpec {
     /// (mihomo `adapter/outbound/base.go:193-207`) — парсинг слабых форм
     /// эталона; матрица консумпции — в [`crate::basic_dial`].
     pub dial: crate::basic_dial::DialOptions,
+    /// `ech-opts` (срез 12-43d P4): общий [`crate::ech`] парсер
+    /// (паритет A4.4/A5/A6/A7-1 — mihomo `vmess.go:71` ECHOpts);
+    /// ECH входит в TLS-конструкцию ([`vmess_client_tls`], НА
+    /// БИЛД-ТАЙМЕ). Инертен при отсутствии/`enable: false`.
+    pub ech: Option<crate::ech::EchSpec>,
+    /// `shadow-tls-opts` (срез 12-43d P4):
+    /// [`aeris_shadowtls_core::Spec`] (паритет A7-3 — mihomo
+    /// `vmess.go:72` ShadowTLSOpts; пароль СЕКРЕТЕН — `Spec`'s Debug
+    /// редуцирует). v1 — TLS-конфиг с TLS 1.2-пином
+    /// ([`vmess_client_tls`]); v2 — tee-хеш + фрейминг в
+    /// [`crate::dial_transport`] (сети — только tcp/ws/grpc, гард в
+    /// диал-пути; http/h2/mkcp — fail-closed, документированная
+    /// граница). Инертен при отсутствии блока; гейта `enabled` НЕТ
+    /// (паритет оркл `ShadowTLSOptions.Parse`).
+    pub shadow_tls: Option<aeris_shadowtls_core::Spec>,
+    /// TLS-trust поля верхнего уровня (срез 12-43d P3 — расширение
+    /// C6-скоупа: `skip-cert-verify`/`fingerprint`/`name-cert-verify`
+    /// /`certificate`/`private-key`; паритет mihomo `vmess.go:65-69`).
+    /// Применяются в [`vmess_client_tls`] (единый TLSConfig —
+    /// паритет: mihomo строит один `GetTLSConfig` для опции узла);
+    /// REALITY-композиция ([`connect_vmess_reality`]) `ClientConfig`
+    /// НЕ принимает (рекорд-слой torajs-tls в aeris-reality) — поля
+    /// на ней НЕ распространяются (прецедент C6). `Debug` редуцирует
+    /// mTLS-пару.
+    ///
+    ///_NE_ путаница с [`Self::fingerprint`]: тот — `client-
+    /// fingerprint` (uTLS-профиль REALITY-хендшейка), этот — SHA-256
+    /// пин сертификата (mihomo-паритет `fingerprint`).
+    pub trust: crate::tls_trust::TrustFields,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -273,6 +302,78 @@ impl VmessNodeSpec {
         // A1: профиль формовки ClientHello REALITY (единый парсер —
         // реестр [`aeris_tls::profile_for_fingerprint`], fail-closed).
         let fingerprint = crate::parse_client_fingerprint(obj)?;
+
+        // Срез 12-43d P4: `ech-opts` — общий парсер ([`crate::ech`],
+        // паритет A4.4/A5/A6/A7-1 — mihomo `vmess.go:71`);
+        // `shadow-tls-opts` — единый парсер с trojan (паритет A7-3 —
+        // mihomo `vmess.go:72`). `restls-opts`/`jls-opts` —
+        // UNSUPPORTED на разборе (контент-гейт: нулевые строки =
+        // инертен — паритет `RestlsOptions.Parse`/`JLSOptions.Parse`;
+        // restls — физический блокер D-36 ~500KB форк crypto/tls,
+        // jls — форк-ворк-айтем; прецедент anytls `reject_unsupported`).
+        let ech = crate::ech::parse_ech(obj)?;
+        let shadow_tls = crate::trojan::parse_shadow_tls_opts(obj)?;
+        if crate::content_gated(obj, "restls-opts", "proxies[].restls-opts")? {
+            return Err(ConnectError::Unsupported("restls-opts"));
+        }
+        if crate::content_gated(obj, "jls-opts", "proxies[].jls-opts")? {
+            return Err(ConnectError::Unsupported("jls-opts"));
+        }
+        // `tlsmirror-opts` — ТОЛЬКО vmess (mihomo `vmess.go:76`);
+        // паритет `TLSMirrorOptions.Build()` (tlsmirror.go:129-142):
+        // nil-гейт — пустой `primary-key` = инертен. Реализации
+        // tlsmirror-транспорта в Aeris НЕТ (форк-ворк-айтем, та же
+        // очередь, что jls) — активный блок → UNSUPPORTED на разборе
+        // (fail-closed, убирает тихий игнор; решение матрицы P4).
+        // Инертный блок (без `primary-key`) проходит: вложенное
+        // содержимое игнорируется (оно и инертно — паритет `Build()`).
+        match obj.get("tlsmirror-opts") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(block)) => match block.get("primary-key") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(s)) if s.is_empty() => {}
+                Some(serde_json::Value::String(_)) => {
+                    return Err(ConnectError::Unsupported("tlsmirror-opts"));
+                }
+                Some(_) => {
+                    return Err(ConnectError::InvalidField(
+                        "proxies[].tlsmirror-opts.primary-key",
+                    ));
+                }
+            },
+            Some(_) => {
+                return Err(ConnectError::InvalidField("proxies[].tlsmirror-opts"));
+            }
+        }
+        // Взаимоисключения securityModes (паритет mihomo
+        // vmess.go:539-564: ShadowTLS/Restls/JLS/REALITY/TLSMirror >1
+        // → ошибка; restls/jls/tlsmirror уже fail-closed выше).
+        // ECH+REALITY: [`aeris_reality::RealityConfig`] ECH-поверхности
+        // не имеет — Aeris отклоняет (СТРОЖЕ mihomo — честная фиксация
+        // D-36; прецедент trojan A1).
+        if reality.is_some() && shadow_tls.is_some() {
+            return Err(ConnectError::Unsupported(
+                "reality-opts with shadow-tls-opts (vmess)",
+            ));
+        }
+        if reality.is_some() && ech.is_some() {
+            return Err(ConnectError::Unsupported(
+                "reality-opts with ech-opts (vmess)",
+            ));
+        }
+        // Паритет mihomo vmess.go:565-570: `ShadowTLS` на mkcp/kcp
+        // сети → ошибка («only supports TCP transports» — эталон
+        // отклоняет ВЕСЬ securityMode на этих сетях; Aeris —
+        // fail-closed независимо от версии).
+        if shadow_tls.is_some() && network == NodeNetwork::Mkcp {
+            return Err(ConnectError::Unsupported("shadow-tls network (vmess mkcp)"));
+        }
+        // Срез 12-43d P3: TLS-trust поля верхнего уровня (паритет
+        // `GetTLSConfig`; шейп/загрузка пары — на разборе, как у
+        // референса). `fingerprint` (пин) НЕ конфликтует с
+        // `client-fingerprint` ([`Self::fingerprint`] — uTLS-профиль
+        // REALITY): разные YAML-ключи.
+        let trust = crate::tls_trust::TrustFields::parse(obj)?;
 
         // Cipher: required (Mihomo passes the raw string to sing-vmess, which
         // rejects unknown values); case-insensitive per the reference
@@ -367,8 +468,22 @@ impl VmessNodeSpec {
             mkcp_opts,
             alpn,
             dial,
+            ech,
+            shadow_tls,
+            trust,
             target,
         })
+    }
+
+    /// Активны ли TLS-переопределения узла (срез 12-43d P3/P4 —
+    /// публичный гейт для вызывающей стороны: НЕактивный набор =
+    /// общий TLS-конфиг вызывающей стороны — нулевое изменение
+    /// поведения; активный — пер-нода конфиг [`vmess_client_tls`]).
+    /// REALITY-композиция `ClientConfig` НЕ принимает — на ней поля
+    /// НЕ распространяются (прецедент C6; граница — доки полей).
+    #[must_use]
+    pub fn tls_overrides_active(&self) -> bool {
+        self.ech.is_some() || self.shadow_tls.is_some() || self.trust.is_active()
     }
 }
 
@@ -517,10 +632,19 @@ async fn dial_stream(
     };
     // ALPN-матрица: vmess ws → хардкод http/1.1 (нодный alpn игнорируется);
     // http → нодный alpn; tcp → профиль вызывающей стороны без изменений.
-    // Аддон-флаг: у vmess-носителя transport-аддонов нет (A7-3).
+    // Аддон-флаг (срез 12-43d P4): активный `shadow-tls-opts` — для
+    // vmess-носителя исход ws-ветки НЕ меняется (ветка `trojan=false`
+    // матрицы хардкодит ["http/1.1"] с/без аддона — паритет
+    // `vmess.go`/`vless.go` ws-ветки: обе `NextProtos: ["http/1.1"]`),
+    // флаг передаётся для документальной точности вызова.
     let tls_cfg = crate::tls_with_alpn(
         tls,
-        crate::transport_alpn(spec.network, false, false, spec.alpn.as_deref()),
+        crate::transport_alpn(
+            spec.network,
+            false,
+            spec.shadow_tls.is_some(),
+            spec.alpn.as_deref(),
+        ),
     );
     // WS-опции апгрейда (дефолт Host = хост узла; кастомный Host из
     // ws-opts.headers переопределяет в хендшейке — семантика
@@ -585,9 +709,61 @@ async fn dial_stream(
             h2,
             mkcp,
         },
-        // A7-3: у vmess-носителя shadow-tls-аддона нет (mihomo
-        // vmess-адаптер: только ECH/Reality).
-        None,
+        // Срез 12-43d P4: `shadow-tls-opts` vmess-носителя
+        // ОБСЛУЖИВАЕТСЯ (паритет mihomo `vmess.go:72` +
+        // `StreamTLSConn`-ветка аддонов): v1 — конфиг уже запинен
+        // `vmess_client_tls`, здесь инертна; v2 — tee-хеш + фрейминг
+        // в диал-пути (сети — только tcp/ws/grpc; гард на разборе
+        // отклоняет mkcp, гард в [`crate::dial_transport`] —
+        // http/h2).
+        spec.shadow_tls.as_ref(),
+    )
+    .await
+}
+
+/// Собрать TLS-конфиг дата-плоскости VMess (прод-путь вызывающей
+/// стороны; срез 12-43d P3/P4 — паритет mihomo `vmess.go
+/// StreamTLSConn` + `ca.GetTLSConfig`): браузерный профиль
+/// (порядки шифров/расширений) + ECH/shadow-tls/trust-поля — общая
+/// композиция [`crate::addon_client_tls`] (единый билдер
+/// trojan/vless/vmess).
+///
+/// Имя сверки/DAQ-имя ECH (`fallback`): ws → полный SNI-путь
+/// [`crate::ws_tls_sni`] (servername → кастомный Host → хост узла —
+/// паритет ветки ws `StreamTLSConn`); прочие сети — `servername` ??
+/// хост узла (паритет оркл-дефолта `option.SNI = sni ?: server`).
+///
+/// Граница (прецедент C6): REALITY-композиция ([`connect_vmess_reality`])
+/// `ClientConfig` НЕ принимает (рекорд-слой torajs-tls в
+/// aeris-reality) — trust/ech/shadow-tls поля на ней НЕ
+/// распространяются (задокументировано; на разборе такие комбинации
+/// уже отклонены).
+///
+/// # Errors
+/// Ошибки [`crate::addon_client_tls`].
+pub async fn vmess_client_tls(
+    spec: &VmessNodeSpec,
+    profile: Option<&aeris_tls::BrowserProfile>,
+    shuffle: bool,
+) -> Result<Arc<ClientConfig>, ConnectError> {
+    let fallback = match spec.network {
+        NodeNetwork::Ws => crate::ws_tls_sni(
+            &spec.server,
+            spec.server_name.as_deref(),
+            spec.ws_opts.as_ref(),
+        ),
+        _ => spec
+            .server_name
+            .clone()
+            .unwrap_or_else(|| spec.server.clone()),
+    };
+    crate::addon_client_tls(
+        spec.ech.as_ref(),
+        spec.shadow_tls.as_ref(),
+        &spec.trust,
+        &fallback,
+        profile,
+        shuffle,
     )
     .await
 }
@@ -1631,5 +1807,165 @@ mod tests {
             "cipher leaked: {text}"
         );
         assert!(!text.contains("39a2164f"), "uuid leaked: {text}");
+    }
+
+    // -- Срез 12-43d P3/P4: TLS-переопределения vmess-носителя ------------
+
+    /// P3: trust-поля верхнего уровня парсятся (пять ключей
+    /// [`crate::tls_trust::TrustFields`]) и активировают гейт.
+    #[test]
+    fn tls_trust_fields_parse_and_activate() {
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "skip-cert-verify": true,
+                "fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            })),
+            target(),
+        )
+        .expect("trust fields parse");
+        assert!(spec.trust.skip_cert_verify);
+        assert!(spec.trust.fingerprint.is_some());
+        // Пин (mihomo-паритет `fingerprint`) НЕ путается с
+        // `client-fingerprint` (uTLS-профиль): разные ключи.
+        assert!(spec.fingerprint.is_none());
+    }
+
+    /// P4: ECH/shadow-tls парсятся общим парсером; НЕактивный набор —
+    /// гейт молчит (нулевое изменение поведения).
+    #[test]
+    fn ech_and_shadow_tls_parse_and_gate() {
+        let inert = VmessNodeSpec::from_proxy_json(&vmess_json(json!({})), target()).expect("ok");
+        assert!(!inert.tls_overrides_active());
+        assert!(inert.ech.is_none());
+        assert!(inert.shadow_tls.is_none());
+
+        let spec = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "ech-opts": { "enable": true },
+                "shadow-tls-opts": { "password": "pw", "version": 2 }
+            })),
+            target(),
+        )
+        .expect("addons parse");
+        assert!(spec.tls_overrides_active());
+        assert!(
+            spec.shadow_tls
+                .as_ref()
+                .is_some_and(|s| s.version == aeris_shadowtls_core::Version::V2)
+        );
+    }
+
+    /// P4: `restls-opts`/`jls-opts` — UNSUPPORTED при АКТИВНОМ
+    /// содержимом; инертная форма (нулевые строки) проходит
+    /// (паритет `RestlsOptions.Parse`/`JLSOptions.Parse`).
+    #[test]
+    fn restls_and_jls_content_gated() {
+        for key in ["restls-opts", "jls-opts"] {
+            let active = VmessNodeSpec::from_proxy_json(
+                &vmess_json(json!({ key: { "password": "x" } })),
+                target(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(active, ConnectError::Unsupported(k) if k == key),
+                "{key} активный → {active:?}"
+            );
+            let inert = VmessNodeSpec::from_proxy_json(
+                &vmess_json(json!({ key: { "password": "" } })),
+                target(),
+            )
+            .expect("инертная форма проходит");
+            assert!(!inert.tls_overrides_active());
+        }
+    }
+
+    /// P4: `tlsmirror-opts` — ТОЛЬКО vmess; активный `primary-key` →
+    /// UNSUPPORTED (реализации транспорта нет); пустой/отсутствующий —
+    /// инертен; не-строковый `primary-key` → InvalidField.
+    #[test]
+    fn tlsmirror_gated_to_vmess() {
+        let active = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "tlsmirror-opts": { "primary-key": "k" } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(active, ConnectError::Unsupported("tlsmirror-opts")),
+            "{active:?}"
+        );
+        let inert = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "tlsmirror-opts": { "primary-key": "" } })),
+            target(),
+        )
+        .expect("инертный блок проходит");
+        assert!(!inert.tls_overrides_active());
+        let bad = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({ "tlsmirror-opts": { "primary-key": 5 } })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                bad,
+                ConnectError::InvalidField("proxies[].tlsmirror-opts.primary-key")
+            ),
+            "{bad:?}"
+        );
+    }
+
+    /// P4: гарды securityModes — `reality-opts` + `shadow-tls-opts` /
+    /// `ech-opts` → UNSUPPORTED; `shadow-tls-opts` на mkcp-сети →
+    /// UNSUPPORTED (паритет `vmess.go:565-570`).
+    #[test]
+    fn security_mode_guards() {
+        let reality_key = json!({
+            "public-key": TEST_REALITY_KEY,
+            "short-id": "0123456789abcdef"
+        });
+        let with_shadow = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "reality-opts": reality_key,
+                "shadow-tls-opts": { "password": "pw", "version": 2 }
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                with_shadow,
+                ConnectError::Unsupported("reality-opts with shadow-tls-opts (vmess)")
+            ),
+            "{with_shadow:?}"
+        );
+        let with_ech = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "reality-opts": reality_key,
+                "ech-opts": { "enable": true }
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                with_ech,
+                ConnectError::Unsupported("reality-opts with ech-opts (vmess)")
+            ),
+            "{with_ech:?}"
+        );
+        let mkcp = VmessNodeSpec::from_proxy_json(
+            &vmess_json(json!({
+                "network": "mkcp",
+                "shadow-tls-opts": { "password": "pw", "version": 2 }
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                mkcp,
+                ConnectError::Unsupported("shadow-tls network (vmess mkcp)")
+            ),
+            "{mkcp:?}"
+        );
     }
 }

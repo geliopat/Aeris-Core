@@ -226,6 +226,9 @@ async fn connect_node_vless_over_tls_against_real_xray() {
         alpn: None,
         dial: aeris_connect::DialOptions::default(),
         smux: None,
+        ech: None,
+        shadow_tls: None,
+        trust: Default::default(),
         target: TargetSpec {
             host: "127.0.0.1".to_owned(),
             port: echo_port,
@@ -576,6 +579,9 @@ async fn connect_with_grease_client_hello_against_real_xray() {
         alpn: None,
         dial: aeris_connect::DialOptions::default(),
         smux: None,
+        ech: None,
+        shadow_tls: None,
+        trust: Default::default(),
         target: TargetSpec {
             host: "127.0.0.1".to_owned(),
             port: echo_port,

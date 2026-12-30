@@ -643,7 +643,10 @@ fn parse_ss_opts(
 /// [`ConnectError::InvalidField`] — шейп/тип (блок — объект,
 /// `password` — строка, `version` — целое в диапазоне);
 /// [`ConnectError::Unsupported`] — `version: 3` (отложен).
-fn parse_shadow_tls_opts(
+///
+/// Срез 12-43d P4: парсер СТАЛ ОБЩИМ (`pub(crate)`) — потребители
+/// trojan/vless/vmess (единый парсер `ShadowTLSOptions.Parse`).
+pub(crate) fn parse_shadow_tls_opts(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Option<aeris_shadowtls_core::Spec>, ConnectError> {
     // Шейп блока: объект, либо отсутствие/null (нулевое значение Go →
@@ -767,28 +770,20 @@ pub async fn trojan_client_tls(
     // Имя DNS-вопроса динамического пути (D-A4.4-2): query-server-name
     // ?? sni ?? server (паритет mihomo `option.SNI = sni ?: server`,
     // trojan.go:286-288); то же имя — имя сверки пина ([`crate::tls_trust`]).
+    // Срез 12-43d: тело — общая композиция [`crate::addon_client_tls`]
+    // (единый билдер trojan/vless/vmess; семантика веток — в доке
+    // билдера и здесь: A7-3 приоритет ShadowTLS над ECH, v1 —
+    // TLS 1.2-пин, C6 — trust-поля ко всем веткам).
     let fallback = spec.server_name.as_deref().unwrap_or(&spec.server);
-    // A7-3 (D-A7-3): активный shadow-tls → ECH игнорируется (приоритет
-    // ShadowTLS, без ошибки). Иначе — общий ECH-путь (A7-1).
-    let ech_mode = if spec.shadow_tls.is_some() {
-        None
-    } else {
-        crate::ech::resolve_ech_mode(spec.ech.as_ref(), fallback).await?
-    };
-    // C6: trust-поля верхнего уровня (независимый шов от ECH/версии —
-    // паритет `GetTLSConfig`).
-    let trust = crate::tls_trust::build_trust(&spec.trust, fallback)?;
-    let tls = match &spec.shadow_tls {
-        // v1: passthrough-хендшейк с TLS 1.2-пином (паритет
-        // `DialContextConn` case 1: пароль клиентом НЕ используется).
-        Some(s) if s.version == aeris_shadowtls_core::Version::V1 => {
-            aeris_tls::system_client_config_tls12_with_trust(profile, shuffle, trust)
-        }
-        // v2 / инертный путь: обычный конфиг (без ECH — см. выше).
-        _ => aeris_tls::system_client_config_with_trust(profile, shuffle, ech_mode, trust),
-    };
-    let tls = tls.map_err(|e| ConnectError::Tls(std::io::Error::other(e.to_string())))?;
-    Ok(Arc::new(tls))
+    crate::addon_client_tls(
+        spec.ech.as_ref(),
+        spec.shadow_tls.as_ref(),
+        &spec.trust,
+        fallback,
+        profile,
+        shuffle,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------

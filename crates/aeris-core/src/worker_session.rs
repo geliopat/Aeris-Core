@@ -185,6 +185,18 @@ impl<D: ProxyDialer, X: DirectDialer> WorkerSession<D, X> {
         self.pipeline.set_process_lookup(lookup, mode);
     }
 
+    /// Install the DIRECT-target resolution seam (срез 12-43d DNS-1 —
+    /// паритет `DirectHostResolver`: прод-проводка `tun_direction`
+    /// ставит шов ПОСЛЕ композиции, до запуска драйвера — прецедент
+    /// [`WorkerSession::install_sniffer`]; делегат
+    /// [`Pipeline::set_direct_resolver`]).
+    pub fn install_direct_resolver(
+        &mut self,
+        resolver: Arc<dyn crate::dns_pipeline::DirectTargetResolver>,
+    ) {
+        self.pipeline.set_direct_resolver(resolver);
+    }
+
     /// Install the DNS endpoint-router swap hook (срез 12-38b, D13 —
     /// прод-проводка `tun_direction` после композиции, прецедент
     /// [`WorkerSession::install_sniffer`]; делегат

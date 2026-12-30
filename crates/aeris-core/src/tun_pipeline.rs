@@ -503,6 +503,11 @@ pub struct PipelineStats {
     pub tcp_direct_relayed: u64,
     /// TCP direct-leg dial failures (the payload drops — AGENTS §2).
     pub tcp_direct_dial_errors: u64,
+    /// TCP direct-leg DNS-резолв отказал при АКТИВНОМ шве
+    /// (срез 12-43d DNS-1 — паритет `DirectHostResolver`): payload
+    /// дропается fail-closed (тихого фолбэка на адрес датаграммы
+    /// НЕТ — [`DirectTargetResolver`]-контракт).
+    pub tcp_direct_dns_errors: u64,
     /// TCP direct-leg write failures (the session closes).
     pub tcp_direct_write_errors: u64,
     /// TCP direct-leg read failures (the session closes).
@@ -575,6 +580,10 @@ pub struct PipelineStats {
     pub udp_direct_relayed: u64,
     /// UDP direct-leg dial failures (the datagram drops — AGENTS §2).
     pub udp_direct_dial_errors: u64,
+    /// UDP direct-leg DNS-резолв отказал при АКТИВНОМ шве (срез
+    /// 12-43d DNS-1 — TCP-зеркало
+    /// [`PipelineStats::tcp_direct_dns_errors`]).
+    pub udp_direct_dns_errors: u64,
     /// UDP direct-leg send failures (the path closes).
     pub udp_direct_send_errors: u64,
     /// UDP direct-leg response read failures (the path closes).
@@ -831,6 +840,15 @@ pub struct Pipeline<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup = NoHostLo
     /// обогащение точно (паритет), `Always` схлопнут в ленивую форму
     /// (документированная дивергенция — модуль `process_lookup`).
     find_process: FindProcessMode,
+    /// Шов резолва DIRECT-цели (срез 12-43d DNS-1 — паритет
+    /// `DirectHostResolver`): `None` — шов не инъецирован, форма НЕ
+    /// меняется (нога едет адресом датаграммы — регрессионная
+    /// дисциплина 12-14). `Some` — при вердикте DIRECT и домене в
+    /// metadata имя резолвится швом ПЕРЕД ногой (дизайн ноги
+    /// IP-ONLY сохраняется); провал резолва — fail-closed со
+    /// счётчиком ([`PipelineStats::tcp_direct_dns_errors`] /
+    /// `udp_direct_dns_errors`).
+    direct_resolver: Option<Arc<dyn crate::dns_pipeline::DirectTargetResolver>>,
 }
 
 impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
@@ -865,6 +883,7 @@ impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
             sniffer: None,
             process_lookup: None,
             find_process: FindProcessMode::default(),
+            direct_resolver: None,
         }
     }
 }
@@ -898,6 +917,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             process_lookup: self.process_lookup,
             find_process: self.find_process,
             dns_router_hook: self.dns_router_hook,
+            direct_resolver: self.direct_resolver,
         }
     }
 
@@ -989,6 +1009,49 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     pub fn set_process_lookup(&mut self, lookup: Arc<dyn ProcessLookup>, mode: FindProcessMode) {
         self.process_lookup = Some(lookup);
         self.find_process = mode;
+    }
+
+    /// Install the DIRECT-target resolution seam (срез 12-43d DNS-1 —
+    /// паритет `DirectHostResolver`; слот через `Arc` — дисциплина
+    /// слота 12-14-ii, НЕ дженерик-расширение `Pipeline<D,X,H>`).
+    /// LIVE-проводка — `WorkerSession::install_direct_resolver`
+    /// (`tun_direction`, после композиции); офлайн-тесты — напрямую.
+    #[must_use]
+    pub fn with_direct_resolver(
+        mut self,
+        resolver: Arc<dyn crate::dns_pipeline::DirectTargetResolver>,
+    ) -> Self {
+        self.direct_resolver = Some(resolver);
+        self
+    }
+
+    /// Set the DIRECT-target resolution seam in place (прод-проводка —
+    /// мутабельная форма после композиции, прецедент
+    /// [`Pipeline::set_sniffer`]).
+    pub fn set_direct_resolver(
+        &mut self,
+        resolver: Arc<dyn crate::dns_pipeline::DirectTargetResolver>,
+    ) {
+        self.direct_resolver = Some(resolver);
+    }
+
+    /// Адрес диала DIRECT-ноги (срез 12-43d DNS-1): шов АКТИВЕН и в
+    /// metadata есть домен → имя резолвится швом (паритет
+    /// `DirectHostResolver` — direct.go:70-71); иначе — адрес
+    /// датаграммы как прежде (нулевое изменение формы). `None` —
+    /// резолв ОТКАЗАЛ (fail-closed на вызывающей стороне: счётчик +
+    /// дроп; тихого фолбэка НЕТ при активном шве).
+    ///
+    /// Документированная аппроксимация паритета: эталон
+    /// перерезолвляет при `!Resolved || DirectResolver !=
+    /// DefaultResolver`; Aeris не моделирует «resolved»-флаг — при
+    /// АКТИВНОМ шве и домене перерезолв ВСЕГДА (шов ставится
+    /// композицией осознанно).
+    fn direct_dst(&self, domain: Option<&str>, fallback: IpAddr) -> Option<IpAddr> {
+        match (self.direct_resolver.as_ref(), domain) {
+            (Some(resolver), Some(host)) => resolver.resolve_direct(host).ok(),
+            _ => Some(fallback),
+        }
     }
 
     /// Install the DNS endpoint-router swap hook (срез 12-38b, D13 —
@@ -1376,7 +1439,10 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             // payload-plane priority holds by construction, 11-2c).
             if self.excluded_direct.covers(dst_ip) {
                 self.stats.tcp_excluded_direct_relayed += 1;
-                self.forward_tcp_direct(&key, &payload, terminator, now_ns, replies);
+                // Домена ЕЩЁ нет (исключение ПЕРЕД правилами —
+                // metadata/forms ещё не собраны): DNS-1-шов
+                // инертен (форма прежняя).
+                self.forward_tcp_direct(&key, &payload, terminator, now_ns, replies, None);
                 continue;
             }
             // 12-16-ii: сниффер-шов — инспеция пэйлоада ДО
@@ -1429,7 +1495,17 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                     // contract decision 6 closes — the pre-11-3a drop
                     // retires; the own connection rides the system
                     // stack, the failures count on the leg counters).
-                    self.forward_tcp_direct(&key, &payload, terminator, now_ns, replies);
+                    // Срез 12-43d DNS-1: домен metadata (хост-фид/
+                    // сниффер) — шов резолвит ПЕРЕД ногой при
+                    // АКТИВНОМ шве (паритет `DirectHostResolver`).
+                    self.forward_tcp_direct(
+                        &key,
+                        &payload,
+                        terminator,
+                        now_ns,
+                        replies,
+                        md.domain(),
+                    );
                 }
                 RouteOutcome::Reject => {
                     self.stats.tcp_reject_closes += 1;
@@ -1458,13 +1534,31 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                             // intersection report rides the
                             // composition — zapret_alignment).
                             self.stats.tcp_zapret_leg_relayed += 1;
-                            self.forward_tcp_direct(&key, &payload, terminator, now_ns, replies);
+                            // DNS-1: домен metadata — шов резолвит
+                            // ПЕРЕД ногой (ZAPRET-нога — DIRECT-плоскость).
+                            self.forward_tcp_direct(
+                                &key,
+                                &payload,
+                                terminator,
+                                now_ns,
+                                replies,
+                                md.domain(),
+                            );
                         }
                         DpiPlane::Inactive => {
                             // CONFIGURATION:81: ZAPRET при выключенном
                             // DPI → DIRECT (the policy fallback).
                             self.stats.tcp_zapret_dpi_off_direct += 1;
-                            self.forward_tcp_direct(&key, &payload, terminator, now_ns, replies);
+                            // DNS-1: домен metadata — шов резолвит
+                            // ПЕРЕД ногой (фолбэк-нога — DIRECT-плоскость).
+                            self.forward_tcp_direct(
+                                &key,
+                                &payload,
+                                terminator,
+                                now_ns,
+                                replies,
+                                md.domain(),
+                            );
                         }
                     }
                 }
@@ -1642,11 +1736,24 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         terminator: &mut TcpTerminator,
         now_ns: u64,
         replies: &mut Vec<Vec<u8>>,
+        // Срез 12-43d DNS-1: домен из metadata (хост-фид/сниффер) —
+        // при АКТИВНОМ шве резолвится ПЕРЕД диалом ноги; `None` —
+        // домена нет (форма прежняя).
+        domain: Option<&str>,
     ) {
         // Dial on cache miss. The direct leg carries NO proxy identity —
         // only the raw flow destination.
         if !self.direct_tcp_sessions.contains_key(key) {
-            let dst_ip = tcp_addr_to_ip(&key.dst);
+            let dst_ip = match self.direct_dst(domain, tcp_addr_to_ip(&key.dst)) {
+                Some(ip) => ip,
+                None => {
+                    // Fail-closed (контракт [`DirectTargetResolver`]):
+                    // резолв отказал — payload дропается со
+                    // счётчиком; тихого фолбэка НЕТ.
+                    self.stats.tcp_direct_dns_errors += 1;
+                    return;
+                }
+            };
             match self.direct.connect_tcp(dst_ip, key.dst_port) {
                 Ok(session) => {
                     self.direct_tcp_sessions.insert(*key, session);
@@ -1863,7 +1970,9 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         // rules; the hijack classification still precedes).
         if self.excluded_direct.covers(dst_ip) {
             self.stats.udp_excluded_direct_relayed += 1;
-            self.forward_udp_direct(&flow_key, &dg, replies);
+            // Домена ЕЩЁ нет (исключение ПЕРЕД правилами): DNS-1-шов
+            // инертен (форма прежняя).
+            self.forward_udp_direct(&flow_key, &dg, replies, None);
             return;
         }
         // 12-16-ii: сниффер-шов (UDP-половина — QUIC клиентский
@@ -1906,7 +2015,10 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                 // contract decision 6 closes — the stateless relay
                 // shape: the reply frames reverse the datagram
                 // addressing through the shared grammar).
-                self.forward_udp_direct(&flow_key, &dg, replies);
+                // Срез 12-43d DNS-1: домен metadata — шов резолвит
+                // ПЕРЕД ногой при АКТИВНОМ шве (паритет
+                // `DirectHostResolver`).
+                self.forward_udp_direct(&flow_key, &dg, replies, md.domain());
             }
             RouteOutcome::Reject => {
                 self.stats.udp_reject_drops += 1;
@@ -1922,11 +2034,15 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                 match self.dpi_plane {
                     DpiPlane::Active => {
                         self.stats.udp_zapret_leg_relayed += 1;
-                        self.forward_udp_direct(&flow_key, &dg, replies);
+                        // DNS-1: домен metadata — шов резолвит ПЕРЕД
+                        // ногой (ZAPRET-нога — DIRECT-плоскость).
+                        self.forward_udp_direct(&flow_key, &dg, replies, md.domain());
                     }
                     DpiPlane::Inactive => {
                         self.stats.udp_zapret_dpi_off_direct += 1;
-                        self.forward_udp_direct(&flow_key, &dg, replies);
+                        // DNS-1: домен metadata — шов резолвит ПЕРЕД
+                        // ногой (фолбэк-нога — DIRECT-плоскость).
+                        self.forward_udp_direct(&flow_key, &dg, replies, md.domain());
                     }
                 }
             }
@@ -2109,11 +2225,24 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         flow_key: &UdpFlowKey,
         dg: &UdpDatagram,
         replies: &mut Vec<Vec<u8>>,
+        // Срез 12-43d DNS-1: домен из metadata (хост-фид/QUIC-сниффер)
+        // — при АКТИВНОМ шве резолвится ПЕРЕД диалом ноги; `None` —
+        // домена нет (форма прежняя).
+        domain: Option<&str>,
     ) {
         // Dial on cache miss (the direct leg carries NO proxy identity
         // — only the raw flow destination).
         if !self.direct_udp_sessions.contains_key(flow_key) {
-            let dst_ip = udp_addr_to_ip(&dg.dst);
+            let dst_ip = match self.direct_dst(domain, udp_addr_to_ip(&dg.dst)) {
+                Some(ip) => ip,
+                None => {
+                    // Fail-closed (контракт
+                    // [`DirectTargetResolver`]): резолв отказал —
+                    // датаграмма дропается со счётчиком.
+                    self.stats.udp_direct_dns_errors += 1;
+                    return;
+                }
+            };
             match self.direct.connect_udp(dst_ip, dg.dst_port) {
                 Ok(session) => {
                     self.direct_udp_sessions.insert(
@@ -4841,6 +4970,122 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
                 443
             )]
+        );
+    }
+
+    /// Двой шва DNS-1 (срез 12-43d): литерал-ответ или отказ (без сети).
+    struct FakeDirectResolver(Option<IpAddr>);
+
+    impl crate::dns_pipeline::DirectTargetResolver for FakeDirectResolver {
+        fn resolve_direct(&self, _host: &str) -> io::Result<IpAddr> {
+            self.0.ok_or_else(|| io::Error::other("fake refusal"))
+        }
+    }
+
+    #[test]
+    fn dns1_tcp_seam_resolves_the_domain_before_the_direct_leg() {
+        // Паритет `DirectHostResolver`: вердикт DIRECT + домен в
+        // metadata → нога диалит РАЗРЕШЁННЫЙ адрес (шов активен), а
+        // НЕ адрес датаграммы.
+        let mut harness = Harness::new("DIRECT");
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_host_lookup(FakeHostLookup {
+            ip: IpAddr::V4(Ipv4Addr::from(REMOTE)),
+            host: "www.example.org".to_owned(),
+        })
+        .with_direct_resolver(Arc::new(FakeDirectResolver(Some(IpAddr::V4(
+            Ipv4Addr::new(198, 51, 100, 7),
+        )))));
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        assert_eq!(pipeline.stats().tcp_direct_relayed, 1);
+        assert_eq!(pipeline.stats().tcp_direct_dns_errors, 0);
+        assert_eq!(
+            harness.state.borrow().direct_tcp_connects.clone(),
+            vec![(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 80)]
+        );
+    }
+
+    #[test]
+    fn dns1_tcp_resolver_failure_fails_closed_with_counter() {
+        // Контракт шва: резолв отказал → payload дропается со
+        // счётчиком (тихого фолбэка на адрес датаграммы НЕТ).
+        let mut harness = Harness::new("DIRECT");
+        feed_handshake_and_data(&mut harness.terminator, b"hello");
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_host_lookup(FakeHostLookup {
+            ip: IpAddr::V4(Ipv4Addr::from(REMOTE)),
+            host: "www.example.org".to_owned(),
+        })
+        .with_direct_resolver(Arc::new(FakeDirectResolver(None)));
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        assert_eq!(pipeline.stats().tcp_direct_dns_errors, 1);
+        assert!(
+            harness.state.borrow().direct_tcp_connects.is_empty(),
+            "нога НЕ диалится при отказе резолва"
+        );
+    }
+
+    #[test]
+    fn dns1_udp_seam_resolves_before_the_leg() {
+        let mut harness = Harness::new("DIRECT");
+        harness.registry.enqueue(test_datagram(4000, b"q"), 0);
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_host_lookup(FakeHostLookup {
+            ip: IpAddr::V4(Ipv4Addr::from(REMOTE)),
+            host: "www.example.org".to_owned(),
+        })
+        .with_direct_resolver(Arc::new(FakeDirectResolver(Some(IpAddr::V4(
+            Ipv4Addr::new(198, 51, 100, 9),
+        )))));
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        assert_eq!(pipeline.stats().udp_direct_relayed, 1);
+        assert_eq!(pipeline.stats().udp_direct_dns_errors, 0);
+        assert_eq!(
+            harness.state.borrow().direct_udp_connects.clone(),
+            vec![(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), 53)]
+        );
+    }
+
+    #[test]
+    fn dns1_udp_resolver_failure_fails_closed_with_counter() {
+        let mut harness = Harness::new("DIRECT");
+        harness.registry.enqueue(test_datagram(4000, b"q"), 0);
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_host_lookup(FakeHostLookup {
+            ip: IpAddr::V4(Ipv4Addr::from(REMOTE)),
+            host: "www.example.org".to_owned(),
+        })
+        .with_direct_resolver(Arc::new(FakeDirectResolver(None)));
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        assert_eq!(pipeline.stats().udp_direct_dns_errors, 1);
+        assert!(
+            harness.state.borrow().direct_udp_connects.is_empty(),
+            "нога НЕ диалится при отказе резолва"
         );
     }
 
