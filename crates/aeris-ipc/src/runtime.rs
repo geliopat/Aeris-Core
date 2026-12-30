@@ -62,6 +62,54 @@ pub struct RuntimeModules {
     pub tun: RuntimeModuleState,
 }
 
+/// One WG leg's transport state in the `wg.status` shape (slice
+/// 12-17-iii; the wire form is the lowercase string).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WgTransportState {
+    /// The session is performing/awaiting the handshake.
+    #[default]
+    Handshaking,
+    /// The latest handshake succeeded (data flows).
+    Established,
+    /// The last handshake/transport operation failed.
+    Failed,
+}
+
+impl WgTransportState {
+    /// The wire name (`wg.status` transport states).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Handshaking => "handshaking",
+            Self::Established => "established",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// One WG leg's status snapshot handed to `wg.status` (slice 12-17-iii).
+/// Value-free by construction: addressing/declaration/counters only —
+/// NEVER keys (the redaction discipline holds structurally, contract
+/// §5.2 / WG-SEC-1): there is nothing sensitive to redact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WgLegInfo {
+    /// The leg's proxy name (the `dialer` routing name).
+    pub name: String,
+    /// The leg's local (virtual) IPv4 address (dotted quad).
+    pub local_ipv4: String,
+    /// The declared allowed-ips (CIDR strings; the declaration slice
+    /// 12-17-ii).
+    pub allowed_ips: Vec<String>,
+    /// The transport (handshake) state.
+    pub transport: WgTransportState,
+    /// The peer endpoint (`ip:port`); `None` — not pinned yet.
+    pub endpoint: Option<String>,
+    /// Outbound IP frames sent through the session.
+    pub tx_frames: u64,
+    /// Inbound IP frames received from the session.
+    pub rx_frames: u64,
+}
+
 /// The runtime status source, owned by the host process. Implementations
 /// must be non-blocking (a slow source stalls the dispatch worker) and
 /// value-free (lifecycle states only — the redaction discipline).
@@ -73,5 +121,13 @@ pub trait RuntimeStatus: Send + Sync + 'static {
     /// (`status.get` `service.hosted`; the service slice lands with 12-3).
     fn service_hosted(&self) -> bool {
         false
+    }
+
+    /// The current WG legs snapshot (`wg.status`, slice 12-17-iii). The
+    /// default is the honest skeleton answer: no legs wired yet (the
+    /// live wiring lands with 12-17-iv) — the method reports an empty
+    /// list, never a fabricated state.
+    fn wg_legs(&self) -> Vec<WgLegInfo> {
+        Vec::new()
     }
 }

@@ -90,13 +90,14 @@ pub fn execute(
         // (Internal/Timeout/Io) — no fabricated local fallback hides
         // the outage. Without a forwarder the local semantics stay
         // (standalone core; `core.shutdown` stops the server).
-        methods::CORE_PING | methods::STATUS_GET | methods::CORE_SHUTDOWN => {
+        methods::CORE_PING | methods::STATUS_GET | methods::WG_STATUS | methods::CORE_SHUTDOWN => {
             if let Some(forward) = ctx.core_forward.as_deref() {
                 return forward.forward(method, params, FORWARD_TIMEOUT);
             }
             match method {
                 methods::CORE_PING => core_ping(),
                 methods::STATUS_GET => status_get(ctx),
+                methods::WG_STATUS => wg_status(ctx, params),
                 _ => core_shutdown(ctx),
             }
         }
@@ -278,6 +279,39 @@ fn status_get(ctx: &DispatchContext) -> Result<Value, IpcError> {
 fn core_shutdown(ctx: &DispatchContext) -> Result<Value, IpcError> {
     ctx.shutdown.store(true, Ordering::Relaxed);
     Ok(json!({}))
+}
+
+/// `wg.status` (slice 12-17-iii): the WG legs snapshot from the runtime
+/// seam. The seam is value-free (addressing/declaration/counters only —
+/// contract §5.2 / WG-SEC-1); without a source (or with the default
+/// skeleton source) the honest answer is an EMPTY legs list — the live
+/// wiring lands with 12-17-iv, no fabricated state. Params must be an
+/// object without fields (strict, like every other method).
+fn wg_status(ctx: &DispatchContext, params: &Value) -> Result<Value, IpcError> {
+    let obj = params_object(params)?;
+    reject_unknown(obj, &[])?;
+    let legs = ctx
+        .runtime
+        .as_deref()
+        .map(|runtime| {
+            runtime
+                .wg_legs()
+                .into_iter()
+                .map(|leg| {
+                    json!({
+                        "name": leg.name,
+                        "local_ipv4": leg.local_ipv4,
+                        "allowed_ips": leg.allowed_ips,
+                        "transport": leg.transport.as_str(),
+                        "endpoint": leg.endpoint,
+                        "tx_frames": leg.tx_frames,
+                        "rx_frames": leg.rx_frames,
+                    })
+                })
+                .collect::<Vec<Value>>()
+        })
+        .unwrap_or_default();
+    Ok(json!({ "legs": legs }))
 }
 
 // ---------------------------------------------------------------------------
@@ -704,6 +738,7 @@ mod tests {
         for method in [
             methods::CORE_PING,
             methods::STATUS_GET,
+            methods::WG_STATUS,
             methods::CORE_SHUTDOWN,
         ] {
             let value = execute(&ctx, method, &json!({}), &cancel).expect("forwarded");
@@ -714,6 +749,7 @@ mod tests {
             vec![
                 methods::CORE_PING.to_owned(),
                 methods::STATUS_GET.to_owned(),
+                methods::WG_STATUS.to_owned(),
                 methods::CORE_SHUTDOWN.to_owned()
             ]
         );
@@ -733,5 +769,86 @@ mod tests {
         // core.shutdown stops the local server (standalone semantics).
         execute(&ctx, methods::CORE_SHUTDOWN, &json!({}), &cancel).expect("shutdown");
         assert!(ctx.shutdown.load(Ordering::Relaxed));
+    }
+
+    // --- Slice 12-17-iii: wg.status (local render + forward path) -----
+
+    /// Fake runtime source with one WG leg (the wg.status seam).
+    struct WgFakeRuntime {
+        legs: Vec<crate::runtime::WgLegInfo>,
+    }
+
+    impl RuntimeStatus for WgFakeRuntime {
+        fn modules(&self) -> crate::runtime::RuntimeModules {
+            crate::runtime::RuntimeModules::default()
+        }
+
+        fn wg_legs(&self) -> Vec<crate::runtime::WgLegInfo> {
+            self.legs.clone()
+        }
+    }
+
+    fn wg_context(runtime: Option<Arc<dyn RuntimeStatus>>) -> DispatchContext {
+        let mut ctx = routing_context(None);
+        ctx.mode = RunMode::Standalone;
+        ctx.runtime = runtime;
+        ctx
+    }
+
+    #[test]
+    fn wg_status_without_a_source_answers_an_empty_legs_list() {
+        // Honest skeleton: no wired legs — an empty list, never a
+        // fabricated state (slice 12-17-iii; live wiring = 12-17-iv).
+        let ctx = wg_context(None);
+        let cancel = AtomicBool::new(false);
+        let value = execute(&ctx, methods::WG_STATUS, &json!({}), &cancel).expect("wg.status");
+        assert_eq!(value, json!({ "legs": [] }), "{value}");
+    }
+
+    #[test]
+    fn wg_status_renders_legs_without_secrets() {
+        let leg = crate::runtime::WgLegInfo {
+            name: "wg-a".to_owned(),
+            local_ipv4: "10.8.0.2".to_owned(),
+            allowed_ips: vec!["0.0.0.0/0".to_owned(), "::/0".to_owned()],
+            transport: crate::runtime::WgTransportState::Established,
+            endpoint: Some("203.0.113.7:51820".to_owned()),
+            tx_frames: 12,
+            rx_frames: 34,
+        };
+        let ctx = wg_context(Some(Arc::new(WgFakeRuntime { legs: vec![leg] })));
+        let cancel = AtomicBool::new(false);
+        let value = execute(&ctx, methods::WG_STATUS, &json!({}), &cancel).expect("wg.status");
+        assert_eq!(
+            value,
+            json!({
+                "legs": [{
+                    "name": "wg-a",
+                    "local_ipv4": "10.8.0.2",
+                    "allowed_ips": ["0.0.0.0/0", "::/0"],
+                    "transport": "established",
+                    "endpoint": "203.0.113.7:51820",
+                    "tx_frames": 12,
+                    "rx_frames": 34,
+                }]
+            }),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn wg_status_rejects_unknown_params() {
+        // Strict params (every method discipline): a key beyond `{}` is
+        // rejected, never echoed.
+        let ctx = wg_context(None);
+        let cancel = AtomicBool::new(false);
+        let error =
+            execute(&ctx, methods::WG_STATUS, &json!({ "secret": "x" }), &cancel).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        assert!(
+            !error.message.contains("secret-value"),
+            "значение не эхоится: {}",
+            error.message
+        );
     }
 }

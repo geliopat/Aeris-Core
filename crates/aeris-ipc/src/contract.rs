@@ -411,6 +411,14 @@ pub mod methods {
     pub const RULES_USER_UPDATE: &str = "rules.user.update";
     pub const RULES_USER_MOVE: &str = "rules.user.move";
     pub const RULES_USER_REMOVE: &str = "rules.user.remove";
+    /// The WG leg status read (slice 12-17-iii; the 15th method):
+    /// reports the state of every wired WireGuard leg (`params`: `{}`;
+    /// answer: `{ legs: [ { name, local_ipv4, allowed_ips, transport,
+    /// endpoint, tx_frames, rx_frames } ] }`). Value-free by
+    /// construction: transport state, counters and addressing only —
+    /// NEVER keys (contract §5.2 / WG-SEC-1). Additive v1 change
+    /// (contract §7: documented in IPC-CONTRACT §8 and STATUS.md).
+    pub const WG_STATUS: &str = "wg.status";
 
     /// Every method this contract version knows about.
     pub const ALL: &[&str] = &[
@@ -428,6 +436,7 @@ pub mod methods {
         RULES_USER_UPDATE,
         RULES_USER_MOVE,
         RULES_USER_REMOVE,
+        WG_STATUS,
     ];
 }
 
@@ -467,9 +476,8 @@ pub mod streams {
 pub fn required_capability(method: &str) -> Option<Capability> {
     use methods::*;
     let capability = match method {
-        CORE_PING | STATUS_GET | CONFIG_SNAPSHOT_GET | PROFILE_LIST | RULES_USER_LIST => {
-            Capability::Read
-        }
+        CORE_PING | STATUS_GET | CONFIG_SNAPSHOT_GET | PROFILE_LIST | RULES_USER_LIST
+        | WG_STATUS => Capability::Read,
         CORE_SHUTDOWN => Capability::Admin,
         CONFIG_TEST | PROFILE_SELECT | PROFILE_REFRESH | PROFILE_ROLLBACK | RULES_USER_ADD
         | RULES_USER_UPDATE | RULES_USER_MOVE | RULES_USER_REMOVE => Capability::Operator,

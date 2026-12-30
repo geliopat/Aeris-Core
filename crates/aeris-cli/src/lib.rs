@@ -73,6 +73,7 @@ Usage: aeris help\n\
        aeris rules enable RULE_ID --generation N\n\
        aeris rules disable RULE_ID --generation N\n\
        aeris events [STREAM...] [--count N]\n\
+       aeris wg status\n\
        aeris connect FILE PROXY --target HOST:PORT\n\
        aeris resolve --doh URL --bootstrap IP[,IP] --name NAME [--qtype A|AAAA]\n\
        aeris tun plan FILE [--user-rules FILE]\n\
@@ -93,9 +94,10 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// One parsed invoke command (the contract-method allowlist only; 14
-/// methods of contract v1, D-60 decision 1). `enable`/`disable` are sugar
-/// over `rules update` (D-60, уровень 1) and parse into [`Command::RulesUpdate`].
+/// One parsed invoke command (the contract-method allowlist only; 15
+/// methods of contract v1 — D-60 decision 1 + slice 12-17-iii).
+/// `enable`/`disable` are sugar over `rules update` (D-60, уровень 1)
+/// and parse into [`Command::RulesUpdate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     /// `aeris ping` — `core.ping`.
@@ -175,6 +177,9 @@ pub enum Command {
     },
     /// `aeris shutdown` — `core.shutdown` (admin capability).
     Shutdown,
+    /// `aeris wg status` — `wg.status` (slice 12-17-iii; the 15th
+    /// contract method; read capability).
+    WgStatus,
 }
 
 /// The parsed `aeris events [STREAM...] [--count N]` watcher (D-60,
@@ -290,6 +295,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         "config" => parse_config(rest),
         "profile" => parse_profile(rest),
         "rules" => parse_rules(rest),
+        "wg" => parse_wg(rest),
         "events" => parse_events(rest),
         "connect" => parse_connect(rest),
         "resolve" => Ok(Invocation::Diagnostic(Diagnostic::Resolve {
@@ -308,6 +314,22 @@ fn require_no_extras(rest: &[String], command: &str) -> Result<(), String> {
             "'aeris {command}' takes no arguments (got '{extra}'; try 'aeris help')"
         )),
         None => Ok(()),
+    }
+}
+
+/// `aeris wg status` (slice 12-17-iii): the WG legs status read. Strict
+/// subcommand grammar (the `tun wg` diagnostic is a LOCAL surface —
+/// `aeris wg status` is the contract method).
+fn parse_wg(rest: &[String]) -> Result<Invocation, String> {
+    let Some(sub) = rest.first().map(String::as_str) else {
+        return Err("wg requires a subcommand (status)".to_owned());
+    };
+    match sub {
+        "status" => {
+            require_no_extras(&rest[1..], "wg status")?;
+            Ok(Invocation::Invoke(Command::WgStatus))
+        }
+        other => Err(format!("unknown wg subcommand '{other}' (status)")),
     }
 }
 
@@ -719,6 +741,7 @@ pub fn method_and_params(command: &Command, config_yaml: Option<&str>) -> (&'sta
     match command {
         Command::Ping => (methods::CORE_PING, json!({})),
         Command::Status => (methods::STATUS_GET, json!({})),
+        Command::WgStatus => (methods::WG_STATUS, json!({})),
         Command::ConfigTest { .. } => (
             methods::CONFIG_TEST,
             json!({ "yaml": config_yaml.unwrap_or_default() }),
@@ -1383,6 +1406,7 @@ mod tests {
                 generation: 1,
             },
             Command::Shutdown,
+            Command::WgStatus,
         ];
         for command in &commands {
             let (method, _) = method_and_params(command, Some(""));
@@ -1391,7 +1415,24 @@ mod tests {
                 "{method} is outside the contract allowlist"
             );
         }
-        assert_eq!(commands.len(), 14, "contract v1 has 14 methods (D-60)");
+        assert_eq!(
+            commands.len(),
+            15,
+            "contract v1 has 15 methods (D-60 + slice 12-17-iii)"
+        );
+    }
+
+    /// `aeris wg status` (slice 12-17-iii): strict subcommand grammar.
+    #[test]
+    fn wg_status_parses_strictly() {
+        assert_eq!(
+            parse(&args(&["wg", "status"])).unwrap(),
+            Invocation::Invoke(Command::WgStatus)
+        );
+        // Нет подкоманды / неизвестная / лишние аргументы — отказ.
+        assert!(parse(&args(&["wg"])).is_err());
+        assert!(parse(&args(&["wg", "tun"])).is_err());
+        assert!(parse(&args(&["wg", "status", "x"])).is_err());
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub fn result(method: &str, value: &Value) -> String {
     match method {
         methods::CORE_PING => ping(value),
         methods::STATUS_GET => status(value),
+        methods::WG_STATUS => wg_status(value),
         methods::CORE_SHUTDOWN => "OK: shutdown requested".to_owned(),
         methods::CONFIG_TEST => config_test(value),
         methods::CONFIG_SNAPSHOT_GET => snapshot(value),
@@ -176,6 +177,43 @@ fn rules_list(value: &Value) -> String {
 
 fn generation(value: &Value) -> String {
     format!("OK: generation={}", number(Some(value), "generation"))
+}
+
+/// `wg.status` (slice 12-17-iii): the WG legs table. Defensive like
+/// every renderer: missing fields degrade to `?`; an empty legs list is
+/// the honest skeleton answer (no legs wired — 12-17-iv).
+fn wg_status(value: &Value) -> String {
+    let legs = value.get("legs").and_then(Value::as_array);
+    let count = legs.map_or(0, Vec::len);
+    let mut lines = vec![format!("wg legs ({count}):")];
+    if let Some(legs) = legs {
+        for leg in legs {
+            let name = leg.get("name").and_then(Value::as_str).unwrap_or("?");
+            let local = leg.get("local_ipv4").and_then(Value::as_str).unwrap_or("?");
+            let transport = leg.get("transport").and_then(Value::as_str).unwrap_or("?");
+            let endpoint = leg.get("endpoint").and_then(Value::as_str).unwrap_or("-");
+            let allowed = leg
+                .get("allowed_ips")
+                .and_then(Value::as_array)
+                .map(|ips| {
+                    ips.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<&str>>()
+                        .join(", ")
+                })
+                .unwrap_or_else(|| "?".to_owned());
+            lines.push(format!(
+                "  {name}: {local} ({transport}, endpoint={endpoint})"
+            ));
+            lines.push(format!("    allowed-ips: {allowed}"));
+            lines.push(format!(
+                "    tx_frames={} rx_frames={}",
+                number(Some(leg), "tx_frames"),
+                number(Some(leg), "rx_frames"),
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 fn report_block(report: Option<&Value>) -> String {
@@ -347,6 +385,40 @@ mod tests {
     fn unknown_method_degrades_to_json() {
         let value = json!({ "future": true });
         assert_eq!(result("future.method", &value), value.to_string());
+    }
+
+    /// `wg.status` (slice 12-17-iii): legs table + honest empty list.
+    #[test]
+    fn wg_status_renders_legs_and_degrades() {
+        let value = json!({
+            "legs": [{
+                "name": "wg-a",
+                "local_ipv4": "10.8.0.2",
+                "allowed_ips": ["0.0.0.0/0", "::/0"],
+                "transport": "established",
+                "endpoint": "203.0.113.7:51820",
+                "tx_frames": 12,
+                "rx_frames": 34,
+            }]
+        });
+        let rendered = result(methods::WG_STATUS, &value);
+        assert!(rendered.contains("wg legs (1):"), "{rendered}");
+        assert!(
+            rendered.contains("wg-a: 10.8.0.2 (established"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("allowed-ips: 0.0.0.0/0, ::/0"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("tx_frames=12 rx_frames=34"), "{rendered}");
+
+        // Пустой список — честный скелетный ответ (ноги не заведены).
+        let rendered = result(methods::WG_STATUS, &json!({ "legs": [] }));
+        assert!(rendered.contains("wg legs (0):"), "{rendered}");
+        // Будущая форма сервера не роняет рендерер.
+        let rendered = result(methods::WG_STATUS, &json!({}));
+        assert!(rendered.contains("wg legs (0):"), "{rendered}");
     }
 
     #[test]

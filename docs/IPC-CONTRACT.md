@@ -175,6 +175,7 @@ Error {
 | `core.ping` | — | `{ time_utc }` | read |
 | `status.get` | — | `{ core: {...}, modules: { vpn, dns, dpi, tun: state }, service: {...} }` | read |
 | `core.shutdown` | `{ reason }` | ok | admin |
+| `wg.status` | — | `{ legs: [{ name, local_ipv4, allowed_ips, transport, endpoint, tx_frames, rx_frames }] }` (срез 12-17-iii; БЕЗ секретов — адресация/объявление/счётчики) | read |
 
 Примечание service-режима (срез 12-3b, уточнение 12-6a): воркер ядра (`aeris-core.exe
 service`, endpoint B) отвечает на `status.get` честным снимком своего
@@ -188,6 +189,14 @@ service`, endpoint B) отвечает на `status.get` честным сним
 `status.get` это не выводится (наблюдаемость без изменения контракта).
 `core.ping`/`core.shutdown` — та же wire-форма, что
 на endpoint A (единый источник форматирования времени).
+
+`wg.status` (срез 12-17-iii) — 15-й метод контракта: снимок
+состояния WG-ног (транспорт/счётчики TX-RX/эндпоинт — БЕЗ
+ключей; редация структурна, WG-SEC-1). Маршрутизируется
+A→B наравне с lifecycle-методами (состояние ног — владение
+ядра). Шов рантайма (`RuntimeStatus::wg_legs`) беззначенно
+пуст до живой проводки (срез 12-17-iv): честный ответ —
+пустой список ног, никогда — выдуманное состояние.
 
 Маршрутизация A→B (12-3b-ii, реализовано): служба хостит endpoint A
 (`RunMode::Service`, DACL по умолчанию §2) и маршрутизирует
