@@ -5254,3 +5254,29 @@ DPI/TUN/DNS в воркер + WinDivert-доставка + CoreRoot-интегр
 - **Открыто:** живая проводка ног + `AERIS_WG_LIVE` —
   12-17-iv; несущее `dialer-proxy` — 12-17-ii-b (решение
   владельца 30.12).
+
+## 30.12.2026 — 12-17-iv: живая проводка WG-ног в TUN-пайплайн
+
+- **Что сделано:** (1) `node_composition`: WG-носитель снят с
+  дефера — шаблон `WgNodeTemplate` (спецификация сессии +
+  продуктовые поля `ip`/`mtu`/`allowed-ips` + `leg_options()`);
+  дубли имён МЕЖДУ носителями — отказ; (2) новый модуль
+  `carrier_dialer`: композитный `ProxyDialer` «vless + WG-ноги» —
+  WG-нога подключается ЛЕНИВО при первом диале (кэш — мультипуть),
+  WG — IPv4 only (V6-dst — типизированный отказ), имя вне носителей
+  — vless fail-closed; (3) `tun_direction::run_session`: диалер —
+  композитный (регистрация ног — eprintln, старт сессии без
+  WG-резолва); (4) живой гейт `AERIS_WG_LIVE` + `AERIS_WINTUN_DLL`
+  (`tests/wg_live_gates.rs`: офлайн-пин формы + композиция сессии
+  до `running`; PASS на реальном хосте); (5) PARITY:34-35/1013-1014
+  — WG/AWG-интеграция ЗАКРЫТА (остаток: несущее `dialer-proxy` —
+  12-17-ii-b); TESTING §1.1 — гейт `AERIS_WG_LIVE` в реестре.
+- **Проверено:** юниты `node_composition` 11/11 + `carrier_dialer`
+  3/3 (офлайн-роутинг WG/отказ V6/fail-closed); `wg_live_gates`
+  2/2 — живой прогон PASS (адаптер поднят/снят, нога зарегистрирована
+  лениво); гейты 5/5 (fmt; clippy -D warnings; test --locked;
+  check_docs; deny).
+- **Открыто:** несущее `dialer-proxy` (12-17-ii-b — траит
+  datagram-пары в `WireGuardSession` + синхронный мост); реальный
+  WG-трафик сквозь туннель — стенд-предмет (курируемый сервер), не
+  структурный гейт.

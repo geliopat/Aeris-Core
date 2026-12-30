@@ -335,9 +335,12 @@ fn run_session(
     let dns = assemble_dns(document, injections, &lan_addresses)
         .map_err(|error| format!("the dns assembly: {error}"))?;
 
-    // (4) The production dialer (нода-шаблоны 12-12-iii + системный
-    // траст TLS + транспорт + свой рантайм — владелец живёт дольше
-    // диалера; `block_on` легален из не-воркер-потока).
+    // (4) The production dialer (нода-шаблоны 12-12-iii + WG-шаблоны
+    // ног 12-17-iv + системный траст TLS + транспорт + свой рантайм —
+    // владелец живёт дольше диалера; `block_on` легален из не-воркер-
+    // потока). Композитный диалер (12-17-iv): WG-нога подключается
+    // ЛЕНИВО при первом диале на её имя — сессия стартует без
+    // WG-резолва (честный скап доставки — на диале, не на старте).
     let composition =
         compose_nodes(document).map_err(|error| format!("the node composition: {error}"))?;
     for deferred in composition.deferred() {
@@ -347,6 +350,10 @@ fn run_session(
         );
     }
     let nodes = composition.nodes().clone();
+    let wg_nodes = composition.wg_nodes().clone();
+    for name in wg_nodes.keys() {
+        eprintln!("aeris-core: the wg leg registered: name={name:?} (lazy connect)");
+    }
     let tls = aeris_tls::system_client_config()
         .map(Arc::new)
         .map_err(|error| format!("the system TLS config: {error}"))?;
@@ -354,7 +361,9 @@ fn run_session(
         aeris_connect::default_transport().map_err(|error| format!("the transport: {error}"))?;
     let runtime =
         tokio::runtime::Runtime::new().map_err(|_| "the async runtime unavailable".to_owned())?;
-    let dialer = VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls);
+    let vless = VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls);
+    let dialer =
+        crate::carrier_dialer::CarrierDialer::new(runtime.handle().clone(), vless, wg_nodes);
     // The DIRECT leg rides the BOUND dialer (12-12a-i — mihomo
     // parity: the physical-interface bind + the non-blocking
     // connect); the lookback guard excludes the TUN device name.

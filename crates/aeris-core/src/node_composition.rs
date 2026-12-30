@@ -14,6 +14,9 @@
 //!    запись маппится в [`NodeSpec`]; `target` — честная стартовая
 //!    пара (сервер/порт узла): диал-форма ЗАМЕНЯет target на IP
 //!    потока (`VlessTunDialer::spec_for` — `tun_bridge.rs:458-469`);
+//!    WG-формат (`wireguard`) — шаблон ноги [`WgNodeTemplate`]
+//!    (срез 12-17-iv: спецификация сессии + продуктовые поля
+//!    `ip`/`mtu`/`allowed-ips`);
 //! 2. **отложенные записи** — честная атрибуция по записи
 //!    (прецедент `AssemblyWarning`/провайдер-цикл 12-9b):
 //!    неподдерживаемый протокол (носитель `VlessTunDialer` — vless;
@@ -85,7 +88,96 @@ pub struct DeferredNode {
 #[derive(Clone, Debug, Default)]
 pub struct NodeComposition {
     nodes: HashMap<String, NodeSpec>,
+    /// WG-ноды (срез 12-17-iv): шаблон ноги — спецификация сессии +
+    /// продуктовые поля документа (`ip`/`mtu`/`allowed-ips`).
+    wg_nodes: HashMap<String, WgNodeTemplate>,
     deferred: Vec<DeferredNode>,
+}
+
+/// A WG node template (срез 12-17-iv): парсинг сессии
+/// ([`WireGuardNodeSpec::from_proxy_json`]) + продуктовые поля
+/// документа для [`WgLegOptions`](crate::wg_leg::WgLegOptions).
+/// Продуктовые поля ИНЕРТНЫ до сборки ноги (проводка —
+/// `tun_direction::run_session`).
+#[derive(Clone, Debug)]
+pub struct WgNodeTemplate {
+    /// Спецификация WG-сессии (ключи/эндпоинт/пир — редация в
+    /// типизированном `Debug` `WireGuardProxyConfig`, WG-SEC-1).
+    pub spec: aeris_connect::WireGuardNodeSpec,
+    /// Поле `ip` (локальный виртуальный IPv4 ноги); `None` — дефолт
+    /// ноги (конвенция wg-quick 10.8.0.2).
+    pub local_ipv4: Option<std::net::Ipv4Addr>,
+    /// Поле `mtu` (нода); `None` — якорь профиля WG 1420.
+    pub mtu: Option<u32>,
+    /// Поле `allowed-ips` (строка ИЛИ массив — shape-гейт
+    /// `aeris-config` protocol.rs:349-352); объявление ноги.
+    pub allowed_ips: Vec<String>,
+}
+
+impl WgNodeTemplate {
+    /// Опции ноги (срез 12-17-iv): продуктовые поля документа →
+    /// [`WgLegOptions`](crate::wg_leg::WgLegOptions). Дефолты (отсутствующие
+    /// поля) — дефолты ноги: `ip` — 10.8.0.2 (конвенция wg-quick),
+    /// `mtu` — якорь WG-профиля 1420, `allowed-ips` — 0.0.0.0/0 + ::/0
+    /// (паритет mihomo, срез 12-17-ii). Провал разбора `allowed-ips` —
+    /// честный io-отказ (значение НЕ рендерится — дисциплина
+    /// редации; запись уже прошла shape-гейт `aeris-config`, но
+    /// билдер НЕ предполагает гейт).
+    ///
+    /// # Errors
+    ///
+    /// Невалидная CIDR-строка `allowed-ips` — `io::Error`
+    /// (структурная причина, без значений).
+    pub fn leg_options(&self) -> std::io::Result<crate::wg_leg::WgLegOptions> {
+        let mut opts = crate::wg_leg::WgLegOptions::default();
+        if let Some(ip) = self.local_ipv4 {
+            opts.local_ipv4 = ip;
+        }
+        if let Some(mtu) = self.mtu {
+            opts.profile.mtu = mtu;
+        }
+        if !self.allowed_ips.is_empty() {
+            opts.allowed_ips = self
+                .allowed_ips
+                .iter()
+                .map(|text| parse_cidr(text))
+                .collect::<std::io::Result<Vec<_>>>()?;
+        }
+        Ok(opts)
+    }
+}
+
+/// Разбор CIDR-строки (`a.b.c.d/nn` либо `x::y/nn`) в [`IpCidr`]
+/// (срез 12-17-iv). Отказ — структурный (семантика адреса НЕ
+/// рендерится).
+fn parse_cidr(text: &str) -> std::io::Result<aeris_tun::IpCidr> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "wg leg: the allowed-ips entry is not a CIDR",
+        )
+    };
+    let (addr, bits) = text.split_once('/').ok_or_else(invalid)?;
+    let bits: u8 = bits.parse().map_err(|_| invalid())?;
+    if let Ok(v4) = addr.parse::<std::net::Ipv4Addr>() {
+        if bits > 32 {
+            return Err(invalid());
+        }
+        return Ok(aeris_tun::IpCidr::V4(aeris_tun::Ipv4Cidr {
+            addr: v4,
+            bits,
+        }));
+    }
+    if let Ok(v6) = addr.parse::<std::net::Ipv6Addr>() {
+        if bits > 128 {
+            return Err(invalid());
+        }
+        return Ok(aeris_tun::IpCidr::V6(aeris_tun::Ipv6Cidr {
+            addr: v6,
+            bits,
+        }));
+    }
+    Err(invalid())
 }
 
 impl NodeComposition {
@@ -94,6 +186,12 @@ impl NodeComposition {
     #[must_use]
     pub fn nodes(&self) -> &HashMap<String, NodeSpec> {
         &self.nodes
+    }
+
+    /// The WG node templates (срез 12-17-iv; имя → шаблон ноги).
+    #[must_use]
+    pub fn wg_nodes(&self) -> &HashMap<String, WgNodeTemplate> {
+        &self.wg_nodes
     }
 
     /// The deferred entries (документный порядок — детерминизм).
@@ -138,9 +236,14 @@ fn builtin_target(type_name: &str) -> bool {
 /// билдеров) — отсутствующие поля откладывают запись, не паникуют.
 pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompositionError> {
     let mut nodes: HashMap<String, NodeSpec> = HashMap::new();
+    let mut wg_nodes: HashMap<String, WgNodeTemplate> = HashMap::new();
     let mut deferred = Vec::new();
     let Some(entries) = doc.proxies() else {
-        return Ok(NodeComposition { nodes, deferred });
+        return Ok(NodeComposition {
+            nodes,
+            wg_nodes,
+            deferred,
+        });
     };
     for entry in entries {
         // Имя: обязательный идентификатор записи (check-поле —
@@ -153,8 +256,9 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             continue;
         };
         // Дубликаты — ОТКАЗ (паритет: тихий «последний победитель»
-        // подменил бы маршрут без ведома владельца).
-        if nodes.contains_key(name) {
+        // подменил бы маршрут без ведома владельца). Проверяются ОБА
+        // носителя (vless + WG — срез 12-17-iv): одно имя — одна нода.
+        if nodes.contains_key(name) || wg_nodes.contains_key(name) {
             return Err(NodeCompositionError {
                 duplicate_name: name.to_owned(),
             });
@@ -174,9 +278,26 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             });
             continue;
         }
-        // Носитель-маппинг: vless-форма (единственный носитель
-        // `VlessTunDialer`); прочие протоколы — отложены (диал-
-        // функции `aeris-connect` существуют — отдельная проводка).
+        // WG-носитель (срез 12-17-iv): шаблон ноги — спецификация
+        // сессии + продуктовые поля; провал разбора — честное
+        // отложение (типизированная причина, БЕЗ значений).
+        if type_name == "wireguard" {
+            match build_wg_template(entry) {
+                Ok(template) => {
+                    wg_nodes.insert(name.to_owned(), template);
+                }
+                Err(_) => {
+                    deferred.push(DeferredNode {
+                        name: Some(name.to_owned()),
+                        reason: DeferredReason::ParseRefused,
+                    });
+                }
+            }
+            continue;
+        }
+        // Носитель-маппинг: vless-форма (носитель `VlessTunDialer`);
+        // прочие протоколы — отложены (диал-функции `aeris-connect`
+        // существуют — отдельная проводка).
         if type_name != "vless" {
             deferred.push(DeferredNode {
                 name: Some(name.to_owned()),
@@ -212,7 +333,69 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             }
         }
     }
-    Ok(NodeComposition { nodes, deferred })
+    Ok(NodeComposition {
+        nodes,
+        wg_nodes,
+        deferred,
+    })
+}
+
+/// Разбор WG-шаблона (срез 12-17-iv): спецификация сессии —
+/// [`WireGuardNodeSpec::from_proxy_json`] (единственный
+/// семантический авторитет WG-формы; продуктовые поля инертны для
+/// connect-слоя — mod.rs:303-307); продуктовые поля документа
+/// (`ip`/`mtu`/`allowed-ips`) — для [`WgLegOptions`](crate::wg_leg).
+/// Отказ — типизированный (значения профиля НЕ рендерятся).
+fn build_wg_template(
+    entry: &serde_json::Value,
+) -> Result<WgNodeTemplate, aeris_connect::WireGuardConnectError> {
+    let spec = aeris_connect::WireGuardNodeSpec::from_proxy_json(entry)?;
+    // `ip`: строго IPv4-строка (нога 12-17-i — IPv4); невалидная —
+    // отказ шаблона (честное отложение записи, не тихий дефолт).
+    let local_ipv4 = match entry.get("ip").and_then(|v| v.as_str()) {
+        None => None,
+        Some(text) => Some(
+            text.parse::<std::net::Ipv4Addr>()
+                .map_err(|_| aeris_connect::WireGuardConnectError::InvalidField("ip"))?,
+        ),
+    };
+    // `mtu`: u32-поле (якорь WG-профиля 1420 — если поле отсутствует);
+    // ноль — отказ шаблона (профиль терминации немыслим без MTU).
+    let mtu = match entry.get("mtu").and_then(|v| v.as_u64()) {
+        None => None,
+        Some(0) => {
+            return Err(aeris_connect::WireGuardConnectError::InvalidField("mtu"));
+        }
+        Some(value) => Some(
+            u32::try_from(value)
+                .map_err(|_| aeris_connect::WireGuardConnectError::InvalidField("mtu"))?,
+        ),
+    };
+    // `allowed-ips`: строка ИЛИ массив (shape-гейт aeris-config
+    // protocol.rs:349-352 — обе формы допустимы документом).
+    let allowed_ips = match entry.get("allowed-ips") {
+        None => Vec::new(),
+        Some(serde_json::Value::String(text)) => vec![text.clone()],
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_owned).ok_or(
+                    aeris_connect::WireGuardConnectError::InvalidField("allowed-ips"),
+                )
+            })
+            .collect::<Result<Vec<String>, _>>()?,
+        Some(_) => {
+            return Err(aeris_connect::WireGuardConnectError::InvalidField(
+                "allowed-ips",
+            ));
+        }
+    };
+    Ok(WgNodeTemplate {
+        spec,
+        local_ipv4,
+        mtu,
+        allowed_ips,
+    })
 }
 
 #[cfg(test)]
@@ -347,5 +530,111 @@ mod tests {
                 },
             ]
         );
+    }
+
+    // ===== WG-носитель (срез 12-17-iv) =====
+
+    /// Тестовая пара WG-ключей (base64-32 байта — форма
+    /// `WireGuardProxyConfig::new`).
+    fn wg_keys() -> (String, String) {
+        use base64::Engine as _;
+        let enc = base64::engine::general_purpose::STANDARD;
+        (enc.encode([0xAAu8; 32]), enc.encode([0xBBu8; 32]))
+    }
+
+    /// WG-запись-фикстура (минимальная валидная форма
+    /// `from_proxy_json` + продуктовые поля документа).
+    fn wg_entry(name: &str, with_product_fields: bool) -> serde_json::Value {
+        let (priv_key, pub_key) = wg_keys();
+        let mut entry = serde_json::json!({
+            "name": name,
+            "type": "wireguard",
+            "server": "wg.example",
+            "port": 51820,
+            "private-key": priv_key,
+            "public-key": pub_key,
+        });
+        if with_product_fields {
+            entry["ip"] = serde_json::json!("10.8.0.7");
+            entry["mtu"] = serde_json::json!(1380);
+            entry["allowed-ips"] = serde_json::json!(["0.0.0.0/0", "::/0"]);
+        }
+        entry
+    }
+
+    #[test]
+    fn wg_entries_map_to_leg_templates_with_product_fields() {
+        let doc = document(serde_json::json!([
+            wg_entry("wg-a", true),
+            vless("node-a", "a.example"),
+        ]));
+        let comp = compose_nodes(&doc).expect("compose");
+        assert!(comp.deferred().is_empty(), "{:?}", comp.deferred());
+        assert_eq!(comp.nodes().len(), 1, "vless-нода выжила");
+        let template = comp.wg_nodes().get("wg-a").expect("wg-a");
+        // Продуктовые поля закартированы (инертны до сборки ноги).
+        assert_eq!(
+            template.local_ipv4,
+            Some(std::net::Ipv4Addr::new(10, 8, 0, 7))
+        );
+        assert_eq!(template.mtu, Some(1380));
+        assert_eq!(template.allowed_ips, vec!["0.0.0.0/0", "::/0"]);
+        // Эндпоинт сессии — из записи.
+        assert_eq!(template.spec.config.server, "wg.example");
+        assert_eq!(template.spec.config.port, 51820);
+    }
+
+    #[test]
+    fn wg_entry_without_product_fields_keeps_defaults() {
+        // `ip`/`mtu`/`allowed-ips` отсутствуют — шаблон с `None`/
+        // пустым списком (дефолты живёт в `WgLegOptions`).
+        let doc = document(serde_json::json!([wg_entry("wg-b", false)]));
+        let comp = compose_nodes(&doc).expect("compose");
+        let template = comp.wg_nodes().get("wg-b").expect("wg-b");
+        assert_eq!(template.local_ipv4, None);
+        assert_eq!(template.mtu, None);
+        assert!(template.allowed_ips.is_empty());
+    }
+
+    #[test]
+    fn wg_string_allowed_ips_form_maps() {
+        // `allowed-ips` строкой (shape-гейт допускает обе формы).
+        let mut entry = wg_entry("wg-c", false);
+        entry["allowed-ips"] = serde_json::json!("10.9.0.0/24");
+        let doc = document(serde_json::json!([entry]));
+        let comp = compose_nodes(&doc).expect("compose");
+        let template = comp.wg_nodes().get("wg-c").expect("wg-c");
+        assert_eq!(template.allowed_ips, vec!["10.9.0.0/24"]);
+    }
+
+    #[test]
+    fn broken_wg_entry_defers_without_values() {
+        // Провал WG-разбора (ключ не base64-32) — честное отложение
+        // (значения профиля не рендерятся); соседи живут.
+        let mut broken = wg_entry("wg-bad", false);
+        broken["private-key"] = serde_json::json!("not-base64!");
+        let doc = document(serde_json::json!([broken, wg_entry("wg-ok", false)]));
+        let comp = compose_nodes(&doc).expect("compose");
+        assert_eq!(comp.wg_nodes().len(), 1);
+        assert!(comp.wg_nodes().contains_key("wg-ok"));
+        assert_eq!(
+            comp.deferred(),
+            &[DeferredNode {
+                name: Some("wg-bad".to_owned()),
+                reason: DeferredReason::ParseRefused,
+            }]
+        );
+    }
+
+    #[test]
+    fn duplicates_across_carriers_refuse() {
+        // Дубль имени МЕЖДУ носителями (vless + WG) — ОТКАЗ
+        // (паритет mihomo: одно имя — одна нода).
+        let doc = document(serde_json::json!([
+            vless("dup", "a.example"),
+            wg_entry("dup", false),
+        ]));
+        let error = compose_nodes(&doc).expect_err("duplicate refuses");
+        assert_eq!(error.duplicate_name, "dup");
     }
 }
