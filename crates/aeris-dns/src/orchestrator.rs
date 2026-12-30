@@ -223,9 +223,9 @@ impl OrchestratedResolver {
     /// A gets IPv4 only, AAAA IPv6 only; a missing family is
     /// NOERROR/NODATA). Other qtypes keep the legacy single-record
     /// shape (the first IP — the hosts layer never served them in the
-    /// reference either: `isIPRequest` passes them through). The TTL
-    /// stays 0 (the pre-12-32 convention; the reference stamps 10 —
-    /// a separate divergence, PARITY §4).
+    /// reference either: `isIPRequest` passes them through). TTL 10 —
+    /// D-64 п.5 (решение владельца 30.12): паритет handleIPs
+    /// (middleware.go:61) и handleCName (:35).
     fn synthetic_hosts(&self, name: &str, qtype: Qtype, ips: &[std::net::IpAddr]) -> DnsResponse {
         let answers = match qtype {
             Qtype::A => ips
@@ -234,7 +234,7 @@ impl OrchestratedResolver {
                     std::net::IpAddr::V4(v4) => Some(wire::Record {
                         name: name.to_owned(),
                         qtype,
-                        ttl: 0,
+                        ttl: 10,
                         data: wire::RecordData::A(*v4),
                     }),
                     std::net::IpAddr::V6(_) => None,
@@ -246,7 +246,7 @@ impl OrchestratedResolver {
                     std::net::IpAddr::V6(v6) => Some(wire::Record {
                         name: name.to_owned(),
                         qtype,
-                        ttl: 0,
+                        ttl: 10,
                         data: wire::RecordData::Aaaa(*v6),
                     }),
                     std::net::IpAddr::V4(_) => None,
@@ -258,7 +258,7 @@ impl OrchestratedResolver {
                     vec![wire::Record {
                         name: name.to_owned(),
                         qtype,
-                        ttl: 0,
+                        ttl: 10,
                         data: match ip {
                             std::net::IpAddr::V4(v4) => wire::RecordData::A(*v4),
                             std::net::IpAddr::V6(v6) => wire::RecordData::Aaaa(*v6),
@@ -1078,6 +1078,7 @@ mod tests {
             .resolve(&plan, "multi.test", Qtype::A)
             .expect("A answer");
         assert_eq!(resp.answers.len(), 2, "A gets the IPv4 pair only");
+        assert_eq!(resp.answers[0].ttl, 10, "D-64 п.5: TTL-паритет");
         for record in &resp.answers {
             assert!(matches!(record.data, wire::RecordData::A(_)));
         }

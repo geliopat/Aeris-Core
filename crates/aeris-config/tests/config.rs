@@ -414,12 +414,32 @@ fn rejects_invalid_hosts_shapes_without_echoing_keys_or_values() {
         ("{private.example: [null]}", "hosts[][]"),
         ("{private.example: ['   ']}", "hosts[][]"),
         ("{private.example: [[private-target.example]]}", "hosts[][]"),
+        // D-64 п.2 (решение владельца 30.12): грамматика ключа.
+        ("{private.example.: 192.0.2.1}", "hosts.key"),
+        ("{' lead.example': 192.0.2.1}", "hosts.key"),
+        ("{'trail.example ': 192.0.2.1}", "hosts.key"),
+        ("{a..b.example: 192.0.2.1}", "hosts.key"),
+        ("{a.*.example: 192.0.2.1}", "hosts.key"),
+        ("{'*': 192.0.2.1}", "hosts.key"),
+        ("{'*.': 192.0.2.1}", "hosts.key"),
+        ("{'*.single': 192.0.2.1}", "hosts.key"),
     ] {
         let source = format!("hosts: {hosts}");
         let error = parse(&source).check().expect_err("invalid hosts shape");
         assert_eq!(error, Error::Shape(path.to_owned()));
         assert_eq!(error.to_string(), format!("invalid structure at {path}"));
     }
+}
+
+#[test]
+fn accepts_hosts_wildcard_keys_d64() {
+    // D-64 п.1 (решение владельца 30.12): wildcard-префиксы
+    // `*.`/`+.`/`.` валидны; суффикс — домен ≥2 меток.
+    let source = "hosts: {'*.wild.example': 192.0.2.1, '+.plus.example': 192.0.2.2, '.dot.example': 192.0.2.3}";
+    let document = parse(source);
+    let report = document.check().expect("wildcard hosts keys");
+    assert_eq!(report.unchecked_top_level_fields, 0);
+    assert_eq!(document.original(), source);
 }
 
 #[test]

@@ -72,14 +72,15 @@
 //!
 //!   (prod LAN-address probe rides the composition slice — D-54: the
 //!   mapper takes the injection only.)
-//! - hosts дивергенции, ОЖИДАЮЩИЕ решения владельца (PARITY §4):
-//!   wildcard-ключи (`*.domain`/`+.domain`) не
-//!   поддержаны (эталон-трие serves их — domain.go:99-118, у Aeris
-//!   ключ кладётся буквально — запись мертва); нормализация ключей
-//!   (trim/lowercase/trailing-dot) мягче эталона (эталон —
-//!   warning+skip); дубликаты после нормализации — отказ (эталон —
-//!   last-wins); грамматика домен-значения строже (пустые метки
-//!   отказ — эталон считает метки только).
+//! - hosts дивергенции — ЗАКРЫТЫ решениями владельца D-64 (30.12):
+//!   wildcard-ключи `*.`/`+.`/`.` ПОДДЕРЖАНЫ (суффиксный матчинг —
+//!   `aeris-dns::DnsPolicy::hosts_lookup`, приоритет статика > `*` >
+//!   `.`; `*` в средних позициях — отказ); нормализация ключей —
+//!   ОТКАЗ на ведущий/хвостовой пробел, завершающую точку, пустые
+//!   метки (мягкость прежнее trim/срезка ОТМЕНЕНА); дубликаты —
+//!   отказ (детерминизм D-54); грамматика домен-значения строже
+//!   эталона (пустые метки — отказ, намеренно); TTL hosts-ответов
+//!   10 (паритет handleIPs/handleCName).
 //! - nameserver-policy order: serde_json maps iterate sorted (the
 //!   document order is lost at decode), so comma-split pairs arrive in
 //!   key order — deterministic (D-54) but not the reference orderedmap
@@ -676,14 +677,11 @@ fn map_nameserver_policy(
 /// order-dependent and spins forever on a→b→c→b; Aeris walks with a
 /// visited set: any revisit refuses — a safety superset).
 ///
-/// Keys normalise (trim + lowercase + trailing-dot strip — the
-/// hosts_file.rs normalisation class); duplicates after
-/// normalisation refuse. Remaining divergences (owner decisions
-/// pending — PARITY §4): wildcard keys (`*.domain`) are NOT
-/// supported (the reference trie serves them — domain.go:99-118);
-/// key normalisation and the value label grammar (empty labels
-/// refuse — the reference counts labels only) are stricter than
-/// the reference (warning+skip / accept).
+/// Keys: грамматика по D-64 п.2 (решение владельца 30.12) —
+/// leading/trailing пробел, завершающая точка, пустые метки, `*`
+/// в средних позициях — отказ; wildcard-префиксы `*.`/`+.`/`.`
+/// сохранены (D-64 п.1 — матчинг на слое политики); дубликаты после
+/// нормализации — отказ (детерминизм D-54).
 fn map_hosts(
     hosts: Option<&Map<String, Value>>,
     lan_addresses: &[IpAddr],
@@ -697,13 +695,7 @@ fn map_hosts(
         let mut seen: Vec<String> = Vec::new();
         // Sorted iteration (serde_json default) — deterministic.
         for (key, value) in hosts {
-            if key.trim().is_empty() {
-                return Err(invalid("hosts", "empty hosts domain key"));
-            }
-            let normalized = normalize_hosts_key(key);
-            if normalized.is_empty() {
-                return Err(invalid("hosts", "empty hosts domain key"));
-            }
+            let normalized = normalize_hosts_key(key)?;
             if seen.contains(&normalized) {
                 return Err(invalid(
                     "hosts[]",
@@ -799,6 +791,13 @@ fn parse_hosts_domain(item: &str) -> Result<String, DnsConfigError> {
 /// a visited set — any revisit refuses the load (fail-closed).
 fn detect_hosts_cycles(hosts: &HashMap<String, HostValue>) -> Result<(), DnsConfigError> {
     for (key, value) in hosts {
+        // Wildcard-ключи (D-64 п.1) в обходе НЕ участвуют: цель-домен
+        // матчится на них суффиксно в рантайме (chain_for), а не
+        // кладётся в зеркало как точный ключ — обход циклов работает
+        // по точным ключам (граница задокументирована).
+        if key.starts_with("*.") || key.starts_with("+.") || key.starts_with('.') {
+            continue;
+        }
         let HostValue::Domain(target) = value else {
             continue;
         };
@@ -815,12 +814,42 @@ fn detect_hosts_cycles(hosts: &HashMap<String, HostValue>) -> Result<(), DnsConf
     Ok(())
 }
 
-/// Hosts-key normalisation (trim + ASCII-lowercase + trailing-dot
-/// strip — the hosts_file.rs normalisation class; the policy layer
-/// lowercases query names, so the mirror keys must be lowercase to
-/// hit).
-fn normalize_hosts_key(key: &str) -> String {
-    key.trim().trim_end_matches('.').to_ascii_lowercase()
+/// Hosts-key нормализация (D-64 п.2, решение владельца 30.12):
+/// leading/trailing пробел, завершающая точка, пустые метки (`a..b`)
+/// и `*` в средних позициях — ОТКАЗ (мягкость прежней trim/срезки
+/// ОТМЕНЕНА). Wildcard-префиксы `*.`/`+.`/`.` сохраняются (D-64 п.1 —
+/// поддержка); суффикс после префикса — ≥2 меток без пустых меток.
+/// Lowercase сохраняется (слой политик lowercasит query-имена —
+/// ключи зеркала обязаны совпадать).
+fn normalize_hosts_key(key: &str) -> Result<String, DnsConfigError> {
+    let malformed = || invalid("hosts", "malformed hosts domain key");
+    if key.trim().is_empty() {
+        return Err(malformed());
+    }
+    if key != key.trim() || key.ends_with('.') {
+        return Err(malformed());
+    }
+    let lower = key.to_ascii_lowercase();
+    let suffix = ["*.", "+.", "."]
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(*prefix));
+    let valid = |rest: &str| {
+        !rest.is_empty()
+            && !rest.contains('*')
+            && rest.split('.').count() >= 2
+            && rest.split('.').all(|label| !label.is_empty())
+    };
+    if let Some(rest) = suffix {
+        return if valid(rest) {
+            Ok(lower)
+        } else {
+            Err(malformed())
+        };
+    }
+    if !lower.contains('*') && lower.split('.').all(|label| !label.is_empty()) {
+        return Ok(lower);
+    }
+    Err(malformed())
 }
 
 /// The `lan` marker expansion: EVERY injected address that is
@@ -900,7 +929,7 @@ dns:
   fake-ip-ttl: 5
 hosts:
   static.test: 10.0.0.1
-  "Router.Lan.": 192.168.1.1
+  "Router.Lan": 192.168.1.1
   lan-host.test: lan
 "#;
 
@@ -1599,7 +1628,7 @@ hosts:
 
     #[test]
     fn hosts_keys_normalise() {
-        let section = json_map(r#"{"Static.TEST.": "10.0.0.1", "Mixed.Example": "10.0.0.2"}"#);
+        let section = json_map(r#"{"Static.TEST": "10.0.0.1", "Mixed.Example": "10.0.0.2"}"#);
         let mapping = map_dns_config(None, Some(&section), &[]).expect("maps");
         assert_eq!(
             mapping.raw.hosts.get("static.test"),
@@ -1619,5 +1648,53 @@ hosts:
             policy.chain_for("STATIC.test"),
             aeris_dns::ResolutionPlan::Hosts(_)
         ));
+    }
+
+    // ===== hosts key grammar (D-64 п.2, решение владельца 30.12) =====
+
+    #[test]
+    fn hosts_malformed_keys_refuse() {
+        // Завершающая точка — отказ (мягкость прежней срезки ОТМЕНЕНА).
+        let section = json_map(r#"{"Static.": "10.0.0.1"}"#);
+        let err = map_dns_config(None, Some(&section), &[]).expect_err("refuses");
+        assert!(matches!(
+            err,
+            DnsConfigError::InvalidField { ref field, .. } if field == "hosts"
+        ));
+        // Ведущий/хвостовой пробел.
+        let section = json_map(r#"{" lead.test": "10.0.0.1", "trail.test ": "10.0.0.2"}"#);
+        assert!(map_dns_config(None, Some(&section), &[]).is_err());
+        // Пустые метки.
+        let section = json_map(r#"{"a..b.test": "10.0.0.1"}"#);
+        assert!(map_dns_config(None, Some(&section), &[]).is_err());
+        // `*` в средних позициях.
+        let section = json_map(r#"{"a.*.test": "10.0.0.1"}"#);
+        assert!(map_dns_config(None, Some(&section), &[]).is_err());
+        // Голый `*` и пустой wildcard-суффикс.
+        let section = json_map(r#"{"*": "10.0.0.1"}"#);
+        assert!(map_dns_config(None, Some(&section), &[]).is_err());
+        let section = json_map(r#"{"*.": "10.0.0.1"}"#);
+        assert!(map_dns_config(None, Some(&section), &[]).is_err());
+        // Wildcard-суффикс из одной метки.
+        let section = json_map(r#"{"*.test": "10.0.0.1"}"#);
+        assert!(map_dns_config(None, Some(&section), &[]).is_err());
+    }
+
+    #[test]
+    fn hosts_wildcard_keys_map_with_prefix() {
+        // D-64 п.1: префиксы `*.`/`+.`/`.` сохраняются (суффикс —
+        // lowercase); матчинг — на слое политики (тесты policy.rs).
+        let section = json_map(
+            r#"{"*.Example.COM": "10.0.0.1", "+.plus.test": "10.0.0.2", ".dot.test": "10.0.0.3"}"#,
+        );
+        let mapping = map_dns_config(None, Some(&section), &[]).expect("maps");
+        assert_eq!(
+            mapping.raw.hosts.get("*.example.com"),
+            Some(&HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::new(
+                10, 0, 0, 1
+            ))]))
+        );
+        assert!(mapping.raw.hosts.contains_key("+.plus.test"));
+        assert!(mapping.raw.hosts.contains_key(".dot.test"));
     }
 }

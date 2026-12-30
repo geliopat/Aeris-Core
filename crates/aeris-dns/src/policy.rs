@@ -553,7 +553,7 @@ impl DnsPolicy {
         let name = name.to_lowercase();
         // use-hosts gate (mihomo adds the hosts middleware only when on).
         if self.use_hosts
-            && let Some(value) = self.hosts.get(&name)
+            && let Some(value) = self.hosts_lookup(&name)
         {
             // срез 12-32: IP values answer as a whole list (the
             // reference middleware answers with ALL IPs of the query
@@ -600,6 +600,50 @@ impl DnsPolicy {
         self.fallback_filter.domain.is_empty()
             && self.fallback_filter.ipcidr.is_empty()
             && !self.fallback_filter.geoip_enabled
+    }
+
+    /// The hosts-layer lookup (срез 12-32 модель + срез 12-33
+    /// wildcard — D-64 п.1, решение владельца 30.12): точный ключ →
+    /// `*.`-паттерн (поддомены, вершина НЕ входит) → `+.`/`.`-паттерн
+    /// (вершина+поддомены). Приоритет классов — паритет
+    /// трие-поиска эталона (domain.go:134-172: static > wildcard >
+    /// dot-wildcard); внутри класса — самый длинный суффикс, при
+    /// равенстве — лексикографически меньший ключ (детерминизм
+    /// D-54: HashMap-порядок не используется).
+    fn hosts_lookup(&self, name: &str) -> Option<&HostValue> {
+        if let Some(value) = self.hosts.get(name) {
+            return Some(value);
+        }
+        let mut best: Option<(u8, usize, &str, &HostValue)> = None;
+        for (key, value) in &self.hosts {
+            let (rank, suffix) = if let Some(suffix) = key.strip_prefix("*.") {
+                (1u8, suffix)
+            } else if let Some(suffix) = key.strip_prefix("+.").or_else(|| key.strip_prefix('.')) {
+                (2u8, suffix)
+            } else {
+                continue;
+            };
+            let dot_suffix = format!(".{suffix}");
+            let matched = if rank == 1 {
+                // `*.s` — поддомены s (вершина НЕ входит).
+                name.len() > suffix.len() + 1 && name.ends_with(&dot_suffix)
+            } else {
+                name == suffix || name.ends_with(&dot_suffix)
+            };
+            if !matched {
+                continue;
+            }
+            let better = match best {
+                Some((best_rank, best_len, best_key, _)) => {
+                    (rank, suffix.len(), key.as_str()) < (best_rank, best_len, best_key)
+                }
+                None => true,
+            };
+            if better {
+                best = Some((rank, suffix.len(), key.as_str(), value));
+            }
+        }
+        best.map(|(_, _, _, value)| value)
     }
 
     /// Build the Fake-IP front engine from this policy (stage 7
@@ -970,5 +1014,81 @@ mod tests {
             policy.chain_for("alias.test"),
             ResolutionPlan::HostsDomain(ref target) if target == "target.test"
         ));
+    }
+
+    // ===== hosts wildcard (D-64 п.1, решение владельца 30.12) =====
+
+    fn v4(o1: u8, o2: u8, o3: u8, o4: u8) -> HostValue {
+        HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::new(o1, o2, o3, o4))])
+    }
+
+    #[test]
+    fn hosts_wildcard_lookup_parity() {
+        // Приоритет классов — паритет трие-поиска эталона
+        // (domain.go:134-172): статика > `*` > `.`/`+`.
+        let mut hosts = HashMap::new();
+        hosts.insert("exact.test".to_string(), v4(127, 0, 0, 1));
+        hosts.insert("*.wild.test".to_string(), v4(10, 0, 0, 1));
+        hosts.insert("*.sub.wild.test".to_string(), v4(10, 0, 0, 4));
+        hosts.insert("+.dotwild.test".to_string(), v4(10, 0, 0, 2));
+        hosts.insert(".plainwild.test".to_string(), v4(10, 0, 0, 3));
+        hosts.insert("*.both.test".to_string(), v4(10, 0, 0, 5));
+        hosts.insert("+.both.test".to_string(), v4(10, 0, 0, 6));
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            hosts: hosts.clone(),
+            nameserver: vec!["1.1.1.1".to_string()],
+            ..Default::default()
+        })
+        .expect("policy");
+        let hit = |name: &str| match policy.chain_for(name) {
+            ResolutionPlan::Hosts(ips) => ips[0],
+            other => panic!("expected a hosts answer for {name}: {other:?}"),
+        };
+        // Статика приоритетна.
+        assert_eq!(hit("exact.test"), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+        // `*.s` — вершина НЕ входит (уходит в цепь).
+        assert!(matches!(
+            policy.chain_for("wild.test"),
+            ResolutionPlan::Chain(..)
+        ));
+        // `*.s` — поддомены; самый длинный суффикс внутри класса.
+        assert_eq!(hit("a.wild.test"), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(
+            hit("x.sub.wild.test"),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4))
+        );
+        assert_eq!(
+            hit("y.wild.test"),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            "короткий суффикс — для НЕ-поддомена длинного паттерна"
+        );
+        // `+.s`/`.s` — вершина+поддомены.
+        assert_eq!(hit("dotwild.test"), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        assert_eq!(
+            hit("z.dotwild.test"),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))
+        );
+        assert_eq!(
+            hit("plainwild.test"),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3))
+        );
+        // `*` приоритетнее `.`/`+` при общем матче.
+        assert_eq!(hit("a.both.test"), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)));
+        // Тай-брейк `+.s` vs `.s` (один ранг, равный суффикс) —
+        // детерминированный: лексикографически меньший ключ ('+' < '.').
+        hosts.insert("+.tie.test".to_string(), v4(10, 1, 0, 1));
+        hosts.insert(".tie.test".to_string(), v4(10, 1, 0, 2));
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            hosts,
+            nameserver: vec!["1.1.1.1".to_string()],
+            ..Default::default()
+        })
+        .expect("policy");
+        match policy.chain_for("tie.test") {
+            ResolutionPlan::Hosts(ips) => {
+                assert_eq!(ips[0], IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)));
+            }
+            other => panic!("expected the deterministic tie-break: {other:?}"),
+        }
     }
 }

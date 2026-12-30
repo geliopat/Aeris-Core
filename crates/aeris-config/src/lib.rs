@@ -269,9 +269,7 @@ fn check_hosts(root: &Map<String, Value>) -> Result<(), Error> {
         return Ok(());
     };
     for (host, value) in mapping(hosts, "hosts")? {
-        if host.trim().is_empty() {
-            return Err(shape("hosts.key"));
-        }
+        check_hosts_key(host)?;
         if let Some(values) = value.as_array() {
             if values.is_empty() {
                 return Err(shape("hosts[]"));
@@ -282,6 +280,44 @@ fn check_hosts(root: &Map<String, Value>) -> Result<(), Error> {
         } else {
             nonempty(value, "hosts[]")?;
         }
+    }
+    Ok(())
+}
+
+/// The hosts-key grammar (D-64 решения владельца 30.12): leading/
+/// trailing whitespace, a trailing dot, empty labels (`a..b`) и `*`
+/// в средних позициях — отказ (единая дом-политика fail-closed;
+/// эталон — warning+skip, config.go:1180-1182). Wildcard-префиксы
+/// `*.`/`+.`/`.` валидны (поддержка — D-64 п.1); суффикс после
+/// префикса — домен ≥2 меток без пустых меток и без `*`.
+fn check_hosts_key(key: &str) -> Result<(), Error> {
+    if key.trim().is_empty() {
+        return Err(shape("hosts.key"));
+    }
+    if key != key.trim() || key.ends_with('.') {
+        return Err(shape("hosts.key"));
+    }
+    let suffix = key
+        .strip_prefix("*.")
+        .or_else(|| key.strip_prefix("+."))
+        .or_else(|| key.strip_prefix('.'));
+    let rest = match suffix {
+        Some(rest) => rest,
+        None => {
+            // Plain-ключ: пустые метки и `*` отказывают.
+            if key.contains('*') || key.split('.').any(|label| label.is_empty()) {
+                return Err(shape("hosts.key"));
+            }
+            return Ok(());
+        }
+    };
+    if rest.is_empty()
+        || rest.ends_with('.')
+        || rest.contains('*')
+        || rest.split('.').count() < 2
+        || rest.split('.').any(|label| label.is_empty())
+    {
+        return Err(shape("hosts.key"));
     }
     Ok(())
 }
