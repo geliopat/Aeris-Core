@@ -266,10 +266,14 @@ pub enum AssemblyWarning {
 /// adapter; the runtime application lands with slice 11-4 — D-45).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeferredField {
-    /// `dialer-proxy` — the chain dialer. The pinned reference logs an
-    /// error for group-level `dialer-proxy` (set it on the proxy
-    /// instead); the 11-1a instruction defers it with a warning instead
-    /// of failing.
+    /// `dialer-proxy` — the chain dialer. The pinned reference only
+    /// LOGS the group-level key (outboundgroup/parser.go:68-70 — the
+    /// value is ignored, no error returned); 12-39 C23a (owner
+    /// decision, stricter than the reference): the aeris-config gate
+    /// REFUSES the key, so a gated document never carries it. The
+    /// deferral remains for documents assembled without the gate
+    /// check (the 11-1a adapter contract — stored value + warning
+    /// ride D-45 п.3).
     DialerProxy,
     /// `age-secret-key` — the passthrough key (D-45 parse+store).
     AgeSecretKey,

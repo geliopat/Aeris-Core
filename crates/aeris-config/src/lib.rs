@@ -35,6 +35,9 @@ const GROUP_TYPES: &[&str] = &[
     "smart",
     "adaptive",
 ];
+// The reference protocol set (adapter/parser.go:226-228): `naive` is
+// NOT a mihomo type — 12-39 C2 (owner decision Q6 «Отклонить все три»):
+// `type: naive` fails the gate like any unknown type.
 const PROTOCOLS: &[&str] = &[
     "vless",
     "vmess",
@@ -47,7 +50,6 @@ const PROTOCOLS: &[&str] = &[
     "wireguard",
     "socks5",
     "http",
-    "naive",
 ];
 
 /// Diagnostics intentionally omit input values, paths and third-party error text.
@@ -1364,7 +1366,11 @@ impl ConfigDocument {
         // strings or an explicit null (reads as an empty set — the
         // FlClashX emission parity). The rule GRAMMAR (SUB-RULE
         // references, set cycles) rides the chain compilation
-        // (`RuleChain::compile_with_geo`), not this gate.
+        // (`RuleChain::compile_with_geo`), not this gate. 12-39 C17:
+        // the collected map also feeds the recursive RULE-SET provider
+        // validation below (the reference parses EVERY declared set —
+        // parseSubRules, config.go:1037-1059).
+        let mut sub_rules: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         if let Some(value) = root.get("sub-rules").filter(|v| !v.is_null()) {
             let section = mapping(value, "sub-rules")?;
             for (name, lines) in section {
@@ -1374,9 +1380,14 @@ impl ConfigDocument {
                 if lines.is_null() {
                     continue;
                 }
+                let mut collected = Vec::new();
                 for line in sequence(lines, "sub-rules[][]")? {
-                    nonempty(line, "sub-rules[][]")?;
+                    collected.push(nonempty(line, "sub-rules[][]")?);
                 }
+                // Owned keys: the recursion compares against rule
+                // texts whose borrow lifetime is independent (user
+                // rules vs. the parsed document).
+                sub_rules.insert(name.to_owned(), collected);
             }
         }
         // ntp: the pinned Mihomo `RawNTP` mirror (CFG-01, 11-6;
@@ -1546,8 +1557,13 @@ impl ConfigDocument {
                 optional_bool_field(profile, field)?;
             }
         }
-        let providers = provider_names(root, "proxy-providers")?;
-        let rule_providers = provider_names(root, "rule-providers")?;
+        // 12-39 C14 (owner Q6 «Отклонить все три»): `default` is the
+        // reserved proxy-provider name (adapter/provider/provider.go:28
+        // ReservedName; the refusal rides config/config.go:937-939).
+        // The reference checks ONLY proxy-providers — rule-providers
+        // keep their names unchecked (parity of the check area).
+        let providers = provider_names(root, "proxy-providers", true)?;
+        let rule_providers = provider_names(root, "rule-providers", false)?;
         let mut graph = BTreeMap::<&str, Vec<&str>>::new();
         for proxy in list(root, "proxies")? {
             let p = mapping(proxy, "proxies[]")?;
@@ -1556,12 +1572,47 @@ impl ConfigDocument {
             if !PROTOCOLS.contains(&kind) {
                 return Err(shape("proxies[].type"));
             }
-            required(p, "server", "proxies[].server")?;
-            port(
-                p.get("port").ok_or_else(|| shape("proxies[].port"))?,
-                "proxies[].port",
-                false,
-            )?;
+            // 12-39 C3 (owner Q7 «Ослабить по типам»): the server/port
+            // requirements follow the reference per-kind shapes.
+            // hysteria2 carries a port RANGE (`ports`, string) instead
+            // of the scalar port (hysteria2.go:240-268 — Port==0 without
+            // ports is invalid); wireguard carries the address through
+            // peers[] (the single-peer connect form resolves from the
+            // entry, wireguard.go:378-385). vless and the remaining
+            // kinds stay strict (the reference fields carry no
+            // omitempty; the download-settings pointer overrides are
+            // already null-tolerant in `protocol.rs`).
+            let has_peers =
+                kind == "wireguard" && p.get("peers").is_some_and(|value| !value.is_null());
+            if kind == "hysteria2" {
+                required(p, "server", "proxies[].server")?;
+                let has_ports = p.get("ports").is_some_and(|value| !value.is_null());
+                if has_ports && !p.get("ports").is_some_and(|value| value.is_string()) {
+                    // The reference types `ports` as a Go string (the
+                    // range grammar validates at the connect layer,
+                    // aeris-connect hysteria2); the strict shape is the
+                    // house fail-closed pattern (documented divergence).
+                    return Err(shape("proxies[].ports"));
+                }
+                match p.get("port").filter(|value| !value.is_null()) {
+                    // Port==0 rides ONLY together with a range
+                    // (hysteria2.go:240-268).
+                    Some(value) => port(value, "proxies[].port", has_ports)?,
+                    None if has_ports => {}
+                    None => return Err(shape("proxies[].port")),
+                }
+            } else if has_peers {
+                // wireguard с peers[]: адрес несут записи пиров —
+                // верхний server/port не обязательны (коннект-слой
+                // резолвит пировый адрес из единственной записи).
+            } else {
+                required(p, "server", "proxies[].server")?;
+                port(
+                    p.get("port").ok_or_else(|| shape("proxies[].port"))?,
+                    "proxies[].port",
+                    false,
+                )?;
+            }
             protocol::check_proxy(p, kind)?;
             let mut edges = Vec::new();
             if let Some(dialer) = p.get("dialer-proxy") {
@@ -1581,6 +1632,15 @@ impl ConfigDocument {
                 return Err(shape("proxy-groups[].type"));
             }
             check_group_health(g, kind)?;
+            // 12-39 C23a (owner Q6 «Отклонить все три»): the GROUP-level
+            // `dialer-proxy` is refused at the gate. The pinned
+            // reference only logs the key (outboundgroup/parser.go:68-70
+            // — the value is ignored, no error returned); the owner
+            // decision is stricter than the reference. The cascade
+            // dialer-proxy stays a PROXY-level field (base.go:193-207).
+            if g.contains_key("dialer-proxy") {
+                return Err(shape("proxy-groups[].dialer-proxy"));
+            }
             let mut edges = Vec::new();
             for member in list(g, "proxies")? {
                 let member = nonempty(member, "proxy-groups[].proxies[]")?;
@@ -1600,13 +1660,30 @@ impl ConfigDocument {
             return Err(Error::Reference("proxy-groups[].proxies[]".to_owned()));
         }
         check_graph(&graph)?;
+        // 12-39 C17 (owner Q11 «Ошибка загрузки»): the reference parses
+        // EVERY declared sub-rule set up front (parseSubRules,
+        // config.go:1037-1059) — a nested RULE-SET with a missing
+        // provider is a LOAD ERROR even for an unreferenced set. The
+        // gate mirrors that with the recursive provider-name scan.
+        for lines in sub_rules.values() {
+            for line in lines {
+                check_nested_rule_sets(line, &rule_providers, &sub_rules, &mut Vec::new())?;
+            }
+        }
         let mut matched = false;
         if let Some(user) = user {
             for rule in user.enabled_texts() {
                 if matched {
                     report.user_rules_after_match += 1;
                 }
-                check_rule(rule, &graph, &rule_providers, &mut report, &mut matched)?;
+                check_rule(
+                    rule,
+                    &graph,
+                    &rule_providers,
+                    &sub_rules,
+                    &mut report,
+                    &mut matched,
+                )?;
             }
         }
         for rule in list(root, "rules")? {
@@ -1614,7 +1691,14 @@ impl ConfigDocument {
             if matched {
                 report.rules_after_match += 1;
             }
-            check_rule(rule, &graph, &rule_providers, &mut report, &mut matched)?;
+            check_rule(
+                rule,
+                &graph,
+                &rule_providers,
+                &sub_rules,
+                &mut report,
+                &mut matched,
+            )?;
         }
         const CHECKED: &[&str] = &[
             "mode",
@@ -1683,6 +1767,7 @@ fn check_rule(
     rule: &str,
     graph: &BTreeMap<&str, Vec<&str>>,
     rule_providers: &BTreeSet<&str>,
+    sub_rules: &BTreeMap<String, Vec<&str>>,
     report: &mut CheckReport,
     matched: &mut bool,
 ) -> Result<(), Error> {
@@ -1726,7 +1811,89 @@ fn check_rule(
             }
             check_target(graph, target)?;
         }
+        // 12-39 C17 (owner Q11 «Ошибка загрузки»): the logic wrapper
+        // and SUB-RULE lines carry nested rules — their RULE-SET
+        // provider names validate RECURSIVELY (the reference collects
+        // ProviderNames() through the logic tree, rules/logic/logic.go:252-257;
+        // the refusal is a load error, config/config.go:1123-1127).
+        // The rule grammar itself still rides the chain compilation
+        // (aeris-routing); the gate extracts provider names only —
+        // the report counter keeps its meaning.
+        "AND" | "OR" | "NOT" | "SUB-RULE" => {
+            check_nested_rule_sets(rule, rule_providers, sub_rules, &mut Vec::new())?;
+            report.unchecked_rule_matchers += 1;
+        }
         _ => report.unchecked_rule_matchers += 1,
+    }
+    Ok(())
+}
+
+/// 12-39 C17: recursive RULE-SET provider-name extraction for nested
+/// rules. Parentheses are token boundaries; a `RULE-SET` token counts
+/// as a reference only when preceded by a boundary (empty token, the
+/// payload start, or a logic keyword) — a domain string accidentally
+/// equal to `RULE-SET` must not false-positive. SUB-RULE targets
+/// recurse into DECLARED sets only (the grammar, set existence and
+/// cycles stay with the chain compilation — the gate adds no refusal
+/// class beyond the owner decision); [`visited`] bounds the recursion.
+fn check_nested_rule_sets(
+    rule: &str,
+    rule_providers: &BTreeSet<&str>,
+    sub_rules: &BTreeMap<String, Vec<&str>>,
+    visited: &mut Vec<String>,
+) -> Result<(), Error> {
+    let head = rule
+        .split(',')
+        .next()
+        .unwrap_or_default()
+        .trim_matches(' ')
+        .to_ascii_uppercase();
+    if head == "SUB-RULE" {
+        // The target (set name) is the LAST part (the aeris-routing
+        // parity: logic and sub-rule targets ride the tail).
+        if let Some((_, set)) = rule.rsplit_once(',') {
+            let set = set.trim_matches(' ');
+            if !set.is_empty()
+                && !visited.iter().any(|seen| seen == set)
+                && let Some(lines) = sub_rules.get(set)
+            {
+                visited.push(set.to_owned());
+                for line in lines {
+                    check_nested_rule_sets(line, rule_providers, sub_rules, visited)?;
+                }
+                visited.pop();
+            }
+        }
+    }
+    // The payload is everything before the LAST comma; parentheses
+    // become token boundaries.
+    let payload = rule.rsplit_once(',').map_or(rule, |(payload, _)| payload);
+    let flattened = payload.replace(['(', ')'], ",");
+    let tokens: Vec<&str> = flattened
+        .split(',')
+        .map(|token| token.trim_matches(' '))
+        .collect();
+    for (index, token) in tokens.iter().enumerate() {
+        if !token.eq_ignore_ascii_case("RULE-SET") {
+            continue;
+        }
+        let previous = if index == 0 {
+            String::new()
+        } else {
+            tokens[index - 1].to_ascii_uppercase()
+        };
+        let boundary = index == 0
+            || previous.is_empty()
+            || matches!(previous.as_str(), "AND" | "OR" | "NOT" | "SUB-RULE");
+        if !boundary {
+            continue;
+        }
+        if let Some(&name) = tokens.get(index + 1)
+            && !name.is_empty()
+            && !rule_providers.contains(name)
+        {
+            return Err(Error::Reference("rules[].RULE-SET".to_owned()));
+        }
     }
     Ok(())
 }
@@ -1747,6 +1914,7 @@ fn check_ip_prefix(matcher: &str, path: &str) -> Result<(), Error> {
 fn provider_names<'a>(
     root: &'a Map<String, Value>,
     field: &str,
+    reserved_default: bool,
 ) -> Result<BTreeSet<&'a str>, Error> {
     let mut result = BTreeSet::new();
     // FlClashX emits `proxy-providers: null` for the absent map; the
@@ -1755,6 +1923,13 @@ fn provider_names<'a>(
     if let Some(value) = root.get(field).filter(|v| !v.is_null()) {
         for (name, body) in mapping(value, field)? {
             if name.trim().is_empty() {
+                return Err(shape(field));
+            }
+            // 12-39 C14 (owner Q6): `default` — the reserved provider
+            // name; the reference refuses it for proxy-providers only
+            // (config.go:937-939); rule-providers keep their names
+            // unchecked (parity of the check area).
+            if reserved_default && name == "default" {
                 return Err(shape(field));
             }
             mapping(body, field)?;
@@ -1777,6 +1952,14 @@ fn add_node<'a>(
 }
 
 fn check_target(graph: &BTreeMap<&str, Vec<&str>>, target: &str) -> Result<(), Error> {
+    // 12-39 C11 (owner Q10 «Отклонять на гейте»): GLOBAL rides as a
+    // rule target ONLY with a DECLARED GLOBAL group. The reference
+    // creates GLOBAL implicitly (config/config.go:980-993); the owner
+    // decision is stricter, in line with C10 (group members already
+    // require the declaration — the implicit-GLOBAL check above).
+    if target == GLOBAL_GROUP_NAME && !graph.contains_key(GLOBAL_GROUP_NAME) {
+        return Err(Error::Reference("rules[].target".to_owned()));
+    }
     if graph.contains_key(target) || BUILTINS.contains(&target) {
         Ok(())
     } else {

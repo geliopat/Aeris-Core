@@ -853,23 +853,199 @@ fn duplicate_names_and_rule_references_fail() {
 }
 
 #[test]
-fn accepts_explicit_and_implicit_global_groups() {
-    let implicit = concat!(
+fn global_rule_target_requires_a_declared_group() {
+    // 12-39 C11 (owner Q10 «Отклонять на гейте»): GLOBAL rides as a
+    // rule target only with a DECLARED GLOBAL group. The reference
+    // creates GLOBAL implicitly (config.go:980-993) — the owner
+    // decision is stricter (в согласовании с C10).
+    let declared = concat!(
         "proxies:\n",
         "  - {name: A, type: socks5, server: proxy.example, port: 1080, dialer-proxy: GLOBAL}\n",
-        "rules: ['MATCH,GLOBAL']",
-    );
-    let explicit = concat!(
         "proxy-groups:\n",
-        "  - {name: A, type: select, proxies: [GLOBAL]}\n",
         "  - {name: GLOBAL, type: select, proxies: [DIRECT]}\n",
         "rules: ['MATCH,GLOBAL']",
     );
-    for source in [implicit, explicit] {
-        let document = parse(source);
-        document.check().expect("valid GLOBAL group reference");
-        assert_eq!(document.original(), source);
-    }
+    parse(declared)
+        .check()
+        .expect("valid GLOBAL group reference");
+    // The implicit spelling (no declared GLOBAL) — refused.
+    let implicit = "rules: ['MATCH,GLOBAL']";
+    assert_eq!(
+        parse(implicit).check(),
+        Err(Error::Reference("rules[].target".to_owned()))
+    );
+    // The proxy-level dialer-proxy onto GLOBAL is NOT a rule target —
+    // the implicit-GLOBAL reference keeps working there.
+    let dialer_only = concat!(
+        "proxies:\n",
+        "  - {name: A, type: socks5, server: proxy.example, port: 1080, dialer-proxy: GLOBAL}\n",
+    );
+    parse(dialer_only)
+        .check()
+        .expect("proxy dialer-proxy on GLOBAL");
+}
+
+#[test]
+fn naive_type_is_refused() {
+    // 12-39 C2 (owner Q6 «Отклонить все три»): `naive` is NOT a mihomo
+    // type (adapter/parser.go:226-228) — the same refusal as any
+    // unknown type.
+    let source = "proxies: [{name: A, type: naive, server: proxy.example, port: 443}]";
+    assert_eq!(
+        parse(source).check(),
+        Err(Error::Shape("proxies[].type".to_owned()))
+    );
+}
+
+#[test]
+fn reserved_default_provider_name_is_refused() {
+    // 12-39 C14 (owner Q6): `default` — the reserved proxy-provider
+    // name (provider.go:28; the refusal rides config.go:937-939).
+    assert_eq!(
+        parse("proxy-providers: {default: {}}").check(),
+        Err(Error::Shape("proxy-providers".to_owned()))
+    );
+    // Rule-providers are NOT checked by the reference — parity of the
+    // check area: a rule-provider named `default` passes.
+    let rule_side = "rule-providers: {default: {type: inline, behavior: classical, payload: [DOMAIN-SUFFIX,example.org]}}\n\
+                     rules: ['RULE-SET,default,DIRECT']";
+    parse(rule_side)
+        .check()
+        .expect("rule-provider name is not reserved");
+}
+
+#[test]
+fn group_dialer_proxy_is_refused_at_the_gate() {
+    // 12-39 C23a (owner Q6): the GROUP-level `dialer-proxy` is
+    // refused. The reference only logs the key (parser.go:68-70 —
+    // the value is ignored); the owner decision is stricter.
+    let group = "proxy-groups: [{name: A, type: select, proxies: [DIRECT], dialer-proxy: B}]";
+    assert_eq!(
+        parse(group).check(),
+        Err(Error::Shape("proxy-groups[].dialer-proxy".to_owned()))
+    );
+    // A null value — still refused (the reference checks the key
+    // presence, not the value).
+    let null = "proxy-groups: [{name: A, type: select, proxies: [DIRECT], dialer-proxy: null}]";
+    assert!(parse(null).check().is_err());
+    // The PROXY-level dialer-proxy stays (the cascade — base.go:193-207).
+    let proxy_level = concat!(
+        "proxies:\n",
+        "  - {name: A, type: socks5, server: proxy.example, port: 1080, dialer-proxy: B}\n",
+        "  - {name: B, type: socks5, server: proxy2.example, port: 1081}\n",
+    );
+    parse(proxy_level)
+        .check()
+        .expect("proxy-level dialer-proxy");
+}
+
+#[test]
+fn hysteria2_accepts_a_port_range_without_the_scalar_port() {
+    // 12-39 C3 (owner Q7 «Ослабить по типам»): hysteria2 carries a
+    // port range instead of the scalar port (hysteria2.go:240-268).
+    let ranged =
+        "proxies: [{name: H, type: hysteria2, server: proxy.example, ports: '443,46000-47000'}]";
+    parse(ranged).check().expect("hysteria2 ports form");
+    // Port==0 rides ONLY together with a range.
+    let zero =
+        "proxies: [{name: H, type: hysteria2, server: proxy.example, port: 0, ports: '443'}]";
+    parse(zero).check().expect("port zero with a range");
+    // No port and no range — refused (the reference: invalid port).
+    let bare = "proxies: [{name: H, type: hysteria2, server: proxy.example}]";
+    assert_eq!(
+        parse(bare).check(),
+        Err(Error::Shape("proxies[].port".to_owned()))
+    );
+    // Port==0 without a range — refused.
+    let zero_bare = "proxies: [{name: H, type: hysteria2, server: proxy.example, port: 0}]";
+    assert!(parse(zero_bare).check().is_err());
+    // `ports` is a string (the strict shape — documented divergence).
+    let bad_ports =
+        "proxies: [{name: H, type: hysteria2, server: proxy.example, port: 443, ports: 443}]";
+    assert_eq!(
+        parse(bad_ports).check(),
+        Err(Error::Shape("proxies[].ports".to_owned()))
+    );
+}
+
+#[test]
+fn wireguard_accepts_peers_without_top_level_server_port() {
+    // 12-39 C3 (owner Q7): wireguard carries the address through
+    // peers[] (the single-peer connect form, wireguard.go:378-385).
+    let peers = concat!(
+        "proxies:\n",
+        "  - name: W\n",
+        "    type: wireguard\n",
+        "    private-key: c2VjcmV0\n",
+        "    public-key: cHVibGlj\n",
+        "    peers:\n",
+        "      - {public-key: cGVlcg, server: peer.example, port: 51820}\n",
+    );
+    parse(peers).check().expect("wireguard peers form");
+    // Without peers — the server/port stay strict.
+    let bare = "proxies: [{name: W, type: wireguard, private-key: c2VjcmV0, public-key: cHVibGlj}]";
+    assert_eq!(
+        parse(bare).check(),
+        Err(Error::Shape("proxies[].server".to_owned()))
+    );
+}
+
+#[test]
+fn nested_rule_set_with_a_missing_provider_is_a_load_error() {
+    // 12-39 C17 (owner Q11 «Ошибка загрузки»): a nested RULE-SET with
+    // a missing provider is a LOAD ERROR (the reference collects
+    // ProviderNames() through the logic tree — logic.go:252-257; the
+    // refusal rides config.go:1123-1127).
+    let logic = "rule-providers: {ok: {}}\n\
+                 rules: ['AND,(RULE-SET,ok,DIRECT),(RULE-SET,missing,DIRECT),DIRECT']";
+    assert_eq!(
+        parse(logic).check(),
+        Err(Error::Reference("rules[].RULE-SET".to_owned()))
+    );
+    // A nested provider that EXISTS passes.
+    let ok_logic = "rule-providers: {ok: {}}\n\
+                    rules: ['AND,(RULE-SET,ok,DIRECT),(DOMAIN,example.org,DIRECT),DIRECT']";
+    parse(ok_logic).check().expect("nested rule-set present");
+    // SUB-RULE recursion: a referenced set carrying a missing provider.
+    let sub = concat!(
+        "rule-providers: {ok: {}}\n",
+        "sub-rules:\n",
+        "  s:\n",
+        "    - AND,(RULE-SET,missing,DIRECT),DIRECT\n",
+        "rules: ['SUB-RULE,(DOMAIN,example.org),s','MATCH,DIRECT']",
+    );
+    assert_eq!(
+        parse(sub).check(),
+        Err(Error::Reference("rules[].RULE-SET".to_owned()))
+    );
+    // An UNREFERENCED set is checked too (the reference parses every
+    // declared set — config.go:1037-1059).
+    let orphan = "sub-rules:\n  s:\n    - RULE-SET,missing,DIRECT\nrules: ['MATCH,DIRECT']";
+    assert_eq!(
+        parse(orphan).check(),
+        Err(Error::Reference("rules[].RULE-SET".to_owned()))
+    );
+    // A domain literally equal to «RULE-SET» is not a false trigger
+    // (the reference-token boundary check).
+    let literal = "rules: ['AND,(DOMAIN,RULE-SET,DIRECT),DIRECT']";
+    parse(literal)
+        .check()
+        .expect("literal domain is not a rule-set reference");
+}
+
+#[test]
+fn sub_rule_set_cycles_do_not_stall_the_gate() {
+    // 12-39 C17: the visited-set guard bounds the recursion — set
+    // CYCLES stay with the chain compilation (the grammar domain).
+    let cycle = concat!(
+        "sub-rules:\n",
+        "  a:\n    - SUB-RULE,(DOMAIN,x.org),b\n",
+        "  b:\n    - SUB-RULE,(DOMAIN,y.org),a\n",
+        "rules: ['SUB-RULE,(DOMAIN,x.org),a','MATCH,DIRECT']",
+    );
+    parse(cycle)
+        .check()
+        .expect("set cycles ride chain compilation");
 }
 
 #[test]

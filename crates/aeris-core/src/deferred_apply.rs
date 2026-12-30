@@ -87,13 +87,17 @@
 //!
 //! # Boundaries (documented, not silently missing)
 //!
-//! - **Group-level `dialer-proxy` in the reference is a PARSE-TIME
-//!   error**: `adapter/outboundgroup/parser.go:68-69` — «The group [%s]
-//!   with dialer-proxy configuration is not allowed, please set it
-//!   directly on the proxy instead». Aeris 11-1a diverges deliberately
-//!   (deferral warning + stored value, documented at
+//! - **Group-level `dialer-proxy`**: the pinned reference only LOGS
+//!   the key (`adapter/outboundgroup/parser.go:68-70` — «The group
+//!   [%s] with dialer-proxy configuration is not allowed, please set
+//!   it directly on the proxy instead»; the value is ignored, no
+//!   error returned). Aeris 11-1a diverges deliberately (deferral
+//!   warning + stored value, documented at
 //!   [`DeferredField::DialerProxy`](crate::assembly::DeferredField));
-//!   this slice applies the stored value as the chain plan above.
+//!   12-39 C23a (owner decision — stricter than the reference): the
+//!   aeris-config gate REFUSES the key on gated documents, so the
+//!   deferral path only reaches ungated adapter usage. This slice
+//!   applies the stored value as the chain plan above.
 //! - **The runtime dial cycle is этап 12**: the production dialer
 //!   (`tun_bridge::VlessTunDialer`) dials NODE names through the connect
 //!   layer, and the pipeline resolves groups to members BEFORE the dial —
