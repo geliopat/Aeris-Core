@@ -5280,3 +5280,32 @@ DPI/TUN/DNS в воркер + WinDivert-доставка + CoreRoot-интегр
   datagram-пары в `WireGuardSession` + синхронный мост); реальный
   WG-трафик сквозь туннель — стенд-предмет (курируемый сервер), не
   структурный гейт.
+
+## 30.12.2026 — 12-17-ii-b: несущее `dialer-proxy` для WG-ног
+
+- **Что сделано:** (1) `aeris-connect`: шов датаграммного
+  транспорта `WgTransport` + `SocketTransport` (прод-дефолт —
+  форма до шва сохранена: `with_socket` делегирует);
+  `WireGuardSession::with_transport` — сессия над любым
+  носилем (`Send`-шов: сессия переезжает в поток-драйвер);
+  (2) `aeris-core/carrier_dialer`: синхронный мост
+  `WgCarrierBridge<U: UdpProxySession>` (опросная модель —
+  очереди без новых потоков, прецедент `tun_bridge`) +
+  `resolve_peer_ip` (литерал/резолв, IPv4-приоритет);
+  (3) `node_composition`: поле `dialer-proxy` WG-записи →
+  `WgNodeTemplate.dialer_proxy` (снимается до разбора сессии —
+  `from_proxy_json` fail-closed по неизвестным ключам);
+  (4) `tun_bridge`: `VlessTunDialer::dial_udp_to` — UDP-диал
+  несущего с явным таргетом «адрес WG-сервера» (паритет mihomo
+  `net.Dialer` @ `af0c8cd6`); (5) `ensure_leg`: ветка несущего —
+  сессия WG над мостом; носитель — vless-нода документа
+  (второй каскад WG-через-WG — вне подреза, честный отказ).
+- **Проверено:** юниты `aeris-connect` 232/232 (шов сокета:
+  лупбэк/таймаут/peer_ip) + `aeris-core` 18/18 (`carrier_dialer`
+  + `node_composition`: мост делегирует датаграммы; отказ по
+  имени несущего-призрака; маппинг `dialer-proxy`/пустая строка);
+  гейты 5/5 (fmt; clippy -D warnings; test --locked; check_docs;
+  deny).
+- **Открыто:** живой каскад WG-через-VLESS с реальным сервером —
+  стенд-предмет (курируемый сервер), НЕ структурный гейт; второй
+  каскад (WG-через-WG) — вне подреза (честный отказ по имени).

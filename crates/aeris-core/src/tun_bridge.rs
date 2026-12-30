@@ -467,6 +467,44 @@ impl VlessTunDialer {
         };
         Ok(spec)
     }
+
+    /// UDP-диал несущего прокси с ЯВНЫМ таргетом «host:port»
+    /// (срез 12-17-ii-b: каскад WG-эндпоинта через `dialer-proxy` —
+    /// таргет туннеля = адрес WG-сервера, НЕ IP потока; форма
+    /// [`Self::spec_for`] с адресной строкой узла). Fail-closed по
+    /// имени (неизвестный носитель — отказ).
+    ///
+    /// # Panics
+    ///
+    /// `block_on` — легален только из НЕворкер-потока (дом-граница
+    /// решения 7: памп пайплайна — выделенный std::thread).
+    pub fn dial_udp_to(&self, proxy: &str, host: &str, port: u16) -> io::Result<BridgeUdpSession> {
+        let mut spec = self
+            .nodes
+            .get(proxy)
+            .cloned()
+            .ok_or_else(|| io::Error::other(format!("unknown proxy: {proxy}")))?;
+        spec.target = TargetSpec {
+            host: host.to_owned(),
+            port,
+        };
+        // C.7d4b decision 7: block_on from the non-worker pump thread.
+        let session = self
+            .handle
+            .block_on(connect_node_udp(
+                &spec,
+                &self.transport,
+                Arc::clone(&self.tls),
+            ))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let (reader, writer) = session.split();
+        let (bridge, uplink_task, downlink_task) =
+            spawn_udp_bridge(&self.handle, reader, writer, self.queue_depth);
+        // The production discipline: the tasks detach (the join
+        // handles drop); the exit observation rides the tests.
+        drop((uplink_task, downlink_task));
+        Ok(bridge)
+    }
 }
 
 impl ProxyDialer for VlessTunDialer {

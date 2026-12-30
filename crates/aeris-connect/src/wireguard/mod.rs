@@ -24,8 +24,12 @@
 //!   staged-packet queue.
 
 mod session;
+mod transport;
 
 pub use session::WireGuardSession;
+// Шов датаграммного транспорта (срез 12-17-ii-b): сессия говорит
+// датаграммами — носитель решает, куда они идут (сокет/мост).
+pub use transport::{SocketTransport, WgTransport};
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};

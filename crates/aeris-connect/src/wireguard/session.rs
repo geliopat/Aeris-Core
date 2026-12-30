@@ -83,6 +83,7 @@ use aeris_wireguard::{AmneziaWGParams, Obfuscator};
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use rand::Rng as _;
 
+use super::transport::{SocketTransport, WgTransport};
 use super::{WireGuardConnectError, WireGuardNodeSpec};
 
 /// Reference `RekeyAfterMessages` (constants.go:15) — the send-nonce
@@ -197,8 +198,11 @@ pub struct WireGuardSession {
     keepalive_interval: Option<u16>,
     obf: Obfuscator,
     tunn: Tunn,
-    socket: UdpSocket,
-    peer_addr: SocketAddr,
+    /// Датаграммный транспорт (шов 12-17-ii-b): сокет (прод-дефолт)
+    /// или синхронный мост поверх UDP-сессии несущего прокси.
+    /// `Send` — сессия переезжает в спавненный поток-драйвер
+    /// (`wg_leg`/`tun_wg`).
+    transport: Box<dyn WgTransport + Send>,
     timers: PeerTimers,
     /// Session clock: every timer deadline and keypair age is measured
     /// against it. `service(now)` advances it monotonically — the
@@ -269,6 +273,17 @@ impl WireGuardSession {
         socket: UdpSocket,
         peer_addr: SocketAddr,
     ) -> Result<Self, WireGuardConnectError> {
+        Self::with_transport(spec, Box::new(SocketTransport::new(socket, peer_addr)))
+    }
+
+    /// Build a session over the datagram transport seam (срез
+    /// 12-17-ii-b): носитель — вызывающая сторона (прод: сокет;
+    /// каскад `dialer-proxy`: синхронный мост поверх UDP-сессии
+    /// несущего прокси — `aeris-core`).
+    pub fn with_transport(
+        spec: &WireGuardNodeSpec,
+        transport: Box<dyn WgTransport + Send>,
+    ) -> Result<Self, WireGuardConnectError> {
         let tunn = spec.config.build_tunn(0);
         // DisableCookies wiring (A8.2): reference device.disableCookies
         // (device.go:131) skips the RX underload defense outright
@@ -282,8 +297,7 @@ impl WireGuardSession {
             keepalive_interval: spec.config.persistent_keepalive,
             obf,
             tunn,
-            socket,
-            peer_addr,
+            transport,
             timers: PeerTimers {
                 retransmit_handshake: Timer::new(),
                 send_keepalive: Timer::new(),
@@ -347,8 +361,8 @@ impl WireGuardSession {
         &mut self,
         timeout: Option<Duration>,
     ) -> Result<(), WireGuardConnectError> {
-        self.socket
-            .set_read_timeout(timeout)
+        self.transport
+            .set_recv_timeout(timeout)
             .map_err(|err| WireGuardConnectError::Io(err.kind()))
     }
 
@@ -564,10 +578,10 @@ impl WireGuardSession {
     }
 
     /// Write every buffer of one outbound batch to the peer socket.
-    fn send_batch(&self, batch: &[Vec<u8>]) -> Result<(), WireGuardConnectError> {
+    fn send_batch(&mut self, batch: &[Vec<u8>]) -> Result<(), WireGuardConnectError> {
         for pkt in batch {
-            self.socket
-                .send_to(pkt, self.peer_addr)
+            self.transport
+                .send_datagram(pkt)
                 .map_err(|err| WireGuardConnectError::Io(err.kind()))?;
         }
         Ok(())
@@ -585,18 +599,11 @@ impl WireGuardSession {
     /// reference batch semantics for a single element (divergence 1).
     pub fn recv(&mut self) -> Result<Option<Vec<u8>>, WireGuardConnectError> {
         let mut raw = [0u8; RX_BUFFER_SIZE];
-        let n = match self.socket.recv(&mut raw) {
-            Ok(n) => n,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                // The caller's deadline policy owns timeouts; the
-                // reference receive loop simply waits.
-                return Ok(None);
-            }
+        let n = match self.transport.recv_datagram(&mut raw) {
+            Ok(Some(n)) => n,
+            // «Сейчас пусто»: таймаут сокета/пустая очередь моста —
+            // политика дедлайна вызывающей стороны (контракт сессии).
+            Ok(None) => return Ok(None),
             Err(err) => return Err(WireGuardConnectError::Io(err.kind())),
         };
         let mut owned = raw[..n].to_vec();
@@ -626,7 +633,7 @@ impl WireGuardSession {
         let mut dec = [0u8; DEC_BUFFER_SIZE];
         match self
             .tunn
-            .decapsulate(Some(self.peer_addr.ip()), msg, &mut dec)
+            .decapsulate(Some(self.transport.peer_ip()), msg, &mut dec)
         {
             TunnResult::WriteToNetwork(w) => {
                 // Two WriteToNetwork shapes can answer a response:
@@ -670,7 +677,7 @@ impl WireGuardSession {
         let mut dec = [0u8; DEC_BUFFER_SIZE];
         match self
             .tunn
-            .decapsulate(Some(self.peer_addr.ip()), msg, &mut dec)
+            .decapsulate(Some(self.transport.peer_ip()), msg, &mut dec)
         {
             // The two IP-family variants carry different source types
             // (no or-pattern unification); the hook sequence is

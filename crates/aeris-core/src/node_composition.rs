@@ -96,9 +96,9 @@ pub struct NodeComposition {
 
 /// A WG node template (срез 12-17-iv): парсинг сессии
 /// ([`WireGuardNodeSpec::from_proxy_json`]) + продуктовые поля
-/// документа для [`WgLegOptions`](crate::wg_leg::WgLegOptions).
-/// Продуктовые поля ИНЕРТНЫ до сборки ноги (проводка —
-/// `tun_direction::run_session`).
+/// документа для [`WgLegOptions`](crate::wg_leg::WgLegOptions) +
+/// несущее `dialer-proxy` (подрез 12-17-ii-b). Поля потребляются
+/// при ЛЕНИВОЙ сборке ноги (`carrier_dialer`).
 #[derive(Clone, Debug)]
 pub struct WgNodeTemplate {
     /// Спецификация WG-сессии (ключи/эндпоинт/пир — редация в
@@ -112,6 +112,11 @@ pub struct WgNodeTemplate {
     /// Поле `allowed-ips` (строка ИЛИ массив — shape-гейт
     /// `aeris-config` protocol.rs:349-352); объявление ноги.
     pub allowed_ips: Vec<String>,
+    /// Поле `dialer-proxy` (имя несущего прокси; паритет mihomo —
+    /// каскад эндпоинта WG-сервера через другой прокси); `None` —
+    /// прямая нога (прод-дефолт). Пустая строка = отсутствие
+    /// (гейт непустоты — `aeris-config` lib.rs:1006-1007).
+    pub dialer_proxy: Option<String>,
 }
 
 impl WgNodeTemplate {
@@ -349,7 +354,14 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
 fn build_wg_template(
     entry: &serde_json::Value,
 ) -> Result<WgNodeTemplate, aeris_connect::WireGuardConnectError> {
-    let spec = aeris_connect::WireGuardNodeSpec::from_proxy_json(entry)?;
+    // `dialer-proxy` — поле несущего `aeris-core`, НЕ ключ WG-коннекта:
+    // снимается ДО разбора сессии (`from_proxy_json` fail-closed по
+    // неизвестным ключам — защита в глубину, mod.rs:762).
+    let mut session_entry = entry.clone();
+    if let Some(obj) = session_entry.as_object_mut() {
+        obj.remove("dialer-proxy");
+    }
+    let spec = aeris_connect::WireGuardNodeSpec::from_proxy_json(&session_entry)?;
     // `ip`: строго IPv4-строка (нога 12-17-i — IPv4); невалидная —
     // отказ шаблона (честное отложение записи, не тихий дефолт).
     let local_ipv4 = match entry.get("ip").and_then(|v| v.as_str()) {
@@ -390,11 +402,18 @@ fn build_wg_template(
             ));
         }
     };
+    // `dialer-proxy`: имя несущего (подрез 12-17-ii-b); пустая
+    // строка = отсутствие (гейт непустоты — aeris-config).
+    let dialer_proxy = match entry.get("dialer-proxy").and_then(|v| v.as_str()) {
+        Some(text) if !text.is_empty() => Some(text.to_owned()),
+        _ => None,
+    };
     Ok(WgNodeTemplate {
         spec,
         local_ipv4,
         mtu,
         allowed_ips,
+        dialer_proxy,
     })
 }
 
@@ -623,6 +642,30 @@ mod tests {
                 name: Some("wg-bad".to_owned()),
                 reason: DeferredReason::ParseRefused,
             }]
+        );
+    }
+
+    #[test]
+    fn wg_dialer_proxy_maps_to_the_template() {
+        // `dialer-proxy` (подрез 12-17-ii-b): имя несущего в шаблоне;
+        // пустая строка = отсутствие (гейт непустоты — aeris-config).
+        let mut entry = wg_entry("wg-c", false);
+        entry["dialer-proxy"] = serde_json::json!("carrier-a");
+        let mut empty = wg_entry("wg-d", false);
+        empty["dialer-proxy"] = serde_json::json!("");
+        let doc = document(serde_json::json!([entry, empty]));
+        let comp = compose_nodes(&doc).expect("композиция");
+        assert_eq!(
+            comp.wg_nodes()
+                .get("wg-c")
+                .expect("wg-c")
+                .dialer_proxy
+                .as_deref(),
+            Some("carrier-a")
+        );
+        assert_eq!(
+            comp.wg_nodes().get("wg-d").expect("wg-d").dialer_proxy,
+            None
         );
     }
 

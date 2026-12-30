@@ -34,10 +34,88 @@ use crate::node_composition::WgNodeTemplate;
 use crate::tun_bridge::{BridgeTcpSession, BridgeUdpSession, VlessTunDialer};
 use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
 use crate::wg_leg::{WgLeg, WgLegError, WgTcpLeg, WgUdpLeg};
+use aeris_connect::wireguard::{WgTransport, WireGuardSession};
 use std::collections::HashMap;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs};
+use std::time::Duration;
 use tokio::runtime::Handle;
+
+// ===================== мост несущего (12-17-ii-b) =====================
+
+/// Синхронный мост: транспорт WG-сессии поверх UDP-сессии несущего
+/// прокси (срез 12-17-ii-b — каскад `dialer-proxy`, паритет mihomo
+/// `net.Dialer` @ `af0c8cd6`: `option.NewDialer(DialOptions())` —
+/// шов к нижнему `net.Conn` эндпоинта).
+///
+/// Семантика — опросная модель легального драйвера ноги (прецедент
+/// моста `tun_bridge`): очереди БЕЗ новых потоков; `Ok(None)` при
+/// пустой очереди = «сейчас пусто» (период опроса — вызывающая
+/// сторона, `WireGuardSession::set_recv_timeout`-политика драйвера).
+///
+/// Generic по `U: UdpProxySession` — тесты драйвят фейковой
+/// очередью (детерминизм без сети).
+pub struct WgCarrierBridge<U: UdpProxySession> {
+    udp: U,
+    /// IP эндпоинта WG-сервера (源-адрес деинкапсуляции —
+    /// реплей-защита/анти-сплайсинг boringtun).
+    peer_ip: IpAddr,
+}
+
+impl<U: UdpProxySession> WgCarrierBridge<U> {
+    /// Мост над UDP-сессией несущего прокси + IP эндпоинта WG.
+    #[must_use]
+    pub fn new(udp: U, peer_ip: IpAddr) -> Self {
+        Self { udp, peer_ip }
+    }
+}
+
+impl<U: UdpProxySession> WgTransport for WgCarrierBridge<U> {
+    fn send_datagram(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.udp.send_payload(buf)
+    }
+
+    fn recv_datagram(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        match self.udp.recv_response(buf) {
+            // «Сейчас пусто» — семантика решения 3 пайплайна.
+            Ok(0) => Ok(None),
+            Ok(n) => Ok(Some(n)),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn peer_ip(&self) -> IpAddr {
+        self.peer_ip
+    }
+
+    fn set_recv_timeout(&mut self, _timeout: Option<Duration>) -> io::Result<()> {
+        // Опросная модель: простоем владеет период опроса
+        // вызывающей стороны (таймаут сокета здесь не нужен).
+        Ok(())
+    }
+}
+
+/// IP эндпоинта WG-сервера для моста: литерал — как есть; хост —
+/// резолв (блокирующий, на потоке диала — прецедент DNS-пути
+/// `VlessTunDialer`/`WireGuardSession::connect`). IPv4-приоритет
+/// (нога 12-17-i — IPv4).
+fn resolve_peer_ip(host: &str, port: u16) -> io::Result<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(ip);
+    }
+    let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    addrs
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .or_else(|| addrs.first())
+        .map(|addr| addr.ip())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "wg carrier: the endpoint host resolved to nothing",
+            )
+        })
+}
 
 /// Комозитный диалер (vless + ленивые WG-ноги). Владение: шаблоны
 /// (pending) и подключённые ноги живут внутри диалера.
@@ -82,7 +160,17 @@ impl CarrierDialer {
     fn ensure_leg(&mut self, name: &str) -> io::Result<&WgLeg> {
         if let Some(template) = self.pending.remove(name) {
             let opts = template.leg_options()?;
-            let leg = WgLeg::connect(&template.spec, opts, &self.handle)?;
+            let leg = match template.dialer_proxy.as_deref() {
+                // Прямая нога (прод-дефолт): резолв + сокет внутри
+                // `WgLeg::connect`.
+                None => WgLeg::connect(&template.spec, opts, &self.handle)?,
+                // Несущее (12-17-ii-b): UDP-сессия несущего прокси +
+                // синхронный мост поверх неё.
+                Some(carrier) => {
+                    let session = self.carrier_session(&template, carrier)?;
+                    WgLeg::from_session(session, opts)?
+                }
+            };
             self.legs.insert(name.to_owned(), leg);
         }
         self.legs.get(name).ok_or_else(|| {
@@ -91,6 +179,24 @@ impl CarrierDialer {
                 format!("wg leg: unknown proxy '{name}'"),
             )
         })
+    }
+
+    /// WG-сессия поверх несущего (12-17-ii-b): таргет UDP-туннеля —
+    /// адрес WG-сервера (паритет mihomo `net.Dialer`); носитель —
+    /// vless-нода документа (второй каскад WG-через-WG — вне
+    /// подреза, честный отказ по имени).
+    fn carrier_session(
+        &self,
+        template: &WgNodeTemplate,
+        carrier: &str,
+    ) -> io::Result<WireGuardSession> {
+        let host = template.spec.config.server.as_str();
+        let port = template.spec.config.port;
+        let peer_ip = resolve_peer_ip(host, port)?;
+        let udp = self.vless.dial_udp_to(carrier, host, port)?;
+        let bridge = WgCarrierBridge::new(udp, peer_ip);
+        WireGuardSession::with_transport(&template.spec, Box::new(bridge))
+            .map_err(|err| io::Error::other(err.to_string()))
     }
 }
 
@@ -273,6 +379,88 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.kind(), WgLegError::UnsupportedFamily.into_io().kind());
+    }
+
+    /// Фейковая UDP-сессия несущего (очередь без сети — детерминизм
+    /// мостовых тестов).
+    #[derive(Default)]
+    struct FakeCarrierUdp {
+        sent: Vec<Vec<u8>>,
+        inbox: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl UdpProxySession for FakeCarrierUdp {
+        fn send_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+            self.sent.push(buf.to_vec());
+            Ok(())
+        }
+
+        fn recv_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.inbox.pop_front() {
+                Some(msg) => {
+                    let n = msg.len().min(buf.len());
+                    buf[..n].copy_from_slice(&msg[..n]);
+                    Ok(n)
+                }
+                None => Ok(0),
+            }
+        }
+    }
+
+    /// Мост (подрез 12-17-ii-b): отправка → очередь несущего; приём —
+    /// опросная модель («сейчас пусто» = `Ok(None)`); таймаут — no-op.
+    #[test]
+    fn carrier_bridge_delegates_datagrams() {
+        let peer = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 7));
+        let mut bridge = WgCarrierBridge::new(FakeCarrierUdp::default(), peer);
+        assert_eq!(WgTransport::peer_ip(&bridge), peer);
+        // Таймаут-политика: опросная модель — no-op (честно).
+        WgTransport::set_recv_timeout(&mut bridge, Some(Duration::from_millis(20)))
+            .expect("таймаут — no-op");
+        // Пусто → «сейчас пусто».
+        let mut buf = [0u8; 64];
+        assert!(
+            WgTransport::recv_datagram(&mut bridge, &mut buf)
+                .expect("приём")
+                .is_none()
+        );
+        // Отправка → в очередь несущего.
+        WgTransport::send_datagram(&mut bridge, b"initiation").expect("отправка");
+        let inner = &bridge.udp;
+        assert_eq!(inner.sent, vec![b"initiation".to_vec()]);
+        // Входящий датаграмм → приём.
+        bridge.udp.inbox.push_back(b"response".to_vec());
+        let n = WgTransport::recv_datagram(&mut bridge, &mut buf)
+            .expect("приём")
+            .expect("датаграмма");
+        assert_eq!(&buf[..n], b"response");
+    }
+
+    /// WG-нога с несущим, которого нет в документе, — честный отказ
+    /// по имени (детерминизм без сети: эндпоинт — литерал).
+    #[test]
+    fn unknown_carrier_refuses_honestly() {
+        let mut entry = wg_entry("wg-a", "127.0.0.1");
+        entry["dialer-proxy"] = serde_json::json!("ghost");
+        let doc = document(serde_json::json!([entry]));
+        let comp = compose_nodes(&doc).expect("композиция");
+        let (mut dialer, _rt) = test_dialer(comp.wg_nodes().clone());
+        let error =
+            match dialer.dial_tcp("wg-a", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53) {
+                Ok(_) => panic!("несущее-призрак должно быть отклонено"),
+                Err(error) => error,
+            };
+        assert!(
+            error.to_string().contains("ghost"),
+            "отказ атрибутирует несущее: {error}"
+        );
+    }
+
+    /// Резолв IP эндпоинта: литерал — как есть (детерминизм).
+    #[test]
+    fn resolve_peer_ip_literal() {
+        let ip = resolve_peer_ip("203.0.113.7", 51820).expect("литерал");
+        assert_eq!(ip, IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7)));
     }
 
     #[test]
