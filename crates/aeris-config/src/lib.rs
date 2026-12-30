@@ -85,6 +85,10 @@ impl std::error::Error for Error {}
 pub struct ConfigDocument {
     source: String,
     parsed: Map<String, Value>,
+    /// The `dns.nameserver-policy` pairs in DOCUMENT order (D11 —
+    /// срез 12-37); `None` when the walk never met a mapping at that
+    /// path. Computed once at parse time (the targeted second pass).
+    policy_order: PolicyPairs,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -101,10 +105,11 @@ fn shape(path: &str) -> Error {
     Error::Shape(path.to_owned())
 }
 
-fn decode(text: &str) -> Result<Value, Error> {
-    if text.len() > MAX_INPUT_BYTES {
-        return Err(Error::TooLarge);
-    }
+/// The decoder options shared by the main decode and the
+/// nameserver-policy order walk (D11, срез 12-37) — both passes MUST
+/// agree exactly (same parser behaviour, same budgets, same scalar
+/// resolution), or the two views of one document could diverge.
+fn decoder_options() -> serde_saphyr::Options {
     let mut budget = serde_saphyr::Budget::default();
     budget.max_inclusion_depth = 0;
     budget.max_documents = 1;
@@ -122,7 +127,289 @@ fn decode(text: &str) -> Result<Value, Error> {
     options.strict_booleans = true;
     options.legacy_octal_numbers = true;
     options.with_snippet = false;
-    serde_saphyr::from_str_with_options(text, options).map_err(|_| Error::Syntax)
+    options
+}
+
+fn decode(text: &str) -> Result<Value, Error> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(Error::TooLarge);
+    }
+    serde_saphyr::from_str_with_options(text, decoder_options()).map_err(|_| Error::Syntax)
+}
+
+// ---------------------------------------------------------------------------
+// nameserver-policy document order (D11 — срез 12-37)
+// ---------------------------------------------------------------------------
+
+/// The order-walk result: the `dns.nameserver-policy` pairs as written
+/// (document order), or `None` when the walk never met a mapping at
+/// that path (absent/null/non-mapping — the structural gate and the
+/// mappers own those shape errors; the sorted decode stays their
+/// source).
+type PolicyPairs = Option<Vec<(String, Value)>>;
+
+/// The order-walk fallback shapes: anything that is not the mapping
+/// chain the walk descends reads as ABSENT. The serde forwarding
+/// defaults cover `visit_borrowed_str`/`visit_string` (→ `visit_str`)
+/// and `visit_byte_buf` (→ `visit_bytes`). The seq variant DRAINS the
+/// access (the parser must stay positioned for the following keys).
+/// The typed-path visitors (`visit_some`, `visit_newtype_struct`,
+/// `visit_enum`) stay unoverridden on purpose: `deserialize_any` over
+/// YAML never reaches them (tags are rejected by the options), so a
+/// call there is an invariant break — refusing loudly beats hiding.
+macro_rules! policy_order_absent_shapes {
+    ($lt:lifetime) => {
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_i8<E>(self, _: i8) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_i16<E>(self, _: i16) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_i32<E>(self, _: i32) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_i128<E>(self, _: i128) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_u8<E>(self, _: u8) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_u16<E>(self, _: u16) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_u32<E>(self, _: u32) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_u128<E>(self, _: u128) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_f32<E>(self, _: f32) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_char<E>(self, _: char) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_bytes<E>(self, _: &[u8]) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<$lt>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    };
+}
+
+/// The document root: descend into `dns`, skip everything else.
+struct RootWalk;
+
+impl<'de> serde::de::Visitor<'de> for RootWalk {
+    type Value = PolicyPairs;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a YAML mapping (the document root)")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut pairs = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "dns" {
+                pairs = map.next_value::<DnsSink>()?.0;
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(pairs)
+    }
+
+    policy_order_absent_shapes!('de);
+}
+
+/// The `dns` section: descend into `nameserver-policy`, skip everything
+/// else (the section keys are a fixed vocabulary — the reference
+/// struct, config.go:222-251).
+struct DnsWalk;
+
+impl<'de> serde::de::Visitor<'de> for DnsWalk {
+    type Value = PolicyPairs;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a YAML mapping (the dns section)")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut pairs = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "nameserver-policy" {
+                pairs = map.next_value::<PolicySink>()?.0;
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(pairs)
+    }
+
+    policy_order_absent_shapes!('de);
+}
+
+/// The `nameserver-policy` mapping: collect the pairs AS WRITTEN (the
+/// reference orderedmap walk, config.go:1345-1346). The values ride
+/// `serde_json::Value` — the pair shapes are strings/arrays, so their
+/// internal map order is irrelevant (the D10 split reads the KEY only).
+struct PolicyWalk;
+
+impl<'de> serde::de::Visitor<'de> for PolicyWalk {
+    type Value = PolicyPairs;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a YAML mapping (the nameserver-policy section)")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut pairs = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value::<Value>()?;
+            pairs.push((key, value));
+        }
+        Ok(Some(pairs))
+    }
+
+    policy_order_absent_shapes!('de);
+}
+
+/// The sink newtypes: `Deserialize::deserialize` must yield `Self`, so
+/// each walk entry point wraps the visitor result in its pair carrier
+/// (the walkers themselves stay unit visitors producing `PolicyPairs`).
+struct RootSink(PolicyPairs);
+struct DnsSink(PolicyPairs);
+struct PolicySink(PolicyPairs);
+
+impl<'de> serde::Deserialize<'de> for RootSink {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(RootSink(deserializer.deserialize_any(RootWalk)?))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DnsSink {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(DnsSink(deserializer.deserialize_any(DnsWalk)?))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PolicySink {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(PolicySink(deserializer.deserialize_any(PolicyWalk)?))
+    }
+}
+
+/// The targeted second pass (D11): the document-order pairs of
+/// `dns.nameserver-policy`. Runs on the SAME source with the SAME
+/// options as the main decode (the duplicate-key policy is `Error`, so
+/// every key is unique and string-typed once the main decode
+/// succeeded); a parser-level failure here is an invariant break —
+/// refuse rather than hide it. The size budget already rode the main
+/// decode (the source cannot have grown).
+fn extract_nameserver_policy_order(text: &str) -> Result<PolicyPairs, Error> {
+    Ok(
+        serde_saphyr::from_str_with_options::<RootSink>(text, decoder_options())
+            .map_err(|_| Error::Syntax)?
+            .0,
+    )
 }
 
 fn mapping<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>, Error> {
@@ -567,7 +854,15 @@ impl ConfigDocument {
         if parsed.is_empty() {
             return Err(shape("root"));
         }
-        Ok(Self { source, parsed })
+        // The order-recovery walk (D11): same source, same options —
+        // after a successful decode a parser failure here is an
+        // invariant break, propagated fail-closed.
+        let policy_order = extract_nameserver_policy_order(&source)?;
+        Ok(Self {
+            source,
+            parsed,
+            policy_order,
+        })
     }
 
     /// Read-only original text, including comments and whitespace.
@@ -626,6 +921,19 @@ impl ConfigDocument {
     /// string-list values).
     pub fn hosts_section(&self) -> Option<&Map<String, Value>> {
         self.parsed.get("hosts").and_then(Value::as_object)
+    }
+
+    /// The `dns.nameserver-policy` pairs in DOCUMENT order (D11 —
+    /// срез 12-37, решение владельца 30.12): the reference walks an
+    /// orderedmap (`nsPolicy.Oldest()/Next()`, config.go:1345-1346);
+    /// the sorted serde_json decode loses that order, so a targeted
+    /// second pass over the source recovers it at parse time. `None`
+    /// when the section is absent, null, or not a mapping — the
+    /// structural gate and the mappers own those shape errors (the
+    /// sorted decode stays their source). An EMPTY mapping reads as
+    /// `Some(&[])` — the section was met.
+    pub fn nameserver_policy_pairs(&self) -> Option<&[(String, Value)]> {
+        self.policy_order.as_deref()
     }
 
     /// The raw `kill-switch.mode` spelling, or `None` when the section,

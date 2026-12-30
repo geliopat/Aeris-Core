@@ -81,12 +81,19 @@
 //!   отказ (детерминизм D-54); грамматика домен-значения строже
 //!   эталона (пустые метки — отказ, намеренно); TTL hosts-ответов
 //!   10 (паритет handleIPs/handleCName).
-//! - nameserver-policy order: serde_json maps iterate sorted (the
-//!   document order is lost at decode), so comma-split pairs arrive in
-//!   key order — deterministic (D-54) but not the reference orderedmap
-//!   order. `geosite:`/`rule-set:` prefixed patterns pass through as
-//!   stored patterns (the policy layer keeps them; the matcher runtime
-//!   is outside this slice — they stay inert for suffix matching).
+//! - nameserver-policy order (D11 — срез 12-37, решение владельца
+//!   30.12): пары идут в ПОРЯДКЕ ДОКУМЕНТА (эталонный обход
+//!   orderedmap, config.go:1345-1346) — порядок извлекает целевой
+//!   второй проход aeris-config (`ConfigDocument::
+//!   nameserver_policy_pairs()`); сортированный decode остаётся
+//!   источником для форм-проверок. D10-грамматика split
+//!   (config.go:1355-1387): ветки `geosite:`/`rule-set:` (сегмент
+//!   между первым и вторым двоеточием; префикс нормализуется,
+//!   суффикс сохраняет написание) либо обычный split по запятой
+//!   (субключи доезжают КАК ЕСТЬ — нормализация на слое политики).
+//!   `geosite:`/`rule-set:`-паттерны остаются inert (рантайм
+//!   матчеров — вне среза; проверка rule-set-провайдеров — срез
+//!   12-39).
 //! - The reference cross-field validations ride the mapper (D9,
 //!   D-66 п.2 — owner 30.12 «дефолты + валидации»): enable+empty
 //!   nameserver refusal (config.go:1419-1421) and default-nameserver
@@ -123,7 +130,8 @@
 //!   (the `fallback-filter.geosite` deferral lands at its key's sorted
 //!   position).
 //! - Determinism (D-54): no randomness, no clock; sorted map
-//!   iteration, document-order lists.
+//!   iteration (the nameserver-policy pairs ride the document-order
+//!   walk — D11, срез 12-37), document-order lists.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -249,11 +257,29 @@ pub struct DnsMapping {
 /// point — the `dns_section()`/`hosts_section()` accessors). The
 /// structural gate ([`ConfigDocument::check`]) stays the caller's: the
 /// mapping is fail-closed ON ITS OWN (the `tun_command` precedent).
+/// The nameserver-policy pair order rides the document-order walk
+/// (D11 — срез 12-37): `ConfigDocument::nameserver_policy_pairs()`.
 pub fn map_from_document(
     doc: &ConfigDocument,
     lan_addresses: &[IpAddr],
 ) -> Result<DnsMapping, DnsConfigError> {
-    map_dns_config(doc.dns_section(), doc.hosts_section(), lan_addresses)
+    map_dns_config_with_policy_order(
+        doc.dns_section(),
+        doc.hosts_section(),
+        lan_addresses,
+        doc.nameserver_policy_pairs(),
+    )
+}
+
+/// [`map_dns_config_with_policy_order`] without the document-order
+/// walk — the sorted decode stays the pair source (the pre-12-37
+/// behaviour; the test entry point and the shape-error fallback).
+pub fn map_dns_config(
+    dns: Option<&Map<String, Value>>,
+    hosts: Option<&Map<String, Value>>,
+    lan_addresses: &[IpAddr],
+) -> Result<DnsMapping, DnsConfigError> {
+    map_dns_config_with_policy_order(dns, hosts, lan_addresses, None)
 }
 
 /// Maps the decoded `dns:` section + the top-level `hosts:` section
@@ -261,12 +287,15 @@ pub fn map_from_document(
 /// the reference defaults — [`RawDnsConfig::default`]).
 /// `lan_addresses` injects the host LAN address list for the hosts
 /// `lan` marker (D-54 — the production probe rides the composition
-/// slice; the tests inject fixtures). See the module docs for the
-/// field set, the null discipline and the failure policy.
-pub fn map_dns_config(
+/// slice; the tests inject fixtures). `policy_order` carries the
+/// `dns.nameserver-policy` pairs in DOCUMENT order (D11 — срез
+/// 12-37; `None` → the sorted decode source). See the module docs for
+/// the field set, the null discipline and the failure policy.
+pub fn map_dns_config_with_policy_order(
     dns: Option<&Map<String, Value>>,
     hosts: Option<&Map<String, Value>>,
     lan_addresses: &[IpAddr],
+    policy_order: Option<&[(String, Value)]>,
 ) -> Result<DnsMapping, DnsConfigError> {
     let empty = Map::new();
     let dns = dns.unwrap_or(&empty);
@@ -373,8 +402,9 @@ pub fn map_dns_config(
         let _ = geosite; // shape validated; the emission rides the sorted pass below
     }
 
-    // nameserver-policy (comma split + pattern/endpoint validation).
-    raw.policy_pairs = map_nameserver_policy(dns)?;
+    // nameserver-policy (D10 comma split + D11 document order +
+    // pattern/endpoint validation).
+    raw.policy_pairs = map_nameserver_policy(dns, policy_order)?;
 
     // hosts (the top-level section; the lan marker via injection).
     raw.hosts = map_hosts(hosts, lan_addresses)?;
@@ -643,27 +673,64 @@ fn validate_bootstrap_endpoints(list: &[String]) -> Result<(), DnsConfigError> {
 /// The `nameserver-policy` pairs: pattern → endpoint list. The value
 /// forms follow the gate (`check_nameserver_policy`): a string or a
 /// list of non-empty strings (an empty list is gate-legal — the
-/// reference keeps the pair with empty nameservers). Comma-split keys
-/// (config.go:1356-1378); every subkey validates through the policy
-/// layer normalisation (trim `+`/`.` + lowercase — an empty
-/// normalisation refuses, `DnsPolicy::from_config`). `geosite:`/
-/// `rule-set:` prefixed patterns pass through as stored patterns (the
-/// matcher runtime is outside this slice — documented inertness).
+/// reference keeps the pair with empty nameservers).
+///
+/// Pair order (D11 — срез 12-37, решение владельца 30.12): the
+/// DOCUMENT key order when the order walk met the mapping (`ordered`;
+/// the reference orderedmap walk, config.go:1345-1346); the sorted
+/// decode otherwise (the section absent → empty; present but not a
+/// mapping → the refusal below — the gate parity).
+///
+/// The comma split (D10 — config.go:1355-1387): a key containing a
+/// comma splits through the prefix branches — `geosite:`/`rule-set:`
+/// take the segment between the FIRST and the SECOND colon
+/// (`split(":")[1][0]`, config.go:1358-1360 — everything past a
+/// further colon drops), each subkey keeps its prefix; any other key
+/// splits plainly. A comma-free prefixed key keeps the whole suffix
+/// with its spelling (`kLower` prefix check, `k[8:]`/`k[9:]` slice —
+/// config.go:1380-1383; the suffix rides `char_indices().nth(8/9)` —
+/// panic-free and equal for every input the prefix check accepts).
+/// Subkeys ride RAW (the reference stores them as written; the
+/// whitespace validation — `ValidAndSplitDomain` refuses leading/
+/// trailing whitespace, the Aeris policy layer trims — is a recorded
+/// finding, not this slice's decision).
+///
+/// Every subkey validates through the policy layer normalisation
+/// (trim `+`/`.` + lowercase — an empty normalisation refuses,
+/// `DnsPolicy::from_config`); the prefixed branches validate the
+/// SUFFIX (an empty suffix would build an empty matcher name — the
+/// reference refuses the load through the matcher construction).
+/// `geosite:`/`rule-set:` prefixed patterns pass through as stored
+/// patterns (the matcher runtime is outside this slice — documented
+/// inertness; the rule-set provider validation rides срез 12-39).
 fn map_nameserver_policy(
     section: &Map<String, Value>,
+    ordered: Option<&[(String, Value)]>,
 ) -> Result<Vec<(String, Vec<String>)>, DnsConfigError> {
-    let Some(policy) = section
+    let policy = section
         .get("nameserver-policy")
-        .filter(|value| !value.is_null())
-    else {
-        return Ok(Vec::new());
+        .filter(|value| !value.is_null());
+    // The pair source: the document-order walk (D11) when it met the
+    // mapping; the sorted decode otherwise (the pre-12-37 source).
+    let entries: Vec<(&str, &Value)> = match ordered {
+        Some(pairs) => pairs
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
+            .collect(),
+        None => {
+            let Some(policy) = policy else {
+                return Ok(Vec::new());
+            };
+            policy
+                .as_object()
+                .ok_or_else(|| invalid("dns.nameserver-policy", "expected a mapping"))?
+                .iter()
+                .map(|(key, value)| (key.as_str(), value))
+                .collect()
+        }
     };
-    let policy = policy
-        .as_object()
-        .ok_or_else(|| invalid("dns.nameserver-policy", "expected a mapping"))?;
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
-    // Sorted iteration (serde_json default) — deterministic.
-    for (key, value) in policy {
+    for (key, value) in entries {
         if key.trim().is_empty() {
             return Err(invalid("dns.nameserver-policy", "empty pattern key"));
         }
@@ -691,16 +758,32 @@ fn map_nameserver_policy(
                 ));
             }
         };
-        for subkey in key.split(',') {
-            let normalized = subkey
-                .trim()
-                .trim_start_matches('+')
-                .trim_start_matches('.')
-                .to_lowercase();
-            if normalized.is_empty() {
-                return Err(invalid("dns.nameserver-policy", "empty pattern key"));
+        // The D10 split (config.go:1355-1387).
+        let k_lower = key.to_lowercase();
+        if k_lower.contains(',') {
+            if k_lower.starts_with("geosite:") {
+                let segment = key.split(':').nth(1).unwrap_or_default();
+                for subkey in segment.split(',') {
+                    push_pattern(&mut pairs, format!("geosite:{subkey}"), subkey, &endpoints)?;
+                }
+            } else if k_lower.starts_with("rule-set:") {
+                let segment = key.split(':').nth(1).unwrap_or_default();
+                for subkey in segment.split(',') {
+                    push_pattern(&mut pairs, format!("rule-set:{subkey}"), subkey, &endpoints)?;
+                }
+            } else {
+                for subkey in key.split(',') {
+                    push_pattern(&mut pairs, subkey.to_owned(), subkey, &endpoints)?;
+                }
             }
-            pairs.push((subkey.to_owned(), endpoints.clone()));
+        } else if k_lower.starts_with("geosite:") {
+            let suffix = key.char_indices().nth(8).map_or("", |(idx, _)| &key[idx..]);
+            push_pattern(&mut pairs, format!("geosite:{suffix}"), suffix, &endpoints)?;
+        } else if k_lower.starts_with("rule-set:") {
+            let suffix = key.char_indices().nth(9).map_or("", |(idx, _)| &key[idx..]);
+            push_pattern(&mut pairs, format!("rule-set:{suffix}"), suffix, &endpoints)?;
+        } else {
+            push_pattern(&mut pairs, key.to_owned(), key, &endpoints)?;
         }
     }
     // Endpoint validation per pair (positions: pair + entry index).
@@ -715,6 +798,29 @@ fn map_nameserver_policy(
         }
     }
     Ok(pairs)
+}
+
+/// One split subkey → a pair: the emptiness guard rides the policy
+/// layer normalisation of the SUFFIX (the prefixed branches validate
+/// the matcher name, not the whole pattern — an empty suffix would
+/// build an empty name; the reference refuses the load there), and
+/// the pattern rides RAW (the policy layer normalises at consumption).
+fn push_pattern(
+    pairs: &mut Vec<(String, Vec<String>)>,
+    pattern: String,
+    suffix: &str,
+    endpoints: &[String],
+) -> Result<(), DnsConfigError> {
+    let normalized = suffix
+        .trim()
+        .trim_start_matches('+')
+        .trim_start_matches('.')
+        .to_lowercase();
+    if normalized.is_empty() {
+        return Err(invalid("dns.nameserver-policy", "empty pattern key"));
+    }
+    pairs.push((pattern, endpoints.to_vec()));
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,7 +1153,8 @@ hosts:
         assert_eq!(raw.fallback_filter.geoip_code.as_deref(), Some("CN"));
         assert_eq!(raw.fallback_filter.ipcidr, vec!["240.0.0.0/4".to_owned()]);
         assert_eq!(raw.fallback_filter.domain, vec!["+.example".to_owned()]);
-        // nameserver-policy: sorted iteration, comma split
+        // nameserver-policy: document order (D11 — срез 12-37; the
+        // fixture keys happen to sort identically) + comma split (D10)
         assert_eq!(raw.policy_pairs.len(), 3);
         assert_eq!(raw.policy_pairs[0].0, ".example");
         assert_eq!(
@@ -1299,6 +1406,116 @@ hosts:
         let section = json_map(r#"{"nameserver-policy": {"a.example": "1.1.1.1"}}"#);
         let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
         assert_eq!(mapping.raw.policy_pairs[0].1, vec!["1.1.1.1".to_owned()]);
+    }
+
+    /// The patterns of a single-key policy fixture, through the
+    /// PRODUCTION path (the document-order walk rides
+    /// `map_from_document`).
+    fn patterns_of(policy_key: &str) -> Vec<String> {
+        let yaml = format!("dns:\n  nameserver-policy:\n    \"{policy_key}\": 1.1.1.1\n");
+        let mapping = map_fixture(&yaml, &[]).expect("the fixture maps");
+        mapping
+            .raw
+            .policy_pairs
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    #[test]
+    fn policy_pairs_ride_document_order_d11() {
+        // D11 (срез 12-37, решение владельца 30.12): the pair order
+        // rides the DOCUMENT key order (the reference orderedmap walk,
+        // config.go:1345-1346) — NOT the sorted decode order.
+        let yaml = r#"
+dns:
+  nameserver-policy:
+    "z.example": 1.1.1.1
+    "a.example": 2.2.2.2
+    "m.example": 3.3.3.3
+"#;
+        let mapping = map_fixture(yaml, &[]).expect("maps");
+        let keys: Vec<&str> = mapping
+            .raw
+            .policy_pairs
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["z.example", "a.example", "m.example"]);
+    }
+
+    #[test]
+    fn policy_comma_split_grammar_d10() {
+        // The geosite comma branch: every subkey keeps the prefix
+        // (config.go:1357-1364).
+        assert_eq!(
+            patterns_of("geosite:cn,ru"),
+            vec!["geosite:cn".to_owned(), "geosite:ru".to_owned()]
+        );
+        // The rule-set comma branch (config.go:1365-1372).
+        assert_eq!(
+            patterns_of("rule-set:rs1,rs2"),
+            vec!["rule-set:rs1".to_owned(), "rule-set:rs2".to_owned()]
+        );
+        // The colon quirk: only the segment between the FIRST and the
+        // SECOND colon splits (config.go:1358-1360 — `split(":")[1][0]`
+        // drops everything past a further colon).
+        assert_eq!(patterns_of("geosite:a:b,c"), vec!["geosite:a".to_owned()]);
+        // The prefix normalises, the suffix keeps its spelling (the
+        // kLower check + the k[8:] slice — config.go:1380-1383).
+        assert_eq!(patterns_of("GEOSITE:CN"), vec!["geosite:CN".to_owned()]);
+        assert_eq!(
+            patterns_of("GeoSite:x,y"),
+            vec!["geosite:x".to_owned(), "geosite:y".to_owned()]
+        );
+        // The comma-free prefixed keys pass through with the prefix.
+        assert_eq!(
+            patterns_of("rule-set:Office"),
+            vec!["rule-set:Office".to_owned()]
+        );
+        // The plain branch: subkeys ride RAW (the policy layer
+        // normalises at consumption; the whitespace validation
+        // divergence is a recorded finding, not this slice).
+        assert_eq!(
+            patterns_of("a.example, b.example"),
+            vec!["a.example".to_owned(), " b.example".to_owned()]
+        );
+        // A plain comma-free key rides as written.
+        assert_eq!(
+            patterns_of("single.example"),
+            vec!["single.example".to_owned()]
+        );
+        // Wildcard prefixes ride raw (the matching semantics — a
+        // recorded finding rides the journal, not this slice).
+        assert_eq!(
+            patterns_of("+.services.example"),
+            vec!["+.services.example".to_owned()]
+        );
+    }
+
+    #[test]
+    fn policy_shared_endpoint_list_rides_the_split_pairs() {
+        // The reference shares ONE nameservers slice across the split
+        // pairs (config.go:1363 — `NameServers: nameservers`).
+        let yaml = "dns:\n  nameserver-policy:\n    \"geosite:cn,ru\":\n      - 1.1.1.1\n      - 2.2.2.2\n";
+        let mapping = map_fixture(yaml, &[]).expect("maps");
+        assert_eq!(mapping.raw.policy_pairs.len(), 2);
+        assert_eq!(mapping.raw.policy_pairs[0].1, vec!["1.1.1.1", "2.2.2.2"]);
+        assert_eq!(mapping.raw.policy_pairs[1].1, vec!["1.1.1.1", "2.2.2.2"]);
+    }
+
+    #[test]
+    fn policy_empty_subkeys_refuse_all_branches() {
+        // The plain branch (the pre-12-37 guard parity).
+        let section = json_map(r#"{"nameserver-policy": {"a.example,": ["1.1.1.1"]}}"#);
+        assert!(map_dns_config(Some(&section), None, &[]).is_err());
+        // The prefixed branches: an empty suffix would build an empty
+        // matcher name (the reference refuses the load through the
+        // matcher construction).
+        for key in ["geosite:,b", "rule-set: ", "geosite:  "] {
+            let yaml = format!("dns:\n  nameserver-policy:\n    \"{key}\": 1.1.1.1\n");
+            assert!(map_fixture(&yaml, &[]).is_err(), "{key}");
+        }
     }
 
     #[test]

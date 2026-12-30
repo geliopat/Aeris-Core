@@ -661,6 +661,60 @@ fn rejects_invalid_nameserver_policy_shapes_without_echoing_selectors_or_values(
 }
 
 #[test]
+fn nameserver_policy_pairs_ride_document_order() {
+    // D11 (срез 12-37, решение владельца 30.12): the order walk
+    // recovers the DOCUMENT key order the sorted decode loses (the
+    // reference orderedmap walk, config.go:1345-1346). The fixture
+    // document order differs from the sorted order on purpose.
+    let document = parse(include_str!("fixtures/nameserver-policy.yaml"));
+    let pairs = document
+        .nameserver_policy_pairs()
+        .expect("the fixture carries the section");
+    let keys: Vec<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            "rule-set:OfficeRules",
+            "GeoSite:category-local,private",
+            "+.services.example",
+            "single.example",
+        ]
+    );
+}
+
+#[test]
+fn nameserver_policy_order_walk_reads_mismatches_as_absent() {
+    // The walk is order-recovery only: every shape mismatch on the
+    // way reads as None (the structural gate and the mappers own the
+    // shape errors — the sorted decode stays their source).
+    for source in [
+        "mode: rule",
+        "dns: {}",
+        "dns: null",
+        "dns: 42",
+        "dns: [a]",
+        "dns: {nameserver-policy: null}",
+        "dns: {nameserver-policy: 42}",
+        "dns: {nameserver-policy: [a]}",
+    ] {
+        let document = parse(source);
+        assert!(document.nameserver_policy_pairs().is_none(), "{source}");
+    }
+    // An empty mapping reads as SOME (empty) — the section was met.
+    let document = parse("dns: {nameserver-policy: {}}");
+    assert_eq!(document.nameserver_policy_pairs(), Some(&[][..]));
+    // The flow style keeps the document order.
+    let document = parse("dns: {nameserver-policy: {z.example: 1.1.1.1, a.example: 2.2.2.2}}");
+    let keys: Vec<&str> = document
+        .nameserver_policy_pairs()
+        .expect("the pairs")
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(keys, vec!["z.example", "a.example"]);
+}
+
+#[test]
 fn invalid_nameserver_policy_refresh_preserves_the_last_good_snapshot() {
     let source = include_str!("fixtures/nameserver-policy.yaml");
     let store = ProfileStore::new(parse(source), UserRules::default()).expect("profile store");
