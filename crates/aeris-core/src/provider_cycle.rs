@@ -34,13 +34,22 @@
 //!    п.4 file refresh → `load_geo_bundle` → rebuild → publish (the
 //!    `UpdateSkip` outcome is tolerated — the in-flight caller owns
 //!    that refresh; the next driver tick retries).
+//! 5. **[`ProviderCycleOwner::load_initial_geo`] — the INITIAL geo
+//!    consumption (срез C):** the bundle over п.4 files ALREADY on
+//!    disk — WITHOUT the forced update (the download phase is owned
+//!    by the scheduler). The driver calls it right after a successful
+//!    `apply_document`: the consumer's first driver tick fires one
+//!    interval AFTER the generation — without this step the geo rules
+//!    stay inert behind `RequiresResource` for the whole interval.
 //!
 //! # Boundaries
 //!
 //! - The live pipeline CONSUMPTION of the snapshot (hot-swap into the
-//!   assembled `Pipeline`/session) is стадия 4 (device binding — the
-//!   worker skeleton owns no live pipeline). The snapshot is published
-//!   for the consumer: a documented bridge seam, NOT a dead branch.
+//!   assembled `Pipeline`/session) IS wired (12-23 — B-проводка:
+//!   `provider_wiring`'s `ProviderRoutingRouter` carries the
+//!   publications to the CURRENT session generation; the session
+//!   consumes on the tick grid). The machine itself stays consumer-
+//!   agnostic: it publishes, the wiring routes.
 //! - The live wiring in `service_mode` (owner thread, config-sync
 //!   trigger, refresh driver) rides `provider_wiring` (12-9b — the
 //!   12-6b `spawn_owner_thread` precedent). The machine exposes the
@@ -512,6 +521,31 @@ impl ProviderCycleOwner {
         })
     }
 
+    /// The INITIAL geo consumption (срез C): the bundle over п.4 files
+    /// ALREADY on disk — WITHOUT the forced update (the download phase
+    /// is owned by the scheduler; the consumer's first driver tick
+    /// fires one interval AFTER the generation). Absent files skip
+    /// honestly (the empty bundle — the engine's documented no-geo
+    /// behavior); a corrupt file fails the STEP BEFORE any state
+    /// mutation (the previous geo/snapshot stay untouched — the
+    /// `refresh_geo` discipline). The rebuild + publish ride the
+    /// shared core (the honest empty state before any document — the
+    /// step is a no-op then); `refreshed` stays false (no п.4 file
+    /// refresh ran).
+    pub async fn load_initial_geo(&mut self) -> Result<ProviderCycleGeoReport, ProviderCycleError> {
+        // The bundle load happens BEFORE any state mutation: a corrupt
+        // file leaves the previous geo untouched (fail-closed parity).
+        let geo = load_geo_bundle(&self.wiring.layout)?;
+        self.geo = geo;
+        let core = self.rebuild_and_publish().await?;
+        Ok(ProviderCycleGeoReport {
+            refreshed: false,
+            published: core.published(),
+            providers: core.providers(),
+            warnings: core.warnings(),
+        })
+    }
+
     /// The rebuild + publish core shared by `refresh`/`republish`/the
     /// geo step (the honest empty state when no document is applied —
     /// the geo bundle still lands for the next `apply_document`).
@@ -877,6 +911,124 @@ mod tests {
         owner.close().await;
         // The snapshot stays published after close (immutable data).
         assert!(owner.published());
+        cleanup(&root);
+    }
+
+    // -- (8) the initial geo consumption (срез C) ---------------------------
+
+    /// Protobuf helpers (the `geodata/proto.rs` test precedent —
+    /// `GeoIP.dat` rides a GeoIPList payload).
+    fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    /// Emit a length-delimited field (tag = field<<3|2).
+    fn put_bytes(out: &mut Vec<u8>, field: u32, payload: &[u8]) {
+        put_varint(out, (u64::from(field) << 3) | 2);
+        put_varint(out, payload.len() as u64);
+        out.extend_from_slice(payload);
+    }
+
+    /// Emit a varint field (tag = field<<3|0).
+    fn put_varint_field(out: &mut Vec<u8>, field: u32, value: u64) {
+        put_varint(out, u64::from(field) << 3);
+        put_varint(out, value);
+    }
+
+    /// The GeoIP.dat fixture: RU covers 1.2.3.0/24.
+    fn geoip_dat_fixture() -> Vec<u8> {
+        // CIDR { ip = 4 bytes 1.2.3.0, prefix = 24 }
+        let mut cidr = Vec::new();
+        put_bytes(&mut cidr, 1, &[1, 2, 3, 0]);
+        put_varint_field(&mut cidr, 2, 24);
+        // GeoIP { country_code = "RU", cidr = [cidr] }
+        let mut geoip = Vec::new();
+        put_bytes(&mut geoip, 1, b"RU");
+        put_bytes(&mut geoip, 2, &cidr);
+        // GeoIPList { entry = [geoip] }
+        let mut list = Vec::new();
+        put_bytes(&mut list, 1, &geoip);
+        list
+    }
+
+    #[tokio::test]
+    async fn initial_geo_load_consumes_files_on_disk() {
+        let root = temp_root("geo-initial");
+        // The п.4 file layout (discovery: GeoIP.dat in home_dir).
+        std::fs::write(root.join("GeoIP.dat"), geoip_dat_fixture()).expect("write");
+        let doc = document("rules:\n  - GEOIP,RU,FINAL\n");
+        let mut owner = ProviderCycleOwner::new(wiring(&root), None);
+        owner
+            .apply_document(Arc::new(doc), None)
+            .await
+            .expect("applies");
+        // BEFORE the initial consumption the geo rule stays inert
+        // (empty bundle — the RequiresResource class).
+        {
+            let snapshot = owner.snapshot().expect("published");
+            let mut md = Metadata::new().with_dst_ip("1.2.3.4".parse().expect("ip"));
+            assert!(snapshot.chain().first_match(&mut md, None).is_none());
+        }
+        let report = owner.load_initial_geo().await.expect("initial geo");
+        assert!(!report.refreshed()); // no п.4 file refresh ran
+        assert!(report.published());
+        // AFTER: the RU rule activates over the on-disk bundle.
+        let snapshot = owner.snapshot().expect("published");
+        let mut md = Metadata::new().with_dst_ip("1.2.3.4".parse().expect("ip"));
+        let decision = snapshot
+            .chain()
+            .first_match(&mut md, None)
+            .expect("the geo rule matches");
+        assert_eq!(decision.target, "FINAL");
+        owner.close().await;
+        cleanup(&root);
+    }
+
+    #[tokio::test]
+    async fn initial_geo_load_corrupt_file_fails_the_step_honestly() {
+        let root = temp_root("geo-corrupt");
+        // Invalid protobuf payload (wire-type error at the first tag).
+        std::fs::write(root.join("GeoIP.dat"), b"not-a-geoiplist").expect("write");
+        let doc = document("rules:\n  - DOMAIN,set.example,FINAL\n");
+        let mut owner = ProviderCycleOwner::new(wiring(&root), None);
+        owner
+            .apply_document(Arc::new(doc), None)
+            .await
+            .expect("applies");
+        let before = owner.snapshot().expect("published");
+        let error = owner.load_initial_geo().await.expect_err("fails closed");
+        assert!(matches!(error, ProviderCycleError::GeoBundle(_)));
+        // The previous snapshot stays untouched (fail-closed parity —
+        // a corrupt OPTIONAL geo file never bricks the applied profile).
+        let after = owner.snapshot().expect("still published");
+        assert!(Arc::ptr_eq(&before, &after));
+        owner.close().await;
+        cleanup(&root);
+    }
+
+    #[tokio::test]
+    async fn initial_geo_load_absent_files_skip_honestly() {
+        let root = temp_root("geo-absent");
+        let doc = document("rules:\n  - DOMAIN,set.example,FINAL\n");
+        let mut owner = ProviderCycleOwner::new(wiring(&root), None);
+        owner
+            .apply_document(Arc::new(doc), None)
+            .await
+            .expect("applies");
+        // No п.4 files on disk → the empty bundle (the engine's
+        // documented no-geo behavior); the step stays honest.
+        let report = owner.load_initial_geo().await.expect("ok");
+        assert!(!report.refreshed());
+        assert!(report.published());
+        owner.close().await;
         cleanup(&root);
     }
 }

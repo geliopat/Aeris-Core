@@ -343,6 +343,27 @@ async fn owner_loop(
                         // (отчёты — счётчики; DIAGNOSTICS-дисциплина).
                         eprintln!("aeris-core: provider cycle: applied {report:?}");
                         notify_observer(&observer, &owner);
+                        // Первичное гео-потребление (срез C): бундл
+                        // поверх п.4-файлов УЖЕ на диске (фаза
+                        // скачивания — за планировщиком; первый тик
+                        // потребителя = интервал ПОСЛЕ поколения — до
+                        // этого шага гео-правила инертны за
+                        // `RequiresResource` на весь интервал).
+                        // Absent-файлы → честный пустой бундл; битый
+                        // файл → диагностика, состояние нетронуто
+                        // (дисциплина refresh_geo).
+                        match owner.load_initial_geo().await {
+                            Ok(geo_report) => {
+                                if geo_report.published() {
+                                    notify_observer(&observer, &owner);
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "aeris-core: provider cycle: initial geo load failed: {error}"
+                                );
+                            }
+                        }
                     }
                     Err(error) => {
                         eprintln!("aeris-core: provider cycle: apply failed: {error}");
