@@ -154,7 +154,9 @@ pub enum RouteOutcome {
     /// 10g-3.
     Zapret,
     /// The named proxy carries the flow (a group member name after
-    /// expansion, or a plain proxy name).
+    /// the RECURSIVE expansion — 12-22 A1: nested groups resolve
+    /// through to the node level; a selected built-in spelling maps
+    /// to its outcome instead — 12-22 A2; or a plain proxy name).
     Proxy(String),
 }
 
@@ -295,6 +297,17 @@ pub fn udp_frame_meta(dg: &UdpDatagram) -> Metadata {
 /// falls through as [`RouteOutcome::Direct`] (the DIRECT leg rides it
 /// — 11-3a) — the document-level fallback (the MATCH default) lands
 /// with the P3-E assembly.
+///
+/// The expansion is RECURSIVE (срез 12-22, находки A1/A2 паритета
+/// 30.12): a selected member may itself be a group (the reference
+/// mihomo resolves the selection chain through the adapter tree —
+/// a nested select inside a select is the norm, every FlClashX
+/// `include-all` profile is nested) or a reserved built-in spelling
+/// (A2 — the member resolution maps DIRECT/REJECT/REJECT-DROP/
+/// ZAPRET/DIRECT-NO-ZAPRET exactly like the rule-TARGET arm). The
+/// membership cycle fails CLOSED ([`RouteOutcome::Reject`] — the
+/// reference rejects cycles at load time; the runtime guard keeps
+/// the pump deterministic instead of recursing forever).
 pub fn route_target(
     chain: &RuleChain,
     groups: &mut GroupSet,
@@ -305,32 +318,68 @@ pub fn route_target(
     let Some(decision) = chain.first_match(md, None) else {
         return RouteOutcome::Direct;
     };
-    match decision.target {
-        "DIRECT" => RouteOutcome::Direct,
-        "REJECT" | "REJECT-DROP" => RouteOutcome::Reject,
-        // The Aeris reserved spellings (CONFIGURATION §6, D-31):
-        // ZAPRET is a full outbound; DIRECT-NO-ZAPRET is DIRECT
-        // WITHOUT DPI (the packet-plane distinction — 10g-3). BOTH
-        // arms precede the proxy-name fallback: no spelling falls
-        // through to the proxy arm anymore (the ROUTE-02 fail-closed
-        // fix — a proxy literally named "ZAPRET" is no longer
-        // dialable; the spellings are reserved).
-        "ZAPRET" => RouteOutcome::Zapret,
-        "DIRECT-NO-ZAPRET" => RouteOutcome::Direct,
-        target => {
-            if groups.get(target).is_none() {
-                // Not a group: a plain proxy name.
-                return RouteOutcome::Proxy(target.to_owned());
-            }
-            // The existence check above holds the same set immutable
-            // (no concurrent mutation path between the two calls).
-            let group = groups
-                .get_mut(target)
-                .expect("the existence check holds the same set");
-            let ctx = SelectionContext::new(now_ms);
-            RouteOutcome::Proxy(group.select(health, &ctx, true).name)
-        }
+    let mut visited = Vec::new();
+    resolve_route_target(groups, health, now_ms, decision.target, &mut visited)
+}
+
+/// The reserved-spelling map (CONFIGURATION §6, D-31; the ROUTE-02
+/// fail-closed fix): ZAPRET is a full outbound; DIRECT-NO-ZAPRET is
+/// DIRECT WITHOUT DPI (the packet-plane distinction — 10g-3). The
+/// spellings are reserved — a proxy literally named "ZAPRET" is no
+/// longer dialable — so BOTH the rule-target arm and the selected
+/// MEMBER resolution (12-22 A2) ride this one map, and the map wins
+/// EVEN over a group/proxy named the same.
+fn builtin_outcome(name: &str) -> Option<RouteOutcome> {
+    match name {
+        "DIRECT" => Some(RouteOutcome::Direct),
+        "REJECT" | "REJECT-DROP" => Some(RouteOutcome::Reject),
+        "ZAPRET" => Some(RouteOutcome::Zapret),
+        "DIRECT-NO-ZAPRET" => Some(RouteOutcome::Direct),
+        _ => None,
     }
+}
+
+/// The recursive resolution core (срез 12-22, A1/A2). `visited` is
+/// the CURRENT PATH of group names (push on descent, pop on return):
+/// a repeat means a membership cycle → fail closed with
+/// [`RouteOutcome::Reject`]. The selection itself is unchanged — the
+/// same [`Group::select`] contract per level (the health table and
+/// the `now_ms` context ride every level; `touch=true` because the
+/// resolution serves a real dial).
+fn resolve_route_target(
+    groups: &mut GroupSet,
+    health: &MemberHealthTable,
+    now_ms: u64,
+    target: &str,
+    visited: &mut Vec<String>,
+) -> RouteOutcome {
+    // The reserved spellings precede every expansion (ROUTE-02).
+    if let Some(outcome) = builtin_outcome(target) {
+        return outcome;
+    }
+    if visited.iter().any(|seen| seen == target) {
+        // The membership cycle fails CLOSED (a deterministic Reject
+        // beats an unbounded recursion; the reference surfaces the
+        // cycle at load time — the structural gate owns that half).
+        return RouteOutcome::Reject;
+    }
+    if groups.get(target).is_none() {
+        // Not a group: a plain proxy name.
+        return RouteOutcome::Proxy(target.to_owned());
+    }
+    visited.push(target.to_owned());
+    // The existence check above holds the same set immutable (no
+    // concurrent mutation path between the two calls).
+    let selected = {
+        let group = groups
+            .get_mut(target)
+            .expect("the existence check holds the same set");
+        let ctx = SelectionContext::new(now_ms);
+        group.select(health, &ctx, true).name
+    };
+    let outcome = resolve_route_target(groups, health, now_ms, &selected, visited);
+    visited.pop();
+    outcome
 }
 
 /// A dialled TCP proxy session (the injectable dialer's product).
@@ -2777,6 +2826,126 @@ mod tests {
         let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
         // Select without a pin: the first member (reference parity).
         assert_eq!(outcome, RouteOutcome::Proxy("member-a".to_owned()));
+    }
+
+    #[test]
+    fn route_target_resolves_nested_group_members() {
+        // 12-22 A1: a member that is itself a group resolves
+        // recursively down to the node level (the reference parity —
+        // mihomo resolves the selection chain through the adapter
+        // tree; every FlClashX `include-all` profile is nested).
+        let mut groups = GroupSet::compile(&[
+            GroupSpec::new(
+                "outer",
+                GroupKind::Select,
+                vec!["inner".to_owned(), "member-a".to_owned()],
+            )
+            .with_fixed("inner"),
+            GroupSpec::new("inner", GroupKind::Select, vec!["solo-proxy".to_owned()]),
+        ])
+        .expect("groups compile");
+        let health = MemberHealthTable::new();
+        let chain = chain_with("outer");
+        let mut md = tcp_frame_meta(&test_key(4000));
+        let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
+        assert_eq!(outcome, RouteOutcome::Proxy("solo-proxy".to_owned()));
+    }
+
+    #[test]
+    fn route_target_resolves_multilevel_nesting() {
+        // Three levels: outer -> middle -> inner -> node.
+        let mut groups = GroupSet::compile(&[
+            GroupSpec::new("outer", GroupKind::Select, vec!["middle".to_owned()]),
+            GroupSpec::new("middle", GroupKind::Select, vec!["inner".to_owned()]),
+            GroupSpec::new(
+                "inner",
+                GroupKind::Select,
+                vec!["solo-proxy".to_owned(), "other".to_owned()],
+            ),
+        ])
+        .expect("groups compile");
+        let health = MemberHealthTable::new();
+        let chain = chain_with("outer");
+        let mut md = tcp_frame_meta(&test_key(4000));
+        let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
+        assert_eq!(outcome, RouteOutcome::Proxy("solo-proxy".to_owned()));
+    }
+
+    #[test]
+    fn route_target_resolves_builtin_members() {
+        // 12-22 A2: a selected member that is a reserved spelling
+        // maps to its outcome (DIRECT/ZAPRET members are the norm —
+        // «🔓 Напрямую»/«Youtube/Discord» groups carry them).
+        let cases = [
+            (
+                GroupSpec::new(
+                    "direct-group",
+                    GroupKind::Select,
+                    vec!["DIRECT".to_owned(), "member-a".to_owned()],
+                ),
+                RouteOutcome::Direct,
+            ),
+            (
+                GroupSpec::new(
+                    "zapret-group",
+                    GroupKind::Select,
+                    vec!["ZAPRET".to_owned(), "member-a".to_owned()],
+                ),
+                RouteOutcome::Zapret,
+            ),
+            (
+                GroupSpec::new("reject-group", GroupKind::Select, vec!["REJECT".to_owned()]),
+                RouteOutcome::Reject,
+            ),
+        ];
+        for (spec, expected) in cases {
+            let mut groups = GroupSet::compile(&[spec]).expect("groups compile");
+            let group_name = groups
+                .names()
+                .next()
+                .expect("one group compiled")
+                .to_owned();
+            let health = MemberHealthTable::new();
+            let chain = chain_with(&group_name);
+            let mut md = tcp_frame_meta(&test_key(4000));
+            let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
+            assert_eq!(outcome, expected, "{group_name}");
+        }
+        // Nested: a select group whose pinned member is DIRECT.
+        let mut groups = GroupSet::compile(&[GroupSpec::new(
+            "outer",
+            GroupKind::Select,
+            vec!["DIRECT".to_owned(), "member-a".to_owned()],
+        )
+        .with_fixed("DIRECT")])
+        .expect("groups compile");
+        let health = MemberHealthTable::new();
+        let chain = chain_with("outer");
+        let mut md = tcp_frame_meta(&test_key(4000));
+        let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
+        assert_eq!(outcome, RouteOutcome::Direct);
+    }
+
+    #[test]
+    fn route_target_membership_cycle_fails_closed() {
+        // The cycle guard (12-22): GroupSet::compile does NOT reject
+        // cross-group membership cycles (the reference surfaces them
+        // at load time; the structural gate owns that half) — the
+        // runtime resolution fails CLOSED with Reject instead of
+        // recursing forever.
+        let mut groups = GroupSet::compile(&[
+            GroupSpec::new("ga", GroupKind::Select, vec!["gb".to_owned()]),
+            GroupSpec::new("gb", GroupKind::Select, vec!["ga".to_owned()]),
+            GroupSpec::new("selfy", GroupKind::Select, vec!["selfy".to_owned()]),
+        ])
+        .expect("groups compile");
+        let health = MemberHealthTable::new();
+        for target in ["ga", "gb", "selfy"] {
+            let chain = chain_with(target);
+            let mut md = tcp_frame_meta(&test_key(4000));
+            let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
+            assert_eq!(outcome, RouteOutcome::Reject, "{target} cycle");
+        }
     }
 
     // ===== pump_tcp =====
