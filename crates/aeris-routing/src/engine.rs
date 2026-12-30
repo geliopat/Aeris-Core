@@ -180,6 +180,8 @@ impl fmt::Display for ParseError {
             Self::MissingPayload => f.write_str("missing rule payload"),
             Self::MissingTarget => f.write_str("missing rule target"),
             Self::BadCidr => f.write_str("invalid IP prefix"),
+            Self::BadNetwork => f.write_str("invalid NETWORK payload (TCP/UDP only)"),
+            Self::BadPort => f.write_str("invalid DST-PORT payload"),
             Self::Logic(reason) => write!(f, "logic payload error: {reason}"),
             Self::LogicDepthExceeded => f.write_str("logic nesting depth exceeded"),
         }

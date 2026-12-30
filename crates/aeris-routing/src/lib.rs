@@ -25,10 +25,12 @@
 //!   without resources those rules never match and compilation emits a
 //!   `RequiresResource` warning for them.
 //! - Rule types the reference knows but Aeris has not approved (for example
-//!   `DOMAIN-REGEX`, `DST-PORT`, `NETWORK`) compile to an inert
+//!   `DOMAIN-REGEX`, `DSCP`, `SRC-PORT`) compile to an inert
 //!   `Unsupported` rule with a warning instead of failing activation, so a
 //!   profile stays visible and honestly reported. A type unknown to the
-//!   reference fails compilation (fail-closed).
+//!   reference fails compilation (fail-closed). `NETWORK`/`DST-PORT`
+//!   APPROVED (срез 12-25, паритет-фикс D2 30.12): typed variants with
+//!   the reference grammars.
 //!
 //! # Design notes
 //!

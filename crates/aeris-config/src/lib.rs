@@ -1195,7 +1195,8 @@ fn check_rule(
             *matched = true;
         }
         "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "IP-CIDR" | "IP-CIDR6" | "GEOIP"
-        | "GEOSITE" | "IP-ASN" | "PROCESS-NAME" | "PROCESS-PATH" | "RULE-SET" => {
+        | "GEOSITE" | "IP-ASN" | "PROCESS-NAME" | "PROCESS-PATH" | "RULE-SET" | "NETWORK"
+        | "DST-PORT" => {
             let matcher = parts.next().ok_or_else(|| shape("rules[]"))?;
             let target = parts.next().ok_or_else(|| shape("rules[]"))?;
             if matcher.is_empty() || target.is_empty() {

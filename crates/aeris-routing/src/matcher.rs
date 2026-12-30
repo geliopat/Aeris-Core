@@ -268,6 +268,25 @@ pub(crate) fn match_rule<'a>(
             .process_path()
             .filter(|path| path.eq_ignore_ascii_case(payload))
             .map(|_| target.as_str()),
+        Rule::Network { network, target } => {
+            // Reference parity (rules/common/network_type.go): the
+            // protocol equality; an ABSENT network never matches (the
+            // live pipeline always sets it — defensive divergence from
+            // the reference zero-value quirk).
+            (md.network() == Some(*network)).then_some(target.as_str())
+        }
+        Rule::DstPort { ranges, target } => {
+            // Reference parity (rules/common/port.go): range membership
+            // over DstPort; the empty range list is the wildcard ("*"
+            // payload) — it matches any PRESENT port (an absent port
+            // never matches — defensive divergence).
+            let port = md.dst_port()?;
+            (ranges.is_empty()
+                || ranges
+                    .iter()
+                    .any(|&(start, end)| port >= start && port <= end))
+            .then_some(target.as_str())
+        }
         Rule::And { rules, target } => rules
             .iter()
             .all(|inner| match_rule(inner, md, ctx, sets, providers, geo).is_some())

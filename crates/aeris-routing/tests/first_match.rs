@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use aeris_routing::{
-    ChainRule, CompileError, HostResolver, Metadata, ParseError, RuleChain, RuleProviderSet,
-    RuleSource, WarningKind,
+    ChainRule, CompileError, HostResolver, Metadata, Network, ParseError, RuleChain,
+    RuleProviderSet, RuleSource, WarningKind,
 };
 
 fn user(text: &str) -> ChainRule {
@@ -514,4 +514,111 @@ fn nested_logic_with_mixed_types() {
         .first_match(&mut md, Some(&mut resolver))
         .expect("match");
     assert_eq!(decision.target, "Final");
+}
+
+// -- (срез 12-25, D2) NETWORK / DST-PORT matching -------------------------
+
+#[test]
+fn network_and_dst_port_match() {
+    let chain = compile(&[
+        provider("NETWORK,tcp,Proxy"),
+        provider("DST-PORT,19200-19500,Voice"),
+        provider("DST-PORT,*,AnyPort"),
+        provider("MATCH,Final"),
+    ]);
+    // NETWORK: the protocol equality (reference NetworkType parity).
+    let mut md = Metadata::new().with_network(Network::Tcp);
+    assert_eq!(
+        chain.first_match(&mut md, None).expect("match").target,
+        "Proxy"
+    );
+    // UDP falls through the TCP rule to the port rule.
+    let mut md = Metadata::new()
+        .with_network(Network::Udp)
+        .with_dst_port(19300);
+    assert_eq!(
+        chain.first_match(&mut md, None).expect("match").target,
+        "Voice"
+    );
+    // The wildcard DST-PORT matches any PRESENT port.
+    let mut md = Metadata::new().with_dst_port(8443);
+    assert_eq!(
+        chain.first_match(&mut md, None).expect("match").target,
+        "AnyPort"
+    );
+    // Out of range: the wildcard catches it (chain order).
+    let mut md = Metadata::new().with_dst_port(22);
+    assert_eq!(
+        chain.first_match(&mut md, None).expect("match").target,
+        "AnyPort"
+    );
+    // ABSENT network/port never match (defensive divergence from the
+    // reference zero-value quirk): MATCH terminates.
+    let mut md = Metadata::new();
+    assert_eq!(
+        chain.first_match(&mut md, None).expect("match").target,
+        "Final"
+    );
+}
+
+#[test]
+fn network_and_dst_port_in_and_or() {
+    // The owner-profile shape (срез 12-25, D2): AND((NETWORK,udp),
+    // (DST-PORT,19200-19500)) — Discord-voice parity.
+    let chain = compile(&[
+        provider("AND,((NETWORK,udp),(DST-PORT,19200-19500)),Voice"),
+        provider("MATCH,Final"),
+    ]);
+    let mut md = Metadata::new()
+        .with_network(Network::Udp)
+        .with_dst_port(19300);
+    assert_eq!(
+        chain.first_match(&mut md, None).expect("match").target,
+        "Voice"
+    );
+    // TCP on the voice range: AND fails -> MATCH.
+    let mut md = Metadata::new()
+        .with_network(Network::Tcp)
+        .with_dst_port(19300);
+    assert_eq!(
+        chain.first_match(&mut md, None).expect("match").target,
+        "Final"
+    );
+    // UDP outside the range: AND fails -> MATCH.
+    let mut md = Metadata::new().with_network(Network::Udp).with_dst_port(53);
+    assert_eq!(
+        chain.first_match(&mut md, None).expect("match").target,
+        "Final"
+    );
+}
+
+#[test]
+fn network_bad_payload_fails_compilation() {
+    // The reference NewNetworkType rejects anything but TCP/UDP; Aeris
+    // surfaces the parse error (fail-closed at compile).
+    let err = RuleChain::compile(
+        &[provider("NETWORK,icmp,Proxy")],
+        &BTreeMap::new(),
+        &RuleProviderSet::new(),
+    )
+    .expect_err("must fail");
+    match err {
+        CompileError::Rule { reason, .. } => {
+            assert_eq!(reason, ParseError::BadNetwork);
+        }
+        other => panic!("{other:?}"),
+    }
+    // DST-PORT grammar rejection (u16 domain enforced).
+    let err = RuleChain::compile(
+        &[provider("DST-PORT,70000,Proxy")],
+        &BTreeMap::new(),
+        &RuleProviderSet::new(),
+    )
+    .expect_err("must fail");
+    match err {
+        CompileError::Rule { reason, .. } => {
+            assert_eq!(reason, ParseError::BadPort);
+        }
+        other => panic!("{other:?}"),
+    }
 }

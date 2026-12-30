@@ -10,12 +10,17 @@
 //!   match through the compiled [`crate::RuleProviderSet`] (slice A).
 //! - Reference-known but Aeris-unapproved types compile to `Unsupported`
 //!   (inert + warning). Types unknown to the reference fail parsing.
+//!   `NETWORK`/`DST-PORT` APPROVED (срез 12-25, паритет-фикс D2 30.12):
+//!   typed variants with the reference grammars (`NewNetworkType` /
+//!   `NewUnsignedRanges[uint16]` parity + defensive strictness).
 //! - Logic nesting is depth-capped ([`MAX_LOGIC_DEPTH`]); the reference has
 //!   no cap (defensive divergence).
 //! - Stricter-than-reference shape checks mirror `aeris-config` validation
 //!   so both layers agree on what a rule looks like.
 
 use std::net::IpAddr;
+
+use crate::metadata::Network;
 
 /// Logic-payload nesting cap (defensive divergence from the uncapped
 /// reference recursion; hostile profiles must not exhaust the stack).
@@ -33,6 +38,13 @@ pub enum ParseError {
     MissingTarget,
     /// `IP-CIDR`/`IP-CIDR6` payload is not a valid prefix.
     BadCidr,
+    /// `NETWORK` payload is not TCP/UDP (reference `NewNetworkType`
+    /// rejects anything else at rule construction).
+    BadNetwork,
+    /// `DST-PORT` payload is not a valid port-range grammar (reference
+    /// `NewUnsignedRanges[uint16]` parity + defensive strictness: the
+    /// u16 domain is enforced, the reference truncates through u64).
+    BadPort,
     /// Logic payload problem; the string is a fixed reference-style reason.
     Logic(String),
     /// Logic nesting exceeded [`MAX_LOGIC_DEPTH`].
@@ -181,6 +193,22 @@ pub enum Rule {
         no_resolve: bool,
         target: String,
     },
+    /// `NETWORK,tcp|udp,target` (срез 12-25, D2): the transport protocol
+    /// equality (reference `NetworkType` parity — the payload is
+    /// case-insensitive at parse time).
+    Network {
+        network: Network,
+        target: String,
+    },
+    /// `DST-PORT,<ranges>,target` (срез 12-25, D2): inclusive port-range
+    /// membership over the destination port. EMPTY `ranges` — the
+    /// wildcard ("*" payload): matches any PRESENT port (an absent port
+    /// never matches — defensive divergence from the reference
+    /// zero-value quirk).
+    DstPort {
+        ranges: Vec<(u16, u16)>,
+        target: String,
+    },
     ProcessName {
         payload: String,
         target: String,
@@ -238,6 +266,8 @@ impl Rule {
             | Self::GeoIp { target, .. }
             | Self::GeoSite { target, .. }
             | Self::IpAsn { target, .. }
+            | Self::Network { target, .. }
+            | Self::DstPort { target, .. }
             | Self::ProcessName { target, .. }
             | Self::ProcessPath { target, .. }
             | Self::RuleSet { target, .. }
@@ -261,6 +291,8 @@ impl Rule {
             Self::GeoIp { .. } => "GEOIP",
             Self::GeoSite { .. } => "GEOSITE",
             Self::IpAsn { .. } => "IP-ASN",
+            Self::Network { .. } => "NETWORK",
+            Self::DstPort { .. } => "DST-PORT",
             Self::ProcessName { .. } => "PROCESS-NAME",
             Self::ProcessPath { .. } => "PROCESS-PATH",
             Self::RuleSet { .. } => "RULE-SET",
@@ -317,14 +349,12 @@ const DEFERRED_REFERENCE_TYPES: &[&str] = &[
     "IP-SUFFIX",
     "SRC-IP-SUFFIX",
     "SRC-PORT",
-    "DST-PORT",
     "IN-PORT",
     "DSCP",
     "PROCESS-NAME-REGEX",
     "PROCESS-PATH-REGEX",
     "PROCESS-NAME-WILDCARD",
     "PROCESS-PATH-WILDCARD",
-    "NETWORK",
     "UID",
     "IN-TYPE",
     "IN-USER",
@@ -347,6 +377,71 @@ fn parse_params(params: &[&str]) -> (bool, bool) {
     } else {
         (false, params.contains(&"no-resolve"))
     }
+}
+
+/// The NETWORK payload grammar (reference `NewNetworkType` parity): the
+/// protocol is case-insensitive; anything other than TCP/UDP fails the
+/// rule construction (Aeris surfaces the parse error — the reference
+/// fails the activation).
+fn parse_network(payload: &str) -> Result<Network, ParseError> {
+    match payload.to_ascii_uppercase().as_str() {
+        "TCP" => Ok(Network::Tcp),
+        "UDP" => Ok(Network::Udp),
+        _ => Err(ParseError::BadNetwork),
+    }
+}
+
+/// The maximum range count (reference `newIntRanges` limit: 28).
+const MAX_PORT_RANGES: usize = 28;
+
+/// The DST-PORT payload grammar (reference `utils.NewUnsignedRanges[uint16]`
+/// parity + defensive strictness): `*` (and the all-empty-element forms)
+/// — the wildcard (empty range list); `,` and `/` are interchangeable
+/// separators; each element is `port` or `start-end` (ASCII-space
+/// trimming; `start > end` swaps — reference `NewRange` parity); empty
+/// elements skip. Defensive divergences: values beyond u16 REJECT (the
+/// reference truncates through a u64 parse — a reference quirk, never
+/// intentional); the reference's `"[ ]"` cut-set trimming reduces to
+/// ASCII spaces (bracket characters fail the port parse).
+fn parse_port_ranges(payload: &str) -> Result<Vec<(u16, u16)>, ParseError> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return Ok(Vec::new());
+    }
+    let normalized = trimmed.replace(',', "/");
+    let elements: Vec<&str> = normalized.split('/').collect();
+    if elements.len() > MAX_PORT_RANGES {
+        return Err(ParseError::BadPort);
+    }
+    let mut ranges = Vec::new();
+    for element in elements {
+        if element.is_empty() {
+            // The reference skips empty elements.
+            continue;
+        }
+        let bounds: Vec<&str> = element.split('-').collect();
+        if bounds.len() > 2 {
+            return Err(ParseError::BadPort);
+        }
+        let start = parse_port(bounds[0])?;
+        let end = match bounds.get(1) {
+            Some(end) => parse_port(end)?,
+            None => start,
+        };
+        ranges.push(if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        });
+    }
+    Ok(ranges)
+}
+
+/// One port term: ASCII spaces trimmed; the u16 domain enforced.
+fn parse_port(text: &str) -> Result<u16, ParseError> {
+    text.trim_matches(' ')
+        .parse::<u16>()
+        .map_err(|_| ParseError::BadPort)
 }
 
 /// Parses one rule line.
@@ -442,6 +537,14 @@ pub(crate) fn parse_line(raw: &str) -> Result<Rule, ParseError> {
             payload: payload.to_owned(),
             is_src,
             no_resolve,
+            target,
+        },
+        "NETWORK" => Rule::Network {
+            network: parse_network(payload)?,
+            target,
+        },
+        "DST-PORT" => Rule::DstPort {
+            ranges: parse_port_ranges(payload)?,
             target,
         },
         "PROCESS-NAME" => Rule::ProcessName {
@@ -647,6 +750,14 @@ fn inner_rule(sub_payload: &str, depth: usize) -> Result<Rule, ParseError> {
             no_resolve,
             target: String::new(),
         },
+        "NETWORK" => Rule::Network {
+            network: parse_network(payload)?,
+            target: String::new(),
+        },
+        "DST-PORT" => Rule::DstPort {
+            ranges: parse_port_ranges(payload)?,
+            target: String::new(),
+        },
         "PROCESS-NAME" => Rule::ProcessName {
             payload: payload.to_owned(),
             target: String::new(),
@@ -797,8 +908,6 @@ mod tests {
             }
         );
         assert!(!rule.requires_resource());
-        let rule = parse_line("DST-PORT,443,Proxy").unwrap();
-        assert_eq!(rule.type_name(), "DST-PORT");
     }
 
     #[test]
@@ -901,9 +1010,15 @@ mod tests {
             Rule::Or { rules, target } => {
                 assert_eq!(rules.len(), 2);
                 assert_eq!(target, "Proxy");
-                // NETWORK is unapproved in Aeris -> inert inside logic.
+                // NETWORK approved (срез 12-25, D2) -> typed inside logic.
                 assert!(matches!(rules[0], Rule::Domain { .. }));
-                assert!(matches!(rules[1], Rule::Unsupported { .. }));
+                assert!(matches!(
+                    rules[1],
+                    Rule::Network {
+                        network: Network::Tcp,
+                        ..
+                    }
+                ));
             }
             other => panic!("{other:?}"),
         }
@@ -919,7 +1034,14 @@ mod tests {
             Rule::And { rules, .. } => {
                 assert_eq!(rules.len(), 2);
                 assert!(matches!(rules[0], Rule::And { .. }));
-                assert!(matches!(rules[1], Rule::Unsupported { .. }));
+                // NETWORK approved (срез 12-25, D2) -> typed inside logic.
+                assert!(matches!(
+                    rules[1],
+                    Rule::Network {
+                        network: Network::Tcp,
+                        ..
+                    }
+                ));
             }
             other => panic!("{other:?}"),
         }
@@ -1019,5 +1141,144 @@ mod tests {
         assert!(!rule.requires_resource());
         let rule = parse_line("GEOSITE,category-canonical,Proxy").unwrap();
         assert!(rule.requires_resource());
+    }
+
+    // -- (срез 12-25, D2) NETWORK / DST-PORT: approved typed rules -------
+
+    #[test]
+    fn network_and_dst_port_parse_typed() {
+        // NETWORK: case-insensitive protocol (reference NewNetworkType).
+        assert_eq!(
+            parse_line("NETWORK,tcp,Proxy").unwrap(),
+            Rule::Network {
+                network: Network::Tcp,
+                target: "Proxy".into()
+            }
+        );
+        assert_eq!(
+            parse_line("NETWORK,UDP,Proxy").unwrap(),
+            Rule::Network {
+                network: Network::Udp,
+                target: "Proxy".into()
+            }
+        );
+        // Anything else fails the rule construction (reference parity).
+        assert_eq!(
+            parse_line("NETWORK,icmp,Proxy").unwrap_err(),
+            ParseError::BadNetwork
+        );
+        // DST-PORT: single port / range / swapped range / wildcard.
+        assert_eq!(
+            parse_line("DST-PORT,443,Proxy").unwrap(),
+            Rule::DstPort {
+                ranges: vec![(443, 443)],
+                target: "Proxy".into()
+            }
+        );
+        assert_eq!(
+            parse_line("DST-PORT,19200-19500,Proxy").unwrap(),
+            Rule::DstPort {
+                ranges: vec![(19200, 19500)],
+                target: "Proxy".into()
+            }
+        );
+        // start > end swaps (reference NewRange parity).
+        assert_eq!(
+            parse_line("DST-PORT,9000-8000,Proxy").unwrap(),
+            Rule::DstPort {
+                ranges: vec![(8000, 9000)],
+                target: "Proxy".into()
+            }
+        );
+        // Wildcard: "*" — matches any PRESENT port.
+        assert_eq!(
+            parse_line("DST-PORT,*,Proxy").unwrap(),
+            Rule::DstPort {
+                ranges: vec![],
+                target: "Proxy".into()
+            }
+        );
+        // Mixed list: interchangeable separators + ASCII-space trimming.
+        assert_eq!(
+            parse_line("DST-PORT,80/90 - 100,Proxy").unwrap(),
+            Rule::DstPort {
+                ranges: vec![(80, 80), (90, 100)],
+                target: "Proxy".into()
+            }
+        );
+        // type_name parity for diagnostics.
+        assert_eq!(
+            parse_line("NETWORK,tcp,Proxy").unwrap().type_name(),
+            "NETWORK"
+        );
+        assert_eq!(
+            parse_line("DST-PORT,443,Proxy").unwrap().type_name(),
+            "DST-PORT"
+        );
+    }
+
+    #[test]
+    fn dst_port_grammar_rejections() {
+        // Defensive strictness: values beyond u16 REJECT (the reference
+        // truncates through a u64 parse — a reference quirk).
+        assert_eq!(
+            parse_line("DST-PORT,70000,Proxy").unwrap_err(),
+            ParseError::BadPort
+        );
+        assert_eq!(
+            parse_line("DST-PORT,80-90-100,Proxy").unwrap_err(),
+            ParseError::BadPort
+        );
+        assert_eq!(
+            parse_line("DST-PORT,80-abc,Proxy").unwrap_err(),
+            ParseError::BadPort
+        );
+        // The reference 28-range limit (elements counted before the
+        // empty-element skip — parity).
+        let too_many = (1..=29)
+            .map(|port| port.to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        assert_eq!(
+            parse_line(&format!("DST-PORT,{too_many},Proxy")).unwrap_err(),
+            ParseError::BadPort
+        );
+        let limit = (1..=28)
+            .map(|port| port.to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(parse_line(&format!("DST-PORT,{limit},Proxy")).is_ok());
+    }
+
+    #[test]
+    fn network_and_dst_port_inside_logic() {
+        // The owner-profile shapes (срез 12-25, D2): AND((NETWORK,udp),
+        // (DST-PORT,19200-19500)) — typed members inside logic.
+        let rule = parse_line("AND,((NETWORK,udp),(DST-PORT,19200-19500)),Proxy").unwrap();
+        match rule {
+            Rule::And { rules, target } => {
+                assert_eq!(target, "Proxy");
+                assert_eq!(rules.len(), 2);
+                assert!(matches!(
+                    rules[0],
+                    Rule::Network {
+                        network: Network::Udp,
+                        ..
+                    }
+                ));
+                match &rules[1] {
+                    Rule::DstPort { ranges, .. } => {
+                        assert_eq!(ranges, &vec![(19200u16, 19500u16)]);
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        // A bad member fails the whole logic rule (reference parity).
+        assert_eq!(
+            parse_line("AND,((NETWORK,icmp)),Proxy").unwrap_err(),
+            ParseError::BadNetwork
+        );
     }
 }
