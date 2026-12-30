@@ -27,14 +27,14 @@ const BUILTINS: &[&str] = &[
     "ZAPRET",
     "DIRECT-NO-ZAPRET",
 ];
-const GROUP_TYPES: &[&str] = &[
-    "select",
-    "url-test",
-    "fallback",
-    "load-balance",
-    "smart",
-    "adaptive",
-];
+// 12-43 P14 (решение владельца 31.12 (a)): словарь ВЫРОВНЕН с гейтом
+// эталона — `smart`/`adaptive` УБРАНЫ (mihomo `adapter/parser.go:218-219`:
+// такой тип отвергается СРАЗУ на разборе — тайминг отказа как эталонный
+// errType). D-39 в силе: реализаций этих типов в программе НЕТ (удалять
+// нечего — только запись словаря); второй слой `GroupKind::parse`
+// (aeris-routing) сохраняет ответ `Unsupported` (D-39-прецедент
+// не изменился).
+const GROUP_TYPES: &[&str] = &["select", "url-test", "fallback", "load-balance"];
 // The reference protocol set (adapter/parser.go:226-228): `naive` is
 // NOT a mihomo type — 12-39 C2 (owner decision Q6 «Отклонить все три»):
 // `type: naive` fails the gate like any unknown type.

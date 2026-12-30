@@ -21,7 +21,8 @@
 //!   форма — прецедент [`crate::dns_config::DnsWarning::KeyDeferred`]).
 //! - [`report_inert_keys`] — чистый проход по документу: ключ
 //!   ПРИСУТСТВУЕТ и не-null → предупреждение. Порядок детерминирован:
-//!   фиксированный порядок словаря (НЕ порядок ключей документа).
+//!   фиксированный порядок словаря (верхний уровень → removed (N7) →
+//!   `profile` → `tun`; НЕ порядок ключей документа).
 //! - Рендер — eprintln-сервитут композиции (`tun_direction`).
 //!
 //! # Null-дисциплина
@@ -57,16 +58,40 @@ pub enum GeneralWarning {
         /// Путь YAML-ключа (статический словарь).
         key: &'static str,
     },
+    /// N7 (срез 12-43): ключ УДАЛЁН из эталона — mihomo
+    /// `config.go:764-766` при непустом значении логирует error
+    /// («configuration is removed, please set client-fingerprint
+    /// directly on the proxy») и ПРОДОЛЖАЕТ парсинг (NON-FATAL, ключ
+    /// мёртв). Aeris эхо-предупреждение (решение владельца 31.12 (a)):
+    /// видимость + указание поддерживаемого пути (нодовый
+    /// `client-fingerprint` — гейтнут и консумируется,
+    /// `protocol.rs`/`aeris-tls`). Подсказка — статический текст
+    /// (дисциплина DIAGNOSTICS: значение НИКОГДА не эхоится).
+    RemovedKey {
+        /// Путь YAML-ключа (статический словарь).
+        key: &'static str,
+        /// Указание поддерживаемого пути (статический текст).
+        hint: &'static str,
+    },
 }
 
 /// TUN-D2 словарь: верхнеуровневые ключи БЕЗ рантайм-консумпции
 /// (реестр 12-42 + ключи, гейтнутые B1/B3 в ЭТОМ ЖЕ срезе —
 /// `external-ui-name`/`external-ui-url` (B1) и `skip-auth-prefixes`
 /// (B3): Q14b «все инертные валидированные ключи → REPORTED»).
-/// `find-process-mode`/`ipv6`/`global-ua`/`geodata-mode`/
-/// `geo-auto-update`/`geox-url` — консумируются (aeris-core
-/// `process_lookup`, `tun_command::build_options`, aeris-reload
-/// geo/http) — В словарь НЕ входят. Фиксированный порядок —
+/// **Расширение 12-43 (решения владельца 30-31.12, матрица §2.5):**
+/// N5 — верхнеуровневый `routing-mark` (видимость как нодный уровень
+/// RoutingMarkUnsupported; fwmark — Linux-механизм, на Windows
+/// применять нечего); N6 группы B/C/E — `authentication`,
+/// `inbound-tfo`, `inbound-mptcp`, семейство контроллера
+/// (pipe/unix/tls/cors/routing-mark — «провод» под фичу контроллера;
+/// Linux-специфичные — «не применимо на Windows», зеркально N5) и
+/// `external-doh-server`. N7 (`global-client-fingerprint`) в этот
+/// словарь НЕ входит — у него собственный эхо-вариант с подсказкой
+/// ([`GeneralWarning::RemovedKey`]). `find-process-mode`/`ipv6`/
+/// `global-ua`/`geodata-mode`/`geo-auto-update`/`geox-url` —
+/// консумируются (aeris-core `process_lookup`, `tun_command::build_options`,
+/// aeris-reload geo/http) — В словарь НЕ входят. Фиксированный порядок —
 /// порядок эмиссии детерминирован.
 const INERT_TOP_LEVEL_KEYS: &[&str] = &[
     "mode",
@@ -78,15 +103,25 @@ const INERT_TOP_LEVEL_KEYS: &[&str] = &[
     "redir-port",
     "tproxy-port",
     "external-controller",
+    "external-controller-pipe",
+    "external-controller-unix",
+    "external-controller-tls",
+    "external-controller-cors",
+    "external-controller-routing-mark",
     "external-ui",
     "external-ui-name",
     "external-ui-url",
+    "external-doh-server",
     "secret",
+    "authentication",
     "bind-address",
     "interface-name",
     "lan-allowed-ips",
     "lan-disallowed-ips",
     "skip-auth-prefixes",
+    "inbound-tfo",
+    "inbound-mptcp",
+    "routing-mark",
 ];
 
 /// TUN-D2 словарь: под-ключи `profile` БЕЗ рантайм-консумпции
@@ -150,13 +185,14 @@ const UNMAPPED_TUN_KEYS: &[(&str, &str)] = &[
 ];
 
 /// Отчётный проход: сканирует документ на ключи, разобранные и
-/// гейтнутые, но без рантайм-консумпции (TUN-D2/TUN-D3, срез 12-42).
+/// гейтнутые, но без рантайм-консумпции (TUN-D2/TUN-D3, срез 12-42;
+/// расширение N5/N6 + эхо N7 — срез 12-43).
 ///
 /// PURE-функция, порядок детерминирован (фиксированный порядок
-/// словаря: верхний уровень → `profile` → `tun`). Присутствие +
-/// не-null даёт предупреждение (null — «не задано», D-66 п.1).
-/// Значение НИКОГДА не попадает в предупреждение — только
-/// идентичность ключа (дисциплина DIAGNOSTICS).
+/// словаря: верхний уровень → removed (N7) → `profile` → `tun`).
+/// Присутствие + не-null даёт предупреждение (null — «не задано»,
+/// D-66 п.1). Значение НИКОГДА не попадает в предупреждение —
+/// только идентичность ключа (дисциплина DIAGNOSTICS).
 #[must_use]
 pub fn report_inert_keys(document: &ConfigDocument) -> Vec<GeneralWarning> {
     let mut warnings = Vec::new();
@@ -165,6 +201,21 @@ pub fn report_inert_keys(document: &ConfigDocument) -> Vec<GeneralWarning> {
         if root.get(*key).is_some_and(|value| !value.is_null()) {
             warnings.push(GeneralWarning::InertKey { key });
         }
+    }
+    // N7 (срез 12-43, решение владельца 31.12 (a)): `global-client-
+    // fingerprint` — ключ УДАЛЁН из эталона (config.go:764-766 —
+    // error-лог, парсинг продолжается); эхо-предупреждение с
+    // указателем поддерживаемого пути (нодовый `client-fingerprint`).
+    // В INERT_TOP_LEVEL_KEYS НЕ входит — отдельный вариант, эмиссия
+    // после верхнеуровневых InertKey (порядок детерминирован).
+    if root
+        .get("global-client-fingerprint")
+        .is_some_and(|value| !value.is_null())
+    {
+        warnings.push(GeneralWarning::RemovedKey {
+            key: "global-client-fingerprint",
+            hint: "set client-fingerprint directly on the proxy node",
+        });
     }
     if let Some(profile) = root.get("profile").and_then(Value::as_object) {
         for (key, path) in INERT_PROFILE_KEYS {
@@ -317,6 +368,16 @@ mod tests {
              lan-allowed-ips: [0.0.0.0/0]\n\
              lan-disallowed-ips: []\n\
              skip-auth-prefixes: [127.0.0.1/32]\n\
+             authentication: ['user']\n\
+             inbound-tfo: true\n\
+             inbound-mptcp: true\n\
+             external-controller-pipe: aeris-pipe\n\
+             external-controller-unix: /run/aeris.sock\n\
+             external-controller-tls: true\n\
+             external-controller-cors: true\n\
+             external-controller-routing-mark: 1\n\
+             external-doh-server: https://example.invalid/doh\n\
+             routing-mark: 1\n\
              profile:\n\
              \x20 store-selected: true\n\
              \x20 store-fake-ip: false\n\
@@ -359,8 +420,8 @@ mod tests {
              \x20 processors-per-channel: 2\n";
         let document = document_of(source);
         let warnings = report_inert_keys(&document);
-        // 18 верхних + 2 profile + 35 tun = 55.
-        assert_eq!(warnings.len(), 55);
+        // 28 верхних + 2 profile + 35 tun = 65.
+        assert_eq!(warnings.len(), 65);
         // Точный порядок — словарь.
         let expected_keys: Vec<&str> = INERT_TOP_LEVEL_KEYS
             .iter()
@@ -371,15 +432,41 @@ mod tests {
         assert_eq!(warnings.len(), expected_keys.len());
         for (warning, expected) in warnings.iter().zip(expected_keys.iter()) {
             let key = match warning {
-                GeneralWarning::InertKey { key } | GeneralWarning::UnmappedTunKey { key } => key,
+                GeneralWarning::InertKey { key }
+                | GeneralWarning::UnmappedTunKey { key }
+                | GeneralWarning::RemovedKey { key, .. } => key,
             };
             assert_eq!(key, expected);
         }
-        // Null-значение ключа словаря — БЕЗ предупреждения (55 - 1).
+        // Null-значение ключа словаря — БЕЗ предупреждения (65 - 1).
         let source = source.replace("gso: true", "gso: null");
         let document = document_of(&source);
         let warnings = report_inert_keys(&document);
         assert!(!warnings.contains(&GeneralWarning::UnmappedTunKey { key: "tun.gso" }));
-        assert_eq!(warnings.len(), 54);
+        assert_eq!(warnings.len(), 64);
+    }
+
+    #[test]
+    fn removed_global_client_fingerprint_reports_with_hint() {
+        // N7 (срез 12-43): ключ УДАЛЁН из эталона (config.go:764-766 —
+        // error-лог, парсинг продолжается); Aeris эхо-предупреждение
+        // с указателем поддерживаемого пути (нодовый
+        // `client-fingerprint`). Порядок эмиссии: верхнеуровневые
+        // InertKey СНАЧАЛА (словарь), затем RemovedKey.
+        let document = document_of("global-client-fingerprint: chrome\nmode: rule\n");
+        let warnings = report_inert_keys(&document);
+        assert_eq!(
+            warnings,
+            vec![
+                GeneralWarning::InertKey { key: "mode" },
+                GeneralWarning::RemovedKey {
+                    key: "global-client-fingerprint",
+                    hint: "set client-fingerprint directly on the proxy node",
+                },
+            ]
+        );
+        // Null — «не задано» (D-66 п.1): предупреждения нет.
+        let document = document_of("global-client-fingerprint: null\n");
+        assert!(report_inert_keys(&document).is_empty());
     }
 }

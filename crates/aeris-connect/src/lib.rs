@@ -711,6 +711,12 @@ pub struct NodeSpec {
     /// Vision flow (`xtls-rprx-vision`, PROTO-01 stage 5). Requires outer
     /// TLS 1.3; the framing is applied by the VLESS client layer.
     pub vision: bool,
+    /// Нодный `udp` (12-43 P1 — двухчастный паттерн ss/vmess/trojan):
+    /// UDP-способность ноды. Эталон: `vless.go:67` парсит `UDP bool` →
+    /// `:500` `UDP: option.UDP` в Base → гейт. Парсинг — строгий bool
+    /// (absent/null → false, иное — [`ConnectError::InvalidField`]);
+    /// гейт — в UDP-путях ([`connect_node_udp`] / [`connect_node_udp_carried`]).
+    pub udp: bool,
     /// `client-fingerprint` (reference name, case-sensitive; validated
     /// against [`aeris_tls::profile_for_fingerprint`] at parse time). `None`
     /// means the field was absent. The connect layer maps it to a profile
@@ -936,6 +942,15 @@ impl NodeSpec {
             }
             vision = true;
         }
+        // 12-43 P1: `udp` — строгий bool, двухчастный паттерн
+        // (прецедент парсинга trojan.rs/shadowsocks2022.rs; эталон
+        // `vless.go:67` → `:500`). Absent/null → false (UDP-
+        // способность ноды не заявлена); гейт — в UDP-путях.
+        let udp = match obj.get("udp") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => return Err(ConnectError::InvalidField("proxies[].udp")),
+        };
         // A1: единый парсер `reality-opts` (VLESS-прецедент извлечён в
         // [`parse_reality_opts`] — поведение идентично: присутствие
         // блока (включая явный null) — запрос фичи, шейп
@@ -999,6 +1014,7 @@ impl NodeSpec {
             reality,
             network,
             vision,
+            udp,
             fingerprint,
             ws_opts,
             http_opts,
@@ -2255,11 +2271,23 @@ pub async fn connect_node(
 /// response header is consumed lazily by the first
 /// [`aeris_vless::client::VlessUdpSession::recv_datagram`], so this function
 /// returns as soon as the request header is sent.
+///
+/// 12-43 P1: нодный флаг `udp` гейтит путь (эталон `vless.go:500` →
+/// `Base.UDP`; прецедент [`crate::connect_trojan_udp`] /
+/// [`crate::connect_shadowsocks2022_udp`]) — нода без заявленной UDP-
+/// способности отклоняется [`ConnectError::Unsupported`] ДО диала.
 pub async fn connect_node_udp(
     spec: &NodeSpec,
     transport: &Transport,
     tls: Arc<ClientConfig>,
 ) -> Result<aeris_vless::client::VlessUdpSession<TransportStream>, ConnectError> {
+    // 12-43 P1: !udp → отказ ДО любого диала (прецедент trojan.rs:969-973 /
+    // shadowsocks2022.rs:594-598 — гейт первое утверждение UDP-пути).
+    if !spec.udp {
+        return Err(ConnectError::Unsupported(
+            "UDP connection requires udp: true",
+        ));
+    }
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
     let stream = dial_node_stream(spec, transport, &tls).await?;
@@ -2523,6 +2551,9 @@ where
 /// [`connect_node_carried`]; каскад `dialer-proxy` — срез 12-40 C23c):
 /// UDP-ассоциация несётся поверх стрима несущего прокси (паритет:
 /// нижний `net.Conn` — из `proxydialer`, сессия — поверх).
+///
+/// 12-43 P1: нодный флаг `udp` гейтит путь (зеркало [`connect_node_udp`])
+/// — отказ [`ConnectError::Unsupported`] ДО диала несущего стрима.
 pub async fn connect_node_udp_carried<S>(
     spec: &NodeSpec,
     carrier: S,
@@ -2531,6 +2562,13 @@ pub async fn connect_node_udp_carried<S>(
 where
     S: CarriedStream,
 {
+    // 12-43 P1: !udp → отказ ДО диала несущего стрима (зеркало
+    // `connect_node_udp`).
+    if !spec.udp {
+        return Err(ConnectError::Unsupported(
+            "UDP connection requires udp: true",
+        ));
+    }
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
     let stream = dial_node_stream_carried(spec, carrier, &tls).await?;
@@ -3318,6 +3356,9 @@ mod tests {
         let mut spec = NodeSpec::from_proxy_json(&proxy_json(minimal_vless()), target())
             .expect("minimal vless spec");
         spec.uuid = "not-a-uuid".to_owned();
+        // 12-43 P1: гейт `!udp` — первое утверждение UDP-пути; фикстура
+        // заявляет UDP, тест продолжает проверять порядок uuid-парсинга.
+        spec.udp = true;
         let (transport, tls) = inert_transport_and_tls();
         // Fail-closed: the uuid parse precedes any dial — the inert
         // transport/TLS above can never be touched.
@@ -3334,7 +3375,7 @@ mod tests {
     async fn connect_node_udp_rejects_invalid_target_before_dialing() {
         // Empty target host: the uuid is canonical, so the failure must come
         // from the target parse — again before any dial.
-        let spec = NodeSpec::from_proxy_json(
+        let mut spec = NodeSpec::from_proxy_json(
             &proxy_json(minimal_vless()),
             TargetSpec {
                 host: String::new(),
@@ -3342,12 +3383,73 @@ mod tests {
             },
         )
         .expect("minimal vless spec");
+        // 12-43 P1: гейт `!udp` — первое утверждение; фикстура заявляет
+        // UDP, тест продолжает проверять порядок target-парсинга.
+        spec.udp = true;
         let (transport, tls) = inert_transport_and_tls();
         let err = match connect_node_udp(&spec, &transport, tls).await {
             Err(err) => err,
             Ok(_) => panic!("empty target host must fail closed"),
         };
         assert!(matches!(err, ConnectError::InvalidTarget));
+    }
+
+    /// Карточка ноды с явно заданным `udp` (12-43 P1 — фикстуры гейта
+    /// и строгого парсинга).
+    fn card_with_udp(card: serde_json::Value, udp: serde_json::Value) -> serde_json::Value {
+        let mut card = card;
+        card.as_object_mut()
+            .expect("object")
+            .insert("udp".to_owned(), udp);
+        card
+    }
+
+    #[tokio::test]
+    async fn connect_node_udp_requires_node_udp_flag() {
+        // 12-43 P1: гейт `!udp` — отказ ДО любого диала (прецедент
+        // trojan.rs:969-973 / shadowsocks2022.rs:594-598). Кейс 1:
+        // ключ ОТСУТСТВУЕТ (дефолт false); кейс 2: явный `udp: false`.
+        // Инертный транспорт/TLS не трогается: гейт — первое
+        // утверждение пути.
+        for card in [
+            minimal_vless(),
+            card_with_udp(minimal_vless(), serde_json::Value::Bool(false)),
+        ] {
+            let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("vless spec");
+            let (transport, tls) = inert_transport_and_tls();
+            let err = match connect_node_udp(&spec, &transport, tls).await {
+                Err(err) => err,
+                Ok(_) => panic!("нода без udp:true должна отклоняться"),
+            };
+            assert!(matches!(err, ConnectError::Unsupported(_)));
+        }
+    }
+
+    #[test]
+    fn udp_flag_parses_strict_bool() {
+        // 12-43 P1: строгий bool — двухчастный паттерн (прецедент
+        // trojan.rs:472-477): absent/null → false; bool → значение;
+        // иное → InvalidField.
+        let spec = NodeSpec::from_proxy_json(&proxy_json(minimal_vless()), target()).expect("ok");
+        assert!(!spec.udp);
+        let spec = NodeSpec::from_proxy_json(
+            &proxy_json(card_with_udp(
+                minimal_vless(),
+                serde_json::Value::Bool(true),
+            )),
+            target(),
+        )
+        .expect("udp:true");
+        assert!(spec.udp);
+        let err = NodeSpec::from_proxy_json(
+            &proxy_json(card_with_udp(
+                minimal_vless(),
+                serde_json::Value::String("yes".to_owned()),
+            )),
+            target(),
+        )
+        .expect_err("не-bool udp — отказ");
+        assert!(matches!(err, ConnectError::InvalidField("proxies[].udp")));
     }
 
     #[test]
@@ -3360,6 +3462,7 @@ mod tests {
             reality: None,
             network: NodeNetwork::Tcp,
             vision: false,
+            udp: false,
             fingerprint: None,
             ws_opts: None,
             http_opts: None,

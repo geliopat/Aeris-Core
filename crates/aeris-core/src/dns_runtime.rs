@@ -321,9 +321,13 @@ impl PolicyRelayResolver {
 const MAX_HOSTS_DOMAIN_DEPTH: usize = 16;
 
 /// CNAME TTL на швах domain→domain (паритет `handleCName`
-/// `dns/middleware.go:35` — Ttl: 10; A/AAAA-синтетика hosts-слоя
-/// оставляет свой ttl=0 — отдельная задокументированная
-/// дивергенция, PARITY §4).
+/// `dns/middleware.go:35` — Ttl: 10). DNS-3 (срез 12-43 — исправление
+/// устаревшего комментария): прежняя пометка «A/AAAA-синтетика
+/// hosts-слоя оставляет свой ttl=0 — задокументированная
+/// дивергенция» УСТАРЕЛА — конвенция ttl=0 ОТМЕНЕНА D-64 п.5
+/// (DECISIONS.md), TTL hosts-ответов = 10 (PARITY §4;
+/// `synthetic_hosts` цитирует то же решение); `ttl: 0` в крейтах
+/// остался только в тест-фикстурах.
 const HOSTS_DOMAIN_CNAME_TTL: u32 = 10;
 
 impl RelayResolver for PolicyRelayResolver {
