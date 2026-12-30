@@ -41,8 +41,11 @@
 //! - **`check()` НЕ предполагается** (дисциплина билдеров —
 //!   `vpn_session_builder` :60-63: «never assumes the gate ran»):
 //!   отсутствующие поля — отложенная запись, не паника;
-//! - **подписки/фильтры/`dialer-proxy`** — территория провайдер-
-//!   цикла/маршрутов (12-9b/паритет subscription) — НЕ здесь.
+//! - **подписки/фильтры** — территория провайдер-цикла
+//!   (12-9b/паритет subscription) — НЕ здесь; `dialer-proxy`
+//!   vless-записей — ХВАТАЕТСЯ здесь (срез 12-40 C23c — каскад по
+//!   образцу WG 12-17-ii-b) и потребляется [`CarrierDialer`] при
+//!   диале (исполнение каскада — не здесь).
 //!
 //! No new external dependencies; no new graph edges (aeris-connect
 //! предшествовал).
@@ -91,6 +94,11 @@ pub struct NodeComposition {
     /// WG-ноды (срез 12-17-iv): шаблон ноги — спецификация сессии +
     /// продуктовые поля документа (`ip`/`mtu`/`allowed-ips`).
     wg_nodes: HashMap<String, WgNodeTemplate>,
+    /// vless-ноды с несущим `dialer-proxy` (срез 12-40 C23c —
+    /// каскад по образцу WG 12-17-ii-b): имя ноды → имя несущего.
+    /// Потребляется [`CarrierDialer`](crate::carrier_dialer) при
+    /// диале; у WG-нод несущее живёт в [`WgNodeTemplate`].
+    vless_carriers: HashMap<String, String>,
     deferred: Vec<DeferredNode>,
 }
 
@@ -199,6 +207,14 @@ impl NodeComposition {
         &self.wg_nodes
     }
 
+    /// vless-ноды с несущим `dialer-proxy` (срез 12-40 C23c —
+    /// каскад `dialer-proxy` для vless-носителя): имя ноды → имя
+    /// несущего прокси.
+    #[must_use]
+    pub fn vless_carriers(&self) -> &HashMap<String, String> {
+        &self.vless_carriers
+    }
+
     /// The deferred entries (документный порядок — детерминизм).
     #[must_use]
     pub fn deferred(&self) -> &[DeferredNode] {
@@ -242,11 +258,13 @@ fn builtin_target(type_name: &str) -> bool {
 pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompositionError> {
     let mut nodes: HashMap<String, NodeSpec> = HashMap::new();
     let mut wg_nodes: HashMap<String, WgNodeTemplate> = HashMap::new();
+    let mut vless_carriers: HashMap<String, String> = HashMap::new();
     let mut deferred = Vec::new();
     let Some(entries) = doc.proxies() else {
         return Ok(NodeComposition {
             nodes,
             wg_nodes,
+            vless_carriers,
             deferred,
         });
     };
@@ -326,6 +344,19 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
         };
         match NodeSpec::from_proxy_json(entry, target) {
             Ok(spec) => {
+                // `dialer-proxy` (срез 12-40 C23c — каскад по образцу
+                // WG 12-17-ii-b): имя несущего — TERRITORY несущего
+                // диалера (паритет mihomo base.go:212-215); пустая
+                // строка = отсутствие (гейт непустоты — aeris-config;
+                // билдер НЕ предполагает гейт — дисциплина отложения).
+                let carrier = entry
+                    .get("dialer-proxy")
+                    .and_then(|v| v.as_str())
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned);
+                if let Some(carrier) = carrier {
+                    vless_carriers.insert(name.to_owned(), carrier);
+                }
                 nodes.insert(name.to_owned(), spec);
             }
             Err(_) => {
@@ -341,6 +372,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
     Ok(NodeComposition {
         nodes,
         wg_nodes,
+        vless_carriers,
         deferred,
     })
 }
@@ -666,6 +698,27 @@ mod tests {
         assert_eq!(
             comp.wg_nodes().get("wg-d").expect("wg-d").dialer_proxy,
             None
+        );
+    }
+
+    #[test]
+    fn vless_dialer_proxy_maps_to_carrier_map() {
+        // `dialer-proxy` (срез 12-40 C23c — каскад по образцу
+        // WG 12-17-ii-b): имя несущего — в карте vless_carriers;
+        // пустая строка = отсутствие (гейт непустоты — aeris-config).
+        let mut entry = vless("vx", "x.example");
+        entry["dialer-proxy"] = serde_json::json!("carrier-a");
+        let mut empty = vless("vy", "y.example");
+        empty["dialer-proxy"] = serde_json::json!("");
+        let doc = document(serde_json::json!([entry, empty]));
+        let comp = compose_nodes(&doc).expect("композиция");
+        assert_eq!(
+            comp.vless_carriers().get("vx").map(String::as_str),
+            Some("carrier-a")
+        );
+        assert!(
+            comp.vless_carriers().get("vy").is_none(),
+            "пустая строка = отсутствие несущего"
         );
     }
 

@@ -28,8 +28,12 @@
 //!   fail-closed отказ («unknown proxy»).
 //!
 //! Композиция несущих `dialer-proxy` — подрез 12-17-ii-b (решение
-//! владельца 30.12).
+//! владельца 30.12) + срез 12-40 C23c (каскад для vless-носителя:
+//! внешняя нода диалится поверх сессии несущего — паритет mihomo
+//! `base.go:212-215`; носители каскада — WG-нога / vless-нода, имя
+//! вне носителей — честный отказ).
 
+use crate::carrier_stream::CarrierStreamKind;
 use crate::node_composition::WgNodeTemplate;
 use crate::tun_bridge::{BridgeTcpSession, BridgeUdpSession, VlessTunDialer};
 use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
@@ -126,22 +130,28 @@ pub struct CarrierDialer {
     pending: HashMap<String, WgNodeTemplate>,
     /// Подключённые ноги (имя → нога; мультипуть — 12-17-ii).
     legs: HashMap<String, WgLeg>,
+    /// vless-нода → имя несущего `dialer-proxy` (срез 12-40 C23c —
+    /// каскад по образцу WG 12-17-ii-b; композиция
+    /// `node_composition::vless_carriers`).
+    vless_carriers: HashMap<String, String>,
 }
 
 impl CarrierDialer {
-    /// Диалер над рантайм-хендлом, vless-носителем и WG-шаблонами
-    /// ног из композиции.
+    /// Диалер над рантайм-хендлом, vless-носителем, WG-шаблонами
+    /// ног из композиции и картой несущих vless-нод (12-40 C23c).
     #[must_use]
     pub fn new(
         handle: Handle,
         vless: VlessTunDialer,
         wg_templates: HashMap<String, WgNodeTemplate>,
+        vless_carriers: HashMap<String, String>,
     ) -> Self {
         Self {
             handle,
             vless,
             pending: wg_templates,
             legs: HashMap::new(),
+            vless_carriers,
         }
     }
 
@@ -198,6 +208,43 @@ impl CarrierDialer {
         WireGuardSession::with_transport(&template.spec, Box::new(bridge))
             .map_err(|err| io::Error::other(err.to_string()))
     }
+
+    /// Каскадный стрим несущего для vless-ноды (срез 12-40 C23c —
+    /// паритет mihomo `base.go:212-215`: `DialerProxy != ""` ⇒ нижний
+    /// `net.Conn` из `proxydialer.NewByName`). Таргет несущего —
+    /// ЭНДПОИНТ ВНЕШНЕЙ ноды (сервер/порт шаблона). Носители:
+    ///
+    /// - **WG-нога** — TCP-поток ноги внутри туннеля
+    ///   ([`WgLeg::dial_tcp_carrier`]; WG — IPv4 only, 12-17-i:
+    ///   эндпоинт внешней ноды должен резолвиться в IPv4 — честный
+    ///   отказ, не тихий даунгрейд);
+    /// - **vless-нода** — мостовые очереди сессии несущего
+    ///   ([`VlessTunDialer::dial_tcp_to_carrier`]);
+    /// - имя вне обоих носителей — честный отказ по имени (прецедент
+    ///   WG-каскада 12-17-ii-b: скрытых ветвей нет).
+    fn resolve_carrier_stream(
+        &mut self,
+        proxy: &str,
+        carrier: &str,
+    ) -> io::Result<CarrierStreamKind> {
+        let (host, port) = self.vless.node_endpoint(proxy)?;
+        if self.is_wg_name(carrier) {
+            let ip = resolve_peer_ip(&host, port)?;
+            let IpAddr::V4(v4) = ip else {
+                return Err(WgLegError::UnsupportedFamily.into_io());
+            };
+            let leg = self.ensure_leg(carrier)?;
+            let session = leg.dial_tcp_carrier(v4, port)?;
+            return Ok(CarrierStreamKind::Wg(session));
+        }
+        if self.vless.has_node(carrier) {
+            let session = self.vless.dial_tcp_to_carrier(carrier, &host, port)?;
+            return Ok(CarrierStreamKind::Bridge(session));
+        }
+        Err(io::Error::other(format!(
+            "vless node '{proxy}': unknown dialer-proxy carrier '{carrier}'"
+        )))
+    }
 }
 
 impl ProxyDialer for CarrierDialer {
@@ -219,6 +266,16 @@ impl ProxyDialer for CarrierDialer {
             let leg = self.ensure_leg(proxy)?;
             return Ok(CarrierTcpSession::Wg(leg.dial_tcp(v4, dst_port)?));
         }
+        // Каскад `dialer-proxy` (срез 12-40 C23c — паритет mihomo
+        // base.go:212-215): внешняя нода диалится поверх сессии
+        // несущего (протокольный стек — ПОВЕРХ нет-сокета несущего).
+        if let Some(carrier) = self.vless_carriers.get(proxy).cloned() {
+            let stream = self.resolve_carrier_stream(proxy, &carrier)?;
+            return Ok(CarrierTcpSession::Vless(
+                self.vless
+                    .dial_tcp_carried(proxy, dst_ip, dst_port, stream)?,
+            ));
+        }
         Ok(CarrierTcpSession::Vless(
             self.vless.dial_tcp(proxy, dst_ip, dst_port)?,
         ))
@@ -236,6 +293,16 @@ impl ProxyDialer for CarrierDialer {
             };
             let leg = self.ensure_leg(proxy)?;
             return Ok(CarrierUdpSession::Wg(leg.dial_udp(v4, dst_port)?));
+        }
+        // Каскад `dialer-proxy` (срез 12-40 C23c): UDP-ассоциация
+        // внешней ноды — поверх стрима несущего (нижний `net.Conn` —
+        // из `proxydialer`, сессия — поверх; паритет mihomo).
+        if let Some(carrier) = self.vless_carriers.get(proxy).cloned() {
+            let stream = self.resolve_carrier_stream(proxy, &carrier)?;
+            return Ok(CarrierUdpSession::Vless(
+                self.vless
+                    .dial_udp_carried(proxy, dst_ip, dst_port, stream)?,
+            ));
         }
         Ok(CarrierUdpSession::Vless(
             self.vless.dial_udp(proxy, dst_ip, dst_port)?,
@@ -340,7 +407,7 @@ mod tests {
             aeris_connect::default_transport().expect("транспорт"),
             tls,
         );
-        let dialer = CarrierDialer::new(rt.handle().clone(), vless, wg_templates);
+        let dialer = CarrierDialer::new(rt.handle().clone(), vless, wg_templates, HashMap::new());
         (dialer, rt)
     }
 
@@ -454,6 +521,121 @@ mod tests {
             error.to_string().contains("ghost"),
             "отказ атрибутирует несущее: {error}"
         );
+    }
+
+    /// vless-запись-фикстура (форма тестов `node_composition` —
+    /// минимальная валидная: uuid/server/port/tls).
+    fn vless_entry(name: &str, server: &str, port: u16) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "vless",
+            "server": server,
+            "port": port,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "tls": true,
+        })
+    }
+
+    /// Тестовый диалер с vless-нодами и картой несущих (срез
+    /// 12-40 C23c): шаблоны + несущие из композиции.
+    fn test_dialer_vless(
+        vless_nodes: HashMap<String, aeris_connect::NodeSpec>,
+        vless_carriers: HashMap<String, String>,
+        wg_templates: HashMap<String, WgNodeTemplate>,
+    ) -> (CarrierDialer, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Runtime::new().expect("тестовый рантайм");
+        let tls = std::sync::Arc::new(aeris_tls::system_client_config().expect("системный траст"));
+        let vless = VlessTunDialer::new(
+            rt.handle().clone(),
+            vless_nodes,
+            aeris_connect::default_transport().expect("транспорт"),
+            tls,
+        );
+        let dialer = CarrierDialer::new(rt.handle().clone(), vless, wg_templates, vless_carriers);
+        (dialer, rt)
+    }
+
+    /// vless-нода с несущим-призраком: честный отказ по имени —
+    /// TCP И UDP (скрытых ветвей нет; прецедент WG-каскада
+    /// `unknown_carrier_refuses_honestly`).
+    #[test]
+    fn vless_cascade_unknown_carrier_refuses_tcp_and_udp() {
+        let mut entry = vless_entry("vx", "127.0.0.1", 443);
+        entry["dialer-proxy"] = serde_json::json!("ghost");
+        let doc = document(serde_json::json!([entry]));
+        let comp = compose_nodes(&doc).expect("композиция");
+        let (mut dialer, _rt) = test_dialer_vless(
+            comp.nodes().clone(),
+            comp.vless_carriers().clone(),
+            HashMap::new(),
+        );
+        // TCP: отказ атрибутирует несущее.
+        let error = match dialer.dial_tcp("vx", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53)
+        {
+            Ok(_) => panic!("несущее-призрак должно быть отклонено (TCP)"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("ghost"),
+            "отказ атрибутирует несущее: {error}"
+        );
+        // UDP: то же (паритет: нижний net.Conn — из proxydialer).
+        let error = match dialer.dial_udp("vx", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53)
+        {
+            Ok(_) => panic!("несущее-призрак должно быть отклонено (UDP)"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("ghost"),
+            "отказ атрибутирует несущее: {error}"
+        );
+    }
+
+    /// vless-несущее офлайн: каскад диалит сессию несущего —
+    /// эндпоинт несущего — закрытый лупбэк-порт, отказ мгновенный
+    /// (детерминизм без сети; путь каскада ПРОЙДЕН: отказ НЕ
+    /// «unknown carrier»).
+    #[test]
+    fn vless_cascade_vless_carrier_offline_refuses() {
+        let mut vx = vless_entry("vx", "127.0.0.1", 9);
+        vx["dialer-proxy"] = serde_json::json!("vy");
+        let vy = vless_entry("vy", "127.0.0.1", 10);
+        let doc = document(serde_json::json!([vx, vy]));
+        let comp = compose_nodes(&doc).expect("композиция");
+        let (mut dialer, _rt) = test_dialer_vless(
+            comp.nodes().clone(),
+            comp.vless_carriers().clone(),
+            HashMap::new(),
+        );
+        let error = match dialer.dial_tcp("vx", IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53)
+        {
+            Ok(_) => panic!("офлайн-несущее должно быть отклонено"),
+            Err(error) => error,
+        };
+        assert!(
+            !error.to_string().contains("unknown dialer-proxy"),
+            "путь каскада пройден (несущее найдено): {error}"
+        );
+    }
+
+    /// WG-несущее каскада: TCP-поток ноги — команда в очередь
+    /// драйвера (офлайн-детерминизм: эндпоинты — лупбэк-литералы;
+    /// прецедент `wg_name_routes_to_the_leg_carrier_offline`).
+    #[test]
+    fn vless_cascade_wg_carrier_queues_leg_command() {
+        let mut vx = vless_entry("vx", "127.0.0.1", 443);
+        vx["dialer-proxy"] = serde_json::json!("wg-a");
+        let doc = document(serde_json::json!([wg_entry("wg-a", "127.0.0.1"), vx]));
+        let comp = compose_nodes(&doc).expect("композиция");
+        let (mut dialer, _rt) = test_dialer_vless(
+            comp.nodes().clone(),
+            comp.vless_carriers().clone(),
+            comp.wg_nodes().clone(),
+        );
+        let stream = dialer
+            .resolve_carrier_stream("vx", "wg-a")
+            .expect("каскадный стрим WG-ноги");
+        assert!(matches!(stream, CarrierStreamKind::Wg(_)));
     }
 
     /// Резолв IP эндпоинта: литерал — как есть (детерминизм).

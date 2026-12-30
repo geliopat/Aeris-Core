@@ -509,7 +509,23 @@ pub enum TransportStream {
     /// **сверх** KCP-соединения (семантика оркл `vmess.go dialContext`:
     /// UDP-dial → `mkcp.Dial` → default-ветка `streamTLSConn`).
     Mkcp(MkcpTlsStream),
+    /// Несущий транспорт (срез 12-40 C23c — каскад `dialer-proxy`):
+    /// протокольный стек (TLS + апгрейд по `network`) ложится на
+    /// стрим, ПРЕДОСТАВЛЕННЫЙ вызывающей стороной (сессия несущего
+    /// прокси). Box: стек-машина конкретна для каждого типа стрима
+    /// несущего — динамизация здесь единственная точка, где продукт
+    /// [`TransportStream`] остаётся единообразным.
+    Carried(Box<dyn CarriedStream>),
 }
+
+/// Поверхность стрима несущего транспорта (срез 12-40 C23c): дуплекс
+/// над предоставленным вызывающей стороной стримом (`'static + Send` —
+/// границы блока `box`-динамизации [`TransportStream::Carried`]).
+/// Blanket-импл: любой дуплекс-стрим, годный для хендшейка
+/// [`tokio_rustls::TlsConnector`], годится и как несущий.
+pub trait CarriedStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> CarriedStream for T {}
 
 /// mKCP-стрим с TLS-хендшейком (P2 срез K). UDP-гард
 /// ([`aeris_transport::UdpStreamHandle`]) удерживает capacity-permit
@@ -587,6 +603,8 @@ impl AsyncRead for TransportStream {
             Self::ShadowTlsV2(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            // `dyn CarriedStream: Unpin` — супертрейт (`CarriedStream`).
+            Self::Carried(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
         }
     }
 }
@@ -607,6 +625,7 @@ impl AsyncWrite for TransportStream {
             Self::ShadowTlsV2(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Carried(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
         }
     }
 
@@ -624,6 +643,7 @@ impl AsyncWrite for TransportStream {
             Self::ShadowTlsV2(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Carried(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
         }
     }
 
@@ -641,6 +661,7 @@ impl AsyncWrite for TransportStream {
             Self::ShadowTlsV2(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Carried(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
         }
     }
 }
@@ -2183,13 +2204,24 @@ pub async fn connect_node_udp(
     .map_err(ConnectError::Protocol)
 }
 
-/// Dial + transport upgrade для VLESS-узла (SNI/ALPN/WS/HTTP-семантика по
-/// сети — mihomo vless.go @ `af0c8cd6`).
-async fn dial_node_stream(
+/// План диала VLESS-узла (срез 12-40 C23c): TLS SNI/конфиг + параметры
+/// транспортного апгрейда по сети узла (SNI/ALPN/WS/HTTP-семантика —
+/// mihomo vless.go @ `af0c8cd6`). Фаза общая для обоих диал-путей:
+/// через транспорт ([`dial_node_stream`]) и над стримом несущего
+/// ([`dial_node_stream_carried`], каскад `dialer-proxy`).
+struct VlessDialPlan {
+    tls_sni: ServerName<'static>,
+    tls_cfg: Arc<ClientConfig>,
+    ws_options: Option<aeris_websocket::UpgradeOptions>,
+    http: Option<ResolvedHttpParams>,
+    gun: Option<aeris_gun::GunConfig>,
+    h2: Option<aeris_h2::H2Config>,
+}
+
+fn vless_dial_plan(
     spec: &NodeSpec,
-    transport: &Transport,
     tls: &Arc<ClientConfig>,
-) -> Result<TransportStream, ConnectError> {
+) -> Result<VlessDialPlan, ConnectError> {
     // TLS SNI по сети: ws → servername → кастомный Host → хост узла
     // (`ws_tls_sni`); tcp/http → существующая семантика `server_name`
     // (servername → хост узла; пустой servername → InvalidTarget).
@@ -2240,6 +2272,34 @@ async fn dial_node_stream(
         NodeNetwork::H2 => Some(h2_config_vless_vmess(spec.h2_opts.as_ref())),
         _ => None,
     };
+    Ok(VlessDialPlan {
+        tls_sni,
+        tls_cfg,
+        ws_options,
+        http,
+        gun,
+        h2,
+    })
+}
+
+/// Диал + транспортный апгрейд VLESS-узла (SNI/ALPN/WS/HTTP-семантика по
+/// сети — mihomo vless.go @ `af0c8cd6`).
+async fn dial_node_stream(
+    spec: &NodeSpec,
+    transport: &Transport,
+    tls: &Arc<ClientConfig>,
+) -> Result<TransportStream, ConnectError> {
+    // Destructure: `tls_sni`/`tls_cfg` уходят в диал, опции апгрейда —
+    // в `TransportUpgrade` (VLESS kcp-ветку не имеет — `network ==
+    // Mkcp` отсекается на разборе (`from_proxy_json`); блок инертен).
+    let VlessDialPlan {
+        tls_sni,
+        tls_cfg,
+        ws_options,
+        http,
+        gun,
+        h2,
+    } = vless_dial_plan(spec, tls)?;
     dial_transport(
         transport,
         &spec.server,
@@ -2252,8 +2312,6 @@ async fn dial_node_stream(
             http,
             gun,
             h2,
-            // VLESS kcp-ветку не имеет — `network == Mkcp` отсекается на
-            // разборе (`from_proxy_json`); блок инертен.
             mkcp: None,
         },
         // A7-3: у vless-носителя shadow-tls-аддона нет (mihomo
@@ -2261,6 +2319,159 @@ async fn dial_node_stream(
         None,
     )
     .await
+}
+
+/// Диал + транспортный апгрейд VLESS-узла НАД стримом несущего
+/// (срез 12-40 C23c — каскад `dialer-proxy`: паритет mihomo
+/// `adapter/outbound/base.go:212-215` — `DialerProxy != ""` ⇒ нижний
+/// `net.Conn` берётся из `proxydialer.NewByName`, протокольный стек
+/// (TLS + апгрейд) ложится ПОВЕРХ него). PLAN-фаза — общая
+/// ([`vless_dial_plan`]); адреса/резолв несущего — за вызывающей
+/// стороной (она же владеет сессией несущего).
+async fn dial_node_stream_carried<S>(
+    spec: &NodeSpec,
+    carrier: S,
+    tls: &Arc<ClientConfig>,
+) -> Result<TransportStream, ConnectError>
+where
+    S: CarriedStream,
+{
+    let VlessDialPlan {
+        tls_sni,
+        tls_cfg,
+        ws_options,
+        http,
+        gun,
+        h2,
+    } = vless_dial_plan(spec, tls)?;
+    // TLS-хендшейк над стримом несущего (паритет обычной ветки
+    // `dial_transport`: SNI/ALPN — план узла).
+    let connector = tokio_rustls::TlsConnector::from(Arc::clone(&tls_cfg));
+    let tls_stream = connector
+        .connect(tls_sni, carrier)
+        .await
+        .map_err(ConnectError::Tls)?;
+    // Апгрейд по сети узла — та же матрица, что и транспортный путь;
+    // результат — в [`TransportStream::Carried`] (динамизация по
+    // границе enum — единственный шов единообразного продукта).
+    let upgrade = TransportUpgrade {
+        ws: ws_options.as_ref(),
+        http,
+        gun,
+        h2,
+        mkcp: None,
+    };
+    let boxed: Box<dyn CarriedStream> = match spec.network {
+        NodeNetwork::Tcp => Box::new(tls_stream),
+        NodeNetwork::Ws => {
+            let opts = upgrade
+                .ws
+                .ok_or(ConnectError::Unsupported("ws upgrade options (network=ws)"))?;
+            Box::new(
+                aeris_websocket::upgrade(tls_stream, opts)
+                    .await
+                    .map_err(ConnectError::Websocket)?,
+            )
+        }
+        NodeNetwork::Http => {
+            let params = upgrade
+                .http
+                .ok_or(ConnectError::Unsupported("http params (network=http)"))?;
+            Box::new(plain_http::PlainHttpStream::new(tls_stream, params))
+        }
+        NodeNetwork::Grpc => {
+            let config = upgrade
+                .gun
+                .ok_or(ConnectError::Unsupported("gun params (network=grpc)"))?;
+            // GUN-хендшейк (ленивая фаза статуса — семантика крейта).
+            Box::new(
+                aeris_gun::gun_connect(tls_stream, &config)
+                    .await
+                    .map_err(ConnectError::Gun)?,
+            )
+        }
+        NodeNetwork::H2 => {
+            let config = upgrade
+                .h2
+                .ok_or(ConnectError::Unsupported("h2 params (network=h2)"))?;
+            Box::new(
+                aeris_h2::h2_connect(tls_stream, &config)
+                    .await
+                    .map_err(ConnectError::H2)?,
+            )
+        }
+        // xhttp — отдельный диал-путь (connect_xhttp); mkcp — UDP-путь
+        // (vless-разбор отсекает). Честный отказ, не тихий даунгрейд.
+        NodeNetwork::XHttp | NodeNetwork::Mkcp => {
+            return Err(ConnectError::Unsupported("network (carried dial path)"));
+        }
+    };
+    Ok(TransportStream::Carried(boxed))
+}
+
+/// Establish a VLESS connection to `spec` over a CARRIED stream (срез
+/// 12-40 C23c — каскад `dialer-proxy`): протокольный стек (TLS +
+/// транспортный апгрейд + VLESS-заголовок) ложится на стрим несущего
+/// прокси, ПРЕДОСТАВЛЕННЫЙ вызывающей стороной (паритет mihomo
+/// `base.go:212-215`: `DialerProxy != ""` ⇒ диал через
+/// `proxydialer.NewByName`). Зеркало [`connect_node`] для
+/// вызывающей стороны нижнего `net.Conn`.
+pub async fn connect_node_carried<S>(
+    spec: &NodeSpec,
+    carrier: S,
+    tls: Arc<ClientConfig>,
+) -> Result<aeris_vless::client::VlessSession<TransportStream>, ConnectError>
+where
+    S: CarriedStream,
+{
+    let account_id = parse_account_id(&spec.uuid)?;
+    let address = target_address(&spec.target.host)?;
+    let stream = dial_node_stream_carried(spec, carrier, &tls).await?;
+    connect_over(
+        stream,
+        VlessRequestConfig {
+            account_id,
+            target: VlessTarget {
+                address,
+                port: spec.target.port,
+            },
+            vision: spec.vision,
+        },
+    )
+    .await
+    .map_err(ConnectError::Protocol)
+}
+
+/// Establish a VLESS **UDP** session over a CARRIED stream (UDP-зеркало
+/// [`connect_node_carried`]; каскад `dialer-proxy` — срез 12-40 C23c):
+/// UDP-ассоциация несётся поверх стрима несущего прокси (паритет:
+/// нижний `net.Conn` — из `proxydialer`, сессия — поверх).
+pub async fn connect_node_udp_carried<S>(
+    spec: &NodeSpec,
+    carrier: S,
+    tls: Arc<ClientConfig>,
+) -> Result<aeris_vless::client::VlessUdpSession<TransportStream>, ConnectError>
+where
+    S: CarriedStream,
+{
+    let account_id = parse_account_id(&spec.uuid)?;
+    let address = target_address(&spec.target.host)?;
+    let stream = dial_node_stream_carried(spec, carrier, &tls).await?;
+    connect_over_udp(
+        stream,
+        VlessRequestConfig {
+            account_id,
+            target: VlessTarget {
+                address,
+                port: spec.target.port,
+            },
+            // Ignored for UDP (документ `connect_over_udp`); passed
+            // through (зеркало `connect_node_udp`).
+            vision: spec.vision,
+        },
+    )
+    .await
+    .map_err(ConnectError::Protocol)
 }
 
 /// Establish a VLESS-over-XHTTP (packet-up) exchange over TLS and return the

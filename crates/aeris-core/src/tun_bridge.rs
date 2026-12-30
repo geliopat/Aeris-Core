@@ -77,7 +77,10 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
-use aeris_connect::{NodeSpec, TargetSpec, connect_node, connect_node_udp};
+use aeris_connect::{
+    NodeSpec, TargetSpec, connect_node, connect_node_carried, connect_node_udp,
+    connect_node_udp_carried,
+};
 use aeris_transport::Transport;
 use aeris_vless::client::{VlessReadHalf, VlessUdpReadHalf, VlessUdpWriteHalf, VlessWriteHalf};
 use rustls::ClientConfig;
@@ -153,20 +156,26 @@ fn copy_message(msg: &[u8], buf: &mut [u8]) -> usize {
     n
 }
 
-/// Spawn the TCP bridge task pair over an established session's split
-/// halves (C.7d4b decision 5): the uplink task drives the write half
-/// (the partial-write discipline — `VlessSession::write` advances by
-/// the returned count), the downlink task drives the read half.
-///
-/// Returns the synchronous TCP handle plus the task join handles (the
-/// production dialer drops them — the tasks detach; the tests await
-/// them for deterministic exit observation).
-fn spawn_tcp_bridge<S>(
+/// Общие задачи мостовой пары (взходящий путь:
+/// очередь → запись сессии; нисходящий: чтение сессии → очередь) +
+/// каналы + broadcast выключения. Владелец результатов решает, что
+/// собрать из частей: [`BridgeTcpSession`] (синхронный хендл пайплайна)
+/// или [`BridgeCarrierStream`](crate::carrier_stream) (асинхронный
+/// каскадный стрим несущего — срез 12-40 C23c; мостовой сессии при
+/// каскаде НЕТ — Drop-семантика [`BridgeHandles`] не возникает).
+#[allow(clippy::type_complexity)]
+fn bridge_task_pair<S>(
     handle: &Handle,
     reader: VlessReadHalf<S>,
     writer: VlessWriteHalf<S>,
     queue_depth: usize,
-) -> (BridgeTcpSession, JoinHandle<()>, JoinHandle<()>)
+) -> (
+    mpsc::Sender<Vec<u8>>,
+    mpsc::Receiver<Vec<u8>>,
+    broadcast::Sender<()>,
+    JoinHandle<()>,
+    JoinHandle<()>,
+)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -251,6 +260,34 @@ where
     });
 
     (
+        uplink_tx,
+        downlink_rx,
+        shutdown_tx,
+        uplink_task,
+        downlink_task,
+    )
+}
+
+/// Spawn the TCP bridge task pair over an established session's split
+/// halves (C.7d4b decision 5): the uplink task drives the write half
+/// (the partial-write discipline — `VlessSession::write` advances by
+/// the returned count), the downlink task drives the read half.
+///
+/// Returns the synchronous TCP handle plus the task join handles (the
+/// production dialer drops them — the tasks detach; the tests await
+/// them for deterministic exit observation).
+fn spawn_tcp_bridge<S>(
+    handle: &Handle,
+    reader: VlessReadHalf<S>,
+    writer: VlessWriteHalf<S>,
+    queue_depth: usize,
+) -> (BridgeTcpSession, JoinHandle<()>, JoinHandle<()>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (uplink_tx, downlink_rx, shutdown_tx, uplink_task, downlink_task) =
+        bridge_task_pair(handle, reader, writer, queue_depth);
+    (
         BridgeTcpSession {
             handles: BridgeHandles {
                 uplink_tx,
@@ -258,6 +295,33 @@ where
                 shutdown_tx,
             },
         },
+        uplink_task,
+        downlink_task,
+    )
+}
+
+/// Каскадный стрим несущего vless (срез 12-40 C23c — каскад
+/// `dialer-proxy`): ТЕ ЖЕ задачи моста, но владение очередей — в
+/// [`BridgeCarrierStream`](crate::carrier_stream::BridgeCarrierStream)
+/// (мостовой сессии нет — [`BridgeHandles`] не конструируется;
+/// выключение задач гасит Drop каскадного стрима).
+fn spawn_tcp_carrier<S>(
+    handle: &Handle,
+    reader: VlessReadHalf<S>,
+    writer: VlessWriteHalf<S>,
+    queue_depth: usize,
+) -> (
+    crate::carrier_stream::BridgeCarrierStream,
+    JoinHandle<()>,
+    JoinHandle<()>,
+)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (uplink_tx, downlink_rx, shutdown_tx, uplink_task, downlink_task) =
+        bridge_task_pair(handle, reader, writer, queue_depth);
+    (
+        crate::carrier_stream::BridgeCarrierStream::new(uplink_tx, downlink_rx, shutdown_tx),
         uplink_task,
         downlink_task,
     )
@@ -502,6 +566,127 @@ impl VlessTunDialer {
             spawn_udp_bridge(&self.handle, reader, writer, self.queue_depth);
         // The production discipline: the tasks detach (the join
         // handles drop); the exit observation rides the tests.
+        drop((uplink_task, downlink_task));
+        Ok(bridge)
+    }
+
+    /// TCP-диал несущего прокси с ЯВНЫМ таргетом «host:port» —
+    /// КАСКАДНЫЙ стрим (срез 12-40 C23c — каскад `dialer-proxy` для
+    /// vless-носителя): таргет = адрес сервера ВНЕШНЕЙ ноды (паритет
+    /// mihomo `base.go:212-215` — нижний `net.Conn` несущего
+    /// диалится на эндпоинт внешней ноды). Продукт — асинхронная
+    /// поверхность мостовых очередей
+    /// ([`BridgeCarrierStream`](crate::carrier_stream)), поверх
+    /// которого ложится протокольный стек внешней ноды.
+    ///
+    /// # Panics
+    ///
+    /// `block_on` — легален только из НЕворкер-потока (дом-граница
+    /// решения 7: памп пайплайна — выделенный std::thread).
+    pub fn dial_tcp_to_carrier(
+        &self,
+        proxy: &str,
+        host: &str,
+        port: u16,
+    ) -> io::Result<crate::carrier_stream::BridgeCarrierStream> {
+        let mut spec = self
+            .nodes
+            .get(proxy)
+            .cloned()
+            .ok_or_else(|| io::Error::other(format!("unknown proxy: {proxy}")))?;
+        spec.target = TargetSpec {
+            host: host.to_owned(),
+            port,
+        };
+        // C.7d4b decision 7: block_on from the non-worker pump thread.
+        let session = self
+            .handle
+            .block_on(connect_node(&spec, &self.transport, Arc::clone(&self.tls)))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let (reader, writer) = session.split();
+        let (carrier, uplink_task, downlink_task) =
+            spawn_tcp_carrier(&self.handle, reader, writer, self.queue_depth);
+        // производственная дисциплина: задачи детачатся (хендлы
+        // падают); наблюдение выхода — за тестами.
+        drop((uplink_task, downlink_task));
+        Ok(carrier)
+    }
+
+    /// Есть ли нода-шаблон с таким именем (носитель vless).
+    #[must_use]
+    pub fn has_node(&self, proxy: &str) -> bool {
+        self.nodes.contains_key(proxy)
+    }
+
+    /// Эндпоинт ноды (сервер/порт шаблона) — для резолва адреса
+    /// несущего каскада (срез 12-40 C23c).
+    pub fn node_endpoint(&self, proxy: &str) -> io::Result<(String, u16)> {
+        let spec = self
+            .nodes
+            .get(proxy)
+            .ok_or_else(|| io::Error::other(format!("unknown proxy: {proxy}")))?;
+        Ok((spec.server.clone(), spec.port))
+    }
+
+    /// Каскадный TCP-диал ВНЕШНЕЙ ноды поверх стрима несущего
+    /// (срез 12-40 C23c): протокольный стек ноды (TLS + апгрейд +
+    /// VLESS-заголовок) ложится на `carrier`
+    /// ([`aeris_connect::connect_node_carried`] — паритет mihomo
+    /// `base.go:212-215`), продукт — мостовая сессия пайплайна.
+    ///
+    /// # Panics
+    ///
+    /// `block_on` — легален только из НЕворкер-потока (дом-граница
+    /// решения 7).
+    pub fn dial_tcp_carried(
+        &self,
+        proxy: &str,
+        dst_ip: IpAddr,
+        dst_port: u16,
+        carrier: impl aeris_connect::CarriedStream,
+    ) -> io::Result<BridgeTcpSession> {
+        let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        // C.7d4b decision 7: block_on from the non-worker pump thread.
+        let session = self
+            .handle
+            .block_on(connect_node_carried(&spec, carrier, Arc::clone(&self.tls)))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let (reader, writer) = session.split();
+        let (bridge, uplink_task, downlink_task) =
+            spawn_tcp_bridge(&self.handle, reader, writer, self.queue_depth);
+        drop((uplink_task, downlink_task));
+        Ok(bridge)
+    }
+
+    /// Каскадный UDP-диал ВНЕШНЕЙ ноды поверх стрима несущего
+    /// (UDP-зеркало [`Self::dial_tcp_carried`]; UDP-ассоциация
+    /// несётся поверх стрима несущего — паритет: нижний `net.Conn` —
+    /// из `proxydialer`, сессия — поверх).
+    ///
+    /// # Panics
+    ///
+    /// `block_on` — легален только из НЕворкер-потока (дом-граница
+    /// решения 7).
+    pub fn dial_udp_carried(
+        &self,
+        proxy: &str,
+        dst_ip: IpAddr,
+        dst_port: u16,
+        carrier: impl aeris_connect::CarriedStream,
+    ) -> io::Result<BridgeUdpSession> {
+        let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        // C.7d4b decision 7: block_on from the non-worker pump thread.
+        let session = self
+            .handle
+            .block_on(connect_node_udp_carried(
+                &spec,
+                carrier,
+                Arc::clone(&self.tls),
+            ))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let (reader, writer) = session.split();
+        let (bridge, uplink_task, downlink_task) =
+            spawn_udp_bridge(&self.handle, reader, writer, self.queue_depth);
         drop((uplink_task, downlink_task));
         Ok(bridge)
     }

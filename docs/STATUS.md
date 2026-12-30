@@ -5875,3 +5875,47 @@ D13 слой aeris-dns (D-66 п.5)
   интеграционные — все зелёные; fmt/clippy -D warnings
   aeris-config+aeris-core/check_docs/deny — ok).
 - **Дальше:** 12-40 коннект-слой (C6/C7/C23c).
+
+## 30.12.2026 — 12-40a: каскад `dialer-proxy` для vless-носителя (C23c)
+
+- **Что сделано (D-66 п.7, паритет mihomo `base.go:212-215` +
+  `vless.go:350`):** каскад «нода X через несущее Y» — нижний
+  стрим из сессии несущего, протокольный стек X (TLS + апгрейд
+  + VLESS-заголовок) ПОВЕРХ него.
+  `aeris-connect`: вариант `TransportStream::Carried` + трейт
+  `CarriedStream` + `connect_node_carried`/
+  `connect_node_udp_carried` (PLAN-фаза общая —
+  `vless_dial_plan`; xhttp/mkcp над несущим — честный отказ).
+  `aeris-core`: модуль `carrier_stream` (`BridgeCarrierStream` —
+  асинхронная поверхность мостовых очередей vless-несущего:
+  `spawn_tcp_carrier` в `tun_bridge`, без новых потоков;
+  `WgLegCarrierStream` + `dial_tcp_carrier` в `wg_leg`;
+  `CarrierStreamKind` — делегирующий enum; семантика очередей:
+  Empty→Pending, Disconnected→EOF, Full→Pending, Closed→
+  BrokenPipe, частичное сообщение — carry); `node_composition`
+  — захват `dialer-proxy` vless-записей (карта
+  `vless_carriers`, пустая строка = отсутствие);
+  `VlessTunDialer` — `dial_tcp_to_carrier`/`dial_tcp_carried`/
+  `dial_udp_carried`/`node_endpoint`/`has_node`;
+  `CarrierDialer` — каскад в `dial_tcp`/`dial_udp`
+  (`resolve_carrier_stream`: WG-несущее — TCP-поток ноги,
+  vless-несущее — мостовые очереди, вне носителей — честный
+  отказ); `tun_direction` — карта в оба диалера (главный +
+  роутерный).
+- **Техника:** `mpsc::Sender` без `poll_send`, будущее
+  `send()` не `Unpin` — отложенное будущее в поле стрима
+  (`Box::pin` + клон хендла; боттом `Send` — требование
+  `CarriedStream`); Drop стрима гасит мостовые задачи
+  (broadcast) / шлёт `TcpClose` (WG-нога).
+- **Тесты:** 9 новых — юнит-тесты каскадного стрима
+  (round-trip очередей, carry частичного приёма, EOF по
+  закрытию нисходящей, BrokenPipe после shutdown, Drop-
+  выключение); композиция (захват/пустая строка); диалер
+  (призрак — отказ TCP+UDP; vless-несущее офлайн — быстрый
+  отказ, путь каскада пройден; WG-несущее — команда в очередь
+  драйвера).
+- **Проверено:** гейты 5/5 (aeris-core 696 lib + интеграционные,
+  aeris-connect 232 lib + интеграционные — все зелёные;
+  fmt/clippy -D warnings/check_docs/deny — ok;
+  `cargo check --workspace --all-targets` — ok).
+- **Дальше:** 12-40b (C6 — TLS-trust поля).

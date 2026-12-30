@@ -398,6 +398,9 @@ fn run_session(
     }
     let nodes = composition.nodes().clone();
     let wg_nodes = composition.wg_nodes().clone();
+    // Каскад `dialer-proxy` для vless-носителя (срез 12-40 C23c):
+    // карта несущих — в оба диалера (главный + роутерный).
+    let vless_carriers = composition.vless_carriers().clone();
     for name in wg_nodes.keys() {
         eprintln!("aeris-core: the wg leg registered: name={name:?} (lazy connect)");
     }
@@ -418,6 +421,7 @@ fn run_session(
         runtime.handle().clone(),
         vless,
         wg_nodes.clone(),
+        vless_carriers.clone(),
     );
     // (4a) СОБСТВЕННЫЙ диалер роутера (срез 12-38b — владение:
     // мутабельный диалер пайплайна НЕ шарится; роутер диалится из
@@ -427,6 +431,7 @@ fn run_session(
             runtime.handle().clone(),
             VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls),
             wg_nodes,
+            vless_carriers,
         ),
     ));
     // The DIRECT leg rides the BOUND dialer (12-12a-i — mihomo

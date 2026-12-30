@@ -97,6 +97,7 @@ use aeris_tun::{
     IpCidr, Ipv4Cidr, Ipv6Cidr, IssSource, RandomIss, ReplyTarget, TcpAddr, TcpTerminationProfile,
     TcpWireFamily, UdpAddr, build_udp_reply_frame, encode_reply_frame, parse_tcp_frame,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{
     self, Receiver, Sender,
     error::{TryRecvError, TrySendError},
@@ -986,6 +987,146 @@ impl Drop for WgUdpLeg {
     }
 }
 
+// ===================== каскадный стрим ноги (12-40 C23c) =====================
+
+/// Асинхронная поверхность TCP-потога WG-ноги как несущего каскада
+/// `dialer-proxy` (срез 12-40 C23c — образ vless-носителя): команды
+/// вверх (`LegCmd::TcpWrite`), payload'ы вниз (очередь `down`) — те
+/// же каналы, что и у [`WgTcpLeg`], но асинхронная семантика
+/// (`Pending`/бэкпрешинг вместо опросной модели пайплайна).
+/// Конструктор — [`WgLeg::dial_tcp_carrier`] (парный `dial_tcp`;
+/// Drop-семантика — та же: `TcpClose` потока).
+pub struct WgLegCarrierStream {
+    cmd_tx: Sender<LegCmd>,
+    down: Receiver<Vec<u8>>,
+    id: u64,
+    /// Хвост сообщения сверх буфера приёма (частичный `poll_read`).
+    carry: Vec<u8>,
+    /// Незавершённая запись: `send()`-future (семантика
+    /// [`BridgeCarrierStream`](crate::carrier_stream) — у
+    /// `mpsc::Sender` нет `poll_send`, будущее `send()` не `Unpin`).
+    send_fut:
+        Option<std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<usize>> + Send>>>,
+}
+
+impl WgLegCarrierStream {
+    fn new(cmd_tx: Sender<LegCmd>, down: Receiver<Vec<u8>>, id: u64) -> Self {
+        Self {
+            cmd_tx,
+            down,
+            id,
+            carry: Vec::new(),
+            send_fut: None,
+        }
+    }
+}
+
+impl Drop for WgLegCarrierStream {
+    fn drop(&mut self) {
+        // Семантика WgTcpLeg::Drop: поток внутри туннеля закрывается.
+        let _ = self.cmd_tx.try_send(LegCmd::TcpClose { id: self.id });
+    }
+}
+
+impl AsyncRead for WgLegCarrierStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        // Хвост прошлого сообщения (частичный приём).
+        if !this.carry.is_empty() {
+            let n = this.carry.len().min(buf.remaining());
+            buf.put_slice(&this.carry[..n]);
+            this.carry.drain(..n);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        match this.down.poll_recv(cx) {
+            std::task::Poll::Ready(Some(msg)) => {
+                let n = msg.len().min(buf.remaining());
+                buf.put_slice(&msg[..n]);
+                if n < msg.len() {
+                    this.carry.extend_from_slice(&msg[n..]);
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            // Драйвер ноги завершился (очередь drained): EOF.
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl AsyncWrite for WgLegCarrierStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        // Асинхронный бэкпрешинг (семантика BridgeCarrierStream):
+        // у `mpsc::Sender` нет `poll_send`, будущее `send()` не
+        // `Unpin` — храним его в поле и поллим повторно (тот же
+        // waker; отменяемость: drop до завершения место НЕ занимает).
+        let this = self.get_mut();
+        if let Some(fut) = this.send_fut.as_mut() {
+            return match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(result) => {
+                    this.send_fut = None;
+                    std::task::Poll::Ready(result)
+                }
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            };
+        }
+        let len = buf.len();
+        let data = buf.to_vec();
+        let tx = this.cmd_tx.clone();
+        let id = this.id;
+        let mut fut = Box::pin(async move {
+            tx.send(LegCmd::TcpWrite { id, data })
+                .await
+                .map(|_| len)
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "wg leg carrier: driver is gone",
+                    )
+                })
+        });
+        match fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(result) => std::task::Poll::Ready(result),
+            // Полная очередь команд: храним будущее — пробуждение
+            // придёт от дрейвящего драйвера.
+            std::task::Poll::Pending => {
+                this.send_fut = Some(fut);
+                std::task::Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // Очередь атомарна по сообщениям (драйвер пишет поток целиком):
+        // flush-фаза пуста.
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // Write-сторона гасится: Drop стрима шлёт TcpClose (поток
+        // внутри туннеля закрывается — семантика WgTcpLeg).
+        // Отложенная запись отменяется (drop `send()`-future данные
+        // не теряет — очередь не занята).
+        let this = self.get_mut();
+        this.send_fut = None;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 // ===================== нога (владелец) =====================
 
 ///WG-нога: сессия + поток-драйвер + ресурсы аллокации.
@@ -1045,6 +1186,32 @@ impl WgLeg {
 
     /// Dial: TCP-нога к IPv4-назначению.
     pub fn dial_tcp(&self, dst_ip: Ipv4Addr, dst_port: u16) -> io::Result<WgTcpLeg> {
+        let (id, down) = self.open_tcp(dst_ip, dst_port)?;
+        Ok(WgTcpLeg {
+            cmd_tx: self.cmd_tx.clone(),
+            down,
+            id,
+        })
+    }
+
+    /// Dial: TCP-поток ноги как КАСКАДНЫЙ стрим несущего `dialer-proxy`
+    /// (срез 12-40 C23c — образ vless-носителя 12-17-ii-b: паритет
+    /// mihomo `base.go:212-215` — нижний `net.Conn` из
+    /// `proxydialer.NewByName`). Асинхронная поверхность —
+    /// [`WgLegCarrierStream`] (команды/очереди те же, что у
+    /// [`WgTcpLeg`]; Drop — `TcpClose` потока).
+    pub fn dial_tcp_carrier(
+        &self,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+    ) -> io::Result<WgLegCarrierStream> {
+        let (id, down) = self.open_tcp(dst_ip, dst_port)?;
+        Ok(WgLegCarrierStream::new(self.cmd_tx.clone(), down, id))
+    }
+
+    /// Открытие TCP-потога ноги (общая фаза `dial_tcp` /
+    /// `dial_tcp_carrier`): id + нижняя очередь потока.
+    fn open_tcp(&self, dst_ip: Ipv4Addr, dst_port: u16) -> io::Result<(u64, Receiver<Vec<u8>>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let local_port = self.alloc_port()?;
         // ack — std-канал: блокирующий recv на потоке пайплайна
@@ -1064,11 +1231,7 @@ impl WgLeg {
         let down = ack_rx
             .recv()
             .map_err(|_| WgLegError::DriverDead.into_io())??;
-        Ok(WgTcpLeg {
-            cmd_tx: self.cmd_tx.clone(),
-            down,
-            id,
-        })
+        Ok((id, down))
     }
 
     /// Dial: UDP-путь ноги к IPv4-назначению.
