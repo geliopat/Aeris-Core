@@ -1749,3 +1749,71 @@ Kill Switch (C.5b) и D-51/D-55. Маршрутная преграда (C.7d)
 - **Границы (задокументированы):** второй каскад
   WG-через-WG — вне подреза (честный отказ по имени);
   хот-релоад мостовых сессий — вне объёма.
+
+### D-66 п.8 — Q8 «Реализовать потребление»: C6 TLS-trust поля trojan/hysteria2/tuic/anytls (срез 12-40b)
+
+- **Решение владельца 30.12 (Q8):** «Реализовать потребление» — C6
+  (TLS-trust поля trojan/hysteria2/tuic/anytls) CONSUMED, не
+  откладывать; срез 12-40 подрезан на a/b/c (C23c / C6 / C7).
+- **FAKT эталона (mihomo `component/ca` @ `af0c8cd6`):** пять
+  YAML-ключей верхнего уровня карточки `proxies[]` —
+  `skip-cert-verify` (строгий bool), `fingerprint` (SHA-256 пин),
+  `name-cert-verify` (явное DNS-имя), `certificate` +
+  `private-key` (mTLS-пара) — ОБЩИЕ для четырёх адаптеров:
+  `GetTLSConfig` (`ca/config.go:101-133`) строит
+  `VerifyConnection` + `GetClientCertificate` НЕЗАВИСИМО.
+- **Приоритет (паритет `GetTLSConfig`):** fingerprint >
+  name-cert-verify > skip-cert-verify; mTLS-пара — независимый
+  шов. Имя сверки пина = `name-cert-verify` ?? фактическое имя
+  соединения; ПУСТОЕ имя — проверка имени пропускается (паритет
+  x509-пустого DNSName — кейс tuic `disable-sni`).
+- **Шейп `fingerprint` (паритет `NewFingerprintVerifier`):**
+  `TrimSpace(Replace(s, ":", ""))` → hex-декод → ровно 32 байта;
+  браузерные имена (10 шт.: chrome/firefox/safari/ios/android/
+  edge/360/qq/random/randomized) — ОТКЛОНЕНИЕ
+  (`ConnectError::InvalidField` — путь поля; текст-подсказка
+  эталона про `client-fingerprint` — текстовое расхождение,
+  задокументировано). Совпадение с НЕ-листом цепи (i > 0) — цепь
+  верифицируется с совпавшим сертификатом как рут-кандидатом
+  (`fingerprint.go:34-51`: Roots = {certs[i]},
+  Intermediates = certs[1..=i] — ВКЛЮЧАЯ i).
+- **mTLS-пара (паритет `NewTLSKeyPairLoader` + `keypair.go` +
+  `constant/path.go`):** PEM-текст ПЕРВЫЙ → иначе пути с
+  `IsSafePath`-паритетом (дом = `XDG_CONFIG_HOME ??
+  HOME/USERPROFILE + .config + mihomo` — зеркало
+  `provider_wiring::home_dir_from`, D-26; относительный путь —
+  резолв от дома). Пара строится ОДИН РАЗ на этапе парсинга
+  (`CertifiedKey::from_der`, провайдер aws-lc-rs —
+  соответствие ключа сертификату = паритет Go `X509KeyPair`
+  на загрузке конфига); обе строки пусты — пары НЕТ (ветка
+  «случайная RSA-пара» эталона НЕДОСТИЖИМА через `GetTLSConfig`
+  — гейт `len > 0 || len > 0`).
+- **tuic `disable-sni` — композиция:** явный trust-верификатор
+  ПРИОРИТЕТЕН над skip-верификатором disable-sni (паритет: Go
+  `VerifyConnection` выполняется даже при `InsecureSkipVerify`);
+  skip-верификатор disable-sni ставится только при отсутствии
+  trust-полей; имя сверки пина при `disable-sni` — ПУСТОЕ.
+- **trojan:** trust-поля применяются К ВСЕМ путям
+  `trojan_client_tls` (единый TLSConfig — паритет: один
+  `GetTLSConfig` на опцию узла; камуфляжный хендшейк shadow-tls
+  v1 несёт те же поля — `system_client_config_tls12_with_trust`);
+  REALITY-ветки (`connect_trojan_reality*`) `ClientConfig` НЕ
+  принимают — поля на них НЕ распространяются (задокументировано).
+- **Зависимость:** `pem =4.0.1` — пин через транзитивную
+  зависимость rcgen (уже в lock-графе — ноль новых внешних
+  узлов, DEPENDENCY-POLICY); верификаторы — публичная
+  поверхность форка rustls (`verify_server_cert_signed_by_trust_anchor`
+  + `verify_server_name`); «adds no new crypto» соблюдён.
+- **Дивергенции (задокументированы, D-36):**
+  `SKIP_SAFE_PATH_CHECK`/CMFA-обход НЕ перенесён (честное
+  ужесточение); `IsSafePath` через `canonicalize`
+  (существование + симлинки) строгее лексического `filepath.Rel`
+  эталона — отказ паритета сохранён; хот-релоад пары по
+  изменению файлов (эталон `fswatch`) НЕ перенесён (перезагрузка
+  конфига = новая спека); шифрованные PEM-ключи не
+  поддерживаются (паритет — Go без пароля тоже отказывает);
+  несколько PEM-блоков ключей — строгий отказ (паритет
+  `X509KeyPair`: «contained multiple private keys»);
+  `realm-opts` TLS-опции (hysteria2 https-гейт — `Unsupported`) —
+  видимый разрыв D-A4.3-2, вне объёма C6 (кандидат отдельного
+  среза; `build_control_tls` — отдельный билдер).

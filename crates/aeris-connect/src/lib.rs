@@ -103,6 +103,12 @@ pub use ech::{EchSpec, resolve_ech_mode};
 /// A4.3 realm → A5 TUIC `disable-sni`, D-A5-4). Внутренний модуль.
 pub(crate) mod skip_verify;
 
+/// TLS-trust поля верхнего уровня спеки прокси (срез 12-40b, дефект
+/// C6 — паритет mihomo `component/ca`): `TrustFields` (парсинг пяти
+/// ключей) + верификаторы пина/имени + загрузчик mTLS-пары +
+/// `build_trust`-шов для билдеров четырёх протоколов.
+pub mod tls_trust;
+
 /// TUIC v5 node dispatch slice (PROTO-02, P1 slice E remainder).
 pub mod tuic;
 pub use tuic::{TuicNodeSpec, TuicTcpTunnel, connect_tuic, connect_tuic_tcp, tuic_client_tls};

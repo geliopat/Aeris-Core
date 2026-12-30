@@ -15,6 +15,7 @@
 - `aeris_tls::Error` — typed error без секретов (категории `trust-store`/`io`; содержимое сертификатов, ключи и handshake-секреты не форматируются в сообщения — AGENTS §2, SPECIFICATION §7).
 - `#![forbid(unsafe_code)]` — как у `aeris-transport` и `aeris-config`.
 - Async TLS plumbing (tokio-rustls) — только dev-dependency для interop-теста; runtime-крейт не тянет socket-слой.
+- **TLS-trust шов (срез 12-40b, C6):** тип `Trust` (опциональный верификатор + `Arc<CertifiedKey>` mTLS-пары) + конструкторы `system_client_config_with_trust`/`system_client_config_tls12_with_trust` — шов в `ClientConfig` (паритет mihomo `component/ca::GetTLSConfig`); старые конструкторы делегируют с `None` — инертный путь сохранён. Механика полей (шейп/загрузка пары/приоритеты верификаторов) — домен `aeris-connect::tls_trust` (модуль-док; D-66 п.8).
 
 ## Проверено (эмпирически, этот прогон)
 

@@ -156,6 +156,12 @@ pub struct AnytlsNodeSpec {
     /// A4.4/A5); ECH входит в TLS-конструкцию ([`anytls_client_tls`],
     /// билд-тайм). AnyTLS без `disable-sni` — проще среза tuic.
     pub ech: Option<EchSpec>,
+    /// TLS-trust поля верхнего уровня (срез 12-40b, дефект C6 —
+    /// паритет mihomo `component/ca`): `skip-cert-verify`/
+    /// `fingerprint`/`name-cert-verify`/`certificate`/`private-key`
+    /// ([`crate::tls_trust`]). Инертны при отсутствии — исторический
+    /// путь ([`anytls_client_tls`]). `Debug` редуцирует mTLS-пару.
+    pub trust: crate::tls_trust::TrustFields,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -181,6 +187,8 @@ impl std::fmt::Debug for AnytlsNodeSpec {
             // EchSpec сам печатает длину ECHConfigList вместо байтов
             // (публичные данные DNS-зоны, объёмные — гигиена §2).
             .field("ech", &self.ech)
+            // TrustFields сам печатает наличия (СЕКРЕТ — §2: mTLS-ключ).
+            .field("trust", &self.trust)
             .field("target", &self.target)
             .finish()
     }
@@ -265,6 +273,11 @@ impl AnytlsNodeSpec {
         // активный блок больше НЕ отклоняется (прецедент A5 tuic).
         let ech = crate::ech::parse_ech(obj)?;
 
+        // C6 (срез 12-40b): TLS-trust поля верхнего уровня (паритет
+        // `GetTLSConfig`; шейп/загрузка пары — на разборе, как у
+        // референса).
+        let trust = crate::tls_trust::TrustFields::parse(obj)?;
+
         // Feature requests the crate cannot honour (fail-closed, module docs).
         reject_unsupported(obj)?;
 
@@ -292,6 +305,7 @@ impl AnytlsNodeSpec {
             disable_reuse,
             alpn,
             ech,
+            trust,
             target,
         })
     }
@@ -572,18 +586,20 @@ fn anytls_target_address(target: &TargetSpec) -> Result<aeris_anytls::addr::Addr
 /// стороны; прецедент [`crate::tuic::tuic_client_tls`] /
 /// [`crate::hysteria2::hysteria2_client_tls`]): браузерный профиль
 /// (порядки шифров/расширений) + ECH-режим (если `ech-opts` активен —
-/// D-A6-1, общий [`crate::ech`]) + системный траст-стек (fail-closed).
+/// D-A6-1, общий [`crate::ech`]) + системный траст-стек (fail-closed)
+/// и TLS-trust поля верхнего уровня (срез 12-40b, C6 — модуль
+/// `tls_trust`: пин/имя/skip-верификатор + mTLS-пара — паритет
+/// `GetTLSConfig`; инертны при отсутствии).
 ///
 /// AnyTLS БЕЗ `disable-sni` (нет такого поля в mihomo `AnyTLSOption` —
-/// проще среза tuic). Trust-поля спеки (`skip-cert-verify`/
-/// `certificate`/`private-key`/`fingerprint`/`name-cert-verify`) — домен
-/// вызывающей стороны (модуль-док): профиль передаётся параметром
-/// (маппинг `client-fingerprint` → профиль — забота вызывающей стороны).
+/// проще среза tuic). Профиль `client-fingerprint` → профиль — забота
+/// вызывающей стороны (параметр `profile`).
 ///
 /// # Errors
 /// Ошибки [`crate::ech::resolve_ech_mode`] (см. там) +
-/// [`aeris_tls::Error`] (траст-стоп/сборка) → [`ConnectError::Tls`]
-/// (сообщение несёт категорию ошибки сборки, без секретов).
+/// [`aeris_tls::Error`] (траст-стоп/сборка) + [`crate::tls_trust`]
+/// (траст-механизм) → [`ConnectError::Tls`] (сообщение несёт
+/// категорию ошибки сборки, без секретов).
 pub async fn anytls_client_tls(
     spec: &AnytlsNodeSpec,
     profile: Option<&aeris_tls::BrowserProfile>,
@@ -591,12 +607,14 @@ pub async fn anytls_client_tls(
 ) -> Result<Arc<ClientConfig>, ConnectError> {
     // Имя DNS-вопроса динамического пути (D-A4.4-2): query-server-name
     // ?? sni ?? server (паритет mihomo `tlsConfig.Host = sni ?: server`,
-    // anytls.go:167-169).
+    // anytls.go:167-169); то же имя — имя сверки пина
+    // ([`crate::tls_trust`]).
     let fallback = spec.server_name.as_deref().unwrap_or(&spec.server);
     let ech_mode = crate::ech::resolve_ech_mode(spec.ech.as_ref(), fallback).await?;
-    let tls = aeris_tls::system_client_config_with_ech(profile, shuffle, ech_mode)
-        .map_err(|e| ConnectError::Tls(std::io::Error::other(e.to_string())))?;
-    Ok(Arc::new(tls))
+    let trust = crate::tls_trust::build_trust(&spec.trust, fallback)?;
+    aeris_tls::system_client_config_with_trust(profile, shuffle, ech_mode, trust)
+        .map_err(|e| ConnectError::Tls(std::io::Error::other(e.to_string())))
+        .map(Arc::new)
 }
 
 // ---------------------------------------------------------------------------
@@ -1016,5 +1034,84 @@ mod tests {
             tls.browser_extension_order,
             aeris_tls::CHROMIUM_EXTENSION_ORDER
         );
+    }
+
+    // --- C6 (срез 12-40b): TLS-trust поля верхнего уровня спеки
+    // (паритет mihomo `component/ca` — `crate::tls_trust`).
+
+    /// Валидный 32-байтный SHA-256 пин (64 hex-нуля).
+    const C6_FP32: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// Trust-ключи разобраны через `from_proxy_json` (шейп/загрузка
+    /// пары — на разборе конфига; паритет Go `GetTLSConfig`).
+    #[test]
+    fn c6_trust_fields_parse() {
+        // skip-cert-verify: строгий bool.
+        let spec = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "skip-cert-verify": true })),
+            target(),
+        )
+        .expect("ок");
+        assert!(spec.trust.skip_cert_verify);
+        let err = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "skip-cert-verify": "yes" })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        // fingerprint: браузерный ключ отклонён на разборе (шейп-гейт
+        // `NewFingerprintVerifier`); валидный hex принят.
+        let err = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "fingerprint": "edge" })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        let spec = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "fingerprint": C6_FP32 })),
+            target(),
+        )
+        .expect("ок");
+        assert_eq!(spec.trust.fingerprint, Some([0u8; 32]));
+        // name-cert-verify.
+        let spec = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "name-cert-verify": "cdn.example" })),
+            target(),
+        )
+        .expect("ок");
+        assert_eq!(spec.trust.name_cert_verify.as_deref(), Some("cdn.example"));
+        // mTLS-пара + несовпадение ключа сертификату (паритет
+        // Go `X509KeyPair` — падение на загрузке конфига).
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["test.example".to_owned()]).expect("rcgen");
+        let key_b = rcgen::KeyPair::generate().expect("rcgen key");
+        let err = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({
+                "certificate": certified.cert.pem(),
+                "private-key": key_b.serialize_pem(),
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::Tls(_)));
+    }
+
+    /// TLS-билдер с trust-полями (пин + mTLS-пара) → конфиг собран
+    /// (ECH-путь инертен — без `ech-opts` DNS не трогается).
+    #[tokio::test]
+    async fn c6_anytls_client_tls_builds_with_trust() {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["test.example".to_owned()]).expect("rcgen");
+        let spec = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({
+                "fingerprint": C6_FP32,
+                "certificate": certified.cert.pem(),
+                "private-key": certified.signing_key.serialize_pem(),
+            })),
+            target(),
+        )
+        .expect("parse");
+        let tls = anytls_client_tls(&spec, None, false).await.expect("build");
+        assert!(tls.enable_sni);
     }
 }

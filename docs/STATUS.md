@@ -5919,3 +5919,63 @@ D13 слой aeris-dns (D-66 п.5)
   fmt/clippy -D warnings/check_docs/deny — ok;
   `cargo check --workspace --all-targets` — ok).
 - **Дальше:** 12-40b (C6 — TLS-trust поля).
+
+## 30.12.2026 — 12-40b: TLS-trust поля trojan/hysteria2/tuic/anytls (C6)
+
+- **Что сделано (D-66 п.8, паритет mihomo `component/ca` @
+  `af0c8cd6`):** пять YAML-ключей верхнего уровня карточки
+  `proxies[]` (`skip-cert-verify`/`fingerprint`/`name-cert-verify`/
+  `certificate`/`private-key`) — общий модуль
+  `aeris-connect::tls_trust` (`TrustFields`): парсинг + шейп +
+  загрузка mTLS-пары НА ЭТАПЕ РАЗБОРА КОНФИГА (паритет Go:
+  `X509KeyPair`/шейп-ошибка падают на загрузке конфига).
+  `aeris-tls`: тип `Trust` (опциональный верификатор +
+  `Arc<CertifiedKey>` пары) + шов в
+  `system_client_config_with_trust`/
+  `system_client_config_tls12_with_trust`; старые конструкторы
+  делегируют с `None` — инертный путь сохранён.
+- **Верификаторы (публичная поверхность форка rustls):** пин —
+  SHA-256 ЛЮБОГО сертификата цепи (перебор; не-лист-совпадение —
+  цепь с рут-кандидатом `fingerprint.go:34-51`: Roots={certs[i]},
+  Intermediates=certs[1..=i]; пустое имя сверки — проверка
+  имени пропускается — паритет x509-пустого DNSName);
+  `name-cert-verify` — цепь против системного траста +
+  SAN-сверка с явным именем; `skip-cert-verify` —
+  делегированные подписи (`SkipVerifyDelegatedSignatures`).
+  Приоритет: fingerprint > name-cert-verify > skip-cert-verify;
+  mTLS — независимый шов (паритет `GetTLSConfig`).
+- **Пара:** PEM-текст ПЕРВЫЙ → пути с `IsSafePath`-паритетом
+  (дом `XDG_CONFIG_HOME ?? HOME/USERPROFILE + .config + mihomo`;
+  зеркало `provider_wiring::home_dir_from`); `CertifiedKey::from_der`
+  (aws-lc-rs) — соответствие ключа сертификату на разборе; обе
+  строки пусты — пары НЕТ.
+- **Протоколы:** спеки/Debug/парсеры/билдеры четырёх адаптеров —
+  поле `trust: TrustFields` (Debug редуцирует пару — §2);
+  tuic: композиция `disable-sni` — явный trust-верификатор
+  приоритетнее skip-верификатора disable-sni (паритет Go
+  `VerifyConnection` vs `InsecureSkipVerify`), имя пина при
+  `disable-sni` — пустое; trojan: trust К ВСЕМ путям
+  `trojan_client_tls` (единый TLSConfig; shadow-tls v1 — те же
+  поля), REALITY-ветки — НЕ распространяются (нет `ClientConfig`
+  поверхности — задокументировано).
+- **Шейп-функция общая:** `parse_fingerprint`/
+  `fingerprint_shape_ok` — единый шейп (дубль в hysteria2
+  удалён — realm-гейт A4.3 переиспользует общий).
+- **Зависимость:** `pem =4.0.1` — пин через транзитивную
+  зависимость rcgen (уже в lock-графе — ноль новых внешних
+  узлов, DEPENDENCY-POLICY; дифф Cargo.lock — строка в
+  зависимостях aeris-connect).
+- **Тесты (26 новых):** tls_trust — 16 (парсинг 5 ключей:
+  строгий bool/шейп/браузерные имена/нечёт/33 байта/не-hex/
+  колонки+пробелы; PEM-пара rcgen; несовпадение пары → ошибка;
+  битый PEM; `home_dir_from`-инъекция; пин-верификатор:
+  leaf/не-leaf-цепь/пустое имя/несовпадение SAN; name-верификатор;
+  композиция `build_trust`) + протокольные 10 (парсинг
+  trust-ключей через `from_proxy_json` ×4; билд с пином+парой
+  ×4; tuic-композиция `disable-sni`+пин; trojan shadow-tls v1 +
+  траст). aeris-connect: 232 → 258 lib.
+- **Проверено:** гейты 5/5 (aeris-connect 258 lib +
+  интеграционные, aeris-tls — все зелёные; fmt/clippy
+  -D warnings/check_docs/deny — ok).
+- **Дальше:** 12-40c (C7 — BasicOption tfo/mptcp/
+  interface-name/routing-mark/ip-version).

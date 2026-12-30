@@ -282,6 +282,20 @@ pub struct TrojanNodeSpec {
     /// оркл `ShadowTLSOptions.Parse`: инертность = `password == ""`
     /// И `version == 0`).
     pub shadow_tls: Option<aeris_shadowtls_core::Spec>,
+    /// TLS-trust поля верхнего уровня (срез 12-40b, дефект C6 —
+    /// паритет mihomo `component/ca`): `skip-cert-verify`/
+    /// `fingerprint`/`name-cert-verify`/`certificate`/`private-key`
+    /// ([`crate::tls_trust`]). Применяются в [`trojan_client_tls`]
+    /// (единый TLSConfig для всех сетей — паритет: mihomo строит один
+    /// `GetTLSConfig` для опции узла); REALITY-ветки
+    /// (`connect_trojan_reality*`) `ClientConfig` НЕ принимают — поля
+    /// на них НЕ распространяются (модуль-док). Инертны при
+    /// отсутствии. `Debug` редуцирует mTLS-пару.
+    ///
+    ///_NE_ путаница с [`Self::fingerprint`]: тот — `client-fingerprint`
+    /// (uTLS-профиль REALITY-хендшейка), этот — SHA-256 пин
+    /// сертификата (mihomo-паритет `fingerprint`).
+    pub trust: crate::tls_trust::TrustFields,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -304,6 +318,8 @@ impl std::fmt::Debug for TrojanNodeSpec {
             .field("ss_cipher", &self.ss_cipher)
             // Spec::Debug редуцирует пароль (СЕКРЕТ — §2).
             .field("shadow_tls", &self.shadow_tls)
+            // TrustFields сам печатает наличия (СЕКРЕТ — §2: mTLS-ключ).
+            .field("trust", &self.trust)
             .field("target", &self.target)
             .finish()
     }
@@ -463,6 +479,13 @@ impl TrojanNodeSpec {
         let grpc_opts = crate::parse_grpc_opts(obj)?;
         let alpn = crate::optional_str_array(obj, "alpn", "proxies[].alpn")?;
 
+        // C6 (срез 12-40b): TLS-trust поля верхнего уровня (паритет
+        // `GetTLSConfig`; шейп/загрузка пары — на разборе, как у
+        // референса). `fingerprint` (пин) НЕ конфликтует с
+        // `client-fingerprint` ([`Self::fingerprint`] — uTLS-профиль
+        // REALITY): разные YAML-ключи.
+        let trust = crate::tls_trust::TrustFields::parse(obj)?;
+
         Ok(Self {
             password: password.to_owned(),
             server: server.to_owned(),
@@ -478,6 +501,7 @@ impl TrojanNodeSpec {
             ech,
             ss_cipher,
             shadow_tls,
+            trust,
             target,
         })
     }
@@ -710,40 +734,49 @@ fn parse_shadow_tls_opts(
 /// (вызывающая сторона передаёт его в [`connect_trojan`] и
 /// [`connect_trojan_udp`] независимо от `network`).
 ///
-/// Trust-поля спеки (`skip-cert-verify`/`certificate`/`private-key`/
-/// `fingerprint`/`name-cert-verify`) — домен вызывающей стороны
-/// (модуль-док, прецедент tuic/anytls): профиль передаётся параметром
-/// (маппинг `client-fingerprint` → профиль — забота вызывающей
-/// стороны).
+/// TLS-trust поля спеки (`skip-cert-verify`/`fingerprint`/
+/// `name-cert-verify`/`certificate`/`private-key` — срез 12-40b, C6,
+/// [`crate::tls_trust`]) применяются К ВСЕМ веткам этого билдера
+/// (паритет: mihomo строит один `GetTLSConfig` для опции узла — в
+/// т.ч. камуфляжный хендшейк shadow-tls v1 несёт те же поля).
+/// REALITY-ветки (`connect_trojan_reality*`) `ClientConfig` НЕ
+/// принимают (рекорд-слой torajs-tls в aeris-reality) — траст-поля
+/// на них НЕ распространяются (задокументировано). Профиль
+/// `client-fingerprint` → профиль — забота вызывающей стороны
+/// (параметр `profile`).
 ///
 /// # Errors
 /// Ошибки [`crate::ech::resolve_ech_mode`] (см. там) +
-/// [`aeris_tls::Error`] (траст-стоп/сборка) → [`ConnectError::Tls`]
-/// (сообщение несёт категорию ошибки сборки, без секретов).
+/// [`aeris_tls::Error`] (траст-стоп/сборка) + [`crate::tls_trust`]
+/// (траст-механизм) → [`ConnectError::Tls`] (сообщение несёт
+/// категорию ошибки сборки, без секретов).
 pub async fn trojan_client_tls(
     spec: &TrojanNodeSpec,
     profile: Option<&aeris_tls::BrowserProfile>,
     shuffle: bool,
 ) -> Result<Arc<ClientConfig>, ConnectError> {
+    // Имя DNS-вопроса динамического пути (D-A4.4-2): query-server-name
+    // ?? sni ?? server (паритет mihomo `option.SNI = sni ?: server`,
+    // trojan.go:286-288); то же имя — имя сверки пина ([`crate::tls_trust`]).
+    let fallback = spec.server_name.as_deref().unwrap_or(&spec.server);
     // A7-3 (D-A7-3): активный shadow-tls → ECH игнорируется (приоритет
     // ShadowTLS, без ошибки). Иначе — общий ECH-путь (A7-1).
     let ech_mode = if spec.shadow_tls.is_some() {
         None
     } else {
-        // Имя DNS-вопроса динамического пути (D-A4.4-2): query-server-name
-        // ?? sni ?? server (паритет mihomo `option.SNI = sni ?: server`,
-        // trojan.go:286-288).
-        let fallback = spec.server_name.as_deref().unwrap_or(&spec.server);
         crate::ech::resolve_ech_mode(spec.ech.as_ref(), fallback).await?
     };
+    // C6: trust-поля верхнего уровня (независимый шов от ECH/версии —
+    // паритет `GetTLSConfig`).
+    let trust = crate::tls_trust::build_trust(&spec.trust, fallback)?;
     let tls = match &spec.shadow_tls {
         // v1: passthrough-хендшейк с TLS 1.2-пином (паритет
         // `DialContextConn` case 1: пароль клиентом НЕ используется).
         Some(s) if s.version == aeris_shadowtls_core::Version::V1 => {
-            aeris_tls::system_client_config_tls12(profile, shuffle)
+            aeris_tls::system_client_config_tls12_with_trust(profile, shuffle, trust)
         }
         // v2 / инертный путь: обычный конфиг (без ECH — см. выше).
-        _ => aeris_tls::system_client_config_with_ech(profile, shuffle, ech_mode),
+        _ => aeris_tls::system_client_config_with_trust(profile, shuffle, ech_mode, trust),
     };
     let tls = tls.map_err(|e| ConnectError::Tls(std::io::Error::other(e.to_string())))?;
     Ok(Arc::new(tls))
@@ -1935,5 +1968,111 @@ mod tests {
                 "{block}"
             );
         }
+    }
+
+    // --- C6 (срез 12-40b): TLS-trust поля верхнего уровня спеки
+    // (паритет mihomo `component/ca` — [`crate::tls_trust`]).
+
+    /// Валидный 32-байтный SHA-256 пин (64 hex-нуля).
+    const C6_FP32: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// Trust-ключи разобраны через `from_proxy_json` (шейп/загрузка
+    /// пары — на разборе конфига; паритет Go `GetTLSConfig`).
+    #[test]
+    fn c6_trust_fields_parse() {
+        // skip-cert-verify: строгий bool.
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "skip-cert-verify": true })),
+            target(),
+        )
+        .expect("ok");
+        assert!(spec.trust.skip_cert_verify);
+        let err = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "skip-cert-verify": "yes" })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        // fingerprint: браузерный ключ отклонён на разборе (шейп-гейт
+        // `NewFingerprintVerifier`); валидный hex принят.
+        let err = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "fingerprint": "chrome" })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "fingerprint": C6_FP32 })),
+            target(),
+        )
+        .expect("ок");
+        assert_eq!(spec.trust.fingerprint, Some([0u8; 32]));
+        // name-cert-verify.
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "name-cert-verify": "cdn.example" })),
+            target(),
+        )
+        .expect("ок");
+        assert_eq!(spec.trust.name_cert_verify.as_deref(), Some("cdn.example"));
+        // mTLS-пара (PEM-текст — первый путь загрузки).
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["test.example".to_owned()]).expect("rcgen");
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "certificate": certified.cert.pem(),
+                "private-key": certified.signing_key.serialize_pem(),
+            })),
+            target(),
+        )
+        .expect("ок");
+        assert!(spec.trust.client_pair.is_some());
+        // Несовпадение ключа сертификату — падение на загрузке конфига
+        // (паритет Go `X509KeyPair`).
+        let key_b = rcgen::KeyPair::generate().expect("rcgen key");
+        let err = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "certificate": certified.cert.pem(),
+                "private-key": key_b.serialize_pem(),
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::Tls(_)));
+    }
+
+    /// TLS-билдер с trust-полями (пин + пара) → конфиг собран;
+    /// рантайм-семантика верификатора — юнит-тесты [`crate::tls_trust`].
+    #[tokio::test]
+    async fn c6_trojan_client_tls_builds_with_trust() {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["test.example".to_owned()]).expect("rcgen");
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "fingerprint": C6_FP32,
+                "certificate": certified.cert.pem(),
+                "private-key": certified.signing_key.serialize_pem(),
+            })),
+            target(),
+        )
+        .expect("parse");
+        let tls = trojan_client_tls(&spec, None, false).await.expect("build");
+        assert!(tls.enable_sni);
+    }
+
+    /// shadow-tls v1-ветка + trust-поля — единый TLSConfig для всех
+    /// сетей (паритет: mihomo строит один `GetTLSConfig` на опцию
+    /// узла; камуфляжный хендшейк v1 несёт те же поля).
+    #[tokio::test]
+    async fn c6_trojan_client_tls_shadow_tls_v1_with_trust_builds() {
+        let spec = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "shadow-tls-opts": { "version": 1 },
+                "fingerprint": C6_FP32,
+            })),
+            target(),
+        )
+        .expect("parse");
+        let tls = trojan_client_tls(&spec, None, false).await.expect("build");
+        assert!(tls.enable_sni);
     }
 }

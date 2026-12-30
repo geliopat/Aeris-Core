@@ -142,6 +142,13 @@ aeris-h2 = { version = "=0.1.0", path = "../aeris-h2" }
 # @ cb0b20e (наследие v2ray). Зависимости крейта (tokio/aws-lc-rs) уже в
 # lock graph — единственный новый узел графа — сам крейт (DEPENDENCY-POLICY).
 aeris-kcp = { version = "=0.1.0", path = "../aeris-kcp" }
+# PEM-парсинг TLS-trust полей `certificate`/`private-key` (срез 12-40b,
+# C6): паритет Go `tls.X509KeyPair` (mihomo `component/ca/keypair.go`).
+# PEM-путь в эталоне — ПЕРВЫЙ (строка = PEM-текст), затем пути с
+# проверкой безопасности (home/SAFE_PATHS). Версия = пин через
+# транзитивную зависимость rcgen (уже в lock-графе: 4.0.1) — ноль
+# новых внешних узлов графа (DEPENDENCY-POLICY).
+pem = "=4.0.1"
 # SHA-1 one-shot digest for the VMess UUIDv5 derivation fallback (the
 # sing-vmess client resolves non-canonical user ids via uuid.NewV5(Nil, id);
 # gofrs/uuid parity vectors committed in the module tests). D-30 backend:

@@ -211,6 +211,10 @@ use rustls::pki_types::ServerName;
 
 use crate::ech::{EchSpec, parse_ech, resolve_ech_mode};
 use crate::skip_verify::SkipVerifyDelegatedSignatures;
+// Общая шейп-функция пина `fingerprint` (срез 12-40b, C6): тот же
+// паритет `NewFingerprintVerifier`, что у трейст-ключей четырёх
+// протоколов ([`crate::tls_trust`]) — realm-гейт A4.3 переиспользует.
+use crate::tls_trust::fingerprint_shape_ok;
 use crate::{ConnectError, TargetSpec};
 
 // ---------------------------------------------------------------------------
@@ -276,6 +280,12 @@ pub struct Hysteria2NodeSpec {
     /// КОНСТРУКЦИЮ TLS-конфига ([`hysteria2_client_tls`],
     /// D-A4.4-4).
     pub ech: Option<EchSpec>,
+    /// TLS-trust поля верхнего уровня (срез 12-40b, дефект C6 —
+    /// паритет mihomo `component/ca`): `skip-cert-verify`/
+    /// `fingerprint`/`name-cert-verify`/`certificate`/`private-key`
+    /// ([`crate::tls_trust`]). Инертны при отсутствии — исторический
+    /// путь ([`hysteria2_client_tls`]). `Debug` редуцирует mTLS-пару.
+    pub trust: crate::tls_trust::TrustFields,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -301,6 +311,8 @@ impl std::fmt::Debug for Hysteria2NodeSpec {
             .field("hop", &self.hop)
             .field("realm", &self.realm)
             .field("ech", &self.ech)
+            // TrustFields сам печатает наличия (СЕКРЕТ — §2: mTLS-ключ).
+            .field("trust", &self.trust)
             .field("target", &self.target)
             .finish()
     }
@@ -429,6 +441,11 @@ impl Hysteria2NodeSpec {
         // --- A4.4: ech-opts (enable-гейт; инерт без `enable: true`) ---
         let ech = parse_ech(obj)?;
 
+        // --- C6 (срез 12-40b): TLS-trust поля верхнего уровня
+        // (паритет `GetTLSConfig`; шейп/загрузка пары — на разборе,
+        // как у референса).
+        let trust = crate::tls_trust::TrustFields::parse(obj)?;
+
         // TLS: QUIC TLS is inherent to the protocol; plaintext is a
         // contradiction (Trojan precedent). Raw-value match: a non-bool
         // `tls` fails closed (no silent type downgrade).
@@ -457,6 +474,7 @@ impl Hysteria2NodeSpec {
             hop,
             realm,
             ech,
+            trust,
             target,
         })
     }
@@ -1160,45 +1178,6 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Шейп `fingerprint` — паритет mihomo `NewFingerprintVerifier`
-/// (ошибка на загрузке конфига при ЛЮБОЙ схеме): браузерные ключи
-/// отклоняются; порядок операций паритета — `TrimSpace(Replace(s,
-/// ":", ""))` (сначала срезание ':', потом трим); далее hex-декод
-/// (смешанный регистр, чётная длина) → ровно 32 байта (SHA-256).
-fn fingerprint_shape_ok(fp: &str) -> bool {
-    // Браузерные ключи (паритет: референс отклоняет — сообщение
-    // сбивчивое, но отклонение — поведение).
-    if matches!(
-        fp,
-        "chrome"
-            | "firefox"
-            | "safari"
-            | "ios"
-            | "android"
-            | "edge"
-            | "360"
-            | "qq"
-            | "random"
-            | "randomized"
-    ) {
-        return false;
-    }
-    // Порядок паритета: Replace(':') → TrimSpace.
-    let without_colons: String = fp.chars().filter(|&c| c != ':').collect();
-    let cleaned = without_colons.trim();
-    let bytes = cleaned.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return false; // нечётная длина → ошибка декода.
-    }
-    if !bytes
-        .chunks(2)
-        .all(|c| c[0].is_ascii_hexdigit() && c[1].is_ascii_hexdigit())
-    {
-        return false;
-    }
-    bytes.len() / 2 == 32
-}
-
 /// userinfo-валидация — паритет `validUserinfo` (набор символов) +
 /// процент-формат (`unescape` encodeUserPassword: `%XX` — две
 /// hex-цифры; ASCII-ограничения, как у хоста, НЕТ).
@@ -1555,21 +1534,26 @@ async fn resolve_realm_endpoints(
 
 /// Собрать TLS-конфиг дата-плоскости Hysteria2 (D-A4.4-4): браузерный
 /// профиль (порядки шифров/расширений) + ECH-режим (если `ech-opts`
-/// активен). Прод-путь вызывающей стороны: системный траст-стек
-/// ([`aeris_tls::system_client_config_with_ech`]); ECH входит в
+/// активен) + TLS-trust поля верхнего уровня (срез 12-40b, C6 —
+/// модуль `tls_trust`: пин/имя/skip-верификатор + mTLS-пара —
+/// паритет `GetTLSConfig`; инертны при отсутствии).
+///
+/// Прод-путь вызывающей стороны: системный траст-стек
+/// ([`aeris_tls::system_client_config_with_trust`]); ECH входит в
 /// КОНСТРУКЦИЮ конфига (пост-фактум-инъекция невозможна в форке —
 /// D-A4.4-4). Контракт `connect_hysteria2*` НЕ меняется — вызывающая
 /// сторона передаёт конфиг как прежде.
 ///
 /// Имя DNS-вопроса динамического пути (D-A4.4-2):
 /// `query-server-name ?? sni ?? server` (паритет mihomo
-/// `tlsConfig.ServerName` = sni ?? host).
+/// `tlsConfig.ServerName` = sni ?? host); то же имя — имя сверки
+/// пина ([`crate::tls_trust`]).
 ///
 /// # Errors
 /// Ошибки [`resolve_ech_mode`] (см. там) + [`aeris_tls::Error`]
-/// (траст-стоп/сборка) → [`ConnectError::Tls`] (единаый TLS-вариант
-/// `ConnectError`; сообщение несёт категорию ошибки сборки, без
-/// секретов).
+/// (траст-стоп/сборка) + [`crate::tls_trust`] (траст-механизм) →
+/// [`ConnectError::Tls`] (единаый TLS-вариант `ConnectError`;
+/// сообщение несёт категорию ошибки сборки, без секретов).
 pub async fn hysteria2_client_tls(
     spec: &Hysteria2NodeSpec,
     profile: Option<&aeris_tls::BrowserProfile>,
@@ -1577,7 +1561,10 @@ pub async fn hysteria2_client_tls(
 ) -> Result<Arc<ClientConfig>, ConnectError> {
     let fallback = spec.server_name.as_deref().unwrap_or(&spec.server);
     let ech_mode = resolve_ech_mode(spec.ech.as_ref(), fallback).await?;
-    aeris_tls::system_client_config_with_ech(profile, shuffle, ech_mode)
+    // C6: trust-поля верхнего уровня (имя сверки пина = SNI-фолбэк —
+    // паритет `GetTLSConfig`: state.ServerName).
+    let trust = crate::tls_trust::build_trust(&spec.trust, fallback)?;
+    aeris_tls::system_client_config_with_trust(profile, shuffle, ech_mode, trust)
         .map(Arc::new)
         .map_err(|e| ConnectError::Tls(std::io::Error::other(e.to_string())))
 }
@@ -3395,5 +3382,79 @@ mod tests {
             vec![std::net::SocketAddr::from(([127, 0, 0, 1], 443))]
         );
         assert!(stun.is_empty());
+    }
+
+    // --- C6 (срез 12-40b): TLS-trust поля верхнего уровня спеки
+    // (паритет mihomo `component/ca` — `crate::tls_trust`).
+
+    /// Валидный 32-байтный SHA-256 пин (64 hex-нуля).
+    const C6_FP32: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// Trust-ключи разобраны через `from_proxy_json` (шейп/загрузка
+    /// пары — на разборе конфига; паритет Go `GetTLSConfig`).
+    #[test]
+    fn c6_trust_fields_parse() {
+        // skip-cert-verify: строгий bool.
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "skip-cert-verify": true })),
+            target(),
+        )
+        .expect("ок");
+        assert!(spec.trust.skip_cert_verify);
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "skip-cert-verify": "yes" })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        // fingerprint: браузерный ключ отклонён на разборе (шейп-гейт
+        // `NewFingerprintVerifier`); валидный hex принят.
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "fingerprint": "safari" })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "fingerprint": C6_FP32 })),
+            target(),
+        )
+        .expect("ок");
+        assert_eq!(spec.trust.fingerprint, Some([0u8; 32]));
+        // mTLS-пара + несовпадение ключа сертификату (паритет
+        // Go `X509KeyPair` — падение на загрузке конфига).
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["test.example".to_owned()]).expect("rcgen");
+        let key_b = rcgen::KeyPair::generate().expect("rcgen key");
+        let err = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({
+                "certificate": certified.cert.pem(),
+                "private-key": key_b.serialize_pem(),
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::Tls(_)));
+    }
+
+    /// TLS-билдер с trust-полями (пин + mTLS-пара) → конфиг собран
+    /// (ECH-путь инертен — без `ech-opts` DNS не трогается).
+    #[tokio::test]
+    async fn c6_hysteria2_client_tls_builds_with_trust() {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["test.example".to_owned()]).expect("rcgen");
+        let spec = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({
+                "fingerprint": C6_FP32,
+                "certificate": certified.cert.pem(),
+                "private-key": certified.signing_key.serialize_pem(),
+            })),
+            target(),
+        )
+        .expect("parse");
+        let tls = hysteria2_client_tls(&spec, None, false)
+            .await
+            .expect("build");
+        assert!(tls.enable_sni);
     }
 }

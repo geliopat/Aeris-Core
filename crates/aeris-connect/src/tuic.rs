@@ -289,6 +289,15 @@ pub struct TuicNodeSpec {
     /// `udp-over-stream-version` эффективное (валидирован, инертен —
     /// D-A5-5: 0→1, {1,2} валидны, иное отклонено на разборе).
     pub uot_version: u8,
+    /// TLS-trust поля верхнего уровня (срез 12-40b, дефект C6 —
+    /// паритет mihomo `component/ca`): `skip-cert-verify`/
+    /// `fingerprint`/`name-cert-verify`/`certificate`/`private-key`
+    /// ([`crate::tls_trust`]). Применяются в [`tuic_client_tls`] с
+    /// композицией `disable-sni` (явный trust-верификатор
+    /// приоритетнее skip-верификатора disable-sni — паритет Go
+    /// `VerifyConnection` vs `InsecureSkipVerify`). Инертны при
+    /// отсутствии. `Debug` редуцирует mTLS-пару.
+    pub trust: crate::tls_trust::TrustFields,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -319,6 +328,8 @@ impl std::fmt::Debug for TuicNodeSpec {
             .field("mtu_discovery_disabled", &self.mtu_discovery_disabled)
             .field("datagram_frame", &self.datagram_frame)
             .field("uot_version", &self.uot_version)
+            // TrustFields сам печатает наличия (СЕКРЕТ — §2: mTLS-ключ).
+            .field("trust", &self.trust)
             .field("target", &self.target)
             .finish()
     }
@@ -471,6 +482,11 @@ impl TuicNodeSpec {
         // ech-opts (D-A5-8): общий парсер (паритет A4.4).
         let ech = crate::ech::parse_ech(obj)?;
 
+        // C6 (срез 12-40b): TLS-trust поля верхнего уровня (паритет
+        // `GetTLSConfig`; шейп/загрузка пары — на разборе, как у
+        // референса).
+        let trust = crate::tls_trust::TrustFields::parse(obj)?;
+
         // Feature requests the crate cannot honour (fail-closed, module docs).
         reject_unsupported(obj)?;
 
@@ -505,6 +521,7 @@ impl TuicNodeSpec {
             mtu_discovery_disabled,
             datagram_frame,
             uot_version,
+            trust,
             target,
         })
     }
@@ -814,15 +831,26 @@ pub async fn connect_tuic_tcp(
 /// стороны; прецедент [`crate::hysteria2::hysteria2_client_tls`]):
 /// браузерный профиль (порядки шифров/расширений) + ECH-режим (если
 /// `ech-opts` активен — D-A5-8, общий [`crate::ech`]) + системный
-/// траст-стек (fail-closed).
+/// траст-стек (fail-closed) + TLS-trust поля верхнего уровня
+/// (срез 12-40b, C6 — [`crate::tls_trust`]).
 ///
 /// `disable-sni` (D-A5-4; mihomo tuic.go:230-233): `enable_sni = false`
 /// (SNI-расширение НЕ отправляется — публичное поле форка rustls) +
 /// подмена верификатора на
 /// [`crate::skip_verify::SkipVerifyDelegatedSignatures`] (Go
 /// `InsecureSkipVerify = true`: цепь/имя не проверяются, подписи
-/// делегированы провайдеру). Применяется БЕЗУСЛОВНО после SNI-фолбэка
-/// (переопределяет `sni`-поле — mihomo-семантика).
+/// делегированы провайдеру).
+///
+/// # Композиция с C6 trust-полями (паритет приоритета Go)
+///
+/// Go-конструкция: `GetTLSConfig` ставит `VerifyConnection`
+/// (пин/имя-верификатор) + `InsecureSkipVerify = true`; `disable-sni`
+/// добавляет `ServerName = ""`. Приоритет: `VerifyConnection`
+/// ВЫПОЛНЯЕТСЯ даже при `InsecureSkipVerify` — явный trust-верификатор
+/// (fingerprint/name-cert-verify/skip-cert-verify) ПРИОРИТЕТЕН над
+/// skip-верификатором disable-sni. Имя сверки пина при `disable-sni` —
+/// ПУСТОЕ (паритет `ServerName = ""`: проверка имени пропускается —
+/// паритет x509-пустого DNSName).
 ///
 /// QUIC-параметр транспорт-плоскости `server_name` (крейтовый
 /// `ConnectOptions`) остаётся валидным (quinn требует валидное имя на
@@ -837,8 +865,9 @@ pub async fn connect_tuic_tcp(
 ///
 /// # Errors
 /// Ошибки [`crate::ech::resolve_ech_mode`] (см. там) +
-/// [`aeris_tls::Error`] (траст-стоп/сборка) → [`ConnectError::Tls`]
-/// (сообщение несёт категорию ошибки сборки, без секретов).
+/// [`aeris_tls::Error`] (траст-стоп/сборка) + [`crate::tls_trust`]
+/// (траст-механизм) → [`ConnectError::Tls`] (сообщение несёт
+/// категорию ошибки сборки, без секретов).
 pub async fn tuic_client_tls(
     spec: &TuicNodeSpec,
     profile: Option<&aeris_tls::BrowserProfile>,
@@ -849,20 +878,35 @@ pub async fn tuic_client_tls(
     // host).
     let fallback = spec.server_name.as_deref().unwrap_or(&spec.server);
     let ech_mode = crate::ech::resolve_ech_mode(spec.ech.as_ref(), fallback).await?;
-    let mut tls = aeris_tls::system_client_config_with_ech(profile, shuffle, ech_mode)
+    // C6: trust-поля верхнего уровня. Имя сверки пина при disable-sni
+    // — ПУСТОЕ (паритет Go `ServerName = ""` — проверка имени
+    // пропускается).
+    let verify_name = if spec.disable_sni { "" } else { fallback };
+    let trust = crate::tls_trust::build_trust(&spec.trust, verify_name)?;
+    let mut tls = aeris_tls::system_client_config_with_trust(profile, shuffle, ech_mode, trust)
         .map_err(|e| ConnectError::Tls(std::io::Error::other(e.to_string())))?;
     if spec.disable_sni {
-        // D-A5-4 (паритет tuic.go:230-233): SNI-расширение отключено +
-        // skip-verify (цепь/имя не проверяются, подписи делегированы).
+        // D-A5-4 (паритет tuic.go:230-233): SNI-расширение отключено.
         tls.enable_sni = false;
-        // D-30: провайдер выбирается явно (aws-lc-rs); алгоритмы
-        // подписей — из того же провайдера.
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        tls.dangerous().set_certificate_verifier(Arc::new(
-            crate::skip_verify::SkipVerifyDelegatedSignatures {
-                algorithms: provider.signature_verification_algorithms,
-            },
-        ));
+        // C6-композиция: skip-верификатор disable-sni — только если
+        // явных trust-полей НЕТ (паритет приоритета: Go
+        // `VerifyConnection` выполняется даже при
+        // `InsecureSkipVerify = true` — trust-верификатор
+        // приоритетнее; InsecureSkipVerify disable-sni влияет лишь на
+        // путь дефолтной верификации).
+        let has_trust_verifier = spec.trust.fingerprint.is_some()
+            || spec.trust.name_cert_verify.is_some()
+            || spec.trust.skip_cert_verify;
+        if !has_trust_verifier {
+            // D-30: провайдер выбирается явно (aws-lc-rs); алгоритмы
+            // подписей — из того же провайдера.
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            tls.dangerous().set_certificate_verifier(Arc::new(
+                crate::skip_verify::SkipVerifyDelegatedSignatures {
+                    algorithms: provider.signature_verification_algorithms,
+                },
+            ));
+        }
     }
     Ok(Arc::new(tls))
 }
@@ -1771,6 +1815,88 @@ mod tests {
                 "disable-sni": true,
                 "ech-opts": { "enable": true, "config": config_b64 }
             })),
+            target(),
+        )
+        .expect("parse");
+        let tls = tuic_client_tls(&spec, None, false).await.expect("build");
+        assert!(!tls.enable_sni);
+    }
+
+    // --- C6 (срез 12-40b): TLS-trust поля верхнего уровня спеки
+    // (паритет mihomo `component/ca` — `crate::tls_trust`).
+
+    /// Валидный 32-байтный SHA-256 пин (64 hex-нуля).
+    const C6_FP32: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// Trust-ключи разобраны через `from_proxy_json` (шейп/загрузка
+    /// пары — на разборе конфига; паритет Go `GetTLSConfig`).
+    #[test]
+    fn c6_trust_fields_parse() {
+        // skip-cert-verify: строгий bool.
+        let spec = TuicNodeSpec::from_proxy_json(
+            &tuic_json(json!({ "skip-cert-verify": true })),
+            target(),
+        )
+        .expect("ок");
+        assert!(spec.trust.skip_cert_verify);
+        let err =
+            TuicNodeSpec::from_proxy_json(&tuic_json(json!({ "skip-cert-verify": 1 })), target())
+                .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        // fingerprint: браузерный ключ отклонён на разборе; валидный
+        // hex принят.
+        let err = TuicNodeSpec::from_proxy_json(
+            &tuic_json(json!({ "fingerprint": "firefox" })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::InvalidField(_)));
+        let spec =
+            TuicNodeSpec::from_proxy_json(&tuic_json(json!({ "fingerprint": C6_FP32 })), target())
+                .expect("ок");
+        assert_eq!(spec.trust.fingerprint, Some([0u8; 32]));
+        // mTLS-пара + несовпадение ключа сертификату (паритет
+        // Go `X509KeyPair` — падение на загрузке конфига).
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["test.example".to_owned()]).expect("rcgen");
+        let key_b = rcgen::KeyPair::generate().expect("rcgen key");
+        let err = TuicNodeSpec::from_proxy_json(
+            &tuic_json(json!({
+                "certificate": certified.cert.pem(),
+                "private-key": key_b.serialize_pem(),
+            })),
+            target(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectError::Tls(_)));
+    }
+
+    /// TLS-билдер с trust-полями (пин + mTLS-пара) → конфиг собран.
+    #[tokio::test]
+    async fn c6_tuic_client_tls_builds_with_trust() {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["test.example".to_owned()]).expect("rcgen");
+        let spec = TuicNodeSpec::from_proxy_json(
+            &tuic_json(json!({
+                "fingerprint": C6_FP32,
+                "certificate": certified.cert.pem(),
+                "private-key": certified.signing_key.serialize_pem(),
+            })),
+            target(),
+        )
+        .expect("parse");
+        let tls = tuic_client_tls(&spec, None, false).await.expect("build");
+        assert!(tls.enable_sni);
+    }
+
+    /// Композиция `disable-sni` + trust-поля (паритет приоритета Go:
+    /// `VerifyConnection` выполняется даже при `InsecureSkipVerify` —
+    /// явный trust-верификатор приоритетнее skip-верификатора
+    /// disable-sni): билд успешен, SNI-расширение отключено.
+    #[tokio::test]
+    async fn c6_tuic_client_tls_disable_sni_with_trust_builds() {
+        let spec = TuicNodeSpec::from_proxy_json(
+            &tuic_json(json!({ "disable-sni": true, "fingerprint": C6_FP32 })),
             target(),
         )
         .expect("parse");

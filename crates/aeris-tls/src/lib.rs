@@ -22,6 +22,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 
 use rustls::{ClientConfig, ExtensionType};
 
@@ -236,6 +237,7 @@ pub fn system_client_config_with_ech(
             Some(mode) => VersionPlan::Ech(mode),
             None => VersionPlan::Default,
         },
+        None,
     )
 }
 
@@ -256,7 +258,115 @@ pub fn system_client_config_tls12(
     profile: Option<&fingerprints::BrowserProfile>,
     shuffle: bool,
 ) -> Result<ClientConfig> {
-    build_client_config(profile, shuffle, VersionPlan::Tls12Only)
+    build_client_config(profile, shuffle, VersionPlan::Tls12Only, None)
+}
+
+/// TLS 1.2-only variant WITH the C6 trust seam (срез 12-40b): identical
+/// to [`system_client_config_tls12`] plus the caller-supplied trust
+/// override (shadow-tls v1 camouflage handshake carries the same trust
+/// fields as the data path — мihomo `GetTLSConfig` строит один
+/// TLSConfig для опции узла). `None` = историческое поведение.
+pub fn system_client_config_tls12_with_trust(
+    profile: Option<&fingerprints::BrowserProfile>,
+    shuffle: bool,
+    trust: Option<Trust>,
+) -> Result<ClientConfig> {
+    build_client_config(profile, shuffle, VersionPlan::Tls12Only, trust)
+}
+
+/// A TLS trust override (срез 12-40b, C6 — паритет mihomo
+/// `component/ca/config.go::GetTLSConfig`): кастомный верификатор
+/// сертификата сервера (пин `fingerprint` / `name-cert-verify` /
+/// `skip-cert-verify`) и/или клиентская mTLS-пара (`certificate` +
+/// `private-key`).
+///
+/// Both fields are caller-supplied already-built mechanisms: this crate
+/// never decodes PEM or builds verifiers itself (the connect layer owns
+/// parsing/shape — audited-crate boundary; `aeris-connect/Cargo.toml`
+/// "adds no new crypto"). `None` (в конструкторе
+/// [`system_client_config_with_trust`]) keeps the historic behaviour
+/// exactly (system roots + no client auth — every existing constructor
+/// delegates with `None`).
+///
+/// `Trust` не `Clone` (верификатор — `Arc<dyn>`, пара — `Arc`):
+/// конструкторы принимают владение; `Arc`-совладение пары позволяет
+/// диспетчеру навешивать ОДНУ И ТУ ЖЕ пару на каждый собранный конфиг.
+///
+/// Parity note (mihomo `GetTLSConfig`): when a custom verifier is set,
+/// Go also sets `InsecureSkipVerify = true` — the standard verifier is
+/// bypassed entirely; the fork surface mirrors it via
+/// [`ClientConfig::dangerous()`] / the builder's
+/// `dangerous().with_custom_certificate_verifier`.
+pub struct Trust {
+    /// Custom server-certificate verifier (ownership: caller — the fork
+    /// config holds the verifier by `Arc` internally).
+    verifier: Option<Arc<dyn rustls::client::danger::ServerCertVerifier>>,
+    /// Client authentication: a PRE-BUILT [`rustls::sign::CertifiedKey`]
+    /// — the connect layer loads the PEM pair (strings first, then
+    /// home/SAFE_PATHS-guarded paths — parity mihomo
+    /// `component/ca/keypair.go`) and runs the provider key/cert
+    /// consistency check (`CertifiedKey::from_der` — parity Go
+    /// `X509KeyPair`) AT CONFIG-PARSE TIME, so a mismatched pair fails
+    /// the config load exactly like the reference.
+    client_pair: Option<Arc<rustls::sign::CertifiedKey>>,
+}
+
+impl Trust {
+    /// A trust override carrying ONLY a custom server-certificate
+    /// verifier (the system root store stays unused by verification —
+    /// parity: Go `VerifyConnection` + `InsecureSkipVerify = true`).
+    #[must_use]
+    pub fn with_verifier(verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>) -> Self {
+        Self {
+            verifier: Some(verifier),
+            client_pair: None,
+        }
+    }
+
+    /// A trust override carrying ONLY a client mTLS pair (verification
+    /// stays on the system store). The key must be pre-built by the
+    /// caller (`CertifiedKey::from_der` — key/cert consistency already
+    /// checked at config-parse time).
+    #[must_use]
+    pub fn with_client_pair(certified: Arc<rustls::sign::CertifiedKey>) -> Self {
+        Self {
+            verifier: None,
+            client_pair: Some(certified),
+        }
+    }
+
+    /// A trust override carrying BOTH mechanisms (mihomo composes them
+    /// independently: `VerifyConnection` + `GetClientCertificate`).
+    #[must_use]
+    pub fn with_all(
+        verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+        certified: Arc<rustls::sign::CertifiedKey>,
+    ) -> Self {
+        Self {
+            verifier: Some(verifier),
+            client_pair: Some(certified),
+        }
+    }
+}
+
+/// Trust-aware variant (срез 12-40b, C6): `trust` overrides the
+/// server-certificate verifier and/or attaches the client mTLS pair;
+/// `None` keeps the historic behaviour exactly (thin delegate).
+pub fn system_client_config_with_trust(
+    profile: Option<&fingerprints::BrowserProfile>,
+    shuffle: bool,
+    ech: Option<rustls::client::EchMode>,
+    trust: Option<Trust>,
+) -> Result<ClientConfig> {
+    build_client_config(
+        profile,
+        shuffle,
+        match ech {
+            Some(mode) => VersionPlan::Ech(mode),
+            None => VersionPlan::Default,
+        },
+        trust,
+    )
 }
 
 /// Protocol-version selection for the shared client-config builder
@@ -279,6 +389,7 @@ fn build_client_config(
     profile: Option<&fingerprints::BrowserProfile>,
     shuffle: bool,
     plan: VersionPlan,
+    trust: Option<Trust>,
 ) -> Result<ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
@@ -318,7 +429,8 @@ fn build_client_config(
         None => apply_chromium_cipher_order(&mut provider),
     }
 
-    let builder = ClientConfig::builder_with_provider(std::sync::Arc::new(provider));
+    let provider = std::sync::Arc::new(provider);
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider));
     // A4.4: ECH pins TLS 1.3 only (fork `with_ech` contract); A7-3: the
     // TLS 1.2 pin replaces the safe default range for shadow-tls v1;
     // without a plan the safe default version range is kept.
@@ -338,6 +450,24 @@ fn build_client_config(
             })?,
     };
     let mut config = builder.with_root_certificates(roots).with_no_client_auth();
+    // Trust-шов (срез 12-40b, C6): кастомный верификатор и/или
+    // клиентская mTLS-пара (паритет mihomo `GetTLSConfig`:
+    // `VerifyConnection`/`InsecureSkipVerify` + `GetClientCertificate`).
+    // mTLS-пара приходит ГОТОВОЙ (`Arc<CertifiedKey>` — собрана
+    // диспетчером на этапе парсинга конфига через `CertifiedKey::from_der`
+    // — паритет Go `X509KeyPair`: соответствие ключа сертификату
+    // проверяется на загрузке конфига); верификатор — пост-билдовый шов
+    // форка (`dangerous().set_certificate_verifier`, прецедент
+    // `aeris-connect/src/tuic.rs` disable-sni).
+    if let Some(trust) = trust {
+        if let Some(certified) = trust.client_pair {
+            config.client_auth_cert_resolver =
+                std::sync::Arc::new(rustls::sign::SingleCertAndKey::from(certified));
+        }
+        if let Some(verifier) = trust.verifier {
+            config.dangerous().set_certificate_verifier(verifier);
+        }
+    }
     match profile.and_then(|p| p.extension_order) {
         Some(order) => {
             let mut shuffled = order.to_vec();
