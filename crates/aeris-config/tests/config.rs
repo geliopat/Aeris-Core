@@ -827,6 +827,11 @@ fn accepts_mihomo_rule_options_without_rewriting_rules() {
 
 #[test]
 fn rejects_unrecognized_or_misplaced_options_for_checked_rules() {
+    // Deliberate strictness (окончательное решение владельца 30.12,
+    // D-63, срез 12-29 / C16):
+    // the reference ignores irrelevant `no-resolve`/`src` options on
+    // DOMAIN/GEOSITE/PROCESS-* rules, and the Aeris routing layer accepts
+    // them; the config gate rejects them here, fail-closed. PARITY §5.
     for rule in [
         "DOMAIN,example.org,DIRECT,unexpected,garbage",
         "domain,example.org,DIRECT,no-resolve",

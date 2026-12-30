@@ -104,6 +104,32 @@
 | sub-rules | ✅ | ✅ уровень правила закрыт (этап 8, аудит D-43): `Rule::SubRule` + скан сета с паритетом `matchSubRules`, предупреждения `SubRuleSetMissing`/`SubRuleCycle` (циклы — паритет `verifySubRule`) | форма секции `sub-rules:` в RawConfig — ЗАКРЫТА 11-6 (D-46 аудит: паритет config.go:459/1037-1097; форма РОВНО как адаптер 11-1a — пины целы; расхождение задокументировано: кривые sub-rules ранее молча пропускались структурным гейтом — теперь отказ; грамматика правил (SUB-RULE-ссылки/циклы) — на компиляции) |
 | Rematch / rematch-провайдеры | ✅ | ❌ (аудит D-43: `REMATCH-NAME` — в `DEFERRED_REFERENCE_TYPES`, инертный `Unsupported`; rematch-провайдеры не парсятся) | вне утверждённого подмножества (CONFIGURATION §6); D-34-мониторинг (новые matcher — согласование синтаксиса) |
 
+**Строгость гейта — три намеренные дивергенции (срез 12-29, окончательное
+решение владельца 30.12, [D-63](DECISIONS.md)).**
+Гейт `aeris-config` намеренно строже эталона в трёх местах; профиль владельца
+ни одной из этих форм НЕ использует (сверено по `profile_test_copy.yaml`):
+
+1. **C12/C13 — COMPATIBLE/PASS-RULE как цели.** `BUILTINS` (`aeris-config`) —
+   закрытый набор DIRECT/REJECT/REJECT-DROP/PASS/GLOBAL/ZAPRET/DIRECT-NO-ZAPRET.
+   Эталон дополнительно резолвит `COMPATIBLE` (псевдо-цель членства групп);
+   `PASS-RULE` поддержан роутингом Aeris как маркер под-правила
+   (`aeris-routing::rule::PASS_RULE_MARKER`), но гейт отвергает обе формы как
+   цель. Добавление COMPATIBLE в BUILTINS небезопасно: рантайм-резолв
+   `builtin_outcome` (`aeris-core::tun_pipeline`) его не делает — цель уходит
+   в диал как имя прокси и падает. Граница — fail-closed; полный паритет
+   требует резолва COMPATIBLE на рантайме.
+2. **C16 — опции `no-resolve`/`src`.** Гейт принимает их только у типов, где
+   они семантически значимы (IP-CIDR/CIDR6, GEOIP, IP-ASN/SRC-IP-ASN,
+   RULE-SET); у DOMAIN/GEOSITE/PROCESS-* — отказ (эталон нерелевантные опции
+   игнорирует, роутинг-слой Aeris их принимает; тест
+   `rejects_unrecognized_or_misplaced_options_for_checked_rules` кодирует эту
+   строгость как намеренную).
+3. **C5 — слабые целые.** Гейт требует строгих целых для
+   `port`/`interval`/`timeout`/`tolerance` (`aeris-config::port`,
+   `check_group_health`); декодер эталона слаботипизирован и коэрсит
+   числовые строки. Strict-shape-прецедент задокументирован в `aeris-config`
+   (null читается как отсутствие, неверный тип — отказ).
+
 ## 6. Верхнеуровневый YAML (RawConfig)
 
 Сверено: все 60+ ключей `RawConfig` Mihomo `af0c8cd6` зафиксированы в инвентаре
