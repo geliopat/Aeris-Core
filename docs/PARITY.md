@@ -92,6 +92,26 @@
 | Sniffer | ✅ | 🟡 влит (этап 7): SNI из TLS ClientHello + Host из HTTP/1.x (ECH-хеллоу → None — задокументированное ограничение); QUIC-сниффинг (п.19: RFC 9001 §5.2–5.4, интероп-гейт quinn-proto `=0.11.19`, живой матрикс 3/3) | форма секции `sniffer:` в RawConfig — ЗАКРЫТА 11-6 (D-46 аудит: паритет RawSniffer config.go:377-395 + RawSniffingConfig :392-395; эталонный отказ на неизвестные протоколы sniff-карты — TLS/HTTP/QUIC, fail-closed регистронезависимо; CHECKED); серверный Initial (stateful DCID) — ПЕРЕВЯЗКА D-46 («этап 9+» неоднозначна → этап 12 или решение владельца); рантайм-применение сниффера — ЗАКРЫТО 12-16 (семантический маппер `sniffer_config` + шов пайплайна `with_sniffer`: TLS SNI / HTTP Host (TCP-накопление, бюджет 8192) + QUIC клиентский Initial; домен НИКОГДА не выдумывается; `geoip:`/`rule-set:` — честный перенос с предупреждением; REPORTED-поля (`override-destination`/`force-dns-mapping`/`parse-pure-ip`) — дивергенция «KEEPs dst» dns_pipeline.rs:52-55; хвост серверного Initial — D-46, ОТЛОЖЕН до закрытия этапа 12 (решение владельца 30.12); порт-списки (`port-whitelist`/`sniff.*.ports`) — скаляр-строкификация паритета go-yaml v3 (12-19, находка реального профиля FlClashX 30.12: целые элементы `- 80`; дивергенции >65535/`N,M`-в-элементе/пробельный — задокументированы в `port_scalar_list`)) |
 |_hosts / use-hosts / use-system-hosts / lan | ✅ | 🟡 **закрыто P3-A (24.12)** в части hosts: hosts-приоритет (конфиг) + слой системного hosts-файла (`%SystemRoot%\System32\drivers\etc\hosts`: кэш 5 с + ревалидация mtime/size, `#`-комментарии, ASCII-lowercase + срезка завершающей точки, отсутствие/недоступность файла — слой молча отсутствует); гейты `use-hosts`/`use-system-hosts` (дефолт true) + env `DISABLE_SYSTEM_HOSTS` (`strconv.ParseBool`-совместимость), shape-проверка в `aeris-config`; упрощение: первый адрес записи (эталон рандомизирует) | `lan`-ветвь и рантайм-проводка движка — ЗАКРЫТЫ (D-46 аудит: этап 11 — инъекция LAN-адресов хоста для маркера `lan` (11-2a `dns_config`, D-54 шов; `lan` без подходящего адреса — отказ) + `with_system_hosts` под двойным гейтом (11-2b) + host-feed в пайплайне (11-2c/11-3a)) |
 
+**Дефолты DNS (срез 12-30, паритет-кандидаты разведок 2.1/2.2).**
+1. **`fake-ip-filter` дефолт — ФИКС (паритет).** При ОТСУТСТВИИ ключа Aeris
+   давал пустой список, эталон сохраняет три MS NCSI/ConnectTest-хоста
+   (config.go:533-537) — от них зависит сетевое обнаружение Windows в
+   fake-ip-режиме. Маппер теперь инъектирует дефолт эталона
+   (`aeris-core::dns_config::fake_ip_filter_default`); явный null по-прежнему
+   читается как пусто (паритет `string_list` FlClashX); дефолт держится и при
+   полном отсутствии секции `dns:` (эталон заполняет DefaultRawConfig до
+   наложения YAML). Профиль владельца задаёт 33 записи явно (включая
+   `+.msftncsi.com`/`+.msftconnecttest.com`) — поведение профиля не меняется.
+2. **`fallback-filter.geoip` дефолт — дивергенция задокументирована,
+   инъекция ОТЛОЖЕНА.** Дефолт эталона `true`/`CN` (config.go:517-522),
+   Aeris — `false`. Инъекция НЕБЕЗОПАСНА: `geoip_code` рантаймом НЕ
+   потребляется (хранится, `aeris-dns::policy`), а `geoip_enabled=true`
+   переворачивает `fallback_filter_gated` (→ `fallback_allowed=false` в
+   `ResolutionPlan::Chain`) без реального гео-фильтра — фолбэк перестал бы
+   работать при отказе. Инъекция — вместе с срезом рантайм-потребления
+   fallback-filter geoip. Профиль владельца задаёт `geoip: false` явно —
+   влияния нет.
+
 ## 5. Маршрутизация / группы / провайдеры
 
 | Фича | Mihomo | Aeris | Этап |

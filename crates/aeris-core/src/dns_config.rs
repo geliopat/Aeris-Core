@@ -283,7 +283,17 @@ pub fn map_dns_config(
     // gate validates only under fake-ip mode, the mapper is stricter
     // standalone by design).
     raw.fake_ip_range = want_fake_ip_range(dns)?;
-    raw.fake_ip_filter = want_string_list(dns, "fake-ip-filter", "dns.fake-ip-filter", &[])?;
+    // fake-ip-filter: ABSENT keeps the reference default (three MS
+    // NCSI/ConnectTest hosts, config.go:533-537 — срез 12-30) so
+    // Windows network detection keeps working under fake-ip mode; an
+    // explicit null still reads as empty (the FlClashX string_list
+    // parity inside want_string_list).
+    raw.fake_ip_filter = want_string_list(
+        dns,
+        "fake-ip-filter",
+        "dns.fake-ip-filter",
+        &fake_ip_filter_default(),
+    )?;
     raw.fake_ip_ttl = want_u32(dns, "fake-ip-ttl", "dns.fake-ip-ttl", raw.fake_ip_ttl)?;
 
     // The bool gates (the null discipline per the gate parity:
@@ -421,6 +431,21 @@ fn want_string_list(
             .collect(),
         Some(_) => Err(invalid(path, "expected a list of strings")),
     }
+}
+
+/// Reference `fake-ip-filter` default (mihomo DefaultRawConfig
+/// config.go:533-537): the three MS NCSI/ConnectTest hosts. Injected
+/// only when the key is ABSENT (срез 12-30); an explicit null reads
+/// as empty (the FlClashX string_list parity).
+fn fake_ip_filter_default() -> Vec<String> {
+    [
+        "dns.msftncsi.com",
+        "www.msftncsi.com",
+        "www.msftconnecttest.com",
+    ]
+    .iter()
+    .map(|host| (*host).to_owned())
+    .collect()
 }
 
 /// An optional string field: absent/null reads as `None`; a present
@@ -867,7 +892,16 @@ hosts:
     #[test]
     fn absent_sections_give_reference_defaults() {
         let mapping = map_dns_config(None, None, &[]).expect("absent sections map");
-        assert_eq!(mapping.raw, RawDnsConfig::default());
+        // The RawDnsConfig::default anchor (config.go:508-539 parity),
+        // срез 12-30 refinement: the reference keeps the three MS
+        // fake-ip-filter hosts even with the dns section ABSENT —
+        // DefaultRawConfig is filled before the user YAML unmarshals
+        // on top; only an explicit null clears the list.
+        let expected = RawDnsConfig {
+            fake_ip_filter: fake_ip_filter_default(),
+            ..RawDnsConfig::default()
+        };
+        assert_eq!(mapping.raw, expected);
         assert!(!mapping.enabled);
         assert!(mapping.warnings.is_empty());
     }
@@ -1252,6 +1286,36 @@ hosts:
         // null SECTION case rides the accessor — as_object yields None).
         let section = json_map(r#"{"static.test": null}"#);
         assert!(map_dns_config(None, Some(&section), &[]).is_err());
+    }
+
+    #[test]
+    fn fake_ip_filter_absent_keeps_the_reference_default() {
+        // Срез 12-30 (паритет-кандидат C6-TUN): ABSENT keeps the
+        // reference default (three MS NCSI/ConnectTest hosts,
+        // config.go:533-537) — Windows network detection keeps
+        // working under fake-ip mode without an explicit filter.
+        let section = json_map(r#"{"nameserver": "1.1.1.1"}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert_eq!(
+            mapping.raw.fake_ip_filter,
+            vec![
+                "dns.msftncsi.com".to_owned(),
+                "www.msftncsi.com".to_owned(),
+                "www.msftconnecttest.com".to_owned()
+            ]
+        );
+        // An explicit null still reads as empty (FlClashX parity).
+        let section = json_map(r#"{"nameserver": "1.1.1.1", "fake-ip-filter": null}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert!(mapping.raw.fake_ip_filter.is_empty());
+        // An explicit list is unchanged.
+        let section =
+            json_map(r#"{"nameserver": "1.1.1.1", "fake-ip-filter": ["filtered.example"]}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert_eq!(
+            mapping.raw.fake_ip_filter,
+            vec!["filtered.example".to_owned()]
+        );
     }
 
     // ===== the deferral warnings =====

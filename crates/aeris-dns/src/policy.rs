@@ -412,7 +412,9 @@ pub struct RawDnsConfig {
     pub enhanced_mode: String,
     /// `fake-ip-range` (empty string = reference default 198.18.0.1/16).
     pub fake_ip_range: String,
-    /// `fake-ip-filter` entries (reference default: empty).
+    /// `fake-ip-filter` entries (the mapping layer injects the
+    /// reference default — three MS NCSI/ConnectTest hosts — when the
+    /// key is absent; an explicit null reads as empty; срез 12-30).
     pub fake_ip_filter: Vec<String>,
     /// `fake-ip-ttl` seconds for synthetic answers (reference minimum 1).
     pub fake_ip_ttl: u32,
