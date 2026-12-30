@@ -1169,14 +1169,19 @@ fn profile_requires_reference_boolean_spellings() {
 }
 
 #[test]
-fn strict_booleans_align_with_the_reference() {
-    // allow-lan is a bool field: only the reference spellings are accepted.
+fn strict_booleans_reject_yaml11_spellings_a_deliberate_divergence() {
+    // Documented divergence (owner decision 30.12): the reference decoder
+    // ACCEPTS YAML 1.1 spellings in typed bool fields — go-yaml v3
+    // resolve.go yields a STRING for `yes`/`on`, then decode.go:683-693
+    // converts it to bool when the target is a typed bool. Aeris keeps
+    // strict fail-closed booleans (YAML 1.2 core spellings only), so it is
+    // DELIBERATELY STRICTER than the reference here. allow-lan is a bool.
     assert!(parse("mode: rule\nallow-lan: true\n").check().is_ok());
     assert!(parse("mode: rule\nallow-lan: FALSE\n").check().is_ok());
     assert!(parse("mode: rule\nallow-lan: yes\n").check().is_err());
     assert!(parse("mode: rule\nallow-lan: on\n").check().is_err());
-    // A string field holding a bool-like word is a string to the reference and
-    // is now accepted (the decoder used to turn it into a boolean).
+    // A bool-like word in a STRING field stays a string in both the
+    // reference and Aeris (accepted; the decoder used to boolify it).
     assert!(parse("mode: rule\nexternal-ui: yes\n").check().is_ok());
 }
 

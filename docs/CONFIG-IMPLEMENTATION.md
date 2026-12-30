@@ -68,9 +68,9 @@ The configured decoder (bounded budget, unsupported tags rejected, non-finite fl
 | Merge `<<` | Expanded | Expanded (`MergeKeyPolicy::Merge` default) | No |
 | Aliases | Supported | Supported within budget | No |
 
-**Verdict (D-26 application)**: keep serde-saphyr 2.2.0. It meets the hard requirements: original byte preservation (the source text is kept separately and never re-serialized), bounded budgets, duplicate-key and unsupported-tag rejection, redaction-safe errors, and merge/alias handling that matches the reference. Two decoder options are required for full scalar parity with the pinned reference; both are enabled in stage 2.2 together with the `profile` section check (D-28):
+**Verdict (D-26 application)**: keep serde-saphyr 2.2.0. It meets the hard requirements: original byte preservation (the source text is kept separately and never re-serialized), bounded budgets, duplicate-key and unsupported-tag rejection, redaction-safe errors, and merge/alias handling that matches the reference. Two decoder options are required for scalar parity with the pinned reference (typed bool fields carry one deliberate stricter divergence — see item 1); both are enabled in stage 2.2 together with the `profile` section check (D-28):
 
-1. `strict_booleans = true` — restricts boolean resolution to the YAML 1.2 core spellings, exactly the go-yaml v3 table. This fixes the `profile` scalar class and every bool field in both directions, without touching the shared decoding path for other types.
+1. `strict_booleans = true` — restricts boolean resolution to the YAML 1.2 core spellings (`true`/`false` only). This aligns the `profile` scalar class and the string-field case (a bool-like word in a string field stays a string, e.g. `external-ui: yes`). Deliberate divergence (owner decision 30.12): for typed bool fields this is NOT exact parity — go-yaml v3 resolve.go yields a STRING for `yes`/`on`, but decode.go:683-693 converts it to bool for a typed-bool target, so the reference ACCEPTS `allow-lan: yes` while Aeris (fail-closed) rejects it; Aeris is intentionally stricter here.
 2. `legacy_octal_numbers = true` — resolves leading-zero integers as octal, like go-yaml v3 `ParseInt` base 0.
 
 Both preserve: original bytes, limits, error format, rule order, and snapshot semantics.
