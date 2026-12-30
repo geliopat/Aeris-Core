@@ -478,6 +478,7 @@ mod tests {
             tls: Arc::new(|| Err("no tls in unit test".to_owned())),
             cache: DnsCache::new(),
             system_hosts: None,
+            endpoint_router: None,
         }
     }
 
@@ -688,6 +689,7 @@ mod tests {
                 tls,
                 cache: DnsCache::new(),
                 system_hosts: None,
+                endpoint_router: None,
             },
         )
         .expect("build");

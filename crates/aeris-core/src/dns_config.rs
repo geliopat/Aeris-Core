@@ -109,9 +109,11 @@
 //!   keys (nameserver config.go:529-532; default-nameserver
 //!   :523-528 — the 12-30 fake-ip-filter precedent); an explicit
 //!   null/empty list stays empty and then refuses. The
-//!   respect-rules/proxy-server-nameserver validation (:1423-1425)
-//!   stays DEFERRED with its keys (inert in Aeris — REPORTED
-//!   warnings only).
+//!   respect-rules/proxy-server-nameserver validation (:1423-1425 —
+//!   срез 12-38b): the EMPTINESS gate is LIVE (respect-rules on +
+//!   ключ absent/null/пустой список → отказ); the key VALUE stays
+//!   deferred (гейт читает сырую секцию — значение не парсится,
+//!   дисциплина ключ-идентичности).
 //!
 //! # Failure discipline
 //!
@@ -385,6 +387,27 @@ pub fn map_dns_config_with_policy_order(
         raw.use_system_hosts,
     )?;
     raw.dnssec = want_bool(dns, "dnssec", "dns.dnssec", raw.dnssec)?;
+
+    // The respect-rules cross-gate (:1423-1425 — D9/D-66 п.2, срез
+    // 12-38b): respect-rules ON + proxy-server-nameserver ПУСТОЙ →
+    // отказ. Ключ ОТЛОЖЕН (значение в RawDnsConfig не едет), но
+    // пустота гейта видна из сырой секции: absent/null/пустой список
+    // → отказ; список ≥1 непустого элемента (или голый скаляр —
+    // Aeris-терпимость скаляров) → проход (само значение — отложено,
+    // дисциплина ключ-идентичности).
+    if raw.respect_rules {
+        let empty = match dns.get("proxy-server-nameserver") {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(items)) => items.iter().all(Value::is_null),
+            Some(_) => false,
+        };
+        if empty {
+            return Err(invalid(
+                "dns.proxy-server-nameserver",
+                "proxy-server-nameserver cannot be empty when respect-rules is on",
+            ));
+        }
+    }
 
     // fallback-filter (the gate shape parity; geosite defers).
     if let Some(filter) = dns.get("fallback-filter").filter(|value| !value.is_null()) {
@@ -1097,6 +1120,8 @@ dns:
       - https://one.example/dns-query
     "two,three.example": 1.0.0.1
   respect-rules: true
+  proxy-server-nameserver:
+    - 223.5.5.5
   use-hosts: false
   use-system-hosts: false
   dnssec: true
@@ -1136,7 +1161,18 @@ hosts:
         let lan = fixture_lan_addresses();
         let mapping = map_fixture(FULL_FIXTURE, &lan).expect("the full fixture maps");
         assert!(mapping.enabled);
-        assert!(mapping.warnings.is_empty(), "{:?}", mapping.warnings);
+        // The fixture carries `proxy-server-nameserver` (срез
+        // 12-38b: respect-rules ON requires the key non-empty), so
+        // the deferred-key discipline REPORTS exactly that one key;
+        // все прочие покрытые поля — не отложенные.
+        assert_eq!(
+            mapping.warnings,
+            vec![DnsWarning::KeyDeferred {
+                key: "dns.proxy-server-nameserver"
+            }],
+            "{:?}",
+            mapping.warnings
+        );
         let raw = &mapping.raw;
         assert_eq!(
             raw.nameserver,
@@ -1524,6 +1560,56 @@ dns:
             let yaml = format!("dns:\n  nameserver-policy:\n    \"{key}\": 1.1.1.1\n");
             assert!(map_fixture(&yaml, &[]).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn respect_rules_cross_gate_proxy_nameserver_emptiness() {
+        // :1423-1425 (D9/D-66 п.2, срез 12-38b): respect-rules ON +
+        // proxy-server-nameserver ПУСТОЙ → отказ. Ключ отложен —
+        // значение в RawDnsConfig не едет, но гейт читает сырую
+        // секцию.
+        // Отказ: absent / явный null / пустой список / список null-ов.
+        for raw in [
+            r#"{"respect-rules": true}"#,
+            r#"{"respect-rules": true, "proxy-server-nameserver": null}"#,
+            r#"{"respect-rules": true, "proxy-server-nameserver": []}"#,
+            r#"{"respect-rules": true, "proxy-server-nameserver": [null]}"#,
+        ] {
+            let section = json_map(raw);
+            let err = map_dns_config(Some(&section), None, &[]).expect_err("refuses");
+            assert!(
+                matches!(
+                    &err,
+                    DnsConfigError::InvalidField { field, .. }
+                        if field == "dns.proxy-server-nameserver"
+                ),
+                "{raw}: {err:?}"
+            );
+        }
+        // Проход: ≥1 непустой элемент (список).
+        let section =
+            json_map(r#"{"respect-rules": true, "proxy-server-nameserver": ["223.5.5.5"]}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        // Значение НЕ хранится (дисциплина отложенного ключа — только
+        // REPORTED-предупреждение).
+        assert!(mapping.warnings.contains(&DnsWarning::KeyDeferred {
+            key: "dns.proxy-server-nameserver"
+        }));
+        // Проход: голый скаляр (Aeris-терпимость скаляров — гейт не
+        // различает форму непустоты).
+        let section =
+            json_map(r#"{"respect-rules": true, "proxy-server-nameserver": "223.5.5.5"}"#);
+        assert!(map_dns_config(Some(&section), None, &[]).is_ok());
+        // respect-rules OFF/absent — ключ может отсутствовать (гейт
+        // не срабатывает).
+        let section = json_map(r#"{"respect-rules": false}"#);
+        assert!(map_dns_config(Some(&section), None, &[]).is_ok());
+        let section = json_map(r#"{}"#);
+        assert!(map_dns_config(Some(&section), None, &[]).is_ok());
+        // DIAGNOSTICS: текст отказа не несёт значений ключа.
+        let section = json_map(r#"{"respect-rules": true, "proxy-server-nameserver": null}"#);
+        let err = map_dns_config(Some(&section), None, &[]).expect_err("refuses");
+        assert!(!err.to_string().contains("secret"));
     }
 
     #[test]

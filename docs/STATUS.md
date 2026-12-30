@@ -5789,3 +5789,49 @@ D13 слой aeris-dns (D-66 п.5)
   80+5, aeris-core 667 lib + интеграционные — все зелёные;
   fmt/clippy -D warnings/check_docs/deny — ok).
 - **Дальше:** 12-38b диал через группу (aeris-core).
+
+## 30.12.2026 — 12-38b: DNS через группу (aeris-core): роутер + проводка + кросс-гейт :1423-1425
+
+- **Что сделано:** aeris-dns — генерические ядра транспортов над
+  `S: Read + Write` (`tcp_query`/`dot_query`/`doh_query`/
+  `doh_plain_query` + `tls_start`/`read_tls_framed`/`tls_connect`;
+  прямые транспорты используют ядра — идентичность поведения по
+  построению; тесты на loopback-TCP парах). aeris-core — модуль
+  `dns_endpoint_router`: шов `RoutedDialer` + адаптеры
+  `RoutedStream`/`RoutedDatagram` (поллинг + дедлайн-бюджет),
+  транспорты connect-per-query над генерическими ядрами
+  (`WireKind {Tcp, Dot, Doh, DohPlain}`), `DnsEndpointRouter`
+  (seed/arm/update + хот-своп через `dns_router_hook` — ОДНА пара
+  chain+groups с пайплайном, до `swap_routing`). RULES-сенинал →
+  Metadata → `route_target`; именованная цель → известность (резерв
+  ∪ группы ∪ ноды) → `resolve_route_target`; DstIP
+  ПРЕД-резолвывается всегда (литерал → parse; иначе bootstrap).
+  `proxy: None` — прямой диал (`SystemDirectDialer`).
+- **Проводка:** `ResolverInjections.endpoint_router` (+11 литералов
+  + `build_parts` + `with_endpoint_router`); `run_session` шаги
+  (3) создание роутера из инъекций + (4) собственный
+  `CarrierRoutedDialer` из КЛОНОВ (nodes/transport/wg_nodes/tls) +
+  (5) `seed` (снимок поверхности ДО консюма композиции) + `arm`
+  (имена нод) + `WorkerSession::install_dns_router_hook` (прецедент
+  `install_sniffer`); хук вызывается в `consume_runtime_seams` ПЕРЕД
+  `swap_routing`.
+- **Кросс-гейт :1423-1425 (D9 / D-66 п.2):** respect-rules ON +
+  `proxy-server-nameserver` absent/null/пустой список → отказ
+  (ключ ОТЛОЖЕН — значение не хранится; гейт читает сырую секцию на
+  пустоту; ≥1 непустой элемент или голый скаляр — проход).
+  Module-док + тесты (включая `FULL_FIXTURE` — фикстура теперь
+  несёт ключ и ровно одно `KeyDeferred`-предупреждение).
+- **Живые гейты:** stub-роутер в `dns_live_interop.rs` (группа
+  проходит, строит прямой DoH через bootstrap — проводка
+  оркестратор↔шов; прод-семантика маршрутизации — вне живых гейтов).
+- **Находки (следующий раунд, ВНЕ 12-38b):** Interface-ветка (имя
+  ∉ известные) — ЧЕСТНЫЙ ОТКАЗ; нужен name→index-резолв +
+  бинд-машинерия (`BoundDirectDialer` биндит по destination-
+  резолву, НЕ по имени); DoQ через сессию — отказ (QUIC требует
+  реальный сокет); ZAPRET-цель — отказ (пакетная нога); таблица
+  здоровья роутера — СОБСТВЕННАЯ (разделение с пайплайном —
+  находка).
+- **Проверено:** гейты 5/5 (aeris-dns 198 lib + интеграционный,
+  aeris-core 687 lib + интеграционные — все зелёные;
+  fmt/clippy -D warnings/check_docs/deny — ok).
+- **Дальше:** 12-39 proxies/rules (Q6/Q7/Q10/Q11).

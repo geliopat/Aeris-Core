@@ -1365,6 +1365,7 @@ mod tests {
             }),
             cache: DnsCache::new(),
             system_hosts: None,
+            endpoint_router: None,
         };
         let resolver = crate::dns_runtime::build_resolver(&RawDnsConfig::default(), injections)
             .expect("the default mirror builds");

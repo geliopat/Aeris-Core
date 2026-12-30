@@ -326,7 +326,32 @@ pub fn route_target(
         return RouteOutcome::Direct;
     };
     let mut visited = Vec::new();
-    resolve_route_target(groups, health, now_ms, decision.target, &mut visited)
+    resolve_route_target_inner(groups, health, now_ms, decision.target, &mut visited)
+}
+
+/// The named-target resolution core (срез 12-38b, D13 — public
+/// surface): resolves ONE routing name (a `#Группа` fragment target)
+/// through the same expansion the rule-target arm rides — reserved
+/// spellings first, membership-cycle fail-closed, group selection per
+/// level. The DNS endpoint router (`aeris-core::dns_endpoint_router`)
+/// consumes it for the grouped-endpoint dial path.
+pub fn resolve_route_target(
+    groups: &mut GroupSet,
+    health: &MemberHealthTable,
+    now_ms: u64,
+    target: &str,
+) -> RouteOutcome {
+    let mut visited = Vec::new();
+    resolve_route_target_inner(groups, health, now_ms, target, &mut visited)
+}
+
+/// The reserved-spelling membership check (срез 12-38b, D13): the DNS
+/// endpoint router distinguishes a KNOWN adapter name (group / proxy /
+/// reserved spelling — parity the reference `Proxies()` lookup) from
+/// an interface name; the reserved spellings are known (the reference
+/// registers DIRECT/REJECT/ZAPRET as built-in adapters).
+pub fn is_reserved_spelling(name: &str) -> bool {
+    builtin_outcome(name).is_some()
 }
 
 /// The reserved-spelling map (CONFIGURATION §6, D-31; the ROUTE-02
@@ -353,7 +378,7 @@ fn builtin_outcome(name: &str) -> Option<RouteOutcome> {
 /// same [`Group::select`] contract per level (the health table and
 /// the `now_ms` context ride every level; `touch=true` because the
 /// resolution serves a real dial).
-fn resolve_route_target(
+fn resolve_route_target_inner(
     groups: &mut GroupSet,
     health: &MemberHealthTable,
     now_ms: u64,
@@ -384,7 +409,7 @@ fn resolve_route_target(
         let ctx = SelectionContext::new(now_ms);
         group.select(health, &ctx, true).name
     };
-    let outcome = resolve_route_target(groups, health, now_ms, &selected, visited);
+    let outcome = resolve_route_target_inner(groups, health, now_ms, &selected, visited);
     visited.pop();
     outcome
 }
@@ -740,6 +765,12 @@ pub struct Pipeline<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup = NoHostLo
     /// [`Pipeline::consume_runtime_seams`] забирает и применяет при
     /// ИЗМЕНЕНИИ (`set_dpi_plane`). `None` — шов не подключён.
     plane_cell: Option<Arc<Mutex<Option<DpiPlane>>>>,
+    /// The DNS endpoint-router swap hook (срез 12-38b, D13): the
+    /// provider-snapshot coalescing swaps the pipeline routing AND
+    /// the DNS router surface together (горячее применение без
+    /// разрыва — паритет [`Pipeline::swap_routing`]); `None` — шов
+    /// не подключён (DNS-роутер живёт на исходной поверхности).
+    dns_router_hook: Option<Arc<dyn Fn(RuleChain, GroupSet) + Send + Sync>>,
     /// The sniffer inspection seam (стадия 4, срез 12-16-ii):
     /// инспекция пэйлоадов ДО маршрутизации — TLS SNI / HTTP Host
     /// (TCP-накопление) и QUIC клиентский Initial (UDP); обнаруженный
@@ -791,6 +822,7 @@ impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
             excluded_direct: ExcludedDirectPlan::default(),
             runtime_rx: None,
             plane_cell: None,
+            dns_router_hook: None,
             sniffer: None,
             process_lookup: None,
             find_process: FindProcessMode::default(),
@@ -826,6 +858,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             sniffer: self.sniffer,
             process_lookup: self.process_lookup,
             find_process: self.find_process,
+            dns_router_hook: self.dns_router_hook,
         }
     }
 
@@ -919,6 +952,16 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         self.find_process = mode;
     }
 
+    /// Install the DNS endpoint-router swap hook (срез 12-38b, D13 —
+    /// прод-проводка `tun_direction` после композиции, прецедент
+    /// [`Pipeline::set_sniffer`]): коалесинг провайдер-снимков
+    /// ([`Pipeline::consume_runtime_seams`]) свапает поверхность
+    /// пайплайна И роутера DNS-эндпоинтов одной парой (горячее
+    /// применение без разрыва — паритет [`Pipeline::swap_routing`]).
+    pub fn set_dns_router_hook(&mut self, hook: Arc<dyn Fn(RuleChain, GroupSet) + Send + Sync>) {
+        self.dns_router_hook = Some(hook);
+    }
+
     /// Install the DPI plane state snapshot (11-3b injection — D-54):
     /// the ZAPRET-leg attribution gate ([`DpiPlane`]). The snapshot
     /// form is the minimal honest shape (a flag/snapshot — NEVER a
@@ -986,7 +1029,15 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         }
         let mut snapshot_swapped = false;
         if let Some(snapshot) = latest {
-            self.swap_routing(snapshot.chain().clone(), snapshot.groups().clone());
+            // 12-38b (D13): the DNS endpoint-router surface swaps
+            // WITH the pipeline routing (one pair, one tick pass —
+            // горячее применение без разрыва).
+            let chain = snapshot.chain().clone();
+            let groups = snapshot.groups().clone();
+            if let Some(hook) = self.dns_router_hook.as_ref() {
+                hook(chain.clone(), groups.clone());
+            }
+            self.swap_routing(chain, groups);
             snapshot_swapped = true;
             self.stats.seam_swaps += 1;
         }
@@ -2979,6 +3030,70 @@ mod tests {
     }
 
     #[test]
+    fn dns_router_hook_swaps_with_the_pipeline_routing_pair() {
+        // 12-38b (D13): хот-своп-хук — `consume_runtime_seams`
+        // вызывает хук ПЕРЕД `swap_routing` ОДНОЙ парой
+        // chain+groups (снимок клонируется — пайплайн получает свою
+        // пару; горячее применение без разрыва).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut pipeline = Pipeline::new(
+            chain_with("DIRECT"),
+            GroupSet::default(),
+            FakeDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+            FakeDirectDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+        )
+        .with_runtime_seams(Some(rx), None);
+        let seen = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let sink = Arc::clone(&seen);
+        pipeline.set_dns_router_hook(Arc::new(move |chain, groups| {
+            sink.lock()
+                .expect("the hook sink lock")
+                .push((chain.len(), groups.len()));
+        }));
+        // Снимок с ОТЛИЧНОЙ от пайплайна длины цепочки (2 против 1) —
+        // хук обязан получить именно пару снимка.
+        let snapshot = crate::provider_runtime::BoundRouting::from_compiled(
+            chain_with_rules(&[
+                ("DOMAIN-SUFFIX,example.com", "DIRECT"),
+                ("DOMAIN-SUFFIX,test.example", "DIRECT"),
+            ]),
+            GroupSet::default(),
+        );
+        tx.send(Arc::new(snapshot)).expect("the snapshot sends");
+        let report = pipeline.consume_runtime_seams();
+        assert!(report.snapshot_swapped);
+        assert_eq!(
+            *seen.lock().expect("the hook sink lock"),
+            vec![(2, 0)],
+            "хук получил пару снимка (2 правила)"
+        );
+        // The пайплайн-routing свапнут в том же проходе.
+        assert_eq!(pipeline.stats().seam_swaps, 1);
+    }
+
+    #[test]
+    fn dns_router_hook_absent_keeps_the_swap_shape() {
+        // Без хука консюм свапает только routing (форма до 12-38b —
+        // аддитивность шва).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut pipeline = Pipeline::new(
+            chain_with("DIRECT"),
+            GroupSet::default(),
+            FakeDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+            FakeDirectDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+        )
+        .with_runtime_seams(Some(rx), None);
+        let snapshot = crate::provider_runtime::BoundRouting::from_compiled(
+            chain_with("DIRECT"),
+            GroupSet::default(),
+        );
+        tx.send(Arc::new(snapshot)).expect("the snapshot sends");
+        let report = pipeline.consume_runtime_seams();
+        assert!(report.snapshot_swapped);
+        assert_eq!(pipeline.stats().seam_swaps, 1);
+    }
+
+    #[test]
     fn process_enrichment_skips_chains_without_process_rules() {
         let lookup = Arc::new(FakeProcessLookup {
             info: None,
@@ -4890,6 +5005,7 @@ mod tests {
             tls: std::sync::Arc::new(|| Err("no tls in unit test".to_owned())),
             cache: DnsCache::new(),
             system_hosts: None,
+            endpoint_router: None,
         };
         let raw = if hosts {
             let mut hosts_table = std::collections::HashMap::new();

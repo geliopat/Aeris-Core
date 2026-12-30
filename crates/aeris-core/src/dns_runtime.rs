@@ -102,6 +102,12 @@ pub struct ResolverInjections {
     /// the caller makes the `use-system-hosts` + `DISABLE_SYSTEM_HOSTS`
     /// gate decision via [`aeris_dns::system_hosts_enabled`]).
     pub system_hosts: Option<HostsFile>,
+    /// The DNS endpoint-router seam (D13, срез 12-38b): grouped /
+    /// rule-routed endpoints dial through it (`aeris-core::
+    /// dns_endpoint_router` — прод-реализация); `None` — routed
+    /// endpoints fail closed (the routing intent is never silently
+    /// dropped to a direct dial).
+    pub endpoint_router: Option<Arc<dyn aeris_dns::EndpointRouter>>,
 }
 
 // The manual Debug keeps the closure/provider surface out of the
@@ -113,6 +119,7 @@ impl std::fmt::Debug for ResolverInjections {
             .field("tls", &"<the TLS provider>")
             .field("cache", &self.cache.len())
             .field("system_hosts", &self.system_hosts.is_some())
+            .field("endpoint_router", &self.endpoint_router.is_some())
             .finish()
     }
 }
@@ -229,6 +236,7 @@ fn build_parts(
         tls,
         cache,
         system_hosts,
+        endpoint_router,
     } = injections;
     let mut resolver = OrchestratedResolver::new(bootstrap, tls, cache)
         // The mirror TTL (the policy layer clamped to the reference
@@ -237,6 +245,11 @@ fn build_parts(
         // The D-51 wiring: the YAML `dnssec:` key → the orchestrator
         // gate (the «YAML → оркестратор» production path).
         .with_dnssec(raw.dnssec);
+    // The D13 router seam (срез 12-38b): grouped/rule-routed
+    // endpoints dial through it; без шва они fail-closed.
+    if let Some(router) = endpoint_router {
+        resolver = resolver.with_endpoint_router(router);
+    }
     // The Fake-IP front (only under enhanced-mode fake-ip — the
     // policy layer decides).
     if let Some(engine) = policy.fake_ip_engine().map_err(fake_ip_rejection)? {
@@ -594,6 +607,7 @@ mod tests {
             tls: fake_tls(),
             cache: DnsCache::new(),
             system_hosts: None,
+            endpoint_router: None,
         }
     }
 
@@ -719,6 +733,7 @@ mod tests {
         // missing path, the hosts_file.rs discipline).
         let with_layer = || ResolverInjections {
             system_hosts: Some(HostsFile::with_path("aeris-test-missing-hosts-file")),
+            endpoint_router: None,
             ..injections()
         };
         assert!(build_resolver(&RawDnsConfig::default(), with_layer()).is_ok());

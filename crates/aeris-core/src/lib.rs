@@ -273,6 +273,13 @@ pub mod dns_runtime;
 // hosts под чистым гейтом. Env-чтение — проводка `service_mode`
 // (следующий срез); граница — в модуле.
 pub mod dns_bundle;
+// 12-38b (D13, D-66 п.5): прод-реализация шва `EndpointRouter` для
+// оркестратора aeris-dns — DNS-эндпоинты с EFFECTIVE-целью
+// маршрутизации диалются через группу/прокси/правила (паритет
+// `tunnel/dns_dialer.go`). Сессионные адаптеры + генерические ядра
+// aeris-dns; находки вне среза (interface-ветка, DNS-over-ZAPRET,
+// DoQ-через-сессию) — честные отказы.
+pub mod dns_endpoint_router;
 // 12-11 (стадия 4): the live-session orchestration owner — the
 // оркестрационный каркас ЖИВОЙ сессии воркера: композиционный объём
 // (пайплайн над BORROWED DNS-ассембли) + потребительские швы

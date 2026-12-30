@@ -184,6 +184,19 @@ impl<D: ProxyDialer, X: DirectDialer> WorkerSession<D, X> {
         self.pipeline.set_process_lookup(lookup, mode);
     }
 
+    /// Install the DNS endpoint-router swap hook (срез 12-38b, D13 —
+    /// прод-проводка `tun_direction` после композиции, прецедент
+    /// [`WorkerSession::install_sniffer`]; делегат
+    /// [`Pipeline::set_dns_router_hook`]): коалесинг провайдер-
+    /// снимков свапает поверхность пайплайна И роутера DNS-
+    /// эндпоинтов одной парой (горячее применение без разрыва).
+    pub fn install_dns_router_hook(
+        &mut self,
+        hook: Arc<dyn Fn(aeris_routing::RuleChain, aeris_routing::GroupSet) + Send + Sync>,
+    ) {
+        self.pipeline.set_dns_router_hook(hook);
+    }
+
     /// The plane, применённый в пайплайн (диагностика драйвера —
     /// состояние живёт в пайплайне, 12-12-i).
     #[must_use]
@@ -297,6 +310,7 @@ mod tests {
             tls: Arc::new(|| Err("no tls in unit test".to_owned())),
             cache: DnsCache::new(),
             system_hosts: None,
+            endpoint_router: None,
         };
         crate::dns_pipeline::assemble_dns(
             &aeris_config::ConfigDocument::parse("mode: rule\n".to_owned()).expect("parse"),

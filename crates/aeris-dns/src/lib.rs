@@ -70,7 +70,7 @@ pub use sniffer::{SniffError, SniffResult, sniff_http_host, sniff_tls_sni};
 pub use stamps::parse_stamp;
 pub use transports::{
     DnsTransport, DnsTransportError, DohPlainTransport, DohTransport, DotTransport, TcpTransport,
-    UdpTransport,
+    UdpTransport, doh_plain_query, doh_query, dot_query, tcp_query,
 };
 pub use wire::encode_query_do;
 pub use wire::{

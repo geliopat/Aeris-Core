@@ -185,6 +185,7 @@ pub fn compose_resolver_injections(
         tls,
         cache,
         system_hosts,
+        endpoint_router: None,
     })
 }
 

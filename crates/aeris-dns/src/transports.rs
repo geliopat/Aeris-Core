@@ -83,7 +83,7 @@ pub struct TcpTransport {
 }
 
 /// RFC 7766 framing: read one length-prefixed message.
-fn read_framed(stream: &mut TcpStream) -> Result<Vec<u8>, DnsTransportError> {
+fn read_framed<S: Read>(stream: &mut S) -> Result<Vec<u8>, DnsTransportError> {
     let mut len_buf = [0u8; 2];
     stream.read_exact(&mut len_buf).map_err(io_err)?;
     let len = u16::from_be_bytes(len_buf);
@@ -95,14 +95,26 @@ fn read_framed(stream: &mut TcpStream) -> Result<Vec<u8>, DnsTransportError> {
     Ok(buf)
 }
 
+/// The stream-generic TCP/53 core (срез 12-38b, D13): RFC 7766 framing
+/// over ANY `Read + Write` stream. The routed DNS endpoints dial
+/// through proxy sessions whose stream adapter rides this core — the
+/// direct [`TcpTransport`] path and the session path share ONE
+/// implementation (behaviour identity by construction).
+pub fn tcp_query<S: Read + Write>(
+    stream: &mut S,
+    wire: &[u8],
+) -> Result<Vec<u8>, DnsTransportError> {
+    let mut framed = vec![0u8; 2 + wire.len()];
+    framed[..2].copy_from_slice(&(wire.len() as u16).to_be_bytes());
+    framed[2..].copy_from_slice(wire);
+    stream.write_all(&framed).map_err(io_err)?;
+    read_framed(stream)
+}
+
 impl DnsTransport for TcpTransport {
     fn query(&self, wire: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
         let mut stream = connect_tcp(&self.addr)?;
-        let mut framed = vec![0u8; 2 + wire.len()];
-        framed[..2].copy_from_slice(&(wire.len() as u16).to_be_bytes());
-        framed[2..].copy_from_slice(wire);
-        stream.write_all(&framed).map_err(io_err)?;
-        read_framed(&mut stream)
+        tcp_query(&mut stream, wire)
     }
     fn describe(&self) -> String {
         format!("tcp://{}", self.addr)
@@ -116,17 +128,30 @@ pub struct DotTransport {
     pub config: std::sync::Arc<rustls::ClientConfig>,
 }
 
+/// The stream-generic DoT core (срез 12-38b, D13): RFC 7858 — TLS on
+/// the stream + the 2-byte framing. The routed endpoints ride the
+/// session stream adapter; [`DotTransport`] keeps the direct
+/// connect-then-core shape (behaviour identity by construction).
+pub fn dot_query<S: Read + Write>(
+    stream: &mut S,
+    server_name: &str,
+    config: std::sync::Arc<rustls::ClientConfig>,
+    wire: &[u8],
+) -> Result<Vec<u8>, DnsTransportError> {
+    let mut tls = tls_connect(server_name, config)?;
+    tls_start(&mut tls, stream)?;
+    let mut framed = vec![0u8; 2 + wire.len()];
+    framed[..2].copy_from_slice(&(wire.len() as u16).to_be_bytes());
+    framed[2..].copy_from_slice(wire);
+    tls.write_tls(stream).map_err(io_err)?;
+    stream.flush().map_err(io_err)?;
+    read_tls_framed(&mut tls, stream)
+}
+
 impl DnsTransport for DotTransport {
     fn query(&self, wire: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
         let mut stream = connect_tcp(&self.addr)?;
-        let mut tls = tls_connect(&self.addr, &self.server_name, self.config.clone())?;
-        tls_start(&mut tls, &mut stream)?;
-        let mut framed = vec![0u8; 2 + wire.len()];
-        framed[..2].copy_from_slice(&(wire.len() as u16).to_be_bytes());
-        framed[2..].copy_from_slice(wire);
-        tls.write_tls(&mut stream).map_err(io_err)?;
-        stream.flush().map_err(io_err)?;
-        read_tls_framed(&mut tls, &mut stream)
+        dot_query(&mut stream, &self.server_name, self.config.clone(), wire)
     }
     fn describe(&self) -> String {
         format!("dot://{}", self.addr)
@@ -148,39 +173,59 @@ pub struct DohTransport {
     pub config: std::sync::Arc<rustls::ClientConfig>,
 }
 
+/// The stream-generic DoH core (срез 12-38b, D13): RFC 8484 GET over
+/// TLS on ANY `Read + Write` stream. The routed endpoints ride the
+/// session stream adapter; [`DohTransport`] keeps the direct
+/// connect-then-core shape (behaviour identity by construction).
+pub fn doh_query<S: Read + Write>(
+    stream: &mut S,
+    server_name: &str,
+    config: std::sync::Arc<rustls::ClientConfig>,
+    path: &str,
+    wire: &[u8],
+) -> Result<Vec<u8>, DnsTransportError> {
+    let mut tls = tls_connect(server_name, config)?;
+    tls_start(&mut tls, stream)?;
+
+    // Base64url (RFC 4648 §5) of the wire message for the ?dns= param.
+    let request = doh_request(path, server_name, wire);
+    tls.writer()
+        .write_all(request.as_bytes())
+        .map_err(|e: std::io::Error| DnsTransportError::Io(e.to_string()))?;
+    tls.write_tls(stream).map_err(io_err)?;
+    stream.flush().map_err(io_err)?;
+
+    // Read the whole response until EOF (Connection: close).
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match tls.read_tls(stream) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+        tls.process_new_packets()
+            .map_err(|e: rustls::Error| tls_err(e))?;
+        match tls.reader().read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    parse_doh_response(&raw)
+}
+
 impl DnsTransport for DohTransport {
     fn query(&self, wire: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
         let mut stream = connect_tcp(&self.addr)?;
-        let mut tls = tls_connect(&self.addr, &self.server_name, self.config.clone())?;
-        tls_start(&mut tls, &mut stream)?;
-
-        // Base64url (RFC 4648 §5) of the wire message for the ?dns= param.
-        let request = doh_request(&self.path, &self.server_name, wire);
-        tls.writer()
-            .write_all(request.as_bytes())
-            .map_err(|e: std::io::Error| DnsTransportError::Io(e.to_string()))?;
-        tls.write_tls(&mut stream).map_err(io_err)?;
-        stream.flush().map_err(io_err)?;
-
-        // Read the whole response until EOF (Connection: close).
-        let mut raw = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            match tls.read_tls(&mut stream) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => break,
-            }
-            tls.process_new_packets()
-                .map_err(|e: rustls::Error| tls_err(e))?;
-            match tls.reader().read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => raw.extend_from_slice(&chunk[..n]),
-                Err(_) => break,
-            }
-        }
-        parse_doh_response(&raw)
+        doh_query(
+            &mut stream,
+            &self.server_name,
+            self.config.clone(),
+            &self.path,
+            wire,
+        )
     }
     fn describe(&self) -> String {
         format!("doh://{}", self.server_name)
@@ -199,25 +244,39 @@ pub struct DohPlainTransport {
     pub server_name: String,
 }
 
+/// The stream-generic DoH-plain core (срез 12-38b, D13): RFC 8484 GET
+/// over plaintext HTTP/1.1 on ANY `Read + Write` stream (mihomo keeps
+/// the scheme in the DoH client address: no TLS wrapper). The routed
+/// endpoints ride the session stream adapter; [`DohPlainTransport`]
+/// keeps the direct connect-then-core shape.
+pub fn doh_plain_query<S: Read + Write>(
+    stream: &mut S,
+    server_name: &str,
+    path: &str,
+    wire: &[u8],
+) -> Result<Vec<u8>, DnsTransportError> {
+    stream
+        .write_all(doh_request(path, server_name, wire).as_bytes())
+        .map_err(io_err)?;
+    stream.flush().map_err(io_err)?;
+    // Read the whole response until EOF (Connection: close).
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+    }
+    parse_doh_response(&raw)
+}
+
 impl DnsTransport for DohPlainTransport {
     fn query(&self, wire: &[u8]) -> Result<Vec<u8>, DnsTransportError> {
         let mut stream = connect_tcp(&self.addr)?;
-        stream
-            .write_all(doh_request(&self.path, &self.server_name, wire).as_bytes())
-            .map_err(io_err)?;
-        stream.flush().map_err(io_err)?;
-        // Read the whole response until EOF (Connection: close).
-        let mut raw = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            match stream.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => raw.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => break,
-            }
-        }
-        parse_doh_response(&raw)
+        doh_plain_query(&mut stream, &self.server_name, &self.path, wire)
     }
     fn describe(&self) -> String {
         format!("doh-plain://{}", self.server_name)
@@ -328,5 +387,73 @@ mod tests {
         let mut raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n\r\n".to_vec();
         raw.extend_from_slice(b"DNSBODY");
         assert_eq!(parse_doh_response(&raw).expect("ok"), b"DNSBODY");
+    }
+
+    // --- Stream-generic cores (срез 12-38b, D13) -------------------------
+    //
+    // The cores speak their framing over ANY `Read + Write` stream; the
+    // loopback socket pair stands in for the proxy-session stream
+    // adapters the routed DNS endpoints ride (the direct transports
+    // keep the connect-then-core shape — behaviour identity by
+    // construction).
+
+    /// A loopback stream pair for the core tests: connect lands in the
+    /// listener backlog, accept hands over the peer half.
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let caller = TcpStream::connect(addr).expect("connect");
+        let (peer, _) = listener.accept().expect("accept");
+        (caller, peer)
+    }
+
+    #[test]
+    fn tcp_query_core_roundtrip_over_stream() {
+        let (mut caller, mut peer) = loopback_pair();
+        let peer_thread = std::thread::spawn(move || {
+            let mut len_buf = [0u8; 2];
+            peer.read_exact(&mut len_buf).expect("frame len");
+            let len = u16::from_be_bytes(len_buf) as usize;
+            let mut query = vec![0u8; len];
+            peer.read_exact(&mut query).expect("query");
+            assert_eq!(&query[..2], &[0xAB, 0xCD], "payload rides verbatim");
+            let answer = b"ANSWER".to_vec();
+            let mut framed = vec![0u8; 2 + answer.len()];
+            framed[..2].copy_from_slice(&(answer.len() as u16).to_be_bytes());
+            framed[2..].copy_from_slice(&answer);
+            peer.write_all(&framed).expect("answer");
+        });
+        let out = tcp_query(&mut caller, &[0xAB, 0xCD]).expect("roundtrip");
+        assert_eq!(out, b"ANSWER");
+        peer_thread.join().expect("peer thread");
+    }
+
+    #[test]
+    fn doh_plain_query_core_roundtrip_over_stream() {
+        let (mut caller, mut peer) = loopback_pair();
+        let peer_thread = std::thread::spawn(move || {
+            // Read the request head (ends at \r\n\r\n).
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = peer.read(&mut chunk).expect("read request");
+                assert_ne!(n, 0, "caller closed before the head");
+                head.extend_from_slice(&chunk[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&head).into_owned();
+            assert!(text.starts_with("GET /dns-query?dns="), "{text}");
+            let mut response =
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n\r\n".to_vec();
+            response.extend_from_slice(b"DNSBODY");
+            peer.write_all(&response).expect("response");
+            // The drop closes the stream — the caller reads to EOF.
+        });
+        let out =
+            doh_plain_query(&mut caller, "dns.example", "/dns-query", b"wire").expect("roundtrip");
+        assert_eq!(out, b"DNSBODY");
+        peer_thread.join().expect("peer thread");
     }
 }

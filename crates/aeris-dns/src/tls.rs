@@ -1,9 +1,12 @@
-//! Minimal rustls plumbing for DoH/DoT over std TcpStream (stage 7 first
-//! cut): connect + handshake helpers and TLS-framed reads. Pooling and
-//! async streams arrive with stage 16 perf work; here clarity over speed.
+//! Minimal rustls plumbing for DoH/DoT (stage 7 first cut): connect +
+//! handshake helpers and TLS-framed reads over blocking streams. The
+//! helpers are generic over `Read + Write` (срез 12-38b, D13 — the
+//! routed endpoints ride proxy-session stream adapters); the direct
+//! `TcpStream` paths and the generic paths share ONE implementation.
+//! Pooling and async streams arrive with stage 16 perf work; here
+//! clarity over speed.
 
-use std::io::{ErrorKind, Read};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{ErrorKind, Read, Write};
 use std::sync::Arc;
 
 use rustls::pki_types::ServerName;
@@ -11,10 +14,9 @@ use rustls::{ClientConfig, ClientConnection};
 
 use crate::transports::DnsTransportError;
 
-/// Build a rustls client connection for `addr`/`sni`. The config comes
-/// from aeris-tls (system roots in prod).
+/// Build a rustls client connection for `sni`. The config comes from
+/// aeris-tls (system roots in prod).
 pub fn tls_connect(
-    _addr: &SocketAddr,
     sni: &str,
     config: Arc<ClientConfig>,
 ) -> Result<ClientConnection, DnsTransportError> {
@@ -28,10 +30,14 @@ pub fn tls_connect(
     ClientConnection::new(config, name).map_err(|e| DnsTransportError::Tls(e.to_string()))
 }
 
-/// Drive the TLS handshake to completion over a blocking TcpStream.
-pub fn tls_start(
+/// Drive the TLS handshake to completion over a blocking stream.
+///
+/// Generic over `Read + Write` (срез 12-38b, D13): the routed DNS
+/// endpoints dial through proxy sessions, whose stream adapter rides
+/// the same helpers as the direct `TcpStream` paths.
+pub fn tls_start<S: Read + Write>(
     conn: &mut ClientConnection,
-    stream: &mut TcpStream,
+    stream: &mut S,
 ) -> Result<(), DnsTransportError> {
     loop {
         while conn.wants_write() {
@@ -53,9 +59,9 @@ pub fn tls_start(
 }
 
 /// Read one 2-byte-framed message off a TLS connection (DoT).
-pub fn read_tls_framed(
+pub fn read_tls_framed<S: Read + Write>(
     conn: &mut ClientConnection,
-    stream: &mut TcpStream,
+    stream: &mut S,
 ) -> Result<Vec<u8>, DnsTransportError> {
     let mut len_buf = [0u8; 2];
     fill_tls(conn, stream, &mut len_buf)?;
@@ -69,9 +75,9 @@ pub fn read_tls_framed(
 }
 
 /// Keep feeding TLS until `dst` is full.
-fn fill_tls(
+fn fill_tls<S: Read + Write>(
     conn: &mut ClientConnection,
-    stream: &mut TcpStream,
+    stream: &mut S,
     dst: &mut [u8],
 ) -> Result<(), DnsTransportError> {
     let mut filled = 0usize;

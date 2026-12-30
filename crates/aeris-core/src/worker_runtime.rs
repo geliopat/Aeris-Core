@@ -290,6 +290,7 @@ mod tests {
             tls: std::sync::Arc::new(|| Err("no tls in unit test".to_owned())),
             cache: DnsCache::new(),
             system_hosts: None,
+            endpoint_router: None,
         };
         crate::dns_pipeline::assemble_dns(
             &aeris_config::ConfigDocument::parse("mode: rule\n".to_owned()).expect("parse"),

@@ -364,8 +364,21 @@ fn run_session(
     let mapping = map_from_document(document, &lan_addresses)
         .map_err(|error| format!("the dns mapping: {error}"))?;
     let hosts_env = std::env::var("DISABLE_SYSTEM_HOSTS").ok();
-    let injections = compose_resolver_injections(&mapping.raw, hosts_env.as_deref())
+    let mut injections = compose_resolver_injections(&mapping.raw, hosts_env.as_deref())
         .map_err(|error| format!("the resolver bundle: {error}"))?;
+    // (3a) D13 роутер-слот (срез 12-38b): ИНЪЕЦИРУЕТСЯ в резолвер —
+    // сгруппированные/rule-routed эндпоинты диалятся ЧЕРЕЗ него; слот
+    // стартует «не взведён» (fail-closed): взведение — шаг (5)
+    // (собственный диалер + имена нод + снимок поверхности),
+    // хот-своп-хук — после композиции (одна пара chain+groups с
+    // пайплайном).
+    let dns_router = Arc::new(crate::dns_endpoint_router::DnsEndpointRouter::new(
+        injections.bootstrap.clone(),
+        Arc::clone(&injections.tls),
+    ));
+    let router_clone: Arc<crate::dns_endpoint_router::DnsEndpointRouter> = Arc::clone(&dns_router);
+    let router_seam: Arc<dyn aeris_dns::EndpointRouter> = router_clone;
+    injections.endpoint_router = Some(router_seam);
     let dns = assemble_dns(document, injections, &lan_addresses)
         .map_err(|error| format!("the dns assembly: {error}"))?;
 
@@ -395,9 +408,27 @@ fn run_session(
         aeris_connect::default_transport().map_err(|error| format!("the transport: {error}"))?;
     let runtime =
         tokio::runtime::Runtime::new().map_err(|_| "the async runtime unavailable".to_owned())?;
-    let vless = VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls);
-    let dialer =
-        crate::carrier_dialer::CarrierDialer::new(runtime.handle().clone(), vless, wg_nodes);
+    let vless = VlessTunDialer::new(
+        runtime.handle().clone(),
+        nodes.clone(),
+        transport.clone(),
+        Arc::clone(&tls),
+    );
+    let dialer = crate::carrier_dialer::CarrierDialer::new(
+        runtime.handle().clone(),
+        vless,
+        wg_nodes.clone(),
+    );
+    // (4a) СОБСТВЕННЫЙ диалер роутера (срез 12-38b — владение:
+    // мутабельный диалер пайплайна НЕ шарится; роутер диалится из
+    // pump-потока DNS-запросов).
+    let router_dialer = Arc::new(crate::dns_endpoint_router::CarrierRoutedDialer::new(
+        crate::carrier_dialer::CarrierDialer::new(
+            runtime.handle().clone(),
+            VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls),
+            wg_nodes,
+        ),
+    ));
     // The DIRECT leg rides the BOUND dialer (12-12a-i — mihomo
     // parity: the physical-interface bind + the non-blocking
     // connect); the lookback guard excludes the TUN device name.
@@ -412,6 +443,11 @@ fn run_session(
     for warning in &routing.warnings {
         eprintln!("aeris-core: the assembly warning: {warning:?}");
     }
+    // (5a0) D13 роутер (срез 12-38b): снимок поверхности ДО консюма
+    // цепей/групп композицией (клон — пайплайн получает свою пару);
+    // взведение диалера (шаг (4a)) + имена нод известность-проверки.
+    dns_router.seed(routing.chain.clone(), routing.groups.clone());
+    dns_router.arm(router_dialer, composition.nodes().keys().cloned().collect());
     let mut session = WorkerSession::compose(
         &dns,
         routing.chain,
@@ -466,6 +502,16 @@ fn run_session(
             mode,
         );
     }
+
+    // (5a3) D13 хот-своп-хук роутера (срез 12-38b): коалесинг
+    // провайдер-снимков свапает поверхность пайплайна И роутер
+    // DNS-эндпоинтов ОДНОЙ парой chain+groups (tick-грид —
+    // `Pipeline::consume_runtime_seams`; горячее применение без
+    // разрыва — паритет `swap_routing`).
+    let router_hook = Arc::clone(&dns_router);
+    session.install_dns_router_hook(Arc::new(move |chain, groups| {
+        router_hook.update(chain, groups);
+    }));
 
     // (5b) The DPI plane (срез 12-13 — НЕЗАВИСИМЫЙ компонент
     // сессии, AGENTS §2): владелец `DpiOwner` над прод-модулем;

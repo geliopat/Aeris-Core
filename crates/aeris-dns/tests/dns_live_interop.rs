@@ -138,6 +138,39 @@ fn doh_h3_cell(host: &str, bootstrap: &aeris_dns::BootstrapResolver) -> Cell {
     }
 }
 
+/// Stub-роутер живых гейтов (D13 шов, срез 12-38b): цель маршрутизации
+/// (группа `#RU`/`#US`, интерфейс или RULES-сенинал) ПРОХОДИТ — стаб
+/// резолвит хост эндпоинта через bootstrap-слой и строит прямой DoH
+/// транспорт. Живые гейты доказывают проводку оркестратор↔шов, а не
+/// семантику маршрутизации (прод-роутер —
+/// `aeris-core::dns_endpoint_router`, отдельный крейт).
+struct StubRouter {
+    bootstrap: aeris_dns::BootstrapResolver,
+}
+
+impl aeris_dns::EndpointRouter for StubRouter {
+    fn transport_for(
+        &self,
+        ep: &aeris_dns::ResolverEndpoint,
+        _target: &str,
+    ) -> Result<Arc<dyn DnsTransport>, String> {
+        // Стаб маршрутизирует ЛЮБУЮ цель прямым диалом — дисциплина
+        // фейл-овера цела: ошибка роняет план, никогда не превращается
+        // в тихий обход шва.
+        let port = ep.port.unwrap_or(443);
+        let resolved = self
+            .bootstrap
+            .resolve(&ep.host, port)
+            .map_err(|e| format!("stub bootstrap: {e}"))?;
+        Ok(Arc::new(DohTransport {
+            addr: resolved.addr,
+            path: "/dns-query".into(),
+            server_name: ep.host.clone(),
+            config: tls_config(),
+        }))
+    }
+}
+
 /// End-to-end policy orchestrator gate (DNS-02 + DNS-01): owner prod
 /// config shape → typed policy → bootstrap resolution of the DoH
 /// endpoint → live query → rcode 0 answers. First proof the policy layer
@@ -168,7 +201,13 @@ fn live_orchestrated_policy_resolve() {
             .map(Arc::new)
             .map_err(|e| e.to_string())
     });
-    let mut resolver = OrchestratedResolver::new(bootstrap, tls, DnsCache::new());
+    // D13 шов (срез 12-38b): фрагменты `#RU`/`#US` — групповые цели,
+    // оркестратор маршрутизирует их ЧЕРЕЗ шов (без шва — fail-closed).
+    let router: Arc<dyn aeris_dns::EndpointRouter> = Arc::new(StubRouter {
+        bootstrap: bootstrap.clone(),
+    });
+    let mut resolver =
+        OrchestratedResolver::new(bootstrap, tls, DnsCache::new()).with_endpoint_router(router);
 
     let plan = policy.chain_for("www.youtube.com");
     let resp = resolver
@@ -478,8 +517,14 @@ fn dnssec_live_root_chain() {
 
     // Part 1 — orchestrator wiring with the gate enabled. (The resolver
     // takes ownership; part 2 keeps a clone for the fetch endpoint.)
-    let mut resolver =
-        OrchestratedResolver::new(bootstrap.clone(), tls, DnsCache::new()).with_dnssec(true);
+    // D13 шов (срез 12-38b): `#RU` — групповая цель через стаб-роутер
+    // (без шва эндпоинт fail-closed).
+    let router: Arc<dyn aeris_dns::EndpointRouter> = Arc::new(StubRouter {
+        bootstrap: bootstrap.clone(),
+    });
+    let mut resolver = OrchestratedResolver::new(bootstrap.clone(), tls, DnsCache::new())
+        .with_endpoint_router(router)
+        .with_dnssec(true);
     let plan = policy.chain_for("www.cloudflare.com");
     let resp = resolver
         .resolve(&plan, "www.cloudflare.com", Qtype::A)
