@@ -151,6 +151,102 @@ fn tfo_supported_once() -> bool {
     info.dw_major_version > 10 || (info.dw_major_version == 10 && info.dw_build_number >= 14393)
 }
 
+/// The TCP keepalive policy (12-43c N1 — решение владельца 30.12
+/// (a) КОНСУМПЦИЯ). Паритет mihomo `component/keepalive` атомиков
+/// (`tcp_keepalive.go:11-15`: `disableKeepAlive`/`keepAliveIdle`/
+/// `keepAliveInterval`) + сеттера эталона `hub/executor/executor.go`
+/// (`updateGeneral`): политика живёт в процесс-глобальном держателе,
+/// применяются к каждому TCP-дial-сокету после коннекта (Go-точка —
+/// `newTCPConn` @ `tcpsock.go:288-305`).
+///
+/// # Семантика (верифицирована по GOROOT Go 1.27)
+///
+/// - `disable == true` — эталон `setNetDialer` @
+///   `tcp_keepalive_go123.go:29-38`: `dialer.KeepAlive = -1` —
+///   НИКАКИХ опций (сокеты остаются с SO_KEEPALIVE=0 — дефолт ОС);
+/// - `disable == false` — `Enable:true` семантика `newTCPConn`:
+///   `SO_KEEPALIVE=1`;
+/// - `idle_secs`/`interval_secs` — секунды (единицы Win10 16299+
+///   `TCP_KEEPIDLE`/`TCP_KEEPINTVL` — `dial.go:23-55` @
+///   `C:\tools\go`): `0` — рантайм-дефолт 15s (dial.go:18-27,
+///   go.dev/issue/31510), отрицательное — опция ПРОПУСКАЕТСЯ
+///   (`d < 0 → return nil`), положительное — ставится как есть
+///   (эталон округляет вверх до секунды — конфиг уже целосекунден);
+/// - счётчик: эталон `KeepAliveConfig.Count` = 0 → `TCP_KEEPCNT=9`
+///   (`tcpsockopt_windows.go:57-67`; поддержка с Win10 15063 —
+///   выше обеих целей матрицы).
+///
+/// # Границы платформенной ветки
+///
+/// Ветка `TCP_KEEPIDLE`/`TCP_KEEPINTVL` (не старая `SIO_KEEPALIVE_VALS`
+/// с миллисекундами) — эталонная при Win10 16299+ (`SupportTCPKeepAlive*`
+/// @ `tcp_keepalive_go123_windows.go`); цели матрицы (Windows 10 22H2 /
+/// 11) выше гейта — старый `setKeepAliveIdleAndInterval` путь НЕ
+/// зеркалируется (документированное упрощение: ветка живёт только на
+/// ядрах ниже 1709, которых в матрице нет).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TcpKeepAlivePolicy {
+    /// `disable-keep-alive` (эталонный дефолт: `false` —
+    /// `tcp_keepalive.go:14`).
+    pub disable: bool,
+    /// `keep-alive-idle` в секундах (эталонный дефолт: 0 —
+    /// `tcp_keepalive.go:12`; 0 на применении = рантайм-дефолт 15s).
+    pub idle_secs: i64,
+    /// `keep-alive-interval` в секундах (эталонный дефолт: 0 —
+    /// `tcp_keepalive.go:13`; 0 на применении = рантайм-дефолт 15s).
+    pub interval_secs: i64,
+}
+
+/// The process-global keepalive holder (12-43c N1 — зеркало
+/// процесс-глобальных атомиков эталона `tcp_keepalive.go:11-15`:
+/// `run_session` сеттит политику из аксессоров документа; диал-сайты
+/// читают её на каждый сокет).
+static KEEPALIVE_POLICY: std::sync::RwLock<TcpKeepAlivePolicy> =
+    std::sync::RwLock::new(TcpKeepAlivePolicy {
+        disable: false,
+        idle_secs: 0,
+        interval_secs: 0,
+    });
+
+/// Set the process-global keepalive policy (зеркало
+/// `updateGeneral` @ `executor.go:394-421`: `keepalive.Set*` перед
+/// первым диалом).
+pub fn set_tcp_keepalive_policy(policy: TcpKeepAlivePolicy) {
+    // The write is a single Copy assignment — poisoning cannot leave a
+    // partial value; the stale policy rides (the atomic-store shape).
+    *KEEPALIVE_POLICY
+        .write()
+        .unwrap_or_else(|error| error.into_inner()) = policy;
+}
+
+/// The process-global keepalive policy as set by
+/// [`set_tcp_keepalive_policy`] (дефолт — нулевая форма: keepalive ON
+/// с рантайм-дефолтами 15/15/9 — поведение паритетно без ключей).
+pub fn tcp_keepalive_policy() -> TcpKeepAlivePolicy {
+    *KEEPALIVE_POLICY
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// The best-effort keepalive application facade (12-43c N1): применяет
+/// процесс-глобальную [`TcpKeepAlivePolicy`] к сырому сокет-дескриптору.
+///
+/// ОШИБКИ НЕ ПРОПАГИРУЮТСЯ — паритет Go `newTCPConn` @
+/// `tcpsock.go:300-304`: `SetKeepAliveConfig` вызывается ИГНОРИРУЯ
+/// ошибку (best-effort; диал не отменяется). Вызывающая сторона
+/// владеет дескриптором (протокол владения — SAFETY на вызове:
+/// дескриптор валиден, не закрыт, принадлежит вызывающему слою).
+#[cfg(windows)]
+pub fn apply_tcp_keepalive(socket: usize) {
+    let policy = tcp_keepalive_policy();
+    platform::apply_keepalive(socket, &policy);
+}
+
+/// The non-Windows no-op shape (фаейс единообразен — вызывающие слои
+/// ничего не гейтят; Aeris shipping — Windows).
+#[cfg(not(windows))]
+pub fn apply_tcp_keepalive(_socket: usize) {}
+
 /// The interface index of the adapter carrying `name` (EXACT matching
 /// — the reference `component/iface` `ResolveInterface` @ `af0c8cd6`
 /// `iface.go:108-120`: a plain map lookup, a missing name is
@@ -209,6 +305,9 @@ pub fn dial_bound(
 ) -> io::Result<std::net::TcpStream> {
     let stream = RawStream::stream(addr.ip())?;
     dial_bound_sequence(&stream, addr, if_index, deadline)?;
+    // 12-43c N1: keepalive после коннекта, до adoption (Go-точка —
+    // `newTCPConn`: опции живут на сокете, std-перехват не сбрасывает).
+    stream.apply_keepalive();
     stream.into_stream()
 }
 
@@ -300,6 +399,8 @@ pub fn dial_tfo(
 ) -> io::Result<std::net::TcpStream> {
     let stream = RawStream::stream(addr.ip())?;
     dial_tfo_sequence(&stream, addr, early_data, if_index, nodelay, deadline)?;
+    // 12-43c N1: keepalive после коннекта (обе ветки — TFO и plain).
+    stream.apply_keepalive();
     stream.into_stream()
 }
 
@@ -408,10 +509,11 @@ mod platform {
 
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, FIONBIO, INVALID_SOCKET, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, POLLERR,
-        POLLNVAL, POLLOUT, SIO_GET_EXTENSION_FUNCTION_POINTER, SO_ERROR, SO_UPDATE_CONNECT_CONTEXT,
-        SOCK_STREAM, SOL_SOCKET, TCP_FASTOPEN, TCP_NODELAY, WSADATA, WSAGetLastError,
-        WSAID_CONNECTEX, WSAIoctl, WSAPOLLFD, WSAPoll, WSAStartup, bind, closesocket, connect,
-        getsockopt, ioctlsocket, setsockopt, socket,
+        POLLNVAL, POLLOUT, SIO_GET_EXTENSION_FUNCTION_POINTER, SO_ERROR, SO_KEEPALIVE,
+        SO_UPDATE_CONNECT_CONTEXT, SOCK_STREAM, SOL_SOCKET, TCP_FASTOPEN, TCP_KEEPCNT,
+        TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_NODELAY, WSADATA, WSAGetLastError, WSAID_CONNECTEX,
+        WSAIoctl, WSAPOLLFD, WSAPoll, WSAStartup, bind, closesocket, connect, getsockopt,
+        ioctlsocket, setsockopt, socket,
     };
 
     /// The raw descriptor (`SOCKET` — the winsock handle grammar).
@@ -637,6 +739,56 @@ mod platform {
         setsockopt_int(fd, IPPROTO_TCP, TCP_NODELAY, 1)
     }
 
+    /// The keepalive application (12-43c N1 — паритет Go 1.27
+    /// `newTCPConn` @ `tcpsock.go:288-305` +
+    /// `tcpsockopt_windows.go:23-67`): `disable` — НИКАКИХ опций
+    /// (`dialer.KeepAlive = -1` форма); иначе `SO_KEEPALIVE=1` +
+    /// `TCP_KEEPIDLE`/`TCP_KEEPINTVL` (секунды; 0 → рантайм-дефолт
+    /// 15s, отрицательное → ПРОПУСК опции) + `TCP_KEEPCNT=9`
+    /// (эталонный `Count:0` → дефолт 9).
+    ///
+    /// ОШИБКИ НЕ PROPAGATE — паритет `newTCPConn` (вызов ИГНОРИРУЕТ
+    /// ошибку `SetKeepAliveConfig`; диал не отменяется).
+    ///
+    /// Значения i64 → i32: конфигурационные секунды; насыщение до
+    /// i32::MAX для патологических величин (эталонная `SetsockoptInt`
+    /// передаёт значение как целое — усечение эквивалентно для
+    /// реальных профилей; документированная граница).
+    pub fn apply_keepalive(fd: RawSocket, policy: &super::TcpKeepAlivePolicy) {
+        if policy.disable {
+            return;
+        }
+        // SO_KEEPALIVE=1 — вкл. проб (эталон: Enable-форма).
+        let _ = setsockopt_int(fd, SOL_SOCKET, SO_KEEPALIVE, 1);
+        if let Some(secs) = keepalive_secs(policy.idle_secs) {
+            let _ = setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPIDLE, secs);
+        }
+        if let Some(secs) = keepalive_secs(policy.interval_secs) {
+            let _ = setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPINTVL, secs);
+        }
+        // Count: эталонный `KeepAliveConfig.Count` = 0 → дефолт 9
+        // (`tcpsockopt_windows.go:57-62`); михомо не выставляет
+        // отдельный ключ — 9 ВСЕГДА при Enable-форме.
+        let _ = setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPCNT, 9);
+    }
+
+    /// The seconds resolution (12-43c N1 — Go-семантика
+    /// `tcpsockopt_windows.go:28-32`): `0` → рантайм-дефолт 15
+    /// (`defaultTCPKeepAliveIdle/Interval` @ `dial.go:18-23`),
+    /// отрицательное → `None` (опция пропускается — `d < 0 → return
+    /// nil`), положительное → как есть (эталон округляет ВВЕРХ до
+    /// секунды — конфиг целосекунден, округление не нужно).
+    pub(crate) fn keepalive_secs(value: i64) -> Option<i32> {
+        if value < 0 {
+            return None;
+        }
+        Some(if value == 0 {
+            15
+        } else {
+            i32::try_from(value).unwrap_or(i32::MAX)
+        })
+    }
+
     /// The TFO dialer switch (the tfo-go `setTFODialer` →
     /// `setTFO(fd, 1)` → `SetsockoptInt(IPPROTO_TCP, TCP_FASTOPEN, 1)`
     /// shape — `sockopt_windows.go:5-8` + `sockopt_connect_generic.go`
@@ -682,6 +834,33 @@ mod platform {
             )))
         } else {
             Ok(())
+        }
+    }
+
+    /// The integer getsockopt (12-43c — тестовый readback keepalive-
+    /// опций; та же ограниченная форма, что [`setsockopt_int`]).
+    #[cfg(test)]
+    pub fn getsockopt_int(fd: RawSocket, level: i32, option: i32) -> io::Result<i32> {
+        let mut value: i32 = 0;
+        let mut len: i32 = std::mem::size_of::<i32>() as i32;
+        // SAFETY: `value`/`len` outlive the synchronous `getsockopt`
+        // call; the descriptor comes from `raw_stream_socket`.
+        let ret = unsafe {
+            getsockopt(
+                fd,
+                level,
+                option,
+                (&mut value as *mut i32).cast::<u8>(),
+                &mut len,
+            )
+        };
+        if ret != 0 {
+            Err(io::Error::other(format!(
+                "getsockopt(level {level}, option {option}) failed ({})",
+                unsafe { WSAGetLastError() }
+            )))
+        } else {
+            Ok(value)
         }
     }
 
@@ -886,6 +1065,16 @@ impl RawStream {
     /// The Nagle switch off (the tfo-go `setNoDelay` parity).
     pub fn set_nodelay(&self) -> io::Result<()> {
         platform::set_nodelay(self.fd()?)
+    }
+
+    /// The keepalive application (12-43c N1 — процесс-глобальная
+    /// [`TcpKeepAlivePolicy`]; best-effort: ошибки НЕ PROPAGATE —
+    /// паритет Go `newTCPConn` @ `tcpsock.go:300-304`). Adopted
+    /// streams skip silently (фаейс-инвариант).
+    pub fn apply_keepalive(&self) {
+        if let Ok(fd) = self.fd() {
+            platform::apply_keepalive(fd, &tcp_keepalive_policy());
+        }
     }
 
     /// The TFO dialer switch (the tfo-go `setTFO` parity —
@@ -1347,5 +1536,153 @@ mod socket_tests {
         .unwrap();
         drop(stream);
         server.join().unwrap();
+    }
+
+    // ===== 12-43c N1 — keepalive-домен (TcpKeepAlivePolicy) =====
+
+    /// Держатель политики + фасад: запись/чтение, инертность дефолта,
+    /// чтение фасадом. ЕДИНСТВЕННЫЙ тест, трогающий процесс-глобальный
+    /// держатель (остальные тесты читают политику ЯВНО — гонок нет;
+    /// сам тест НЕ параллелится с другими держатель-тестами — он один).
+    #[test]
+    fn keepalive_policy_holder_and_facade() {
+        let original = tcp_keepalive_policy();
+        assert_eq!(
+            original,
+            TcpKeepAlivePolicy {
+                disable: false,
+                idle_secs: 0,
+                interval_secs: 0,
+            },
+            "дефолт держателя — нулевая форма (паритет атомиков эталона)"
+        );
+        set_tcp_keepalive_policy(TcpKeepAlivePolicy {
+            disable: true,
+            idle_secs: -1,
+            interval_secs: 30,
+        });
+        assert_eq!(
+            tcp_keepalive_policy(),
+            TcpKeepAlivePolicy {
+                disable: true,
+                idle_secs: -1,
+                interval_secs: 30,
+            }
+        );
+
+        // Фасад читает процесс-глобальную политику (проводка
+        // `run_session` → держатель → фасад на сокетах).
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Networking::WinSock::{IPPROTO_TCP, SO_KEEPALIVE, SOL_SOCKET};
+            set_tcp_keepalive_policy(TcpKeepAlivePolicy {
+                disable: false,
+                idle_secs: 7,
+                interval_secs: 0,
+            });
+            let fd = platform::raw_stream_socket(IpAddr::V4("127.0.0.1".parse().unwrap())).unwrap();
+            apply_tcp_keepalive(fd);
+            assert_eq!(
+                platform::getsockopt_int(fd, SOL_SOCKET, SO_KEEPALIVE).unwrap(),
+                1
+            );
+            assert_eq!(
+                platform::getsockopt_int(fd, IPPROTO_TCP, 3).unwrap(),
+                7,
+                "TCP_KEEPIDLE (=3, секунды) — 7 из глобальной политики"
+            );
+            platform::close(fd);
+        }
+
+        // Реставрация дефолта (соседние тесты не должны зависеть).
+        set_tcp_keepalive_policy(original);
+        assert_eq!(tcp_keepalive_policy(), original);
+    }
+
+    /// Resolution секунд (Go-семантика `tcpsockopt_windows.go:28-32`):
+    /// 0 → рантайм-дефолт 15; отрицательное → None (пропуск опции);
+    /// положительное → как есть; гигантское → насыщение i32::MAX.
+    #[test]
+    fn keepalive_secs_resolution() {
+        assert_eq!(platform::keepalive_secs(0), Some(15));
+        assert_eq!(platform::keepalive_secs(-1), None);
+        assert_eq!(platform::keepalive_secs(i64::MIN), None);
+        assert_eq!(platform::keepalive_secs(30), Some(30));
+        assert_eq!(platform::keepalive_secs(1), Some(1));
+        assert_eq!(platform::keepalive_secs(i64::MAX), Some(i32::MAX));
+    }
+
+    /// Readback применения на живом сокете (12-43c N1): семантика
+    /// GO-паритета — SO_KEEPALIVE=1 при Enable-форме; секунды;
+    /// отрицательное ПРОПУСКАЕТ опцию (предыдущее значение живёт);
+    /// disable — НИКАКИХ опций (SO_KEEPALIVE остаётся 0).
+    #[cfg(windows)]
+    #[test]
+    fn apply_keepalive_readback() {
+        use windows_sys::Win32::Networking::WinSock::{
+            IPPROTO_TCP, SO_KEEPALIVE, SOL_SOCKET, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL,
+        };
+
+        let read = |fd: usize, level: i32, option: i32| {
+            platform::getsockopt_int(fd, level, option).unwrap()
+        };
+
+        // Форма по умолчанию (0/0): 15/15/9 + SO_KEEPALIVE=1.
+        let fd = platform::raw_stream_socket(IpAddr::V4("127.0.0.1".parse().unwrap())).unwrap();
+        platform::apply_keepalive(
+            fd,
+            &TcpKeepAlivePolicy {
+                disable: false,
+                idle_secs: 0,
+                interval_secs: 0,
+            },
+        );
+        assert_eq!(read(fd, SOL_SOCKET, SO_KEEPALIVE), 1);
+        assert_eq!(read(fd, IPPROTO_TCP, TCP_KEEPIDLE), 15);
+        assert_eq!(read(fd, IPPROTO_TCP, TCP_KEEPINTVL), 15);
+        assert_eq!(read(fd, IPPROTO_TCP, TCP_KEEPCNT), 9);
+        platform::close(fd);
+
+        // Профиль владельца (interval:30, idle нет): 15/30/9.
+        let fd = platform::raw_stream_socket(IpAddr::V4("127.0.0.1".parse().unwrap())).unwrap();
+        platform::apply_keepalive(
+            fd,
+            &TcpKeepAlivePolicy {
+                disable: false,
+                idle_secs: 0,
+                interval_secs: 30,
+            },
+        );
+        assert_eq!(read(fd, IPPROTO_TCP, TCP_KEEPIDLE), 15);
+        assert_eq!(read(fd, IPPROTO_TCP, TCP_KEEPINTVL), 30);
+        assert_eq!(read(fd, IPPROTO_TCP, TCP_KEEPCNT), 9);
+
+        // Отрицательное → опция ПРОПУСКАЕТСЯ: предыдущее значение
+        // живёт (Go `d < 0 → return nil`, не сброс).
+        platform::apply_keepalive(
+            fd,
+            &TcpKeepAlivePolicy {
+                disable: false,
+                idle_secs: -1,
+                interval_secs: -5,
+            },
+        );
+        assert_eq!(read(fd, IPPROTO_TCP, TCP_KEEPIDLE), 15);
+        assert_eq!(read(fd, IPPROTO_TCP, TCP_KEEPINTVL), 30);
+        platform::close(fd);
+
+        // disable → НИКАКИХ опций (эталон `dialer.KeepAlive = -1`):
+        // свежий сокет остаётся с SO_KEEPALIVE=0.
+        let fd = platform::raw_stream_socket(IpAddr::V4("127.0.0.1".parse().unwrap())).unwrap();
+        platform::apply_keepalive(
+            fd,
+            &TcpKeepAlivePolicy {
+                disable: true,
+                idle_secs: 30,
+                interval_secs: 30,
+            },
+        );
+        assert_eq!(read(fd, SOL_SOCKET, SO_KEEPALIVE), 0);
+        platform::close(fd);
     }
 }

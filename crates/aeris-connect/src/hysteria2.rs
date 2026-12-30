@@ -1620,6 +1620,11 @@ pub async fn connect_hysteria2(
     // C7 12-40c: фильтр семейств резолва (`ip-version`); QUIC-привязка
     // интерфейса — документированный разрыв C7.
     let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
+    // 12-43c N2 (документированный разрыв): QUIC-поверхность СЕРИЙНА —
+    // `aeris-hysteria2` не имеет шва dial/handshake (плюс `!Send`
+    // будущее — инлайн-поток), гонка слитых QUIC-хендшейков исказила
+    // бы семантику. `tcp-concurrent` — TCP-поверхность; шов
+    // dial/handshake — кандидат P-queue.
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
         // OsRng: production randomness for the auth padding (the crate

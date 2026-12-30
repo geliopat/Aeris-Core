@@ -195,6 +195,11 @@ impl DirectDialer for SystemDirectDialer {
         // WouldBlock to "nothing pending right now" (the C.7d4b
         // decision 3 semantics the pipeline owns).
         stream.set_nonblocking(true)?;
+        // 12-43c N1: keepalive-политика на подключённом сокете
+        // (паритет `newTCPConn`; best-effort — ошибки не
+        // пропагируются).
+        #[cfg(windows)]
+        apply_keepalive(&stream);
         Ok(SystemDirectTcpSession { stream })
     }
 
@@ -286,6 +291,17 @@ impl DirectUdpSession for SystemDirectUdpSession {
 /// destination); the import closes that gap.
 #[cfg(windows)]
 use aeris_winsock::is_global_unicast;
+
+/// 12-43c N1: процесс-глобальная keepalive-политика на подключённом
+/// DIRECT-сокете (паритет Go `newTCPConn` @ `tcpsock.go:288-305`:
+/// опции ставятся ПОСЛЕ коннекта на каждый TCP-сокет — DIRECT-нога
+/// НЕ исключение). Best-effort: ошибки НЕ пропагируются (эталон
+/// игнорирует `SetKeepAliveConfig`-сбой — диал не отменяется).
+#[cfg(windows)]
+fn apply_keepalive(stream: &TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    aeris_winsock::apply_tcp_keepalive(stream.as_raw_socket() as usize);
+}
 
 /// The injectable source-interface seam (D-54, 12-12a-i): the
 /// physical-interface resolution for the DIRECT-leg bind. The
@@ -684,7 +700,14 @@ fn adopt_stream(fd: winsock::RawSocket) -> io::Result<TcpStream> {
     use std::os::windows::io::FromRawSocket;
     let stream = unsafe { TcpStream::from_raw_socket(fd as u64) };
     match stream.set_nonblocking(true) {
-        Ok(()) => Ok(stream),
+        Ok(()) => {
+            // 12-43c N1: единая точка усыновления подключённого
+            // дескриптора (немгновенный коннект + завершение
+            // pending-гонки) — keepalive-политика ставится здесь
+            // (паритет `newTCPConn`: ПОСЛЕ коннекта; best-effort).
+            apply_keepalive(&stream);
+            Ok(stream)
+        }
         Err(error) => {
             drop(stream);
             Err(error)

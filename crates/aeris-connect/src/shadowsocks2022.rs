@@ -357,26 +357,25 @@ pub async fn connect_shadowsocks2022(
     // `connect_transport_stream`; учёт capacity/таймаутов транспорта
     // одинаков).
     let bind_index = crate::basic_dial::resolve_bind_index(&spec.dial)?;
-    let mut last_err: Option<ConnectError> = None;
-    for addr in addrs {
-        let stream = match crate::basic_dial::connect_transport_stream(
-            transport, addr, &spec.dial, bind_index,
-        )
-        .await
-        {
-            Ok(stream) => stream,
-            Err(err) => {
-                last_err = Some(ConnectError::Transport(err));
-                continue;
+    // 12-43c N2: гонка/серийный диал адресов (гейт `tcp-concurrent` —
+    // [`crate::dial_policy`]); хендшейк SIP022 после ПОБЕДИТЕЛЯ
+    // (эталон гонит ТОЛЬКО диал — протокольный отказ на доступном
+    // адресе авторитетен).
+    let stream =
+        crate::basic_dial::race_dial(addrs, crate::dial_policy::tcp_concurrent(), |addr| {
+            let transport = transport.clone();
+            let dial = spec.dial.clone();
+            async move {
+                crate::basic_dial::connect_transport_stream(&transport, addr, &dial, bind_index)
+                    .await
+                    .map_err(ConnectError::Transport)
             }
-        };
-        return spec
-            .client()
-            .connect_tcp(stream, &dest, &mut aeris_shadowsocks2022::OsRng)
-            .await
-            .map_err(ConnectError::Shadowsocks2022);
-    }
-    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+        })
+        .await?;
+    spec.client()
+        .connect_tcp(stream, &dest, &mut aeris_shadowsocks2022::OsRng)
+        .await
+        .map_err(ConnectError::Shadowsocks2022)
 }
 
 /// Установить SS2022 TCP-сессию поверх REALITY-туннеля (A1:
@@ -418,27 +417,22 @@ pub async fn connect_shadowsocks2022_reality(
     );
     let dest = ss2022_target_addr_port(&spec.target)?;
     let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
-    let mut last_err: Option<ConnectError> = None;
-    for addr in addrs {
-        let tcp = match crate::basic_dial::connect_node_stream(addr, &spec.dial).await {
-            Ok(s) => s,
-            Err(err) => {
-                last_err = Some(err);
-                continue;
-            }
-        };
-        // Хендшейк-фаза: отказ авторитетен на первом доступном адресе
-        // (без cross-family retry — паритет `connect_reality`).
-        let tunnel = aeris_reality::reality_dial(tcp, reality_config, deadline)
-            .await
-            .map_err(ConnectError::Reality)?;
-        return spec
-            .client()
-            .connect_tcp(tunnel, &dest, &mut aeris_shadowsocks2022::OsRng)
-            .await
-            .map_err(ConnectError::Shadowsocks2022);
-    }
-    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+    // 12-43c N2: гонка/серийный диал адресов (гейт `tcp-concurrent`);
+    // хендшейк-фаза после ПОБЕДИТЕЛЯ (отказ авторитетен на первом
+    // доступном адресе — без cross-family retry, паритет
+    // `connect_reality`).
+    let tcp = crate::basic_dial::race_dial(addrs, crate::dial_policy::tcp_concurrent(), |addr| {
+        let dial = spec.dial.clone();
+        async move { crate::basic_dial::connect_node_stream(addr, &dial).await }
+    })
+    .await?;
+    let tunnel = aeris_reality::reality_dial(tcp, reality_config, deadline)
+        .await
+        .map_err(ConnectError::Reality)?;
+    spec.client()
+        .connect_tcp(tunnel, &dest, &mut aeris_shadowsocks2022::OsRng)
+        .await
+        .map_err(ConnectError::Shadowsocks2022)
 }
 
 /// Установить SS2022 TCP-сессию поверх rustls TLS (A1: SS2022+TLS,

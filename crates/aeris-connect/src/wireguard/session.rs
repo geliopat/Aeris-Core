@@ -247,6 +247,9 @@ impl WireGuardSession {
         let addrs =
             super::resolve_endpoint(&spec.config.server, spec.config.port, spec.dial.ip_version)
                 .await?;
+        // 12-43c N2 (документированный разрыв): WG-поверхность СЕРИЙНА
+        // — цикл выбирает ЛОКАЛЬНЫЙ bind-сокет (первый удачный), а не
+        // гонит диалы; `tcp-concurrent` — TCP-диал-сайты.
         let mut last_err: Option<WireGuardConnectError> = None;
         let mut bound = None;
         for candidate in addrs {

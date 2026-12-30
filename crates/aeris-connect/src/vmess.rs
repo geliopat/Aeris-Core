@@ -711,7 +711,8 @@ pub async fn connect_vmess_xudp(
 // ---------------------------------------------------------------------------
 
 /// Задиспаться REALITY-туннелем узла (A1): resolve → TCP-соединение
-/// (dual-stack, адрес за адресом) → [`aeris_reality::reality_dial`]
+/// (dual-stack; 12-43c N2 — гонка/серийно по гейту `tcp-concurrent`) →
+/// [`aeris_reality::reality_dial`]
 /// (пумп-задача: хендшейк + копирующая петля рекорд-слоя —
 /// `aeris-reality` модуль `dial`). Протокольный отказ на доступном
 /// адресе авторитетен (без cross-family retry) — паритет
@@ -735,21 +736,19 @@ async fn dial_reality_stream(
         spec.fingerprint.as_deref(),
     );
     let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
-    let mut last_err: Option<ConnectError> = None;
-    for addr in addrs {
-        let tcp = match crate::basic_dial::connect_node_stream(addr, &spec.dial).await {
-            Ok(s) => s,
-            Err(err) => {
-                last_err = Some(err);
-                continue;
-            }
-        };
-        // Хендшейк-фаза: отказ авторитетен на первом доступном адресе.
-        return aeris_reality::reality_dial(tcp, reality_config, deadline)
-            .await
-            .map_err(ConnectError::Reality);
-    }
-    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+    // 12-43c N2: гонка/серийный диал адресов (гейт `tcp-concurrent` —
+    // [`crate::dial_policy`]); хендшейк-фаза после ПОБЕДИТЕЛЯ (эталон
+    // `parallelDialContext` гонит ТОЛЬКО диал — протокольный отказ на
+    // доступном адресе авторитетен, без cross-address retry хендшейка).
+    let tcp = crate::basic_dial::race_dial(addrs, crate::dial_policy::tcp_concurrent(), |addr| {
+        let dial = spec.dial.clone();
+        async move { crate::basic_dial::connect_node_stream(addr, &dial).await }
+    })
+    .await?;
+    // Хендшейк-фаза: отказ авторитетен на первом доступном адресе.
+    aeris_reality::reality_dial(tcp, reality_config, deadline)
+        .await
+        .map_err(ConnectError::Reality)
 }
 
 /// Установить VMess TCP-сессию (команда 1) поверх REALITY-туннеля

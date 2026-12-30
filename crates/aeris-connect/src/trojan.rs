@@ -1015,26 +1015,23 @@ async fn dial_reality_stream(
         spec.fingerprint.as_deref(),
     );
     let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
-    let mut last_err: Option<ConnectError> = None;
-    for addr in addrs {
-        let tcp = match crate::basic_dial::connect_node_stream(addr, &spec.dial).await {
-            Ok(s) => s,
-            Err(err) => {
-                last_err = Some(err);
-                continue;
-            }
-        };
-        // Хендшейк-фаза: отказ авторитетен на первом доступном адресе.
-        let tunnel = aeris_reality::reality_dial(tcp, reality_config, deadline)
-            .await
-            .map_err(ConnectError::Reality)?;
-        // A7-2: SS classic слой — над туннелем, ПЕРЕД trojan-заголовком.
-        return Ok(match spec.ss_cipher.clone() {
-            Some(cipher) => TrojanDataStream::Ss(Box::new(cipher.wrap(tunnel))),
-            None => TrojanDataStream::Plain(Box::new(tunnel)),
-        });
-    }
-    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+    // 12-43c N2: гонка/серийный диал адресов (гейт `tcp-concurrent` —
+    // [`crate::dial_policy`]); хендшейк-фаза после ПОБЕДИТЕЛЯ (отказ
+    // авторитетен на первом доступном адресе).
+    let tcp = crate::basic_dial::race_dial(addrs, crate::dial_policy::tcp_concurrent(), |addr| {
+        let dial = spec.dial.clone();
+        async move { crate::basic_dial::connect_node_stream(addr, &dial).await }
+    })
+    .await?;
+    // Хендшейк-фаза: отказ авторитетен на первом доступном адресе.
+    let tunnel = aeris_reality::reality_dial(tcp, reality_config, deadline)
+        .await
+        .map_err(ConnectError::Reality)?;
+    // A7-2: SS classic слой — над туннелем, ПЕРЕД trojan-заголовком.
+    Ok(match spec.ss_cipher.clone() {
+        Some(cipher) => TrojanDataStream::Ss(Box::new(cipher.wrap(tunnel))),
+        None => TrojanDataStream::Plain(Box::new(tunnel)),
+    })
 }
 
 /// Установить Trojan TCP-сессию (команда 1) поверх REALITY-туннеля

@@ -1264,6 +1264,72 @@ impl ConfigDocument {
         self.parsed.get("ipv6").and_then(Value::as_bool)
     }
 
+    /// The top-level `disable-keep-alive` flag as a bool, or `None` when
+    /// absent/not a bool (12-43c N1 — решение владельца 30.12 (a)).
+    /// Reference default when absent: false (нулевое значение `RawConfig`,
+    /// config.go:452); консумпция — aeris-winsock (`TcpKeepAlivePolicy`,
+    /// сет 12-43c). [`ConfigDocument::check`] must run first (it
+    /// type-checks the flag).
+    pub fn disable_keep_alive(&self) -> Option<bool> {
+        self.parsed
+            .get("disable-keep-alive")
+            .and_then(Value::as_bool)
+    }
+
+    /// The top-level `keep-alive-idle` в секундах (i64 — эталонный тип
+    /// Go `int`, config.go:450), or `None` when absent/not an integer
+    /// (12-43c N1). Reference default when absent: 0 — нулевое значение
+    /// читается рантайм-дефолтом 15s при применении (Go-семантика
+    /// `defaultTCPKeepAliveIdle`); отрицательное — опция пропускается.
+    /// [`ConfigDocument::check`] must run first.
+    pub fn keep_alive_idle_secs(&self) -> Option<i64> {
+        self.parsed.get("keep-alive-idle").and_then(Value::as_i64)
+    }
+
+    /// The top-level `keep-alive-interval` в секундах (i64 — эталонный
+    /// тип Go `int`, config.go:451), or `None` when absent/not an
+    /// integer (12-43c N1). Reference default when absent: 0 — рантайм-
+    /// дефолт 15s при применении; отрицательное — опция пропускается.
+    /// [`ConfigDocument::check`] must run first.
+    pub fn keep_alive_interval_secs(&self) -> Option<i64> {
+        self.parsed
+            .get("keep-alive-interval")
+            .and_then(Value::as_i64)
+    }
+
+    /// The top-level `unified-delay` flag as a bool, or `None` when
+    /// absent/not a bool (12-43c N2). Reference default when absent:
+    /// false (config.go:497). ГРАНИЦА консумпции: точка — вторая тёплая
+    /// проба прод-хелс-замера (mihomo `adapter/adapter.go:259-274`),
+    /// которая живёт в прод-композиции проб (P3-E — граница
+    /// `health_runtime`); в 12-43c ключ гейтнут + аксессорен (консумпция
+    /// — с прод-пробером). [`ConfigDocument::check`] must run first.
+    pub fn unified_delay(&self) -> Option<bool> {
+        self.parsed.get("unified-delay").and_then(Value::as_bool)
+    }
+
+    /// The top-level `tcp-concurrent` flag as a bool, or `None` when
+    /// absent/not a bool (12-43c N2 — решение владельца 30.12 (a)).
+    /// Reference default when absent: false (config.go:504 — дефолт
+    /// ВЫКЛ, горячий путь принят владельцем осознанно); консумпция —
+    /// гонка адресов aeris-connect (`race_addrs`, сет 12-43c).
+    /// [`ConfigDocument::check`] must run first.
+    pub fn tcp_concurrent(&self) -> Option<bool> {
+        self.parsed.get("tcp-concurrent").and_then(Value::as_bool)
+    }
+
+    /// The top-level `interface-name` как есть, or `None` when absent/
+    /// not a string (12-43c F — решение владельца 31.12 N6: КОНСУМПЦИЯ
+    /// (дефолт-фолбэк)). Reference default when absent: `""` (нулевое
+    /// значение — пустая строка ИЕРТИЧНА: эталонная консумпция проверяет
+    /// `!= ""`, `dialer.go:106/163`). Консумпция — aeris-connect
+    /// (`DialPolicy::default_interface`: нодный диал без собственного
+    /// `interface-name` берёт верхнеуровневый).
+    /// [`ConfigDocument::check`] must run first (string-форма).
+    pub fn interface_name(&self) -> Option<&str> {
+        self.parsed.get("interface-name").and_then(Value::as_str)
+    }
+
     /// The raw `dns` mapping as parsed, or `None` when absent/not a map
     /// (C.7d3). The TUN wiring consumes `dns.fake-ip-range` from it (the
     /// derived IPv4 address rule); values pass through verbatim.
@@ -1469,6 +1535,24 @@ impl ConfigDocument {
         enum_field_ci(root, "find-process-mode", &["always", "off", "strict"])?;
         for field in ["ipv6", "allow-lan"] {
             bool_field(root, field)?;
+        }
+        // 12-43c (N1/N2 — решения владельца 30.12): верхнеуровневые
+        // рантайм-ключи. Keepalive-семейство: `disable-keep-alive` —
+        // бул (консумпция — aeris-winsock `TcpKeepAlivePolicy`);
+        // `keep-alive-idle`/`keep-alive-interval` — Go `int`
+        // (config.go:450-451): отрицательные НЕСУТ этичны (пробы
+        // диала отключаются / опция пропускается — Go-семантика
+        // `setKeepAliveIdle/Interval`), поэтому строгая целая форма
+        // (прецедент D12/routing-mark: любое i64-целое, флоты/строки
+        // отклоняются). `tcp-concurrent` — бул (консумпция — гонка
+        // адресов aeris-connect `race_addrs`); `unified-delay` — бул
+        // (точка консумпции — прод-композиция проб (P3-E), граница
+        // задокументирована в aeris-core `health_runtime`).
+        for field in ["disable-keep-alive", "unified-delay", "tcp-concurrent"] {
+            bool_field(root, field)?;
+        }
+        for field in ["keep-alive-idle", "keep-alive-interval"] {
+            strict_int_field(root, field, field)?;
         }
         for field in [
             "port",

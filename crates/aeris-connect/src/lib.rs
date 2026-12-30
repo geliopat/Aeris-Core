@@ -51,6 +51,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 mod basic_dial;
 pub use basic_dial::{DialOptions, IpVersion};
 
+/// Процесс-глобальная диал-политика (12-43c N2/F): `tcp-concurrent` +
+/// верхнеуровневый `interface-name`-фолбэк (проводка — `run_session`).
+pub mod dial_policy;
+
 /// Нодный `smux` (C8, срез 12-41d): обёртка мультиплексора
 /// sing-mux над исходящим диалом ноды (паритет mihomo
 /// `adapter/parser.go:234-248` + `adapter/outbound/singmux.go` +
@@ -2070,121 +2074,122 @@ pub(crate) async fn dial_transport(
     // capacity/таймаутов одинаков).
     let addrs = resolve_server(server, port, dial.ip_version).await?;
     let bind_index = basic_dial::resolve_bind_index(dial)?;
-    let mut last_err: Option<ConnectError> = None;
-    for addr in addrs {
-        let stream =
-            match basic_dial::connect_transport_stream(transport, addr, dial, bind_index).await {
-                Ok(stream) => stream,
-                Err(err) => {
-                    last_err = Some(ConnectError::Transport(err));
-                    continue;
-                }
-            };
-        // A7-3: shadow-tls v2 — камуфляжный хендшейк через tee-хеш,
-        // затем V2Stream app-data фрейминг принимает роль TLS-стрима
-        // (паритет `DialContextConn` case 2: `newHashReadConn` →
-        // хендшейк → `newClientConn(hashConn)`; TLS-сессия после
-        // рукопожатия НЕ используется — данные идут псевдо-TLS
-        // записями).
-        if shadow_tls.is_some_and(|s| s.version == aeris_shadowtls_core::Version::V2) {
-            let spec = shadow_tls.expect("проверено гардом выше");
-            let tee = aeris_shadowtls_core::HashTee::new(stream, spec.password());
-            let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
-            let tls_stream = connector
-                .connect(tls_sni.clone(), tee)
+    // 12-43c N2: гонка/серийный диал адресов (гейт `tcp-concurrent` —
+    // [`dial_policy`]); апгрейды/хендшейки после ПОБЕДИТЕЛЯ (эталон
+    // `parallelDialContext` гонит ТОЛЬКО диал).
+    let stream = basic_dial::race_dial(addrs, crate::dial_policy::tcp_concurrent(), |addr| {
+        let transport = transport.clone();
+        let dial = dial.clone();
+        async move {
+            basic_dial::connect_transport_stream(&transport, addr, &dial, bind_index)
                 .await
-                .map_err(ConnectError::Tls)?;
-            // Post-handshake: разбор tee (префикс = первые 8 байт
-            // HMAC-суммы всего прочитанного за рукопожатие — паритет
-            // `Sum()[:8]`) и отбрасывание TLS-сессии (её данные после
-            // рукопожатия не используются — паритет оркл).
-            let (tee, _session) = tls_stream.into_inner();
-            let (raw, prefix) = tee.into_parts();
-            let framed = aeris_shadowtls_core::V2Stream::new(raw, prefix);
-            return match network {
-                NodeNetwork::Tcp => Ok(TransportStream::ShadowTlsV2(framed)),
-                NodeNetwork::Ws => {
-                    let opts = upgrade
-                        .ws
-                        .ok_or(ConnectError::Unsupported("ws upgrade options (network=ws)"))?;
-                    // WS-апгрейд ПОВЕРХ фреймированного стрима (паритет
-                    // аддон-ветки trojan.go: `StreamWebsocketConn` над
-                    // shadow-tls конном — второго TLS нет).
-                    let upgraded = aeris_websocket::upgrade(framed, opts)
-                        .await
-                        .map_err(ConnectError::Websocket)?;
-                    Ok(TransportStream::ShadowTlsV2Ws(upgraded))
-                }
-                NodeNetwork::Grpc => {
-                    let config = upgrade
-                        .gun
-                        .as_ref()
-                        .ok_or(ConnectError::Unsupported("gun params (network=grpc)"))?;
-                    let gun = aeris_gun::gun_connect(framed, config)
-                        .await
-                        .map_err(ConnectError::Gun)?;
-                    Ok(TransportStream::ShadowTlsV2Gun(Box::new(gun)))
-                }
-                // Недостижимо: гард выше (fail-fast до цикла).
-                _ => Err(ConnectError::Unsupported("shadow-tls network")),
-            };
+                .map_err(ConnectError::Transport)
         }
+    })
+    .await?;
+    // A7-3: shadow-tls v2 — камуфляжный хендшейк через tee-хеш,
+    // затем V2Stream app-data фрейминг принимает роль TLS-стрима
+    // (паритет `DialContextConn` case 2: `newHashReadConn` →
+    // хендшейк → `newClientConn(hashConn)`; TLS-сессия после
+    // рукопожатия НЕ используется — данные идут псевдо-TLS
+    // записями).
+    if shadow_tls.is_some_and(|s| s.version == aeris_shadowtls_core::Version::V2) {
+        let spec = shadow_tls.expect("проверено гардом выше");
+        let tee = aeris_shadowtls_core::HashTee::new(stream, spec.password());
         let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
         let tls_stream = connector
-            .connect(tls_sni.clone(), stream)
+            .connect(tls_sni.clone(), tee)
             .await
             .map_err(ConnectError::Tls)?;
+        // Post-handshake: разбор tee (префикс = первые 8 байт
+        // HMAC-суммы всего прочитанного за рукопожатие — паритет
+        // `Sum()[:8]`) и отбрасывание TLS-сессии (её данные после
+        // рукопожатия не используются — паритет оркл).
+        let (tee, _session) = tls_stream.into_inner();
+        let (raw, prefix) = tee.into_parts();
+        let framed = aeris_shadowtls_core::V2Stream::new(raw, prefix);
         return match network {
-            NodeNetwork::Tcp => Ok(TransportStream::Tls(tls_stream)),
+            NodeNetwork::Tcp => Ok(TransportStream::ShadowTlsV2(framed)),
             NodeNetwork::Ws => {
                 let opts = upgrade
                     .ws
                     .ok_or(ConnectError::Unsupported("ws upgrade options (network=ws)"))?;
-                let upgraded = aeris_websocket::upgrade(tls_stream, opts)
+                // WS-апгрейд ПОВЕРХ фреймированного стрима (паритет
+                // аддон-ветки trojan.go: `StreamWebsocketConn` над
+                // shadow-tls конном — второго TLS нет).
+                let upgraded = aeris_websocket::upgrade(framed, opts)
                     .await
                     .map_err(ConnectError::Websocket)?;
-                Ok(TransportStream::Ws(upgraded))
-            }
-            NodeNetwork::Http => {
-                let params = upgrade
-                    .http
-                    .ok_or(ConnectError::Unsupported("http params (network=http)"))?;
-                Ok(TransportStream::Http(plain_http::PlainHttpStream::new(
-                    tls_stream, params,
-                )))
+                Ok(TransportStream::ShadowTlsV2Ws(upgraded))
             }
             NodeNetwork::Grpc => {
                 let config = upgrade
                     .gun
                     .as_ref()
                     .ok_or(ConnectError::Unsupported("gun params (network=grpc)"))?;
-                // GUN-хендшейк (h2 + POST-голова) — ленивая фаза статуса на
-                // первом чтении (семантика крейта); ошибки конфигурации/
-                // хендшейка — немедленные.
-                let gun = aeris_gun::gun_connect(tls_stream, config)
+                let gun = aeris_gun::gun_connect(framed, config)
                     .await
                     .map_err(ConnectError::Gun)?;
-                Ok(TransportStream::Gun(Box::new(gun)))
+                Ok(TransportStream::ShadowTlsV2Gun(Box::new(gun)))
             }
-            NodeNetwork::H2 => {
-                let config = upgrade
-                    .h2
-                    .as_ref()
-                    .ok_or(ConnectError::Unsupported("h2 params (network=h2)"))?;
-                // h2-хендшейк (PUT-голова) — ленивая фаза статуса на
-                // первом чтении (семантика крейта); ошибки конфигурации/
-                // хендшейка — немедленные.
-                let h2 = aeris_h2::h2_connect(tls_stream, config)
-                    .await
-                    .map_err(ConnectError::H2)?;
-                Ok(TransportStream::H2(Box::new(h2)))
-            }
-            NodeNetwork::XHttp => Err(ConnectError::Unsupported("xhttp (dial path)")),
-            // Недостижимо: Mkcp уходит в `dial_mkcp` до цикла.
-            NodeNetwork::Mkcp => Err(ConnectError::Unsupported("mkcp (dial path)")),
+            // Недостижимо: гард выше (fail-fast до цикла).
+            _ => Err(ConnectError::Unsupported("shadow-tls network")),
         };
     }
-    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+    let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
+    let tls_stream = connector
+        .connect(tls_sni.clone(), stream)
+        .await
+        .map_err(ConnectError::Tls)?;
+    match network {
+        NodeNetwork::Tcp => Ok(TransportStream::Tls(tls_stream)),
+        NodeNetwork::Ws => {
+            let opts = upgrade
+                .ws
+                .ok_or(ConnectError::Unsupported("ws upgrade options (network=ws)"))?;
+            let upgraded = aeris_websocket::upgrade(tls_stream, opts)
+                .await
+                .map_err(ConnectError::Websocket)?;
+            Ok(TransportStream::Ws(upgraded))
+        }
+        NodeNetwork::Http => {
+            let params = upgrade
+                .http
+                .ok_or(ConnectError::Unsupported("http params (network=http)"))?;
+            Ok(TransportStream::Http(plain_http::PlainHttpStream::new(
+                tls_stream, params,
+            )))
+        }
+        NodeNetwork::Grpc => {
+            let config = upgrade
+                .gun
+                .as_ref()
+                .ok_or(ConnectError::Unsupported("gun params (network=grpc)"))?;
+            // GUN-хендшейк (h2 + POST-голова) — ленивая фаза статуса на
+            // первом чтении (семантика крейта); ошибки конфигурации/
+            // хендшейка — немедленные.
+            let gun = aeris_gun::gun_connect(tls_stream, config)
+                .await
+                .map_err(ConnectError::Gun)?;
+            Ok(TransportStream::Gun(Box::new(gun)))
+        }
+        NodeNetwork::H2 => {
+            let config = upgrade
+                .h2
+                .as_ref()
+                .ok_or(ConnectError::Unsupported("h2 params (network=h2)"))?;
+            // h2-хендшейк (PUT-голова) — ленивая фаза статуса на
+            // первом чтении (семантика крейта); ошибки конфигурации/
+            // хендшейка — немедленные.
+            let h2 = aeris_h2::h2_connect(tls_stream, config)
+                .await
+                .map_err(ConnectError::H2)?;
+            Ok(TransportStream::H2(Box::new(h2)))
+        }
+        NodeNetwork::XHttp => Err(ConnectError::Unsupported("xhttp (dial path)")),
+        // Недостижимо: Mkcp уходит в `dial_mkcp` до цикла.
+        NodeNetwork::Mkcp => Err(ConnectError::Unsupported("mkcp (dial path)")),
+    }
 }
 
 /// mKCP-диал (оркл `vmess.go dialContext` case `"mkcp", "kcp"` @
@@ -2203,6 +2208,9 @@ async fn dial_mkcp(
     tls: &Arc<ClientConfig>,
 ) -> Result<TransportStream, ConnectError> {
     let addrs = resolve_server(server, port, prefer).await?;
+    // 12-43c N2 (документированный разрыв): UDP-поверхность (KCP)
+    // СЕРИЙНА — `tcp-concurrent` покрывает TCP-диал-сайты; шов
+    // UDP-dial — кандидат P-queue.
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
         let guard = match transport.connect_udp(addr).await {
@@ -2790,36 +2798,33 @@ pub async fn connect_reality(
     );
 
     let addrs = resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
-    let mut last_err: Option<ConnectError> = None;
-    for addr in addrs {
-        let mut stream = match basic_dial::connect_node_stream(addr, &spec.dial).await {
-            Ok(s) => s,
-            Err(err) => {
-                last_err = Some(err);
-                continue;
-            }
-        };
-        // Protocol failure on a reachable address is authoritative (no retry
-        // across families of the same node), matching connect_node.
-        let acc = aeris_reality::reality_exchange(
-            &mut stream,
-            &reality_config,
-            deadline,
-            move |conn, stream| {
-                Box::pin(async move {
-                    aeris_reality::send_record(conn, stream, &payload).await?;
-                    aeris_reality::recv_records(conn, stream, needed, deadline).await
-                })
-            },
-        )
-        .await
-        .map_err(ConnectError::Reality)?;
+    // 12-43c N2: гонка/серийный диал адресов (гейт `tcp-concurrent` —
+    // [`dial_policy`]); протокольный отказ на доступном адресе
+    // авторитетен (без retry по семействам — паритет connect_node).
+    let mut stream = basic_dial::race_dial(addrs, crate::dial_policy::tcp_concurrent(), |addr| {
+        let dial = spec.dial.clone();
+        async move { basic_dial::connect_node_stream(addr, &dial).await }
+    })
+    .await?;
+    // Protocol failure on a reachable address is authoritative (no retry
+    // across families of the same node), matching connect_node.
+    let acc = aeris_reality::reality_exchange(
+        &mut stream,
+        &reality_config,
+        deadline,
+        move |conn, stream| {
+            Box::pin(async move {
+                aeris_reality::send_record(conn, stream, &payload).await?;
+                aeris_reality::recv_records(conn, stream, needed, deadline).await
+            })
+        },
+    )
+    .await
+    .map_err(ConnectError::Reality)?;
 
-        let (_response, offset) =
-            aeris_vless::decode_response_header(&acc, 0).map_err(ConnectError::Protocol)?;
-        return Ok(acc[offset..].to_vec());
-    }
-    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+    let (_response, offset) =
+        aeris_vless::decode_response_header(&acc, 0).map_err(ConnectError::Protocol)?;
+    Ok(acc[offset..].to_vec())
 }
 
 /// Extract `xhttp-opts` from a proxy JSON value into [`XHttpOptions`].
@@ -2963,51 +2968,48 @@ pub async fn connect_xhttp_reality(
     // 4. Resolve + dial; protocol failure on a reachable address is
     //    authoritative (no cross-family retry), matching connect_node.
     let addrs = resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
-    let mut last_err: Option<ConnectError> = None;
-    for addr in addrs {
-        let mut stream = match basic_dial::connect_node_stream(addr, &spec.dial).await {
-            Ok(s) => s,
-            Err(err) => {
-                last_err = Some(err);
-                continue;
-            }
-        };
-        let acc = aeris_reality::reality_exchange(
-            &mut stream,
-            &reality_config,
-            deadline,
-            move |conn, tcp| {
-                Box::pin(async move {
-                    // Adapter borrows conn+tcp from this closure frame; the
-                    // inline h2 driver needs no `Send`/`'static`. The xhttp
-                    // result is nested inside the REALITY error channel to
-                    // keep the closure's error type single-valued.
-                    let mut adapter = aeris_reality::stream::RealityStream::new(conn, tcp);
-                    Ok(h2_exchange_inline_with_profile(
-                        &mut adapter,
-                        request,
-                        Some(body),
-                        min_bytes,
-                        std::time::Duration::from_secs(15),
-                        profile,
-                    )
-                    .await)
-                })
-            },
-        )
-        .await
-        .map_err(ConnectError::Reality)?;
+    // 12-43c N2: гонка/серийный диал адресов (гейт `tcp-concurrent` —
+    // [`dial_policy`]); протокольный отказ на доступном адресе
+    // авторитетен (без cross-family retry), паритет connect_node.
+    let mut stream = basic_dial::race_dial(addrs, crate::dial_policy::tcp_concurrent(), |addr| {
+        let dial = spec.dial.clone();
+        async move { basic_dial::connect_node_stream(addr, &dial).await }
+    })
+    .await?;
+    let acc = aeris_reality::reality_exchange(
+        &mut stream,
+        &reality_config,
+        deadline,
+        move |conn, tcp| {
+            Box::pin(async move {
+                // Adapter borrows conn+tcp from this closure frame; the
+                // inline h2 driver needs no `Send`/`'static`. The xhttp
+                // result is nested inside the REALITY error channel to
+                // keep the closure's error type single-valued.
+                let mut adapter = aeris_reality::stream::RealityStream::new(conn, tcp);
+                Ok(h2_exchange_inline_with_profile(
+                    &mut adapter,
+                    request,
+                    Some(body),
+                    min_bytes,
+                    std::time::Duration::from_secs(15),
+                    profile,
+                )
+                .await)
+            })
+        },
+    )
+    .await
+    .map_err(ConnectError::Reality)?;
 
-        // Unwrap the nested result: the exchange itself may fail (xhttp
-        // wire errors) while the REALITY handshake succeeded.
-        let (status, body_bytes) = acc.map_err(ConnectError::XHttp)?;
-        expect_success_h2(status).map_err(ConnectError::XHttp)?;
-        // Contract parity with `connect_reality`: return the RAW downlink
-        // bytes (VLESS response header included); the caller decodes the
-        // response header and inspects the payload.
-        return Ok(body_bytes);
-    }
-    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+    // Unwrap the nested result: the exchange itself may fail (xhttp
+    // wire errors) while the REALITY handshake succeeded.
+    let (status, body_bytes) = acc.map_err(ConnectError::XHttp)?;
+    expect_success_h2(status).map_err(ConnectError::XHttp)?;
+    // Contract parity with `connect_reality`: return the RAW downlink
+    // bytes (VLESS response header included); the caller decodes the
+    // response header and inspects the payload.
+    Ok(body_bytes)
 }
 
 /// Establish a VLESS-over-XHTTP **stream-up** connection through REALITY.
@@ -3169,118 +3171,133 @@ async fn connect_xhttp_reality_split(
             .0;
 
     let addrs = resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
-    let mut last_err: Option<ConnectError> = None;
-    for addr in addrs {
-        // Requests are built per attempt: the h2 request is single-use.
-        let download_req = build_h2_request(
-            &prepare_download_request(&settings, &target, &session_id, &mut rng)
+    // 12-43c N2: гонка/серийный диал (гейт `tcp-concurrent` —
+    // [`dial_policy`]); ОБА диала гонятся НЕЗАВИСИМО (паритет эталона:
+    // stream-up открывает два РАЗДЕЛЬНЫХ DialContext — каждый гонит
+    // свои адреса; соединения download/upload независимы). Requests
+    // строятся ОДИН раз: h2-запрос одноразов — потребитель только
+    // победитель гонки.
+    let download_req = build_h2_request(
+        &prepare_download_request(&settings, &target, &session_id, &mut rng)
+            .map_err(ConnectError::XHttp)?,
+        &target,
+    )
+    .map_err(ConnectError::XHttp)?;
+    let upload_req = match expected {
+        aeris_xhttp::mode::Mode::PacketUp => build_h2_request(
+            &prepare_packet_request(
+                &settings,
+                &target,
+                &session_id,
+                0, // single-chunk one-shot connect
+                &payload,
+                &mut rng,
+            )
+            .map_err(ConnectError::XHttp)?,
+            &target,
+        )
+        .map_err(ConnectError::XHttp)?,
+        _ => build_h2_request(
+            &prepare_stream_request(&settings, &target, &session_id, &mut rng)
                 .map_err(ConnectError::XHttp)?,
             &target,
         )
+        .map_err(ConnectError::XHttp)?,
+    };
+    let upload_body = Bytes::from(payload.clone());
+    let down_min = uplink_payload.len().max(1);
+    // Копия списка для диала-загрузки (апблик-диал владеет оригиналом —
+    // два независимых гонки-контекста).
+    let download_addrs = addrs.clone();
+
+    // Two independent REALITY connections, polled concurrently on this
+    // thread (`tokio::join!` — no `spawn`, so the `!Send` inline exchange
+    // stays usable). The upload callback deliberately does NOT await the
+    // uplink response: the reference notes Xray does not flush it promptly
+    // in stream-up mode (failures surface on the downlink stream); the
+    // REALITY HMAC verifier stays live on both connections regardless.
+    let download = async {
+        let mut stream = basic_dial::race_dial(
+            download_addrs,
+            crate::dial_policy::tcp_concurrent(),
+            |addr| {
+                let dial = spec.dial.clone();
+                async move { basic_dial::connect_node_stream(addr, &dial).await }
+            },
+        )
+        .await?;
+        let acc = aeris_reality::reality_exchange(
+            &mut stream,
+            &reality_config,
+            deadline,
+            move |conn, tcp| {
+                Box::pin(async move {
+                    let mut adapter = aeris_reality::stream::RealityStream::new(conn, tcp);
+                    Ok(h2_exchange_inline_with_profile(
+                        &mut adapter,
+                        download_req,
+                        None,
+                        down_min,
+                        std::time::Duration::from_secs(15),
+                        profile,
+                    )
+                    .await)
+                })
+            },
+        )
+        .await
+        .map_err(ConnectError::Reality)?
         .map_err(ConnectError::XHttp)?;
-        let upload_req = match expected {
-            aeris_xhttp::mode::Mode::PacketUp => build_h2_request(
-                &prepare_packet_request(
-                    &settings,
-                    &target,
-                    &session_id,
-                    0, // single-chunk one-shot connect
-                    &payload,
-                    &mut rng,
-                )
-                .map_err(ConnectError::XHttp)?,
-                &target,
-            )
-            .map_err(ConnectError::XHttp)?,
-            _ => build_h2_request(
-                &prepare_stream_request(&settings, &target, &session_id, &mut rng)
-                    .map_err(ConnectError::XHttp)?,
-                &target,
-            )
-            .map_err(ConnectError::XHttp)?,
-        };
-        let upload_body = Bytes::from(payload.clone());
-        let down_min = uplink_payload.len().max(1);
+        Ok::<(u16, Vec<u8>), ConnectError>(acc)
+    };
 
-        // Two independent REALITY connections, polled concurrently on this
-        // thread (`tokio::join!` — no `spawn`, so the `!Send` inline exchange
-        // stays usable). The upload callback deliberately does NOT await the
-        // uplink response: the reference notes Xray does not flush it promptly
-        // in stream-up mode (failures surface on the downlink stream); the
-        // REALITY HMAC verifier stays live on both connections regardless.
-        let download = async {
-            let mut stream = basic_dial::connect_node_stream(addr, &spec.dial).await?;
-            let acc = aeris_reality::reality_exchange(
-                &mut stream,
-                &reality_config,
-                deadline,
-                move |conn, tcp| {
-                    Box::pin(async move {
-                        let mut adapter = aeris_reality::stream::RealityStream::new(conn, tcp);
-                        Ok(h2_exchange_inline_with_profile(
-                            &mut adapter,
-                            download_req,
-                            None,
-                            down_min,
-                            std::time::Duration::from_secs(15),
-                            profile,
-                        )
-                        .await)
-                    })
-                },
-            )
-            .await
-            .map_err(ConnectError::Reality)?
-            .map_err(ConnectError::XHttp)?;
-            Ok::<(u16, Vec<u8>), ConnectError>(acc)
-        };
+    let upload = async {
+        let mut stream =
+            basic_dial::race_dial(addrs, crate::dial_policy::tcp_concurrent(), |addr| {
+                let dial = spec.dial.clone();
+                async move { basic_dial::connect_node_stream(addr, &dial).await }
+            })
+            .await?;
+        aeris_reality::reality_exchange(
+            &mut stream,
+            &reality_config,
+            deadline,
+            move |conn, tcp| {
+                Box::pin(async move {
+                    let mut adapter = aeris_reality::stream::RealityStream::new(conn, tcp);
+                    aeris_xhttp_transport::h2_chromium::h2_send_uplink_headless_with_profile(
+                        &mut adapter,
+                        upload_req,
+                        upload_body,
+                        profile,
+                    )
+                    .await
+                    .map_err(|_| aeris_reality::Error::Handshake)
+                })
+            },
+        )
+        .await
+        .map_err(ConnectError::Reality)?;
+        Ok::<(), ConnectError>(())
+    };
 
-        let upload = async {
-            let mut stream = basic_dial::connect_node_stream(addr, &spec.dial).await?;
-            aeris_reality::reality_exchange(
-                &mut stream,
-                &reality_config,
-                deadline,
-                move |conn, tcp| {
-                    Box::pin(async move {
-                        let mut adapter = aeris_reality::stream::RealityStream::new(conn, tcp);
-                        aeris_xhttp_transport::h2_chromium::h2_send_uplink_headless_with_profile(
-                            &mut adapter,
-                            upload_req,
-                            upload_body,
-                            profile,
-                        )
-                        .await
-                        .map_err(|_| aeris_reality::Error::Handshake)
-                    })
-                },
-            )
-            .await
-            .map_err(ConnectError::Reality)?;
-            Ok::<(), ConnectError>(())
-        };
-
-        let (down, up) = tokio::join!(download, upload);
-        let up_err = up.err();
-        match down {
-            Ok((_status, raw)) => {
-                if let Some(err) = up_err {
-                    last_err = Some(err);
-                    continue;
-                }
+    // Агрегация — дом-форма прежнего цикла (приоритет ошибок сохранён):
+    // down OK + up Err → ошибка вверхлика; down Err → его ошибка
+    // (апбликовая — только фолбэк).
+    let (down, up) = tokio::join!(download, upload);
+    match down {
+        Ok((_status, raw)) => match up {
+            Ok(()) => {
                 // Contract parity with `connect_xhttp_reality`: return the
                 // RAW downlink (the hub prefixes the target response with
                 // the 2-byte VLESS response header — empirical split-mode
                 // interop 23.12); the caller decodes.
-                return Ok(raw);
+                Ok(raw)
             }
-            Err(err) => {
-                last_err = Some(err).or(up_err);
-                continue;
-            }
-        }
+            Err(err) => Err(err),
+        },
+        Err(err) => Err(up.err().unwrap_or(err)),
     }
-    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
 }
 
 /// Convenience: build a transport with default settings for one-shot use.

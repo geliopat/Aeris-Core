@@ -42,8 +42,25 @@
 //! Гейт `aeris-config` отклоняет мусорные формы на загрузке; парсинг
 //! здесь остаётся fail-closed для прямых вызывающих сторон (диспетчеры
 //! читают прокси-JSON сами).
+//!
+//! # 12-43c (решения владельца 30.12/31.12)
+//!
+//! - **N1** — TCP keepalive: процесс-глобальная
+//!   [`aeris_winsock::TcpKeepAlivePolicy`] применяется на инертном
+//!   пути [`connect_node_stream`] (фасад `apply_tcp_keepalive`);
+//!   привязанный/TFO-пути покрыты внутри `aeris_winsock::dial_bound`/
+//!   `dial_tfo`;
+//! - **N2** — `tcp-concurrent`: [`race_dial`] гонит ВСЕ адреса
+//!   TCP-поверхности (первый успех побеждает, проигравшие
+//!   абортируются); UDP/QUIC-сайты (tuic/hysteria2/WG/mkcp/UDP-bind) —
+//!   СЕРИЙНО + документированный разрыв (шов dial/handshake —
+//!   кандидат P-queue);
+//! - **F** — верхнеуровневый `interface-name`-фолбэк:
+//!   [`effective_interface_name`] (нодный ключ приоритетен; пустая
+//!   строка = НЕ задан — паритет `!= ""`, `dialer.go:106/163`).
 
 use serde_json::Value;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -175,9 +192,37 @@ impl DialOptions {
     /// интерфейса). TFO здесь инертен (консумпция — ленивая обёртка,
     /// док модуля); mptcp — тихий no-op; routing-mark — предупреждение
     /// композиции.
+    ///
+    /// 12-43c F: ПУСТОЙ строковый ключ = НЕ задан (эталонная
+    /// консумпция `!= ""`, `dialer.go:106/163`) — нодный `Some("")`
+    /// НЕ требует raw-пути сам по себе (фолбечет глобальный, если он
+    /// непуст — [`effective_interface_name`]).
     #[must_use]
     pub fn requires_raw_dial(&self) -> bool {
-        self.interface_name.is_some()
+        effective_interface_name(self).is_some()
+    }
+}
+
+/// Эффективный интерфейс бинда (12-43c F — решение владельца 31.12
+/// N6: КОНСУМПЦИЯ верхнеуровневого `interface-name` (дефолт-фолбэк)):
+/// нодный ключ ПРИОРИТЕТЕН; пустая строка (и `None`) = НЕ задан
+/// (эталонная проверка `!= ""` — `dialer.go:106/163`); при отсутствии
+/// нодного — глобальный [`crate::dial_policy::default_interface`];
+/// глобальный пуст — `None` (ИЕРТИЧНО: ОС маршрутизирует сама —
+/// паритет «ключей нет»).
+pub(crate) fn effective_interface_name(dial: &DialOptions) -> Option<String> {
+    if let Some(name) = dial
+        .interface_name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+    {
+        return Some(name.to_owned());
+    }
+    let global = crate::dial_policy::default_interface();
+    if global.is_empty() {
+        None
+    } else {
+        Some(global)
     }
 }
 
@@ -241,21 +286,20 @@ impl AsyncWrite for NodeStream {
 // документирует намерение (прецедент `RealityStream`).
 impl Unpin for NodeStream {}
 
-/// Индекс интерфейса для диал-опций (C7 12-40c): `None` — инертные
-/// опции; ошибка резолва имени ПРОПАГИРУЕТ (форма эталона
-/// `ErrIfaceNotFound` — тихого разбинженного фолбэка нет, AGENTS §3);
-/// не-Windows хосты отклоняют честно.
+/// Индекс интерфейса для диал-опций (C7 12-40c; 12-43c F — эффективное
+/// имя через [`effective_interface_name`]): `None` — инертные опции
+/// (ни нодный, ни глобальный ключ не заданы); ошибка резолва имени
+/// ПРОПАГИРУЕТ (форма эталона `ErrIfaceNotFound` — тихого
+/// разбинженного фолбэка нет, AGENTS §3); не-Windows хосты отклоняют
+/// честно.
 pub(crate) fn resolve_bind_index(dial: &DialOptions) -> Result<Option<u32>, ConnectError> {
-    if dial.interface_name.is_none() {
-        return Ok(None);
-    }
+    let name = match effective_interface_name(dial) {
+        Some(name) => name,
+        None => return Ok(None),
+    };
     #[cfg(windows)]
     {
-        let name = dial
-            .interface_name
-            .as_deref()
-            .expect("проверено гардом выше");
-        aeris_winsock::interface_index_by_name(name)
+        aeris_winsock::interface_index_by_name(&name)
             .map(Some)
             .map_err(|error| {
                 ConnectError::Transport(aeris_transport::Error::Io(
@@ -266,6 +310,7 @@ pub(crate) fn resolve_bind_index(dial: &DialOptions) -> Result<Option<u32>, Conn
     }
     #[cfg(not(windows))]
     {
+        let _ = name;
         Err(ConnectError::Unsupported(
             "interface-name (non-Windows hosts)",
         ))
@@ -304,18 +349,24 @@ pub(crate) async fn connect_node_stream(
         )));
     }
     if !dial.requires_raw_dial() {
-        return tokio::net::TcpStream::connect(addr)
+        let stream = tokio::net::TcpStream::connect(addr)
             .await
-            .map(NodeStream::Established)
-            .map_err(transport_io);
+            .map_err(transport_io)?;
+        // 12-43c N1: инертный путь — процесс-глобальная keepalive-
+        // политика (паритет Go `newTCPConn`; best-effort — ошибки не
+        // пропагируют). Bound/TFO-пути покрыты внутри winsock-границы.
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            aeris_winsock::apply_tcp_keepalive(stream.as_raw_socket() as usize);
+        }
+        return Ok(NodeStream::Established(stream));
     }
     #[cfg(windows)]
     {
-        // Копия имени: `spawn_blocking` требует `'static`.
-        let name = dial
-            .interface_name
-            .clone()
-            .expect("requires_raw_dial проверен гардом");
+        // Копия имени: `spawn_blocking` требует `'static` (12-43c F —
+        // эффективное имя: нодный ключ → глобальный фолбэк).
+        let name = effective_interface_name(dial).expect("requires_raw_dial проверен гардом");
         // Резолв имени и привязанная последовательность едут в одном
         // блокирующем потоке (перечисление адаптеров — синхронный
         // IP Helper вызов).
@@ -368,6 +419,94 @@ fn transport_io(error: io::Error) -> ConnectError {
         aeris_transport::Operation::Connect,
         error.kind(),
     ))
+}
+
+/// Гонка/серийный диал адресов (12-43c N2 — паритет mihomo
+/// `component/dialer/dialer.go` `parallelDialContext` + домовая
+/// агрегация ошибок):
+///
+/// - `concurrent == true` — гонка ВСЕХ адресов: первый успех побеждает,
+///   проигравшие абортируются (их сокеты закрываются вместе с таском —
+///   паритет «проигравшие дропаются»); все ошибки → детерминированная
+///   ошибка МИНИМАЛЬНОГО индекса (домовая форма; эталон агрегирует
+///   `errors.Join` — документированная дивергенция, домовая форма
+///   сохранена решением подсреза);
+/// - `concurrent == false` — серийно: ТЕКУЩАЯ дом-форма `last_err`
+///   (последняя ошибка побеждает — форма до среза побайтово).
+///
+/// `resolve_server` гарантирует непустой список (fail-closed — форма
+/// `ErrorNoIpAddress`, `dialer.go:226-227`): пустой список недостижим.
+///
+/// # Контракт замыкания
+///
+/// `dial_one` вызывается ПО РАЗУ на адрес; для ветки гонки будущее
+/// обязано владеть всеми захватами (`'static` + `Send`) — сайт клонирует
+/// `DialOptions`/`Transport` ВНУТРИ замыкания на каждый вызов
+/// (`move |addr| { let dial = dial.clone(); async move { … } }`).
+/// Паника внутри диал-таска НЕ глотается (дом-дисциплина: скрытые
+/// ошибки запрещены — AGENTS §3).
+pub(crate) async fn race_dial<T, E, F, Fut>(
+    addrs: Vec<SocketAddr>,
+    concurrent: bool,
+    dial_one: F,
+) -> Result<T, E>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    if !concurrent {
+        // Серийная дом-форма (побайтово текущий цикл сайтов).
+        let mut last_err: Option<E> = None;
+        for addr in addrs {
+            match dial_one(addr).await {
+                Ok(value) => return Ok(value),
+                Err(error) => last_err = Some(error),
+            }
+        }
+        return Err(last_err.expect("адреса резолва непусты (resolve_server)"));
+    }
+    // Гонка: будущее на адрес (строятся РАЗДЕЛЬНО — `F` вызывается
+    // последовательно; каждое будущее владеет своими клон-захватами —
+    // контракт замыкания выше), затем спавн тасков.
+    let mut pending = Vec::with_capacity(addrs.len());
+    for (idx, addr) in addrs.into_iter().enumerate() {
+        pending.push((idx, dial_one(addr)));
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, future) in pending {
+        set.spawn(async move { (idx, future.await) });
+    }
+    let mut errors: Vec<(usize, E)> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((_idx, Ok(value))) => {
+                // Первый успех побеждает: проигравшие абортируются
+                // (паритет — их сокеты закрываются).
+                set.abort_all();
+                return Ok(value);
+            }
+            Ok((idx, Err(error))) => errors.push((idx, error)),
+            Err(join_error) => {
+                if join_error.is_cancelled() {
+                    // Наш же `abort_all` (победный путь уже вышел) —
+                    // отменённый хвост игнорируется.
+                    continue;
+                }
+                // Паника диал-таска — ре-анвинд (скрытые ошибки
+                // запрещены; диал-функции крейта паникуют по контракту).
+                std::panic::resume_unwind(join_error.into_panic());
+            }
+        }
+    }
+    // Все ошибки — детерминированная минимального индекса.
+    errors.sort_by_key(|(idx, _)| *idx);
+    Err(errors
+        .into_iter()
+        .next()
+        .expect("адреса резолва непусты (resolve_server)")
+        .1)
 }
 
 /// Слабая булева форма (эталонный `decodeBool` — `structure.go`:
@@ -602,5 +741,60 @@ mod tests {
             .expect("inert dial");
         drop(stream);
         server.await.expect("server");
+    }
+
+    /// 12-43c N2: [`race_dial`] — серийная дом-форма (`last_err`) и
+    /// гонка (первый успех побеждает; все ошибки → минимальный
+    /// индекс). Живой пир — лупбэк-листнер; мёртвый адрес — порт
+    /// освобождённого листнера (connection refused).
+    #[tokio::test]
+    async fn race_dial_serial_and_concurrent_shapes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let alive = listener.local_addr().expect("addr");
+        // Accept-петля НЕ нужна: TCP-коннект завершается на backlog
+        // листнера (протокольный пир в этом тесте не участвует —
+        // проверяется форма гонки/агрегации, не данные).
+        let dead = {
+            let spare = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind spare");
+            let addr = spare.local_addr().expect("addr spare");
+            drop(spare);
+            addr
+        };
+        let dial_one = |addr: SocketAddr| async move {
+            tokio::net::TcpStream::connect(addr)
+                .await
+                .map_err(|error| format!("{addr}: {error}"))
+        };
+
+        // Серийно: первый мёртвый → второй живой побеждает.
+        let _: tokio::net::TcpStream = race_dial(vec![dead, alive], false, &dial_one)
+            .await
+            .expect("serial win");
+        // Гонка: тот же расклад — живой побеждает.
+        let _: tokio::net::TcpStream = race_dial(vec![dead, alive], true, &dial_one)
+            .await
+            .expect("race win");
+        // Все ошибки → детерминированная ошибка МИНИМАЛЬНОГО индекса
+        // (дом-агрегация; эталон errors.Join — документированная
+        // дивергенция).
+        let second_dead = {
+            let spare = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind spare2");
+            let addr = spare.local_addr().expect("addr spare2");
+            drop(spare);
+            addr
+        };
+        let error: String = race_dial(vec![dead, second_dead], true, &dial_one)
+            .await
+            .expect_err("all dead");
+        assert!(
+            error.starts_with(&dead.to_string()),
+            "минимальный индекс: {error}"
+        );
     }
 }

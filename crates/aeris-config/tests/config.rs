@@ -2491,3 +2491,62 @@ fn smux_block_rides_the_reference_wrapper_shapes() {
         );
     }
 }
+#[test]
+fn top_level_runtime_keys_12_43c_shapes() {
+    // 12-43c (N1/N2 — решения владельца 30.12): верхнеуровневые
+    // рантайм-ключи гейтнуты по типам эталона (config.go:423/445/
+    // 450-452): булы — `disable-keep-alive`/`unified-delay`/
+    // `tcp-concurrent`; целые — `keep-alive-idle`/`keep-alive-interval`
+    // (Go `int`: отрицательные НЕСУТ этичны — пробы отключаются /
+    // опция пропускается). Нулл = НЕ задано (D-66 п.1).
+    for source in [
+        "mode: rule\ndisable-keep-alive: true\nunified-delay: false\ntcp-concurrent: true\n",
+        "mode: rule\nkeep-alive-idle: 0\nkeep-alive-interval: 30\n",
+        "mode: rule\nkeep-alive-idle: -1\nkeep-alive-interval: -5\n",
+        // Нулл — НЕ задано на всех пяти ключах.
+        "mode: rule\ndisable-keep-alive: null\nunified-delay: null\ntcp-concurrent: null\nkeep-alive-idle: null\nkeep-alive-interval: null\n",
+    ] {
+        parse(source).check().expect("12-43c key shape");
+    }
+    for (source, key) in [
+        (
+            "mode: rule\ndisable-keep-alive: 'yes'\n",
+            "disable-keep-alive",
+        ),
+        ("mode: rule\ndisable-keep-alive: 1\n", "disable-keep-alive"),
+        ("mode: rule\nunified-delay: 1\n", "unified-delay"),
+        ("mode: rule\ntcp-concurrent: 1.5\n", "tcp-concurrent"),
+        ("mode: rule\nkeep-alive-idle: '30'\n", "keep-alive-idle"),
+        (
+            "mode: rule\nkeep-alive-interval: 1.5\n",
+            "keep-alive-interval",
+        ),
+        (
+            "mode: rule\nkeep-alive-interval: [30]\n",
+            "keep-alive-interval",
+        ),
+    ] {
+        let error = parse(source).check().expect_err("junk 12-43c shape");
+        assert_eq!(error, Error::Shape(key.to_owned()), "{source}");
+    }
+}
+
+#[test]
+fn top_level_runtime_accessors_12_43c() {
+    // 12-43c: аксессоры верхнеуровневых рантайм-ключей (присутствующие
+    // значения — как есть; отсутствующие — `None`: дефолты эталона
+    // резолвит слой консумпции — прецедент `ipv6_enabled`).
+    let document = parse(
+        "mode: rule\nkeep-alive-interval: 30\nunified-delay: true\ntcp-concurrent: false\ninterface-name: Ethernet\n",
+    );
+    assert_eq!(document.keep_alive_interval_secs(), Some(30));
+    assert_eq!(document.keep_alive_idle_secs(), None);
+    assert_eq!(document.disable_keep_alive(), None);
+    assert_eq!(document.unified_delay(), Some(true));
+    assert_eq!(document.tcp_concurrent(), Some(false));
+    assert_eq!(document.interface_name(), Some("Ethernet"));
+    let document = parse("mode: rule\n");
+    assert_eq!(document.keep_alive_idle_secs(), None);
+    assert_eq!(document.tcp_concurrent(), None);
+    assert_eq!(document.interface_name(), None);
+}

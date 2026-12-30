@@ -310,6 +310,23 @@ fn run_session(
         eprintln!("aeris-core: the inert config key: {warning:?}");
     }
 
+    // (0-post) 12-43c N1/N2/F: сет процесс-глобальных политик из
+    // аксессоров документа (порядок эталона: `updateGeneral` @
+    // `executor.go:394-421` — СЕТ до первого диала; верхнеуровневые
+    // ключи независимы от tun-секции — сет КАЖДУЮ генерацию ДО
+    // tun-гейта, как и отчёт инертных ключей выше). Дефолты —
+    // паритетные нулевые формы эталона (`config.go:450-452/497/504`,
+    // RawConfig): ключ отсутствует → `None` → нулевое значение.
+    aeris_winsock::set_tcp_keepalive_policy(aeris_winsock::TcpKeepAlivePolicy {
+        disable: document.disable_keep_alive().unwrap_or(false),
+        idle_secs: document.keep_alive_idle_secs().unwrap_or(0),
+        interval_secs: document.keep_alive_interval_secs().unwrap_or(0),
+    });
+    aeris_connect::dial_policy::set_dial_policy(
+        document.tcp_concurrent().unwrap_or(false),
+        document.interface_name().unwrap_or(""),
+    );
+
     // (0) The config gates (дешёвые — ДО OS-эффектов).
     let Some(section) = document.tun_section() else {
         eprintln!("aeris-core: the document carries no tun section; the session stays off");

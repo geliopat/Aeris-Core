@@ -373,3 +373,73 @@ async fn stop_interrupts_receive_and_waiting_capacity() {
         Err(Error::Cancelled)
     ));
 }
+
+/// 12-43c N1 (aeris-transport smoke): the plain `connect_tcp` path
+/// applies the process-global keepalive policy best-effort — the
+/// wiring (tokio `as_raw_socket()` → `aeris_winsock` facade)
+/// must NOT break the connection under ANY policy shape (the reference
+/// ignores `SetKeepAliveConfig` errors — `tcpsock.go:300-304`). The
+/// option SEMANTICS (15/15/9 defaults, negative skip, disable) are
+/// verified by the aeris-winsock readback tests — here the contract
+/// is the wiring safety across policy shapes.
+#[cfg(windows)]
+#[tokio::test]
+async fn tcp_connect_survives_every_keepalive_policy() {
+    use aeris_winsock::{TcpKeepAlivePolicy, set_tcp_keepalive_policy};
+
+    let original = aeris_winsock::tcp_keepalive_policy();
+    let policies = [
+        TcpKeepAlivePolicy {
+            disable: false,
+            idle_secs: 0,
+            interval_secs: 0,
+        },
+        TcpKeepAlivePolicy {
+            disable: false,
+            idle_secs: -1,
+            interval_secs: 30,
+        },
+        TcpKeepAlivePolicy {
+            disable: true,
+            idle_secs: 7,
+            interval_secs: 7,
+        },
+    ];
+    for policy in policies {
+        set_tcp_keepalive_policy(policy);
+        let listener = TcpListener::bind(loopback()).await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).await.expect("request");
+            stream.write_all(&request).await.expect("echo");
+        });
+        let transport = Transport::new(settings()).expect("transport");
+        let mut connection = transport
+            .connect_tcp(address)
+            .await
+            .expect("connect under keepalive policy");
+        let payload = b"ping";
+        let mut sent = 0;
+        while sent < payload.len() {
+            let n = connection.write(&payload[sent..]).await.expect("write");
+            assert!(n > 0);
+            sent += n;
+        }
+        let mut echoed = [0; 4];
+        let mut received = 0;
+        while received < echoed.len() {
+            let n = connection
+                .read(&mut echoed[received..])
+                .await
+                .expect("read");
+            assert!(n > 0);
+            received += n;
+        }
+        assert_eq!(&echoed, payload);
+        drop(connection);
+        server.await.expect("server");
+    }
+    set_tcp_keepalive_policy(original);
+}

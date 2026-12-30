@@ -774,6 +774,11 @@ pub async fn connect_tuic(
     // интерфейса — документированный разрыв C7.
     let addrs =
         crate::resolve_server(spec.dial_identity(), spec.port, spec.dial.ip_version).await?;
+    // 12-43c N2 (документированный разрыв): QUIC-поверхность СЕРИЙНА —
+    // `aeris-tuic` не имеет шва dial/handshake, гонка слитых QUIC-
+    // хендшейков исказила бы семантику (авторитетный протокольный
+    // отказ на доступном адресе). `tcp-concurrent` — TCP-поверхность;
+    // шов dial/handshake — кандидат P-queue.
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
         match aeris_tuic::connect(addr, Arc::clone(&tls), &opts).await {

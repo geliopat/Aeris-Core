@@ -91,8 +91,13 @@ pub enum GeneralWarning {
 /// ([`GeneralWarning::RemovedKey`]). `find-process-mode`/`ipv6`/
 /// `global-ua`/`geodata-mode`/`geo-auto-update`/`geox-url` —
 /// консумируются (aeris-core `process_lookup`, `tun_command::build_options`,
-/// aeris-reload geo/http) — В словарь НЕ входят. Фиксированный порядок —
-/// порядок эмиссии детерминирован.
+/// aeris-reload geo/http) — В словарь НЕ входят. **12-43c N6/F
+/// (решение владельца 31.12):** верхнеуровневый `interface-name`
+/// УБРАН из словаря — консумируется дефолт-фолбэком нодного диала
+/// (aeris-connect `DialPolicy::default_interface`: нодный диал без
+/// собственного `interface-name` берёт верхнеуровневый; пустая
+/// строка ИЕРТИЧНА — паритет `!= ""`, `dialer.go:106/163`).
+/// Фиксированный порядок — порядок эмиссии детерминирован.
 const INERT_TOP_LEVEL_KEYS: &[&str] = &[
     "mode",
     "log-level",
@@ -115,7 +120,6 @@ const INERT_TOP_LEVEL_KEYS: &[&str] = &[
     "secret",
     "authentication",
     "bind-address",
-    "interface-name",
     "lan-allowed-ips",
     "lan-disallowed-ips",
     "skip-auth-prefixes",
@@ -245,9 +249,11 @@ mod tests {
     #[test]
     fn consumed_keys_stay_silent_inert_ones_report() {
         // Консумируемые ключи (find-process-mode/ipv6 — рантайм,
-        // global-ua/geodata-mode — aeris-reload) в отчёт НЕ
+        // global-ua/geodata-mode — aeris-reload, interface-name —
+        // 12-43c N6/F дефолт-фолбэк нодного диала) в отчёт НЕ
         // попадают; инертный `mode` — попадает.
-        let document = document_of("find-process-mode: strict\nipv6: true\n");
+        let document =
+            document_of("find-process-mode: strict\nipv6: true\ninterface-name: Ethernet\n");
         assert!(report_inert_keys(&document).is_empty());
 
         let document = document_of(
@@ -364,7 +370,6 @@ mod tests {
              external-ui-url: https://example.invalid/ui\n\
              secret: s\n\
              bind-address: 0.0.0.0\n\
-             interface-name: Ethernet\n\
              lan-allowed-ips: [0.0.0.0/0]\n\
              lan-disallowed-ips: []\n\
              skip-auth-prefixes: [127.0.0.1/32]\n\
@@ -420,8 +425,9 @@ mod tests {
              \x20 processors-per-channel: 2\n";
         let document = document_of(source);
         let warnings = report_inert_keys(&document);
-        // 28 верхних + 2 profile + 35 tun = 65.
-        assert_eq!(warnings.len(), 65);
+        // 27 верхних + 2 profile + 35 tun = 64 (`interface-name`
+        // консумируется 12-43c N6/F — вне словаря).
+        assert_eq!(warnings.len(), 64);
         // Точный порядок — словарь.
         let expected_keys: Vec<&str> = INERT_TOP_LEVEL_KEYS
             .iter()
@@ -438,12 +444,12 @@ mod tests {
             };
             assert_eq!(key, expected);
         }
-        // Null-значение ключа словаря — БЕЗ предупреждения (65 - 1).
+        // Null-значение ключа словаря — БЕЗ предупреждения (64 - 1).
         let source = source.replace("gso: true", "gso: null");
         let document = document_of(&source);
         let warnings = report_inert_keys(&document);
         assert!(!warnings.contains(&GeneralWarning::UnmappedTunKey { key: "tun.gso" }));
-        assert_eq!(warnings.len(), 64);
+        assert_eq!(warnings.len(), 63);
     }
 
     #[test]

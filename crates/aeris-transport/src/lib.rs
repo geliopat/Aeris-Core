@@ -284,6 +284,17 @@ impl Transport {
         stream
             .set_nodelay(self.control.settings.tcp_nodelay)
             .map_err(|err| Error::Io(Operation::Connect, err.kind()))?;
+        // 12-43c N1: процесс-глобальная keepalive-политика на plain-пути
+        // (паритет Go `newTCPConn` @ `tcpsock.go:288-305` — опции
+        // после коннекта; best-effort: ошибки НЕ PROPAGATE; токио-стрим
+        // несёт `AsRawSocket` нативно — дескриптор заимствуется, владение
+        // остаётся у стрима). Bound/TFO пути покрыты внутри
+        // `aeris_winsock::dial_bound`/`dial_tfo`.
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            aeris_winsock::apply_tcp_keepalive(stream.as_raw_socket() as usize);
+        }
         Ok(TcpConnection {
             stream,
             control: Arc::clone(&self.control),

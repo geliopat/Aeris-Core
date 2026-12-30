@@ -308,32 +308,29 @@ pub async fn connect_shadowsocks(
     // `connect_transport_stream`; учёт capacity/таймаутов транспорта
     // одинаков).
     let bind_index = crate::basic_dial::resolve_bind_index(&spec.dial)?;
-    let mut last_err: Option<ConnectError> = None;
-    for addr in addrs {
-        let stream = match crate::basic_dial::connect_transport_stream(
-            transport, addr, &spec.dial, bind_index,
-        )
-        .await
-        {
-            Ok(stream) => stream,
-            Err(err) => {
-                last_err = Some(ConnectError::Transport(err));
-                continue;
+    // 12-43c N2: гонка/серийный диал адресов (гейт `tcp-concurrent`);
+    // прелюдия СРАЗУ после победителя (паритет `DialConn`: заголовок
+    // при dial-е; идемпотентна).
+    let stream =
+        crate::basic_dial::race_dial(addrs, crate::dial_policy::tcp_concurrent(), |addr| {
+            let transport = transport.clone();
+            let dial = spec.dial.clone();
+            async move {
+                crate::basic_dial::connect_transport_stream(&transport, addr, &dial, bind_index)
+                    .await
+                    .map_err(ConnectError::Transport)
             }
-        };
-        let mut session = aeris_shadowsocks_core::TcpSession::new(
-            spec.cipher().clone(),
-            aeris_shadowsocks_core::OsRng,
-            stream,
-            dest.clone(),
-        )
-        .map_err(ConnectError::Shadowsocks)?;
-        // Eager addr-прелюдия (паритет DialConn: заголовок при dial-е;
-        // идемпотентна).
-        session.init().await.map_err(ConnectError::Shadowsocks)?;
-        return Ok(session);
-    }
-    Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
+        })
+        .await?;
+    let mut session = aeris_shadowsocks_core::TcpSession::new(
+        spec.cipher().clone(),
+        aeris_shadowsocks_core::OsRng,
+        stream,
+        dest.clone(),
+    )
+    .map_err(ConnectError::Shadowsocks)?;
+    session.init().await.map_err(ConnectError::Shadowsocks)?;
+    Ok(session)
 }
 
 /// Привязанное UDP-соединение классического Shadowsocks: один

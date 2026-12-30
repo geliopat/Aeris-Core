@@ -45,6 +45,15 @@
 //!   «document → node templates + TLS» composition does not exist yet.
 //!   The injection point: `prober` is a `tick` argument (per-call
 //!   injection — the seam stays object-safe).
+//! - **`unified-delay` консумпция — вместе с прод-пробером (12-43c
+//!   N2, граница-док)**: точка консумпции эталона — ВТОРАЯ тёплая
+//!   проба прод-хелс-замера (`mihomo adapter/adapter.go:259-274` —
+//!   после первого успешного диала проба «прогревает» задержку и
+//!   берёт UNIFIED (минимальную) из двух замеров). Прод-пайна
+//!   [`UrlProber`] в Aeris ОТСУТСТВУЕТ (граница выше — P3-E
+//!   композиция), поэтому в 12-43c ключ гейтнут + аксессорен
+//!   (`ConfigDocument::unified_delay`), консумпция приедет с
+//!   прод-пробером (P-очередь: «консумпция unified-delay в P3-E»).
 //! - **The fan-out limit 10 is the production prober's internal concern**
 //!   (the reference `errgroup.SetLimit(10)` lives INSIDE `check()` —
 //!   `adapter/provider/healthcheck.go:131-132`, not in the ticker): the
