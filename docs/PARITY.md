@@ -88,7 +88,7 @@
 |---|---|---|---|
 | TUN (Wintun/системный) | ✅ stack gvisor/mixed/system + маршруты | 🟡 влит (C.1+C.2a+C.3+C.4+C.5+C.6, 25.12 + C.7 d1-d6+e, 26-27.12): крейт `aeris-tun` — типизированная модель tun-секции (полный набор `RawTun` + дефолты эталона), деривация IPv4-/30 из fake-ip-range, IPv6-гейт, детерминированный резолв стека с явной диагностикой (Auto: RIPS только при стабильности, иначе System с причиной; Mixed — обе половины; fail-closed без тихих смен политики); крейт `aeris-wintun` — FFI-граница Wintun (restricted-load DLL, RAII adapter/session/ring-пакеты, типизированный маппинг ошибок; 14 юнит + 3 L-гейта (C.5d: логгер-диагностика)); крейт `aeris-rips` — ядро нативного RIPS-стека (IPv4/IPv6 заголовки + грамматики опций, цепочка IPv6 extension headers, реассембли фрагментов v4/v6 с Linux-parity лимитами, CIDR-маршрутизация + LPM — C.3; транспорт TCP/CC + UDP + ICMP/ND — C.4; находки и матрица паритета — §8); маршруты + Kill Switch/WFP-план + рантайм-применение — C.5 (§7); MIPS-сравнение + стабильность — C.6 (§8 находки, §10 отчёт); парсинг сам по себе TUN-01 НЕ закрывает (TESTING) | транспорт RIPS (TCP SACK/RACK + cubic/bbr/bbr3/reno, UDP, ICMP+ND) — C.4; диагностика Wintun — C.5d (влита; мост в лог-канал ядра — ЗАКРЫТ C.7e e-2: `aeris-core::log` + RAII-мост в композиции; backend OBS-01 — кандидат); очереди по-флоу (UDP 1024/флоу + кап датаграмм NIC) + device-слой + применение MTU + forwarder-семантика — C.7; живые драйверные гейты — F4 ЗАКРЫТ 26.12 (элевация получена, 11/11 PASS); MIPS-сравнение — C.6 влит (отчёт §10; числа промежуточные — подтверждение на тихом хосте F5); wiring «движок+CC» — закрыт (C.7a selection + C.7e: TLP-проводка + пейсинг-гейт). C.7 (d1-d6 + e, 26-27.12) влит: рантайм-композиция сессии (d4c.1-d4c.3c), живые ELEVATED-гейты 26.12 (11/11), Xray-интероп 40/40 (18/18 раундов), DNS live 6/6, Routing-оракулы 4/4; send-планировщик (C.7e: TLP + пейсинг + потолок), лог-канал ядра + мост Wintun (e-2), сверка этапа 9 (§11); этап 11 (D-46 аудит): прод-установка RoutePlan/интерфейс-план (11-1c `vpn_session_builder`), `route-exclude-action: drop\|direct\|pipeline` (11-3c + D-58), DIRECT-нога (11-3a — C.7d3), DNS-метаданные + dns-hijack в пайплайне (11-2c), ZAPRET-payload нога + DPI-state (11-3b), сон/смена сети + восстановление (11-5 `network_recovery`); остаток — F5 (числа на тихом хосте, D-36), поведенческие живые гейты TLP/пейсинга — сводный раунд D-50 (P3 закрыт — назрел); живые ELEVATED-гейты этапа 11 — честный SKIP (wintun.dll на хосте отсутствует) |
 | DNS-резолверы (udp/tcp/tls/https/quic/system/dhcp/rcode) | ✅ полный набор | ✅ **закрыто P3-A (24.12)**: полный набор схем эндпоинтов эталона — `udp://`/`tcp://` (IP-литералы, документированное отклонение: именованные хосты → fail-closed `BadEndpoint`), `tls://`/`https://`/`http://` (DoH plaintext HTTP/1.1)/`quic://`, `system://` (адаптерные NS: oper-up+gateway-фильтр, дедуп, flush 5 мин; пустой список → fail-closed без неявного публичного фолбэка), `dhcp://<iface>` (чистая комната RFC 2131: DISCOVER→OFFER, фильтр xid/53/опция 6, кэш 1 ч, таймаут 60 с; легаси-алиас `dhcp://system` → system), `rcode://` (синтез QR=1+rcode без сети/кэша); EDNS0 4096 в plain-запросах + правило TC=1→TCP-ретрай (паритет `dns/client.go`); `ts://`/`et://` вне парити-контракта → `BadEndpoint`. Отклонения (задокументированы): system/dhcp — последовательный фолловер вместо параллельной гонки эталона; IPv6 с ненулевым zone id пропускается; `udp/tcp` только IP-литералы | живой матрикс-гейт PASS (стенд DoH/UDP53/TCP53 + публичные); юнит-гейт TC→TCP с локальным стендом; системный/DHCP/hosts-зонд 24.12 (см. STATUS P3-A: DNS роутера владельца не отвечает — сетевое свойство); DoQ живой гейт — фоллоуау F2 (§9) |
-| fake-ip / redir-host / normal | ✅ | ✅ **закрыто P3-A (24.12)** в объёме DNS-контура: `enhanced-mode` (normal/fake-ip/redir-host, дефолт redir-host) + гейты `use-hosts`/`use-system-hosts` (дефолт true) в `DnsPolicy`/`RawDnsConfig`; fake-ip-движок строится из конфига (`fake_ip_engine`: диапазон из `fake-ip-range`, дефолт 198.18.0.1/16, обязательный IPv4-префикс; фильтры из `fake-ip-filter`); `fake-ip-ttl` (дефолт 1, мин 1) штампует TTL синтетических ответов; порядок слоёв как в эталоне: hosts (конфиг+системный файл) → fake-ip → резолвер; redir-host-mapping — уровень connection-метаданных (туннельная проводка) — ЗАКРЫТО этапом 11 (D-46 аудит: Fake-IP-фид через шов `DnsHostLookup` — 11-2c/11-3a; redir-host-паритет «никогда не выдумывать домен» — пин `redir_host_lookup_never_invents_a_domain`; задокументированное расхождение: Aeris СОХРАНЯЕТ dst-адрес — референс очищает DstIP при fake-ip подтверждении, tunnel.go:303-306) | рантайм-интеграция mapping в движок — ЗАКРЫТА (этап 11, 11-2c/11-3a, D-46 аудит) |
+| fake-ip / redir-host / normal | ✅ | ✅ **закрыто P3-A (24.12)** в объёме DNS-контура: `enhanced-mode` (normal/fake-ip/redir-host, дефолт redir-host) + гейты `use-hosts`/`use-system-hosts` (дефолт true) в `DnsPolicy`/`RawDnsConfig`; fake-ip-движок строится из конфига (`fake_ip_engine`: диапазон из `fake-ip-range`, дефолт 198.18.0.1/16, обязательный IPv4-префикс; фильтры из `fake-ip-filter`); `fake-ip-ttl` (дефолт 1, мин 1) штампует TTL синтетических ответов; порядок слоёв как в эталоне: hosts (конфиг+системный файл) → fake-ip → резолвер; redir-host-mapping — уровень connection-метаданных (туннельная проводка) — ЗАКРЫТО этапом 11 (D-46 аудит: Fake-IP-фид через шов `DnsHostLookup` — 11-2c/11-3a; redir-host-паритет «никогда не выдумывать домен» — пин `redir_host_lookup_never_invents_a_domain`; задокументированное расхождение: Aeris СОХРАНЯЕТ dst-адрес — референс очищает DstIP при fake-ip подтверждении, tunnel.go:303-306). **Паритет-срез 12-42 ([D-68](DECISIONS.md), Q13):** валидация `fake-ip-range`/`fake-ip-range6` БЕЗУСЛОВНАЯ на гейте (эталон парсит без mode-гейта — config.go:1491-1509, блочный вердикт — отдельный блок :1511) + нетип-точная грамматика (отказ ведущих нулей префикса и знака) | рантайм-интеграция mapping в движок — ЗАКРЫТА (этап 11, 11-2c/11-3a, D-46 аудит) |
 | DNS-политики (nameserver-policy, default-nameserver, proxy-server-nameserver, fallback + fallback-filter) | ✅ | ✅ влит (этап 7; рантайм-интеграция — этап 11, D-46 аудит): парсер Mihomo-формата эндпоинтов (#Группа-суффикс), longest-suffix policy-матчинг, hosts-приоритет, fallback-фильтр, оркестратор (bootstrap→транспорт→кэш→фолбэк); живой сквозной гейт PASS; P3-A: оркестратор обрабатывает все виды эндпоинтов (system/dhcp/rcode включены), порядок слоёв hosts→fake-ip→резолвер как в эталоне | рантайм-интеграция в движок — ЗАКРЫТА (D-46 аудит: этап 11 — 11-2a YAML-маппер `dns_config` (паритет mihomo af0c8cd6 config.go:222-251), 11-2b фабрика резолвера `dns_runtime` (DNSSEC-проводка `with_dnssec` — хвост D-51 «этап 11» закрыт), 11-2c пайплайн-интеграция + раздельные чистки `purge_dns_cache`/`purge_fake_ip_table`) |
 | DNSSEC (валидация до корня) | — (у эталона ключа нет) | ✅ **закрыто P3-B (25.12)** (D-51): opt-ин гейт `dnssec` (дефолт off — дивергенция Aeris, санкционирована CONFIGURATION.md); ядро `aeris-dns::dnssec`: DNSKEY/RRSIG, key tag (RFC 4034 App B), канонизация §3.1.8, DS-дайджест §5.1.4, обход цепочки до IANA root-якоря с off-path DS/DNSKEY-выборкой (мемоизация), CNAME-цепочки хоп-за-хопом (RFC 4035 §5.3.1, слабейшее звено, декомпрессия сжатых rdata на парсинге), RSA-1024..8192 для alg 8/10 (порог <1024 — fail-closed), ECDSA P-256/P-384; Secure/Insecure → принять, Bogus/Indeterminate → отклонить + фолловер (не кэшируется); синтетические слои (hosts/fake-ip/rcode) не валидируются; гейт off = ноль off-path трафика; NSEC/NSEC3 (детект стриппинга) → бэклог; прод-проводка «YAML → оркестратор» (хвост D-51 «этап 11») — ЗАКРЫТА 11-2b (`with_dnssec` под ключом `dnssec:`, дефолт off — D-51; D-46 аудит) | живой гейты PASS: `dnssec_live_root_chain` (оркестрация + цепь до рута), `dnssec_live_multi_resolver` (www.cloudflare.com + www.iana.org CNAME-цепочка → Secure ×4 независимых резолвера; RSA-1024 .org → Secure); юнит-тесты dnssec (вкл. CNAME-обход, RSA-векторы, тампер-кейсы) |
 | DoH с H3-приоритетом, DoQ, DoT | ✅ | 🟡 влит (п.14–17, PR #38): DoH H2 (ALPN h2, POST `application/dns-message`), DoQ (RFC 9250 §4, ALPN doq, quinn), DoH H3 (h3+h3-quinn, ALPN h3); живой: DoH2 PASS, DoT/DoQ — ISP режет 853, DoH3 — наблюдение задокументировано | DoQ живой гейт — фоллоуау F2 (§9); P3-остаток сводится к F2 (D-46 аудит) |
@@ -252,6 +252,53 @@ executor.go:224-235); остаток NTP (резолвинг хостнейма,
 вне утверждённого скоупа клиента (D-34-мониторинг — НЕ тронуты 11-6,
 закреплено пином теста); `experimental` — D-34-мониторинг (оценка по
 D-26 при появлении в подписках/запросе; НЕ тронут 11-6).
+
+**Паритет-срез 12-42 ([D-68](DECISIONS.md), 30.12, решения владельца
+Q12/Q13/Q14a-Q14c — ОКОНЧАТЕЛЬНЫЕ):**
+
+- **B1 (контроллер):** `external-ui` — вердикт IsSafePath
+  (config.go:811-814 + constant/path.go:88-105: относительный путь —
+  якорь-независимый вердикт побега, зарезерв. имена устройств на
+  очищенном стеке — паритет вердикта эталона на результате `Rel`;
+  абсолютный путь — документированная граница: якорь homeDir/
+  SAFE_PATHS приземлится с рантаймом external-ui, ключ сегодня
+  инертен — REPORTED); `external-ui-name` — паритет `filepath.IsLocal`
+  (reserved-проверка на СЫРЫХ частях, go1.27.1 `isLocal`-подтверждено);
+  `external-ui-url` НЕ валидируется путём (эталон лишь копирует —
+  config.go:821). Дивергенции (задокументированы): проба
+  `RtlIsDosDeviceName_U` не слинкована — Aeris СТРОЖЕ на `BASE.*`
+  (fail-closed D-35); экзотические Go-базы — вне набора.
+- **B3 (грамматики):** 8 декодерных `[]netip.Prefix`-ключей
+  (`tun.route-address`/`route-exclude-address`/`inet6-address`/
+  `inet4-route-*`/`inet6-route-*` — config.go:288/297/299/323-326 +
+  `skip-auth-prefixes` — config.go:417) — netip-точная грамматика на
+  гейте: ведущие нули префикса и знак — отказ («bad bits after
+  slash», go1.27.1-confirmed), голый `/0` — принятие;
+  `tun.loopback-address` — грамматика голых адресов (`[]netip.Addr`,
+  config.go:295); `dns.fake-ip-range`/`fake-ip-range6` — валидация
+  БЕЗУСЛОВНАЯ (эталон парсит без mode-гейта — config.go:1491-1509,
+  блочный вердикт — отдельный блок :1511); семейственный вердикт
+  (v4/v6) — рантайм. Рантайм-слой — та же грамматика (никогда не
+  расходится: `aeris-tun::parse_prefix_bits` / `aeris-dns::
+  fakeip::parse_range` / `aeris-core::parse_fake_ip_range`).
+- **TUN-D2/TUN-D3 (отчётность инертных):** модуль `aeris-core::
+  general_config` — PURE-проход по документу: присутствие + не-null
+  инертного ключа (реестр 18 верхних + `profile.*` 2 +
+  `external-ui-name`/`external-ui-url`/`skip-auth-prefixes`) →
+  `GeneralWarning::InertKey`; 35 немаппленных ключей эталонного
+  `RawTun` (config.go:276-334) → `UnmappedTunKey`. Порядок
+  детерминирован (фиксированный словарь), значение НЕ эхоится;
+  рендер — eprintln-сервитут `tun_direction::run_session` (ДО
+  tun-гейта; CLI `aeris tun plan` — без рендера, заметка в журнале).
+  5 ключей с ПОЛНОЙ цепочкой консумпции подключены к YAML-чтению:
+  `tun.inet6-address`, `tun.inet4/6-route-address`,
+  `tun.inet4/6-route-exclude-address` (консумпция: `routes.rs`,
+  `iface_config.rs`).
+- **TUN-C3 (null-семантика):** `lan-allowed-ips`/`lan-disallowed-ips`
+  — ABSENT сохраняет дефолт эталона `[0.0.0.0/0, ::/0]`
+  (config.go:490), явный NULL обнуляет срез (паритет го-yaml v3
+  `d.null`; Q14c «паритет: null обнуляет»); закреплено гейт-тестами,
+  наблюдаемость — с консумпцией (ключи несут REPORTED).
 
 ## 7. DPI / VPN
 

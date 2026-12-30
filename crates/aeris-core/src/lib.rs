@@ -327,6 +327,12 @@ pub mod carrier_stream;
 // / иффейс-опс / WFP-сессия — Windows-поверхности).
 #[cfg(windows)]
 pub mod tun_direction;
+// 12-42 (TUN-D2/TUN-D3, владелец 30.12 Q14a/Q14b): честная отчётность
+// инертных ключей — верхнеуровневые ключи, прошедшие гейт, но без
+// рантайм-консумпции + немаппленные ключи словаря эталона `tun`.
+// PURE-проход по документу (детерминированный порядок — словарь);
+// рендер — eprintln-сервитут композиции `tun_direction`.
+pub mod general_config;
 // 11-5: the sleep/network-switch recovery — the event seam
 // (NetworkEventSource, D-54) + the pure recovery plan (ARCHITECTURE §8:
 // configured resolver/policy/pools с ограниченными повторами, без

@@ -299,6 +299,17 @@ fn run_session(
     dpi_state: &AtomicU8,
     snapshot_rx: Option<Receiver<Arc<BoundRouting>>>,
 ) -> Result<(), String> {
+    // (0-pre) TUN-D2/D3 (срез 12-42, владелец Q14a/Q14b «все —
+    // предупреждения»): честная отчётность инертных ключей —
+    // тихих потерь нет (AGENTS §3). PURE-проход, порядок
+    // детерминирован (фиксированный словарь `general_config`);
+    // рендер — eprintln-сервитут композиции. Срабатывает НА КАЖДУЮ
+    // генерацию ДО tun-гейта: верхнеуровневые ключи независимы от
+    // tun-секции (эталон консумирует их на загрузке конфига).
+    for warning in crate::general_config::report_inert_keys(document) {
+        eprintln!("aeris-core: the inert config key: {warning:?}");
+    }
+
     // (0) The config gates (дешёвые — ДО OS-эффектов).
     let Some(section) = document.tun_section() else {
         eprintln!("aeris-core: the document carries no tun section; the session stays off");

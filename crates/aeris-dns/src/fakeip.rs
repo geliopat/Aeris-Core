@@ -19,6 +19,16 @@ pub const OWNER_FAKE_IP_RANGE: &str = "198.18.0.1/16";
 
 /// Parse a CIDR range into a start IP and the number of usable hosts.
 /// Fail-closed on malformed input.
+///
+/// Prefix grammar (B3 fix, owner Q13 «отказ ведущих нулей префикса
+/// (netip-точная)»): pure ASCII digits, no sign, no leading zeros —
+/// the reference `netip.ParsePrefix` refuses "024"/"+24" with "bad bits
+/// after slash" (go1.27.1-confirmed); bare "0" is the only zero
+/// spelling netip accepts. The base address rides the std `Ipv4Addr`
+/// parser, which refuses leading-zero octets exactly like netip.
+/// The `8..=30` supported range stays the documented Aeris house
+/// boundary (the usable-hosts domain — stricter than netip by design;
+/// recorded 12-42, not part of the B3 defect).
 pub fn parse_range(cidr: &str) -> Result<(Ipv4Addr, u32), String> {
     let (base, prefix) = cidr
         .split_once('/')
@@ -26,9 +36,15 @@ pub fn parse_range(cidr: &str) -> Result<(Ipv4Addr, u32), String> {
     let base: Ipv4Addr = base
         .parse()
         .map_err(|e| format!("fake-ip: bad base IP '{base}': {e}"))?;
+    if prefix.is_empty()
+        || !prefix.bytes().all(|b| b.is_ascii_digit())
+        || (prefix.len() > 1 && prefix.starts_with('0'))
+    {
+        return Err(format!("fake-ip: bad prefix '{prefix}'"));
+    }
     let prefix: u8 = prefix
         .parse()
-        .map_err(|e| format!("fake-ip: bad prefix '{prefix}': {e}"))?;
+        .map_err(|_| format!("fake-ip: bad prefix '{prefix}'"))?;
     if !(8..=30).contains(&prefix) {
         return Err(format!("fake-ip: prefix {prefix} out of supported range"));
     }
@@ -193,6 +209,24 @@ mod tests {
         assert!(parse_range("198.18.0.1").is_err());
         assert!(parse_range("x/16").is_err());
         assert!(parse_range("198.18.0.1/99").is_err());
+    }
+
+    #[test]
+    fn b3_prefix_grammar_refuses_leading_zeros_and_signs() {
+        // B3 (срез 12-42, владелец Q13 «отказ ведущих нулей префикса
+        // (netip-точная)»): «024»/«+24» отказывают (у эталона
+        // `netip.ParsePrefix` — «bad bits after slash»,
+        // go1.27.1-confirmed).
+        assert!(parse_range("198.18.0.1/24").is_ok());
+        assert!(parse_range("198.18.0.1/024").is_err());
+        assert!(parse_range("198.18.0.1/+24").is_err());
+        assert!(parse_range("198.18.0.1/08").is_err());
+        // Голый «0» — грамматика проходит, но дом-правило 8..=30
+        // (задокументированная граница — строже нетип-диапазона;
+        // записано 12-42, не часть B3-дефекта) отказывает.
+        assert!(parse_range("198.18.0.1/0").is_err());
+        // Ведущие нули октета — отказ (std `Ipv4Addr`, как netip).
+        assert!(parse_range("198.018.0.1/16").is_err());
     }
 
     #[test]

@@ -208,6 +208,47 @@ pub fn map_raw_tun(section: &Map<String, Value>) -> Result<RawTunConfig, TunErro
         "tun.congestion-controller",
         raw.congestion_controller.as_str(),
     )?;
+    // TUN-D3 (срез 12-42, owner Q14a «внутренние аналоги там, где
+    // есть»): the five keys whose consumption chain is COMPLETE in
+    // Aeris ride the YAML read — parse (aeris-tun `from_raw`) + derive
+    // (`TunConfig`/`TunWiring`) + consumption (evidence: `routes.rs`
+    // inet4/6-route tables, `iface_config.rs` the gated v6 device
+    // addresses + the v6 gateway). The reference defaults survive
+    // absence; explicit null reads as empty (the slice zeroing —
+    // D-66 п.1, the same discipline as the lists above). The remaining
+    // reference RawTun keys carry NO consumption yet — they ride the
+    // inert-key report (`general_config`), Q14a «остальное —
+    // REPORTED-предупреждение».
+    raw.inet6_address = want_string_list(
+        section,
+        "inet6-address",
+        "tun.inet6-address",
+        &raw.inet6_address,
+    )?;
+    raw.inet4_route_address = want_string_list(
+        section,
+        "inet4-route-address",
+        "tun.inet4-route-address",
+        &raw.inet4_route_address,
+    )?;
+    raw.inet4_route_exclude_address = want_string_list(
+        section,
+        "inet4-route-exclude-address",
+        "tun.inet4-route-exclude-address",
+        &raw.inet4_route_exclude_address,
+    )?;
+    raw.inet6_route_address = want_string_list(
+        section,
+        "inet6-route-address",
+        "tun.inet6-route-address",
+        &raw.inet6_route_address,
+    )?;
+    raw.inet6_route_exclude_address = want_string_list(
+        section,
+        "inet6-route-exclude-address",
+        "tun.inet6-route-exclude-address",
+        &raw.inet6_route_exclude_address,
+    )?;
     Ok(raw)
 }
 
@@ -221,6 +262,12 @@ pub fn probe_ipv6() -> bool {
 }
 
 /// Parse a `dns.fake-ip-range` CIDR spelling (`addr/bits`).
+///
+/// Prefix grammar (B3 fix, owner Q13 — netip-exact): pure ASCII digits,
+/// no sign, no leading zeros (the reference `netip.ParsePrefix` refuses
+/// "024"/"+24" — go1.27.1-confirmed); the two layers never disagree —
+/// the gate (`aeris-config::check_ip_prefix`) carries the identical
+/// check.
 fn parse_fake_ip_range(value: &str) -> Result<Ipv4Cidr, TunError> {
     let (addr, bits) = value
         .split_once('/')
@@ -228,6 +275,12 @@ fn parse_fake_ip_range(value: &str) -> Result<Ipv4Cidr, TunError> {
     let addr: Ipv4Addr = addr
         .parse()
         .map_err(|_| invalid("dns.fake-ip-range", "invalid IPv4 address"))?;
+    if bits.is_empty()
+        || !bits.bytes().all(|b| b.is_ascii_digit())
+        || (bits.len() > 1 && bits.starts_with('0'))
+    {
+        return Err(invalid("dns.fake-ip-range", "invalid prefix length"));
+    }
     let bits: u8 = bits
         .parse()
         .map_err(|_| invalid("dns.fake-ip-range", "invalid prefix length"))?;
@@ -794,5 +847,68 @@ mod tests {
             run_tun_plan(config.path(), Some(rules.path())),
             ExitCode::from(1)
         );
+    }
+
+    #[test]
+    fn tun_d3_five_keys_ride_the_yaml_read() {
+        // TUN-D3 (срез 12-42, владелец Q14a «внутренние аналоги там,
+        // где есть»): 5 ключей с ПОЛНОЙ цепочкой консумпции (парсинг
+        // `from_raw` + вывод `TunConfig`/`TunWiring` + консумпция
+        // `routes.rs`/`iface_config.rs`) читаются из YAML.
+        let section = section_of(
+            "mode: rule\n\ntun:\n  inet6-address: [fd00::1/120]\n\
+             \x20 inet4-route-address: [10.10.0.0/16]\n\
+             \x20 inet4-route-exclude-address: [10.10.1.0/24]\n\
+             \x20 inet6-route-address: [fd00:1::/64]\n\
+             \x20 inet6-route-exclude-address: [fd00:2::/64]\n",
+        );
+        let raw = map_raw_tun(&section).expect("map");
+        assert_eq!(raw.inet6_address, vec!["fd00::1/120".to_owned()]);
+        assert_eq!(raw.inet4_route_address, vec!["10.10.0.0/16".to_owned()]);
+        assert_eq!(
+            raw.inet4_route_exclude_address,
+            vec!["10.10.1.0/24".to_owned()]
+        );
+        assert_eq!(raw.inet6_route_address, vec!["fd00:1::/64".to_owned()]);
+        assert_eq!(
+            raw.inet6_route_exclude_address,
+            vec!["fd00:2::/64".to_owned()]
+        );
+
+        // Absent: дефолт эталона переживает (`inet6-address` —
+        // модельный дефолт; списки маршрутов — пусты).
+        let section = section_of("mode: rule\n\ntun: {}\n");
+        let raw = map_raw_tun(&section).expect("map");
+        assert_eq!(raw.inet6_address, RawTunConfig::default().inet6_address);
+        assert!(raw.inet4_route_address.is_empty());
+        assert!(raw.inet4_route_exclude_address.is_empty());
+        assert!(raw.inet6_route_address.is_empty());
+        assert!(raw.inet6_route_exclude_address.is_empty());
+
+        // Explicit null: срез ОБНУЛЯЕТСЯ до пустого (D-66 п.1 —
+        // FlClashX `string_list`-паритет; та же дисциплина, что у
+        // route-address/route-exclude-address выше).
+        let section = section_of("mode: rule\n\ntun:\n  inet6-address: null\n");
+        let raw = map_raw_tun(&section).expect("map");
+        assert!(raw.inet6_address.is_empty());
+    }
+
+    #[test]
+    fn b3_fake_ip_range_grammar_refuses_leading_zeros_and_signs() {
+        // B3 (срез 12-42, владелец Q13 «отказ ведущих нулей префикса
+        // (netip-точная)»): «024»/«+24» отказывают (у эталона
+        // `netip.ParsePrefix` — «bad bits after slash»,
+        // go1.27.1-confirmed); голый «0» — принимается; дом-правило
+        // 0..=32 переживает.
+        assert!(parse_fake_ip_range("198.18.0.1/16").is_ok());
+        assert!(parse_fake_ip_range("198.18.0.1/024").is_err());
+        assert!(parse_fake_ip_range("198.18.0.1/+24").is_err());
+        assert!(parse_fake_ip_range("198.18.0.1/0").is_ok());
+        assert!(parse_fake_ip_range("198.18.0.1/32").is_ok());
+        assert!(parse_fake_ip_range("198.18.0.1/33").is_err());
+        // Ведущие нули октета — отказ (std `Ipv4Addr`, как netip).
+        assert!(parse_fake_ip_range("198.018.0.1/16").is_err());
+        // Голый адрес без префикса — отказ.
+        assert!(parse_fake_ip_range("198.18.0.1").is_err());
     }
 }

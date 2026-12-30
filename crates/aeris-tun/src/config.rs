@@ -19,8 +19,11 @@
 //!   silently wrapping through the u64 cast (`parseUnsigned` + T cast).
 //! - Whitespace-only range elements are skipped instead of materialising
 //!   a meaningless `0-0` range.
-//! - Prefix lengths require pure ASCII digits (the reference's `Atoi`
-//!   would additionally accept a `+` sign).
+//! - Prefix lengths require pure ASCII digits WITHOUT leading zeros
+//!   (B3 fix, owner Q13 «отказ ведущих нулей префикса (netip-точная)»:
+//!   the reference `netip.ParsePrefix` refuses both a `+` sign and a
+//!   leading-zero spelling — "bad bits after slash", go1.27.1-confirmed;
+//!   bare `0` is the only zero spelling netip accepts).
 //! - Negative `udp-timeout`/`icmp-timeout` are rejected (the reference
 //!   passes them through unchecked).
 //! - Explicit `tun.mtu` is validated against the device domain
@@ -195,9 +198,17 @@ fn parse_ip_cidr(value: &str, field: &'static str) -> Result<IpCidr, TunError> {
 }
 
 /// Prefix-length grammar: pure ASCII digits (no sign, no whitespace),
-/// parsed without width overflow.
+/// parsed without width overflow. Leading zeros are refused (B3, owner
+/// Q13 — netip-exact): the reference `netip.ParsePrefix` rejects
+/// "024"/"08" with "bad bits after slash" (go1.27.1-confirmed); bare
+/// "0" is the only leading-zero spelling netip accepts. The gate
+/// (`aeris-config::check_ip_prefix`) carries the identical check — the
+/// two layers never disagree (the route-exclude-action precedent).
 fn parse_prefix_bits(value: &str, field: &'static str) -> Result<u8, TunError> {
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+    if value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
         return Err(invalid(
             field,
             format!("\"{value}\" is not a valid prefix length"),
@@ -1073,6 +1084,8 @@ mod tests {
             "10.0.0/8",                      // short address
             "10.0.0.0/33",                   // length overflow
             "10.0.0.0/+8",                   // sign spelling (fail-closed divergence)
+            "10.0.0.0/024",                  // leading zero (B3 — netip "bad bits after slash")
+            "10.0.0.0/00",                   // leading zero, double
             "10.0.0.0/ 8",                   // whitespace
             "10.0.0.0/8 ",                   // trailing whitespace
             "10.0.0.0/08x",                  // trailing junk
@@ -1107,6 +1120,7 @@ mod tests {
             "fdfe:dcba:9876::1%eth0/64", // zone rejected (stricter, documented)
             "10.0.0.0/64",               // v4 address in v6 field
             "fdfe:dcba:9876::1/-1",      // sign spelling
+            "fdfe:dcba:9876::1/064",     // leading zero (B3 — netip-exact)
         ] {
             let err = parse_ipv6_cidr(bad, "tun.inet6-address").expect_err("invalid cidr rejected");
             assert!(

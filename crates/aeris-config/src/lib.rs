@@ -488,12 +488,20 @@ fn optional_bool_field(map: &Map<String, Value>, field: &str) -> Result<(), Erro
 /// an absent value is treated as not set. A null value reads as an EMPTY
 /// list (D-66 п.14c, owner 30.12 «паритет: null обнуляет»: the reference
 /// zeroes slice/map fields on null — go-yaml v3 `d.null` + experiment:
-/// null over a pre-set slice yields nil), NOT «not set». The keys are
-/// runtime-inert today (TUN-D2 warnings land in a later slice), so the
-/// interpretation is recorded here and applied when consumption lands.
+/// null over a pre-set slice yields nil), NOT «not set». The two readings
+/// stay distinct in the arms below (TUN-C3, срез 12-42): ABSENT keeps the
+/// reference default (`lan-*-ips` default `[0.0.0.0/0, ::/0]` —
+/// config.go:490), EXPLICIT NULL wipes it to the empty slice. The gate
+/// validates the shape either way; the zeroing becomes observable with
+/// consumption (the keys ride the inert report — aeris-core
+/// `general_config`; the interpretation is pinned by the gate tests).
 fn optional_cidr_list_field(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
     match map.get(field) {
-        None | Some(Value::Null) => Ok(()),
+        // Absent: the reference default survives.
+        None => Ok(()),
+        // Explicit null: the slice zeroes (TUN-C3 — owner Q14c); the
+        // empty list IS the value, not «not set».
+        Some(Value::Null) => Ok(()),
         Some(value) => {
             for item in sequence(value, field)? {
                 let text = nonempty(item, field)?;
@@ -707,6 +715,196 @@ fn string_list(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
         nonempty(value, field)?;
     }
     Ok(())
+}
+
+/// Reference CIDR list — the decode-level `[]netip.Prefix` shape
+/// (`RawTun.RouteAddress`/`RouteExcludeAddress`/`Inet6Address`/
+/// `Inet4/6Route*` — config.go:288/297/299/323-326 @ af0c8cd6): the
+/// reference refuses a malformed prefix AT YAML DECODE (netip
+/// `TextUnmarshaler` → `ParsePrefix`), so the gate carries the identical
+/// netip-exact grammar (`check_ip_prefix` — leading-zero refusal, owner
+/// Q13 «грамматика CIDR на гейте (время отказа как эталон)»). The null
+/// discipline rides `string_list` (FlClashX emission: explicit null =
+/// empty slice — D-66 п.1; null elements skip).
+fn cidr_list(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
+    if map.get(field).is_some_and(Value::is_null) {
+        return Ok(());
+    }
+    for value in list(map, field)? {
+        if value.is_null() {
+            continue;
+        }
+        let text = nonempty(value, field)?;
+        check_ip_prefix(text, field)?;
+    }
+    Ok(())
+}
+
+/// Reference bare-address list — the `[]netip.Addr` shape
+/// (`RawTun.LoopbackAddress` — config.go:295 @ af0c8cd6): every element
+/// must parse as a bare IPv4/IPv6 address (NO prefix — a `/` spelling
+/// refuses, the `loopback-address` model parity). The address grammar
+/// rides the std parsers: v4 leading-zero octets refuse exactly like
+/// netip (go1.27.1-confirmed); v6 leading-zero groups are accepted by
+/// both. The null discipline rides `string_list`.
+fn address_list(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
+    if map.get(field).is_some_and(Value::is_null) {
+        return Ok(());
+    }
+    for value in list(map, field)? {
+        if value.is_null() {
+            continue;
+        }
+        let text = nonempty(value, field)?;
+        if text.parse::<IpAddr>().is_err() {
+            return Err(shape(field));
+        }
+    }
+    Ok(())
+}
+
+/// Windows reserved device names — the reference `isReservedName` base
+/// set (go1.27.1 `internal/filepathlite/path_windows.go`: CON/PRN/AUX/
+/// NUL, COM1-9/LPT1-9, CONIN$/CONOUT$; case-insensitive; the base cuts
+/// at the first `:`/`.` and ignores trailing spaces). Divergences
+/// (both documented, house posture fail-closed D-35):
+/// - the Go extension probe (`RtlIsDosDeviceName_U` — Win11 accepts
+///   "CON.txt", Go's own comment: "Since Windows 11, reserved names
+///   with extensions are no longer reserved") is NOT linked, so Aeris
+///   is STRICTER: every `BASE.*` spelling refuses;
+/// - the exotic Go base spellings (superscript digits, `LPT0`…) stay
+///   OUT — the Aeris side is more permissive there (the collision-prone
+///   names ride).
+fn is_reserved_device_name(part: &str) -> bool {
+    let base = part
+        .split([':', '.'])
+        .next()
+        .unwrap_or(part)
+        .trim_end_matches(' ');
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.len() == 4
+        && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// The reference `filepath.IsLocal` parity (B1, срез 12-42, owner Q12 —
+/// the `external-ui-name` verdict; go1.27.1
+/// `internal/filepathlite/path_windows.go` `isLocal`, experiment-
+/// confirmed): non-empty, no leading path separator, no `:` anywhere,
+/// no reserved device-name element; a `.`/`..`-bearing path escapes
+/// iff a `..` element has no preceding live element (the depth walk is
+/// the anchor-free equivalent of the post-`Clean` `..`/`..\` prefix
+/// verdict). The extension spellings ride the stricter [`is_reserved_device_name`]
+/// verdict (`BASE.*` refuses — fail-closed D-35; the Win11-accepting
+/// reference probe is not linked).
+fn is_local_path(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    if bytes[0] == b'\\' || bytes[0] == b'/' {
+        return false;
+    }
+    if text.contains(':') {
+        return false;
+    }
+    let mut depth = 0usize;
+    for part in text.split(['\\', '/']) {
+        match part {
+            "." => {}
+            ".." => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            part => {
+                if is_reserved_device_name(part) {
+                    return false;
+                }
+                depth += 1;
+            }
+        }
+    }
+    true
+}
+
+/// The `external-ui` verdict — the reference `parseController`
+/// config.go:811-814 (`ExternalUI != ""` → `IsSafePath(path)`;
+/// constant/path.go:88-105 @ af0c8cd6). A RELATIVE path resolves under
+/// the home anchor (`filepath.Join` cleans), so the escape verdict is
+/// anchor-free: `..` with no preceding live element refuses (the `Rel`
+/// result reads non-local). The cleaned elements carry the reserved
+/// verdict (the reference runs `IsLocal` on the `Rel` RESULT — "CON/../a"
+/// cleans to "a" and rides). The ABSOLUTE verdict needs the anchor
+/// (SafePaths membership — homeDir + `SAFE_PATHS`): Aeris carries no
+/// home/anchor concept yet and the key rides no runtime (the inert
+/// report — `general_config`); the absolute acceptance at the gate is
+/// the documented boundary (the anchor check lands with the
+/// external-ui runtime). The reference env bypasses (`SKIP_SAFE_PATH_CHECK`,
+/// `features.CMFA`) stay OUT — documented divergence (fail-closed
+/// posture, D-35).
+fn is_safe_relative_path(text: &str) -> bool {
+    // IsLocal on the cleaned result: a colon anywhere refuses (Clean
+    // preserves colons).
+    if text.contains(':') {
+        return false;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for part in text.split(['\\', '/']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if stack.is_empty() {
+                    return false;
+                }
+                stack.pop();
+            }
+            part => stack.push(part),
+        }
+    }
+    // The cleaned result is relative without a leading separator; an
+    // empty stack reads "." (IsLocal true).
+    stack.is_empty() || stack.iter().all(|part| !is_reserved_device_name(part))
+}
+
+/// The `external-ui` gate check (B1): string shape; the empty string is
+/// the reference default (the verdict rides `!= ""` only); relative
+/// paths carry the anchor-free escape verdict; absolute paths ride the
+/// documented anchor-deferral boundary ([`is_safe_relative_path`]).
+fn check_external_ui(map: &Map<String, Value>) -> Result<(), Error> {
+    match map.get("external-ui") {
+        None | Some(Value::Null) => Ok(()),
+        Some(value) => {
+            let text = value.as_str().ok_or_else(|| shape("external-ui"))?;
+            if text.is_empty() || std::path::Path::new(text).is_absolute() {
+                return Ok(());
+            }
+            if !is_safe_relative_path(text) {
+                return Err(shape("external-ui"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The `external-ui-name` gate check (B1): string shape; the verdict
+/// rides `!= ""` only ([`is_local_path`] — the reference IsLocal
+/// config.go:815-817).
+fn check_external_ui_name(map: &Map<String, Value>) -> Result<(), Error> {
+    match map.get("external-ui-name") {
+        None | Some(Value::Null) => Ok(()),
+        Some(value) => {
+            let text = value.as_str().ok_or_else(|| shape("external-ui-name"))?;
+            if text.is_empty() || is_local_path(text) {
+                return Ok(());
+            }
+            Err(shape("external-ui-name"))
+        }
+    }
 }
 
 /// DNS-section string lists (D-66 п.1, D5 — owner 30.12 «паритет:
@@ -1021,6 +1219,17 @@ impl ConfigDocument {
         &self.source
     }
 
+    /// The raw decoded root mapping as parsed (12-42 — the inert-key
+    /// report `aeris_core::general_config` scans top-level
+    /// identities). Performs no validation and applies no defaults —
+    /// the section-accessor precedent: the consumer owns the reference
+    /// defaults and the diagnostics discipline (the report carries key
+    /// identities, never values).
+    #[must_use]
+    pub fn root_section(&self) -> &Map<String, Value> {
+        &self.parsed
+    }
+
     /// The raw `proxies[]` array as parsed, or `None` when absent/not an array.
     ///
     /// This exposes the already-decoded values for downstream connection
@@ -1278,20 +1487,36 @@ impl ConfigDocument {
         // strings are allowed for the string fields.
         for field in [
             "external-controller",
-            "external-ui",
             "secret",
             "bind-address",
             "global-ua",
             "interface-name",
+            // B1 (срез 12-42): external-ui-url carries NO path validation —
+            // the reference only copies it (config.go:821); the type-check
+            // parity rides the string shape.
+            "external-ui-url",
         ] {
             optional_string_field(root, field)?;
         }
+        // B1 (срез 12-42, owner Q12 «проверка пути как у эталона —
+        // IsSafePath + IsLocal»): external-ui rides the IsSafePath verdict
+        // (config.go:811-814 + constant/path.go:88-105); external-ui-name
+        // rides IsLocal (config.go:815-817). The absolute-path anchor
+        // verdict stays a documented boundary (no Aeris home/anchor
+        // concept — `is_safe_relative_path`).
+        check_external_ui(root)?;
+        check_external_ui_name(root)?;
         for field in ["geodata-mode", "geo-auto-update"] {
             optional_bool_field(root, field)?;
         }
         for field in ["lan-allowed-ips", "lan-disallowed-ips"] {
             optional_cidr_list_field(root, field)?;
         }
+        // B3/TUN-D3 (срез 12-42): skip-auth-prefixes — []netip.Prefix
+        // (config.go:417 @ af0c8cd6), decode-level grammar (время отказа
+        // как эталоне — Q13); the key carries no Aeris mirror (the inert
+        // report — `general_config` — covers it).
+        optional_cidr_list_field(root, "skip-auth-prefixes")?;
         optional_string_map_field(root, "geox-url")?;
         if let Some(value) = root.get("tun") {
             let tun = mapping(value, "tun")?;
@@ -1326,9 +1551,29 @@ impl ConfigDocument {
             ] {
                 bool_field(tun, field)?;
             }
-            for field in ["dns-hijack", "route-exclude-address"] {
-                string_list(tun, field)?;
-            }
+            // dns-hijack rides the []string shape (config.go:280 @
+            // af0c8cd6 — no CIDR decode grammar).
+            string_list(tun, "dns-hijack")?;
+            // B3 (срез 12-42, owner Q13 «грамматика CIDR на гейте
+            // (время отказа как эталон)»): the decode-level
+            // []netip.Prefix keys (config.go:288/297/299/323-326 @
+            // af0c8cd6) carry the netip-exact grammar at the gate —
+            // `route-exclude-address` MOVES from the plain string shape
+            // to the CIDR grammar; the runtime sites carry the identical
+            // check (aeris-tun `parse_prefix_bits`, aeris-dns
+            // `fakeip::parse_range`, aeris-core `parse_fake_ip_range` —
+            // the two layers never disagree).
+            cidr_list(tun, "route-address")?;
+            cidr_list(tun, "route-exclude-address")?;
+            cidr_list(tun, "inet6-address")?;
+            cidr_list(tun, "inet4-route-address")?;
+            cidr_list(tun, "inet4-route-exclude-address")?;
+            cidr_list(tun, "inet6-route-address")?;
+            cidr_list(tun, "inet6-route-exclude-address")?;
+            // []netip.Addr shape (config.go:295) — bare addresses, no
+            // prefix (the model parity: `loopback-address` holds
+            // addresses, the `/` spelling refuses).
+            address_list(tun, "loopback-address")?;
             // tun.route-exclude-action: the Aeris exclusion-action
             // extension (11-3c — D-58), the set {drop, direct,
             // pipeline}, matched case-insensitively (the house
@@ -1617,28 +1862,28 @@ impl ConfigDocument {
                 // (stringification parity) — dns_string_list.
                 dns_string_list(dns, field)?;
             }
-            // fake-ip-range/range6 shape validation rides fake-ip mode —
-            // Aeris configured-feature discipline (the same precedent as
-            // fallback-filter ipcidr). CORRECTION (D15): the reference
-            // parses BOTH prefixes unconditionally (config.go:1491-1506 —
-            // `if cfg.FakeIPRange != ""`, no mode gate); the outcome is
-            // parity either way (a malformed prefix refuses before
-            // runtime in both cores). An empty string is the reference
-            // default and is allowed.
-            let fake_ip_active = dns
-                .get("enhanced-mode")
-                .and_then(Value::as_str)
-                .is_some_and(|mode| mode.eq_ignore_ascii_case("fake-ip"));
-            if fake_ip_active {
-                for field in ["fake-ip-range", "fake-ip-range6"] {
-                    if let Some(value) = dns.get(field).filter(|v| !v.is_null()) {
-                        if value.is_string() {
-                            if let Some(text) = value.as_str().filter(|s| !s.trim().is_empty()) {
-                                check_ip_prefix(text, field)?;
-                            }
-                        } else {
-                            return Err(shape(field));
+            // fake-ip-range/range6 (D15 CORRECTION; B3 revisit 12-42):
+            // the reference parses BOTH prefixes UNCONDITIONALLY
+            // (config.go:1491-1509 — `if cfg.FakeIPRange != ""`, no mode
+            // gate), so the gate carries the refusal-timing parity
+            // (owner Q13 «время отказа как эталон»): the grammar check
+            // rides the key presence, NOT the fake-ip mode (the earlier
+            // mode-gated check was the Aeris configured-feature
+            // discipline — corrected here). An empty string is the
+            // reference default and is allowed. The prefix grammar is
+            // netip-exact (owner Q13 — leading zeros refuse; the
+            // runtime sites carry the identical check — aeris-dns
+            // `fakeip::parse_range`, aeris-core `parse_fake_ip_range`;
+            // the family verdict stays runtime — `BadFakeIpRange` for a
+            // v6 spelling in `fake-ip-range`).
+            for field in ["fake-ip-range", "fake-ip-range6"] {
+                if let Some(value) = dns.get(field).filter(|v| !v.is_null()) {
+                    if value.is_string() {
+                        if let Some(text) = value.as_str().filter(|s| !s.trim().is_empty()) {
+                            check_ip_prefix(text, field)?;
                         }
+                    } else {
+                        return Err(shape(field));
                     }
                 }
             }
@@ -1881,6 +2126,8 @@ impl ConfigDocument {
             "tproxy-port",
             "external-controller",
             "external-ui",
+            "external-ui-name",
+            "external-ui-url",
             "secret",
             "bind-address",
             "global-ua",
@@ -1889,6 +2136,9 @@ impl ConfigDocument {
             "geo-auto-update",
             "lan-allowed-ips",
             "lan-disallowed-ips",
+            // B3/TUN-D3 (срез 12-42): the decode-level CIDR grammar
+            // rides the gate (Q13 — время отказа как эталоне).
+            "skip-auth-prefixes",
             "geox-url",
             "profile",
             "tun",

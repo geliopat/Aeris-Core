@@ -2025,3 +2025,81 @@ Kill Switch (C.5b) и D-51/D-55. Маршрутная преграда (C.7d)
   переговорный префикс (честный паритет `protocolConn`);
   гейты 5/5.
 - **12-41 ЗАКРЫТ.**
+
+### D-68 - паритет-дефекты среза 12-42: B1/B3/TUN-D2/TUN-D3/TUN-C3 (решения
+владельца, пакет 30.12, Q12/Q13/Q14a/Q14b/Q14c — ОКОНЧАТЕЛЬНЫЕ)
+
+- **B1 (Q12 «проверка пути как у эталона — IsSafePath + IsLocal»):**
+  `external-ui` — вердикт IsSafePath (config.go:811-814 +
+  constant/path.go:88-105); `external-ui-name` — `filepath.IsLocal`
+  (config.go:815-817); `external-ui-url` НЕ валидируется (эталон
+  лишь копирует — config.go:821). Решение оркестратора по якорю:
+  у Aeris НЕТ концепции homeDir/SAFE_PATHS — относительный вердикт
+  якорь-независим (`..` без предыдущего живого элемента — отказ;
+  паритет вердикта эталона на РЕЗУЛЬТАТЕ `Rel`), абсолютный путь —
+  документированная граница (якорь приземлится с рантаймом
+  external-ui; ключ сегодня инертен — REPORTED). Дивергенции:
+  проба `RtlIsDosDeviceName_U` не слинкована — Aeris СТРОЖЕ на
+  `BASE.*`-написаниях (fail-closed D-35); экзотические Go-базы
+  (суперскрипты) — вне набора (строже нет).
+- **B3 (Q13 «грамматика CIDR на гейте (время отказа как эталон)» +
+  «отказ ведущих нулей префикса (netip-точная)»):** декодерные
+  `[]netip.Prefix`-ключи (`route-address`/`route-exclude-address`/
+  `inet6-address`/`inet4/6-route-*` — config.go:288/297/299/
+  323-326 @ af0c8cd6) + `skip-auth-prefixes` (верхний,
+  config.go:417) — netip-точная грамматика на гейте: ведущие нули
+  префикса и знак — отказ («bad bits after slash», go1.27.1-
+  confirmed); голый `/0` — принятие. `loopback-address` —
+  `[]netip.Addr`-грамматика (голый адрес, `/`-написание — отказ;
+  config.go:295). `fake-ip-range`/`fake-ip-range6` — mode-гейт СНЯТ
+  (эталон парсит БЕЗУСЛОВНО — config.go:1491-1509; блочный вердикт
+  — ОТДЕЛЬНЫЙ блок 1511); семейственный вердикт (v4/v6) —
+  рантайм. Рантайм-сайты — та же грамматика (aeris-tun
+  `parse_prefix_bits`, aeris-dns `fakeip::parse_range`, aeris-core
+  `parse_fake_ip_range` — два слоя никогда не расходятся).
+  `dns-hijack` остаётся `[]string` (config.go:280 — CIDR-грамматики
+  нет).
+- **TUN-D2 (Q14b «все — предупреждения»):** отчётный проход
+  `aeris_core::general_config` — инертные верхнеуровневые ключи
+  (реестр 12-42: mode/log-level/allow-lan/5 портов/
+  external-controller/external-ui/secret/bind-address/
+  interface-name/lan-\*-ips/profile-\*) + ключи, гейтнутые B1/B3
+  В ЭТОМ ЖЕ срезе (`external-ui-name`/`external-ui-url`/
+  `skip-auth-prefixes` — Q14b «все инертные валидированные
+  ключи»): присутствие + не-null → `GeneralWarning::InertKey`;
+  порядок детерминирован (фиксированный словарь); рендер —
+  eprintln-сервитут композиции (`tun_direction::run_session`, ДО
+  tun-гейта — верхнеуровневые ключи независимы от tun-секции).
+  Консумируемые ключи вне словаря: find-process-mode/ipv6
+  (рантайм), global-ua/geodata-mode/geo-auto-update/geox-url
+  (aeris-reload). Null — «не задано» (D-66 п.1).
+- **TUN-D3 (Q14a «аналоги + предупреждения»):** 5 ключей с ПОЛНОЙ
+  цепочкой консумпции подключены к YAML-чтению (`map_raw_tun`:
+  `inet6-address`, `inet4-route-address`,
+  `inet4-route-exclude-address`, `inet6-route-address`,
+  `inet6-route-exclude-address` — доказательства: `routes.rs`
+  таблицы маршрутов, `iface_config.rs` v6-адреса устройства +
+  v6-шлюз); остальные ключи эталонного `RawTun` без консумпции
+  (35 — включая loopback-address/udp-timeout/icmp-timeout/gso\*/
+  dns-mode/endpoint-independent-nat/file-descriptor/платформенные/
+  exclude-\*-port\*) — `GeneralWarning::UnmappedTunKey` (тот же
+  отчётный проход).
+- **TUN-C3 (Q14c «паритет: null обнуляет»):**
+  `optional_cidr_list_field` — явное разделение: ABSENT
+  сохраняет дефолт эталона (`lan-*-ips` — `[0.0.0.0/0, ::/0]`,
+  config.go:490), EXPLICIT NULL обнуляет до пустого среза
+  (го-yaml v3 `d.null` + эксперимент: null поверх пред-
+  установленного среза даёт nil). Гейт валидирует форму в обоих
+  случаях; обнуление наблюдаемо с консумпцией (ключи несут
+  инертный отчёт).
+- **Наблюдение (записано, НЕ менялось):** `fakeip::parse_range`
+  8..=30 — домашнее правило строже нетип-диапазона 0..=32;
+  внутренняя несогласованность с `tun_command::parse_fake_ip_range`
+  (0..=32) — в решения владельца не входила.
+- **Тесты:** aeris-config config.rs 89 → 95 (+6: B1 ×2, B3 ×3,
+  TUN-C3 ×1; тест fake-ip-range — обновлён на безусловную
+  грамматику — отказ-время как эталоне); aeris-core 707 → 715
+  lib (+8: general_config 6, tun_command 2); aeris-dns fakeip +1
+  (B3-грамматика); aeris-tun 284 lib (нули префикса — B3);
+  гейты 5/5.
+- **12-42 ЗАКРЫТ.**

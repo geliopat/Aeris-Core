@@ -1497,8 +1497,15 @@ fn deferred_dns_keys_junk_shapes_refuse_without_echoing_values() {
 }
 
 #[test]
-fn fake_ip_range_validated_only_in_fake_ip_mode() {
-    // In fake-ip mode the reference parses fake-ip-range as a CIDR prefix.
+fn fake_ip_range_grammar_validated_unconditionally_b3() {
+    // B3 (срез 12-42, owner Q13 «время отказа как эталон»): the
+    // reference parses fake-ip-range/range6 UNCONDITIONALLY
+    // (config.go:1491-1509 — `if cfg.FakeIPRange != ""`, the mode gate
+    // is a SEPARATE block at 1511), so the refusal-timing parity rides
+    // the key presence, NOT the fake-ip mode. The earlier mode-gated
+    // check was the Aeris configured-feature discipline — corrected here.
+    // The v4/v6 FAMILY verdict stays runtime (`BadFakeIpRange` — the
+    // gate carries the prefix grammar only).
     assert!(
         parse("mode: rule\ndns:\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n")
             .check()
@@ -1515,12 +1522,237 @@ fn fake_ip_range_validated_only_in_fake_ip_mode() {
             .check()
             .is_ok()
     );
-    // Outside fake-ip mode the reference ignores the field, so a malformed
-    // value passes (the same configured-feature precedent as fallback-filter).
+    // Outside fake-ip mode the reference STILL parses the prefix
+    // (unconditional block) — a malformed value refuses regardless
+    // of the mode (the refusal-timing parity).
     assert!(
         parse("mode: rule\ndns:\n  enhanced-mode: redir-host\n  fake-ip-range: not-a-cidr\n")
             .check()
+            .is_err()
+    );
+    // Leading zeros refuse (netip-exact — go1.27.1 «bad bits after
+    // slash»), bare "0" rides, and the SAME unconditional verdict
+    // covers fake-ip-range6.
+    assert!(
+        parse("mode: rule\ndns:\n  fake-ip-range: 198.18.0.1/024\n")
+            .check()
+            .is_err()
+    );
+    assert!(
+        parse("mode: rule\ndns:\n  fake-ip-range: 198.18.0.1/0\n")
+            .check()
             .is_ok()
+    );
+    assert!(
+        parse("mode: rule\ndns:\n  fake-ip-range6: fd00::/064\n")
+            .check()
+            .is_err()
+    );
+}
+
+#[test]
+fn b3_tun_cidr_grammar_at_the_gate() {
+    // B3 (срез 12-42, владелец Q13 «грамматика CIDR на гейте
+    // (время отказа как эталон)»): декодерные []netip.Prefix ключи
+    // (config.go:288/297/299/323-326 @ af0c8cd6) несут netip-точную
+    // грамматику на гейте — ведущие нули префикса и знак отказывают
+    // («bad bits after slash» у эталона, go1.27.1-confirmed); голый
+    // «/0» — принимается. `route-exclude-address` ПЕРЕЕХАЛ с обычной
+    // строковой формы на CIDR-грамматику.
+    for field in [
+        "route-address",
+        "route-exclude-address",
+        "inet6-address",
+        "inet4-route-address",
+        "inet4-route-exclude-address",
+        "inet6-route-address",
+        "inet6-route-exclude-address",
+    ] {
+        // Валидный CIDR — принимается.
+        let source = format!("mode: rule\ntun:\n  {field}: [10.0.0.0/8]\n");
+        assert!(parse(&source).check().is_ok(), "{field} valid");
+        // Ведущий ноль префикса — отказ.
+        let source = format!("mode: rule\ntun:\n  {field}: [10.0.0.0/024]\n");
+        assert!(parse(&source).check().is_err(), "{field} leading zero");
+        // Знак — отказ (Rust `u8::parse` принимает «+24» — гейт
+        // отвергает явно, паритет нетип-отказа).
+        let source = format!("mode: rule\ntun:\n  {field}: [10.0.0.0/+24]\n");
+        assert!(parse(&source).check().is_err(), "{field} sign");
+        // Голый адрес без префикса — отказ (грамматика CIDR).
+        let source = format!("mode: rule\ntun:\n  {field}: [10.0.0.0]\n");
+        assert!(parse(&source).check().is_err(), "{field} bare address");
+    }
+    // «/0» — принимается (голый ноль — единственное написание нуля,
+    // которое принимает нетип).
+    assert!(
+        parse("mode: rule\ntun:\n  route-address: [0.0.0.0/0]\n")
+            .check()
+            .is_ok()
+    );
+    // Ведущие нули октета — отказ (std `Ipv4Addr`, как нетип).
+    assert!(
+        parse("mode: rule\ntun:\n  route-address: [010.0.0.0/8]\n")
+            .check()
+            .is_err()
+    );
+    // v6-грамматика в CIDR-ключе — принимается (семейственный вердикт
+    // — рантайм, не гейт).
+    assert!(
+        parse("mode: rule\ntun:\n  inet6-address: [fd00::/8]\n")
+            .check()
+            .is_ok()
+    );
+    // dns-hijack остаётся []string (config.go:280 —CIDR-грамматики нет).
+    assert!(
+        parse("mode: rule\ntun:\n  dns-hijack: [any:53]\n")
+            .check()
+            .is_ok()
+    );
+}
+
+#[test]
+fn b3_loopback_address_bare_grammar() {
+    // []netip.Addr (config.go:295 @ af0c8cd6) — голые адреса, БЕЗ
+    // префикса (модельный паритет: `/`-написание отказывает).
+    assert!(
+        parse("mode: rule\ntun:\n  loopback-address: [127.0.0.1, ::1]\n")
+            .check()
+            .is_ok()
+    );
+    assert!(
+        parse("mode: rule\ntun:\n  loopback-address: [127.0.0.1/24]\n")
+            .check()
+            .is_err()
+    );
+    // Ведущий ноль октета — отказ (std `Ipv4Addr`, как нетип).
+    assert!(
+        parse("mode: rule\ntun:\n  loopback-address: [127.0.0.024.1]\n")
+            .check()
+            .is_err()
+    );
+}
+
+#[test]
+fn b3_skip_auth_prefixes_cidr_grammar() {
+    // skip-auth-prefixes — []netip.Prefix (config.go:417 @ af0c8cd6):
+    // декодерная грамматика на гейте (время отказа как эталоне — Q13);
+    // у ключа нет зеркала Aeris (инертный отчёт — `general_config`).
+    assert!(
+        parse("mode: rule\nskip-auth-prefixes:\n  - 127.0.0.1/32\n")
+            .check()
+            .is_ok()
+    );
+    assert!(
+        parse("mode: rule\nskip-auth-prefixes:\n  - 127.0.0.1/032\n")
+            .check()
+            .is_err()
+    );
+    // Явный null — «не задано» (пустой список; D-66 п.1).
+    assert!(
+        parse("mode: rule\nskip-auth-prefixes: null\n")
+            .check()
+            .is_ok()
+    );
+}
+
+#[test]
+fn b1_external_ui_path_validation_parity() {
+    // B1 (срез 12-42, владелец Q12 «проверка пути как у эталона —
+    // IsSafePath + IsLocal»): external-ui — вердикт IsSafePath
+    // (config.go:811-814 + constant/path.go:88-105). RELATIVE-путь —
+    // якорь-независимый вердикт побега (`..` без предыдущего живого
+    // элемента — отказ); ABSOLUTE — документированная граница
+    // (якорь homeDir/SAFE_PATHS приземлится с рантаймом external-ui;
+    // ключ сегодня инертен — REPORTED).
+    // Относительный — принимается.
+    assert!(parse("mode: rule\nexternal-ui: ui\n").check().is_ok());
+    assert!(parse("mode: rule\nexternal-ui: a/./b\n").check().is_ok());
+    // Побег через `..` — отказ.
+    assert!(parse("mode: rule\nexternal-ui: ../ui\n").check().is_err());
+    assert!(
+        parse("mode: rule\nexternal-ui: a/../../ui\n")
+            .check()
+            .is_err()
+    );
+    // Зарезерированное имя устройства — отказ.
+    assert!(parse("mode: rule\nexternal-ui: CON\n").check().is_err());
+    assert!(parse("mode: rule\nexternal-ui: a/CON/b\n").check().is_err());
+    // «CON/../ui» очищается в «ui» — вердикт эталона на РЕЗУЛЬТАТЕ
+    // `Rel` (Join чистит до проверки) — принимается.
+    assert!(
+        parse("mode: rule\nexternal-ui: CON/../ui\n")
+            .check()
+            .is_ok()
+    );
+    // Пустая строка — дефолт эталона (вердикт только при `!= ""`).
+    assert!(parse("mode: rule\nexternal-ui: \"\"\n").check().is_ok());
+    // Двоеточие в относительном пути — отказ (IsLocal-вердикт).
+    assert!(parse("mode: rule\nexternal-ui: 'a:b'\n").check().is_err());
+    // Абсолютный путь — документированная граница (принимается на
+    // гейте; якорь — с рантаймом).
+    assert!(parse("mode: rule\nexternal-ui: 'C:\\ui'\n").check().is_ok());
+    // external-ui-url НЕ валидируется путём (эталон лишь копирует —
+    // config.go:821): паритет только строковой формы.
+    assert!(parse("mode: rule\nexternal-ui-url: ../x\n").check().is_ok());
+    assert!(parse("mode: rule\nexternal-ui-url: 123\n").check().is_err());
+}
+
+#[test]
+fn b1_external_ui_name_is_local_parity() {
+    // external-ui-name — вердикт `filepath.IsLocal` (config.go:815-817;
+    // go1.27.1 `internal/filepathlite/path_windows.go` `isLocal`,
+    // эксперимент-подтверждённый): непустой, без ведущего разделителя,
+    // без `:` нигде, без зарезерированных имён устройств; `..`-путь
+    // убегает, если у `..` нет предыдущего живого элемента.
+    // Принимается.
+    for value in ["xd", "a/../b", "a/..", ".", "./a", "a/./b", "yacd"] {
+        let source = format!("mode: rule\nexternal-ui-name: {value}\n");
+        assert!(parse(&source).check().is_ok(), "accepted {value}");
+    }
+    // Пустая строка — дефолт эталона (вердикт только при `!= ""`).
+    assert!(
+        parse("mode: rule\nexternal-ui-name: \"\"\n")
+            .check()
+            .is_ok()
+    );
+    // Отказ: побег, ведущий разделитель, двоеточие, зарезерв. имя.
+    for value in [
+        "..", "../a", "/abs", "\\abs", "C:x", "C:\\x", "CON", "a/CON", "a:b",
+    ] {
+        let source = format!("mode: rule\nexternal-ui-name: '{value}'\n");
+        assert!(parse(&source).check().is_err(), "rejected {value}");
+    }
+}
+
+#[test]
+fn tun_c3_lan_cidr_lists_null_versus_absent() {
+    // TUN-C3 (срез 12-42, владелец Q14c «паритет: null обнуляет»):
+    // ABSENT сохраняет дефолтный срез эталона ([0.0.0.0/0, ::/0] —
+    // config.go:490); EXPLICIT NULL обнуляет его до пустого (го-yaml v3
+    // `d.null` + эксперимент: null поверх пред-установленного среза даёт
+    // nil). Гейт валидирует форму в обоих случаях; обнуление станет
+    // наблюдаемым с консумпцией (ключи несут инертный отчёт —
+    // aeris-core `general_config`).
+    // Absent — принимается (дефолт переживает).
+    assert!(parse("mode: rule\n").check().is_ok());
+    // Explicit null — принимается (обнуление — семантика зафиксирована
+    // здесь и в док-строчке хелпера).
+    assert!(
+        parse("mode: rule\nlan-allowed-ips: null\nlan-disallowed-ips: null\n")
+            .check()
+            .is_ok()
+    );
+    // Present-список — CIDR-грамматика (v4 + v6).
+    assert!(
+        parse("mode: rule\nlan-allowed-ips:\n  - 192.0.2.0/24\n  - fd00::/8\n")
+            .check()
+            .is_ok()
+    );
+    // Malformed-элемент — отказ (включая ведущие нули — B3-грамматика).
+    assert!(
+        parse("mode: rule\nlan-allowed-ips:\n  - 192.0.2.0/024\n")
+            .check()
+            .is_err()
     );
 }
 
