@@ -82,6 +82,7 @@ use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
 use aeris_connect::{
     NodeSpec, SmuxDialer, SmuxTcpReadHalf, SmuxTcpWriteHalf, SmuxUdpReadHalf, SmuxUdpWriteHalf,
     TargetSpec, connect_node, connect_node_carried, connect_node_udp, connect_node_udp_carried,
+    connect_node_xudp, connect_node_xudp_carried,
 };
 use aeris_transport::Transport;
 use aeris_vless::client::{VlessReadHalf, VlessUdpReadHalf, VlessUdpWriteHalf, VlessWriteHalf};
@@ -302,6 +303,40 @@ impl BridgeUdpWriter for SmuxUdpWriteHalf {
         payload: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(self.send_datagram(payload))
+    }
+}
+
+// XUDP-половины vless (срез 12-44 P2 — третий имплементатор наравне
+// с VLESS/smux, дисциплина C8): одна датаграмма = один XUDP-фрейм.
+impl<S> BridgeUdpReader for aeris_connect::vless_xudp::VlessXudpReadHalf<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    fn bridge_recv_datagram<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(async move {
+            self.recv_datagram(buf)
+                .await
+                .map_err(|err| io::Error::other(err.message()))
+        })
+    }
+}
+
+impl<S> BridgeUdpWriter for aeris_connect::vless_xudp::VlessXudpWriteHalf<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    fn bridge_send_datagram<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.send_datagram(payload)
+                .await
+                .map_err(|err| io::Error::other(err.message()))
+        })
     }
 }
 
@@ -851,6 +886,21 @@ impl VlessTunDialer {
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
         let tls = self.tls_for(proxy, &spec)?;
+        // 12-44 P2: XUDP-вердикт ноды (sugar разбора) → XUDP-путь
+        // (Mux-заголовок + XUDP-фреймы); smux-приоритет выше
+        // сохраняется (граница-док: эталон оборачивает XUDP-ноду
+        // пулом — smux-консумпция P6).
+        if spec.xudp {
+            let session = self
+                .handle
+                .block_on(connect_node_xudp(&spec, &self.transport, tls))
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            let (reader, writer) = session.split();
+            let (bridge, uplink_task, downlink_task) =
+                spawn_udp_bridge(&self.handle, reader, writer, self.queue_depth);
+            drop((uplink_task, downlink_task));
+            return Ok(bridge);
+        }
         let session = self
             .handle
             .block_on(connect_node_udp(&spec, &self.transport, tls))
@@ -1002,6 +1052,19 @@ impl VlessTunDialer {
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
         let tls = self.tls_for(proxy, &spec)?;
+        // 12-44 P2: XUDP-вердикт ноды → XUDP-путь поверх carried-
+        // стрима (зеркало `dial_udp_to`; гейты — внутри).
+        if spec.xudp {
+            let session = self
+                .handle
+                .block_on(connect_node_xudp_carried(&spec, carrier, tls))
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            let (reader, writer) = session.split();
+            let (bridge, uplink_task, downlink_task) =
+                spawn_udp_bridge(&self.handle, reader, writer, self.queue_depth);
+            drop((uplink_task, downlink_task));
+            return Ok(bridge);
+        }
         let session = self
             .handle
             .block_on(connect_node_udp_carried(&spec, carrier, tls))
@@ -1077,6 +1140,21 @@ impl ProxyDialer for VlessTunDialer {
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         // TLS — пер-нода при активных переопределениях (12-43d P3/P4).
         let tls = self.tls_for(proxy, &spec)?;
+        // 12-44 P2: XUDP-вердикт ноды (sugar разбора) → XUDP-путь
+        // (Mux-заголовок + XUDP-фреймы); smux-приоритет выше
+        // сохраняется (граница-док: эталон оборачивает XUDP-ноду
+        // пулом — smux-консумпция P6).
+        if spec.xudp {
+            let session = self
+                .handle
+                .block_on(connect_node_xudp(&spec, &self.transport, tls))
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            let (reader, writer) = session.split();
+            let (bridge, uplink_task, downlink_task) =
+                spawn_udp_bridge(&self.handle, reader, writer, self.queue_depth);
+            drop((uplink_task, downlink_task));
+            return Ok(bridge);
+        }
         let session = self
             .handle
             .block_on(connect_node_udp(&spec, &self.transport, tls))
@@ -1661,6 +1739,8 @@ mod tests {
             // 12-43 P1: нода заявляет UDP — UDP-тесты моста продолжают
             // проверять механику диала (отказ соединения), а не гейт.
             udp: true,
+            xudp: false,
+            packet_addr: false,
             fingerprint: None,
             ws_opts: None,
             http_opts: None,

@@ -132,6 +132,11 @@ pub(crate) mod skip_verify;
 /// `build_trust`-шов для билдеров четырёх протоколов.
 pub mod tls_trust;
 
+// XUDP-сессия vless (срез 12-44 P2 — паритет vless.go:389-398):
+// Mux-заголовок + XUDP-фреймы (кодек — переиспользование
+// `aeris_vmess::xudp`, ноль дублирования).
+pub mod vless_xudp;
+
 /// TUIC v5 node dispatch slice (PROTO-02, P1 slice E remainder).
 pub mod tuic;
 pub use tuic::{TuicNodeSpec, TuicTcpTunnel, connect_tuic, connect_tuic_tcp, tuic_client_tls};
@@ -721,6 +726,19 @@ pub struct NodeSpec {
     /// (absent/null → false, иное — [`ConnectError::InvalidField`]);
     /// гейт — в UDP-путях ([`connect_node_udp`] / [`connect_node_udp_carried`]).
     pub udp: bool,
+    /// XUDP-способность ноды (срез 12-44 P2 — sugar эталона
+    /// `vless.go:476-487`): `packet-encoding` ∈ {`packetaddr`,
+    /// `packet`} (регистр ЧУВСТВИТЕЛЕН — Go switch) → packet-addr-
+    /// ветка, XUDP=false; ИНАЧЕ (включая ПУСТОЕ/неизвестное) →
+    /// XUDP=true (если packet-addr НЕ выставлен); XUDP →
+    /// packet-addr=false. Консумпция: XUDP → XUDP-сессия (Mux-
+    /// заголовок + XUDP-фреймы); packet-addr — ОТДЕЛЬНЫЙ трек
+    /// (честный Unsupported-гейт на диале, граница-док).
+    pub xudp: bool,
+    /// Packet-addr-ветка ноды (sugar выше; паритет `PacketAddr` @
+    /// vless.go:68): консумпция (packetaddr-фрейминг) — отдельный
+    /// трек; до него — Unsupported-гейт на UDP-диале.
+    pub packet_addr: bool,
     /// `client-fingerprint` (reference name, case-sensitive; validated
     /// against [`aeris_tls::profile_for_fingerprint`] at parse time). `None`
     /// means the field was absent. The connect layer maps it to a profile
@@ -854,6 +872,10 @@ pub enum ConnectError {
     /// 12-41d; диагностика крейта — `io::Error` без значений
     /// профиля, дисциплина DIAGNOSTICS).
     Smux(std::io::Error),
+    /// XUDP-сессия vless (срез 12-44 P2): грамматика/состояние
+    /// фреймов — [`vless_xudp::XudpError`]; диагностика — статические
+    /// классы, значений профиля НЕсти (дисциплина DIAGNOSTICS).
+    Xudp(vless_xudp::XudpError),
     /// Отказ CSPRNG при случайном выборе параметров транспорта
     /// (путь/хост/значения заголовков plain HTTP); fail-closed.
     Random,
@@ -892,6 +914,7 @@ impl std::fmt::Display for ConnectError {
             Self::H2(err) => write!(f, "h2 transport failed: {err}"),
             Self::Kcp(err) => write!(f, "kcp transport failed: {err}"),
             Self::Smux(err) => write!(f, "sing-mux wrapper failed: {err}"),
+            Self::Xudp(err) => write!(f, "vless xudp session failed: {err}"),
             Self::Random => f.write_str("random selection of transport parameters failed (CSPRNG)"),
             Self::InvalidTarget => f.write_str("target host is not a valid proxy address"),
             Self::MissingField(path) => write!(f, "config field is required: {path}"),
@@ -985,6 +1008,24 @@ impl NodeSpec {
             Some(serde_json::Value::Bool(b)) => *b,
             Some(_) => return Err(ConnectError::InvalidField("proxies[].udp")),
         };
+        // 12-44 P2: UDP-энкодинг-трио (эталон `VlessOption` @
+        // vless.go:68-70) + sugar (:476-487 — [`sugar_udp_encoding`]).
+        let packet_addr_cfg = match obj.get("packet-addr") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => return Err(ConnectError::InvalidField("proxies[].packet-addr")),
+        };
+        let xudp_cfg = match obj.get("xudp") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => return Err(ConnectError::InvalidField("proxies[].xudp")),
+        };
+        let packet_encoding = match obj.get("packet-encoding") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err(ConnectError::InvalidField("proxies[].packet-encoding")),
+        };
+        let (packet_addr, xudp) = sugar_udp_encoding(packet_encoding, packet_addr_cfg, xudp_cfg);
         // A1: единый парсер `reality-opts` (VLESS-прецедент извлечён в
         // [`parse_reality_opts`] — поведение идентично: присутствие
         // блока (включая явный null) — запрос фичи, шейп
@@ -1090,6 +1131,8 @@ impl NodeSpec {
             network,
             vision,
             udp,
+            xudp,
+            packet_addr,
             fingerprint,
             ws_opts,
             http_opts,
@@ -2463,6 +2506,38 @@ pub async fn connect_node(
     .map_err(ConnectError::Protocol)
 }
 
+/// UDP-энкодинг-sugar ноды (срез 12-44 P2 — точная копия эталонного
+/// switch @ `vless.go:476-487`): `packetaddr`/`packet` (регистр
+/// ЧУВСТВИТЕЛЕН) → (packet_addr=true, xudp=false); ИНАЧЕ (включая
+/// ПУСТОЕ и неизвестное — default-ветка эталона,
+/// Xray-core PR#1567) → xudp=true, если packet-addr НЕ выставлен
+/// конфиг-ключом; финально XUDP гасит packet-addr (эталон :485-487).
+///
+/// Возврат: `(packet_addr, xudp)`.
+pub(crate) fn sugar_udp_encoding(
+    packet_encoding: Option<&str>,
+    packet_addr: bool,
+    xudp: bool,
+) -> (bool, bool) {
+    let mut packet_addr = packet_addr;
+    let mut xudp = xudp;
+    match packet_encoding {
+        Some("packetaddr") | Some("packet") => {
+            packet_addr = true;
+            xudp = false;
+        }
+        _ => {
+            if !packet_addr {
+                xudp = true;
+            }
+        }
+    }
+    if xudp {
+        packet_addr = false;
+    }
+    (packet_addr, xudp)
+}
+
 /// Establish a VLESS **UDP** session to `spec` over its transport network
 /// (TCP+TLS, WebSocket/HTTPUpgrade, or plain HTTP) using `transport`, with
 /// the caller-supplied TLS configuration `tls`.
@@ -2510,6 +2585,50 @@ pub async fn connect_node_udp(
     )
     .await
     .map_err(ConnectError::Protocol)
+}
+
+/// Establish a VLESS **XUDP** session to `spec` over its transport
+/// network (срез 12-44 P2 — паритет `vless.go:371-398`: Mux-
+/// заголовок + XUDP-фреймы поверх транспорта ноды).
+///
+/// Гейты (порядок — первое утверждение пути):
+/// 1. `!spec.udp` → [`ConnectError::Unsupported`] (дисциплина P1 —
+///    зеркало [`connect_node_udp`]);
+/// 2. `spec.packet_addr` → [`ConnectError::Unsupported`] —
+///    packet-addr-ветка sugar'а (консумпция packetaddr-фрейминга —
+///    ОТДЕЛЬНЫЙ трек; граница-док [`vless_xudp`]);
+/// 3. `!spec.xudp` → [`ConnectError::Unsupported`] — путь вызван
+///    вне XUDP-вердикта ноды (защита диспетчера).
+///
+/// globalID — ВСЕГДА нулевой (документированная аппроксимация
+/// [`vless_xudp`]: мост не протакивает source-адрес → поле
+/// опущено = семантика эталона «источник невалиден»).
+///
+/// Ответный заголовок — ленивый (первый recv консумит).
+pub async fn connect_node_xudp(
+    spec: &NodeSpec,
+    transport: &Transport,
+    tls: Arc<ClientConfig>,
+) -> Result<vless_xudp::VlessXudpSession<TransportStream>, ConnectError> {
+    if !spec.udp {
+        return Err(ConnectError::Unsupported(
+            "UDP connection requires udp: true",
+        ));
+    }
+    if spec.packet_addr {
+        return Err(ConnectError::Unsupported("packet-addr framing (dial path)"));
+    }
+    if !spec.xudp {
+        return Err(ConnectError::Unsupported(
+            "xudp session requires an xudp node",
+        ));
+    }
+    let account_id = parse_account_id(&spec.uuid)?;
+    let address = target_address(&spec.target.host)?;
+    let stream = dial_node_stream(spec, transport, &tls).await?;
+    vless_xudp::connect_over_xudp(stream, &account_id, spec.target.port, &address, [0u8; 8])
+        .await
+        .map_err(ConnectError::Xudp)
 }
 
 /// План диала VLESS-узла (срез 12-40 C23c): TLS SNI/конфиг + параметры
@@ -2803,6 +2922,40 @@ where
     )
     .await
     .map_err(ConnectError::Protocol)
+}
+
+/// Establish a VLESS **XUDP** session over a CARRIED stream (срез
+/// 12-44 P2 — каскадное зеркало [`connect_node_xudp`]: XUDP-сессия
+/// поверх стрима несущего прокси, гейты — те же три, порядок тот
+/// же; отказ ДО диала несущего стрима).
+pub async fn connect_node_xudp_carried<S>(
+    spec: &NodeSpec,
+    carrier: S,
+    tls: Arc<ClientConfig>,
+) -> Result<vless_xudp::VlessXudpSession<TransportStream>, ConnectError>
+where
+    S: CarriedStream,
+{
+    // Гейты — зеркало `connect_node_xudp` (порядок тот же).
+    if !spec.udp {
+        return Err(ConnectError::Unsupported(
+            "UDP connection requires udp: true",
+        ));
+    }
+    if spec.packet_addr {
+        return Err(ConnectError::Unsupported("packet-addr framing (dial path)"));
+    }
+    if !spec.xudp {
+        return Err(ConnectError::Unsupported(
+            "xudp session requires an xudp node",
+        ));
+    }
+    let account_id = parse_account_id(&spec.uuid)?;
+    let address = target_address(&spec.target.host)?;
+    let stream = dial_node_stream_carried(spec, carrier, &tls).await?;
+    vless_xudp::connect_over_xudp(stream, &account_id, spec.target.port, &address, [0u8; 8])
+        .await
+        .map_err(ConnectError::Xudp)
 }
 
 /// Establish a VLESS-over-XHTTP (packet-up) exchange over TLS and return the
@@ -3619,6 +3772,118 @@ mod tests {
         assert!(matches!(err, ConnectError::InvalidTarget));
     }
 
+    // ===== 12-44 P2: UDP-энкодинг sugar (паритет vless.go:476-487) =====
+
+    #[test]
+    fn sugar_table_matches_the_reference_switch() {
+        // (packet_encoding, packet_addr_cfg, xudp_cfg) -> (packet_addr, xudp)
+        // — точная копия эталонного switch @ vless.go:476-487.
+        let cases: [(Option<&str>, bool, bool, bool, bool); 9] = [
+            // ПУСТО/отсутствует → default-ветка: XUDP=true.
+            (None, false, false, false, true),
+            // Явный "xudp" → XUDP=true.
+            (Some("xudp"), false, false, false, true),
+            // Неизвестное значение → default-ветка (эталон: любой
+            // не-packet-addr → XUDP).
+            (Some("weird"), false, false, false, true),
+            // Регистр ЧУВСТВИТЕЛЕН (Go switch): "XUDP" — НЕ packet-
+            // -addr → default → XUDP=true.
+            (Some("XUDP"), false, false, false, true),
+            // "packetaddr"/"packet" → packet-addr-ветка, XUDP=false.
+            (Some("packetaddr"), false, false, true, false),
+            (Some("packet"), false, false, true, false),
+            // "PacketAddr" (регистр) → НЕ packet-ветка → default → XUDP.
+            (Some("PacketAddr"), false, false, false, true),
+            // Конфиг-ключ packet-addr + default-энкодинг → XUDP НЕ
+            // включается (!PacketAddr-гейт), packet-addr сохраняется.
+            (None, true, false, true, false),
+            // XUDP гасит packet-addr (эталон :485-487): явный xudp-
+            // ключ + packet-encoding=packet → XUDP-ветка? НЕТ:
+            // packet-ветка срабатывает ПЕРВОЙ → XUDP=false; а
+            // xudp_cfg=true + "" → XUDP=true, packet-addr=false.
+            (None, true, true, false, true),
+        ];
+        for (encoding, packet_addr, xudp, want_addr, want_xudp) in cases {
+            let (got_addr, got_xudp) = sugar_udp_encoding(encoding, packet_addr, xudp);
+            assert_eq!(
+                (got_addr, got_xudp),
+                (want_addr, want_xudp),
+                "sugar({encoding:?}, {packet_addr}, {xudp})"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_reads_the_encoding_trio_with_sugar() {
+        // Профиль-кейс: `packet-encoding: xudp` → xudp=true.
+        let card = {
+            let mut card = minimal_vless();
+            card["packet-encoding"] = serde_json::json!("xudp");
+            card
+        };
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("spec");
+        assert!(spec.xudp && !spec.packet_addr);
+        // ПУСТО (ключа нет) → default-ветка sugar'а → xudp=true
+        // (паритет: эталонный vless БЕЗ packet-encoding — XUDP).
+        let spec = NodeSpec::from_proxy_json(&proxy_json(minimal_vless()), target()).expect("spec");
+        assert!(spec.xudp && !spec.packet_addr);
+        // `packetaddr` → packet-addr-ветка.
+        let card = {
+            let mut card = minimal_vless();
+            card["packet-encoding"] = serde_json::json!("packetaddr");
+            card
+        };
+        let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("spec");
+        assert!(spec.packet_addr && !spec.xudp);
+        // Нестрогий тип → InvalidField (строгий парсинг, прецедент udp).
+        let card = {
+            let mut card = minimal_vless();
+            card["packet-encoding"] = serde_json::json!(true);
+            card
+        };
+        assert!(matches!(
+            NodeSpec::from_proxy_json(&proxy_json(card), target()),
+            Err(ConnectError::InvalidField("proxies[].packet-encoding"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn connect_node_xudp_gates_before_dialing() {
+        // Порядок гейтов (первое утверждение пути): !udp →
+        // packet_addr → !xudp. Фикстура минимальна (tls: true и т.д.).
+        let mut spec = NodeSpec::from_proxy_json(&proxy_json(minimal_vless()), target())
+            .expect("minimal vless spec");
+        let (transport, tls) = inert_transport_and_tls();
+        // 1) !udp → отказ.
+        let err = match connect_node_xudp(&spec, &transport, tls.clone()).await {
+            Err(err) => err,
+            Ok(_) => panic!("!udp must fail closed"),
+        };
+        assert!(matches!(err, ConnectError::Unsupported(_)));
+        // 2) udp + packet-addr → packet-addr-гейт (отдельный трек).
+        spec.udp = true;
+        spec.packet_addr = true;
+        let err = match connect_node_xudp(&spec, &transport, tls.clone()).await {
+            Err(err) => err,
+            Ok(_) => panic!("packet-addr must fail closed"),
+        };
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("packet-addr framing (dial path)")
+        ));
+        // 3) udp + !xudp → xudp-гейт.
+        spec.packet_addr = false;
+        spec.xudp = false;
+        let err = match connect_node_xudp(&spec, &transport, tls).await {
+            Err(err) => err,
+            Ok(_) => panic!("!xudp must fail closed"),
+        };
+        assert!(matches!(
+            err,
+            ConnectError::Unsupported("xudp session requires an xudp node")
+        ));
+    }
+
     /// Карточка ноды с явно заданным `udp` (12-43 P1 — фикстуры гейта
     /// и строгого парсинга).
     fn card_with_udp(card: serde_json::Value, udp: serde_json::Value) -> serde_json::Value {
@@ -3688,6 +3953,8 @@ mod tests {
             network: NodeNetwork::Tcp,
             vision: false,
             udp: false,
+            xudp: false,
+            packet_addr: false,
             fingerprint: None,
             ws_opts: None,
             http_opts: None,

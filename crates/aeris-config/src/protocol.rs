@@ -303,6 +303,16 @@ pub(super) fn check_proxy(p: &Map<String, Value>, kind: &str) -> Result<(), Erro
             Some(Value::String(_)) => {}
             _ => return Err(shape("proxies[].uuid")),
         }
+        // 12-44 P2 (XUDP-сессия): the mihomo `vless` option carries the
+        // UDP-encoding trio (`VlessOption` @ vless.go:68-70:
+        // `packet-addr`/`xudp`/`packet-encoding`). Shape checks only —
+        // the sugar semantics (`packetaddr`/`packet` vs. the default
+        // XUDP branch, vless.go:476-487) are enforced fail-closed at
+        // connect time (aeris-connect NodeSpec parse — vless precedent).
+        optional_string_at(p, "packet-encoding", "proxies[]")?;
+        for field in ["xudp", "packet-addr"] {
+            bool_field_at(p, field, &format!("proxies[].{field}"))?;
+        }
     }
 
     if kind == "vmess" {

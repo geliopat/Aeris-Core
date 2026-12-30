@@ -257,7 +257,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessWriteHalf<S> {
 /// it together with the first body data (see [`connect`]). Shared by the TCP
 /// ([`VlessReadHalf`]) and UDP ([`VlessUdpReadHalf`]) read halves, over any
 /// transport stream (TLS, WebSocket, plain HTTP).
-async fn read_response_header<S>(stream: &mut S) -> Result<()>
+///
+/// Публичная поверхность (срез 12-44 P2): ленивый consumption ответного
+/// заголовка — дисциплина всех VLESS-сессий; XUDP-половина
+/// (`aeris_connect::vless_xudp`) переиспользует ТО ЖЕ чтение (ноль
+/// дублирования грамматики).
+pub async fn read_response_header<S>(stream: &mut S) -> Result<()>
 where
     S: AsyncRead + Unpin,
 {

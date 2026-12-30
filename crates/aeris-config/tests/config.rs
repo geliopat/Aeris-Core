@@ -417,6 +417,31 @@ fn rejects_bad_types_and_ports() {
 }
 
 #[test]
+fn vless_udp_encoding_trio_shapes() {
+    // 12-44 P2: mihomo `VlessOption` (vless.go:68-70) — `packet-
+    // encoding` (строка) + `xudp`/`packet-addr` (булевы). Shape —
+    // ЭТАЖ гейта; sugar-семантика (vless.go:476-487) — слой
+    // connect (строгость там).
+    for extra in [
+        "packet-encoding: xudp",
+        "packet-encoding: packetaddr",
+        "xudp: true",
+        "packet-addr: false",
+    ] {
+        let source = format!(
+            "proxies: [{{name: A, type: vless, uuid: 11111111-2222-3333-4444-555555555555, server: proxy.example, port: 443, {extra}}}]"
+        );
+        assert!(parse(&source).check().is_ok(), "accepted {extra}");
+    }
+    for extra in ["packet-encoding: 1", "xudp: sometimes", "packet-addr: 1"] {
+        let source = format!(
+            "proxies: [{{name: A, type: vless, uuid: 11111111-2222-3333-4444-555555555555, server: proxy.example, port: 443, {extra}}}]"
+        );
+        assert!(parse(&source).check().is_err(), "rejected {extra}");
+    }
+}
+
+#[test]
 fn accepts_hosts_scalar_list_alias_and_lan_shapes_without_rewriting_source() {
     let source = include_str!("fixtures/hosts.yaml");
     let document = parse(source);
