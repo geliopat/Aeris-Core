@@ -635,7 +635,21 @@ impl DnsPolicy {
             }
             let better = match best {
                 Some((best_rank, best_len, best_key, _)) => {
-                    (rank, suffix.len(), key.as_str()) < (best_rank, best_len, best_key)
+                    // Class priority first (static > wildcard >
+                    // dot-wildcard); INSIDE a class the reference
+                    // trie prefers the deeper exact-label path —
+                    // the LONGEST suffix wins (domain.go:154-172:
+                    // the exact-child branch is tried before the
+                    // wildcard one, so a more specific pattern
+                    // matches first); tie — the lexicographically
+                    // smaller key (determinism D-54). HOTFIX: the
+                    // former `(rank, len, key) <` tuple minimum
+                    // picked the SHORTEST suffix — contradicting
+                    // the committed parity test.
+                    rank < best_rank
+                        || (rank == best_rank
+                            && (suffix.len() > best_len
+                                || (suffix.len() == best_len && key.as_str() < best_key)))
                 }
                 None => true,
             };
