@@ -112,8 +112,8 @@ use std::time::Duration;
 
 use aeris_config::{ConfigDocument, UserRules};
 use aeris_reload::{
-    BundleReader, Fetcher, FileVehicle, HttpVehicle, HttpVehicleConfig, HttpWiring, PathLayout,
-    ProxyPayloadParser, UpdateFn, Vehicle, VehicleType, schema,
+    BundleReader, FetchDialer, Fetcher, FileVehicle, HttpVehicle, HttpVehicleConfig, HttpWiring,
+    PathLayout, ProxyPayloadParser, UpdateFn, Vehicle, VehicleType, schema,
 };
 use aeris_routing::geodata::{GeoIpIndexSet, GeoSiteIndexSet, Mmdb};
 use aeris_routing::{
@@ -319,10 +319,15 @@ pub type ProviderUpdateSink = Arc<dyn Fn() + Send + Sync>;
 /// the handle constructors (no injection seam); the D-54 seam requirement
 /// (recording fakes) justifies the composition-level mirror — the heavy
 /// lifecycle stays п.4 ([`Fetcher`]).
+///
+/// `fetch_dialer` — the named-proxy fetch seam (срез 12-46 P12): a named
+/// `request.proxy` rides it into the vehicle; `None` + named proxy → the
+/// vehicle fails reads typed (no hidden direct fallback — AGENTS §2).
 fn production_vehicle(
     request: &VehicleRequest,
     layout: &PathLayout,
     http: &HttpWiring,
+    fetch_dialer: Option<&Arc<dyn FetchDialer>>,
 ) -> Result<Option<Arc<dyn Vehicle>>, VehicleDispatchError> {
     match request.provider_type {
         DispatchKind::File => {
@@ -343,7 +348,15 @@ fn production_vehicle(
                 path = resolved;
             }
             let config = http_config(request, path, http);
-            match HttpVehicle::new(config, http.etag_cache.clone()) {
+            // Срез 12-46 P12: единая точка сборки — пустой `proxy`
+            // инертирует прокси-клиент (прямой диал), именованный
+            // `proxy` едет через шов (или типизированный отказ на
+            // чтении — скрытых фолбэков нет, AGENTS §2).
+            match HttpVehicle::with_fetch_dialer(
+                config,
+                http.etag_cache.clone(),
+                fetch_dialer.cloned(),
+            ) {
                 Ok(vehicle) => Ok(Some(Arc::new(vehicle))),
                 // The upstream error text may carry the URL — the class
                 // rides, the text never surfaces (DIAGNOSTICS discipline).
@@ -403,6 +416,11 @@ pub struct RuntimeWiring {
     /// The п.4 onUpdate change ping (этап 12, срез 12-9b): `None` = no
     /// consumer (the composition default — the D-54 seam discipline).
     pub on_update: Option<ProviderUpdateSink>,
+    /// The named-proxy fetch dial seam (срез 12-46 P12, D-54): `None` =
+    /// the seam is not wired (a named-proxy vehicle fails reads typed —
+    /// no hidden direct fallback; the owner loop wires the composition
+    /// seam per generation).
+    pub fetch_dialer: Option<Arc<dyn FetchDialer>>,
 }
 
 impl RuntimeWiring {
@@ -416,6 +434,7 @@ impl RuntimeWiring {
             bundle: None,
             proxy_parser: None,
             on_update: None,
+            fetch_dialer: None,
         }
     }
 
@@ -425,7 +444,12 @@ impl RuntimeWiring {
     ) -> Result<Option<Arc<dyn Vehicle>>, VehicleDispatchError> {
         match &self.vehicles {
             Some(dispatch) => dispatch(request),
-            None => production_vehicle(request, &self.layout, &self.http),
+            None => production_vehicle(
+                request,
+                &self.layout,
+                &self.http,
+                self.fetch_dialer.as_ref(),
+            ),
         }
     }
 
@@ -683,8 +707,18 @@ impl ProviderRuntime {
             deferred,
         ));
         warnings.extend(chain.warnings().iter().cloned().map(AssemblyWarning::Rule));
-        let (specs, deferred_fields) =
+        let (mut specs, deferred_fields) =
             assembly::build_groups(doc, &mut warnings).map_err(ProviderRuntimeError::Rebuild)?;
+        // Срез 12-46 P13: разворачивание членства `use` по загруженным
+        // маппингам провайдеров (паритет `GetProxies` @ groupbase.go:
+        // 122-235 — эталон ходит динамически; членство Aeris статично
+        // на снимок → обход на rebuild; окно старта — `use`-only группы
+        // компилируются пустыми до первого rebuild).
+        let mut mappings = BTreeMap::new();
+        for (name, binding) in &self.proxies {
+            mappings.insert(name.clone(), lock(&binding.mappings).clone());
+        }
+        assembly::expand_use_members(&mut specs, doc, &mappings);
         let groups = GroupSet::compile(&specs)
             .map_err(|error| ProviderRuntimeError::Rebuild(AssemblyError::GroupCompile(error)))?;
         Ok(BoundRouting {
@@ -1674,6 +1708,74 @@ mod tests {
         cleanup(&root);
     }
 
+    // -- срез 12-46 P13: `use`-разворачивание на rebuild ----------------------
+
+    #[tokio::test]
+    async fn rebuild_expands_use_membership_over_loaded_mappings() {
+        // Паритет `GetProxies` @ groupbase.go:122-235: эталон ходит
+        // динамически; Aeris разворачивает членство на rebuild по
+        // загруженным маппингам (порядок `use` → порядок маппингов).
+        let root = temp_root("use-expand");
+        std::fs::write(
+            root.join("pv.json"),
+            br#"{"proxies":[
+                {"name":"node-a","type":"vless","server":"192.0.2.10","port":443},
+                {"name":"node-b","type":"ss","server":"192.0.2.11","port":1080}
+            ]}"#,
+        )
+        .unwrap();
+        let doc = document(
+            "proxy-providers:\n  pv:\n    type: file\n    path: pv.json\n\
+             proxy-groups:\n  - {name: Auto, type: select, use: [pv]}\n\
+             rules:\n  - DOMAIN,ok.example,DIRECT\n",
+        );
+        let runtime = ProviderRuntime::bind(&doc, &wiring(&root)).expect("binds");
+        let outcomes = runtime.initial().await;
+        assert!(outcomes[0].loaded);
+        let bound = runtime
+            .rebuild(&doc, None, &GeoData::new(), &outcomes)
+            .expect("rebuilds");
+        let members: Vec<String> = bound
+            .groups()
+            .get("Auto")
+            .expect("группа скомпилирована")
+            .members()
+            .to_vec();
+        assert_eq!(
+            members,
+            ["node-a".to_owned(), "node-b".to_owned()],
+            "членство развернуто по загруженным маппингам"
+        );
+        runtime.close().await;
+        cleanup(&root);
+    }
+
+    #[tokio::test]
+    async fn rebuild_empty_expansion_takes_the_fallback_member() {
+        // Паритет groupbase.go:226-228: пустой результат обхода →
+        // empty-fallback (дефолт COMPATIBLE — BUILTIN-цель).
+        let root = temp_root("use-empty");
+        std::fs::write(root.join("pv.json"), br#"{"proxies":[]}"#).unwrap();
+        let doc = document(
+            "proxy-providers:\n  pv:\n    type: file\n    path: pv.json\n\
+             proxy-groups:\n  - {name: Auto, type: select, use: [pv]}\n",
+        );
+        let runtime = ProviderRuntime::bind(&doc, &wiring(&root)).expect("binds");
+        let outcomes = runtime.initial().await;
+        let bound = runtime
+            .rebuild(&doc, None, &GeoData::new(), &outcomes)
+            .expect("rebuilds");
+        let members: Vec<String> = bound
+            .groups()
+            .get("Auto")
+            .expect("группа скомпилирована")
+            .members()
+            .to_vec();
+        assert_eq!(members, ["COMPATIBLE".to_owned()]);
+        runtime.close().await;
+        cleanup(&root);
+    }
+
     // -- (7) diagnostics without values ------------------------------------
 
     #[test]
@@ -1907,6 +2009,125 @@ mod tests {
         runtime.update().await;
         assert_eq!(pings.load(Ordering::Relaxed), 2);
         runtime.close().await;
+        cleanup(&root);
+    }
+
+    // -- (N) срез 12-46 P12: named-proxy dispatch over the seam -----------
+
+    /// The failing seam: the dial coordinates never ride further — the
+    /// read fails with an I/O error (the seam failure propagates through
+    /// the vehicle transport wrap).
+    struct FailingSeam;
+
+    impl aeris_reload::FetchDialer for FailingSeam {
+        fn dial(
+            &self,
+            _proxy: &str,
+            _host: &str,
+            _port: u16,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = std::io::Result<aeris_reload::FetchStream>> + Send,
+            >,
+        > {
+            Box::pin(async { Err(std::io::Error::other("seam refused")) })
+        }
+    }
+
+    /// The http dispatch request fixture (URL coordinates never reach
+    /// diagnostics — the tests assert the hygiene elsewhere).
+    fn http_request(url: &str, proxy: &str) -> VehicleRequest {
+        VehicleRequest {
+            provider_type: DispatchKind::Http,
+            path: String::new(),
+            url: url.to_owned(),
+            proxy: proxy.to_owned(),
+            header: BTreeMap::new(),
+            size_limit: 0,
+            hash_prefix: "rules",
+        }
+    }
+
+    /// The error-chain walk (hyper wraps the connector failure — the
+    /// seam diagnostic rides the SOURCE chain, parity the reference's
+    /// wrapped dial errors).
+    fn chain_has(err: &(dyn std::error::Error + 'static), needle: &str) -> bool {
+        let mut current = Some(err as &dyn std::error::Error);
+        while let Some(e) = current {
+            if e.to_string().contains(needle) {
+                return true;
+            }
+            current = e.source();
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn production_dispatch_named_proxy_without_seam_fails_typed() {
+        // AGENTS §2: no hidden direct fallback — a named proxy without a
+        // wired seam fails the read typed (the reference fails inside the
+        // tunnel instead: tunnel.go:324-331 — same honest outcome).
+        let root = temp_root("seam-none");
+        let wiring = wiring(&root);
+        // fetch_dialer — None (the wiring default).
+        let request = http_request("http://127.0.0.1:1/r", "node-x");
+        let vehicle = wiring
+            .vehicle_for(&request)
+            .expect("dispatch")
+            .expect("vehicle");
+        let err = vehicle.read(ContentHash::ZERO).await.unwrap_err();
+        assert!(
+            matches!(err, VehicleError::FetchDialUnavailable { ref proxy } if proxy.as_str() == "node-x"),
+            "typed refusal expected, got {err:?}"
+        );
+        cleanup(&root);
+    }
+
+    #[tokio::test]
+    async fn production_dispatch_named_proxy_with_seam_rides_it() {
+        // The named proxy rides the seam: the seam failure propagates as
+        // the vehicle I/O error (the transport wrap).
+        let root = temp_root("seam-riding");
+        let mut wiring = wiring(&root);
+        wiring.fetch_dialer = Some(Arc::new(FailingSeam));
+        let request = http_request("http://127.0.0.1:1/r", "node-x");
+        let vehicle = wiring
+            .vehicle_for(&request)
+            .expect("dispatch")
+            .expect("vehicle");
+        let err = vehicle.read(ContentHash::ZERO).await.unwrap_err();
+        match err {
+            VehicleError::Io(ref io) => assert!(
+                chain_has(io, "seam refused"),
+                "the seam failure rides the chain: {io}"
+            ),
+            other => panic!("expected the seam failure, got {other:?}"),
+        }
+        cleanup(&root);
+    }
+
+    #[tokio::test]
+    async fn production_dispatch_empty_proxy_stays_direct_with_seam_present() {
+        // An unnamed proxy keeps the direct dial (the seam stays
+        // untouched — parity divergence boundary, журнал 12-46).
+        let root = temp_root("seam-direct");
+        let mut wiring = wiring(&root);
+        wiring.fetch_dialer = Some(Arc::new(FailingSeam));
+        let request = http_request("http://127.0.0.1:1/r", "");
+        let vehicle = wiring
+            .vehicle_for(&request)
+            .expect("dispatch")
+            .expect("vehicle");
+        let err = vehicle.read(ContentHash::ZERO).await.unwrap_err();
+        // The direct dial fails (connection refused) — the seam stays
+        // untouched (its diagnostic never rides the chain).
+        match err {
+            VehicleError::Io(ref io) => assert!(
+                !chain_has(io, "seam refused"),
+                "the seam must stay untouched: {io}"
+            ),
+            other => panic!("expected the direct dial failure, got {other:?}"),
+        }
         cleanup(&root);
     }
 }

@@ -74,9 +74,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aeris_config::ConfigDocument;
-use aeris_reload::{GeoSettings, HttpWiring, PathLayout};
+use aeris_reload::{FetchDialer, GeoSettings, HttpWiring, PathLayout};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::fetch_dialer::CompositionFetchDialer;
+use crate::node_composition::compose_nodes;
 use crate::provider_cycle::{ProviderCycleOwner, spawn_geo_auto_update};
 use crate::provider_runtime::{BoundRouting, ProviderUpdateSink, RuntimeWiring};
 
@@ -216,6 +218,45 @@ fn default_global_ua() -> String {
     )
 }
 
+/// The fetch dial seam fabric (срез 12-46 P12): документная композиция
+/// нод + транспорт + системный TLS → [`CompositionFetchDialer`] на
+/// поколение. Отказ сборки (композиция/транспорт/TLS) — ЧЕСТНЫЙ ПРОПУСК
+/// (`None`: именованные прокси-фетчи падают типизированно на чтении —
+/// шов не собран; дисциплина «a disconnected observer never fails the
+/// cycle» — цикл живёт, фетч честен).
+///
+/// Граница носителя: WG-ноги и отложенные протоколы в состав нод НЕ
+/// входят (`compose_nodes` носители — vless) — имя резолвится только в
+/// vless-нодах, остальные дают «неизвестное имя» на диале (журнал 12-46).
+#[must_use]
+pub fn fetch_dialer_from_document(doc: &ConfigDocument) -> Option<Arc<dyn FetchDialer>> {
+    let composition = match compose_nodes(doc) {
+        Ok(composition) => composition,
+        Err(error) => {
+            eprintln!(
+                "aeris-core: provider cycle: fetch dial seam skipped: composition rejected: {error}"
+            );
+            return None;
+        }
+    };
+    let nodes = composition.nodes().clone();
+    let tls = match aeris_tls::system_client_config() {
+        Ok(config) => Arc::new(config),
+        Err(error) => {
+            eprintln!("aeris-core: provider cycle: fetch dial seam skipped: system TLS: {error}");
+            return None;
+        }
+    };
+    let transport = match aeris_connect::default_transport() {
+        Ok(transport) => transport,
+        Err(error) => {
+            eprintln!("aeris-core: provider cycle: fetch dial seam skipped: transport: {error}");
+            return None;
+        }
+    };
+    Some(Arc::new(CompositionFetchDialer::new(nodes, transport, tls)))
+}
+
 // ---------------------------------------------------------------------------
 // the owner thread (12-6b spawn_owner_thread precedent)
 // ---------------------------------------------------------------------------
@@ -269,7 +310,12 @@ async fn owner_loop(
         let _ = ping_tx.try_send(());
     });
     let mut owner = ProviderCycleOwner::new(
-        production_wiring(&home_dir, HttpWiring::defaults(), Arc::clone(&ping_sink)),
+        production_wiring(
+            &home_dir,
+            HttpWiring::defaults(),
+            Arc::clone(&ping_sink),
+            None,
+        ),
         None,
     );
     let mut geo_scheduler: Option<tokio::task::JoinHandle<()>> = None;
@@ -296,10 +342,14 @@ async fn owner_loop(
                 // (http — документные фабрики; layout — сессионно-фикс)
                 // + the geo composition (планировщик на поколение).
                 let http = http_wiring_from_document(&doc);
+                // Срез 12-46 P12: шов именованного фетч-диала —
+                // фабрика на каждое поколение (отказ — честный пропуск).
+                let fetch_dialer = fetch_dialer_from_document(&doc);
                 owner.set_wiring(production_wiring(
                     &home_dir,
                     http.clone(),
                     Arc::clone(&ping_sink),
+                    fetch_dialer,
                 ));
                 // The geo scheduler generation ReCreate: abort the
                 // previous task + await its exit (the 12-6b join
@@ -421,10 +471,17 @@ async fn owner_loop(
 }
 
 /// The production wiring composition (D-54 seams — production
-/// defaults; the п.4 onUpdate ping rides the sink).
-fn production_wiring(home_dir: &str, http: HttpWiring, ping: ProviderUpdateSink) -> RuntimeWiring {
+/// defaults; the п.4 onUpdate ping rides the sink; `fetch_dialer` —
+/// срез 12-46 P12 шов именованного фетч-диала на поколение).
+fn production_wiring(
+    home_dir: &str,
+    http: HttpWiring,
+    ping: ProviderUpdateSink,
+    fetch_dialer: Option<Arc<dyn FetchDialer>>,
+) -> RuntimeWiring {
     let mut wiring = RuntimeWiring::new(PathLayout::new(home_dir), http);
     wiring.on_update = Some(ping);
+    wiring.fetch_dialer = fetch_dialer;
     wiring
 }
 
@@ -652,5 +709,52 @@ mod tests {
         drop(sink);
         worker.join().expect("join");
         cleanup(&root);
+    }
+
+    // -- (N) срез 12-46 P12: fetch dial seam fabric -------------------------
+
+    /// The vless entry fixture (минимальная валидная форма —
+    /// node_composition precedent).
+    fn vless_entry(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "vless",
+            "server": format!("{name}.example"),
+            "port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "tls": true,
+        })
+    }
+
+    #[test]
+    fn fetch_dialer_from_document_builds_for_vless_nodes() {
+        let doc = document(&format!(
+            "mode: rule\nproxies: {}\n",
+            serde_json::json!([vless_entry("node-a")])
+        ));
+        assert!(
+            fetch_dialer_from_document(&doc).is_some(),
+            "валидная vless-композиция собирает шов"
+        );
+    }
+
+    #[test]
+    fn fetch_dialer_from_document_builds_for_absent_proxies() {
+        // Секция proxies отсутствует → пустая композиция → шов жив
+        // (инвентарь пуст: каждое имя — «неизвестное» на диале —
+        // честный исход, журнал 12-46).
+        let doc = document("mode: rule\n");
+        assert!(fetch_dialer_from_document(&doc).is_some());
+    }
+
+    #[test]
+    fn fetch_dialer_from_document_rejects_duplicate_names() {
+        // Дубликат имени → отказ композиции → ЧЕСТНЫЙ ПРОПУСК (None:
+        // именованные прокси-фетчи падают типизированно — цикл живёт).
+        let doc = document(&format!(
+            "mode: rule\nproxies: {}\n",
+            serde_json::json!([vless_entry("dup"), vless_entry("dup")])
+        ));
+        assert!(fetch_dialer_from_document(&doc).is_none());
     }
 }

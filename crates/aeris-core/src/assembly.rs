@@ -90,7 +90,7 @@
 //! - Determinism (D-54): no randomness, no clock; the decoded maps sort
 //!   by key (serde_json default), lists keep document order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::group_filter;
@@ -215,6 +215,16 @@ pub enum GroupFailure {
     /// 76-85 parity: a builtin target or an explicit proxy, never a
     /// group).
     EmptyFallback,
+    /// `use` ссылается на провайдера вне инвентаря `proxy-providers`
+    /// (срез 12-46 P13 — паритет `getProviders` @ parser.go:235-241:
+    /// `'%s' not found`; значение в диагностику НЕ попадает —
+    /// DIAGNOSTICS).
+    UnknownUseProvider,
+    /// `use` ссылается на proxy-группу (срез 12-46 P13 — паритет
+    /// `getProviders` @ parser.go:243-245: «proxy group %s can't
+    /// contains in `use`» — Compatible-носитель запрещён; значение в
+    /// диагностику НЕ попадает — DIAGNOSTICS).
+    GroupInUse,
 }
 
 impl fmt::Display for GroupFailure {
@@ -230,6 +240,10 @@ impl fmt::Display for GroupFailure {
             Self::EmptyFallback => {
                 f.write_str("proxy-group empty fallback is not a known node (or is a group)")
             }
+            Self::UnknownUseProvider => {
+                f.write_str("proxy-group `use` references an unknown provider")
+            }
+            Self::GroupInUse => f.write_str("proxy-group `use` cannot contain a proxy group"),
         }
     }
 }
@@ -620,6 +634,20 @@ pub(crate) fn build_groups(
     // признаются — только канон, `strings.EqualFold` гейт
     // groupbase.go:217).
     let member_types = member_type_index(doc);
+    // Срез 12-46 P13 (`use`-валидация, паритет `getProviders` @
+    // parser.go:235-249): инвентарь провайдеров (сортированные ключи)
+    // + предскан имён proxy-групп (защитный — malformed-записи домен
+    // структурного гейта, прецедент [`all_proxy_names`]).
+    let provider_names = all_provider_names(doc);
+    let group_names: Vec<&str> = groups
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+        })
+        .collect();
     for group in groups {
         let map = group.as_object().ok_or(GroupFailure::Body)?;
         let name = required_field(map, "name", "proxy-groups[].name")?;
@@ -656,35 +684,51 @@ pub(crate) fn build_groups(
                 "include-all-providers",
                 "proxy-groups[].include-all-providers",
             )?;
-        // The `use` count keeps the empty-result check honest (parser.go:
-        // 114/119: `errMissProxy` fires only when BOTH lists are empty).
-        // Provider-backed member expansion itself rides the deferred
-        // vehicle binding (D-45): `include-all-providers` counts the
-        // providers into the effective `use` (parser.go:94-96 sets
-        // `Use = AllProviders`) so a provider-backed group never
-        // receives the fallback member — it stays empty and fails
-        // closed through `GroupSet::compile` (the documented `use`-only
-        // boundary).
-        let use_count = match map.get("use") {
-            None | Some(Value::Null) => 0,
+        // `use` — источник членства (срез 12-46 P13, паритет
+        // parser.go:132-153 + `getProviders`:235-249): имена
+        // разбираются в спецификацию; `include-all-providers` ЗАМЕНЯЕТ
+        // список всем инвентарём (parser.go:92-94 — присваивание, НЕ
+        // добавление); каждое имя валидируется против инвентаря
+        // провайдеров и имён групп (неизвестное имя / группа — отказ
+        // типизированно, значения в диагностику не попадают).
+        // Разворачивание членства — на rebuild
+        // ([`expand_use_members`]; здесь маппингов ещё нет).
+        let mut use_names: Vec<String> = match map.get("use") {
+            None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(items)) => {
-                let mut count = 0;
+                let mut names = Vec::new();
                 for item in items {
                     match item {
-                        Value::String(_) => count += 1,
+                        Value::String(text) => names.push(text.clone()),
                         _ => return Err(GroupFailure::Field("proxy-groups[].use").into()),
                     }
                 }
-                count
+                names
             }
             Some(_) => return Err(GroupFailure::Field("proxy-groups[].use").into()),
         };
-        let effective_use = use_count
-            + if include_all_providers {
-                provider_count(doc)
-            } else {
-                0
-            };
+        if include_all_providers {
+            use_names = all_provider_names(doc);
+        }
+        for name in &use_names {
+            // Паритет `getProviders` (parser.go:235-249): поиск — в
+            // ОБЪЕДИНЁННОМ инвентаре (эталонный `providersMap`
+            // содержит И провайдеров, И группы-Compatible @
+            // parser.go:184): найдено + группа → «can't contains in
+            // `use`»; не найдено → «not found».
+            let is_provider = provider_names.iter().any(|provider| provider == name);
+            let is_group = group_names.iter().any(|group| *group == name);
+            if !is_provider && !is_group {
+                return Err(GroupFailure::UnknownUseProvider.into());
+            }
+            if is_group {
+                return Err(GroupFailure::GroupInUse.into());
+            }
+        }
+        // The `use` count keeps the empty-result check honest (parser.go:
+        // 112/117-119: `errMissProxy` fires only when BOTH lists are
+        // empty).
+        let effective_use = use_names.len();
         // `empty-fallback` (parser.go:76-85): validated for EVERY group
         // — a builtin target or an explicit proxy; a group name (or any
         // unknown name) fails.
@@ -782,6 +826,31 @@ pub(crate) fn build_groups(
             Some(Value::String(text)) => text.clone(),
             Some(_) => return Err(GroupFailure::Field("proxy-groups[].url").into()),
         };
+        // URL-фолбэк (срез 12-46 P13 — паритет parser.go:138-148): пустой
+        // URL группы + непустой `use` → первый непустой health-check URL
+        // провайдеров (порядок `use`; `enable` НЕ значим — provider.go:
+        // 95-97 `HealthCheckURL` возвращает настроенный URL); ни одного →
+        // остаётся пусто (дефолт эталона резолвит [`GroupSet::compile`]).
+        if let Some(providers) = doc.proxy_providers()
+            && spec.url.is_empty()
+            && !use_names.is_empty()
+        {
+            for name in &use_names {
+                if let Some(url) = providers
+                    .get(name)
+                    .and_then(|entry| entry.get("health-check"))
+                    .and_then(|health| health.get("url"))
+                    .and_then(Value::as_str)
+                    .filter(|url| !url.is_empty())
+                {
+                    spec.url = url.to_owned();
+                    break;
+                }
+            }
+        }
+        // Срез 12-46 P13: источник `use` едет в спецификации (развёртывание
+        // на rebuild — [`expand_use_members`]).
+        spec.use_providers = use_names;
         spec.timeout_ms = optional_uint(map, "timeout", "proxy-groups[].timeout")?.unwrap_or(0);
         spec.interval_secs =
             optional_uint(map, "interval", "proxy-groups[].interval")?.unwrap_or(0);
@@ -890,6 +959,205 @@ pub(crate) fn build_groups(
 }
 
 // ---------------------------------------------------------------------------
+// `use` expansion (срез 12-46 P13)
+// ---------------------------------------------------------------------------
+
+/// Payload → члены (имя + канонический тип). Записи без имени
+/// пропускаются защитно (прецедент [`all_proxy_names`]: структурный
+/// гейт — их домен).
+fn payload_members(payload: Option<&Vec<Value>>) -> Vec<(String, Option<&'static str>)> {
+    payload
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())?;
+            let canonical = entry
+                .get("type")
+                .and_then(Value::as_str)
+                .and_then(canonical_adapter_type);
+            Some((name.to_owned(), canonical))
+        })
+        .collect()
+}
+
+/// Разворачивает членство `use_providers` по загруженным маппингам
+/// провайдеров (срез 12-46 P13; паритет `GroupBase.GetProxies` @
+/// groupbase.go:122-235 — эталон ходит ДИНАМИЧЕСКИ: версии провайдеров
+/// перестраивают список членов; членство Aeris статично на снимок,
+/// поэтому обход происходит на rebuild по загруженным маппингам —
+/// `provider_runtime::rebuild`).
+///
+/// Структура обхода (паритет эталона):
+///
+/// - явные `members` = Compatible-провайдер (parser.go:178-184) —
+///   фильтры членства его минуют (groupbase.go:147-150), действуют
+///   только exclude-filter/exclude-type;
+/// - каждое имя `use_providers` = один не-Compatible провайдер: без
+///   `filter` — все его прокси (groupbase.go:141-144); с `filter` —
+///   обход фильтром на уровне провайдера с дедупликацией на провайдер
+///   (groupbase.go:145-167 — квирк паритета: одно выражение добавляет
+///   имя один раз на провайдер);
+/// - квирк переупорядочивания MULTI-фильтра (groupbase.go:169-194):
+///   когда провайдеров > 1 И выражений фильтра > 1 — весь список
+///   переупорядочен (совпавшие первыми в порядке выражений,
+///   не совпавшие в конце, дедупликация по имени);
+/// - exclude-filter/exclude-type — весь список (groupbase.go:196-224);
+///   явные члены отфильтрованы на ассембли — retain идемпотентен,
+///   применяется ко всему списку (структурная точность);
+/// - пустой результат → член empty-fallback (groupbase.go:226-228 —
+///   эталон ВСЕГДА возвращает фолбэк; ассембли пушит его лишь при
+///   пустом `use`, поэтому разворачивание пушит его, когда развёрнутый
+///   список пуст).
+///
+/// Типы членов для exclude-type: токен `type` payload → канон
+/// ([`canonical_adapter_type`]); неизвестный токен → член
+/// RETAIN (консервативное направление — паритет статического пути).
+/// Фильтры/фолбэк переводятся из документа заново (детерминированно —
+/// тот же парсинг, что в `build_groups`; частота rebuild делает
+/// перепарсинг незначимым; ошибка парсинга невозможна — build_groups
+/// уже отказал бы fail-closed на том же поле).
+pub(crate) fn expand_use_members(
+    specs: &mut [GroupSpec],
+    doc: &ConfigDocument,
+    mappings: &BTreeMap<String, Vec<Value>>,
+) {
+    let member_types = member_type_index(doc);
+    for spec in specs.iter_mut() {
+        if spec.use_providers.is_empty() {
+            continue;
+        }
+        // Поля группы переводятся из документа (защитно: спецификация
+        // построена из этого документа — группа всегда находится).
+        let Some(map) = doc.proxy_groups().into_iter().flatten().find_map(|entry| {
+            let map = entry.as_object()?;
+            (map.get("name").and_then(Value::as_str) == Some(spec.name.as_str())).then_some(map)
+        }) else {
+            continue;
+        };
+        let filter = group_filter::parse(
+            optional_str(map, "filter", "proxy-groups[].filter")
+                .ok()
+                .flatten()
+                .unwrap_or(""),
+            "proxy-groups[].filter",
+        )
+        .ok()
+        .flatten();
+        let exclude_filter = group_filter::parse(
+            optional_str(map, "exclude-filter", "proxy-groups[].exclude-filter")
+                .ok()
+                .flatten()
+                .unwrap_or(""),
+            "proxy-groups[].exclude-filter",
+        )
+        .ok()
+        .flatten();
+        let exclude_types: Vec<String> =
+            optional_str(map, "exclude-type", "proxy-groups[].exclude-type")
+                .ok()
+                .flatten()
+                .filter(|text| !text.is_empty())
+                .map(|text| {
+                    text.split('|')
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+        let fallback = optional_str(map, "empty-fallback", "proxy-groups[].empty-fallback")
+            .ok()
+            .flatten()
+            .filter(|text| !text.is_empty())
+            .unwrap_or(DEFAULT_EMPTY_FALLBACK)
+            .to_owned();
+        // Комбинированный список: (имя, канонический тип). Явные члены =
+        // Compatible-провайдер — ПЕРВЫЕ (эталонный порядок:
+        // `providers = append([]P.ProxyProvider{pd}, providers...)` @
+        // parser.go:183).
+        let mut full: Vec<(String, Option<&'static str>)> =
+            Vec::with_capacity(spec.members.len() + spec.use_providers.len());
+        for member in &spec.members {
+            let canonical = member_types.get(member.as_str()).copied();
+            full.push((member.clone(), canonical));
+        }
+        // Члены провайдеров в порядке `use` (эталон: append в
+        // groupbase.go:141-167).
+        let mut expanded: Vec<(String, Option<&'static str>)> = Vec::new();
+        match &filter {
+            None => {
+                for name in &spec.use_providers {
+                    expanded.extend(payload_members(mappings.get(name)));
+                }
+            }
+            Some(filter) => {
+                for name in &spec.use_providers {
+                    let payload = payload_members(mappings.get(name));
+                    // Дедупликация на уровне провайдера (паритет proxiesSet
+                    // @ groupbase.go:153-163).
+                    let mut seen: BTreeSet<&str> = BTreeSet::new();
+                    for regex in filter.regexes() {
+                        for (member_name, canonical) in &payload {
+                            if regex.is_match(member_name) && seen.insert(member_name.as_str()) {
+                                expanded.push((member_name.clone(), *canonical));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        full.extend(expanded);
+        // Квирк переупорядочивания (groupbase.go:169-194): провайдеров > 1
+        // (явный Compatible + `use`) И выражений фильтра > 1.
+        let provider_total = usize::from(!spec.members.is_empty()) + spec.use_providers.len();
+        if provider_total > 1
+            && filter
+                .as_ref()
+                .is_some_and(|filter| filter.regexes().len() > 1)
+        {
+            let filter = filter.as_ref().expect("проверено выше");
+            let mut ordered: Vec<(String, Option<&'static str>)> = Vec::with_capacity(full.len());
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
+            for regex in filter.regexes() {
+                for item in &full {
+                    if regex.is_match(&item.0) && seen.insert(item.0.as_str()) {
+                        ordered.push(item.clone());
+                    }
+                }
+            }
+            for item in &full {
+                if seen.insert(item.0.as_str()) {
+                    ordered.push(item.clone());
+                }
+            }
+            full = ordered;
+        }
+        // exclude-filter/exclude-type — весь список (идемпотентно для
+        // явных членов: ассембли уже отфильтровал).
+        if let Some(exclude) = &exclude_filter {
+            full.retain(|(name, _)| !exclude.matches(name));
+        }
+        if !exclude_types.is_empty() {
+            full.retain(|(_, canonical)| match canonical {
+                None => true,
+                Some(canonical) => !exclude_types
+                    .iter()
+                    .any(|excluded| excluded.eq_ignore_ascii_case(canonical)),
+            });
+        }
+        // Пустой результат → член empty-fallback (паритет
+        // groupbase.go:226-228).
+        if full.is_empty() {
+            spec.members = vec![fallback];
+        } else {
+            spec.members = full.into_iter().map(|(name, _)| name).collect();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // field mapping helpers (fail-closed on their own — the tun_command
 // precedent; the values never ride the errors)
 // ---------------------------------------------------------------------------
@@ -974,10 +1242,14 @@ fn all_proxy_names(doc: &ConfigDocument) -> Vec<String> {
     names
 }
 
-/// The `proxy-providers` count (срез 12-20; the effective-`use` parity
-/// of `include-all-providers` — parser.go:94-96).
-fn provider_count(doc: &ConfigDocument) -> usize {
-    doc.proxy_providers().map_or(0, Map::len)
+/// Все имена `proxy-providers` (срез 12-46 P13 — эталонный `AllProviders`:
+/// config.go собирает в порядке документа + `slices.Sort`;
+/// serde_json::Map БЕЗ `preserve_order` = BTreeMap — ключи уже
+/// отсортированы, UTF-8 байтовый порядок).
+fn all_provider_names(doc: &ConfigDocument) -> Vec<String> {
+    doc.proxy_providers()
+        .map(|providers| providers.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// YAML-токен типа носителя/группы → КАНОНИЧЕСкое имя адаптера
@@ -1485,9 +1757,11 @@ mod tests {
 
     #[test]
     fn empty_member_group_fails_through_the_group_set() {
-        // `use`-only members cannot be resolved at compile time (the
-        // expansion is the runtime slice, D-45) — fail closed.
-        let doc = document("proxy-groups:\n  - {name: A, type: select, use: [pv]}\n");
+        // Срез 12-46 P13: `use`-разворачивание — на rebuild (окно
+        // старта компилируется пустым); отказ `EmptyMembers` — когда
+        // ОБА источника членства пусты (паритет parser.go:117-119
+        // `errMissProxy`).
+        let doc = document("proxy-groups:\n  - {name: A, type: select, proxies: []}\n");
         let err = assemble(&doc, None).expect_err("empty members fail");
         assert!(matches!(
             err,
@@ -1771,20 +2045,263 @@ mod tests {
     }
 
     #[test]
-    fn include_all_providers_stays_behind_the_vehicle_deferral() {
-        // parser.go:94-96 sets `Use = AllProviders`; the member
-        // expansion rides the deferred provider vehicle binding
-        // (D-45) — the group stays empty and fails closed (the
-        // documented `use`-only boundary), NOT the COMPATIBLE fallback.
+    fn include_all_providers_compiles_the_startup_window_empty() {
+        // Срез 12-46 P13 (паритет parser.go:92-96 `Use = AllProviders`):
+        // разворачивание членства — на rebuild (`expand_use_members`);
+        // ПЕРВИЧНЫЙ ассембли `use`-only группа компилируется ПУСТОЙ —
+        // задокументированное окно старта (журнал 12-46), НЕ отказ и
+        // НЕ COMPATIBLE-фолбэк (граница 12-20 «fails closed through
+        // GroupSet::compile» СНЯТА толерантностью compile).
         let doc = document(
             "proxy-providers:\n  pv:\n    type: http\n    url: https://example.com/p.yaml\n\
              proxy-groups:\n  - {name: A, type: select, proxies: [], include-all: true, include-all-providers: true}\n",
         );
-        let err = assemble(&doc, None).expect_err("provider-backed membership fails closed");
-        assert!(matches!(
-            err,
-            AssemblyError::GroupCompile(GroupCompileError::EmptyMembers(_))
+        let routing = assemble(&doc, None).expect("startup window compiles");
+        assert_eq!(member_names(&routing, "A"), Vec::<String>::new());
+        // Инвентарь `use` — весь (сортированный) список провайдеров.
+        assert_eq!(routing.group_specs()[0].use_providers, ["pv".to_owned()]);
+    }
+
+    // -- срез 12-46 P13: `use`-членство ---------------------------------------
+
+    /// Фикстура провайдеров: `alpha` с health-check URL, `beta` без —
+    /// порядок имён сортированный (BTreeMap-ключи).
+    const USE_PROVIDERS: &str = "proxy-providers:\n    alpha:\n        type: http\n        url: https://example.com/a.yaml\n        health-check:\n            url: https://alpha.example/hc\n    beta:\n        type: file\n        path: fixture-b.yaml\n";
+
+    #[test]
+    fn use_lists_ride_the_spec() {
+        // Имена `use` едут в спецификацию (разворачивание — на rebuild);
+        // первичный ассембли — окно старта (члены пусты).
+        let doc = document(&format!(
+            "{USE_PROVIDERS}proxy-groups:\n  - {{name: A, type: select, proxies: [], use: [alpha]}}\n"
         ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(member_names(&routing, "A"), Vec::<String>::new());
+        assert_eq!(routing.group_specs()[0].use_providers, ["alpha".to_owned()]);
+    }
+
+    #[test]
+    fn unknown_use_provider_fails_closed() {
+        // Паритет `getProviders` (parser.go:235-241: `'%s' not found`):
+        // имя вне инвентаря — типизированный отказ (значения не едут).
+        assert_eq!(
+            assembly_error(&format!(
+                "{USE_PROVIDERS}proxy-groups:\n  - {{name: A, type: select, proxies: [], use: [gamma]}}\n"
+            )),
+            AssemblyError::Group(GroupFailure::UnknownUseProvider)
+        );
+    }
+
+    #[test]
+    fn group_in_use_fails_closed() {
+        // Паритет `getProviders` (parser.go:243-245: «proxy group %s
+        // can't contains in `use`»): ссылка на proxy-группу — отказ
+        // (Compatible-носитель запрещён).
+        assert_eq!(
+            assembly_error(&format!(
+                "{USE_PROVIDERS}proxy-groups:\n\
+                   - {{name: B, type: select, proxies: [DIRECT]}}\n\
+                   - {{name: A, type: select, proxies: [], use: [B]}}\n"
+            )),
+            AssemblyError::Group(GroupFailure::GroupInUse)
+        );
+    }
+
+    #[test]
+    fn include_all_providers_replaces_the_use_list() {
+        // parser.go:92-94: `Use = AllProviders` — ПРИСВАИВАНИЕ (не
+        // добавление): явный `use` заменяется полным инвентарём
+        // (сортированным — AllProxies-дисциплина slices.Sort).
+        let doc = document(&format!(
+            "{USE_PROVIDERS}proxy-groups:\n  - {{name: A, type: select, proxies: [], use: [beta], include-all-providers: true}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(
+            routing.group_specs()[0].use_providers,
+            ["alpha".to_owned(), "beta".to_owned()]
+        );
+    }
+
+    #[test]
+    fn use_url_fallback_takes_the_first_provider_health_check() {
+        // parser.go:138-148: пустой URL группы + `use` → первый
+        // непустой health-check URL провайдеров (порядок `use`;
+        // `enable` не значим — provider.go:95-97).
+        let doc = document(&format!(
+            "{USE_PROVIDERS}proxy-groups:\n  - {{name: A, type: select, proxies: [], use: [alpha]}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(routing.group_specs()[0].url, "https://alpha.example/hc");
+        // Первый в порядке `use` — beta (без health-check) → URL
+        // остаётся пустым (дефолт резолвит compile).
+        let doc = document(&format!(
+            "{USE_PROVIDERS}proxy-groups:\n  - {{name: A, type: select, proxies: [], use: [beta, alpha]}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        // Обход ВСЕГО списка `use` (порядок): beta пуст → alpha
+        // берётся (эталон: `break` на первом непустом).
+        assert_eq!(routing.group_specs()[0].url, "https://alpha.example/hc");
+    }
+
+    #[test]
+    fn use_url_fallback_stays_empty_without_provider_urls() {
+        // Ни одного непустого health-check URL → спецификация остаётся
+        // пустой (compile резолвит DEFAULT_TEST_URL — паритет
+        // parser.go:146-148 `C.DefaultTestURL`).
+        let doc = document(&format!(
+            "{USE_PROVIDERS}proxy-groups:\n  - {{name: A, type: select, proxies: [], use: [beta]}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert!(routing.group_specs()[0].url.is_empty());
+        // Явный URL группы НЕ перетирается фолбэком.
+        let doc = document(&format!(
+            "{USE_PROVIDERS}proxy-groups:\n  - {{name: A, type: select, proxies: [], use: [beta], url: https://group.example/hc}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(routing.group_specs()[0].url, "https://group.example/hc");
+    }
+
+    // -- срез 12-46 P13: разворачивание на rebuild -----------------------------
+
+    /// Простые маппинги-фикстуры (нода-форма payload).
+    fn node_payload(name: &str, kind: &str) -> Value {
+        serde_json::json!({ "name": name, "type": kind })
+    }
+
+    fn expand_fixture(group_yaml: &str) -> ConfigDocument {
+        document(&format!(
+            "mode: rule\n{USE_PROVIDERS}proxy-groups:\n{group_yaml}"
+        ))
+    }
+
+    #[test]
+    fn expansion_appends_provider_members_in_use_order() {
+        // Паритет обхода (groupbase.go:141-144): члены провайдеров —
+        // в порядке `use`, явные члены ПЕРВЫЕ (parser.go:183).
+        let doc = expand_fixture(
+            "  - {name: A, type: select, proxies: [explicit], use: [alpha, beta]}\n",
+        );
+        let mut specs = vec![GroupSpec::new(
+            "A",
+            GroupKind::Select,
+            vec!["explicit".to_owned()],
+        )];
+        specs[0].use_providers = ["alpha".to_owned(), "beta".to_owned()].to_vec();
+        let mut mappings = BTreeMap::new();
+        mappings.insert(
+            "alpha".to_owned(),
+            vec![node_payload("a1", "vless"), node_payload("a2", "ss")],
+        );
+        mappings.insert("beta".to_owned(), vec![node_payload("b1", "trojan")]);
+        expand_use_members(&mut specs, &doc, &mappings);
+        assert_eq!(
+            specs[0].members,
+            ["explicit", "a1", "a2", "b1"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<String>>()
+        );
+    }
+
+    #[test]
+    fn expansion_filter_walks_per_provider_with_dedup() {
+        // Паритет квирка (groupbase.go:145-167): фильтр обходится
+        // PER-провайдер; одно имя добавляется один раз на провайдера
+        // (дедупликация proxiesSet) — даже при двух совпавших
+        // выражениях. Квирк переупорядочивания НЕ активен (провайдер
+        // один) — итог чистый.
+        let doc = expand_fixture(
+            "  - {name: A, type: select, proxies: [], use: [alpha], filter: '(?i)(a)`(?i)(a)'}\n",
+        );
+        let mut specs = vec![GroupSpec::new("A", GroupKind::Select, vec![])];
+        specs[0].use_providers = ["alpha".to_owned()].to_vec();
+        let mut mappings = BTreeMap::new();
+        mappings.insert(
+            "alpha".to_owned(),
+            vec![node_payload("a1", "vless"), node_payload("z9", "ss")],
+        );
+        expand_use_members(&mut specs, &doc, &mappings);
+        // a1 совпадает с ДВУМЯ выражениями — добавлен ОДИН раз;
+        // z9 не совпал — исключён (обход фильтром на провайдера).
+        assert_eq!(specs[0].members, ["a1".to_owned()]);
+    }
+
+    #[test]
+    fn expansion_reorders_when_multi_provider_multi_filter() {
+        // Квирк переупорядочивания (groupbase.go:169-194): провайдеров
+        // > 1 И выражений > 1 — весь список переупорядочен: совпавшие
+        // первыми в порядке выражений (дедуп), не совпавшие в конце
+        // (дедуп).
+        let doc = expand_fixture(
+            "  - {name: A, type: select, proxies: [], use: [alpha, beta], filter: '(?i)(y)`(?i)(x)'}\n",
+        );
+        let mut specs = vec![GroupSpec::new("A", GroupKind::Select, vec![])];
+        specs[0].use_providers = ["alpha".to_owned(), "beta".to_owned()].to_vec();
+        let mut mappings = BTreeMap::new();
+        // Обход PER-провайдер: alpha → [x-node] (выражение 2),
+        // beta → [y-node] (выражение 1) → combined [x-node, y-node].
+        mappings.insert("alpha".to_owned(), vec![node_payload("x-node", "vless")]);
+        mappings.insert("beta".to_owned(), vec![node_payload("y-node", "ss")]);
+        expand_use_members(&mut specs, &doc, &mappings);
+        // Переупорядочивание: выражение 1 ((y)) → y-node ПЕРВЫМ.
+        assert_eq!(specs[0].members, ["y-node".to_owned(), "x-node".to_owned()]);
+    }
+
+    #[test]
+    fn expansion_excludes_by_filter_and_type() {
+        // Паритет (groupbase.go:196-224): exclude-filter/exclude-type
+        // действуют на весь список; тип payload канонизуется
+        // (неизвестный токен → RETAIN).
+        let doc = expand_fixture(
+            "  - {name: A, type: select, proxies: [], use: [alpha], exclude-filter: '(?i)(secret)', exclude-type: 'vless|ss'}\n",
+        );
+        let mut specs = vec![GroupSpec::new("A", GroupKind::Select, vec![])];
+        specs[0].use_providers = ["alpha".to_owned()].to_vec();
+        let mut mappings = BTreeMap::new();
+        mappings.insert(
+            "alpha".to_owned(),
+            vec![
+                node_payload("keep-me", "trojan"),
+                node_payload("secret-node", "vless"),
+                node_payload("vless-type", "vless"),
+                node_payload("unknown-type", "mystery"),
+            ],
+        );
+        expand_use_members(&mut specs, &doc, &mappings);
+        // secret-node — exclude-filter; vless-type — exclude-type
+        // (канон Vless); unknown-type — RETAIN (токен вне реестра).
+        assert_eq!(
+            specs[0].members,
+            ["keep-me", "unknown-type"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<String>>()
+        );
+    }
+
+    #[test]
+    fn expansion_empty_result_takes_the_fallback_member() {
+        // Паритет (groupbase.go:226-228): пустой результат →
+        // empty-fallback (дефолт COMPATIBLE; явный fallback — узел).
+        let doc = expand_fixture(
+            "  - {name: A, type: select, proxies: [], use: [alpha], empty-fallback: DIRECT}\n",
+        );
+        let mut specs = vec![GroupSpec::new("A", GroupKind::Select, vec![])];
+        specs[0].use_providers = ["alpha".to_owned()].to_vec();
+        // Пустой маппинг провайдера (загрузка не удалась / payload пуст).
+        let mappings = BTreeMap::new();
+        expand_use_members(&mut specs, &doc, &mappings);
+        assert_eq!(specs[0].members, ["DIRECT".to_owned()]);
+    }
+
+    #[test]
+    fn expansion_skips_groups_without_use() {
+        // Статические группы не трогаются (членство уже финально).
+        let doc = expand_fixture("  - {name: A, type: select, proxies: [x]}\n");
+        let mut specs = vec![GroupSpec::new("A", GroupKind::Select, vec!["x".to_owned()])];
+        let mappings = BTreeMap::new();
+        expand_use_members(&mut specs, &doc, &mappings);
+        assert_eq!(specs[0].members, ["x".to_owned()]);
     }
 
     // -- deferred fields -------------------------------------------------------

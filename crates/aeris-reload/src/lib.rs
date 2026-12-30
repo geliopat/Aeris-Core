@@ -42,6 +42,7 @@
 
 pub mod backoff;
 pub mod cache;
+pub mod fetch_dial;
 pub mod fetcher;
 pub mod geo;
 pub mod hash;
@@ -56,6 +57,7 @@ pub mod watch;
 
 pub use backoff::Backoff;
 pub use cache::{CacheError, EtagCache, EtagWithHash};
+pub use fetch_dial::{FetchDialer, FetchStream};
 pub use fetcher::{BoxError, BundleBuf, BundleReader, Fetcher, ParserFn, UpdateFn};
 pub use geo::{
     DEFAULT_GEO_UPDATE_INTERVAL_HOURS, GeoError, GeoSettings, GeoUpdater, download_to_path,

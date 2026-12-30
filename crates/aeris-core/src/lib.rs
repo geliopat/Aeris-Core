@@ -148,6 +148,13 @@ pub mod provider_cycle;
 // precedent — the `status.get` wire shape never changes); `user_rules`
 // stays `None` (явный остаток — IPC-форма).
 pub mod provider_wiring;
+// 12-46 P12 (стадия 12): the named-proxy fetch dial over the node
+// composition — D-54 production implementation of the
+// aeris-reload `FetchDialer` seam (имя → vless-нода композиции;
+// таргет-оверрайд URL-координатами; пер-нода TLS; C.7d4b памп-мост
+// на duplex). Границы: WG-ноги/отложенные протоколы — «неизвестное
+// имя»; активный smux — честный отказ; TLS-перестройка на диале.
+pub mod fetch_dialer;
 // 12-10-i (стадия 3): the DPI owner machine — ZAPRET ReCreate
 // lifecycle over the DpiModule seam (решение оркестратора 12-10
 // PROJECT: рестарт движка на смену поколения — D-g25; пер-роутинг

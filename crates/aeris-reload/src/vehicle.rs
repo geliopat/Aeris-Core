@@ -99,6 +99,13 @@ pub enum VehicleError {
     /// an error).
     #[error("too many redirects")]
     TooManyRedirects,
+    /// The vehicle config names a proxy but no fetch dial seam is wired
+    /// (срез 12-46 P12): the reference resolves the name through the inner
+    /// tunnel and fails the read when unknown (tunnel.go:324-331); Aeris
+    /// fails closed with a typed error instead of silently dialing direct
+    /// (AGENTS §2: no hidden fallbacks).
+    #[error("fetch dial seam unavailable (proxy '{proxy}' not routable)")]
+    FetchDialUnavailable { proxy: String },
 }
 
 /// Result of a vehicle read; parity `Read(ctx, oldHash)` named returns.

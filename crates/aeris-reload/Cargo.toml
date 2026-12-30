@@ -32,6 +32,12 @@ aeris-tls = { path = "../aeris-tls", version = "=0.1.0" }
 hyper = { version = "=1.13.1", features = ["http1", "http2", "client"] }
 hyper-util = { version = "=0.1.22", features = ["http1", "http2", "client-legacy", "tokio"] }
 hyper-rustls = { version = "=0.27.11", features = ["http1", "http2"] }
+# Named-proxy fetch dial seam (срез 12-46 P12): the custom connector
+# implements `tower_service::Service<Uri>` — the trait hyper-util's
+# `Connect` blanket impl requires. The pin is already locked via
+# hyper-util (0.3.3) — trait-only crate, zero transitive deps, no new
+# upstream (docs/DEPENDENCY-POLICY.md).
+tower-service = "=0.3.3"
 http = "=1.6.0"
 http-body-util = "=0.1.3"
 bytes = "=1.12.2"

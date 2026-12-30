@@ -211,10 +211,23 @@ pub struct GroupSpec {
     pub name: String,
     /// Group type.
     pub kind: GroupKind,
-    /// Ordered member names. Must be non-empty (reference: `use` or
-    /// `proxies` missing is an error). Duplicates are tolerated exactly as
+    /// Ordered member names. Must be non-empty UNLESS [`Self::use_providers`]
+    /// carries the membership source (reference: `use` or `proxies`
+    /// missing is an error — [`GroupSet::compile`] accepts the spec when
+    /// EITHER list is filled). Duplicates are tolerated exactly as
     /// the reference keeps them (name lookups resolve to the first match).
     pub members: Vec<String>,
+    /// Provider names the group draws membership from (срез 12-46 P13 —
+    /// паритет `use` @ outboundgroup/parser.go:132-153): the reference
+    /// resolves them DYNAMICALLY (`GroupBase.providers` → `GetProxies`
+    /// @ groupbase.go:122-235 — provider versions re-walk the member
+    /// list). Aeris membership is static per compiled snapshot — the
+    /// expansion rides the runtime rebuild over the loaded provider
+    /// mappings (aeris-core `assembly::expand_use_members`); the field
+    /// keeps the declarative source on the spec (validation + the
+    /// documented startup window: a `use`-only group compiles EMPTY
+    /// until the first rebuild fills `members`).
+    pub use_providers: Vec<String>,
     /// Health-check URL; empty resolves to [`DEFAULT_TEST_URL`].
     pub url: String,
     /// Health-check timeout in milliseconds; 0 resolves to
@@ -260,6 +273,7 @@ impl GroupSpec {
             name: name.into(),
             kind,
             members,
+            use_providers: Vec::new(),
             url: String::new(),
             timeout_ms: 0,
             interval_secs: 0,
@@ -272,6 +286,12 @@ impl GroupSpec {
             fixed: None,
             disable_udp: false,
         }
+    }
+
+    /// Builder-style setter (срез 12-46 P13 — `use` membership source).
+    pub fn with_use_providers(mut self, use_providers: Vec<String>) -> Self {
+        self.use_providers = use_providers;
+        self
     }
 
     /// Builder-style setter.
@@ -348,7 +368,9 @@ pub enum GroupCompileError {
     EmptyName,
     /// Two groups share a name.
     DuplicateName(String),
-    /// A group has no members (reference: `use` or `proxies` missing).
+    /// A group has no membership source (reference: `use` or `proxies`
+    /// missing — parser.go:117-119 `errMissProxy`; срез 12-46 P13: both
+    /// `members` and `use_providers` empty).
     EmptyMembers(String),
     /// The group's `expected-status` spec is invalid.
     BadExpectedStatus {
@@ -1075,7 +1097,13 @@ impl GroupSet {
             if groups.contains_key(&spec.name) {
                 return Err(GroupCompileError::DuplicateName(spec.name.clone()));
             }
-            if spec.members.is_empty() {
+            // Срез 12-46 P13 (`use`-паритет): спецификация легка, когда
+            // членство заполнено ЛЮБЫМ из двух источников — `members`
+            // (статика) или `use_providers` (динамический источник;
+            // разворачивание — на rebuild вызывающей стороны).
+            // `use`-only группа компилируется ПУСТОЙ — задокументированное
+            // окно старта (журнал 12-46).
+            if spec.members.is_empty() && spec.use_providers.is_empty() {
                 return Err(GroupCompileError::EmptyMembers(spec.name.clone()));
             }
             if spec.strategy == LoadBalanceStrategy::RoundRobin
@@ -1315,6 +1343,24 @@ mod tests {
         assert_eq!(
             GroupSet::compile(&[rr_hash]).unwrap_err(),
             GroupCompileError::HashKeyWithRoundRobin("g".into())
+        );
+    }
+
+    #[test]
+    fn compile_tolerates_use_only_membership() {
+        // Срез 12-46 P13 (`use`-паритет): спецификация легка, когда
+        // членство заполнено ЛЮБЫМ из двух источников; `use`-only
+        // группа компилируется ПУСТОЙ (задокументированное окно
+        // старта — разворачивание на rebuild вызывающей стороны).
+        let spec = GroupSpec::new("g", GroupKind::Select, vec![])
+            .with_use_providers(vec!["pv".to_owned()]);
+        let set = GroupSet::compile(&[spec]).expect("use-only компилируется");
+        let group = set.get("g").expect("группа жива");
+        assert!(group.members().is_empty(), "окно старта — члены пусты");
+        // Оба источника пусты — отказ (паритет parser.go:117-119).
+        assert_eq!(
+            GroupSet::compile(&[GroupSpec::new("g", GroupKind::Select, vec![])]).unwrap_err(),
+            GroupCompileError::EmptyMembers("g".into())
         );
     }
 

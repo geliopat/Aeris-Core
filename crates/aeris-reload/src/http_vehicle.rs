@@ -49,9 +49,18 @@
 //!   request; loading the system trust store per read would be wasteful
 //!   and the failure timing is equivalent — both surface at provider
 //!   initialization).
-//! - **Proxy is parsed but not applied** (D-45 scope): the reference routes
-//!   through `WithSpecialProxy` (inner tunnel); Aeris dials direct until
-//!   stage 11 (the proxy field is carried for parity and future wiring).
+//! - **Proxy path** (срез 12-46 P12): a named `proxy` routes the fetch
+//!   dial through the [`FetchDialer`](crate::fetch_dial::FetchDialer) seam
+//!   (parity: `WithSpecialProxy` → `inner.HandleTcp` → tunnel name
+//!   resolution; TLS above the seam dial for https targets, bare for http
+//!   — the reference transport's scheme gate). The seam is injected by the
+//!   composing layer ([`HttpVehicle::with_fetch_dialer`]); without a wired
+//!   seam a named-proxy read fails typed
+//!   ([`VehicleError::FetchDialUnavailable`]) instead of silently dialing
+//!   direct (AGENTS §2). An unnamed `proxy` keeps the direct dial; the
+//!   reference instead routes those connections through the inner tunnel's
+//!   rule chain (tunnel.go:333+) — fetch-connection routing is a separate
+//!   track.
 //! - **ETag gate is per-vehicle config** (`etag_support`), not the
 //!   reference package-global `SetETag` (no globals inside the crate);
 //!   integration wires it from `general.etag-support` (default true).
@@ -76,6 +85,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 
 use crate::cache::{EtagCache, EtagWithHash};
+use crate::fetch_dial::{FetchDialer, SeamConnector};
 use crate::hash::ContentHash;
 use crate::vehicle::{ReadFuture, ReadOutcome, Vehicle, VehicleError, VehicleType, safe_write};
 
@@ -90,8 +100,11 @@ pub struct HttpVehicleConfig {
     pub url: String,
     /// Local file the refreshed payload is written to (parity `path`).
     pub path: String,
-    /// Proxy name (parity `proxy`). **Parsed but not applied** — stage 11
-    /// wiring (D-45); direct dial until then.
+    /// Proxy name (parity `proxy`). Срез 12-46 P12: applied through the
+    /// [`FetchDialer`](crate::fetch_dial::FetchDialer) seam when wired
+    /// ([`HttpVehicle::with_fetch_dialer`]); a named proxy without a wired
+    /// seam fails reads typed ([`VehicleError::FetchDialUnavailable`]) — no
+    /// hidden direct fallback (AGENTS §2).
     pub proxy: String,
     /// Extra request headers (parity `header http.Header`; multi-value
     /// entries are appended in order).
@@ -156,6 +169,13 @@ type VehicleClient = Client<
     Full<Bytes>,
 >;
 
+/// Proxy-path client (срез 12-46 P12): the seam connector wrapped in the
+/// rustls HTTPS connector — `https://` targets get TLS on top of the seam
+/// dial (parity: the Go transport applies `TLSClientConfig` above
+/// `DialContext`), `http://` targets pass through bare (parity: the
+/// scheme gate of the reference transport).
+type ProxyVehicleClient = Client<hyper_rustls::HttpsConnector<SeamConnector>, Full<Bytes>>;
+
 /// Parity `resource.HTTPVehicle`: URL-backed provider delivery with ETag
 /// conditional requests, size limits, redirects and basic auth.
 pub struct HttpVehicle {
@@ -163,17 +183,40 @@ pub struct HttpVehicle {
     headers: HeaderMap,
     cache: Option<Arc<EtagCache>>,
     client: VehicleClient,
+    /// Proxy-path client (срез 12-46 P12): built only when the config
+    /// names a proxy AND a fetch dial seam is wired. `None` + non-empty
+    /// proxy → reads fail typed ([`VehicleError::FetchDialUnavailable`]) —
+    /// no hidden direct fallback (AGENTS §2).
+    proxy_client: Option<ProxyVehicleClient>,
     in_read: Mutex<Option<InReadCallback>>,
 }
 
 impl HttpVehicle {
-    /// Build the vehicle. Fails closed on: URL parse/scheme errors, header
-    /// syntax errors, and an unusable system trust store (parity: the
-    /// reference fails per request inside `HttpRequest`; Aeris fails at
-    /// construction — equivalent provider-initialization timing).
+    /// Build the vehicle WITHOUT a fetch dial seam: an unnamed proxy
+    /// keeps the direct dial; a named proxy fails reads typed
+    /// ([`VehicleError::FetchDialUnavailable`]) — no hidden fallback
+    /// (AGENTS §2). Production compositions wire the seam through
+    /// [`HttpVehicle::with_fetch_dialer`].
     pub fn new(
         config: HttpVehicleConfig,
         cache: Option<Arc<EtagCache>>,
+    ) -> Result<Self, VehicleError> {
+        Self::with_fetch_dialer(config, cache, None)
+    }
+
+    /// Build the vehicle with the optional named-proxy fetch dial seam
+    /// (срез 12-46 P12, D-54): when the config names a proxy AND the seam
+    /// is `Some`, reads dispatch through the seam-backed proxy client
+    /// (TLS above the seam dial for https, bare for http — parity the
+    /// reference transport's scheme gate). Fails closed on: URL parse/
+    /// scheme errors, header syntax errors, and an unusable system trust
+    /// store (parity: the reference fails per request inside `HttpRequest`;
+    /// Aeris fails at construction — equivalent provider-initialization
+    /// timing).
+    pub fn with_fetch_dialer(
+        config: HttpVehicleConfig,
+        cache: Option<Arc<EtagCache>>,
+        dialer: Option<Arc<dyn FetchDialer>>,
     ) -> Result<Self, VehicleError> {
         // Eager validation (divergence note: strict + eager).
         split_url_for_request(&config.url)?;
@@ -195,11 +238,39 @@ impl HttpVehicle {
             .enable_all_versions()
             .build();
         let client = Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(connector);
+        // Срез 12-46 P12: the proxy path builds only when the config names
+        // a proxy AND the seam is wired. No seam + named proxy → reads fail
+        // typed ([`VehicleError::FetchDialUnavailable`]) — no hidden direct
+        // fallback (AGENTS §2); the reference fails the read inside the
+        // tunnel instead (tunnel.go:324-331) — same honest outcome, typed.
+        let proxy_client = if config.proxy.is_empty() {
+            None
+        } else {
+            match dialer {
+                Some(dialer) => {
+                    // Second trust-store read: the direct client's builder
+                    // consumed the first config by value (divergence note:
+                    // built once per vehicle per path — the reference
+                    // builds its TLS config per request anyway).
+                    let tls = aeris_tls::system_client_config()
+                        .map_err(|e| VehicleError::Tls(e.to_string()))?;
+                    let seam = SeamConnector::new(dialer, config.proxy.clone());
+                    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                        .with_tls_config(tls)
+                        .https_or_http()
+                        .enable_all_versions()
+                        .wrap_connector(seam);
+                    Some(Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(connector))
+                }
+                None => None,
+            }
+        };
         Ok(Self {
             config,
             headers,
             cache,
             client,
+            proxy_client,
             in_read: Mutex::new(None),
         })
     }
@@ -255,7 +326,22 @@ impl HttpVehicle {
                 None
             };
             let req = self.build_request(&current_url, &headers, req_auth)?;
-            let resp = match self.client.request(req).await {
+            // Срез 12-46 P12 dispatch: named proxy → seam-backed client;
+            // unnamed → direct. A named proxy without a wired seam fails
+            // typed (no hidden direct fallback — AGENTS §2).
+            let request_result = if self.config.proxy.is_empty() {
+                self.client.request(req).await
+            } else {
+                match self.proxy_client.as_ref() {
+                    Some(proxy_client) => proxy_client.request(req).await,
+                    None => {
+                        return Err(VehicleError::FetchDialUnavailable {
+                            proxy: self.config.proxy.clone(),
+                        });
+                    }
+                }
+            };
+            let resp = match request_result {
                 Ok(resp) => resp,
                 Err(e) => return Err(std::io::Error::other(e).into()),
             };
@@ -1156,8 +1242,138 @@ mod tests {
         assert_eq!(vehicle.url(), url);
         assert_eq!(vehicle.path(), "some/path");
         assert_eq!(vehicle.vehicle_type(), VehicleType::Http);
-        // Parity: the proxy string is carried (application = stage 11).
+        // Parity: the proxy string is carried (application = срез 12-46 P12).
         assert_eq!(vehicle.proxy(), "proxy-name");
+        server.abort();
+    }
+
+    // ---------------------------------------------------------------------
+    // Срез 12-46 P12: proxy-path dispatch over a fake seam dialer.
+    // ---------------------------------------------------------------------
+
+    use crate::fetch_dial::{FetchDialer, FetchStream};
+    use std::future::Future;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+
+    /// Fake seam dialer: records the dial coordinates and lands the fake
+    /// tunnel on a local TCP server — the composition side stands in for
+    /// the node dial (the seam contract: coordinates in, duplex stream
+    /// out; the pumped pipe mirrors the reference `inner.HandleTcp`).
+    struct FakeSeamDialer {
+        calls: Mutex<Vec<(String, String, u16)>>,
+        target: SocketAddr,
+    }
+
+    impl FakeSeamDialer {
+        fn new(target: SocketAddr) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                target,
+            }
+        }
+    }
+
+    impl FetchDialer for FakeSeamDialer {
+        fn dial(
+            &self,
+            proxy: &str,
+            host: &str,
+            port: u16,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<FetchStream>> + Send>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((proxy.to_string(), host.to_string(), port));
+            let target = self.target;
+            Box::pin(async move {
+                let mut tcp = tokio::net::TcpStream::connect(target).await?;
+                let (client_side, mut tunnel_side) = tokio::io::duplex(8 * 1024);
+                // Pump the fake tunnel until either half closes (the
+                // reference pipe semantics: the connection lives until the
+                // vehicle drops it).
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut tunnel_side).await;
+                });
+                Ok(client_side)
+            })
+        }
+    }
+
+    /// The local server address out of the scripted server URL.
+    fn server_addr_of(url: &str) -> SocketAddr {
+        let rest = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"))
+            .expect("scripted server URLs are http(s)");
+        let hostport = rest.split('/').next().expect("authority present");
+        hostport.parse().expect("host:port parses")
+    }
+
+    #[tokio::test]
+    async fn proxy_dial_goes_through_the_seam() {
+        let (url, _recorded, server) = spawn_server(vec![Scripted::ok(b"via-proxy")]).await;
+        let addr = server_addr_of(&url);
+        let fake = Arc::new(FakeSeamDialer::new(addr));
+        let mut config = HttpVehicleConfig::new(url, "x.unused");
+        config.proxy = "test-node".to_string();
+        config.user_agent = "aeris-test/1.0".to_string();
+        let vehicle = HttpVehicle::with_fetch_dialer(
+            config,
+            None,
+            Some(Arc::clone(&fake) as Arc<dyn FetchDialer>),
+        )
+        .unwrap();
+        let outcome = vehicle.read(ContentHash::ZERO).await.unwrap();
+        assert_eq!(outcome.buf.as_deref(), Some(&b"via-proxy"[..]));
+        // The seam saw the URL coordinates + the proxy name (parity: the
+        // tunnel resolves the name and dials the metadata host:port).
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "test-node");
+        assert_eq!(calls[0].1, "127.0.0.1");
+        assert_eq!(calls[0].2, addr.port());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_without_seam_fails_typed() {
+        // AGENTS §2: no hidden direct fallback — a named proxy without a
+        // wired seam fails the read typed (the reference fails inside the
+        // tunnel instead: tunnel.go:324-331 — same honest outcome).
+        let (url, _recorded, server) = spawn_server(vec![Scripted::ok(b"x")]).await;
+        let mut config = HttpVehicleConfig::new(url, "x.unused");
+        config.proxy = "test-node".to_string();
+        config.user_agent = String::new();
+        // `new` delegates with no seam.
+        let vehicle = HttpVehicle::new(config, None).unwrap();
+        let err = vehicle.read(ContentHash::ZERO).await.unwrap_err();
+        match err {
+            VehicleError::FetchDialUnavailable { proxy } => assert_eq!(proxy, "test-node"),
+            other => panic!("expected FetchDialUnavailable, got {other:?}"),
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_proxy_uses_direct_dial_even_with_seam() {
+        // Parity divergence boundary: an unnamed `proxy` keeps the direct
+        // dial (the reference routes through the inner tunnel's rule chain
+        // instead — fetch-connection routing is a separate track).
+        let (url, _recorded, server) = spawn_server(vec![Scripted::ok(b"direct")]).await;
+        let fake = Arc::new(FakeSeamDialer::new(server_addr_of(&url)));
+        let mut config = HttpVehicleConfig::new(url, "x.unused");
+        config.user_agent = String::new();
+        let vehicle = HttpVehicle::with_fetch_dialer(
+            config,
+            None,
+            Some(Arc::clone(&fake) as Arc<dyn FetchDialer>),
+        )
+        .unwrap();
+        let outcome = vehicle.read(ContentHash::ZERO).await.unwrap();
+        assert_eq!(outcome.buf.as_deref(), Some(&b"direct"[..]));
+        // The seam was never touched.
+        assert!(fake.calls.lock().unwrap().is_empty());
         server.abort();
     }
 }

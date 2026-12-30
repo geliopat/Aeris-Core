@@ -101,6 +101,7 @@ fn error_class(err: &(dyn std::error::Error + 'static)) -> String {
                 VehicleError::InvalidUrl(_) => "VehicleError::InvalidUrl",
                 VehicleError::InvalidHeader(_) => "VehicleError::InvalidHeader",
                 VehicleError::TooManyRedirects => "VehicleError::TooManyRedirects",
+                VehicleError::FetchDialUnavailable { .. } => "VehicleError::FetchDialUnavailable",
             });
         } else if e.is::<GeoError>() {
             classes.push("GeoError");
