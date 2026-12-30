@@ -1197,9 +1197,13 @@ fn check_rule(
     match kind.as_str() {
         "MATCH" => {
             let target = parts.next().ok_or_else(|| shape("rules[].MATCH"))?;
-            if target.is_empty() || parts.next().is_some() {
+            if target.is_empty() {
                 return Err(shape("rules[].MATCH"));
             }
+            // Reference parity (срез 12-27, C15; base.go:52-55): MATCH
+            // consumes the target and silently ignores any trailing parts.
+            // The Aeris routing layer already drops them, so the gate must
+            // not be stricter than BOTH the reference and its own router.
             check_target(graph, target)?;
             *matched = true;
         }

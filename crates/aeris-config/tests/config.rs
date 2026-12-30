@@ -849,6 +849,25 @@ fn rejects_unrecognized_or_misplaced_options_for_checked_rules() {
 }
 
 #[test]
+fn match_ignores_trailing_arguments_like_the_reference() {
+    // Reference parity (срез 12-27, C15; base.go:52-55): MATCH consumes the
+    // target and silently drops trailing parts. The gate used to reject them
+    // — stricter than BOTH the reference and Aeris's own routing layer (which
+    // already drops the tail).
+    assert!(parse("rules: ['MATCH,DIRECT']").check().is_ok());
+    assert!(parse("rules: ['MATCH,DIRECT,лишний']").check().is_ok());
+    assert!(parse("rules: ['MATCH,DIRECT,a,b,c']").check().is_ok());
+    // A missing or empty target is still rejected.
+    assert!(parse("rules: ['MATCH']").check().is_err());
+    assert!(parse("rules: ['MATCH,']").check().is_err());
+    // The target itself is still validated against graph/builtins.
+    assert_eq!(
+        parse("rules: ['MATCH,НЕТ-ТАКОГО,']").check(),
+        Err(Error::Reference("rules[].target".to_owned()))
+    );
+}
+
+#[test]
 fn cidr_aliases_accept_both_address_families_and_preserve_host_bits() {
     let source = concat!(
         "rules:\n",
