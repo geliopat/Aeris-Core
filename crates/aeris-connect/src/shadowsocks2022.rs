@@ -353,17 +353,18 @@ pub async fn connect_shadowsocks2022(
 ) -> Result<Shadowsocks2022TcpSession, ConnectError> {
     let dest = ss2022_target_addr_port(&spec.target)?;
     let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
-    // C7 12-40c: привязка интерфейса (инертные опции → обычный путь;
-    // учёт capacity/таймаутов транспорта одинаков).
+    // C7 12-40c/12-40d: привязка интерфейса + tfo (единый хелпер
+    // `connect_transport_stream`; учёт capacity/таймаутов транспорта
+    // одинаков).
     let bind_index = crate::basic_dial::resolve_bind_index(&spec.dial)?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
-        let connected = match bind_index {
-            Some(if_index) => transport.connect_tcp_bound(addr, if_index).await,
-            None => transport.connect_tcp(addr).await,
-        };
-        let stream = match connected {
-            Ok(conn) => conn.into_stream(),
+        let stream = match crate::basic_dial::connect_transport_stream(
+            transport, addr, &spec.dial, bind_index,
+        )
+        .await
+        {
+            Ok(stream) => stream,
             Err(err) => {
                 last_err = Some(ConnectError::Transport(err));
                 continue;

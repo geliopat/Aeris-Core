@@ -97,13 +97,6 @@ pub enum NodeWarning {
         /// Имя ноды (идентификатор записи — дисциплина DIAGNOSTICS).
         name: String,
     },
-    /// `tfo: true` — запрошен TCP Fast Open; консумпция — срез
-    /// 12-40d (ленивая early-data обёртка tfo-go): REPORT-отложение
-    /// на время реализации обёртки.
-    TfoDeferred {
-        /// Имя ноды (идентификатор записи — дисциплина DIAGNOSTICS).
-        name: String,
-    },
 }
 
 /// The composition outcome: the mapped node templates (dialer-ready)
@@ -420,8 +413,9 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
 
 /// C7 12-40c: предупреждения консумпции диал-опций одной ноды
 /// (документный порядок — детерминизм отчётов). `mptcp` — тихий no-op
-/// (решение C7), `ip-version`/`interface-name` консумируются диал-
-/// сайтами без отложения — предупреждений не несут.
+/// (решение C7), `tfo` консумируется ленивой early-data обёрткой
+/// (срез 12-40d), `ip-version`/`interface-name` консумируются диал-
+/// сайтами — предупреждений не несут.
 fn push_dial_warnings(
     warnings: &mut Vec<NodeWarning>,
     name: &str,
@@ -429,11 +423,6 @@ fn push_dial_warnings(
 ) {
     if dial.routing_mark != 0 {
         warnings.push(NodeWarning::RoutingMarkUnsupported {
-            name: name.to_owned(),
-        });
-    }
-    if dial.tfo {
-        warnings.push(NodeWarning::TfoDeferred {
             name: name.to_owned(),
         });
     }
@@ -799,10 +788,11 @@ mod tests {
     // ===== C7 12-40c: предупреждения консумпции диал-опций =====
 
     #[test]
-    fn dial_option_warnings_report_routing_mark_and_tfo() {
-        // `routing-mark` ≠ 0 и `tfo: true` — честные предупреждения
-        // (решение C7: тихих потерь нет); `mptcp`/`ip-version`/
-        // `interface-name` предупреждений не несут.
+    fn dial_option_warnings_report_routing_mark() {
+        // `routing-mark` ≠ 0 — честное предупреждение (решение C7:
+        // тихих потерь нет); `tfo` консумируется ленивой обёрткой
+        // (срез 12-40d), `mptcp`/`ip-version`/`interface-name`
+        // предупреждений не несут.
         let mut marked = vless("marked", "m.example");
         marked["routing-mark"] = serde_json::json!(7);
         let mut tfo = vless("tfo-node", "t.example");
@@ -815,14 +805,9 @@ mod tests {
         let comp = compose_nodes(&doc).expect("compose");
         assert_eq!(
             comp.warnings(),
-            &[
-                NodeWarning::RoutingMarkUnsupported {
-                    name: "marked".to_owned(),
-                },
-                NodeWarning::TfoDeferred {
-                    name: "tfo-node".to_owned(),
-                },
-            ],
+            &[NodeWarning::RoutingMarkUnsupported {
+                name: "marked".to_owned(),
+            }],
             "документный порядок — детерминизм отчётов"
         );
     }

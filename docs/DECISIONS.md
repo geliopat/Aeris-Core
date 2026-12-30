@@ -1876,3 +1876,41 @@ Kill Switch (C.5b) и D-51/D-55. Маршрутная преграда (C.7d)
   bound-round-trip); aeris-config config.rs 88 (+1); aeris-connect
   258 → 263 lib (+5 basic_dial); aeris-core 696 → 699 lib
   (+3 NodeWarning).
+- **12-40d ЗАКРЫТ — консумпция `tfo` (дополнение к п.9):** ленивая
+  early-data обёртка `aeris-transport::LazyTfoStream` (единственный
+  источник лени; семантика — эталон tfo-go @ `08d83ec08c84`
+  `tfo.go`): ПЕРВЫЙ непустой `Write` запускает отложенный диал —
+  байты записи едут early-данными `ConnectEx`, `Write`
+  УДОВЛЕТВОРЯЕТСЯ диалом (повторной записи НЕТ — `tfo.go:52-56`);
+  ПУСТОЙ `Write` — обычный диал БЕЗ nodelay (`tfo.go:179-181`);
+  TFO-путь — TCP_NODELAY безусловно (`tfo_windows.go:76-79`);
+  интерфейс-бинд — ОБЕИМ путям (до wildcard-бина); ЧТЕНИЕ до диала
+  диал НЕ запускает — таймер-wake на дедлайн → `UnexpectedEof`
+  (паритет `ctx.Done()`); отказ пропагирует, состояние сбрасывается
+  — ретрай на следующем `Write` (паритет «Conn остаётся nil»);
+  дедлайн — СВЕЖИЕ 5s от создания обёртки (`tfo.go:129` — входящий
+  диал-контекст эталон НЕ использует); `Close`/shutdown до диала —
+  без диала (`tfo.go:61-68`). Потребители: прямые REALITY-сайты —
+  `NodeStream::Tfo` (`aeris-connect`, диал-опции + гейт
+  `supports_tfo()`); транспортные сайты — `Transport::connect_tcp_tfo`
+  (единый хелпер `connect_transport_stream`, дубль match-армей
+  устранён); стрим-API `aeris-reality` генерализован до дженериков
+  `S: AsyncRead + AsyncWrite + Unpin` (`reality_dial` — дополнительно
+  `+ Send + 'static` для пумп-таска). `NodeWarning::TfoDeferred`
+  СНЯТ (консумпция реализована). **Граница счётчика `ConnectEx`
+  (эмпирика 12-40d):** в грамматике «zeroed OVERLAPPED + WSAPoll»
+  `lpNumberOfBytesSent` НЕ синхронизирован (измерено `qty==0` при
+  полной доставке обычному слушателю) — зеркалирование ветви
+  остатка tfo-go (`tfo_windows.go:129-133`) дублировало бы данные;
+  ветка остатка НЕ зеркалируется, `connect_ex` возвращает
+  `io::Result<bool>` (sync/pending), контракт — «доставка или
+  ошибка» (задокументировано в доке `platform::connect_ex`).
+  Граница отмены: `spawn_blocking` не отменяем — arma-но-незавершённый
+  диал доживает дедлайн (≤5s) и выбрасывает сокет. Баг парсера
+  rustc (несколько `'_` в заголовке impl — E0107) — точечный
+  `allow(clippy::elidable_lifetime_names)` с обоснованием в
+  `aeris-reality/src/stream.rs`. Тесты: aeris-winsock 12 (+4:
+  early-data доставка, пустая-ветка, отказ-пропагация, tfo+
+  interface); aeris-transport 13 lib (+6 lazy: первый Write/пустой/
+  чтение-дедлайн/ретрай/shutdown/дедлайн) + loopback 7 (+1
+  tfo-round-trip); aeris-reality 35; гейты 5/5.

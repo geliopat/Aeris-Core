@@ -397,7 +397,8 @@ fn run_session(
         );
     }
     // C7 12-40c: честная отчётность консумпции диал-опций нод
-    // (routing-mark/tfo — решение C7: тихих потерь нет).
+    // (routing-mark — решение C7: тихих потерь нет; tfo
+    // консумируется срезом 12-40d).
     for warning in composition.warnings() {
         eprintln!("aeris-core: the node dial-option warning: {warning:?}");
     }

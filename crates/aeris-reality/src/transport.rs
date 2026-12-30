@@ -2,8 +2,9 @@
 //!
 //! Wires the proven REALITY pieces (`handshake::build_reality_client_hello`
 //! for the sealed `ClientHello`, `verify::verify_cert_hmac` for the live
-//! certificate check) onto a caller-supplied TCP stream, mirroring the
-//! reference `UClient` loop (clean room, D-26/D-29). Proven end-to-end
+//! certificate check) onto a caller-supplied byte stream (generic — the
+//! plain tokio socket or the lazy TFO wrapper, C7 tfo срез 12-40d),
+//! mirroring the reference `UClient` loop (clean room, D-26/D-29). Proven end-to-end
 //! against a real Xray server by `tests/xray_reality_server.rs`.
 //!
 //! # TLS stack boundary (D-33)
@@ -31,8 +32,7 @@
 
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 use torajs_crypto::cpu::CpuFeatures;
 use torajs_crypto::sha2::Sha256;
@@ -88,15 +88,21 @@ impl torajs_tls::client::ServerCertVerifier for RealityVerifier {
 
 /// Send one protected application-data record over the live connection.
 ///
+/// Generic over the byte stream (C7 tfo — срез 12-40d: the lazy TFO
+/// wrapper rides the record layer without the crate knowing about it).
+///
 /// # Errors
 ///
 /// [`Error::RecordTooLarge`] when the payload exceeds one record's room,
 /// [`Error::Handshake`] on a codec failure, [`Error::Io`] on socket failure.
-pub async fn send_record(
+pub async fn send_record<S>(
     conn: &mut Connection<'_, '_, RealityVerifier>,
-    stream: &mut TcpStream,
+    stream: &mut S,
     payload: &[u8],
-) -> Result<(), Error> {
+) -> Result<(), Error>
+where
+    S: AsyncWrite + Unpin,
+{
     let room = conn.write_plain().map_err(|_| Error::Handshake)?;
     if room.len() < payload.len() {
         return Err(Error::RecordTooLarge);
@@ -119,12 +125,15 @@ pub async fn send_record(
 ///
 /// [`Error::Timeout`] when a single read exceeds the 8 s step limit,
 /// [`Error::Handshake`] on a codec failure, [`Error::Io`] on socket failure.
-pub async fn recv_records(
+pub async fn recv_records<S>(
     conn: &mut Connection<'_, '_, RealityVerifier>,
-    stream: &mut TcpStream,
+    stream: &mut S,
     min_bytes: usize,
     deadline: Instant,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Vec<u8>, Error>
+where
+    S: AsyncRead + Unpin,
+{
     let mut acc: Vec<u8> = Vec::new();
     while acc.len() < min_bytes {
         if Instant::now() >= deadline {
@@ -158,10 +167,13 @@ fn io_kind(err: &std::io::Error) -> Error {
 /// Reads TLS records until the `ServerHello` (record type `0x16`, handshake
 /// type `0x02`) is found. Returns the receive buffer, filled byte count, and
 /// the byte range of the `ServerHello` message.
-async fn read_server_hello(
-    stream: &mut TcpStream,
+async fn read_server_hello<S>(
+    stream: &mut S,
     deadline: Instant,
-) -> Result<(Vec<u8>, usize, usize, usize), Error> {
+) -> Result<(Vec<u8>, usize, usize, usize), Error>
+where
+    S: AsyncRead + Unpin,
+{
     let mut buf = vec![0u8; RECOMMENDED_BUFFER_LEN];
     let mut filled = 0usize;
     let mut sh_start = 0usize;
@@ -215,11 +227,14 @@ async fn read_server_hello(
 }
 
 /// Drives the TLS 1.3 handshake to completion over `stream`.
-async fn drive_handshake(
+async fn drive_handshake<S>(
     conn: &mut Connection<'_, '_, RealityVerifier>,
-    stream: &mut TcpStream,
+    stream: &mut S,
     deadline: Instant,
-) -> Result<(), Error> {
+) -> Result<(), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     for _ in 0..32 {
         if !conn.is_handshaking() {
             break;
@@ -274,13 +289,17 @@ async fn drive_handshake(
 /// when the deadline passes, [`Error::ServerAlert`] when the server alerts
 /// before the handshake completes, plus the config/seal errors from
 /// [`build_reality_client_hello`].
-pub async fn reality_exchange<T, F>(
-    stream: &mut TcpStream,
+pub async fn reality_exchange<S, T, F>(
+    stream: &mut S,
     config: &RealityConfig,
     deadline: Instant,
     exchange: F,
 ) -> Result<T, Error>
 where
+    // Generic byte stream (C7 tfo — срез 12-40d: the lazy TFO wrapper
+    // and the plain tokio stream ride the same exchange; the bounds
+    // are the I/O surface the drive uses — no socket-specific calls).
+    S: AsyncRead + AsyncWrite + Unpin,
     // The exchange future is boxed and bounded by the borrow lifetime `'d`
     // only — NOT by `Connection`'s own lifetime parameters, which are
     // invariant and would force the future to outlive `conn`'s entire
@@ -295,7 +314,7 @@ where
     // (byte vectors, `Bytes`, hyper requests, borrowed record streams).
     F: for<'a, 'b, 'd> FnOnce(
         &'d mut Connection<'a, 'b, RealityVerifier>,
-        &'d mut TcpStream,
+        &'d mut S,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<T, Error>> + Send + 'd>,
     >,

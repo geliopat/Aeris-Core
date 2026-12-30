@@ -6016,3 +6016,41 @@ D13 слой aeris-dns (D-66 п.5)
   --workspace --all-targets` — ok).
 - **Дальше:** 12-40d (C7 tfo — ленивая early-data обёртка;
   последовательность с bind_wildcard — эмпирика ConnectEx).
+## 30.12.2026 — 12-40d: C7 tfo — ленивая early-data обёртка ConnectEx
+
+- **Что сделано (D-66 п.9 доп.; паритет mihomo
+  `component/dialer/tfo.go` @ `08d83ec08c84`):** консумпция `tfo`
+  реализована. `aeris-winsock::dial_tfo` — TFO-последовательность
+  (интерфейс-бинд до wildcard-бина, применяется обоим путям;
+  nodelay ТОЛЬКО TFO-ветка; `connect_ex` → `io::Result<bool>` с
+  внутренней классификацией pending-кодов 10035/10036/997);
+  `aeris-transport::LazyTfoStream` — ЕДИНЫЙ источник лени (диал на
+  первом непустом `Write`, байты — early-данные, `Write`
+  удовлетворяется диалом; пустой `Write` — обычный диал без nodelay;
+  чтение до диала — таймер-wake на дедлайн → UnexpectedEof; отказ
+  пропагирует + ретрай; дедлайн — свежие 5s от создания обёртки;
+  Close до диала — без диала). `TcpStreamHandle` — enum-ядро
+  `Established|Tfo` (ТИП хендла НЕ меняется — нулевое каскадирование
+  выше транспорта); `Transport::connect_tcp_tfo` (гард stopped при
+  создании; акаунтинг permit). Потребители: прямые REALITY-сайты —
+  `NodeStream` (Established|Tfo) в `aeris-connect` + генерализация
+  стрим-API `aeris-reality` до дженериков `S`; транспортные сайты —
+  единый хелпер `connect_transport_stream` (дубль match-армей
+  устранён). `NodeWarning::TfoDeferred` СНЯТ (aeris-core).
+- **Эмпирика счётчика ConnectEx:** в грамматике «zeroed OVERLAPPED +
+  WSAPoll» `lpNumberOfBytesSent` НЕ синхронизирован (измерено
+  `qty==0` при полной доставке) — ветка остатка tfo-go
+  (`tfo_windows.go:129-133`) НЕ зеркалируется (дублировала бы
+  данные); граница «доставка или ошибка» задокументирована в доке
+  `platform::connect_ex`.
+- **Тесты:** aeris-winsock 12 (+4); aeris-transport 13 lib (+6) +
+  loopback 7 (+1 tfo-round-trip); aeris-reality 35 (генеризация
+  без изменения покрытия); aeris-connect 263; aeris-core 699
+  (TfoDeferred-тест пересобран под solo routing-mark).
+- **Проверено:** гейты 5/5 (aeris-winsock/aeris-transport/
+  aeris-reality/aeris-connect/aeris-core/aeris-config — fmt,
+  clippy -D warnings, test --locked, check_docs, deny — все ok).
+- **Не проверено:** живой TFO-прогон против реального пира (TFO
+  early-data на Windows требует серверной поддержки; семантика
+  обёртки покрыта лупбэк-тестами).
+- **Дальше:** 12-41 (C8 smux — Q9).

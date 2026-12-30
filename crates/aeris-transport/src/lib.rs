@@ -16,6 +16,9 @@ use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, watch};
 
+mod tfo_lazy;
+pub use tfo_lazy::LazyTfoStream;
+
 pub const MAX_UDP_PAYLOAD: usize = 65_507;
 pub const UDP_RECEIVE_BUFFER: usize = 65_535;
 
@@ -335,6 +338,47 @@ impl Transport {
         })
     }
 
+    /// The lazy TCP Fast Open connect (C7 tfo consumption — срез 12-40d;
+    /// parity mihomo `component/dialer/tfo.go`): the dial is DEFERRED to
+    /// the first non-empty write — the written bytes ride the
+    /// `ConnectEx` early-data slot ([`LazyTfoStream`] parity matrix).
+    /// The handle TYPE stays [`TcpStreamHandle`] (the lazy variant is
+    /// internal — zero cascade above the transport boundary).
+    ///
+    /// The capacity permit is acquired AT CREATION (the socket budget
+    /// is committed upfront; it releases with the handle). The
+    /// deferred dial itself is NOT wired to the stop signal — the
+    /// documented boundary: shutdown drops the session → the handle
+    /// drops → the blocking dial task ends within its reference budget
+    /// (5s — [`LazyTfoStream::timeout`], the `DefaultTCPTimeout`
+    /// parity) and the socket closes with it.
+    ///
+    /// TCP_NODELAY is unconditional on the TFO path (the reference
+    /// `tfo_windows.go:76-79` sets it regardless of settings — parity
+    /// over the house `tcp_nodelay` knob; the documented deviation).
+    ///
+    /// # Errors
+    /// [`Error::Cancelled`] when the transport stopped at creation;
+    /// the dial failures themselves surface lazily on the first write
+    /// (the `Fallback=false` propagation parity).
+    pub async fn connect_tcp_tfo(
+        &self,
+        address: SocketAddr,
+        if_index: Option<u32>,
+    ) -> Result<TcpStreamHandle, Error> {
+        let permit = self.control.reserve().await?;
+        if self.stopped() {
+            return Err(Error::Cancelled);
+        }
+        // The deadline от создания обёртки (паритет tfo.go:129 —
+        // свежий контекст с DefaultTCPTimeout).
+        let deadline = std::time::Instant::now() + LazyTfoStream::timeout();
+        Ok(TcpStreamHandle {
+            inner: HandleInner::Tfo(LazyTfoStream::new(address, if_index, deadline)),
+            _permit: permit,
+        })
+    }
+
     /// Connects a UDP socket to `address` (`connect(2)` semantics: every
     /// datagram is exchanged only with that peer). Used by the KCP transport
     /// family (mihomo `transport/mkcp` dial path), which needs a connected
@@ -496,37 +540,63 @@ impl TcpConnection {
     #[must_use]
     pub fn into_stream(self) -> TcpStreamHandle {
         TcpStreamHandle {
-            stream: self.stream,
+            inner: HandleInner::Established(self.stream),
             _permit: self._permit,
         }
     }
 }
 
+/// The inner stream of [`TcpStreamHandle`]: an established socket or
+/// the lazy TFO dial (C7 tfo — срез 12-40d). The lazy variant keeps
+/// the handle TYPE unchanged (zero cascade into the `TransportStream`
+/// variants above the transport boundary).
+enum HandleInner {
+    Established(TcpStream),
+    /// The deferred ConnectEx dial (the [`LazyTfoStream`] parity
+    /// matrix: the dial happens on the first non-empty write; the
+    /// written bytes ride the early-data slot).
+    Tfo(LazyTfoStream),
+}
+
 /// A streaming [`AsyncRead`] + [`AsyncWrite`] view of a transport TCP socket,
-/// produced by [`TcpConnection::into_stream`].
+/// produced by [`TcpConnection::into_stream`] or by
+/// [`Transport::connect_tcp_tfo`] (the lazy TFO dial — C7 tfo, срез
+/// 12-40d; the handle TYPE is unchanged by the lazy variant).
 ///
 /// It retains the connection's capacity permit. I/O delegates to the underlying
 /// socket without the transport's per-operation deadline, which is appropriate
 /// for long-lived streaming (TLS, proxy tunnels). See `into_stream` for the
 /// shutdown/lifecycle contract.
 pub struct TcpStreamHandle {
-    stream: TcpStream,
+    inner: HandleInner,
     _permit: OwnedSemaphorePermit,
 }
 
 impl TcpStreamHandle {
-    /// Local address of the underlying socket.
+    /// Local address of the underlying socket. The lazy TFO variant
+    /// answers `None` until the deferred dial completes (the
+    /// reference empty-addr shape — `tfo.go:70-75`).
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
-        self.stream
-            .local_addr()
-            .map_err(|err| Error::Io(Operation::Address, err.kind()))
+        match &self.inner {
+            HandleInner::Established(stream) => stream
+                .local_addr()
+                .map_err(|err| Error::Io(Operation::Address, err.kind())),
+            HandleInner::Tfo(lazy) => lazy
+                .local_addr()
+                .ok_or(Error::Io(Operation::Address, io::ErrorKind::NotConnected)),
+        }
     }
 
-    /// Peer address of the underlying socket.
+    /// Peer address of the underlying socket. The lazy TFO variant
+    /// answers the dial target upfront (strictly more honest than the
+    /// reference empty `TCPAddr` — `tfo.go:77-82`).
     pub fn peer_addr(&self) -> Result<SocketAddr, Error> {
-        self.stream
-            .peer_addr()
-            .map_err(|err| Error::Io(Operation::Address, err.kind()))
+        match &self.inner {
+            HandleInner::Established(stream) => stream
+                .peer_addr()
+                .map_err(|err| Error::Io(Operation::Address, err.kind())),
+            HandleInner::Tfo(lazy) => Ok(lazy.peer_addr()),
+        }
     }
 }
 
@@ -536,10 +606,13 @@ impl AsyncRead for TcpStreamHandle {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        // `TcpStreamHandle` is Unpin (socket and permit are Unpin), so the
-        // pinned projection is trivial.
+        // `TcpStreamHandle` is Unpin (the inner variants and the permit
+        // are Unpin), so the pinned projection is trivial.
         let this = self.get_mut();
-        Pin::new(&mut this.stream).poll_read(cx, buf)
+        match &mut this.inner {
+            HandleInner::Established(stream) => Pin::new(stream).poll_read(cx, buf),
+            HandleInner::Tfo(lazy) => Pin::new(lazy).poll_read(cx, buf),
+        }
     }
 }
 
@@ -550,17 +623,26 @@ impl AsyncWrite for TcpStreamHandle {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        Pin::new(&mut this.stream).poll_write(cx, buf)
+        match &mut this.inner {
+            HandleInner::Established(stream) => Pin::new(stream).poll_write(cx, buf),
+            HandleInner::Tfo(lazy) => Pin::new(lazy).poll_write(cx, buf),
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        Pin::new(&mut this.stream).poll_flush(cx)
+        match &mut this.inner {
+            HandleInner::Established(stream) => Pin::new(stream).poll_flush(cx),
+            HandleInner::Tfo(lazy) => Pin::new(lazy).poll_flush(cx),
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        Pin::new(&mut this.stream).poll_shutdown(cx)
+        match &mut this.inner {
+            HandleInner::Established(stream) => Pin::new(stream).poll_shutdown(cx),
+            HandleInner::Tfo(lazy) => Pin::new(lazy).poll_shutdown(cx),
+        }
     }
 }
 

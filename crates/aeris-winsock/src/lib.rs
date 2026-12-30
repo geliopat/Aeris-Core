@@ -261,6 +261,137 @@ pub fn dial_bound(
     ))
 }
 
+/// The TCP Fast Open dial sequence (C7 tfo consumption — срез 12-40d;
+/// parity metacubex/tfo-go @ `08d83ec08c84` `tfo_windows.go:60-143` +
+/// mihomo `component/dialer/tfo.go:128-139`): family socket → optional
+/// interface bind (`IP_UNICAST_IF` — the tfo+interface-name
+/// combination; the mihomo control callback binds BEFORE the tfo-go
+/// wildcard bind, `tfo_windows.go:89-95`) → TFO switch → **TCP_NODELAY**
+/// (tfo-go sets it UNCONDITIONALLY on the TFO path —
+/// `tfo_windows.go:76-79`; the EMPTY early-data shape rides the plain
+/// `Dialer.DialContext` WITHOUT nodelay — `tfo.go:179-181`) → the
+/// MANDATORY wildcard bind (the live-host verification: ConnectEx
+/// refuses an UNBOUND socket with WSAEINVAL 10022 —
+/// `tfo_windows.go:97`) → non-blocking → ConnectEx with the early data
+/// → the WSAPoll completion grid under the deadline → the context
+/// update → the adoption into std exactly once.
+///
+/// **Empty early data never rides ConnectEx** — the reference gates
+/// (`tfo.go:178-181`: `len(b) == 0` dials plainly): the empty shape
+/// rides the plain connect sequence (the bound-dial mechanics minus
+/// the wildcard bind). The caller owns the `supports_tfo()` host gate
+/// (mihomo `DisableTFO` — the wrapper never arms below 1607).
+///
+/// Every error PROPAGATES (mihomo dials with `Fallback=false` —
+/// `component/dialer/tfo.go:130`; no silent plain fallback). The poll
+/// grid is a bounded BLOCKING loop (the `direct_leg` deadline
+/// discipline — async callers ride `spawn_blocking`). The reference
+/// remainder branch (`tfo_windows.go:129-133`) is NOT mirrored — the
+/// accepted-counter boundary is documented at
+/// [`RawStream::connect_ex`] (the zeroed-OVERLAPPED grammar does not
+/// synchronize `qty`; the stale counter would duplicate the delivery).
+#[cfg(windows)]
+pub fn dial_tfo(
+    addr: SocketAddr,
+    early_data: &[u8],
+    if_index: Option<u32>,
+    nodelay: bool,
+    deadline: std::time::Instant,
+) -> io::Result<std::net::TcpStream> {
+    let stream = RawStream::stream(addr.ip())?;
+    dial_tfo_sequence(&stream, addr, early_data, if_index, nodelay, deadline)?;
+    stream.into_stream()
+}
+
+/// The non-Windows refusal shape (the facade stays uniform).
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+pub fn dial_tfo(
+    _addr: SocketAddr,
+    _early_data: &[u8],
+    _if_index: Option<u32>,
+    _nodelay: bool,
+    _deadline: std::time::Instant,
+) -> io::Result<std::net::TcpStream> {
+    Err(io::Error::other("the TCP Fast Open dial requires Windows"))
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn dial_tfo_sequence(
+    stream: &RawStream,
+    addr: SocketAddr,
+    early_data: &[u8],
+    if_index: Option<u32>,
+    nodelay: bool,
+    deadline: std::time::Instant,
+) -> io::Result<()> {
+    // The reference gate: EMPTY early data never rides ConnectEx
+    // (`tfo.go:178-181`) — the empty shape rides the plain sequence.
+    let fast_open = !early_data.is_empty();
+    // The tfo+interface-name combination: the interface bind precedes
+    // the tfo-go wildcard bind (the mihomo control callback shape —
+    // `tfo_windows.go:89-95`); the global-unicast guard rides the
+    // reference (`bind_windows.go:42`). The bind applies to BOTH
+    // shapes (the reference ControlContext rides the plain
+    // `Dialer.DialContext` too).
+    if let Some(index) = if_index.filter(|_| is_global_unicast(addr.ip())) {
+        stream.bind_to_interface(addr.ip(), index)?;
+    }
+    if fast_open {
+        // TFO path (the `dialSingle` shape): TCP_NODELAY unconditionally
+        // (`tfo_windows.go:76-79`), then the TFO switch.
+        if nodelay {
+            stream.set_nodelay()?;
+        }
+        stream.set_fastopen()?;
+        // The ConnectEx path: the wildcard bind is MANDATORY (the
+        // live-host verification: an unbound socket refuses with
+        // WSAEINVAL 10022 — `tfo_windows.go:97` binds before
+        // ConnectEx); `connect_ex` classifies the pending codes
+        // (WSAE pair + ERROR_IO_PENDING) internally.
+        stream.bind_wildcard(addr.ip())?;
+        stream.set_nonblocking(true)?;
+        if !stream.connect_ex(addr, early_data)? {
+            // The pending shape: the completion grid.
+            poll_connect_grid(stream, deadline)?;
+        }
+        stream.update_connect_context()
+    } else {
+        // The plain sequence (the empty early-data shape — NO nodelay:
+        // the reference plain dial is `Dialer.DialContext` untouched,
+        // `tfo.go:179-181`).
+        stream.set_nonblocking(true)?;
+        match stream.connect_starting(addr) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.raw_os_error() == Some(WSAEWOULDBLOCK)
+                    || error.raw_os_error() == Some(WSAEINPROGRESS) => {}
+            Err(error) => return Err(error),
+        }
+        poll_connect_grid(stream, deadline)
+    }
+}
+
+/// The pending-connect completion grid: a bounded blocking poll (the
+/// caller bounds the async surface via `spawn_blocking`; the 10ms pace
+/// rides the bound-dial discipline).
+#[cfg(windows)]
+fn poll_connect_grid(stream: &RawStream, deadline: std::time::Instant) -> io::Result<()> {
+    loop {
+        if stream.poll_connect()? {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the connect deadline expired",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod platform {
@@ -270,6 +401,10 @@ mod platform {
 
     use std::io;
     use std::net::{IpAddr, SocketAddr};
+
+    // The pending-connect classification constants (crate root — the
+    // `connect_ex` pending shape).
+    use super::{ERROR_IO_PENDING, WSAEINPROGRESS, WSAEWOULDBLOCK};
 
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, FIONBIO, INVALID_SOCKET, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, POLLERR,
@@ -594,10 +729,28 @@ mod platform {
     /// `IO_PENDING` are the IN-PROGRESS signal (the non-blocking
     /// socket); the completion rides the WSAPoll grid like the plain
     /// connect.
-    pub fn connect_ex(fd: RawSocket, addr: SocketAddr, early_data: &[u8]) -> io::Result<()> {
+    ///
+    /// Returns `true` on synchronous completion, `false` on the
+    /// pending shape.
+    ///
+    /// # The accepted-byte counter boundary (C7 12-40d empirical)
+    ///
+    /// The reference reads `qty` after an EVENT-synchronized overlapped
+    /// completion (`netpoll_pfd_windows_go127.go:115-120`) and writes
+    /// the remainder when partial (`tfo_windows.go:129-133`). The
+    /// verified zeroed-OVERLAPPED + WSAPoll grammar does NOT
+    /// synchronize the counter: the live host measured `qty == 0`
+    /// while the stack delivered the FULL buffer to a plain
+    /// (non-TFO) listener — implementing the remainder branch on the
+    /// stale counter would DUPLICATE the early data (measured). The
+    /// stack contract on the target matrix (Windows 10 22H2 / 11) is
+    /// delivery-or-error: the buffer reaches the peer or the dial
+    /// fails; the remainder branch is therefore NOT mirrored (the
+    /// parity runs of the live profile catch any stack deviation).
+    pub fn connect_ex(fd: RawSocket, addr: SocketAddr, early_data: &[u8]) -> io::Result<bool> {
         let function = connect_ex_pointer()?;
         let sockaddr = sockaddr_for(addr);
-        let mut bytes_sent: u32 = 0;
+        let mut qty: u32 = 0;
         // The zeroed OVERLAPPED (no event handle) — the reference
         // tfo-go shape (`netpoll_pfd_windows_*.go`: `&o.o` with the
         // poller-owned event; the zeroed no-event form verified on
@@ -607,8 +760,8 @@ mod platform {
         // SAFETY: `sockaddr` outlives the synchronous extension call
         // and lays out the Winsock sockaddr grammar; `early_data`
         // outlives the call (the empty slice rides a NULL buffer —
-        // the grammar allows the zero-length form); `overlapped`
-        // outlives the call; the descriptor comes from
+        // the grammar allows the zero-length form); `overlapped` and
+        // `qty` outlive the call; the descriptor comes from
         // `raw_stream_socket`.
         let ret = unsafe {
             function(
@@ -617,15 +770,20 @@ mod platform {
                 sockaddr.len() as i32,
                 early_data.as_ptr(),
                 early_data.len() as u32,
-                &mut bytes_sent,
+                &mut qty,
                 (&mut overlapped as *mut windows_sys::Win32::System::IO::OVERLAPPED).cast(),
             )
         };
         if ret != 0 {
             // Completed synchronously (the loopback shape).
-            return Ok(());
+            return Ok(true);
         }
-        Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
+        let error = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+        match error.raw_os_error() {
+            // The pending shape: the caller owns the completion grid.
+            Some(WSAEWOULDBLOCK) | Some(WSAEINPROGRESS) | Some(ERROR_IO_PENDING) => Ok(false),
+            _ => Err(error),
+        }
     }
 
     /// The connect-completion poll (zero-wait `WSAPoll`): `Ok(true)` —
@@ -764,12 +922,13 @@ impl RawStream {
     }
 
     /// Start the ConnectEx dial with the early data (the tfo-go
-    /// mechanics; `WouldBlock`/`InProgress` — pending). The reference
-    /// dial sequence REQUIRES the [`RawStream::bind_wildcard`] step
-    /// before this call (the live-host verification: an unbound
-    /// socket refuses with WSAEINVAL — `tfo_windows.go:97` binds
-    /// before `ConnectEx`).
-    pub fn connect_ex(&self, addr: SocketAddr, early_data: &[u8]) -> io::Result<()> {
+    /// mechanics). The reference dial sequence REQUIRES the
+    /// [`RawStream::bind_wildcard`] step before this call (the
+    /// live-host verification: an unbound socket refuses with
+    /// WSAEINVAL — `tfo_windows.go:97` binds before `ConnectEx`).
+    /// Returns the synchronous-completion flag (the pending shape
+    /// rides the caller's completion grid).
+    pub fn connect_ex(&self, addr: SocketAddr, early_data: &[u8]) -> io::Result<bool> {
         platform::connect_ex(self.fd()?, addr, early_data)
     }
 
@@ -993,16 +1152,18 @@ mod socket_tests {
         // unbound socket refuses with WSAEINVAL).
         stream.bind_wildcard(addr.ip()).unwrap();
         stream.set_nonblocking(true).unwrap();
-        match stream.connect_ex(addr, b"early-bytes") {
-            Ok(()) => stream.update_connect_context().unwrap(),
-            Err(error) if is_pending(&error) => {
-                poll_until_connected(&stream).unwrap();
-                stream.update_connect_context().unwrap();
-            }
-            Err(error) => panic!("the ConnectEx dial failed: {error}"),
+        let sync = stream
+            .connect_ex(addr, b"early-bytes")
+            .expect("the ConnectEx dial must start");
+        if !sync {
+            poll_until_connected(&stream).unwrap();
         }
+        stream.update_connect_context().unwrap();
         let adopted = stream.into_stream().unwrap();
         let received = server.join().unwrap();
+        // The stack contract on the target matrix: the FULL buffer
+        // reaches the peer (delivery-or-error — the accepted-counter
+        // boundary lives at `platform::connect_ex`).
         assert_eq!(received, b"early-bytes");
         drop(adopted);
     }
@@ -1020,8 +1181,8 @@ mod socket_tests {
         stream.bind_wildcard(addr.ip()).unwrap();
         stream.set_nonblocking(true).unwrap();
         let outcome = match stream.connect_ex(addr, b"x") {
-            Ok(()) => poll_until_connected(&stream).err(),
-            Err(error) if is_pending(&error) => poll_until_connected(&stream).err(),
+            Ok(true) => None, // synchronous failure would have errored above
+            Ok(false) => poll_until_connected(&stream).err(),
             Err(error) => Some(error),
         };
         assert!(
@@ -1075,5 +1236,116 @@ mod socket_tests {
             !error.to_string().contains("IP_UNICAST_IF"),
             "the bind must not fail on a real adapter: {error}"
         );
+    }
+
+    /// The TFO dial delivers the early data through ConnectEx and the
+    /// adopted stream carries the payload both ways (срез 12-40d —
+    /// the full sequence end-to-end on the live host: the server side
+    /// reads the early bytes the kernel sent with the SYN).
+    #[test]
+    fn dial_tfo_delivers_the_early_data() {
+        let listener = TcpListener::bind(("127.0.0.1", loopback_port())).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 32];
+            let read = conn.read(&mut buffer).unwrap();
+            assert!(read > 0, "the server must read the early data");
+            let early = buffer[..read].to_vec();
+            conn.write_all(b"echo").unwrap();
+            // Ждём обычный трафик клиента до закрытия (иначе RST на
+            // записи — гонка закрытия, не дефект диала).
+            let mut ping = [0u8; 4];
+            let _ = conn.read(&mut ping);
+            early
+        });
+        let stream = dial_tfo(
+            addr,
+            b"early-bytes",
+            None,
+            true,
+            Instant::now() + POLL_BUDGET,
+        )
+        .unwrap();
+        // Early data уже отправлена ядром (ConnectEx) — обычный
+        // трафик идёт поверх установленного соединения.
+        let mut adopted = stream;
+        adopted.set_nonblocking(false).unwrap();
+        let mut echoed = [0u8; 4];
+        adopted.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"echo");
+        adopted.write_all(b"ping").unwrap();
+        let received = server.join().unwrap();
+        assert_eq!(received, b"early-bytes");
+    }
+
+    /// The EMPTY early-data shape rides the PLAIN connect sequence
+    /// (the reference gate — `tfo.go:178-181`: `len(b) == 0` dials
+    /// plainly; no ConnectEx, no wildcard bind requirement).
+    #[test]
+    fn dial_tfo_empty_early_data_rides_the_plain_path() {
+        let listener = TcpListener::bind(("127.0.0.1", loopback_port())).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 16];
+            let read = conn.read(&mut buffer).unwrap();
+            conn.write_all(&buffer[..read]).unwrap();
+        });
+        let stream = dial_tfo(addr, b"", None, true, Instant::now() + POLL_BUDGET).unwrap();
+        let mut adopted = stream;
+        adopted.set_nonblocking(false).unwrap();
+        adopted.write_all(b"plain").unwrap();
+        let mut echoed = [0u8; 5];
+        adopted.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"plain");
+        server.join().unwrap();
+    }
+
+    /// The TFO dial to a refused port PROPAGATES the failure (the
+    /// `Fallback=false` parity — `component/dialer/tfo.go:130`; no
+    /// silent plain fallback).
+    #[test]
+    fn dial_tfo_to_a_refused_port_errors() {
+        let port = loopback_port();
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener); // the port now refuses
+        let error = dial_tfo(
+            addr,
+            b"x",
+            None,
+            true,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect_err("the refused connect must propagate");
+        assert!(
+            error.raw_os_error().is_some() || error.kind() == std::io::ErrorKind::TimedOut,
+            "the propagation shape: {error}"
+        );
+    }
+
+    /// The tfo+interface-name COMBINATION over a NON-GLOBAL destination
+    /// rides the guard path (the loopback never binds —
+    /// `bind_windows.go:42`): even an out-of-range interface index
+    /// succeeds because the bind step is skipped entirely.
+    #[test]
+    fn dial_tfo_skips_the_interface_bind_for_a_non_global_destination() {
+        let listener = TcpListener::bind(("127.0.0.1", loopback_port())).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            drop(conn);
+        });
+        let stream = dial_tfo(
+            addr,
+            b"x",
+            Some(u32::MAX),
+            true,
+            Instant::now() + POLL_BUDGET,
+        )
+        .unwrap();
+        drop(stream);
+        server.join().unwrap();
     }
 }

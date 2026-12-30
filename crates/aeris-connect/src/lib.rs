@@ -2018,26 +2018,24 @@ pub(crate) async fn dial_transport(
     {
         return Err(ConnectError::Unsupported("shadow-tls network"));
     }
-    // C7 12-40c: порядок — резолв (фильтр семейств `ip-version`) →
+    // C7 12-40c/12-40d: порядок — резолв (фильтр семейств `ip-version`) →
     // резолв индекса интерфейса (ошибка пропагирует: тихого
     // разбинженного фолбэка нет — форма эталона `ErrIfaceNotFound`) →
-    // цикл адресов (привязанный диал — `connect_tcp_bound`, инертный —
-    // `connect_tcp`; учёт capacity/таймаутов одинаков).
+    // цикл адресов (единый хелпер: инертный — `connect_tcp`, привязанный —
+    // `connect_tcp_bound`, `tfo` — отложенный `connect_tcp_tfo`; учёт
+    // capacity/таймаутов одинаков).
     let addrs = resolve_server(server, port, dial.ip_version).await?;
     let bind_index = basic_dial::resolve_bind_index(dial)?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
-        let connected = match bind_index {
-            Some(if_index) => transport.connect_tcp_bound(addr, if_index).await,
-            None => transport.connect_tcp(addr).await,
-        };
-        let stream = match connected {
-            Ok(conn) => conn.into_stream(),
-            Err(err) => {
-                last_err = Some(ConnectError::Transport(err));
-                continue;
-            }
-        };
+        let stream =
+            match basic_dial::connect_transport_stream(transport, addr, dial, bind_index).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    last_err = Some(ConnectError::Transport(err));
+                    continue;
+                }
+            };
         // A7-3: shadow-tls v2 — камуфляжный хендшейк через tee-хеш,
         // затем V2Stream app-data фрейминг принимает роль TLS-стрима
         // (паритет `DialContextConn` case 2: `newHashReadConn` →

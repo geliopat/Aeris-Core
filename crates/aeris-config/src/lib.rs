@@ -1683,8 +1683,8 @@ impl ConfigDocument {
             // the helper docs above). Null reads as NOT SET (D-66 п.1).
             // Consumption: ip-version rides resolve_server (12-40c),
             // interface-name rides the TCP dial sites via the
-            // connect_node_stream helper (12-40c); tfo is REPORTED as
-            // deferred until 12-40d; routing-mark and mptcp carry honest
+            // connect_node_stream helper (12-40c); tfo rides the lazy
+            // early-data wrapper (12-40d); routing-mark and mptcp carry honest
             // warnings / no-op (aeris-core node composition).
             weak_bool_field(p, "tfo", "proxies[].tfo")?;
             weak_bool_field(p, "mptcp", "proxies[].mptcp")?;

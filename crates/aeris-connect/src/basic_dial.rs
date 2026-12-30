@@ -13,9 +13,14 @@
 //!   TCP-диал-сайтами через [`connect_node_stream`] и
 //!   `aeris-transport::Transport::connect_tcp_bound`. QUIC/WG-UDP
 //!   поверхности — документированный разрыв (решение C7);
-//! - `tfo` — TCP Fast Open: ПАРСИНГ здесь, консумпция — с ленивой
-//!   early-data обёрткой (срез 12-40d); слой композиции REPORT-ит
-//!   отложение Meanwhile;
+//! - `tfo` — TCP Fast Open: ПАРСИНГ здесь, консумпция — ленивой
+//!   early-data обёрткой (срез 12-40d): прямые REALITY-сайты получают
+//!   [`NodeStream::Tfo`] (`aeris_transport::LazyTfoStream` — диал
+//!   отложен до первого Write, байты записи едут early-данными
+//!   ConnectEx — паритет mihomo `component/dialer/tfo.go`),
+//!   транспортные сайты — `Transport::connect_tcp_tfo`. Гейт хоста
+//!   `supports_tfo()` (Win<1607 — тихий no-op: инертный путь);
+//!   гейт-решение C7 (ошибки пропагируют, `Fallback=false` паритет);
 //! - `mptcp` — тихий no-op (решение C7 — ни механизма на Windows, ни
 //!   предупреждения);
 //! - `routing-mark` — консумируется честным предупреждением слоя
@@ -41,7 +46,11 @@
 use serde_json::Value;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::ConnectError;
 
@@ -133,7 +142,8 @@ pub struct DialOptions {
     pub ip_version: IpVersion,
     /// `interface-name` (бинд `IP_UNICAST_IF`; `None` — не задан/пуст).
     pub interface_name: Option<String>,
-    /// `tfo` (консумпция — срез 12-40d; REPORT-отложение).
+    /// `tfo` (консумпция — срез 12-40d: ленивая early-data обёртка
+    /// [`NodeStream::Tfo`] / `Transport::connect_tcp_tfo`).
     pub tfo: bool,
     /// `mptcp` (тихий no-op — решение C7).
     pub mptcp: bool,
@@ -160,13 +170,74 @@ impl DialOptions {
     }
 
     /// Требует ли диал raw-пути winsock-границы (активен бинд
-    /// интерфейса). TFO здесь инертен (консумпция — срез 12-40d);
-    /// mptcp — тихий no-op; routing-mark — предупреждение композиции.
+    /// интерфейса). TFO здесь инертен (консумпция — ленивая обёртка,
+    /// док модуля); mptcp — тихий no-op; routing-mark — предупреждение
+    /// композиции.
     #[must_use]
     pub fn requires_raw_dial(&self) -> bool {
         self.interface_name.is_some()
     }
 }
+
+/// Нодный TCP-стрим с учётом диал-опций (C7 12-40d): инертный/
+/// привязанный путь — установленный сокет; `tfo` — отложенная
+/// ConnectEx-обёртка ([`aeris_transport::LazyTfoStream`]: диал
+/// Отложен до первого Write, байты записи едут early-данными —
+/// паритет mihomo `component/dialer/tfo.go` tfoConn).
+///
+/// I/O-поверхность делегируется (паритет-обёрток нет — один источник
+/// лени в [`aeris_transport`]); стрим `Send + Unpin` (дисциплина
+/// reality-пумпа: таск-кадр `'static`).
+pub(crate) enum NodeStream {
+    /// Установленный сокет (инертный/привязанный путь).
+    Established(tokio::net::TcpStream),
+    /// Ленивая TFO-обёртка (диал отложен до первого Write).
+    Tfo(aeris_transport::LazyTfoStream),
+}
+
+impl AsyncRead for NodeStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            NodeStream::Established(stream) => Pin::new(stream).poll_read(cx, buf),
+            NodeStream::Tfo(lazy) => Pin::new(lazy).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for NodeStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            NodeStream::Established(stream) => Pin::new(stream).poll_write(cx, buf),
+            NodeStream::Tfo(lazy) => Pin::new(lazy).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            NodeStream::Established(stream) => Pin::new(stream).poll_flush(cx),
+            NodeStream::Tfo(lazy) => Pin::new(lazy).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            NodeStream::Established(stream) => Pin::new(stream).poll_shutdown(cx),
+            NodeStream::Tfo(lazy) => Pin::new(lazy).poll_shutdown(cx),
+        }
+    }
+}
+
+// Все варианты — Unpin (сокет и ленивая обёртка); явный импл
+// документирует намерение (прецедент `RealityStream`).
+impl Unpin for NodeStream {}
 
 /// Индекс интерфейса для диал-опций (C7 12-40c): `None` — инертные
 /// опции; ошибка резолва имени ПРОПАГИРУЕТ (форма эталона
@@ -199,11 +270,16 @@ pub(crate) fn resolve_bind_index(dial: &DialOptions) -> Result<Option<u32>, Conn
     }
 }
 
-/// Нодный TCP-диал с учётом диал-опций (C7 12-40c): инертные опции —
-/// обычный tokio-коннект (побайтово идентично предсоровому пути);
-/// активный бинд интерфейса — последовательность winsock-границы
-/// ([`aeris_winsock::dial_bound`] на выделенном блокирующем потоке —
-/// сетка завершения привязанного диала блокирующая).
+/// Нодный TCP-диал с учётом диал-опций (C7 12-40c/12-40d):
+/// - `tfo` + гейт хоста — ленивая ConnectEx-обёртка [`NodeStream::Tfo`]
+///   (диал Отложен до первого Write; байты записи едут early-данными —
+///   паритет tfoConn; гейт `supports_tfo()`: Win<1607 тихий no-op →
+///   инертный путь);
+/// - инертные опции — обычный tokio-коннект (побайтово идентично
+///   предсоровому пути);
+/// - активный бинд интерфейса — последовательность winsock-границы
+///   ([`aeris_winsock::dial_bound`] на выделенном блокирующем потоке —
+///   сетка завершения привязанного диала блокирующая).
 ///
 /// Форма ошибки зеркалит диал-сайты: транспортные отказы несут
 /// [`aeris_transport::Error::Io`] с операцией Connect — вызывающие
@@ -212,10 +288,23 @@ pub(crate) fn resolve_bind_index(dial: &DialOptions) -> Result<Option<u32>, Conn
 pub(crate) async fn connect_node_stream(
     addr: SocketAddr,
     dial: &DialOptions,
-) -> Result<tokio::net::TcpStream, ConnectError> {
+) -> Result<NodeStream, ConnectError> {
+    // C7 tfo (12-40d): ленивая обёртка — диал Отложен до первого
+    // Write. tfo+interface-name: резолв индекса авансом (ошибка
+    // пропагирует — паритет фазы конфиг-диала эталона), сам бинд
+    // отложен до диала.
+    if dial.tfo && aeris_winsock::supports_tfo() {
+        let if_index = resolve_bind_index(dial)?;
+        return Ok(NodeStream::Tfo(aeris_transport::LazyTfoStream::new(
+            addr,
+            if_index,
+            Instant::now() + aeris_transport::LazyTfoStream::timeout(),
+        )));
+    }
     if !dial.requires_raw_dial() {
         return tokio::net::TcpStream::connect(addr)
             .await
+            .map(NodeStream::Established)
             .map_err(transport_io);
     }
     #[cfg(windows)]
@@ -235,7 +324,9 @@ pub(crate) async fn connect_node_stream(
         .await
         .map_err(|_| transport_io(io::Error::other("the bound dial task failed")))?
         .map_err(transport_io)?;
-        tokio::net::TcpStream::from_std(std_stream).map_err(transport_io)
+        tokio::net::TcpStream::from_std(std_stream)
+            .map(NodeStream::Established)
+            .map_err(transport_io)
     }
     #[cfg(not(windows))]
     {
@@ -243,6 +334,30 @@ pub(crate) async fn connect_node_stream(
             "interface-name (non-Windows hosts)",
         ))
     }
+}
+
+/// Транспортный нодный диал (C7 12-40d): инертный путь —
+/// `connect_tcp`/`connect_tcp_bound` + `into_stream` (учёт
+/// capacity/таймаутов транспорта); `tfo` + гейт хоста — отложенный
+/// `connect_tcp_tfo` (тип хендла сохранён — [`NodeStream`]-эквивалент
+/// на транспортный поверхности: `TcpStreamHandle` с ленивым ядром).
+///
+/// Форма ошибки — [`aeris_transport::Error`] (сайты сворачивают её в
+/// `last_err` цикла адресов).
+pub(crate) async fn connect_transport_stream(
+    transport: &aeris_transport::Transport,
+    addr: SocketAddr,
+    dial: &DialOptions,
+    bind_index: Option<u32>,
+) -> Result<aeris_transport::TcpStreamHandle, aeris_transport::Error> {
+    if dial.tfo && aeris_winsock::supports_tfo() {
+        return transport.connect_tcp_tfo(addr, bind_index).await;
+    }
+    let conn = match bind_index {
+        Some(if_index) => transport.connect_tcp_bound(addr, if_index).await?,
+        None => transport.connect_tcp(addr).await?,
+    };
+    Ok(conn.into_stream())
 }
 
 /// Транспортная форма ошибки диала (единая с диал-сайтами).

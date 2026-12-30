@@ -99,6 +99,42 @@ async fn tcp_round_trip_and_half_close_ipv6() {
     tcp_round_trip(loopback_v6()).await;
 }
 
+/// The lazy TFO connect via `Transport` (C7 tfo — срез 12-40d): the
+/// handle TYPE stays (`TcpStreamHandle`), the dial defers to the first
+/// write (the early data reaches the peer), and the capacity accounting
+/// holds (the permit is acquired at creation).
+#[tokio::test]
+async fn tcp_tfo_round_trip_over_loopback() {
+    let listener = TcpListener::bind(loopback()).await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut request = [0; 11];
+        stream.read_exact(&mut request).await.expect("request");
+        stream.write_all(b"echo").await.expect("echo");
+        // Ждём обычный трафик клиента до закрытия (иначе RST на
+        // записи — гонка закрытия, не дефект обёртки).
+        let mut tail = [0; 4];
+        let _ = stream.read(&mut tail).await;
+    });
+    let transport = Transport::new(settings()).expect("transport");
+    let mut handle = transport
+        .connect_tcp_tfo(address, None)
+        .await
+        .expect("tfo connect");
+    // peer_addr — цель диала известна авансом (строже честности
+    // эталонного пустого TCPAddr до диала).
+    assert_eq!(handle.peer_addr().expect("peer"), address);
+    // Первый Write триггерит отложенный диал: ранние данные доходят.
+    handle.write_all(b"early-bytes").await.expect("write");
+    let mut echoed = [0; 4];
+    handle.read_exact(&mut echoed).await.expect("read");
+    assert_eq!(&echoed, b"echo");
+    handle.write_all(b"ping").await.expect("write2");
+    drop(handle);
+    server.await.expect("server");
+}
+
 async fn tcp_round_trip(bind_address: SocketAddr) {
     let listener = TcpListener::bind(bind_address).await.expect("bind");
     let address = listener.local_addr().expect("address");

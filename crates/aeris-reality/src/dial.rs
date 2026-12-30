@@ -14,7 +14,8 @@
 //!
 //! # Solution: pump pattern (task + channels)
 //!
-//! [`reality_dial`] spawns a pump task that owns the TCP stream, the
+//! [`reality_dial`] spawns a pump task that owns the byte stream (the
+//! caller's dial result — a plain socket or the lazy TFO wrapper), the
 //! connection and its buffers in ONE stack frame (the task's own): it
 //! drives the handshake through [`crate::transport::reality_exchange`],
 //! then copies bytes between the [`crate::stream::RealityStream`]
@@ -71,7 +72,6 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::RealityConfig;
@@ -278,9 +278,13 @@ where
 /// drives the handshake on `tcp` and returns the owned duplex handle
 /// once the connection is live.
 ///
-/// The handshake runs on a spawned pump task (it owns the connection
-/// and its buffers — see the module docs). `config` is moved in (the
-/// task frame must be `'static`); `deadline` bounds the handshake only.
+/// Generic over the byte stream (C7 tfo — срез 12-40d: the lazy TFO
+/// wrapper rides the pump task unchanged — the pump owns whatever the
+/// caller dialed).
+///
+/// The handshake runs on a spawned pump task (it owns the stream and
+/// its buffers — see the module docs). `config` is moved in (the task
+/// frame must be `'static`); `deadline` bounds the handshake only.
 ///
 /// # Errors
 ///
@@ -288,11 +292,16 @@ where
 /// (config/seal errors, socket errors, timeouts, server alerts,
 /// certificate-HMAC mismatches). A pump-task panic surfaces as
 /// [`Error::Handshake`] (defensive; the copy loop has no unwraps).
-pub async fn reality_dial(
-    mut tcp: TcpStream,
+pub async fn reality_dial<S>(
+    mut tcp: S,
     config: RealityConfig,
     deadline: Instant,
-) -> Result<RealityTunnel, Error> {
+) -> Result<RealityTunnel, Error>
+where
+    // The pump task owns the stream: Send + 'static for the spawn;
+    // the I/O surface for the exchange drive.
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (to_peer, pump_pipe) = tokio::io::duplex(WRITE_BUFFER_BYTES);
     let (from_peer_tx, from_peer_rx) = mpsc::channel(READ_QUEUE_CAPACITY);
     let (hs_tx, hs_rx) = oneshot::channel::<Result<(), Error>>();

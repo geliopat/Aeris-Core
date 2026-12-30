@@ -32,18 +32,19 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use torajs_tls::client::Connection;
 
 use crate::transport::RealityVerifier;
 
-/// Adapter over a live REALITY connection + its TCP stream.
+/// Adapter over a live REALITY connection + its byte stream.
 ///
 /// Borrows both from the [`crate::transport::reality_exchange`] closure frame;
-/// the adapter must not outlive the closure's `'d` region.
-pub struct RealityStream<'d, 'a, 'b> {
+/// the adapter must not outlive the closure's `'d` region. Generic over
+/// the stream (C7 tfo — срез 12-40d: the lazy TFO wrapper rides the
+/// record layer unchanged).
+pub struct RealityStream<'d, 'a, 'b, S> {
     conn: &'d mut Connection<'a, 'b, RealityVerifier>,
-    tcp: &'d mut TcpStream,
+    tcp: &'d mut S,
     /// Decrypted bytes waiting to be consumed by the reader.
     read_buf: Vec<u8>,
     read_pos: usize,
@@ -52,14 +53,14 @@ pub struct RealityStream<'d, 'a, 'b> {
     write_pos: usize,
 }
 
-impl RealityStream<'_, '_, '_> {
-    /// Wrap a live REALITY connection and its TCP stream. Lifetimes are
+impl<'d, 'a, 'b, S> RealityStream<'d, 'a, 'b, S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    /// Wrap a live REALITY connection and its stream. Lifetimes are
     /// explicit: `Connection` is invariant in its own parameters, so the
     /// adapter must name them to borrow without coercion.
-    pub fn new<'d, 'a, 'b>(
-        conn: &'d mut Connection<'a, 'b, RealityVerifier>,
-        tcp: &'d mut TcpStream,
-    ) -> RealityStream<'d, 'a, 'b> {
+    pub fn new(conn: &'d mut Connection<'a, 'b, RealityVerifier>, tcp: &'d mut S) -> Self {
         RealityStream {
             conn,
             tcp,
@@ -78,8 +79,9 @@ impl RealityStream<'_, '_, '_> {
             return Poll::Ready(Ok(0));
         }
         let remaining = &self.write_pending[self.write_pos..];
-        // TcpStream is Unpin; Pin::new keeps the poll receiver legitimate.
-        let written = match std::pin::Pin::new(&mut *self.tcp).poll_write(cx, remaining) {
+        // The stream is Unpin (the bound); Pin::new keeps the poll
+        // receiver legitimate.
+        let written = match Pin::new(&mut *self.tcp).poll_write(cx, remaining) {
             Poll::Ready(Ok(0)) => {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
@@ -159,7 +161,16 @@ impl RealityStream<'_, '_, '_> {
     }
 }
 
-impl AsyncRead for RealityStream<'_, '_, '_> {
+// Именованные лайфтаймы + точечный allow: три элидируемых `'_` в
+// заголовке impl НЕ парсятся rustc (E0107 — off-by-one счётчика
+// `'_`; репродукция подтверждена на минимальном кейсе), а
+// `elidable_lifetime_names` — ложное срабатывание ровно из-за
+// бага компилятора (элизия невозможна).
+#[allow(clippy::elidable_lifetime_names)]
+impl<'d, 'a, 'b, S> AsyncRead for RealityStream<'d, 'a, 'b, S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -188,7 +199,13 @@ impl AsyncRead for RealityStream<'_, '_, '_> {
     }
 }
 
-impl AsyncWrite for RealityStream<'_, '_, '_> {
+// См. allow-обоснование у `AsyncRead`-импла выше (баг парсера
+// `'_` в заголовке impl).
+#[allow(clippy::elidable_lifetime_names)]
+impl<'d, 'a, 'b, S> AsyncWrite for RealityStream<'d, 'a, 'b, S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -267,4 +284,5 @@ impl AsyncWrite for RealityStream<'_, '_, '_> {
 
 // All fields are references and Vecs — the adapter is Unpin by construction;
 // the explicit impl documents the intent and keeps `get_mut` legitimate.
-impl Unpin for RealityStream<'_, '_, '_> {}
+#[allow(clippy::elidable_lifetime_names)]
+impl<'d, 'a, 'b, S> Unpin for RealityStream<'d, 'a, 'b, S> {}
