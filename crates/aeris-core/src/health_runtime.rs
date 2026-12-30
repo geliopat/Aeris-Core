@@ -46,14 +46,20 @@
 //!   The injection point: `prober` is a `tick` argument (per-call
 //!   injection — the seam stays object-safe).
 //! - **`unified-delay` консумпция — вместе с прод-пробером (12-43c
-//!   N2, граница-док)**: точка консумпции эталона — ВТОРАЯ тёплая
-//!   проба прод-хелс-замера (`mihomo adapter/adapter.go:259-274` —
-//!   после первого успешного диала проба «прогревает» задержку и
-//!   берёт UNIFIED (минимальную) из двух замеров). Прод-пайна
+//!   N2, граница-док + решение владельца 31.12 «заранее как
+//!   провод»**): точка консумпции эталона — ВТОРАЯ тёплая проба
+//!   прод-хелс-замера (`mihomo adapter/adapter.go:259-274` — после
+//!   первого успешного диала проба «прогревает» задержку и берёт
+//!   UNIFIED (минимальную) из двух замеров). Прод-пайна
 //!   [`UrlProber`] в Aeris ОТСУТСТВУЕТ (граница выше — P3-E
 //!   композиция), поэтому в 12-43c ключ гейтнут + аксессорен
-//!   (`ConfigDocument::unified_delay`), консумпция приедет с
-//!   прод-пробером (P-очередь: «консумпция unified-delay в P3-E»).
+//!   (`ConfigDocument::unified_delay`) + заранее заведён в
+//!   REPORTED-словарь aeris-core (`general_config::
+//!   INERT_TOP_LEVEL_KEYS`) как «провод» под фичу (прецедент N6 —
+//!   семейство контроллера): честная видимость до появления
+//!   прод-пробера (AGENTS §3 — тихих потерь нет). Консумпция
+//!   приедет с прод-пробером (P-очередь: «консумпция
+//!   unified-delay в P3-E»).
 //! - **The fan-out limit 10 is the production prober's internal concern**
 //!   (the reference `errgroup.SetLimit(10)` lives INSIDE `check()` —
 //!   `adapter/provider/healthcheck.go:131-132`, not in the ticker): the

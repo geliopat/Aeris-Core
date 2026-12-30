@@ -97,6 +97,12 @@ pub enum GeneralWarning {
 /// (aeris-connect `DialPolicy::default_interface`: нодный диал без
 /// собственного `interface-name` берёт верхнеуровневый; пустая
 /// строка ИЕРТИЧНА — паритет `!= ""`, `dialer.go:106/163`).
+/// **12-43c N2 (решение владельца 31.12 — «заранее как провод»):**
+/// `unified-delay` — «провод» под фичу (прецедент N6-контроллер):
+/// точка консумпции эталона (вторая тёплая проба прод-хелс-замера,
+/// `adapter/adapter.go:259-274`) живёт в P3-E композиции прод-проб
+/// (`health_runtime` Boundaries); до её появления ключ виден в
+/// инерт-отчёте честно (AGENTS §3 — тихих потерь нет).
 /// Фиксированный порядок — порядок эмиссии детерминирован.
 const INERT_TOP_LEVEL_KEYS: &[&str] = &[
     "mode",
@@ -126,6 +132,10 @@ const INERT_TOP_LEVEL_KEYS: &[&str] = &[
     "inbound-tfo",
     "inbound-mptcp",
     "routing-mark",
+    // 12-43c N2 «провод» (решение владельца 31.12): консумпция —
+    // с прод-пробером P3-E (вторая тёплая проба эталона,
+    // `adapter/adapter.go:259-274`); до этого ключ виден честно.
+    "unified-delay",
 ];
 
 /// TUN-D2 словарь: под-ключи `profile` БЕЗ рантайм-консумпции
@@ -383,6 +393,7 @@ mod tests {
              external-controller-routing-mark: 1\n\
              external-doh-server: https://example.invalid/doh\n\
              routing-mark: 1\n\
+             unified-delay: true\n\
              profile:\n\
              \x20 store-selected: true\n\
              \x20 store-fake-ip: false\n\
@@ -425,9 +436,10 @@ mod tests {
              \x20 processors-per-channel: 2\n";
         let document = document_of(source);
         let warnings = report_inert_keys(&document);
-        // 27 верхних + 2 profile + 35 tun = 64 (`interface-name`
-        // консумируется 12-43c N6/F — вне словаря).
-        assert_eq!(warnings.len(), 64);
+        // 28 верхних + 2 profile + 35 tun = 65 (`interface-name`
+        // консумируется 12-43c N6/F — вне словаря; `unified-delay`
+        // — «провод под фичу» 12-43c N2, в словаре).
+        assert_eq!(warnings.len(), 65);
         // Точный порядок — словарь.
         let expected_keys: Vec<&str> = INERT_TOP_LEVEL_KEYS
             .iter()
@@ -444,12 +456,12 @@ mod tests {
             };
             assert_eq!(key, expected);
         }
-        // Null-значение ключа словаря — БЕЗ предупреждения (64 - 1).
+        // Null-значение ключа словаря — БЕЗ предупреждения (65 - 1).
         let source = source.replace("gso: true", "gso: null");
         let document = document_of(&source);
         let warnings = report_inert_keys(&document);
         assert!(!warnings.contains(&GeneralWarning::UnmappedTunKey { key: "tun.gso" }));
-        assert_eq!(warnings.len(), 63);
+        assert_eq!(warnings.len(), 64);
     }
 
     #[test]

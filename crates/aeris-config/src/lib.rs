@@ -1302,8 +1302,12 @@ impl ConfigDocument {
     /// false (config.go:497). ГРАНИЦА консумпции: точка — вторая тёплая
     /// проба прод-хелс-замера (mihomo `adapter/adapter.go:259-274`),
     /// которая живёт в прод-композиции проб (P3-E — граница
-    /// `health_runtime`); в 12-43c ключ гейтнут + аксессорен (консумпция
-    /// — с прод-пробером). [`ConfigDocument::check`] must run first.
+    /// `health_runtime`); в 12-43c ключ гейтнут + аксессорен +
+    /// заранее заведён в REPORTED-словарь aeris-core как «провод» под
+    /// фичу (решение владельца 31.12 — «заранее как провод»: честная
+    /// видимость до появления прод-пробера; консумпция — с
+    /// прод-пробером, P-очередь). [`ConfigDocument::check`] must run
+    /// first.
     pub fn unified_delay(&self) -> Option<bool> {
         self.parsed.get("unified-delay").and_then(Value::as_bool)
     }
