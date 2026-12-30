@@ -300,6 +300,7 @@ fn full_composition_on_real_host() {
         has_v6: false,
         transport_app_id: &TRANSPORT_APP,
         excluded_app_ids: &[],
+        strict_wfp: false,
     });
     let mut wfp_session = WfpRuntimeSession::new("AerisSessionGate");
 

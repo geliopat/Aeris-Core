@@ -1393,6 +1393,7 @@ mod tests {
             has_v6: false,
             transport_app_id: &[0xA5; 8],
             excluded_app_ids: &[],
+            strict_wfp: false,
         });
         assert!(wfp.persistent);
     }

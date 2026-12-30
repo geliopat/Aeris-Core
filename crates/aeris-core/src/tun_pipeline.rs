@@ -326,7 +326,18 @@ pub fn route_target(
         return RouteOutcome::Direct;
     };
     let mut visited = Vec::new();
-    resolve_route_target_inner(groups, health, now_ms, decision.target, &mut visited)
+    // 12-43b P11 (паритет mihomo `loadbalance.go:199/:227`
+    // `keyOf(metadata)`): метаданные маршрута ЕДУТ в контекст выборки
+    // каждого уровня — пустой `SelectionContext` хешировал `""`
+    // (константа) и все потоки липли к ОДНОМУ участнику.
+    resolve_route_target_inner(
+        groups,
+        health,
+        now_ms,
+        decision.target,
+        &mut visited,
+        Some(md),
+    )
 }
 
 /// The named-target resolution core (срез 12-38b, D13 — public
@@ -342,7 +353,10 @@ pub fn resolve_route_target(
     target: &str,
 ) -> RouteOutcome {
     let mut visited = Vec::new();
-    resolve_route_target_inner(groups, health, now_ms, target, &mut visited)
+    // 12-43b P11: именованный путь (DNS-эндпоинт-роутер) — без
+    // метаданных соединения: контекст выборки остаётся пустым
+    // (решение владельца 31.12: `None` для этого пути).
+    resolve_route_target_inner(groups, health, now_ms, target, &mut visited, None)
 }
 
 /// The reserved-spelling membership check (срез 12-38b, D13): the DNS
@@ -384,6 +398,7 @@ fn resolve_route_target_inner(
     now_ms: u64,
     target: &str,
     visited: &mut Vec<String>,
+    md: Option<&Metadata>,
 ) -> RouteOutcome {
     // The reserved spellings precede every expansion (ROUTE-02).
     if let Some(outcome) = builtin_outcome(target) {
@@ -406,12 +421,36 @@ fn resolve_route_target_inner(
         let group = groups
             .get_mut(target)
             .expect("the existence check holds the same set");
-        let ctx = SelectionContext::new(now_ms);
+        // 12-43b P11: контекст выборки несёт метаданные маршрута
+        // (рекурсия — тот же контекст на каждом уровне).
+        let ctx = selection_context(now_ms, md);
         group.select(health, &ctx, true).name
     };
-    let outcome = resolve_route_target_inner(groups, health, now_ms, &selected, visited);
+    let outcome = resolve_route_target_inner(groups, health, now_ms, &selected, visited, md);
     visited.pop();
     outcome
+}
+
+/// The selection context of one resolution level (12-43b P11 —
+/// паритет mihomo `loadbalance.go:199/:227` `keyOf(metadata)` /
+/// `getKeyWithSrcAndDst`): the routing metadata rides the context —
+/// `Host` (домен или IP-литерал), `SrcIP`, `DstIP`. `None` — путь без
+/// метаданных соединения (именованный DNS-эндпоинт-резолв): контекст
+/// остаётся пустым (ключ выборки — дефолт-форма).
+fn selection_context<'a>(now_ms: u64, md: Option<&'a Metadata>) -> SelectionContext<'a> {
+    let mut ctx = SelectionContext::new(now_ms);
+    if let Some(md) = md {
+        if let Some(host) = md.domain() {
+            ctx = ctx.with_host(host);
+        }
+        if let Some(ip) = md.src_ip() {
+            ctx = ctx.with_src_ip(ip);
+        }
+        if let Some(ip) = md.dst_ip() {
+            ctx = ctx.with_dst_ip(ip);
+        }
+    }
+    ctx
 }
 
 /// A dialled TCP proxy session (the injectable dialer's product).
@@ -985,8 +1024,25 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// (the `drop`/`pipeline` actions install nothing — the inert
     /// default keeps the behavior unchanged).
     pub fn with_excluded_direct(mut self, plan: ExcludedDirectPlan) -> Self {
-        self.excluded_direct = plan;
+        self.set_excluded_direct(plan);
         self
+    }
+
+    /// Install the excluded-direct plan MUTABLY (12-43b V1 — D-58
+    /// шов живого пути): сессия-оркестратор ([`WorkerSession::
+    /// bind_excluded_direct`]) ставит план ПОСЛЕ композиции — тот же
+    /// гейт действия (только `direct`), та же форма плана; билдер
+    /// [`Pipeline::with_excluded_direct`] делегирует сюда.
+    pub fn set_excluded_direct(&mut self, plan: ExcludedDirectPlan) {
+        self.excluded_direct = plan;
+    }
+
+    /// The installed excluded-direct plan (диагностический аксессор
+    /// — прецедент [`Pipeline::dpi_plane`]): тесты и отчётность
+    /// читают форму плана (инертный дефолт ничего не покрывает).
+    #[must_use]
+    pub fn excluded_direct(&self) -> &ExcludedDirectPlan {
+        &self.excluded_direct
     }
 
     /// Install the live consumption seams (12-12-i — срез стадии 4):
@@ -2210,7 +2266,9 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aeris_routing::{ChainRule, GroupKind, GroupSet, GroupSpec, RuleProviderSet, RuleSource};
+    use aeris_routing::{
+        ChainRule, GroupKind, GroupSet, GroupSpec, LoadBalanceStrategy, RuleProviderSet, RuleSource,
+    };
     use aeris_tun::{EnqueueOutcome, IssError, IssSource, TcpTerminationProfile, TimeSource};
     use std::cell::RefCell;
     use std::collections::{BTreeMap, VecDeque};
@@ -2401,6 +2459,132 @@ mod tests {
             vec!["member-a".to_owned(), "member-b".to_owned()],
         )])
         .expect("groups compile")
+    }
+
+    // ===== 12-43b P11: метаданные маршрута едут в контекст выборки =====
+
+    /// A consistent-hashing load-balance group with four members (the
+    /// default strategy — `GroupSpec::new` без явного strategy).
+    fn groups_with_consistent_hashing() -> GroupSet {
+        GroupSet::compile(&[GroupSpec::new(
+            "balance-group",
+            GroupKind::LoadBalance,
+            vec![
+                "member-a".to_owned(),
+                "member-b".to_owned(),
+                "member-c".to_owned(),
+                "member-d".to_owned(),
+            ],
+        )])
+        .expect("groups compile")
+    }
+
+    /// One resolution pass of the balance group (the inner resolver —
+    /// тот же шов, что прод-путь `route_target`).
+    fn resolve_balance_once(
+        groups: &mut GroupSet,
+        health: &MemberHealthTable,
+        md: Option<&Metadata>,
+    ) -> RouteOutcome {
+        let mut visited = Vec::new();
+        resolve_route_target_inner(groups, health, 0, "balance-group", &mut visited, md)
+    }
+
+    #[test]
+    fn consistent_hashing_spreads_over_distinct_routing_metadata() {
+        // P11 до фикса: пустой контекст хешировал константу (`""`) —
+        // ВСЕ потоки липли к ОДНОМУ участнику. После фикса: ключ
+        // выводится из метаданных (DstIP) — разные назначения
+        // РАСПРЕДЕЛЯЮТСЯ по членам группы (паритет mihomo
+        // `loadbalance.go` `keyOf(metadata)`).
+        let health = MemberHealthTable::new();
+        let mut groups = groups_with_consistent_hashing();
+        let mut seen = std::collections::BTreeSet::new();
+        for last in 1u8..=32 {
+            let md = Metadata::new().with_dst_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, last)));
+            match resolve_balance_once(&mut groups, &health, Some(&md)) {
+                RouteOutcome::Proxy(name) => {
+                    seen.insert(name);
+                }
+                other => panic!("the member resolves to a proxy: {other:?}"),
+            }
+        }
+        assert!(
+            seen.len() >= 2,
+            "distinct destinations must spread over members: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn consistent_hashing_is_sticky_per_routing_metadata() {
+        // Тот же ключ (метаданные) — тот же участник (консистентный
+        // хеш: повторный резолв детерминирован).
+        let health = MemberHealthTable::new();
+        let mut groups = groups_with_consistent_hashing();
+        let md = Metadata::new().with_dst_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        let first = resolve_balance_once(&mut groups, &health, Some(&md));
+        for _ in 0..8 {
+            assert_eq!(
+                resolve_balance_once(&mut groups, &health, Some(&md)),
+                first,
+                "the same metadata must keep the same member"
+            );
+        }
+    }
+
+    #[test]
+    fn sticky_sessions_spread_over_distinct_sources() {
+        // sticky-sessions ключ — `getKeyWithSrcAndDst` (src+dst):
+        // разные источники при одном назначении РАСПРЕДЕЛЯЮТСЯ
+        // (P11 — контекст несёт SrcIP/DstIP).
+        let health = MemberHealthTable::new();
+        let mut groups = GroupSet::compile(&[GroupSpec::new(
+            "balance-group",
+            GroupKind::LoadBalance,
+            vec![
+                "member-a".to_owned(),
+                "member-b".to_owned(),
+                "member-c".to_owned(),
+                "member-d".to_owned(),
+            ],
+        )
+        .with_strategy(LoadBalanceStrategy::StickySessions)])
+        .expect("groups compile");
+        let mut seen = std::collections::BTreeSet::new();
+        for last in 1u8..=32 {
+            let md = Metadata::new()
+                .with_src_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)))
+                .with_dst_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+            match resolve_balance_once(&mut groups, &health, Some(&md)) {
+                RouteOutcome::Proxy(name) => {
+                    seen.insert(name);
+                }
+                other => panic!("the member resolves to a proxy: {other:?}"),
+            }
+        }
+        assert!(
+            seen.len() >= 2,
+            "distinct sources must spread over members: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn the_named_dns_path_keeps_the_empty_context() {
+        // Решение владельца 31.12: `resolve_route_target` (DNS-
+        // эндпоинт-роутер) — путь БЕЗ метаданных соединения: контекст
+        // пуст, ключ выборки — дефолт-форма (константа → один и тот
+        // же участник на все вызовы; распределения НЕТ — это и есть
+        // задокументированная форма пути).
+        let health = MemberHealthTable::new();
+        let mut groups = groups_with_consistent_hashing();
+        let first = resolve_route_target(&mut groups, &health, 0, "balance-group");
+        for _ in 0..8 {
+            assert_eq!(
+                resolve_route_target(&mut groups, &health, 0, "balance-group"),
+                first,
+                "the metadata-free path stays deterministic"
+            );
+        }
     }
 
     // ===== Fake dialer =====

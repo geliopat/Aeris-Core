@@ -174,12 +174,28 @@ where
     X: DirectDialer,
     H: crate::dns_pipeline::DnsHostLookup,
 {
+    match excluded_plan_for(wiring) {
+        Some(plan) => pipeline.with_excluded_direct(plan),
+        None => pipeline,
+    }
+}
+
+/// The plan FORM for the resolved exclusion action (12-43b V1 —
+/// D-58): `Some(plan)` ONLY for `tun.route-exclude-action: direct`
+/// (the wiring snapshot carries the resolved action + the family-split
+/// exclusion lists); `drop`/`pipeline` yield `None` (the action gate
+/// rides the form BY CONSTRUCTION — [`bind_excluded_direct`] and the
+/// live-session path [`WorkerSession::bind_excluded_direct`]
+/// (crate::worker_session) consume the SAME shape — один гейт, одна
+/// форма плана, две точки установки).
+#[must_use]
+pub fn excluded_plan_for(wiring: &TunWiring) -> Option<ExcludedDirectPlan> {
     match wiring.route_exclude_action {
-        RouteExcludeAction::Direct => pipeline.with_excluded_direct(ExcludedDirectPlan::new(
+        RouteExcludeAction::Direct => Some(ExcludedDirectPlan::new(
             wiring.route_exclude_addresses_v4.clone(),
             wiring.route_exclude_addresses_v6.clone(),
         )),
-        RouteExcludeAction::Drop | RouteExcludeAction::Pipeline => pipeline,
+        RouteExcludeAction::Drop | RouteExcludeAction::Pipeline => None,
     }
 }
 

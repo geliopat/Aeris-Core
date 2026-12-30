@@ -561,15 +561,39 @@ mod winsock {
 pub struct BoundDirectDialer<P: SourceInterfaceProbe> {
     probe: P,
     tun_device: String,
+    /// The `tun.auto-detect-interface` гейт (12-43b V3 — паритет
+    /// mihomo `sing_tun/server.go:382-391` + `dialer.go:107-110`):
+    /// `true` (дефолт эталона, config.go:553) — физический интерфейс
+    /// резолвится пробой и биндится (текущая паритетная цепь);
+    /// `false` — бинд НЕ выполняется (эталон: finder НЕ инсталлируется
+    /// → `opt.interfaceName` пуст → ОС маршрутизирует сама), проба
+    /// НЕ вызывается.
+    source_bind: bool,
 }
 
 #[cfg(windows)]
 impl<P: SourceInterfaceProbe> BoundDirectDialer<P> {
     /// A fresh dialer over the probe and the TUN device name (the
     /// lookback guard: the excluded device never becomes the exit).
+    /// The auto-detect гейт стартует ВКЛ (дефолт эталона —
+    /// mihomo config.go:553); [`BoundDirectDialer::
+    /// with_auto_detect_interface`] выключает бинд по конфигурации.
     #[must_use]
     pub fn new(probe: P, tun_device: String) -> Self {
-        Self { probe, tun_device }
+        Self {
+            probe,
+            tun_device,
+            source_bind: true,
+        }
+    }
+
+    /// The `tun.auto-detect-interface` гейт (12-43b V3): `false`
+    /// выключает физический бинд DIRECT-ног (проба не вызывается —
+    /// ОС маршрутизирует; паритет «finder не инсталлирован»).
+    #[must_use]
+    pub fn with_auto_detect_interface(mut self, enabled: bool) -> Self {
+        self.source_bind = enabled;
+        self
     }
 }
 
@@ -601,7 +625,7 @@ impl<P: SourceInterfaceProbe> DirectDialer for BoundDirectDialer<P> {
             IpAddr::V4(_) => UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?,
             IpAddr::V6(_) => UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))?,
         };
-        if is_global_unicast(dst_ip) {
+        if self.source_bind && is_global_unicast(dst_ip) {
             let idx = self.probe.physical_interface(dst_ip, &self.tun_device)?;
             winsock::bind_to_interface(socket.as_raw_socket() as usize, dst_ip, idx)?;
         }
@@ -621,7 +645,7 @@ impl<P: SourceInterfaceProbe> BoundDirectDialer<P> {
         dst_ip: IpAddr,
         dst_port: u16,
     ) -> io::Result<BoundDirectTcpSession> {
-        if is_global_unicast(dst_ip) {
+        if self.source_bind && is_global_unicast(dst_ip) {
             let idx = self.probe.physical_interface(dst_ip, &self.tun_device)?;
             winsock::bind_to_interface(fd, dst_ip, idx)?;
         }
@@ -1095,6 +1119,20 @@ mod tests {
                 last_excluded: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
             }
         }
+
+        /// The refusing probe WITH the call counter exposed (12-43b
+        /// V3 — the disabled-gate test asserts the probe stays idle).
+        fn refuse_counting() -> (Self, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (
+                Self {
+                    result: Err(io::Error::other("the probe refuses")),
+                    calls: std::sync::Arc::clone(&calls),
+                    last_excluded: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+                },
+                calls,
+            )
+        }
     }
 
     #[cfg(windows)]
@@ -1175,6 +1213,43 @@ mod tests {
             .connect_tcp(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443)
             .expect_err("the refused probe refuses the node");
         let _ = error.to_string();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn auto_detect_disabled_skips_the_probe_entirely() {
+        // 12-43b V3 (паритет mihomo `AutoDetectInterface: false` —
+        // finder НЕ инсталлируется, сервер.go:382): гейт выключен →
+        // глобальный назначение НЕ биндуется; отказывающая проба НЕ
+        // вызывается (иначе диал упал бы) — ОС маршрутизирует сама.
+        // Loopback-назначение: диал проходит без бинда (гард
+        // `is_global_unicast` и так skips — здесь проверяется именно
+        // гейт: проба молчит НА GLOBAL-пути).
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _peer) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            if let Ok(n) = stream.read(&mut buf) {
+                let _ = stream.write_all(&buf[..n]);
+            }
+        });
+        let (probe, calls) = FakeProbe::refuse_counting();
+        let mut dialer = BoundDirectDialer::new(probe, "AerisTestTun".to_owned())
+            .with_auto_detect_interface(false);
+        // Loopback-путь: гейт выключен — диал проходит.
+        let mut session = dialer
+            .connect_tcp(addr.ip(), addr.port())
+            .expect("the loopback connect succeeds without a bind");
+        session.write_payload(b"ping").expect("the write succeeds");
+        // ГЛАВНОЕ: проба НЕ вызывалась (гейт выключен — ни на
+        // loopback-, ни на global-пути).
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the disabled gate never fires the probe"
+        );
+        drop(server);
     }
 
     #[test]

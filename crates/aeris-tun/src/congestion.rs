@@ -86,6 +86,22 @@ impl std::fmt::Display for CongestionAlgorithm {
     }
 }
 
+/// The config→engine mapping (12-43b V5): the YAML-резолвнутый
+/// алгоритм едет в `EngineConfig::with_congestion` живой TCP-сессии
+/// (`TcpTerminationProfile.congestion` → `admit_new`). Наборы
+/// {cubic, bbr, bbr3} ИДЕНТИЧНЫ в обоих слоях (owner decision 25.12 —
+/// `aeris-rips` определяет THEIR enum тем же решением), маппинг —
+/// тотальный и детерминированный (D-54).
+impl From<CongestionAlgorithm> for aeris_rips::congestion::CongestionAlgorithm {
+    fn from(value: CongestionAlgorithm) -> Self {
+        match value {
+            CongestionAlgorithm::Cubic => Self::Cubic,
+            CongestionAlgorithm::Bbr => Self::Bbr,
+            CongestionAlgorithm::Bbr3 => Self::Bbr3,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CongestionAlgorithm, CongestionParseNote};
@@ -196,5 +212,28 @@ mod tests {
             assert_eq!(parsed, algorithm, "{text}");
             assert_eq!(note, CongestionParseNote::Exact, "{text}");
         }
+    }
+
+    // 12-43b V5: конфиг→движок маппинг тотальный (наборы {cubic, bbr,
+    // bbr3} идентичны — owner decision 25.12).
+    #[test]
+    fn config_to_engine_mapping_is_total_and_identity() {
+        for value in ["cubic", "bbr", "bbr3"] {
+            let (config_cc, _) = CongestionAlgorithm::parse(value).expect("approved parses");
+            let engine_cc: aeris_rips::congestion::CongestionAlgorithm = config_cc.into();
+            assert_eq!(
+                engine_cc.as_str(),
+                value,
+                "{value}: the engine spelling round-trips"
+            );
+        }
+        // reno резолвнут в Cubic на СЛОЕЕ конфига — движок видит
+        // именно Cubic (маппинг не потерял ветку).
+        let (config_cc, _) = CongestionAlgorithm::parse("reno").expect("reno parses");
+        let engine_cc: aeris_rips::congestion::CongestionAlgorithm = config_cc.into();
+        assert_eq!(
+            engine_cc,
+            aeris_rips::congestion::CongestionAlgorithm::Cubic
+        );
     }
 }

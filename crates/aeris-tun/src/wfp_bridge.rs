@@ -112,6 +112,7 @@ mod tests {
             has_v6,
             transport_app_id: &TRANSPORT_APP,
             excluded_app_ids: &[],
+            strict_wfp: false,
         })
     }
 

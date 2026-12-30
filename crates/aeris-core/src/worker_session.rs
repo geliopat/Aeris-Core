@@ -61,6 +61,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use aeris_routing::{GroupSet, RuleChain};
+use aeris_tun::TunWiring;
 
 use crate::direct_leg::DirectDialer;
 use crate::dns_pipeline::DnsAssembly;
@@ -195,6 +196,22 @@ impl<D: ProxyDialer, X: DirectDialer> WorkerSession<D, X> {
         hook: Arc<dyn Fn(aeris_routing::RuleChain, aeris_routing::GroupSet) + Send + Sync>,
     ) {
         self.pipeline.set_dns_router_hook(hook);
+    }
+
+    /// Install the excluded-direct plan (12-43b V1 — D-58 шов живого
+    /// пути): прод-проводка `tun_direction` ставит план ПОСЛЕ
+    /// композиции, до запуска драйвера (прецедент
+    /// [`WorkerSession::install_sniffer`]). Форма плана —
+    /// [`pipeline_composition::excluded_plan_for`](crate::
+    /// pipeline_composition::excluded_plan_for): ТОТ ЖЕ гейт действия
+    /// (`direct` — план ставится; `drop`/`pipeline` — `None`, пайплайн
+    /// не трогается) и ТА ЖЕ форма, что у офлайн-биндинга
+    /// [`bind_excluded_direct`](crate::pipeline_composition::
+    /// bind_excluded_direct) — один гейт на обе точки установки.
+    pub fn bind_excluded_direct(&mut self, wiring: &TunWiring) {
+        if let Some(plan) = crate::pipeline_composition::excluded_plan_for(wiring) {
+            self.pipeline.set_excluded_direct(plan);
+        }
     }
 
     /// The plane, применённый в пайплайн (диагностика драйвера —
@@ -404,6 +421,101 @@ mod tests {
         );
         // Базовая цепь не пострадала (шов — аддитивен).
         assert_eq!(route_of(session.pipeline(), DST), RouteOutcome::Zapret);
+    }
+
+    // ===== 12-43b V1: excluded-direct шов живого пути (D-58) =====
+
+    /// The wiring fixture (прецедент pipeline_composition тестов):
+    /// исключение 203.0.113.0/24 + заданное действие.
+    fn wiring_with_exclusions(action: aeris_tun::RouteExcludeAction) -> aeris_tun::TunWiring {
+        aeris_tun::TunWiring {
+            inet4_address: aeris_tun::Ipv4Cidr {
+                addr: std::net::Ipv4Addr::new(198, 18, 0, 1),
+                bits: 30,
+            },
+            inet6_addresses: Vec::new(),
+            loopback_addresses: Vec::new(),
+            route_addresses_v4: Vec::new(),
+            route_addresses_v6: Vec::new(),
+            route_exclude_addresses_v4: vec![aeris_tun::Ipv4Cidr {
+                addr: std::net::Ipv4Addr::new(203, 0, 113, 0),
+                bits: 24,
+            }],
+            route_exclude_addresses_v6: Vec::new(),
+            route_exclude_action: action,
+            inet4_route_addresses: Vec::new(),
+            inet4_route_exclude_addresses: Vec::new(),
+            inet6_route_addresses: Vec::new(),
+            inet6_route_exclude_addresses: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bind_excluded_direct_follows_the_action_gate() {
+        // (a) `direct` — план СТАВИТСЯ (шов живого пути; V1 до фикса:
+        // прод-путь компоновал пайплайн БЕЗ плана — `direct` молча
+        // деградировал в `pipeline`).
+        {
+            let dns = dns_assembly();
+            let mut session = session(&dns, None);
+            assert!(
+                !session
+                    .pipeline()
+                    .excluded_direct()
+                    .covers(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        203, 0, 113, 5
+                    ))),
+                "до установки план инертен"
+            );
+            session.bind_excluded_direct(&wiring_with_exclusions(
+                aeris_tun::RouteExcludeAction::Direct,
+            ));
+            assert!(
+                session
+                    .pipeline()
+                    .excluded_direct()
+                    .covers(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        203, 0, 113, 5
+                    ))),
+                "после установки план покрывает настроенный префикс"
+            );
+        }
+
+        // (b) `drop` (дефолт) — план НЕ ставится (гейт действия —
+        // тот же, что у офлайн-биндинга; пайплайн инертен).
+        {
+            let dns = dns_assembly();
+            let mut session = session(&dns, None);
+            session
+                .bind_excluded_direct(&wiring_with_exclusions(aeris_tun::RouteExcludeAction::Drop));
+            assert!(
+                !session
+                    .pipeline()
+                    .excluded_direct()
+                    .covers(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        203, 0, 113, 5
+                    ))),
+                "drop-гейт: план не инсталлируется"
+            );
+        }
+
+        // (c) `pipeline` — план НЕ ставится (паритет эталона: правила
+        // решают).
+        {
+            let dns = dns_assembly();
+            let mut session = session(&dns, None);
+            session.bind_excluded_direct(&wiring_with_exclusions(
+                aeris_tun::RouteExcludeAction::Pipeline,
+            ));
+            assert!(
+                !session
+                    .pipeline()
+                    .excluded_direct()
+                    .covers(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        203, 0, 113, 5
+                    )))
+            );
+        }
     }
 
     #[test]

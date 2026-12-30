@@ -92,6 +92,7 @@ fn probe_plan(mode: KillSwitchMode, tun_if_index: u32) -> WfpPlan {
         has_v6: true,
         transport_app_id: &TRANSPORT_APP,
         excluded_app_ids: &[],
+        strict_wfp: false,
     })
 }
 

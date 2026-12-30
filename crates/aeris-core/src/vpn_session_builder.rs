@@ -370,6 +370,9 @@ pub fn assemble_vpn_session(
             has_v6: !tun.wiring.inet6_addresses.is_empty(),
             transport_app_id: probes.transport_app_id,
             excluded_app_ids: probes.excluded_app_ids,
+            // 12-43b V4: референсный гейт `auto-route && strict-route`
+            // едет в лестницу (OR с режимом — никогда не ослабляет).
+            strict_wfp: tun.routes.strict_wfp,
         }))
     } else {
         None
@@ -383,6 +386,14 @@ pub fn assemble_vpn_session(
         wiring: &tun.wiring,
         routes: &tun.routes,
         dns_servers: &dns_servers,
+        // 12-43b V2 (вопрос nlmtu — решение оркестратора): `None`
+        // ОСОЗНАННО. Эталон NLMTU НЕ трогает (ноль упоминаний NlMtu/
+        // SetInterfaceNlMtu в mihomo-src pinned rev): MTU живёт на
+        // уровне УСТРОЙСТВА (`WintunTunDevice::start` —
+        // tun_direction.rs) и консумируется терминатором (профиль
+        // 12-43b V2); дублирующий `SetInterfaceNlMtu` был бы
+        // отклонением от паритета, а не его частью. Механизм плана
+        // (`iface_config` фаза 4) остаётся — для будущих срезов.
         nlmtu: None,
         route_metric: DEFAULT_ROUTE_METRIC,
     });

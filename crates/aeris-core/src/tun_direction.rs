@@ -364,6 +364,19 @@ fn run_session(
     let wfp_plan = assembly.wfp_plan().cloned();
     let kill_switch_mode = assembly.kill_switch_mode();
     let wiring = assembly.tun().wiring.clone();
+    // 12-43b V2/V5: типизированный резолв `tun.congestion-controller`
+    // едет в TCP-терминатор (единая точка построения профиля ниже);
+    // перепарс raw НЕ нужен — fail-closed валидация прошла в ассембле
+    // (`TunConfig::from_raw` → `CongestionAlgorithm::parse`).
+    let congestion = assembly.tun().config.congestion_algorithm;
+    match assembly.tun().config.congestion_parse_note {
+        aeris_tun::CongestionParseNote::Exact => {}
+        aeris_tun::CongestionParseNote::RenoMappedToCubic => eprintln!(
+            "aeris-core: tun.congestion-controller \"reno\" mapped to cubic — \
+             the Aeris set is {{cubic, bbr, bbr3}} (PARITY §8)"
+        ),
+        aeris_tun::CongestionParseNote::AbsentResolvedToCubic => {}
+    }
 
     // (3) The DNS assembly (прод-бундл; LAN-проба — 12-14-i: проба
     // инжектирует адреса интерфейсов для hosts `lan`-маркера —
@@ -454,10 +467,14 @@ fn run_session(
     // The DIRECT leg rides the BOUND dialer (12-12a-i — mihomo
     // parity: the physical-interface bind + the non-blocking
     // connect); the lookback guard excludes the TUN device name.
+    // 12-43b V3: `tun.auto-detect-interface` гейт — `false` выключает
+    // физический бинд (паритет: finder не инсталлируется, ОС
+    // маршрутизирует сама).
     let direct = crate::direct_leg::BoundDirectDialer::new(
         crate::direct_leg::SystemSourceProbe,
         device_name.clone(),
-    );
+    )
+    .with_auto_detect_interface(raw.auto_detect_interface);
 
     // (5) The session + the drive (драйвер 12-12-ii — дисциплина
     // слива в нём: адаптер ПОСЛЕДНЕЕ).
@@ -484,6 +501,14 @@ fn run_session(
         // `swap_routing` (горячее применение без разрыва).
         snapshot_rx,
     );
+
+    // (5a0b) The excluded-direct plan (12-43b V1 — D-58 шов живого
+    // пути): `tun.route-exclude-action` консумируется ПОСЛЕ
+    // композиции (прецедент швов (5a)-(5a3)); форма/гейт — общий
+    // `pipeline_composition::excluded_plan_for` (один гейт с
+    // офлайн-биндингом; `drop`/`pipeline` — план НЕ ставится, пайплайн
+    // инертен).
+    session.bind_excluded_direct(&wiring);
 
     // (5a) The sniffer seam (стадия 4, срез 12-16-iii): секция
     // `sniffer:` документа — честные ветви (прецедент DPI-блока
@@ -588,7 +613,15 @@ fn run_session(
     };
     let mut terminator = TcpTerminator::new(
         RandomIss,
-        TcpTerminationProfile::default(),
+        // 12-43b V2/V5: профиль несёт НАСТРОЕННЫЙ MTU (MSS-деривация
+        // `mss_for` и ICMP-граница фрагментации едут по MTU устройства
+        // — паритет: устройство стартует с тем же значением) и
+        // резолвнутый CC (`tun.congestion-controller`).
+        TcpTerminationProfile {
+            mtu,
+            congestion,
+            ..Default::default()
+        },
         SystemClock::new(),
         RandomIss,
     );

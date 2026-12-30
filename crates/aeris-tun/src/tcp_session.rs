@@ -50,6 +50,7 @@ use aeris_rips::keepalive::KeepAliveConfig;
 use aeris_rips::seqnum::Value;
 use aeris_rips::tcp::{Flags, MIN_SEND_MSS};
 
+use crate::congestion::CongestionAlgorithm;
 use crate::device::DEFAULT_TUN_MTU;
 use crate::forwarder::FrameDispatch;
 use crate::icmp_handler::{IcmpHandler, IcmpOutcome};
@@ -124,6 +125,13 @@ pub struct TcpTerminationProfile {
     /// The keepalive schedule (the TUN defaults 15s/15s/1024) or
     /// `None` to disable probing.
     pub keepalive: Option<KeepAliveConfig>,
+    /// The congestion-control algorithm every admitted session's
+    /// engine builds with (12-43b V2/V5 — `tun.congestion-controller`
+    /// консюмируется: живой путь несёт резолвнутый алгоритм в профиль,
+    /// [`TcpSessionRegistry::admit_new`] передаёт его движку через
+    /// `EngineConfig::with_congestion`; дефолт `Cubic` — паритет
+    /// исторического mipstack-дефолта (C.4b)).
+    pub congestion: CongestionAlgorithm,
 }
 
 impl Default for TcpTerminationProfile {
@@ -134,6 +142,7 @@ impl Default for TcpTerminationProfile {
             stack_window: 256 << 10,
             window_scale: 7,
             keepalive: Some(KeepAliveConfig::tun_defaults()),
+            congestion: CongestionAlgorithm::Cubic,
         }
     }
 }
@@ -441,7 +450,15 @@ impl TcpSessionRegistry {
             true,
             self.profile.keepalive,
         )
-        .map(|config| config.with_window_scale(self.profile.window_scale));
+        .map(|config| {
+            config
+                .with_window_scale(self.profile.window_scale)
+                // 12-43b V5: `tun.congestion-controller` ЕДЕТ в
+                // движок каждой сессии (паритет `NewMipstack` —
+                // зарегистрированныйCC выбирается до первого
+                // сегмента); маппинг — `From` в `congestion.rs`.
+                .with_congestion(self.profile.congestion.into())
+        });
         let Ok(config) = config else {
             // The profile derived an unusable MSS (a pathological
             // MTU): dropped with the counter, never panics.

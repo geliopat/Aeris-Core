@@ -50,7 +50,9 @@
 //! - 13 permit VPN transport (AppId) + exclusion apps (AppId);
 //! - 12 permit tunnel-interface traffic (LocalInterfaceIndex) +
 //!   NDP guard;
-//! - 11 block DNS leaks (IpRemotePort 53/853; strict/persistent);
+//! - 11 block DNS leaks (IpRemotePort 53/853; strict/persistent OR
+//!   the reference strict-route gate — `WfpPlanInput::strict_wfp`,
+//!   12-43b V4);
 //! - 10 block default outbound (v4+v6; proxy-only and above).
 //!
 //! No filter match → the layer's Windows default action (untouched).
@@ -324,6 +326,16 @@ pub struct WfpPlanInput<'a> {
     /// Resolved AppId blobs of the exclusion apps (the independent
     /// TUN/DPI/core exclusion lists of TUN-02).
     pub excluded_app_ids: &'a [Vec<u8>],
+    /// The reference strict-route WFP gate (12-43b V4 — `auto-route
+    /// && strict-route`, [`RoutePlan::strict_wfp`](crate::routes::
+    /// RoutePlan::strict_wfp); sing-tun `tun_windows.go` паритет):
+    /// `true` поднимает лестницу до strict-дополнений (NDP guard +
+    /// DNS leak blocks) НЕЗАВИСИМО от режима kill-switch.
+    /// Взаимодействие с kill-switch — OR, лестница НИКОГДА не
+    /// ослабляется (ARCHITECTURE §5): режим `strict`/`persistent`
+    /// даёт те же дополнения по своему гейту; явный `off` по-прежнему
+    /// гасит ВЕСЬ план (контрактное решение 4 — opt-out владельца).
+    pub strict_wfp: bool,
 }
 
 impl WfpPlan {
@@ -425,11 +437,16 @@ impl WfpPlan {
             });
         }
 
-        // Strict-and-above additions.
+        // Strict-and-above additions: the Aeris ladder modes
+        // (`strict`/`persistent`) OR the reference strict-route gate
+        // (12-43b V4 — `auto-route && strict-route`; sing-tun
+        // `tun_windows.go` ставит WFP-подслой именно по этому
+        // гейту). OR — лестница никогда не ослабляется.
         if matches!(
             input.mode,
             KillSwitchMode::Strict | KillSwitchMode::Persistent
-        ) {
+        ) || input.strict_wfp
+        {
             // NDP guard: keep IPv6 neighbor discovery functional
             // toward the all-routers multicast when the TUN carries
             // no IPv6 addresses (sing-tun parity: RS with the remote
@@ -534,13 +551,16 @@ mod tests {
 
     fn input<'a>(mode: KillSwitchMode, has_v6: bool, excluded: &'a [Vec<u8>]) -> WfpPlanInput<'a> {
         // The transport blob is static; the exclusion slice keeps
-        // the caller's lifetime.
+        // the caller's lifetime. The strict-route gate defaults OFF
+        // (12-43b V4): the ladder tests pin the mode-driven shape;
+        // the gate-driven shape has its own test below.
         WfpPlanInput {
             mode,
             tun_if_index: 42,
             has_v6,
             transport_app_id: &TRANSPORT_APP,
             excluded_app_ids: excluded,
+            strict_wfp: false,
         }
     }
 
@@ -779,6 +799,73 @@ mod tests {
         assert!(!names.iter().any(|n| n.contains("router solicitation")));
         assert!(names.contains(&"Aeris: block dns leak 53 v4"));
         assert!(names.contains(&"Aeris: allow tunnel interface v6"));
+    }
+
+    // ----- 12-43b V4: the reference strict-route gate (WfpPlanInput::
+    // strict_wfp = `auto-route && strict-route`) -----
+
+    /// The gate LIFTS the ladder: proxy-only mode + `strict_wfp: true`
+    /// carries the strict additions (DNS leak blocks; the NDP guard
+    /// only without v6 addresses) — the sing-tun `tun_windows.go`
+    /// parity (the reference installs the WFP sublayer exactly on
+    /// this gate).
+    #[test]
+    fn strict_wfp_gate_lifts_proxy_only_ladder() {
+        let mut base = input(KillSwitchMode::ProxyOnly, true, &[]);
+        base.strict_wfp = true;
+        let plan = WfpPlan::build(&base);
+        let names: Vec<&str> = plan
+            .filters
+            .iter()
+            .map(|f| f.display_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Aeris: protect transport v4",
+                "Aeris: protect transport v6",
+                "Aeris: allow tunnel interface v4",
+                "Aeris: allow tunnel interface v6",
+                "Aeris: block dns leak 53 v4",
+                "Aeris: block dns leak 53 v6",
+                "Aeris: block dns leak 853 v4",
+                "Aeris: block dns leak 853 v6",
+                "Aeris: block default outbound v4",
+                "Aeris: block default outbound v6",
+            ]
+        );
+        // Without v6 addresses the NDP guard joins (the strict shape).
+        let mut no_v6 = input(KillSwitchMode::ProxyOnly, false, &[]);
+        no_v6.strict_wfp = true;
+        let plan = WfpPlan::build(&no_v6);
+        assert!(
+            plan.filters
+                .iter()
+                .any(|f| f.display_name == "Aeris: allow ipv6 router solicitation")
+        );
+    }
+
+    /// The gate NEVER WEAKENS and never overrides the explicit opt-out
+    /// (ARCHITECTURE §5 — «не ослаблять правило»): `off` + gate stays
+    /// empty (контрактное решение 4), `strict` + no gate is unchanged,
+    /// the persistence flag rides the mode alone.
+    #[test]
+    fn strict_wfp_gate_never_weakens_or_overrides_off() {
+        let mut off = input(KillSwitchMode::Off, true, &[]);
+        off.strict_wfp = true;
+        assert!(WfpPlan::build(&off).filters.is_empty());
+
+        let strict_no_gate = WfpPlan::build(&input(KillSwitchMode::Strict, true, &[]));
+        let strict_with_gate = {
+            let mut gated = input(KillSwitchMode::Strict, true, &[]);
+            gated.strict_wfp = true;
+            WfpPlan::build(&gated)
+        };
+        assert_eq!(strict_no_gate.filters, strict_with_gate.filters);
+        assert!(
+            !strict_with_gate.persistent,
+            "persistence rides the mode alone"
+        );
     }
 
     #[test]

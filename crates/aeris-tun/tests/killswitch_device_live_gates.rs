@@ -119,6 +119,7 @@ fn killswitch_plan_binds_real_adapter_index() {
         has_v6: true,
         transport_app_id: &TRANSPORT_APP,
         excluded_app_ids: &[],
+        strict_wfp: false,
     });
     // The tunnel-interface permits carry the genuine index (both
     // families — the plan's v4/v6 pair).

@@ -269,6 +269,7 @@ mod tests {
             has_v6: false,
             transport_app_id: &[0xA1; 8],
             excluded_app_ids: &[],
+            strict_wfp: false,
         });
         let mut driver = WfpStartupDriver::new("AerisStartupUnitProbe", plan);
         let err = driver
