@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use aeris_routing::{
-    ChainRule, CompileError, HostResolver, Metadata, Network, ParseError, RuleChain,
-    RuleProviderSet, RuleSource, WarningKind,
+    ChainRule, CompileError, HostResolver, Metadata, Network, ParseError, RuleBehavior, RuleChain,
+    RuleProviderSet, RuleSource, WarningKind, compile_inline_provider,
 };
 
 fn user(text: &str) -> ChainRule {
@@ -621,4 +621,71 @@ fn network_bad_payload_fails_compilation() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+// -- (срез 12-26, D1) requires_process: the enrichment gate ----------------
+
+#[test]
+fn requires_process_scans_entries_logic_sets_and_providers() {
+    // Plain entry + PROCESS-PATH.
+    assert!(
+        compile(&[
+            provider("PROCESS-NAME,app.exe,Proxy"),
+            provider("MATCH,Final")
+        ])
+        .requires_process()
+    );
+    assert!(compile(&[provider(r"PROCESS-PATH,C:\Apps\app.exe,Proxy")]).requires_process());
+    // Inside logic (AND/NOT nesting — the owner-profile shapes).
+    assert!(
+        compile(&[provider("AND,((PROCESS-NAME,app.exe),(NETWORK,tcp)),Proxy")]).requires_process()
+    );
+    assert!(compile(&[provider("NOT,((PROCESS-NAME,app.exe)),Proxy")]).requires_process());
+    // SUB-RULE payload + the referenced set members.
+    let mut sets = BTreeMap::new();
+    sets.insert(
+        "apps".to_owned(),
+        vec!["PROCESS-NAME,app.exe,Proxy".to_owned()],
+    );
+    let chain = RuleChain::compile(
+        &[provider("SUB-RULE,(PROCESS-NAME,app.exe,Proxy),apps")],
+        &sets,
+        &RuleProviderSet::new(),
+    )
+    .expect("compile");
+    assert!(chain.requires_process());
+    // Provider classical lists (RULE-SET resolution).
+    let mut providers = RuleProviderSet::new();
+    providers.insert(
+        "apps",
+        compile_inline_provider(
+            RuleBehavior::Classical,
+            &["PROCESS-NAME,app.exe,Proxy".to_owned()],
+        )
+        .expect("fixture provider must compile"),
+    );
+    let chain = RuleChain::compile(
+        &[provider("RULE-SET,apps,Proxy"), provider("MATCH,Final")],
+        &BTreeMap::new(),
+        &providers,
+    )
+    .expect("compile");
+    assert!(chain.requires_process());
+    // Chains WITHOUT process rules never raise the flag.
+    assert!(
+        !compile(&[
+            provider("DOMAIN,example.com,Proxy"),
+            provider("MATCH,Final")
+        ])
+        .requires_process()
+    );
+    // The inert PROCESS-NAME-REGEX (Unsupported in Aeris) does NOT
+    // raise it (documented scope note — engine.rs requires_process).
+    assert!(
+        !compile(&[
+            provider("PROCESS-NAME-REGEX,.*app.*,Proxy"),
+            provider("MATCH,Final")
+        ])
+        .requires_process()
+    );
 }

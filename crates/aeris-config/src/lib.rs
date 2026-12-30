@@ -656,6 +656,15 @@ impl ConfigDocument {
         self.parsed.get("geodata-mode").and_then(Value::as_bool)
     }
 
+    /// `find-process-mode` as the raw spelling, or `None` when absent
+    /// (срез 12-26, паритет-фикс D1). Reference default: `strict`
+    /// (tunnel.go:65 — `FindProcessStrict`); [`ConfigDocument::check`]
+    /// must run first (it validates the approved value set
+    /// case-insensitively).
+    pub fn find_process_mode(&self) -> Option<&str> {
+        self.parsed.get("find-process-mode").and_then(Value::as_str)
+    }
+
     pub fn check(&self) -> Result<CheckReport, Error> {
         self.check_with_user_rules(None)
     }

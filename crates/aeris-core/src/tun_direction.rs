@@ -446,6 +446,27 @@ fn run_session(
         }
     }
 
+    // (5a2) The process-lookup seam (срез 12-26 — паритет-фикс D1
+    // 30.12): `find-process-mode` документа (дефолт эталона —
+    // `strict`, tunnel.go:65; маппер — честный: незнакомое написание
+    // НЕ встречается, `check` документа валидирует набор). Прод-лупап
+    // — Windows-таблицы сокетов → PID → image
+    // (process_windows.go-паритет); на прочих платформах шов НЕ
+    // инъецируется (честная инертность процесс-правил — форма
+    // пайплайна прежняя, дисциплина 12-14/12-16).
+    #[cfg(windows)]
+    {
+        let mode = document
+            .find_process_mode()
+            .and_then(crate::process_lookup::FindProcessMode::from_spelling)
+            .unwrap_or(crate::process_lookup::FindProcessMode::Strict);
+        session.install_process_lookup(
+            Arc::new(crate::process_lookup::WindowsProcessLookup::new())
+                as Arc<dyn crate::process_lookup::ProcessLookup>,
+            mode,
+        );
+    }
+
     // (5b) The DPI plane (срез 12-13 — НЕЗАВИСИМЫЙ компонент
     // сессии, AGENTS §2): владелец `DpiOwner` над прод-модулем;
     // наблюдатель — ячейка плоскости сессии (потребление —

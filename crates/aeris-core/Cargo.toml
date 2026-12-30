@@ -119,6 +119,13 @@ windows-sys = { version = "=0.101.0", default-features = false, features = [
     # ioctlsocket/WSAPoll — the aeris-dns dhcp.rs precedent); rides
     # the EXISTING pinned node (zero new graph nodes).
     "Win32_Networking_WinSock",
+    # 12-26 (стадия 4, паритет-фикс D1 30.12): the socket→PID tables
+    # (GetExtendedTcpTable/GetExtendedUdpTable + the MIB_*_OWNER_PID
+    # rows — reference process_windows.go parity); the PID→image leg
+    # rides the ALREADY-enabled Win32_System_Threading (OpenProcess +
+    # QueryFullProcessImageNameW). Rides the EXISTING pinned node
+    # (features do not touch the lock graph — zero new nodes).
+    "Win32_NetworkManagement_IpHelper",
 ] }
 # A8.4: the `aeris tun wg` command resolves the wintun library itself
 # (env override → beside-exe → loader default) and starts the device

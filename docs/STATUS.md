@@ -5557,3 +5557,46 @@ DPI/TUN/DNS в воркер + WinDivert-доставка + CoreRoot-интегр
   E (ZAPRET-предпосылки хоста), F (DNS через группу), кандидаты
   2.1/2.2.
 
+## 30.12.2026 — 12-26: процесс-метаданные Windows (D1) — PROCESS-правила активны
+
+- **Что сделано:** паритет-блокикер D1 глубокой проверки 30.12 —
+  `Metadata.process_name`/`process_path` в проде ВСЕГДА None (правила
+  `PROCESS-NAME`/`PROCESS-PATH` инертны; 8 групп профиля владельца
+  затронуты). Закрыто швом `aeris-core::process_lookup` (паритет
+  `component/process/process_windows.go` эталона): лупап
+  (сеть, src-IP, src-порт) → PID (`GetExtendedTcpTable`/
+  `GetExtendedUdpTable`, OWNER_PID-таблицы) → образ процесса
+  (`OpenProcess` + `QueryFullProcessImageNameW`; имя = base имени
+  пути — `filepath.Base`-паритет). `Metadata` получила `src_port`
+  (ключевой материал лупапа; паритет `SrcPort` — матчер SRC-PORT
+  остаётся отложенным). Обогащение — ДО матча в `Pipeline::route`
+  (эталон `FindProcess`-замыкание — до правила); гейты:
+  `RuleChain::requires_process()` (скан цепи + логики + SUB-RULE-сетов
+  + провайдер-классики; инертные PROCESS-*-REGEX флаг НЕ поднимают) +
+  `find-process-mode` (дефолт `strict` — дефолт эталона tunnel.go:65;
+  `off` — точный паритет; `always`/`strict` схлопнуты в ленивую форму
+  — задокументированная дивергенция) + наличие шва + ключевые поля
+  metadata.
+- **Дивергенции (задокументированы):** ограниченный TTL-кэш (5с,
+  ёмкость 4096, FIFO-вытеснение; эталон сканирует таблицы на каждое
+  соединение — неподъёмно для пер-датаграммного UDP-грида);
+  `always`/`strict` схлопнуты.
+- **Проводка:** `tcp_frame_meta`/`udp_frame_meta` несут `src_port`;
+  слот пайплайна `with_process_lookup`/`set_process_lookup` (объект-шов,
+  дисциплина 12-14-ii); `WorkerSession::install_process_lookup`;
+  живая привязка `tun_direction` (после композиции, до запуска
+  драйвера — прецедент сниффера); аксессор `find_process_mode` в
+  `aeris-config`; фича `Win32_NetworkManagement_IpHelper` у
+  `windows-sys` (существующий пин-узел, ноль новых узлов графа).
+- **Счётчики:** `process_lookup_hits`/`process_lookup_misses`
+  (честная атрибуция промахов — AGENTS §2).
+- **Проверено:** гейты 5/5 (fmt; clippy -D warnings; test --locked;
+  check_docs; deny). Тесты: `requires_process` (цепь/логика/SUB-RULE/
+  провайдер/инертные-REGEX), обогащение пайплайна (хит/промах/off/
+  нет-правил/не-затираем), `src_port` в frame-meta, Windows-скан
+  MIB-строк (паритет сетевых порядков байтов).
+- **Открыто:** E (ZAPRET-предпосылки хоста), F (DNS через группу),
+  кандидаты 2.1/2.2; наблюдение — тест
+  `auto_hostlist_learning_cycle_full_engine` однократно дал параллельный
+  каприз (изолированно и повторным прогоном — зелёный).
+

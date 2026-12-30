@@ -121,6 +121,7 @@ use crate::direct_leg::{DirectDialer, DirectTcpSession, DirectUdpSession};
 use crate::dns_pipeline::{DnsHijackPlan, DnsHostLookup, NoHostLookup};
 use crate::dns_relay::{DnsRelayCounters, TcpFraming, TcpFramingError};
 use crate::dns_runtime::DnsRelaySlot;
+use crate::process_lookup::{FindProcessMode, ProcessLookup};
 use crate::sniffer_config::{SnifferCounters, SnifferSeam};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -274,6 +275,9 @@ pub fn tcp_frame_meta(key: &TcpSessionKey) -> Metadata {
     Metadata::new()
         .with_network(Network::Tcp)
         .with_src_ip(tcp_addr_to_ip(&key.src))
+        // 12-26 (D1): the source port rides the metadata — the
+        // process-lookup key material (reference FindProcessName).
+        .with_src_port(key.src_port)
         .with_dst_ip(tcp_addr_to_ip(&key.dst))
         .with_dst_port(key.dst_port)
 }
@@ -285,6 +289,9 @@ pub fn udp_frame_meta(dg: &UdpDatagram) -> Metadata {
     Metadata::new()
         .with_network(Network::Udp)
         .with_src_ip(udp_addr_to_ip(&dg.src))
+        // 12-26 (D1): the source port rides the metadata (the
+        // process-lookup key material — the TCP mirror).
+        .with_src_port(dg.src_port)
         .with_dst_ip(udp_addr_to_ip(&dg.dst))
         .with_dst_port(dg.dst_port)
 }
@@ -578,6 +585,14 @@ pub struct PipelineStats {
     /// [`SnifferCounters`](crate::sniffer_config::SnifferCounters),
     /// [`Pipeline::sniffer_counters`]).
     pub sniffer_domains_applied: u64,
+    /// Process-identity lookups that RESOLVED an identity (12-26, D1 —
+    /// честная атрибуция шва [`ProcessLookup`]: накопительно; промахи
+    /// — [`PipelineStats::process_lookup_misses`]).
+    pub process_lookup_hits: u64,
+    /// Process-identity lookups that found NOTHING (12-26, D1: нет
+    /// сокета-владельца / отказ доступа — процесс-правила этого потока
+    /// не сработают; накопительно).
+    pub process_lookup_misses: u64,
 }
 
 /// The live-seams consumption report (12-12-i — честная атрибуция:
@@ -735,6 +750,17 @@ pub struct Pipeline<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup = NoHostLo
     /// инертны без инъекции); серверный QUIC Initial (D-46) —
     /// ОТЛОЖЕН до закрытия этапа 12.
     sniffer: Option<SnifferSeam>,
+    /// The process-identity lookup seam (12-26, паритет-фикс D1 30.12):
+    /// `None` — шов не инъецирован, процесс-правила инертны честно
+    /// (прежняя форма — регрессионная дисциплина 12-14/12-16). Потребление —
+    /// [`Pipeline::route`] (обогащение metadata ПЕРЕД матчем), гейты —
+    /// [`RuleChain::requires_process`] + [`FindProcessMode`].
+    process_lookup: Option<Arc<dyn ProcessLookup>>,
+    /// The `find-process-mode` spelling (12-26): the reference default
+    /// [`FindProcessMode::Strict`] (tunnel.go:65); `Off` отключает
+    /// обогащение точно (паритет), `Always` схлопнут в ленивую форму
+    /// (документированная дивергенция — модуль `process_lookup`).
+    find_process: FindProcessMode,
 }
 
 impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
@@ -766,6 +792,8 @@ impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
             runtime_rx: None,
             plane_cell: None,
             sniffer: None,
+            process_lookup: None,
+            find_process: FindProcessMode::default(),
         }
     }
 }
@@ -796,6 +824,8 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             runtime_rx: self.runtime_rx,
             plane_cell: self.plane_cell,
             sniffer: self.sniffer,
+            process_lookup: self.process_lookup,
+            find_process: self.find_process,
         }
     }
 
@@ -860,6 +890,33 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// перезапись слота, старый шов с счётчиками НЕ коалесцируется).
     pub fn set_sniffer(&mut self, seam: SnifferSeam) {
         self.sniffer = Some(seam);
+    }
+
+    /// Install the process-identity lookup seam (12-26, паритет-фикс
+    /// D1 30.12): объект-шов (слот [`ProcessLookup`] через `Arc` — НЕ
+    /// дженерик-расширение `Pipeline<D,X,H>`, дисциплина слота
+    /// 12-14-ii). `mode` — семантика `find-process-mode` документа
+    /// (по умолчанию [`FindProcessMode::Strict`] — дефолт эталона
+    /// tunnel.go:65). Потребление — [`Pipeline::route`]: обогащение
+    /// metadata ПЕРЕД матчем, гейты — [`RuleChain::requires_process`]
+    /// + режим (цепь без процесс-правил не платит лупап никогда).
+    #[must_use]
+    pub fn with_process_lookup(
+        mut self,
+        lookup: Arc<dyn ProcessLookup>,
+        mode: FindProcessMode,
+    ) -> Self {
+        self.process_lookup = Some(lookup);
+        self.find_process = mode;
+        self
+    }
+
+    /// Set the process-lookup seam in place (прод-проводка
+    /// `tun_direction` — мутабельная форма после композиции, прецедент
+    /// [`Pipeline::set_sniffer`]).
+    pub fn set_process_lookup(&mut self, lookup: Arc<dyn ProcessLookup>, mode: FindProcessMode) {
+        self.process_lookup = Some(lookup);
+        self.find_process = mode;
     }
 
     /// Install the DPI plane state snapshot (11-3b injection — D-54):
@@ -1055,8 +1112,11 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     }
 
     /// The routing resolution of one flow (the shared decision core
-    /// of both pumps).
+    /// of both pumps). 12-26 (D1): the process enrichment precedes the
+    /// match (the reference `FindProcess` closure fires BEFORE the rule
+    /// match — tunnel.go:343-406).
     fn route(&mut self, now_ns: u64, md: &mut Metadata) -> RouteOutcome {
+        self.enrich_process(md);
         route_target(
             &self.chain,
             &mut self.groups,
@@ -1064,6 +1124,51 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             now_ns / 1_000_000,
             md,
         )
+    }
+
+    /// The process-identity enrichment (12-26, паритет-фикс D1):
+    /// fills `process_name`/`process_path` from the injected
+    /// [`ProcessLookup`] keyed on `(network, src_ip, src_port)`.
+    ///
+    /// Gates (every one skips the lookup — the default shape pays
+    /// nothing):
+    /// - [`FindProcessMode::Off`] — точный паритет эталона;
+    /// - metadata уже несёт процесс (сниффер/инъекция — не затираем);
+    /// - [`RuleChain::requires_process`] — цепь без процесс-правил
+    ///   (скан включает логику/SUB-RULE/провайдер-классику);
+    /// - шов не инъецирован;
+    /// - нет ключевых полей metadata (сеть/src-IP/src-порт).
+    ///
+    /// Промах шва — честный (счётчик
+    /// [`PipelineStats::process_lookup_misses`]): процесс-правила
+    /// потока не срабатывают, маршрут определяется остальными
+    /// правилами (AGENTS §2 — скрытых пропусков нет).
+    fn enrich_process(&mut self, md: &mut Metadata) {
+        if self.find_process == FindProcessMode::Off || md.process_name().is_some() {
+            return;
+        }
+        if !self.chain.requires_process() {
+            return;
+        }
+        let Some(lookup) = self.process_lookup.as_ref() else {
+            return;
+        };
+        let (Some(network), Some(src_ip), Some(src_port)) =
+            (md.network(), md.src_ip(), md.src_port())
+        else {
+            return;
+        };
+        match lookup.find(network, src_ip, src_port) {
+            Some(info) => {
+                self.stats.process_lookup_hits += 1;
+                *md = std::mem::take(md)
+                    .with_process_name(info.name)
+                    .with_process_path(info.path);
+            }
+            None => {
+                self.stats.process_lookup_misses += 1;
+            }
+        }
     }
 
     /// The TCP bridge step (contract decision 5): drain the payload
@@ -2742,6 +2847,196 @@ mod tests {
         assert!(matches!(md.src_ip(), Some(IpAddr::V6(_))));
         assert!(matches!(md.dst_ip(), Some(IpAddr::V6(_))));
         assert_eq!(md.dst_port(), Some(5353));
+    }
+
+    // ===== Process enrichment (срез 12-26, паритет-фикс D1) =====
+
+    /// The scripted process-lookup double (D1 seam — D-54
+    /// determinism: the call counter rides an AtomicUsize — the trait
+    /// is &-based and the seam rides `Arc` (Send + Sync)).
+    struct FakeProcessLookup {
+        info: Option<crate::process_lookup::ProcessInfo>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ProcessLookup for FakeProcessLookup {
+        fn find(
+            &self,
+            _network: Network,
+            _src_ip: IpAddr,
+            _src_port: u16,
+        ) -> Option<crate::process_lookup::ProcessInfo> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.info.clone()
+        }
+    }
+
+    /// A chain matching ONLY the process name (the D1 fixture).
+    fn process_chain(target: &str) -> RuleChain {
+        RuleChain::compile(
+            &[ChainRule::new(
+                format!("PROCESS-NAME,app.exe,{target}"),
+                RuleSource::Provider,
+            )],
+            &BTreeMap::new(),
+            &RuleProviderSet::new(),
+        )
+        .expect("chain compiles")
+    }
+
+    #[test]
+    fn frame_meta_rides_the_source_port() {
+        // 12-26 (D1): the source port rides the metadata — the
+        // process-lookup key material (reference FindProcessName).
+        let md = tcp_frame_meta(&test_key(4000));
+        assert_eq!(md.src_port(), Some(4000));
+        let dg = UdpDatagram {
+            src: UdpAddr::V4(LOCAL),
+            src_port: 5353,
+            dst: UdpAddr::V4(REMOTE),
+            dst_port: 53,
+            payload: vec![0u8; 4],
+        };
+        assert_eq!(udp_frame_meta(&dg).src_port(), Some(5353));
+    }
+
+    #[test]
+    fn process_enrichment_fires_and_the_rule_matches() {
+        let lookup = Arc::new(FakeProcessLookup {
+            info: Some(crate::process_lookup::ProcessInfo {
+                name: "app.exe".to_owned(),
+                path: r"C:\Apps\app.exe".to_owned(),
+            }),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut pipeline = Pipeline::new(
+            process_chain("REJECT"),
+            GroupSet::default(),
+            FakeDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+            FakeDirectDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+        )
+        .with_process_lookup(
+            Arc::clone(&lookup) as Arc<dyn ProcessLookup>,
+            FindProcessMode::Strict,
+        );
+        let mut md = tcp_frame_meta(&test_key(4000));
+        // WITHOUT the enrichment the PROCESS-NAME rule cannot match
+        // (the pre-12-26 production shape — the honest miss).
+        let outcome = pipeline.route(0, &mut md);
+        assert_eq!(outcome, RouteOutcome::Reject);
+        assert_eq!(md.process_name(), Some("app.exe"));
+        assert_eq!(md.process_path(), Some(r"C:\Apps\app.exe"));
+        assert_eq!(lookup.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(pipeline.stats().process_lookup_hits, 1);
+        assert_eq!(pipeline.stats().process_lookup_misses, 0);
+    }
+
+    #[test]
+    fn process_enrichment_off_mode_skips_the_lookup() {
+        let lookup = Arc::new(FakeProcessLookup {
+            info: Some(crate::process_lookup::ProcessInfo {
+                name: "app.exe".to_owned(),
+                path: r"C:\Apps\app.exe".to_owned(),
+            }),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut pipeline = Pipeline::new(
+            process_chain("REJECT"),
+            GroupSet::default(),
+            FakeDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+            FakeDirectDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+        )
+        .with_process_lookup(
+            Arc::clone(&lookup) as Arc<dyn ProcessLookup>,
+            FindProcessMode::Off,
+        );
+        let mut md = tcp_frame_meta(&test_key(4000));
+        // Off — точный паритет эталона: лупапа НЕТ, правило не
+        // матчит, маршрут — no-match фолбэк.
+        let outcome = pipeline.route(0, &mut md);
+        assert_eq!(outcome, RouteOutcome::Direct);
+        assert_eq!(lookup.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(md.process_name(), None);
+        assert_eq!(pipeline.stats().process_lookup_hits, 0);
+        assert_eq!(pipeline.stats().process_lookup_misses, 0);
+    }
+
+    #[test]
+    fn process_enrichment_skips_chains_without_process_rules() {
+        let lookup = Arc::new(FakeProcessLookup {
+            info: None,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut pipeline = Pipeline::new(
+            chain_with("DIRECT"),
+            GroupSet::default(),
+            FakeDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+            FakeDirectDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+        )
+        .with_process_lookup(
+            Arc::clone(&lookup) as Arc<dyn ProcessLookup>,
+            FindProcessMode::Strict,
+        );
+        let mut md = tcp_frame_meta(&test_key(4000));
+        pipeline.route(0, &mut md);
+        // The requires_process gate: the default shape pays NOTHING.
+        assert_eq!(lookup.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(pipeline.stats().process_lookup_hits, 0);
+        assert_eq!(pipeline.stats().process_lookup_misses, 0);
+    }
+
+    #[test]
+    fn process_enrichment_miss_is_honest() {
+        let lookup = Arc::new(FakeProcessLookup {
+            info: None,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut pipeline = Pipeline::new(
+            process_chain("REJECT"),
+            GroupSet::default(),
+            FakeDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+            FakeDirectDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+        )
+        .with_process_lookup(
+            Arc::clone(&lookup) as Arc<dyn ProcessLookup>,
+            FindProcessMode::Strict,
+        );
+        let mut md = tcp_frame_meta(&test_key(4000));
+        let outcome = pipeline.route(0, &mut md);
+        // Honest miss: the counter attributes it, the route falls
+        // through (AGENTS §2 — скрытых пропусков нет).
+        assert_eq!(outcome, RouteOutcome::Direct);
+        assert_eq!(lookup.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(md.process_name(), None);
+        assert_eq!(pipeline.stats().process_lookup_misses, 1);
+    }
+
+    #[test]
+    fn process_enrichment_never_overwrites_existing_identity() {
+        let lookup = Arc::new(FakeProcessLookup {
+            info: Some(crate::process_lookup::ProcessInfo {
+                name: "app.exe".to_owned(),
+                path: r"C:\Apps\app.exe".to_owned(),
+            }),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut pipeline = Pipeline::new(
+            process_chain("REJECT"),
+            GroupSet::default(),
+            FakeDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+            FakeDirectDialer::new(Rc::new(RefCell::new(FakeState::default()))),
+        )
+        .with_process_lookup(
+            Arc::clone(&lookup) as Arc<dyn ProcessLookup>,
+            FindProcessMode::Strict,
+        );
+        // The identity ALREADY rides the metadata (инъекция/сниффер)
+        // — the gate skips the lookup (не затираем).
+        let mut md = tcp_frame_meta(&test_key(4000)).with_process_name("other.exe");
+        pipeline.route(0, &mut md);
+        assert_eq!(lookup.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(md.process_name(), Some("other.exe"));
     }
 
     // ===== route_target =====

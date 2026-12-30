@@ -171,6 +171,19 @@ impl<D: ProxyDialer, X: DirectDialer> WorkerSession<D, X> {
         self.pipeline.set_sniffer(seam);
     }
 
+    /// Install the process-identity lookup seam (срез 12-26 —
+    /// паритет-фикс D1 30.12: прод-проводка `tun_direction` ставит
+    /// шов ПОСЛЕ композиции, до запуска драйвера — прецедент
+    /// [`WorkerSession::install_sniffer`]; делегат
+    /// [`Pipeline::set_process_lookup`]).
+    pub fn install_process_lookup(
+        &mut self,
+        lookup: Arc<dyn crate::process_lookup::ProcessLookup>,
+        mode: crate::process_lookup::FindProcessMode,
+    ) {
+        self.pipeline.set_process_lookup(lookup, mode);
+    }
+
     /// The plane, применённый в пайплайн (диагностика драйвера —
     /// состояние живёт в пайплайне, 12-12-i).
     #[must_use]

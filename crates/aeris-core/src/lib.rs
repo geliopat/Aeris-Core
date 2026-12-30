@@ -352,6 +352,12 @@ pub mod sniffer_config;
 // the host (D-54).
 #[cfg(windows)]
 pub mod killswitch_startup;
+// 12-26 (паритет-фикс D1 30.12): the process-identity lookup seam
+// (socket→PID→image, reference process_windows.go parity) — the
+// pipeline enriches `Metadata.process_name`/`process_path` before the
+// rule match, gated on `RuleChain::requires_process` +
+// `find-process-mode`.
+pub mod process_lookup;
 pub mod tun_bridge;
 pub mod tun_command;
 pub mod tun_pipeline;

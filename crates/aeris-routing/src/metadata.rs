@@ -9,9 +9,13 @@ pub enum Network {
 
 /// Connection metadata consumed by rule matchers.
 ///
-/// Field semantics mirror the reference metadata (`Host`, `SrcIP`, `DstIP`,
-/// `DstPort`, `Process`, `ProcessPath`): absent fields simply disable the
-/// matchers that need them. The domain is stored as given; the domain
+/// Field semantics mirror the reference metadata (`Host`, `SrcIP`,
+/// `SrcPort`, `DstIP`, `DstPort`, `Process`, `ProcessPath`): absent fields
+/// simply disable the matchers that need them. `src_port` is data for the
+/// integration layer's process lookup (срез 12-26, паритет-фикс D1 30.12:
+/// the reference `FindProcessName(network, SrcIP, SrcPort)` keys on the
+/// source port); the `SRC-PORT` MATCHER stays deferred (`DEFERRED_
+/// REFERENCE_TYPES`) — the field never feeds a rule match by itself. The domain is stored as given; the domain
 /// matchers lowercase it at match time (reference parity:
 /// `strings.ToLower(metadata.RuleHost())`). The reference additionally
 /// prefers a sniffed host (`SniffHost`) over `Host`; Aeris models the
@@ -31,6 +35,7 @@ pub enum Network {
 pub struct Metadata {
     network: Option<Network>,
     src_ip: Option<IpAddr>,
+    src_port: Option<u16>,
     dst_ip: Option<IpAddr>,
     dst_port: Option<u16>,
     domain: Option<String>,
@@ -57,6 +62,14 @@ impl Metadata {
     /// Builder-style setter; consumes and returns self.
     pub fn with_src_ip(mut self, ip: IpAddr) -> Self {
         self.src_ip = Some(ip);
+        self
+    }
+
+    /// Builder-style setter; consumes and returns self. The source port
+    /// (срез 12-26, D1): the process-lookup key material — no matcher
+    /// reads it (the `SRC-PORT` type stays deferred).
+    pub fn with_src_port(mut self, port: u16) -> Self {
+        self.src_port = Some(port);
         self
     }
 
@@ -96,6 +109,12 @@ impl Metadata {
 
     pub fn src_ip(&self) -> Option<IpAddr> {
         self.src_ip
+    }
+
+    /// The source port (срез 12-26, D1 — the process-lookup key
+    /// material; no matcher reads it).
+    pub fn src_port(&self) -> Option<u16> {
+        self.src_port
     }
 
     pub fn dst_ip(&self) -> Option<IpAddr> {
@@ -203,6 +222,7 @@ mod tests {
         let md = Metadata::new()
             .with_network(Network::Tcp)
             .with_src_ip("192.168.1.2".parse().unwrap())
+            .with_src_port(51234)
             .with_dst_ip("93.184.216.34".parse().unwrap())
             .with_dst_port(443)
             .with_domain("example.org")
@@ -210,6 +230,7 @@ mod tests {
             .with_process_path(r"C:\Apps\app.exe");
         assert_eq!(md.network(), Some(Network::Tcp));
         assert_eq!(md.src_ip().unwrap().to_string(), "192.168.1.2");
+        assert_eq!(md.src_port(), Some(51234));
         assert_eq!(md.dst_ip().unwrap().to_string(), "93.184.216.34");
         assert_eq!(md.dst_port(), Some(443));
         assert_eq!(md.domain(), Some("example.org"));
@@ -222,6 +243,7 @@ mod tests {
         let md = Metadata::new();
         assert!(md.network().is_none());
         assert!(md.src_ip().is_none());
+        assert!(md.src_port().is_none());
         assert!(md.dst_ip().is_none());
         assert!(md.dst_port().is_none());
         assert!(md.domain().is_none());

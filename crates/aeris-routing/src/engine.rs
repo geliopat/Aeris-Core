@@ -311,6 +311,31 @@ impl RuleChain {
         &self.warnings
     }
 
+    /// Whether ANY compiled rule can consume process metadata
+    /// (`PROCESS-NAME`/`PROCESS-PATH`, including inside logic and
+    /// `SUB-RULE` payloads, plus the provider classical lists — срез
+    /// 12-26, паритет-фикс D1 30.12). The integration layer gates the
+    /// (expensive) socket→PID→image enrichment on this flag instead of
+    /// probing per flow.
+    ///
+    /// Scope note (documented): the reference also triggers its process
+    /// helper for `PROCESS-*-REGEX`/`PROCESS-*-WILDCARD` rules — those
+    /// types are inert `Unsupported` in Aeris (no match can consume the
+    /// metadata), so they do NOT raise this flag.
+    #[must_use]
+    pub fn requires_process(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| tree_requires_process(&entry.rule))
+            || self.sub_rules.values().flatten().any(tree_requires_process)
+            || self
+                .providers
+                .values()
+                .filter_map(|provider| provider.classical_rules())
+                .flatten()
+                .any(tree_requires_process)
+    }
+
     /// Number of chain entries.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -523,6 +548,19 @@ fn validate_geo_tree(
         Rule::Not { rule: inner, .. } => validate_geo_tree(inner, geo, source, index),
         Rule::SubRule { rule: inner, .. } => validate_geo_tree(inner, geo, source, index),
         _ => Ok(()),
+    }
+}
+
+/// One rule tree's process-consumption scan (срез 12-26, D1): the typed
+/// process matchers fire; nested logic recurses (the same walk shape as
+/// [`resource_needs`]).
+fn tree_requires_process(rule: &Rule) -> bool {
+    match rule {
+        Rule::ProcessName { .. } | Rule::ProcessPath { .. } => true,
+        Rule::And { rules, .. } | Rule::Or { rules, .. } => rules.iter().any(tree_requires_process),
+        Rule::Not { rule: inner, .. } => tree_requires_process(inner),
+        Rule::SubRule { rule: inner, .. } => tree_requires_process(inner),
+        _ => false,
     }
 }
 
