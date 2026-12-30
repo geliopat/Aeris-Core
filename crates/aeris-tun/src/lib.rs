@@ -168,7 +168,12 @@ pub use tcp_session::{
     TCP_SESSION_IDLE_HORIZON_NS, TcpSessionKey, TcpSessionRegistry, TcpSessionStats,
     TcpTerminationProfile, TcpTerminator, TimeSource,
 };
-pub use tcp_wire::{ParsedTcpFrame, ReplyTarget, TcpAddr, TcpWireFamily, parse_tcp_frame};
+// 12-17-i: `encode_reply_frame` — направление-агностик сериализатор
+// OutSegment → IP-кадр (WG-нога `aeris-core::wg_leg` использует его
+// для исходящей адресации; паритет C.7d1 — дом-грамматика).
+pub use tcp_wire::{
+    ParsedTcpFrame, ReplyTarget, TcpAddr, TcpWireFamily, encode_reply_frame, parse_tcp_frame,
+};
 pub use udp_flow::{
     DequeueOutcome, EnqueueOutcome, NIC_DATAGRAM_CAP, UDP_FLOW_IDLE_HORIZON_NS,
     UDP_FLOW_QUEUE_CAPACITY, UdpAddr, UdpDatagram, UdpFlowKey, UdpFlowRegistry, UdpFlowStats,

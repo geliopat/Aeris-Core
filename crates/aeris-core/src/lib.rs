@@ -347,6 +347,9 @@ pub mod tun_runtime;
 pub mod tun_session;
 pub mod tun_wg;
 pub mod tun_wg_command;
+// 12-17-i: WG-нога нетстака (поток → RIPS → IPv4 → WireGuardSession;
+// аудит mihomo af0c8cd6 — журнал этапа 12, PROJECT-запись WG/AWG).
+pub mod wg_leg;
 // 11-1c (P3-E): the production VPN session assembly — the config →
 // RoutePlan → interface/WFP plan surfaces behind the injected host
 // probes (the pure assembly stays platform-neutral, D-54; the

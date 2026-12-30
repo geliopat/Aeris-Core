@@ -110,6 +110,7 @@ dependencies = [
  "aeris-ntp",
  "aeris-powrprof",
  "aeris-reload",
+ "aeris-rips",
  "aeris-routing",
  "aeris-tls",
  "aeris-transport",

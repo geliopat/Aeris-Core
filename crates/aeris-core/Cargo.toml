@@ -20,6 +20,13 @@ aeris-connect = { version = "=0.1.0", path = "../aeris-connect" }
 # Workspace path pin — the dependency is acyclic and adds NO new graph
 # node (the aeris-tun -> aeris-rips precedent).
 aeris-tun = { version = "=0.1.0", path = "../aeris-tun" }
+# 12-17-i (WG/AWG, стадия 4): нога WG-нетстака (`wg_leg`) — RIPS-движок
+# + IPv4/UDP-грамматики прямого использования в диалер-слое (прецедент
+# «поток → IP-пакеты → туннель», аудит mihomo af0c8cd6). Workspace
+# path pin — узел уже в графе через aeris-tun, НОЛЬ новых узлов;
+# ациклично (aeris-rips зависит только от thiserror); DEPENDENCY-POLICY
+# учитывает ребро одной строкой.
+aeris-rips = { version = "=0.1.0", path = "../aeris-rips" }
 # 12-4 (Fwpm-шов WFP-сирот): the production Kill Switch startup driver
 # (`killswitch_startup`) composes the `aeris-wfp` enumeration surface
 # onto the `network_recovery::WfpStartupOps` seam. Workspace path pin —
