@@ -84,6 +84,28 @@ pub struct DeferredNode {
     pub reason: DeferredReason,
 }
 
+/// Предупреждение о консумпции диал-опций ноды (C7, срез 12-40c):
+/// честная отчётность слоя композиции про отложенное/неподдерживаемое
+/// потребление (решение C7 — тихих потерь нет, AGENTS §3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeWarning {
+    /// `routing-mark` ≠ 0 — нода просит марку исходящих пакетов
+    /// (mihomo `adapter/outbound/base.go:205`); в ядре Aeris FFI-
+    /// механики марки нет (решение C7 — честное предупреждение, не
+    /// тихий no-op).
+    RoutingMarkUnsupported {
+        /// Имя ноды (идентификатор записи — дисциплина DIAGNOSTICS).
+        name: String,
+    },
+    /// `tfo: true` — запрошен TCP Fast Open; консумпция — срез
+    /// 12-40d (ленивая early-data обёртка tfo-go): REPORT-отложение
+    /// на время реализации обёртки.
+    TfoDeferred {
+        /// Имя ноды (идентификатор записи — дисциплина DIAGNOSTICS).
+        name: String,
+    },
+}
+
 /// The composition outcome: the mapped node templates (dialer-ready)
 /// plus the deferred entries in document order (детерминизм —
 /// дисциплина отчётов дома). (`NodeSpec` — без `PartialEq`: сравнение
@@ -100,6 +122,9 @@ pub struct NodeComposition {
     /// диале; у WG-нод несущее живёт в [`WgNodeTemplate`].
     vless_carriers: HashMap<String, String>,
     deferred: Vec<DeferredNode>,
+    /// Предупреждения консумпции диал-опций (C7 12-40c — документный
+    /// порядок: детерминизм отчётов дома).
+    warnings: Vec<NodeWarning>,
 }
 
 /// A WG node template (срез 12-17-iv): парсинг сессии
@@ -220,6 +245,13 @@ impl NodeComposition {
     pub fn deferred(&self) -> &[DeferredNode] {
         &self.deferred
     }
+
+    /// Предупреждения консумпции диал-опций (C7 12-40c — документный
+    /// порядок: детерминизм отчётов).
+    #[must_use]
+    pub fn warnings(&self) -> &[NodeWarning] {
+        &self.warnings
+    }
 }
 
 /// The composition error: дубликат имени — ОТКАЗ (паритет mihomo
@@ -260,12 +292,14 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
     let mut wg_nodes: HashMap<String, WgNodeTemplate> = HashMap::new();
     let mut vless_carriers: HashMap<String, String> = HashMap::new();
     let mut deferred = Vec::new();
+    let mut warnings = Vec::new();
     let Some(entries) = doc.proxies() else {
         return Ok(NodeComposition {
             nodes,
             wg_nodes,
             vless_carriers,
             deferred,
+            warnings,
         });
     };
     for entry in entries {
@@ -307,6 +341,9 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
         if type_name == "wireguard" {
             match build_wg_template(entry) {
                 Ok(template) => {
+                    // C7 12-40c: честная отчётность консумпции
+                    // диал-опций WG-ноды (документный порядок).
+                    push_dial_warnings(&mut warnings, name, &template.spec.dial);
                     wg_nodes.insert(name.to_owned(), template);
                 }
                 Err(_) => {
@@ -357,6 +394,9 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
                 if let Some(carrier) = carrier {
                     vless_carriers.insert(name.to_owned(), carrier);
                 }
+                // C7 12-40c: честная отчётность консумпции диал-опций
+                // ноды (документный порядок).
+                push_dial_warnings(&mut warnings, name, &spec.dial);
                 nodes.insert(name.to_owned(), spec);
             }
             Err(_) => {
@@ -374,7 +414,29 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
         wg_nodes,
         vless_carriers,
         deferred,
+        warnings,
     })
+}
+
+/// C7 12-40c: предупреждения консумпции диал-опций одной ноды
+/// (документный порядок — детерминизм отчётов). `mptcp` — тихий no-op
+/// (решение C7), `ip-version`/`interface-name` консумируются диал-
+/// сайтами без отложения — предупреждений не несут.
+fn push_dial_warnings(
+    warnings: &mut Vec<NodeWarning>,
+    name: &str,
+    dial: &aeris_connect::DialOptions,
+) {
+    if dial.routing_mark != 0 {
+        warnings.push(NodeWarning::RoutingMarkUnsupported {
+            name: name.to_owned(),
+        });
+    }
+    if dial.tfo {
+        warnings.push(NodeWarning::TfoDeferred {
+            name: name.to_owned(),
+        });
+    }
 }
 
 /// Разбор WG-шаблона (срез 12-17-iv): спецификация сессии —
@@ -732,5 +794,59 @@ mod tests {
         ]));
         let error = compose_nodes(&doc).expect_err("duplicate refuses");
         assert_eq!(error.duplicate_name, "dup");
+    }
+
+    // ===== C7 12-40c: предупреждения консумпции диал-опций =====
+
+    #[test]
+    fn dial_option_warnings_report_routing_mark_and_tfo() {
+        // `routing-mark` ≠ 0 и `tfo: true` — честные предупреждения
+        // (решение C7: тихих потерь нет); `mptcp`/`ip-version`/
+        // `interface-name` предупреждений не несут.
+        let mut marked = vless("marked", "m.example");
+        marked["routing-mark"] = serde_json::json!(7);
+        let mut tfo = vless("tfo-node", "t.example");
+        tfo["tfo"] = serde_json::json!(true);
+        let mut quiet = vless("quiet", "q.example");
+        quiet["mptcp"] = serde_json::json!(true);
+        quiet["ip-version"] = serde_json::json!("ipv4");
+        quiet["interface-name"] = serde_json::json!("Ethernet");
+        let doc = document(serde_json::json!([marked, tfo, quiet]));
+        let comp = compose_nodes(&doc).expect("compose");
+        assert_eq!(
+            comp.warnings(),
+            &[
+                NodeWarning::RoutingMarkUnsupported {
+                    name: "marked".to_owned(),
+                },
+                NodeWarning::TfoDeferred {
+                    name: "tfo-node".to_owned(),
+                },
+            ],
+            "документный порядок — детерминизм отчётов"
+        );
+    }
+
+    #[test]
+    fn wg_node_dial_options_warn_too() {
+        // WG-нода — тот же REPORT (консумпция симметрична носителям).
+        let mut entry = wg_entry("wg-mark", false);
+        entry["routing-mark"] = serde_json::json!(3);
+        let doc = document(serde_json::json!([entry]));
+        let comp = compose_nodes(&doc).expect("compose");
+        assert_eq!(
+            comp.warnings(),
+            &[NodeWarning::RoutingMarkUnsupported {
+                name: "wg-mark".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn inert_dial_options_produce_no_warnings() {
+        // Ключи не заданы — пустой список предупреждений.
+        let doc = document(serde_json::json!([vless("plain", "p.example")]));
+        let comp = compose_nodes(&doc).expect("compose");
+        assert!(comp.warnings().is_empty());
     }
 }

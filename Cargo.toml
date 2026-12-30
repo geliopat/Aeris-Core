@@ -33,6 +33,7 @@ members = [
     "crates/aeris-wintun",
     "crates/aeris-wfp",
     "crates/aeris-iphlpapi",
+    "crates/aeris-winsock",
     "crates/aeris-powrprof",
     "crates/aeris-rips",
     "crates/aeris-ntp",

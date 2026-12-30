@@ -275,32 +275,17 @@ impl DirectUdpSession for SystemDirectUdpSession {
 // ---------------------------------------------------------------------------
 
 /// The reference guard predicate (mihomo parity — Go
-/// `netip.Addr.IsGlobalUnicast` semantics): unicast, not loopback,
-/// not unspecified, not multicast, not link-local. The stable std
-/// spelling (`IpAddr::is_global`) is unstable — the predicate rides
-/// locally (the octet grammar mirrors the Go shape).
+/// `netip.Addr.IsGlobalUnicast` semantics): the CANONICAL spelling
+/// lives in `aeris-winsock` (12-40c — the single source of truth
+/// shared by the DIRECT leg and the node dial options; the Go 1.27
+/// toolchain verification rides the aeris-winsock test matrix: the
+/// private spaces COUNT as global, the 4-in-6 shape rides the v4
+/// family, the exact 255.255.255.255 broadcast excludes). The former
+/// local copy diverged from the reference on the IPv6 arm (it required
+/// the first 16 octets zero — excluding every real global v6
+/// destination); the import closes that gap.
 #[cfg(windows)]
-fn is_global_unicast(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            !v4.is_multicast()
-                && !v4.is_loopback()
-                && octets[0] != 0
-                && octets[0] != 255
-                // the link-local block 169.254.0.0/16
-                && !(octets[0] == 169 && octets[1] == 254)
-        }
-        IpAddr::V6(v6) => {
-            let octets = v6.octets();
-            !v6.is_multicast()
-                && !v6.is_loopback()
-                && octets[..16].iter().all(|byte| *byte == 0)
-                // the link-local block fe80::/10
-                && !(octets[0] == 0xFE && (octets[1] & 0xC0) == 0x80)
-        }
-    }
-}
+use aeris_winsock::is_global_unicast;
 
 /// The injectable source-interface seam (D-54, 12-12a-i): the
 /// physical-interface resolution for the DIRECT-leg bind. The

@@ -183,6 +183,7 @@ fn bridge_over_device(mtu: u32, label: &str) -> Option<(WgTunnel<WintunTunDevice
     let spec = WireGuardNodeSpec {
         config,
         amnezia: AmneziaWGParams::default(),
+        dial: Default::default(),
     };
     let session =
         WireGuardSession::with_socket(&spec, client_socket, server_addr).expect("session");

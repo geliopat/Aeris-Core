@@ -220,6 +220,7 @@ async fn connect_xhttp_over_tls_against_real_xray() {
         h2_opts: None,
         mkcp_opts: None,
         alpn: None,
+        dial: aeris_connect::DialOptions::default(),
         target: TargetSpec {
             host: "127.0.0.1".to_owned(),
             port: echo_port,
@@ -380,6 +381,7 @@ async fn connect_xhttp_multi_post_against_real_xray() {
         h2_opts: None,
         mkcp_opts: None,
         alpn: None,
+        dial: aeris_connect::DialOptions::default(),
         target: TargetSpec {
             host: "127.0.0.1".to_owned(),
             port: echo_port,

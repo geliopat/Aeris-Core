@@ -540,6 +540,68 @@ fn bool_field(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// C7 (12-40c): weak boolean field shape — the reference proxy
+/// decoder (`WeaklyTypedInput: true`, adapter/parser.go:12) decodes
+/// Go `bool` from a boolean OR an integer (≠0 → true; `decodeBool`
+/// structure.go:233-250 — a string or a float refuses: the decoder
+/// carries no case for them). Null reads as NOT SET (D-66 п.1).
+/// `tfo` / `mptcp` ride this shape (the value consumption lands in
+/// aeris-connect — the dial options; TFO rides 12-40d).
+fn weak_bool_field(map: &Map<String, Value>, field: &str, path: &str) -> Result<(), Error> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(()),
+        Some(value)
+            if value.is_boolean() || value.as_i64().is_some() || value.as_u64().is_some() =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(shape(path)),
+    }
+}
+
+/// C7 (12-40c): weak string field shape — the reference decoder
+/// stringifies integers into the Go `string` field (`decodeString`
+/// structure.go:212-231, weakly typed); floats refuse at the gate
+/// (the house float boundary — the A8.5 precedent: the reference
+/// spelling would be `FormatFloat('E')` garbage like `1.5E+00`, a
+/// documented stricter divergence). `interface-name` rides the shape
+/// directly; `ip-version` rides it through the `DNSPrefer`
+/// TextUnmarshaler (structure.go:607-627 → constant/dns.go:93-100):
+/// ANY string or integer passes the gate — unknown spellings (and
+/// every integer, which never matches the word map) map to DualStack
+/// at the connect layer (the reference silence). Null reads as NOT
+/// SET (D-66 п.1).
+fn weak_string_field(map: &Map<String, Value>, field: &str, path: &str) -> Result<(), Error> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(()),
+        Some(value)
+            if value.is_string() || value.as_i64().is_some() || value.as_u64().is_some() =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(shape(path)),
+    }
+}
+
+/// C7 (12-40c): strict integer field shape — the D12 precedent
+/// (`listen-routing-mark`, lib.rs:1527-1535): the reference type is
+/// Go `int`; any i64 integer decodes (negatives included), floats
+/// and strings refuse at the gate even though the weak decoder
+/// admits numeric strings / truncated floats (the house fail-closed
+/// pattern — the reference would wrap the (i64::MAX, u64::MAX] range
+/// silently). Null reads as NOT SET (D-66 п.1). `routing-mark` rides
+/// this shape (the consumption — the honest warning — lands in
+/// aeris-core, 12-40c).
+fn strict_int_field(map: &Map<String, Value>, field: &str, path: &str) -> Result<(), Error> {
+    if map
+        .get(field)
+        .is_some_and(|value| !value.is_null() && value.as_i64().is_none())
+    {
+        return Err(shape(path));
+    }
+    Ok(())
+}
+
 fn string_list(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
     // FlClashX/Mihomo emits explicit `null` for unused list fields
     // (`direct-nameserver: null`, `nameserver-policy: null`, ...); the
@@ -1614,6 +1676,21 @@ impl ConfigDocument {
                 )?;
             }
             protocol::check_proxy(p, kind)?;
+            // 12-40c C7 часть 1 (пакет владельца 30.12): the five
+            // BasicOption keys (base.go:193-207) ride the reference weak
+            // proxy decoder shapes (adapter/parser.go:12 —
+            // `WeaklyTypedInput: true`; per-key weak/strict semantics —
+            // the helper docs above). Null reads as NOT SET (D-66 п.1).
+            // Consumption: ip-version rides resolve_server (12-40c),
+            // interface-name rides the TCP dial sites via the
+            // connect_node_stream helper (12-40c); tfo is REPORTED as
+            // deferred until 12-40d; routing-mark and mptcp carry honest
+            // warnings / no-op (aeris-core node composition).
+            weak_bool_field(p, "tfo", "proxies[].tfo")?;
+            weak_bool_field(p, "mptcp", "proxies[].mptcp")?;
+            weak_string_field(p, "interface-name", "proxies[].interface-name")?;
+            weak_string_field(p, "ip-version", "proxies[].ip-version")?;
+            strict_int_field(p, "routing-mark", "proxies[].routing-mark")?;
             let mut edges = Vec::new();
             if let Some(dialer) = p.get("dialer-proxy") {
                 edges.push(nonempty(dialer, "proxies[].dialer-proxy")?);

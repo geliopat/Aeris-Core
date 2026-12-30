@@ -1317,6 +1317,7 @@ mod tests {
             h2_opts: None,
             mkcp_opts: None,
             alpn: None,
+            dial: Default::default(),
             target: TargetSpec {
                 host: "127.0.0.1".to_owned(),
                 port: 80,

@@ -286,6 +286,12 @@ pub struct Hysteria2NodeSpec {
     /// ([`crate::tls_trust`]). Инертны при отсутствии — исторический
     /// путь ([`hysteria2_client_tls`]). `Debug` редуцирует mTLS-пару.
     pub trust: crate::tls_trust::TrustFields,
+    /// Нодные диал-опции (C7, срез 12-40c): пять ключей `BasicOption`
+    /// (mihomo `adapter/outbound/base.go:193-207`) — парсинг слабых форм
+    /// эталона; матрица консумпции — в [`crate::basic_dial`] (QUIC-
+    /// поверхность: `ip-version` — фильтр резолва; `interface-name` —
+    /// документированный разрыв C7).
+    pub dial: crate::basic_dial::DialOptions,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -313,6 +319,7 @@ impl std::fmt::Debug for Hysteria2NodeSpec {
             .field("ech", &self.ech)
             // TrustFields сам печатает наличия (СЕКРЕТ — §2: mTLS-ключ).
             .field("trust", &self.trust)
+            .field("dial", &self.dial)
             .field("target", &self.target)
             .finish()
     }
@@ -457,6 +464,10 @@ impl Hysteria2NodeSpec {
             Some(_) => return Err(ConnectError::InvalidField("proxies[].tls")),
         }
 
+        // C7 12-40c: нодный BasicOption (пять ключей диал-опций — слабые
+        // формы эталона; матрица консумпции — [`crate::basic_dial`]).
+        let dial = crate::basic_dial::DialOptions::from_proxy(obj)?;
+
         Ok(Self {
             password: password.to_owned(),
             server: server.to_owned(),
@@ -475,6 +486,7 @@ impl Hysteria2NodeSpec {
             realm,
             ech,
             trust,
+            dial,
             target,
         })
     }
@@ -1519,11 +1531,21 @@ async fn resolve_realm_endpoints(
         .url
         .port
         .unwrap_or(if realm.url.https { 443 } else { 80 });
-    let addresses = crate::resolve_server(&realm.url.host, control_port).await?;
+    // C7 12-40c: realm-резолв НЕ консумирует нодный `ip-version`
+    // (решение C7: realm ip-version не трогать — семейственный фильтр
+    // realm-плоскости живёт внутри крейта).
+    let addresses = crate::resolve_server(
+        &realm.url.host,
+        control_port,
+        crate::basic_dial::IpVersion::DualStack,
+    )
+    .await?;
     // STUN-серверы (порядок записей; каждый — resolve_server).
     let mut stun_servers = Vec::new();
     for (host, port) in &realm.stun_servers {
-        stun_servers.extend(crate::resolve_server(host, *port).await?);
+        stun_servers.extend(
+            crate::resolve_server(host, *port, crate::basic_dial::IpVersion::DualStack).await?,
+        );
     }
     Ok((addresses, stun_servers))
 }
@@ -1595,7 +1617,9 @@ pub async fn connect_hysteria2(
         return connect_hysteria2_realm(spec, realm, tls).await;
     }
     let opts = spec.connect_options();
-    let addrs = crate::resolve_server(&spec.server, spec.port).await?;
+    // C7 12-40c: фильтр семейств резолва (`ip-version`); QUIC-привязка
+    // интерфейса — документированный разрыв C7.
+    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
         // OsRng: production randomness for the auth padding (the crate

@@ -44,6 +44,13 @@ use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// Нодные диал-опции (C7, срез 12-40c): пять ключей `BasicOption` —
+/// парсинг слабых форм эталона и механики диала (бинд интерфейса /
+/// фильтр семейств резолва). Реэкспорт — тип публичный (поле спек),
+/// модуль приватный (внутренняя механика).
+mod basic_dial;
+pub use basic_dial::{DialOptions, IpVersion};
+
 /// WireGuard/AmneziaWG connect slice (PROTO-03, stage 6).
 pub mod wireguard;
 pub use wireguard::{WireGuardConnectError, WireGuardNodeSpec};
@@ -722,6 +729,10 @@ pub struct NodeSpec {
     /// yaml-декод отличает `alpn: []` от отсутствия). Матрица применения —
     /// [`transport_alpn`].
     pub alpn: Option<Vec<String>>,
+    /// Нодные диал-опции (C7, срез 12-40c): пять ключей `BasicOption`
+    /// (mihomo `adapter/outbound/base.go:193-207`) — парсинг слабых форм
+    /// эталона; матрица консумпции — в [`basic_dial`].
+    pub dial: basic_dial::DialOptions,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -949,6 +960,9 @@ impl NodeSpec {
         let h2_opts = parse_h2_opts(obj)?;
         let mkcp_opts = parse_mkcp_opts(obj)?;
         let alpn = optional_str_array(obj, "alpn", "proxies[].alpn")?;
+        // C7 12-40c: нодный BasicOption (пять ключей диал-опций — слабые
+        // формы эталона; матрица консумпции — [`basic_dial`]).
+        let dial = basic_dial::DialOptions::from_proxy(obj)?;
 
         Ok(NodeSpec {
             uuid: uuid.to_owned(),
@@ -965,6 +979,7 @@ impl NodeSpec {
             h2_opts,
             mkcp_opts,
             alpn,
+            dial,
             target,
         })
     }
@@ -978,25 +993,41 @@ fn parse_account_id(uuid: &str) -> Result<[u8; 16], ConnectError> {
     Ok(*parsed.as_bytes())
 }
 
-/// Resolve the node server host to all its [`SocketAddr`]s, in resolver order.
+/// Resolve the node server host to all its [`SocketAddr`]s, in resolver
+/// order, filtered/reordered by the node IP-version preference (C7
+/// 12-40c — parity `component/dialer`: `WithOnlySingleStack` constrains
+/// the family, `WithPreferIPv4/6` reorders the race; see
+/// [`basic_dial::IpVersion::select`]).
 ///
 /// Dual-stack hosts (e.g. `localhost` → `::1` + `127.0.0.1`) legitimately
 /// return several addresses; the connect path tries them in order until one
 /// transport connects (Happy-Eye-Balls style), so a single refused family does
-/// not fail the node. Fails closed only when resolution errors or yields none.
-async fn resolve_server(host: &str, port: u16) -> Result<Vec<SocketAddr>, ConnectError> {
+/// not fail the node. Fails closed when resolution errors, yields none, or
+/// the family filter empties the list (the reference `ErrorNoIpAddress`
+/// shape — `dialer.go:226-227`).
+async fn resolve_server(
+    host: &str,
+    port: u16,
+    prefer: basic_dial::IpVersion,
+) -> Result<Vec<SocketAddr>, ConnectError> {
     // An IP literal needs no DNS.
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|err| ConnectError::Resolve(err.kind()))?
-        .collect();
-    if addrs.is_empty() {
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|err| ConnectError::Resolve(err.kind()))?
+            .collect();
+        if resolved.is_empty() {
+            return Err(ConnectError::Resolve(std::io::ErrorKind::NotFound));
+        }
+        resolved
+    };
+    let selected = prefer.select(addrs);
+    if selected.is_empty() {
         return Err(ConnectError::Resolve(std::io::ErrorKind::NotFound));
     }
-    Ok(addrs)
+    Ok(selected)
 }
 
 /// Represent the target host as a VLESS wire address.
@@ -1957,6 +1988,7 @@ pub(crate) async fn dial_transport(
     transport: &Transport,
     server: &str,
     port: u16,
+    dial: &basic_dial::DialOptions,
     network: NodeNetwork,
     tls_sni: ServerName<'static>,
     tls: &Arc<ClientConfig>,
@@ -1965,13 +1997,14 @@ pub(crate) async fn dial_transport(
 ) -> Result<TransportStream, ConnectError> {
     // mKCP — единственный UDP-транспорт поверхности: свой диал-путь
     // (UDP → KCP → TLS сверх; оркл `vmess.go dialContext`), отдельный от
-    // TCP-цикла ниже.
+    // TCP-цикла ниже. UDP-привязка интерфейса — документированный
+    // разрыв C7 (решение: бинд только на TCP-диал-сайтах).
     if network == NodeNetwork::Mkcp {
         let cfg = upgrade
             .mkcp
             .as_ref()
             .ok_or(ConnectError::Unsupported("mkcp params (network=mkcp)"))?;
-        return dial_mkcp(transport, server, port, cfg, tls_sni, tls).await;
+        return dial_mkcp(transport, server, port, dial.ip_version, cfg, tls_sni, tls).await;
     }
     // A7-3 гард: shadow-tls v2 фрейминг определён для TCP-семейства
     // (tcp/ws/grpc — оркл-ветки аддонов trojan.go); прочие сети у
@@ -1985,10 +2018,20 @@ pub(crate) async fn dial_transport(
     {
         return Err(ConnectError::Unsupported("shadow-tls network"));
     }
-    let addrs = resolve_server(server, port).await?;
+    // C7 12-40c: порядок — резолв (фильтр семейств `ip-version`) →
+    // резолв индекса интерфейса (ошибка пропагирует: тихого
+    // разбинженного фолбэка нет — форма эталона `ErrIfaceNotFound`) →
+    // цикл адресов (привязанный диал — `connect_tcp_bound`, инертный —
+    // `connect_tcp`; учёт capacity/таймаутов одинаков).
+    let addrs = resolve_server(server, port, dial.ip_version).await?;
+    let bind_index = basic_dial::resolve_bind_index(dial)?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
-        let stream = match transport.connect_tcp(addr).await {
+        let connected = match bind_index {
+            Some(if_index) => transport.connect_tcp_bound(addr, if_index).await,
+            None => transport.connect_tcp(addr).await,
+        };
+        let stream = match connected {
             Ok(conn) => conn.into_stream(),
             Err(err) => {
                 last_err = Some(ConnectError::Transport(err));
@@ -2112,11 +2155,12 @@ async fn dial_mkcp(
     transport: &Transport,
     server: &str,
     port: u16,
+    prefer: basic_dial::IpVersion,
     cfg: &aeris_kcp::MkcpConfig,
     tls_sni: ServerName<'static>,
     tls: &Arc<ClientConfig>,
 ) -> Result<TransportStream, ConnectError> {
-    let addrs = resolve_server(server, port).await?;
+    let addrs = resolve_server(server, port, prefer).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
         let guard = match transport.connect_udp(addr).await {
@@ -2310,6 +2354,7 @@ async fn dial_node_stream(
         transport,
         &spec.server,
         spec.port,
+        &spec.dial,
         spec.network,
         tls_sni,
         &tls_cfg,
@@ -2680,16 +2725,13 @@ pub async fn connect_reality(
         spec.fingerprint.as_deref(),
     );
 
-    let addrs = resolve_server(&spec.server, spec.port).await?;
+    let addrs = resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
-        let mut stream = match tokio::net::TcpStream::connect(addr).await {
+        let mut stream = match basic_dial::connect_node_stream(addr, &spec.dial).await {
             Ok(s) => s,
             Err(err) => {
-                last_err = Some(ConnectError::Transport(aeris_transport::Error::Io(
-                    aeris_transport::Operation::Connect,
-                    err.kind(),
-                )));
+                last_err = Some(err);
                 continue;
             }
         };
@@ -2856,16 +2898,13 @@ pub async fn connect_xhttp_reality(
 
     // 4. Resolve + dial; protocol failure on a reachable address is
     //    authoritative (no cross-family retry), matching connect_node.
-    let addrs = resolve_server(&spec.server, spec.port).await?;
+    let addrs = resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
-        let mut stream = match tokio::net::TcpStream::connect(addr).await {
+        let mut stream = match basic_dial::connect_node_stream(addr, &spec.dial).await {
             Ok(s) => s,
             Err(err) => {
-                last_err = Some(ConnectError::Transport(aeris_transport::Error::Io(
-                    aeris_transport::Operation::Connect,
-                    err.kind(),
-                )));
+                last_err = Some(err);
                 continue;
             }
         };
@@ -3065,7 +3104,7 @@ async fn connect_xhttp_reality_split(
         aeris_tls::fingerprints::resolve_for_connection(spec.fingerprint.as_deref().unwrap_or(""))
             .0;
 
-    let addrs = resolve_server(&spec.server, spec.port).await?;
+    let addrs = resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
         // Requests are built per attempt: the h2 request is single-use.
@@ -3106,12 +3145,7 @@ async fn connect_xhttp_reality_split(
         // in stream-up mode (failures surface on the downlink stream); the
         // REALITY HMAC verifier stays live on both connections regardless.
         let download = async {
-            let mut stream = tokio::net::TcpStream::connect(addr).await.map_err(|err| {
-                ConnectError::Transport(aeris_transport::Error::Io(
-                    aeris_transport::Operation::Connect,
-                    err.kind(),
-                ))
-            })?;
+            let mut stream = basic_dial::connect_node_stream(addr, &spec.dial).await?;
             let acc = aeris_reality::reality_exchange(
                 &mut stream,
                 &reality_config,
@@ -3138,12 +3172,7 @@ async fn connect_xhttp_reality_split(
         };
 
         let upload = async {
-            let mut stream = tokio::net::TcpStream::connect(addr).await.map_err(|err| {
-                ConnectError::Transport(aeris_transport::Error::Io(
-                    aeris_transport::Operation::Connect,
-                    err.kind(),
-                ))
-            })?;
+            let mut stream = basic_dial::connect_node_stream(addr, &spec.dial).await?;
             aeris_reality::reality_exchange(
                 &mut stream,
                 &reality_config,
@@ -3312,6 +3341,7 @@ mod tests {
             h2_opts: None,
             mkcp_opts: None,
             alpn: None,
+            dial: basic_dial::DialOptions::default(),
             target: TargetSpec {
                 host: "127.0.0.1".to_owned(),
                 port: 80,
@@ -3335,7 +3365,9 @@ mod tests {
     #[tokio::test]
     async fn resolves_ip_literal_without_dns() {
         // IP literals skip DNS; no network needed.
-        let addrs = resolve_server("127.0.0.1", 8443).await.expect("literal");
+        let addrs = resolve_server("127.0.0.1", 8443, basic_dial::IpVersion::DualStack)
+            .await
+            .expect("literal");
         assert_eq!(addrs.len(), 1);
         assert_eq!(
             addrs[0],
@@ -3347,7 +3379,12 @@ mod tests {
     async fn unresolvable_host_fails_closed() {
         // A `.invalid` TLD never resolves; resolution must surface an error,
         // never silently succeed.
-        let result = resolve_server("aeris-interop-invalid.invalid", 443).await;
+        let result = resolve_server(
+            "aeris-interop-invalid.invalid",
+            443,
+            basic_dial::IpVersion::DualStack,
+        )
+        .await;
         assert!(result.is_err(), "must fail closed on unresolvable host");
     }
 

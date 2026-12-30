@@ -296,6 +296,10 @@ pub struct TrojanNodeSpec {
     /// (uTLS-профиль REALITY-хендшейка), этот — SHA-256 пин
     /// сертификата (mihomo-паритет `fingerprint`).
     pub trust: crate::tls_trust::TrustFields,
+    /// Нодные диал-опции (C7, срез 12-40c): пять ключей `BasicOption`
+    /// (mihomo `adapter/outbound/base.go:193-207`) — парсинг слабых форм
+    /// эталона; матрица консумпции — в [`crate::basic_dial`].
+    pub dial: crate::basic_dial::DialOptions,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -320,6 +324,7 @@ impl std::fmt::Debug for TrojanNodeSpec {
             .field("shadow_tls", &self.shadow_tls)
             // TrustFields сам печатает наличия (СЕКРЕТ — §2: mTLS-ключ).
             .field("trust", &self.trust)
+            .field("dial", &self.dial)
             .field("target", &self.target)
             .finish()
     }
@@ -485,6 +490,9 @@ impl TrojanNodeSpec {
         // `client-fingerprint` ([`Self::fingerprint`] — uTLS-профиль
         // REALITY): разные YAML-ключи.
         let trust = crate::tls_trust::TrustFields::parse(obj)?;
+        // C7 12-40c: нодный BasicOption (пять ключей диал-опций — слабые
+        // формы эталона; матрица консумпции — [`crate::basic_dial`]).
+        let dial = crate::basic_dial::DialOptions::from_proxy(obj)?;
 
         Ok(Self {
             password: password.to_owned(),
@@ -502,6 +510,7 @@ impl TrojanNodeSpec {
             ss_cipher,
             shadow_tls,
             trust,
+            dial,
             target,
         })
     }
@@ -899,6 +908,7 @@ async fn dial_stream(
         transport,
         &spec.server,
         spec.port,
+        &spec.dial,
         spec.network,
         tls_sni,
         &tls_cfg,
@@ -1004,16 +1014,13 @@ async fn dial_reality_stream(
         spec.server_name.as_deref(),
         spec.fingerprint.as_deref(),
     );
-    let addrs = crate::resolve_server(&spec.server, spec.port).await?;
+    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
-        let tcp = match tokio::net::TcpStream::connect(addr).await {
+        let tcp = match crate::basic_dial::connect_node_stream(addr, &spec.dial).await {
             Ok(s) => s,
             Err(err) => {
-                last_err = Some(ConnectError::Transport(aeris_transport::Error::Io(
-                    aeris_transport::Operation::Connect,
-                    err.kind(),
-                )));
+                last_err = Some(err);
                 continue;
             }
         };

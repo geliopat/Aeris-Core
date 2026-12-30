@@ -49,6 +49,15 @@ aeris-reload = { version = "=0.1.0", path = "../aeris-reload" }
 # occupied-names composition). Workspace path pin — acyclic, NO new
 # graph node (the boundary crate follows the C.2a precedent).
 aeris-iphlpapi = { version = "=0.1.0", path = "../aeris-iphlpapi" }
+# C7 (срез 12-40c): the winsock boundary (the node dial-option mechanics —
+# the outgoing-interface bind + the TCP Fast Open extension grammar).
+# Workspace path pin — НОВЫЙ узел графа (workspace member, срез 12-40c),
+# НОЛЬ новых ВНЕШНИХ зависимостей (windows-sys =0.101.0 — тот же пин,
+# фичи — объединение существующих узлов; прецедент P3-A); ациклично
+# (aeris-winsock зависит только от aeris-iphlpapi — узел уже в графе);
+# DEPENDENCY-POLICY учитывает узел+ребро. direct_leg импортирует
+# `is_global_unicast` отовсюд (единственный источник, 12-40c).
+aeris-winsock = { version = "=0.1.0", path = "../aeris-winsock" }
 # 12-8b (сеть/восстановление, класс «питание»): the powrprof boundary
 # (suspend/resume notifications) composed onto the NetworkEventSource
 # seam (`PowerEventSource`). Workspace path pin — НОВЫЙ узел графа

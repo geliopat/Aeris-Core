@@ -7,3 +7,10 @@ publish.workspace = true
 
 [dependencies]
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+# Winsock boundary for the node dial options (C7, срез 12-40c): the
+# outgoing-interface bind mechanics (`IP_UNICAST_IF` — parity mihomo
+# `component/dialer/bind_windows.go`) ride the SAFE aeris-winsock facade
+# (the crate keeps its `#![forbid(unsafe_code)]` guarantee). The facade
+# compiles on every platform (the Windows-only internals are cfg-gated
+# inside); Aeris ships Windows.
+aeris-winsock = { version = "=0.1.0", path = "../aeris-winsock" }

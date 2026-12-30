@@ -193,6 +193,39 @@ pub struct Transport {
     control: Arc<Control>,
 }
 
+/// The bound-dial body (C7 12-40c — [`Transport::connect_tcp_bound`]):
+/// the winsock boundary sequence on a dedicated blocking thread (the
+/// completion poll grid is blocking), adopted into the tokio stream.
+/// The adopted std stream rides the non-blocking mode (the
+/// `aeris_winsock` adoption discipline — `from_std` registers it as-is).
+#[cfg(windows)]
+async fn bound_connect(
+    address: SocketAddr,
+    if_index: u32,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    let std_stream = tokio::task::spawn_blocking(move || {
+        aeris_winsock::dial_bound(address, if_index, std::time::Instant::now() + timeout)
+    })
+    .await
+    .map_err(|_| io::Error::other("the bound dial task failed"))?;
+    TcpStream::from_std(std_stream?)
+}
+
+/// The non-Windows refusal shape (the facade stays uniform; the bind
+/// mechanics are Windows-only — Aeris ships Windows).
+#[cfg(not(windows))]
+async fn bound_connect(
+    _address: SocketAddr,
+    _if_index: u32,
+    _timeout: Duration,
+) -> io::Result<TcpStream> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the outgoing-interface bind requires Windows",
+    ))
+}
+
 impl Transport {
     pub fn new(settings: Settings) -> Result<Self, Error> {
         let valid_timeout = |d: Duration| !d.is_zero() && d <= Duration::from_secs(86_400);
@@ -242,6 +275,53 @@ impl Transport {
         // Fail closed: a transport that stopped while the socket was being
         // established must not hand out a handle that can never do I/O. The
         // stream and its capacity permit are released on this path.
+        if self.stopped() {
+            return Err(Error::Cancelled);
+        }
+        stream
+            .set_nodelay(self.control.settings.tcp_nodelay)
+            .map_err(|err| Error::Io(Operation::Connect, err.kind()))?;
+        Ok(TcpConnection {
+            stream,
+            control: Arc::clone(&self.control),
+            _permit: permit,
+        })
+    }
+
+    /// Connect with the outgoing-interface bind (C7 12-40c — parity mihomo
+    /// `component/dialer` control callback `dialer.go:206-210` +
+    /// `bind_windows.go:15-37`): the SAME capacity/timeout/lifecycle
+    /// accounting as [`Self::connect_tcp`], but the socket is created and
+    /// bound (`IP_UNICAST_IF`) BEFORE the connect via the winsock boundary
+    /// ([`aeris_winsock::dial_bound`]).
+    ///
+    /// The bound dial runs on a dedicated blocking thread (the completion
+    /// poll grid is blocking — the `direct_leg` discipline) with the budget
+    /// equal to `connect_timeout`; shutdown/cancellation does NOT interrupt
+    /// the in-flight blocking dial — the budget bounds it, and the capacity
+    /// permit releases with the awaiting future.
+    ///
+    /// # Errors
+    /// Non-Windows hosts: [`Error::Io`] with [`io::ErrorKind::Unsupported`]
+    /// (the bind mechanics are Windows-only — Aeris ships Windows).
+    pub async fn connect_tcp_bound(
+        &self,
+        address: SocketAddr,
+        if_index: u32,
+    ) -> Result<TcpConnection, Error> {
+        let permit = self.control.reserve().await?;
+        let timeout = self.control.settings.connect_timeout;
+        let stream = self
+            .control
+            .io(
+                Operation::Connect,
+                timeout,
+                bound_connect(address, if_index, timeout),
+            )
+            .await?;
+        // The stopped-check discipline mirrors connect_tcp: a transport
+        // that stopped while the socket was being established must not
+        // hand out a handle that can never do I/O.
         if self.stopped() {
             return Err(Error::Cancelled);
         }

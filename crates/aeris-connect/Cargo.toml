@@ -158,6 +158,14 @@ aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
 # Base64 decoding of wireguard key fields in the connect spec parser
 # (same pin as the dev-dependency below; no new surface).
 base64 = "=0.23.1"
+# Winsock boundary for the node dial options (C7, срез 12-40c): the
+# SAFE aeris-winsock facade (the crate keeps its `#![forbid(unsafe_code)]`
+# guarantee) — the outgoing-interface bind sequence for the TCP dial
+# sites (parity mihomo `component/dialer/bind_windows.go`). The facade
+# compiles on every platform (the Windows-only internals are cfg-gated
+# inside); Aeris ships Windows. Zero new external graph nodes
+# (DEPENDENCY-POLICY: windows-sys/aeris-iphlpapi pins predate the slice).
+aeris-winsock = { version = "=0.1.0", path = "../aeris-winsock" }
 # boringtun types appear in the WireGuard connect error channel; consumed
 # via the workspace [patch.crates-io] fork (D-30, ring-free).
 boringtun = "0.7.1"

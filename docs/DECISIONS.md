@@ -1817,3 +1817,62 @@ Kill Switch (C.5b) и D-51/D-55. Маршрутная преграда (C.7d)
   `realm-opts` TLS-опции (hysteria2 https-гейт — `Unsupported`) —
   видимый разрыв D-A4.3-2, вне объёма C6 (кандидат отдельного
   среза; `build_control_tls` — отдельный билдер).
+
+### D-66 п.9 - C7: консумпция `BasicOption` (`tfo`/`mptcp`/`ip-version`/`interface-name`/`routing-mark`)
+(срезы 12-40c/12-40d; дефект живого прогона C7; решение владельца,
+пакет 30.12)
+
+- **Ключи** (`adapter/outbound/base.go:193-207` @ `af0c8cd6`):
+  `tfo`, `mptcp`, `ip-version`, `interface-name`, `routing-mark` —
+  слабый декодер эталона (`WeaklyTypedInput: true`,
+  `adapter/parser.go:11-27`) принимает их для ВСЕХ исходящих типов
+  (`BaseOption` встроен VO).
+- **Формы (паритет `common/structure/structure.go`):** нулл = НЕ
+  задано для всех пяти (D-66 п.1); `tfo`/`mptcp` — бул | целое ≠0
+  (`decodeBool`); `interface-name` — строка | целое (`decodeString`;
+  флот — отказ дом-границы: написание эталона было бы мусором
+  `FormatFloat('E')` — ужесточение, прецедент A8.5); `ip-version` —
+  строка | ЛЮБОЕ целое через `DNSPrefer.UnmarshalText`
+  (`dns.go:93-100`: неизвестное написание И ЛЮБОЕ целое → `dual`
+  молча); `routing-mark` — ТОЛЬКО целое (строгая дом-форма,
+  D12-прецедент `listen-routing-mark` — документированное
+  ужесточение).
+- **Матрица консумпции (решение C7):** `ip-version` → фильтр/
+  перестановка семейств (`IpVersion::select`) во ВСЕХ сайтах
+  резолва (`resolve_server` + WG `resolve_endpoint`; realm-резолв
+  hysteria2 1522/1526 — `dual`, НЕ трогать); `interface-name` →
+  бинд `IP_UNICAST_IF` (31, обе семьи) на TCP-диал-сайтах: прямые
+  tokio-сайты — хелпер `connect_node_stream` (инертные опции →
+  текущий путь), транспортные сайты — `Transport::connect_tcp_bound`
+  (акаунтинг permit/stopped/nodelay сохранён — нулевая тип-хирургия);
+  QUIC-поверхности (hysteria2/tuic/anytls) и WG-UDP — документированный
+  разрыв (бинд только TCP); `tfo` — парсинг здесь, консумпция — срез
+  12-40d (ленивая early-data обёртка tfo-go; ошибки ПРОПАГИРУЮТСЯ —
+  Fallback=false; Win<1607 тихий no-op); `mptcp` — тихий no-op;
+  `routing-mark` — честное предупреждение слоя композиции
+  (`NodeWarning::RoutingMarkUnsupported` + eprintln-сервитут).
+- **Платформа:** резолв имя→индекс — ТОЧНОЕ совпадение (не найдено →
+  ошибка ПРОПАГИРУЕТ, паритет `ErrIfaceNotFound`; тихого разбинженного
+  фолбэка нет — AGENTS §3); guard неглобальный-юничаст → без бинда
+  (`is_global_unicast` — канон Go 1.27 матрицы, ЕДИНЫЙ источник —
+  крейт `aeris-winsock`: прямая копия в `direct_leg` удалена);
+  бюджет привязанного диала — 5s (`DefaultTCPTimeout`-паритет;
+  инертный путь без прикладного таймаута — как до среза).
+- **FFI-размещение:** крейт `aeris-winsock` (приватный `platform`-
+  модуль `#[allow(unsafe_code)]` + SAFETY; безопасный фасад;
+  `#![forbid(unsafe_code)]` на фасаде сохранён); не-Windows — стабы
+  с честной ошибкой (aeris-iphlpapi — windows-only).
+- **Эмпирика ConnectEx (грамматика 12-40d):** ConnectEx ОТКАЗЫВАЕТ
+  (WSAEINVAL 10022) БЕЗ предварительного бинда; wildcard-bind
+  BEFORE ConnectEx → ERROR_IO_PENDING (997); последовательность:
+  socket → nodelay → TFO → bind_wildcard → FIONBIO → ConnectEx →
+  WSAPoll → adopt (ошибки ПРОПАГИРУЮТСЯ).
+- **Гейт `aeris-config`:** ТОЧНЫЕ ключи (эталонный
+  `DefaultKeyReplacer` `_`→`-` НЕ перенесён — более строгое
+  расхождение, системный прецедент); тест
+  `basic_option_keys_ride_the_weak_reference_shapes` (принятые
+  spelling'и ×10 прокси, нулл-семья, 17 отказных форм).
+- **Тесты:** aeris-winsock 8; aeris-transport loopback 12 (+1
+  bound-round-trip); aeris-config config.rs 88 (+1); aeris-connect
+  258 → 263 lib (+5 basic_dial); aeris-core 696 → 699 lib
+  (+3 NodeWarning).

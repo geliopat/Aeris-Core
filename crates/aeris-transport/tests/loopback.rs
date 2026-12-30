@@ -52,6 +52,48 @@ async fn tcp_round_trip_and_half_close() {
     tcp_round_trip(loopback()).await;
 }
 
+/// The bound dial over a NON-GLOBAL destination rides the guard path
+/// (the reference `bind_windows.go:42` — loopback never binds): even an
+/// out-of-range interface index completes the round trip, and the
+/// connection keeps the FULL transport accounting (capacity permit,
+/// nodelay, lifecycle — the `connect_tcp` discipline).
+#[tokio::test]
+async fn tcp_bound_round_trip_over_loopback() {
+    let listener = TcpListener::bind(loopback()).await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut request = [0; 4];
+        stream.read_exact(&mut request).await.expect("request");
+        stream.write_all(&request).await.expect("echo");
+    });
+    let transport = Transport::new(settings()).expect("transport");
+    let mut connection = transport
+        .connect_tcp_bound(address, u32::MAX)
+        .await
+        .expect("bound connect");
+    let payload = b"ping";
+    let mut sent = 0;
+    while sent < payload.len() {
+        let n = connection.write(&payload[sent..]).await.expect("write");
+        assert!(n > 0);
+        sent += n;
+    }
+    let mut echoed = [0; 4];
+    let mut received = 0;
+    while received < echoed.len() {
+        let n = connection
+            .read(&mut echoed[received..])
+            .await
+            .expect("read");
+        assert!(n > 0);
+        received += n;
+    }
+    assert_eq!(&echoed, payload);
+    drop(connection);
+    server.await.expect("server");
+}
+
 #[tokio::test]
 async fn tcp_round_trip_and_half_close_ipv6() {
     tcp_round_trip(loopback_v6()).await;

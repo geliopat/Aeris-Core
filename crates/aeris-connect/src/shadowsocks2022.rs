@@ -146,6 +146,10 @@ pub struct Shadowsocks2022NodeSpec {
     /// Инертен вне REALITY-композиции (TLS-конфигурация приходит
     /// от вызывающей стороны).
     pub fingerprint: Option<String>,
+    /// Нодные диал-опции (C7, срез 12-40c): пять ключей `BasicOption`
+    /// (mihomo `adapter/outbound/base.go:193-207`) — парсинг слабых форм
+    /// эталона; матрица консумпции — в [`crate::basic_dial`].
+    pub dial: crate::basic_dial::DialOptions,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -163,6 +167,7 @@ impl std::fmt::Debug for Shadowsocks2022NodeSpec {
             .field("tls", &self.tls)
             .field("server_name", &self.server_name)
             .field("reality", &self.reality)
+            .field("dial", &self.dial)
             .field("target", &self.target)
             .finish()
     }
@@ -283,6 +288,9 @@ impl Shadowsocks2022NodeSpec {
         // the ChaCha20-Poly1305 method.
         let client = aeris_shadowsocks2022::Shadowsocks2022Client::new(cipher, password)
             .map_err(ConnectError::Shadowsocks2022)?;
+        // C7 12-40c: нодный BasicOption (пять ключей диал-опций — слабые
+        // формы эталона; матрица консумпции — [`crate::basic_dial`]).
+        let dial = crate::basic_dial::DialOptions::from_proxy(obj)?;
 
         Ok(Self {
             client,
@@ -293,6 +301,7 @@ impl Shadowsocks2022NodeSpec {
             server_name,
             reality,
             fingerprint,
+            dial,
             target,
         })
     }
@@ -343,10 +352,17 @@ pub async fn connect_shadowsocks2022(
     transport: &Transport,
 ) -> Result<Shadowsocks2022TcpSession, ConnectError> {
     let dest = ss2022_target_addr_port(&spec.target)?;
-    let addrs = crate::resolve_server(&spec.server, spec.port).await?;
+    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
+    // C7 12-40c: привязка интерфейса (инертные опции → обычный путь;
+    // учёт capacity/таймаутов транспорта одинаков).
+    let bind_index = crate::basic_dial::resolve_bind_index(&spec.dial)?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
-        let stream = match transport.connect_tcp(addr).await {
+        let connected = match bind_index {
+            Some(if_index) => transport.connect_tcp_bound(addr, if_index).await,
+            None => transport.connect_tcp(addr).await,
+        };
+        let stream = match connected {
             Ok(conn) => conn.into_stream(),
             Err(err) => {
                 last_err = Some(ConnectError::Transport(err));
@@ -400,16 +416,13 @@ pub async fn connect_shadowsocks2022_reality(
         spec.fingerprint.as_deref(),
     );
     let dest = ss2022_target_addr_port(&spec.target)?;
-    let addrs = crate::resolve_server(&spec.server, spec.port).await?;
+    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
-        let tcp = match tokio::net::TcpStream::connect(addr).await {
+        let tcp = match crate::basic_dial::connect_node_stream(addr, &spec.dial).await {
             Ok(s) => s,
             Err(err) => {
-                last_err = Some(ConnectError::Transport(aeris_transport::Error::Io(
-                    aeris_transport::Operation::Connect,
-                    err.kind(),
-                )));
+                last_err = Some(err);
                 continue;
             }
         };
@@ -464,6 +477,7 @@ pub async fn connect_shadowsocks2022_tls(
         transport,
         &spec.server,
         spec.port,
+        &spec.dial,
         NodeNetwork::Tcp,
         tls_sni,
         &tls,
@@ -582,7 +596,9 @@ pub async fn connect_shadowsocks2022_udp(
         ));
     }
     let dest = ss2022_target_addr_port(&spec.target)?;
-    let addrs = crate::resolve_server(&spec.server, spec.port).await?;
+    // C7 12-40c: фильтр семейств резолва; UDP-привязка интерфейса —
+    // документированный разрыв C7.
+    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
         // Bind a local socket of the matching family (wildcard, ephemeral

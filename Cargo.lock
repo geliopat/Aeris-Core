@@ -78,6 +78,7 @@ dependencies = [
  "aeris-vless",
  "aeris-vmess",
  "aeris-websocket",
+ "aeris-winsock",
  "aeris-wireguard",
  "aeris-xhttp",
  "aeris-xhttp-transport",
@@ -120,6 +121,7 @@ dependencies = [
  "aeris-vless",
  "aeris-wfp",
  "aeris-windivert",
+ "aeris-winsock",
  "aeris-wintun",
  "aeris-wireguard",
  "aeris-xhttp",
@@ -406,6 +408,7 @@ dependencies = [
 name = "aeris-transport"
 version = "0.1.0"
 dependencies = [
+ "aeris-winsock",
  "tokio",
 ]
 
@@ -502,6 +505,14 @@ version = "0.1.0"
 dependencies = [
  "sha2",
  "thiserror",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "aeris-winsock"
+version = "0.1.0"
+dependencies = [
+ "aeris-iphlpapi",
  "windows-sys 0.101.0",
 ]
 

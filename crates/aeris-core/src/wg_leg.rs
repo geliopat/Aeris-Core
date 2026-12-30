@@ -1359,6 +1359,7 @@ mod tests {
         WireGuardNodeSpec {
             config,
             amnezia: Default::default(),
+            dial: Default::default(),
         }
     }
 

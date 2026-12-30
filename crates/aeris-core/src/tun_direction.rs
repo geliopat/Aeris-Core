@@ -396,6 +396,11 @@ fn run_session(
             deferred.name, deferred.reason
         );
     }
+    // C7 12-40c: честная отчётность консумпции диал-опций нод
+    // (routing-mark/tfo — решение C7: тихих потерь нет).
+    for warning in composition.warnings() {
+        eprintln!("aeris-core: the node dial-option warning: {warning:?}");
+    }
     let nodes = composition.nodes().clone();
     let wg_nodes = composition.wg_nodes().clone();
     // Каскад `dialer-proxy` для vless-носителя (срез 12-40 C23c):

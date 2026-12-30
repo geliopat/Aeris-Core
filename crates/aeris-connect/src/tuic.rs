@@ -298,6 +298,12 @@ pub struct TuicNodeSpec {
     /// `VerifyConnection` vs `InsecureSkipVerify`). Инертны при
     /// отсутствии. `Debug` редуцирует mTLS-пару.
     pub trust: crate::tls_trust::TrustFields,
+    /// Нодные диал-опции (C7, срез 12-40c): пять ключей `BasicOption`
+    /// (mihomo `adapter/outbound/base.go:193-207`) — парсинг слабых форм
+    /// эталона; матрица консумпции — в [`crate::basic_dial`] (QUIC-
+    /// поверхность: `ip-version` — фильтр резолва; `interface-name` —
+    /// документированный разрыв C7).
+    pub dial: crate::basic_dial::DialOptions,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -330,6 +336,7 @@ impl std::fmt::Debug for TuicNodeSpec {
             .field("uot_version", &self.uot_version)
             // TrustFields сам печатает наличия (СЕКРЕТ — §2: mTLS-ключ).
             .field("trust", &self.trust)
+            .field("dial", &self.dial)
             .field("target", &self.target)
             .finish()
     }
@@ -486,6 +493,9 @@ impl TuicNodeSpec {
         // `GetTLSConfig`; шейп/загрузка пары — на разборе, как у
         // референса).
         let trust = crate::tls_trust::TrustFields::parse(obj)?;
+        // C7 12-40c: нодный BasicOption (пять ключей диал-опций — слабые
+        // формы эталона; матрица консумпции — [`crate::basic_dial`]).
+        let dial = crate::basic_dial::DialOptions::from_proxy(obj)?;
 
         // Feature requests the crate cannot honour (fail-closed, module docs).
         reject_unsupported(obj)?;
@@ -522,6 +532,7 @@ impl TuicNodeSpec {
             datagram_frame,
             uot_version,
             trust,
+            dial,
             target,
         })
     }
@@ -759,7 +770,10 @@ pub async fn connect_tuic(
     tls: Arc<ClientConfig>,
 ) -> Result<TuicConnection, ConnectError> {
     let opts = spec.connect_options()?;
-    let addrs = crate::resolve_server(spec.dial_identity(), spec.port).await?;
+    // C7 12-40c: фильтр семейств резолва (`ip-version`); QUIC-привязка
+    // интерфейса — документированный разрыв C7.
+    let addrs =
+        crate::resolve_server(spec.dial_identity(), spec.port, spec.dial.ip_version).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
         match aeris_tuic::connect(addr, Arc::clone(&tls), &opts).await {

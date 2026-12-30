@@ -1,0 +1,464 @@
+//! C7 (срез 12-40c): нодный `BasicOption` — пять ключей диал-опций
+//! (mihomo `adapter/outbound/base.go:193-207`), которые референсный
+//! слабый декодер прокси принимает для КАЖДОГО исходящего типа
+//! (`adapter/parser.go:11-27` — `WeaklyTypedInput: true`).
+//!
+//! # Матрица консумпции (решение C7, владелец 30.12)
+//!
+//! - `ip-version` — предпочтение семейства (`constant.DNSPrefer`,
+//!   `dns.go:54-100`): консумируется фильтром адресов резолва
+//!   ([`IpVersion::select`] → `resolve_server`) и резолвом WG-эндпоинта;
+//! - `interface-name` — бинд исходящего интерфейса (`IP_UNICAST_IF`,
+//!   паритет `component/dialer/bind_windows.go:15-37`): консумируется
+//!   TCP-диал-сайтами через [`connect_node_stream`] и
+//!   `aeris-transport::Transport::connect_tcp_bound`. QUIC/WG-UDP
+//!   поверхности — документированный разрыв (решение C7);
+//! - `tfo` — TCP Fast Open: ПАРСИНГ здесь, консумпция — с ленивой
+//!   early-data обёрткой (срез 12-40d); слой композиции REPORT-ит
+//!   отложение Meanwhile;
+//! - `mptcp` — тихий no-op (решение C7 — ни механизма на Windows, ни
+//!   предупреждения);
+//! - `routing-mark` — консумируется честным предупреждением слоя
+//!   композиции (решение C7 — FFI-механики в ядре нет).
+//!
+//! # Формы значений (паритет слабого декодера)
+//!
+//! Семантика типов точно по эталону (`common/structure/structure.go`):
+//! нулл = НЕ задано для всех пяти ключей (`decode` пропускает nil —
+//! `structure.go:54-59`, D-66 п.1); `tfo`/`mptcp` — bool | целое
+//! (`decodeBool`: ≠0 → true; строка/флот — отказ); `interface-name` —
+//! строка | целое (`decodeString` строки/интегеры; флот/бул — отказ);
+//! `ip-version` — строка | целое через `DNSPrefer.UnmarshalText`
+//! (`structure.go:607-627` → `dns.go:93-100`: неизвестное написание и
+//! ЛЮБОЕ целое → DualStack молча; бул/карта/список — отказ);
+//! `routing-mark` — только целое (D12-прецедент: домовой строгий гейт
+//! строже слабого декодера — документированное расхождение).
+//!
+//! Гейт `aeris-config` отклоняет мусорные формы на загрузке; парсинг
+//! здесь остаётся fail-closed для прямых вызывающих сторон (диспетчеры
+//! читают прокси-JSON сами).
+
+use serde_json::Value;
+use std::io;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use crate::ConnectError;
+
+/// connect бюджет привязанного диала (эталонный `DefaultTCPTimeout` =
+/// 5s — mihomo `constant/constant.go`; инертный путь остаётся без
+/// прикладного таймаута как до среза — документированное расхождение
+/// только для привязанной ветки).
+const BOUND_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Предпочтение IP-семейства (mihomo `constant.DNSPrefer` —
+/// `dns.go:54-100`: dual/ipv4/ipv6/ipv4-prefer/ipv6-prefer).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IpVersion {
+    /// Обе семьи в порядке резолва (дефолт — `DualStack = 0`).
+    #[default]
+    DualStack,
+    /// Только IPv4 (`WithOnlySingleStack(true)` → сеть `tcp4` —
+    /// `dialer.go:43-51`: несопоставленное семейство не диалится).
+    V4Only,
+    /// Только IPv6 (`WithOnlySingleStack(false)` → `tcp6`).
+    V6Only,
+    /// IPv4 первично (`WithPreferIPv4` — гонка семейств с приоритетом;
+    /// последовательный домовой цикл зеркалит это стабильной
+    /// перестановкой: предпочитаемое семейство первым).
+    V4Prefer,
+    /// IPv6 первично (`WithPreferIPv6`).
+    V6Prefer,
+}
+
+impl IpVersion {
+    /// Слабый парсинг эталона: ЛЮБАЯ строка или ЛЮБОЕ целое проходят;
+    /// строка приводится к нижнему регистру и сопоставляется с
+    /// словатором; неизвестные написания И ЛЮБОЕ целое → DualStack
+    /// (молчание эталона — промах `dnsPreferMap` сохраняет дефолт,
+    /// `dns.go:93-100`). Бул/карта/список — отказ (у слабого
+    /// `decodeString` нет кейса для них — гейт отклоняет те же формы).
+    pub(crate) fn from_json(value: Option<&Value>) -> Result<Self, ConnectError> {
+        match value {
+            None | Some(Value::Null) => Ok(Self::DualStack),
+            Some(Value::String(text)) => Ok(match text.to_ascii_lowercase().as_str() {
+                "ipv4" => Self::V4Only,
+                "ipv6" => Self::V6Only,
+                "ipv4-prefer" => Self::V4Prefer,
+                "ipv6-prefer" => Self::V6Prefer,
+                // "dual" + неизвестные написания — молчание эталона.
+                _ => Self::DualStack,
+            }),
+            // Целое проходит слабый строковый декод (строится в текст)
+            // и никогда не совпадает со словатором — DualStack.
+            Some(Value::Number(number))
+                if number.as_i64().is_some() || number.as_u64().is_some() =>
+            {
+                Ok(Self::DualStack)
+            }
+            Some(_) => Err(ConnectError::InvalidField("ip-version")),
+        }
+    }
+
+    /// Фильтр/перестановка семейств над адресами резолва (матрица
+    /// паритета — док модуля). Пустой результат — ошибка резолва
+    /// вызывающей стороны (форма эталона `ErrorNoIpAddress` —
+    /// `dialer.go:226-227`).
+    ///
+    /// Граница: 4-in-6 форма (`::ffff:a.b.c.d`) едет по std-семейству
+    /// V6 (резолв Windows-хоста её не порождает — документированная
+    /// граница, не паритетная ветка).
+    pub(crate) fn select(&self, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        match self {
+            Self::DualStack => addrs,
+            Self::V4Only => addrs.into_iter().filter(|a| a.is_ipv4()).collect(),
+            Self::V6Only => addrs.into_iter().filter(|a| a.is_ipv6()).collect(),
+            Self::V4Prefer | Self::V6Prefer => {
+                // Стабильный раздел (порядок резолва внутри семьи
+                // сохраняется — эталонный racer держит порядок семьи).
+                let preferred_v4 = matches!(self, Self::V4Prefer);
+                let (first, second): (Vec<_>, Vec<_>) =
+                    addrs.into_iter().partition(|a| a.is_ipv4() == preferred_v4);
+                first.into_iter().chain(second).collect()
+            }
+        }
+    }
+}
+
+/// Нодные диал-опции (консумпция `BasicOption` — матрица в доке
+/// модуля). [`Default`] — инертный набор (ключи не заданы).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DialOptions {
+    /// `ip-version` (фильтр семейств резолва).
+    pub ip_version: IpVersion,
+    /// `interface-name` (бинд `IP_UNICAST_IF`; `None` — не задан/пуст).
+    pub interface_name: Option<String>,
+    /// `tfo` (консумпция — срез 12-40d; REPORT-отложение).
+    pub tfo: bool,
+    /// `mptcp` (тихий no-op — решение C7).
+    pub mptcp: bool,
+    /// `routing-mark` (честное предупреждение композиции).
+    pub routing_mark: i64,
+}
+
+impl DialOptions {
+    /// Парсинг пяти ключей `BasicOption` из прокси-JSON (слабые формы
+    /// эталона — док модуля). Fail-closed для прямых вызывающих
+    /// сторон; гейт `aeris-config` отклоняет мусорные формы раньше.
+    /// Принимает карту объекта прокси (все вызывающие стороны держат
+    /// `value.as_object()`-результат).
+    pub(crate) fn from_proxy(
+        proxy: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, ConnectError> {
+        Ok(Self {
+            ip_version: IpVersion::from_json(proxy.get("ip-version"))?,
+            interface_name: optional_weak_string(proxy, "interface-name")?,
+            tfo: weak_bool(proxy, "tfo")?,
+            mptcp: weak_bool(proxy, "mptcp")?,
+            routing_mark: strict_int(proxy, "routing-mark")?,
+        })
+    }
+
+    /// Требует ли диал raw-пути winsock-границы (активен бинд
+    /// интерфейса). TFO здесь инертен (консумпция — срез 12-40d);
+    /// mptcp — тихий no-op; routing-mark — предупреждение композиции.
+    #[must_use]
+    pub fn requires_raw_dial(&self) -> bool {
+        self.interface_name.is_some()
+    }
+}
+
+/// Индекс интерфейса для диал-опций (C7 12-40c): `None` — инертные
+/// опции; ошибка резолва имени ПРОПАГИРУЕТ (форма эталона
+/// `ErrIfaceNotFound` — тихого разбинженного фолбэка нет, AGENTS §3);
+/// не-Windows хосты отклоняют честно.
+pub(crate) fn resolve_bind_index(dial: &DialOptions) -> Result<Option<u32>, ConnectError> {
+    if dial.interface_name.is_none() {
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    {
+        let name = dial
+            .interface_name
+            .as_deref()
+            .expect("проверено гардом выше");
+        aeris_winsock::interface_index_by_name(name)
+            .map(Some)
+            .map_err(|error| {
+                ConnectError::Transport(aeris_transport::Error::Io(
+                    aeris_transport::Operation::Connect,
+                    error.kind(),
+                ))
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        Err(ConnectError::Unsupported(
+            "interface-name (non-Windows hosts)",
+        ))
+    }
+}
+
+/// Нодный TCP-диал с учётом диал-опций (C7 12-40c): инертные опции —
+/// обычный tokio-коннект (побайтово идентично предсоровому пути);
+/// активный бинд интерфейса — последовательность winsock-границы
+/// ([`aeris_winsock::dial_bound`] на выделенном блокирующем потоке —
+/// сетка завершения привязанного диала блокирующая).
+///
+/// Форма ошибки зеркалит диал-сайты: транспортные отказы несут
+/// [`aeris_transport::Error::Io`] с операцией Connect — вызывающие
+/// стороны сворачивают их в `last_err` цикла адресов ровно как
+/// обычный путь.
+pub(crate) async fn connect_node_stream(
+    addr: SocketAddr,
+    dial: &DialOptions,
+) -> Result<tokio::net::TcpStream, ConnectError> {
+    if !dial.requires_raw_dial() {
+        return tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(transport_io);
+    }
+    #[cfg(windows)]
+    {
+        // Копия имени: `spawn_blocking` требует `'static`.
+        let name = dial
+            .interface_name
+            .clone()
+            .expect("requires_raw_dial проверен гардом");
+        // Резолв имени и привязанная последовательность едут в одном
+        // блокирующем потоке (перечисление адаптеров — синхронный
+        // IP Helper вызов).
+        let std_stream = tokio::task::spawn_blocking(move || -> io::Result<std::net::TcpStream> {
+            let if_index = aeris_winsock::interface_index_by_name(&name)?;
+            aeris_winsock::dial_bound(addr, if_index, Instant::now() + BOUND_DIAL_TIMEOUT)
+        })
+        .await
+        .map_err(|_| transport_io(io::Error::other("the bound dial task failed")))?
+        .map_err(transport_io)?;
+        tokio::net::TcpStream::from_std(std_stream).map_err(transport_io)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(ConnectError::Unsupported(
+            "interface-name (non-Windows hosts)",
+        ))
+    }
+}
+
+/// Транспортная форма ошибки диала (единая с диал-сайтами).
+fn transport_io(error: io::Error) -> ConnectError {
+    ConnectError::Transport(aeris_transport::Error::Io(
+        aeris_transport::Operation::Connect,
+        error.kind(),
+    ))
+}
+
+/// Слабая булева форма (эталонный `decodeBool` — `structure.go`:
+/// бул | целое ≠0; строка/флот — отказ: у декодера нет кейса). Нулл =
+/// НЕ задано → false (D-66 п.1).
+fn weak_bool(
+    proxy: &serde_json::Map<String, serde_json::Value>,
+    field: &'static str,
+) -> Result<bool, ConnectError> {
+    match proxy.get(field) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(Value::Number(number)) => {
+            if let Some(value) = number.as_i64() {
+                return Ok(value != 0);
+            }
+            if let Some(value) = number.as_u64() {
+                return Ok(value != 0);
+            }
+            Err(ConnectError::InvalidField(field))
+        }
+        Some(_) => Err(ConnectError::InvalidField(field)),
+    }
+}
+
+/// Слабая строковая форма (эталонный `decodeString`: строка —
+/// дословно; целое — строится в текст; флот — отказ домовой границы
+/// (прецедент A8.5: написание эталона было бы мусором
+/// `FormatFloat('E')` вида `1.5E+00` — документированное ужесточение);
+/// бул/карта/список — отказ: у слабого декодера нет кейса). Нулл = НЕ
+/// задано → None; пустая строка нормализуется в None (потребление
+/// эталона проверяет `iface != ""` — `base.go:147`).
+fn optional_weak_string(
+    proxy: &serde_json::Map<String, serde_json::Value>,
+    field: &'static str,
+) -> Result<Option<String>, ConnectError> {
+    match proxy.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok((!text.is_empty()).then(|| text.to_owned())),
+        Some(Value::Number(number)) => {
+            // Эталон строит целое в текст; значение затем едет в
+            // ТОЧНЫЙ резолв имени (целочисленное имя почти никогда не
+            // совпадает с адаптером — ошибка диала пропагирует).
+            if let Some(value) = number.as_i64() {
+                return Ok(Some(value.to_string()));
+            }
+            if let Some(value) = number.as_u64() {
+                return Ok(Some(value.to_string()));
+            }
+            Err(ConnectError::InvalidField(field))
+        }
+        Some(_) => Err(ConnectError::InvalidField(field)),
+    }
+}
+
+/// Строгая целая форма (D12-прецедент — гейт `listen-routing-mark`):
+/// тип эталона Go `int`; любое i64-целое декодируется (отрицательные
+/// включительно), флоты/строки/булы отклоняются (домовой строгий гейт
+/// — документированное расхождение: слабый декодер взял бы
+/// числовые строки/обрезал флот). Нулл = НЕ задано → 0 (D-66 п.1).
+fn strict_int(
+    proxy: &serde_json::Map<String, serde_json::Value>,
+    field: &'static str,
+) -> Result<i64, ConnectError> {
+    match proxy.get(field) {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(number)) => number.as_i64().ok_or(ConnectError::InvalidField(field)),
+        Some(_) => Err(ConnectError::InvalidField(field)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Тестовый хелпер: JSON-значение → карта объекта прокси
+    /// (`from_proxy` принимает карту — формы вызывающих сторон).
+    fn proxy_map(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value.as_object().cloned().expect("object")
+    }
+
+    /// Матрица слабых форм × пять ключей (зеркало гейта
+    /// `aeris-config::basic_option_keys_ride_the_weak_reference_shapes`
+    /// — здесь формы проверяются на уровне парсинга).
+    #[test]
+    fn dial_options_parse_the_weak_reference_shapes() {
+        let proxy = proxy_map(json!({
+            "ip-version": "IPv4-Prefer",
+            "interface-name": "Ethernet",
+            "tfo": 1,
+            "mptcp": false,
+            "routing-mark": -7,
+        }));
+        let dial = DialOptions::from_proxy(&proxy).expect("weak shapes");
+        assert_eq!(dial.ip_version, IpVersion::V4Prefer);
+        assert_eq!(dial.interface_name.as_deref(), Some("Ethernet"));
+        assert!(dial.tfo);
+        assert!(!dial.mptcp);
+        assert_eq!(dial.routing_mark, -7);
+        assert!(dial.requires_raw_dial());
+
+        // Нулл = НЕ задано для всех пяти (D-66 п.1).
+        let proxy = proxy_map(json!({
+            "ip-version": null,
+            "interface-name": null,
+            "tfo": null,
+            "mptcp": null,
+            "routing-mark": null,
+        }));
+        let dial = DialOptions::from_proxy(&proxy).expect("nulls");
+        assert_eq!(dial, DialOptions::default());
+        assert!(!dial.requires_raw_dial());
+
+        // Absent keys — инертный набор.
+        let proxy = proxy_map(json!({}));
+        let dial = DialOptions::from_proxy(&proxy).expect("absent");
+        assert_eq!(dial, DialOptions::default());
+
+        // Целые формы: tfo ≠0 → true; interface-name → текст;
+        // ip-version (любое целое) → DualStack молча.
+        let proxy = proxy_map(json!({ "tfo": 0, "interface-name": 7, "ip-version": 4 }));
+        let dial = DialOptions::from_proxy(&proxy).expect("integer forms");
+        assert!(!dial.tfo);
+        assert_eq!(dial.interface_name.as_deref(), Some("7"));
+        assert_eq!(dial.ip_version, IpVersion::DualStack);
+    }
+
+    /// Отказы слабых форм (fail-closed для прямых вызывающих — гейт
+    /// отклоняет те же формы на загрузке).
+    #[test]
+    fn dial_options_refuse_the_junk_shapes() {
+        // `ConnectError` без `PartialEq` — сверка через форму отказа.
+        let assert_invalid = |result: Result<DialOptions, ConnectError>,
+                              field: &'static str,
+                              junk: serde_json::Value| {
+            match result {
+                Ok(dial) => panic!("{field}: {junk} — принято: {dial:?}"),
+                Err(ConnectError::InvalidField(rejected)) => {
+                    assert_eq!(rejected, field, "{field}: {junk}");
+                }
+                Err(other) => panic!("{field}: {junk} — unexpected: {other:?}"),
+            }
+        };
+        for field in ["tfo", "mptcp"] {
+            for junk in [json!("yes"), json!(1.5), json!({}), json!([])] {
+                let proxy = proxy_map(json!({ field: junk }));
+                assert_invalid(DialOptions::from_proxy(&proxy), field, junk);
+            }
+        }
+        for field in ["interface-name", "ip-version"] {
+            for junk in [json!(1.5), json!(true), json!({}), json!([])] {
+                let proxy = proxy_map(json!({ field: junk }));
+                assert_invalid(DialOptions::from_proxy(&proxy), field, junk);
+            }
+        }
+        // routing-mark — строгая целая форма (D12-прецедент).
+        for junk in [json!("7"), json!(1.5), json!(true), json!({})] {
+            let proxy = proxy_map(json!({ "routing-mark": junk }));
+            assert_invalid(DialOptions::from_proxy(&proxy), "routing-mark", junk);
+        }
+    }
+
+    /// Пустая строка interface-name нормализуется в None (потребление
+    /// эталона проверяет `iface != ""`).
+    #[test]
+    fn empty_interface_name_is_unset() {
+        let proxy = proxy_map(json!({ "interface-name": "" }));
+        let dial = DialOptions::from_proxy(&proxy).expect("empty");
+        assert_eq!(dial.interface_name, None);
+        assert!(!dial.requires_raw_dial());
+    }
+
+    /// Матрица `IpVersion::select` (фильтр/перестановка семейств).
+    #[test]
+    fn ip_version_selects_families() {
+        let v4: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let v6: SocketAddr = "[2606:4700::1111]:443".parse().unwrap();
+        let both = vec![v6, v4];
+
+        assert_eq!(IpVersion::DualStack.select(both.clone()), both);
+        assert_eq!(IpVersion::V4Only.select(both.clone()), vec![v4]);
+        assert_eq!(IpVersion::V6Only.select(both.clone()), vec![v6]);
+        // Prefer — стабильная перестановка (предпочитаемое семейство
+        // первым; порядок внутри семьи сохраняется).
+        assert_eq!(IpVersion::V4Prefer.select(both.clone()), vec![v4, v6]);
+        assert_eq!(IpVersion::V6Prefer.select(both.clone()), vec![v6, v4]);
+        // Фильтр пустеет честно (ошибка резолва — за вызывающей).
+        assert!(IpVersion::V4Only.select(vec![v6]).is_empty());
+        assert!(IpVersion::V6Only.select(vec![v4]).is_empty());
+    }
+
+    /// Инертный путь [`connect_node_stream`] — обычный диал (живой
+    /// лупбэк-пир).
+    #[tokio::test]
+    async fn inert_dial_connects_over_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            drop(stream);
+        });
+        let stream = connect_node_stream(addr, &DialOptions::default())
+            .await
+            .expect("inert dial");
+        drop(stream);
+        server.await.expect("server");
+    }
+}

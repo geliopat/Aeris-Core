@@ -244,7 +244,9 @@ impl WireGuardSession {
     /// session (DNS like the one-shot `handshake()` path: first
     /// candidate wins).
     pub async fn connect(spec: &WireGuardNodeSpec) -> Result<Self, WireGuardConnectError> {
-        let addrs = super::resolve_endpoint(&spec.config.server, spec.config.port).await?;
+        let addrs =
+            super::resolve_endpoint(&spec.config.server, spec.config.port, spec.dial.ip_version)
+                .await?;
         let mut last_err: Option<WireGuardConnectError> = None;
         let mut bound = None;
         for candidate in addrs {
@@ -1098,7 +1100,11 @@ mod tests {
             keepalive,
         )
         .expect("valid config");
-        WireGuardNodeSpec { config, amnezia }
+        WireGuardNodeSpec {
+            config,
+            amnezia,
+            dial: Default::default(),
+        }
     }
 
     /// A session over a loopback socket (client side); the peer address
@@ -1569,6 +1575,7 @@ mod tests {
         let spec = WireGuardNodeSpec {
             config,
             amnezia: default_params(),
+            dial: Default::default(),
         };
         let mut session =
             WireGuardSession::with_socket(&spec, client_socket, server_addr).expect("session");
@@ -1692,6 +1699,7 @@ mod tests {
         let spec = WireGuardNodeSpec {
             config,
             amnezia: default_params(),
+            dial: Default::default(),
         };
         let mut session =
             WireGuardSession::with_socket(&spec, client_socket, server_addr).expect("session");

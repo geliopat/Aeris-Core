@@ -98,6 +98,10 @@ pub struct ShadowsocksNodeSpec {
     pub port: u16,
     /// `udp`: узел принимает UDP-соединения.
     pub udp: bool,
+    /// Нодные диал-опции (C7, срез 12-40c): пять ключей `BasicOption`
+    /// (mihomo `adapter/outbound/base.go:193-207`) — парсинг слабых форм
+    /// эталона; матрица консумпции — в [`crate::basic_dial`].
+    pub dial: crate::basic_dial::DialOptions,
     /// Назначение, запрашиваемое через прокси.
     pub target: TargetSpec,
 }
@@ -111,6 +115,7 @@ impl std::fmt::Debug for ShadowsocksNodeSpec {
             .field("server", &self.server)
             .field("port", &self.port)
             .field("udp", &self.udp)
+            .field("dial", &self.dial)
             .field("target", &self.target)
             .finish()
     }
@@ -233,11 +238,16 @@ impl ShadowsocksNodeSpec {
             ));
         }
 
+        // C7 12-40c: нодный BasicOption (пять ключей диал-опций — слабые
+        // формы эталона; матрица консумпции — [`crate::basic_dial`]).
+        let dial = crate::basic_dial::DialOptions::from_proxy(obj)?;
+
         Ok(Self {
             cipher,
             server: server.to_owned(),
             port,
             udp,
+            dial,
             target,
         })
     }
@@ -293,10 +303,17 @@ pub async fn connect_shadowsocks(
     transport: &Transport,
 ) -> Result<ShadowsocksTcpSession, ConnectError> {
     let dest = ss_target_addr_port(&spec.target)?;
-    let addrs = crate::resolve_server(&spec.server, spec.port).await?;
+    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
+    // C7 12-40c: привязка интерфейса (инертные опции → обычный путь;
+    // учёт capacity/таймаутов транспорта одинаков).
+    let bind_index = crate::basic_dial::resolve_bind_index(&spec.dial)?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
-        let stream = match transport.connect_tcp(addr).await {
+        let connected = match bind_index {
+            Some(if_index) => transport.connect_tcp_bound(addr, if_index).await,
+            None => transport.connect_tcp(addr).await,
+        };
+        let stream = match connected {
             Ok(conn) => conn.into_stream(),
             Err(err) => {
                 last_err = Some(ConnectError::Transport(err));
@@ -409,11 +426,12 @@ pub async fn connect_shadowsocks_udp(
         ));
     }
     let dest = ss_target_addr_port(&spec.target)?;
-    let addrs = crate::resolve_server(&spec.server, spec.port).await?;
+    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
         // Привязать локальный сокет совпадающего семейства (wildcard,
         // эфемерный порт — адрес пира несётся в каждой датаграмме).
+        // UDP-привязка интерфейса — документированный разрыв C7.
         let local = match addr {
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),

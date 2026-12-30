@@ -5979,3 +5979,40 @@ D13 слой aeris-dns (D-66 п.5)
   -D warnings/check_docs/deny — ok).
 - **Дальше:** 12-40c (C7 — BasicOption tfo/mptcp/
   interface-name/routing-mark/ip-version).
+## 30.12.2026 — 12-40c: BasicOption гейт+парсинг+консумпция (C7 ч.1)
+
+- **Что сделано (D-66 п.9, паритет mihomo
+  `adapter/outbound/base.go:193-207` @ `af0c8cd6`):** пять ключей
+  нодного `BasicOption` (`tfo`/`mptcp`/`ip-version`/
+  `interface-name`/`routing-mark`) — shape-гейт `aeris-config`
+  (слабые формы эталона: нулл = НЕ задано ×5; `tfo`/`mptcp` — бул |
+  целое ≠0; `interface-name` — строка | целое; `ip-version` — строка
+  | ЛЮБОЕ целое → `dual` молча; `routing-mark` — строгая целая
+  дом-форма, D12-прецедент) + парсинг `DialOptions::from_proxy` в 9
+  спеках + консумпция: `ip-version` — фильтр/перестановка семейств
+  `IpVersion::select` во всех сайтах резолва (`resolve_server` +
+ WG `resolve_endpoint`; realm hysteria2 1522/1526 — `dual`, не
+  тронут); `interface-name` — бинд `IP_UNICAST_IF` на TCP-диал-
+  сайтах (прямые tokio-сайты — `connect_node_stream`; транспортные —
+  `Transport::connect_tcp_bound`, акаунтинг сохранён); QUIC/WG-UDP —
+  документированный разрыв; `tfo` — REPORT-отложение (консумпция —
+  12-40d); `mptcp` — тихий no-op; `routing-mark` — честное
+  предупреждение композиции (`NodeWarning` + eprintln-сервитут).
+- **Крейт `aeris-winsock`:** безопасный фасад winsock-границы
+  (`is_global_unicast` — ЕДИНЫЙ источник, копия в `direct_leg`
+  удалена; `interface_index_by_name` — ТОЧНЫЙ резолв, ошибка
+  пропагирует; `dial_bound` — связанная последовательность;
+  не-Windows стабы с честной ошибкой); `aeris-transport` += 
+  `connect_tcp_bound` (тот же акаунтинг, что `connect_tcp`).
+- **Тесты:** aeris-winsock 8 (+2: guard-path, реальный адаптер +
+  TEST-NET); aeris-transport loopback 12 (+1 bound-round-trip);
+  aeris-config 88 (+1 гейт-тест); aeris-connect 263 lib (+5
+  basic_dial: слабые формы ×5 ключей, отказы, пустое имя,
+  матрица select, инерт-диал лупбэк); aeris-core 699 lib (+3
+  NodeWarning: vless/WG/инерт).
+- **Проверено:** гейты 5/5 (aeris-winsock/aeris-transport/
+  aeris-config/aeris-connect/aeris-core — fmt, clippy -D warnings,
+  test --locked, check_docs, deny — все ok; `cargo check
+  --workspace --all-targets` — ok).
+- **Дальше:** 12-40d (C7 tfo — ленивая early-data обёртка;
+  последовательность с bind_wildcard — эмпирика ConnectEx).

@@ -47,6 +47,15 @@ pub struct WireGuardNodeSpec {
     /// node is plain WireGuard — the default parameter set keeps the
     /// obfuscation layer wire-transparent (canonical H1-H4, zero S/Jc).
     pub amnezia: AmneziaWGParams,
+    /// Нодные диал-опции (C7, срез 12-40c): пять ключей `BasicOption`
+    /// (mihomo `adapter/outbound/base.go:193-207`) — парсинг слабых форм
+    /// эталона; матрица консумпции — в [`crate::basic_dial`]. WG-
+    /// поверхность: `ip-version` — фильтр семейств резолва эндпоинта
+    /// ([`resolve_endpoint`]); UDP-привязка `interface-name` —
+    /// документированный разрыв C7; `tfo` — REPORT-отложение
+    /// (консумпция 12-40d); `mptcp` — тихий no-op; `routing-mark` —
+    /// предупреждение слоя композиции.
+    pub dial: crate::basic_dial::DialOptions,
 }
 
 /// WireGuard connect errors. Diagnostics carry field paths and kinds,
@@ -757,6 +766,14 @@ impl WireGuardNodeSpec {
                     | "remote-dns-resolve"
                     | "dns"
                     | "refresh-server-ip-interval"
+                    // C7 12-40c: нодный BasicOption (пять ключей
+                    // диал-опций — консумируются `WireGuardNodeSpec::dial`;
+                    // матрица — [`crate::basic_dial`]).
+                    | "ip-version"
+                    | "interface-name"
+                    | "tfo"
+                    | "mptcp"
+                    | "routing-mark"
             );
             if !known {
                 return Err(WireGuardConnectError::InvalidField("proxies[].unknown-key"));
@@ -791,7 +808,28 @@ impl WireGuardNodeSpec {
             }
         }
 
-        Ok(Self { config, amnezia })
+        // C7 12-40c: нодный BasicOption (пять ключей диал-опций — слабые
+        // формы эталона; матрица консумпции — [`crate::basic_dial`]).
+        // `DialOptions::from_proxy` отказывает только `InvalidField`
+        // (пять ключей); прочее недостижимо, но ветка честного отказа
+        // остаётся вместо паники (AGENTS §3).
+        let dial = match crate::basic_dial::DialOptions::from_proxy(obj) {
+            Ok(dial) => dial,
+            Err(crate::ConnectError::InvalidField(field)) => {
+                return Err(WireGuardConnectError::InvalidField(field));
+            }
+            Err(_) => {
+                return Err(WireGuardConnectError::InvalidField(
+                    "proxies[] (dial options)",
+                ));
+            }
+        };
+
+        Ok(Self {
+            config,
+            amnezia,
+            dial,
+        })
     }
 
     /// Run the full obfuscated Noise_XX handshake against the node.
@@ -822,7 +860,8 @@ impl WireGuardNodeSpec {
         tunn.set_cookies_disabled(self.amnezia.disable_cookies);
         let obf = Obfuscator::new(self.amnezia.clone(), self.amnezia.header_protection_key);
 
-        let addrs = resolve_endpoint(&self.config.server, self.config.port).await?;
+        let addrs =
+            resolve_endpoint(&self.config.server, self.config.port, self.dial.ip_version).await?;
         let mut last_err: Option<WireGuardConnectError> = None;
         let mut addr = None;
         for candidate in addrs {
@@ -943,19 +982,28 @@ impl WireGuardNodeSpec {
     }
 }
 
-/// Resolve the endpoint host to socket addresses (IP literals skip DNS).
-async fn resolve_endpoint(host: &str, port: u16) -> Result<Vec<SocketAddr>, WireGuardConnectError> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|err| WireGuardConnectError::Resolve(err.kind()))?
-        .collect();
-    if addrs.is_empty() {
+/// Resolve the endpoint host to socket addresses (IP literals skip DNS),
+/// filtered/reordered by the node IP-version preference (C7 12-40c —
+/// [`crate::basic_dial::IpVersion::select`]; empty after the family filter
+/// — честный отказ формы `ErrorNoIpAddress`).
+async fn resolve_endpoint(
+    host: &str,
+    port: u16,
+    prefer: crate::basic_dial::IpVersion,
+) -> Result<Vec<SocketAddr>, WireGuardConnectError> {
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|err| WireGuardConnectError::Resolve(err.kind()))?
+            .collect()
+    };
+    let selected = prefer.select(addrs);
+    if selected.is_empty() {
         return Err(WireGuardConnectError::Resolve(std::io::ErrorKind::NotFound));
     }
-    Ok(addrs)
+    Ok(selected)
 }
 
 fn base64_decode(value: &str) -> Result<Vec<u8>, ()> {

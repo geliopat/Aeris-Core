@@ -2096,3 +2096,86 @@ fn checked_report_counts_the_new_sections_honestly() {
     let second = doc.check().expect("report");
     assert_eq!(first, second);
 }
+
+#[test]
+fn basic_option_keys_ride_the_weak_reference_shapes() {
+    // 12-40c C7 часть 1: the five BasicOption keys (base.go:193-207)
+    // gate on the reference weak decoder shapes (adapter/parser.go:12 —
+    // WeaklyTypedInput: true). Accepted spellings per key:
+    //   tfo / mptcp           — bool | integer (≠0 → true);
+    //   interface-name        — string | integer (float refuses);
+    //   ip-version            — string | integer (unknown spellings and
+    //                           integers map to DualStack downstream,
+    //                           the reference silence);
+    //   routing-mark          — integer ONLY (the D12 precedent).
+    let accepted = concat!(
+        "proxies:\n",
+        "  - {name: A, type: socks5, server: proxy.example, port: 1080,",
+        " tfo: true, mptcp: false}\n",
+        "  - {name: B, type: socks5, server: proxy.example, port: 1080,",
+        " tfo: 1, mptcp: 0}\n",
+        "  - {name: C, type: socks5, server: proxy.example, port: 1080,",
+        " interface-name: Ethernet}\n",
+        "  - {name: D, type: socks5, server: proxy.example, port: 1080,",
+        " interface-name: 7}\n",
+        "  - {name: E, type: socks5, server: proxy.example, port: 1080,",
+        " ip-version: ipv4}\n",
+        "  - {name: F, type: socks5, server: proxy.example, port: 1080,",
+        " ip-version: ipv4-prefer}\n",
+        "  - {name: G, type: socks5, server: proxy.example, port: 1080,",
+        " ip-version: 4}\n",
+        "  - {name: H, type: socks5, server: proxy.example, port: 1080,",
+        " ip-version: 'whatever'}\n",
+        "  - {name: I, type: socks5, server: proxy.example, port: 1080,",
+        " routing-mark: 0}\n",
+        "  - {name: J, type: socks5, server: proxy.example, port: 1080,",
+        " routing-mark: -1}\n",
+    );
+    parse(accepted).check().expect("weak shapes accepted");
+
+    // Null reads as NOT SET for ALL five keys (D-66 п.1 — the
+    // reference decode() skips nil data; structure.go:54-59).
+    let nulls = concat!(
+        "proxies:\n",
+        "  - {name: A, type: socks5, server: proxy.example, port: 1080,",
+        " tfo: null, mptcp: null, interface-name: null,",
+        " ip-version: null, routing-mark: null}\n",
+    );
+    parse(nulls).check().expect("null is not set");
+
+    // Refused shapes — fail-closed with the adapter's paths. The
+    // weak decoder refuses strings/floats/maps/lists for the bool
+    // fields, floats/bools for the weak-string fields, and everything
+    // but integers for routing-mark (the reference `int` refuses
+    // floats; the house strict shape additionally refuses the numeric
+    // strings the weak decoder would parse — the documented D12
+    // divergence).
+    for (field, value, expected) in [
+        ("tfo", "'yes'", "proxies[].tfo"),
+        ("tfo", "1.5", "proxies[].tfo"),
+        ("tfo", "{}", "proxies[].tfo"),
+        ("tfo", "[]", "proxies[].tfo"),
+        ("mptcp", "'no'", "proxies[].mptcp"),
+        ("mptcp", "0.5", "proxies[].mptcp"),
+        ("interface-name", "1.5", "proxies[].interface-name"),
+        ("interface-name", "true", "proxies[].interface-name"),
+        ("interface-name", "{}", "proxies[].interface-name"),
+        ("ip-version", "1.5", "proxies[].ip-version"),
+        ("ip-version", "true", "proxies[].ip-version"),
+        ("ip-version", "{}", "proxies[].ip-version"),
+        ("ip-version", "[]", "proxies[].ip-version"),
+        ("routing-mark", "'7'", "proxies[].routing-mark"),
+        ("routing-mark", "1.5", "proxies[].routing-mark"),
+        ("routing-mark", "true", "proxies[].routing-mark"),
+        ("routing-mark", "{}", "proxies[].routing-mark"),
+    ] {
+        let source = format!(
+            "proxies: [{{name: A, type: socks5, server: proxy.example, port: 1080, {field}: {value}}}]"
+        );
+        assert_eq!(
+            parse(&source).check(),
+            Err(Error::Shape(expected.to_owned())),
+            "{source}"
+        );
+    }
+}
