@@ -121,7 +121,7 @@ fn the_wg_leg_rides_the_live_session_up() {
     let device_name = format!("AerisWgGate{}", std::process::id());
     let document = gated_doc(&device_name);
 
-    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction();
+    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction(None);
     handle.push(Arc::new(document));
 
     // Сессия-поток поднимается (устройство + фазы + луп): WG-нога

@@ -94,7 +94,7 @@ fn dns_relay_answers_a_query_through_the_live_session() {
     let device_name = format!("AerisDnsUdpGate{}", std::process::id());
     let document = gated_doc(&device_name);
 
-    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction();
+    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction(None);
     handle.push(Arc::new(document));
 
     // Сессия-поток поднимается (устройство + фазы + луп) — состояние
@@ -165,7 +165,7 @@ fn dns_tcp_relay_answers_a_query_through_the_live_session() {
     let device_name = format!("AerisDnsTcpGate{}", std::process::id());
     let document = gated_doc(&device_name);
 
-    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction();
+    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction(None);
     handle.push(Arc::new(document));
 
     let deadline = Instant::now() + Duration::from_secs(30);

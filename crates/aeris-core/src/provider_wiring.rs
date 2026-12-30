@@ -59,8 +59,13 @@
 //!   до него гео-цикл честно инертен (`update_databases` не обновляет
 //!   ничего; шаг всё равно потребляет файлы на диске).
 //! - The stage-4 consumer (the live pipeline hot-swap) rides the
-//!   observer channel (the documented bridge seam of 12-9a —
-//!   `None` until the device binding lands).
+//!   observer ROUTER (срез 12-23 — B-проводка): the owner thread
+//!   publishes to the CURRENT session generation's sender slot
+//!   ([`ProviderRoutingRouter`] — директор `tun_direction` меняет
+//!   слот ПЕРЕД спавном каждой генерации); устаревший генерации
+//!   (sender мёртвой сессии) дропает честно — коалесинг
+//!   «последний снимок — победитель» (прецедент пинга 12-9b) покрывает
+//!   промежуток, следующая публикация/репаблиш довозит состояние.
 //! - No new external dependencies (tokio `sync`/`time`/`rt` — уже в
 //!   графе ядра).
 
@@ -84,6 +89,26 @@ pub type ProviderApplySink = UnboundedSender<Arc<ConfigDocument>>;
 /// rebuild consumes the CURRENT state — a dropped ping is covered by
 /// the pending one).
 const PING_CAPACITY: usize = 1;
+
+// ---------------------------------------------------------------------------
+// the routing router (срез 12-23 — B-проводка: наблюдатель → живая сессия)
+// ---------------------------------------------------------------------------
+
+/// The provider-observation router (срез 12-23): the слот текущего
+///sender-а живой сессии. Владелец цикла публикует снимки в ТЕКУЩУЮ
+///генерацию (директор `tun_direction` меняет слот ПЕРЕД спавном);
+///устаревший sender (мёртвая сессия) дропает send честно —
+///коалесинг «последний снимок — победитель» (прецедент 12-9b)
+///покрывает промежуток. `None` — слот не заполнен (публикации
+///дропает честно: сессии ещё нет).
+pub type ProviderRoutingRouter =
+    Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<Arc<BoundRouting>>>>>;
+
+/// New empty router slot (None — публикаций ещё не было).
+#[must_use]
+pub fn new_provider_routing_router() -> ProviderRoutingRouter {
+    Arc::new(std::sync::Mutex::new(None))
+}
 
 // ---------------------------------------------------------------------------
 // the home directory (owner decision 29.12.2026, variant (a))
@@ -156,16 +181,39 @@ pub fn geo_settings_from_document(doc: &ConfigDocument) -> GeoSettings {
 }
 
 /// The HTTP wiring fabric: the document accessors over the п.4
-/// reference defaults (ETag on; empty UA disables the header —
-/// [`HttpWiring::defaults`] semantics). The cache bucket stays `None`
-/// (ETag gating off — хранилище службы — территория D-27/D-28/стадия 4).
+/// reference defaults (ETag on). The UA slot carries the T-a fix
+/// (срез 12-23): `global-ua` ABSENT → [`default_global_ua`]
+/// (PROVIDER-HEADERS §1 — эталон в этом слоте шлёт
+/// `clash.meta/<версия>`); present → как написан (включая пустую
+/// строку — «заголовок выключен»-семантика [`HttpWiring::defaults`]
+/// сохраняется для ЯВНОГО пустого значения). The cache bucket stays
+/// `None` (ETag gating off — хранилище службы — территория
+/// D-27/D-28/стадия 4).
 #[must_use]
 pub fn http_wiring_from_document(doc: &ConfigDocument) -> HttpWiring {
     HttpWiring {
         etag_support: doc.etag_support().unwrap_or(true),
-        user_agent: doc.global_ua().unwrap_or_default().to_owned(),
+        user_agent: doc
+            .global_ua()
+            .map(str::to_owned)
+            .unwrap_or_else(default_global_ua),
         etag_cache: None,
     }
+}
+
+/// The default `global-ua` идентификация (T-a фикс, срез 12-23):
+/// формат PROVIDER-HEADERS §1 — `Aeris/v<версия> core/v<версия>`.
+/// Workspace-версия ЕДИНА для клиента и ядра (все крейты
+/// `version.workspace = true` — единый источник для обеих частей);
+/// при расхождении версий GUI/ядра клиентская часть должна ехать
+/// через IPC — явный остаток (TBD), до тех пор Workspace-синхронность
+/// задокументирована здесь.
+fn default_global_ua() -> String {
+    format!(
+        "Aeris/v{} core/v{}",
+        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -178,12 +226,13 @@ pub fn http_wiring_from_document(doc: &ConfigDocument) -> HttpWiring {
 /// exit): the п.4 loops close with the await, the geo scheduler
 /// aborts, the runtime ends.
 ///
-/// `observer` — the stage-4 consumer seam (the published snapshot
-/// handles; `None` — no consumer until the device binding lands).
+/// `observer` — the stage-4 consumer seam (срез 12-23: the routing
+/// router — публикации уходят в sender-слот ТЕКУЩЕЙ сессии;
+/// `None` — потребитель отсутствует честно).
 #[must_use = "the sink owns the provider direction; dropping it ends the thread"]
 pub fn spawn_provider_owner_thread(
     home_dir: String,
-    observer: Option<std::sync::mpsc::Sender<Arc<BoundRouting>>>,
+    observer: Option<ProviderRoutingRouter>,
 ) -> (ProviderApplySink, std::thread::JoinHandle<()>) {
     let (apply_tx, apply_rx) = tokio::sync::mpsc::unbounded_channel::<Arc<ConfigDocument>>();
     let worker = std::thread::spawn(move || {
@@ -207,7 +256,7 @@ pub fn spawn_provider_owner_thread(
 async fn owner_loop(
     home_dir: String,
     mut apply_rx: tokio::sync::mpsc::UnboundedReceiver<Arc<ConfigDocument>>,
-    observer: Option<std::sync::mpsc::Sender<Arc<BoundRouting>>>,
+    observer: Option<ProviderRoutingRouter>,
 ) {
     // The п.4 onUpdate ping channel (bounded — coalescing): every
     // generation wiring carries a clone of the sink.
@@ -358,17 +407,18 @@ fn production_wiring(home_dir: &str, http: HttpWiring, ping: ProviderUpdateSink)
     wiring
 }
 
-/// The observer notification (the stage-4 consumer seam — the published
-/// snapshot handle; a disconnected observer never fails the cycle —
-/// до привязки устройств наблюдателя нет честно).
-fn notify_observer(
-    observer: &Option<std::sync::mpsc::Sender<Arc<BoundRouting>>>,
-    owner: &ProviderCycleOwner,
-) {
-    if let Some(observer) = observer
+/// The observer notification (срез 12-23 — B-проводка): публикация в
+/// sender-слот ТЕКУЩЕЙ сессии через роутер. Устаревший/пустой слот
+/// никогда не валит цикл (дисциплина 12-9a сохранена: «a disconnected
+/// observer never fails the cycle» — send-ошибка дропается честно,
+/// коалесинг покрывает промежуток до следующей публикации).
+fn notify_observer(observer: &Option<ProviderRoutingRouter>, owner: &ProviderCycleOwner) {
+    if let Some(router) = observer
         && let Some(snapshot) = owner.snapshot()
+        && let Ok(slot) = router.lock()
+        && let Some(sender) = slot.as_ref()
     {
-        let _ = observer.send(snapshot);
+        let _ = sender.send(snapshot);
     }
 }
 
@@ -405,6 +455,14 @@ mod tests {
 
     fn cleanup(root: &Path) {
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The router slot filled with the test sender (срез 12-23 —
+    /// наблюдатель-шов через роутер текущей «генерации»).
+    fn router_with(sender: std::sync::mpsc::Sender<Arc<BoundRouting>>) -> ProviderRoutingRouter {
+        let router = new_provider_routing_router();
+        *router.lock().expect("the router lock") = Some(sender);
+        router
     }
 
     // -- (1) the home derivation (owner decision (a)) ------------------------
@@ -487,10 +545,25 @@ mod tests {
         assert!(!wiring.etag_support);
         assert_eq!(wiring.user_agent, "test-agent");
         assert!(wiring.etag_cache.is_none());
-        // Absent values keep the п.4 reference defaults.
+        // Absent values: ETag keeps the п.4 default; the UA slot
+        // carries the T-a fix (срез 12-23) — Aeris-идентификация
+        // PROVIDER-HEADERS §1 (эталон в этом слоте шлёт
+        // `clash.meta/<версия>`; Aeris — СВОЮ строку, НЕ пустоту).
         let doc = document("mode: rule\n");
         let wiring = http_wiring_from_document(&doc);
         assert!(wiring.etag_support);
+        assert_eq!(
+            wiring.user_agent,
+            format!(
+                "Aeris/v{} core/v{}",
+                env!("CARGO_PKG_VERSION"),
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        // ЯВНОЕ пустое значение сохраняет «заголовок выключен»-
+        // семантику (дивергенция Absent/Empty намеренная).
+        let doc = document("mode: rule\nglobal-ua: \"\"\n");
+        let wiring = http_wiring_from_document(&doc);
         assert!(wiring.user_agent.is_empty());
     }
 
@@ -504,8 +577,10 @@ mod tests {
              rules:\n  - RULE-SET,myset,FINAL\n",
         ));
         let (observer_tx, observer_rx) = std::sync::mpsc::channel();
-        let (sink, worker) =
-            spawn_provider_owner_thread(root.to_string_lossy().to_string(), Some(observer_tx));
+        let (sink, worker) = spawn_provider_owner_thread(
+            root.to_string_lossy().to_string(),
+            Some(router_with(observer_tx)),
+        );
         sink.send(Arc::clone(&doc)).expect("send");
         let snapshot = observer_rx
             .recv_timeout(Duration::from_secs(10))
@@ -529,8 +604,10 @@ mod tests {
              rules:\n  - RULE-SET,local,FINAL\n",
         ));
         let (observer_tx, observer_rx) = std::sync::mpsc::channel();
-        let (sink, worker) =
-            spawn_provider_owner_thread(root.to_string_lossy().to_string(), Some(observer_tx));
+        let (sink, worker) = spawn_provider_owner_thread(
+            root.to_string_lossy().to_string(),
+            Some(router_with(observer_tx)),
+        );
         sink.send(Arc::clone(&doc)).expect("send");
         let first = observer_rx
             .recv_timeout(Duration::from_secs(10))

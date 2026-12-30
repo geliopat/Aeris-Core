@@ -58,13 +58,16 @@
 //! - The provider cycle direction (12-9b) IS wired: applied documents
 //!   feed the detached owner thread (the п.4 onUpdate ping consumption
 //!   and the geo composition ride it); the live pipeline consumption
-//!   rides стадия 4 (the observer seam stays `None` until the device
-//!   binding lands);
+//!   IS wired too (12-23 — B-проводка): владелец публикует снимки в
+//!   sender-слот ТЕКУЩЕЙ сессии через роутер
+//!   ([`ProviderRoutingRouter`](crate::provider_wiring::
+//!   ProviderRoutingRouter)), сессия потребляет на tick-гриде
+//!   (горячее применение без разрыва — SPECIFICATION:55);
 //! - The worker issues no beats (`Ping`); the service's `Pong` answers
 //!   are ignored defensively.
 
 use crate::ntp_hub::NtpSettings;
-use crate::provider_wiring::ProviderApplySink;
+use crate::provider_wiring::{ProviderApplySink, ProviderRoutingRouter};
 use crate::runtime_host::RuntimeHost;
 use crate::tun_direction::TunDirectionHandle;
 use aeris_ipc::client::{ClientOptions, IpcClient};
@@ -76,6 +79,7 @@ use aeris_ipc::core_channel::CORE_PIPE_NAME;
 use aeris_ipc::dispatch::rfc3339_utc;
 use aeris_ipc::runtime::RuntimeModuleState;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Runs the endpoint-B worker until the session ends. The entry point
@@ -133,12 +137,18 @@ fn run_on(pipe_name: &str) -> ExitCode {
     // `os.UserHomeDir()` + `.config/mihomo` derivation); NOT derivable
     // → the honest skip (the worker continues — the NTP
     // factory-failure precedent).
-    let provider_direction = spawn_provider_direction();
+    // Срез 12-23 (B-проводка): роутер наблюдателя — ЕДИНЫЙ слот
+    // sender-а на обе направления: владелец цикла провайдеров
+    // публикует снимки в ТЕКУЩУЮ генерацию сессии, директор TUN
+    // меняет слот ПЕРЕД спавном каждой генерации.
+    let routing_router: ProviderRoutingRouter =
+        crate::provider_wiring::new_provider_routing_router();
+    let provider_direction = spawn_provider_direction(Some(Arc::clone(&routing_router)));
     // The TUN session direction (12-12-iv): the applied documents
     // feed the direction owner (the device + the phases + the loop
     // ride the session thread — D-g21); the dispatch never waits
     // (the channel, not the work — the 12-6b precedent).
-    let tun_direction = crate::tun_direction::spawn_tun_direction();
+    let tun_direction = crate::tun_direction::spawn_tun_direction(Some(routing_router));
     let code = dispatch_loop(
         &mut client,
         &host,
@@ -170,7 +180,14 @@ fn run_on(pipe_name: &str) -> ExitCode {
 /// init: `HOME`/`USERPROFILE` + `.config/mihomo`, `XDG_CONFIG_HOME`
 /// fallback) → the detached owner thread. `None` — NOT derivable (the
 /// honest skip: the worker continues without the direction).
-fn spawn_provider_direction() -> Option<(ProviderApplySink, std::thread::JoinHandle<()>)> {
+///
+/// `observer` — роутер наблюдателя (срез 12-23 — B-проводка):
+/// публикации владельца уходят в sender-слот ТЕКУЩЕЙ сессии;
+/// `None` — потребитель отсутствует честно (публикации остаются
+/// внутри владельца — дисциплина до 12-23).
+fn spawn_provider_direction(
+    observer: Option<ProviderRoutingRouter>,
+) -> Option<(ProviderApplySink, std::thread::JoinHandle<()>)> {
     let Some(home) = crate::provider_wiring::worker_home_dir() else {
         // Честная структурная диагностика: направление отсутствует —
         // воркер продолжается без цикла провайдеров (прецедент
@@ -180,9 +197,7 @@ fn spawn_provider_direction() -> Option<(ProviderApplySink, std::thread::JoinHan
     };
     Some(crate::provider_wiring::spawn_provider_owner_thread(
         home.to_string_lossy().to_string(),
-        // The stage-4 consumer seam: до привязки устройств наблюдателя
-        // нет честно (публикации остаются внутри владельца).
-        None,
+        observer,
     ))
 }
 
@@ -683,7 +698,7 @@ mod tests {
         // пушит и не блокируется.
         let host = RuntimeHost::new();
         host.apply_config(1, "mode: rule\n").expect("apply");
-        let (handle, owner) = crate::tun_direction::spawn_tun_direction();
+        let (handle, owner) = crate::tun_direction::spawn_tun_direction(None);
         handle.push(std::sync::Arc::new(
             aeris_config::ConfigDocument::parse("mode: rule\n".to_owned()).expect("parse"),
         ));

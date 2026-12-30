@@ -115,7 +115,7 @@ fn direction_brings_the_dpi_plane_up_and_takes_it_down() {
     let device_name = format!("AerisDpiGate{}", std::process::id());
     let document = gated_doc(&device_name);
 
-    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction();
+    let (handle, owner) = aeris_core::tun_direction::spawn_tun_direction(None);
     handle.push(Arc::new(document));
 
     // Сессия-поток поднимается (устройство + фазы + DPI-движок +

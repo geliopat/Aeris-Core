@@ -49,9 +49,13 @@
 //!
 //! # Boundaries (задокументированы, НЕ выдуманы)
 //!
-//! - шов наблюдателя провайдера (observer `None` → подключение к
-//!   сессии) — отдельный под-срез (жизненный цикл tx между
-//!   генерациями — вопрос владельца цикла, не сессии);
+//! - шов наблюдателя провайдера СВЯЗАН (срез 12-23 — B-проводка):
+//!   роутер [`ProviderRoutingRouter`] приезжает из `service_mode`;
+//!   директор меняет sender-слот ПЕРЕД спавном каждой генерации
+//!   (жизненный цикл tx между генерациями решён роутером, не
+//!   сессией; устаревший sender дропает честно); `None` —
+//!   провайдер-направление отсутствует (честный пропуск: сессия
+//!   компонуется без шва снимков);
 //! - LAN-проба — 12-14-i (реализовано: `probe_lan_addresses`
 //!   инжектирует адреса интерфейсов; фильтр не-loopback/не-link-
 //!   local — решение развёртки `lan_ip`);
@@ -84,6 +88,8 @@ use crate::dns_config::map_from_document;
 use crate::dns_pipeline::assemble_dns;
 use crate::dpi_runtime::DpiOwner;
 use crate::node_composition::compose_nodes;
+use crate::provider_runtime::BoundRouting;
+use crate::provider_wiring::ProviderRoutingRouter;
 use crate::sniffer_config::{SnifferSeam, SnifferSettings};
 use crate::tun_bridge::VlessTunDialer;
 use crate::tun_command::map_raw_tun;
@@ -153,7 +159,14 @@ impl TunDirectionHandle {
 /// Spawn the direction: (ручка, поток-директор). The owner thread
 /// joins при воркер-экзите (после `drop` ручки — директор стопит
 /// сессию и завершается; дисциплина `run_on` как у NTP/провайдера).
-pub fn spawn_tun_direction() -> (TunDirectionHandle, JoinHandle<()>) {
+///
+/// `router` — слот наблюдателя провайдера (срез 12-23 — B-проводка):
+/// директор меняет sender-слот ПЕРЕД спавном каждой генерации, сессия
+/// получает приёмник снимков своей генерации. `None` —
+/// провайдер-направление отсутствует честно (шов не инъецируется).
+pub fn spawn_tun_direction(
+    router: Option<ProviderRoutingRouter>,
+) -> (TunDirectionHandle, JoinHandle<()>) {
     let (tx, rx) = channel::<Arc<ConfigDocument>>();
     let state = Arc::new(AtomicU8::new(STATE_IDLE));
     let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
@@ -161,7 +174,7 @@ pub fn spawn_tun_direction() -> (TunDirectionHandle, JoinHandle<()>) {
     let thread_dpi = Arc::clone(&dpi_state);
     let owner = std::thread::Builder::new()
         .name("aeris-tun-direction".to_owned())
-        .spawn(move || director_loop(rx, thread_state, thread_dpi, production_spawner))
+        .spawn(move || director_loop(rx, thread_state, thread_dpi, router, production_spawner))
         .expect("the direction thread spawns (fail-visible — the tun_runtime::start precedent)");
     (
         TunDirectionHandle {
@@ -188,9 +201,16 @@ fn director_loop<F>(
     rx: Receiver<Arc<ConfigDocument>>,
     state: Arc<AtomicU8>,
     dpi_state: Arc<AtomicU8>,
+    router: Option<ProviderRoutingRouter>,
     mut spawn_session: F,
 ) where
-    F: FnMut(Arc<ConfigDocument>, StopHandle, Arc<AtomicU8>, Arc<AtomicU8>) -> JoinHandle<()>,
+    F: FnMut(
+        Arc<ConfigDocument>,
+        StopHandle,
+        Arc<AtomicU8>,
+        Arc<AtomicU8>,
+        Option<Receiver<Arc<BoundRouting>>>,
+    ) -> JoinHandle<()>,
 {
     let mut current: Option<(StopHandle, JoinHandle<()>)> = None;
     while let Ok(document) = rx.recv() {
@@ -198,12 +218,23 @@ fn director_loop<F>(
             stop.stop();
             let _ = join.join();
         }
+        // Срез 12-23 (B-проводка): sender-слот роутера меняется НА
+        // НОВУЮ генерацию ПЕРЕД спавном — приёмник старой генерации
+        // умирает вместе с ней (устаревший send дропает честно:
+        // коалесинг «последний снимок — победитель» покрывает
+        // промежуток до следующей публикации владельца).
+        let snapshot_rx = router.as_ref().map(|router| {
+            let (gen_tx, gen_rx) = channel::<Arc<BoundRouting>>();
+            *router.lock().expect("the routing router lock") = Some(gen_tx);
+            gen_rx
+        });
         let stop = StopHandle::new();
         let join = spawn_session(
             document,
             stop.clone(),
             Arc::clone(&state),
             Arc::clone(&dpi_state),
+            snapshot_rx,
         );
         current = Some((stop, join));
     }
@@ -223,10 +254,11 @@ fn production_spawner(
     stop: StopHandle,
     state: Arc<AtomicU8>,
     dpi_state: Arc<AtomicU8>,
+    snapshot_rx: Option<Receiver<Arc<BoundRouting>>>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("aeris-tun-session".to_owned())
-        .spawn(move || session_thread(document, stop, state, dpi_state))
+        .spawn(move || session_thread(document, stop, state, dpi_state, snapshot_rx))
         .expect("the session thread spawns (fail-visible — the tun_runtime::start precedent)")
 }
 
@@ -239,8 +271,9 @@ fn session_thread(
     stop: StopHandle,
     state: Arc<AtomicU8>,
     dpi_state: Arc<AtomicU8>,
+    snapshot_rx: Option<Receiver<Arc<BoundRouting>>>,
 ) {
-    match run_session(&document, &stop, &state, &dpi_state) {
+    match run_session(&document, &stop, &state, &dpi_state, snapshot_rx) {
         Ok(()) => {}
         Err(reason) => eprintln!("aeris-core: the TUN session refused: {reason}"),
     }
@@ -264,6 +297,7 @@ fn run_session(
     stop: &StopHandle,
     state: &AtomicU8,
     dpi_state: &AtomicU8,
+    snapshot_rx: Option<Receiver<Arc<BoundRouting>>>,
 ) -> Result<(), String> {
     // (0) The config gates (дешёвые — ДО OS-эффектов).
     let Some(section) = document.tun_section() else {
@@ -384,8 +418,13 @@ fn run_session(
         routing.groups,
         dialer,
         direct,
-        // The observer seam — отдельный под-срез (граница модуля).
-        None,
+        // The observer seam (срез 12-23 — B-проводка): приёмник
+        // снимков ТЕКУЩЕЙ генерации (роутер `service_mode` меняет
+        // sender-слот перед спавном; `None` — провайдер-направление
+        // отсутствует: сессия компонуется без шва снимков).
+        // Потребление — tick-грид лупа (12-12-i): коалесинг →
+        // `swap_routing` (горячее применение без разрыва).
+        snapshot_rx,
     );
 
     // (5a) The sniffer seam (стадия 4, срез 12-16-iii): секция
@@ -563,6 +602,7 @@ mod tests {
             stop: StopHandle,
             _state: Arc<AtomicU8>,
             dpi_state: Arc<AtomicU8>,
+            snapshot_rx: Option<Receiver<Arc<BoundRouting>>>,
         ) -> JoinHandle<()> {
             let log = Arc::clone(&self.log);
             let notify = self.notify.clone();
@@ -570,8 +610,16 @@ mod tests {
             std::thread::spawn(move || {
                 dpi_state.store(DPI_STATE_RUNNING, Ordering::Release);
                 let _ = notify.send(format!("start:{index}"));
+                // Срез 12-23: генерация с приёмником снимков —
+                // каждый полученный снимок уведомляет тест-канал
+                // («snap:<генерация>») до стопа.
                 while !stop.is_stopped() {
-                    std::thread::sleep(Duration::from_millis(5));
+                    match snapshot_rx.as_ref().map(|rx| rx.try_recv()) {
+                        Some(Ok(_)) => {
+                            let _ = notify.send(format!("snap:{index}"));
+                        }
+                        _ => std::thread::sleep(Duration::from_millis(5)),
+                    }
                 }
                 log.lock()
                     .expect("the log lock")
@@ -611,7 +659,10 @@ mod tests {
                     rx,
                     thread_state,
                     thread_dpi,
-                    |document, stop, state, dpi| spawner.body(document, stop, state, dpi),
+                    None,
+                    |document, stop, state, dpi, snap| {
+                        spawner.body(document, stop, state, dpi, snap)
+                    },
                 )
             })
         };
@@ -648,6 +699,100 @@ mod tests {
         );
     }
 
+    /// Срез 12-23 (B-проводка): роутер доставляет снимки ТЕКУЩЕЙ
+    /// генерации; ReCreate меняет sender-слот ПЕРЕД спавном; каждая
+    /// генерация получает свои публикации (коалесинг-дисциплина
+    /// «последний снимок — победитель» — на стороне потребителя).
+    #[test]
+    fn the_router_delivers_snapshots_to_the_current_generation() {
+        use crate::provider_runtime::{RuntimeWiring, bind_and_load};
+        use crate::provider_wiring::new_provider_routing_router;
+        use aeris_reload::{HttpWiring, PathLayout};
+        use aeris_routing::GeoData;
+
+        // Минимальный живой BoundRouting (inline-провайдер — БЕЗ сети
+        // и диска): тот же документ-рецепт, что в тестах владельца
+        // цикла (provider_wiring).
+        let doc = ConfigDocument::parse(
+            "rule-providers:\n  myset:\n    type: inline\n    behavior: classical\n    payload:\n      - DOMAIN-SUFFIX,set.example,FINAL\nrules:\n  - RULE-SET,myset,FINAL\n"
+                .to_owned(),
+        )
+        .expect("parse");
+        let wiring = RuntimeWiring::new(
+            PathLayout::new(
+                std::env::temp_dir()
+                    .join(format!("aeris-tun-direction-router-{}", std::process::id()))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            HttpWiring::defaults(),
+        );
+        let rt = tokio::runtime::Runtime::new().expect("the test runtime");
+        let snapshot = Arc::new(
+            rt.block_on(bind_and_load(&doc, None, &GeoData::new(), &wiring))
+                .expect("bind_and_load"),
+        );
+
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (notify_tx, notify_rx) = channel::<String>();
+        let spawner = FakeSpawner {
+            log: Arc::clone(&log),
+            notify: notify_tx,
+            counter: Arc::new(AtomicU64::new(0)),
+        };
+        let router = new_provider_routing_router();
+        // Тест-хендл роутера (симуляция владельца цикла: публикация в
+        // слот ТЕКУЩЕЙ генерации) — клон Arc, слот общий.
+        let test_router = Arc::clone(&router);
+        let state = Arc::new(AtomicU8::new(STATE_IDLE));
+        let thread_state = Arc::clone(&state);
+        let dpi_state = Arc::new(AtomicU8::new(DPI_STATE_ABSENT));
+        let thread_dpi = Arc::clone(&dpi_state);
+        let (tx, rx) = channel::<Arc<ConfigDocument>>();
+        let owner = {
+            let spawner = spawner;
+            std::thread::spawn(move || {
+                director_loop(
+                    rx,
+                    thread_state,
+                    thread_dpi,
+                    Some(router),
+                    |document, stop, state, dpi, snap| {
+                        spawner.body(document, stop, state, dpi, snap)
+                    },
+                )
+            })
+        };
+
+        // Генерация 1: старт → публикация владельца доходит до НЕЁ.
+        tx.send(document("mode: rule\n")).expect("send");
+        assert_eq!(notify_rx.recv().expect("notify"), "start:1");
+        {
+            let slot = test_router.lock().expect("the router lock");
+            slot.as_ref()
+                .expect("the gen1 sender")
+                .send(Arc::clone(&snapshot))
+                .expect("the gen1 send");
+        }
+        assert_eq!(notify_rx.recv().expect("notify"), "snap:1");
+
+        // ReCreate: директор JOIN'нул генерацию 1 и поменял слот на
+        // генерацию 2 — публикация уходит ЕЙ (не мёртвой генерации).
+        tx.send(document("mode: rule\n")).expect("send");
+        assert_eq!(notify_rx.recv().expect("notify"), "start:2");
+        {
+            let slot = test_router.lock().expect("the router lock");
+            slot.as_ref()
+                .expect("the gen2 sender")
+                .send(Arc::clone(&snapshot))
+                .expect("the gen2 send");
+        }
+        assert_eq!(notify_rx.recv().expect("notify"), "snap:2");
+
+        drop(tx);
+        let _ = owner.join();
+    }
+
     /// Директор без документов: закрытие канала — выход; состояние
     /// честно `IDLE`.
     #[test]
@@ -662,7 +807,8 @@ mod tests {
                 rx,
                 thread_state,
                 thread_dpi,
-                |_document, _stop, _state, _dpi| -> JoinHandle<()> {
+                None,
+                |_document, _stop, _state, _dpi, _snap| -> JoinHandle<()> {
                     panic!("no documents — the spawner stays idle")
                 },
             )
@@ -680,7 +826,7 @@ mod tests {
         let stop = StopHandle::new();
         let state = AtomicU8::new(STATE_IDLE);
         let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
-        run_session(&doc, &stop, &state, &dpi_state).expect("skip is ok");
+        run_session(&doc, &stop, &state, &dpi_state, None).expect("skip is ok");
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
         assert_eq!(
             dpi_state.load(Ordering::Acquire),
@@ -696,7 +842,7 @@ mod tests {
         let stop = StopHandle::new();
         let state = AtomicU8::new(STATE_IDLE);
         let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
-        run_session(&doc, &stop, &state, &dpi_state).expect("skip is ok");
+        run_session(&doc, &stop, &state, &dpi_state, None).expect("skip is ok");
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
     }
 
@@ -711,7 +857,7 @@ mod tests {
         let stop = StopHandle::new();
         let state = AtomicU8::new(STATE_IDLE);
         let dpi_state = AtomicU8::new(DPI_STATE_ABSENT);
-        run_session(&doc, &stop, &state, &dpi_state).expect("skip is ok");
+        run_session(&doc, &stop, &state, &dpi_state, None).expect("skip is ok");
         assert_eq!(state.load(Ordering::Acquire), STATE_IDLE);
         assert_eq!(
             dpi_state.load(Ordering::Acquire),
