@@ -121,6 +121,7 @@ use crate::direct_leg::{DirectDialer, DirectTcpSession, DirectUdpSession};
 use crate::dns_pipeline::{DnsHijackPlan, DnsHostLookup, NoHostLookup};
 use crate::dns_relay::{DnsRelayCounters, TcpFraming, TcpFramingError};
 use crate::dns_runtime::DnsRelaySlot;
+use crate::sniffer_config::{SnifferCounters, SnifferSeam};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
@@ -522,6 +523,12 @@ pub struct PipelineStats {
     /// DpiPlane-переходы, применённые в живой сессии (12-12-i —
     /// аддитивное поле: событийный ресинк плоскости; накопительно).
     pub seam_plane_swaps: u64,
+    /// Домены, ВСРЫНУТЫЕ в metadata сниффер-швом (12-16-ii — честная
+    /// атрибуция: TCP SNI/Host + QUIC SNI; пер-протокольная разбивка
+    /// и гейт-пропуски — счётчики шва
+    /// [`SnifferCounters`](crate::sniffer_config::SnifferCounters),
+    /// [`Pipeline::sniffer_counters`]).
+    pub sniffer_domains_applied: u64,
 }
 
 /// The live-seams consumption report (12-12-i — честная атрибуция:
@@ -669,6 +676,16 @@ pub struct Pipeline<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup = NoHostLo
     /// [`Pipeline::consume_runtime_seams`] забирает и применяет при
     /// ИЗМЕНЕНИИ (`set_dpi_plane`). `None` — шов не подключён.
     plane_cell: Option<Arc<Mutex<Option<DpiPlane>>>>,
+    /// The sniffer inspection seam (стадия 4, срез 12-16-ii):
+    /// инспекция пэйлоадов ДО маршрутизации — TLS SNI / HTTP Host
+    /// (TCP-накопление) и QUIC клиентский Initial (UDP); обнаруженный
+    /// домен перезаливает metadata (`with_domain` — паритет
+    /// `SniffHost`-преимущества, D-38-ссылка → PARITY §Sniffer +
+    /// DNS-07). `None` — шов не инъецирован, форма НЕ меняется
+    /// (регрессионная дисциплина 12-14: хост-фид/маршрутизация
+    /// инертны без инъекции); серверный QUIC Initial (D-46) —
+    /// ОТЛОЖЕН до закрытия этапа 12.
+    sniffer: Option<SnifferSeam>,
 }
 
 impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
@@ -699,6 +716,7 @@ impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
             excluded_direct: ExcludedDirectPlan::default(),
             runtime_rx: None,
             plane_cell: None,
+            sniffer: None,
         }
     }
 }
@@ -728,6 +746,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             excluded_direct: self.excluded_direct,
             runtime_rx: self.runtime_rx,
             plane_cell: self.plane_cell,
+            sniffer: self.sniffer,
         }
     }
 
@@ -758,6 +777,31 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     #[must_use]
     pub fn dns_relay_counters(&self) -> Option<DnsRelayCounters> {
         self.dns_relay.as_ref().map(DnsRelaySlot::counters)
+    }
+
+    /// Install the sniffer inspection seam (стадия 4, срез 12-16-ii —
+    /// объект-шов, НЕ дженерик-расширение `Pipeline<D,X,H>` —
+    /// дисциплина слота 12-14-ii): инспекция пэйлоадов ДО
+    /// маршрутизации (TLS SNI / HTTP Host — TCP-накопление; QUIC
+    /// клиентский Initial — UDP); обнаруженный домен перезаливает
+    /// metadata (`SniffHost`-преимущество). `None`-форма (шов не
+    /// инъецирован) НЕ меняется: хост-фид/маршрутизация инертны
+    /// (регрессионная дисциплина 12-14). LIVE-привязка —
+    /// композиция 12-16-iii (`tun_direction`); офлайн-тесты —
+    /// напрямую.
+    #[must_use]
+    pub fn with_sniffer(mut self, seam: SnifferSeam) -> Self {
+        self.sniffer = Some(seam);
+        self
+    }
+
+    /// The sniffer counters snapshot (стадия 4, срез 12-16-ii — честная
+    /// атрибуция: пер-протокольные обнаружения + гейт-пропуски +
+    /// капитуляции бюджета читаются после цикла; `None` — шов не
+    /// инъецирован).
+    #[must_use]
+    pub fn sniffer_counters(&self) -> Option<SnifferCounters> {
+        self.sniffer.as_ref().map(SnifferSeam::counters)
     }
 
     /// Install the DPI plane state snapshot (11-3b injection — D-54):
@@ -869,6 +913,11 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                 self.stats.tcp_direct_sessions_closed += 1;
             }
             self.dns_tcp_framing.remove(key);
+            // 12-16-ii: накопление сниффера — та же дисциплина
+            // (swept session never leaves a stale cache entry).
+            if let Some(seam) = self.sniffer.as_mut() {
+                seam.evict_tcp(key);
+            }
         }
     }
 
@@ -1060,13 +1109,37 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                 self.forward_tcp_direct(&key, &payload, terminator, now_ns, replies);
                 continue;
             }
+            // 12-16-ii: сниффер-шов — инспеция пэйлоада ДО
+            // маршрутизации (D-38-ссылка → PARITY §Sniffer + DNS-07):
+            // хост-фид даёт известный домен (гейты шва —
+            // skip-domain/порог), обнаруженный домен ПЕРЕКРЫВАЕТ
+            // известный (SniffHost-преимущество — разрыв
+            // metadata.rs:16-18 закрыт швом). Форма БЕЗ шва НЕ
+            // меняется (хост-фид — прежняя ветвь; регрессионный пин
+            // `pump_tcp_default_lookup_keeps_the_domain_none`).
+            let known_domain = self.host_lookup.host_for(dst_ip);
+            let mut sniffed = None;
+            if let Some(seam) = self.sniffer.as_mut() {
+                sniffed = seam.inspect_tcp(
+                    &key,
+                    tcp_addr_to_ip(&key.src),
+                    dst_ip,
+                    key.dst_port,
+                    known_domain.as_deref(),
+                    &payload,
+                );
+            }
             let mut md = tcp_frame_meta(&key);
             // 11-2c: the host feed — the injected lookup recovers the
             // original name of a fake-IP destination (reference
             // parity: tunnel.go preHandleMetadata FindHostByIP); the
             // default lookup answers None (the behavior without the
             // injection is unchanged).
-            if let Some(domain) = self.host_lookup.host_for(dst_ip) {
+            if let Some(domain) = known_domain {
+                md = md.with_domain(domain);
+            }
+            if let Some(domain) = sniffed {
+                self.stats.sniffer_domains_applied += 1;
                 md = md.with_domain(domain);
             }
             match self.route(now_ns, &mut md) {
@@ -1217,6 +1290,10 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     ) {
         self.tcp_sessions.remove(key);
         self.dns_tcp_framing.remove(key);
+        // 12-16-ii: накопление сниффера — жизненный цикл сессии.
+        if let Some(seam) = self.sniffer.as_mut() {
+            seam.evict_tcp(key);
+        }
         self.stats.tcp_sessions_closed += 1;
         terminator
             .registry_mut()
@@ -1508,11 +1585,31 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             self.forward_udp_direct(&flow_key, &dg, replies);
             return;
         }
+        // 12-16-ii: сниффер-шов (UDP-половина — QUIC клиентский
+        // Initial; D-46 серверный хвост ОТЛОЖЕН до закрытия этапа
+        // 12): инспеция датаграммы ДО маршрутизации, обнаруженный
+        // домен ПЕРЕКРЫВАЕТ известный (та же дом-семантика, что и
+        // TCP-половина). Форма БЕЗ шва НЕ меняется.
+        let known_domain = self.host_lookup.host_for(dst_ip);
+        let mut sniffed = None;
+        if let Some(seam) = self.sniffer.as_mut() {
+            sniffed = seam.inspect_udp(
+                udp_addr_to_ip(&dg.src),
+                dst_ip,
+                dg.dst_port,
+                known_domain.as_deref(),
+                &dg.payload,
+            );
+        }
         let mut md = udp_frame_meta(&dg);
         // 11-2c: the host feed (the TCP mirror — the default lookup
         // answers None; the behavior without the injection is
         // unchanged).
-        if let Some(domain) = self.host_lookup.host_for(dst_ip) {
+        if let Some(domain) = known_domain {
+            md = md.with_domain(domain);
+        }
+        if let Some(domain) = sniffed {
+            self.stats.sniffer_domains_applied += 1;
             md = md.with_domain(domain);
         }
         // The outcome owns the routing decision; the proxy arm carries
@@ -4009,6 +4106,138 @@ mod tests {
         // leg never sees the flow.
         assert_eq!(stats.tcp_direct_relayed, 1);
         assert!(harness.state.borrow().tcp_dials.is_empty());
+    }
+
+    // -- сниффер-шов (12-16-ii): интеграционные пины ----------------------
+    //
+    // QUIC-позитив (расшифровка Initial) покрыт в `aeris-dns` +
+    // интероп-гейтом с quinn — здесь UDP-пин фиксирует ЧЕСТНЫЙ промах
+    // (инерция формы без обнаружения); дублирование 1200-байтного
+    // RFC-вектора в этом crate — шум без новой информации.
+
+    /// Настройки шва для тестов (мастер-гейт истинен, прочее —
+    /// дефолты: пустой `sniffing` = все закреплённые протоколы).
+    fn test_seam_settings() -> crate::sniffer_config::SnifferSettings {
+        crate::sniffer_config::SnifferSettings {
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    /// HTTP/1.x-голова с Host (форма фикстуры `aeris-dns::sniffer` —
+    /// байтовая грамматика чистых функций сниффинга).
+    const HTTP_HEAD: &[u8] = b"GET /path HTTP/1.1\r\nHost: mail.example.org\r\nAccept: */*\r\n\r\n";
+
+    #[test]
+    fn pump_tcp_sniffer_seam_feeds_the_sniffed_domain_to_routing() {
+        // Шов инъецирован: HTTP Host обнаружен в пэйлоаде, домен
+        // перезалит в metadata (SniffHost-преимущество) — DOMAIN-
+        // правило сматчится, поток уйдёт в прокси-ногу.
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        feed_handshake_and_data_to(&mut harness.terminator, FAKE_DST, 443, HTTP_HEAD);
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_sniffer(crate::sniffer_config::SnifferSeam::new(test_seam_settings()));
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_sessions_opened, 1, "the proxy leg flow");
+        assert_eq!(stats.sniffer_domains_applied, 1);
+        let counters = pipeline.sniffer_counters().expect("the seam is injected");
+        assert_eq!(counters.sniffed_http, 1);
+        let dials = harness.state.borrow().tcp_dials.clone();
+        assert_eq!(
+            dials,
+            vec![(
+                "testproxy".to_owned(),
+                IpAddr::V4(Ipv4Addr::from(FAKE_DST)),
+                443
+            )]
+        );
+    }
+
+    #[test]
+    fn pump_tcp_without_the_seam_stays_nameless_on_the_same_payload() {
+        // Регрессионный пин: БЕЗ шва тот же пэйлоад НЕ даёт домена —
+        // DOMAIN-правило не сматчится, поток едет DIRECT-ногой
+        // (форма 12-16-ii не изменила поведение инерта).
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        feed_handshake_and_data_to(&mut harness.terminator, FAKE_DST, 443, HTTP_HEAD);
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_direct_relayed, 1);
+        assert_eq!(stats.tcp_sessions_opened, 0);
+        assert!(harness.state.borrow().tcp_dials.is_empty());
+        assert!(pipeline.sniffer_counters().is_none());
+    }
+
+    #[test]
+    fn pump_tcp_sniffer_disabled_is_inert() {
+        // Мастер-гейт ложен — шов инертен: тот же пэйлоад НЕ даёт
+        // домена (инерция = форма без шва; счётчики целы).
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        feed_handshake_and_data_to(&mut harness.terminator, FAKE_DST, 443, HTTP_HEAD);
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_sniffer(crate::sniffer_config::SnifferSeam::new(
+            crate::sniffer_config::SnifferSettings::default(),
+        ));
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut harness.terminator, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_direct_relayed, 1);
+        assert_eq!(stats.sniffer_domains_applied, 0);
+        assert_eq!(
+            pipeline.sniffer_counters(),
+            Some(crate::sniffer_config::SnifferCounters::default())
+        );
+    }
+
+    #[test]
+    fn pump_udp_sniffer_seam_honest_miss_keeps_the_shape() {
+        // UDP-пин: не-Initial датаграмма — ЧЕСТНЫЙ промах (домен не
+        // выдумывается); форма без обнаружения не меняется (поток
+        // DIRECT-ногой при DOMAIN-цепи).
+        let mut harness = Harness::new("testproxy");
+        harness.chain = chain_with_domain("testproxy");
+        assert_eq!(
+            harness
+                .registry
+                .enqueue(test_datagram_to(FAKE_DST, 443, b"query"), 0),
+            EnqueueOutcome::Queued
+        );
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        )
+        .with_sniffer(crate::sniffer_config::SnifferSeam::new(test_seam_settings()));
+        let mut replies = Vec::new();
+        pipeline.pump_udp(&mut harness.registry, 10, &mut replies);
+        let stats = *pipeline.stats();
+        assert_eq!(stats.udp_direct_relayed, 1);
+        assert_eq!(stats.sniffer_domains_applied, 0);
+        let counters = pipeline.sniffer_counters().expect("the seam is injected");
+        assert_eq!(counters.sniffed_quic, 0);
     }
 
     #[test]

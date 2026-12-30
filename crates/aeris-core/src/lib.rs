@@ -323,6 +323,15 @@ pub mod network_recovery;
 // (DrainGuard C.7d4c + стабильность TUN-индекса + P3-E, STATUS:3746;
 // одобрено владельцем 30.12).
 pub mod recovery_runtime;
+// 12-16-i (стадия 4): СЕМАНТИЧЕСКИЙ маппер секции `sniffer:` в
+// тип-план рантайм-контура сниффера (D-38-ссылка → PARITY §Sniffer +
+// DNS-07; PROJECT-план 12-16 в журнале этапа). Структурная форма
+// секции закрыта в `aeris-config` (11-6) — элементные грамматики
+// (протоколы/порты/домены/CIDR) и честные решения маппера
+// (перенос `geoip:`/`rule-set:`-форм, REPORTED-поля дивергенции
+// «KEEPs dst») живут здесь; серверный QUIC Initial (D-46) —
+// ОТЛОЖЕН до закрытия этапа 12 (решение владельца 30.12).
+pub mod sniffer_config;
 // 12-4 (Fwpm-шов WFP-сирот): the production driver of the Kill Switch
 // startup sequence — the `network_recovery::WfpStartupOps` seam mapped
 // onto the `aeris-wfp` enumeration surface (срез 12-4) + the plan

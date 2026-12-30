@@ -527,6 +527,22 @@ impl ConfigDocument {
             .and_then(Value::as_object)
     }
 
+    /// The raw `sniffer` mapping as parsed, or `None` when the section is
+    /// absent or explicitly null (стадия 4, срез 12-16-i: семантический
+    /// маппер `aeris-core::sniffer_config` его потребляет — прецедент
+    /// `ntp_section`/`zapret_section`). Performs no validation and applies
+    /// no defaults — элементные грамматики (протоколы, порты/диапазоны,
+    /// доменные образцы, CIDR-формы) резолвит семантический слой, а не
+    /// этот структурный (линия разделения — проверка формы lib.rs:789-794).
+    /// [`ConfigDocument::check`] must run first (it validates the section
+    /// shape: the pinned `RawSniffer` key set, 11-6).
+    pub fn sniffer_section(&self) -> Option<&Map<String, Value>> {
+        self.parsed
+            .get("sniffer")
+            .filter(|value| !value.is_null())
+            .and_then(Value::as_object)
+    }
+
     // -- Lazy reload/geo accessors (stage 8 п.4) ---------------------------
     //
     // These expose already-decoded raw values for the reload/geo integration
