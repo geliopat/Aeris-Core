@@ -279,6 +279,27 @@ pub struct PolicyRule {
     pub endpoints: Vec<ResolverEndpoint>,
 }
 
+/// One hosts entry value (срез 12-32 — паритет `resolver.HostValue`
+/// host.go:62-66): a list of IPs (ONE or MANY — the reference keeps
+/// the whole list; >1 elements must ALL be IP literals,
+/// host.go:83-92) or a domain→domain mapping (the reference allows
+/// it with a cycle check at parse time, host.go:109-119). The dial
+/// path of the reference picks randomly among the IPs (`RandIP`,
+/// host.go:121-126); Aeris consumes hosts at the DNS layer only,
+/// where the reference answers with ALL IPs of the query family
+/// (`dns/middleware.go` handleIPs) — the random pick has no Aeris
+/// consumption point (маршрут выбран адресом — the module-doc
+/// boundary).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostValue {
+    /// One or more IP literals (≥1 — host.go:99-107).
+    Ips(Vec<IpAddr>),
+    /// A domain target (≥2 labels — host.go:109-119); resolving the
+    /// target rides the policy layers again (CNAME-style, срез
+    /// 12-32 — the unwinding lives in the policy holder).
+    Domain(String),
+}
+
 /// Full DNS policy over the three layers.
 #[derive(Clone, Debug)]
 pub struct DnsPolicy {
@@ -290,8 +311,9 @@ pub struct DnsPolicy {
     pub bootstrap: Vec<String>,
     /// Layer 3: direct resolvers.
     pub direct_nameserver: Vec<ResolverEndpoint>,
-    /// Hosts table (use-hosts).
-    pub hosts: HashMap<String, IpAddr>,
+    /// Hosts table (use-hosts) — multi-IP values and domain→domain
+    /// mappings ride [`HostValue`] (срез 12-32).
+    pub hosts: HashMap<String, HostValue>,
     /// Domain → resolver routing rules.
     pub policy_rules: Vec<PolicyRule>,
     /// Fallback answer filter.
@@ -400,8 +422,10 @@ pub struct RawDnsConfig {
     pub default_nameserver: Vec<String>,
     /// `direct-nameserver` entries.
     pub direct_nameserver: Vec<String>,
-    /// `hosts` table.
-    pub hosts: HashMap<String, IpAddr>,
+    /// `hosts` table — [`HostValue`] values (срез 12-32: multi-IP +
+    /// domain→domain; the reference `RawConfig.Hosts` keeps the raw
+    /// shapes and `parseHosts` produces the typed values).
+    pub hosts: HashMap<String, HostValue>,
     /// `nameserver-policy` pairs (pattern → endpoints).
     pub policy_pairs: Vec<(String, Vec<String>)>,
     /// `fallback-filter`.
@@ -529,9 +553,17 @@ impl DnsPolicy {
         let name = name.to_lowercase();
         // use-hosts gate (mihomo adds the hosts middleware only when on).
         if self.use_hosts
-            && let Some(ip) = self.hosts.get(&name)
+            && let Some(value) = self.hosts.get(&name)
         {
-            return ResolutionPlan::Hosts(*ip);
+            // срез 12-32: IP values answer as a whole list (the
+            // reference middleware answers with ALL IPs of the query
+            // family); domain values unwind as CNAME-style targets
+            // (the policy holder resolves the target — the unwinding
+            // loop lives where policy and resolver meet).
+            return match value {
+                HostValue::Ips(ips) => ResolutionPlan::Hosts(ips.clone()),
+                HostValue::Domain(target) => ResolutionPlan::HostsDomain(target.clone()),
+            };
         }
         // Longest suffix match wins (Mihomo semantics).
         let mut best: Option<&PolicyRule> = None;
@@ -589,8 +621,15 @@ impl DnsPolicy {
 /// Ordered resolution plan for one name.
 #[derive(Clone, Debug)]
 pub enum ResolutionPlan {
-    /// Static hosts answer.
-    Hosts(IpAddr),
+    /// Static hosts answer — ALL IPs of the entry (срез 12-32; the
+    /// reference middleware answers with every IP of the query
+    /// family, `dns/middleware.go` handleIPs).
+    Hosts(Vec<IpAddr>),
+    /// Hosts domain→domain mapping (срез 12-32): the target name
+    /// resolves through the policy layers again; the CNAME-style
+    /// unwinding lives in the policy holder (the orchestrator alone
+    /// holds no policy — it refuses this variant).
+    HostsDomain(String),
     /// Endpoint chain, optional fallback chain, fallback allowed flag.
     Chain(Vec<ResolverEndpoint>, Vec<ResolverEndpoint>, bool),
 }
@@ -793,7 +832,7 @@ mod tests {
     #[test]
     fn use_hosts_gate_disabled() {
         let mut hosts = HashMap::new();
-        hosts.insert("static.test".to_string(), loopback());
+        hosts.insert("static.test".to_string(), HostValue::Ips(vec![loopback()]));
         let policy = DnsPolicy::from_config(&RawDnsConfig {
             hosts,
             use_hosts: false,
@@ -814,7 +853,7 @@ mod tests {
     #[test]
     fn policy_longest_suffix_match() {
         let mut hosts = HashMap::new();
-        hosts.insert("a.example".to_string(), loopback());
+        hosts.insert("a.example".to_string(), HostValue::Ips(vec![loopback()]));
         let policy = DnsPolicy::from_config(&RawDnsConfig {
             nameserver: vec!["1.1.1.1".to_string()],
             policy_pairs: vec![
@@ -876,7 +915,7 @@ mod tests {
         let mut hosts = HashMap::new();
         hosts.insert(
             "static.test".to_string(),
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]),
         );
         let policy = DnsPolicy::from_config(&RawDnsConfig {
             hosts,
@@ -885,7 +924,51 @@ mod tests {
         .expect("policy");
         assert!(matches!(
             policy.chain_for("STATIC.test"),
-            ResolutionPlan::Hosts(IpAddr::V4(_))
+            ResolutionPlan::Hosts(ref ips) if ips == &vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]
+        ));
+    }
+
+    // ===== hosts паритет (срез 12-32) =====
+
+    #[test]
+    fn hosts_multi_ip_plan_carries_the_whole_list() {
+        // The reference keeps ALL IPs of the entry and the middleware
+        // answers with every IP of the query family — the plan carries
+        // the whole list (no «первый побеждает» loss).
+        let mut hosts = HashMap::new();
+        hosts.insert(
+            "multi.test".to_string(),
+            HostValue::Ips(vec![
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
+            ]),
+        );
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            hosts,
+            ..Default::default()
+        })
+        .expect("policy");
+        match policy.chain_for("multi.test") {
+            ResolutionPlan::Hosts(ips) => assert_eq!(ips.len(), 2),
+            other => panic!("expected hosts plan: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hosts_domain_mapping_plan() {
+        let mut hosts = HashMap::new();
+        hosts.insert(
+            "alias.test".to_string(),
+            HostValue::Domain("target.test".to_owned()),
+        );
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            hosts,
+            ..Default::default()
+        })
+        .expect("policy");
+        assert!(matches!(
+            policy.chain_for("alias.test"),
+            ResolutionPlan::HostsDomain(ref target) if target == "target.test"
         ));
     }
 }

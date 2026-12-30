@@ -4873,7 +4873,7 @@ mod tests {
             let mut hosts_table = std::collections::HashMap::new();
             hosts_table.insert(
                 "dns.test".to_owned(),
-                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                aeris_dns::HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]),
             );
             RawDnsConfig {
                 hosts: hosts_table,

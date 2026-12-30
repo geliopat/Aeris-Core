@@ -61,18 +61,25 @@
 //! - The reference `fallback-filter.geosite` is deprecated upstream
 //!   (config.go:1608-1609 logs the replacement warning); Aeris keeps
 //!   the gate shape and reports the deferral instead of materialising.
-//! - `hosts` domain→domain mappings (the reference HostValue domain
-//!   form) have no RawDnsConfig slot — they refuse fail-closed. The
-//!   reference default `localhost → 127.0.0.1` entry (config.go:1143)
-//!   is resolver-layer behaviour, NOT config data: the mirror keeps
-//!   `RawDnsConfig::default` (empty) — the hosts shortcut wiring rides
-//!   11-2c if needed.
-//! - Single-IP model: multi-address hosts entries keep the first IP
-//!   literal (the hosts_file.rs documented simplification); the `lan`
-//!   marker expands to the FIRST suitable injected address (the same
-//!   simplification over the reference multi-address form). The
-//!   production LAN-address probe rides the composition slice (D-54 —
-//!   the mapper takes the injection only).
+//! - `hosts` паритет (срез 12-32): мульти-IP записи держат ВЕСЬ
+//!   список (`HostValue::Ips` — ответ слоя отвечает всеми IP семьи
+//!   запроса, паритет handleIPs); domain→domain формы приняты
+//!   (`HostValue::Domain`, детект циклов на загрузке —
+//!   config.go:1171-1179); `lan` раскрывается ВО ВСЕ подходящие
+//!   адреса; дефолт `localhost → 127.0.0.1` инъецируется ВСЕГДА
+//!   (config.go:1142-1147 — пользовательский ключ побеждает
+//!   детерминированно, эталон — случайным порядком map).
+//!
+//!   (prod LAN-address probe rides the composition slice — D-54: the
+//!   mapper takes the injection only.)
+//! - hosts дивергенции, ОЖИДАЮЩИЕ решения владельца (PARITY §4):
+//!   wildcard-ключи (`*.domain`/`+.domain`) не
+//!   поддержаны (эталон-трие serves их — domain.go:99-118, у Aeris
+//!   ключ кладётся буквально — запись мертва); нормализация ключей
+//!   (trim/lowercase/trailing-dot) мягче эталона (эталон —
+//!   warning+skip); дубликаты после нормализации — отказ (эталон —
+//!   last-wins); грамматика домен-значения строже (пустые метки
+//!   отказ — эталон считает метки только).
 //! - nameserver-policy order: serde_json maps iterate sorted (the
 //!   document order is lost at decode), so comma-split pairs arrive in
 //!   key order — deterministic (D-54) but not the reference orderedmap
@@ -109,10 +116,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use aeris_config::ConfigDocument;
-use aeris_dns::{DnsMode, EndpointKind, RawDnsConfig, parse_endpoint, parse_range};
+use aeris_dns::{DnsMode, EndpointKind, HostValue, RawDnsConfig, parse_endpoint, parse_range};
 
 use serde_json::{Map, Value};
 
@@ -651,81 +658,161 @@ fn map_nameserver_policy(
 // ---------------------------------------------------------------------------
 
 /// The hosts table mapping (the top-level `hosts:` section — Mihomo
-/// `RawConfig.Hosts`). Values: a string or a list of strings
-/// (ToStringSlice parity — slice.go:30-45; the gate `check_hosts`
-/// keeps the shape). The `lan` marker (the sole entry) expands to the
-/// first suitable injected LAN address (the reference filter:
-/// non-loopback, non-link-local — config.go:1161); other entries keep
-/// the first IP literal (the single-IP model — the hosts_file.rs
-/// documented simplification). Domain→domain mappings refuse (no
-/// RawDnsConfig slot — the module docs). Keys normalise (trim +
-/// lowercase + trailing-dot strip — the hosts_file.rs normalisation
-/// class); duplicates after normalisation refuse.
+/// `RawConfig.Hosts`; паритет-срез 12-32). Values: a string or a
+/// list of strings (ToStringSlice parity — slice.go:30-45; the gate
+/// `check_hosts` keeps the shape). The value semantics ride the
+/// reference `NewHostValue` (host.go:68-97): ONE value is an IP or a
+/// domain (≥2 labels — host.go:109-119); MORE values must ALL be IP
+/// literals (a non-IP element fails the load — config.go:1167-1170);
+/// the `lan` marker (the sole element) expands to EVERY suitable
+/// injected LAN address (the reference filter: non-loopback,
+/// non-link-local — config.go:1155-1166). The reference ALWAYS
+/// inserts `localhost → 127.0.0.1` (config.go:1142-1147 — before the
+/// user entries; a duplicate then rides the trie `setData`
+/// last-wins with Go's random map order); Aeris is deterministic:
+/// the default injects ONLY when the user did not define
+/// `localhost` (the user wins). Cycles of domain→domain refuse at
+/// load (parity config.go:1171-1179 — the reference walk is
+/// order-dependent and spins forever on a→b→c→b; Aeris walks with a
+/// visited set: any revisit refuses — a safety superset).
+///
+/// Keys normalise (trim + lowercase + trailing-dot strip — the
+/// hosts_file.rs normalisation class); duplicates after
+/// normalisation refuse. Remaining divergences (owner decisions
+/// pending — PARITY §4): wildcard keys (`*.domain`) are NOT
+/// supported (the reference trie serves them — domain.go:99-118);
+/// key normalisation and the value label grammar (empty labels
+/// refuse — the reference counts labels only) are stricter than
+/// the reference (warning+skip / accept).
 fn map_hosts(
     hosts: Option<&Map<String, Value>>,
     lan_addresses: &[IpAddr],
-) -> Result<HashMap<String, IpAddr>, DnsConfigError> {
-    let mut out: HashMap<String, IpAddr> = HashMap::new();
+) -> Result<HashMap<String, HostValue>, DnsConfigError> {
+    let mut out: HashMap<String, HostValue> = HashMap::new();
     // The null case rides the accessor (`as_object` on null yields
-    // `None` — the hosts_section parity); absent reads as empty.
-    let Some(hosts) = hosts else {
-        return Ok(out);
-    };
-    let mut seen: Vec<String> = Vec::new();
-    // Sorted iteration (serde_json default) — deterministic.
-    for (key, value) in hosts {
-        if key.trim().is_empty() {
-            return Err(invalid("hosts", "empty hosts domain key"));
-        }
-        let normalized = normalize_hosts_key(key);
-        if normalized.is_empty() {
-            return Err(invalid("hosts", "empty hosts domain key"));
-        }
-        if seen.contains(&normalized) {
-            return Err(invalid(
-                "hosts[]",
-                "duplicate hosts entry after name normalisation",
-            ));
-        }
-        seen.push(normalized.clone());
-        let items: Vec<String> = match value {
-            Value::String(text) if !text.trim().is_empty() => vec![text.trim().to_owned()],
-            Value::Array(items) if !items.is_empty() => items
-                .iter()
-                .map(|item| match item {
-                    Value::String(text) if !text.trim().is_empty() => Ok(text.trim().to_owned()),
-                    _ => Err(invalid("hosts[][]", "expected a list of non-empty strings")),
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            _ => {
+    // `None` — the hosts_section parity); absent reads as empty —
+    // the localhost default rides below REGARDLESS of the section
+    // (config.go:1142-1147 inserts it unconditionally).
+    if let Some(hosts) = hosts {
+        let mut seen: Vec<String> = Vec::new();
+        // Sorted iteration (serde_json default) — deterministic.
+        for (key, value) in hosts {
+            if key.trim().is_empty() {
+                return Err(invalid("hosts", "empty hosts domain key"));
+            }
+            let normalized = normalize_hosts_key(key);
+            if normalized.is_empty() {
+                return Err(invalid("hosts", "empty hosts domain key"));
+            }
+            if seen.contains(&normalized) {
                 return Err(invalid(
                     "hosts[]",
-                    "expected a string or a list of non-empty strings",
+                    "duplicate hosts entry after name normalisation",
                 ));
             }
-        };
-        let ip = if items.len() == 1 && items[0] == "lan" {
-            lan_ip(lan_addresses)?
-        } else {
-            // The first IP literal wins (the single-IP model); anything
-            // else (a domain value) refuses — no RawDnsConfig slot.
-            let mut found = None;
-            for item in &items {
-                if let Ok(ip) = item.parse::<IpAddr>() {
-                    found = Some(ip);
-                    break;
+            seen.push(normalized.clone());
+            let items: Vec<String> = match value {
+                Value::String(text) if !text.trim().is_empty() => vec![text.trim().to_owned()],
+                Value::Array(items) if !items.is_empty() => items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(text) if !text.trim().is_empty() => {
+                            Ok(text.trim().to_owned())
+                        }
+                        _ => Err(invalid("hosts[][]", "expected a list of non-empty strings")),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => {
+                    return Err(invalid(
+                        "hosts[]",
+                        "expected a string or a list of non-empty strings",
+                    ));
                 }
-            }
-            found.ok_or_else(|| {
-                invalid(
-                    "hosts[]",
-                    "hosts entries must be IP literals (or the lan marker)",
-                )
-            })?
-        };
-        out.insert(normalized, ip);
+            };
+            let value = hosts_value(&items, lan_addresses)?;
+            out.insert(normalized, value);
+        }
     }
+    detect_hosts_cycles(&out)?;
+    // The reference localhost default (config.go:1142-1147) — injected
+    // only when the user did not define the key (deterministic
+    // user-wins; the reference is random-order last-wins).
+    out.entry("localhost".to_owned())
+        .or_insert_with(|| HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
     Ok(out)
+}
+
+/// One hosts entry value (the reference `NewHostValue` —
+/// host.go:68-97): the sole `lan` marker expands to the whole
+/// suitable set; ONE value is an IP or a domain; MORE values must
+/// ALL be IP literals.
+fn hosts_value(items: &[String], lan_addresses: &[IpAddr]) -> Result<HostValue, DnsConfigError> {
+    if items.len() == 1 && items[0] == "lan" {
+        return Ok(HostValue::Ips(lan_addresses_all(lan_addresses)?));
+    }
+    if items.len() == 1 {
+        let item = &items[0];
+        if let Ok(ip) = item.parse::<IpAddr>() {
+            return Ok(HostValue::Ips(vec![ip]));
+        }
+        return Ok(HostValue::Domain(parse_hosts_domain(item)?));
+    }
+    // >1 element: ALL must be IP literals (host.go:83-92 — a
+    // non-IP element fails the load, config.go:1167-1170; the
+    // «первый побеждает» loss of the pre-12-32 model is gone).
+    let mut ips = Vec::with_capacity(items.len());
+    for item in items {
+        match item.parse::<IpAddr>() {
+            Ok(ip) => ips.push(ip),
+            Err(_) => {
+                return Err(invalid(
+                    "hosts[]",
+                    "multi-entry hosts values must all be IP literals",
+                ));
+            }
+        }
+    }
+    Ok(HostValue::Ips(ips))
+}
+
+/// The domain-value grammar (the reference `NewHostValueByDomain` —
+/// host.go:109-119: Trim("."), ≥2 labels). Aeris additionally
+/// lowercases (the mirror keys and the query names are lowercase —
+/// `chain_for` lowercases; the target rides the same layers) and
+/// refuses empty labels (a stricter value grammar — the reference
+/// counts labels only; PARITY §4).
+fn parse_hosts_domain(item: &str) -> Result<String, DnsConfigError> {
+    let trimmed = item.trim_matches('.');
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|label| label.is_empty()) {
+        return Err(invalid(
+            "hosts[]",
+            "hosts domain value requires at least two labels",
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Cycle detection over domain→domain chains (срез 12-32; parity
+/// config.go:1171-1179). The reference walk is map-order dependent
+/// (a→b→c→b spins forever there); Aeris walks from EVERY entry with
+/// a visited set — any revisit refuses the load (fail-closed).
+fn detect_hosts_cycles(hosts: &HashMap<String, HostValue>) -> Result<(), DnsConfigError> {
+    for (key, value) in hosts {
+        let HostValue::Domain(target) = value else {
+            continue;
+        };
+        let mut visited: Vec<String> = vec![key.clone()];
+        let mut current = target.clone();
+        while let Some(HostValue::Domain(next)) = hosts.get(&current) {
+            if next == key || visited.contains(next) {
+                return Err(invalid("hosts[]", "cycle in domain name mapping"));
+            }
+            visited.push(next.clone());
+            current = next.clone();
+        }
+    }
+    Ok(())
 }
 
 /// Hosts-key normalisation (trim + ASCII-lowercase + trailing-dot
@@ -736,17 +823,26 @@ fn normalize_hosts_key(key: &str) -> String {
     key.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// The `lan` marker expansion: the first injected address that is
+/// The `lan` marker expansion: EVERY injected address that is
 /// neither loopback nor link-local unicast (the reference filter —
-/// config.go:1161). Fail-closed without a suitable address (the
-/// reference degrades to a domain mapping — a form the Aeris mirror
-/// does not model; the module docs record the divergence).
-fn lan_ip(lan_addresses: &[IpAddr]) -> Result<IpAddr, DnsConfigError> {
-    lan_addresses
+/// config.go:1161; срез 12-32: the whole suitable set rides the
+/// value — the reference expands `lan` to all interface addresses,
+/// config.go:1155-1166). Fail-closed without a suitable address (the
+/// reference degrades to an empty IP list → `NewHostValue` error →
+/// the load fails — host.go:99-107; the parity of the outcome).
+fn lan_addresses_all(lan_addresses: &[IpAddr]) -> Result<Vec<IpAddr>, DnsConfigError> {
+    let suitable: Vec<IpAddr> = lan_addresses
         .iter()
         .copied()
-        .find(|ip| !ip.is_loopback() && !is_link_local(*ip))
-        .ok_or_else(|| invalid("hosts[]", "the lan marker requires an injected LAN address"))
+        .filter(|ip| !ip.is_loopback() && !is_link_local(*ip))
+        .collect();
+    if suitable.is_empty() {
+        return Err(invalid(
+            "hosts[]",
+            "the lan marker requires an injected LAN address",
+        ));
+    }
+    Ok(suitable)
 }
 
 /// Link-local unicast test (v4 169.254.0.0/16, v6 fe80::/10 — the
@@ -868,18 +964,30 @@ hosts:
         );
         assert_eq!(raw.policy_pairs[1].0, "two");
         assert_eq!(raw.policy_pairs[2].0, "three.example");
-        // hosts: normalisation + lan expansion
+        // hosts: normalisation + lan expansion (срез 12-32: values
+        // ride HostValue; the lan marker carries the whole suitable
+        // set; the reference localhost default injects).
         assert_eq!(
             raw.hosts.get("static.test"),
-            Some(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+            Some(&HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::new(
+                10, 0, 0, 1
+            ))]))
         );
         assert_eq!(
             raw.hosts.get("router.lan"),
-            Some(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))
+            Some(&HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::new(
+                192, 168, 1, 1
+            ))]))
         );
         assert_eq!(
             raw.hosts.get("lan-host.test"),
-            Some(&IpAddr::V4(Ipv4Addr::new(192, 168, 50, 1)))
+            Some(&HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::new(
+                192, 168, 50, 1
+            ))]))
+        );
+        assert_eq!(
+            raw.hosts.get("localhost"),
+            Some(&HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]))
         );
         // The mirror feeds the policy layer (round trip).
         let policy = DnsPolicy::from_config(raw).expect("the mirror feeds the policy layer");
@@ -897,8 +1005,16 @@ hosts:
         // fake-ip-filter hosts even with the dns section ABSENT —
         // DefaultRawConfig is filled before the user YAML unmarshals
         // on top; only an explicit null clears the list.
+        // Срез 12-32: the hosts localhost default (config.go:1142-1147)
+        // injects the same way — even with the hosts section ABSENT.
+        let mut hosts = HashMap::new();
+        hosts.insert(
+            "localhost".to_owned(),
+            HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        );
         let expected = RawDnsConfig {
             fake_ip_filter: fake_ip_filter_default(),
+            hosts,
             ..RawDnsConfig::default()
         };
         assert_eq!(mapping.raw, expected);
@@ -1122,27 +1238,134 @@ hosts:
     // ===== the lan branch =====
 
     #[test]
-    fn lan_marker_expands_to_first_suitable_address() {
+    fn lan_marker_expands_to_every_suitable_address() {
+        // срез 12-32 (паритет config.go:1155-1166): the marker
+        // carries EVERY suitable injected address (loopback/link-local
+        // skipped) — the «первый» loss is gone.
         let section = json_map(
             r#"{"router.test": "lan", "listed": ["lan"], "mixed": ["10.0.0.1", "10.0.0.2"]}"#,
         );
-        let lan = fixture_lan_addresses();
+        let mut lan = fixture_lan_addresses();
+        lan.push(IpAddr::V4(Ipv4Addr::new(192, 168, 51, 1))); // второй suitable
         let mapping = map_dns_config(None, Some(&section), &lan).expect("maps");
-        // The first suitable injected address (loopback/link-local skipped).
+        let expected = vec![
+            IpAddr::V4(Ipv4Addr::new(192, 168, 50, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 51, 1)),
+        ];
         assert_eq!(
             mapping.raw.hosts.get("router.test"),
-            Some(&IpAddr::V4(Ipv4Addr::new(192, 168, 50, 1)))
+            Some(&HostValue::Ips(expected.clone()))
         );
         // The list form of the marker behaves the same.
         assert_eq!(
             mapping.raw.hosts.get("listed"),
-            Some(&IpAddr::V4(Ipv4Addr::new(192, 168, 50, 1)))
+            Some(&HostValue::Ips(expected))
         );
-        // The first IP literal wins for multi-address entries.
+        // Multi-address entries keep the WHOLE IP list (host.go:83-92).
         assert_eq!(
             mapping.raw.hosts.get("mixed"),
-            Some(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+            Some(&HostValue::Ips(vec![
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            ]))
         );
+    }
+
+    // ===== hosts паритет (срез 12-32) =====
+
+    #[test]
+    fn hosts_domain_mapping_maps() {
+        // The reference allows domain→domain (host.go:109-119) — the
+        // pre-12-32 «IP literals only» refusal is gone.
+        let section =
+            json_map(r#"{"alias.test": "target.test", "dotted": "Deep.Target.Example."}"#);
+        let mapping = map_dns_config(None, Some(&section), &[]).expect("maps");
+        assert_eq!(
+            mapping.raw.hosts.get("alias.test"),
+            Some(&HostValue::Domain("target.test".to_owned()))
+        );
+        // Trailing dots strip, case lowercases (the mirror/query discipline).
+        assert_eq!(
+            mapping.raw.hosts.get("dotted"),
+            Some(&HostValue::Domain("deep.target.example".to_owned()))
+        );
+    }
+
+    #[test]
+    fn hosts_single_label_domain_value_refuses() {
+        // host.go:109-119: <2 labels — the load fails.
+        let section = json_map(r#"{"alias.test": "nodots"}"#);
+        let err = map_dns_config(None, Some(&section), &[]).expect_err("refuses");
+        assert!(matches!(
+            err,
+            DnsConfigError::InvalidField { ref field, .. } if field == "hosts[]"
+        ));
+        // Empty labels refuse too (the Aeris-strict value grammar —
+        // PARITY §4; the reference counts labels only).
+        let section = json_map(r#"{"alias.test": "a..b"}"#);
+        assert!(map_dns_config(None, Some(&section), &[]).is_err());
+    }
+
+    #[test]
+    fn hosts_multi_value_with_domain_refuses() {
+        // host.go:83-92: >1 element — ALL must be IP literals; a
+        // domain element fails the load (config.go:1167-1170).
+        let section = json_map(r#"{"mixed.test": ["10.0.0.1", "target.test"]}"#);
+        let err = map_dns_config(None, Some(&section), &[]).expect_err("refuses");
+        assert!(matches!(
+            err,
+            DnsConfigError::InvalidField { ref field, .. } if field == "hosts[]"
+        ));
+    }
+
+    #[test]
+    fn hosts_domain_cycles_refuse() {
+        // config.go:1171-1179 parity (Aeris: deterministic visited
+        // walk — the reference order-dependent walk spins on the
+        // third form).
+        // Self-cycle.
+        let section = json_map(r#"{"a.test": "a.test"}"#);
+        let err = map_dns_config(None, Some(&section), &[]).expect_err("refuses");
+        assert!(matches!(
+            err,
+            DnsConfigError::InvalidField { ref field, .. } if field == "hosts[]"
+        ));
+        // Mutual cycle.
+        let section = json_map(r#"{"a.test": "b.test", "b.test": "a.test"}"#);
+        assert!(map_dns_config(None, Some(&section), &[]).is_err());
+        // Indirect cycle a→b→c→b.
+        let section = json_map(r#"{"a.test": "b.test", "b.test": "c.test", "c.test": "b.test"}"#);
+        assert!(map_dns_config(None, Some(&section), &[]).is_err());
+        // An acyclic chain maps fine (a→b→c→real).
+        let section = json_map(r#"{"a.test": "b.test", "b.test": "c.test", "c.test": "10.0.0.1"}"#);
+        let mapping = map_dns_config(None, Some(&section), &[]).expect("chain maps");
+        assert_eq!(
+            mapping.raw.hosts.get("a.test"),
+            Some(&HostValue::Domain("b.test".to_owned()))
+        );
+    }
+
+    #[test]
+    fn hosts_localhost_default_injects_and_user_wins() {
+        // config.go:1142-1147: the default inserts ALWAYS — even with
+        // the section absent (covered by absent_sections_give_reference_defaults).
+        let section = json_map(r#"{"static.test": "10.0.0.1"}"#);
+        let mapping = map_dns_config(None, Some(&section), &[]).expect("maps");
+        assert_eq!(
+            mapping.raw.hosts.get("localhost"),
+            Some(&HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]))
+        );
+        // A user-defined localhost wins (deterministic user-wins;
+        // the reference is random-order last-wins — PARITY §4).
+        let section = json_map(r#"{"localhost": "10.9.9.9"}"#);
+        let mapping = map_dns_config(None, Some(&section), &[]).expect("maps");
+        assert_eq!(
+            mapping.raw.hosts.get("localhost"),
+            Some(&HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::new(
+                10, 9, 9, 9
+            ))]))
+        );
+        assert_eq!(mapping.raw.hosts.len(), 1);
     }
 
     #[test]
@@ -1175,7 +1398,9 @@ hosts:
         let mapping = map_dns_config(None, Some(&section), &lan).expect("maps");
         assert_eq!(
             mapping.raw.hosts.get("router.test"),
-            Some(&IpAddr::V6("2001:db8::1".parse().unwrap()))
+            Some(&HostValue::Ips(vec![
+                "2001:db8::1".parse::<IpAddr>().unwrap()
+            ]))
         );
     }
 
@@ -1378,11 +1603,15 @@ hosts:
         let mapping = map_dns_config(None, Some(&section), &[]).expect("maps");
         assert_eq!(
             mapping.raw.hosts.get("static.test"),
-            Some(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+            Some(&HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::new(
+                10, 0, 0, 1
+            ))]))
         );
         assert_eq!(
             mapping.raw.hosts.get("mixed.example"),
-            Some(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
+            Some(&HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::new(
+                10, 0, 0, 2
+            ))]))
         );
         // The policy layer hits the normalised keys (query lowercase).
         let policy = DnsPolicy::from_config(&mapping.raw).expect("policy");

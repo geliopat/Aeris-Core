@@ -61,6 +61,12 @@ pub enum OrchestratorError {
     /// Every endpoint in the plan failed.
     #[error("dns orchestrator: all endpoints failed: {0}")]
     AllEndpointsFailed(String),
+    /// A hosts domain→domain plan reached the orchestrator directly
+    /// (срез 12-32): the CNAME-style unwinding (resolve the target
+    /// through the policy layers, prepend the CNAME) lives in the
+    /// POLICY HOLDER — the orchestrator alone holds no policy.
+    #[error("dns orchestrator: hosts domain mapping requires the policy-holder unwinding")]
+    HostsDomainUnwinding,
 }
 
 /// Orchestrated resolver: policy plan → transports → cache, with an
@@ -173,14 +179,22 @@ impl OrchestratedResolver {
         qtype: Qtype,
     ) -> Result<DnsResponse, OrchestratorError> {
         // 1a. Config hosts layer (plan already resolved by policy).
-        if let ResolutionPlan::Hosts(ip) = plan {
-            return Ok(self.synthetic_hosts(name, qtype, *ip));
+        // срез 12-32: the whole IP list answers (family-filtered);
+        // a domain→domain plan unwinds at the policy holder.
+        match plan {
+            ResolutionPlan::Hosts(ips) => {
+                return Ok(self.synthetic_hosts(name, qtype, ips));
+            }
+            ResolutionPlan::HostsDomain(_) => {
+                return Err(OrchestratorError::HostsDomainUnwinding);
+            }
+            ResolutionPlan::Chain(..) => {}
         }
         // 1b. OS hosts file layer (attached by the caller when gated on).
         if let Some(hf) = self.hosts_file.as_mut()
             && let Some(ip) = hf.lookup(name)
         {
-            return Ok(self.synthetic_hosts(name, qtype, ip));
+            return Ok(self.synthetic_hosts(name, qtype, std::slice::from_ref(&ip)));
         }
         // 2. Fake-IP front.
         if let Some(engine) = self.fakeip.as_mut()
@@ -204,20 +218,60 @@ impl OrchestratedResolver {
     }
 
     /// Synthetic hosts answer (config or OS hosts file layer).
-    fn synthetic_hosts(&self, name: &str, qtype: Qtype, ip: std::net::IpAddr) -> DnsResponse {
+    /// срез 12-32: a MULTI-IP hosts entry answers with EVERY IP of
+    /// the query family (the reference handleIPs filters by qtype —
+    /// A gets IPv4 only, AAAA IPv6 only; a missing family is
+    /// NOERROR/NODATA). Other qtypes keep the legacy single-record
+    /// shape (the first IP — the hosts layer never served them in the
+    /// reference either: `isIPRequest` passes them through). The TTL
+    /// stays 0 (the pre-12-32 convention; the reference stamps 10 —
+    /// a separate divergence, PARITY §4).
+    fn synthetic_hosts(&self, name: &str, qtype: Qtype, ips: &[std::net::IpAddr]) -> DnsResponse {
+        let answers = match qtype {
+            Qtype::A => ips
+                .iter()
+                .filter_map(|ip| match ip {
+                    std::net::IpAddr::V4(v4) => Some(wire::Record {
+                        name: name.to_owned(),
+                        qtype,
+                        ttl: 0,
+                        data: wire::RecordData::A(*v4),
+                    }),
+                    std::net::IpAddr::V6(_) => None,
+                })
+                .collect(),
+            Qtype::Aaaa => ips
+                .iter()
+                .filter_map(|ip| match ip {
+                    std::net::IpAddr::V6(v6) => Some(wire::Record {
+                        name: name.to_owned(),
+                        qtype,
+                        ttl: 0,
+                        data: wire::RecordData::Aaaa(*v6),
+                    }),
+                    std::net::IpAddr::V4(_) => None,
+                })
+                .collect(),
+            _ => ips
+                .first()
+                .map(|ip| {
+                    vec![wire::Record {
+                        name: name.to_owned(),
+                        qtype,
+                        ttl: 0,
+                        data: match ip {
+                            std::net::IpAddr::V4(v4) => wire::RecordData::A(*v4),
+                            std::net::IpAddr::V6(v6) => wire::RecordData::Aaaa(*v6),
+                        },
+                    }]
+                })
+                .unwrap_or_default(),
+        };
         DnsResponse {
             id: 0,
             rcode: 0,
             truncated: false,
-            answers: vec![wire::Record {
-                name: name.to_owned(),
-                qtype,
-                ttl: 0,
-                data: match ip {
-                    std::net::IpAddr::V4(v4) => wire::RecordData::A(v4),
-                    std::net::IpAddr::V6(v6) => wire::RecordData::Aaaa(v6),
-                },
-            }],
+            answers,
         }
     }
 
@@ -265,9 +319,17 @@ impl OrchestratedResolver {
         name: &str,
         qtype: Qtype,
     ) -> Result<DnsResponse, OrchestratorError> {
-        // Layer 0: hosts shortcut — synthesize an A/AAAA response.
-        if let ResolutionPlan::Hosts(ip) = plan {
-            return Ok(self.synthetic_hosts(name, qtype, *ip));
+        // Layer 0: hosts shortcut — synthesize an A/AAAA response
+        // (срез 12-32: whole IP list, family-filtered; a domain
+        // plan unwinds at the policy holder).
+        match plan {
+            ResolutionPlan::Hosts(ips) => {
+                return Ok(self.synthetic_hosts(name, qtype, ips));
+            }
+            ResolutionPlan::HostsDomain(_) => {
+                return Err(OrchestratorError::HostsDomainUnwinding);
+            }
+            ResolutionPlan::Chain(..) => {}
         }
         let ResolutionPlan::Chain(endpoints, fallback, fallback_allowed) = plan else {
             return Err(OrchestratorError::AllEndpointsFailed(
@@ -988,13 +1050,70 @@ mod tests {
     fn hosts_plan_short_circuits() {
         let mut res =
             OrchestratedResolver::new(BootstrapResolver::new(vec![]), dead_tls(), DnsCache::new());
-        let plan =
-            ResolutionPlan::Hosts(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)));
+        let plan = ResolutionPlan::Hosts(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            10, 0, 0, 1,
+        ))]);
         let resp = res
             .resolve(&plan, "static.test", Qtype::A)
             .expect("hosts hit");
         assert_eq!(resp.rcode, 0);
         assert_eq!(resp.answers.len(), 1);
+    }
+
+    // ===== hosts паритет (срез 12-32) =====
+
+    #[test]
+    fn hosts_multi_ip_answers_every_ip_of_the_family() {
+        // Reference handleIPs: an A query gets EVERY IPv4 of the
+        // entry (IPv6 filtered out), an AAAA query every IPv6.
+        let mut res =
+            OrchestratedResolver::new(BootstrapResolver::new(vec![]), dead_tls(), DnsCache::new());
+        let ips = vec![
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+            std::net::IpAddr::V6("2001:db8::1".parse().unwrap()),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 0, 0, 1)),
+        ];
+        let plan = ResolutionPlan::Hosts(ips);
+        let resp = res
+            .resolve(&plan, "multi.test", Qtype::A)
+            .expect("A answer");
+        assert_eq!(resp.answers.len(), 2, "A gets the IPv4 pair only");
+        for record in &resp.answers {
+            assert!(matches!(record.data, wire::RecordData::A(_)));
+        }
+        let resp = res
+            .resolve(&plan, "multi.test", Qtype::Aaaa)
+            .expect("AAAA answer");
+        assert_eq!(resp.answers.len(), 1, "AAAA gets the IPv6 only");
+        assert!(matches!(resp.answers[0].data, wire::RecordData::Aaaa(_)));
+    }
+
+    #[test]
+    fn hosts_family_mismatch_is_nodata_not_error() {
+        // NOERROR/NODATA (the reference answers with an empty A list
+        // when the entry carries IPv6 only).
+        let mut res =
+            OrchestratedResolver::new(BootstrapResolver::new(vec![]), dead_tls(), DnsCache::new());
+        let plan = ResolutionPlan::Hosts(vec!["2001:db8::1".parse().unwrap()]);
+        let resp = res.resolve(&plan, "v6only.test", Qtype::A).expect("nodata");
+        assert_eq!(resp.rcode, 0);
+        assert!(resp.answers.is_empty());
+    }
+
+    #[test]
+    fn hosts_domain_plan_refused_at_the_orchestrator() {
+        // The unwinding lives in the policy holder (срез 12-32).
+        let mut res =
+            OrchestratedResolver::new(BootstrapResolver::new(vec![]), dead_tls(), DnsCache::new());
+        let plan = ResolutionPlan::HostsDomain("target.test".to_owned());
+        let err = res
+            .resolve(&plan, "alias.test", Qtype::A)
+            .expect_err("unwinding required");
+        assert!(matches!(err, OrchestratorError::HostsDomainUnwinding));
+        let err = res
+            .resolve_entry(&plan, "alias.test", Qtype::Aaaa)
+            .expect_err("unwinding required");
+        assert!(matches!(err, OrchestratorError::HostsDomainUnwinding));
     }
 
     #[test]
@@ -1210,8 +1329,9 @@ mod tests {
             crate::fakeip::FakeIpEngine::new(crate::fakeip::OWNER_FAKE_IP_RANGE, &[], None)
                 .expect("range"),
         );
-        let plan =
-            ResolutionPlan::Hosts(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)));
+        let plan = ResolutionPlan::Hosts(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            10, 0, 0, 1,
+        ))]);
         let resp = res
             .resolve_entry(&plan, "dual.test", Qtype::A)
             .expect("hosts wins");

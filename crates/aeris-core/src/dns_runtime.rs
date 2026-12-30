@@ -74,7 +74,8 @@ use std::sync::{Arc, Mutex};
 
 use aeris_dns::{
     BootstrapResolver, DnsCache, DnsPolicy, DnsResponse, FakeIpEngine, HostsFile,
-    OrchestratedResolver, PolicyError, Qtype, RawDnsConfig, TlsConfigProvider,
+    OrchestratedResolver, PolicyError, Qtype, RawDnsConfig, Record, RecordData, ResolutionPlan,
+    TlsConfigProvider,
 };
 
 use crate::core_root::{DnsModule, ModuleState};
@@ -300,16 +301,62 @@ impl PolicyRelayResolver {
     }
 }
 
+/// Hosts domain→domain depth guard (срез 12-32): циклы отсекает
+/// маппер (детект по цепочкам — dns_config), страж — защита от
+/// повреждённой сборки зеркала в рантайме. 16 — с запасом над
+/// разумными цепочками; превышение — честный отказ.
+const MAX_HOSTS_DOMAIN_DEPTH: usize = 16;
+
+/// CNAME TTL на швах domain→domain (паритет `handleCName`
+/// `dns/middleware.go:35` — Ttl: 10; A/AAAA-синтетика hosts-слоя
+/// оставляет свой ttl=0 — отдельная задокументированная
+/// дивергенция, PARITY §4).
+const HOSTS_DOMAIN_CNAME_TTL: u32 = 10;
+
 impl RelayResolver for PolicyRelayResolver {
     fn resolve(&mut self, name: &str, qtype: Qtype) -> Result<DnsResponse, String> {
         // План на имя — политика решает слой (hosts/policy/
         // nameserver/fallback); резолвер исполняет полный порядок.
         // Ошибка — отрисованный текст (контракт шва: НИКОГДА
         // значения входного запроса beyond the name).
-        let plan = self.policy.chain_for(name);
-        self.resolver
-            .resolve_entry(&plan, name, qtype)
-            .map_err(|error| error.to_string())
+        //
+        // срез 12-32 (hosts паритет): план `HostsDomain(target)` —
+        // CNAME-размотка по образцу эталона (`dns/middleware.go`
+        // handleCName): имя цели резолвится СНОВА политиками+
+        // резолвером (полный порядок, включая fake-ip-фронт —
+        // эталонная цепочка middleware), а оригинальному имени
+        // ПРЕПОДНИКАЕТСЯ CNAME-запись на цель. Циклы исключены
+        // маппером; страж глубины — защита от повреждённой
+        // сборки. Multi-IP план едет целиком (фильтр по семейству
+        // — внутри оркестратора).
+        let mut plan = self.policy.chain_for(name);
+        let mut prefix: Vec<Record> = Vec::new();
+        let mut current = name.to_owned();
+        let mut depth = 0usize;
+        while let ResolutionPlan::HostsDomain(target) = &plan {
+            depth += 1;
+            if depth > MAX_HOSTS_DOMAIN_DEPTH {
+                return Err(
+                    "dns runtime: hosts domain mapping chain exceeds the depth guard".to_owned(),
+                );
+            }
+            prefix.push(Record {
+                name: current.clone(),
+                qtype: Qtype::Cname,
+                ttl: HOSTS_DOMAIN_CNAME_TTL,
+                data: RecordData::Cname(target.clone()),
+            });
+            current = target.clone();
+            plan = self.policy.chain_for(&current);
+        }
+        let mut response = self
+            .resolver
+            .resolve_entry(&plan, &current, qtype)
+            .map_err(|error| error.to_string())?;
+        if !prefix.is_empty() {
+            response.answers.splice(0..0, prefix);
+        }
+        Ok(response)
     }
 }
 
@@ -825,7 +872,9 @@ dns:
         let mut hosts = std::collections::HashMap::new();
         hosts.insert(
             "example.test".to_owned(),
-            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+            aeris_dns::HostValue::Ips(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                10, 0, 0, 1,
+            ))]),
         );
         let raw = RawDnsConfig {
             hosts,
@@ -837,6 +886,49 @@ dns:
             .expect("the hosts layer answers");
         assert_eq!(response.rcode, 0);
         assert_eq!(response.answers.len(), 1);
+    }
+
+    /// Срез 12-32 (hosts паритет): domain→domain размотка —
+    /// оригинальному имени ПРЕПОДНИКАЕТСЯ CNAME на цель, ответы
+    /// цели едут следом (паритет `handleCName`
+    /// `dns/middleware.go:33-52`). OFFLINE: цель — hosts-IP.
+    #[test]
+    fn the_relay_adapter_unwinds_hosts_domain_mappings() {
+        let mut hosts = std::collections::HashMap::new();
+        hosts.insert(
+            "alias.test".to_owned(),
+            aeris_dns::HostValue::Domain("target.test".to_owned()),
+        );
+        hosts.insert(
+            "target.test".to_owned(),
+            aeris_dns::HostValue::Ips(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                10, 0, 0, 2,
+            ))]),
+        );
+        let raw = RawDnsConfig {
+            hosts,
+            ..Default::default()
+        };
+        let mut adapter = build_relay_resolver(&raw, injections()).expect("builds");
+        let response = adapter
+            .resolve("alias.test", Qtype::A)
+            .expect("the unwinding answers");
+        assert_eq!(response.rcode, 0);
+        assert_eq!(response.answers.len(), 2, "CNAME + the target A");
+        match &response.answers[0].data {
+            aeris_dns::RecordData::Cname(target) => {
+                assert_eq!(target, "target.test");
+            }
+            other => panic!("the CNAME expected first, got {other:?}"),
+        }
+        assert_eq!(response.answers[0].name, "alias.test");
+        assert_eq!(response.answers[0].ttl, 10, "handleCName TTL parity");
+        match &response.answers[1].data {
+            aeris_dns::RecordData::A(ip) => {
+                assert_eq!(*ip, std::net::Ipv4Addr::new(10, 0, 0, 2));
+            }
+            other => panic!("the target A expected, got {other:?}"),
+        }
     }
 
     /// The fake-ip front allocates under enhanced-mode (A-запросы —

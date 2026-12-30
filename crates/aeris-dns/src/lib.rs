@@ -42,8 +42,8 @@ pub use hosts_file::{CACHE_MAX_AGE, HostsFile, system_hosts_enabled};
 pub use orchestrator::{OrchestratedResolver, OrchestratorError, TlsConfigProvider};
 pub use platform::{AdapterInfo, PlatformError};
 pub use policy::{
-    DEFAULT_FAKE_IP_RANGE, DnsMode, DnsPolicy, EndpointKind, FallbackFilter, PolicyError,
-    PolicyRule, RawDnsConfig, ResolutionPlan, ResolverEndpoint, parse_endpoint,
+    DEFAULT_FAKE_IP_RANGE, DnsMode, DnsPolicy, EndpointKind, FallbackFilter, HostValue,
+    PolicyError, PolicyRule, RawDnsConfig, ResolutionPlan, ResolverEndpoint, parse_endpoint,
 };
 pub use quic_sniff::{INITIAL_SALT, QuicInitialInfo, QuicSniffError, sniff_quic_initial};
 pub use rebind::{RebindGuard, guard_response, is_private_addr};
