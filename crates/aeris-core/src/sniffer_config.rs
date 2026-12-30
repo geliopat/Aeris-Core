@@ -330,6 +330,69 @@ fn string_list(
     Ok(items)
 }
 
+/// Read one PORT list — паритет ссылочного конвейера
+/// `NewUnsignedRangesFromList` (эталон `common/utils/ranges.go`):
+///
+/// - ЛЮБОЙ скаляр строкифицируется (go-yaml v3 `[]string`): целое
+///   `80` → "80" — находка пред-прогонного разбора реального
+///   профиля FlClashX (30.12: прод печатает `- 80`, `- 8080-8880`);
+///   дробное/bool — ОТКАЗ здесь (эталон строкифицирует, но разбор
+///   порта из "80.5"/"true" не делает — итог тот же, путь тот же);
+/// - пустая строка и явный null — ПРОПУСК (паритет
+///   `newIntRangesFromList`: `s == ""` → `continue`; yaml null
+///   декодируется в "" );
+/// - пробельный элемент — отказ в `parse_port_spec` (дивергенция:
+///   эталон даёт вырожденный `Range(0,0)`; Aeris — fail-closed);
+/// - грамматика `N`/`N-M`/своп — в `parse_port_spec` (разделители
+///   `,`/`-`; `*`/`/` в СПИСКОВОМ пути эталона НЕ поддерживаются —
+///   сверено по `range.go`/`ranges.go`).
+///
+/// Дивергенции порт-списка (задокументированы, 30.12):
+/// - элемент > 65535: эталон УСЕКАЕТ значение в u16 (ParseUint 64 →
+///   cast), Aeris — отказ (fail-closed, D-35-постура);
+/// - `N,M` внутри одного элемента: Aeris мягче ссылочного
+///   спискового пути (прецедент `parse_unsigned_range` сохранён —
+///   регрессия фикстуры '80,443');
+/// - пробельный элемент: см. выше (вырожденный Range(0,0) против
+///   отказа).
+fn port_scalar_list(
+    section: &Map<String, Value>,
+    field: &str,
+    path: &'static str,
+) -> Result<Vec<String>, SnifferError> {
+    let Some(value) = section.get(field).filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(array) = value.as_array() else {
+        return Err(SnifferError::config(path));
+    };
+    let mut items = Vec::with_capacity(array.len());
+    for item in array {
+        let text = match item {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => {
+                // Только БЕЗНАКОВО-целые: дробное/отрицательное —
+                // эталон строкифицирует ("80.5"/"-5"), но разбор
+                // порта из них не делает (ParseUint) — зеркалим
+                // отказ здесь (итог и путь те же).
+                let Some(int) = number.as_u64() else {
+                    return Err(SnifferError::config(path));
+                };
+                int.to_string()
+            }
+            Value::Null => continue,
+            // Bool/массив/объект — грамматика порта невозможна
+            // (эталон: строкификация "true" → отказ разбора).
+            _ => return Err(SnifferError::config(path)),
+        };
+        if text.is_empty() {
+            continue;
+        }
+        items.push(text);
+    }
+    Ok(items)
+}
+
 /// Parse one port-range element: `N` либо `N-M` (парные N>M —
 /// МЕНЯЮТСЯ, прецедент `parse_unsigned_range`; максимум 65535;
 /// `path` — путь поля-источника отказа).
@@ -467,9 +530,10 @@ impl SnifferSettings {
             skip_domains.push(DomainPattern::parse(&item, "sniffer.skip-domain")?);
         }
         // Port-whitelist: элементы — «N[,N|-M]» состав (прецедент
-        // фикстуры: '80,443', '8000-9000').
+        // фикстуры: '80,443', '8000-9000'); список — порт-путь
+        // (`port_scalar_list`: скаляр-строкификация паритета).
         let mut port_whitelist = Vec::new();
-        for item in string_list(section, "port-whitelist", "sniffer.port-whitelist")? {
+        for item in port_scalar_list(section, "port-whitelist", "sniffer.port-whitelist")? {
             port_whitelist.extend(parse_port_spec(&item, "sniffer.port-whitelist")?);
         }
         // Адресные списки: CIDR исполняется, формы — ЧЕСТНЫЙ перенос
@@ -505,7 +569,7 @@ impl SnifferSettings {
                     .as_object()
                     .ok_or_else(|| SnifferError::config("sniffer.sniff"))?;
                 let mut ports = Vec::new();
-                for item in string_list(config_map, "ports", "sniffer.sniff.ports")? {
+                for item in port_scalar_list(config_map, "ports", "sniffer.sniff.ports")? {
                     ports.extend(parse_port_spec(&item, "sniffer.sniff.ports")?);
                 }
                 let override_destination = match config_map
@@ -1184,6 +1248,117 @@ mod tests {
         let (quic, quic_config) = &settings.per_protocol[1];
         assert_eq!(*quic, SnifferProtocol::Quic);
         assert_eq!(quic_config.override_destination, Some(true));
+    }
+
+    // -- паритет порт-списков (срез 12-19, находка 30.12) ------------------
+
+    #[test]
+    fn integer_port_scalars_ride_the_reference_stringification() {
+        // Форма реального профиля FlClashX (30.12): целые порты
+        // (`- 80`, `- 8443`) + строковый диапазон — паритет
+        // go-yaml v3 `[]string` + `NewUnsignedRangesFromList`.
+        let settings = settings_from(
+            "sniffer:\n  enable: true\n  sniff:\n    HTTP:\n      ports:\n        - 80\n        - 8080-8880\n    TLS:\n      ports:\n        - 443\n        - 8443\n",
+        );
+        assert_eq!(settings.per_protocol.len(), 2);
+        // Канонический порядок (модуль-док): Tls < Http < Quic.
+        let (tls, tls_config) = &settings.per_protocol[0];
+        assert_eq!(*tls, SnifferProtocol::Tls);
+        assert_eq!(
+            tls_config.ports,
+            vec![
+                PortRange {
+                    start: 443,
+                    end: 443
+                },
+                PortRange {
+                    start: 8443,
+                    end: 8443
+                },
+            ]
+        );
+        let (http, http_config) = &settings.per_protocol[1];
+        assert_eq!(*http, SnifferProtocol::Http);
+        assert_eq!(
+            http_config.ports,
+            vec![
+                PortRange { start: 80, end: 80 },
+                PortRange {
+                    start: 8080,
+                    end: 8880
+                },
+            ]
+        );
+        // `port-whitelist` — тот же ссылочный путь.
+        let settings =
+            settings_from("sniffer:\n  port-whitelist:\n    - 1080\n    - '7000-7100'\n");
+        assert_eq!(
+            settings.port_whitelist,
+            vec![
+                PortRange {
+                    start: 1080,
+                    end: 1080
+                },
+                PortRange {
+                    start: 7000,
+                    end: 7100
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_and_null_port_items_are_skipped_per_the_reference() {
+        // Паритет `newIntRangesFromList`: пустая строка → continue;
+        // yaml null декодируется в "" → тоже пропуск.
+        let settings =
+            settings_from("sniffer:\n  port-whitelist:\n    - ''\n    - ~\n    - '443'\n");
+        assert_eq!(
+            settings.port_whitelist,
+            vec![PortRange {
+                start: 443,
+                end: 443
+            }]
+        );
+        let settings = settings_from(
+            "sniffer:\n  sniff:\n    TLS:\n      ports:\n        - ''\n        - 443\n",
+        );
+        let (_, tls_config) = &settings.per_protocol[0];
+        assert_eq!(
+            tls_config.ports,
+            vec![PortRange {
+                start: 443,
+                end: 443
+            }]
+        );
+    }
+
+    #[test]
+    fn non_integer_port_scalars_fail_closed() {
+        // Дробное/bool/вложенный список — грамматика порта
+        // невозможна (эталон: строкификация + отказ разбора;
+        // итог и путь совпадают).
+        // (Вложенные списки/объекты — STRUCTURAL-отказ, покрыт в
+        // `aeris-config` тесте формы секции; здесь — грамматика.)
+        for yaml in [
+            "sniffer:\n  port-whitelist: [80.5]\n",
+            "sniffer:\n  port-whitelist: [true]\n",
+            "sniffer:\n  sniff:\n    TLS:\n      ports: [80.5]\n",
+            "sniffer:\n  sniff:\n    TLS:\n      ports: [false]\n",
+            "sniffer:\n  sniff:\n    TLS:\n      ports: ['80', 90.25]\n",
+        ] {
+            let error = parse_error(yaml);
+            let expected = if yaml.contains("port-whitelist") {
+                "sniffer.port-whitelist"
+            } else {
+                "sniffer.sniff.ports"
+            };
+            assert_eq!(error.path(), expected, "yaml: {yaml}");
+        }
+        // Пробельный элемент — отказ (дивергенция: эталон даёт
+        // вырожденный Range(0,0); см. модуль-док `port_scalar_list`).
+        let error = parse_error("sniffer:\n  port-whitelist: ['   ']\n");
+        assert_eq!(error.path(), "sniffer.port-whitelist");
     }
 
     // -- шов рантайм-инспекции (12-16-ii) ---------------------------------

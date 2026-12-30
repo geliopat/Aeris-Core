@@ -1424,9 +1424,10 @@ fn sniffer_section_shape_checks_the_pinned_raw_sniffer_mirror() {
             "sniffer.sniff.ports",
         ),
         (
-            "sniffer:\n  sniff:\n    tls:\n      ports: [443]\n",
+            "sniffer:\n  sniff:\n    tls:\n      ports: [[443]]\n",
             "sniffer.sniff.ports",
         ),
+        ("sniffer:\n  port-whitelist: [[80]]\n", "port-whitelist"),
         (
             "sniffer:\n  sniff:\n    tls:\n      override-destination: 'always'\n",
             "sniffer.sniff.override-destination",
@@ -1455,6 +1456,29 @@ fn sniffer_section_shape_checks_the_pinned_raw_sniffer_mirror() {
         "sniffer:\n  sniff:\n    tls:\n      ports: ['443']\n      override-destination: null\n      future-key: 1\n",
     );
     parse(tolerated).check().expect("record-level grammar");
+
+    // Port lists accept ANY scalar (скаляр-строкификация паритета
+    // go-yaml v3 `[]string`): integer и float-элементы — валидная
+    // ФОРМА (грамматика N/N-M — рантайм-слой `NewUnsignedRangesFromList`).
+    // Находка пред-прогонного разбора реального профиля FlClashX
+    // (30.12): прод-конфиг печатает `- 80`, `- 8080-8880` целыми.
+    let scalar_ports = concat!(
+        "mode: rule\n",
+        "sniffer:\n",
+        "  port-whitelist:\n",
+        "    - 1080\n",
+        "    - ~\n",
+        "  sniff:\n",
+        "    HTTP:\n",
+        "      ports:\n",
+        "        - 80\n",
+        "        - 8080-8880\n",
+        "    TLS:\n",
+        "      ports:\n",
+        "        - 443\n",
+        "        - 8443\n",
+    );
+    parse(scalar_ports).check().expect("scalar port shape");
 }
 
 #[test]

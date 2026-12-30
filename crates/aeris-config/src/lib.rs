@@ -247,6 +247,23 @@ fn string_list(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
     Ok(())
 }
 
+// Port lists (`port-whitelist`, `sniff.*.ports`) — the reference decode
+// is WIDER than the shared `string_list`: go-yaml v3 stringifies ANY
+// scalar into a Go string (`[]string`), so integer items are a valid
+// SHAPE (the real FlClashX profile emits `- 80`, `- 8080-8880` — the
+// 30.12 пред-прогонная находка разбора), and an explicit null decodes as ""
+// (skipped by `newIntRangesFromList`). The item GRAMMAR (N / N-M, the
+// N>M swap, the empty-item skip) is runtime semantics
+// (`NewUnsignedRangesFromList`), exactly like the other lists here.
+// Non-port sniffer lists keep the string-only shape (the established
+// `skip-domain: [1, 2]` refusal — integers carry no meaning there).
+fn port_list_item(value: &Value, path: &str) -> Result<(), Error> {
+    match value {
+        Value::Null | Value::String(_) | Value::Number(_) | Value::Bool(_) => Ok(()),
+        _ => Err(shape(path)),
+    }
+}
+
 fn check_hosts(root: &Map<String, Value>) -> Result<(), Error> {
     let Some(hosts) = root.get("hosts").filter(|value| !value.is_null()) else {
         return Ok(());
@@ -812,11 +829,17 @@ impl ConfigDocument {
                 "sniffing",
                 "force-domain",
                 "skip-domain",
-                "port-whitelist",
                 "skip-src-address",
                 "skip-dst-address",
             ] {
                 string_list(sniffer, field)?;
+            }
+            // `port-whitelist` — порт-список: скаляр-строкификация
+            // (`port_list_item`, паритет go-yaml v3 `[]string`).
+            if let Some(value) = sniffer.get("port-whitelist").filter(|v| !v.is_null()) {
+                for item in sequence(value, "port-whitelist")? {
+                    port_list_item(item, "port-whitelist")?;
+                }
             }
             // sniff: protocol name → per-protocol config
             // (RawSniffingConfig). The reference rejects an unknown
@@ -843,7 +866,7 @@ impl ConfigDocument {
                     // report on the same bare field name).
                     if let Some(ports) = config.get("ports").filter(|v| !v.is_null()) {
                         for item in sequence(ports, "sniffer.sniff.ports")? {
-                            nonempty(item, "sniffer.sniff.ports")?;
+                            port_list_item(item, "sniffer.sniff.ports")?;
                         }
                     }
                     match config.get("override-destination") {
