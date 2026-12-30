@@ -97,6 +97,16 @@ pub enum NodeWarning {
         /// Имя ноды (идентификатор записи — дисциплина DIAGNOSTICS).
         name: String,
     },
+    /// C8 (срез 12-41): `smux.brutal-opts.enabled` при АКТИВном
+    /// `smux`-блоке — режим brutal ЗАПРОШЕН, но ОТЛОЖЕН в Aeris
+    /// (пул [`aeris_singmux::pool`] его не применяет — паритет
+    /// конфига сохранён, режим отложен; док `aeris_connect::smux`).
+    /// Честное предупреждение слоя композиции (прецедент C7
+    /// `routing-mark` — тихих потерь нет, AGENTS §3).
+    SmuxBrutalDeferred {
+        /// Имя ноды (идентификатор записи — дисциплина DIAGNOSTICS).
+        name: String,
+    },
 }
 
 /// The composition outcome: the mapped node templates (dialer-ready)
@@ -335,8 +345,9 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             match build_wg_template(entry) {
                 Ok(template) => {
                     // C7 12-40c: честная отчётность консумпции
-                    // диал-опций WG-ноды (документный порядок).
-                    push_dial_warnings(&mut warnings, name, &template.spec.dial);
+                    // диал-опций WG-ноды (документный порядок);
+                    // C8: WG-спека `smux`-блока не имеет — `None`.
+                    push_dial_warnings(&mut warnings, name, &template.spec.dial, None);
                     wg_nodes.insert(name.to_owned(), template);
                 }
                 Err(_) => {
@@ -388,8 +399,9 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
                     vless_carriers.insert(name.to_owned(), carrier);
                 }
                 // C7 12-40c: честная отчётность консумпции диал-опций
-                // ноды (документный порядок).
-                push_dial_warnings(&mut warnings, name, &spec.dial);
+                // ноды (документный порядок); C8 (срез 12-41):
+                // `smux`-блок ноды — отложенный brutal.
+                push_dial_warnings(&mut warnings, name, &spec.dial, spec.smux.as_ref());
                 nodes.insert(name.to_owned(), spec);
             }
             Err(_) => {
@@ -415,14 +427,25 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
 /// (документный порядок — детерминизм отчётов). `mptcp` — тихий no-op
 /// (решение C7), `tfo` консумируется ленивой early-data обёрткой
 /// (срез 12-40d), `ip-version`/`interface-name` консумируются диал-
-/// сайтами — предупреждений не несут.
+/// сайтами — предупреждений не несут. C8 (срез 12-41): `smux`-блок
+/// — предупреждение об отложенном brutal-режиме (После диал-
+/// предупреждений — документный порядок).
 fn push_dial_warnings(
     warnings: &mut Vec<NodeWarning>,
     name: &str,
     dial: &aeris_connect::DialOptions,
+    smux: Option<&aeris_connect::SmuxOptions>,
 ) {
     if dial.routing_mark != 0 {
         warnings.push(NodeWarning::RoutingMarkUnsupported {
+            name: name.to_owned(),
+        });
+    }
+    // C8 (срез 12-41): brutal-режим отложен (пул [`aeris_singmux`]
+    // его не применяет) — честное предупреждение; неактивный блок
+    // (`enabled: false`) инертен ЦЕЛИКОМ — предупреждения нет.
+    if smux.is_some_and(|options| options.enabled && options.brutal.enabled) {
+        warnings.push(NodeWarning::SmuxBrutalDeferred {
             name: name.to_owned(),
         });
     }
@@ -833,5 +856,35 @@ mod tests {
         let doc = document(serde_json::json!([vless("plain", "p.example")]));
         let comp = compose_nodes(&doc).expect("compose");
         assert!(comp.warnings().is_empty());
+    }
+
+    // ===== C8 12-41: `smux`-блок (отложенный brutal) =====
+
+    #[test]
+    fn smux_brutal_enabled_warns_about_the_deferred_mode() {
+        // C8 (срез 12-41): АКТИВный `smux`-блок + `brutal-opts.
+        // enabled` — честное предупреждение об отложенном режиме
+        // (пул [`aeris_singmux`] его не применяет — паритет конфига
+        // сохранён); неактивный блок (`enabled: false`) инертен
+        // ЦЕЛИКОМ — предупреждения нет.
+        let mut brutal = vless("brutal", "b.example");
+        brutal["smux"] = serde_json::json!({
+            "enabled": true,
+            "brutal-opts": { "enabled": true, "up": "10 Mbps", "down": "20 Mbps" },
+        });
+        let mut quiet = vless("quiet", "q.example");
+        quiet["smux"] = serde_json::json!({
+            "enabled": false,
+            "brutal-opts": { "enabled": true },
+        });
+        let doc = document(serde_json::json!([brutal, quiet]));
+        let comp = compose_nodes(&doc).expect("compose");
+        assert_eq!(
+            comp.warnings(),
+            &[NodeWarning::SmuxBrutalDeferred {
+                name: "brutal".to_owned(),
+            }],
+            "документный порядок — детерминизм отчётов"
+        );
     }
 }

@@ -51,6 +51,18 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 mod basic_dial;
 pub use basic_dial::{DialOptions, IpVersion};
 
+/// Нодный `smux` (C8, срез 12-41d): обёртка мультиплексора
+/// sing-mux над исходящим диалом ноды (паритет mihomo
+/// `adapter/parser.go:234-248` + `adapter/outbound/singmux.go` +
+/// `metacubex/sing-mux@v0.3.12` клиентские обёртки). Парсинг блока —
+/// слабые формы эталона (гейт `aeris-config` отклоняет мусор
+/// раньше); консумпция — слой композиции ([`aeris_core::tun_bridge`]).
+pub mod smux;
+pub use smux::{
+    BrutalOpts, SmuxDialer, SmuxOptions, SmuxProtocol, SmuxTcpReadHalf, SmuxTcpStream,
+    SmuxTcpWriteHalf, SmuxUdpReadHalf, SmuxUdpStream, SmuxUdpWriteHalf, placeholder_target,
+};
+
 /// WireGuard/AmneziaWG connect slice (PROTO-03, stage 6).
 pub mod wireguard;
 pub use wireguard::{WireGuardConnectError, WireGuardNodeSpec};
@@ -733,6 +745,13 @@ pub struct NodeSpec {
     /// (mihomo `adapter/outbound/base.go:193-207`) — парсинг слабых форм
     /// эталона; матрица консумпции — в [`basic_dial`].
     pub dial: basic_dial::DialOptions,
+    /// Нодный `smux`-блок (C8, срез 12-41d): обёртка мультиплексора
+    /// над исходящим диалом ноды (mihomo `adapter/parser.go:234-248`);
+    /// `None` → блок НЕ задан (диал инертен, паритет нулевой формы
+    /// D-66 п.1). Парсинг — слабые формы эталона (гейт
+    /// `aeris-config::check_smux_option` отклоняет мусор раньше);
+    /// матрица консумпции — док модуля [`smux`].
+    pub smux: Option<smux::SmuxOptions>,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
 }
@@ -791,6 +810,10 @@ pub enum ConnectError {
     /// диагностика крейта несёт пути полей / коды статуса, никогда —
     /// секреты `seed`).
     Kcp(aeris_kcp::Error),
+    /// Отказ пула/стримов sing-mux нодного блока `smux` (C8, срез
+    /// 12-41d; диагностика крейта — `io::Error` без значений
+    /// профиля, дисциплина DIAGNOSTICS).
+    Smux(std::io::Error),
     /// Отказ CSPRNG при случайном выборе параметров транспорта
     /// (путь/хост/значения заголовков plain HTTP); fail-closed.
     Random,
@@ -828,6 +851,7 @@ impl std::fmt::Display for ConnectError {
             Self::Gun(err) => write!(f, "gun transport failed: {err}"),
             Self::H2(err) => write!(f, "h2 transport failed: {err}"),
             Self::Kcp(err) => write!(f, "kcp transport failed: {err}"),
+            Self::Smux(err) => write!(f, "sing-mux wrapper failed: {err}"),
             Self::Random => f.write_str("random selection of transport parameters failed (CSPRNG)"),
             Self::InvalidTarget => f.write_str("target host is not a valid proxy address"),
             Self::MissingField(path) => write!(f, "config field is required: {path}"),
@@ -963,6 +987,9 @@ impl NodeSpec {
         // C7 12-40c: нодный BasicOption (пять ключей диал-опций — слабые
         // формы эталона; матрица консумпции — [`basic_dial`]).
         let dial = basic_dial::DialOptions::from_proxy(obj)?;
+        // C8 12-41d: нодный `smux`-блок (обёртка мультиплексора —
+        // матрица консумпции в доке [`smux`]).
+        let smux = smux::SmuxOptions::from_proxy(obj)?;
 
         Ok(NodeSpec {
             uuid: uuid.to_owned(),
@@ -980,6 +1007,7 @@ impl NodeSpec {
             mkcp_opts,
             alpn,
             dial,
+            smux,
             target,
         })
     }
@@ -3340,6 +3368,7 @@ mod tests {
             mkcp_opts: None,
             alpn: None,
             dial: basic_dial::DialOptions::default(),
+            smux: None,
             target: TargetSpec {
                 host: "127.0.0.1".to_owned(),
                 port: 80,

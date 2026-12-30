@@ -1914,3 +1914,114 @@ Kill Switch (C.5b) и D-51/D-55. Маршрутная преграда (C.7d)
   interface); aeris-transport 13 lib (+6 lazy: первый Write/пустой/
   чтение-дедлайн/ретрай/shutdown/дедлайн) + loopback 7 (+1
   tfo-round-trip); aeris-reality 35; гейты 5/5.
+
+### D-67 - C8: нодная обёртка sing-mux (`smux`-блок прокси)
+(срез 12-41; дефект живого прогона C8; решение владельца,
+пакет 30.12, Q9 «Реализовать обёртку»)
+
+- **Дефект:** эталон оборачивает исходящий адаптер
+  sing-mux-клиентом при `smux:`-секции ноды с `enabled: true`
+  (`adapter/parser.go:234-248` @ `af0c8cd6`;
+  `adapter/outbound/singmux.go:23-39` — опции `SingMuxOption`);
+  Aeris ключ `smux` ТИХО игнорировал — тихая потеря данных
+  (класс C8: «конфиг принят, поведение потеряно»).
+- **Крейт `aeris-singmux`** (чистый порт
+  `metacubex/sing-mux@v0.3.12`; НОЛЬ внешних зависимостей —
+  только tokio того же пина, DEPENDENCY-POLICY: узлов графа
+  +1, внешних +0): сессии smux v1 / yamux / h2mux; h2mux —
+  РУЧНАЯ реализация HTTP/2 CONNECT (оркестратор ОТКЛОНИЛ
+  вендоринг h2-форка — «ноль новых зависимостей, только
+  tokio»; 9 отличий задокументированы в доке модуля:
+  HPACK-литералы без Huffman — байт-расхождение HEADERS-кадра
+  ОСОЗНАННО, структурный паритет round-trip-декодом; байт-
+  паритет преамбул/SETTINGS/WINDOW_UPDATE/DATA — захват
+  пробника `h2cap`); пул (`Client`: пороги `min-streams`/
+  `max-connections`/`max-streams`, `TCPTimeout`-дедлайн
+  underlying-диала, вытеснение закрытых сессий — паритет
+  `offer:150-190`/`offerNew:192-228`/`Reset:256-263`);
+  переговорный заголовок (`NegotiatedStream` + `PaddedStream`
+  — падинг СНАРУЖИ, паритет :205-212); `StreamRequest`/
+  `StreamResponse` (паритет `protocol.go:110-158` + адресный
+  кодек `sing@v0.5.9 serializer.go:175-196` — порт только для
+  валидной цели; `decode_stream_request` — симметрия
+  `decode_stream_response` для интероп-фейков);
+  `#![forbid(unsafe_code)]`.
+- **Гейт `aeris-config` (`check_smux_option`):** формы
+  слабого декодера эталона (`WeaklyTypedInput: true`,
+  `adapter/parser.go:12`): `enabled`/`padding`/`statistic`/
+  `only-tcp` — бул | целое (прецедент C7 `tfo`/`mptcp`);
+  `protocol` — строка-множество `{"", "h2mux", "smux", "yamux"}`
+  (`mux.NewClient` `client.go:71-80`; неизвестное — ОТКАЗ
+  ЗАГРУЗКИ, время отказа как эталоне; целые/булы отклонены —
+  эталон строкифицировал бы их в неизвестное имя);
+  `max-connections`/`min-streams`/`max-streams` — строгая
+  целая дом-форма (D12-прецедент); `brutal-opts` — вложенный
+  {`enabled` — бул | целое, `up`/`down` — строки (грамматика
+  `StringToBps` ниже)}; неизвестные ключи / не-карта блока —
+  отказ; `smux: null` = НЕ задано (D-66 п.1).
+- **`StringToBps` (ИСПРАВЛЕННАЯ грамматика — `mbps.go:18` @
+  `af0c8cd6`; таблица промежуточного чекпоинта 12-41
+  ОПРОЕРГНУТА):** эталон — рекурсия `fmt.Sprintf("%d Mbps", v)`
+  с НИЖНЕЙ `b` → все бит-формы делятся на 8; единицы выхода —
+  БАЙТЫ/с. Полная грамматика (тест
+  `string_to_bps_matches_the_reference_grammar`): голое целое
+  N → N×10⁶/8 (`"100"` → 12 500 000); `"+5"` → 625 000;
+  `"1 Mbps"` → 125 000; `"10   Mbps"` → 1 250 000; десятичные
+  байт-приставки `"1 KBps"` → 1000 / `"1 MBps"` → 10⁶ /
+  `"1 GBps"` → 10⁹ / `"1 TBps"` → 10¹²; бит-приставки
+  `"1 Kbps"` → 125 / `"1 Gbps"` → 125×10⁶ / `"1 Tbps"` →
+  125×10⁹; `"8bps"` → 1; `"8Bps"` → 8; `"0"` → 0; мусор /
+  отрицательные (`"-5"`, `"-5Bps"`) / нижний регистр единиц
+  (`"10 mbps"`) / хвостовой мусор (`"10Mbpsx"`) / лишний
+  разрыв (`"10 Kbps 1"`) / ведущий пробел (`" 5"`) → 0;
+  граница `ParseUint`: `"18446744073709551615Bps"` → u64::MAX,
+  сверх диапазона → 0. Источник истины — локальный mihomo-src
+  (чист на `af0c8cd6`; `mbps.go` не менялся с `f2da5b7c`).
+- **Интеграционный слой (`aeris-connect::smux`):** пул НА
+  НODУ (ключ — имя прокси; ленивая сборка из шаблона ноды);
+  прямые пути `dial_tcp`/`dial_udp`/`dial_udp_to` через пул
+  (REAL-цель едет в `StreamRequest` — паритет `SingMux::
+  DialContext`/`ListenPacketContext`); `only-tcp` → UDP
+  фолбэк в адаптер ноды (паритет `singmux.go:49-52`);
+  КАСКАДНЫЕ пути + `smux.enabled` → ЧЕСТНЫЙ отказ (пул
+  требует underlying-фабрику уровня ноды; дом решения — док
+  модуля); `clientConn`/`clientPacketConn`-паритет полов
+  (TCP: `StreamRequest` с REAL-целью ПЕРВАЯ запись + данные
+  ОДНОЙ записью, `StreamResponse` ПЕРВОЕ чтение; UDP: первая
+  запись = запрос + датаграмма u16 BE-длина+тело, далее —
+  датаграммы); `statistic` инертен (счётчики ведёт транспорт
+  ноды — CONFIGURATION §3); ду-мост VLESS-underlying
+  (`VlessByteStream`: фабрика + две пары duplex-очередей 64
+  KiB + две мостовые задачи; дроп адаптера = вытеснение
+  underlying-сессии); `Box::leak` фабрики пула — ОДНА
+  замыкание-копия на smux-ноду ( `'static`-ссылка — дом
+  пула; задокументировано в доке модуля);
+  `ConnectError::Smux`.
+- **Brutal ОТЛОЖЕН (решение 12-41):** `ClientOptions.brutal`
+  сохранён для паритета конфига; пул режим НЕ применяет;
+  `Client::brutal_deferred()` — флаг предупреждения слоя
+  композиции (`NodeWarning::SmuxBrutalDeferred` при
+  `smux.enabled && brutal.enabled` — прецедент C7
+  `routing-mark`; тихих потерь нет, AGENTS §3).
+- **Слой ядра (`aeris-core`):** `VlessTunDialer` — реестр
+  нодных пулов `Mutex<HashMap<имя, Arc<SmuxDialer>>>` (лок
+  НЕ держится через точки ожидания — сборка синхронна;
+  дисциплина гонки `or_insert` — первый пул, проигравший
+  дропается); мостовые задачи моста пайплайна обобщены
+  приватными трейтами полов (`BridgeTcpReader`/
+  `BridgeTcpWriter`/`BridgeUdpReader`/`BridgeUdpWriter`;
+  бокс-футуры `Send` — дисциплина `Handle::spawn`; половины
+  VLESS-сессии и обёртки sing-mux — одни и те же трейты);
+  рендер предупреждений — существующий eprintln-сервитут
+  `NodeWarning` (`tun_direction`).
+- **Тесты:** aeris-singmux 29 lib (включая байт-паритет
+  h2mux-пробника и декодер `decode_stream_request`);
+  aeris-config config.rs 88 → 89 (+1 гейт); aeris-connect
+  263 → 268 lib (+5: парсинг `SmuxOptions`, `string_to_bps`,
+  `to_mux_address`); aeris-core 699 → 707 lib (+7 tun_bridge:
+  маршрутизация реестра/`only-tcp`/каскадные отказы + полный
+  стек TCP/UDP интероп с фейк-сервером и ассертом REAL-цели
+  `StreamRequest`; +1 `NodeWarning`); фейк-сервер читает
+  переговорный префикс (честный паритет `protocolConn`);
+  гейты 5/5.
+- **12-41 ЗАКРЫТ.**

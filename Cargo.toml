@@ -13,6 +13,7 @@ members = [
     "crates/aeris-cli",
     "crates/aeris-connect",
     "crates/aeris-mux",
+    "crates/aeris-singmux",
     "crates/aeris-wireguard",
     "crates/aeris-dns",
     "crates/aeris-routing",

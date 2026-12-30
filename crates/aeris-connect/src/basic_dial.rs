@@ -160,12 +160,14 @@ impl DialOptions {
     pub(crate) fn from_proxy(
         proxy: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Self, ConnectError> {
+        // Путь ошибки = имя ключа (дом-дисциплина C7: пути плоские —
+        // блок-вложенные формы (smux) несут полные пути).
         Ok(Self {
             ip_version: IpVersion::from_json(proxy.get("ip-version"))?,
-            interface_name: optional_weak_string(proxy, "interface-name")?,
-            tfo: weak_bool(proxy, "tfo")?,
-            mptcp: weak_bool(proxy, "mptcp")?,
-            routing_mark: strict_int(proxy, "routing-mark")?,
+            interface_name: optional_weak_string(proxy, "interface-name", "interface-name")?,
+            tfo: weak_bool(proxy, "tfo", "tfo")?,
+            mptcp: weak_bool(proxy, "mptcp", "mptcp")?,
+            routing_mark: strict_int(proxy, "routing-mark", "routing-mark")?,
         })
     }
 
@@ -371,9 +373,13 @@ fn transport_io(error: io::Error) -> ConnectError {
 /// Слабая булева форма (эталонный `decodeBool` — `structure.go`:
 /// бул | целое ≠0; строка/флот — отказ: у декодера нет кейса). Нулл =
 /// НЕ задано → false (D-66 п.1).
-fn weak_bool(
+///
+/// `path` — путь поля в ошибке (дом-дисциплина DIAGNOSTICS: блок-
+/// вложенные формы несут полный путь, плоские — имя ключа).
+pub(crate) fn weak_bool(
     proxy: &serde_json::Map<String, serde_json::Value>,
     field: &'static str,
+    path: &'static str,
 ) -> Result<bool, ConnectError> {
     match proxy.get(field) {
         None | Some(Value::Null) => Ok(false),
@@ -385,9 +391,9 @@ fn weak_bool(
             if let Some(value) = number.as_u64() {
                 return Ok(value != 0);
             }
-            Err(ConnectError::InvalidField(field))
+            Err(ConnectError::InvalidField(path))
         }
-        Some(_) => Err(ConnectError::InvalidField(field)),
+        Some(_) => Err(ConnectError::InvalidField(path)),
     }
 }
 
@@ -398,9 +404,10 @@ fn weak_bool(
 /// бул/карта/список — отказ: у слабого декодера нет кейса). Нулл = НЕ
 /// задано → None; пустая строка нормализуется в None (потребление
 /// эталона проверяет `iface != ""` — `base.go:147`).
-fn optional_weak_string(
+pub(crate) fn optional_weak_string(
     proxy: &serde_json::Map<String, serde_json::Value>,
     field: &'static str,
+    path: &'static str,
 ) -> Result<Option<String>, ConnectError> {
     match proxy.get(field) {
         None | Some(Value::Null) => Ok(None),
@@ -415,9 +422,9 @@ fn optional_weak_string(
             if let Some(value) = number.as_u64() {
                 return Ok(Some(value.to_string()));
             }
-            Err(ConnectError::InvalidField(field))
+            Err(ConnectError::InvalidField(path))
         }
-        Some(_) => Err(ConnectError::InvalidField(field)),
+        Some(_) => Err(ConnectError::InvalidField(path)),
     }
 }
 
@@ -426,15 +433,35 @@ fn optional_weak_string(
 /// включительно), флоты/строки/булы отклоняются (домовой строгий гейт
 /// — документированное расхождение: слабый декодер взял бы
 /// числовые строки/обрезал флот). Нулл = НЕ задано → 0 (D-66 п.1).
-fn strict_int(
+///
+/// `path` — путь поля в ошибке (дом-дисциплина DIAGNOSTICS).
+pub(crate) fn strict_int(
     proxy: &serde_json::Map<String, serde_json::Value>,
     field: &'static str,
+    path: &'static str,
 ) -> Result<i64, ConnectError> {
     match proxy.get(field) {
         None | Some(Value::Null) => Ok(0),
-        Some(Value::Number(number)) => number.as_i64().ok_or(ConnectError::InvalidField(field)),
-        Some(_) => Err(ConnectError::InvalidField(field)),
+        Some(Value::Number(number)) => number.as_i64().ok_or(ConnectError::InvalidField(path)),
+        Some(_) => Err(ConnectError::InvalidField(path)),
     }
+}
+
+/// Строгая НЕОТРИЦАТЕЛЬНАЯ целая форма дом-домена `usize` (прецедент
+/// [`strict_int`]: D12 — домовой строгий гейт). Отрицательные
+/// отклоняются (дегенеративная ветка: дом-домен неотрицателен —
+/// лимиты пула `smux`, решение C8). Нулл = НЕ задано → 0 (D-66 п.1).
+///
+/// # Errors
+/// [`ConnectError::InvalidField`] — не-целая форма или отрицательное
+/// значение (путь в ошибке).
+pub(crate) fn strict_u64(
+    proxy: &serde_json::Map<String, serde_json::Value>,
+    field: &'static str,
+    path: &'static str,
+) -> Result<usize, ConnectError> {
+    let value = strict_int(proxy, field, path)?;
+    usize::try_from(value).map_err(|_| ConnectError::InvalidField(path))
 }
 
 #[cfg(test)]

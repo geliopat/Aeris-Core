@@ -2179,3 +2179,83 @@ fn basic_option_keys_ride_the_weak_reference_shapes() {
         );
     }
 }
+
+#[test]
+fn smux_block_rides_the_reference_wrapper_shapes() {
+    // 12-41 C8 (пакет владельца 30.12, Q9 «Реализовать обёртку»):
+    // `smux`-блок ноды (mihomo adapter/parser.go:234-248;
+    // SingMuxOption singmux.go:23-39) — слабый декодер эталона
+    // (нулл = НЕ задано; булы — бул | целое; целые — строгая дом-
+    // форма; `protocol` — строка-множество эталона, отказ-время как
+    // эталоне). Accept-формы:
+    let accepted = concat!(
+        "proxies:\n",
+        "  - {name: A, type: socks5, server: proxy.example, port: 1080,",
+        " smux: {enabled: true}}\n",
+        "  - {name: B, type: socks5, server: proxy.example, port: 1080,",
+        " smux: {enabled: 1, protocol: yamux, max-connections: 4,",
+        " min-streams: 2, max-streams: 64}}\n",
+        "  - {name: C, type: socks5, server: proxy.example, port: 1080,",
+        " smux: {protocol: '', padding: true, statistic: true,",
+        " only-tcp: 0}}\n",
+        "  - {name: D, type: socks5, server: proxy.example, port: 1080,",
+        " smux: {enabled: true, brutal-opts: {enabled: true,",
+        " up: '50 Mbps', down: '100 Mbps'}}}\n",
+        "  - {name: E, type: vless, uuid: 11111111-2222-3333-4444-555555555555,",
+        " server: proxy.example, port: 443, smux: {}}\n",
+        "  - {name: F, type: socks5, server: proxy.example, port: 1080,",
+        " smux: null}\n",
+    );
+    parse(accepted).check().expect("smux shapes accepted");
+
+    // Refused shapes — house fail-closed (документированные
+    // ужесточения: не-карта `smux`, неизвестные ключи блока,
+    // неизвестное имя протокола — отказ-время как эталоне
+    // mux.NewClient client.go:71-80).
+    for (field, value, expected) in [
+        ("smux", "true", "proxies[].smux"),
+        ("smux", "'yamux'", "proxies[].smux"),
+        ("smux", "[]", "proxies[].smux"),
+        ("smux", "{typo: 1}", "proxies[].smux"),
+        ("smux", "{enabled: 'yes'}", "proxies[].smux.enabled"),
+        ("smux", "{enabled: 1.5}", "proxies[].smux.enabled"),
+        ("smux", "{protocol: 'h2'}", "proxies[].smux.protocol"),
+        ("smux", "{protocol: 1}", "proxies[].smux.protocol"),
+        ("smux", "{protocol: true}", "proxies[].smux.protocol"),
+        (
+            "smux",
+            "{max-connections: '4'}",
+            "proxies[].smux.max-connections",
+        ),
+        (
+            "smux",
+            "{max-connections: 1.5}",
+            "proxies[].smux.max-connections",
+        ),
+        ("smux", "{min-streams: true}", "proxies[].smux.min-streams"),
+        (
+            "smux",
+            "{brutal-opts: {typo: 1}}",
+            "proxies[].smux.brutal-opts",
+        ),
+        (
+            "smux",
+            "{brutal-opts: {up: 1.5}}",
+            "proxies[].smux.brutal-opts.up",
+        ),
+        (
+            "smux",
+            "{brutal-opts: {enabled: '{}'}}",
+            "proxies[].smux.brutal-opts.enabled",
+        ),
+    ] {
+        let source = format!(
+            "proxies: [{{name: A, type: socks5, server: proxy.example, port: 1080, {field}: {value}}}]"
+        );
+        assert_eq!(
+            parse(&source).check(),
+            Err(Error::Shape(expected.to_owned())),
+            "{source}"
+        );
+    }
+}

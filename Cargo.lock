@@ -71,6 +71,7 @@ dependencies = [
  "aeris-shadowsocks-core",
  "aeris-shadowsocks2022",
  "aeris-shadowtls-core",
+ "aeris-singmux",
  "aeris-tls",
  "aeris-transport",
  "aeris-trojan",
@@ -115,6 +116,7 @@ dependencies = [
  "aeris-reload",
  "aeris-rips",
  "aeris-routing",
+ "aeris-singmux",
  "aeris-tls",
  "aeris-transport",
  "aeris-tun",
@@ -382,6 +384,13 @@ name = "aeris-shadowtls-core"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "tokio",
+]
+
+[[package]]
+name = "aeris-singmux"
+version = "0.1.0"
+dependencies = [
  "tokio",
 ]
 

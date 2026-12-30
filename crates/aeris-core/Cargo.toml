@@ -162,3 +162,9 @@ base64 = "=0.23.1"
 # drive the bridge over a REAL Wintun adapter through the FFI boundary
 # (the workspace pin aeris-tun already carries in prod; dev-only here).
 aeris-wintun = { version = "=0.1.0", path = "../aeris-wintun" }
+# C8 (срез 12-41d): интероп-тесты нодной обёртки sing-mux в
+# `tun_bridge` — фейк-сервер (`SmuxSession::server`) + публичные
+# wire-кодеки крейта (`decode_stream_request`/`Address`) БЕЗ
+# дублирования грамматики. Workspace path pin — узел уже в графе
+# через aeris-connect, НОЛЬ новых узлов графа; --locked не ломает.
+aeris-singmux = { version = "=0.1.0", path = "../aeris-singmux" }

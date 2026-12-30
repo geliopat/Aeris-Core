@@ -602,6 +602,93 @@ fn strict_int_field(map: &Map<String, Value>, field: &str, path: &str) -> Result
     Ok(())
 }
 
+/// 12-41 C8 (пакет владельца 30.12, Q9 «Реализовать обёртку»):
+/// shape-гейт `smux`-блока ноды — обёртка sing-mux адаптера эталона
+/// (`adapter/parser.go:234-248` @ `af0c8cd6`: `mapping["smux"]`
+/// декодируется слабым прокси-декодером в `SingMuxOption`
+/// `adapter/outbound/singmux.go:23-39`; обёртка ставится ТОЛЬКО при
+/// `enabled: true` — `parser.go:240`).
+///
+/// Формы — паритет слабого декодера (`WeaklyTypedInput: true`,
+/// `adapter/parser.go:12`; нулл = НЕ задано — D-66 п.1):
+/// - `enabled`/`padding`/`statistic`/`only-tcp` — бул | целое
+///   (weak-бул, прецедент C7 `tfo`/`mptcp`);
+/// - `protocol` — строка из множества эталона (`mux.NewClient`
+///   `sing-mux@v0.3.12 client.go:71-80`: `""`/`h2mux`/`smux`/
+///   `yamux`; неизвестное — ОТКАЗ ЗАГРУЗКИ в эталоне → время
+///   отказа как эталоне, прецедент Q13/B3). Целые/булы отклонены:
+///   эталон строкифицировал бы их в неизвестное имя и отказал;
+/// - `max-connections`/`min-streams`/`max-streams` — Go `int` —
+///   строгая целая дом-форма (прецедент D12/routing-mark);
+/// - `brutal-opts` — вложенный блок {`enabled` weak-бул,
+///   `up`/`down` слабые строки}: грамматика скоростей
+///   (`utils.StringToBps`) — connect-слой (эталон при провале
+///   парсинга ставит 0 бит/с БЕЗ отказа — отклонять на гейте =
+///   новая дивергенция).
+///
+/// HOUSE-ужесточения (задокументированы в CONFIGURATION §3):
+/// не-карта `smux` (скаляр/нуль-не-карта) ОТКЛОНЯЕТСЯ (эталон
+/// тихо игнорирует — type-assertion `parser.go:234`); неизвестные
+/// ключи блока отклоняются (эталонный декодер их игнорирует).
+/// Null-запись `smux: null` — НЕ задано (нулевая форма D-66 п.1;
+/// эталон: null не карта → без обёртки — паритет поведения).
+fn check_smux_option(map: &Map<String, Value>) -> Result<(), Error> {
+    const PREFIX: &str = "proxies[].smux";
+    const SMUX_PROTOCOLS: &[&str] = &["", "h2mux", "smux", "yamux"];
+    const SMUX_FIELDS: &[&str] = &[
+        "enabled",
+        "protocol",
+        "max-connections",
+        "min-streams",
+        "max-streams",
+        "padding",
+        "statistic",
+        "only-tcp",
+        "brutal-opts",
+    ];
+    match map.get("smux") {
+        None | Some(Value::Null) => Ok(()),
+        Some(value) => {
+            let opts = mapping(value, PREFIX)?;
+            for key in opts.keys() {
+                if !SMUX_FIELDS.contains(&key.as_str()) {
+                    return Err(shape(PREFIX));
+                }
+            }
+            for field in ["enabled", "padding", "statistic", "only-tcp"] {
+                weak_bool_field(opts, field, &format!("{PREFIX}.{field}"))?;
+            }
+            // `protocol`: строка-множество (отказ-время как эталоне —
+            // mux.NewClient отклоняет неизвестное при загрузке).
+            match opts.get("protocol") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(value)) => {
+                    if !SMUX_PROTOCOLS.contains(&value.as_str()) {
+                        return Err(shape(&format!("{PREFIX}.protocol")));
+                    }
+                }
+                Some(_) => return Err(shape(&format!("{PREFIX}.protocol"))),
+            }
+            for field in ["max-connections", "min-streams", "max-streams"] {
+                strict_int_field(opts, field, &format!("{PREFIX}.{field}"))?;
+            }
+            if let Some(value) = opts.get("brutal-opts").filter(|v| !v.is_null()) {
+                let brutal = mapping(value, &format!("{PREFIX}.brutal-opts"))?;
+                for key in brutal.keys() {
+                    if key != "enabled" && key != "up" && key != "down" {
+                        return Err(shape(&format!("{PREFIX}.brutal-opts")));
+                    }
+                }
+                weak_bool_field(brutal, "enabled", &format!("{PREFIX}.brutal-opts.enabled"))?;
+                for field in ["up", "down"] {
+                    weak_string_field(brutal, field, &format!("{PREFIX}.brutal-opts.{field}"))?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn string_list(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
     // FlClashX/Mihomo emits explicit `null` for unused list fields
     // (`direct-nameserver: null`, `nameserver-policy: null`, ...); the
@@ -1691,6 +1778,10 @@ impl ConfigDocument {
             weak_string_field(p, "interface-name", "proxies[].interface-name")?;
             weak_string_field(p, "ip-version", "proxies[].ip-version")?;
             strict_int_field(p, "routing-mark", "proxies[].routing-mark")?;
+            // 12-41 C8 (Q9 «Реализовать обёртку»): `smux`-блок —
+            // обёртка sing-mux адаптера (паритет parser.go:234-248);
+            // консумпция — aeris-singmux (слои 12-41b/c).
+            check_smux_option(p)?;
             let mut edges = Vec::new();
             if let Some(dialer) = p.get("dialer-proxy") {
                 edges.push(nonempty(dialer, "proxies[].dialer-proxy")?);

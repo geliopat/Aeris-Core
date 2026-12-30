@@ -6054,3 +6054,74 @@ D13 слой aeris-dns (D-66 п.5)
   early-data на Windows требует серверной поддержки; семантика
   обёртки покрыта лупбэк-тестами).
 - **Дальше:** 12-41 (C8 smux — Q9).
+
+## 30.12.2026 - 12-41: C8 smux — нодная обёртка sing-mux (Q9 «Реализовать обёртку»)
+
+- **Что закрыто (D-67; паритет mihomo
+  `adapter/parser.go:234-248` + `adapter/outbound/singmux.go:23-39`
+  @ `af0c8cd6`):** дефект живого прогона C8 — эталон оборачивает
+  исходящий адаптер sing-mux-клиентом при `smux:`-секции ноды с
+  `enabled: true`; Aeris ключ `smux` ТИХО игнорировал.
+  **12-41a (гейт):** `check_smux_option` в `aeris-config` — слабые
+  формы эталона (`WeaklyTypedInput`): `enabled`/`padding`/
+  `statistic`/`only-tcp` — бул | целое; `protocol` — строка-
+  множество `""`/`h2mux`/`smux`/`yamux` (неизвестное — отказ
+  загрузки, время отказа как эталоне); `max-connections`/
+  `min-streams`/`max-streams` — строгая целая дом-форма (D12);
+  `brutal-opts` — вложенный {`enabled`, `up`/`down` строки};
+  неизвестные ключи/не-карта — отказ; нулл = НЕ задано (D-66 п.1).
+  **12-41b/c (крейт `aeris-singmux`):** чистый порт
+  `metacubex/sing-mux@v0.3.12` — НОЛЬ внешних зависимостей (только
+  tokio того же пина; вендоринг h2-форка для h2mux ОТКЛОНЁН —
+  ручная реализация HTTP/2 CONNECT, 9 отличий задокументированы,
+  байт-паритет преамбул/SETTINGS/DATA — захват пробника `h2cap`);
+  сессии smux v1 / yamux / h2mux; пул (пороги `min-streams`/
+  `max-connections`/`max-streams`, `TCPTimeout`-дедлайн,
+  вытеснение закрытых сессий — паритет `offer`/`offerNew`/`Reset`);
+  переговорный заголовок + падинг (порядок обёрток паритет
+  :205-212); `StreamRequest`/`StreamResponse` + адресный кодек
+  (`protocol.go:110-158` + `serializer.go:175-196`);
+  `decode_stream_request` (симметрия для интероп-фейков);
+  `#![forbid(unsafe_code)]`.
+  **12-41d (интеграция):** `aeris-connect::smux` — типизированные
+  `SmuxOptions`/`SmuxProtocol`/`BrutalOpts` + `StringToBps`
+  (ИСПРАВЛЕННАЯ грамматика `mbps.go:18` — рекурсия `"%d Mbps"`
+  с НИЖНЕЙ `b`, бит-формы /8; таблица — D-67/CONFIGURATION §3;
+  таблица промежуточного чекпоинта ОПРОЕРГНУТА); `SmuxDialer` —
+  пул НА НODУ (production-фабрика: VLESS underlying на
+  PLACEHOLDER-цель `sp.mux.sing-box.arpa:444`, паритет
+  `NewSingMux`; тестовая — инжектированная фабрика); половинки
+  `clientConn`/`clientPacketConn`-паритета (REAL-цель ПЕРВАЯ
+  запись + данные ОДНОЙ записью; ответ ПЕРВОЕ чтение; датаграммы
+  u16 BE); ду-мост VLESS (`VlessByteStream` — две пары duplex +
+  мостовые задачи; дроп адаптера = вытеснение сессии);
+  `Box::leak` фабрики — одна замыкание-копия на ноду
+  (задокументировано); `ConnectError::Smux`; `NodeSpec.smux` +
+  парсинг в `from_proxy_json`; хелперы слабых форм
+  `basic_dial` → `pub(crate)` + `strict_u64`. Ядро: реестр
+  нодных пулов `VlessTunDialer` (лок не держится через await;
+  гонка — `or_insert` первый пул); прямые пути TCP/UDP через
+  пул; `only-tcp` → UDP-фолбэк в адаптер ноды (паритет
+  `singmux.go:49-52`); каскадные формы + активный `smux` —
+  ЧЕСТНЫЙ отказ; мостовые задачи обобщены приватными трейтами
+  полов (бокс-футуры `Send`; VLESS- и smux-половины — одни
+  трейты); brutal ОТЛОЖЕН — `NodeWarning::SmuxBrutalDeferred`
+  (прецедент C7 routing-mark; `statistic` инертен).
+- **Тесты:** aeris-singmux 29 lib (включая байт-паритет h2mux-
+  пробника + декодер запроса); aeris-config config.rs 88 → 89
+  (+1 гейт); aeris-connect 263 → 268 lib (+5: парсинг блоков,
+  `string_to_bps`, адресная кодировка); aeris-core 699 → 707 lib
+  (+7 tun_bridge: маршрутизация реестра/`only-tcp`/каскадные
+  отказы + полный стек TCP/UDP интероп с фейк-сервером
+  (читает переговорный префикс — паритет `protocolConn`) и
+  ассертом REAL-цели `StreamRequest`; +1 `NodeWarning`).
+- **Проверено:** гейты 5/5 (aeris-config/aeris-singmux/
+  aeris-connect/aeris-core — fmt, clippy -D warnings,
+  test --locked, check_docs, deny — все ok).
+- **Не проверено:** живой прогон обёртки против реального
+  sing-mux-пира эталона (интероп-доказательство — в-процессный
+  фейк-сервер на публичных кодеках крейта; реальный стенд —
+  повторный прогон паритета этапа 12).
+- **Дальше:** 12-42 (TUN/misc гейты: B1/B3/TUN-D3/TUN-D2/TUN-C3)
+  → повторный глубокий прогон паритета + матрица БЕЗ
+  «окончательное».

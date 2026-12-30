@@ -72,14 +72,16 @@
 //! observation.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
 use aeris_connect::{
-    NodeSpec, TargetSpec, connect_node, connect_node_carried, connect_node_udp,
-    connect_node_udp_carried,
+    NodeSpec, SmuxDialer, SmuxTcpReadHalf, SmuxTcpWriteHalf, SmuxUdpReadHalf, SmuxUdpWriteHalf,
+    TargetSpec, connect_node, connect_node_carried, connect_node_udp, connect_node_udp_carried,
 };
 use aeris_transport::Transport;
 use aeris_vless::client::{VlessReadHalf, VlessUdpReadHalf, VlessUdpWriteHalf, VlessWriteHalf};
@@ -156,18 +158,173 @@ fn copy_message(msg: &[u8], buf: &mut [u8]) -> usize {
     n
 }
 
+// ---------------------------------------------------------------------------
+// Обобщение полов мостовых задач (C8, срез 12-41d): тела задач
+// сессионно-агностичны — половины VLESS-сессии и половины обёртки
+// sing-mux реализуют одни и те же трейты. Boxed-будущие (НЕ RPITIT):
+// дисциплина `tokio::select!` внутри задач и независимость сигнатур
+// импл (дом решения оркестратора 12-41d).
+// ---------------------------------------------------------------------------
+
+/// Read-половина TCP-моста: одно чтение данных цели. Бокс-будущее
+/// `Send` — дисциплина `Handle::spawn` мостовых задач.
+trait BridgeTcpReader: Send + 'static {
+    /// Прочитать до `buf.len()` байт (нативная семантика половины).
+    fn bridge_read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>>;
+}
+
+/// Write-половина TCP-моста: одна частичная запись (луп задачи
+/// дожимает до конца — дисциплина частичной записи C.7d4b).
+trait BridgeTcpWriter: Send + 'static {
+    /// Записать фрагмент данных цели.
+    fn bridge_write<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>>;
+}
+
+/// Read-половина UDP-моста: одна датаграмма.
+trait BridgeUdpReader: Send + 'static {
+    /// Принять одну датаграмму (фрейминг-семантика половины).
+    fn bridge_recv_datagram<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>>;
+}
+
+/// Write-половина UDP-моста: одна датаграмма (атомарность —
+/// владение половиной одной задачей).
+trait BridgeUdpWriter: Send + 'static {
+    /// Отправить одну датаграмму.
+    fn bridge_send_datagram<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+}
+
+impl<S> BridgeTcpReader for VlessReadHalf<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    fn bridge_read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(async move {
+            self.read(buf)
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))
+        })
+    }
+}
+
+impl<S> BridgeTcpWriter for VlessWriteHalf<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    fn bridge_write<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(async move {
+            self.write(buf)
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))
+        })
+    }
+}
+
+impl<S> BridgeUdpReader for VlessUdpReadHalf<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    fn bridge_recv_datagram<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(async move {
+            self.recv_datagram(buf)
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))
+        })
+    }
+}
+
+impl<S> BridgeUdpWriter for VlessUdpWriteHalf<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    fn bridge_send_datagram<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.send_datagram(payload)
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))
+        })
+    }
+}
+
+impl BridgeTcpReader for SmuxTcpReadHalf {
+    fn bridge_read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(self.read(buf))
+    }
+}
+
+impl BridgeTcpWriter for SmuxTcpWriteHalf {
+    fn bridge_write<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(self.write(buf))
+    }
+}
+
+impl BridgeUdpReader for SmuxUdpReadHalf {
+    fn bridge_recv_datagram<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(self.recv_datagram(buf))
+    }
+}
+
+impl BridgeUdpWriter for SmuxUdpWriteHalf {
+    fn bridge_send_datagram<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(self.send_datagram(payload))
+    }
+}
+
+/// Есть ли у ноды-шаблона АКТИВНЫЙ `smux`-блок (C8): прямые пути
+/// идут через пул; каскадные пути — честный отказ (док модуля).
+fn smux_active(spec: &NodeSpec) -> bool {
+    spec.smux.as_ref().is_some_and(|options| options.enabled)
+}
+
 /// Общие задачи мостовой пары (взходящий путь:
 /// очередь → запись сессии; нисходящий: чтение сессии → очередь) +
-/// каналы + broadcast выключения. Владелец результатов решает, что
-/// собрать из частей: [`BridgeTcpSession`] (синхронный хендл пайплайна)
+/// каналы + broadcast выключения. Половины — обобщённые трейты
+/// ([`BridgeTcpReader`] / [`BridgeTcpWriter`]: половины VLESS-сессии
+/// и половины обёртки sing-mux — C8). Владелец результатов решает,
+/// что собрать из частей: [`BridgeTcpSession`] (синхронный хендл пайплайна)
 /// или [`BridgeCarrierStream`](crate::carrier_stream) (асинхронный
 /// каскадный стрим несущего — срез 12-40 C23c; мостовой сессии при
 /// каскаде НЕТ — Drop-семантика [`BridgeHandles`] не возникает).
 #[allow(clippy::type_complexity)]
-fn bridge_task_pair<S>(
+fn bridge_task_pair<R, W>(
     handle: &Handle,
-    reader: VlessReadHalf<S>,
-    writer: VlessWriteHalf<S>,
+    reader: R,
+    writer: W,
     queue_depth: usize,
 ) -> (
     mpsc::Sender<Vec<u8>>,
@@ -177,7 +334,8 @@ fn bridge_task_pair<S>(
     JoinHandle<()>,
 )
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: BridgeTcpReader,
+    W: BridgeTcpWriter,
 {
     let (uplink_tx, uplink_rx) = mpsc::channel::<Vec<u8>>(queue_depth);
     let (downlink_tx, downlink_rx) = mpsc::channel::<Vec<u8>>(queue_depth);
@@ -201,7 +359,7 @@ where
                     let mut off = 0;
                     let mut failed = false;
                     while off < payload.len() {
-                        match writer.write(&payload[off..]).await {
+                        match writer.bridge_write(&payload[off..]).await {
                             Ok(0) => { failed = true; break; }
                             Ok(n) => off += n,
                             Err(_) => { failed = true; break; }
@@ -237,7 +395,7 @@ where
                 // The handle dropped: cancel the blocked read (safe —
                 // the session is discarded, no data loss).
                 _ = shutdown_rx_down.recv() => break,
-                r = reader.read(&mut buf) => {
+                r = reader.bridge_read(&mut buf) => {
                     match r {
                         // EOF: the proxy closed the session.
                         Ok(0) => break,
@@ -276,14 +434,15 @@ where
 /// Returns the synchronous TCP handle plus the task join handles (the
 /// production dialer drops them — the tasks detach; the tests await
 /// them for deterministic exit observation).
-fn spawn_tcp_bridge<S>(
+fn spawn_tcp_bridge<R, W>(
     handle: &Handle,
-    reader: VlessReadHalf<S>,
-    writer: VlessWriteHalf<S>,
+    reader: R,
+    writer: W,
     queue_depth: usize,
 ) -> (BridgeTcpSession, JoinHandle<()>, JoinHandle<()>)
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: BridgeTcpReader,
+    W: BridgeTcpWriter,
 {
     let (uplink_tx, downlink_rx, shutdown_tx, uplink_task, downlink_task) =
         bridge_task_pair(handle, reader, writer, queue_depth);
@@ -301,14 +460,15 @@ where
 }
 
 /// Каскадный стрим несущего vless (срез 12-40 C23c — каскад
-/// `dialer-proxy`): ТЕ ЖЕ задачи моста, но владение очередей — в
+/// `dialer-proxy`): ТЕ ЖЕ задачи моста (обобщённые трейты C8), но
+/// владение очередей — в
 /// [`BridgeCarrierStream`](crate::carrier_stream::BridgeCarrierStream)
 /// (мостовой сессии нет — [`BridgeHandles`] не конструируется;
 /// выключение задач гасит Drop каскадного стрима).
-fn spawn_tcp_carrier<S>(
+fn spawn_tcp_carrier<R, W>(
     handle: &Handle,
-    reader: VlessReadHalf<S>,
-    writer: VlessWriteHalf<S>,
+    reader: R,
+    writer: W,
     queue_depth: usize,
 ) -> (
     crate::carrier_stream::BridgeCarrierStream,
@@ -316,7 +476,8 @@ fn spawn_tcp_carrier<S>(
     JoinHandle<()>,
 )
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: BridgeTcpReader,
+    W: BridgeTcpWriter,
 {
     let (uplink_tx, downlink_rx, shutdown_tx, uplink_task, downlink_task) =
         bridge_task_pair(handle, reader, writer, queue_depth);
@@ -331,15 +492,17 @@ where
 /// [`spawn_tcp_bridge`]): the uplink drives `send_datagram` (the
 /// length-prefixed framing rides the half), the downlink drives
 /// `recv_datagram` — one queued message per datagram (the boundaries
-/// survive the queues).
-fn spawn_udp_bridge<S>(
+/// survive the queues). Половины — обобщённые трейты (C8: половины
+/// обёртки sing-mux наравне с VLESS).
+fn spawn_udp_bridge<R, W>(
     handle: &Handle,
-    reader: VlessUdpReadHalf<S>,
-    writer: VlessUdpWriteHalf<S>,
+    reader: R,
+    writer: W,
     queue_depth: usize,
 ) -> (BridgeUdpSession, JoinHandle<()>, JoinHandle<()>)
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: BridgeUdpReader,
+    W: BridgeUdpWriter,
 {
     let (uplink_tx, uplink_rx) = mpsc::channel::<Vec<u8>>(queue_depth);
     let (downlink_tx, downlink_rx) = mpsc::channel::<Vec<u8>>(queue_depth);
@@ -359,7 +522,7 @@ where
                     // A whole datagram per message (the framing is
                     // atomic inside the half). An empty payload is
                     // refused by the codec — fail-closed session death.
-                    if writer.send_datagram(&payload).await.is_err() {
+                    if writer.bridge_send_datagram(&payload).await.is_err() {
                         break;
                     }
                 }
@@ -378,7 +541,7 @@ where
         loop {
             tokio::select! {
                 _ = shutdown_rx_down.recv() => break,
-                r = reader.recv_datagram(&mut buf) => {
+                r = reader.bridge_recv_datagram(&mut buf) => {
                     match r {
                         Ok(n) => {
                             if downlink_tx
@@ -476,7 +639,10 @@ impl UdpProxySession for BridgeUdpSession {
 /// template → VLESS session → bridge task pair. The dialer holds the
 /// runtime [`Handle`] (the composition owns the runtime and keeps it
 /// alive — the documented boundary above) and dials through the
-/// connect layer (`connect_node` / `connect_node_udp`).
+/// connect layer (`connect_node` / `connect_node_udp`). C8 (срез
+/// 12-41d): ноды с активным `smux`-блоком диалются через нодный пул
+/// sing-mux ([`SmuxDialer`]); каскадные пути + `smux` — честный
+/// отказ (дом решения — док `aeris_connect::smux`).
 pub struct VlessTunDialer {
     handle: Handle,
     /// The proxy-name → node-template map (the composition builds it
@@ -485,6 +651,12 @@ pub struct VlessTunDialer {
     transport: Transport,
     tls: Arc<ClientConfig>,
     queue_depth: usize,
+    /// Нодные пулы sing-mux (C8): ЛЕНИВАЯ сборка на имя ноды —
+    /// underlying-фабрика привязана к шаблону ноды; лок реестра НЕ
+    /// держится через точки ожидания (сборка синхронна); дисциплина
+    /// гонки: `or_insert` сохраняет первый (проигравший пул дропается
+    /// — `Client::drop` закрывает сессии).
+    smux_pools: Mutex<HashMap<String, Arc<SmuxDialer>>>,
 }
 
 impl VlessTunDialer {
@@ -504,6 +676,7 @@ impl VlessTunDialer {
             transport,
             tls,
             queue_depth: DEFAULT_QUEUE_DEPTH,
+            smux_pools: Mutex::new(HashMap::new()),
         }
     }
 
@@ -532,6 +705,63 @@ impl VlessTunDialer {
         Ok(spec)
     }
 
+    /// Нодный пул sing-mux (C8): ЛЕНИВАЯ сборка на имя ноды
+    /// (underlying-фабрика привязана к шаблону ноды). Блок должен
+    /// быть АКТИВЕН (дисциплина вызывающей стороны — прямые пути
+    /// проверяют [`smux_active`] раньше).
+    ///
+    /// # Errors
+    /// Неизвестный прокси; блок не активен; отказ сборки пула
+    /// ([`aeris_connect::ConnectError`]); отравление реестра.
+    fn smux_dialer(&self, proxy: &str, spec: &NodeSpec) -> io::Result<Arc<SmuxDialer>> {
+        let options = spec
+            .smux
+            .as_ref()
+            .filter(|options| options.enabled)
+            .ok_or_else(|| {
+                io::Error::other(format!("proxy {proxy}: the smux block is not enabled"))
+            })?
+            .clone();
+        let mut guard = self
+            .smux_pools
+            .lock()
+            .map_err(|_| io::Error::other("the smux pool registry is poisoned"))?;
+        if let Some(existing) = guard.get(proxy) {
+            return Ok(Arc::clone(existing));
+        }
+        let dialer = Arc::new(
+            SmuxDialer::new(spec, &self.transport, &self.tls, &options)
+                .map_err(|err| io::Error::other(err.to_string()))?,
+        );
+        // Дисциплина гонки: второй вставивший сохраняет ПЕРВЫЙ;
+        // проигравший пул дропается здесь (Client::drop закрывает
+        // сессии).
+        Ok(Arc::clone(guard.entry(proxy.to_owned()).or_insert(dialer)))
+    }
+
+    /// UDP-мост поверх нодного пула sing-mux (C8) — общее тело
+    /// [`ProxyDialer::dial_udp`] и [`Self::dial_udp_to`] (таргет
+    /// уже выставлен вызывающим сторонам).
+    ///
+    /// # Panics
+    ///
+    /// `block_on` — легален только из НЕворкер-потока (дом-граница
+    /// решения 7: памп пайплайна — выделенный std::thread).
+    fn bridge_udp_smux(&self, proxy: &str, spec: &NodeSpec) -> io::Result<BridgeUdpSession> {
+        let dialer = self.smux_dialer(proxy, spec)?;
+        let stream = self
+            .handle
+            .block_on(dialer.dial_udp(&spec.target))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let (reader, writer) = stream.split();
+        let (bridge, uplink_task, downlink_task) =
+            spawn_udp_bridge(&self.handle, reader, writer, self.queue_depth);
+        // The production discipline: the tasks detach (the join
+        // handles drop); the exit observation rides the tests.
+        drop((uplink_task, downlink_task));
+        Ok(bridge)
+    }
+
     /// UDP-диал несущего прокси с ЯВНЫМ таргетом «host:port»
     /// (срез 12-17-ii-b: каскад WG-эндпоинта через `dialer-proxy` —
     /// таргет туннеля = адрес WG-сервера, НЕ IP потока; форма
@@ -552,6 +782,16 @@ impl VlessTunDialer {
             host: host.to_owned(),
             port,
         };
+        // C8: нодный smux — UDP через пул, КРОМЕ `only-tcp` (паритет
+        // `singmux.go:49-52`: ListenPacketContext с onlyTcp уходит в
+        // адаптер ноды — фолбэк ниже).
+        if spec
+            .smux
+            .as_ref()
+            .is_some_and(|options| options.enabled && !options.only_tcp)
+        {
+            return self.bridge_udp_smux(proxy, &spec);
+        }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         let session = self
             .handle
@@ -598,6 +838,16 @@ impl VlessTunDialer {
             host: host.to_owned(),
             port,
         };
+        // C8-граница: обёртка sing-mux и каскадный путь
+        // несовместимы (пул требует underlying-фабрику уровня ноды;
+        // каскадный стрим — на каждый диал) — ЧЕСТНЫЙ отказ (AEONS:
+        // тихая инертность недопустима; дом решения — док
+        // `aeris_connect::smux`).
+        if smux_active(&spec) {
+            return Err(io::Error::other(format!(
+                "proxy {proxy}: the smux wrapper is incompatible with the cascade dial (slice 12-41d boundary)"
+            )));
+        }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         let session = self
             .handle
@@ -646,6 +896,14 @@ impl VlessTunDialer {
         carrier: impl aeris_connect::CarriedStream,
     ) -> io::Result<BridgeTcpSession> {
         let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        // C8-граница: каскад + `smux` — ЧЕСТНЫЙ отказ (тихая
+        // инертность недопустима — AEONS; дом решения — док
+        // `aeris_connect::smux`).
+        if smux_active(&spec) {
+            return Err(io::Error::other(format!(
+                "proxy {proxy}: the smux wrapper is incompatible with the cascade dial (slice 12-41d boundary)"
+            )));
+        }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         let session = self
             .handle
@@ -675,6 +933,14 @@ impl VlessTunDialer {
         carrier: impl aeris_connect::CarriedStream,
     ) -> io::Result<BridgeUdpSession> {
         let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        // C8-граница: каскад + `smux` — ЧЕСТНЫЙ отказ (тихая
+        // инертность недопустима — AEONS; дом решения — док
+        // `aeris_connect::smux`).
+        if smux_active(&spec) {
+            return Err(io::Error::other(format!(
+                "proxy {proxy}: the smux wrapper is incompatible with the cascade dial (slice 12-41d boundary)"
+            )));
+        }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         let session = self
             .handle
@@ -703,6 +969,22 @@ impl ProxyDialer for VlessTunDialer {
         dst_port: u16,
     ) -> io::Result<BridgeTcpSession> {
         let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        // C8: нодный smux — прям TCP-путь через пул (REAL-цель едет
+        // внутри StreamRequest; паритет `SingMux::DialContext`).
+        if smux_active(&spec) {
+            let dialer = self.smux_dialer(proxy, &spec)?;
+            let stream = self
+                .handle
+                .block_on(dialer.dial_tcp(&spec.target))
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            let (reader, writer) = stream.split();
+            let (bridge, uplink_task, downlink_task) =
+                spawn_tcp_bridge(&self.handle, reader, writer, self.queue_depth);
+            // The production discipline: the tasks detach (the join
+            // handles drop); the exit observation rides the tests.
+            drop((uplink_task, downlink_task));
+            return Ok(bridge);
+        }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         let session = self
             .handle
@@ -724,6 +1006,16 @@ impl ProxyDialer for VlessTunDialer {
         dst_port: u16,
     ) -> io::Result<BridgeUdpSession> {
         let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        // C8: нодный smux — UDP через пул, КРОМЕ `only-tcp` (паритет
+        // `singmux.go:49-52`: ListenPacketContext с onlyTcp уходит в
+        // адаптер ноды — фолбэк ниже).
+        if spec
+            .smux
+            .as_ref()
+            .is_some_and(|options| options.enabled && !options.only_tcp)
+        {
+            return self.bridge_udp_smux(proxy, &spec);
+        }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
         let session = self
             .handle
@@ -1318,6 +1610,7 @@ mod tests {
             mkcp_opts: None,
             alpn: None,
             dial: Default::default(),
+            smux: None,
             target: TargetSpec {
                 host: "127.0.0.1".to_owned(),
                 port: 80,
@@ -1404,5 +1697,334 @@ mod tests {
             .expect("spec");
         assert_eq!(spec.target.host, "2001:db8::1");
         assert_eq!(spec.target.port, 80);
+    }
+
+    // ===== C8: нодная обёртка sing-mux (срез 12-41d) =====
+
+    use std::time::Duration;
+
+    use aeris_singmux::SmuxSession;
+    use aeris_singmux::protocol::{
+        ByteCursor, PROTOCOL_SMUX, STATUS_SUCCESS, VERSION1, decode_stream_request,
+    };
+
+    /// Нода-шаблон с `smux`-блоком (типизированная форма — парсинг
+    /// слабых форм ответственность `aeris-connect`).
+    fn test_spec_with_smux(server: &str, port: u16, only_tcp: bool) -> NodeSpec {
+        let mut spec = test_spec(server, port);
+        spec.smux = Some(aeris_connect::SmuxOptions {
+            enabled: true,
+            only_tcp,
+            ..Default::default()
+        });
+        spec
+    }
+
+    #[test]
+    fn dialer_smux_disabled_block_never_builds_the_pool() {
+        let mut spec = test_spec("127.0.0.1", 1);
+        spec.smux = Some(aeris_connect::SmuxOptions {
+            enabled: false,
+            ..Default::default()
+        });
+        let mut nodes = HashMap::new();
+        nodes.insert("p".to_owned(), spec);
+        let (mut dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
+        let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
+        // Отказной диал падает fail-closed (прямой путь — без пула).
+        assert!(dialer.dial_udp("p", dst, 443).is_err());
+        assert!(dialer.smux_pools.lock().expect("registry").is_empty());
+    }
+
+    #[test]
+    fn dialer_smux_enabled_udp_builds_the_pool() {
+        let mut nodes = HashMap::new();
+        nodes.insert("p".to_owned(), test_spec_with_smux("127.0.0.1", 1, false));
+        let (mut dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
+        let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
+        // Отказной underlying-диал пропагирует через пул — но сам
+        // пул построен (реестр — одна запись на имя ноды).
+        assert!(dialer.dial_udp("p", dst, 443).is_err());
+        assert_eq!(dialer.smux_pools.lock().expect("registry").len(), 1);
+    }
+
+    #[test]
+    fn dialer_smux_only_tcp_falls_back_to_the_node_adapter() {
+        let mut nodes = HashMap::new();
+        nodes.insert("p".to_owned(), test_spec_with_smux("127.0.0.1", 1, true));
+        let (mut dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
+        let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
+        // only-tcp: UDP мимо мультиплексора (паритет
+        // `singmux.go:49-52`) — пул НЕ строится.
+        assert!(dialer.dial_udp("p", dst, 443).is_err());
+        assert!(dialer.smux_pools.lock().expect("registry").is_empty());
+    }
+
+    #[test]
+    fn dialer_smux_pool_reuse_is_name_keyed() {
+        let mut nodes = HashMap::new();
+        nodes.insert("p".to_owned(), test_spec_with_smux("127.0.0.1", 1, false));
+        let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
+        let spec = dialer
+            .spec_for("p", IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 443)
+            .expect("spec");
+        // Дисциплина гонки: вторая сборка возвращает ПЕРВУЮ
+        // (`or_insert` сохраняет первый; реестр — на имя ноды).
+        let first = dialer.smux_dialer("p", &spec).expect("pool");
+        let second = dialer.smux_dialer("p", &spec).expect("pool");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(dialer.smux_pools.lock().expect("registry").len(), 1);
+    }
+
+    #[test]
+    fn dialer_cascade_forms_refuse_smux_nodes() {
+        // Каскад + `smux` — ЧЕСТНЫЙ отказ (граница 12-41d; AEONS:
+        // тихая инертность недопустима).
+        let mut nodes = HashMap::new();
+        nodes.insert("p".to_owned(), test_spec_with_smux("127.0.0.1", 443, false));
+        let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
+        let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
+        let carrier = duplex(64 * 1024).0;
+        assert!(dialer.dial_tcp_to_carrier("p", "127.0.0.1", 443).is_err());
+        assert!(dialer.dial_tcp_carried("p", dst, 443, carrier).is_err());
+        let carrier = duplex(64 * 1024).0;
+        assert!(dialer.dial_udp_carried("p", dst, 443, carrier).is_err());
+    }
+
+    /// Фейк-сервер sing-mux (интероп C8): сессия поверх
+    /// underlying-транспорта + грамматики обёртки
+    /// `StreamRequest`/`StreamResponse` (ПУБЛИЧНЫЕ кодеки крейта —
+    /// без дублирования грамматики); ассерт REAL-цели
+    /// `StreamRequest` (доказательство паритета); TCP-эхо / UDP-
+    /// фикс-ответ.
+    async fn smux_echo_server(underlying: DuplexStream, udp: bool) {
+        // Переговорный префикс пул-клиента (версия + протокол +
+        // V1-паддинг): эталонный сервер читает его прежде чем
+        // стартовать сессию (`protocolConn` ReadRequest) — здесь
+        // честный паритет фейка (грамматика — док
+        // `aeris_singmux::protocol`).
+        let (mut read_half, write_half) = tokio::io::split(underlying);
+        let mut head = [0u8; 2];
+        read_half
+            .read_exact(&mut head)
+            .await
+            .expect("negotiation head");
+        assert_eq!(
+            head[1], PROTOCOL_SMUX,
+            "the fake server speaks smux (тестовый протокол)"
+        );
+        if head[0] == VERSION1 {
+            let mut flag = [0u8; 1];
+            read_half
+                .read_exact(&mut flag)
+                .await
+                .expect("the padding flag");
+            if flag[0] != 0 {
+                let mut len = [0u8; 2];
+                read_half
+                    .read_exact(&mut len)
+                    .await
+                    .expect("the padding length");
+                let mut pad = vec![0u8; u16::from_be_bytes(len) as usize];
+                read_half
+                    .read_exact(&mut pad)
+                    .await
+                    .expect("the padding body");
+            }
+        }
+        let session = SmuxSession::server(tokio::io::join(read_half, write_half));
+        let mut stream = session.accept().await.expect("the multiplex stream");
+        // StreamRequest: аккумуляция до декодируемости (остаток —
+        // первый батч данных — едет в эхо-луп).
+        let mut pending = Vec::new();
+        let mut tmp = [0u8; 256];
+        let request = loop {
+            let mut cursor = ByteCursor::new(&pending);
+            match decode_stream_request(&mut cursor) {
+                Ok(request) => {
+                    let leftover = cursor.remainder().to_vec();
+                    pending.clear();
+                    pending.extend_from_slice(&leftover);
+                    break request;
+                }
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    let n = stream.read(&mut tmp).await.expect("peer read");
+                    assert!(n > 0, "the client closed before the request");
+                    pending.extend_from_slice(&tmp[..n]);
+                }
+                Err(err) => panic!("the stream request decode failed: {err}"),
+            }
+        };
+        assert_eq!(request.udp, udp, "the StreamRequest network flag");
+        assert_eq!(
+            request.address,
+            aeris_singmux::protocol::Address::V4(std::net::Ipv4Addr::new(203, 0, 113, 2)),
+            "the REAL target of StreamRequest"
+        );
+        assert_eq!(request.port, Some(443), "the StreamRequest port");
+        // StreamResponse: статус успеха (паритет clientConn Read).
+        stream
+            .write_all(&[STATUS_SUCCESS])
+            .await
+            .expect("peer response status");
+        // Чтение с учётом остатка (первая запись клиента —
+        // атомарный рекорд: запрос + данные).
+        async fn read_pending<R>(
+            pending: &mut Vec<u8>,
+            stream: &mut R,
+            out: &mut [u8],
+        ) -> io::Result<()>
+        where
+            R: AsyncRead + Unpin,
+        {
+            let mut off = 0;
+            while off < out.len() {
+                if pending.is_empty() {
+                    let n = stream.read(&mut out[off..]).await?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "the client closed",
+                        ));
+                    }
+                    off += n;
+                } else {
+                    let n = (out.len() - off).min(pending.len());
+                    out[off..off + n].copy_from_slice(&pending[..n]);
+                    pending.drain(..n);
+                    off += n;
+                }
+            }
+            Ok(())
+        }
+        if udp {
+            // Одна датаграмма (u16 BE длина + тело), один фикс-ответ.
+            let mut len_bytes = [0u8; 2];
+            read_pending(&mut pending, &mut stream, &mut len_bytes)
+                .await
+                .expect("peer datagram len");
+            let len = u16::from_be_bytes(len_bytes) as usize;
+            let mut payload = vec![0u8; len];
+            read_pending(&mut pending, &mut stream, &mut payload)
+                .await
+                .expect("peer datagram body");
+            assert_eq!(payload, b"query", "the datagram payload");
+            let mut frame = Vec::with_capacity(b"answer".len() + 2);
+            frame.extend_from_slice(&(b"answer".len() as u16).to_be_bytes());
+            frame.extend_from_slice(b"answer");
+            stream.write_all(&frame).await.expect("peer datagram out");
+        } else {
+            // TCP-эхо до EOF (первый батч — из остатка); смерть
+            // сессии (Err) — закрытие (паритет FIN-дисциплины).
+            let mut buf = [0u8; 4096];
+            loop {
+                if !pending.is_empty() {
+                    let n = buf.len().min(pending.len());
+                    buf[..n].copy_from_slice(&pending[..n]);
+                    pending.drain(..n);
+                    stream.write_all(&buf[..n]).await.expect("peer echo write");
+                    continue;
+                }
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        stream.write_all(&buf[..n]).await.expect("peer echo write");
+                    }
+                }
+            }
+        }
+        // Держать стрим до закрытия клиента (FIN сессии — пул
+        // `reset()`; EOF чтения — паритет FIN-дисциплины).
+        let mut tail = [0u8; 16];
+        let _ = stream.read(&mut tail).await;
+    }
+
+    /// Тестовый диалер обёртки: один underlying-эндпоинт (пул
+    /// открывает одну сессию на диал); фейк-сервер спавнится рядом.
+    fn smux_test_dialer(udp: bool) -> (SmuxDialer, JoinHandle<()>) {
+        let (client_end, server_end) = duplex(64 * 1024);
+        let peer_task = tokio::spawn(smux_echo_server(server_end, udp));
+        let endpoints = Arc::new(Mutex::new(vec![client_end]));
+        let factory =
+            move |_deadline: Duration| -> aeris_singmux::session::BoxStreamFuture<'static> {
+                let end = endpoints
+                    .lock()
+                    .expect("endpoints")
+                    .pop()
+                    .expect("one endpoint");
+                Box::pin(
+                    async move { Ok::<Box<dyn aeris_singmux::Stream>, io::Error>(Box::new(end)) },
+                )
+            };
+        let dialer = SmuxDialer::with_factory(
+            factory,
+            &aeris_connect::SmuxOptions {
+                protocol: aeris_connect::SmuxProtocol::Smux,
+                ..Default::default()
+            },
+        )
+        .expect("the smux dialer");
+        (dialer, peer_task)
+    }
+
+    #[tokio::test]
+    async fn bridge_tcp_smux_wrapper_round_trip() {
+        // Полный стек C8: пул → обёртка clientConn (StreamRequest
+        // REAL-целью ПЕРВОЙ записью, StreamResponse ПЕРВЫМ чтением)
+        // → мостовые задачи (обобщённые трейты) → очередь пайплайна.
+        let (dialer, peer_task) = smux_test_dialer(false);
+        let target = TargetSpec {
+            host: "203.0.113.2".to_owned(),
+            port: 443,
+        };
+        let stream = dialer.dial_tcp(&target).await.expect("the smux dial");
+        let (reader, writer) = stream.split();
+        let handle = tokio::runtime::Handle::current();
+        let (mut handles, uplink_task, downlink_task) =
+            spawn_tcp_bridge(&handle, reader, writer, DEFAULT_QUEUE_DEPTH);
+
+        handles.write_payload(b"ping").expect("the uplink send");
+        let mut buf = [0u8; 1024];
+        let n = read_until_data(&mut handles, &mut buf).await;
+        assert_eq!(&buf[..n], b"ping", "the echoed uplink");
+
+        drop(handles);
+        uplink_task.await.expect("uplink task");
+        downlink_task.await.expect("downlink task");
+        // Детерминированное закрытие пира: пул `reset()` шлёт FIN-
+        // кадры (дроп мостовых полов FIN НЕ несёт — отличие 3 док-
+        // модуля крейта: стрим-дроп возвращает токены).
+        dialer.reset().await;
+        peer_task.await.expect("peer task");
+    }
+
+    #[tokio::test]
+    async fn bridge_udp_smux_wrapper_round_trip() {
+        // UDP-зеркало: обёртка clientPacketConn (первая запись =
+        // StreamRequest(UDP) + датаграмма u16 BE; далее —
+        // датаграммы) поверх мостовых задач.
+        let (dialer, peer_task) = smux_test_dialer(true);
+        let target = TargetSpec {
+            host: "203.0.113.2".to_owned(),
+            port: 443,
+        };
+        let stream = dialer.dial_udp(&target).await.expect("the smux udp dial");
+        let (reader, writer) = stream.split();
+        let handle = tokio::runtime::Handle::current();
+        let (mut handles, uplink_task, downlink_task) =
+            spawn_udp_bridge(&handle, reader, writer, DEFAULT_QUEUE_DEPTH);
+
+        handles.send_payload(b"query").expect("the uplink send");
+        let mut buf = [0u8; 1024];
+        let n = recv_until_data(&mut handles, &mut buf).await;
+        assert_eq!(&buf[..n], b"answer", "the framed response datagram");
+
+        drop(handles);
+        uplink_task.await.expect("uplink task");
+        downlink_task.await.expect("downlink task");
+        // Детерминированное закрытие пира (FIN-кадры пула — TCP-
+        // зеркало выше).
+        dialer.reset().await;
+        peer_task.await.expect("peer task");
     }
 }
