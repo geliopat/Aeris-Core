@@ -163,6 +163,14 @@ impl<D: ProxyDialer, X: DirectDialer> WorkerSession<D, X> {
         &mut self.pipeline
     }
 
+    /// Install the sniffer seam (стадия 4, срез 12-16-iii —
+    /// прод-проводка `tun_direction` ставит шов из секции `sniffer:`
+    /// документа ПОСЛЕ композиции, до запуска драйвера; делегат
+    /// [`Pipeline::set_sniffer`]).
+    pub fn install_sniffer(&mut self, seam: crate::sniffer_config::SnifferSeam) {
+        self.pipeline.set_sniffer(seam);
+    }
+
     /// The plane, применённый в пайплайн (диагностика драйвера —
     /// состояние живёт в пайплайне, 12-12-i).
     #[must_use]
@@ -348,6 +356,26 @@ mod tests {
         let report = session.apply_pending();
         assert_eq!(report, WorkerSessionReport::default());
         // Базовая цепь работает (ZAPRET-цель — 11-3b семантика).
+        assert_eq!(route_of(session.pipeline(), DST), RouteOutcome::Zapret);
+    }
+
+    #[test]
+    fn install_sniffer_makes_the_counters_visible() {
+        // 12-16-iii: прод-проводка — шов ставится ПОСЛЕ композиции
+        // (`tun_direction`-рецепт): форма БЕЗ шва — честное отсутствие
+        // (`None`); установка — счётчики видимы (инерция гейта —
+        // дефолт `enabled: false`, 12-16-ii семантика).
+        let dns = dns_assembly();
+        let mut session = session(&dns, None);
+        assert!(session.pipeline().sniffer_counters().is_none());
+        session.install_sniffer(crate::sniffer_config::SnifferSeam::new(
+            crate::sniffer_config::SnifferSettings::default(),
+        ));
+        assert_eq!(
+            session.pipeline().sniffer_counters(),
+            Some(crate::sniffer_config::SnifferCounters::default())
+        );
+        // Базовая цепь не пострадала (шов — аддитивен).
         assert_eq!(route_of(session.pipeline(), DST), RouteOutcome::Zapret);
     }
 

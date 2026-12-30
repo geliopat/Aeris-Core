@@ -84,6 +84,7 @@ use crate::dns_config::map_from_document;
 use crate::dns_pipeline::assemble_dns;
 use crate::dpi_runtime::DpiOwner;
 use crate::node_composition::compose_nodes;
+use crate::sniffer_config::{SnifferSeam, SnifferSettings};
 use crate::tun_bridge::VlessTunDialer;
 use crate::tun_command::map_raw_tun;
 use crate::tun_runtime::{
@@ -377,6 +378,25 @@ fn run_session(
         // The observer seam — отдельный под-срез (граница модуля).
         None,
     );
+
+    // (5a) The sniffer seam (стадия 4, срез 12-16-iii): секция
+    // `sniffer:` документа — честные ветви (прецедент DPI-блока
+    // 12-13): нет секции — шов НЕ инъецирован (форма пайплайна не
+    // меняется — регрессионная дисциплина 12-14/12-16-ii);
+    // маппер отказал — честный отказ сессии (конфиг-ошибка видна,
+    // fail-closed — дисциплина `ZapretSettings::from_document`);
+    // отложения/REPORTED-предупреждения — видимы через eprintln
+    // (AGENTS §2: скрытых пропусков нет).
+    match SnifferSettings::from_document(document) {
+        Err(error) => return Err(format!("the sniffer section: {error}")),
+        Ok(None) => {}
+        Ok(Some(settings)) => {
+            for warning in &settings.warnings {
+                eprintln!("aeris-core: the sniffer warning: {warning:?}");
+            }
+            session.install_sniffer(SnifferSeam::new(settings));
+        }
+    }
 
     // (5b) The DPI plane (срез 12-13 — НЕЗАВИСИМЫЙ компонент
     // сессии, AGENTS §2): владелец `DpiOwner` над прод-модулем;

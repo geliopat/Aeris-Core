@@ -804,6 +804,15 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         self.sniffer.as_ref().map(SnifferSeam::counters)
     }
 
+    /// Set the sniffer seam in place (стадия 4, срез 12-16-iii —
+    /// прод-проводка `tun_direction`: сессия-оркестратор ставит шов
+    /// ПОСЛЕ композиции, драйвер ещё не запущен — мутабельная форма
+    /// вместо билдер-формы `with_sniffer`; замена — честная
+    /// перезапись слота, старый шов с счётчиками НЕ коалесцируется).
+    pub fn set_sniffer(&mut self, seam: SnifferSeam) {
+        self.sniffer = Some(seam);
+    }
+
     /// Install the DPI plane state snapshot (11-3b injection — D-54):
     /// the ZAPRET-leg attribution gate ([`DpiPlane`]). The snapshot
     /// form is the minimal honest shape (a flag/snapshot — NEVER a
