@@ -305,6 +305,12 @@ pub struct DeferredGroupField {
 pub struct AssembledRouting {
     chain: RuleChain,
     groups: GroupSet,
+    /// The group SPECS the compiled set was built from (срез 12-45
+    /// P8 — UDP-способности: `disable-udp`/тип/члены/пин живут в
+    /// спецификациях, а скомпилированный [`GroupSet`] их не несёт;
+    /// вызывающая сторона строит индекс UDP-способности из них —
+    /// aeris-core `udp_support`).
+    group_specs: Vec<GroupSpec>,
     warnings: Vec<AssemblyWarning>,
     deferred_group_fields: Vec<DeferredGroupField>,
 }
@@ -319,6 +325,12 @@ impl AssembledRouting {
     /// The compiled group set.
     pub fn groups(&self) -> &GroupSet {
         &self.groups
+    }
+
+    /// The group specs behind the compiled set (срез 12-45 P8 —
+    /// материал индекса UDP-способности; документальный порядок).
+    pub fn group_specs(&self) -> &[GroupSpec] {
+        &self.group_specs
     }
 
     /// The warnings in deterministic order: vehicle deferrals (sorted
@@ -345,6 +357,7 @@ impl AssembledRouting {
         AssembledRoutingParts {
             chain: self.chain,
             groups: self.groups,
+            group_specs: self.group_specs,
             warnings: self.warnings,
             deferred_group_fields: self.deferred_group_fields,
         }
@@ -360,6 +373,10 @@ pub struct AssembledRoutingParts {
     pub chain: RuleChain,
     /// The compiled group set.
     pub groups: GroupSet,
+    /// The group specs behind the compiled set (срез 12-45 P8 —
+    /// материал индекса UDP-способности; [`AssembledRouting::
+    /// group_specs`]).
+    pub group_specs: Vec<GroupSpec>,
     /// The compile warnings in deterministic order (the same list the
     /// borrowing accessor reports).
     pub warnings: Vec<AssemblyWarning>,
@@ -401,6 +418,10 @@ pub fn assemble_with_geo(
     Ok(AssembledRouting {
         chain,
         groups,
+        // 12-45 P8: спецификации ЕДУТ в отчёт (материал индекса
+        // UDP-способности — вызывающая сторона строит его из них;
+        // `GroupSet::compile` консумирует спецификации ССЫЛКОЙ).
+        group_specs: specs,
         warnings,
         deferred_group_fields: deferred,
     })
@@ -775,6 +796,13 @@ pub(crate) fn build_groups(
             Some(Value::Bool(value)) => *value,
             Some(_) => return Err(GroupFailure::Field("proxy-groups[].lazy").into()),
         };
+        // `disable-udp` (срез 12-45 P8 — паритет GroupOption.DisableUDP
+        // @ outboundgroup/parser.go:36): общий ключ ВСЕХ типов групп;
+        // строгий bool (прецедент include-all: absent/null → false,
+        // не-bool → отказ — расхождение с слабой типизацией эталона
+        // задокументировано, PARITY §5 12-20). Потребление — индекс
+        // UDP-способности (aeris-core `udp_support`), НЕ GroupSet.
+        spec.disable_udp = optional_bool(map, "disable-udp", "proxy-groups[].disable-udp")?;
         // expected-status: the reference decoder is weakly typed — a
         // scalar spelling coerces into the string field
         // (WeaklyTypedInput; the profile emits `204` unquoted). Aeris
@@ -1421,6 +1449,37 @@ mod tests {
         assert_eq!(
             assembly_error("proxy-groups:\n  - {name: A, type: select, proxies: [7]}\n"),
             AssemblyError::Group(GroupFailure::Field("proxy-groups[].proxies"))
+        );
+    }
+
+    #[test]
+    fn disable_udp_parses_strictly_for_every_kind() {
+        // 12-45 P8 (паритет GroupOption.DisableUDP @ parser.go:36):
+        // общий ключ ВСЕХ типов; строгий bool (прецедент
+        // include-all); absent/null → false (эталонный нулевой bool).
+        for kind in ["select", "url-test", "fallback", "load-balance"] {
+            let doc = document(&format!(
+                "proxy-groups:\n  - {{name: G, type: {kind}, proxies: [a], disable-udp: true}}\n"
+            ));
+            let routing = assemble(&doc, None).expect("assembles");
+            assert!(routing.group_specs()[0].disable_udp, "{kind}: явный true");
+            let doc = document(&format!(
+                "proxy-groups:\n  - {{name: G, type: {kind}, proxies: [a]}}\n"
+            ));
+            let routing = assemble(&doc, None).expect("assembles");
+            assert!(!routing.group_specs()[0].disable_udp, "{kind}: absent");
+            let doc = document(&format!(
+                "proxy-groups:\n  - {{name: G, type: {kind}, proxies: [a], disable-udp: null}}\n"
+            ));
+            let routing = assemble(&doc, None).expect("assembles");
+            assert!(!routing.group_specs()[0].disable_udp, "{kind}: null");
+        }
+        // Не-bool — отказ (строгий shape — прецедент 12-20).
+        assert_eq!(
+            assembly_error(
+                "proxy-groups:\n  - {name: G, type: select, proxies: [a], disable-udp: sometimes}\n"
+            ),
+            AssemblyError::Group(GroupFailure::Field("proxy-groups[].disable-udp"))
         );
     }
 

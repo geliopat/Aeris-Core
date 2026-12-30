@@ -524,6 +524,19 @@ fn run_session(
     for warning in &routing.warnings {
         eprintln!("aeris-core: the assembly warning: {warning:?}");
     }
+    // (5a0d) P8 UDP-гейт (срез 12-45 — паритет mihomo
+    // `tunnel.go:691-694`): индекс UDP-способности — формы нод
+    // (успешно сложенные ноды; WG-ноги и отложенные записи НЕ
+    // входят — документированные аппроксимации `udp_support`) +
+    // групповые спецификации ассембли (тип/`disable-udp`/члены/пин).
+    // Шов ставится ПОСЛЕ композиции (прецедент швов (5a)).
+    let udp_support = crate::udp_support::UdpSupportIndex::build(
+        &routing.group_specs,
+        composition
+            .nodes()
+            .iter()
+            .map(|(name, spec)| (name.clone(), spec.udp)),
+    );
     // (5a0) D13 роутер (срез 12-38b): снимок поверхности ДО консюма
     // цепей/групп композицией (клон — пайплайн получает свою пару);
     // взведение диалера (шаг (4a)) + имена нод известность-проверки.
@@ -551,6 +564,11 @@ fn run_session(
     // офлайн-биндингом; `drop`/`pipeline` — план НЕ ставится, пайплайн
     // инертен).
     session.bind_excluded_direct(&wiring);
+
+    // (5a0b2) P8 UDP-гейт (срез 12-45): шов индекса UDP-способности
+    // ставится ПОСЛЕ композиции, до запуска драйвера (прецедент швов
+    // (5a); формы — (5a0d)).
+    session.bind_udp_support(udp_support);
 
     // (5a0c) DIRECT-target резолвер (срез 12-43d DNS-1): шов ставится
     // ПОСЛЕ композиции, до запуска драйвера (прецедент швов (5a));

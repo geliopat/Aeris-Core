@@ -357,6 +357,28 @@ impl RuleChain {
         md: &mut Metadata,
         resolver: Option<&mut dyn HostResolver>,
     ) -> Option<Decision<'_>> {
+        // 12-45 P8: делегат с всегда-разрешающим приёмником — форма
+        // БЕЗ UDP-гейта не изменилась (дисциплина инертности 12-14).
+        self.first_match_with_accept(md, resolver, &|_| true)
+    }
+
+    /// First-match loop with a target ACCEPTANCE predicate (срез 12-45
+    /// P8 — паритет mihomo tunnel.go:691-694): a rule whose target the
+    /// predicate REJECTS is SKIPPED — the scan CONTINUES with the next
+    /// rule (НЕ отказ: эталонный `continue` в цикле правил). The
+    /// reference consumption: `UDP && !adapter.SupportUDP()` → the rule
+    /// loop moves on; the predicate carries that decision (the caller
+    /// closes over the UDP-support index; a non-UDP flow admits every
+    /// target).
+    ///
+    /// The predicate runs AFTER the `PASS` continue (a `PASS` target
+    /// never reaches it) and BEFORE the decision is returned.
+    pub fn first_match_with_accept(
+        &self,
+        md: &mut Metadata,
+        resolver: Option<&mut dyn HostResolver>,
+        accept: &dyn Fn(&str) -> bool,
+    ) -> Option<Decision<'_>> {
         let mut ctx = MatchContext {
             resolver,
             resolve_attempted: false,
@@ -374,6 +396,11 @@ impl RuleChain {
                 continue;
             };
             if target == PASS_BUILTIN {
+                continue;
+            }
+            if !accept(target) {
+                // tunnel.go:691-694 — отказ приёмника: СЛЕДУЮЩЕЕ
+                // правило (тихий пропуск — эталонный `continue`).
                 continue;
             }
             return Some(Decision {

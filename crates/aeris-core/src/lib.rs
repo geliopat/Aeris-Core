@@ -381,8 +381,12 @@ pub mod tun_command;
 pub mod tun_pipeline;
 pub mod tun_runtime;
 pub mod tun_session;
+// 12-45 P8: индекс UDP-способности имён адаптеров — паритет mihomo
+// `tunnel.go:691-694` (гейт на разборе правил: пропуск адаптера →
+// СЛЕДУЮЩЕЕ правило, НЕ отказ сессии).
 pub mod tun_wg;
 pub mod tun_wg_command;
+pub mod udp_support;
 // 12-17-i: WG-нога нетстака (поток → RIPS → IPv4 → WireGuardSession;
 // аудит mihomo af0c8cd6 — журнал этапа 12, PROJECT-запись WG/AWG).
 pub mod wg_leg;

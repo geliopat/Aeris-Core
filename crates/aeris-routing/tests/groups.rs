@@ -443,3 +443,18 @@ fn status_ranges_public_surface() {
     // Invalid segments fail.
     assert!(parse_status_spec("2xx").is_err());
 }
+
+#[test]
+fn disable_udp_spec_defaults_and_builder() {
+    // 12-45 P8: `disable-udp` — нулевой дефолт (эталонный bool) +
+    // билдер-сеттер; спецификация компилируется БЕЗ изменения
+    // семантики выбора (поле — материал индекса UDP-способности,
+    // NOT GroupSet).
+    let spec = GroupSpec::new("g", GroupKind::Select, members(&["a"]));
+    assert!(!spec.disable_udp, "нулевой дефолт");
+    let spec = spec.with_disable_udp(true);
+    assert!(spec.disable_udp, "билдер ставит флаг");
+    // Компиляция с флагом — тот же набор/выбор (поле не консумит).
+    let set = GroupSet::compile(&[spec]).expect("compile с disable-udp");
+    assert!(set.get("g").is_some());
+}

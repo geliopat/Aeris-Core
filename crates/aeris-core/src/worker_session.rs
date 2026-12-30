@@ -226,6 +226,17 @@ impl<D: ProxyDialer, X: DirectDialer> WorkerSession<D, X> {
         }
     }
 
+    /// Install the UDP-support index (срез 12-45 P8 — паритет mihomo
+    /// `tunnel.go:691-694`): прод-проводка `tun_direction` ставит
+    /// индекс ПОСЛЕ композиции, до запуска драйвера (прецедент
+    /// [`WorkerSession::install_sniffer`]). UDP-поток, чья цель не
+    /// способна нести UDP, ПРОПУСКАЕТ правило (разбор продолжается —
+    /// НЕ отказ сессии). Пустой индекс — инертная форма (дефолт
+    /// пайплайна не меняется — дисциплина 12-14).
+    pub fn bind_udp_support(&mut self, udp_support: crate::udp_support::UdpSupportIndex) {
+        self.pipeline.set_udp_support(udp_support);
+    }
+
     /// The plane, применённый в пайплайн (диагностика драйвера —
     /// состояние живёт в пайплайне, 12-12-i).
     #[must_use]

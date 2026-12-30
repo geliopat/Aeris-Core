@@ -243,6 +243,14 @@ pub struct GroupSpec {
     /// url-test/fallback pins are set at runtime via
     /// [`Group::set_selected`].
     pub fixed: Option<String>,
+    /// `disable-udp` (срез 12-45 P8 — паритет `GroupOption.DisableUDP`
+    /// @ outboundgroup/parser.go:36): гейт UDP-способности группы на
+    /// разборе правил (tunnel.go:691-694 — `UDP && !SupportUDP()` →
+    /// адаптер ПРОПУСКАЕТСЯ, разбор ПРОДОЛЖАЕТСЯ). Absent → false
+    /// (эталонный нулевой bool). [`GroupSet::compile`] поле НЕ
+    /// консумит — индекс UDP-способности строится вызывающей
+    /// стороной из спецификаций (aeris-core `udp_support`).
+    pub disable_udp: bool,
 }
 
 impl GroupSpec {
@@ -262,6 +270,7 @@ impl GroupSpec {
             hash_key: HashKeyMode::default(),
             expected_status: String::new(),
             fixed: None,
+            disable_udp: false,
         }
     }
 
@@ -322,6 +331,12 @@ impl GroupSpec {
     /// Builder-style setter.
     pub fn with_fixed(mut self, fixed: impl Into<String>) -> Self {
         self.fixed = Some(fixed.into());
+        self
+    }
+
+    /// Builder-style setter (срез 12-45 P8 — `disable-udp`).
+    pub fn with_disable_udp(mut self, disable_udp: bool) -> Self {
+        self.disable_udp = disable_udp;
         self
     }
 }

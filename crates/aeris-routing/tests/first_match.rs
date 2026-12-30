@@ -680,12 +680,94 @@ fn requires_process_scans_entries_logic_sets_and_providers() {
         .requires_process()
     );
     // The inert PROCESS-NAME-REGEX (Unsupported in Aeris) does NOT
-    // raise it (documented scope note — engine.rs requires_process).
+    // raise it (documented scope note - engine.rs requires_process).
     assert!(
         !compile(&[
             provider("PROCESS-NAME-REGEX,.*app.*,Proxy"),
             provider("MATCH,Final")
         ])
         .requires_process()
+    );
+}
+
+// -- (срез 12-45 P8) first_match_with_accept: UDP-гейт приёмника ----------
+
+#[test]
+fn accept_rejection_skips_the_rule_and_continues() {
+    // Паритет mihomo tunnel.go:691-694: цель, которую приёмник
+    // ОТВЕРГ, ПРОПУСКАЕТСЯ — разбор продолжается СЛЕДУЮЩИМ правилом
+    // (НЕ отказ сессии).
+    let chain = compile(&[
+        provider("DOMAIN,example.org,TcpOnly"),
+        provider("DOMAIN-SUFFIX,example.org,Fallback"),
+        provider("MATCH,Final"),
+    ]);
+    let mut md = Metadata::new().with_domain("example.org");
+    // Приёмник отвергает ТОЛЬКО точную цель первого правила.
+    let decision = chain
+        .first_match_with_accept(&mut md, None, &|target| target != "TcpOnly")
+        .expect("match");
+    assert_eq!(decision.index, 1, "правило 0 пропущено — сработало 1");
+    assert_eq!(decision.target, "Fallback");
+}
+
+#[test]
+fn accept_rejection_of_every_target_falls_through() {
+    // Все цели отвергнуты → NONE (интеграционный слой решает
+    // фолбэк — контракт first_match сохранён).
+    let chain = compile(&[
+        provider("DOMAIN,example.org,TcpOnly"),
+        provider("MATCH,Final"),
+    ]);
+    let mut md = Metadata::new().with_domain("example.org");
+    assert!(
+        chain
+            .first_match_with_accept(&mut md, None, &|_| false)
+            .is_none()
+    );
+}
+
+#[test]
+fn always_accepting_predicate_matches_first_match() {
+    // Делегат-форма: всегда-разрешающий приёмник = прежнее
+    // поведение first_match (инертность 12-14).
+    let chain = compile(&[
+        provider("DOMAIN,pay.example.org,PASS"),
+        provider("DOMAIN-SUFFIX,example.org,Fallback"),
+        provider("MATCH,Final"),
+    ]);
+    let mut a = Metadata::new().with_domain("pay.example.org");
+    let mut b = Metadata::new().with_domain("pay.example.org");
+    let via_plain = chain.first_match(&mut a, None).expect("match");
+    let via_accept = chain
+        .first_match_with_accept(&mut b, None, &|_| true)
+        .expect("match");
+    assert_eq!(via_plain.index, via_accept.index);
+    assert_eq!(via_plain.target, via_accept.target);
+}
+
+#[test]
+fn pass_target_never_reaches_the_predicate() {
+    // PASS-цель продолжает скан ДО приёмника (гейт — только для
+    // финальных целей; паритет порядка tunnel.go:679-694).
+    let chain = compile(&[
+        provider("DOMAIN,pay.example.org,PASS"),
+        provider("DOMAIN-SUFFIX,example.org,Fallback"),
+    ]);
+    // Приёмник отвергает всё: PASS проскочил, Fallback отвергнут →
+    // NONE (иных правил нет).
+    let mut md = Metadata::new().with_domain("pay.example.org");
+    assert!(
+        chain
+            .first_match_with_accept(&mut md, None, &|_| false)
+            .is_none()
+    );
+    // Приёмник отвергает только Fallback — тот же итог (SCAN
+    // продолжился после PASS).
+    let mut md = Metadata::new().with_domain("pay.example.org");
+    assert!(
+        chain
+            .first_match_with_accept(&mut md, None, &|t| t != "Fallback")
+            .is_none()
     );
 }

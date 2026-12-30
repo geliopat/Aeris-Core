@@ -123,6 +123,7 @@ use crate::dns_relay::{DnsRelayCounters, TcpFraming, TcpFramingError};
 use crate::dns_runtime::DnsRelaySlot;
 use crate::process_lookup::{FindProcessMode, ProcessLookup};
 use crate::sniffer_config::{SnifferCounters, SnifferSeam};
+use crate::udp_support::UdpSupportIndex;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
@@ -322,7 +323,37 @@ pub fn route_target(
     now_ms: u64,
     md: &mut Metadata,
 ) -> RouteOutcome {
-    let Some(decision) = chain.first_match(md, None) else {
+    // 12-45 P8: форма БЕЗ UDP-гейта — инертный индекс (все имена
+    // разрешены; поведение среза 12-44 и раньше). Гейтованный путь —
+    // [`route_target_with`] (прямой путь пайплайна); DNS-путь
+    // эндпоинт-роутера консумирует инертную форму сознательно
+    // (граница «DNS собственный lifecycle» — AGENTS §2, консумпция —
+    // кандидат отдельного трека).
+    route_target_with(chain, groups, health, now_ms, md, &UdpSupportIndex::new())
+}
+
+/// [`route_target`] с UDP-гейтом приёмника (срез 12-45 P8 — паритет
+/// mihomo `tunnel.go:691-694`: `UDP && !SupportUDP()` → правило
+/// ПРОПУСКАЕТСЯ, разбор ПРОДОЛЖАЕТСЯ СЛЕДУЮЩИМ — НЕ отказ).
+///
+/// Builtin-спеллинги проверяются ДО индекса (карта ROUTE-02
+/// приоритетна — [`is_reserved_spelling`]): эталонные DIRECT/REJECT-
+/// адаптеры несут `UDP: true`, пропуск для них недостижим.
+/// Не-UDP-поток разрешает КАЖДУЮ цель (гейт — только UDP-ветки).
+pub fn route_target_with(
+    chain: &RuleChain,
+    groups: &mut GroupSet,
+    health: &MemberHealthTable,
+    now_ms: u64,
+    md: &mut Metadata,
+    udp_support: &UdpSupportIndex,
+) -> RouteOutcome {
+    // Снимок сети ДО матча: замыкание приёмника НЕ захватывает `md`
+    // (его мутабельно консумирует `first_match_with_accept`).
+    let is_udp = md.network() == Some(Network::Udp);
+    let Some(decision) = chain.first_match_with_accept(md, None, &|target| {
+        !is_udp || is_reserved_spelling(target) || udp_support.supports(target)
+    }) else {
         return RouteOutcome::Direct;
     };
     let mut visited = Vec::new();
@@ -849,6 +880,14 @@ pub struct Pipeline<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup = NoHostLo
     /// счётчиком ([`PipelineStats::tcp_direct_dns_errors`] /
     /// `udp_direct_dns_errors`).
     direct_resolver: Option<Arc<dyn crate::dns_pipeline::DirectTargetResolver>>,
+    /// Индекс UDP-способности имён (срез 12-45 P8 — паритет mihomo
+    /// `tunnel.go:691-694`): UDP-поток, чья цель не способна нести
+    /// UDP, ПРОПУСКАЕТ правило (разбор продолжается — НЕ отказ).
+    /// Пустая форма (дефолт) — гейт инертен (регрессионная дисциплина
+    /// 12-14); установка — [`Pipeline::with_udp_support`] /
+    /// [`Pipeline::set_udp_support`] (шов живого пути — прод-
+    /// проводка `tun_direction` после композиции).
+    udp_support: UdpSupportIndex,
 }
 
 impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
@@ -884,6 +923,7 @@ impl<D: ProxyDialer, X: DirectDialer> Pipeline<D, X, NoHostLookup> {
             process_lookup: None,
             find_process: FindProcessMode::default(),
             direct_resolver: None,
+            udp_support: UdpSupportIndex::new(),
         }
     }
 }
@@ -918,6 +958,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             find_process: self.find_process,
             dns_router_hook: self.dns_router_hook,
             direct_resolver: self.direct_resolver,
+            udp_support: self.udp_support,
         }
     }
 
@@ -1098,6 +1139,25 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// [`Pipeline::with_excluded_direct`] делегирует сюда.
     pub fn set_excluded_direct(&mut self, plan: ExcludedDirectPlan) {
         self.excluded_direct = plan;
+    }
+
+    /// Install the UDP-support index at construction (срез 12-45 P8 —
+    /// паритет mihomo `tunnel.go:691-694`): UDP-поток, чья цель не
+    /// способна нести UDP, ПРОПУСКАЕТ правило (разбор продолжается —
+    /// НЕ отказ сессии). Пустая форма (дефолт) — гейт инертен
+    /// (регрессионная дисциплина 12-14); шов живого пути —
+    /// [`Pipeline::set_udp_support`] (`WorkerSession::bind_udp_support`
+    /// — прод-проводка `tun_direction` после композиции).
+    pub fn with_udp_support(mut self, udp_support: UdpSupportIndex) -> Self {
+        self.udp_support = udp_support;
+        self
+    }
+
+    /// Install the UDP-support index MUTABLY (срез 12-45 P8 — шов
+    /// живого пути: сессия-оркестратор ставит индекс ПОСЛЕ
+    /// композиции — прецедент [`Pipeline::set_excluded_direct`]).
+    pub fn set_udp_support(&mut self, udp_support: UdpSupportIndex) {
+        self.udp_support = udp_support;
     }
 
     /// The installed excluded-direct plan (диагностический аксессор
@@ -1287,12 +1347,16 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// match — tunnel.go:343-406).
     fn route(&mut self, now_ns: u64, md: &mut Metadata) -> RouteOutcome {
         self.enrich_process(md);
-        route_target(
+        // 12-45 P8: гейтованный путь — UDP-цели без способности
+        // пропускаются на разборе правил (tunnel.go:691-694);
+        // пустой индекс (дефолт) — инертная форма.
+        route_target_with(
             &self.chain,
             &mut self.groups,
             &self.health,
             now_ns / 1_000_000,
             md,
+            &self.udp_support,
         )
     }
 
@@ -3685,6 +3749,170 @@ mod tests {
             let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
             assert_eq!(outcome, RouteOutcome::Reject, "{target} cycle");
         }
+    }
+
+    // ===== route_target_with (срез 12-45 P8 — UDP-гейт приёмника) =====
+
+    /// Цепь из НЕСКОЛЬКИХ правил на один CIDR (порядок —
+    /// документальный): первое сработавшее правило побеждает;
+    /// фикстура гейта (пропуск цели → СЛЕДУЮЩЕЕ правило).
+    fn gated_chain(targets: &[&str]) -> RuleChain {
+        RuleChain::compile(
+            &targets
+                .iter()
+                .map(|target| {
+                    ChainRule::new(
+                        format!("IP-CIDR,203.0.113.0/24,{target}"),
+                        RuleSource::Provider,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            &BTreeMap::new(),
+            &RuleProviderSet::new(),
+        )
+        .expect("chain compiles")
+    }
+
+    /// UDP-метаданные фикстуры (цель в диапазоне CIDR цепей).
+    fn udp_md_fixture() -> Metadata {
+        udp_frame_meta(&test_datagram_to([203, 0, 113, 9], 53, b"probe"))
+    }
+
+    #[test]
+    fn route_target_with_udp_gate_skips_the_rule_and_continues() {
+        // Паритет mihomo tunnel.go:691-694: UDP-поток, чья цель не
+        // способна нести UDP, ПРОПУСКАЕТ правило — срабатывает
+        // СЛЕДУЮЩЕЕ (НЕ отказ сессии).
+        let chain = gated_chain(&["tcp-node", "fallback-node"]);
+        let mut groups = GroupSet::default();
+        let health = MemberHealthTable::new();
+        let index = UdpSupportIndex::build(
+            &[],
+            [
+                ("tcp-node".to_owned(), false),
+                ("fallback-node".to_owned(), true),
+            ],
+        );
+        let mut md = udp_md_fixture();
+        let outcome = route_target_with(&chain, &mut groups, &health, 0, &mut md, &index);
+        assert_eq!(outcome, RouteOutcome::Proxy("fallback-node".to_owned()));
+    }
+
+    #[test]
+    fn route_target_with_udp_gate_leaves_tcp_alone() {
+        // Гейт — ТОЛЬКО UDP-ветка: TCP-поток с той же целью и тем же
+        // индексом идёт ПЕРВЫМ правилом (инертность для TCP).
+        let chain = gated_chain(&["tcp-node", "fallback-node"]);
+        let mut groups = GroupSet::default();
+        let health = MemberHealthTable::new();
+        let index = UdpSupportIndex::build(&[], [("tcp-node".to_owned(), false)]);
+        let mut md = tcp_frame_meta(&test_key(4000));
+        let outcome = route_target_with(&chain, &mut groups, &health, 0, &mut md, &index);
+        assert_eq!(outcome, RouteOutcome::Proxy("tcp-node".to_owned()));
+    }
+
+    #[test]
+    fn route_target_with_empty_index_is_inert() {
+        // Пустой индекс (дефолт-форма) — ВСЕ цели разрешены: UDP-поток
+        // идёт ПЕРВЫМ правилом (регрессионная дисциплина 12-14).
+        let chain = gated_chain(&["tcp-node", "fallback-node"]);
+        let mut groups = GroupSet::default();
+        let health = MemberHealthTable::new();
+        let mut md = udp_md_fixture();
+        let outcome = route_target_with(
+            &chain,
+            &mut groups,
+            &health,
+            0,
+            &mut md,
+            &UdpSupportIndex::new(),
+        );
+        assert_eq!(outcome, RouteOutcome::Proxy("tcp-node".to_owned()));
+        // Делегат-форма (без индекса) — тот же инертный итог.
+        let mut md = udp_md_fixture();
+        let outcome = route_target(&chain, &mut groups, &health, 0, &mut md);
+        assert_eq!(outcome, RouteOutcome::Proxy("tcp-node".to_owned()));
+    }
+
+    #[test]
+    fn route_target_with_builtin_spellings_stay_admitted() {
+        // Builtin-спеллинги несут UDP: true в эталоне
+        // (direct.go:90/106/118, reject.go:52/62/73) — пропуск для
+        // них недостижим; карта ROUTE-02 приоритетна (проверка ДО
+        // индекса).
+        let health = MemberHealthTable::new();
+        let index = UdpSupportIndex::new();
+        for (target, expected) in [
+            ("DIRECT", RouteOutcome::Direct),
+            ("REJECT", RouteOutcome::Reject),
+            ("ZAPRET", RouteOutcome::Zapret),
+            ("DIRECT-NO-ZAPRET", RouteOutcome::Direct),
+        ] {
+            let mut groups = GroupSet::default();
+            let chain = chain_with(target);
+            let mut md = udp_md_fixture();
+            let outcome = route_target_with(&chain, &mut groups, &health, 0, &mut md, &index);
+            assert_eq!(outcome, expected, "{target}");
+        }
+    }
+
+    #[test]
+    fn route_target_with_disable_udp_group_skips_to_fallthrough() {
+        // Группа с `disable-udp: true`: UDP-поток пропускает
+        // ЕДИНСТВЕННОЕ правило → фолбэк DIRECT (эталон: разбор
+        // продолжается; правил не осталось — интеграционный слой
+        // решает DIRECT). TCP-поток — та же группа БЕЗ пропуска.
+        let specs = [
+            GroupSpec::new("nogroup", GroupKind::Select, vec!["udp-node".to_owned()])
+                .with_disable_udp(true),
+        ];
+        let mut groups = GroupSet::compile(&specs).expect("groups compile");
+        let health = MemberHealthTable::new();
+        let index = UdpSupportIndex::build(&specs, [("udp-node".to_owned(), true)]);
+        let chain = gated_chain(&["nogroup"]);
+        let mut md = udp_md_fixture();
+        let outcome = route_target_with(&chain, &mut groups, &health, 0, &mut md, &index);
+        assert_eq!(outcome, RouteOutcome::Direct);
+        // TCP — гейт не консумируется: группа разворачивается.
+        let mut groups = GroupSet::compile(&specs).expect("groups compile");
+        let mut md = tcp_frame_meta(&test_key(4000));
+        let outcome = route_target_with(&chain, &mut groups, &health, 0, &mut md, &index);
+        assert_eq!(outcome, RouteOutcome::Proxy("udp-node".to_owned()));
+    }
+
+    #[test]
+    fn route_target_with_load_balance_asymmetry_rides_the_gate() {
+        // Точная асимметрия эталона (loadbalance.go:158-160):
+        // LoadBalance БЕЗ disable-udp разрешён НАСКОЛЬКО НЕ
+        // консумирует TCP-членов — UDP-поток проходит гейт; с
+        // `disable-udp: true` — пропускается. (Член ОДИН —
+        // детерминированная выборка.)
+        let health = MemberHealthTable::new();
+        let specs = [GroupSpec::new(
+            "lb",
+            GroupKind::LoadBalance,
+            vec!["tcp-a".to_owned()],
+        )];
+        let index = UdpSupportIndex::build(&specs, [("tcp-a".to_owned(), false)]);
+        let chain = gated_chain(&["lb"]);
+        let mut groups = GroupSet::compile(&specs).expect("groups compile");
+        let mut md = udp_md_fixture();
+        let outcome = route_target_with(&chain, &mut groups, &health, 0, &mut md, &index);
+        assert_eq!(
+            outcome,
+            RouteOutcome::Proxy("tcp-a".to_owned()),
+            "LB без флага: члены НЕ консумируются"
+        );
+        // С флагом — пропуск → фолбэк.
+        let specs = [
+            GroupSpec::new("lb", GroupKind::LoadBalance, vec!["tcp-a".to_owned()])
+                .with_disable_udp(true),
+        ];
+        let index = UdpSupportIndex::build(&specs, []);
+        let mut groups = GroupSet::compile(&specs).expect("groups compile");
+        let mut md = udp_md_fixture();
+        let outcome = route_target_with(&chain, &mut groups, &health, 0, &mut md, &index);
+        assert_eq!(outcome, RouteOutcome::Direct);
     }
 
     // ===== pump_tcp =====
