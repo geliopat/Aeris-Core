@@ -1243,6 +1243,84 @@ fn use_hosts_and_use_system_hosts_are_optional_bools() {
 }
 
 #[test]
+fn deferred_dns_keys_are_type_checked_per_reference() {
+    // D12 (D-66 п.5, владелец 30.12 Q5, срез 12-38): the nine deferred
+    // RawDNS keys (application stays deferred — the visible KeyDeferred
+    // warnings) are TYPE-CHECKED at the gate, parity with the reference
+    // decoder (config.go:222-251 types every field): correct shapes
+    // parse, null reads as NOT SET (D-66 п.1).
+    for source in [
+        "dns: {prefer-h3: true, fallback-lazy-query: true, direct-nameserver-follow-policy: true}",
+        "dns: {listen: ':53', cache-algorithm: lru}",
+        // listen/cache-algorithm: the empty string is the reference default.
+        "dns: {listen: '', cache-algorithm: ''}",
+        // uint boundary (0) and int semantics: negatives decode (the
+        // reference type is `int`), including beyond the i64 range for
+        // the `uint` field (as_i64 is None, as_u64 rides).
+        "dns: {ipv6-timeout: 0, listen-routing-mark: -1, cache-max-size: -1}",
+        "dns: {ipv6-timeout: 18446744073709551615, listen-routing-mark: 9223372036854775807}",
+        // proxy-server-nameserver-policy values are `any`.
+        "dns: {proxy-server-nameserver-policy: {node1.example: '192.0.2.53'}}",
+        "dns: {proxy-server-nameserver-policy: {node1.example: [tls://a.example, 53]}}",
+        "dns: {proxy-server-nameserver-policy: {node1.example: {inner: true}}}",
+        // null — NOT SET on all nine keys.
+        "dns: {prefer-h3: null, ipv6-timeout: null, listen: null, listen-routing-mark: null, fallback-lazy-query: null, cache-algorithm: null, cache-max-size: null, proxy-server-nameserver-policy: null, direct-nameserver-follow-policy: null}",
+    ] {
+        let document = parse(source);
+        document.check().expect("deferred key shape");
+        assert_eq!(document.original(), source);
+    }
+}
+
+#[test]
+fn deferred_dns_keys_junk_shapes_refuse_without_echoing_values() {
+    // D12: a junk shape refuses at the gate with the field identity only
+    // (the reference decoder refuses the same shapes at load —
+    // config.go:222-251).
+    for (source, path) in [
+        ("dns: {prefer-h3: 'false'}", "prefer-h3"),
+        ("dns: {prefer-h3: 53}", "prefer-h3"),
+        ("dns: {prefer-h3: ['a']}", "prefer-h3"),
+        ("dns: {fallback-lazy-query: 53}", "fallback-lazy-query"),
+        (
+            "dns: {direct-nameserver-follow-policy: 'true'}",
+            "direct-nameserver-follow-policy",
+        ),
+        ("dns: {listen: 53}", "listen"),
+        ("dns: {listen: {a: 1}}", "listen"),
+        ("dns: {cache-algorithm: true}", "cache-algorithm"),
+        // ipv6-timeout — `uint`: negatives, floats and strings refuse.
+        ("dns: {ipv6-timeout: -1}", "ipv6-timeout"),
+        ("dns: {ipv6-timeout: 1.5}", "ipv6-timeout"),
+        ("dns: {ipv6-timeout: '100'}", "ipv6-timeout"),
+        // listen-routing-mark / cache-max-size — `int`: strings, floats
+        // and lists refuse (negatives ACCEPT — see the test above).
+        ("dns: {listen-routing-mark: '0'}", "listen-routing-mark"),
+        ("dns: {listen-routing-mark: 1.5}", "listen-routing-mark"),
+        ("dns: {listen-routing-mark: [0]}", "listen-routing-mark"),
+        ("dns: {cache-max-size: '4096'}", "cache-max-size"),
+        ("dns: {cache-max-size: [4096]}", "cache-max-size"),
+        // proxy-server-nameserver-policy — a mapping only.
+        (
+            "dns: {proxy-server-nameserver-policy: 'x'}",
+            "proxy-server-nameserver-policy",
+        ),
+        (
+            "dns: {proxy-server-nameserver-policy: ['a']}",
+            "proxy-server-nameserver-policy",
+        ),
+        (
+            "dns: {proxy-server-nameserver-policy: 53}",
+            "proxy-server-nameserver-policy",
+        ),
+    ] {
+        let error = parse(source).check().expect_err("invalid deferred shape");
+        assert_eq!(error, Error::Shape(path.to_owned()));
+        assert_eq!(error.to_string(), format!("invalid structure at {path}"));
+    }
+}
+
+#[test]
 fn fake_ip_range_validated_only_in_fake_ip_mode() {
     // In fake-ip mode the reference parses fake-ip-range as a CIDR prefix.
     assert!(

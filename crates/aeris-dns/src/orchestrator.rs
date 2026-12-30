@@ -40,6 +40,28 @@ fn query_id() -> Result<u16, String> {
 pub type TlsConfigProvider =
     Arc<dyn Fn() -> Result<Arc<rustls::ClientConfig>, String> + Send + Sync>;
 
+/// Routing seam for grouped/rule-routed endpoints (D13, срез 12-38;
+/// parity tunnel/dns_dialer.go `DNSDialer`): the composition injects
+/// a router that builds the transport of an endpoint whose EFFECTIVE
+/// routing target ([`ResolverEndpoint::group`]) is a proxy-group
+/// name, a network-interface name or the respect-rules sentinel
+/// (`crate::policy::RESPECT_RULES_SENTINEL`, rule-chain routing).
+/// WITHOUT a router such endpoints fail closed — the routing intent
+/// is NEVER silently dropped to a direct dial (the reference dials
+/// through the adapter/interface/rules, never direct:
+/// dns_dialer.go:56-79).
+pub trait EndpointRouter: Send + Sync {
+    /// Build the transport for `ep` routed through `target` (a
+    /// group/interface name or the RULES sentinel). Fail closed on
+    /// anything the seam cannot route (e.g. QUIC over a session that
+    /// cannot carry datagrams) — the plan fails over.
+    fn transport_for(
+        &self,
+        ep: &ResolverEndpoint,
+        target: &str,
+    ) -> Result<Arc<dyn DnsTransport>, String>;
+}
+
 /// DNSSEC validation inputs for one answer (P3-B wiring): the raw wire
 /// image of the final message plus the off-path fetch endpoint. Both
 /// are required together — the pair is either present or absent, so an
@@ -90,6 +112,10 @@ pub struct OrchestratedResolver {
     /// (fail-closed) so the plan fails over. Synthetic layers (hosts,
     /// fake-ip, rcode) are config-driven and never validated.
     dnssec: bool,
+    /// Routing seam for grouped/rule-routed endpoints (D13, срез
+    /// 12-38): `None` — routed endpoints fail closed (the routing
+    /// intent is never silently dropped to a direct dial).
+    router: Option<Arc<dyn EndpointRouter>>,
 }
 
 impl OrchestratedResolver {
@@ -105,7 +131,18 @@ impl OrchestratedResolver {
             hosts_file: None,
             fake_ip_ttl: 1,
             dnssec: false,
+            router: None,
         }
+    }
+
+    /// Attach the routing seam for grouped/rule-routed endpoints
+    /// (D13, срез 12-38 — parity tunnel/dns_dialer.go): endpoints with
+    /// an effective routing target (a `#Группа` name or the
+    /// respect-rules sentinel) dial through it. Without the seam such
+    /// endpoints fail closed.
+    pub fn with_endpoint_router(mut self, router: Arc<dyn EndpointRouter>) -> Self {
+        self.router = Some(router);
+        self
     }
 
     /// Attach a Fake-IP engine (owner prod: enhanced-mode fake-ip,
@@ -495,6 +532,12 @@ impl OrchestratedResolver {
         qtype: Qtype,
         errors: &mut Vec<String>,
     ) -> Option<DnsResponse> {
+        // D13 routed endpoint (срез 12-38): the effective routing
+        // target rides the injected seam — the routing intent is
+        // never silently dropped to a direct dial.
+        if let Some(target) = ep.group.as_deref() {
+            return self.try_routed_endpoint(ep, target, name, qtype, errors);
+        }
         // Plain: UDP-first with TC=1 → TCP retry (reference parity).
         if ep.kind == EndpointKind::Plain {
             let ip: std::net::IpAddr = match ep.host.parse() {
@@ -615,6 +658,113 @@ impl OrchestratedResolver {
                 errors.push(format!("{}: {e}", ep.host));
                 None
             }
+        }
+    }
+
+    /// One routed endpoint execution (D13, срез 12-38): the transport
+    /// comes from the seam ([`EndpointRouter`]); the Plain kind keeps
+    /// the UDP-first TC=1 → TCP retry rule THROUGH THE SAME SEAM
+    /// (reference parity: dns/client.go truncation rule +
+    /// dns_dialer.go reuses one adapter for both legs). The encoding
+    /// discipline mirrors the direct paths (DO bit under the DNSSEC
+    /// gate; the plain EDNS0 encoding for Plain/Tcp).
+    fn try_routed_endpoint(
+        &mut self,
+        ep: &ResolverEndpoint,
+        target: &str,
+        name: &str,
+        qtype: Qtype,
+        errors: &mut Vec<String>,
+    ) -> Option<DnsResponse> {
+        let router = match self.router.as_ref() {
+            Some(router) => router,
+            None => {
+                // Fail closed: the routing intent is never silently
+                // dropped to a direct dial.
+                errors.push(format!(
+                    "{}: routed endpoint requires the router seam (fail-closed)",
+                    ep.host
+                ));
+                return None;
+            }
+        };
+        // DNS-SEC-1: fresh CSPRNG id; the TC retry reuses the same
+        // wire (and therefore the same id) — both legs verify against it.
+        let qid = match query_id() {
+            Ok(id) => id,
+            Err(e) => {
+                errors.push(format!("{}: {e}", ep.host));
+                return None;
+            }
+        };
+        let wire = match if self.dnssec {
+            wire::encode_query_do(qid, name, qtype)
+        } else if ep.kind == EndpointKind::Plain || ep.kind == EndpointKind::Tcp {
+            wire::encode_query_plain(qid, name, qtype)
+        } else {
+            wire::encode_query(qid, name, qtype)
+        } {
+            Ok(w) => w,
+            Err(e) => {
+                errors.push(format!("encode: {e}"));
+                return None;
+            }
+        };
+        let transport = match router.transport_for(ep, target) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("{}: {e}", ep.host));
+                return None;
+            }
+        };
+        let mut raw = match transport.query(&wire) {
+            Ok(raw) => raw,
+            Err(e) => {
+                errors.push(format!("{}: {e}", ep.host));
+                return None;
+            }
+        };
+        let mut resp = match Self::parse_verified(&raw, &wire, name, qtype) {
+            Ok(resp) => resp,
+            Err(e) => {
+                errors.push(format!("{}: {e}", ep.host));
+                return None;
+            }
+        };
+        // Plain over the seam: TC=1 → TCP retry through the same seam.
+        if resp.truncated && ep.kind == EndpointKind::Plain {
+            let tcp_ep = ResolverEndpoint {
+                kind: EndpointKind::Tcp,
+                host: ep.host.clone(),
+                port: Some(ep.port.unwrap_or(53)),
+                group: ep.group.clone(),
+                params: ep.params.clone(),
+            };
+            let retried = router
+                .transport_for(&tcp_ep, target)
+                .and_then(|tcp| tcp.query(&wire).map_err(|e| e.to_string()))
+                .and_then(|final_raw| {
+                    Self::parse_verified(&final_raw, &wire, name, qtype).map(|r| (final_raw, r))
+                });
+            match retried {
+                Ok((final_raw, retried_resp)) => {
+                    raw = final_raw;
+                    resp = retried_resp;
+                }
+                Err(e) => {
+                    errors.push(format!("{}: {e}", ep.host));
+                    return None;
+                }
+            }
+        }
+        let fetcher = self.dnssec_fetcher(ep);
+        let inputs = fetcher
+            .as_ref()
+            .map(|f| (raw.as_slice(), f as &dyn DnssecFetcher));
+        match ep.kind {
+            EndpointKind::Plain => self.accept_response(resp, inputs, name, qtype, "plain", errors),
+            EndpointKind::Tcp => self.accept_response(resp, inputs, name, qtype, "tcp", errors),
+            _ => self.accept_response(resp, inputs, name, qtype, &ep.host, errors),
         }
     }
 
@@ -775,6 +925,7 @@ impl OrchestratedResolver {
             bootstrap: self.bootstrap.clone(),
             tls: self.tls.clone(),
             endpoint: ep.clone(),
+            router: self.router.clone(),
         })
     }
 
@@ -793,7 +944,11 @@ impl OrchestratedResolver {
                 host: addr.to_string(),
                 port: Some(port),
                 group: None,
+                params: std::collections::BTreeMap::new(),
             },
+            // The system/dhcp expansion never carries a routing target
+            // (D13): the seam is irrelevant for the plain fetch.
+            router: None,
         })
     }
 
@@ -815,6 +970,14 @@ fn build_transport_for(
     tls: &TlsConfigProvider,
     ep: &ResolverEndpoint,
 ) -> Result<Arc<dyn DnsTransport>, OrchestratorError> {
+    // Routed endpoints never build direct transports (D13, срез
+    // 12-38): the router seam owns their transport construction;
+    // fail closed if ever reached.
+    if ep.group.is_some() {
+        return Err(OrchestratorError::AllEndpointsFailed(
+            "routed endpoint requires the router seam".into(),
+        ));
+    }
     match &ep.kind {
         EndpointKind::Plain => {
             let ip: std::net::IpAddr = ep
@@ -888,6 +1051,10 @@ struct EndpointFetcher {
     bootstrap: BootstrapResolver,
     tls: TlsConfigProvider,
     endpoint: ResolverEndpoint,
+    /// Routing seam clone (D13, срез 12-38): a grouped endpoint routes
+    /// its off-path fetch through the seam; `None` — a grouped fetch
+    /// fails closed.
+    router: Option<Arc<dyn EndpointRouter>>,
 }
 
 impl EndpointFetcher {
@@ -895,23 +1062,62 @@ impl EndpointFetcher {
     /// plain UDP endpoints (the reference parity rule; encrypted and
     /// TCP transports never truncate).
     fn query_roundtrip(&self, wire: &[u8]) -> Result<Vec<u8>, DnssecFetchError> {
-        let transport = build_transport_for(&self.bootstrap, &self.tls, &self.endpoint)
-            .map_err(|e| DnssecFetchError(e.to_string()))?;
+        // D13: grouped endpoints route through the seam; direct
+        // endpoints build their transport as before.
+        let transport: Arc<dyn DnsTransport> = match self.endpoint.group.as_deref() {
+            Some(target) => {
+                let router = self.router.as_ref().ok_or_else(|| {
+                    DnssecFetchError(
+                        "routed endpoint requires the router seam (fail-closed)".to_owned(),
+                    )
+                })?;
+                router
+                    .transport_for(&self.endpoint, target)
+                    .map_err(DnssecFetchError)?
+            }
+            None => build_transport_for(&self.bootstrap, &self.tls, &self.endpoint)
+                .map_err(|e| DnssecFetchError(e.to_string()))?,
+        };
         let mut raw = transport
             .query(wire)
             .map_err(|e| DnssecFetchError(e.to_string()))?;
         // TC bit (RFC 1035 §4.1.1): flags byte 2, bit 0x02.
         let truncated = raw.len() >= 4 && raw[2] & 0x02 != 0;
         if truncated && self.endpoint.kind == EndpointKind::Plain {
-            let ip: std::net::IpAddr = self
-                .endpoint
-                .host
-                .parse::<std::net::IpAddr>()
-                .map_err(|e| DnssecFetchError(e.to_string()))?;
-            let addr = std::net::SocketAddr::new(ip, self.endpoint.port.unwrap_or(53));
-            raw = TcpTransport { addr }
-                .query(wire)
-                .map_err(|e| DnssecFetchError(e.to_string()))?;
+            // The retry leg mirrors the primary routing (D13): grouped
+            // → through the seam (Tcp clone), direct → TcpTransport.
+            match self.endpoint.group.as_deref() {
+                Some(target) => {
+                    let router = self.router.as_ref().ok_or_else(|| {
+                        DnssecFetchError(
+                            "routed endpoint requires the router seam (fail-closed)".to_owned(),
+                        )
+                    })?;
+                    let tcp_ep = ResolverEndpoint {
+                        kind: EndpointKind::Tcp,
+                        host: self.endpoint.host.clone(),
+                        port: Some(self.endpoint.port.unwrap_or(53)),
+                        group: self.endpoint.group.clone(),
+                        params: self.endpoint.params.clone(),
+                    };
+                    raw = router
+                        .transport_for(&tcp_ep, target)
+                        .map_err(DnssecFetchError)?
+                        .query(wire)
+                        .map_err(|e| DnssecFetchError(e.to_string()))?;
+                }
+                None => {
+                    let ip: std::net::IpAddr = self
+                        .endpoint
+                        .host
+                        .parse::<std::net::IpAddr>()
+                        .map_err(|e| DnssecFetchError(e.to_string()))?;
+                    let addr = std::net::SocketAddr::new(ip, self.endpoint.port.unwrap_or(53));
+                    raw = TcpTransport { addr }
+                        .query(wire)
+                        .map_err(|e| DnssecFetchError(e.to_string()))?;
+                }
+            }
         }
         Ok(raw)
     }
@@ -951,7 +1157,7 @@ impl DnssecFetcher for EndpointFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{DnsPolicy, RawDnsConfig};
+    use crate::policy::{DnsPolicy, RESPECT_RULES_SENTINEL, RawDnsConfig};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn dead_tls() -> TlsConfigProvider {
@@ -1139,6 +1345,7 @@ mod tests {
             host: "dns.example".to_owned(),
             port: None,
             group: None,
+            params: Default::default(),
         };
         let plan = ResolutionPlan::Chain(vec![ep], vec![], false);
         let err = res
@@ -1184,6 +1391,7 @@ mod tests {
             host: String::new(),
             port: None,
             group: None,
+            params: Default::default(),
         };
         let resp = res
             .resolve(
@@ -1202,6 +1410,7 @@ mod tests {
             host: String::new(),
             port: None,
             group: None,
+            params: Default::default(),
         };
         let resp2 = res2
             .resolve(
@@ -1300,6 +1509,7 @@ mod tests {
             host: "127.0.0.1".to_owned(),
             port: Some(port),
             group: None,
+            params: Default::default(),
         };
         let resp = res
             .resolve(
@@ -1417,6 +1627,7 @@ mod tests {
             host: "127.0.0.1".to_owned(),
             port: Some(1),
             group: None,
+            params: Default::default(),
         };
         let err = res
             .resolve(
@@ -1426,6 +1637,186 @@ mod tests {
             )
             .expect_err("closed port must fail");
         assert!(matches!(err, OrchestratorError::AllEndpointsFailed(_)));
+    }
+
+    // --- D13 routing seam (срез 12-38) --------------------------------
+
+    /// Seam transport mock: answers every query with an A record echoed
+    /// from the query wire (id/question parity); optionally sets the TC
+    /// bit (RFC 1035 §4.1.1) to exercise the TCP retry leg.
+    struct SeamTransport {
+        truncate: bool,
+    }
+
+    impl DnsTransport for SeamTransport {
+        fn query(&self, wire: &[u8]) -> Result<Vec<u8>, crate::transports::DnsTransportError> {
+            let mut resp =
+                mock_a_response(wire, None, None, std::net::Ipv4Addr::new(142, 250, 10, 1));
+            if self.truncate {
+                // Flags byte 2, bit 0x02 — TC set.
+                resp[2] |= 0x02;
+            }
+            Ok(resp)
+        }
+
+        fn describe(&self) -> String {
+            "seam-mock".to_owned()
+        }
+    }
+
+    /// Seam router mock: records every (target, kind) request and hands
+    /// out `SeamTransport`s. With `truncate_first` the FIRST transport
+    /// truncates (the retry leg then asks again with a Tcp clone).
+    struct SeamRouter {
+        log: Arc<std::sync::Mutex<Vec<(String, EndpointKind)>>>,
+        calls: Arc<std::sync::Mutex<usize>>,
+        truncate_first: bool,
+    }
+
+    impl EndpointRouter for SeamRouter {
+        fn transport_for(
+            &self,
+            ep: &ResolverEndpoint,
+            target: &str,
+        ) -> Result<Arc<dyn DnsTransport>, String> {
+            self.log
+                .lock()
+                .expect("seam log")
+                .push((target.to_owned(), ep.kind.clone()));
+            let n = {
+                let mut c = self.calls.lock().expect("seam calls");
+                *c += 1;
+                *c
+            };
+            Ok(Arc::new(SeamTransport {
+                truncate: self.truncate_first && n == 1,
+            }))
+        }
+    }
+
+    /// D13 invariant: a routing target is NEVER silently dropped to a
+    /// direct dial — without the seam the endpoint fails closed.
+    #[test]
+    fn routed_endpoint_fails_closed_without_router() {
+        let mut res = dead_resolver();
+        let ep = ResolverEndpoint {
+            kind: EndpointKind::Plain,
+            host: "1.1.1.1".to_owned(),
+            port: Some(53),
+            group: Some(RESPECT_RULES_SENTINEL.to_owned()),
+            params: Default::default(),
+        };
+        let err = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                "www.example",
+                Qtype::A,
+            )
+            .expect_err("fail-closed without the seam");
+        match err {
+            OrchestratorError::AllEndpointsFailed(msg) => {
+                assert!(msg.contains("router seam"), "{msg}");
+            }
+            other => panic!("unexpected error shape: {other:?}"),
+        }
+    }
+
+    /// The seam answers a grouped endpoint: the transport comes from
+    /// the router, the target is the effective routing name.
+    #[test]
+    fn routed_endpoint_answers_through_seam() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let router = SeamRouter {
+            log: Arc::clone(&log),
+            calls: Arc::new(std::sync::Mutex::new(0)),
+            truncate_first: false,
+        };
+        let mut res = dead_resolver().with_endpoint_router(Arc::new(router));
+        let ep = ResolverEndpoint {
+            kind: EndpointKind::Plain,
+            host: "1.1.1.1".to_owned(),
+            port: Some(53),
+            group: Some("RU".to_owned()),
+            params: Default::default(),
+        };
+        let resp = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                "www.example",
+                Qtype::A,
+            )
+            .expect("seam answer");
+        assert_eq!(resp.answers.len(), 1);
+        let log = log.lock().expect("seam log");
+        assert_eq!(log.as_slice(), &[("RU".to_owned(), EndpointKind::Plain)]);
+    }
+
+    /// Plain-over-seam keeps the TC=1 → TCP retry rule THROUGH THE SAME
+    /// SEAM (reference parity: dns_dialer.go reuses one adapter for both
+    /// legs; the retry leg rides a Tcp clone of the same target).
+    #[test]
+    fn routed_plain_tc_retry_through_seam() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let router = SeamRouter {
+            log: Arc::clone(&log),
+            calls: Arc::new(std::sync::Mutex::new(0)),
+            truncate_first: true,
+        };
+        let mut res = dead_resolver().with_endpoint_router(Arc::new(router));
+        let ep = ResolverEndpoint {
+            kind: EndpointKind::Plain,
+            host: "1.1.1.1".to_owned(),
+            port: Some(53),
+            group: Some(RESPECT_RULES_SENTINEL.to_owned()),
+            params: Default::default(),
+        };
+        let resp = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                "www.example",
+                Qtype::A,
+            )
+            .expect("retry answer");
+        assert_eq!(resp.answers.len(), 1);
+        let log = log.lock().expect("seam log");
+        assert_eq!(
+            log.as_slice(),
+            &[
+                (RESPECT_RULES_SENTINEL.to_owned(), EndpointKind::Plain),
+                (RESPECT_RULES_SENTINEL.to_owned(), EndpointKind::Tcp),
+            ]
+        );
+    }
+
+    /// Regression: direct endpoints (no routing target) NEVER touch the
+    /// seam — the injected router must not intercept plain dials.
+    #[test]
+    fn direct_endpoint_bypasses_seam() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let router = SeamRouter {
+            log: Arc::clone(&log),
+            calls: Arc::new(std::sync::Mutex::new(0)),
+            truncate_first: false,
+        };
+        let mut res = dead_resolver().with_endpoint_router(Arc::new(router));
+        // Tcp on the closed discard port fails fast; the seam must stay
+        // untouched (the failure comes from the direct path).
+        let ep = ResolverEndpoint {
+            kind: EndpointKind::Tcp,
+            host: "127.0.0.1".to_owned(),
+            port: Some(1),
+            group: None,
+            params: Default::default(),
+        };
+        let err = res
+            .resolve(
+                &ResolutionPlan::Chain(vec![ep], vec![], false),
+                "www.example",
+                Qtype::A,
+            )
+            .expect_err("closed port fails");
+        assert!(matches!(err, OrchestratorError::AllEndpointsFailed(_)));
+        assert!(log.lock().expect("seam log").is_empty());
     }
 
     // --- P3-B dnssec gate wiring (D-51) ---
@@ -1600,6 +1991,7 @@ mod tests {
             host: "127.0.0.1".to_owned(),
             port: Some(port),
             group: None,
+            params: Default::default(),
         }
     }
 
@@ -1718,6 +2110,7 @@ mod tests {
             host: String::new(),
             port: None,
             group: None,
+            params: Default::default(),
         };
         let resp = res
             .resolve(

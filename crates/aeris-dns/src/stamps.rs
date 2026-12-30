@@ -20,10 +20,16 @@ use crate::policy::{EndpointKind, PolicyError, ResolverEndpoint};
 /// hints (ignored for resolution, preserved for diagnostics).
 pub fn parse_stamp(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
     let raw = raw.trim();
-    // Strip #Группа suffix first (group name may contain '?').
-    let (base, group) = match raw.split_once('#') {
-        Some((b, g)) if !g.trim().is_empty() => (b.trim(), Some(g.trim().to_owned())),
-        _ => (raw, None),
+    // Strip the fragment suffix first (group name may contain '?');
+    // the fragment grammar is SHARED with parse_endpoint (D13, срез
+    // 12-38 — the module invariant «policy routing treats both
+    // identically»: `&`-split, k=v params, last bare token wins).
+    let (base, group, params) = match raw.split_once('#') {
+        Some((b, g)) => {
+            let (group, params) = crate::policy::split_fragment(g.trim());
+            (b.trim(), group, params)
+        }
+        None => (raw, None, std::collections::BTreeMap::new()),
     };
     // Strip query string.
     let base = base.split(['?', '#']).next().unwrap_or(base).trim();
@@ -49,6 +55,7 @@ pub fn parse_stamp(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
                 host: base.to_owned(),
                 port: None,
                 group,
+                params,
             });
         }
         return Err(PolicyError::BadEndpoint(raw.to_owned()));
@@ -71,6 +78,7 @@ pub fn parse_stamp(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
         host,
         port,
         group,
+        params,
     })
 }
 
@@ -110,5 +118,21 @@ mod tests {
         assert!(parse_stamp("ftp://x").is_err());
         assert!(parse_stamp("https://").is_err());
         assert!(parse_stamp("").is_err());
+    }
+
+    #[test]
+    fn fragment_grammar_shared_with_policy() {
+        // Module invariant: stamps and policy routing treat the
+        // `#`-fragment identically (D13, срез 12-38 — shared
+        // `split_fragment`: `&`-split, last bare token wins, k=v
+        // params with SplitN(s, "=", 2) parity).
+        let a = parse_stamp("dns+https://dns.example/dns-query#A&B&ip=1.2.3.4").expect("parse");
+        let b = crate::policy::parse_endpoint("https://dns.example/dns-query#A&B&ip=1.2.3.4")
+            .expect("parse");
+        assert_eq!(a.group, b.group);
+        assert_eq!(a.params, b.params);
+        // Empty trailing token resets the name (shared edge case).
+        let e = parse_stamp("tls://1.1.1.1#RU&").expect("parse");
+        assert_eq!(e.group, None);
     }
 }

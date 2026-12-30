@@ -39,11 +39,14 @@ pub use bootstrap::{BootstrapAddress, BootstrapError, BootstrapResolver, resolve
 pub use dhcp::{DHCP_TIMEOUT, DHCP_TTL, DhcpError, DhcpResolver};
 pub use ech::{EchResolveError, resolve_ech_config, resolve_ech_config_over};
 pub use hosts_file::{CACHE_MAX_AGE, HostsFile, system_hosts_enabled};
-pub use orchestrator::{OrchestratedResolver, OrchestratorError, TlsConfigProvider};
+pub use orchestrator::{
+    EndpointRouter, OrchestratedResolver, OrchestratorError, TlsConfigProvider,
+};
 pub use platform::{AdapterInfo, PlatformError};
 pub use policy::{
     DEFAULT_FAKE_IP_RANGE, DnsMode, DnsPolicy, EndpointKind, FallbackFilter, HostValue,
-    PolicyError, PolicyRule, RawDnsConfig, ResolutionPlan, ResolverEndpoint, parse_endpoint,
+    PolicyError, PolicyRule, RESPECT_RULES_SENTINEL, RawDnsConfig, ResolutionPlan,
+    ResolverEndpoint, parse_endpoint,
 };
 pub use quic_sniff::{INITIAL_SALT, QuicInitialInfo, QuicSniffError, sniff_quic_initial};
 pub use rebind::{RebindGuard, guard_response, is_private_addr};

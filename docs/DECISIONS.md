@@ -1585,3 +1585,51 @@ Kill Switch (C.5b) и D-51/D-55. Маршрутная преграда (C.7d)
   (`ValidAndSplitDomain` — ведущий/хвостовой пробел), Aeris тримит и принимает.
 - **Документирование**: модуль-доки `dns_config.rs`/aeris-config, PARITY §4
   (пункт 4), CONFIG-IMPLEMENTATION, STATUS.
+### D-66 п.5 — Q5: D12 тип-чек отложенных DNS-ключей + D13 DNS
+через группу (срез 12-38)
+
+- **Решение владельца 30.12 (Q5)**: девять отложенных RawDNS-
+  ключей (нет слота в `RawDnsConfig` — видимые KeyDeferred-
+  предупреждения остаются) получают ТИП-ЧЕК в гейте aeris-
+  config по паритету с эталонным декодером (конструктор
+  RawDNS проверяет тип каждого поля, config.go:222-251):
+  мусорная форма отказывает на загрузке в обоих ядрах вместо
+  тихого проезда. **Толкование Q5 (ПРЕДПОЛОЖЕНИЕ оркестратора,
+  помечено по AGENTS §5)**: «D12 тип-чек сейчас, применение
+  отложено с предупреждением».
+- **Девять ключей**: `prefer-h3` / `fallback-lazy-query` /
+  `direct-nameserver-follow-policy` (bool), `listen` /
+  `cache-algorithm` (string), `ipv6-timeout` (uint — включая
+  диапазон (i64::MAX, u64::MAX], где `as_i64` даёт None),
+  `listen-routing-mark` / `cache-max-size` (int —
+  отрицательные декодируются, паритет эталонного `int`),
+  `proxy-server-nameserver-policy` (mapping; значения —
+  `any`). Null читается как NOT SET (D-66 п.1).
+- **D13 — DNS через группу** (фрагментная грамматика +
+  сенинал + шов): грамматика фрагмента ТОЧНО как эталон
+  (`parseNameServer`, config.go:1215-1226): сплит по `&`;
+  голый токен → группа (последний побеждает, вкл. краевой
+  `#RU&` → пусто); `k=v` → params (`SplitN(s, "=", 2)`-
+  паритет: `a=b=c` → ключ `a`, значение `b=c`); params
+  хранятся в `ResolverEndpoint` (дедуп-паритет:
+  `NameServer.Equal` сравнивает Params, resolver.go:438).
+  Сенинал `RULES` (`RESPECT_RULES_SENTINEL`, паритет
+  tunnel/dns_dialer.go:18) запекается в `ep.group` на
+  `from_config` — паритет call-sites `parseNameServer`:
+  nameserver/fallback/policy — ДА (`cfg.RespectRules`,
+  config.go:1441-1451); direct-nameserver/proxy-списки —
+  НЕТ (`false`, config.go:1453-1464). Шов — тип
+  `EndpointRouter` БЕЗ зависимостей в aeris-dns (прецедент
+  `TlsConfigProvider`); реализация + проводка в aeris-core
+  (срез 12-38b). Групповой эндпоинт БЕЗ роутера = FAIL-
+  CLOSED (тихий прямой диал = дефект). DoQ через группу —
+  честный отказ (quinn требует реальный сокет).
+- **Кросс-гейты**: :1423-1425 (respect-rules + пустой
+  proxy-server-nameserver → отказ) — в маппер (прецедент
+  D9), срез 12-38b.
+- **Находки (следующий раунд владельца, ВНЕ D13)**: второй
+  кросс-гейт config.go:1460-1462 — непустой
+  `proxy-server-nameserver-policy` + пустой
+  `proxy-server-nameserver` → отказ эталона; в Aeris оба
+  ключа отложены (инертны) — гейт неприменим до их
+  применения.

@@ -55,9 +55,17 @@
 //!   direct-nameserver-follow-policy) ride
 //!   [`DnsWarning::KeyDeferred`] (the 11-1a deferral discipline: the
 //!   key identity is schema vocabulary — never the value); a later
-//!   runtime slice consumes them. Unknown keys are ignored (the house
-//!   schema pattern — the aeris-reload R28 vector; Mihomo yaml
-//!   parity).
+//!   runtime slice consumes them. TYPE-CHECK (D12, D-66 п.5, срез
+//!   12-38): the nine keys that had no structural check (prefer-h3,
+//!   ipv6-timeout, listen, listen-routing-mark, fallback-lazy-query,
+//!   cache-algorithm, cache-max-size, proxy-server-nameserver-policy,
+//!   direct-nameserver-follow-policy) now ride the aeris-config gate
+//!   type-check — parity with the reference decoder, which types
+//!   every RawDNS field (config.go:222-251): a junk shape refuses at
+//!   load in both cores instead of riding silently. APPLICATION stays
+//!   deferred (Q5 — the interpretation is REPORTED in the slice
+//!   record). Unknown keys are ignored (the house schema pattern —
+//!   the aeris-reload R28 vector; Mihomo yaml parity).
 //! - The reference `fallback-filter.geosite` is deprecated upstream
 //!   (config.go:1608-1609 logs the replacement warning); Aeris keeps
 //!   the gate shape and reports the deferral instead of materialising.

@@ -1484,6 +1484,54 @@ impl ConfigDocument {
             }
             check_nameserver_policy(dns)?;
             check_fallback_filter(dns)?;
+            // D12 (D-66 п.5, владелец 30.12 Q5, срез 12-38): the nine
+            // deferred RawDNS keys (no RawDnsConfig slot — the visible
+            // KeyDeferred warnings stay) are TYPE-CHECKED here, parity
+            // with the reference decoder, which type-checks every
+            // RawDNS field (config.go:222-251): a junk shape refuses
+            // at load in both cores instead of riding silently. Null
+            // reads as NOT SET (D-66 п.1). Application stays deferred
+            // (Q5 — the interpretation is REPORTED in the slice record).
+            for field in [
+                "prefer-h3",
+                "fallback-lazy-query",
+                "direct-nameserver-follow-policy",
+            ] {
+                optional_bool_field(dns, field)?;
+            }
+            for field in ["listen", "cache-algorithm"] {
+                optional_string_field(dns, field)?;
+            }
+            // ipv6-timeout: the reference type is `uint` (config.go:226;
+            // 64-bit on the supported platforms) — any non-negative
+            // integer decodes, including the (i64::MAX, u64::MAX] range
+            // where `as_i64` is None; floats/strings/negatives refuse.
+            if dns.get("ipv6-timeout").is_some_and(|value| {
+                !value.is_null()
+                    && value.as_i64().is_none_or(|number| number < 0)
+                    && value.as_u64().is_none()
+            }) {
+                return Err(shape("ipv6-timeout"));
+            }
+            // listen-routing-mark / cache-max-size: the reference type
+            // is `int` — any integer decodes (negatives included).
+            for field in ["listen-routing-mark", "cache-max-size"] {
+                if dns
+                    .get(field)
+                    .is_some_and(|value| !value.is_null() && value.as_i64().is_none())
+                {
+                    return Err(shape(field));
+                }
+            }
+            // proxy-server-nameserver-policy: the reference type is
+            // `*orderedmap.OrderedMap[string, any]` — a present value
+            // must be a mapping; the values are `any` (no value check).
+            if dns
+                .get("proxy-server-nameserver-policy")
+                .is_some_and(|value| !value.is_null() && !value.is_object())
+            {
+                return Err(shape("proxy-server-nameserver-policy"));
+            }
         }
         check_hosts(root)?;
         // RawProfile: store-selected and store-fake-ip are optional booleans.

@@ -5757,3 +5757,35 @@ DPI/TUN/DNS в воркер + WinDivert-доставка + CoreRoot-интегр
   aeris-config 78+32, aeris-dns 185 lib — все зелёные;
   fmt/clippy -D warnings/check_docs/deny — ok).
 - **Дальше:** 12-38 D12 тип-чек + D13 DNS-через-группу (Q5).
+## 30.12.2026 — 12-38a: D12 тип-чек отложенных DNS-ключей +
+D13 слой aeris-dns (D-66 п.5)
+
+- **Что сделано:** D12 — девять отложенных RawDNS-ключей
+  получают тип-чек в гейте aeris-config (паритет
+  RawDNS-декодера, config.go:222-251): три bool + два
+  string + `ipv6-timeout` (uint, включая диапазон
+  (i64::MAX, u64::MAX]) + `listen-routing-mark`/
+`cache-max-size` (int) + `proxy-server-nameserver-policy`
+  (mapping); принимающий и отказной тесты с точными путями.
+  D13 (слой aeris-dns): фрагментная грамматика `&`/`k=v`
+  ТОЧНО как эталон (паритет `parseNameServer`
+  config.go:1215-1226) в `parse_endpoint` + `parse_stamp`
+  (общая функция `split_fragment`); params в
+  `ResolverEndpoint` (дедуп-паритет `NameServer.Equal`,
+  resolver.go:438); сенинал `RULES` запекается в `ep.group`
+  на `from_config` (nameserver/fallback/policy — ДА;
+  direct-nameserver — НЕТ, паритет config.go:1453-1464);
+  шов `EndpointRouter` (тип без зависимостей, прецедент
+  `TlsConfigProvider`) + маршрутизация в оркестраторе (вкл.
+  TC-ретрай и DNSSEC-фетчер через шов) + FAIL-CLOSED без
+  роутера.
+- **Разделение (решение оркестратора):** реализация диала
+  через группу + проводка + кросс-гейт :1423-1425 — срез
+  12-38b (aeris-core).
+- **Находка (следующий раунд владельца):** кросс-гейт
+  config.go:1460-1462 (proxy-server-nameserver-policy +
+  пустой proxy-server-nameserver) — вне объёма D13.
+- **Проверено:** гейты 5/5 (aeris-dns 196 lib, aeris-config
+  80+5, aeris-core 667 lib + интеграционные — все зелёные;
+  fmt/clippy -D warnings/check_docs/deny — ok).
+- **Дальше:** 12-38b диал через группу (aeris-core).

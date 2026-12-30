@@ -19,9 +19,62 @@ pub struct ResolverEndpoint {
     pub host: String,
     /// Optional port (443 for DoH https, 853 for DoT).
     pub port: Option<u16>,
-    /// Optional `#Группа` suffix — proxy group routing hint (DNS-02
-    /// `#группа` form); resolution through that group is stage 9 wiring.
+    /// The EFFECTIVE routing target (D13, срез 12-38): the explicit
+    /// `#Группа` fragment name, or [`RESPECT_RULES_SENTINEL`] when
+    /// `respect-rules` is on and no explicit name rides (the reference
+    /// bakes the sentinel at parse time, config.go:1293-1295). `None`
+    /// — a direct dial. The orchestrator routes `Some` targets through
+    /// the injected [`crate::orchestrator::EndpointRouter`] seam (the
+    /// reference `DNSDialer` counterpart); WITHOUT the seam such
+    /// endpoints fail closed — the routing intent is never silently
+    /// dropped to a direct dial.
     pub group: Option<String>,
+    /// The `#`-fragment `k=v` parameters (D13, срез 12-38 — parity
+    /// `NameServer.Params`, resolver.go:425; grammar config.go:1215-
+    /// 1226: `&`-split tokens, `SplitN(s, "=", 2)`). Parsed and kept
+    /// on the typed model (the reference dedup compares Params —
+    /// resolver.go:438); transport consumption of the parameters is a
+    /// later slice (recorded in the срез 12-38 журнал).
+    pub params: std::collections::BTreeMap<String, String>,
+}
+
+/// The respect-rules routing sentinel (parity tunnel/dns_dialer.go:18
+/// `DnsRespectRules = "RULES"`, срез 12-38 / D13): an endpoint whose
+/// effective routing target is this sentinel is routed through the
+/// rule chain instead of a group/interface name. The reference match
+/// is EXACT (`proxyName == DnsRespectRules`) — a group literally
+/// named otherwise never rides rules.
+pub const RESPECT_RULES_SENTINEL: &str = "RULES";
+
+/// Fragment grammar parity (`parseNameServer`, config.go:1215-1226;
+/// срез 12-38 / D13): the `#`-fragment splits on `&`; a bare token (no
+/// `=`) sets the routing name — the LAST bare token wins and an empty
+/// token resets it (Go string semantics: `#RU&` reads as no group,
+/// `#&RU` as `RU`); `k=v` tokens ride as params (`SplitN(s, "=", 2)`
+/// parity: `a=b=c` → key `a`, value `b=c`; the last value wins per
+/// key). An empty routing name normalizes to `None` — the reference
+/// `""` reads as no group (the direct dial or the respect-rules
+/// sentinel downstream, config.go:1293-1295).
+pub(crate) fn split_fragment(
+    fragment: &str,
+) -> (Option<String>, std::collections::BTreeMap<String, String>) {
+    let mut name: Option<String> = None;
+    let mut params = std::collections::BTreeMap::new();
+    for token in fragment.split('&') {
+        match token.split_once('=') {
+            Some((key, value)) => {
+                params.insert(key.to_owned(), value.to_owned());
+            }
+            None => {
+                name = if token.is_empty() {
+                    None
+                } else {
+                    Some(token.to_owned())
+                }
+            }
+        }
+    }
+    (name, params)
 }
 
 /// Endpoint transport kind. Mirrors the mihomo `parseNameServer` scheme
@@ -80,10 +133,14 @@ pub enum PolicyError {
 /// `url.Parse`); `dhcp://system` is the legacy system alias.
 pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
     let raw = raw.trim();
-    // Strip the `#Группа` routing suffix.
-    let (base, group) = match raw.split_once('#') {
-        Some((b, g)) if !g.trim().is_empty() => (b.trim(), Some(g.trim().to_owned())),
-        _ => (raw, None),
+    // Strip the `#Группа` routing suffix (D13 fragment grammar —
+    // `&`-split, k=v params; срез 12-38).
+    let (base, group, params) = match raw.split_once('#') {
+        Some((b, g)) => {
+            let (group, params) = split_fragment(g.trim());
+            (b.trim(), group, params)
+        }
+        None => (raw, None, std::collections::BTreeMap::new()),
     };
     // Bare `system` (parsePureDNSServer maps it to `system://`).
     if base == "system" || base == "system://" {
@@ -92,6 +149,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             host: String::new(),
             port: None,
             group,
+            params,
         });
     }
     if let Some(rest) = base.strip_prefix("https://") {
@@ -102,6 +160,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             host,
             port: Some(port.unwrap_or(443)),
             group,
+            params,
         });
     }
     if let Some(rest) = base.strip_prefix("http://") {
@@ -112,6 +171,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             host,
             port: Some(port.unwrap_or(80)),
             group,
+            params,
         });
     }
     if let Some(rest) = base
@@ -125,6 +185,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             host,
             port: Some(port.unwrap_or(853)),
             group,
+            params,
         });
     }
     if let Some(rest) = base.strip_prefix("quic://") {
@@ -135,6 +196,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             host,
             port: Some(port.unwrap_or(853)),
             group,
+            params,
         });
     }
     if let Some(rest) = base.strip_prefix("udp://") {
@@ -154,6 +216,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             host,
             port: Some(port.unwrap_or(53)),
             group,
+            params,
         });
     }
     if let Some(rest) = base.strip_prefix("tcp://") {
@@ -168,6 +231,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             host,
             port: Some(port.unwrap_or(53)),
             group,
+            params,
         });
     }
     if let Some(rest) = base.strip_prefix("dhcp://") {
@@ -180,6 +244,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
                 host: String::new(),
                 port: None,
                 group,
+                params,
             });
         }
         if iface.is_empty() {
@@ -190,6 +255,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             host: String::new(),
             port: None,
             group,
+            params,
         });
     }
     if let Some(rest) = base.strip_prefix("rcode://") {
@@ -207,6 +273,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             host: String::new(),
             port: None,
             group,
+            params,
         });
     }
     // ts/tailscale, et/easytier: outside the Aeris parity contract —
@@ -218,6 +285,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ResolverEndpoint, PolicyError> {
             host: base.to_owned(),
             port: Some(53),
             group,
+            params,
         });
     }
     Err(PolicyError::BadEndpoint(raw.to_owned()))
@@ -365,13 +433,18 @@ impl Default for DnsPolicy {
 pub const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
 
 /// Mihomo dedups identical nameserver entries (`slices.ContainsFunc`
-/// on `NameServer.Equal`); Aeris equivalence key: (kind, host, port,
-/// group). First occurrence wins, order preserved.
+/// on `NameServer.Equal`, resolver.go:429-443); Aeris equivalence key:
+/// (kind, host, port, group, params). First occurrence wins, order
+/// preserved.
 fn dedup_endpoints(list: Vec<ResolverEndpoint>) -> Vec<ResolverEndpoint> {
     let mut out: Vec<ResolverEndpoint> = Vec::with_capacity(list.len());
     for ep in list {
         let dup = out.iter().any(|o| {
-            o.kind == ep.kind && o.host == ep.host && o.port == ep.port && o.group == ep.group
+            o.kind == ep.kind
+                && o.host == ep.host
+                && o.port == ep.port
+                && o.group == ep.group
+                && o.params == ep.params
         });
         if !dup {
             out.push(ep);
@@ -478,13 +551,27 @@ impl DnsPolicy {
     /// because aeris-config validates the schema upstream (DNS-02 partial
     /// coverage noted in STATUS).
     pub fn from_config(raw: &RawDnsConfig) -> Result<Self, PolicyError> {
+        // D13 (срез 12-38): the respect-rules sentinel rides the
+        // reference parseNameServer call sites — nameserver/fallback/
+        // policy lists pass `cfg.RespectRules` (config.go:1441-1451),
+        // the direct/proxy lists pass `false` (config.go:1453-1464).
+        let sentinel = |ep: ResolverEndpoint| -> ResolverEndpoint {
+            if raw.respect_rules && ep.group.is_none() {
+                ResolverEndpoint {
+                    group: Some(RESPECT_RULES_SENTINEL.to_owned()),
+                    ..ep
+                }
+            } else {
+                ep
+            }
+        };
         let mut nameserver_vec = Vec::new();
         for e in &raw.nameserver {
-            nameserver_vec.push(parse_endpoint(e)?);
+            nameserver_vec.push(sentinel(parse_endpoint(e)?));
         }
         let mut fallback_vec = Vec::new();
         for e in &raw.fallback {
-            fallback_vec.push(parse_endpoint(e)?);
+            fallback_vec.push(sentinel(parse_endpoint(e)?));
         }
         let mut direct_vec = Vec::new();
         for e in &raw.direct_nameserver {
@@ -502,7 +589,7 @@ impl DnsPolicy {
             }
             let mut eps = Vec::new();
             for e in endpoints {
-                eps.push(parse_endpoint(e)?);
+                eps.push(sentinel(parse_endpoint(e)?));
             }
             rules.push(PolicyRule {
                 domain,
@@ -885,6 +972,133 @@ mod tests {
         assert_eq!(p.nameserver.len(), 2);
         assert_eq!(p.nameserver[0].host, "1.1.1.1");
         assert_eq!(p.nameserver[1].host, "9.9.9.9");
+    }
+
+    // --- D13 fragment grammar (срез 12-38; parity config.go:1215-1226) --
+
+    #[test]
+    fn fragment_grammar_bare_tokens_last_wins() {
+        // `#RU` → group RU.
+        let e = parse_endpoint("1.1.1.1#RU").expect("plain");
+        assert_eq!(e.group.as_deref(), Some("RU"));
+        // `#A&B` → the LAST bare token wins (Go string semantics).
+        let e = parse_endpoint("1.1.1.1#A&B").expect("plain");
+        assert_eq!(e.group.as_deref(), Some("B"));
+        // `#A&` → empty trailing token RESETS the name (edge case).
+        let e = parse_endpoint("1.1.1.1#A&").expect("plain");
+        assert_eq!(e.group, None);
+        // `#&A` → leading empty token, then A wins.
+        let e = parse_endpoint("1.1.1.1#&A").expect("plain");
+        assert_eq!(e.group.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn fragment_grammar_kv_params() {
+        // `k=v` tokens ride as params; SplitN(s, "=", 2) parity:
+        // `a=b=c` → key `a`, value `b=c`; last value per key wins.
+        let e =
+            parse_endpoint("https://dns.example/dns-query#RU&ip=1.2.3.4&ip=5.6.7.8").expect("doh");
+        assert_eq!(e.group.as_deref(), Some("RU"));
+        assert_eq!(e.params.get("ip").map(String::as_str), Some("5.6.7.8"));
+        let e = parse_endpoint("https://dns.example/dns-query#a=b=c").expect("doh");
+        assert_eq!(e.params.get("a").map(String::as_str), Some("b=c"));
+        assert_eq!(e.group, None);
+    }
+
+    #[test]
+    fn fragment_grammar_empty_fragment_is_no_group() {
+        // A bare `#` (or an empty fragment) reads as no group.
+        let e = parse_endpoint("1.1.1.1#").expect("plain");
+        assert_eq!(e.group, None);
+        assert!(e.params.is_empty());
+    }
+
+    #[test]
+    fn respect_rules_sentinel_baked_at_parse() {
+        // config.go:1441-1451: nameserver/fallback/policy lists ride
+        // the sentinel when respect-rules is on and no name rides.
+        let p = DnsPolicy::from_config(&RawDnsConfig {
+            nameserver: vec!["1.1.1.1".to_string()],
+            fallback: vec!["8.8.8.8".to_string()],
+            respect_rules: true,
+            ..Default::default()
+        })
+        .expect("policy");
+        assert_eq!(
+            p.nameserver[0].group.as_deref(),
+            Some(RESPECT_RULES_SENTINEL)
+        );
+        assert_eq!(p.fallback[0].group.as_deref(), Some(RESPECT_RULES_SENTINEL));
+        // An EXPLICIT `#Группа` name wins over the sentinel.
+        let p = DnsPolicy::from_config(&RawDnsConfig {
+            nameserver: vec!["1.1.1.1#EU".to_string()],
+            respect_rules: true,
+            ..Default::default()
+        })
+        .expect("policy");
+        assert_eq!(p.nameserver[0].group.as_deref(), Some("EU"));
+        // Respect-rules OFF → no sentinel (plain direct dial).
+        let p = DnsPolicy::from_config(&RawDnsConfig {
+            nameserver: vec!["1.1.1.1".to_string()],
+            ..Default::default()
+        })
+        .expect("policy");
+        assert_eq!(p.nameserver[0].group, None);
+        // The edge case: `#A&` resets the name → the sentinel still
+        // applies (the reference reads an empty group as "no name").
+        let p = DnsPolicy::from_config(&RawDnsConfig {
+            nameserver: vec!["1.1.1.1#A&".to_string()],
+            respect_rules: true,
+            ..Default::default()
+        })
+        .expect("policy");
+        assert_eq!(
+            p.nameserver[0].group.as_deref(),
+            Some(RESPECT_RULES_SENTINEL)
+        );
+    }
+
+    #[test]
+    fn direct_nameserver_never_rides_sentinel() {
+        // config.go:1453-1464: direct/proxy lists pass `false` —
+        // respect-rules does not bake the sentinel there.
+        let p = DnsPolicy::from_config(&RawDnsConfig {
+            nameserver: vec!["1.1.1.1".to_string()],
+            direct_nameserver: vec!["9.9.9.9".to_string()],
+            respect_rules: true,
+            ..Default::default()
+        })
+        .expect("policy");
+        // nameserver rides the sentinel; direct_nameserver does not.
+        assert_eq!(
+            p.nameserver[0].group.as_deref(),
+            Some(RESPECT_RULES_SENTINEL)
+        );
+        assert_eq!(p.direct_nameserver[0].group, None);
+    }
+
+    #[test]
+    fn dedup_compares_params() {
+        // resolver.go:438: NameServer.Equal compares Params — entries
+        // differing only in params are NOT duplicates.
+        let p = DnsPolicy::from_config(&RawDnsConfig {
+            nameserver: vec![
+                "https://dns.example/dns-query#ip=1.1.1.1".to_string(),
+                "https://dns.example/dns-query#ip=2.2.2.2".to_string(),
+                "https://dns.example/dns-query#ip=1.1.1.1".to_string(),
+            ],
+            ..Default::default()
+        })
+        .expect("policy");
+        assert_eq!(p.nameserver.len(), 2);
+        assert_eq!(
+            p.nameserver[0].params.get("ip").map(String::as_str),
+            Some("1.1.1.1")
+        );
+        assert_eq!(
+            p.nameserver[1].params.get("ip").map(String::as_str),
+            Some("2.2.2.2")
+        );
     }
 
     #[test]
