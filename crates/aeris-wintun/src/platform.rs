@@ -22,10 +22,11 @@
 //!
 //! # Deferred surface
 //!
-//! `WintunDeleteDriver` (installer/uninstaller concern, stage 12) is
-//! intentionally not bound here. `WintunSetLogger` was deferred in C.2
-//! and bound in C.5d (diagnostics consolidation — see `set_logger` and
-//! [`decode_logger_message`]).
+//! None left: `WintunDeleteDriver` (installer/uninstaller concern)
+//! was bound in the stage-12 дистрибуция slice (решение владельца
+//! 29.12 — see `delete_driver`); `WintunSetLogger` was deferred in
+//! C.2 and bound in C.5d (diagnostics consolidation — see
+//! `set_logger` and [`decode_logger_message`]).
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
@@ -98,6 +99,10 @@ pub enum WintunError {
     /// loaded (pinned wintun.h: `ERROR_FILE_NOT_FOUND`).
     #[error("wintun driver is not loaded")]
     DriverNotLoaded,
+    /// `WintunDeleteDriver` failed (Win32 error code; pinned contract:
+    /// adapters in use / access denied).
+    #[error("wintun driver deletion failed (Win32 error {0})")]
+    DeleteDriverFailed(u32),
     /// Ring capacity outside the pinned contract.
     #[error(
         "invalid ring capacity {0}: must be a power of two in {MIN_RING_CAPACITY}..={MAX_RING_CAPACITY}"
@@ -262,6 +267,10 @@ type SendPacketFn = unsafe extern "system" fn(SessionHandle, *const u8);
 /// `WintunSetLogger` signature (pinned wintun.h: a single nullable
 /// callback parameter — no context pointer; `None` disables).
 type SetLoggerFn = unsafe extern "system" fn(Option<WintunLoggerCallback>);
+/// `WintunDeleteDriver` signature (pinned exports.def + wintun.h
+/// `WINTUN_DELETE_DRIVER_FUNC`: `BOOL WINAPI (VOID)` — no parameters;
+/// nonzero = success, zero = failure with `GetLastError`).
+type DeleteDriverFn = unsafe extern "system" fn() -> i32;
 
 /// Wintun logger message level (pinned wintun.h `WINTUN_LOGGER_LEVEL`:
 /// an anonymous enum with implicit values 0/1/2; the supported-target
@@ -352,6 +361,7 @@ struct WintunFns {
     allocate_send_packet: AllocateSendPacketFn,
     send_packet: SendPacketFn,
     set_logger: SetLoggerFn,
+    delete_driver: DeleteDriverFn,
 }
 
 /// A loaded wintun.dll instance with its resolved function table.
@@ -703,8 +713,8 @@ impl WintunLibrary {
 
     fn from_module(module: HMODULE) -> Result<Self, WintunError> {
         // J (P3-C C.2): unit tests exercise the FIRST symbol only (via a
-        // non-wintun DLL mismatch); the remaining twelve resolve only with
-        // the official wintun.dll — live gate tests/wintun_live_gates.rs.
+        // non-wintun DLL mismatch); the remaining thirteen resolve only
+        // with the official wintun.dll — live gate tests/wintun_live_gates.rs.
         let fns = WintunFns {
             create_adapter: resolve_symbol!(module, "WintunCreateAdapter", CreateAdapterFn)?,
             open_adapter: resolve_symbol!(module, "WintunOpenAdapter", OpenAdapterFn)?,
@@ -736,6 +746,9 @@ impl WintunLibrary {
             send_packet: resolve_symbol!(module, "WintunSendPacket", SendPacketFn)?,
             // C.5d: diagnostics wiring (deferred surface of C.2 closed).
             set_logger: resolve_symbol!(module, "WintunSetLogger", SetLoggerFn)?,
+            // Stage 12 (дистрибуция, решение владельца 29.12): the
+            // installer/uninstaller concern — the last deferred export.
+            delete_driver: resolve_symbol!(module, "WintunDeleteDriver", DeleteDriverFn)?,
         };
         Ok(Self { module, fns })
     }
@@ -843,6 +856,27 @@ impl WintunLibrary {
         // nullable parameter); a `Some` callback is code — a function
         // pointer valid for the process lifetime.
         unsafe { (self.fns.set_logger)(callback) };
+    }
+
+    /// Delete the Wintun driver (pinned exports.def, wintun.h
+    /// `WINTUN_DELETE_DRIVER_FUNC`): «Deletes the Wintun driver if there
+    /// are no more adapters in use»; nonzero = success, zero = failure
+    /// (`GetLastError`).
+    ///
+    /// Installer/uninstaller concern (забота инсталлятора — привязка
+    /// среза дистрибуции 12-18, решение владельца 29.12). **DESTRUCTIVE**:
+    /// автоматических живых гейтов НЕТ (удаление драйвера на хосте —
+    /// ручная операция инсталлятора/деинсталлятора, R10-D3 доставка);
+    /// типизированный отказ с Win32-кодом (скрытых ветвей нет).
+    pub fn delete_driver(&self) -> Result<(), WintunError> {
+        // SAFETY: `self.fns.delete_driver` is a resolved export of the
+        // loaded module (load-time resolution); the pinned signature
+        // takes no parameters.
+        let ok = unsafe { (self.fns.delete_driver)() };
+        if ok != 0 {
+            return Ok(());
+        }
+        Err(WintunError::DeleteDriverFailed(last_error()))
     }
 }
 

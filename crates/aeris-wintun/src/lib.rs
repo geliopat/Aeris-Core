@@ -34,8 +34,10 @@
 //!
 //! # Deferred surface (documented, not silently missing)
 //!
-//! - `WintunDeleteDriver` (installer/uninstaller concern, stage 12) is
-//!   intentionally NOT bound in this slice.
+//! - `WintunDeleteDriver` (installer/uninstaller concern) — bound in
+//!   the stage-12 дистрибуция slice (решение владельца 29.12):
+//!   [`WintunLibrary::delete_driver`]; DESTRUCTIVE — автоматических
+//!   живых гейтов нет (ручная операция инсталлятора, R10-D3).
 //! - `WintunSetLogger` was deferred in C.2 and bound in C.5d
 //!   (diagnostics consolidation): [`WintunLibrary::set_logger`] with
 //!   the [`WintunLoggerCallback`] type (concurrency contract pinned:

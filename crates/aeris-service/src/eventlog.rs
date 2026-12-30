@@ -294,6 +294,57 @@ mod tests {
         assert!(strings[0].contains("already in flight"), "{strings:?}");
     }
 
+    /// Message-ресурсы (артефакт дистрибуции 12-18): каждый ID
+    /// таблицы `render()` присутствует в `.mc`-источнике
+    /// (`tools/event_messages/aeris_svc.mc` — генератор
+    /// `tools/gen_event_messages.py`; первичный источник — этот
+    /// файл). Compile-время защита от дрейфа ID.
+    #[test]
+    fn message_resources_cover_every_event_id() {
+        const MC: &str = include_str!("../../../tools/event_messages/aeris_svc.mc");
+        let cases = [
+            ServiceEvent::ServiceStarted,
+            ServiceEvent::ServiceStopped,
+            ServiceEvent::CoreStarted,
+            ServiceEvent::CoreExited { uptime_ms: 1 },
+            ServiceEvent::RestartScheduled {
+                attempt: 1,
+                delay_ms: 1,
+            },
+            ServiceEvent::SafeMode {
+                reason: "r".to_owned(),
+            },
+            ServiceEvent::CoreUnavailable,
+            ServiceEvent::VersionMismatch {
+                reason: "r".to_owned(),
+            },
+            ServiceEvent::DaclRederived,
+            ServiceEvent::ConfigSynced { generation: 1 },
+            ServiceEvent::ConfigSyncFailed {
+                reason: "r".to_owned(),
+            },
+        ];
+        for event in &cases {
+            let (rendered_type, id, _) = event.render();
+            let needle = format!("MessageId={id}\r\n");
+            assert!(
+                MC.contains(&needle),
+                "ID {id} ({event:?}) отсутствует в message-ресурсах"
+            );
+            // Пасторайт «%1»: формат-строка рендерит инсерционные
+            // строки как есть (семантика рантайма сохранена).
+            // Блок: `MessageId=<id>` → `SymbolicName=` → `Language=` →
+            // текст (строки CRLF-файла; сплит по '\n' оставляет '\r').
+            let block = MC
+                .split(&needle)
+                .nth(1)
+                .and_then(|rest| rest.split('\n').nth(2))
+                .unwrap_or_default();
+            assert_eq!(block.trim(), "%1", "формат-строка ID {id} — пасторайт «%1»");
+            assert_ne!(rendered_type, 0, "тип события значим");
+        }
+    }
+
     #[test]
     fn report_live_write_is_env_gated() {
         // Writing to the REAL Application log from a unit test would
