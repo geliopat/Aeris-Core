@@ -5711,3 +5711,25 @@ DPI/TUN/DNS в воркер + WinDivert-доставка + CoreRoot-интегр
   aeris-config — все зелёные, fmt/clippy -D warnings/check_docs/deny —
   ok).
 - **Дальше:** 12-36 D9 дефолты+валидации DNS.
+## 30.12.2026 — 12-36: DNS-дефолты + кросс-валидации (D9 / D-66 п.2) + HOTFIX wildcard-приоритета
+
+- **12-36 (D9, D-66 п.2):** при ОТСУТСТВИИ ключей `nameserver` /
+  `default-nameserver` маппер инъектирует дефолты эталона
+  (config.go:523-532); явный null/[] обнуляет (D-66 п.1) и затем
+  кросс-валидации: `enable: true` + пустой `nameserver` — ОТКАЗ
+  (паритет config.go:1419-1421); пустой `default-nameserver` —
+  ОТКАЗ без значимо от `enable` (паритет config.go:1469-1471).
+  Валидация respect-rules/proxy-server-nameserver — отложена
+  вместе с ключами. Профиль владельца не затронут (оба ключа
+  заданы явно).
+- **HOTFIX (aeris-dns/policy.rs):** `hosts_lookup` внутри класса
+  приоритетов выбирал КОРОТКИЙ суффикс (минимум кортежа
+  `(rank, len, key)`) — против закоммиченного паритет-теста
+  12-33 и эталонного трие-поиска (доменный путь важнее
+  wildcard-ветки, domain.go:154-172)._latent срез_ 12-33: гейты
+  12-33…12-35 не покрывали aeris-dns. Исправлено: длинний
+  суффикс побеждает, тай-брейк — лексикографический.
+- **Проверено:** гейты 5/5 (aeris-core 663 lib, aeris-config,
+  aeris-dns 185 lib — все зелёные; fmt/clippy -D warnings/
+  check_docs/deny — ok).
+- **Дальше:** 12-37 D10/D11 nameserver-policy.

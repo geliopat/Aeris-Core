@@ -87,11 +87,16 @@
 //!   order. `geosite:`/`rule-set:` prefixed patterns pass through as
 //!   stored patterns (the policy layer keeps them; the matcher runtime
 //!   is outside this slice — they stay inert for suffix matching).
-//! - The reference cross-field validations (enable+empty nameserver
-//!   refusal, config.go:1419-1425; default-nameserver ≥1 entry,
-//!   :1469-1471) stay OUT of the mirror — `RawDnsConfig::default`
-//!   (empty lists) is legal in the Aeris model; the composition
-//!   surface decides module installation.
+//! - The reference cross-field validations ride the mapper (D9,
+//!   D-66 п.2 — owner 30.12 «дефолты + валидации»): enable+empty
+//!   nameserver refusal (config.go:1419-1421) and default-nameserver
+//!   ≥1 entry (:1469-1471). The reference defaults inject on ABSENT
+//!   keys (nameserver config.go:529-532; default-nameserver
+//!   :523-528 — the 12-30 fake-ip-filter precedent); an explicit
+//!   null/empty list stays empty and then refuses. The
+//!   respect-rules/proxy-server-nameserver validation (:1423-1425)
+//!   stays DEFERRED with its keys (inert in Aeris — REPORTED
+//!   warnings only).
 //!
 //! # Failure discipline
 //!
@@ -280,12 +285,34 @@ pub fn map_dns_config(
 
     // The endpoint lists (parse_endpoint validation at map time —
     // fail-closed early with positions; the policy layer re-parses).
-    raw.nameserver = want_string_list(dns, "nameserver", "dns.nameserver", &[])?;
+    // nameserver: ABSENT keeps the reference default (D9 —
+    // config.go:529-532); enable+empty refuses (config.go:1419-1421).
+    raw.nameserver = want_string_list(dns, "nameserver", "dns.nameserver", &nameserver_default())?;
+    if enabled && raw.nameserver.is_empty() {
+        return Err(invalid(
+            "dns.nameserver",
+            "nameserver cannot be empty when DNS is enabled",
+        ));
+    }
     validate_endpoints(&raw.nameserver, "dns.nameserver")?;
     raw.fallback = want_string_list(dns, "fallback", "dns.fallback", &[])?;
     validate_endpoints(&raw.fallback, "dns.fallback")?;
-    raw.default_nameserver =
-        want_string_list(dns, "default-nameserver", "dns.default-nameserver", &[])?;
+    // default-nameserver: ABSENT keeps the reference default (D9 —
+    // config.go:523-528); an empty resolved list refuses (the
+    // reference len-check, config.go:1469-1471) BEFORE the pure-IP
+    // rule (:1475-1489).
+    raw.default_nameserver = want_string_list(
+        dns,
+        "default-nameserver",
+        "dns.default-nameserver",
+        &default_nameserver_default(),
+    )?;
+    if raw.default_nameserver.is_empty() {
+        return Err(invalid(
+            "dns.default-nameserver",
+            "default-nameserver should have at least one nameserver",
+        ));
+    }
     validate_bootstrap_endpoints(&raw.default_nameserver)?;
     raw.direct_nameserver =
         want_string_list(dns, "direct-nameserver", "dns.direct-nameserver", &[])?;
@@ -461,6 +488,29 @@ fn fake_ip_filter_default() -> Vec<String> {
     .iter()
     .map(|host| (*host).to_owned())
     .collect()
+}
+
+/// Reference `nameserver` default (mihomo DefaultRawConfig
+/// config.go:529-532). Injected only when the key is ABSENT (D9 —
+/// срез 12-36); an explicit null/empty list stays empty and then
+/// refuses under enable (config.go:1419-1421).
+fn nameserver_default() -> Vec<String> {
+    ["https://doh.pub/dns-query", "tls://223.5.5.5:853"]
+        .iter()
+        .map(|server| (*server).to_owned())
+        .collect()
+}
+
+/// Reference `default-nameserver` default (mihomo DefaultRawConfig
+/// config.go:523-528): pure IPs only (the bootstrap rule —
+/// validate_bootstrap_endpoints). Injected only when the key is
+/// ABSENT (D9 — срез 12-36); an explicit null/empty list stays empty
+/// and then refuses (config.go:1469-1471).
+fn default_nameserver_default() -> Vec<String> {
+    ["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"]
+        .iter()
+        .map(|server| (*server).to_owned())
+        .collect()
 }
 
 /// An optional string field: absent/null reads as `None`; a present
@@ -1049,12 +1099,16 @@ hosts:
         // on top; only an explicit null clears the list.
         // Срез 12-32: the hosts localhost default (config.go:1142-1147)
         // injects the same way — even with the hosts section ABSENT.
+        // Срез 12-36 (D9): nameserver/default-nameserver defaults
+        // (config.go:523-532) inject the same way.
         let mut hosts = HashMap::new();
         hosts.insert(
             "localhost".to_owned(),
             HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
         );
         let expected = RawDnsConfig {
+            nameserver: nameserver_default(),
+            default_nameserver: default_nameserver_default(),
             fake_ip_filter: fake_ip_filter_default(),
             hosts,
             ..RawDnsConfig::default()
@@ -1634,6 +1688,56 @@ hosts:
             mapping.raw.fake_ip_filter,
             vec!["filtered.example".to_owned()]
         );
+    }
+
+    #[test]
+    fn d9_defaults_inject_and_cross_validations_refuse() {
+        // D9 (D-66 п.2, владелец 30.12 «дефолты + валидации»):
+        // ABSENT keeps the reference defaults (config.go:523-532).
+        let section = json_map(r#"{"nameserver": "1.1.1.1"}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert_eq!(
+            mapping.raw.nameserver,
+            vec!["1.1.1.1".to_owned()],
+            "явный список — без изменений"
+        );
+        assert_eq!(mapping.raw.default_nameserver, default_nameserver_default());
+
+        // Cross-validation 1 (config.go:1419-1421): enable + пустой
+        // nameserver — отказ (явный null/[] обнуляет дефолт).
+        for bad in [
+            r#"{"enable": true, "nameserver": null}"#,
+            r#"{"enable": true, "nameserver": []}"#,
+        ] {
+            let section = json_map(bad);
+            let error = map_dns_config(Some(&section), None, &[])
+                .expect_err("enable+empty nameserver refuses");
+            assert!(error.to_string().contains("dns.nameserver"), "{error}");
+        }
+        // Без enable пустой nameserver — НЕ отказ (паритет гейта).
+        let section = json_map(r#"{"nameserver": null}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert!(mapping.raw.nameserver.is_empty());
+
+        // Cross-validation 2 (config.go:1469-1471): пустой
+        // default-nameserver — отказ БЕЗЗНАЧНО от enable.
+        for bad in [
+            r#"{"default-nameserver": null}"#,
+            r#"{"default-nameserver": []}"#,
+        ] {
+            let section = json_map(bad);
+            let error = map_dns_config(Some(&section), None, &[])
+                .expect_err("empty default-nameserver refuses");
+            assert!(
+                error.to_string().contains("dns.default-nameserver"),
+                "{error}"
+            );
+        }
+        // Значение в ошибку НЕ едет (DIAGNOSTICS-дисциплина).
+        let section = json_map(r#"{"default-nameserver": ["secret.example"]}"#);
+        let error =
+            map_dns_config(Some(&section), None, &[]).expect_err("non-IP bootstrap refuses");
+        assert!(!error.to_string().contains("secret.example"), "{error}");
     }
 
     // ===== the deferral warnings =====
