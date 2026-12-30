@@ -154,13 +154,13 @@ fn rejects_invalid_protocol_fields() {
             config_with_proxy("vless", true, "    xhttp-opts:\n      mode: bogus\n"),
             "proxies[].xhttp-opts.mode",
         ),
-        // YAML 1.2: `yes` and `null` are not booleans; fail-closed.
+        // YAML 1.2: `yes` — не булев (strict_booleans); fail-closed.
+        // D-66 п.1 (владелец 30.12, паритет «мягко»): `tls: null`
+        // БОЛЬШЕ НЕ отказ — нулл-скаляр = НЕ задано (эталонный
+        // weak-декодер structure.go:54-59 на null-данных ничего не
+        // устанавливает); приняточтение — в принимает-тесте ниже.
         (
             config_with_proxy("vless", true, "    tls: yes\n"),
-            "proxies[].tls",
-        ),
-        (
-            config_with_proxy("vless", true, "    tls: null\n"),
             "proxies[].tls",
         ),
     ];
@@ -171,4 +171,7 @@ fn rejects_invalid_protocol_fields() {
             "expected Shape({path}), got {error:?}"
         );
     }
+    // D-66 п.1: нулл в булевом поле ноды — НЕ задано (дефолт).
+    check(&config_with_proxy("vless", true, "    tls: null\n"))
+        .expect("null bool is unset (D-66 п.1)");
 }

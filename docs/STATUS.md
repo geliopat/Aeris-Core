@@ -5696,3 +5696,18 @@ DPI/TUN/DNS в воркер + WinDivert-доставка + CoreRoot-интегр
 - **Проверено:** гейты 5/5 (aeris-core 659 lib + интеграционные,
   aeris-config 75+32, aeris-routing — все ok).
 
+## 30.12.2026 — 12-35: нулл-семья (D-66 п.1) — гейт + мапперы
+
+- **Что сделано:** паритетная нулл-семья владельца (Q1, «мягко»):
+  скаляр-нулл = НЕ задано (дефолт сохраняется); slice/map-нулл =
+  пусто; нулл-элемент списка = пропуск; скаляр-элемент DNS-списка
+  = строкификация. Гейт: `bool_field`/`enum_field_ci`/`string_list`,
+  `dns:`-секция, `dns_string_list`+`scalar_text`, fallback-filter/
+  nameserver-policy. Мапперы: dns_config (включая want_enhanced_mode),
+  tun_command, sniffer_config, zapret_outbound (нулл-зеркала enum),
+  protocol.rs `bool_field_at`. D-63 строгость НЕ тронута; не-DNS
+  списки сохраняют строковую форму (отказ целых — прецедент).
+- **Проверено:** гейты 5/5 (aeris-core 662 lib + интеграционные,
+  aeris-config — все зелёные, fmt/clippy -D warnings/check_docs/deny —
+  ok).
+- **Дальше:** 12-36 D9 дефолты+валидации DNS.

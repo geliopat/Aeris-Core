@@ -159,7 +159,9 @@ fn required<'a>(map: &'a Map<String, Value>, field: &str, path: &str) -> Result<
 /// FilterMode) or via a lowercasing `UnmarshalText` (TUNStack, see
 /// constant/tun.go), so the accepted set is matched without regard to case.
 fn enum_field_ci(map: &Map<String, Value>, field: &str, allowed: &[&str]) -> Result<(), Error> {
-    if let Some(value) = map.get(field) {
+    // A null value reads as NOT SET (the reference keeps the field
+    // default for null scalars — D-66 п.1, owner 30.12).
+    if let Some(value) = map.get(field).filter(|v| !v.is_null()) {
         let value = nonempty(value, field)?;
         let matched = allowed
             .iter()
@@ -194,7 +196,12 @@ fn optional_bool_field(map: &Map<String, Value>, field: &str) -> Result<(), Erro
 
 /// Optional list of IPv4/IPv6 CIDR prefixes. The reference types these as
 /// `[]netip.Prefix`, so a present value must be a list of valid prefixes;
-/// an absent or null value is treated as not set.
+/// an absent value is treated as not set. A null value reads as an EMPTY
+/// list (D-66 п.14c, owner 30.12 «паритет: null обнуляет»: the reference
+/// zeroes slice/map fields on null — go-yaml v3 `d.null` + experiment:
+/// null over a pre-set slice yields nil), NOT «not set». The keys are
+/// runtime-inert today (TUN-D2 warnings land in a later slice), so the
+/// interpretation is recorded here and applied when consumption lands.
 fn optional_cidr_list_field(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
     match map.get(field) {
         None | Some(Value::Null) => Ok(()),
@@ -226,8 +233,19 @@ fn optional_string_map_field(map: &Map<String, Value>, field: &str) -> Result<()
     }
 }
 
+/// Strict boolean field. A null value reads as NOT SET: the pinned
+/// reference keeps the field default for null scalars — go-yaml v3
+/// (decode.go:580-582 → `d.null` no-ops for non-collection kinds;
+/// experiment-confirmed: null over a pre-set `true` keeps `true`)
+/// and the weak decoder (structure.go:54-59 — «we don't set
+/// anything») agree. D-66 п.1 (owner 30.12: «паритет: мягко»).
+/// Present non-null values must be booleans; with `strict_booleans`
+/// the reference spellings are already enforced at decode time.
 fn bool_field(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
-    if map.get(field).is_some_and(|v| !v.is_boolean()) {
+    if map
+        .get(field)
+        .is_some_and(|v| !v.is_null() && !v.is_boolean())
+    {
         return Err(shape(field));
     }
     Ok(())
@@ -242,9 +260,58 @@ fn string_list(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
         return Ok(());
     }
     for value in list(map, field)? {
+        // D-66 п.1 (D4, owner 30.12): the reference skips null list
+        // elements silently (go-yaml v3 experiment: `[null, "a"]` →
+        // `["a"]`; the weak decoder agrees — structure.go:282-286).
+        if value.is_null() {
+            continue;
+        }
         nonempty(value, field)?;
     }
     Ok(())
+}
+
+/// DNS-section string lists (D-66 п.1, D5 — owner 30.12 «паритет:
+/// мягко»): the pinned reference stringifies ANY scalar into a Go
+/// string element (go-yaml v3 decode.go String case — experiment:
+/// `[8080]` → `["8080"]`), so integer/boolean items are a valid
+/// SHAPE; null items skip (D4). The item GRAMMAR stays runtime
+/// semantics (endpoint/prefix validation downstream — an integer
+/// that stringifies into a malformed endpoint fails there exactly
+/// like the reference fails its parse). Float items stringify from
+/// the decoded value (a pathological raw-text difference is
+/// possible — Go keeps the raw node text). NON-DNS lists keep the
+/// string-only shape (the established `skip-domain: [1, 2]`
+/// refusal — integers carry no meaning there).
+fn dns_string_list(map: &Map<String, Value>, field: &str) -> Result<(), Error> {
+    if map.get(field).is_some_and(Value::is_null) {
+        return Ok(());
+    }
+    for value in list(map, field)? {
+        match value {
+            Value::Null => continue,
+            Value::String(text) => {
+                if text.trim().is_empty() {
+                    return Err(shape(field));
+                }
+            }
+            Value::Number(_) | Value::Bool(_) => {}
+            _ => return Err(shape(field)),
+        }
+    }
+    Ok(())
+}
+
+/// The stringification of a scalar element (D-66 п.1, D5): mirrors
+/// the reference `out.SetString(n.Value)` for list items whose
+/// grammar the gate still checks (fallback-filter ipcidr).
+fn scalar_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
 }
 
 // Port lists (`port-whitelist`, `sniff.*.ports`) — the reference decode
@@ -335,7 +402,17 @@ fn check_nameserver_policy(dns: &Map<String, Value>) -> Result<(), Error> {
         }
         if let Some(resolvers) = value.as_array() {
             for resolver in resolvers {
-                nonempty(resolver, "dns.nameserver-policy[][]")?;
+                // D-66 п.1 (D4/D5): null elements skip silently;
+                // scalars stringify (the reference `[]string`
+                // tolerance — experiment: `[8080]` → `["8080"]`).
+                match resolver {
+                    Value::Null => continue,
+                    Value::String(_) => {
+                        nonempty(resolver, "dns.nameserver-policy[][]")?;
+                    }
+                    Value::Number(_) | Value::Bool(_) => {}
+                    _ => return Err(shape("dns.nameserver-policy[][]")),
+                }
             }
         } else {
             nonempty(value, "dns.nameserver-policy[]")?;
@@ -381,9 +458,14 @@ fn check_fallback_filter(dns: &Map<String, Value>) -> Result<(), Error> {
     ] {
         if let Some(values) = filter.get(field).filter(|value| !value.is_null()) {
             for value in sequence(values, path)? {
-                let text = value.as_str().ok_or_else(|| shape(item_path))?;
+                // D-66 п.1 (D4/D5): null elements skip; scalars
+                // stringify. The GRAMMAR (CIDR) stays unchanged.
+                if value.is_null() {
+                    continue;
+                }
+                let text = scalar_text(value).ok_or_else(|| shape(item_path))?;
                 if has_fallback && field == "ipcidr" {
-                    check_ip_prefix(text, item_path)?;
+                    check_ip_prefix(&text, item_path)?;
                 }
             }
         }
@@ -1021,7 +1103,12 @@ impl ConfigDocument {
                 return Err(shape("ntp.interval"));
             }
         }
-        if let Some(value) = root.get("dns") {
+        // D-66 п.1 (D2, owner 30.12 «паритет: мягко»): an explicit
+        // `dns:` null reads as NOT SET — the reference keeps the
+        // RawDnsConfig defaults (a struct-kind field with null data
+        // is a no-op in both decoders: go-yaml v3 + structure.go:54-59;
+        // experiment-confirmed).
+        if let Some(value) = root.get("dns").filter(|v| !v.is_null()) {
             let dns = mapping(value, "dns")?;
             // DNSMode unmarshals case-insensitively; the pinned reference
             // accepts normal/fake-ip/redir-host (there is no "hybrid").
@@ -1058,12 +1145,18 @@ impl ConfigDocument {
                 "fallback",
                 "fake-ip-filter",
             ] {
-                string_list(dns, field)?;
+                // D-66 п.1 (D5): DNS lists take scalar elements
+                // (stringification parity) — dns_string_list.
+                dns_string_list(dns, field)?;
             }
-            // fake-ip-range/range6 are CIDR prefixes the reference parses only
-            // when fake-ip mode is active, so their shape is validated then —
-            // the same configured-feature precedent as fallback-filter ipcidr.
-            // An empty string is the reference default and is allowed.
+            // fake-ip-range/range6 shape validation rides fake-ip mode —
+            // Aeris configured-feature discipline (the same precedent as
+            // fallback-filter ipcidr). CORRECTION (D15): the reference
+            // parses BOTH prefixes unconditionally (config.go:1491-1506 —
+            // `if cfg.FakeIPRange != ""`, no mode gate); the outcome is
+            // parity either way (a malformed prefix refuses before
+            // runtime in both cores). An empty string is the reference
+            // default and is allowed.
             let fake_ip_active = dns
                 .get("enhanced-mode")
                 .and_then(Value::as_str)
@@ -1086,9 +1179,11 @@ impl ConfigDocument {
         }
         check_hosts(root)?;
         // RawProfile: store-selected and store-fake-ip are optional booleans.
-        // strict_booleans already enforces the reference spellings (go-yaml v3
-        // accepts only true/True/TRUE/false/False/FALSE), so this shape check
-        // only needs to reject non-boolean values. A null profile is not set.
+        // The pinned go-yaml v3 accepts YAML 1.1 spellings too (decode.go:683-693
+        // converts yes/on/y/n/off into bool); Aeris `strict_booleans` is a
+        // DELIBERATE stricter divergence (12-28, owner decision — the
+        // reference-accepting spellings refuse here). Null reads as not set
+        // (D-66 п.1). A null profile is not set.
         if let Some(value) = root.get("profile").filter(|v| !v.is_null()) {
             let profile = mapping(value, "profile")?;
             for field in ["store-selected", "store-fake-ip"] {

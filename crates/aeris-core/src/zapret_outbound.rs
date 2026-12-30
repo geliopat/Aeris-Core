@@ -355,8 +355,10 @@ fn config_error(path: &str) -> ZapretError {
 
 /// Read one optional string-list field (every member non-empty after
 /// trim — the structural `nonempty` parity; the values stay verbatim).
-/// An absent or explicit null member reads as empty (the FlClashX
-/// emission parity of `string_list`).
+/// An absent or explicit null field reads as empty (the FlClashX
+/// emission parity of `string_list`); a null LIST ELEMENT skips
+/// silently (D-66 п.1, D4 — the reference drops null elements:
+/// experiment `[null, "a"]` → `["a"]`).
 fn string_members(
     map: &Map<String, Value>,
     field: &str,
@@ -370,6 +372,9 @@ fn string_members(
     };
     let mut items = Vec::with_capacity(array.len());
     for item in array {
+        if item.is_null() {
+            continue;
+        }
         let Some(text) = item.as_str().filter(|s| !s.trim().is_empty()) else {
             return Err(config_error(path));
         };
@@ -385,11 +390,12 @@ impl ZapretSettings {
     /// section is the caller's `None` (the section is not set — the
     /// kill-switch precedent); this function maps a PRESENT section.
     pub fn from_section(section: &Map<String, Value>) -> Result<Self, ZapretError> {
-        // mode: the structural enum_field_ci refuses null outright —
-        // the semantic layer mirrors the refusal (fail-closed parity).
+        // mode/strategy-mode (D-66 п.1, owner 30.12): the structural
+        // enum_field_ci reads null as NOT SET — the semantic layer
+        // mirrors that discipline (null → default; an UNKNOWN
+        // spelling still refuses, D-35).
         let mode = match section.get("mode") {
-            None => ZapretMode::default(),
-            Some(Value::Null) => return Err(config_error("zapret.mode")),
+            None | Some(Value::Null) => ZapretMode::default(),
             Some(Value::String(text)) => match enum_ci(text, &["direct-only", "list-based"]) {
                 Some(0) => ZapretMode::DirectOnly,
                 Some(_) => ZapretMode::ListBased,
@@ -398,8 +404,7 @@ impl ZapretSettings {
             Some(_) => return Err(config_error("zapret.mode")),
         };
         let strategy_mode = match section.get("strategy-mode") {
-            None => StrategyMode::default(),
-            Some(Value::Null) => return Err(config_error("zapret.strategy-mode")),
+            None | Some(Value::Null) => StrategyMode::default(),
             Some(Value::String(text)) => match enum_ci(text, &["strict-split", "full-bypass"]) {
                 Some(0) => StrategyMode::StrictSplit,
                 Some(_) => StrategyMode::FullBypass,
@@ -1813,9 +1818,11 @@ mod tests {
     fn settings_refuse_wrong_shapes_fail_closed() {
         // The mapping is fail-closed ON ITS OWN (the tun_command
         // precedent): wrong-typed values refuse with the field path.
+        // D-66 п.1: null в ENUM-полях — НЕ задано (дефолт), поэтому
+        // `mode: null` больше не отказ (проверка — в
+        // settings_read_null_enums_as_unset ниже).
         let cases = [
             ("mode: rule\n\nzapret:\n  mode: 42\n", "zapret.mode"),
-            ("mode: rule\n\nzapret:\n  mode: null\n", "zapret.mode"),
             (
                 "mode: rule\n\nzapret:\n  strategy-mode: [x]\n",
                 "zapret.strategy-mode",
@@ -1840,6 +1847,8 @@ mod tests {
                 "mode: rule\n\nzapret:\n  engine:\n    ctrack-timeouts:\n      syn: \"x\"\n",
                 "zapret.engine.ctrack-timeouts.syn",
             ),
+            // Aeris-расширение (гейт ключ не валидирует): автономная
+            // строгость — явный нулл в целый таймаут отклоняется.
             (
                 "mode: rule\n\nzapret:\n  engine:\n    ctrack-timeouts:\n      syn: null\n",
                 "zapret.engine.ctrack-timeouts.syn",
@@ -1852,6 +1861,34 @@ mod tests {
                 other => panic!("expected Config({path}), got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn settings_read_null_enums_as_unset() {
+        // D-66 п.1 (owner 30.12 «паритет: мягко»): null в
+        // ENUM-полях — НЕ задано (структурный enum_field_ci
+        // принимает нулл как не-заданное; семантический слой
+        // зеркалит — дефолт).
+        let source = "mode: rule\n\nzapret:\n  mode: null\n  strategy-mode: null\n";
+        let doc = ConfigDocument::parse(source.to_owned()).expect("parse");
+        let settings = ZapretSettings::from_document(&doc)
+            .expect("ok")
+            .expect("present");
+        assert_eq!(settings.mode, ZapretMode::default());
+        assert_eq!(settings.strategy_mode, StrategyMode::default());
+    }
+
+    #[test]
+    fn settings_lists_skip_null_elements() {
+        // D-66 п.1 (D4): null-элементы списков — пропуск
+        // (паритет: эталон бросает их — эксперимент
+        // `[null, "a"]` → `["a"]`).
+        let source = "mode: rule\n\nzapret:\n  lists:\n    include: [null, split.txt]\n";
+        let doc = ConfigDocument::parse(source.to_owned()).expect("parse");
+        let settings = ZapretSettings::from_document(&doc)
+            .expect("ok")
+            .expect("present");
+        assert_eq!(settings.lists.include, vec!["split.txt"]);
     }
 
     #[test]

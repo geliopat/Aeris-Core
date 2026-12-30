@@ -348,7 +348,9 @@ fn bool_field(
 
 /// Read one string list (элементы — непустые после трима, значения
 /// КАК ЕСТЬ; отсутствие/явный null — пусто — паритет
-/// `string_members`).
+/// `string_members`). Null-ЭЛЕМЕНТ списка — пропуск (D-66 п.1, D4:
+/// эталон бросает null-элементы — эксперимент `[null, "a"]` →
+/// `["a"]`).
 fn string_list(
     section: &Map<String, Value>,
     field: &str,
@@ -362,6 +364,9 @@ fn string_list(
     };
     let mut items = Vec::with_capacity(array.len());
     for item in array {
+        if item.is_null() {
+            continue;
+        }
         let Some(text) = item.as_str().filter(|s| !s.trim().is_empty()) else {
             return Err(SnifferError::config(path));
         };

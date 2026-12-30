@@ -7,9 +7,11 @@
 //! model ([`TunConfig`]) with its wiring view, route plan and the
 //! kill-switch mode. The mapping is fail-closed ON ITS OWN (it never
 //! assumes `check` ran): an absent key keeps the reference default, a
-//! present wrong-typed value refuses with the YAML key path. The list
-//! fields accept explicit null as empty (the FlClashX emission parity
-//! of `string_list`); scalar fields refuse null (the `check` parity).
+//! present wrong-typed value refuses with the YAML key path. Null
+//! discipline (D-66 п.1, owner 30.12): list fields accept explicit
+//! null as empty (the FlClashX emission parity of `string_list`) and
+//! null list ELEMENTS skip; scalar fields read null as NOT SET (the
+//! reference no-ops on null scalars — the default survives).
 //!
 //! The plan command (`aeris tun plan FILE`) is a DIAGNOSTIC derivation:
 //! it never touches a device, never opens a socket for traffic and
@@ -63,9 +65,10 @@ fn invalid(field: &'static str, reason: impl Into<String>) -> TunError {
     }
 }
 
-/// A boolean field: absent keeps the reference default; a present
-/// non-boolean (including null) refuses — the `bool_field` check
-/// parity, fail-closed standalone. `key` is the bare section key;
+/// A boolean field: absent keeps the reference default; an explicit
+/// null ALSO keeps the default (D-66 п.1 — owner 30.12 «паритет:
+/// мягко»: the reference no-ops on null scalars, structure.go:54-59);
+/// a present non-boolean refuses. `key` is the bare section key;
 /// `path` is the full YAML key path for the error message.
 fn want_bool(
     section: &Map<String, Value>,
@@ -74,16 +77,17 @@ fn want_bool(
     default: bool,
 ) -> Result<bool, TunError> {
     match section.get(key) {
-        None => Ok(default),
+        None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(invalid(path, "expected a boolean")),
     }
 }
 
-/// A string field: absent keeps the reference default; a present
-/// non-string (including null) refuses. The empty string is a valid
-/// value where the reference semantics allow it (the device name:
-/// empty = auto).
+/// A string field: absent keeps the reference default; an explicit
+/// null ALSO keeps the default (D-66 п.1 — the reference no-ops on
+/// null scalars); a present non-string refuses. The empty string is a
+/// valid value where the reference semantics allow it (the device
+/// name: empty = auto).
 fn want_string(
     section: &Map<String, Value>,
     key: &'static str,
@@ -91,7 +95,7 @@ fn want_string(
     default: &str,
 ) -> Result<String, TunError> {
     match section.get(key) {
-        None => Ok(default.to_owned()),
+        None | Some(Value::Null) => Ok(default.to_owned()),
         Some(Value::String(value)) => Ok(value.clone()),
         Some(_) => Err(invalid(path, "expected a string")),
     }
@@ -99,7 +103,10 @@ fn want_string(
 
 /// A string-list field: absent keeps the reference default; explicit
 /// null reads as empty (the FlClashX `string_list` parity); a present
-/// non-list refuses; list items must be non-empty strings.
+/// non-list refuses; list items must be non-empty strings — a null
+/// ELEMENT skips silently (D-66 п.1, D4: the reference drops null
+/// elements). Non-DNS lists keep the established string-only shape
+/// (integers refuse — the `route-address: [42]` precedent).
 fn want_string_list(
     section: &Map<String, Value>,
     key: &'static str,
@@ -111,9 +118,14 @@ fn want_string_list(
         Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => items
             .iter()
-            .map(|item| match item {
-                Value::String(text) if !text.trim().is_empty() => Ok(text.clone()),
-                _ => Err(invalid(path, "expected a list of non-empty strings")),
+            .filter_map(|item| {
+                if item.is_null() {
+                    return None;
+                }
+                Some(match item {
+                    Value::String(text) if !text.trim().is_empty() => Ok(text.clone()),
+                    _ => Err(invalid(path, "expected a list of non-empty strings")),
+                })
             })
             .collect(),
         Some(_) => Err(invalid(path, "expected a list of strings")),
@@ -451,8 +463,15 @@ mod tests {
         );
         assert!(!error.to_string().contains("42"), "the value never renders");
 
+        // D-66 п.1: null в скаляр-поле — НЕ задано (дефолт;
+        // эталонный но-op на null-скалярах).
         let section = section_of("mode: rule\n\ntun:\n  route-exclude-action: null\n");
-        assert!(map_raw_tun(&section).is_err(), "null must refuse");
+        assert!(
+            map_raw_tun(&section)
+                .expect("maps")
+                .route_exclude_action
+                .is_empty()
+        );
     }
 
     #[test]
@@ -512,10 +531,11 @@ mod tests {
         let section = section_of("mode: rule\n\ntun:\n  mtu: 'x'\n");
         assert!(map_raw_tun(&section).is_err());
 
-        // A scalar null refuses (the check parity: bool_field rejects
-        // null for the boolean keys).
+        // D-66 п.1: скаляр-нулл — НЕ задано (дефолт), а не отказ
+        // (эталонный но-op на null-скалярах); ОТКАЗ — только
+        // неверный ТИП (enable: 1 выше).
         let section = section_of("mode: rule\n\ntun:\n  enable: null\n");
-        assert!(map_raw_tun(&section).is_err());
+        assert!(!map_raw_tun(&section).expect("maps").enable);
     }
 
     #[test]

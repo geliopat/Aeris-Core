@@ -855,11 +855,16 @@ fn check_string_map(value: &Value, path: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Path-aware bool check. Stricter than the reference on `null` (the
-/// reference coerces `null` to `false`), consistent with the crate's other
-/// bool checks: fail-closed.
+/// Path-aware bool check. Null reads as NOT SET — parity with the
+/// reference weak decoder (structure.go:54-59: null data sets
+/// nothing; node fields keep their default/zero) — D-66 п.1
+/// (owner 30.12, proxies C4). Present non-null values must be
+/// booleans; fail-closed otherwise.
 fn bool_field_at(map: &Map<String, Value>, field: &str, path: &str) -> Result<(), Error> {
-    if map.get(field).is_some_and(|v| !v.is_boolean()) {
+    if map
+        .get(field)
+        .is_some_and(|v| !v.is_null() && !v.is_boolean())
+    {
         return Err(shape(path));
     }
     Ok(())
@@ -1431,11 +1436,15 @@ mod tests {
     }
 
     #[test]
-    fn tls_must_be_boolean() {
+    fn tls_boolean_null_discipline() {
         assert!(check(&with(&base("vless"), "tls", json!(true)), "vless").is_ok());
         assert!(check(&with(&base("vless"), "tls", json!(false)), "vless").is_ok());
         assert!(check(&with(&base("vless"), "tls", json!("yes")), "vless").is_err());
-        assert!(check(&with(&base("vless"), "tls", Value::Null), "vless").is_err());
+        // D-66 п.1 (owner 30.12, паритет «мягко»): null в булевом
+        // поле — НЕ задано (эталонный weak-декодер на null-данных
+        // ничего не устанавливает — structure.go:54-59; дефолт
+        // сохраняется). Прежняя строгость ОТМЕНЕНА.
+        assert!(check(&with(&base("vless"), "tls", Value::Null), "vless").is_ok());
     }
 
     #[test]
@@ -2155,8 +2164,8 @@ mod tests {
                 "{bad}"
             );
         }
-        // congestion: строгий bool (null — fail-closed, прецедент
-        // bool_field_at).
+        // congestion: строгий bool (D-66 п.1: null — НЕ задано,
+        // паритет weak-декодера structure.go:54-59; строка — отказ).
         assert!(
             check(
                 &with(&base("vmess"), "mkcp-opts", json!({ "congestion": "yes" })),
@@ -2169,7 +2178,7 @@ mod tests {
                 &with(&base("vmess"), "mkcp-opts", json!({ "congestion": null })),
                 "vmess"
             )
-            .is_err()
+            .is_ok()
         );
         // Null-значения числовых/строковых полей — не установлены
         // (оркл-дефолты применит connect-слой).

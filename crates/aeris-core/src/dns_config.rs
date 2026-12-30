@@ -101,14 +101,19 @@
 //!   assembly.rs pattern). The aeris-dns policy error class carries
 //!   endpoint text (its crate owns that layer's diagnostics); this
 //!   mapper strips the values and keeps the field identity.
-//! - Null discipline mirrors the structural gate per field: list
-//!   fields read explicit null as empty (the FlClashX emission parity
-//!   — `string_list`); optional-bool fields (use-hosts,
-//!   use-system-hosts, dnssec) read null as not set; strict-bool
-//!   fields (enable, respect-rules) and the enhanced-mode string
-//!   refuse null (the `bool_field`/`nonempty` gate parity);
-//!   fake-ip-range/fake-ip-ttl null reads as absent (the gate skips
-//!   null there).
+//! - Null discipline (D-66 п.1, owner 30.12 «паритет: мягко»):
+//!   the reference no-ops on null SCALARS (both decoders agree:
+//!   go-yaml v3 `d.null` + weak decoder structure.go:54-59 —
+//!   experiment-confirmed: a null over a pre-set default keeps the
+//!   default), so every null scalar reads as NOT SET (enable,
+//!   respect-rules, use-hosts, use-system-hosts, dnssec,
+//!   enhanced-mode, fake-ip-range, fake-ip-ttl); list fields read
+//!   explicit null as EMPTY (the reference zeroes slices/maps —
+//!   experiment-confirmed; the FlClashX emission parity —
+//!   `string_list`); null LIST ELEMENTS skip silently (experiment:
+//!   `[null, "a"]` → `["a"]` — D4); scalar list elements stringify
+//!   (experiment: `[8080]` → `["8080"]` — D5, DNS lists only;
+//!   non-DNS lists keep the established string-only shape).
 //! - Warnings ride in deterministic order: the sorted key iteration
 //!   (the `fallback-filter.geosite` deferral lands at its key's sorted
 //!   position).
@@ -263,9 +268,10 @@ pub fn map_dns_config(
     let mut raw = RawDnsConfig::default();
     let mut warnings = Vec::new();
 
-    // The enable gate (strict bool — the gate's bool_field parity:
-    // null refuses; absent keeps the reference default false).
-    let enabled = want_bool(dns, "enable", "dns.enable", false, false)?;
+    // The enable gate (D-66 п.1: null reads as not set — the
+    // reference no-ops on null scalars; absent keeps the reference
+    // default false).
+    let enabled = want_bool(dns, "enable", "dns.enable", false)?;
 
     // enhanced-mode: empty = the reference default (redir-host) at the
     // policy layer; a present value validates against the reference
@@ -304,24 +310,17 @@ pub fn map_dns_config(
     )?;
     raw.fake_ip_ttl = want_u32(dns, "fake-ip-ttl", "dns.fake-ip-ttl", raw.fake_ip_ttl)?;
 
-    // The bool gates (the null discipline per the gate parity:
-    // optional-bool fields read null as not set, strict-bool refuse).
-    raw.respect_rules = want_bool(
-        dns,
-        "respect-rules",
-        "dns.respect-rules",
-        raw.respect_rules,
-        false,
-    )?;
-    raw.use_hosts = want_bool(dns, "use-hosts", "dns.use-hosts", raw.use_hosts, true)?;
+    // The bool gates (D-66 п.1: null reads as not set uniformly —
+    // the reference no-ops on null scalars in both decoders).
+    raw.respect_rules = want_bool(dns, "respect-rules", "dns.respect-rules", raw.respect_rules)?;
+    raw.use_hosts = want_bool(dns, "use-hosts", "dns.use-hosts", raw.use_hosts)?;
     raw.use_system_hosts = want_bool(
         dns,
         "use-system-hosts",
         "dns.use-system-hosts",
         raw.use_system_hosts,
-        true,
     )?;
-    raw.dnssec = want_bool(dns, "dnssec", "dns.dnssec", raw.dnssec, true)?;
+    raw.dnssec = want_bool(dns, "dnssec", "dns.dnssec", raw.dnssec)?;
 
     // fallback-filter (the gate shape parity; geosite defers).
     if let Some(filter) = dns.get("fallback-filter").filter(|value| !value.is_null()) {
@@ -333,7 +332,6 @@ pub fn map_dns_config(
             "geoip",
             "dns.fallback-filter.geoip",
             raw.fallback_filter.geoip_enabled,
-            true,
         )?;
         raw.fallback_filter.geoip_code =
             want_optional_string(filter, "geoip-code", "dns.fallback-filter.geoip-code")?;
@@ -395,21 +393,21 @@ pub fn map_dns_config(
 // the field helpers (the tun_command want_* precedent)
 // ---------------------------------------------------------------------------
 
-/// A boolean field: absent keeps the default; `null_is_absent` true
-/// reads explicit null as not set (the gate `optional_bool_field`
-/// parity — use-hosts/use-system-hosts/dnssec), false refuses null
-/// (the gate `bool_field` parity — enable/respect-rules).
+/// A boolean field: absent keeps the default; an explicit null
+/// ALSO keeps the default — the reference no-ops on null scalars in
+/// both decoders (go-yaml v3 `d.null` + weak decoder structure.go:54-59;
+/// experiment-confirmed). D-66 п.1 (D3, owner 30.12 «паритет: мягко»):
+/// the former `null_is_absent` split (strict fields refusing null) is
+/// RETIRED — the reference never refuses a null scalar.
 fn want_bool(
     section: &Map<String, Value>,
     key: &'static str,
     path: &'static str,
     default: bool,
-    null_is_absent: bool,
 ) -> Result<bool, DnsConfigError> {
     match section.get(key) {
-        None => Ok(default),
+        None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(value)) => Ok(*value),
-        Some(Value::Null) if null_is_absent => Ok(default),
         Some(_) => Err(invalid(path, "expected a boolean")),
     }
 }
@@ -417,8 +415,14 @@ fn want_bool(
 /// A string-list field: absent keeps the default; explicit null reads
 /// as empty (the FlClashX `string_list` parity); a bare string reads
 /// as a one-element list (the Aeris scalar tolerance — the owner
-/// instruction 11-2a; the reference `[]string` requires a list); list
-/// items must be non-empty strings.
+/// instruction 11-2a; the reference `[]string` requires a list).
+/// List items (D-66 п.1, D4/D5 — owner 30.12 «паритет: мягко»):
+/// null elements skip silently (the reference drops them —
+/// experiment: `[null, "a"]` → `["a"]`); scalar elements stringify
+/// (go-yaml v3 `out.SetString(n.Value)` — experiment: `[8080]` →
+/// `["8080"]`); non-empty strings pass; anything else refuses.
+/// The item GRAMMAR (endpoint/prefix validation) stays runtime
+/// semantics downstream.
 fn want_string_list(
     section: &Map<String, Value>,
     key: &'static str,
@@ -432,9 +436,12 @@ fn want_string_list(
         Some(Value::String(_)) => Err(invalid(path, "expected a non-empty string")),
         Some(Value::Array(items)) => items
             .iter()
-            .map(|item| match item {
-                Value::String(text) if !text.trim().is_empty() => Ok(text.clone()),
-                _ => Err(invalid(path, "expected a list of non-empty strings")),
+            .filter_map(|item| match item {
+                Value::Null => None,
+                Value::String(text) if !text.trim().is_empty() => Some(Ok(text.clone())),
+                Value::Number(number) => Some(Ok(number.to_string())),
+                Value::Bool(flag) => Some(Ok(flag.to_string())),
+                _ => Some(Err(invalid(path, "expected a list of non-empty strings"))),
             })
             .collect(),
         Some(_) => Err(invalid(path, "expected a list of strings")),
@@ -493,14 +500,15 @@ fn want_u32(
 }
 
 /// `enhanced-mode`: absent keeps the reference default (empty =
-/// redir-host at the policy layer); the explicit empty spelling
-/// refuses (the gate `nonempty` parity); a present value validates
-/// against the reference enum set (case-insensitive —
-/// [`DnsMode::parse`]); the stored spelling stays as written (the
-/// policy layer lowercases at parse).
+/// redir-host at the policy layer); an explicit null ALSO keeps the
+/// default (D-66 п.1 — the reference no-ops on null scalars); the
+/// explicit empty spelling refuses (the gate `nonempty` parity); a
+/// present value validates against the reference enum set
+/// (case-insensitive — [`DnsMode::parse`]); the stored spelling stays
+/// as written (the policy layer lowercases at parse).
 fn want_enhanced_mode(section: &Map<String, Value>) -> Result<String, DnsConfigError> {
     match section.get("enhanced-mode") {
-        None => Ok(String::new()),
+        None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(text)) if !text.trim().is_empty() => {
             DnsMode::parse(text)
                 .map_err(|_| invalid("dns.enhanced-mode", "unsupported enhanced-mode value"))?;
@@ -611,14 +619,19 @@ fn map_nameserver_policy(
         }
         let endpoints = match value {
             Value::String(text) if !text.trim().is_empty() => vec![text.clone()],
+            // D-66 п.1 (D4/D5 — owner 30.12): null elements skip;
+            // scalars stringify (the reference `[]string` tolerance).
             Value::Array(items) => items
                 .iter()
-                .map(|item| match item {
-                    Value::String(text) if !text.trim().is_empty() => Ok(text.clone()),
-                    _ => Err(invalid(
+                .filter_map(|item| match item {
+                    Value::Null => None,
+                    Value::String(text) if !text.trim().is_empty() => Some(Ok(text.clone())),
+                    Value::Number(number) => Some(Ok(number.to_string())),
+                    Value::Bool(flag) => Some(Ok(flag.to_string())),
+                    _ => Some(Err(invalid(
                         "dns.nameserver-policy[]",
                         "expected a list of non-empty strings",
-                    )),
+                    ))),
                 })
                 .collect::<Result<Vec<_>, _>>()?,
             _ => {
@@ -1523,13 +1536,25 @@ hosts:
         assert!(mapping.raw.use_hosts);
         assert!(mapping.raw.use_system_hosts);
         assert!(!mapping.raw.dnssec);
-        // Strict-bool fields refuse null (the gate bool_field parity).
+        // D-66 п.1 (owner 30.12 «паритет: мягко»): null SCALARS
+        // read as NOT SET uniformly — the reference no-ops on null
+        // scalars (go-yaml v3 `d.null` + weak decoder structure.go:54-59;
+        // experiment-confirmed: a null over a pre-set default keeps
+        // the default). The former strict-bool/enhanced-mode refusal
+        // is RETIRED.
         let section = json_map(r#"{"enable": null}"#);
-        assert!(map_dns_config(Some(&section), None, &[]).is_err());
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert!(!mapping.enabled, "дефолт — false");
         let section = json_map(r#"{"respect-rules": null}"#);
-        assert!(map_dns_config(Some(&section), None, &[]).is_err());
-        // enhanced-mode refuses null (the gate nonempty parity).
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert!(!mapping.raw.respect_rules);
+        // enhanced-mode: null keeps the reference default (empty).
         let section = json_map(r#"{"enhanced-mode": null}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert_eq!(mapping.raw.enhanced_mode, "");
+        // A non-boolean scalar STILL refuses (строгость формы —
+        // да, но не нулла).
+        let section = json_map(r#"{"enable": "x"}"#);
         assert!(map_dns_config(Some(&section), None, &[]).is_err());
         // fake-ip-range/ttl: null reads as absent (the gate skips null).
         let section = json_map(r#"{"fake-ip-range": null, "fake-ip-ttl": null}"#);
@@ -1540,6 +1565,45 @@ hosts:
         // null SECTION case rides the accessor — as_object yields None).
         let section = json_map(r#"{"static.test": null}"#);
         assert!(map_dns_config(None, Some(&section), &[]).is_err());
+    }
+
+    #[test]
+    fn dns_lists_skip_null_items_and_stringify_scalars() {
+        // D-66 п.1 (D4/D5, владелец 30.12 «паритет: мягко»):
+        // пропуск нулл-элементов + строкификация скаляров (паритет
+        // экспериментальной семантики эталона: `[null, "a"]` →
+        // `["a"]`; `[8080]` → `["8080"]`).
+        let section = json_map(r#"{"fake-ip-filter": [null, 8080, true, "dns.msftncsi.com"]}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert_eq!(
+            mapping.raw.fake_ip_filter,
+            vec![
+                "8080".to_owned(),
+                "true".to_owned(),
+                "dns.msftncsi.com".to_owned()
+            ]
+        );
+        // nameserver-policy: нулл-элементы пропускаются; валидные
+        // эндпоинты проходят (грамматику значений валидирует маппер).
+        let section = json_map(
+            r#"{"nameserver-policy": {"+.example.org": [null, "tls://223.5.5.5:853", "8.8.8.8"]}}"#,
+        );
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert_eq!(mapping.raw.policy_pairs.len(), 1);
+        let (_, endpoints) = &mapping.raw.policy_pairs[0];
+        assert_eq!(
+            endpoints,
+            &vec!["tls://223.5.5.5:853".to_owned(), "8.8.8.8".to_owned()]
+        );
+        // Скаляр-элемент СТРОКИФИЦИРУЕТСЯ (форма принята), но
+        // грамматику эндпоинта не проходит — итог тот же, что у
+        // эталона (отказ разбора "53" как резолвера), путь —
+        // валидация маппера.
+        let section = json_map(r#"{"nameserver-policy": {"+.example.org": [53]}}"#);
+        assert!(map_dns_config(Some(&section), None, &[]).is_err());
+        // Не-DNS-списки (tun/sniffer-формы) строкификацию НЕ
+        // получают — установленная строковая форма (покрытие:
+        // tun_command `route-address: [42]`-отказ).
     }
 
     #[test]

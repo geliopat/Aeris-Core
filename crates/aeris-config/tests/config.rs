@@ -342,6 +342,45 @@ fn accepts_explicit_null_list_fields_from_flclashx_reference() {
 }
 
 #[test]
+fn accepts_null_discipline_per_d66() {
+    // D-66 п.1 (владелец 30.12 «паритет: мягко»): эталонная нулл-
+    // семантика (экспериментально сверена с go.yaml.in/yaml/v3
+    // v3.0.5 + weak-декодер structure.go:54-59): скаляр-нулл = НЕ
+    // задано (дефолт сохраняется); null-ЭЛЕМЕНТ списка = пропуск;
+    // скаляр-элемент DNS-списка = строкификация (форма).
+    for source in [
+        // D2: явный `dns:` null — секция не задана (дефолты).
+        "mode: rule\ndns: null",
+        // D3: нулл в строго-булевых и enum-полях.
+        "mode: rule\nipv6: null\nallow-lan: null",
+        "mode: null",
+        "mode: rule\nlog-level: null\nfind-process-mode: null",
+        "mode: rule\ndns: {enable: null, ipv6: null, respect-rules: null, enhanced-mode: null}",
+        "mode: rule\ntun: {enable: null, stack: null, route-exclude-action: null}",
+        // D4: нулл-элементы внутри []string (все секции).
+        "mode: rule\ndns: {nameserver: [null, 'tls://223.5.5.5:853']}",
+        "mode: rule\ntun: {dns-hijack: [null, 'any:53']}",
+        "mode: rule\nsniffer: {enable: true, sniffing: [tls], skip-domain: [null, '+.local']}",
+        // D5: скаляр-элементы DNS-списков (строкификация формы).
+        "mode: rule\ndns: {nameserver: [8080], fake-ip-filter: [42, true]}",
+        "mode: rule\ndns: {nameserver-policy: {'+.example.org': [53, tls://223.5.5.5:853]}}",
+    ] {
+        let document = parse(source);
+        document.check().expect("D-66 null discipline");
+        assert_eq!(document.original(), source);
+    }
+    // Не-DNS списки сохраняют установленную строковую форму (отказ
+    // целых — прецедент `skip-domain: [1, 2]`); не-строковый
+    // скаляр-ЭЛЕМЕНТ не-DNS списка — отказ.
+    for bad in [
+        "mode: rule\nsniffer:\n  enable: true\n  sniffing: [tls]\n  skip-domain: [1, 2]\n",
+        "mode: rule\ntun: {dns-hijack: [42]}",
+    ] {
+        assert!(parse(bad).check().is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn rejects_invalid_yaml() {
     for source in [
         "mode: [",
@@ -477,6 +516,9 @@ fn accepts_omitted_null_and_empty_fallback_filters() {
         "dns: {fallback: ['https://backup.example/dns-query'], fallback-filter: {geoip: null, geoip-code: null, ipcidr: null, domain: null, geosite: null}}",
         "dns: {fallback-filter: {geoip-code: '', ipcidr: [], domain: [], geosite: []}}",
         "dns: {fallback-filter: {domain: [''], geosite: [''], provider-extra: {shape: null}}}",
+        // D-66 п.1 (D4/D5, owner 30.12): null elements skip;
+        // scalar elements stringify (DNS lists).
+        "dns: {fallback-filter: {ipcidr: [null], domain: [53], geosite: [true]}}",
     ] {
         let document = parse(source);
         document.check().expect("optional fallback filter shape");
@@ -494,9 +536,10 @@ fn rejects_invalid_fallback_filter_shapes_without_echoing_values() {
         ("{geoip: 'false'}", "dns.fallback-filter.geoip"),
         ("{geoip-code: 53}", "dns.fallback-filter.geoip-code"),
         ("{ipcidr: false}", "dns.fallback-filter.ipcidr"),
-        ("{ipcidr: [null]}", "dns.fallback-filter.ipcidr[]"),
+        // D-66 п.1: `{ipcidr: [null]}` и `{domain: [53]}` БОЛЬШЕ НЕ
+        // отказы — null-элементы пропускаются, скаляры строкифицируются
+        // (переехали в принимает-тест выше).
         ("{domain: private.example}", "dns.fallback-filter.domain"),
-        ("{domain: [53]}", "dns.fallback-filter.domain[]"),
         ("{geosite: {name: private}}", "dns.fallback-filter.geosite"),
         (
             "{geosite: [[private.example]]}",
@@ -572,6 +615,9 @@ fn accepts_empty_optional_nameserver_policy_shapes() {
         "dns: {nameserver-policy: null}",
         "dns: {nameserver-policy: {}}",
         "dns: {nameserver-policy: {disabled.example: []}}",
+        // D-66 п.1 (D4/D5): null elements skip; scalars stringify.
+        "dns: {nameserver-policy: {disabled.example: [null]}}",
+        "dns: {nameserver-policy: {disabled.example: [tls://resolver.example, 53, true]}}",
     ] {
         let document = parse(source);
         document.check().expect("empty policy shape");
@@ -598,11 +644,9 @@ fn rejects_invalid_nameserver_policy_shapes_without_echoing_selectors_or_values(
             "{private.example: {url: 'tls://private.example'}}",
             "dns.nameserver-policy[]",
         ),
-        (
-            "{private.example: [tls://resolver.example, false]}",
-            "dns.nameserver-policy[][]",
-        ),
-        ("{private.example: [null]}", "dns.nameserver-policy[][]"),
+        // D-66 п.1: скаляр/нулл элементы СПИСКА больше не отказы
+        // (строкификация/пропуск — переехали в принимает-тест выше);
+        // пустые строки и вложенные списки — по-прежнему отказы.
         ("{private.example: ['']}", "dns.nameserver-policy[][]"),
         (
             "{private.example: [[tls://resolver.example]]}",
@@ -621,7 +665,7 @@ fn invalid_nameserver_policy_refresh_preserves_the_last_good_snapshot() {
     let source = include_str!("fixtures/nameserver-policy.yaml");
     let store = ProfileStore::new(parse(source), UserRules::default()).expect("profile store");
     let prior = store.current().expect("current snapshot");
-    let invalid = "dns: {nameserver-policy: {private.example: [null]}}";
+    let invalid = "dns: {nameserver-policy: {private.example: ['']}}";
     assert!(matches!(
         store.refresh_provider(prior.generation(), parse(invalid)),
         Err(StoreError::Invalid(Error::Shape(field))) if field == "dns.nameserver-policy[][]"
@@ -1660,9 +1704,9 @@ fn ntp_section_shape_checks_the_pinned_raw_ntp_mirror() {
     // qualified path for the section-shaped reads).
     for (source, expected) in [
         ("ntp:\n  enable: 1\n", "enable"),
-        ("ntp:\n  enable: null\n", "enable"),
+        // D-66 п.1: нулл в булевом — НЕ задано (дефолт), а не
+        // отказ (`enable: null` / `write-to-system: null` приняты).
         ("ntp:\n  write-to-system: 'no'\n", "write-to-system"),
-        ("ntp:\n  write-to-system: null\n", "write-to-system"),
         ("ntp:\n  server: 5\n", "server"),
         ("ntp:\n  dialer-proxy: [proxy1]\n", "dialer-proxy"),
         ("ntp:\n  port: 0\n", "ntp.port"),
@@ -1680,6 +1724,11 @@ fn ntp_section_shape_checks_the_pinned_raw_ntp_mirror() {
             Err(Error::Shape(expected.to_owned())),
             "{source}"
         );
+    }
+    // D-66 п.1: нулл-булевы NTP-поля приняты (дефолты).
+    for null_field in ["enable", "write-to-system"] {
+        let source = format!("mode: rule\nntp:\n  {null_field}: null\n");
+        parse(&source).check().expect("null bool is unset");
     }
     // interval 0 is the disable spelling (the spawn guard) — accepted.
     parse("mode: rule\nntp:\n  enable: true\n  interval: 0\n")
