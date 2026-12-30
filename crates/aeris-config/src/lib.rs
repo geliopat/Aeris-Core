@@ -390,6 +390,41 @@ fn check_group_health(group: &Map<String, Value>, kind: &str) -> Result<(), Erro
     {
         return Err(shape("proxy-groups[].tolerance"));
     }
+    // Membership shape (срез 12-20; паритет GroupCommonOption
+    // parser.go:25-48). The reference decoder is weakly typed (string
+    // spellings coerce); Aeris keeps its strict-shape precedent —
+    // null reads as absent, the wrong type fails.
+    for field in [
+        "include-all",
+        "include-all-proxies",
+        "include-all-providers",
+    ] {
+        if group
+            .get(field)
+            .filter(|value| !value.is_null())
+            .is_some_and(|value| !value.is_boolean())
+        {
+            let path: &str = match field {
+                "include-all" => "proxy-groups[].include-all",
+                "include-all-proxies" => "proxy-groups[].include-all-proxies",
+                _ => "proxy-groups[].include-all-providers",
+            };
+            return Err(shape(path));
+        }
+    }
+    for (field, path) in [
+        ("filter", "proxy-groups[].filter"),
+        ("exclude-filter", "proxy-groups[].exclude-filter"),
+        ("empty-fallback", "proxy-groups[].empty-fallback"),
+    ] {
+        if group
+            .get(field)
+            .filter(|value| !value.is_null())
+            .is_some_and(|value| !value.is_string())
+        {
+            return Err(shape(path));
+        }
+    }
     Ok(())
 }
 

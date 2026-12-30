@@ -118,6 +118,12 @@ mod boot_clock;
 // (platform-neutral: pure data mapping, no I/O — the tun_pipeline
 // precedent).
 pub mod assembly;
+// 12-20: the group-membership filters (backtick-separated patterns,
+// leading `(?i)` flag) — consumed solely by the assembly group mapping
+// (parser.go:89-121 parity); the RE2-subset engine rides
+// aeris-routing::geodata::Regex (D-40), case-insensitive via the
+// additive 12-20 constructor.
+mod group_filter;
 // 11-4a (D-45 п.4 рантайм-применение): the runtime provider binding —
 // vehicle dispatch by type (inline/file/http over the п.4 vehicles +
 // fetcher lifecycle), the strategy-swap rebuild over the loaded

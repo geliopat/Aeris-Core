@@ -1,4 +1,8 @@
-//! Hand-rolled RE2-subset regular expressions for GEOSITE lists.
+//! Hand-rolled RE2-subset regular expressions for GEOSITE lists
+//! (срез 12-20: additionally powers the group-membership filters via
+//! [`Regex::new_case_insensitive`] — the subset and the fail-closed
+//! rejection list are unchanged; the case-insensitive mode is an
+//! additive constructor for the group-filter consumer).
 //!
 //! Why hand-rolled (D-40): the owner's `GeoSite.dat` corpus carries 367
 //! regex patterns in full RE2 syntax; promoting a regex crate from the
@@ -138,6 +142,11 @@ pub struct Regex {
     pattern: String,
     program: Vec<Inst>,
     classes: Vec<ClassSpec>,
+    /// Case-insensitive mode (срез 12-20): literal characters and
+    /// class ranges match their case variants. Set only through
+    /// [`Regex::new_case_insensitive`]; [`Regex::new`] keeps the
+    /// case-sensitive GEOSITE semantics.
+    ci: bool,
 }
 
 /// One instruction of the compiled program (Thompson-style, backtracked).
@@ -184,6 +193,29 @@ impl ClassMember {
             Self::Shortcut(kind, negated) => in_shortcut(kind, c) != negated,
         }
     }
+
+    /// Case-insensitive membership (срез 12-20): range members accept
+    /// the case variants of `c`; the ASCII shortcut sets (`\d \w \s`
+    /// and their complements) are case-invariant, so they stay exact.
+    fn contains_case_insensitive(self, c: char) -> bool {
+        match self {
+            Self::In(lo, hi) => case_variants(c).iter().any(|&v| v >= lo && v <= hi),
+            Self::Shortcut(..) => self.contains(c),
+        }
+    }
+}
+
+/// The case variants of one character: itself, its single-char upper
+/// and its single-char lower (срез 12-20). Single-char fold only —
+/// the multi-char expansions (e.g. `İ`) are out (documented divergence
+/// against Go's `unicode.SimpleFold` table; the practical filter
+/// vocabulary — ASCII letters + Cyrillic — folds one-to-one).
+fn case_variants(c: char) -> [char; 3] {
+    [
+        c,
+        c.to_uppercase().next().unwrap_or(c),
+        c.to_lowercase().next().unwrap_or(c),
+    ]
 }
 
 /// A character class: members plus the optional leading-`^` negation.
@@ -197,6 +229,17 @@ struct ClassSpec {
 impl ClassSpec {
     fn contains(&self, c: char) -> bool {
         let inside = self.members.iter().any(|&m| m.contains(c));
+        inside != self.negated
+    }
+
+    /// Case-insensitive membership (срез 12-20): the negation XOR stays
+    /// outside — a negated class under `(?i)` excludes the case variants
+    /// too (RE2/regexp2 semantics).
+    fn contains_ci(&self, c: char) -> bool {
+        let inside = self
+            .members
+            .iter()
+            .any(|&m| m.contains(c) || m.contains_case_insensitive(c));
         inside != self.negated
     }
 }
@@ -251,6 +294,18 @@ impl Regex {
     /// Compiles `pattern` into the supported subset. See the module docs
     /// for the accepted/rejected constructs.
     pub fn new(pattern: &str) -> Result<Self, RegexError> {
+        Self::compile(pattern, false)
+    }
+
+    /// Case-insensitive compilation of the same subset (срез 12-20;
+    /// group-membership filters). Inline-flag spelling is NOT parsed
+    /// here — the consumer strips the leading `(?i)` itself (the parser
+    /// keeps rejecting `(?...)`; the GEOSITE semantics are untouched).
+    pub fn new_case_insensitive(pattern: &str) -> Result<Self, RegexError> {
+        Self::compile(pattern, true)
+    }
+
+    fn compile(pattern: &str, ci: bool) -> Result<Self, RegexError> {
         if pattern.chars().count() > MAX_PATTERN_LEN {
             return Err(RegexError::PatternTooLong);
         }
@@ -276,7 +331,21 @@ impl Regex {
             pattern: pattern.to_owned(),
             program: compiler.program,
             classes: compiler.classes,
+            ci,
         })
+    }
+
+    /// Case-equivalence of two literal characters under the ci mode
+    /// (срез 12-20): equality, ASCII case-insensitive equality, or a
+    /// Unicode one-to-one fold approximation (full-lowercase string
+    /// equality of the two characters).
+    fn char_eq_ci(&self, a: char, b: char) -> bool {
+        if !self.ci {
+            return a == b;
+        }
+        a == b
+            || (a.is_ascii() && b.is_ascii() && a.eq_ignore_ascii_case(&b))
+            || (!a.is_ascii() && !b.is_ascii() && a.to_lowercase().eq(b.to_lowercase()))
     }
 
     /// The original pattern text.
@@ -285,7 +354,9 @@ impl Regex {
     }
 
     /// Whether any substring of `input` matches (Go `MatchString`
-    /// semantics: unanchored leftmost search, case-sensitive).
+    /// semantics: unanchored leftmost search; case-sensitive for
+    /// [`Regex::new`], case-insensitive for [`Regex::new_case_insensitive`] —
+    /// срез 12-20).
     pub fn is_match(&self, input: &str) -> bool {
         let chars: Vec<char> = input.chars().collect();
         let mut budget = Cell::new(STEP_BUDGET);
@@ -313,7 +384,7 @@ impl Regex {
         match self.program[pc] {
             Inst::Match => Some(pos),
             Inst::Char(c) => {
-                if input.get(pos) == Some(&c) {
+                if input.get(pos).is_some_and(|&ch| self.char_eq_ci(ch, c)) {
                     self.run(pc + 1, pos + 1, depth + 1, input, budget)
                 } else {
                     None
@@ -325,11 +396,14 @@ impl Regex {
             },
             Inst::Class(idx) => {
                 let class = &self.classes[usize::from(idx)];
-                match input.get(pos) {
-                    Some(&ch) if class.contains(ch) => {
-                        self.run(pc + 1, pos + 1, depth + 1, input, budget)
-                    }
-                    _ => None,
+                let hits = if self.ci {
+                    input.get(pos).is_some_and(|&ch| class.contains_ci(ch))
+                } else {
+                    input.get(pos).is_some_and(|&ch| class.contains(ch))
+                };
+                match hits {
+                    true => self.run(pc + 1, pos + 1, depth + 1, input, budget),
+                    false => None,
                 }
             }
             Inst::Start => {
@@ -913,6 +987,42 @@ mod tests {
         assert!(matches("ABC", "ABCx"));
         assert!(matches("[a-z]+", "abc"));
         assert!(!matches("[a-z]+", "ABC"));
+    }
+
+    // -- case-insensitive mode (срез 12-20; group membership filters) ----
+
+    fn matches_ci(pattern: &str, input: &str) -> bool {
+        Regex::new_case_insensitive(pattern)
+            .expect("compile")
+            .is_match(input)
+    }
+
+    #[test]
+    fn case_insensitive_literals_and_classes() {
+        // ASCII literals both directions.
+        assert!(matches_ci("abc", "ABC"));
+        assert!(matches_ci("ABC", "abc"));
+        assert!(!matches_ci("abc", "abd"));
+        // Cyrillic one-to-one fold (the owner-profile filter vocabulary).
+        assert!(matches_ci("мос", "🇷🇺 Москва"));
+        assert!(matches_ci("МОС", "🇷🇺 москва"));
+        // Character classes accept the case variants of the input.
+        assert!(matches_ci("[a-z]+", "ABC"));
+        assert!(!matches_ci("[a-z]+", "123"));
+        // Negated classes exclude the variants too (RE2/regexp2 parity).
+        assert!(!matches_ci("[^a]", "A"));
+        assert!(matches_ci("[^a]", "b"));
+        // ASCII shortcut sets are case-invariant.
+        assert!(matches_ci(r"\w+", "aB1_"));
+        assert!(matches_ci(r"\d+", "42"));
+    }
+
+    #[test]
+    fn case_insensitive_mode_is_opt_in() {
+        // The default constructor keeps the GEOSITE case-sensitive
+        // semantics untouched (12-20 is additive).
+        assert!(!matches("мос", "МОСКВА"));
+        assert!(matches("МОСКВА", "МОСКВА"));
     }
 
     #[test]

@@ -30,7 +30,13 @@
 //!    default-selected for `select` — other kinds ignore them, the
 //!    reference drops unknown per-type options); the kind vocabulary
 //!    fails closed (D-39: `smart`/`adaptive` excluded, `relay` removed
-//!    — [`GroupKind::parse`]); `dialer-proxy`/`age-secret-key` are
+//!    — [`GroupKind::parse`]); membership parity (срез 12-20): the
+//!    `include-all`/`include-all-proxies`/`include-all-providers`
+//!    family, the backtick-separated `filter`/`exclude-filter`
+//!    patterns (RE2-subset + leading `(?i)`; the reference regexp2 —
+//!    documented divergence) and the `empty-fallback`
+//!    validation/computation (default «COMPATIBLE», a node — never a
+//!    group); `dialer-proxy`/`age-secret-key` are
 //!    parsed and stored on the result ([`DeferredGroupField`], the D-45
 //!    parse+store discipline) with a deferral warning — the runtime
 //!    application lands with slice 11-4.
@@ -54,10 +60,15 @@
 //!   (warnings for absent providers/resources, `GroupSet` semantics) is
 //!   the compilation's.
 //! - Proxies themselves are NOT assembled here (the connect layer owns
-//!   them); `use:` provider expansion, the `empty-fallback`/runtime
-//!   group options and the provider vehicle binding are the runtime
-//!   slice (D-45). A group whose members cannot be resolved at compile
-//!   time (e.g. `use`-only) fails closed through `GroupSet::compile`.
+//!   them); `use:` provider expansion and the provider vehicle binding
+//!   are the runtime slice (D-45). Membership parity (срез 12-20) IS
+//!   mapped here: the `include-all` family, the backtick-separated
+//!   `filter`/`exclude-filter` patterns and the `empty-fallback`
+//!   validation/computation (parser.go:89-121 + groupbase.go parity —
+//!   static membership; provider-backed expansion stays behind the
+//!   deferred vehicle binding). A group whose members cannot be
+//!   resolved at compile time (e.g. `use`-only) fails closed through
+//!   `GroupSet::compile`.
 //!
 //! # Failure discipline
 //!
@@ -80,6 +91,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::group_filter;
 use aeris_config::{ConfigDocument, UserRules};
 use aeris_routing::{
     ChainRule, CompileError, GeoData, GroupCompileError, GroupKind, GroupSet, GroupSpec,
@@ -193,6 +205,14 @@ pub enum GroupFailure {
     Strategy,
     /// `hash-key` (load-balance) outside the vocabulary.
     HashKey,
+    /// A membership filter (`filter`/`exclude-filter`) failed pattern
+    /// compilation at the given path (срез 12-20; the pattern value
+    /// itself never rides the error — DIAGNOSTICS).
+    FilterRegex(&'static str),
+    /// `empty-fallback` is not a legal node (срез 12-20; parser.go:
+    /// 76-85 parity: a builtin target or an explicit proxy, never a
+    /// group).
+    EmptyFallback,
 }
 
 impl fmt::Display for GroupFailure {
@@ -204,6 +224,10 @@ impl fmt::Display for GroupFailure {
             Self::Tolerance => f.write_str("proxy-group tolerance out of range"),
             Self::Strategy => f.write_str("proxy-group strategy unsupported"),
             Self::HashKey => f.write_str("proxy-group hash-key unsupported"),
+            Self::FilterRegex(path) => write!(f, "invalid group filter pattern at {path}"),
+            Self::EmptyFallback => {
+                f.write_str("proxy-group empty fallback is not a known node (or is a group)")
+            }
         }
     }
 }
@@ -522,12 +546,32 @@ pub(crate) fn build_sub_rules(
 // the group assembly
 // ---------------------------------------------------------------------------
 
+/// The reference empty-fallback default (parser.go:76-78: an absent
+/// or empty spelling reads as «COMPATIBLE»).
+const DEFAULT_EMPTY_FALLBACK: &str = "COMPATIBLE";
+
+/// The reference builtin targets (config.go:900-905) — the legal
+/// `empty-fallback` node set besides the explicit proxies: they are
+/// nodes, never groups (the `ProxyGroup` check, parser.go:83-85).
+const BUILTIN_TARGETS: [&str; 6] = [
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "COMPATIBLE",
+    "PASS",
+    "PASS-RULE",
+];
+
 /// The group specs + the deferred field stores/warnings. The mapping is
 /// fail-closed on its own (the `tun_command` precedent): required
 /// name/type strings, typed health options, string members. Common
 /// options map for every kind; per-kind options decode the way the
 /// reference decoder does (other kinds keep their defaults — the
-/// reference drops unknown per-type options). The deferred fields
+/// reference drops unknown per-type options). Membership parity
+/// (срез 12-20, parser.go:89-121 + groupbase.go:66-80/200-232):
+/// `include-all`/`include-all-proxies`/`include-all-providers`, the
+/// backtick-separated `filter`/`exclude-filter` patterns and the
+/// `empty-fallback` validation/computation. The deferred fields
 /// (`dialer-proxy`/`age-secret-key`, D-45) are stored + reported; the
 /// compiled group ignores them until slice 11-4.
 pub(crate) fn build_groups(
@@ -539,6 +583,10 @@ pub(crate) fn build_groups(
     let Some(groups) = doc.proxy_groups() else {
         return Ok((specs, deferred));
     };
+    // The membership universe (срез 12-20): the sorted explicit proxy
+    // names (the reference `AllProxies`, config.go:920+956 — slices.Sort;
+    // UTF-8 byte order is Rust's `Ord`) + the provider count.
+    let all_names = all_proxy_names(doc);
     for group in groups {
         let map = group.as_object().ok_or(GroupFailure::Body)?;
         let name = required_field(map, "name", "proxy-groups[].name")?;
@@ -560,6 +608,113 @@ pub(crate) fn build_groups(
                 }
             }
             Some(_) => return Err(GroupFailure::Field("proxy-groups[].proxies").into()),
+        }
+        // -- membership parity (срез 12-20) --------------------------------
+        let include_all = optional_bool(map, "include-all", "proxy-groups[].include-all")?;
+        let include_all_proxies = include_all
+            || optional_bool(
+                map,
+                "include-all-proxies",
+                "proxy-groups[].include-all-proxies",
+            )?;
+        let include_all_providers = include_all
+            || optional_bool(
+                map,
+                "include-all-providers",
+                "proxy-groups[].include-all-providers",
+            )?;
+        // The `use` count keeps the empty-result check honest (parser.go:
+        // 114/119: `errMissProxy` fires only when BOTH lists are empty).
+        // Provider-backed member expansion itself rides the deferred
+        // vehicle binding (D-45): `include-all-providers` counts the
+        // providers into the effective `use` (parser.go:94-96 sets
+        // `Use = AllProviders`) so a provider-backed group never
+        // receives the fallback member — it stays empty and fails
+        // closed through `GroupSet::compile` (the documented `use`-only
+        // boundary).
+        let use_count = match map.get("use") {
+            None | Some(Value::Null) => 0,
+            Some(Value::Array(items)) => {
+                let mut count = 0;
+                for item in items {
+                    match item {
+                        Value::String(_) => count += 1,
+                        _ => return Err(GroupFailure::Field("proxy-groups[].use").into()),
+                    }
+                }
+                count
+            }
+            Some(_) => return Err(GroupFailure::Field("proxy-groups[].use").into()),
+        };
+        let effective_use = use_count
+            + if include_all_providers {
+                provider_count(doc)
+            } else {
+                0
+            };
+        // `empty-fallback` (parser.go:76-85): validated for EVERY group
+        // — a builtin target or an explicit proxy; a group name (or any
+        // unknown name) fails.
+        let fallback = optional_str(map, "empty-fallback", "proxy-groups[].empty-fallback")?
+            .filter(|text| !text.is_empty())
+            .unwrap_or(DEFAULT_EMPTY_FALLBACK);
+        if !BUILTIN_TARGETS.contains(&fallback)
+            && !all_names.iter().any(|candidate| candidate == fallback)
+        {
+            return Err(GroupFailure::EmptyFallback.into());
+        }
+        // The filter/exclude-filter patterns compile for EVERY group
+        // (the reference `NewGroupBase` compiles both regardless of
+        // `include-all`; an invalid reference pattern panics — Aeris
+        // fails closed with a typed error instead, the same outcome).
+        // `filter` only WALKS the membership below `include-all-proxies`
+        // (parser.go:97); `exclude-filter` always applies (the runtime
+        // GetProxies parity).
+        let filter = group_filter::parse(
+            optional_str(map, "filter", "proxy-groups[].filter")?.unwrap_or(""),
+            "proxy-groups[].filter",
+        )
+        .map_err(GroupFailure::FilterRegex)?;
+        if include_all_proxies {
+            // parser.go:97-117: filter-matched nodes — or ALL nodes when
+            // no filter. The parity walk is node × expression (a name
+            // matching several expressions is appended per expression —
+            // the reference quirk, parser.go:104-110). An empty result
+            // with an empty `use` becomes the fallback member.
+            match filter {
+                Some(filter) => {
+                    for candidate in &all_names {
+                        for regex in filter.regexes() {
+                            if regex.is_match(candidate) {
+                                members.push(candidate.clone());
+                            }
+                        }
+                    }
+                }
+                None => members.extend(all_names.iter().cloned()),
+            }
+            if members.is_empty() && effective_use == 0 {
+                members.push(fallback.to_owned());
+            }
+        }
+        // `exclude-filter`: the reference applies it at RUNTIME
+        // (groupbase.go:200-232 — the whole member list, explicit
+        // members included; an empty result becomes the fallback
+        // member). Aeris membership is static — the same outcome is
+        // computed at assembly time (dynamic provider membership would
+        // need the deferred vehicle binding, D-45). A group that had
+        // no members stays empty (the `use`-only boundary above).
+        if let Some(exclude) = group_filter::parse(
+            optional_str(map, "exclude-filter", "proxy-groups[].exclude-filter")?.unwrap_or(""),
+            "proxy-groups[].exclude-filter",
+        )
+        .map_err(GroupFailure::FilterRegex)?
+        {
+            let had_members = !members.is_empty();
+            members.retain(|member| !exclude.matches(member));
+            if had_members && members.is_empty() && effective_use == 0 {
+                members.push(fallback.to_owned());
+            }
         }
         let mut spec = GroupSpec::new(name, kind, members);
         // Common options (GroupCommonOption parity). `url` keeps the
@@ -585,8 +740,27 @@ pub(crate) fn build_groups(
             Some(Value::Bool(value)) => *value,
             Some(_) => return Err(GroupFailure::Field("proxy-groups[].lazy").into()),
         };
-        if let Some(text) = optional_str(map, "expected-status", "proxy-groups[].expected-status")?
-        {
+        // expected-status: the reference decoder is weakly typed — a
+        // scalar spelling coerces into the string field
+        // (WeaklyTypedInput; the profile emits `204` unquoted). Aeris
+        // mirrors the INTEGER form (12-19 порт-список precedent: целые
+        // строкифицируются); дробные/bool/списки — отказ с тем же
+        // итогом (эталон строкифицирует и отказывает на разборе
+        // диапазона — сессия не собирается в обоих случаях).
+        let expected_status = match map.get("expected-status") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(Value::Number(number)) => Some(
+                number
+                    .as_i64()
+                    .map(|value| value.to_string())
+                    .ok_or(GroupFailure::Field("proxy-groups[].expected-status"))?,
+            ),
+            Some(_) => {
+                return Err(GroupFailure::Field("proxy-groups[].expected-status").into());
+            }
+        };
+        if let Some(text) = expected_status {
             spec = spec.with_expected_status(text);
         }
         // Per-kind options (the reference decodes them per type).
@@ -696,6 +870,51 @@ fn optional_uint(
         None => Ok(None),
         Some(value) => value.as_u64().map(Some).ok_or(GroupFailure::Field(path)),
     }
+}
+
+/// An optional boolean field: absent or null reads as false; a present
+/// non-boolean fails (срез 12-20). The reference decoder is weakly
+/// typed (string spellings coerce); Aeris keeps its strict-shape
+/// precedent — the divergence is documented (PARITY §5, 12-20).
+fn optional_bool(
+    map: &Map<String, Value>,
+    key: &'static str,
+    path: &'static str,
+) -> Result<bool, GroupFailure> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(GroupFailure::Field(path)),
+    }
+}
+
+/// The membership universe (срез 12-20): the explicit proxy names,
+/// sorted (the reference `AllProxies` — config.go:920 collects them in
+/// document order, config.go:956 `slices.Sort`; UTF-8 byte order is
+/// Rust's `Ord`). Malformed entries are skipped defensively — the
+/// structural gate owns their rejection, and a nameless entry can
+/// never be a member.
+fn all_proxy_names(doc: &ConfigDocument) -> Vec<String> {
+    let mut names: Vec<String> = doc
+        .proxies()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .get("name")
+                .and_then(|value| value.as_str())
+                .filter(|name| !name.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The `proxy-providers` count (срез 12-20; the effective-`use` parity
+/// of `include-all-providers` — parser.go:94-96).
+fn provider_count(doc: &ConfigDocument) -> usize {
+    doc.proxy_providers().map_or(0, Map::len)
 }
 
 // ---------------------------------------------------------------------------
@@ -1114,6 +1333,235 @@ mod tests {
         assert!(matches!(
             err,
             AssemblyError::GroupCompile(GroupCompileError::DuplicateName(_))
+        ));
+    }
+
+    // -- membership parity (срез 12-20; parser.go:89-121) -------------------
+
+    /// The owner-profile node forms (the FlClashX emission): the
+    /// sorted `AllProxies` walk is observable through the member order.
+    const MEMBERSHIP_NODES: &str = "proxies:\n  - {name: '🇷🇺 Москва', type: socks5, server: 192.0.2.11, port: 1080}\n  - {name: '🇷🇺 Москва 2', type: socks5, server: 192.0.2.12, port: 1080}\n  - {name: '🇵🇱 Гданьск', type: socks5, server: 192.0.2.13, port: 1080}\n";
+
+    fn member_names(routing: &AssembledRouting, group: &str) -> Vec<String> {
+        routing
+            .groups()
+            .get(group)
+            .expect("group compiled")
+            .members()
+            .to_vec()
+    }
+
+    #[test]
+    fn include_all_appends_every_node_after_the_explicit_list() {
+        // Parity: the explicit list stays FIRST (document order), then
+        // ALL nodes (sorted `AllProxies`) append — a node already
+        // explicit appears twice (the reference keeps duplicates;
+        // parser.go:112).
+        let doc = document(&format!(
+            "{MEMBERSHIP_NODES}proxy-groups:\n  - {{name: Sel, type: select, proxies: ['🇵🇱 Гданьск'], include-all: true}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        // Parity order: the explicit list first, then the FULL sorted
+        // `AllProxies` walk (the duplicate Гданьск lands where the walk
+        // reaches it — the reference appends without dedup).
+        assert_eq!(
+            member_names(&routing, "Sel"),
+            ["🇵🇱 Гданьск", "🇵🇱 Гданьск", "🇷🇺 Москва", "🇷🇺 Москва 2"]
+        );
+    }
+
+    #[test]
+    fn filter_membership_uses_the_owner_profile_form() {
+        // «🇷🇺 Автовыбор»: explicit list EMPTY, membership ONLY by
+        // `filter: (?i)(Мос)` — the blocking profile shape. Matched
+        // nodes arrive in the sorted `AllProxies` order.
+        let doc = document(&format!(
+            "{MEMBERSHIP_NODES}proxy-groups:\n  - {{name: '🇷🇺 Автовыбор', type: load-balance, proxies: [], include-all: true, filter: '(?i)(мос)'}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(
+            member_names(&routing, "🇷🇺 Автовыбор"),
+            ["🇷🇺 Москва", "🇷🇺 Москва 2"]
+        );
+    }
+
+    #[test]
+    fn exclude_filter_membership_uses_the_owner_profile_form() {
+        // «🌍 Автовыбор»: explicit list EMPTY, `exclude-filter`
+        // removes the «Мос» nodes from the whole member list (the
+        // reference applies it at runtime — groupbase.go:200-213;
+        // static membership computes the same outcome here).
+        let doc = document(&format!(
+            "{MEMBERSHIP_NODES}proxy-groups:\n  - {{name: '🌍 Автовыбор', type: load-balance, proxies: [], include-all: true, exclude-filter: '(?i)(мос)'}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(member_names(&routing, "🌍 Автовыбор"), ["🇵🇱 Гданьск"]);
+    }
+
+    #[test]
+    fn empty_filter_result_becomes_the_default_fallback() {
+        // parser.go:114-116: an empty membership with an empty `use`
+        // becomes the `empty-fallback` member (default «COMPATIBLE» —
+        // a builtin target, never a group).
+        let doc = document(&format!(
+            "{MEMBERSHIP_NODES}proxy-groups:\n  - {{name: Auto, type: load-balance, proxies: [], include-all: true, filter: '(?i)(нет-такого)'}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(member_names(&routing, "Auto"), ["COMPATIBLE"]);
+    }
+
+    #[test]
+    fn explicit_members_suppress_the_fallback() {
+        // parser.go:114: the fallback substitution fires only when the
+        // WHOLE list (explicit + filtered) is empty.
+        let doc = document(&format!(
+            "{MEMBERSHIP_NODES}proxy-groups:\n  - {{name: Auto, type: load-balance, proxies: ['🇵🇱 Гданьск'], include-all: true, filter: '(?i)(нет-такого)'}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(member_names(&routing, "Auto"), ["🇵🇱 Гданьск"]);
+    }
+
+    #[test]
+    fn exclude_filter_emptying_the_members_falls_back_at_runtime_parity() {
+        // groupbase.go:230-232: the runtime member list empties after
+        // the exclusion → the EmptyFallback member answers.
+        let doc = document(&format!(
+            "{MEMBERSHIP_NODES}proxy-groups:\n  - {{name: Auto, type: load-balance, proxies: ['🇵🇱 Гданьск'], exclude-filter: '(?i)(дан)'}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(member_names(&routing, "Auto"), ["COMPATIBLE"]);
+    }
+
+    #[test]
+    fn empty_membership_without_include_all_fails_like_errmissproxy() {
+        // parser.go:119-121: `use` AND `proxies` both empty — the
+        // errMissProxy shape (GroupSet::compile carries the message).
+        let doc = document("proxy-groups:\n  - {name: Auto, type: load-balance, proxies: []}\n");
+        let err = assemble(&doc, None).expect_err("empty members fail");
+        assert!(matches!(
+            err,
+            AssemblyError::GroupCompile(GroupCompileError::EmptyMembers(_))
+        ));
+    }
+
+    #[test]
+    fn filter_multiplicity_quirk_is_mirrored() {
+        // parser.go:104-110: the node appends per MATCHING expression —
+        // two identical filters duplicate every match.
+        let doc = document(&format!(
+            "{MEMBERSHIP_NODES}proxy-groups:\n  - {{name: Auto, type: load-balance, proxies: [], include-all: true, filter: '(?i)(мос)`(?i)(мос)'}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(
+            member_names(&routing, "Auto"),
+            ["🇷🇺 Москва", "🇷🇺 Москва", "🇷🇺 Москва 2", "🇷🇺 Москва 2"]
+        );
+    }
+
+    #[test]
+    fn filter_without_include_all_never_changes_membership() {
+        // The reference walks the filter ONLY under
+        // `include-all-proxies` (parser.go:97); GroupBase's filterRegs
+        // never touch the compatible (explicit) members.
+        let doc = document(&format!(
+            "{MEMBERSHIP_NODES}proxy-groups:\n  - {{name: Sel, type: select, proxies: ['🇵🇱 Гданьск'], filter: '(?i)(мос)'}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        assert_eq!(member_names(&routing, "Sel"), ["🇵🇱 Гданьск"]);
+    }
+
+    #[test]
+    fn empty_fallback_validation_rejects_groups_and_unknowns() {
+        // parser.go:76-85: the fallback must be a NODE — a builtin
+        // target or an explicit proxy; a group (or anything unknown)
+        // fails closed. Validation runs for EVERY group.
+        // A group name as the fallback — отказ.
+        assert_eq!(
+            assembly_error(
+                "proxy-groups:\n  - {name: G, type: select, proxies: [DIRECT]}\n  - {name: A, type: select, proxies: [G], empty-fallback: G}\n"
+            ),
+            AssemblyError::Group(GroupFailure::EmptyFallback)
+        );
+        // An unknown name — отказ.
+        assert_eq!(
+            assembly_error(&format!(
+                "{MEMBERSHIP_NODES}proxy-groups:\n  - {{name: A, type: select, proxies: [], include-all: true, empty-fallback: 'нет-такого'}}\n"
+            )),
+            AssemblyError::Group(GroupFailure::EmptyFallback)
+        );
+        // A builtin target (не дефолт) — проходит; явная нода — проходит.
+        let doc = document(&format!(
+            "{MEMBERSHIP_NODES}proxy-groups:\n  - {{name: A, type: select, proxies: [], include-all: true, empty-fallback: DIRECT}}\n  - {{name: B, type: select, proxies: [], include-all: true, empty-fallback: '🇵🇱 Гданьск'}}\n"
+        ));
+        assemble(&doc, None).expect("builtin + explicit fallbacks pass");
+    }
+
+    #[test]
+    fn membership_field_shapes_fail_closed() {
+        // The include-all family — булевы; фильтры — строки
+        // (структурный прецедент строгих форм; WeaklyTypedInput-
+        // принуждение эталона — задокументированная дивергенция).
+        assert_eq!(
+            assembly_error(
+                "proxy-groups:\n  - {name: A, type: select, proxies: [x], include-all: 'yes'}\n"
+            ),
+            AssemblyError::Group(GroupFailure::Field("proxy-groups[].include-all"))
+        );
+        assert_eq!(
+            assembly_error(
+                "proxy-groups:\n  - {name: A, type: select, proxies: [x], filter: 42}\n"
+            ),
+            AssemblyError::Group(GroupFailure::Field("proxy-groups[].filter"))
+        );
+        // Regex вне RE2-подмножества (инлайн-флаги кроме (?i)) —
+        // отказ только путём поля (значения в диагностику не едут).
+        assert_eq!(
+            assembly_error(
+                "proxy-groups:\n  - {name: A, type: select, proxies: [], include-all: true, filter: '(?im)x'}\n"
+            ),
+            AssemblyError::Group(GroupFailure::FilterRegex("proxy-groups[].filter"))
+        );
+        assert_eq!(
+            assembly_error(
+                "proxy-groups:\n  - {name: A, type: select, proxies: [], exclude-filter: '(unclosed'}\n"
+            ),
+            AssemblyError::Group(GroupFailure::FilterRegex("proxy-groups[].exclude-filter"))
+        );
+    }
+
+    #[test]
+    fn expected_status_integer_form_matches_the_weak_decoder() {
+        // Находка верификации 12-20 на реальном профиле: `expected-status: 204`
+        // (скаляр без кавычек) — эталонный декодер слаботипен (строка из
+        // скаляра); Aeris строкифицирует целое (прецедент 12-19).
+        let doc = document(
+            "proxy-groups:\n  - {name: Auto, type: url-test, proxies: [DIRECT], expected-status: 204}\n",
+        );
+        let routing = assemble(&doc, None).expect("integer expected-status passes");
+        assert_eq!(routing.groups().len(), 1);
+        // Дробная форма — отказ (итог тот же: сессия не собирается).
+        assert_eq!(
+            assembly_error(
+                "proxy-groups:\n  - {name: Auto, type: url-test, proxies: [DIRECT], expected-status: 2.5}\n"
+            ),
+            AssemblyError::Group(GroupFailure::Field("proxy-groups[].expected-status"))
+        );
+    }
+
+    #[test]
+    fn include_all_providers_stays_behind_the_vehicle_deferral() {
+        // parser.go:94-96 sets `Use = AllProviders`; the member
+        // expansion rides the deferred provider vehicle binding
+        // (D-45) — the group stays empty and fails closed (the
+        // documented `use`-only boundary), NOT the COMPATIBLE fallback.
+        let doc = document(
+            "proxy-providers:\n  pv:\n    type: http\n    url: https://example.com/p.yaml\n\
+             proxy-groups:\n  - {name: A, type: select, proxies: [], include-all: true, include-all-providers: true}\n",
+        );
+        let err = assemble(&doc, None).expect_err("provider-backed membership fails closed");
+        assert!(matches!(
+            err,
+            AssemblyError::GroupCompile(GroupCompileError::EmptyMembers(_))
         ));
     }
 

@@ -661,6 +661,41 @@ fn health_fields_keep_zero_and_empty_values_and_scope_tolerance() {
 }
 
 #[test]
+fn rejects_invalid_membership_field_shapes() {
+    // 12-20: the include-all family — булевы; filter/exclude-filter/
+    // empty-fallback — строки (строгий форм-прецедент; строковые
+    // принуждения WeaklyTypedInput эталона не повторяются).
+    for (field, value) in [
+        ("include-all", "'yes'"),
+        ("include-all", "1"),
+        ("include-all-proxies", "1"),
+        ("include-all-providers", "[true]"),
+        ("filter", "42"),
+        ("exclude-filter", "['(?i)a']"),
+        ("empty-fallback", "7"),
+    ] {
+        let source = format!(
+            "proxy-groups: [{{name: A, type: select, proxies: [DIRECT], {field}: {value}}}]"
+        );
+        let error = parse(&source)
+            .check()
+            .expect_err("invalid membership field");
+        assert_eq!(error, Error::Shape(format!("proxy-groups[].{field}")));
+    }
+}
+
+#[test]
+fn membership_fields_accept_the_owner_profile_forms() {
+    // 12-20: формы профиля владельца (FlClashX): include-all: true,
+    // `filter: '(?i)(...)'`, пустой явный список, явный
+    // empty-fallback — структурный гейт пропускает (семантика
+    // членства — слой сборки aeris-core).
+    let source = "proxies:\n  - {name: n1, type: socks5, server: 192.0.2.1, port: 1080}\n\
+                  proxy-groups:\n  - {name: Auto, type: load-balance, proxies: [], include-all: true, filter: '(?i)(n)'}\n  - {name: Rest, type: load-balance, proxies: [], include-all: true, exclude-filter: '(?i)(n)'}\n  - {name: Sel, type: select, proxies: [Auto], empty-fallback: DIRECT}";
+    parse(source).check().expect("membership shapes pass");
+}
+
+#[test]
 fn invalid_group_health_refresh_preserves_the_previous_snapshot() {
     let source = include_str!("fixtures/group-health.yaml");
     let store = ProfileStore::new(parse(source), UserRules::default()).expect("profile store");
