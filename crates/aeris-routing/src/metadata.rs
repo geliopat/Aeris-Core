@@ -168,6 +168,14 @@ impl Metadata {
         self.dst_ip = Some(ip);
     }
 
+    /// Clears the destination address (срез 12-34, D-65 п.5 — паритет
+    /// `replaceDomain`: `metadata.DstIP = netip.Addr{}` при
+    /// `override-destination`). The IP matchers go dark for the rest of
+    /// the match pass — the sniffed domain rules the routing.
+    pub fn clear_dst_ip(&mut self) {
+        self.dst_ip = None;
+    }
+
     /// Reference parity (`metadata.DstGeoIP = codes`): the mmdb-mode GEOIP
     /// matcher stores the lookup result — including an empty one (the
     /// reference nil-check then short-circuits later rules).
@@ -256,6 +264,17 @@ mod tests {
         let mut md = Metadata::new().with_dst_ip("127.0.0.1".parse().unwrap());
         md.set_dst_ip("::1".parse().unwrap());
         assert_eq!(md.dst_ip().unwrap().to_string(), "::1");
+    }
+
+    #[test]
+    fn clear_dst_ip_blacks_the_ip_matchers() {
+        // Срез 12-34 (D-65 п.5): паритет replaceDomain — адрес гаснет.
+        let mut md = Metadata::new()
+            .with_dst_ip("93.184.216.34".parse().unwrap())
+            .with_domain("example.org");
+        md.clear_dst_ip();
+        assert!(md.dst_ip().is_none());
+        assert_eq!(md.domain(), Some("example.org"), "домен НЕ страдает");
     }
 
     #[test]

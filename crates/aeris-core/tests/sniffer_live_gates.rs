@@ -74,7 +74,7 @@ fn gated_doc(device_name: &str) -> ConfigDocument {
          tun:\n  enable: true\n  stack: rips\n  device: {device_name}\n\
          \x20 route-address: [203.0.113.0/24]\n\n\
          sniffer:\n  enable: true\n  sniffing: [tls, http, quic]\n  \
-         port-whitelist:\n    - '443'\n    - '80,8080'\n"
+         port-whitelist:\n    - '443'\n    - '80'\n    - '8080'\n"
     ))
     .expect("the gated document parses")
 }

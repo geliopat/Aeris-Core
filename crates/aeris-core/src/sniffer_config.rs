@@ -20,21 +20,31 @@
 //!   с предупреждением (гео/правило-движков в Aeris нет — граница,
 //!   НЕ скрытый no-op);
 //! - `override-destination`/`force-dns-mapping`/`parse-pure-ip` —
-//!   REPORTED, не применены: задокументированная дивергенция
-//!   «ADDs the domain, KEEPS the dst-адрес» (`dns_pipeline.rs:52-55`)
-//!   — у Aeris подменять назначение некому (маршрут выбран адресом);
-//!   прецедент `dns.enable` («REPORTED, not applied»);
+//!   ИСПОЛНЯЮТСЯ (решение владельца D-65, 30.12): дефолты эталона
+//!   TRUE (`config.go:592-601`); `parse-pure-ip` — инспектировать
+//!   поток БЕЗ известного домена; `force-dns-mapping` — принудительно
+//!   инспектировать DNS-отображённый поток (известный домен из
+//!   хост-фида); `override-destination` — подмена назначения после
+//!   сниффинга (домен правит маршрутизацией; адрес назначения гаснет
+//!   из metadata — паритет `replaceDomain`; payload-нога едет к
+//!   исходному пиру потока — граница задокументирована);
 //! - серверный QUIC Initial (stateful DCID, D-46) — ОТЛОЖЕН до
 //!   закрытия этапа 12 (решение владельца 30.12): скоуп сниффера —
 //!   клиентский путь.
 //!
 //! # Интерпретации (внутренние, зафиксированы ДО кода)
 //!
-//! - пустой секционный список `sniffing` = «фильтра по протоколам
-//!   НЕТ» (все три закреплённых протокола {tls, http, quic} —
-//!   гейтом секции служит `enable`); закреплённый исходник эталона
-//!   в репо не вендорен (`upstream/` — только sources.json) —
-//!   сверка с pinned-коммитом отложена до апстрим-аудита;
+//! - выбор протоколов (D-65 п.2/п.3, паритет `parseSniffer`
+//!   `config.go:1785-1841`): карта `sniff:` НЕПУСТА → протоколы =
+//!   КЛЮЧИ карты (секционный `sniffing` не влияет); карта ПУСТА →
+//!   протоколы = `sniffing`-список; ОБА пусты → НИЧЕГО не
+//!   инспектируется («пусто = ничего», прежняя дом-семантика
+//!   «пусто = всё» ОТМЕНЕНА — тихое расширение инспекции);
+//! - портовые ветви ИСКЛЮЧИТЕЛЬНЫ (D-65 п.4): карта непуста →
+//!   пер-протокольные `ports` (пусто = ВСЕ порты — паритет
+//!   `Check`: пустые диапазоны → true), секционный
+//!   `port-whitelist` ИГНОРИРУЕТСЯ; карта пуста → легаси-ветвь:
+//!   секционный `port-whitelist` (пусто = все порты);
 //! - доменные образцы: точное имя, `*.domain` (поддомены, ВЕРШИНА
 //!   НЕ входит), `+.domain` (вершина + поддомены) — грамматика
 //!   DOMAIN-SUFFIX эталона; проверка символов домена — минимальная
@@ -109,14 +119,6 @@ pub enum SnifferWarning {
         /// The deferred form prefix (статический словарь: `geoip:`
         /// / `rule-set:`).
         form: &'static str,
-    },
-    /// A reference key parsed but NOT applied (задокументированная
-    /// дивергенция «KEEPs dst-адрес» — подменять назначение некому):
-    /// `override-destination` / `force-dns-mapping` /
-    /// `parse-pure-ip` при истинном значении.
-    ReportedNotApplied {
-        /// The key path (статический словарь).
-        key: &'static str,
     },
 }
 
@@ -250,8 +252,9 @@ impl SnifferProtocol {
 /// One `sniff:` record (пер-протокольная конфигурация).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SnifferProtocolConfig {
-    /// Per-protocol port list (пусто = «ограничения портов протокола
-    /// НЕТ — секционный `port-whitelist` решает»).
+    /// Per-protocol port list (D-65 п.4: при НЕПУСТОЙ карте
+    /// `sniff:` пусто = «ВСЕ порты» — паритет `Check`; секционный
+    /// `port-whitelist` в этой ветви ИГНОРИРУЕТСЯ).
     pub ports: Vec<PortRange>,
     /// `None` — наследовать секционное значение (явный null —
     /// семантика эталона `*bool`); `Some` — записано.
@@ -260,13 +263,13 @@ pub struct SnifferProtocolConfig {
 
 /// The mapped `sniffer:` settings (тип-план рантайм-контура
 /// 12-16-ii/iii; значения КАК НАПИСАНЫ + честные решения маппера).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnifferSettings {
     /// `enable` — мастер-гейт секции (дефолт false — Go zero value).
     pub enabled: bool,
     /// Секционный `sniffing`-список протоколов (КАК НАПИСАН,
-    /// дедуплицирован; пусто = «фильтра НЕТ» — модуль-док
-    /// «Интерпретации»).
+    /// дедуплицирован); влияет ТОЛЬКО при пустой карте `sniff:`
+    /// (D-65 п.2/п.3 — модуль-док «Интерпретации»).
     pub sniffing: Vec<SnifferProtocol>,
     /// Пер-протокольные записи `sniff:` (ключи нормализованы,
     /// порядок — канонический tls/http/quic).
@@ -275,32 +278,69 @@ pub struct SnifferSettings {
     pub force_domains: Vec<DomainPattern>,
     /// `skip-domain` образцы (КАК НАПИСАНЫ, валидированы).
     pub skip_domains: Vec<DomainPattern>,
-    /// `port-whitelist` диапазоны (списки+диапазоны в элементах).
+    /// `port-whitelist` диапазоны (элементы — «N»/«N-M»; D-65 п.6:
+    /// запятая внутри элемента — ОТКАЗ). Влияет ТОЛЬКО при пустой
+    /// карте `sniff:` (D-65 п.4 — исключительные ветви).
     pub port_whitelist: Vec<PortRange>,
     /// `skip-src-address` записи (CIDR исполняются, формы — перенос).
     pub skip_src_addresses: Vec<AddressFilter>,
     /// `skip-dst-address` записи (idem).
     pub skip_dst_addresses: Vec<AddressFilter>,
-    /// REPORTED-решения маппера (порядок детерминирован — секционное
-    /// следование; REPORTED перед переносами форм).
+    /// Секционный `override-destination` (D-65 п.5: дефолт эталона
+    /// TRUE — `config.go:592-601`; пер-протокольная запись может
+    /// переопределить).
+    pub override_destination: bool,
+    /// `force-dns-mapping` (D-65 п.5: дефолт TRUE — принудительный
+    /// снифф DNS-отображённого потока).
+    pub force_dns_mapping: bool,
+    /// `parse-pure-ip` (D-65 п.5: дефолт TRUE — инспектировать
+    /// поток без известного домена).
+    pub parse_pure_ip: bool,
+    /// Честные решения маппера (порядок детерминирован — секционное
+    /// следование).
     pub warnings: Vec<SnifferWarning>,
+}
+
+impl Default for SnifferSettings {
+    /// Дефолты — паритет `RawSniffer` эталона (`config.go:592-601`):
+    /// `enable` ложен, три операционных поля — ИСТИННЫ (прежняя
+    /// дом-семантика «все дефолты false» ОТМЕНЕНА решением D-65).
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sniffing: Vec::new(),
+            per_protocol: Vec::new(),
+            force_domains: Vec::new(),
+            skip_domains: Vec::new(),
+            port_whitelist: Vec::new(),
+            skip_src_addresses: Vec::new(),
+            skip_dst_addresses: Vec::new(),
+            override_destination: true,
+            force_dns_mapping: true,
+            parse_pure_ip: true,
+            warnings: Vec::new(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // the mapping helpers (дисциплина: путь поля — НИКОГДА значение)
 // ---------------------------------------------------------------------------
 
-/// Read one bool field (`field` — ключ поиска, `path` — путь отказа;
-/// дефолт — Go zero value `false`; отсутствие/явный null — дефолт;
-/// неверный тип — отказ: структурный слой уже отверг, семантический
-/// слой зеркалит — прецедент `ZapretSettings::from_section`).
+/// Read one bool field (`field` — ключ поиска, `path` — путь отказа,
+/// `default` — значение при отсутствии/явном null; неверный тип —
+/// отказ: структурный слой уже отверг, семантический слой зеркалит —
+/// прецедент `ZapretSettings::from_section`). Дефолты — паритет
+/// `RawSniffer` эталона (`config.go:592-601`): `enable` — false,
+/// операционные три — true (D-65 п.5).
 fn bool_field(
     section: &Map<String, Value>,
     field: &str,
     path: &'static str,
+    default: bool,
 ) -> Result<bool, SnifferError> {
     match section.get(field) {
-        None | Some(Value::Null) => Ok(false),
+        None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(flag)) => Ok(*flag),
         Some(_) => Err(SnifferError::config(path)),
     }
@@ -350,9 +390,11 @@ fn string_list(
 /// Дивергенции порт-списка (задокументированы, 30.12):
 /// - элемент > 65535: эталон УСЕКАЕТ значение в u16 (ParseUint 64 →
 ///   cast), Aeris — отказ (fail-closed, D-35-постура);
-/// - `N,M` внутри одного элемента: Aeris мягче ссылочного
-///   спискового пути (прецедент `parse_unsigned_range` сохранён —
-///   регрессия фикстуры '80,443');
+/// - `N,M` внутри одного элемента: ОТКАЗ (D-65 п.6, решение
+///   владельца 30.12 — паритет ссылочного спискового пути: запятая
+///   → `/` подставляется ТОЛЬКО в строковом пути `newIntRanges`,
+///   списочный путь каждый элемент гоняет через ОДИН `newIntRange`,
+///   ranges.go:23-25/33-48); прежняя мягкость ОТМЕНЕНА;
 /// - пробельный элемент: см. выше (вырожденный Range(0,0) против
 ///   отказа).
 fn port_scalar_list(
@@ -395,32 +437,28 @@ fn port_scalar_list(
 
 /// Parse one port-range element: `N` либо `N-M` (парные N>M —
 /// МЕНЯЮТСЯ, прецедент `parse_unsigned_range`; максимум 65535;
-/// `path` — путь поля-источника отказа).
+/// `path` — путь поля-источника отказа). D-65 п.6 (решение
+/// владельца 30.12): элемент — ОДИН диапазон; запятая внутри
+/// элемента («80,443») — ОТКАЗ (паритет спискового пути эталона:
+/// каждый элемент списка — один `newIntRange`; мягкость прежнего
+/// сплита ОТМЕНЕНА).
 fn parse_port_spec(spec: &str, path: &'static str) -> Result<Vec<PortRange>, SnifferError> {
-    let mut ranges = Vec::new();
-    for part in spec.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            return Err(SnifferError::config(path));
+    let endpoints: Vec<&str> = spec.split('-').collect();
+    let (start_raw, end_raw) = match endpoints.as_slice() {
+        [single] => (*single, *single),
+        [start, end] => (*start, *end),
+        _ => return Err(SnifferError::config(path)),
+    };
+    let start = parse_port_endpoint(start_raw, path)?;
+    let end = parse_port_endpoint(end_raw, path)?;
+    Ok(vec![if start > end {
+        PortRange {
+            start: end,
+            end: start,
         }
-        let endpoints: Vec<&str> = part.split('-').collect();
-        let (start_raw, end_raw) = match endpoints.as_slice() {
-            [single] => (*single, *single),
-            [start, end] => (*start, *end),
-            _ => return Err(SnifferError::config(path)),
-        };
-        let start = parse_port_endpoint(start_raw, path)?;
-        let end = parse_port_endpoint(end_raw, path)?;
-        ranges.push(if start > end {
-            PortRange {
-                start: end,
-                end: start,
-            }
-        } else {
-            PortRange { start, end }
-        });
-    }
-    Ok(ranges)
+    } else {
+        PortRange { start, end }
+    }])
 }
 
 fn parse_port_endpoint(raw: &str, path: &'static str) -> Result<u16, SnifferError> {
@@ -496,20 +534,24 @@ impl SnifferSettings {
     /// (прецедент `ZapretSettings::from_section`): неверный тип/
     /// грамматика — отказ с путём поля, НИКОГДА значением.
     pub fn from_section(section: &Map<String, Value>) -> Result<Self, SnifferError> {
-        let enabled = bool_field(section, "enable", "sniffer.enable")?;
-        // REPORTED-поля (дивергенция «KEEPs dst» — модуль-док):
-        // предупреждение VIDNO при истинном значении (ложь/
-        // отсутствие операционного следствия не несут).
+        let enabled = bool_field(section, "enable", "sniffer.enable", false)?;
+        // D-65 п.5 (решение владельца 30.12): три операционных поля
+        // ИСПОЛНЯЮТСЯ в рантайм-шее; дефолты — паритет RawSniffer
+        // эталона (config.go:592-601): TRUE.
+        let override_destination = bool_field(
+            section,
+            "override-destination",
+            "sniffer.override-destination",
+            true,
+        )?;
+        let force_dns_mapping = bool_field(
+            section,
+            "force-dns-mapping",
+            "sniffer.force-dns-mapping",
+            true,
+        )?;
+        let parse_pure_ip = bool_field(section, "parse-pure-ip", "sniffer.parse-pure-ip", true)?;
         let mut warnings = Vec::new();
-        for (key, field) in [
-            ("sniffer.override-destination", "override-destination"),
-            ("sniffer.force-dns-mapping", "force-dns-mapping"),
-            ("sniffer.parse-pure-ip", "parse-pure-ip"),
-        ] {
-            if section.get(field).and_then(Value::as_bool) == Some(true) {
-                warnings.push(SnifferWarning::ReportedNotApplied { key });
-            }
-        }
         // `sniffing`-список: протоколы валидируются (рантайм-
         // грамматика — структурный слой отложил, lib.rs:789-794).
         let mut sniffing = Vec::new();
@@ -529,8 +571,8 @@ impl SnifferSettings {
         for item in string_list(section, "skip-domain", "sniffer.skip-domain")? {
             skip_domains.push(DomainPattern::parse(&item, "sniffer.skip-domain")?);
         }
-        // Port-whitelist: элементы — «N[,N|-M]» состав (прецедент
-        // фикстуры: '80,443', '8000-9000'); список — порт-путь
+        // Port-whitelist: элементы — «N»/«N-M» (D-65 п.6: запятая
+        // внутри элемента — отказ); список — порт-путь
         // (`port_scalar_list`: скаляр-строкификация паритета).
         let mut port_whitelist = Vec::new();
         for item in port_scalar_list(section, "port-whitelist", "sniffer.port-whitelist")? {
@@ -565,6 +607,15 @@ impl SnifferSettings {
             for (protocol, config) in map {
                 let protocol = SnifferProtocol::parse_ci(protocol)
                     .ok_or_else(|| SnifferError::config("sniffer.sniff"))?;
+                // D-65 п.4 (решение владельца 30.12): явный null —
+                // zero-value запись (протокол ПРИНЯТ: пустые порты =
+                // все, override-destination наследуется) — паритет
+                // декодера эталона (null в структурное поле → пустой
+                // конфиг, config.go:1792-1801).
+                if config.is_null() {
+                    per_protocol.push((protocol, SnifferProtocolConfig::default()));
+                    continue;
+                }
                 let config_map = config
                     .as_object()
                     .ok_or_else(|| SnifferError::config("sniffer.sniff"))?;
@@ -572,7 +623,7 @@ impl SnifferSettings {
                 for item in port_scalar_list(config_map, "ports", "sniffer.sniff.ports")? {
                     ports.extend(parse_port_spec(&item, "sniffer.sniff.ports")?);
                 }
-                let override_destination = match config_map
+                let record_override = match config_map
                     .get("override-destination")
                     .filter(|v| !v.is_null())
                 {
@@ -586,7 +637,7 @@ impl SnifferSettings {
                     protocol,
                     SnifferProtocolConfig {
                         ports,
-                        override_destination,
+                        override_destination: record_override,
                     },
                 ));
             }
@@ -601,6 +652,9 @@ impl SnifferSettings {
             port_whitelist,
             skip_src_addresses,
             skip_dst_addresses,
+            override_destination,
+            force_dns_mapping,
+            parse_pure_ip,
             warnings,
         })
     }
@@ -657,30 +711,52 @@ enum TcpSniffState {
     /// Домен найден (кэш на время жизни потока — хост-фид
     /// перезаливает metadata на КАЖДОМ пэйлоаде; непрерывность потока —
     /// прецедент докс-семантики слота 12-14-ii).
-    Resolved(String),
+    Resolved(SniffOutcome),
     /// Бюджет исчерпан без домена (честная капитуляция).
     Exhausted,
+    /// Сниффнутый домен совпал со `skip-domain` — перезалив НЕ
+    /// состоится (D-65, паритет `domainCanReplace`; терминальное
+    /// состояние: эталон сниффит коннект ОДИН раз, повторных попыток
+    /// нет).
+    ReplacementGated,
+}
+
+/// The sniffing outcome (D-65 п.5, срез 12-34): обнаруженный домен +
+/// политика подмены назначения победившего протокола.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SniffOutcome {
+    /// Обнаруженный домен.
+    pub domain: String,
+    /// Подмена назначения: пер-протокольная запись `sniff:` или
+    /// секционное наследование (дефолт эталона — true,
+    /// `config.go:592-601`).
+    pub override_destination: bool,
 }
 
 /// The runtime inspection seam (проект-план 12-16-ii): гейты +
 /// накопление + вызов чистых функций сниффинга `aeris-dns`.
 ///
-/// # Дом-семантика гейтов (задокументирована ДО кода)
+/// # Дом-семантика гейтов (D-65, решения владельца 30.12)
 ///
 /// 1. `enabled` — мастер-гейт (ложь — шов инертен);
-/// 2. протоколы: пустой `sniffing` = все закреплённые (модуль-док
-///    «Интерпретации»); TCP-инспекция использует {tls, http}, UDP —
-///    {quic};
-/// 3. известный домен (хост-фид): совпал со `skip-domain` — НЕ
-///    инспектировать; иначе инспектируем (сниффнутый домен
-///    ПЕРЕКРЫВАЕТ известный — паритет `SniffHost`-преимущества,
-///    разрыв metadata.rs:16-18 закрыт);
-/// 4. неизвестный домен: пороговый гейт (`port-whitelist`; пусто =
-///    все порты); `force-domain` применим ТОЛЬКО к известному домену
-///    (образцу нужно имя) — обходит пороговый гейт;
-/// 5. адресные гейты: `skip-src/dst-address` CIDR-формы; отложенные
-///    формы (`geoip:`/`rule-set:`) НЕ блокируют (движка нет —
-///    честный перенос, предупреждение маппера видимо);
+/// 2. протоколы (п.2/п.3): карта `sniff:` НЕПУСТА → протоколы =
+///    КЛЮЧИ карты; карта ПУСТА → `sniffing`-список; ОБА пусты →
+///    НИЧЕГО (паритет `loadSniffer`, config.go:1785-1841);
+///    TCP-инспекция использует {tls, http} ∩ протоколы, UDP —
+///    {quic} ∩ протоколы;
+/// 3. `shouldOverride`-гейт (п.5, паритет dispatcher.go:56-74):
+///    адресные гейты (`skip-src/dst-address`) — первыми; поток БЕЗ
+///    известного домена инспектируется при `parse-pure-ip`;
+///    известный домен (хост-фид = DNS-отображение) — при
+///    `force-dns-mapping` либо под force-образец;
+/// 4. портовая ветвь (п.4, ИСКЛЮЧИТЕЛЬНЫЕ ветви): карта `sniff:`
+///    непуста → пер-протокольные `ports` (пусто = ВСЕ порты —
+///    паритет `Check`), секционный `port-whitelist`
+///    ИГНОРИРУЕТСЯ; карта пуста → секционный `port-whitelist`
+///    (пусто = все порты);
+/// 5. `skip-domain` гейтит ПЕРЕЗАЛИВ СНИФФНУТОГО домена
+///    (паритет `domainCanReplace`, dispatcher.go:186-196) —
+///    прежний гейт по известному домену ОТМЕНЁН;
 /// 6. домен НИКОГДА не выдумывается: промах/провал функции — честный
 ///    `None` (пин дисциплины — прецедент
 ///    `redir_host_lookup_never_invents_a_domain`).
@@ -727,75 +803,111 @@ impl SnifferSeam {
         self.buffers.remove(key);
     }
 
-    /// The effective TCP protocols (пустой `sniffing` = все закреплённые;
-    /// QUIC — UDP-протокол, в TCP-инспекции НЕ участвует).
+    /// The effective protocol set (D-65 п.2/п.3, паритет
+    /// `parseSniffer` config.go:1785-1841): карта `sniff:` НЕПУСТА →
+    /// протоколы = КЛЮЧИ карты (секционный `sniffing` НЕ влияет);
+    /// карта ПУСТА → `sniffing`-список; ОБА пусты → ПУСТО
+    /// («пусто = ничего» — прежняя дом-семантика «пусто = всё»
+    /// ОТМЕНЕНА: тихое расширение инспекции).
+    fn effective_protocols(&self) -> Vec<SnifferProtocol> {
+        if !self.settings.per_protocol.is_empty() {
+            return self
+                .settings
+                .per_protocol
+                .iter()
+                .map(|(protocol, _)| *protocol)
+                .collect();
+        }
+        self.settings.sniffing.clone()
+    }
+
+    /// The effective TCP protocols (протоколы ∩ {tls, http}; QUIC —
+    /// UDP-протокол, в TCP-инспекции НЕ участвует).
     fn tcp_protocols(&self) -> Vec<SnifferProtocol> {
         let all = [SnifferProtocol::Tls, SnifferProtocol::Http];
-        if self.settings.sniffing.is_empty() {
-            return all.to_vec();
-        }
+        let effective = self.effective_protocols();
         all.into_iter()
-            .filter(|protocol| self.settings.sniffing.contains(protocol))
+            .filter(|protocol| effective.contains(protocol))
             .collect()
     }
 
-    /// The QUIC gate (UDP-инспекция).
+    /// The QUIC gate (UDP-инспекция — D-65 п.2/п.3: протокол из
+    ///effective-набора).
     fn quic_enabled(&self) -> bool {
-        self.settings.sniffing.is_empty() || self.settings.sniffing.contains(&SnifferProtocol::Quic)
+        self.effective_protocols().contains(&SnifferProtocol::Quic)
     }
 
-    /// Пер-протокольный портовый гейт (`sniff:`-записи): если у
-    /// протокола задан непустой `ports` — порт ДОЛЖЕН входить в один
-    /// из диапазонов (иначе протокол для этого порта инертен);
-    /// пустой/отсутствующий список — секционный `port-whitelist`
-    /// решает (модуль-док `SnifferProtocolConfig::ports`).
-    fn protocol_port_gated(&self, protocol: SnifferProtocol, dst_port: u16) -> bool {
-        self.settings.per_protocol.iter().any(|(p, config)| {
-            *p == protocol
-                && !config.ports.is_empty()
-                && !config.ports.iter().any(|range| range.contains(dst_port))
-        })
-    }
-
-    /// The domain gates (п.3 дом-семантики): известный домен +
-    /// `skip-domain` — пропуск; неизвестный — инспектируем.
-    fn domain_gated(&self, known_domain: Option<&str>) -> bool {
-        match known_domain {
-            Some(domain) => self
+    /// The port branch (D-65 п.4 — ИСКЛЮЧИТЕЛЬНЫЕ ветви, паритет
+    /// `parseSniffer`/`SupportPort`): карта `sniff:` НЕПУСТА →
+    /// пер-протокольные `ports` (пусто = ВСЕ порты — паритет
+    /// `Check`: пустые диапазоны → true), секционный
+    /// `port-whitelist` ИГНОРИРУЕТСЯ; карта ПУСТА → легаси-ветвь:
+    /// секционный `port-whitelist` (пусто = все порты).
+    fn port_allowed(&self, protocol: SnifferProtocol, dst_port: u16) -> bool {
+        if !self.settings.per_protocol.is_empty() {
+            return self
                 .settings
-                .skip_domains
+                .per_protocol
                 .iter()
-                .any(|pattern| pattern.matches(domain)),
-            None => false,
+                .find(|(p, _)| *p == protocol)
+                .map(|(_, config)| {
+                    config.ports.is_empty()
+                        || config.ports.iter().any(|range| range.contains(dst_port))
+                })
+                .unwrap_or(true);
         }
+        self.settings.port_whitelist.is_empty()
+            || self
+                .settings
+                .port_whitelist
+                .iter()
+                .any(|range| range.contains(dst_port))
     }
 
-    /// The port gate (п.4 дом-семантики): неизвестный домен —
-    /// `port-whitelist` решает; известный — whitelist ИЛИ
-    /// `force-domain`-обход.
-    fn port_gated(&self, known_domain: Option<&str>, dst_port: u16) -> bool {
-        if self.settings.port_whitelist.is_empty() {
+    /// The `shouldOverride`-гейт (D-65 п.5, паритет
+    /// dispatcher.go:56-74): адресные гейты — первыми; поток БЕЗ
+    /// известного домена (хост-фид промахнулся) инспектируется при
+    /// `parse-pure-ip`; известный домен (хост-фид = DNS-отображение —
+    /// паритет `DNSMode == DNSMapping`) инспектируется при
+    /// `force-dns-mapping` либо под force-образец.
+    fn should_override(&self, src_ip: IpAddr, dst_ip: IpAddr, known_domain: Option<&str>) -> bool {
+        if self.address_gated(src_ip, dst_ip) {
             return false;
         }
-        if self
+        match known_domain {
+            None => self.settings.parse_pure_ip,
+            Some(domain) => {
+                self.settings.force_dns_mapping
+                    || self
+                        .settings
+                        .force_domains
+                        .iter()
+                        .any(|pattern| pattern.matches(domain))
+            }
+        }
+    }
+
+    /// The `skip-domain` гейт ПЕРЕЗАЛИВА (D-65, паритет
+    /// `domainCanReplace` dispatcher.go:186-196): сниффнутый домен
+    /// НЕ перезаливается, если совпал со `skip-domain`.
+    fn domain_can_replace(&self, domain: &str) -> bool {
+        !self
             .settings
-            .port_whitelist
+            .skip_domains
             .iter()
-            .any(|range| range.contains(dst_port))
-        {
-            return false;
-        }
-        match known_domain {
-            // Известный домен под force-образцом — ОБХОД порога
-            // (иначе — гейт); неизвестному домену образцы не помощи
-            // (образцу нужно имя — дом-семантика п.4).
-            Some(domain) => !self
-                .settings
-                .force_domains
-                .iter()
-                .any(|pattern| pattern.matches(domain)),
-            None => true,
-        }
+            .any(|pattern| pattern.matches(domain))
+    }
+
+    /// The override-destination политика победившего протокола
+    /// (D-65 п.5): пер-протокольная `Some` — записана; `None` —
+    /// секционное наследование (дефолт эталона — true).
+    fn override_destination_for(&self, protocol: SnifferProtocol) -> bool {
+        self.settings
+            .per_protocol
+            .iter()
+            .find(|(p, _)| *p == protocol)
+            .and_then(|(_, config)| config.override_destination)
+            .unwrap_or(self.settings.override_destination)
     }
 
     /// The address gates (п.5 дом-семантики): CIDR-формы
@@ -819,25 +931,31 @@ impl SnifferSeam {
         dst_port: u16,
         known_domain: Option<&str>,
         payload: &[u8],
-    ) -> Option<String> {
+    ) -> Option<SniffOutcome> {
         if !self.settings.enabled {
             return None;
         }
-        // Протокольный отбор (конфигурационный исход — НЕ гейт-пропуск:
-        // `sniffing`/пер-протокольные порты детерминированно инертны).
-        let protocols: Vec<SnifferProtocol> = self
-            .tcp_protocols()
-            .into_iter()
-            .filter(|protocol| !self.protocol_port_gated(*protocol, dst_port))
-            .collect();
-        if protocols.is_empty() {
-            return None;
-        }
-        if self.domain_gated(known_domain) || self.address_gated(src_ip, dst_ip) {
+        // D-65 п.5: shouldOverride-гейт (паритет порядка эталона:
+        // адреса → pure-IP/DNSMapping/force-domain — dispatcher.go
+        // :56-74).
+        if !self.should_override(src_ip, dst_ip, known_domain) {
             self.counters.gated_skips += 1;
             return None;
         }
-        if self.port_gated(known_domain, dst_port) {
+        // Протокольный отбор (конфигурационный исход — НЕ гейт-пропуск:
+        // D-65 п.2/п.3 — ключи карты/`sniffing`-список; ПУСТО =
+        // инертно тихо).
+        let candidates = self.tcp_protocols();
+        if candidates.is_empty() {
+            return None;
+        }
+        // Портовая ветвь (D-65 п.4 — исключительные ветви): пропуск
+        // ВСЕХ протоколов — ВИДИМый гейт-скип (дисциплина счётчиков).
+        let protocols: Vec<SnifferProtocol> = candidates
+            .into_iter()
+            .filter(|protocol| self.port_allowed(*protocol, dst_port))
+            .collect();
+        if protocols.is_empty() {
             self.counters.gated_skips += 1;
             return None;
         }
@@ -847,38 +965,51 @@ impl SnifferSeam {
             TcpSniffState::Pending(Vec::with_capacity(SNIFF_TCP_BUDGET.min(1024)))
         });
         match self.buffers.get_mut(key) {
-            Some(TcpSniffState::Resolved(domain)) => Some(domain.clone()),
-            Some(TcpSniffState::Exhausted) => None,
+            Some(TcpSniffState::Resolved(outcome)) => Some(outcome.clone()),
+            Some(TcpSniffState::Exhausted) | Some(TcpSniffState::ReplacementGated) => None,
             Some(TcpSniffState::Pending(buffer)) => {
                 let remaining = SNIFF_TCP_BUDGET.saturating_sub(buffer.len());
                 buffer.extend_from_slice(&payload[..payload.len().min(remaining)]);
                 // Попытки: TLS SNI, затем HTTP Host (первый успех —
                 // доминанта; провал разбора НЕ капитуляция — буфер
                 // ещё не полон, накопление продолжается).
-                let mut resolved: Option<(String, bool)> = None;
+                let mut resolved: Option<(String, SnifferProtocol)> = None;
                 if protocols.contains(&SnifferProtocol::Tls)
                     && let Ok(Some(domain)) = aeris_dns::sniff_tls_sni(buffer)
                 {
-                    resolved = Some((domain, true));
+                    resolved = Some((domain, SnifferProtocol::Tls));
                 }
                 if resolved.is_none()
                     && protocols.contains(&SnifferProtocol::Http)
                     && let Ok(Some(domain)) = aeris_dns::sniff_http_host(buffer)
                 {
-                    resolved = Some((domain, false));
+                    resolved = Some((domain, SnifferProtocol::Http));
                 }
                 match resolved {
-                    Some((domain, true)) => {
+                    Some((domain, protocol)) => {
+                        // D-65 п.5 (паритет `domainCanReplace`):
+                        // skip-domain гейтит ПЕРЕЗАЛИВ сниффнутого
+                        // домена — промах честный (VIDEN счётчиком);
+                        // состояние терминальное (эталон сниффит
+                        // коннект ОДИН раз).
+                        if !self.domain_can_replace(&domain) {
+                            *self.buffers.get_mut(key).expect("the entry is live") =
+                                TcpSniffState::ReplacementGated;
+                            self.counters.gated_skips += 1;
+                            return None;
+                        }
+                        let outcome = SniffOutcome {
+                            domain: domain.clone(),
+                            override_destination: self.override_destination_for(protocol),
+                        };
                         *self.buffers.get_mut(key).expect("the entry is live") =
-                            TcpSniffState::Resolved(domain.clone());
-                        self.counters.sniffed_tls += 1;
-                        Some(domain)
-                    }
-                    Some((domain, false)) => {
-                        *self.buffers.get_mut(key).expect("the entry is live") =
-                            TcpSniffState::Resolved(domain.clone());
-                        self.counters.sniffed_http += 1;
-                        Some(domain)
+                            TcpSniffState::Resolved(outcome.clone());
+                        match protocol {
+                            SnifferProtocol::Tls => self.counters.sniffed_tls += 1,
+                            SnifferProtocol::Http => self.counters.sniffed_http += 1,
+                            SnifferProtocol::Quic => {}
+                        }
+                        Some(outcome)
                     }
                     None => {
                         if buffer.len() >= SNIFF_TCP_BUDGET {
@@ -906,17 +1037,18 @@ impl SnifferSeam {
         dst_port: u16,
         known_domain: Option<&str>,
         payload: &[u8],
-    ) -> Option<String> {
+    ) -> Option<SniffOutcome> {
         if !self.settings.enabled || !self.quic_enabled() {
             return None;
         }
-        if self.domain_gated(known_domain) || self.address_gated(src_ip, dst_ip) {
+        // D-65 п.5: shouldOverride-гейт (паритет порядка эталона —
+        // dispatcher.go:56-74 + UDPSniff :88-96).
+        if !self.should_override(src_ip, dst_ip, known_domain) {
             self.counters.gated_skips += 1;
             return None;
         }
-        if self.port_gated(known_domain, dst_port)
-            || self.protocol_port_gated(SnifferProtocol::Quic, dst_port)
-        {
+        // D-65 п.4: портовая ветвь (исключительные ветви).
+        if !self.port_allowed(SnifferProtocol::Quic, dst_port) {
             self.counters.gated_skips += 1;
             return None;
         }
@@ -925,8 +1057,17 @@ impl SnifferSeam {
                 // SNI отсутствует (ECH/без-SNI ClientHello) — честный
                 // промах; обнаруженный — счётчик видим.
                 if let Some(domain) = info.sni {
+                    // D-65 п.5: skip-domain гейтит ПЕРЕЗАЛИВ
+                    // (паритет domainCanReplace).
+                    if !self.domain_can_replace(&domain) {
+                        self.counters.gated_skips += 1;
+                        return None;
+                    }
                     self.counters.sniffed_quic += 1;
-                    return Some(domain);
+                    return Some(SniffOutcome {
+                        domain,
+                        override_destination: self.override_destination_for(SnifferProtocol::Quic),
+                    });
                 }
                 None
             }
@@ -1002,20 +1143,35 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_go_zero_values() {
+    fn the_defaults_mirror_the_reference_raw_sniffer() {
+        // D-65 п.5 (решение владельца 30.12): дефолты — паритет
+        // RawSniffer эталона (config.go:592-601): enable ложен,
+        // три операционных поля ИСТИННЫ.
         let settings = settings_from("sniffer:\n  enable: false\n");
         assert!(!settings.enabled);
         assert!(settings.sniffing.is_empty());
         assert!(settings.port_whitelist.is_empty());
         assert!(settings.warnings.is_empty());
+        assert!(settings.override_destination);
+        assert!(settings.force_dns_mapping);
+        assert!(settings.parse_pure_ip);
+        // Явный false — записан (не подменяется дефолтом).
+        let settings = settings_from(
+            "sniffer:\n  enable: true\n  override-destination: false\n  force-dns-mapping: false\n  parse-pure-ip: false\n",
+        );
+        assert!(!settings.override_destination);
+        assert!(!settings.force_dns_mapping);
+        assert!(!settings.parse_pure_ip);
     }
 
     #[test]
     fn the_full_fixture_shape_maps() {
         // Форма фикстуры FlClashX (lan-controller.yaml:37-47) —
-        // паритет принятия.
+        // паритет принятия; D-65 п.6: «80,443» ОТКАЗ — фикстура
+        // разделена на отдельные элементы (паритет спискового
+        // пути эталона).
         let settings = settings_from(
-            "sniffer:\n  enable: true\n  override-destination: false\n  sniffing:\n    - tls\n    - http\n    - quic\n  force-domain:\n    - '+.example.org'\n  skip-domain:\n    - '+.local'\n  port-whitelist:\n    - '80,443'\n    - '8000-9000'\n  parse-pure-ip: true\n",
+            "sniffer:\n  enable: true\n  override-destination: false\n  sniffing:\n    - tls\n    - http\n    - quic\n  force-domain:\n    - '+.example.org'\n  skip-domain:\n    - '+.local'\n  port-whitelist:\n    - '80'\n    - '443'\n    - '8000-9000'\n  parse-pure-ip: true\n",
         );
         assert!(settings.enabled);
         assert_eq!(
@@ -1048,42 +1204,46 @@ mod tests {
                 },
             ]
         );
-        // REPORTED: parse-pure-ip истинно — предупреждение видимо;
-        // override-destination ложен — операционного следствия нет.
-        assert!(
-            settings
-                .warnings
-                .contains(&SnifferWarning::ReportedNotApplied {
-                    key: "sniffer.parse-pure-ip"
-                })
-        );
-        assert!(
-            !settings
-                .warnings
-                .contains(&SnifferWarning::ReportedNotApplied {
-                    key: "sniffer.override-destination"
-                })
-        );
+        // D-65 п.5: поля ОПЕРАЦИОННЫ (предупреждений REPORTED нет —
+        // вариант удалён; значения записаны).
+        assert!(settings.parse_pure_ip);
+        assert!(!settings.override_destination);
+        assert!(settings.force_dns_mapping, "дефолт эталона — true");
+        assert!(settings.warnings.is_empty());
     }
 
     #[test]
-    fn reported_warnings_are_visible() {
+    fn a_comma_inside_a_port_element_refuses_per_d65() {
+        // D-65 п.6 (решение владельца 30.12): «N,M» внутри одного
+        // элемента — ОТКАЗ (паритет спискового пути эталона:
+        // ranges.go:23-25 — запятая только в СТРОКОВОМ пути).
+        let error = parse_error("sniffer:\n  port-whitelist: ['80,443']\n");
+        assert_eq!(error.path(), "sniffer.port-whitelist");
+        let error = parse_error("sniffer:\n  sniff:\n    TLS:\n      ports: ['80,443']\n");
+        assert_eq!(error.path(), "sniffer.sniff.ports");
+    }
+
+    #[test]
+    fn a_null_sniff_record_maps_as_a_zero_value_per_d65() {
+        // D-65 п.4 (решение владельца 30.12): явный null — протокол
+        // ПРИНЯТ с пустым конфигом (порты = все; override —
+        // наследуется).
         let settings = settings_from(
-            "sniffer:\n  enable: true\n  override-destination: true\n  force-dns-mapping: true\n",
+            "sniffer:\n  enable: true\n  sniff:\n    TLS:\n    quic:\n      ports: ['443']\n",
         );
-        assert!(
-            settings
-                .warnings
-                .contains(&SnifferWarning::ReportedNotApplied {
-                    key: "sniffer.override-destination"
-                })
-        );
-        assert!(
-            settings
-                .warnings
-                .contains(&SnifferWarning::ReportedNotApplied {
-                    key: "sniffer.force-dns-mapping"
-                })
+        assert_eq!(settings.per_protocol.len(), 2);
+        let (tls, tls_config) = &settings.per_protocol[0];
+        assert_eq!(*tls, SnifferProtocol::Tls);
+        assert!(tls_config.ports.is_empty());
+        assert_eq!(tls_config.override_destination, None);
+        let (quic, quic_config) = &settings.per_protocol[1];
+        assert_eq!(*quic, SnifferProtocol::Quic);
+        assert_eq!(
+            quic_config.ports,
+            vec![PortRange {
+                start: 443,
+                end: 443
+            }]
         );
     }
 
@@ -1129,7 +1289,7 @@ mod tests {
     #[test]
     fn port_specs_parse_lists_ranges_and_swaps() {
         let settings = settings_from(
-            "sniffer:\n  port-whitelist:\n    - '80,443'\n    - '8000-9000'\n    - '9000-8000'\n    - '0'\n    - '65535'\n",
+            "sniffer:\n  port-whitelist:\n    - '80'\n    - '443'\n    - '8000-9000'\n    - '9000-8000'\n    - '0'\n    - '65535'\n",
         );
         assert_eq!(
             settings.port_whitelist,
@@ -1160,7 +1320,7 @@ mod tests {
 
     #[test]
     fn a_broken_port_spec_fails_closed() {
-        for spec in ["abc", "80-90-100", "70000", "-80", "80-"] {
+        for spec in ["abc", "80-90-100", "70000", "-80", "80-", "80,443"] {
             let yaml = format!("sniffer:\n  port-whitelist: ['{spec}']\n");
             let error = parse_error(&yaml);
             assert_eq!(error.path(), "sniffer.port-whitelist", "spec: {spec}");
@@ -1443,7 +1603,7 @@ mod tests {
 
     #[test]
     fn the_seam_resolves_tls_sni_and_caches_it() {
-        let mut seam = enabled_seam("sniffer:\n  enable: true\n");
+        let mut seam = enabled_seam("sniffer:\n  enable: true\n  sniffing: [tls, http]\n");
         let key = flow_key(FAKE_DST, 443);
         // SNI регистронезависимо нормализован машиной (aeris-dns).
         assert_eq!(
@@ -1454,7 +1614,8 @@ mod tests {
                 443,
                 None,
                 &tls_client_hello("Mail.Example.ORG")
-            ),
+            )
+            .map(|outcome| outcome.domain),
             Some("mail.example.org".to_owned())
         );
         // Кэш на время жизни потока: следующий пэйлоад — тот же домен
@@ -1467,7 +1628,8 @@ mod tests {
                 443,
                 None,
                 b"GET /x HTTP/1.1\r\n\r\n"
-            ),
+            )
+            .map(|outcome| outcome.domain),
             Some("mail.example.org".to_owned())
         );
         assert_eq!(seam.counters().sniffed_tls, 1);
@@ -1476,76 +1638,278 @@ mod tests {
     }
 
     #[test]
-    fn the_seam_accumulates_tcp_across_segments() {
-        // Пэйлоад размазан по сегментам (дисциплина drain_payloads).
+    fn the_seam_empty_selection_inspects_nothing_per_d65() {
+        // D-65 п.3 (решение владельца 30.12): пустой `sniffing` +
+        // пустая карта — НИЧЕГО не инспектируется (паритет
+        // loadSniffer; прежняя дом-семантика «пусто = всё» ОТМЕНЕНА).
         let mut seam = enabled_seam("sniffer:\n  enable: true\n");
         let key = flow_key(FAKE_DST, 443);
-        let hello = tls_client_hello("stream.example.org");
-        let (first, second) = hello.split_at(hello.len() / 2);
-        assert_eq!(
-            seam.inspect_tcp(&key, LOCAL_IP, FAKE_IP, 443, None, first),
-            None
-        );
-        assert_eq!(
-            seam.inspect_tcp(&key, LOCAL_IP, FAKE_IP, 443, None, second),
-            Some("stream.example.org".to_owned())
-        );
-    }
-
-    #[test]
-    fn the_seam_resolves_http_host() {
-        let mut seam = enabled_seam("sniffer:\n  enable: true\n");
-        let key = flow_key(FAKE_DST, 80);
-        assert_eq!(
-            seam.inspect_tcp(
-                &key,
-                LOCAL_IP,
-                FAKE_IP,
-                80,
-                None,
-                b"GET /path HTTP/1.1\r\nHost: Example.ORG:8080\r\nAccept: */*\r\n\r\n"
-            ),
-            Some("example.org".to_owned())
-        );
-        assert_eq!(seam.counters().sniffed_http, 1);
-    }
-
-    #[test]
-    fn the_seam_skips_the_skip_domain_gate() {
-        let mut seam = enabled_seam("sniffer:\n  enable: true\n  skip-domain:\n    - '+.local'\n");
-        let key = flow_key(FAKE_DST, 443);
-        // Известный домен под skip-domain — инспекция НЕ выполняется
-        // (гейт VIDEN счётчиком, НЕ тихий пропуск).
         assert_eq!(
             seam.inspect_tcp(
                 &key,
                 LOCAL_IP,
                 FAKE_IP,
                 443,
-                Some("app.local"),
-                &tls_client_hello("app.local")
+                None,
+                &tls_client_hello("a.example.org")
             ),
             None
         );
-        // Известный домен ВНЕ skip-domain — инспектируем (снифф
-        // ПЕРЕКРЫВАЕТ известный — дом-семантика п.3).
+        assert_eq!(
+            seam.inspect_udp(LOCAL_IP, FAKE_IP, 443, None, &[0xc0]),
+            None
+        );
+        assert_eq!(seam.counters(), SnifferCounters::default());
+        assert_eq!(seam.buffer_count(), 0);
+    }
+
+    #[test]
+    fn the_seam_map_keys_select_the_protocols_per_d65() {
+        // D-65 п.2 (решение владельца 30.12): частичная карта —
+        // работают ТОЛЬКО протоколы-ключи (секционный `sniffing`
+        // не влияет).
+        let mut seam = enabled_seam(
+            "sniffer:\n  enable: true\n  sniffing: [tls, http, quic]\n  sniff:\n    TLS:\n      ports: ['443']\n",
+        );
+        let key = flow_key(FAKE_DST, 443);
+        // TLS по карте — работает.
         assert_eq!(
             seam.inspect_tcp(
+                &key,
+                LOCAL_IP,
+                FAKE_IP,
+                443,
+                None,
+                &tls_client_hello("a.example.org")
+            )
+            .map(|outcome| outcome.domain),
+            Some("a.example.org".to_owned())
+        );
+        // HTTP — НЕ в карте: тот же пэйлоад не инспектируется
+        // (буфер копит, но попыток нет).
+        let mut seam2 = enabled_seam(
+            "sniffer:\n  enable: true\n  sniffing: [tls, http]\n  sniff:\n    HTTP:\n      ports: ['80']\n",
+        );
+        let key_443 = flow_key(FAKE_DST, 443);
+        assert_eq!(
+            seam2.inspect_tcp(
+                &key_443,
+                LOCAL_IP,
+                FAKE_IP,
+                443,
+                None,
+                b"GET /x HTTP/1.1\r\nHost: a.example.org\r\n\r\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_seam_port_branches_are_exclusive_per_d65() {
+        // D-65 п.4 (решение владельца 30.12): карта непуста →
+        // секционный `port-whitelist` ИГНОРИРУЕТСЯ; пер-протокольные
+        // пустые порты = ВСЕ порты (паритет Check).
+        let mut seam = enabled_seam(
+            "sniffer:\n  enable: true\n  sniff:\n    TLS:\n      ports: ['443']\n  port-whitelist:\n    - '80'\n",
+        );
+        let key_443 = flow_key(FAKE_DST, 443);
+        // 443 в пер-протокольных портах — работает; 80 из секционного
+        // whitelist НЕ помогает (ветви исключительны).
+        assert_eq!(
+            seam.inspect_tcp(
+                &key_443,
+                LOCAL_IP,
+                FAKE_IP,
+                443,
+                None,
+                &tls_client_hello("a.example.org")
+            )
+            .map(|outcome| outcome.domain),
+            Some("a.example.org".to_owned())
+        );
+        // Пустые пер-протокольные порты = все порты.
+        let mut seam2 = enabled_seam(
+            "sniffer:\n  enable: true\n  sniff:\n    TLS:\n  port-whitelist:\n    - '80'\n",
+        );
+        assert_eq!(
+            seam2
+                .inspect_tcp(
+                    &key_443,
+                    LOCAL_IP,
+                    FAKE_IP,
+                    443,
+                    None,
+                    &tls_client_hello("b.example.org")
+                )
+                .map(|outcome| outcome.domain),
+            Some("b.example.org".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_seam_should_override_gates_per_d65() {
+        // D-65 п.5 (решение владельца 30.12): parse-pure-ip ложен —
+        // поток БЕЗ известного домена НЕ инспектируется.
+        let mut seam =
+            enabled_seam("sniffer:\n  enable: true\n  sniffing: [tls]\n  parse-pure-ip: false\n");
+        let key = flow_key(FAKE_DST, 443);
+        assert_eq!(
+            seam.inspect_tcp(
+                &key,
+                LOCAL_IP,
+                FAKE_IP,
+                443,
+                None,
+                &tls_client_hello("a.example.org")
+            ),
+            None
+        );
+        assert_eq!(seam.counters().gated_skips, 1);
+        // force-dns-mapping ложен — известный домен НЕ инспектируется
+        // (без force-domain-совпадения).
+        let mut seam2 = enabled_seam(
+            "sniffer:\n  enable: true\n  sniffing: [tls]\n  force-dns-mapping: false\n",
+        );
+        assert_eq!(
+            seam2.inspect_tcp(
                 &key,
                 LOCAL_IP,
                 FAKE_IP,
                 443,
                 Some("app.example.org"),
-                &tls_client_hello("sniffed.example.org")
+                &tls_client_hello("b.example.org")
             ),
+            None
+        );
+        // ...но force-domain спасает.
+        let mut seam3 = enabled_seam(
+            "sniffer:\n  enable: true\n  sniffing: [tls]\n  force-dns-mapping: false\n  force-domain:\n    - '+.example.org'\n",
+        );
+        assert_eq!(
+            seam3
+                .inspect_tcp(
+                    &key,
+                    LOCAL_IP,
+                    FAKE_IP,
+                    443,
+                    Some("www.example.org"),
+                    &tls_client_hello("c.example.org")
+                )
+                .map(|outcome| outcome.domain),
+            Some("c.example.org".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_seam_skip_domain_gates_the_replacement_per_d65() {
+        // D-65 (паритет domainCanReplace): skip-domain гейтит
+        // ПЕРЕЗАЛИВ СНИФФНУТОГО домена.
+        let mut seam = enabled_seam(
+            "sniffer:\n  enable: true\n  sniffing: [tls]\n  skip-domain:\n    - '+.local'\n",
+        );
+        let key = flow_key(FAKE_DST, 443);
+        let key2 = flow_key([198, 18, 0, 8], 443);
+        // Сниффнутый домен под skip-domain — НЕ перезаливается
+        // (терминальное состояние потока: повторных попыток нет).
+        assert_eq!(
+            seam.inspect_tcp(
+                &key,
+                LOCAL_IP,
+                FAKE_IP,
+                443,
+                None,
+                &tls_client_hello("app.local")
+            ),
+            None
+        );
+        // Повторный пэйлоад того же потока — инертен (счётчик не
+        // растёт: гейт сработал ОДИН раз).
+        assert_eq!(
+            seam.inspect_tcp(
+                &key,
+                LOCAL_IP,
+                FAKE_IP,
+                443,
+                None,
+                &tls_client_hello("app.local")
+            ),
+            None
+        );
+        // Другой поток: сниффнутый домен ВНЕ skip-domain —
+        // перезаливается.
+        assert_eq!(
+            seam.inspect_tcp(
+                &key2,
+                LOCAL_IP,
+                FAKE_IP,
+                443,
+                None,
+                &tls_client_hello("sniffed.example.org")
+            )
+            .map(|outcome| outcome.domain),
             Some("sniffed.example.org".to_owned())
         );
         assert_eq!(seam.counters().gated_skips, 1);
     }
 
     #[test]
+    fn the_seam_override_destination_rides_the_outcome_per_d65() {
+        // D-65 п.5: политика подмены — пер-протокольная запись или
+        // секционное наследование (дефолт эталона — true).
+        let mut seam = enabled_seam(
+            "sniffer:\n  enable: true\n  sniff:\n    TLS:\n      override-destination: false\n",
+        );
+        let key = flow_key(FAKE_DST, 443);
+        let outcome = seam
+            .inspect_tcp(
+                &key,
+                LOCAL_IP,
+                FAKE_IP,
+                443,
+                None,
+                &tls_client_hello("a.example.org"),
+            )
+            .expect("the record maps");
+        assert!(!outcome.override_destination, "пер-протокольная запись");
+        // Секционное наследование (запись без поля).
+        let mut seam2 = enabled_seam(
+            "sniffer:\n  enable: true\n  override-destination: false\n  sniff:\n    TLS:\n",
+        );
+        assert!(
+            !seam2
+                .inspect_tcp(
+                    &key,
+                    LOCAL_IP,
+                    FAKE_IP,
+                    443,
+                    None,
+                    &tls_client_hello("b.example.org"),
+                )
+                .expect("the record maps")
+                .override_destination
+        );
+        // Дефолт эталона — true (секция без полей).
+        let mut seam3 = enabled_seam("sniffer:\n  enable: true\n  sniffing: [tls]\n");
+        assert!(
+            seam3
+                .inspect_tcp(
+                    &key,
+                    LOCAL_IP,
+                    FAKE_IP,
+                    443,
+                    None,
+                    &tls_client_hello("c.example.org"),
+                )
+                .expect("the default maps")
+                .override_destination
+        );
+    }
+
+    #[test]
     fn the_seam_port_whitelist_gates_unknown_flows() {
-        let mut seam = enabled_seam("sniffer:\n  enable: true\n  port-whitelist:\n    - '443'\n");
+        let mut seam = enabled_seam(
+            "sniffer:\n  enable: true\n  sniffing: [tls, http]\n  port-whitelist:\n    - '443'\n",
+        );
         let key_80 = flow_key(FAKE_DST, 80);
         // неизвестный домен + порт вне whitelist — пропуск (гейт).
         assert_eq!(
@@ -1560,23 +1924,13 @@ mod tests {
             None
         );
         assert_eq!(seam.counters().gated_skips, 1);
-        // force-domain НЕ спасает неизвестный домен (образцу нужно
-        // имя — дом-семантика п.4).
+        // Известный домен под force-domain — инспектируется (DNS-
+        // отображение), НО портовая ветвь легаси-ветви гейтит (паритет
+        // эталона: вWhitelist проверяется ПОСЛЕ shouldOverride, обхода
+        // портов у force нет).
         let mut seam2 = enabled_seam(
-            "sniffer:\n  enable: true\n  port-whitelist:\n    - '443'\n  force-domain:\n    - '+.example.org'\n",
+            "sniffer:\n  enable: true\n  sniffing: [tls, http]\n  port-whitelist:\n    - '443'\n  force-domain:\n    - '+.example.org'\n",
         );
-        assert_eq!(
-            seam2.inspect_tcp(
-                &key_80,
-                LOCAL_IP,
-                FAKE_IP,
-                80,
-                None,
-                &tls_client_hello("a.example.org")
-            ),
-            None
-        );
-        // Известный домен под force-domain — обход порога.
         assert_eq!(
             seam2.inspect_tcp(
                 &key_80,
@@ -1586,14 +1940,30 @@ mod tests {
                 Some("www.example.org"),
                 &tls_client_hello("b.example.org")
             ),
+            None
+        );
+        // Порт в whitelist — инспектируем.
+        let key_443 = flow_key(FAKE_DST, 443);
+        assert_eq!(
+            seam2
+                .inspect_tcp(
+                    &key_443,
+                    LOCAL_IP,
+                    FAKE_IP,
+                    443,
+                    Some("www.example.org"),
+                    &tls_client_hello("b.example.org")
+                )
+                .map(|outcome| outcome.domain),
             Some("b.example.org".to_owned())
         );
     }
 
     #[test]
     fn the_seam_address_cidr_gates_skip() {
-        let mut seam =
-            enabled_seam("sniffer:\n  enable: true\n  skip-dst-address:\n    - '198.18.0.0/16'\n");
+        let mut seam = enabled_seam(
+            "sniffer:\n  enable: true\n  sniffing: [tls]\n  skip-dst-address:\n    - '198.18.0.0/16'\n",
+        );
         let key = flow_key(FAKE_DST, 443);
         assert_eq!(
             seam.inspect_tcp(
@@ -1609,24 +1979,27 @@ mod tests {
         assert_eq!(seam.counters().gated_skips, 1);
         // Отложенная форма НЕ блокирует (движка нет — честный перенос;
         // предупреждение маппера видимо, гейт инертен).
-        let mut seam2 =
-            enabled_seam("sniffer:\n  enable: true\n  skip-dst-address:\n    - 'geoip:RU'\n");
+        let mut seam2 = enabled_seam(
+            "sniffer:\n  enable: true\n  sniffing: [tls]\n  skip-dst-address:\n    - 'geoip:RU'\n",
+        );
         assert_eq!(
-            seam2.inspect_tcp(
-                &key,
-                LOCAL_IP,
-                FAKE_IP,
-                443,
-                None,
-                &tls_client_hello("a.example.org")
-            ),
+            seam2
+                .inspect_tcp(
+                    &key,
+                    LOCAL_IP,
+                    FAKE_IP,
+                    443,
+                    None,
+                    &tls_client_hello("a.example.org")
+                )
+                .map(|outcome| outcome.domain),
             Some("a.example.org".to_owned())
         );
     }
 
     #[test]
     fn the_seam_budget_gives_up_honestly() {
-        let mut seam = enabled_seam("sniffer:\n  enable: true\n");
+        let mut seam = enabled_seam("sniffer:\n  enable: true\n  sniffing: [tls, http]\n");
         let key = flow_key(FAKE_DST, 443);
         // Мусор без структуры: накопление до бюджета → честная
         // капитуляция (домен НЕ выдумывается), дальше — инертно.

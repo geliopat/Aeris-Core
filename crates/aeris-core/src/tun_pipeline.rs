@@ -1301,9 +1301,20 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             if let Some(domain) = known_domain {
                 md = md.with_domain(domain);
             }
-            if let Some(domain) = sniffed {
+            if let Some(outcome) = sniffed {
                 self.stats.sniffer_domains_applied += 1;
-                md = md.with_domain(domain);
+                md = md.with_domain(outcome.domain);
+                if outcome.override_destination {
+                    // D-65 п.5 (паритет replaceDomain,
+                    // dispatcher.go:172-184): подмена назначения —
+                    // домен правит маршрутизацией, адрес гаснет из
+                    // metadata (IP-матчеры слепнут — паритет
+                    // DstIP = {}). Payload-нога едет к исходному
+                    // пиру потока (граница задокументирована:
+                    // re-dial по имени — дело слоя диала, вне
+                    // payload-плоскости).
+                    md.clear_dst_ip();
+                }
             }
             match self.route(now_ns, &mut md) {
                 RouteOutcome::Direct => {
@@ -1771,9 +1782,14 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         if let Some(domain) = known_domain {
             md = md.with_domain(domain);
         }
-        if let Some(domain) = sniffed {
+        if let Some(outcome) = sniffed {
             self.stats.sniffer_domains_applied += 1;
-            md = md.with_domain(domain);
+            md = md.with_domain(outcome.domain);
+            if outcome.override_destination {
+                // D-65 п.5 (TCP-зеркало): подмена назначения —
+                // адрес гаснет из metadata маршрутизации.
+                md.clear_dst_ip();
+            }
         }
         // The outcome owns the routing decision; the proxy arm carries
         // the whole forward sequence (the name binding stays in scope).
@@ -4591,8 +4607,14 @@ mod tests {
     /// Настройки шва для тестов (мастер-гейт истинен, прочее —
     /// дефолты: пустой `sniffing` = все закреплённые протоколы).
     fn test_seam_settings() -> crate::sniffer_config::SnifferSettings {
+        // D-65 п.3 (срез 12-34): пустой `sniffing` + пустая карта =
+        // НИЧЕГО — тестовый шов объявляет протоколы явно.
         crate::sniffer_config::SnifferSettings {
             enabled: true,
+            sniffing: vec![
+                crate::sniffer_config::SnifferProtocol::Tls,
+                crate::sniffer_config::SnifferProtocol::Http,
+            ],
             ..Default::default()
         }
     }

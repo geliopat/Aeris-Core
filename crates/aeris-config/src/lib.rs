@@ -940,6 +940,13 @@ impl ConfigDocument {
                     {
                         return Err(shape("sniffer.sniff"));
                     }
+                    // D-65 п.4 (решение владельца 30.12): явный null —
+                    // zero-value запись (протокол ПРИНЯТ: пустые поля
+                    // наследуют секционные значения) — паритет декодера
+                    // эталона (null в структурное поле → пустой конфиг).
+                    if config.is_null() {
+                        continue;
+                    }
                     let config = mapping(config, "sniffer.sniff")?;
                     // Explicit qualified paths (the check_fallback_filter
                     // precedent — the `string_list` helper would key and
