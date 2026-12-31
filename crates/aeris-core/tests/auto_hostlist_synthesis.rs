@@ -148,8 +148,20 @@ const BLOB_NAMES: [&str; 28] = [
     "tls_clienthello_www_sferum_ru.bin",
 ];
 
-fn fixture_dirs(tag: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("aeris-core-10g14-{tag}-{}", std::process::id()));
+/// Уникальный суффикс `{pid}-{nanos}` (прецедент: `aeris-vless`
+/// xray_server.rs): ОДИН PID — НЕ уникальный ключ между прогонами
+/// (переиспользование PID → остаточные каталоги прошлых прогонов
+/// коллизируют с ассертом «the auto file starts absent» — дефект
+/// найден гейтом 12-50A, тест-гигиена).
+fn fixture_dirs(tag: &str) -> (PathBuf, PathBuf, FixtureGuard) {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("system time")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "aeris-core-10g14-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
     let lists = dir.join("lists");
     let writable = dir.join("writable");
     fs::create_dir_all(&lists).expect("fixture lists dir");
@@ -158,7 +170,18 @@ fn fixture_dirs(tag: &str) -> (PathBuf, PathBuf) {
         fs::write(writable.join(name), format!("synthetic {name}"))
             .expect("write the synthetic blob");
     }
-    (lists, writable)
+    (lists, writable, FixtureGuard(dir))
+}
+
+/// Best-effort-очистка фикстур (Drop — срабатывает И на панике):
+/// остаточные каталоги в %TEMP% — засорение и источник коллизий
+/// (переиспользование PID фикстур БЕЗ очистки).
+struct FixtureGuard(PathBuf);
+
+impl Drop for FixtureGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +354,7 @@ const DNS_SERVER: [u8; 4] = [8, 8, 8, 8];
 /// порог → Add → файл) → соединение 2 (десинхр применяется).
 #[test]
 fn auto_hostlist_learning_cycle_full_engine() {
-    let (_lists, writable) = fixture_dirs("auto-cycle");
+    let (_lists, writable, _fixture_guard) = fixture_dirs("auto-cycle");
     let lua = lua_dir();
     // авто-файл: НЕ существует — движок создаёт его пробой
     // (register_auto_hostlist / parity fopen "a+b", nfqws.c:2718).
@@ -526,7 +549,7 @@ fn auto_hostlist_learning_cycle_full_engine() {
 /// не десинхронизируется (негативная проверка держит veto).
 #[test]
 fn auto_hostlist_no_retransmissions_no_learning() {
-    let (_lists, writable) = fixture_dirs("auto-no-retrans");
+    let (_lists, writable, _fixture_guard) = fixture_dirs("auto-no-retrans");
     let lua = lua_dir();
     let auto_file = writable.join("auto.txt");
 

@@ -169,7 +169,11 @@ fn copy_message(msg: &[u8], buf: &mut [u8]) -> usize {
 
 /// Read-половина TCP-моста: одно чтение данных цели. Бокс-будущее
 /// `Send` — дисциплина `Handle::spawn` мостовых задач.
-trait BridgeTcpReader: Send + 'static {
+/// Чтение мостовой половины (срез 12-50A P6: `pub(crate)` — обобщённый
+/// фетч-провод `fetch_dialer` консумирует трейт наравне с мостовыми
+/// задачами: обе половины-семейства (VLESS-сессия, smux-обёртка) его
+/// реализуют).
+pub(crate) trait BridgeTcpReader: Send + 'static {
     /// Прочитать до `buf.len()` байт (нативная семантика половины).
     fn bridge_read<'a>(
         &'a mut self,
@@ -179,7 +183,9 @@ trait BridgeTcpReader: Send + 'static {
 
 /// Write-половина TCP-моста: одна частичная запись (луп задачи
 /// дожимает до конца — дисциплина частичной записи C.7d4b).
-trait BridgeTcpWriter: Send + 'static {
+/// Запись мостовой половины (срез 12-50A P6: `pub(crate)` — прецедент
+/// [`BridgeTcpReader`]).
+pub(crate) trait BridgeTcpWriter: Send + 'static {
     /// Записать фрагмент данных цели.
     fn bridge_write<'a>(
         &'a mut self,

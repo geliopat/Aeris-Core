@@ -29,29 +29,43 @@
 //!   runtime — decision-7 home boundary intact (tun_bridge's pump-thread
 //!   `block_on` precedent does NOT apply here).
 //! - The pipe — duplex + two pump tasks (C.7d4b partial-write discipline:
-//!   `VlessWriteHalf::write` advances by the returned count; the downlink
-//!   ends on session EOF/error; the vehicle dropping the duplex end closes
-//!   the pumps → the session drops → the node connection closes).
+//!   the write half advances by the returned count; the downlink ends on
+//!   stream EOF/error; the vehicle dropping the duplex end closes the
+//!   pumps → the stream drops → the node connection closes). The pump
+//!   pair is generic over [`BridgeTcpReader`](crate::tun_bridge::
+//!   BridgeTcpReader)/[`BridgeTcpWriter`](crate::tun_bridge::
+//!   BridgeTcpWriter) (срез 12-50A P6) — both half families implement
+//!   them: the VLESS session halves AND the smux wrapper halves.
+//! - Active `smux` block — POOL CONSUMPTION (срез 12-50A P6; паритет
+//!   `NewSingMux`: эталон оборачивает адаптер ПОСЛЕ разбора, поэтому
+//!   провайдерский фетч через обёрнутый адаптер едет пулом). Lazy
+//!   name-keyed реестр пулов (дисциплина C8/`VlessTunDialer`: первый
+//!   вставивший сохраняет ПЕРВЫЙ, проигравший дропается). Approximation
+//!   (док журнала 12-50A): эталонный пул ОДИН на адаптер (tun-трафик и
+//!   фетч делят сессии); Aeris-консюмеры раздельны (пер-генерационная
+//!   пересборка — ReCreate), поэтому реестр у каждого консюмера свой.
 //!
-//! # Boundaries (журнал 12-46)
+//! # Boundaries (журнал 12-46; 12-50A P6)
 //!
 //! - WG-ноги и отложенные протоколы — «неизвестное имя» на диале:
 //!   носитель шва — vless-ноды композиции (последовательно границе
 //!   `VlessTunDialer`).
-//! - Активный `smux`-блок ноды — честный отказ (прецедент C8 каскадного
-//!   диала: носитель шва не обслуживает мультиплексорные пулы).
 //! - Per-node TLS rebuild happens PER DIAL (no cache): provider fetches
 //!   ride the refresh cadence — the rebuild frequency stays negligible;
 //!   the tun-bridge cache precedent (pump-thread sync) does not transfer.
+//!   Исключение (12-50A P6): smux-нода — TLS запечён в underlying-
+//!   фабрику ПУЛА, а пул кэшируется по имени в пределах генерации
+//!   (дисциплина C8-реестра).
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use aeris_connect::{NodeSpec, TargetSpec, connect_node, vless_client_tls};
-use aeris_reload::FetchDialer;
+use crate::tun_bridge::{BridgeTcpReader, BridgeTcpWriter};
+use aeris_connect::{NodeSpec, SmuxDialer, TargetSpec, connect_node, vless_client_tls};
+use aeris_reload::{FetchDialer, FetchStream};
 use aeris_transport::Transport;
 use rustls::ClientConfig;
 
@@ -73,6 +87,14 @@ pub struct CompositionFetchDialer {
     transport: Transport,
     /// The shared system TLS config (пер-нода перестройка — на диале).
     tls: Arc<ClientConfig>,
+    /// Нодные пулы sing-mux (срез 12-50A P6; дисциплина C8/
+    /// [`VlessTunDialer`](crate::tun_bridge::VlessTunDialer)): ЛЕНИВАЯ
+    /// сборка на имя ноды; лок НЕ держится через точки ожидания
+    /// (сборка синхронна); `or_insert` сохраняет ПЕРВЫЙ (проигравший
+    /// пул дропается — `Client::drop` закрывает сессии). `Arc` —
+    /// фетч-будущее живёт на рантайме владельца (ссылка на реестр
+    /// внутри `Box::pin`-будущего).
+    smux_pools: Arc<Mutex<HashMap<String, Arc<SmuxDialer>>>>,
 }
 
 impl CompositionFetchDialer {
@@ -87,6 +109,7 @@ impl CompositionFetchDialer {
             nodes,
             transport,
             tls,
+            smux_pools: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -116,19 +139,25 @@ impl FetchDialer for CompositionFetchDialer {
         };
         let transport = self.transport.clone();
         let shared_tls = Arc::clone(&self.tls);
+        let smux_pools = Arc::clone(&self.smux_pools);
         let label = proxy.to_owned();
         Box::pin(async move {
-            // C8 precedent: активный smux-блок — честный отказ (носитель
-            // шва пулы мультиплексора не обслуживает).
-            if spec.smux.as_ref().is_some_and(|options| options.enabled) {
-                return Err(io::Error::other(format!(
-                    "proxy {label}: the smux block is not supported on the fetch dial"
-                )));
-            }
+            // P6 12-50A (паритет `NewSingMux` parser.go:234-248): эталон
+            // оборачивает адаптер ПОСЛЕ разбора — провайдерский фетч
+            // через обёрнутый адаптер едет пулом. Активный smux-блок =
+            // ленивый пул по имени (дисциплина C8-реестра), REAL-цель =
+            // координаты URL (первая запись `StreamRequest`).
+            let smux_options = spec
+                .smux
+                .as_ref()
+                .filter(|options| options.enabled)
+                .cloned();
             // Пер-нода TLS при АКТИВНОМ наборе переопределений
             // (12-43d P3/P4 семантика; AWAIT — дом-граница решения 7:
             // фетч-поток живёт на рантайме owner-потока). REALITY-
             // композиция ClientConfig НЕ принимает (прецедент C6).
+            // Общий для обоих путей (smux-ветка печёт конфиг в
+            // underlying-фабрику пула — док модуля).
             let tls = if spec.tls_overrides_active() {
                 vless_client_tls(&spec, None, false)
                     .await
@@ -136,61 +165,98 @@ impl FetchDialer for CompositionFetchDialer {
             } else {
                 Arc::clone(&shared_tls)
             };
+            if let Some(options) = smux_options {
+                // Реестр пулов: лок НЕ держится через точки ожидания
+                // (сборка пула синхронна — дисциплина C8).
+                let dialer = {
+                    let mut guard = smux_pools.lock().map_err(|_| {
+                        io::Error::other("the fetch smux pool registry is poisoned")
+                    })?;
+                    if let Some(existing) = guard.get(&label) {
+                        Arc::clone(existing)
+                    } else {
+                        let built = Arc::new(
+                            SmuxDialer::new(&spec, &transport, &tls, &options)
+                                .map_err(|err| io::Error::other(err.to_string()))?,
+                        );
+                        // Дисциплина гонки: второй вставивший
+                        // сохраняет ПЕРВЫЙ (проигравший дропается).
+                        Arc::clone(guard.entry(label.clone()).or_insert(built))
+                    }
+                };
+                let stream = dialer.dial_tcp(&spec.target).await?;
+                let (reader, writer) = stream.split();
+                return Ok(fetch_pipe(reader, writer));
+            }
             // The node session (C.7d4b: connect → split → pump).
             let session = connect_node(&spec, &transport, tls)
                 .await
                 .map_err(|err| io::Error::other(err.to_string()))?;
             let (reader, writer) = session.split();
-            let (client_side, tunnel_side) = tokio::io::duplex(FETCH_DIAL_QUEUE);
-            // Split the tunnel end: the uplink task reads the vehicle
-            // writes, the downlink task writes the session reads (one
-            // duplex end pair serves BOTH directions — tokio duplex
-            // semantics; `io::split` gives the tasks independent halves).
-            let (mut tunnel_read, mut tunnel_write) = tokio::io::split(tunnel_side);
-            // Uplink pump: duplex → session write half (the partial-write
-            // discipline — `VlessWriteHalf::write` advances by the
-            // returned count). EOF/error ends the task (the vehicle
-            // dropped the duplex end — the session closes).
-            tokio::spawn(async move {
-                use tokio::io::AsyncReadExt as _;
-                let mut writer = writer;
-                let mut buf = vec![0u8; FETCH_DIAL_BUF];
-                loop {
-                    match tunnel_read.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let mut offset = 0;
-                            while offset < n {
-                                match writer.write(&buf[offset..n]).await {
-                                    Ok(0) | Err(_) => return,
-                                    Ok(moved) => offset += moved,
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-            // Downlink pump: session read half → duplex (EOF/error ends
-            // the task; a dropped vehicle end fails the writes → the task
-            // ends → the session drops → the node connection closes).
-            tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt as _;
-                let mut reader = reader;
-                let mut buf = vec![0u8; FETCH_DIAL_BUF];
-                loop {
-                    match reader.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if tunnel_write.write_all(&buf[..n]).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-            Ok(client_side)
+            Ok(fetch_pipe(reader, writer))
         })
     }
+}
+
+/// Фетч-провод (срез 12-50A P6): duplex + две насосные задачи —
+/// обобщение C.7d4b-проводa по мостовым трейтам (обе семьи половин
+/// их реализуют: половины VLESS-сессии И половины smux-обёртки).
+///
+/// Частичная-дисциплина записи: `bridge_write` продвигается по
+/// возвращённому счётчику; нисходящий конец завершается на EOF/ошибке
+/// потока; дроп транспортного конца транспортом закрывает насосы →
+/// поток дропается → соединение ноды закрывается.
+fn fetch_pipe<R, W>(reader: R, writer: W) -> FetchStream
+where
+    R: BridgeTcpReader,
+    W: BridgeTcpWriter,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (client_side, tunnel_side) = tokio::io::duplex(FETCH_DIAL_QUEUE);
+    // Split the tunnel end: the uplink task reads the vehicle
+    // writes, the downlink task writes the stream reads (one duplex
+    // end pair serves BOTH directions — tokio duplex semantics;
+    // `io::split` gives the tasks independent halves).
+    let (mut tunnel_read, mut tunnel_write) = tokio::io::split(tunnel_side);
+    // Uplink pump: duplex → stream write half (EOF/error ends the
+    // task — the vehicle dropped the duplex end, the stream closes).
+    tokio::spawn(async move {
+        let mut writer = writer;
+        let mut buf = vec![0u8; FETCH_DIAL_BUF];
+        loop {
+            match tunnel_read.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut offset = 0;
+                    while offset < n {
+                        match writer.bridge_write(&buf[offset..n]).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(moved) => offset += moved,
+                        }
+                    }
+                }
+            }
+        }
+    });
+    // Downlink pump: stream read half → duplex (EOF/error ends the
+    // task; a dropped vehicle end fails the writes → the task ends →
+    // the stream drops → the node connection closes).
+    tokio::spawn(async move {
+        let mut reader = reader;
+        let mut buf = vec![0u8; FETCH_DIAL_BUF];
+        loop {
+            match reader.bridge_read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tunnel_write.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    client_side
 }
 
 #[cfg(test)]
@@ -264,9 +330,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn smux_node_refuses_on_the_fetch_dial() {
-        // C8 precedent: активный smux-блок — честный отказ (носитель шва
-        // пулы мультиплексора не обслуживает).
+    async fn smux_node_rides_the_pool_on_the_fetch_dial() {
+        // P6 12-50A (паритет `NewSingMux`): активный smux-блок —
+        // КОНСУМПЦИЯ пула, НЕ отказ. Инертный транспорт (пустой root
+        // store): пул строится (синхронно — фабрика не исполняется),
+        // реестр заселяется, диал падает честно на TCP-отказе
+        // underlying-диало (loopback:1 — refused), НЕ на «not
+        // supported» (прежняя C8-граница снята директивой паритета).
         let mut spec = node_spec("127.0.0.1", 1);
         spec.smux = Some(aeris_connect::SmuxOptions {
             enabled: true,
@@ -276,7 +346,101 @@ mod tests {
         nodes.insert("p".to_owned(), spec);
         let dialer = dialer(nodes);
         let err = dialer.dial("p", "example.com", 443).await.unwrap_err();
-        assert!(err.to_string().contains("smux"), "{err}");
+        let text = err.to_string();
+        assert!(!text.contains("not supported"), "{text}");
+        assert!(!text.contains("unknown proxy"), "{text}");
+        // Реестр заселён (пул построен ДО исполняемой фабрики).
+        assert_eq!(dialer.smux_pools.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn smux_pool_registry_is_name_keyed() {
+        // Дисциплина C8-реестра (зеркало `VlessTunDialer`): один
+        // ключ — один пул; два имени — два пула. Диалы падают на
+        // underlying-отказе (инертный транспорт), НО реестр
+        // заселяется до исполняемой фабрики.
+        let mut spec = node_spec("127.0.0.1", 1);
+        spec.smux = Some(aeris_connect::SmuxOptions {
+            enabled: true,
+            ..Default::default()
+        });
+        let mut nodes = HashMap::new();
+        nodes.insert("a".to_owned(), spec.clone());
+        nodes.insert("b".to_owned(), spec);
+        let dialer = dialer(nodes);
+        // Два диала под ОДНИМ именем — пул строится один раз.
+        let _ = dialer.dial("a", "example.com", 443).await;
+        let _ = dialer.dial("a", "example.com", 443).await;
+        assert_eq!(dialer.smux_pools.lock().unwrap().len(), 1);
+        // Второе имя — второй пул.
+        let _ = dialer.dial("b", "example.com", 443).await;
+        assert_eq!(dialer.smux_pools.lock().unwrap().len(), 2);
+    }
+
+    /// Read-адаптер эхо-пира для [`BridgeTcpReader`] (тестовая
+    /// scaffolding: провод `fetch_pipe` обобщён по мостовым трейтам —
+    /// тест не зависит от живой VLESS/smux-сессии).
+    struct EchoReader(tokio::io::ReadHalf<tokio::io::DuplexStream>);
+
+    impl BridgeTcpReader for EchoReader {
+        fn bridge_read<'a>(
+            &'a mut self,
+            buf: &'a mut [u8],
+        ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+            Box::pin(async move {
+                use tokio::io::AsyncReadExt as _;
+                self.0.read(buf).await.map_err(io::Error::other)
+            })
+        }
+    }
+
+    /// Write-адаптер эхо-пира для [`BridgeTcpWriter`].
+    struct EchoWriter(tokio::io::WriteHalf<tokio::io::DuplexStream>);
+
+    impl BridgeTcpWriter for EchoWriter {
+        fn bridge_write<'a>(
+            &'a mut self,
+            buf: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+            Box::pin(async move {
+                use tokio::io::AsyncWriteExt as _;
+                self.0.write(buf).await.map_err(io::Error::other)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_pipe_round_trip_over_the_bridge_traits() {
+        // Провод C.7d4b/12-50A: duplex + две насосные задачи —
+        // частичная-дисциплина записи, эхо до EOF. Пайплайн-форма
+        // одинакова для обеих семей половин (сессия/smux) — здесь
+        // эхо-пир через трейты (детерминированно, без стенда).
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut peer = a;
+            let mut buf = [0u8; 4096];
+            loop {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                match peer.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if peer.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let (read_half, write_half) = tokio::io::split(b);
+        let mut vehicle = fetch_pipe(EchoReader(read_half), EchoWriter(write_half));
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        vehicle
+            .write_all(b"provider payload")
+            .await
+            .expect("vehicle write");
+        let mut buf = [0u8; 64];
+        let n = vehicle.read(&mut buf).await.expect("vehicle read");
+        assert_eq!(&buf[..n], b"provider payload", "the echoed fetch");
     }
 
     #[tokio::test]
@@ -292,5 +456,8 @@ mod tests {
         let text = err.to_string();
         assert!(!text.contains("unknown proxy"), "{text}");
         assert!(!text.contains("smux"), "{text}");
+        // Неактивный smux — реестр НЕ заселяется (нулевое
+        // изменение поведения нулевой формы).
+        assert!(dialer.smux_pools.lock().unwrap().is_empty());
     }
 }
