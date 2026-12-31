@@ -114,7 +114,6 @@ pub fn frame_uplink(
 /// caller-provided buffer. Once a block with `End`/`Direct` completes, the
 /// machine switches to raw passthrough (`passthrough() == true`) and all
 /// further bytes go straight to the output.
-#[derive(Debug)]
 pub struct VisionUnpadder {
     uuid: [u8; 16],
     state: State,
@@ -126,6 +125,24 @@ pub struct VisionUnpadder {
     remaining_padding: u16,
     command: VisionCommand,
     done: bool,
+}
+
+/// M-04 (решение владельца 31.12): ручной `Debug` с редацией — `uuid`
+/// секретный материал (AGENTS §2); буфер виден только длиной (содержимое
+/// — принятые байты фрейма).
+impl std::fmt::Debug for VisionUnpadder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisionUnpadder")
+            .field("uuid", &"<redacted>")
+            .field("state", &self.state)
+            .field("buf_len", &self.buf.len())
+            .field("pos", &self.pos)
+            .field("remaining_content", &self.remaining_content)
+            .field("remaining_padding", &self.remaining_padding)
+            .field("command", &self.command)
+            .field("done", &self.done)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,5 +362,14 @@ mod tests {
         unpadder.feed(&frame, &mut out).expect("feed");
         assert!(out.is_empty());
         assert!(unpadder.passthrough());
+    }
+
+    #[test]
+    fn debug_redacts_uuid() {
+        // M-04 (решение владельца 31.12): uuid — секретный материал
+        // (AGENTS §2); в Debug видна только маска.
+        let unpadder = VisionUnpadder::new(UUID);
+        let dbg = format!("{unpadder:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
     }
 }

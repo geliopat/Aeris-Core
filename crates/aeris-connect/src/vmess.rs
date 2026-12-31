@@ -116,7 +116,7 @@ pub type VmessRealityXudpSession =
 /// session. Built from validated config by the caller; this layer does not
 /// re-validate the config schema (that is `aeris-config`'s job) but re-checks
 /// field shapes fail-closed (defence in depth, `NodeSpec` precedent).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VmessNodeSpec {
     /// Resolved 16-byte user id (parsed or UUIDv5-derived). Secret; never
     /// surfaced in diagnostics.
@@ -215,6 +215,40 @@ pub struct VmessNodeSpec {
     pub trust: crate::tls_trust::TrustFields,
     /// Destination requested through the proxy.
     pub target: TargetSpec,
+}
+
+/// M-04 (решение владельца 31.12): ручной `Debug` с редацией — `uuid`
+/// секретный материал (AGENTS §2); не-секретные поля видны для диагностики.
+impl std::fmt::Debug for VmessNodeSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmessNodeSpec")
+            .field("uuid", &"<redacted>")
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("server_name", &self.server_name)
+            .field("reality", &self.reality)
+            .field("fingerprint", &self.fingerprint)
+            .field("alter_id", &self.alter_id)
+            .field("security", &self.security)
+            .field("global_padding", &self.global_padding)
+            .field("authenticated_length", &self.authenticated_length)
+            .field("udp", &self.udp)
+            .field("xudp", &self.xudp)
+            .field("packet_addr", &self.packet_addr)
+            .field("network", &self.network)
+            .field("ws_opts", &self.ws_opts)
+            .field("http_opts", &self.http_opts)
+            .field("grpc_opts", &self.grpc_opts)
+            .field("h2_opts", &self.h2_opts)
+            .field("mkcp_opts", &self.mkcp_opts)
+            .field("alpn", &self.alpn)
+            .field("dial", &self.dial)
+            .field("ech", &self.ech)
+            .field("shadow_tls", &self.shadow_tls)
+            .field("trust", &self.trust)
+            .field("target", &self.target)
+            .finish()
+    }
 }
 
 impl VmessNodeSpec {
@@ -1966,6 +2000,19 @@ mod tests {
                 ConnectError::Unsupported("shadow-tls network (vmess mkcp)")
             ),
             "{mkcp:?}"
+        );
+    }
+
+    #[test]
+    fn spec_debug_redacts_uuid() {
+        // M-04 (решение владельца 31.12): ручной Debug не должен
+        // раскрывать байты uuid (секретный материал, AGENTS §2).
+        let spec = VmessNodeSpec::from_proxy_json(&vmess_json(json!({})), target()).expect("spec");
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(
+            !dbg.contains("39a2164f30e54a038dcd2a2d28f4b3a1"),
+            "uuid bytes must not surface in Debug: {dbg}"
         );
     }
 }

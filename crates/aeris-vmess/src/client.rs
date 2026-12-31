@@ -64,7 +64,7 @@ pub fn now_unix() -> i64 {
 }
 
 /// One-shot handshake randomness + timestamp.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HandshakeMaterial {
     /// 4 random bytes inside the authID block.
     pub auth_rand4: [u8; 4],
@@ -80,6 +80,23 @@ pub struct HandshakeMaterial {
     pub padding: Vec<u8>,
     /// Unix timestamp for authID / legacy id-prefix.
     pub unix_time: i64,
+}
+
+/// M-04 (решение владельца 31.12): ручной `Debug` с редацией — ключи /
+/// нонсы / паддинг — секретный материал хендшейка (AGENTS §2); видны
+/// только длина паддинга и timestamp.
+impl std::fmt::Debug for HandshakeMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandshakeMaterial")
+            .field("auth_rand4", &"<redacted>")
+            .field("conn_nonce", &"<redacted>")
+            .field("request_key", &"<redacted>")
+            .field("request_nonce", &"<redacted>")
+            .field("response_header", &self.response_header)
+            .field("padding_len", &self.padding.len())
+            .field("unix_time", &self.unix_time)
+            .finish()
+    }
 }
 
 impl HandshakeMaterial {
@@ -160,7 +177,7 @@ fn io_to_error(e: std::io::Error) -> Error {
 /// legacy alter-id with an AEAD security byte) are passed through verbatim
 /// for wire parity — the reference branches the handshake on `alterId` and
 /// the body pipeline on `security` independently.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VmessClient {
     alter_id: u32,
     security: u8,
@@ -168,6 +185,22 @@ pub struct VmessClient {
     authenticated_length: bool,
     cmd_key: [u8; 16],
     alter_key: [u8; 16],
+}
+
+/// M-04 (решение владельца 31.12): ручной `Debug` с редацией —
+/// `cmd_key`/`alter_key` производны от UUID (секретный материал,
+/// AGENTS §2; kdf.rs); протокольные опции видны для диагностики.
+impl std::fmt::Debug for VmessClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmessClient")
+            .field("alter_id", &self.alter_id)
+            .field("security", &self.security)
+            .field("global_padding", &self.global_padding)
+            .field("authenticated_length", &self.authenticated_length)
+            .field("cmd_key", &"<redacted>")
+            .field("alter_key", &"<redacted>")
+            .finish()
+    }
 }
 
 impl VmessClient {
@@ -886,5 +919,32 @@ where
             self.stream_buf.drain(..self.stream_pos);
             self.stream_pos = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn material_debug_redacts_secrets() {
+        // M-04 (решение владельца 31.12): ключи/нонсы/паддинг —
+        // секретный материал хендшейка (AGENTS §2).
+        let mut rng = OsRng;
+        let material = HandshakeMaterial::generate(&mut rng).expect("material");
+        let dbg = format!("{material:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(dbg.contains("padding_len"), "{dbg}");
+    }
+
+    #[test]
+    fn client_debug_redacts_keys() {
+        // M-04 (решение владельца 31.12): cmd_key/alter_key производны
+        // от UUID (kdf.rs) — секретный материал.
+        let uuid = [7u8; 16];
+        let client = VmessClient::new(&uuid, 0, 3, false, false).expect("client");
+        let dbg = format!("{client:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(dbg.contains("alter_id"), "{dbg}");
     }
 }
