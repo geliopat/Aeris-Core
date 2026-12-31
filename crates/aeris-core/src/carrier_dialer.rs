@@ -681,15 +681,40 @@ mod tests {
     /// WG-запись-фикстура: эндпоинт — лупбэк-литерал (резолв
     /// эндпоинта НЕ требует сети: `connect` биндит `0.0.0.0:0`).
     fn wg_entry(name: &str, server: &str) -> serde_json::Value {
+        wg_entry_on(name, server, 51820)
+    }
+
+    /// WG-запись-фикстура с явным портом эндпоинта (тесты, которым
+    /// нужна ЖИЗНЬ драйвера-лупа после диала — см.
+    /// [`silent_udp_listener`]).
+    fn wg_entry_on(name: &str, server: &str, port: u16) -> serde_json::Value {
         let (priv_key, pub_key) = wg_keys();
         serde_json::json!({
             "name": name,
             "type": "wireguard",
             "server": server,
-            "port": 51820,
+            "port": port,
             "private-key": priv_key,
             "public-key": pub_key,
         })
+    }
+
+    /// Тихий UDP-слушатель лупбэка (эндпоинт ног, которым нужна
+    /// ЖИЗНЬ драйвера-лупа): датаграммы в ОТКРЫТЫЙ порт не порождают
+    /// ICMP/сокетных ошибок — ЗАКРЫТЫЙ порт гонится с драйвером
+    /// (посылка сессии — хендшейк/SYN-flush; ответ ОС —
+    /// WSAECONNRESET на последующем recv/send; `pump_session` ЛЮБУЮ
+    /// ошибку приёма считает фатальной → драйвер завершается →
+    /// второй диал получает `DriverDead`; под параллельной нагрузкой
+    /// зазор между диалами растягивается за поллинг 20 мс — флаки).
+    /// Слушатель НЕ отвечает: сессия кадров не получает (лупе нужен
+    /// только живой сокет); переполнение буфера приёма datagram'ы
+    /// ДРОПАЕТ (UDP — недостоверный), ошибки отправителю НЕТ.
+    /// Сокет держится до конца теста (вызывающая сторона).
+    fn silent_udp_listener() -> (std::net::UdpSocket, u16) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("бинд лупбэка");
+        let port = socket.local_addr().expect("адрес слушателя").port();
+        (socket, port)
     }
 
     /// Документ из фикстуры `proxies` (форма тестов
@@ -731,7 +756,11 @@ mod tests {
     fn wg_name_routes_to_the_leg_carrier_offline() {
         // Эндпоинт — лупбэк-литерал: `connect` офлайн (bind
         // 0.0.0.0:0); нога подключается лениво при первом диале.
-        let doc = document(serde_json::json!([wg_entry("wg-a", "127.0.0.1")]));
+        // Порт — ТИХИЙ слушатель (детерминизм жизни драйвера:
+        // закрытый порт гонится с лупом — док
+        // `silent_udp_listener`).
+        let (_listener, port) = silent_udp_listener();
+        let doc = document(serde_json::json!([wg_entry_on("wg-a", "127.0.0.1", port)]));
         let comp = compose_nodes(&doc).expect("композиция");
         let (mut dialer, _rt) = test_dialer(comp.wg_nodes().clone());
         // Первый диал: ленивый connect + TCP-нога.
@@ -947,9 +976,15 @@ mod tests {
     /// прецедент `wg_name_routes_to_the_leg_carrier_offline`).
     #[test]
     fn vless_cascade_wg_carrier_queues_leg_command() {
+        // Тихий слушатель — детерминизм жизни драйвера-лупа
+        // (прецедент `wg_name_routes_to_the_leg_carrier_offline`).
+        let (_listener, port) = silent_udp_listener();
         let mut vx = vless_entry("vx", "127.0.0.1", 443);
         vx["dialer-proxy"] = serde_json::json!("wg-a");
-        let doc = document(serde_json::json!([wg_entry("wg-a", "127.0.0.1"), vx]));
+        let doc = document(serde_json::json!([
+            wg_entry_on("wg-a", "127.0.0.1", port),
+            vx
+        ]));
         let comp = compose_nodes(&doc).expect("композиция");
         let (mut dialer, _rt) = test_dialer_vless(
             comp.nodes().clone(),
@@ -1015,8 +1050,8 @@ mod tests {
     /// WG-запись-фикстура с `smux`-блоком (паритет parser.go:
     /// обёртка НЕзависима от типа адаптера — эталон оборачивает и
     /// wireguard-адаптер).
-    fn wg_entry_smux(name: &str, server: &str, only_tcp: bool) -> serde_json::Value {
-        let mut entry = wg_entry(name, server);
+    fn wg_entry_smux(name: &str, server: &str, port: u16, only_tcp: bool) -> serde_json::Value {
+        let mut entry = wg_entry_on(name, server, port);
         entry["smux"] = serde_json::json!({
             "enabled": true,
             "protocol": "smux",
@@ -1032,9 +1067,14 @@ mod tests {
     /// прецедент 12-50B `dialer_cascade_smux_pool_reuse_is_name_keyed`).
     #[test]
     fn wg_smux_pool_assembles_offline_name_keyed() {
+        // Тихий слушатель — детерминизм жизни драйвера-лупа
+        // (ленивый `ensure_leg` коннектит сессию; прецедент
+        // `wg_name_routes_to_the_leg_carrier_offline`).
+        let (_listener, port) = silent_udp_listener();
         let doc = document(serde_json::json!([wg_entry_smux(
             "wg-s",
             "127.0.0.1",
+            port,
             false
         )]));
         let comp = compose_nodes(&doc).expect("композиция");
@@ -1061,7 +1101,7 @@ mod tests {
     /// DNS/handshake несущего НЕ долбим).
     #[test]
     fn wg_cascade_smux_refuses_before_consuming_the_leg() {
-        let mut entry = wg_entry_smux("wg-c", "127.0.0.1", false);
+        let mut entry = wg_entry_smux("wg-c", "127.0.0.1", 51820, false);
         entry["dialer-proxy"] = serde_json::json!("ghost");
         let doc = document(serde_json::json!([entry]));
         let comp = compose_nodes(&doc).expect("композиция");
@@ -1088,7 +1128,7 @@ mod tests {
     /// честный отказ «ghost»).
     #[test]
     fn wg_cascade_smux_udp_only_tcp_skips_the_refusal() {
-        let mut entry = wg_entry_smux("wg-o", "127.0.0.1", true);
+        let mut entry = wg_entry_smux("wg-o", "127.0.0.1", 51820, true);
         entry["dialer-proxy"] = serde_json::json!("ghost");
         let doc = document(serde_json::json!([entry]));
         let comp = compose_nodes(&doc).expect("композиция");
@@ -1114,7 +1154,10 @@ mod tests {
     /// инертен ЦЕЛИКОМ).
     #[test]
     fn wg_inactive_smux_block_routes_direct_leg() {
-        let mut entry = wg_entry("wg-i", "127.0.0.1");
+        // Тихий слушатель — детерминизм жизни драйвера-лупа
+        // (прецедент `wg_name_routes_to_the_leg_carrier_offline`).
+        let (_listener, port) = silent_udp_listener();
+        let mut entry = wg_entry_on("wg-i", "127.0.0.1", port);
         entry["smux"] = serde_json::json!({
             "enabled": false,
             "protocol": "smux",
