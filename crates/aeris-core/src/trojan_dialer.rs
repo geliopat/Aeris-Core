@@ -66,7 +66,7 @@ use crate::tun_bridge::{
 use crate::tun_pipeline::ProxyDialer;
 use aeris_connect::{
     NodeResolver, TargetSpec, TrojanNodeSpec, connect_trojan, connect_trojan_reality,
-    connect_trojan_reality_udp, connect_trojan_udp,
+    connect_trojan_reality_udp, connect_trojan_udp, trojan_client_tls,
 };
 use aeris_transport::Transport;
 use rustls::ClientConfig;
@@ -196,6 +196,11 @@ pub struct TrojanTunDialer {
     /// M-15б-2б/M-16а/M-16б/M-16в); `None` — системный путь (DNS
     /// выключен).
     node_resolver: Option<NodeResolver>,
+    /// Пер-нодовый кэш TLS (гибрид M-16г — решение владельца
+    /// 01.01.2027): ноды с активным `tls_overrides_active()` —
+    /// пер-нода `trojan_client_tls` (строится ОДИН раз на ноду);
+    /// инертные — конфиг вызывающей стороны (кэш НЕ консумируется).
+    tls_cache: HashMap<String, Arc<ClientConfig>>,
 }
 
 impl TrojanTunDialer {
@@ -218,6 +223,7 @@ impl TrojanTunDialer {
             tls,
             queue_depth: DEFAULT_QUEUE_DEPTH,
             node_resolver,
+            tls_cache: HashMap::new(),
         }
     }
 
@@ -238,13 +244,30 @@ impl TrojanTunDialer {
         self.nodes.contains_key(proxy)
     }
 
-    /// TLS-конфиг для не-REALITY ветки (честный отказ при `None` —
-    /// Trojan требует `tls: true`; гейт спеки — `aeris-config` +
-    /// `trojan.rs`).
-    fn tls_config(&self) -> io::Result<Arc<ClientConfig>> {
-        self.tls
-            .clone()
-            .ok_or_else(|| io::Error::other("trojan tls composition requires a TLS config"))
+    /// TLS-конфиг ноды (гибрид M-16г — решение владельца
+    /// 01.01.2027): активный гейт `tls_overrides_active()` → пер-нода
+    /// [`trojan_client_tls`] (кэш — строится ОДИН раз на ноду);
+    /// инертный набор → конфиг вызывающей стороны (честный отказ при
+    /// `None` — Trojan требует `tls: true`; гейт спеки —
+    /// `aeris-config` + `trojan.rs`). REALITY-ветка конфиг НЕ
+    /// консумирует (туннель самодостаточен) — метод вызывается
+    /// ТОЛЬКО из не-REALITY ветки.
+    fn node_tls(&mut self, proxy: &str, spec: &TrojanNodeSpec) -> io::Result<Arc<ClientConfig>> {
+        if spec.tls_overrides_active() {
+            if let Some(tls) = self.tls_cache.get(proxy) {
+                return Ok(Arc::clone(tls));
+            }
+            let tls = self
+                .handle
+                .block_on(trojan_client_tls(spec, None, false))
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            self.tls_cache.insert(proxy.to_owned(), Arc::clone(&tls));
+            Ok(tls)
+        } else {
+            self.tls
+                .clone()
+                .ok_or_else(|| io::Error::other("trojan tls composition requires a TLS config"))
+        }
     }
 
     /// Шаблон с подменённым `target` (диал-форма — IP потока;
@@ -312,13 +335,14 @@ impl ProxyDialer for TrojanTunDialer {
         dst_port: u16,
     ) -> io::Result<BridgeTcpSession> {
         // C.7d4b decision 7: block_on из не-воркер-потока пампа.
-        let seam = self.node_resolver.as_ref();
         let spec = Self::spec_for(&self.nodes, proxy, dst_ip, dst_port)?;
         // Таблица решений спеки (модуль-док `aeris-connect::trojan`):
         // `reality-opts` → REALITY-туннель (дедлайн-конвенция);
-        // иначе TLS вызывающей стороны (транспортные сети tcp/ws/grpc
-        // — консумпция ВНУТРИ `dial_stream`, здесь не дублируется).
+        // иначе TLS (гибрид M-16г: `node_tls`; транспортные сети
+        // tcp/ws/grpc — консумпция ВНУТРИ `dial_stream`, здесь не
+        // дублируется).
         if spec.reality.is_some() {
+            let seam = self.node_resolver.as_ref();
             let session = self
                 .handle
                 .block_on(connect_trojan_reality(
@@ -329,7 +353,10 @@ impl ProxyDialer for TrojanTunDialer {
                 .map_err(|err| io::Error::other(err.to_string()))?;
             return self.bridge_tcp(session);
         }
-        let tls = self.tls_config()?;
+        // Порядок заимствований: мутация кэша (`node_tls` — `&mut self`)
+        // ЗАВЕРшена ДО взятия шва резолвера (иначе E0499).
+        let tls = self.node_tls(proxy, &spec)?;
+        let seam = self.node_resolver.as_ref();
         let session = self
             .handle
             .block_on(connect_trojan(&spec, &self.transport, tls, seam))
@@ -343,7 +370,6 @@ impl ProxyDialer for TrojanTunDialer {
         dst_ip: IpAddr,
         dst_port: u16,
     ) -> io::Result<BridgeUdpSession> {
-        let seam = self.node_resolver.as_ref();
         let spec = Self::spec_for(&self.nodes, proxy, dst_ip, dst_port)?;
         // Sugar-диспетча НЕТ (асимметрия с VMess — модуль-док): единственная
         // UDP-форма — ассоциация команды 3 (пер-пакетная адресация,
@@ -351,6 +377,7 @@ impl ProxyDialer for TrojanTunDialer {
         // `spec.udp` — внутри connect (честный отказ; дисциплина ветвей
         // `SsTunDialer::dial_udp` / `VmessTunDialer::dial_udp`).
         if spec.reality.is_some() {
+            let seam = self.node_resolver.as_ref();
             let session = self
                 .handle
                 .block_on(connect_trojan_reality_udp(
@@ -361,7 +388,10 @@ impl ProxyDialer for TrojanTunDialer {
                 .map_err(|err| io::Error::other(err.to_string()))?;
             return self.bridge_udp(session);
         }
-        let tls = self.tls_config()?;
+        // Порядок заимствований: мутация кэша (`node_tls` — `&mut self`)
+        // ЗАВЕРшена ДО взятия шва резолвера (иначе E0499).
+        let tls = self.node_tls(proxy, &spec)?;
+        let seam = self.node_resolver.as_ref();
         let session = self
             .handle
             .block_on(connect_trojan_udp(&spec, &self.transport, tls, seam))

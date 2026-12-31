@@ -538,6 +538,19 @@ impl TrojanNodeSpec {
     pub(crate) fn client(&self) -> aeris_trojan::TrojanClient {
         aeris_trojan::TrojanClient::new(&self.password)
     }
+
+    /// Активны ли TLS-переопределения узла (M-16г — паритет-программа:
+    /// публичный гейт для вызывающей стороны, прецедент
+    /// [`crate::vmess::VmessNodeSpec::tls_overrides_active`] — решение
+    /// владельца 31.12): НЕактивный набор = общий TLS-конфиг
+    /// вызывающей стороны — нулевое изменение поведения; активный —
+    /// пер-нода конфиг [`trojan_client_tls`]. REALITY-композиция
+    /// `ClientConfig` НЕ принимает — на ней поля НЕ распространяются
+    /// (прецедент C6; граница — доки полей).
+    #[must_use]
+    pub fn tls_overrides_active(&self) -> bool {
+        self.ech.is_some() || self.shadow_tls.is_some() || self.trust.is_active()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1145,6 +1158,40 @@ mod tests {
         assert_eq!(spec.port, 443);
         assert!(spec.server_name.is_none());
         assert!(!spec.udp);
+    }
+
+    /// M-16г: гейт `tls_overrides_active` — инертный набор молчит
+    /// (нулевое изменение поведения — общий TLS вызывающей стороны);
+    /// активный (ECH/shadow-tls/trust-поле) — гейт срабатывает
+    /// (пер-нода конфиг — гибрид вызывающей стороны; прецедент
+    /// [`crate::vmess::VmessNodeSpec`]).
+    #[test]
+    fn tls_overrides_gate_detects_active_set() {
+        let inert = TrojanNodeSpec::from_proxy_json(&trojan_json(json!({})), target()).expect("ok");
+        assert!(!inert.tls_overrides_active());
+
+        let ech = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "ech-opts": { "enable": true } })),
+            target(),
+        )
+        .expect("ech парсится");
+        assert!(ech.tls_overrides_active());
+
+        let shadow = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({
+                "shadow-tls-opts": { "password": "pw", "version": 2 }
+            })),
+            target(),
+        )
+        .expect("shadow-tls парсится");
+        assert!(shadow.tls_overrides_active());
+
+        let trust = TrojanNodeSpec::from_proxy_json(
+            &trojan_json(json!({ "skip-cert-verify": true })),
+            target(),
+        )
+        .expect("trust парсится");
+        assert!(trust.tls_overrides_active());
     }
 
     #[test]

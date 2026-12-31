@@ -107,6 +107,7 @@ dependencies = [
 name = "aeris-core"
 version = "0.1.0"
 dependencies = [
+ "aeris-anytls",
  "aeris-config",
  "aeris-connect",
  "aeris-dns",

@@ -368,6 +368,107 @@ pub(crate) fn push_to_stream(inner: &SessionInner, sid: u32, payload: Vec<u8>) {
 }
 
 // ---------------------------------------------------------------------------
+// Единые тела (M-16г — паритет-программа: стрим/сессия и половины
+// делегируют, логика НЕ дублируется (AGENTS §3); прецедент —
+// `aeris-trojan`/`aeris-vmess`)
+// ---------------------------------------------------------------------------
+
+/// Тело стрима: чтение (drain `pending` → `rx` → ошибка смерти) —
+/// ЕДИНОЕ тело [`AnytlsStream::read`] и [`AnytlsStreamReadHalf::read`].
+async fn stream_body_read(
+    pending: &mut Vec<u8>,
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    death: &StreamDeath,
+    buf: &mut [u8],
+) -> Result<usize> {
+    loop {
+        if !pending.is_empty() {
+            let n = buf.len().min(pending.len());
+            buf[..n].copy_from_slice(&pending[..n]);
+            pending.drain(..n);
+            return Ok(n);
+        }
+        match rx.recv().await {
+            Some(chunk) => *pending = chunk,
+            None => {
+                // Стрим/сессия умерли: ошибка смерти (mihomo:
+                // n=0 + dieErr; dieErr ставится на всех путях смерти).
+                return Err(death
+                    .peek_err()
+                    .unwrap_or_else(|| Error::new(ErrorKind::Closed, "stream closed")));
+            }
+        }
+    }
+}
+
+/// Тело стрима: чтение ровно `buf.len()` байт (склеивает фрагменты
+/// PSH-кадров) — ЕДИНОЕ тело [`AnytlsStreamReadHalf::read_exact`]
+/// (UoT-фрейминг).
+async fn stream_body_read_exact(
+    pending: &mut Vec<u8>,
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    death: &StreamDeath,
+    buf: &mut [u8],
+) -> Result<()> {
+    let mut off = 0;
+    while off < buf.len() {
+        let n = stream_body_read(pending, rx, death, &mut buf[off..]).await?;
+        if n == 0 {
+            return Err(Error::new(ErrorKind::Closed, "stream closed"));
+        }
+        off += n;
+    }
+    Ok(())
+}
+
+/// Тело стрима: запись (проверка смерти → PSH-очередь сессии) —
+/// ЕДИНОЕ тело [`AnytlsStream::write`] и
+/// [`AnytlsStreamWriteHalf::write`].
+fn stream_body_write(
+    death: &StreamDeath,
+    inner: &SessionInner,
+    sid: u32,
+    data: &[u8],
+) -> Result<()> {
+    if death.is_dead() {
+        return Err(death
+            .peek_err()
+            .unwrap_or_else(|| Error::new(ErrorKind::Closed, "stream closed")));
+    }
+    inner.write_data(sid, data.to_vec())
+}
+
+/// Тело стрима: плавное закрытие (FIN + удаление из реестра +
+/// пул-событие) — ЕДИНОЕ тело [`AnytlsStream::close`],
+/// [`AnytlsStreamWriteHalf::close`] и `Drop` write-половины
+/// (идемпотентно — `closed_locally`).
+fn stream_body_close(
+    closed_locally: &mut bool,
+    death: &StreamDeath,
+    inner: &SessionInner,
+    sid: u32,
+) -> Result<()> {
+    if *closed_locally {
+        return Ok(());
+    }
+    *closed_locally = true;
+    death.mark_dead(Error::new(ErrorKind::Closed, "stream closed"));
+    if inner.is_closed() {
+        // Сессия уже мертва: реестр(drained) чист; FIN не шлётся
+        // (mihomo streamClosed: IsClosed → ErrClosedPipe).
+        inner.remove_stream(sid);
+        return Ok(());
+    }
+    // mihomo streamClosed: FIN (ошибка записи убьёт сессию в
+    // writer-таске) → удаление из реестра.
+    let _ = inner.write_control_empty(Command::Fin, sid);
+    inner.remove_stream(sid);
+    // dieHook: возврат сессии в пул (событие; сессия жива).
+    inner.emit_stream_closed();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Сессия (публичная обёртка)
 // ---------------------------------------------------------------------------
 
@@ -509,51 +610,17 @@ impl AnytlsStream {
     /// чанка); после смерти стрима — ошибка смерти
     /// ([`ErrorKind::Closed`] / [`ErrorKind::RemoteStreamError`]).
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        loop {
-            if !self.pending.is_empty() {
-                let n = buf.len().min(self.pending.len());
-                buf[..n].copy_from_slice(&self.pending[..n]);
-                self.pending.drain(..n);
-                return Ok(n);
-            }
-            match self.rx.recv().await {
-                Some(chunk) => self.pending = chunk,
-                None => {
-                    // Стрим/сессия умерли: ошибка смерти (mihomo:
-                    // n=0 + dieErr; dieErr ставится на всех путях смерти).
-                    return Err(self
-                        .death
-                        .peek_err()
-                        .unwrap_or_else(|| Error::new(ErrorKind::Closed, "stream closed")));
-                }
-            }
-        }
-    }
-
-    /// Прочитать ровно `buf.len()` байт (внутренний хелпер UoT-фрейминга;
-    /// склеивает фрагменты PSH-кадров).
-    pub(crate) async fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
-        let mut off = 0;
-        while off < buf.len() {
-            let n = self.read(&mut buf[off..]).await?;
-            if n == 0 {
-                return Err(Error::new(ErrorKind::Closed, "stream closed"));
-            }
-            off += n;
-        }
-        Ok(())
+        // M-16г: тело — [`stream_body_read`] (единое;
+        // [`AnytlsStreamReadHalf`] делегирует в него же).
+        stream_body_read(&mut self.pending, &mut self.rx, &self.death, buf).await
     }
 
     /// Записать данные туннеля (один `writeDataFrame`: фрагментация
     /// ≤ 0xFFFF внутри, контiguousность — mihomo `writeDataFrame`).
     pub async fn write(&self, data: &[u8]) -> Result<()> {
-        if self.death.is_dead() {
-            return Err(self
-                .death
-                .peek_err()
-                .unwrap_or_else(|| Error::new(ErrorKind::Closed, "stream closed")));
-        }
-        self.inner.write_data(self.sid, data.to_vec())
+        // M-16г: тело — [`stream_body_write`] (единое;
+        // [`AnytlsStreamWriteHalf`] делегирует в него же).
+        stream_body_write(&self.death, &self.inner, self.sid, data)
     }
 
     /// Плавно закрыть стрим: FIN + удаление из реестра + пул-событие.
@@ -563,27 +630,69 @@ impl AnytlsStream {
     }
 
     /// Синхронная версия закрытия (используется `Drop`).
+    ///
+    /// M-16г: тело — [`stream_body_close`] (единое;
+    /// [`AnytlsStreamWriteHalf::close`] и его `Drop` делегируют в него
+    /// же).
     fn close_inner(&mut self) -> Result<()> {
-        if self.closed_locally {
-            return Ok(());
-        }
-        self.closed_locally = true;
-        self.death
-            .mark_dead(Error::new(ErrorKind::Closed, "stream closed"));
-        if self.inner.is_closed() {
-            // Сессия уже мертва: реестр(drained) чист; FIN не шлётся
-            // (mihomo streamClosed: IsClosed → ErrClosedPipe).
-            self.inner.remove_stream(self.sid);
-            return Ok(());
-        }
-        // mihomo streamClosed: FIN (ошибка записи убьёт сессию в
-        // writer-таске) → удаление из реестра.
-        let _ = self.inner.write_control_empty(Command::Fin, self.sid);
-        self.inner.remove_stream(self.sid);
-        // dieHook: возврат сессии в пул (событие; сессия жива).
-        self.inner.emit_stream_closed();
-        Ok(())
+        stream_body_close(&mut self.closed_locally, &self.death, &self.inner, self.sid)
     }
+
+    /// Расщепить стрим на НЕЗАВИСИМые read/write-половины (M-16г —
+    /// паритет сплита `aeris-trojan`/`aeris-vmess`: TUN-мост требует
+    /// ДВЕ независимые владеющие половины конкурентных направлений;
+    /// стрим AnyTLS уже канал-мультиплексор (приём — `rx`+`pending`,
+    /// запись — PSH-очередь `SessionInner`), поэтому сплит —
+    /// ПОЛЕВАЯ разборка с Arc-клонами общего состояния (без
+    /// `tokio::io::split`).
+    ///
+    /// Состояния направленно раздельны: read-половина — `rx`/`pending`
+    /// (доставка), write-половина — `closed_locally` (идемпотентность
+    /// FIN); `death`/`inner`/`sid` — общие (Arc): смерть стрима
+    /// видна обоим направлениям. Drop write-половины = best-effort
+    /// закрытие (FIN + пул-событие — семантика mihomo `streamClosed`);
+    /// Drop read-половины роняет приёмник (доставка прекращается —
+    /// [`push_to_stream`] пропускает мёртвый приёмник).
+    pub fn split(self) -> (AnytlsStreamReadHalf, AnytlsStreamWriteHalf) {
+        // `AnytlsStream` реализует `Drop` — разборка полей запрещена
+        // (E0509); сплит выполняется через `mem::replace`:
+        // `closed_locally` повышается ЗАРАНЕЕ, поэтому `Drop`
+        // становится NO-OP'ом (идемпотентное закрытие), а состояние
+        // забирают половины (Write-половинаFIN-шлёт при своём Drop).
+        let mut this = self;
+        this.closed_locally = true;
+        let sid = this.sid;
+        let inner_slot = Arc::clone(&this.inner);
+        let inner = std::mem::replace(&mut this.inner, inner_slot);
+        let death_slot = Arc::clone(&this.death);
+        let death = std::mem::replace(&mut this.death, death_slot);
+        let rx = std::mem::replace(&mut this.rx, empty_receiver());
+        let pending = std::mem::take(&mut this.pending);
+        (
+            AnytlsStreamReadHalf {
+                sid,
+                inner: Arc::clone(&inner),
+                death: Arc::clone(&death),
+                rx,
+                pending,
+            },
+            AnytlsStreamWriteHalf {
+                sid,
+                inner,
+                death,
+                closed_locally: false,
+            },
+        )
+    }
+}
+
+/// «Мёртвый» приёмник для `mem::replace` в [`AnytlsStream::split`]
+/// (E0509: `Drop` запрещает разборку полей): без отправителя —
+/// `recv` немедленно вернёт `None` (сам заглушка живёт до конца
+/// сплита и дропается вместе оригиналом).
+fn empty_receiver() -> mpsc::Receiver<Vec<u8>> {
+    let (_tx, rx) = mpsc::channel(1);
+    rx
 }
 
 impl Drop for AnytlsStream {
@@ -597,6 +706,114 @@ impl Drop for AnytlsStream {
 impl std::fmt::Debug for AnytlsStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnytlsStream")
+            .field("sid", &self.sid)
+            .field("session_seq", &self.inner.seq())
+            .field("closed", &self.closed_locally)
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Половины стрима (M-16г — паритет-программа: TUN-мост)
+// ---------------------------------------------------------------------------
+
+/// Read-половина расщеплённого [`AnytlsStream`] (M-16г): канал
+/// доставки (`rx` + хвост `pending` + `death`) — единое тело
+/// ([`stream_body_read`]/[`stream_body_read_exact`]).
+pub struct AnytlsStreamReadHalf {
+    sid: u32,
+    inner: Arc<SessionInner>,
+    death: Arc<StreamDeath>,
+    /// Bounded (AGENTS §4; [`STREAM_QUEUE_CAPACITY`]): заполняется
+    /// recv-таском ([`push_to_stream`]), читается [`Self::read`].
+    rx: mpsc::Receiver<Vec<u8>>,
+    /// Неполный хвост прочитанного PSH (read с buf меньше чанка).
+    pending: Vec<u8>,
+}
+
+/// Write-половина расщеплённого [`AnytlsStream`] (M-16г): PSH-очередь
+/// сессии (`SessionInner`) + идемпотентность FIN — единые тела
+/// ([`stream_body_write`]/[`stream_body_close`]). Drop — best-effort
+/// закрытие (FIN + пул-событие; семантика mihomo `streamClosed`).
+pub struct AnytlsStreamWriteHalf {
+    sid: u32,
+    inner: Arc<SessionInner>,
+    death: Arc<StreamDeath>,
+    closed_locally: bool,
+}
+
+impl AnytlsStreamReadHalf {
+    /// StreamId стрима (диагностика).
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.sid
+    }
+
+    /// seq сессии, владеющей стримом (диагностика/пул).
+    #[must_use]
+    pub fn session_seq(&self) -> u64 {
+        self.inner.seq()
+    }
+
+    /// Прочитать данные туннеля в `buf` (семантика —
+    /// [`AnytlsStream::read`]).
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        stream_body_read(&mut self.pending, &mut self.rx, &self.death, buf).await
+    }
+
+    /// Прочитать ровно `buf.len()` байт (UoT-фрейминг — склеивает
+    /// фрагменты PSH-кадров; единое тело [`stream_body_read_exact`]).
+    pub(crate) async fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        stream_body_read_exact(&mut self.pending, &mut self.rx, &self.death, buf).await
+    }
+}
+
+impl std::fmt::Debug for AnytlsStreamReadHalf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnytlsStreamReadHalf")
+            .field("sid", &self.sid)
+            .field("session_seq", &self.inner.seq())
+            .finish()
+    }
+}
+
+impl AnytlsStreamWriteHalf {
+    /// StreamId стрима (диагностика).
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.sid
+    }
+
+    /// seq сессии, владеющей стримом (диагностика/пул).
+    #[must_use]
+    pub fn session_seq(&self) -> u64 {
+        self.inner.seq()
+    }
+
+    /// Записать данные туннеля (семантика — [`AnytlsStream::write`]).
+    pub async fn write(&self, data: &[u8]) -> Result<()> {
+        stream_body_write(&self.death, &self.inner, self.sid, data)
+    }
+
+    /// Плавно закрыть стрим (FIN + удаление из реестра + пул-событие;
+    /// идемпотентен — семантика [`AnytlsStream::close`]).
+    pub async fn close(&mut self) -> Result<()> {
+        stream_body_close(&mut self.closed_locally, &self.death, &self.inner, self.sid)
+    }
+}
+
+impl Drop for AnytlsStreamWriteHalf {
+    fn drop(&mut self) {
+        // Best-effort: drop без явного close = закрытие (FIN по
+        // возможности; все операции синхронны — семантика
+        // [`AnytlsStream`] Drop).
+        let _ = stream_body_close(&mut self.closed_locally, &self.death, &self.inner, self.sid);
+    }
+}
+
+impl std::fmt::Debug for AnytlsStreamWriteHalf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnytlsStreamWriteHalf")
             .field("sid", &self.sid)
             .field("session_seq", &self.inner.seq())
             .field("closed", &self.closed_locally)
@@ -906,6 +1123,86 @@ mod tests {
             Duration::from_secs(5),
         ));
         (inner, write_rx, events_rx)
+    }
+
+    // ===== M-16г: сплит-хирургия (половины делегируют в ЕДИНЫЕ тела) =====
+
+    /// Сплит-харнес: минимальная сессия + стрим + канал команд
+    /// writer'а + хендл внутреннего состояния (`push_to_stream` —
+    /// эмуляция доставки recv-таска).
+    fn split_harness() -> (AnytlsStream, mpsc::Receiver<WriteCmd>, Arc<SessionInner>) {
+        let (inner, write_rx, _erx) = test_inner(1);
+        let session = Session::new(Arc::clone(&inner));
+        let stream = session.open_stream().unwrap();
+        (stream, write_rx, inner)
+    }
+
+    /// Дренаж до первого PSH-`Data` (SYN/SetBuffering пропускаются —
+    /// командами `open_stream`).
+    async fn drain_data(rx: &mut mpsc::Receiver<WriteCmd>) -> (u32, Vec<u8>) {
+        loop {
+            match rx.recv().await {
+                Some(WriteCmd::Data { sid, data }) => return (sid, data),
+                Some(_) => continue,
+                None => panic!("канал команд закрыт до DATA"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_split_halves_round_trip() {
+        let (stream, mut write_rx, inner) = split_harness();
+        let sid = stream.id();
+        let (mut read_half, write_half) = stream.split();
+        // Write-половина: PSH — в очередь команд writer'а (кадры
+        // фраментит writer-таск — тест консумирует команды).
+        write_half.write(b"hello split").await.unwrap();
+        let (data_sid, data) = drain_data(&mut write_rx).await;
+        assert_eq!(data_sid, sid, "PSH ridden на sid стрима");
+        assert_eq!(data, b"hello split");
+        // Read-половина: доставка тем же каналом, что и реальных
+        // данных (эмуляция recv-таска — `push_to_stream`).
+        push_to_stream(&inner, sid, b"world split".to_vec());
+        let mut buf = [0u8; 32];
+        let n = read_half.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"world split");
+    }
+
+    #[tokio::test]
+    async fn tcp_split_write_half_drop_sends_fin() {
+        let (stream, mut write_rx, _inner) = split_harness();
+        let sid = stream.id();
+        let (_read_half, write_half) = stream.split();
+        drop(write_half);
+        // Drop write-половины = best-effort закрытие (FIN + пул-
+        // событие — семантика mihomo `streamClosed`; SYN/
+        // SetBuffering пропускаются).
+        loop {
+            match write_rx.recv().await {
+                Some(WriteCmd::Control {
+                    cmd: Command::Fin,
+                    sid: cmd_sid,
+                    ..
+                }) => {
+                    assert_eq!(cmd_sid, sid);
+                    break;
+                }
+                Some(_) => continue,
+                None => panic!("канал закрыт до FIN"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_split_read_half_reports_session_death() {
+        let (stream, _write_rx, inner) = split_harness();
+        let (mut read_half, _write_half) = stream.split();
+        // Смерть сессии видна read-половине (общие `death`/канал —
+        // доставка прекращается ошибкой смерти).
+        inner.shutdown();
+        let mut buf = [0u8; 8];
+        let err = read_half.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! # Shape
 //!
 //! [`CompositionDialer`] — носители под одним [`ProxyDialer`]-
-//! контрактом (M-16а — два; M-16б — третий; M-16в — четвёртый):
+//! контрактом (M-16а — два; M-16б — третий; M-16в — четвёртый;
+//! M-16г — пятый):
 //!
 //! * [`SsTunDialer`] — SS-семейство (классический Shadowsocks +
 //!   ss2022; реестры раскладывает композиция `node_composition`);
@@ -13,14 +14,18 @@
 //!   композиции);
 //! * [`TrojanTunDialer`] — Trojan (M-16в; реестр `trojan_nodes`
 //!   композиции);
+//! * [`AnytlsTunDialer`] — AnyTLS (M-16г; реестр `anytls_nodes`
+//!   композиции);
 //! * [`CarrierDialer`] — несущий композит vless + WG-ноги
 //!   (прежняя прод-форма; не изменён).
 //!
 //! Диспетч — по ПРИНАДЛЕЖНОСТИ имени: имя в SS-реестре → SS-носитель,
 //! иначе в VMess-реестре → VMess-носитель, иначе в Trojan-реестре →
-//! Trojan-носитель, иначе → несущий. Реестры ДИСКРЕТНЫ (композиция
+//! Trojan-носитель, иначе в AnyTLS-реестре → AnyTLS-носитель, иначе →
+//! несущий. Реестры ДИСКРЕТНЫ (композиция
 //! кладёт запись `proxies[]` в РОВНО ОДИН носитель;
-//! ss/vmess/trojan+`dialer-proxy`/ss/vmess/trojan+`smux` — ОТЛОЖЕНЫ
+//! ss/vmess/trojan/anytls+`dialer-proxy`/ss/vmess/trojan/anytls+
+//! `smux` — ОТЛОЖЕНЫ
 //! на композиции, [`DeferredReason`](crate::node_composition::
 //! DeferredReason)), поэтому пересечения имён невозможны по
 //! конструкции — скрытых приоритетов нет.
@@ -39,6 +44,7 @@
 //! * SSD-гейты (UDP-флаг ноды) живут в `connect_shadowsocks*` —
 //!   честный отказ на диале (прецедент ветвей носителей).
 
+use crate::anytls_dialer::AnytlsTunDialer;
 use crate::carrier_dialer::{CarrierDialer, CarrierTcpSession, CarrierUdpSession};
 use crate::dns_endpoint_router::{PollDatagram, PollSession};
 use crate::ss_dialer::SsTunDialer;
@@ -56,24 +62,28 @@ pub struct CompositionDialer {
     vmess: VmessTunDialer,
     /// Trojan-носитель (M-16в — паритет-программа).
     trojan: TrojanTunDialer,
+    /// AnyTLS-носитель (M-16г — паритет-программа).
+    anytls: AnytlsTunDialer,
     carrier: CarrierDialer,
 }
 
 impl CompositionDialer {
     /// Роутер над SS-носителем, VMess-носителем (M-16б), Trojan-
-    /// носителем (M-16в) и несущим композитом (реестры ДИСКРЕТНЫ —
-    /// композиция; приоритеты не нужны).
+    /// носителем (M-16в), AnyTLS-носителем (M-16г) и несущим
+    /// композитом (реестры ДИСКРЕТНЫ — композиция; приоритеты не нужны).
     #[must_use]
     pub fn new(
         ss: SsTunDialer,
         vmess: VmessTunDialer,
         trojan: TrojanTunDialer,
+        anytls: AnytlsTunDialer,
         carrier: CarrierDialer,
     ) -> Self {
         Self {
             ss,
             vmess,
             trojan,
+            anytls,
             carrier,
         }
     }
@@ -98,6 +108,13 @@ impl CompositionDialer {
     pub fn owns_trojan(&self, proxy: &str) -> bool {
         self.trojan.has_node(proxy)
     }
+
+    /// Принадлежит ли имя AnyTLS-носителю (M-16г; диагностика/тесты —
+    /// диспетч-форма).
+    #[must_use]
+    pub fn owns_anytls(&self, proxy: &str) -> bool {
+        self.anytls.has_node(proxy)
+    }
 }
 
 /// TCP-сессия композитного роутера (enum носителей — делегирование;
@@ -109,6 +126,8 @@ pub enum CompositionTcpSession {
     Vmess(BridgeTcpSession),
     /// Trojan-мостовая сессия (носитель [`TrojanTunDialer`], M-16в).
     Trojan(BridgeTcpSession),
+    /// AnyTLS-мостовая сессия (носитель [`AnytlsTunDialer`], M-16г).
+    Anytls(BridgeTcpSession),
     /// Сессия несущего композита (носитель [`CarrierDialer`]).
     Carrier(CarrierTcpSession),
 }
@@ -116,12 +135,13 @@ pub enum CompositionTcpSession {
 impl TcpProxySession for CompositionTcpSession {
     fn write_payload(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
-            // SS, VMess и Trojan — один мост-продукт
+            // SS, VMess, Trojan и AnyTLS — один мост-продукт
             // (`BridgeTcpSession`): делегирование без дублирования
             // (AGENTS §3).
-            Self::Ss(session) | Self::Vmess(session) | Self::Trojan(session) => {
-                session.write_payload(buf)
-            }
+            Self::Ss(session)
+            | Self::Vmess(session)
+            | Self::Trojan(session)
+            | Self::Anytls(session) => session.write_payload(buf),
             // Явная квалификация: у `CarrierTcpSession` ЕСТЬ и
             // поллинг-контракт роутера (одинаковые имена методов).
             Self::Carrier(session) => {
@@ -132,9 +152,10 @@ impl TcpProxySession for CompositionTcpSession {
 
     fn read_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Ss(session) | Self::Vmess(session) | Self::Trojan(session) => {
-                session.read_response(buf)
-            }
+            Self::Ss(session)
+            | Self::Vmess(session)
+            | Self::Trojan(session)
+            | Self::Anytls(session) => session.read_response(buf),
             Self::Carrier(session) => {
                 <CarrierTcpSession as TcpProxySession>::read_response(session, buf)
             }
@@ -150,6 +171,8 @@ pub enum CompositionUdpSession {
     Vmess(BridgeUdpSession),
     /// Trojan-мостовой путь (носитель [`TrojanTunDialer`], M-16в).
     Trojan(BridgeUdpSession),
+    /// AnyTLS-мостовой путь (носитель [`AnytlsTunDialer`], M-16г).
+    Anytls(BridgeUdpSession),
     /// Путь несущего композита (носитель [`CarrierDialer`]).
     Carrier(CarrierUdpSession),
 }
@@ -158,9 +181,10 @@ impl UdpProxySession for CompositionUdpSession {
     fn send_payload(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
             // Дисциплина делегирования — см. [`CompositionTcpSession`].
-            Self::Ss(session) | Self::Vmess(session) | Self::Trojan(session) => {
-                session.send_payload(buf)
-            }
+            Self::Ss(session)
+            | Self::Vmess(session)
+            | Self::Trojan(session)
+            | Self::Anytls(session) => session.send_payload(buf),
             // Явная квалификация — см. [`CompositionTcpSession`].
             Self::Carrier(session) => {
                 <CarrierUdpSession as UdpProxySession>::send_payload(session, buf)
@@ -170,9 +194,10 @@ impl UdpProxySession for CompositionUdpSession {
 
     fn recv_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Ss(session) | Self::Vmess(session) | Self::Trojan(session) => {
-                session.recv_response(buf)
-            }
+            Self::Ss(session)
+            | Self::Vmess(session)
+            | Self::Trojan(session)
+            | Self::Anytls(session) => session.recv_response(buf),
             Self::Carrier(session) => {
                 <CarrierUdpSession as UdpProxySession>::recv_response(session, buf)
             }
@@ -229,6 +254,12 @@ impl ProxyDialer for CompositionDialer {
                 self.trojan.dial_tcp(proxy, dst_ip, dst_port)?,
             ));
         }
+        // AnyTLS-носитель (M-16г): та же дисциплина дискретных веток.
+        if self.anytls.has_node(proxy) {
+            return Ok(CompositionTcpSession::Anytls(
+                self.anytls.dial_tcp(proxy, dst_ip, dst_port)?,
+            ));
+        }
         Ok(CompositionTcpSession::Carrier(
             self.carrier.dial_tcp(proxy, dst_ip, dst_port)?,
         ))
@@ -255,6 +286,12 @@ impl ProxyDialer for CompositionDialer {
         if self.trojan.has_node(proxy) {
             return Ok(CompositionUdpSession::Trojan(
                 self.trojan.dial_udp(proxy, dst_ip, dst_port)?,
+            ));
+        }
+        // AnyTLS-носитель (M-16г): та же дисциплина дискретных веток.
+        if self.anytls.has_node(proxy) {
+            return Ok(CompositionUdpSession::Anytls(
+                self.anytls.dial_udp(proxy, dst_ip, dst_port)?,
             ));
         }
         Ok(CompositionUdpSession::Carrier(
@@ -343,6 +380,19 @@ mod tests {
         })
     }
 
+    /// AnyTLS-запись (минимальная валидная форма парсера — гейты
+    /// `anytls.rs`: `password` обязателен непустым, `tls` НЕ обязателен;
+    /// M-16г).
+    fn anytls_entry(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "anytls",
+            "server": "127.0.0.1",
+            "port": 8443,
+            "password": "k9Jx2mQpL7vR4wNs",
+        })
+    }
+
     /// Диспетч-форма: имя → носитель (дискретность реестров —
     /// запись попадает в РОВНО один; переключений нет).
     #[test]
@@ -352,10 +402,11 @@ mod tests {
             ss2022_entry("ss-new"),
             vmess_entry("vm"),
             trojan_entry("tj"),
+            anytls_entry("at"),
             vless_entry("vl"),
         ]));
         let composition = compose_nodes(&doc).expect("композиция");
-        // Реестры дискретны: пять имён — четыре носителя.
+        // Реестры дискретны: шесть имён — пять носителей.
         let ss_templates = composition.ss_nodes();
         assert!(ss_templates.contains_key("ss-old"));
         assert!(ss_templates.contains_key("ss-new"));
@@ -369,6 +420,10 @@ mod tests {
         assert!(composition.trojan_nodes().contains_key("tj"));
         assert!(!composition.trojan_nodes().contains_key("vm"));
         assert!(!composition.nodes().contains_key("tj"));
+        // M-16г: AnyTLS-реестр дискретен (имя НЕ попадает в остальные).
+        assert!(composition.anytls_nodes().contains_key("at"));
+        assert!(!composition.anytls_nodes().contains_key("tj"));
+        assert!(!composition.nodes().contains_key("at"));
 
         let runtime = tokio::runtime::Runtime::new().expect("рантайм");
         let dialer = CompositionDialer::new(
@@ -390,6 +445,12 @@ mod tests {
                 runtime.handle().clone(),
                 composition.trojan_nodes().clone(),
                 aeris_connect::default_transport().expect("транспорт"),
+                None,
+                None,
+            ),
+            crate::anytls_dialer::AnytlsTunDialer::new(
+                runtime.handle().clone(),
+                composition.anytls_nodes().clone(),
                 None,
                 None,
             ),
@@ -417,6 +478,9 @@ mod tests {
         // M-16в: принадлежность — по реестру Trojan.
         assert!(dialer.owns_trojan("tj"));
         assert!(!dialer.owns_trojan("vm"));
+        // M-16г: принадлежность — по реестру AnyTLS.
+        assert!(dialer.owns_anytls("at"));
+        assert!(!dialer.owns_anytls("tj"));
     }
 
     /// Имя вне обоих носителей — честный «unknown proxy» (скрытых
@@ -445,6 +509,12 @@ mod tests {
                 runtime.handle().clone(),
                 composition.trojan_nodes().clone(),
                 aeris_connect::default_transport().expect("транспорт"),
+                None,
+                None,
+            ),
+            crate::anytls_dialer::AnytlsTunDialer::new(
+                runtime.handle().clone(),
+                composition.anytls_nodes().clone(),
                 None,
                 None,
             ),

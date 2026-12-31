@@ -6969,3 +6969,99 @@ S1…S6`), ревью оркестратора, матрица
   warnings=0; cargo test --workspace --locked - 0 failed;
   MSRV 1.89.0=0; deny=0; check_docs=0.
 - **Следующий под-срез:** M-16в — Trojan (порядок М-16-0(2)).
+## 31.12.2026 - M-16в (паритет-программа): Trojan в прод-пайплайн
+
+- **Объём (под-срез M-16в из паритет-программы отложенных
+  протоколов):** Trojan — полный паритет (порядок владельца
+  М-16-0(2); sugar-полей у Trojan НЕТ — единственная UDP-форма
+  ассоциация команды 3 с фикс-назначением).
+- **Реализовано:**
+  - шов нодного резолвера во все 4 `connect_trojan*` + внутренние
+    `dial_stream`/`dial_reality_stream` (`Option<&NodeResolver>`,
+    паритет `connect_node`);
+  - композиция `node_composition`: ветка `type: trojan` → реестр
+    `trojan_nodes`; честные отложения: `dialer-proxy` →
+    `CarrierUnsupported`, активный `smux` → `SmuxUnsupported`
+    (паритет-фоллоу-ауты); дубликаты — по всем пяти реестрам;
+    фикстура «чужого» протокола — anytls;
+  - сплит-хирургия `aeris-trojan` (без дублирования логики —
+    ЕДИНСТВЕННЫЕ тела `tcp_body_*`/`udp_body_send`/
+    `udp_parse_packet`/`udp_body_recv`): `split()` TCP-сессии и
+    UDP-ассоциации → 4 половины; назначение-кадр фиксирован
+    внутри send-половины; 8 алиасов `aeris-connect::trojan`
+    (транспортное + REALITY семейства);
+  - `trojan_dialer::TrojanTunDialer` (`ProxyDialer`): таблица
+    решений (reality → туннель 15s; иначе TLS — честный отказ при
+    `None`); `FixedDestSend` НЕ требуется (асимметрия с VMess —
+    задокументирована); эхо-назначение recv отбрасывается;
+  - `composition_dialer`: ЧЕТВЁРТЫЙ носитель роутера (Trojan,
+    `owns_trojan`); `tun_direction`: оба диалера, UDP-индекс,
+    известность; `Cargo.toml` — `aeris-trojan` (ноль новых
+    узлов графа).
+- **Тесты:** +9 (сплит-роуд-трипы 3; композиция 2; trojan_dialer
+  4); диспетч-тест роутера расширен Trojan-веткой.
+- **Проверка:** 5503 passed / 0 failed (+9). Interop против
+  реального Xray — ОТЛОЖЕНО до live-окна (отдельная явная
+  команда владельца; SPECIFICATION §3: поддержку не заявляем).
+- **Гейты:** fmt=0; clippy --workspace --all-targets -D
+  warnings=0; cargo test --workspace --locked - 0 failed;
+  MSRV 1.89.0=0; deny=0; check_docs=0.
+- **TRANSFER_PENDING:** «после 12 этапа» — ОЖИДАЕТ (пуш отложен
+  указателем); решение владельца 31.12 («оставить, продолжать»)
+  в силе.
+- **Следующий под-срез:** M-16г — AnyTLS (порядок М-16-0(2)).
+## 01.01.2027 - M-16г (паритет-программа): AnyTLS в прод-пайплайн
+
+- **Объём (под-срез M-16г из паритет-программы отложенных
+  протоколов):** AnyTLS — полный паритет (порядок владельца
+  М-16-0(2); `Transport`/REALITY-веток НЕТ — крейт владеет
+  транспортом; единственная UDP-форма — UoT v2 с фикс-назначением
+  и ленивым запросом). Решения владельца 01.01: (1) TLS — ГИБРИД
+  (`tls_overrides_active()` → пер-нода `anytls_client_tls` + кэш,
+  иначе системный конфиг); (2) зазор ECH/trust VMess/Trojan
+  закрыт ВНУТРИ M-16г (тот же гибридный шаблон).
+- **Реализовано:**
+  - сплит-хирургия `aeris-anytls` (ЕДИНЫЕ тела
+    `stream_body_*`/`uot_body_*`): `split()` TCP-стрима и
+    UoT-ассоциации → 4 половины (полевая разборка — стрим уже
+    канал-мультиплексор); UoT-назначение фиксируется на
+    конструкторе (семантика mihomo-клиента);
+  - шов нодного резолвера во все 3 `connect_anytls*`
+    (`Option<&NodeResolver>`; клиент привязан к ПЕРВОму адресу —
+    документированное отклонение);
+  - композиция `node_composition`: ветка `type: anytls` →
+    реестр `anytls_nodes`; честные отложения: `dialer-proxy` →
+    `CarrierUnsupported`, активный `smux` → `SmuxUnsupported`;
+    дубликаты — по всем шести реестрам; фикстура «чужого»
+    протокола — hysteria2;
+  - `anytls_dialer::AnytlsTunDialer` (`ProxyDialer`): пул ОДИН на
+    ноду (ленивое создание без TCP/TLS I/O; клиент переживает
+    стримы — mihomo «1 адаптер = 1 пул»; И TCP-туннели, И
+    UoT-ассоциации — стримы ОДНОГО пула, сессии
+    мультиплексированы);
+    гибрид TLS (`tls_cache`); гейт `spec.udp` внутри `dial_udp`
+    (сообщение байт-в-байт паритета); эхо-назначение recv
+    отбрасывается;
+  - `aeris-connect`: `anytls_target_address` публичный +
+    реэкспорт; `vmess_client_tls` реэкспорт из корня;
+    `tls_overrides_active()` в `TrojanNodeSpec`/`AnytlsNodeSpec`
+    + детект-тесты ×2;
+  - пер-нодовый TLS VMess/Trojan (`tls_cache` + `node_tls`;
+    только не-REALITY ветки — туннель REALITY самодостаточен);
+  - `composition_dialer`: ПЯТЫЙ носитель роутера (AnyTLS,
+    `owns_anytls`); `tun_direction`: оба диалера, UDP-индекс,
+    известность; `Cargo.toml` — `aeris-anytls` (ноль новых
+    узлов графа).
+- **Тесты:** +15 (сплит-хирургия 5; детект гейта 2;
+  `anytls_dialer` 6; композиция 2); диспетч-тест роутера
+  расширен (шесть имён — пять носителей).
+- **Проверка:** 5518 passed / 0 failed (+15). Interop против
+  реального anytls-go — ОТЛОЖЕНО до live-окна (отдельная явная
+  команда владельца; SPECIFICATION §3: поддержку не заявляем).
+- **Гейты:** fmt=0; clippy --workspace --all-targets -D
+  warnings=0; cargo test --workspace --locked - 0 failed;
+  MSRV 1.89.0=0; deny=0; check_docs=0.
+- **TRANSFER_PENDING:** «после 12 этапа» — ОЖИДАЕТ (пуш отложен
+  указателем); решение владельца 31.12 («оставить, продолжать»)
+  в силе.
+- **Следующий под-срез:** M-16д — Hysteria2 (порядок М-16-0(2)).

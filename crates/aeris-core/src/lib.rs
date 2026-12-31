@@ -319,6 +319,8 @@ pub mod node_composition;
 // (`CompositionDialer`: имя ноды → SS-реестр либо несущий vless+WG).
 // M-16б: второй носитель роутера — VMess (`VmessTunDialer`).
 // M-16в: третий носитель роутера — Trojan (`TrojanTunDialer`).
+// M-16г: четвёртый носитель роутера — AnyTLS (`AnytlsTunDialer`).
+pub mod anytls_dialer;
 pub mod composition_dialer;
 pub mod ss_dialer;
 pub mod trojan_dialer;

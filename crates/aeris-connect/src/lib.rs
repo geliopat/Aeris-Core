@@ -79,6 +79,7 @@ pub use vmess::{
     VmessTcpSession, VmessTlsStream, VmessUdpSession, VmessXudpSession, connect_vmess,
     connect_vmess_packet_addr, connect_vmess_reality, connect_vmess_reality_packet_addr,
     connect_vmess_reality_udp, connect_vmess_reality_xudp, connect_vmess_udp, connect_vmess_xudp,
+    vmess_client_tls,
 };
 
 /// Trojan node dispatch slice (PROTO-02, P1 slice B).
@@ -145,8 +146,8 @@ pub use tuic::{TuicNodeSpec, TuicTcpTunnel, connect_tuic, connect_tuic_tcp, tuic
 /// AnyTLS node dispatch slice (PROTO-02, P1 slice F remainder).
 pub mod anytls;
 pub use anytls::{
-    AnytlsNodeSpec, AnytlsTcpTunnel, AnytlsUdpTunnel, anytls_client_tls, connect_anytls,
-    connect_anytls_tcp, connect_anytls_udp,
+    AnytlsNodeSpec, AnytlsTcpTunnel, AnytlsUdpTunnel, anytls_client_tls, anytls_target_address,
+    connect_anytls, connect_anytls_tcp, connect_anytls_udp,
 };
 
 /// Plain HTTP transport slice (P2 срез H): Mihomo `StreamHTTPConn`

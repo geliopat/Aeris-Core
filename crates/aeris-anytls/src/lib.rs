@@ -76,8 +76,8 @@ pub use client::AnytlsClient;
 pub use config::ConnectOptions;
 pub use connect::connect;
 pub use error::{Error, ErrorKind, Result};
-pub use session::{AnytlsStream, SYN_WATCHER_TIMEOUT};
-pub use uot::UdpStream;
+pub use session::{AnytlsStream, AnytlsStreamReadHalf, AnytlsStreamWriteHalf, SYN_WATCHER_TIMEOUT};
+pub use uot::{UdpRecvHalf, UdpSendHalf, UdpStream};
 
 // ---------------------------------------------------------------------------
 // Случайность (конвенция aeris-hysteria2 / aeris-shadowsocks2022 /

@@ -119,6 +119,13 @@ aeris-vmess = { version = "=0.1.0", path = "../aeris-vmess" }
 # Workspace path pin — узел живёт в графе через aeris-connect;
 # ПОВЫШЕНИЕ из транзитивных: граф НЕ растёт, --locked цел, ациклично.
 aeris-trojan = { version = "=0.1.0", path = "../aeris-trojan" }
+# M-16г (паритет-программа): пул `AnytlsClient` + половины сплита
+# сессий/ассоциаций (`AnytlsStreamReadHalf`/`AnytlsStreamWriteHalf`/
+# `UdpSendHalf`/`UdpRecvHalf`) + `addr::Address` носит AnyTLS-диалер
+# `anytls_dialer` (прецедент aeris-trojan выше). Workspace path pin —
+# узел живёт в графе через aeris-connect; ПОВЫШЕНИЕ из транзитивных:
+# граф НЕ растёт, --locked цел, ациклично.
+aeris-anytls = { version = "=0.1.0", path = "../aeris-anytls" }
 # C8/12-50C: нодная обёртка sing-mux — прод-консумпция WG-пула
 # `carrier_dialer` (типы `session::Stream`/`BoxStreamFuture` +
 # константы PLACEHOLDER underlying-диала). Workspace path pin — узел

@@ -388,7 +388,7 @@ async fn anytls_connect_result(
 ) -> Result<AnytlsTcpTunnel, ConnectError> {
     let spec = anytls_spec(serde_json::Map::new());
     let tls = stand_probe_tls(ech_config_b64.as_deref());
-    tokio::time::timeout(CONNECT_TIMEOUT, connect_anytls_tcp(&spec, tls))
+    tokio::time::timeout(CONNECT_TIMEOUT, connect_anytls_tcp(&spec, tls, None))
         .await
         .expect("коннект-таймаут стенда")
 }

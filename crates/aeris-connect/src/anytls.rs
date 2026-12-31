@@ -209,8 +209,10 @@ impl AnytlsNodeSpec {
     ///
     /// Fail-closed on this slice's scope (see the module docs): a
     /// missing/empty `password`, an active add-on block the crate cannot
-    /// serve (shadow-tls/restls/jls/ech), or `tls: false` are rejected
-    /// rather than silently downgraded.
+    /// serve (shadow-tls/restls/jls), or `tls: false` are rejected
+    /// rather than silently downgraded. (`ech-opts` активный блок НЕ
+    /// отклоняется — общий парсер `crate::ech` консумируется в
+    /// [`anytls_client_tls`]; прецедент A5 tuic].)
     pub fn from_proxy_json(
         value: &serde_json::Value,
         target: TargetSpec,
@@ -355,6 +357,21 @@ impl AnytlsNodeSpec {
         }
         Ok(opts)
     }
+
+    /// Активны ли TLS-переопределения узла (M-16г — паритет-программа:
+    /// публичный гейт для вызывающей стороны, прецедент
+    /// [`crate::vmess::VmessNodeSpec::tls_overrides_active`] — решение
+    /// владельца 31.12): НЕактивный набор = общий TLS-конфиг
+    /// вызывающей стороны — нулевое изменение поведения; активный —
+    /// пер-нода конфиг [`anytls_client_tls`]. AnyTLS БЕЗ
+    /// shadow-tls-колонки (`shadow-tls-opts` → `Unsupported` на разборе
+    /// — строже взаимного отказа mihomo; PARITY §2: D-34 мониторинг).
+    /// REALITY у AnyTLS НЕТ — исключение REALITY-композиции
+    /// (прецедент C6) неприменимо.
+    #[must_use]
+    pub fn tls_overrides_active(&self) -> bool {
+        self.ech.is_some() || self.trust.is_active()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -459,11 +476,18 @@ fn reject_unsupported(
 pub async fn connect_anytls(
     spec: &AnytlsNodeSpec,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&crate::NodeResolver>,
 ) -> Result<AnytlsClient, ConnectError> {
     let opts = spec.connect_options()?;
     // C7 12-40c: фильтр семейств резолва (`ip-version`); QUIC-привязка
-    // интерфейса — документированный разрыв C7.
-    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
+    // интерфейса — документированный разрыв C7. M-16г: шов нодного
+    // резолвера (профиль `connect_node` — прецедент `trojan.rs`);
+    // клиент привязан к ОДНОМУ адресу: шов влияет на ВЫБОР адреса
+    // (первый в порядке резолвера), кросс-адресная итерация —
+    // документированное отклонение (модуль-док выше).
+    let addrs =
+        crate::resolve_server_with(&spec.server, spec.port, spec.dial.ip_version, node_resolver)
+            .await?;
     let addr = addrs
         .first()
         .copied()
@@ -513,8 +537,9 @@ impl AnytlsTcpTunnel {
 pub async fn connect_anytls_tcp(
     spec: &AnytlsNodeSpec,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&crate::NodeResolver>,
 ) -> Result<AnytlsTcpTunnel, ConnectError> {
-    let client = connect_anytls(spec, tls).await?;
+    let client = connect_anytls(spec, tls, node_resolver).await?;
     let dest = anytls_target_address(&spec.target)?;
     let stream = client
         .create_stream(&dest)
@@ -561,13 +586,14 @@ impl AnytlsUdpTunnel {
 pub async fn connect_anytls_udp(
     spec: &AnytlsNodeSpec,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&crate::NodeResolver>,
 ) -> Result<AnytlsUdpTunnel, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
             "UDP association requires udp: true",
         ));
     }
-    let client = connect_anytls(spec, tls).await?;
+    let client = connect_anytls(spec, tls, node_resolver).await?;
     let dest = anytls_target_address(&spec.target)?;
     let stream = client
         .create_udp_stream(&dest)
@@ -579,7 +605,19 @@ pub async fn connect_anytls_udp(
 /// The target as an AnyTLS wire [`aeris_anytls::addr::Address`] (domain /
 /// IPv4 / bracketed IPv6 + port — the crate parser validates; Mihomo
 /// `JoinHostPort` semantics).
-fn anytls_target_address(target: &TargetSpec) -> Result<aeris_anytls::addr::Address, ConnectError> {
+///
+/// M-16г: публичный — прод-диалер ([`crate::anytls_dialer`]-профиль
+/// вызывающей стороны) создаёт стримы пула непосредственно через
+/// [`aeris_anytls::AnytlsClient::create_stream`] (пул на ноду живёт
+/// владением диалера), поэтому конвертация цели нужна и снаружи
+/// connect-функций.
+///
+/// # Errors
+/// [`ConnectError::InvalidTarget`] — пустой host; ошибка парсинга
+/// [`aeris_anytls::addr::parse_host_port`] → [`ConnectError::Anytls`].
+pub fn anytls_target_address(
+    target: &TargetSpec,
+) -> Result<aeris_anytls::addr::Address, ConnectError> {
     if target.host.is_empty() {
         return Err(ConnectError::InvalidTarget);
     }
@@ -673,6 +711,33 @@ mod tests {
         assert!(!spec.disable_reuse);
         assert!(spec.alpn.is_none());
         assert!(spec.ech.is_none());
+    }
+
+    /// M-16г: гейт `tls_overrides_active` — инертный набор молчит
+    /// (нулевое изменение поведения — общий TLS вызывающей стороны);
+    /// активный (ECH/trust-поле) — гейт срабатывает (пер-нода конфиг —
+    /// гибрид вызывающей стороны; прецедент
+    /// [`crate::vmess::VmessNodeSpec`]). AnyTLS БЕЗ shadow-tls-колонки
+    /// (`shadow-tls-opts` активный → `Unsupported` на разборе —
+    /// гейт до него не доходит).
+    #[test]
+    fn tls_overrides_gate_detects_active_set() {
+        let inert = AnytlsNodeSpec::from_proxy_json(&anytls_json(json!({})), target()).expect("ok");
+        assert!(!inert.tls_overrides_active());
+
+        let ech = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "ech-opts": { "enable": true } })),
+            target(),
+        )
+        .expect("ech парсится");
+        assert!(ech.tls_overrides_active());
+
+        let trust = AnytlsNodeSpec::from_proxy_json(
+            &anytls_json(json!({ "skip-cert-verify": true })),
+            target(),
+        )
+        .expect("trust парсится");
+        assert!(trust.tls_overrides_active());
     }
 
     #[test]
