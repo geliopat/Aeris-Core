@@ -338,11 +338,38 @@ pub struct FallbackFilter {
     pub geoip_enabled: bool,
 }
 
+/// The domain pattern kind of a nameserver-policy rule (M-15а, срез
+/// 14 — решение владельца 31.12 «выровнять по эталону»; паритет трие-
+/// форм @ component/trie/domain.go:106-121).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyKind {
+    /// Голый ключ: вершина + поддомены любой глубины (Аэрис-семантика
+    /// суффикса — сохранена; дивергенция от трие «вершина только»
+    /// (domain_test.go:32 — `www.google.com` НЕ матчит вставленный
+    /// `google.com`) — находка вне объёма M-15а, задокументирована).
+    Plain,
+    /// `+.суффикс` — вершина + поддомены любой глубины (паритет
+    /// двойной вставки domain.go:112-118: точная запись + dot-
+    /// вайлдкард).
+    PlusDot,
+    /// `*.суффикс` — поддомены ОДНОЙ метки (паритет: domain_test.go:55
+    /// — `sub.example.com` матчится; :63 — `foo.sub.example.com` НЕ
+    /// матчится; вершина НЕ входит).
+    Wildcard,
+    /// `.суффикс` — поддомены любой глубины, вершина НЕ входит
+    /// (паритет dot-wildcard domain.go:154-172; domain_test.go:88 —
+    /// `foo.bar.dev` матчит `.dev`).
+    Dot,
+}
+
 /// Nameserver-policy entry: domain pattern → endpoint list.
 #[derive(Clone, Debug)]
 pub struct PolicyRule {
-    /// Domain suffix pattern (`.example` matches `sub.example`).
+    /// Domain suffix (префиксы `+.`/`*.`/`.` сняты классификацией;
+    /// голый ключ — весь домен).
     pub domain: String,
+    /// Форма паттерна (паритет трие-форм — [`PolicyKind`]).
+    pub kind: PolicyKind,
     /// Endpoints for matching names.
     pub endpoints: Vec<ResolverEndpoint>,
 }
@@ -579,11 +606,25 @@ impl DnsPolicy {
         }
         let mut rules = Vec::new();
         for (domain, endpoints) in &raw.policy_pairs {
-            let domain = domain
-                .trim()
-                .trim_start_matches('+')
-                .trim_start_matches('.')
-                .to_lowercase();
+            // M-15а (срез 14): классификация формы паттерна — паритет
+            // трие-форм @ component/trie/domain.go:106-121. Префиксы
+            // `+.`/`*.`/`.` снимаются классификацией; ранее `+.` и `.`
+            // сливались в одну суффиксную форму (дивергенция (б)), а
+            // `*.` оставался литералом (дивергенция (а) — инертность).
+            // Трим остаётся (решение владельца 31.12 по (в): отказ на
+            // пробелы — на слое загрузки, трим в матчинге — для уже
+            // валидных ключей).
+            let trimmed = domain.trim();
+            let (kind, rest) = if let Some(rest) = trimmed.strip_prefix("+.") {
+                (PolicyKind::PlusDot, rest)
+            } else if let Some(rest) = trimmed.strip_prefix("*.") {
+                (PolicyKind::Wildcard, rest)
+            } else if let Some(rest) = trimmed.strip_prefix('.') {
+                (PolicyKind::Dot, rest)
+            } else {
+                (PolicyKind::Plain, trimmed)
+            };
+            let domain = rest.to_lowercase();
             if domain.is_empty() {
                 return Err(PolicyError::BadDomainPattern(domain.clone()));
             }
@@ -593,6 +634,7 @@ impl DnsPolicy {
             }
             rules.push(PolicyRule {
                 domain,
+                kind,
                 endpoints: eps,
             });
         }
@@ -652,10 +694,31 @@ impl DnsPolicy {
                 HostValue::Domain(target) => ResolutionPlan::HostsDomain(target.clone()),
             };
         }
-        // Longest suffix match wins (Mihomo semantics).
+        // Kind-aware match (M-15а, срез 14 — паритет трие-форм @
+        // component/trie/domain.go:139-172). Longest domain wins; при
+        // равенстве длины побеждает первое правило (порядок документа —
+        // D11). previously EVERY form matched «вершина + поддомены»
+        // (дивергенции (а)/(б)); теперь форма решает.
         let mut best: Option<&PolicyRule> = None;
         for rule in &self.policy_rules {
-            if name == rule.domain || name.ends_with(&format!(".{}", rule.domain)) {
+            let suffix = format!(".{}", rule.domain);
+            let matched = match rule.kind {
+                // Plain/PlusDot: вершина + поддомены любой глубины
+                // (паритет двойной вставки `+.x`, domain.go:112-118).
+                PolicyKind::Plain | PolicyKind::PlusDot => {
+                    name == rule.domain || name.ends_with(&suffix)
+                }
+                // Dot: только поддомены, вершина НЕ входит (паритет
+                // dot-wildcard, domain.go:154-172; domain_test.go:88).
+                PolicyKind::Dot => name.ends_with(&suffix),
+                // Wildcard: поддомены ОДНОЙ метки, вершина НЕ входит
+                // (паритет domain_test.go:55/63 — `foo.sub.example.com`
+                // НЕ матчится).
+                PolicyKind::Wildcard => name
+                    .strip_suffix(&suffix)
+                    .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains('.')),
+            };
+            if matched {
                 match best {
                     None => best = Some(rule),
                     Some(b) => {
@@ -1150,6 +1213,52 @@ mod tests {
             }
             other => panic!("expected chain: {other:?}"),
         }
+    }
+
+    /// M-15а (срез 14): паритет форм паттерна с трие @
+    /// component/trie/domain_test.go — `*.x` поддомены ОДНОЙ метки без
+    /// вершины (:55/:63), `.x` поддомены любой глубины без вершины
+    /// (:88), `+.x` вершина + поддомены (:98). Голый ключ сохраняет
+    /// суффиксную семантику Aeris (вершина + поддомены) — дивергенция
+    /// вне объёма D-66 п.4, вынесена владельцу как TBD.
+    #[test]
+    fn policy_kind_match_shapes() {
+        let policy = DnsPolicy::from_config(&RawDnsConfig {
+            nameserver: vec!["1.1.1.1".to_string()],
+            policy_pairs: vec![
+                ("*.wild.example".to_string(), vec!["8.8.8.8".to_string()]),
+                (".dot.example".to_string(), vec!["8.8.4.4".to_string()]),
+                ("+.plus.example".to_string(), vec!["9.9.9.9".to_string()]),
+                ("plain.example".to_string(), vec!["9.9.9.9".to_string()]),
+            ],
+            ..Default::default()
+        })
+        .expect("policy");
+
+        fn chain_host(policy: &DnsPolicy, name: &str) -> String {
+            match policy.chain_for(name) {
+                ResolutionPlan::Chain(eps, _, _) => {
+                    assert_eq!(eps.len(), 1, "{name}");
+                    eps[0].host.clone()
+                }
+                other => panic!("{name}: expected chain: {other:?}"),
+            }
+        }
+
+        // `*.x` — поддомены ОДНОЙ метки; вершина и глубокие поддомены мимо.
+        assert_eq!(chain_host(&policy, "foo.wild.example"), "8.8.8.8");
+        assert_eq!(chain_host(&policy, "wild.example"), "1.1.1.1");
+        assert_eq!(chain_host(&policy, "foo.bar.wild.example"), "1.1.1.1");
+        // `.x` — поддомены любой глубины; вершина мимо.
+        assert_eq!(chain_host(&policy, "foo.dot.example"), "8.8.4.4");
+        assert_eq!(chain_host(&policy, "a.b.dot.example"), "8.8.4.4");
+        assert_eq!(chain_host(&policy, "dot.example"), "1.1.1.1");
+        // `+.x` — вершина + поддомены любой глубины.
+        assert_eq!(chain_host(&policy, "plus.example"), "9.9.9.9");
+        assert_eq!(chain_host(&policy, "a.b.plus.example"), "9.9.9.9");
+        // Голый ключ — вершина + поддомены (семантика Aeris сохранена).
+        assert_eq!(chain_host(&policy, "plain.example"), "9.9.9.9");
+        assert_eq!(chain_host(&policy, "x.plain.example"), "9.9.9.9");
     }
 
     /// Owner prod config shape (23.12): nameserver with #Группа suffix,

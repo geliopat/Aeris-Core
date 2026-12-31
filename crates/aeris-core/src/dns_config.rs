@@ -804,6 +804,22 @@ fn map_nameserver_policy(
                 }
             } else {
                 for subkey in key.split(',') {
+                    // M-15а (в, срез 14 — решение владельца 31.12
+                    // «выровнять по эталону»): пробельный субключ —
+                    // отказ при загрузке (паритет пост-сплит-валидации
+                    // эталона config.go:1408 → `ValidAndSplitDomain`
+                    // domain.go:42-49 — ведущий/хвостовой пробел). Гейт
+                    // (aeris-config) ловит пробел по краям ЦЕЛОГО ключа
+                    // до сплита; этот слой — пробел внутри запятых
+                    // субключей после D10-сплита. geosite:/rule-set:
+                    // ветки не трогаем (эталон их не валидирует трие-
+                    // проверкой — они идут в конструктор матчера).
+                    if subkey != subkey.trim() {
+                        return Err(invalid(
+                            "dns.nameserver-policy",
+                            "pattern subkey has leading/trailing whitespace",
+                        ));
+                    }
                     push_pattern(&mut pairs, subkey.to_owned(), subkey, &endpoints)?;
                 }
             }
@@ -814,6 +830,18 @@ fn map_nameserver_policy(
             let suffix = key.char_indices().nth(9).map_or("", |(idx, _)| &key[idx..]);
             push_pattern(&mut pairs, format!("rule-set:{suffix}"), suffix, &endpoints)?;
         } else {
+            // M-15а (в, срез 14): пробел по краям одноключевого ключа —
+            // отказ (паритет пост-сплит-валидации эталона config.go:1408:
+            // сплит без запятой даёт сам ключ, и `ValidAndSplitDomain`
+            // его отвергает). В продакшн-пути гейт (aeris-config) ловит
+            // это раньше, но маппер валидирует сам — паритет при прямом
+            // вызове. geosite:/rule-set: ветки выше не трогаем.
+            if key != key.trim() {
+                return Err(invalid(
+                    "dns.nameserver-policy",
+                    "pattern key has leading/trailing whitespace",
+                ));
+            }
             push_pattern(&mut pairs, key.to_owned(), key, &endpoints)?;
         }
     }
@@ -1440,6 +1468,18 @@ hosts:
         // An empty comma subkey refuses.
         let section = json_map(r#"{"nameserver-policy": {"a.example,": ["1.1.1.1"]}}"#);
         assert!(map_dns_config(Some(&section), None, &[]).is_err());
+        // M-15а (в, срез 14): пробельный субключ после D10-сплита —
+        // отказ при загрузке (паритет пост-сплит-валидации эталона
+        // config.go:1408 → ValidAndSplitDomain domain.go:42-49).
+        let section = json_map(r#"{"nameserver-policy": {"a.example, b.example": ["1.1.1.1"]}}"#);
+        assert!(map_dns_config(Some(&section), None, &[]).is_err());
+        // M-15а (в): пробел по краям одноключевого ключа — отказ
+        // (гейт ловит это раньше в продакшн-пути; маппер — при прямом
+        // вызове).
+        let section = json_map(r#"{"nameserver-policy": {" a.example": ["1.1.1.1"]}}"#);
+        assert!(map_dns_config(Some(&section), None, &[]).is_err());
+        let section = json_map(r#"{"nameserver-policy": {"a.example ": ["1.1.1.1"]}}"#);
+        assert!(map_dns_config(Some(&section), None, &[]).is_err());
         // An empty endpoint list is gate-legal (the reference keeps the
         // pair with empty nameservers).
         let section = json_map(r#"{"nameserver-policy": {"a.example": []}}"#);
@@ -1518,12 +1558,16 @@ dns:
             vec!["rule-set:Office".to_owned()]
         );
         // The plain branch: subkeys ride RAW (the policy layer
-        // normalises at consumption; the whitespace validation
-        // divergence is a recorded finding, not this slice).
-        assert_eq!(
-            patterns_of("a.example, b.example"),
-            vec!["a.example".to_owned(), " b.example".to_owned()]
-        );
+        // normalises at consumption). M-15а (в, срез 14 — решение
+        // владельца 31.12 «выровнять по эталону»): пробельный субключ
+        // ТЕПЕРЬ ОТКАЗЫВАЕТ загрузку (паритет пост-сплит-валидации
+        // эталона config.go:1408 → ValidAndSplitDomain domain.go:42-49)
+        // — ранее здесь зафиксированная дивергенция закрыта.
+        let yaml = "dns:\n  nameserver-policy:\n    \"a.example, b.example\": 1.1.1.1\n";
+        assert!(map_fixture(yaml, &[]).is_err());
+        // M-15а (в): пробел по краям одноключевого ключа — отказ там же.
+        let yaml = "dns:\n  nameserver-policy:\n    \" single.example\": 1.1.1.1\n";
+        assert!(map_fixture(yaml, &[]).is_err());
         // A plain comma-free key rides as written.
         assert_eq!(
             patterns_of("single.example"),

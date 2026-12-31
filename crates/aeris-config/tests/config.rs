@@ -662,6 +662,17 @@ fn rejects_invalid_nameserver_policy_shapes_without_echoing_selectors_or_values(
             "{\"   \": tls://resolver.example}",
             "dns.nameserver-policy.key",
         ),
+        // M-15а (в, срез 14): ведущий/хвостовой пробел ключа — отказ
+        // (паритет `ValidAndSplitDomain` domain.go:42-49; кавычки
+        // сохраняют пробелы в flow-скеляре YAML).
+        (
+            "{' private.example': tls://resolver.example}",
+            "dns.nameserver-policy.key",
+        ),
+        (
+            "{'private.example ': tls://resolver.example}",
+            "dns.nameserver-policy.key",
+        ),
         ("{private.example: null}", "dns.nameserver-policy[]"),
         ("{private.example: 53}", "dns.nameserver-policy[]"),
         ("{private.example: '  '}", "dns.nameserver-policy[]"),

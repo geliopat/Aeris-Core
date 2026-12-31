@@ -45,7 +45,7 @@ pub use orchestrator::{
 pub use platform::{AdapterInfo, PlatformError};
 pub use policy::{
     DEFAULT_FAKE_IP_RANGE, DnsMode, DnsPolicy, EndpointKind, FallbackFilter, HostValue,
-    PolicyError, PolicyRule, RESPECT_RULES_SENTINEL, RawDnsConfig, ResolutionPlan,
+    PolicyError, PolicyKind, PolicyRule, RESPECT_RULES_SENTINEL, RawDnsConfig, ResolutionPlan,
     ResolverEndpoint, parse_endpoint,
 };
 pub use quic_sniff::{INITIAL_SALT, QuicInitialInfo, QuicSniffError, sniff_quic_initial};

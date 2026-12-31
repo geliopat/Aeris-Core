@@ -1033,7 +1033,14 @@ fn check_nameserver_policy(dns: &Map<String, Value>) -> Result<(), Error> {
         return Ok(());
     };
     for (selector, value) in mapping(policy, "dns.nameserver-policy")? {
-        if selector.trim().is_empty() {
+        // M-15а (в, срез 14 — решение владельца 31.12 «выровнять по
+        // эталону»): ведущий/хвостовой пробел ключа — отказ при загрузке
+        // (паритет `ValidAndSplitDomain` domain.go:42-49 — «артефакт
+        // копипасты»). Гейт видит СЫРОЙ ключ до D10-сплита, поэтому
+        // ловит пробел по краям ключа; пробел внутри запятых субключей
+        // ловит маппер (aeris-core `map_nameserver_policy`) пост-сплит —
+        // паритет пост-сплит-валидации эталона (config.go:1408).
+        if selector.trim().is_empty() || selector != selector.trim() {
             return Err(shape("dns.nameserver-policy.key"));
         }
         if let Some(resolvers) = value.as_array() {
