@@ -1583,7 +1583,16 @@ mod socket_tests {
         let listener = TcpListener::bind(("127.0.0.1", loopback_port())).unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            let (conn, _) = listener.accept().unwrap();
+            let (mut conn, _) = listener.accept().unwrap();
+            // M-02 (стабилизация гонки RST): close с НЕПРОЧИТАННЫМИ
+            // полученными байтами заставляет Windows послать RST вместо
+            // FIN; RST, пришедший в окно поллинга завершения коннекта
+            // клиента (`poll_connect_grid`), ронял тест при параллельном
+            // прогоне (поодиночке стабилен). Drain до close: ранний байт
+            // (или EOF после `drop(stream)` клиента) — буфер пуст,
+            // закрытие чистое (FIN), гонки нет.
+            let mut buf = [0u8; 16];
+            let _ = conn.read(&mut buf);
             drop(conn);
         });
         let stream = dial_tfo(
