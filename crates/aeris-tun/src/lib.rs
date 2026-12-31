@@ -112,6 +112,8 @@ mod killswitch;
 mod resolve;
 mod routes;
 mod stack;
+mod system_nat;
+mod system_rewrite;
 mod tcp_session;
 mod tcp_wire;
 mod udp_flow;
@@ -163,6 +165,8 @@ pub use resolve::{
 };
 pub use routes::{RoutePlan, derive_gateway_v4, derive_gateway_v6, subtract_v4, subtract_v6};
 pub use stack::{ParseNote, TunStack};
+pub use system_nat::{NAT_FIRST_PORT, NAT_PORT_COUNT, NatError, NatSession, TcpNat};
+pub use system_rewrite::{SystemRewriteError, build_tcp_rst, rewrite_tcp};
 pub use tcp_session::{
     AdmissionOutcome, IssError, IssSource, PmtudOutcome, RandomIss, TCP_SESSION_CAP,
     TCP_SESSION_IDLE_HORIZON_NS, TcpSessionKey, TcpSessionRegistry, TcpSessionStats,
