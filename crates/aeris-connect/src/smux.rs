@@ -104,8 +104,8 @@ use aeris_vless::client::{VlessRequestConfig, VlessSession, VlessTarget, connect
 
 use crate::TransportStream;
 use crate::{
-    ConnectError, NodeSpec, TargetSpec, basic_dial, dial_node_stream, parse_account_id,
-    target_address,
+    ConnectError, NodeSpec, TargetSpec, apply_node_encryption, basic_dial, dial_node_stream,
+    parse_account_id, target_address,
 };
 
 /// ёмкость мостовых duplex-каналов underlying-адаптера (пары
@@ -560,6 +560,12 @@ impl SmuxDialer {
                     // underlying-сессии (транспорт + VLESS-заголовок).
                     let session = tokio::time::timeout(deadline, async {
                         let stream = dial_node_stream(&spec, &transport, &tls)
+                            .await
+                            .map_err(|err| io::Error::other(err.to_string()))?;
+                        // 12-49C P5: шифрование ПОВЕРХ результата
+                        // транспорта (порядок паритета — до VLESS-
+                        // обмена; underlying-диал ноды).
+                        let stream = apply_node_encryption(&spec, stream)
                             .await
                             .map_err(|err| io::Error::other(err.to_string()))?;
                         connect_over(

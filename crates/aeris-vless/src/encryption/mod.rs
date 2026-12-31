@@ -79,7 +79,7 @@ pub use client::{
     ClientHelloPrep, ClientInstance, EphemeralPfs, HelloMode, PfsCompletion, ZeroRttState,
 };
 pub use config::{ClientEncryptionSettings, ClientKeyMaterial, XorMode, parse_client_encryption};
-pub use conn::{EncryptionConn, EncryptionRead, EncryptionWrite};
+pub use conn::{EncryptedStream, EncryptionConn, EncryptionRead, EncryptionWrite};
 pub use padding::{PaddingPlan, PaddingSpec};
 pub use xor::{Aes256Ctr, XorIn, XorOut};
 

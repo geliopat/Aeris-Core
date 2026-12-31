@@ -550,6 +550,16 @@ pub enum TransportStream {
     /// несущего — динамизация здесь единственная точка, где продукт
     /// [`TransportStream`] остаётся единообразным.
     Carried(Box<dyn CarriedStream>),
+    /// VLESS-шифрование (12-49C P5): шифрующий поток ПОВЕРХ результата
+    /// транспорта (что бы ни произвёл `dial_node_stream` /
+    /// `dial_node_stream_carried` — TLS/апгрейд/shadow-tls). Порядок
+    /// референса (mihomo `streamConnContext` vless.go:273-306 ≡ Xray
+    /// `outbound.go`): транспорт+TLS → хендшейк шифрования → VLESS-
+    /// обмен; шифрование НЕ заменяет TLS, а ложится поверх него.
+    /// Box (прецедент `Carried`): `EncryptedStream<TransportStream>`
+    /// встраивает половины стрима (2.5 KiB — крупнейший вариант без
+    /// шов-динамизации; clippy large_enum_variant).
+    Encrypted(Box<aeris_vless::encryption::EncryptedStream<TransportStream>>),
 }
 
 /// Поверхность стрима несущего транспорта (срез 12-40 C23c): дуплекс
@@ -639,6 +649,9 @@ impl AsyncRead for TransportStream {
             Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             // `dyn CarriedStream: Unpin` — супертрейт (`CarriedStream`).
             Self::Carried(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
+            // `Box` авто-Unpin; `EncryptedStream` авто-Unpin (халвы
+            // `tokio::io::split` — Unpin безусловно).
+            Self::Encrypted(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
         }
     }
 }
@@ -660,6 +673,7 @@ impl AsyncWrite for TransportStream {
             Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Carried(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
+            Self::Encrypted(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
         }
     }
 
@@ -678,6 +692,7 @@ impl AsyncWrite for TransportStream {
             Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Carried(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
+            Self::Encrypted(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
         }
     }
 
@@ -696,6 +711,7 @@ impl AsyncWrite for TransportStream {
             Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Carried(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
+            Self::Encrypted(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
         }
     }
 }
@@ -720,6 +736,18 @@ pub struct NodeSpec {
     /// Vision flow (`xtls-rprx-vision`, PROTO-01 stage 5). Requires outer
     /// TLS 1.3; the framing is applied by the VLESS client layer.
     pub vision: bool,
+    /// VLESS-шифрование: клиентский инстанс (12-49C P5 — mihomo
+    /// `vless.go:71` `Encryption` → фабричный `NewClient` при
+    /// конструировании адаптера). `None` — нулевая форма (поле
+    /// отсутствует/null/`""`/`"none"` — диал инертен, паритет нулевой
+    /// формы эталона: `NewClient` терпим к пустому/`none`); `Some` —
+    /// предвалидированный инстанс с ОБЩИМ 0-RTT-тикет-состоянием между
+    /// диалами ноды (паритет: эталонный `ClientInstance` один на
+    /// адаптер). Парсинг — fail-closed на разборе (эталонный
+    /// `NewClient` роняет конфиг на мусоре шейпа). Консумпция в
+    /// диал-пути: [`apply_node_encryption`] (шифрование ПОВЕРХ
+    /// результата транспорта — `TransportStream::Encrypted`).
+    pub encryption: Option<Arc<aeris_vless::encryption::ClientInstance>>,
     /// Нодный `udp` (12-43 P1 — двухчастный паттерн ss/vmess/trojan):
     /// UDP-способность ноды. Эталон: `vless.go:67` парсит `UDP bool` →
     /// `:500` `UDP: option.UDP` в Base → гейт. Парсинг — строгий bool
@@ -876,6 +904,10 @@ pub enum ConnectError {
     /// фреймов — [`vless_xudp::XudpError`]; диагностика — статические
     /// классы, значений профиля НЕсти (дисциплина DIAGNOSTICS).
     Xudp(vless_xudp::XudpError),
+    /// VLESS-шифрование: хендшейк или сессионный I/O (12-49C P5;
+    /// диагностика — крейтовая ошибка несёт статические классы,
+    /// значений ключей НЕсти — дисциплина DIAGNOSTICS).
+    Encryption(aeris_vless::encryption::Error),
     /// Отказ CSPRNG при случайном выборе параметров транспорта
     /// (путь/хост/значения заголовков plain HTTP); fail-closed.
     Random,
@@ -915,6 +947,7 @@ impl std::fmt::Display for ConnectError {
             Self::Kcp(err) => write!(f, "kcp transport failed: {err}"),
             Self::Smux(err) => write!(f, "sing-mux wrapper failed: {err}"),
             Self::Xudp(err) => write!(f, "vless xudp session failed: {err}"),
+            Self::Encryption(err) => write!(f, "vless encryption failed: {err}"),
             Self::Random => f.write_str("random selection of transport parameters failed (CSPRNG)"),
             Self::InvalidTarget => f.write_str("target host is not a valid proxy address"),
             Self::MissingField(path) => write!(f, "config field is required: {path}"),
@@ -1053,6 +1086,30 @@ impl NodeSpec {
             Some(false) => return Err(ConnectError::Unsupported("tls (plaintext)")),
             None => return Err(ConnectError::MissingField("proxies[].tls")),
         }
+        // 12-49C P5: `encryption` — строка конфигурации VLESS-шифрования
+        // (mihomo `vless.go:71`; фабричный `NewClient` при
+        // конструировании адаптера). absent/null/`""`/`"none"` → `None`
+        // (диал инертен — паритет нулевой формы эталона: `NewClient`
+        // терпим к пустому/`none`); непустая строка → предвалидированный
+        // инстанс (fail-closed на разборе: эталонный `NewClient` роняет
+        // конфиг на мусоре шейпа; Aeris перепроверяет шейп/ключи/пейдинг
+        // здесь — defense in depth). Не-строка → InvalidField.
+        let encryption = match obj.get("encryption") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => {
+                let settings = aeris_vless::encryption::parse_client_encryption(s)
+                    .map_err(|_| ConnectError::InvalidField("proxies[].encryption"))?;
+                match settings {
+                    None => None,
+                    Some(settings) => {
+                        let instance = aeris_vless::encryption::ClientInstance::new(settings)
+                            .map_err(|_| ConnectError::InvalidField("proxies[].encryption"))?;
+                        Some(Arc::new(instance))
+                    }
+                }
+            }
+            Some(_) => return Err(ConnectError::InvalidField("proxies[].encryption")),
+        };
 
         let server_name = obj
             .get("servername")
@@ -1130,6 +1187,7 @@ impl NodeSpec {
             reality,
             network,
             vision,
+            encryption,
             udp,
             xudp,
             packet_addr,
@@ -2474,6 +2532,35 @@ async fn dial_mkcp(
     Err(last_err.unwrap_or(ConnectError::Resolve(std::io::ErrorKind::NotFound)))
 }
 
+/// Проводка шифрования результата диала (12-49C P5 — mihomo
+/// `streamConnContext` vless.go:273-306 ≡ Xray `outbound.go`:
+/// шифрование ложится ПОВЕРХ результата транспорта (TLS/апгрейд/
+/// shadow-tls — что бы ни произвёл `dial_node_stream` /
+/// `dial_node_stream_carried`) и ДО VLESS-обмена; единый путь для
+/// TCP- и UDP-сессий. `None` — у ноды нет шифрования (нулевая форма:
+/// результат диала как есть).
+///
+/// Тикет-состояние шарится между диалами ноды (`Arc` — паритет:
+/// эталонный `ClientInstance` один на адаптер); 0-RTT-попадание
+/// использует сохранённый тикет, промах — полный хендшейк.
+pub(crate) async fn apply_node_encryption(
+    spec: &NodeSpec,
+    stream: TransportStream,
+) -> Result<TransportStream, ConnectError> {
+    match spec.encryption.as_ref() {
+        None => Ok(stream),
+        Some(instance) => {
+            let conn = Arc::clone(instance)
+                .handshake(stream)
+                .await
+                .map_err(ConnectError::Encryption)?;
+            Ok(TransportStream::Encrypted(Box::new(
+                aeris_vless::encryption::EncryptedStream::new(conn),
+            )))
+        }
+    }
+}
+
 /// Establish a VLESS connection to `spec` over its transport network (TCP+TLS,
 /// WebSocket/HTTPUpgrade, or plain HTTP) using `transport`, with the
 /// caller-supplied TLS configuration `tls`.
@@ -2491,6 +2578,9 @@ pub async fn connect_node(
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
     let stream = dial_node_stream(spec, transport, &tls).await?;
+    // 12-49C P5: шифрование ПОВЕРХ результата транспорта (порядок
+    // паритета — до VLESS-обмена).
+    let stream = apply_node_encryption(spec, stream).await?;
     connect_over(
         stream,
         VlessRequestConfig {
@@ -2570,6 +2660,9 @@ pub async fn connect_node_udp(
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
     let stream = dial_node_stream(spec, transport, &tls).await?;
+    // 12-49C P5: шифрование ПОВЕРХ результата транспорта (единый путь
+    // TCP/UDP — паритет `streamConnContext`).
+    let stream = apply_node_encryption(spec, stream).await?;
     connect_over_udp(
         stream,
         VlessRequestConfig {
@@ -2626,6 +2719,9 @@ pub async fn connect_node_xudp(
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
     let stream = dial_node_stream(spec, transport, &tls).await?;
+    // 12-49C P5: шифрование ПОВЕРХ результата транспорта (XUDP-сессия —
+    // консумент; паритет `streamConnContext`).
+    let stream = apply_node_encryption(spec, stream).await?;
     vless_xudp::connect_over_xudp(stream, &account_id, spec.target.port, &address, [0u8; 8])
         .await
         .map_err(ConnectError::Xudp)
@@ -2867,6 +2963,9 @@ where
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
     let stream = dial_node_stream_carried(spec, carrier, &tls).await?;
+    // 12-49C P5: шифрование ПОВЕРХ результата транспорта (каскад
+    // `dialer-proxy` — шов не меняется: шифрование верхний слой).
+    let stream = apply_node_encryption(spec, stream).await?;
     connect_over(
         stream,
         VlessRequestConfig {
@@ -2907,6 +3006,9 @@ where
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
     let stream = dial_node_stream_carried(spec, carrier, &tls).await?;
+    // 12-49C P5: шифрование ПОВЕРХ результата транспорта (единый путь
+    // TCP/UDP — паритет `streamConnContext`).
+    let stream = apply_node_encryption(spec, stream).await?;
     connect_over_udp(
         stream,
         VlessRequestConfig {
@@ -2953,6 +3055,9 @@ where
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
     let stream = dial_node_stream_carried(spec, carrier, &tls).await?;
+    // 12-49C P5: шифрование ПОВЕРХ результата транспорта (XUDP-сессия —
+    // консумент).
+    let stream = apply_node_encryption(spec, stream).await?;
     vless_xudp::connect_over_xudp(stream, &account_id, spec.target.port, &address, [0u8; 8])
         .await
         .map_err(ConnectError::Xudp)
@@ -3952,6 +4057,7 @@ mod tests {
             reality: None,
             network: NodeNetwork::Tcp,
             vision: false,
+            encryption: None,
             udp: false,
             xudp: false,
             packet_addr: false,
@@ -4041,6 +4147,93 @@ mod tests {
         assert_eq!(spec.port, 443);
         assert_eq!(spec.target.host, "127.0.0.1");
         assert!(spec.server_name.is_none());
+    }
+
+    // -- 12-49C P5: `encryption` -------------------------------------------
+
+    /// Valid encryption string (native/1rtt + one X25519 public key —
+    /// 32×0x07, base64url-no-pad).
+    fn encryption_string() -> &'static str {
+        "mlkem768x25519plus.native.1rtt.BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"
+    }
+
+    #[test]
+    fn from_proxy_json_parses_encryption_zero_forms() {
+        // absent / null / "" / "none" → None (диал инертен — паритет
+        // нулевой формы эталона: `NewClient` терпим к пустому/`none`).
+        let spec = NodeSpec::from_proxy_json(&proxy_json(minimal_vless()), target()).expect("ok");
+        assert!(spec.encryption.is_none(), "absent → inert");
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("none"),
+        ] {
+            let mut proxy = minimal_vless();
+            proxy["encryption"] = value.clone();
+            let spec = NodeSpec::from_proxy_json(&proxy, target()).expect("zero form parses");
+            assert!(spec.encryption.is_none(), "{value} must be inert");
+        }
+    }
+
+    #[test]
+    fn from_proxy_json_parses_encryption_valid_string() {
+        let mut proxy = minimal_vless();
+        proxy["encryption"] = serde_json::json!(encryption_string());
+        let spec = NodeSpec::from_proxy_json(&proxy, target()).expect("valid string");
+        assert!(spec.encryption.is_some(), "valid string → instance");
+    }
+
+    #[test]
+    fn encryption_instance_shared_across_spec_clones() {
+        // Паритет: эталонный `ClientInstance` один на адаптер — тикет-
+        // состояние шарится между копиями спека (Arc).
+        let mut proxy = minimal_vless();
+        proxy["encryption"] = serde_json::json!(encryption_string());
+        let spec = NodeSpec::from_proxy_json(&proxy, target()).expect("ok");
+        let clone = spec.clone();
+        let a = spec.encryption.as_ref().unwrap();
+        let b = clone.encryption.as_ref().unwrap();
+        assert!(Arc::ptr_eq(a, b), "the instance Arc must be shared");
+    }
+
+    #[test]
+    fn from_proxy_json_rejects_malformed_encryption() {
+        // Мусор шейпа → InvalidField (fail-closed: эталонный `NewClient`
+        // роняет конфиг на мусоре).
+        for bad in [
+            "mlkem768x25519.1rtt.x",                        // неверный префикс
+            "mlkem768x25519plus.bad.1rtt.x",                // неизвестный xor-режим
+            "mlkem768x25519plus.native.bad.BwcHBwcHBwc",    // неизвестный rtt-режим
+            "mlkem768x25519plus.native.1rtt.!!!not-b64!!!", // пейдинг-сегмент без ключей
+        ] {
+            let mut proxy = minimal_vless();
+            proxy["encryption"] = serde_json::json!(bad);
+            let err = NodeSpec::from_proxy_json(&proxy, target())
+                .expect_err("malformed string must be rejected");
+            assert!(
+                matches!(err, ConnectError::InvalidField("proxies[].encryption")),
+                "{bad} → InvalidField, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_proxy_json_rejects_non_string_encryption() {
+        for value in [
+            serde_json::json!(true),
+            serde_json::json!(42),
+            serde_json::json!(["mlkem768x25519plus.native.1rtt.x"]),
+            serde_json::json!({}),
+        ] {
+            let mut proxy = minimal_vless();
+            proxy["encryption"] = value.clone();
+            let err = NodeSpec::from_proxy_json(&proxy, target())
+                .expect_err("non-string must be rejected");
+            assert!(
+                matches!(err, ConnectError::InvalidField("proxies[].encryption")),
+                "{value} → InvalidField"
+            );
+        }
     }
 
     #[test]

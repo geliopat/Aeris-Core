@@ -207,3 +207,8 @@ http = "=1.6.0"
 # encoding of the public key into the proxy JSON (same pins as aeris-reality).
 torajs-crypto = "=0.1.0"
 base64 = "=0.23.1"
+# TLS+encryption interop (12-49C P5): ML-KEM-768 relay material for the
+# server `decryption` seed / client `encryption` encapsulation key (same
+# pin as aeris-vless; already in the workspace lock graph — zero new nodes,
+# DEPENDENCY-POLICY).
+ml-kem = { version = "=0.3.8", default-features = false, features = ["hazmat"] }

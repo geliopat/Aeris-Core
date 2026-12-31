@@ -207,6 +207,7 @@ mod tests {
             reality: None,
             network: aeris_connect::NodeNetwork::Tcp,
             vision: false,
+            encryption: None,
             udp: true,
             xudp: false,
             packet_addr: false,

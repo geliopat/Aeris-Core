@@ -89,6 +89,7 @@ dependencies = [
  "bytes",
  "h2",
  "http",
+ "ml-kem",
  "pem",
  "rand 0.8.8",
  "rcgen",

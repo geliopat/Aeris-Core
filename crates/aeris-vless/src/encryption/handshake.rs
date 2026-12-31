@@ -35,7 +35,9 @@ use crate::encryption::aead::StreamAead;
 use crate::encryption::client::{ClientInstance, ENCRYPTED_PFS_LENGTH, SEALED_TICKET_LENGTH};
 use crate::encryption::codec;
 use crate::encryption::config::XorMode;
-use crate::encryption::conn::{EncryptionConn, EncryptionRead, EncryptionWrite};
+use crate::encryption::conn::{
+    EncryptionConn, EncryptionRead, EncryptionWrite, ReadScratch, WriteScratch,
+};
 use crate::encryption::xor::{XorIn, XorOut, new_ctr};
 use crate::encryption::{HelloMode, IV_LEN, PfsCompletion, Result, SEALED_LENGTH_PREFIX};
 
@@ -93,6 +95,7 @@ impl ClientInstance {
             return Ok(EncryptionConn {
                 reader: EncryptionRead {
                     stream: reader_half,
+                    scratch: ReadScratch::default(),
                     // 0-RTT: the peer AEAD initialises on the first read
                     // over the server's 16-byte random prefix.
                     peer_aead: None,
@@ -106,6 +109,7 @@ impl ClientInstance {
                 },
                 writer: EncryptionWrite {
                     stream: writer_half,
+                    scratch: WriteScratch::default(),
                     data_aead,
                     pre_write: Some(pre_write.clone()),
                     united_key: united_key.clone(),
@@ -196,6 +200,7 @@ impl ClientInstance {
         Ok(EncryptionConn {
             reader: EncryptionRead {
                 stream: reader_half,
+                scratch: ReadScratch::default(),
                 peer_aead: Some(peer_aead),
                 peer_padding: Some(vec![0u8; padding_length]),
                 input: Vec::new(),
@@ -209,6 +214,7 @@ impl ClientInstance {
             },
             writer: EncryptionWrite {
                 stream: writer_half,
+                scratch: WriteScratch::default(),
                 data_aead,
                 pre_write: None,
                 united_key,

@@ -1013,3 +1013,17 @@ wire-формат VLESS-шифрования (Xray/mihomo) подаёт в BLAKE
 `cargo deny check` зелёный (гейты среза 12-49B, итог прогона зафиксирован
 в журнале `handoff-A43/plan_stage12.md`). MSRV 1.89 подтверждён сборкой
 `cargo +1.89.0 check -p aeris-vless --all-targets`.
+## Dev-ребро `ml-kem` у `aeris-connect` (этап 12, срез 12-49C)
+
+Срез 12-49C (трек P5: проводка VLESS-шифрования в connect-путь —
+`NodeSpec.encryption` + `TransportStream::Encrypted` + интероп
+TLS+шифрование против реального Xray) добавил пакету `aeris-connect`
+DEV-зависимость `ml-kem =0.3.8` (фича `hazmat`) — генерация
+релейного материала (64-байтный seed → ML-KEM-768 encapsulation key)
+для серверного `decryption`-конфига интероп-теста. **Ноль новых
+узлов графа**: `ml-kem` уже в lock-графе через `aeris-vless` (тот же
+пин `=0.3.8`, те же фичи); `git diff -- Cargo.lock` — ровно одна
+строка (ребро `aeris-connect → ml-kem` в dev-секции). Licenses/
+advisories не изменились (MIT/Apache-2.0, как у существующего узла);
+`cargo deny check` зелёный (гейты среза 12-49C, итог прогона
+зафиксирован в журнале `handoff-A43/plan_stage12.md`).

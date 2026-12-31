@@ -1736,6 +1736,7 @@ mod tests {
             reality: None,
             network: aeris_connect::NodeNetwork::Tcp,
             vision: false,
+            encryption: None,
             // 12-43 P1: нода заявляет UDP — UDP-тесты моста продолжают
             // проверять механику диала (отказ соединения), а не гейт.
             udp: true,
