@@ -2575,3 +2575,29 @@ fn top_level_runtime_accessors_12_43c() {
     assert_eq!(document.tcp_concurrent(), None);
     assert_eq!(document.interface_name(), None);
 }
+
+#[test]
+fn checked_report_counts_the_12_43c_runtime_keys_as_checked() {
+    // M-01 (решение владельца 31.12): пять рантайм-ключей 12-43c
+    // гейтнуты структурной валидацией и входят в CHECKED — документ
+    // только с ними не должен завышать `unchecked_top_level_fields`.
+    let source = concat!(
+        "mode: rule\n",
+        "disable-keep-alive: true\n",
+        "unified-delay: false\n",
+        "tcp-concurrent: true\n",
+        "keep-alive-idle: 30\n",
+        "keep-alive-interval: 60\n",
+    );
+    let report = parse(source).check().expect("12-43c keys checked");
+    assert_eq!(report.unchecked_top_level_fields, 0);
+
+    // Неизвестный верхнеуровневый ключ по-прежнему считается.
+    let source = concat!(
+        "mode: rule\n",
+        "disable-keep-alive: true\n",
+        "custom: true\n",
+    );
+    let report = parse(source).check().expect("unknown root counted");
+    assert_eq!(report.unchecked_top_level_fields, 1);
+}

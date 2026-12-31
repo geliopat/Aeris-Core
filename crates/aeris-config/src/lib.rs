@@ -2207,6 +2207,16 @@ impl ConfigDocument {
             "allow-lan",
             "log-level",
             "find-process-mode",
+            // M-01 (решение владельца 31.12): пять рантайм-ключей
+            // 12-43c (валидация выше — булы/строгое целое) реально
+            // гейтнуты и должны считаться проверенными; ранее их
+            // отсутствие в CHECKED завышало счётчик
+            // `unchecked_top_level_fields`.
+            "disable-keep-alive",
+            "unified-delay",
+            "tcp-concurrent",
+            "keep-alive-idle",
+            "keep-alive-interval",
             "port",
             "socks-port",
             "mixed-port",
