@@ -230,7 +230,7 @@ DEPENDENCY-POLICY.md, секция 12-49A):
 | База форка | копия реестрового крейта v1.8.9: все исходники, `c/`-реализация (asm/intrinsics), `benches/`, лицензионные файлы — побайстно идентичны реестру (сверено SHA-256), кроме аддитивного патча `src/lib.rs` (+21 строка) и `src/hazmat.rs`; упаковочные метаданные реестра и CI-артефакты репозитория не включены |
 | Патч | АДДИТИВНЫЙ: byte-form derive-key API (`derive_key_from_bytes`, `hazmat::hash_derive_key_context_from_bytes`) — wire-формат VLESS-шифрования подаёт в derive-key контекст произвольные байты (IV, запечатанный тикет, публичные ключи), апстрим принимает только `&str`; логика апстрима не изменяется |
 | Лицензия | `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception` (поле `license` форка сохранено из апстрима; тексты: `LICENSE_CC0` / `LICENSE_A2` / `LICENSE_A2LLVM` в дереве форка) |
-| Allowlist | все три лицензии в `deny.toml`; `cargo deny check` (licenses) — exit 0 (гейты среза) |
+| Allowlist | `CC0-1.0` в allowlist `deny.toml` ОТСУТСТВУЕТ; гейт проходит через OR-альтернативу — ветки `Apache-2.0` / `Apache-2.0 WITH LLVM-exception` в allowlist (`deny.toml:24-33`); `cargo deny check` (licenses) — exit 0 (гейты среза). Формулировка скорректирована (M-36, решение владельца 31.12): ранее утверждалось «все три лицензии в `deny.toml`» — неточно |
 | Консюмеры | `aeris-shadowsocks2022` (срез P1-C, узел в графе до форка) + `aeris-vless` (новый); поведение существующего консюмера не изменилось — полный тестовый набор workspace зелёный (гейты 12-49A) |
 | Provenance кода | модуль `encryption` — чистая комната (D-26): семантика wire-формата наблюдена по эталонам Xray-core/mihomo и подтверждена байт-векторами Go-оракула (метакубовский fork blake3/mlkem + stdlib); исходный код апстрима в модуль НЕ переносится |
 
@@ -238,3 +238,63 @@ Obligations при распространении (сохранение лице
 CC0/Apache-2.0/LLVM-exception вендоренного дерева) — предмет релизного
 ревью (стадия 12); пере-пинизация на новые версии апстрима — отдельное
 решение с повторной сверкой патча.
+
+## Унификация провенанса вендоренных форков (M-35, решение владельца 31.12)
+
+Секции ниже добавлены по образцу секции `blake3` выше: для каждого
+вендоренного форка — фиксированный набор полей (upstream, база форка,
+патч, тесты, лицензия, консюмеры). Требование точности ревизий — D-29.
+Коммиты баз зафиксированы также в `Cargo.toml` (`[patch.crates-io]`).
+
+## Вендоренный форк `third_party/rustls` (browser ClientHello-пресеты)
+
+| Поле | Значение |
+|---|---|
+| Upstream | [rustls/rustls](https://github.com/rustls/rustls), реестровый крейт `rustls v0.23.49` |
+| База форка | коммит `b2228364e2f5165f81be82d9d1e8f871a22cf190` — тег `v/0.23.49` (GitHub) + `.cargo_vcs_info.json` форка (авторитетно) |
+| Патч | browser-пресеты ClientHello (D-33 amendment, owner-approved 2026-12-22; фаза C / GREASE-срез): форсированный порядок расширений и ре-экспорт для консюмеров; поверхность ограничена байтами ClientHello (`client/hs.rs`, `client/client_conn.rs`, `msgs/handshake.rs`, `lib.rs`) |
+| Тесты | byte-векторные тесты (`msgs/handshake_test.rs`) + interop-гейт (`third_party/rustls-provider-test`) |
+| Лицензия | `Apache-2.0 OR ISC OR MIT` — все три ветки в allowlist `deny.toml` |
+| Консюмеры | прямые пины `=0.23.49`: aeris-anytls, aeris-connect, aeris-core, aeris-dns, aeris-hysteria2, aeris-tls, aeris-tuic, aeris-vless, aeris-xhttp-transport; реестровый узел подменён через `[patch.crates-io]` |
+
+## Вендоренный форк `third_party/torajs-tls` (REALITY AuthKey getter)
+
+| Поле | Значение |
+|---|---|
+| Upstream | [goliajp/torajs](https://github.com/goliajp/torajs) (моно-репо), крейт `crates/torajs-tls`, `v0.1.0` |
+| База форка | коммит `29f11f7bc1a8ea04f53dcfd484d94367d82af9cb` — `.cargo_vcs_info.json` форка (`path_in_vcs: crates/torajs-tls`) |
+| Патч | АДДИТИВНЫЙ: один `pub const fn` — getter REALITY AuthKey (`reality_x25519_private_key`); логика не изменялась |
+| Лицензия | `MIT OR Apache-2.0` — обе ветки в allowlist `deny.toml` |
+| Консюмеры | `aeris-reality` (пин `=0.1.0`, фича `ed25519`); реестровый узел подменён через `[patch.crates-io]` |
+
+## Вендоренный форк `third_party/torajs-x509` (парсинг pre-epoch дат)
+
+| Поле | Значение |
+|---|---|
+| Upstream | [goliajp/torajs](https://github.com/goliajp/torajs) (моно-репо), крейт `crates/torajs-x509`, `v0.1.1` (CHANGELOG: 2026-12-08) |
+| База форка | точный коммит НЕ запинен — у форка НЕТ `.cargo_vcs_info.json`; best-effort `fd91542a2f217019266e9388b1eec1d7dbcdf443` (2026-12-08) — последний коммит, трогавший `crates/torajs-x509` в моно-репо. Зафиксировано как известный пробел провенанса (M-35) |
+| Патч | `UnixTime` становится знаковым (`i64` секунд): даты до 1970 парсятся как отрицательные вместо `Error::BadDerTime` (каждый REALITY synthetic-хендшейк-сертификат от Xray несёт год 0001). Проверки валидности остаются политикой вызывающей стороны |
+| Лицензия | `MIT OR Apache-2.0` — обе ветки в allowlist `deny.toml` |
+| Консюмеры | транзитивно через `torajs-tls` (`[dependencies.torajs-x509]`); прямой консюмер torajs-tls — `aeris-reality` |
+
+## Вендоренный форк `third_party/h2` (поле priority HEADERS, D-35)
+
+| Поле | Значение |
+|---|---|
+| Upstream | [hyperium/h2](https://github.com/hyperium/h2), реестровый крейт `h2 v0.4.21` |
+| База форка | коммит `d1a9b403a6fc180c47e720274ad8f819d5187716` — тег `v0.4.21` (GitHub); ревизия также зафиксирована в STATUS.md |
+| Патч | D-35 (owner-approved 2026-12-22, минимальная поверхность — та же дисциплина, что у форка rustls): апстрим только ПАРСИТ флаг PRIORITY; патч эмИТТИТ поле RFC 7540 §6.2 во исходящих клиентских HEADERS (`frame::{Priority, StreamDependency}`, `client.rs`, `codec/framed_write.rs`) |
+| Тесты | byte-векторный тест + interop-гейт (требование D-35) |
+| Лицензия | `Apache-2.0 OR MIT` — обе ветки в allowlist `deny.toml` |
+| Консюмеры | прямые пины `=0.4.21`: aeris-h2, aeris-gun, aeris-xhttp-transport; aeris-connect (dev-зависимость); реестровый узел подменён через `[patch.crates-io]` |
+
+## Вендоренный форк `third_party/boringtun` (WireGuard, этап 6, срез A8)
+
+| Поле | Значение |
+|---|---|
+| Upstream | [cloudflare/boringtun](https://github.com/cloudflare/boringtun), реестровый крейт `boringtun v0.7.1` |
+| База форка | коммит `051c9d47dc9c5cb36e461b7d36dcd673820dc98b` — `.cargo_vcs_info.json` форка + `Cargo.toml` + `UPSTREAM.md:84` |
+| Патч | `ring` удалён из runtime-дерева (D-30): транспортный AEAD через RustCrypto ChaCha20Poly1305, constant-time compare в `noise/mod.rs` |
+| Лицензия | `BSD-3-Clause` — в allowlist `deny.toml` |
+| Консюмеры | `aeris-wireguard` (этап 6, срез A8); дополнительные пины в aeris-connect / aeris-core (тестовые пути) |
+| Перекрёстная ссылка | DEPENDENCY-POLICY, секция «Вендоренный форк `boringtun`» (M-33): узлы графа, породившие дубликаты версий |

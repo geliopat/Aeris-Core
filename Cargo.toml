@@ -61,21 +61,28 @@ rust-version = "1.89.0"
 publish = false
 
 # Local fork of torajs-tls with REALITY AuthKey getter (reality_x25519_private_key).
-# Upstream: https://github.com/torajs/torajs-tls v0.1.0 (MIT OR Apache-2.0).
+# Upstream: https://github.com/goliajp/torajs (monorepo, crates/torajs-tls) v0.1.0
+# (MIT OR Apache-2.0); commit 29f11f7bc1a8ea04f53dcfd484d94367d82af9cb
+# (`.cargo_vcs_info.json` форка, path_in_vcs `crates/torajs-tls`).
 # Patch adds one pub const fn; no logic changes.
 #
 # Local fork of torajs-x509: parser refuses pre-epoch certificate dates
 # (year 0001), which every REALITY synthetic handshake certificate from
 # Xray carries. Patch: UnixTime becomes signed (i64 seconds); dates before
 # 1970 parse as negative instead of Error::BadDerTime. Validity checks
-# remain caller-side policy. Upstream: torajs-x509 v0.1.1 (MIT OR Apache-2.0).
+# remain caller-side policy. Upstream: https://github.com/goliajp/torajs
+# (monorepo, crates/torajs-x509) v0.1.1 (MIT OR Apache-2.0); точный коммит
+# НЕ запинен (`.cargo_vcs_info.json` форка отсутствует) — best-effort
+# fd91542a2f217019266e9388b1eec1d7dbcdf443 (последний коммит, трогавший
+# crates/torajs-x509; 2026-12-08).
 [patch.crates-io]
 torajs-tls = { path = "third_party/torajs-tls" }
 torajs-x509 = { path = "third_party/torajs-x509" }
 # Local fork of rustls 0.23.49 for browser ClientHello presets (D-33 amendment,
 # owner-approved 2026-12-22): surface limited to ClientHello bytes; byte-vector
 # tests + interop gate. Upstream: https://github.com/rustls/rustls v0.23.49
-# (Apache-2.0 OR ISC OR MIT — all in deny.toml allowlist).
+# (Apache-2.0 OR ISC OR MIT — all in deny.toml allowlist); commit
+# b2228364e2f5165f81be82d9d1e8f871a22cf190 (тег `v/0.23.49` + `.cargo_vcs_info.json`).
 rustls = { path = "third_party/rustls" }
 # Local fork of h2 0.4.21 for the D-35 HEADERS priority field (owner-approved
 # 2026-12-22, same minimal-surface discipline as the rustls fork): upstream
