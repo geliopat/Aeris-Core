@@ -710,6 +710,9 @@ fn run_session(
     // реестр; два экземпляра: главный диалер + роутерный шов —
     // владение раздельное, прецедент (4a)).
     let ss_nodes = composition.ss_nodes().clone();
+    // M-16б: VMess-шаблоны композиции (дискретный реестр — дисциплина
+    // ss_nodes: два экземпляра, владение раздельное).
+    let vmess_nodes = composition.vmess_nodes().clone();
     // Каскад `dialer-proxy` для vless-носителя (срез 12-40 C23c):
     // карта несущих — в оба диалера (главный + роутерный).
     let vless_carriers = composition.vless_carriers().clone();
@@ -719,12 +722,21 @@ fn run_session(
     for name in ss_nodes.keys() {
         eprintln!("aeris-core: the ss node registered: name={name:?}");
     }
+    // M-16б: VMess-ноды — известность-реестр (дисциплина SS-ветки).
+    for name in vmess_nodes.keys() {
+        eprintln!("aeris-core: the vmess node registered: name={name:?}");
+    }
     // M-16а: UDP-способность SS-нод — индекс (5a0d) строится ПОСЛЕ
     // сборки диалеров (роутерная ветка консумирует `ss_nodes`),
     // поэтому пары собираются ЗАРАНЕЕ (прецедент дисциплины швов).
     let ss_udp_pairs: Vec<(String, bool)> = ss_nodes
         .iter()
         .map(|(name, template)| (name.clone(), template.udp()))
+        .collect();
+    // M-16б: UDP-способность VMess-нод — та же дисциплина предсбора.
+    let vmess_udp_pairs: Vec<(String, bool)> = vmess_nodes
+        .iter()
+        .map(|(name, spec)| (name.clone(), spec.udp))
         .collect();
     let tls = aeris_tls::system_client_config()
         .map(Arc::new)
@@ -735,13 +747,22 @@ fn run_session(
         tokio::runtime::Runtime::new().map_err(|_| "the async runtime unavailable".to_owned())?;
     // M-16а (решение М-16-0(1) — «роутер по типу ноды»): прод-диалер
     // пайплайна — [`CompositionDialer`](crate::composition_dialer::
-    // CompositionDialer): имя ноды в SS-реестре → SS-носитель,
-    // иначе → несущий композит vless+WG (реестры ДИСКРЕТНЫ —
-    // композиция раскладывает запись в один носитель).
+    // CompositionDialer): имя ноды в SS-реестре → SS-носитель, в
+    // VMess-реестре (M-16б) → VMess-носитель, иначе → несущий
+    // композит vless+WG (реестры ДИСКРЕТНЫ — композиция раскладывает
+    // запись в один носитель).
     let dialer = crate::composition_dialer::CompositionDialer::new(
         crate::ss_dialer::SsTunDialer::from_templates(
             runtime.handle().clone(),
             ss_nodes.clone(),
+            transport.clone(),
+            Some(Arc::clone(&tls)),
+            vless_seam.clone(),
+        ),
+        // M-16б: VMess-носитель (реестр дискретен — композиция).
+        crate::vmess_dialer::VmessTunDialer::new(
+            runtime.handle().clone(),
+            vmess_nodes.clone(),
             transport.clone(),
             Some(Arc::clone(&tls)),
             vless_seam.clone(),
@@ -763,8 +784,8 @@ fn run_session(
     // (4a) СОБСТВЕННЫЙ диалер роутера (срез 12-38b — владение:
     // мутабельный диалер пайплайна НЕ шарится; роутер диалится из
     // pump-потока DNS-запросов). M-16а: та же роутерная форма
-    // (SS-носитель + несущий) — DoH-сервер, привязанный к SS-ноде,
-    // консумирует SS-путь роутерного шва.
+    // (SS-носитель + несущий); M-16б: + VMess-носитель — DoH-сервер,
+    // привязанный к SS/Vmess-ноде, консумирует путь роутерного шва.
     let router_dialer = Arc::new(crate::dns_endpoint_router::CarrierRoutedDialer::new(
         crate::composition_dialer::CompositionDialer::new(
             crate::ss_dialer::SsTunDialer::from_templates(
@@ -773,6 +794,15 @@ fn run_session(
                 // роутера консумируют `ss_nodes` ПОСЛЕ сборки (швы —
                 // дисциплина «после композиции»).
                 ss_nodes.clone(),
+                transport.clone(),
+                Some(Arc::clone(&tls)),
+                vless_seam.clone(),
+            ),
+            // M-16б: VMess-носитель роутера (клон — известность-
+            // проверка консумирует `vmess_nodes` ПОСЛЕ сборки).
+            crate::vmess_dialer::VmessTunDialer::new(
+                runtime.handle().clone(),
+                vmess_nodes.clone(),
                 transport.clone(),
                 Some(Arc::clone(&tls)),
                 vless_seam.clone(),
@@ -828,7 +858,9 @@ fn run_session(
             // M-16а: SS-семейство (классика + ss2022) — формы нод
             // входят в индекс наравне с vless/WG (отложенные записи
             // НЕ входят — документированная аппроксимация).
-            .chain(ss_udp_pairs),
+            .chain(ss_udp_pairs)
+            // M-16б: VMess-ноды — та же дисциплина индекса.
+            .chain(vmess_udp_pairs),
     );
     // (5a0) D13 роутер (срез 12-38b): снимок поверхности ДО консюма
     // цепей/групп композицией (клон — пайплайн получает свою пару);
@@ -836,9 +868,11 @@ fn run_session(
     dns_router.seed(routing.chain.clone(), routing.groups.clone());
     // M-16а: известность-проверка роутера — имена ноды vless + SS-
     // носителя (диал-форма роутера консумирует оба реестра).
+    // M-16б: + VMess-носитель (та же диспетч-форма роутера).
     let mut known_nodes: std::collections::HashSet<String> =
         composition.nodes().keys().cloned().collect();
     known_nodes.extend(ss_nodes.keys().cloned());
+    known_nodes.extend(vmess_nodes.keys().cloned());
     dns_router.arm(router_dialer, known_nodes);
     let mut session = WorkerSession::compose(
         &dns,

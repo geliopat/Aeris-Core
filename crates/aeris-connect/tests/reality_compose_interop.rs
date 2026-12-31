@@ -581,7 +581,11 @@ async fn vmess_reality_interop() {
     // TCP-фаза: VMess AEAD-хендшейк + данные сквозь REALITY-туннель.
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_vmess_reality(&spec, std::time::Instant::now() + Duration::from_secs(20)),
+        connect_vmess_reality(
+            &spec,
+            std::time::Instant::now() + Duration::from_secs(20),
+            None,
+        ),
     )
     .await
     .expect("connect_vmess_reality within timeout")
@@ -604,6 +608,7 @@ async fn vmess_reality_interop() {
         connect_vmess_reality_udp(
             &udp_spec,
             std::time::Instant::now() + Duration::from_secs(20),
+            None,
         ),
     )
     .await

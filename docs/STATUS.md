@@ -6933,3 +6933,39 @@ S1…S6`), ревью оркестратора, матрица
   MSRV 1.89.0=0; deny=0; check_docs=0.
 - **Следующий под-срез:** M-16б — VMess (полный паритет:
   TCP/UDP/sugar/REALITY/mkcp).
+## 31.12.2026 - M-16б (паритет-программа): VMess в прод-пайплайн
+
+- **Объём (под-срез M-16б из паритет-программы отложенных
+  протоколов):** VMess — полный паритет (решение владельца
+  М-16-0(3): TCP/UDP/sugar/REALITY/mkcp).
+- **Реализовано:**
+  - шов нодного резолвера во ВСЕ 8 `connect_vmess*` + внутренние
+    `dial_stream`/`dial_reality_stream` (`Option<&NodeResolver>`,
+    паритет `connect_node`);
+  - композиция `node_composition`: ветка `type: vmess` → реестр
+    `vmess_nodes`; честные отложения: `dialer-proxy` →
+    `CarrierUnsupported`, активный `smux` → `SmuxUnsupported`
+    (паритет-фоллоу-ауты каскада/пула); дубликаты — по всем
+    четырём носителям;
+  - сплит-хирургия `aeris-vmess` (без дублирования логики —
+    ЕДИНСТВЕННЫЕ тела `body_write`/`pump_datagrams`/`tcp_read`/
+    `udp_recv`/`packet_addr_*`/`xudp_*`): `split()` всех четырёх
+    сессий (TCP/UDP/packet-addr/XUDP) → 8 полов; ленивый
+    ответ-хендшейк + legacy CFB-поток сохранены;
+  - `vmess_dialer::VmessTunDialer` (`ProxyDialer`): таблица
+    решений (reality → туннель 15s; иначе TLS), sugar-диспетч
+    (xudp > packet-addr > ассоциация), `FixedDestSend` —
+    назначение-кадр фиксируется на диале; нулевой globalID XUDP
+    (документированная аппроксимация);
+  - `composition_dialer`: ТРЕТИЙ носитель роутера (VMess);
+    `tun_direction`: оба диалера, UDP-индекс, известность;
+    `Cargo.toml` — `aeris-vmess` (ноль новых узлов графа).
+- **Тесты:** +10 (сплит-роуд-трипы 3; композиция 2; vmess_dialer
+  5); диспетч-тест роутера расширен VMess-веткой.
+- **Проверка:** 5494 passed / 0 failed (+10). Interop против
+  реального Xray/mkcp — ОТЛОЖЕНО до live-окна (отдельная явная
+  команда владельца; SPECIFICATION §3: поддержку не заявляем).
+- **Гейты:** fmt=0; clippy --workspace --all-targets -D
+  warnings=0; cargo test --workspace --locked - 0 failed;
+  MSRV 1.89.0=0; deny=0; check_docs=0.
+- **Следующий под-срез:** M-16в — Trojan (порядок М-16-0(2)).

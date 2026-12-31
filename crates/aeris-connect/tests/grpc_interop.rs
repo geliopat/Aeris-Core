@@ -358,7 +358,7 @@ async fn vmess_grpc_against_real_xray() {
 
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        aeris_connect::vmess::connect_vmess(&spec, &transport, tls),
+        aeris_connect::vmess::connect_vmess(&spec, &transport, tls, None),
     )
     .await
     .expect("connect timeout")

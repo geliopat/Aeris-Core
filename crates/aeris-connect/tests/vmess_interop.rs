@@ -267,7 +267,7 @@ async fn connect_vmess_tcp_over_tls_against_real_xray() {
     let transport = default_transport().expect("default transport");
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_vmess(&spec, &transport, test_tls_config(cert_der.clone())),
+        connect_vmess(&spec, &transport, test_tls_config(cert_der.clone()), None),
     )
     .await
     .expect("connect_vmess within timeout")
@@ -337,7 +337,7 @@ async fn connect_vmess_udp_against_real_xray() {
     let transport = default_transport().expect("default transport");
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_vmess_udp(&spec, &transport, test_tls_config(cert_der.clone())),
+        connect_vmess_udp(&spec, &transport, test_tls_config(cert_der.clone()), None),
     )
     .await
     .expect("connect_vmess_udp within timeout")

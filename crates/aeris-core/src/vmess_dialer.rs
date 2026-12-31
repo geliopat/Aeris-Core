@@ -1,0 +1,657 @@
+//! M-16б (паритет-программа отложенных протоколов): `vmess_dialer` —
+//! носитель VMess для TUN-пайплайна ([`ProxyDialer`]).
+//!
+//! # Shape
+//!
+//! Композиция (`node_composition::compose_nodes`, ветка `vmess`)
+//! раскладывает VMess-записи документа в реестр `vmess_nodes`
+//! (`VmessNodeSpec` — сессионные столбцы TLS/REALITY/transport).
+//! Диал-форма заменяет `target` шаблона на IP потока (прецедент
+//! `VlessTunDialer::spec_for` / `SsTunDialer::spec_for`), шов нодного
+//! резолвера (M-15б-2б/M-16а/M-16б) консумируется ПРЯМЫМ диалом
+//! (`connect_vmess*` — профиль `connect_node`).
+//!
+//! Таблица решений спеки (модуль-док `aeris-connect::vmess`):
+//! `reality-opts` → REALITY-туннель (дедлайн
+//! [`REALITY_HANDSHAKE_DEADLINE`]); иначе TLS вызывающей стороны
+//! (VMess требует `tls: true` — гейт `aeris-config`); транспортная
+//! сеть узла (ws/http/grpc/h2/mkcp) консумируется ВНУТРИ
+//! `dial_stream` (аэрейс-проводка не дублирует апгрейды).
+//!
+//! Мост (прецедент `ss_dialer`): сессии расщепляются на конкурентные
+//! HALF-пары (M-16б сплит-хирургия `aeris-vmess`):
+//!
+//! * TCP — [`aeris_vmess::VmessTcpReadHalf`] /
+//!   [`aeris_vmess::VmessTcpWriteHalf`] (ленивый ответ-хендшейк +
+//!   каунт-дисциплина тела направленно-независима);
+//! * UDP (классическая ассоциация) — send/recv-половины
+//!   [`aeris_vmess::VmessUdpSendHalf`] / [`aeris_vmess::VmessUdpRecvHalf`];
+//! * packet-addr / XUDP —send-половины с ФИКСИРОВАННЫМ назначением
+//!   ([`FixedDestSend`]: мост-контракт несёт ТОЛЬКО payload —
+//!   назначение фиксируется на диале, семантика ассоциации mihomo);
+//!   эхо-назначение recv-половины мост ОТБРАСЫВАЕТ (прецедент
+//!   классического SS в `ss_dialer`).
+//!
+//! # Границы
+//!
+//! * `block_on` — легален только из НЕворкер-потока пампа (дом-граница
+//!   `tun_bridge` контракт решение 7).
+//! * VMess+`tls` — TLS-конфиг вызывающей стороны (системный траст —
+//!   `tun_direction`); `None` при требующемся TLS — честный io-отказ
+//!   (прецедент ss2022+`tls`).
+//! * XUDP globalID — ВСЕГДА нулевой (документированная аппроксимация,
+//!   прецедент vless `connect_node_xudp`: мост не протакивает
+//!   source-адрес → поле опущено = семантика эталона «источник
+//!   невалиден»).
+//! * Скрытых fallback'ов нет: имя вне реестра — fail-closed
+//!   «unknown proxy» (прецедент `SsTunDialer`).
+//! * `smux`/`dialer-proxy` VMess-нод — ОТЛОЖЕНЫ на композиции
+//!   ([`DeferredReason::SmuxUnsupported`] /
+//!   [`DeferredReason::CarrierUnsupported`] — честное отложение,
+//!   до сюда не доходят; каскад/пул VMess — паритет-фоллоу-ауты).
+
+use crate::tun_bridge::{
+    BridgeTcpReader, BridgeTcpSession, BridgeTcpWriter, BridgeUdpReader, BridgeUdpSession,
+    BridgeUdpWriter, DEFAULT_QUEUE_DEPTH, spawn_tcp_bridge, spawn_udp_bridge,
+};
+use crate::tun_pipeline::ProxyDialer;
+use aeris_connect::{
+    NodeResolver, TargetSpec, VmessNodeSpec, connect_vmess, connect_vmess_packet_addr,
+    connect_vmess_reality, connect_vmess_reality_packet_addr, connect_vmess_reality_udp,
+    connect_vmess_reality_xudp, connect_vmess_udp, connect_vmess_xudp,
+};
+use aeris_transport::Transport;
+use aeris_vmess::Address;
+use rustls::ClientConfig;
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::runtime::Handle;
+
+/// Дедлайн REALITY-хендшейка VMess-нод (конвенция single-exchange
+/// форм — 15s; прецедент дедлайнов `aeris-connect` / `ss_dialer`).
+const REALITY_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(15);
+
+// ---------------------------------------------------------------------------
+// Мостовые импл: половины VMess-сессий → трейты моста `tun_bridge`
+// ---------------------------------------------------------------------------
+
+/// TCP: read-половина сплита кодека (ленивый ответ-хендшейк —
+/// внутри [`aeris_vmess::VmessTcpReadHalf::read`]).
+impl<S> BridgeTcpReader for aeris_vmess::VmessTcpReadHalf<S>
+where
+    S: AsyncRead + Unpin + Send + 'static,
+{
+    fn bridge_read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(async move {
+            self.read(buf)
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))
+        })
+    }
+}
+
+/// TCP: write-половина сплита кодека (запись — полный вызов, `Ok(len)`;
+/// прецедент `SsTcpWriteHalf` в `ss_dialer`).
+impl<S, R> BridgeTcpWriter for aeris_vmess::VmessTcpWriteHalf<S, R>
+where
+    S: AsyncWrite + Unpin + Send + 'static,
+    R: aeris_vmess::Rng + Send + 'static,
+{
+    fn bridge_write<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(async move {
+            self.write(buf)
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            Ok(buf.len())
+        })
+    }
+}
+
+/// Копия датаграммы в буфер моста. Мост-контракт несёт ТОЛЬКО
+/// payload; датаграмма длиннее буфера обрезается (граница моста —
+/// TUN-MTU на порядок меньше предела датаграммы VMess 64 KiB).
+fn copy_datagram(datagram: &[u8], buf: &mut [u8]) -> usize {
+    let n = datagram.len().min(buf.len());
+    buf[..n].copy_from_slice(&datagram[..n]);
+    n
+}
+
+/// UDP (классическая ассоциация): send-половина.
+impl<S, R> BridgeUdpWriter for aeris_vmess::VmessUdpSendHalf<S, R>
+where
+    S: AsyncWrite + Unpin + Send + 'static,
+    R: aeris_vmess::Rng + Send + 'static,
+{
+    fn bridge_send_datagram<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.send(payload)
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))
+        })
+    }
+}
+
+/// UDP (классическая ассоциация): recv-половина.
+impl<S> BridgeUdpReader for aeris_vmess::VmessUdpRecvHalf<S>
+where
+    S: AsyncRead + Unpin + Send + 'static,
+{
+    fn bridge_recv_datagram<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(async move {
+            let datagram = self
+                .recv()
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            Ok(copy_datagram(&datagram, buf))
+        })
+    }
+}
+
+/// Send-половина с фиксированным назначением (packet-addr / XUDP):
+/// мост-контракт несёт ТОЛЬКО payload — назначение фиксируется на
+/// диале (семантика ассоциации mihomo: назначение едет в заголовке
+/// запроса / первом фрейме, мост source-адрес не протакивает).
+struct FixedDestSend<H> {
+    half: H,
+    dest: Address,
+    port: u16,
+}
+
+/// Поверхность send-половины с фиксированным назначением (единая
+/// сигнатура packet-addr и XUDP-половин — обёртка НЕ дублирует
+/// логику, только привязывает назначение).
+trait DestFramedSend: Send {
+    fn send_frame<'a>(
+        &'a mut self,
+        dest: &'a Address,
+        port: u16,
+        payload: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+}
+
+impl<S, R> DestFramedSend for aeris_vmess::VmessPacketAddrSendHalf<S, R>
+where
+    S: AsyncWrite + Unpin + Send,
+    R: aeris_vmess::Rng + Send,
+{
+    fn send_frame<'a>(
+        &'a mut self,
+        dest: &'a Address,
+        port: u16,
+        payload: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.send(port, dest, payload)
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))
+        })
+    }
+}
+
+impl<S, R> DestFramedSend for aeris_vmess::VmessXudpSendHalf<S, R>
+where
+    S: AsyncWrite + Unpin + Send,
+    R: aeris_vmess::Rng + Send,
+{
+    fn send_frame<'a>(
+        &'a mut self,
+        dest: &'a Address,
+        port: u16,
+        payload: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.send(port, dest, payload)
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))
+        })
+    }
+}
+
+impl<H> BridgeUdpWriter for FixedDestSend<H>
+where
+    H: DestFramedSend + 'static,
+{
+    fn bridge_send_datagram<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move { self.half.send_frame(&self.dest, self.port, payload).await })
+    }
+}
+
+/// packet-addr: recv-половина (эхо-назначение ОТБРАСЫВАЕТСЯ —
+/// прецедент классического SS в `ss_dialer`: сокет привязан к
+/// соединению).
+impl<S> BridgeUdpReader for aeris_vmess::VmessPacketAddrRecvHalf<S>
+where
+    S: AsyncRead + Unpin + Send + 'static,
+{
+    fn bridge_recv_datagram<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(async move {
+            let (_, _, payload) = self
+                .recv()
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            Ok(copy_datagram(&payload, buf))
+        })
+    }
+}
+
+/// XUDP: recv-половина (эхо-назначение/статус-фреймы — мост-контракт
+/// несёт ТОЛЬКО payload; `StatusEnd` — EOF-семантика половины).
+impl<S> BridgeUdpReader for aeris_vmess::VmessXudpRecvHalf<S>
+where
+    S: AsyncRead + Unpin + Send + 'static,
+{
+    fn bridge_recv_datagram<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(async move {
+            let (_, payload) = self
+                .recv()
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            Ok(copy_datagram(&payload, buf))
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Диалер
+// ---------------------------------------------------------------------------
+
+/// VMess-носитель TUN-пайплайна (M-16б). Владение: шаблоны живут
+/// внутри диалера (диал-форма клонирует шаблон и подменяет `target` —
+/// прецедент `SsTunDialer`).
+pub struct VmessTunDialer {
+    handle: Handle,
+    nodes: HashMap<String, VmessNodeSpec>,
+    transport: Transport,
+    /// TLS-конфиг вызывающей стороны (системный траст —
+    /// `tun_direction`): консумируется VMess+TLS композицией
+    /// (REALITY-ноды конфиг НЕ консумируют — туннель самодостаточен).
+    tls: Option<Arc<ClientConfig>>,
+    queue_depth: usize,
+    /// Шов резолва нод-эндпоинтов (профиль `connect_node` —
+    /// M-15б-2б/M-16а/M-16б); `None` — системный путь (DNS выключен).
+    node_resolver: Option<NodeResolver>,
+}
+
+impl VmessTunDialer {
+    /// Диалер над рантайм-хендлом, реестром VMess-шаблонов (из
+    /// [`vmess_nodes`](crate::node_composition::NodeComposition::
+    /// vmess_nodes) композиции), транспортом, TLS-конфигом (системный
+    /// траст) и швом резолвера.
+    #[must_use]
+    pub fn new(
+        handle: Handle,
+        nodes: HashMap<String, VmessNodeSpec>,
+        transport: Transport,
+        tls: Option<Arc<ClientConfig>>,
+        node_resolver: Option<NodeResolver>,
+    ) -> Self {
+        Self {
+            handle,
+            nodes,
+            transport,
+            tls,
+            queue_depth: DEFAULT_QUEUE_DEPTH,
+            node_resolver,
+        }
+    }
+
+    /// Потреблённая глубина очередей моста (тесты — мелкая глубина
+    /// для наблюдения бэкпрешн-маппинга; прецедент
+    /// `SsTunDialer::with_queue_depth`).
+    #[must_use]
+    pub fn with_queue_depth(mut self, depth: usize) -> Self {
+        self.queue_depth = depth;
+        self
+    }
+
+    /// Принадлежит ли имя VMess-носителю — консумирует
+    /// [`CompositionDialer`](crate::composition_dialer::
+    /// CompositionDialer) (диспетч по имени ноды).
+    #[must_use]
+    pub fn has_node(&self, proxy: &str) -> bool {
+        self.nodes.contains_key(proxy)
+    }
+
+    /// TLS-конфиг для не-REALITY ветки (честный отказ при `None` —
+    /// VMess требует `tls: true`; гейт спеки — `aeris-config`).
+    fn tls_config(&self) -> io::Result<Arc<ClientConfig>> {
+        self.tls
+            .clone()
+            .ok_or_else(|| io::Error::other("vmess tls composition requires a TLS config"))
+    }
+
+    /// Шаблон с подменённым `target` (диал-форма — IP потока;
+    /// прецедент `SsTunDialer::spec_for`). Вызывается ТОЛЬКО после
+    /// `has_node` ветки диспетча (иначе — неизвестное имя: честный
+    /// отказ, скрытых переходов между носителями нет).
+    fn spec_for(
+        map: &HashMap<String, VmessNodeSpec>,
+        proxy: &str,
+        dst_ip: IpAddr,
+        dst_port: u16,
+    ) -> io::Result<VmessNodeSpec> {
+        let mut spec = map
+            .get(proxy)
+            .cloned()
+            .ok_or_else(|| io::Error::other(format!("unknown proxy: {proxy}")))?;
+        spec.target = TargetSpec {
+            host: dst_ip.to_string(),
+            port: dst_port,
+        };
+        Ok(spec)
+    }
+
+    /// Мост TCP-сессии (сплит — половины кодека M-16б; обобщение над
+    /// стримом покрывает ОБЕ ветки: транспорт+TLS и REALITY-туннель).
+    fn bridge_tcp<S>(
+        &self,
+        session: aeris_vmess::VmessTcpSession<S, aeris_vmess::OsRng>,
+    ) -> io::Result<BridgeTcpSession>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (reader, writer) = session.split();
+        let (bridge, uplink_task, downlink_task) =
+            spawn_tcp_bridge(&self.handle, reader, writer, self.queue_depth);
+        drop((uplink_task, downlink_task));
+        Ok(bridge)
+    }
+
+    /// Мост UDP-сессии классической ассоциации (send/recv-половины).
+    fn bridge_udp_plain<S>(
+        &self,
+        session: aeris_vmess::VmessUdpSession<S, aeris_vmess::OsRng>,
+    ) -> io::Result<BridgeUdpSession>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (sender, receiver) = session.split();
+        let (bridge, uplink_task, downlink_task) =
+            spawn_udp_bridge(&self.handle, receiver, sender, self.queue_depth);
+        drop((uplink_task, downlink_task));
+        Ok(bridge)
+    }
+
+    /// Мост packet-addr-сессии (send — с фиксированным назначением
+    /// диала; recv — эхо-назначение отбрасывается).
+    fn bridge_udp_packet_addr<S>(
+        &self,
+        session: aeris_vmess::VmessPacketAddrSession<S, aeris_vmess::OsRng>,
+        dest: Address,
+        port: u16,
+    ) -> io::Result<BridgeUdpSession>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (sender, receiver) = session.split();
+        let sender = FixedDestSend {
+            half: sender,
+            dest,
+            port,
+        };
+        let (bridge, uplink_task, downlink_task) =
+            spawn_udp_bridge(&self.handle, receiver, sender, self.queue_depth);
+        drop((uplink_task, downlink_task));
+        Ok(bridge)
+    }
+
+    /// Мост XUDP-сессии (дисциплина [`Self::bridge_udp_packet_addr`]).
+    fn bridge_udp_xudp<S>(
+        &self,
+        session: aeris_vmess::VmessXudpSession<S, aeris_vmess::OsRng>,
+        dest: Address,
+        port: u16,
+    ) -> io::Result<BridgeUdpSession>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (sender, receiver) = session.split();
+        let sender = FixedDestSend {
+            half: sender,
+            dest,
+            port,
+        };
+        let (bridge, uplink_task, downlink_task) =
+            spawn_udp_bridge(&self.handle, receiver, sender, self.queue_depth);
+        drop((uplink_task, downlink_task));
+        Ok(bridge)
+    }
+}
+
+/// Wire-адрес из IP (кадры packet-addr/XUDP: V4/V6 — домен в форме
+/// назначения TUN невозможен).
+fn wire_address(ip: IpAddr) -> Address {
+    match ip {
+        IpAddr::V4(v4) => Address::V4(v4.octets()),
+        IpAddr::V6(v6) => Address::V6(v6.octets()),
+    }
+}
+
+impl ProxyDialer for VmessTunDialer {
+    type Tcp = BridgeTcpSession;
+    type Udp = BridgeUdpSession;
+
+    fn dial_tcp(
+        &mut self,
+        proxy: &str,
+        dst_ip: IpAddr,
+        dst_port: u16,
+    ) -> io::Result<BridgeTcpSession> {
+        // C.7d4b decision 7: block_on из не-воркер-потока пампа.
+        let seam = self.node_resolver.as_ref();
+        let spec = Self::spec_for(&self.nodes, proxy, dst_ip, dst_port)?;
+        // Таблица решений спеки (модуль-док `aeris-connect::vmess`):
+        // `reality-opts` → REALITY-туннель (дедлайн-конвенция);
+        // иначе TLS вызывающей стороны (транспортная сеть узла —
+        // консумпция ВНУТРИ `dial_stream`, здесь не дублируется).
+        if spec.reality.is_some() {
+            let session = self
+                .handle
+                .block_on(connect_vmess_reality(
+                    &spec,
+                    Instant::now() + REALITY_HANDSHAKE_DEADLINE,
+                    seam,
+                ))
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            return self.bridge_tcp(session);
+        }
+        let tls = self.tls_config()?;
+        let session = self
+            .handle
+            .block_on(connect_vmess(&spec, &self.transport, tls, seam))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        self.bridge_tcp(session)
+    }
+
+    fn dial_udp(
+        &mut self,
+        proxy: &str,
+        dst_ip: IpAddr,
+        dst_port: u16,
+    ) -> io::Result<BridgeUdpSession> {
+        let seam = self.node_resolver.as_ref();
+        let spec = Self::spec_for(&self.nodes, proxy, dst_ip, dst_port)?;
+        // Назначение-кадр (packet-addr/XUDP) фиксируется на диале
+        // (семантика ассоциации mihomo — мост source-адрес не несёт).
+        let dest = wire_address(dst_ip);
+        // Sugar-вердикт спеки (разбор `aeris-connect::vmess`): xudp
+        // ПЕРВИЧЕН (XUDP гасит packet-addr — дисциплина инвентаря);
+        // иначе packet-addr; иначе классическая ассоциация.
+        if spec.reality.is_some() {
+            let deadline = Instant::now() + REALITY_HANDSHAKE_DEADLINE;
+            if spec.xudp {
+                let session = self
+                    .handle
+                    .block_on(connect_vmess_reality_xudp(&spec, deadline, &[0u8; 8], seam))
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                return self.bridge_udp_xudp(session, dest, dst_port);
+            }
+            if spec.packet_addr {
+                let session = self
+                    .handle
+                    .block_on(connect_vmess_reality_packet_addr(&spec, deadline, seam))
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                return self.bridge_udp_packet_addr(session, dest, dst_port);
+            }
+            let session = self
+                .handle
+                .block_on(connect_vmess_reality_udp(&spec, deadline, seam))
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            return self.bridge_udp_plain(session);
+        }
+        let tls = self.tls_config()?;
+        if spec.xudp {
+            // globalID — ВСЕГДА нулевой (документированная
+            // аппроксимация, прецедент vless `connect_node_xudp`).
+            let session = self
+                .handle
+                .block_on(connect_vmess_xudp(
+                    &spec,
+                    &self.transport,
+                    tls,
+                    &[0u8; 8],
+                    seam,
+                ))
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            return self.bridge_udp_xudp(session, dest, dst_port);
+        }
+        if spec.packet_addr {
+            let session = self
+                .handle
+                .block_on(connect_vmess_packet_addr(&spec, &self.transport, tls, seam))
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            return self.bridge_udp_packet_addr(session, dest, dst_port);
+        }
+        // Гейт `spec.udp` — внутри connect (честный отказ; дисциплина
+        // ветвей `SsTunDialer::dial_udp`).
+        let session = self
+            .handle
+            .block_on(connect_vmess_udp(&spec, &self.transport, tls, seam))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        self.bridge_udp_plain(session)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// VMess-шаблон-фикстура (минимальная валидная форма парсера —
+    /// прецедент фикстур `node_composition`).
+    fn vmess_spec(name: &str) -> VmessNodeSpec {
+        let entry = serde_json::json!({
+            "name": name,
+            "type": "vmess",
+            "server": "node.example",
+            "port": 8443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "cipher": "auto",
+            "tls": true,
+        });
+        let target = TargetSpec {
+            host: "node.example".to_owned(),
+            port: 8443,
+        };
+        VmessNodeSpec::from_proxy_json(&entry, target).expect("spec")
+    }
+
+    fn registry() -> HashMap<String, VmessNodeSpec> {
+        let mut nodes = HashMap::new();
+        nodes.insert("vm".to_owned(), vmess_spec("vm"));
+        nodes
+    }
+
+    #[test]
+    fn wire_address_maps_families() {
+        assert_eq!(
+            wire_address(IpAddr::from([127, 0, 0, 1])),
+            Address::V4([127, 0, 0, 1])
+        );
+        assert_eq!(
+            wire_address(IpAddr::from([0u8; 16])),
+            Address::V6([0u8; 16])
+        );
+    }
+
+    #[test]
+    fn unknown_name_fails_closed() {
+        let nodes = registry();
+        let err = VmessTunDialer::spec_for(&nodes, "no-such", IpAddr::from([127, 0, 0, 1]), 80)
+            .expect_err("вне реестра — отказ");
+        assert!(err.to_string().contains("unknown"), "честный отказ: {err}");
+    }
+
+    #[test]
+    fn dial_form_replaces_target() {
+        let nodes = registry();
+        let spec =
+            VmessTunDialer::spec_for(&nodes, "vm", IpAddr::from([10, 0, 0, 2]), 443).expect("spec");
+        // Диал-форма: target — IP потока (прецедент `spec_for`).
+        assert_eq!(spec.target.host, "10.0.0.2");
+        assert_eq!(spec.target.port, 443);
+        // Эндпоинт ноды НЕ подменяется (сервер — для резолва).
+        assert_eq!(spec.server, "node.example");
+    }
+
+    #[test]
+    fn missing_tls_config_is_honest_refusal() {
+        // VMess+TLS без конфига вызывающей стороны — честный io-отказ
+        // ДО диала (прецедент ss2022+`tls` в `ss_dialer`).
+        let runtime = tokio::runtime::Runtime::new().expect("рантайм");
+        let mut dialer = VmessTunDialer::new(
+            runtime.handle().clone(),
+            registry(),
+            aeris_connect::default_transport().expect("транспорт"),
+            None,
+            None,
+        );
+        let err = dialer
+            .dial_tcp("vm", IpAddr::from([127, 0, 0, 1]), 80)
+            .expect_err("TLS-конфиг обязателен");
+        assert!(
+            err.to_string().contains("TLS config"),
+            "честный отказ: {err}"
+        );
+    }
+
+    #[test]
+    fn has_node_is_registry_scoped() {
+        let runtime = tokio::runtime::Runtime::new().expect("рантайм");
+        let dialer = VmessTunDialer::new(
+            runtime.handle().clone(),
+            registry(),
+            aeris_connect::default_transport().expect("транспорт"),
+            None,
+            None,
+        );
+        assert!(dialer.has_node("vm"));
+        assert!(!dialer.has_node("ss-old"));
+    }
+}

@@ -61,7 +61,10 @@ use std::sync::Arc;
 use aeris_transport::Transport;
 use rustls::ClientConfig;
 
-use crate::{ConnectError, GrpcOpts, H2Opts, HttpOpts, MkcpOpts, NodeNetwork, TargetSpec, WsOpts};
+use crate::{
+    ConnectError, GrpcOpts, H2Opts, HttpOpts, MkcpOpts, NodeNetwork, NodeResolver, TargetSpec,
+    WsOpts,
+};
 
 // ---------------------------------------------------------------------------
 // Session type aliases over the transport stream (P2 срез H)
@@ -86,6 +89,26 @@ pub type VmessPacketAddrSession =
 /// XUDP/Mux session (VMess command 3).
 pub type VmessXudpSession = aeris_vmess::VmessXudpSession<VmessStream, aeris_vmess::OsRng>;
 
+// M-16б (паритет-программа): сплит-половины сессий (TUN-мост требует
+// конкурентных направлений; тела — единые реализации `aeris-vmess`).
+/// Read-половина [`VmessTcpSession`].
+pub type VmessTcpReadHalf = aeris_vmess::VmessTcpReadHalf<VmessStream>;
+/// Write-половина [`VmessTcpSession`].
+pub type VmessTcpWriteHalf = aeris_vmess::VmessTcpWriteHalf<VmessStream, aeris_vmess::OsRng>;
+/// Send-половина [`VmessUdpSession`].
+pub type VmessUdpSendHalf = aeris_vmess::VmessUdpSendHalf<VmessStream, aeris_vmess::OsRng>;
+/// Recv-половина [`VmessUdpSession`].
+pub type VmessUdpRecvHalf = aeris_vmess::VmessUdpRecvHalf<VmessStream>;
+/// Send-половина [`VmessPacketAddrSession`].
+pub type VmessPacketAddrSendHalf =
+    aeris_vmess::VmessPacketAddrSendHalf<VmessStream, aeris_vmess::OsRng>;
+/// Recv-половина [`VmessPacketAddrSession`].
+pub type VmessPacketAddrRecvHalf = aeris_vmess::VmessPacketAddrRecvHalf<VmessStream>;
+/// Send-половина [`VmessXudpSession`].
+pub type VmessXudpSendHalf = aeris_vmess::VmessXudpSendHalf<VmessStream, aeris_vmess::OsRng>;
+/// Recv-половина [`VmessXudpSession`].
+pub type VmessXudpRecvHalf = aeris_vmess::VmessXudpRecvHalf<VmessStream>;
+
 // ---------------------------------------------------------------------------
 // REALITY compositions (A1): туннель вместо транспортно-TLS стрима
 // ---------------------------------------------------------------------------
@@ -107,6 +130,29 @@ pub type VmessRealityPacketAddrSession =
 /// XUDP/Mux сессия (команда 3) поверх REALITY-туннеля.
 pub type VmessRealityXudpSession =
     aeris_vmess::VmessXudpSession<VmessRealityStream, aeris_vmess::OsRng>;
+
+// M-16б: сплит-половины REALITY-семейства (дисциплина транспорт-
+// алиасов выше).
+/// Read-половина [`VmessRealityTcpSession`].
+pub type VmessRealityTcpReadHalf = aeris_vmess::VmessTcpReadHalf<VmessRealityStream>;
+/// Write-половина [`VmessRealityTcpSession`].
+pub type VmessRealityTcpWriteHalf =
+    aeris_vmess::VmessTcpWriteHalf<VmessRealityStream, aeris_vmess::OsRng>;
+/// Send-половина [`VmessRealityUdpSession`].
+pub type VmessRealityUdpSendHalf =
+    aeris_vmess::VmessUdpSendHalf<VmessRealityStream, aeris_vmess::OsRng>;
+/// Recv-половина [`VmessRealityUdpSession`].
+pub type VmessRealityUdpRecvHalf = aeris_vmess::VmessUdpRecvHalf<VmessRealityStream>;
+/// Send-половина [`VmessRealityPacketAddrSession`].
+pub type VmessRealityPacketAddrSendHalf =
+    aeris_vmess::VmessPacketAddrSendHalf<VmessRealityStream, aeris_vmess::OsRng>;
+/// Recv-половина [`VmessRealityPacketAddrSession`].
+pub type VmessRealityPacketAddrRecvHalf = aeris_vmess::VmessPacketAddrRecvHalf<VmessRealityStream>;
+/// Send-половина [`VmessRealityXudpSession`].
+pub type VmessRealityXudpSendHalf =
+    aeris_vmess::VmessXudpSendHalf<VmessRealityStream, aeris_vmess::OsRng>;
+/// Recv-половина [`VmessRealityXudpSession`].
+pub type VmessRealityXudpRecvHalf = aeris_vmess::VmessXudpRecvHalf<VmessRealityStream>;
 
 // ---------------------------------------------------------------------------
 // Node spec
@@ -651,6 +697,7 @@ async fn dial_stream(
     spec: &VmessNodeSpec,
     transport: &Transport,
     tls: &Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<VmessStream, ConnectError> {
     // TLS SNI по сети (mihomo vmess.go @ af0c8cd6): ws → servername →
     // кастомный Host из ws-opts → хост узла (`ws_tls_sni`); tcp/http →
@@ -751,10 +798,10 @@ async fn dial_stream(
         // отклоняет mkcp, гард в [`crate::dial_transport`] —
         // http/h2).
         spec.shadow_tls.as_ref(),
-        // M-15б-2б: отложенный протокол (vmess) — шов нодного резолвера
-        // НЕ проведён (системный путь); паритет-остаток (прод-TUN-диалер
-        // обслуживает vless-семейство + WG).
-        None,
+        // M-16б (паритет-программа): шов нодного резолвера проведён
+        // (профиль `connect_node` — M-15б-2б/M-16а дисциплина);
+        // `None` — системный путь (DNS выключен).
+        node_resolver,
     )
     .await
 }
@@ -828,9 +875,10 @@ pub async fn connect_vmess(
     spec: &VmessNodeSpec,
     transport: &Transport,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<VmessTcpSession, ConnectError> {
     let address = vmess_target_address(&spec.target.host)?;
-    let stream = dial_stream(spec, transport, &tls).await?;
+    let stream = dial_stream(spec, transport, &tls, node_resolver).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
         aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
@@ -848,6 +896,7 @@ pub async fn connect_vmess_udp(
     spec: &VmessNodeSpec,
     transport: &Transport,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<VmessUdpSession, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
@@ -855,7 +904,7 @@ pub async fn connect_vmess_udp(
         ));
     }
     let address = vmess_target_address(&spec.target.host)?;
-    let stream = dial_stream(spec, transport, &tls).await?;
+    let stream = dial_stream(spec, transport, &tls, node_resolver).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
         aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
@@ -874,13 +923,14 @@ pub async fn connect_vmess_packet_addr(
     spec: &VmessNodeSpec,
     transport: &Transport,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<VmessPacketAddrSession, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
             "packet-addr association requires udp: true",
         ));
     }
-    let stream = dial_stream(spec, transport, &tls).await?;
+    let stream = dial_stream(spec, transport, &tls, node_resolver).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
         aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
@@ -900,6 +950,7 @@ pub async fn connect_vmess_xudp(
     transport: &Transport,
     tls: Arc<ClientConfig>,
     global_id: &[u8; 8],
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<VmessXudpSession, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
@@ -909,7 +960,7 @@ pub async fn connect_vmess_xudp(
     if !spec.xudp {
         return Err(ConnectError::Unsupported("XUDP requires xudp: true"));
     }
-    let stream = dial_stream(spec, transport, &tls).await?;
+    let stream = dial_stream(spec, transport, &tls, node_resolver).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
         aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
@@ -938,6 +989,7 @@ pub async fn connect_vmess_xudp(
 async fn dial_reality_stream(
     spec: &VmessNodeSpec,
     deadline: std::time::Instant,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<VmessRealityStream, ConnectError> {
     let reality = spec
         .reality
@@ -949,7 +1001,11 @@ async fn dial_reality_stream(
         spec.server_name.as_deref(),
         spec.fingerprint.as_deref(),
     );
-    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
+    // M-16б: шов нодного резолвера (адресная фаза до REALITY-туннеля —
+    // профиль `connect_node`; прецедент M-16а ss2022).
+    let addrs =
+        crate::resolve_server_with(&spec.server, spec.port, spec.dial.ip_version, node_resolver)
+            .await?;
     // 12-43c N2: гонка/серийный диал адресов (гейт `tcp-concurrent` —
     // [`crate::dial_policy`]); хендшейк-фаза после ПОБЕДИТЕЛЯ (эталон
     // `parallelDialContext` гонит ТОЛЬКО диал — протокольный отказ на
@@ -975,9 +1031,10 @@ async fn dial_reality_stream(
 pub async fn connect_vmess_reality(
     spec: &VmessNodeSpec,
     deadline: std::time::Instant,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<VmessRealityTcpSession, ConnectError> {
     let address = vmess_target_address(&spec.target.host)?;
-    let stream = dial_reality_stream(spec, deadline).await?;
+    let stream = dial_reality_stream(spec, deadline, node_resolver).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
         aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
@@ -995,6 +1052,7 @@ pub async fn connect_vmess_reality(
 pub async fn connect_vmess_reality_udp(
     spec: &VmessNodeSpec,
     deadline: std::time::Instant,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<VmessRealityUdpSession, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
@@ -1002,7 +1060,7 @@ pub async fn connect_vmess_reality_udp(
         ));
     }
     let address = vmess_target_address(&spec.target.host)?;
-    let stream = dial_reality_stream(spec, deadline).await?;
+    let stream = dial_reality_stream(spec, deadline, node_resolver).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
         aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
@@ -1019,13 +1077,14 @@ pub async fn connect_vmess_reality_udp(
 pub async fn connect_vmess_reality_packet_addr(
     spec: &VmessNodeSpec,
     deadline: std::time::Instant,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<VmessRealityPacketAddrSession, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
             "packet-addr association requires udp: true",
         ));
     }
-    let stream = dial_reality_stream(spec, deadline).await?;
+    let stream = dial_reality_stream(spec, deadline, node_resolver).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
         aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())
@@ -1044,6 +1103,7 @@ pub async fn connect_vmess_reality_xudp(
     spec: &VmessNodeSpec,
     deadline: std::time::Instant,
     global_id: &[u8; 8],
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<VmessRealityXudpSession, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
@@ -1053,7 +1113,7 @@ pub async fn connect_vmess_reality_xudp(
     if !spec.xudp {
         return Err(ConnectError::Unsupported("XUDP requires xudp: true"));
     }
-    let stream = dial_reality_stream(spec, deadline).await?;
+    let stream = dial_reality_stream(spec, deadline, node_resolver).await?;
     let mut rng = aeris_vmess::OsRng;
     let material =
         aeris_vmess::HandshakeMaterial::generate_with_time(&mut rng, aeris_ntp::now_unix())

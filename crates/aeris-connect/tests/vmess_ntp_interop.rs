@@ -480,7 +480,7 @@ async fn vmess_ntp_correct_time_connects() {
     let transport = default_transport().expect("default transport");
     let mut session = timeout(
         Duration::from_secs(30),
-        connect_vmess(&spec, &transport, test_tls_config(cert_der.clone())),
+        connect_vmess(&spec, &transport, test_tls_config(cert_der.clone()), None),
     )
     .await
     .expect("connect_vmess within timeout")
@@ -546,7 +546,7 @@ async fn vmess_ntp_skew_rejected_then_correct_passes() {
     set_offset(SKEW_SECS * 1_000_000_000);
     let mut session = timeout(
         Duration::from_secs(30),
-        connect_vmess(&spec, &transport, tls.clone()),
+        connect_vmess(&spec, &transport, tls.clone(), None),
     )
     .await
     .expect("connect within timeout (phase +skew)")
@@ -566,7 +566,7 @@ async fn vmess_ntp_skew_rejected_then_correct_passes() {
     set_offset(-SKEW_SECS * 1_000_000_000);
     let mut session = timeout(
         Duration::from_secs(30),
-        connect_vmess(&spec, &transport, tls.clone()),
+        connect_vmess(&spec, &transport, tls.clone(), None),
     )
     .await
     .expect("connect within timeout (phase -skew)")
@@ -585,7 +585,7 @@ async fn vmess_ntp_skew_rejected_then_correct_passes() {
     set_offset(0);
     let mut session = timeout(
         Duration::from_secs(30),
-        connect_vmess(&spec, &transport, tls),
+        connect_vmess(&spec, &transport, tls, None),
     )
     .await
     .expect("connect_vmess within timeout")
@@ -723,7 +723,11 @@ async fn reality_max_time_diff_gates_session_timestamp() {
     set_offset(-REALITY_SKEW_SECS * 1_000_000_000);
     let outcome = timeout(
         Duration::from_secs(30),
-        connect_vmess_reality(&spec, std::time::Instant::now() + Duration::from_secs(20)),
+        connect_vmess_reality(
+            &spec,
+            std::time::Instant::now() + Duration::from_secs(20),
+            None,
+        ),
     )
     .await;
     match outcome {
@@ -743,7 +747,11 @@ async fn reality_max_time_diff_gates_session_timestamp() {
     set_offset(0);
     let mut session = timeout(
         Duration::from_secs(30),
-        connect_vmess_reality(&spec, std::time::Instant::now() + Duration::from_secs(20)),
+        connect_vmess_reality(
+            &spec,
+            std::time::Instant::now() + Duration::from_secs(20),
+            None,
+        ),
     )
     .await
     .expect("connect_vmess_reality within timeout")

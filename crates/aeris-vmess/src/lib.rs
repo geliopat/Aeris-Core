@@ -52,8 +52,10 @@ pub mod xudp;
 pub use address::Address;
 pub use chunk::{BodyReader, BodyWriter, Rng};
 pub use client::{
-    HandshakeMaterial, OsRng, VmessClient, VmessPacketAddrSession, VmessTcpSession,
-    VmessUdpSession, VmessXudpSession, auto_security, establish_response_reader, now_unix,
+    HandshakeMaterial, OsRng, VmessClient, VmessPacketAddrRecvHalf, VmessPacketAddrSendHalf,
+    VmessPacketAddrSession, VmessTcpReadHalf, VmessTcpSession, VmessTcpWriteHalf, VmessUdpRecvHalf,
+    VmessUdpSendHalf, VmessUdpSession, VmessXudpRecvHalf, VmessXudpSendHalf, VmessXudpSession,
+    auto_security, establish_response_reader, now_unix,
 };
 pub use crypto::Cfb128;
 pub use header::RequestHeader;

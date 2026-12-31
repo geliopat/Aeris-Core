@@ -338,8 +338,10 @@ impl VmessClient {
             stream,
             state,
             rng,
-            global_id: *global_id,
-            request_written: false,
+            xudp: XudpSendState {
+                global_id: *global_id,
+                request_written: false,
+            },
             stream_buf: Vec::new(),
             stream_pos: 0,
             eof: false,
@@ -444,30 +446,314 @@ struct SessionState {
 }
 
 /// Exchange the response header on first use and build the body reader.
-async fn ensure_reader<S>(stream: &mut S, state: &mut SessionState) -> Result<()>
+///
+/// M-16б: `ctx`/`reader` — раздельные параметры (сплит-половины не
+/// владеют [`SessionState`] целиком; тело единственно — AGENTS §3).
+async fn ensure_reader<S>(
+    stream: &mut S,
+    ctx: &ResponseContext,
+    reader: &mut Option<BodyReader>,
+) -> Result<()>
 where
     S: AsyncRead + Unpin,
 {
-    if state.reader.is_some() {
+    if reader.is_some() {
         return Ok(());
     }
-    // Copy out the context fields (avoids borrow-checker friction).
-    let (legacy, security, option) = (state.ctx.legacy, state.ctx.security, state.ctx.option);
-    let (request_key, request_nonce) = (state.ctx.request_key, state.ctx.request_nonce);
-    let response_header = state.ctx.response_header;
-    state.reader = Some(
+    *reader = Some(
         establish_response_reader(
             stream,
-            legacy,
-            security,
-            option,
-            &request_key,
-            &request_nonce,
-            response_header,
+            ctx.legacy,
+            ctx.security,
+            ctx.option,
+            &ctx.request_key,
+            &ctx.request_nonce,
+            ctx.response_header,
         )
         .await?,
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M-16б (паритет-программа): общие тела сессий и сплит-половин
+// (AGENTS §3 — логика НЕ дублируется: половины параметризуются
+// состоянием, тела — единственные реализации).
+// ---------------------------------------------------------------------------
+
+/// Записать одну кодированную единицу тела в поток: [`BodyWriter`] →
+/// wire → `write_all` + `flush`. Тело TCP/UDP/packet-addr/XUDP-сессий
+/// и их send-половин.
+async fn body_write<W, R>(
+    stream: &mut W,
+    writer: &mut BodyWriter,
+    rng: &mut R,
+    data: &[u8],
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    R: Rng,
+{
+    let mut wire = Vec::new();
+    writer.write(data, rng, &mut wire)?;
+    stream.write_all(&wire).await.map_err(io_to_error)?;
+    stream.flush().await.map_err(io_to_error)?;
+    Ok(())
+}
+
+/// Общий приёмный насос UDP-сессий (M-16б): ленивый ридер ответа +
+/// ОДИН сырой чтение из потока + `feed` в [`BodyReader`]; декодированные
+/// чанки — в `sink`. EOF потока поднимает флаг `eof`. Тело UDP/
+/// packet-addr/XUDP-сессий и их recv-половин.
+///
+/// Размер чтения унифицирован 64 KiB (XUDP ранее читал
+/// [`crate::READ_CHUNK_SIZE`] — размер влияет ТОЛЬКО на гранулярность
+/// чтений; семантика `feed`/фреймов не зависит от него).
+async fn pump_datagrams<S>(
+    stream: &mut S,
+    ctx: &ResponseContext,
+    reader: &mut Option<BodyReader>,
+    sink: &mut Vec<Vec<u8>>,
+    eof: &mut bool,
+) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+{
+    ensure_reader(stream, ctx, reader).await?;
+    let mut raw = vec![0u8; 65_536];
+    let n = match stream.read(&mut raw).await.map_err(io_to_error)? {
+        0 => {
+            *eof = true;
+            return Ok(());
+        }
+        n => n,
+    };
+    let reader = reader
+        .as_mut()
+        .expect("reader established by ensure_reader");
+    let out = reader.feed(&raw[..n])?;
+    sink.extend(out.chunks);
+    if out.eof {
+        *eof = true;
+    }
+    Ok(())
+}
+
+/// Тело приёма обычного UDP (M-16б): очередь `pending` + насос.
+async fn udp_recv<S>(
+    stream: &mut S,
+    ctx: &ResponseContext,
+    reader: &mut Option<BodyReader>,
+    pending: &mut Vec<Vec<u8>>,
+    eof: &mut bool,
+) -> Result<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+{
+    loop {
+        if !pending.is_empty() {
+            return Ok(pending.remove(0));
+        }
+        if *eof {
+            return Err(Error::new(ErrorKind::Eof, "udp session closed"));
+        }
+        pump_datagrams(stream, ctx, reader, pending, eof).await?;
+    }
+}
+
+/// Фрейм packet-addr: `atyp ‖ addr ‖ BE16(port) ‖ payload` (домены
+/// отклоняет референс-сериализатор).
+async fn packet_addr_send<S, R>(
+    stream: &mut S,
+    writer: &mut BodyWriter,
+    rng: &mut R,
+    port: u16,
+    dest: &Address,
+    payload: &[u8],
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+    R: Rng,
+{
+    let mut frame = Vec::with_capacity(19 + payload.len());
+    address::write_packetaddr(&mut frame, port, dest)?;
+    frame.extend_from_slice(payload);
+    body_write(stream, writer, rng, &frame).await
+}
+
+/// Тело приёма packet-addr (M-16б): парсинг чанк-фреймов
+/// `atyp ‖ addr ‖ BE16(port) ‖ payload`.
+async fn packet_addr_recv<S>(
+    stream: &mut S,
+    ctx: &ResponseContext,
+    reader: &mut Option<BodyReader>,
+    pending: &mut Vec<(u16, Address, Vec<u8>)>,
+    eof: &mut bool,
+) -> Result<(u16, Address, Vec<u8>)>
+where
+    S: AsyncRead + Unpin,
+{
+    loop {
+        if !pending.is_empty() {
+            let (port, addr, payload) = pending.remove(0);
+            return Ok((port, addr, payload));
+        }
+        if *eof {
+            return Err(Error::new(ErrorKind::Eof, "packet-addr session closed"));
+        }
+        let mut sink = Vec::new();
+        pump_datagrams(stream, ctx, reader, &mut sink, eof).await?;
+        for chunk in sink {
+            let (consumed, port, addr) = address::read_packetaddr(&chunk, 0)?;
+            pending.push((port, addr, chunk[consumed..].to_vec()));
+        }
+    }
+}
+
+/// XUDP-состояние отправки (M-16б): global ID + флаг первого фрейма —
+/// единая форма сессии и send-половины.
+struct XudpSendState {
+    global_id: [u8; 8],
+    request_written: bool,
+}
+
+/// Тело отправки XUDP (M-16б): первый фрейм несёт назначение + global
+/// ID, последующие — keep-фреймы (референс-поведение ленивой записи).
+async fn xudp_send<S, R>(
+    stream: &mut S,
+    writer: &mut BodyWriter,
+    rng: &mut R,
+    state: &mut XudpSendState,
+    port: u16,
+    dest: &Address,
+    payload: &[u8],
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+    R: Rng,
+{
+    let frame = if state.request_written {
+        xudp::encode_keep_frame(port, dest, payload)?
+    } else {
+        xudp::encode_first_frame(port, dest, &state.global_id, payload)?
+    };
+    state.request_written = true;
+    body_write(stream, writer, rng, &frame).await
+}
+
+/// Сжать накопленный буфер XUDP (съесть потреблённые байты).
+fn compact_stream_buf(stream_buf: &mut Vec<u8>, stream_pos: &mut usize) {
+    if *stream_pos > 0 {
+        stream_buf.drain(..*stream_pos);
+        *stream_pos = 0;
+    }
+}
+
+/// Тело приёма XUDP (M-16б): парсинг сервер-фреймов из накопленного
+/// буфера + насос. `StatusEnd` — [`ErrorKind::Eof`]; keep/data-less
+/// фреймы прозрачно пропускаются.
+async fn xudp_recv<S>(
+    stream: &mut S,
+    ctx: &ResponseContext,
+    reader: &mut Option<BodyReader>,
+    stream_buf: &mut Vec<u8>,
+    stream_pos: &mut usize,
+    eof: &mut bool,
+) -> Result<(Option<(u16, Address)>, Vec<u8>)>
+where
+    S: AsyncRead + Unpin,
+{
+    loop {
+        // Try to parse a frame from the accumulated stream buffer.
+        loop {
+            if *stream_pos >= stream_buf.len() {
+                break;
+            }
+            match xudp::decode_server_frame(stream_buf, *stream_pos) {
+                Ok((consumed, FrameEvent::Datagram { address, payload })) => {
+                    *stream_pos += consumed;
+                    compact_stream_buf(stream_buf, stream_pos);
+                    return Ok((address, payload));
+                }
+                Ok((consumed, FrameEvent::End)) => {
+                    *stream_pos += consumed;
+                    *eof = true;
+                    compact_stream_buf(stream_buf, stream_pos);
+                    return Err(Error::new(ErrorKind::Eof, "xudp session ended"));
+                }
+                Ok((consumed, FrameEvent::Skipped)) => {
+                    *stream_pos += consumed;
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::Truncated => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if *eof {
+            return Err(Error::new(ErrorKind::Eof, "xudp session closed"));
+        }
+        let mut sink = Vec::new();
+        pump_datagrams(stream, ctx, reader, &mut sink, eof).await?;
+        for c in sink {
+            stream_buf.extend_from_slice(&c);
+        }
+    }
+}
+
+/// Тело чтения TCP-сессии (M-16б): буфер + ленивый ридер + чанк-фид.
+/// Сессия и сплит read-половина разделяют его (единственное тело).
+async fn tcp_read<S>(
+    stream: &mut S,
+    ctx: &ResponseContext,
+    reader: &mut Option<BodyReader>,
+    read_buf: &mut Vec<u8>,
+    read_pos: &mut usize,
+    eof: &mut bool,
+    buf: &mut [u8],
+) -> Result<usize>
+where
+    S: AsyncRead + Unpin,
+{
+    loop {
+        if *read_pos < read_buf.len() {
+            let avail = read_buf.len() - *read_pos;
+            let take = avail.min(buf.len());
+            buf[..take].copy_from_slice(&read_buf[*read_pos..*read_pos + take]);
+            *read_pos += take;
+            if *read_pos == read_buf.len() {
+                read_buf.clear();
+                *read_pos = 0;
+            }
+            return Ok(take);
+        }
+        if *eof {
+            return Ok(0);
+        }
+        ensure_reader(stream, ctx, reader).await?;
+        let mut raw = vec![0u8; crate::READ_CHUNK_SIZE];
+        let n = match stream.read(&mut raw).await.map_err(io_to_error)? {
+            0 => {
+                *eof = true;
+                continue;
+            }
+            n => n,
+        };
+        let reader = reader
+            .as_mut()
+            .expect("reader established by ensure_reader");
+        let out = reader.feed(&raw[..n])?;
+        if !out.chunks.is_empty() {
+            let mut decoded = Vec::new();
+            for c in &out.chunks {
+                decoded.extend_from_slice(c);
+            }
+            *read_buf = decoded;
+            *read_pos = 0;
+        }
+        if out.eof {
+            *eof = true;
+        }
+    }
 }
 
 /// Consume the server's response header from `stream` and build the
@@ -626,59 +912,126 @@ where
     R: Rng,
 {
     /// Write application bytes (split into body chunks internally).
+    ///
+    /// M-16б: тело — [`body_write`] (единое; [`VmessTcpWriteHalf`]
+    /// делегирует в него же).
     pub async fn write(&mut self, data: &[u8]) -> Result<()> {
-        let mut wire = Vec::new();
-        self.state.writer.write(data, &mut self.rng, &mut wire)?;
-        self.stream.write_all(&wire).await.map_err(io_to_error)?;
-        self.stream.flush().await.map_err(io_to_error)?;
-        Ok(())
+        body_write(
+            &mut self.stream,
+            &mut self.state.writer,
+            &mut self.rng,
+            data,
+        )
+        .await
     }
 
     /// Read up to `buf.len()` application bytes. Zero means EOF (zero-length
     /// chunk or stream end).
+    ///
+    /// M-16б: тело — [`tcp_read`] (единое; [`VmessTcpReadHalf`]
+    /// делегирует в него же).
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        loop {
-            if self.read_pos < self.read_buf.len() {
-                let avail = self.read_buf.len() - self.read_pos;
-                let take = avail.min(buf.len());
-                buf[..take].copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + take]);
-                self.read_pos += take;
-                if self.read_pos == self.read_buf.len() {
-                    self.read_buf.clear();
-                    self.read_pos = 0;
-                }
-                return Ok(take);
-            }
-            if self.eof {
-                return Ok(0);
-            }
-            ensure_reader(&mut self.stream, &mut self.state).await?;
-            let mut raw = vec![0u8; crate::READ_CHUNK_SIZE];
-            let n = match self.stream.read(&mut raw).await.map_err(io_to_error)? {
-                0 => {
-                    self.eof = true;
-                    continue;
-                }
-                n => n,
-            };
-            let reader = self
-                .state
-                .reader
-                .as_mut()
-                .expect("reader established by ensure_reader");
-            let out = reader.feed(&raw[..n])?;
-            if !out.chunks.is_empty() {
-                let mut decoded = Vec::new();
-                for c in &out.chunks {
-                    decoded.extend_from_slice(c);
-                }
-                self.read_buf = decoded;
-                self.read_pos = 0;
-            }
-            if out.eof {
-                self.eof = true;
-            }
-        }
+        tcp_read(
+            &mut self.stream,
+            &self.state.ctx,
+            &mut self.state.reader,
+            &mut self.read_buf,
+            &mut self.read_pos,
+            &mut self.eof,
+            buf,
+        )
+        .await
+    }
+
+    /// Расщепить сессию на конкурентные read/write-половины (M-16б —
+    /// паритет `VlessSession::split` / `TcpSession::split` (ss2022):
+    /// TUN-мост требует full-duplex БЕЗ сериализации направлений;
+    /// каунт-дисциплина тела направленно-независима — writer-каунт в
+    /// write-половине, ридер/нонсы ответа в read-половине; ленивый
+    /// ответ-хендшейк и legacy CFB-поток сохранены). Подстрим щепится
+    /// `tokio::io::split` (половины независимы).
+    pub fn split(self) -> (VmessTcpReadHalf<S>, VmessTcpWriteHalf<S, R>) {
+        let (read_stream, write_stream) = tokio::io::split(self.stream);
+        let VmessTcpSession {
+            stream: _,
+            state,
+            rng,
+            read_buf,
+            read_pos,
+            eof,
+        } = self;
+        let SessionState {
+            writer,
+            ctx,
+            reader,
+        } = state;
+        (
+            VmessTcpReadHalf {
+                stream: read_stream,
+                ctx,
+                reader,
+                read_buf,
+                read_pos,
+                eof,
+            },
+            VmessTcpWriteHalf {
+                stream: write_stream,
+                writer,
+                rng,
+            },
+        )
+    }
+}
+
+/// Read-половина расщеплённой [`VmessTcpSession`] (M-16б): ленивый
+/// ответ-хендшейк + чанки тела (единое тело — [`tcp_read`]).
+pub struct VmessTcpReadHalf<S> {
+    stream: tokio::io::ReadHalf<S>,
+    ctx: ResponseContext,
+    reader: Option<BodyReader>,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    eof: bool,
+}
+
+/// Write-половина расщеплённой [`VmessTcpSession`] (M-16б): чанки тела
+/// (единое тело — [`body_write`]); writer-каунт нонсов — в половине
+/// (направленная независимость).
+pub struct VmessTcpWriteHalf<S, R> {
+    stream: tokio::io::WriteHalf<S>,
+    writer: BodyWriter,
+    rng: R,
+}
+
+impl<S> VmessTcpReadHalf<S>
+where
+    S: AsyncRead + Unpin,
+{
+    /// Прочитать до `buf.len()` байт приложения (семантика сессии —
+    /// [`VmessTcpSession::read`]).
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        tcp_read(
+            &mut self.stream,
+            &self.ctx,
+            &mut self.reader,
+            &mut self.read_buf,
+            &mut self.read_pos,
+            &mut self.eof,
+            buf,
+        )
+        .await
+    }
+}
+
+impl<S, R> VmessTcpWriteHalf<S, R>
+where
+    S: AsyncWrite + Unpin,
+    R: Rng,
+{
+    /// Записать байты приложения (семантика сессии —
+    /// [`VmessTcpSession::write`]).
+    pub async fn write(&mut self, data: &[u8]) -> Result<()> {
+        body_write(&mut self.stream, &mut self.writer, &mut self.rng, data).await
     }
 }
 
@@ -703,45 +1056,112 @@ where
     R: Rng,
 {
     /// Send one datagram.
+    ///
+    /// M-16б: тело — [`body_write`] (единое; [`VmessUdpSendHalf`]
+    /// делегирует в него же).
     pub async fn send(&mut self, datagram: &[u8]) -> Result<()> {
-        let mut wire = Vec::new();
-        self.state
-            .writer
-            .write(datagram, &mut self.rng, &mut wire)?;
-        self.stream.write_all(&wire).await.map_err(io_to_error)?;
-        self.stream.flush().await.map_err(io_to_error)?;
-        Ok(())
+        body_write(
+            &mut self.stream,
+            &mut self.state.writer,
+            &mut self.rng,
+            datagram,
+        )
+        .await
     }
 
     /// Receive the next datagram payload.
+    ///
+    /// M-16б: тело — [`udp_recv`] (единое; [`VmessUdpRecvHalf`]
+    /// делегирует в него же).
     pub async fn recv(&mut self) -> Result<Vec<u8>> {
-        loop {
-            if !self.pending.is_empty() {
-                return Ok(self.pending.remove(0));
-            }
-            if self.eof {
-                return Err(Error::new(ErrorKind::Eof, "udp session closed"));
-            }
-            ensure_reader(&mut self.stream, &mut self.state).await?;
-            let mut raw = vec![0u8; 65_536];
-            let n = match self.stream.read(&mut raw).await.map_err(io_to_error)? {
-                0 => {
-                    self.eof = true;
-                    continue;
-                }
-                n => n,
-            };
-            let reader = self
-                .state
-                .reader
-                .as_mut()
-                .expect("reader established by ensure_reader");
-            let out = reader.feed(&raw[..n])?;
-            self.pending.extend(out.chunks);
-            if out.eof {
-                self.eof = true;
-            }
-        }
+        udp_recv(
+            &mut self.stream,
+            &self.state.ctx,
+            &mut self.state.reader,
+            &mut self.pending,
+            &mut self.eof,
+        )
+        .await
+    }
+
+    /// Расщепить сессию на НЕЗАВИСИМые send/recv-половины (M-16б —
+    /// TUN-мост: конкурентные направления датаграмм без сериализации;
+    /// тела — [`body_write`]/[`udp_recv`], состояния направленно
+    /// раздельны). Подстрим щепится `tokio::io::split`.
+    pub fn split(self) -> (VmessUdpSendHalf<S, R>, VmessUdpRecvHalf<S>) {
+        let (read_stream, write_stream) = tokio::io::split(self.stream);
+        let VmessUdpSession {
+            stream: _,
+            state,
+            rng,
+            pending,
+            eof,
+        } = self;
+        let SessionState {
+            writer,
+            ctx,
+            reader,
+        } = state;
+        (
+            VmessUdpSendHalf {
+                stream: write_stream,
+                writer,
+                rng,
+            },
+            VmessUdpRecvHalf {
+                stream: read_stream,
+                ctx,
+                reader,
+                pending,
+                eof,
+            },
+        )
+    }
+}
+
+/// Send-половина расщеплённой [`VmessUdpSession`] (M-16б).
+pub struct VmessUdpSendHalf<S, R> {
+    stream: tokio::io::WriteHalf<S>,
+    writer: BodyWriter,
+    rng: R,
+}
+
+/// Recv-половина расщеплённой [`VmessUdpSession`] (M-16б).
+pub struct VmessUdpRecvHalf<S> {
+    stream: tokio::io::ReadHalf<S>,
+    ctx: ResponseContext,
+    reader: Option<BodyReader>,
+    pending: Vec<Vec<u8>>,
+    eof: bool,
+}
+
+impl<S, R> VmessUdpSendHalf<S, R>
+where
+    S: AsyncWrite + Unpin,
+    R: Rng,
+{
+    /// Отправить одну датаграмму (семантика сессии —
+    /// [`VmessUdpSession::send`]).
+    pub async fn send(&mut self, datagram: &[u8]) -> Result<()> {
+        body_write(&mut self.stream, &mut self.writer, &mut self.rng, datagram).await
+    }
+}
+
+impl<S> VmessUdpRecvHalf<S>
+where
+    S: AsyncRead + Unpin,
+{
+    /// Принять следующую датаграмму (семантика сессии —
+    /// [`VmessUdpSession::recv`]).
+    pub async fn recv(&mut self) -> Result<Vec<u8>> {
+        udp_recv(
+            &mut self.stream,
+            &self.ctx,
+            &mut self.reader,
+            &mut self.pending,
+            &mut self.eof,
+        )
+        .await
     }
 }
 
@@ -767,51 +1187,120 @@ where
 {
     /// Send one framed datagram. Domains are rejected
     /// (reference: `ErrFqdnUnsupported`).
+    ///
+    /// M-16б: тело — [`packet_addr_send`] (единое;
+    /// [`VmessPacketAddrSendHalf`] делегирует в него же).
     pub async fn send(&mut self, port: u16, dest: &Address, payload: &[u8]) -> Result<()> {
-        let mut frame = Vec::with_capacity(19 + payload.len());
-        address::write_packetaddr(&mut frame, port, dest)?;
-        frame.extend_from_slice(payload);
-        let mut wire = Vec::new();
-        self.state.writer.write(&frame, &mut self.rng, &mut wire)?;
-        self.stream.write_all(&wire).await.map_err(io_to_error)?;
-        self.stream.flush().await.map_err(io_to_error)?;
-        Ok(())
+        packet_addr_send(
+            &mut self.stream,
+            &mut self.state.writer,
+            &mut self.rng,
+            port,
+            dest,
+            payload,
+        )
+        .await
     }
 
     /// Receive the next framed datagram `(port, address, payload)`.
+    ///
+    /// M-16б: тело — [`packet_addr_recv`] (единое;
+    /// [`VmessPacketAddrRecvHalf`] делегирует в него же).
     pub async fn recv(&mut self) -> Result<(u16, Address, Vec<u8>)> {
-        loop {
-            if !self.pending.is_empty() {
-                let (port, addr, payload) = self.pending.remove(0);
-                return Ok((port, addr, payload));
-            }
-            if self.eof {
-                return Err(Error::new(ErrorKind::Eof, "packet-addr session closed"));
-            }
-            ensure_reader(&mut self.stream, &mut self.state).await?;
-            let mut raw = vec![0u8; 65_536];
-            let n = match self.stream.read(&mut raw).await.map_err(io_to_error)? {
-                0 => {
-                    self.eof = true;
-                    continue;
-                }
-                n => n,
-            };
-            let reader = self
-                .state
-                .reader
-                .as_mut()
-                .expect("reader established by ensure_reader");
-            let out = reader.feed(&raw[..n])?;
-            for chunk in out.chunks {
-                let (consumed, port, addr) = address::read_packetaddr(&chunk, 0)?;
-                let payload = chunk[consumed..].to_vec();
-                self.pending.push((port, addr, payload));
-            }
-            if out.eof {
-                self.eof = true;
-            }
-        }
+        packet_addr_recv(
+            &mut self.stream,
+            &self.state.ctx,
+            &mut self.state.reader,
+            &mut self.pending,
+            &mut self.eof,
+        )
+        .await
+    }
+
+    /// Расщепить сессию на НЕЗАВИСИМые send/recv-половины (M-16б —
+    /// дисциплина [`VmessUdpSession::split`]).
+    pub fn split(self) -> (VmessPacketAddrSendHalf<S, R>, VmessPacketAddrRecvHalf<S>) {
+        let (read_stream, write_stream) = tokio::io::split(self.stream);
+        let VmessPacketAddrSession {
+            stream: _,
+            state,
+            rng,
+            pending,
+            eof,
+        } = self;
+        let SessionState {
+            writer,
+            ctx,
+            reader,
+        } = state;
+        (
+            VmessPacketAddrSendHalf {
+                stream: write_stream,
+                writer,
+                rng,
+            },
+            VmessPacketAddrRecvHalf {
+                stream: read_stream,
+                ctx,
+                reader,
+                pending,
+                eof,
+            },
+        )
+    }
+}
+
+/// Send-половина расщеплённой [`VmessPacketAddrSession`] (M-16б).
+pub struct VmessPacketAddrSendHalf<S, R> {
+    stream: tokio::io::WriteHalf<S>,
+    writer: BodyWriter,
+    rng: R,
+}
+
+/// Recv-половина расщеплённой [`VmessPacketAddrSession`] (M-16б).
+pub struct VmessPacketAddrRecvHalf<S> {
+    stream: tokio::io::ReadHalf<S>,
+    ctx: ResponseContext,
+    reader: Option<BodyReader>,
+    pending: Vec<(u16, Address, Vec<u8>)>,
+    eof: bool,
+}
+
+impl<S, R> VmessPacketAddrSendHalf<S, R>
+where
+    S: AsyncWrite + Unpin,
+    R: Rng,
+{
+    /// Отправить один фрейм-датаграмму (семантика сессии —
+    /// [`VmessPacketAddrSession::send`]).
+    pub async fn send(&mut self, port: u16, dest: &Address, payload: &[u8]) -> Result<()> {
+        packet_addr_send(
+            &mut self.stream,
+            &mut self.writer,
+            &mut self.rng,
+            port,
+            dest,
+            payload,
+        )
+        .await
+    }
+}
+
+impl<S> VmessPacketAddrRecvHalf<S>
+where
+    S: AsyncRead + Unpin,
+{
+    /// Принять следующий фрейм-датаграмму (семантика сессии —
+    /// [`VmessPacketAddrSession::recv`]).
+    pub async fn recv(&mut self) -> Result<(u16, Address, Vec<u8>)> {
+        packet_addr_recv(
+            &mut self.stream,
+            &self.ctx,
+            &mut self.reader,
+            &mut self.pending,
+            &mut self.eof,
+        )
+        .await
     }
 }
 
@@ -827,8 +1316,7 @@ pub struct VmessXudpSession<S, R> {
     stream: S,
     state: SessionState,
     rng: R,
-    global_id: [u8; 8],
-    request_written: bool,
+    xudp: XudpSendState,
     stream_buf: Vec<u8>,
     stream_pos: usize,
     eof: bool,
@@ -842,83 +1330,134 @@ where
     /// Send one datagram as an XUDP frame to `(port, dest)` (first frame
     /// carries the destination + global ID; subsequent frames are keep
     /// frames).
+    ///
+    /// M-16б: тело — [`xudp_send`] (единое; [`VmessXudpSendHalf`]
+    /// делегирует в него же).
     pub async fn send(&mut self, port: u16, dest: &Address, payload: &[u8]) -> Result<()> {
-        let frame = if self.request_written {
-            xudp::encode_keep_frame(port, dest, payload)?
-        } else {
-            xudp::encode_first_frame(port, dest, &self.global_id, payload)?
-        };
-        self.request_written = true;
-        let mut wire = Vec::new();
-        self.state.writer.write(&frame, &mut self.rng, &mut wire)?;
-        self.stream.write_all(&wire).await.map_err(io_to_error)?;
-        self.stream.flush().await.map_err(io_to_error)?;
-        Ok(())
+        xudp_send(
+            &mut self.stream,
+            &mut self.state.writer,
+            &mut self.rng,
+            &mut self.xudp,
+            port,
+            dest,
+            payload,
+        )
+        .await
     }
 
     /// Receive the next server datagram `(Option<(port, source)>, payload)`.
     ///
     /// `StatusEnd` surfaces as [`ErrorKind::Eof`]; keep-alive and data-less
     /// frames are skipped transparently.
+    ///
+    /// M-16б: тело — [`xudp_recv`] (единое; [`VmessXudpRecvHalf`]
+    /// делегирует в него же).
     pub async fn recv(&mut self) -> Result<(Option<(u16, Address)>, Vec<u8>)> {
-        loop {
-            // Try to parse a frame from the accumulated stream buffer.
-            loop {
-                if self.stream_pos >= self.stream_buf.len() {
-                    break;
-                }
-                match xudp::decode_server_frame(&self.stream_buf, self.stream_pos) {
-                    Ok((consumed, FrameEvent::Datagram { address, payload })) => {
-                        self.stream_pos += consumed;
-                        self.compact();
-                        return Ok((address, payload));
-                    }
-                    Ok((consumed, FrameEvent::End)) => {
-                        self.stream_pos += consumed;
-                        self.eof = true;
-                        self.compact();
-                        return Err(Error::new(ErrorKind::Eof, "xudp session ended"));
-                    }
-                    Ok((consumed, FrameEvent::Skipped)) => {
-                        self.stream_pos += consumed;
-                        continue;
-                    }
-                    Err(e) if e.kind() == ErrorKind::Truncated => break,
-                    Err(e) => return Err(e),
-                }
-            }
-            if self.eof {
-                return Err(Error::new(ErrorKind::Eof, "xudp session closed"));
-            }
-            ensure_reader(&mut self.stream, &mut self.state).await?;
-            let mut raw = vec![0u8; crate::READ_CHUNK_SIZE];
-            let n = match self.stream.read(&mut raw).await.map_err(io_to_error)? {
-                0 => {
-                    self.eof = true;
-                    continue;
-                }
-                n => n,
-            };
-            let reader = self
-                .state
-                .reader
-                .as_mut()
-                .expect("reader established by ensure_reader");
-            let out = reader.feed(&raw[..n])?;
-            for c in out.chunks {
-                self.stream_buf.extend_from_slice(&c);
-            }
-            if out.eof {
-                self.eof = true;
-            }
-        }
+        xudp_recv(
+            &mut self.stream,
+            &self.state.ctx,
+            &mut self.state.reader,
+            &mut self.stream_buf,
+            &mut self.stream_pos,
+            &mut self.eof,
+        )
+        .await
     }
 
-    fn compact(&mut self) {
-        if self.stream_pos > 0 {
-            self.stream_buf.drain(..self.stream_pos);
-            self.stream_pos = 0;
-        }
+    /// Расщепить сессию на НЕЗАВИСИМые send/recv-половины (M-16б —
+    /// дисциплина [`VmessUdpSession::split`]; тела — [`xudp_send`]/
+    /// [`xudp_recv`]).
+    pub fn split(self) -> (VmessXudpSendHalf<S, R>, VmessXudpRecvHalf<S>) {
+        let (read_stream, write_stream) = tokio::io::split(self.stream);
+        let VmessXudpSession {
+            stream: _,
+            state,
+            rng,
+            xudp,
+            stream_buf,
+            stream_pos,
+            eof,
+        } = self;
+        let SessionState {
+            writer,
+            ctx,
+            reader,
+        } = state;
+        (
+            VmessXudpSendHalf {
+                stream: write_stream,
+                writer,
+                rng,
+                xudp,
+            },
+            VmessXudpRecvHalf {
+                stream: read_stream,
+                ctx,
+                reader,
+                stream_buf,
+                stream_pos,
+                eof,
+            },
+        )
+    }
+}
+
+/// Send-половина расщеплённой [`VmessXudpSession`] (M-16б).
+pub struct VmessXudpSendHalf<S, R> {
+    stream: tokio::io::WriteHalf<S>,
+    writer: BodyWriter,
+    rng: R,
+    xudp: XudpSendState,
+}
+
+/// Recv-половина расщеплённой [`VmessXudpSession`] (M-16б).
+pub struct VmessXudpRecvHalf<S> {
+    stream: tokio::io::ReadHalf<S>,
+    ctx: ResponseContext,
+    reader: Option<BodyReader>,
+    stream_buf: Vec<u8>,
+    stream_pos: usize,
+    eof: bool,
+}
+
+impl<S, R> VmessXudpSendHalf<S, R>
+where
+    S: AsyncWrite + Unpin,
+    R: Rng,
+{
+    /// Отправить одну датаграмму XUDP-фреймом (семантика сессии —
+    /// [`VmessXudpSession::send`]).
+    pub async fn send(&mut self, port: u16, dest: &Address, payload: &[u8]) -> Result<()> {
+        xudp_send(
+            &mut self.stream,
+            &mut self.writer,
+            &mut self.rng,
+            &mut self.xudp,
+            port,
+            dest,
+            payload,
+        )
+        .await
+    }
+}
+
+impl<S> VmessXudpRecvHalf<S>
+where
+    S: AsyncRead + Unpin,
+{
+    /// Принять следующую сервер-датаграмму (семантика сессии —
+    /// [`VmessXudpSession::recv`]).
+    pub async fn recv(&mut self) -> Result<(Option<(u16, Address)>, Vec<u8>)> {
+        xudp_recv(
+            &mut self.stream,
+            &self.ctx,
+            &mut self.reader,
+            &mut self.stream_buf,
+            &mut self.stream_pos,
+            &mut self.eof,
+        )
+        .await
     }
 }
 
@@ -946,5 +1485,198 @@ mod tests {
         let dbg = format!("{client:?}");
         assert!(dbg.contains("<redacted>"), "{dbg}");
         assert!(dbg.contains("alter_id"), "{dbg}");
+    }
+
+    // -- M-16б (паритет-программа): сплит-половины ---------------------------
+    //
+    // Сессии конструируются НАПРУМУЮ (без хендшейка): тело теста —
+    // синтетическое состояние (security 5 = none, option 0 — тело
+    // сырого пропускания в оба направления) + тест-«сервер», который
+    // выдаёт ответ-заголовок и эхо-возвращает байты. XUDP-половины
+    // не покрыты здесь: сервер-сторона требует декодера клиент-фреймов
+    // (вне объёма кодека) — паритет подтверждается общим телом
+    // (`xudp_send`/`xudp_recv`) + interop-гейтом реального Xray.
+
+    /// Синтетическое состояние сессии для тестов сплита.
+    fn synthetic_state(
+        request_key: [u8; 16],
+        request_nonce: [u8; 16],
+        response_header: u8,
+    ) -> SessionState {
+        SessionState {
+            writer: BodyWriter::new(
+                5,
+                0,
+                &request_key,
+                &request_nonce,
+                &request_key,
+                &request_nonce,
+            )
+            .expect("writer"),
+            ctx: ResponseContext {
+                legacy: false,
+                security: 5,
+                option: 0,
+                request_key,
+                request_nonce,
+                response_header,
+            },
+            reader: None,
+        }
+    }
+
+    /// Выдать ответ-заголовок как референс-сервер (AEAD-путь):
+    /// `sealedLen(18) ‖ sealedHeader(4+16)`, открытое —
+    /// `[response_header, option, 0, 0]`.
+    async fn write_response_header<W>(
+        stream: &mut W,
+        request_key: &[u8; 16],
+        request_nonce: &[u8; 16],
+        response_header: u8,
+        option: u8,
+    ) where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncWriteExt;
+        let (response_key, response_nonce) = kdf::aead_response_keys(request_key, request_nonce);
+        let len_key = &kdf::kdf(&response_key, SALT_RESP_HEADER_LEN_KEY, &[])[..16];
+        let len_nonce = &kdf::kdf(&response_nonce, SALT_RESP_HEADER_LEN_IV, &[])[..12];
+        let len_seal = crate::crypto::aead_seal(
+            AeadAlgorithm::Aes128Gcm,
+            len_key,
+            len_nonce,
+            &[],
+            &(4u16).to_be_bytes(),
+        )
+        .expect("len seal");
+        let hdr_key = &kdf::kdf(&response_key, SALT_RESP_HEADER_PAYLOAD_KEY, &[])[..16];
+        let hdr_nonce = &kdf::kdf(&response_nonce, SALT_RESP_HEADER_PAYLOAD_IV, &[])[..12];
+        let plain = [response_header, option, 0, 0];
+        let hdr_seal =
+            crate::crypto::aead_seal(AeadAlgorithm::Aes128Gcm, hdr_key, hdr_nonce, &[], &plain)
+                .expect("hdr seal");
+        stream.write_all(&len_seal).await.expect("len seal");
+        stream.write_all(&hdr_seal).await.expect("hdr seal");
+        stream.flush().await.expect("flush");
+    }
+
+    /// Тест-«сервер»: ответ-заголовок + сырое эхо (прочитанное —
+    /// обратно), до закрытия клиентом.
+    async fn echo_server<S>(
+        mut stream: S,
+        request_key: [u8; 16],
+        request_nonce: [u8; 16],
+        response_header: u8,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        write_response_header(
+            &mut stream,
+            &request_key,
+            &request_nonce,
+            response_header,
+            0,
+        )
+        .await;
+        let mut buf = vec![0u8; 65_536];
+        loop {
+            match stream.read(&mut buf).await.expect("server read") {
+                0 => break,
+                n => {
+                    stream.write_all(&buf[..n]).await.expect("server echo");
+                    stream.flush().await.expect("server flush");
+                }
+            }
+        }
+    }
+
+    const SPLIT_KEY: [u8; 16] = [0xA5; 16];
+    const SPLIT_NONCE: [u8; 16] = [0x5C; 16];
+    const SPLIT_HEADER: u8 = 0x07;
+
+    #[tokio::test]
+    async fn tcp_split_halves_round_trip() {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let session = VmessTcpSession {
+            stream: client_stream,
+            state: synthetic_state(SPLIT_KEY, SPLIT_NONCE, SPLIT_HEADER),
+            rng: OsRng,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            eof: false,
+        };
+        let server = tokio::spawn(echo_server(
+            server_stream,
+            SPLIT_KEY,
+            SPLIT_NONCE,
+            SPLIT_HEADER,
+        ));
+        let (mut reader, mut writer) = session.split();
+        writer
+            .write(b"vmess-split-echo")
+            .await
+            .expect("write via half");
+        let mut got = Vec::new();
+        while got.len() < b"vmess-split-echo".len() {
+            let mut tmp = [0u8; 32];
+            let n = reader.read(&mut tmp).await.expect("read via half");
+            assert!(n > 0, "unexpected EOF");
+            got.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(got, b"vmess-split-echo");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_split_halves_round_trip() {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let session = VmessUdpSession {
+            stream: client_stream,
+            state: synthetic_state(SPLIT_KEY, SPLIT_NONCE, SPLIT_HEADER),
+            rng: OsRng,
+            pending: Vec::new(),
+            eof: false,
+        };
+        let server = tokio::spawn(echo_server(
+            server_stream,
+            SPLIT_KEY,
+            SPLIT_NONCE,
+            SPLIT_HEADER,
+        ));
+        let (mut sender, mut receiver) = session.split();
+        sender.send(b"datagram-1").await.expect("send via half");
+        let got = receiver.recv().await.expect("recv via half");
+        assert_eq!(got, b"datagram-1");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn packet_addr_split_halves_round_trip() {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let session = VmessPacketAddrSession {
+            stream: client_stream,
+            state: synthetic_state(SPLIT_KEY, SPLIT_NONCE, SPLIT_HEADER),
+            rng: OsRng,
+            pending: Vec::new(),
+            eof: false,
+        };
+        let server = tokio::spawn(echo_server(
+            server_stream,
+            SPLIT_KEY,
+            SPLIT_NONCE,
+            SPLIT_HEADER,
+        ));
+        let (mut sender, mut receiver) = session.split();
+        let dest = Address::V4([127, 0, 0, 1]);
+        sender
+            .send(443, &dest, b"pa-payload")
+            .await
+            .expect("send via half");
+        let (port, addr, payload) = receiver.recv().await.expect("recv via half");
+        assert_eq!(port, 443);
+        assert_eq!(addr, dest);
+        assert_eq!(payload, b"pa-payload");
+        server.abort();
     }
 }

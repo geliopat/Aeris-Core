@@ -107,6 +107,12 @@ aeris-vless = { version = "=0.1.0", path = "../aeris-vless" }
 # графе через aeris-connect; ПОВЫШЕНИЕ из транзитивных: граф НЕ
 # растёт, --locked цел, ациклично.
 aeris-shadowsocks2022 = { version = "=0.1.0", path = "../aeris-shadowsocks2022" }
+# M-16б (паритет-программа): половины сплита VMess-сессий
+# (`VmessTcpReadHalf`/`VmessTcpWriteHalf`/UDP-половины) + `Address`
+# носит VMess-диалер `vmess_dialer` (прецедент aeris-shadowsocks2022
+# выше). Workspace path pin — узел живёт в графе через aeris-connect;
+# ПОВЫШЕНИЕ из транзитивных: граф НЕ растёт, --locked цел, ациклично.
+aeris-vmess = { version = "=0.1.0", path = "../aeris-vmess" }
 # C8/12-50C: нодная обёртка sing-mux — прод-консумпция WG-пула
 # `carrier_dialer` (типы `session::Stream`/`BoxStreamFuture` +
 # константы PLACEHOLDER underlying-диала). Workspace path pin — узел

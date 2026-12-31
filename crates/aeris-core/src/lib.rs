@@ -317,8 +317,10 @@ pub mod node_composition;
 // (классический Shadowsocks + ss2022) — носитель TUN-пайплайна
 // (диспетч-форма `SsTunDialer`) + роутер-композиция носителей
 // (`CompositionDialer`: имя ноды → SS-реестр либо несущий vless+WG).
+// M-16б: третий носитель роутера — VMess (`VmessTunDialer`).
 pub mod composition_dialer;
 pub mod ss_dialer;
+pub mod vmess_dialer;
 // 12-17-iv (стадия 4, WG/AWG): композитный диалер «vless + WG-ноги»
 // для TUN-пайплайна — WG-нога подключается лениво при первом диале
 // (кэш — мультипуть 12-17-ii); WG — IPv4 only (типизированный отказ

@@ -4,18 +4,21 @@
 //!
 //! # Shape
 //!
-//! [`CompositionDialer`] — два носителя под одним [`ProxyDialer`]-
-//! контрактом:
+//! [`CompositionDialer`] — носители под одним [`ProxyDialer`]-
+//! контрактом (M-16а — два; M-16б — третий):
 //!
 //! * [`SsTunDialer`] — SS-семейство (классический Shadowsocks +
 //!   ss2022; реестры раскладывает композиция `node_composition`);
+//! * [`VmessTunDialer`] — VMess (M-16б; реестр `vmess_nodes`
+//!   композиции);
 //! * [`CarrierDialer`] — несущий композит vless + WG-ноги
 //!   (прежняя прод-форма; не изменён).
 //!
 //! Диспетч — по ПРИНАДЛЕЖНОСТИ имени: имя в SS-реестре → SS-носитель,
-//! иначе → несущий. Реестры ДИСКРЕТНЫ (композиция кладёт запись
-//! `proxies[]` в РОВНО ОДИН носитель; ss+`dialer-proxy`/ss+`smux` —
-//! ОТЛОЖЕНЫ на композиции, [`DeferredReason`](crate::node_composition::
+//! иначе в VMess-реестре → VMess-носитель, иначе → несущий. Реестры
+//! ДИСКРЕТНЫ (композиция кладёт запись `proxies[]` в РОВНО ОДИН
+//! носитель; ss/vmess+`dialer-proxy`/ss/vmess+`smux` — ОТЛОЖЕНЫ на
+//! композиции, [`DeferredReason`](crate::node_composition::
 //! DeferredReason)), поэтому пересечения имён невозможны по
 //! конструкции — скрытых приоритетов нет.
 //!
@@ -38,21 +41,25 @@ use crate::dns_endpoint_router::{PollDatagram, PollSession};
 use crate::ss_dialer::SsTunDialer;
 use crate::tun_bridge::{BridgeTcpSession, BridgeUdpSession};
 use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
+use crate::vmess_dialer::VmessTunDialer;
 use std::io;
 use std::net::IpAddr;
 
 /// Роутер носителей по имени ноды (решение М-16-0(1)).
 pub struct CompositionDialer {
     ss: SsTunDialer,
+    /// VMess-носитель (M-16б — паритет-программа).
+    vmess: VmessTunDialer,
     carrier: CarrierDialer,
 }
 
 impl CompositionDialer {
-    /// Роутер над SS-носителем и несущим композитом (реестры
-    /// ДИСКРЕТНЫ — композиция; приоритеты не нужны).
+    /// Роутер над SS-носителем, VMess-носителем (M-16б) и несущим
+    /// композитом (реестры ДИСКРЕТНЫ — композиция; приоритеты не
+    /// нужны).
     #[must_use]
-    pub fn new(ss: SsTunDialer, carrier: CarrierDialer) -> Self {
-        Self { ss, carrier }
+    pub fn new(ss: SsTunDialer, vmess: VmessTunDialer, carrier: CarrierDialer) -> Self {
+        Self { ss, vmess, carrier }
     }
 
     /// Принадлежит ли имя SS-носителю (диагностика/тесты —
@@ -61,6 +68,13 @@ impl CompositionDialer {
     pub fn owns_ss(&self, proxy: &str) -> bool {
         self.ss.has_node(proxy)
     }
+
+    /// Принадлежит ли имя VMess-носителю (M-16б; диагностика/тесты —
+    /// диспетч-форма).
+    #[must_use]
+    pub fn owns_vmess(&self, proxy: &str) -> bool {
+        self.vmess.has_node(proxy)
+    }
 }
 
 /// TCP-сессия композитного роутера (enum носителей — делегирование;
@@ -68,6 +82,8 @@ impl CompositionDialer {
 pub enum CompositionTcpSession {
     /// SS-мостовая сессия (носитель [`SsTunDialer`]).
     Ss(BridgeTcpSession),
+    /// VMess-мостовая сессия (носитель [`VmessTunDialer`], M-16б).
+    Vmess(BridgeTcpSession),
     /// Сессия несущего композита (носитель [`CarrierDialer`]).
     Carrier(CarrierTcpSession),
 }
@@ -75,7 +91,9 @@ pub enum CompositionTcpSession {
 impl TcpProxySession for CompositionTcpSession {
     fn write_payload(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
-            Self::Ss(session) => session.write_payload(buf),
+            // SS и VMess — один мост-продукт (`BridgeTcpSession`):
+            // делегирование без дублирования (AGENTS §3).
+            Self::Ss(session) | Self::Vmess(session) => session.write_payload(buf),
             // Явная квалификация: у `CarrierTcpSession` ЕСТЬ и
             // поллинг-контракт роутера (одинаковые имена методов).
             Self::Carrier(session) => {
@@ -86,7 +104,7 @@ impl TcpProxySession for CompositionTcpSession {
 
     fn read_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Ss(session) => session.read_response(buf),
+            Self::Ss(session) | Self::Vmess(session) => session.read_response(buf),
             Self::Carrier(session) => {
                 <CarrierTcpSession as TcpProxySession>::read_response(session, buf)
             }
@@ -98,6 +116,8 @@ impl TcpProxySession for CompositionTcpSession {
 pub enum CompositionUdpSession {
     /// SS-мостовой путь (носитель [`SsTunDialer`]).
     Ss(BridgeUdpSession),
+    /// VMess-мостовой путь (носитель [`VmessTunDialer`], M-16б).
+    Vmess(BridgeUdpSession),
     /// Путь несущего композита (носитель [`CarrierDialer`]).
     Carrier(CarrierUdpSession),
 }
@@ -105,7 +125,8 @@ pub enum CompositionUdpSession {
 impl UdpProxySession for CompositionUdpSession {
     fn send_payload(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
-            Self::Ss(session) => session.send_payload(buf),
+            // Дисциплина делегирования — см. [`CompositionTcpSession`].
+            Self::Ss(session) | Self::Vmess(session) => session.send_payload(buf),
             // Явная квалификация — см. [`CompositionTcpSession`].
             Self::Carrier(session) => {
                 <CarrierUdpSession as UdpProxySession>::send_payload(session, buf)
@@ -115,7 +136,7 @@ impl UdpProxySession for CompositionUdpSession {
 
     fn recv_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Ss(session) => session.recv_response(buf),
+            Self::Ss(session) | Self::Vmess(session) => session.recv_response(buf),
             Self::Carrier(session) => {
                 <CarrierUdpSession as UdpProxySession>::recv_response(session, buf)
             }
@@ -158,6 +179,13 @@ impl ProxyDialer for CompositionDialer {
                 self.ss.dial_tcp(proxy, dst_ip, dst_port)?,
             ));
         }
+        // VMess-носитель (M-16б): ветка ДИСКРЕТНА (реестры раздельны —
+        // композиция); имя вне обоих — отказ носителя (fail-closed).
+        if self.vmess.has_node(proxy) {
+            return Ok(CompositionTcpSession::Vmess(
+                self.vmess.dial_tcp(proxy, dst_ip, dst_port)?,
+            ));
+        }
         Ok(CompositionTcpSession::Carrier(
             self.carrier.dial_tcp(proxy, dst_ip, dst_port)?,
         ))
@@ -172,6 +200,12 @@ impl ProxyDialer for CompositionDialer {
         if self.ss.has_node(proxy) {
             return Ok(CompositionUdpSession::Ss(
                 self.ss.dial_udp(proxy, dst_ip, dst_port)?,
+            ));
+        }
+        // Дисциплина веток — см. [`ProxyDialer::dial_tcp`].
+        if self.vmess.has_node(proxy) {
+            return Ok(CompositionUdpSession::Vmess(
+                self.vmess.dial_udp(proxy, dst_ip, dst_port)?,
             ));
         }
         Ok(CompositionUdpSession::Carrier(
@@ -232,6 +266,20 @@ mod tests {
         })
     }
 
+    /// VMess-запись (минимальная валидная форма парсера — прецедент
+    /// фикстур `node_composition`; M-16б).
+    fn vmess_entry(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "vmess",
+            "server": "127.0.0.1",
+            "port": 8443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "cipher": "auto",
+            "tls": true,
+        })
+    }
+
     /// Диспетч-форма: имя → носитель (дискретность реестров —
     /// запись попадает в РОВНО один; переключений нет).
     #[test]
@@ -239,38 +287,41 @@ mod tests {
         let doc = document(serde_json::json!([
             ss_classic_entry("ss-old"),
             ss2022_entry("ss-new"),
+            vmess_entry("vm"),
             vless_entry("vl"),
         ]));
         let composition = compose_nodes(&doc).expect("композиция");
-        // Реестры дискретны: три имени — три носителя.
+        // Реестры дискретны: четыре имени — три носителя.
         let ss_templates = composition.ss_nodes();
         assert!(ss_templates.contains_key("ss-old"));
         assert!(ss_templates.contains_key("ss-new"));
         assert!(!ss_templates.contains_key("vl"));
         assert!(composition.nodes().contains_key("vl"));
+        // M-16б: VMess-реестр дискретен (имя НЕ попадает в SS/vless).
+        assert!(composition.vmess_nodes().contains_key("vm"));
+        assert!(!composition.vmess_nodes().contains_key("ss-old"));
+        assert!(!composition.nodes().contains_key("vm"));
 
-        let templates = ss_templates.clone();
+        let runtime = tokio::runtime::Runtime::new().expect("рантайм");
         let dialer = CompositionDialer::new(
             SsTunDialer::from_templates(
-                tokio::runtime::Runtime::new()
-                    .expect("рантайм")
-                    .handle()
-                    .clone(),
-                templates,
+                runtime.handle().clone(),
+                composition.ss_nodes().clone(),
+                aeris_connect::default_transport().expect("транспорт"),
+                None,
+                None,
+            ),
+            crate::vmess_dialer::VmessTunDialer::new(
+                runtime.handle().clone(),
+                composition.vmess_nodes().clone(),
                 aeris_connect::default_transport().expect("транспорт"),
                 None,
                 None,
             ),
             crate::carrier_dialer::CarrierDialer::new(
-                tokio::runtime::Runtime::new()
-                    .expect("рантайм")
-                    .handle()
-                    .clone(),
+                runtime.handle().clone(),
                 crate::tun_bridge::VlessTunDialer::new(
-                    tokio::runtime::Runtime::new()
-                        .expect("рантайм")
-                        .handle()
-                        .clone(),
+                    runtime.handle().clone(),
                     composition.nodes().clone(),
                     aeris_connect::default_transport().expect("транспорт"),
                     std::sync::Arc::new(
@@ -285,7 +336,9 @@ mod tests {
         );
         assert!(dialer.owns_ss("ss-old"));
         assert!(dialer.owns_ss("ss-new"));
-        assert!(!dialer.owns_ss("vl"));
+        assert!(dialer.owns_vmess("vm"));
+        assert!(!dialer.owns_vmess("vl"));
+        assert!(!dialer.owns_ss("vm"));
     }
 
     /// Имя вне обоих носителей — честный «unknown proxy» (скрытых
@@ -299,6 +352,13 @@ mod tests {
             SsTunDialer::from_templates(
                 runtime.handle().clone(),
                 composition.ss_nodes().clone(),
+                aeris_connect::default_transport().expect("транспорт"),
+                None,
+                None,
+            ),
+            crate::vmess_dialer::VmessTunDialer::new(
+                runtime.handle().clone(),
+                composition.vmess_nodes().clone(),
                 aeris_connect::default_transport().expect("транспорт"),
                 None,
                 None,
