@@ -283,6 +283,18 @@ impl ProxyDialer for CarrierDialer {
         // base.go:212-215): внешняя нода диалится поверх сессии
         // несущего (протокольный стек — ПОВЕРХ нет-сокета несущего).
         if let Some(carrier) = self.vless_carriers.get(proxy).cloned() {
+            // 12-50B P6: внешний `smux` консумируется каскадным
+            // пулом — underlying-фабрика порождает НОВУЮ цепочку
+            // (несущий + стек внешней ноды) на каждую сессию
+            // (паритет: каждая mux-сессия = новый диал через
+            // цепочку). Границы (WG-несущее / вложенный smux
+            // несущего) — честный отказ существующим путём.
+            if self.vless.cascade_smux_applicable(proxy, &carrier, false) {
+                return Ok(CarrierTcpSession::Vless(
+                    self.vless
+                        .dial_tcp_cascade_smux(proxy, &carrier, dst_ip, dst_port)?,
+                ));
+            }
             let stream = self.resolve_carrier_stream(proxy, &carrier)?;
             return Ok(CarrierTcpSession::Vless(
                 self.vless
@@ -311,6 +323,17 @@ impl ProxyDialer for CarrierDialer {
         // внешней ноды — поверх стрима несущего (нижний `net.Conn` —
         // из `proxydialer`, сессия — поверх; паритет mihomo).
         if let Some(carrier) = self.vless_carriers.get(proxy).cloned() {
+            // 12-50B P6: внешний `smux` (НЕ `only-tcp`) консумируется
+            // каскадным пулом — UDP-стрим фреймится в mux-стрим
+            // цепочки (паритет `ListenPacketContext`); `only-tcp` —
+            // UDP-ассоциация едет carried-путём (паритет
+            // `singmux.go:49-52`: при `onlyTcp` — в адаптер ноды).
+            if self.vless.cascade_smux_applicable(proxy, &carrier, true) {
+                return Ok(CarrierUdpSession::Vless(
+                    self.vless
+                        .dial_udp_cascade_smux(proxy, &carrier, dst_ip, dst_port)?,
+                ));
+            }
             let stream = self.resolve_carrier_stream(proxy, &carrier)?;
             return Ok(CarrierUdpSession::Vless(
                 self.vless

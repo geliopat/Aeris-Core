@@ -682,8 +682,8 @@ impl UdpProxySession for BridgeUdpSession {
 /// alive — the documented boundary above) and dials through the
 /// connect layer (`connect_node` / `connect_node_udp`). C8 (срез
 /// 12-41d): ноды с активным `smux`-блоком диалются через нодный пул
-/// sing-mux ([`SmuxDialer`]); каскадные пути + `smux` — честный
-/// отказ (дом решения — док `aeris_connect::smux`).
+/// sing-mux ([`SmuxDialer`]); каскадный путь + `smux` — КОНСУМИРУЕТСЯ
+/// пулом цепочки (срез 12-50B; границы — док `aeris_connect::smux`).
 pub struct VlessTunDialer {
     handle: Handle,
     /// The proxy-name → node-template map (the composition builds it
@@ -836,6 +836,158 @@ impl VlessTunDialer {
         Ok(Arc::clone(guard.entry(proxy.to_owned()).or_insert(dialer)))
     }
 
+    /// Каскадный пул sing-mux (срез 12-50B P6): ВНЕШНЯЯ нода с
+    /// активным `smux` поверх vless-несущего — пул, чья
+    /// underlying-фабрика порождает НОВУЮ цепочку на каждую сессию
+    /// ([`SmuxDialer::new_cascade`]; паритет: каждая mux-сессия =
+    /// новый диал через цепочку). Реестр — тот же `smux_pools`
+    /// (дисциплина C8), ключ — `cascade:{proxy}` (префикс: имя ноды
+    /// может нести и ПРЯМОЙ пул — коллизий ключей нет).
+    ///
+    /// # Errors
+    /// Неизвестный прокси/несущий; блок не активен; несущее СО
+    /// СВОИМ активным `smux` (вложенный пул — НЕ консумируется,
+    /// граница док-модуля `aeris_connect::smux`); отказ сборки пула;
+    /// отравление реестра.
+    fn cascade_smux_dialer(
+        &self,
+        proxy: &str,
+        carrier: &str,
+        spec: &NodeSpec,
+    ) -> io::Result<Arc<SmuxDialer>> {
+        let options = spec
+            .smux
+            .as_ref()
+            .filter(|options| options.enabled)
+            .ok_or_else(|| {
+                io::Error::other(format!("proxy {proxy}: the smux block is not enabled"))
+            })?
+            .clone();
+        let carrier_spec =
+            self.nodes.get(carrier).cloned().ok_or_else(|| {
+                io::Error::other(format!("unknown dialer-proxy carrier: {carrier}"))
+            })?;
+        // Граница (задокументирована, док `aeris_connect::smux`):
+        // вложенный пул (несущее со своим `smux`) — НЕ консумируется
+        // каскадной фабрикой; ЧЕСТНЫЙ отказ (AEONS).
+        if smux_active(&carrier_spec) {
+            return Err(io::Error::other(format!(
+                "proxy {proxy}: the nested smux (carrier '{carrier}' with its own smux block) is not consumed by the cascade pool (slice 12-50B boundary)"
+            )));
+        }
+        // TLS-конфиги обеих нод — ДО лока реестра (сборка может
+        // диалиться ECH-резолвом: лок НЕ держится через точки
+        // ожидания — дисциплина C8).
+        let tls_outer = self.tls_for(proxy, spec)?;
+        let tls_carrier = self.tls_for(carrier, &carrier_spec)?;
+        let key = format!("cascade:{proxy}");
+        let mut guard = self
+            .smux_pools
+            .lock()
+            .map_err(|_| io::Error::other("the smux pool registry is poisoned"))?;
+        if let Some(existing) = guard.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        let dialer = Arc::new(
+            SmuxDialer::new_cascade(
+                spec,
+                &carrier_spec,
+                &self.transport,
+                &tls_outer,
+                &tls_carrier,
+                &options,
+            )
+            .map_err(|err| io::Error::other(err.to_string()))?,
+        );
+        // Дисциплина гонки: второй вставивший сохраняет ПЕРВЫЙ.
+        Ok(Arc::clone(guard.entry(key).or_insert(dialer)))
+    }
+
+    /// Применим ли каскадный smux паре (внешняя, несущее) —
+    /// маршрутизация [`crate::carrier_dialer::CarrierDialer`]
+    /// (срез 12-50B): `smux` внешней ноды АКТИВЕН + несущее —
+    /// vless-нода без своего `smux` (граница вложенности — док
+    /// `aeris_connect::smux`) + для `udp` — НЕ `only-tcp` (паритет
+    /// `singmux.go:49-52`: `onlyTcp` → UDP-ассоциация в адаптер —
+    /// carried-путь).
+    #[must_use]
+    pub fn cascade_smux_applicable(&self, proxy: &str, carrier: &str, udp: bool) -> bool {
+        let Some(outer) = self.nodes.get(proxy) else {
+            return false;
+        };
+        let Some(carrier_spec) = self.nodes.get(carrier) else {
+            return false;
+        };
+        let Some(options) = outer.smux.as_ref().filter(|options| options.enabled) else {
+            return false;
+        };
+        if udp && options.only_tcp {
+            return false;
+        }
+        !smux_active(carrier_spec)
+    }
+
+    /// UDP-мост поверх каскадного пула (срез 12-50B) — UDP-стрим
+    /// фреймится в mux-стрим цепочки (паритет
+    /// `SingMux::ListenPacketContext` без `onlyTcp`).
+    ///
+    /// # Panics
+    ///
+    /// `block_on` — легален только из НЕворкер-потока (дом-граница
+    /// решения 7: памп пайплайна — выделенный std::thread).
+    pub fn dial_udp_cascade_smux(
+        &self,
+        proxy: &str,
+        carrier: &str,
+        dst_ip: IpAddr,
+        dst_port: u16,
+    ) -> io::Result<BridgeUdpSession> {
+        let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        let dialer = self.cascade_smux_dialer(proxy, carrier, &spec)?;
+        let stream = self
+            .handle
+            .block_on(dialer.dial_udp(&spec.target))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let (reader, writer) = stream.split();
+        let (bridge, uplink_task, downlink_task) =
+            spawn_udp_bridge(&self.handle, reader, writer, self.queue_depth);
+        // Производственная дисциплина: задачи детачатся.
+        drop((uplink_task, downlink_task));
+        Ok(bridge)
+    }
+
+    /// Каскадный TCP-диал ВНЕШНЕЙ ноды с `smux` (срез 12-50B):
+    /// пул, чья underlying-фабрика порождает НОВУЮ цепочку
+    /// (несущий + стек внешней ноды) на каждую сессию — паритет
+    /// «каждая mux-сессия = новый диал через цепочку». REAL-цель
+    /// едет в первом `StreamRequest` (топология док-модуля
+    /// `aeris_connect::smux`).
+    ///
+    /// # Panics
+    ///
+    /// `block_on` — легален только из НЕворкер-потока (дом-граница
+    /// решения 7: памп пайплайна — выделенный std::thread).
+    pub fn dial_tcp_cascade_smux(
+        &self,
+        proxy: &str,
+        carrier: &str,
+        dst_ip: IpAddr,
+        dst_port: u16,
+    ) -> io::Result<BridgeTcpSession> {
+        let spec = self.spec_for(proxy, dst_ip, dst_port)?;
+        let dialer = self.cascade_smux_dialer(proxy, carrier, &spec)?;
+        let stream = self
+            .handle
+            .block_on(dialer.dial_tcp(&spec.target))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let (reader, writer) = stream.split();
+        let (bridge, uplink_task, downlink_task) =
+            spawn_tcp_bridge(&self.handle, reader, writer, self.queue_depth);
+        // Производственная дисциплина: задачи детачатся.
+        drop((uplink_task, downlink_task));
+        Ok(bridge)
+    }
+
     /// UDP-мост поверх нодного пула sing-mux (C8) — общее тело
     /// [`ProxyDialer::dial_udp`] и [`Self::dial_udp_to`] (таргет
     /// уже выставлен вызывающим сторонам).
@@ -948,14 +1100,14 @@ impl VlessTunDialer {
             host: host.to_owned(),
             port,
         };
-        // C8-граница: обёртка sing-mux и каскадный путь
-        // несовместимы (пул требует underlying-фабрику уровня ноды;
-        // каскадный стрим — на каждый диал) — ЧЕСТНЫЙ отказ (AEONS:
-        // тихая инертность недопустима; дом решения — док
-        // `aeris_connect::smux`).
+        // C8-граница (срез 12-50B): несущее СО своим активным
+        // `smux`-блоком — ЧЕСТНЫЙ отказ: вложенные пулы каскадной
+        // фабрикой НЕ консумируются (граница док-модуля
+        // `aeris_connect::smux`; снятие — отдельный подрез).
+        // AEONS: тихая инертность недопустима.
         if smux_active(&spec) {
             return Err(io::Error::other(format!(
-                "proxy {proxy}: the smux wrapper is incompatible with the cascade dial (slice 12-41d boundary)"
+                "proxy {proxy}: the carrier with its own smux block is not consumed by the cascade factory (nested pools are a separate slice boundary)"
             )));
         }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
@@ -1008,12 +1160,15 @@ impl VlessTunDialer {
         carrier: impl aeris_connect::CarriedStream,
     ) -> io::Result<BridgeTcpSession> {
         let spec = self.spec_for(proxy, dst_ip, dst_port)?;
-        // C8-граница: каскад + `smux` — ЧЕСТНЫЙ отказ (тихая
-        // инертность недопустима — AEONS; дом решения — док
-        // `aeris_connect::smux`).
+        // C8-граница (срез 12-50B): внешний `smux` консумируется
+        // каскадным пулом ([`Self::dial_tcp_cascade_smux`] —
+        // маршрутизация `CarrierDialer`); отказ здесь — ЗАЩИТА В
+        // ГЛУБИНУ (прямой вызов generic-карриед-метода с активным
+        // `smux` — путь мимо пула; точка входа каскадного smux —
+        // `dial_tcp_cascade_smux`).
         if smux_active(&spec) {
             return Err(io::Error::other(format!(
-                "proxy {proxy}: the smux wrapper is incompatible with the cascade dial (slice 12-41d boundary)"
+                "proxy {proxy}: the smux wrapper rides the cascade pool (dial_tcp_cascade_smux); the plain carried dial refuses the smux shape (defense in depth)"
             )));
         }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
@@ -1047,12 +1202,20 @@ impl VlessTunDialer {
         carrier: impl aeris_connect::CarriedStream,
     ) -> io::Result<BridgeUdpSession> {
         let spec = self.spec_for(proxy, dst_ip, dst_port)?;
-        // C8-граница: каскад + `smux` — ЧЕСТНЫЙ отказ (тихая
-        // инертность недопустима — AEONS; дом решения — док
-        // `aeris_connect::smux`).
-        if smux_active(&spec) {
+        // C8-граница (срез 12-50B): внешний `smux` консумируется
+        // каскадным пулом ([`Self::dial_udp_cascade_smux`] —
+        // маршрутизация `CarrierDialer`); ИСКЛЮЧЕНИЕ `only-tcp` —
+        // UDP-ассоциация едет carried-путём (паритет
+        // `singmux.go:49-52`: `ListenPacketContext` при `onlyTcp`
+        // уходит в адаптер ноды). Отказ — только для НЕ-only-tcp
+        // формы (защита в глубину: путовый путь — точка входа).
+        if spec
+            .smux
+            .as_ref()
+            .is_some_and(|options| options.enabled && !options.only_tcp)
+        {
             return Err(io::Error::other(format!(
-                "proxy {proxy}: the smux wrapper is incompatible with the cascade dial (slice 12-41d boundary)"
+                "proxy {proxy}: the smux wrapper rides the cascade pool (dial_udp_cascade_smux); the carried path is the entry only for the only-tcp shape"
             )));
         }
         // C.7d4b decision 7: block_on from the non-worker pump thread.
@@ -1927,17 +2090,136 @@ mod tests {
 
     #[test]
     fn dialer_cascade_forms_refuse_smux_nodes() {
-        // Каскад + `smux` — ЧЕСТНЫЙ отказ (граница 12-41d; AEONS:
-        // тихая инертность недопустима).
+        // Границы КАСКАДНОЙ консумпции (срез 12-50B; AEONS: тихая
+        // инертность недопустима): generic-карриед-методы — ЗАЩИТА
+        // В ГЛУБИНУ (точка входа smux-каскада — путовые методы),
+        // несущее со своим `smux` — отказ вложенности.
         let mut nodes = HashMap::new();
         nodes.insert("p".to_owned(), test_spec_with_smux("127.0.0.1", 443, false));
         let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
         let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
-        let carrier = duplex(64 * 1024).0;
+        // Несущее с активным `smux` (здесь же «p») — отказ.
         assert!(dialer.dial_tcp_to_carrier("p", "127.0.0.1", 443).is_err());
+        // Generic-карриед-метод с активным `smux` — отказ (защита
+        // в глубину: путовый путь — точка входа).
+        let carrier = duplex(64 * 1024).0;
         assert!(dialer.dial_tcp_carried("p", dst, 443, carrier).is_err());
         let carrier = duplex(64 * 1024).0;
         assert!(dialer.dial_udp_carried("p", dst, 443, carrier).is_err());
+    }
+
+    // ===== каскадный smux (срез 12-50B P6) =====
+
+    /// Каскадный пул строится на цепочный диал: пул — В реестре
+    /// (ключ `cascade:{proxy}` — префикс от прямого), диал падает
+    /// ЧЕСТНО на отказе цепочки (инертный транспорт: 127.0.0.1:1
+    /// отклоняет), НЕ «not supported».
+    #[test]
+    fn dialer_cascade_smux_builds_the_pool_on_the_chain_dial() {
+        let mut nodes = HashMap::new();
+        nodes.insert("p".to_owned(), test_spec_with_smux("127.0.0.1", 1, false));
+        nodes.insert("c".to_owned(), test_spec("127.0.0.1", 1));
+        let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
+        let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
+        assert!(dialer.dial_tcp_cascade_smux("p", "c", dst, 443).is_err());
+        let registry = dialer.smux_pools.lock().expect("registry");
+        assert_eq!(registry.len(), 1);
+        assert!(registry.contains_key("cascade:p"));
+    }
+
+    /// UDP-вход каскадного пула: та же дисциплина (реестр + честный
+    /// отказ цепочки; UDP-стрим фреймится в mux-стрим — паритет
+    /// `ListenPacketContext`).
+    #[test]
+    fn dialer_cascade_smux_udp_rides_the_chain_pool() {
+        let mut nodes = HashMap::new();
+        nodes.insert("p".to_owned(), test_spec_with_smux("127.0.0.1", 1, false));
+        nodes.insert("c".to_owned(), test_spec("127.0.0.1", 1));
+        let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
+        let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
+        assert!(dialer.dial_udp_cascade_smux("p", "c", dst, 443).is_err());
+        assert!(
+            dialer
+                .smux_pools
+                .lock()
+                .expect("registry")
+                .contains_key("cascade:p")
+        );
+    }
+
+    /// Реестр каскадных пулов — name-keyed (дисциплина гонки C8:
+    /// вторая сборка возвращает ПЕРВУЮ).
+    #[test]
+    fn dialer_cascade_smux_pool_reuse_is_name_keyed() {
+        let mut nodes = HashMap::new();
+        nodes.insert("p".to_owned(), test_spec_with_smux("127.0.0.1", 1, false));
+        nodes.insert("c".to_owned(), test_spec("127.0.0.1", 1));
+        let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
+        let spec = dialer
+            .spec_for("p", IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 443)
+            .expect("spec");
+        let first = dialer
+            .cascade_smux_dialer("p", "c", &spec)
+            .expect("cascade pool");
+        let second = dialer
+            .cascade_smux_dialer("p", "c", &spec)
+            .expect("cascade pool");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(dialer.smux_pools.lock().expect("registry").len(), 1);
+    }
+
+    /// Вложенность (несущее СО своим `smux`) — ЧЕСТНЫЙ отказ
+    /// (граница док-модуля `aeris_connect::smux`); реестр пуст.
+    #[test]
+    fn dialer_cascade_smux_nested_carrier_refuses() {
+        let mut nodes = HashMap::new();
+        nodes.insert("p".to_owned(), test_spec_with_smux("127.0.0.1", 1, false));
+        nodes.insert("c".to_owned(), test_spec_with_smux("127.0.0.1", 1, false));
+        let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
+        let dst = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
+        let err = dialer
+            .dial_tcp_cascade_smux("p", "c", dst, 443)
+            .expect_err("вложенность отклоняется");
+        assert!(
+            err.to_string().contains("nested smux"),
+            "форма отказа вложенности: {err}"
+        );
+        assert!(dialer.smux_pools.lock().expect("registry").is_empty());
+    }
+
+    /// Предикат маршрутизации `CarrierDialer`: внешний `smux` +
+    /// vless-несущее без своего `smux`; `only-tcp` — UDP мимо пула
+    /// (паритет `singmux.go:49-52`: carried-путь).
+    #[test]
+    fn dialer_cascade_smux_applicable_predicate() {
+        let mut nodes = HashMap::new();
+        nodes.insert("p".to_owned(), test_spec_with_smux("127.0.0.1", 1, false));
+        nodes.insert(
+            "tcp_only".to_owned(),
+            test_spec_with_smux("127.0.0.1", 1, true),
+        );
+        nodes.insert("plain".to_owned(), test_spec("127.0.0.1", 1));
+        nodes.insert("c".to_owned(), test_spec("127.0.0.1", 1));
+        nodes.insert(
+            "c_smux".to_owned(),
+            test_spec_with_smux("127.0.0.1", 1, false),
+        );
+        let (dialer, _rt) = dialer_with(nodes, DEFAULT_QUEUE_DEPTH);
+        // TCP-вход: пул применим.
+        assert!(dialer.cascade_smux_applicable("p", "c", false));
+        // UDP-вход: применим (не only-tcp).
+        assert!(dialer.cascade_smux_applicable("p", "c", true));
+        // only-tcp: UDP мимо пула (carried-путь).
+        assert!(!dialer.cascade_smux_applicable("tcp_only", "c", true));
+        assert!(dialer.cascade_smux_applicable("tcp_only", "c", false));
+        // Внешняя нода без `smux` — НЕ применим.
+        assert!(!dialer.cascade_smux_applicable("plain", "c", false));
+        // Несущее со своим `smux` — НЕ применим (граница
+        // вложенности — отказ существующим путём).
+        assert!(!dialer.cascade_smux_applicable("p", "c_smux", false));
+        // Несущее вне носителя — НЕ применим (честный отказ
+        // существующим путём).
+        assert!(!dialer.cascade_smux_applicable("p", "nope", false));
     }
 
     /// Фейк-сервер sing-mux (интероп C8): сессия поверх

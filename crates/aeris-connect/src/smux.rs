@@ -92,8 +92,8 @@
 //!
 //! Консюмеры (пер-генерационная пересборка — ReCreate):
 //! - `aeris_core::tun_bridge::VlessTunDialer` — прямые TCP/UDP-пути
-//!   (C8, 12-41d); каскад (`dialer-proxy`) — ОТКЛОНЯЕТСЯ (граница
-//!   ниже; снятие — срез 12-50B);
+//!   (C8, 12-41d); каскад (`dialer-proxy`) — КОНСУМИРУЕТСЯ (12-50B,
+//!   границы ниже);
 //! - `aeris_core::fetch_dialer::CompositionFetchDialer` — фетч
 //!   провайдеров (12-50A): ленивый name-keyed реестр пулов, REAL-
 //!   цель = координаты URL в `StreamRequest`.
@@ -103,12 +103,23 @@
 //! раздельны — реестр у каждого свой (расхождение числа
 //! underlying-соединений под одновременной нагрузкой).
 //!
-//! # Каскадные пути (ограничение среза 12-41d)
+//! # Каскадные пути (срез 12-50B — консумпция)
 //!
-//! `dialer-proxy`-каскад (C23c) + `smux.enabled` на ЛЮБОЙ из нод
-//! пары — ОТКЛОНЯЕТСЯ слоем диалера (пул sing-mux требует
-//! underlying-фабрику уровня ноды; каскадный стрим — на каждый
-//! диал). Отдельный срез; тихая инертность недопустима (AEONS).
+//! `dialer-proxy`-каскад (C23c) + `smux.enabled` на ВНЕШНЕЙ vless-
+//! ноде — КОНСУМИРУЕТСЯ ([`SmuxDialer::new_cascade`]): пул, чья
+//! underlying-фабрика порождает НОВУЮ цепочку на каждую сессию
+//! (паритет: пул оборачивает адаптер `parser.go:234-248`, а нижний
+//! `net.Conn` адаптера диалится через цепочку `base.go:212-215` —
+//! каждая mux-сессия = новый диал через цепочку).
+//!
+//! Границы (ЧЕСТНЫЙ отказ слоем диалера, AEONS — тихая инертность
+//! недопустима; снятие — отдельные подсрезы):
+//! - несущее — WG-нога: каскадный стрим WG-ноги — очереди
+//!   (`WgLegCarrierStream`), асинхронный мост WG-ноги в фабрику пула
+//!   — отдельная архитектура;
+//! - несущее СОБСТВЕННЫМ `smux` активно: вложенные пулы (эталон
+//!   оборачивает ОБА адаптера) — механика композируется, но риск/
+//!   объём отдельного среза; до него — отказ по имени.
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -127,8 +138,8 @@ use aeris_vless::client::{VlessRequestConfig, VlessSession, VlessTarget, connect
 
 use crate::TransportStream;
 use crate::{
-    ConnectError, NodeSpec, TargetSpec, apply_node_encryption, basic_dial, dial_node_stream,
-    parse_account_id, target_address,
+    ConnectError, NodeSpec, TargetSpec, apply_node_encryption, basic_dial, connect_node,
+    connect_node_carried, dial_node_stream, parse_account_id, target_address,
 };
 
 /// ёмкость мостовых duplex-каналов underlying-адаптера (пары
@@ -636,6 +647,114 @@ impl SmuxDialer {
         + 'static,
         options: &SmuxOptions,
     ) -> Result<Self, ConnectError> {
+        let factory: aeris_singmux::pool::ConnFactory<'static> = Box::leak(Box::new(factory));
+        let client = Client::new(factory, options.client_options()).map_err(ConnectError::Smux)?;
+        Ok(Self {
+            client,
+            only_tcp: options.only_tcp,
+        })
+    }
+
+    /// Каскадный конструктор (срез 12-50B P6): ВНЕШНЯЯ нода с
+    /// активным `smux` поверх несущего `dialer-proxy` — пул, чья
+    /// underlying-фабрика порождает НОВУЮ ЦЕПОЧКУ на каждую сессию
+    /// (паритет: `parser.go:234-248` — пул оборачивает адаптер, а
+    /// `base.go:212-215` — `DialerProxy != ""` ⇒ нижний `net.Conn`
+    /// из цепочки; каждая mux-сессия = новый диал через цепочку):
+    ///
+    /// 1. несущий диалится PLAIN-стеком ноды-несущего
+    ///    ([`connect_node`]; таргет сессии несущего = ЭНДПОИНТ
+    ///    ВНЕШНЕЙ ноды — паритет: нижний `net.Conn` диалится на
+    ///    эндпоинт внешней ноды);
+    /// 2. сессия несущего — [`VlessByteStream`] (покрывает
+    ///    `CarriedStream` blanket-impl: `AsyncRead + AsyncWrite +
+    ///    Unpin + Send`);
+    /// 3. стек ВНЕШНЕЙ ноды ложится на несущий
+    ///    ([`connect_node_carried`]; таргет = PLACEHOLDER — REAL-цель
+    ///    едет в `StreamRequest`, топология док-модуля);
+    /// 4. сессия внешней ноды — underlying пула
+    ///    ([`bridge_vless_session`]).
+    ///
+    /// Дедлайн (`TCPTimeout`-паритет `offerNew:193-195`) покрывает
+    /// ВЕСЬ цепочный диал (несущий + рукопожатие внешней ноды).
+    /// Шифрование — пер-нода (несущее — [`connect_node`], внешнее —
+    /// [`connect_node_carried`]: шов P5 не меняется).
+    ///
+    /// # Errors
+    /// [`ConnectError::InvalidUuid`] — не-канонический uuid ВНЕШНЕЙ
+    /// или ноды-несущего (fail-fast сборки); [`ConnectError::Smux`] —
+    /// отказ сборки пула.
+    pub fn new_cascade(
+        outer_spec: &NodeSpec,
+        carrier_spec: &NodeSpec,
+        transport: &aeris_transport::Transport,
+        tls_outer: &Arc<rustls::ClientConfig>,
+        tls_carrier: &Arc<rustls::ClientConfig>,
+        options: &SmuxOptions,
+    ) -> Result<Self, ConnectError> {
+        // Fail-fast валидация uuid обеих нод (зеркало [`Self::new`]:
+        // отказ сборки — на конструкторе, не на первом диале).
+        parse_account_id(&outer_spec.uuid)?;
+        parse_account_id(&carrier_spec.uuid)?;
+        // Шаблон внешней ноды с ЗАПЕЧЁННЫМ PLACEHOLDER-таргетом
+        // (REAL-цель едет в `StreamRequest` — топология док-модуля).
+        let mut factory_outer = outer_spec.clone();
+        factory_outer.target = placeholder_target();
+        // Шаблон несущего с ЗАПЕЧЁННЫМ эндпоинтом внешней ноды
+        // (паритет `base.go:212-215`).
+        let mut factory_carrier = carrier_spec.clone();
+        factory_carrier.target = TargetSpec {
+            host: outer_spec.server.clone(),
+            port: outer_spec.port,
+        };
+        let factory_transport = transport.clone();
+        let factory_tls_outer = Arc::clone(tls_outer);
+        let factory_tls_carrier = Arc::clone(tls_carrier);
+        let factory =
+            move |deadline: Duration| -> aeris_singmux::session::BoxStreamFuture<'static> {
+                let outer_spec = factory_outer.clone();
+                let carrier_spec = factory_carrier.clone();
+                let transport = factory_transport.clone();
+                let tls_outer = Arc::clone(&factory_tls_outer);
+                let tls_carrier = Arc::clone(&factory_tls_carrier);
+                Box::pin(async move {
+                    // Дедлайн паритета TCPTimeout на весь цепочный
+                    // диал underlying-сессии.
+                    let stream = tokio::time::timeout(deadline, async {
+                        // 1. PLAIN-диал несущего (стек ноды-несущего;
+                        //    таргет = эндпоинт внешней ноды — запечён).
+                        let carrier_session = connect_node(&carrier_spec, &transport, tls_carrier)
+                            .await
+                            .map_err(|err| io::Error::other(err.to_string()))?;
+                        // 2. Сессия несущего как CarriedStream (мостовой
+                        //    адаптер — Why-мост док-модуля: многошаговые
+                        //    будущие VLESS-половин).
+                        let carrier_stream = bridge_vless_session(carrier_session);
+                        // 3. Стек внешней ноды поверх несущего
+                        //    (PLACEHOLDER-таргет; шифрование — ноды).
+                        let outer_session =
+                            connect_node_carried(&outer_spec, carrier_stream, tls_outer)
+                                .await
+                                .map_err(|err| io::Error::other(err.to_string()))?;
+                        // 4. Underlying пула — мостовой адаптер внешней
+                        //    сессии.
+                        Ok::<Box<dyn MuxStream>, io::Error>(Box::new(bridge_vless_session(
+                            outer_session,
+                        )))
+                    })
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the sing-mux cascade underlying dial timed out",
+                        )
+                    })??;
+                    Ok(stream)
+                })
+            };
+        // `'static`-ссылка фабрики — дом пула `aeris-singmux`
+        // (`ConnFactory<'static>`); утечка ОДНА копия замыкания на
+        // smux-ноду (док модуля — house-ужесточения).
         let factory: aeris_singmux::pool::ConnFactory<'static> = Box::leak(Box::new(factory));
         let client = Client::new(factory, options.client_options()).map_err(ConnectError::Smux)?;
         Ok(Self {
