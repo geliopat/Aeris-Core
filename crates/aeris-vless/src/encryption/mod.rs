@@ -8,9 +8,11 @@
 //! N8), so this module implements the client half of the Xray VLESS
 //! encryption protocol: parsing the `encryption` config string (factory
 //! parity), the relay/hello construction, the AEAD/CTR primitives, the
-//! padding planner and the frame codec. The async handshake orchestration
-//! (IO, ticket expiry, `CommonConn`/`XorConn` stream wrappers) lands in
-//! 12-49B; config-gate and dial-path wiring in 12-49C.
+//! padding planner and the frame codec. The async orchestration landed in
+//! 12-49B: [`ClientInstance::handshake`] (IO half of the reference
+//! `Handshake`), [`EncryptionConn`] (the async `CommonConn` counterpart
+//! with the mode-2 `XorConn` folded in); config-gate and dial-path
+//! wiring land in 12-49C.
 //!
 //! Parity is proven against a real Xray server as a black box (the
 //! `xray_server.rs` interop harness), never by porting server code.
@@ -64,6 +66,8 @@ pub mod aead;
 pub mod client;
 pub mod codec;
 pub mod config;
+pub mod conn;
+pub mod handshake;
 pub mod padding;
 pub mod xor;
 
@@ -75,6 +79,7 @@ pub use client::{
     ClientHelloPrep, ClientInstance, EphemeralPfs, HelloMode, PfsCompletion, ZeroRttState,
 };
 pub use config::{ClientEncryptionSettings, ClientKeyMaterial, XorMode, parse_client_encryption};
+pub use conn::{EncryptionConn, EncryptionRead, EncryptionWrite};
 pub use padding::{PaddingPlan, PaddingSpec};
 pub use xor::{Aes256Ctr, XorIn, XorOut};
 

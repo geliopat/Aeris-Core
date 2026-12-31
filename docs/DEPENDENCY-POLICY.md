@@ -999,3 +999,17 @@ wire-формат VLESS-шифрования (Xray/mihomo) подаёт в BLAKE
 - `cargo deny check` (advisories/bans/licenses/sources) — гейты среза
   12-49A (итог прогона зафиксирован в журнале
   `handoff-A43/plan_stage12.md`).
+
+## Фича-ребро `tokio` «time» у `aeris-vless` (этап 12, срез 12-49B)
+
+Срез 12-49B (трек P5: `ClientInstance::handshake` + `EncryptionConn`/
+`XorConn`) добавил пакету `aeris-vless` фичу `time` к УЖЕ ЗАПИНЕННОМУ
+узлу `tokio =1.54.1` (до среза — только `io-util`). Обоснование: интервалы
+фрагментов рукопожатия выдерживаются через `tokio::time::sleep` —
+паритет таймингов с эталонным `time.Sleep` (mihomo `client.go`, Xray
+`encryption/client.go`). **Ноль изменений графа**: `git diff -- Cargo.lock`
+пуст — это ребро фич на существующем узле, НЕ новый пакет/версия.
+Лицензионный и advisory-статус не изменились (MIT; новых записей нет);
+`cargo deny check` зелёный (гейты среза 12-49B, итог прогона зафиксирован
+в журнале `handoff-A43/plan_stage12.md`). MSRV 1.89 подтверждён сборкой
+`cargo +1.89.0 check -p aeris-vless --all-targets`.

@@ -152,6 +152,18 @@ impl std::fmt::Debug for StreamAead {
 }
 
 #[cfg(test)]
+impl StreamAead {
+    /// Test-only nonce counter override: the `MaxNonce` re-derivation
+    /// paths in `CommonConn` (write and read) are 2^96 operations away
+    /// from a fresh counter — unit tests force the state instead of
+    /// grinding the sequence. Production code never mutates the counter
+    /// except through the auto/explicit nonce operations.
+    pub(crate) fn set_nonce_for_test(&mut self, nonce: [u8; NONCE_LEN]) {
+        self.nonce = nonce;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::encryption::MAX_NONCE;

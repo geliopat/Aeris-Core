@@ -67,12 +67,14 @@ use crate::encryption::{
 
 /// The sealed ticket section size on the wire: sealed 16-byte ticket
 /// plaintext (`EncodeLength(32)` prefix + 32-byte sealed ticket,
-/// reference client.go:129-130).
-const SEALED_TICKET_LENGTH: usize = TAG_LEN + 16;
+/// reference client.go:129-130). pub(crate): the async handshake
+/// (`handshake.rs`) reads both sections.
+pub(crate) const SEALED_TICKET_LENGTH: usize = TAG_LEN + 16;
 
 /// Server PFS response section on the wire: sealed server public material
 /// `ct(1088) ‖ x25519pub(32) ‖ tag(16)` (reference client.go:166).
-const ENCRYPTED_PFS_LENGTH: usize = MLKEM768_CIPHERTEXT_LENGTH + X25519_KEY_SIZE + TAG_LEN;
+pub(crate) const ENCRYPTED_PFS_LENGTH: usize =
+    MLKEM768_CIPHERTEXT_LENGTH + X25519_KEY_SIZE + TAG_LEN;
 
 /// One configured relay key, parsed at init (reference `Init`).
 enum RelayKey {
@@ -361,6 +363,28 @@ impl ClientInstance {
         // ticket only costs a 0-RTT reuse opportunity.
         let mut guard = self.zero_rtt.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(state);
+    }
+
+    /// Expire the stored 0-RTT ticket — reference `CommonConn.Read`
+    /// invalid-header path (client.go:107-113): on a 0-RTT connection a
+    /// frame header that fails validation means the server rejected the
+    /// ticket (expired/replayed) and answered with noise.
+    ///
+    /// The expiry applies ONLY while the stored ticket still belongs to
+    /// the calling connection: another connection may have replaced the
+    /// ticket with a fresher one in the meantime (reference guard
+    /// `bytes.HasPrefix(c.UnitedKey, c.Client.PfsKey)` — `UnitedKey`
+    /// starts with the connection's 64-byte PFS key, so the prefix test
+    /// is equality of the stored key with the connection's key).
+    pub fn invalidate_ticket(&self, pfs_key: &[u8]) {
+        let mut guard = self.zero_rtt.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut()
+            && state.pfs_key == pfs_key
+        {
+            // Expire = now: the next `prepare_hello` gate
+            // (`now < expire`) fails and the full 1-RTT runs.
+            state.expire = SystemTime::now();
+        }
     }
 
     /// Assemble the client hello up to (but excluding) the first IO
