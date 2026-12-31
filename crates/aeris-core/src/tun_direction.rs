@@ -69,7 +69,7 @@
 //!
 //! No new external dependencies; no new graph edges.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -299,8 +299,9 @@ fn session_thread(
 ///   accept-мост — механика, установленная 12-47B: «системный
 ///   стек» = header-only NAT-петля, ядро гоняет настоящую TCP-
 ///   сессию; исходники эталона — sing-tun `stack_system.go`).
-///   IPv6-TCP релей — 12-48D (до него IPv6-гейт сессии — типизированный
-///   отказ при резолве System/Mixed + v6-адресации);
+///   IPv6-TCP релей + семейный гейт диспатча — 12-48D (полный
+///   паритет `stack_system.go`: обе семьи, два листенера, две
+///   NAT-таблицы);
 /// - `rips: true` — нативный RIPS-движок (`aeris-rips`) — часть
 ///   бинария, хост-зависимостей нет;
 /// - `rips_stable: false` — DEFAULTS-гейт («RIPS после подтверждения
@@ -507,8 +508,8 @@ fn run_session(
     // - `stack: rips` — RIPS-терминатор + Warning о стабильности
     //   (явный запрос НЕ требует подтверждения — политика резолва);
     // - `stack: system`/`mixed` — [`SystemStack`] (транспорт
-    //   реализован 12-48C: header-релей NAT + kernel-сессии);
-    //   IPv6-гейт сессии — шаг (2a) ниже;
+    //   реализован 12-48C/12-48D: header-релей NAT + kernel-сессии,
+    //   обе семьи — v6-релей и семейный гейт диспатча);
     // - `stack: auto`/отсутствие — AUTO-политика: стабильность
     //   RIPS не подтверждена (DEFAULTS-гейт) → System с явной
     //   Info-диагностикой (документированная политика
@@ -563,26 +564,10 @@ fn run_session(
     let assembly = assemble_vpn_session(document, None, &probes)
         .map_err(|error| format!("the session assembly: {error}"))?;
 
-    // (2a) 12-48C (V6) IPv6-гейт: типизированный отказ композиции при
-    // резолве System/Mixed + непустых v6-адресах — v6-TCP релей
-    // (12-48D) ещё не реализован; тихий v4-only ран на v6-запросе =
-    // скрытый фолбэк (запрет AGENTS §2). Срабатывает СРАЗУ после
-    // ассембля (ДО DNS/диалеров — дешёвая проверка по УЖЕ
-    // распарсенной модели); устройство стартовало выше — RAII-дроп
-    // закрывает адаптер на отказе (дисциплина честных скапов).
-    // v6-адреса здесь — УЖЕ гейтнутые `from_raw` (`opts.ipv6 &&
-    // ipv6_capable`): пустой список = v6-плоскость не запрошена.
-    if !assembly.tun().config.inet6_address.is_empty()
-        && matches!(
-            stack_resolution.resolved,
-            aeris_tun::TunStack::System | aeris_tun::TunStack::Mixed
-        )
-    {
-        return Err("the system stack plane carries the IPv4 header relay only \
-             (the IPv6 TCP relay lands with slice 12-48D); the inet6-address \
-             request cannot run on it — no silent v4-only fallback"
-            .to_owned());
-    }
+    // (2a) 12-48C (V6) IPv6-гейт СНЯТ 12-48D: v6-TCP релей
+    // реализован (v6-листнер + v6-NAT + accept-поток + семейный
+    // гейт диспатча — паритет `stack_system.go`); v6-адреса едут в
+    // плоскость напрямую (шаг (5b2): `inet6_addresses.first()`).
 
     // The composition inputs clone OUT before the routing surfaces
     // are consumed (the borrow-then-consume order — live-gate recipe).
@@ -926,8 +911,10 @@ fn run_session(
         // пакетный путь; дивергенция задокументирована в модуле
         // `system_stack`).
         aeris_tun::TunStack::System | aeris_tun::TunStack::Mixed => {
-            // Loopback-ветвь диспатча: v4-формат `tun.loopback-address`
-            // (v6-записи отбрасываются — плоскость v4 до 12-48D).
+            // Loopback-ветвь диспатча: `tun.loopback-address` делится
+            // по семействам (паритет mihomo `Filter(Is4)` /
+            // `Filter(Is6)`, `listener/sing_tun/server.go:407-408`;
+            // v6-срез — 12-48D).
             let loopback_v4: Vec<Ipv4Addr> = wiring
                 .loopback_addresses
                 .iter()
@@ -936,6 +923,20 @@ fn run_session(
                     IpAddr::V6(_) => None,
                 })
                 .collect();
+            let loopback_v6: Vec<Ipv6Addr> = wiring
+                .loopback_addresses
+                .iter()
+                .filter_map(|address| match address {
+                    IpAddr::V6(v6) => Some(*v6),
+                    IpAddr::V4(_) => None,
+                })
+                .collect();
+            // 12-48D (V6): v6-сторона плоскости — ПЕРВЫЙ префикс
+            // (`inet6_addresses` гейтнут `from_raw`: opts.ipv6 &&
+            // ipv6_capable; пустой список = v6-плоскость не
+            // запрошена — паритет: эталонная `NewSystem` берёт
+            // первый v6-префикс).
+            let inet6_prefix = wiring.inet6_addresses.first().copied();
             // NAT-горизонт: сырые секунды → миллисекунды; `Some(0)`/
             // отсутствие/переполнение → дефолт 5 минут (паритет
             // `sing.UDPTimeout`; отрицательное отказало в
@@ -948,7 +949,9 @@ fn run_session(
             PlaneChoice::System(Box::new(
                 SystemStack::new(
                     wiring.inet4_address,
+                    inet6_prefix,
                     loopback_v4,
+                    loopback_v6,
                     nat_timeout_ms,
                     mtu,
                     SystemClock::new(),
@@ -1018,13 +1021,15 @@ fn run_session(
         let stats = system_plane.stats();
         eprintln!(
             "aeris-core: the system stack plane: accepted={} unknown_session_drops={} \
-             grammar_drops={} reverse_miss_drops={} nat_exhausted_rst={} rst_build_drops={} \
-             payloads_drained={} responses_written={} responses_failed={} write_cap_closes={} \
-             closed_eof={} closed_idle={} nat_swept={} icmp_echo_replies={} icmp_reply_drops={} \
-             bridge_drops_at_shutdown={}",
+             gate_drops={} grammar_drops={} v6_plane_absent_drops={} reverse_miss_drops={} \
+             nat_exhausted_rst={} rst_build_drops={} payloads_drained={} responses_written={} \
+             responses_failed={} write_cap_closes={} closed_eof={} closed_idle={} nat_swept={} \
+             icmp_echo_replies={} icmp_reply_drops={} bridge_drops_at_shutdown={}",
             stats.accepted,
             stats.unknown_session_drops,
+            stats.gate_drops,
             stats.grammar_drops,
+            stats.v6_plane_absent_drops,
             stats.reverse_miss_drops,
             stats.nat_exhausted_rst,
             stats.rst_build_drops,

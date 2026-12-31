@@ -198,6 +198,43 @@ pub fn derive_gateway_v6(prefix: Ipv6Cidr) -> Ipv6Addr {
     }
 }
 
+/// Whether the prefix holds at least one address AFTER the written
+/// address in the v6 space (`HasNextAddress` parity, sing-tun
+/// `stack.go:65-71` — the same shape as [`has_next_address_v4`]). The
+/// System stack admission gate for the v6 first prefix (срез 12-48D):
+/// `NewSystem` refuses with "need one more IPv6 address in first
+/// prefix for system stack" (`stack_system.go:92-95`).
+#[must_use]
+pub fn has_next_address_v6(prefix: Ipv6Cidr) -> bool {
+    u128::from(prefix.addr)
+        .checked_add(1)
+        .is_some_and(|next| contains_v6(prefix, Ipv6Addr::from(next)))
+}
+
+/// The reference broadcast address of the first v4 prefix (parity
+/// `BroadcastAddr`, sing-tun `stack.go:73-81`) — INCLUDING the
+/// reference XOR quirk: the masked address XOR the CIDR mask (NOT an
+/// OR with the inverted mask — `192.168.1.5/24` yields `63.87.254.0`,
+/// not `192.168.1.255`; the empirical probe established the spelling
+/// against the toolchain source). House precedent: mirror the quirk
+/// exactly + document (D-26 — byte-for-byte parity beats a "nicer"
+/// computation; the live behaviour is gated by the live-run evidence).
+///
+/// `bits == 0`: Go's `net.CIDRMask(0, 32)` returns an empty mask and
+/// the reference read would panic — the Aeris spelling degrades
+/// honestly to the masked address (0.0.0.0) XOR zero; the shape never
+/// reaches the plane (the config validation admits real prefixes).
+#[must_use]
+pub fn broadcast_addr_v4(prefix: Ipv4Cidr) -> Ipv4Addr {
+    let masked = u32::from(mask_v4(prefix.addr, prefix.bits));
+    let mask = if prefix.bits == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix.bits))
+    };
+    Ipv4Addr::from(masked ^ mask)
+}
+
 /// Whether `ip` lies inside the (possibly unmasked) prefix network —
 /// the shared house grammar ([`cidr_contains_v4`]).
 fn contains_v4(prefix: Ipv4Cidr, ip: Ipv4Addr) -> bool {
@@ -742,5 +779,45 @@ mod tests {
         wiring.inet4_route_addresses = vec![v4("10.0.0.0/8")];
         let plan = RoutePlan::build(&wiring, true, false);
         assert_eq!(plan.v4, vec![v4("10.0.0.0/8")]);
+    }
+
+    // ----- System-стек гейты (срез 12-48D) -----
+
+    #[test]
+    fn has_next_address_v6_mirrors_the_reference_gate() {
+        // /126 держит следующий адрес (::1 → ::2 в сети).
+        assert!(has_next_address_v6(v6("fdfe:dcba:9876::1/126")));
+        // /128 — отказ (паритет «need one more IPv6 address»).
+        assert!(!has_next_address_v6(v6("fdfe:dcba:9876::1/128")));
+        // u128::MAX — переполнение честно отказывает (в Go `Next()`
+        // даёт невалидный Addr → тот же отказ).
+        assert!(!has_next_address_v6(v6(
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"
+        )));
+        // Unmasked-запись: сеть определяет префикс, адрес как написан.
+        assert!(has_next_address_v6(v6("fdfe:dcba:9876::/126")));
+    }
+
+    #[test]
+    fn broadcast_addr_v4_mirrors_the_xor_quirk() {
+        // Эталонные векторы (эмпирический проб Go 1.27):
+        // masked ^ CIDRMask — НЕ OR с инверсией.
+        assert_eq!(
+            broadcast_addr_v4(v4("192.168.1.5/24")),
+            Ipv4Addr::new(63, 87, 254, 0)
+        );
+        assert_eq!(
+            broadcast_addr_v4(v4("172.19.0.1/30")),
+            Ipv4Addr::new(83, 236, 255, 252)
+        );
+        // Дефолтная пара-префикс плоскости: 198.18.0.1/30 →
+        // 198.18.0.0 ^ 255.255.255.252 = 57.237.255.252.
+        assert_eq!(
+            broadcast_addr_v4(v4("198.18.0.1/30")),
+            Ipv4Addr::new(57, 237, 255, 252)
+        );
+        // bits == 0: деградация честно (масшь = 0 → masked сам себе
+        // broadcast); эталонная форма здесь паникует (пустая CIDRMask).
+        assert_eq!(broadcast_addr_v4(v4("10.1.2.3/0")), Ipv4Addr::UNSPECIFIED);
     }
 }

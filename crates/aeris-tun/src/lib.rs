@@ -112,6 +112,7 @@ mod killswitch;
 mod resolve;
 mod routes;
 mod stack;
+mod system_gate;
 mod system_nat;
 mod system_rewrite;
 mod tcp_session;
@@ -164,13 +165,15 @@ pub use resolve::{
     congestion_note_diagnostic, resolve_stack,
 };
 pub use routes::{
-    RoutePlan, derive_gateway_v4, derive_gateway_v6, has_next_address_v4, subtract_v4, subtract_v6,
+    RoutePlan, broadcast_addr_v4, derive_gateway_v4, derive_gateway_v6, has_next_address_v4,
+    has_next_address_v6, subtract_v4, subtract_v6,
 };
 pub use stack::{ParseNote, TunStack};
+pub use system_gate::{frame_destination, is_global_unicast};
 pub use system_nat::{NAT_FIRST_PORT, NAT_PORT_COUNT, NatError, NatSession, TcpNat};
 pub use system_rewrite::{
-    SystemRewriteError, TcpFrameView, build_tcp_rst, rewrite_tcp, rewrite_tcp_addresses_only,
-    view_tcp_frame,
+    SystemRewriteError, TcpFrameView, build_tcp_rst, build_tcp_rst_v6, rewrite_tcp,
+    rewrite_tcp_addresses_only, rewrite_tcp_addresses_only_v6, rewrite_tcp_v6, view_tcp_frame,
 };
 pub use tcp_session::{
     AdmissionOutcome, IssError, IssSource, PmtudOutcome, RandomIss, TCP_SESSION_CAP,

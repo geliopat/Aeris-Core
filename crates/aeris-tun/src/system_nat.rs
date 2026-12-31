@@ -25,9 +25,15 @@
 //!   interior mutability needed.
 //! - The reference `LastActive` refresh is throttled to once per
 //!   second (`TCPSession::refresh`); mirrored exactly.
+//! - Family (срез 12-48D): the reference table is family-generic over
+//!   `netip.AddrPort` with TWO instances (`tcpNat4`/`tcpNat6`,
+//!   `stack_system.go:47-48` — independent port cursors); the Aeris
+//!   mirror generalises the addressing to [`std::net::IpAddr`] (the
+//!   `netip.Addr` counterpart) — the SAME shape, two instances on the
+//!   plane side.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 /// First allocatable NAT port (parity `tcpNatFirstPort`,
 /// `stack_system_nat.go:13`).
@@ -43,9 +49,9 @@ pub const NAT_PORT_COUNT: u32 = (1u32 << 16) - NAT_FIRST_PORT as u32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NatSession {
     /// The original source address:port (the tunnel client).
-    pub source: (Ipv4Addr, u16),
+    pub source: (IpAddr, u16),
     /// The original destination address:port (the fake-IP target).
-    pub destination: (Ipv4Addr, u16),
+    pub destination: (IpAddr, u16),
     /// The loop-clock millisecond stamp of the last activity.
     pub last_active_ms: u64,
 }
@@ -63,7 +69,7 @@ pub enum NatError {
 #[derive(Clone, Debug)]
 pub struct TcpNat {
     /// Flow key → allocated NAT port (parity `addrMap`).
-    addr_map: HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), u16>,
+    addr_map: HashMap<(IpAddr, u16, IpAddr, u16), u16>,
     /// NAT port → session record (parity `portMap`).
     port_map: HashMap<u16, NatSession>,
     /// The round-robin allocation cursor (parity `portIndex`).
@@ -110,8 +116,8 @@ impl TcpNat {
     /// Exhausted)` when the space is full — the caller resets.
     pub fn lookup(
         &mut self,
-        source: (Ipv4Addr, u16),
-        destination: (Ipv4Addr, u16),
+        source: (IpAddr, u16),
+        destination: (IpAddr, u16),
         now_ms: u64,
     ) -> Result<u16, NatError> {
         let key = (source.0, source.1, destination.0, destination.1);
@@ -216,11 +222,21 @@ fn throttled_refresh(last: u64, now_ms: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
-    fn flow() -> ((Ipv4Addr, u16), (Ipv4Addr, u16)) {
+    fn flow() -> ((IpAddr, u16), (IpAddr, u16)) {
         (
-            (Ipv4Addr::new(192, 168, 1, 5), 50000),
-            (Ipv4Addr::new(198, 18, 0, 5), 443),
+            (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)), 50000),
+            (IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)), 443),
+        )
+    }
+
+    /// v6-поток (срез 12-48D): та же таблица над `IpAddr` — паритет
+    /// family-generic `TCPNat` эталона (два инстанса на плоскости).
+    fn flow_v6() -> ((IpAddr, u16), (IpAddr, u16)) {
+        (
+            (IpAddr::V6("fd00::1".parse().expect("v6 fixture")), 50000),
+            (IpAddr::V6("fd00::2".parse().expect("v6 fixture")), 443),
         )
     }
 
@@ -232,7 +248,7 @@ mod tests {
         // The same flow returns the SAME port (addr_map hit).
         assert_eq!(nat.lookup(src, dst, 10).expect("hit"), NAT_FIRST_PORT);
         // A different flow walks the cursor forward.
-        let other = ((Ipv4Addr::new(192, 168, 1, 5), 50001), dst);
+        let other = ((IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)), 50001), dst);
         assert_eq!(
             nat.lookup(other.0, other.1, 10).expect("allocated"),
             NAT_FIRST_PORT + 1
@@ -305,5 +321,24 @@ mod tests {
         // Saturating arithmetic: a clock behind the stamp never moves
         // backwards.
         assert_eq!(throttled_refresh(5000, 100), 5000);
+    }
+
+    #[test]
+    fn v6_flows_record_and_restore_their_addressing() {
+        // Паритет family-generic таблицы: v6-поток живёт в ТОЙ ЖЕ
+        // структуре (эталон — один тип `TCPNat` на обе семьи).
+        let mut nat = TcpNat::new(30_000);
+        let (src, dst) = flow_v6();
+        let port = nat.lookup(src, dst, 0).expect("allocated");
+        assert_eq!(port, NAT_FIRST_PORT);
+        let session = nat.lookup_back(port, 5).expect("hit");
+        assert_eq!(session.source, src);
+        assert_eq!(session.destination, dst);
+        // Family-generic запись: v4-поток в ТОЙ ЖЕ таблице — плоскость
+        // инстанцирует ДВЕ таблицы (паритет tcpNat4/tcpNat6), форма —
+        // одна (эталонный `TCPNat` над `netip.AddrPort`).
+        let (src4, dst4) = flow();
+        let port4 = nat.lookup(src4, dst4, 0).expect("allocated");
+        assert_eq!(port4, NAT_FIRST_PORT + 1, "общий курсор аллокации");
     }
 }
