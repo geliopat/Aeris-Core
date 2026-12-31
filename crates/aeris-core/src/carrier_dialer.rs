@@ -97,6 +97,19 @@ impl<U: UdpProxySession> WgTransport for WgCarrierBridge<U> {
         // вызывающей стороны (таймаут сокета здесь не нужен).
         Ok(())
     }
+
+    fn set_endpoint(&mut self, _addr: std::net::SocketAddr) -> io::Result<()> {
+        // 12-47A P7-A3 граница (задокументирована): эндпоинт каскадной
+        // ноги принадлежит транспорту сессии несущего (vless UDP-
+        // сессия `dialer-proxy`) — пере-резолв WG-ноги невозможен;
+        // типизированный отказ (не тихий no-op — AGENTS §3).
+        // План пере-резолва для каскада НЕ ставится
+        // (`WgNodeTemplate::leg_options`) — отказ защитный.
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "wg carrier: the endpoint is owned by the carrier session",
+        ))
+    }
 }
 
 /// IP эндпоинта WG-сервера для моста: литерал — как есть; хост —

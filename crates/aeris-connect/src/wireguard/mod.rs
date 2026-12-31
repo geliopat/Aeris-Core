@@ -22,6 +22,34 @@
 //!   peer session owning the reference timer state machine
 //!   (amneziawg-go `device/timers.go`), the adaptive UDP window and the
 //!   staged-packet queue.
+//!
+//! # Mihomo product fields (12-47A P7, паритет `wireguard.go` @ af0c8cd6)
+//!
+//! Консумируемые (типизированные поля [`WireGuardNodeSpec`]):
+//! - `udp` (:81) — `SupportUDP()`-флаг ноды (гейт — TUN-слой
+//!   `aeris-core::udp_support`; паритет `tunnel.go:691-694`);
+//! - `remote-dns-resolve` + `dns` (:90-91) — резолв эндпоинта через
+//!   listed-неймсерверы ([`resolve_endpoint`]; дивергенция — эталон
+//!   ходит неймсерверами ЧЕРЕЗ туннель, бутстрап-парадокс);
+//! - `refresh-server-ip-interval` (:93) — интервал пере-резолва
+//!   эндпоинта (консумпция — WG-нога `aeris-core::wg_leg`: тик
+//!   драйвера + [`WgTransport::set_endpoint`]; паритет
+//!   `updateServerAddr` @ `wireguard.go:609-626`).
+//!
+//! Честные дивергенции (паритет невозможен/неуместен — AGENTS §1,
+//! поле инертно):
+//! - `workers` (:79) — тюнит userspace-устройство эталона
+//!   (sing-tun/amnezia `NewDevice`); рантайм-нога Aeris —
+//!   boringtun-сессия (форк запинен `051c9d47`, D-30) с одним
+//!   драйвер-потоком: параметра воркеров нет, переписывание форка —
+//!   вне скоупа паритета;
+//! - `ip-stack` (:84) — выбор СТЕКА WG-адаптера-терминатора эталона
+//!   (`newIPStack`: mips/gvisor); WG-нога Aeris — ветвь глобального
+//!   TUN-дата-пути, выбор стека — глобальная V6/TUN-01-задача:
+//!   пер-нодовый выбор стека архитектурно неуместен;
+//! - `ipv6` (:77) — локальные IPv6-префиксы/`::/0`-объявление
+//!   эталона; нога Aeris — IPv4-граница
+//!   (`WgLegError::UnsupportedFamily`, `aeris-core::wg_leg`).
 
 mod session;
 mod transport;
@@ -56,6 +84,35 @@ pub struct WireGuardNodeSpec {
     /// (консумпция 12-40d); `mptcp` — тихий no-op; `routing-mark` —
     /// предупреждение слоя композиции.
     pub dial: crate::basic_dial::DialOptions,
+    /// Нодный `udp`-флаг (12-47A P7-A1 — паритет mihomo
+    /// `wireguard.go:81` → `Base.UDP` @ `base.go:106-108`:
+    /// `SupportUDP() = b.udp`). Грамматика — weak-bool (aeris-config
+    /// protocol.rs:410-423: bool | число ≠ 0; строки отказывают);
+    /// absent/null → false (Go zero-value — дефолт-инъекции `true` в
+    /// эталоне НЕТ, `parser.go:19-23`). Консумпция — UDP-гейт TUN-
+    /// слоя (`aeris-core::udp_support`, шов `tun_direction`).
+    pub udp: bool,
+    /// `remote-dns-resolve` (12-47A P7-A2 — паритет `wireguard.go:90`):
+    /// резолв эндпоинта WG через listed-неймсерверы ([`Self::dns`])
+    /// вместо системного пути; weak-bool. ДИВЕРГЕНЦИЯ (задокументирована):
+    /// эталон ходит неймсерверами ЧЕРЕЗ сам WG-туннель
+    /// (ProxyAdapter=outbound, `wireguard.go:481-493`); Aeris — прямой
+    /// запрос (бутстрап-парадокс: туннель не существует до резолва
+    /// эндпоинта).
+    pub remote_dns_resolve: bool,
+    /// `dns` (12-47A P7-A2 — паритет `wireguard.go:91`): список
+    /// неймсерверов для `remote-dns-resolve`. Грамматика консумента —
+    /// только plain-DNS формы (`IP` → :53, `IP:port`); прочие формы
+    /// эталона (домены, DoH/DoT/DoQ URL — `ParseNameServer`) —
+    /// типизированный отказ (граница задокументирована: бутстрап-
+    /// консумент Aeris — plain DNS 53).
+    pub dns: Vec<SocketAddr>,
+    /// `refresh-server-ip-interval` (12-47A P7-A3 — паритет
+    /// `wireguard.go:93`): секунды пере-резолва эндпоинта WG-сервера;
+    /// weak-int; absent/null/0 → `None` (выключено). Консумпция —
+    /// WG-нога `aeris-core` (`wg_leg` — тик драйвера +
+    /// `WgTransport::set_endpoint`).
+    pub refresh_server_ip_interval: Option<u64>,
 }
 
 /// WireGuard connect errors. Diagnostics carry field paths and kinds,
@@ -183,6 +240,33 @@ fn json_u64(v: &serde_json::Value) -> Option<u64> {
         serde_json::Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }
+}
+
+/// JSON scalar → weak bool (mihomo `WeaklyTypedInput` —
+/// `udp`/`remote-dns-resolve` грамматика гейта `aeris-config`
+/// protocol.rs:410-423): bool либо число (ненулевое = true); строки
+/// НЕ конвертируются (отказ); absent/null → false (Go zero-value —
+/// дефолт-инъекции в эталоне нет, `parser.go:19-23`).
+fn json_weak_bool(v: Option<&serde_json::Value>) -> Option<bool> {
+    match v {
+        // Absent/null → false (Go zero-value — дефолт-инъекций нет).
+        None | Some(serde_json::Value::Null) => Some(false),
+        Some(serde_json::Value::Bool(b)) => Some(*b),
+        Some(serde_json::Value::Number(n)) => n.as_i64().map(|n| n != 0),
+        Some(_) => None,
+    }
+}
+
+/// JSON-строка → неймсервер plain-DNS грамматик консумента (12-47A
+/// P7-A2): `IP:port`-литерал как есть; голый `IP` → порт 53. Прочие
+/// формы эталона (домен, URL-схемы — `ParseNameServer`) — `None`
+/// (типизированный отказ; граница задокументирована в доке поля).
+fn json_dns_server(text: &str) -> Option<SocketAddr> {
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    let ip: IpAddr = text.parse().ok()?;
+    Some(SocketAddr::new(ip, 53))
 }
 
 /// JSON scalar → i64 with the weak typing (the `version` selector: a
@@ -706,11 +790,14 @@ impl WireGuardNodeSpec {
         // acceptance surfaces: the peer/interface fields (flat + the
         // peers[] alternative), the AmneziaWG options (flat + nested —
         // `version` lives INSIDE the block only, a top-level `version`
-        // refuses), and the mihomo product fields — accepted INERTLY
-        // (they tune the mihomo userspace stack; the Aeris equivalents
-        // are the TUN runtime / RIPS, stage 9 composition reads them
-        // from the config document — the connect layer never consumes
-        // them, so their values carry no wire semantics here).
+        // refuses), and the mihomo product fields: `udp`,
+        // `remote-dns-resolve`, `dns` и `refresh-server-ip-interval`
+        // КОНСУМИРУЮТСЯ (12-47A P7 — паритет `wireguard.go:81/90/91/93`;
+        // значения несут wire/runtime-семантику, см. доки полей);
+        // `workers`/`ip-stack`/`ipv6` остаются INERT — честные
+        // дивергенции (см. докем модуля: userspace-устройство эталона
+        // ↔ boringtun-сессия; пер-нодовый выбор стека ↔ глобальный
+        // TUN-стек; IPv4-граница ноги).
         for key in obj.keys() {
             let known = matches!(
                 key.as_str(),
@@ -756,7 +843,9 @@ impl WireGuardNodeSpec {
                     | "reject-after-time"
                     | "keepalive-timeout"
                     | "max-handshake-attempts"
-                    // Mihomo product fields (inert — see above).
+                    // Mihomo product fields (консумпция — 12-47A P7
+                    // и композиция `aeris-core`; инертность
+                    // `workers`/`ip-stack`/`ipv6` — см. докем).
                     | "ip"
                     | "ipv6"
                     | "workers"
@@ -825,10 +914,52 @@ impl WireGuardNodeSpec {
             }
         };
 
+        // 12-47A P7: консумируемые продуктовые поля WG-ноды (паритет
+        // `wireguard.go:81/90/91/93`). Грамматики —(shape-гейт
+        // `aeris-config` protocol.rs:405-437): `udp`/`remote-dns-resolve`
+        // — weak-bool, `refresh-server-ip-interval` — weak-int
+        // (секунды), `dns` — []string только plain-DNS форм.
+        let udp = json_weak_bool(obj.get("udp"))
+            .ok_or(WireGuardConnectError::InvalidField("proxies[].udp"))?;
+        let remote_dns_resolve = json_weak_bool(obj.get("remote-dns-resolve")).ok_or(
+            WireGuardConnectError::InvalidField("proxies[].remote-dns-resolve"),
+        )?;
+        let dns = match obj.get("dns") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    let text = item
+                        .as_str()
+                        .ok_or(WireGuardConnectError::InvalidField("proxies[].dns"))?;
+                    json_dns_server(text)
+                        .ok_or(WireGuardConnectError::InvalidField("proxies[].dns"))
+                })
+                .collect::<Result<Vec<SocketAddr>, _>>()?,
+            Some(_) => {
+                return Err(WireGuardConnectError::InvalidField("proxies[].dns"));
+            }
+        };
+        let refresh_server_ip_interval = match obj.get("refresh-server-ip-interval") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => {
+                let secs = json_u64(v).ok_or(WireGuardConnectError::InvalidField(
+                    "proxies[].refresh-server-ip-interval",
+                ))?;
+                // 0 — выключено (эталонный интервал-таймер с нулём не
+                // тикает; явный ноль = отсутствие плана).
+                if secs == 0 { None } else { Some(secs) }
+            }
+        };
+
         Ok(Self {
             config,
             amnezia,
             dial,
+            udp,
+            remote_dns_resolve,
+            dns,
+            refresh_server_ip_interval,
         })
     }
 
@@ -860,8 +991,14 @@ impl WireGuardNodeSpec {
         tunn.set_cookies_disabled(self.amnezia.disable_cookies);
         let obf = Obfuscator::new(self.amnezia.clone(), self.amnezia.header_protection_key);
 
-        let addrs =
-            resolve_endpoint(&self.config.server, self.config.port, self.dial.ip_version).await?;
+        let addrs = resolve_endpoint(
+            &self.config.server,
+            self.config.port,
+            self.dial.ip_version,
+            self.remote_dns_resolve,
+            &self.dns,
+        )
+        .await?;
         // 12-43c N2 (документированный разрыв): WG-поверхность СЕРИЙНА
         // — цикл выбирает ЛОКАЛЬНЫЙ bind-сокет (первый удачный), а не
         // гонит диалы; `tcp-concurrent` — TCP-диал-сайты. Шов
@@ -990,13 +1127,38 @@ impl WireGuardNodeSpec {
 /// filtered/reordered by the node IP-version preference (C7 12-40c —
 /// [`crate::basic_dial::IpVersion::select`]; empty after the family filter
 /// — честный отказ формы `ErrorNoIpAddress`).
+///
+/// 12-47A P7-A2: при `remote-dns-resolve` + непустом `dns` — резолв
+/// через listed-неймсерверы ([`aeris_dns::BootstrapResolver`], паритет
+/// `wireguard.go:481-493`). ДИВЕРГЕНЦИЯ (задокументирована): эталон
+/// ходит неймсерверами ЧЕРЕЗ сам WG-туннель (ProxyAdapter=outbound);
+/// Aeris — прямой запрос к listed-серверам (бутстрап-парадокс: туннель
+/// не существует до резолва эндпоинта). Ответ бутстрапа — A-записи
+/// (IPv4); v6-преференция фильтруется честно (`select` → пусто →
+/// `NotFound`).
 async fn resolve_endpoint(
     host: &str,
     port: u16,
     prefer: crate::basic_dial::IpVersion,
+    remote_dns: bool,
+    dns: &[SocketAddr],
 ) -> Result<Vec<SocketAddr>, WireGuardConnectError> {
     let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
+    } else if remote_dns && !dns.is_empty() {
+        // BootstrapResolver — синхронный std IO (bounded: 8 s на
+        // транспорт, `aeris-dns` transports.rs); блокирующий вызов —
+        // через spawn_blocking (легальная дом-граница: вызывающий
+        // контекст — async, прецедент ECH-резолва A4.4).
+        let servers = dns.to_vec();
+        let host = host.to_owned();
+        let resolved = tokio::task::spawn_blocking(move || {
+            aeris_dns::BootstrapResolver::new(servers).resolve(&host, port)
+        })
+        .await
+        .map_err(|_| WireGuardConnectError::Resolve(std::io::ErrorKind::Other))?
+        .map_err(|_| WireGuardConnectError::Resolve(std::io::ErrorKind::NotFound))?;
+        vec![resolved.addr]
     } else {
         tokio::net::lookup_host((host, port))
             .await
@@ -1604,12 +1766,15 @@ mod tests {
         assert_eq!(spec.config.reserved, Some([1, 2, 3]));
     }
 
-    /// The mihomo product fields are accepted INERTLY (they tune the
-    /// mihomo userspace stack; the Aeris equivalents are the TUN
-    /// runtime / RIPS — stage 9 composition): the wire params carry
-    /// only the AWG keys.
+    /// The mihomo product fields: 12-47A P7 — `udp` /
+    /// `remote-dns-resolve` / `dns` / `refresh-server-ip-interval`
+    /// КОНСУМИРУЮТСЯ (типизированные поля спеки, паритет
+    /// `wireguard.go:81/90/91/93`); `ip` / `ipv6` / `workers` / `mtu` /
+    /// `ip-stack` остаются инертными для connect-слоя (честные
+    /// дивергенции — докем модуля): wire-параметры несут только AWG-
+    /// ключи.
     #[test]
-    fn a85_product_fields_inert() {
+    fn a85_product_fields_consumption_split() {
         let obj = wg_json(serde_json::json!({
             "ip": "10.0.0.2",
             "ipv6": "fd00::2",
@@ -1629,5 +1794,102 @@ mod tests {
         assert_eq!(spec.amnezia.h1, UintRange::new(1));
         assert!(spec.amnezia.header_protection_key.is_none());
         assert_eq!(spec.amnezia.itime, None);
+        // P7-консумпция (типизированные поля спеки).
+        assert!(spec.udp);
+        assert!(!spec.remote_dns_resolve);
+        assert_eq!(spec.dns.len(), 1);
+        assert_eq!(spec.refresh_server_ip_interval, Some(1800));
+    }
+
+    /// 12-47A P7-A1: `udp` — weak-bool грамматика гейта
+    /// (`aeris-config` protocol.rs:410-423): bool | число (ненулевое =
+    /// true); absent/null → false (Go zero-value — дефолт-инъекции
+    /// `true` в эталоне нет, `parser.go:19-23`); строки НЕ
+    /// конвертируются (типизированный отказ).
+    #[test]
+    fn p7_udp_weak_bool_grammar() {
+        for (value, expected) in [
+            (serde_json::json!(true), true),
+            (serde_json::json!(false), false),
+            (serde_json::json!(1), true),
+            (serde_json::json!(0), false),
+            (serde_json::json!(null), false),
+        ] {
+            let obj = wg_json(serde_json::json!({ "udp": value }));
+            let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("weak bool");
+            assert_eq!(spec.udp, expected);
+        }
+        // Строка отказывает (грамматика гейта — строки НЕ конвертируются).
+        let obj = wg_json(serde_json::json!({ "udp": "true" }));
+        let err = WireGuardNodeSpec::from_proxy_json(&obj).expect_err("строка отказывает");
+        assert!(matches!(
+            err,
+            WireGuardConnectError::InvalidField("proxies[].udp")
+        ));
+    }
+
+    /// 12-47A P7-A2: `dns` — []string только plain-DNS форм консумента
+    /// (`IP` → :53, `IP:port` как есть); домен/URL-формы эталона
+    /// (`ParseNameServer`) — типизированный отказ (задокументированная
+    /// граница бутстрап-консумента); скаляр — не []string (гейт).
+    #[test]
+    fn p7_dns_servers_parse() {
+        let obj = wg_json(serde_json::json!({
+            "remote-dns-resolve": 1,
+            "dns": ["9.9.9.9", "1.1.1.1:5353"],
+        }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("dns list");
+        assert!(spec.remote_dns_resolve);
+        assert_eq!(
+            spec.dns,
+            vec![
+                "9.9.9.9:53".parse::<SocketAddr>().expect("адрес"),
+                "1.1.1.1:5353".parse::<SocketAddr>().expect("адрес"),
+            ]
+        );
+        // Домен — не plain-DNS форма (граница консумента).
+        let obj = wg_json(serde_json::json!({ "dns": ["dns.example"] }));
+        let err = WireGuardNodeSpec::from_proxy_json(&obj).expect_err("домен отказывает");
+        assert!(matches!(
+            err,
+            WireGuardConnectError::InvalidField("proxies[].dns")
+        ));
+        // Скаляр — не []string (грамматика гейта).
+        let obj = wg_json(serde_json::json!({ "dns": "9.9.9.9" }));
+        let err = WireGuardNodeSpec::from_proxy_json(&obj).expect_err("скаляр отказывает");
+        assert!(matches!(
+            err,
+            WireGuardConnectError::InvalidField("proxies[].dns")
+        ));
+    }
+
+    /// 12-47A P7-A3: `refresh-server-ip-interval` — weak-int секунды
+    /// (число | числовая строка); absent/null/0 → `None` (выключено);
+    /// отрицательные и мусор — типизированный отказ.
+    #[test]
+    fn p7_refresh_interval_grammar() {
+        let obj = wg_json(serde_json::json!({ "refresh-server-ip-interval": 1800 }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("секунды");
+        assert_eq!(spec.refresh_server_ip_interval, Some(1800));
+        let obj = wg_json(serde_json::json!({ "refresh-server-ip-interval": "60" }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("строка-число");
+        assert_eq!(spec.refresh_server_ip_interval, Some(60));
+        // 0 — выключено (эталонный интервал-таймер с нулём не тикает).
+        let obj = wg_json(serde_json::json!({ "refresh-server-ip-interval": 0 }));
+        let spec = WireGuardNodeSpec::from_proxy_json(&obj).expect("ноль");
+        assert_eq!(spec.refresh_server_ip_interval, None);
+        // Отрицательные/мусор — отказ.
+        let obj = wg_json(serde_json::json!({ "refresh-server-ip-interval": -5 }));
+        let err = WireGuardNodeSpec::from_proxy_json(&obj).expect_err("отрицательное");
+        assert!(matches!(
+            err,
+            WireGuardConnectError::InvalidField("proxies[].refresh-server-ip-interval")
+        ));
+        let obj = wg_json(serde_json::json!({ "refresh-server-ip-interval": "abc" }));
+        let err = WireGuardNodeSpec::from_proxy_json(&obj).expect_err("мусор");
+        assert!(matches!(
+            err,
+            WireGuardConnectError::InvalidField("proxies[].refresh-server-ip-interval")
+        ));
     }
 }

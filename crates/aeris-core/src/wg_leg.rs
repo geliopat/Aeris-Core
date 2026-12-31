@@ -81,7 +81,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -200,6 +200,13 @@ pub struct WgLegStats {
     pub downlink_overflows: u64,
     /// Ошибок сессии (драйвер закрывает все потоки).
     pub session_errors: u64,
+    /// Свопов эндпоинта по интервалу пере-резолва (12-47A P7-A3 —
+    /// паритет mihomo `updateServerAddr` @ `wireguard.go:609-626`).
+    pub endpoint_swaps: u64,
+    /// Ошибок пере-резолва/свопа эндпоинта (старый эндпоинт
+    /// сохраняется; ретрай на следующем интервале — паритет
+    /// `wireguard.go:613-621`).
+    pub endpoint_refresh_errors: u64,
 }
 
 // ===================== команды =====================
@@ -727,6 +734,35 @@ impl WgLegCore {
 
 // ===================== опции =====================
 
+/// План пере-резолва эндпоинта WG-сервера (12-47A P7-A3 — паритет
+/// mihomo `updateServerAddr` @ `wireguard.go:609-626`): поток-драйвер
+/// по интервалу пере-резолвчивает домен эндпоинта; адрес сменился →
+/// `WireGuardSession::set_endpoint` (своп транспорта + сброс хвостового
+/// окна), не сменился → no-op (`wireguard.go:768-770`), ошибка →
+/// предупреждение + старый эндпоинт + ретрай на следующем интервале
+/// (`wireguard.go:613-621`).
+///
+/// ГРАНИЦА (задокументирована): каскад `dialer-proxy` — план НЕ
+/// ставится (`WgNodeTemplate::leg_options`): эндпоинт WG-ноги
+/// принадлежит транспорту сессии несущего (`WgCarrierBridge`),
+/// `set_endpoint` которого типизированно отказывает — ре-резолв
+/// каскадной ноги невозможен (носитель владения).
+#[derive(Clone, Debug)]
+pub struct EndpointRefresh {
+    /// Домен (или литерал) хоста эндпоинта WG-сервера.
+    pub host: String,
+    /// Порт эндпоинта.
+    pub port: u16,
+    /// Интервал пере-резолва (`refresh-server-ip-interval`, секунды).
+    pub interval: Duration,
+    /// `remote-dns-resolve` (12-47A P7-A2): резолв через
+    /// [`EndpointRefresh::dns`]-цепочку вместо системного пути.
+    pub remote_dns: bool,
+    /// `dns`: listed-неймсерверы plain-DNS грамматик консумента
+    /// (aeris-connect спека); пустой список → системный путь.
+    pub dns: Vec<SocketAddr>,
+}
+
 /// Опции ноги (явные; конфиг-проводка полей ноды — 12-17-iv).
 #[derive(Clone, Debug)]
 pub struct WgLegOptions {
@@ -742,6 +778,11 @@ pub struct WgLegOptions {
     /// Профиль терминации TCP (MTU/MSS/окна/keepalive — дом-дефолты
     /// `TcpTerminationProfile`; MTU ноги = якорь WG-профиля 1420).
     pub profile: TcpTerminationProfile,
+    /// План пере-резолва эндпоинта (12-47A P7-A3 — паритет mihomo
+    /// `updateServerAddr`); `None` — эндпоинт неизменен (дефолт:
+    /// `refresh-server-ip-interval` отсутствует/0; каскад
+    /// `dialer-proxy` — граница владения, докем [`EndpointRefresh`]).
+    pub endpoint_refresh: Option<EndpointRefresh>,
 }
 
 impl Default for WgLegOptions {
@@ -763,6 +804,9 @@ impl Default for WgLegOptions {
                 mtu: WG_TUNNEL_DEFAULT_MTU,
                 ..TcpTerminationProfile::default()
             },
+            // 12-47A P7-A3: дефолт — эндпоинт неизменен (план ставит
+            // конфиг-проводка `WgNodeTemplate::leg_options`).
+            endpoint_refresh: None,
         }
     }
 }
@@ -799,6 +843,15 @@ fn leg_driver(mut core: WgLegCore, mut cmd_rx: Receiver<LegCmd>) {
         core.fail_all();
         return;
     }
+    // 12-47A P7-A3: интервал пере-резолва эндпоинта (если план
+    // поставлен конфиг-проводкой): тик на лупе драйвера;
+    // блокирующий резолв легален — драйвер выделенный std-поток.
+    let refresh_interval = core
+        .opts
+        .endpoint_refresh
+        .as_ref()
+        .map(|plan| plan.interval);
+    let mut next_refresh = refresh_interval.map(|interval| Instant::now() + interval);
     // Poll-луп: команды draining + приём сессии + тик-сетка.
     // Токio-каналы без рантайма: try_recv/try_send легальны вне
     // async-контекста (дом-дисциплина: драйвер — std::thread).
@@ -820,6 +873,12 @@ fn leg_driver(mut core: WgLegCore, mut cmd_rx: Receiver<LegCmd>) {
         core.pump_session();
         core.tick();
         core.session.service(Instant::now());
+        if let Some(at) = next_refresh
+            && Instant::now() >= at
+        {
+            core.refresh_endpoint();
+            next_refresh = refresh_interval.map(|interval| Instant::now() + interval);
+        }
     }
     core.fail_all();
 }
@@ -829,6 +888,88 @@ impl WgLegCore {
     fn session_errors_seen(&self) -> bool {
         self.stats.session_errors > 0
     }
+
+    /// Пере-резолв эндпоинта по интервалу (12-47A P7-A3 — паритет
+    /// mihomo `updateServerAddr` @ `wireguard.go:609-626`): адрес
+    /// сменился → `WireGuardSession::set_endpoint` (своп транспорта +
+    /// сброс хвостового окна); не сменился → no-op
+    /// (`wireguard.go:768-770`); ошибка → предупреждение + старый
+    /// эндпоинт (ретрай — следующий интервал, `wireguard.go:613-621`).
+    ///
+    /// Блокирующий резолв легален: вызывающий контекст — выделенный
+    /// std-поток драйвера (дом-граница `block_on`, решение 7).
+    fn refresh_endpoint(&mut self) {
+        let Some(plan) = self.opts.endpoint_refresh.clone() else {
+            return;
+        };
+        let addr = match resolve_refresh_target(&plan) {
+            Ok(addr) => addr,
+            Err(err) => {
+                // Провал ре-резолва → warn + старый эндпоинт
+                // (паритет wireguard.go:613-621: log.Warnln + retry).
+                self.stats.endpoint_refresh_errors += 1;
+                eprintln!(
+                    "aeris-core: wg leg endpoint refresh failed: kind={:?}",
+                    err.kind()
+                );
+                return;
+            }
+        };
+        if addr.ip() == self.session.peer_ip() {
+            // Адрес не сменился — no-op (паритет wireguard.go:768-770).
+            return;
+        }
+        match self.session.set_endpoint(addr) {
+            Ok(()) => {
+                self.stats.endpoint_swaps += 1;
+                eprintln!("aeris-core: wg leg endpoint re-pointed (transport swapped)");
+            }
+            Err(err) => {
+                self.stats.endpoint_refresh_errors += 1;
+                eprintln!(
+                    "aeris-core: wg leg endpoint swap failed: kind={:?}",
+                    err.kind()
+                );
+            }
+        }
+    }
+}
+
+/// Цель пере-резолва эндпоинта (12-47A P7-A3 + A2-грамматика):
+/// listed-цепочка неймсерверов (`remote-dns-resolve`) либо системный
+/// std-путь с IPv4-приоритетом (нога IPv4 — прецедент
+/// `carrier_dialer::resolve_peer_ip`). Блокирующий std IO — легален
+/// только на потоке-драйвере (выделенный std::thread).
+fn resolve_refresh_target(plan: &EndpointRefresh) -> io::Result<SocketAddr> {
+    if plan.remote_dns && !plan.dns.is_empty() {
+        // Бутстрап-консумент (aeris-dns): A-записи (IPv4) — граница
+        // ноги; v6-таргет отфильтруется системным путём ниже.
+        return aeris_dns::BootstrapResolver::new(plan.dns.clone())
+            .resolve(&plan.host, plan.port)
+            .map(|resolved| resolved.addr)
+            .map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("wg leg: bootstrap refresh: {err}"),
+                )
+            });
+    }
+    if let Ok(ip) = plan.host.parse::<IpAddr>() {
+        // Литерал — short-circuit (прецедент bootstrap/resolve_peer_ip).
+        return Ok(SocketAddr::new(ip, plan.port));
+    }
+    let addrs: Vec<SocketAddr> = (plan.host.as_str(), plan.port).to_socket_addrs()?.collect();
+    addrs
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .copied()
+        .or_else(|| addrs.first().copied())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "wg leg: endpoint host resolved to nothing",
+            )
+        })
 }
 
 /// Диспетч одной команды; `true` — драйвер завершается.
@@ -1360,6 +1501,10 @@ mod tests {
             config,
             amnezia: Default::default(),
             dial: Default::default(),
+            udp: false,
+            remote_dns_resolve: false,
+            dns: Vec::new(),
+            refresh_server_ip_interval: None,
         }
     }
 
@@ -1369,6 +1514,39 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("лупбэк-сокет");
         let peer = socket.local_addr().expect("локальный адрес");
         WireGuardSession::with_socket(&test_spec(), socket, peer).expect("тестовая сессия")
+    }
+
+    /// 12-47A P7-A3: дефолт — эндпоинт неизменен (план НЕ ставится;
+    /// план конфиг-проводки — `WgNodeTemplate::leg_options`).
+    #[test]
+    fn default_options_carry_no_refresh_plan() {
+        assert!(WgLegOptions::default().endpoint_refresh.is_none());
+    }
+
+    /// 12-47A P7-A3: план с литеральным эндпоинтом — пере-резолв
+    /// short-circuit'ится (без сети): своп происходит, счётчик растёт;
+    /// адрес не сменился — no-op (паритет `wireguard.go:768-770`).
+    #[test]
+    fn refresh_endpoint_swaps_on_literal_plan() {
+        let mut core = WgLegCore::new(loopback_session(), WgLegOptions::default());
+        core.opts.endpoint_refresh = Some(EndpointRefresh {
+            host: "192.0.2.7".to_owned(),
+            port: 51820,
+            interval: Duration::from_secs(1800),
+            remote_dns: false,
+            dns: Vec::new(),
+        });
+        core.refresh_endpoint();
+        assert_eq!(core.stats.endpoint_swaps, 1);
+        assert_eq!(core.stats.endpoint_refresh_errors, 0);
+        assert_eq!(
+            core.session.peer_ip(),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))
+        );
+        // Повторный тик: адрес не сменился — no-op (счётчики не растут).
+        core.refresh_endpoint();
+        assert_eq!(core.stats.endpoint_swaps, 1);
+        assert_eq!(core.stats.endpoint_refresh_errors, 0);
     }
 
     /// Инжектированный ISS (детерминизм, D-54).

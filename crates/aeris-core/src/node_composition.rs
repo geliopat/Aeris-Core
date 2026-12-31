@@ -184,6 +184,27 @@ impl WgNodeTemplate {
                 .map(|text| parse_cidr(text))
                 .collect::<std::io::Result<Vec<_>>>()?;
         }
+        // 12-47A P7-A3: `refresh-server-ip-interval` — план
+        // пере-резолва потока-драйвера (паритет mihomo
+        // `updateServerAddr` @ wireguard.go:609-626). КАСКАД
+        // (`dialer-proxy`) — `None`: эндпоинт WG-ноги принадлежит
+        // транспорту сессии несущего (`WgCarrierBridge` — типизированный
+        // отказ `set_endpoint`; граница владения задокументирована в
+        // [`crate::wg_leg::EndpointRefresh`]).
+        if self.dialer_proxy.is_none()
+            && let Some(secs) = self
+                .spec
+                .refresh_server_ip_interval
+                .filter(|secs| *secs > 0)
+        {
+            opts.endpoint_refresh = Some(crate::wg_leg::EndpointRefresh {
+                host: self.spec.config.server.clone(),
+                port: self.spec.config.port,
+                interval: std::time::Duration::from_secs(secs),
+                remote_dns: self.spec.remote_dns_resolve,
+                dns: self.spec.dns.clone(),
+            });
+        }
         Ok(opts)
     }
 }
@@ -719,6 +740,48 @@ mod tests {
         assert_eq!(template.local_ipv4, None);
         assert_eq!(template.mtu, None);
         assert!(template.allowed_ips.is_empty());
+    }
+
+    /// 12-47A P7-A3: `refresh-server-ip-interval` — план пере-резолва
+    /// в опциях ноги (прямая нога); каскад (`dialer-proxy`) — `None`
+    /// (граница владения эндпоинта — докем `EndpointRefresh`).
+    #[test]
+    fn wg_leg_options_carry_endpoint_refresh() {
+        // Прямая нога: план ставится (интервал + A2-материал).
+        let mut entry = wg_entry("wg-r", false);
+        entry["refresh-server-ip-interval"] = serde_json::json!(1800);
+        entry["remote-dns-resolve"] = serde_json::json!(true);
+        entry["dns"] = serde_json::json!(["9.9.9.9"]);
+        let doc = document(serde_json::json!([entry]));
+        let comp = compose_nodes(&doc).expect("compose");
+        let template = comp.wg_nodes().get("wg-r").expect("wg-r");
+        let opts = template.leg_options().expect("опции");
+        let plan = opts.endpoint_refresh.expect("план пере-резолва");
+        assert_eq!(plan.host, "wg.example");
+        assert_eq!(plan.port, 51820);
+        assert_eq!(plan.interval, std::time::Duration::from_secs(1800));
+        assert!(plan.remote_dns);
+        assert_eq!(plan.dns.len(), 1);
+        // Каскад: эндпоинт принадлежит несущему — плана НЕТ.
+        let mut cascaded = wg_entry("wg-c", false);
+        cascaded["refresh-server-ip-interval"] = serde_json::json!(1800);
+        cascaded["dialer-proxy"] = serde_json::json!("node-a");
+        let doc = document(serde_json::json!([cascaded]));
+        let comp = compose_nodes(&doc).expect("compose");
+        let template = comp.wg_nodes().get("wg-c").expect("wg-c");
+        let opts = template.leg_options().expect("опции");
+        assert!(opts.endpoint_refresh.is_none());
+        // Интервал 0 / отсутствие — выключено.
+        let doc = document(serde_json::json!([wg_entry("wg-z", false)]));
+        let comp = compose_nodes(&doc).expect("compose");
+        let template = comp.wg_nodes().get("wg-z").expect("wg-z");
+        assert!(
+            template
+                .leg_options()
+                .expect("опции")
+                .endpoint_refresh
+                .is_none()
+        );
     }
 
     #[test]

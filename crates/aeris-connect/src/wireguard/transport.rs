@@ -43,6 +43,16 @@ pub trait WgTransport {
 
     /// Политика read-таймаута (см. докем модуля).
     fn set_recv_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()>;
+
+    /// Смена эндпоинта датаграмм (12-47A P7-A3 — паритет mihomo
+    /// `updateServerAddr` @ `wireguard.go:609-626`: пере-резолв домена
+    /// по интервалу + ре-адресовка устройства). Сокет-транспорт меняет
+    /// `peer_addr`; носители, НЕ владеющие эндпоинтом (каскад
+    /// `dialer-proxy`), отказывают типизированно. Swap согласован с
+    /// boringtun без её коаперации: `peer_ip` консумируется
+    /// ПОДАТУФЕКТНО (`decapsulate(Some(transport.peer_ip()), ...)`,
+    /// сессия) — реплей-защита опирается на текущий адрес.
+    fn set_endpoint(&mut self, addr: SocketAddr) -> io::Result<()>;
 }
 
 /// Сокет-транспорт (прод-дефолт): привязанный UDP-сокет +
@@ -90,6 +100,13 @@ impl WgTransport for SocketTransport {
     fn set_recv_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.socket.set_read_timeout(timeout)
     }
+
+    fn set_endpoint(&mut self, addr: SocketAddr) -> io::Result<()> {
+        // 12-47A P7-A3: ре-адресовка — `send_to` консумирует
+        // `peer_addr` на каждый датаграмм (своп виден сразу).
+        self.peer_addr = addr;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +142,23 @@ mod tests {
             .expect("таймаут");
         let mut buf = [0u8; 64];
         assert!(transport.recv_datagram(&mut buf).expect("приём").is_none());
+    }
+
+    /// 12-47A P7-A3: `set_endpoint` — ре-адресовка транспорта
+    /// (паритет mihomo `updateServerAddr`): `peer_ip` консумируется
+    /// новым сразу (бессокетный своп — без перепривязки).
+    #[test]
+    fn set_endpoint_repoints_transport() {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let mut transport =
+            SocketTransport::new(socket, "203.0.113.7:51820".parse().expect("эндпоинт"));
+        transport
+            .set_endpoint("198.51.100.9:443".parse().expect("новый эндпоинт"))
+            .expect("своп");
+        assert_eq!(
+            transport.peer_ip(),
+            IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9))
+        );
     }
 
     /// `peer_ip` — IP эндпоинта (не порт).

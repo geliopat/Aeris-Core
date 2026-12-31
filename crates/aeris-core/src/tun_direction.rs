@@ -502,7 +502,9 @@ fn run_session(
         crate::carrier_dialer::CarrierDialer::new(
             runtime.handle().clone(),
             VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls),
-            wg_nodes,
+            // Клон: индекс UDP-способности (5a0d, 12-47A P7-A1)
+            // консумирует `spec.udp` WG-шаблонов ПОСЛЕ сборки диалера.
+            wg_nodes.clone(),
             vless_carriers,
         ),
     ));
@@ -526,8 +528,10 @@ fn run_session(
     }
     // (5a0d) P8 UDP-гейт (срез 12-45 — паритет mihomo
     // `tunnel.go:691-694`): индекс UDP-способности — формы нод
-    // (успешно сложенные ноды; WG-ноги и отложенные записи НЕ
-    // входят — документированные аппроксимации `udp_support`) +
+    // (успешно сложенные ноды) + WG-ноги (12-47A P7-A1: нодный
+    // `udp`-ключ WG-шаблона КОНСУМИРУЕТСЯ — паритет
+    // `wireguard.go:361` `UDP: option.UDP`; отложенные записи НЕ
+    // входят — документированная аппроксимация `udp_support`) +
     // групповые спецификации ассембли (тип/`disable-udp`/члены/пин).
     // Шов ставится ПОСЛЕ композиции (прецедент швов (5a)).
     let udp_support = crate::udp_support::UdpSupportIndex::build(
@@ -535,7 +539,12 @@ fn run_session(
         composition
             .nodes()
             .iter()
-            .map(|(name, spec)| (name.clone(), spec.udp)),
+            .map(|(name, spec)| (name.clone(), spec.udp))
+            .chain(
+                wg_nodes
+                    .iter()
+                    .map(|(name, template)| (name.clone(), template.spec.udp)),
+            ),
     );
     // (5a0) D13 роутер (срез 12-38b): снимок поверхности ДО консюма
     // цепей/групп композицией (клон — пайплайн получает свою пару);

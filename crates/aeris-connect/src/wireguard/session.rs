@@ -75,7 +75,8 @@
 //! is never logged or surfaced (field paths only).
 
 use std::collections::VecDeque;
-use std::net::{SocketAddr, UdpSocket};
+use std::io;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use aeris_wireguard::obf::TYPE_TRANSPORT;
@@ -244,9 +245,14 @@ impl WireGuardSession {
     /// session (DNS like the one-shot `handshake()` path: first
     /// candidate wins).
     pub async fn connect(spec: &WireGuardNodeSpec) -> Result<Self, WireGuardConnectError> {
-        let addrs =
-            super::resolve_endpoint(&spec.config.server, spec.config.port, spec.dial.ip_version)
-                .await?;
+        let addrs = super::resolve_endpoint(
+            &spec.config.server,
+            spec.config.port,
+            spec.dial.ip_version,
+            spec.remote_dns_resolve,
+            &spec.dns,
+        )
+        .await?;
         // 12-43c N2 (документированный разрыв): WG-поверхность СЕРИЙНА
         // — цикл выбирает ЛОКАЛЬНЫЙ bind-сокет (первый удачный), а не
         // гонит диалы; `tcp-concurrent` — TCP-диал-сайты.
@@ -348,6 +354,25 @@ impl WireGuardSession {
     /// runtime driver calls this when it re-points the peer endpoint.
     pub fn reset_udp_window(&mut self) {
         self.udp_window = DEFAULT_UDP_WINDOW;
+    }
+
+    /// IP текущего эндпоинта (源-адрес деинкапсуляции — консумпция
+    /// ПОДАТУФЕКТНО; 12-47A P7-A3: драйвер сравнивает с новым
+    /// адресом пере-резолва).
+    #[must_use]
+    pub fn peer_ip(&self) -> IpAddr {
+        self.transport.peer_ip()
+    }
+
+    /// Смена эндпоинта (12-47A P7-A3 — паритет mihomo
+    /// `updateServerAddr` @ `wireguard.go:609-626`): транспорт
+    /// ре-адресует датаграммное назначение; хвостовое окно сбрасывается
+    /// (референс endpoint-change reset — `SetEndpointFromPacket`
+    /// peer.go:284-295; семантика [`Self::reset_udp_window`]).
+    pub fn set_endpoint(&mut self, addr: SocketAddr) -> io::Result<()> {
+        self.transport.set_endpoint(addr)?;
+        self.reset_udp_window();
+        Ok(())
     }
 
     /// First transport error observed inside `service`, if any (the
@@ -1107,6 +1132,10 @@ mod tests {
             config,
             amnezia,
             dial: Default::default(),
+            udp: false,
+            remote_dns_resolve: false,
+            dns: Vec::new(),
+            refresh_server_ip_interval: None,
         }
     }
 
@@ -1579,6 +1608,10 @@ mod tests {
             config,
             amnezia: default_params(),
             dial: Default::default(),
+            udp: false,
+            remote_dns_resolve: false,
+            dns: Vec::new(),
+            refresh_server_ip_interval: None,
         };
         let mut session =
             WireGuardSession::with_socket(&spec, client_socket, server_addr).expect("session");
@@ -1703,6 +1736,10 @@ mod tests {
             config,
             amnezia: default_params(),
             dial: Default::default(),
+            udp: false,
+            remote_dns_resolve: false,
+            dns: Vec::new(),
+            refresh_server_ip_interval: None,
         };
         let mut session =
             WireGuardSession::with_socket(&spec, client_socket, server_addr).expect("session");
