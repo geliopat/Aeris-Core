@@ -719,6 +719,48 @@ fn nameserver_policy_pairs_ride_document_order() {
 }
 
 #[test]
+fn proxy_server_policy_pairs_ride_document_order() {
+    // M-15б-1 (срез 15): D11 для ВТОРОГО ключа — эталонный
+    // orderedmap-набор несёт оба (config.go:246-248); обход
+    // собирает их НЕЗАВИСИМО одним проходом.
+    let document =
+        parse("dns: {proxy-server-nameserver-policy: {z.example: 1.1.1.1, a.example: 2.2.2.2}}");
+    let keys: Vec<&str> = document
+        .proxy_server_policy_pairs()
+        .expect("the pairs")
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(keys, vec!["z.example", "a.example"]);
+    // Первый ключ отсутствует — второй читается независимо.
+    assert!(document.nameserver_policy_pairs().is_none());
+    // Mismatch-формы читаются как ABSENT (дисциплина обхода).
+    for source in [
+        "dns: {proxy-server-nameserver-policy: null}",
+        "dns: {proxy-server-nameserver-policy: 42}",
+        "dns: {proxy-server-nameserver-policy: [a]}",
+    ] {
+        let document = parse(source);
+        assert!(document.proxy_server_policy_pairs().is_none(), "{source}");
+    }
+    // Пустая карта — SOME (пусто): секция встречена.
+    let document = parse("dns: {proxy-server-nameserver-policy: {}}");
+    assert_eq!(document.proxy_server_policy_pairs(), Some(&[][..]));
+    // Оба ключа в одном документе — порядок каждого свой.
+    let document = parse(
+        "dns: {nameserver-policy: {n2.example: 2}, proxy-server-nameserver-policy: {p2.example: 1, p1.example: 3}}",
+    );
+    let proxy_keys: Vec<&str> = document
+        .proxy_server_policy_pairs()
+        .expect("proxy pairs")
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(proxy_keys, vec!["p2.example", "p1.example"]);
+    assert!(document.nameserver_policy_pairs().is_some());
+}
+
+#[test]
 fn nameserver_policy_order_walk_reads_mismatches_as_absent() {
     // The walk is order-recovery only: every shape mismatch on the
     // way reads as None (the structural gate and the mappers own the

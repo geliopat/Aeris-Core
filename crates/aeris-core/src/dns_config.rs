@@ -51,7 +51,6 @@
 //!   ipv6, ipv6-timeout, fallback-lazy-query, listen,
 //!   listen-routing-mark, fake-ip-range6, fake-ip-filter-mode,
 //!   fake-ip-disable-mapping, cache-algorithm, cache-max-size,
-//!   proxy-server-nameserver, proxy-server-nameserver-policy,
 //!   direct-nameserver-follow-policy) ride
 //!   [`DnsWarning::KeyDeferred`] (the 11-1a deferral discipline: the
 //!   key identity is schema vocabulary — never the value); a later
@@ -64,8 +63,13 @@
 //!   every RawDNS field (config.go:222-251): a junk shape refuses at
 //!   load in both cores instead of riding silently. APPLICATION stays
 //!   deferred (Q5 — the interpretation is REPORTED in the slice
-//!   record). Unknown keys are ignored (the house schema pattern —
-//!   the aeris-reload R28 vector; Mihomo yaml parity).
+//!   record) EXCEPT `proxy-server-nameserver` +
+//!   `proxy-server-nameserver-policy` — M-15б-1 (срез 15) закрыл их
+//!   применение на слое загрузки: слоты [`RawDnsConfig`], маппер
+//!   (общая грамматика с nameserver-policy), кросс-гейт :1460-1462;
+//!   рантайм-консумпция нодного резолвера — M-15б-2. Unknown keys
+//!   are ignored (the house schema pattern — the aeris-reload R28
+//!   vector; Mihomo yaml parity).
 //! - The reference `fallback-filter.geosite` is deprecated upstream
 //!   (config.go:1608-1609 logs the replacement warning); Aeris keeps
 //!   the gate shape and reports the deferral instead of materialising.
@@ -111,9 +115,13 @@
 //!   null/empty list stays empty and then refuses. The
 //!   respect-rules/proxy-server-nameserver validation (:1423-1425 —
 //!   срез 12-38b): the EMPTINESS gate is LIVE (respect-rules on +
-//!   ключ absent/null/пустой список → отказ); the key VALUE stays
-//!   deferred (гейт читает сырую секцию — значение не парсится,
-//!   дисциплина ключ-идентичности).
+//!   ключ absent/null/пустой список → отказ); M-15б-1 (срез 15):
+//!   значение ключа БОЛЬШЕ не отложено — едет в слот
+//!   `RawDnsConfig::proxy_server_nameserver` (гейт пустоты читает
+//!   сырую секцию — паритет рантайма :1423-1425 не зависит от слоя).
+//!   Кросс-гейт :1460-1462 (непустая политика + пустой
+//!   proxy-server-nameserver → отказ) — в маппер (прецедент D9),
+//!   M-15б-1.
 //!
 //! # Failure discipline
 //!
@@ -228,11 +236,6 @@ const DEFERRED_KEYS: &[(&str, &str)] = &[
     ("listen", "dns.listen"),
     ("listen-routing-mark", "dns.listen-routing-mark"),
     ("prefer-h3", "dns.prefer-h3"),
-    ("proxy-server-nameserver", "dns.proxy-server-nameserver"),
-    (
-        "proxy-server-nameserver-policy",
-        "dns.proxy-server-nameserver-policy",
-    ),
 ];
 
 // ---------------------------------------------------------------------------
@@ -267,8 +270,9 @@ pub struct DnsMapping {
 /// point — the `dns_section()`/`hosts_section()` accessors). The
 /// structural gate ([`ConfigDocument::check`]) stays the caller's: the
 /// mapping is fail-closed ON ITS OWN (the `tun_command` precedent).
-/// The nameserver-policy pair order rides the document-order walk
-/// (D11 — срез 12-37): `ConfigDocument::nameserver_policy_pairs()`.
+/// The policy pair order rides the document-order walk
+/// (D11 — срез 12-37): `ConfigDocument::nameserver_policy_pairs()` и
+/// `ConfigDocument::proxy_server_policy_pairs()` (M-15б-1).
 pub fn map_from_document(
     doc: &ConfigDocument,
     lan_addresses: &[IpAddr],
@@ -278,6 +282,7 @@ pub fn map_from_document(
         doc.hosts_section(),
         lan_addresses,
         doc.nameserver_policy_pairs(),
+        doc.proxy_server_policy_pairs(),
     )
 }
 
@@ -289,7 +294,7 @@ pub fn map_dns_config(
     hosts: Option<&Map<String, Value>>,
     lan_addresses: &[IpAddr],
 ) -> Result<DnsMapping, DnsConfigError> {
-    map_dns_config_with_policy_order(dns, hosts, lan_addresses, None)
+    map_dns_config_with_policy_order(dns, hosts, lan_addresses, None, None)
 }
 
 /// Maps the decoded `dns:` section + the top-level `hosts:` section
@@ -297,15 +302,18 @@ pub fn map_dns_config(
 /// the reference defaults — [`RawDnsConfig::default`]).
 /// `lan_addresses` injects the host LAN address list for the hosts
 /// `lan` marker (D-54 — the production probe rides the composition
-/// slice; the tests inject fixtures). `policy_order` carries the
-/// `dns.nameserver-policy` pairs in DOCUMENT order (D11 — срез
-/// 12-37; `None` → the sorted decode source). See the module docs for
-/// the field set, the null discipline and the failure policy.
+/// slice; the tests inject fixtures). `policy_order` /
+/// `proxy_policy_order` carry the `dns.nameserver-policy` /
+/// `dns.proxy-server-nameserver-policy` pairs in DOCUMENT order (D11 —
+/// срез 12-37; M-15б-1; `None` → the sorted decode source). See the
+/// module docs for the field set, the null discipline and the failure
+/// policy.
 pub fn map_dns_config_with_policy_order(
     dns: Option<&Map<String, Value>>,
     hosts: Option<&Map<String, Value>>,
     lan_addresses: &[IpAddr],
     policy_order: Option<&[(String, Value)]>,
+    proxy_policy_order: Option<&[(String, Value)]>,
 ) -> Result<DnsMapping, DnsConfigError> {
     let empty = Map::new();
     let dns = dns.unwrap_or(&empty);
@@ -435,7 +443,33 @@ pub fn map_dns_config_with_policy_order(
 
     // nameserver-policy (D10 comma split + D11 document order +
     // pattern/endpoint validation).
-    raw.policy_pairs = map_nameserver_policy(dns, policy_order)?;
+    raw.policy_pairs = map_policy_pairs(dns, policy_order, "nameserver-policy")?;
+
+    // proxy-server-nameserver + proxy-server-nameserver-policy
+    // (M-15б-1, паритет config.go:1453-1462): нодный резолвер и его
+    // политика. Грамматика политики — ТА ЖЕ, что у nameserver-policy
+    // (D10-сплит, D11-порядок документа, формы среза 14, пост-сплит-
+    // валидация); сенинал RULES НЕ запекается — эталонный вызов
+    // `parseNameServer/Policy` получает respectRules=FALSE
+    // (config.go:1453/1457), консумпция (M-15б-2) обязана сохранить.
+    raw.proxy_server_nameserver = want_string_list(
+        dns,
+        "proxy-server-nameserver",
+        "dns.proxy-server-nameserver",
+        &[],
+    )?;
+    validate_endpoints(&raw.proxy_server_nameserver, "dns.proxy-server-nameserver")?;
+    raw.proxy_server_policy_pairs =
+        map_policy_pairs(dns, proxy_policy_order, "proxy-server-nameserver-policy")?;
+    // Кросс-гейт (:1460-1462): непустая политика + пустой
+    // proxy-server-nameserver → отказ загрузки. Пустота — ПОСЛЕ
+    // сплита/маппинга (паритет эталонных `len()`-проверок :1460).
+    if !raw.proxy_server_policy_pairs.is_empty() && raw.proxy_server_nameserver.is_empty() {
+        return Err(invalid(
+            "dns.proxy-server-nameserver",
+            "disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set",
+        ));
+    }
 
     // hosts (the top-level section; the lan marker via injection).
     raw.hosts = map_hosts(hosts, lan_addresses)?;
@@ -701,10 +735,12 @@ fn validate_bootstrap_endpoints(list: &[String]) -> Result<(), DnsConfigError> {
 // nameserver-policy
 // ---------------------------------------------------------------------------
 
-/// The `nameserver-policy` pairs: pattern → endpoint list. The value
-/// forms follow the gate (`check_nameserver_policy`): a string or a
-/// list of non-empty strings (an empty list is gate-legal — the
-/// reference keeps the pair with empty nameservers).
+/// The policy pairs of one nameserver-policy-shaped section key:
+/// `nameserver-policy` OR `proxy-server-nameserver-policy` (M-15б-1 —
+/// грамматика у обоих ключей ТА ЖЕ: эталонный вызов
+/// `parseNameServerPolicy` config.go:1449/1457). `section_key` rides
+/// the section key; the error paths derive from it
+/// (`dns.<section_key>`).
 ///
 /// Pair order (D11 — срез 12-37, решение владельца 30.12): the
 /// DOCUMENT key order when the order walk met the mapping (`ordered`;
@@ -721,10 +757,12 @@ fn validate_bootstrap_endpoints(list: &[String]) -> Result<(), DnsConfigError> {
 /// with its spelling (`kLower` prefix check, `k[8:]`/`k[9:]` slice —
 /// config.go:1380-1383; the suffix rides `char_indices().nth(8/9)` —
 /// panic-free and equal for every input the prefix check accepts).
-/// Subkeys ride RAW (the reference stores them as written; the
-/// whitespace validation — `ValidAndSplitDomain` refuses leading/
-/// trailing whitespace, the Aeris policy layer trims — is a recorded
-/// finding, not this slice's decision).
+///
+/// Whitespace (M-15а, срез 14 — решение владельца 31.12 «выровнять по
+/// эталону»): ведущий/хвостовой пробел субключей (после D10-сплита) и
+/// одноключевого ключа — ОТКАЗ загрузки (паритет пост-сплит-
+/// валидации эталона config.go:1408 → `ValidAndSplitDomain`
+/// domain.go:42-49).
 ///
 /// Every subkey validates through the policy layer normalisation
 /// (trim `+`/`.` + lowercase — an empty normalisation refuses,
@@ -734,13 +772,12 @@ fn validate_bootstrap_endpoints(list: &[String]) -> Result<(), DnsConfigError> {
 /// `geosite:`/`rule-set:` prefixed patterns pass through as stored
 /// patterns (the matcher runtime is outside this slice — documented
 /// inertness; the rule-set provider validation rides срез 12-39).
-fn map_nameserver_policy(
+fn map_policy_pairs(
     section: &Map<String, Value>,
     ordered: Option<&[(String, Value)]>,
+    section_key: &'static str,
 ) -> Result<Vec<(String, Vec<String>)>, DnsConfigError> {
-    let policy = section
-        .get("nameserver-policy")
-        .filter(|value| !value.is_null());
+    let policy = section.get(section_key).filter(|value| !value.is_null());
     // The pair source: the document-order walk (D11) when it met the
     // mapping; the sorted decode otherwise (the pre-12-37 source).
     let entries: Vec<(&str, &Value)> = match ordered {
@@ -754,7 +791,7 @@ fn map_nameserver_policy(
             };
             policy
                 .as_object()
-                .ok_or_else(|| invalid("dns.nameserver-policy", "expected a mapping"))?
+                .ok_or_else(|| invalid(format!("dns.{section_key}"), "expected a mapping"))?
                 .iter()
                 .map(|(key, value)| (key.as_str(), value))
                 .collect()
@@ -763,7 +800,7 @@ fn map_nameserver_policy(
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
     for (key, value) in entries {
         if key.trim().is_empty() {
-            return Err(invalid("dns.nameserver-policy", "empty pattern key"));
+            return Err(invalid(format!("dns.{section_key}"), "empty pattern key"));
         }
         let endpoints = match value {
             Value::String(text) if !text.trim().is_empty() => vec![text.clone()],
@@ -777,14 +814,14 @@ fn map_nameserver_policy(
                     Value::Number(number) => Some(Ok(number.to_string())),
                     Value::Bool(flag) => Some(Ok(flag.to_string())),
                     _ => Some(Err(invalid(
-                        "dns.nameserver-policy[]",
+                        format!("dns.{section_key}[]"),
                         "expected a list of non-empty strings",
                     ))),
                 })
                 .collect::<Result<Vec<_>, _>>()?,
             _ => {
                 return Err(invalid(
-                    "dns.nameserver-policy[]",
+                    format!("dns.{section_key}[]"),
                     "expected a string or a list of non-empty strings",
                 ));
             }
@@ -816,7 +853,7 @@ fn map_nameserver_policy(
                     // проверкой — они идут в конструктор матчера).
                     if subkey != subkey.trim() {
                         return Err(invalid(
-                            "dns.nameserver-policy",
+                            format!("dns.{section_key}"),
                             "pattern subkey has leading/trailing whitespace",
                         ));
                     }
@@ -838,7 +875,7 @@ fn map_nameserver_policy(
             // вызове. geosite:/rule-set: ветки выше не трогаем.
             if key != key.trim() {
                 return Err(invalid(
-                    "dns.nameserver-policy",
+                    format!("dns.{section_key}"),
                     "pattern key has leading/trailing whitespace",
                 ));
             }
@@ -850,7 +887,7 @@ fn map_nameserver_policy(
         for (entry_idx, entry) in endpoints.iter().enumerate() {
             parse_endpoint(entry).map_err(|_| {
                 invalid(
-                    format!("dns.nameserver-policy[{pair_idx}][]{entry_idx}"),
+                    format!("dns.{section_key}[{pair_idx}][]{entry_idx}"),
                     "resolver endpoint entry is malformed",
                 )
             })?;
@@ -1189,19 +1226,13 @@ hosts:
         let lan = fixture_lan_addresses();
         let mapping = map_fixture(FULL_FIXTURE, &lan).expect("the full fixture maps");
         assert!(mapping.enabled);
-        // The fixture carries `proxy-server-nameserver` (срез
-        // 12-38b: respect-rules ON requires the key non-empty), so
-        // the deferred-key discipline REPORTS exactly that one key;
-        // все прочие покрытые поля — не отложенные.
-        assert_eq!(
-            mapping.warnings,
-            vec![DnsWarning::KeyDeferred {
-                key: "dns.proxy-server-nameserver"
-            }],
-            "{:?}",
-            mapping.warnings
-        );
+        // M-15б-1 (срез 15): `proxy-server-nameserver` БОЛЬШЕ не
+        // отложен — слот едет в RawDnsConfig; фикс не содержит
+        // прочих отложенных ключей → предупреждений НЕТ.
+        assert!(mapping.warnings.is_empty(), "{:?}", mapping.warnings);
         let raw = &mapping.raw;
+        assert_eq!(raw.proxy_server_nameserver, vec!["223.5.5.5".to_owned()]);
+        assert!(raw.proxy_server_policy_pairs.is_empty());
         assert_eq!(
             raw.nameserver,
             vec![
@@ -1634,9 +1665,13 @@ dns:
         let section =
             json_map(r#"{"respect-rules": true, "proxy-server-nameserver": ["223.5.5.5"]}"#);
         let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
-        // Значение НЕ хранится (дисциплина отложенного ключа — только
-        // REPORTED-предупреждение).
-        assert!(mapping.warnings.contains(&DnsWarning::KeyDeferred {
+        // M-15б-1 (срез 15): значение едет в слот (дисциплина
+        // отложенного ключа СНЯТА для этого ключа).
+        assert_eq!(
+            mapping.raw.proxy_server_nameserver,
+            vec!["223.5.5.5".to_owned()]
+        );
+        assert!(!mapping.warnings.contains(&DnsWarning::KeyDeferred {
             key: "dns.proxy-server-nameserver"
         }));
         // Проход: голый скаляр (Aeris-терпимость скаляров — гейт не
@@ -1654,6 +1689,122 @@ dns:
         let section = json_map(r#"{"respect-rules": true, "proxy-server-nameserver": null}"#);
         let err = map_dns_config(Some(&section), None, &[]).expect_err("refuses");
         assert!(!err.to_string().contains("secret"));
+    }
+
+    /// M-15б-1 (срез 15): `proxy-server-nameserver` — слот +
+    /// валидация (паритет эталонного `parseNameServer` config.go:1453;
+    /// сенинал RULES НЕ запекается — консумпция M-15б-2).
+    #[test]
+    fn proxy_server_nameserver_maps_and_validates() {
+        let section =
+            json_map(r#"{"proxy-server-nameserver": ["223.5.5.5", "tls://8.8.8.8:853"]}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert_eq!(
+            mapping.raw.proxy_server_nameserver,
+            vec!["223.5.5.5".to_owned(), "tls://8.8.8.8:853".to_owned()]
+        );
+        // KeyDeferred-предупреждение СНЯТО (ключ больше не отложен).
+        assert!(mapping.warnings.is_empty(), "{:?}", mapping.warnings);
+        // Скаляр-терпимость (D-66 п.1) + null-дисциплина.
+        let section = json_map(r#"{"proxy-server-nameserver": "223.5.5.5"}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert_eq!(
+            mapping.raw.proxy_server_nameserver,
+            vec!["223.5.5.5".to_owned()]
+        );
+        let section = json_map(r#"{"proxy-server-nameserver": null}"#);
+        let mapping = map_dns_config(Some(&section), None, &[]).expect("maps");
+        assert!(mapping.raw.proxy_server_nameserver.is_empty());
+        // Битый эндпоинт — отказ на маппинге (позиция в пути; рантайм-
+        // парсинг эталона :1453 отказывает на загрузке).
+        let section = json_map(r#"{"proxy-server-nameserver": ["ftp://bad.example/x"]}"#);
+        let err = map_dns_config(Some(&section), None, &[]).expect_err("refuses");
+        assert!(
+            matches!(
+                &err,
+                DnsConfigError::InvalidField { field, .. }
+                    if field == "dns.proxy-server-nameserver[0]"
+            ),
+            "{err:?}"
+        );
+        // DIAGNOSTICS: значение не едет в текст отказа.
+        let section = json_map(r#"{"proxy-server-nameserver": ["secret-resolver.example"]}"#);
+        let err = map_dns_config(Some(&section), None, &[]).expect_err("refuses");
+        assert!(!err.to_string().contains("secret-resolver"), "{err:?}");
+    }
+
+    /// M-15б-1 (срез 15): `proxy-server-nameserver-policy` — ТА ЖЕ
+    /// грамматика, что у nameserver-policy (паритет эталонного вызова
+    /// `parseNameServerPolicy` config.go:1457): D10-сплит, D11-порядок
+    /// документа, формы среза 14, пробельный отказ.
+    #[test]
+    fn proxy_server_policy_pairs_share_the_grammar() {
+        //Cross-gate :1460-1462 требует непустой proxy-server-nameserver
+        // при непустой политике — фикстуры несут его.
+        let yaml = "dns:\n  proxy-server-nameserver: [223.5.5.5]\n  proxy-server-nameserver-policy:\n    \"z.example\": 1.1.1.1\n    \"a.example,b.example\": 2.2.2.2\n";
+        let mapping = map_fixture(yaml, &[]).expect("maps");
+        // D11: порядок документа (z ПЕРВЫЙ — сортировка потеряла бы).
+        assert_eq!(
+            mapping.raw.proxy_server_policy_pairs,
+            vec![
+                ("z.example".to_owned(), vec!["1.1.1.1".to_owned()]),
+                ("a.example".to_owned(), vec!["2.2.2.2".to_owned()]),
+                ("b.example".to_owned(), vec!["2.2.2.2".to_owned()]),
+            ]
+        );
+        // Формы среза 14 доезжают КАК ЕСТЬ (префиксы нормализует
+        // слой политики при консумпции).
+        let yaml = "dns:\n  proxy-server-nameserver: [223.5.5.5]\n  proxy-server-nameserver-policy:\n    \"+.svc.example\": 1.1.1.1\n    \"*.dot.example\": 2.2.2.2\n";
+        let mapping = map_fixture(yaml, &[]).expect("maps");
+        assert_eq!(mapping.raw.proxy_server_policy_pairs.len(), 2);
+        assert_eq!(mapping.raw.proxy_server_policy_pairs[0].0, "+.svc.example");
+        // Пробельный субключ — отказ (M-15а паритет :1408).
+        let yaml = "dns:\n  proxy-server-nameserver: [223.5.5.5]\n  proxy-server-nameserver-policy:\n    \"a.example, b.example\": 1.1.1.1\n";
+        assert!(map_fixture(yaml, &[]).is_err());
+        // Битый эндпоинт — отказ с путём `dns.proxy-server-nameserver-policy`.
+        let section =
+            json_map(r#"{"proxy-server-nameserver-policy": {"a.example": "ftp://bad.example/x"}}"#);
+        let err = map_dns_config(Some(&section), None, &[]).expect_err("refuses");
+        assert!(
+            matches!(
+                &err,
+                DnsConfigError::InvalidField { field, .. }
+                    if field == "dns.proxy-server-nameserver-policy[0][]0"
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// M-15б-1 (срез 15): кросс-гейт :1460-1462 — непустая политика +
+    /// пустой `proxy-server-nameserver` → отказ загрузки.
+    #[test]
+    fn proxy_cross_gate_policy_requires_nameserver() {
+        // Отказ: политика задана, неймсервер ABSENT / null / [].
+        let yaml = "dns:\n  proxy-server-nameserver-policy:\n    a.example: 1.1.1.1\n";
+        let err = map_fixture(yaml, &[]).expect_err("refuses");
+        assert!(
+            matches!(
+                &err,
+                DnsConfigError::InvalidField { field, .. }
+                    if field == "dns.proxy-server-nameserver"
+            ),
+            "{err:?}"
+        );
+        for nameserver in ["null", "[]"] {
+            let yaml = format!(
+                "dns:\n  proxy-server-nameserver: {nameserver}\n  proxy-server-nameserver-policy:\n    a.example: 1.1.1.1\n"
+            );
+            assert!(map_fixture(&yaml, &[]).is_err(), "{nameserver}");
+        }
+        // Проход: оба ключа заданы.
+        let yaml = "dns:\n  proxy-server-nameserver: [223.5.5.5]\n  proxy-server-nameserver-policy:\n    a.example: 1.1.1.1\n";
+        assert!(map_fixture(yaml, &[]).is_ok());
+        // Проход: пустая карта политики ({}) — пары пусты, гейт молчит.
+        let yaml = "dns:\n  proxy-server-nameserver-policy: {}\n";
+        assert!(map_fixture(yaml, &[]).is_ok());
+        // Проход: политика отсутствует, неймсервер задан.
+        let yaml = "dns:\n  proxy-server-nameserver: [223.5.5.5]\n";
+        assert!(map_fixture(yaml, &[]).is_ok());
     }
 
     #[test]

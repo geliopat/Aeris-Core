@@ -343,10 +343,11 @@ pub struct FallbackFilter {
 /// форм @ component/trie/domain.go:106-121).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyKind {
-    /// Голый ключ: вершина + поддомены любой глубины (Аэрис-семантика
-    /// суффикса — сохранена; дивергенция от трие «вершина только»
-    /// (domain_test.go:32 — `www.google.com` НЕ матчит вставленный
-    /// `google.com`) — находка вне объёма M-15а, задокументирована).
+    /// Голый ключ: вершина + поддомены любой глубины. Решение
+    /// владельца 31.12 (M-15а, вариант (а)): суффиксная семантика
+    /// AERIS сохранена (дивергенция от трие «вершина только» —
+    /// domain_test.go:32 — санкционирована; находка была вне объёма
+    /// D-66 п.4, вынесена владельцу как TBD и закрыта).
     Plain,
     /// `+.суффикс` — вершина + поддомены любой глубины (паритет
     /// двойной вставки domain.go:112-118: точная запись + dot-
@@ -528,6 +529,19 @@ pub struct RawDnsConfig {
     pub hosts: HashMap<String, HostValue>,
     /// `nameserver-policy` pairs (pattern → endpoints).
     pub policy_pairs: Vec<(String, Vec<String>)>,
+    /// `proxy-server-nameserver` entries (M-15б-1, паритет
+    /// `RawDNS.ProxyServerNameserver` config.go:247): нодный
+    /// резолвер. Эталонный `parseNameServer(..., false, ...)`
+    /// (config.go:1453) НЕ запекает сенинал RULES — консумпция
+    /// (M-15б-2) обязана сохранить это (прямой список, без
+    /// respect-rules-сенала).
+    pub proxy_server_nameserver: Vec<String>,
+    /// `proxy-server-nameserver-policy` pairs (M-15б-1, паритет
+    /// `RawDNS.ProxyServerNameserverPolicy` config.go:248): грамматика
+    /// ТА ЖЕ, что у [`Self::policy_pairs`] (D10-сплит, формы среза 14,
+    /// пост-сплит-валидация; эталонный вызов config.go:1457 —
+    /// `respectRules=FALSE`).
+    pub proxy_server_policy_pairs: Vec<(String, Vec<String>)>,
     /// `fallback-filter`.
     pub fallback_filter: FallbackFilter,
     /// `respect-rules`.
@@ -559,6 +573,8 @@ impl Default for RawDnsConfig {
             direct_nameserver: Vec::new(),
             hosts: HashMap::new(),
             policy_pairs: Vec::new(),
+            proxy_server_nameserver: Vec::new(),
+            proxy_server_policy_pairs: Vec::new(),
             fallback_filter: FallbackFilter::default(),
             respect_rules: false,
             enhanced_mode: String::new(),

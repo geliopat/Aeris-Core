@@ -6533,3 +6533,43 @@ S1…S6`), ревью оркестратора, матрица
   M-15б (`proxy-server-nameserver` + `proxy-server-nameserver-policy`
   + кросс-гейт config.go:1460-1462) — ЗАПЛАНИРОВАН решением
   владельца 31.12; оценка скоупа — следующие шаги.
+
+## 31.12.2026 — M-15б-1 (срез 15): слой загрузки proxy-server-nameserver + proxy-server-nameserver-policy
+
+- **Решение владельца 31.12:** голый ключ nameserver-policy —
+  вариант (а) (семантика Aeris сохранена — док `PolicyKind::Plain`);
+  M-15б — «начинай» (слой загрузки M-15б-1).
+- **Реализовано:**
+  - `RawDnsConfig`: слоты `proxy_server_nameserver` +
+    `proxy_server_policy_pairs` (aeris-dns).
+  - `dns_config.rs`: `map_nameserver_policy` обобщён в
+    `map_policy_pairs` (параметр секционного ключа; пути ошибок
+    `dns.<ключ>`); оба ключа консумируются маппером: список —
+    терминами D-66 п.1 + валидация эндпоинтов, политика — ТА ЖЕ
+    грамматика, что nameserver-policy (D10-сплит, формы среза 14,
+    пробельный отказ); сенинал RULES НЕ запекается (эталон
+    `parseNameServer/Policy` — `respectRules=FALSE`,
+    config.go:1453/1457).
+  - Кросс-гейт :1460-1462 (непустая политика + пустой
+    `proxy-server-nameserver` → отказ) — в маппер (прецедент D9).
+  - `aeris-config`: обход порядка документа ОБЩЁН на оба ключа
+    одним проходом (`DnsWalk` собирает пару списков;
+    `ConfigDocument::proxy_server_policy_pairs()`; макрос
+    absent-форм параметризован).
+  - KeyDeferred-предупреждения по двум ключам СНЯТЫ
+    (DEFERRED_KEYS 12 → 10 записей).
+  - Тесты: `proxy_server_nameserver_maps_and_validates`,
+    `proxy_server_policy_pairs_share_the_grammar`,
+    `proxy_cross_gate_policy_requires_nameserver` (aeris-core);
+    `proxy_server_policy_pairs_ride_document_order` (aeris-config);
+    обновлены `full_fixture_maps_every_field` +
+    `respect_rules_cross_gate_proxy_nameserver_emptiness`.
+- **Гейты:** fmt=0; clippy --workspace --all-targets -D warnings=0;
+  cargo test --workspace --locked — 0 failed; MSRV 1.89.0=0;
+  deny=0; check_docs=0.
+- **Scope (честно):** рантайм-консумпция нодного резолвера —
+  M-15б-2 (шов «нодный резолвер»: отдельная цепочка со своим
+  кэшем + полиси-трие, паритет `ProxyResolver` resolver.go:614-622;
+  инвентаризация сайтов резолва нод-эндпоинтов aeris-core —
+  следующие шаги). Слоты инертны до M-15б-2 (документировано в
+  `RawDnsConfig`-доках).
