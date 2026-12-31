@@ -285,6 +285,32 @@ fn session_thread(
 // the session body (поток-владелец — D-g21)
 // ---------------------------------------------------------------------------
 
+/// Прод-пробы доступности стека (срез 12-47B — контракт
+/// `aeris-tun::StackAvailability`; политика резолва —
+/// `aeris-tun::resolve_stack`). Честные значения с обоснованием —
+/// пробы НЕ выдумывают доступность (модуль `resolve`):
+///
+/// - `system: false` — транспорт System/Mixed в срезе НЕ реализован
+///   (механика «TCP через системный стек» — TBD владельцу); ре-
+///   инъекция пакетов Wintun-адаптера в ядро физически невозможна
+///   (пакеты читает приложение; факт зафиксирован этапа 11 —
+///   `plan_stage11_integration`);
+/// - `rips: true` — нативный RIPS-движок (`aeris-rips`) — часть
+///   бинария, хост-зависимостей нет;
+/// - `rips_stable: false` — DEFAULTS-гейт («RIPS после подтверждения
+///   стабильности; до этого не объявлять готовым»): артефакта
+///   подтверждения стабильности нет — явный `stack: rips`-запрос
+///   исполняется С Warning-диагностикой, AUTO-политика RIPS не
+///   выбирает.
+#[must_use]
+fn stack_probes() -> aeris_tun::StackAvailability {
+    aeris_tun::StackAvailability {
+        system: false,
+        rips: true,
+        rips_stable: false,
+    }
+}
+
 /// The session composition (рецепт `full_assembled_path_on_real_host`
 /// плюс прод-композиции 12-12-iii/прод-бундла): сначала конфиг-гейты,
 /// затем устройство, пробы, сборка, DNS, диалер, сессия и луп.
@@ -337,6 +363,39 @@ fn run_session(
         eprintln!("aeris-core: tun.enable is off; the session stays off");
         return Ok(());
     }
+
+    // (0b) V6 (срез 12-47B): `tun.stack` КОНСУМИРУЕТСЯ живым путём —
+    // РАННИЙ гейт (дешёвый — ДО OS-эффектов старта устройства;
+    // прецедент «конфиг-гейты ДО OS-эффектов»). Контракт D-04/
+    // TUN-01; политика `aeris-tun::resolve_stack` — явная
+    // диагностика, скрытая смена стека запрещена (AGENTS §2). До
+    // 12-47B рантайм-путь стек НЕ читал (всегда Wintun+RIPS) —
+    // тихая подмена запрошенного режима; теперь якорь честен:
+    // - `stack: rips` — рантайм RIPS + Warning о стабильности
+    //   (явный запрос НЕ требует подтверждения — политика резолва);
+    // - `stack: system`/`mixed` — FAIL-CLOSED (типизированный отказ
+    //   сессии): транспорт System/Mixed в срезе НЕ реализован
+    //   (механика — TBD владельцу; ре-инъекция пакетов в системный
+    //   стек физически невозможна в Wintun-модели — факт этапа 11);
+    //   тихий ран RIPS на таком запросе = скрытый фолбэк (запрет);
+    // - `stack: auto`/отсутствие — резолв AUTO-политикой: при
+    //   неподтверждённой стабильности и недоступном System —
+    //   fail-closed (DEFAULTS-гейт).
+    // Парсинг — тот же `TunStack::parse`, что и в `TunConfig::from_raw`
+    // (шаг (2)): чистая функция, повтор детерминистичен.
+    let (requested_stack, stack_note) = aeris_tun::TunStack::parse(&raw.stack)
+        .map_err(|error| format!("the tun stack: {error}"))?;
+    let stack_resolution = aeris_tun::resolve_stack(requested_stack, stack_note, stack_probes())
+        .map_err(|error| format!("the tun stack: {error}"))?;
+    for diagnostic in &stack_resolution.diagnostics {
+        eprintln!(
+            "aeris-core: tun stack ({:?}): {}",
+            diagnostic.kind, diagnostic.message
+        );
+    }
+    // Рантайм-путь исполняет только RIPS-резолв (иное — либо отказ
+    // выше, либо недостижимо при текущих пробах `stack_probes`).
+    debug_assert!(stack_resolution.resolved == aeris_tun::TunStack::Rips);
 
     // (1) The device layer (прецедент `tun wg` CLI: разрешение
     // библиотеки (TOFU-пины WINTUN-SEC-1 — общий
@@ -830,6 +889,47 @@ mod tests {
 
     fn document(yaml: &str) -> Arc<ConfigDocument> {
         Arc::new(ConfigDocument::parse(yaml.to_owned()).expect("parse"))
+    }
+
+    /// 12-47B: прод-пробы + резолв `tun.stack` — формы профиля:
+    /// явный `rips` исполняется С Warning стабильности (DEFAULTS-
+    /// гейт); `system`/`mixed` — честный fail-closed (транспорт
+    /// не реализован — тихий ран RIPS был бы скрытым фолбэком);
+    /// `auto`/отсутствие — fail-closed (стабильность не
+    /// подтверждена + System недоступен).
+    #[test]
+    fn stack_probes_resolve_profile_shapes() {
+        // Явный `rips` — рантайм + Warning о стабильности.
+        let resolution = aeris_tun::resolve_stack(
+            aeris_tun::TunStack::Rips,
+            aeris_tun::ParseNote::Exact,
+            stack_probes(),
+        )
+        .expect("явный rips исполняется");
+        assert_eq!(resolution.resolved, aeris_tun::TunStack::Rips);
+        assert_eq!(resolution.diagnostics.len(), 1);
+        assert_eq!(
+            resolution.diagnostics[0].kind,
+            aeris_tun::DiagnosticKind::Warning
+        );
+        // `system`/`mixed` — fail-closed (типизированный отказ).
+        for requested in [aeris_tun::TunStack::System, aeris_tun::TunStack::Mixed] {
+            let err =
+                aeris_tun::resolve_stack(requested, aeris_tun::ParseNote::Exact, stack_probes())
+                    .expect_err("транспорт не реализован");
+            assert!(
+                matches!(err, aeris_tun::TunError::DeviceUnavailable(_)),
+                "{requested:?}: {err:?}"
+            );
+        }
+        // `auto` (в т.ч. отсутствие ключа) — fail-closed.
+        let err = aeris_tun::resolve_stack(
+            aeris_tun::TunStack::Auto,
+            aeris_tun::ParseNote::AbsentResolvedToAuto,
+            stack_probes(),
+        )
+        .expect_err("авто-политика не выбирает неподтверждённый RIPS");
+        assert!(matches!(err, aeris_tun::TunError::DeviceUnavailable(_)));
     }
 
     /// ReCreate-порядок: предыдущая сессия стопит и JOIN'ится ПЕРЕД
