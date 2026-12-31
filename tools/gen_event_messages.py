@@ -65,22 +65,19 @@ def symbolic_name(variant: str) -> str:
 def render_mc(entries: list[tuple[str, int]]) -> str:
     # ASCII-only: `mc.exe` accepts a narrow code page — the artifact
     # carries no non-ASCII bytes (deterministic, toolchain-safe).
+    # M-27 (31.12): синтаксис приведён к валидному MC — `mc.exe` НЕ
+    # поддерживает комментарии (ни `%%`, ни `//` — проверено 31.12,
+    # SDK 10.0.26100.0), поэтому пояснения живут в BUILDING.md;
+    # `LanguageNames` вместо голого `Language=English .`-блока.
+    # Артефакт компилируется mc.exe/rc.exe/link.exe (проверка — M-27).
     lines = [
-        "%% AerisSvc event message resources - GENERATED ARTIFACT.",
-        "%% Source of truth: crates/aeris-service/src/eventlog.rs (render arms).",
-        "%% Regenerate: python tools/gen_event_messages.py (BUILDING.md - build).",
-        "%%",
-        "%% Format strings are '%1' PASS-THROUGH: the runtime renders complete",
-        "%% sentences as insertion strings (redaction discipline); the message",
-        "%% resource only fixes the EventLog UI rendering (12-6a-3/12-6a-4).",
         "SeverityNames=(Success=0x0:STATUS_SEVERITY_SUCCESS",
         "               Informational=0x1:STATUS_SEVERITY_INFORMATIONAL",
         "               Warning=0x2:STATUS_SEVERITY_WARNING",
         "               Error=0x3:STATUS_SEVERITY_ERROR",
         "               )",
         "",
-        "Language=English",
-        ".",
+        "LanguageNames=(English=0x409:MSG00409)",
         "",
     ]
     for variant, event_id in entries:
