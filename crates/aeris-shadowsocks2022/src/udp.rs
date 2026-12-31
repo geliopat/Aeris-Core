@@ -186,9 +186,20 @@ impl std::fmt::Debug for ServerSession {
 /// Transport-agnostic: [`UdpSession::encode`] produces wire bytes,
 /// [`UdpSession::decode`] consumes them — the caller wires the socket
 /// (Aeris dispatch sends/receives through `aeris-transport`).
+///
+/// M-16а (паритет-программа): [`UdpSession::split`] расщепляет сессию на
+/// НЕЗАВИСИМые send/recv-половины (состояния направленно-раздельны;
+/// общий только `udp_chacha` — симметричный, Clone) — TUN-мост требует
+/// конкурентных направлений без сериализации.
 pub struct UdpSession {
+    send: UdpSendHalf,
+    recv: UdpRecvHalf,
+}
+
+/// Send-половина [`UdpSession`] (M-16а): packet-counter + шифр-материал
+/// исходящих датаграмм (состояние — ПОСЛЕДОВАТЕЛЬНО: один владелец).
+pub struct UdpSendHalf {
     method: CipherMethod,
-    psks: Vec<Vec<u8>>,
     psk_hashes: Vec<[u8; AES_BLOCK_SIZE]>,
     session_id: u64,
     next_packet_id: u64,
@@ -203,6 +214,18 @@ pub struct UdpSession {
     send_header_block: Option<AesBlock>,
     /// AES send path: EIH block ciphers (psk_i for i in 0..psk_count-1).
     send_eih_blocks: Vec<AesBlock>,
+}
+
+/// Receive-половина [`UdpSession`] (M-16а): сервер-сессии + окна
+/// реплей-защиты (состояние — однопоточное владение одной задачей).
+pub struct UdpRecvHalf {
+    method: CipherMethod,
+    psks: Vec<Vec<u8>>,
+    /// Echo-контроль: клиентский session id (сервер эхо-возвращает).
+    session_id: u64,
+    /// ChaCha path: симметричный шифр датаграмм (Clone — копия
+    /// send-половины; состояние на вызов ОТСУТСТВУЕТ).
+    udp_chacha: Option<UdpChaCha>,
     /// AES receive path: header block cipher (psk_last).
     recv_header_block: Option<AesBlock>,
     current: Option<ServerSession>,
@@ -215,9 +238,8 @@ impl UdpSession {
     pub fn new(psks: &crate::method::PskSet, rng: &mut dyn Rng) -> Result<Self> {
         let method = psks.method();
         let key_len = method.key_len();
-        let mut session = Self {
+        let mut send = UdpSendHalf {
             method,
-            psks: (0..psks.len()).map(|i| psks.psk(i).to_vec()).collect(),
             psk_hashes: (0..psks.len().saturating_sub(1))
                 .map(|i| *psks.psk_hash(i))
                 .collect(),
@@ -228,6 +250,12 @@ impl UdpSession {
             send_body_aead: None,
             send_header_block: None,
             send_eih_blocks: Vec::new(),
+        };
+        let mut recv = UdpRecvHalf {
+            method,
+            psks: (0..psks.len()).map(|i| psks.psk(i).to_vec()).collect(),
+            session_id: 0,
+            udp_chacha: None,
             recv_header_block: None,
             current: None,
             old: None,
@@ -244,37 +272,52 @@ impl UdpSession {
             let mut sid_bytes = [0u8; 8];
             xof.read_exact(&mut sid_bytes)
                 .map_err(|_| Error::new(ErrorKind::Io, "chacha nonce seed stream"))?;
-            session.session_id = u64::from_be_bytes(sid_bytes);
-            session.udp_chacha = Some(UdpChaCha::new(&session.psks[0])?);
-            session.nonce_stream = Some(xof);
+            let session_id = u64::from_be_bytes(sid_bytes);
+            send.session_id = session_id;
+            recv.session_id = session_id;
+            let chacha = UdpChaCha::new(&recv.psks[0])?;
+            // Симметричный шифр: копия в send-половину (состояние на
+            // вызов отсутствует — направленная независимость M-16а).
+            send.udp_chacha = Some(chacha.clone());
+            recv.udp_chacha = Some(chacha);
+            send.nonce_stream = Some(xof);
         } else {
             let mut sid_bytes = [0u8; 8];
             rng.fill_random(&mut sid_bytes)?;
-            session.session_id = u64::from_be_bytes(sid_bytes);
+            let session_id = u64::from_be_bytes(sid_bytes);
+            send.session_id = session_id;
+            recv.session_id = session_id;
             let last = psks.len() - 1;
             let body_key =
                 crate::method::derive_session_subkey(psks.psk(last), &sid_bytes, key_len);
-            session.send_body_aead = Some(StreamAead::new(method, &body_key)?);
-            session.send_header_block = Some(AesBlock::new(method, psks.psk(0))?);
+            send.send_body_aead = Some(StreamAead::new(method, &body_key)?);
+            send.send_header_block = Some(AesBlock::new(method, psks.psk(0))?);
             for i in 0..last {
-                session
-                    .send_eih_blocks
+                send.send_eih_blocks
                     .push(AesBlock::new(method, psks.psk(i))?);
             }
-            session.recv_header_block = Some(AesBlock::new(method, psks.psk(last))?);
+            recv.recv_header_block = Some(AesBlock::new(method, psks.psk(last))?);
         }
-        Ok(session)
+        Ok(Self { send, recv })
+    }
+
+    /// Расщепить сессию на НЕЗАВИСИМые send/recv-половины (M-16а —
+    /// TUN-мост: конкурентные направления датаграмм без сериализации;
+    /// состояния направленно-раздельны).
+    #[must_use]
+    pub fn split(self) -> (UdpSendHalf, UdpRecvHalf) {
+        (self.send, self.recv)
     }
 
     /// The session id (diagnostics/tests; not a secret — it rides the wire
     /// in the clear inside the encrypted header block).
     pub fn session_id(&self) -> u64 {
-        self.session_id
+        self.send.session_id
     }
 
     /// The next packet id to use (diagnostics/tests).
     pub fn next_packet_id(&self) -> u64 {
-        self.next_packet_id
+        self.send.next_packet_id
     }
 
     /// Encode one outgoing datagram (reference `ClientUDPSession.EncodePacket`
@@ -284,6 +327,35 @@ impl UdpSession {
     /// dispatch passes the fixed connect target (Mihomo association
     /// semantics precedent). Padding follows the reference rule: port 53
     /// only, `1..=(900 - payload_len)` random zero bytes.
+    ///
+    /// M-16а: тело — в [`UdpSendHalf::encode`] (единственное; сессия
+    /// делегирует).
+    pub fn encode(
+        &mut self,
+        dest: &AddrPort,
+        payload: &[u8],
+        rng: &mut dyn Rng,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        self.send.encode(dest, payload, rng, now)
+    }
+
+    /// Decode one incoming datagram (reference `ClientUDPSession.DecodePacket`).
+    ///
+    /// Returns the server-reported destination (addr + port) and the payload.
+    /// Fails closed on authentication failure, replay, timestamp skew,
+    /// client-session mismatch and session-transition violations.
+    ///
+    /// M-16а: тело — в `UdpRecvHalf::decode` (единственное; сессия
+    /// делегирует).
+    pub fn decode(&mut self, packet: &[u8], now: u64) -> Result<(AddrPort, Vec<u8>)> {
+        self.recv.decode(packet, now)
+    }
+}
+
+impl UdpSendHalf {
+    /// Encode one outgoing datagram (M-16а: перенесённое тело —
+    /// единственное; [`UdpSession::encode`] делегирует).
     pub fn encode(
         &mut self,
         dest: &AddrPort,
@@ -406,7 +478,9 @@ impl UdpSession {
         out.extend_from_slice(&sealed);
         Ok(out)
     }
+}
 
+impl UdpRecvHalf {
     /// Decode one incoming datagram (reference `ClientUDPSession.DecodePacket`).
     ///
     /// Returns the server-reported destination (addr + port) and the payload.
@@ -606,10 +680,10 @@ impl UdpSession {
 impl std::fmt::Debug for UdpSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UdpSession")
-            .field("method", &self.method.name())
-            .field("session_id", &self.session_id)
-            .field("next_packet_id", &self.next_packet_id)
-            .field("psk_count", &self.psks.len())
+            .field("method", &self.send.method.name())
+            .field("session_id", &self.send.session_id)
+            .field("next_packet_id", &self.send.next_packet_id)
+            .field("psk_count", &self.recv.psks.len())
             .finish_non_exhaustive()
     }
 }

@@ -706,12 +706,26 @@ fn run_session(
     }
     let nodes = composition.nodes().clone();
     let wg_nodes = composition.wg_nodes().clone();
+    // M-16а: SS-шаблоны композиции (классика + ss2022 — дискретный
+    // реестр; два экземпляра: главный диалер + роутерный шов —
+    // владение раздельное, прецедент (4a)).
+    let ss_nodes = composition.ss_nodes().clone();
     // Каскад `dialer-proxy` для vless-носителя (срез 12-40 C23c):
     // карта несущих — в оба диалера (главный + роутерный).
     let vless_carriers = composition.vless_carriers().clone();
     for name in wg_nodes.keys() {
         eprintln!("aeris-core: the wg leg registered: name={name:?} (lazy connect)");
     }
+    for name in ss_nodes.keys() {
+        eprintln!("aeris-core: the ss node registered: name={name:?}");
+    }
+    // M-16а: UDP-способность SS-нод — индекс (5a0d) строится ПОСЛЕ
+    // сборки диалеров (роутерная ветка консумирует `ss_nodes`),
+    // поэтому пары собираются ЗАРАНЕЕ (прецедент дисциплины швов).
+    let ss_udp_pairs: Vec<(String, bool)> = ss_nodes
+        .iter()
+        .map(|(name, template)| (name.clone(), template.udp()))
+        .collect();
     let tls = aeris_tls::system_client_config()
         .map(Arc::new)
         .map_err(|error| format!("the system TLS config: {error}"))?;
@@ -719,32 +733,59 @@ fn run_session(
         aeris_connect::default_transport().map_err(|error| format!("the transport: {error}"))?;
     let runtime =
         tokio::runtime::Runtime::new().map_err(|_| "the async runtime unavailable".to_owned())?;
-    let vless = VlessTunDialer::new(
-        runtime.handle().clone(),
-        nodes.clone(),
-        transport.clone(),
-        Arc::clone(&tls),
-        vless_seam.clone(),
-    );
-    let dialer = crate::carrier_dialer::CarrierDialer::new(
-        runtime.handle().clone(),
-        vless,
-        wg_nodes.clone(),
-        vless_carriers.clone(),
-        node_resolver.clone(),
+    // M-16а (решение М-16-0(1) — «роутер по типу ноды»): прод-диалер
+    // пайплайна — [`CompositionDialer`](crate::composition_dialer::
+    // CompositionDialer): имя ноды в SS-реестре → SS-носитель,
+    // иначе → несущий композит vless+WG (реестры ДИСКРЕТНЫ —
+    // композиция раскладывает запись в один носитель).
+    let dialer = crate::composition_dialer::CompositionDialer::new(
+        crate::ss_dialer::SsTunDialer::from_templates(
+            runtime.handle().clone(),
+            ss_nodes.clone(),
+            transport.clone(),
+            Some(Arc::clone(&tls)),
+            vless_seam.clone(),
+        ),
+        crate::carrier_dialer::CarrierDialer::new(
+            runtime.handle().clone(),
+            VlessTunDialer::new(
+                runtime.handle().clone(),
+                nodes.clone(),
+                transport.clone(),
+                Arc::clone(&tls),
+                vless_seam.clone(),
+            ),
+            wg_nodes.clone(),
+            vless_carriers.clone(),
+            node_resolver.clone(),
+        ),
     );
     // (4a) СОБСТВЕННЫЙ диалер роутера (срез 12-38b — владение:
     // мутабельный диалер пайплайна НЕ шарится; роутер диалится из
-    // pump-потока DNS-запросов).
+    // pump-потока DNS-запросов). M-16а: та же роутерная форма
+    // (SS-носитель + несущий) — DoH-сервер, привязанный к SS-ноде,
+    // консумирует SS-путь роутерного шва.
     let router_dialer = Arc::new(crate::dns_endpoint_router::CarrierRoutedDialer::new(
-        crate::carrier_dialer::CarrierDialer::new(
-            runtime.handle().clone(),
-            VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls, vless_seam),
-            // Клон: индекс UDP-способности (5a0d, 12-47A P7-A1)
-            // консумирует `spec.udp` WG-шаблонов ПОСЛЕ сборки диалера.
-            wg_nodes.clone(),
-            vless_carriers,
-            node_resolver,
+        crate::composition_dialer::CompositionDialer::new(
+            crate::ss_dialer::SsTunDialer::from_templates(
+                runtime.handle().clone(),
+                // Клон: индекс UDP-способности + известность-проверка
+                // роутера консумируют `ss_nodes` ПОСЛЕ сборки (швы —
+                // дисциплина «после композиции»).
+                ss_nodes.clone(),
+                transport.clone(),
+                Some(Arc::clone(&tls)),
+                vless_seam.clone(),
+            ),
+            crate::carrier_dialer::CarrierDialer::new(
+                runtime.handle().clone(),
+                VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls, vless_seam),
+                // Клон: индекс UDP-способности (5a0d, 12-47A P7-A1)
+                // консумирует `spec.udp` WG-шаблонов ПОСЛЕ сборки диалера.
+                wg_nodes.clone(),
+                vless_carriers,
+                node_resolver,
+            ),
         ),
     ));
     // The DIRECT leg rides the BOUND dialer (12-12a-i — mihomo
@@ -783,13 +824,22 @@ fn run_session(
                 wg_nodes
                     .iter()
                     .map(|(name, template)| (name.clone(), template.spec.udp)),
-            ),
+            )
+            // M-16а: SS-семейство (классика + ss2022) — формы нод
+            // входят в индекс наравне с vless/WG (отложенные записи
+            // НЕ входят — документированная аппроксимация).
+            .chain(ss_udp_pairs),
     );
     // (5a0) D13 роутер (срез 12-38b): снимок поверхности ДО консюма
     // цепей/групп композицией (клон — пайплайн получает свою пару);
     // взведение диалера (шаг (4a)) + имена нод известность-проверки.
     dns_router.seed(routing.chain.clone(), routing.groups.clone());
-    dns_router.arm(router_dialer, composition.nodes().keys().cloned().collect());
+    // M-16а: известность-проверка роутера — имена ноды vless + SS-
+    // носителя (диал-форма роутера консумирует оба реестра).
+    let mut known_nodes: std::collections::HashSet<String> =
+        composition.nodes().keys().cloned().collect();
+    known_nodes.extend(ss_nodes.keys().cloned());
+    dns_router.arm(router_dialer, known_nodes);
     let mut session = WorkerSession::compose(
         &dns,
         routing.chain,

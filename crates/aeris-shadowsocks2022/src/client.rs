@@ -150,9 +150,23 @@ impl std::fmt::Debug for Shadowsocks2022Client {
 /// Write side: length-framed AEAD chunks continuing the handshake nonce
 /// counter. Read side: the lazy response handshake primes a cached buffer;
 /// subsequent reads pull length-framed chunks.
+///
+/// M-16а (паритет-программа): [`TcpSession::split`] расщепляет сессию на
+/// конкурентные половины (чтение/запись раздельно) — мост TUN-пайплайна
+/// требует full-duplex без сериализации направлений (прецедент
+/// `VlessSession::split`; каунт-дисциплина AEAD направленно-независима).
 pub struct TcpSession<S> {
     stream: S,
     write_cipher: StreamCipher,
+    read_side: ReadSide,
+    method: CipherMethod,
+}
+
+/// Read-side state of [`TcpSession`] (M-16а: сплит-половины — логики
+/// чтения/записи не дублируются: тело остаётся ЕДИНСТВЕННЫМ, стороны
+/// параметризуются стримом).Cancel-safety-дисциплина — в доках методов
+/// (перенесена без изменений).
+struct ReadSide {
     read_cipher: Option<StreamCipher>,
     request_salt: Vec<u8>,
     read_cache: VecDeque<u8>,
@@ -261,18 +275,114 @@ where
         Ok(Self {
             stream,
             write_cipher,
-            read_cipher: None,
-            request_salt: salt,
-            read_cache: VecDeque::new(),
-            response_done: false,
+            read_side: ReadSide {
+                read_cipher: None,
+                request_salt: salt,
+                read_cache: VecDeque::new(),
+                response_done: false,
+                method: client.method(),
+                psk_last: client.psk_last().to_vec(),
+                raw: Vec::new(),
+                raw_len: 0,
+                raw_pos: 0,
+            },
             method: client.method(),
-            psk_last: client.psk_last().to_vec(),
-            raw: Vec::new(),
-            raw_len: 0,
-            raw_pos: 0,
         })
     }
 
+    /// Read up to `buf.len()` bytes of response data (pulls the lazy
+    /// response handshake on the first call, then framed chunks).
+    ///
+    /// Cancel-safe: the logic lives ONCE in `ReadSide::read` (the
+    /// session and the split halves share it — M-16а сплит-дисциплина).
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.read_side.read(&mut self.stream, buf).await
+    }
+
+    /// Write one or more framed chunks (reference `shadowio.Writer.Write`
+    /// chunking at [`STREAM_CHUNK_MAX`](crate::STREAM_CHUNK_MAX)).
+    pub async fn write(&mut self, data: &[u8]) -> Result<()> {
+        write_framed(&mut self.write_cipher, &mut self.stream, data).await
+    }
+
+    /// Flush the underlying stream.
+    pub async fn flush(&mut self) -> Result<()> {
+        self.stream
+            .flush()
+            .await
+            .map_err(|_| Error::new(ErrorKind::Io, "stream flush"))
+    }
+
+    /// Consume the session and return the underlying stream.
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+
+    /// Split the session into CONCURRENT read/write halves (M-16а —
+    /// паритет `VlessSession::split`: TUN-мост требует full-duplex БЕЗ
+    /// сериализации направлений; AEAD-нонс-дисциплина направленно
+    /// независима, каунты — в своих половинах). Подстрим щепится
+    /// `tokio::io::split` (половины независимы).
+    pub fn split(self) -> (SsTcpReadHalf<S>, SsTcpWriteHalf<S>) {
+        let (read_stream, write_stream) = tokio::io::split(self.stream);
+        (
+            SsTcpReadHalf {
+                stream: read_stream,
+                read_side: self.read_side,
+            },
+            SsTcpWriteHalf {
+                stream: write_stream,
+                write_cipher: self.write_cipher,
+            },
+        )
+    }
+}
+
+/// Read-половина расщеплённой [`TcpSession`] (M-16а): ленивый
+/// response-хендшейк + фрейм-чанки (cancel-safety — доки `ReadSide`).
+pub struct SsTcpReadHalf<S> {
+    stream: tokio::io::ReadHalf<S>,
+    read_side: ReadSide,
+}
+
+/// Write-половина расщеплённой [`TcpSession`] (M-16а):
+/// длинно-фреймовые AEAD-чанки (нонс-каунт продолжает сессионный).
+pub struct SsTcpWriteHalf<S> {
+    stream: tokio::io::WriteHalf<S>,
+    write_cipher: StreamCipher,
+}
+
+impl<S> SsTcpReadHalf<S>
+where
+    S: AsyncRead + Unpin,
+{
+    /// Прочитать до `buf.len()` байт (семантика сессии —
+    /// [`TcpSession::read`]).
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.read_side.read(&mut self.stream, buf).await
+    }
+}
+
+impl<S> SsTcpWriteHalf<S>
+where
+    S: AsyncWrite + Unpin,
+{
+    /// Записать один или несколько фрейм-чанков (семантика сессии —
+    /// [`TcpSession::write`]).
+    pub async fn write(&mut self, data: &[u8]) -> Result<()> {
+        write_framed(&mut self.write_cipher, &mut self.stream, data).await
+    }
+
+    /// Сбросить буферы подстрима.
+    pub async fn flush(&mut self) -> Result<()> {
+        self.stream
+            .flush()
+            .await
+            .map_err(|_| Error::new(ErrorKind::Io, "stream flush"))
+    }
+}
+
+impl ReadSide {
     // --- Cancel-safe raw input helpers -------------------------------------
 
     /// One cancel-safe stream read appended to `raw`. Returns the number of
@@ -284,11 +394,13 @@ where
     /// therefore loses no stream bytes. The pre-resize zeroes are scratch:
     /// `raw_len` (not `raw.len()`) tracks the logical end, so a cancelled
     /// resize is simply re-read on the next call.
-    async fn read_into_raw(&mut self) -> Result<usize> {
+    async fn read_into_raw<S>(&mut self, stream: &mut S) -> Result<usize>
+    where
+        S: AsyncRead + Unpin,
+    {
         let spare_start = self.raw_len;
         self.raw.resize(spare_start + RAW_READ_CHUNK, 0);
-        let n = self
-            .stream
+        let n = stream
             .read(&mut self.raw[spare_start..])
             .await
             .map_err(|err| match err.kind() {
@@ -319,11 +431,14 @@ where
 
     /// Ensure `raw[..end]` holds at least `end` valid bytes (reading from
     /// the stream as needed). Cancel-safe: the awaits live in
-    /// [`read_into_raw`], which never loses committed bytes. Returns
-    /// [`ErrorKind::Eof`] if the stream ends before `end` is reached.
-    async fn fill_to(&mut self, end: usize) -> Result<()> {
+    /// [`ReadSide::read_into_raw`], which never loses committed bytes.
+    /// Returns [`ErrorKind::Eof`] if the stream ends before `end` is reached.
+    async fn fill_to<S>(&mut self, stream: &mut S, end: usize) -> Result<()>
+    where
+        S: AsyncRead + Unpin,
+    {
         while self.raw_len < end {
-            if self.read_into_raw().await? == 0 {
+            if self.read_into_raw(stream).await? == 0 {
                 return Err(Error::new(ErrorKind::Eof, "stream eof"));
             }
         }
@@ -344,24 +459,27 @@ where
     /// Read up to `buf.len()` bytes of response data (pulls the lazy
     /// response handshake on the first call, then framed chunks).
     ///
-    /// Cancel-safe: every await point sits inside [`fill_to`] (which never
-    /// loses committed bytes), and the read cursor plus the AEAD counter are
-    /// committed together only after a whole handshake/frame is buffered and
-    /// opened synchronously. A `select!` cancellation — the standard way a
-    /// bidirectional tunnel pump interleaves this read with the write side —
-    /// therefore cannot desynchronise the stream (see the cancel-safety
-    /// regression test).
-    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+    /// Cancel-safe: every await point sits inside [`ReadSide::fill_to`]
+    /// (which never loses committed bytes), and the read cursor plus the
+    /// AEAD counter are committed together only after a whole
+    /// handshake/frame is buffered and opened synchronously. A `select!`
+    /// cancellation — the standard way a bidirectional tunnel pump
+    /// interleaves this read with the write side — therefore cannot
+    /// desynchronise the stream (see the cancel-safety regression test).
+    async fn read<S>(&mut self, stream: &mut S, buf: &mut [u8]) -> Result<usize>
+    where
+        S: AsyncRead + Unpin,
+    {
         if !self.response_done {
             self.compact_raw();
-            self.ensure_response().await?;
+            self.ensure_response(stream).await?;
         }
         if buf.is_empty() {
             return Ok(0);
         }
         while self.read_cache.is_empty() {
             self.compact_raw();
-            self.read_one_frame().await?;
+            self.read_one_frame(stream).await?;
         }
         let n = buf.len().min(self.read_cache.len());
         for (dst, src) in buf.iter_mut().zip(self.read_cache.iter().take(n)) {
@@ -372,14 +490,17 @@ where
     }
 
     /// Read one length-framed body chunk into `read_cache` (cancel-safe —
-    /// see [`TcpSession::read`]). The encrypted length prefix is decoded
+    /// see [`ReadSide::read`]). The encrypted length prefix is decoded
     /// with a nonce-preserving [`StreamCipher::peek_open`] so the chunk size
     /// is known before the data frame is buffered; cursor and counter are
     /// committed atomically after both frames are read.
-    async fn read_one_frame(&mut self) -> Result<()> {
+    async fn read_one_frame<S>(&mut self, stream: &mut S) -> Result<()>
+    where
+        S: AsyncRead + Unpin,
+    {
         // Length frame: 2 plaintext bytes + tag.
         let len_end = self.raw_pos + 2 + AEAD_TAG_SIZE;
-        self.fill_to(len_end).await?;
+        self.fill_to(stream, len_end).await?;
         let chunk_len = {
             let cipher = self
                 .read_cipher
@@ -401,7 +522,7 @@ where
 
         // Data frame.
         let data_end = len_end + chunk_len + AEAD_TAG_SIZE;
-        self.fill_to(data_end).await?;
+        self.fill_to(stream, data_end).await?;
 
         // Commit atomically (no awaits): advance the length slot, open the
         // data frame under the next nonce, then move the cursor.
@@ -418,41 +539,26 @@ where
         Ok(())
     }
 
-    /// Write one or more framed chunks (reference `shadowio.Writer.Write`
-    /// chunking at [`STREAM_CHUNK_MAX`](crate::STREAM_CHUNK_MAX)).
-    pub async fn write(&mut self, data: &[u8]) -> Result<()> {
-        write_framed(&mut self.write_cipher, &mut self.stream, data).await
-    }
-
-    /// Flush the underlying stream.
-    pub async fn flush(&mut self) -> Result<()> {
-        self.stream
-            .flush()
-            .await
-            .map_err(|_| Error::new(ErrorKind::Io, "stream flush"))
-    }
-
-    /// Consume the session and return the underlying stream.
-    pub fn into_inner(self) -> S {
-        self.stream
-    }
-
     /// The lazy response handshake (reference `readResponse` /
     /// `ReadTCPResponse`): server salt → fixed chunk → optional payload
     /// chunk.
     ///
-    /// Cancel-safe (see [`TcpSession::read`]): all stream reads go through
-    /// [`fill_to`] into the session-owned `raw` buffer, and the cursor plus
-    /// the (locally built, deterministically re-derived) response cipher are
-    /// committed only on success. A cancellation mid-handshake therefore
-    /// resumes from the buffered bytes with a fresh nonce-zero cipher.
-    async fn ensure_response(&mut self) -> Result<()> {
+    /// Cancel-safe (see [`ReadSide::read`]): all stream reads go through
+    /// [`ReadSide::fill_to`] into the session-owned `raw` buffer, and the
+    /// cursor plus the (locally built, deterministically re-derived)
+    /// response cipher are committed only on success. A cancellation
+    /// mid-handshake therefore resumes from the buffered bytes with a
+    /// fresh nonce-zero cipher.
+    async fn ensure_response<S>(&mut self, stream: &mut S) -> Result<()>
+    where
+        S: AsyncRead + Unpin,
+    {
         let key_len = self.method.key_len();
         let start = self.raw_pos;
 
         // Salt (raw — not encrypted).
         let salt_end = start + key_len;
-        self.fill_to(salt_end).await?;
+        self.fill_to(stream, salt_end).await?;
         let server_salt = self.raw[start..salt_end].to_vec();
 
         let session_key = derive_session_subkey(&self.psk_last, &server_salt, key_len);
@@ -462,7 +568,7 @@ where
         // ‖ BE16(len), sealed (no length prefix — length known out-of-band).
         let fixed_len = 1 + 8 + key_len + 2 + AEAD_TAG_SIZE;
         let fixed_end = salt_end + fixed_len;
-        self.fill_to(fixed_end).await?;
+        self.fill_to(stream, fixed_end).await?;
         // Peek (nonce preserved) to learn the payload length; the nonce slot
         // is committed below together with the payload open.
         let fixed_plain = {
@@ -501,7 +607,7 @@ where
             fixed_end
         };
         if payload_len > 0 {
-            self.fill_to(payload_end).await?;
+            self.fill_to(stream, payload_end).await?;
         }
 
         // Commit atomically (no awaits): open the fixed chunk (nonce slot 0)
@@ -524,7 +630,7 @@ impl<S> std::fmt::Debug for TcpSession<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TcpSession")
             .field("method", &self.method.name())
-            .field("response_done", &self.response_done)
+            .field("response_done", &self.read_side.response_done)
             .finish_non_exhaustive()
     }
 }

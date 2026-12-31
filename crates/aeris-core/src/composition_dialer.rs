@@ -1,0 +1,347 @@
+//! M-16а (паритет-программа отложенных протоколов): `composition_dialer`
+//! — роутер носителей TUN-пайплайна по ИМЕНИ ноды (решение владельца
+//! М-16-0(1): «роутер по типу ноды»).
+//!
+//! # Shape
+//!
+//! [`CompositionDialer`] — два носителя под одним [`ProxyDialer`]-
+//! контрактом:
+//!
+//! * [`SsTunDialer`] — SS-семейство (классический Shadowsocks +
+//!   ss2022; реестры раскладывает композиция `node_composition`);
+//! * [`CarrierDialer`] — несущий композит vless + WG-ноги
+//!   (прежняя прод-форма; не изменён).
+//!
+//! Диспетч — по ПРИНАДЛЕЖНОСТИ имени: имя в SS-реестре → SS-носитель,
+//! иначе → несущий. Реестры ДИСКРЕТНЫ (композиция кладёт запись
+//! `proxies[]` в РОВНО ОДИН носитель; ss+`dialer-proxy`/ss+`smux` —
+//! ОТЛОЖЕНЫ на композиции, [`DeferredReason`](crate::node_composition::
+//! DeferredReason)), поэтому пересечения имён невозможны по
+//! конструкции — скрытых приоритетов нет.
+//!
+//! # Продукты сессий
+//!
+//! `ProxyDialer` требует ЕДИНЫЙ тип продукта — enum-носители
+//! ([`CompositionTcpSession`]/[`CompositionUdpSession`], прецедент
+//! `CarrierTcpSession`): делегирование без дублирования логики
+//! (AGENTS §3).
+//!
+//! # Границы
+//!
+//! * Имя вне обоих носителей — честный «unknown proxy» от носителя
+//!   (fail-closed; диалер не угадывает).
+//! * SSD-гейты (UDP-флаг ноды) живут в `connect_shadowsocks*` —
+//!   честный отказ на диале (прецедент ветвей носителей).
+
+use crate::carrier_dialer::{CarrierDialer, CarrierTcpSession, CarrierUdpSession};
+use crate::dns_endpoint_router::{PollDatagram, PollSession};
+use crate::ss_dialer::SsTunDialer;
+use crate::tun_bridge::{BridgeTcpSession, BridgeUdpSession};
+use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
+use std::io;
+use std::net::IpAddr;
+
+/// Роутер носителей по имени ноды (решение М-16-0(1)).
+pub struct CompositionDialer {
+    ss: SsTunDialer,
+    carrier: CarrierDialer,
+}
+
+impl CompositionDialer {
+    /// Роутер над SS-носителем и несущим композитом (реестры
+    /// ДИСКРЕТНЫ — композиция; приоритеты не нужны).
+    #[must_use]
+    pub fn new(ss: SsTunDialer, carrier: CarrierDialer) -> Self {
+        Self { ss, carrier }
+    }
+
+    /// Принадлежит ли имя SS-носителю (диагностика/тесты —
+    /// диспетч-форма).
+    #[must_use]
+    pub fn owns_ss(&self, proxy: &str) -> bool {
+        self.ss.has_node(proxy)
+    }
+}
+
+/// TCP-сессия композитного роутера (enum носителей — делегирование;
+/// прецедент `CarrierTcpSession`).
+pub enum CompositionTcpSession {
+    /// SS-мостовая сессия (носитель [`SsTunDialer`]).
+    Ss(BridgeTcpSession),
+    /// Сессия несущего композита (носитель [`CarrierDialer`]).
+    Carrier(CarrierTcpSession),
+}
+
+impl TcpProxySession for CompositionTcpSession {
+    fn write_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Ss(session) => session.write_payload(buf),
+            // Явная квалификация: у `CarrierTcpSession` ЕСТЬ и
+            // поллинг-контракт роутера (одинаковые имена методов).
+            Self::Carrier(session) => {
+                <CarrierTcpSession as TcpProxySession>::write_payload(session, buf)
+            }
+        }
+    }
+
+    fn read_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Ss(session) => session.read_response(buf),
+            Self::Carrier(session) => {
+                <CarrierTcpSession as TcpProxySession>::read_response(session, buf)
+            }
+        }
+    }
+}
+
+/// UDP-путь композитного роутера (enum носителей — делегирование).
+pub enum CompositionUdpSession {
+    /// SS-мостовой путь (носитель [`SsTunDialer`]).
+    Ss(BridgeUdpSession),
+    /// Путь несущего композита (носитель [`CarrierDialer`]).
+    Carrier(CarrierUdpSession),
+}
+
+impl UdpProxySession for CompositionUdpSession {
+    fn send_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Ss(session) => session.send_payload(buf),
+            // Явная квалификация — см. [`CompositionTcpSession`].
+            Self::Carrier(session) => {
+                <CarrierUdpSession as UdpProxySession>::send_payload(session, buf)
+            }
+        }
+    }
+
+    fn recv_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Ss(session) => session.recv_response(buf),
+            Self::Carrier(session) => {
+                <CarrierUdpSession as UdpProxySession>::recv_response(session, buf)
+            }
+        }
+    }
+}
+
+// Поллинг-контракты роутера диал-поверхности (`dns_endpoint_router`:
+// DoH-сервер, привязанный к SS-ноде, консумирует роутерный шов).
+impl PollSession for CompositionTcpSession {
+    fn write_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+        <Self as TcpProxySession>::write_payload(self, buf)
+    }
+    fn read_pending(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        <Self as TcpProxySession>::read_response(self, buf)
+    }
+}
+
+impl PollDatagram for CompositionUdpSession {
+    fn send_payload(&mut self, buf: &[u8]) -> io::Result<()> {
+        <Self as UdpProxySession>::send_payload(self, buf)
+    }
+    fn recv_pending(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        <Self as UdpProxySession>::recv_response(self, buf)
+    }
+}
+
+impl ProxyDialer for CompositionDialer {
+    type Tcp = CompositionTcpSession;
+    type Udp = CompositionUdpSession;
+
+    fn dial_tcp(
+        &mut self,
+        proxy: &str,
+        dst_ip: IpAddr,
+        dst_port: u16,
+    ) -> io::Result<CompositionTcpSession> {
+        if self.ss.has_node(proxy) {
+            return Ok(CompositionTcpSession::Ss(
+                self.ss.dial_tcp(proxy, dst_ip, dst_port)?,
+            ));
+        }
+        Ok(CompositionTcpSession::Carrier(
+            self.carrier.dial_tcp(proxy, dst_ip, dst_port)?,
+        ))
+    }
+
+    fn dial_udp(
+        &mut self,
+        proxy: &str,
+        dst_ip: IpAddr,
+        dst_port: u16,
+    ) -> io::Result<CompositionUdpSession> {
+        if self.ss.has_node(proxy) {
+            return Ok(CompositionUdpSession::Ss(
+                self.ss.dial_udp(proxy, dst_ip, dst_port)?,
+            ));
+        }
+        Ok(CompositionUdpSession::Carrier(
+            self.carrier.dial_udp(proxy, dst_ip, dst_port)?,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node_composition::{SsNodeTemplate, compose_nodes};
+    use aeris_config::ConfigDocument;
+
+    /// Документ-фикстура (прецедент тестов `node_composition`).
+    fn document(proxies: serde_json::Value) -> ConfigDocument {
+        let source = format!("mode: rule\nproxies: {proxies}\n");
+        ConfigDocument::parse(source).expect("parse")
+    }
+
+    /// SS-запись классики (метод вне префикса `2022-` → реестр
+    /// классики; парсер fail-closed — форма валидна).
+    fn ss_classic_entry(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "ss",
+            "server": "127.0.0.1",
+            "port": 8388,
+            "cipher": "aes-256-gcm",
+            "password": "k9Jx2mQpL7vR4wNs",
+            "udp": true,
+        })
+    }
+
+    /// SS-запись ss2022 (дискриминатор — префикс метода `2022-
+    /// blake3-`). PSK — строгий base64 ровно 16 байт (гейт
+    /// `2022-blake3-aes-128-gcm`; парсер fail-closed на длине).
+    fn ss2022_entry(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "ss2022",
+            "server": "127.0.0.1",
+            "port": 8389,
+            "cipher": "2022-blake3-aes-128-gcm",
+            "password": "QWVyaXNUZXN0S2V5MTIzNA==",
+            "udp": true,
+        })
+    }
+
+    fn vless_entry(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "vless",
+            "server": "127.0.0.1",
+            "port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "tls": true,
+        })
+    }
+
+    /// Диспетч-форма: имя → носитель (дискретность реестров —
+    /// запись попадает в РОВНО один; переключений нет).
+    #[test]
+    fn dispatch_is_disjoint_by_name() {
+        let doc = document(serde_json::json!([
+            ss_classic_entry("ss-old"),
+            ss2022_entry("ss-new"),
+            vless_entry("vl"),
+        ]));
+        let composition = compose_nodes(&doc).expect("композиция");
+        // Реестры дискретны: три имени — три носителя.
+        let ss_templates = composition.ss_nodes();
+        assert!(ss_templates.contains_key("ss-old"));
+        assert!(ss_templates.contains_key("ss-new"));
+        assert!(!ss_templates.contains_key("vl"));
+        assert!(composition.nodes().contains_key("vl"));
+
+        let templates = ss_templates.clone();
+        let dialer = CompositionDialer::new(
+            SsTunDialer::from_templates(
+                tokio::runtime::Runtime::new()
+                    .expect("рантайм")
+                    .handle()
+                    .clone(),
+                templates,
+                aeris_connect::default_transport().expect("транспорт"),
+                None,
+                None,
+            ),
+            crate::carrier_dialer::CarrierDialer::new(
+                tokio::runtime::Runtime::new()
+                    .expect("рантайм")
+                    .handle()
+                    .clone(),
+                crate::tun_bridge::VlessTunDialer::new(
+                    tokio::runtime::Runtime::new()
+                        .expect("рантайм")
+                        .handle()
+                        .clone(),
+                    composition.nodes().clone(),
+                    aeris_connect::default_transport().expect("транспорт"),
+                    std::sync::Arc::new(
+                        aeris_tls::system_client_config().expect("системный траст"),
+                    ),
+                    None,
+                ),
+                composition.wg_nodes().clone(),
+                composition.vless_carriers().clone(),
+                None,
+            ),
+        );
+        assert!(dialer.owns_ss("ss-old"));
+        assert!(dialer.owns_ss("ss-new"));
+        assert!(!dialer.owns_ss("vl"));
+    }
+
+    /// Имя вне обоих носителей — честный «unknown proxy» (скрытых
+    /// fallback'ов нет; форма отказа — носительная).
+    #[test]
+    fn unknown_name_fails_closed() {
+        let doc = document(serde_json::json!([ss_classic_entry("ss-old")]));
+        let composition = compose_nodes(&doc).expect("композиция");
+        let runtime = tokio::runtime::Runtime::new().expect("рантайм");
+        let dialer = CompositionDialer::new(
+            SsTunDialer::from_templates(
+                runtime.handle().clone(),
+                composition.ss_nodes().clone(),
+                aeris_connect::default_transport().expect("транспорт"),
+                None,
+                None,
+            ),
+            crate::carrier_dialer::CarrierDialer::new(
+                runtime.handle().clone(),
+                crate::tun_bridge::VlessTunDialer::new(
+                    runtime.handle().clone(),
+                    composition.nodes().clone(),
+                    aeris_connect::default_transport().expect("транспорт"),
+                    std::sync::Arc::new(
+                        aeris_tls::system_client_config().expect("системный траст"),
+                    ),
+                    None,
+                ),
+                composition.wg_nodes().clone(),
+                composition.vless_carriers().clone(),
+                None,
+            ),
+        );
+        let mut dialer = dialer;
+        match dialer.dial_tcp("no-such-node", std::net::IpAddr::from([127, 0, 0, 1]), 80) {
+            Err(err) => assert!(
+                err.to_string().contains("unknown"),
+                "ожидался честный отказ: {err}"
+            ),
+            Ok(_) => panic!("вне реестров — отказ обязателен"),
+        }
+    }
+
+    /// Шаблон SS-ноги: дискриминатор метода (классика ↔ ss2022).
+    #[test]
+    fn ss_template_discriminates_by_method() {
+        let doc = document(serde_json::json!([
+            ss_classic_entry("a"),
+            ss2022_entry("b"),
+        ]));
+        let composition = compose_nodes(&doc).expect("композиция");
+        let templates = composition.ss_nodes();
+        assert!(matches!(
+            templates.get("a"),
+            Some(SsNodeTemplate::Classic(_))
+        ));
+        assert!(matches!(templates.get("b"), Some(SsNodeTemplate::V2022(_))));
+    }
+}

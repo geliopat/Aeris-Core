@@ -786,6 +786,7 @@ async fn ss2022_reality_interop() {
             connect_shadowsocks2022_reality(
                 &spec,
                 std::time::Instant::now() + Duration::from_secs(20),
+                None,
             ),
         )
         .await
@@ -828,6 +829,7 @@ async fn ss2022_reality_interop() {
             let mut session = match connect_shadowsocks2022_reality(
                 &wrong_spec,
                 std::time::Instant::now() + Duration::from_secs(10),
+                None,
             )
             .await
             {
@@ -907,7 +909,7 @@ async fn ss2022_tls_interop() {
         let transport = default_transport().expect("default transport");
         let mut session = tokio::time::timeout(
             Duration::from_secs(30),
-            connect_shadowsocks2022_tls(&spec, &transport, test_tls_config(cert_der.clone())),
+            connect_shadowsocks2022_tls(&spec, &transport, test_tls_config(cert_der.clone()), None),
         )
         .await
         .expect("connect_shadowsocks2022_tls within timeout")

@@ -336,7 +336,7 @@ async fn connect_ss2022_tcp_echo_all_methods_against_real_xray() {
         let transport = default_transport().expect("default transport");
         let mut session = tokio::time::timeout(
             Duration::from_secs(30),
-            connect_shadowsocks2022(&spec, &transport),
+            connect_shadowsocks2022(&spec, &transport, None),
         )
         .await
         .expect("connect_shadowsocks2022 within timeout")
@@ -406,7 +406,7 @@ async fn connect_ss2022_udp_echo_all_methods_against_real_xray() {
         let transport = default_transport().expect("default transport");
         let mut conn = tokio::time::timeout(
             Duration::from_secs(30),
-            connect_shadowsocks2022_udp(&spec, &transport),
+            connect_shadowsocks2022_udp(&spec, &transport, None),
         )
         .await
         .expect("connect_shadowsocks2022_udp within timeout")
@@ -463,7 +463,7 @@ async fn connect_ss2022_tcp_rejects_wrong_psk_all_methods() {
         // AEAD failure — SIP022 §3.1.4 SO_LINGER discipline) or as a failed
         // lazy response read (EOF). A successful response must never occur.
         let outcome = tokio::time::timeout(Duration::from_secs(15), async {
-            let mut session = match connect_shadowsocks2022(&spec, &transport).await {
+            let mut session = match connect_shadowsocks2022(&spec, &transport, None).await {
                 Ok(session) => session,
                 Err(_) => return false,
             };
@@ -503,7 +503,7 @@ async fn connect_ss2022_udp_rejects_wrong_psk_all_methods() {
         );
 
         let transport = default_transport().expect("default transport");
-        let mut conn = connect_shadowsocks2022_udp(&spec, &transport)
+        let mut conn = connect_shadowsocks2022_udp(&spec, &transport, None)
             .await
             .expect("bind udp connection");
         conn.send(b"ss2022-wrong-psk-probe")
@@ -538,7 +538,7 @@ async fn connect_ss2022_udp_requires_udp_flag() {
     assert!(!spec.udp);
     let transport = default_transport().expect("default transport");
     // (match, not unwrap_err: the connection type is not Debug.)
-    let err = match connect_shadowsocks2022_udp(&spec, &transport).await {
+    let err = match connect_shadowsocks2022_udp(&spec, &transport, None).await {
         Ok(_) => panic!("expected Unsupported for udp without udp: true"),
         Err(e) => e,
     };

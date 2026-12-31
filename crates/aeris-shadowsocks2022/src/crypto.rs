@@ -126,6 +126,10 @@ impl StreamAead {
 /// ChaCha20-Poly1305 with the 24-byte extended nonce — the chacha UDP
 /// datagram cipher (reference `chacha20poly1305.NewX` / Mihomo
 /// `udpCipher`).
+///
+/// Clone (M-16а): состояние на вызов ОТСУТСТВУЕТ (нонс — аргумент) —
+/// сплит UDP-сессии раздаёт копию в обе половины.
+#[derive(Clone)]
 pub struct UdpChaCha {
     cipher: chacha20poly1305::XChaCha20Poly1305,
 }

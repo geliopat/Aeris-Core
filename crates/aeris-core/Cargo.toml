@@ -101,6 +101,12 @@ aeris-transport = { version = "=0.1.0", path = "../aeris-transport" }
 # dialer names them in the task spawn signatures). Workspace path pin -
 # in the lock graph via aeris-connect, acyclic, NO new graph node.
 aeris-vless = { version = "=0.1.0", path = "../aeris-vless" }
+# M-16а (паритет-программа): половины сплита ss2022-кодека
+# (`SsTcpReadHalf`/`SsTcpWriteHalf`) носит SS-диалер `ss_dialer`
+# (прецедент aeris-vless выше). Workspace path pin — узел живёт в
+# графе через aeris-connect; ПОВЫШЕНИЕ из транзитивных: граф НЕ
+# растёт, --locked цел, ациклично.
+aeris-shadowsocks2022 = { version = "=0.1.0", path = "../aeris-shadowsocks2022" }
 # C8/12-50C: нодная обёртка sing-mux — прод-консумпция WG-пула
 # `carrier_dialer` (типы `session::Stream`/`BoxStreamFuture` +
 # константы PLACEHOLDER underlying-диала). Workspace path pin — узел

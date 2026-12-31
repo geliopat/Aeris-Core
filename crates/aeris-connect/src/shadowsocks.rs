@@ -59,11 +59,12 @@
 //! §7; в ошибках — только пути полей; `Debug` спеки редуцирует).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
 use aeris_shadowsocks_core::{Addr, AddrPort, Cipher, Method, UdpSession};
 use aeris_transport::{Transport, UdpConnection};
 
-use crate::{ConnectError, TargetSpec};
+use crate::{ConnectError, NodeResolver, TargetSpec};
 
 // ---------------------------------------------------------------------------
 // Сессийные тайп-алиасы поверх сырого стрима транспорта
@@ -295,15 +296,23 @@ fn ss_target_addr_port(target: &TargetSpec) -> Result<AddrPort, ConnectError> {
 /// шифрование, паритет референса). Протокольный отказ на достижимом
 /// адресе авторитетен (без cross-family retry), как в `connect_node`.
 ///
+/// `node_resolver` (M-16а): шов резолва нод-эндпоинтов — тот же профиль,
+/// что у `connect_node` (`None` — системный путь).
+///
 /// Сессия владеет стримом; вызывающая сторона читает/пишет байты цели
 /// через неё (прелюдия — внутренняя деталь протокола, в длинах записи
 /// не видна).
 pub async fn connect_shadowsocks(
     spec: &ShadowsocksNodeSpec,
     transport: &Transport,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<ShadowsocksTcpSession, ConnectError> {
     let dest = ss_target_addr_port(&spec.target)?;
-    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
+    // M-16а: шов нодного резолвера (паритет `connect_node` —
+    // `resolve_server_with`: литерал → шов → система).
+    let addrs =
+        crate::resolve_server_with(&spec.server, spec.port, spec.dial.ip_version, node_resolver)
+            .await?;
     // C7 12-40c/12-40d: привязка интерфейса + tfo (единый хелпер
     // `connect_transport_stream`; учёт capacity/таймаутов транспорта
     // одинаков).
@@ -406,6 +415,87 @@ impl ShadowsocksUdpConnection {
     }
 }
 
+/// UDP-половины расщеплённого [`ShadowsocksUdpConnection`] (M-16а —
+/// паритет-программа: TUN-мост требует конкурентных направлений
+/// датаграмм БЕЗ сериализации). Сплит-безопасность: кодек
+/// БЕЗСОСТОЯТЕЛЕН на датаграмму (соль/IV + нулевой нонс AEAD —
+/// случайны на каждую) — общая часть только `Arc`-сокет (методы
+/// `send_to`/`recv_from` берут `&self`).
+pub struct ShadowsocksUdpSendHalf {
+    conn: Arc<UdpConnection>,
+    session: Arc<UdpSession>,
+    dest: AddrPort,
+    peer: SocketAddr,
+}
+
+/// Receive-половина (см. [`ShadowsocksUdpSendHalf`]).
+pub struct ShadowsocksUdpRecvHalf {
+    conn: Arc<UdpConnection>,
+    session: Arc<UdpSession>,
+}
+
+impl ShadowsocksUdpConnection {
+    /// Расщепить соединение на НЕЗАВИСИМые send/recv-половины
+    /// (M-16а): сессия-владелец передаётся мосту TUN-пайплайна.
+    #[must_use]
+    pub fn split(self) -> (ShadowsocksUdpSendHalf, ShadowsocksUdpRecvHalf) {
+        let conn = Arc::new(self.socket);
+        let session = Arc::new(self.session);
+        (
+            ShadowsocksUdpSendHalf {
+                conn: Arc::clone(&conn),
+                session: Arc::clone(&session),
+                dest: self.dest,
+                peer: self.peer,
+            },
+            ShadowsocksUdpRecvHalf { conn, session },
+        )
+    }
+}
+
+impl ShadowsocksUdpSendHalf {
+    /// Закодировать и отправить одну датаграмму к фиксированной цели
+    /// соединения (семантика [`ShadowsocksUdpConnection::send`]).
+    pub async fn send(&mut self, payload: &[u8]) -> Result<(), ConnectError> {
+        let wire = self
+            .session
+            .encode(&self.dest, payload, &mut aeris_shadowsocks_core::OsRng)
+            .map_err(ConnectError::Shadowsocks)?;
+        self.conn
+            .send_to(&wire, self.peer)
+            .await
+            .map_err(ConnectError::Transport)?;
+        Ok(())
+    }
+}
+
+impl ShadowsocksUdpRecvHalf {
+    /// Принять одну датаграмму (семантика [`ShadowsocksUdpConnection::recv`]):
+    /// декод через кодек + эхо-назначение. Возвращает эхо-назначение и
+    /// длину payload. `buf` — не меньше 65535 байт (предел IP/UDP).
+    pub async fn recv(&mut self, buf: &mut [u8]) -> Result<(AddrPort, usize), ConnectError> {
+        let (len, _from) = self
+            .conn
+            .recv_from(buf)
+            .await
+            .map_err(ConnectError::Transport)?;
+        let (dest, payload) = self
+            .session
+            .decode(&buf[..len])
+            .map_err(ConnectError::Shadowsocks)?;
+        if payload.len() > buf.len() {
+            // Недостижимо: декод извлекает payload из полученной
+            // датаграммы, которая влезла в `buf` по конструкции
+            // recv_from.
+            return Err(ConnectError::Shadowsocks(
+                aeris_shadowsocks_core::Error::OversizePacket,
+            ));
+        }
+        buf[..payload.len()].copy_from_slice(&payload);
+        Ok((dest, payload.len()))
+    }
+}
+
 /// Установить UDP-соединение классического Shadowsocks к `spec` через
 /// `transport`: требует флаг `udp` узла, привязывает датаграммный сокет
 /// совпадающего семейства и создаёт кодек-сессию.
@@ -417,6 +507,7 @@ impl ShadowsocksUdpConnection {
 pub async fn connect_shadowsocks_udp(
     spec: &ShadowsocksNodeSpec,
     transport: &Transport,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<ShadowsocksUdpConnection, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
@@ -424,7 +515,10 @@ pub async fn connect_shadowsocks_udp(
         ));
     }
     let dest = ss_target_addr_port(&spec.target)?;
-    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
+    // M-16а: шов нодного резолвера (тот же профиль, что у TCP-пути).
+    let addrs =
+        crate::resolve_server_with(&spec.server, spec.port, spec.dial.ip_version, node_resolver)
+            .await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
         // Привязать локальный сокет совпадающего семейства (wildcard,

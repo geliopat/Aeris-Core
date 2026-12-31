@@ -6892,3 +6892,44 @@ S1…S6`), ревью оркестратора, матрица
 - **Гейты:** fmt=0; clippy --workspace --all-targets -D
   warnings=0; cargo test --workspace --locked — 0 failed;
   MSRV 1.89.0=0; deny=0; check_docs=0.
+## 31.12.2026 - M-16а (паритет-программа): SS-семейство в прод-пайплайн
+
+- **Объём (под-срез M-16а из паритет-программы отложенных
+  протоколов, находка №2):** классический Shadowsocks + Shadowsocks
+  2022 получены ПРОД-форму TUN-пайплайна (решения владельца
+  М-16-0: роутер по типу ноды; порядок SS → VMess → Trojan →
+  AnyTLS → Hysteria2 → TUIC).
+- **Реализовано:**
+  - шов нодного резолвера во ВСЕ ветки SS-семейства
+    (`connect_shadowsocks*` — `Option<&NodeResolver>`, паритет
+    `connect_node` M-15б-2б);
+  - композиция `node_composition`: ветка `type: ss|ss2022` →
+    `SsNodeTemplate` (дискриминатор — префикс `cipher`
+    `2022-blake3-`); честные отложения: `dialer-proxy` →
+    `CarrierUnsupported`, активный `smux` → `SmuxUnsupported`
+    (НОВЫЕ варианты `DeferredReason`);
+  - сплит-хирургия кодеков (полный дуплекс без дублирования
+    логики): `TcpSession::split()` (ReadSide-рефакторинг — тело
+    чтения ЕДИНСТВЕННО) + `UdpSession::split()` (send/recv-
+    состояния раздельны; `UdpChaCha` Clone); aeris-connect —
+    `split()` UDP-соединений обеих семей (кодек классики
+    безсостоятелен; сокет — `Arc<&self>`-методы);
+  - `ss_dialer::SsTunDialer` (`ProxyDialer`): таблицы решений
+    ss2022 (reality/tls/raw), мостовые импл всех полов, REALITY-
+    дедлайн 15s; `composition_dialer::CompositionDialer` —
+    роутер по принадлежности имени (реестры ДИСКРЕТНЫ);
+    `CarrierRoutedDialer` обобщён (`<D = CarrierDialer>`);
+    `tun_direction`: оба диалера обёрнуты, UDP-индекс + SS-ноды,
+    известность-проверка роутера + SS-имена.
+- **Тесты:** +3 (`composition_dialer`: дискретность диспетча /
+  fail-closed неизвестного имени / дискриминатор метода);
+  сплит-корпус кодека (54+12) зелёный без правок.
+- **Проверка:** 5484 passed / 0 failed (+3). Interop против
+  реального Xray/mihomo — ОТЛОЖЕНО до live-окна (отдельная
+  явная команда владельца; SPECIFICATION §3: поддержку не
+  заявляем).
+- **Гейты:** fmt=0; clippy --workspace --all-targets -D
+  warnings=0; cargo test --workspace --locked - 0 failed;
+  MSRV 1.89.0=0; deny=0; check_docs=0.
+- **Следующий под-срез:** M-16б — VMess (полный паритет:
+  TCP/UDP/sugar/REALITY/mkcp).

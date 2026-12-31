@@ -313,6 +313,12 @@ pub mod worker_runtime;
 // mihomo config.go:910-912). TLS/транспорт/рантайм — вызывающая
 // сторона (прод-рецепт diagnostics.rs:259-282).
 pub mod node_composition;
+// M-16а (паритет-программа отложенных протоколов): SS-семейство
+// (классический Shadowsocks + ss2022) — носитель TUN-пайплайна
+// (диспетч-форма `SsTunDialer`) + роутер-композиция носителей
+// (`CompositionDialer`: имя ноды → SS-реестр либо несущий vless+WG).
+pub mod composition_dialer;
+pub mod ss_dialer;
 // 12-17-iv (стадия 4, WG/AWG): композитный диалер «vless + WG-ноги»
 // для TUN-пайплайна — WG-нога подключается лениво при первом диале
 // (кэш — мультипуть 12-17-ii); WG — IPv4 only (типизированный отказ

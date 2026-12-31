@@ -131,10 +131,10 @@ pub mod stream;
 pub mod udp;
 
 pub use address::{Addr, AddrPort};
-pub use client::{Shadowsocks2022Client, TcpSession};
+pub use client::{Shadowsocks2022Client, SsTcpReadHalf, SsTcpWriteHalf, TcpSession};
 pub use crypto::{AesBlock, StreamAead, UdpChaCha};
 pub use method::{CipherMethod, PskSet};
-pub use udp::{SlidingWindow, UdpSession};
+pub use udp::{SlidingWindow, UdpRecvHalf, UdpSendHalf, UdpSession};
 
 /// Request/response header type byte: client.
 pub const HEADER_TYPE_CLIENT: u8 = 0;

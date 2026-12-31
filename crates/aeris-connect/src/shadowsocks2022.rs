@@ -78,11 +78,13 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use aeris_shadowsocks2022::{Addr, AddrPort, UdpSession};
+use aeris_shadowsocks2022::{Addr, AddrPort, UdpRecvHalf, UdpSendHalf, UdpSession};
+// M-16а: TCP-половины сплита сессии (реэкспорт для прод-слоя).
+pub use aeris_shadowsocks2022::{SsTcpReadHalf, SsTcpWriteHalf};
 use aeris_transport::{Transport, UdpConnection};
 use rustls::ClientConfig;
 
-use crate::{ConnectError, NodeNetwork, TargetSpec};
+use crate::{ConnectError, NodeNetwork, NodeResolver, TargetSpec};
 
 // ---------------------------------------------------------------------------
 // Session type aliases over the raw transport stream
@@ -350,9 +352,13 @@ fn ss2022_target_addr_port(target: &TargetSpec) -> Result<AddrPort, ConnectError
 pub async fn connect_shadowsocks2022(
     spec: &Shadowsocks2022NodeSpec,
     transport: &Transport,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<Shadowsocks2022TcpSession, ConnectError> {
     let dest = ss2022_target_addr_port(&spec.target)?;
-    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
+    // M-16а: шов нодного резолвера (паритет `connect_node`).
+    let addrs =
+        crate::resolve_server_with(&spec.server, spec.port, spec.dial.ip_version, node_resolver)
+            .await?;
     // C7 12-40c/12-40d: привязка интерфейса + tfo (единый хелпер
     // `connect_transport_stream`; учёт capacity/таймаутов транспорта
     // одинаков).
@@ -397,6 +403,7 @@ pub async fn connect_shadowsocks2022(
 pub async fn connect_shadowsocks2022_reality(
     spec: &Shadowsocks2022NodeSpec,
     deadline: std::time::Instant,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<Shadowsocks2022RealityTcpSession, ConnectError> {
     let reality = spec
         .reality
@@ -416,7 +423,10 @@ pub async fn connect_shadowsocks2022_reality(
         spec.fingerprint.as_deref(),
     );
     let dest = ss2022_target_addr_port(&spec.target)?;
-    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
+    // M-16а: шов нодного резолвера (адресная фаза до REALITY-туннеля).
+    let addrs =
+        crate::resolve_server_with(&spec.server, spec.port, spec.dial.ip_version, node_resolver)
+            .await?;
     // 12-43c N2: гонка/серийный диал адресов (гейт `tcp-concurrent`);
     // хендшейк-фаза после ПОБЕДИТЕЛЯ (отказ авторитетен на первом
     // доступном адресе — без cross-family retry, паритет
@@ -453,6 +463,7 @@ pub async fn connect_shadowsocks2022_tls(
     spec: &Shadowsocks2022NodeSpec,
     transport: &Transport,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<Shadowsocks2022TlsSession, ConnectError> {
     // Таблица решений (модуль-док): `reality-opts` → REALITY-
     // композиция; иначе `tls: true` → этот путь; иначе raw.
@@ -484,10 +495,9 @@ pub async fn connect_shadowsocks2022_tls(
             mkcp: None,
         },
         None,
-        // M-15б-2б: отложенный протокол (ss2022) — шов нодного резолвера
-        // НЕ проведён (системный путь); паритет-остаток (прод-TUN-диалер
-        // обслуживает vless-семейство + WG).
-        None,
+        // M-16а: шов нодного резолвера проведён (паритет
+        // `connect_node` — профиль тот же).
+        node_resolver,
     )
     .await?;
     spec.client()
@@ -577,6 +587,97 @@ impl Shadowsocks2022UdpConnection {
     }
 }
 
+/// UDP-половины расщеплённого [`Shadowsocks2022UdpConnection`]
+/// (M-16а — паритет-программа: TUN-мост требует конкурентных
+/// направлений датаграмм БЕЗ сериализации). Состояния кодека
+/// направленно-раздельны (M-16а `UdpSession::split`): send —
+/// packet-counter + шифр-материал; recv — сервер-сессии + окна
+/// реплея; общая часть — `Arc`-сокет (методы `send_to`/`recv_from`
+/// берут `&self`).
+pub struct Shadowsocks2022UdpSendHalf {
+    conn: Arc<UdpConnection>,
+    send: UdpSendHalf,
+    dest: AddrPort,
+    peer: SocketAddr,
+}
+
+/// Receive-половина (см. [`Shadowsocks2022UdpSendHalf`]).
+pub struct Shadowsocks2022UdpRecvHalf {
+    conn: Arc<UdpConnection>,
+    recv: UdpRecvHalf,
+}
+
+impl Shadowsocks2022UdpConnection {
+    /// Расщепить соединение на НЕЗАВИСИМые send/recv-половины
+    /// (M-16а): сессия-владелец передаётся мосту TUN-пайплайна.
+    #[must_use]
+    pub fn split(self) -> (Shadowsocks2022UdpSendHalf, Shadowsocks2022UdpRecvHalf) {
+        let conn = Arc::new(self.socket);
+        let (send, recv) = self.session.split();
+        (
+            Shadowsocks2022UdpSendHalf {
+                conn: Arc::clone(&conn),
+                send,
+                dest: self.dest,
+                peer: self.peer,
+            },
+            Shadowsocks2022UdpRecvHalf { conn, recv },
+        )
+    }
+}
+
+impl Shadowsocks2022UdpSendHalf {
+    /// Закодировать и отправить одну датаграмму к фиксированной цели
+    /// соединения (семантика [`Shadowsocks2022UdpConnection::send`]).
+    pub async fn send(&mut self, payload: &[u8]) -> Result<(), ConnectError> {
+        let wire = self
+            .send
+            .encode(
+                &self.dest,
+                payload,
+                &mut aeris_shadowsocks2022::OsRng,
+                aeris_shadowsocks2022::now_unix(),
+            )
+            .map_err(ConnectError::Shadowsocks2022)?;
+        self.conn
+            .send_to(&wire, self.peer)
+            .await
+            .map_err(ConnectError::Transport)?;
+        Ok(())
+    }
+}
+
+impl Shadowsocks2022UdpRecvHalf {
+    /// Принять одну датаграмму (семантика [`Shadowsocks2022UdpConnection::recv`]):
+    /// декод через сессию (реплей/окна/timestamp/session-id) + эхо-
+    /// назначение. `buf` — не меньше
+    /// [`aeris_shadowsocks2022::MAX_DATAGRAM_LEN`] байт.
+    pub async fn recv(&mut self, buf: &mut [u8]) -> Result<(AddrPort, usize), ConnectError> {
+        let (len, _from) = self
+            .conn
+            .recv_from(buf)
+            .await
+            .map_err(ConnectError::Transport)?;
+        let (dest, payload) = self
+            .recv
+            .decode(&buf[..len], aeris_shadowsocks2022::now_unix())
+            .map_err(ConnectError::Shadowsocks2022)?;
+        if payload.len() > buf.len() {
+            // Недостижимо: декод извлекает payload из полученной
+            // датаграммы, которая влезла в `buf` по конструкции
+            // recv_from.
+            return Err(ConnectError::Shadowsocks2022(
+                aeris_shadowsocks2022::Error::new(
+                    aeris_shadowsocks2022::ErrorKind::OversizePacket,
+                    "decoded payload exceeds the receive buffer",
+                ),
+            ));
+        }
+        buf[..payload.len()].copy_from_slice(&payload);
+        Ok((dest, payload.len()))
+    }
+}
+
 /// Establish a Shadowsocks 2022 UDP connection to `spec` using `transport`:
 /// requires the node's `udp` flag, binds a datagram socket of the matching
 /// address family and precomputes the codec session material.
@@ -588,6 +689,7 @@ impl Shadowsocks2022UdpConnection {
 pub async fn connect_shadowsocks2022_udp(
     spec: &Shadowsocks2022NodeSpec,
     transport: &Transport,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<Shadowsocks2022UdpConnection, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
@@ -596,8 +698,10 @@ pub async fn connect_shadowsocks2022_udp(
     }
     let dest = ss2022_target_addr_port(&spec.target)?;
     // C7 12-40c: фильтр семейств резолва; UDP-привязка интерфейса —
-    // документированный разрыв C7.
-    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
+    // документированный разрыв C7. M-16а: шов нодного резолвера.
+    let addrs =
+        crate::resolve_server_with(&spec.server, spec.port, spec.dial.ip_version, node_resolver)
+            .await?;
     let mut last_err: Option<ConnectError> = None;
     for addr in addrs {
         // Bind a local socket of the matching family (wildcard, ephemeral

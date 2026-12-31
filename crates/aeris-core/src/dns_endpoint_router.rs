@@ -280,19 +280,21 @@ impl<S: PollSession> Write for StreamAdapter<S> {
 // прод-диалер (собственный экземпляр — владение роутера)
 // ---------------------------------------------------------------------------
 
-/// Прод-диалер роутера: СОБСТВЕННЫЙ [`CarrierDialer`] (прокси-ноги:
-/// vless + WG) + [`SystemDirectDialer`] (прямая нога — системный
-/// стек). Мутабельный диалер пайплайна НЕ шарится (владение —
-/// документ модуля).
-pub struct CarrierRoutedDialer {
-    carrier: Mutex<CarrierDialer>,
+/// Прод-диалер роутера: СОБСТВЕННЫЙ прокси-диалер (M-16а:
+/// обобщён — `D = CarrierDialer` по умолчанию (прежняя прод-форма),
+/// `D = CompositionDialer` — роутер SS+несущий; прокси-ноги:
+/// vless + WG + SS-семейство) + [`SystemDirectDialer`] (прямая нога —
+/// системный стек). Мутабельный диалер пайплайна НЕ шарится
+/// (владение — документ модуля).
+pub struct CarrierRoutedDialer<D = CarrierDialer> {
+    carrier: Mutex<D>,
     direct: Mutex<SystemDirectDialer>,
 }
 
-impl CarrierRoutedDialer {
+impl<D> CarrierRoutedDialer<D> {
     /// Диалер над композитным прокси-диалером (прямая нога — своя).
     #[must_use]
-    pub fn new(carrier: CarrierDialer) -> Self {
+    pub fn new(carrier: D) -> Self {
         Self {
             carrier: Mutex::new(carrier),
             direct: Mutex::new(SystemDirectDialer::new()),
@@ -300,7 +302,12 @@ impl CarrierRoutedDialer {
     }
 }
 
-impl RoutedDialer for CarrierRoutedDialer {
+impl<D> RoutedDialer for CarrierRoutedDialer<D>
+where
+    D: ProxyDialer + Send + Sync,
+    D::Tcp: PollSession + Send + 'static,
+    D::Udp: PollDatagram + Send + 'static,
+{
     fn dial_stream(
         &self,
         proxy: Option<&str>,

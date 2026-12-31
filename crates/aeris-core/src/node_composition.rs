@@ -67,6 +67,16 @@ pub enum DeferredReason {
     /// (`VlessTunDialer` dials vless; другие носители —
     /// отдельная проводка диал-функций `aeris-connect`).
     UnsupportedProtocol,
+    /// SS-носитель с `dialer-proxy` (M-16а): каскад SS-ноды НЕ
+    /// заведён — carried-варианты `aeris-connect` для SS-семейства
+    /// отсутствуют (паритет-фоллоу-аут; честное отложение вместо
+    /// тихой потери несущего).
+    CarrierUnsupported,
+    /// SS-носитель с АКТИВНЫМ `smux`-блоком (M-16а): обёртка
+    /// sing-mux поверх SS-сессии не заведена (паритет-фоллоу-аут —
+    /// мост SmuxDialer требует stream-фабрику под форму SS-сессии;
+    /// честное отложение вместо тихого игнора блока).
+    SmuxUnsupported,
     /// A built-in target (DIRECT/REJECT/…) — не диал-нода.
     BuiltinTarget,
     /// The vless-shaped parse refused the entry (типизированный
@@ -109,6 +119,54 @@ pub enum NodeWarning {
     },
 }
 
+/// Шаблон SS-ноды (M-16а — паритет-программа отложенных
+/// протоколов): классический Shadowsocks ИЛИ Shadowsocks 2022 —
+/// одна запись `proxies[]` (`type: ss`/`ss2022`) диспетчится по
+/// методу (дискриминатор — [`is_ss2022_method`]).
+#[derive(Clone, Debug)]
+pub enum SsNodeTemplate {
+    /// Классический SS (реестр T1+T2; TLS-слоя нет — протокол
+    /// несёт собственное шифрование).
+    Classic(aeris_connect::ShadowsocksNodeSpec),
+    /// SS 2022 (SIP022; `tls`/`reality-opts` — композиционный
+    /// столбец спеки).
+    V2022(aeris_connect::Shadowsocks2022NodeSpec),
+}
+
+impl SsNodeTemplate {
+    /// Диал-опции ноды (C7 — учёт предупреждений композиции).
+    #[must_use]
+    pub fn dial(&self) -> &aeris_connect::DialOptions {
+        match self {
+            Self::Classic(spec) => &spec.dial,
+            Self::V2022(spec) => &spec.dial,
+        }
+    }
+
+    /// Флаг UDP-способности ноды (индекс `udp_support` — (5a0d)).
+    #[must_use]
+    pub fn udp(&self) -> bool {
+        match self {
+            Self::Classic(spec) => spec.udp,
+            Self::V2022(spec) => spec.udp,
+        }
+    }
+}
+
+/// Дискриминатор SS-семейства (M-16а): метод `2022-blake3-*` →
+/// парсер ss2022; иначе — классический парсер. Имена реестра
+/// ss2022 фиксированы (`2022-blake3-aes-128-gcm`,
+/// `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` —
+/// все под префиксом); не-реестровские `2022-*` имена (mihomo-
+/// экзоты) уходят в парсер ss2022 и падают там fail-closed
+/// (честное отложение записи — дисциплина PARITY-строки 28).
+fn is_ss2022_method(entry: &serde_json::Value) -> bool {
+    entry
+        .get("cipher")
+        .and_then(|v| v.as_str())
+        .is_some_and(|cipher| cipher.starts_with("2022-blake3-"))
+}
+
 /// The composition outcome: the mapped node templates (dialer-ready)
 /// plus the deferred entries in document order (детерминизм —
 /// дисциплина отчётов дома). (`NodeSpec` — без `PartialEq`: сравнение
@@ -119,6 +177,9 @@ pub struct NodeComposition {
     /// WG-ноды (срез 12-17-iv): шаблон ноги — спецификация сессии +
     /// продуктовые поля документа (`ip`/`mtu`/`allowed-ips`).
     wg_nodes: HashMap<String, WgNodeTemplate>,
+    /// SS-ноды (M-16а): классический SS ИЛИ ss2022 (дискриминатор —
+    /// метод карточки); носитель [`SsTunDialer`](crate::ss_dialer).
+    ss_nodes: HashMap<String, SsNodeTemplate>,
     /// vless-ноды с несущим `dialer-proxy` (срез 12-40 C23c —
     /// каскад по образцу WG 12-17-ii-b): имя ноды → имя несущего.
     /// Потребляется [`CarrierDialer`](crate::carrier_dialer) при
@@ -264,6 +325,14 @@ impl NodeComposition {
         &self.wg_nodes
     }
 
+    /// SS-ноды (M-16а — паритет-программа отложенных протоколов):
+    /// имя → шаблон (классический SS ИЛИ ss2022 — дискриминатор
+    /// метод карточки).
+    #[must_use]
+    pub fn ss_nodes(&self) -> &HashMap<String, SsNodeTemplate> {
+        &self.ss_nodes
+    }
+
     /// vless-ноды с несущим `dialer-proxy` (срез 12-40 C23c —
     /// каскад `dialer-proxy` для vless-носителя): имя ноды → имя
     /// несущего прокси.
@@ -322,6 +391,7 @@ fn builtin_target(type_name: &str) -> bool {
 pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompositionError> {
     let mut nodes: HashMap<String, NodeSpec> = HashMap::new();
     let mut wg_nodes: HashMap<String, WgNodeTemplate> = HashMap::new();
+    let mut ss_nodes: HashMap<String, SsNodeTemplate> = HashMap::new();
     let mut vless_carriers: HashMap<String, String> = HashMap::new();
     let mut deferred = Vec::new();
     let mut warnings = Vec::new();
@@ -329,6 +399,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
         return Ok(NodeComposition {
             nodes,
             wg_nodes,
+            ss_nodes,
             vless_carriers,
             deferred,
             warnings,
@@ -345,9 +416,10 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             continue;
         };
         // Дубликаты — ОТКАЗ (паритет: тихий «последний победитель»
-        // подменил бы маршрут без ведома владельца). Проверяются ОБА
-        // носителя (vless + WG — срез 12-17-iv): одно имя — одна нода.
-        if nodes.contains_key(name) || wg_nodes.contains_key(name) {
+        // подменил бы маршрут без ведома владельца). Проверяются ВСЕ
+        // носители (vless + WG — срез 12-17-iv; SS — M-16а): одно
+        // имя — одна нода.
+        if nodes.contains_key(name) || wg_nodes.contains_key(name) || ss_nodes.contains_key(name) {
             return Err(NodeCompositionError {
                 duplicate_name: name.to_owned(),
             });
@@ -395,6 +467,67 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             }
             continue;
         }
+        // SS-носитель (M-16а — паритет-программа отложенных
+        // протоколов): классический SS ИЛИ ss2022 (дискриминатор —
+        // метод карточки). `dialer-proxy`/активный `smux` — честное
+        // отложение (каскад/обёртка SS-семейства не заведены —
+        // паритет-фоллоу-ауты, документированы в причинах).
+        if type_name == "ss" || type_name == "ss2022" {
+            let target = entry_target(entry);
+            let carrier = entry
+                .get("dialer-proxy")
+                .and_then(|v| v.as_str())
+                .filter(|text| !text.is_empty());
+            if carrier.is_some() {
+                deferred.push(DeferredNode {
+                    name: Some(name.to_owned()),
+                    reason: DeferredReason::CarrierUnsupported,
+                });
+                continue;
+            }
+            let parsed = if type_name == "ss2022" || is_ss2022_method(entry) {
+                aeris_connect::Shadowsocks2022NodeSpec::from_proxy_json(entry, target)
+                    .map(SsNodeTemplate::V2022)
+            } else {
+                aeris_connect::ShadowsocksNodeSpec::from_proxy_json(entry, target)
+                    .map(SsNodeTemplate::Classic)
+            };
+            match parsed {
+                Ok(template) => {
+                    // `smux`-блок карточки: SS-спека его НЕ разбирает
+                    // (тихий игнор солгал бы о поведении) — активный
+                    // блок честное отложение; инертен — проходим.
+                    let smux_active = entry
+                        .get("smux")
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|obj| obj.get("enabled"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if smux_active {
+                        deferred.push(DeferredNode {
+                            name: Some(name.to_owned()),
+                            reason: DeferredReason::SmuxUnsupported,
+                        });
+                        continue;
+                    }
+                    // C7 12-40c: честная отчётность консумпции
+                    // диал-опций ноды (тот же порядок, что у
+                    // vless/WG-носителей).
+                    push_dial_warnings(&mut warnings, name, template.dial(), None);
+                    ss_nodes.insert(name.to_owned(), template);
+                }
+                Err(_) => {
+                    // Структурная причина НЕ рендерится в текст
+                    // (значения профиля недопустимы) — типизированное
+                    // знамя (дисциплина ветвей выше).
+                    deferred.push(DeferredNode {
+                        name: Some(name.to_owned()),
+                        reason: DeferredReason::ParseRefused,
+                    });
+                }
+            }
+            continue;
+        }
         // Носитель-маппинг: vless-форма (носитель `VlessTunDialer`);
         // прочие протоколы — отложены (диал-функции `aeris-connect`
         // существуют — отдельная проводка).
@@ -407,18 +540,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
         }
         // Стартовый target — честная пара сервер/порт узла (диал-
         // форма заменяет на IP потока — `spec_for`).
-        let target = TargetSpec {
-            host: entry
-                .get("server")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_owned(),
-            port: entry
-                .get("port")
-                .and_then(|v| v.as_u64())
-                .and_then(|p| u16::try_from(p).ok())
-                .unwrap_or(0),
-        };
+        let target = entry_target(entry);
         match NodeSpec::from_proxy_json(entry, target) {
             Ok(spec) => {
                 // `dialer-proxy` (срез 12-40 C23c — каскад по образцу
@@ -453,10 +575,30 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
     Ok(NodeComposition {
         nodes,
         wg_nodes,
+        ss_nodes,
         vless_carriers,
         deferred,
         warnings,
     })
+}
+
+/// Стартовый target записи (сервер/порт узла — честная пара; диал-
+/// форма заменяет на IP потока). Отсутствующие/не-целые формы —
+/// нулевые (гейт формы — `aeris-config`; билдер НЕ предполагает
+/// гейт — дисциплина отложения).
+fn entry_target(entry: &serde_json::Value) -> TargetSpec {
+    TargetSpec {
+        host: entry
+            .get("server")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        port: entry
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(0),
+    }
 }
 
 /// C7 12-40c: предупреждения консумпции диал-опций одной ноды

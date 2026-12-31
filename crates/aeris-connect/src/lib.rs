@@ -94,7 +94,8 @@ pub use trojan::{
 pub mod shadowsocks2022;
 pub use shadowsocks2022::{
     Shadowsocks2022NodeSpec, Shadowsocks2022RealityTcpSession, Shadowsocks2022TcpSession,
-    Shadowsocks2022TlsSession, Shadowsocks2022UdpConnection, connect_shadowsocks2022,
+    Shadowsocks2022TlsSession, Shadowsocks2022UdpConnection, Shadowsocks2022UdpRecvHalf,
+    Shadowsocks2022UdpSendHalf, SsTcpReadHalf, SsTcpWriteHalf, connect_shadowsocks2022,
     connect_shadowsocks2022_reality, connect_shadowsocks2022_tls, connect_shadowsocks2022_udp,
 };
 
@@ -103,8 +104,8 @@ pub use shadowsocks2022::{
 /// оркл 26.12) → диспетчер. ss2022 остаётся на своём срезе (P1 slice C).
 pub mod shadowsocks;
 pub use shadowsocks::{
-    ShadowsocksNodeSpec, ShadowsocksTcpSession, ShadowsocksUdpConnection, connect_shadowsocks,
-    connect_shadowsocks_udp,
+    ShadowsocksNodeSpec, ShadowsocksTcpSession, ShadowsocksUdpConnection, ShadowsocksUdpRecvHalf,
+    ShadowsocksUdpSendHalf, connect_shadowsocks, connect_shadowsocks_udp,
 };
 
 /// Hysteria2 node dispatch slice (PROTO-02, P1 slice D remainder).
