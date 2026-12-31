@@ -141,7 +141,10 @@ pub mod vless_xudp;
 
 /// TUIC v5 node dispatch slice (PROTO-02, P1 slice E remainder).
 pub mod tuic;
-pub use tuic::{TuicNodeSpec, TuicTcpTunnel, connect_tuic, connect_tuic_tcp, tuic_client_tls};
+pub use tuic::{
+    TuicNodeSpec, TuicTcpTunnel, connect_tuic, connect_tuic_tcp, tuic_client_tls,
+    tuic_target_address,
+};
 
 /// AnyTLS node dispatch slice (PROTO-02, P1 slice F remainder).
 pub mod anytls;

@@ -242,7 +242,7 @@ async fn tuic_connect_vector(extra: serde_json::Map<String, serde_json::Value>) 
     let tls = tuic_client_tls(&spec, None, false)
         .await
         .expect("tuic_client_tls (ECH-путь)");
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, connect_tuic(&spec, tls))
+    let conn = tokio::time::timeout(CONNECT_TIMEOUT, connect_tuic(&spec, tls, None))
         .await
         .expect("коннект-таймаут стенда")
         .expect("connect_tuic к ECH-стенду");
@@ -277,7 +277,7 @@ async fn tuic_ech_wrong_key_strict_rejection() {
     let tls = tuic_client_tls(&spec, None, false)
         .await
         .expect("tuic_client_tls (ECH-путь)");
-    let res = tokio::time::timeout(CONNECT_TIMEOUT, connect_tuic(&spec, tls))
+    let res = tokio::time::timeout(CONNECT_TIMEOUT, connect_tuic(&spec, tls, None))
         .await
         .expect("коннект-таймаут стенда");
     match res {

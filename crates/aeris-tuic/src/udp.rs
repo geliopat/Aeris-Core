@@ -192,6 +192,7 @@ impl UdpSessionManager {
             mode: self.mode,
             max_datagram_frame_size: self.max_datagram_frame_size,
             rng: self.rng.clone(),
+            disarmed: false,
         })
     }
 
@@ -400,6 +401,12 @@ pub struct UdpSession {
     /// ёмкость path-MTU; срез A5 — mihomo `max-datagram-frame-size`).
     max_datagram_frame_size: Option<usize>,
     rng: Arc<Mutex<Box<dyn Rng + Send>>>,
+    /// M-16е: «разоружение» для сплита — [`UdpSession::split`] повышает
+    /// флаг ЗАРАНЕЕ (E0509: `Drop` запрещает разборку полей — сплит
+    /// выполняется через `mem::replace`), поэтому `Drop` оригинала
+    /// становится NO-OP'ом; дерегистрацию выполняет send-половина
+    /// (семантика референса `Close()`; прецедент `aeris-hysteria2` M-16д).
+    disarmed: bool,
 }
 
 impl UdpSession {
@@ -411,25 +418,11 @@ impl UdpSession {
 
     /// Прочитать следующий ПОЛНЫЙ (ссобранный) пакет. Блокируется до
     /// прихода или закрытия сессии.
+    ///
+    /// M-16е: тело — [`udp_body_recv`] (единое; [`UdpRecvHalf`]
+    /// делегирует в него же — AGENTS §3).
     pub async fn recv(&mut self) -> Result<Reassembled> {
-        loop {
-            let pkt = self
-                .rx
-                .recv()
-                .await
-                .ok_or(Error::new(ErrorKind::Closed, "udp session closed"))?;
-            if let Some(full) = self.defragger.feed(
-                pkt.pkt_id,
-                pkt.frag_total,
-                pkt.frag_id,
-                self.assoc_id,
-                &pkt.address,
-                &pkt.data,
-            ) {
-                return Ok(full);
-            }
-            // Неполный набор фрагментов — ждать остальные.
-        }
+        udp_body_recv(&mut self.rx, &mut self.defragger, self.assoc_id).await
     }
 
     /// Отправить один UDP-пакет на `addr` (не [`Address::None`]).
@@ -439,108 +432,20 @@ impl UdpSession {
     ///   сообщение — все фрагменты).
     /// * Quic: один uni-стрим, один кадр; фрагментация не выполняется
     ///   (потолок — u16 SIZE).
+    ///
+    /// M-16е: тело — [`udp_body_send`] (единое; [`UdpSendHalf`]
+    /// делегирует в него же — AGENTS §3).
     pub async fn send(&self, addr: &Address, data: &[u8]) -> Result<()> {
-        if addr.port().is_none() {
-            return Err(Error::new(
-                ErrorKind::InvalidAddress,
-                "udp send address must not be None",
-            ));
-        }
-        match self.mode {
-            UdpRelayMode::Native => self.send_native(addr, data).await,
-            UdpRelayMode::Quic => self.send_quic(addr, data).await,
-        }
-    }
-
-    /// Native-отправка: фрагментация по плану (первый фрагмент — с
-    /// адресом, остальные — None), датаграммы.
-    async fn send_native(&self, addr: &Address, data: &[u8]) -> Result<()> {
-        let capacity = self.conn.max_datagram_size().ok_or(Error::new(
-            ErrorKind::Unsupported,
-            "peer does not support datagrams (native mode)",
-        ))?;
-        // Потолок кадра датаграммы (срез A5: mihomo
-        // `max-datagram-frame-size` эффективный): минём с ёмкостью
-        // path-MTU — выше ёмкости датаграмма не уйдёт никогда.
-        let limit = match self.max_datagram_frame_size {
-            Some(cap) => capacity.min(cap),
-            None => capacity,
-        };
-        let addr_len = addr.encoded_len()?;
-        // Заголовки: кадр(2) + фикс-поля(8) + адрес.
-        let first_header = 2 + wire::PACKET_FIXED_LEN + addr_len;
-        let later_header = 2 + wire::PACKET_FIXED_LEN + 1; // тег Address::None
-        let plan = frag::plan_datagrams(data.len(), limit, first_header, later_header).map_err(
-            |e| match e {
-                PlanError::HeaderTooLarge => Error::new(
-                    ErrorKind::Unsupported,
-                    "datagram limit below TUIC packet header size",
-                ),
-                PlanError::TooManyFragments => Error::new(
-                    ErrorKind::PayloadTooLarge,
-                    "udp packet exceeds 255 fragments",
-                ),
-            },
-        )?;
-
-        // Один случайный PKT_ID на сообщение (все фрагменты).
-        let pkt_id = self.random_pkt_id()?;
-        let offsets = frag::fragment_offsets(&plan, data.len());
-        let none = Address::none();
-
-        for i in 0..plan.total as usize {
-            let frag_addr = if i == 0 { addr } else { &none };
-            let mut frame = Vec::with_capacity(limit);
-            wire::encode_packet(
-                self.assoc_id,
-                pkt_id,
-                plan.total,
-                i as u8,
-                frag_addr,
-                &data[offsets[i]..offsets[i + 1]],
-                &mut frame,
-            )?;
-            self.conn
-                .send_datagram(Bytes::from(frame))
-                .map_err(map_send_error)?;
-        }
-        Ok(())
-    }
-
-    /// Quic-отправка: один uni-стрим, один кадр (без фрагментации).
-    async fn send_quic(&self, addr: &Address, data: &[u8]) -> Result<()> {
-        if data.len() > u16::MAX as usize {
-            return Err(Error::new(
-                ErrorKind::PayloadTooLarge,
-                "quic mode does not fragment; payload exceeds u16 size",
-            ));
-        }
-        let mut send = self.conn.open_uni().await.map_err(map_conn_error)?;
-        let mut frame =
-            Vec::with_capacity(2 + wire::PACKET_FIXED_LEN + addr.encoded_len()? + data.len());
-        wire::encode_packet(
+        udp_body_send(
             self.assoc_id,
-            self.random_pkt_id()?,
-            1,
-            0,
+            &self.conn,
+            self.mode,
+            self.max_datagram_frame_size,
+            &self.rng,
             addr,
             data,
-            &mut frame,
-        )?;
-        send.write_all(&frame).await.map_err(map_write_error)?;
-        // Стрим больше не используется: FIN.
-        let _ = send.finish();
-        Ok(())
-    }
-
-    /// Случайный `PKT_ID` (инжектированная случайность).
-    fn random_pkt_id(&self) -> Result<u16> {
-        let mut buf = [0u8; 2];
-        self.rng
-            .lock()
-            .map_err(|_| Error::new(ErrorKind::Io, "rng poisoned"))?
-            .fill_random(&mut buf)?;
-        Ok(u16::from_be_bytes(buf))
+        )
+        .await
     }
 
     /// Завершить сессию: `Dissociate`-кадр через uni-стрим (SPEC), затем
@@ -554,6 +459,50 @@ impl UdpSession {
         send.write_all(&frame).await.map_err(map_write_error)?;
         let _ = send.finish();
         Ok(())
+    }
+
+    /// Split the association into INDEPENDENT send/recv halves (M-16е —
+    /// паритет сплита `aeris-hysteria2`/`aeris-anytls`/`aeris-trojan`:
+    /// TUN-мост требует конкурентных направлений датаграмм без
+    /// сериализации).
+    ///
+    /// [`UdpSession`] реализует `Drop` (дерегистрация — семантика
+    /// референса `Close()`) — разборка полей запрещена (E0509); сплит
+    /// выполняется через `mem::replace`: `disarmed` повышается
+    /// ЗАРАНЕЕ, поэтому `Drop` оригинала становится NO-OP'ом (прецедент
+    /// `aeris-hysteria2::UdpSession::split`, M-16д). Дерегистрацию
+    /// выполняет [`UdpSendHalf`] при своём `Drop` (сообщения в очереди
+    /// канала остаются доступными приёму до дропа [`UdpRecvHalf`]).
+    pub fn split(mut self) -> (UdpSendHalf, UdpRecvHalf) {
+        self.disarmed = true;
+        let assoc_id = self.assoc_id;
+        // E0509-обход: замена через НЕзависимый слот (прецедент M-16д).
+        let sessions_slot = Arc::clone(&self.sessions);
+        let sessions = std::mem::replace(&mut self.sessions, sessions_slot);
+        let assoc_in_use_slot = Arc::clone(&self.assoc_in_use);
+        let assoc_in_use = std::mem::replace(&mut self.assoc_in_use, assoc_in_use_slot);
+        let conn_slot = self.conn.clone();
+        let conn = std::mem::replace(&mut self.conn, conn_slot);
+        let rng_slot = Arc::clone(&self.rng);
+        let rng = std::mem::replace(&mut self.rng, rng_slot);
+        let rx = std::mem::replace(&mut self.rx, empty_receiver());
+        let defragger = std::mem::take(&mut self.defragger);
+        (
+            UdpSendHalf {
+                assoc_id,
+                sessions,
+                assoc_in_use,
+                conn,
+                mode: self.mode,
+                max_datagram_frame_size: self.max_datagram_frame_size,
+                rng,
+            },
+            UdpRecvHalf {
+                assoc_id,
+                rx,
+                defragger,
+            },
+        )
     }
 
     /// Deregistration без `Dissociate`-кадра (drop-семантика): обе
@@ -571,7 +520,11 @@ impl UdpSession {
 
 impl Drop for UdpSession {
     fn drop(&mut self) {
-        self.deregister();
+        // M-16е: `split` разоружает оригинал — NO-OP (дерегистрацию
+        // выполняет send-половина).
+        if !self.disarmed {
+            self.deregister();
+        }
     }
 }
 
@@ -582,6 +535,265 @@ impl std::fmt::Debug for UdpSession {
             .field("mode", &self.mode)
             .finish()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Split halves (M-16е — паритет-программа отложенных протоколов)
+// ---------------------------------------------------------------------------
+
+/// Send-половина сплита UDP-сессии (M-16е): отправляет пакеты с
+/// `ASSOC_ID` сессии в сконфигурированном режиме. Drop — дерегистрация
+/// (семантика референса `Close()`: сообщения в очереди канала остаются
+/// доступными приёму; прецедент `aeris-hysteria2::UdpSendHalf`, M-16д).
+pub struct UdpSendHalf {
+    assoc_id: u16,
+    sessions: Arc<Mutex<HashMap<u16, tokio::sync::mpsc::Sender<UdpPacket>>>>,
+    assoc_in_use: Arc<Mutex<HashSet<u16>>>,
+    conn: quinn::Connection,
+    mode: UdpRelayMode,
+    max_datagram_frame_size: Option<usize>,
+    rng: Arc<Mutex<Box<dyn Rng + Send>>>,
+}
+
+impl UdpSendHalf {
+    /// `ASSOC_ID` сессии.
+    #[must_use]
+    pub fn assoc_id(&self) -> u16 {
+        self.assoc_id
+    }
+
+    /// Отправить один UDP-пакет на `addr` (единое тело [`udp_body_send`]).
+    pub async fn send(&self, addr: &Address, data: &[u8]) -> Result<()> {
+        udp_body_send(
+            self.assoc_id,
+            &self.conn,
+            self.mode,
+            self.max_datagram_frame_size,
+            &self.rng,
+            addr,
+            data,
+        )
+        .await
+    }
+}
+
+impl Drop for UdpSendHalf {
+    fn drop(&mut self) {
+        // Дерегистрация — зона ответственности send-половины (референс
+        // `Close()`); обе таблицы очищаются (прецедент M-16д).
+        if let Ok(mut map) = self.sessions.lock() {
+            map.remove(&self.assoc_id);
+        }
+        if let Ok(mut in_use) = self.assoc_in_use.lock() {
+            in_use.remove(&self.assoc_id);
+        }
+    }
+}
+
+impl std::fmt::Debug for UdpSendHalf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpSendHalf")
+            .field("assoc_id", &self.assoc_id)
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+/// Recv-половина сплита UDP-сессии (M-16е): принимает целые
+/// (дефрагментированные) пакеты. Drop — приём прекращается (канал
+/// умирает; `try_send` диспетчера в мёртвый приёмник тихо проваливается
+/// — drop-on-full/dead-семантика). Дерегистрация НЕ выполняется — её
+/// зона ответственности send-половины (референс `Close()`).
+pub struct UdpRecvHalf {
+    assoc_id: u16,
+    rx: tokio::sync::mpsc::Receiver<UdpPacket>,
+    defragger: DeFrager,
+}
+
+impl UdpRecvHalf {
+    /// `ASSOC_ID` сессии.
+    #[must_use]
+    pub fn assoc_id(&self) -> u16 {
+        self.assoc_id
+    }
+
+    /// Прочитать следующий ПОЛНЫЙ (ссобранный) пакет (единое тело
+    /// [`udp_body_recv`]).
+    pub async fn recv(&mut self) -> Result<Reassembled> {
+        udp_body_recv(&mut self.rx, &mut self.defragger, self.assoc_id).await
+    }
+}
+
+impl std::fmt::Debug for UdpRecvHalf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpRecvHalf")
+            .field("assoc_id", &self.assoc_id)
+            .finish()
+    }
+}
+
+/// «Мёртвый» приёмник для `mem::replace` в [`UdpSession::split`]
+/// (E0509: `Drop` запрещает разборку полей): без отправителя заглушка
+/// живёт до конца сплита и дропается вместе с оригиналом (прецедент
+/// `aeris-hysteria2`, M-16д).
+fn empty_receiver() -> tokio::sync::mpsc::Receiver<UdpPacket> {
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    rx
+}
+
+/// Единое тело приёма (M-16е: сессия и recv-половина сплита делегируют
+/// в него же — AGENTS §3).
+async fn udp_body_recv(
+    rx: &mut tokio::sync::mpsc::Receiver<UdpPacket>,
+    defragger: &mut DeFrager,
+    assoc_id: u16,
+) -> Result<Reassembled> {
+    loop {
+        let pkt = rx
+            .recv()
+            .await
+            .ok_or(Error::new(ErrorKind::Closed, "udp session closed"))?;
+        if let Some(full) = defragger.feed(
+            pkt.pkt_id,
+            pkt.frag_total,
+            pkt.frag_id,
+            assoc_id,
+            &pkt.address,
+            &pkt.data,
+        ) {
+            return Ok(full);
+        }
+        // Неполный набор фрагментов — ждать остальные.
+    }
+}
+
+/// Единое тело отправки (M-16е: сессия и send-половина сплита делегируют
+/// в него же — AGENTS §3).
+async fn udp_body_send(
+    assoc_id: u16,
+    conn: &quinn::Connection,
+    mode: UdpRelayMode,
+    max_datagram_frame_size: Option<usize>,
+    rng: &Arc<Mutex<Box<dyn Rng + Send>>>,
+    addr: &Address,
+    data: &[u8],
+) -> Result<()> {
+    if addr.port().is_none() {
+        return Err(Error::new(
+            ErrorKind::InvalidAddress,
+            "udp send address must not be None",
+        ));
+    }
+    match mode {
+        UdpRelayMode::Native => {
+            send_native_body(assoc_id, conn, max_datagram_frame_size, rng, addr, data).await
+        }
+        UdpRelayMode::Quic => send_quic_body(assoc_id, conn, rng, addr, data).await,
+    }
+}
+
+/// Native-отправка: фрагментация по плану (первый фрагмент — с адресом,
+/// остальные — None), датаграммы (единое тело — прецедент M-16д).
+async fn send_native_body(
+    assoc_id: u16,
+    conn: &quinn::Connection,
+    max_datagram_frame_size: Option<usize>,
+    rng: &Arc<Mutex<Box<dyn Rng + Send>>>,
+    addr: &Address,
+    data: &[u8],
+) -> Result<()> {
+    let capacity = conn.max_datagram_size().ok_or(Error::new(
+        ErrorKind::Unsupported,
+        "peer does not support datagrams (native mode)",
+    ))?;
+    // Потолок кадра датаграммы (срез A5: mihomo
+    // `max-datagram-frame-size` эффективный): минём с ёмкостью
+    // path-MTU — выше ёмкости датаграмма не уйдёт никогда.
+    let limit = match max_datagram_frame_size {
+        Some(cap) => capacity.min(cap),
+        None => capacity,
+    };
+    let addr_len = addr.encoded_len()?;
+    // Заголовки: кадр(2) + фикс-поля(8) + адрес.
+    let first_header = 2 + wire::PACKET_FIXED_LEN + addr_len;
+    let later_header = 2 + wire::PACKET_FIXED_LEN + 1; // тег Address::None
+    let plan = frag::plan_datagrams(data.len(), limit, first_header, later_header).map_err(
+        |e| match e {
+            PlanError::HeaderTooLarge => Error::new(
+                ErrorKind::Unsupported,
+                "datagram limit below TUIC packet header size",
+            ),
+            PlanError::TooManyFragments => Error::new(
+                ErrorKind::PayloadTooLarge,
+                "udp packet exceeds 255 fragments",
+            ),
+        },
+    )?;
+
+    // Один случайный PKT_ID на сообщение (все фрагменты).
+    let pkt_id = random_pkt_id_body(rng)?;
+    let offsets = frag::fragment_offsets(&plan, data.len());
+    let none = Address::none();
+
+    for i in 0..plan.total as usize {
+        let frag_addr = if i == 0 { addr } else { &none };
+        let mut frame = Vec::with_capacity(limit);
+        wire::encode_packet(
+            assoc_id,
+            pkt_id,
+            plan.total,
+            i as u8,
+            frag_addr,
+            &data[offsets[i]..offsets[i + 1]],
+            &mut frame,
+        )?;
+        conn.send_datagram(Bytes::from(frame))
+            .map_err(map_send_error)?;
+    }
+    Ok(())
+}
+
+/// Quic-отправка: один uni-стрим, один кадр (без фрагментации; единое
+/// тело — прецедент M-16д).
+async fn send_quic_body(
+    assoc_id: u16,
+    conn: &quinn::Connection,
+    rng: &Arc<Mutex<Box<dyn Rng + Send>>>,
+    addr: &Address,
+    data: &[u8],
+) -> Result<()> {
+    if data.len() > u16::MAX as usize {
+        return Err(Error::new(
+            ErrorKind::PayloadTooLarge,
+            "quic mode does not fragment; payload exceeds u16 size",
+        ));
+    }
+    let mut send = conn.open_uni().await.map_err(map_conn_error)?;
+    let mut frame =
+        Vec::with_capacity(2 + wire::PACKET_FIXED_LEN + addr.encoded_len()? + data.len());
+    wire::encode_packet(
+        assoc_id,
+        random_pkt_id_body(rng)?,
+        1,
+        0,
+        addr,
+        data,
+        &mut frame,
+    )?;
+    send.write_all(&frame).await.map_err(map_write_error)?;
+    // Стрим больше не используется: FIN.
+    let _ = send.finish();
+    Ok(())
+}
+
+/// Случайный `PKT_ID` (инжектированная случайность; единое тело —
+/// прецедент M-16д).
+fn random_pkt_id_body(rng: &Arc<Mutex<Box<dyn Rng + Send>>>) -> Result<u16> {
+    let mut buf = [0u8; 2];
+    rng.lock()
+        .map_err(|_| Error::new(ErrorKind::Io, "rng poisoned"))?
+        .fill_random(&mut buf)?;
+    Ok(u16::from_be_bytes(buf))
 }
 
 // ---------------------------------------------------------------------------

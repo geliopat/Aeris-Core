@@ -583,6 +583,22 @@ impl TuicNodeSpec {
     pub(crate) fn dial_identity(&self) -> &str {
         self.dial_host.as_deref().unwrap_or(&self.server)
     }
+
+    /// Активны ли TLS-переопределения узла (M-16е — паритет-программа:
+    /// публичный гейт для вызывающей стороны, прецедент
+    /// [`crate::hysteria2::Hysteria2NodeSpec::tls_overrides_active`] /
+    /// [`crate::anytls::AnytlsNodeSpec::tls_overrides_active`] —
+    /// решение владельца 01.01.2027): НЕактивный набор = общий
+    /// TLS-конфиг вызывающей стороны — нулевое изменение поведения;
+    /// активный (ECH/trust-поля/`disable-sni`) — пер-нода конфиг
+    /// [`tuic_client_tls`]. TUIC-ОСОБЕННОСТЬ гейта: `disable-sni`
+    /// КОНСТРУИРУЕТ TLS-конфиг иначе (SNI-расширение отключено +
+    /// skip-верификатор — D-A5-4), поэтому входит в гейт (в отличие
+    /// от Hysteria2/AnyTLS — там shadow-tls-колонки нет вовсе).
+    #[must_use]
+    pub fn tls_overrides_active(&self) -> bool {
+        self.ech.is_some() || self.trust.is_active() || self.disable_sni
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -765,15 +781,25 @@ fn reject_unsupported(
 /// The returned connection owns the QUIC endpoint: it MUST outlive every
 /// session derived from it (TCP tunnels via [`connect_tuic_tcp`], UDP via
 /// [`TuicConnection::udp`]).
+///
+/// M-16е: шов нодного резолвера (`Option<&NodeResolver>` — профиль
+/// `connect_node`, прецедент `hysteria2.rs`/`anytls.rs`/`trojan.rs`).
 pub async fn connect_tuic(
     spec: &TuicNodeSpec,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&crate::NodeResolver>,
 ) -> Result<TuicConnection, ConnectError> {
     let opts = spec.connect_options()?;
     // C7 12-40c: фильтр семейств резолва (`ip-version`); QUIC-привязка
-    // интерфейса — документированный разрыв C7.
-    let addrs =
-        crate::resolve_server(spec.dial_identity(), spec.port, spec.dial.ip_version).await?;
+    // интерфейса — документированный разрыв C7. M-16е: шов нодного
+    // резолвера (профиль `connect_node`).
+    let addrs = crate::resolve_server_with(
+        spec.dial_identity(),
+        spec.port,
+        spec.dial.ip_version,
+        node_resolver,
+    )
+    .await?;
     // 12-43c N2 (документированный разрыв): QUIC-поверхность СЕРИЙНА —
     // `aeris-tuic` не имеет шва dial/handshake, гонка слитых QUIC-
     // хендшейков исказила бы семантику (авторитетный протокольный
@@ -831,12 +857,14 @@ impl TuicTcpTunnel {
 ///
 /// A server dial refusal surfaces through the session-establishment error
 /// (the tunnel already rides an established connection) — authoritative,
-/// no cross-address retry.
+/// no cross-address retry. M-16е: шов нодного резолвера — прецедент
+/// [`connect_tuic`].
 pub async fn connect_tuic_tcp(
     spec: &TuicNodeSpec,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&crate::NodeResolver>,
 ) -> Result<TuicTcpTunnel, ConnectError> {
-    let conn = connect_tuic(spec, tls).await?;
+    let conn = connect_tuic(spec, tls, node_resolver).await?;
     let addr = tuic_target_address(&spec.target)?;
     let session = conn.dial_tcp(&addr).await.map_err(ConnectError::Tuic)?;
     Ok(TuicTcpTunnel { conn, session })
@@ -933,7 +961,10 @@ pub async fn tuic_client_tls(
 /// The target as a TUIC wire [`aeris_tuic::wire::Address`] (domain /
 /// IPv4 / bracketed IPv6 + port — the crate parser validates; Mihomo
 /// `JoinHostPort` semantics).
-fn tuic_target_address(target: &TargetSpec) -> Result<aeris_tuic::wire::Address, ConnectError> {
+///
+/// M-16е: публичный + реэкспорт — TUN-диалер консумирует строковое
+/// назначение (прецедент [`crate::hysteria2::hysteria2_target_addr`]).
+pub fn tuic_target_address(target: &TargetSpec) -> Result<aeris_tuic::wire::Address, ConnectError> {
     if target.host.is_empty() {
         return Err(ConnectError::InvalidTarget);
     }
@@ -1001,6 +1032,39 @@ mod tests {
         assert!(!spec.mtu_discovery_disabled);
         assert_eq!(spec.datagram_frame, 1279); // 1252 + 27.
         assert_eq!(spec.uot_version, 1); // 0 → LegacyVersion.
+    }
+
+    /// M-16е: гейт `tls_overrides_active` — инертный набор молчит
+    /// (нулевое изменение поведения — общий TLS вызывающей стороны);
+    /// активный (ECH/trust-поле/`disable-sni`) — гейт срабатывает
+    /// (пер-нода конфиг — гибрид вызывающей стороны; прецедент
+    /// [`crate::hysteria2::Hysteria2NodeSpec::tls_overrides_active`]).
+    /// TUIC-ОСОБЕННОСТЬ: `disable-sni` КОНСТРУИРУЕТ TLS иначе (D-A5-4)
+    /// — входит в гейт.
+    #[test]
+    fn tls_overrides_gate_detects_active_set() {
+        let inert = TuicNodeSpec::from_proxy_json(&tuic_json(json!({})), target()).expect("ok");
+        assert!(!inert.tls_overrides_active());
+
+        let ech = TuicNodeSpec::from_proxy_json(
+            &tuic_json(json!({ "ech-opts": { "enable": true } })),
+            target(),
+        )
+        .expect("ech парсится");
+        assert!(ech.tls_overrides_active());
+
+        let trust = TuicNodeSpec::from_proxy_json(
+            &tuic_json(json!({ "skip-cert-verify": true })),
+            target(),
+        )
+        .expect("trust парсится");
+        assert!(trust.tls_overrides_active());
+
+        // TUIC-особЕННОСТЬ: disable-sni — активный гейт.
+        let sni_off =
+            TuicNodeSpec::from_proxy_json(&tuic_json(json!({ "disable-sni": true })), target())
+                .expect("disable-sni парсится");
+        assert!(sni_off.tls_overrides_active());
     }
 
     #[test]

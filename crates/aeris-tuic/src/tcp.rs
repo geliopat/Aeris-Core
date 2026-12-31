@@ -68,17 +68,19 @@ impl TcpSession {
     /// `Ok(0)` — чистый finish сервера (EOF; в том числе сценарий отказа
     /// диала: сервер закрыл стрим до данных — SPEC §Error Handling).
     /// Cancel-safe.
+    ///
+    /// M-16е: тело — [`tcp_body_read`] (единое; [`TcpReadHalf`]
+    /// делегирует в него же — AGENTS §3).
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        match self.recv.read(buf).await {
-            Ok(Some(n)) => Ok(n),
-            Ok(None) => Ok(0),
-            Err(e) => Err(map_read_error(e)),
-        }
+        tcp_body_read(&mut self.recv, buf).await
     }
 
     /// Записать данные туннеля (flow-control aware).
+    ///
+    /// M-16е: тело — [`tcp_body_write`] (единое; [`TcpWriteHalf`]
+    /// делегирует в него же — AGENTS §3).
     pub async fn write(&mut self, data: &[u8]) -> Result<()> {
-        self.send.write_all(data).await.map_err(map_write_error)
+        tcp_body_write(&mut self.send, data).await
     }
 
     /// Плавно закрыть сессию: FIN на отправке, stop на приёме.
@@ -86,6 +88,73 @@ impl TcpSession {
     pub fn close(&mut self) {
         let _ = self.send.finish();
         let _ = self.recv.stop(STREAM_CLOSE_CODE);
+    }
+
+    /// Split the session into INDEPENDENT read/write halves (M-16е —
+    /// паритет сплита `aeris-hysteria2`/`aeris-anytls`/`aeris-trojan`:
+    /// TUN-мост требует конкурентных направлений туннеля без
+    /// сериализации).
+    ///
+    /// [`TcpSession`] НЕ реализует `Drop` — разборка полей легальна.
+    /// FIN-семантика полов — контракт quinn 0.11 (`SendStream::drop` →
+    /// `finish()`; `RecvStream::drop` → `stop`): дроп write-половины
+    /// шлёт FIN, дроп read-половины прекращает приём (запись живёт
+    /// независимо).
+    pub fn split(self) -> (TcpReadHalf, TcpWriteHalf) {
+        let Self { send, recv } = self;
+        (TcpReadHalf { recv }, TcpWriteHalf { send })
+    }
+}
+
+/// Единое тело чтения туннеля (M-16е: сессия и read-половина сплита
+/// делегируют в него же — AGENTS §3).
+async fn tcp_body_read(recv: &mut RecvStream, buf: &mut [u8]) -> Result<usize> {
+    match recv.read(buf).await {
+        Ok(Some(n)) => Ok(n),
+        Ok(None) => Ok(0),
+        Err(e) => Err(map_read_error(e)),
+    }
+}
+
+/// Единое тело записи туннеля (M-16е: сессия и write-половина сплита
+/// делегируют в него же — AGENTS §3).
+async fn tcp_body_write(send: &mut SendStream, data: &[u8]) -> Result<()> {
+    send.write_all(data).await.map_err(map_write_error)
+}
+
+// ---------------------------------------------------------------------------
+// Split halves (M-16е — паритет-программа отложенных протоколов)
+// ---------------------------------------------------------------------------
+
+/// Read-половина сплита TCP-сессии (M-16е): приём байт туннеля. Drop —
+/// `RecvStream::drop` → `stop` (приём прекращается; запись живёт
+/// независимо — контракт quinn 0.11).
+#[derive(Debug)]
+pub struct TcpReadHalf {
+    recv: RecvStream,
+}
+
+impl TcpReadHalf {
+    /// Прочитать данные туннеля в `buf` (единое тело [`tcp_body_read`]).
+    ///
+    /// `Ok(0)` — чистый finish сервера (EOF). Cancel-safe.
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        tcp_body_read(&mut self.recv, buf).await
+    }
+}
+
+/// Write-половина сплита TCP-сессии (M-16е): запись байт туннеля. Drop
+/// — `SendStream::drop` → `finish()` → FIN (семантика quinn 0.11 —
+/// проверено по исходникам крейта/библиотеки).
+#[derive(Debug)]
+pub struct TcpWriteHalf {
+    send: SendStream,
+}
+
+impl TcpWriteHalf {
+    /// Записать данные туннеля (единое тело [`tcp_body_write`]).
+    pub async fn write(&mut self, data: &[u8]) -> Result<()> {
+        tcp_body_write(&mut self.send, data).await
     }
 }
 

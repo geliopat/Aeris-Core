@@ -321,11 +321,13 @@ pub mod node_composition;
 // M-16в: третий носитель роутера — Trojan (`TrojanTunDialer`).
 // M-16г: четвёртый носитель роутера — AnyTLS (`AnytlsTunDialer`).
 // M-16д: пятый носитель роутера — Hysteria2 (`Hysteria2TunDialer`).
+// M-16е: шестой носитель роутера — TUIC (`TuicTunDialer`).
 pub mod anytls_dialer;
 pub mod composition_dialer;
 pub mod hysteria2_dialer;
 pub mod ss_dialer;
 pub mod trojan_dialer;
+pub mod tuic_dialer;
 pub mod vmess_dialer;
 // 12-17-iv (стадия 4, WG/AWG): композитный диалер «vless + WG-ноги»
 // для TUN-пайплайна — WG-нога подключается лениво при первом диале

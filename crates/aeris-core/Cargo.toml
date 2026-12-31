@@ -133,6 +133,14 @@ aeris-anytls = { version = "=0.1.0", path = "../aeris-anytls" }
 # выше). Workspace path pin — узел живёт в графе через aeris-connect;
 # ПОВЫШЕНИЕ из транзитивных: граф НЕ растёт, --locked цел, ациклично.
 aeris-hysteria2 = { version = "=0.1.0", path = "../aeris-hysteria2" }
+# M-16е (паритет-программа): `TuicConnection` (пул нод — QUIC-соединение
+# владеет крейт) + половины сплита TCP/UDP-сессий
+# (`TcpReadHalf`/`TcpWriteHalf`/`UdpSendHalf`/`UdpRecvHalf`) +
+# `wire::Address` носит TUIC-диалер `tuic_dialer` (прецедент
+# aeris-hysteria2 выше). Workspace path pin — узел живёт в графе через
+# aeris-connect; ПОВЫШЕНИЕ из транзитивных: граф НЕ растёт, --locked
+# цел, ациклично.
+aeris-tuic = { version = "=0.1.0", path = "../aeris-tuic" }
 # C8/12-50C: нодная обёртка sing-mux — прод-консумпция WG-пула
 # `carrier_dialer` (типы `session::Stream`/`BoxStreamFuture` +
 # константы PLACEHOLDER underlying-диала). Workspace path pin — узел

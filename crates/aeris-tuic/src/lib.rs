@@ -64,8 +64,15 @@ pub use config::{CongestionController, ConnectOptions, TransportTuning, UdpRelay
 pub use connect::{TuicConnection, connect};
 pub use error::{Error, ErrorKind, Result};
 pub use frag::Reassembled;
-pub use tcp::TcpSession;
-pub use udp::{UdpPacket, UdpSession, UdpSessionManager};
+// M-16е (паритет-программа): половины сплита сессий/ассоциаций — TUN-мост
+// консумирует конкурентные пары (прецедент aeris-hysteria2, M-16д).
+pub use tcp::{TcpReadHalf, TcpSession, TcpWriteHalf};
+pub use udp::{UdpPacket, UdpRecvHalf, UdpSendHalf, UdpSession, UdpSessionManager};
+
+// M-16е: тесты полов сплита над QUIC-петлёй харнесса (внутри крейта —
+// серверная часть протокола харнесса опирается на приватные модули).
+#[cfg(test)]
+mod split_tests;
 
 // ---------------------------------------------------------------------------
 // Случайность (конвенция aeris-hysteria2 / aeris-shadowsocks2022: Rng-трейт
