@@ -67,7 +67,8 @@
 //!   `proxy-server-nameserver-policy` — M-15б-1 (срез 15) закрыл их
 //!   применение на слое загрузки: слоты [`RawDnsConfig`], маппер
 //!   (общая грамматика с nameserver-policy), кросс-гейт :1460-1462;
-//!   рантайм-консумпция нодного резолвера — M-15б-2. Unknown keys
+//!   рантайм-консумпция нодного резолвера — M-15б-2а (сайты
+//!   aeris-core) / M-15б-2б (aeris-connect). Unknown keys
 //!   are ignored (the house schema pattern — the aeris-reload R28
 //!   vector; Mihomo yaml parity).
 //! - The reference `fallback-filter.geosite` is deprecated upstream
@@ -451,7 +452,8 @@ pub fn map_dns_config_with_policy_order(
     // (D10-сплит, D11-порядок документа, формы среза 14, пост-сплит-
     // валидация); сенинал RULES НЕ запекается — эталонный вызов
     // `parseNameServer/Policy` получает respectRules=FALSE
-    // (config.go:1453/1457), консумпция (M-15б-2) обязана сохранить.
+    // (config.go:1453/1457), консумпция M-15б-2а сохранена (синтез
+    // прокси-политики — `dns_runtime::build_proxy_resolver`).
     raw.proxy_server_nameserver = want_string_list(
         dns,
         "proxy-server-nameserver",
@@ -1693,7 +1695,7 @@ dns:
 
     /// M-15б-1 (срез 15): `proxy-server-nameserver` — слот +
     /// валидация (паритет эталонного `parseNameServer` config.go:1453;
-    /// сенинал RULES НЕ запекается — консумпция M-15б-2).
+    /// сенинал RULES НЕ запекается — консумпция M-15б-2а).
     #[test]
     fn proxy_server_nameserver_maps_and_validates() {
         let section =

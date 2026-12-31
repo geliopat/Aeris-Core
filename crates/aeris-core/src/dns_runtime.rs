@@ -70,7 +70,7 @@
 //!   nothing OS-owned to fail (the honest surface).
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 
 use aeris_dns::{
@@ -483,6 +483,215 @@ impl crate::dns_pipeline::DirectTargetResolver for PolicyDirectResolver {
 }
 
 // ---------------------------------------------------------------------------
+// NODE-endpoint resolver (M-15б-2a, срез 15 — паритет
+// `ProxyServerHostResolver`)
+// ---------------------------------------------------------------------------
+
+/// Шов резолва нод-эндпоинтов (M-15б-2a): сайты, превращающие хост
+/// СЕРВЕРА ноды в адрес, вызывают его (проводка 2а — `carrier_dialer`
+/// и `wg_leg` пере-резолв; шов-замыкание в aeris-connect (vless-
+/// семейство) — M-15б-2b).
+///
+/// IPv4-приоритет — прецедент ног 12-17-i (`resolve_peer_ip` /
+/// `resolve_refresh_target`); выбор семейства с параметром —
+/// поверхность M-15б-2b.
+pub trait NodeResolver: Send + Sync {
+    /// Адрес нод-эндпоинта (хост + порт).
+    fn resolve_node_addr(&self, host: &str, port: u16) -> io::Result<SocketAddr>;
+}
+
+/// Лимит раскрутки hosts domain→domain (честный отказ на циклы —
+/// договорная граница шва, не тихий no-op).
+const HOSTS_UNWIND_LIMIT: usize = 8;
+
+/// IPv4-приоритет (прецедент ног 12-17-i).
+fn pick_ipv4_first(addrs: &[IpAddr]) -> Option<IpAddr> {
+    addrs
+        .iter()
+        .copied()
+        .find(|ip| ip.is_ipv4())
+        .or_else(|| addrs.first().copied())
+}
+
+/// Системный путь (паритет resolver.go:165-174: резолвер непригоден →
+/// литерал → SYSTEM). Блокирующий std IO — легален только на потоке
+/// вызывающей стороны (прецедент `carrier_dialer::resolve_peer_ip`).
+fn system_node_addr(host: &str, port: u16) -> io::Result<SocketAddr> {
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    addrs
+        .iter()
+        .copied()
+        .find(|addr| addr.is_ipv4())
+        .or_else(|| addrs.first().copied())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "the node endpoint host resolved to nothing",
+            )
+        })
+}
+
+/// Прод-адаптер нодного резолвера (M-15б-2a — паритет
+/// mihomo `hub/executor/executor.go:290-294` + `dns/resolver.go:
+/// 614-622`): [`OrchestratedResolver`] над ВЫБРАННОЙ цепочкой.
+///
+/// Выбор цепочки (ловушка паритета: `Resolver.Invalid()` = «пригоден»
+/// — dns/resolver.go:386-391):
+/// - непустой `proxy-server-nameserver` — ВЫДЕЛЕННАЯ цепь (эталонный
+///   `ProxyResolver`: свой кэш + свой полиси-трие из
+///   `proxy-server-nameserver-policy`; БЕЗ fallback-слоя —
+///   resolver.go:614-622);
+/// - ПУСТОЙ — главная политика (`r.Resolver`-паритет: hosts → правила
+///   → nameserver → fallback).
+///
+/// Сенинал-дисциплина: синтезированная прокси-политика строится с
+/// `respect_rules = false` — эталонный вызов `parseNameServer/Policy`
+/// передаёт `respectRules=FALSE` (config.go:1453/1457): сенинал RULES
+/// на прокси-эндпоинты НЕ штампуется (долг M-15б-1 закрыт здесь).
+///
+/// Дом-приближение (документировано): пустая выбранная цепь (главная
+/// политика без эндпоинтов) = «непригодный» резолвер эталона →
+/// системный путь (resolver.go:160-174), не отказ.
+pub struct PolicyProxyResolver {
+    /// Резолвер под замком (требование `Sync` шва; живой объём
+    /// однопоточен — замок инструмент заимствования, прецедент
+    /// [`PolicyDirectResolver`]-дисциплины).
+    resolver: Mutex<OrchestratedResolver>,
+    /// Главная политика (фолбэк-выбор — паритет `r.Resolver`).
+    main_policy: DnsPolicy,
+    /// Выделенная прокси-политика (`None` — пустой
+    /// `proxy-server-nameserver`).
+    proxy_policy: Option<DnsPolicy>,
+}
+
+/// Фабрика прод-адаптера (территория фабрики — прецедент
+/// [`build_direct_resolver`]): конвейер тот же; полиси-слой — ДВА
+/// (главная + синтезированная прокси-политика).
+///
+/// # Errors
+/// [`ResolverBuildError`] — отказ политика/сборки (тот же класс, что у
+/// соседних фабрик; значения профиля в текст НЕ попадают).
+pub fn build_proxy_resolver(
+    raw: &RawDnsConfig,
+    injections: ResolverInjections,
+) -> Result<PolicyProxyResolver, ResolverBuildError> {
+    let (resolver, main_policy) = build_parts(raw, injections)?;
+    let proxy_policy = if raw.proxy_server_nameserver.is_empty() {
+        // Пустой список — паритет executor.go:290-294: фолбэк на
+        // главную политику (выделенной цепи нет).
+        None
+    } else {
+        // Синтез: прокси-список → nameserver, прокси-пары → правила
+        // (та же грамматика срезов 14/15-б-1 — `DnsPolicy::from_config`
+        // валидирует); fallback ПУСТ (паритет resolver.go:614-622 —
+        // у ProxyResolver fallback-слоя нет); сенинал-дисциплина —
+        // `respect_rules = false` (config.go:1453/1457).
+        let mut proxy_raw = raw.clone();
+        proxy_raw.nameserver = raw.proxy_server_nameserver.clone();
+        proxy_raw.policy_pairs = raw.proxy_server_policy_pairs.clone();
+        proxy_raw.fallback = Vec::new();
+        proxy_raw.respect_rules = false;
+        Some(DnsPolicy::from_config(&proxy_raw).map_err(policy_rejection)?)
+    };
+    Ok(PolicyProxyResolver {
+        resolver: Mutex::new(resolver),
+        main_policy,
+        proxy_policy,
+    })
+}
+
+impl PolicyProxyResolver {
+    /// Выделенная цепь (диагностика/тесты — форма выбора, БЕЗ
+    /// сетевых эффектов): `None` — главная политика (фолбэк-выбор).
+    #[must_use]
+    pub fn dedicated_endpoints(&self) -> Option<&[ResolverEndpoint]> {
+        self.proxy_policy
+            .as_ref()
+            .map(|policy| policy.nameserver.as_slice())
+    }
+
+    /// План для одного имени (чистая функция — выбор политики +
+    /// `chain_for`: hosts → правила → цепь → fallback).
+    #[must_use]
+    pub fn plan_for(&self, name: &str) -> ResolutionPlan {
+        let policy = self.proxy_policy.as_ref().unwrap_or(&self.main_policy);
+        policy.chain_for(name)
+    }
+}
+
+impl NodeResolver for PolicyProxyResolver {
+    fn resolve_node_addr(&self, host: &str, port: u16) -> io::Result<SocketAddr> {
+        // Литерал — без сети (паритет resolver.go:169-172).
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(SocketAddr::new(ip, port));
+        }
+        let mut guard = self
+            .resolver
+            .lock()
+            .map_err(|_| io::Error::other("the node resolver lock is poisoned"))?;
+        // hosts-слой ПЕРВЫМ (паритет resolver.go:156-158 —
+        // `DefaultHosts.Search` до резолвера): IP-значение — ответ
+        // целиком; domain→domain — раскрутка (лимит хопов — честный
+        // отказ на циклы).
+        let mut name = host.to_owned();
+        let mut hops = 0usize;
+        let plan = loop {
+            match self.plan_for(&name) {
+                ResolutionPlan::Hosts(ips) => {
+                    return pick_ipv4_first(&ips)
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::AddrNotAvailable,
+                                "the node resolver: the hosts entry carried no address",
+                            )
+                        });
+                }
+                ResolutionPlan::HostsDomain(target) => {
+                    hops += 1;
+                    if hops > HOSTS_UNWIND_LIMIT {
+                        return Err(io::Error::other(
+                            "the node resolver: the hosts unwinding loop exceeded the limit",
+                        ));
+                    }
+                    name = target;
+                }
+                plan => break plan,
+            }
+        };
+        // Пустая цепь — системный путь (паритет resolver.go:160-174:
+        // резолвер непригоден → SYSTEM; дом-приближение — доке
+        // [`PolicyProxyResolver`]).
+        if let ResolutionPlan::Chain(endpoints, fallback, _) = &plan
+            && endpoints.is_empty()
+            && fallback.is_empty()
+        {
+            return system_node_addr(&name, port);
+        }
+        // A прежде (IPv4-приоритет — нога 12-17-i); при NODATA — AAAA
+        // (прецедент [`PolicyDirectResolver`]).
+        for qtype in [Qtype::A, Qtype::Aaaa] {
+            let Ok(response) = guard.resolve(&plan, &name, qtype) else {
+                continue;
+            };
+            if let Some(ip) = response
+                .answers
+                .iter()
+                .filter_map(|record| match (&record.data, qtype) {
+                    (RecordData::A(v4), Qtype::A) => Some(IpAddr::V4(*v4)),
+                    (RecordData::Aaaa(v6), Qtype::Aaaa) => Some(IpAddr::V6(*v6)),
+                    _ => None,
+                })
+                .next()
+            {
+                return Ok(SocketAddr::new(ip, port));
+            }
+        }
+        Err(io::Error::other("the node resolver answered no address"))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // the relay slot (стадия 4, срез 12-14-ii — живой объём)
 // ---------------------------------------------------------------------------
 
@@ -744,6 +953,103 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(chosen_direct_endpoints(&policy), dedicated);
+    }
+
+    // ===== (M-15б-2a, срез 15) выбор НОДНОЙ цепи =====
+
+    #[test]
+    fn m15b2_proxy_chain_dedicated_and_sentinel_free() {
+        // Непустой `proxy-server-nameserver` → выделенная цепь
+        // (паритет resolver.go:614-622); сенинал RULES НЕ штампуется
+        // (эталон `respectRules=FALSE` — config.go:1453/1457).
+        let raw = RawDnsConfig {
+            nameserver: vec!["223.5.5.5".to_owned()],
+            respect_rules: true,
+            proxy_server_nameserver: vec!["119.29.29.29".to_owned()],
+            ..Default::default()
+        };
+        let resolver = build_proxy_resolver(&raw, injections()).expect("builds");
+        let dedicated = resolver.dedicated_endpoints().expect("dedicated");
+        assert_eq!(dedicated.len(), 1);
+        assert_eq!(dedicated[0].host, "119.29.29.29");
+        // Сенинал-дисциплина: у прокси-эндпоинта группы НЕТ (контраст:
+        // главная политика при respect_rules=true — со сениналом).
+        assert!(dedicated[0].group.is_none());
+        let main_policy = DnsPolicy::from_config(&raw).expect("policy");
+        assert!(main_policy.nameserver[0].group.is_some());
+    }
+
+    #[test]
+    fn m15b2_proxy_chain_trie_routes_and_falls_back() {
+        // Полиси-трие прокси-пары (формы среза 14) + фолбэк на главную
+        // политику при пустом списке (паритет executor.go:290-294).
+        let raw = RawDnsConfig {
+            nameserver: vec!["223.5.5.5".to_owned()],
+            proxy_server_nameserver: vec!["119.29.29.29".to_owned()],
+            proxy_server_policy_pairs: vec![(
+                "+.svc.example".to_owned(),
+                vec!["1.1.1.1".to_owned()],
+            )],
+            ..Default::default()
+        };
+        let resolver = build_proxy_resolver(&raw, injections()).expect("builds");
+        // Матч правила (`+.` — вершина+поддомены, срез 14) → эндпоинт
+        // правила; fallback ПУСТ (у ProxyResolver fallback-слоя нет).
+        match resolver.plan_for("a.svc.example") {
+            ResolutionPlan::Chain(eps, fb, _) => {
+                assert_eq!(eps.len(), 1);
+                assert_eq!(eps[0].host, "1.1.1.1");
+                assert!(fb.is_empty());
+            }
+            other => panic!("expected a chain: {other:?}"),
+        }
+        // Nicht-матч → прокси-цепь (НЕ главная).
+        match resolver.plan_for("other.example") {
+            ResolutionPlan::Chain(eps, _, _) => {
+                assert_eq!(eps.len(), 1);
+                assert_eq!(eps[0].host, "119.29.29.29");
+            }
+            other => panic!("expected a chain: {other:?}"),
+        }
+        // Пустой прокси-список → главная политика (фолбэк-выбор).
+        let raw = RawDnsConfig {
+            nameserver: vec!["223.5.5.5".to_owned()],
+            ..Default::default()
+        };
+        let resolver = build_proxy_resolver(&raw, injections()).expect("builds");
+        assert!(resolver.dedicated_endpoints().is_none());
+        match resolver.plan_for("x.example") {
+            ResolutionPlan::Chain(eps, _, _) => {
+                assert_eq!(eps.len(), 1);
+                assert_eq!(eps[0].host, "223.5.5.5");
+            }
+            other => panic!("expected a chain: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn m15b2_proxy_chain_hosts_first() {
+        // hosts-слой ПЕРВЫМ (паритет resolver.go:156-158 —
+        // `DefaultHosts.Search` до резолвера): выделенная прокси-
+        // политика наследует hosts-таблицу сыра.
+        let mut hosts = std::collections::HashMap::new();
+        hosts.insert(
+            "node.example".to_owned(),
+            aeris_dns::HostValue::Ips(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                9, 9, 9, 9,
+            ))]),
+        );
+        let raw = RawDnsConfig {
+            nameserver: vec!["223.5.5.5".to_owned()],
+            proxy_server_nameserver: vec!["119.29.29.29".to_owned()],
+            hosts,
+            ..Default::default()
+        };
+        let resolver = build_proxy_resolver(&raw, injections()).expect("builds");
+        match resolver.plan_for("node.example") {
+            ResolutionPlan::Hosts(ips) => assert_eq!(ips.len(), 1),
+            other => panic!("expected hosts: {other:?}"),
+        }
     }
 
     // ===== (7) the build with the injections =====

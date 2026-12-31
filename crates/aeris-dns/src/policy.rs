@@ -533,8 +533,10 @@ pub struct RawDnsConfig {
     /// `RawDNS.ProxyServerNameserver` config.go:247): нодный
     /// резолвер. Эталонный `parseNameServer(..., false, ...)`
     /// (config.go:1453) НЕ запекает сенинал RULES — консумпция
-    /// (M-15б-2) обязана сохранить это (прямой список, без
-    /// respect-rules-сенала).
+    /// M-15б-2a РЕАЛИЗОВАНА: синтез прокси-политики
+    /// (`aeris-core::dns_runtime::build_proxy_resolver`) ставит
+    /// `respect_rules = false` — сенинал на прокси-эндпоинты не
+    /// штампуется (прямой список, без respect-rules-сенала).
     pub proxy_server_nameserver: Vec<String>,
     /// `proxy-server-nameserver-policy` pairs (M-15б-1, паритет
     /// `RawDNS.ProxyServerNameserverPolicy` config.go:248): грамматика

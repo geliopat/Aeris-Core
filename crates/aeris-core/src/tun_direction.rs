@@ -645,6 +645,33 @@ fn run_session(
     } else {
         None
     };
+    // (3a3) НОДНЫЙ РЕЗОЛВЕР (M-15б-2a, срез 15 — паритет
+    // `ProxyServerHostResolver` @ executor.go:290-294): непустой
+    // `proxy-server-nameserver` → выделенная цепь (свой кэш + трие
+    // `proxy-server-nameserver-policy`); ПУСТОЙ → главная политика
+    // (`r.Resolver`-паритет). Гейт паритета: `dns.enable: false` →
+    // эталон обнуляет ProxyServerHostResolver (executor.go:240-246) →
+    // шов НЕ ставится (системный путь — форма прежняя). Ресурсы —
+    // КЛОНЫ инъекций (прецедент (3a2): СВОЙ кэш; hosts-слой НЕ
+    // attaches — эталонный ProxyResolver сырой, config hosts едет
+    // политикой).
+    let node_resolver: Option<Arc<dyn crate::dns_runtime::NodeResolver>> = if mapping.enabled {
+        Some(Arc::new(
+            crate::dns_runtime::build_proxy_resolver(
+                &mapping.raw,
+                crate::dns_runtime::ResolverInjections {
+                    bootstrap: injections.bootstrap.clone(),
+                    tls: Arc::clone(&injections.tls),
+                    cache: aeris_dns::DnsCache::new(),
+                    system_hosts: None,
+                    endpoint_router: injections.endpoint_router.clone(),
+                },
+            )
+            .map_err(|error| format!("the node resolver: {error}"))?,
+        ))
+    } else {
+        None
+    };
     let dns = assemble_dns(document, injections, &lan_addresses)
         .map_err(|error| format!("the dns assembly: {error}"))?;
 
@@ -694,6 +721,7 @@ fn run_session(
         vless,
         wg_nodes.clone(),
         vless_carriers.clone(),
+        node_resolver.clone(),
     );
     // (4a) СОБСТВЕННЫЙ диалер роутера (срез 12-38b — владение:
     // мутабельный диалер пайплайна НЕ шарится; роутер диалится из
@@ -706,6 +734,7 @@ fn run_session(
             // консумирует `spec.udp` WG-шаблонов ПОСЛЕ сборки диалера.
             wg_nodes.clone(),
             vless_carriers,
+            node_resolver,
         ),
     ));
     // The DIRECT leg rides the BOUND dialer (12-12a-i — mihomo

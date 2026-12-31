@@ -103,6 +103,7 @@ use tokio::sync::mpsc::{
     error::{TryRecvError, TrySendError},
 };
 
+use crate::dns_runtime::NodeResolver;
 use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
 use crate::tun_wg::WG_TUNNEL_DEFAULT_MTU;
 
@@ -323,6 +324,11 @@ struct WgLegCore {
     udp_by_port: HashMap<u16, u64>,
     stats: WgLegStats,
     boot: Instant,
+    /// Нодный резолвер (M-15б-2a — паритет `ProxyServerHostResolver`
+    /// @ executor.go:290-294): консумируется пере-резолвом эндпоинта
+    /// ([`WgLegCore::refresh_endpoint`]); `None` — шов не поставлен
+    /// (DNS выключен) → системный путь (форма прежняя).
+    node_resolver: Option<Arc<dyn NodeResolver>>,
 }
 
 impl WgLegCore {
@@ -338,6 +344,7 @@ impl WgLegCore {
             udp_by_port: HashMap::new(),
             stats: WgLegStats::default(),
             boot: Instant::now(),
+            node_resolver: None,
         }
     }
 
@@ -902,7 +909,7 @@ impl WgLegCore {
         let Some(plan) = self.opts.endpoint_refresh.clone() else {
             return;
         };
-        let addr = match resolve_refresh_target(&plan) {
+        let addr = match resolve_refresh_target(&plan, self.node_resolver.as_deref()) {
             Ok(addr) => addr,
             Err(err) => {
                 // Провал ре-резолва → warn + старый эндпоинт
@@ -936,11 +943,17 @@ impl WgLegCore {
 }
 
 /// Цель пере-резолва эндпоинта (12-47A P7-A3 + A2-грамматика):
-/// listed-цепочка неймсерверов (`remote-dns-resolve`) либо системный
-/// std-путь с IPv4-приоритетом (нога IPv4 — прецедент
-/// `carrier_dialer::resolve_peer_ip`). Блокирующий std IO — легален
-/// только на потоке-драйвере (выделенный std::thread).
-fn resolve_refresh_target(plan: &EndpointRefresh) -> io::Result<SocketAddr> {
+/// listed-цепочка неймсерверов (`remote-dns-resolve`), нодный резолвер
+/// (M-15б-2a — паритет `ProxyServerHostResolver` @ executor.go:290-294)
+/// либо системный std-путь с IPv4-приоритетом (нога IPv4 — прецедент
+/// `carrier_dialer::resolve_peer_ip`). Порядок ветвей: явная
+/// нод-специфичная `remote-dns`-конфигурация ПЕРВА (детерминизм ноги),
+/// затем литерал, затем шов, затем система. Блокирующий std IO —
+/// легален только на потоке-драйвере (выделенный std::thread).
+fn resolve_refresh_target(
+    plan: &EndpointRefresh,
+    node_resolver: Option<&dyn NodeResolver>,
+) -> io::Result<SocketAddr> {
     if plan.remote_dns && !plan.dns.is_empty() {
         // Бутстрап-консумент (aeris-dns): A-записи (IPv4) — граница
         // ноги; v6-таргет отфильтруется системным путём ниже.
@@ -957,6 +970,11 @@ fn resolve_refresh_target(plan: &EndpointRefresh) -> io::Result<SocketAddr> {
     if let Ok(ip) = plan.host.parse::<IpAddr>() {
         // Литерал — short-circuit (прецедент bootstrap/resolve_peer_ip).
         return Ok(SocketAddr::new(ip, plan.port));
+    }
+    // M-15б-2a: нодный резолвер (шов поставлен — DNS включён);
+    // `None` — системный путь (форма прежняя).
+    if let Some(resolver) = node_resolver {
+        return resolver.resolve_node_addr(&plan.host, plan.port);
     }
     let addrs: Vec<SocketAddr> = (plan.host.as_str(), plan.port).to_socket_addrs()?.collect();
     addrs
@@ -1280,10 +1298,17 @@ pub struct WgLeg {
 
 impl WgLeg {
     /// Нога над готовой сессией (тесты/проводка с уже подключённой
-    /// сессией): поток-драйвер спавнится здесь.
-    pub fn from_session(session: WireGuardSession, opts: WgLegOptions) -> io::Result<Self> {
+    /// сессией): поток-драйвер спавнится здесь. `node_resolver` —
+    /// шов нодного резолвера для пере-резолва эндпоинта (M-15б-2a);
+    /// `None` — системный путь (DNS выключен).
+    pub fn from_session(
+        session: WireGuardSession,
+        opts: WgLegOptions,
+        node_resolver: Option<Arc<dyn NodeResolver>>,
+    ) -> io::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE_DEPTH);
-        let core = WgLegCore::new(session, opts);
+        let mut core = WgLegCore::new(session, opts);
+        core.node_resolver = node_resolver;
         let join = std::thread::Builder::new()
             .name("aeris-wg-leg".to_owned())
             .spawn(|| leg_driver(core, cmd_rx))
@@ -1309,11 +1334,12 @@ impl WgLeg {
         spec: &WireGuardNodeSpec,
         opts: WgLegOptions,
         handle: &tokio::runtime::Handle,
+        node_resolver: Option<Arc<dyn NodeResolver>>,
     ) -> io::Result<Self> {
         let session = handle
             .block_on(WireGuardSession::connect(spec))
             .map_err(session_error)?;
-        Self::from_session(session, opts)
+        Self::from_session(session, opts, node_resolver)
     }
 
     /// Следующий локальный порт (пул 49152..=65535, RFC 6335 —
@@ -1819,6 +1845,43 @@ mod tests {
         assert_eq!(snap.stats.udp_opened, 1);
     }
 
+    /// M-15б-2a (срез 15): пере-резолв эндпоинта — порядок ветвей
+    /// `remote-dns` → литерал → НОДНЫЙ РЕЗОЛВЕР → система (паритет
+    /// `ProxyServerHostResolver` @ executor.go:290-294).
+    #[test]
+    fn refresh_target_node_resolver_seam_ordering() {
+        /// Фейковый шов нодного резолвера (детерминизм без сети).
+        struct FakeNodeResolver(SocketAddr);
+
+        impl crate::dns_runtime::NodeResolver for FakeNodeResolver {
+            fn resolve_node_addr(&self, _host: &str, _port: u16) -> io::Result<SocketAddr> {
+                Ok(self.0)
+            }
+        }
+
+        let plan = EndpointRefresh {
+            host: "wg-endpoint.example".to_owned(),
+            port: 51820,
+            interval: Duration::from_secs(30),
+            remote_dns: false,
+            dns: Vec::new(),
+        };
+        let fake = FakeNodeResolver(SocketAddr::from(([203, 0, 113, 9], 51820)));
+        // Шов поставлен → адрес ИЗ ШВА (системный путь НЕ консумируется).
+        let addr = resolve_refresh_target(&plan, Some(&fake)).expect("адрес шва");
+        assert_eq!(addr, SocketAddr::from(([203, 0, 113, 9], 51820)));
+        // Литерал — short-circuit ДО шва (порядок ветвей прежний).
+        let literal = EndpointRefresh {
+            host: "198.51.100.7".to_owned(),
+            ..plan.clone()
+        };
+        let addr = resolve_refresh_target(&literal, Some(&fake)).expect("литерал");
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
+        // Шва нет (DNS выключен) + литерал — прежняя форма.
+        let addr = resolve_refresh_target(&literal, None).expect("литерал без шва");
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
+    }
+
     /// Мультипуть (композиция 12-17-ii): N независимых ног в диалере
     /// — каждая со своей сессией и счётчиками; демультиплекс по
     /// имени прокси.
@@ -1827,7 +1890,7 @@ mod tests {
         let mut legs = HashMap::new();
         legs.insert(
             "wg-a".to_owned(),
-            WgLeg::from_session(loopback_session(), WgLegOptions::default()).expect("нога A"),
+            WgLeg::from_session(loopback_session(), WgLegOptions::default(), None).expect("нога A"),
         );
         let opts_b = WgLegOptions {
             local_ipv4: Ipv4Addr::new(10, 8, 0, 3),
@@ -1839,7 +1902,7 @@ mod tests {
         };
         legs.insert(
             "wg-b".to_owned(),
-            WgLeg::from_session(loopback_session(), opts_b).expect("нога B"),
+            WgLeg::from_session(loopback_session(), opts_b, None).expect("нога B"),
         );
         let mut dialer = WgProxyDialer::new(legs);
 

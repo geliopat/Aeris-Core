@@ -34,6 +34,7 @@
 //! вне носителей — честный отказ).
 
 use crate::carrier_stream::CarrierStreamKind;
+use crate::dns_runtime::NodeResolver;
 use crate::node_composition::WgNodeTemplate;
 use crate::tun_bridge::{
     BridgeTcpSession, BridgeUdpSession, DEFAULT_QUEUE_DEPTH, VlessTunDialer, spawn_tcp_bridge,
@@ -119,11 +120,21 @@ impl<U: UdpProxySession> WgTransport for WgCarrierBridge<U> {
 
 /// IP эндпоинта WG-сервера для моста: литерал — как есть; хост —
 /// резолв (блокирующий, на потоке диала — прецедент DNS-пути
-/// `VlessTunDialer`/`WireGuardSession::connect`). IPv4-приоритет
+/// `VlessTunDialer`/`WireGuardSession::connect`). Порядок ветвей
+/// (M-15б-2a): литерал → НОДНЫЙ РЕЗОЛВЕР (паритет
+/// `ProxyServerHostResolver` @ executor.go:290-294; `None` — шов не
+/// поставлен: DNS выключен) → системный путь. IPv4-приоритет
 /// (нога 12-17-i — IPv4).
-fn resolve_peer_ip(host: &str, port: u16) -> io::Result<IpAddr> {
+fn resolve_peer_ip(
+    host: &str,
+    port: u16,
+    node_resolver: Option<&dyn NodeResolver>,
+) -> io::Result<IpAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ip);
+    }
+    if let Some(resolver) = node_resolver {
+        return resolver.resolve_node_addr(host, port).map(|addr| addr.ip());
     }
     let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs()?.collect();
     addrs
@@ -165,6 +176,12 @@ pub struct CarrierDialer {
     /// каскад по образцу WG 12-17-ii-b; композиция
     /// `node_composition::vless_carriers`).
     vless_carriers: HashMap<String, String>,
+    /// Нодный резолвер (M-15б-2a — паритет `ProxyServerHostResolver`
+    /// @ executor.go:290-294): консумируется каскадным резолвом
+    /// WG-эндпоинтов ([`resolve_peer_ip`]) + проводкой в ноги
+    /// ([`WgLeg::connect`] пере-резолв); `None` — шов не поставлен
+    /// (DNS выключен) → системный путь (форма прежняя).
+    node_resolver: Option<Arc<dyn NodeResolver>>,
 }
 
 impl CarrierDialer {
@@ -176,6 +193,7 @@ impl CarrierDialer {
         vless: VlessTunDialer,
         wg_templates: HashMap<String, WgNodeTemplate>,
         vless_carriers: HashMap<String, String>,
+        node_resolver: Option<Arc<dyn NodeResolver>>,
     ) -> Self {
         Self {
             handle,
@@ -185,6 +203,7 @@ impl CarrierDialer {
             consumed: HashMap::new(),
             wg_smux_pools: HashMap::new(),
             vless_carriers,
+            node_resolver,
         }
     }
 
@@ -357,13 +376,19 @@ impl CarrierDialer {
             let opts = template.leg_options()?;
             let leg = match template.dialer_proxy.as_deref() {
                 // Прямая нога (прод-дефолт): резолв + сокет внутри
-                // `WgLeg::connect`.
-                None => WgLeg::connect(&template.spec, opts, &self.handle)?,
+                // `WgLeg::connect` (пере-резолв — нодный резолвер,
+                // M-15б-2a).
+                None => WgLeg::connect(
+                    &template.spec,
+                    opts,
+                    &self.handle,
+                    self.node_resolver.clone(),
+                )?,
                 // Несущее (12-17-ii-b): UDP-сессия несущего прокси +
                 // синхронный мост поверх неё.
                 Some(carrier) => {
                     let session = self.carrier_session(&template, carrier)?;
-                    WgLeg::from_session(session, opts)?
+                    WgLeg::from_session(session, opts, self.node_resolver.clone())?
                 }
             };
             self.consumed.insert(name.to_owned(), template);
@@ -390,7 +415,7 @@ impl CarrierDialer {
     ) -> io::Result<WireGuardSession> {
         let host = template.spec.config.server.as_str();
         let port = template.spec.config.port;
-        let peer_ip = resolve_peer_ip(host, port)?;
+        let peer_ip = resolve_peer_ip(host, port, self.node_resolver.as_deref())?;
         let udp = self.vless.dial_udp_to(carrier, host, port)?;
         let bridge = WgCarrierBridge::new(udp, peer_ip);
         WireGuardSession::with_transport(&template.spec, Box::new(bridge))
@@ -417,7 +442,7 @@ impl CarrierDialer {
     ) -> io::Result<CarrierStreamKind> {
         let (host, port) = self.vless.node_endpoint(proxy)?;
         if self.is_wg_name(carrier) {
-            let ip = resolve_peer_ip(&host, port)?;
+            let ip = resolve_peer_ip(&host, port, self.node_resolver.as_deref())?;
             let IpAddr::V4(v4) = ip else {
                 return Err(WgLegError::UnsupportedFamily.into_io());
             };
@@ -690,7 +715,13 @@ mod tests {
             aeris_connect::default_transport().expect("транспорт"),
             tls,
         );
-        let dialer = CarrierDialer::new(rt.handle().clone(), vless, wg_templates, HashMap::new());
+        let dialer = CarrierDialer::new(
+            rt.handle().clone(),
+            vless,
+            wg_templates,
+            HashMap::new(),
+            None,
+        );
         (dialer, rt)
     }
 
@@ -834,7 +865,13 @@ mod tests {
             aeris_connect::default_transport().expect("транспорт"),
             tls,
         );
-        let dialer = CarrierDialer::new(rt.handle().clone(), vless, wg_templates, vless_carriers);
+        let dialer = CarrierDialer::new(
+            rt.handle().clone(),
+            vless,
+            wg_templates,
+            vless_carriers,
+            None,
+        );
         (dialer, rt)
     }
 
@@ -924,7 +961,34 @@ mod tests {
     /// Резолв IP эндпоинта: литерал — как есть (детерминизм).
     #[test]
     fn resolve_peer_ip_literal() {
-        let ip = resolve_peer_ip("203.0.113.7", 51820).expect("литерал");
+        let ip = resolve_peer_ip("203.0.113.7", 51820, None).expect("литерал");
+        assert_eq!(ip, IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7)));
+    }
+
+    /// M-15б-2a (срез 15): шов нодного резолвера — литерал ПЕРВЫЙ
+    /// (порядок ветвей прежний), хост — ИЗ ШВА (паритет
+    /// `ProxyServerHostResolver` @ executor.go:290-294).
+    #[test]
+    fn resolve_peer_ip_prefers_node_resolver_seam() {
+        /// Фейковый шов нодного резолвера (детерминизм без сети).
+        struct FakeNodeResolver(std::net::SocketAddr);
+
+        impl crate::dns_runtime::NodeResolver for FakeNodeResolver {
+            fn resolve_node_addr(
+                &self,
+                _host: &str,
+                _port: u16,
+            ) -> io::Result<std::net::SocketAddr> {
+                Ok(self.0)
+            }
+        }
+
+        let fake = FakeNodeResolver(std::net::SocketAddr::from(([203, 0, 113, 9], 51820)));
+        // Хост — адрес ИЗ ШВА (системный путь не консумируется).
+        let ip = resolve_peer_ip("wg-endpoint.example", 51820, Some(&fake)).expect("шов");
+        assert_eq!(ip, IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9)));
+        // Литерал — short-circuit ДО шва.
+        let ip = resolve_peer_ip("203.0.113.7", 51820, Some(&fake)).expect("литерал");
         assert_eq!(ip, IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7)));
     }
 

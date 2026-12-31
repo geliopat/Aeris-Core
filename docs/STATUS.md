@@ -6573,3 +6573,45 @@ S1…S6`), ревью оркестратора, матрица
   инвентаризация сайтов резолва нод-эндпоинтов aeris-core —
   следующие шаги). Слоты инертны до M-15б-2 (документировано в
   `RawDnsConfig`-доках).
+
+## 31.12.2026 — M-15б-2а (срез 15): нодный резолвер — слой aeris-core
+
+- **Решения владельца 31.12:** «начинай» (M-15б-2); шов —
+  замыкание в aeris-connect (паттерн «вызывающая сторона»);
+  разбиение на два под-среза (2а — цепь + сайты aeris-core;
+  2б — шов в aeris-connect + vless-семейство).
+- **Инвентаризация (зафиксирована):** резолв нод-эндпоинтов —
+  4 независимых сайта (aeris-connect `resolve_server` — vless-
+  семейство; WG `resolve_endpoint` + `wg_leg` пере-резолв;
+  `carrier_dialer::resolve_peer_ip` — каскад; XHTTP-транспорт);
+  ECH — отдельная цепь (срез A8, вне объёма).
+- **Реализовано:**
+  - `dns_runtime`: шов `NodeResolver` + `PolicyProxyResolver` +
+    фабрика `build_proxy_resolver` (прецедент `PolicyDirectResolver`):
+    непустой `proxy-server-nameserver` → выделенная цепь (синтез
+    второй `DnsPolicy`: прокси-список → nameserver, прокси-пары →
+    правила, fallback ПУСТ — паритет resolver.go:614-622;
+    `respect_rules = false` — сенинал-дисциплина config.go:1453/
+    1457); ПУСТОЙ → главная политика (`r.Resolver`-паритет,
+    executor.go:290-294); hosts-слой ПЕРВЫЙ (resolver.go:156-158,
+    раскрутка domain→domain с лимитом хопов); пустая цепь →
+    системный путь (дом-приближение, resolver.go:160-174);
+    A→AAAA, IPv4-приоритет (нога 12-17-i).
+  - проводка: `CarrierDialer` (поле + `resolve_peer_ip`),
+    `WgLeg` (поле + `resolve_refresh_target`; порядок ветвей:
+    `remote-dns` → литерал → шов → система), построение в
+    `tun_direction` (3a3 — клон-инъекции + свой кэш + гейт
+    `dns.enable`).
+  - Тесты: `m15b2_proxy_chain_dedicated_and_sentinel_free`,
+    `m15b2_proxy_chain_trie_routes_and_falls_back`,
+    `m15b2_proxy_chain_hosts_first` (aeris-core);
+    `refresh_target_node_resolver_seam_ordering` (wg_leg);
+    `resolve_peer_ip_prefers_node_resolver_seam` (carrier_dialer).
+- **Гейты:** fmt=0; clippy --workspace --all-targets -D warnings=0;
+  cargo test --workspace --locked — 0 failed; MSRV 1.89.0=0;
+  deny=0; check_docs=0.
+- **Scope (честно):** M-15б-2б — шов-замыкание в aeris-connect
+  (vless-семейство `resolve_server` + XHTTP-транспорт; WG
+  начальный резолв `WireGuardSession::connect`) — следующий
+  под-срез (отдельное согласование). До 2б: vless-ноды резолвят
+  системным путём (форма прежняя — задокументировано).

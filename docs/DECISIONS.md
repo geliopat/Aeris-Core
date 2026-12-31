@@ -1734,7 +1734,7 @@ Kill Switch (C.5b) и D-51/D-55. Маршрутная преграда (C.7d)
     валидация эндпоинтов на маппинге);
   - сенинал RULES НЕ запекается (эталонный вызов
     `parseNameServer/Policy` — `respectRules=FALSE`,
-    config.go:1453/1457; консумпция M-15б-2 обязана сохранить);
+    config.go:1453/1457; консумпция M-15б-2а сохранила);
   - кросс-гейт :1460-1462 — в маппер (прецедент D9): непустые
     пары политики + пустой `proxy_server_nameserver` → отказ;
   - KeyDeferred-предупреждения по двум ключам СНЯТЫ;
@@ -1743,6 +1743,38 @@ Kill Switch (C.5b) и D-51/D-55. Маршрутная преграда (C.7d)
     resolver.go:614-622 + `ProxyServerHostResolver`
     executor.go:243/290-293), инвентаризация сайтов резолва
     нод-эндпоинтов aeris-core — следующие шаги.
+- **M-15б-2а (срез 15) — РЕАЛИЗОВАН** (решения владельца
+  31.12: «начинай»; шов-замыкание в aeris-connect + разбиение
+  на два под-среза — рекомендация принята). Слой нодного резолвера
+  в aeris-core:
+  - инвентаризация (зафиксирована): резолв нод-эндпоинтов —
+    4 НЕзависимых сайта: (1) `aeris-connect::resolve_server`
+    (vless-семейство, 13+ вызовов — системный `lookup_host`);
+    (2) WG `resolve_endpoint` + `wg_leg::resolve_refresh_target`;
+    (3) `carrier_dialer::resolve_peer_ip` (каскад — всегда
+    системный); (4) XHTTP-транспорт. ECH — пятый (отдельная
+    цепь, срез A8, вне объёма).
+  - `dns_runtime`: шов `NodeResolver` + `PolicyProxyResolver` +
+    фабрика `build_proxy_resolver` (прецедент
+    `PolicyDirectResolver`): непустой `proxy-server-nameserver` →
+    ВЫДЕЛЕННАЯ цепь (синтез второй `DnsPolicy`: прокси-список →
+    nameserver, прокси-пары → правила, fallback ПУСТ — паритет
+    resolver.go:614-622; `respect_rules = false` — сенинал-
+    дисциплина config.go:1453/1457); ПУСТОЙ → главная политика
+    (`r.Resolver`-паритет, executor.go:290-294); hosts-слой
+    ПЕРВЫЙ (resolver.go:156-158, раскрутка domain→domain с
+    лимитом хопов); пустая цепь → системный путь (дом-
+    приближение, resolver.go:160-174); A→AAAA, IPv4-приоритет
+    (нога 12-17-i).
+  - проводка 2а (сайты aeris-core): `CarrierDialer` (поле +
+    `resolve_peer_ip` — каскадный WG-резолв) + `WgLeg` (поле +
+    `resolve_refresh_target` — пере-резолв по интервалу;
+    порядок ветвей: `remote-dns` → литерал → шов → система);
+    построение в `tun_direction` (3a3 — клон-инъекции + свой
+    кэш + гейт `dns.enable`).
+  - M-15б-2б (следующий под-срез): шов-замыкание в aeris-
+    connect (vless-семейство `resolve_server` + XHTTP-транспорт)
+    — выбор семейства с параметром (IpVersion) — поверхность.
 
 ### D-66 п.6 — Q6/Q7/Q10/Q11: принятие proxies/rules (срез 12-39)
 
