@@ -1309,4 +1309,164 @@ mod tests {
             Err(DnsWireError::ShortHeader(8))
         ));
     }
+
+    // ===== M-38 / D-52 волна 1 — фаззинг-сиды wire-парсеров =====
+    //
+    // Детерминированные в-тестовые корпуса (без новых зависимостей —
+    // DEPENDENCY-POLICY). Дисциплина: НИКАКИХ паник на враждебном
+    // входе; отказ — типизированный (fail-closed); диагностика без
+    // байт сообщения.
+
+    /// Детерминированный PRNG (xorshift64*) — фиксированный сид, без
+    /// зависимостей (зеркало корпусов `aeris-ipc::codec`).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn next_byte(&mut self) -> u8 {
+            (self.next_u64() >> 32) as u8
+        }
+    }
+
+    /// Валидная пара «запрос-ответ» для корпусов (реальные encode-формы).
+    fn valid_query_response_pair() -> (Vec<u8>, Vec<u8>) {
+        let query = encode_query(0x1234, "www.example.com", Qtype::A).expect("encode query");
+        let resp = DnsResponse {
+            id: 0x1234,
+            rcode: 0,
+            truncated: false,
+            answers: vec![Record {
+                name: "www.example.com".to_string(),
+                qtype: Qtype::A,
+                ttl: 300,
+                data: RecordData::A(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+            }],
+        };
+        let response = encode_response(&query, &resp).expect("encode response");
+        (query, response)
+    }
+
+    /// Случайный корпус: произвольные байты — оба парсера без паник;
+    /// отказ типизирован (диагностика «dns: ...», без байт входа).
+    #[test]
+    fn fuzz_seed_random_corpus_never_panics() {
+        let mut rng = Rng(0x0D35_E0D3_77B5_9C21);
+        for len in [0usize, 1, 2, 5, 12, 13, 20, 64, 256] {
+            for _ in 0..64 {
+                let corpus: Vec<u8> = (0..len).map(|_| rng.next_byte()).collect();
+                for result in [
+                    parse_response(&corpus).map(|_| ()),
+                    parse_query(&corpus).map(|_| ()),
+                ] {
+                    if let Err(error) = result {
+                        let text = error.to_string();
+                        assert!(
+                            text.starts_with("dns: "),
+                            "типизированная диагностика: {text}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Обрезанный корпус: все префиксы валидных запроса/ответа — без
+    /// паник; отказ типизирован.
+    #[test]
+    fn fuzz_seed_truncated_valid_messages_never_panics() {
+        let (query, response) = valid_query_response_pair();
+        for msg in [&query, &response] {
+            for end in 0..msg.len() {
+                for result in [
+                    parse_response(&msg[..end]).map(|_| ()),
+                    parse_query(&msg[..end]).map(|_| ()),
+                ] {
+                    if let Err(error) = result {
+                        assert!(error.to_string().starts_with("dns: "));
+                    }
+                }
+            }
+        }
+        // Контроль: полная форма остаётся валидной (корпус не сломал парсер).
+        assert!(parse_query(&query).is_ok());
+        assert!(parse_response(&response).is_ok());
+    }
+
+    /// Указатель на себя (pointer loop): ответный owner — 2-байтовый
+    /// указатель на собственную позицию; guard `jumps > 32` отклоняет
+    /// типизированно, без бесконечного цикла/паники.
+    #[test]
+    fn fuzz_seed_self_pointer_fails_closed() {
+        // Header: QR=1, QDCOUNT=1, ANCOUNT=1.
+        let mut msg: Vec<u8> = vec![
+            0x12, 0x34, // id
+            0x80, 0x00, // flags: QR=1
+            0x00, 0x01, // QDCOUNT
+            0x00, 0x01, // ANCOUNT
+            0x00, 0x00, 0x00, 0x00, // NSCOUNT/ARCOUNT
+        ];
+        // Question: метка «a» + root + QTYPE/QCLASS.
+        msg.extend_from_slice(&[0x01, b'a', 0x00, 0x00, 0x01, 0x00, 0x01]);
+        // Owner ответа — указатель на себя: позиция 19, смещение 19.
+        let pointer_pos = msg.len();
+        msg.extend_from_slice(&[0xC0, pointer_pos as u8]);
+        assert_eq!(pointer_pos, 19);
+        assert!(matches!(
+            parse_response(&msg),
+            Err(DnsWireError::PointerLoop)
+        ));
+    }
+
+    /// Указатель вне сообщения: смещение ≥ длины — типизированный отказ
+    /// (MalformedRecord), без паник.
+    #[test]
+    fn fuzz_seed_pointer_outside_message_fails_closed() {
+        let mut msg: Vec<u8> = vec![
+            0x12, 0x34, 0x80, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        msg.extend_from_slice(&[0x01, b'a', 0x00, 0x00, 0x01, 0x00, 0x01]);
+        // 0xC0 0xFF → смещение 255 ≥ длины сообщения.
+        msg.extend_from_slice(&[0xC0, 0xFF]);
+        assert!(matches!(
+            parse_response(&msg),
+            Err(DnsWireError::MalformedRecord)
+        ));
+    }
+
+    /// Граница длины метки 63/64 (RFC 1035 §2.3.4): метка 63 байта —
+    /// валидна; 64 байта — типизированный отказ.
+    #[test]
+    fn fuzz_seed_label_length_boundary_63_64() {
+        let header = [
+            0x12u8, 0x34, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let tail = [0x00u8, 0x01, 0x00, 0x01]; // QTYPE=A, QCLASS=IN
+        // 63-байтовая метка — принимается.
+        let mut ok_msg = header.to_vec();
+        ok_msg.push(63);
+        ok_msg.extend(std::iter::repeat_n(b'a', 63));
+        ok_msg.push(0x00); // root
+        ok_msg.extend_from_slice(&tail);
+        let parsed = parse_query(&ok_msg).expect("метка 63 — валидна");
+        assert_eq!(parsed.name.len(), 63);
+        assert!(parsed.name.chars().all(|c| c == 'a'));
+        // 64-байтовая метка — отклоняется типизированно.
+        let mut bad_msg = header.to_vec();
+        bad_msg.push(64);
+        bad_msg.extend(std::iter::repeat_n(b'a', 64));
+        bad_msg.push(0x00);
+        bad_msg.extend_from_slice(&tail);
+        assert!(matches!(
+            parse_query(&bad_msg),
+            Err(DnsWireError::MalformedRecord)
+        ));
+    }
 }
