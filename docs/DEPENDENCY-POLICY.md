@@ -945,3 +945,57 @@ IPv4-кадры (`aeris-tun::tcp_wire::encode_reply_frame`) →
   подтверждена сборкой гейтов 12-17-i.
 - `cargo deny check` — внешних лицензий не появилось (ребро
   внутреннее); итог прогона зафиксировать в журнале среза.
+
+## Учёт рёбер `aeris-vless` и источника узла `blake3` (этап 12, срез 12-49A)
+
+Срез 12-49A (трек P5, VLESS encryption — клиентская wire-криптография
+конфигурации `mlkem768x25519plus`, модуль `encryption` в крейте
+`aeris-vless`) добавил +8 рёбер пакету `aeris-vless` и **НОЛЬ новых
+внешних узлов** lock-графа (сверено `git diff -- Cargo.lock`: новых
+записей `[[package]]` нет; `aead`/`aes-gcm`/`chacha20poly1305`/`aes`/
+`ctr`/`ml-kem`/`base64 0.23.1` присутствовали в графе на HEAD).
+Изменение графа — источник узла `blake3`: реестр → path-форк
+`third_party/blake3` (workspace `[patch.crates-io]` + `exclude`). Все
+пины зафиксированы `=`:
+
+| Пин (прямой) | Upstream | Лицензия | Присутствие в графе до среза |
+| --- | --- | --- | --- |
+| `aes-gcm =0.10.3` | [RustCrypto/AEADs](https://github.com/RustCrypto/AEADs) | Apache-2.0 OR MIT | `aeris-shadowsocks2022` (прецедент crypto.rs) |
+| `chacha20poly1305 =0.10.1` | [RustCrypto/ChaCha20-Poly1305](https://github.com/RustCrypto/ChaCha20-Poly1305) | Apache-2.0 OR MIT | `aeris-shadowsocks2022` / `aeris-vmess` |
+| `aead =0.5.2` | [RustCrypto/traits](https://github.com/RustCrypto/traits) | MIT OR Apache-2.0 | `aeris-shadowsocks2022` / `aeris-vmess` |
+| `aes =0.8.4` | [RustCrypto/block-ciphers](https://github.com/RustCrypto/block-ciphers) | MIT OR Apache-2.0 | `aeris-vmess` / цепочка `aeris-shadowsocks-core` |
+| `ctr =0.9.2` | [RustCrypto/block-modes](https://github.com/RustCrypto/block-modes) | MIT OR Apache-2.0 | цепочка `aeris-shadowsocks-core` / `aeris-dpi` |
+| `ml-kem =0.3.8` (default-features=false, фича `hazmat`) | [RustCrypto/KEMs](https://github.com/RustCrypto/KEMs) | Apache-2.0 OR MIT | `aeris-reality` (REALITY; фича — ребро фич, не узел) |
+| `base64 =0.23.1` | [marshallpierce/rust-base64](https://github.com/marshallpierce/rust-base64) | MIT OR Apache-2.0 | парсинг конфигов (версия 0.23.1 уже в графе) |
+| `blake3 =1.8.9` (default-features=false, фичи `std`+`no_avx512`) | [BLAKE3-team/BLAKE3](https://github.com/BLAKE3-team/BLAKE3) v1.8.9 (форк `third_party/blake3`, `[patch.crates-io]`) | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | `aeris-shadowsocks2022` (P1-C) — узел в графе; срез меняет его источник |
+
+**Форк blake3** (вводится в репозиторий этим срезом): копия реестрового
+крейта blake3 v1.8.9 (включая `c/` asm-исходники и `benches/`) +
+АДДИТИВНЫЙ патч — byte-form derive-key API
+(`derive_key_from_bytes(&[u8], &[u8]) -> [u8; 32]` и
+`hazmat::hash_derive_key_context_from_bytes(&[u8])`). Обоснование:
+wire-формат VLESS-шифрования (Xray/mihomo) подаёт в BLAKE3 derive-key
+контекст произвольные байты (случайный IV, запечатанный тикет, публичные
+ключи), тогда как апстрим принимает только `&str`. Логика апстрима не
+меняется; существующий консюмер (`aeris-shadowsocks2022`) не затронут —
+подтверждено полным тестовым набором workspace (гейты среза).
+Лицензионная запись — UPSTREAM-LICENSES.md.
+
+Примечания:
+
+- **Разрешение минимальное**: лок-граф обновлялся обычным прогоном cargo
+  (минимальное разрешение), НЕ `cargo generate-lockfile` — существующие
+  пины не тронуты.
+- **RUSTSEC-2026-0620 дисциплина**: AVX-512-бэкенд blake3 отключён
+  (`no_avx512`) — тот же пин/фичи, что у `aeris-shadowsocks2022`.
+- **D-30**: `ring` в runtime-дереве крейта отсутствует (AEAD —
+  RustCrypto, CSPRNG — `aws-lc-rs`); случайность ML-KEM берётся из
+  CSPRNG aws-lc-rs (фича `hazmat` — cfg-флаг видимости доков;
+  `default-features = false` — рёбер `rand_core`/`getrandom` к крейту не
+  подключается).
+- **MSRV**: 1.89 совместимость подтверждена сборкой `cargo +1.89.0 check
+  -p aeris-vless --all-targets` (все пины — уже присутствующие в графе
+  версии).
+- `cargo deny check` (advisories/bans/licenses/sources) — гейты среза
+  12-49A (итог прогона зафиксирован в журнале
+  `handoff-A43/plan_stage12.md`).

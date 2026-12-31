@@ -21,6 +21,31 @@ tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] 
 # Vision padding entropy (PROTO-01, stage 5): CSPRNG for the random padding
 # block. Same pin/backend as aeris-tls/aeris-reality (D-30: aws-lc-rs only).
 aws-lc-rs = { version = "=1.20.0", features = ["aws-lc-sys"] }
+# VLESS encryption (P5, stage 12): client-side wire crypto for the
+# mlkem768x25519plus encryption config. AEAD pins mirror the
+# aeris-shadowsocks2022 precedent exactly (same lock-graph nodes, no new
+# crypto nodes): aes-gcm/chacha20poly1305/aead for the frame AEAD (the
+# aead crate's explicit-nonce trait mirrors the Go cipher.AEAD contract),
+# aes/ctr for the XorConn obfuscation streams (aeris-dpi/
+# aeris-shadowsocks-core precedent: ctr::Ctr128BE = Go cipher.NewCTR).
+aes-gcm = "=0.10.3"
+chacha20poly1305 = "=0.10.1"
+aead = "=0.5.2"
+aes = "=0.8.4"
+ctr = "=0.9.2"
+# ML-KEM-768 (FIPS 203): same pin as aeris-reality; default-features off
+# per that precedent; hazmat exposes the deterministic encapsulation
+# surface verified byte-for-byte against the Go oracle (randomness comes
+# from the aws-lc-rs CSPRNG above - no rand_core/getrandom edges).
+ml-kem = { version = "=0.3.8", default-features = false, features = ["hazmat"] }
+# base64-url-no-pad key segments in the encryption config string
+# (same pin as the other crates' config parsing).
+base64 = "=0.23.1"
+# BLAKE3 derive-key/Sum256 with BYTE contexts (IVs, sealed tickets, public
+# keys): the vendored fork third_party/blake3 (workspace [patch.crates-io],
+# record: DEPENDENCY-POLICY.md / UPSTREAM-LICENSES.md). Same pin/features
+# as aeris-shadowsocks2022 (RUSTSEC-2026-0620 discipline: no AVX-512).
+blake3 = { version = "=1.8.9", default-features = false, features = ["std", "no_avx512"] }
 
 [dev-dependencies]
 # Test-only: derive UUID account IDs and build reference vectors. Not a runtime

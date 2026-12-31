@@ -50,6 +50,7 @@ exclude = [
     "third_party/torajs-x509",
     "third_party/h2",
     "third_party/boringtun",
+    "third_party/blake3",
 ]
 resolver = "3"
 
@@ -88,3 +89,13 @@ h2 = { path = "third_party/h2" }
 # forthcoming aeris-wireguard crate; provenance: cloudflare/boringtun
 # commit 051c9d47dc9c5cb36e461b7d36dcd673820dc98b.
 boringtun = { path = "third_party/boringtun" }
+# Local fork of blake3 1.8.9 for the VLESS encryption track (12-49A P5):
+# additive byte-form derive-key API (`derive_key_from_bytes` /
+# `hazmat::hash_derive_key_context_from_bytes`) — the Xray/mihomo VLESS
+# encryption wire format feeds the BLAKE3 derive-key construction with
+# arbitrary byte contexts (random IVs, sealed tickets, public keys), while
+# upstream only accepts `&str`. No upstream logic is modified; byte-vector
+# oracle tests (Go metacubex/blake3) + Xray interop gate. Upstream:
+# https://github.com/BLAKE3-team/BLAKE3 blake3 v1.8.9
+# (CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception).
+blake3 = { path = "third_party/blake3" }

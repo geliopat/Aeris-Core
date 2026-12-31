@@ -461,8 +461,16 @@ dependencies = [
 name = "aeris-vless"
 version = "0.1.0"
 dependencies = [
+ "aead",
  "aeris-transport",
+ "aes",
+ "aes-gcm",
  "aws-lc-rs",
+ "base64 0.23.1",
+ "blake3",
+ "chacha20poly1305",
+ "ctr",
+ "ml-kem",
  "prost",
  "rcgen",
  "rustls",
@@ -751,8 +759,6 @@ dependencies = [
 [[package]]
 name = "blake3"
 version = "1.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
 dependencies = [
  "arrayvec",
  "cc",

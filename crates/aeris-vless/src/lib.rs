@@ -36,6 +36,7 @@ use std::io;
 use prost::Message as _;
 
 pub mod client;
+pub mod encryption;
 pub mod vision;
 
 /// VLESS protocol version byte. Only version 0 is defined.
