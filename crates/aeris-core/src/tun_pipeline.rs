@@ -520,6 +520,80 @@ pub trait ProxyDialer {
     fn dial_udp(&mut self, proxy: &str, dst_ip: IpAddr, dst_port: u16) -> io::Result<Self::Udp>;
 }
 
+/// The TCP carry seam (срез 12-48B — V6): the CLIENT-side payload
+/// source and response sink of the TCP pump, abstracted from the
+/// session layer so the same routing/caching discipline serves both
+/// stacks:
+/// - the RIPS path — [`TcpTerminator`] (the user-space engine: frames
+///   in, out-segments out);
+/// - the System path (12-48C) — the accepted kernel sessions of the
+///   header relay (sing-tun `stack_system.go` parity: the host kernel
+///   runs the client-facing TCP session; the pipeline carries the
+///   byte stream of the accepted socket).
+///
+/// The names ride the `carry_` prefix deliberately: the terminator's
+/// inherent methods share the plain names, and the seam must never
+/// resolve to itself by accident (method resolution keeps inherent
+/// methods first — the distinct spelling removes the ambiguity for
+/// the reader).
+pub trait TcpCarry {
+    /// Drain the pending client payloads (the terminator: the engine
+    /// shelf; the System carry: the non-blocking accepted-socket
+    /// reads). `Ok(0)`-style "nothing pending" simply yields no
+    /// entries (C.7d4b decision 3 semantics).
+    fn carry_drain_payloads(&mut self, now_ns: u64, out: &mut Vec<(TcpSessionKey, Vec<u8>)>);
+    /// Flush the carry-internal reply obligations (the terminator:
+    /// the read ACKs precede the proxy responses on the wire; the
+    /// System carry: nothing — the kernel owns the segment
+    /// generation).
+    fn carry_flush_replies(&mut self, replies: &mut Vec<Vec<u8>>);
+    /// Write response bytes toward the client session; `false` means
+    /// the session is gone (the honest drop — AGENTS §2 counters
+    /// attribute at the call sites).
+    fn carry_write_to_session(
+        &mut self,
+        key: &TcpSessionKey,
+        buf: &[u8],
+        now_ns: u64,
+        replies: &mut Vec<Vec<u8>>,
+    ) -> bool;
+    /// Close the client session (the terminator: the engine emits the
+    /// owed FIN/reset; the System carry: the socket shutdown).
+    fn carry_close_session(&mut self, key: &TcpSessionKey, now_ns: u64, replies: &mut Vec<Vec<u8>>);
+}
+
+impl TcpCarry for TcpTerminator {
+    fn carry_drain_payloads(&mut self, now_ns: u64, out: &mut Vec<(TcpSessionKey, Vec<u8>)>) {
+        // The inherent `drain_payloads` (the engine shelf) — inherent
+        // methods resolve first, no recursion.
+        self.drain_payloads(now_ns, out);
+    }
+
+    fn carry_flush_replies(&mut self, replies: &mut Vec<Vec<u8>>) {
+        FrameDispatch::drain_replies(self, replies);
+    }
+
+    fn carry_write_to_session(
+        &mut self,
+        key: &TcpSessionKey,
+        buf: &[u8],
+        now_ns: u64,
+        replies: &mut Vec<Vec<u8>>,
+    ) -> bool {
+        self.registry_mut()
+            .write_to_session(key, buf, now_ns, replies)
+    }
+
+    fn carry_close_session(
+        &mut self,
+        key: &TcpSessionKey,
+        now_ns: u64,
+        replies: &mut Vec<Vec<u8>>,
+    ) {
+        self.registry_mut().close_session(key, now_ns, replies);
+    }
+}
+
 /// Cumulative pipeline diagnostics (every drop rides a counter —
 /// contract decision 6 + AGENTS §2 no silent drops; the DIRECT leg
 /// counters landed with 11-3a — the pre-11-3a drop counters retired
@@ -1409,20 +1483,22 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// shelf, route each flow, forward through the proxy cache and
     /// write the responses back through the session engine.
     ///
-    /// The terminator rides as a parameter (the C.7d4 phase borrow —
-    /// the runtime calls the pumps sequentially, never nested).
-    pub fn pump_tcp(
+    /// The carry rides as a parameter (the C.7d4 phase borrow —
+    /// the runtime calls the pumps sequentially, never nested;
+    /// срез 12-48B: [`TcpCarry`] — терминатор ИЛИ System-перенос).
+    pub fn pump_tcp<C: TcpCarry>(
         &mut self,
-        terminator: &mut TcpTerminator,
+        carry: &mut C,
         now_ns: u64,
         replies: &mut Vec<Vec<u8>>,
     ) {
         let mut payloads: Vec<(TcpSessionKey, Vec<u8>)> = Vec::new();
-        terminator.drain_payloads(now_ns, &mut payloads);
-        // The read's ACK obligations ride the terminator's internal
-        // buffer: flush first so the local-side frames precede the
-        // proxy responses on the wire.
-        FrameDispatch::drain_replies(terminator, replies);
+        carry.carry_drain_payloads(now_ns, &mut payloads);
+        // The read's ACK obligations ride the carry-internal buffer:
+        // flush first so the local-side frames precede the proxy
+        // responses on the wire (the terminator: the engine shelf;
+        // the System carry: nothing — срез 12-48B шов).
+        carry.carry_flush_replies(replies);
         for (key, payload) in payloads {
             self.stats.tcp_payloads_routed += 1;
             // 11-2c: the dns-hijack classification PRECEDES the
@@ -1455,10 +1531,9 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                                                 &(response.len() as u16).to_be_bytes(),
                                             );
                                             frame.extend_from_slice(&response);
-                                            if terminator
-                                                .registry_mut()
-                                                .write_to_session(&key, &frame, now_ns, replies)
-                                            {
+                                            if carry.carry_write_to_session(
+                                                &key, &frame, now_ns, replies,
+                                            ) {
                                                 self.stats.tcp_dns_relayed += 1;
                                             } else {
                                                 // Сессия снята (гонка со
@@ -1484,13 +1559,13 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                                 // закрывается.
                                 self.dns_tcp_framing.remove(&key);
                                 self.stats.tcp_dns_frame_oversized += 1;
-                                self.close_tcp_session(&key, terminator, now_ns, replies);
+                                self.close_tcp_session(&key, carry, now_ns, replies);
                             }
                         }
                     }
                     None => {
                         self.stats.tcp_dns_hijack_drops += 1;
-                        self.close_tcp_session(&key, terminator, now_ns, replies);
+                        self.close_tcp_session(&key, carry, now_ns, replies);
                     }
                 }
                 continue;
@@ -1506,7 +1581,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                 // Домена ЕЩЁ нет (исключение ПЕРЕД правилами —
                 // metadata/forms ещё не собраны): DNS-1-шов
                 // инертен (форма прежняя).
-                self.forward_tcp_direct(&key, &payload, terminator, now_ns, replies, None);
+                self.forward_tcp_direct(&key, &payload, carry, now_ns, replies, None);
                 continue;
             }
             // 12-16-ii: сниффер-шов — инспеция пэйлоада ДО
@@ -1562,20 +1637,11 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                     // Срез 12-43d DNS-1: домен metadata (хост-фид/
                     // сниффер) — шов резолвит ПЕРЕД ногой при
                     // АКТИВНОМ шве (паритет `DirectHostResolver`).
-                    self.forward_tcp_direct(
-                        &key,
-                        &payload,
-                        terminator,
-                        now_ns,
-                        replies,
-                        md.domain(),
-                    );
+                    self.forward_tcp_direct(&key, &payload, carry, now_ns, replies, md.domain());
                 }
                 RouteOutcome::Reject => {
                     self.stats.tcp_reject_closes += 1;
-                    terminator
-                        .registry_mut()
-                        .close_session(&key, now_ns, replies);
+                    carry.carry_close_session(&key, now_ns, replies);
                     self.tcp_sessions.remove(&key);
                 }
                 RouteOutcome::Zapret => {
@@ -1603,7 +1669,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                             self.forward_tcp_direct(
                                 &key,
                                 &payload,
-                                terminator,
+                                carry,
                                 now_ns,
                                 replies,
                                 md.domain(),
@@ -1618,7 +1684,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                             self.forward_tcp_direct(
                                 &key,
                                 &payload,
-                                terminator,
+                                carry,
                                 now_ns,
                                 replies,
                                 md.domain(),
@@ -1627,7 +1693,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                     }
                 }
                 RouteOutcome::Proxy(name) => {
-                    self.forward_tcp(&key, &payload, name, terminator, now_ns, replies);
+                    self.forward_tcp(&key, &payload, name, carry, now_ns, replies);
                 }
             }
         }
@@ -1640,11 +1706,11 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
         // order: proxy first, direct second).
         let cached: Vec<TcpSessionKey> = self.tcp_sessions.keys().cloned().collect();
         for key in cached {
-            self.poll_tcp_session(&key, terminator, now_ns, replies);
+            self.poll_tcp_session(&key, carry, now_ns, replies);
         }
         let direct_cached: Vec<TcpSessionKey> = self.direct_tcp_sessions.keys().cloned().collect();
         for key in direct_cached {
-            self.poll_tcp_direct_session(&key, terminator, now_ns, replies);
+            self.poll_tcp_direct_session(&key, carry, now_ns, replies);
         }
     }
 
@@ -1655,12 +1721,12 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// and evicts the cache entry; `Ok(0)` means nothing pending right
     /// now (the session stays cached — the poll phase drives idle
     /// responses).
-    fn forward_tcp(
+    fn forward_tcp<C: TcpCarry>(
         &mut self,
         key: &TcpSessionKey,
         payload: &[u8],
         proxy: String,
-        terminator: &mut TcpTerminator,
+        carry: &mut C,
         now_ns: u64,
         replies: &mut Vec<Vec<u8>>,
     ) {
@@ -1688,7 +1754,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             .expect("the dial path inserted the entry");
         if session.write_payload(payload).is_err() {
             self.stats.tcp_write_errors += 1;
-            self.close_tcp_session(key, terminator, now_ns, replies);
+            self.close_tcp_session(key, carry, now_ns, replies);
             return;
         }
         // One response read per pump step.
@@ -1704,14 +1770,12 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                 // session stays cached.
             }
             Ok(n) => {
-                terminator
-                    .registry_mut()
-                    .write_to_session(key, &buf[..n], now_ns, replies);
+                carry.carry_write_to_session(key, &buf[..n], now_ns, replies);
                 self.stats.tcp_responses_written += 1;
             }
             Err(_) => {
                 self.stats.tcp_read_errors += 1;
-                self.close_tcp_session(key, terminator, now_ns, replies);
+                self.close_tcp_session(key, carry, now_ns, replies);
             }
         }
     }
@@ -1720,10 +1784,10 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// session engine emit the owed FIN/reset. The LOCAL TCP DNS
     /// framing state (стадия 4, срез 12-14-iii) rides the same
     /// eviction (ключ мог отсутствовать — non-DNS сессии).
-    fn close_tcp_session(
+    fn close_tcp_session<C: TcpCarry>(
         &mut self,
         key: &TcpSessionKey,
-        terminator: &mut TcpTerminator,
+        carry: &mut C,
         now_ns: u64,
         replies: &mut Vec<Vec<u8>>,
     ) {
@@ -1734,9 +1798,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             seam.evict_tcp(key);
         }
         self.stats.tcp_sessions_closed += 1;
-        terminator
-            .registry_mut()
-            .close_session(key, now_ns, replies);
+        carry.carry_close_session(key, now_ns, replies);
     }
 
     /// The TCP poll cycle (C.7d4b decision 4): ONE bounded drain of a
@@ -1744,10 +1806,10 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// `write_to_session`; a read ERROR (EOF or failure) closes the
     /// local session and evicts the entry; the cap keeps the step
     /// finite (the same discipline as the UDP post-send drain).
-    fn poll_tcp_session(
+    fn poll_tcp_session<C: TcpCarry>(
         &mut self,
         key: &TcpSessionKey,
-        terminator: &mut TcpTerminator,
+        carry: &mut C,
         now_ns: u64,
         replies: &mut Vec<Vec<u8>>,
     ) {
@@ -1761,14 +1823,12 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             match session.read_response(&mut buf) {
                 Ok(0) => break, // nothing pending right now
                 Ok(n) => {
-                    terminator
-                        .registry_mut()
-                        .write_to_session(key, &buf[..n], now_ns, replies);
+                    carry.carry_write_to_session(key, &buf[..n], now_ns, replies);
                     self.stats.tcp_responses_written += 1;
                 }
                 Err(_) => {
                     self.stats.tcp_read_errors += 1;
-                    self.close_tcp_session(key, terminator, now_ns, replies);
+                    self.close_tcp_session(key, carry, now_ns, replies);
                     break;
                 }
             }
@@ -1793,11 +1853,11 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// session and evicts the cache entry; `Ok(0)` means nothing
     /// pending right now (the session stays cached — the poll phase
     /// drives idle responses).
-    fn forward_tcp_direct(
+    fn forward_tcp_direct<C: TcpCarry>(
         &mut self,
         key: &TcpSessionKey,
         payload: &[u8],
-        terminator: &mut TcpTerminator,
+        carry: &mut C,
         now_ns: u64,
         replies: &mut Vec<Vec<u8>>,
         // Срез 12-43d DNS-1: домен из metadata (хост-фид/сниффер) —
@@ -1841,7 +1901,7 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             .expect("the dial path inserted the entry");
         if session.write_payload(payload).is_err() {
             self.stats.tcp_direct_write_errors += 1;
-            self.close_tcp_direct_session(key, terminator, now_ns, replies);
+            self.close_tcp_direct_session(key, carry, now_ns, replies);
             return;
         }
         self.stats.tcp_direct_relayed += 1;
@@ -1857,14 +1917,12 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
                 // session stays cached).
             }
             Ok(n) => {
-                terminator
-                    .registry_mut()
-                    .write_to_session(key, &buf[..n], now_ns, replies);
+                carry.carry_write_to_session(key, &buf[..n], now_ns, replies);
                 self.stats.tcp_responses_written += 1;
             }
             Err(_) => {
                 self.stats.tcp_direct_read_errors += 1;
-                self.close_tcp_direct_session(key, terminator, now_ns, replies);
+                self.close_tcp_direct_session(key, carry, now_ns, replies);
             }
         }
     }
@@ -1872,18 +1930,16 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// Close a DIRECT TCP session: evict the cache entry and let the
     /// session engine emit the owed FIN/reset (the mirror of
     /// [`Self::close_tcp_session`] — the leg counters stay separate).
-    fn close_tcp_direct_session(
+    fn close_tcp_direct_session<C: TcpCarry>(
         &mut self,
         key: &TcpSessionKey,
-        terminator: &mut TcpTerminator,
+        carry: &mut C,
         now_ns: u64,
         replies: &mut Vec<Vec<u8>>,
     ) {
         self.direct_tcp_sessions.remove(key);
         self.stats.tcp_direct_sessions_closed += 1;
-        terminator
-            .registry_mut()
-            .close_session(key, now_ns, replies);
+        carry.carry_close_session(key, now_ns, replies);
     }
 
     /// The DIRECT leg TCP poll cycle (11-3a — the mirror of
@@ -1891,10 +1947,10 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
     /// session per pump step. Responses ride `write_to_session`; a read
     /// ERROR (EOF or failure) closes the local session and evicts the
     /// entry; the cap keeps the step finite.
-    fn poll_tcp_direct_session(
+    fn poll_tcp_direct_session<C: TcpCarry>(
         &mut self,
         key: &TcpSessionKey,
-        terminator: &mut TcpTerminator,
+        carry: &mut C,
         now_ns: u64,
         replies: &mut Vec<Vec<u8>>,
     ) {
@@ -1908,14 +1964,12 @@ impl<D: ProxyDialer, X: DirectDialer, H: DnsHostLookup> Pipeline<D, X, H> {
             match session.read_response(&mut buf) {
                 Ok(0) => break, // nothing pending right now
                 Ok(n) => {
-                    terminator
-                        .registry_mut()
-                        .write_to_session(key, &buf[..n], now_ns, replies);
+                    carry.carry_write_to_session(key, &buf[..n], now_ns, replies);
                     self.stats.tcp_responses_written += 1;
                 }
                 Err(_) => {
                     self.stats.tcp_direct_read_errors += 1;
-                    self.close_tcp_direct_session(key, terminator, now_ns, replies);
+                    self.close_tcp_direct_session(key, carry, now_ns, replies);
                     break;
                 }
             }
@@ -4141,6 +4195,100 @@ mod tests {
         assert!(harness.state.borrow().tcp_dials.is_empty());
         // The close emits the owed FIN/reset on top of the SYN-ACK.
         assert!(replies.len() >= 2, "replies: {replies:?}");
+    }
+
+    /// The seam pin (срез 12-48B): a TCP carry that is NOT the
+    /// terminator — the payload source and the response sink of the
+    /// System stack shape (12-48C: the accepted kernel sessions). The
+    /// pump grid must treat it identically: routing, caching and the
+    /// counters unchanged; the responses ride the carry as BYTES (the
+    /// kernel owns the segment generation — no frame obligations).
+    #[derive(Default)]
+    struct FakeCarry {
+        incoming: Vec<(TcpSessionKey, Vec<u8>)>,
+        written: Vec<(TcpSessionKey, Vec<u8>)>,
+        closed: Vec<TcpSessionKey>,
+    }
+
+    impl TcpCarry for FakeCarry {
+        fn carry_drain_payloads(&mut self, _now_ns: u64, out: &mut Vec<(TcpSessionKey, Vec<u8>)>) {
+            out.append(&mut self.incoming);
+        }
+
+        fn carry_flush_replies(&mut self, _replies: &mut Vec<Vec<u8>>) {}
+
+        fn carry_write_to_session(
+            &mut self,
+            key: &TcpSessionKey,
+            buf: &[u8],
+            _now_ns: u64,
+            _replies: &mut Vec<Vec<u8>>,
+        ) -> bool {
+            self.written.push((*key, buf.to_vec()));
+            true
+        }
+
+        fn carry_close_session(
+            &mut self,
+            key: &TcpSessionKey,
+            _now_ns: u64,
+            _replies: &mut Vec<Vec<u8>>,
+        ) {
+            self.closed.push(*key);
+        }
+    }
+
+    #[test]
+    fn pump_tcp_carries_through_an_arbitrary_tcp_carry() {
+        let harness = Harness::new("testproxy");
+        harness.state.borrow_mut().tcp_scripts.push_back(TcpScript {
+            responses: vec![b"world".to_vec()],
+            ..Default::default()
+        });
+        let mut carry = FakeCarry::default();
+        carry.incoming.push((test_key(4000), b"hello".to_vec()));
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut carry, 10, &mut replies);
+
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_payloads_routed, 1);
+        assert_eq!(stats.tcp_sessions_opened, 1);
+        assert_eq!(stats.tcp_responses_written, 1);
+        // The carry owns NO frame obligations (the kernel segments).
+        assert!(replies.is_empty(), "replies: {replies:?}");
+        // The dial and the payload ride unchanged.
+        assert_eq!(harness.state.borrow().tcp_writes, vec![b"hello".to_vec()]);
+        // The response reached the carry as bytes under the key.
+        assert_eq!(carry.written.len(), 1);
+        assert_eq!(carry.written[0], (test_key(4000), b"world".to_vec()));
+        assert!(carry.closed.is_empty());
+    }
+
+    #[test]
+    fn pump_tcp_reject_closes_through_the_carry() {
+        let harness = Harness::new("REJECT");
+        let mut carry = FakeCarry::default();
+        carry.incoming.push((test_key(4000), b"hello".to_vec()));
+        let mut pipeline = Pipeline::new(
+            harness.chain,
+            harness.groups,
+            FakeDialer::new(Rc::clone(&harness.state)),
+            FakeDirectDialer::new(Rc::clone(&harness.state)),
+        );
+        let mut replies = Vec::new();
+        pipeline.pump_tcp(&mut carry, 10, &mut replies);
+
+        let stats = *pipeline.stats();
+        assert_eq!(stats.tcp_reject_closes, 1);
+        assert_eq!(carry.closed, vec![test_key(4000)]);
+        assert!(carry.written.is_empty());
+        assert!(replies.is_empty(), "replies: {replies:?}");
     }
 
     #[test]
