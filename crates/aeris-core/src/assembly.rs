@@ -97,8 +97,8 @@ use crate::group_filter;
 use aeris_config::{ConfigDocument, UserRules};
 use aeris_routing::{
     ChainRule, CompileError, GeoData, GroupCompileError, GroupKind, GroupSet, GroupSpec,
-    HashKeyMode, LoadBalanceStrategy, ProviderError, RuleBehavior, RuleChain, RuleFormat,
-    RuleProviderSet, RuleSource, Warning, compile_inline_provider,
+    HashKeyMode, LoadBalanceStrategy, ProviderError, ProviderHealth, RuleBehavior, RuleChain,
+    RuleFormat, RuleProviderSet, RuleSource, Warning, compile_inline_provider, parse_status_spec,
 };
 use serde_json::{Map, Value};
 
@@ -122,6 +122,11 @@ pub enum AssemblyError {
     SubRuleShape(&'static str),
     /// A `proxy-groups` entry failed the spec mapping.
     Group(GroupFailure),
+    /// A health-check field failed its shape or the `expected-status`
+    /// ranges (M-11, срез 13 — паритет `ParseProxyProvider`:59-71:
+    /// ошибка ломает конструкцию провайдера; путь поля, значения НЕ
+    /// едут — DIAGNOSTICS).
+    ProviderHealth(&'static str),
     /// The compiled group set rejected a spec (duplicate/empty names,
     /// empty members, invalid `expected-status`, hash-key with
     /// round-robin).
@@ -135,6 +140,7 @@ impl fmt::Display for AssemblyError {
             Self::RuleProvider(error) => write!(f, "{error}"),
             Self::SubRuleShape(path) => write!(f, "invalid structure at {path}"),
             Self::Group(error) => write!(f, "{error}"),
+            Self::ProviderHealth(path) => write!(f, "invalid health-check value at {path}"),
             Self::GroupCompile(error) => write!(f, "{error}"),
         }
     }
@@ -325,6 +331,10 @@ pub struct AssembledRouting {
     /// вызывающая сторона строит индекс UDP-способности из них —
     /// aeris-core `udp_support`).
     group_specs: Vec<GroupSpec>,
+    /// M-11 (срез 13): планы хелсчека провайдеров — собственные
+    /// настройки блока `health-check` + реестры протакиванных задач
+    /// групп (`use` + явный URL); [`build_provider_health`].
+    provider_health: BTreeMap<String, ProviderHealth>,
     warnings: Vec<AssemblyWarning>,
     deferred_group_fields: Vec<DeferredGroupField>,
 }
@@ -345,6 +355,13 @@ impl AssembledRouting {
     /// материал индекса UDP-способности; документальный порядок).
     pub fn group_specs(&self) -> &[GroupSpec] {
         &self.group_specs
+    }
+
+    /// The provider health-check plans (M-11, срез 13): own settings +
+    /// pass-through task registries, keyed by sorted provider name
+    /// ([`build_provider_health`]).
+    pub fn provider_health(&self) -> &BTreeMap<String, ProviderHealth> {
+        &self.provider_health
     }
 
     /// The warnings in deterministic order: vehicle deferrals (sorted
@@ -372,6 +389,7 @@ impl AssembledRouting {
             chain: self.chain,
             groups: self.groups,
             group_specs: self.group_specs,
+            provider_health: self.provider_health,
             warnings: self.warnings,
             deferred_group_fields: self.deferred_group_fields,
         }
@@ -391,6 +409,9 @@ pub struct AssembledRoutingParts {
     /// материал индекса UDP-способности; [`AssembledRouting::
     /// group_specs`]).
     pub group_specs: Vec<GroupSpec>,
+    /// The provider health-check plans (M-11, срез 13; [`AssembledRouting::
+    /// provider_health`]).
+    pub provider_health: BTreeMap<String, ProviderHealth>,
     /// The compile warnings in deterministic order (the same list the
     /// borrowing accessor reports).
     pub warnings: Vec<AssemblyWarning>,
@@ -429,6 +450,10 @@ pub fn assemble_with_geo(
     warnings.extend(chain.warnings().iter().cloned().map(AssemblyWarning::Rule));
     let (specs, deferred) = build_groups(doc, &mut warnings)?;
     let groups = GroupSet::compile(&specs).map_err(AssemblyError::GroupCompile)?;
+    // M-11 (срез 13): планы хелсчека провайдеров — ПОСЛЕ компиляции
+    // (expected-status групп провалидирован компилятором; защитный
+    // отказ — на случай расхождения порядка вызовов).
+    let provider_health = build_provider_health(doc, &specs)?;
     Ok(AssembledRouting {
         chain,
         groups,
@@ -436,6 +461,7 @@ pub fn assemble_with_geo(
         // UDP-способности — вызывающая сторона строит его из них;
         // `GroupSet::compile` консумирует спецификации ССЫЛКОЙ).
         group_specs: specs,
+        provider_health,
         warnings,
         deferred_group_fields: deferred,
     })
@@ -956,6 +982,187 @@ pub(crate) fn build_groups(
         specs.push(spec);
     }
     Ok((specs, deferred))
+}
+
+// ---------------------------------------------------------------------------
+// provider health-check plans (M-11, срез 13)
+// ---------------------------------------------------------------------------
+
+/// Планы хелсчека провайдеров (M-11, срез 13 — «протакивание URL
+/// провайдерам»).
+///
+/// Паритет двух поверхностей эталона:
+///
+/// - собственные настройки: `ParseProxyProvider`:59-71 + `NewHealthCheck`
+///   @ adapter/provider/healthcheck.go:195-217 (вывод —
+///   [`ProviderHealth::new`]);
+/// - протакивание: `addTestUrlToProviders` @ adapter/outboundgroup/
+///   parser.go:149-151/251-259 + `RegisterHealthCheckTask` @
+///   adapter/provider/healthcheck.go:68-113 — группа с непустым `use`
+///   и ЯВНЫМ URL регистрирует URL (ranges + фильтр + интервал) на
+///   каждом используемом провайдере; пустой URL группы — ветка
+///   фолбэка (parser.go:139-148), регистрации НЕТ.
+///
+/// Вызов — ПОСЛЕ `GroupSet::compile` (expected-status групп
+/// провалидирован компилятором; защитный отказ — на случай
+/// расхождения порядка вызовов).
+///
+/// Детерминизм (D-54): группы — документный порядок, `use` — порядок
+/// документа, планы — ключи-имена провайдеров (сортировка).
+pub(crate) fn build_provider_health(
+    doc: &ConfigDocument,
+    specs: &[GroupSpec],
+) -> Result<BTreeMap<String, ProviderHealth>, AssemblyError> {
+    let mut plans: BTreeMap<String, ProviderHealth> = BTreeMap::new();
+    // -- Собственные настройки: КАЖДЫЙ провайдер (паритет: hc
+    // конструируется в ParseProxyProvider всегда). Malformed-записи
+    // пропускаются защитно — структурный гейт/п.4 владеют отказом
+    // (прецедент [`all_proxy_names`]).
+    if let Some(providers) = doc.proxy_providers() {
+        for (name, entry) in providers {
+            let Some(map) = entry.as_object() else {
+                continue;
+            };
+            plans.insert(name.clone(), build_provider_own_health(map)?);
+        }
+    }
+    // -- Протакивание (паритет parser.go:132-153): группа с `use` и
+    // ЯВНЫМ URL регистрирует задачи на используемых провайдерах.
+    for spec in specs {
+        if spec.use_providers.is_empty() {
+            continue;
+        }
+        // Поля группы — из документа (защитно: спецификация
+        // построена из этого документа — группа всегда находится;
+        // прецедент [`expand_use_members`]).
+        let Some(map) = doc.proxy_groups().into_iter().flatten().find_map(|entry| {
+            let map = entry.as_object()?;
+            (map.get("name").and_then(Value::as_str) == Some(spec.name.as_str())).then_some(map)
+        }) else {
+            continue;
+        };
+        // Явный URL документа: пустой/отсутствующий → ветка фолбэка
+        // (parser.go:139-148 — регистрации НЕТ). Нестрокая форма —
+        // защитный пропуск (build_groups валидировал поле).
+        let Some(url) = map.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        if url.is_empty() {
+            continue;
+        }
+        // Ranges группы: компилятор уже провалидировал
+        // expected-status (защитный отказ — на случай расхождения).
+        let ranges = parse_status_spec(&spec.expected_status)
+            .map_err(|_| AssemblyError::ProviderHealth("proxy-groups[].expected-status"))?;
+        // Фильтр группы — документный источник (детерминированный
+        // перечитываемый парсинг — прецедент [`expand_use_members`]).
+        let filter = map.get("filter").and_then(Value::as_str).unwrap_or("");
+        // Интервал — сырое значение спецификации (паритет
+        // `uint(groupOption.Interval)` @ parser.go:150 — до резолва
+        // дефолтов).
+        for name in &spec.use_providers {
+            // Имя валидировано на ассембли (прецедент `getProviders`):
+            // план существует; защитный пропуск — на случай
+            // расхождения.
+            if let Some(plan) = plans.get_mut(name) {
+                plan.register_task(url, ranges.clone(), filter, spec.interval_secs);
+            }
+        }
+    }
+    Ok(plans)
+}
+
+/// Собственные настройки хелсчека одного провайдера (паритет
+/// `ParseProxyProvider`:59-71 + `NewHealthCheck`:195-217 — вывод в
+/// [`ProviderHealth::new`]). Строгая форма полей (прецедент
+/// [`optional_bool`]/[`optional_uint`]: дивергенция слабой типизации
+/// эталона задокументирована, PARITY §5 12-20); ranges парсятся
+/// ВСЕГДА (паритет :59 — ошибка ломает конструкцию провайдера), даже
+/// при пустом URL (обнуление — внутри [`ProviderHealth::new`]).
+fn build_provider_own_health(entry: &Map<String, Value>) -> Result<ProviderHealth, AssemblyError> {
+    // Дефолты конструкции блока (parser.go:50-54 — пред-инициализация
+    // lazy=true; отсутствующий блок — нули).
+    let mut enable = false;
+    let mut url = String::new();
+    let mut interval_secs: u64 = 0;
+    let mut test_timeout_secs: u64 = 0;
+    let mut lazy = true;
+    let mut expected_status = String::new();
+    if let Some(block) = entry.get("health-check") {
+        let map = block.as_object().ok_or(AssemblyError::ProviderHealth(
+            "proxy-providers[].health-check",
+        ))?;
+        // enable: отсутствует/null → false; не-bool → отказ.
+        enable = match map.get("enable") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(AssemblyError::ProviderHealth(
+                    "proxy-providers[].health-check.enable",
+                ));
+            }
+        };
+        url = provider_str(map, "url", "proxy-providers[].health-check.url")?;
+        interval_secs = provider_uint(map, "interval", "proxy-providers[].health-check.interval")?;
+        test_timeout_secs =
+            provider_uint(map, "timeout", "proxy-providers[].health-check.timeout")?;
+        // lazy: отсутствует/null → TRUE (пред-инициализация
+        // parser.go:50-54); не-bool → отказ.
+        lazy = match map.get("lazy") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(AssemblyError::ProviderHealth(
+                    "proxy-providers[].health-check.lazy",
+                ));
+            }
+        };
+        expected_status = provider_str(
+            map,
+            "expected-status",
+            "proxy-providers[].health-check.expected-status",
+        )?;
+    }
+    // Паритет :59 — ошибка ranges ломает конструкцию провайдера
+    // (значения в диагностику НЕ едут — DIAGNOSTICS).
+    let ranges = parse_status_spec(&expected_status).map_err(|_| {
+        AssemblyError::ProviderHealth("proxy-providers[].health-check.expected-status")
+    })?;
+    Ok(ProviderHealth::new(
+        &url,
+        ranges,
+        enable,
+        interval_secs,
+        test_timeout_secs,
+        lazy,
+    ))
+}
+
+/// Строка вложенного блока хелсчека: отсутствует/null → пустая;
+/// не-строка → отказ (прецедент [`optional_str`]).
+fn provider_str(
+    map: &Map<String, Value>,
+    key: &'static str,
+    path: &'static str,
+) -> Result<String, AssemblyError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(_) => Err(AssemblyError::ProviderHealth(path)),
+    }
+}
+
+/// Целое вложенного блока хелсчека: отсутствует → 0; null/не-целое/
+/// отрицательное → отказ (прецедент [`optional_uint`]).
+fn provider_uint(
+    map: &Map<String, Value>,
+    key: &'static str,
+    path: &'static str,
+) -> Result<u64, AssemblyError> {
+    match map.get(key) {
+        None => Ok(0),
+        Some(value) => value.as_u64().ok_or(AssemblyError::ProviderHealth(path)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2159,6 +2366,192 @@ mod tests {
         ));
         let routing = assemble(&doc, None).expect("assembles");
         assert_eq!(routing.group_specs()[0].url, "https://group.example/hc");
+    }
+
+    // -- M-11 (срез 13): протакивание URL провайдерам --------------------------
+
+    #[test]
+    fn explicit_url_registers_pass_through_tasks() {
+        // Паритет parser.go:149-151: группа с `use` и ЯВНЫМ URL
+        // регистрирует задачу (URL + ranges + фильтр + интервал) на
+        // КАЖДОМ используемом провайдере.
+        let doc = document(&format!(
+            "{USE_PROVIDERS}proxy-groups:\n  - {{name: A, type: select, proxies: [], use: [alpha], url: https://group.example/hc, expected-status: 204, filter: 'a`b', interval: 45}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        let plans = routing.provider_health();
+        let alpha = plans.get("alpha").expect("alpha plan");
+        let task = alpha
+            .tasks()
+            .get("https://group.example/hc")
+            .expect("task registered");
+        assert!(task.ranges.as_ref().is_some_and(|ranges| ranges.check(204)));
+        assert!(!task.ranges.as_ref().is_some_and(|ranges| ranges.check(404)));
+        // Фильтр — сегменты backtick-сплита (паритет
+        // splitAndAddFiltersToExtra).
+        assert_eq!(task.filters, vec!["a".to_owned(), "b".to_owned()]);
+        // Свой интервал alpha 0 (enable отсутствует) → взят
+        // интервал группы (паритет healthcheck.go:78-81) → авто.
+        assert!(alpha.auto());
+        assert_eq!(alpha.interval_secs(), 45);
+        // Неиспользуемый провайдер задач НЕ получает.
+        assert!(plans.get("beta").expect("beta plan").tasks().is_empty());
+    }
+
+    #[test]
+    fn empty_url_takes_the_fallback_branch_without_registration() {
+        // parser.go:139-148 — пустой URL группы → ветка ФОЛБЭКА
+        // (первый health-check URL провайдера); регистрации НЕТ
+        // (протакивание — только ветка else :149-151).
+        let doc = document(&format!(
+            "{USE_PROVIDERS}proxy-groups:\n  - {{name: A, type: select, proxies: [], use: [alpha]}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        // Фолбэк сработал (URL группы = health-check URL alpha)...
+        assert_eq!(routing.group_specs()[0].url, "https://alpha.example/hc");
+        // ...но задач протакивания НЕТ.
+        assert!(
+            routing
+                .provider_health()
+                .get("alpha")
+                .expect("plan")
+                .tasks()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn group_without_use_registers_no_tasks() {
+        // Паритет parser.go:132 — весь блок (фолбэк + протакивание)
+        // внутри `len(Use) != 0`: группа без `use` задач не даёт.
+        let doc = document(&format!(
+            "{USE_PROVIDERS}proxy-groups:\n  - {{name: A, type: select, proxies: [DIRECT], url: https://group.example/hc}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        for plan in routing.provider_health().values() {
+            assert!(plan.tasks().is_empty());
+        }
+    }
+
+    #[test]
+    fn include_all_providers_registers_on_every_provider() {
+        // parser.go:92-94 — `Use = AllProviders`: протакивание
+        // получает ВСЯКИЙ инвентарь.
+        let doc = document(&format!(
+            "{USE_PROVIDERS}proxy-groups:\n  - {{name: A, type: select, proxies: [], include-all-providers: true, url: https://group.example/hc}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        let plans = routing.provider_health();
+        assert_eq!(plans.get("alpha").expect("alpha").tasks().len(), 1);
+        assert_eq!(plans.get("beta").expect("beta").tasks().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_url_merges_filters_across_groups() {
+        // Паритет healthcheck.go:87-96 — повторная регистрация того
+        // же URL: ranges ПЕРВЫЕ (группа A), фильтры сливаются
+        // (дедуп — «a» из A + «b» из B).
+        let doc = document(&format!(
+            "{USE_PROVIDERS}proxy-groups:\n\
+               - {{name: A, type: select, proxies: [], use: [alpha], url: https://group.example/hc, expected-status: 200, filter: 'a'}}\n\
+               - {{name: B, type: select, proxies: [], use: [alpha], url: https://group.example/hc, expected-status: 204, filter: 'b`a'}}\n"
+        ));
+        let routing = assemble(&doc, None).expect("assembles");
+        let alpha = routing.provider_health().get("alpha").expect("plan");
+        let task = alpha.tasks().get("https://group.example/hc").expect("task");
+        // Ranges ПЕРВОЙ группы (A: 200) — вторая не перетирает.
+        assert!(task.ranges.as_ref().is_some_and(|ranges| ranges.check(200)));
+        assert!(!task.ranges.as_ref().is_some_and(|ranges| ranges.check(204)));
+        assert_eq!(task.filters, vec!["a".to_owned(), "b".to_owned()]);
+    }
+
+    #[test]
+    fn group_url_equal_to_provider_own_url_is_not_registered() {
+        // healthcheck.go:69-73 — URL задачи == собственный URL
+        // провайдера → игнор (базовая ось уже покрывает).
+        let doc = document(
+            "proxy-providers:\n    pv:\n        type: http\n        url: https://example.com/p.yaml\n        health-check:\n            enable: true\n            url: https://same.example/hc\nproxy-groups:\n  - {name: A, type: select, proxies: [], use: [pv], url: https://same.example/hc}\n",
+        );
+        let routing = assemble(&doc, None).expect("assembles");
+        let plan = routing.provider_health().get("pv").expect("plan");
+        assert!(plan.tasks().is_empty());
+        // Базовая ось ЦЕЛА (свой URL + enable → авто).
+        assert!(plan.auto());
+    }
+
+    #[test]
+    fn provider_own_health_settings_ride_the_plan() {
+        // Паритет ParseProxyProvider:59-71 + NewHealthCheck:195-217 —
+        // собственные настройки блока `health-check`.
+        let doc = document(
+            "proxy-providers:\n    pv:\n        type: http\n        url: https://example.com/p.yaml\n        health-check:\n            enable: true\n            url: https://pv.example/hc\n            interval: 60\n            timeout: 3\n            lazy: false\n            expected-status: '200/204'\n",
+        );
+        let routing = assemble(&doc, None).expect("assembles");
+        let plan = routing.provider_health().get("pv").expect("plan");
+        assert_eq!(plan.url(), "https://pv.example/hc");
+        assert!(plan.ranges().is_some_and(|ranges| ranges.check(204)));
+        assert_eq!(plan.interval_secs(), 60);
+        assert_eq!(plan.timeout_ms(), 3_000);
+        assert!(!plan.lazy());
+        assert!(plan.auto());
+        // Дефолты конструкции: интервал 0 при enable → 300; timeout
+        // 0 → 5000 мс; lazy по умолчанию TRUE (пред-инициализация
+        // parser.go:50-54).
+        let defaulted = document(
+            "proxy-providers:\n    pv:\n        type: http\n        url: https://example.com/p.yaml\n        health-check:\n            enable: true\n            url: https://pv.example/hc\n",
+        );
+        let plan = assemble(&defaulted, None)
+            .expect("assembles")
+            .provider_health()
+            .get("pv")
+            .expect("plan")
+            .clone();
+        assert_eq!(plan.interval_secs(), 300);
+        assert_eq!(plan.timeout_ms(), 5_000);
+        assert!(plan.lazy());
+        // Блок без enable: интервал 0 (авто выключено); URL
+        // непустой → ranges OWN-ось СОХРАНЯЕТ (обнуление ranges/
+        // интервала — только пустой URL, healthcheck.go:196-199).
+        let disabled = document(
+            "proxy-providers:\n    pv:\n        type: http\n        url: https://example.com/p.yaml\n        health-check:\n            url: https://pv.example/hc\n            expected-status: '204'\n",
+        );
+        let plan = assemble(&disabled, None)
+            .expect("assembles")
+            .provider_health()
+            .get("pv")
+            .expect("plan")
+            .clone();
+        assert_eq!(plan.interval_secs(), 0);
+        assert!(!plan.auto());
+        assert!(plan.ranges().is_some_and(|ranges| ranges.check(204)));
+    }
+
+    #[test]
+    fn malformed_provider_health_field_fails_closed() {
+        // Паритет ParseProxyProvider:59-71 — ошибка конструкции
+        // провайдера ломает загрузку; путь поля, значения НЕ едут
+        // (DIAGNOSTICS).
+        // enable — не-bool.
+        assert_eq!(
+            assembly_error(
+                "proxy-providers:\n    pv:\n        type: http\n        url: https://example.com/p.yaml\n        health-check:\n            enable: 'yes'\n",
+            ),
+            AssemblyError::ProviderHealth("proxy-providers[].health-check.enable")
+        );
+        // expected-status — невалидный диапазон.
+        assert_eq!(
+            assembly_error(
+                "proxy-providers:\n    pv:\n        type: http\n        url: https://example.com/p.yaml\n        health-check:\n            expected-status: 'abc'\n",
+            ),
+            AssemblyError::ProviderHealth("proxy-providers[].health-check.expected-status")
+        );
+        // interval — не-целое.
+        assert_eq!(
+            assembly_error(
+                "proxy-providers:\n    pv:\n        type: http\n        url: https://example.com/p.yaml\n        health-check:\n            interval: 'x'\n",
+            ),
+            AssemblyError::ProviderHealth("proxy-providers[].health-check.interval")
+        );
     }
 
     // -- срез 12-46 P13: разворачивание на rebuild -----------------------------

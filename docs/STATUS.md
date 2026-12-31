@@ -6435,3 +6435,56 @@ S1…S6`), ревью оркестратора, матрица
   `aeris-ipc` (кодек) и `aeris-dns::wire`; остальные пункты волны 1
   (полосы событий/диспетч IPC, `aeris-store`, `aeris-tls`) — вне
   позиции M-38 (механизм фаззинга), выполнение — отдельная работа.
+## 31.12.2026 — Матрица аудита (срез 13): M-11 — протакивание URL провайдерам (провайдер-level хелсчек)
+
+- **Проблема (M-11):** P13 «протакивание URL провайдерам»
+  (`addTestUrlToProviders` — RegisterHealthCheckTask) не реализовано —
+  провайдер-level хелсчек-потребителя в Aeris отсутствовал
+  (дивергенция PARITY §5 / CONFIGURATION §6).
+- **Решение владельца 31.12:** «ПРОТАКИВАТЬ URL провайдерам
+  (дополнительный срез — исполнение полного требования P13:
+  use-механизм + URL-фолбэк + протакивание URL в провайдеры +
+  health-check URL провайдеров … зафиксировать в DECISIONS при
+  реализации)».
+- **Реализовано:**
+  - `aeris-routing::provider_health`: `ProviderHealth`/
+    `ProviderHealthTask` — паритет `NewHealthCheck` @
+    provider/healthcheck.go:195-217 + `ParseProxyProvider`:59-71
+    (собственные настройки: `enable` → интервал дефолт 300 при 0,
+    пустой URL обнуляет ranges/интервал, `timeout` 0 → 5000 мс,
+    `lazy` пред-инициализирован true) + `RegisterHealthCheckTask`/
+    `splitAndAddFiltersToExtra` @ healthcheck.go:68-113
+    (протакивание: трим; пустой/собственный URL — игнор;
+    интервал-фолбэк ДО дедупа; дубль URL — ranges ПЕРВЫЕ + слияние
+    фильтров; сегменты фильтра — сплит backtick, дедуп — порядок
+    первого появления) + `auto()` (интервал != 0); оси — BTreeMap
+    (сортировка по URL, D-54; эталонная карта `extra`
+    недетерминирована, оси независимы).
+  - `aeris-core::assembly::build_provider_health`: планы для ВСЕХ
+    proxy-провайдеров (строгая форма полей блока `health-check` —
+    битый `expected-status`/нестрогая форма — типизированный отказ
+    конструкции провайдера, паритет :59); протакивание — для групп
+    с непустым `use` и ЯВНЫМ URL из документа (ветка фолбэка
+    parser.go:139-148 регистрации НЕ даёт); `include-all-providers`
+    — на весь инвентарь; вызов после `GroupSet::compile`
+    (ассембли + rebuild).
+  - Носители: `AssembledRouting::provider_health` /
+    `AssembledRoutingParts` / `BoundRouting::provider_health`.
+  - `aeris-core::deferred_apply::check_provider`: композиция
+    провайдер-раунда — паритет `check`/`execute` @
+    healthcheck.go:123-189 (члены пусты → пустой отчёт; базовая ось
+    — свой URL/ranges/таймаут БЕЗ фильтра; оси задач — фильтр
+    ВКЛЮЧЕНИЯ по имени члена (любого из выражений), таймаут
+    собственный; отчёт — счётчики, значения не едут).
+  - DECISIONS: запись частичной разморозки D-45 п.6 (провайдер-
+    уровень снят; таймерная петля/lazy-тик/fan-out (`singledo`)/
+    мост UrlProber→outbound — граница этапа 12); PARITY §5 :184 +
+    CONFIGURATION §6 :115 — дивергенция-примечание обновлено.
+- **Гейты:** fmt=0; clippy --workspace --all-targets -D warnings=0;
+  cargo test --workspace --locked — 0 failed (aeris-routing
+  provider_health 11; aeris-core assembly 68 + deferred_apply 30);
+  MSRV 1.89.0=0; deny=0; check_docs=0.
+- **Scope (честно):** протакивание + композиция раунда — ЗАКРЫТЫ;
+  таймерная петля + lazy-тик + конкурентный fan-out зондов —
+  этап 12 (та же дисциплина, что у групповых раундов 11-4b);
+  живой прогон §6/§7 — только по отдельной команде владельца.

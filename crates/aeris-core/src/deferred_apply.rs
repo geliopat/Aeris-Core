@@ -123,6 +123,10 @@
 //!   [`finish_health_check`]) and the probe concurrency (the reference
 //!   fans out with limit 10 — the engine round is sequential, the
 //!   integration layer owns concurrency) are the runtime owner's job.
+//!   The provider-level round ([`check_provider`] — M-11, срез 13)
+//!   shares the boundary: the composition exists, the timer loop +
+//!   the lazy tick rule + the fan-out (`singledo`) are the этап-12
+//!   runtime owner's job.
 //! - **Provider-level `proxy`/`dialer-proxy`/`age-secret-key`** (D-45
 //!   п.3): the п.4 schema passthrough (11-4a rides `proxy` into the
 //!   vehicle request); the connection-mapping application rides этап 12.
@@ -151,7 +155,9 @@ use std::fmt;
 use std::io;
 use std::net::IpAddr;
 
-use aeris_routing::{Group, GroupSet, HealthState, MemberHealthTable, UrlProber, run_health_round};
+use aeris_routing::{
+    Group, GroupSet, HealthState, MemberHealthTable, ProviderHealth, UrlProber, run_health_round,
+};
 
 use crate::assembly::{DeferredField, DeferredGroupField};
 
@@ -496,6 +502,125 @@ pub fn finish_health_check(group: &mut Group, state: &mut HealthState) {
 }
 
 // ---------------------------------------------------------------------------
+// provider health-check execution (M-11, срез 13)
+// ---------------------------------------------------------------------------
+
+/// One provider health round over the plan axes (M-11 — паритет
+/// `HealthCheck.check`/`execute` @ adapter/provider/healthcheck.go:
+/// 123-189). Composition discipline — the SAME as the group rounds:
+/// one synchronous round over the injected prober seam
+/// ([`UrlProber`], D-54); the timer loop + the lazy tick rule + the
+/// fan-out (the reference limit 10 + `singledo` 1s) are the этап-12
+/// boundary — [`ProviderHealth::auto`]/[`ProviderHealth::lazy`] ride
+/// the future loop's schedule.
+///
+/// Axes (паритет):
+///
+/// - базовая — собственный URL провайдера (пустой → пропуск,
+///   healthcheck.go:151-155), свои ranges, БЕЗ фильтра (:135-136);
+/// - оси задач — протакированные группы (M-11): URL + ranges задачи,
+///   фильтр ВКЛЮЧЕНИЯ (член зондируется, только если имя матчит
+///   хотя бы одно выражение, :157-177), таймаут — собственный
+///   (:181 — задачи его не переопределяют).
+///
+/// Порядок осей: сортировка по URL (D-54; эталонная карта
+/// недетерминирована, оси независимы).
+pub fn check_provider(
+    members: &[String],
+    plan: &ProviderHealth,
+    table: &mut MemberHealthTable,
+    prober: &mut dyn UrlProber,
+) -> ProviderHealthReport {
+    // Паритет check():124-126 — нет членов, нет раунда.
+    if members.is_empty() {
+        return ProviderHealthReport::default();
+    }
+    let mut report = ProviderHealthReport::default();
+    // Базовая ось (паритет :135-136).
+    if !plan.url().is_empty() {
+        run_health_round(
+            table,
+            prober,
+            members,
+            plan.url(),
+            plan.ranges(),
+            plan.timeout_ms(),
+        );
+        report.axes_probed += 1;
+        report.members_probed += members.len();
+    }
+    // Оси задач (паритет :139-143).
+    for task in plan.tasks().values() {
+        let probed = task_inclusion(members, &task.filters);
+        if probed.is_empty() {
+            continue;
+        }
+        run_health_round(
+            table,
+            prober,
+            &probed,
+            &task.url,
+            task.ranges.as_ref(),
+            plan.timeout_ms(),
+        );
+        report.axes_probed += 1;
+        report.members_probed += probed.len();
+    }
+    report
+}
+
+/// The inclusion filter of one task axis (паритет execute:157-177 —
+/// член зондируется, только если имя матчит ХОТЯ БЫ ОДНО выражение;
+/// без выражений — все члены). RE2-подмножество + ведущий `(?i)`
+/// (прецедент [`group_filter`], D-40); сегмент, не прошедший
+/// компиляцию, НЕВОЗМОЖЕН (build_groups скомпилировал ту же строку
+/// фильтра fail-closed) — защитный пропуск (прецедент
+/// [`expand_use_members`](crate::assembly)); все сегменты невалидны →
+/// фильтр отсутствует (зондируются все члены).
+fn task_inclusion(members: &[String], filters: &[String]) -> Vec<String> {
+    if filters.is_empty() {
+        return members.to_vec();
+    }
+    let compiled: Vec<crate::group_filter::GroupFilter> = filters
+        .iter()
+        .filter_map(|segment| {
+            crate::group_filter::parse(segment, "proxy-groups[].filter")
+                .ok()
+                .flatten()
+        })
+        .collect();
+    if compiled.is_empty() {
+        return members.to_vec();
+    }
+    members
+        .iter()
+        .filter(|member| compiled.iter().any(|filter| filter.matches(member)))
+        .cloned()
+        .collect()
+}
+
+/// The provider health round counts (COUNTS only — the values never
+/// ride; the [`HealthCheckReport`] discipline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProviderHealthReport {
+    axes_probed: usize,
+    members_probed: usize,
+}
+
+impl ProviderHealthReport {
+    /// The axes probed (the base axis + the task axes with a non-empty
+    /// member set).
+    pub fn axes_probed(&self) -> usize {
+        self.axes_probed
+    }
+
+    /// The members probed (a member shared by axes counts per probe).
+    pub fn members_probed(&self) -> usize {
+        self.members_probed
+    }
+}
+
+// ---------------------------------------------------------------------------
 // tests (D-54: every branch, fakes only — no network/OS)
 // ---------------------------------------------------------------------------
 
@@ -504,7 +629,7 @@ mod tests {
     use super::*;
     use aeris_routing::{
         DEFAULT_TEST_URL, DEFAULT_TIMEOUT_MS, DialFailureKind, GroupKind, GroupSpec, HealthPolicy,
-        ProbeOutcome, SelectionContext,
+        ProbeOutcome, SelectionContext, StatusRanges, parse_status_spec,
     };
 
     // -- fixtures -----------------------------------------------------------
@@ -1053,6 +1178,215 @@ mod tests {
         let mut state = HealthState::new();
         finish_health_check(group, &mut state);
         assert_eq!(group.select(&table, &ctx, false).name, "b");
+    }
+
+    // -- (4b) provider health rounds (M-11, срез 13) -------------------------
+
+    fn provider_ranges(spec: &str) -> Option<StatusRanges> {
+        parse_status_spec(spec).ok().flatten()
+    }
+
+    #[test]
+    fn empty_members_yield_an_empty_provider_report() {
+        // Паритет check():124-126 — нет членов, нет раунда.
+        let plan = ProviderHealth::new("http://own", provider_ranges("200"), false, 0, 0, true);
+        let members: Vec<String> = Vec::new();
+        let mut table = MemberHealthTable::new();
+        let mut prober = ScriptedProber {
+            outcomes: Vec::new(),
+            calls: Vec::new(),
+        };
+        let report = check_provider(&members, &plan, &mut table, &mut prober);
+        assert_eq!(report.axes_probed(), 0);
+        assert_eq!(report.members_probed(), 0);
+        assert!(prober.calls.is_empty());
+    }
+
+    #[test]
+    fn base_axis_probes_every_member_unfiltered() {
+        // Базовая ось (паритет :135-136): свой URL, свои ranges, свой
+        // таймаут (дефолт 5000 мс), БЕЗ фильтра — все члены.
+        let plan = ProviderHealth::new("http://own", provider_ranges("200/204"), false, 0, 0, true);
+        let members = vec!["a1".to_owned(), "b2".to_owned(), "c3".to_owned()];
+        let mut prober = ScriptedProber {
+            outcomes: vec![
+                (
+                    "a1",
+                    ProbeOutcome::Alive {
+                        delay_ms: 10,
+                        status: Some(204),
+                    },
+                ),
+                (
+                    "b2",
+                    ProbeOutcome::Alive {
+                        delay_ms: 20,
+                        status: Some(404),
+                    },
+                ),
+                ("c3", ProbeOutcome::Failed),
+            ],
+            calls: Vec::new(),
+        };
+        let mut table = MemberHealthTable::new();
+        let report = check_provider(&members, &plan, &mut table, &mut prober);
+        assert_eq!(report.axes_probed(), 1);
+        assert_eq!(report.members_probed(), 3);
+        assert_eq!(
+            prober.calls,
+            vec![
+                ("a1".to_owned(), "http://own".to_owned(), 5_000),
+                ("b2".to_owned(), "http://own".to_owned(), 5_000),
+                ("c3".to_owned(), "http://own".to_owned(), 5_000),
+            ]
+        );
+        // Ranges базовой оси: a1 (204) жив; b2 (404 вне) мёртв; c3 упал.
+        assert!(
+            table
+                .get("a1")
+                .expect("recorded")
+                .alive_for_test_url("http://own")
+        );
+        assert!(
+            !table
+                .get("b2")
+                .expect("recorded")
+                .alive_for_test_url("http://own")
+        );
+        assert!(
+            !table
+                .get("c3")
+                .expect("recorded")
+                .alive_for_test_url("http://own")
+        );
+    }
+
+    #[test]
+    fn empty_own_url_skips_the_base_axis() {
+        // healthcheck.go:151-155 — пустой свой URL: базовой оси нет.
+        let plan = ProviderHealth::new("", None, false, 0, 0, true);
+        let members = vec!["a1".to_owned()];
+        let mut table = MemberHealthTable::new();
+        let mut prober = ScriptedProber {
+            outcomes: Vec::new(),
+            calls: Vec::new(),
+        };
+        let report = check_provider(&members, &plan, &mut table, &mut prober);
+        assert_eq!(report.axes_probed(), 0);
+        assert!(prober.calls.is_empty());
+    }
+
+    #[test]
+    fn task_axes_apply_inclusion_filters_and_the_own_timeout() {
+        // Паритет execute:157-181 — фильтр ВКЛЮЧЕНИЯ (член зондируется,
+        // только если имя матчит ХОТЯ БЫ ОДНО выражение; частичный
+        // RE2-матчинг — паритет `regexp2.MatchString`); таймаут —
+        // собственный провайдер (задачи его не переопределяют, :181).
+        let mut plan = ProviderHealth::new("", None, false, 0, 7, true);
+        plan.register_task("http://task", provider_ranges("204"), "a`c", 60);
+        let members = vec![
+            "a1".to_owned(),
+            "b2".to_owned(),
+            "c3".to_owned(),
+            "d4".to_owned(),
+        ];
+        let mut prober = ScriptedProber {
+            outcomes: Vec::new(),
+            calls: Vec::new(),
+        };
+        let mut table = MemberHealthTable::new();
+        let report = check_provider(&members, &plan, &mut table, &mut prober);
+        // Only a1 + c3 (частичный RE2-матч «a»/«c» в именах).
+        assert_eq!(
+            prober.calls,
+            vec![
+                ("a1".to_owned(), "http://task".to_owned(), 7_000),
+                ("c3".to_owned(), "http://task".to_owned(), 7_000),
+            ]
+        );
+        assert_eq!(report.axes_probed(), 1);
+        assert_eq!(report.members_probed(), 2);
+    }
+
+    #[test]
+    fn task_axes_probe_in_sorted_url_order() {
+        // D-54: оси — сортировка по URL (эталонная карта `extra`
+        // недетерминирована; оси независимы — итог тот же).
+        let mut plan = ProviderHealth::new("", None, false, 0, 0, true);
+        plan.register_task("http://z", None, "", 60);
+        plan.register_task("http://a", None, "", 60);
+        let members = vec!["m".to_owned()];
+        let mut prober = ScriptedProber {
+            outcomes: Vec::new(),
+            calls: Vec::new(),
+        };
+        let mut table = MemberHealthTable::new();
+        let report = check_provider(&members, &plan, &mut table, &mut prober);
+        assert_eq!(
+            prober.calls,
+            vec![
+                ("m".to_owned(), "http://a".to_owned(), 5_000),
+                ("m".to_owned(), "http://z".to_owned(), 5_000),
+            ]
+        );
+        assert_eq!(report.axes_probed(), 2);
+        assert_eq!(report.members_probed(), 2);
+    }
+
+    #[test]
+    fn task_ranges_stay_per_axis() {
+        // Per-URL оси независимы: 204 вне базовых «200» (базовая ось
+        // мертва), но внутри диапазонов задачи «204» (ось задачи
+        // жива) — паритет записи per-URL (health.rs record).
+        let mut plan =
+            ProviderHealth::new("http://base", provider_ranges("200"), false, 0, 0, true);
+        plan.register_task("http://task", provider_ranges("204"), "", 60);
+        let members = vec!["m".to_owned()];
+        let mut prober = ScriptedProber {
+            outcomes: vec![(
+                "m",
+                ProbeOutcome::Alive {
+                    delay_ms: 10,
+                    status: Some(204),
+                },
+            )],
+            calls: Vec::new(),
+        };
+        let mut table = MemberHealthTable::new();
+        let report = check_provider(&members, &plan, &mut table, &mut prober);
+        assert_eq!(report.axes_probed(), 2);
+        assert!(
+            !table
+                .get("m")
+                .expect("recorded")
+                .alive_for_test_url("http://base")
+        );
+        assert!(
+            table
+                .get("m")
+                .expect("recorded")
+                .alive_for_test_url("http://task")
+        );
+    }
+
+    #[test]
+    fn task_with_uncompilable_filter_probes_every_member() {
+        // Защитный путь: сегмент вне RE2-подмножества не компилируется
+        // → фильтр отсутствует → зондируются все члены. В реальном
+        // потоке невозможно — build_groups компилирует ту же строку
+        // фильтра fail-closed (прецедент [`expand_use_members`]).
+        let mut plan = ProviderHealth::new("", None, false, 0, 0, true);
+        plan.register_task("http://task", None, "(?im)x", 60);
+        let members = vec!["a1".to_owned(), "b2".to_owned()];
+        let mut prober = ScriptedProber {
+            outcomes: Vec::new(),
+            calls: Vec::new(),
+        };
+        let mut table = MemberHealthTable::new();
+        let report = check_provider(&members, &plan, &mut table, &mut prober);
+        assert_eq!(prober.calls.len(), 2);
+        assert_eq!(report.axes_probed(), 1);
+        assert_eq!(report.members_probed(), 2);
     }
 
     // -- (5) determinism (D-54) ----------------------------------------------

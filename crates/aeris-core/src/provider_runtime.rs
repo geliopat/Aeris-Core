@@ -117,8 +117,8 @@ use aeris_reload::{
 };
 use aeris_routing::geodata::{GeoIpIndexSet, GeoSiteIndexSet, Mmdb};
 use aeris_routing::{
-    CompiledProvider, GeoData, GroupSet, RuleBehavior, RuleChain, RuleFormat, RuleProviderSet,
-    compile_inline_provider, compile_provider,
+    CompiledProvider, GeoData, GroupSet, ProviderHealth, RuleBehavior, RuleChain, RuleFormat,
+    RuleProviderSet, compile_inline_provider, compile_provider,
 };
 use serde_json::Value;
 
@@ -721,9 +721,14 @@ impl ProviderRuntime {
         assembly::expand_use_members(&mut specs, doc, &mappings);
         let groups = GroupSet::compile(&specs)
             .map_err(|error| ProviderRuntimeError::Rebuild(AssemblyError::GroupCompile(error)))?;
+        // M-11 (срез 13): планы хелсчека провайдеров — ПОСЛЕ
+        // компиляции (expected-status групп провалидирован).
+        let provider_health =
+            assembly::build_provider_health(doc, &specs).map_err(ProviderRuntimeError::Rebuild)?;
         Ok(BoundRouting {
             chain,
             groups,
+            provider_health,
             warnings,
             deferred_group_fields: deferred_fields,
             outcomes: outcomes.to_vec(),
@@ -787,6 +792,10 @@ pub struct ProviderOutcome {
 pub struct BoundRouting {
     chain: RuleChain,
     groups: GroupSet,
+    /// M-11 (срез 13): планы хелсчека провайдеров (собственные
+    /// настройки + реестры протакированных задач; [`BoundRouting::
+    /// provider_health`]).
+    provider_health: BTreeMap<String, ProviderHealth>,
     warnings: Vec<AssemblyWarning>,
     deferred_group_fields: Vec<DeferredGroupField>,
     outcomes: Vec<ProviderOutcome>,
@@ -804,6 +813,7 @@ impl BoundRouting {
         Self {
             chain,
             groups,
+            provider_health: BTreeMap::new(),
             warnings: Vec::new(),
             deferred_group_fields: Vec::new(),
             outcomes: Vec::new(),
@@ -820,6 +830,14 @@ impl BoundRouting {
     /// connection-mapping boundary).
     pub fn groups(&self) -> &GroupSet {
         &self.groups
+    }
+
+    /// The provider health-check plans (M-11, срез 13): own settings +
+    /// pass-through task registries (aeris-core
+    /// `assembly::build_provider_health`), keyed by sorted provider
+    /// name.
+    pub fn provider_health(&self) -> &BTreeMap<String, ProviderHealth> {
+        &self.provider_health
     }
 
     /// The warnings in deterministic order: remaining vehicle deferrals

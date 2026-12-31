@@ -111,6 +111,7 @@ mod health;
 mod matcher;
 mod metadata;
 mod provider;
+mod provider_health;
 pub mod psl;
 mod rule;
 
@@ -135,4 +136,5 @@ pub use provider::{
     CompiledProvider, ProviderError, ProviderStats, RuleBehavior, RuleBehaviorError, RuleFormat,
     RuleFormatError, RuleProviderSet, compile_inline_provider, compile_provider,
 };
+pub use provider_health::{ProviderHealth, ProviderHealthTask};
 pub use rule::{CidrPrefix, ParseError, Rule};
