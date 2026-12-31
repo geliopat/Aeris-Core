@@ -4405,6 +4405,13 @@ Core CI подтвердил 61 тест, включая IPv6, проверку 
   комментарии кода (`aeris-ipc/contract.rs`, подсказка
   `aeris-cli/doctor.rs`). Исторические записи (секция D-27, журналы
   этапов 10/11) сохранены без правок.
+- **Уточнение объёма (M-20, аудит-матрица 31.12):** утверждение о
+  полноте переименования действовало для репозитория Aeris-Core;
+  GUI-репозитории (`Aeris`, `Aeris-Resources`) не обновлялись с
+  20.12 и сохраняли старое имя `AerisCore` (AGENTS.md,
+  `.codex/agents/system.toml`, `security.toml`, `architect.toml`).
+  Синхронизированы с D-62 31.12 (M-20): `AerisSvc` во всех
+  перечисленных файлах обоих GUI-репозиториев.
 - DECISIONS: D-62 (реестр + секция). Гейты: fmt=0;
   clippy -D warnings=0; test --locked — 0 failed; check_docs=0;
   deny=0.
