@@ -244,13 +244,17 @@ impl WireGuardSession {
     /// Resolve the node endpoint, bind a UDP socket and build the
     /// session (DNS like the one-shot `handshake()` path: first
     /// candidate wins).
-    pub async fn connect(spec: &WireGuardNodeSpec) -> Result<Self, WireGuardConnectError> {
+    pub async fn connect(
+        spec: &WireGuardNodeSpec,
+        node_resolver: Option<&crate::NodeResolver>,
+    ) -> Result<Self, WireGuardConnectError> {
         let addrs = super::resolve_endpoint(
             &spec.config.server,
             spec.config.port,
             spec.dial.ip_version,
             spec.remote_dns_resolve,
             &spec.dns,
+            node_resolver,
         )
         .await?;
         // 12-43c N2 (документированный разрыв): WG-поверхность СЕРИЙНА

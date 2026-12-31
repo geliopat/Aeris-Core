@@ -176,7 +176,11 @@ impl FetchDialer for CompositionFetchDialer {
                         Arc::clone(existing)
                     } else {
                         let built = Arc::new(
-                            SmuxDialer::new(&spec, &transport, &tls, &options)
+                            // M-15б-2б: фетч-путь (провайдерские подписки) —
+                            // шов НЕ проведён (у `CompositionFetchDialer` нет
+                            // dns-политика-контекста); системный путь.
+                            // Паритет-остаток (TUN data-path — M-15б-2б).
+                            SmuxDialer::new(&spec, &transport, &tls, &options, None)
                                 .map_err(|err| io::Error::other(err.to_string()))?,
                         );
                         // Дисциплина гонки: второй вставивший
@@ -189,7 +193,9 @@ impl FetchDialer for CompositionFetchDialer {
                 return Ok(fetch_pipe(reader, writer));
             }
             // The node session (C.7d4b: connect → split → pump).
-            let session = connect_node(&spec, &transport, tls)
+            // M-15б-2б: фетч-путь — шов НЕ проведён (системный путь;
+            // паритет-остаток — TUN data-path).
+            let session = connect_node(&spec, &transport, tls, None)
                 .await
                 .map_err(|err| io::Error::other(err.to_string()))?;
             let (reader, writer) = session.split();

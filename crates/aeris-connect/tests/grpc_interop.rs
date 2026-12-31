@@ -277,7 +277,7 @@ async fn vless_grpc_against_real_xray() {
 
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, tls),
+        connect_node(&spec, &transport, tls, None),
     )
     .await
     .expect("connect timeout")
@@ -528,7 +528,7 @@ async fn vless_grpc_custom_service_name_via_opts() {
 
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, tls),
+        connect_node(&spec, &transport, tls, None),
     )
     .await
     .expect("connect timeout")
@@ -608,7 +608,7 @@ async fn vless_grpc_large_payload_flow_control() {
 
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, tls),
+        connect_node(&spec, &transport, tls, None),
     )
     .await
     .expect("connect timeout")

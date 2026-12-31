@@ -1772,9 +1772,62 @@ Kill Switch (C.5b) и D-51/D-55. Маршрутная преграда (C.7d)
     порядок ветвей: `remote-dns` → литерал → шов → система);
     построение в `tun_direction` (3a3 — клон-инъекции + свой
     кэш + гейт `dns.enable`).
-  - M-15б-2б (следующий под-срез): шов-замыкание в aeris-
-    connect (vless-семейство `resolve_server` + XHTTP-транспорт)
-    — выбор семейства с параметром (IpVersion) — поверхность.
+  - M-15б-2б — РЕАЛИЗОВАН (запись ниже; XHTTP-транспорт из
+    первоначальной формулировки ВЫЕДЕН: находка инвентаризации —
+    XHTTP НЕ прод-путь).
+- **M-15б-2б (срез 15) — РЕАЛИЗОВАН** (решения владельца
+  31.12: шов — замыкание в aeris-connect, паттерн «вызывающая
+  сторона» как tls/транспорт; дефолт = системное поведение;
+  тип шва — СПИСОК адресов, семейная фильтрация
+  `prefer.select` на вызывающей стороне; блокирующий — через
+  `spawn_blocking`).
+  - `aeris_connect::NodeResolver` — тип шва (`Arc<dyn Fn(&str,
+    u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>`);
+    `resolve_server_with` — порядок ветвей: литерал → шов →
+    система; фильтр семьи — НАД всеми ветвями (паритет
+    `LookupIP*WithResolver`: фильтрация после lookup); пустой
+    список шва — честный отказ `ErrorNoIpAddress` (dialer.go:
+    226-227), БЕЗ тихого фолбэка. Проводка: `dial_transport` /
+    `dial_mkcp` / `dial_node_stream` → `connect_node` /
+    `connect_node_udp` / `connect_node_xudp`.
+  - `SmuxDialer::new` (резолв СВОЕГО сервера) + `new_cascade`
+    (резолв сервера НЕСУЩЕГО через `connect_node`; внешняя нода
+    едет через `connect_node_carried` — без резолва): шов —
+    клон в `'static`-фабрику пула (пул зовёт фабрику многократно).
+  - WG: `resolve_endpoint` — параметр шва (порядок ветвей:
+    литерал → remote-dns → шов → система); `WireGuardSession::
+    connect` — проводка (начальный резолв сессии); `handshake`
+    (интероп-стенд, не прод) — `None`.
+  - `dns_runtime`: трейт `NodeResolver` + дефолт-метод
+    `resolve_node_addrs` (обёртка `resolve_node_addr` →
+    `vec![addr]` — нефлейшинг для имплементаторов с
+    детерминированной одиночной семантикой); `PolicyProxyResolver`
+    оверрайдит честным списком (hosts → A → AAAA); трейт-объект
+    НЕ унифицирован с швом aeris-connect (разные поверхности —
+    решение владельца 31.12).
+  - `tun_direction`: closure-шов из ТОГО ЖЕ трейт-объекта в оба
+    `VlessTunDialer::new` (главный + роутерный диалер);
+    `WgLeg::connect` — обёртка трейта в шов для начального
+    резолва (пере-резолв — уже на трейте 2а); `tun_wg`
+    (standalone CLI-мост) — `None` (без контекста DNS-политики).
+  - Находки инвентаризации (вынесены владельцу, НЕ починены
+    молча): (1) XHTTP — НЕ прод-путь (`dial_transport` отсекает
+    `XHttp` → `Unsupported`; `connect_xhttp` — отдельная, в
+    `tun_bridge` НЕ вызывается; только диагностика); (2)
+    отложенные протоколы (vmess/trojan/ss/anytls/hysteria2/tuic)
+    — диал-функции в aeris-connect ЕСТЬ, но прод-TUN-диалер
+    обслуживает ТОЛЬКО vless + WG (`node_composition`) →
+    паритет-остаток (шов им передан как `None` — форма прежняя);
+    (3) carried-путь (`connect_node_*_carried`) нод-сервер НЕ
+    резолвит (едет поверх стрим несущего, только SNI) — шва не
+    требует; (4) фетч-путь подписок (`CompositionFetchDialer`) —
+    без dns-политика-контекста → `None` (паритет-остаток).
+  - Тесты (aeris-connect): `resolve_server_with_*` ×5 (порядок
+    ветвей + литерал + пустой список + маппинг ошибки + семейный
+    фильтр); `resolve_endpoint_*` ×3 +
+    `wireguard_session_connect_resolves_endpoint_via_seam`;
+    `smux_new_uuid_gate_precedes_resolver_capture` +
+    `smux_new_cascade_uuid_gates_precede_resolver_capture`.
 
 ### D-66 п.6 — Q6/Q7/Q10/Q11: принятие proxies/rules (срез 12-39)
 

@@ -751,6 +751,10 @@ async fn dial_stream(
         // отклоняет mkcp, гард в [`crate::dial_transport`] —
         // http/h2).
         spec.shadow_tls.as_ref(),
+        // M-15б-2б: отложенный протокол (vmess) — шов нодного резолвера
+        // НЕ проведён (системный путь); паритет-остаток (прод-TUN-диалер
+        // обслуживает vless-семейство + WG).
+        None,
     )
     .await
 }

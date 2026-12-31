@@ -706,6 +706,13 @@ pub struct VlessTunDialer {
     /// держится через точку ожидания (сборка асинхронна — ECH-резолв
     /// может диалиться); `or_insert` сохраняет первый.
     node_tls_cache: Mutex<HashMap<String, Arc<ClientConfig>>>,
+    /// Шов резолва нод-эндпоинтов (M-15б-2б — паритет
+    /// `ProxyServerHostResolver`): замыкание вызывающей стороны (строит
+    /// `tun_direction` из `PolicyProxyResolver`); `None` — системный
+    /// путь (DNS выключен / шов не поставлен). Консумируется ПРЯМЫМ
+    /// vless-диалом + smux-пулами (включая несущее каскада); carried-
+    /// путь нод-сервер НЕ резолвит (шов не нужен).
+    node_resolver: Option<aeris_connect::NodeResolver>,
 }
 
 impl VlessTunDialer {
@@ -718,6 +725,7 @@ impl VlessTunDialer {
         nodes: HashMap<String, NodeSpec>,
         transport: Transport,
         tls: Arc<ClientConfig>,
+        node_resolver: Option<aeris_connect::NodeResolver>,
     ) -> Self {
         Self {
             handle,
@@ -727,6 +735,7 @@ impl VlessTunDialer {
             queue_depth: DEFAULT_QUEUE_DEPTH,
             smux_pools: Mutex::new(HashMap::new()),
             node_tls_cache: Mutex::new(HashMap::new()),
+            node_resolver,
         }
     }
 
@@ -827,8 +836,14 @@ impl VlessTunDialer {
             return Ok(Arc::clone(existing));
         }
         let dialer = Arc::new(
-            SmuxDialer::new(spec, &self.transport, &tls, &options)
-                .map_err(|err| io::Error::other(err.to_string()))?,
+            SmuxDialer::new(
+                spec,
+                &self.transport,
+                &tls,
+                &options,
+                self.node_resolver.as_ref(),
+            )
+            .map_err(|err| io::Error::other(err.to_string()))?,
         );
         // Дисциплина гонки: второй вставивший сохраняет ПЕРВЫЙ;
         // проигравший пул дропается здесь (Client::drop закрывает
@@ -896,6 +911,7 @@ impl VlessTunDialer {
                 &tls_outer,
                 &tls_carrier,
                 &options,
+                self.node_resolver.as_ref(),
             )
             .map_err(|err| io::Error::other(err.to_string()))?,
         );
@@ -1051,7 +1067,12 @@ impl VlessTunDialer {
         if spec.xudp {
             let session = self
                 .handle
-                .block_on(connect_node_xudp(&spec, &self.transport, tls))
+                .block_on(connect_node_xudp(
+                    &spec,
+                    &self.transport,
+                    tls,
+                    self.node_resolver.as_ref(),
+                ))
                 .map_err(|err| io::Error::other(err.to_string()))?;
             let (reader, writer) = session.split();
             let (bridge, uplink_task, downlink_task) =
@@ -1061,7 +1082,12 @@ impl VlessTunDialer {
         }
         let session = self
             .handle
-            .block_on(connect_node_udp(&spec, &self.transport, tls))
+            .block_on(connect_node_udp(
+                &spec,
+                &self.transport,
+                tls,
+                self.node_resolver.as_ref(),
+            ))
             .map_err(|err| io::Error::other(err.to_string()))?;
         let (reader, writer) = session.split();
         let (bridge, uplink_task, downlink_task) =
@@ -1115,7 +1141,12 @@ impl VlessTunDialer {
         let tls = self.tls_for(proxy, &spec)?;
         let session = self
             .handle
-            .block_on(connect_node(&spec, &self.transport, tls))
+            .block_on(connect_node(
+                &spec,
+                &self.transport,
+                tls,
+                self.node_resolver.as_ref(),
+            ))
             .map_err(|err| io::Error::other(err.to_string()))?;
         let (reader, writer) = session.split();
         let (carrier, uplink_task, downlink_task) =
@@ -1278,7 +1309,12 @@ impl ProxyDialer for VlessTunDialer {
         let tls = self.tls_for(proxy, &spec)?;
         let session = self
             .handle
-            .block_on(connect_node(&spec, &self.transport, tls))
+            .block_on(connect_node(
+                &spec,
+                &self.transport,
+                tls,
+                self.node_resolver.as_ref(),
+            ))
             .map_err(|err| io::Error::other(err.to_string()))?;
         let (reader, writer) = session.split();
         let (bridge, uplink_task, downlink_task) =
@@ -1316,7 +1352,12 @@ impl ProxyDialer for VlessTunDialer {
         if spec.xudp {
             let session = self
                 .handle
-                .block_on(connect_node_xudp(&spec, &self.transport, tls))
+                .block_on(connect_node_xudp(
+                    &spec,
+                    &self.transport,
+                    tls,
+                    self.node_resolver.as_ref(),
+                ))
                 .map_err(|err| io::Error::other(err.to_string()))?;
             let (reader, writer) = session.split();
             let (bridge, uplink_task, downlink_task) =
@@ -1326,7 +1367,12 @@ impl ProxyDialer for VlessTunDialer {
         }
         let session = self
             .handle
-            .block_on(connect_node_udp(&spec, &self.transport, tls))
+            .block_on(connect_node_udp(
+                &spec,
+                &self.transport,
+                tls,
+                self.node_resolver.as_ref(),
+            ))
             .map_err(|err| io::Error::other(err.to_string()))?;
         let (reader, writer) = session.split();
         let (bridge, uplink_task, downlink_task) =
@@ -1958,8 +2004,8 @@ mod tests {
     ) -> (VlessTunDialer, tokio::runtime::Runtime) {
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         let (transport, tls) = inert_transport_and_tls();
-        let dialer =
-            VlessTunDialer::new(rt.handle().clone(), nodes, transport, tls).with_queue_depth(depth);
+        let dialer = VlessTunDialer::new(rt.handle().clone(), nodes, transport, tls, None)
+            .with_queue_depth(depth);
         (dialer, rt)
     }
 

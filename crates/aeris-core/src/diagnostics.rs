@@ -353,7 +353,8 @@ pub fn run_connect(
             runtime.block_on(async {
                 tokio::time::timeout(
                     std::time::Duration::from_secs(30),
-                    aeris_connect::connect_node(&spec, &transport, tls),
+                    // M-15б-2б: диагностический зонд — системный путь (шов не ставится).
+                    aeris_connect::connect_node(&spec, &transport, tls, None),
                 )
                 .await
                 .map(|res| res.map(|_session| ()))

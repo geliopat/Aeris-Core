@@ -498,37 +498,33 @@ impl crate::dns_pipeline::DirectTargetResolver for PolicyDirectResolver {
 pub trait NodeResolver: Send + Sync {
     /// Адрес нод-эндпоинта (хост + порт).
     fn resolve_node_addr(&self, host: &str, port: u16) -> io::Result<SocketAddr>;
+    /// Полный список адресов хоста (M-15б-2б — поверхность шва
+    /// vless-семейства: выбор семейства/гонка — на стороне вызывающего).
+    /// Дефолт — обёртка одиночного адреса (для имплементаторов с
+    /// детерминированной одиночной семантикой); [`PolicyProxyResolver`]
+    /// оверрайдит честным списком (hosts → A → AAAA).
+    fn resolve_node_addrs(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        self.resolve_node_addr(host, port).map(|addr| vec![addr])
+    }
 }
 
 /// Лимит раскрутки hosts domain→domain (честный отказ на циклы —
 /// договорная граница шва, не тихий no-op).
 const HOSTS_UNWIND_LIMIT: usize = 8;
 
-/// IPv4-приоритет (прецедент ног 12-17-i).
-fn pick_ipv4_first(addrs: &[IpAddr]) -> Option<IpAddr> {
-    addrs
-        .iter()
-        .copied()
-        .find(|ip| ip.is_ipv4())
-        .or_else(|| addrs.first().copied())
-}
-
-/// Системный путь (паритет resolver.go:165-174: резолвер непригоден →
-/// литерал → SYSTEM). Блокирующий std IO — легален только на потоке
-/// вызывающей стороны (прецедент `carrier_dialer::resolve_peer_ip`).
-fn system_node_addr(host: &str, port: u16) -> io::Result<SocketAddr> {
+/// Системный путь (ПОЛНЫЙ список; паритет resolver.go:165-174:
+/// резолвер непригоден → литерал → SYSTEM). Блокирующий std IO —
+/// легален только на потоке вызывающей стороны (прецедент
+/// `carrier_dialer::resolve_peer_ip`).
+fn system_node_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
-    addrs
-        .iter()
-        .copied()
-        .find(|addr| addr.is_ipv4())
-        .or_else(|| addrs.first().copied())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "the node endpoint host resolved to nothing",
-            )
-        })
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "the node endpoint host resolved to nothing",
+        ));
+    }
+    Ok(addrs)
 }
 
 /// Прод-адаптер нодного резолвера (M-15б-2a — паритет
@@ -621,31 +617,47 @@ impl PolicyProxyResolver {
 
 impl NodeResolver for PolicyProxyResolver {
     fn resolve_node_addr(&self, host: &str, port: u16) -> io::Result<SocketAddr> {
+        // Полный список + IPv4-приоритет (прецедент ног 12-17-i) — DRY:
+        // единственный источник истины — [`Self::resolve_node_addrs`].
+        let addrs = self.resolve_node_addrs(host, port)?;
+        addrs
+            .iter()
+            .find(|addr| addr.is_ipv4())
+            .copied()
+            .or_else(|| addrs.first().copied())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "the node endpoint host resolved to nothing",
+                )
+            })
+    }
+
+    fn resolve_node_addrs(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         // Литерал — без сети (паритет resolver.go:169-172).
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(SocketAddr::new(ip, port));
+            return Ok(vec![SocketAddr::new(ip, port)]);
         }
         let mut guard = self
             .resolver
             .lock()
             .map_err(|_| io::Error::other("the node resolver lock is poisoned"))?;
         // hosts-слой ПЕРВЫМ (паритет resolver.go:156-158 —
-        // `DefaultHosts.Search` до резолвера): IP-значение — ответ
-        // целиком; domain→domain — раскрутка (лимит хопов — честный
-        // отказ на циклы).
+        // `DefaultHosts.Search` до резолвера): IP-значения — ответ
+        // ЦЕЛИКОМ (полный список); domain→domain — раскрутка (лимит
+        // хопов — честный отказ на циклы).
         let mut name = host.to_owned();
         let mut hops = 0usize;
         let plan = loop {
             match self.plan_for(&name) {
                 ResolutionPlan::Hosts(ips) => {
-                    return pick_ipv4_first(&ips)
-                        .map(|ip| SocketAddr::new(ip, port))
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::AddrNotAvailable,
-                                "the node resolver: the hosts entry carried no address",
-                            )
-                        });
+                    if ips.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrNotAvailable,
+                            "the node resolver: the hosts entry carried no address",
+                        ));
+                    }
+                    return Ok(ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect());
                 }
                 ResolutionPlan::HostsDomain(target) => {
                     hops += 1;
@@ -666,25 +678,27 @@ impl NodeResolver for PolicyProxyResolver {
             && endpoints.is_empty()
             && fallback.is_empty()
         {
-            return system_node_addr(&name, port);
+            return system_node_addrs(&name, port);
         }
-        // A прежде (IPv4-приоритет — нога 12-17-i); при NODATA — AAAA
-        // (прецедент [`PolicyDirectResolver`]).
+        // A прежде (полный список); при NODATA — AAAA (прецедент
+        // [`PolicyDirectResolver`]).
         for qtype in [Qtype::A, Qtype::Aaaa] {
             let Ok(response) = guard.resolve(&plan, &name, qtype) else {
                 continue;
             };
-            if let Some(ip) = response
+            let addrs: Vec<SocketAddr> = response
                 .answers
                 .iter()
                 .filter_map(|record| match (&record.data, qtype) {
-                    (RecordData::A(v4), Qtype::A) => Some(IpAddr::V4(*v4)),
-                    (RecordData::Aaaa(v6), Qtype::Aaaa) => Some(IpAddr::V6(*v6)),
+                    (RecordData::A(v4), Qtype::A) => Some(SocketAddr::new(IpAddr::V4(*v4), port)),
+                    (RecordData::Aaaa(v6), Qtype::Aaaa) => {
+                        Some(SocketAddr::new(IpAddr::V6(*v6), port))
+                    }
                     _ => None,
                 })
-                .next()
-            {
-                return Ok(SocketAddr::new(ip, port));
+                .collect();
+            if !addrs.is_empty() {
+                return Ok(addrs);
             }
         }
         Err(io::Error::other("the node resolver answered no address"))

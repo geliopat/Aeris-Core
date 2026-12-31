@@ -217,7 +217,10 @@ impl<D: TunDevice> WgTunnel<D> {
         device: D,
         config: WgTunnelConfig,
     ) -> Result<Self, WireGuardConnectError> {
-        let session = WireGuardSession::connect(spec).await?;
+        // M-15б-2б: standalone CLI-мост (tun_wg_command) — системный
+        // путь (без контекста DNS-политики; прод-WG путь — `WgLeg`, там
+        // шов проведён). Зеркало one-shot `handshake()`-пути.
+        let session = WireGuardSession::connect(spec, None).await?;
         Self::new(session, device, config)
     }
 

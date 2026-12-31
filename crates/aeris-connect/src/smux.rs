@@ -138,8 +138,8 @@ use aeris_vless::client::{VlessRequestConfig, VlessSession, VlessTarget, connect
 
 use crate::TransportStream;
 use crate::{
-    ConnectError, NodeSpec, TargetSpec, apply_node_encryption, basic_dial, connect_node,
-    connect_node_carried, dial_node_stream, parse_account_id, target_address,
+    ConnectError, NodeResolver, NodeSpec, TargetSpec, apply_node_encryption, basic_dial,
+    connect_node, connect_node_carried, dial_node_stream, parse_account_id, target_address,
 };
 
 /// ёмкость мостовых duplex-каналов underlying-адаптера (пары
@@ -572,6 +572,7 @@ impl SmuxDialer {
         transport: &aeris_transport::Transport,
         tls: &Arc<rustls::ClientConfig>,
         options: &SmuxOptions,
+        node_resolver: Option<&NodeResolver>,
     ) -> Result<Self, ConnectError> {
         let account_id = parse_account_id(&spec.uuid)?;
         // PLACEHOLDER-цель VLESS-запроса underlying-сессии (константа —
@@ -580,11 +581,15 @@ impl SmuxDialer {
         let factory_spec = spec.clone();
         let factory_transport = transport.clone();
         let factory_tls = Arc::clone(tls);
+        // M-15б-2б: шов нодного резолвера — КЛОН в `'static`-фабрику
+        // (пул зовёт фабрику многократно; паритет `ProxyServerHostResolver`).
+        let factory_resolver = node_resolver.cloned();
         let factory =
             move |deadline: Duration| -> aeris_singmux::session::BoxStreamFuture<'static> {
                 let spec = factory_spec.clone();
                 let transport = factory_transport.clone();
                 let tls = Arc::clone(&factory_tls);
+                let resolver = factory_resolver.clone();
                 // Копия цели ДО `async move` — иначе блок выносил бы
                 // `placeholder` из окружения замыкания (делал бы его
                 // FnOnce вместо Fn).
@@ -593,7 +598,7 @@ impl SmuxDialer {
                     // Дедлайн паритета TCPTimeout на весь диал
                     // underlying-сессии (транспорт + VLESS-заголовок).
                     let session = tokio::time::timeout(deadline, async {
-                        let stream = dial_node_stream(&spec, &transport, &tls)
+                        let stream = dial_node_stream(&spec, &transport, &tls, resolver.as_ref())
                             .await
                             .map_err(|err| io::Error::other(err.to_string()))?;
                         // 12-49C P5: шифрование ПОВЕРХ результата
@@ -691,6 +696,7 @@ impl SmuxDialer {
         tls_outer: &Arc<rustls::ClientConfig>,
         tls_carrier: &Arc<rustls::ClientConfig>,
         options: &SmuxOptions,
+        node_resolver: Option<&NodeResolver>,
     ) -> Result<Self, ConnectError> {
         // Fail-fast валидация uuid обеих нод (зеркало [`Self::new`]:
         // отказ сборки — на конструкторе, не на первом диале).
@@ -710,6 +716,9 @@ impl SmuxDialer {
         let factory_transport = transport.clone();
         let factory_tls_outer = Arc::clone(tls_outer);
         let factory_tls_carrier = Arc::clone(tls_carrier);
+        // M-15б-2б: шов нодного резолвера — для диала НЕСУЩЕГО
+        // (внешняя нода едет через `connect_node_carried` — без резолва).
+        let factory_resolver = node_resolver.cloned();
         let factory =
             move |deadline: Duration| -> aeris_singmux::session::BoxStreamFuture<'static> {
                 let outer_spec = factory_outer.clone();
@@ -717,15 +726,17 @@ impl SmuxDialer {
                 let transport = factory_transport.clone();
                 let tls_outer = Arc::clone(&factory_tls_outer);
                 let tls_carrier = Arc::clone(&factory_tls_carrier);
+                let resolver = factory_resolver.clone();
                 Box::pin(async move {
                     // Дедлайн паритета TCPTimeout на весь цепочный
                     // диал underlying-сессии.
                     let stream = tokio::time::timeout(deadline, async {
                         // 1. PLAIN-диал несущего (стек ноды-несущего;
                         //    таргет = эндпоинт внешней ноды — запечён).
-                        let carrier_session = connect_node(&carrier_spec, &transport, tls_carrier)
-                            .await
-                            .map_err(|err| io::Error::other(err.to_string()))?;
+                        let carrier_session =
+                            connect_node(&carrier_spec, &transport, tls_carrier, resolver.as_ref())
+                                .await
+                                .map_err(|err| io::Error::other(err.to_string()))?;
                         // 2. Сессия несущего как CarriedStream (мостовой
                         //    адаптер — Why-мост док-модуля: многошаговые
                         //    будущие VLESS-половин).
@@ -1258,5 +1269,127 @@ mod tests {
             target.port,
             aeris_singmux::protocol::SESSION_PLACEHOLDER_PORT
         );
+    }
+
+    // -- M-15б-2б: шов нодного резолвера в конструкторах пула ------------
+
+    /// Фикстуры шва (транспорт + инертный TLS + опции блока):
+    /// конструкторы пула шов консумируют ЗАХВАТОМ в фабрику (на
+    /// диале), на конструкторе — только uuid-гейты.
+    fn seam_fixtures() -> (
+        aeris_transport::Transport,
+        Arc<rustls::ClientConfig>,
+        SmuxOptions,
+    ) {
+        let transport = aeris_transport::Transport::new(aeris_transport::Settings::default())
+            .expect("транспорт по умолчанию");
+        let tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("безопасные версии протоколов")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        );
+        let options = SmuxOptions::from_proxy(&proxy_map(json!({
+            "smux": {"enabled": true},
+        })))
+        .expect("слабые формы")
+        .expect("блок присутствует");
+        (transport, tls, options)
+    }
+
+    /// Извлечение ошибки без требования `Debug` у успеха (дом пула
+    /// `SmuxDialer` отладку не имплементит).
+    fn expect_dialer_err(result: Result<SmuxDialer, ConnectError>, context: &str) -> ConnectError {
+        match result {
+            Err(err) => err,
+            Ok(_) => panic!("{context}"),
+        }
+    }
+
+    fn seam_node_spec(uuid: &str) -> NodeSpec {
+        NodeSpec::from_proxy_json(
+            &json!({
+                "uuid": uuid,
+                "server": "node.example",
+                "port": 443,
+                "tls": true,
+            }),
+            TargetSpec {
+                host: "127.0.0.1".to_owned(),
+                port: 80,
+            },
+        )
+        .expect("спека ноды")
+    }
+
+    /// M-15б-2б: шов НЕ меняет порядок fail-fast сборки — uuid-гейт
+    /// ПЕРВЫМ (шов консумируется фабрикой на диале, не конструктором).
+    #[test]
+    fn smux_new_uuid_gate_precedes_resolver_capture() {
+        let (transport, tls, options) = seam_fixtures();
+        let resolver: NodeResolver = Arc::new(|_host: &str, _port: u16| Ok(Vec::new()));
+        // Мусорный uuid + шов → InvalidUuid (гейт — до захвата шва).
+        let bad = seam_node_spec("not-a-uuid");
+        let err = expect_dialer_err(
+            SmuxDialer::new(&bad, &transport, &tls, &options, Some(&resolver)),
+            "uuid-гейт — первым",
+        );
+        assert!(matches!(err, ConnectError::InvalidUuid));
+        // Валидная нода + шов → пул собирается (фабрика зывается на диале).
+        let good = seam_node_spec("11223344-5566-7788-9900-aabbccddeeff");
+        SmuxDialer::new(&good, &transport, &tls, &options, Some(&resolver))
+            .expect("сборка пула с швом");
+    }
+
+    /// M-15б-2б: каскадный конструктор — валидация uuid ОБЕИХ нод —
+    /// до захвата шва (зеркало [`SmuxDialer::new`]).
+    #[test]
+    fn smux_new_cascade_uuid_gates_precede_resolver_capture() {
+        let (transport, tls, options) = seam_fixtures();
+        let resolver: NodeResolver = Arc::new(|_host: &str, _port: u16| Ok(Vec::new()));
+        let bad = seam_node_spec("not-a-uuid");
+        let good = seam_node_spec("11223344-5566-7788-9900-aabbccddeeff");
+        // Мусорная ВНЕШНЯЯ нода — гейт первой.
+        let err = expect_dialer_err(
+            SmuxDialer::new_cascade(
+                &bad,
+                &good,
+                &transport,
+                &tls,
+                &tls,
+                &options,
+                Some(&resolver),
+            ),
+            "uuid-гейт внешней — первым",
+        );
+        assert!(matches!(err, ConnectError::InvalidUuid));
+        // Мусорное НЕСУЩЕЕ — второй гейт.
+        let err = expect_dialer_err(
+            SmuxDialer::new_cascade(
+                &good,
+                &bad,
+                &transport,
+                &tls,
+                &tls,
+                &options,
+                Some(&resolver),
+            ),
+            "uuid-гейт несущего",
+        );
+        assert!(matches!(err, ConnectError::InvalidUuid));
+        // Обе валидны + шов → каскадный пул собирается.
+        SmuxDialer::new_cascade(
+            &good,
+            &good,
+            &transport,
+            &tls,
+            &tls,
+            &options,
+            Some(&resolver),
+        )
+        .expect("сборка каскадного пула с швом");
     }
 }

@@ -1227,6 +1227,18 @@ fn parse_account_id(uuid: &str) -> Result<[u8; 16], ConnectError> {
     Ok(*parsed.as_bytes())
 }
 
+/// Шов резолва нод-эндпоинтов (M-15б-2б — паритет
+/// `ProxyServerHostResolver` @ executor.go:290-294 + resolver.go:614-622):
+/// замыкание вызывающей стороны (адаптер `PolicyProxyResolver`
+/// aeris-core — прецедент «TLS/транспорт — вызывающая сторона»).
+/// Возвращает ПОЛНЫЙ список адресов хоста (предпочтение семейства
+/// `IpVersion::select` применяет вызывающая сторона — паритет
+/// `LookupIP*WithResolver`: фильтрация семьи после lookup);
+/// БЛОКИРУЮЩИЙ — вызов идёт через `spawn_blocking` (дом-граница
+/// прецедент ECH/bootstrap A4.4). `None` — системный путь (форма
+/// прежняя: DNS выключен / шов не поставлен).
+pub type NodeResolver = Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
+
 /// Resolve the node server host to all its [`SocketAddr`]s, in resolver
 /// order, filtered/reordered by the node IP-version preference (C7
 /// 12-40c — parity `component/dialer`: `WithOnlySingleStack` constrains
@@ -1244,9 +1256,33 @@ async fn resolve_server(
     port: u16,
     prefer: basic_dial::IpVersion,
 ) -> Result<Vec<SocketAddr>, ConnectError> {
-    // An IP literal needs no DNS.
+    resolve_server_with(host, port, prefer, None).await
+}
+
+/// Резолв с швом (M-15б-2б): литерал → short-circuit; шов — список
+/// адресов через `spawn_blocking` (паритет `ProxyServerHostResolver` —
+/// замыкание вызывающей стороны); иначе — системный `lookup_host`.
+/// Предпочтение семейства (`prefer.select`) — НАД всеми ветвями
+/// (паритет `LookupIP*WithResolver`: фильтрация семьи после lookup).
+async fn resolve_server_with(
+    host: &str,
+    port: u16,
+    prefer: basic_dial::IpVersion,
+    seam: Option<&NodeResolver>,
+) -> Result<Vec<SocketAddr>, ConnectError> {
     let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
+    } else if let Some(resolver) = seam {
+        let resolver = Arc::clone(resolver);
+        let host = host.to_owned();
+        let resolved = tokio::task::spawn_blocking(move || resolver(&host, port))
+            .await
+            .map_err(|_| ConnectError::Resolve(std::io::ErrorKind::Other))?
+            .map_err(|err| ConnectError::Resolve(err.kind()))?;
+        if resolved.is_empty() {
+            return Err(ConnectError::Resolve(std::io::ErrorKind::NotFound));
+        }
+        resolved
     } else {
         let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
             .await
@@ -2339,6 +2375,7 @@ pub(crate) async fn dial_transport(
     tls: &Arc<ClientConfig>,
     upgrade: TransportUpgrade<'_>,
     shadow_tls: Option<&aeris_shadowtls_core::Spec>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<TransportStream, ConnectError> {
     // mKCP — единственный UDP-транспорт поверхности: свой диал-путь
     // (UDP → KCP → TLS сверх; оркл `vmess.go dialContext`), отдельный от
@@ -2349,7 +2386,17 @@ pub(crate) async fn dial_transport(
             .mkcp
             .as_ref()
             .ok_or(ConnectError::Unsupported("mkcp params (network=mkcp)"))?;
-        return dial_mkcp(transport, server, port, dial.ip_version, cfg, tls_sni, tls).await;
+        return dial_mkcp(
+            transport,
+            server,
+            port,
+            dial.ip_version,
+            cfg,
+            tls_sni,
+            tls,
+            node_resolver,
+        )
+        .await;
     }
     // A7-3 гард: shadow-tls v2 фрейминг определён для TCP-семейства
     // (tcp/ws/grpc — оркл-ветки аддонов trojan.go); прочие сети у
@@ -2369,7 +2416,7 @@ pub(crate) async fn dial_transport(
     // цикл адресов (единый хелпер: инертный — `connect_tcp`, привязанный —
     // `connect_tcp_bound`, `tfo` — отложенный `connect_tcp_tfo`; учёт
     // capacity/таймаутов одинаков).
-    let addrs = resolve_server(server, port, dial.ip_version).await?;
+    let addrs = resolve_server_with(server, port, dial.ip_version, node_resolver).await?;
     let bind_index = basic_dial::resolve_bind_index(dial)?;
     // 12-43c N2: гонка/серийный диал адресов (гейт `tcp-concurrent` —
     // [`dial_policy`]); апгрейды/хендшейки после ПОБЕДИТЕЛЯ (эталон
@@ -2495,6 +2542,12 @@ pub(crate) async fn dial_transport(
 /// Dual-stack: адрес за адресом; транспортная ошибка — к следующему
 /// адресу, протокольная/конфигурационная — авторитетна (прецедент
 /// `dial_transport`).
+// 8 аргументов: диал-тройка (транспорт/хост/порт) + семья + KCP-конфиг
+// + TLS-пара + шов нодного резолвера (M-15б-2б — паритет
+// `ProxyServerHostResolver`); структурная свёртка в параметры
+// диал-фазы отложена за пределами подреза; прецедент `#[allow]` —
+// `dial_transport` выше (aeris-tun/tcp_session, aeris-tuic/wire).
+#[allow(clippy::too_many_arguments)]
 async fn dial_mkcp(
     transport: &Transport,
     server: &str,
@@ -2503,8 +2556,9 @@ async fn dial_mkcp(
     cfg: &aeris_kcp::MkcpConfig,
     tls_sni: ServerName<'static>,
     tls: &Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<TransportStream, ConnectError> {
-    let addrs = resolve_server(server, port, prefer).await?;
+    let addrs = resolve_server_with(server, port, prefer, node_resolver).await?;
     // 12-43c N2 (документированный разрыв): UDP-поверхность (KCP)
     // СЕРИЙНА — `tcp-concurrent` покрывает TCP-диал-сайты; шов
     // UDP-dial — кандидат P-queue.
@@ -2574,10 +2628,11 @@ pub async fn connect_node(
     spec: &NodeSpec,
     transport: &Transport,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<aeris_vless::client::VlessSession<TransportStream>, ConnectError> {
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
-    let stream = dial_node_stream(spec, transport, &tls).await?;
+    let stream = dial_node_stream(spec, transport, &tls, node_resolver).await?;
     // 12-49C P5: шифрование ПОВЕРХ результата транспорта (порядок
     // паритета — до VLESS-обмена).
     let stream = apply_node_encryption(spec, stream).await?;
@@ -2649,6 +2704,7 @@ pub async fn connect_node_udp(
     spec: &NodeSpec,
     transport: &Transport,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<aeris_vless::client::VlessUdpSession<TransportStream>, ConnectError> {
     // 12-43 P1: !udp → отказ ДО любого диала (прецедент trojan.rs:969-973 /
     // shadowsocks2022.rs:594-598 — гейт первое утверждение UDP-пути).
@@ -2659,7 +2715,7 @@ pub async fn connect_node_udp(
     }
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
-    let stream = dial_node_stream(spec, transport, &tls).await?;
+    let stream = dial_node_stream(spec, transport, &tls, node_resolver).await?;
     // 12-49C P5: шифрование ПОВЕРХ результата транспорта (единый путь
     // TCP/UDP — паритет `streamConnContext`).
     let stream = apply_node_encryption(spec, stream).await?;
@@ -2702,6 +2758,7 @@ pub async fn connect_node_xudp(
     spec: &NodeSpec,
     transport: &Transport,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<vless_xudp::VlessXudpSession<TransportStream>, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
@@ -2718,7 +2775,7 @@ pub async fn connect_node_xudp(
     }
     let account_id = parse_account_id(&spec.uuid)?;
     let address = target_address(&spec.target.host)?;
-    let stream = dial_node_stream(spec, transport, &tls).await?;
+    let stream = dial_node_stream(spec, transport, &tls, node_resolver).await?;
     // 12-49C P5: шифрование ПОВЕРХ результата транспорта (XUDP-сессия —
     // консумент; паритет `streamConnContext`).
     let stream = apply_node_encryption(spec, stream).await?;
@@ -2820,6 +2877,7 @@ async fn dial_node_stream(
     spec: &NodeSpec,
     transport: &Transport,
     tls: &Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<TransportStream, ConnectError> {
     // Destructure: `tls_sni`/`tls_cfg` уходят в диал, опции апгрейда —
     // в `TransportUpgrade` (VLESS kcp-ветку не имеет — `network ==
@@ -2853,6 +2911,9 @@ async fn dial_node_stream(
         // инертна; v2 — tee-хеш + фрейминг в диал-пути (сети — только
         // tcp/ws/grpc, гард в [`dial_transport`]).
         spec.shadow_tls.as_ref(),
+        // M-15б-2б: шов нодного резолвера (паритет
+        // `ProxyServerHostResolver`) — вызывающая сторона.
+        node_resolver,
     )
     .await
 }
@@ -3776,6 +3837,7 @@ pub fn default_transport() -> Result<Transport, aeris_transport::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn parses_canonical_uuid() {
@@ -3845,7 +3907,7 @@ mod tests {
         let (transport, tls) = inert_transport_and_tls();
         // Fail-closed: the uuid parse precedes any dial — the inert
         // transport/TLS above can never be touched.
-        let err = match connect_node_udp(&spec, &transport, tls).await {
+        let err = match connect_node_udp(&spec, &transport, tls, None).await {
             Err(err) => err,
             Ok(_) => panic!("malformed uuid must fail closed"),
         };
@@ -3870,7 +3932,7 @@ mod tests {
         // UDP, тест продолжает проверять порядок target-парсинга.
         spec.udp = true;
         let (transport, tls) = inert_transport_and_tls();
-        let err = match connect_node_udp(&spec, &transport, tls).await {
+        let err = match connect_node_udp(&spec, &transport, tls, None).await {
             Err(err) => err,
             Ok(_) => panic!("empty target host must fail closed"),
         };
@@ -3960,7 +4022,7 @@ mod tests {
             .expect("minimal vless spec");
         let (transport, tls) = inert_transport_and_tls();
         // 1) !udp → отказ.
-        let err = match connect_node_xudp(&spec, &transport, tls.clone()).await {
+        let err = match connect_node_xudp(&spec, &transport, tls.clone(), None).await {
             Err(err) => err,
             Ok(_) => panic!("!udp must fail closed"),
         };
@@ -3968,7 +4030,7 @@ mod tests {
         // 2) udp + packet-addr → packet-addr-гейт (отдельный трек).
         spec.udp = true;
         spec.packet_addr = true;
-        let err = match connect_node_xudp(&spec, &transport, tls.clone()).await {
+        let err = match connect_node_xudp(&spec, &transport, tls.clone(), None).await {
             Err(err) => err,
             Ok(_) => panic!("packet-addr must fail closed"),
         };
@@ -3979,7 +4041,7 @@ mod tests {
         // 3) udp + !xudp → xudp-гейт.
         spec.packet_addr = false;
         spec.xudp = false;
-        let err = match connect_node_xudp(&spec, &transport, tls).await {
+        let err = match connect_node_xudp(&spec, &transport, tls, None).await {
             Err(err) => err,
             Ok(_) => panic!("!xudp must fail closed"),
         };
@@ -4012,7 +4074,7 @@ mod tests {
         ] {
             let spec = NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("vless spec");
             let (transport, tls) = inert_transport_and_tls();
-            let err = match connect_node_udp(&spec, &transport, tls).await {
+            let err = match connect_node_udp(&spec, &transport, tls, None).await {
                 Err(err) => err,
                 Ok(_) => panic!("нода без udp:true должна отклоняться"),
             };
@@ -4117,6 +4179,181 @@ mod tests {
         )
         .await;
         assert!(result.is_err(), "must fail closed on unresolvable host");
+    }
+
+    // -- M-15б-2б: шов нодного резолвера (`resolve_server_with`) ---------
+
+    /// Фейк-шов нодного резолвера: пишет (host, port) каждого вызова
+    /// в `calls` и возвращает заданный результат (клон на каждый
+    /// вызов — шов звать могут многократно).
+    fn recording_seam(
+        calls: &Arc<Mutex<Vec<(String, u16)>>>,
+        outcome: Arc<dyn Fn() -> std::io::Result<Vec<SocketAddr>> + Send + Sync>,
+    ) -> NodeResolver {
+        let calls = Arc::clone(calls);
+        Arc::new(move |host: &str, port: u16| {
+            calls
+                .lock()
+                .expect("тестовый лок")
+                .push((host.to_owned(), port));
+            outcome()
+        })
+    }
+
+    #[tokio::test]
+    async fn resolve_server_with_seam_answers_unresolvable_host() {
+        // M-15б-2б (паритет `ProxyServerHostResolver` @
+        // executor.go:290-294): шов ОТВЕЧАЕТ за хост, который система
+        // не резолвит — порядок ветвей: литерал → шов → система.
+        let calls: Arc<Mutex<Vec<(String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seam = recording_seam(
+            &calls,
+            Arc::new(|| {
+                Ok(vec![SocketAddr::from((
+                    std::net::Ipv4Addr::new(192, 0, 2, 1),
+                    8443,
+                ))])
+            }),
+        );
+        let addrs = resolve_server_with(
+            "aeris-seam-only.invalid",
+            8443,
+            basic_dial::IpVersion::DualStack,
+            Some(&seam),
+        )
+        .await
+        .expect("шов отвечает за домен");
+        assert_eq!(
+            addrs,
+            vec![SocketAddr::from((
+                std::net::Ipv4Addr::new(192, 0, 2, 1),
+                8443
+            ))]
+        );
+        // Шов получил ИМЕННО координаты ноды (хост + порт).
+        assert_eq!(
+            *calls.lock().expect("тестовый лок"),
+            vec![("aeris-seam-only.invalid".to_owned(), 8443)]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_server_with_literal_short_circuits_before_seam() {
+        // Литерал — ПЕРВАЯ ветка: шов НЕ звался (DNS-политика к
+        // литералам неприменима — паритет resolver.go:169-172).
+        let calls: Arc<Mutex<Vec<(String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seam = recording_seam(&calls, Arc::new(|| Ok(Vec::new())));
+        let addrs = resolve_server_with(
+            "127.0.0.1",
+            8443,
+            basic_dial::IpVersion::DualStack,
+            Some(&seam),
+        )
+        .await
+        .expect("литерал");
+        assert_eq!(
+            addrs,
+            vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 8443))]
+        );
+        assert!(
+            calls.lock().expect("тестовый лок").is_empty(),
+            "литерал не должен звать шов"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_server_with_seam_empty_list_fails_closed() {
+        // Пустой список шва — честный отказ формы `ErrorNoIpAddress`
+        // (dialer.go:226-227): БЕЗ тихого фолбэка на систему.
+        let calls: Arc<Mutex<Vec<(String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seam = recording_seam(&calls, Arc::new(|| Ok(Vec::new())));
+        let err = resolve_server_with(
+            "aeris-seam-empty.invalid",
+            443,
+            basic_dial::IpVersion::DualStack,
+            Some(&seam),
+        )
+        .await
+        .expect_err("пустой список — отказ");
+        assert!(matches!(
+            err,
+            ConnectError::Resolve(std::io::ErrorKind::NotFound)
+        ));
+        // Ровно ОДИН вызов шва — системный резолв НЕ добавлялся.
+        assert_eq!(calls.lock().expect("тестовый лок").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_server_with_seam_error_maps_kind() {
+        // Ошибка шва — тот же класс резолва; _kind сохраняется
+        // (диагностическая дисциплина: форма отказа прежняя).
+        let calls: Arc<Mutex<Vec<(String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seam = recording_seam(
+            &calls,
+            Arc::new(|| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "фейковый шов: адрес недоступен",
+                ))
+            }),
+        );
+        let err = resolve_server_with(
+            "aeris-seam-error.invalid",
+            443,
+            basic_dial::IpVersion::DualStack,
+            Some(&seam),
+        )
+        .await
+        .expect_err("ошибка шва — отказ");
+        assert!(matches!(
+            err,
+            ConnectError::Resolve(std::io::ErrorKind::AddrNotAvailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_server_with_family_filter_applies_over_seam() {
+        // Паритет `LookupIP*WithResolver`: фильтрация/перестановка
+        // семьи (`prefer.select`) — НАД всеми ветвями, включая шов
+        // (шов возвращает ПОЛНЫЙ список).
+        let calls: Arc<Mutex<Vec<(String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+        let v4 = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 443));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443));
+        let seam = recording_seam(&calls, Arc::new(move || Ok(vec![v6, v4])));
+        // V4Only — v6 вырезан.
+        let addrs = resolve_server_with(
+            "aeris-seam-family.invalid",
+            443,
+            basic_dial::IpVersion::V4Only,
+            Some(&seam),
+        )
+        .await
+        .expect("v4-фильтр");
+        assert_eq!(addrs, vec![v4]);
+        // V6Prefer — v6 ПЕРВЫМ (порядок внутри семьи сохраняется).
+        let addrs = resolve_server_with(
+            "aeris-seam-family.invalid",
+            443,
+            basic_dial::IpVersion::V6Prefer,
+            Some(&seam),
+        )
+        .await
+        .expect("v6-prefer");
+        assert_eq!(addrs, vec![v6, v4]);
+        // V6Only над v4-списком — пусто → честный отказ.
+        let seam_v4 = recording_seam(&calls, Arc::new(move || Ok(vec![v4])));
+        let err = resolve_server_with(
+            "aeris-seam-family.invalid",
+            443,
+            basic_dial::IpVersion::V6Only,
+            Some(&seam_v4),
+        )
+        .await
+        .expect_err("семейный фильтр опустошил список");
+        assert!(matches!(
+            err,
+            ConnectError::Resolve(std::io::ErrorKind::NotFound)
+        ));
     }
 
     fn proxy_json(value: serde_json::Value) -> serde_json::Value {

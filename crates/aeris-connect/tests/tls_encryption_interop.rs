@@ -310,7 +310,7 @@ async fn vless_encryption_over_tls_via_connect_node_against_real_xray() {
     // path over TLS end-to-end (dial → TLS → encryption → VLESS → echo).
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, Arc::clone(&tls_config)),
+        connect_node(&spec, &transport, Arc::clone(&tls_config), None),
     )
     .await
     .expect("connect_node within timeout")
@@ -324,7 +324,7 @@ async fn vless_encryption_over_tls_via_connect_node_against_real_xray() {
     // the handshake, so a successful echo proves the reuse path.
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, tls_config),
+        connect_node(&spec, &transport, tls_config, None),
     )
     .await
     .expect("connect_node (reuse) within timeout")

@@ -1336,8 +1336,17 @@ impl WgLeg {
         handle: &tokio::runtime::Handle,
         node_resolver: Option<Arc<dyn NodeResolver>>,
     ) -> io::Result<Self> {
+        // M-15б-2б: начальный резолв сессии — closure-шов (поверхность
+        // aeris-connect) ИЗ ТОГО ЖЕ трейт-объекта (`resolve_node_addrs` —
+        // полный список; выбор семейства — `resolve_endpoint`). `None` —
+        // системный путь (DNS выключен). Пере-резолв — ниже, через трейт.
+        let seam: Option<aeris_connect::NodeResolver> = node_resolver.clone().map(|r| {
+            let seam: aeris_connect::NodeResolver =
+                Arc::new(move |host: &str, port: u16| r.resolve_node_addrs(host, port));
+            seam
+        });
         let session = handle
-            .block_on(WireGuardSession::connect(spec))
+            .block_on(WireGuardSession::connect(spec, seam.as_ref()))
             .map_err(session_error)?;
         Self::from_session(session, opts, node_resolver)
     }

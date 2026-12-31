@@ -997,6 +997,9 @@ impl WireGuardNodeSpec {
             self.dial.ip_version,
             self.remote_dns_resolve,
             &self.dns,
+            // M-15б-2б: интероп-стенд (one-shot `handshake`) —
+            // системный путь (шов не ставится; прод-WG — `connect`).
+            None,
         )
         .await?;
         // 12-43c N2 (документированный разрыв): WG-поверхность СЕРИЙНА
@@ -1142,6 +1145,7 @@ async fn resolve_endpoint(
     prefer: crate::basic_dial::IpVersion,
     remote_dns: bool,
     dns: &[SocketAddr],
+    node_resolver: Option<&crate::NodeResolver>,
 ) -> Result<Vec<SocketAddr>, WireGuardConnectError> {
     let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
@@ -1159,6 +1163,23 @@ async fn resolve_endpoint(
         .map_err(|_| WireGuardConnectError::Resolve(std::io::ErrorKind::Other))?
         .map_err(|_| WireGuardConnectError::Resolve(std::io::ErrorKind::NotFound))?;
         vec![resolved.addr]
+    } else if let Some(resolver) = node_resolver {
+        // M-15б-2б: шов нодного резолвера (паритет
+        // `ProxyServerHostResolver` @ executor.go:290-294) —
+        // замыкание вызывающей стороны; полный список адресов
+        // (выбор семейства — `prefer.select` НАД всеми ветвями);
+        // блокирующий IO — spawn_blocking (дом-граница прецедент
+        // remote-dns/bootstrap A4.4).
+        let resolver = std::sync::Arc::clone(resolver);
+        let host = host.to_owned();
+        let resolved = tokio::task::spawn_blocking(move || resolver(&host, port))
+            .await
+            .map_err(|_| WireGuardConnectError::Resolve(std::io::ErrorKind::Other))?
+            .map_err(|err| WireGuardConnectError::Resolve(err.kind()))?;
+        if resolved.is_empty() {
+            return Err(WireGuardConnectError::Resolve(std::io::ErrorKind::NotFound));
+        }
+        resolved
     } else {
         tokio::net::lookup_host((host, port))
             .await
@@ -1197,6 +1218,174 @@ mod tests {
             .expect("object")
             .extend(extra.as_object().expect("object").clone());
         obj
+    }
+
+    // -- M-15б-2б: шов нодного резолвера (`resolve_endpoint` +
+    // начальный резолв `WireGuardSession::connect`) ---------------------
+
+    #[tokio::test]
+    async fn resolve_endpoint_seam_answers_and_literal_short_circuits() {
+        // M-15б-2б (паритет `ProxyServerHostResolver` @
+        // executor.go:290-294): порядок ветвей — литерал →
+        // remote-dns → шов → система.
+        let calls: std::sync::Arc<std::sync::Mutex<Vec<(String, u16)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = std::sync::Arc::clone(&calls);
+        let seam: crate::NodeResolver = std::sync::Arc::new(move |host: &str, port: u16| {
+            recorder
+                .lock()
+                .expect("тестовый лок")
+                .push((host.to_owned(), port));
+            Ok(vec![SocketAddr::from((
+                std::net::Ipv4Addr::new(198, 51, 100, 7),
+                port,
+            ))])
+        });
+        // Литерал — ПЕРВАЯ ветка: шов НЕ звался.
+        let addrs = resolve_endpoint(
+            "203.0.113.9",
+            51820,
+            crate::basic_dial::IpVersion::DualStack,
+            false,
+            &[],
+            Some(&seam),
+        )
+        .await
+        .expect("литерал");
+        assert_eq!(
+            addrs,
+            vec![SocketAddr::from((
+                std::net::Ipv4Addr::new(203, 0, 113, 9),
+                51820
+            ))]
+        );
+        assert!(calls.lock().expect("тестовый лок").is_empty());
+        // Домен `.invalid` — система отказала бы; шов ответил.
+        let addrs = resolve_endpoint(
+            "aeris-wg-seam.invalid",
+            51820,
+            crate::basic_dial::IpVersion::DualStack,
+            false,
+            &[],
+            Some(&seam),
+        )
+        .await
+        .expect("шов ответил");
+        assert_eq!(
+            addrs,
+            vec![SocketAddr::from((
+                std::net::Ipv4Addr::new(198, 51, 100, 7),
+                51820
+            ))]
+        );
+        assert_eq!(
+            *calls.lock().expect("тестовый лок"),
+            vec![("aeris-wg-seam.invalid".to_owned(), 51820)]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_endpoint_remote_dns_without_list_falls_to_seam() {
+        // `remote-dns-resolve: true` но ПУСТОЙ `dns` — ветка
+        // remote-dns НЕ активна (условие `remote_dns &&
+        // !dns.is_empty()` — ветка ПЕРЕД швом): резолвит шов.
+        let seam: crate::NodeResolver = std::sync::Arc::new(|_host: &str, port: u16| {
+            Ok(vec![SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                port,
+            ))])
+        });
+        let addrs = resolve_endpoint(
+            "aeris-wg-remotedns-empty.invalid",
+            51820,
+            crate::basic_dial::IpVersion::DualStack,
+            true,
+            &[],
+            Some(&seam),
+        )
+        .await
+        .expect("шов при пустом remote-dns-списке");
+        assert_eq!(
+            addrs,
+            vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 51820))]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_endpoint_seam_empty_list_and_family_filter() {
+        // Пустой список шва — честный отказ формы `ErrorNoIpAddress`.
+        let empty: crate::NodeResolver =
+            std::sync::Arc::new(|_host: &str, _port: u16| Ok(Vec::new()));
+        let err = resolve_endpoint(
+            "aeris-wg-seam-empty.invalid",
+            51820,
+            crate::basic_dial::IpVersion::DualStack,
+            false,
+            &[],
+            Some(&empty),
+        )
+        .await
+        .expect_err("пустой список — отказ");
+        assert!(matches!(
+            err,
+            WireGuardConnectError::Resolve(std::io::ErrorKind::NotFound)
+        ));
+        // Семейный фильтр — НАД швом (шов — полный список;
+        // `prefer.select` вырезает несопоставленное семейство).
+        let v4 = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 51820));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 51820));
+        let mixed: crate::NodeResolver =
+            std::sync::Arc::new(move |_host: &str, _port: u16| Ok(vec![v6, v4]));
+        let addrs = resolve_endpoint(
+            "aeris-wg-seam-family.invalid",
+            51820,
+            crate::basic_dial::IpVersion::V4Only,
+            false,
+            &[],
+            Some(&mixed),
+        )
+        .await
+        .expect("v4-фильтр");
+        assert_eq!(addrs, vec![v4]);
+    }
+
+    #[tokio::test]
+    async fn wireguard_session_connect_resolves_endpoint_via_seam() {
+        // M-15б-2б: начальный резолв сессии — ЧЕРЕЗ шов (прод-шов
+        // строит `WgLeg::connect` в aeris-core; пере-резолв — поверх
+        // трейта 2а). Bind — ЛОКАЛЬНЫЙ сокет: сеть не нужна.
+        let spec = WireGuardNodeSpec::from_proxy_json(&wg_json(serde_json::json!({
+            "server": "aeris-wg-connect-seam.invalid",
+        })))
+        .expect("спека WG");
+        let seam: crate::NodeResolver = std::sync::Arc::new(|_host: &str, port: u16| {
+            Ok(vec![SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                port,
+            ))])
+        });
+        let session = WireGuardSession::connect(&spec, Some(&seam))
+            .await
+            .expect("сессия строится по адресу шва");
+        // (сессия живёт до дропа; драйвер таймеров не запускался.)
+        drop(session);
+
+        // Ошибка шва — отказ резолва (сессия НЕ строится).
+        let failing: crate::NodeResolver = std::sync::Arc::new(|_host: &str, _port: u16| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "фейковый шов: нет адреса",
+            ))
+        });
+        // (`expect_err` не годится: дом сессии `Debug` не имплементит.)
+        let err = match WireGuardSession::connect(&spec, Some(&failing)).await {
+            Err(err) => err,
+            Ok(_) => panic!("ошибка шва должна отклоняться"),
+        };
+        assert!(matches!(
+            err,
+            WireGuardConnectError::Resolve(std::io::ErrorKind::NotFound)
+        ));
     }
 
     #[test]

@@ -289,7 +289,7 @@ async fn vless_grpc_ping_keepalive_live() {
 
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_node(&spec, &transport, tls),
+        connect_node(&spec, &transport, tls, None),
     )
     .await
     .expect("connect timeout")

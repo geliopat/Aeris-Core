@@ -672,6 +672,15 @@ fn run_session(
     } else {
         None
     };
+    // M-15б-2б: closure-шов vless-семейства (поверхность aeris-connect —
+    // паритет `ProxyServerHostResolver`): ИЗ ТОГО ЖЕ трейт-объекта
+    // (`resolve_node_addrs` — полный список адресов; выбор семейства —
+    // на стороне connect). `None` — системный путь (DNS выключен).
+    let vless_seam: Option<aeris_connect::NodeResolver> = node_resolver.clone().map(|r| {
+        let seam: aeris_connect::NodeResolver =
+            Arc::new(move |host: &str, port: u16| r.resolve_node_addrs(host, port));
+        seam
+    });
     let dns = assemble_dns(document, injections, &lan_addresses)
         .map_err(|error| format!("the dns assembly: {error}"))?;
 
@@ -715,6 +724,7 @@ fn run_session(
         nodes.clone(),
         transport.clone(),
         Arc::clone(&tls),
+        vless_seam.clone(),
     );
     let dialer = crate::carrier_dialer::CarrierDialer::new(
         runtime.handle().clone(),
@@ -729,7 +739,7 @@ fn run_session(
     let router_dialer = Arc::new(crate::dns_endpoint_router::CarrierRoutedDialer::new(
         crate::carrier_dialer::CarrierDialer::new(
             runtime.handle().clone(),
-            VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls),
+            VlessTunDialer::new(runtime.handle().clone(), nodes, transport, tls, vless_seam),
             // Клон: индекс UDP-способности (5a0d, 12-47A P7-A1)
             // консумирует `spec.udp` WG-шаблонов ПОСЛЕ сборки диалера.
             wg_nodes.clone(),

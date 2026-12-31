@@ -714,6 +714,8 @@ mod tests {
             HashMap::new(),
             aeris_connect::default_transport().expect("транспорт"),
             tls,
+            // M-15б-2б: тест — шов не ставится (системный путь).
+            None,
         );
         let dialer = CarrierDialer::new(
             rt.handle().clone(),
@@ -864,6 +866,8 @@ mod tests {
             vless_nodes,
             aeris_connect::default_transport().expect("транспорт"),
             tls,
+            // M-15б-2б: тест — шов не ставится (системный путь).
+            None,
         );
         let dialer = CarrierDialer::new(
             rt.handle().clone(),
