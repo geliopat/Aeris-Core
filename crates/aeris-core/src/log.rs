@@ -11,7 +11,11 @@
 //!   are a separate OBS-01 slice);
 //! - a redaction hook (AGENTS §2/§89 — secrets never reach the
 //!   buffer): the channel applies it to every record BEFORE storage
-//!   and sink delivery;
+//!   and sink delivery. M-05 (решение владельца 31.12): в проде хук
+//!   установлен ВСЕГДА — [`Channel::new`] стартует со встроенного
+//!   [`default_redact`] (маскировка секретных query-параметров URL и
+//!   Bearer-токенов); `set_redactor` переопределяет или снимает его
+//!   (тесты снимают через `reset`);
 //! - an attach point for a future backend (GUI/IPC/file — stage 11):
 //!   `set_sink` receives each record OUTSIDE the channel lock (the
 //!   sink must serialize itself — the wintun.h:144-146 contract for
@@ -113,10 +117,119 @@ impl Channel {
             used: 0,
             buffer: VecDeque::new(),
             dropped: 0,
-            redact: None,
+            // M-05 (решение владельца 31.12): встроенный редатор —
+            // дефолт ПРОДАКШН-пути; продакшн никогда не стартует без
+            // хука. Тесты снимают его через `set_redactor(None)`.
+            redact: Some(Box::new(default_redact)),
             sink: None,
         }
     }
+}
+
+/// Имена query-параметров URL, считающиеся секретными (регистр
+/// незначим): значения маскируются встроенным редатором (M-05;
+/// AGENTS §2 — «не логировать … полные URL подписок без защиты»).
+const SECRET_QUERY_KEYS: &[&str] = &[
+    "token",
+    "key",
+    "password",
+    "passwd",
+    "secret",
+    "auth",
+    "api_key",
+    "apikey",
+    "access_token",
+    "uuid",
+    "sid",
+    "subscription",
+    "sub",
+];
+
+/// Встроенный редатор продакшн-канала (M-05): детерминированный
+/// сканер БЕЗ новых зависимостей —
+/// 1. URL с query: значения секретных параметров (
+///    [`SECRET_QUERY_KEYS`]) заменяются на `[REDACTED]`;
+/// 2. `Bearer <token>`: токен заменяется на `[REDACTED]`.
+///
+/// Прочий текст не изменяется (детерминизм D-54: один и тот же вход —
+/// один и тот же выход; часовая слепота не нарушается).
+pub fn default_redact(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let bytes = message.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Bearer <token> → Bearer [REDACTED]
+        if message[i..].starts_with("Bearer ") {
+            out.push_str("Bearer [REDACTED]");
+            i += "Bearer ".len();
+            while i < bytes.len() && bytes[i] != b' ' && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        // Начало URL: ищем "://" и обрабатываем query-часть.
+        if message[i..].starts_with("://") {
+            // Найди конец URL (пробел/конец/кавычка).
+            let start = i;
+            let mut end = bytes.len();
+            while end > start {
+                let c = bytes[end - 1];
+                if c == b' ' || c == b'\n' || c == b'\r' || c == b'"' || c == b'\'' || c == b')' {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            let url = &message[start..end];
+            out.push_str(&redact_url_query(url));
+            i = end;
+            continue;
+        }
+        // Копирование вне маскируемых зон: ASCII — байт-в-байт;
+        // не-ASCII — ЦЕЛИКОМ UTF-8-символ (скан по байтам не должен
+        // фрагментировать многобайтовые последовательности).
+        if bytes[i] < 0x80 {
+            out.push(bytes[i] as char);
+            i += 1;
+        } else {
+            let start = i;
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end] & 0xC0 == 0x80 {
+                end += 1;
+            }
+            out.push_str(&message[start..end]);
+            i = end;
+        }
+    }
+    out
+}
+
+/// Маскировка секретных query-параметров одного URL.
+fn redact_url_query(url: &str) -> String {
+    let Some(qpos) = url.find('?') else {
+        return url.to_string();
+    };
+    // base — до '?' НЕ включая; query — после '?' (сам '?' — разделитель).
+    let base = &url[..qpos];
+    let query = &url[qpos + 1..];
+    let mut out = String::with_capacity(url.len());
+    out.push_str(base);
+    out.push('?');
+    for (idx, pair) in query.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        match pair.split_once('=') {
+            Some((key, _value))
+                if SECRET_QUERY_KEYS.contains(&key.to_ascii_lowercase().as_str()) =>
+            {
+                out.push_str(key);
+                out.push_str("=[REDACTED]");
+            }
+            _ => out.push_str(pair),
+        }
+    }
+    out
 }
 
 static CHANNEL: OnceLock<Mutex<Channel>> = OnceLock::new();
@@ -418,5 +531,47 @@ mod tests {
         assert_eq!(records[1].message, "");
         // Restore: the widened level must NOT leak into the next test.
         set_level(Level::default());
+    }
+
+    // -- M-05 (решение владельца 31.12): встроенный редатор --------
+
+    #[test]
+    fn the_default_redactor_masks_secret_query_params() {
+        let redacted = default_redact("https://sub.example.com/download?token=abc123&name=plan");
+        assert_eq!(
+            redacted,
+            "https://sub.example.com/download?token=[REDACTED]&name=plan"
+        );
+        // Регистр имени параметра не значим; UUID-пароль — тоже.
+        let redacted = default_redact("https://x.y/a?UUID=39a2164f&Password=p");
+        assert_eq!(
+            redacted,
+            "https://x.y/a?UUID=[REDACTED]&Password=[REDACTED]"
+        );
+        // URL без секретных параметров не изменяется.
+        let plain = "https://example.com/path?a=1&b=2";
+        assert_eq!(default_redact(plain), plain);
+    }
+
+    #[test]
+    fn the_default_redactor_masks_bearer_tokens() {
+        assert_eq!(
+            default_redact("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 payload"),
+            "Authorization: Bearer [REDACTED] payload"
+        );
+    }
+
+    #[test]
+    fn the_default_redactor_preserves_utf8_and_plain_text() {
+        // Многобайтовый текст ВНЕ зон маскировки копируется целиком.
+        let source = "подписка: https://sub.example.com/s?token=секрет&region=EU";
+        let redacted = default_redact(source);
+        assert_eq!(
+            redacted,
+            "подписка: https://sub.example.com/s?token=[REDACTED]&region=EU"
+        );
+        // Обычный текст не изменяется (детерминизм).
+        let plain = "обычное сообщение 42";
+        assert_eq!(default_redact(plain), plain);
     }
 }
