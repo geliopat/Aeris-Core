@@ -311,6 +311,27 @@ impl HttpClient {
         ))
     }
 
+    /// Open a persistent downlink-only stream (XHTTP-2, packet-up GET
+    /// topology): status-checked h2 open WITHOUT an uplink body — the
+    /// returned [`H2Downlink`] streams the session downlink for the
+    /// tunnel's lifetime (mihomo `DialPacketUp` @ `transport/xhttp/
+    /// client.go:649`: the GET-downlink goroutine runs parallel to the
+    /// POST loop on the shared session id).
+    pub async fn execute_downlink_open(
+        &self,
+        prepared: &PreparedRequest,
+        target: &RequestTarget,
+        deadline: Duration,
+    ) -> Result<(u16, crate::h2_chromium::H2Downlink), Error> {
+        let profile = self.resolved_profile();
+        let request = build_h2_request(prepared, target)?;
+        let tls_stream = self.connect_tls(target).await?;
+        let (status, downlink, _no_uplink) =
+            crate::h2_chromium::h2_open_with_profile(tls_stream, request, None, deadline, profile)
+                .await?;
+        Ok((status, downlink))
+    }
+
     /// Send a request with the configured timeout, mapping failures to
     /// [`Error::Transport`].
     async fn send(&self, req: Request<BoxedBody>) -> Result<hyper::Response<Incoming>, Error> {

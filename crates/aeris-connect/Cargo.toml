@@ -44,7 +44,15 @@ bytes = "=1.12.2"
 # "rt": spawn_blocking for the A4.4 ECH DNS resolution (aeris-dns is blocking
 # std IO; the feature is already enabled in the graph via aeris-dns itself —
 # declared explicitly because aeris-connect calls it directly).
-tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "time", "rt"] }
+# "sync": mpsc-каналы персистентной XHTTP-сессии (XHTTP-2: uplink/downlink
+# помпы; фича уже в графе через dev-зависимости/соседние крийты —
+# объявлена явно, бо aeris-connect вызывает её в прод-коде).
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "time", "rt", "sync"] }
+# Bounded-бэкпрешн uplink-писателя персистентной XHTTP-сессии (XHTTP-2):
+# `sync::PollSender` (poll_reserve — честный Pending при полной очереди).
+# Ноль новых узлов графа (токичен уже через hyper-util); `sync`-модуль
+# не гейтнут фичами (default = [] в 0.7.20).
+tokio-util = "=0.7.20"
 # ECH config resolution over DNS (срез A4.4, D-A4.4-3): the narrow
 # connect→dns edge — ONE function (resolve_ech_config) for the HTTPS/SVCB
 # query. All aeris-dns dependencies are already in the workspace lock graph

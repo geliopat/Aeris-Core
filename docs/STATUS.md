@@ -6793,3 +6793,59 @@ S1…S6`), ревью оркестратора, матрица
 - **Гейты:** fmt=0; clippy --workspace --all-targets -D
   warnings=0; cargo test --workspace --locked — 0 failed;
   MSRV 1.89.0=0; deny=0; check_docs=0.
+
+## 31.12.2026 — M-15б-2е (срез 15, XHTTP-2): персистентная XHTTP-сессия
+
+- **Основание:** план находок «чини» (под-срез XHTTP-2): персистентная
+  сессия — семантика mihomo `Client.Dial` @ `transport/xhttp/
+  client.go:316` — ОДИН session-id на туннель (1:1), диспетч по
+  режиму, дуплекс AsyncRead/AsyncWrite.
+- **Реализовано:** модуль `aeris-connect::xhttp_session`:
+  - `connect_xhttp_session(spec, tls, options, node_resolver)` —
+    гейты ДО сети: валидация опций (`XHttpSettings::try_new`) →
+    REALITY-граница (`Unsupported`: рекорд-памп — фоллоу-аут) →
+    диспетч режима (`effective_mode`) → session-id → резолв
+    сервера (шов `NodeResolver` — M-15б-2: XHTTP — один из четырёх
+    сайтов резолва; первый адрес после селекции семьи) → открытие
+    обмена;
+  - ТРИ топологии (паритет эталона): **stream-one** — один
+    full-duplex запрос (`execute_stream_one_chromium`), session-id
+    ПУСТОЙ (`client.go:389`); **stream-up** — GET-downlink +
+    POST-uplink fire-and-forget (`execute_stream_up_chromium`),
+    guard отмены — в структуре сессии (`into_parts` транспорта);
+    **packet-up** — GET-downlink параллельно + POST-цикл с
+    `seq++`/пейсингом `scMinPostsIntervalMs` (аналог
+    `PacketUpWriter` @ `client.go:41-156`: аккумулятор до
+    `scMaxEachPostBytes`, флаш остатка при закрытии канала);
+  - Close-семантика (паритет `Conn.Close` @ `conn.go:11-58`): дроп
+    сессии — abort задач-помп + закрытие uplink-канала (помпа
+    дропает `H2Downlink` → h2-стрим ресетится);
+  - Uplink-писатель — `tokio_util::sync::PollSender` (честный
+    бэкпрешн `poll_reserve`/`send_item`, без busy-spin; ноль новых
+    узлов графа); downlink — ограниченная очередь помпы
+    (кадры → буфер → EOF/честный `Err`);
+  - Паритет-фикс: session-id строится из опций НОДЫ
+    (`session-table`/`session-length` через валидированный
+    генератор settings) — прежний `connect_xhttp` хардкодил
+    `("","")`;
+  - Транспорт: `HttpClient::execute_downlink_open` (постоянный
+    GET-downlink без uplink-тела — топология packet-up) +
+    `StreamUpSessionH2::into_parts` (разбиение на downlink/guard).
+- **Границы (задокументированы):** REALITY-персистентность и
+  XMUX `reuse-settings`/download-стриминг — фоллоу-ауты;
+  VLESS-фрейминг — СВЕРХУ сессии (диспетч `dial_transport` —
+  XHTTP-3). Interop-доказательство персистентной сессии против
+  реального Xray — отложено до live-прогона по отдельной команде
+  владельца (§6/§7-дисциплина): инфраструктура `AERIS_XRAY_BIN`
+  существует, новый interop-тест без прогона не добавлялся
+  (ложная уверенность хуже отсутствия).
+- **Тесты:** 10 новых юнит-тестов (`xhttp_session`): диспетч
+  режима (контекстная таблица), session-id (пустой stream-one /
+  опции ноды / мусор-таблица — fail-closed), гейты ДО сети
+  (REALITY/мусорные опции), uplink-писатель (round-trip +
+  BrokenPipe), downlink-читалка (EOF + ошибка помпы), аккумулятор
+  packet-up (чанки/seq/флаш + исчерпание seq).
+- **Проверка:** полный прогон — 5477 passed / 0 failed (+10).
+- **Гейты:** fmt=0; clippy --workspace --all-targets -D
+  warnings=0; cargo test --workspace --locked — 0 failed;
+  MSRV 1.89.0=0; deny=0; check_docs=0.

@@ -154,6 +154,15 @@ pub use anytls::{
 pub mod plain_http;
 pub use plain_http::{PlainHttpStream, ResolvedHttpParams};
 
+/// Персистентная VLESS-over-XHTTP сессия (XHTTP-2 — находка-фикс
+/// «чини», срез 15): семантика mihomo `Client.Dial` — ОДИН
+/// session-id на туннель, диспетч по режиму (stream-one /
+/// stream-up / packet-up), дуплекс AsyncRead/AsyncWrite поверх
+/// h2-примитивов `aeris-xhttp-transport`. VLESS-фрейминг — СВЕРХУ
+/// сессии (диспетч `dial_transport` — XHTTP-3).
+pub mod xhttp_session;
+pub use xhttp_session::{XhttpSession, connect_xhttp_session};
+
 /// The destination requested through the proxy node (what the proxy forwards
 /// traffic to). Mirrors [`aeris_vless::client::VlessTarget`] but kept as a
 /// plain host string so the spec can be built from unvalidated config text.

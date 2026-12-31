@@ -228,6 +228,14 @@ impl StreamUpSessionH2 {
             _uplink: uplink,
         }
     }
+
+    /// Split the session into its downlink body and the uplink guard
+    /// (XHTTP-2: the persistent-session layer pumps the downlink and
+    /// holds the guard itself, so the guard's drop-cancels semantics
+    /// stay owned by the session struct rather than this wrapper).
+    pub fn into_parts(self) -> (crate::h2_chromium::H2Downlink, UplinkGuard) {
+        (self.downlink, self._uplink)
+    }
 }
 
 #[cfg(test)]
