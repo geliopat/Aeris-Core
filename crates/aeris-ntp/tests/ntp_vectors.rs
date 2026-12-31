@@ -5,7 +5,8 @@
 //! real `metacubex/sing/common/ntp` package (Vickers-derived SNTP client)
 //! from GOMODCACHE, plus an independent Python implementation; both tracks
 //! agreed on every entry before the JSON landed here. The harness itself is
-//! NOT committed (D-37); the fixture is curated data like `xhttp-vectors`.
+//! NOT committed (инструкция владельца «харнесс не коммитится», M-13; НЕ
+//! D-37); the fixture is curated data like `xhttp-vectors`.
 
 use aeris_ntp::sntp::{
     NTP_EPOCH_TO_UNIX_SECS, build_request, from_ntp_time, parse_response, to_ntp_time,

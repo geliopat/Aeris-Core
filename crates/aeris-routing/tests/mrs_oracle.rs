@@ -31,7 +31,8 @@
 //! sample formula is mirrored exactly — keep the harness in sync).
 //!
 //! Env gates (the corpus and the recorded results live outside the
-//! repository and are never committed, D-37):
+//! repository and are never committed — инструкция владельца, M-13;
+//! НЕ D-37):
 //!
 //! - `AERIS_ROUTING_MRS_DIR` — directory holding the corpus `*.mrs` files
 //!   (read-only). Without it every test skips.

@@ -891,9 +891,11 @@ pub fn execute_events(
 ///
 /// Skeleton delivery semantics (server.rs + the contract test
 /// `config_events_follow_mutations`): a config event is delivered to the
-/// session that performed the mutation while subscribed — cross-session
-/// broadcast is NOT part of the skeleton contract (open question in the
-/// slice journal). The loop consumes whatever the session receives.
+/// session that performed the mutation while subscribed. Cross-session
+/// broadcast IS part of the contract — зафиксирован D-61
+/// (IPC-CONTRACT §broadcast) и реализован (`server.rs`: рассылка всем
+/// подписчикам; тесты `contract.rs`); M-21 — устаревший «open question»
+/// убран. The loop consumes whatever the session receives.
 #[cfg(windows)]
 pub fn run_watch(
     client: &mut aeris_ipc::client::IpcClient,

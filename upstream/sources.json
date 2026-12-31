@@ -99,6 +99,23 @@
     "verification": "GitHub commits/license API 2026-12-23: ref Meta active (2026-12-11), GPL-3.0; main branch = Python project (monitoring trap documented)"
   },
   {
+    "repository": "MetaCubeX/sing-mux",
+    "ref": "main",
+    "baseline": "714fc2e099f227b7b4bc5a62880bcb5d3c8d5b2f",
+    "interval_hours": 24,
+    "purpose": "smux-мультиплексор semantics reference (сессии/пул/провод): нодный smux-блок PARITY и чистый порт крейта aeris-singmux (D-67, C8 12-41); ЗАПИН цитаты metacubex/sing-mux@v0.3.12 (M-26 — решение владельца 31.12)",
+    "role": "comparative reference (semantic pin)",
+    "roadmap_stages": [12],
+    "applicability": "smux v1/yamux/h2mux-сессии, пул, StreamRequest/StreamResponse wire-формат; clean-room семантика — код не переносится (aeris-singmux: ноль внешних зависимостей, вендоринга нет)",
+    "observed_sha": "714fc2e099f227b7b4bc5a62880bcb5d3c8d5b2f",
+    "observed_on": "2026-12-31",
+    "researched_sha": null,
+    "approved_implementation_sha": null,
+    "license_metadata": "GPL-3.0-or-later",
+    "license_status": "verified-copyleft-reference-only",
+    "verification": "GitHub API 2026-12-31: тег v0.3.12 = commit 714fc2e (lightweight tag → commit); LICENSE = GPL-3.0-or-later (заголовок nekohasekai); цитата PARITY.md:83 и D-67 теперь запинены в реестре D-29 (M-26)"
+  },
+  {
     "repository": "chen08209/Clash.Meta",
     "fork": "geliopat/Clash.Meta",
     "ref": "FlClash",
