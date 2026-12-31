@@ -1,3 +1,3 @@
 @echo off
-"%~dp0..\aeris-core.exe" %*
+"%~dp0..\aeris.exe" %*
 exit /b %errorlevel%

@@ -60,6 +60,7 @@ try {
         $root = Join-Path $env:RUNNER_TEMP 'aeris-smoke'
         New-Item -ItemType Directory -Force (Join-Path $root 'cli') | Out-Null
         Copy-Item target/x86_64-pc-windows-msvc/release/aeris-core.exe $root
+        Copy-Item target/x86_64-pc-windows-msvc/release/aeris.exe $root
         Copy-Item cli/aeris.cmd (Join-Path $root 'cli')
         $env:PATH = (Join-Path $root 'cli') + ';' + $env:PATH
         Push-Location $env:RUNNER_TEMP
@@ -68,8 +69,13 @@ try {
             if ($LASTEXITCODE -ne 0 -or $expected -notmatch '^Aeris Core \S+$') {
                 throw 'Core version check failed'
             }
+            # M-28: `aeris` resolves through cli/aeris.cmd to the product
+            # CLI aeris.exe (D-60 single user entry point); it prints the
+            # bare workspace version, so compare with the core's version
+            # suffix (both are CARGO_PKG_VERSION of the same workspace pin).
             $result = aeris version
-            if ($LASTEXITCODE -ne 0 -or $result -ne $expected) {
+            $coreVersion = ($expected -split ' ')[-1]
+            if ($LASTEXITCODE -ne 0 -or $result -ne $coreVersion) {
                 throw 'CLI smoke test failed'
             }
         } finally {

@@ -12,6 +12,6 @@ cargo test --workspace --locked
 .\target\release\aeris-core.exe version
 ```
 
-CLI installation layout: place aeris-core.exe in the core root, cli/aeris.cmd in its cli subdirectory; add only the cli directory to PATH, not the GUI directory. Installer registration is not implemented. The project license is pending upstream audit; no third-party code is included here.
+CLI installation layout (deployment order, M-28): (1) build the workspace (`cargo build --workspace --locked --release`); (2) place `aeris-core.exe` (the core binary: scaffold surface + service worker) AND `aeris.exe` (the product CLI, crate `aeris-cli`, D-60) in the core root; (3) place `cli/aeris.cmd` in its `cli` subdirectory; (4) add only the `cli` directory to PATH, not the GUI directory. Name resolution: the `aeris` command goes through `cli/aeris.cmd` to `aeris.exe` — the single user entry point (D-60); its local diagnostics (`config check` / `connect` / `resolve` / `tun`) delegate to the same core implementations (D-60 decision 4). `aeris-core.exe` keeps its own name and makes no `aeris` claim. Installer registration is not implemented. The project license is pending upstream audit; no third-party code is included here.
 
 Configuration branch: see [implementation status](docs/CONFIG-IMPLEMENTATION.md). `aeris config check FILE` does not establish runtime compatibility or activate anything.
