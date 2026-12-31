@@ -206,6 +206,7 @@ impl UdpSessionManager {
             defragger: Defragger::new(),
             sessions: self.sessions.clone(),
             send_ctx: self.send_ctx.clone(),
+            disarmed: false,
         })
     }
 
@@ -285,6 +286,12 @@ pub struct UdpSession {
     defragger: Defragger,
     sessions: Arc<Mutex<HashMap<u32, tokio::sync::mpsc::Sender<UdpMessage>>>>,
     send_ctx: Arc<UdpSendContext>,
+    /// M-16д: «разоружение» для сплита — [`UdpSession::split`] повышает
+    /// флаг ЗАРАНЕЕ (E0509: `Drop` запрещает разборку полей — сплит
+    /// выполняется через `mem::replace`), поэтому `Drop` оригинала
+    /// становится NO-OP'ом; дерегистрацию выполняет send-половина
+    /// (семантика референса `Close()`).
+    disarmed: bool,
 }
 
 impl UdpSession {
@@ -296,44 +303,22 @@ impl UdpSession {
 
     /// Receive the next COMPLETE (defragmented) message. Blocks until one
     /// arrives or the session/connection closes (reference `Receive()`).
+    ///
+    /// M-16д: тело — [`udp_body_recv`] (единое; [`UdpRecvHalf`]
+    /// делегирует в него же — AGENTS §3).
     pub async fn recv(&mut self) -> Result<UdpRecv> {
-        loop {
-            let msg = self
-                .rx
-                .recv()
-                .await
-                .ok_or(Error::new(ErrorKind::Closed, "udp session closed"))?;
-            if let Some(df) = self.defragger.feed(&msg) {
-                return Ok(UdpRecv {
-                    data: df.data,
-                    addr: df.addr,
-                });
-            }
-            // Incomplete fragment set — wait for the rest.
-        }
+        udp_body_recv(&mut self.rx, &mut self.defragger).await
     }
 
     /// Send one UDP message to `addr` ("host:port"). Synchronous: quinn
     /// datagram send is non-blocking (unreliable, oldest-discarded queue —
     /// same semantics as the reference quic-go SendDatagram). Oversized
     /// messages fragment automatically under a fresh random PacketID.
+    ///
+    /// M-16д: тело — [`udp_body_send`] (единое; [`UdpSendHalf`]
+    /// делегирует в него же — AGENTS §3).
     pub fn send(&mut self, data: &[u8], addr: &str) -> Result<()> {
-        let addr_len = addr.len();
-        if addr_len == 0 || addr_len > MAX_MESSAGE_LENGTH {
-            return Err(Error::new(
-                ErrorKind::InvalidAddress,
-                "address length out of range",
-            ));
-        }
-        let msg = UdpMessage {
-            session_id: self.id,
-            packet_id: 0, // reference: unfragmented → PacketID 0
-            frag_id: 0,
-            frag_count: 1,
-            addr: addr.to_owned(),
-            data: data.to_vec(),
-        };
-        self.send_ctx.send_message(&msg)
+        udp_body_send(self.id, &self.send_ctx, data, addr)
     }
 
     /// Deregister the session (reference `Close()`). In-flight messages
@@ -341,11 +326,46 @@ impl UdpSession {
     pub fn close(self) {
         deregister(&self.sessions, self.id);
     }
+
+    /// Split the association into INDEPENDENT send/recv halves (M-16д —
+    /// паритет сплита `aeris-anytls`/`aeris-trojan`/`aeris-vmess`: TUN-мост
+    /// требует конкурентных направлений датаграмм без сериализации).
+    ///
+    /// [`UdpSession`] реализует `Drop` (дерегистрация — референс
+    /// `Close()`) — разборка полей запрещена (E0509); сплит выполняется
+    /// через `mem::replace`: `disarmed` повышается ЗАРАНЕЕ, поэтому
+    /// `Drop` оригинала становится NO-OP'ом (прецедент
+    /// `aeris-anytls::AnytlsStream::split`). Дерегистрацию выполняет
+    /// [`UdpSendHalf`] при своём `Drop` (семантика референса `Close()`:
+    /// сообщения в очереди канала остаются доступными приёму до дропа
+    /// [`UdpRecvHalf`]).
+    pub fn split(mut self) -> (UdpSendHalf, UdpRecvHalf) {
+        self.disarmed = true;
+        let id = self.id;
+        let sessions_slot = Arc::clone(&self.sessions);
+        let sessions = std::mem::replace(&mut self.sessions, sessions_slot);
+        let send_ctx_slot = Arc::clone(&self.send_ctx);
+        let send_ctx = std::mem::replace(&mut self.send_ctx, send_ctx_slot);
+        let rx = std::mem::replace(&mut self.rx, empty_receiver());
+        let defragger = std::mem::replace(&mut self.defragger, Defragger::new());
+        (
+            UdpSendHalf {
+                id,
+                sessions,
+                send_ctx,
+            },
+            UdpRecvHalf { rx, defragger },
+        )
+    }
 }
 
 impl Drop for UdpSession {
     fn drop(&mut self) {
-        deregister(&self.sessions, self.id);
+        // M-16д: `split` разоружает оригинал — NO-OP (дерегистрацию
+        // выполняет send-половина).
+        if !self.disarmed {
+            deregister(&self.sessions, self.id);
+        }
     }
 }
 
@@ -353,6 +373,124 @@ impl std::fmt::Debug for UdpSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UdpSession").field("id", &self.id).finish()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Split halves (M-16д — паритет-программа отложенных протоколов)
+// ---------------------------------------------------------------------------
+
+/// Send-половина сплита (M-16д): отправляет датаграммы с SessionID
+/// сессии. Drop — дерегистрация (семантика референса `Close()`:
+/// сообщения в очереди канала остаются доступными приёму).
+pub struct UdpSendHalf {
+    id: u32,
+    sessions: Arc<Mutex<HashMap<u32, tokio::sync::mpsc::Sender<UdpMessage>>>>,
+    send_ctx: Arc<UdpSendContext>,
+}
+
+impl UdpSendHalf {
+    /// Session identifier (u32, sequential from 1).
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Send one UDP message to `addr` ("host:port") (единое тело
+    /// [`udp_body_send`]).
+    pub fn send(&mut self, data: &[u8], addr: &str) -> Result<()> {
+        udp_body_send(self.id, &self.send_ctx, data, addr)
+    }
+}
+
+impl Drop for UdpSendHalf {
+    fn drop(&mut self) {
+        deregister(&self.sessions, self.id);
+    }
+}
+
+impl std::fmt::Debug for UdpSendHalf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpSendHalf").field("id", &self.id).finish()
+    }
+}
+
+/// Recv-половина сплита (M-16д): принимает целые (дефрагментированные)
+/// датаграммы. Drop — приём прекращается (канал умирает; `try_send`
+/// диспетчера в мёртвый приёмник тихо проваливается —
+/// drop-on-full/dead-семантика). Дерегистрация НЕ выполняется —
+/// её зона ответственности send-половины (референс `Close()`).
+pub struct UdpRecvHalf {
+    rx: tokio::sync::mpsc::Receiver<UdpMessage>,
+    defragger: Defragger,
+}
+
+impl UdpRecvHalf {
+    /// Receive the next COMPLETE (defragmented) message (единое тело
+    /// [`udp_body_recv`]).
+    pub async fn recv(&mut self) -> Result<UdpRecv> {
+        udp_body_recv(&mut self.rx, &mut self.defragger).await
+    }
+}
+
+impl std::fmt::Debug for UdpRecvHalf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpRecvHalf").finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Единые тела (M-16д — `UdpSession` и половины делегируют, логика НЕ
+// дублируется (AGENTS §3); прецедент `aeris-anytls::uot_body_*`)
+// ---------------------------------------------------------------------------
+
+/// UDP-тело: отправка (единое для [`UdpSession::send`] и
+/// [`UdpSendHalf::send`]).
+fn udp_body_send(id: u32, send_ctx: &UdpSendContext, data: &[u8], addr: &str) -> Result<()> {
+    let addr_len = addr.len();
+    if addr_len == 0 || addr_len > MAX_MESSAGE_LENGTH {
+        return Err(Error::new(
+            ErrorKind::InvalidAddress,
+            "address length out of range",
+        ));
+    }
+    let msg = UdpMessage {
+        session_id: id,
+        packet_id: 0, // reference: unfragmented → PacketID 0
+        frag_id: 0,
+        frag_count: 1,
+        addr: addr.to_owned(),
+        data: data.to_vec(),
+    };
+    send_ctx.send_message(&msg)
+}
+
+/// UDP-тело: приём (единое для [`UdpSession::recv`] и
+/// [`UdpRecvHalf::recv`]).
+async fn udp_body_recv(
+    rx: &mut tokio::sync::mpsc::Receiver<UdpMessage>,
+    defragger: &mut Defragger,
+) -> Result<UdpRecv> {
+    loop {
+        let msg = rx
+            .recv()
+            .await
+            .ok_or(Error::new(ErrorKind::Closed, "udp session closed"))?;
+        if let Some(df) = defragger.feed(&msg) {
+            return Ok(UdpRecv {
+                data: df.data,
+                addr: df.addr,
+            });
+        }
+        // Incomplete fragment set — wait for the rest.
+    }
+}
+
+/// «Мёртвый» приёмник для `mem::replace` в [`UdpSession::split`]
+/// (E0509: `Drop` запрещает разборку полей): без отправителя заглушка
+/// живёт до конца сплита и дропается вместе с оригиналом.
+fn empty_receiver() -> tokio::sync::mpsc::Receiver<UdpMessage> {
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    rx
 }
 
 fn deregister(sessions: &Arc<Mutex<HashMap<u32, tokio::sync::mpsc::Sender<UdpMessage>>>>, id: u32) {

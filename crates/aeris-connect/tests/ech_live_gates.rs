@@ -471,7 +471,7 @@ async fn hy2_connect_result(ech_config_b64: Option<String>) -> Result<(), Connec
     let tls = stand_probe_tls(ech_config_b64.as_deref());
     // `connect_hysteria2` — !Send-будущее (крейтовый connect принимает
     // &mut dyn Rng): инлайн-авейт на current-thread-рантайме #[tokio::test].
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, connect_hysteria2(&spec, tls))
+    let conn = tokio::time::timeout(CONNECT_TIMEOUT, connect_hysteria2(&spec, tls, None))
         .await
         .expect("коннект-таймаут стенда")?;
     drop(conn);

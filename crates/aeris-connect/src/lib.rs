@@ -113,7 +113,7 @@ pub use shadowsocks::{
 pub mod hysteria2;
 pub use hysteria2::{
     Hysteria2NodeSpec, Hysteria2TcpTunnel, connect_hysteria2, connect_hysteria2_tcp,
-    hysteria2_client_tls,
+    hysteria2_client_tls, hysteria2_target_addr,
 };
 
 /// Shared ECH module (Mihomo `ECHOptions`): парсинг `ech-opts` + резолв

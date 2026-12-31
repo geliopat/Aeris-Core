@@ -87,21 +87,41 @@ impl TcpSession {
         Ok(Self { send, recv })
     }
 
+    /// Split the session into INDEPENDENT read/write halves (M-16д —
+    /// паритет сплита `aeris-anytls`/`aeris-trojan`/`aeris-vmess`:
+    /// TUN-мост требует ДВЕ независимые владеющие половины
+    /// конкурентных направлений). [`TcpSession`] НЕ реализует `Drop` —
+    /// сплит есть ПРОСТАЯ полевая разборка (без `mem::replace`).
+    ///
+    /// Drop-семантика полов (контракт quinn 0.11 — проверено по
+    /// исходникам `SendStream::drop`/`RecvStream::drop`):
+    /// * Drop [`TcpWriteHalf`] — quinn `SendStream` сам шлёт FIN
+    ///   (`Drop` вызывает `finish()`) — best-effort graceful close
+    ///   (семантика [`TcpSession::close`]);
+    /// * Drop [`TcpReadHalf`] — приём прекращается (очистка
+    ///   quinn `RecvStream`).
+    pub fn split(self) -> (TcpReadHalf, TcpWriteHalf) {
+        let TcpSession { send, recv } = self;
+        (TcpReadHalf { recv }, TcpWriteHalf { send })
+    }
+
     /// Read tunnel data into `buf`.
     ///
     /// Returns `Ok(0)` at a clean peer finish (EOF — reference `io.EOF`).
     /// Cancel-safe (quinn [`quinn::RecvStream::read`] contract).
+    ///
+    /// M-16д: тело — [`tcp_body_read`] (единое; [`TcpReadHalf`]
+    /// делегирует в него же — AGENTS §3).
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        match self.recv.read(buf).await {
-            Ok(Some(n)) => Ok(n),
-            Ok(None) => Ok(0),
-            Err(e) => Err(map_read_error(e)),
-        }
+        tcp_body_read(&mut self.recv, buf).await
     }
 
     /// Write tunnel data (flow-control aware: waits for send-window space).
+    ///
+    /// M-16д: тело — [`tcp_body_write`] (единое; [`TcpWriteHalf`]
+    /// делегирует в него же — AGENTS §3).
     pub async fn write(&mut self, data: &[u8]) -> Result<()> {
-        self.send.write_all(data).await.map_err(map_write_error)
+        tcp_body_write(&mut self.send, data).await
     }
 
     /// Gracefully close the session (reference `tcpConn.Close()`): FIN on
@@ -111,6 +131,70 @@ impl TcpSession {
         let _ = self.send.finish();
         let _ = self.recv.stop(STREAM_CLOSE_CODE);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Split halves (M-16д — паритет-программа отложенных протоколов)
+// ---------------------------------------------------------------------------
+
+/// TCP-приёмная половина сплита (M-16д): доставляет байты туннеля
+/// пира. Drop — приём прекращается (контракт quinn `RecvStream`).
+pub struct TcpReadHalf {
+    recv: RecvStream,
+}
+
+impl TcpReadHalf {
+    /// Read tunnel data into `buf` (единое тело [`tcp_body_read`]).
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        tcp_body_read(&mut self.recv, buf).await
+    }
+}
+
+impl std::fmt::Debug for TcpReadHalf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpReadHalf").finish_non_exhaustive()
+    }
+}
+
+/// TCP-записьная половина сплита (M-16д): пишет байты туннеля.
+/// Drop — best-effort FIN (контракт quinn `SendStream`: `Drop`
+/// вызывает `finish()`).
+pub struct TcpWriteHalf {
+    send: SendStream,
+}
+
+impl TcpWriteHalf {
+    /// Write tunnel data (единое тело [`tcp_body_write`]).
+    pub async fn write(&mut self, data: &[u8]) -> Result<()> {
+        tcp_body_write(&mut self.send, data).await
+    }
+}
+
+impl std::fmt::Debug for TcpWriteHalf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpWriteHalf").finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Единые тела (M-16д — `TcpSession` и половины делегируют, логика НЕ
+// дублируется (AGENTS §3); прецедент `aeris-anytls::stream_body_*`)
+// ---------------------------------------------------------------------------
+
+/// TCP-тело: приём (единое для [`TcpSession::read`] и
+/// [`TcpReadHalf::read`]).
+async fn tcp_body_read(recv: &mut RecvStream, buf: &mut [u8]) -> Result<usize> {
+    match recv.read(buf).await {
+        Ok(Some(n)) => Ok(n),
+        Ok(None) => Ok(0),
+        Err(e) => Err(map_read_error(e)),
+    }
+}
+
+/// TCP-тело: запись (единое для [`TcpSession::write`] и
+/// [`TcpWriteHalf::write`]).
+async fn tcp_body_write(send: &mut SendStream, data: &[u8]) -> Result<()> {
+    send.write_all(data).await.map_err(map_write_error)
 }
 
 // ---------------------------------------------------------------------------

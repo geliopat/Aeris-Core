@@ -6,7 +6,7 @@
 //!
 //! [`CompositionDialer`] — носители под одним [`ProxyDialer`]-
 //! контрактом (M-16а — два; M-16б — третий; M-16в — четвёртый;
-//! M-16г — пятый):
+//! M-16г — пятый; M-16д — шестой):
 //!
 //! * [`SsTunDialer`] — SS-семейство (классический Shadowsocks +
 //!   ss2022; реестры раскладывает композиция `node_composition`);
@@ -16,16 +16,19 @@
 //!   композиции);
 //! * [`AnytlsTunDialer`] — AnyTLS (M-16г; реестр `anytls_nodes`
 //!   композиции);
+//! * [`Hysteria2TunDialer`] — Hysteria2 (M-16д; реестр
+//!   `hysteria2_nodes` композиции);
 //! * [`CarrierDialer`] — несущий композит vless + WG-ноги
 //!   (прежняя прод-форма; не изменён).
 //!
 //! Диспетч — по ПРИНАДЛЕЖНОСТИ имени: имя в SS-реестре → SS-носитель,
 //! иначе в VMess-реестре → VMess-носитель, иначе в Trojan-реестре →
-//! Trojan-носитель, иначе в AnyTLS-реестре → AnyTLS-носитель, иначе →
-//! несущий. Реестры ДИСКРЕТНЫ (композиция
-//! кладёт запись `proxies[]` в РОВНО ОДИН носитель;
-//! ss/vmess/trojan/anytls+`dialer-proxy`/ss/vmess/trojan/anytls+
-//! `smux` — ОТЛОЖЕНЫ
+//! Trojan-носитель, иначе в AnyTLS-реестре → AnyTLS-носитель, иначе в
+//! Hysteria2-реестре → Hysteria2-носитель, иначе → несущий. Реестры
+//! ДИСКРЕТНЫ (композиция кладёт запись `proxies[]` в РОВНО ОДИН
+//! носитель;
+//! ss/vmess/trojan/anytls/hysteria2+`dialer-proxy`/ss/vmess/trojan/
+//! anytls/hysteria2+`smux` — ОТЛОЖЕНЫ
 //! на композиции, [`DeferredReason`](crate::node_composition::
 //! DeferredReason)), поэтому пересечения имён невозможны по
 //! конструкции — скрытых приоритетов нет.
@@ -47,6 +50,7 @@
 use crate::anytls_dialer::AnytlsTunDialer;
 use crate::carrier_dialer::{CarrierDialer, CarrierTcpSession, CarrierUdpSession};
 use crate::dns_endpoint_router::{PollDatagram, PollSession};
+use crate::hysteria2_dialer::Hysteria2TunDialer;
 use crate::ss_dialer::SsTunDialer;
 use crate::trojan_dialer::TrojanTunDialer;
 use crate::tun_bridge::{BridgeTcpSession, BridgeUdpSession};
@@ -64,19 +68,23 @@ pub struct CompositionDialer {
     trojan: TrojanTunDialer,
     /// AnyTLS-носитель (M-16г — паритет-программа).
     anytls: AnytlsTunDialer,
+    /// Hysteria2-носитель (M-16д — паритет-программа).
+    hysteria2: Hysteria2TunDialer,
     carrier: CarrierDialer,
 }
 
 impl CompositionDialer {
     /// Роутер над SS-носителем, VMess-носителем (M-16б), Trojan-
-    /// носителем (M-16в), AnyTLS-носителем (M-16г) и несущим
-    /// композитом (реестры ДИСКРЕТНЫ — композиция; приоритеты не нужны).
+    /// носителем (M-16в), AnyTLS-носителем (M-16г), Hysteria2-
+    /// носителем (M-16д) и несущим композитом (реестры ДИСКРЕТНЫ —
+    /// композиция; приоритеты не нужны).
     #[must_use]
     pub fn new(
         ss: SsTunDialer,
         vmess: VmessTunDialer,
         trojan: TrojanTunDialer,
         anytls: AnytlsTunDialer,
+        hysteria2: Hysteria2TunDialer,
         carrier: CarrierDialer,
     ) -> Self {
         Self {
@@ -84,6 +92,7 @@ impl CompositionDialer {
             vmess,
             trojan,
             anytls,
+            hysteria2,
             carrier,
         }
     }
@@ -115,6 +124,13 @@ impl CompositionDialer {
     pub fn owns_anytls(&self, proxy: &str) -> bool {
         self.anytls.has_node(proxy)
     }
+
+    /// Принадлежит ли имя Hysteria2-носителю (M-16д; диагностика/
+    /// тесты — диспетч-форма).
+    #[must_use]
+    pub fn owns_hysteria2(&self, proxy: &str) -> bool {
+        self.hysteria2.has_node(proxy)
+    }
 }
 
 /// TCP-сессия композитного роутера (enum носителей — делегирование;
@@ -128,6 +144,8 @@ pub enum CompositionTcpSession {
     Trojan(BridgeTcpSession),
     /// AnyTLS-мостовая сессия (носитель [`AnytlsTunDialer`], M-16г).
     Anytls(BridgeTcpSession),
+    /// Hysteria2-мостовая сессия (носитель [`Hysteria2TunDialer`], M-16д).
+    Hysteria2(BridgeTcpSession),
     /// Сессия несущего композита (носитель [`CarrierDialer`]).
     Carrier(CarrierTcpSession),
 }
@@ -135,13 +153,14 @@ pub enum CompositionTcpSession {
 impl TcpProxySession for CompositionTcpSession {
     fn write_payload(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
-            // SS, VMess, Trojan и AnyTLS — один мост-продукт
+            // SS, VMess, Trojan, AnyTLS и Hysteria2 — один мост-продукт
             // (`BridgeTcpSession`): делегирование без дублирования
             // (AGENTS §3).
             Self::Ss(session)
             | Self::Vmess(session)
             | Self::Trojan(session)
-            | Self::Anytls(session) => session.write_payload(buf),
+            | Self::Anytls(session)
+            | Self::Hysteria2(session) => session.write_payload(buf),
             // Явная квалификация: у `CarrierTcpSession` ЕСТЬ и
             // поллинг-контракт роутера (одинаковые имена методов).
             Self::Carrier(session) => {
@@ -155,7 +174,8 @@ impl TcpProxySession for CompositionTcpSession {
             Self::Ss(session)
             | Self::Vmess(session)
             | Self::Trojan(session)
-            | Self::Anytls(session) => session.read_response(buf),
+            | Self::Anytls(session)
+            | Self::Hysteria2(session) => session.read_response(buf),
             Self::Carrier(session) => {
                 <CarrierTcpSession as TcpProxySession>::read_response(session, buf)
             }
@@ -173,6 +193,8 @@ pub enum CompositionUdpSession {
     Trojan(BridgeUdpSession),
     /// AnyTLS-мостовой путь (носитель [`AnytlsTunDialer`], M-16г).
     Anytls(BridgeUdpSession),
+    /// Hysteria2-мостовой путь (носитель [`Hysteria2TunDialer`], M-16д).
+    Hysteria2(BridgeUdpSession),
     /// Путь несущего композита (носитель [`CarrierDialer`]).
     Carrier(CarrierUdpSession),
 }
@@ -184,7 +206,8 @@ impl UdpProxySession for CompositionUdpSession {
             Self::Ss(session)
             | Self::Vmess(session)
             | Self::Trojan(session)
-            | Self::Anytls(session) => session.send_payload(buf),
+            | Self::Anytls(session)
+            | Self::Hysteria2(session) => session.send_payload(buf),
             // Явная квалификация — см. [`CompositionTcpSession`].
             Self::Carrier(session) => {
                 <CarrierUdpSession as UdpProxySession>::send_payload(session, buf)
@@ -197,7 +220,8 @@ impl UdpProxySession for CompositionUdpSession {
             Self::Ss(session)
             | Self::Vmess(session)
             | Self::Trojan(session)
-            | Self::Anytls(session) => session.recv_response(buf),
+            | Self::Anytls(session)
+            | Self::Hysteria2(session) => session.recv_response(buf),
             Self::Carrier(session) => {
                 <CarrierUdpSession as UdpProxySession>::recv_response(session, buf)
             }
@@ -260,6 +284,12 @@ impl ProxyDialer for CompositionDialer {
                 self.anytls.dial_tcp(proxy, dst_ip, dst_port)?,
             ));
         }
+        // Hysteria2-носитель (M-16д): та же дисциплина дискретных веток.
+        if self.hysteria2.has_node(proxy) {
+            return Ok(CompositionTcpSession::Hysteria2(
+                self.hysteria2.dial_tcp(proxy, dst_ip, dst_port)?,
+            ));
+        }
         Ok(CompositionTcpSession::Carrier(
             self.carrier.dial_tcp(proxy, dst_ip, dst_port)?,
         ))
@@ -292,6 +322,12 @@ impl ProxyDialer for CompositionDialer {
         if self.anytls.has_node(proxy) {
             return Ok(CompositionUdpSession::Anytls(
                 self.anytls.dial_udp(proxy, dst_ip, dst_port)?,
+            ));
+        }
+        // Hysteria2-носитель (M-16д): та же дисциплина дискретных веток.
+        if self.hysteria2.has_node(proxy) {
+            return Ok(CompositionUdpSession::Hysteria2(
+                self.hysteria2.dial_udp(proxy, dst_ip, dst_port)?,
             ));
         }
         Ok(CompositionUdpSession::Carrier(
@@ -393,6 +429,18 @@ mod tests {
         })
     }
 
+    /// Hysteria2-запись (минимальная валидная форма парсера — гейты
+    /// `hysteria2.rs`: `password` обязателен непустым; M-16д).
+    fn hysteria2_entry(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "hysteria2",
+            "server": "127.0.0.1",
+            "port": 8443,
+            "password": "k9Jx2mQpL7vR4wNs",
+        })
+    }
+
     /// Диспетч-форма: имя → носитель (дискретность реестров —
     /// запись попадает в РОВНО один; переключений нет).
     #[test]
@@ -403,10 +451,11 @@ mod tests {
             vmess_entry("vm"),
             trojan_entry("tj"),
             anytls_entry("at"),
+            hysteria2_entry("hy"),
             vless_entry("vl"),
         ]));
         let composition = compose_nodes(&doc).expect("композиция");
-        // Реестры дискретны: шесть имён — пять носителей.
+        // Реестры дискретны: семь имён — шесть носителей.
         let ss_templates = composition.ss_nodes();
         assert!(ss_templates.contains_key("ss-old"));
         assert!(ss_templates.contains_key("ss-new"));
@@ -424,6 +473,10 @@ mod tests {
         assert!(composition.anytls_nodes().contains_key("at"));
         assert!(!composition.anytls_nodes().contains_key("tj"));
         assert!(!composition.nodes().contains_key("at"));
+        // M-16д: Hysteria2-реестр дискретен (имя НЕ попадает в остальные).
+        assert!(composition.hysteria2_nodes().contains_key("hy"));
+        assert!(!composition.hysteria2_nodes().contains_key("at"));
+        assert!(!composition.nodes().contains_key("hy"));
 
         let runtime = tokio::runtime::Runtime::new().expect("рантайм");
         let dialer = CompositionDialer::new(
@@ -454,6 +507,12 @@ mod tests {
                 None,
                 None,
             ),
+            crate::hysteria2_dialer::Hysteria2TunDialer::new(
+                runtime.handle().clone(),
+                composition.hysteria2_nodes().clone(),
+                None,
+                None,
+            ),
             crate::carrier_dialer::CarrierDialer::new(
                 runtime.handle().clone(),
                 crate::tun_bridge::VlessTunDialer::new(
@@ -481,6 +540,9 @@ mod tests {
         // M-16г: принадлежность — по реестру AnyTLS.
         assert!(dialer.owns_anytls("at"));
         assert!(!dialer.owns_anytls("tj"));
+        // M-16д: принадлежность — по реестру Hysteria2.
+        assert!(dialer.owns_hysteria2("hy"));
+        assert!(!dialer.owns_hysteria2("at"));
     }
 
     /// Имя вне обоих носителей — честный «unknown proxy» (скрытых
@@ -515,6 +577,12 @@ mod tests {
             crate::anytls_dialer::AnytlsTunDialer::new(
                 runtime.handle().clone(),
                 composition.anytls_nodes().clone(),
+                None,
+                None,
+            ),
+            crate::hysteria2_dialer::Hysteria2TunDialer::new(
+                runtime.handle().clone(),
+                composition.hysteria2_nodes().clone(),
                 None,
                 None,
             ),

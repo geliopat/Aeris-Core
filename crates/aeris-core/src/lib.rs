@@ -320,8 +320,10 @@ pub mod node_composition;
 // M-16б: второй носитель роутера — VMess (`VmessTunDialer`).
 // M-16в: третий носитель роутера — Trojan (`TrojanTunDialer`).
 // M-16г: четвёртый носитель роутера — AnyTLS (`AnytlsTunDialer`).
+// M-16д: пятый носитель роутера — Hysteria2 (`Hysteria2TunDialer`).
 pub mod anytls_dialer;
 pub mod composition_dialer;
+pub mod hysteria2_dialer;
 pub mod ss_dialer;
 pub mod trojan_dialer;
 pub mod vmess_dialer;

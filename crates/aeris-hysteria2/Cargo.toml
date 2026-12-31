@@ -76,3 +76,8 @@ base64 = "=0.23.1"
 # dev-deps aeris-shadowsocks2022 — прецедент среза C; в прод-зависимости
 # фичи не добавляются).
 tokio = { version = "=1.54.1", features = ["macros"] }
+# M-16д: тестовые сертификаты харнесса сплита (QUIC-петля) — тот же пин,
+# что в dev-deps aeris-tls/aeris-vless/aeris-xhttp-transport (узел УЖЕ в
+# lock-графе — граф НЕ растёт, лок получает строку зависимости;
+# DEPENDENCY-POLICY). В прод-сборку не попадает.
+rcgen = "=0.14.12"

@@ -719,6 +719,9 @@ fn run_session(
     // M-16г: AnyTLS-шаблоны композиции (дискретный реестр — та же
     // дисциплина: два экземпляра, владение раздельное).
     let anytls_nodes = composition.anytls_nodes().clone();
+    // M-16д: Hysteria2-шаблоны композиции (дискретный реестр — та же
+    // дисциплина: два экземпляра, владение раздельное).
+    let hysteria2_nodes = composition.hysteria2_nodes().clone();
     // Каскад `dialer-proxy` для vless-носителя (срез 12-40 C23c):
     // карта несущих — в оба диалера (главный + роутерный).
     let vless_carriers = composition.vless_carriers().clone();
@@ -739,6 +742,10 @@ fn run_session(
     // M-16г: AnyTLS-ноды — та же дисциплина известность-реестра.
     for name in anytls_nodes.keys() {
         eprintln!("aeris-core: the anytls node registered: name={name:?}");
+    }
+    // M-16д: Hysteria2-ноды — та же дисциплина известность-реестра.
+    for name in hysteria2_nodes.keys() {
+        eprintln!("aeris-core: the hysteria2 node registered: name={name:?}");
     }
     // M-16а: UDP-способность SS-нод — индекс (5a0d) строится ПОСЛЕ
     // сборки диалеров (роутерная ветка консумирует `ss_nodes`),
@@ -764,6 +771,15 @@ fn run_session(
         .iter()
         .map(|(name, spec)| (name.clone(), spec.udp))
         .collect();
+    // M-16д: UDP Hysteria2-нод — НОДНОГО `udp`-столбца НЕТ (UDP
+    // включается СЕРВЕРОМ через auth — `Hysteria-UDP`); индекс
+    // объявляет `(name, true)` — паритет хардкода mihomo `UDP: true`
+    // (адаптер QUIC-семейства; фактическая способность — серверная,
+    // честный отказ на диале — `Hysteria2Connection::udp`).
+    let hysteria2_udp_pairs: Vec<(String, bool)> = hysteria2_nodes
+        .keys()
+        .map(|name| (name.clone(), true))
+        .collect();
     let tls = aeris_tls::system_client_config()
         .map(Arc::new)
         .map_err(|error| format!("the system TLS config: {error}"))?;
@@ -776,7 +792,8 @@ fn run_session(
     // CompositionDialer): имя ноды в SS-реестре → SS-носитель, в
     // VMess-реестре (M-16б) → VMess-носитель, в Trojan-реестре
     // (M-16в) → Trojan-носитель, в AnyTLS-реестре (M-16г) →
-    // AnyTLS-носитель, иначе → несущий композит vless+WG
+    // AnyTLS-носитель, в Hysteria2-реестре (M-16д) → Hysteria2-
+    // носитель, иначе → несущий композит vless+WG
     // (реестры ДИСКРЕТНЫ — композиция раскладывает запись в один
     // носитель).
     let dialer = crate::composition_dialer::CompositionDialer::new(
@@ -811,6 +828,14 @@ fn run_session(
             Some(Arc::clone(&tls)),
             vless_seam.clone(),
         ),
+        // M-16д: Hysteria2-носитель (реестр дискретен — композиция;
+        // `Transport`-параметра НЕТ — крейт владеет QUIC-транспортом).
+        crate::hysteria2_dialer::Hysteria2TunDialer::new(
+            runtime.handle().clone(),
+            hysteria2_nodes.clone(),
+            Some(Arc::clone(&tls)),
+            vless_seam.clone(),
+        ),
         crate::carrier_dialer::CarrierDialer::new(
             runtime.handle().clone(),
             VlessTunDialer::new(
@@ -829,8 +854,9 @@ fn run_session(
     // мутабельный диалер пайплайна НЕ шарится; роутер диалится из
     // pump-потока DNS-запросов). M-16а: та же роутерная форма
     // (SS-носитель + несущий); M-16б: + VMess-носитель; M-16в: +
-    // Trojan-носитель; M-16г: + AnyTLS-носитель — DoH-сервер,
-    // привязанный к SS/Vmess/Trojan/AnyTLS-ноде, консумирует путь
+    // Trojan-носитель; M-16г: + AnyTLS-носитель; M-16д: +
+    // Hysteria2-носитель — DoH-сервер, привязанный к
+    // SS/Vmess/Trojan/AnyTLS/Hysteria2-ноде, консумирует путь
     // роутерного шва.
     let router_dialer = Arc::new(crate::dns_endpoint_router::CarrierRoutedDialer::new(
         crate::composition_dialer::CompositionDialer::new(
@@ -866,6 +892,15 @@ fn run_session(
             crate::anytls_dialer::AnytlsTunDialer::new(
                 runtime.handle().clone(),
                 anytls_nodes.clone(),
+                Some(Arc::clone(&tls)),
+                vless_seam.clone(),
+            ),
+            // M-16д: Hysteria2-носитель роутера (та же дисциплина
+            // клона; `Transport`-параметра НЕТ — крейт владеет
+            // QUIC-транспортом).
+            crate::hysteria2_dialer::Hysteria2TunDialer::new(
+                runtime.handle().clone(),
+                hysteria2_nodes.clone(),
                 Some(Arc::clone(&tls)),
                 vless_seam.clone(),
             ),
@@ -926,7 +961,11 @@ fn run_session(
             // M-16в: Trojan-ноды — та же дисциплина индекса.
             .chain(trojan_udp_pairs)
             // M-16г: AnyTLS-ноды — та же дисциплина индекса.
-            .chain(anytls_udp_pairs),
+            .chain(anytls_udp_pairs)
+            // M-16д: Hysteria2-ноды — та же дисциплина индекса
+            // (нодного `udp`-столбца нет; индекс — паритет хардкода
+            // mihomo `UDP: true`, модуль-док `hysteria2_dialer`).
+            .chain(hysteria2_udp_pairs),
     );
     // (5a0) D13 роутер (срез 12-38b): снимок поверхности ДО консюма
     // цепей/групп композицией (клон — пайплайн получает свою пару);
@@ -935,13 +974,15 @@ fn run_session(
     // M-16а: известность-проверка роутера — имена ноды vless + SS-
     // носителя (диал-форма роутера консумирует оба реестра).
     // M-16б: + VMess-носитель; M-16в: + Trojan-носитель; M-16г: +
-    // AnyTLS-носитель (та же диспетч-форма роутера).
+    // AnyTLS-носитель; M-16д: + Hysteria2-носитель (та же диспетч-
+    // форма роутера).
     let mut known_nodes: std::collections::HashSet<String> =
         composition.nodes().keys().cloned().collect();
     known_nodes.extend(ss_nodes.keys().cloned());
     known_nodes.extend(vmess_nodes.keys().cloned());
     known_nodes.extend(trojan_nodes.keys().cloned());
     known_nodes.extend(anytls_nodes.keys().cloned());
+    known_nodes.extend(hysteria2_nodes.keys().cloned());
     dns_router.arm(router_dialer, known_nodes);
     let mut session = WorkerSession::compose(
         &dns,

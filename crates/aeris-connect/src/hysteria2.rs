@@ -61,10 +61,14 @@
 //! * `tls: false` — QUIC TLS is inherent to the protocol →
 //!   [`ConnectError::Unsupported`] (Trojan precedent).
 //! * TLS trust/profile fields УЗЛА (`skip-cert-verify`, `fingerprint`,
-//!   `certificate`, `private-key`, `name-cert-verify`, `alpn`) — not
-//!   consumed: the QUIC TLS configuration comes from the caller
-//!   (`Arc<ClientConfig>`, Trojan/VMess precedent; the crate forces the
-//!   protocol-mandated `h3` ALPN); aeris-config shape-checks them.
+//!   `certificate`, `private-key`, `name-cert-verify`) — консумируются
+//!   (`TrustFields`, срез C6/12-40b): [`hysteria2_client_tls`] строит
+//!   пер-нода конфиг (паритет `GetTLSConfig`); вызывающая сторона
+//!   гейтит пер-нода конфигурацию [`Hysteria2NodeSpec::
+//!   tls_overrides_active`] (гибрид M-16г — решение владельца
+//!   01.01.2027). `alpn` верхнего уровня НЕ консумируется: крейт
+//!   принудительно ставит протокольный `h3` (док-модуль
+//!   `aeris-hysteria2`).
 //!   ВЛОЖЕННЫЕ поля `realm-opts.*` (sni/skip-cert-verify/alpn/...) —
 //!   консумируются: контроль-канал realm (см. «Realm-режим (A4.3)»).
 //!
@@ -518,6 +522,21 @@ impl Hysteria2NodeSpec {
         // клэмп-гейт крейта `HopSocket::new` — защита в глубину).
         opts.hop = self.hop.clone();
         opts
+    }
+
+    /// Активны ли TLS-переопределения узла (M-16д — паритет-программа:
+    /// публичный гейт для вызывающей стороны, прецедент
+    /// [`crate::anytls::AnytlsNodeSpec::tls_overrides_active`] —
+    /// решение владельца 01.01.2027): НЕактивный набор = общий
+    /// TLS-конфиг вызывающей стороны — нулевое изменение поведения;
+    /// активный (ECH/trust-поля) — пер-нода конфиг
+    /// [`hysteria2_client_tls`]. Hysteria2 БЕЗ shadow-tls-колонки:
+    /// спека её НЕ парсит (активный блок — тихий игнор, дисциплина
+    /// `reality-opts`); REALITY у Hysteria2 НЕТ — исключение
+    /// REALITY-композиции (прецедент C6) неприменимо.
+    #[must_use]
+    pub fn tls_overrides_active(&self) -> bool {
+        self.ech.is_some() || self.trust.is_active()
     }
 }
 
@@ -1523,8 +1542,12 @@ fn build_control_tls(
 /// семьи). Пустой список STUN → пустой результат → крейтовый поток
 /// падает на дискавери («realm STUN discovery»; Go падает раньше —
 /// «no STUN servers resolved»; исход идентичен).
+///
+/// M-16д: шов нодного резолвера (D-A4.3-1: DNS — забота диспетчера)
+/// консумируется резолвом control-хоста и STUN-серверов.
 async fn resolve_realm_endpoints(
     realm: &RealmSpec,
+    node_resolver: Option<&crate::NodeResolver>,
 ) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), ConnectError> {
     // Control-хост (порт: явный или дефолт схемы 80/443).
     let control_port = realm
@@ -1534,17 +1557,24 @@ async fn resolve_realm_endpoints(
     // C7 12-40c: realm-резолв НЕ консумирует нодный `ip-version`
     // (решение C7: realm ip-version не трогать — семейственный фильтр
     // realm-плоскости живёт внутри крейта).
-    let addresses = crate::resolve_server(
+    let addresses = crate::resolve_server_with(
         &realm.url.host,
         control_port,
         crate::basic_dial::IpVersion::DualStack,
+        node_resolver,
     )
     .await?;
-    // STUN-серверы (порядок записей; каждый — resolve_server).
+    // STUN-серверы (порядок записей; каждый — resolve_server_with).
     let mut stun_servers = Vec::new();
     for (host, port) in &realm.stun_servers {
         stun_servers.extend(
-            crate::resolve_server(host, *port, crate::basic_dial::IpVersion::DualStack).await?,
+            crate::resolve_server_with(
+                host,
+                *port,
+                crate::basic_dial::IpVersion::DualStack,
+                node_resolver,
+            )
+            .await?,
         );
     }
     Ok((addresses, stun_servers))
@@ -1607,19 +1637,27 @@ pub async fn hysteria2_client_tls(
 ///
 /// The future is `!Send` (the crate `connect` takes `&mut dyn Rng`) —
 /// await inline or on a `LocalSet` (module docs).
+///
+/// M-16д: шов нодного резолвера (`Option<&NodeResolver>` — профиль
+/// `connect_node`, прецедент `anytls.rs`/`trojan.rs`); realm-делегат
+/// консумирует тот же шов (резолв realm-плоскости — D-A4.3-1).
 pub async fn connect_hysteria2(
     spec: &Hysteria2NodeSpec,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&crate::NodeResolver>,
 ) -> Result<Hysteria2Connection, ConnectError> {
     // A4.3: активный realm-режим — адрес узла НЕ диалится (паритет
     // `offerNewRealm`: QUIC — на peer-адрес из punch-гонки).
     if let Some(realm) = &spec.realm {
-        return connect_hysteria2_realm(spec, realm, tls).await;
+        return connect_hysteria2_realm(spec, realm, tls, node_resolver).await;
     }
     let opts = spec.connect_options();
     // C7 12-40c: фильтр семейств резолва (`ip-version`); QUIC-привязка
-    // интерфейса — документированный разрыв C7.
-    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
+    // интерфейса — документированный разрыв C7. M-16д: шов нодного
+    // резолвера (профиль `connect_node`).
+    let addrs =
+        crate::resolve_server_with(&spec.server, spec.port, spec.dial.ip_version, node_resolver)
+            .await?;
     // 12-43c N2 (документированный разрыв): QUIC-поверхность СЕРИЙНА —
     // `aeris-hysteria2` не имеет шва dial/handshake (плюс `!Send`
     // будущее — инлайн-поток), гонка слитых QUIC-хендшейков исказила
@@ -1661,15 +1699,21 @@ pub async fn connect_hysteria2(
 ///
 /// The future is `!Send` (крейтовый `connect_realm` принимает
 /// `&mut dyn Rng`) — тот же caveat, что у [`connect_hysteria2`].
+///
+/// M-16д: шов нодного резолвера консумируется резолвом
+/// realm-плоскости (D-A4.3-1: DNS — забота диспетчера); семейственный
+/// фильтр realm-резолва НЕ меняется (C7: realm `ip-version` не
+/// трогать — DualStack).
 pub async fn connect_hysteria2_realm(
     spec: &Hysteria2NodeSpec,
     realm: &RealmSpec,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&crate::NodeResolver>,
 ) -> Result<Hysteria2Connection, ConnectError> {
     // hop гарантированно `None` (гейт взаимоисключения — при парсинге;
     // крейтовый гейт — защита в глубину).
     let opts = spec.connect_options();
-    let (control_addresses, stun_addresses) = resolve_realm_endpoints(realm).await?;
+    let (control_addresses, stun_addresses) = resolve_realm_endpoints(realm, node_resolver).await?;
     let (control_tls, server_name) = build_control_tls(realm)?;
     let config = RealmConfig {
         control: RealmControlConfig {
@@ -1731,11 +1775,14 @@ impl Hysteria2TcpTunnel {
 /// A server dial refusal ([`aeris_hysteria2::ErrorKind::DialFailed`], the
 /// server's message travels in the error context) is authoritative — the
 /// tunnel already rides an established connection.
+///
+/// M-16д: шов нодного резолвера проброшен сквозь [`connect_hysteria2`].
 pub async fn connect_hysteria2_tcp(
     spec: &Hysteria2NodeSpec,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&crate::NodeResolver>,
 ) -> Result<Hysteria2TcpTunnel, ConnectError> {
-    let conn = connect_hysteria2(spec, tls).await?;
+    let conn = connect_hysteria2(spec, tls, node_resolver).await?;
     let addr = hysteria2_target_addr(&spec.target)?;
     let mut rng = aeris_hysteria2::OsRng;
     let session = conn
@@ -1748,7 +1795,10 @@ pub async fn connect_hysteria2_tcp(
 /// The target as a hysteria2 wire address string ("host:port"; IPv6
 /// literals bracketed — Mihomo `JoinHostPort` semantics). The string is
 /// opaque on the wire (the server hands it to its dialer).
-fn hysteria2_target_addr(target: &TargetSpec) -> Result<String, ConnectError> {
+///
+/// M-16д: публичный (прецедент `anytls_target_address` — прод-диалер
+/// Hysteria2 консумирует хелпер для фиксации назначения UoT-сессий).
+pub fn hysteria2_target_addr(target: &TargetSpec) -> Result<String, ConnectError> {
     if target.host.parse::<Ipv6Addr>().is_ok() {
         return Ok(format!("[{}]:{}", target.host, target.port));
     }
@@ -1795,6 +1845,33 @@ mod tests {
         assert!(spec.server_name.is_none());
         assert_eq!(spec.obfs, ObfsConfig::None);
         assert!(spec.handshake_timeout.is_none());
+    }
+
+    /// M-16д: гейт `tls_overrides_active` — инертный набор молчит
+    /// (нулевое изменение поведения — общий TLS вызывающей стороны);
+    /// активный (ECH/trust-поле) — гейт срабатывает (пер-нода конфиг
+    /// — гибрид вызывающей стороны; прецедент
+    /// [`crate::anytls::AnytlsNodeSpec::tls_overrides_active`]).
+    /// Hysteria2 БЕЗ shadow-tls-колонки (спека её не парсит —
+    /// гейт до неё не доходит).
+    #[test]
+    fn tls_overrides_gate_detects_active_set() {
+        let inert = Hysteria2NodeSpec::from_proxy_json(&hy2_json(json!({})), target()).expect("ok");
+        assert!(!inert.tls_overrides_active());
+
+        let ech = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "ech-opts": { "enable": true } })),
+            target(),
+        )
+        .expect("ech парсится");
+        assert!(ech.tls_overrides_active());
+
+        let trust = Hysteria2NodeSpec::from_proxy_json(
+            &hy2_json(json!({ "skip-cert-verify": true })),
+            target(),
+        )
+        .expect("trust парсится");
+        assert!(trust.tls_overrides_active());
     }
 
     #[test]
@@ -3378,7 +3455,9 @@ mod tests {
         )
         .expect("realm")
         .expect("активный");
-        let (control, stun) = resolve_realm_endpoints(&realm).await.expect("литералы");
+        let (control, stun) = resolve_realm_endpoints(&realm, None)
+            .await
+            .expect("литералы");
         assert_eq!(
             control,
             vec![std::net::SocketAddr::from(([127, 0, 0, 1], 80))]
@@ -3405,7 +3484,9 @@ mod tests {
         )
         .expect("realm")
         .expect("активный");
-        let (control, stun) = resolve_realm_endpoints(&realm).await.expect("литералы");
+        let (control, stun) = resolve_realm_endpoints(&realm, None)
+            .await
+            .expect("литералы");
         assert_eq!(
             control,
             vec![std::net::SocketAddr::from(([127, 0, 0, 1], 443))]

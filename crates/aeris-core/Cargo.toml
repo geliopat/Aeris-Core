@@ -126,6 +126,13 @@ aeris-trojan = { version = "=0.1.0", path = "../aeris-trojan" }
 # узел живёт в графе через aeris-connect; ПОВЫШЕНИЕ из транзитивных:
 # граф НЕ растёт, --locked цел, ациклично.
 aeris-anytls = { version = "=0.1.0", path = "../aeris-anytls" }
+# M-16д (паритет-программа): `Hysteria2Connection` (пул нод — QUIC-
+# соединение владеет крейт) + половины сплита TCP/UDP-сессий
+# (`TcpReadHalf`/`TcpWriteHalf`/`UdpSendHalf`/`UdpRecvHalf`) + `OsRng`
+# носит Hysteria2-диалер `hysteria2_dialer` (прецедент aeris-anytls
+# выше). Workspace path pin — узел живёт в графе через aeris-connect;
+# ПОВЫШЕНИЕ из транзитивных: граф НЕ растёт, --locked цел, ациклично.
+aeris-hysteria2 = { version = "=0.1.0", path = "../aeris-hysteria2" }
 # C8/12-50C: нодная обёртка sing-mux — прод-консумпция WG-пула
 # `carrier_dialer` (типы `session::Stream`/`BoxStreamFuture` +
 # константы PLACEHOLDER underlying-диала). Workspace path pin — узел

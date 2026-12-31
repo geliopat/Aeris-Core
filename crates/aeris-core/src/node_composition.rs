@@ -23,7 +23,8 @@
 //!    M-16: vless — `VlessTunDialer`; SS-семейство — M-16а
 //!    `SsTunDialer`; VMess — M-16б `VmessTunDialer`; Trojan —
 //!    M-16в `TrojanTunDialer`; AnyTLS — M-16г
-//!    `AnytlsTunDialer`; hysteria2/tuic/… — диал-функции
+//!    `AnytlsTunDialer`; Hysteria2 — M-16д
+//!    `Hysteria2TunDialer`; tuic/… — диал-функции
 //!    существуют в `aeris-connect`, НО носители — следующие
 //!    под-срезы паритет-программы), встроенные цели
 //!    (DIRECT/REJECT/…), провал разбора (типизированный
@@ -198,6 +199,11 @@ pub struct NodeComposition {
     /// шаблон ноды — спецификация сессии (TLS/ECH/trust/пул/udp-
     /// столбцы спеки); носитель [`AnytlsTunDialer`](crate::anytls_dialer).
     anytls_nodes: HashMap<String, aeris_connect::AnytlsNodeSpec>,
+    /// Hysteria2-ноды (M-16д — паритет-программа отложенных
+    /// протоколов): шаблон ноды — спецификация сессии (TLS/ECH/
+    /// trust/obfs/hop/realm/CC/окна — столбцы спеки); носитель
+    /// [`Hysteria2TunDialer`](crate::hysteria2_dialer).
+    hysteria2_nodes: HashMap<String, aeris_connect::Hysteria2NodeSpec>,
     /// vless-ноды с несущим `dialer-proxy` (срез 12-40 C23c —
     /// каскад по образцу WG 12-17-ii-b): имя ноды → имя несущего.
     /// Потребляется [`CarrierDialer`](crate::carrier_dialer) при
@@ -372,6 +378,13 @@ impl NodeComposition {
         &self.anytls_nodes
     }
 
+    /// Hysteria2-ноды (M-16д — паритет-программа отложенных
+    /// протоколов): имя → шаблон ноды (спека с сессионными столбцами).
+    #[must_use]
+    pub fn hysteria2_nodes(&self) -> &HashMap<String, aeris_connect::Hysteria2NodeSpec> {
+        &self.hysteria2_nodes
+    }
+
     /// vless-ноды с несущим `dialer-proxy` (срез 12-40 C23c —
     /// каскад `dialer-proxy` для vless-носителя): имя ноды → имя
     /// несущего прокси.
@@ -434,6 +447,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
     let mut vmess_nodes: HashMap<String, aeris_connect::VmessNodeSpec> = HashMap::new();
     let mut trojan_nodes: HashMap<String, aeris_connect::TrojanNodeSpec> = HashMap::new();
     let mut anytls_nodes: HashMap<String, aeris_connect::AnytlsNodeSpec> = HashMap::new();
+    let mut hysteria2_nodes: HashMap<String, aeris_connect::Hysteria2NodeSpec> = HashMap::new();
     let mut vless_carriers: HashMap<String, String> = HashMap::new();
     let mut deferred = Vec::new();
     let mut warnings = Vec::new();
@@ -445,6 +459,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             vmess_nodes,
             trojan_nodes,
             anytls_nodes,
+            hysteria2_nodes,
             vless_carriers,
             deferred,
             warnings,
@@ -463,13 +478,15 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
         // Дубликаты — ОТКАЗ (паритет: тихий «последний победитель»
         // подменил бы маршрут без ведома владельца). Проверяются ВСЕ
         // носители (vless + WG — срез 12-17-iv; SS — M-16а; VMess —
-        // M-16б; Trojan — M-16в; AnyTLS — M-16г): одно имя — одна нода.
+        // M-16б; Trojan — M-16в; AnyTLS — M-16г; Hysteria2 — M-16д):
+        // одно имя — одна нода.
         if nodes.contains_key(name)
             || wg_nodes.contains_key(name)
             || ss_nodes.contains_key(name)
             || vmess_nodes.contains_key(name)
             || trojan_nodes.contains_key(name)
             || anytls_nodes.contains_key(name)
+            || hysteria2_nodes.contains_key(name)
         {
             return Err(NodeCompositionError {
                 duplicate_name: name.to_owned(),
@@ -745,6 +762,63 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             }
             continue;
         }
+        // Hysteria2-носитель (M-16д — паритет-программа отложенных
+        // протоколов): шаблон — спецификация сессии (TLS/ECH/trust/
+        // obfs/hop/realm/CC/окна). `dialer-proxy`/активный `smux` —
+        // честное отложение (каскад/обёртка Hysteria2 не заведены —
+        // паритет-фоллоу-ауты, документированы в причинах; mihomo:
+        // smux/`dialer-proxy` НЕзависимы от типа адаптера; гейты те
+        // же, что и у SS/VMess/Trojan/AnyTLS-веток).
+        if type_name == "hysteria2" {
+            let carrier = entry
+                .get("dialer-proxy")
+                .and_then(|v| v.as_str())
+                .filter(|text| !text.is_empty());
+            if carrier.is_some() {
+                deferred.push(DeferredNode {
+                    name: Some(name.to_owned()),
+                    reason: DeferredReason::CarrierUnsupported,
+                });
+                continue;
+            }
+            match aeris_connect::Hysteria2NodeSpec::from_proxy_json(entry, entry_target(entry)) {
+                Ok(spec) => {
+                    // `smux`-блок карточки: Hysteria2-спека его НЕ
+                    // разбирает (тихий игнор солгал бы о
+                    // поведении) — активный блок честное отложение;
+                    // инертен — проходим (дисциплина SS/VMess/Trojan/
+                    // AnyTLS-веток).
+                    let smux_active = entry
+                        .get("smux")
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|obj| obj.get("enabled"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if smux_active {
+                        deferred.push(DeferredNode {
+                            name: Some(name.to_owned()),
+                            reason: DeferredReason::SmuxUnsupported,
+                        });
+                        continue;
+                    }
+                    // C7 12-40c: честная отчётность консумпции
+                    // диал-опций ноды (тот же порядок, что у
+                    // vless/WG/SS/VMess/Trojan/AnyTLS-носителей).
+                    push_dial_warnings(&mut warnings, name, &spec.dial, None);
+                    hysteria2_nodes.insert(name.to_owned(), spec);
+                }
+                Err(_) => {
+                    // Структурная причина НЕ рендерится в текст
+                    // (значения профиля недопустимы) — типизированное
+                    // знамя (дисциплина ветвей выше).
+                    deferred.push(DeferredNode {
+                        name: Some(name.to_owned()),
+                        reason: DeferredReason::ParseRefused,
+                    });
+                }
+            }
+            continue;
+        }
         // Носитель-маппинг: vless-форма (носитель `VlessTunDialer`);
         // прочие протоколы — отложены (диал-функции `aeris-connect`
         // существуют — отдельная проводка).
@@ -796,6 +870,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
         vmess_nodes,
         trojan_nodes,
         anytls_nodes,
+        hysteria2_nodes,
         vless_carriers,
         deferred,
         warnings,
@@ -981,15 +1056,17 @@ mod tests {
 
     #[test]
     fn foreign_protocols_are_deferred_honestly() {
-        // VMess (M-16б), Trojan (M-16в) и AnyTLS (M-16г) — УЖЕ
-        // носители (см. `vmess_entries_map_to_templates` /
+        // VMess (M-16б), Trojan (M-16в), AnyTLS (M-16г) и Hysteria2
+        // (M-16д) — УЖЕ носители (см.
+        // `vmess_entries_map_to_templates` /
         // `trojan_entries_map_to_templates` /
-        // `anytls_entries_map_to_templates`); «чужой» пример —
-        // Hysteria2 (диал-функции существуют, проводка —
+        // `anytls_entries_map_to_templates` /
+        // `hysteria2_entries_map_to_templates`); «чужой» пример —
+        // TUIC (диал-функции существуют, проводка —
         // следующий под-срез паритет-программы).
         let doc = document(serde_json::json!([
             vless("node-a", "a.example"),
-            { "name": "hy1", "type": "hysteria2", "server": "a.example", "port": 443 },
+            { "name": "tu1", "type": "tuic", "server": "a.example", "port": 443 },
             { "name": "built", "type": "DIRECT" },
         ]));
         let comp = compose_nodes(&doc).expect("compose");
@@ -999,7 +1076,7 @@ mod tests {
             comp.deferred(),
             &[
                 DeferredNode {
-                    name: Some("hy1".to_owned()),
+                    name: Some("tu1".to_owned()),
                     reason: DeferredReason::UnsupportedProtocol,
                 },
                 DeferredNode {
@@ -1219,6 +1296,77 @@ mod tests {
     fn anytls_duplicate_names_refuse_the_composition() {
         let doc = document(serde_json::json!([
             anytls("dup", "a.example"),
+            vless("dup", "b.example"),
+        ]));
+        let error = compose_nodes(&doc).expect_err("duplicate refuses");
+        assert_eq!(error.duplicate_name, "dup");
+    }
+
+    /// Hysteria2-запись-фикстура (минимальная валидная форма парсера:
+    /// `password` обязателен непустым; `tls: false` отвергается
+    /// парсером — Hysteria2 ВСЕГДА TLS-протокол; дисциплина фикстур
+    /// `vmess`/`trojan`/`anytls`).
+    fn hysteria2(name: &str, server: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "hysteria2",
+            "server": server,
+            "port": 443,
+            "password": "k9Jx2mQpL7vR4wNs",
+        })
+    }
+
+    /// Hysteria2-ноды маппятся в реестр (M-16д): валидная запись
+    /// живёт, гейты `dialer-proxy`/активный `smux` — честное
+    /// отложение, провал разбора — `ParseRefused` (дисциплина ветвей
+    /// SS/VMess/Trojan/AnyTLS).
+    #[test]
+    fn hysteria2_entries_map_to_templates() {
+        let mut with_carrier = hysteria2("hy-carrier", "c.example");
+        with_carrier["dialer-proxy"] = serde_json::json!("node-a");
+        let mut with_smux = hysteria2("hy-smux", "s.example");
+        with_smux["smux"] = serde_json::json!({ "enabled": true });
+        let mut broken = hysteria2("hy-bad", "b.example");
+        broken["tls"] = serde_json::json!(false);
+        let doc = document(serde_json::json!([
+            hysteria2("hy-good", "g.example"),
+            with_carrier,
+            with_smux,
+            broken,
+        ]));
+        let comp = compose_nodes(&doc).expect("compose");
+        assert!(comp.hysteria2_nodes().contains_key("hy-good"));
+        // Гейты — в документном порядке (детерминизм).
+        assert_eq!(
+            comp.deferred(),
+            &[
+                DeferredNode {
+                    name: Some("hy-carrier".to_owned()),
+                    reason: DeferredReason::CarrierUnsupported,
+                },
+                DeferredNode {
+                    name: Some("hy-smux".to_owned()),
+                    reason: DeferredReason::SmuxUnsupported,
+                },
+                DeferredNode {
+                    name: Some("hy-bad".to_owned()),
+                    reason: DeferredReason::ParseRefused,
+                },
+            ]
+        );
+        // Стартовый target — честная пара сервер/порт узла.
+        let spec = comp.hysteria2_nodes().get("hy-good").expect("hy-good");
+        assert_eq!(spec.server, "g.example");
+        assert_eq!(spec.port, 443);
+        assert_eq!(spec.target.host, "g.example");
+    }
+
+    /// Дубликаты имён — по ВСЕМ носителям (M-16д): имя Hysteria2-ноды
+    /// не может пересечься с vless/SS/VMess/Trojan/AnyTLS/WG.
+    #[test]
+    fn hysteria2_duplicate_names_refuse_the_composition() {
+        let doc = document(serde_json::json!([
+            hysteria2("dup", "a.example"),
             vless("dup", "b.example"),
         ]));
         let error = compose_nodes(&doc).expect_err("duplicate refuses");

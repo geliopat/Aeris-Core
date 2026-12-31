@@ -70,14 +70,24 @@ pub mod varint;
 
 mod error;
 
+// M-16д: тесты полов сплита над QUIC-петлёй — ТОЛЬКО внутри крейта
+// (`TcpSession::handshake` — pub(crate); харнесс-сервер говорит фреймы).
+#[cfg(test)]
+mod split_tests;
+
 pub use cc::{CcConfig, CcType};
 pub use connect::{AuthInfo, ConnectOptions, Hysteria2Connection, connect};
 pub use error::{Error, ErrorKind, Result};
 pub use hop::HopConfig;
 pub use obfs::ObfsConfig;
 pub use realm::{RealmConfig, RealmControlConfig, RealmOptions, connect_realm, parse_stun_server};
-pub use tcp::TcpSession;
-pub use udp::{UdpRecv, UdpSession, UdpSessionManager};
+// M-16д (паритет-программа отложенных протоколов): половины сплита —
+// TUN-мост (aeris-core) консумирует конкурентные направления
+// (`TcpSession::split`/`UdpSession::split`; прецедент
+// `aeris-anytls::{AnytlsStreamReadHalf, AnytlsStreamWriteHalf,
+// UdpSendHalf, UdpRecvHalf}`).
+pub use tcp::{TcpReadHalf, TcpSession, TcpWriteHalf};
+pub use udp::{UdpRecv, UdpRecvHalf, UdpSendHalf, UdpSession, UdpSessionManager};
 
 // ---------------------------------------------------------------------------
 // Случайность (конвенция aeris-shadowsocks2022: Rng-трейт инжектируется,
