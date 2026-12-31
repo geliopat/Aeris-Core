@@ -1,6 +1,6 @@
 # Rust dependency policy / Проверка зависимостей Rust
 
-The Windows x64 dependency graph is checked with cargo-deny through its verified upstream stable action v2.1.4. CI runs on push and pull request; daily checks apply to the default branch after merge. Checks cover the RustSec database (including unmaintained/unsound reports), license metadata/text, forbidden wildcard requirements and unapproved registries/Git origins. No advisory exceptions or unapproved source exceptions are configured. Multiple crate versions are reported, not automatically forbidden.
+The Windows x64 dependency graph is checked with cargo-deny through its verified upstream stable action v2.1.4. CI runs on push and pull request; daily checks apply to the default branch after merge. Checks cover the RustSec database (including unmaintained/unsound reports), license metadata/text, forbidden wildcard requirements and unapproved registries/Git origins. A single scoped advisory exception is configured (`RUSTSEC-2026-0620` — curve25519-dalek AVX-512 backend; the vulnerable code path is never compiled in Aeris builds — see «Advisory-исключение» below); no unapproved source exceptions are configured. Multiple crate versions are reported (`multiple-versions = "warn"`), not automatically forbidden — acceptance is documented in «Дубликаты версий крейтов — принятие» below.
 
 The initial third-party license allowlist is conservative and must be reviewed before expansion. Unknown or non-allowlisted licenses fail CI. This is an engineering gate, not a legal opinion or permission to copy upstream code/resources. Local Aeris workspace crates explicitly set publish=false and are excluded from the license check until project licensing is decided; they are still included in the dependency graph. This does not prevent GitHub binary releases once the release gates and licensing are resolved. No crates.io publication is planned.
 
@@ -1027,3 +1027,127 @@ DEV-зависимость `ml-kem =0.3.8` (фича `hazmat`) — генера�
 advisories не изменились (MIT/Apache-2.0, как у существующего узла);
 `cargo deny check` зелёный (гейты среза 12-49C, итог прогона
 зафиксирован в журнале `handoff-A43/plan_stage12.md`).
+
+## Advisory-исключение — `RUSTSEC-2026-0620` (M-39)
+
+- **Конфиг**: `deny.toml` `[advisories] ignore` — единственное
+  настроенное исключение `RUSTSEC-2026-0620` (curve25519-dalek
+  1.1.0–5.0.0, баг скалярного умножения AVX-512-бэкенда).
+- **Обоснование**: адварили влияет ТОЛЬКО на сборки с AVX-512-бэкендом
+  (`--cfg curve25519_dalek_backend="avx512"`, `target_feature=+avx512ifma/
+  +avx512vl`, или `-C target-cpu=native` на AVX-512-цели). Сборка Aeris
+  ни одного из этого не включает — перепроверено на HEAD (A-1/S6,
+  31.12): каталога `.cargo` НЕТ (нет target-cpu конфига), RUSTFLAGS
+  отсутствуют, CI target_feature — 0 совпадений; уязвимый путь кода
+  НЕ компилируется, дефолтные serial/fiat/AVX2-бэкенды не затронуты.
+- **Граф**: транзитивно через `quinn -> x25519-dalek 2.0.1` (этап 7
+  DoQ); `curve25519-dalek 4.1.3` в заявленном диапазоне. Апгрейд на
+  патченный 5.x требует major-каскад, заблокированный
+  DEPENDENCY-POLICY.
+- **Статус**: исключение обосновано, предпосылки перепроверены на HEAD —
+  CONFIRMED; surfaced to owner 23.12 (`deny.toml:18`). Это ЕДИНСТВЕННОЕ
+  настроенное advisory-исключение — шапка DP ранее утверждала
+  «no advisory exceptions configured»; формулировка исправлена (M-39).
+
+## Пин-дисциплина: `=`-фиксация и карет-диапазоны (M-32)
+
+- **Факт**: секции хроники выше («Учёт новых узлов графа») многократно
+  констатируют фиксацию пинов `=`. Эти утверждения Верны для НОВЫХ
+  ПРЯМЫХ пинов соответствующего среза, но их НЕЛЬЗЯ трактовать как
+  глобальную дисциплину всего воркспейса.
+- **На HEAD 16 крейтов воркспейса используют карет-диапазоны**
+  (версия без `=`-префикса): `serde`/`serde_json` (aeris-config,
+  aeris-ipc, aeris-reload, aeris-routing, aeris-service), `thiserror`
+  (aeris-dns, aeris-iphlpapi, aeris-powrprof, aeris-reload, aeris-rips,
+  aeris-tun, aeris-wfp, aeris-windivert, aeris-wireguard, aeris-wintun
+  — 10 крейтов), `base64`/`chacha20`/`rand`/`boringtun`
+  (aeris-wireguard, aeris-connect, aeris-core dev-зависимость).
+- **Нормативного запрета карет в тексте DP НЕТ** — кареты не
+  запрещены. Смягчающие факторы: лок-файл закоммичен (детерминированная
+  сборка); `[patch.crates-io]` жёстко подменяет форки; НОВЫЕ срезы
+  соблюдают дисциплину `=` (прецедент `aeris-vmess`: `tokio = "=1.54.1"`).
+- **Решение владельца 31.12 (M-32)**: пины на `=` НЕ переводить
+  (нормативного запрета карет нет; перевод 16 крейтов — отдельный
+  большой труд, текущей политикой не требуемый); скорректировать
+  формулировки хроники (это уточнение).
+
+## Дубликаты версий крейтов — принятие (M-31)
+
+- **Конфиг**: `deny.toml` `[bans] multiple-versions = "warn"` —
+  дубликаты репортятся, но НЕ запрещаются автоматически. На HEAD
+  сессии — 12 имён с несколькими версиями (11 `duplicate`-предупреждений
+  + `cpufeatures`).
+- **Принятие**: для `cpufeatures` (0.2.17/0.3.2) задокументировано в
+  секции `aeris-shadowsocks2022` выше («расщепление на две версии
+  предшествовало срезу»). Для остальных 11 имён принятие закрепляется
+  здесь:
+
+| Крейт | Версии | Источник расхождения |
+|---|---|---|
+| `base64` | 0.22.1 / 0.23.1 | 0.22.1 ← boringtun-форк (+ aeris-wireguard); 0.23.1 ← основной граф |
+| `chacha20` | 0.9.1 / 0.10.2 | 0.9.1 ← boringtun-форк / ss-core (+ aeris-wireguard); 0.10.2 ← основной граф |
+| `crypto-common` | 0.1.7 / 0.2.2 | старый пин (форк/транзитив) vs основной граф |
+| `digest` | 0.10.7 / 0.11.3 | старый пин (форк/транзитив) vs основной граф |
+| `getrandom` | 0.2.17 / 0.4.4 | старый пин (форк/транзитив) vs основной граф |
+| `rand` | 0.8.8 / 0.10.5 | 0.8 ← aeris-wireguard / aeris-connect; 0.10 ← основной граф |
+| `rand_core` | 0.6.4 / 0.10.1 | 0.6.4 ← boringtun-форк; 0.10 ← основной граф |
+| `syn` | 2.0.119 / 3.0.10 | транзитивная (derive-макросы разных веток) |
+| `untrusted` | 0.7.1 / 0.9.0 | 0.7.1 ← boringtun-форк; 0.9 ← основной граф |
+| `windows-link` | 0.2.1 / 0.101.0 | расхождение версий windows-sys |
+| `windows-sys` | 0.52.0 / 0.61.2 / 0.101.0 | ТРИ версии — FFI/платформенные крейты (0.52/0.61) vs основной граф (0.101) |
+
+- **Источники дублей**: (a) «хождение» зависимостей boringtun-форка
+  (старые пины: base64 0.22, chacha20 0.9, rand_core 0.6, untrusted
+  0.7); (b) старые пины в платформенных/FFI крейтах; (c) транзитивное
+  разрешение версий.
+- **Обоснование принятия**: лок-файл закоммичен (детерминированная
+  сборка); форки жёстко закреплены через `[patch.crates-io]`;
+  `cargo deny` advisories зелёный (безопасно-критичных дублей нет);
+  `multiple-versions = "warn"` легализует режим репортинга. Уклонение
+  дублей (сведение к единой версии) возможно как отдельный труд, но
+  текущей политикой не требуется.
+
+## Вендоренный форк `boringtun` (WireGuard, этап 6, срез A8) — M-33
+
+- **Upstream**: [cloudflare/boringtun](https://github.com/cloudflare/boringtun),
+  реестровый крейт `boringtun v0.7.1` (BSD-3-Clause).
+- **База форка**: коммит
+  `051c9d47dc9c5cb36e461b7d36dcd673820dc98b` (`.cargo_vcs_info.json`
+  форка + `Cargo.toml:86-91` + `UPSTREAM.md:84`). Форк — крупнейший
+  вендоренный каталог (порядка 1500+ файлов).
+- **Патч**: `ring` удалён из runtime-дерева (D-30) — транспортный AEAD
+  через RustCrypto ChaCha20Poly1305, constant-time compare в
+  `noise/mod.rs`.
+- **Консюмер**: крейт `aeris-wireguard` (этап 6, WG-срез A8).
+- **Узлы графа** (блок зависимостей форка в `Cargo.lock`, строки
+  ~781-799): `ip_network`, `ip_network_table`, `nix`, `libc`,
+  `parking_lot`, `portable-atomic`, `tracing`, `hex`, `rand_core
+  0.6.4`, `curve25519-dalek 4.1.3`, `x25519-dalek 2.0.1`, `untrusted
+  0.9.0`, `base64 0.22.1` (часть — общие с основным графом узлы; часть
+  породила дубликаты версий — см. «Дубликаты версий крейтов —
+  принятие» выше).
+- **Лицензия**: BSD-3-Clause (в allowlist `deny.toml`).
+- **Примечание (M-33)**: секция закрывает пробел — в хронике DP НЕ
+  было учёта крупнейшего вендоренного форка (провенанс держался только
+  в `Cargo.toml` + `UPSTREAM.md`, требование DP:9 «фиксировать upstream
+  и точную ревизию» для boringtun выполнялось ВНЕ DP-хроники).
+
+## Покрытие хроники: этапы 1–5 и крейты вне попере-секционного учёта — M-33 (честная пометка)
+
+- **Факт**: дисциплина DP-хроники («Учёт новых узлов графа») заведена
+  начиная с **этапа 6 (PROTO-02, `aeris-vmess`)**. Граф зависимостей
+  **этапов 1–5 попере-секционно НЕ зафиксирован**.
+- **Крейты воркспейса вне попере-секционного учёта**: `aeris-tun`,
+  `aeris-wintun`, `aeris-mux`, `aeris-singmux`, `aeris-kcp`,
+  `aeris-ntp`, `aeris-shadowsocks-core` (ss-core),
+  `aeris-shadowtls-core`. Их граф-рёбра не занесены в отдельные DP-
+  секции.
+- **Честная пометка**: полный реконструкт «графа этапов 1–5»
+  (постадийный `cargo tree` на исторических коммитах) — отдельный
+  большой труд, требующий checkout коммитов этапов. В этом срезе граф
+  НЕ реконструируется и НЕ выдумывается — фиксируется пробел. Узлы
+  графа перечисленных крейтов — это либо базовые зависимости (присут-
+  вовали в графе до дисциплины хроники), либо вклад вендоренных форков
+  (boringtun — задокументирован выше). Если владельцу нужна полная
+  постадийная реконструкция 1–5 — это отдельная задача (вынесена в
+  итоговый отчёт как открытый вопрос).
