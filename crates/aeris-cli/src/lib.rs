@@ -25,6 +25,7 @@
 //! development scaffold — AGENTS §3); the scaffold keeps its command
 //! surface until the service slice (12-3) redefines its role.
 
+#![forbid(unsafe_code)] // M-06: крейт unsafe-free
 pub mod doctor;
 pub mod render;
 

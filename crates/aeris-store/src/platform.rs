@@ -12,6 +12,7 @@
 //! to `io::Error` without echoing any input content or path.
 //! API signatures follow windows-sys 0.101 (verified against the crate source).
 
+#![allow(unsafe_code)] // M-06: boundary-модуль — SAFETY на каждый сайт
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};

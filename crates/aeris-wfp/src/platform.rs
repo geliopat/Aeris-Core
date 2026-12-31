@@ -6,6 +6,7 @@
 //! or a live engine; the call sites themselves are exercised by the
 //! env-gated live gates (`tests/wfp_live_gates.rs`, `AERIS_WFP_LIVE`).
 
+#![allow(unsafe_code)] // M-06: boundary-модуль — SAFETY на каждый сайт
 use std::ffi::c_void;
 use std::fmt;
 use std::path::Path;

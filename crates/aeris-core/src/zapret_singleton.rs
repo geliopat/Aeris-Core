@@ -59,6 +59,7 @@
 //!    the caller decides (the stage-11/12 composition maps it to
 //!    the process exit class).
 
+#![allow(unsafe_code)] // M-06: boundary-модуль — SAFETY на каждый сайт
 use std::io;
 use std::ptr;
 

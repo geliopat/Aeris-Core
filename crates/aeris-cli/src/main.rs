@@ -2,6 +2,7 @@
 //! human rendering; exit codes: 0 success, 1 IPC/internal error, 2 usage
 //! error — documented in HELP).
 
+#![forbid(unsafe_code)] // M-06: крейт unsafe-free
 #[cfg(windows)]
 use aeris_cli::{Invocation, doctor, render};
 #[cfg(windows)]

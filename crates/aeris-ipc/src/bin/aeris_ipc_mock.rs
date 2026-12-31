@@ -9,6 +9,7 @@
 //! This is a development aid, not a release artifact; it holds no
 //! configuration or credentials.
 
+#![forbid(unsafe_code)] // M-06: крейт unsafe-free
 #[cfg(windows)]
 use aeris_ipc::client::{ClientOptions, IpcClient};
 use aeris_ipc::contract::{Capability, ClientKind, ErrorCode, ServerMessage, methods, streams};

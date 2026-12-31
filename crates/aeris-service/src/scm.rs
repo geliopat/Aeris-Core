@@ -24,6 +24,7 @@
 //! observability (1009/1010) and the testable sync seam (`sync_once`,
 //! D-54).
 
+#![allow(unsafe_code)] // M-06: boundary-модуль — SAFETY на каждый сайт
 use crate::dacl_watch::DaclWatcher;
 use crate::eventlog::{ServiceEvent, report};
 use crate::policy::{RestartPolicy, SupervisorAction};

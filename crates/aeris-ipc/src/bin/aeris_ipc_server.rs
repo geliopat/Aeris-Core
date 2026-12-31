@@ -7,6 +7,7 @@
 //! This is a development aid, not a release artifact: it is excluded from the
 //! distributable and holds no real configuration or credentials.
 
+#![forbid(unsafe_code)] // M-06: крейт unsafe-free
 use aeris_config::{ConfigDocument, ProfileStore, UserRules};
 use aeris_ipc::contract::RunMode;
 use std::sync::Arc;

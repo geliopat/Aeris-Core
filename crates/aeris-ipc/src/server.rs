@@ -747,7 +747,9 @@ impl Session {
                     // SAFETY: `self.pipe.handle()` is the live connected handle
                     // of this session; verify_admin_client always reverts
                     // impersonation before returning.
-                    if unsafe { verify_admin_client(self.pipe.handle()) } {
+                    #[allow(unsafe_code)] // M-06: boundary call into winpipe
+                    let is_admin = unsafe { verify_admin_client(self.pipe.handle()) };
+                    if is_admin {
                         granted.push(capability.clone());
                     }
                 }

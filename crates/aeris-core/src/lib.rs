@@ -107,6 +107,7 @@
 //! (reachable by the production composition and by integration
 //! tests), not dead code awaiting a caller.
 
+#![warn(unsafe_code)] // M-06: граница unsafe — только в boundary-модулях (allow там)
 mod console_ctrl;
 // 10g-3б-1 (D-g20): the boot-time clock source — consumed solely by
 // the capture runtime (Windows-only); NO non-Windows stub (the

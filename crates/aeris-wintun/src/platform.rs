@@ -28,6 +28,7 @@
 //! C.2 and bound in C.5d (diagnostics consolidation — see
 //! `set_logger` and [`decode_logger_message`]).
 
+#![allow(unsafe_code)] // M-06: boundary-модуль — SAFETY на каждый сайт
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;

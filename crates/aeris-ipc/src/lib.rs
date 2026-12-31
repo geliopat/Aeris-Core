@@ -6,6 +6,7 @@
 //! modules land in later roadmap stages; methods for unimplemented modules
 //! report an honest `ModuleUnavailable` rather than faking behaviour.
 
+#![warn(unsafe_code)] // M-06: граница unsafe — только в boundary-модулях (allow там)
 pub mod codec;
 pub mod contract;
 pub mod dispatch;

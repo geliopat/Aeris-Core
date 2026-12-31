@@ -47,6 +47,7 @@
 //!   `WinDivertOpen` calls with a process mutex (darkmagic.c:1574-1588,
 //!   driver-start race) — same category, slice 10g.
 
+#![allow(unsafe_code)] // M-06: boundary-модуль — SAFETY на каждый сайт
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;

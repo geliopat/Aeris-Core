@@ -65,6 +65,7 @@
 //! Пароль — ключ HMAC (СЕКРЕТ): [`Spec`]'s Debug редуцирует его
 //! (AGENTS §2); ошибки не содержат пароль.
 
+#![forbid(unsafe_code)] // M-06: крейт unsafe-free
 mod hash_tee;
 mod v2_stream;
 

@@ -6,6 +6,7 @@
 // point and delegates to the SAME copy (AGENTS §3: no duplicated
 // code). The scaffold keeps its command surface until the service
 // slice (12-3) redefines its role.
+#![forbid(unsafe_code)] // M-06: крейт unsafe-free
 use std::path::Path;
 use std::process::ExitCode;
 

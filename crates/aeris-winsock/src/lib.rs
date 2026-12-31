@@ -42,6 +42,7 @@
 //! Clean-room semantics research against the reference sources; no
 //! reference code copied (UPSTREAM-LICENSES).
 
+#![warn(unsafe_code)] // M-06: граница unsafe — только в boundary-модулях (allow там)
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
@@ -115,6 +116,7 @@ pub fn supports_tfo() -> bool {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)] // M-06: ntdll-версионная граница (SAFETY на сайте вызова)
 fn tfo_supported_once() -> bool {
     /// The `RTL_OSVERSIONINFOW` grammar (ntdll — stable since XP).
     #[repr(C)]
@@ -1194,6 +1196,7 @@ impl RawStream {
     /// value is never touched after the transfer. The adoption is
     /// infallible (the toolchain shape); a failing non-blocking switch
     /// drops the stream (the descriptor closes with it — no leak).
+    #[allow(unsafe_code)] // M-06: единовременное усыновление соквета (SAFETY ниже)
     pub fn into_stream(mut self) -> io::Result<std::net::TcpStream> {
         use std::os::windows::io::FromRawSocket;
 

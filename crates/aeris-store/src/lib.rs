@@ -11,6 +11,7 @@
 //! empty crate. Unsafe code is confined to [`platform`] with per-call SAFETY
 //! documentation (see the module docs there).
 
+#![warn(unsafe_code)] // M-06: граница unsafe — только в boundary-модулях (allow там)
 #[cfg(windows)]
 mod platform;
 

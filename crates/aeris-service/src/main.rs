@@ -11,6 +11,7 @@
 //! built-in install/uninstall — the live gate lands in 12-3c):
 //! `sc.exe create AerisSvc binPath= "<dir>\aeris-svc.exe service"`
 //! (display name «Aeris Core» via `sc.exe description`).
+#![forbid(unsafe_code)] // M-06: крейт unsafe-free
 use std::ffi::OsString;
 use std::process::ExitCode;
 

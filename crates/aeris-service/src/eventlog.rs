@@ -18,6 +18,7 @@
 //! only (uptime, attempt, delay, the recorded §7 mismatch reason — a
 //! version string); never configuration values, keys or URLs.
 
+#![allow(unsafe_code)] // M-06: boundary-модуль — SAFETY на каждый сайт
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, RegisterEventSourceW, ReportEventW,
 };

@@ -57,6 +57,7 @@
 //! The crate is Windows-only by design; on other targets it compiles to
 //! an empty crate.
 
+#![warn(unsafe_code)] // M-06: граница unsafe — только в boundary-модулях (allow там)
 #[cfg(windows)]
 mod platform;
 

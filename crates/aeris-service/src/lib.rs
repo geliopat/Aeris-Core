@@ -36,6 +36,7 @@
 //! `session.reset`). Still open (12-3c-iii): the live ELEVATED gate —
 //! IPC-CONTRACT §1 service mode.
 
+#![warn(unsafe_code)] // M-06: граница unsafe — только в boundary-модулях (allow там)
 pub mod dacl_watch;
 pub mod policy;
 pub mod supervisor;

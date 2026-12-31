@@ -56,6 +56,7 @@
 //!   `requires_process` (the reference fires its helper for them, but
 //!   no Aeris matcher can consume the result).
 
+#![allow(unsafe_code)] // M-06: boundary-модуль — SAFETY на каждый сайт
 use std::net::IpAddr;
 
 use aeris_routing::Network;
@@ -222,6 +223,10 @@ mod windows_impl {
         fn resolve(&self, network: Network, src_ip: IpAddr, src_port: u16) -> Option<ProcessInfo> {
             let pid = match (network, src_ip) {
                 (Network::Tcp, IpAddr::V4(_)) => find_pid(
+                    // SAFETY: `find_pid` owns the two-step table buffer (required size
+                    // first queried with a null pointer, then allocated to that
+                    // size); the closure forwards buf/size/af unchanged to the
+                    // synchronous OS table call, and the buffer outlives it.
                     &|buf, size, af| unsafe {
                         GetExtendedTcpTable(buf, size, 0, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
                     },
@@ -231,6 +236,10 @@ mod windows_impl {
                     src_port,
                 ),
                 (Network::Tcp, IpAddr::V6(_)) => find_pid(
+                    // SAFETY: `find_pid` owns the two-step table buffer (required size
+                    // first queried with a null pointer, then allocated to that
+                    // size); the closure forwards buf/size/af unchanged to the
+                    // synchronous OS table call, and the buffer outlives it.
                     &|buf, size, af| unsafe {
                         GetExtendedTcpTable(buf, size, 0, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
                     },
@@ -240,6 +249,10 @@ mod windows_impl {
                     src_port,
                 ),
                 (Network::Udp, IpAddr::V4(_)) => find_pid(
+                    // SAFETY: `find_pid` owns the two-step table buffer (required size
+                    // first queried with a null pointer, then allocated to that
+                    // size); the closure forwards buf/size/af unchanged to the
+                    // synchronous OS table call, and the buffer outlives it.
                     &|buf, size, af| unsafe {
                         GetExtendedUdpTable(buf, size, 0, af, UDP_TABLE_OWNER_PID, 0)
                     },
@@ -249,6 +262,10 @@ mod windows_impl {
                     src_port,
                 ),
                 (Network::Udp, IpAddr::V6(_)) => find_pid(
+                    // SAFETY: `find_pid` owns the two-step table buffer (required size
+                    // first queried with a null pointer, then allocated to that
+                    // size); the closure forwards buf/size/af unchanged to the
+                    // synchronous OS table call, and the buffer outlives it.
                     &|buf, size, af| unsafe {
                         GetExtendedUdpTable(buf, size, 0, af, UDP_TABLE_OWNER_PID, 0)
                     },
@@ -364,13 +381,22 @@ mod windows_impl {
     /// The PID → image path leg (reference parity:
     /// `QueryFullProcessImageNameW` + `filepath.Base`).
     fn image_of(pid: u32) -> Option<ProcessInfo> {
+        // SAFETY: `pid` rides from the OS owner-PID table above (a valid
+        // socket-owning process); access is limited to
+        // PROCESS_QUERY_LIMITED_INFORMATION; the result is null-checked
+        // before use.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
             return None;
         }
         let mut buffer = [0u16; 1024];
         let mut len = buffer.len() as u32;
+        // SAFETY: `handle` is valid (null-checked above); `buffer` is 1024
+        // UTF-16 units (ample for a path); `len` is the in/out length
+        // parameter initialised to the buffer size.
         let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
+        // SAFETY: `handle` was opened by this function and is closed exactly
+        // once here (sole owner; no double-close on any path).
         unsafe { CloseHandle(handle) };
         if ok == 0 {
             return None;

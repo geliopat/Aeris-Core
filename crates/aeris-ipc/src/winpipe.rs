@@ -20,6 +20,7 @@
 //! conversions produce NUL-terminated UTF-16 buffers that outlive the call.
 //! API signatures follow windows-sys 0.101 (verified against the crate source).
 
+#![allow(unsafe_code)] // M-06: boundary-модуль — SAFETY на каждый сайт
 use crate::contract::{ErrorCode, IpcError, MAX_FRAME_BYTES};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
