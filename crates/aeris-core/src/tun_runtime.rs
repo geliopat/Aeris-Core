@@ -1,6 +1,17 @@
 //! C.7d4: the TUN runtime loop — the event loop driving the
 //! forwarder, the session layer and the payload pipeline.
 //!
+//! 12-48C (V6): the session layer rides the [`StackPlane`] seam —
+//! ONE object bridging the loop's three session-side roles (the
+//! inbound [`FrameDispatch`], the client [`TcpCarry`] 12-48B, the
+//! clock/tick/sweep/shutdown operations). The RIPS path passes the
+//! [`TcpTerminator`] (all three roles — the discipline below is
+//! UNCHANGED); the System path passes the [`SystemStack`](
+//! crate::system_stack::SystemStack) plane (header relay + kernel
+//! sessions). The phase order, the tick grid, the clock discipline
+//! and the shutdown order are SHARED — the two paths differ only in
+//! the plane implementations (one loop, one discipline).
+//!
 //! # Shape (contract decision 4)
 //!
 //! [`run`] is a BLOCKING function: the production composition puts it
@@ -9,17 +20,19 @@
 //! runs the phases in order (the sequential borrows resolve the
 //! Forwarder-registry ownership conflict — journal FACT D4-1):
 //!
-//! 1. `forwarder.pump_step` — frames in (dispatch to the terminator,
+//! 1. `forwarder.pump_step` — frames in (dispatch to the plane,
 //!    UDP enqueue, dispatch replies written back);
 //! 2. `pipeline.pump_tcp` — the payload shelf through the bridge;
 //! 3. `pipeline.pump_udp` — the registry drains through the bridge
 //!    (the dequeue refreshes the flow activity);
 //! 4. `forwarder.write_back_replies` — the pipeline replicas out
 //!    (the fragmentation discipline rides the shared writer);
-//! 5. the TICK GRID (every `tick_interval_ms`): `terminator.tick_all`
-//!    then `terminator.sweep` (the idle horizon — keepalive-disabled
-//!    profiles only), the pipeline cache eviction with the swept
-//!    keys, `registry.sweep_idle` (the UDP idle horizon) and the
+//! 5. the TICK GRID (every `tick_interval_ms`): `plane_tick`
+//!    (RIPS: the engine tick; System: the NAT sweep — 12-48A docs)
+//!    then `plane_sweep` (the idle horizon — keepalive-disabled
+//!    profiles; System: the EOF closures + the idle kernel sessions),
+//!    the pipeline cache eviction with the swept keys,
+//!    `registry.sweep_idle` (the UDP idle horizon) and the
 //!    owed reply flush; the live seams consumption (12-12-i) and
 //!    the recovery phase (12-15 — аддитивный `Option`-шов: поллинг
 //!    источников восстановления + исполнение плана; `None` —
@@ -29,13 +42,13 @@
 //!
 //! # Clock discipline
 //!
-//! The terminator OWNS the loop clock (the d1 legacy: the session
-//! layer writes its activity stamps from `TcpTerminator`'s internal
+//! The plane OWNS the loop clock (the d1 legacy: the session
+//! layer writes its activity stamps from the plane's internal
 //! [`TimeSource`]); the loop borrows it through
-//! [`TcpTerminator::clock_mut`](aeris_tun::TcpTerminator::clock_mut)
-//! and drives EVERY phase timestamp from that single source. The
-//! composition injects one clock at terminator construction —
-//! divergent clocks would make the idle comparisons meaningless.
+//! [`StackPlane::plane_clock`] and drives EVERY phase timestamp from
+//! that single source. The composition injects one clock at plane
+//! construction — divergent clocks would make the idle comparisons
+//! meaningless.
 //!
 //! # Shutdown discipline (contract decision 5)
 //!
@@ -44,9 +57,12 @@
 //! drains finish into EOF) → one residual pass each (complete by
 //! construction: `drain_payloads` takes the whole shelf, `pump_udp`
 //! loops every flow until Empty/EOF) → the owed frames flush → the
-//! final write-back → the terminator sweep (the cache evicts with
-//! the keys) → the device closes (idempotent; the close result has
-//! no consumer on the ending path — the device RAII drops anyway).
+//! final write-back → the plane shutdown (12-48C: the
+//! plane-internal threads stop + the remaining sessions close —
+//! System; the RIPS default no-op leaves the discipline UNCHANGED)
+//! → the plane sweep (the cache evicts with the keys) → the device
+//! closes (idempotent; the close result has no consumer on the
+//! ending path — the device RAII drops anyway).
 //! [`RuntimeStats::graceful`] records WHICH exit fired.
 //!
 //! # Boundaries (documented, not silently missing)
@@ -67,12 +83,66 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use aeris_tun::{
-    Forwarder, FrameDispatch, TCP_SESSION_IDLE_HORIZON_NS, TcpTerminator, TimeSource, TunDevice,
-    UDP_FLOW_IDLE_HORIZON_NS,
+    Forwarder, FrameDispatch, TCP_SESSION_IDLE_HORIZON_NS, TcpSessionKey, TcpTerminator,
+    TimeSource, TunDevice, UDP_FLOW_IDLE_HORIZON_NS,
 };
 
 use crate::direct_leg::DirectDialer;
-use crate::tun_pipeline::{Pipeline, ProxyDialer};
+use crate::tun_pipeline::{Pipeline, ProxyDialer, TcpCarry};
+
+/// The session-layer role of the pump grid (срез 12-48C — V6): ONE
+/// object bridging the loop's three session-side obligations:
+///
+/// - [`FrameDispatch`] (aeris-tun): the inbound frames;
+/// - [`TcpCarry`] (12-48B seam): the client payload plane;
+/// - the session operations below: the loop clock, the tick-grid
+///   advance, the idle sweep, the shutdown, the reclaimed counter.
+///
+/// The RIPS path rides [`TcpTerminator`] (all three roles on one
+/// object — the inherent methods delegate); the System path rides
+/// [`SystemStack`](crate::system_stack::SystemStack) (the dispatcher
+/// and the carry on one plane object — the reference keeps both on
+/// the `System` stack). The method names ride the `plane_` prefix
+/// deliberately (the 12-48B `carry_` precedent: method resolution
+/// never rides to the wrong role by accident).
+pub trait StackPlane {
+    /// The loop clock (the module docs' clock discipline: EVERY
+    /// phase timestamp rides this single source).
+    fn plane_clock(&mut self) -> &mut (dyn TimeSource + Send);
+    /// The tick-grid advance (RIPS: the engine tick; System: the NAT
+    /// sweep — the documented grid placement, 12-48A module docs).
+    fn plane_tick(&mut self, now_ns: u64);
+    /// The idle/terminal sweep → the reclaimed keys (the pipeline
+    /// cache evicts with them).
+    fn plane_sweep(&mut self, now_ns: u64, idle_horizon_ns: u64) -> Vec<TcpSessionKey>;
+    /// The plane shutdown: stop the plane-internal threads and close
+    /// the remaining sessions; returns the force-closed keys (the
+    /// cache evicts with them). Default: no keys (the RIPS
+    /// terminator owns no threads — the registry close rides the
+    /// shutdown discipline).
+    fn plane_shutdown(&mut self) -> Vec<TcpSessionKey> {
+        Vec::new()
+    }
+    /// Sessions reclaimed by the sweeps (the `RuntimeStats` idle
+    /// counter).
+    fn plane_idle_swept(&self) -> u64;
+}
+
+impl StackPlane for TcpTerminator {
+    fn plane_clock(&mut self) -> &mut (dyn TimeSource + Send) {
+        // The inherent method resolves first (no recursion).
+        self.clock_mut()
+    }
+    fn plane_tick(&mut self, now_ns: u64) {
+        self.tick_all(now_ns);
+    }
+    fn plane_sweep(&mut self, now_ns: u64, idle_horizon_ns: u64) -> Vec<TcpSessionKey> {
+        self.sweep(now_ns, idle_horizon_ns)
+    }
+    fn plane_idle_swept(&self) -> u64 {
+        self.stats().idle_swept
+    }
+}
 
 /// The health phase configuration (C.7d4c.3b — minimal form: the
 /// cumulative error counters ride the tick grid; reaching the
@@ -286,9 +356,9 @@ pub struct RuntimeStats {
 /// 12-15: аддитивный `recovery`-шов — фаза тик-грида восстановления
 /// (`None` — инертный NO-OP; прецедент аддитивных фаз health/
 /// consume_runtime_seams: фазы/грид/дисциплина остановки д4a целы).
-pub fn run<D, X, H, DEV, PAUSE>(
+pub fn run<D, X, H, DEV, PAUSE, P>(
     forwarder: &mut Forwarder<DEV>,
-    terminator: &mut TcpTerminator,
+    plane: &mut P,
     pipeline: &mut Pipeline<D, X, H>,
     pause: &mut PAUSE,
     config: &RuntimeConfig,
@@ -301,12 +371,17 @@ where
     H: crate::dns_pipeline::DnsHostLookup,
     DEV: TunDevice,
     PAUSE: IdlePause,
+    // 12-48C: the session plane rides the THREE roles (the inbound
+    // dispatch + the client carry + the session operations) — the
+    // RIPS path passes the terminator (all three inherent shapes),
+    // the System path passes the SystemStack plane.
+    P: FrameDispatch + TcpCarry + StackPlane,
 {
     let mut stats = RuntimeStats::default();
     let mut replies: Vec<Vec<u8>> = Vec::new();
     // The single clock discipline: every timestamp rides the
-    // terminator's clock (the module docs).
-    let mut last_tick_ns = terminator.clock_mut().now_ns();
+    // plane's clock (the module docs).
+    let mut last_tick_ns = plane.plane_clock().now_ns();
     let tick_interval_ns = config.tick_interval_ms.saturating_mul(1_000_000);
 
     loop {
@@ -315,20 +390,20 @@ where
             break;
         }
         stats.iterations += 1;
-        let now_ns = terminator.clock_mut().now_ns();
+        let now_ns = plane.plane_clock().now_ns();
         let now_ms = now_ns / 1_000_000;
         // Phase 1: the pump step (frames in). A device error (closed/
         // inactive) exits to the shutdown discipline — the error
         // itself has no consumer beyond the graceful flag (the loop
         // is ending; the device RAII closes anyway).
-        let pumped = match forwarder.pump_step(terminator, now_ms) {
+        let pumped = match forwarder.pump_step(plane, now_ms) {
             Ok(outcome) => outcome,
             Err(_) => break,
         };
         if pumped.is_some() {
             // Phases 2-4: the pipeline bridge + the write-back (the
             // sequential borrows — no aliasing).
-            pipeline.pump_tcp(terminator, now_ns, &mut replies);
+            pipeline.pump_tcp(plane, now_ns, &mut replies);
             pipeline.pump_udp(forwarder.registry_mut(), now_ns, &mut replies);
             forwarder.write_back_replies(&mut replies);
         }
@@ -338,15 +413,15 @@ where
         // drain (phase 3) ran before the sweep within the iteration.
         if now_ns.saturating_sub(last_tick_ns) >= tick_interval_ns {
             last_tick_ns = now_ns;
-            terminator.tick_all(now_ns);
-            let swept = terminator.sweep(now_ns, config.tcp_idle_horizon_ns);
+            plane.plane_tick(now_ns);
+            let swept = plane.plane_sweep(now_ns, config.tcp_idle_horizon_ns);
             pipeline.evict_tcp_sessions(&swept);
             forwarder
                 .registry_mut()
                 .sweep_idle(now_ns, config.udp_idle_horizon_ns);
             // The owed frames flush (the discipline keeps the buffer
             // empty across phases — a cheap no-op when empty).
-            FrameDispatch::drain_replies(terminator, &mut replies);
+            FrameDispatch::drain_replies(plane, &mut replies);
             forwarder.write_back_replies(&mut replies);
             // The live seams consumption (12-12-i — аддитивный вызов,
             // d4a-контракт цел): коалесцирующий drain снимков
@@ -399,17 +474,25 @@ where
     //    construction — drain_payloads takes the whole shelf, and
     //    pump_udp loops every flow until Empty/EOF. The UDP pass may
     //    observe EOF evictions (the proxy-path cache drains).
-    let now_ns = terminator.clock_mut().now_ns();
-    pipeline.pump_tcp(terminator, now_ns, &mut replies);
+    let now_ns = plane.plane_clock().now_ns();
+    pipeline.pump_tcp(plane, now_ns, &mut replies);
     pipeline.pump_udp(forwarder.registry_mut(), now_ns, &mut replies);
     // 3. The owed frames flush (the close emissions ride the
-    //    terminator buffer).
-    FrameDispatch::drain_replies(terminator, &mut replies);
+    //    plane buffer).
+    FrameDispatch::drain_replies(plane, &mut replies);
     // 4. The final write-back (the fragmentation discipline applies).
     forwarder.write_back_replies(&mut replies);
-    // 5. The terminator sweep (the terminal sessions; the cache
+    // 4b. The plane shutdown (срез 12-48C): the plane-internal
+    //    threads stop and the remaining sessions close (System: the
+    //    accept thread + the kernel sessions; RIPS: the default
+    //    no-op — the discipline is UNCHANGED for the terminator).
+    //    BEFORE the final sweep so the force-closed keys evict the
+    //    cache with the sessions.
+    let forced = plane.plane_shutdown();
+    pipeline.evict_tcp_sessions(&forced);
+    // 5. The plane sweep (the terminal sessions; the cache
     //    evicts with the keys).
-    let swept = terminator.sweep(now_ns, config.tcp_idle_horizon_ns);
+    let swept = plane.plane_sweep(now_ns, config.tcp_idle_horizon_ns);
     pipeline.evict_tcp_sessions(&swept);
     // 6. The device closes (idempotent; ends the session exactly
     //    once). The result has no consumer on the ending path —
@@ -428,7 +511,7 @@ where
     stats.udp_sessions_opened = pipeline_stats.udp_sessions_opened;
     stats.tcp_dial_errors = pipeline_stats.tcp_dial_errors;
     stats.udp_dial_errors = pipeline_stats.udp_dial_errors;
-    stats.idle_swept_tcp = terminator.stats().idle_swept;
+    stats.idle_swept_tcp = plane.plane_idle_swept();
     stats.idle_closed_udp = forwarder.registry().stats().idle_closed;
     stats.idle_removed_udp = forwarder.registry().stats().idle_removed;
     stats

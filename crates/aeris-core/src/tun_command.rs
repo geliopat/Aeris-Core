@@ -132,6 +132,24 @@ fn want_string_list(
     }
 }
 
+/// An optional i64 field: absent/null reads as `None`; a present
+/// non-integer refuses (the range validation rides the semantic
+/// layer — `TunConfig::from_raw` rejects the negative timeouts,
+/// the reference unmarshals before validating).
+fn want_optional_i64(
+    section: &Map<String, Value>,
+    key: &'static str,
+    path: &'static str,
+) -> Result<Option<i64>, TunError> {
+    match section.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| invalid(path, "expected an integer")),
+    }
+}
+
 /// An optional u32 field: absent reads as `None`; a present
 /// non-integer or out-of-range value refuses.
 fn want_optional_u32(
@@ -154,10 +172,12 @@ fn want_optional_u32(
 
 /// Map the decoded `tun` section onto the typed reference mirror
 /// (contract decision 2). The mapped field set: the `check`-validated
-/// keys plus `device`/`mtu`/`route-address` (the wiring consumers) and
-/// `route-exclude-action` (the Aeris extension key, D-58);
-/// every other [`RawTunConfig`] field keeps its reference default
-/// (the parity field set stays documented in the model).
+/// keys plus `device`/`mtu`/`route-address` (the wiring consumers),
+/// `route-exclude-action` (the Aeris extension key, D-58) and the
+/// 12-48C System-stack keys (`udp-timeout`/`loopback-address` — the
+/// complete consumption chain); every other [`RawTunConfig`] field
+/// keeps its reference default (the parity field set stays documented
+/// in the model).
 pub fn map_raw_tun(section: &Map<String, Value>) -> Result<RawTunConfig, TunError> {
     let mut raw = RawTunConfig::default();
     raw.enable = want_bool(section, "enable", "tun.enable", raw.enable)?;
@@ -208,6 +228,22 @@ pub fn map_raw_tun(section: &Map<String, Value>) -> Result<RawTunConfig, TunErro
         "tun.congestion-controller",
         raw.congestion_controller.as_str(),
     )?;
+    // 12-48C (V6, TUN-D3 продолжение): два ключа System-стека с
+    // ПОЛНОЙ цепочкой консумпции теперь едут YAML-чтением —
+    // `udp-timeout` (паритет mihomo `server.go:197-200`: сырые
+    // секунды; отрицательное отказывает в `from_raw`; консумпция —
+    // NAT-горизонт System-плоскости) и `loopback-address` (ветвь
+    // loopback диспатча, паритет `stack_system.go:431-440`;
+    // консумпция — wiring- view плоскости). Остальные ключи
+    // эталонного RawTun сохраняют инертный отчёт (Q14a).
+    raw.udp_timeout = want_optional_i64(section, "udp-timeout", "tun.udp-timeout")?;
+    let loopback_address = want_string_list(
+        section,
+        "loopback-address",
+        "tun.loopback-address",
+        &raw.loopback_address,
+    )?;
+    raw.loopback_address = loopback_address;
     // TUN-D3 (срез 12-42, owner Q14a «внутренние аналоги там, где
     // есть»): the five keys whose consumption chain is COMPLETE in
     // Aeris ride the YAML read — parse (aeris-tun `from_raw`) + derive
@@ -891,6 +927,50 @@ mod tests {
         let section = section_of("mode: rule\n\ntun:\n  inet6-address: null\n");
         let raw = map_raw_tun(&section).expect("map");
         assert!(raw.inet6_address.is_empty());
+    }
+
+    #[test]
+    fn system_stack_keys_ride_the_yaml_read() {
+        // 12-48C (V6, TUN-D3 продолжение): два ключа System-стека с
+        // ПОЛНОЙ цепочкой консумпции (`udp-timeout` — NAT-горизонт
+        // плоскости; `loopback-address` — loopback-ветвь диспатча)
+        // читаются из YAML.
+        let section = section_of(
+            "mode: rule\n\ntun:\n  udp-timeout: 60\n\
+             \x20 loopback-address: [127.0.0.1, 198.18.0.1]\n",
+        );
+        let raw = map_raw_tun(&section).expect("map");
+        assert_eq!(raw.udp_timeout, Some(60));
+        assert_eq!(
+            raw.loopback_address,
+            vec!["127.0.0.1".to_owned(), "198.18.0.1".to_owned()]
+        );
+
+        // Absent: дефолт эталона переживает (скаляр — None; список пуст).
+        let section = section_of("mode: rule\n\ntun: {}\n");
+        let raw = map_raw_tun(&section).expect("map");
+        assert_eq!(raw.udp_timeout, None);
+        assert!(raw.loopback_address.is_empty());
+
+        // Explicit null: скаляр — «не задано» (D-66 п.1); список
+        // ОБНУЛЯЕТСЯ (D-66 п.1 — `string_list`-паритет).
+        let section = section_of(
+            "mode: rule\n\ntun:\n  udp-timeout: null\n\
+             \x20 loopback-address: null\n",
+        );
+        let raw = map_raw_tun(&section).expect("map");
+        assert_eq!(raw.udp_timeout, None);
+        assert!(raw.loopback_address.is_empty());
+
+        // Не-целый `udp-timeout` отказывает с путём ключа — значение
+        // НЕ рендерится (D-35).
+        let section = section_of("mode: rule\n\ntun:\n  udp-timeout: 60000.5\n");
+        let error = map_raw_tun(&section).expect_err("fractional must refuse");
+        assert!(error.to_string().contains("tun.udp-timeout"), "{error}");
+        assert!(
+            !error.to_string().contains("60000"),
+            "the value never renders"
+        );
     }
 
     #[test]

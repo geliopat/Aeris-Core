@@ -154,6 +154,9 @@ const INERT_PROFILE_KEYS: &[(&str, &str)] = &[
 /// `inet6-route-address`, `inet6-route-exclude-address` — в словарь
 /// НЕ входят (читаются маппером). `route-exclude-action` —
 /// расширение Aeris (D-58) с полной консумпцией — тоже вне словаря.
+/// 12-48C (V6): `udp-timeout`/`loopback-address` — System-стек
+/// консумирует (NAT-горизонт / loopback-ветвь диспатча) — вне
+/// словаря (цепочка полная: маппер → `from_raw` → плоскость).
 /// Платформенные ключи (darwin/Android/Linux) входят: на Windows
 /// консумпции нет в обеих сторонах, но честная видимость дороже
 /// (тихих потерь нет — AGENTS §3).
@@ -170,7 +173,6 @@ const UNMAPPED_TUN_KEYS: &[(&str, &str)] = &[
         "auto-redirect-iproute2-fallback-rule-index",
         "tun.auto-redirect-iproute2-fallback-rule-index",
     ),
-    ("loopback-address", "tun.loopback-address"),
     ("route-address-set", "tun.route-address-set"),
     ("route-exclude-address-set", "tun.route-exclude-address-set"),
     ("include-interface", "tun.include-interface"),
@@ -189,7 +191,6 @@ const UNMAPPED_TUN_KEYS: &[(&str, &str)] = &[
     ("include-mac-address", "tun.include-mac-address"),
     ("exclude-mac-address", "tun.exclude-mac-address"),
     ("endpoint-independent-nat", "tun.endpoint-independent-nat"),
-    ("udp-timeout", "tun.udp-timeout"),
     ("icmp-timeout", "tun.icmp-timeout"),
     ("disable-icmp-forwarding", "tun.disable-icmp-forwarding"),
     ("file-descriptor", "tun.file-descriptor"),
@@ -311,7 +312,9 @@ mod tests {
     #[test]
     fn unmapped_tun_keys_report_mapped_stay_silent() {
         // `enable`/`mtu`/`inet6-address` — читаются маппером (не
-        // словарь); `gso`/`udp-timeout` — немаппленные (словарь).
+        // словарь); `gso`/`icmp-timeout` — немаппленные (словарь);
+        // 12-48C: `udp-timeout`/`loopback-address` — консумируемые
+        // System-стек ключи (цепочка полная — вне словаря).
         let document = document_of(
             "mode: rule\n\
              tun:\n\
@@ -319,7 +322,9 @@ mod tests {
              \x20 mtu: 1500\n\
              \x20 inet6-address: [fdfe:dcba:9876::1/126]\n\
              \x20 gso: true\n\
-             \x20 udp-timeout: 60000\n",
+             \x20 icmp-timeout: 30000\n\
+             \x20 udp-timeout: 60000\n\
+             \x20 loopback-address: [127.0.0.1]\n",
         );
         let warnings = report_inert_keys(&document);
         assert_eq!(
@@ -328,7 +333,7 @@ mod tests {
                 GeneralWarning::InertKey { key: "mode" },
                 GeneralWarning::UnmappedTunKey { key: "tun.gso" },
                 GeneralWarning::UnmappedTunKey {
-                    key: "tun.udp-timeout"
+                    key: "tun.icmp-timeout"
                 },
             ]
         );
@@ -436,10 +441,13 @@ mod tests {
              \x20 processors-per-channel: 2\n";
         let document = document_of(source);
         let warnings = report_inert_keys(&document);
-        // 28 верхних + 2 profile + 35 tun = 65 (`interface-name`
+        // 28 верхних + 2 profile + 33 tun = 63 (`interface-name`
         // консумируется 12-43c N6/F — вне словаря; `unified-delay`
-        // — «провод под фичу» 12-43c N2, в словаре).
-        assert_eq!(warnings.len(), 65);
+        // — «провод под фичу» 12-43c N2, в словаре; `udp-timeout`/
+        // `loopback-address` — консумируемые System-стек ключи
+        // 12-48C — вне словаря; в источнике ПРИСУТСТВУЮТ, но
+        // предупреждения не дают).
+        assert_eq!(warnings.len(), 63);
         // Точный порядок — словарь.
         let expected_keys: Vec<&str> = INERT_TOP_LEVEL_KEYS
             .iter()
@@ -456,12 +464,12 @@ mod tests {
             };
             assert_eq!(key, expected);
         }
-        // Null-значение ключа словаря — БЕЗ предупреждения (65 - 1).
+        // Null-значение ключа словаря — БЕЗ предупреждения (63 - 1).
         let source = source.replace("gso: true", "gso: null");
         let document = document_of(&source);
         let warnings = report_inert_keys(&document);
         assert!(!warnings.contains(&GeneralWarning::UnmappedTunKey { key: "tun.gso" }));
-        assert_eq!(warnings.len(), 64);
+        assert_eq!(warnings.len(), 62);
     }
 
     #[test]

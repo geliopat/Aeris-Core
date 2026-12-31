@@ -77,6 +77,60 @@ pub enum SystemRewriteError {
     InvalidTcpHeader,
 }
 
+/// The addressing/flags view of one IPv4/TCP frame — the dispatcher's
+/// input grammar (срез 12-48C): the relay branches read the source/
+/// destination quadruple and the flags without re-parsing (parity
+/// `processIPv4TCP` reads exactly these fields,
+/// `stack_system.go:414-452`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpFrameView {
+    /// The IPv4 header length in bytes (the TCP header starts here).
+    pub header_len: usize,
+    /// The source address.
+    pub source: Ipv4Addr,
+    /// The destination address.
+    pub destination: Ipv4Addr,
+    /// The source port.
+    pub source_port: u16,
+    /// The destination port.
+    pub destination_port: u16,
+    /// The flags byte (RST/ACK/SYN/FIN bits — the relay branches do
+    /// not read the flags; the view exposes them for the counters).
+    pub flags: u8,
+}
+
+/// Validate the frame grammar and project the dispatcher view
+/// (fail-closed: `None` on any grammar failure — the caller counts
+/// the drop, AGENTS §2 no silent drops).
+#[must_use]
+pub fn view_tcp_frame(frame: &[u8]) -> Option<TcpFrameView> {
+    let header_len = validated_tcp_layout(frame).ok()?;
+    Some(TcpFrameView {
+        header_len,
+        source: Ipv4Addr::new(
+            frame[V4_SRC_OFF],
+            frame[V4_SRC_OFF + 1],
+            frame[V4_SRC_OFF + 2],
+            frame[V4_SRC_OFF + 3],
+        ),
+        destination: Ipv4Addr::new(
+            frame[V4_DST_OFF],
+            frame[V4_DST_OFF + 1],
+            frame[V4_DST_OFF + 2],
+            frame[V4_DST_OFF + 3],
+        ),
+        source_port: u16::from_be_bytes([
+            frame[header_len + TCP_SRC_PORT_OFF],
+            frame[header_len + TCP_SRC_PORT_OFF + 1],
+        ]),
+        destination_port: u16::from_be_bytes([
+            frame[header_len + TCP_DST_PORT_OFF],
+            frame[header_len + TCP_DST_PORT_OFF + 1],
+        ]),
+        flags: frame[header_len + TCP_FLAGS_OFF],
+    })
+}
+
 /// Rewrite one IPv4/TCP frame's addressing for the forward leg
 /// (parity `rewriteIPv4TCP`, `stack_system.go:583-619`): source →
 /// `(new_source, new_source_port)`, destination →
@@ -150,6 +204,72 @@ pub fn rewrite_tcp(
     frame[tcp_off + TCP_DST_PORT_OFF..tcp_off + TCP_DST_PORT_OFF + 2]
         .copy_from_slice(&new_destination_port.to_be_bytes());
     frame[V4_CHECKSUM_OFF..V4_CHECKSUM_OFF + 2].copy_from_slice(&(!ip_acc).to_be_bytes());
+    frame[tcp_off + TCP_CHECKSUM_OFF..tcp_off + TCP_CHECKSUM_OFF + 2]
+        .copy_from_slice(&(!tcp_acc).to_be_bytes());
+    Ok(())
+}
+
+/// Rewrite one IPv4/TCP frame's ADDRESSES only — the loopback branch
+/// parity (срез 12-48C): `rewriteIPv4TCP` with both port-rewrite flags
+/// false (`stack_system.go:432-440` — the destination matched a
+/// `tun.loopback-address` entry: the source address becomes the
+/// loopback address, the destination the original source, the ports
+/// and the segment UNTOUCHED). Checksum discipline identical to
+/// [`rewrite_tcp`] (incremental IPv4 header + TCP pseudo-header over
+/// the address words; no port words move).
+pub fn rewrite_tcp_addresses_only(
+    frame: &mut [u8],
+    new_source: Ipv4Addr,
+    new_destination: Ipv4Addr,
+) -> Result<(), SystemRewriteError> {
+    let header_len = validated_tcp_layout(frame)?;
+    let old_source = [
+        frame[V4_SRC_OFF],
+        frame[V4_SRC_OFF + 1],
+        frame[V4_SRC_OFF + 2],
+        frame[V4_SRC_OFF + 3],
+    ];
+    let old_destination = [
+        frame[V4_DST_OFF],
+        frame[V4_DST_OFF + 1],
+        frame[V4_DST_OFF + 2],
+        frame[V4_DST_OFF + 3],
+    ];
+    let new_source_bytes = new_source.octets();
+    let new_destination_bytes = new_destination.octets();
+
+    // IPv4 header checksum: incremental over the address words.
+    let stored_ip_xsum = u16::from_be_bytes([frame[V4_CHECKSUM_OFF], frame[V4_CHECKSUM_OFF + 1]]);
+    let mut ip_acc = !stored_ip_xsum;
+    ip_acc = checksum::update_address(ip_acc, &old_source, &new_source_bytes)
+        .ok_or(SystemRewriteError::InvalidIpv4)?;
+    ip_acc = checksum::update_address(ip_acc, &old_destination, &new_destination_bytes)
+        .ok_or(SystemRewriteError::InvalidTcpHeader)?;
+
+    // TCP pseudo-header checksum: incremental over the ADDRESS words
+    // only (the ports do not move — the reference port-flag-false
+    // path).
+    let tcp_acc;
+    {
+        let tcp_off = header_len;
+        let stored_tcp_xsum = u16::from_be_bytes([
+            frame[tcp_off + TCP_CHECKSUM_OFF],
+            frame[tcp_off + TCP_CHECKSUM_OFF + 1],
+        ]);
+        let mut acc = !stored_tcp_xsum;
+        acc = checksum::update_address(acc, &old_source, &new_source_bytes)
+            .ok_or(SystemRewriteError::InvalidIpv4)?;
+        acc = checksum::update_address(acc, &old_destination, &new_destination_bytes)
+            .ok_or(SystemRewriteError::InvalidTcpHeader)?;
+        tcp_acc = acc;
+    }
+
+    // Commit (addresses first, checksums last — the half-updated
+    // checksum discipline of [`rewrite_tcp`]).
+    frame[V4_SRC_OFF..V4_SRC_OFF + 4].copy_from_slice(&new_source_bytes);
+    frame[V4_DST_OFF..V4_DST_OFF + 4].copy_from_slice(&new_destination_bytes);
+    frame[V4_CHECKSUM_OFF..V4_CHECKSUM_OFF + 2].copy_from_slice(&(!ip_acc).to_be_bytes());
+    let tcp_off = header_len;
     frame[tcp_off + TCP_CHECKSUM_OFF..tcp_off + TCP_CHECKSUM_OFF + 2]
         .copy_from_slice(&(!tcp_acc).to_be_bytes());
     Ok(())
@@ -418,6 +538,60 @@ mod tests {
     }
 
     #[test]
+    fn addresses_only_rewrite_touches_addresses_and_never_ports() {
+        // The loopback branch shape (срез 12-48C): source → the
+        // loopback address, destination → the original source; ports,
+        // seq/ack/flags/payload UNTOUCHED (parity
+        // `stack_system.go:432-440`).
+        let src = Ipv4Addr::new(192, 168, 1, 5);
+        let dst = Ipv4Addr::new(198, 18, 0, 1);
+        let mut original = frame(src, dst, 50000, 443, FLAG_ACK, 1000, 2000, b"probe");
+        let before_ports = original[20..24].to_vec();
+        // The TCP head minus the checksum word (the rewrite maintains
+        // it — bytes 36..38 excluded): seq/ack/data-offset/flags/
+        // window.
+        let before_head = original[24..36].to_vec();
+        let before_payload = original[40..45].to_vec();
+        let loopback = Ipv4Addr::new(198, 18, 0, 1);
+        rewrite_tcp_addresses_only(&mut original, loopback, src).expect("rewrite");
+        // Addresses rewritten.
+        assert_eq!(
+            Ipv4Addr::new(
+                original[V4_SRC_OFF],
+                original[V4_SRC_OFF + 1],
+                original[V4_SRC_OFF + 2],
+                original[V4_SRC_OFF + 3]
+            ),
+            loopback
+        );
+        assert_eq!(
+            Ipv4Addr::new(
+                original[V4_DST_OFF],
+                original[V4_DST_OFF + 1],
+                original[V4_DST_OFF + 2],
+                original[V4_DST_OFF + 3]
+            ),
+            src
+        );
+        // Ports + seq/ack/flags/payload UNTOUCHED.
+        assert_eq!(original[20..24], before_ports);
+        assert_eq!(original[24..36], before_head);
+        assert_eq!(original[40..45], before_payload);
+        // Both checksums valid after the incremental maintenance.
+        assert!(checksum::verify(&original[..20]));
+        assert!(verify_tcp_checksum(&original));
+    }
+
+    #[test]
+    fn addresses_only_rewrite_rejects_bad_grammar() {
+        let mut short = [0u8; 10];
+        assert_eq!(
+            rewrite_tcp_addresses_only(&mut short, Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST),
+            Err(SystemRewriteError::TooShort)
+        );
+    }
+
+    #[test]
     fn rewrite_rejects_bad_grammar_fail_closed() {
         let src = Ipv4Addr::new(1, 2, 3, 4);
         let dst = Ipv4Addr::new(5, 6, 7, 8);
@@ -521,5 +695,21 @@ mod tests {
         );
         not_tcp[V4_PROTOCOL_OFFSET] = 17;
         assert!(build_tcp_rst(&not_tcp).is_none());
+    }
+
+    #[test]
+    fn view_projects_the_dispatcher_grammar() {
+        let src = Ipv4Addr::new(192, 168, 1, 5);
+        let dst = Ipv4Addr::new(198, 18, 0, 5);
+        let original = frame(src, dst, 50000, 443, FLAG_SYN | FLAG_ACK, 1000, 0, b"");
+        let view = view_tcp_frame(&original).expect("view");
+        assert_eq!(view.header_len, 20);
+        assert_eq!(view.source, src);
+        assert_eq!(view.destination, dst);
+        assert_eq!(view.source_port, 50000);
+        assert_eq!(view.destination_port, 443);
+        assert_eq!(view.flags, FLAG_SYN | FLAG_ACK);
+        // Fail-closed on the bad grammar.
+        assert!(view_tcp_frame(&[0u8; 10]).is_none());
     }
 }

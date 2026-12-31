@@ -162,15 +162,31 @@ pub fn subtract_v6(range: Ipv6Cidr, excludes: &[Ipv6Cidr]) -> Vec<Ipv6Cidr> {
     out
 }
 
+/// Whether the prefix holds at least one address AFTER the written
+/// address (`HasNextAddress` parity, sing-tun `stack.go:60-71`:
+/// `Addr().Next()` must still lie INSIDE the prefix). The System
+/// stack admission gate (срез 12-48C): `NewSystem` refuses with
+/// "need one more IPv4 address in first prefix for system stack"
+/// (`stack_system.go:86-88`) — the Aeris plane construction carries
+/// the same typed refusal.
+#[must_use]
+pub fn has_next_address_v4(prefix: Ipv4Cidr) -> bool {
+    u32::from(prefix.addr)
+        .checked_add(1)
+        .is_some_and(|next| contains_v4(prefix, Ipv4Addr::from(next)))
+}
+
 /// Derive the v4 next-hop gateway from a TUN prefix: the next address
 /// inside the prefix when one exists (`HasNextAddress` parity), else
 /// the address itself (sing-tun `tun.go` `Inet4GatewayAddr` default
 /// branch, without the explicit override — the approved config field
 /// set carries no gateway knob).
 pub fn derive_gateway_v4(prefix: Ipv4Cidr) -> Ipv4Addr {
-    match u32::from(prefix.addr).checked_add(1) {
-        Some(next) if contains_v4(prefix, Ipv4Addr::from(next)) => Ipv4Addr::from(next),
-        _ => prefix.addr,
+    if has_next_address_v4(prefix) {
+        // The predicate proved the increment in-domain (no overflow).
+        Ipv4Addr::from(u32::from(prefix.addr) + 1)
+    } else {
+        prefix.addr
     }
 }
 
@@ -566,6 +582,24 @@ mod tests {
             derive_gateway_v4(v4("192.168.1.5/30")),
             Ipv4Addr::new(192, 168, 1, 6)
         );
+    }
+
+    #[test]
+    fn has_next_address_v4_mirrors_the_system_stack_gate() {
+        // The admission gate parity (срез 12-48C, `NewSystem`
+        // "need one more IPv4 address"): the derived TUN prefix
+        // (fake-ip address re-prefixed to /30) always holds a next.
+        assert!(has_next_address_v4(v4("198.18.0.1/30")));
+        // /31 pair member inside.
+        assert!(has_next_address_v4(v4("10.0.0.0/31")));
+        // /32: the only address — no next inside.
+        assert!(!has_next_address_v4(v4("1.2.3.4/32")));
+        // The prefix broadcast member: the next leaves the network.
+        assert!(!has_next_address_v4(v4("198.18.0.3/30")));
+        // Universe boundary: overflow refuses.
+        assert!(!has_next_address_v4(v4("255.255.255.255/32")));
+        // Unmasked member still counts (the verbatim-address parity).
+        assert!(has_next_address_v4(v4("192.168.1.5/30")));
     }
 
     #[test]

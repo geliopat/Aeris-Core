@@ -31,8 +31,9 @@
 //!   инъекция вызывающей стороны (тот же рецепт, что тесты — D-54);
 //!   композиция «документ → ноды + TLS» — 12-12-iii (решение
 //!   владельца 30.12);
-//! - **часы терминатора** — инъекция вызывающей стороны (единый
-//!   источник времени лупа — дисциплина `tun_runtime` :27-35).
+//! - **часы плоскости сессии** — инъекция вызывающей стороны (единый
+//!   источник времени лупа — дисциплина `tun_runtime`; 12-48C:
+//!   терминатор (RIPS) или SystemStack (System/Mixed)).
 //!
 //! No new external dependencies; no new graph edges (aeris-tun /
 //! aeris-routing предшествовали).
@@ -40,13 +41,13 @@
 use std::time::Duration;
 
 use aeris_tun::{
-    ForwardPolicy, Forwarder, InterfaceConfigPlan, InterfaceOps, TcpTerminator, TunDevice,
+    ForwardPolicy, Forwarder, FrameDispatch, InterfaceConfigPlan, InterfaceOps, TunDevice,
     TunWiring, WfpPlan, WfpSessionOps,
 };
 
 use crate::direct_leg::DirectDialer;
-use crate::tun_pipeline::ProxyDialer;
-use crate::tun_runtime::{RuntimeConfig, RuntimeStats, StopHandle, run};
+use crate::tun_pipeline::{ProxyDialer, TcpCarry};
+use crate::tun_runtime::{RuntimeConfig, RuntimeStats, StackPlane, StopHandle, run};
 use crate::tun_session::{SessionReport, compose_session};
 use crate::worker_session::WorkerSession;
 
@@ -83,7 +84,7 @@ pub struct LiveSessionOutcome {
 /// `zapret_lifecycle.rs:238` (тот же профиль: композиционный вход
 /// с инъекциями, а не «интерфейс с раздутым списком»).
 #[allow(clippy::too_many_arguments)]
-pub fn drive_live_session<D, X, DEV, PAUSE, O, W>(
+pub fn drive_live_session<D, X, DEV, PAUSE, O, W, P>(
     device: DEV,
     wiring: TunWiring,
     iface_ops: &mut O,
@@ -91,7 +92,7 @@ pub fn drive_live_session<D, X, DEV, PAUSE, O, W>(
     wfp_ops: Option<&mut W>,
     wfp_plan: Option<&WfpPlan>,
     scheduler: &mut impl FnMut(Duration),
-    terminator: &mut TcpTerminator,
+    plane: &mut P,
     session: &mut WorkerSession<D, X>,
     pause: &mut PAUSE,
     config: &RuntimeConfig,
@@ -105,6 +106,10 @@ where
     PAUSE: crate::tun_runtime::IdlePause,
     O: InterfaceOps,
     W: WfpSessionOps + ?Sized,
+    // 12-48C: сессийная плоскость — три роли лупа (диспатч/перенос/
+    // операции сессии); прод-пути: терминатор (RIPS) и SystemStack
+    // (System/Mixed) — вызывающая сторона выбирает (tun_direction).
+    P: FrameDispatch + TcpCarry + StackPlane,
 {
     // The forwarder OWNS the device — the driver scope (the drain
     // order: the adapter removal is the LAST act — the forwarder
@@ -117,7 +122,7 @@ where
     let report = compose_session(iface_ops, iface_plan, wfp_ops, wfp_plan, scheduler, || {
         loop_stats = run(
             &mut forwarder,
-            terminator,
+            plane,
             session.pipeline(),
             pause,
             config,
@@ -134,6 +139,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 12-48C: терминатор живёт в тест-фикстурах драйвера (прод-код
+    // дженеричен над плоскостью — `P: FrameDispatch + TcpCarry +
+    // StackPlane`).
     use crate::dns_pipeline::DnsAssembly;
     use crate::dns_runtime::ResolverInjections;
     use crate::provider_runtime::BoundRouting;
@@ -141,6 +149,7 @@ mod tests {
     use crate::worker_session::WorkerSessionReport;
     use aeris_dns::{BootstrapResolver, DnsCache};
     use aeris_routing::{ChainRule, GroupSet, RuleProviderSet, RuleSource};
+    use aeris_tun::TcpTerminator;
     use aeris_tun::{
         FakeTunDevice, InterfaceAddress, InterfaceRoute, RandomIss, TcpTerminationProfile,
     };

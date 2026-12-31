@@ -383,6 +383,10 @@ pub mod killswitch_startup;
 // rule match, gated on `RuleChain::requires_process` +
 // `find-process-mode`.
 pub mod process_lookup;
+// 12-48C (V6): транспорт System-стека — рантайм header-релея
+// (паритет sing-tun `stack_system.go`: диспатчер NAT-релея + accept-
+// мост + перенос принятых/kernel-сессий в пайплайн).
+pub mod system_stack;
 pub mod tun_bridge;
 pub mod tun_command;
 pub mod tun_pipeline;

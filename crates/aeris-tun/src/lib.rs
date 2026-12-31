@@ -163,10 +163,15 @@ pub use resolve::{
     DiagnosticKind, StackAvailability, StackDiagnostic, StackResolution,
     congestion_note_diagnostic, resolve_stack,
 };
-pub use routes::{RoutePlan, derive_gateway_v4, derive_gateway_v6, subtract_v4, subtract_v6};
+pub use routes::{
+    RoutePlan, derive_gateway_v4, derive_gateway_v6, has_next_address_v4, subtract_v4, subtract_v6,
+};
 pub use stack::{ParseNote, TunStack};
 pub use system_nat::{NAT_FIRST_PORT, NAT_PORT_COUNT, NatError, NatSession, TcpNat};
-pub use system_rewrite::{SystemRewriteError, build_tcp_rst, rewrite_tcp};
+pub use system_rewrite::{
+    SystemRewriteError, TcpFrameView, build_tcp_rst, rewrite_tcp, rewrite_tcp_addresses_only,
+    view_tcp_frame,
+};
 pub use tcp_session::{
     AdmissionOutcome, IssError, IssSource, PmtudOutcome, RandomIss, TCP_SESSION_CAP,
     TCP_SESSION_IDLE_HORIZON_NS, TcpSessionKey, TcpSessionRegistry, TcpSessionStats,

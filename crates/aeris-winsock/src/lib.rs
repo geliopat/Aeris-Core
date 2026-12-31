@@ -247,6 +247,31 @@ pub fn apply_tcp_keepalive(socket: usize) {
 #[cfg(not(windows))]
 pub fn apply_tcp_keepalive(_socket: usize) {}
 
+/// The close-posture switch (12-48C V6 — паритет sing-tun
+/// `stack_system.go` acceptLoop post-handler `SetLinger(0)+Close`:
+/// сессия умирает RST-ом, а не FIN-прощанием — ядро убивает сессию
+/// без рукопожатия).
+///
+/// ОШИБКИ НЕ PROPAGATE — паритет Go-формы: сеттер после обработчика
+/// `SetLinger(0)` результат НЕ проверяет (сессия закрывается в
+/// любом случае — дроп сокета происходит всегда; best-effort-
+/// дисциплина [`apply_tcp_keepalive`]). std-эквивалент
+/// `TcpStream::set_linger` — НЕСТАБИЛЕН на закреплённом тулчейне
+/// (feature `tcp_linger`, rust 1.100) — механика едет через
+/// winsock-границу (тот же паттерн, что у keepalive).
+///
+/// Вызывающая сторона владеет дескриптором (протокол владения —
+/// SAFETY на вызове: дескриптор валиден, не закрыт, принадлежит
+/// вызывающему слою).
+#[cfg(windows)]
+pub fn set_tcp_linger_zero(socket: usize) {
+    platform::set_linger_zero(socket as platform::RawSocket).ok();
+}
+
+/// The non-Windows no-op shape (фаейс единообразен).
+#[cfg(not(windows))]
+pub fn set_tcp_linger_zero(_socket: usize) {}
+
 /// The interface index of the adapter carrying `name` (EXACT matching
 /// — the reference `component/iface` `ResolveInterface` @ `af0c8cd6`
 /// `iface.go:108-120`: a plain map lookup, a missing name is
@@ -508,9 +533,9 @@ mod platform {
     use super::{ERROR_IO_PENDING, WSAEINPROGRESS, WSAEWOULDBLOCK};
 
     use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, FIONBIO, INVALID_SOCKET, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, POLLERR,
-        POLLNVAL, POLLOUT, SIO_GET_EXTENSION_FUNCTION_POINTER, SO_ERROR, SO_KEEPALIVE,
-        SO_UPDATE_CONNECT_CONTEXT, SOCK_STREAM, SOL_SOCKET, TCP_FASTOPEN, TCP_KEEPCNT,
+        AF_INET, AF_INET6, FIONBIO, INVALID_SOCKET, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, LINGER,
+        POLLERR, POLLNVAL, POLLOUT, SIO_GET_EXTENSION_FUNCTION_POINTER, SO_ERROR, SO_KEEPALIVE,
+        SO_LINGER, SO_UPDATE_CONNECT_CONTEXT, SOCK_STREAM, SOL_SOCKET, TCP_FASTOPEN, TCP_KEEPCNT,
         TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_NODELAY, WSADATA, WSAGetLastError, WSAID_CONNECTEX,
         WSAIoctl, WSAPOLLFD, WSAPoll, WSAStartup, bind, closesocket, connect, getsockopt,
         ioctlsocket, setsockopt, socket,
@@ -770,6 +795,38 @@ mod platform {
         // (`tcpsockopt_windows.go:57-62`); михомо не выставляет
         // отдельный ключ — 9 ВСЕГДА при Enable-форме.
         let _ = setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPCNT, 9);
+    }
+
+    /// The close-posture switch (12-48C V6 — паритет Go
+    /// `net.TCPConn.SetLinger(0)` @ sing-tun `stack_system.go`
+    /// acceptLoop post-handler): `SO_LINGER` c `l_onoff=1`/
+    /// `l_linger=0` — `closesocket` убивает сессию RST-ом вместо
+    /// FIN-прощания (winsock2.h `linger`-грамматика: два u16).
+    pub fn set_linger_zero(fd: RawSocket) -> io::Result<()> {
+        let value = LINGER {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: `value` outlives the synchronous `setsockopt` call;
+        // the descriptor comes from `raw_stream_socket` (checked
+        // against INVALID_SOCKET at creation).
+        let ret = unsafe {
+            setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_LINGER,
+                (&value as *const LINGER).cast::<u8>(),
+                std::mem::size_of::<LINGER>() as i32,
+            )
+        };
+        if ret != 0 {
+            Err(io::Error::other(format!(
+                "setsockopt(SOL_SOCKET, SO_LINGER) failed ({})",
+                unsafe { WSAGetLastError() }
+            )))
+        } else {
+            Ok(())
+        }
     }
 
     /// The seconds resolution (12-43c N1 — Go-семантика
@@ -1684,5 +1741,41 @@ mod socket_tests {
         );
         assert_eq!(read(fd, SOL_SOCKET, SO_KEEPALIVE), 0);
         platform::close(fd);
+    }
+
+    /// Close-posture readback (12-48C V6 — паритет `SetLinger(0)` @
+    /// sing-tun acceptLoop post-handler): фаейс ставит `SO_LINGER`
+    /// on/0 — readback через getsockopt (LINGER-грамматика: два u16;
+    /// i32-чтение в little-endian: `l_onoff` — младшая половина →
+    /// значение 1 = {on:1, linger:0}). Две грамматики: сырой
+    /// дескриптор (вид платформы) и прод std-поток
+    /// (`as_raw_socket` → фаейс — прод-вызов `SystemStack`).
+    #[cfg(windows)]
+    #[test]
+    fn set_tcp_linger_zero_readback() {
+        use std::net::{TcpListener, TcpStream};
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{SO_LINGER, SOL_SOCKET};
+
+        // Raw-дескрипторная форма (та же грамматика, что у платформы).
+        let fd = platform::raw_stream_socket(IpAddr::V4("127.0.0.1".parse().unwrap())).unwrap();
+        set_tcp_linger_zero(fd);
+        assert_eq!(
+            platform::getsockopt_int(fd, SOL_SOCKET, SO_LINGER).unwrap(),
+            1,
+            "SO_LINGER = {{l_onoff: 1, l_linger: 0}} (i32-чтение LE)"
+        );
+        platform::close(fd);
+
+        // Прод-форма std-потока: `as_raw_socket` → фаейс.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let _server = listener.accept().expect("accept").0;
+        set_tcp_linger_zero(client.as_raw_socket() as usize);
+        assert_eq!(
+            platform::getsockopt_int(client.as_raw_socket() as usize, SOL_SOCKET, SO_LINGER)
+                .unwrap(),
+            1
+        );
     }
 }

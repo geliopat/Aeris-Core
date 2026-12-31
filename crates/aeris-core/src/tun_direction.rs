@@ -69,6 +69,7 @@
 //!
 //! No new external dependencies; no new graph edges.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -78,8 +79,8 @@ use std::time::Duration;
 use aeris_config::ConfigDocument;
 use aeris_dpi::lua_runtime::DlogSink;
 use aeris_tun::{
-    DEFAULT_TUN_MTU, DeviceStartRequest, IphlpapiInterfaceOps, RandomIss, TcpTerminationProfile,
-    TcpTerminator, WfpRuntimeSession, WintunTunDevice, resolve_device_name,
+    DEFAULT_TUN_MTU, DeviceStartRequest, FrameDispatch, IphlpapiInterfaceOps, RandomIss,
+    TcpTerminationProfile, TcpTerminator, WfpRuntimeSession, WintunTunDevice, resolve_device_name,
 };
 
 use crate::core_root::{ModuleState, WindowsDpiModule, resolve_windivert_library};
@@ -91,10 +92,12 @@ use crate::node_composition::compose_nodes;
 use crate::provider_runtime::BoundRouting;
 use crate::provider_wiring::ProviderRoutingRouter;
 use crate::sniffer_config::{SnifferSeam, SnifferSettings};
+use crate::system_stack::{DEFAULT_NAT_TIMEOUT_MS, SystemStack, SystemStackTuning};
 use crate::tun_bridge::VlessTunDialer;
 use crate::tun_command::map_raw_tun;
+use crate::tun_pipeline::TcpCarry;
 use crate::tun_runtime::{
-    RuntimeConfig, StopHandle, SystemClock, SystemPause, occupied_adapter_names,
+    RuntimeConfig, StackPlane, StopHandle, SystemClock, SystemPause, occupied_adapter_names,
 };
 use crate::tun_wg_command::resolve_wintun_library;
 use crate::vpn_session_builder::{assemble_vpn_session, resolve_vpn_host_probes};
@@ -290,24 +293,154 @@ fn session_thread(
 /// `aeris-tun::resolve_stack`). Честные значения с обоснованием —
 /// пробы НЕ выдумывают доступность (модуль `resolve`):
 ///
-/// - `system: false` — транспорт System/Mixed в срезе НЕ реализован
-///   (механика «TCP через системный стек» — TBD владельцу); ре-
-///   инъекция пакетов Wintun-адаптера в ядро физически невозможна
-///   (пакеты читает приложение; факт зафиксирован этапа 11 —
-///   `plan_stage11_integration`);
+/// - `system: true` — транспорт System/Mixed РЕАЛИЗОВ срезом
+///   12-48C ([`SystemStack`](crate::system_stack::SystemStack):
+///   header-релей NAT + TCP-листенер на адресе TUN-интерфейса +
+///   accept-мост — механика, установленная 12-47B: «системный
+///   стек» = header-only NAT-петля, ядро гоняет настоящую TCP-
+///   сессию; исходники эталона — sing-tun `stack_system.go`).
+///   IPv6-TCP релей — 12-48D (до него IPv6-гейт сессии — типизированный
+///   отказ при резолве System/Mixed + v6-адресации);
 /// - `rips: true` — нативный RIPS-движок (`aeris-rips`) — часть
 ///   бинария, хост-зависимостей нет;
 /// - `rips_stable: false` — DEFAULTS-гейт («RIPS после подтверждения
 ///   стабильности; до этого не объявлять готовым»): артефакта
 ///   подтверждения стабильности нет — явный `stack: rips`-запрос
 ///   исполняется С Warning-диагностикой, AUTO-политика RIPS не
-///   выбирает.
+///   выбирает. СЛЕДСТВИЕ (документированная политика
+///   `resolve.rs:176-204`): AUTO-политика теперь резолвит System
+///   для дефолтного профиля; профиль владельца (явный `rips`) НЕ
+///   меняется.
 #[must_use]
 fn stack_probes() -> aeris_tun::StackAvailability {
     aeris_tun::StackAvailability {
-        system: false,
+        system: true,
         rips: true,
         rips_stable: false,
+    }
+}
+
+/// 12-48C (V6): выбор сессийной плоскости по резолву стека —
+/// дженерик-шов лупа ([`drive_live_session`] над `P`).
+///
+/// RIPS-путь едет [`TcpTerminator`] (нативный движок),
+/// System/Mixed — [`SystemStack`] (header-релей + kernel-сессии;
+/// в Aeris `System` и `Mixed` = ОДНА плоскость: UDP-путь
+/// стек-агностичен — registry + пайплайн). Перечисление делегирует
+/// ТРИ роли лупа (`FrameDispatch`/`TcpCarry`/`StackPlane`) — луп
+/// один, дисциплина одна (фаза-порядок, тик-грид, часы, shutdown —
+/// `tun_runtime`).
+enum PlaneChoice {
+    /// RIPS-резолв: нативный терминатор (boxed — размеры вариантов
+    /// объективно разные; одна аллокация на сессию — прайс ничтожен
+    /// против старта устройства/диалеров).
+    Rips(Box<TcpTerminator>),
+    /// System/Mixed-резолв: системный транспорт.
+    System(Box<SystemStack>),
+}
+
+impl FrameDispatch for PlaneChoice {
+    fn on_tcp(&mut self, frame: &[u8]) {
+        match self {
+            Self::Rips(plane) => plane.on_tcp(frame),
+            Self::System(plane) => plane.on_tcp(frame),
+        }
+    }
+
+    fn on_icmp(&mut self, frame: &[u8]) {
+        match self {
+            Self::Rips(plane) => plane.on_icmp(frame),
+            Self::System(plane) => plane.on_icmp(frame),
+        }
+    }
+
+    fn drain_replies(&mut self, out: &mut Vec<Vec<u8>>) {
+        match self {
+            Self::Rips(plane) => plane.drain_replies(out),
+            Self::System(plane) => plane.drain_replies(out),
+        }
+    }
+}
+
+impl TcpCarry for PlaneChoice {
+    fn carry_drain_payloads(
+        &mut self,
+        now_ns: u64,
+        out: &mut Vec<(aeris_tun::TcpSessionKey, Vec<u8>)>,
+    ) {
+        match self {
+            Self::Rips(plane) => plane.carry_drain_payloads(now_ns, out),
+            Self::System(plane) => plane.carry_drain_payloads(now_ns, out),
+        }
+    }
+
+    fn carry_flush_replies(&mut self, replies: &mut Vec<Vec<u8>>) {
+        match self {
+            Self::Rips(plane) => plane.carry_flush_replies(replies),
+            Self::System(plane) => plane.carry_flush_replies(replies),
+        }
+    }
+
+    fn carry_write_to_session(
+        &mut self,
+        key: &aeris_tun::TcpSessionKey,
+        buf: &[u8],
+        now_ns: u64,
+        replies: &mut Vec<Vec<u8>>,
+    ) -> bool {
+        match self {
+            Self::Rips(plane) => plane.carry_write_to_session(key, buf, now_ns, replies),
+            Self::System(plane) => plane.carry_write_to_session(key, buf, now_ns, replies),
+        }
+    }
+
+    fn carry_close_session(
+        &mut self,
+        key: &aeris_tun::TcpSessionKey,
+        now_ns: u64,
+        replies: &mut Vec<Vec<u8>>,
+    ) {
+        match self {
+            Self::Rips(plane) => plane.carry_close_session(key, now_ns, replies),
+            Self::System(plane) => plane.carry_close_session(key, now_ns, replies),
+        }
+    }
+}
+
+impl StackPlane for PlaneChoice {
+    fn plane_clock(&mut self) -> &mut (dyn aeris_tun::TimeSource + Send) {
+        match self {
+            Self::Rips(plane) => plane.plane_clock(),
+            Self::System(plane) => plane.plane_clock(),
+        }
+    }
+
+    fn plane_tick(&mut self, now_ns: u64) {
+        match self {
+            Self::Rips(plane) => plane.plane_tick(now_ns),
+            Self::System(plane) => plane.plane_tick(now_ns),
+        }
+    }
+
+    fn plane_sweep(&mut self, now_ns: u64, idle_horizon_ns: u64) -> Vec<aeris_tun::TcpSessionKey> {
+        match self {
+            Self::Rips(plane) => plane.plane_sweep(now_ns, idle_horizon_ns),
+            Self::System(plane) => plane.plane_sweep(now_ns, idle_horizon_ns),
+        }
+    }
+
+    fn plane_shutdown(&mut self) -> Vec<aeris_tun::TcpSessionKey> {
+        match self {
+            Self::Rips(plane) => plane.plane_shutdown(),
+            Self::System(plane) => plane.plane_shutdown(),
+        }
+    }
+
+    fn plane_idle_swept(&self) -> u64 {
+        match self {
+            Self::Rips(plane) => plane.plane_idle_swept(),
+            Self::System(plane) => plane.plane_idle_swept(),
+        }
     }
 }
 
@@ -364,23 +497,22 @@ fn run_session(
         return Ok(());
     }
 
-    // (0b) V6 (срез 12-47B): `tun.stack` КОНСУМИРУЕТСЯ живым путём —
-    // РАННИЙ гейт (дешёвый — ДО OS-эффектов старта устройства;
-    // прецедент «конфиг-гейты ДО OS-эффектов»). Контракт D-04/
-    // TUN-01; политика `aeris-tun::resolve_stack` — явная
-    // диагностика, скрытая смена стека запрещена (AGENTS §2). До
-    // 12-47B рантайм-путь стек НЕ читал (всегда Wintun+RIPS) —
-    // тихая подмена запрошенного режима; теперь якорь честен:
-    // - `stack: rips` — рантайм RIPS + Warning о стабильности
+    // (0b) V6 (срез 12-47B, транспорт — 12-48C): `tun.stack`
+    // КОНСУМИРУЕТСЯ живым путём — РАННИЙ гейт (дешёвый — ДО
+    // OS-эффектов старта устройства; прецедент «конфиг-гейты ДО
+    // OS-эффектов»). Контракт D-04/TUN-01; политика
+    // `aeris-tun::resolve_stack` — явная диагностика, скрытая смена
+    // стека запрещена (AGENTS §2). RESOLVED-результат ведёт ВЫБОР
+    // ПЛОСКОСТИ (шаг (5b2), [`PlaneChoice`]):
+    // - `stack: rips` — RIPS-терминатор + Warning о стабильности
     //   (явный запрос НЕ требует подтверждения — политика резолва);
-    // - `stack: system`/`mixed` — FAIL-CLOSED (типизированный отказ
-    //   сессии): транспорт System/Mixed в срезе НЕ реализован
-    //   (механика — TBD владельцу; ре-инъекция пакетов в системный
-    //   стек физически невозможна в Wintun-модели — факт этапа 11);
-    //   тихий ран RIPS на таком запросе = скрытый фолбэк (запрет);
-    // - `stack: auto`/отсутствие — резолв AUTO-политикой: при
-    //   неподтверждённой стабильности и недоступном System —
-    //   fail-closed (DEFAULTS-гейт).
+    // - `stack: system`/`mixed` — [`SystemStack`] (транспорт
+    //   реализован 12-48C: header-релей NAT + kernel-сессии);
+    //   IPv6-гейт сессии — шаг (2a) ниже;
+    // - `stack: auto`/отсутствие — AUTO-политика: стабильность
+    //   RIPS не подтверждена (DEFAULTS-гейт) → System с явной
+    //   Info-диагностикой (документированная политика
+    //   `resolve.rs:176-204`).
     // Парсинг — тот же `TunStack::parse`, что и в `TunConfig::from_raw`
     // (шаг (2)): чистая функция, повтор детерминистичен.
     let (requested_stack, stack_note) = aeris_tun::TunStack::parse(&raw.stack)
@@ -393,9 +525,6 @@ fn run_session(
             diagnostic.kind, diagnostic.message
         );
     }
-    // Рантайм-путь исполняет только RIPS-резолв (иное — либо отказ
-    // выше, либо недостижимо при текущих пробах `stack_probes`).
-    debug_assert!(stack_resolution.resolved == aeris_tun::TunStack::Rips);
 
     // (1) The device layer (прецедент `tun wg` CLI: разрешение
     // библиотеки (TOFU-пины WINTUN-SEC-1 — общий
@@ -434,12 +563,39 @@ fn run_session(
     let assembly = assemble_vpn_session(document, None, &probes)
         .map_err(|error| format!("the session assembly: {error}"))?;
 
+    // (2a) 12-48C (V6) IPv6-гейт: типизированный отказ композиции при
+    // резолве System/Mixed + непустых v6-адресах — v6-TCP релей
+    // (12-48D) ещё не реализован; тихий v4-only ран на v6-запросе =
+    // скрытый фолбэк (запрет AGENTS §2). Срабатывает СРАЗУ после
+    // ассембля (ДО DNS/диалеров — дешёвая проверка по УЖЕ
+    // распарсенной модели); устройство стартовало выше — RAII-дроп
+    // закрывает адаптер на отказе (дисциплина честных скапов).
+    // v6-адреса здесь — УЖЕ гейтнутые `from_raw` (`opts.ipv6 &&
+    // ipv6_capable`): пустой список = v6-плоскость не запрошена.
+    if !assembly.tun().config.inet6_address.is_empty()
+        && matches!(
+            stack_resolution.resolved,
+            aeris_tun::TunStack::System | aeris_tun::TunStack::Mixed
+        )
+    {
+        return Err("the system stack plane carries the IPv4 header relay only \
+             (the IPv6 TCP relay lands with slice 12-48D); the inet6-address \
+             request cannot run on it — no silent v4-only fallback"
+            .to_owned());
+    }
+
     // The composition inputs clone OUT before the routing surfaces
     // are consumed (the borrow-then-consume order — live-gate recipe).
     let iface_plan = assembly.iface_plan().clone();
     let wfp_plan = assembly.wfp_plan().cloned();
     let kill_switch_mode = assembly.kill_switch_mode();
     let wiring = assembly.tun().wiring.clone();
+    // 12-48C (V6): `tun.udp-timeout` ЗАХВАТЫВАЕТСЯ до консюма
+    // ассембли (`into_routing()` — шаг (5)): сырые секунды
+    // (паритет mihomo `server.go:197-200`); консумпция — NAT-
+    // горизонт System-плоскости (шаг (5b2)): `Some(0)`/отсутствие →
+    // дефолт 5 минут (паритет `sing.UDPTimeout`).
+    let udp_timeout = assembly.tun().config.udp_timeout;
     // 12-43b V2/V5: типизированный резолв `tun.congestion-controller`
     // едет в TCP-терминатор (единая точка построения профиля ниже);
     // перепарс raw НЕ нужен — fail-closed валидация прошла в ассембле
@@ -747,20 +903,67 @@ fn run_session(
             }
         }
     };
-    let mut terminator = TcpTerminator::new(
-        RandomIss,
-        // 12-43b V2/V5: профиль несёт НАСТРОЕННЫЙ MTU (MSS-деривация
-        // `mss_for` и ICMP-граница фрагментации едут по MTU устройства
-        // — паритет: устройство стартует с тем же значением) и
-        // резолвнутый CC (`tun.congestion-controller`).
-        TcpTerminationProfile {
-            mtu,
-            congestion,
-            ..Default::default()
-        },
-        SystemClock::new(),
-        RandomIss,
-    );
+    // (5b2) 12-48C (V6): сессийная плоскость — ВЫБОР по резолву
+    // стека (шаг (0b)); обе формы делят ОДИН луп (`drive_live_session`
+    // над [`PlaneChoice`]).
+    let mut plane = match stack_resolution.resolved {
+        aeris_tun::TunStack::Rips => PlaneChoice::Rips(Box::new(TcpTerminator::new(
+            RandomIss,
+            // 12-43b V2/V5: профиль несёт НАСТРОЕННЫЙ MTU (MSS-деривация
+            // `mss_for` и ICMP-граница фрагментации едут по MTU устройства
+            // — паритет: устройство стартует с тем же значением) и
+            // резолвнутый CC (`tun.congestion-controller`).
+            TcpTerminationProfile {
+                mtu,
+                congestion,
+                ..Default::default()
+            },
+            SystemClock::new(),
+            RandomIss,
+        ))),
+        // `System` и `Mixed` — ОДНА плоскость в Aeris: UDP-путь
+        // стек-агностичен (registry + пайплайн — существующий
+        // пакетный путь; дивергенция задокументирована в модуле
+        // `system_stack`).
+        aeris_tun::TunStack::System | aeris_tun::TunStack::Mixed => {
+            // Loopback-ветвь диспатча: v4-формат `tun.loopback-address`
+            // (v6-записи отбрасываются — плоскость v4 до 12-48D).
+            let loopback_v4: Vec<Ipv4Addr> = wiring
+                .loopback_addresses
+                .iter()
+                .filter_map(|address| match address {
+                    IpAddr::V4(v4) => Some(*v4),
+                    IpAddr::V6(_) => None,
+                })
+                .collect();
+            // NAT-горизонт: сырые секунды → миллисекунды; `Some(0)`/
+            // отсутствие/переполнение → дефолт 5 минут (паритет
+            // `sing.UDPTimeout`; отрицательное отказало в
+            // `from_raw` — ассембль выше).
+            let nat_timeout_ms = udp_timeout
+                .filter(|value| *value > 0)
+                .and_then(|value| u64::try_from(value).ok())
+                .map(|value| value.saturating_mul(1000))
+                .unwrap_or(DEFAULT_NAT_TIMEOUT_MS);
+            PlaneChoice::System(Box::new(
+                SystemStack::new(
+                    wiring.inet4_address,
+                    loopback_v4,
+                    nat_timeout_ms,
+                    mtu,
+                    SystemClock::new(),
+                    SystemStackTuning::default(),
+                )
+                .map_err(|error| format!("the system stack plane: {error}"))?,
+            ))
+        }
+        // Резолв НЕ возвращает Auto (политика `resolve_stack`
+        // разрешает каждый запрос в System/RIPS/Mixed) — ветвь
+        // недостижима; честный отказ вместо тихой подмены.
+        aeris_tun::TunStack::Auto => {
+            return Err("the stack resolution yielded the unresolved Auto mode".to_owned());
+        }
+    };
     let config = RuntimeConfig::default();
     let mut pause = SystemPause::new(config.idle_sleep_ms);
     let mut wfp_session = WfpRuntimeSession::new(&format!("{device_name}-wfp"));
@@ -801,13 +1004,42 @@ fn run_session(
         wfp_ops,
         wfp_plan.as_ref(),
         &mut |delay: Duration| std::thread::sleep(delay),
-        &mut terminator,
+        &mut plane,
         &mut session,
         &mut pause,
         &config,
         stop,
         recovery.as_mut(),
     );
+    // 12-48C (V6): снимок системной статистики плоскости ПОСЛЕ лупа
+    // (AGENTS §2 — счётчики дропов/закрытий видимы; RIPS-путь
+    // системной плоскости не имеет).
+    if let PlaneChoice::System(system_plane) = &plane {
+        let stats = system_plane.stats();
+        eprintln!(
+            "aeris-core: the system stack plane: accepted={} unknown_session_drops={} \
+             grammar_drops={} reverse_miss_drops={} nat_exhausted_rst={} rst_build_drops={} \
+             payloads_drained={} responses_written={} responses_failed={} write_cap_closes={} \
+             closed_eof={} closed_idle={} nat_swept={} icmp_echo_replies={} icmp_reply_drops={} \
+             bridge_drops_at_shutdown={}",
+            stats.accepted,
+            stats.unknown_session_drops,
+            stats.grammar_drops,
+            stats.reverse_miss_drops,
+            stats.nat_exhausted_rst,
+            stats.rst_build_drops,
+            stats.payloads_drained,
+            stats.responses_written,
+            stats.responses_failed,
+            stats.write_cap_closes,
+            stats.closed_eof,
+            stats.closed_idle,
+            stats.nat_swept,
+            stats.icmp_echo_replies,
+            stats.icmp_reply_drops,
+            stats.bridge_drops_at_shutdown,
+        );
+    }
     // The honest report (структурный — классы фаз и снимок лупа;
     // НИКОГДА значения профиля).
     if outcome.report.succeeded() {
@@ -891,12 +1123,15 @@ mod tests {
         Arc::new(ConfigDocument::parse(yaml.to_owned()).expect("parse"))
     }
 
-    /// 12-47B: прод-пробы + резолв `tun.stack` — формы профиля:
-    /// явный `rips` исполняется С Warning стабильности (DEFAULTS-
-    /// гейт); `system`/`mixed` — честный fail-closed (транспорт
-    /// не реализован — тихий ран RIPS был бы скрытым фолбэком);
-    /// `auto`/отсутствие — fail-closed (стабильность не
-    /// подтверждена + System недоступен).
+    /// 12-48C: прод-пробы + резолв `tun.stack` — формы профиля
+    /// (транспорт System реализован 12-48C): явный `rips`
+    /// исполняется С Warning стабильности (DEFAULTS-гейт);
+    /// `system` — исполняется чисто; `mixed` — исполняется С
+    /// Warning стабильности (UDP-половина); `auto`/отсутствие —
+    /// резолвится в System с явной Info-диагностикой
+    /// (документированная политика `resolve.rs:176-204`: RIPS-
+    /// стабильность не подтверждена; профиль владельца с явным
+    /// `rips` НЕ меняется).
     #[test]
     fn stack_probes_resolve_profile_shapes() {
         // Явный `rips` — рантайм + Warning о стабильности.
@@ -912,24 +1147,42 @@ mod tests {
             resolution.diagnostics[0].kind,
             aeris_tun::DiagnosticKind::Warning
         );
-        // `system`/`mixed` — fail-closed (типизированный отказ).
-        for requested in [aeris_tun::TunStack::System, aeris_tun::TunStack::Mixed] {
-            let err =
-                aeris_tun::resolve_stack(requested, aeris_tun::ParseNote::Exact, stack_probes())
-                    .expect_err("транспорт не реализован");
-            assert!(
-                matches!(err, aeris_tun::TunError::DeviceUnavailable(_)),
-                "{requested:?}: {err:?}"
-            );
-        }
-        // `auto` (в т.ч. отсутствие ключа) — fail-closed.
-        let err = aeris_tun::resolve_stack(
+        // `system` — исполняется (транспорт реализован); чисто.
+        let resolution = aeris_tun::resolve_stack(
+            aeris_tun::TunStack::System,
+            aeris_tun::ParseNote::Exact,
+            stack_probes(),
+        )
+        .expect("явный system исполняется");
+        assert_eq!(resolution.resolved, aeris_tun::TunStack::System);
+        assert!(resolution.diagnostics.is_empty());
+        // `mixed` — исполняется + Warning стабильности.
+        let resolution = aeris_tun::resolve_stack(
+            aeris_tun::TunStack::Mixed,
+            aeris_tun::ParseNote::Exact,
+            stack_probes(),
+        )
+        .expect("явный mixed исполняется");
+        assert_eq!(resolution.resolved, aeris_tun::TunStack::Mixed);
+        assert_eq!(resolution.diagnostics.len(), 1);
+        assert_eq!(
+            resolution.diagnostics[0].kind,
+            aeris_tun::DiagnosticKind::Warning
+        );
+        // `auto` (в т.ч. отсутствие ключа) — System (AUTO-политика:
+        // стабильность RIPS не подтверждена — DEFAULTS-гейт).
+        let resolution = aeris_tun::resolve_stack(
             aeris_tun::TunStack::Auto,
             aeris_tun::ParseNote::AbsentResolvedToAuto,
             stack_probes(),
         )
-        .expect_err("авто-политика не выбирает неподтверждённый RIPS");
-        assert!(matches!(err, aeris_tun::TunError::DeviceUnavailable(_)));
+        .expect("авто-политика резолвит System");
+        assert_eq!(resolution.resolved, aeris_tun::TunStack::System);
+        assert_eq!(resolution.diagnostics.len(), 1);
+        assert_eq!(
+            resolution.diagnostics[0].kind,
+            aeris_tun::DiagnosticKind::Info
+        );
     }
 
     /// ReCreate-порядок: предыдущая сессия стопит и JOIN'ится ПЕРЕД
