@@ -77,6 +77,7 @@ use aeris_config::ConfigDocument;
 use aeris_reload::{FetchDialer, GeoSettings, HttpWiring, PathLayout};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::dns_runtime::NodeResolver as _;
 use crate::fetch_dialer::CompositionFetchDialer;
 use crate::node_composition::compose_nodes;
 use crate::provider_cycle::{ProviderCycleOwner, spawn_geo_auto_update};
@@ -225,6 +226,12 @@ fn default_global_ua() -> String {
 /// шов не собран; дисциплина «a disconnected observer never fails the
 /// cycle» — цикл живёт, фетч честен).
 ///
+/// Фетч-шов нодного резолвера (находка-фикс M-15б-2в): DNS-политика
+/// документа → [`build_fetch_node_seam`] (паритет
+/// `ProxyServerHostResolver`); сбой сборки шва — ЧЕСТНЫЙ ПРОПУСК
+/// шва (None — системный путь; ДИАЛЕР ЖИВ — наблюдательный путь не
+/// роняет цикл).
+///
 /// Граница носителя: WG-ноги и отложенные протоколы в состав нод НЕ
 /// входят (`compose_nodes` носители — vless) — имя резолвится только в
 /// vless-нодах, остальные дают «неизвестное имя» на диале (журнал 12-46).
@@ -254,7 +261,89 @@ pub fn fetch_dialer_from_document(doc: &ConfigDocument) -> Option<Arc<dyn FetchD
             return None;
         }
     };
-    Some(Arc::new(CompositionFetchDialer::new(nodes, transport, tls)))
+    // Фетч-шов нодного резолвера (находка-фикс M-15б-2в): сбой
+    // сборки = ЧЕСТНЫЙ ПРОПУСК шва (системный путь — форма прежняя).
+    let node_seam = build_fetch_node_seam(doc);
+    Some(Arc::new(CompositionFetchDialer::new(
+        nodes, transport, tls, node_seam,
+    )))
+}
+
+/// Фетч-шов нодного резолвера (находка-фикс M-15б-2в — паритет
+/// `ProxyServerHostResolver` @ executor.go:290-294 +
+/// `adapter/outbound/util.go:54` — ВСЕ диалы адаптеров резолвят
+/// сервер через хук): хост СЕРВЕРА прокси-ноды фетч-пути резолвит
+/// политика-цепью документа (та же, что TUN-путь — `tun_direction`
+/// 3a3: `PolicyProxyResolver`).
+///
+/// Гейт паритета: `dns.enable: false` → эталон обнуляет
+/// ProxyServerHostResolver (executor.go:240-246) → шва НЕТ
+/// (системный путь — форма прежняя).
+///
+/// Дисциплина отказа (наблюдательный путь): ЛЮБОЙ сбой сборки (LAN-
+/// проба → пустой список; маппинг/бундл/фабрика — отказ) — ЧЕСТНЫЙ
+/// ПРОПУСК шва (`None` — системный путь; фетч-диалер ЖИВ: «a
+/// disconnected observer never fails the cycle»).
+///
+/// Граница (задокументирована): `endpoint_router` — из бундла
+/// (`None`): групповой эндпоинт БЕЗ роутера FAIL-CLOSED (D13 —
+/// тихий прямой диал = дефект); роутер TUN-пути (шаг (5)
+/// `tun_direction`) во фетч-контекст НЕ конвейируется — честный
+/// отказ группы на резолве.
+fn build_fetch_node_seam(doc: &ConfigDocument) -> Option<aeris_connect::NodeResolver> {
+    // LAN-проба (D-54 — hosts `lan`-маркер): сбой → ПУСТОЙ список
+    // (маркер честно отвалится на маппинге/резолве — тихих потерь
+    // нет; наблюдательный путь не роняется пробой).
+    let lan_addresses = crate::dns_bundle::probe_lan_addresses().unwrap_or_default();
+    let mapping = match crate::dns_config::map_from_document(doc, &lan_addresses) {
+        Ok(mapping) => mapping,
+        Err(error) => {
+            eprintln!("aeris-core: provider cycle: fetch node seam skipped: dns mapping: {error}");
+            return None;
+        }
+    };
+    if !mapping.enabled {
+        // Паритет executor.go:240-246: DNS выключен → резолвер НЕ
+        // ставится (системный путь).
+        return None;
+    }
+    let hosts_env = std::env::var("DISABLE_SYSTEM_HOSTS").ok();
+    let injections =
+        match crate::dns_bundle::compose_resolver_injections(&mapping.raw, hosts_env.as_deref()) {
+            Ok(injections) => injections,
+            Err(error) => {
+                eprintln!(
+                    "aeris-core: provider cycle: fetch node seam skipped: resolver bundle: {error}"
+                );
+                return None;
+            }
+        };
+    // СВОЙ кэш (прецедент 3a3 — отдельный резолвер); hosts-слой НЕ
+    // attaches (эталонный ProxyResolver сырой — config hosts едет
+    // политикой); ресурсы — КЛОНЫ инъекций.
+    let resolver = match crate::dns_runtime::build_proxy_resolver(
+        &mapping.raw,
+        crate::dns_runtime::ResolverInjections {
+            bootstrap: injections.bootstrap.clone(),
+            tls: Arc::clone(&injections.tls),
+            cache: aeris_dns::DnsCache::new(),
+            system_hosts: None,
+            endpoint_router: injections.endpoint_router.clone(),
+        },
+    ) {
+        Ok(resolver) => resolver,
+        Err(error) => {
+            eprintln!(
+                "aeris-core: provider cycle: fetch node seam skipped: proxy resolver: {error}"
+            );
+            return None;
+        }
+    };
+    // Closure-шов (поверхность aeris-connect — паритет M-15б-2б):
+    // полный список адресов; выбор семейства — на стороне connect.
+    Some(Arc::new(move |host: &str, port: u16| {
+        resolver.resolve_node_addrs(host, port)
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -756,5 +845,64 @@ mod tests {
             serde_json::json!([vless_entry("dup"), vless_entry("dup")])
         ));
         assert!(fetch_dialer_from_document(&doc).is_none());
+    }
+
+    // -- находка-фикс M-15б-2в: фетч-шов нодного резолвера --------------
+
+    /// DNS-фикстура документа: hosts-запись (резолв БЕЗ сети —
+    /// hosts-слой ПЕРВЫМ, паритет resolver.go:156-158).
+    fn dns_hosts_document() -> ConfigDocument {
+        document(
+            r#"mode: rule
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+hosts:
+  fetch-seam.test: 192.0.2.10
+"#,
+        )
+    }
+
+    #[test]
+    fn fetch_node_seam_resolves_hosts_entry_without_network() {
+        // Находка-фикс M-15б-2в: шов фетч-пути резолвит хост СЕРВЕРА
+        // ноды политика-цепью документа (паритет
+        // `ProxyServerHostResolver` @ adapter/outbound/util.go:54 —
+        // ВСЕ диалы адаптеров); hosts-слой ПЕРВЫМ — ответ БЕЗ сети.
+        let seam = build_fetch_node_seam(&dns_hosts_document()).expect("шов ставится");
+        let addrs = seam("fetch-seam.test", 443).expect("hosts-ответ");
+        assert_eq!(
+            addrs,
+            vec![std::net::SocketAddr::from((
+                std::net::Ipv4Addr::new(192, 0, 2, 10),
+                443
+            ))]
+        );
+    }
+
+    #[test]
+    fn fetch_node_seam_absent_when_dns_disabled() {
+        // Паритет executor.go:240-246: `dns.enable: false` → эталон
+        // обнуляет ProxyServerHostResolver → шва НЕТ (системный
+        // путь — форма прежняя).
+        let doc = document("mode: rule\ndns:\n  enable: false\n");
+        assert!(build_fetch_node_seam(&doc).is_none());
+    }
+
+    #[test]
+    fn fetch_node_seam_best_effort_on_junk_dns() {
+        // Дисциплина наблюдателя: мусор DNS-секции (кросс-гейт
+        // :1460-1462 — политика без `proxy-server-nameserver`) →
+        // маппинг отказывает → ЧЕСТНЫЙ ПРОПУСК шва (None —
+        // системный путь); фетч-диалер ЖИВ («a disconnected
+        // observer never fails the cycle»).
+        let yaml = format!(
+            "mode: rule\nproxies: {}\ndns:\n  enable: true\n  nameserver: [223.5.5.5]\n  proxy-server-nameserver-policy:\n    a.example: 1.1.1.1\n",
+            serde_json::json!([vless_entry("node-a")])
+        );
+        let doc = document(&yaml);
+        assert!(build_fetch_node_seam(&doc).is_none());
+        // Диалер собирается (шов отсутствует — форма прежняя).
+        assert!(fetch_dialer_from_document(&doc).is_some());
     }
 }

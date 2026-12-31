@@ -6677,3 +6677,50 @@ S1…S6`), ревью оркестратора, матрица
   (отложенные протоколы, фетч, диагностика, standalone CLI,
   интероп-хендшейк). Live-прогон §6/§7 — по отдельной команде
   владельца.
+
+## 31.12.2026 — M-15б-2в (срез 15): находка-фикс — фетч-шов нодного резолвера
+
+- **Основание:** указание владельца 31.12 «чини» — исправление
+  находок инвентаризации 2б. Находка (4): фетч-путь подписок
+  (`CompositionFetchDialer`) — без dns-политика-контекста → шов
+  `None` (паритет-остаток).
+- **Паритет (зафиксирован):** эталонный `ProxyServerHostResolver`
+  — глобальный хук, применённый во ВСЕХ диалах адаптеров
+  (executor.go:290-294 + adapter/outbound/util.go:54,
+  dialer.go:387) → фетч-диал (тоже диал адаптера) ОБЯЗАН
+  резолвить хост СЕРВЕРА ноды политика-цепью документа.
+- **Реализовано:**
+  - `CompositionFetchDialer`: поле `node_resolver:
+    Option<NodeResolver>` + параметр `new`; проводка в ОБЕ точки
+    диала — `'static`-фабрика underlying-пула sing-mux +
+    `connect_node` (несмуx-путь).
+  - `provider_wiring`: `build_fetch_node_seam(doc)` — та же
+    цепь, что TUN-путь (`map_from_document` → гейт
+    `dns.enable` → `compose_resolver_injections` →
+    `build_proxy_resolver` со СВОИМ кэшем, hosts-слой не
+    attaches); `endpoint_router` — из бундла (`None`:
+    групповой эндпоинт без роутера FAIL-CLOSED, D13 — роутер
+    TUN-пути во фетч-контекст не конвейируется).
+  - Дисциплина отказа (наблюдательный путь): ЛЮБОЙ сбой сборки
+    шва (LAN-проба → пустой список; маппинг/бундл/фабрика —
+    отказ) — ЧЕСТНЫЙ ПРОПУСК шва (`None` — системный путь);
+    фетч-диалер ЖИВ («a disconnected observer never fails the
+    cycle»). `dns.enable: false` → шва НЕТ (паритет
+    executor.go:240-246 — эталон обнуляет резолвер).
+- **Тесты:** `fetch_dial_resolves_node_server_through_the_seam`,
+  `fetch_dial_smux_underlying_uses_the_seam` (fetch_dialer —
+  записывающий шов; число вызовов фабрики — внутренняя механика
+  пула); `fetch_node_seam_resolves_hosts_entry_without_network`,
+  `fetch_node_seam_absent_when_dns_disabled`,
+  `fetch_node_seam_best_effort_on_junk_dns` (provider_wiring) —
+  5 новых.
+- **Гейты:** fmt=0; clippy --workspace --all-targets -D
+  warnings=0; cargo test --workspace --locked — 0 failed;
+  MSRV 1.89.0=0; deny=0; check_docs=0.
+- **Scope (честно):** находки (1) XHTTP и (2) отложенные
+  протоколы — ОТДЕЛЬНЫЕ срезы (XHTTP: прод-диспетч +
+  персистентная сессия; протоколы: паритет-программа
+  композиции) — по плану владельца; шов `None` остаётся в
+  точках без dns-политика-контекста (диагностика, standalone
+  CLI, интероп-хендшейк). Live-прогон §6/§7 — по отдельной
+  команде владельца.
