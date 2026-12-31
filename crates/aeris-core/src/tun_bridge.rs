@@ -212,6 +212,21 @@ pub(crate) trait BridgeUdpWriter: Send + 'static {
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
 }
 
+/// Копия датаграммы в буфер моста — общий хелпер контракта
+/// [`BridgeUdpReader`] (обобщение пяти приватных копий диалеров
+/// носителей: `vmess_dialer`/`trojan_dialer`/`anytls_dialer`/
+/// `hysteria2_dialer`/`tuic_dialer` — срез фоллоу-аута 01.01,
+/// гигиена AGENTS §3.3 «Не оставлять дублирующий код»).
+/// Мост-контракт несёт ТОЛЬКО payload; датаграмма длиннее буфера
+/// обрезается (граница моста — TUN-MTU, на порядок меньше потолков
+/// UDP-сообщений носителей: VMess — 64 KiB, Trojan — 8192,
+/// AnyTLS UoT — u16, Hysteria2/TUIC — датаграммы QUIC).
+pub(crate) fn copy_datagram(datagram: &[u8], buf: &mut [u8]) -> usize {
+    let n = datagram.len().min(buf.len());
+    buf[..n].copy_from_slice(&datagram[..n]);
+    n
+}
+
 impl<S> BridgeTcpReader for VlessReadHalf<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1418,6 +1433,28 @@ mod tests {
         let mut header = Vec::new();
         encode_response_header(&response, &mut header).expect("encode response");
         header
+    }
+
+    /// The shared bridge-contract helper: a datagram longer than the
+    /// buffer truncates (the bridge boundary — TUN-MTU); a shorter one
+    /// copies whole (the buffer tail stays untouched); an empty one is
+    /// a zero-length no-op. (Generalization of the five private copies
+    /// — follow-up slice 01.01, AGENTS §3.3.)
+    #[test]
+    fn copy_datagram_truncates_long_copies_short() {
+        // The datagram is longer than the buffer — truncation.
+        let long = [0xA5u8; 64];
+        let mut buf = [0u8; 8];
+        assert_eq!(copy_datagram(&long, &mut buf), 8);
+        assert!(buf.iter().all(|&b| b == 0xA5));
+        // The datagram is shorter than the buffer — full copy.
+        let mut buf2 = [0xFFu8; 8];
+        assert_eq!(copy_datagram(&[1, 2, 3], &mut buf2), 3);
+        assert_eq!(buf2, [1, 2, 3, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        // An empty datagram — a no-op.
+        let mut buf3 = [0x7u8; 4];
+        assert_eq!(copy_datagram(&[], &mut buf3), 0);
+        assert!(buf3.iter().all(|&b| b == 0x7));
     }
 
     /// Decode the VLESS request header from the peer side by

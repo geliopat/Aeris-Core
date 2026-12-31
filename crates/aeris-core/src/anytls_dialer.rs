@@ -71,14 +71,14 @@
 //!   [`DeferredReason::CarrierUnsupported`] — честное отложение,
 //!   до сюда не доходят; mihomo: smux/`dialer-proxy` независимы от
 //!   типа адаптера — паритет-фоллоу-ауты).
-//! * `copy_datagram` — третий по счёту приватный модульный хелпер
-//!   (прецедент `vmess_dialer`/`trojan_dialer`): обобщение в общий
-//!   модуль — паритет-фоллоу-аут (scope-дисциплина M-16г: молчаливый
-//!   рефакторинг M-16б/в вне границ среза).
+//! * `copy_datagram` — общий хелпер мост-контракта
+//!   (`tun_bridge::copy_datagram`): пять приватных копий (M-16б…е)
+//!   обобщены — фоллоу-аут закрыт срезом 01.01 (гигиена
+//!   AGENTS §3.3 «Не оставлять дублирующий код»).
 
 use crate::tun_bridge::{
     BridgeTcpReader, BridgeTcpSession, BridgeTcpWriter, BridgeUdpReader, BridgeUdpSession,
-    BridgeUdpWriter, DEFAULT_QUEUE_DEPTH, spawn_tcp_bridge, spawn_udp_bridge,
+    BridgeUdpWriter, DEFAULT_QUEUE_DEPTH, copy_datagram, spawn_tcp_bridge, spawn_udp_bridge,
 };
 use crate::tun_pipeline::ProxyDialer;
 use aeris_anytls::{
@@ -97,16 +97,6 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::runtime::Handle;
-
-/// Копия датаграммы в буфер моста. Мост-контракт несёт ТОЛЬКО
-/// payload; датаграмма длиннее буфера обрезается (граница моста —
-/// TUN-MTU на порядок меньше потолка UoT u16). (Приватный модульный
-/// хелпер — прецедент `vmess_dialer`/`trojan_dialer`; см. модуль-док.)
-fn copy_datagram(datagram: &[u8], buf: &mut [u8]) -> usize {
-    let n = datagram.len().min(buf.len());
-    buf[..n].copy_from_slice(&datagram[..n]);
-    n
-}
 
 // ---------------------------------------------------------------------------
 // Мостовые импл: половины AnyTLS-сессий/ассоциаций → трейты моста

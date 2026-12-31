@@ -61,7 +61,7 @@
 
 use crate::tun_bridge::{
     BridgeTcpReader, BridgeTcpSession, BridgeTcpWriter, BridgeUdpReader, BridgeUdpSession,
-    BridgeUdpWriter, DEFAULT_QUEUE_DEPTH, spawn_tcp_bridge, spawn_udp_bridge,
+    BridgeUdpWriter, DEFAULT_QUEUE_DEPTH, copy_datagram, spawn_tcp_bridge, spawn_udp_bridge,
 };
 use crate::tun_pipeline::ProxyDialer;
 use aeris_connect::{
@@ -124,15 +124,6 @@ where
             Ok(buf.len())
         })
     }
-}
-
-/// Копия датаграммы в буфер моста. Мост-контракт несёт ТОЛЬКО
-/// payload; датаграмма длиннее буфера обрезается (граница моста —
-/// TUN-MTU на порядок меньше потолка датаграммы Trojan 8192).
-fn copy_datagram(datagram: &[u8], buf: &mut [u8]) -> usize {
-    let n = datagram.len().min(buf.len());
-    buf[..n].copy_from_slice(&datagram[..n]);
-    n
 }
 
 /// UDP (ассоциация команды 3): send-половина. Назначение ФИКСИРОВАНО
