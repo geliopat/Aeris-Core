@@ -6849,3 +6849,46 @@ S1…S6`), ревью оркестратора, матрица
 - **Гейты:** fmt=0; clippy --workspace --all-targets -D
   warnings=0; cargo test --workspace --locked — 0 failed;
   MSRV 1.89.0=0; deny=0; check_docs=0.
+
+## 31.12.2026 — M-15б-2ж (срез 15, XHTTP-3): диспетч-ветвь — прод-путь XHTTP
+
+- **Основание:** план находок «чини» (под-срез XHTTP-3): проводка
+  персистентной сессии в прод-диспетч — VLESS-нода `network:
+  xhttp` должна диаться (прежняя форма — честный отказ
+  `Unsupported("xhttp (dial path)")`).
+- **Инвентаризация поверхностей (факт):** `network: xhttp`
+  принимает ТОЛЬКО VLESS-разбор (vmess — нет в маппинге; trojan —
+  отсечка на SNI-фазе; ss2022 — всегда TCP). Значит диспетч —
+  `dial_node_stream` (путь `connect_node`/`connect_node_udp`/
+  XUDP): сессия XHTTP владеет собственным TCP+TLS+h2, общий
+  TCP-цикл `dial_transport` к ней непреним — ветка ДО цикла.
+- **Реализовано:**
+  - `TransportStream::XHttp(Box<XhttpSession>)` — вариант +
+    делегирование AsyncRead/AsyncWrite/flush/shutdown (VLESS-
+    слой садится СВЕРХУ дуплекс-сессии — паритет mihomo
+    `Client.Dial` 1:1; шифрование P5/UDP/XUDP-обёртки
+    работают через общий дуплекс без изменений);
+  - `dial_node_stream`: XHttp-ветвь — план TLS (композиция
+    V1/ECH/trust — конфиг-уровень rustls-семантики) → опции
+    ноды (`spec.xhttp_opts` ?? дефолт) → `connect_xhttp_session`
+    → вариант;
+  - Границы (честные отказы ДО сети): shadow-tls V2 + xhttp —
+    `Unsupported` (фрейминг-поверхность `dial_transport`
+    непренима внутри сессии); REALITY + xhttp — `Unsupported`
+    (граница XHTTP-2: рекорд-памп — фоллоу-аут; single-exchange
+    форма доказана `connect_xhttp_reality`);
+  - carried-ветвь (каскад `dialer-proxy`): отказ сохранён —
+    поверхность HTTP-клиента над ВНЕШНИМ конном несущего не
+    заведена (паритет-вопрос к эталону — фоллоу-аут,
+    документирован в коде);
+  - `dial_transport` XHttp-ветка — защитная (недостижима:
+    носители xhttp не принимают; VLESS диспетчится выше).
+- **Тесты:** 4 новых (диспетч: резолв-доказательство формы +
+  три гейта ДО сети — V2-граница/REALITY/мусорные опции).
+- **Проверка:** полный прогон — 5481 passed / 0 failed (+4).
+  Interop персистентной сессии против реального Xray —
+  отложен до live-прогона по отдельной команде владельца
+  (дисциплина XHTTP-2).
+- **Гейты:** fmt=0; clippy --workspace --all-targets -D
+  warnings=0; cargo test --workspace --locked — 0 failed;
+  MSRV 1.89.0=0; deny=0; check_docs=0.

@@ -559,6 +559,13 @@ pub enum TransportStream {
     /// несущего — динамизация здесь единственная точка, где продукт
     /// [`TransportStream`] остаётся единообразным.
     Carried(Box<dyn CarriedStream>),
+    /// XHTTP-персистентная сессия (XHTTP-3): дуплекс
+    /// VLESS-over-XHTTP с собственным TCP+TLS+h2
+    /// ([`xhttp_session::XhttpSession`]; общий TCP-цикл
+    /// `dial_transport` к ней неприменим — сессия владеет диалом).
+    /// Box: вариант крупнее остальных (h2-хендлы/очереди) —
+    /// прецедент [`Self::Gun`]/[`Self::H2`].
+    XHttp(Box<xhttp_session::XhttpSession>),
     /// VLESS-шифрование (12-49C P5): шифрующий поток ПОВЕРХ результата
     /// транспорта (что бы ни произвёл `dial_node_stream` /
     /// `dial_node_stream_carried` — TLS/апгрейд/shadow-tls). Порядок
@@ -658,6 +665,9 @@ impl AsyncRead for TransportStream {
             Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             // `dyn CarriedStream: Unpin` — супертрейт (`CarriedStream`).
             Self::Carried(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
+            // `XhttpSession` авто-Unpin (Receiver/PollSender/JoinHandle);
+            // `Box` авто-Unpin.
+            Self::XHttp(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
             // `Box` авто-Unpin; `EncryptedStream` авто-Unpin (халвы
             // `tokio::io::split` — Unpin безусловно).
             Self::Encrypted(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
@@ -682,6 +692,7 @@ impl AsyncWrite for TransportStream {
             Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Carried(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
+            Self::XHttp(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
             Self::Encrypted(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
         }
     }
@@ -701,6 +712,7 @@ impl AsyncWrite for TransportStream {
             Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Carried(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
+            Self::XHttp(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
             Self::Encrypted(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
         }
     }
@@ -720,6 +732,7 @@ impl AsyncWrite for TransportStream {
             Self::ShadowTlsV2Ws(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::ShadowTlsV2Gun(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Carried(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
+            Self::XHttp(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
             Self::Encrypted(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
         }
     }
@@ -2698,6 +2711,10 @@ pub(crate) async fn dial_transport(
                 .map_err(ConnectError::H2)?;
             Ok(TransportStream::H2(Box::new(h2)))
         }
+        // XHTTP-3: диспетчится ВЫШЕ (`dial_node_stream` — сессия
+        // владеет диалом); носители xhttp не принимают (vmess/
+        // trojan/ss2022 — отсечка на разборе/SNI), ветка —
+        // защитная.
         NodeNetwork::XHttp => Err(ConnectError::Unsupported("xhttp (dial path)")),
         // Недостижимо: Mkcp уходит в `dial_mkcp` до цикла.
         NodeNetwork::Mkcp => Err(ConnectError::Unsupported("mkcp (dial path)")),
@@ -3058,6 +3075,34 @@ async fn dial_node_stream(
         gun,
         h2,
     } = vless_dial_plan(spec, tls)?;
+    // XHTTP-3: диспетч XHTTP — ЗДЕСЬ (полная спека ноды): сессия
+    // XHTTP владеет собственным TCP+TLS+h2 (`HttpClient`), общий
+    // TCP-цикл [`dial_transport`] к ней неприменим (паритет mihomo
+    // `Client.Dial`: сессия 1:1 на туннель, VLESS-слой садится
+    // СВЕРХУ дуплекс-сессии). Граница композиции: shadow-tls V2 —
+    // фрейминг-поверхность `dial_transport` (не rustls-конфиг) —
+    // честный отказ; V1/ECH/trust — конфиг-уровень (rustls-
+    // семантика): композиция через план (`tls_cfg`). REALITY —
+    // граница XHTTP-2 (`connect_xhttp_session`: рекорд-памп —
+    // фоллоу-аут; single-exchange форма доказана
+    // `connect_xhttp_reality`).
+    if spec.network == NodeNetwork::XHttp {
+        if spec
+            .shadow_tls
+            .as_ref()
+            .is_some_and(|s| s.version == aeris_shadowtls_core::Version::V2)
+        {
+            return Err(ConnectError::Unsupported("shadow-tls v2 over xhttp"));
+        }
+        let options = spec
+            .xhttp_opts
+            .clone()
+            .map(|boxed| *boxed)
+            .unwrap_or_default();
+        let session =
+            xhttp_session::connect_xhttp_session(spec, tls_cfg, &options, node_resolver).await?;
+        return Ok(TransportStream::XHttp(Box::new(session)));
+    }
     dial_transport(
         transport,
         &spec.server,
@@ -3165,7 +3210,10 @@ where
                     .map_err(ConnectError::H2)?,
             )
         }
-        // xhttp — отдельный диал-путь (connect_xhttp); mkcp — UDP-путь
+        // xhttp — персистентный транспорт с СОБСТВЕННЫМ диалом
+        // (TCP+TLS+h2 внутри HttpClient; XHTTP-3): поверхность
+        // HTTP-клиента над ВНЕШНИМ конном несущего не заведена —
+        // паритет-вопрос к эталону (фоллоу-аут). mkcp — UDP-путь
         // (vless-разбор отсекает). Честный отказ, не тихий даунгрейд.
         NodeNetwork::XHttp | NodeNetwork::Mkcp => {
             return Err(ConnectError::Unsupported("network (carried dial path)"));
@@ -4670,6 +4718,81 @@ mod tests {
             "headers": { "X-Custom": "a", "x-custom": "b" }
         }));
         assert!(NodeSpec::from_proxy_json(&proxy_json(card), target()).is_err());
+    }
+
+    // -- XHTTP-3: диспетч XHTTP (`dial_node_stream`) ------------------------
+
+    /// XHTTP-спека с заданным сервером (литерал/домен — по тесту).
+    fn xhttp_dispatch_spec(server: &str) -> NodeSpec {
+        let mut card = minimal_vless();
+        card["network"] = serde_json::json!("xhttp");
+        card["server"] = serde_json::json!(server);
+        NodeSpec::from_proxy_json(&proxy_json(card), target()).expect("спека")
+    }
+
+    #[tokio::test]
+    async fn xhttp_dispatch_reaches_session_constructor() {
+        // Диспетч ДОШЁЛ до конструктора сессии: несуществующий домен
+        // без шва → `ConnectError::Resolve` (прежняя форма —
+        // `Unsupported("xhttp (dial path)")` — устранена XHTTP-3).
+        let (transport, tls) = inert_transport_and_tls();
+        let spec = xhttp_dispatch_spec("aeris-xhttp3-dispatch.invalid");
+        let err = match dial_node_stream(&spec, &transport, &tls, None).await {
+            Ok(_) => panic!("резолв обязан пасть"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ConnectError::Resolve(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn xhttp_shadow_tls_v2_refuses_before_network() {
+        // shadow-tls V2 + xhttp — честный отказ (фрейминг-поверхность
+        // `dial_transport` непренима внутри сессии) ДО резолва.
+        let (transport, tls) = inert_transport_and_tls();
+        let mut spec = xhttp_dispatch_spec("aeris-xhttp3-v2.invalid");
+        spec.shadow_tls = Some(aeris_shadowtls_core::Spec::new(
+            aeris_shadowtls_core::Version::V2,
+            "test-password",
+        ));
+        let err = match dial_node_stream(&spec, &transport, &tls, None).await {
+            Ok(_) => panic!("V2-граница отклоняет"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ConnectError::Unsupported(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn xhttp_reality_refuses_before_network() {
+        // REALITY + персистентная сессия — граница XHTTP-2 (рекорд-
+        // памп — фоллоу-аут) ДО резолва (хост — несуществующий).
+        let (transport, tls) = inert_transport_and_tls();
+        let mut spec = xhttp_dispatch_spec("aeris-xhttp3-reality.invalid");
+        spec.reality = Some(RealityOpts {
+            public_key: [0u8; 32],
+            short_id: [0u8; 8],
+        });
+        let err = match dial_node_stream(&spec, &transport, &tls, None).await {
+            Ok(_) => panic!("REALITY-граница отклоняет"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ConnectError::Unsupported(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn xhttp_junk_options_refuse_before_network() {
+        // Мусорный режим опций — отказ валидации ДО резолва (хост —
+        // несуществующий: сеть не долбилась бы).
+        let (transport, tls) = inert_transport_and_tls();
+        let mut spec = xhttp_dispatch_spec("aeris-xhttp3-junk.invalid");
+        spec.xhttp_opts = Some(Box::new(aeris_xhttp::XHttpOptions {
+            mode: "bogus".to_owned(),
+            ..Default::default()
+        }));
+        let err = match dial_node_stream(&spec, &transport, &tls, None).await {
+            Ok(_) => panic!("валидация опций отклоняет"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ConnectError::XHttp(_)), "{err}");
     }
 
     // -- 12-49C P5: `encryption` -------------------------------------------
