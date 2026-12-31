@@ -675,7 +675,11 @@ async fn trojan_reality_interop() {
     // TCP-фаза: trojan-хендшейк + данные сквозь REALITY-туннель.
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_trojan_reality(&spec, std::time::Instant::now() + Duration::from_secs(20)),
+        connect_trojan_reality(
+            &spec,
+            std::time::Instant::now() + Duration::from_secs(20),
+            None,
+        ),
     )
     .await
     .expect("connect_trojan_reality within timeout")
@@ -698,6 +702,7 @@ async fn trojan_reality_interop() {
         connect_trojan_reality_udp(
             &udp_spec,
             std::time::Instant::now() + Duration::from_secs(20),
+            None,
         ),
     )
     .await

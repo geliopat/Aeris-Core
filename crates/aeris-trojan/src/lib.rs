@@ -74,7 +74,10 @@ pub mod client;
 pub mod header;
 
 pub use address::Address;
-pub use client::{TrojanClient, TrojanTcpSession, TrojanUdpSession};
+pub use client::{
+    TrojanClient, TrojanTcpReadHalf, TrojanTcpSession, TrojanTcpWriteHalf, TrojanUdpRecvHalf,
+    TrojanUdpSendHalf, TrojanUdpSession,
+};
 pub use header::{Command, Header, encode, encode_header, parse_header};
 
 /// Length of the wire key: 56 ASCII hex characters (SHA-224 digest, 28 bytes,

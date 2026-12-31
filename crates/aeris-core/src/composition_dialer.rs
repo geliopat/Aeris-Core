@@ -5,20 +5,23 @@
 //! # Shape
 //!
 //! [`CompositionDialer`] — носители под одним [`ProxyDialer`]-
-//! контрактом (M-16а — два; M-16б — третий):
+//! контрактом (M-16а — два; M-16б — третий; M-16в — четвёртый):
 //!
 //! * [`SsTunDialer`] — SS-семейство (классический Shadowsocks +
 //!   ss2022; реестры раскладывает композиция `node_composition`);
 //! * [`VmessTunDialer`] — VMess (M-16б; реестр `vmess_nodes`
 //!   композиции);
+//! * [`TrojanTunDialer`] — Trojan (M-16в; реестр `trojan_nodes`
+//!   композиции);
 //! * [`CarrierDialer`] — несущий композит vless + WG-ноги
 //!   (прежняя прод-форма; не изменён).
 //!
 //! Диспетч — по ПРИНАДЛЕЖНОСТИ имени: имя в SS-реестре → SS-носитель,
-//! иначе в VMess-реестре → VMess-носитель, иначе → несущий. Реестры
-//! ДИСКРЕТНЫ (композиция кладёт запись `proxies[]` в РОВНО ОДИН
-//! носитель; ss/vmess+`dialer-proxy`/ss/vmess+`smux` — ОТЛОЖЕНЫ на
-//! композиции, [`DeferredReason`](crate::node_composition::
+//! иначе в VMess-реестре → VMess-носитель, иначе в Trojan-реестре →
+//! Trojan-носитель, иначе → несущий. Реестры ДИСКРЕТНЫ (композиция
+//! кладёт запись `proxies[]` в РОВНО ОДИН носитель;
+//! ss/vmess/trojan+`dialer-proxy`/ss/vmess/trojan+`smux` — ОТЛОЖЕНЫ
+//! на композиции, [`DeferredReason`](crate::node_composition::
 //! DeferredReason)), поэтому пересечения имён невозможны по
 //! конструкции — скрытых приоритетов нет.
 //!
@@ -31,7 +34,7 @@
 //!
 //! # Границы
 //!
-//! * Имя вне обоих носителей — честный «unknown proxy» от носителя
+//! * Имя вне всех носителей — честный «unknown proxy» от носителя
 //!   (fail-closed; диалер не угадывает).
 //! * SSD-гейты (UDP-флаг ноды) живут в `connect_shadowsocks*` —
 //!   честный отказ на диале (прецедент ветвей носителей).
@@ -39,6 +42,7 @@
 use crate::carrier_dialer::{CarrierDialer, CarrierTcpSession, CarrierUdpSession};
 use crate::dns_endpoint_router::{PollDatagram, PollSession};
 use crate::ss_dialer::SsTunDialer;
+use crate::trojan_dialer::TrojanTunDialer;
 use crate::tun_bridge::{BridgeTcpSession, BridgeUdpSession};
 use crate::tun_pipeline::{ProxyDialer, TcpProxySession, UdpProxySession};
 use crate::vmess_dialer::VmessTunDialer;
@@ -50,16 +54,28 @@ pub struct CompositionDialer {
     ss: SsTunDialer,
     /// VMess-носитель (M-16б — паритет-программа).
     vmess: VmessTunDialer,
+    /// Trojan-носитель (M-16в — паритет-программа).
+    trojan: TrojanTunDialer,
     carrier: CarrierDialer,
 }
 
 impl CompositionDialer {
-    /// Роутер над SS-носителем, VMess-носителем (M-16б) и несущим
-    /// композитом (реестры ДИСКРЕТНЫ — композиция; приоритеты не
-    /// нужны).
+    /// Роутер над SS-носителем, VMess-носителем (M-16б), Trojan-
+    /// носителем (M-16в) и несущим композитом (реестры ДИСКРЕТНЫ —
+    /// композиция; приоритеты не нужны).
     #[must_use]
-    pub fn new(ss: SsTunDialer, vmess: VmessTunDialer, carrier: CarrierDialer) -> Self {
-        Self { ss, vmess, carrier }
+    pub fn new(
+        ss: SsTunDialer,
+        vmess: VmessTunDialer,
+        trojan: TrojanTunDialer,
+        carrier: CarrierDialer,
+    ) -> Self {
+        Self {
+            ss,
+            vmess,
+            trojan,
+            carrier,
+        }
     }
 
     /// Принадлежит ли имя SS-носителю (диагностика/тесты —
@@ -75,6 +91,13 @@ impl CompositionDialer {
     pub fn owns_vmess(&self, proxy: &str) -> bool {
         self.vmess.has_node(proxy)
     }
+
+    /// Принадлежит ли имя Trojan-носителю (M-16в; диагностика/тесты —
+    /// диспетч-форма).
+    #[must_use]
+    pub fn owns_trojan(&self, proxy: &str) -> bool {
+        self.trojan.has_node(proxy)
+    }
 }
 
 /// TCP-сессия композитного роутера (enum носителей — делегирование;
@@ -84,6 +107,8 @@ pub enum CompositionTcpSession {
     Ss(BridgeTcpSession),
     /// VMess-мостовая сессия (носитель [`VmessTunDialer`], M-16б).
     Vmess(BridgeTcpSession),
+    /// Trojan-мостовая сессия (носитель [`TrojanTunDialer`], M-16в).
+    Trojan(BridgeTcpSession),
     /// Сессия несущего композита (носитель [`CarrierDialer`]).
     Carrier(CarrierTcpSession),
 }
@@ -91,9 +116,12 @@ pub enum CompositionTcpSession {
 impl TcpProxySession for CompositionTcpSession {
     fn write_payload(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
-            // SS и VMess — один мост-продукт (`BridgeTcpSession`):
-            // делегирование без дублирования (AGENTS §3).
-            Self::Ss(session) | Self::Vmess(session) => session.write_payload(buf),
+            // SS, VMess и Trojan — один мост-продукт
+            // (`BridgeTcpSession`): делегирование без дублирования
+            // (AGENTS §3).
+            Self::Ss(session) | Self::Vmess(session) | Self::Trojan(session) => {
+                session.write_payload(buf)
+            }
             // Явная квалификация: у `CarrierTcpSession` ЕСТЬ и
             // поллинг-контракт роутера (одинаковые имена методов).
             Self::Carrier(session) => {
@@ -104,7 +132,9 @@ impl TcpProxySession for CompositionTcpSession {
 
     fn read_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Ss(session) | Self::Vmess(session) => session.read_response(buf),
+            Self::Ss(session) | Self::Vmess(session) | Self::Trojan(session) => {
+                session.read_response(buf)
+            }
             Self::Carrier(session) => {
                 <CarrierTcpSession as TcpProxySession>::read_response(session, buf)
             }
@@ -118,6 +148,8 @@ pub enum CompositionUdpSession {
     Ss(BridgeUdpSession),
     /// VMess-мостовой путь (носитель [`VmessTunDialer`], M-16б).
     Vmess(BridgeUdpSession),
+    /// Trojan-мостовой путь (носитель [`TrojanTunDialer`], M-16в).
+    Trojan(BridgeUdpSession),
     /// Путь несущего композита (носитель [`CarrierDialer`]).
     Carrier(CarrierUdpSession),
 }
@@ -126,7 +158,9 @@ impl UdpProxySession for CompositionUdpSession {
     fn send_payload(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
             // Дисциплина делегирования — см. [`CompositionTcpSession`].
-            Self::Ss(session) | Self::Vmess(session) => session.send_payload(buf),
+            Self::Ss(session) | Self::Vmess(session) | Self::Trojan(session) => {
+                session.send_payload(buf)
+            }
             // Явная квалификация — см. [`CompositionTcpSession`].
             Self::Carrier(session) => {
                 <CarrierUdpSession as UdpProxySession>::send_payload(session, buf)
@@ -136,7 +170,9 @@ impl UdpProxySession for CompositionUdpSession {
 
     fn recv_response(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Ss(session) | Self::Vmess(session) => session.recv_response(buf),
+            Self::Ss(session) | Self::Vmess(session) | Self::Trojan(session) => {
+                session.recv_response(buf)
+            }
             Self::Carrier(session) => {
                 <CarrierUdpSession as UdpProxySession>::recv_response(session, buf)
             }
@@ -180,10 +216,17 @@ impl ProxyDialer for CompositionDialer {
             ));
         }
         // VMess-носитель (M-16б): ветка ДИСКРЕТНА (реестры раздельны —
-        // композиция); имя вне обоих — отказ носителя (fail-closed).
+        // композиция); имя вне всех носителей — отказ носителя
+        // (fail-closed).
         if self.vmess.has_node(proxy) {
             return Ok(CompositionTcpSession::Vmess(
                 self.vmess.dial_tcp(proxy, dst_ip, dst_port)?,
+            ));
+        }
+        // Trojan-носитель (M-16в): та же дисциплина дискретных веток.
+        if self.trojan.has_node(proxy) {
+            return Ok(CompositionTcpSession::Trojan(
+                self.trojan.dial_tcp(proxy, dst_ip, dst_port)?,
             ));
         }
         Ok(CompositionTcpSession::Carrier(
@@ -206,6 +249,12 @@ impl ProxyDialer for CompositionDialer {
         if self.vmess.has_node(proxy) {
             return Ok(CompositionUdpSession::Vmess(
                 self.vmess.dial_udp(proxy, dst_ip, dst_port)?,
+            ));
+        }
+        // Trojan-носитель (M-16в): та же дисциплина дискретных веток.
+        if self.trojan.has_node(proxy) {
+            return Ok(CompositionUdpSession::Trojan(
+                self.trojan.dial_udp(proxy, dst_ip, dst_port)?,
             ));
         }
         Ok(CompositionUdpSession::Carrier(
@@ -280,6 +329,20 @@ mod tests {
         })
     }
 
+    /// Trojan-запись (минимальная валидная форма парсера — гейты
+    /// `trojan.rs`: `password` обязателен непустым, `tls: true`;
+    /// M-16в).
+    fn trojan_entry(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "trojan",
+            "server": "127.0.0.1",
+            "port": 8443,
+            "password": "k9Jx2mQpL7vR4wNs",
+            "tls": true,
+        })
+    }
+
     /// Диспетч-форма: имя → носитель (дискретность реестров —
     /// запись попадает в РОВНО один; переключений нет).
     #[test]
@@ -288,10 +351,11 @@ mod tests {
             ss_classic_entry("ss-old"),
             ss2022_entry("ss-new"),
             vmess_entry("vm"),
+            trojan_entry("tj"),
             vless_entry("vl"),
         ]));
         let composition = compose_nodes(&doc).expect("композиция");
-        // Реестры дискретны: четыре имени — три носителя.
+        // Реестры дискретны: пять имён — четыре носителя.
         let ss_templates = composition.ss_nodes();
         assert!(ss_templates.contains_key("ss-old"));
         assert!(ss_templates.contains_key("ss-new"));
@@ -301,6 +365,10 @@ mod tests {
         assert!(composition.vmess_nodes().contains_key("vm"));
         assert!(!composition.vmess_nodes().contains_key("ss-old"));
         assert!(!composition.nodes().contains_key("vm"));
+        // M-16в: Trojan-реестр дискретен (имя НЕ попадает в остальные).
+        assert!(composition.trojan_nodes().contains_key("tj"));
+        assert!(!composition.trojan_nodes().contains_key("vm"));
+        assert!(!composition.nodes().contains_key("tj"));
 
         let runtime = tokio::runtime::Runtime::new().expect("рантайм");
         let dialer = CompositionDialer::new(
@@ -314,6 +382,13 @@ mod tests {
             crate::vmess_dialer::VmessTunDialer::new(
                 runtime.handle().clone(),
                 composition.vmess_nodes().clone(),
+                aeris_connect::default_transport().expect("транспорт"),
+                None,
+                None,
+            ),
+            crate::trojan_dialer::TrojanTunDialer::new(
+                runtime.handle().clone(),
+                composition.trojan_nodes().clone(),
                 aeris_connect::default_transport().expect("транспорт"),
                 None,
                 None,
@@ -339,6 +414,9 @@ mod tests {
         assert!(dialer.owns_vmess("vm"));
         assert!(!dialer.owns_vmess("vl"));
         assert!(!dialer.owns_ss("vm"));
+        // M-16в: принадлежность — по реестру Trojan.
+        assert!(dialer.owns_trojan("tj"));
+        assert!(!dialer.owns_trojan("vm"));
     }
 
     /// Имя вне обоих носителей — честный «unknown proxy» (скрытых
@@ -359,6 +437,13 @@ mod tests {
             crate::vmess_dialer::VmessTunDialer::new(
                 runtime.handle().clone(),
                 composition.vmess_nodes().clone(),
+                aeris_connect::default_transport().expect("транспорт"),
+                None,
+                None,
+            ),
+            crate::trojan_dialer::TrojanTunDialer::new(
+                runtime.handle().clone(),
+                composition.trojan_nodes().clone(),
                 aeris_connect::default_transport().expect("транспорт"),
                 None,
                 None,

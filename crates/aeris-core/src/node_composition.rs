@@ -19,11 +19,15 @@
 //!    `ip`/`mtu`/`allowed-ips`);
 //! 2. **отложенные записи** — честная атрибуция по записи
 //!    (прецедент `AssemblyWarning`/провайдер-цикл 12-9b):
-//!    неподдерживаемый протокол (носитель `VlessTunDialer` — vless;
-//!    vmess/trojan/… — диал-функции существуют в `aeris-connect`,
-//!    НО не в этом диалере), встроенные цели (DIRECT/REJECT/…),
-//!    провал разбора (типизированный `ConnectError` — структурная
-//!    причина, БЕЗ значений профиля), отсутствующее имя;
+//!    неподдерживаемый протокол (носители паритет-программы
+//!    M-16: vless — `VlessTunDialer`; SS-семейство — M-16а
+//!    `SsTunDialer`; VMess — M-16б `VmessTunDialer`; Trojan —
+//!    M-16в `TrojanTunDialer`; anytls/hysteria2/tuic/… —
+//!    диал-функции существуют в `aeris-connect`, НО носители —
+//!    следующие под-срезы паритет-программы), встроенные цели
+//!    (DIRECT/REJECT/…), провал разбора (типизированный
+//!    `ConnectError` — структурная причина, БЕЗ значений профиля),
+//!    отсутствующее имя;
 //! 3. **дубликаты имён** — ОТКАЗ композиции (паритет: mihomo
 //!    `config.go:910-912` — дубль имени — ошибка конфигурации;
 //!    тихий «последний победитель» — скрытая подмена маршрута).
@@ -184,6 +188,11 @@ pub struct NodeComposition {
     /// шаблон ноды — спецификация сессии (TLS/REALITY/transport-
     /// столбцы спеки); носитель [`VmessTunDialer`](crate::vmess_dialer).
     vmess_nodes: HashMap<String, aeris_connect::VmessNodeSpec>,
+    /// Trojan-ноды (M-16в — паритет-программа отложенных протоколов):
+    /// шаблон ноды — спецификация сессии (TLS/REALITY/транспорт/
+    /// SS-слой/shadow-tls/ECH-столбцы спеки); носитель
+    /// [`TrojanTunDialer`](crate::trojan_dialer).
+    trojan_nodes: HashMap<String, aeris_connect::TrojanNodeSpec>,
     /// vless-ноды с несущим `dialer-proxy` (срез 12-40 C23c —
     /// каскад по образцу WG 12-17-ii-b): имя ноды → имя несущего.
     /// Потребляется [`CarrierDialer`](crate::carrier_dialer) при
@@ -344,6 +353,13 @@ impl NodeComposition {
         &self.vmess_nodes
     }
 
+    /// Trojan-ноды (M-16в — паритет-программа отложенных протоколов):
+    /// имя → шаблон ноды (спека с сессионными столбцами).
+    #[must_use]
+    pub fn trojan_nodes(&self) -> &HashMap<String, aeris_connect::TrojanNodeSpec> {
+        &self.trojan_nodes
+    }
+
     /// vless-ноды с несущим `dialer-proxy` (срез 12-40 C23c —
     /// каскад `dialer-proxy` для vless-носителя): имя ноды → имя
     /// несущего прокси.
@@ -404,6 +420,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
     let mut wg_nodes: HashMap<String, WgNodeTemplate> = HashMap::new();
     let mut ss_nodes: HashMap<String, SsNodeTemplate> = HashMap::new();
     let mut vmess_nodes: HashMap<String, aeris_connect::VmessNodeSpec> = HashMap::new();
+    let mut trojan_nodes: HashMap<String, aeris_connect::TrojanNodeSpec> = HashMap::new();
     let mut vless_carriers: HashMap<String, String> = HashMap::new();
     let mut deferred = Vec::new();
     let mut warnings = Vec::new();
@@ -413,6 +430,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             wg_nodes,
             ss_nodes,
             vmess_nodes,
+            trojan_nodes,
             vless_carriers,
             deferred,
             warnings,
@@ -431,11 +449,12 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
         // Дубликаты — ОТКАЗ (паритет: тихий «последний победитель»
         // подменил бы маршрут без ведома владельца). Проверяются ВСЕ
         // носители (vless + WG — срез 12-17-iv; SS — M-16а; VMess —
-        // M-16б): одно имя — одна нода.
+        // M-16б; Trojan — M-16в): одно имя — одна нода.
         if nodes.contains_key(name)
             || wg_nodes.contains_key(name)
             || ss_nodes.contains_key(name)
             || vmess_nodes.contains_key(name)
+            || trojan_nodes.contains_key(name)
         {
             return Err(NodeCompositionError {
                 duplicate_name: name.to_owned(),
@@ -600,6 +619,61 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
             }
             continue;
         }
+        // Trojan-носитель (M-16в — паритет-программа отложенных
+        // протоколов): шаблон — спецификация сессии (TLS/REALITY/
+        // транспорт/SS-слой/shadow-tls/ECH-столбцы). `dialer-proxy`/
+        // активный `smux` — честное отложение (каскад/обёртка
+        // Trojan не заведены — паритет-фоллоу-ауты, документированы
+        // в причинах; гейты те же, что и у SS/VMess-веток).
+        if type_name == "trojan" {
+            let carrier = entry
+                .get("dialer-proxy")
+                .and_then(|v| v.as_str())
+                .filter(|text| !text.is_empty());
+            if carrier.is_some() {
+                deferred.push(DeferredNode {
+                    name: Some(name.to_owned()),
+                    reason: DeferredReason::CarrierUnsupported,
+                });
+                continue;
+            }
+            match aeris_connect::TrojanNodeSpec::from_proxy_json(entry, entry_target(entry)) {
+                Ok(spec) => {
+                    // `smux`-блок карточки: Trojan-спека его НЕ
+                    // разбирает (тихий игнор солгал бы о
+                    // поведении) — активный блок честное отложение;
+                    // инертен — проходим (дисциплина SS/VMess-веток).
+                    let smux_active = entry
+                        .get("smux")
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|obj| obj.get("enabled"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if smux_active {
+                        deferred.push(DeferredNode {
+                            name: Some(name.to_owned()),
+                            reason: DeferredReason::SmuxUnsupported,
+                        });
+                        continue;
+                    }
+                    // C7 12-40c: честная отчётность консумпции
+                    // диал-опций ноды (тот же порядок, что у
+                    // vless/WG/SS/VMess-носителей).
+                    push_dial_warnings(&mut warnings, name, &spec.dial, None);
+                    trojan_nodes.insert(name.to_owned(), spec);
+                }
+                Err(_) => {
+                    // Структурная причина НЕ рендерится в текст
+                    // (значения профиля недопустимы) — типизированное
+                    // знамя (дисциплина ветвей выше).
+                    deferred.push(DeferredNode {
+                        name: Some(name.to_owned()),
+                        reason: DeferredReason::ParseRefused,
+                    });
+                }
+            }
+            continue;
+        }
         // Носитель-маппинг: vless-форма (носитель `VlessTunDialer`);
         // прочие протоколы — отложены (диал-функции `aeris-connect`
         // существуют — отдельная проводка).
@@ -649,6 +723,7 @@ pub fn compose_nodes(doc: &ConfigDocument) -> Result<NodeComposition, NodeCompos
         wg_nodes,
         ss_nodes,
         vmess_nodes,
+        trojan_nodes,
         vless_carriers,
         deferred,
         warnings,
@@ -834,14 +909,14 @@ mod tests {
 
     #[test]
     fn foreign_protocols_are_deferred_honestly() {
-        // VMess с M-16б — УЖЕ носитель (см.
-        // `vmess_entries_map_to_templates`); «чужой» пример —
-        // Trojan (диал-функции существуют, проводка — следующий
+        // VMess (M-16б) и Trojan (M-16в) — УЖЕ носители (см.
+        // `vmess_entries_map_to_templates` /
+        // `trojan_entries_map_to_templates`); «чужой» пример —
+        // AnyTLS (диал-функции существуют, проводка — следующий
         // под-срез паритет-программы).
         let doc = document(serde_json::json!([
             vless("node-a", "a.example"),
-            { "name": "tj1", "type": "trojan", "server": "t.example", "port": 443,
-              "password": "k9Jx2mQpL7vR4wNs" },
+            { "name": "at1", "type": "anytls", "server": "a.example", "port": 443 },
             { "name": "built", "type": "DIRECT" },
         ]));
         let comp = compose_nodes(&doc).expect("compose");
@@ -851,7 +926,7 @@ mod tests {
             comp.deferred(),
             &[
                 DeferredNode {
-                    name: Some("tj1".to_owned()),
+                    name: Some("at1".to_owned()),
                     reason: DeferredReason::UnsupportedProtocol,
                 },
                 DeferredNode {
@@ -929,6 +1004,77 @@ mod tests {
     fn vmess_duplicate_names_refuse_the_composition() {
         let doc = document(serde_json::json!([
             vmess("dup", "a.example"),
+            vless("dup", "b.example"),
+        ]));
+        let error = compose_nodes(&doc).expect_err("duplicate refuses");
+        assert_eq!(error.duplicate_name, "dup");
+    }
+
+    /// Trojan-запись-фикстура (минимальная валидная форма парсера:
+    /// password/server/port/tls — гейты `trojan.rs`: password
+    /// обязателен непустым, `tls: true` обязателен; дисциплина
+    /// фикстур `vmess`).
+    fn trojan(name: &str, server: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "type": "trojan",
+            "server": server,
+            "port": 443,
+            "password": "k9Jx2mQpL7vR4wNs",
+            "tls": true,
+        })
+    }
+
+    /// Trojan-ноды маппятся в реестр (M-16в): валидная запись живёт,
+    /// гейты `dialer-proxy`/активный `smux` — честное отложение,
+    /// провал разбора — `ParseRefused` (дисциплина ветвей SS/VMess).
+    #[test]
+    fn trojan_entries_map_to_templates() {
+        let mut with_carrier = trojan("tj-carrier", "c.example");
+        with_carrier["dialer-proxy"] = serde_json::json!("node-a");
+        let mut with_smux = trojan("tj-smux", "s.example");
+        with_smux["smux"] = serde_json::json!({ "enabled": true });
+        let mut broken = trojan("tj-bad", "b.example");
+        broken["tls"] = serde_json::json!(false);
+        let doc = document(serde_json::json!([
+            trojan("tj-good", "g.example"),
+            with_carrier,
+            with_smux,
+            broken,
+        ]));
+        let comp = compose_nodes(&doc).expect("compose");
+        assert!(comp.trojan_nodes().contains_key("tj-good"));
+        // Гейты — в документном порядке (детерминизм).
+        assert_eq!(
+            comp.deferred(),
+            &[
+                DeferredNode {
+                    name: Some("tj-carrier".to_owned()),
+                    reason: DeferredReason::CarrierUnsupported,
+                },
+                DeferredNode {
+                    name: Some("tj-smux".to_owned()),
+                    reason: DeferredReason::SmuxUnsupported,
+                },
+                DeferredNode {
+                    name: Some("tj-bad".to_owned()),
+                    reason: DeferredReason::ParseRefused,
+                },
+            ]
+        );
+        // Стартовый target — честная пара сервер/порт узла.
+        let spec = comp.trojan_nodes().get("tj-good").expect("tj-good");
+        assert_eq!(spec.server, "g.example");
+        assert_eq!(spec.port, 443);
+        assert_eq!(spec.target.host, "g.example");
+    }
+
+    /// Дубликаты имён — по ВСЕМ носителям (M-16в): имя Trojan-ноды
+    /// не может пересечься с vless/SS/VMess/WG.
+    #[test]
+    fn trojan_duplicate_names_refuse_the_composition() {
+        let doc = document(serde_json::json!([
+            trojan("dup", "a.example"),
             vless("dup", "b.example"),
         ]));
         let error = compose_nodes(&doc).expect_err("duplicate refuses");

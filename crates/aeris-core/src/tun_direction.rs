@@ -713,6 +713,9 @@ fn run_session(
     // M-16б: VMess-шаблоны композиции (дискретный реестр — дисциплина
     // ss_nodes: два экземпляра, владение раздельное).
     let vmess_nodes = composition.vmess_nodes().clone();
+    // M-16в: Trojan-шаблоны композиции (дискретный реестр — та же
+    // дисциплина: два экземпляра, владение раздельное).
+    let trojan_nodes = composition.trojan_nodes().clone();
     // Каскад `dialer-proxy` для vless-носителя (срез 12-40 C23c):
     // карта несущих — в оба диалера (главный + роутерный).
     let vless_carriers = composition.vless_carriers().clone();
@@ -726,6 +729,10 @@ fn run_session(
     for name in vmess_nodes.keys() {
         eprintln!("aeris-core: the vmess node registered: name={name:?}");
     }
+    // M-16в: Trojan-ноды — та же дисциплина известность-реестра.
+    for name in trojan_nodes.keys() {
+        eprintln!("aeris-core: the trojan node registered: name={name:?}");
+    }
     // M-16а: UDP-способность SS-нод — индекс (5a0d) строится ПОСЛЕ
     // сборки диалеров (роутерная ветка консумирует `ss_nodes`),
     // поэтому пары собираются ЗАРАНЕЕ (прецедент дисциплины швов).
@@ -735,6 +742,12 @@ fn run_session(
         .collect();
     // M-16б: UDP-способность VMess-нод — та же дисциплина предсбора.
     let vmess_udp_pairs: Vec<(String, bool)> = vmess_nodes
+        .iter()
+        .map(|(name, spec)| (name.clone(), spec.udp))
+        .collect();
+    // M-16в: UDP-способность Trojan-нод — та же дисциплина предсбора
+    // (`udp` — публичный столбец спеки; отложенные записи НЕ входят).
+    let trojan_udp_pairs: Vec<(String, bool)> = trojan_nodes
         .iter()
         .map(|(name, spec)| (name.clone(), spec.udp))
         .collect();
@@ -748,9 +761,10 @@ fn run_session(
     // M-16а (решение М-16-0(1) — «роутер по типу ноды»): прод-диалер
     // пайплайна — [`CompositionDialer`](crate::composition_dialer::
     // CompositionDialer): имя ноды в SS-реестре → SS-носитель, в
-    // VMess-реестре (M-16б) → VMess-носитель, иначе → несущий
-    // композит vless+WG (реестры ДИСКРЕТНЫ — композиция раскладывает
-    // запись в один носитель).
+    // VMess-реестре (M-16б) → VMess-носитель, в Trojan-реестре
+    // (M-16в) → Trojan-носитель, иначе → несущий композит vless+WG
+    // (реестры ДИСКРЕТНЫ — композиция раскладывает запись в один
+    // носитель).
     let dialer = crate::composition_dialer::CompositionDialer::new(
         crate::ss_dialer::SsTunDialer::from_templates(
             runtime.handle().clone(),
@@ -763,6 +777,14 @@ fn run_session(
         crate::vmess_dialer::VmessTunDialer::new(
             runtime.handle().clone(),
             vmess_nodes.clone(),
+            transport.clone(),
+            Some(Arc::clone(&tls)),
+            vless_seam.clone(),
+        ),
+        // M-16в: Trojan-носитель (реестр дискретен — композиция).
+        crate::trojan_dialer::TrojanTunDialer::new(
+            runtime.handle().clone(),
+            trojan_nodes.clone(),
             transport.clone(),
             Some(Arc::clone(&tls)),
             vless_seam.clone(),
@@ -784,8 +806,9 @@ fn run_session(
     // (4a) СОБСТВЕННЫЙ диалер роутера (срез 12-38b — владение:
     // мутабельный диалер пайплайна НЕ шарится; роутер диалится из
     // pump-потока DNS-запросов). M-16а: та же роутерная форма
-    // (SS-носитель + несущий); M-16б: + VMess-носитель — DoH-сервер,
-    // привязанный к SS/Vmess-ноде, консумирует путь роутерного шва.
+    // (SS-носитель + несущий); M-16б: + VMess-носитель; M-16в: +
+    // Trojan-носитель — DoH-сервер, привязанный к
+    // SS/Vmess/Trojan-ноде, консумирует путь роутерного шва.
     let router_dialer = Arc::new(crate::dns_endpoint_router::CarrierRoutedDialer::new(
         crate::composition_dialer::CompositionDialer::new(
             crate::ss_dialer::SsTunDialer::from_templates(
@@ -803,6 +826,14 @@ fn run_session(
             crate::vmess_dialer::VmessTunDialer::new(
                 runtime.handle().clone(),
                 vmess_nodes.clone(),
+                transport.clone(),
+                Some(Arc::clone(&tls)),
+                vless_seam.clone(),
+            ),
+            // M-16в: Trojan-носитель роутера (та же дисциплина клона).
+            crate::trojan_dialer::TrojanTunDialer::new(
+                runtime.handle().clone(),
+                trojan_nodes.clone(),
                 transport.clone(),
                 Some(Arc::clone(&tls)),
                 vless_seam.clone(),
@@ -860,7 +891,9 @@ fn run_session(
             // НЕ входят — документированная аппроксимация).
             .chain(ss_udp_pairs)
             // M-16б: VMess-ноды — та же дисциплина индекса.
-            .chain(vmess_udp_pairs),
+            .chain(vmess_udp_pairs)
+            // M-16в: Trojan-ноды — та же дисциплина индекса.
+            .chain(trojan_udp_pairs),
     );
     // (5a0) D13 роутер (срез 12-38b): снимок поверхности ДО консюма
     // цепей/групп композицией (клон — пайплайн получает свою пару);
@@ -868,11 +901,13 @@ fn run_session(
     dns_router.seed(routing.chain.clone(), routing.groups.clone());
     // M-16а: известность-проверка роутера — имена ноды vless + SS-
     // носителя (диал-форма роутера консумирует оба реестра).
-    // M-16б: + VMess-носитель (та же диспетч-форма роутера).
+    // M-16б: + VMess-носитель; M-16в: + Trojan-носитель (та же
+    // диспетч-форма роутера).
     let mut known_nodes: std::collections::HashSet<String> =
         composition.nodes().keys().cloned().collect();
     known_nodes.extend(ss_nodes.keys().cloned());
     known_nodes.extend(vmess_nodes.keys().cloned());
+    known_nodes.extend(trojan_nodes.keys().cloned());
     dns_router.arm(router_dialer, known_nodes);
     let mut session = WorkerSession::compose(
         &dns,

@@ -438,7 +438,7 @@ async fn trojan_grpc_against_real_xray() {
 
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        aeris_connect::trojan::connect_trojan(&spec, &transport, tls),
+        aeris_connect::trojan::connect_trojan(&spec, &transport, tls, None),
     )
     .await
     .expect("connect timeout")

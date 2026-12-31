@@ -122,6 +122,7 @@ dependencies = [
  "aeris-singmux",
  "aeris-tls",
  "aeris-transport",
+ "aeris-trojan",
  "aeris-tun",
  "aeris-vless",
  "aeris-vmess",

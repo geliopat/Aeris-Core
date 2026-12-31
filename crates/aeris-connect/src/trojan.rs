@@ -101,7 +101,7 @@ use aeris_transport::Transport;
 use rustls::ClientConfig;
 
 use crate::ech::EchSpec;
-use crate::{ConnectError, GrpcOpts, NodeNetwork, TargetSpec, WsOpts};
+use crate::{ConnectError, GrpcOpts, NodeNetwork, NodeResolver, TargetSpec, WsOpts};
 
 // ---------------------------------------------------------------------------
 // Session type aliases over the transport stream (P2 срез H)
@@ -207,6 +207,16 @@ pub type TrojanTcpSession = aeris_trojan::TrojanTcpSession<TrojanDataStream>;
 /// UDP datagram association session (Trojan command 3).
 pub type TrojanUdpSession = aeris_trojan::TrojanUdpSession<TrojanDataStream>;
 
+/// TCP read-половина сплита сессии (M-16в — паритет-программа;
+/// транспортное семейство).
+pub type TrojanTcpReadHalf = aeris_trojan::TrojanTcpReadHalf<TrojanDataStream>;
+/// TCP write-половина сплита сессии (M-16в; транспортное семейство).
+pub type TrojanTcpWriteHalf = aeris_trojan::TrojanTcpWriteHalf<TrojanDataStream>;
+/// UDP send-половина сплита ассоциации (M-16в; транспортное семейство).
+pub type TrojanUdpSendHalf = aeris_trojan::TrojanUdpSendHalf<TrojanDataStream>;
+/// UDP recv-половина сплита ассоциации (M-16в; транспортное семейство).
+pub type TrojanUdpRecvHalf = aeris_trojan::TrojanUdpRecvHalf<TrojanDataStream>;
+
 /// Дата-плоскость Trojan-сессии поверх REALITY-туннеля (A1:
 /// Trojan+REALITY композиция; [`aeris_reality::reality_dial`]).
 pub type TrojanRealityDataStream = TrojanDataStream<aeris_reality::RealityTunnel>;
@@ -214,6 +224,15 @@ pub type TrojanRealityDataStream = TrojanDataStream<aeris_reality::RealityTunnel
 pub type TrojanRealityTcpSession = aeris_trojan::TrojanTcpSession<TrojanRealityDataStream>;
 /// UDP-ассоциация (команда 3) поверх REALITY-туннеля.
 pub type TrojanRealityUdpSession = aeris_trojan::TrojanUdpSession<TrojanRealityDataStream>;
+
+/// TCP read-половина сплита сессии (M-16в; REALITY семейство).
+pub type TrojanRealityTcpReadHalf = aeris_trojan::TrojanTcpReadHalf<TrojanRealityDataStream>;
+/// TCP write-половина сплита сессии (M-16в; REALITY семейство).
+pub type TrojanRealityTcpWriteHalf = aeris_trojan::TrojanTcpWriteHalf<TrojanRealityDataStream>;
+/// UDP send-половина сплита ассоциации (M-16в; REALITY семейство).
+pub type TrojanRealityUdpSendHalf = aeris_trojan::TrojanUdpSendHalf<TrojanRealityDataStream>;
+/// UDP recv-половина сплита ассоциации (M-16в; REALITY семейство).
+pub type TrojanRealityUdpRecvHalf = aeris_trojan::TrojanUdpRecvHalf<TrojanRealityDataStream>;
 
 // ---------------------------------------------------------------------------
 // Node spec
@@ -825,6 +844,7 @@ async fn dial_stream(
     spec: &TrojanNodeSpec,
     transport: &Transport,
     tls: &Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<TrojanStream, ConnectError> {
     // TLS SNI: ws и grpc — `sni` ?? хост узла (оркл-дефолт SNI = сервер);
     // tcp — существующая семантика (`server_name_for`: сервер → перекрытие;
@@ -922,10 +942,10 @@ async fn dial_stream(
         // `trojan_client_tls`, здесь инертна; v2 — tee-хеш + фрейминг
         // в диал-пути).
         spec.shadow_tls.as_ref(),
-        // M-15б-2б: отложенный протокол (trojan) — шов нодного резолвера
-        // НЕ проведён (системный путь); паритет-остаток (прод-TUN-диалер
-        // обслуживает vless-семейство + WG).
-        None,
+        // M-16в (паритет-программа): шов нодного резолвера проведён
+        // (профиль `connect_node` — M-15б-2б/M-16а/M-16б дисциплина);
+        // `None` — системный путь (DNS выключен).
+        node_resolver,
     )
     .await
 }
@@ -941,9 +961,10 @@ pub async fn connect_trojan(
     spec: &TrojanNodeSpec,
     transport: &Transport,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<TrojanTcpSession, ConnectError> {
     let address = trojan_target_address(&spec.target.host)?;
-    let stream = dial_stream(spec, transport, &tls).await?;
+    let stream = dial_stream(spec, transport, &tls, node_resolver).await?;
     // A7-2: SS classic слой — ПОСЛЕ network-апгрейда, ПЕРЕД trojan-
     // заголовком (паритет mihomo streamConnContext:180-183).
     let stream = match spec.ss_cipher.clone() {
@@ -964,6 +985,7 @@ pub async fn connect_trojan_udp(
     spec: &TrojanNodeSpec,
     transport: &Transport,
     tls: Arc<ClientConfig>,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<TrojanUdpSession, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
@@ -971,7 +993,7 @@ pub async fn connect_trojan_udp(
         ));
     }
     let address = trojan_target_address(&spec.target.host)?;
-    let stream = dial_stream(spec, transport, &tls).await?;
+    let stream = dial_stream(spec, transport, &tls, node_resolver).await?;
     // A7-2: SS classic слой (тот же паритет streamConnContext —
     // UDP-ассоциация тоже обёрнута; mihomo применяет StreamConn к обоим
     // командам).
@@ -1002,6 +1024,7 @@ pub async fn connect_trojan_udp(
 async fn dial_reality_stream(
     spec: &TrojanNodeSpec,
     deadline: std::time::Instant,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<TrojanRealityDataStream, ConnectError> {
     let reality = spec
         .reality
@@ -1013,7 +1036,11 @@ async fn dial_reality_stream(
         spec.server_name.as_deref(),
         spec.fingerprint.as_deref(),
     );
-    let addrs = crate::resolve_server(&spec.server, spec.port, spec.dial.ip_version).await?;
+    // M-16в: шов нодного резолвера (адресная фаза до REALITY-туннеля —
+    // профиль `connect_node`; прецедент M-16а/M-16б).
+    let addrs =
+        crate::resolve_server_with(&spec.server, spec.port, spec.dial.ip_version, node_resolver)
+            .await?;
     // 12-43c N2: гонка/серийный диал адресов (гейт `tcp-concurrent` —
     // [`crate::dial_policy`]); хендшейк-фаза после ПОБЕДИТЕЛЯ (отказ
     // авторитетен на первом доступном адресе).
@@ -1043,9 +1070,10 @@ async fn dial_reality_stream(
 pub async fn connect_trojan_reality(
     spec: &TrojanNodeSpec,
     deadline: std::time::Instant,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<TrojanRealityTcpSession, ConnectError> {
     let address = trojan_target_address(&spec.target.host)?;
-    let stream = dial_reality_stream(spec, deadline).await?;
+    let stream = dial_reality_stream(spec, deadline, node_resolver).await?;
     spec.client()
         .connect_tcp(stream, &address, spec.target.port)
         .await
@@ -1059,6 +1087,7 @@ pub async fn connect_trojan_reality(
 pub async fn connect_trojan_reality_udp(
     spec: &TrojanNodeSpec,
     deadline: std::time::Instant,
+    node_resolver: Option<&NodeResolver>,
 ) -> Result<TrojanRealityUdpSession, ConnectError> {
     if !spec.udp {
         return Err(ConnectError::Unsupported(
@@ -1066,7 +1095,7 @@ pub async fn connect_trojan_reality_udp(
         ));
     }
     let address = trojan_target_address(&spec.target.host)?;
-    let stream = dial_reality_stream(spec, deadline).await?;
+    let stream = dial_reality_stream(spec, deadline, node_resolver).await?;
     spec.client()
         .connect_udp(stream, &address, spec.target.port)
         .await

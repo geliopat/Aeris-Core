@@ -113,6 +113,12 @@ aeris-shadowsocks2022 = { version = "=0.1.0", path = "../aeris-shadowsocks2022" 
 # выше). Workspace path pin — узел живёт в графе через aeris-connect;
 # ПОВЫШЕНИЕ из транзитивных: граф НЕ растёт, --locked цел, ациклично.
 aeris-vmess = { version = "=0.1.0", path = "../aeris-vmess" }
+# M-16в (паритет-программа): половины сплита Trojan-сессий
+# (`TrojanTcpReadHalf`/`TrojanTcpWriteHalf`/UDP-половины) носит
+# Trojan-диалер `trojan_dialer` (прецедент aeris-vmess выше).
+# Workspace path pin — узел живёт в графе через aeris-connect;
+# ПОВЫШЕНИЕ из транзитивных: граф НЕ растёт, --locked цел, ациклично.
+aeris-trojan = { version = "=0.1.0", path = "../aeris-trojan" }
 # C8/12-50C: нодная обёртка sing-mux — прод-консумпция WG-пула
 # `carrier_dialer` (типы `session::Stream`/`BoxStreamFuture` +
 # константы PLACEHOLDER underlying-диала). Workspace path pin — узел

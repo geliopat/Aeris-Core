@@ -266,7 +266,7 @@ async fn connect_trojan_tcp_over_tls_against_real_xray() {
     let transport = default_transport().expect("default transport");
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_trojan(&spec, &transport, test_tls_config(cert_der.clone())),
+        connect_trojan(&spec, &transport, test_tls_config(cert_der.clone()), None),
     )
     .await
     .expect("connect_trojan within timeout")
@@ -330,7 +330,7 @@ async fn connect_trojan_udp_against_real_xray() {
     let transport = default_transport().expect("default transport");
     let mut session = tokio::time::timeout(
         Duration::from_secs(30),
-        connect_trojan_udp(&spec, &transport, test_tls_config(cert_der.clone())),
+        connect_trojan_udp(&spec, &transport, test_tls_config(cert_der.clone()), None),
     )
     .await
     .expect("connect_trojan_udp within timeout")
@@ -377,7 +377,7 @@ async fn connect_trojan_udp_requires_udp_flag() {
     assert!(!spec.udp);
     let transport = default_transport().expect("default transport");
     // (match, not unwrap_err: the session type is not Debug.)
-    let err = match connect_trojan_udp(&spec, &transport, test_tls_config(cert_der)).await {
+    let err = match connect_trojan_udp(&spec, &transport, test_tls_config(cert_der), None).await {
         Ok(_) => panic!("expected Unsupported for udp association without udp: true"),
         Err(e) => e,
     };
